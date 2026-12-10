@@ -568,6 +568,18 @@ page owners keep the hold alive. Scoped restarts preserve the pool
 and original WLAN completion ring. No independent TX descriptor
 allocation or external DMA address is accepted.
 
+Validation of 27915c9f: all 25 direct-switch and four local-control
+tests passed on the final source, with strict affected Clippy clean.
+The control tests inject faults before/after writes and lost writes,
+verify preservation of unrelated fields and original SW6 state,
+retry partial restore and reject inherited/stale halt acknowledgments.
+ARM64 Linux 6.18.64 production-toolchain wireless_ath12k.o,
+ath12k_adapter_check.o and probe_helper.o passed using the existing
+private DMA API declaration overlay. Both emitted ControlIo methods
+have 32-byte stack frames; inactive higher-level methods are not
+fully code-generated. These are software/object checks, not physical
+forwarding or joined hardware fence evidence.
+
 ## Local VP register and search mapping evidence
 
 Stock QCN6432 qca_ol.ko hal_tx_set_ppe_vp_entry_6432 at
