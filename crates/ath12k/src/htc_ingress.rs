@@ -237,21 +237,12 @@ impl Event {
                 service,
                 payload,
                 poll_tx_pipe,
-            } => Self::Service {
-                endpoint,
-                service,
-                payload: Extent::from_payload(8, payload),
-                poll_tx_pipe,
-            },
+            } => Self::from_service(endpoint, service, payload, poll_tx_pipe),
             Inbound::Regulatory {
                 notice,
                 payload,
                 poll_tx_pipe,
-            } => Self::Regulatory {
-                notice,
-                payload: Extent::from_payload(8, payload),
-                poll_tx_pipe,
-            },
+            } => Self::from_regulatory(notice, payload, poll_tx_pipe),
             Inbound::CalibrationVersion { poll_tx_pipe } => {
                 Self::CalibrationVersion { poll_tx_pipe }
             }
@@ -293,12 +284,7 @@ impl Event {
                 payload,
                 observation,
                 poll_tx_pipe,
-            } => Self::Twt {
-                radio,
-                payload: Extent::from_payload(8, payload),
-                observation,
-                poll_tx_pipe,
-            },
+            } => Self::from_twt(radio, payload, observation, poll_tx_pipe),
             Inbound::BeaconStatus {
                 observation,
                 poll_tx_pipe,
@@ -345,15 +331,42 @@ impl Event {
         }
     }
 
-    const fn from_management_rx(
-        radio: transport::Radio,
-        received: wmi_mgmt::Received<'_>,
+    const fn from_service(
+        endpoint: Endpoint,
+        service: Service,
+        payload: &[u8],
         poll_tx_pipe: u8,
     ) -> Self {
-        Self::ManagementRx {
+        Self::Service {
+            endpoint,
+            service,
+            payload: Extent::from_payload(8, payload),
+            poll_tx_pipe,
+        }
+    }
+
+    const fn from_regulatory(
+        notice: wmi_regulatory::Notice,
+        payload: &[u8],
+        poll_tx_pipe: u8,
+    ) -> Self {
+        Self::Regulatory {
+            notice,
+            payload: Extent::from_payload(8, payload),
+            poll_tx_pipe,
+        }
+    }
+
+    const fn from_twt(
+        radio: transport::Radio,
+        payload: &[u8],
+        observation: Option<crate::twt_dialog::owner::Observation>,
+        poll_tx_pipe: u8,
+    ) -> Self {
+        Self::Twt {
             radio,
-            metadata: received.metadata(),
-            frame: Extent::from_payload(8 + received.offset(), received.bytes()),
+            payload: Extent::from_payload(8, payload),
+            observation,
             poll_tx_pipe,
         }
     }
@@ -366,7 +379,7 @@ impl Event {
         Self::ManagementRx {
             radio,
             metadata: received.metadata(),
-            frame: Extent::new(8 + received.offset(), received.bytes().len()),
+            frame: Extent::from_payload(8 + received.offset(), received.bytes()),
             poll_tx_pipe,
         }
     }
