@@ -1,0 +1,415 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Paired runtime recovery on the original HIF and powered UserPD owners.
+//! Only the group worker may advance this cursor. The physical stage
+//! implementation must restore the retained datapath, not fake completion.
+
+use super::{Owner as Hif, htc};
+use crate::{
+    remoteproc::UserPd,
+    wlfw_group::{Group, Kick},
+};
+use core::num::NonZeroU32;
+use kernel::{prelude::*, sync::Arc};
+use wireless_ath12k::{
+    ce_hw::Chip,
+    htt::umac_recovery::{
+        Acknowledgement, Observation, Pair, PairFailure, PairOps, PairProgress, Setup,
+        StagePermit, Start,
+    },
+};
+
+#[derive(Debug)]
+pub(crate) enum OperationError {
+    Kernel(Error),
+    Hif(super::Failure),
+}
+
+impl From<Error> for OperationError {
+    fn from(error: Error) -> Self {
+        Self::Kernel(error)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum Failure {
+    Operation(OperationError),
+    Protocol(PairFailure<OperationError>),
+    SetupTimeout(u64),
+    ClockRegression,
+    State,
+}
+
+impl From<Error> for Failure {
+    fn from(error: Error) -> Self {
+        Self::Operation(error.into())
+    }
+}
+
+/// Physical member references for one serialized pass. These are borrowed
+/// from the original group owner, never reacquired from a device number.
+pub(crate) struct Members<'a, P: htc::Protocol> {
+    hifs: &'a [Hif<P>; 2],
+    firmware: [&'a UserPd; 2],
+}
+
+impl<P: htc::Protocol> Members<'_, P> {
+    fn index(&self, setup: Setup) -> Result<usize> {
+        self.hifs
+            .iter()
+            .position(|hif| {
+                hif.boot() == setup.boot() && hif.0.resources.chip() == setup.route().chip()
+            })
+            .ok_or(EINVAL)
+    }
+
+    /// Original HIF and peer, selected only by the issued stage permit.
+    pub(crate) fn stage(&self, permit: StagePermit) -> Result<[&Hif<P>; 2]> {
+        let index = self.index(permit.setup())?;
+        if self.index(permit.peer())? != 1 - index {
+            return Err(EINVAL);
+        }
+        Ok([&self.hifs[index], &self.hifs[1 - index]])
+    }
+
+    /// Execute bounded MMIO/CE work under both original powered locks.
+    /// No synchronous callback join, firmware wait or remoteproc reentry.
+    pub(crate) fn powered<T>(&self, action: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.firmware[0].with_powered_group(self.firmware[1], action)
+    }
+
+    fn mailbox<T>(
+        &self,
+        setup: Setup,
+        action: impl FnOnce(&mut crate::wave7_umac_mailbox::Armed) -> Result<T>,
+    ) -> Result<T> {
+        let member = self.index(setup)?;
+        self.powered(|| self.hifs[member].with_recovery_mailbox(setup, action))
+    }
+}
+
+/// The actual retained host-stage owner, not a notification handler.
+///
+/// # Safety
+/// Completion must establish the exact permit's operation on both original
+/// group resources as required by the firmware stage. False must retain
+/// partial progress and arrange a wake from the actual asynchronous
+/// owner. Never acknowledge or free a DMA owner here; terminal recovery
+/// is separate. The callback runs under the upper group runtime gate:
+/// no group runtime reentry or wait for a worker requiring that gate.
+pub(crate) unsafe trait HostStages<P: htc::Protocol> {
+    fn advance(&mut self, permit: StagePermit, members: &Members<'_, P>) -> Result<bool>;
+}
+
+struct Ops<'a, P: htc::Protocol> {
+    members: Members<'a, P>,
+    host: &'a mut dyn HostStages<P>,
+}
+
+impl<P: htc::Protocol> PairOps for Ops<'_, P> {
+    type Error = OperationError;
+
+    fn observe(
+        &mut self,
+        setup: Setup,
+    ) -> core::result::Result<Option<Observation>, OperationError> {
+        Ok(self.members.mailbox(setup, |mailbox| {
+            let observation = match mailbox.observe(setup) {
+                Ok(observation) => observation,
+                // No write has occurred; keep the original interrupt
+                // masked and ask the same worker to sample again.
+                Err(EAGAIN) => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            if mailbox.notification_pending() {
+                // SAFETY: the original paired power locks and serialized
+                // process consumer are held. Source clear precedes ACK.
+                unsafe { mailbox.rearm_notification()? };
+            }
+            Ok(Some(observation))
+        })?)
+    }
+
+    fn consume_initiation(
+        &mut self,
+        observation: Observation,
+    ) -> core::result::Result<(), OperationError> {
+        Ok(self.members.mailbox(observation.setup(), |mailbox| {
+            mailbox.consume_initiation(observation)
+        })?)
+    }
+
+    fn publish_start(&mut self, start: Start) -> core::result::Result<bool, OperationError> {
+        let index = self.members.index(start.setup())?;
+        self.members
+            .powered(|| Ok(self.members.hifs[index].publish_recovery_start(start)))?
+            .map_err(OperationError::Hif)
+    }
+
+    fn host_stage(&mut self, permit: StagePermit) -> core::result::Result<bool, OperationError> {
+        self.members.stage(permit)?;
+        // Host joins may sleep. Do not retain either powered or HIF
+        // mutex across them; physical substeps borrow powered() explicitly.
+        Ok(self.host.advance(permit, &self.members)?)
+    }
+
+    fn acknowledge(&mut self, ack: Acknowledgement) -> core::result::Result<(), OperationError> {
+        Ok(self
+            .members
+            .mailbox(ack.setup(), |mailbox| mailbox.acknowledge(ack))?)
+    }
+}
+
+#[derive(Debug)]
+enum Phase {
+    Private,
+    Publishing {
+        deadline_ms: u64,
+        setups: [Option<Setup>; 2],
+    },
+    Live(Pair),
+    Faulted,
+}
+
+/// Actual progress and next wake for the original group work item.
+/// None means an idle pair waiting solely for its real notification.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Progress {
+    pub(crate) event: Event,
+    pub(crate) next_ms: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Event {
+    SetupPending,
+    PairReady,
+    Recovery(PairProgress),
+}
+
+/// One boot-local paired owner. The HIFs retain the actual original DMA
+/// and IRQ allocation; this owner retains the exact setup and progress.
+pub(crate) struct Owner<P: htc::Protocol> {
+    hifs: [Hif<P>; 2],
+    group: Group,
+    phase: Phase,
+    budget_ms: NonZeroU32,
+    resample_ms: NonZeroU32,
+    last_ms: Option<u64>,
+}
+
+impl<P: htc::Protocol> Owner<P> {
+    /// Preflight both actual live HIFs before arming either registration.
+    /// Unsupported firmware leaves no private mailbox or IRQ registration.
+    /// The caller is the original group worker, outside WLFW runtime locks.
+    #[inline(never)]
+    pub(crate) fn prepare(
+        hifs: [Hif<P>; 2],
+        group: &Group,
+        wake: Arc<dyn Kick>,
+        budget_ms: NonZeroU32,
+        resample_ms: NonZeroU32,
+    ) -> core::result::Result<Option<KBox<Self>>, Failure> {
+        if hifs[0].boot() == hifs[1].boot()
+            || hifs[0].0.resources.chip() != Chip::Ipq5332
+            || hifs[1].0.resources.chip() != Chip::Qcn6432
+            || group.inventory().boots().iter().flatten().count() != 2
+            || hifs
+                .iter()
+                .any(|hif| !hif.uses_group(group) || !group.inventory().contains(hif.boot()))
+        {
+            return Err(EINVAL.into());
+        }
+        // Allocation must precede any registration, even private ones.
+        let storage = KBox::new_uninit(GFP_KERNEL).map_err(Error::from)?;
+        let supported = group
+            .runtime(
+                hifs[0].boot(),
+                || -> core::result::Result<bool, OperationError> {
+                    if !hifs[0]
+                        .prepare_recovery(wake.clone())
+                        .map_err(OperationError::Hif)?
+                    {
+                        return Ok(false);
+                    }
+                    match hifs[1].prepare_recovery(wake).map_err(OperationError::Hif) {
+                        Ok(true) => Ok(true),
+                        result => {
+                            hifs[0].discard_private_recovery()?;
+                            result
+                        }
+                    }
+                },
+            )?
+            .map_err(Failure::Operation)?;
+        if !supported {
+            return Ok(None);
+        }
+        Ok(Some(storage.write(Self {
+            hifs,
+            group: group.clone(),
+            phase: Phase::Private,
+            budget_ms,
+            resample_ms,
+            last_ms: None,
+        })))
+    }
+
+    fn check_firmware(&self, firmware: [&UserPd; 2]) -> Result {
+        for (hif, firmware) in self.hifs.iter().zip(firmware) {
+            if hif.boot() != firmware.boot()
+                || !hif
+                    .0
+                    .resources
+                    .with(|resources| Ok(resources.device().raw() == firmware.device().raw()))?
+            {
+                return Err(EINVAL);
+            }
+        }
+        Ok(())
+    }
+
+    /// Cancel only still-private registrations before any activation.
+    pub(crate) fn discard_private(&mut self) -> Result {
+        if !matches!(self.phase, Phase::Private) {
+            return Err(EBUSY);
+        }
+        self.phase = Phase::Faulted;
+        self.group.runtime(self.hifs[0].boot(), || {
+            self.hifs[0].discard_private_recovery()?;
+            self.hifs[1].discard_private_recovery()
+        })?
+    }
+
+    /// Activate both original dedicated notifications before setup.
+    ///
+    /// # Safety
+    /// The real physical routes have been qualified and this original
+    /// pair worker is installed in the callback join/retirement graph.
+    /// A failed partial activation requires original group retirement.
+    #[inline(never)]
+    pub(crate) unsafe fn activate(
+        &mut self,
+        firmware: [&UserPd; 2],
+        now_ms: u64,
+    ) -> core::result::Result<(), Failure> {
+        if !matches!(self.phase, Phase::Private) {
+            return Err(Failure::State);
+        }
+        self.check_firmware(firmware)?;
+        self.phase = Phase::Faulted;
+        let group = self.group.clone();
+        group.runtime(self.hifs[0].boot(), || {
+            firmware[0].with_powered_group(firmware[1], || {
+                // SAFETY: inherited original qualified-route and joined
+                // process consumer contract, under both powered locks.
+                unsafe {
+                    self.hifs[0].activate_recovery()?;
+                    self.hifs[1].activate_recovery()
+                }
+            })
+        })??;
+        self.last_ms = Some(now_ms);
+        self.phase = Phase::Publishing {
+            deadline_ms: now_ms.saturating_add(u64::from(self.budget_ms.get())),
+            setups: [None; 2],
+        };
+        Ok(())
+    }
+
+    /// Permanently refuse new pair work. The original HIF close/join
+    /// still owns callback synchronization and fenced allocation release.
+    pub(crate) fn invalidate(&mut self) {
+        self.phase = Phase::Faulted;
+    }
+
+    /// Advance the exact original members from the group worker. Pending
+    /// CE and host operations use their own wakeups, not recurring polls.
+    #[inline(never)]
+    pub(crate) fn advance(
+        &mut self,
+        firmware: [&UserPd; 2],
+        host: &mut dyn HostStages<P>,
+        now_ms: u64,
+    ) -> core::result::Result<Progress, Failure> {
+        let group = self.group.clone();
+        let result = group
+            .runtime(self.hifs[0].boot(), || {
+                if self.last_ms.is_some_and(|last| now_ms < last) {
+                    return Err(Failure::ClockRegression);
+                }
+                self.check_firmware(firmware)?;
+                self.last_ms = Some(now_ms);
+                self.step(firmware, host, now_ms)
+            })
+            .map_err(Failure::from)
+            .and_then(core::convert::identity);
+        if result.is_err() {
+            self.invalidate();
+        }
+        result
+    }
+
+    fn step(
+        &mut self,
+        firmware: [&UserPd; 2],
+        host: &mut dyn HostStages<P>,
+        now_ms: u64,
+    ) -> core::result::Result<Progress, Failure> {
+        match &mut self.phase {
+            Phase::Publishing {
+                deadline_ms,
+                setups,
+            } => {
+                if now_ms >= *deadline_ms {
+                    return Err(Failure::SetupTimeout(*deadline_ms));
+                }
+                for (hif, setup) in self.hifs.iter().zip(setups.iter_mut()) {
+                    if setup.is_none() {
+                        *setup = firmware[0]
+                            .with_powered_group(firmware[1], || Ok(hif.publish_recovery_setup()))?
+                            .map_err(|error| Failure::Operation(OperationError::Hif(error)))?;
+                    }
+                }
+                let [Some(a), Some(b)] = *setups else {
+                    return Ok(Progress {
+                        event: Event::SetupPending,
+                        next_ms: Some(*deadline_ms),
+                    });
+                };
+                self.phase = Phase::Live(Pair::new(a, b, self.budget_ms).map_err(|_| EINVAL)?);
+                Ok(Progress {
+                    event: Event::PairReady,
+                    next_ms: Some(now_ms),
+                })
+            }
+            Phase::Live(pair) => {
+                let mut ops = Ops {
+                    members: Members {
+                        hifs: &self.hifs,
+                        firmware,
+                    },
+                    host,
+                };
+                let event = pair.advance(&mut ops, now_ms).map_err(Failure::Protocol)?;
+                let deadline = pair.deadline().map(|deadline| deadline.at_ms);
+                let next_ms = if event == PairProgress::Pending {
+                    if pair.needs_observation_retry() {
+                        deadline.map(|deadline| {
+                            deadline.min(now_ms.saturating_add(u64::from(self.resample_ms.get())))
+                        })
+                    } else {
+                        deadline
+                    }
+                } else {
+                    // Advance after transitions without relying on a
+                    // fresh interrupt that may already have arrived.
+                    Some(now_ms)
+                };
+                Ok(Progress {
+                    event: Event::Recovery(event),
+                    next_ms,
+                })
+            }
+            Phase::Private | Phase::Faulted => Err(Failure::State),
+        }
+    }
+}
