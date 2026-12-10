@@ -203,6 +203,8 @@ pub struct PacketEgress {
     pub association_revision: NonZeroU64,
     /// Exact primary channel of the acknowledged BSS.
     pub primary: Channel,
+    /// Acknowledged RLM TX and RX stream envelope, not physical chains.
+    pub streams: [u8; 2],
     /// Actual programmed BSS revision, not an antenna-chain generation.
     pub bss_revision: NonZeroU64,
 }
@@ -213,6 +215,7 @@ struct Egress {
     link: Option<NonZeroU64>,
     radio: Option<u8>,
     primary: Channel,
+    streams: [u8; 2],
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -267,6 +270,7 @@ impl Authority {
             peer: self.peer?,
             association_revision: revision.association?,
             primary: revision.egress.primary,
+            streams: revision.egress.streams,
             bss_revision: revision.bss,
         })
     }
@@ -406,6 +410,7 @@ fn candidate<'a>(
                 link: link.map(|peer| peer.link.lifetime),
                 radio: bss.selectors.radio,
                 primary: channel.control,
+                streams: channel.streams,
             },
         },
         bss,

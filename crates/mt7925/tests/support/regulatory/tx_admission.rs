@@ -1029,9 +1029,7 @@ fn shared_context(channel: Channel) -> Result<wireless_cfg80211::regulatory::Con
 #[test]
 fn original_txs_packet_projects_to_shared_discrete_estimator() -> Result<(), String> {
     use wireless_mac80211::rate_quality as rq;
-    use wireless_mt7925::tx_status_telemetry::{
-        AckPolicy, PacketBinding, PacketObservation, PointSource,
-    };
+    use wireless_mt7925::tx_status_telemetry::{AckPolicy, PacketBinding, PacketObservation};
     let rf = radio()?;
     let mut registry = Registry::new(EPOCH);
     let interface = check(registry.reserve_interface())?;
@@ -1070,16 +1068,8 @@ fn original_txs_packet_projects_to_shared_discrete_estimator() -> Result<(), Str
     assert_eq!(observation.egress().link, peer.link.lifetime);
     assert_eq!(observation.context(), binding.context.id);
     assert_eq!(observation.interface(), binding.interface);
-    let source = PointSource {
-        epoch: EPOCH,
-        device: EPOCH.device,
-        clock: NonZeroU64::MIN.saturating_add(9),
-        chains: NonZeroU64::MIN.saturating_add(6),
-        size_class: rq::SizeClass::Range { min: 0, max: 64 },
-    };
     assert_discrete_projection(
         &observation,
-        &source,
         &binding,
         peer.link.lifetime,
         peer.link.station.incarnation,
@@ -1116,14 +1106,12 @@ fn original_txs_packet_projects_to_shared_discrete_estimator() -> Result<(), Str
 
 fn assert_discrete_projection(
     observation: &wireless_mt7925::tx_status_telemetry::PacketObservation,
-    source: &wireless_mt7925::tx_status_telemetry::PointSource,
     binding: &wireless_mt7925::tx_status_telemetry::PacketBinding,
     lifetime: NonZeroU64,
     incarnation: NonZeroU64,
 ) -> Result<(), String> {
     use wireless_mac80211::rate_quality as rq;
-    use wireless_mt7925::tx_status_telemetry::PointSource;
-    let point = observation.point(source).ok_or("point")?;
+    let point = observation.point().ok_or("point")?;
     assert_eq!(point.at.ticks, 100); // first report, not CPU join at 105
     assert_eq!(point.at.clock.hz.get(), 1000);
     assert_eq!(point.key.scope.interface, Some(binding.interface));
@@ -1131,7 +1119,21 @@ fn assert_discrete_projection(
     assert_eq!(point.key.scope.peer, Some(binding.peer));
     assert_eq!(point.key.scope.radio, binding.context.id.radio());
     assert_eq!(point.key.channel, binding.context.id.serial());
-    assert_eq!(point.key.chains, source.chains);
+    let [tx_streams, rx_streams] = HOME.streams;
+    assert_eq!(
+        point.key.chains,
+        rq::ChainDomain::FirmwareManaged {
+            revision: observation.egress().bss_revision,
+            tx_streams,
+            rx_streams,
+        }
+    );
+    assert_eq!(
+        point.key.size_class,
+        rq::SizeClass::Range { min: 4, max: 4 }
+    );
+    assert_eq!(point.key.scope.device, EPOCH.device);
+    assert_eq!(point.at.clock.domain, EPOCH.device);
     assert_eq!(point.source, incarnation);
     assert_eq!(point.sequence, NonZeroU64::MIN);
     assert_eq!(point.key.rate.index, rq::Index::Mcs(3));
@@ -1158,24 +1160,5 @@ fn assert_discrete_projection(
     assert_eq!(snap.metrics.delivered_bytes.ok_or("bytes")?.value, 4);
     assert!(snap.metrics.success.is_none());
     assert!(snap.metrics.airtime_ns.is_none());
-    assert!(
-        observation
-            .point(&PointSource {
-                epoch: Epoch {
-                    generation: EPOCH.generation.saturating_add(1),
-                    ..EPOCH
-                },
-                ..*source
-            })
-            .is_none()
-    );
-    assert!(
-        observation
-            .point(&PointSource {
-                size_class: rq::SizeClass::Range { min: 5, max: 64 },
-                ..*source
-            })
-            .is_none()
-    );
     Ok(())
 }

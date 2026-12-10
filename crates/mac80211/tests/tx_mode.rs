@@ -339,7 +339,7 @@ fn prior_key(
             rq::Direction::Tx
         },
         channel: ctx.identity.channel,
-        chains: ctx.identity.chains,
+        chains: rq::ChainDomain::Applied(ctx.identity.chains),
         sounding: user.sounding.map(|s| s.generation),
         layout: Some(layout),
         rate,
@@ -986,7 +986,7 @@ fn verify_rate_evidence_identity(
             ..key
         },
         rq::Key {
-            chains: nz(999),
+            chains: rq::ChainDomain::Applied(nz(999)),
             ..key
         },
         rq::Key {

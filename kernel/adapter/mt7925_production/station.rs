@@ -22,6 +22,8 @@ use wireless_cfg80211::{
 use wireless_ieee80211::{msdu::EthernetHeader, scatter::Span};
 use wireless_mac80211::{
     mlme::{self, Admission, topology::LINK_COUNT},
+    rate_quality::{PointHistory, PointSlot},
+    telemetry::{Clock as MeasurementClock, Stamp},
     runtime::tx::{
         Peer, Reserved, Route, SequenceSource,
         key::HardwareKeys,
@@ -92,9 +94,30 @@ struct LinkOwner {
     proofs: Arc<Proofs>,
     wmm: Wmm,
     last_txs: Option<PacketObservation>,
+    txs: PointHistory<Arena<PointSlot>>,
 }
 
+// Sixteen sampling intervals per original source, shared across every
+// possible firmware BSS source. Capacity loss is explicit; not a rate
+// control policy or a claim that every sample was transmitted.
+const TXS_HISTORY_PER_BSS: usize = 16;
+const TXS_HISTORY_CAPACITY: usize =
+    TXS_HISTORY_PER_BSS * wireless_mt7925::station::BSS_COUNT as usize;
+const TXS_HORIZON_NS: NonZeroU64 = NonZeroU64::MIN.saturating_add(
+    wireless_mt7925::status::SAMPLE_INTERVAL_MS * TXS_HISTORY_PER_BSS as u64 * 1_000_000 - 1,
+);
+
 impl LinkOwner {
+    #[inline(never)]
+    fn record_txs(&mut self, observation: &PacketObservation, clock: Clock) {
+        if let Some(point) = observation.point() {
+            let _ = self.txs.observe(&point, Stamp {
+                clock: point.at.clock,
+                ticks: clock.ms,
+            });
+        }
+    }
+
     fn number(&self) -> u8 {
         match self.inventory.number() {
             LinkNumber::Legacy => 0,
@@ -950,6 +973,18 @@ impl<R: rf::PolicyProvider> Datapath<R> {
                 .map_err(|_| dispatch::Error::NO_MEMORY)?,
         )
         .map_err(station::mac_error)?;
+        let txs = PointHistory::new(
+            Arena::allocate(TXS_HISTORY_CAPACITY, PointSlot::default)
+                .map_err(|_| dispatch::Error::NO_MEMORY)?,
+            Stamp {
+                clock: MeasurementClock {
+                    domain: config.native.station.epoch.device,
+                    hz: NonZeroU64::MIN.saturating_add(999),
+                },
+                ticks: Clock::now().ms,
+            },
+            TXS_HORIZON_NS,
+        ).map_err(|_| dispatch::Error::INVALID)?;
         owner.links[usize::from(number)] = Some(LinkOwner {
             queues,
             inventory: config.inventory,
@@ -959,6 +994,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             proofs: config.proofs,
             wmm: config.wmm,
             last_txs: None,
+            txs,
         });
         Ok(())
     }
@@ -986,6 +1022,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         }
         link.binding = None;
         link.last_txs = None;
+        link.txs.clear();
         link.native = config.native;
         link.policy = config.policy;
         link.proofs = config.proofs;
@@ -1202,10 +1239,10 @@ impl<R: rf::PolicyProvider> Datapath<R> {
 
     /// Retain the newest attributed report on its existing original link.
     /// Old admission/RF revisions and out-of-order deferred reports cannot
-    /// overwrite a newer observation. Chain-dependent estimator ingestion
-    /// still requires the actual applied-chain generation at publication.
+    /// overwrite a newer observation. Fresh out-of-order observations still
+    /// enter the bounded shared history under their original firmware domain.
     #[inline(never)]
-    fn observe_txs(&mut self, observation: PacketObservation) {
+    fn observe_txs(&mut self, observation: PacketObservation, clock: Clock) {
         let Ok(owner) = Self::find_mut(&mut self.stations, observation.interface()) else {
             return;
         };
@@ -1225,12 +1262,29 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         {
             return;
         }
+        link.record_txs(&observation, clock);
         if link.last_txs.as_ref().is_some_and(|last| {
             !observation.receipt().report_newer_than(last.receipt())
         }) {
             return;
         }
         link.last_txs = Some(observation);
+    }
+
+    /// Read the original live link's bounded discrete rate observations.
+    /// The caller selects an exact source and firmware configuration domain;
+    /// no host control authority is minted by reading the history.
+    pub(crate) fn txs_history(
+        &self,
+        id: InterfaceId,
+        number: u8,
+    ) -> dispatch::Result<&PointHistory<Arena<PointSlot>>> {
+        let owner = Self::find(&self.stations, id.wire())?;
+        let link = owner.link(number)?;
+        if link.binding.is_none() {
+            return Err(dispatch::Error::NOT_CONNECTED);
+        }
+        Ok(&link.txs)
     }
 
     pub(crate) fn retire_pending(
@@ -1260,7 +1314,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             .retire(&mut self.radio, clock.us)
             .map_err(|error| error.pending)?;
         if let Some(observation) = observation {
-            self.observe_txs(observation);
+            self.observe_txs(observation, clock);
         }
         Ok(self.join_completed(Completed {
             packet: Frame { packet, evidence },

@@ -62,7 +62,7 @@ const KEY: Key = Key {
     traffic: Traffic::NonQos,
     direction: Direction::Tx,
     channel: nz(6),
-    chains: nz(7),
+    chains: ChainDomain::Applied(nz(7)),
     sounding: Some(nz(8)),
     layout: None,
     rate: RATE,
@@ -316,7 +316,7 @@ fn distinct_keys() -> Test<[Key; 18]> {
             ..KEY
         },
         Key {
-            chains: nz(70),
+            chains: ChainDomain::Applied(nz(70)),
             ..KEY
         },
         Key {
@@ -678,7 +678,7 @@ fn retry_chain_preserves_aggregate_estimate_not_per_packet_ack() -> Test {
 const SIGNAL_CONTEXT: signal::Context = signal::Context {
     scope: SCOPE.per_link(),
     channel: KEY.channel,
-    chains: KEY.chains,
+    chains: nz(7),
     geometry: signal::Geometry::Combined {
         chains: nz32(3),
         subbands: nz32(15),
@@ -950,11 +950,11 @@ fn probe_timeout_context_fence_and_insufficient_independent_samples() -> Test {
     auth.expire(stamp(9));
     assert!(!auth.cancel(t));
     let changed = Key {
-        chains: nz(70),
+        chains: ChainDomain::Applied(nz(70)),
         ..KEY
     };
     let candidate = Key {
-        chains: nz(70),
+        chains: ChainDomain::Applied(nz(70)),
         ..CANDIDATE
     };
     assert_eq!(
@@ -1206,7 +1206,7 @@ fn discrete_points_never_mix_with_interval_or_foreign_domains() -> Test {
         },
         Point {
             key: Key {
-                chains: nz(123),
+                chains: ChainDomain::Applied(nz(123)),
                 ..KEY
             },
             ..next
@@ -1228,5 +1228,173 @@ fn discrete_points_never_mix_with_interval_or_foreign_domains() -> Test {
     assert_eq!(s.observe_point(&next, first.at), Err(Error::Stale));
     check(s.observe_point(&next, next.at))?;
     assert_eq!(snapshot(&s, next.at)?.points, 2);
+    Ok(())
+}
+
+const FW: ChainDomain = ChainDomain::FirmwareManaged {
+    revision: nz(7),
+    tx_streams: 2,
+    rx_streams: 2,
+};
+
+#[test]
+fn firmware_configuration_is_not_an_applied_chain_or_host_probe_domain() -> Test {
+    let firmware = Key { chains: FW, ..KEY };
+    assert!(firmware.valid());
+    assert_ne!(firmware, KEY);
+    let incompatible = Key {
+        chains: ChainDomain::FirmwareManaged {
+            revision: nz(7),
+            tx_streams: 1,
+            rx_streams: 2,
+        },
+        ..KEY
+    };
+    assert!(!incompatible.valid()); // reported two-stream TX
+    let base = firmware;
+    let candidate = Key {
+        chains: FW,
+        ..CANDIDATE
+    };
+    let mut authority = probe::Authority::new(nz(1));
+    assert_eq!(
+        authority.begin(probe::Delegation::Host, base, candidate, stamp(100), PROBE),
+        Err(probe::Error::Invalid)
+    );
+    let first = Point {
+        key: firmware,
+        ..point(1, 10, Counts::default())
+    };
+    let mut s = check(Series::new_point(
+        [Slot::default(); 2],
+        &first,
+        first.at,
+        nz(30),
+    ))?;
+    assert_eq!(
+        s.observe_point(&point(2, 11, Counts::default()), stamp(11)),
+        Err(Error::Domain)
+    );
+    Ok(())
+}
+
+#[test]
+fn point_history_keeps_out_of_order_reports_in_exact_domains() -> Test {
+    let count = |bytes| Counts {
+        delivered_bytes: Some(bytes),
+        ..Counts::default()
+    };
+    let one = point(1, 10, count(100));
+    let two = Point {
+        key: Key { chains: FW, ..KEY },
+        ..point(2, 20, count(200))
+    };
+    let three = point(3, 30, count(300));
+    let other = Point {
+        source: nz(10),
+        ..point(1, 20, count(400))
+    };
+    let mut history = check(PointHistory::new(
+        [PointSlot::default(); 4],
+        stamp(0),
+        nz(100),
+    ))?;
+    for p in [&three, &one, &other, &two] {
+        assert!(check(history.observe(p, stamp(35)))?);
+    }
+    assert_eq!(
+        check(history.points(stamp(35)))?
+            .map(|p| p.at.ticks)
+            .collect::<Vec<_>>(),
+        [10, 20, 20, 30]
+    );
+    assert_eq!(history.observe(&one, stamp(35)), Err(Error::Stale));
+    // A replay cannot be reclassified as a different rate.
+    assert_eq!(
+        history.observe(
+            &Point {
+                key: two.key,
+                ..one
+            },
+            stamp(35)
+        ),
+        Err(Error::Stale)
+    );
+    assert_eq!(
+        history.observe(&point(4, 25, count(500)), stamp(35)),
+        Err(Error::Stale)
+    );
+    let snapshot =
+        check(history.snapshot(&KEY, one.source, one.unit, stamp(35)))?.ok_or("snapshot")?;
+    let bytes = snapshot.metrics.delivered_bytes.ok_or("bytes")?;
+    assert_eq!((snapshot.points, snapshot.intervals), (2, 0));
+    assert_eq!(
+        (
+            bytes.value,
+            bytes.first_tick,
+            bytes.last_tick,
+            bytes.coverage_ns
+        ),
+        (400, 10, 30, 0)
+    );
+    let managed =
+        check(history.snapshot(&two.key, two.source, two.unit, stamp(35)))?.ok_or("managed")?;
+    assert_eq!(managed.metrics.delivered_bytes.ok_or("bytes")?.value, 200);
+    let independent =
+        check(history.snapshot(&KEY, other.source, other.unit, stamp(35)))?.ok_or("source")?;
+    assert_eq!(
+        independent.metrics.delivered_bytes.ok_or("bytes")?.value,
+        400
+    );
+    Ok(())
+}
+
+#[test]
+fn point_history_capacity_watermark_expiry_and_clock_wrap() -> Test {
+    let count = |bytes| Counts {
+        delivered_bytes: Some(bytes),
+        ..Counts::default()
+    };
+    let mut history = check(PointHistory::new(
+        [PointSlot::default(); 2],
+        stamp(0),
+        nz(30),
+    ))?;
+    let one = point(1, 10, count(1));
+    let two = point(2, 20, count(2));
+    let three = point(3, 30, count(3));
+    assert!(check(history.observe(&two, stamp(30)))?);
+    assert!(check(history.observe(&three, stamp(30)))?);
+    assert!(!check(history.observe(&one, stamp(30)))?);
+    assert_eq!(history.observe(&one, stamp(30)), Err(Error::Stale));
+    let four = point(4, 40, count(4));
+    assert!(check(history.observe(&four, stamp(40)))?);
+    assert_eq!(history.observe(&two, stamp(40)), Err(Error::Stale));
+    let snapshot =
+        check(history.snapshot(&KEY, one.source, one.unit, stamp(40)))?.ok_or("snapshot")?;
+    assert!(snapshot.history_truncated);
+    assert_eq!(snapshot.metrics.delivered_bytes.ok_or("bytes")?.value, 7);
+    let snapshot =
+        check(history.snapshot(&KEY, one.source, one.unit, stamp(51)))?.ok_or("snapshot")?;
+    assert!(!snapshot.history_truncated);
+    assert!(check(history.snapshot(&KEY, one.source, one.unit, stamp(71)))?.is_none());
+
+    let before = point(1, u64::MAX - 2, count(5));
+    let after = point(2, 1, count(6));
+    let mut wrapping = check(PointHistory::new(
+        [PointSlot::default(); 2],
+        stamp(u64::MAX - 5),
+        nz(30),
+    ))?;
+    assert!(check(wrapping.observe(&after, stamp(2)))?);
+    assert!(check(wrapping.observe(&before, stamp(2)))?);
+    let snap =
+        check(wrapping.snapshot(&KEY, before.source, before.unit, stamp(2)))?.ok_or("wrapped")?;
+    let bytes = snap.metrics.delivered_bytes.ok_or("bytes")?;
+    assert_eq!(
+        (bytes.value, bytes.first_tick, bytes.last_tick),
+        (11, u64::MAX - 2, 1)
+    );
+    assert!(wrapping.points(stamp(u64::MAX)).is_err());
     Ok(())
 }

@@ -11,6 +11,8 @@ use wireless_ieee80211::qos::Tid;
 
 pub mod chain;
 mod metrics;
+mod point_history;
+pub use point_history::{PointHistory, PointSlot};
 pub mod probe;
 pub mod signal;
 pub use metrics::{ByteAirtime, Counts, Fraction, Metric, Metrics};
@@ -218,6 +220,47 @@ pub struct LayoutContext {
     pub mode_revision: u64,
 }
 
+/// Chain qualification of a rate measurement.
+///
+/// Firmware-managed envelopes can contain changing physical chain
+/// selections. They are useful for descriptive firmware statistics but
+/// never identify an applied chain configuration for host control.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ChainDomain {
+    /// Actual, independently qualified applied chain generation.
+    Applied(NonZeroU64),
+    /// Original acknowledged firmware configuration.
+    FirmwareManaged {
+        /// Nonreused configuration incarnation in the source device epoch.
+        revision: NonZeroU64,
+        /// Programmed TX stream ceiling, not a physical chain mask.
+        tx_streams: u8,
+        /// Programmed RX stream ceiling, not a physical chain mask.
+        rx_streams: u8,
+    },
+}
+
+impl ChainDomain {
+    fn valid(self, direction: Direction, rate: Rate) -> bool {
+        match self {
+            Self::Applied(_) => true,
+            Self::FirmwareManaged {
+                tx_streams,
+                rx_streams,
+                ..
+            } => {
+                let ceiling = match direction {
+                    Direction::Tx => tx_streams,
+                    Direction::Rx => rx_streams,
+                };
+                (1..=8).contains(&tx_streams)
+                    && (1..=8).contains(&rx_streams)
+                    && rate.nss.is_none_or(|nss| nss.get() <= u32::from(ceiling))
+            }
+        }
+    }
+}
+
 /// Exact rate measurement domain; no second mutable peer registry.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Key {
@@ -229,8 +272,8 @@ pub struct Key {
     pub direction: Direction,
     /// Channel configuration incarnation.
     pub channel: NonZeroU64,
-    /// Active chain configuration incarnation.
-    pub chains: NonZeroU64,
+    /// Actual applied chain generation or distinct firmware-managed domain.
+    pub chains: ChainDomain,
     /// Sounding state incarnation, if relevant and qualified.
     pub sounding: Option<NonZeroU64>,
     /// Exact physical allocation and operating-mode context, when qualified.
@@ -246,6 +289,7 @@ impl Key {
     #[must_use = "retain the qualified rate-quality result"]
     pub fn valid(self) -> bool {
         self.rate.valid()
+            && self.chains.valid(self.direction, self.rate)
             && self.scope.peer.is_some()
             && self.scope.interface.is_some()
             && self.scope.link.is_some()

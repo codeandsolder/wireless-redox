@@ -20,7 +20,6 @@ use crate::{
     legacy::{self, Modulation},
     mac_rx::{Error, Mode, Width},
     mac_txs::{Prefix, Status},
-    session::Epoch,
     status::{Outcome, Receipt, ReportTiming, Ticket},
     tx_admission::{Authority, PacketEgress},
 };
@@ -431,25 +430,6 @@ pub struct PacketObservation {
     ack: AckPolicy,
 }
 
-/// Independently qualified source and original applied-chain configuration.
-///
-/// The platform must retain the actual applied chain generation across
-/// original publication, not substitute a current antenna capability mask.
-/// All supplied identities belong to the same original RF/device lifetime.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct PointSource {
-    /// Original device boot epoch.
-    pub epoch: Epoch,
-    /// Original shared device/reset incarnation.
-    pub device: NonZeroU64,
-    /// Original host monotonic millisecond clock domain.
-    pub clock: NonZeroU64,
-    /// Actual applied chain configuration generation for the original packet.
-    pub chains: NonZeroU64,
-    /// Qualified payload-size class containing the original packet.
-    pub size_class: rate_quality::SizeClass,
-}
-
 impl PacketObservation {
     /// Bind the original returned PID receipt to the retained admission and
     /// the actual egress proof from the same original packet owner.
@@ -500,48 +480,53 @@ impl PacketObservation {
         self.context
     }
 
-    /// Project the original report into a discrete shared estimator sample.
-    ///
-    /// The report's host arrival time is the observation timestamp; neither
-    /// the raw firmware clock nor DMA join delay defines an RF interval.
-    /// A foreign device epoch or mismatched size class is rejected. The
-    /// caller supplies the original qualified chain generation, not a
-    /// reconstruction from the current link configuration. Source ordering
-    /// comes exclusively from the original PID owner, even on replay.
-    #[must_use = "feed only original qualified evidence to the estimator"]
-    pub fn point(&self, source: &PointSource) -> Option<rate_quality::Point> {
+    /// Project original firmware-owned rate evidence into the shared
+    /// estimator. The acknowledged BSS stream envelope is intentionally
+    /// distinct from an independently applied physical chain generation.
+    /// The original PID owner supplies sequence and host observation time.
+    /// An exact payload size retains the original packet classification
+    /// without inventing a representative size or RF time interval.
+    #[must_use = "retain firmware-managed statistics without implying host control"]
+    pub fn point(&self) -> Option<rate_quality::Point> {
         let matched = self.receipt.telemetry()?;
-        if source.epoch != matched.ticket().station().epoch
-            || !matches!(source.size_class, rate_quality::SizeClass::Range { min, max }
-                if (min..=max).contains(&self.payload_bytes))
-        {
+        let epoch = matched.ticket().station().epoch;
+        let rate = matched.quality_rate(self.egress.primary.band).ok()?;
+        let [tx_streams, rx_streams] = self.egress.streams;
+        let key = rate_quality::Key {
+            scope: Scope {
+                device: epoch.device,
+                radio: self.context.radio(),
+                interface: Some(self.interface),
+                link: Some(self.egress.link),
+                peer: Some(self.egress.peer),
+            },
+            traffic: self.traffic,
+            direction: rate_quality::Direction::Tx,
+            channel: self.context.serial(),
+            chains: rate_quality::ChainDomain::FirmwareManaged {
+                revision: self.egress.bss_revision,
+                tx_streams,
+                rx_streams,
+            },
+            sounding: None,
+            layout: None,
+            rate,
+            size_class: rate_quality::SizeClass::Range {
+                min: self.payload_bytes,
+                max: self.payload_bytes,
+            },
+        };
+        if !key.valid() {
             return None;
         }
-        let rate = matched.quality_rate(self.egress.primary.band).ok()?;
         Some(rate_quality::Point {
-            key: rate_quality::Key {
-                scope: Scope {
-                    device: source.device,
-                    radio: self.context.radio(),
-                    interface: Some(self.interface),
-                    link: Some(self.egress.link),
-                    peer: Some(self.egress.peer),
-                },
-                traffic: self.traffic,
-                direction: rate_quality::Direction::Tx,
-                channel: self.context.serial(),
-                chains: source.chains,
-                sounding: None,
-                layout: None,
-                rate,
-                size_class: source.size_class,
-            },
+            key,
             source: matched.ticket().station().incarnation,
             unit: Unit::Packet,
             sequence: self.receipt.report_sequence()?,
             at: Stamp {
                 clock: Clock {
-                    domain: source.clock,
+                    domain: epoch.device,
                     hz: NonZeroU64::MIN.saturating_add(999),
                 },
                 ticks: matched.timing().report_ms,
