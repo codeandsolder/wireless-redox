@@ -506,3 +506,26 @@ including independent wide interval vector and eight-slot bounds.
 reading all eight rows without issuing an agreement command.
 Exact native build and final lint qualification tracked in
 qualification-20261205-genl/twt-342-20261210/publication-20261210-2050.
+
+Final scheduler fixtures 60618686: 54/54 tests and strict focused
+Clippy passed on the new main plus #360 984d5c2a; const-only
+decoder adjustment and fixture lint corrections have no runtime
+semantic difference. Native probe built from 2d8fcd25 combined
+with 984d5c2a using the exact probe and compile-only references:
+module SHA256 06d3a5c3c914f8e6f6fbf24507a1646bf8b7845ac65252bb345f97a80300be63,
+ABI before/after identical, all 2756 measured frames within 2048 B
+(maxima 2040/1256/1688/1416/520). Retain source/patch digests
+and Kbuild/stack/ABI/test receipts in the publication-20261210-2050
+directory.
+
+Additional independent queue proof: thunk 0xe009be56 loads the
+captured indirect function pointer at 0x00829bb4 (0x008491ce),
+moves the message pointer to a1, sets queue selector a0=0 and
+sets a2 based on the original origin byte. ROM at 0x00849230
+branches by a2; 0x00849256..9270 appends a message to the
+12-byte queue record (head/tail/count), while 0x00849274 invokes
+0x00849058 for the alternate delivery path. This corroborates
+that the unified command is not synchronous scheduler completion.
+No software poll of a copied row or mere queue count qualifies
+as an actual completion/fence. The ROM and thunk exports and
+script are included in the analysis evidence digest.
