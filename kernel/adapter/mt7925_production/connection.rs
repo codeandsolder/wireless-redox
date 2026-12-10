@@ -13,7 +13,10 @@ use crate::{
     mt7925_netdev::scheduled::{self, Account, Pending, Proofs, terminal},
     mt7925_runtime_control::{ba, ingress::Routed, notices},
     production_core::Core,
-    production_station::{ManagementContext, PortRequest, PrivatePeer, TerminalConnection},
+    production_station::{
+        ManagementContext, PortRequest, PrivatePeer, TerminalConnection, TerminationProgress,
+        management_tx_error,
+    },
     streaming::CpuPacket,
 };
 use core::num::{NonZeroU16, NonZeroU64};
@@ -35,7 +38,7 @@ use wireless_mac80211::mlme::{
 };
 use wireless_mt7925::{
     control::{AssociationOffer, Bandwidth, ChannelContext, InitialPhy, OfferRequest},
-    mac_tx,
+    mac_tx, management_tx,
     profile::Width,
 };
 
@@ -1351,6 +1354,7 @@ pub(crate) struct PreparedManagement {
 
 enum ManagementRequest<'a> {
     Mlme { ticket: Ticket },
+    Termination { ticket: Ticket },
     Ba(&'a ba::ActionTx),
 }
 
@@ -2432,6 +2436,95 @@ where
         result
     }
 
+    /// Close ordinary data first, submit at most one terminal packet and
+    /// park the original effect until physical completion. A joined TX
+    /// cannot authorize WCID reuse: the separate fence is still required.
+    #[inline(never)]
+    pub(crate) fn terminate(&self, ticket: Ticket) -> DResult<Effect> {
+        let progress = self.core.terminal(self.wiphy, |frontend, _| {
+            (self.project)(frontend)?.data.begin_termination(
+                self.interface,
+                ticket,
+                crate::mt7925::monotonic_ms(),
+            )
+        })??;
+        match progress {
+            TerminationProgress::Pending => Ok(Effect::NONE),
+            TerminationProgress::Submit => match self.submit_termination(ticket) {
+                Ok(()) => Ok(Effect::NONE),
+                // The original wait was armed under Core before the
+                // capacity check, so a concurrent completion cannot be lost.
+                Err(dispatch::Error::BUSY) => Ok(Effect::NONE),
+                Err(error) => Err(error),
+            },
+            TerminationProgress::Joined => {
+                self.core.terminal(self.wiphy, |frontend, _| {
+                    (self.project)(frontend)?.data.revoke_client(
+                        self.interface,
+                        ticket,
+                        crate::mt7925::monotonic_ms(),
+                    )
+                })??;
+                // The still-unqualified physical producer fence is a
+                // distinct owner. Do not synthesize Drained from a TX ACK.
+                Err(dispatch::Error::UNSUPPORTED)
+            }
+        }
+    }
+
+    /// Submit the exact terminal management frame on the original native
+    /// TX path. Completion is retained by the station slot, not reported
+    /// as a connection drain or a physical event fence.
+    #[inline(never)]
+    pub(crate) fn submit_termination(&self, ticket: Ticket) -> DResult<()> {
+        self.submit_frame(ManagementRequest::Termination { ticket }, &mut None)
+    }
+
+    #[inline(never)]
+    fn reserve_terminal_frame(
+        &self,
+        live: &crate::mt7925_driver::Live<'_, P>,
+        ticket: Ticket,
+        storage: &mut Option<PacketStorage<Account>>,
+    ) -> DResult<crate::mt7925_mac::Packet<Account>> {
+        let (binding, pmf) = self.core.live(self.wiphy, |frontend, registry| {
+            (self.project)(frontend)?
+                .data
+                .termination_plan(registry, self.interface, ticket)
+        })??;
+        let key = live
+            .association
+            .termination_key(binding.source(), pmf)
+            .map_err(platform)?;
+        let receipt = self.core.live(self.wiphy, |frontend, _| {
+            let owner = (self.project)(frontend)?.data.station_mut(self.interface)?;
+            management_tx::Receipt::termination(binding, &owner.native, ticket, key)
+                .map_err(management_tx_error)
+        })??;
+        let mut frame = Some(
+            CpuPacket::prepare(
+                NonZeroU16::new(26).ok_or(dispatch::Error::MESSAGE_SIZE)?,
+                |output| {
+                    receipt
+                        .write_termination(output)
+                        .map_err(|error| Error::from_errno(management_tx_error(error).linux()))
+                },
+            )
+            .map_err(platform)?,
+        );
+        self.core.live(self.wiphy, |frontend, registry| {
+            (self.project)(frontend)?.data.reserve_termination(
+                registry,
+                self.interface,
+                ticket,
+                pmf,
+                receipt,
+                &mut frame,
+                storage,
+            )
+        })?
+    }
+
     #[inline(never)]
     fn submit_frame(
         &self,
@@ -2467,24 +2560,29 @@ where
                         return Err(dispatch::Error::STALE);
                     }
                 }
-                let packet = self.core.live(self.wiphy, |frontend, registry| {
-                    let device = (self.project)(frontend)?;
-                    if device.data.epoch() != self.port.epoch() {
-                        return Err(dispatch::Error::STALE);
-                    }
-                    match &request {
-                        ManagementRequest::Mlme { ticket } => device.data.reserve_management(
-                            registry,
-                            self.interface,
-                            *ticket,
-                            frame,
-                            &mut storage,
-                        ),
-                        ManagementRequest::Ba(reply) => {
-                            device.data.reserve_ba(registry, reply, frame, &mut storage)
+                let packet = if let ManagementRequest::Termination { ticket } = request {
+                    self.reserve_terminal_frame(&live, ticket, &mut storage)?
+                } else {
+                    self.core.live(self.wiphy, |frontend, registry| {
+                        let device = (self.project)(frontend)?;
+                        if device.data.epoch() != self.port.epoch() {
+                            return Err(dispatch::Error::STALE);
                         }
-                    }
-                })??;
+                        match &request {
+                            ManagementRequest::Mlme { ticket } => device.data.reserve_management(
+                                registry,
+                                self.interface,
+                                *ticket,
+                                frame,
+                                &mut storage,
+                            ),
+                            ManagementRequest::Ba(reply) => {
+                                device.data.reserve_ba(registry, reply, frame, &mut storage)
+                            }
+                            ManagementRequest::Termination { .. } => Err(dispatch::Error::PROTOCOL),
+                        }
+                    })??
+                };
                 let Some(receipt) = packet.account.management() else {
                     terminal::Deferred::enqueue(&self.terminal, Pending::never_visible(packet));
                     live.netdev_fault();

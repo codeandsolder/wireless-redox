@@ -449,6 +449,14 @@ impl Destination {
         if work == mlme::Work::None {
             return Ok(mlme::Effect::NONE);
         }
+        if let mlme::Work::Drain(ticket, retirement) = work
+            && retirement.transmit
+        {
+            let transport = self
+                .core
+                .terminal(self.id, |frontend, _| frontend.0.management_transport(id))??;
+            return transport.terminate(ticket);
+        }
         if let mlme::Work::Drain(ticket, _) | mlme::Work::Recover(ticket) = work {
             return self.execute_private_drain(id, ticket);
         }

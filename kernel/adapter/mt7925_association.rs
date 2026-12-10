@@ -737,6 +737,36 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> Association<
         (source.link() == link).then_some(source)
     }
 
+    /// Select terminal management protection from the original native
+    /// key table, including its sticky programming history. The caller
+    /// holds Port across selection and publication; no key lease can
+    /// race this selection, and the original source is revalidated.
+    #[inline(never)]
+    pub(crate) fn termination_key(
+        &self,
+        source: ManagementSource,
+        pmf: bool,
+    ) -> Result<Option<wireless_mac80211::rx_security::KeyEpoch>> {
+        let _gate = self.gate.lock();
+        let original = source.link();
+        let mut state = self.state.lock();
+        if !self.admitted(&state) {
+            return Err(ESTALE);
+        }
+        let entry = state.peer(original.peer).ok_or(ESTALE)?;
+        entry
+            .owner
+            .with_link(original.station, |link, _, keys| {
+                self.stations
+                    .encode(|registry| source.check(registry, link))
+                    .map_err(|_| ESTALE)?;
+                let keys = keys.pairwise.as_deref().ok_or(ESTALE)?;
+                wireless_mt7925::management_tx::Termination::pairwise(pmf, original.peer, keys)
+                    .map_err(|_| EACCES)
+            })
+            .ok_or(ESTALE)?
+    }
+
     /// Enter the original delivery gate before entering shared Core.
     /// The scoped admission can only authenticate this original frame;
     /// replay and MLME mutation happen under the same ordered gates.

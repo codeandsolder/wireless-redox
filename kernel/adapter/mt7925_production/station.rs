@@ -71,7 +71,7 @@ fn management_error(error: management_rx::Error) -> dispatch::Error {
     }
 }
 
-fn management_tx_error(error: management_tx::Error) -> dispatch::Error {
+pub(super) fn management_tx_error(error: management_tx::Error) -> dispatch::Error {
     match error {
         management_tx::Error::Stale => dispatch::Error::STALE,
         management_tx::Error::Busy | management_tx::Error::Phase => dispatch::Error::BUSY,
@@ -79,6 +79,15 @@ fn management_tx_error(error: management_tx::Error) -> dispatch::Error {
         management_tx::Error::Protection => dispatch::Error::UNSUPPORTED,
         management_tx::Error::Mlme(error) => dispatch::owners::mlme_error(error),
     }
+}
+
+/// Progress of the exact host-owned terminal TX, distinct from the
+/// physical station-event fence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TerminationProgress {
+    Pending,
+    Submit,
+    Joined,
 }
 
 /// Accepted command identity, not a mutable station or a reused MAC address.
@@ -263,6 +272,7 @@ pub(crate) struct StationOwner {
     activation: Option<Activation<InterfaceRoute>>,
     qos_map: Option<KVVec<u8>>,
     admin_effect: Option<mlme::Effect>,
+    terminal_wait_capacity: bool,
 }
 
 impl StationOwner {
@@ -301,6 +311,7 @@ impl StationOwner {
             activation: None,
             qos_map: None,
             admin_effect: None,
+            terminal_wait_capacity: false,
         } ? Error))
     }
 
@@ -700,7 +711,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
                 pass.effects = true;
                 continue;
             }
-            pass.effects |= owner.admin_effect.is_some();
+            pass.effects |= Self::retained_effect_ready(owner);
             let owner = &mut **owner;
             let Some(connection) = &mut owner.connection else {
                 continue;
@@ -1196,6 +1207,54 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             .ok_or(dispatch::Error::STALE)
     }
 
+    /// Keep a live terminal drain in the original effect owner while its
+    /// preceding or terminal management packet joins. A later wake
+    /// recomputes the original ticket's current phase.
+    #[inline(never)]
+    pub(crate) fn begin_termination(
+        &mut self,
+        id: InterfaceId,
+        ticket: mlme::Ticket,
+        now: u64,
+    ) -> dispatch::Result<TerminationProgress> {
+        let owner = self.station_mut(id)?;
+        let work = owner
+            .native
+            .driver_work(ticket)
+            .map_err(dispatch::owners::mlme_error)?;
+        let mlme::Work::Drain(_, retirement) = work else {
+            return Err(dispatch::Error::BUSY);
+        };
+        if !retirement.transmit {
+            return Err(dispatch::Error::STALE);
+        }
+        let retained = mlme::Effect { notice: None, work };
+        if owner.admin_effect.is_some_and(|effect| effect != retained) {
+            return Err(dispatch::Error::BUSY);
+        }
+        let newly_retained = owner.admin_effect.is_none();
+        owner.admin_effect = Some(retained);
+        let owner = Self::find_mut(&mut self.stations, id.wire())?;
+        // Closing the shared scheduler is idempotent and preserves the
+        // physical management binding, key owner and RF proof set.
+        Self::close_station(owner, &mut self.radio, &mut self.rf.owner(), now, false)?;
+        let progress = if owner.management_tx.occupied() || owner.terminal_wait_capacity {
+            TerminationProgress::Pending
+        } else if owner.management_tx.terminal_result(ticket).is_some() {
+            TerminationProgress::Joined
+        } else {
+            // Arm the wait before releasing Core for the Port capacity
+            // check. A completion during submission clears this flag;
+            // it cannot be lost between a BUSY result and parking.
+            owner.terminal_wait_capacity = true;
+            TerminationProgress::Submit
+        };
+        if newly_retained {
+            self.wake_deadline();
+        }
+        Ok(progress)
+    }
+
     /// Return the exact private peer for physical CPU-only retirement.
     /// No missing receipt, armed transaction or active WCID is accepted.
     #[inline(never)]
@@ -1387,6 +1446,69 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         Ok((work, binding))
     }
 
+    /// Resolve the original draining primary link and negotiated security.
+    /// No ordinary data admission is needed for this terminal operation.
+    #[inline(never)]
+    pub(crate) fn termination_plan(
+        &mut self,
+        registry: &Registry<'_, impl ProfileSource>,
+        id: InterfaceId,
+        ticket: mlme::Ticket,
+    ) -> dispatch::Result<(management_rx::Binding, bool)> {
+        let (work, binding) = self.driver_binding(registry, id, ticket, None)?;
+        if !matches!(work, mlme::Work::Drain(_, retirement) if retirement.transmit) {
+            return Err(dispatch::Error::STALE);
+        }
+        let owner = self.station_mut(id)?;
+        let connection = owner.connection.as_ref().ok_or(dispatch::Error::STALE)?;
+        let pmf::Peer::Known { pmf, .. } = connection.management_peer(&owner.native)? else {
+            return Err(dispatch::Error::STALE);
+        };
+        Ok((binding, pmf))
+    }
+
+    /// The physical Port selected protection from the exact native
+    /// key table. Recheck the retained policy and reserve the same slot
+    /// and RF proof set used by other management transmissions.
+    #[inline(never)]
+    pub(crate) fn reserve_termination(
+        &mut self,
+        registry: &Registry<'_, impl ProfileSource>,
+        id: InterfaceId,
+        ticket: mlme::Ticket,
+        selected: bool,
+        receipt: management_tx::Receipt,
+        frame: &mut Option<CpuPacket>,
+        storage: &mut Option<PacketStorage<Account>>,
+    ) -> dispatch::Result<Packet<Account>> {
+        if self.faulted.is_some() {
+            return Err(dispatch::Error::BUSY);
+        }
+        let (binding, pmf) = self.termination_plan(registry, id, ticket)?;
+        if pmf != selected || binding != receipt.binding() {
+            return Err(dispatch::Error::STALE);
+        }
+        let owner = self.station_mut(id)?;
+        owner.management_binding(registry, receipt)?;
+        let prepared = owner.prepared.as_ref().ok_or(dispatch::Error::STALE)?;
+        let descriptor = prepared.descriptor;
+        let proofs = prepared.proofs.clone();
+        let bytes = frame.as_ref().ok_or(dispatch::Error::INVALID)?.bytes();
+        if storage.is_none() {
+            return Err(dispatch::Error::INVALID);
+        }
+        owner
+            .management_tx
+            .reserve_termination(receipt, binding, &owner.native, bytes)
+            .map_err(management_tx_error)?;
+        let (Some(frame), Some(storage)) = (frame.take(), storage.take()) else {
+            return Err(dispatch::Error::PROTOCOL);
+        };
+        Ok(scheduled::management_packet(
+            storage, receipt, frame, descriptor, proofs,
+        ))
+    }
+
     /// Reserve an original CPU-owned management frame for the native ring.
     /// The caller preallocates its storage outside Core and retains both
     /// owners if admission rejects before physical staging.
@@ -1553,11 +1675,26 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         Ok(())
     }
 
+    fn retained_effect_ready(owner: &StationOwner) -> bool {
+        let Some(effect) = owner.admin_effect else {
+            return false;
+        };
+        if let mlme::Work::Drain(ticket, retirement) = effect.work
+            && retirement.transmit
+            && (owner.management_tx.occupied() || owner.terminal_wait_capacity)
+        {
+            // Recover must remain runnable even if the original packet
+            // has not returned. Never start another TX after expiry.
+            return !matches!(owner.native.driver_work(ticket), Ok(mlme::Work::Drain(..)));
+        }
+        true
+    }
+
     pub(crate) fn next_management_effect(&self) -> Option<InterfaceId> {
         self.stations
             .iter()
             .flatten()
-            .find(|owner| owner.management_effect.is_some() || owner.admin_effect.is_some())
+            .find(|owner| owner.management_effect.is_some() || Self::retained_effect_ready(owner))
             .map(|owner| owner.id)
     }
 
@@ -2976,11 +3113,22 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         } = pending
             .retire(&mut self.radio, clock.us)
             .map_err(|error| error.pending)?;
+        self.wake_terminal_capacity();
         Ok(self.join_completed(Completed {
             packet: Frame { packet, evidence },
             terminal,
             acked,
         }))
+    }
+
+    fn wake_terminal_capacity(&mut self) {
+        let mut wake = false;
+        for owner in self.stations.iter_mut().flatten() {
+            wake |= core::mem::take(&mut owner.terminal_wait_capacity);
+        }
+        if wake {
+            self.wake_deadline();
+        }
     }
 
     #[inline(never)]
@@ -3036,6 +3184,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             return Err(pending);
         }
         let id = owner.id;
+        self.wake_terminal_capacity();
         self.wake_deadline();
         Ok(Joined::Management(id, pending))
     }

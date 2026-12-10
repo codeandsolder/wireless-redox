@@ -1225,9 +1225,15 @@ fn terminal_protection_uses_actual_pairwise_programming_history() -> TestResult 
     else {
         return Err("first install".into());
     };
-    assert_eq!(Termination::pairwise(true, PEER, &keys), Err(TxError::Protection));
+    assert_eq!(
+        Termination::pairwise(true, PEER, &keys),
+        Err(TxError::Protection)
+    );
     check(keys.finish_install(first, KeyOutcome::Accepted))?;
-    assert_eq!(check(Termination::pairwise(true, PEER, &keys))?, keys.epoch(0));
+    assert_eq!(
+        check(Termination::pairwise(true, PEER, &keys))?,
+        keys.epoch(0)
+    );
     assert_eq!(check(Termination::pairwise(false, PEER, &keys))?, None);
     let Install::Program(second) =
         check(keys.stage(1, Algorithm::Ccmp128, None, &mut Some([2; 16]), &mut None))?
@@ -1235,13 +1241,25 @@ fn terminal_protection_uses_actual_pairwise_programming_history() -> TestResult 
         return Err("second install".into());
     };
     check(keys.finish_install(second, KeyOutcome::Accepted))?;
-    assert_eq!(Termination::pairwise(true, PEER, &keys), Err(TxError::Protection));
+    assert_eq!(
+        Termination::pairwise(true, PEER, &keys),
+        Err(TxError::Protection)
+    );
     let removal = check(keys.begin_remove(second.identity()))?;
     check(keys.finish_remove(removal, KeyOutcome::Accepted))?;
-    assert_eq!(check(Termination::pairwise(true, PEER, &keys))?, keys.epoch(0));
+    assert_eq!(
+        check(Termination::pairwise(true, PEER, &keys))?,
+        keys.epoch(0)
+    );
     let removal = check(keys.begin_remove(first.identity()))?;
-    assert_eq!(Termination::pairwise(true, PEER, &keys), Err(TxError::Protection));
+    assert_eq!(
+        Termination::pairwise(true, PEER, &keys),
+        Err(TxError::Protection)
+    );
     check(keys.finish_remove(removal, KeyOutcome::Accepted))?;
-    assert_eq!(Termination::pairwise(true, PEER, &keys), Err(TxError::Protection));
+    assert_eq!(
+        Termination::pairwise(true, PEER, &keys),
+        Err(TxError::Protection)
+    );
     Ok(())
 }
