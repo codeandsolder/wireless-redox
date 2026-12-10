@@ -44,13 +44,13 @@ pub struct Observation<'a> {
 
 impl<'a> Observation<'a> {
     /// Raw event view in its original physical stream.
-    #[must_use]
+    #[must_use = "retain the original firmware event"]
     pub const fn event(self) -> Event<'a> {
         self.event
     }
 
     /// Original mailbox receipt, not a new sample at callback time.
-    #[must_use]
+    #[must_use = "retain the physical receive origin"]
     pub const fn origin(self) -> &'a Origin {
         self.origin
     }

@@ -86,7 +86,7 @@ pub struct Negotiated {
 impl Negotiated {
     /// Standard infrastructure station defaults for absent parameter sets
     /// (DCF for non-QoS, EDCA otherwise).
-    #[must_use]
+    #[must_use = "apply the EDCA parameters to the station"]
     pub const fn defaults(qos: bool, dsss_only: bool) -> Self {
         let cw = if dsss_only { 31 } else { 15 };
         let base = Params {
@@ -222,7 +222,7 @@ impl Negotiated {
     }
 
     /// Shared scheduler admission-control configuration.
-    #[must_use]
+    #[must_use = "apply the negotiated scheduling parameters"]
     pub const fn scheduler(self) -> wireless_mac80211::tx_scheduler::Wmm {
         wireless_mac80211::tx_scheduler::Wmm {
             admission_required: self.admission_required,

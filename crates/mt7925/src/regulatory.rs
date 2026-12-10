@@ -866,7 +866,7 @@ impl ClientPowerPlan {
 
     /// Original primary waveform. Re-resolve it after the acknowledged
     /// power transaction; this old permit is not renewed implicitly.
-    #[must_use]
+    #[must_use = "retain the primary channel permit"]
     pub const fn primary(&self) -> Permit {
         self.first
     }

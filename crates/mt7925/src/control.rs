@@ -451,7 +451,7 @@ impl TxBss {
     }
 
     /// Exact peer or interface WCID named by the acknowledged BASIC.
-    #[must_use]
+    #[must_use = "retain the exact firmware BASIC peer reference"]
     pub const fn basic_station(&self) -> Station {
         self.basic_station
     }
@@ -497,16 +497,16 @@ impl TxBss {
     }
 }
 
-/// Disconnect the original client BSS without changing its identity.
+/// Deactivate the original closed client BSS without changing its identity.
 ///
-/// Preserve channel, MAC selectors, beacon timing and peer WCID. Like the
-/// reference client disconnect, keep BASIC active but mark it disconnected.
-/// The old peer remains retained until its independent event fence.
+/// Preserve channel, MAC selectors, beacon timing and peer WCID. Unlike
+/// ordinary disconnect, clear BASIC active to retire autonomous BSS work.
+/// Neither this ACK nor station removal releases the independent event fence.
 ///
 /// # Errors
 /// Wrong interface update reservation, foreign peer, unacknowledged
 /// BASIC record, remaining active peer or insufficient output.
-pub fn disconnect_client<'a>(
+pub fn deactivate_client<'a>(
     registry: &Registry,
     ticket: Ticket,
     peer: Station,
@@ -543,11 +543,11 @@ pub fn disconnect_client<'a>(
     let bytes = output.get_mut(..36).ok_or(Error::Storage)?;
     bytes[..8].copy_from_slice(&[target.bss(), 0, 0, 0, 0, 0, 32, 0]);
     bytes[8..].copy_from_slice(&bss.basic_body);
-    bytes[8] = 1;
+    bytes[8] = 0;
     bytes[16] = 1;
     Ok(Request {
         target,
-        form: Form::Bss(Some(BssState::Disconnected)),
+        form: Form::Bss(Some(BssState::Inactive)),
         selectors: bss.selectors,
         references: [Some(bss.broadcast), Some(peer), None],
         channel: None,

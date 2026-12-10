@@ -1625,3 +1625,32 @@ The original pinned ABI hashes matched. Module SHA256:
 89471af04819f3c915c95d4d1785d0fac8208a4a86348cd3d46db1f6f141ef2b.
 The expected non-allocatable stack-size section modpost warnings
 remain diagnostic only.
+
+### Closed client BSS deactivation (2026-12-10)
+
+Before removing any member of an exposed peer group, the original
+station owner closes and joins all peer, broadcast and interface
+admission, retires shared TX and BA, and removes the original installed
+key scopes. Each closed client BSS is then disabled, its ARP offload
+cleared, and its original BASIC profile updated to inactive with the
+original peer WCID retained. Acknowledged inactive parents remain
+closed across retries; the operation does not resurrect admission.
+Only after all parents reach that state may dependency-ordered peer
+removal proceed. The exact removed-group receipts remain retained.
+
+This ordering does not prove that the firmware has excluded old
+WCID/key or BSS/link producers (including CNM). Both hardware receive
+prefixes and the original mailbox must still join after that exclusion,
+before releasing any original owners or restoring disconnected BASIC.
+
+Exact source 8562d88e7e768f8773c1cc32402260055286e2dd passed native
+Wyse Kbuild/modpost, pinned ABI verification before and after the
+build, and stack audit of 2655 functions. Maximum frames in the
+module/MT7925/cfg80211/mac80211/ieee80211 objects were
+2040/1256/1416/1688/520 bytes respectively (2048-byte limit).
+Module SHA256 a261e72716a7a284e756b97a046040d576c0fb005bd10afbdd4621e07f85e7db.
+Compact verified receipt: qualification-20261205-genl/
+mt7925-control-360-20261208/bss-deactivation-8562d88e.
+The recovery merge ccef22d845adbb8c52cf03447ee347b54f7edb46
+changes only ath12k sources and ath12k qualification documents relative
+to the tested revision; the MT7925 production build inputs are unchanged.

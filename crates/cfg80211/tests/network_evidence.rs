@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "shared fixture also provides unrelated BSS test scenarios"
+)]
 #[path = "bss/fixture.rs"]
 mod fixture;
 

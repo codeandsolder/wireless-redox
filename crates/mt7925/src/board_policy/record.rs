@@ -114,7 +114,7 @@ impl<'a> Record<'a> {
     }
 
     /// Exact number of original range records.
-    #[must_use]
+    #[must_use = "inspect the complete installation power inventory"]
     pub fn range_count(&self) -> usize {
         self.rows.clone().count()
     }
