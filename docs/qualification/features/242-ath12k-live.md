@@ -73,3 +73,42 @@ committed topology, including correct stock participation eligibility.
 No production feature exposure or hardware operation has been performed.
 Physical acceptance #420 must establish actual qualified eligibility, group
 publication and firmware selector behavior after native baseline #311.
+
+## Recovered stock participation predicate (2026-12-10)
+
+The previously unidentified per-link eligibility byte is the primary-UMAC
+mark, not a radio-residency flag or bridge flag. Evidence in Acer's
+stock rootfs-067 umac.ko (SHA-256
+733d48b80b05f28bbedbb0639a8d25b79b682641c7150f0b72ca34d00f09292e):
+
+- At 0x2c0178..0x2c0180 the caller supplies the link record at MLD+8
+  plus 24 times its index to mlo_peer_assign_primary_umac. That function
+  writes the byte at record+0xb, i.e. MLD slot+0x13, at 0x2c568c,
+  0x2c56a8, 0x2c56dc and 0x2c57ac. The already-selected-chip path
+  scans other records on the same chip for the primary mark before
+  marking the new link. Consequently chip equality alone is not
+  the participation predicate.
+- wlan_mlo_peer_get_primary_peer_link_id_by_ml_peer (0x2bfc78)
+  explicitly requires nonzero slot+0x13 at 0x2bfd64..0x2bfd6c
+  before returning that peer's link ID.
+- The WSI counting helper at 0x2c32b4..0x2c32bc skips nonzero
+  slot+0x13. The upper owner must therefore supply associated,
+  eligible non-primary-marked link records, not all associated
+  records, and not simply all radios other than the primary chip.
+  A secondary link on the primary chip can qualify. A primary-only
+  MLD has an empty participating set and contributes no load.
+
+The validated projection deliberately consumes the explicit qualified
+bitset, rather than inventing eligibility from the radio inventory.
+The production association/MLD callsite must derive it from its actual
+committed primary assignment and group eligibility. This evidence
+resolves the stock predicate; native frontend activation and actual
+firmware behavior remain physical integration work under #420.
+
+## Final hosted qualification
+
+On fdef9935, pinned nightly and managed sccache:
+CE owner 117, primary migration 27, WMI echo 4, WSI load 11;
+159 tests passed, zero failed. Strict all-target/all-feature ath12k
+Clippy passed, including denied warnings, pedantic/nursery,
+panic/unwrap/expect, unsafe and reasoned attribute checks.
