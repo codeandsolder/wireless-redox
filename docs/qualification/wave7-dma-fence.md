@@ -2051,3 +2051,28 @@ This demonstrates powered firmware-side register observation, not
 DMA idleness. Post-OFF diagnostic availability, TQM admission
 control through firmware and the actual interconnect fence remain
 unqualified.
+
+The actual ARM64 Kbuild compiled wireless_ath12k.o and
+ath12k_adapter_check.o successfully (prepared 6.18.64 kernel,
+managed cache). Log: wave7-fence-354-20261210-qrtr-peers/compiler/native-arm64.log.
+
+### Firmware diagnostic after retained host gates
+
+Mode 10 (fw-observe) uses the original stock WLFW session, after
+both OFF/join acknowledgements, CE and UMAC source halts, TCL
+aggregate halt, RXDMA0 gates and all three WBM MLO admission
+stages. It makes no firmware diagnostic write and no ordinary
+UMAC idle request. The first read, IPQ TQM CONTROL 0xa3c000,
+timed out (-110 after 3000 ms). No register value was supplied,
+and the remaining reads were not issued. The experiment does not
+establish whether OFF, host CE join or a later gate prevents
+diagnostic completion.
+
+Candidate 131d0326aea91efc69568a286ce94cf6bb7a83d554ae3e90f6467a559b9c70ab
+from source 40cd7a5a; receipt wave7-fence-354-20261210-fw-observe/cycle.txt
+SHA256 e9d581d87f0a4d20c92f67b15d4e43686b248cf7355961e21e00117d7df90a43.
+Verifier: 11649 complete events, no early coherent frees,
+4 early streaming unmaps and 180 subsequent coherent frees per member.
+Original AP, configuration and boot restored. All three remoteprocs
+running after restoration. Hardware lease released. This is a
+qualified negative observation, not a DMA fence.
