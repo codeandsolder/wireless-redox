@@ -25,7 +25,7 @@ use wireless_ath12k::{
     htt, key_program, mgmt_tx, peer, qmi_session, regulatory, regulatory_policy, ring_io, scan,
     transport::{self, BootIdentity, ControlTicket, Reservation, RetirementError, VifTarget},
     twt_dialog::owner as twt_owner,
-    vdev, wmi_key, wmi_regulatory, wmi_vdev,
+    vdev, wmi_echo, wmi_key, wmi_regulatory, wmi_vdev,
 };
 
 use super::{
@@ -126,6 +126,7 @@ pub(crate) enum PublishError {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Ticket {
     Startup(ControlTicket),
+    Echo(wmi_echo::Ticket),
     Monitor(ControlTicket),
     Ppdu(ControlTicket),
     Regulatory(ControlTicket),
@@ -764,6 +765,61 @@ impl<P: Protocol> Controller<P> {
             mapped,
         )
         .map(Some)
+    }
+
+    /// Map an original read-only WMI echo request outside ingress locking.
+    pub(crate) fn prepare_echo(&self) -> core::result::Result<Pending, PrepareError> {
+        let (pipe, frame) = {
+            let mut ingress = self.shared.ingress.lock();
+            self.admission()?;
+            let transport = ingress.transport_mut()?;
+            let ready = transport
+                .radio_ready()
+                .ok_or(transport::Error::RadioNotReady)?;
+            let pipe = transport
+                .binding(ready.plan().endpoint())
+                .ok_or(transport::Error::UnboundEndpoint)?
+                .tx_pipe;
+            (pipe, transport.prepare_echo()?)
+        };
+        let ticket = frame.ticket();
+        let mapped = self.map(frame.bytes());
+        self.finish_mapping(
+            pipe,
+            Some(Ticket::Echo(ticket)),
+            frame.into_reservation(),
+            mapped,
+        )
+    }
+
+    /// Observe the original reply through the same receive owner.
+    pub(crate) fn echo_state(
+        &self,
+        ticket: wmi_echo::Ticket,
+    ) -> core::result::Result<wmi_echo::State, htc_ingress::Error> {
+        let mut ingress = self.shared.ingress.lock();
+        self.admission()?;
+        Ok(ingress.transport_mut()?.echo_state(ticket))
+    }
+
+    /// Collect the exact firmware reply, releasing the original echo lane.
+    pub(crate) fn take_echo_receipt(
+        &self,
+        ticket: wmi_echo::Ticket,
+    ) -> core::result::Result<Option<wmi_echo::Receipt>, htc_ingress::Error> {
+        let mut ingress = self.shared.ingress.lock();
+        self.admission()?;
+        Ok(ingress.transport_mut()?.take_echo_receipt(ticket))
+    }
+
+    /// Expire only the original published echo if still pending.
+    pub(crate) fn echo_timeout_if_pending(
+        &self,
+        ticket: wmi_echo::Ticket,
+    ) -> core::result::Result<bool, htc_ingress::Error> {
+        let mut ingress = self.shared.ingress.lock();
+        self.admission()?;
+        Ok(ingress.transport_mut()?.echo_timeout_if_pending(ticket))
     }
 
     /// Map an original radio-wide TWT configuration transaction. The
@@ -1990,7 +2046,9 @@ impl<P: Protocol> service::Handler for Controller<P> {
                     | Event::Ppdu { poll_tx_pipe, .. } => poll_tx_pipe,
                     _ => None,
                 };
-                if let Event::CalibrationVersion { poll_tx_pipe } = event {
+                if let Event::Echo { poll_tx_pipe, .. }
+                | Event::CalibrationVersion { poll_tx_pipe } = event
+                {
                     drop(received.owner);
                     self.kick();
                     return Some(poll_tx_pipe);

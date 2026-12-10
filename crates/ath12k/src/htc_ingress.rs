@@ -120,6 +120,13 @@ pub enum Event {
         /// Transmit pipe to poll after dispatch.
         poll_tx_pipe: u8,
     },
+    /// Read-only echo event consumed by the original transport.
+    Echo {
+        /// Matching published receipt, absent for stale/unmatched replies.
+        receipt: Option<crate::wmi_echo::Receipt>,
+        /// Transmit pipe to poll after consumption.
+        poll_tx_pipe: u8,
+    },
     /// Calibration-version response consumed by the original transport.
     CalibrationVersion {
         /// Transmit pipe to poll after consumption.
@@ -243,6 +250,10 @@ impl Event {
                 payload,
                 poll_tx_pipe,
             } => Self::from_regulatory(notice, payload, poll_tx_pipe),
+            Inbound::Echo {
+                receipt,
+                poll_tx_pipe,
+            } => Self::echo_event(receipt, poll_tx_pipe),
             Inbound::CalibrationVersion { poll_tx_pipe } => {
                 Self::CalibrationVersion { poll_tx_pipe }
             }
@@ -394,6 +405,13 @@ impl Event {
         Self::Ppdu {
             payload: Extent::from_payload(if poll_tx_pipe.is_some() { 8 } else { 0 }, bytes),
             header,
+            poll_tx_pipe,
+        }
+    }
+
+    const fn echo_event(receipt: Option<crate::wmi_echo::Receipt>, poll_tx_pipe: u8) -> Self {
+        Self::Echo {
+            receipt,
             poll_tx_pipe,
         }
     }

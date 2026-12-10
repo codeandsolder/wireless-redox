@@ -890,6 +890,30 @@ mod startup_codegen {
         wireless_ath12k::ppdu_telemetry::local::Error,
     > = Controller::inspect_wbe_ppdu_user;
     #[used]
+    static ECHO_PREPARE: fn(&Controller) -> core::result::Result<htc::Pending, htc::PrepareError> =
+        Controller::prepare_echo;
+    #[used]
+    static ECHO_STATE: fn(
+        &Controller,
+        wireless_ath12k::wmi_echo::Ticket,
+    ) -> core::result::Result<
+        wireless_ath12k::wmi_echo::State,
+        htc_ingress::Error,
+    > = Controller::echo_state;
+    #[used]
+    static ECHO_RECEIPT: fn(
+        &Controller,
+        wireless_ath12k::wmi_echo::Ticket,
+    ) -> core::result::Result<
+        Option<wireless_ath12k::wmi_echo::Receipt>,
+        htc_ingress::Error,
+    > = Controller::take_echo_receipt;
+    #[used]
+    static ECHO_TIMEOUT: fn(
+        &Controller,
+        wireless_ath12k::wmi_echo::Ticket,
+    ) -> core::result::Result<bool, htc_ingress::Error> = Controller::echo_timeout_if_pending;
+    #[used]
     static BEACON_PREPARE: fn(
         &Controller,
         wireless_ath12k::wmi_beacon::Template<'_>,
