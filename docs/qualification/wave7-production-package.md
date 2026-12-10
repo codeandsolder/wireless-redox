@@ -1061,3 +1061,27 @@ Evidence: original worker build wr-package-20261210-0856
 artifacts.sha256, c-frame-flags.tsv, provider-closure.json,
 probes.log, probes.modinfo). Retain the fully linked original
 OpenWrt build for the forthcoming actual physical module.
+
+The actual final native-module acceptance command subsequently reached
+target modpost and was rejected for missing MODULE_LICENSE and
+MODULE_DESCRIPTION, as expected while the concrete #354 platform entry
+is absent. The production gate did not emit a qualified module.
+See final-module-gate.log; the hardened gate is f591c171.
+
+The initial top-level package/kernel/linux/compile reached unrelated
+host/userspace dependencies and exceeded the 600-second job limit.
+With the exact target kernel already built, the normal OpenWrt
+package/kernel/linux subdirectory compile recipe (TOPDIR set to the
+same tree) completed successfully. It produced the kernel ABI package
+and all selected in-tree kmod APKs. Seven actual APKs (kernel, QRTR,
+QRTR-MHI, QRTR-SMD, MHI bus, CMAC and crypto-hash) passed signature
+verification against the actual build public key and extraction.
+Each of the six kmod packages has architecture aarch64_cortex-a53 and
+the exact dependency kernel=6.18.64~99023198c9b18a01a96efe13a5b7d7e7-r1.
+The extracted five provider modules independently pass the full ELF
+closure auditor against the same production Module.symvers, exact
+vermagic, dynamic aliases and transport autoload. crypto-hash is a
+built-in provider dependency package, not an additional module.
+Receipts: provider-apk.log, provider-apk-closure.json, *.adb,
+provider-direct-package.log. These are provider packages, not the
+unavailable wireless-redox production APK or a complete firmware image.
