@@ -370,7 +370,6 @@ fn standalone_auth_and_association_comeback() -> Test {
             .map(|(_, drain_or_deadline)| drain_or_deadline),
         Some(5003)
     );
-    assert!(sta.accepts_notice(Notice::Authenticated(id)));
     let wrong = check(Target::single(link(4, 2)?))?;
     assert_eq!(
         sta.associate(id, &wrong, Security::Controlled, None, 4),
@@ -380,12 +379,10 @@ fn standalone_auth_and_association_comeback() -> Test {
         check(sta.associate(id, &target, Security::Controlled, None, 4))?,
         Work::PrepareAssociation,
     )?;
-    assert!(!sta.accepts_notice(Notice::Authenticated(id)));
     let first = assoc_ticket(check(sta.association_prepared(prep, true, 5))?, None)?;
     let body = [1, 0, 30, 0, 0, 0, 56, 5, 3, 255, 255, 255, 255];
     let effect = receive(&mut sta, rx, link_owner.local, link_owner.peer, 1, &body, 6)?;
     assert_eq!(effect.notice, Some(Notice::Comeback(id, u32::MAX)));
-    assert!(sta.accepts_notice(Notice::Comeback(id, u32::MAX)));
     let drain_or_deadline = 4_398_046_517;
     assert_eq!(sta.deadline(), Some((first, drain_or_deadline)));
     assert!(sta.tx_status(first, false, 7).is_err());
@@ -1564,4 +1561,38 @@ fn deadline_delay_uses_wrapping_monotonic_time() {
     assert_eq!(remaining_ms(101, 100), 0);
     assert_eq!(remaining_ms(u64::MAX - 4, 5), 10);
     assert_eq!(remaining_ms(2, u64::MAX - 4), 0);
+}
+
+#[test]
+fn live_notice_admission_tracks_original_phase_and_peer() -> Test {
+    let mut sta = station(true, false)?;
+    let (id, link, install) = connect(
+        &mut sta,
+        request(1, 2, AuthOwner::Open, RequestKind::Connect, Security::Open)?,
+    )?;
+    assert!(!sta.accepts_notice(Notice::Port(id, true)));
+    let effect = check(sta.installed(install, true, 6))?;
+    let associated = some(effect.notice)?;
+    assert!(sta.accepts_notice(associated));
+    assert!(!sta.accepts_notice(Notice::Port(id, true)));
+    let ticket = port(effect, true)?;
+    let opened = some(check(sta.port_result(ticket, true, 8))?.notice)?;
+    assert!(sta.accepts_notice(opened));
+    assert!(!sta.accepts_notice(Notice::Port(id, false)));
+    let (ticket, _) = drain(
+        check(sta.disconnect(id, DisconnectKind::Disassociation, 8, false, 9))?,
+        Cause::Local(DisconnectKind::Disassociation, 8),
+    )?;
+    assert!(!sta.accepts_notice(associated));
+    assert!(!sta.accepts_notice(opened));
+    check(sta.drained(ticket, 10))?;
+    assert!(!sta.accepts_notice(associated));
+    let (new, _, _) = connect(
+        &mut sta,
+        request(3, 4, AuthOwner::Open, RequestKind::Connect, Security::Open)?,
+    )?;
+    assert_ne!(new, id);
+    assert_eq!(sta.admission(source(id, link, 0)), Admission::Closed);
+    assert!(!sta.accepts_notice(associated));
+    Ok(())
 }

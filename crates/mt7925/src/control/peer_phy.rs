@@ -523,19 +523,20 @@ impl InitialPhy {
     /// determines the effective per-peer limit.
     #[must_use = "negotiate only actual receiver capabilities"]
     pub const fn receive_ba(&self, admit: bool) -> wireless_mac80211::rx_ba::Capabilities {
+        use core::num::NonZeroU16;
         use wireless_mac80211::rx_ba::{AggregationMode as Mode, Capabilities};
         let (mode, window) = if self.eht.is_some() {
-            (Some(Mode::Eht), 1024)
+            (Some(Mode::Eht), NonZeroU16::MIN.saturating_add(1023))
         } else if self.he.is_some() {
-            (Some(Mode::He), 256)
+            (Some(Mode::He), NonZeroU16::MIN.saturating_add(255))
         } else if self.ht.is_some() || self.vht.is_some() {
-            (Some(Mode::HtOrS1g), 64)
+            (Some(Mode::HtOrS1g), NonZeroU16::MIN.saturating_add(63))
         } else {
-            (None, 1)
+            (None, NonZeroU16::MIN)
         };
         Capabilities {
             mode,
-            max_window: core::num::NonZeroU16::new(window).unwrap(),
+            max_window: window,
             admit,
             delayed_policy: false,
             encoding: wireless_ieee80211::block_ack::Encoding::Normal,
