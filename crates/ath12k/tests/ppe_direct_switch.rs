@@ -652,12 +652,12 @@ fn tx_mapping_completion_and_dual_fence_use_existing_cookie_pool() -> Result<(),
     assert_eq!(stale.owner.owner, "ordinary");
     trace.borrow_mut().drained = true;
     assert!(check(owner.poll_detach(port))?);
-    let port2 = check(owner.attach(VIF, PROFILE))?;
+    let reopened = check(owner.attach(VIF, PROFILE))?;
     let pending = TxBuffer {
-        port: port2,
+        port: reopened,
         ..buffer("pending")
     };
-    check(owner.lend_tx(port2, pending))?;
+    check(owner.lend_tx(reopened, pending))?;
     check(owner.stop())?;
     let wlan = check(quiescence::fenced(BOOT))?;
     let proof = wlan.quiesced().ok_or("missing WLAN proof")?;
@@ -816,7 +816,7 @@ fn inconsistent_terminal_closes_admission_and_preserves_outstanding_owner() -> R
                 .as_mut()
                 .ok_or("lost owner")?
                 .drain_tx(wlan.quiesced().ok_or("missing proof")?, |packet| {
-                    drained.push(packet.owner)
+                    drained.push(packet.owner);
                 }),
         )?;
         assert_eq!(drained, ["retained"]);
