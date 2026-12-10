@@ -23,7 +23,7 @@ use crate::{
 pub const MLD_BIT: u16 = 1 << 13;
 /// Number of group-wide multi-link peer identifiers supported by the lookup table.
 pub const MLD_COUNT: usize = 256;
-const HARDWARE_LINKS: usize = 16;
+pub(crate) const HARDWARE_LINKS: usize = 16;
 
 /// Failure to validate peer identity, resources, state, or firmware ownership.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -187,7 +187,7 @@ pub struct Snapshot {
     pub phase: Phase,
     /// Firmware association has completed.
     pub associated: bool,
-    /// A prepared or published operation retains the lane.
+    /// A prepared or published operation or station migration retains the lane.
     pub busy: bool,
     /// Exact published operation, if any.
     pub awaiting: Option<Ticket>,
@@ -222,6 +222,36 @@ struct Station {
     mld: Option<u16>,
     links: [Option<NonZeroU16>; HARDWARE_LINKS],
     deleting: bool,
+    primary: Option<LinkId>,
+    migration: Option<Migration>,
+}
+
+/// The station owns a single migration admission gate. Only its original
+/// generation can inspect the original fenced routes or release the gate.
+#[derive(Clone, Copy, Debug)]
+struct Migration {
+    generation: NonZeroU64,
+    destination: LinkId,
+}
+
+/// Exact participating hardware links and physical boot identities.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MigrationMembers {
+    pub(crate) links: u16,
+    pub(crate) boots: [Option<BootIdentity>; MAX_DEVICES],
+}
+
+/// Exclusive, prevalidated publication of the committed primary and gate.
+pub(crate) struct MigrationFinish<'a> {
+    station: &'a mut Station,
+    primary: LinkId,
+}
+
+impl MigrationFinish<'_> {
+    pub(crate) const fn commit(self) {
+        self.station.primary = Some(self.primary);
+        self.station.migration = None;
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -867,6 +897,14 @@ impl<'a> Registry<'a> {
             .ok_or(Error::UnknownStation)
     }
 
+    fn station_mut(&mut self, id: StationId) -> Result<&mut Station, Error> {
+        self.stations
+            .get_mut(index(id.slot))
+            .and_then(|slot| slot.0.as_mut())
+            .filter(|station| station.id == id)
+            .ok_or(Error::UnknownStation)
+    }
+
     fn link(&self, id: LinkId) -> Result<&Link, Error> {
         self.links
             .get(index(id.slot))
@@ -970,6 +1008,8 @@ impl<'a> Registry<'a> {
             mld,
             links: [None; HARDWARE_LINKS],
             deleting: false,
+            primary: None,
+            migration: None,
         });
         if let Some(raw) = mld {
             self.by_mld[usize::from(raw)] = Some(slot);
@@ -1015,7 +1055,7 @@ impl<'a> Registry<'a> {
         if parent.deleting {
             return Err(Error::WrongPhase);
         }
-        if self.partner_referenced(parent, spec.hardware_link) {
+        if parent.migration.is_some() || self.partner_referenced(parent, spec.hardware_link) {
             return Err(Error::Busy);
         }
         if parent.links[usize::from(spec.hardware_link)].is_some()
@@ -1080,6 +1120,9 @@ impl<'a> Registry<'a> {
     ) -> Result<Prepared, Error> {
         let link = self.link(id)?;
         let station = self.station(link.station)?;
+        if station.migration.is_some() {
+            return Err(Error::Busy);
+        }
         if link.phase != Phase::Reserved || station.deleting {
             return Err(Error::WrongPhase);
         }
@@ -1103,6 +1146,9 @@ impl<'a> Registry<'a> {
     /// # Errors
     /// Stale incarnation, wrong phase, busy lane or invalid wire target.
     pub fn prepare_delete(&mut self, id: LinkId, dst: &mut [u8]) -> Result<Prepared, Error> {
+        if self.station(self.link(id)?.station)?.migration.is_some() {
+            return Err(Error::Busy);
+        }
         let link = self.link_mut(id)?;
         if link.phase != Phase::DeletePending {
             return Err(Error::WrongPhase);
@@ -1240,6 +1286,9 @@ impl<'a> Registry<'a> {
     ) -> Result<Prepared, Error> {
         let link = self.link(id)?;
         let station = self.station(link.station)?;
+        if station.migration.is_some() {
+            return Err(Error::Busy);
+        }
         if !matches!(link.phase, Phase::Mapped | Phase::Live) || station.deleting {
             return Err(Error::WrongPhase);
         }
@@ -1295,6 +1344,9 @@ impl<'a> Registry<'a> {
     pub(crate) fn validate_publication(&self, ticket: Ticket) -> Result<Phase, Error> {
         self.validate_unpublished(ticket)?;
         let link = self.link(ticket.link)?;
+        if self.station(link.station)?.migration.is_some() {
+            return Err(Error::Busy);
+        }
         match (link.phase, ticket.operation) {
             (Phase::Reserved, Operation::Create) => {
                 if self.station(link.station)?.deleting {
@@ -1359,10 +1411,11 @@ impl<'a> Registry<'a> {
     /// Unknown or replaced link.
     pub fn snapshot(&self, id: LinkId) -> Result<Snapshot, Error> {
         let link = self.link(id)?;
+        let migrating = self.station(link.station)?.migration.is_some();
         Ok(Snapshot {
             phase: link.phase,
             associated: link.associated,
-            busy: link.pending.is_some(),
+            busy: migrating || link.pending.is_some(),
             awaiting: link
                 .pending
                 .filter(|pending| pending.published)
@@ -1373,7 +1426,7 @@ impl<'a> Registry<'a> {
                         serial,
                     })
                 }),
-            retirable: link.pending.is_none()
+            retirable: !migrating && link.pending.is_none()
                 && (link.phase == Phase::Reserved
                     || (link.phase == Phase::Unmapped && link.delete_ack)),
         })
@@ -1383,10 +1436,13 @@ impl<'a> Registry<'a> {
     /// The caller can allocate and publish hardware queue owners first.
     ///
     /// # Errors
-    /// Peer mapping absent, stale or already being deleted.
+    /// Peer mapping absent, stale, migrating or already being deleted.
     pub fn mapped_link(&self, id: LinkId) -> Result<Resolved, Error> {
         let link = self.link(id)?;
         let station = self.station(link.station)?;
+        if station.migration.is_some() {
+            return Err(Error::Busy);
+        }
         if station.deleting || !matches!(link.phase, Phase::Mapped | Phase::Live) {
             return Err(Error::WrongPhase);
         }
@@ -1615,6 +1671,9 @@ impl<'a> Registry<'a> {
     pub fn activate(&mut self, id: LinkId) -> Result<(), Error> {
         let link = *self.link(id)?;
         let station = self.station(link.station)?;
+        if station.migration.is_some() {
+            return Err(Error::Busy);
+        }
         if station.deleting || link.phase != Phase::Mapped || link.pending.is_some() {
             return Err(Error::WrongPhase);
         }
@@ -1645,8 +1704,16 @@ impl<'a> Registry<'a> {
     /// Resolve an exact link incarnation selected by a live VIF association.
     ///
     /// # Errors
-    /// Rejects deleted, replaced, unmapped or inactive links.
+    /// Rejects deleted, replaced, unmapped, inactive or migrating links.
     pub fn live_link(&self, id: LinkId) -> Result<Resolved, Error> {
+        let link = self.link(id)?;
+        if self.station(link.station)?.migration.is_some() {
+            return Err(Error::Busy);
+        }
+        self.live_identity(id)
+    }
+
+    fn live_identity(&self, id: LinkId) -> Result<Resolved, Error> {
         let link = self.link(id)?;
         let origin = Origin {
             device: link.spec.device,
@@ -1654,7 +1721,7 @@ impl<'a> Registry<'a> {
             link: Some(link.spec.hardware_link),
             pdev: Some(link.spec.pdev),
         };
-        let resolved = self.resolve(origin, link.map.ok_or(Error::MissingMap)?.peer)?;
+        let resolved = self.resolve_identity(origin, link.map.ok_or(Error::MissingMap)?.peer)?;
         if resolved.link != id {
             return Err(Error::MetadataMismatch);
         }
@@ -1664,8 +1731,16 @@ impl<'a> Registry<'a> {
     /// Resolve a live link by device-local peer ID or MLD ID and source link.
     ///
     /// # Errors
-    /// Rejects stale firmware epochs, incomplete topology and inactive links.
+    /// Rejects stale firmware epochs, incomplete topology, inactive or migrating links.
     pub fn resolve(&self, origin: Origin, peer: u16) -> Result<Resolved, Error> {
+        let resolved = self.resolve_identity(origin, peer)?;
+        if self.station(resolved.station)?.migration.is_some() {
+            return Err(Error::Busy);
+        }
+        Ok(resolved)
+    }
+
+    fn resolve_identity(&self, origin: Origin, peer: u16) -> Result<Resolved, Error> {
         self.check_boot(origin.device, origin.boot)?;
         let slot = if peer & MLD_BIT == 0 {
             self.by_link[self.link_index(origin.device, peer)?].ok_or(Error::UnknownLink)?
@@ -1740,6 +1815,9 @@ impl<'a> Registry<'a> {
         mut visit: impl FnMut(Resolved),
     ) -> Result<(), Error> {
         let station = self.station(id)?;
+        if station.migration.is_some() {
+            return Err(Error::Busy);
+        }
         if station.deleting {
             return Err(Error::WrongPhase);
         }
@@ -1756,6 +1834,183 @@ impl<'a> Registry<'a> {
                 map.peer,
             )?);
         }
+        Ok(())
+    }
+
+    /// Bind an independently established primary once. Subsequent callers
+    /// cannot replace the original primary outside a fenced migration.
+    pub(crate) fn bind_primary(&mut self, route: Resolved) -> Result<(), Error> {
+        if route.mld.is_none() || self.live_link(route.link)? != route || !self.associated(route.link)? {
+            return Err(Error::WrongPhase);
+        }
+        let station = self.station_mut(route.station)?;
+        if station.primary.is_some_and(|primary| primary != route.link) {
+            return Err(Error::WrongOperation);
+        }
+        station.primary = Some(route.link);
+        Ok(())
+    }
+
+    pub(crate) fn primary_route(&self, station: StationId) -> Result<Resolved, Error> {
+        let primary = self.station(station)?.primary.ok_or(Error::MissingMap)?;
+        let route = self.live_link(primary)?;
+        if !self.associated(primary)? {
+            return Err(Error::WrongPhase);
+        }
+        Ok(route)
+    }
+
+    pub(crate) fn reserve_migration(
+        &mut self,
+        old: Resolved,
+        new: Resolved,
+    ) -> Result<(NonZeroU64, MigrationMembers), Error> {
+        if self.primary_route(old.station)? != old
+            || self.live_link(new.link)? != new
+            || old.station != new.station
+            || old.link == new.link
+        {
+            return Err(Error::WrongOperation);
+        }
+        // A station-wide migration cannot overlap any topology or control
+        // change, including one on a third participating link.
+        let slots = self.station(old.station)?.links;
+        let mut members = MigrationMembers {
+            links: 0,
+            boots: [None; MAX_DEVICES],
+        };
+        for slot in slots.iter().flatten() {
+            let link = self.links[index(*slot)].0.ok_or(Error::UnknownLink)?;
+            if link.phase != Phase::Live || !self.associated(link.id)? {
+                return Err(Error::Busy);
+            }
+            if link.serial == u64::MAX {
+                return Err(Error::Exhausted);
+            }
+            members.links |= 1u16 << link.spec.hardware_link;
+            members.boots[usize::from(link.spec.device)] = Some(link.spec.vif.radio.boot);
+        }
+        let generation = self.generations.next()?;
+        self.station_mut(old.station)?.migration = Some(Migration {
+            generation,
+            destination: new.link,
+        });
+        // Previously captured TX route evidence must not become valid again
+        // after commit, withdrawal or rollback, even if a link is unchanged.
+        // All links and serial increments were checked before closing the gate.
+        for slot in slots.iter().flatten() {
+            if let Some(link) = self.links[index(*slot)].0.as_mut() {
+                link.serial += 1;
+            }
+        }
+        Ok((generation, members))
+    }
+
+    fn migration(&self, station: StationId, generation: NonZeroU64) -> Result<&Station, Error> {
+        let station = self.station(station)?;
+        if station.migration.is_none_or(|migration| migration.generation != generation) {
+            return Err(Error::WrongOperation);
+        }
+        Ok(station)
+    }
+
+    // Original identity remains inspectable for fence evidence even if an
+    // unexpected unmap or deletion closed this link. Slot and mapping reuse
+    // are prohibited while the station's migration gate remains held.
+    pub(crate) fn migration_identity(
+        &self,
+        station: StationId,
+        generation: NonZeroU64,
+        id: LinkId,
+    ) -> Result<Resolved, Error> {
+        let owner = self.migration(station, generation)?;
+        let link = self.link(id)?;
+        if link.station != station
+            || owner.links[usize::from(link.spec.hardware_link)] != Some(id.slot)
+        {
+            return Err(Error::WrongOperation);
+        }
+        let map = link.map.ok_or(Error::MissingMap)?;
+        if self.by_link[self.link_index(link.spec.device, map.peer)?] != Some(id.slot) {
+            return Err(Error::MetadataMismatch);
+        }
+        Ok(Resolved {
+            station,
+            link: id,
+            spec: link.spec,
+            boot: link.spec.vif.radio.boot,
+            peer: map,
+            mld: owner.mld,
+        })
+    }
+
+    pub(crate) fn migration_route(
+        &self,
+        station: StationId,
+        generation: NonZeroU64,
+        link: LinkId,
+    ) -> Result<Resolved, Error> {
+        let original = self.migration_identity(station, generation, link)?;
+        let route = self.live_identity(link)?;
+        if route != original || !self.associated(link)? {
+            return Err(Error::WrongPhase);
+        }
+        Ok(route)
+    }
+
+    pub(crate) fn migration_live(
+        &self,
+        station: StationId,
+        generation: NonZeroU64,
+    ) -> Result<(), Error> {
+        let owner = self.migration(station, generation)?;
+        for slot in owner.links.iter().flatten() {
+            let link = self.links[index(*slot)].0.ok_or(Error::UnknownLink)?;
+            self.migration_route(station, generation, link.id)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish_migration(
+        &mut self,
+        station: StationId,
+        generation: NonZeroU64,
+        route: Resolved,
+    ) -> Result<MigrationFinish<'_>, Error> {
+        let owner = self.migration(station, generation)?;
+        if owner.primary != Some(route.link)
+            && !owner.migration.is_some_and(|m| m.destination == route.link)
+        {
+            return Err(Error::WrongOperation);
+        }
+        if self.migration_route(station, generation, route.link)? != route {
+            return Err(Error::WrongOperation);
+        }
+        Ok(MigrationFinish {
+            station: self.station_mut(station)?,
+            primary: route.link,
+        })
+    }
+
+    pub(crate) fn retire_migration(
+        &mut self,
+        station: StationId,
+        generation: NonZeroU64,
+        proof: &Quiesced,
+    ) -> Result<(), Error> {
+        let owner = self.migration(station, generation)?;
+        for slot in owner.links.iter().flatten() {
+            let link = self.links[index(*slot)].0.ok_or(Error::UnknownLink)?;
+            if !proof.contains(link.spec.vif.radio.boot) {
+                return Err(Error::WrongBoot);
+            }
+        }
+        let owner = self.station_mut(station)?;
+        // Reset retirement is terminal for this station. Do not reopen
+        // packet lookup while the individual peer owners are still present.
+        owner.deleting = true;
+        owner.primary = None;
+        owner.migration = None;
         Ok(())
     }
 
@@ -1876,7 +2131,8 @@ impl<'a> Registry<'a> {
         {
             return Err(Error::WrongPhase);
         }
-        if self.partner_referenced(self.station(link.station)?, link.spec.hardware_link) {
+        let station = self.station(link.station)?;
+        if station.migration.is_some() || self.partner_referenced(station, link.spec.hardware_link) {
             return Err(Error::Busy);
         }
         self.retire_link(link)
@@ -1916,6 +2172,9 @@ impl<'a> Registry<'a> {
             return Err(Error::WrongBoot);
         }
         let station = self.station(link.station)?;
+        if station.migration.is_some() {
+            return Err(Error::Busy);
+        }
         let mask = 1u16 << link.spec.hardware_link;
         let dependencies = station.links;
         for slot in dependencies.iter().flatten() {
@@ -1949,6 +2208,9 @@ impl<'a> Registry<'a> {
         self.links[index(link.id.slot)].0 = None;
         if let Some(station) = self.stations[index(link.station.slot)].0.as_mut() {
             station.links[usize::from(link.spec.hardware_link)] = None;
+            if station.primary == Some(link.id) {
+                station.primary = None;
+            }
         }
         Ok(())
     }
@@ -1974,7 +2236,7 @@ impl<'a> Registry<'a> {
         if !station.deleting {
             return Err(Error::WrongPhase);
         }
-        if station.links.iter().any(Option::is_some) {
+        if station.migration.is_some() || station.links.iter().any(Option::is_some) {
             return Err(Error::Busy);
         }
         if let Some(raw) = station.mld {
