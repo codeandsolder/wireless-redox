@@ -310,8 +310,8 @@ check_kbuild_module() (
     test -f "$original" && test ! -L "$original" &&
         test "$(modinfo -F name "$original")" = "$module" ||
         fail 'incorrect linked Kbuild module identity'
-    llvm-objcopy --dump-section ".note.gnu.build-id=$scratch/kbuild.note" "$original" /dev/null
-    llvm-objcopy --dump-section ".note.gnu.build-id=$scratch/apk.note" "$packaged" /dev/null
+    llvm-objcopy --dump-section ".note.gnu.build-id=$scratch/kbuild.note" "$original" /dev/null || fail "missing original linked build ID"
+    llvm-objcopy --dump-section ".note.gnu.build-id=$scratch/apk.note" "$packaged" /dev/null || fail "missing packaged build ID"
     if ! { test -s "$scratch/kbuild.note" && cmp -s "$scratch/kbuild.note" "$scratch/apk.note"; }; then
         fail 'packaged module lost or changed its linked build ID'
     fi
