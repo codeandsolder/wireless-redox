@@ -95,7 +95,7 @@ impl Mailbox {
             pin_init!(Self {
                 epoch,
                 state <- Lock::new(
-                    State { closed: false, free, ready, progress: Progress::default(), drains: DrainSet::new(), ingress: Sequencer::new(epoch, clock) },
+                    State { closed: false, free, ready, progress: Progress::default(), drains: DrainSet::new(), ingress: Sequencer::new(*epoch, clock) },
                     kernel::c_str!("mt7925-inbox"),
                     kernel::static_lock_class!(),
                 ),
