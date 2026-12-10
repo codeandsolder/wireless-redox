@@ -288,3 +288,54 @@ Evidence and smoke harness: qualification-20261205-genl/twt-342-20261210/native-
 Wyse was leased by #378 when the build finished; no hardware action
 was taken. The probe must be rebuilt from the exact recorded tree and
 patch for the next exclusive lease. #312 remains the association gate.
+
+## Physical guarded BSS observation and exact native packet receipt — 2026-12-10 19:38 Warsaw
+
+The original read-only disconnected-BSS probe has now executed on
+physical Wyse, under exclusive lease DmrwFEDI. Exact source was the
+merged tree ff9511fe2b88062bb67559ae5da51329c0c1414a, TWT d54799ce
+and #360 5249af05, with the original diagnostic probe patch and
+compile-only serial-aware codegen references. Native Kbuild/modpost
+and exact ABI manifest passed; all 2709 measured frames below 2048 B
+(maximum 2040 B). Module SHA256
+57080366c204a606f19154dab4bd7b54cf2daf9cde69a7e2f57c51c3b81e6059.
+The actual native device boot acknowledged the receive-only regulatory
+transaction. The guarded image hashes and both live firmware dispatch
+checks passed on each sample. Original interface WCID 19, BSS 0,
+device generation 1; both paired samples match. Four raw 40-byte rows
+were byte-identical:
+0000000000000000000000000000000067452301000000000000ef000810230226be09e0ffff00ff
+(row SHA256 da38c757812938a1a1b8fb3d6fa804a227e4e6e4784c2a00e75b0350930fd239).
+Agreement flag 0, flow selectors ff/ff, count 0; this is a disconnected
+idle observation, not an installed agreement or atomic firmware snapshot.
+
+The general interface smoke reached FIRST_BIND_PASS but later returned
+EOPNOTSUPP on the old association frontend's interface operation.
+Native unbind/reset completed with MCU 1, other RX 0, rejected 0,
+terminal 0, faulted false. Both preflight and final stock/firmware
+verification passed, restored 7.4.0-rc1-2-cachyos-rc, wired route
+10.1.0.128 from 10.1.0.221 via eno1, original firmware SHA256
+8eb46014d2a6b4124472eee7476d995008a6f40b1daffef87eb42f30d98699e1
+(patch) and
+23ff53b4bb639b30481e2e06bb1688569ad1ba971b897936db539882abfbd120
+(RAM). No persistent installation record was created. Lease released
+after exact stock verification. Physical log SHA256
+0a86625b24a2ea60f204af62440b7b2fe1e6c0472af9bc036be3bf2b93893b15.
+Receipts: qualification-20261205-genl/twt-342-20261210/packet-serial-20261210-1911/
+(source.txt, force-twt-codegen.patch, module.sha256, stack.log,
+abi-before.log, abi-after.log, physical.log, physical/).
+
+Shared packet lifecycle now distinguishes logical Reserved,
+Private(serial), Visible(serial), and Retired(serial). Binding and
+private discard require the original native slot; rollback alone
+does not release that slot. Wrong receipts cannot release another
+packet or authorize a later agreement installation. The pure
+MT7925 HostPacket bridge matches the actual management_tx::Receipt's
+original link, action class, clear-key policy and exact frame body;
+the native owner still owns the DMA/PID terminal join. It borrows
+the original setup or teardown, not a second protocol state.
+The actual production station reservation, publication and terminal
+callback integration and admitted S1G ingress remain #360/#312
+gated; handoff #360 comment 7596568358. The bridge and original
+MCU receive-origin fixture require the #360 associated-action
+and ingress APIs; validate against the exact combined tree.
