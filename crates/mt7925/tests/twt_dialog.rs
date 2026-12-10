@@ -1595,6 +1595,13 @@ mod exchange {
         (epoch, packet)
     }
 
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum OwnerGate {
+        Reject,
+        Rollback,
+        Publish,
+    }
+
     pub fn exercise_owner_gate<
         A: AsRef<[Slot]> + AsMut<[Slot]>,
         R: AsRef<[wireless_mt7925::twt_dialog::owner::ReceiptSlot]>
@@ -1604,13 +1611,14 @@ mod exchange {
         prepared: &Prepared,
         registry: &Registry,
         current: Option<&Associated>,
-        admitted: bool,
+        expected: OwnerGate,
     ) -> TestResult {
         let owner = RefCell::new(owner);
         let mut wire = Wire {
             frames: VecDeque::from([frame(EPOCH, 1, 1, 2, &[0x14, 0, 0, 0, 0, 0, 0, 0])]),
             ..Wire::default()
         };
+        wire.mcu.0.fail_barrier.set(expected == OwnerGate::Rollback);
         run(&mut wire, EPOCH, |transport| {
             let result = (*prepared).exchange(
                 transport,
@@ -1622,14 +1630,17 @@ mod exchange {
                 },
                 |join| owner.borrow_mut().join_command(join),
             );
-            if admitted {
+            if expected == OwnerGate::Publish {
                 assert_eq!(checked(result)?.prepared(), *prepared);
             } else {
                 assert!(result.is_err_and(|error| error.definitely_unpublished()));
             }
             Ok(())
         })?;
-        assert_eq!(wire.mcu.0.doorbells.get(), usize::from(admitted));
+        assert_eq!(
+            wire.mcu.0.doorbells.get(),
+            usize::from(expected == OwnerGate::Publish)
+        );
         Ok(())
     }
 
@@ -3066,6 +3077,7 @@ fn actual_native_management_receipt_owns_setup_until_original_terminal_join() ->
 // slot together, including callbacks arriving in either physical order.
 mod owner_integration {
     use super::*;
+    use exchange::OwnerGate;
     use wireless_mt7925::{
         management_tx::{Receipt, Slot as NativeSlot},
         twt_dialog::owner::{Ingress, Owner as DeviceOwner, ReceiptSlot, SetupRequest},
@@ -3175,6 +3187,21 @@ mod owner_integration {
             )
         }
 
+        fn publish(&mut self, prepared: &Prepared) -> TestResult {
+            use wireless_mt7925::twt_dialog::owner::CommandAdmission;
+            let current = match checked(self.owner.command_admission(prepared.ticket()))? {
+                CommandAdmission::Live(_) => Some(&self.associated),
+                CommandAdmission::Cleanup => None,
+            };
+            exchange::exercise_owner_gate(
+                &mut self.owner,
+                prepared,
+                &self.registry,
+                current,
+                OwnerGate::Publish,
+            )
+        }
+
         fn install(&mut self, flow: u8) -> TestResult<twt::Id> {
             let ticket = self.start(flow)?;
             let (receipt, frame) = self.reserve(ticket)?;
@@ -3191,6 +3218,7 @@ mod owner_integration {
             assert_eq!(self.finish(receipt, true)?, ticket);
             let prepared = checked(self.owner.setup_command(ticket.id(), &self.registry))?
                 .ok_or("missing candidate")?;
+            self.publish(&prepared)?;
             // Independent installation proof, not an ACK.
             checked(self.owner.complete(
                 ticket,
@@ -3232,6 +3260,7 @@ mod owner_integration {
         let prepared =
             checked(f.owner.setup_command(first.id(), &f.registry))?.ok_or("missing candidate")?;
         assert_eq!(prepared.record().bytes()[11], 3);
+        f.publish(&prepared)?;
         checked(f.owner.complete(
             first,
             Completion::Applied(prepared.candidate().ok_or("candidate")?),
@@ -3286,13 +3315,33 @@ mod owner_integration {
         assert_eq!(f.finish(receipt, true)?, ticket);
         let prepared =
             checked(f.owner.setup_command(ticket.id(), &f.registry))?.ok_or("missing candidate")?;
-        exchange::exercise_owner_gate(&mut f.owner, &prepared, &f.registry, None, false)?;
+        let result = Completion::Applied(prepared.candidate().ok_or("candidate")?);
+        assert_eq!(f.owner.complete(ticket, result), Err(Error::Action));
+        exchange::exercise_owner_gate(
+            &mut f.owner,
+            &prepared,
+            &f.registry,
+            None,
+            OwnerGate::Reject,
+        )?;
         exchange::exercise_owner_gate(
             &mut f.owner,
             &prepared,
             &f.registry,
             Some(&f.associated),
-            true,
+            OwnerGate::Rollback,
+        )?;
+        assert_eq!(f.owner.complete(ticket, result), Err(Error::Action));
+        assert_eq!(
+            checked(f.owner.setup_command(ticket.id(), &f.registry))?,
+            Some(prepared)
+        );
+        exchange::exercise_owner_gate(
+            &mut f.owner,
+            &prepared,
+            &f.registry,
+            Some(&f.associated),
+            OwnerGate::Publish,
         )?;
         checked(f.owner.complete(
             ticket,
@@ -3312,9 +3361,15 @@ mod owner_integration {
             &delete,
             &f.registry,
             Some(&f.associated),
-            false,
+            OwnerGate::Reject,
         )?;
-        exchange::exercise_owner_gate(&mut f.owner, &delete, &f.registry, None, true)?;
+        exchange::exercise_owner_gate(
+            &mut f.owner,
+            &delete,
+            &f.registry,
+            None,
+            OwnerGate::Publish,
+        )?;
         checked(
             f.owner
                 .complete(remove, Completion::Applied(Applied::Terminated)),
@@ -3397,6 +3452,12 @@ mod owner_integration {
             u8::try_from(id.storage_index()).map_err(|_| "index")?
         );
         assert_eq!(delete.record().bytes()[11], 3);
+        assert_eq!(
+            f.owner
+                .complete(ticket, Completion::Applied(Applied::Terminated)),
+            Err(Error::Action)
+        );
+        f.publish(&delete)?;
         checked(
             f.owner
                 .complete(ticket, Completion::Applied(Applied::Terminated)),
@@ -3437,12 +3498,9 @@ mod owner_integration {
             NEGOTIATION_TIME,
             nz(100),
         ))?;
-        assert_eq!(
-            checked(f.owner.prepare_delete(remove, &f.registry))?
-                .record()
-                .bytes()[11],
-            1
-        );
+        let delete = checked(f.owner.prepare_delete(remove, &f.registry))?;
+        assert_eq!(delete.record().bytes()[11], 1);
+        f.publish(&delete)?;
         checked(
             f.owner
                 .complete(remove, Completion::Applied(Applied::Terminated)),
@@ -3453,7 +3511,13 @@ mod owner_integration {
             NEGOTIATION_TIME,
             nz(100),
         ))?;
-        checked(f.owner.prepare_delete(pause, &f.registry))?;
+        let delete = checked(f.owner.prepare_delete(pause, &f.registry))?;
+        assert_eq!(
+            f.owner
+                .complete(pause, Completion::Applied(Applied::Paused)),
+            Err(Error::Action)
+        );
+        f.publish(&delete)?;
         checked(
             f.owner
                 .complete(pause, Completion::Applied(Applied::Paused)),
@@ -3471,6 +3535,23 @@ mod owner_integration {
         let record = checked(f.owner.prepare_resume(resume, &f.registry, target))?;
         assert_eq!(record.record().bytes()[11], 2);
         assert_eq!(record.record().target_tsf(), target.ticks);
+        let other_target = Stamp {
+            ticks: target.ticks + 1024,
+            ..target
+        };
+        let other = checked(f.owner.prepare_resume(resume, &f.registry, other_target))?;
+        assert_ne!(other.record(), record.record());
+        assert_eq!(
+            f.owner
+                .complete(resume, Completion::Applied(Applied::Resumed(target))),
+            Err(Error::Action)
+        );
+        f.publish(&record)?;
+        assert_eq!(
+            f.owner
+                .complete(resume, Completion::Applied(Applied::Resumed(other_target))),
+            Err(Error::Action)
+        );
         checked(
             f.owner
                 .complete(resume, Completion::Applied(Applied::Resumed(target))),
@@ -3479,6 +3560,47 @@ mod owner_integration {
             f.owner.authority().view(second).ok_or("lost second")?.state,
             State::Active
         );
+        Ok(())
+    }
+    #[test]
+    fn paused_termination_uses_confirmed_absence_but_still_requires_peer_close() -> TestResult {
+        let mut f = Fixture::new()?;
+        let id = f.install(1)?;
+        let pause =
+            checked(
+                f.owner
+                    .begin_firmware_action(id, Action::Pause, NEGOTIATION_TIME, nz(100)),
+            )?;
+        let delete = checked(f.owner.prepare_delete(pause, &f.registry))?;
+        f.publish(&delete)?;
+        checked(
+            f.owner
+                .complete(pause, Completion::Applied(Applied::Paused)),
+        )?;
+        let terminate = checked(f.owner.begin_local_teardown(
+            id,
+            &f.associated,
+            &f.registry,
+            NEGOTIATION_TIME,
+            nz(100),
+        ))?;
+        let (receipt, frame) = f.reserve(terminate)?;
+        f.arm(receipt, &frame)?;
+        assert_eq!(
+            f.owner
+                .complete(terminate, Completion::Applied(Applied::Terminated)),
+            Err(Error::Action)
+        );
+        assert_eq!(f.finish(receipt, true)?, terminate);
+        assert_eq!(
+            f.owner.prepare_delete(terminate, &f.registry),
+            Err(Error::Action)
+        );
+        checked(
+            f.owner
+                .complete(terminate, Completion::Applied(Applied::Terminated)),
+        )?;
+        assert!(f.owner.drained());
         Ok(())
     }
 }

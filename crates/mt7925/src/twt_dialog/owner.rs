@@ -6,8 +6,8 @@ use wireless_mac80211::{
     pmf,
     telemetry::{Clock, Stamp},
     twt::{
-        self, Action, Agreement, Applied, Authority, Completion, Features, Flow, Id, Key,
-        PacketStage, Slot, Ticket, wire,
+        self, Action, Agreement, Applied, Authority, CommandStage, Completion, Features, Flow, Id,
+        Key, PacketStage, Slot, Ticket, wire,
     },
 };
 
@@ -99,6 +99,9 @@ struct Context {
     host: Option<HostAction>,
     // Exact accepted wire record, also needed for a later confirmed resume.
     setup: Option<Prepared>,
+    // Expected application of the one exact MCU publication. The shared
+    // authority still owns its Armed/AwaitingProof lifecycle.
+    published: Option<Applied>,
 }
 
 /// Caller-owned auxiliary storage, indexed only by the original authority ID.
@@ -216,7 +219,10 @@ impl<A: AsRef<[Slot]> + AsMut<[Slot]>, R: AsRef<[ReceiptSlot]> + AsMut<[ReceiptS
         };
         match self.authority.view(id) {
             None => slot.0 = None,
-            Some(view) if view.pending.is_none() => context.host = None,
+            Some(view) if view.pending.is_none() => {
+                context.host = None;
+                context.published = None;
+            }
             Some(_) => {}
         }
     }
@@ -270,6 +276,7 @@ impl<A: AsRef<[Slot]> + AsMut<[Slot]>, R: AsRef<[ReceiptSlot]> + AsMut<[ReceiptS
                 associated: *associated,
                 host: Some(HostAction::Setup(dialog)),
                 setup: None,
+                published: None,
             })
         };
         match create() {
@@ -621,27 +628,92 @@ impl<A: AsRef<[Slot]> + AsMut<[Slot]>, R: AsRef<[ReceiptSlot]> + AsMut<[ReceiptS
         if let Some(current) = current {
             current.validate(registry)?;
         }
-        gate.commit(&mut self.authority, registry, now)
+        let ticket = gate.ticket();
+        let context = Self::context_mut(&mut self.receipts, ticket.id())?;
+        let view = self.authority.view(ticket.id()).ok_or(Error::Stale)?;
+        let pending = view
+            .pending
+            .filter(|pending| pending.ticket == ticket)
+            .ok_or(Error::Stale)?;
+        if context.published.is_some() {
+            return Err(Error::Action);
+        }
+        // The exact expected result is retained at the physical producer,
+        // never merely when preparing a candidate. Resume must use the
+        // original accepted setup encoding, not an independently built row.
+        let expected = match (pending.action, gate.prepared.candidate()) {
+            (Action::Setup(_), Some(result @ Applied::Setup { .. }))
+                if context.setup.as_ref() == Some(&gate.prepared) =>
+            {
+                result
+            }
+            (Action::Resume(_), Some(result @ Applied::Resumed(target)))
+                if context.setup.is_some_and(|setup| {
+                    gate.prepared.record() == setup.record().retime(target)
+                }) =>
+            {
+                result
+            }
+            (Action::Pause, None) => Applied::Paused,
+            (Action::Terminate, None) => Applied::Terminated,
+            _ => return Err(Error::Action),
+        };
+        gate.commit(&mut self.authority, registry, now)?;
+        // The existing exclusive owner borrow spans the producer gate.
+        // This context cannot disappear during the actual doorbell.
+        context.published = Some(expected);
+        Ok(())
     }
 
     /// Join the original MCU waiter without interpreting its ACK as installation.
     /// # Errors
     /// Foreign or missing original command ownership.
     pub fn join_command(&mut self, join: CommandJoin) -> Result<(), twt::Error> {
-        join.apply(&mut self.authority)
+        let ticket = join.ticket();
+        let context =
+            Self::context_mut(&mut self.receipts, ticket.id()).map_err(|_| twt::Error::Stale)?;
+        join.apply(&mut self.authority)?;
+        if self
+            .authority
+            .view(ticket.id())
+            .and_then(|view| view.pending)
+            .is_some_and(|pending| pending.ticket == ticket && pending.command.is_none())
+        {
+            // Actual unpublished rollback only. Independent uncertainty
+            // (including expiration or peer close) stays in the authority.
+            context.published = None;
+        }
+        Ok(())
     }
 
     /// Consume independently established original operation evidence.
+    ///
+    /// Applied evidence must match the exact joined, possibly visible MCU
+    /// command. The only command-free termination is an already paused
+    /// agreement whose table was independently confirmed absent by pause.
+    /// In either case the caller still supplies actual peer/table evidence,
+    /// never a generic firmware result ACK.
     /// # Errors
     /// Foreign receipt, unresolved transport or mismatched actual result.
     pub fn complete(&mut self, ticket: Ticket, outcome: Completion) -> Result<(), Error> {
         let context = self.context(ticket.id())?;
-        if let Completion::Applied(result @ Applied::Setup { .. }) = outcome
-            && !context.setup.is_some_and(|prepared| {
-                prepared.ticket() == ticket && prepared.candidate() == Some(result)
-            })
-        {
-            return Err(Error::Action);
+        let view = self.authority.view(ticket.id()).ok_or(Error::Stale)?;
+        let pending = view
+            .pending
+            .filter(|pending| pending.ticket == ticket)
+            .ok_or(Error::Stale)?;
+        if let Completion::Applied(result) = outcome {
+            let published = pending.command == Some(CommandStage::AwaitingProof)
+                && context.published == Some(result);
+            let paused_termination = result == Applied::Terminated
+                && pending.action == Action::Terminate
+                && view.state == twt::State::Paused
+                && view.closing
+                && pending.command.is_none()
+                && context.published.is_none();
+            if !published && !paused_termination {
+                return Err(Error::Action);
+            }
         }
         self.authority
             .complete(ticket, outcome)
