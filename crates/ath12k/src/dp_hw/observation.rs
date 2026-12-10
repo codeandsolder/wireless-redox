@@ -302,7 +302,7 @@ pub struct BlockIdleObservation {
     pub before: IdleControl,
     /// Common idle signals.
     pub signals: u32,
-    /// Actual REO SM_ALL_IDLE word, not the owner-check address.
+    /// Actual REO `SM_ALL_IDLE` word, not the owner-check address.
     pub reo_idle: u32,
     /// REO idle-sequence states, kept raw until state meanings are known.
     pub reo_states: [u32; 2],
@@ -395,12 +395,8 @@ impl BlockIdleObservation {
     pub const fn wbm_status(&self) -> Option<WbmIdleStatus> {
         if self.wbm_status & !0x17_ffff == 0 && self.wbm_sequence & !0x3f == 0 {
             Some(WbmIdleStatus {
-                producer_rings_idle: self.wbm_status & 0x1000 != 0,
-                consumer_rings_idle: self.wbm_status & 0x2000 != 0,
-                application_idle: self.wbm_status & 0x4000 != 0,
-                all_idle: self.wbm_status & 0x8000 != 0,
-                in_idle: self.wbm_sequence & 0x10 != 0,
-                release_ring_not_empty: self.wbm_sequence & 0x20 != 0,
+                status: self.wbm_status,
+                sequence: self.wbm_sequence,
             })
         } else {
             None
@@ -408,7 +404,7 @@ impl BlockIdleObservation {
     }
 }
 
-/// Decoded REO SM_ALL_IDLE register.
+/// Decoded REO `SM_ALL_IDLE` register.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ReoIdleStatus {
     /// Internal state-machine idle aggregate.
@@ -422,16 +418,116 @@ pub struct ReoIdleStatus {
 /// Decoded WBM idle group and sequence indicators.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WbmIdleStatus {
+    status: u32,
+    sequence: u32,
+}
+
+impl WbmIdleStatus {
     /// All producer rings report idle.
-    pub producer_rings_idle: bool,
+    #[must_use]
+    pub const fn producer_rings_idle(self) -> bool {
+        self.status & 0x1000 != 0
+    }
     /// All consumer rings report idle.
-    pub consumer_rings_idle: bool,
+    #[must_use]
+    pub const fn consumer_rings_idle(self) -> bool {
+        self.status & 0x2000 != 0
+    }
     /// Application logic reports idle.
-    pub application_idle: bool,
+    #[must_use]
+    pub const fn application_idle(self) -> bool {
+        self.status & 0x4000 != 0
+    }
     /// Overall WBM idle aggregate.
-    pub all_idle: bool,
+    #[must_use]
+    pub const fn all_idle(self) -> bool {
+        self.status & 0x8000 != 0
+    }
     /// Idle sequence reached idle.
-    pub in_idle: bool,
+    #[must_use]
+    pub const fn in_idle(self) -> bool {
+        self.sequence & 0x10 != 0
+    }
     /// The release ring is not empty.
-    pub release_ring_not_empty: bool,
+    #[must_use]
+    pub const fn release_ring_not_empty(self) -> bool {
+        self.sequence & 0x20 != 0
+    }
+}
+
+/// Original powered REO queue-descriptor block information.
+///
+/// Both Wave7 variants expose the whole-cache block bit and four independent
+/// address-block resources here. A block observation is neither cache-flush
+/// completion nor a DMA fence; correlate it with the original command ring.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReoCacheBlock {
+    boot: BootIdentity,
+    word: u32,
+}
+
+impl ReoCacheBlock {
+    /// Read the exact block-information register through the original mapping.
+    ///
+    /// # Errors
+    /// An inaccessible or unavailable register rejects the sample.
+    pub fn read<E>(
+        boot: BootIdentity,
+        mut read: impl FnMut(Register) -> Result<u32, E>,
+    ) -> Result<Self, Error<E>> {
+        Ok(Self {
+            boot,
+            word: super::peer::word(&mut read, REO_BASE + 0xd48)?,
+        })
+    }
+
+    /// Original device boot.
+    #[must_use]
+    pub const fn boot(self) -> BootIdentity {
+        self.boot
+    }
+
+    /// Raw block-information word, including any unexpected reserved bits.
+    #[must_use]
+    pub const fn raw(self) -> u32 {
+        self.word
+    }
+
+    /// Whole-cache block indication, only for the documented register layout.
+    #[must_use]
+    pub const fn entire_blocked(self) -> Option<bool> {
+        if self.word & !0x1f == 0 {
+            Some(self.word & 0x10 != 0)
+        } else {
+            None
+        }
+    }
+
+    /// Exact address-resource-valid mask, independent of the whole-cache bit.
+    #[must_use]
+    pub const fn address_resources(self) -> Option<u32> {
+        if self.word & !0x1f == 0 {
+            Some(self.word & 0xf)
+        } else {
+            None
+        }
+    }
+
+    /// Compare with the pre-command state. Require the same powered boot,
+    /// a fresh whole-cache block and unchanged address-block resources.
+    #[must_use]
+    pub fn held_since(self, original: Self) -> bool {
+        self.boot == original.boot
+            && original.entire_blocked() == Some(false)
+            && self.entire_blocked() == Some(true)
+            && self.address_resources() == original.address_resources()
+    }
+
+    /// Require the original valid unblocked state on the same powered boot.
+    #[must_use]
+    pub fn restored_to(self, original: Self) -> bool {
+        self.boot == original.boot
+            && original.entire_blocked() == Some(false)
+            && self.word == original.word
+    }
 }

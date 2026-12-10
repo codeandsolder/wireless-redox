@@ -308,7 +308,7 @@ fn actual_idle_control_receipt_distinguishes_request_from_idle() -> Result<(), S
 fn block_idle_capture_uses_actual_chip_layout_and_exposes_residuals() -> Result<(), String> {
     use wireless_ath12k::{
         ce_hw::Chip,
-        dp_hw::observation::{BlockIdleObservation, ReoIdleStatus, WbmIdleStatus},
+        dp_hw::observation::{BlockIdleObservation, ReoIdleStatus},
     };
 
     let capture = include_str!("fixtures/wave7-umac-block-idle.txt");
@@ -365,17 +365,13 @@ fn block_idle_capture_uses_actual_chip_layout_and_exposes_residuals() -> Result<
             assert_eq!(observed.tqm_control, 0);
             assert_eq!(observed.tqm_sources, 0xfefe_f3ff);
             assert_eq!(observed.tqm_sequence, expected_sequence);
-            assert_eq!(
-                observed.wbm_status(),
-                Some(WbmIdleStatus {
-                    producer_rings_idle: false,
-                    consumer_rings_idle: false,
-                    application_idle: true,
-                    all_idle: false,
-                    in_idle: false,
-                    release_ring_not_empty: false,
-                })
-            );
+            let wbm = observed.wbm_status().ok_or("invalid WBM status")?;
+            assert!(!wbm.producer_rings_idle());
+            assert!(!wbm.consumer_rings_idle());
+            assert!(wbm.application_idle());
+            assert!(!wbm.all_idle());
+            assert!(!wbm.in_idle());
+            assert!(!wbm.release_ring_not_empty());
             assert_eq!(observed.before, observed.after);
             assert_eq!(
                 observed.before.request_override,

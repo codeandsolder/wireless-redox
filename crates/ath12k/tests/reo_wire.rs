@@ -454,3 +454,84 @@ fn physical_entire_cache_flush_failure_is_correlated_not_retirement() -> Result<
     }
     Ok(())
 }
+
+#[test]
+fn reversible_whole_cache_command_sequence_preserves_address_blocks() -> Result<(), TestError> {
+    use wireless_ath12k::dp_hw::observation::ReoCacheBlock;
+
+    let boot = BootIdentity {
+        device: NonZeroU64::MIN,
+        generation: NonZeroU64::MIN,
+    };
+    let stale = BootIdentity {
+        generation: NonZeroU64::new(2).ok_or(TestError::Stage)?,
+        ..boot
+    };
+    let sample = |identity, word| {
+        ReoCacheBlock::read(identity, |register| {
+            if register.offset == 0xa3_8d48 {
+                Ok(word)
+            } else {
+                Err(())
+            }
+        })
+        .map_err(|_| TestError::Stage)
+    };
+    // These are simulated command-success observations, not a physical
+    // success claim. The actual failed experiment is replayed separately.
+    let original = sample(boot, 0x5)?;
+    let blocked = sample(boot, 0x15)?;
+    assert!(!sample(boot, 0x14)?.held_since(original));
+    assert!(!sample(stale, 0x15)?.held_since(original));
+    assert!(!sample(boot, 0x35)?.held_since(original));
+    assert!(!blocked.restored_to(original));
+    let backend = Backend::default();
+    let mut pending: [Option<Pending<Command>>; 3] = core::array::from_fn(|_| None);
+    let source = Source::new(Geometry::new(3, 48)?, backend.clone());
+    let mut ring = CommandRing::new(boot, &mut Some((source, pending.as_mut_slice())))?;
+    let flush = Command::FlushEntireCache;
+    let number = ring
+        .stage(flush.kind(), Some(flush), 0, |backend, slot, header| {
+            Backend::write(backend, slot, &flush.encode(header)?).map_err(TestError::from)
+        })
+        .map_err(|_| TestError::Stage)?;
+    let success = reo_wire::decode_status(&make_status(number.get(), flush.kind(), 0, 0))?;
+    assert_eq!(ring.publish(), 1);
+    backend.consume_published();
+    assert_eq!(ring.refresh()?, 1);
+    assert!(matches!(
+        ring.complete(stale, success),
+        Err(reo::Error::WrongBoot)
+    ));
+    let completion = ring.complete(boot, success)?;
+    assert_eq!(completion.owner, flush);
+    assert_eq!(completion.status.outcome(), Outcome::Success);
+    assert!(blocked.held_since(original));
+
+    let unblock = Command::UnblockEntireCache;
+    let number = ring
+        .stage(unblock.kind(), Some(unblock), 1, |backend, slot, header| {
+            Backend::write(backend, slot, &unblock.encode(header)?).map_err(TestError::from)
+        })
+        .map_err(|_| TestError::Stage)?;
+    let wrong = reo_wire::decode_status(&make_status(number.get(), flush.kind(), 0, 0))?;
+    let success = reo_wire::decode_status(&make_status(number.get(), unblock.kind(), 0, 2))?;
+    assert!(matches!(
+        ring.complete(boot, success),
+        Err(reo::Error::UnpublishedStatus)
+    ));
+    assert_eq!(ring.publish(), 1);
+    backend.consume_published();
+    assert_eq!(ring.refresh()?, 1);
+    assert!(matches!(
+        ring.complete(boot, wrong),
+        Err(reo::Error::UnmatchedStatus)
+    ));
+    let completion = ring.complete(boot, success)?;
+    assert_eq!(completion.owner, unblock);
+    assert_eq!(completion.status.outcome(), Outcome::Success);
+    assert!(!sample(boot, 4)?.restored_to(original));
+    assert!(!sample(stale, 5)?.restored_to(original));
+    assert!(sample(boot, 5)?.restored_to(original));
+    Ok(())
+}

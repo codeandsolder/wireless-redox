@@ -285,6 +285,25 @@ mod linux {
         })
     }
 
+    /// Whole-cache block readbacks on both original powered radios.
+    pub(crate) fn observe_group_reo_cache_block(
+        owners: [&Owner; 2],
+        firmware: [&UserPd; 2],
+    ) -> Result<[dp_hw::observation::ReoCacheBlock; 2]> {
+        validate_group(firmware[0], firmware[1])?;
+        for (owner, member) in owners.into_iter().zip(firmware) {
+            validate_powered_member(owner, member)?;
+        }
+        firmware[0].with_powered_group(firmware[1], || {
+            let first = owners[0].with(|armed| armed.fixed_mapping()?.observe_reo_cache_block())?;
+            let second = owners[1].with(|armed| armed.fixed_mapping()?.observe_reo_cache_block())?;
+            if first.boot() != owners[0].boot() || second.boot() != owners[1].boot() {
+                return Err(EINVAL);
+            }
+            Ok([first, second])
+        })
+    }
+
     /// Firmware-owned inter-radio WBM inventory, not a drain witness.
     pub(crate) fn observe_powered_wbm(
         owner: &Owner,
@@ -779,7 +798,7 @@ mod linux {
 #[cfg(not(test))]
 pub(crate) use linux::{
     Observation, PoweredCe, observe, observe_group_peer_admission, observe_group_tqm,
-    observe_group_tqm_cache, observe_group_tqm_prefetch, observe_group_umac_block_idle, observe_group_umac_idle, observe_group_wbm, observe_powered_ce, observe_powered_reo_inputs,
+    observe_group_reo_cache_block, observe_group_tqm_cache, observe_group_tqm_prefetch, observe_group_umac_block_idle, observe_group_umac_idle, observe_group_wbm, observe_powered_ce, observe_powered_reo_inputs,
     observe_powered_umac,
     observe_powered_wbm,
 };

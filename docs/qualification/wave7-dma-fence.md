@@ -1870,7 +1870,7 @@ both leases released.
 
 During the real held request on both chips, common 0xa400dc = 0,
 candidate TQM SM-state words 0xa3c458..0xa3c464 = 0,
-candidate REO SM_ALL_IDLE at 0xa3a058 = 0. No positive
+REO word at 0xa3a058 = 0 (SM_ALL_IDLE on IPQ5332 only; QCN6432 uses 0xa3a060, see exact-header correction below). No positive
 interpretation of those candidate state words is asserted.
 Common actual idle signals remain 0x14, so command-ring nonempty
 indications alone do not account for the sequencer failure.
@@ -2361,7 +2361,10 @@ For comparison only, the older Qualcomm QCA6490 generated
 reo_flush_cache.h specifies whole-cache flush implicitly blocks the
 cache until an unblock-cache command; the other flags are ignored.
 Do not assume bit 13 is required or infer Wave7 support from that
-older layout. Exact Wave7 reasons for execution failure remain unknown.
+older layout. The subsequently recovered exact QSDK13 headers confirm
+this block/unblock contract and correct the declared command length
+to 40 bytes (see below). The physical reason for execution failure
+remains unconfirmed.
 The 0xa38d74 register is configuration, not a count of pending cache
 entries. The next investigation should resolve exact aggregate
 idle-request progression, REO command prerequisites and remaining WBM
@@ -2450,7 +2453,7 @@ request 0x7de, original FSM control 1 and response override 0. While
 the common FSM remained zero, raw interface 0x00030000 -> 0x00030608
 -> 0x00030000; TQM/REO idle bits stayed absent (signal 0x14) through
 2000 polls. WBM retained 0x174fff and sequence 0; REO aggregate sample
-zero. TQM idle sequence log changed on both radios (IPQ5332 0xa3e0a0,
+zero on both exact chip-specific offsets (see correction below). TQM idle sequence log changed on both radios (IPQ5332 0xa3e0a0,
 QCN6432 0xa3e0a8; the 8-byte layout shift is corroborated by the
 0x71d1e1a1 reset pattern and exact firmware cache-buffer accesses).
 The normal sequencer after mux restoration again stalled at 0x11.
@@ -2466,10 +2469,12 @@ Mode 24: both exact installed firmware images contain an entire-cache
 command writing value 3 to TQM 0xa3e038 (PD1 b0080638 and PD2
 d0088008). Candidate completion layout from public QCN9224-v2:
 0xa3e044 DONE bit 0, error bits 9:10, busy bit 11 and count bits
-12:21; the command address is corroborated, completion layout is not.
-The two firmware cache buffer selectors/data differ by 8 bytes
-(PD1 0xa3e04c/50; PD2 0xa3e054/58); do not assume alternate
-0xa3e04c is a completion register on either chip.
+12:21; the command address was corroborated at the time. The exact
+QSDK13 QCA5332/QCN6432 headers subsequently confirm the completion
+layout. The two firmware prefetch buffer selectors/data differ by 8
+bytes (PD1 0xa3e04c/50; PD2 0xa3e054/58). Cache-buffer selectors/data
+are PD1 0xa3e054/58 and PD2 0xa3e05c/60. The historical alternate
+0xa3e04c word is not a completion register on either chip.
 
 | Member | Original cfg/status/alternate/empty | Immediate cfg/status | After attempted restore cfg/status/alternate |
 |---|---|---|---|
@@ -2494,7 +2499,7 @@ Native IdleSequencer observation 046ca092 (mode 22 fixture),
 largest new frame 608 B (group callback), mapping 208 B. Recovered
 expired worker cache observer in bcf4ed99 on current main;
 8 focused tests passed, strict Clippy passed after doc formatting.
-Cache observer brackets candidate configuration/status reads and
+Cache observer brackets configuration/status reads and
 binds comparisons to the original chip/boot. It is not a cache
 or fabric drain witness.
 
@@ -2790,3 +2795,100 @@ Wave7 was actively held by #404's UART-free coldboot negative trial
 during this work; no conflicting physical access attempted.
 Physical IRQ delivery, actual host reset callbacks and an independent
 held terminal DMA fence remain distinct qualification requirements.
+
+### Exact Wave7 REO descriptor and idle-register correction (2026-12-10)
+
+Recovered generated QCA5332 and QCN6432 hardware definitions from
+QSDK13 firmware-api d6cea55b254ce1d500d7c44b569825b5af2ec6fe,
+hw/qca5332 and hw/qcn6432. The selected original headers, including
+reo_flush_cache.h, reo_unblock_cache.h, both corresponding status
+headers, reo_get_queue_stats*, reo_update_rx_reo_queue*, tlv_hdr.h
+and wcss_seq_hwioreg_umac.h, are retained under Acer
+/home/jan/firmware/wave7/research/20261210-dbr-sounding/.
+The UMAC HWIO header SHA256 values are respectively
+96ec5272953b9a4ee5fcf57f95e6cccb3cfaaf06b2dc5543cd0467e3f308aaac
+and e5a88b8c10efe4ef77d1150cf0c7ad66ebcbc8bc1a954b7004e69f92e70265cd.
+Matching host-cmn 4bc763707049adeb4d0161900b86e88cc48af033,
+hal_be_reo.c:365-375, declares the entire struct size in the TLV.
+
+Both variants use 8-byte TLV headers, 40-byte REO command bodies
+(including the trailing 32-bit TLV64 padding) and 104-byte status
+bodies for the supported families. Ring strides remain 48/112.
+The native queue update and flush lengths were previously 36;
+the native encoder now uses 40 for all supported commands, and
+the status-ring decoder requires the exact 104-byte body.
+Mode 21's actual command 0x9236 now differs from the correct
+0xa236 only in its declared length. The archived failure remains
+a failure, not proof that the short length caused it. No successful
+physical flush has been recorded.
+
+Both exact generated flush headers specify that FLUSH_ENTIRE_CACHE
+(bit 14) leaves the whole cache blocked until explicit unblock;
+the other flags are ignored. Native tag 284 (0xa238 with 40-byte
+body) encodes whole-cache unblock_type=1. Status tag 288 must
+match the original published slot and boot; success must also
+carry subtype 1 and no error. REO_R0_QUEUE_DESC_BLOCK_INFO at
+0xa38d48 has valid mask 0x1f, bit 4 whole-cache blocked, low
+four bits address-resource valid mask. Both mode 21 samples were
+zero. Native readback distinguishes these indications and verifies
+the same boot and unchanged address resources when comparing
+a fresh block or restoration.
+
+Exact per-chip diagnostics, device-relative addresses:
+
+| Register | IPQ5332 | QCN6432 |
+|---|---:|---:|
+| REO SM_ALL_IDLE | 0xa3a058 | 0xa3a060 |
+| REO idle-state words | 0xa3a0a0/a4 | 0xa3a0a8/ac |
+| TQM misc debug control | 0xa3e05c | 0xa3e064 |
+| TQM CCMN_IDLE | 0xa3e074 | 0xa3e07c |
+| TQM idle sequence log | 0xa3e0a0 | 0xa3e0a8 |
+
+The mode 23 receipt provides all of these words before, during and
+after the mux request. Both REO SM_ALL_IDLE words were zero:
+internal state machines and idle sequence were not idle although
+entrance rings reported empty (bit 2 clear). QCN6432 0xa3a058 is
+the owner-check address low word, not an idle indication.
+The two REO state-word pairs remained [0x40000000,0] and [0,0x10].
+TQM CCMN_IDLE stayed 0xfefef3ff; the respective sequence logs moved
+0x71d1e1a1 -> 0x71d1f346 -> 0x71d10848 and
+0x71d1e1a1 -> 0x71d16d3c -> 0x71d1ba8e.
+WBM 0x174fff establishes all application logic idle (bit 14) but
+not all producer rings (bit 12), consumer rings (bit 13), or
+aggregate idle (bit 15). Its idle sequence word remained zero.
+The physical fixture preserves 168 sequential register samples
+from the actual mode 23 receipt; no atomicity is inferred.
+Native BlockIdleObservation binds this decoding to the original
+chip/boot and brackets the common controller configuration.
+
+Both exact TQM generated headers identify 0xa3e038 as flush
+configuration, 0xa3e044 as flush status (DONE bit 0, error 9:10,
+BUSY 11, count 12:21) and 0xa3e030 as empty-line counters. The
+historical alternate 0xa3e04c is the IPQ prefetch-buffer selector
+or QCN owner-check address high. It is removed from the native
+cache-status observation, not treated as a second completion.
+The mode 24/25/26 findings of no fresh completion are unchanged.
+
+Controlled physical retest requirements, not a passed result:
+stop admission and retain all original DMA/IRQ/firmware owners,
+serialize both original command and status rings, snapshot the
+block-information words and verify whole-cache blocks initially
+clear. Publish exact 0xa236 once per member with a distinct
+pending slot owner. Require the exact tag-287 104-byte matching
+success and observe bit 4 set with low four bits unchanged.
+For every successfully blocked member, publish 0xa238 through
+the same retained ring, match tag 288 and subtype 1, and verify
+the original block-information word restored. Never convert a
+timeout, stale status, wrong subtype, partial pair or ambiguous
+MMIO readback to retirement authority. If restoration is uncertain,
+retain owners and use independently qualified physical reset.
+The earlier stock teardown would release coherent allocations
+after a failed restore; it is not an adequate positive-path
+rollback for a newly successful whole-cache block. The test
+must be integrated with a retained recovery owner, not simply
+repeat mode 21 with a changed TLV word.
+
+No physical replay attempted while #404 owns the Wave7 staging
+and restoration lease. The native command/status and readback
+primitives are ready for a retained-owner integration; the
+physical retest and terminal group isolation remain unqualified.

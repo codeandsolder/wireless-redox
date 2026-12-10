@@ -888,6 +888,17 @@ impl Mapping {
         Ok(observed)
     }
 
+    /// Sample whole-cache and address-resource REO blocks without changing them.
+    pub(super) fn observe_reo_cache_block(&self) -> Result<dp_hw::observation::ReoCacheBlock> {
+        self.verify_fixed_windows()?;
+        let observed = dp_hw::observation::ReoCacheBlock::read(self.boot, |register| {
+            self.read_register(register)
+        })
+        .map_err(peer_observation_error)?;
+        self.verify_fixed_windows()?;
+        Ok(observed)
+    }
+
     /// Sample firmware-owned WBM MLO rings through the original mapping.
     pub(super) fn observe_wbm(&self) -> Result<dp_hw::wbm::Observation> {
         self.verify_fixed_windows()?;

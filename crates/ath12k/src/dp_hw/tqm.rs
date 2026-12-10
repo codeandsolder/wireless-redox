@@ -183,64 +183,60 @@ impl HeldPair {
 
 /// Raw TQM cache register sample from the firmware-exact flush experiment.
 ///
-/// The command offset is known from Wave7 firmware. The completion fields
-/// are a candidate layout, not a qualified cache or interconnect fence.
+/// QSDK13 QCA5332 and QCN6432 generated HWIO headers define these fields.
+/// A completion indication is not a cache or interconnect fence.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CacheStatus {
     /// Entire-cache request configuration.
     pub config: u32,
-    /// Candidate completion, busy, error and count fields.
+    /// Completion, busy, error and count fields.
     pub status: u32,
-    /// Separate status word whose semantics remain unqualified.
-    pub alternate: u32,
     /// Raw empty-count register (not proof that descriptors have drained).
     pub empty: u32,
 }
 
 impl CacheStatus {
-    /// All decoded words fit the candidate register layout. In particular,
+    /// All decoded words fit the exact whole-cache register layout. In particular,
     /// a hardware error is never evidence of a fresh completion.
     #[must_use]
-    pub const fn candidate_valid(self) -> bool {
+    pub const fn valid(self) -> bool {
         self.config & !3 == 0
             && self.status & !0x3fff_ffff == 0
             && self.status & 0x600 == 0
             && self.empty & !0x000f_ffff == 0
-            && self.alternate != u32::MAX
-            && self.alternate != 0xdead_c0de
     }
 
-    /// The candidate DONE bit is high and BUSY is low.
+    /// The DONE bit is high and BUSY is low.
     /// This can be true before any request has been submitted.
     #[must_use]
-    pub const fn candidate_done(self) -> bool {
-        self.candidate_valid() && self.status & 0x801 == 1
+    pub const fn done(self) -> bool {
+        self.valid() && self.status & 0x801 == 1
     }
 
     /// The entire-cache selection remains visible in configuration.
     /// It does not imply the hardware accepted or completed a flush.
     #[must_use]
     pub const fn request_selected(self) -> bool {
-        self.candidate_valid() && self.config & 2 != 0
+        self.valid() && self.config & 2 != 0
     }
 
-    /// Candidate activity relative to the original ready sample.
+    /// Activity relative to the original ready sample.
     /// A permanently high DONE bit and unchanged count are insufficient.
-    /// Neither the alternate word nor the empty count proves completion.
+    /// The empty count does not prove completion.
     #[must_use]
     pub const fn activity_since(self, original: Self) -> bool {
-        original.candidate_done()
+        original.done()
             && original.config == 0
-            && self.candidate_valid()
+            && self.valid()
             && self.request_selected()
-            && (!self.candidate_done() || (self.status ^ original.status) & 0x003f_f000 != 0)
+            && (!self.done() || (self.status ^ original.status) & 0x003f_f000 != 0)
     }
 
-    /// The original configuration and candidate ready state have returned.
+    /// The original configuration and ready state have returned.
     /// This is a restoration observation, not a flush result.
     #[must_use]
     pub const fn restored_to(self, original: Self) -> bool {
-        original.candidate_done() && self.candidate_done() && self.config == original.config
+        original.done() && self.done() && self.config == original.config
     }
 }
 
@@ -258,7 +254,7 @@ pub struct CacheObservation {
 }
 
 impl CacheObservation {
-    /// Sample the four accessible cache words and recheck configuration
+    /// Sample the three cache words and recheck configuration
     /// and status to detect an inconsistent sequential observation.
     ///
     /// # Errors
@@ -272,7 +268,6 @@ impl CacheObservation {
         let sample = CacheStatus {
             config: word(0x2038)?,
             status: word(0x2044)?,
-            alternate: word(0x204c)?,
             empty: word(0x2030)?,
         };
         Ok(Self {
@@ -302,10 +297,10 @@ impl CacheObservation {
         self.sample
     }
 
-    /// Stable, candidate-valid configuration and status at both ends.
+    /// Stable, valid configuration and status at both ends.
     #[must_use]
     pub const fn stable(&self) -> bool {
-        self.sample.candidate_valid()
+        self.sample.valid()
             && self.config_after == self.sample.config
             && self.status_after == self.sample.status
     }
@@ -320,7 +315,7 @@ impl CacheObservation {
             && self.sample.activity_since(original.sample)
     }
 
-    /// Verify restoration independently of candidate activity.
+    /// Verify restoration independently of activity.
     #[must_use]
     pub fn restored_to(&self, original: &Self) -> bool {
         self.same_origin(original)
