@@ -733,3 +733,43 @@ register samples and SHA256SUMS. HIF is a global operation, not
 a qualified per-WCID event fence. The firmware's RX-ring capacity
 predicate is not proof of ring emptiness or exclusion of deferred
 publication; no WCID reuse authority is granted by this evidence.
+
+### Recovered native module and event namespace regression (2026-12-10)
+
+The archived control chain through 5a0e4ade was recovered onto
+fa26e1c5. The physical scan capture contains 316 solicited unified
+result headers (event 1, options 2) and 105 unsolicited scan
+headers (event 14, options 6); the HIF capture uses event 3,
+options 6. Event ID and sequence alone are insufficient to
+identify the unified namespace. The native HIF, scan/ROC,
+CNM and CQM dispatchers now reject legacy namespace collisions;
+the legacy coredump and unified firmware assertion routes use
+their actual distinct option bits. The station and HIF layout
+authorities are installed together in the boot owner.
+
+Production module 65e8703d52cb501f162e260fc53b01626bd70731
+SHA256 12c3e3d953d1c79c4de57c471fc3e93aa623c29eecace54be5869847e2ca2df1
+built and passed modpost against the original physical Wyse
+6.18.64-wireless-redox-wyse ABI. All original ABI input hashes
+matched before and after the build. Rust maximum frames:
+module 1944, MT7925 968, mac80211 1688 bytes (2048 limit).
+Focused boot/transport/CNM/CQM tests on c167a2bc passed 66
+cases, one unchanged external-firmware fixture ignored, strict
+all-target MT7925 Clippy passed. The intervening commit changes
+only the independent regression test, not the module.
+
+Physical qualification under the exclusive Wyse scheduler lease
+at 06:28--06:31 Warsaw: exact firmware hashes and original
+stock state verified, one-shot boot of the qualified native
+kernel, two real native PCI firmware boots, 110 natural scan
+completions and 36 deliberate aborts across 2.4/5/6 GHz,
+140 sequence exercise cycles, two unbinds, rebind and final
+module unload. Both retirement records reported faulted false.
+Original stock kernel 7.4.0-rc1-2-cachyos-rc and wired
+management were reverified before releasing the lease.
+
+Evidence: mt7925-control-360-20261208/recovered-native-20261210-c167a2bc
+(raw physical bind log, module and source identities, verified
+stock/native states, stack report and SHA256SUMS). This
+requalifies native receive-only discovery, not association,
+encrypted TX or the general per-WCID event fence.
