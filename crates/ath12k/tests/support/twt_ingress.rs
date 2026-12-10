@@ -598,13 +598,13 @@ mod dialog_publication {
         fn prepare(
             &mut self,
             peers: &Registry<'_>,
-            submission: Submission,
+            submission: &Submission,
         ) -> Test<(ControlTicket, [Option<HtcSend<u32>>; 1])> {
             let frame = check(self.transport.prepare_twt_dialog(
                 &self.dialogs,
                 &self.authority,
                 peers,
-                submission,
+                *submission,
             ))?;
             let ticket = frame.ticket();
             let len = check(u16::try_from(frame.bytes().len()))?;
@@ -665,7 +665,7 @@ mod dialog_publication {
             ))
         }
 
-        fn publish(&mut self, peers: &mut Registry<'_>, submission: Submission) -> Test {
+        fn publish(&mut self, peers: &mut Registry<'_>, submission: &Submission) -> Test {
             let (ticket, mut pending) = self.prepare(peers, submission)?;
             let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
             let mut tx = check(Tx::new(&mut Some((
@@ -700,7 +700,7 @@ mod dialog_publication {
             let mut f = Fixture::new(peers)?;
             let submission = f.setup(peers, 0, 1)?;
             let dialog = submission.dialog();
-            let (ticket, mut pending) = f.prepare(peers, submission)?;
+            let (ticket, mut pending) = f.prepare(peers, &submission)?;
             let early = f.observe(dialog, 0x3e003, 0x2dd, &[0])?;
             assert_eq!(f.dialogs.candidate(early), None);
             let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
@@ -786,14 +786,89 @@ mod dialog_publication {
     }
 
     #[test]
+    fn twt_dialog_publication_rechecks_authority_and_returns_unpublished_credits() -> Test {
+        with_peer_registry(|peers| {
+            let mut f = Fixture::new(peers)?;
+            let submission = f.setup(peers, 0, 1)?;
+            let before = f.transport.available(f.endpoint);
+            let (ticket, mut pending) = f.prepare(peers, &submission)?;
+            let after = f.transport.available(f.endpoint);
+            assert!(after < before);
+            // The original authority can expire during asynchronous mapping.
+            check(f.authority.expire(Stamp {
+                clock: HOST,
+                ticks: 2_000_000_000,
+            }))?;
+            let mut submitted = false;
+            let result = f.transport.publish_twt_dialog(
+                &mut f.dialogs,
+                &f.authority,
+                peers,
+                ticket,
+                |_, _| submitted = true,
+            );
+            assert!(result.is_err());
+            assert!(!submitted);
+            let reservation = pending[0].take().ok_or("pending")?.reservation;
+            check(f.transport.cancel(reservation, Some(peers)))?;
+            assert_eq!(f.transport.available(f.endpoint), before);
+            check(f.dialogs.cancel(&mut f.authority, submission))?;
+            assert!(f.authority.drained());
+            let next = f.setup(peers, 0, 2_000_000_001)?;
+            assert_eq!(next.dialog(), submission.dialog());
+            assert_ne!(next.ticket(), submission.ticket());
+            Ok(())
+        })
+    }
+
+    fn drained_devices(
+        boot: wireless_ath12k::transport::BootIdentity,
+    ) -> Test<wireless_ath12k::platform_lifecycle::Recovery> {
+        use super::super::quiescence;
+        use wireless_ath12k::platform_lifecycle::Phase;
+        let mut recovery = check(quiescence::fenced(boot))?;
+        while recovery.phase() == Phase::DrainOwners {
+            check(recovery.advance(&mut quiescence::Mock))?;
+        }
+        Ok(recovery)
+    }
+
+    #[test]
+    fn twt_dialog_retirement_requires_exact_boot_and_closed_authority() -> Test {
+        with_peer_registry(|peers| {
+            let mut f = Fixture::new(peers)?;
+            let submission = f.setup(peers, 0, 1)?;
+            f.publish(peers, &submission)?;
+            check(f.dialogs.timeout(&mut f.authority, submission))?;
+            let wrong = drained_devices(super::super::STALE.boot)?;
+            let right = drained_devices(PIPE.boot)?;
+            let proof = right.devices_drained().ok_or("group fence")?;
+            assert!(f.dialogs.retire_fenced(&mut f.authority, &proof).is_err());
+            f.authority.close();
+            let wrong_proof = wrong.devices_drained().ok_or("foreign group fence")?;
+            assert!(
+                f.dialogs
+                    .retire_fenced(&mut f.authority, &wrong_proof)
+                    .is_err()
+            );
+            let mut foreign = check(Authority::new(nz(103), HOST, [Slot::EMPTY; 2]))?;
+            assert!(f.dialogs.retire_fenced(&mut foreign, &proof).is_err());
+            assert!(!f.authority.drained());
+            check(f.dialogs.retire_fenced(&mut f.authority, &proof))?;
+            assert!(f.authority.drained());
+            Ok(())
+        })
+    }
+
+    #[test]
     fn twt_dialog_namespace_keeps_independent_pending_and_retired_handles() -> Test {
         with_peer_registry(|peers| {
             let mut f = Fixture::new(peers)?;
             let first = f.setup(peers, 0, 1)?;
-            f.publish(peers, first)?;
+            f.publish(peers, &first)?;
             check(f.dialogs.timeout(&mut f.authority, first))?;
             let second = f.setup(peers, 1, 2)?;
-            f.publish(peers, second)?;
+            f.publish(peers, &second)?;
             assert_ne!(first.dialog(), second.dialog());
             let second_result = f.observe(second.dialog(), 0x3e003, 0x2dd, &[0])?;
             f.finish(
@@ -813,7 +888,7 @@ mod dialog_publication {
                 first.ticket().id().storage_index()
             );
             assert_ne!(third.dialog(), first.dialog());
-            f.publish(peers, third)?;
+            f.publish(peers, &third)?;
             assert_eq!(f.dialogs.candidate(old_result), None);
             let duplicate = f.observe(first.dialog(), 0x3e003, 0x2dd, &[0])?;
             assert_eq!(f.dialogs.candidate(duplicate), None);
@@ -841,7 +916,7 @@ mod dialog_publication {
                 },
             ))?;
             assert_eq!(delete.dialog(), second.dialog());
-            f.publish(peers, delete)?;
+            f.publish(peers, &delete)?;
             let result = f.observe(delete.dialog(), 0x3e004, 0x2de, &[0])?;
             f.finish(peers, result, Completion::Applied(Applied::Terminated))?;
             assert!(f.authority.drained());

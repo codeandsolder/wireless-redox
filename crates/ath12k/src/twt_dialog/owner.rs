@@ -10,6 +10,7 @@
 use super::{Ack, Binding, Command, Dialog, Error, Event, Operation, Parameters, Prepared, Record};
 use crate::{
     peer::Registry,
+    platform_lifecycle::DevicesDrained,
     transport::{ControlTicket, Radio},
     wmi::Services,
 };
@@ -228,6 +229,7 @@ pub struct Dialogs<S> {
     radio: Radio,
     epoch: NonZeroU64,
     slots: S,
+    closed: bool,
 }
 
 impl<S: AsRef<[DialogSlot]> + AsMut<[DialogSlot]>> Dialogs<S> {
@@ -247,6 +249,7 @@ impl<S: AsRef<[DialogSlot]> + AsMut<[DialogSlot]>> Dialogs<S> {
             radio,
             epoch,
             slots,
+            closed: false,
         })
     }
 
@@ -291,7 +294,10 @@ impl<S: AsRef<[DialogSlot]> + AsMut<[DialogSlot]>> Dialogs<S> {
         ticket: Ticket,
         command: Command,
     ) -> Result<Submission, Error> {
-        if ticket.id().epoch() != self.epoch || binding.route().spec.vif.radio != self.radio {
+        if self.closed
+            || ticket.id().epoch() != self.epoch
+            || binding.route().spec.vif.radio != self.radio
+        {
             return Err(Error::Stale);
         }
         let operation = command.operation();
@@ -455,6 +461,43 @@ impl<S: AsRef<[DialogSlot]> + AsMut<[DialogSlot]>> Dialogs<S> {
         authority
             .complete(submission.ticket(), Completion::Unknown)
             .map_err(Error::Authority)
+    }
+
+    /// Retire the original namespace after all device owners have drained.
+    ///
+    /// The shared authority must already have closed the owned agreements.
+    /// No unrelated agreement is closed or retired by this operation. The
+    /// namespace cannot be reopened for the same boot.
+    ///
+    /// # Errors
+    /// Foreign producer fence or an owned agreement with admission open.
+    pub fn retire_fenced<A: AsRef<[Slot]> + AsMut<[Slot]>>(
+        &mut self,
+        authority: &mut Authority<A>,
+        proof: &DevicesDrained<'_>,
+    ) -> Result<(), Error> {
+        if authority.epoch() != self.epoch || !proof.quiesced().contains(self.radio.boot) {
+            return Err(Error::Stale);
+        }
+        if self
+            .slots
+            .as_ref()
+            .iter()
+            .filter_map(|slot| slot.0.as_ref())
+            .any(|entry| authority.view(entry.id).is_some_and(|view| !view.closing))
+        {
+            return Err(Error::Busy);
+        }
+        for slot in self.slots.as_mut() {
+            if let Some(entry) = slot.0.as_ref()
+                && authority.view(entry.id).is_some()
+            {
+                authority.fenced(entry.id).map_err(Error::Authority)?;
+            }
+            *slot = DialogSlot::EMPTY;
+        }
+        self.closed = true;
+        Ok(())
     }
 
     // The transport joins the original result with independently qualified

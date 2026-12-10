@@ -753,6 +753,40 @@ mod startup_codegen {
     type TwtDialogs = wireless_ath12k::twt_dialog::owner::Dialogs<[wireless_ath12k::twt_dialog::owner::DialogSlot; 2]>;
     type TwtAuthority = wireless_mac80211::twt::Authority<[wireless_mac80211::twt::Slot; 2]>;
     #[used]
+    static TWT_DIALOG_RESERVE: fn(
+        &mut TwtDialogs,
+        &TwtAuthority,
+        &wireless_ath12k::peer::Registry<'_>,
+        &wireless_ath12k::wmi::Services,
+        wireless_ath12k::twt_dialog::Binding,
+        wireless_mac80211::twt::Ticket,
+        wireless_ath12k::twt_dialog::Command,
+    ) -> core::result::Result<
+        wireless_ath12k::twt_dialog::owner::Submission,
+        wireless_ath12k::twt_dialog::Error,
+    > = TwtDialogs::reserve;
+    #[used]
+    static TWT_DIALOG_CANCEL: fn(
+        &mut TwtDialogs,
+        &mut TwtAuthority,
+        wireless_ath12k::twt_dialog::owner::Submission,
+    ) -> core::result::Result<(), wireless_ath12k::twt_dialog::Error> =
+        TwtDialogs::cancel;
+    #[used]
+    static TWT_DIALOG_TIMEOUT: fn(
+        &TwtDialogs,
+        &mut TwtAuthority,
+        wireless_ath12k::twt_dialog::owner::Submission,
+    ) -> core::result::Result<(), wireless_ath12k::twt_dialog::Error> =
+        TwtDialogs::timeout;
+    #[used]
+    static TWT_DIALOG_FENCE: fn(
+        &mut TwtDialogs,
+        &mut TwtAuthority,
+        &wireless_ath12k::platform_lifecycle::DevicesDrained<'_>,
+    ) -> core::result::Result<(), wireless_ath12k::twt_dialog::Error> =
+        TwtDialogs::retire_fenced;
+    #[used]
     static TWT_DIALOG_PREPARE: fn(
         &Controller,
         &TwtDialogs,

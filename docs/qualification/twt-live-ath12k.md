@@ -178,3 +178,67 @@ Receipts native-twt-radio-arm64.log and native-twt-radio-stack.txt.
 
 Final strict Clippy passed for both focused targets; all five TWT
 CE ingress tests passed again after the test-only helper extraction.
+
+## 2026-12-10 — Original dialog publication and recovery
+
+The native per-radio Dialogs namespace uses caller-owned storage of up
+to 255 non-wildcard firmware handles, independent of the shared MAC
+authority's recyclable agreement slots. A published handle remains
+reserved for the original agreement even after definitive retirement;
+each unsequenced operation selector can be published only once on that
+handle before a qualified producer fence. An unpublished cancellation
+returns the reservation and does not consume selector history. Different
+handles have independent outstanding operations. Nudge is not admitted
+on WBE14, and invite/remove are not shared agreement actions.
+
+Ingress stamps an owned ACK or fixed result (including the original
+sole nested add parameter record when present) under the original WMI
+ingress lock. It also retains the original CPU packet and exact extent.
+An observation stamped before or at the CE publication boundary cannot
+complete the later command, even when processed after the doorbell.
+An ACK is never a completion. The result still requires independently
+qualified actual negotiation, installation or no-effect evidence; a
+status word alone is insufficient. Unsupported result geometry does not
+become a candidate. The original shared authority, binding/association
+revision, radio, role, VDEV and regulatory admission are revalidated
+through CE submission. Ordinary raw CE publication cannot bypass this
+authorization. Descriptor failure preserves both owners; cancellation
+returns original HTC credit. A retained published agreement prevents
+radio disable. A timeout preserves the original unresolved selector.
+The final device-drain proof must cover the original boot and the
+authority epoch; only already-closed owned agreements are fenced,
+leaving unrelated agreements untouched. Old namespaces cannot reopen.
+
+The WBE14 archived PD1 and PD2 disassemblies on Acer, under
+firmware/wave7/research/20261202-full-firmware-ghidra/metadata, independently
+show the add handlers at b02e1298 and d0302858, and result builders at
+b02e1584 and d0302b44. The builders select 24 or 56 bytes including TLV
+headers (b02e15d0 and d0302b90); the latter extent includes one nested
+parameter record. Both deployed nudge handlers merely log and return.
+These are static ABI observations, not proof of actual negotiated RF
+service.
+
+Software qualification on pinned nightly-2026-12-03: 111 CE owner and
+11 dialog tests passed. Four new CE-path tests exercise early/deferred
+events, descriptor failure, ACK versus result, late reconciliation,
+independent concurrent agreements, shared-slot reuse without firmware
+handle reuse, authority expiry before the real doorbell, credit return,
+and exact boot/authority fenced retirement. Native AArch64 codegen
+passed using managed sccache with stack-size emission. Measured TWT
+controller prepare 1600 B, publish 752 B, complete 1632 B; namespace
+reserve 1312 B, cancel 1424 B, timeout 608 B, fenced retirement 48 B.
+All these functions are below the 2048 B limit. Unrelated inherited
+large frames in UL OFDMA and RX admission remain the responsibility of
+the corresponding baseline work. Receipts:
+native-twt-dialog-arm64-final.log and native-twt-dialog-stack-final.txt
+in the receipt root above.
+
+The discovery-only frontend has no associated VDEV or RF grant. Its
+operational successor must retain the original per-radio dialog
+namespace, shared authority and ordered ingress dispatch, and supply
+independently qualified negotiation evidence. The finite selector
+namespace is intentionally not recycled within a boot until firmware
+producer/delivery fencing is physically qualified. Repeated
+pause/resume cycles on the same handle therefore require that additional
+qualification. No hardware lease acquired; native #311 remains the
+physical qualification dependency.
