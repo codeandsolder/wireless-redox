@@ -1,0 +1,838 @@
+# Wave7 production package (#272)
+
+## Current contract and state
+
+The production package is `kmod-wireless-redox-ath12k`, from the real
+`kernel/production/ath12k/Kbuild` composite `wireless_ath12k_native.ko`.
+The physical frontend owns the shared native nl80211 family, both original
+OF platform matches (`qcom,ipq5332-wifi` and `qcom,qcn6432-wifi`) and
+initially a separate wiphy per physical radio. The explicit boot marker
+contains exactly `wireless_ath12k_native separate\n`. The diagnostic
+package is not the physical module and must never install this marker.
+
+The external OpenWrt implementation is checkpointed at
+[9acafd68e254e789ba3cbdee1fad09038de5eabf](https://github.com/codeandsolder/openwrt-acer-wave-7/commit/9acafd68e254e789ba3cbdee1fad09038de5eabf)
+on `wave7-native-production-20261207-8e61`, based on OpenWrt main
+`1607040ac0f35aaaccf71494dfe6c1497d61ffd2`. It adds an opt-in
+`acer_wave7_native` image and production-only package, preserves stock
+and diagnostic selections, excludes the C stack, and checks assembled
+NAND/RAM FIT roots before image generation. Kconfig excludes the
+production package from stock and the diagnostic from production.
+The boot guard requires exactly one wiphy per original physical chip
+in separate mode. The entire native module namespace is exclusive,
+including future diagnostics; the image guard checks nested and
+compressed competing modules and the package verifier uses that same
+guard before its complete ELF module-closure audit.
+The native package requires QRTR SMD/MHI and CMAC. The latter is modular
+in the real 6.18.64 kernel; dynamic `cmac(aes)` allocation would otherwise
+fail despite a successful modpost. CCM/GCM and AES/ARC4 library support
+are built in; the recipe and artifact verifier check their prerequisites.
+
+The external RF path is an explicit 5/6 GHz Kconfig choice.
+5 GHz uses board ID 0x53 and GPIO49 high/GPIO50 low; 6 GHz uses
+0x91 and the inverse state. Both native DTBs and the firmware source
+manifest are selected together. Only the two external board/calibration
+pins change. The APK contains both exact complete manifests independent
+of band. The preinit startup owner checks the live firmware against
+immutable selected pins and rejects higher-priority loader paths before
+modprobe. The emitted image gate checks both DTBs and the APK/installed
+manifest contents. The initial separate-wiphy driver uses the published offline configuration
+converter in OpenWrt scripts/wave7/separate-wiphy-config.md. The stock
+MLO-derived role acceptance and persistent overlay need adaptation by
+the physical qualification owner.
+
+**Publication gate:** the shared source pin currently identifies the published
+DFS persistence core (#376), `78c26792cda21d457e99de43376c86d727066c6f`.
+The production module is still pending. Repin both packages together to
+the actual published #355 composite, raw archive and vendor archive hashes,
+including any required #354 kernel DMA fence/remoteproc patch. The
+#355 checkpoint graph and helpers compile, but there is no loadable
+physical composite at this checkpoint. No production APK, image or
+physical boot has been qualified.
+
+## Exact artifact acceptance
+
+Build in a dedicated OpenWrt tree with the real target kernel and managed
+`/usr/local/libexec/sccache-client`. Resolve the production config using
+the stock base plus the production fragment and external managed cache
+config. Run the normal package/kernel and image build, then repeat the
+production package build twice from clean output using the actual
+OpenWrt helper. Keep its receipts outside the checkout:
+
+```sh
+"$OPENWRT/scripts/wave7/host/rebuild-package.sh" build \
+    "$OPENWRT" "$OPENWRT/package/kernel/wireless-redox" \
+    "$PRODUCTION_APK" "$REBUILD_RECEIPT" 8
+```
+
+Do not build an independent compiler cache or bypass it.
+
+Invoke from the wireless-redox worktree:
+
+```sh
+scripts/target-kbuild-qualification.sh wave7-production-package \
+    "$OPENWRT" "$KERNEL" "$PRODUCTION_APK" "$WPAD_APK" "$COMMON_APK" \
+    "$REBUILD_RECEIPT" "$REGDB_APK" "$DFS_APK" "$NAND_SYSUPGRADE" "$RAM_FIT" "$SOURCE_ARCHIVE" "$SOURCE_REV" \
+    wireless_ath12k_native separate "$SCRATCH"
+```
+
+Both stock and native image profiles emit the canonical physical-board
+archive directory `sysupgrade-acer_wave7` and exactly one supported device
+`acer,wave7`. The real router upgrader and vendor OTA packer require
+this archive identity. The production gate extracts the emitted NAND
+sysupgrade artifact with OpenWrt host tools, checks the exact board metadata,
+FIT CRC32/SHA1, decompressed normal-build kernel and DTB, NAND boot
+arguments and SquashFS root revision. A staged root cannot substitute for
+that image. Both FIT pipelines guard the assembled root. The emitted
+RAM FIT must match the independently built kernel binary and RAM DTB,
+FIT hashes and exact zero padding. The verifier derives the compressed
+initramfs boundaries from the real linked Kbuild ELF, reproduces the
+flat binary, then compares the actual newc archive to the attested NAND
+root: every regular file, symlink, directory, permission and root owner,
+plus exactly the declared RAM init script and device nodes. Retain the
+normal and initramfs Kbuild outputs (including vmlinux-initramfs.debug)
+through qualification. Physical native NAND and RAM boot remain outstanding.
+
+The acceptance gate uses the actual generated config and package inventory,
+kernel Module.symvers and in-tree module vermagic, immutable source commit
+and archive hash/content/modes, default apk-tools 3.0.5 DEFLATE header,
+actual package metadata, exact kernel ABI, conflicts and transport/crypto
+dependencies, three preserved, byte-identical APK files and clean-build receipts, AArch64 ELF, both
+platform aliases, complete extracted root module closure (GPL and
+namespace rules), firmware manifest, boot marker and installed boot owner
+sources, installed APK versions and exact module bytes. The ordinary
+hostapd/supplicant binaries are checked against actual image files,
+runtime library closure and compiled VHT/HE/EHT/SAE queries in QEMU.
+The helper actually executes both clean/compile rounds, requiring clean
+to remove the APK each time. The gate checks the retained original,
+both rebuilds, revision and source-input digests, distinct regular
+files, and the presence of all four command logs. Receipt verification
+does not independently authenticate log authorship.
+
+## Physical stock preflight (2026-12-08)
+
+Two short, exclusive scheduler-managed Wave7 leases were acquired
+and released after read-only tests. No driver, firmware, network,
+flash or remoteproc state changed. The actual proposed boot helper
+ran against the physical board's live sysfs; it correctly selected
+the two original OF platform nodes and mapped their real phandles
+to the shared root and distinct UserPDs:
+
+| Physical identity | Observed node |
+| --- | --- |
+| IPQ5332 | /sys/devices/platform/soc@0/c000000.wifi |
+| QCN6432 | /sys/devices/platform/soc@0/soc@0:wifi |
+| Root remoteproc | d100000.remoteproc, remoteproc0 |
+| IPQ5332 UserPD | remoteproc-pd1, remoteproc1 |
+| QCN6432 UserPD | remoteproc-pd2, remoteproc2 |
+
+All three remoteprocs were running with the stock q6_fw0/1/2.mdt
+images under ath12k/IPQ5332/hw1.0. Both platforms were bound to
+ath12k_wifi7_ahb, and stock exposed one grouped wiphy under IPQ5332.
+The actual helper chose the immutable NAND /rom marker location
+despite multiple root= boot arguments, verified the marker was absent,
+and rejected stock autoload and both native readiness states.
+The physical stock OpenWrt revision is
+r0+39019-fd9d5b09c1-ap-dhcp-guard8, kernel 6.18.64 with APK ABI
+2c4167e3a7fc2f21704310674d4bd696; the existing Rust diagnostic
+kernel has ABI acea0c779303a41aeb9f3d5638d8f074. Matching release
+strings are therefore insufficient for an on-device package test.
+Use the exact new native image/kernel; never install a qualification
+APK into the stock kernel. Result:
+WAVE7_REAL_STOCK_IDENTITY_AND_EXCLUSION_PASS.
+This is physical stock identity/exclusion evidence, not native RF
+or native startup evidence.
+A third short lease for live firmware hash comparison was released
+without reading any hashes: the Wave7 management endpoint subsequently
+offered only the ssh-rsa host-key algorithm, unlike the earlier OpenWrt
+session. Confirm the current boot/management identity with the hardware
+owner before another physical operation; no SSH configuration was changed.
+At 01:49 Warsaw a fresh exclusive lease confirmed vendor fallback using
+the already pinned vendor SSH identity: Acer T7c 19.07-SNAPSHOT
+r6-43ef078dc, release 1.01.000067, Linux 5.4.213. The lease was released
+without writes; #354 hardware owner notified. On 2026-12-08, #354
+restored and persistently approved the exact stock image; a new leased
+read-only test on boot a0a58c7e-3367-47f1-b2ce-6817babc4ff1 confirmed
+board ID 0x91, 6 GHz channel 5/EHT160, 2.4 GHz channel 1/EHT20.
+The apparent default-manifest mismatch was precisely the two expected
+6 GHz external board/calibration files. All 46 hashes and file names
+match the 6 GHz manifest in both immutable /rom and live /lib roots.
+The new firmware guard ran on the physical device with real BusyBox
+and sysfs, no custom or higher-priority loader path, result
+REAL_WAVE7_FIRMWARE_BOOT_GUARD_PASS. Leases released, no device writes.
+No native physical test is claimed.
+
+## Focused regression receipt
+
+On 2026-12-07/08, the worker used actual OpenWrt Kconfig output and the
+existing qualified real diagnostic package and kernel on Acer (read-only).
+The OpenWrt branch generated eight Kconfig cases: stock, diagnostic,
+production, two legacy/native conflicts, stock with explicit native
+package, and production with diagnostic requested as m or y.
+All passed, plus native 6 GHz selection and rejected stock 6 GHz
+request (ten scenarios total). The existing native boot-policy regression plus structural
+image-root positive and rejection fixtures passed. Actual #313 diagnostic
+APK and wpad/common preflight passed again, including all eight compiled
+feature queries. Actual APK installed-version matching was checked using
+the real apk-tools 3.0.5 and libc/libgcc1 APKs. The diagnostic source
+archive was independently compared to its pinned Git tree and file modes.
+The real prepared kernel's CMAC module exports the crypto-cmac alias.
+The actual OpenWrt package-metadata and m+ Kconfig merge with the existing
+kernel target config retains built-in AEAD/HASH/MANAGER/AES/CTR/CCM/GCM/
+GHASH/LIB_AES/LIB_ARC4/LIB_GF128MUL/CRC32 and modular CMAC.
+Its predicted input ABI fingerprint is 5fc5d8fb707555df0b924c00e511e011,
+not the actual previous diagnostic ABI acea0c779303a41aeb9f3d5638d8f074.
+The native configuration omits unrelated optional crypto packages; no
+production kernel build or final Kbuild ABI is claimed.
+
+The actual OpenWrt archive recipe and router archive validator passed
+for both board profiles using real stock payloads. The NAND extraction
+regression repacked the unchanged real stock FIT/SquashFS with canonical
+metadata, verified the resulting artifact and native exclusion, and rejected
+wrong board, duplicate device metadata, FIT CRC corruption, wrong kernel,
+wrong DTB and mismatched root revision. The reference stock FIT is
+9258ee2d5c2b9d154552d000fc8deb647bc85a02efc9c1086700736473757be4;
+SquashFS is
+1140c06e3e7feff6c9970d8961a2155797a6bdca665281d47d78e279c1836360.
+This is extraction regression evidence, not a native production image.
+See the external `scripts/wave7/host/tests/test-wave7-sysupgrade-extraction.sh`.
+
+Real paired RAM/NAND regression passed using the 2026-11-19
+prod-integrated-0fbc2cc77b stock images. Embedded LZMA archive offset
+0xeceb64, length 12464784, compressed SHA-256
+fab28d8be81f604d51295094ece10ed0fdb36e0642c9dc0dba40387c2dcdde5b.
+The kernel's actual size word agreed with the stream boundary. The
+historical debug ELF was removed; the regression constructs only a
+symbol fixture from the real binary and recorded boundaries.
+Separately, a real 6.18.64 diagnostic ARM64 Kbuild ELF and GNU
+OpenWrt objcopy flat binary matched LLVM objcopy exactly; the actual
+symbol range extracted the kernel's own 512-byte initramfs witness.
+Production uses the independently built actual debug ELF, not the
+historical test fixture. Real paired images matched 1,046 shared
+entries and ten exact RAM-specific entries; thirteen negative RAM
+cases and all six previous NAND rejection cases passed. Root
+ownership and CPIO parent ordering are checked. See the external
+`scripts/wave7/host/tests/test-wave7-ram-fit.sh`.
+
+The original and both native RF NAND/RAM DTB pairs compiled
+using the prepared ARM64 CPP and kernel DT compiler; both native pairs
+matched the existing exact RF transition inventory. Both resolved
+native profiles staged actual pinned vendor/donor firmware, passed the
+actual image recipe and rejected cross-band recipe invocation. The
+real package install recipe generated both exact complete manifests.
+Corrupted and symlinked donors were rejected before changing the valid
+staging tree. The 25-transition RF matrix, supervisor contrast and
+upgrade identity regressions passed. Physical 6 GHz guard passed as
+above. See OpenWrt native-wireless-production.md for exact staging.
+
+The wireless-side focused gate exercises 115 cases (all passed on
+2026-12-08; the ten real Kconfig scenarios passed again):
+
+```sh
+shellcheck -x scripts/tests/wave7-production-package.sh \
+    scripts/wave7-production-package.sh scripts/target-kbuild-qualification.sh
+scripts/tests/wave7-production-package.sh \
+    "$DIAGNOSTIC_CONFIG" "$NATIVE_CONFIG" "$BOOT_SCRIPT" \
+    "$DIAGNOSTIC_APK_ADBDUMP" "$REAL_KERNEL_CONFIG" "$REAL_PROVIDER_IMAGE_ROOT" "$SCRATCH"
+```
+
+Generate both configurations with the real OpenWrt config tool on the
+checkpoint branch. The diagnostic APK metadata comes from `apk adbdump`
+on the existing qualified diagnostic APK. The reference kernel config is
+the actual prepared ARM64 Wave7 kernel. Extract lib/modules and both
+etc/modules.d and etc/modules-boot.d from the real retained stock
+image into REAL_PROVIDER_IMAGE_ROOT. These tests are acceptance
+predicate regressions, not a production image result.
+
+After #355 publication, reconcile the external branch with current main,
+repin and validate the actual production APK and emitted NAND/RAM images, merge
+the external protected PR only after its tests, then publish #272 through
+the sole campaign validator with the real focused qualification command.
+See [#272](https://github.com/codeandsolder/wireless-redox/issues/272),
+[#355](https://github.com/codeandsolder/wireless-redox/issues/355) and
+[#354](https://github.com/codeandsolder/wireless-redox/issues/354).
+
+## Signed regulatory data integration (2026-12-08)
+
+The native adapter now requires an authenticated upstream regulatory
+database before registering nl80211. OpenWrt previously regenerated the
+database and omitted its detached signature. The external package now
+ships the original signed upstream release (2026.09.03-r2), with explicit
+dependency from the production module. A native-only kernel Kconfig
+selector enables the twelve required built-in verification prerequisites
+without selecting C cfg80211/mac80211. The compile and production gates
+share the kernel config/export verifier; the actual ELF must import
+verify_pkcs7_signature.
+
+Both real upstream files exactly match the adapter's release fixture:
+database 7e236caecd939c8ec98be4870bf30422f28ffef2565a38aaaa2d9ddabd0c2641;
+signature 50332f0db09b8bcc719235ec4985c27377f2cc2f42abb7b5dcf951866c5a888a.
+OpenSSL CMS verified against the actual target kernel regulatory anchors,
+using only those certificates. The real OpenWrt package recipe produced
+and independently rebuilt the signed APK with byte-identical output
+using the same isolated build key. Both APK signatures verified. Real
+isolated APK installation and five negative cases passed; the tests
+reject modified data, missing or symlinked signature, wrong image APK
+key, and wrong kernel trust anchor. The twelve required config symbols
+resolved in real Linux Kconfig. The earlier merged ABI fingerprint in
+this document predates these additional verification providers.
+
+The production profile explicitly enables signed packages, signature
+checking and individual APK signatures. The release gate authenticates
+all six supplied APKs using the exact OpenWrt build public key installed
+in the actual NAND image. The regulatory package is separately compared
+against its pinned source archive, installed version and actual image
+files, and its original detached signature verified with target kernel
+certificates. RAM/NAND identity covers the database and signature.
+The production module's compile, complete modpost, and physical
+qualification still require the concrete #355/#354 publication.
+
+### External-toolchain correction and physical regulatory preflight
+
+The old isolated kernel build mistakenly invoked the staged SDK's
+userspace compiler wrapper. It injects libc/UAPI include directories
+ahead of kernel headers even with -nostdinc; a real ARM64 compile of
+a Linux offsetof assertion reproduced the error. The same compilation
+with the underlying external compiler through the managed client passed.
+The actual OpenWrt rules.mk and include/kernel.mk select the real GCC
+through TARGET_PATH, not the staged wrapper. Use the actual KERNEL_MAKE
+invocation. The corrected isolated target passed devicetable-offsets
+and generated the normal ARM64/Rust build inputs.
+
+The downstream unsigned db.txt world-domain patch is removed; the signed
+release is authoritative in both image profiles. A fresh clean build
+after removing the obsolete patch was byte-identical to the original
+signed APK, and the five signed-regdb rejection cases passed again.
+World-domain AP operation on channels 36–48 must not depend on the
+old patch. The existing lab configuration is already explicit PL.
+
+Read-only Wave7 lease on 2026-12-08 05:34 Warsaw confirmed the restored
+stock Linux 6.18.64 r0+39019-fd9d5b09c1-ap-dhcp-guard8, unchanged boot
+a0a58c7e-3367-47f1-b2ce-6817babc4ff1. Both configured radios specify PL,
+2.4 GHz EHT20 channel 1 and 6 GHz EHT160 channel 5. The live global and
+self-managed phy regulatory domains are PL/DFS-ETSI. The immutable and
+live regulatory.db both hash to
+c682b8e0f2f61385929586409f092638ba84dd795503d220be15b5c3d16dd75d;
+the detached signature is absent from both. The firmware custom path
+is empty. This confirms the actual deployed image needs the signed
+pair update, without any device write or change to the lab country.
+Lease released.
+
+The signed APK regression now has ten rejection cases. Two actual
+copies of the built APK are re-signed by an independent ephemeral
+ECDSA key or stripped of signatures. The foreign key independently
+authenticates its derived package; the production gate rejects it,
+the unsigned package, and an invalid package followed by a valid one.
+It rejects symlinked image trust and firmware parent directories,
+even if the redirected bytes match. The real APK uses v3 noarch.
+The retained stock SquashFS confirms /etc/apk/keys and /lib/firmware
+are real root-owned directories, not symlinks.
+
+The target Kbuild replay must enter the actual Qualcomm target
+Makefile, not merely include kernel.mk from a standalone makefile:
+the latter lacks the target context and emits an empty KERNELRELEASE.
+The actual target resolves LINUX_VERSION=6.18.64, raw compiler path,
+staging and Rust linker correctly. Reuse prepared objects only with
+matching Kbuild commands; never suppress command-dependency checking.
+
+The production source revision must be reachable from the fetched
+wireless-redox origin/main, not merely available locally or published
+as a campaign checkpoint. Fetch origin/main before final acceptance.
+OpenWrt source must have no tracked modifications or nonignored
+untracked files. Normal ignored build outputs and the separately
+verified private firmware staging tree remain permitted. Nine real
+Git-history/tree-state predicate regressions passed, bringing the
+focused acceptance suite to 96 checks.
+
+### Full target kernel and clean rebuild receipt (2026-12-08)
+
+The exact Qualcomm target Makefile completed `Image modules` for the
+actual package-metadata-derived native kernel configuration, using the
+managed compiler client and existing target toolchain. The full kernel
+exports `verify_pkcs7_signature` (GPL), `keyring_alloc`,
+`key_create_or_update` and `key_put`. All four are imports of the
+actual signed-regdb test composite built from the #355 checkpoint
+`4233289823f4366c8ce55e9d867fbe3e60baf955`. Kbuild and modpost pass;
+the ELF is AArch64 and its vermagic is
+`6.18.64 SMP mod_unload aarch64`.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Resolved kernel config | fb1e740057f8b0e2bba66b4f37312c7f387d3866c9c14d67459fae177a57942c |
+| Module.symvers | 6909ebab39f1b1164cc11d5678fa1a17640285d237115b1c2d9068e23b2884f5 |
+| vmlinux | c7b6dae135f911cd116c408faa9dca309e90193b36bebfa4d8c71ba538b4ebb3 |
+| ARM64 Image | e9d78a04c550a9e1d933cb46767d0de3ea264d434807c5548d3a5394f1f32329 |
+| wireless_regdb_test.ko | d3f366bf61e47758a30388663f6f54c27c12404ff99f2048b45c78a4ecee11d6 |
+
+The OpenWrt clean/compile helper was exercised on the real signed
+wireless-regdb-2026.09.03-r2 APK. Two independent clean rounds each ran
+`apk mkpkg` and reproduced the original bytes with the same temporary
+key. All three signatures verified. APK SHA-256:
+39d2454c5d2665c9d0abd899ff0e579e9bb4e6204a44e1c9052d85b2ca6bbe59.
+The receipt verifier rejected missing logs, changed source digests,
+hardlinked outputs and changed APK bytes. The release gate now takes
+the receipt directory rather than an arbitrary rebuilt APK path.
+Temporary builds and keys were cleaned. Actual production composite and
+physical native boot still depend on #355 and #354.
+
+## Independent prerequisite publication (2026-12-08)
+
+- OpenWrt [#46](https://github.com/codeandsolder/openwrt-acer-wave-7/pull/46)
+  merged as 7582c831f1283d55cfe8cdf4d835e1ada9faf324. The signed regdb,
+  native verification selector and reusable package/receipt verification
+  are now on main. Actual resolved stock profile still selects the C
+  cfg80211/mac80211 stack. Its real signed APK installed successfully,
+  authenticated against target certificates, and two independent clean
+  builds reproduced the original (SHA-256 c73935b8c8eee0d8890f61b7ba4717326ee5f08aa8b450d25f6f944dfd6944f0
+  with the same ephemeral signing key). Ten signature/data and four
+  rebuild-receipt rejection cases passed.
+- OpenWrt [#47](https://github.com/codeandsolder/openwrt-acer-wave-7/pull/47)
+  merged as 0d295c3e94be3a3e65943b62b11bc2c78b3437f5. Common NAND/RAM
+  attestation and canonical stock upgrade identity are on main. Actual
+  stock archive and paired RAM/NAND regression passed with 1046 matching
+  shared entries, ten expected RAM-specific entries, six NAND and thirteen
+  RAM rejection cases. The new stock recipe identity regression passed
+  the required CI gate.
+- The production branch incorporates both merges, retains the native
+  identity/RF test extensions (rerun against real stock payloads),
+  and tracks the regulatory kernel-preflight helper in PKG_FILE_DEPENDS.
+  Common procedures are linked to the published documentation rather
+  than duplicated. Both temporary PR worktrees and branches were removed.
+  Production package/source pin still awaits #355 and #354.
+
+## Independent separate-wiphy configuration (2026-12-08)
+
+OpenWrt [#48](https://github.com/codeandsolder/openwrt-acer-wave-7/pull/48)
+merged at 6d5c19f7836a82e78499b86e4b60df4f287b8503.
+The offline host converter uses actual libuci and maps the 2.4 GHz
+radio to platform/soc@0/c000000.wifi and the selected external radio to
+platform/soc@0/soc@0:wifi. Removes grouped radio indices, splits each
+supported two-radio MLO AP into independent APs, expands station/VLAN
+interface references, preserves credentials, security and all unrelated
+UCI values. Source and router are unchanged. Output is mode 0600,
+and is not placed in Git. Mixed or legacy MLO authentication requires
+an explicit standalone policy because it can change effective AKMs.
+Cross-band conversion and fixed interface identities also require
+explicit configuration decisions.
+
+Actual retained 5 GHz and 6 GHz stock images (guard8 20261120 and
+band-6g160 20261128) were extracted privately. Genuine AArch64 ucode
+2026.10.28~dfc64d41 and libuci 2025.12.02~66127cd7 APKs under QEMU
+parsed and committed both configurations. Original source digests and
+all unrelated UCI values match; SAE and required PMF preserved.
+2.4 GHz EHT20 channel 1, 5 GHz EHT80 channel 36 or 6 GHz EHT160
+channel 5, country PL. Extra station/VLAN policy, list-valued options
+and quoted credentials passed the actual semantic comparison. Nine
+rejection cases passed. Temporary extracted packages/configs removed.
+Both PR and required CI gate pass; production branch incorporates main.
+The physical stock secondary-AP acceptance scripts still expect
+ap-mld0; the native physical qualification owner must use the converted
+configuration and appropriate overlay handling rather than repurposing
+the old stock role unchanged.
+
+## Live immutable payload identity (2026-12-08)
+
+The production marker selects the module from /rom, but the normal
+kmodloader resolves modules and firmware through the live filesystem.
+The native one-shot startup worker now checks the entire current-release
+module file inventory and contents against /rom before insertion,
+including transport/crypto modules and modules.builtin metadata.
+Rejects missing, extra, changed or nonregular entries. Both regulatory
+files must match /rom exactly; rejects higher-priority raw firmware
+lookup overrides. The existing RF manifest guard remains in force;
+the driver independently verifies the regulatory signature.
+The RAM image has no separate lower root; actual artifact attestation
+and local payload shape checks apply. The image assembly guard invokes
+the same payload checker before either FIT. No automatic overlay
+cleanup or user configuration migration.
+
+Read-only hardware lease on the restored stock Wave7, 08:53 Warsaw:
+r0+39019-fd9d5b09c1-ap-dhcp-guard8, boot
+a0a58c7e-3367-47f1-b2ce-6817babc4ff1. The actual BusyBox comparison
+of /rom and live current-release module trees passed: 78 files,
+0.52 seconds. The old stock signed-pair predicate correctly rejected
+the missing detached signature. No device writes, lease released.
+Expanded boot and image guard fixture regression passes. It rejects
+stale native or dependency module bytes, stale builtin metadata,
+extra/missing/symlinked module entries, changed database or signature,
+all three raw higher-priority lookup directories and unbootable image
+payload shapes before any explicit module insertion. ShellCheck ash
+and sh pass. OpenWrt production checkpoint
+1ebcac06b65d08b4ddf9bfa2a94843396b2a4603.
+
+## Dynamic runtime provider closure (2026-12-08)
+
+The latest #355 adapter graph checkpoint 933c924 uses the kernel
+AF_QIPCRTR socket API, direct remoteproc and regmap boundary, and
+dynamically allocates cmac(aes). The actual prepared Wave7 kernel
+provides REMOTEPROC, QCOM_Q6V5_MPD, QCOM_Q6V5_COMMON, QCOM_SCM,
+QCOM_SMEM/SMEM_STATE/SMP2P, REGMAP/REGMAP_MMIO and FW_LOADER built
+in. rproc_boot/shutdown/get_by_phandle, SSR notifier registration,
+regmap_read/dev_get_regmap, request_firmware and socket API symbols
+are present in the real target Module.symvers. No additional C
+wireless ABI dependencies found in this checkpoint.
+
+Unlike direct ELF imports, socket and crypto provider availability
+requires runtime module selection. The acceptance gate now checks
+the actual modular provider files, normalized module identity and
+protocol aliases: qrtr (net-pf-42), qrtr-smd (rpmsg:IPCRTR),
+qrtr-mhi (mhi:IPCR), mhi, and cmac (crypto-cmac). Modular transport
+providers retain normal OpenWrt autoload entries from the selected
+packages. A built-in provider needs neither a module file nor an
+autoload entry; CMAC can load on demand through its alias. Actual
+retained 6 GHz stock image has all five modules and original
+autoload entries. Nineteen additional predicates exercised real
+module bytes, missing Kconfig selections, missing/nonregular/wrong
+modules and missing autoload, plus the built-in transport case.
+The full focused suite passed 115 cases and ten real profile cases.
+A subsequent actual-ELF check also confirms early provider failure
+propagates even when the caller uses a conditional shell invocation.
+ShellCheck passes. No new target build or physical radio mutation.
+
+## Native pre-service payload qualification (2026-12-08)
+
+The delayed native insertion was too late to guard normal procd
+autoload from stale UBIFS modules. Native selection is now latched
+from the original immutable marker before pivot in the 05 watchdog.
+The 81 preinit hook runs after complete 80 mount_root/config restore
+and before 82 config generation, with a matching initramfs hook
+registration. It checks the correct root, complete module closure,
+regulatory pair, and no competing autoload. It does not depend on
+physical remoteproc registration or firmware readiness at that early
+stage. The delayed native worker waits for the volatile receipt,
+rechecks the payload and verifies actual physical offline identities
+and RF firmware before one-shot insertion. No stock acceptance on
+lost lower marker or failed native mount; independent 120-second
+hard watchdog remains armed. Root validation and bootfail commit use
+the effective last root= argument, consistent with policy selection.
+
+The common OpenWrt native image guard verifies byte identity of
+the four boot-owner scripts (helper, 05 watchdog, 81 payload hook,
+late failsafe); removed duplicate comparison from the wireless gate,
+which invokes this common guard. Actual hook runner order tests and
+expanded native boot/image tests pass. Missing, stale or symlinked
+boot-owner files rejected. Physical providers can register later;
+tests prove early gate passes without remoteproc class, while
+insertion gate rejects it. Correct stock path remains unaffected.
+The full existing OpenWrt host harness passed on the production branch.
+
+Read-only hardware lease at 09:51 Warsaw, same original stock boot:
+effective /dev/ubiblock0_2, /rom SquashFS 254:0, /overlay dedicated
+ubi1:openwrt_data UBIFS. Real target BusyBox NAND predicate passed.
+No hardware writes; lease released.
+
+Independent OpenWrt [#49](https://github.com/codeandsolder/openwrt-acer-wave-7/pull/49)
+merged at c3a979f18ba8d46fe284608ab7eee670110e1630 through the required
+Wave 7 gate. Shared native pre-service boot and RF staging tooling is
+on main; actual driver package/profile remain on the gated branch.
+The split main-based branch staged both real 46-file trees using the
+private original vendor tree and actual 6 GHz donor from retained
+stock firmware. Eight input/cross-band rejection cases preserved
+the valid staging tree. Real stock defconfig retained C ath12k,
+cfg80211 and mac80211; actual stock Build/verify-wave7-firmware
+recipe passed. Complete host harness passed locally and in CI.
+Production branch reconciled with main; upgrade identity with actual
+stock payloads and native preinit ordering passed again. Its diff
+against main is now only twelve native-specific files. Temporary
+PR worktree, branch, staged vendor data and generated files removed.
+
+## DFS package integration (2026-12-08)
+
+The OpenWrt native profile selects `wireless-dfs-store`, sourced from
+the same revision as the kernel module via `source.mk`. The daemon uses
+OpenWrt's ordinary offline, locked Cargo package build; Rust std is
+linked into the executable and target musl remains dynamic. The native
+kernel selects file locking. The package owns the executable, procd init
+script and misc-device hotplug hook only. The store is installation state;
+package installation must not initialize it or delete it on removal.
+The service starts on the actual device registration, and #377 owns
+the physical authority/daemon attachment and radar lifecycle. The
+existing Wave7 same-slot sysupgrade changes UBI0 and preserves
+UBI1/openwrt_data, even for `-n`; no stale journal backup is restored.
+Destructive overlay erasure requires separate qualified state transfer.
+
+The production gate now accepts `DFS_APK`, verifies its signature with
+the other image packages, its source version (without the kernel ABI
+prefix), architecture, installed version and exact three image-owned
+files, and requires the package dependency and file locking. The
+focused contract passed 116 checks and ten real profile cases.
+Two standard vendor generator runs at the pre-publication checkpoint
+were byte-identical; the published #376 pin was subsequently regenerated.
+
+The initial isolated ARM64 OpenWrt libstd build reached linking but
+failed to find target libc. A minimal Rust compilation through the
+managed cache reproduced the linker failure; an explicit SDK `-L`
+resolved it. The common Rust link flags now carry OpenWrt target
+library search paths instead of relying on the linker's ambient
+search path. No compiler cache bypass was used.
+
+OpenWrt [#50](https://github.com/codeandsolder/openwrt-acer-wave-7/pull/50)
+merged at `1607040ac0f35aaaccf71494dfe6c1497d61ffd2`; all required CI
+checks passed. The real OpenWrt ARM64 libstd build completed, and the
+published #376 source produced `wireless-dfs-store-20261208~78c2679-r1.apk`
+with installed size 54340 bytes, `aarch64_cortex-a53`, runtime dependencies
+libc and libgcc1 only. Signature verification and actual isolated APK
+installation passed (SHA-256 under the temporary build key:
+`656710c1a549f2c246f5c774cecc266f015755c9ffac422412826355ab3aa524`).
+The managed Rust link-capture path still loses the exported STAGING_DIR
+and default SDK lookup; minimal positive/negative reproducer filed as
+[sccache #1195](https://github.com/codeandsolder/sccache-deduplicated/issues/1195).
+No cache bypass. The real lifecycle test initially stopped at an ELF
+inspection pipe's SIGPIPE; probe output is now captured before matching.
+
+The lifecycle harness also needed the APK usermode option restricted
+to installation, not removal. With both harness defects corrected,
+the actual managed ARM64 build at OpenWrt
+`5fcb3ccbd7187c7d912967708d508828c7127c34` passed
+`WAVE7_REAL_DFS_STORE_APK_LIFECYCLE_PASS` on 2026-12-08.
+The real musl loader ran the target daemon under QEMU. Two independent
+installation journals and the lock had file modes 0600, directory 0700;
+both journals survived actual APK removal and reinstall unchanged.
+Explicit reset changed only the selected journal. Installation used
+`--no-scripts` in the isolated root; physical service registration
+and radar qualification remain with #377.
+
+The package rebuild helper performed two actual clean/compile rounds.
+All three signed APKs using the same temporary key had SHA-256
+`96c72a72a61abbcfe9802cf360d0dbf57ba324e6ed48422289b922fdebec44a1`.
+Both clean receipt and rebuild markers passed. The full host harness
+also passed after merging #50. The resolved package inventory checks
+match driver and daemon source versions while permitting independent
+packaging release numbers. Private build trees, receipts, test journals,
+and ephemeral signing key were removed.
+
+## Physical installation storage and factory reset (2026-12-09)
+
+The deployed NAND design has 56 logical eraseblocks in the dedicated
+UBI1 `openwrt_data` volume. The DFS journal resides at
+`/overlay/persistent/wireless-redox-dfs`, outside the configuration
+upper/work directories. No repartition or migration is needed; the former
+`/etc` path was never deployed. Normal same-slot sysupgrade updates UBI0,
+and configuration backups walk `/overlay/upper`, not this reserved state.
+The RAM FIT deliberately has no durable journal service. A physical
+relocation can reset one installation explicitly with the daemon stopped;
+destructive vendor reformat or physical flash replacement still requires
+qualified state transfer.
+
+The service validates the effective NAND root, one real writable UBIFS
+mount of `ubi1:openwrt_data`, no mounts over the reserved subtree, and
+private directory ownership and filesystem identity. The parent is
+synced before journal creation. The actual Wave7 read-only stock mount
+predicate passed (`a0a58c7e-3367-47f1-b2ce-6817babc4ff1`,
+`r0+39019-fd9d5b09c1-ap-dhcp-guard8`). The router lacks stat in stock
+BusyBox; native package selection enables STAT and FEATURE_STAT_FORMAT.
+The directory/mount host fixture passed, including wrong root, read-only,
+wrong-volume, child-mount, unsafe ownership and symlink rejection.
+All ten actual profile configuration cases passed; the generated BusyBox
+configuration contains both required applets/options.
+
+The common named-overlay correction [#51](https://github.com/codeandsolder/openwrt-acer-wave-7/pull/51)
+merged as `14016a1f9f579adccf8d7edc9c67f8e609ac8f62` after required CI.
+The actual fstools source at `b5f65a44b78bb0e7af8819d0f1ebacb2137fce3c`
+was compiled and linked for ARM64 through managed sccache. The real
+factoryreset, mount_root and libfstools.so targets passed all ten reset
+and pending/unknown/ready recovery cases using target musl/QEMU and a
+private mount namespace, substituting only device/mount boundaries.
+Journal and raw-volume sentinel hashes survived every named case;
+ordinary and nested same-named configuration was erased, raw mark and
+wrong/missing mount refused, default overlay reset unchanged.
+No physical factory reset was attempted.
+
+The isolated full package initially lacked the util-linux development
+header; real Meson configuration generated it from the pinned source.
+APK dependency checking exposed a missing direct libubox declaration;
+[#52](https://github.com/codeandsolder/openwrt-acer-wave-7/pull/52) fixes
+it and bumps fstools to r3. The actual signed ARM64
+`fstools-2026.11.28~b5f65a44-r3.apk` passed signature verification and
+all ten runtime cases again after APK extraction with real target
+runtime dependencies. Temporary-key SHA-256:
+`25b9103adb69a10ade5fd7e4b213c83ad86466a049ca94a8317ca751982dd8ed`.
+The production artifact verifier checks the resolved fstools package
+version, absence of image-owned installation state and actual target
+BusyBox stat format behavior. Package inventory version comparison
+normalizes only terminal full Git version hashes to their actual APK
+abbreviation. No compiler cache bypass was used.
+
+OpenWrt #52 merged as `00f3f022b594b3ed517be14435cec8034047b1f9`
+with all required checks passing. Production branch reconciled to
+`1430433b72eda6fc3df885e6653465fc44c22fca`.
+The real native-config ARM64 BusyBox build completed with managed
+sccache, yielding `busybox-1.38.0-r6.apk`, signature verified,
+SHA-256 `2bb7fb6e618d1ce43ce627dcd4493a255b84e5bc69eaf2aa7d82a3e35c97cda1`.
+Extracted target BusyBox with actual target libc/libgcc and ran its
+stat applet under the target loader/QEMU: `%u:%a` and `%d` exactly
+matched the actual fixture values (`REAL_NATIVE_BUSYBOX_STAT_PASS`).
+Private Acer build/worktree, temporary signing key, test roots and
+Asus scratch draft removed. Both shared OpenWrt PRs merged, temporary
+PR worktrees and branches removed, no active hardware leases. No full
+native production image or physical radar/reset claim is made.
+
+## Real package build preflight and mount lookup correction (2026-12-09)
+
+The #355 development checkpoint
+`3af4b5f5a34b24e7f2995ceab518d0e38fce9ec6` was used only in an
+isolated build checkout, not selected as a release source. The actual
+codeload archive SHA-256 was
+`9763c11805078d9d609344bc14aaa650e10532ca14b12a9e4f6c079a46e277c3`.
+OpenWrt Build/Prepare unpacked it and compared the exact native
+generic-netlink patch successfully. Native profile selection was
+resolved by actual defconfig.
+
+The real Qualcomm target Makefile must be entered with TARGET_BUILD=1,
+as the top-level target/linux wrapper does, to execute the actual
+Kernel/Configure/Default macro and regenerate .config.target,
+.config.override, .config.set and .vermagic. The first private replay
+omitted TARGET_BUILD and retained the old diagnostic override; this
+was a qualification invocation error, not a production config defect.
+With TARGET_BUILD=1 the actual ARM64 6.18.64 Image/modules built and
+linked through managed sccache, with the real signed-regdb providers
+and CONFIG_FILE_LOCKING=y and without C cfg80211/mac80211.
+
+| Actual build artifact | SHA-256 |
+| --- | --- |
+| .config | dfc4effa234eb6eb5600c1f410dcee6927bf56449ebb22eb29f01d2cd2e6f133 |
+| Module.symvers | dbc4aae8b47f65aa68f6d466216bc7c8f422d14e948f53c17526495ec2e2433e |
+| vmlinux | 28cf67f1d8612cc496a9ebe85e34c74bd1fef6e56ceaa39a3eee729473f48cec |
+| Image | a26591f57f52fdadb2e5d62c4249974e48fb4803a9f923bd6ff6ee9cfc979a93 |
+
+Actual OpenWrt kernel ABI: `240bf5b76825712c676c89267dc525d3`.
+The actual package Build/Compile/Native exposed a double-expanded Make
+regex that consumed the trailing dollar and quote. Corrected with
+`grep -Exq 'CONFIG_CRYPTO_CMAC=[ym]'` at OpenWrt eaf29654ab.
+No substituted module entry or helper source.
+
+The actual package compiled all five Rust objects, all listed C
+boundary objects, and linked wireless_ath12k_native.o (SHA-256
+`d731de5762338a06646916861c9878038f7ee8b647a7d6bc5c80243372a75fed`).
+All 2083 measured functions satisfy the 2048-byte stack threshold:
+module 1968, ieee80211 544, mac80211 1744, cfg80211 1456, ath12k 1952.
+Modpost correctly rejects the absent concrete module entry/license
+and 19 missing production C boundary imports. The exact composite
+undefined symbols compared against the actual kernel exports are
+wireless_redox_monitor_{dev_hold,dev_put,frag_limit,skb_chain,skb_deliver},
+wireless_redox_napi_{complete,schedule},
+wireless_redox_rx_{page_alloc,page_put,page_sync,pool_create,pool_destroy,skb_fragment},
+wireless_redox_spt_{alloc,free,map,unmap,write}, wireless_redox_tx_unmap.
+All are currently defined in kernel/probe/probe_helper.c; #355 owns
+their appropriate production split/reuse. __this_module is the expected
+generated module object import. Owner notified in
+[#355 comment](https://github.com/codeandsolder/wireless-redox/issues/355#issuecomment-7551032973).
+No APK emitted, no incomplete module loaded, release pin unchanged.
+
+The actual read-only Wave7 lease confirmed stock boot
+a0a58c7e-3367-47f1-b2ce-6817babc4ff1, UBI1 volume name openwrt_data,
+character device /dev/ubi1_1 244:2, 7110656 data bytes, and exact
+mountinfo source ubi1:openwrt_data. The existing downstream
+100-ubi-mount-by-volume-name patch already maps the canonical name.
+Replaced mocked volume/mount lookup with actual target library
+discovery and parsing over redirected proc/sys fixtures. The original
+ten actual cases pass. Reproduced three additional failures:
+optional propagation fields rejected a valid mount; a mounted
+subtree and hidden stacked mount were accepted. The common whole-line
+mountinfo parser handles separator/optional fields and escaped paths.
+Destructive reset requires an exact, unique full root and named
+selection searches /overlay rather than an unrelated alias.
+OpenWrt [#53](https://github.com/codeandsolder/openwrt-acer-wave-7/pull/53)
+merged at `fc5a60861aea4fb2e1fd301e1bf4a768a824e0f5` with all required
+CI checks. Actual signed `fstools-2026.11.28~b5f65a44-r4.apk`
+SHA-256 under temporary key
+`906d836084618331a1ac3059de72f1f767755efff820ffda3d0c031ef02cb643`;
+signature verified and all 17 expanded runtime cases passed on the
+extracted ARM64 binaries and target musl/libgcc/libubox. No physical
+factory reset or flash write. See OpenWrt
+scripts/wave7/persistent-installation-state.md.
+
+## Same-slot upgrade configuration and installation state (2026-12-09)
+
+The existing Wave7 stage2 ignored UPGRADE_BACKUP and retained the entire
+UBI1 upper/work even for sysupgrade -n. This could shadow a new native
+image's immutable modules, APK database and separate-wiphy defaults.
+The independent OpenWrt correction in
+[#54](https://github.com/codeandsolder/openwrt-acer-wave-7/pull/54)
+implements ordinary OpenWrt backup semantics without reformatting UBI1.
+Before UBI0 writes, stage2 checks the actual named detached UBI1 root,
+mounts it once, validates and stages the requested backup (or removes
+the old backup for -n), synchronizes it, commits the existing fstools
+pending state, synchronizes, removes old upper/work, synchronizes and
+unmounts. No change to persistent/ or UBI layout. Pending recovery
+retains the backup and installation state, and fopivot moves only the
+backup to the new upperdir. Invalid backup, wrong/ambiguous/read-only
+mount, failed I/O or unmount prevents proceeding to UBI0 writes.
+The commit point is the durable pending marker: interrupted image
+writes may still result in configuration reset/restore, but installation
+history is retained. The currently deployed older updater must first
+be replaced by a corrected stock release or an explicitly qualified
+transition must prepare its old overlay; a new target image alone
+does not change the running stage2. Do not retain grouped wireless
+config when transitioning to separate wiphys.
+
+The actual physical read-only stock lease found UBI1 4472 KiB filesystem,
+4164 KiB available, .fs_state=2, nine upper/etc files, no upper lib,
+usr, sbin or bin files. No device writes or private config contents
+recorded. The actual retained stock image's ARM64 BusyBox 1.38.0 ash
+and applets under QEMU passed all 14 upgrade-preparation cases (also
+passed host bash). Tests use actual mountinfo parser, backup tar,
+file operations and synchronization; only mount/unmount and injected
+failure boundaries are substituted.
+
+The real fstools r4 pending-recovery test reproduced execution of
+stale upper/sbin/block extroot before cleanup. The corrected r5
+explicit named local volume policy prevents both ROM and overlay
+extroot from superseding the selected volume. Default unnamed extroot
+still executes its original program. Actual ARM64 factoryreset,
+mount_root, libfstools.so targets linked using managed cache; all 22
+expanded runtime cases passed. Actual mount_root pending recovery
+and fopivot restore handoff checked both keep and discard modes:
+old upper/work absent, new upper/work created, exact backup only
+when requested and journal/raw-volume sentinel unchanged.
+No physical flash or pivot was attempted. #377 notified of orderly
+drain and conservative crash recovery requirements.
+
+The 19 previously unresolved native datapath ABI imports have since
+been separated from legacy diagnostic code by #395, published at
+32e8231d37f1f70fd417f8b9cebf264ff205729b. The #355 owner must include
+probe_helper.o in the production Kbuild and finish its concrete entry.
+
+OpenWrt #54 merged at `cb26f62361622e2d719d6f1c801fcb5398b604ce`
+with all required checks passing. Production branch reconciled to
+`bf3259942403d1848256b352aac08ddbb70ccdce`.
+Actual signed ARM64 `fstools-2026.11.28~b5f65a44-r5.apk`
+SHA-256 under temporary key
+`925f86a5b0f5d13d3ea888843bd87d40b874a2a72290d8a99fe82eb6f059ad24`.
+Signature verified and all 22 actual runtime cases passed again after
+extraction with the target musl/libgcc/libubox closure. Managed cache
+used for all compilation.
+
+## Recovery and package stack gate (2026-12-10)
+
+Recovered the complete #272 verifier, focused contract tests and evidence
+from archived ef26e298cdb54eb839daa736e98bfbca10b20cc0 onto published
+fa26e1c5694284dcb64aeeb1b62603b5d89e0bf1. OpenWrt production branch
+38a6581cc4e054cab035fc93b4b647e626e5b2e9 now checks the actual
+CONFIG_FRAME_WARN=2048 configuration and calls the existing compiler
+stack-metadata verifier for all five Rust objects on every production
+package build. The artifact verifier independently checks the target
+configuration. No new cache or alternate compiler was used.
+
+Combined integration candidate 47cb0712aa7c8a13daa22af0823e691b802b33fe
+was extracted without modifications and its five Rust objects rebuilt
+on Asus with the retained ARM64 Kbuild wrapper. Actual emitted stack
+metadata (function count / maximum bytes):
+
+- module: 540 / 1968
+- wireless_ieee80211: 73 / 544
+- wireless_mac80211: 448 / 1744
+- wireless_cfg80211: 253 / 1456
+- wireless_ath12k: 818 / 1952
+
+All 2132 functions pass 2048 bytes. The same real module.o was rejected
+at 1967 bytes and the real dma_helper.o without stack metadata was
+rejected. The full composite attempt stopped at regdb_helper.c:
+the retained diagnostic kernel lacks ASYMMETRIC_KEY_TYPE and hence
+the verify_pkcs7_signature declaration. This is not a failure of the
+production configuration, which must select the native-only signed
+regdb feature and its dependencies. The release source pin remains
+78c26792cda21d457e99de43376c86d727066c6f until #355 is published.
+#354 and #355 have separate active owners; do not duplicate them.
+No production module, APK, image or physical boot is claimed from
+this candidate preflight.
