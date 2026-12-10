@@ -469,7 +469,8 @@ where
         &mut self,
         probe: wireless_mt7925::hminfo::Probe,
         output: &'a mut wireless_mt7925::hminfo::Capture<'_>,
-    ) -> core::result::Result<wireless_mt7925::hminfo::Exchange<'a>, mt7925_setup::DiagnosticFailure> {
+    ) -> core::result::Result<wireless_mt7925::hminfo::Exchange<'a>, mt7925_setup::DiagnosticFailure>
+    {
         // SAFETY: the original Port owner supplies the qualification and
         // physical response producer exclusion described above.
         let result = unsafe { self.context.qualify_hminfo(self.engine, probe, output) };
@@ -626,7 +627,10 @@ where
         link: wireless_mt7925::cnm_residency::Link,
     ) -> Result<wireless_mt7925::cnm_residency::Binding> {
         // SAFETY: the caller supplies the original BSS/link fence.
-        unsafe { self.stations.bind_cnm_after_fence(&self.context.mailbox, station, link) }
+        unsafe {
+            self.stations
+                .bind_cnm_after_fence(&self.context.mailbox, station, link)
+        }
     }
 
     /// Reprogram the selected client's power envelope before its first
@@ -1187,8 +1191,9 @@ where
     /// after genuine producer exclusion, not merely removal ACK.
     ///
     /// # Safety
-    /// All original member WCID/key RX/TXS producers have been excluded,
-    /// and all old events are already visible in their physical streams.
+    /// All original member WCID/key and BSS/link event producers (including
+    /// CNM) have been excluded, and all old events are already visible
+    /// in their physical streams.
     /// Port retains every original member and serializes their reuse.
     #[inline(never)]
     pub(crate) unsafe fn join_removed_events(

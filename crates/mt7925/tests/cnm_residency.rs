@@ -721,3 +721,130 @@ fn logical_link_close_does_not_depend_on_bss_station_closure() -> Result<(), Str
     );
     Ok(())
 }
+
+fn ack_interface(
+    registry: &mut Registry,
+    config: wireless_mt7925::interface::Config,
+    ticket: wireless_mt7925::station::Ticket,
+) -> Result<(), String> {
+    let records = check(config.records(registry, check(registry.target(ticket))?))?;
+    let mut first = [0; 36];
+    let mut second = [0; 36];
+    let requests = [
+        check(records.request(registry, 0, &mut first))?,
+        check(records.request(registry, 1, &mut second))?,
+    ];
+    let plan = check(wireless_mt7925::control::Plan::new(
+        registry, ticket, &requests,
+    ))?;
+    check(plan.complete(registry, Outcome::Accepted))
+}
+
+#[test]
+fn native_install_and_removal_events_are_raw_without_a_qualified_link() -> Result<(), String> {
+    let trace = include_str!("fixtures/cnm-native-retirement-20261210/cnm-events.tsv");
+    let rows: Vec<_> = trace.lines().skip(1).collect();
+    assert_eq!(rows.len(), 6);
+    let (lifetimes, remainder) = rows.as_chunks::<3>();
+    assert!(remainder.is_empty());
+    for lifetime in lifetimes {
+        let fields: Vec<_> = lifetime[0].split('\t').collect();
+        let epoch = Epoch {
+            device: number(check(fields[0].parse())?)?,
+            generation: number(check(fields[1].parse())?)?,
+        };
+        let clock = Clock {
+            domain: number(check(fields[4].parse())?)?,
+            hz: number(check(fields[5].parse())?)?,
+        };
+        let mut registry = Registry::new(epoch);
+        let mut owner = Owner::new(epoch, clock);
+        let mut ingress = Sequencer::new(epoch, clock);
+        let station = check(registry.reserve_interface())?;
+        let config = check(wireless_mt7925::interface::Config::new(
+            &registry,
+            station,
+            [2, 1, 2, 3, 4, 5],
+            wireless_mt7925::control::Connection::InfrastructureStation,
+        ))?;
+        let alias = check(registry.reserve_broadcast(station))?;
+        let install = check(registry.begin_interface(station, Operation::Install, Some(alias)))?;
+        let mut removal = None;
+        for row in lifetime {
+            let fields: Vec<_> = row.split('\t').collect();
+            assert_eq!(fields.len(), 13);
+            assert_eq!(fields[0], epoch.device.get().to_string());
+            assert_eq!(fields[1], epoch.generation.get().to_string());
+            assert_eq!(fields[2], "RxMcu");
+            assert_eq!(fields[4], clock.domain.get().to_string());
+            assert_eq!(fields[5], clock.hz.get().to_string());
+            let serial: u64 = check(fields[3].parse())?;
+            let ticks: u64 = check(fields[6].parse())?;
+            // Unlogged receive records are represented only as serial gaps.
+            // Their wire content and individual clock samples are unknown.
+            while ingress.boundary().serial() + 1 < serial {
+                check(ingress.stamp(RingKind::RxMcu, ticks))?;
+            }
+            if fields[7] == "remove" && removal.is_none() {
+                ack_interface(&mut registry, config, install)?;
+                check(registry.activate(station))?;
+                check(registry.activate(alias))?;
+                check(registry.close(alias))?;
+                check(registry.close(station))?;
+                removal = Some(check(registry.begin_interface(
+                    station,
+                    Operation::Remove,
+                    Some(alias),
+                ))?);
+            }
+            let payload: Vec<u8> = (0..fields[12].len())
+                .step_by(2)
+                .map(|i| check(u8::from_str_radix(&fields[12][i..i + 2], 16)))
+                .collect::<Result<_, _>>()?;
+            let event = Event {
+                extended_id: check(fields[8].parse())?,
+                sequence: check(fields[9].parse())?,
+                options: check(fields[10].parse())?,
+                source_destination: check(fields[11].parse())?,
+                ..event(&payload)
+            };
+            let origin = check(ingress.stamp(RingKind::RxMcu, ticks))?;
+            assert_eq!(origin.serial().get(), serial);
+            assert_eq!(
+                check(ingest(&mut owner, &registry, event, origin))?,
+                Ingest::Unbound
+            );
+            let raw = owner.latest_raw(0).ok_or("missing native report")?;
+            assert_eq!(raw.received(), origin);
+            assert_eq!(raw.report().absence(), Absence::Present);
+            assert_eq!(raw.report().quota, 0);
+            assert_eq!(raw.header(), [0, 0, 6, 0]);
+            assert_eq!(check(capture(&owner, &registry, event, origin))?, None);
+        }
+        let removal = removal.ok_or("missing removal")?;
+        ack_interface(&mut registry, config, removal)?;
+        let receipt = check(registry.removed(removal))?;
+        check(registry.check_removed(receipt, station))?;
+        check(registry.check_removed(receipt, alias))?;
+        // A successful removal and raw present notification do not create
+        // a fence or release either original member.
+        assert_eq!(
+            owner
+                .latest_raw(0)
+                .ok_or("missing final report")?
+                .received()
+                .serial()
+                .get(),
+            91
+        );
+        assert_eq!(
+            check(registry.record(station))?.phase,
+            wireless_mt7925::station::Phase::Retired
+        );
+        assert_eq!(
+            check(registry.record(alias))?.phase,
+            wireless_mt7925::station::Phase::Retired
+        );
+    }
+    Ok(())
+}

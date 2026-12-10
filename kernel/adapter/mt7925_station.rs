@@ -74,9 +74,8 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
             return Err(EINVAL);
         }
         let registry = KBox::new_uninit(GFP_KERNEL)?.write(Registry::new(epoch));
-        let cnm = KBox::new_uninit(GFP_KERNEL)?.write(
-            cnm_residency::Owner::new(epoch, Mailbox::clock(epoch)),
-        );
+        let cnm = KBox::new_uninit(GFP_KERNEL)?
+            .write(cnm_residency::Owner::new(epoch, Mailbox::clock(epoch)));
         Arc::pin_init(
             pin_init!(Self {
                 status,
@@ -248,7 +247,9 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
             return Err(EINVAL);
         }
         let boundary = mailbox.boundary()?;
-        self.cnm.lock().bind_after_fence(&registry, station, link, boundary)
+        self.cnm
+            .lock()
+            .bind_after_fence(&registry, station, link, boundary)
             .map_err(|_| EINVAL)
     }
 
@@ -260,7 +261,10 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
     }
 
     /// Latest qualified observation for the original still-active lifetime.
-    pub(crate) fn cnm_latest(&self, binding: cnm_residency::Binding) -> Option<cnm_residency::Receipt> {
+    pub(crate) fn cnm_latest(
+        &self,
+        binding: cnm_residency::Binding,
+    ) -> Option<cnm_residency::Receipt> {
         let registry = self.registry.lock();
         self.cnm.lock().latest(&registry, binding)
     }
@@ -624,7 +628,7 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
         Ok(())
     }
 
-    /// Release a member of the exact acknowledged peer removal only
+    /// Release a member of the exact acknowledged removal only
     /// after the physical RX service joined its original event prefixes.
     /// Caller holds Port and has detached the closed association link.
     pub(crate) fn release_removed(
@@ -647,27 +651,6 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
         self.registry
             .lock()
             .release_removed_after_fence(removed, station)?;
-        Ok(())
-    }
-
-    /// Remove status owners and release the WCID only after the external
-    /// fence. Status retirement can invoke callbacks, so the registry lock
-    /// is deliberately not retained across it.
-    ///
-    /// # Safety
-    /// The caller serialized this removal; firmware deletion is complete,
-    /// all submissions and tokens are retired, and all prior WCID RX/TXS
-    /// events have been drained before calling this method.
-    pub(crate) unsafe fn release_after_fence(
-        &self,
-        station: Station,
-    ) -> core::result::Result<(), Failure> {
-        let _operation = self.operation.lock();
-        self.registry.lock().check_release(station)?;
-        // SAFETY: the caller provides the exact station fence described above.
-        let fence = unsafe { StationFence::after_platform_fence(station) };
-        self.status.remove_station(fence)?;
-        self.registry.lock().release_after_fence(station)?;
         Ok(())
     }
 }
