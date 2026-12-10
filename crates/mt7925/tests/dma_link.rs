@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
+#[path = "support/mcu_rx.rs"]
+mod mcu_rx;
 use std::{cell::RefCell, num::NonZeroU64, rc::Rc};
 use wireless_mt7925::{
     descriptor::{Buffer, RawDescriptor},
@@ -6,8 +8,8 @@ use wireless_mt7925::{
     firmware::{self, Patch, PatchOutcome, Ram},
     pci::{RingKind, RingMemory},
     ring::{self, Io, Ring, Slot},
-    session::{Epoch, Event, Session},
-    transport::{GuardedLink, Link, Publication, Received, SessionTransport},
+    session::{Epoch, Session},
+    transport::{GuardedLink, Link, Observation, Publication, Received, SessionTransport},
 };
 
 const EPOCH: Epoch = Epoch {
@@ -82,6 +84,7 @@ impl Io for Backend {
 
 #[derive(Debug)]
 struct Mock {
+    ingress: mcu_rx::Fixture,
     mcu: Backend,
     firmware: Backend,
     clock: u64,
@@ -96,6 +99,7 @@ struct Mock {
 impl Mock {
     const fn new(mcu: Backend, firmware: Backend) -> Self {
         Self {
+            ingress: mcu_rx::Fixture::new(EPOCH),
             mcu,
             firmware,
             clock: 0,
@@ -191,12 +195,15 @@ impl Platform for Mock {
         dev.consumer = u32::try_from(dev.producer).map_err(|_| usize::MAX)?;
         self.clock += 1;
         Ok(Some(Received {
-            epoch: EPOCH,
+            origin: self
+                .ingress
+                .stamp(RingKind::RxMcu, self.clock)
+                .map_err(|_| usize::MAX)?,
             len: if matches!(cid, 7 | 0x10) { 41 } else { 44 },
         }))
     }
 
-    fn event(&mut self, _: Event<'_>) -> Result<(), usize> {
+    fn event(&mut self, _: Observation<'_>) -> Result<(), usize> {
         Ok(())
     }
 }

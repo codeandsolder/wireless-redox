@@ -7,7 +7,7 @@
 
 use super::{Error as DispatchError, Mpdu, Rejected, Software};
 use crate::{
-    rx_admission::{Binding, Error as AdmissionError, Link, Policy},
+    rx_admission::{Binding, DataPolicy, Error as AdmissionError, Link, Policy},
     session::Epoch,
     status::Station,
 };
@@ -46,7 +46,7 @@ pub enum Error {
 #[derive(Debug)]
 pub struct LinkState<K> {
     link: Link,
-    policy: Policy,
+    policy: DataPolicy,
     group: Option<K>,
     open: bool,
 }
@@ -59,10 +59,13 @@ pub enum Lane<P, S> {
     Vacant,
     /// Admission stopped for setup/teardown; firmware result is pending.
     Closed(LaneTicket),
+    /// Firmware removal acknowledged; direct RX is open and the last
+    /// teardown identity can qualify its original DELBA transmission.
+    Retired(LaneTicket),
     /// Serial exhaustion: only retirement of this association can clear it.
     Faulted,
     /// Acknowledged negotiated software reorder session.
-    Active(Software<P, S>),
+    Active(LaneTicket, Software<P, S>),
 }
 
 /// Exact closed BA transaction, including the peer and device epoch.
@@ -96,6 +99,7 @@ pub struct KeyLease<K> {
     epoch: Epoch,
     scope: Scope,
     table: K,
+    initial: bool,
 }
 
 impl<K> KeyLease<K> {
@@ -109,6 +113,12 @@ impl<K> KeyLease<K> {
     #[must_use = "program only the original key scope"]
     pub const fn scope(&self) -> Scope {
         self.scope
+    }
+
+    /// Whether this lease keeps the original active WCIDs in place.
+    #[must_use = "the lease determines whether WCID replacement is allowed"]
+    pub const fn initial(&self) -> bool {
+        self.initial
     }
 
     /// Borrow the exclusive original table for key programming.
@@ -231,7 +241,7 @@ where
         link.revision = next_revision(&mut self.revision)?;
         self.links.as_mut()[usize::from(link.id)] = Some(LinkState {
             link,
-            policy,
+            policy: DataPolicy::new(policy, link.revision),
             group: Some(group),
             open: false,
         });
@@ -254,6 +264,12 @@ where
             .iter()
             .flatten()
             .map(|slot| slot.link.station)
+    }
+
+    /// Original physical link inventory, including closed links. Used
+    /// only for ownership retirement, never as receive admission.
+    pub fn retained_links(&self) -> impl Iterator<Item = Link> + '_ {
+        self.links.as_ref().iter().flatten().map(|slot| slot.link)
     }
 
     /// Borrow the original pairwise table without transferring ownership.
@@ -288,7 +304,7 @@ where
         Ok(())
     }
 
-    /// Change policy only on a closed link.
+    /// Change physical receive framing only on a closed link.
     /// # Errors
     /// Missing station or still-open admission.
     pub fn policy(&mut self, station: Station, policy: Policy) -> Result<(), Error> {
@@ -296,8 +312,60 @@ where
         if slot.open {
             return Err(Error::State);
         }
-        slot.policy = policy;
+        // Opening renews both the physical link and data revisions.
+        slot.policy = DataPolicy::new(policy, slot.link.revision);
         Ok(())
+    }
+
+    /// Atomically change host-only data policies on original active links.
+    ///
+    /// Management RX, key ownership and replay floors are unchanged.
+    /// Every changed data revision excludes all earlier captures. Links
+    /// with identical policy retain their original admission revision.
+    /// # Errors
+    /// Empty, duplicate or stale links, changed physical RX configuration,
+    /// unavailable keys, or revision exhaustion. No partial change.
+    pub fn data_policy<M>(&mut self, updates: &[(Link, Policy)]) -> Result<bool, Error>
+    where
+        K: DerefMut<Target = Keys<M>>,
+    {
+        if updates.is_empty() || self.pairwise.is_none() {
+            return Err(Error::State);
+        }
+        let slots = self.links.as_ref();
+        let mut changed = false;
+        for (index, (link, policy)) in updates.iter().enumerate() {
+            let slot = slots
+                .get(usize::from(link.id))
+                .and_then(Option::as_ref)
+                .filter(|slot| slot.open && slot.link == *link && slot.group.is_some())
+                .ok_or(Error::Identity)?;
+            let previous = slot.policy.configuration();
+            if policy.protocol < 1536
+                || updates[..index].iter().any(|(old, _)| old.id == link.id)
+                || previous.role != policy.role
+                || previous.four_address != policy.four_address
+                || previous.direct_link_peer != policy.direct_link_peer
+                || previous.offload != policy.offload
+                || previous.protocol != policy.protocol
+            {
+                return Err(Error::Identity);
+            }
+            changed |= previous != *policy;
+        }
+        if !changed {
+            return Ok(false);
+        }
+        let revision = next_revision(&mut self.revision)?;
+        for (link, policy) in updates {
+            // The checked exclusive slots cannot change here.
+            if let Some(slot) = self.links.as_mut()[usize::from(link.id)].as_mut()
+                && slot.policy.configuration() != *policy
+            {
+                slot.policy = DataPolicy::new(*policy, revision);
+            }
+        }
+        Ok(true)
     }
 
     /// Open an original link after acknowledged firmware programming and
@@ -319,6 +387,7 @@ where
             return Err(Error::State);
         }
         slot.link.revision = next_revision(&mut self.revision)?;
+        slot.policy = DataPolicy::new(slot.policy.configuration(), slot.link.revision);
         slot.open = true;
         Ok(slot.link)
     }
@@ -355,7 +424,7 @@ where
     pub fn with_link<M, R>(
         &mut self,
         station: Station,
-        visit: impl FnOnce(Link, Policy, &mut KeyTables<'_, M>) -> R,
+        visit: impl FnOnce(Link, DataPolicy, &mut KeyTables<'_, M>) -> R,
     ) -> Option<R>
     where
         K: DerefMut<Target = Keys<M>>,
@@ -372,6 +441,27 @@ where
     where
         K: DerefMut<Target = Keys<M>>,
     {
+        self.take_key_with_mode(scope, false)
+    }
+
+    /// Take a virgin association key table without retiring its WCIDs.
+    /// All affected links must be open. Removing the table blocks
+    /// native admission until the exclusive original owner returns.
+    ///
+    /// # Errors
+    /// An earlier key was programmed, the scope is busy or a link is closed.
+    pub fn take_initial_key<M>(&mut self, scope: Scope) -> Result<KeyLease<K>, Error>
+    where
+        K: DerefMut<Target = Keys<M>>,
+    {
+        self.take_key_with_mode(scope, true)
+    }
+
+    fn take_key_with_mode<M>(&mut self, scope: Scope, initial: bool) -> Result<KeyLease<K>, Error>
+    where
+        K: DerefMut<Target = Keys<M>>,
+    {
+        let eligible = |table: &K| !initial || (table.stable() && !table.has_programmed());
         let table = match scope {
             Scope::Pairwise { peer } if peer == self.identity => {
                 if self
@@ -379,8 +469,11 @@ where
                     .as_ref()
                     .iter()
                     .flatten()
-                    .any(|slot| slot.open || slot.group.is_none())
+                    .any(|slot| slot.open != initial || slot.group.is_none())
                 {
+                    return Err(Error::State);
+                }
+                if !self.pairwise.as_ref().is_some_and(eligible) {
                     return Err(Error::State);
                 }
                 self.pairwise.take().ok_or(Error::State)?
@@ -396,7 +489,7 @@ where
                     .flatten()
                     .find(|slot| slot.link.lifetime == link)
                     .ok_or(Error::Missing)?;
-                if slot.open {
+                if slot.open != initial || !slot.group.as_ref().is_some_and(eligible) {
                     return Err(Error::State);
                 }
                 slot.group.take().ok_or(Error::State)?
@@ -407,6 +500,7 @@ where
             epoch: self.epoch,
             scope,
             table,
+            initial,
         })
     }
 
@@ -421,22 +515,21 @@ where
         if lease.epoch != self.epoch || lease.table.scope() != lease.scope {
             return Err(lease);
         }
-        let target = match lease.scope {
-            Scope::Pairwise { peer } if peer == self.identity => &mut self.pairwise,
-            Scope::Group { peer, link } if peer == self.identity => {
-                let Some(slot) = self
-                    .links
-                    .as_mut()
-                    .iter_mut()
-                    .flatten()
-                    .find(|slot| slot.link.lifetime == link && !slot.open)
-                else {
-                    return Err(lease);
-                };
-                &mut slot.group
-            }
-            _ => return Err(lease),
-        };
+        let target =
+            match lease.scope {
+                Scope::Pairwise { peer } if peer == self.identity => &mut self.pairwise,
+                Scope::Group { peer, link } if peer == self.identity => {
+                    let Some(slot) =
+                        self.links.as_mut().iter_mut().flatten().find(|slot| {
+                            slot.link.lifetime == link && (lease.initial || !slot.open)
+                        })
+                    else {
+                        return Err(lease);
+                    };
+                    &mut slot.group
+                }
+                _ => return Err(lease),
+            };
         if target.is_some() {
             return Err(lease);
         }
@@ -449,7 +542,7 @@ fn resolve<'a, K, M>(
     pairwise: &'a mut Option<K>,
     links: &'a mut [Option<LinkState<K>>],
     station: Station,
-) -> Option<(Link, Policy, KeyTables<'a, M>)>
+) -> Option<(Link, DataPolicy, KeyTables<'a, M>)>
 where
     K: DerefMut<Target = Keys<M>>,
 {
@@ -475,7 +568,7 @@ pub enum Released<'a, M, P> {
         /// Current link including its admission revision.
         link: Link,
         /// Current association policy.
-        policy: Policy,
+        policy: DataPolicy,
         /// Exact live pairwise and group tables.
         tables: KeyTables<'a, M>,
     },
@@ -508,13 +601,13 @@ fn validate<K, M>(
 where
     K: DerefMut<Target = Keys<M>>,
 {
-    let (link, _, tables) =
+    let (link, policy, tables) =
         resolve(pairwise, links, binding.link().station).ok_or(DispatchError::Closed)?;
     if !current(link) {
         return Err(DispatchError::Admission(AdmissionError::Link));
     }
     binding
-        .check_current(link, &tables)
+        .check_current(link, policy, &tables)
         .map_err(DispatchError::Admission)
 }
 
@@ -535,7 +628,7 @@ fn deliver<K, M, P: Mpdu>(
                 return Err(DispatchError::Admission(AdmissionError::Link));
             }
             binding
-                .check_current(link, &tables)
+                .check_current(link, policy, &tables)
                 .map_err(DispatchError::Admission)?;
             Ok((link, policy, tables))
         });
@@ -579,8 +672,19 @@ where
         S: DerefMut<Target = [Slot<P>]>,
         B: AsRef<[Lane<P, S>]>,
     {
+        self.active_agreement(tid).map(|(_, agreement)| agreement)
+    }
+
+    /// Identity of the acknowledged installed window. Identical protocol
+    /// parameters do not identify a replacement agreement.
+    pub fn active_agreement<P, S>(&self, tid: Tid) -> Option<(LaneTicket, Agreement)>
+    where
+        P: Mpdu,
+        S: DerefMut<Target = [Slot<P>]>,
+        B: AsRef<[Lane<P, S>]>,
+    {
         match self.lanes.as_ref().get(usize::from(tid.get()))? {
-            Lane::Active(lane) => Some(lane.agreement()),
+            Lane::Active(ticket, lane) => Some((*ticket, lane.agreement())),
             _ => None,
         }
     }
@@ -616,7 +720,7 @@ where
                 serial,
             })
         });
-        if let Lane::Active(lane) = core::mem::replace(slot, replacement) {
+        if let Lane::Active(_, lane) = core::mem::replace(slot, replacement) {
             drop(lane.teardown(emit));
         }
         match slot {
@@ -654,7 +758,7 @@ where
             return Err(lane);
         }
         lane.session.restart_inactivity(now);
-        *slot = Lane::Active(lane);
+        *slot = Lane::Active(ticket, lane);
         Ok(())
     }
 
@@ -673,8 +777,19 @@ where
         if !matches!(slot, Lane::Closed(current) if *current == ticket) {
             return Err(Error::State);
         }
-        *slot = Lane::Vacant;
+        *slot = Lane::Retired(ticket);
         Ok(())
+    }
+
+    /// Last completed teardown until another transaction replaces it.
+    pub fn retired_lane<P, S>(&self, tid: Tid) -> Option<LaneTicket>
+    where
+        B: AsRef<[Lane<P, S>]>,
+    {
+        match self.lanes.as_ref().get(usize::from(tid.get()))? {
+            Lane::Retired(ticket) => Some(*ticket),
+            _ => None,
+        }
     }
 
     /// Current closed transaction, retained across a retryable failure.
@@ -717,7 +832,7 @@ where
             && let Some(lane) = self.lanes.as_mut().get_mut(usize::from(domain.tid.get()))
         {
             match lane {
-                Lane::Active(lane) => {
+                Lane::Active(_, lane) => {
                     if binding.aggregate() && !lane.agreement().amsdu() {
                         emit(Released::Rejected(Rejected {
                             owner: packet,
@@ -738,7 +853,7 @@ where
                     }));
                     return;
                 }
-                Lane::Vacant => {}
+                Lane::Vacant | Lane::Retired(_) => {}
             }
         }
         deliver(pairwise, links, packet, &mut current, &mut emit);
@@ -755,7 +870,7 @@ where
             .as_ref()
             .iter()
             .filter_map(|lane| match lane {
-                Lane::Active(lane) => lane.reorder_deadline(),
+                Lane::Active(_, lane) => lane.reorder_deadline(),
                 _ => None,
             })
             .min()
@@ -772,7 +887,7 @@ where
             .as_ref()
             .iter()
             .filter_map(|lane| match lane {
-                Lane::Active(lane) => lane.inactivity_deadline(),
+                Lane::Active(_, lane) => lane.inactivity_deadline(),
                 _ => None,
             })
             .min()
@@ -794,7 +909,7 @@ where
         let pairwise = &mut self.pairwise;
         let links = self.links.as_mut();
         for slot in self.lanes.as_mut() {
-            if let Lane::Active(lane) = slot {
+            if let Lane::Active(_, lane) = slot {
                 if lane.inactivity_expired(now) {
                     let agreement = lane.agreement();
                     let serial = next_revision(&mut self.revision);
@@ -805,7 +920,7 @@ where
                         serial,
                     });
                     let replacement = ticket.map_or(Lane::Faulted, Lane::Closed);
-                    if let Lane::Active(lane) = core::mem::replace(slot, replacement) {
+                    if let Lane::Active(_, lane) = core::mem::replace(slot, replacement) {
                         drop(lane.teardown(|event| match event {
                             Event::Discard { packet, reason, .. } => {
                                 emit(Released::Discarded { packet, reason });
@@ -854,7 +969,8 @@ where
         if link != live || !current(live) {
             return Err(DispatchError::Admission(AdmissionError::Link));
         }
-        let Some(Lane::Active(lane)) = self.lanes.as_mut().get_mut(usize::from(request.tid.get()))
+        let Some(Lane::Active(_, lane)) =
+            self.lanes.as_mut().get_mut(usize::from(request.tid.get()))
         else {
             return Err(DispatchError::Closed);
         };

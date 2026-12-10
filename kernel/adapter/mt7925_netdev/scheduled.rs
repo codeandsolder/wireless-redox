@@ -4,7 +4,10 @@
 //! All RF waveform grants and the actual MLME/scheduler receipt survive until
 //! physical retirement. The caller serializes the shared owners at publication.
 
-use kernel::{prelude::*, sync::Arc};
+use kernel::{
+    prelude::*,
+    sync::{Arc, UniqueArc},
+};
 use wireless_cfg80211::{
     dispatch,
     inventory::{ProfileSource, Registry},
@@ -51,9 +54,79 @@ use super::super::{
 /// Original shared grant for an actual firmware BSS interface.
 /// The upper RF owner reserves these for every potential firmware fallback.
 #[derive(Clone, Copy)]
-pub(crate) struct WaveformGrant {
-    pub(crate) interface: Station,
-    pub(crate) grant: rf::Grant,
+struct WaveformGrant {
+    interface: Station,
+    grant: rf::Grant,
+}
+
+/// Original network authorization and all of its RF producer reservations.
+/// The immutable proof projection may be cloned by the TX owners; only
+/// this receipt may retire the actual network/waveform set.
+#[must_use = "retain through private cancellation or physical drain"]
+pub(crate) struct ClientReservation {
+    network: rf::NetworkGrant,
+    grants: KVVec<Option<rf::Grant>>,
+    lifetime: rf::network::ClientLifetime,
+}
+
+impl ClientReservation {
+    pub(crate) fn primary(&self) -> Result<rf::Grant> {
+        self.grants.first().copied().flatten().ok_or(EINVAL)
+    }
+
+    /// Next independent RF deadline for this complete client set.
+    pub(crate) fn deadline<R: rf::PolicyProvider>(
+        &self,
+        owner: &mut rf::Owner<'_, R>,
+        now: u64,
+    ) -> core::result::Result<Option<u64>, rf::Error> {
+        owner.client_set_deadline(self.network, self.grants.as_slice(), now)
+    }
+
+    /// Requalify the complete original set from the actual admitted AP
+    /// beacon. Changed class/geometry/power is not an expiry-only change.
+    /// An older deferred observation never renews or revokes the set.
+    #[inline(never)]
+    pub(crate) fn renew_beacon<R: rf::PolicyProvider>(
+        &mut self,
+        owner: &mut rf::Owner<'_, R>,
+        frame: &wireless_mac80211::pmf::Admitted<'_>,
+        primary: wireless_ieee80211::channel::Channel,
+        seen_ms: u64,
+        now: u64,
+    ) -> core::result::Result<(), rf::Error> {
+        self.lifetime.renew(
+            owner,
+            &mut self.network,
+            self.grants.as_mut_slice(),
+            rf::network::Beacon {
+                frame,
+                primary,
+                seen_ms,
+            },
+            now,
+        )
+    }
+
+    /// Close all current admission before stopping the original producers.
+    pub(crate) fn revoke<R: rf::PolicyProvider>(
+        &self,
+        owner: &mut rf::Owner<'_, R>,
+        now: u64,
+    ) -> core::result::Result<(), rf::Error> {
+        owner.revoke_client_set(self.network, self.grants.as_slice(), now)
+    }
+
+    /// # Safety
+    /// The caller has either never published these reservations or joined
+    /// every physical producer, DMA and callback referencing their tickets.
+    pub(crate) unsafe fn release<R: rf::PolicyProvider>(
+        &mut self,
+        owner: &mut rf::Owner<'_, R>,
+        now: u64,
+    ) -> core::result::Result<(), rf::Error> {
+        owner.release_client_set_after_drain(self.network, self.grants.as_mut_slice(), now)
+    }
 }
 
 /// One immutable association's original shared RF grants, and their derived
@@ -61,6 +134,16 @@ pub(crate) struct WaveformGrant {
 pub(crate) struct Proofs {
     waveforms: KVVec<WaveformGrant>,
     native: KVVec<Grant>,
+}
+
+fn rf_errno(error: rf::Error) -> Error {
+    match error {
+        rf::Error::Capacity => ENOSPC,
+        rf::Error::Busy | rf::Error::Dfs => EBUSY,
+        rf::Error::Prohibited | rf::Error::Evidence => EACCES,
+        rf::Error::Stale => Error::from_errno(dispatch::Error::STALE.linux()),
+        rf::Error::Geometry | rf::Error::Policy | rf::Error::Time => EINVAL,
+    }
 }
 
 fn client(class: rf::PowerClass) -> Client {
@@ -89,14 +172,17 @@ fn phy(value: regulatory::Phy) -> rf::Phy {
     }
 }
 
-fn geometry(waveform: Waveform, grant: &rf::Grant) -> bool {
-    let channel = waveform.channel;
+fn geometry(
+    channel: wireless_mt7925::control::ChannelContext,
+    native_phy: regulatory::Phy,
+    grant: &rf::Grant,
+) -> bool {
     let request = grant.request.channel;
     let width = match channel.width {
         Bandwidth::Mhz20 => {
             request.width() == rf::Width::Mhz20
                 || request.width() == rf::Width::Legacy20
-                    && matches!(waveform.phy, regulatory::Phy::Cck | regulatory::Phy::Ofdm)
+                    && matches!(native_phy, regulatory::Phy::Cck | regulatory::Phy::Ofdm)
         }
         Bandwidth::Mhz40 => request.width() == rf::Width::Mhz40,
         Bandwidth::Mhz80 => request.width() == rf::Width::Mhz80,
@@ -112,45 +198,245 @@ fn geometry(waveform: Waveform, grant: &rf::Grant) -> bool {
         && request.punctured() == 0
 }
 
+/// Check the exact native channel/PHY and conducted ceiling against
+/// the shared client authority, before the physical WCID exists.
+pub(crate) fn qualify_client_grant(grant: &rf::Grant, bssid: [u8; 6], permit: Permit) -> Result {
+    if operation(grant)? != (permit.usage(), bssid)
+        || grant.request.phy != phy(permit.phy())
+        || !geometry(permit.channel(), permit.phy(), grant)
+        || grant.admission.conducted_mbm.is_none_or(|ceiling| {
+            permit
+                .limit()
+                .is_none_or(|limit| i32::from(limit) * 50 > ceiling)
+        })
+    {
+        return Err(EACCES);
+    }
+    Ok(())
+}
+
+pub(crate) fn definition(
+    channel: wireless_mt7925::control::ChannelContext,
+    evidence: rf::ChannelDef,
+) -> Result<rf::ChannelDef> {
+    let width = match channel.width {
+        Bandwidth::Mhz20 if evidence.width() == rf::Width::Legacy20 => rf::Width::Legacy20,
+        Bandwidth::Mhz20 => rf::Width::Mhz20,
+        Bandwidth::Mhz40 => rf::Width::Mhz40,
+        Bandwidth::Mhz80 => rf::Width::Mhz80,
+        Bandwidth::Mhz160 => rf::Width::Mhz160,
+        _ => return Err(EINVAL),
+    };
+    rf::ChannelDef::new(
+        channel.control,
+        width,
+        channel.center.frequency_khz().ok_or(EINVAL)?,
+        None,
+        0,
+    )
+    .map_err(rf_errno)
+}
+
 impl Proofs {
-    /// Build the immutable proof set outside packet/physical queue locks.
-    /// A native BSS has precisely one current network and power class.
+    /// One actual prospective waveform, used identically for candidate
+    /// ranking and subsequent reservation.
+    fn client_waveform<B: AsRef<[wireless_mt7925::board_policy::PowerRange]>>(
+        context: &super::super::mt7925_setup::Context,
+        board: &wireless_mt7925::board_policy::Board<B>,
+        evidence: rf::NetworkEvidence,
+        geometry: wireless_mt7925::control::ChannelContext,
+        phy_class: regulatory::Phy,
+    ) -> Result<(rf::ClientWaveform, Permit)> {
+        let def = definition(geometry, evidence.channel)?;
+        let power = board.power(def).ok_or(EACCES)?;
+        let permit = context
+            .permit(geometry, Usage::Client(client(evidence.class)), phy_class)
+            .map_err(|_| EACCES)?;
+        if !context.regulatory().current(permit) || permit.limit().is_none() {
+            return Err(EACCES);
+        }
+        Ok((
+            rf::ClientWaveform {
+                channel: def,
+                phy: phy(phy_class),
+                power,
+                expires_ms: evidence.expires_ms.min(board.expires_ms()),
+            },
+            permit,
+        ))
+    }
+
+    /// Preview every actual fallback waveform through the same board,
+    /// native and shared authority used at Prepare. No grants are minted.
     #[inline(never)]
-    pub(crate) fn new(waveforms: KVVec<WaveformGrant>) -> Result<Arc<Self>> {
-        if waveforms.is_empty() {
+    pub(crate) fn preview_client<
+        R: rf::PolicyProvider,
+        B: AsRef<[wireless_mt7925::board_policy::PowerRange]>,
+    >(
+        owner: &mut rf::Owner<'_, R>,
+        context: &super::super::mt7925_setup::Context,
+        board: &wireless_mt7925::board_policy::Board<B>,
+        evidence: rf::NetworkEvidence,
+        channel: wireless_mt7925::control::ChannelContext,
+        modes: [u8; 2],
+        now: u64,
+    ) -> Result {
+        if channel.second.is_some() || definition(channel, evidence.channel)? != evidence.channel {
             return Err(EINVAL);
         }
-        let mut native = KVVec::new();
-        for (index, entry) in waveforms.iter().enumerate() {
-            if waveforms[..index]
-                .iter()
-                .any(|old| old.grant.ticket == entry.grant.ticket)
-                || entry.grant.admission.conducted_mbm.is_none()
-            {
-                return Err(EINVAL);
+        let evidence = rf::NetworkEvidence {
+            expires_ms: evidence.expires_ms.min(board.expires_ms()),
+            ..evidence
+        };
+        let mut primary = false;
+        for (geometry, phy_class) in
+            wireless_mt7925::tx_admission::required_waveforms(channel, modes, None)
+                .map_err(|_| EACCES)?
+        {
+            let (waveform, permit) =
+                Self::client_waveform(context, board, evidence, geometry, phy_class)?;
+            let admission = owner
+                .preview_client(evidence, waveform, now)
+                .map_err(rf_errno)?;
+            if admission.conducted_mbm.is_none_or(|ceiling| {
+                permit
+                    .limit()
+                    .is_none_or(|limit| i32::from(limit) * 50 > ceiling)
+            }) {
+                return Err(EACCES);
             }
-            let (usage, bssid) = operation(&entry.grant)?;
-            if let Some(old) = waveforms[..index]
-                .iter()
-                .find(|old| old.interface == entry.interface)
-            {
-                if old.grant.context != entry.grant.context
-                    || operation(&old.grant)? != (usage, bssid)
-                    || old.grant.request.operation != entry.grant.request.operation
-                {
-                    return Err(EINVAL);
-                }
-            } else {
-                native.push(
-                    Grant {
-                        interface: entry.interface,
-                        usage,
-                    },
-                    GFP_KERNEL,
-                )?;
-            }
+            primary |= geometry == channel;
         }
-        Ok(Arc::new(Self { waveforms, native }, GFP_KERNEL)?)
+        if !primary {
+            return Err(EACCES);
+        }
+        Ok(())
+    }
+
+    /// Qualify the entire autonomous firmware fallback envelope using the
+    /// live device's native SKU and the retained installation evidence.
+    /// No arbitrary subset or caller-supplied power snapshot is accepted.
+    #[inline(never)]
+    pub(crate) fn reserve_client<
+        R: rf::PolicyProvider,
+        B: AsRef<[wireless_mt7925::board_policy::PowerRange]>,
+    >(
+        owner: &mut rf::Owner<'_, R>,
+        context: &super::super::mt7925_setup::Context,
+        board: &wireless_mt7925::board_policy::Board<B>,
+        interface: Station,
+        evidence: rf::NetworkEvidence,
+        channel: wireless_mt7925::control::ChannelContext,
+        modes: [u8; 2],
+        now: u64,
+    ) -> Result<(ClientReservation, Arc<Self>, Permit)> {
+        if channel.second.is_some() || definition(channel, evidence.channel)? != evidence.channel {
+            return Err(EINVAL);
+        }
+        let (lifetime, evidence) =
+            rf::network::ClientLifetime::new(evidence, board.expires_ms()).map_err(rf_errno)?;
+        let mut requests = KVVec::new();
+        let mut permits = KVVec::new();
+        let mut primary = None;
+        for (geometry, phy_class) in
+            wireless_mt7925::tx_admission::required_waveforms(channel, modes, None)
+                .map_err(|_| EACCES)?
+        {
+            let (waveform, permit) =
+                Self::client_waveform(context, board, evidence, geometry, phy_class)?;
+            if geometry == channel && primary.is_none() {
+                primary = Some(requests.len());
+            }
+            requests.push(waveform, GFP_KERNEL)?;
+            permits.push(permit, GFP_KERNEL)?;
+        }
+        // The shared owner fixes tuning geometry with the first grant,
+        // so reserve the full context before any narrower fallback.
+        let primary = primary.ok_or(EACCES)?;
+        requests.swap(0, primary);
+        permits.swap(0, primary);
+        let permit = permits[0];
+        let (mut receipt, proofs) = Self::reserve_qualified_set(
+            owner,
+            interface,
+            evidence,
+            requests.as_slice(),
+            permits.as_slice(),
+            lifetime,
+            now,
+        )?;
+        if receipt.primary()?.context.channel != evidence.channel {
+            // SAFETY: this new set is private and no hardware has been programmed.
+            unsafe { receipt.release(owner, now) }.map_err(rf_errno)?;
+            return Err(EBUSY);
+        }
+        Ok((receipt, proofs, permit))
+    }
+
+    /// Reserve all possible waveforms of one original client interface.
+    /// Preallocate the receipt, projection and Arc before any grant is
+    /// created. Failure is a private transaction: no hardware can observe
+    /// the partially built set and all of its tickets are returned.
+    ///
+    /// The first waveform supplies the full tuning context. The caller
+    /// passes a current native permit for each actual waveform, not a
+    /// fabricated conducted-power ceiling.
+    #[inline(never)]
+    fn reserve_qualified_set<R: rf::PolicyProvider>(
+        owner: &mut rf::Owner<'_, R>,
+        interface: Station,
+        evidence: rf::NetworkEvidence,
+        requests: &[rf::ClientWaveform],
+        permits: &[Permit],
+        lifetime: rf::network::ClientLifetime,
+        now: u64,
+    ) -> Result<(ClientReservation, Arc<Self>)> {
+        if interface.epoch.device != owner.radio()
+            || requests.len() != permits.len()
+            || requests.is_empty()
+        {
+            return Err(EINVAL);
+        }
+        let usage = Usage::Client(client(evidence.class));
+        if permits.iter().any(|permit| {
+            permit.generation().epoch() != interface.epoch
+                || permit.usage() != usage
+                || permit.limit().is_none()
+        }) {
+            return Err(EACCES);
+        }
+        let mut grants = KVVec::with_capacity(requests.len(), GFP_KERNEL)?;
+        grants.resize(requests.len(), None, GFP_KERNEL)?;
+        let mut waveforms = KVVec::with_capacity(requests.len(), GFP_KERNEL)?;
+        let mut native = KVVec::with_capacity(1, GFP_KERNEL)?;
+        native.push(Grant { interface, usage }, GFP_KERNEL)?;
+        let allocation = UniqueArc::new_uninit(GFP_KERNEL)?;
+        let network = owner
+            .reserve_client_set(evidence, requests, grants.as_mut_slice(), now)
+            .map_err(rf_errno)?;
+        let mut reservation = ClientReservation {
+            network,
+            grants,
+            lifetime,
+        };
+        let build = (|| {
+            for (slot, permit) in reservation.grants.iter().zip(permits) {
+                let grant = slot.ok_or(EINVAL)?;
+                qualify_client_grant(&grant, evidence.bssid, *permit)?;
+                waveforms
+                    .push_within_capacity(WaveformGrant { interface, grant })
+                    .map_err(|_| ENOMEM)?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = build {
+            // SAFETY: all grant/proof ownership is still private; the
+            // sole shared authority is locked and nothing was published.
+            unsafe { reservation.release(owner, now) }.map_err(rf_errno)?;
+            return Err(error);
+        }
+        let proofs = allocation.write(Self { waveforms, native }).into();
+        Ok((reservation, proofs))
     }
 
     pub(crate) fn contains(&self, ticket: rf::Ticket) -> bool {
@@ -159,19 +445,31 @@ impl Proofs {
             .any(|entry| entry.grant.ticket == ticket)
     }
 
+    /// One firmware contention table serves all native fallback
+    /// waveforms. Apply their complete intersection, after validating
+    /// the original proof set under Core.
+    pub(crate) fn constrain_edca(&self, edca: &mut wireless_mt7925::edca::Negotiated) {
+        for entry in self.waveforms.iter() {
+            if let Some(wmm) = entry.grant.admission.wmm {
+                edca.constrain(wmm);
+            }
+        }
+    }
+
     /// Check against the original shared owner at the doorbell, rather than
-    /// merely trusting the retained grant snapshots. Expiry-only renewal of
-    /// an independently retained fallback also requires a fresh proof set.
+    /// merely trusting the retained grant snapshots. The immutable
+    /// projection describes acknowledged physical constraints, not a
+    /// second expiry authority; live expiry-only extensions preserve it.
     pub(crate) fn validate<R: rf::PolicyProvider>(
         &self,
         rf: &mut rf::Owner<'_, R>,
         now: u64,
     ) -> Result {
         for entry in self.waveforms.iter() {
-            if rf
+            if !rf
                 .validate(entry.grant.ticket, true, now)
                 .map_err(|_| EACCES)?
-                != &entry.grant
+                .extends(&entry.grant)
             {
                 return Err(EACCES);
             }
@@ -181,28 +479,36 @@ impl Proofs {
 
     /// Check one actual native programmed waveform against its exact
     /// shared grant, including the programmed conducted power ceiling.
-    fn qualify(&self, waveform: Waveform, permit: Permit) -> Result {
+    pub(crate) fn qualify(&self, waveform: Waveform, permit: Permit) -> Result {
         let bssid = waveform.peer.ok_or(EACCES)?.addresses.bssid;
+        if waveform.channel != permit.channel()
+            || waveform.usage != permit.usage()
+            || waveform.phy != permit.phy()
+        {
+            return Err(EACCES);
+        }
+        self.qualify_client(waveform.interface, bssid, permit)
+    }
+
+    /// Check the exact selected client waveform before a physical peer
+    /// exists, using the original parent interface and selected BSSID.
+    pub(crate) fn qualify_client(
+        &self,
+        interface: Station,
+        bssid: [u8; 6],
+        permit: Permit,
+    ) -> Result {
         let mut matching = self.waveforms.iter().filter(|entry| {
-            entry.interface == waveform.interface
-                && entry.grant.request.phy == phy(waveform.phy)
-                && operation(&entry.grant).ok() == Some((waveform.usage, bssid))
-                && geometry(waveform, &entry.grant)
+            entry.interface == interface
+                && entry.grant.request.phy == phy(permit.phy())
+                && operation(&entry.grant).ok() == Some((permit.usage(), bssid))
+                && geometry(permit.channel(), permit.phy(), &entry.grant)
         });
         let proof = matching.next().ok_or(EACCES)?;
         if matching.next().is_some() {
             return Err(EINVAL);
         }
-        let limit = i32::from(permit.limit().ok_or(EACCES)?) * 50;
-        if proof
-            .grant
-            .admission
-            .conducted_mbm
-            .is_none_or(|ceiling| limit > ceiling)
-        {
-            return Err(EACCES);
-        }
-        Ok(())
+        qualify_client_grant(&proof.grant, bssid, permit)
     }
 }
 
@@ -395,7 +701,11 @@ pub(crate) fn management_packet(
         format: Format::Native,
         tid: 0,
         pid: 1,
-        protection: mac_tx::Protection::None,
+        protection: if receipt.key().is_some() {
+            mac_tx::Protection::Encrypt
+        } else {
+            mac_tx::Protection::None
+        },
         flags: Flags::NONE,
         timing: Timing::Normal,
     };
@@ -463,7 +773,7 @@ where
     let result = live.stage_mac(
         packet,
         ReportPolicy::Required,
-        None,
+        receipt.key(),
         &proofs.native,
         |waveform, permit| {
             if waveform.station == source.link().station
