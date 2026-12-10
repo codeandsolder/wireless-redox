@@ -76,3 +76,45 @@ is useful for cross-checking, but auto low-word-only reports are not
 full timestamps. No calibrated mapping, native physical acceptance or PHC
 is asserted until these observations pass. Publication remains behind
 the coordinator's #311 gate.
+
+## Owned WMI snapshot path and observer preparation — 2026-12-10
+
+Candidate 4aa26912e80377be874bb1c9f8cbf56b0e6b2ed3 integrates the
+independently recovered WMI 0x5005 event, fixed TLV 0x18b (56-byte
+payload). Explicit mode carries full 64-bit TSF and QTimer; automatic
+mode carries only low 32-bit words. Nonzero automatic high words or an
+unknown mode leave interpretation unavailable, without losing original
+words, selectors or header. TQM and hardware-state words remain raw.
+The source evidence, including service 372 and 0x5012 action 4, is at
+https://app.notion.com/p/42df74be902081d59bece2666566ad71 .
+No command issuance or request/response association is inferred.
+The selected WMI endpoint and acknowledged radio establish origin;
+early or other-endpoint reports are boot-only. HTC credit processing
+and unrelated control transactions remain independent.
+Production handoff: https://github.com/codeandsolder/wireless-redox/issues/355#issuecomment-7586450475 .
+
+All 124 focused host tests passed (1 library, 106 CE owner, 10 clock
+telemetry, 7 HTT). Both exact-kernel AArch64 objects compiled on the
+managed toolchain. Stack scanning found only the same baseline violations:
+UL OFDMA prepare 2272, arm 3152, reserve 2112 bytes; RX skb admit_packets
+2208 bytes. No new violation. Reports:
+https://github.com/codeandsolder/wireless-redox/issues/252#issuecomment-7586288124
+and https://github.com/codeandsolder/wireless-redox/issues/357#issuecomment-7586449668 .
+
+The #259 exact-stock observer from 0c3dc5f05ce4bd13cd7ea9713791cd0cd324f371
+was reused outside the worktree, preserving original code and format.
+Original source SHA-256 45aa9f1aeef14b4c0d7a0dfcfca04942d9854e29649be3f450aab44fde3f27ae.
+Add MLO_OFFSET_MESSAGE=0x28 alongside PPDU_MESSAGE; accept either;
+apply the 16-byte minimum only to PPDU, retaining short timing
+reports, with the original upper bound and ownership checks unchanged.
+Extended source SHA-256 daadf1db37528f5d7c37f81676d1dd0c20971f4d44cee3e5ec228fa68162069c.
+Built with OpenWrt GCC 14.4.0 toolchain-c0e63334e4 against stock
+6.18.64 Module.symvers SHA-256
+deb03395fd135a8bc0327ab85b73c9c7886a3a33fcb9fcaed51ac5530a20814b.
+Verified transfer to Asus:
+ /home/jan/build/wireless-redox/quality/physical-qualification-20261206/wave7-clock-224-20261210/observer.ko
+SHA-256 bb0695462cb615641f80f47c45e15c13e4fec680981206ee5c6ec3efcf559aec.
+Handoff https://github.com/codeandsolder/wireless-redox/issues/259#issuecomment-7586633883 .
+The extended module has not been loaded. Fresh exact FIT, export,
+layout and live-symbol preflight under the Wave7 lease is mandatory.
+At 13:01 UTC the device was reserved by #354 with #271 queued.
