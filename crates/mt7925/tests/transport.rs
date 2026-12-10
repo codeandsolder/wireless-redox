@@ -537,42 +537,7 @@ mod hif {
                 }),
                 Ok(GateObservation::LayoutMismatch)
             );
-            for address in [0x820e_3000, 0x820f_3000] {
-                for bad in [0, arb ^ (1 << 8), arb ^ (1 << 9)] {
-                    for changed_sample in [1, 2] {
-                        let mut seen = 0;
-                        assert_eq!(
-                            layout.observe(expected, |addr| {
-                                if addr == address {
-                                    seen += 1;
-                                    if seen == changed_sample {
-                                        return Ok(bad);
-                                    }
-                                }
-                                sample(addr)
-                            }),
-                            Ok(GateObservation::Pending)
-                        );
-                    }
-                }
-            }
-            for address in [0x820e_3014, 0x820f_3014] {
-                for changed_sample in [1, 2] {
-                    let mut seen = 0;
-                    assert_eq!(
-                        layout.observe(expected, |addr| {
-                            if addr == address {
-                                seen += 1;
-                                if seen == changed_sample {
-                                    return Ok(reset | 4);
-                                }
-                            }
-                            sample(addr)
-                        }),
-                        Ok(GateObservation::Pending)
-                    );
-                }
-            }
+            check_arb_transition(layout, expected, arb, reset, sample);
             let mut seen = 0;
             assert_eq!(
                 layout.observe(expected, |addr| {
@@ -588,6 +553,52 @@ mod hif {
             );
         }
         Ok(())
+    }
+
+    fn check_arb_transition(
+        layout: wireless_mt7925::hif::PcieGateLayout,
+        expected: bool,
+        arb: u32,
+        reset: u32,
+        sample: impl Fn(u32) -> Result<u32, u32>,
+    ) {
+        use wireless_mt7925::hif::GateObservation;
+        for address in [0x820e_3000, 0x820f_3000] {
+            for bad in [0, arb ^ (1 << 8), arb ^ (1 << 9)] {
+                for changed_sample in [1, 2] {
+                    let mut seen = 0;
+                    assert_eq!(
+                        layout.observe(expected, |addr| {
+                            if addr == address {
+                                seen += 1;
+                                if seen == changed_sample {
+                                    return Ok(bad);
+                                }
+                            }
+                            sample(addr)
+                        }),
+                        Ok(GateObservation::Pending)
+                    );
+                }
+            }
+        }
+        for address in [0x820e_3014, 0x820f_3014] {
+            for changed_sample in [1, 2] {
+                let mut seen = 0;
+                assert_eq!(
+                    layout.observe(expected, |addr| {
+                        if addr == address {
+                            seen += 1;
+                            if seen == changed_sample {
+                                return Ok(reset | 4);
+                            }
+                        }
+                        sample(addr)
+                    }),
+                    Ok(GateObservation::Pending)
+                );
+            }
+        }
     }
 
     #[test]

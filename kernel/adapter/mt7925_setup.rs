@@ -492,6 +492,44 @@ impl Context {
         }
     }
 
+    /// Confirm firmware-local BSS and MLD cleanup independently of the
+    /// scheduler and host event fence.
+    pub(crate) fn observe_bss_removal(
+        &self,
+        station: wireless_mt7925::status::Station,
+        bss: u8,
+    ) -> Result {
+        use wireless_mt7925::{boot::Control, mmio::Address, station::retirement::BssObservation};
+        if !self.ready_for(station.epoch) {
+            return Err(ENODEV);
+        }
+        let layout = self.retirement_layouts.as_ref().ok_or(ENODEV)?.station;
+        let mut time = LinuxTime;
+        let deadline = time.now_ms().saturating_add(100);
+        let mut port = ControlPlane::port(&self.control);
+        loop {
+            let observation = port
+                .transaction(|regs, _| {
+                    layout.observe_bss(bss, |address| {
+                        regs.read(Address::Physical(address))
+                            .map_err(boot::Error::Register)
+                    })
+                })
+                .map_err(|_| EIO)?;
+            match observation {
+                BssObservation::Clean => return Ok(()),
+                BssObservation::Pending => {}
+                BssObservation::LayoutMismatch => return Err(ENODEV),
+                BssObservation::InvalidBss => return Err(EINVAL),
+                BssObservation::Unavailable => return Err(EIO),
+            }
+            if time.now_ms() >= deadline {
+                return Err(ETIMEDOUT);
+            }
+            time.sleep_ms(1);
+        }
+    }
+
     pub(crate) fn clear_station_counters(
         &self,
         station: wireless_mt7925::status::Station,

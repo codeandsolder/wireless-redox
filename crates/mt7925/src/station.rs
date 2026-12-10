@@ -767,9 +767,6 @@ impl Registry {
             || profile.state != BssState::Inactive
             || profile.connection != initial.connection
             || tx.revision() != profile.revision()
-            || tx.membership.is_some_and(|membership| {
-                matches!(membership.mode, crate::control::BssMode::Multi { .. })
-            })
             || tx.basic_station() == interface
             || self.record_ref(tx.basic_station()).is_ok()
         {

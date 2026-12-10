@@ -238,7 +238,7 @@ impl PcieGateLayout {
     }
 
     /// Check the live HIF handler, PSE gate and both MAC arbitration
-    /// gates on either side of the firmware HIF flag. The PCIe handler
+    /// gates on either side of the firmware HIF flag. The `PCIe` handler
     /// gates PSE bits 8, 9, 11 and 12 and per-band ARB bits 8/9.
     /// The flag at 0x022301a6 changes after result publication.
     /// The ARB reset request bit must be clear. A zero ARB base
