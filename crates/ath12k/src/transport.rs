@@ -13,8 +13,8 @@ use crate::{
     htt, key_program, mgmt_tx, peer,
     qmi_wlan::{Configuration, Route, RouteError},
     regulatory, regulatory_policy, scan, spatial_reuse_control as sr_control, twt_dialog, ul_ofdma,
-    vdev, wmi, wmi_calibration, wmi_dfs, wmi_echo, wmi_init, wmi_key, wmi_mgmt, wmi_peer, wmi_regulatory,
-    wmi_startup, wmi_vdev,
+    vdev, wmi, wmi_calibration, wmi_dfs, wmi_echo, wmi_init, wmi_key, wmi_mgmt, wmi_peer,
+    wmi_regulatory, wmi_startup, wmi_vdev,
 };
 use core::num::{NonZeroU16, NonZeroU64};
 use twt_dialog::owner as twt_owner;
