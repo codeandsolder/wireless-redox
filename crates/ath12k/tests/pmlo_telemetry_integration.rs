@@ -244,7 +244,7 @@ const SCOPE: Scope = Scope {
     peer: None,
 };
 
-fn source(chip: Chip, endpoint: Endpoint) -> Source {
+const fn source(chip: Chip, endpoint: Endpoint) -> Source {
     Source {
         radio: RADIO,
         chip,
@@ -269,6 +269,44 @@ fn preferred_batch(id: u16) -> Vec<u8> {
     message[10..12].copy_from_slice(&id.to_le_bytes());
     batch.extend(message);
     batch
+}
+
+fn assert_flight(
+    collector: &mut Collector<Vec<Option<wireless_mac80211::telemetry::Record>>>,
+    at: Stamp,
+    id: u16,
+    catalog: u16,
+) -> Result<(), String> {
+    let catalog = core::num::NonZeroU16::new(catalog).ok_or("catalog")?;
+    let first = collector.pop().ok_or("missing loss")?;
+    assert_eq!(
+        first.sample.event,
+        Event::FirmwareDiagnosticBatch {
+            catalog,
+            dropped: 7
+        }
+    );
+    let second = collector.pop().ok_or("missing message")?;
+    let decoded = wire(wireless_mac80211::telemetry::Record::from_words(
+        second.words(),
+    ))?;
+    assert_eq!(decoded, second);
+    assert_eq!(decoded.sample.at, at);
+    assert_eq!(decoded.sample.scope, SCOPE);
+    let Event::FirmwareDiagnostic(record) = decoded.sample.event else {
+        return Err("not firmware diagnostic".into());
+    };
+    assert_eq!(record.identity(), (catalog, id, 0x9d));
+    assert_eq!(record.timestamp(), (56, 0x0012_3456_89ab_cdef));
+    assert_eq!(record.arguments(), &[1, 2, 3, u32::MAX]);
+    let Export::Snapshot { stats, .. } = collector.snapshot() else {
+        return Err("missing snapshot".into());
+    };
+    assert_eq!(
+        (stats.recorded, stats.drained, stats.overwritten),
+        (2, 2, 0)
+    );
+    Ok(())
 }
 
 #[test]
@@ -347,35 +385,7 @@ fn routed_stock_radio_diagnostics_reach_shared_recorder() -> Result<(), String> 
                 rejected: 0
             })
         );
-        let catalog = core::num::NonZeroU16::new(catalog).ok_or("catalog")?;
-        let first = collector.pop().ok_or("missing loss")?;
-        assert_eq!(
-            first.sample.event,
-            Event::FirmwareDiagnosticBatch {
-                catalog,
-                dropped: 7
-            }
-        );
-        let second = collector.pop().ok_or("missing message")?;
-        let decoded = wire(wireless_mac80211::telemetry::Record::from_words(
-            second.words(),
-        ))?;
-        assert_eq!(decoded, second);
-        assert_eq!(decoded.sample.at, origin.at);
-        assert_eq!(decoded.sample.scope, SCOPE);
-        let Event::FirmwareDiagnostic(record) = decoded.sample.event else {
-            return Err("not firmware diagnostic".into());
-        };
-        assert_eq!(record.identity(), (catalog, id, 0x9d));
-        assert_eq!(record.timestamp(), (56, 0x0012_3456_89ab_cdef));
-        assert_eq!(record.arguments(), &[1, 2, 3, u32::MAX]);
-        let Export::Snapshot { stats, .. } = collector.snapshot() else {
-            return Err("missing snapshot".into());
-        };
-        assert_eq!(
-            (stats.recorded, stats.drained, stats.overwritten),
-            (2, 2, 0)
-        );
+        assert_flight(&mut collector, origin.at, id, catalog)?;
     }
     Ok(())
 }
