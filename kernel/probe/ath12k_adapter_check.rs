@@ -783,6 +783,38 @@ mod startup_codegen {
     > = Group::start_once;
     type Owner = hif_start::Owner<ProbeProtocol>;
     type Controller = htc::Controller<ProbeProtocol>;
+    use hif_start::umac_pair;
+    type RecoveryPair = umac_pair::Owner<ProbeProtocol>;
+    #[used]
+    static RECOVERY_PAIR_PREPARE: fn(
+        [Owner; 2],
+        &wlfw_group::Group,
+        Arc<dyn wlfw_group::Kick>,
+        NonZeroU64,
+        NonZeroU64,
+    ) -> core::result::Result<
+        Option<KBox<RecoveryPair>>,
+        umac_pair::Failure,
+    > = RecoveryPair::prepare;
+    #[used]
+    static RECOVERY_PAIR_ACTIVATE: unsafe fn(
+        &mut RecoveryPair,
+        [&remoteproc::UserPd; 2],
+    ) -> core::result::Result<(), umac_pair::Failure> = RecoveryPair::activate;
+    #[used]
+    static RECOVERY_PAIR_ADVANCE: fn(
+        &mut RecoveryPair,
+        [&remoteproc::UserPd; 2],
+        &mut dyn umac_pair::HostStages<ProbeProtocol>,
+    ) -> core::result::Result<
+        umac_pair::Progress,
+        umac_pair::Failure,
+    > = RecoveryPair::advance;
+    #[used]
+    static RECOVERY_PAIR_CANCEL: fn(&mut RecoveryPair) -> Result = RecoveryPair::discard_private;
+    #[used]
+    static RECOVERY_PAIR_INVALIDATE: fn(&mut RecoveryPair) = RecoveryPair::invalidate;
+
     #[used]
     static BEACON_PREPARE: fn(
         &Controller,
