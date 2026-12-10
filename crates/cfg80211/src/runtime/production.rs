@@ -273,27 +273,18 @@ pub trait Frontend<P: ProfileSource, B>: Control<P, B> {
         None
     }
 
-    /// Next original peer by stable, monotonically allocated incarnation,
-    /// not a MAC address or array position. No shadow station inventory.
+    /// Borrow the requested original peer or the next peer after the
+    /// stable incarnation cursor. The callback may borrow locally assembled
+    /// rate fields without retaining them or allocating a shadow inventory.
+    ///
     /// # Errors
-    /// Unsupported query or stale original interface/peer owner.
-    fn next_station(
+    /// Unsupported query, stale original owner, or the consumer's error.
+    fn with_station<R>(
         &self,
         _view: InterfaceView,
-        _after: Option<NonZeroU64>,
-    ) -> Result<Option<StationRecord<'_>>> {
-        Err(Error::UNSUPPORTED)
-    }
-
-    /// Look up a single peer directly in the original peer owner. Absence
-    /// is an empty dump, never a request to enumerate all stations.
-    /// # Errors
-    /// Unsupported direct query or stale original interface/peer owner.
-    fn lookup_station(
-        &self,
-        _view: InterfaceView,
-        _peer: [u8; 6],
-    ) -> Result<Option<StationRecord<'_>>> {
+        _selection: StationSelection,
+        _consume: impl FnOnce(Option<StationRecord<'_>>) -> Result<R>,
+    ) -> Result<R> {
         Err(Error::UNSUPPORTED)
     }
 
@@ -314,6 +305,26 @@ pub enum PrivateRegulatory<'a> {
     Private(replies::RegDomain<'a>),
     /// Self-managed device has not yet supplied its required private domain.
     SelfManagedUnavailable,
+}
+
+/// Selection within the original interface's peer inventory.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StationSelection {
+    /// Exact peer MAC address.
+    Address([u8; 6]),
+    /// Next peer after an original incarnation; None starts enumeration.
+    Next(Option<NonZeroU64>),
+}
+
+impl StationSelection {
+    /// Whether an original peer matches the requested address or cursor.
+    #[must_use = "Filter the exact original peer before encoding its station report"]
+    pub fn matches(self, incarnation: NonZeroU64, address: [u8; 6]) -> bool {
+        match self {
+            Self::Address(peer) => address == peer,
+            Self::Next(after) => after.is_none_or(|id| incarnation > id),
+        }
+    }
 }
 
 /// Original peer-incarnation and its current measurements.
@@ -1210,6 +1221,9 @@ where
             }
             Operation::GetInterface(t) => {
                 self.encode_interface::<P, B>(registry, t.interface, output)?
+            }
+            Operation::GetStation(target, peer) => {
+                self.encode_station::<P, B>(target.interface, peer, output)?
             }
             Operation::GetReg(id) => self.encode_regulatory::<P, B>(id, output)?,
             _ => return Err(Error::INVALID),

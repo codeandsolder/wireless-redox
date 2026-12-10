@@ -420,9 +420,23 @@ impl<B: ring::Io, S: ring::Storage<Owner = Ticket>, P: token::Storage> Queue<B, 
         epoch: Epoch,
         release: Release,
     ) -> Result<FirmwareProgress<P::Owner>, Error<B::Error>> {
+        self.firmware_free_observed(epoch, release, |_| {})
+    }
+
+    /// Apply the firmware indication and project the original accepted
+    /// token owner before either completion can remove it.
+    ///
+    /// # Errors
+    /// Same ownership errors as `firmware_free`.
+    pub fn firmware_free_observed(
+        &mut self,
+        epoch: Epoch,
+        release: Release,
+        observe: impl FnOnce(&P::Owner),
+    ) -> Result<FirmwareProgress<P::Owner>, Error<B::Error>> {
         self.require_completion()?;
         self.tokens
-            .firmware_free(epoch, release)
+            .firmware_free_observed(epoch, release, observe)
             .map_err(Error::Token)
     }
 
