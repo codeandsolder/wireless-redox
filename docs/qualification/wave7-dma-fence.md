@@ -3100,3 +3100,62 @@ verification 128 B, powered callback 448 B, common setting verifier
 TID entrypoint witness (required because the combined baseline has no
 concrete caller yet) was restored after compilation. Final logs and
 witness: coordinator `admissions/wave7-lut-recovery-20261210/`.
+
+### Reversible paired whole-REO-cache diagnostic (2026-12-11)
+
+The original mode-21 physical trial issued the short, invalid 36-byte
+flush body (`0x9236`) and received a failing tag-287 response. The vendor
+QCA5332/QCN6432 generated layouts instead require a 40-byte body with
+8-byte TLV header (`0xa236`). Successful entire-cache flush with bit 14
+asserted holds the whole cache. `REO_R0_QUEUE_DESC_BLOCK_INFO` at
+`0x00a38d48` reports the whole-cache hold in bit 4 and the four separate
+address-resource holds in bits 0–3. The corresponding whole-cache
+unblock is `0xa238`, subtype 1, with exact successful tag-288 status
+(body 104 bytes, subtype detail 2). A flush completion by itself proves
+neither a physical hold nor restoration.
+
+Commits 2ee77cc9, 7c28e5de and 304596b6 on
+`integration/wave7-cache-unblock-20261211` retain the original joined
+command/status namespace. Prepare both members by consuming every old
+source descriptor and correlating every outstanding old status, keeping
+all original owners retained. Only then take both original clear-cache
+physical baselines. This eliminates late old commands changing the
+address-block bitmap while the new probe runs. Publish each flush once,
+correlate its original boot/slot/status, require a fresh exact whole-cache
+hold with unchanged address-resource bits, then publish the whole-cache
+unblock once and correlate its own exact subtype/status. Completion also
+requires the original unblocked physical word. A successful flush on
+one member gets its own restore opportunity even if the other member's
+flush fails or times out; a failed pair never becomes a successful pair.
+No ordinary command admission or original DMA ownership is released.
+Preparation, flush and restoration each use a retained absolute deadline;
+the kernel supplies a five-second budget per phase, consistent with the
+existing REO command retirement timeout. Restore gets a fresh budget
+after both flush outcomes are known, not a refreshed budget per poll.
+
+The actual adapter uses the original joined HIF/NAPI and shared producer
+pause, and reads the original fixed UMAC MMIO mapping under the original
+powered group. Polling is bounded and sleeping occurs outside firmware
+transition locks. The diagnostic is exposed on the existing
+`PoweredStops` owner after transferring both original host-source plans,
+so later OFF cannot bypass an incomplete or failed cache probe by
+constructing another cursor. Successful restoration is reobserved before
+OFF. This is diagnostic plumbing, not an ordinary runtime recovery
+operation, a terminal DMA fence, or a new firmware qualification.
+
+Physical retest with the corrected length and explicit unblock is still
+required. No physical session was performed here; the current #404/#272
+cold-boot image and hardware ownership were not changed.
+
+First focused hosted regression (2ee77cc9): 43/43 passed. The exact
+304596b6 ARM64 production-composition object compiled successfully;
+module 1579 stack frames (max 2032 B), ath12k 963 (max 1952 B),
+cfg80211 253 (max 1456 B), mac80211 448 (max 1744 B), ieee80211 73
+(max 544 B); all 3316 frames within 2048 B. New paired cursor 640 B,
+restore group callback 624 B, diagnostic owner 448 B, prepare owner
+208 B, flush/unblock command adapters 336/272 B. Initial Kbuild mixed
+revisions because the source edit preceded completion of the previous
+metadata build; removing this worker's stale ath12k objects and rebuilding
+with managed sccache resolved it. Logs: coordinator
+`admissions/wave7-cache-unblock-20261211/`, `kbuild-exact.log`,
+`kbuild-exact-revision.txt`, `*-exact.stack`.
