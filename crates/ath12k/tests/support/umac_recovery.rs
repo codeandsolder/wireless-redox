@@ -16,11 +16,14 @@ pub struct Firmware {
     pub members: [Setup; 2],
     pub words: [[u8; 12]; 2],
     pub host_done: [bool; 2],
-    pub publish_ready: [bool; 2],
+    pub start_ready: [bool; 2],
+    pub start_attempts: Vec<Start>,
     pub unstable: [bool; 2],
-    pub unstable_after_host: bool,
-    pub permits: Vec<StagePermit>,
-    pub attempts: Vec<Start>,
+    pub unstable_after_host: [bool; 2],
+    pub now_ns: u64,
+    pub host_delay_ns: u64,
+    pub ack_delay_ns: u64,
+    pub permits: Vec<(Setup, Stage, core::num::NonZeroU64, u64)>,
     pub events: Vec<Event>,
     pub fail: Option<Event>,
 }
@@ -31,11 +34,14 @@ impl Firmware {
             members,
             words: [initial_mailbox(); 2],
             host_done: [true; 2],
-            publish_ready: [true; 2],
+            start_ready: [true; 2],
+            start_attempts: Vec::new(),
             unstable: [false; 2],
-            unstable_after_host: false,
+            unstable_after_host: [false; 2],
+            now_ns: 0,
+            host_delay_ns: 0,
+            ack_delay_ns: 0,
             permits: Vec::new(),
-            attempts: Vec::new(),
             events: Vec::new(),
             fail: None,
         }
@@ -63,6 +69,10 @@ impl Firmware {
 
 impl PairOps for Firmware {
     type Error = &'static str;
+
+    fn now_ns(&mut self) -> Result<u64, Self::Error> {
+        Ok(self.now_ns)
+    }
 
     fn observe(&mut self, setup: Setup) -> Result<Option<Observation>, Self::Error> {
         if self.unstable[self.index(setup)?] {
@@ -94,41 +104,51 @@ impl PairOps for Firmware {
     }
 
     fn publish_start(&mut self, start: Start) -> Result<bool, Self::Error> {
-        self.attempts.push(start);
-        if !self.publish_ready[self.index(start.setup())?] {
+        let index = self.index(start.setup())?;
+        self.start_attempts.push(start);
+        if !self.start_ready[index] {
             return Ok(false);
         }
         self.record(Event::Start(start))?;
         Ok(true)
     }
 
-    fn host_stage(&mut self, permit: StagePermit) -> Result<bool, Self::Error> {
-        let setup = permit.setup();
+    fn host_stage(&mut self, permit: &StagePermit) -> Result<bool, Self::Error> {
+        let (setup, stage) = (permit.setup(), permit.stage());
         let index = self.index(setup)?;
         assert_eq!(permit.peer(), self.members[1 - index]);
-        self.permits.push(permit);
-        self.record(Event::Host(setup, permit.stage()))?;
-        if self.unstable_after_host && index == 1 {
-            self.unstable[1] = true;
+        self.permits
+            .push((setup, stage, permit.serial(), permit.deadline_ns()));
+        self.record(Event::Host(setup, stage))?;
+        self.now_ns = self
+            .now_ns
+            .checked_add(self.host_delay_ns)
+            .ok_or("clock overflow")?;
+        if self.unstable_after_host[index] {
+            self.unstable[index] = true;
         }
         Ok(self.host_done[index])
     }
 
     fn acknowledge(&mut self, ack: Acknowledgement) -> Result<(), Self::Error> {
         let setup = ack.setup();
-        let Some(observation) = self.observe(setup)? else {
-            return Err("unstable ack");
+        let Some(sample) = self.observe(setup)? else {
+            return Err("unstable stage");
         };
-        let State::Pending(stage) = observation.state() else {
+        let State::Pending(stage) = sample.state() else {
             return Err("changed stage");
         };
-        if observation.acknowledgement(setup, stage) != Ok(ack) {
+        if sample.acknowledgement(setup, stage) != Ok(ack) {
             return Err("wrong acknowledgement");
         }
         self.record(Event::Ack(setup, stage))?;
         let index = self.index(setup)?;
         self.words[index][8..12].copy_from_slice(&ack.ack_word());
         self.words[index][4..8].copy_from_slice(&ack.request_word());
+        self.now_ns = self
+            .now_ns
+            .checked_add(self.ack_delay_ns)
+            .ok_or("clock overflow")?;
         Ok(())
     }
 }
