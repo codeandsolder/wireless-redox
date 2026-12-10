@@ -164,6 +164,13 @@ fn descriptor_fields_and_empty_cookie_are_independent() -> Result<(), String> {
 struct Fence;
 impl Ops for Fence {
     type Error = ();
+    fn shutdown_group(
+        &mut self,
+        _: &wireless_ath12k::platform_lifecycle::Inventory,
+        _: wireless_ath12k::platform_lifecycle::GroupShutdown,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
     fn shutdown(&mut self, _: BootIdentity, _: Shutdown) -> Result<(), ()> {
         Ok(())
     }

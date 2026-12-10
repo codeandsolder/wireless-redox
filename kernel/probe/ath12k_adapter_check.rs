@@ -674,14 +674,18 @@ mod startup_codegen {
         fn join(&mut self) -> Result {
             Err(ENOTSUPP)
         }
-        fn halt_powered_dma(
-            &mut self,
-            _: &super::remoteproc::UserPd,
-            _: Option<&dyn super::wlfw::Retirement>,
+        fn halt_powered_group<P: super::htc::Protocol>(
+            _: &wireless_ath12k::platform_lifecycle::Inventory,
+            _: [Option<super::recovery::PoweredMember<'_, Self, P>>;
+                wireless_ath12k::platform_lifecycle::MAX_DEVICES],
         ) -> Result {
             Err(ENOTSUPP)
         }
-        fn fence_dma(&mut self) -> Result {
+        fn fence_group<P: super::htc::Protocol>(
+            _: &wireless_ath12k::platform_lifecycle::Inventory,
+            _: [Option<super::recovery::PhysicalMember<'_, Self, P>>;
+                wireless_ath12k::platform_lifecycle::MAX_DEVICES],
+        ) -> Result {
             Err(ENOTSUPP)
         }
         fn drain(&mut self, _: &wireless_ath12k::platform_lifecycle::Quiesced) -> Result {

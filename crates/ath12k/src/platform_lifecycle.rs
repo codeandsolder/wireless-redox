@@ -223,11 +223,17 @@ pub enum Shutdown {
     MaskInterrupts,
     /// Join all software callbacks and admitted operations.
     JoinCallbacks,
-    /// Halt powered DMA producers while their registers remain accessible.
-    HaltPoweredDma,
     /// Stop the original firmware execution owner, independently of DMA.
     StopFirmware,
-    /// Establish the physical DMA fence for the device.
+}
+
+/// Physical barriers that must retain and inspect the entire original
+/// group together. A local register stop is not a group DMA fence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GroupShutdown {
+    /// Hold powered producers while all necessary registers remain accessible.
+    HaltPoweredDma,
+    /// Establish the complete held physical fence after firmware shutdown.
     StopDma,
 }
 
@@ -236,6 +242,8 @@ pub enum Shutdown {
 pub enum Phase {
     /// Close and fence all physical producers.
     Shutdown(Shutdown),
+    /// A physical barrier spanning the entire original inventory.
+    GroupShutdown(GroupShutdown),
     /// Join submission workers and return private staging leases.
     JoinProducers,
     /// Join shared callback consumers after all physical callbacks stop.
@@ -330,7 +338,7 @@ impl Restart {
 pub trait Ops {
     /// Close all new ingress, mask interrupt producers, join software
     /// activity (including QRTR, BH work, NAPI and retry timers), stop
-    /// firmware execution, or establish a real device DMA fence as requested. The adapter must
+    /// or stop firmware execution as requested. The adapter must
     /// also prevent a queued interrupt worker from re-enabling IRQs.
     ///
     /// # Errors
@@ -346,6 +354,17 @@ pub trait Ops {
     /// # Errors
     /// Outstanding callbacks prevent advancement.
     fn join_group_callbacks(&mut self) -> Result<(), Self::Error>;
+
+    /// Execute a physical barrier across the exact original group,
+    /// retaining all members and previous stop progress across retries.
+    ///
+    /// # Errors
+    /// A failed or uncertain member blocks the entire group barrier.
+    fn shutdown_group(
+        &mut self,
+        inventory: &Inventory,
+        action: GroupShutdown,
+    ) -> Result<(), Self::Error>;
 
     /// Error returned by a failed platform barrier.
     type Error;
@@ -439,7 +458,10 @@ impl Recovery {
     #[must_use = "drain ownership only after all DMA producers are fenced"]
     pub const fn quiesced(&self) -> Option<&Quiesced> {
         match self.phase {
-            Phase::Shutdown(_) | Phase::JoinProducers | Phase::JoinGroupCallbacks => None,
+            Phase::Shutdown(_)
+            | Phase::GroupShutdown(_)
+            | Phase::JoinProducers
+            | Phase::JoinGroupCallbacks => None,
             Phase::DrainOwners
             | Phase::DrainGroup
             | Phase::ReleaseResources
@@ -456,6 +478,7 @@ impl Recovery {
                 Some(DevicesDrained(&self.proof))
             }
             Phase::Shutdown(_)
+            | Phase::GroupShutdown(_)
             | Phase::JoinProducers
             | Phase::JoinGroupCallbacks
             | Phase::DrainOwners => None,
@@ -469,10 +492,12 @@ impl Recovery {
             Phase::Shutdown(Shutdown::MaskInterrupts) => Phase::JoinProducers,
             Phase::JoinProducers => Phase::Shutdown(Shutdown::JoinCallbacks),
             Phase::Shutdown(Shutdown::JoinCallbacks) => Phase::JoinGroupCallbacks,
-            Phase::JoinGroupCallbacks => Phase::Shutdown(Shutdown::HaltPoweredDma),
-            Phase::Shutdown(Shutdown::HaltPoweredDma) => Phase::Shutdown(Shutdown::StopFirmware),
-            Phase::Shutdown(Shutdown::StopFirmware) => Phase::Shutdown(Shutdown::StopDma),
-            Phase::Shutdown(Shutdown::StopDma) => Phase::DrainOwners,
+            Phase::JoinGroupCallbacks => Phase::GroupShutdown(GroupShutdown::HaltPoweredDma),
+            Phase::GroupShutdown(GroupShutdown::HaltPoweredDma) => {
+                Phase::Shutdown(Shutdown::StopFirmware)
+            }
+            Phase::Shutdown(Shutdown::StopFirmware) => Phase::GroupShutdown(GroupShutdown::StopDma),
+            Phase::GroupShutdown(GroupShutdown::StopDma) => Phase::DrainOwners,
             Phase::DrainOwners => Phase::DrainGroup,
             Phase::DrainGroup => Phase::ReleaseResources,
             Phase::ReleaseResources | Phase::Retired => Phase::Retired,
@@ -493,6 +518,9 @@ impl Recovery {
         let group = match self.phase {
             Phase::JoinProducers => Some(ops.join_producers()),
             Phase::JoinGroupCallbacks => Some(ops.join_group_callbacks()),
+            Phase::GroupShutdown(action) => {
+                Some(ops.shutdown_group(self.proof.inventory(), action))
+            }
             Phase::DrainGroup => Some(ops.drain_group(&DevicesDrained(&self.proof))),
             _ => None,
         };
@@ -524,7 +552,8 @@ impl Recovery {
             Phase::Shutdown(action) => ops.shutdown(boot, action),
             Phase::DrainOwners => ops.drain(boot, &self.proof),
             Phase::ReleaseResources => ops.release(boot, &GroupDrained(&self.proof)),
-            Phase::JoinProducers
+            Phase::GroupShutdown(_)
+            | Phase::JoinProducers
             | Phase::JoinGroupCallbacks
             | Phase::DrainGroup
             | Phase::Retired
@@ -576,6 +605,20 @@ pub trait DeviceOps {
     /// # Errors
     /// Failure prevents the group from advancing to the next barrier.
     fn shutdown(&mut self, action: Shutdown) -> Result<(), Self::Error>;
+
+    /// Execute the exact physical group barrier over the original retained
+    /// devices in their original sparse inventory positions. Never substitute
+    /// local independent success for paired physical quiescence.
+    ///
+    /// # Errors
+    /// Failed barrier preserves the original member owners for retry.
+    fn shutdown_group(
+        inventory: &Inventory,
+        devices: &mut [Option<Self>; MAX_DEVICES],
+        action: GroupShutdown,
+    ) -> Result<(), Self::Error>
+    where
+        Self: Sized;
 
     /// Retire local packet and command owners; retain the armed allocations.
     /// # Errors
@@ -759,6 +802,17 @@ impl<D: DeviceOps, G: SharedOps<Error = D::Error>> Ops for BoundOps<D, G> {
 
     fn join_group_callbacks(&mut self) -> Result<(), Self::Error> {
         self.shared.join().map_err(OwnedError::Backend)
+    }
+
+    fn shutdown_group(
+        &mut self,
+        inventory: &Inventory,
+        action: GroupShutdown,
+    ) -> Result<(), Self::Error> {
+        if inventory != &self.inventory {
+            return Err(OwnedError::Inventory);
+        }
+        D::shutdown_group(inventory, &mut self.devices, action).map_err(OwnedError::Backend)
     }
 
     fn drain(&mut self, boot: BootIdentity, proof: &Quiesced) -> Result<(), Self::Error> {

@@ -459,6 +459,13 @@ fn published_timeout_fences_vif_until_producer_reset() -> Result<(), Error> {
     struct Backend;
     impl Ops for Backend {
         type Error = Error;
+        fn shutdown_group(
+            &mut self,
+            _: &wireless_ath12k::platform_lifecycle::Inventory,
+            _: wireless_ath12k::platform_lifecycle::GroupShutdown,
+        ) -> Result<(), Self::Error> {
+            Ok(())
+        }
         fn shutdown(&mut self, _: BootIdentity, _: Shutdown) -> Result<(), Error> {
             Ok(())
         }

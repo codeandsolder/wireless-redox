@@ -2,8 +2,8 @@
 use core::num::NonZeroU64;
 use wireless_ath12k::{
     platform_lifecycle::{
-        Admission, AdmissionError, DevicesDrained, Error, GroupDrained, Inventory, MAX_DEVICES,
-        Ops, Phase, Progress, Quiesced, Recovery, Shutdown,
+        Admission, AdmissionError, DevicesDrained, Error, GroupDrained, GroupShutdown, Inventory,
+        MAX_DEVICES, Ops, Phase, Progress, Quiesced, Recovery, Shutdown,
     },
     transport::BootIdentity,
 };
@@ -44,6 +44,18 @@ impl Ops for Backend {
         self.record(Progress::Device {
             boot,
             phase: Phase::Shutdown(action),
+        })
+    }
+
+    fn shutdown_group(
+        &mut self,
+        inventory: &Inventory,
+        action: GroupShutdown,
+    ) -> Result<(), Self::Error> {
+        assert_eq!(inventory.boots()[1], None);
+        assert!(inventory.contains(B));
+        self.record(Progress::Group {
+            phase: Phase::GroupShutdown(action),
         })
     }
 
@@ -123,7 +135,10 @@ fn fail_then_pass(
         recovery.quiesced().is_some(),
         !matches!(
             phase,
-            Phase::Shutdown(_) | Phase::JoinProducers | Phase::JoinGroupCallbacks
+            Phase::Shutdown(_)
+                | Phase::GroupShutdown(_)
+                | Phase::JoinProducers
+                | Phase::JoinGroupCallbacks
         )
     );
     assert_eq!(
@@ -149,13 +164,16 @@ fn every_group_barrier_covers_all_producers_and_failure_is_retryable() -> Result
         Phase::JoinProducers,
         Phase::Shutdown(Shutdown::JoinCallbacks),
         Phase::JoinGroupCallbacks,
-        Phase::Shutdown(Shutdown::HaltPoweredDma),
+        Phase::GroupShutdown(GroupShutdown::HaltPoweredDma),
         Phase::Shutdown(Shutdown::StopFirmware),
-        Phase::Shutdown(Shutdown::StopDma),
+        Phase::GroupShutdown(GroupShutdown::StopDma),
         Phase::DrainOwners,
     ];
     for phase in stages {
-        if matches!(phase, Phase::JoinProducers | Phase::JoinGroupCallbacks) {
+        if matches!(
+            phase,
+            Phase::JoinProducers | Phase::JoinGroupCallbacks | Phase::GroupShutdown(_)
+        ) {
             fail_then_pass(&mut recovery, &mut ops, Progress::Group { phase })?;
             continue;
         }
@@ -184,7 +202,7 @@ fn every_group_barrier_covers_all_producers_and_failure_is_retryable() -> Result
     }
     assert_eq!(recovery.phase(), Phase::Retired);
     assert_eq!(check(recovery.advance(&mut ops))?, None);
-    assert_eq!(ops.events.len(), 19);
+    assert_eq!(ops.events.len(), 17);
     let restart = check(recovery.restart())?;
     assert_eq!(restart.old(), &inventory);
     let mut next = [None; MAX_DEVICES];
@@ -302,6 +320,7 @@ mod bound {
         Close,
         JoinProducers,
         Join,
+        Physical(GroupShutdown),
         Drain,
         Release,
     }
@@ -348,6 +367,22 @@ mod bound {
 
         fn shutdown(&mut self, action: Shutdown) -> Result<(), Self::Error> {
             record(&self.log, local(self.boot, Phase::Shutdown(action)))
+        }
+
+        fn shutdown_group(
+            inventory: &Inventory,
+            devices: &mut [Option<Self>; MAX_DEVICES],
+            action: GroupShutdown,
+        ) -> Result<(), Self::Error> {
+            // The paired backend sees the actual retained members together
+            // in the original sparse positions on every retry.
+            for (slot, boot) in devices.iter().zip(inventory.boots()) {
+                assert_eq!(slot.as_ref().map(|member| member.boot), *boot);
+            }
+            let first = devices[0].as_ref().ok_or("lost first owner")?;
+            let second = devices[2].as_ref().ok_or("lost second owner")?;
+            assert!(Rc::ptr_eq(&first.log, &second.log));
+            record(&first.log, Event::Physical(action))
         }
 
         fn drain(&mut self, proof: &Quiesced) -> Result<(), Self::Error> {
@@ -668,9 +703,9 @@ mod bound {
         expected.push(Event::JoinProducers);
         expected.extend([A, B].map(|boot| local(boot, Phase::Shutdown(Shutdown::JoinCallbacks))));
         expected.push(Event::Join);
-        expected.extend([A, B].map(|boot| local(boot, Phase::Shutdown(Shutdown::HaltPoweredDma))));
+        expected.push(Event::Physical(GroupShutdown::HaltPoweredDma));
         expected.extend([A, B].map(|boot| local(boot, Phase::Shutdown(Shutdown::StopFirmware))));
-        expected.extend([A, B].map(|boot| local(boot, Phase::Shutdown(Shutdown::StopDma))));
+        expected.push(Event::Physical(GroupShutdown::StopDma));
         expected.extend([A, B].map(|boot| local(boot, Phase::DrainOwners)));
         expected.extend([Event::Drain, Event::Release]);
         expected.extend([A, B].map(|boot| local(boot, Phase::ReleaseResources)));
@@ -678,8 +713,9 @@ mod bound {
             Event::Close,
             Event::JoinProducers,
             Event::Join,
-            local(B, Phase::Shutdown(Shutdown::HaltPoweredDma)),
+            Event::Physical(GroupShutdown::HaltPoweredDma),
             local(B, Phase::Shutdown(Shutdown::StopFirmware)),
+            Event::Physical(GroupShutdown::StopDma),
             Event::Drain,
             Event::Release,
             local(A, Phase::ReleaseResources),

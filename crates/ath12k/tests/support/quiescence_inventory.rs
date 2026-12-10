@@ -13,6 +13,13 @@ struct Mock;
 
 impl Ops for Mock {
     type Error = Infallible;
+    fn shutdown_group(
+        &mut self,
+        _: &wireless_ath12k::platform_lifecycle::Inventory,
+        _: wireless_ath12k::platform_lifecycle::GroupShutdown,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
 
     fn shutdown(&mut self, _: BootIdentity, _: Shutdown) -> Result<(), Self::Error> {
         Ok(())

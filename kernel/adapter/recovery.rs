@@ -12,8 +12,8 @@ use core::mem::ManuallyDrop;
 use kernel::{prelude::*, sync::Arc};
 use wireless_ath12k::{
     platform_lifecycle::{
-        DeviceOps, DevicesDrained, GroupDrained, Inventory, MAX_DEVICES, OwnedRecovery, Quiesced,
-        SharedOps, Shutdown, StartupDevice, StartupShared,
+        DeviceOps, DevicesDrained, GroupDrained, GroupShutdown, Inventory, MAX_DEVICES,
+        OwnedRecovery, Quiesced, SharedOps, Shutdown, StartupDevice, StartupShared,
     },
     transport::BootIdentity,
 };
@@ -33,16 +33,58 @@ pub(crate) trait Platform {
     fn close(&mut self) -> Result;
     fn mask(&mut self) -> Result;
     fn join(&mut self) -> Result;
-    /// Halt producers that require powered registers, before any firmware stop.
-    /// This does not certify complete group DMA isolation.
-    fn halt_powered_dma(
-        &mut self,
-        firmware: &remoteproc::UserPd,
-        service: Option<&dyn wlfw::Retirement>,
-    ) -> Result;
-    fn fence_dma(&mut self) -> Result;
+    /// Hold the original group's powered producers after callback join.
+    /// The backend obtains exact WLAN OFF acknowledgements on the
+    /// original joined services when its physical contract requires them.
+    /// A failed/lost service may only use an independently qualified
+    /// physical shutdown path, never a manufactured OFF witness.
+    fn halt_powered_group<P: htc::Protocol>(
+        inventory: &Inventory,
+        members: [Option<PoweredMember<'_, Self, P>>; MAX_DEVICES],
+    ) -> Result
+    where
+        Self: Sized;
+    /// Establish held isolation and transaction drainage across the exact
+    /// original group, after its firmware execution owners have stopped.
+    fn fence_group<P: htc::Protocol>(
+        inventory: &Inventory,
+        members: [Option<PhysicalMember<'_, Self, P>>; MAX_DEVICES],
+    ) -> Result
+    where
+        Self: Sized;
     fn drain(&mut self, proof: &Quiesced) -> Result;
     fn release(&mut self, proof: &GroupDrained<'_>) -> Result;
+}
+
+/// Original retained physical member, borrowed only by a group barrier.
+pub(crate) struct PhysicalMember<'a, B, P: htc::Protocol> {
+    pub(crate) platform: &'a mut B,
+    pub(crate) firmware: &'a remoteproc::UserPd,
+    pub(crate) resources: &'a platform_resources::Owner,
+    pub(crate) hif: Option<&'a hif_start::Owner<P>>,
+}
+
+/// Original joined member before firmware shutdown. The original service
+/// remains accessible even when ordinary ingress has permanently closed.
+pub(crate) struct PoweredMember<'a, B, P: htc::Protocol> {
+    pub(crate) physical: PhysicalMember<'a, B, P>,
+    service: &'a dyn wlfw::Retirement,
+}
+
+impl<B: Platform, P: htc::Protocol> PoweredMember<'_, B, P> {
+    /// Advance the original WLAN retirement lane, retaining its exact
+    /// service and OFF witness across retries. An unstarted WLAN mode
+    /// does not prove that earlier firmware memory activity was absent.
+    pub(crate) fn stop_wlan(&self) -> Result<wireless_ath12k::wlfw::StopOutcome> {
+        let outcome = self.service.stop()?;
+        if let wireless_ath12k::wlfw::StopOutcome::Off(off) = outcome
+            && (off.identity().boot != self.physical.platform.boot()
+                || off.chip() != self.physical.resources.chip())
+        {
+            return Err(EINVAL);
+        }
+        Ok(outcome)
+    }
 }
 
 /// Device-local runtime. Optional owners represent partial startup, not
@@ -133,9 +175,7 @@ impl<B: Platform, P: htc::Protocol> DeviceState<B, P> {
     }
 }
 
-impl<B: Platform, P: htc::Protocol> DeviceOps for DeviceState<B, P> {
-    type Error = Error;
-
+impl<B: Platform, P: htc::Protocol> DeviceState<B, P> {
     fn boot(&self) -> BootIdentity {
         self.platform.boot()
     }
@@ -145,24 +185,48 @@ impl<B: Platform, P: htc::Protocol> DeviceOps for DeviceState<B, P> {
             Shutdown::CloseAdmission => self.close(),
             Shutdown::MaskInterrupts => self.mask(),
             Shutdown::JoinCallbacks => self.join(),
-            Shutdown::HaltPoweredDma => self.platform.halt_powered_dma(
-                &self.firmware,
-                self.parts
-                    .qmi
-                    .as_deref()
-                    .map(|qmi| qmi as &dyn wlfw::Retirement),
-            ),
             Shutdown::StopFirmware => {
                 if let Some(qmi) = &self.parts.qmi {
                     qmi.finish()?;
                 }
                 self.firmware.stop_firmware().map_err(power_error)
             }
-            Shutdown::StopDma => {
-                self.firmware.verify_root_offline()?;
-                self.platform.fence_dma()
-            }
         }
+    }
+
+    fn physical_parts<'a>(
+        platform: &'a mut B,
+        resources: &'a Option<platform_resources::Owner>,
+        firmware: &'a remoteproc::UserPd,
+        hif: &'a Option<hif_start::Owner<P>>,
+    ) -> Result<PhysicalMember<'a, B, P>> {
+        Ok(PhysicalMember {
+            platform,
+            firmware,
+            resources: resources.as_ref().ok_or(EINVAL)?,
+            hif: hif.as_ref(),
+        })
+    }
+
+    fn powered(&mut self) -> Result<PoweredMember<'_, B, P>> {
+        Ok(PoweredMember {
+            physical: Self::physical_parts(
+                &mut self.platform,
+                &self.resources,
+                &self.firmware,
+                &self.parts.hif,
+            )?,
+            service: self.parts.qmi.as_deref().ok_or(EINVAL)?,
+        })
+    }
+
+    fn physical(&mut self) -> Result<PhysicalMember<'_, B, P>> {
+        Self::physical_parts(
+            &mut self.platform,
+            &self.resources,
+            &self.firmware,
+            &self.parts.hif,
+        )
     }
 
     fn drain(&mut self, proof: &Quiesced) -> Result {
@@ -262,6 +326,36 @@ impl<B: Platform, P: htc::Protocol> DeviceOps for Device<B, P> {
     fn shutdown(&mut self, action: Shutdown) -> Result {
         self.0.shutdown(action)
     }
+    fn shutdown_group(
+        inventory: &Inventory,
+        devices: &mut [Option<Self>; MAX_DEVICES],
+        action: GroupShutdown,
+    ) -> Result {
+        match action {
+            GroupShutdown::HaltPoweredDma => {
+                let mut members = core::array::from_fn(|_| None);
+                for (slot, device) in members.iter_mut().zip(devices.iter_mut()) {
+                    if let Some(device) = device {
+                        *slot = Some(device.0.powered()?);
+                    }
+                }
+                B::halt_powered_group(inventory, members)
+            }
+            GroupShutdown::StopDma => {
+                for device in devices.iter_mut().flatten() {
+                    device.0.firmware.verify_root_offline()?;
+                }
+                let mut members = core::array::from_fn(|_| None);
+                for (slot, device) in members.iter_mut().zip(devices.iter_mut()) {
+                    if let Some(device) = device {
+                        *slot = Some(device.0.physical()?);
+                    }
+                }
+                B::fence_group(inventory, members)
+            }
+        }
+    }
+
     fn drain(&mut self, proof: &Quiesced) -> Result {
         self.0.drain(proof)
     }
@@ -477,7 +571,7 @@ fn power_error(reason: wireless_ath12k::remoteproc_power::Error<Error>) -> Error
     }
 }
 
-impl<B: Platform, P: htc::Protocol> StartupDevice for DeviceState<B, P> {
+impl<B: Platform, P: htc::Protocol> DeviceState<B, P> {
     fn preflight(&mut self) -> Result {
         if self.exposed
             || self.released

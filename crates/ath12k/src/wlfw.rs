@@ -76,16 +76,24 @@ struct Flight {
     expires: u64,
 }
 
+/// Terminal outcome of the original WLAN retirement transaction.
+/// Neither outcome is a physical DMA-fence witness.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StopOutcome {
+    /// No WLAN start command was published. Earlier firmware memory
+    /// activity may still require a physical fence.
+    Unstarted,
+    /// Firmware acknowledged the exact original WLAN OFF.
+    Off(crate::firmware_boot::Off),
+}
+
 /// Progress of retirement over the original command lane.
-/// None of these states constitutes a physical DMA fence.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StopProgress {
-    /// No WLAN start command was published.
-    Unstarted,
     /// Awaiting the original start or stop response.
     Waiting,
-    /// Firmware acknowledged WLAN OFF.
-    Stopped,
+    /// Exact terminal retirement outcome.
+    Complete(StopOutcome),
 }
 
 /// Original native boot and its single deadline-qualified command lane.
@@ -227,7 +235,11 @@ impl<B: AsRef<[u8]>> Lane<B> {
         }
         match self.boot.phase() {
             Phase::Faulted | Phase::Lost => Err(PublishError::Protocol(Error::Identity)),
-            Phase::Stopped => Ok(StopProgress::Stopped),
+            Phase::Stopped => self
+                .boot
+                .off()
+                .map(|off| StopProgress::Complete(StopOutcome::Off(off)))
+                .ok_or(PublishError::Protocol(Error::Identity)),
             Phase::Mode if self.flight.is_some() => {
                 self.check_deadline(now).map_err(PublishError::Protocol)?;
                 Ok(StopProgress::Waiting)
@@ -243,7 +255,7 @@ impl<B: AsRef<[u8]>> Lane<B> {
                 }
                 Ok(StopProgress::Waiting)
             }
-            _ => Ok(StopProgress::Unstarted),
+            _ => Ok(StopProgress::Complete(StopOutcome::Unstarted)),
         }
     }
 

@@ -326,7 +326,7 @@ fn retirement_never_publishes_an_unstarted_wlan() -> Result<(), String> {
             sends += 1;
             Ok::<(), ()>(())
         }))?,
-        StopProgress::Unstarted
+        StopProgress::Complete(wireless_ath12k::wlfw::StopOutcome::Unstarted)
     );
     assert_eq!(
         lane.publish(ticket, &out[..length], 22, |_, _| {
@@ -403,13 +403,17 @@ fn retirement_waits_for_exact_start_and_off_acknowledgments() -> Result<(), Stri
     };
     assert_eq!(lane.receive_stopping(wrong, ack, 28), Err(Error::Identity));
     check(lane.receive_stopping(ORIGIN, ack, 29))?;
-    assert_eq!(
-        check(lane.stop(30, &mut out, |_, _| {
-            duplicate_sends += 1;
-            Ok::<(), ()>(())
-        }))?,
-        StopProgress::Stopped
-    );
+    let stopped = check(lane.stop(30, &mut out, |_, _| {
+        duplicate_sends += 1;
+        Ok::<(), ()>(())
+    }))?;
+    let StopProgress::Complete(wireless_ath12k::wlfw::StopOutcome::Off(off)) = stopped else {
+        return Err("missing original WLAN OFF acknowledgement".into());
+    };
+    assert_eq!(off.identity(), ORIGIN);
+    assert_eq!(off.chip(), lane.boot().policy().chip);
+    assert_eq!(lane.boot().off(), Some(off));
+    assert_eq!(check(lane.stop(31, &mut out, |_, _| Err(())))?, stopped);
     assert_eq!(duplicate_sends, 0);
     assert_eq!(lane.boot().phase(), Phase::Stopped);
     Ok(())

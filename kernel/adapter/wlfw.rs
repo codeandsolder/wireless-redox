@@ -21,7 +21,7 @@ use wireless_ath12k::{
     qmi_target::{Image, TargetResponse},
     qrtr::Event as QrtrEvent,
     transport::BootIdentity,
-    wlfw::{self, Backlog, Deferred, Event, Lane, StopProgress},
+    wlfw::{self, Backlog, Deferred, Event, Lane, StopOutcome, StopProgress},
 };
 
 use super::{
@@ -376,12 +376,12 @@ impl<C: Control> State<C> {
     // Called only after both queued work items and socket callbacks joined.
     // The closed group gate excludes normal dispatch. Retirement owns the
     // original service and its deadlines, without another lookup or socket.
-    fn stop(&mut self) -> Outcome<StopProgress> {
+    fn stop(&mut self) -> Outcome<StopOutcome> {
         if !self.joined {
             return Err(EBUSY.into());
         }
         let Some(lane) = &mut self.engine.lane else {
-            return Ok(StopProgress::Unstarted);
+            return Ok(StopOutcome::Unstarted);
         };
         let socket = self.socket.as_mut().ok_or(ENODEV)?;
         loop {
@@ -392,8 +392,8 @@ impl<C: Control> State<C> {
                     |origin, bytes| socket.send_command(origin, bytes),
                 )
                 .map_err(Failure::Publish)?;
-            if progress != StopProgress::Waiting {
-                return Ok(progress);
+            if let StopProgress::Complete(outcome) = progress {
+                return Ok(outcome);
             }
             match socket
                 .receive(&mut self.receive)
@@ -566,7 +566,7 @@ pub(crate) trait Retirement: Send + Sync {
     fn boot(&self) -> BootIdentity;
     fn close(&self);
     fn join(&self) -> Result;
-    fn stop(&self) -> Result<StopProgress>;
+    fn stop(&self) -> Result<StopOutcome>;
     fn finish(&self) -> Result;
 }
 
@@ -751,7 +751,7 @@ impl<C: Control> Retirement for Registration<C> {
         Ok(())
     }
 
-    fn stop(&self) -> Result<StopProgress> {
+    fn stop(&self) -> Result<StopOutcome> {
         self.worker.state.lock().stop().map_err(|reason| {
             pr_warn!("ath12k WLAN retirement failed: {:?}\n", reason);
             EIO

@@ -4147,6 +4147,13 @@ mod group_registry {
     struct Fences;
     impl Ops for Fences {
         type Error = String;
+        fn shutdown_group(
+            &mut self,
+            _: &wireless_ath12k::platform_lifecycle::Inventory,
+            _: wireless_ath12k::platform_lifecycle::GroupShutdown,
+        ) -> Result<(), Self::Error> {
+            Ok(())
+        }
         fn shutdown(&mut self, _: BootIdentity, _: Shutdown) -> Result<(), String> {
             Ok(())
         }
@@ -4173,6 +4180,13 @@ mod group_registry {
 
     impl Ops for GroupOps<'_> {
         type Error = peer::Error;
+        fn shutdown_group(
+            &mut self,
+            _: &wireless_ath12k::platform_lifecycle::Inventory,
+            _: wireless_ath12k::platform_lifecycle::GroupShutdown,
+        ) -> Result<(), Self::Error> {
+            Ok(())
+        }
         fn shutdown(&mut self, _: BootIdentity, _: Shutdown) -> Result<(), Self::Error> {
             Ok(())
         }
