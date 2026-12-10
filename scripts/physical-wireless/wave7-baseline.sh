@@ -1,17 +1,20 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-2.0-only
 # Explicit lab preset; the generic measurement harness is separate.
-# Requires a coordinator lease, an unused station address and a temporary
-# root-owned firewall allowance for exactly the test tuple.
+# Requires a coordinator lease. The run mode additionally requires an
+# unused station address and a temporary root-owned firewall allowance.
 set -euo pipefail
 umask 077
 here=$(cd -- "$(dirname -- "$0")" && pwd)
 source "$here/lib.sh"
-[[ $# == 3 ]] || die "Usage: wave7-baseline.sh OUTPUT_ROOT LEASE_RECEIPT UNUSED_STA_IPV4"
-root=$1 lease=$2 client=$3
+[[ ( $# == 3 && $3 == check ) || ( $# == 4 && $3 == run ) ]] || die "Usage: wave7-baseline.sh OUTPUT_ROOT LEASE_RECEIPT check | run UNUSED_STA_IPV4"
+root=$1 lease=$2 mode=$3
 [[ -s $lease && -f $lease ]] || die "Lease receipt required"
-ipv4 "$client" || die "Invalid station address"
-[[ $client == 192.168.76.* && $client != 192.168.76.1 && $client != 192.168.76.2 && $client != 192.168.76.250 ]] || die "Wrong station subnet/address"
+if [[ $mode == run ]]; then
+    client=$4
+    ipv4 "$client" || die "Invalid station address"
+    [[ $client == 192.168.76.* && $client != 192.168.76.1 && $client != 192.168.76.2 && $client != 192.168.76.250 ]] || die "Wrong station subnet/address"
+fi
 mkdir -p "$root"
 root=$(realpath "$root")
 receipt=$(mktemp -d "$root/setup-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXXXX")
@@ -75,7 +78,13 @@ REMOTE
         exit 1
     fi
     printf '%s\n' restored >"$receipt/restoration"
-    if ((rc==0)); then printf '%s\n' measured-and-restored >"$receipt/status"; fi
+    if ((rc==0)); then
+        if [[ $mode == run ]]; then
+            printf '%s\n' measured-and-restored >"$receipt/status"
+        else
+            printf '%s\n' checked-and-restored >"$receipt/status"
+        fi
+    fi
     exit "$rc"
 }
 trap rollback EXIT
@@ -136,11 +145,24 @@ done
 bssid=$(awk '$1=="addr" { print tolower($2) }' "$receipt/ap-single.txt")
 [[ $bssid =~ ^([0-9a-f]{2}:){5}[0-9a-f]{2}$ ]] || die "AP BSSID unavailable"
 wyse_changed=1
-wyse "$profile" "$client" "$bssid" >"$receipt/wyse-setup.txt" <<'REMOTE'
+setup_args=("$profile" "$bssid" "$mode")
+if [[ $mode == run ]]; then setup_args+=("$client"); fi
+wyse "${setup_args[@]}" >"$receipt/wyse-setup.txt" <<'REMOTE'
 set -eu
-profile=$1 client=$2 bssid=$3
+profile=$1 bssid=$2 mode=$3
 sudo -n nmcli connection clone --temporary uuid a9542556-7900-4532-8830-96f9599a6a7e "$profile"
-sudo -n nmcli connection modify --temporary id "$profile" connection.autoconnect no     802-11-wireless.bssid "$bssid" 802-11-wireless.cloned-mac-address permanent     ipv4.method manual ipv4.addresses "$client/24" ipv4.gateway "" ipv4.dns ""     ipv4.never-default yes ipv4.ignore-auto-routes yes ipv4.ignore-auto-dns yes     ipv6.method disabled
+sudo -n nmcli connection modify --temporary id "$profile" connection.autoconnect no \
+    802-11-wireless.bssid "$bssid" 802-11-wireless.cloned-mac-address permanent
+if [[ $mode == run ]]; then
+    sudo -n nmcli connection modify --temporary id "$profile" \
+        ipv4.method manual ipv4.addresses "$4/24" ipv4.gateway "" ipv4.dns "" \
+        ipv4.never-default yes ipv4.ignore-auto-routes yes ipv4.ignore-auto-dns yes \
+        ipv6.method disabled
+else
+    sudo -n nmcli connection modify --temporary id "$profile" \
+        ipv4.method disabled ipv4.addresses "" ipv4.gateway "" ipv4.dns "" \
+        ipv6.method disabled ipv6.addresses "" ipv6.gateway "" ipv6.dns ""
+fi
 # NetworkManager's explicit "ap" selector requires a current scan-cache
 # entry; the persistent BSSID restriction in this temporary profile does
 # not. Request fresh scans, then let NM activate the pinned connection.
@@ -152,6 +174,13 @@ for attempt in {1..4}; do
 done
 ((attempt < 4)) || iw dev wlp2s0 link | grep -Fqi "Connected to $bssid"
 iw dev wlp2s0 link
+ip -j address show dev wlp2s0
 ip -j -4 route show
+if [[ $mode == check ]]; then
+    test -z "$(ip -o -4 address show dev wlp2s0)"
+    test -z "$(ip -o -6 address show dev wlp2s0)"
+fi
 REMOTE
-"$here/measure.sh" run "$root" "$lease" "$ap" wlp2s0 "$client"     enp4s0f4u2u4 192.168.76.2 "$bssid" 5975 160 30 1 3 55275 | tee "$receipt/measurement.txt"
+args=("$mode" "$root" "$lease" "$ap" wlp2s0 "$bssid" 5975 160 SAE CCMP CCMP yes)
+if [[ $mode == run ]]; then args+=("$client" enp4s0f4u2u4 192.168.76.2 30 1 3 55275); fi
+"$here/measure.sh" "${args[@]}" | tee "$receipt/measurement.txt"
