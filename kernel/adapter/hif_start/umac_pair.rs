@@ -407,16 +407,16 @@ pub(crate) unsafe trait HostStages<P: htc::Protocol> {
         group_ready_ns: u64,
     ) -> Result<HostProgress<()>>;
 
-    /// Handle the retained original REO abort receipts only after both
-    /// physical command/status namespaces have been reconstructed.
-    /// Each upper queue must handle its actual ticket before acknowledging
-    /// it. Completion is checked against the original command owner.
+    /// Reconcile one actual upper REO owner after both physical command
+    /// namespaces have been reconstructed. A successful return means
+    /// this exact ticket was handled synchronously. The pair, not this
+    /// callback, acknowledges the original command slot.
     fn reconcile_reo(
         &mut self,
         permit: &StagePermit,
         members: &Members<'_, P>,
-        command: &mut datapath::ReoRecovery<'_>,
-    ) -> Result<HostProgress<()>>;
+        receipt: &wireless_ath12k::reo::RecoveryAbort<wireless_ath12k::reo::Ticket>,
+    ) -> Result;
 
     /// Finish restoring the external host services. Both members' rings
     /// have been restored; ordinary runtime and packet admission remain
@@ -537,13 +537,25 @@ impl HostState {
                 if !self.reo_reconciled[index] {
                     let radios = pause.check(members, permit, Stage::PostResetStart)?;
                     let mut command = pause.pause.reo_recovery([&radios[0], &radios[1]], permit)?;
-                    if Self::record(host.reconcile_reo(permit, members, &mut command)?, wake)?
-                        .is_some()
-                    {
-                        if !command.reconciled()? {
-                            return Err(EBUSY);
+                    // Bound one worker pass without polling for already
+                    // available tickets. The original slot remains occupied
+                    // until the synchronous upper callback succeeds.
+                    for _ in 0..16 {
+                        if now_ns()? >= permit.deadline_ns() {
+                            return Err(ETIMEDOUT);
                         }
-                        self.reo_reconciled[index] = true;
+                        let Some(receipt) = command.next()? else {
+                            break;
+                        };
+                        host.reconcile_reo(permit, members, &receipt)?;
+                        // On any failure no second upper operation can be
+                        // attempted against this now-uncertain group.
+                        command.acknowledge(&receipt)?;
+                    }
+                    self.reo_reconciled[index] = command.reconciled()?;
+                    if !self.reo_reconciled[index] {
+                        let now = now_ns()?;
+                        *wake = Some(wake.map_or(now, |old| old.min(now)));
                     }
                 }
                 Ok(self.reo_reconciled[index])
