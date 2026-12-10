@@ -32,12 +32,14 @@ scripts/physical-wireless/wave7-calibration-echo.sh \
   PINS STOCK UNEXPOSED START RUNNING DIAGNOSE REPLAY_SOURCE NEW_RECEIPT
 ```
 
-The offline verifier delegates artifact and loaded module-note admission to
-`wave7-cold-boot.sh measurement-pins`. It verifies all four original seal
-manifests and the linked pre-exposure and start receipts, shared stock
-identity and recovery hold, historical lease scope, boot identity, supervised start order, successful
-read-only capture, and the original full-kernel-log delimiters. It ignores
-text from other diagnostic sections (including a copied modprobe log).
+The offline verifier delegates the entire archived boot receipt chain to
+`wave7-cold-boot.sh measurement-chain`, including artifact and loaded
+module-note admission, exact seals and receipt links, stock identity,
+persistent recovery hold, historical lease scope, supervised start order,
+and boot-bound pre-start, post-start and diagnostic IRQ snapshot markers.
+The feature-specific verifier checks the original full-kernel-log delimiters
+and ignores text from other diagnostic sections (including a copied
+modprobe log).
 It then replays the original `WR_CAL1` records with the Rust example from the
 exact diagnostic source commit, using Cargo's locked dependency set and the
 managed pinned nightly. Preserve the source revision, FIT/kernel/module

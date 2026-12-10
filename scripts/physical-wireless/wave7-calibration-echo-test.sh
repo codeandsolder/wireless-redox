@@ -97,7 +97,7 @@ printf 'synthetic cold power witness\n' >start/power-evidence
 printf '0\n' >start/start.rc
 {
     observation unexposed
-    printf 'COLD_BOOT_LIVE_LOG_READY\nABOUT_TO_MODPROBE %s\nstart_boot_id=%s\nCOLD_BOOT_START_PASS\n' "$module" "$boot"
+    printf 'COLD_BOOT_IRQ_SNAPSHOT_PASS pre-start %s\nCOLD_BOOT_LIVE_LOG_READY\nABOUT_TO_MODPROBE %s\nCOLD_BOOT_IRQ_SNAPSHOT_PASS post-start %s\nstart_boot_id=%s\nCOLD_BOOT_START_PASS\n' "$boot" "$module" "$boot" "$boot"
 } >start/start.stdout
 : >start/start.stderr
 printf 'started-diagnostic\n' >start/status
@@ -123,7 +123,7 @@ emit() {
     printf '[ 1.2] WR_CAL1 end %s 1 1 1\n' "$dev"
 }
 {
-    printf 'diagnostic_boot_id=%s\n--- one-shot marker and module log ---\n' "$boot"
+    printf 'diagnostic_boot_id=%s\nCOLD_BOOT_IRQ_SNAPSHOT_PASS diagnostic %s\n--- one-shot marker and module log ---\n' "$boot" "$boot"
     printf 'WR_CAL1 this record is outside the kernel log and must be ignored\n'
     printf '%s\n' '--- full kernel log ---'
     emit 1 ipq5332 5760288 \
@@ -156,12 +156,12 @@ reject() {
 }
 # Missing/tampered receipts reject before any compiler invocation.
 printf 'extra\n' >>diagnostic/diagnostic.stdout
-reject tampered 'receipt seal mismatch'
+reject tampered 'archived diagnostic seal mismatch'
 cp diagnostic.good diagnostic/diagnostic.stdout
 diagnose_seal
 sed -i "s/^diagnostic_boot_id=.*/diagnostic_boot_id=$stock_boot/" diagnostic/diagnostic.stdout
 diagnose_seal
-reject wrong-boot 'mismatched observation: diagnostic_boot_id'
+reject wrong-boot 'original diagnostic capture rejected'
 cp diagnostic.good diagnostic/diagnostic.stdout
 printf '%064d\n' 0 >diagnostic/unexposed.sha256
 diagnose_seal
@@ -193,6 +193,35 @@ obs_seal running
 sed -i '/^--- full kernel log ---$/a --- full kernel log ---' diagnostic/diagnostic.stdout
 diagnose_seal
 reject repeated-kernel-log 'missing original full kernel log'
+cp diagnostic.good diagnostic/diagnostic.stdout
+diagnose_seal
+
+# Even correctly resealed receipts must preserve original IRQ evidence.
+cp start/start.stdout start.good
+for phase in pre-start post-start; do
+    sed "/^COLD_BOOT_IRQ_SNAPSHOT_PASS $phase /d" start.good >start/start.stdout
+    start_seal
+    digest start/start.sha256 >running/start-evidence.sha256
+    obs_seal running
+    reject "missing-$phase" 'IRQ snapshots and live log did not bracket'
+done
+sed '/^COLD_BOOT_IRQ_SNAPSHOT_PASS pre-start /p' start.good >start/start.stdout
+start_seal
+digest start/start.sha256 >running/start-evidence.sha256
+obs_seal running
+reject repeated-pre-start 'IRQ snapshots and live log did not bracket'
+sed "s/^COLD_BOOT_IRQ_SNAPSHOT_PASS post-start .*/COLD_BOOT_IRQ_SNAPSHOT_PASS post-start $stock_boot/" start.good >start/start.stdout
+start_seal
+digest start/start.sha256 >running/start-evidence.sha256
+obs_seal running
+reject foreign-post-start 'IRQ snapshots and live log did not bracket'
+cp start.good start/start.stdout
+start_seal
+digest start/start.sha256 >running/start-evidence.sha256
+obs_seal running
+sed -i '/^COLD_BOOT_IRQ_SNAPSHOT_PASS diagnostic /d' diagnostic/diagnostic.stdout
+diagnose_seal
+reject missing-diagnostic-irq 'original diagnostic capture rejected'
 cp diagnostic.good diagnostic/diagnostic.stdout
 diagnose_seal
 

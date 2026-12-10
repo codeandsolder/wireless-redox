@@ -19,65 +19,6 @@ field() {
         END {if(n!=1 || value=="") exit 1; print value}' "$1"
 }
 
-# Match the exact existing #404 seals, never trust arbitrary paths listed
-# by a supplied sha256sum file. Canonical archived receipts can be checked
-# after their lease expires or the original stock boot is restored.
-sealed() (
-    local root=$1 seal=$2 file actual
-    shift 2
-    [[ -d $root && ! -L $root ]] || die 'receipt directory missing'
-    cd -- "$root"
-    for file in "$seal" "$@"; do
-        [[ -f $file && ! -L $file ]] || die "missing original receipt file: $file"
-    done
-    actual=$(sha256sum "$@")
-    [[ $(cat "$seal") == "$actual" ]] || die "receipt seal mismatch: $root/$seal"
-)
-
-status_is() {
-    [[ -f $1/status && ! -L $1/status && $(cat "$1/status") == "$2" ]] ||
-        die "expected $2 receipt: $1"
-}
-
-once() {
-    [[ $(rg -Fxc -- "$2" "$1") == 1 ]] || die "missing or repeated observation: $2"
-}
-
-same_field() {
-    [[ $(field "$1" "$2") == "$3" ]] || die "mismatched observation: $2"
-}
-
-artifact() {
-    local obs=$1 pins=$2 key
-    for key in kernel_note_sha256 module_sha256 config_sha256 payload_sha256; do
-        same_field "$obs" "$key" "$(field "$pins" "$key")"
-    done
-}
-
-policy() {
-    once "$1" sysfs_policy=observed-read-only
-    once "$1" dt_policy=observed-coldboot
-    once "$1" linux_reboot_policy=observed-disabled
-}
-
-# Check the original issue-owned lease scope, not its present-day expiry.
-# Different workers may recover a held device; only the original campaign
-# and issue scope have to agree throughout the historical receipt chain.
-historical_scope() {
-    local receipt=$1 campaign devices revision
-    campaign=$(field "$receipt/lease.txt" campaign) || return 1
-    devices=$(field "$receipt/lease.txt" devices) || return 1
-    revision=$(cat "$receipt/harness-revision")
-    [[ $(field "$receipt/lease.txt" issue) == 404 &&
-       -n $(field "$receipt/lease.txt" owner) &&
-       ,$devices, == *,Wave7,* &&
-       $revision =~ ^[0-9a-f]{40}$ ]] || return 1
-    jq -e --arg campaign "$campaign" '
-        type=="object" and .device=="Wave7" and .issue=="404" and
-        .campaign==$campaign and .cleared_at==null
-    ' "$receipt/hold.json" >/dev/null
-}
-
 # Exclude all other sections (including modprobe.log or process text).
 # A missing, repeated or unterminated full kernel log is not accepted.
 kernel_log() {
@@ -92,74 +33,14 @@ kernel_log() {
 
 [[ $# == 8 ]] || usage
 pins=$1 stock=$2 before=$3 start=$4 running=$5 diagnostic=$6 source=$7 out=$8
-status_is "$stock" stock-snapshot
-status_is "$before" observed-unexposed
-status_is "$start" started-diagnostic
-status_is "$running" observed-running
-status_is "$diagnostic" diagnostic-captured
-
-# The existing admission verifier checks the original artifact, running
-# module note and the complete observation seal, not a second inventory.
-pin_values=$("$here/wave7-cold-boot.sh" measurement-pins "$pins" "$running") ||
-    die 'running diagnostic admission rejected'
+# One authoritative validator for both live and archived coldboot receipts.
+pin_values=$("$here/wave7-cold-boot.sh" measurement-chain "$pins" "$stock" "$before" "$start" "$running" "$diagnostic") ||
+    die 'original diagnostic receipt chain rejected'
 read -r stock_boot boot release knote module modhash mnote config payload <<<"$pin_values"
 [[ -n $payload && $module == wireless_ath12k_coldboot_native ]] ||
     die 'invalid running diagnostic pins'
-
-obs_files=(pins.txt pins.sha256 stock.sha256 lease.txt hold.json harness-revision start-evidence.sha256 observation.txt observation.stderr)
-base_files=(pins.txt pins.sha256 stock.sha256 lease.txt hold.json harness-revision unexposed.sha256 observation-seconds)
-sealed "$before" observation.sha256 "${obs_files[@]}"
-sealed "$running" observation.sha256 "${obs_files[@]}"
-sealed "$start" start.sha256 "${base_files[@]}" power-evidence start.rc start.stdout start.stderr
-sealed "$diagnostic" diagnostic.sha256 "${base_files[@]}" diagnostic.rc diagnostic.stdout diagnostic.stderr
-
-# Every step must be bound to the same original hold and artifact. The
-# receipt identity of the pre-exposure observation is never reconstructed.
-[[ -f $stock/stock.txt && ! -L $stock/stock.txt ]] || die 'missing stock observation'
-same_field "$stock/stock.txt" boot_id "$stock_boot"
 stock_hash=$(digest "$stock/stock.txt")
 before_hash=$(digest "$before/observation.sha256")
-for receipt in "$before" "$start" "$running" "$diagnostic"; do
-    cmp -s "$receipt/pins.txt" "$pins/pins.txt" &&
-        cmp -s "$receipt/pins.sha256" "$pins/pins.sha256" &&
-        cmp -s "$receipt/hold.json" "$before/hold.json" &&
-        [[ $(cat "$receipt/stock.sha256") == "$stock_hash" ]] ||
-        die 'receipt chain has different original artifact, stock or hold'
-    historical_scope "$receipt" || die 'invalid historical Wave7 coldboot lease scope'
-done
-[[ $(cat "$before/start-evidence.sha256") == none &&
-   $(cat "$start/unexposed.sha256") == "$before_hash" &&
-   $(cat "$diagnostic/unexposed.sha256") == "$before_hash" &&
-   $(cat "$running/start-evidence.sha256") == "$(digest "$start/start.sha256")" ]] ||
-    die 'receipt chain does not bind the original pre-exposure/start observation'
-
-for obs in "$before/observation.txt" "$start/start.stdout"; do
-    policy "$obs"
-    artifact "$obs" "$pins/pins.txt"
-    same_field "$obs" boot_id "$boot"
-    same_field "$obs" stock_boot_id "$stock_boot"
-    same_field "$obs" phase unexposed
-    once "$obs" COLD_BOOT_OBSERVATION_PASS
-done
-[[ $(cat "$start/start.rc") == 0 && -s $start/power-evidence ]] ||
-    die 'supervised original start did not succeed'
-for receipt in "$start" "$diagnostic"; do
-    [[ $(cat "$receipt/observation-seconds") =~ ^[1-9][0-9]{0,5}$ ]] ||
-        die 'invalid original observation budget'
-done
-same_field "$start/start.stdout" start_boot_id "$boot"
-once "$start/start.stdout" COLD_BOOT_LIVE_LOG_READY
-once "$start/start.stdout" "ABOUT_TO_MODPROBE $module"
-once "$start/start.stdout" COLD_BOOT_START_PASS
-awk -v module="$module" '
-  $0=="COLD_BOOT_LIVE_LOG_READY" {ready=NR}
-  $0=="ABOUT_TO_MODPROBE " module {attempt=NR}
-  $0=="COLD_BOOT_START_PASS" {done=NR}
-  END {exit !(ready && attempt>ready && done>attempt)}
-' "$start/start.stdout" || die 'original live log was not subscribed before insertion'
-[[ $(cat "$diagnostic/diagnostic.rc") == 0 ]] || die 'original diagnostic read failed'
-same_field "$diagnostic/diagnostic.stdout" diagnostic_boot_id "$boot"
-once "$diagnostic/diagnostic.stdout" COLD_BOOT_DIAGNOSTIC_CAPTURE_PASS
 
 # Replay the exact source of the installed image, never an externally
 # supplied parser executable or whatever happens to be on main.
