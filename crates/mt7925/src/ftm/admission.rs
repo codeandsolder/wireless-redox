@@ -254,7 +254,7 @@ impl<'a> Feedback<'a> {
     ///
     /// Available through the attributed measurement only after physical
     /// retirement. Still not calibrated or independently validated.
-    #[must_use]
+    #[must_use = "Inspect the correlated feedback before using it as measurement evidence"]
     pub const fn report(&self) -> Option<Report<'a>> {
         match self.state {
             FeedbackState::Awaiting(_) => None,
@@ -381,7 +381,7 @@ pub struct AttributedReport<'a> {
 
 impl<'a> AttributedReport<'a> {
     /// Transfer the raw result, residual and original feedback owner.
-    #[must_use]
+    #[must_use = "Retain the original measurement, history and feedback owner"]
     pub const fn into_parts(self) -> (ReportMeasurement, EngineHistory, Feedback<'a>) {
         (self.measurement, self.history, self.feedback)
     }

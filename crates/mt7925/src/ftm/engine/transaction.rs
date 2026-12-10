@@ -818,7 +818,7 @@ pub struct RetiredReport {
 
 impl RetiredReport {
     /// Retired measurement and retained residual for the same verified epoch.
-    #[must_use]
+    #[must_use = "Retain the retired measurement and its original engine history"]
     pub const fn into_parts(self) -> (ReportMeasurement, EngineHistory) {
         (self.measurement, self.history)
     }

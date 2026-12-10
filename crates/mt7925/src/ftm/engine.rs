@@ -371,7 +371,7 @@ pub struct CoefficientUpload {
 
 impl CoefficientUpload {
     /// Identify the complete coefficient RAM image, independent of iterator position.
-    #[must_use]
+    #[must_use = "Select the complete coefficient RAM image before programming it"]
     pub const fn image(&self) -> CoefficientImage {
         if self.invert_filter {
             CoefficientImage::Inverted
