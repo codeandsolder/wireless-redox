@@ -6,7 +6,6 @@ use crate::{
     dp_lmac, peer,
     peer_link_priority::{self as priority, Control, Encoded, MAX_LINKS, Projection, VifEvidence},
 };
-use wireless_mac80211::{link_reconfiguration, tid_link};
 
 #[derive(Debug)]
 pub(super) struct Pending {
@@ -143,21 +142,29 @@ impl Transport {
     /// serialization through the actual CE submission. A rejected or
     /// ring-full submission retains the original packet and reservation.
     ///
-    /// The caller must additionally hold the original TX, BA, key and PN
-    /// producer gates. No completion or actual multicast route is inferred.
+    /// The original shared TX and BA drain and key view remain borrowed.
+    /// The caller additionally holds the hardware key/PN and RX producer
+    /// gates. No completion or actual multicast route is inferred.
     /// # Errors
     /// Stale authority, cohort, VDEV, ticket or unavailable runtime.
     pub fn publish_peer_link_priority<R>(
         &mut self,
         peers: &mut peer::Registry<'_>,
-        association: &link_reconfiguration::Authority,
-        authority: &tid_link::Authority,
+        publication: priority::Publication<'_>,
         vifs: &[Option<VifEvidence>],
         ticket: ControlTicket,
         submit: impl FnOnce(&mut Self, &mut peer::Registry<'_>) -> R,
     ) -> Result<R, Error> {
         if self.peer_priority_armed.is_some() {
             return Err(Error::InvalidReservation);
+        }
+        let priority::Publication {
+            association,
+            mapping: authority,
+            drained,
+        } = publication;
+        if !drained.matches_mld(association.mld()) {
+            return Err(Error::PeerLinkPriority(priority::Error::Identity));
         }
         let pending = self
             .peer_priority
@@ -198,6 +205,8 @@ impl Transport {
                 return Err(Error::InvalidReservation);
             }
             self.check_priority_local(peers.ok_or(Error::PeerRegistryRequired)?, pending)?;
+        } else if self.peer_priority_armed.is_some() {
+            return Err(Error::InvalidReservation);
         }
         Ok(())
     }

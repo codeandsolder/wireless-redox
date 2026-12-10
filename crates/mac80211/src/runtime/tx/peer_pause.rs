@@ -2,16 +2,24 @@
 //! Borrowed evidence from the original scheduler and peer key owner.
 
 use super::{Error, Packet, Peer, Radio, key::KeyAuthority};
-use crate::tx_scheduler::{OwnerSlot, PacketSlot, PeerPause, QueueSlot};
+use crate::{
+    link_reconfiguration::Mld,
+    mlme::{self, ConnectionId, topology::Address},
+    tx_scheduler::{OwnerSlot, PacketSlot, PeerPause, QueueSlot},
+};
 use core::{marker::PhantomData, num::NonZeroU64, ops::DerefMut};
 
 /// Borrow of a drained, paused peer and its available key view. The
-/// original scheduler and peer remain borrowed through the consumer's
-/// publication. This does not replace the hardware key/PN or RX fences.
+/// original scheduler, peer and live MLME connection remain borrowed
+/// through the consumer's publication. This does not replace the hardware key/PN or RX fences.
 #[derive(Debug)]
 #[must_use = "keep the original scheduler and peer borrowed through publication"]
 pub struct DrainedPeer<'a> {
     lifetime: NonZeroU64,
+    connection: ConnectionId,
+    local: Address,
+    remote: Address,
+    mld: bool,
     _borrow: PhantomData<&'a ()>,
 }
 
@@ -20,6 +28,18 @@ impl DrainedPeer<'_> {
     #[must_use = "join the original shared peer"]
     pub const fn lifetime(&self) -> NonZeroU64 {
         self.lifetime
+    }
+
+    /// Check the logical original association (interface, peer incarnation
+    /// and both MLD addresses). Physical boot and link identity remain the
+    /// responsibility of the original driver cohort.
+    #[must_use = "reject a drain witness for another association"]
+    pub fn matches_mld(&self, mld: Mld) -> bool {
+        self.mld
+            && self.connection.interface() == mld.interface
+            && self.lifetime == mld.peer
+            && self.local == mld.local
+            && self.remote == mld.remote
     }
 }
 
@@ -37,15 +57,22 @@ where
     }
 
     /// Qualify actual software ownership and stable key availability
-    /// while holding both original shared owners immutably borrowed.
+    /// while holding the original scheduler, peer and connected MLME
+    /// immutably borrowed.
     /// # Errors
-    /// Foreign pause, incomplete packet/BA drainage, or unavailable key view.
+    /// Foreign pause or association, incomplete packet/BA drainage, or
+    /// unavailable key view.
     pub fn drained_peer<'a, K: KeyAuthority>(
         &'a self,
         peer: &'a Peer<K>,
+        station: &'a mlme::Station,
         pause: PeerPause,
     ) -> Result<DrainedPeer<'a>, Error> {
-        if pause.owner() != peer.owner() {
+        if pause.owner() != peer.owner() || station.association(peer.connection()).is_none() {
+            return Err(Error::Stale);
+        }
+        let request = station.request(peer.connection()).ok_or(Error::Stale)?;
+        if request.peer_lifetime != peer.lifetime() {
             return Err(Error::Stale);
         }
         if !self.scheduler.pause_drained(pause)? {
@@ -57,6 +84,10 @@ where
         let _key = peer.key()?;
         Ok(DrainedPeer {
             lifetime: peer.lifetime(),
+            connection: peer.connection(),
+            local: request.target.local(),
+            remote: request.target.peer(),
+            mld: request.target.mld(),
             _borrow: PhantomData,
         })
     }

@@ -14,6 +14,7 @@ use crate::{
 use core::num::NonZeroU64;
 use wireless_mac80211::{
     link_reconfiguration::{self, Id, LinkState, Mld},
+    runtime::tx::DrainedPeer,
     tid_link::{self, Authority, Direction, Eligibility, Revision, TIDS, TimeWindow},
 };
 
@@ -144,6 +145,19 @@ pub struct Projection<'a> {
     pub request: Request<'a>,
     /// Current link clock windows.
     pub times: &'a [tid_link::TimeWindow],
+}
+
+/// Original shared topology, mapping and drained TX/key owners held
+/// through the actual CE doorbell. The caller separately joins hardware
+/// crypto/PN, RX and physical producer fences.
+#[derive(Clone, Copy, Debug)]
+pub struct Publication<'a> {
+    /// Original live association owner.
+    pub association: &'a link_reconfiguration::Authority,
+    /// Original peer mapping owner.
+    pub mapping: &'a tid_link::Authority,
+    /// Borrowed drain of the original shared scheduler, peer and MLME.
+    pub drained: &'a DrainedPeer<'a>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

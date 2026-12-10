@@ -6,7 +6,7 @@ use super::{
     programmed_cookies, publish_vdev_start, regulatory_fixture, vdev_create, vdev_response,
     vdev_runtime_from, with_peer_registry, wmi_fixture,
 };
-use core::num::{NonZeroU16, NonZeroU64};
+use core::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 use wireless_ath12k::{
     ce_hw::Chip,
     ce_owner::{HtcSend, IoError, OwnerSlot, Tx},
@@ -14,7 +14,8 @@ use wireless_ath12k::{
     htt::PeerMap,
     peer::{self, Registry},
     peer_link_priority::{
-        Binding, Control, Error as PriorityError, MAX_BYTES, Maps, Request, VifEvidence,
+        Binding, Control, Error as PriorityError, MAX_BYTES, Maps, Publication, Request,
+        VifEvidence,
     },
     transport::{self, Transport, VifTarget},
     vdev,
@@ -27,9 +28,17 @@ use wireless_ath12k::{
 use wireless_ieee80211::channel::{Band, Channel};
 use wireless_mac80211::{
     link_reconfiguration::{self, Id, Mld, Support},
-    mlme::topology::{Address, Link},
+    mlme::{
+        self, AuthOwner, RequestKind, Security, Ssid, Timing, Work,
+        topology::{Address, Association as Negotiated, Link, Target},
+    },
+    runtime::tx::{
+        self as runtime, DrainedPeer, KeyOwner, Peer, PortPolicy, Radio, SequenceSource,
+    },
+    rx_security::Keys,
     telemetry::Clock,
     tid_link::{self, Direction, Element, Mapping, TIDS, Width},
+    tx_scheduler::{Limits, OwnerSlot as TxOwnerSlot, PacketSlot, PeerPause, Policy, QueueSlot},
 };
 
 type Test<T = ()> = Result<T, String>;
@@ -204,6 +213,118 @@ fn peer(
     check(peers.live_link(link))
 }
 
+type SharedRadio =
+    Radio<(), Vec<TxOwnerSlot>, Vec<QueueSlot>, Vec<PacketSlot<runtime::Packet<()>>>>;
+
+struct DrainFixture {
+    radio: SharedRadio,
+    peer: Peer<Keys<[u8; 16]>>,
+    station: mlme::Station,
+    pause: PeerPause,
+}
+
+impl DrainFixture {
+    fn new(fixture: &Fixture, mld: Mld) -> Test<Self> {
+        let link_id = fixture.order[0].shared;
+        let (link, _, _) = fixture.association.view(link_id).ok_or("shared link")?;
+        let mut links = [None; 15];
+        links[usize::from(link_id.number)] = Some(link);
+        let target = check(Target::multi(mld.local, mld.remote, link_id.number, &links))?;
+        let timeout = NonZeroU32::new(1000).ok_or("timeout")?;
+        let mut station = mlme::Station::new(
+            mld.interface,
+            Timing {
+                reports_ack: true,
+                firmware_sme: true,
+                driver_ms: timeout,
+                external_ms: timeout,
+                firmware_ms: timeout,
+            },
+        );
+        check(station.up())?;
+        let (connection, effect) = check(station.start(
+            mlme::Request {
+                target,
+                peer_lifetime: mld.peer,
+                ssid: Ssid::new(b"fixture").ok_or("SSID")?,
+                authentication: AuthOwner::Firmware,
+                kind: RequestKind::Connect,
+                security: Security::Open,
+            },
+            0,
+        ))?;
+        let Work::Prepare(prepared) = effect.work else {
+            return Err("prepare".into());
+        };
+        let Work::FirmwareConnect(firmware) = check(station.prepared(prepared, true, 1))?.work
+        else {
+            return Err("firmware connect".into());
+        };
+        let mut status = [None; 15];
+        status[usize::from(link_id.number)] = Some(0);
+        let Work::InstallAssociation(installation, _) = check(station.firmware_result(
+            firmware,
+            Ok(Negotiated {
+                capability: 0,
+                aid: None,
+                links: 1 << link_id.number,
+                dormant: 0,
+                status,
+            }),
+            2,
+        ))?
+        .work
+        else {
+            return Err("install association".into());
+        };
+        let Work::SetPort(port, true) = check(station.installed(installation, true, 3))?.work
+        else {
+            return Err("authorize open port".into());
+        };
+        check(station.port_result(port, true, 4))?;
+        let mut radio = check(Radio::new(
+            mld.device,
+            Policy {
+                aql: true,
+                tx_airtime: true,
+                rx_airtime: true,
+                threshold: 1024,
+                limits: [Limits::new(512, 1024).ok_or("limits")?; 4],
+                weight: NonZeroU16::new(256).ok_or("weight")?,
+                active_us: 100_000,
+            },
+            vec![TxOwnerSlot::default()],
+            vec![QueueSlot::default()],
+            vec![PacketSlot::default()],
+        ))?;
+        let peer = check(radio.register(
+            &station,
+            connection,
+            PortPolicy {
+                ethertype: 0x888e,
+                clear_control: true,
+                protected_data: false,
+            },
+            KeyOwner::Hardware,
+            [SequenceSource::Device; 16],
+        ))?;
+        let pause = check(radio.pause_peer(&peer))?;
+        Ok(Self {
+            radio,
+            peer,
+            station,
+            pause,
+        })
+    }
+
+    fn proof(&self) -> Test<DrainedPeer<'_>> {
+        check(
+            self.radio
+                .drained_peer(&self.peer, &self.station, self.pause),
+        )
+    }
+}
+
 struct Fixture {
     transport: Transport,
     endpoint: Endpoint,
@@ -355,6 +476,8 @@ fn peer_priority_requires_real_boot_service_and_optional_control_is_not_implied(
 fn peer_priority_ce_scope_retains_original_credits_and_packet_on_failure() -> Test {
     with_peer_registry(|peers| {
         let mut f = Fixture::new(peers, true)?;
+        let drain = DrainFixture::new(&f, f.association.mld())?;
+        let proof = drain.proof()?;
         let before = f.transport.available(f.endpoint);
         let mut scratch = [0; MAX_BYTES];
         let frame = f.prepare(peers, Control::Keep, &mut scratch)?;
@@ -393,8 +516,11 @@ fn peer_priority_ce_scope_retains_original_credits_and_packet_on_failure() -> Te
         assert_eq!(
             check(f.transport.publish_peer_link_priority(
                 peers,
-                &f.association,
-                &f.mapping,
+                Publication {
+                    association: &f.association,
+                    mapping: &f.mapping,
+                    drained: &proof
+                },
                 &vifs,
                 ticket,
                 |transport, peers| {
@@ -410,8 +536,11 @@ fn peer_priority_ce_scope_retains_original_credits_and_packet_on_failure() -> Te
         assert_eq!(
             check(check(f.transport.publish_peer_link_priority(
                 peers,
-                &f.association,
-                &f.mapping,
+                Publication {
+                    association: &f.association,
+                    mapping: &f.mapping,
+                    drained: &proof
+                },
                 &vifs,
                 ticket,
                 |transport, peers| {
@@ -427,8 +556,11 @@ fn peer_priority_ce_scope_retains_original_credits_and_packet_on_failure() -> Te
             f.transport
                 .publish_peer_link_priority(
                     peers,
-                    &f.association,
-                    &f.mapping,
+                    Publication {
+                        association: &f.association,
+                        mapping: &f.mapping,
+                        drained: &proof
+                    },
                     &vifs,
                     ticket,
                     |_, _| ()
@@ -443,6 +575,8 @@ fn peer_priority_ce_scope_retains_original_credits_and_packet_on_failure() -> Te
 fn peer_priority_stale_mapping_or_vdev_revision_cannot_reach_the_doorbell() -> Test {
     with_peer_registry(|peers| {
         let mut f = Fixture::new(peers, true)?;
+        let drain = DrainFixture::new(&f, f.association.mld())?;
+        let proof = drain.proof()?;
         let before = f.transport.available(f.endpoint);
         let mut scratch = [0; MAX_BYTES];
         let frame = f.prepare(peers, Control::Keep, &mut scratch)?;
@@ -461,8 +595,11 @@ fn peer_priority_stale_mapping_or_vdev_revision_cannot_reach_the_doorbell() -> T
             f.transport
                 .publish_peer_link_priority(
                     peers,
-                    &f.association,
-                    &f.mapping,
+                    Publication {
+                        association: &f.association,
+                        mapping: &f.mapping,
+                        drained: &proof
+                    },
                     &vifs,
                     ticket,
                     |_, _| invoked = true
@@ -487,8 +624,11 @@ fn peer_priority_stale_mapping_or_vdev_revision_cannot_reach_the_doorbell() -> T
             f.transport
                 .publish_peer_link_priority(
                     peers,
-                    &f.association,
-                    &f.mapping,
+                    Publication {
+                        association: &f.association,
+                        mapping: &f.mapping,
+                        drained: &proof
+                    },
                     &vifs,
                     ticket,
                     |_, _| invoked = true
@@ -499,6 +639,54 @@ fn peer_priority_stale_mapping_or_vdev_revision_cannot_reach_the_doorbell() -> T
         check(f.transport.cancel(frame.into_reservation(), None))?;
         assert_eq!(f.transport.available(f.endpoint), before);
         assert_eq!(f.transport.reserved(f.endpoint), 0);
+        Ok(())
+    })
+}
+
+#[test]
+fn peer_priority_rejects_foreign_live_scheduler_drain_with_same_peer_lifetime() -> Test {
+    with_peer_registry(|peers| {
+        let mut f = Fixture::new(peers, true)?;
+        let mut scratch = [0; MAX_BYTES];
+        let frame = f.prepare(peers, Control::Keep, &mut scratch)?;
+        let ticket = frame.ticket();
+        let vifs = f.vifs(peers)?;
+        let original = f.association.mld();
+        let mut invoked = false;
+        for foreign in [
+            Mld {
+                interface: original.interface.saturating_add(1),
+                ..original
+            },
+            Mld {
+                local: Address::new([2, 1, 2, 3, 4, 0x51]).ok_or("local MLD")?,
+                ..original
+            },
+            Mld {
+                remote: Address::new([2, 1, 2, 3, 4, 0x52]).ok_or("remote MLD")?,
+                ..original
+            },
+        ] {
+            let drain = DrainFixture::new(&f, foreign)?;
+            let proof = drain.proof()?;
+            assert_eq!(proof.lifetime(), original.peer);
+            assert_eq!(
+                f.transport.publish_peer_link_priority(
+                    peers,
+                    Publication {
+                        association: &f.association,
+                        mapping: &f.mapping,
+                        drained: &proof
+                    },
+                    &vifs,
+                    ticket,
+                    |_, _| invoked = true,
+                ),
+                Err(transport::Error::PeerLinkPriority(PriorityError::Identity))
+            );
+            assert!(!invoked);
+        }
+        check(f.transport.cancel(frame.into_reservation(), None))?;
         Ok(())
     })
 }

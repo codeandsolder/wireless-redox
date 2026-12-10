@@ -5,18 +5,9 @@ use super::{Controller, Hif, Pending, PrepareError, Protocol, PublishError, Tick
 use wireless_ath12k::{
     htc_ingress,
     peer::{self, LinkId},
-    peer_link_priority::{MAX_LINKS, Projection, VifEvidence},
+    peer_link_priority::{MAX_LINKS, Projection, Publication, VifEvidence},
     transport,
 };
-use wireless_mac80211::{link_reconfiguration, runtime::tx::DrainedPeer, tid_link};
-
-/// Original shared owners borrowed through physical publication.
-pub(crate) struct Publication<'a> {
-    pub(crate) association: &'a link_reconfiguration::Authority,
-    pub(crate) mapping: &'a tid_link::Authority,
-    pub(crate) drained: &'a DrainedPeer<'a>,
-}
-
 // A physical boot owns one radio on Wave 7. A duplicate boot would
 // otherwise recursively acquire the same non-reentrant ingress lock.
 type Member<'a, P> = (&'a Controller<P>, LinkId);
@@ -195,16 +186,6 @@ impl<P: Protocol> Controller<P> {
         links: &[LinkId],
         publication: Publication<'_>,
     ) -> core::result::Result<bool, PublishError> {
-        let Publication {
-            association,
-            mapping: authority,
-            drained,
-        } = publication;
-        if drained.lifetime() != association.mld().peer {
-            return Err(Self::priority_error(transport::Error::PeerLinkPriority(
-                wireless_ath12k::peer_link_priority::Error::Identity,
-            )));
-        }
         if pending.identity.boot != self.shared.boot {
             return Err(PublishError::WrongBoot);
         }
@@ -224,8 +205,7 @@ impl<P: Protocol> Controller<P> {
                 transport
                     .publish_peer_link_priority(
                         peers,
-                        association,
-                        authority,
+                        publication,
                         vifs,
                         ticket,
                         |transport, peers| {
