@@ -1544,3 +1544,15 @@ at 0x6a9fc; actual C helper selects direct firmware request.
 Physical confirmation still requires a new qualified coldboot image,
 not modifying historical FIT. Handoffs #354 7596238795,
 #355 7596239555, #272 7596430292, #404 7596431237.
+
+Independent coldboot target a7ec8b6f Kbuild/link/modpost PASS.
+2847 measured ARM64 functions (1195 module, 878 ath12k, 448 mac80211,
+253 cfg80211, 73 ieee80211), max 2032/2048 bytes. No autoload alias;
+vermagic 6.18.64 SMP mod_unload aarch64; no dependencies.
+Module SHA256 4be0e4c3efaf074375a0df8d34894e197d30452207d318d8f0fce8dade460a3f.
+Only known .stack_sizes modpost warnings. Exact target disassembly
+shows the direct flag in the Wave7 DeviceRef implementation, not
+just the unrelated global regulatory file request. Evidence
+direct-coldboot-{tests,stack,loader-disassembly,modinfo} and SHA.
+Final handoffs #272 7596591959, #404 7596592622. Package from exact
+source SHA, not temporary qualification .ko; historical FIT unchanged.
