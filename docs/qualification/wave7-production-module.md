@@ -1088,3 +1088,38 @@ construction frames. All 2907 measured frames now pass (max 2032 bytes),
 combined source d1f07064a67dd7a86c085e1372b4aaf2c2cf0440. This later
 change is not reachable in the roleless diagnostic and does not change
 the already handed-off diagnostic source pin.
+
+## 2026-12-10 — native startup deadline correction and observations
+
+The original WLFW timer used queue_delayed_work_on even when a prior
+command deadline remained pending. A fast QMI completion can replace a
+10-second command deadline with an earlier HTC readiness or refill
+deadline; queueing an already pending timer does not move it. Use the
+existing ownership-correct irq_lock::reschedule (mod_delayed_work_on)
+under the original closed gate. The original timer owns exactly one Arc
+per queued callback; a replaced pending delay retains that owner.
+
+Actual startup transition logs now identify the original physical boot
+and service: remoteproc boot/running, WLFW lookup/connected/phase
+(with elapsed monotonic time), HTC ready, HIF stage, and native wiphy
+published with original radio/wiphy identities and roles. Stage reports
+do not repeat for changed refill deadlines. These observations record
+actual transitions; the diagnostic harness still independently verifies
+the exact image, original bindings and native wiphy inventory.
+
+The real ARM64 coldboot module linked at combined 2df91560aad808b8fad1c998c1dcb90977b284db
+on the retained ordinary OpenWrt target; all 2851 frames passed,
+maximum 2032 bytes. The dedicated image worker may use this source pin
+if the earlier exact diagnostic artifact has not already been built.
+Do not infer physical operation from the ordinary-target link.
+
+The real x86 kernel QRTR/workqueue guest passed all seven markers:
+RESCHEDULE, QUEUED, WAKE, DEADLINE, ORIGINAL SOCKET, UNLOAD, GUEST.
+The actual shared delayed-work primitive was exercised with a pending
+10-second deadline moved to 10ms; completion had to occur before 2s,
+exactly one callback had to run, and the original Arc owner had to
+be destroyed after synchronous flush. The original QRTR transport was
+rebuilt as an external module against the unchanged retained guest
+kernel, using CONFIG_QRTR=m for that module only. Evidence:
+qrtr-timer-kernel.log, qrtr-timer-x86.log, qrtr-timer-kvm.log,
+arm64-startup-trace.log, arm64-startup-trace-stack.log.
