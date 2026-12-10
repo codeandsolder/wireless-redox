@@ -17,11 +17,11 @@
 +/* Test module only; never use this path for crash recovery or partial boot. */
 +static unsigned int wave7_group_probe;
 +module_param(wave7_group_probe, uint, 0400);
-+MODULE_PARM_DESC(wave7_group_probe, "Lab: 1=observe shared retention barrier, 2=halt both host CE sets, 3=also halt idle host TCL rings, 4=halt every common UMAC host source, 5=also hold TCL aggregate halt, 6=also hold RXDMA0 gates, 7=also hold MLO gates, 8=observe normal UMAC idle request after MLO local disable, 9=hold TQM prefetch block during idle request, 10=read firmware-owned geometry after OFF and host barriers, 11=compare firmware control before OFF, after OFF and after join, 12=reversible firmware TQM prefetch block before OFF, 13=paired firmware TQM prefetch block through OFF, 14=paired TQM block plus ordinary UMAC idle request, 15=reversible firmware RXDMA/REO MLO local ring disable, 16=hold RXDMA/REO local ring disable through OFF and observe REO, 17=combined RXDMA/REO and UMAC idle request, 18=hold firmware TQM MLO ring enables through OFF, 19=combined RXDMA/REO/TQM peer closure and UMAC idle request, 20=ordinary WBM parser cache-1 flush experiment, 21=original REO entire-cache command before OFF plus parser flush, 22=read-only common idle sequencer transition capture, 23=paired REO/TQM request mux diagnostic");
++MODULE_PARM_DESC(wave7_group_probe, "Lab: 1=observe shared retention barrier, 2=halt both host CE sets, 3=also halt idle host TCL rings, 4=halt every common UMAC host source, 5=also hold TCL aggregate halt, 6=also hold RXDMA0 gates, 7=also hold MLO gates, 8=observe normal UMAC idle request after MLO local disable, 9=hold TQM prefetch block during idle request, 10=read firmware-owned geometry after OFF and host barriers, 11=compare firmware control before OFF, after OFF and after join, 12=reversible firmware TQM prefetch block before OFF, 13=paired firmware TQM prefetch block through OFF, 14=paired TQM block plus ordinary UMAC idle request, 15=reversible firmware RXDMA/REO MLO local ring disable, 16=hold RXDMA/REO local ring disable through OFF and observe REO, 17=combined RXDMA/REO and UMAC idle request, 18=hold firmware TQM MLO ring enables through OFF, 19=combined RXDMA/REO/TQM peer closure and UMAC idle request, 20=ordinary WBM parser cache-1 flush experiment, 21=original REO entire-cache command before OFF plus parser flush, 22=read-only common idle sequencer transition capture, 23=paired REO/TQM request mux diagnostic, 24=firmware-exact TQM entire-cache flush");
  
  /* protected with ath12k_hw_group_mutex */
  static struct list_head ath12k_hw_group_list = LIST_HEAD_INIT(ath12k_hw_group_list);
-@@ -2199,6 +2206,2177 @@
+@@ -2199,6 +2206,2319 @@
  	}
  }
  
@@ -29,7 +29,7 @@
 +{
 +	unsigned int i, chips = 0;
 +
-+	if ((wave7_group_probe < 1 || wave7_group_probe > 23) ||
++	if ((wave7_group_probe < 1 || wave7_group_probe > 24) ||
 +	    !of_machine_is_compatible("acer,wave7") ||
 +	    ag->num_devices != 2 || ag->num_started != 2 ||
 +	    !test_bit(ATH12K_GROUP_FLAG_REGISTERED, &ag->flags))
@@ -928,7 +928,7 @@
 +					      struct wave7_mlo_sample original[2][4])
 +{
 +	u32 signal[2] = { U32_MAX, U32_MAX };
-+	unsigned int i, poll = 0, attempted = 0;
++	unsigned int i, poll = 0, attempted = 0, submitted;
 +	bool stable = wave7_mlo_check(ag, original, 3), done = false;
 +	bool restored = true;
 +
@@ -946,6 +946,9 @@
 +		}
 +		attempted++;
 +		ath12k_hif_write32(ab, 0xa400d0, WAVE7_REO_TQM_REQUEST);
++		pr_info("wave7-group: block-write member=%s observed=%08x ns=%llu\n",
++			dev_name(ab->dev), ath12k_hif_read32(ab, 0xa400d0),
++			ktime_get_boottime_ns());
 +		stable &= wave7_block_preflight(ab, WAVE7_REO_TQM_REQUEST);
 +	}
 +	for (poll = 0; stable && poll < 2000; poll++) {
@@ -963,22 +966,158 @@
 +			break;
 +		udelay(50);
 +	}
-+	if (stable && attempted == 2)
++	submitted = attempted;
++	if (attempted)
 +		for (i = 0; i < 2; i++)
-+			wave7_block_sample(ag->ab[i], 1);
++			if (wave7_powered_mapping(ag->ab[i]))
++				wave7_block_sample(ag->ab[i], 1);
 +	while (attempted) {
 +		struct ath12k_base *ab = ag->ab[--attempted];
 +
++		if (!wave7_powered_mapping(ab)) {
++			restored = false;
++			continue;
++		}
 +		ath12k_hif_write32(ab, 0xa400d0, 0);
 +		restored &= wave7_block_preflight(ab, 0);
 +	}
-+	if (stable && restored)
++	if (submitted && restored)
 +		for (i = 0; i < 2; i++)
-+			wave7_block_sample(ag->ab[i], 2);
-+	pr_info("wave7-group: block-trial stable=%d done=%d restored=%d poll=%u signal=%08x:%08x ns=%llu\n",
-+		stable, stable && done, restored, poll, signal[0], signal[1],
++			if (wave7_powered_mapping(ag->ab[i]))
++				wave7_block_sample(ag->ab[i], 2);
++	pr_info("wave7-group: block-trial stable=%d done=%d restored=%d attempted=%u poll=%u signal=%08x:%08x ns=%llu\n",
++		stable, stable && done, restored, submitted, poll, signal[0], signal[1],
 +		ktime_get_boottime_ns());
 +	return stable && restored;
++}
++
++/* Exact PD1 b0080638 and PD2 d0088008 issue value 3 at TQM
++ * cache flush configuration +0x2038. The completion layout is a
++ * QCN9224-v2 candidate, not an already qualified Wave7 contract.
++ * Require a new busy/unfinished observation or a changed flush count,
++ * not a stale high DONE bit. Never write status or cache geometry.
++ */
++struct wave7_tqm_cache {
++	u32 config, status, alternate, empty;
++};
++
++static void wave7_tqm_cache_read(struct ath12k_base *ab, struct wave7_tqm_cache *s)
++{
++	s->config = ath12k_hif_read32(ab, 0xa3e038);
++	s->status = ath12k_hif_read32(ab, 0xa3e044);
++	s->alternate = ath12k_hif_read32(ab, 0xa3e04c);
++	s->empty = ath12k_hif_read32(ab, 0xa3e030);
++}
++
++static bool wave7_tqm_cache_valid(const struct wave7_tqm_cache *s)
++{
++	return !(s->config & ~3U) && !(s->status & ~0x3fffffffU) &&
++	       !(s->status & 0x600) && !(s->empty & ~0xfffffU);
++}
++
++static bool wave7_tqm_cache_done(const struct wave7_tqm_cache *s)
++{
++	return (s->status & 0x801) == 1;
++}
++
++static void wave7_tqm_cache_log(struct ath12k_base *ab,
++				const struct wave7_tqm_cache *s, unsigned int phase)
++{
++	pr_info("wave7-group: tqm-cache member=%s phase=%u config=%08x status=%08x alternate=%08x empty=%08x ns=%llu\n",
++		dev_name(ab->dev), phase, s->config, s->status, s->alternate,
++		s->empty, ktime_get_boottime_ns());
++}
++
++static noinline bool wave7_group_tqm_cache_trial(struct ath12k_hw_group *ag,
++						struct wave7_mlo_sample original[2][4])
++{
++	struct wave7_tqm_cache initial[2] = {}, final[2] = {}, after;
++	unsigned int i, poll = 0, attempted = 0;
++	u32 fresh_status[2] = { U32_MAX, U32_MAX };
++	bool fresh[2] = {}, eligible = wave7_mlo_check(ag, original, 3);
++	bool stable, done = false, restored = true, ready = true;
++
++	for (i = 0; i < 2; i++) {
++		struct ath12k_base *ab = ag->ab[i];
++
++		if (!wave7_block_preflight(ab, 0)) {
++			eligible = false;
++			continue;
++		}
++		wave7_tqm_cache_read(ab, &initial[i]);
++		wave7_tqm_cache_log(ab, &initial[i], 0);
++		eligible &= wave7_tqm_cache_valid(&initial[i]) &&
++			    !(initial[i].config & 1) &&
++			    wave7_tqm_cache_done(&initial[i]);
++	}
++	stable = eligible;
++	for (i = 0; stable && i < 2; i++) {
++		struct ath12k_base *ab = ag->ab[i];
++
++		if (!wave7_block_preflight(ab, 0)) {
++			stable = false;
++			break;
++		}
++		wave7_tqm_cache_read(ab, &after);
++		if (after.config != initial[i].config ||
++		    after.status != initial[i].status) {
++			stable = false;
++			break;
++		}
++		attempted++;
++		ath12k_hif_write32(ab, 0xa3e038, 3);
++		wave7_tqm_cache_read(ab, &final[i]);
++		fresh[i] = !wave7_tqm_cache_done(&final[i]) ||
++			   ((final[i].status ^ initial[i].status) & 0x3ff000);
++		if (fresh[i])
++			fresh_status[i] = final[i].status;
++		wave7_tqm_cache_log(ab, &final[i], 1);
++		stable &= wave7_tqm_cache_valid(&final[i]) &&
++			  (final[i].config & 2);
++	}
++	for (poll = 0; stable && poll < 2000; poll++) {
++		done = true;
++		for (i = 0; i < 2; i++) {
++			struct ath12k_base *ab = ag->ab[i];
++
++			if (!wave7_block_preflight(ab, 0)) {
++				stable = false;
++				break;
++			}
++			wave7_tqm_cache_read(ab, &final[i]);
++			stable &= wave7_tqm_cache_valid(&final[i]) && (final[i].config & 2);
++			fresh[i] |= !wave7_tqm_cache_done(&final[i]) ||
++				    ((final[i].status ^ initial[i].status) & 0x3ff000);
++			if (fresh[i] && fresh_status[i] == U32_MAX)
++				fresh_status[i] = final[i].status;
++			done &= fresh[i] && wave7_tqm_cache_done(&final[i]);
++		}
++		stable &= wave7_mlo_check(ag, original, 3);
++		if (!stable || done)
++			break;
++		udelay(50);
++	}
++	for (i = 0; i < attempted; i++)
++		wave7_tqm_cache_log(ag->ab[i], &final[i], 2);
++	pr_info("wave7-group: tqm-cache-trial eligible=%d stable=%d done=%d attempted=%u fresh=%d:%d evidence=%08x:%08x poll=%u ns=%llu\n",
++		eligible, stable, stable && done, attempted, fresh[0], fresh[1],
++		fresh_status[0], fresh_status[1], poll, ktime_get_boottime_ns());
++	while (attempted) {
++		struct ath12k_base *ab = ag->ab[--attempted];
++
++		if (!wave7_powered_mapping(ab)) {
++			restored = false;
++			continue;
++		}
++		ath12k_hif_write32(ab, 0xa3e038, initial[attempted].config);
++		wave7_tqm_cache_read(ab, &after);
++		restored &= after.config == initial[attempted].config;
++		ready &= wave7_tqm_cache_valid(&after) && wave7_tqm_cache_done(&after);
++		wave7_tqm_cache_log(ab, &after, 3);
++	}
++	pr_info("wave7-group: tqm-cache-restored restored=%d ready=%d ns=%llu\n",
++		restored, ready, ktime_get_boottime_ns());
++	return stable && done && restored && ready;
 +}
 +
 +static noinline void wave7_group_wbm_flush_trial(struct ath12k_hw_group *ag,
@@ -1687,6 +1826,9 @@
 +					if (wave7_group_probe == 23) {
 +						if (wave7_group_block_request(ag, original))
 +							wave7_group_idle_request(ag, original);
++					} else if (wave7_group_probe == 24) {
++						if (wave7_group_tqm_cache_trial(ag, original))
++							wave7_group_idle_request(ag, original);
 +					} else if (wave7_group_probe >= 20)
 +						wave7_group_wbm_flush_trial(ag, original);
 +					else
@@ -2199,7 +2341,7 @@
  void ath12k_core_hw_group_cleanup(struct ath12k_hw_group *ag)
  {
  	struct ath12k_base *ab;
-@@ -2215,6 +4393,12 @@
+@@ -2215,6 +4535,12 @@
  	}
  
  	set_bit(ATH12K_GROUP_FLAG_UNREGISTER, &ag->flags);
