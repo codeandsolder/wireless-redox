@@ -589,6 +589,44 @@ where
         Ok(link)
     }
 
+    /// Reprogram the selected client's power envelope before its first
+    /// physical station record. An old peer, including a retained removed
+    /// WCID, prohibits restoring any previous client constraint.
+    #[inline(never)]
+    pub(crate) fn apply_client_power(
+        &mut self,
+        interface: Station,
+        plan: &wireless_mt7925::regulatory::ClientPowerPlan,
+    ) -> core::result::Result<(), Failure> {
+        use wireless_mt7925::{
+            control::{BssState, Connection},
+            station::{Kind, Phase},
+        };
+        let idle = self.stations.encode(|registry| {
+            registry.record(interface).is_ok_and(|record| {
+                matches!(record.kind, Kind::Interface { .. })
+                    && record.phase == Phase::Active
+                    && record.bss_profile().is_some_and(|profile| {
+                        profile.state == BssState::Disconnected
+                            && profile.connection == Connection::InfrastructureStation
+                    })
+            }) && registry.records().all(|record| {
+                record.phase == Phase::Active
+                    && match record.kind {
+                        Kind::Global => record.station == self.global,
+                        Kind::Interface { .. } => record.station == interface,
+                        Kind::Broadcast { interface: parent } => parent == interface,
+                        Kind::Peer { .. } => false,
+                    }
+            })
+        });
+        if !idle {
+            return Err(EBUSY.into());
+        }
+        self.context.apply_client_power(self.engine, plan)?;
+        Ok(())
+    }
+
     /// Prepare a fresh original management WCID and its closed data policy.
     /// The original association peer is already reserved; unpublished
     /// failures release only this private link, leaving the peer retryable.

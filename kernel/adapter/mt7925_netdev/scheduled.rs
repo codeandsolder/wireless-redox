@@ -198,17 +198,26 @@ fn geometry(
         && request.punctured() == 0
 }
 
-/// Check the exact native channel/PHY and conducted ceiling against
-/// the shared client authority, before the physical WCID exists.
-pub(crate) fn qualify_client_grant(grant: &rf::Grant, bssid: [u8; 6], permit: Permit) -> Result {
+/// Check the exact native waveform and return the shared conducted
+/// ceiling. Before programming this is a planning check, not TX admission.
+fn client_ceiling(grant: &rf::Grant, bssid: [u8; 6], permit: Permit) -> Result<i32> {
     if operation(grant)? != (permit.usage(), bssid)
         || grant.request.phy != phy(permit.phy())
         || !geometry(permit.channel(), permit.phy(), grant)
-        || grant.admission.conducted_mbm.is_none_or(|ceiling| {
-            permit
-                .limit()
-                .is_none_or(|limit| i32::from(limit) * 50 > ceiling)
-        })
+        || permit.limit().is_none_or(|limit| limit <= -127)
+    {
+        return Err(EACCES);
+    }
+    grant.admission.conducted_mbm.ok_or(EACCES)
+}
+
+/// Check the actual acknowledged native SKU against the exact shared
+/// client authority. This is required before publication, not just planning.
+pub(crate) fn qualify_client_grant(grant: &rf::Grant, bssid: [u8; 6], permit: Permit) -> Result {
+    let ceiling = client_ceiling(grant, bssid, permit)?;
+    if permit
+        .limit()
+        .is_none_or(|limit| i32::from(limit) * 50 > ceiling)
     {
         return Err(EACCES);
     }
@@ -298,11 +307,12 @@ impl Proofs {
             let admission = owner
                 .preview_client(evidence, waveform, now)
                 .map_err(rf_errno)?;
-            if admission.conducted_mbm.is_none_or(|ceiling| {
-                permit
-                    .limit()
-                    .is_none_or(|limit| i32::from(limit) * 50 > ceiling)
-            }) {
+            // The currently programmed boot SKU need not already be
+            // below the AP's constraint. Prepare will acknowledge the
+            // complete lower envelope before any physical peer exists.
+            regulatory::ClientPowerPlan::ceiling(admission.conducted_mbm.ok_or(EACCES)?)
+                .map_err(|_| EACCES)?;
+            if permit.limit().is_none_or(|limit| limit <= -127) {
                 return Err(EACCES);
             }
             primary |= geometry == channel;
@@ -329,7 +339,7 @@ impl Proofs {
         channel: wireless_mt7925::control::ChannelContext,
         modes: [u8; 2],
         now: u64,
-    ) -> Result<(ClientReservation, Arc<Self>, Permit)> {
+    ) -> Result<(ClientReservation, Arc<Self>, regulatory::ClientPowerPlan)> {
         if channel.second.is_some() || definition(channel, evidence.channel)? != evidence.channel {
             return Err(EINVAL);
         }
@@ -355,8 +365,7 @@ impl Proofs {
         let primary = primary.ok_or(EACCES)?;
         requests.swap(0, primary);
         permits.swap(0, primary);
-        let permit = permits[0];
-        let (mut receipt, proofs) = Self::reserve_qualified_set(
+        let (mut receipt, proofs, plan) = Self::reserve_qualified_set(
             owner,
             interface,
             evidence,
@@ -370,7 +379,7 @@ impl Proofs {
             unsafe { receipt.release(owner, now) }.map_err(rf_errno)?;
             return Err(EBUSY);
         }
-        Ok((receipt, proofs, permit))
+        Ok((receipt, proofs, plan))
     }
 
     /// Reserve all possible waveforms of one original client interface.
@@ -390,7 +399,7 @@ impl Proofs {
         permits: &[Permit],
         lifetime: rf::network::ClientLifetime,
         now: u64,
-    ) -> Result<(ClientReservation, Arc<Self>)> {
+    ) -> Result<(ClientReservation, Arc<Self>, regulatory::ClientPowerPlan)> {
         if interface.epoch.device != owner.radio()
             || requests.len() != permits.len()
             || requests.is_empty()
@@ -420,23 +429,33 @@ impl Proofs {
             lifetime,
         };
         let build = (|| {
+            let first = reservation.primary()?;
+            let first_permit = *permits.first().ok_or(EINVAL)?;
+            let mut plan = regulatory::ClientPowerPlan::new(
+                first_permit,
+                client_ceiling(&first, evidence.bssid, first_permit)?,
+            )
+            .map_err(|_| EACCES)?;
             for (slot, permit) in reservation.grants.iter().zip(permits) {
                 let grant = slot.ok_or(EINVAL)?;
-                qualify_client_grant(&grant, evidence.bssid, *permit)?;
+                plan.constrain(*permit, client_ceiling(&grant, evidence.bssid, *permit)?)
+                    .map_err(|_| EACCES)?;
                 waveforms
                     .push_within_capacity(WaveformGrant { interface, grant })
                     .map_err(|_| ENOMEM)?;
             }
-            Ok(())
+            Ok(plan)
         })();
-        if let Err(error) = build {
-            // SAFETY: all grant/proof ownership is still private; the
-            // sole shared authority is locked and nothing was published.
-            unsafe { reservation.release(owner, now) }.map_err(rf_errno)?;
-            return Err(error);
-        }
+        let plan = match build {
+            Ok(plan) => plan,
+            Err(error) => {
+                // SAFETY: the complete set and proof are still private.
+                unsafe { reservation.release(owner, now) }.map_err(rf_errno)?;
+                return Err(error);
+            }
+        };
         let proofs = allocation.write(Self { waveforms, native }).into();
-        Ok((reservation, proofs))
+        Ok((reservation, proofs, plan))
     }
 
     pub(crate) fn contains(&self, ticket: rf::Ticket) -> bool {

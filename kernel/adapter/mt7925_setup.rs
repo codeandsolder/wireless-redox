@@ -7,6 +7,7 @@
 
 use core::num::{NonZeroU16, NonZeroUsize};
 use kernel::{
+    alloc::KVBox,
     device::{Bound, Core, Device},
     pci,
     prelude::*,
@@ -152,7 +153,7 @@ pub(crate) struct Context {
     pub(crate) offchannel: Arc<Controller>,
     pub(crate) cqm: Arc<mt7925_cqm::Controller>,
     receive_filter: Arc<Mutex<filter::Owner>>,
-    channels: KBox<regulatory::Table>,
+    channels: KVBox<regulatory::Table>,
     policy_scratch: KVVec<u8>,
 }
 
@@ -776,6 +777,38 @@ impl Context {
         .map_err(Failure::Offchannel)
     }
 
+    /// Apply the selected client's additional SKU ceilings while every
+    /// physical RF producer is absent. Live owns the station proof and
+    /// Port excludes new offchannel or TX publication.
+    #[inline(never)]
+    pub(crate) fn apply_client_power<EV: Events, S: ReceiveSink, T: DataTx, F>(
+        &mut self,
+        engine: &Engine<EV, S, T, F>,
+        plan: &regulatory::ClientPowerPlan,
+    ) -> core::result::Result<(), Failure> {
+        if !self.rf_allowed() || !self.ready_for(self.resources.epoch()) || !self.offchannel_idle()
+        {
+            return Err(Failure::Kernel(EBUSY));
+        }
+        engine.check_data_idle().map_err(Failure::Kernel)?;
+        engine
+            .command(|transport| {
+                self.radio.apply_client_power(
+                    &mut self.channels,
+                    plan,
+                    transport,
+                    self.policy_scratch.as_mut_slice(),
+                )
+            })
+            .map_err(Failure::Kernel)?
+            .map_err(Failure::Regulatory)?;
+        if !self.rf_allowed() {
+            self.radio.close();
+            return Err(Failure::Kernel(EAGAIN));
+        }
+        Ok(())
+    }
+
     /// Program the complete country, channel and power configuration
     /// using the retained original firmware and preallocated workspace.
     pub(crate) fn apply_regulatory<EV: Events, S: ReceiveSink, T: DataTx, F>(
@@ -821,8 +854,8 @@ impl Context {
 // Separate heap construction from the wider preparation graph; the table
 // has a large inline channel and rule inventory.
 #[inline(never)]
-fn allocate_channels() -> Result<KBox<regulatory::Table>> {
-    let output = KBox::new_uninit(GFP_KERNEL)?;
+fn allocate_channels() -> Result<KVBox<regulatory::Table>> {
+    let output = KVBox::new_uninit(GFP_KERNEL)?;
     Ok(output.write(const { regulatory::Table::new() }))
 }
 

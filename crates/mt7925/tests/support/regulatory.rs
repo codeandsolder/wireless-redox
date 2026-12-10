@@ -973,3 +973,220 @@ fn environment_restricts_transmission_not_passive_reception() -> Result<(), Stri
     }
     Ok(())
 }
+
+mod client_power {
+    use super::*;
+    use wireless_mt7925::regulatory::ClientPowerPlan;
+
+    const CLIENT: Usage = Usage::Client(Client::Legacy);
+
+    fn plan(radio: &Regulatory, table: &Table) -> Result<ClientPowerPlan, String> {
+        let wide = channel(Band::Ghz5, 36, 42, Bandwidth::Mhz80);
+        let narrow = channel(Band::Ghz5, 36, 36, Bandwidth::Mhz20);
+        let mut plan = check(ClientPowerPlan::new(
+            check(radio.permit(table, wide, CLIENT, Phy::He))?,
+            1250,
+        ))?;
+        check(plan.constrain(check(radio.permit(table, narrow, CLIENT, Phy::Ofdm))?, 499))?;
+        check(plan.constrain(check(radio.permit(table, narrow, CLIENT, Phy::He))?, 350))?;
+        Ok(plan)
+    }
+
+    fn records(messages: &[(u8, Vec<u8>)]) -> Vec<Vec<u8>> {
+        messages
+            .iter()
+            .filter(|(id, body)| {
+                *id == 0x2c && body.len() >= power::HEADER_LEN && body[4] == 1 && body[13] == 2
+            })
+            .flat_map(|(_, body)| body[power::HEADER_LEN..].chunks_exact(power::RECORD_LEN))
+            .map(<[u8]>::to_vec)
+            .collect()
+    }
+
+    fn check_overlay(original: &[Vec<u8>], applied: &[(u8, Vec<u8>)]) {
+        let rows = records(applied);
+        assert_eq!(rows.len(), power::CHANNELS_5GHZ.len());
+        assert_eq!(rows.len(), original.len());
+        assert_eq!(
+            applied.len(),
+            power::CHANNELS_5GHZ.len().div_ceil(power::BATCH_SIZE)
+        );
+        for (index, (_, body)) in applied.iter().enumerate() {
+            assert_eq!(body[14], u8::from(index == applied.len() - 1));
+        }
+        for (before, after) in original.iter().zip(rows) {
+            assert_eq!(before[0], after[0]);
+            let cap = match before[0] {
+                36 => 7,
+                42 => 25,
+                _ => 126,
+            };
+            for (&old, &new) in before[1..].iter().zip(&after[1..]) {
+                assert_eq!(new.cast_signed(), old.cast_signed().min(cap));
+            }
+        }
+    }
+
+    #[test]
+    fn exact_client_power_program_replaces_previous_caps_and_preserves_every_original_rate()
+    -> Result<(), String> {
+        let image = image()?;
+        let config = configure(&image, 1)?;
+        let mut rates = Rates::uniform(40);
+        rates.ofdm = [2, 4, 6, 8, 10, 12, 14, 16];
+        let mut channels = [36, 40, 44, 48].map(|n| host(Band::Ghz5, n, 40));
+        channels[0].rates = Some(&rates);
+        let policy = Policy {
+            country: check(Country::new(*b"PL"))?,
+            environment: Environment::Indoor,
+            world_fallback: false,
+            unii: 0x1f,
+            eht: true,
+            streams: 2,
+            channels: &channels,
+        };
+        let mut radio = Regulatory::new(EPOCH);
+        let mut table = Table::new();
+        let mut link = RegulatoryLink::default();
+        let mut session = Session::new(EPOCH);
+        let mut rx = [0; 1024];
+        let mut tx = [0; 8192];
+        let boot = check(radio.apply(
+            config,
+            policy,
+            &mut table,
+            &mut SessionTransport::new(&mut session, &mut link, &mut rx),
+            &mut tx,
+        ))?;
+        let original = records(&link.sent);
+        assert_eq!(original.len(), power::CHANNELS_5GHZ.len());
+        let old = plan(&radio, &table)?;
+        let start = link.sent.len();
+        let applied = check(radio.apply_client_power(
+            &mut table,
+            &old,
+            &mut SessionTransport::new(&mut session, &mut link, &mut rx),
+            &mut tx,
+        ))?;
+        assert_ne!(applied, boot);
+        assert!(!radio.current(old.primary()));
+        check_overlay(&original, &link.sent[start..]);
+        let fresh = plan(&radio, &table)?;
+        assert_eq!(fresh.primary().limit(), Some(25));
+        assert_eq!(
+            check(radio.permit(
+                &table,
+                channel(Band::Ghz5, 36, 36, Bandwidth::Mhz20),
+                CLIENT,
+                Phy::Ofdm
+            ))?
+            .limit(),
+            Some(7)
+        );
+        let end = link.sent.len();
+        {
+            let mut transport = SessionTransport::new(&mut session, &mut link, &mut rx);
+            assert!(
+                radio
+                    .apply_client_power(&mut table, &old, &mut transport, &mut tx)
+                    .is_err()
+            );
+            assert_eq!(
+                check(radio.apply_client_power(&mut table, &fresh, &mut transport, &mut tx))?,
+                applied
+            );
+        }
+        assert_eq!(link.sent.len(), end);
+        // New private client on a different primary replaces, rather than
+        // permanently ratcheting, every prior additional cap.
+        let replacement = check(ClientPowerPlan::new(
+            check(radio.permit(
+                &table,
+                channel(Band::Ghz5, 40, 40, Bandwidth::Mhz20),
+                CLIENT,
+                Phy::He,
+            ))?,
+            2000,
+        ))?;
+        check(radio.apply_client_power(
+            &mut table,
+            &replacement,
+            &mut SessionTransport::new(&mut session, &mut link, &mut rx),
+            &mut tx,
+        ))?;
+        assert_eq!(records(&link.sent[end..]), original);
+        assert!(!radio.current(fresh.primary()));
+        Ok(())
+    }
+
+    #[test]
+    fn rejected_partial_client_power_transaction_never_publishes_any_new_permit()
+    -> Result<(), String> {
+        let image = image()?;
+        let config = configure(&image, 1)?;
+        let channels = [36, 40, 44, 48].map(|n| host(Band::Ghz5, n, 40));
+        let policy = Policy {
+            country: check(Country::new(*b"PL"))?,
+            environment: Environment::Indoor,
+            world_fallback: false,
+            unii: 0x1f,
+            eht: true,
+            streams: 2,
+            channels: &channels,
+        };
+        let mut radio = Regulatory::new(EPOCH);
+        let mut table = Table::new();
+        let mut link = RegulatoryLink::default();
+        let mut session = Session::new(EPOCH);
+        let mut rx = [0; 1024];
+        let mut tx = [0; 8192];
+        check(radio.apply(
+            config,
+            policy,
+            &mut table,
+            &mut SessionTransport::new(&mut session, &mut link, &mut rx),
+            &mut tx,
+        ))?;
+        let plan = plan(&radio, &table)?;
+        let start = link.sent.len();
+        link.fail_at = Some(start + 2);
+        assert!(
+            radio
+                .apply_client_power(
+                    &mut table,
+                    &plan,
+                    &mut SessionTransport::new(&mut session, &mut link, &mut rx),
+                    &mut tx
+                )
+                .is_err()
+        );
+        assert_eq!(link.sent.len(), start + 2);
+        assert_eq!(radio.state(), regulatory::State::Faulted);
+        assert!(!radio.current(plan.primary()));
+        assert!(radio.generation().is_none());
+        assert!(
+            radio
+                .permit(&table, plan.primary().channel(), CLIENT, Phy::He)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn client_power_ceiling_rounds_negative_values_down_and_never_uses_disabled_sentinel() {
+        for (input, expected) in [
+            (0, 0),
+            (49, 0),
+            (50, 1),
+            (-1, -1),
+            (-50, -1),
+            (-51, -2),
+            (-6300, -126),
+            (i32::MAX, 126),
+        ] {
+            assert_eq!(ClientPowerPlan::ceiling(input), Ok(expected));
+        }
+        assert!(ClientPowerPlan::ceiling(-6301).is_err());
+        assert!(ClientPowerPlan::ceiling(i32::MIN).is_err());
+    }
+}
