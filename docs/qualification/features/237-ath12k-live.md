@@ -434,3 +434,14 @@ reintroducing separate event/packet callbacks. #224 offset/snapshot and
 #259 PPDU events must retain their original poll-pipe routing. Recheck
 the integrated fixtures rather than assuming a textually clean merge
 establishes behavioral compatibility.
+
+Final native ARM64 Kbuild driver and adapter-check object compilation
+passed (managed OpenWrt GCC/Rust wrapper, 6.18.64). Stack report:
+453 shared frames max 1744 B (probe::apply 1712), 923 ath12k frames max
+1952 B (58 affected, max 768), 1305 adapter frames max 2064 B (16
+affected, max 1520). Sole frame over 2048 B is HIF Owner::prepare,
+whose source is unchanged by #237. Handoff to existing #355/#226
+owners: split the original startup State construction so preparation
+remains below the limit for the combined concrete module. Aggregate
+stack gate is not passed. The added targeted CE fence regression passed
+with all three early/stale receipt assertions.
