@@ -874,3 +874,77 @@ Evidence:
 - native_probe.h: 21ca19b7592f6647159cb4aafc39c7fe0f6bf3986cf45490fde9f4bea6de7172
 - capture.c: 94a9f8e8304869485f138b6b9bb226366626a0bfe43b60b7495ecb7b4e45d45c
 - replay-native-trace.py: db8e210f5a0f7b42d6ab2f6b344200962a2250848e372e4084237c6796070fcc
+
+
+### Same-held-latch coefficient residency experiment — 2026-12-10
+
+The original five differential rows are invariant; the final 224
+coefficients are either normal or negated. CoefficientImage names
+the exact complete RAM image, not just width/primary. EngineIo
+must explicitly establish residency after preparation; unknown or
+different image requires a full upload. A prior upload alone does
+not establish RAM retention. The model tests exact image match,
+fresh candidate reads and full reload on mismatch. 54 focused
+tests and strict Clippy passed.
+
+Lab repeat mode deliberately holds the same report through complete
+first transaction cleanup, then repeats the same input and original
+residual before ACK. Mode 1 reloads the full image; mode 2 tests
+residency by omitting the upload only for the matching image. No
+cross-report reuse implied. Module SHA256
+aeb94fad747e9e737f32c493d5034ab906e7d91e19b9b99f743396413c5faba0;
+exact stock kernel link and 2 KiB gate passed, native/MT7925/mac80211
+max frames 856/872/1688 bytes.
+
+| Capture / transaction | Coefficients | Stages | Initial power | Fine | Duration ms |
+|---|---:|---:|---:|---:|---:|
+| FvcPkk first | 1344 | 5 | 891764 | 671 | 158.234114 |
+| FvcPkk repeat reload | 1344 | 1 | 1141504 | 1244 | 156.013851 |
+| VKuk98 first | 1344 | 5 | 882118 | 578 | 159.205487 |
+| VKuk98 repeat resident | 0 | 1 | 1127616 | 1156 | 1.704923 |
+
+First five raw candidate words match exactly between first and
+repeat in EACH capture, including the no-upload run. Initial
+power differs after repetition even with full reload; repeated
+fine estimate differs because convergence sees a changed initial
+power, not demonstrated coefficient corruption. Original RV32
+fine and both timestamp lanes match all four actual captured
+inputs. Latch identity, route, original input and residual remain
+the same within each pair; first transaction deliberately does
+not acknowledge, second does. No remap or cleanup failure.
+Retained run has one batch, 129 physical accesses, max batch
+1.689361 ms. Original control repeat 7269 accesses, 211 batches.
+This qualifies reuse through the tested disable/reset/prepare
+sequence on the SAME held latch; it is not evidence that RAM
+survives ACK, future frames, device recovery or an RF reconfiguration.
+No complete native calibrated burst. Next test new-report
+retention under the same exclusive route epoch. Both leases
+released and original routes restored.
+
+- FvcPkk/snapshots.bin: 29aab725ff91bdea13f52737c3f7c9573116d16e28690727e937f3bafcde1333
+- FvcPkk/repeat-mode.txt: 4355a46b19d348dc2f57c046f8ef63d4538ebb936000f3c9ee954a27460dd865
+- FvcPkk/repeat-first-capture.bin: 4bab80a3516e99ba30ddf92f523eb5778c5adedc420d5573f30fad173070055a
+- FvcPkk/repeat-first-result.bin: fad8f53be1692f958d7bedd9d888e6ffb448677c906fcb7c49731451011b2452
+- FvcPkk/repeat-first-trace.bin: dd0c23beba5e4a3063a4890b823e50ed09eec60ca45ae25d9eba2a4c45cbb2ef
+- FvcPkk/repeat-first-replay.json: 7bac3fa481745282334e0ce4f756dfb408d05773745f4ced6e7d425080b81774
+- FvcPkk/repeat-first-timestamp-oracle.json: bd09856e9505853270e414155dca7089910ca2f7cefcc3aad49c25e792d7b187
+- FvcPkk/native-capture.bin: 8a3f79b71af3c104fcf0cb9ab93bde4ff2189e32ec2c0268a8a67d2946ca16f0
+- FvcPkk/native-result.bin: 564c5bb98c50032474fbbcc60c7ed9f2e5b67a09157f5b0870d0baddaf40e103
+- FvcPkk/native-trace.bin: 770d66bc8728235695b08c473d1e448d287aed34dac955262f70d663cd9f9d42
+- FvcPkk/native-replay.json: 4698bd863613e4b60c4ad38013768abf4f7c1981ab9e3ce9db28f94a8625791d
+- FvcPkk/native-timestamp-oracle.json: d1e9d1d70d9dc2f6f78c9338ee2413da84136d3365f612c0111762a8339d8160
+- VKuk98/snapshots.bin: b79f6ea9f72962d352d01ddeb7b4763c5f767edcde4e147097e428c4672a5cae
+- VKuk98/repeat-mode.txt: 53c234e5e8472b6ac51c1ae1cab3fe06fad053beb8ebfd8977b010655bfdd3c3
+- VKuk98/repeat-first-capture.bin: 0b35e2acdcb65f2fa6f2493fc001762f3a5a3ad3824b1681be00f47751c4a0e7
+- VKuk98/repeat-first-result.bin: 4febc12428d0590efdeef5096e98e35bb03e8071176db4856f15fe0c747dbeba
+- VKuk98/repeat-first-trace.bin: 68dae7dd12d21657e7a93850d90a7813fdfb60e6aea159fe2486c4f4276a2ed6
+- VKuk98/repeat-first-replay.json: de2c4cd7195156ed7b1f7357b2f0cad63fbd3658d47605eaed08bd7cca2eeefa
+- VKuk98/repeat-first-timestamp-oracle.json: 7a36d5e5f5c0f05bea6de69a0d208e712ac12e270d37ebb5f96c395d2f3adf77
+- VKuk98/native-capture.bin: 22c5eb977d51f813d66da6bf8b546f752f38cdc997b7d0432bf6d92e35572afd
+- VKuk98/native-result.bin: d9e5e602875157de29aebd8b70dfff8742975345463add0501270ecaa2826ac0
+- VKuk98/native-trace.bin: 1317f9b37f7c59b3c92cefe0433db20533fea4bdd9f81417b087c301a99ffe92
+- VKuk98/native-replay.json: 37073931eed6739fa9a107cd3d5aa14a57ceb44aea729eb2c6c7450719f61a26
+- VKuk98/native-timestamp-oracle.json: f56414501d2bded38089f6fd36a47fca3d2162f1bebda765c0a1b72c5a5b247b
+- native.rs: 5136bd45a079331d365286426cad9070b92fe0f7fe70eed8057043ff449723fb
+- native_probe.h: a5cf0d15ac70693f08a13eeb4f401d9e3da107045ab71391c5a9a5b787ab5927
+- capture.c: 825e6f51f8679a825e6c53660fdcdc26297d9b4eaa3c00a0a45cf37236ca264d
