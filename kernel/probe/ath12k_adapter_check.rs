@@ -755,6 +755,85 @@ mod startup_codegen {
     > = Group::start_once;
     type Owner = hif_start::Owner<ProbeProtocol>;
     type Controller = htc::Controller<ProbeProtocol>;
+    type TwtDialogs = wireless_ath12k::twt_dialog::owner::Dialogs<[wireless_ath12k::twt_dialog::owner::DialogSlot; 2]>;
+    type TwtAuthority = wireless_mac80211::twt::Authority<[wireless_mac80211::twt::Slot; 2]>;
+    #[used]
+    static TWT_DIALOG_RESERVE: fn(
+        &mut TwtDialogs,
+        &TwtAuthority,
+        &wireless_ath12k::peer::Registry<'_>,
+        &wireless_ath12k::wmi::Services,
+        wireless_ath12k::twt_dialog::Binding,
+        wireless_mac80211::twt::Ticket,
+        wireless_ath12k::twt_dialog::Command,
+    ) -> core::result::Result<
+        wireless_ath12k::twt_dialog::owner::Submission,
+        wireless_ath12k::twt_dialog::Error,
+    > = TwtDialogs::reserve;
+    #[used]
+    static TWT_DIALOG_CANCEL: fn(
+        &mut TwtDialogs,
+        &mut TwtAuthority,
+        &wireless_ath12k::twt_dialog::owner::Submission,
+    ) -> core::result::Result<(), wireless_ath12k::twt_dialog::Error> =
+        TwtDialogs::cancel;
+    #[used]
+    static TWT_DIALOG_TIMEOUT: fn(
+        &TwtDialogs,
+        &mut TwtAuthority,
+        &wireless_ath12k::twt_dialog::owner::Submission,
+    ) -> core::result::Result<(), wireless_ath12k::twt_dialog::Error> =
+        TwtDialogs::timeout;
+    #[used]
+    static TWT_DIALOG_FENCE: fn(
+        &mut TwtDialogs,
+        &mut TwtAuthority,
+        &wireless_ath12k::platform_lifecycle::DevicesDrained<'_>,
+    ) -> core::result::Result<(), wireless_ath12k::twt_dialog::Error> =
+        TwtDialogs::retire_fenced;
+    #[used]
+    static TWT_DIALOG_PREPARE: fn(
+        &Controller,
+        &TwtDialogs,
+        &TwtAuthority,
+        &wireless_ath12k::twt_dialog::owner::Submission,
+    ) -> core::result::Result<htc::Pending, htc::PrepareError> =
+        Controller::prepare_twt_dialog;
+    #[used]
+    static TWT_DIALOG_PUBLISH: fn(
+        &Controller,
+        &super::service::Hif<Controller>,
+        &mut htc::Pending,
+        &mut TwtDialogs,
+        &TwtAuthority,
+    ) -> core::result::Result<bool, htc::PublishError> =
+        Controller::publish_twt_dialog;
+    #[used]
+    static TWT_DIALOG_COMPLETE: fn(
+        &Controller,
+        &mut TwtDialogs,
+        &mut TwtAuthority,
+        wireless_ath12k::twt_dialog::owner::Observation,
+        wireless_mac80211::twt::Completion,
+    ) -> core::result::Result<(), htc_ingress::Error> =
+        Controller::complete_twt_dialog;
+    #[used]
+    static TWT_RADIO_PREPARE: fn(
+        &Controller,
+        wireless_ath12k::twt_dialog::RadioCommand,
+    ) -> core::result::Result<htc::Pending, htc::PrepareError> =
+        Controller::prepare_twt_radio;
+    #[used]
+    static TWT_RADIO_PHASE: fn(
+        &Controller,
+    ) -> core::result::Result<wireless_ath12k::transport::TwtRadioPhase, htc_ingress::Error> =
+        Controller::twt_radio_phase;
+    #[used]
+    static TWT_RADIO_TIMEOUT: fn(
+        &Controller,
+        wireless_ath12k::transport::ControlTicket,
+    ) -> core::result::Result<bool, htc_ingress::Error> =
+        Controller::twt_radio_timeout;
     #[used]
     static BEACON_PREPARE: fn(
         &Controller,
