@@ -9,6 +9,7 @@ from pathlib import Path
 module = runpy.run_path(str(Path(__file__).with_name("mt7925-txs-dma-analysis.py")))
 analyze = module["analyze"]
 clock_hypotheses = module["clock_hypotheses"]
+fit_clock = module["fit_clock"]
 GROUP = "wr_txs_123"
 WORDS = [0x8000, 0, 0x10000, 0x03000000, 0x1234, 0x82000000,
          0xffffffff, 0xffff8888, *([0xdeadbeef] * 4)]
@@ -78,6 +79,16 @@ class RawDMAWitnessTests(unittest.TestCase):
         self.assertGreater(offsets[64]["spread"], 0)
         self.assertEqual(result["descriptor_gap_residuals"][32]["minimum"], 500)
         self.assertEqual(result["descriptor_gap_residuals"][32]["maximum"], 500)
+
+    def test_fit_does_not_cross_device_clock_discontinuity(self):
+        rows = [dict(host_us=1_000_000*i, words=[0,0,0,0,1_000_000*i])
+                for i in range(6)]
+        fit = fit_clock(rows, [10*i for i in range(6)])
+        self.assertTrue(fit["continuous"])
+        self.assertEqual(fit["drift_ppm"], 10)
+        self.assertEqual(fit["heldout_abs_max_us"], 0)
+        rows[3]["words"][4] += 200_000
+        self.assertFalse(fit_clock(rows, [10*i for i in range(6)])["continuous"])
 
     def test_exact_record_offsets_and_cross_cpu_overlap(self):
         events = [
