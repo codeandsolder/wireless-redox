@@ -648,6 +648,7 @@ fn discovery_filter(
     Ok(index.map_or(DumpFilter::All, DumpFilter::ExactIndex))
 }
 
+#[inline(never)]
 fn phy_operation<'a, P: ProfileSource>(
     context: Context,
     registry: &Registry<'_, P>,
@@ -856,6 +857,7 @@ pub(super) fn prepare<'a, P: ProfileSource>(
     }
 }
 
+#[inline(never)]
 fn interface_operation<'a, P: ProfileSource>(
     context: Context,
     registry: &Registry<'_, P>,
@@ -965,6 +967,7 @@ fn interface_operation<'a, P: ProfileSource>(
     Ok(operation)
 }
 
+#[inline(never)]
 fn mlme_operation<'a, P: ProfileSource>(
     context: Context,
     registry: &Registry<'_, P>,
@@ -1013,6 +1016,7 @@ fn mlme_operation<'a, P: ProfileSource>(
     })
 }
 
+#[inline(never)]
 fn ap_operation<'a, P: ProfileSource>(
     registry: &Registry<'_, P>,
     policy: &impl Policy,

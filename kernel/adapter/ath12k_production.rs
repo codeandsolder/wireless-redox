@@ -69,6 +69,10 @@ pub(crate) trait FaultSignal: Send + Sync {
     /// This original member reached the real native runtime publication.
     fn ready(&self, boot: BootIdentity);
     fn failed(&self, boot: BootIdentity);
+    /// The original epoch has an invariant failure for which automatic
+    /// successor preparation cannot establish correctness. Retire it
+    /// through the same physical barriers without restarting firmware.
+    fn halt(&self, boot: BootIdentity);
 }
 
 /// Supplies the concrete upper composition and physical fence backend.
@@ -266,14 +270,32 @@ impl<F: Frontend> FaultSignal for Signal<F> {
     }
 
     fn failed(&self, boot: BootIdentity) {
+        self.invalidate(boot, true);
+    }
+
+    fn halt(&self, boot: BootIdentity) {
+        self.invalidate(boot, false);
+    }
+}
+
+impl<F: Frontend> Signal<F> {
+    fn invalidate(&self, boot: BootIdentity, recover: bool) {
         let mut gate = self.0.gate.lock();
-        if !gate.queue_open || gate.invalidated {
+        if !gate.queue_open {
             return;
         }
         let Some(progress) = gate.progress.as_ref().filter(|p| p.contains(boot)) else {
             return;
         };
-        gate.restart = progress.complete();
+        if gate.invalidated {
+            // A second fault can forbid a successor, but can never reopen
+            // admission or upgrade an already terminal failure.
+            if !recover {
+                gate.restart = false;
+            }
+            return;
+        }
+        gate.restart = recover && progress.complete();
         gate.admission.close();
         gate.invalidated = true;
         let _ = workqueue::system().enqueue_delayed::<Arc<Worker<F>>, 0>(self.0.clone(), 0);

@@ -46,7 +46,7 @@ struct Hardware {
     binding: Binding,
     parent: DeviceRef,
     mac: [u8; 6],
-    bands: BootBands,
+    bands: KBox<BootBands>,
     ranges: KVVec<FrequencyRange>,
 }
 
@@ -76,32 +76,8 @@ impl Hardware {
         let parent = hif.parent()?;
         // Obtain the acknowledged firmware identity under its original
         // HIF lock. Never register Linux objects while holding that lock.
-        let (mac, bands) = hif.with_runtime(|runtime| {
-            let ready = runtime
-                .controller
-                .radio_ready()
-                .map_err(|_| EIO)?
-                .ok_or(ENODEV)?;
-            let caps = runtime
-                .controller
-                .phy_capabilities()
-                .map_err(|_| EIO)?
-                .ok_or(ENODEV)?;
-            if ready.radio().boot != binding.boot
-                || caps.boot != binding.boot
-                || ready.plan().chip() != binding.rf.chip()
-                || ready.plan().radio() != caps.radio
-            {
-                return Err(EINVAL);
-            }
-            let bands =
-                BootBands::new(&caps, allow_eht, &[binding.rf.band()]).map_err(|_| EINVAL)?;
-            let mac = ready.mac();
-            if bands.radio() != ready.radio() || mac == [0; 6] || mac[0] & 1 != 0 {
-                return Err(EINVAL);
-            }
-            Ok((mac, bands))
-        })?;
+        let (mac, bands) = hif
+            .with_runtime(|runtime| Self::capture_bands(binding, runtime.controller, allow_eht))?;
         let mut ranges = KVVec::new();
         for (low, high) in bands.spectral_ranges() {
             ranges.push(FrequencyRange { low, high }, GFP_KERNEL)?;
@@ -113,6 +89,61 @@ impl Hardware {
             bands,
             ranges,
         })
+    }
+
+    // Keep large immutable firmware records and band construction in
+    // separate frames; only the final owned band allocation escapes.
+    #[inline(never)]
+    fn capture_bands<P: htc::Protocol>(
+        binding: Binding,
+        controller: &htc::Controller<P>,
+        allow_eht: bool,
+    ) -> Result<([u8; 6], KBox<BootBands>)> {
+        let (radio, physical, mac) = Self::ready_identity(binding, controller)?;
+        let caps = controller
+            .phy_capabilities()
+            .map_err(|_| EIO)?
+            .ok_or(ENODEV)?;
+        if caps.boot != binding.boot || caps.radio != physical {
+            return Err(EINVAL);
+        }
+        let bands = Self::allocate_bands(&caps, binding.rf.band(), allow_eht)?;
+        if bands.radio() != radio {
+            return Err(EINVAL);
+        }
+        Ok((mac, bands))
+    }
+
+    #[inline(never)]
+    fn ready_identity<P: htc::Protocol>(
+        binding: Binding,
+        controller: &htc::Controller<P>,
+    ) -> Result<(
+        wireless_ath12k::transport::Radio,
+        wireless_ath12k::wmi_init::Radio,
+        [u8; 6],
+    )> {
+        let ready = controller.radio_ready().map_err(|_| EIO)?.ok_or(ENODEV)?;
+        let mac = ready.mac();
+        if ready.radio().boot != binding.boot
+            || ready.plan().chip() != binding.rf.chip()
+            || mac == [0; 6]
+            || mac[0] & 1 != 0
+        {
+            return Err(EINVAL);
+        }
+        Ok((ready.radio(), ready.plan().radio(), mac))
+    }
+
+    #[inline(never)]
+    fn allocate_bands(
+        caps: &wireless_ath12k::wmi_init::Capabilities,
+        band: wireless_ieee80211::channel::Band,
+        allow_eht: bool,
+    ) -> Result<KBox<BootBands>> {
+        let allocation = KBox::new_uninit(GFP_KERNEL)?;
+        let bands = BootBands::new(caps, allow_eht, &[band]).map_err(|_| EINVAL)?;
+        Ok(allocation.write(bands))
     }
 }
 
@@ -208,6 +239,16 @@ impl Published {
         self.0
             .report
             .with(current.then_some(rows.as_slice()), consume)
+    }
+
+    /// Hardware discovery before the original RF authority has been
+    /// installed. Every frequency remains closed; no power grant follows
+    /// from a successful firmware capability query.
+    pub(crate) fn with_closed_report<R>(
+        &self,
+        consume: impl FnOnce(WiphyReport<'_>) -> dispatch::Result<R>,
+    ) -> dispatch::Result<R> {
+        self.0.report.with(None, consume)
     }
 
     /// Private self-managed domain from the same authority as GET_WIPHY.
@@ -695,28 +736,26 @@ impl<U: RuntimeUpper> super::wlfw::Control for BootControl<U> {
     }
 }
 
-/// Construct the original physical group, actual QMI/HIF owners, common
-/// publication/recovery owner, and concrete backend before any firmware or
-/// socket publication. Both callbacks return private owners of the specified
-/// boot; no independent frontend registration is created by the caller.
+/// Prepare the original physical group, actual QMI/HIF owners and common
+/// publication/recovery owner before any firmware or socket publication.
+/// The caller binds the qualified physical backend to this exact private
+/// owner before start. Neither callback creates a separate registration.
 ///
 /// # Safety
 /// Upper must own and join every producer for this physical group, including
 /// those installed by RuntimeUpper::bind on partial publication failure.
-/// Platform must implement the qualified real physical fence.
 #[inline(never)]
-pub(crate) unsafe fn prepare_group<B, U, R>(
+pub(crate) unsafe fn prepare_boot<U, R>(
     group: super::ath12k_platform::ReadyGroup,
     family: Family<R::Frontend>,
     fault: Arc<dyn ath12k_production::FaultSignal>,
     mut member: impl FnMut(Binding, &super::peer_group::Group) -> Result<(R::Protocol, R)>,
-    platform: impl FnMut(BootIdentity, &super::platform_resources::Owner) -> Result<B>,
     upper: U,
-) -> Result<
-    super::recovery::Group<B, R::Protocol, GroupRecovery<R::Frontend, super::regdb::Global, U>>,
->
+) -> Result<(
+    super::ath12k_platform::BootGroup<BootControl<R>>,
+    GroupRecovery<R::Frontend, super::regdb::Global, U>,
+)>
 where
-    B: super::recovery::Platform,
     U: super::recovery::GroupUpper,
     R: RuntimeUpper,
 {
@@ -724,22 +763,21 @@ where
     let net = genl::Net::initial()?;
     // SAFETY: the caller provides the exact group upper producer owner.
     let (publications, recovery) = unsafe { Publications::new(&group, upper) }?;
-    group
-        .prepare(|binding| {
-            let (protocol, runtime) = member(binding, &peers)?;
-            Ok((
-                protocol,
-                BootControl::new(
-                    binding,
-                    fault.clone(),
-                    family.clone(),
-                    publications.clone(),
-                    net.clone(),
-                    runtime,
-                )?,
-            ))
-        })?
-        .bind(platform, recovery, fault)
+    let boot = group.prepare(|binding| {
+        let (protocol, runtime) = member(binding, &peers)?;
+        Ok((
+            protocol,
+            BootControl::new(
+                binding,
+                fault.clone(),
+                family.clone(),
+                publications.clone(),
+                net.clone(),
+                runtime,
+            )?,
+        ))
+    })?;
+    Ok((boot, recovery))
 }
 
 /// Shared bus registration and family owner, using the same lifecycle

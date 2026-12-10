@@ -55,6 +55,9 @@ struct ProductionTest {
     _parent: physical_parent::Parent,
     device:
         production_core::DeviceRegistration<frontend::Profile, frontend::Device, frontend::Global>,
+    discovery: Option<
+        production_core::DeviceRegistration<frontend::Profile, frontend::Device, frontend::Global>,
+    >,
 }
 impl kernel::Module for ProductionTest {
     fn init(_: &'static ThisModule) -> Result<Self> {
@@ -65,13 +68,15 @@ impl kernel::Module for ProductionTest {
         let net = genl::Net::initial()?;
         let device = register_device(&core, &net, &parent, radio)?;
         let id = device.id();
-        let test = Self {
+        let mut test = Self {
             registration,
             device,
             _parent: parent,
+            discovery: None,
         };
         private_transaction(&core, &net, &test._parent)?;
         install_and_notify(&core, id, &net, test.registration.publisher())?;
+        test.discovery = Some(register_discovery(&core, &net, &test._parent)?);
         pr_info!("wireless-redox production test registered and notified\n");
         Ok(test)
     }
@@ -80,12 +85,16 @@ impl Drop for ProductionTest {
     fn drop(&mut self) {
         let core = self.registration.core();
         core.close_registration();
-        if self.device.close().is_err()
-            || self.device.join_commands().is_err()
+        let discovery = self.discovery.as_mut().is_none_or(|device| {
+            device.close().is_ok() && device.join_commands().is_ok()
+                // SAFETY: this isolated discovery owner has no physical producers.
+                && unsafe { device.finish() }.is_ok()
+        });
+        let device = self.device.close().is_ok()
+            && self.device.join_commands().is_ok()
             // SAFETY: the isolated simulated device has no physical producers.
-            || unsafe { self.device.finish() }.is_err()
-            || !core.empty()
-        {
+            && unsafe { self.device.finish() }.is_ok();
+        if !discovery || !device || !core.empty() {
             pr_err!("wireless-redox production test failed to drain\n");
         } else {
             pr_info!("wireless-redox production test drained\n");
@@ -190,7 +199,7 @@ fn register_device(
     let mut device = production_core::DeviceRegistration::reserve(
         core,
         net,
-        frontend::Profile(radio, Some(radio.saturating_add(100))),
+        frontend::Profile::new(radio, Some(radio.saturating_add(100))),
         frontend::Device::new(radio).with_secondary(radio.saturating_add(100)),
     )
     .map_err(|(e, _, _)| Error::from_errno(e.linux()))?;
@@ -221,6 +230,44 @@ fn register_device(
 }
 
 #[inline(never)]
+fn register_discovery(
+    core: &production_core::Core<frontend::Profile, frontend::Device, frontend::Global>,
+    net: &genl::Net,
+    parent: &physical_parent::Parent,
+) -> Result<
+    production_core::DeviceRegistration<frontend::Profile, frontend::Device, frontend::Global>,
+> {
+    let radio = NonZeroU64::MIN.saturating_add(5);
+    let mut device = production_core::DeviceRegistration::reserve(
+        core,
+        net,
+        frontend::Profile::discovery(radio),
+        frontend::Device::discovery(radio),
+    )
+    .map_err(|(e, _, _)| Error::from_errno(e.linux()))?;
+    // SAFETY: this fixture retains the actual parent through removal.
+    let attached = unsafe {
+        device.attach(
+            net,
+            parent.raw(),
+            Some(b"redox-discovery"),
+            production_core::native_wiphy::Addresses {
+                permanent: [2, 0, 0, 0, 0, 6],
+                mask: [0; 6],
+                list: &[],
+            },
+        )
+    };
+    if let Err(error) = attached.and_then(|()| device.publish()) {
+        device.close().map_err(|e| Error::from_errno(e.linux()))?;
+        // SAFETY: this discovery fixture has no physical producer.
+        unsafe { device.finish() }.map_err(|e| Error::from_errno(e.linux()))?;
+        return Err(Error::from_errno(error.linux()));
+    }
+    Ok(device)
+}
+
+#[inline(never)]
 fn private_transaction(
     core: &production_core::Core<frontend::Profile, frontend::Device, frontend::Global>,
     net: &genl::Net,
@@ -232,7 +279,7 @@ fn private_transaction(
         let mut device = production_core::DeviceRegistration::reserve(
             core,
             net,
-            frontend::Profile(radio, None),
+            frontend::Profile::new(radio, None),
             frontend::Device::new(radio),
         )
         .map_err(|(e, _, _)| Error::from_errno(e.linux()))?;

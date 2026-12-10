@@ -25,7 +25,7 @@ static void finish(bool ok)
     for (;;) pause();
 }
 
-static bool iw(char *const args[], const char *expected, const char *absent)
+static bool iw_result(char *const args[], const char *expected, const char *absent, bool success)
 {
     int fd[2];
     if (pipe(fd)) return false;
@@ -55,8 +55,13 @@ static bool iw(char *const args[], const char *expected, const char *absent)
     pid_t r;
     do { r = waitpid(pid, &status, 0); } while (r < 0 && errno == EINTR);
     printf("IW %s %s\n%s\n", args[1], args[2] ? args[2] : "", output);
-    return r == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
+    return r == pid && WIFEXITED(status) && (WEXITSTATUS(status) == 0) == success &&
            (!expected || strstr(output, expected)) && (!absent || !strstr(output, absent));
+}
+
+static bool iw(char *const args[], const char *expected, const char *absent)
+{
+    return iw_result(args,expected,absent,true);
 }
 
 static bool field(const char *msg, size_t bytes, const char *wanted)
@@ -74,7 +79,7 @@ static bool field(const char *msg, size_t bytes, const char *wanted)
  * order. In particular a cancelled private projection must emit none.
  * A null action checks that the queue contains no extra class events.
  */
-static bool phy_event(int fd, const char *action)
+static bool phy_event(int fd, const char *action, const char *name)
 {
     char buf[16384];
     for (int i = 0; i < 64; ++i) {
@@ -88,9 +93,11 @@ static bool phy_event(int fd, const char *action)
         if (n <= 0 || src.nl_pid != 0) return false;
         if (!field(buf,(size_t)n,"SUBSYSTEM=ieee80211")) continue;
         printf("PHY UEVENT %.*s\n", (int)n, buf);
-        return action && field(buf,(size_t)n,action) &&
-            field(buf,(size_t)n,
-                  "DEVPATH=/devices/redox-test-parent/ieee80211/redox-prod0");
+        char path[128];
+        if (!action || !name) return false;
+        int len = snprintf(path,sizeof(path),"DEVPATH=/devices/redox-test-parent/ieee80211/%s",name);
+        return len > 0 && (size_t)len < sizeof(path) &&
+            field(buf,(size_t)n,action) && field(buf,(size_t)n,path);
     }
     return false;
 }
@@ -121,13 +128,19 @@ int main(void)
         }
         _exit(0);
     }
-    bool ok = phy_event(event,"ACTION=add") &&
+    bool ok = phy_event(event,"ACTION=add","redox-prod0") &&
         iw((char *const[]){"iw","phy","redox-prod0","info",NULL},
            "Wiphy redox-prod0", "redox-unpublished");
     printf("WIPHY ADD VISIBLE=%d\n",ok);
     int status;
     if (waitpid(loader,&status,0) != loader || !WIFEXITED(status) ||
         WEXITSTATUS(status)) finish(false);
+    ok &= phy_event(event,"ACTION=add","redox-discovery");
+    ok &= iw((char *const[]){"iw","phy","redox-discovery","info",NULL},
+             "MHz [1] (disabled)", "* managed");
+    ok &= iw_result((char *const[]){"iw","phy","redox-discovery","interface","add","discovery-test","type","managed",NULL},
+                    "Operation not supported", NULL, false);
+    ok &= iw((char *const[]){"iw","dev",NULL},"Interface lo","discovery-test");
     ok &= iw((char *const[]){"iw","phy",NULL}, "Wiphy redox-prod0", "redox-unpublished");
     ok &= iw((char *const[]){"iw","phy",NULL}, "Frequency Range: 5955 MHz - 7115 MHz", NULL);
     ok &= iw((char *const[]){"iw","phy",NULL}, "Available Antennas: TX 0x5 RX 0xf", NULL);
@@ -151,8 +164,9 @@ int main(void)
         perror("unload production module");
         ok = false;
     }
-    ok &= phy_event(event,"ACTION=remove");
-    ok &= phy_event(event,NULL);
+    ok &= phy_event(event,"ACTION=remove","redox-discovery");
+    ok &= phy_event(event,"ACTION=remove","redox-prod0");
+    ok &= phy_event(event,NULL,NULL);
     close(event);
     finish(ok);
 }

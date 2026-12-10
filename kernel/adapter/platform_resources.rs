@@ -230,6 +230,7 @@ impl Prepared {
 
     /// Share private resources before any firmware or socket publication.
     /// Last-owner drop still rolls back this unpublished acquisition.
+    #[inline(never)]
     pub(crate) fn share_private(self) -> Result<Owner> {
         let shared = Arc::pin_init(
             pin_init!(Shared {

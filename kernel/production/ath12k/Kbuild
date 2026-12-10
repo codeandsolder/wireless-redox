@@ -23,6 +23,11 @@ RUSTFLAGS_wireless_cfg80211.o := $(redox-ieee) $(redox-mac) -Zemit-stack-sizes
 RUSTFLAGS_wireless_ath12k.o := $(redox-ieee) $(redox-mac) $(redox-cfg) -Zemit-stack-sizes
 RUSTFLAGS_module.o := $(redox-ieee) $(redox-mac) $(redox-cfg) $(redox-ath) -Ldependency=$(obj) -Zemit-stack-sizes
 
+# Instantiate the actual native frontend without supplying a fake fence.
+ifeq ($(WIRELESS_REDOX_COMPOSITION_CHECK),1)
+RUSTFLAGS_module.o += --cfg=wireless_redox_composition_check
+endif
+
 quiet_cmd_redox_lib = RUSTC [M] $@
       cmd_redox_lib = OBJTREE=$(abspath $(objtree)) $(RUSTC_OR_CLIPPY) $(rust_flags) \
 	--crate-type rlib --crate-name $(basename $(notdir $@)) \

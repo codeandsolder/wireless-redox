@@ -61,7 +61,7 @@ fn add(
     ns: Namespace,
     radio: NonZeroU64,
 ) -> Test<WiphyId> {
-    let id = check(router.reserve(reg, ns, Profile(radio, None), Device::new(radio)))?;
+    let id = check(router.reserve(reg, ns, Profile::new(radio, None), Device::new(radio)))?;
     check(router.publish(reg, id))?;
     Ok(id)
 }
@@ -181,7 +181,7 @@ fn terminal_routing_retains_original_owner_on_missing_or_private_device() -> Tes
     let (mut inv, mut router) = init()?;
     let mut reg = inv.registry();
     let radio = nz(2)?;
-    let id = check(router.reserve(&mut reg, NS, Profile(radio, None), Device::new(radio)))?;
+    let id = check(router.reserve(&mut reg, NS, Profile::new(radio, None), Device::new(radio)))?;
     assert_eq!(
         check(router.inspect_retained(id, |_, phase| phase))?,
         Phase::Reserved
@@ -234,7 +234,7 @@ fn failed_private_preparation_closes_and_joins_original_frontend() -> Test {
     let (mut inv, mut router) = init()?;
     let mut reg = inv.registry();
     let radio = nz(2)?;
-    let id = check(router.reserve(&mut reg, NS, Profile(radio, None), Device::new(radio)))?;
+    let id = check(router.reserve(&mut reg, NS, Profile::new(radio, None), Device::new(radio)))?;
     let worker = nz(19)?;
     check(router.preparing(id))?.prepare_worker(worker);
     assert_eq!(reg.visible_wiphys(NS).count(), 0);
@@ -795,7 +795,7 @@ mod diagnostic_dumps {
         let reserved = check(router.reserve(
             &mut reg,
             other_ns,
-            Profile(nz(4)?, None),
+            Profile::new(nz(4)?, None),
             Device::new(nz(4)?),
         ))?;
         let new_live = add(&mut reg, &mut router, NS, nz(5)?)?;
@@ -1137,8 +1137,18 @@ mod diagnostic_dumps {
         let (mut inv, mut router) = init()?;
         let mut reg = inv.registry();
         let ns2 = nz(9)?;
-        let a = check(router.reserve(&mut reg, NS, Profile(nz(2)?, None), Device::new(nz(2)?)))?;
-        let b = check(router.reserve(&mut reg, ns2, Profile(nz(3)?, None), Device::new(nz(3)?)))?;
+        let a = check(router.reserve(
+            &mut reg,
+            NS,
+            Profile::new(nz(2)?, None),
+            Device::new(nz(2)?),
+        ))?;
+        let b = check(router.reserve(
+            &mut reg,
+            ns2,
+            Profile::new(nz(3)?, None),
+            Device::new(nz(3)?),
+        ))?;
         for (id, alpha2) in [(b, *b"US"), (a, *b"PL")] {
             check(router.preparing(id))?.set_domain(
                 alpha2,
@@ -1469,4 +1479,30 @@ fn live_discovery_cannot_widen_original_phy_channel_inventory() {
         }
         .preserves_physical(&closed)
     );
+}
+
+#[test]
+fn discovery_only_frontend_rejects_interface_creation_through_router() -> Test {
+    let (mut inv, mut router) = init()?;
+    let mut reg = inv.registry();
+    let radio = nz(5)?;
+    let id = check(router.reserve(
+        &mut reg,
+        NS,
+        Profile::discovery(radio),
+        Device::discovery(radio),
+    ))?;
+    check(router.publish(&mut reg, id))?;
+    let get = request(u::NL80211_CMD_GET_WIPHY, |attrs| {
+        attrs.u32(u::NL80211_ATTR_WIPHY, id.index())
+    })?;
+    let transport = transport(NS, NS, 0);
+    assert!(dispatch(&mut reg, &mut router, transport, &get).is_ok());
+    assert!(matches!(
+        dispatch(&mut reg, &mut router, transport, &create(id, false)?),
+        Err(Error::UNSUPPORTED)
+    ));
+    check(router.close::<Profile, Vec<u8>>(&mut reg, id))?;
+    assert!(!check(router.commands_pending(id))?);
+    Ok(())
 }

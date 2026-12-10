@@ -763,6 +763,14 @@ pub(crate) struct SegmentDma<M> {
 
 pub(crate) type Owner<M> = tx_aggregate::Owner<Mapped<M>, SegmentDma<M>>;
 
+/// The original charge is available for both physical owner variants.
+pub(crate) fn charge<M>(owner: &Owner<M>) -> &Charge<M> {
+    match owner {
+        Owner::Packet(packet) => packet.charge(),
+        Owner::Segment(segment) => &segment.extension().aggregate.charge,
+    }
+}
+
 /// The original per-packet metadata lives in a single allocation
 /// from private preparation through CPU terminal delivery. The same
 /// node links the deferred FIFO, so NAPI never allocates to retire TX.

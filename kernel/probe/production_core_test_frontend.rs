@@ -49,11 +49,24 @@ const CHANNELS6: [replies::Frequency; 1] = [replies::Frequency {
 }];
 
 #[derive(Debug)]
-pub(super) struct Profile(pub(super) NonZeroU64, pub(super) Option<NonZeroU64>);
+pub(super) struct Profile(NonZeroU64, Option<NonZeroU64>, u16);
+impl Profile {
+    pub(super) const fn new(radio: NonZeroU64, secondary: Option<NonZeroU64>) -> Self {
+        Self(
+            radio,
+            secondary,
+            Role::P2pDevice.bit() | Role::Station.bit() | Role::Nan.bit(),
+        )
+    }
+
+    pub(super) const fn discovery(radio: NonZeroU64) -> Self {
+        Self(radio, None, 0)
+    }
+}
 impl ProfileSource for Profile {
     fn radios(&self) -> impl Iterator<Item = Radio<'_>> {
         let common = Common {
-            roles: Role::P2pDevice.bit() | Role::Station.bit() | Role::Nan.bit(),
+            roles: self.2,
             features: 0,
             extended: [0; 4],
             mlo_roles: 0,
@@ -77,7 +90,7 @@ impl ProfileSource for Profile {
         &[]
     }
     fn software_roles(&self) -> u16 {
-        Role::P2pDevice.bit()
+        self.2 & Role::P2pDevice.bit()
     }
 }
 
@@ -160,6 +173,12 @@ enum CellularHints {
     Supported,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FrontendKind {
+    Station,
+    Discovery,
+}
+
 #[derive(Debug)]
 pub(super) struct Device {
     radio: NonZeroU64,
@@ -175,6 +194,7 @@ pub(super) struct Device {
     environment: Environment,
     cellular: CellularHints,
     self_managed_unavailable: bool,
+    kind: FrontendKind,
     station: Option<InterfaceId>,
     station_revision: u64,
     peers: [Option<Peer>; 2],
@@ -295,11 +315,19 @@ impl Device {
             environment: Environment::Unknown,
             cellular: CellularHints::Unsupported,
             self_managed_unavailable: false,
+            kind: FrontendKind::Station,
             station: None,
             station_revision: 0,
             peers: [None; 2],
         }
     }
+    pub(super) const fn discovery(radio: NonZeroU64) -> Self {
+        let mut device = Self::new(radio);
+        device.kind = FrontendKind::Discovery;
+        device.self_managed_unavailable = true;
+        device
+    }
+
     #[cfg(not(test))]
     pub(super) const fn with_secondary(mut self, secondary: NonZeroU64) -> Self {
         self.secondary = Some(secondary);
@@ -480,6 +508,12 @@ impl Policy for Device {
         DiscoveryNetdev::Missing
     }
     fn supports(&self, _: Option<WiphyId>, command: u8) -> bool {
+        if self.kind == FrontendKind::Discovery {
+            return matches!(
+                command,
+                u::NL80211_CMD_GET_WIPHY | u::NL80211_CMD_GET_INTERFACE
+            );
+        }
         matches!(
             command,
             u::NL80211_CMD_GET_WIPHY
@@ -537,6 +571,9 @@ impl<B> Control<Profile, B> for Device {
     ) -> dispatch::Result<Accepted<Work>> {
         if self.closing {
             return Err(Error::NO_DEVICE);
+        }
+        if self.kind == FrontendKind::Discovery {
+            return Err(Error::UNSUPPORTED);
         }
         match request.command().operation {
             Operation::GetStation(target, mac) if self.station == Some(target.id()) => {
