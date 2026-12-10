@@ -45,6 +45,52 @@ inventory_field() {
     fi
 }
 
+# The rootfs recipe reads existing *.install receipts. Missing receipts
+# can therefore omit a selected package without an APK solver error.
+# Derive the concrete selected names independently from Kconfig and the
+# generated package inventory, including OpenWrt's ABI-version suffix.
+selected_package_names() {
+    awk '
+        FNR == NR {
+            if (/^CONFIG_PACKAGE_.*=y$/) {
+                option=$0
+                sub(/^CONFIG_PACKAGE_/, "", option)
+                sub(/=y$/, "", option)
+                selected[option]=1
+            }
+            next
+        }
+        function emit() {
+            if (name in selected) {
+                if (seen[name]++) exit 1
+                suffix=""
+                if (abi != "" && name !~ /^kmod-/)
+                    suffix=(name ~ /[0-9]$/ ? "-" : "") abi
+                print name suffix
+            }
+        }
+        /^Package: / { emit(); name=$2; abi=""; next }
+        /^ABI-Version: / { abi=$2 }
+        /^@@$/ { emit(); name=""; abi="" }
+        END { emit(); print "kernel" }
+    ' "$1" "$2" | LC_ALL=C sort -u
+}
+
+check_selected_packages() (
+    local config=$1 inventory=$2 apk=$3 root=$4 scratch=$5
+    local expected="$scratch/selected-packages" installed="$scratch/installed-package-names"
+    selected_package_names "$config" "$inventory" > "$expected" || return 1
+    test -s "$expected" || return 1
+    "$apk" --root "$root" --network=no --logfile=no --repositories-file /dev/null \
+        query --installed --fields name --format json '*' |
+        jq -er '.[].name' | LC_ALL=C sort -u > "$installed" || return 1
+    LC_ALL=C comm -23 "$expected" "$installed" > "$scratch/missing-packages" || return 1
+    if test -s "$scratch/missing-packages"; then
+        fail "image lacks selected packages: $(tr '\n' ' ' < "$scratch/missing-packages")"
+    fi
+    printf 'All %s selected concrete image packages installed\n' "$(wc -l < "$expected")"
+)
+
 reject_match() {
     if rg -q "$1" "$2"; then
         fail "unexpected matching content in $2: $1"
@@ -328,6 +374,7 @@ main() (
             --repositories-file /dev/null info -e "$1" >/dev/null
     }
     installed_pkg "$package_name=$version" || fail 'production APK version absent from image'
+    check_selected_packages "$config" "$inventory" "$apk" "$root" "$work"
     # The daemon and kernel transport must come from the same source
     # revision, and the live journal must not be a package-owned file.
     "$apk" adbdump "$dfs_apk" > "$work/dfs.metadata"
