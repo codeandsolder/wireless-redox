@@ -12,7 +12,7 @@ use wireless_ath12k::transport::BootIdentity;
 use wireless_cfg80211::{
     dispatch,
     inventory::{ProfileSource, WiphyId},
-    runtime::production::{EventPhase, EventWork, Phase},
+    runtime::production::{EventPhase, EventWork},
 };
 
 use super::{
@@ -122,7 +122,7 @@ impl StatusPublisher {
             .core
             .inspect_retained(target.id, |frontend, phase| {
                 let data = target.owner(frontend)?;
-                if phase == Phase::Reserved && !data.statuses.empty() {
+                if phase.is_private() && !data.statuses.empty() {
                     return Err(dispatch::Error::PROTOCOL);
                 }
                 let Some((cookie, net)) = data.statuses.ready() else {
