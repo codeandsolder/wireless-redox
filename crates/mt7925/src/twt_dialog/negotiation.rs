@@ -99,17 +99,6 @@ enum Phase {
     Answered(wire::Setup),
 }
 
-/// Result of the actual admitted peer response. Neither an accepted response
-/// nor a successful MCU submission proves firmware installation.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Reply {
-    /// Original candidate bound to the exact agreement/firmware slot.
-    Install(Prepared),
-    /// The peer declined this proposal. Its nonacceptance parameters are
-    /// retained for policy to choose a new proposal, if appropriate.
-    Declined(wire::Setup),
-}
-
 /// One original pending setup dialog, not a second agreement owner.
 ///
 /// Keep exactly one receipt per pending authority ticket in the existing
@@ -344,7 +333,8 @@ impl Dialog {
     }
 
     /// Join one actually admitted peer response to the original visible
-    /// request. The caller uses the existing ingress/producer gates and
+    /// request. `Some` is the original installation candidate, `None` is a
+    /// definitive nonacceptance whose exact parameters remain in `answer()`. The caller uses the existing ingress/producer gates and
     /// serializes this receipt with the exact shared agreement authority.
     /// Foreign, malformed or duplicate traffic does not change the dialogue.
     /// An actual acceptance that cannot be installed retains unknown
@@ -359,7 +349,7 @@ impl Dialog {
         registry: &Registry,
         now: Stamp,
         frame: &pmf::Admitted<'_>,
-    ) -> Result<Reply, Error> {
+    ) -> Result<Option<Prepared>, Error> {
         if self.phase != Phase::Visible || current != &self.associated {
             return Err(Error::Stale);
         }
@@ -388,7 +378,7 @@ impl Dialog {
             authority
                 .complete(self.ticket, Completion::NoEffect)
                 .map_err(Error::Negotiation)?;
-            return Ok(Reply::Declined(response));
+            return Ok(None);
         }
         let prepared = authority
             .observe_setup_flow(self.ticket, response.individual.request.flow())
@@ -409,7 +399,7 @@ impl Dialog {
                 Ok(prepared)
             });
         match prepared {
-            Ok(prepared) => Ok(Reply::Install(prepared)),
+            Ok(prepared) => Ok(Some(prepared)),
             Err(error) => {
                 authority
                     .complete(self.ticket, Completion::Unknown)

@@ -726,7 +726,7 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> Authority<S> {
     /// Unknown outcomes retain the outstanding command and block service.
     /// A definitive rejection restores the last confirmed state. A setup
     /// rejection or confirmed termination returns the slot to the authority.
-    /// After peer acceptance, NoEffect requires actual reconciliation of
+    /// After peer acceptance, `NoEffect` requires actual reconciliation of
     /// that accepted flow on both sides; a failed firmware command alone
     /// does not justify releasing it.
     /// # Errors

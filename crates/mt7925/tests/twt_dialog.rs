@@ -16,7 +16,7 @@ use wireless_mt7925::{
     status::Station,
     twt_dialog::{
         self, Associated, Binding, Control, Diagnostic, Error, Prepared, Record, Target,
-        negotiation::{Dialog, Mode, Reply},
+        negotiation::{Dialog, Mode},
     },
 };
 
@@ -262,7 +262,7 @@ fn receive_reply(
     authority: &mut Authority<[Slot; 4]>,
     registry: &Registry,
     response: wire::Setup,
-) -> Result<Reply, Error> {
+) -> Result<Option<Prepared>, Error> {
     let bytes = exchange::management_frame(13, &response.encode());
     dialog.receive(
         associated,
@@ -286,8 +286,8 @@ fn prepare_setup(
     response.token = dialog.token();
     arm_dialog(&mut dialog, &associated, authority, registry)?;
     match receive_reply(&mut dialog, &associated, authority, registry, response)? {
-        Reply::Install(prepared) => Ok(prepared),
-        Reply::Declined(_) => Err(Error::Action),
+        Some(prepared) => Ok(prepared),
+        None => Err(Error::Action),
     }
 }
 
@@ -445,6 +445,313 @@ fn nonacceptance_and_unrepresentable_schedule_never_encode() -> TestResult {
 }
 
 #[test]
+fn setup_request_uses_exact_geometry_and_clear_s1g_header() -> TestResult {
+    let (registry, _, peer, mut authority) = fixture()?;
+    let proposal = checked(
+        response(5, 0x8050, 0x20, 3, 0x1234, 16)?
+            .individual
+            .accepted(TSF, Owner::Firmware),
+    )?;
+    let pending = checked(authority.setup(
+        checked(Key::new(SCOPE, Flow::Individual(5)))?,
+        proposal,
+        SUPPORT,
+        NEGOTIATION_TIME,
+        nz(100),
+    ))?;
+    let binding = checked(Binding::new(
+        &authority,
+        pending.ticket.id(),
+        &registry,
+        peer,
+        SCOPE,
+    ))?;
+    let (associated, dialog) = checked(dialogue(
+        &registry,
+        peer,
+        &mut authority,
+        binding,
+        pending.ticket,
+        Mode::Demand,
+    ))?;
+    // The independently calculated canonical mantissa/exponent are
+    // 0x91a0 and 13, with 12 units of 256 us. The service-protection
+    // bit is set, but the management frame remains clear S1G.
+    let mut bytes = [0; 24 + wire::SETUP_LEN];
+    checked(dialog.write_frame(&mut bytes))?;
+    let link = associated.route().source().link();
+    assert_eq!(&bytes[..4], &[0xd0, 0, 0, 0]);
+    assert_eq!(&bytes[4..10], &link.addresses.peer);
+    assert_eq!(&bytes[10..16], &link.addresses.local);
+    assert_eq!(&bytes[16..22], &link.addresses.bssid);
+    assert_eq!(
+        &bytes[24..],
+        &[
+            22,
+            6,
+            dialog.token(),
+            216,
+            15,
+            0x10,
+            0xf5,
+            0xb6,
+            0x10,
+            0x32,
+            0x54,
+            0x76,
+            0x98,
+            0xba,
+            0xdc,
+            0xfe,
+            12,
+            0xa0,
+            0x91,
+            0
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn private_dialogue_cannot_receive_and_visible_request_cannot_be_cancelled() -> TestResult {
+    let (registry, _, peer, mut authority) = fixture()?;
+    let pending = setup(&mut authority, SCOPE, 1, SUPPORT)?;
+    let binding = checked(Binding::new(
+        &authority,
+        pending.ticket.id(),
+        &registry,
+        peer,
+        SCOPE,
+    ))?;
+    let (associated, mut dialog) = checked(dialogue(
+        &registry,
+        peer,
+        &mut authority,
+        binding,
+        pending.ticket,
+        Mode::Suggest,
+    ))?;
+    assert!(matches!(
+        Dialog::new(
+            &associated,
+            binding,
+            &mut authority,
+            &registry,
+            pending.ticket,
+            Mode::Suggest
+        ),
+        Err(Error::Negotiation(twt::Error::Busy))
+    ));
+    let mut reply = response(1, 0, 0, 4, 1000, 10)?;
+    reply.token = dialog.token();
+    assert_eq!(
+        receive_reply(&mut dialog, &associated, &mut authority, &registry, reply),
+        Err(Error::Stale)
+    );
+    let mut frame = [0; 24 + wire::SETUP_LEN];
+    checked(dialog.write_frame(&mut frame))?;
+    frame[26] ^= 0x80;
+    assert_eq!(
+        dialog.arm(
+            &associated,
+            &mut authority,
+            &registry,
+            NEGOTIATION_TIME,
+            &frame
+        ),
+        Err(Error::Wire)
+    );
+    checked(arm_dialog(
+        &mut dialog,
+        &associated,
+        &mut authority,
+        &registry,
+    ))?;
+    assert_eq!(dialog.cancel(&mut authority), Err(Error::Action));
+    checked(dialog.rollback())?;
+    assert_eq!(
+        receive_reply(&mut dialog, &associated, &mut authority, &registry, reply),
+        Err(Error::Stale)
+    );
+    checked(dialog.cancel(&mut authority))?;
+    assert!(authority.view(pending.ticket.id()).is_none());
+    Ok(())
+}
+
+#[test]
+fn explicit_nonacceptance_retires_original_setup_without_firmware_installation() -> TestResult {
+    for command in [3_u16, 5, 6, 7] {
+        let (registry, _, peer, mut authority) = fixture()?;
+        let pending = setup(&mut authority, SCOPE, 1, SUPPORT)?;
+        let binding = checked(Binding::new(
+            &authority,
+            pending.ticket.id(),
+            &registry,
+            peer,
+            SCOPE,
+        ))?;
+        let (associated, mut dialog) = checked(dialogue(
+            &registry,
+            peer,
+            &mut authority,
+            binding,
+            pending.ticket,
+            Mode::Suggest,
+        ))?;
+        checked(arm_dialog(
+            &mut dialog,
+            &associated,
+            &mut authority,
+            &registry,
+        ))?;
+        let mut reply = response(1, 0, 0, 4, 1000, 10)?;
+        reply.token = dialog.token();
+        reply.individual.request =
+            wire::RequestType::from_raw((reply.individual.request.raw() & !0xe) | (command << 1));
+        assert_eq!(
+            receive_reply(&mut dialog, &associated, &mut authority, &registry, reply),
+            Ok(None)
+        );
+        assert_eq!(dialog.answer(), Some(reply));
+        assert!(authority.view(pending.ticket.id()).is_none());
+        assert_eq!(
+            receive_reply(&mut dialog, &associated, &mut authority, &registry, reply),
+            Err(Error::Stale)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn late_peer_acceptance_retains_actual_flow_without_publishing_installation() -> TestResult {
+    let (registry, _, peer, mut authority) = fixture()?;
+    let pending = setup(&mut authority, SCOPE, 1, SUPPORT)?;
+    let binding = checked(Binding::new(
+        &authority,
+        pending.ticket.id(),
+        &registry,
+        peer,
+        SCOPE,
+    ))?;
+    let (associated, mut dialog) = checked(dialogue(
+        &registry,
+        peer,
+        &mut authority,
+        binding,
+        pending.ticket,
+        Mode::Suggest,
+    ))?;
+    checked(arm_dialog(
+        &mut dialog,
+        &associated,
+        &mut authority,
+        &registry,
+    ))?;
+    let mut reply = response(3, 0, 0, 4, 1000, 10)?;
+    reply.token = dialog.token();
+    let bytes = exchange::management_frame(13, &reply.encode());
+    assert_eq!(
+        dialog.receive(
+            &associated,
+            &mut authority,
+            &registry,
+            pending.deadline,
+            &checked(admit_reply(&bytes, &associated))?
+        ),
+        Err(Error::Action)
+    );
+    let retained = authority
+        .view(pending.ticket.id())
+        .ok_or("lost late acceptance")?;
+    assert_eq!(retained.key.flow(), Flow::Individual(3));
+    assert_eq!(retained.state, State::Negotiating);
+    assert!(
+        retained
+            .pending
+            .is_some_and(|pending| pending.uncertain && pending.setup_accepted)
+    );
+    assert_eq!(dialog.answer(), Some(reply));
+    assert_eq!(
+        authority.setup(
+            checked(Key::new(SCOPE, Flow::Individual(3)))?,
+            retained.agreement,
+            SUPPORT,
+            pending.deadline,
+            nz(100)
+        ),
+        Err(twt::Error::Busy)
+    );
+    Ok(())
+}
+
+#[test]
+fn foreign_receiver_or_ambiguous_second_twt_element_cannot_consume_dialogue() -> TestResult {
+    let (registry, _, peer, mut authority) = fixture()?;
+    let pending = setup(&mut authority, SCOPE, 1, SUPPORT)?;
+    let binding = checked(Binding::new(
+        &authority,
+        pending.ticket.id(),
+        &registry,
+        peer,
+        SCOPE,
+    ))?;
+    let (associated, mut dialog) = checked(dialogue(
+        &registry,
+        peer,
+        &mut authority,
+        binding,
+        pending.ticket,
+        Mode::Suggest,
+    ))?;
+    checked(arm_dialog(
+        &mut dialog,
+        &associated,
+        &mut authority,
+        &registry,
+    ))?;
+    let mut reply = response(1, 0, 0, 4, 1000, 10)?;
+    reply.token = dialog.token();
+    let body = reply.encode();
+    let mut bytes = exchange::management_frame(13, &body);
+    let before = authority.view(pending.ticket.id());
+    bytes[9] ^= 0x20;
+    assert_eq!(
+        dialog.receive(
+            &associated,
+            &mut authority,
+            &registry,
+            NEGOTIATION_TIME,
+            &checked(admit_reply(&bytes, &associated))?
+        ),
+        Err(Error::Wire)
+    );
+    bytes[9] ^= 0x20;
+    bytes.extend_from_slice(&body[3..]);
+    assert_eq!(
+        dialog.receive(
+            &associated,
+            &mut authority,
+            &registry,
+            NEGOTIATION_TIME,
+            &checked(admit_reply(&bytes, &associated))?
+        ),
+        Err(Error::Unsupported)
+    );
+    assert_eq!(authority.view(pending.ticket.id()), before);
+    assert!(matches!(
+        checked(receive_reply(
+            &mut dialog,
+            &associated,
+            &mut authority,
+            &registry,
+            reply
+        ))?,
+        Some(_)
+    ));
+    Ok(())
+}
+
+#[test]
 fn setup_counteroffer_and_delete_preserve_original_authority() -> TestResult {
     let (registry, _, peer, mut authority) = fixture()?;
     let pending = setup(&mut authority, SCOPE, 1, SUPPORT)?;
@@ -473,7 +780,7 @@ fn setup_counteroffer_and_delete_preserve_original_authority() -> TestResult {
         Err(Error::Action)
     );
     let before = authority.view(id);
-    let Reply::Install(prepared) = checked(receive_reply(
+    let Some(prepared) = checked(receive_reply(
         &mut dialog,
         &associated,
         &mut authority,
