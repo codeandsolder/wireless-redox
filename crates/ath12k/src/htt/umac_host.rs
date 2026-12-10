@@ -240,7 +240,7 @@ pub struct Sequence {
 
 impl Sequence {
     /// Permanently refuse further host operations.
-    pub fn invalidate(&mut self) {
+    pub const fn invalidate(&mut self) {
         self.phase = Phase::Faulted;
     }
 
@@ -420,7 +420,7 @@ impl Sequence {
             return Ok(Phase::Reset(reset));
         }
         if !reset.local[index] {
-            let (_, now) = self.operation(permit, ops, |ops| ops.reconcile_local(permit))?;
+            let ((), now) = self.operation(permit, ops, |ops| ops.reconcile_local(permit))?;
             reset.local[index] = true;
             out.wake(now);
         }
