@@ -17,55 +17,111 @@ pub(crate) struct Publication<'a> {
     pub(crate) drained: &'a DrainedPeer<'a>,
 }
 
+// A physical boot owns one radio on Wave 7. A duplicate boot would
+// otherwise recursively acquire the same non-reentrant ingress lock.
+type Member<'a, P> = (&'a Controller<P>, LinkId);
+
+struct Cohort<'a, P: Protocol> {
+    target: LinkId,
+    partners: [Option<Member<'a, P>>; MAX_LINKS - 1],
+    vifs: [Option<VifEvidence>; MAX_LINKS],
+}
+
 impl<P: Protocol> Controller<P> {
     fn priority_error(error: transport::Error) -> PublishError {
         PublishError::Ingress(htc_ingress::Error::Transport(error))
     }
 
-    /// The caller holds the shared MAC association and TX/BA/key producer
-    /// gates. Capture all committed VDEVs under the existing group peer lock,
-    /// taking only one device ingress lock at a time.
-    // Keep per-device ingress inspection separate from the CE and DMA frames.
-    #[inline(never)]
-    fn priority_cohort(
+    fn priority_cohort<'a>(
         &self,
         peers: &peer::Registry<'_>,
-        partners: &[&Self],
+        partners: &[&'a Self],
         links: impl Iterator<Item = LinkId>,
-        vifs: &mut [Option<VifEvidence>; MAX_LINKS],
-    ) -> core::result::Result<(), htc_ingress::Error> {
-        for (index, link) in links.enumerate() {
-            let slot = vifs.get_mut(index).ok_or(htc_ingress::Error::Transport(
-                transport::Error::InvalidReservation,
-            ))?;
+    ) -> core::result::Result<Cohort<'a, P>, htc_ingress::Error> {
+        let mut target = None;
+        let mut members: [Option<Member<'a, P>>; MAX_LINKS - 1] = [None; MAX_LINKS - 1];
+        let invalid = htc_ingress::Error::Transport(transport::Error::InvalidReservation);
+        let wrong_boot = htc_ingress::Error::Transport(transport::Error::WrongBoot);
+        let mut count = 0;
+        for link in links {
             let route = peers
                 .live_link(link)
                 .map_err(|error| htc_ingress::Error::Transport(transport::Error::Peer(error)))?;
-            let controller = if route.boot == self.shared.boot {
-                self
-            } else {
-                let mut candidates = partners.iter().copied().filter(|controller| {
-                    controller.shared.boot == route.boot
-                        && controller.uses_peers(&self.shared.peers)
-                });
-                let controller = candidates
-                    .next()
-                    .ok_or(htc_ingress::Error::Transport(transport::Error::WrongBoot))?;
-                if candidates.next().is_some() {
-                    return Err(htc_ingress::Error::Transport(transport::Error::WrongBoot));
+            if route.boot == self.shared.boot {
+                if target.replace(link).is_some() {
+                    return Err(invalid);
                 }
-                controller
-            };
-            let mut ingress = controller.shared.ingress.lock();
+                continue;
+            }
+            if members
+                .iter()
+                .flatten()
+                .any(|(controller, _)| controller.shared.boot == route.boot)
+            {
+                return Err(invalid);
+            }
+            let mut candidates = partners.iter().copied().filter(|controller| {
+                controller.shared.boot == route.boot && controller.uses_peers(&self.shared.peers)
+            });
+            let controller = candidates.next().ok_or(wrong_boot)?;
+            if candidates.next().is_some() {
+                return Err(wrong_boot);
+            }
+            *members.get_mut(count).ok_or(invalid)? = Some((controller, link));
+            count += 1;
+        }
+        Ok(Cohort {
+            target: target.ok_or(invalid)?,
+            partners: members,
+            vifs: [None; MAX_LINKS],
+        })
+    }
+
+    // Only the original group peer lock admits multi-ingress operations.
+    // Standalone ingress updates never reenter that group. Retain every
+    // participating ingress lock through the destination action, releasing
+    // in reverse order. Thus monitor preparation, regulatory changes and
+    // timeouts on partners cannot invalidate a previously captured VDEV.
+    // All ingress acquisitions are nonblocking: same-class locks need no
+    // artificial lockdep nesting, and contention leaves the reservation intact.
+    // Recursion is bounded by the qualified physical cohort, not input size.
+    #[inline(never)]
+    fn priority_locked<R>(
+        &self,
+        peers: &mut peer::Registry<'_>,
+        cohort: &mut Cohort<'_, P>,
+        index: usize,
+        action: impl FnOnce(
+            &mut transport::Transport,
+            &mut peer::Registry<'_>,
+            &[Option<VifEvidence>; MAX_LINKS],
+        ) -> R,
+    ) -> core::result::Result<R, htc_ingress::Error> {
+        let contended = htc_ingress::Error::Transport(transport::Error::PeerLinkPriority(
+            wireless_ath12k::peer_link_priority::Error::Contended,
+        ));
+        if let Some((controller, link)) = cohort.partners.get(index).copied().flatten() {
+            let mut ingress = controller.shared.ingress.try_lock().ok_or(contended)?;
             controller.admission()?;
-            *slot = Some(
+            cohort.vifs[index + 1] = Some(
                 ingress
                     .transport_mut()?
                     .peer_priority_vif(peers, link)
                     .map_err(htc_ingress::Error::Transport)?,
             );
+            let result = self.priority_locked(peers, cohort, index + 1, action);
+            drop(ingress);
+            return result;
         }
-        Ok(())
+        let mut ingress = self.shared.ingress.try_lock().ok_or(contended)?;
+        self.admission()?;
+        let transport = ingress.transport_mut()?;
+        cohort.vifs[0] = Some(
+            transport
+                .peer_priority_vif(peers, cohort.target)
+                .map_err(htc_ingress::Error::Transport)?,
+        );
+        Ok(action(transport, peers, &cohort.vifs))
     }
 
     /// Reserve an original per-peer map and map its exact bytes after
@@ -101,8 +157,7 @@ impl<P: Protocol> Controller<P> {
     {
         self.shared.peers.with_peers(|peers| {
             let peers = peers.ok_or(transport::Error::PeerRegistryRequired)?;
-            let mut vifs = [None; MAX_LINKS];
-            self.priority_cohort(
+            let mut cohort = self.priority_cohort(
                 peers,
                 partners,
                 projection
@@ -110,25 +165,25 @@ impl<P: Protocol> Controller<P> {
                     .order
                     .iter()
                     .map(|binding| binding.route.link),
-                &mut vifs,
             )?;
-            let mut ingress = self.shared.ingress.lock();
-            self.admission()?;
-            let transport = ingress.transport_mut()?;
-            let ready = transport
-                .radio_ready()
-                .ok_or(transport::Error::RadioNotReady)?;
-            let pipe = transport
-                .binding(ready.plan().endpoint())
-                .ok_or(transport::Error::UnboundEndpoint)?
-                .tx_pipe;
-            let frame = transport.prepare_peer_link_priority(peers, projection, &vifs, scratch)?;
-            Ok::<_, PrepareError>((pipe, frame))
+            self.priority_locked(peers, &mut cohort, 0, |transport, peers, vifs| {
+                let ready = transport
+                    .radio_ready()
+                    .ok_or(transport::Error::RadioNotReady)?;
+                let pipe = transport
+                    .binding(ready.plan().endpoint())
+                    .ok_or(transport::Error::UnboundEndpoint)?
+                    .tx_pipe;
+                let frame =
+                    transport.prepare_peer_link_priority(peers, projection, vifs, scratch)?;
+                Ok::<_, PrepareError>((pipe, frame))
+            })
+            .map_err(PrepareError::Ingress)?
         })
     }
 
     /// Re-observe the complete original group cohort, then retain group
-    /// peer and target ingress serialization through CE descriptor commit.
+    /// peer and all member ingress serialization through CE descriptor commit.
     /// The shared scheduler certifies actual TX/BA drain and stable key
     /// availability through publication. The upper caller also holds the
     /// hardware crypto/PN and RX producer gates.
@@ -162,31 +217,31 @@ impl<P: Protocol> Controller<P> {
         self.shared.peers.with_peers(|peers| {
             let peers = peers
                 .ok_or_else(|| Self::priority_error(transport::Error::PeerRegistryRequired))?;
-            let mut vifs = [None; MAX_LINKS];
-            self.priority_cohort(peers, partners, links.iter().copied(), &mut vifs)
+            let mut cohort = self
+                .priority_cohort(peers, partners, links.iter().copied())
                 .map_err(PublishError::Ingress)?;
-            let mut ingress = self.shared.ingress.lock();
-            self.admission().map_err(PublishError::Ingress)?;
-            let transport = ingress.transport_mut().map_err(PublishError::Ingress)?;
-            transport
-                .publish_peer_link_priority(
-                    peers,
-                    association,
-                    authority,
-                    &vifs,
-                    ticket,
-                    |transport, peers| {
-                        hif.submit(
-                            pending.identity,
-                            transport,
-                            core::slice::from_mut(&mut pending.send),
-                            Some(peers),
-                        )
-                        .map(|count| count != 0)
-                        .map_err(PublishError::Ring)
-                    },
-                )
-                .map_err(Self::priority_error)?
+            self.priority_locked(peers, &mut cohort, 0, |transport, peers, vifs| {
+                transport
+                    .publish_peer_link_priority(
+                        peers,
+                        association,
+                        authority,
+                        vifs,
+                        ticket,
+                        |transport, peers| {
+                            hif.submit(
+                                pending.identity,
+                                transport,
+                                core::slice::from_mut(&mut pending.send),
+                                Some(peers),
+                            )
+                            .map(|count| count != 0)
+                            .map_err(PublishError::Ring)
+                        },
+                    )
+                    .map_err(Self::priority_error)?
+            })
+            .map_err(PublishError::Ingress)?
         })
     }
 }

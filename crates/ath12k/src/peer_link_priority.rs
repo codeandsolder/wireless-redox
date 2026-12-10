@@ -39,6 +39,8 @@ pub enum Error {
     Timed,
     /// Firmware programming cannot replace an outstanding negotiation.
     Negotiating,
+    /// An original cohort ingress lock is contended; retry without retiring the reservation.
+    Contended,
     /// Requested operation lacks the necessary firmware capability.
     Unsupported,
     /// Output or negotiated command limit is too small.
