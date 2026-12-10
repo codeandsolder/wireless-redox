@@ -5193,7 +5193,7 @@ mod data_vdev_cases;
 fn wsi_load_is_committed_only_by_the_original_ce_publication() -> Result<(), String> {
     use wireless_ath12k::{
         platform_lifecycle::{Inventory, MAX_DEVICES},
-        wsi_load::{self, Load, Member, Owner, Profile},
+        wsi_load::{Load, Member, Owner, Profile},
     };
     with_peer_registry(|peers| {
         let (mut transport, endpoint) = runtime_with_wsi()?;
@@ -5235,8 +5235,32 @@ fn wsi_load_is_committed_only_by_the_original_ce_publication() -> Result<(), Str
                 .is_err()
         );
         let stale = pending[0].take().ok_or("retained frame")?;
-        check(transport.cancel(stale.reservation, None))?;
-        check(owner.finish(ticket, wsi_load::Outcome::NotSubmitted))?;
+        let credits = transport.available(endpoint);
+        let rejected = transport
+            .cancel(stale.reservation, None)
+            .err()
+            .ok_or("generic cancellation split owners")?;
+        assert_eq!(transport.available(endpoint), credits);
+        assert!(owner.validate_pending(ticket).is_ok());
+        let mut foreign = check(Owner::new(
+            revision,
+            check(Inventory::new(&boots))?,
+            &[Member {
+                boot: radio.boot,
+                radios: &[radio],
+                services: &caps.services,
+                profile: Profile::Wbe14,
+            }],
+        ))?;
+        let rejected = transport
+            .cancel_wsi_load(&mut foreign, rejected.reservation)
+            .err()
+            .ok_or("foreign owner retired reservation")?;
+        assert_eq!(transport.available(endpoint), credits);
+        assert!(owner.validate_pending(ticket).is_ok());
+        check(transport.cancel_wsi_load(&mut owner, rejected.reservation))?;
+        assert_eq!(transport.available(endpoint), credits + 1);
+        assert!(owner.validate_pending(ticket).is_err());
         let frame = check(transport.prepare_wsi_load(&mut owner))?.ok_or("new frame")?;
         let ticket = frame.ticket();
         assert_eq!(

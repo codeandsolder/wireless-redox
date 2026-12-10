@@ -367,6 +367,10 @@ impl Publication<'_> {
         self.state.pending = None;
         self.state.submitted = Some(self.ticket.load);
     }
+
+    pub(crate) const fn cancel(self) {
+        self.state.pending = None;
+    }
 }
 
 /// One group-wide owner for topology projections and per-radio commands.
@@ -591,11 +595,16 @@ impl Owner {
 
     pub(crate) fn publication(&mut self, ticket: Ticket) -> Result<Publication<'_>, Error> {
         self.validate(ticket)?;
+        self.cancellation(ticket)
+    }
+
+    pub(crate) fn cancellation(&mut self, ticket: Ticket) -> Result<Publication<'_>, Error> {
         let index = self.topology.radio_index(ticket.radio)?;
-        Ok(Publication {
-            state: &mut self.states[index],
-            ticket,
-        })
+        let state = &mut self.states[index];
+        if state.pending != Some(ticket) {
+            return Err(Error::Identity);
+        }
+        Ok(Publication { state, ticket })
     }
 
     /// Settle the original reservation after actual transport publication.

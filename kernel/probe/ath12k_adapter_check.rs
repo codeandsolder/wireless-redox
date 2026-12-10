@@ -854,6 +854,15 @@ mod startup_codegen {
         &mut wireless_ath12k::wsi_load::Owner,
     ) -> core::result::Result<(), htc::PublishError> = Controller::cancel_wsi_load;
     #[used]
+    static WSI_CANCEL_UNMAPPED: fn(
+        &Controller,
+        &mut wireless_ath12k::wsi_load::Owner,
+        wireless_ath12k::transport::Reservation,
+    ) -> core::result::Result<
+        (),
+        wireless_ath12k::transport::RetirementError,
+    > = Controller::cancel_wsi_load_unmapped;
+    #[used]
     static BEACON_PREPARE: fn(
         &Controller,
         wireless_ath12k::wmi_beacon::Template<'_>,

@@ -1470,9 +1470,13 @@ impl<P: Protocol> Controller<P> {
             let mut ingress = self.shared.ingress.lock();
             self.admission()?;
             let transport = ingress.transport_mut()?;
-            let ready = transport.radio_ready().ok_or(transport::Error::RadioNotReady)?;
-            let pipe = transport.binding(ready.plan().endpoint())
-                .ok_or(transport::Error::UnboundEndpoint)?.tx_pipe;
+            let ready = transport
+                .radio_ready()
+                .ok_or(transport::Error::RadioNotReady)?;
+            let pipe = transport
+                .binding(ready.plan().endpoint())
+                .ok_or(transport::Error::UnboundEndpoint)?
+                .tx_pipe;
             let Some(frame) = transport.prepare_wsi_load(owner)? else {
                 return Ok(None);
             };
@@ -1480,14 +1484,17 @@ impl<P: Protocol> Controller<P> {
         };
         let ticket = frame.ticket();
         let mapped = self.map(frame.bytes());
-        let result = self.finish_mapping(
-            pipe, Some(Ticket::WsiLoad(ticket)), frame.into_reservation(), mapped,
-        );
-        if matches!(&result, Err(PrepareError::Mapping { retirement: None, .. })) {
-            owner.finish(ticket, wsi_load::Outcome::NotSubmitted)
-                .map_err(transport::Error::WsiLoad)?;
-        }
-        result.map(Some)
+        self.finish_mapping_with(
+            pipe,
+            Some(Ticket::WsiLoad(ticket)),
+            frame.into_reservation(),
+            mapped,
+            |reservation| {
+                self.cancel_wsi_load_unmapped(owner, reservation)
+                    .map(|()| None)
+            },
+        )
+        .map(Some)
     }
 
     /// Publish under the original group owner's exclusive authority.
@@ -1513,14 +1520,18 @@ impl<P: Protocol> Controller<P> {
             let mut ingress = self.shared.ingress.lock();
             self.admission().map_err(PublishError::Ingress)?;
             let transport = ingress.transport_mut().map_err(PublishError::Ingress)?;
-            transport.publish_wsi_load(owner, ticket, |transport| {
-                hif.submit(
-                    pending.identity,
-                    transport,
-                    core::slice::from_mut(&mut pending.send),
-                    peers,
-                ).map(|count| count != 0).map_err(PublishError::Ring)
-            }).map_err(|error| PublishError::Ingress(htc_ingress::Error::Transport(error)))?
+            transport
+                .publish_wsi_load(owner, ticket, |transport| {
+                    hif.submit(
+                        pending.identity,
+                        transport,
+                        core::slice::from_mut(&mut pending.send),
+                        peers,
+                    )
+                    .map(|count| count != 0)
+                    .map_err(PublishError::Ring)
+                })
+                .map_err(|error| PublishError::Ingress(htc_ingress::Error::Transport(error)))?
         })
     }
 
@@ -1530,17 +1541,24 @@ impl<P: Protocol> Controller<P> {
         pending: &mut Pending,
         owner: &mut wsi_load::Owner,
     ) -> core::result::Result<(), PublishError> {
-        let Some(Ticket::WsiLoad(ticket)) = pending.ticket() else {
-            return Err(PublishError::Ingress(htc_ingress::Error::Transport(
-                transport::Error::InvalidReservation,
-            )));
-        };
-        let error = |reason| PublishError::Ingress(htc_ingress::Error::Transport(
-            transport::Error::WsiLoad(reason),
-        ));
-        owner.validate_pending(ticket).map_err(error)?;
-        self.cancel(pending)?;
-        owner.finish(ticket, wsi_load::Outcome::NotSubmitted).map_err(error)
+        self.cancel_with(pending, |reservation| {
+            self.cancel_wsi_load_unmapped(owner, reservation)
+                .map(|()| None)
+        })
+        .map(|_| ())
+    }
+
+    /// Retire both original reservations after a mapping failure or after
+    /// the device stopped accepting new commands.
+    pub(crate) fn cancel_wsi_load_unmapped(
+        &self,
+        owner: &mut wsi_load::Owner,
+        reservation: Reservation,
+    ) -> core::result::Result<(), RetirementError> {
+        self.shared
+            .ingress
+            .lock()
+            .cancel_wsi_load(owner, reservation)
     }
 
     /// Reserve service credits and map the full encoded HTC frame outside
@@ -1612,6 +1630,23 @@ impl<P: Protocol> Controller<P> {
         reservation: Reservation,
         mapped: Result<ce_owner::Buffer<streaming::Tx>>,
     ) -> core::result::Result<Pending, PrepareError> {
+        self.finish_mapping_with(pipe, ticket, reservation, mapped, |reservation| {
+            self.shared
+                .peers
+                .with_peers(|peers| self.shared.ingress.lock().cancel(reservation, peers))
+        })
+    }
+
+    fn finish_mapping_with(
+        &self,
+        pipe: u8,
+        ticket: Option<Ticket>,
+        reservation: Reservation,
+        mapped: Result<ce_owner::Buffer<streaming::Tx>>,
+        cancel: impl FnOnce(
+            Reservation,
+        ) -> core::result::Result<Option<wmi_key::Receipt>, RetirementError>,
+    ) -> core::result::Result<Pending, PrepareError> {
         match mapped {
             Ok(buffer) => Ok(Pending {
                 identity: Identity {
@@ -1625,11 +1660,7 @@ impl<P: Protocol> Controller<P> {
                 ticket,
             }),
             Err(reason) => {
-                let (retirement, cancelled_key) = match self
-                    .shared
-                    .peers
-                    .with_peers(|peers| self.shared.ingress.lock().cancel(reservation, peers))
-                {
+                let (retirement, cancelled_key) = match cancel(reservation) {
                     Ok(receipt) => (None, receipt),
                     Err(retained) => (Some(retained), None),
                 };
@@ -1696,6 +1727,20 @@ impl<P: Protocol> Controller<P> {
         &self,
         pending: &mut Pending,
     ) -> core::result::Result<Option<wmi_key::Receipt>, PublishError> {
+        self.cancel_with(pending, |reservation| {
+            self.shared
+                .peers
+                .with_peers(|peers| self.shared.ingress.lock().cancel(reservation, peers))
+        })
+    }
+
+    fn cancel_with(
+        &self,
+        pending: &mut Pending,
+        cancel: impl FnOnce(
+            Reservation,
+        ) -> core::result::Result<Option<wmi_key::Receipt>, RetirementError>,
+    ) -> core::result::Result<Option<wmi_key::Receipt>, PublishError> {
         if pending.identity.boot != self.shared.boot {
             return Err(PublishError::WrongBoot);
         }
@@ -1703,10 +1748,7 @@ impl<P: Protocol> Controller<P> {
             buffer,
             reservation,
         } = pending.send.take().ok_or(PublishError::AlreadyPublished)?;
-        let cancelled = self
-            .shared
-            .peers
-            .with_peers(|peers| self.shared.ingress.lock().cancel(reservation, peers));
+        let cancelled = cancel(reservation);
         match cancelled {
             Ok(receipt) => {
                 drop(buffer);

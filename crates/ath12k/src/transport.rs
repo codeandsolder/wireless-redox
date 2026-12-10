@@ -3806,7 +3806,45 @@ impl Transport {
         reservation: Reservation,
         peers: Option<&mut peer::Registry<'_>>,
     ) -> Result<Option<wmi_key::Receipt>, RetirementError> {
+        if reservation.wsi_load_ticket().is_some() {
+            return Err(RetirementError {
+                reason: Error::InvalidReservation,
+                reservation,
+            });
+        }
         self.retire(reservation, Retirement::Cancelled, peers)
+    }
+
+    /// Retire the exact unpublished WSI ticket and its transport credits
+    /// together, including after closure or a superseding topology revision.
+    /// No generic cancellation can consume the transport reservation alone.
+    ///
+    /// # Errors
+    /// Returns the original reservation if the owner, radio or boot is wrong,
+    /// or if the transport credit accounting rejects cancellation.
+    pub fn cancel_wsi_load(
+        &mut self,
+        owner: &mut wsi_load::Owner,
+        reservation: Reservation,
+    ) -> Result<(), RetirementError> {
+        let Some(ticket) = reservation.wsi_load_ticket() else {
+            return Err(RetirementError {
+                reason: Error::InvalidReservation,
+                reservation,
+            });
+        };
+        let cancellation = match owner.cancellation(ticket) {
+            Ok(cancellation) => cancellation,
+            Err(error) => {
+                return Err(RetirementError {
+                    reason: Error::WsiLoad(error),
+                    reservation,
+                });
+            }
+        };
+        self.retire(reservation, Retirement::Cancelled, None)?;
+        cancellation.cancel();
+        Ok(())
     }
 
     /// Receive one CPU-synchronized CE packet from the current boot.
