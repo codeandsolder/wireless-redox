@@ -764,3 +764,12 @@ management interfaces; use the combined tree. Exact final
 hosted source tree aae8fcb80ad6d756b651a4ec617ecb425d5def0a.
 Receipts: qualification-20261205-genl/twt-342-20261210/
 radio-scope-20261210-2254/. No new physical active-flow result.
+
+Final native qualification of the same runtime tree aae8fcb80ad6:
+exact Wyse Kbuild and modpost passed; before/after kernel ABI
+manifests identical; 2800 measured stack frames at or below 2048 B,
+maxima 2040/1304/1688/1416/520 B. Module SHA256
+4e8adda441f634084455fa541700c88f7d54040b27b1e8e32c78a76069ca4461.
+Only expected non-allocatable .stack_sizes modpost warnings.
+The final-native-* receipts retain the build evidence. Disposable
+combined source and module output trees removed after verification.
