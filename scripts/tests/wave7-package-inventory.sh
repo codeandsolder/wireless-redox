@@ -103,6 +103,31 @@ fi
 rg -q 'installed package has no build archive' "$work/rejected"
 ln -s "${packages[3]}" "$archive"
 check_installed_package_identities "$apk" "$work/root" "$work/repo" "$work/keys" "$work"
+# Preserve the real signed APK in private scratch, and modify only that
+# copy immediately after the real signature check. A later receipt cannot
+# silently bless the different bytes.
+actual_apk=$apk
+cp -L --reflink=auto "$archive" "$work/private-iw.apk"
+rm "$archive"
+mv "$work/private-iw.apk" "$archive"
+changed_archive=$archive
+apk_mutation() {
+    "$actual_apk" "$@" || return 1
+    for argument in "$@"; do
+        if [[ "$argument" == verify ]]; then
+            printf '\001' >> "$changed_archive"
+            break
+        fi
+    done
+}
+if check_installed_package_identities apk_mutation "$work/root" "$work/repo" "$work/keys" "$work" > "$work/rejected" 2>&1; then
+    echo 'APK modified after successful signature check was accepted' >&2
+    exit 1
+fi
+rg -q 'installed APK inputs changed during verification' "$work/rejected"
+rm "$archive"
+ln -s "${packages[3]}" "$archive"
+check_installed_package_identities "$apk" "$work/root" "$work/repo" "$work/keys" "$work"
 # The built-in crypto-hash provider has no module ELF to audit, but its
 # actual signed APK still carries an exact kernel ABI dependency.
 kernel_pkg=$("$apk" adbdump --format json "${packages[0]}" | jq -er '.info.version')

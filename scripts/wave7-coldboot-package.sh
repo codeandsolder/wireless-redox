@@ -49,6 +49,21 @@ work=$(mktemp -d "$evidence/work.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 printf '%s\n' incomplete > "$evidence/status"
+version=$(inventory_field "$package" Version "$inventory")
+version=${version//<LINUX_VERSION>/$release}
+native_apk="$package_repo/$package-$version.apk"
+dfs_version=$(inventory_field wireless-dfs-store Version "$inventory")
+dfs_apk="$package_repo/wireless-dfs-store-$dfs_version.apk"
+regdb_version=$(inventory_field wireless-regdb Version "$inventory")
+regdb_apk="$package_repo/wireless-regdb-$regdb_version.apk"
+installed="$root/lib/modules/$release/$module.ko"
+# Bind the actual original inputs before any expensive acceptance check.
+# A changed file may not inherit a receipt from an earlier validation.
+sha256sum "$fit" "$base/vmlinux-initramfs" "$base/vmlinux-initramfs.debug" "$dtb" "$ram_config" \
+    "$config" "$kernel/.config" "$kernel/Module.symvers" "$kernel/.vermagic" \
+    "$kernel/include/config/kernel.release" "$pin" "$archive" "$vendor" \
+    "$inventory" "$tree/public-key.pem" "$package_repo/packages.adb" \
+    "$native_apk" "$dfs_apk" "$regdb_apk" "$installed" > "$evidence/inputs.sha256"
 check_source_archive "$repo" "$tree" "$archive" "$revision" "$work"
 "$tree/scripts/wave7/host/check-native-coldboot-kernel.sh" "$kernel/.config"
 check_kernel_frame_gate "$kernel/.config"
@@ -58,13 +73,6 @@ check_dynamic_providers "$kernel/.config" "$root" "$release"
 "$tree/scripts/wave7/host/verify-wave7-coldboot-fit.sh" "$fit" "$base/vmlinux-initramfs" \
     "$base/vmlinux-initramfs.debug" "$dtb" "$config" "$ram_config" "$root" "$kernel"
 
-version=$(inventory_field "$package" Version "$inventory")
-version=${version//<LINUX_VERSION>/$release}
-native_apk="$package_repo/$package-$version.apk"
-dfs_version=$(inventory_field wireless-dfs-store Version "$inventory")
-dfs_apk="$package_repo/wireless-dfs-store-$dfs_version.apk"
-regdb_version=$(inventory_field wireless-regdb Version "$inventory")
-regdb_apk="$package_repo/wireless-regdb-$regdb_version.apk"
 check_image_package_authenticity "$tree" "$root" "$work" "$release" "$abi" "$native_apk" "$dfs_apk" "$regdb_apk"
 check_image_root_replay "$tree" "$root" "$work" "$evidence/root-replay.json"
 cp "$work/root-replay.log" "$evidence/"
@@ -90,7 +98,6 @@ mkdir "$work/driver" "$work/dfs"
 "$apk" --allow-untrusted extract --destination "$work/driver" --no-chown "$native_apk"
 "$apk" --allow-untrusted extract --destination "$work/dfs" --no-chown "$dfs_apk"
 binary="$work/driver/lib/modules/$release/$module.ko"
-installed="$root/lib/modules/$release/$module.ko"
 mapfile -t modules < <(find "$work/driver" -name '*.ko*' -print)
 [[ "${#modules[@]}" == 1 && "${modules[0]}" == "$binary" ]] || fail 'wrong module inventory'
 cmp "$binary" "$installed"
@@ -120,13 +127,13 @@ uv run --offline --no-project python -B "$tree/scripts/wave7/host/wmi-transport-
     --linked-image "$base/vmlinux-initramfs.debug" "$base/vmlinux-initramfs" \
     --nm llvm-nm --kernel "$release" --vermagic "$vermagic" --require-module "$module.ko" > "$evidence/module-closure.json"
 uv run --offline --no-project python -B "$here/wave7-userspace-closure.py" "$root" "$evidence/userspace-closure.json"
-sha256sum "$fit" "$base/vmlinux-initramfs" "$base/vmlinux-initramfs.debug" "$dtb" "$ram_config" \
-    "$config" "$kernel/Module.symvers" "$pin" "$archive" "$vendor" "$native_apk" "$dfs_apk" "$regdb_apk" "$installed" > "$evidence/inputs.sha256"
 printf '%s\n' "$owrt_revision" > "$evidence/openwrt-revision"
 printf '%s\n' "$revision" > "$evidence/wireless-revision"
 printf '%s\n' "$release" > "$evidence/kernel-release"
 check_clean_tree "$tree"
 test "$(git -C "$tree" rev-parse HEAD)" = "$owrt_revision"
+uv run --offline --no-project python -B "$here/wave7-root-inventory.py" \
+    --verify-report "$root" "$evidence/root-replay.json"
 sha256sum -c "$evidence/inputs.sha256"
 sha256sum -c "$evidence/installed-archives.sha256"
 printf '%s\n' verified-diagnostic-ram > "$evidence/status"

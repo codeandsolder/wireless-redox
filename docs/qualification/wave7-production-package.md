@@ -1755,3 +1755,69 @@ The initial private root replay exposed the verifier umask's 0700 tmp
 directory; corrected to the normal image build umask 022 in private
 scratch. Complete diagnostic acceptance passed after the correction.
 Git checkpoints a58daae6, 1e48eedd, 7fa19af7.
+
+### Future production recovery IRQ and sealed artifact admission (17:20 Warsaw)
+
+The exact archived stock live DTB at
+/home/jan/firmware/wave7/captures/20261106-stock-qcn-runtime/stock-live-20261106.dtb
+(SHA256 718e7c8be4c392c6b76aec5ef423191fa3bf1997a10f6ea0437a5d5f071ee2b7)
+declares IPQ5332 SPI419 and QCN6432 SPI410, both rising edge and
+named umac_reset. The native common DTS previously omitted the QCN
+line. OpenWrt PR #62 retains the named umac-reset resource with
+an explicit GIC phandle, separate from the existing MSI parent.
+It does not select or enable a firmware recovery route.
+The standalone native RF/DTB verifier now also verifies the exact
+direct candidates, rejects conflicting names and aliases to either
+recovery SPI among the wireless routes, and checks the distinct
+original GICv2m MSI parent. Twelve compiled FDT negative controls and
+the complete local OpenWrt harness passed.
+
+Future production OpenWrt branch checkpoint 3131da8333 includes the
+DTS/qualification change 03e0997809 and PR #62 host runner fix
+05e6045a4c. PR #61 is merged as 96743e13a1. The initial #62 remote
+harness failed before running fixtures: Ubuntu latest resolved to
+26.04, with apt unable to locate ripgrep (only Microsoft package
+sources were available). The harness now explicitly selects Ubuntu
+24.04; auto-merge is enabled, pending required remote checks.
+Superseded #62 validation run was cancelled. No gate was bypassed.
+
+Using the original production kernel's cross CPP, kernel DTC and
+Image/BuildDTB flags, independently compiled all four future DTBs in
+private scratch. Both bands pass RF and boot-mode checks; the complete
+binary property comparison against the retained old DTBs differs
+only by interrupts-extended and interrupt-names on /soc@0/wifi.
+The QCN tuple is (1, 0, 410, 1) and MSI parent is 37 in these exact
+binaries. The previous DTBs correctly fail the future recovery gate.
+SHA256:
+- 5G NAND: 02fa8c3e662c6bb825b121ea97cd85c8314b6111a53cb9cb97a3c6808222a70b
+- 5G RAM: 040da1326172934d123035102aed82fa14917dd90082301fce78e0218fd0f4ae
+- 6G NAND: 5c2000c225adf024b9dbc524d1328b80eea5d82f106d3948b043a985fcf9db60
+- 6G RAM: 62d785f094762db4dd7d3b06cfd4f3f8155b025abe5a10f525355f406551ff97
+
+Both package admission paths now seal original installed APK/database
+hashes before index/signature verification, retain the original trust
+anchor hashes, and revalidate the complete image inventory against
+the independent replay receipt at final admission. The diagnostic
+FIT, kernel, configuration, source, APK and index hashes are captured
+before validation, not after. Standalone production qualification
+also binds and verifies both selected native DTBs; the outer wrapper
+continues to verify the exact FIT/DTB binding without duplicating
+the native RF verifier. Real signed subset regression modifies a
+private actual iw archive immediately after successful signature
+verification and is rejected by the original input receipt. A change
+to the actual private image copy after independent replay is rejected
+against the earlier root receipt. Both regression suites pass.
+
+The complete original diagnostic gate passed again, with all 129
+installed signed APKs, 20 original input hashes, all linked closures,
+and 1,011/1,011 root entries. Final root digest remains
+2ecc993c947c33597e6f0afc43558e943a32c298e5cb90554426461154e737e6.
+All four original #404 FIT/config/kernel hashes passed unchanged.
+OpenWrt diagnostic checkout remains ae5aaf09f2; source b422395b.
+No hardware exposure or source-pin change. Evidence:
+ /home/jan/build/wireless-redox/quality/coordinator-20261205/admissions/wave7-recovery-irqs-20261210/
+(dtb-replay.log, replay-dtbs.sh, host-harness.log,
+package-input-seal-test.log, root-input-seal-test.log,
+coldboot-input-seal.log, coldboot-input-seal/).
+Private DTB, APK and root scratch trees removed. Actual production
+driver build and final images remain #355-dependent.

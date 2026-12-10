@@ -201,6 +201,7 @@ check_installed_package_identities() (
     local name version identity archive hash
     local -a packages=()
     test -f "$database" && test ! -L "$database" || return 1
+    sha256sum "$database" > "$scratch/installed-archives.sha256" || return 1
     LC_ALL=C awk '
         BEGIN { RS=""; FS="\n" }
         {
@@ -223,23 +224,28 @@ check_installed_package_identities() (
     "$apk" --root "$root" --no-cache --network=no --logfile=no --repositories-file /dev/null \
         info -v | LC_ALL=C sort > "$actual" || return 1
     cmp -s "$names" "$actual" || fail 'installed APK database inventory differs'
+    while IFS=$'\t' read -r name version _; do
+        archive="$repo/$name-$version.apk"
+        test -f "$archive" || fail "installed package has no build archive: $name-$version"
+        packages+=("$archive")
+    done < "$records"
+    sha256sum "${packages[@]}" >> "$scratch/installed-archives.sha256" || return 1
     # Index generation hashes the actual archives, independently of any
     # stale repository index. All matching archives are authenticated below.
     "$apk" --keys-dir "$keys" --network=no --logfile=no mkndx \
         --output "$index" "$repo"/*.apk || return 1
     "$apk" adbdump --format json "$index" > "$metadata" || return 1
     while IFS=$'\t' read -r name version identity; do
-        archive="$repo/$name-$version.apk"
-        test -f "$archive" || fail "installed package has no build archive: $name-$version"
         hash=$(jq -er --arg name "$name" --arg version "$version" '
             [.packages[] | select(.name==$name and .version==$version)] |
             select(length==1) | .[0].hashes | select(test("^[a-f0-9]{64}$"))
         ' "$metadata") || return 1
         test "$identity" = "Q1$(printf '%s' "${hash:0:40}" | xxd -r -p | base64 -w0)" ||
             fail "installed APK identity differs: $name-$version"
-        packages+=("$archive")
     done < "$records"
     "$apk" --keys-dir "$keys" --network=no --logfile=no verify "${packages[@]}" || return 1
+    sha256sum -c --quiet "$scratch/installed-archives.sha256" ||
+        fail 'installed APK inputs changed during verification'
     printf 'All %s installed APK identities and signatures verified\n' "${#packages[@]}"
 )
 
@@ -257,6 +263,7 @@ check_image_package_authenticity() (
     done
     test -f "$key" && test ! -L "$key" && test -f "$installed" && test ! -L "$installed" ||
         fail 'missing exact OpenWrt build public key'
+    sha256sum "$key" "$installed" > "$scratch/image-keys.sha256" || return 1
     cmp -s "$key" "$installed" || fail 'image build public key mismatch'
     mkdir "$scratch/image-keys"
     cp "$key" "$scratch/image-keys/"
@@ -274,10 +281,8 @@ check_image_package_authenticity() (
         awk -F '\t' -v file="${archive##*/}" '$1 "-" $2 ".apk"==file {n++} END {exit n!=1}' \
             "$scratch/installed-identities" || fail "explicit APK is not installed: $candidate"
     done
-    sha256sum "$key" "$installed" "$root/lib/apk/db/installed" > "$scratch/installed-archives.sha256"
-    while IFS=$'\t' read -r name version _; do
-        sha256sum "$package_repo/$name-$version.apk"
-    done < "$scratch/installed-identities" >> "$scratch/installed-archives.sha256"
+    cat "$scratch/image-keys.sha256" >> "$scratch/installed-archives.sha256"
+    sha256sum -c "$scratch/installed-archives.sha256" > /dev/null || return 1
 )
 
 # Install the actual selected packages again under a fresh private root
@@ -577,11 +582,18 @@ main() (
     trap 'exit 1' HUP INT TERM
     check_clean_tree "$tree"
     owrt_revision=$(git -C "$tree" rev-parse HEAD)
+    band=$("$tree/scripts/wave7/stage-firmware.sh" selected-band "$config")
+    normal_dtb="$image_base/image-ipq5332-acer-wave7-native-$band.dtb"
+    ram_dtb="$image_base/image-ipq5332-acer-wave7-native-$band-initramfs.dtb"
     sha256sum "$config" "$kernel/.config" "$kernel/Module.symvers" \
-        "$normal_debug" "$normal_kernel" "$ram_debug" "$ram_kernel" \
+        "$normal_debug" "$normal_kernel" "$ram_debug" "$ram_kernel" "$normal_dtb" "$ram_dtb" \
+        "$tree/public-key.pem" "$tree/staging_dir/packages/qualcommbe/packages.adb" \
+        "$kernel/include/config/kernel.release" \
         "$kernel/.vermagic" "$recipe" "$source_pin" "$inventory" "$archive" "$package" "$dfs_apk" "$receipt/image.apk" "$receipt/first.apk" "$receipt/second.apk" \
         "$receipt/openwrt-revision" "$receipt/source-inputs.sha256" "$receipt/apk.sha256" \
         "$receipt/first.clean.log" "$receipt/first.compile.log" "$receipt/second.clean.log" "$receipt/second.compile.log" > "$work/inputs.sha256"
+    uv run --offline --no-project python -B "$tree/scripts/wave7/host/verify-wave7-native-rf.py" \
+        "$band" "$normal_dtb" "$ram_dtb"
     check_source_archive "$repo" "$tree" "$archive" "$source_revision" "$work"
     check_image_package_authenticity "$tree" "$root" "$work" "$release" "$abi" "$package" "$dfs_apk"
     check_image_root_replay "$tree" "$root" "$work" "$work/root-replay.json"
@@ -735,6 +747,8 @@ main() (
     stat -c '%s bytes %n' "$package" "$binary"
     printf "APK compression: ADBd (DEFLATE default level)\n"
     sha256sum "$binary" "$installed" "$root/etc/wave7/native-radio-policy"
+    uv run --offline --no-project python -B "$(dirname "$(realpath "$0")")/wave7-root-inventory.py" \
+        --verify-report "$root" "$work/root-replay.json"
     sha256sum -c "$work/inputs.sha256"
     sha256sum -c "$work/installed-archives.sha256"
     test "$(git -C "$tree" rev-parse HEAD)" = "$owrt_revision"

@@ -28,9 +28,18 @@ reject() {
     jq -e --arg path "$path" '.differences | any(.path==$path)' "$test_dir/$label.json" > /dev/null
 }
 compare original-copy
+verify_report() {
+    uv run --offline --no-project python -B "$checker" --verify-report "$candidate" "$test_dir/positive.json"
+}
+verify_report
 # A post-install generated account file, not just signed APK payloads.
 printf 'unexpected:x:12345:12345::/tmp:/bin/false\n' >> "$candidate/etc/passwd"
 reject altered-account etc/passwd
+if verify_report > "$test_dir/late-mutation.log" 2>&1; then
+    echo 'Root changed after independent replay was accepted' >&2
+    exit 1
+fi
+rg -q 'image root no longer matches the original replay receipt' "$test_dir/late-mutation.log"
 # Full independent package replay, not a comparison of two fixture files.
 if (check_image_root_replay "$fixture_tree" "$candidate" "$test_dir" "$test_dir/account-replay.json") > "$test_dir/replay-rejected.log" 2>&1; then
     echo 'independent signed installation accepted changed account database' >&2
@@ -56,4 +65,5 @@ rm "$candidate/etc/banner"
 reject missing-file etc/banner
 cp -a "$image/etc/banner" "$candidate/etc/banner"
 compare restored-copy
+verify_report
 echo WAVE7_REAL_SIGNED_ROOT_REPLAY_PASS

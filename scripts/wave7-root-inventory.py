@@ -69,7 +69,23 @@ def compare(expected, actual):
     }
 
 
+def verify_report(root, report):
+    with open(report, encoding="utf-8") as stream:
+        result = json.load(stream)
+    entries = inventory(root)
+    current = digest(entries)
+    if (result["differences"] or result["image_entries"] != len(entries)
+            or result["replayed_entries"] != len(entries)
+            or result["image_inventory_sha256"] != current
+            or result["replayed_inventory_sha256"] != current):
+        raise ValueError("image root no longer matches the original replay receipt")
+    print(f"Image root still matches replay receipt: {len(entries)} entries; SHA256 {current}")
+
+
 def main():
+    if len(sys.argv) == 4 and sys.argv[1] == "--verify-report":
+        verify_report(sys.argv[2], sys.argv[3])
+        return 0
     if len(sys.argv) != 4:
         raise SystemExit(f"usage: {sys.argv[0]} REPLAYED_ROOT IMAGE_ROOT REPORT")
     result = compare(inventory(sys.argv[1]), inventory(sys.argv[2]))
