@@ -408,6 +408,6 @@ static RECOVERY_PAIR_DP_JOINED: fn(
 #[used]
 static RECOVERY_PAIR_DP_RESUME: unsafe fn(
     &mut umac_pair::DatapathPause,
-    &RecoveryMembers<'_>,
+    &mut RecoveryMembers<'_>,
     &wireless_ath12k::htt::umac_recovery::StagePermit,
 ) -> Result = umac_pair::DatapathPause::resume::<Protocol>;

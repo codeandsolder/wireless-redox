@@ -10,7 +10,9 @@ use kernel::{
 };
 use wireless_ath12k::{
     firmware_boot::{self, Boot, HostSettings},
-    platform_lifecycle::{Admission, DevicesDrained, GroupDrained, Inventory, MAX_DEVICES},
+    platform_lifecycle::{
+        Admission, DevicesDrained, GroupDrained, Inventory, MAX_DEVICES, RuntimeRecovery,
+    },
     qmi_group::{self, Member, Status},
     qmi_session::{Identity, Ticket},
     transport::BootIdentity,
@@ -42,7 +44,7 @@ struct Shared {
     inventory: Inventory,
     admission: Arc<Admission>,
     #[pin]
-    runtime: Mutex<()>,
+    runtime: Mutex<RuntimeRecovery>,
     #[pin]
     state: Mutex<State>,
 }
@@ -67,7 +69,7 @@ impl Group {
             pin_init!(Shared {
                 inventory: *inventory,
                 admission,
-                runtime <- kernel::new_mutex!((), "ath12k-wlfw-runtime"),
+                runtime <- kernel::new_mutex!(RuntimeRecovery::Open, "ath12k-wlfw-runtime"),
                 state <- kernel::new_mutex!(State {
                     native, datapath, workers: core::array::from_fn(|_| None), reporter: None, activated: false,
                 }, "ath12k-wlfw-group"),
@@ -255,16 +257,32 @@ impl Group {
         Ok(result)
     }
 
-    /// Serialize upper publication and recovery without holding the lower
-    /// datapath mutex across Core, HIF or Linux registration operations.
-    /// Faults can still close admission immediately; irreversible upper
-    /// publications must re-enter admission at their commit boundary.
+    /// Ordinary upper publication shares the runtime mutex, but skips
+    /// its pass during recovery rather than failing the original boot.
     pub(super) fn runtime<R, E>(
         &self,
         boot: BootIdentity,
         operation: impl FnOnce() -> core::result::Result<R, E>,
+    ) -> Result<core::result::Result<Option<R>, E>> {
+        self.recovery_runtime(boot, |gate| {
+            if gate.open() {
+                operation().map(Some)
+            } else {
+                Ok(None)
+            }
+        })
+    }
+
+    /// The original recovery path retains the terminal group admission
+    /// and the same runtime mutex even while ordinary upper passes pause.
+    /// No lower datapath mutex is held across host operations.
+    pub(super) fn recovery_runtime<R, E>(
+        &self,
+        boot: BootIdentity,
+        operation: impl FnOnce(&mut RuntimeRecovery) -> core::result::Result<R, E>,
     ) -> Result<core::result::Result<R, E>> {
-        let _serial = self.0.runtime.lock();
+        let mut serial = self.0.runtime.lock();
+        let was_open = serial.open();
         let _activity = self.0.admission.enter().map_err(|_| ENODEV)?;
         {
             let state = self.0.state.lock();
@@ -276,7 +294,7 @@ impl Group {
                 return Err(ENODEV);
             }
         }
-        let result = operation();
+        let result = operation(&mut serial);
         if result.is_err() {
             let mut state = self.0.state.lock();
             if state.native.invalidate(boot) == Ok(true) {
@@ -285,6 +303,10 @@ impl Group {
                 state.reporter = Some(boot);
                 state.wake_all();
             }
+        } else if !was_open && serial.open() {
+            // Both firmware final ACKs have cleared. Restart skipped upper
+            // passes even if no new QRTR/CE event arrived.
+            self.0.state.lock().wake_all();
         }
         Ok(result)
     }

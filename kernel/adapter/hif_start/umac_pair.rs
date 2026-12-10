@@ -21,6 +21,7 @@ use wireless_ath12k::{
         Acknowledgement, Observation, Pair, PairFailure, PairOps, PairProgress, Setup, Stage,
         StagePermit, Start,
     },
+    platform_lifecycle::RuntimeRecovery,
 };
 
 #[derive(Debug)]
@@ -60,6 +61,7 @@ pub(crate) struct Members<'a, P: htc::Protocol> {
     hifs: &'a [Hif<P>; 2],
     firmware: [&'a UserPd; 2],
     wake: &'a Arc<dyn Kick>,
+    gate: &'a mut RuntimeRecovery,
 }
 
 impl<P: htc::Protocol> Members<'_, P> {
@@ -123,7 +125,10 @@ impl<P: htc::Protocol> Members<'_, P> {
     #[inline(never)]
     pub(crate) fn pause_datapath(&self, permit: &StagePermit) -> Result<KBox<DatapathPause>> {
         let member = self.index(permit.setup())?;
-        if self.index(permit.peer())? != 1 - member || permit.stage() != Stage::PreReset {
+        if self.index(permit.peer())? != 1 - member
+            || permit.stage() != Stage::PreReset
+            || *self.gate != RuntimeRecovery::Paused
+        {
             return Err(EINVAL);
         }
         if now_ns()? >= permit.deadline_ns() {
@@ -183,7 +188,8 @@ impl DatapathPause {
         stage: Stage,
     ) -> Result<[Arc<RadioOf<P>>; 2]> {
         let index = members.index(permit.setup())?;
-        if permit.stage() != stage
+        if *members.gate != RuntimeRecovery::Paused
+            || permit.stage() != stage
             || permit.serial() != self.serial
             || self.setups[index] != permit.setup()
             || self.setups[1 - index] != permit.peer()
@@ -245,7 +251,7 @@ impl DatapathPause {
     #[inline(never)]
     pub(crate) unsafe fn resume<P: htc::Protocol>(
         &mut self,
-        members: &Members<'_, P>,
+        members: &mut Members<'_, P>,
         permit: &StagePermit,
     ) -> Result {
         let radios = self.check(members, permit, Stage::PostResetComplete)?;
@@ -263,7 +269,7 @@ impl DatapathPause {
                 // physical resources were restored before this rearm.
                 members.runtime(index, |runtime| unsafe { runtime.resume_pause_napi() })?;
             }
-            Ok(())
+            members.gate.restored().map_err(|_| EBUSY)
         })();
         if result.is_err() {
             self.pause.close();
@@ -284,7 +290,7 @@ impl DatapathPause {
 /// is separate. The callback runs under the upper group runtime gate:
 /// no group runtime reentry or wait for a worker requiring that gate.
 pub(crate) unsafe trait HostStages<P: htc::Protocol> {
-    fn advance(&mut self, permit: &StagePermit, members: &Members<'_, P>) -> Result<bool>;
+    fn advance(&mut self, permit: &StagePermit, members: &mut Members<'_, P>) -> Result<bool>;
 }
 
 struct Ops<'a, P: htc::Protocol> {
@@ -324,6 +330,9 @@ impl<P: htc::Protocol> PairOps for Ops<'_, P> {
         &mut self,
         observation: Observation,
     ) -> core::result::Result<(), OperationError> {
+        // A matched original initiation starts upper exclusion before
+        // either start command reaches CE, even under CE backpressure.
+        self.members.gate.pause().map_err(|_| EBUSY)?;
         Ok(self.members.mailbox(observation.setup(), |mailbox| {
             mailbox.consume_initiation(observation)
         })?)
@@ -340,7 +349,7 @@ impl<P: htc::Protocol> PairOps for Ops<'_, P> {
         self.members.stage(permit)?;
         // Host joins may sleep. Do not retain either powered or HIF
         // mutex across them; physical substeps borrow powered() explicitly.
-        Ok(self.host.advance(permit, &self.members)?)
+        Ok(self.host.advance(permit, &mut self.members)?)
     }
 
     fn acknowledge(&mut self, ack: Acknowledgement) -> core::result::Result<(), OperationError> {
@@ -413,9 +422,9 @@ impl<P: htc::Protocol> Owner<P> {
         // Allocation must precede any registration, even private ones.
         let storage = KBox::new_uninit(GFP_KERNEL).map_err(Error::from)?;
         let supported = group
-            .runtime(
+            .recovery_runtime(
                 hifs[0].boot(),
-                || -> core::result::Result<bool, OperationError> {
+                |_| -> core::result::Result<bool, OperationError> {
                     if !hifs[0]
                         .prepare_recovery(wake.clone())
                         .map_err(OperationError::Hif)?
@@ -469,7 +478,7 @@ impl<P: htc::Protocol> Owner<P> {
             return Err(EBUSY);
         }
         self.phase = Phase::Faulted;
-        self.group.runtime(self.hifs[0].boot(), || {
+        self.group.recovery_runtime(self.hifs[0].boot(), |_| {
             self.hifs[0].discard_private_recovery()?;
             self.hifs[1].discard_private_recovery()
         })?
@@ -496,7 +505,7 @@ impl<P: htc::Protocol> Owner<P> {
             .ok_or(Failure::Clock)?;
         self.phase = Phase::Faulted;
         let group = self.group.clone();
-        group.runtime(self.hifs[0].boot(), || {
+        group.recovery_runtime(self.hifs[0].boot(), |_| {
             firmware[0].with_powered_group(firmware[1], || {
                 // SAFETY: inherited original qualified-route and joined
                 // process consumer contract, under both powered locks.
@@ -530,14 +539,14 @@ impl<P: htc::Protocol> Owner<P> {
     ) -> core::result::Result<Progress, Failure> {
         let group = self.group.clone();
         let result = group
-            .runtime(self.hifs[0].boot(), || {
+            .recovery_runtime(self.hifs[0].boot(), |gate| {
                 let now = now_ns()?;
                 if self.last_ns.is_some_and(|last| now < last) {
                     return Err(Failure::Clock);
                 }
                 self.check_firmware(firmware)?;
                 self.last_ns = Some(now);
-                self.step(firmware, host)
+                self.step(firmware, host, gate)
             })
             .map_err(Failure::from)
             .and_then(core::convert::identity);
@@ -551,6 +560,7 @@ impl<P: htc::Protocol> Owner<P> {
         &mut self,
         firmware: [&UserPd; 2],
         host: &mut dyn HostStages<P>,
+        gate: &mut RuntimeRecovery,
     ) -> core::result::Result<Progress, Failure> {
         match &mut self.phase {
             Phase::Publishing {
@@ -592,10 +602,14 @@ impl<P: htc::Protocol> Owner<P> {
                         hifs: &self.hifs,
                         firmware,
                         wake: &self.wake,
+                        gate,
                     },
                     host,
                 };
                 let event = pair.advance(&mut ops).map_err(Failure::Protocol)?;
+                if event == PairProgress::Recovered {
+                    gate.complete().map_err(|_| Failure::State)?;
+                }
                 let deadline = pair.deadline_ns();
                 let now = now_ns()?;
                 let next_ns = if event == PairProgress::Pending {
