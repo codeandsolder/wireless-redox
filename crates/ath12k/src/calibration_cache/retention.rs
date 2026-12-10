@@ -157,7 +157,7 @@ pub enum EligibilityPath {
 
 /// Explicit positive FCS eligibility observation, not a completed switch.
 ///
-/// The firmware site is IsDtimW2SFCS or IsChannelSwitchFCS, not the
+/// The firmware site is `IsDtimW2SFCS` or `IsChannelSwitchFCS`, not the
 /// final RF operation. The reported slot may still fail during restore.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Eligibility {
@@ -171,7 +171,7 @@ pub struct Eligibility {
     pub slot: i32,
     /// Separately logged saved-slot index; do not assume equality to slot.
     pub saved_index: i32,
-    /// Original save-success field at saved_index.
+    /// Original save-success field at `saved_index`.
     pub saved: Validity,
 }
 
