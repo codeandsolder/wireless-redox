@@ -693,6 +693,7 @@ impl<H: Handler> Hif<H> {
     /// boot epoch. Drop/join occur in process context, never in callbacks.
     pub(crate) unsafe fn register(
         interrupts: &platform_irq::Armed,
+        mapping: &ce::Mapping,
         handler: H,
         input: &mut [Owners; PIPE_COUNT],
     ) -> Result<Self> {
@@ -710,7 +711,8 @@ impl<H: Handler> Hif<H> {
         let service = InterruptService::new(core.clone(), refill.reporter());
         // SAFETY: the HIF registration contract retains the assigned
         // physical IRQs and device through all callback retirement.
-        let irqs = unsafe { irq::Irqs::register(boot, lines, service) }?;
+        let direct = ce::DirectHostInterrupts::acquire(mapping, boot, interrupts.chip())?;
+        let irqs = unsafe { irq::Irqs::register(boot, lines, direct, service) }?;
         core.install(input);
         Ok(Self {
             boot,
