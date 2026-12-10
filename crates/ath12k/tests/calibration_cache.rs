@@ -736,11 +736,11 @@ mod latency {
                 Row {
                     calibration_type: 1,
                     count: 37,
-                    min_raw: 10,
-                    max_raw: u32::MAX,
-                    last_raw: 100,
-                    total_raw: 1000,
-                    histogram_interval_raw: 20,
+                    min_us: 10,
+                    max_us: u32::MAX,
+                    last_us: 100,
+                    total_us: 1000,
+                    histogram_interval_us: 20,
                     histogram: [2, 3, 5],
                     fault_last: 7,
                     fault_total: 11,
@@ -1634,10 +1634,10 @@ mod exchange {
                 assert_eq!(row.calibration_type, kind);
                 assert_eq!(row.count, 1);
                 assert_eq!(
-                    (row.min_raw, row.max_raw, row.last_raw, row.total_raw),
+                    (row.min_us, row.max_us, row.last_us, row.total_us),
                     (raw, raw, raw, raw)
                 );
-                assert_eq!(row.histogram_interval_raw, 2000);
+                assert_eq!(row.histogram_interval_us, 2000);
                 assert_eq!(
                     row.histogram,
                     if raw < 2000 {

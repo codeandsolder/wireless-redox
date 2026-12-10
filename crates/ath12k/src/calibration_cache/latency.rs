@@ -71,26 +71,29 @@ impl GroupKind {
 
 /// One calibration type's accumulated producer counters.
 ///
-/// Clock conversion and counter lifetime are not yet qualified. Fields are
-/// original 32-bit values; count is incremented before the operation, not
-/// exclusively on completion. Missing rows must not be interpreted as zero.
+/// Interval units are microseconds in all four exact producer images: the
+/// accumulator and the explicitly microsecond-labelled calibration diagnostic
+/// subtract readings from the same timer helper. These are original 32-bit
+/// firmware values; clock accuracy and counter lifetime are not independently
+/// qualified. Count is incremented before the operation, not exclusively on
+/// completion. Missing rows must not be interpreted as zero.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Row {
     /// Raw calibration type index, in 0..=25.
     pub calibration_type: u32,
     /// Number of invocations.
     pub count: u32,
-    /// Minimum recorded interval.
-    pub min_raw: u32,
-    /// Maximum recorded interval.
-    pub max_raw: u32,
-    /// Last recorded interval.
-    pub last_raw: u32,
-    /// Accumulated recorded intervals.
-    pub total_raw: u32,
-    /// Raw histogram interval.
-    pub histogram_interval_raw: u32,
-    /// Three bins in producer order.
+    /// Minimum recorded interval in microseconds.
+    pub min_us: u32,
+    /// Maximum recorded interval in microseconds.
+    pub max_us: u32,
+    /// Last recorded interval in microseconds.
+    pub last_us: u32,
+    /// Accumulated recorded microseconds (original 32-bit counter).
+    pub total_us: u32,
+    /// Histogram interval in microseconds.
+    pub histogram_interval_us: u32,
+    /// Counts below interval, below twice interval, and at/above twice interval.
     pub histogram: [u32; 3],
     /// Last page-fault statistic.
     pub fault_last: u32,
@@ -104,11 +107,11 @@ impl Row {
     const fn decode(bytes: &[u8; ROW_BYTES]) -> Self {
         Self {
             count: word(bytes, 0),
-            min_raw: word(bytes, 4),
-            max_raw: word(bytes, 8),
-            last_raw: word(bytes, 12),
-            total_raw: word(bytes, 16),
-            histogram_interval_raw: word(bytes, 20),
+            min_us: word(bytes, 4),
+            max_us: word(bytes, 8),
+            last_us: word(bytes, 12),
+            total_us: word(bytes, 16),
+            histogram_interval_us: word(bytes, 20),
             histogram: [word(bytes, 24), word(bytes, 28), word(bytes, 32)],
             fault_last: word(bytes, 36),
             fault_total: word(bytes, 40),
@@ -148,7 +151,7 @@ impl<'a> Report<'a> {
     ///
     /// The caller owns transport correlation and identifies the image and
     /// collection context. Reserved bytes and inactive slots remain raw.
-    /// No atomicity, calibration success, cache hit or time unit is inferred.
+    /// No atomicity, calibration success, cache hit or independent clock accuracy is inferred.
     ///
     /// # Errors
     /// Rejects different chips, tags, lengths and inconsistent active groups.
