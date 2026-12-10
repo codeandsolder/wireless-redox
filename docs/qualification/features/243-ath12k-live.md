@@ -235,3 +235,50 @@ second QCN6432 node and both QCN9224 nodes are disabled. The two
 EDMA node tuples do not by themselves establish radio assignment.
 These are configuration/geometry evidence only. Do not assume stock
 firmware ever activated the path, or that IPQ5332 supports it.
+
+## Shared packet ownership and whole-group retirement (7100f07d)
+
+The Linux RX pool now selects an unmapped recyclable-page pool when a
+qualified EDMA domain was reserved before cookie initialization. Each
+allocation uses DMA32 ordinary RAM, maps the identical 2048-byte RX
+window (128-byte aligned headroom) on both original devices using
+`dma_map_page_no_bounce()` and DMA_BIDIRECTIONAL, and requires identical
+32-bit device addresses. A failed second map, address mismatch, or
+invalid extent unwinds the exact successful mappings in reverse order.
+Ordinary WLAN and monitor pools retain their persistent page-pool DMA
+mapping. The shared mode unmaps both device views before CPU packet
+access or return to the recycler. RX ownership receives the EDMA view
+from the actual page owner, not a second independently asserted address.
+The EDMA completion path drops that original owner before issuing the
+cleanup receipt and replenishes its original radio.
+
+The shared domain is obtained from the original provider lease; all
+participating reservations must name the same device and boot identity.
+The provider binding and managed device link must outlive the group.
+The original dedicated TX pool retains its exact WLAN inventory, EDMA
+boot and conversion range across scoped restarts. Group retirement now
+requires a noncloneable GroupFence per issued PPE pool, including pools
+never adopted by a producer or returned after a scoped fence. The
+receipt permanently prevents restarting that pool; a fence cannot be
+issued while a running or fault-retaining owner remains exposed or while
+completion cleanup is outstanding. Only then may group RX retirement
+begin. Pool return also checks the receipt and exact original inventory.
+The frontend must still obtain genuine bilateral hardware/callback
+exclusion and join these receipts in its group shutdown sequence.
+
+Validation: 59 tests across seven affected Rust suites, strict Clippy,
+and actual-source shared-page DMA fixture (all mapping-failure rollback
+paths, alignment/aperture rejection, same-page/offset/direction, reverse
+unmap) passed. The fixture uses `sccache gcc` and the real helper bodies.
+PR #64 supplies the new kernel DMA API; the ARM64 object qualification
+uses a private declaration overlay on the earlier package kernel, not
+an assertion that the full patched kernel/module is deployed.
+
+Remaining physical registration evidence: stock EDMA registration
+`qca-nss-dp.ko` (0.6.7) maps TXDESC->TXCMPL in packed 5-bit fields at
+0x8c..0xa0 (six fields per register; 0xd0f4..0xd128), RXDESC->RXFILL in
+packed 3-bit fields at 0x14..0x1c (ten fields per register;
+0xd164..0xd1a0), and queue->RXDESC in packed bytes beginning at 0xb9000
+(0xd1a4..0xd24c). A native implementation must update only leased
+fields and serialize these shared mapping registers with the original
+EDMA owner. These observations are not a physical activation witness.
