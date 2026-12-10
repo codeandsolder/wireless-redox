@@ -460,6 +460,7 @@ struct Pending {
     new: Resolved,
     started: Stamp,
     timeout_ns: NonZeroU64,
+    deadline_error: Option<Error>,
     phase: Phase,
     indication: Option<Indication>,
     status: Option<Status>,
@@ -483,18 +484,23 @@ impl Pending {
     }
 
     fn expired(&mut self, now: Stamp) -> Result<(), Error> {
-        let result = match now.elapsed_ns(self.started) {
-            Some(age) if age < self.timeout_ns.get() => Ok(()),
-            Some(_) => Err(Error::Timeout),
-            None => Err(Error::Clock),
-        };
-        // Once firmware may have acted, an unprovable deadline is as
-        // terminal as an elapsed one. A later valid clock must not revive
-        // the transaction or make previously collected receipts committable.
-        if result.is_err() && self.phase != Phase::Prepared {
-            self.phase = Phase::Recovery;
+        // A later timestamp must not revive an expired preparation or
+        // erase an ambiguous deadline. An unpublished command may still
+        // be withdrawn; a transport acceptance must enter recovery.
+        if self.deadline_error.is_none() {
+            self.deadline_error = match now.elapsed_ns(self.started) {
+                Some(age) if age < self.timeout_ns.get() => None,
+                Some(_) => Some(Error::Timeout),
+                None => Some(Error::Clock),
+            };
         }
-        result
+        if let Some(error) = self.deadline_error {
+            if self.phase != Phase::Prepared {
+                self.phase = Phase::Recovery;
+            }
+            return Err(error);
+        }
+        Ok(())
     }
 
     fn all_fenced(&self, required: u8) -> bool {
@@ -611,6 +617,7 @@ impl Owner {
             new,
             started,
             timeout_ns,
+            deadline_error: None,
             phase: Phase::Prepared,
             indication: None,
             status: None,

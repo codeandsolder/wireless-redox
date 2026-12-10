@@ -467,6 +467,11 @@ fn prepared_cancel_keeps_old_primary_and_ticket_never_aliases() -> Result<(), St
             owner.encode(ticket, registry, stamp(1100), 24, &mut bytes),
             Err(Error::Timeout)
         );
+        // A delayed or reordered timestamp cannot revive this command.
+        assert_eq!(
+            owner.encode(ticket, registry, stamp(102), 24, &mut bytes),
+            Err(Error::Timeout)
+        );
         checked(owner.withdraw(ticket, registry, |_| Ok(())))?;
         assert_eq!(owner.admitted(registry), Some(old));
         let next = begin(&mut owner, registry, new)?;
@@ -476,6 +481,37 @@ fn prepared_cancel_keeps_old_primary_and_ticket_never_aliases() -> Result<(), St
             Err(Error::Identity)
         );
         checked(owner.withdraw(next, registry, |_| Ok(())))
+    })
+}
+
+#[test]
+fn expired_preparation_cannot_be_revived_by_late_transport_acceptance() -> Result<(), String> {
+    with_links(|registry, old, new| {
+        let mut owner = checked(Owner::new(registry, old))?;
+        for (invalid, error) in [
+            (stamp(1100), Error::Timeout),
+            (stamp(99), Error::Clock),
+        ] {
+            let ticket = begin(&mut owner, registry, new)?;
+            let mut bytes = [0; 24];
+            checked(owner.encode(ticket, registry, stamp(101), 24, &mut bytes))?;
+            assert_eq!(owner.expire(ticket, invalid), Err(error));
+            assert_eq!(
+                owner.encode(ticket, registry, stamp(102), 24, &mut bytes),
+                Err(error)
+            );
+            // The previously encoded frame was accepted by transport after
+            // the deadline became invalid. Withdrawal is no longer legal.
+            assert_eq!(owner.published(ticket, registry, stamp(102)), Err(error));
+            assert_eq!(owner.phase(), Phase::Recovery);
+            assert_eq!(owner.admitted(registry), None);
+            assert_eq!(owner.withdraw(ticket, registry, |_| Ok(())), Err(Error::State));
+            data_fences(&mut owner, registry, ticket, old, new)?;
+            event_fences(&mut owner, registry, ticket, old, new)?;
+            checked(owner.restored(ticket, registry, |_| Ok(())))?;
+            assert_eq!(owner.admitted(registry), Some(old));
+        }
+        Ok(())
     })
 }
 
