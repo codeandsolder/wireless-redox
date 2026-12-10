@@ -240,8 +240,11 @@ network_command() (
     # Conditional chain prevents a transfer when any setting fails,
     # and prevents bootm from consuming stale RAM on TFTP failure.
     # bootipq is reached whenever bootm returns or the chain fails.
+    # The exact Hush executor copies the running command string. Restore
+    # bootcmd in memory before bootipq's original bootfail save dispatch;
+    # the physical negative control must verify this persists.
     command='if setenv ipaddr 192.168.76.1 && setenv serverip 192.168.76.2 && setenv netmask 255.255.255.0 && setenv netretry no && setenv tftptimeout 1000 && setenv tftptimeoutcountmax 1 && setenv autostart no && tftpboot 0x44000000 wave7-native-coldboot-404.itb; then bootm 0x44000000; fi; '
-    printf '%s%sbootipq\n' "$command" "$restore"
+    printf '%s%ssetenv bootcmd bootipq; bootipq\n' "$command" "$restore"
 )
 network_plan() (
     local raw=$1 actual=$2 out=$3 original command scratch
@@ -376,7 +379,7 @@ HASHES
     cat >"$temp/command-test" <<'COMMAND_TEST'
 #!/usr/bin/env bash
 set -u
-declare -A vars=([ipaddr]=192.168.10.10)
+declare -A vars=([ipaddr]=192.168.10.10 [bootcmd]=trial)
 setenv() {
     if [[ $mode == setup-fail && $1 == autostart && ${2-} == no ]]; then
         return 1
@@ -398,11 +401,14 @@ tftpboot() {
 bootm() {
     [[ $1 == 0x44000000 ]] || exit 99
     printf 'BOOTM\n'
-    if [[ $mode == transferred ]]; then exit 0; fi
+    if [[ $mode == transferred ]]; then
+        [[ ${vars[bootcmd]} == trial ]] || exit 99
+        exit 0
+    fi
     return 1
 }
 bootipq() {
-    [[ ${vars[ipaddr]} == 192.168.10.10 && ${#vars[@]} == 1 ]] || exit 99
+    [[ ${vars[ipaddr]} == 192.168.10.10 && ${vars[bootcmd]} == bootipq && ${#vars[@]} == 2 ]] || exit 99
     printf 'STOCK\n'
 }
 mode=$1
