@@ -674,8 +674,25 @@ pub(crate) fn prepare_mpdu<K: AsRef<[u8]>>(
     })
 }
 
-// Keep allocation-free single-MSDU admission and aggregate scratch in
-// distinct codegen frames. The original packet owners remain borrowed.
+// Keep cryptographic admission's transient normalization and replay state
+// out of the frame holding the original scatter-view storage.
+#[inline(never)]
+fn admit_views<'a, K: AsRef<[u8]>>(
+    registry: &Registry<'_>,
+    parts: &[Part<'a>],
+    tables: &mut KeyTables<'_, K>,
+    policy: Policy,
+    michael: &mut impl MichaelVerifier<K>,
+    output: &mut [Option<wireless_ath12k::rx_decap::Received<'a>>],
+) -> core::result::Result<Admitted, DeliveryError> {
+    Ok(rx_admission::admit(
+        registry, parts, tables, policy, michael, output,
+    )?)
+}
+
+// The queued owner remains in the caller until all borrowed staging has
+// completed. Do not copy its captured binding into the admission frame.
+#[inline(never)]
 fn admit_packets<K: AsRef<[u8]>>(
     packets: &[Queued],
     registry: &Registry<'_>,
@@ -685,8 +702,8 @@ fn admit_packets<K: AsRef<[u8]>>(
     format: AggregateFormat,
     destination: &Destination<'_>,
 ) -> core::result::Result<(Admitted, KVec<Delivery>), DeliveryError> {
-    if let [packet] = packets {
-        admit_single(
+    match packets {
+        [packet] => admit_single(
             packet,
             registry,
             tables,
@@ -694,9 +711,8 @@ fn admit_packets<K: AsRef<[u8]>>(
             michael,
             format,
             destination,
-        )
-    } else {
-        admit_aggregate(
+        ),
+        _ => admit_multiple(
             packets,
             registry,
             tables,
@@ -704,10 +720,11 @@ fn admit_packets<K: AsRef<[u8]>>(
             michael,
             format,
             destination,
-        )
+        ),
     }
 }
 
+// Single MSDU scratch never overlaps the aggregate allocation path.
 #[inline(never)]
 fn admit_single<K: AsRef<[u8]>>(
     packet: &Queued,
@@ -718,23 +735,26 @@ fn admit_single<K: AsRef<[u8]>>(
     format: AggregateFormat,
     destination: &Destination<'_>,
 ) -> core::result::Result<(Admitted, KVec<Delivery>), DeliveryError> {
+    // Ordinary single-MSDU traffic does not allocate admission scratch.
     let mut slices = [&[][..]; WINDOWS];
     let parts = [packet.part(&mut slices)?];
     let mut output = [None];
-    let admitted = rx_admission::admit(registry, &parts, tables, policy, michael, &mut output)?;
+    let admitted = admit_views(registry, &parts, tables, policy, michael, &mut output)?;
     let protected = matches!(&admitted, Admitted::Protected(_));
-    let frames = stage_received(
-        core::slice::from_ref(packet),
-        &mut output,
-        format,
-        destination,
-        protected,
-    )?;
-    Ok((admitted, frames))
+    Ok((
+        admitted,
+        stage_received(
+            core::slice::from_ref(packet),
+            &mut output,
+            format,
+            destination,
+            protected,
+        )?,
+    ))
 }
 
 #[inline(never)]
-fn admit_aggregate<K: AsRef<[u8]>>(
+fn admit_multiple<K: AsRef<[u8]>>(
     packets: &[Queued],
     registry: &Registry<'_>,
     tables: &mut KeyTables<'_, K>,
@@ -758,10 +778,12 @@ fn admit_aggregate<K: AsRef<[u8]>>(
             .push(packet.part(storage)?, GFP_ATOMIC)
             .map_err(|_| ENOMEM)?;
     }
-    let admitted = rx_admission::admit(registry, &parts, tables, policy, michael, &mut output)?;
+    let admitted = admit_views(registry, &parts, tables, policy, michael, &mut output)?;
     let protected = matches!(&admitted, Admitted::Protected(_));
-    let frames = stage_received(packets, &mut output, format, destination, protected)?;
-    Ok((admitted, frames))
+    Ok((
+        admitted,
+        stage_received(packets, &mut output, format, destination, protected)?,
+    ))
 }
 
 // Delivery consumes normalized scatter views independently of admission

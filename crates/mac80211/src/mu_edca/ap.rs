@@ -214,14 +214,25 @@ impl Authority {
         Ok(publication)
     }
 
+    /// Last confirmed generation beneath this exact outstanding transaction.
+    /// Use for staging against the original immutable physical/beacon state,
+    /// not to reopen adaptation admission while a transaction is pending.
+    ///
+    /// # Errors
+    /// Foreign or retired publication, closed or uncertain authority.
+    pub fn pending_base(&self, publication: Publication) -> Result<Option<Publication>> {
+        if self.closed || self.uncertain || self.pending.is_none_or(|(p, _)| p != publication) {
+            return Err(Error::Stale);
+        }
+        Ok(self.applied)
+    }
+
     /// Recheck the staged publication before physical visibility.
     ///
     /// # Errors
     /// Wrong or closed owner or nonmonotonic clock.
     pub fn validate(&mut self, publication: Publication, at: Stamp) -> Result<()> {
-        if self.closed || self.uncertain || self.pending.is_none_or(|(p, _)| p != publication) {
-            return Err(Error::Stale);
-        }
+        let _ = self.pending_base(publication)?;
         elapsed(at, self.time)?;
         self.time = at;
         Ok(())

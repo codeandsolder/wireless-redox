@@ -10,6 +10,107 @@ const __LOG_PREFIX: &[u8] = b"wireless_redox_probe\0";
 #[path = "../adapter/ce.rs"]
 mod ce;
 
+// Instantiate the optional MU-EDCA adapter against the original CE, AP
+// lifecycle and private template storage. Never execute in the probe.
+mod mu_edca_codegen {
+    use super::{
+        ap_control::TemplateBytes, ath12k_production::mu_edca_feedback as native, data_vdev,
+    };
+    use core::num::NonZeroU64;
+    use wireless_ath12k::{
+        mu_edca_feedback::{Binding, Candidate, Error, Observation, Source},
+        transport::RadioReady,
+        vdev::Snapshot,
+    };
+    use wireless_cfg80211::runtime::ap::Binding as Registration;
+    use wireless_mac80211::{
+        ap::lifecycle::{ApLink, Ticket},
+        mu_edca::{Outcome, ap},
+        telemetry::Stamp,
+    };
+
+    type Link = ApLink<(), TemplateBytes>;
+
+    #[used]
+    static SOURCE: fn(RadioReady, Stamp) -> Source = native::source;
+
+    fn capture(
+        source: &mut Source,
+        delivery: native::Delivery<'_>,
+        candidates: &[Candidate<'_>],
+        emit: fn(Observation),
+    ) -> Result<bool, Error> {
+        native::capture(source, delivery, candidates.iter().copied(), emit)
+    }
+
+    #[used]
+    static CAPTURE: fn(
+        &mut Source,
+        native::Delivery<'_>,
+        &[Candidate<'_>],
+        fn(Observation),
+    ) -> Result<bool, Error> = capture;
+
+    #[used]
+    static NEW: fn(
+        Binding,
+        Registration,
+        data_vdev::Binding,
+        &Link,
+        ap::Config,
+        Stamp,
+    ) -> Result<native::Link, native::Failure> = native::Link::new::<()>;
+
+    #[used]
+    static CANDIDATE: for<'a> fn(&'a native::Link, &Link, &'a Snapshot) -> Option<Candidate<'a>> =
+        native::Link::candidate::<()>;
+
+    #[used]
+    static RESERVE: fn(
+        &mut native::Link,
+        &mut Link,
+        Observation,
+        Stamp,
+        NonZeroU64,
+    ) -> Result<Option<native::Update>, native::Failure> = native::Link::reserve::<()>;
+
+    #[used]
+    static VALIDATE: fn(
+        &mut native::Link,
+        &Link,
+        &native::Update,
+        Stamp,
+    ) -> Result<(), native::Failure> = native::Link::validate::<()>;
+
+    #[used]
+    static FINISH: fn(
+        &mut native::Link,
+        &Link,
+        &native::Update,
+        Ticket,
+        Outcome,
+        Stamp,
+    ) -> Result<(), native::Failure> = native::Link::finish::<()>;
+
+    #[used]
+    static AUTHORITY: fn(&mut native::Link) -> &mut wireless_ath12k::mu_edca_feedback::Owner =
+        native::Link::authority;
+
+    #[used]
+    static PUBLICATION: fn(&native::Update) -> ap::Publication = native::Update::publication;
+
+    #[used]
+    static TICKET: fn(&native::Update) -> Ticket = native::Update::ticket;
+
+    #[used]
+    static REPORT_FAILURE: fn(native::Failure) = |failure| match failure {
+        native::Failure::Kernel(error) => kernel::pr_err!("MU-EDCA kernel: {:?}\n", error),
+        native::Failure::Feedback(error) => kernel::pr_err!("MU-EDCA feedback: {:?}\n", error),
+        native::Failure::Ap(error) => kernel::pr_err!("MU-EDCA AP: {:?}\n", error),
+    };
+
+}
+
 #[allow(dead_code, reason = "compile-only shared kernel crypto qualification")]
 #[path = "../adapter/crypto.rs"]
 mod crypto;
@@ -326,6 +427,55 @@ mod startup_codegen {
         firmware_boot::HostSettings, htc_ingress, qmi_session::Identity,
         qmi_target::TargetResponse, transport::BootIdentity,
     };
+
+    mod calibration_codegen {
+        use super::htc::calibration_cache as cal;
+        use super::{BootIdentity, Controller, Result, streaming};
+        use core::result::Result as Outcome;
+        use wireless_ath12k::{
+            calibration_cache::{
+                Context,
+                exchange::{Progress, owner},
+            },
+            diagnostic_catalog::Profile,
+            htc_ingress::Event,
+        };
+        #[used]
+        static ALLOCATE: fn(BootIdentity, Profile) -> Result<cal::Exchange> = cal::allocate;
+        #[used]
+        static PREPARE: fn(
+            &Controller,
+            &mut cal::Exchange,
+            Context,
+        ) -> Outcome<cal::Mapped, cal::PrepareFailure> = cal::prepare;
+        #[used]
+        static PUBLISH: fn(
+            &Controller,
+            &super::super::service::Hif<Controller>,
+            &mut cal::Exchange,
+            &mut cal::Mapped,
+        ) -> Outcome<bool, cal::OperationFailure> = cal::publish;
+        #[used]
+        static CANCEL: fn(
+            &Controller,
+            &mut cal::Exchange,
+            &mut cal::Mapped,
+        ) -> Outcome<(), cal::OperationFailure> = cal::cancel;
+        #[used]
+        static CANCEL_UNMAPPED: fn(
+            &Controller,
+            &mut cal::Exchange,
+            cal::Unmapped,
+        ) -> Outcome<(), cal::UnmappedFailure> = cal::cancel_unmapped;
+        #[used]
+        static OBSERVE: fn(
+            &mut cal::Exchange,
+            BootIdentity,
+            Context,
+            Event,
+            &streaming::CpuPacket,
+        ) -> Outcome<Progress, owner::Error> = cal::observe;
+    }
 
     struct ProbeProtocol;
     impl super::datapath::Sink<super::tx_skb::Owner<()>> for ProbeProtocol {
