@@ -703,3 +703,81 @@ fn physical_reset_requires_both_original_boots() -> Result<(), String> {
         Ok(())
     })
 }
+
+#[test]
+fn ambiguous_published_deadline_cannot_be_revived_by_a_later_valid_clock() -> Result<(), String> {
+    with_links(|registry, old, new| {
+        let invalid = [
+            Stamp {
+                clock: Clock {
+                    domain: TWO,
+                    ..CLOCK
+                },
+                ticks: 105,
+            },
+            stamp(99),
+        ];
+        for now in invalid {
+            let mut owner = checked(Owner::new(ONE, registry, old))?;
+            let ticket = begin(&mut owner, registry, new)?;
+            ready(&mut owner, registry, ticket, old, new)?;
+            let mut installed = false;
+            assert_eq!(
+                owner.commit(ticket, registry, now, |_| {
+                    installed = true;
+                    Ok(())
+                }),
+                Err(Error::Clock)
+            );
+            assert_eq!(owner.phase(), Phase::Recovery);
+            assert_eq!(
+                owner.commit(ticket, registry, stamp(106), |_| {
+                    installed = true;
+                    Ok(())
+                }),
+                Err(Error::State)
+            );
+            assert!(!installed);
+            assert_eq!(owner.admitted(registry), None);
+            checked(owner.restored(ticket, registry, |_| Ok(())))?;
+            assert_eq!(owner.admitted(registry), Some(old));
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn contradictory_firmware_result_invalidates_original_success() -> Result<(), String> {
+    with_links(|registry, old, new| {
+        let mut owner = checked(Owner::new(ONE, registry, old))?;
+        let ticket = begin(&mut owner, registry, new)?;
+        checked(owner.published(ticket, stamp(101)))?;
+        checked(owner.indicate(ticket, boot(2), IND, stamp(102)))?;
+        data_fences(&mut owner, ticket, old, new)?;
+        let mut response = Some(checked(owner.response(ticket, registry, None, stamp(103)))?);
+        checked(owner.response_published(&mut response))?;
+        checked(owner.complete(ticket, OLD.vif, completion(&GOOD)?, stamp(104)))?;
+
+        let mut bad = GOOD;
+        bad[22] = 16;
+        assert_eq!(
+            owner.complete(ticket, OLD.vif, completion(&bad)?, stamp(105)),
+            Err(Error::Duplicate)
+        );
+        assert_eq!(owner.phase(), Phase::Recovery);
+        event_fences(&mut owner, ticket, old, new)?;
+        let mut installed = false;
+        assert_eq!(
+            owner.commit(ticket, registry, stamp(106), |_| {
+                installed = true;
+                Ok(())
+            }),
+            Err(Error::State)
+        );
+        assert!(!installed);
+        assert_eq!(owner.admitted(registry), None);
+        checked(owner.restored(ticket, registry, |_| Ok(())))?;
+        assert_eq!(owner.admitted(registry), Some(old));
+        Ok(())
+    })
+}

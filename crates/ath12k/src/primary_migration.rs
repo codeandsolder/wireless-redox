@@ -384,14 +384,18 @@ impl Pending {
     }
 
     fn expired(&mut self, now: Stamp) -> Result<(), Error> {
-        let age = now.elapsed_ns(self.started).ok_or(Error::Clock)?;
-        if age >= self.timeout_ns.get() {
-            if self.phase != Phase::Prepared {
-                self.phase = Phase::Recovery;
-            }
-            return Err(Error::Timeout);
+        let result = match now.elapsed_ns(self.started) {
+            Some(age) if age < self.timeout_ns.get() => Ok(()),
+            Some(_) => Err(Error::Timeout),
+            None => Err(Error::Clock),
+        };
+        // Once firmware may have acted, an unprovable deadline is as
+        // terminal as an elapsed one. A later valid clock must not revive
+        // the transaction or make previously collected receipts committable.
+        if result.is_err() && self.phase != Phase::Prepared {
+            self.phase = Phase::Recovery;
         }
-        Ok(())
+        result
     }
 
     const fn data_fenced(&self) -> bool {
@@ -676,7 +680,13 @@ impl Owner {
             .find(|s| Some(s.mld) == p.old.mld)
             .ok_or(Error::Identity)?;
         p.expired(now)?;
-        if p.status.is_some() {
+        if let Some(original) = p.status {
+            // Duplicate identical observations cannot advance ownership.
+            // Conflicting terminal results make the actual firmware state
+            // uncertain, even if the first result reported success.
+            if original.code != s.code {
+                p.phase = Phase::Recovery;
+            }
             return Err(Error::Duplicate);
         }
         p.status = Some(s);
