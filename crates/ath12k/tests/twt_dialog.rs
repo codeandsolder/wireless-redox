@@ -521,6 +521,7 @@ fn pause_resume(
         services,
         binding,
         pause.ticket,
+        0,
         Command::Pause,
     ))?;
     let failure = completion(5, 0xdf, 11);
@@ -559,6 +560,7 @@ fn pause_resume(
         services,
         binding,
         resume.ticket,
+        0,
         Command::Resume {
             offset_us: 8192,
             size: NextTwt::Bits64,
@@ -592,6 +594,7 @@ fn terminate(
         services,
         binding,
         term.ticket,
+        0,
         Command::Delete {
             persistence: 0,
             broadcast: false,
@@ -665,6 +668,7 @@ fn shared_owner_counteroffer_uncertainty_and_exact_lifetimes() -> TestResult {
                 &Services::default(),
                 binding,
                 pending.ticket,
+                0,
                 Command::Add(ADD)
             ),
             Err(Error::Unsupported)
@@ -675,6 +679,7 @@ fn shared_owner_counteroffer_uncertainty_and_exact_lifetimes() -> TestResult {
             &services,
             binding,
             pending.ticket,
+            0,
             Command::Add(ADD),
         ))?;
         assert_eq!(prepared.dialog(), DIALOG); // IEEE flow 5 is not firmware dialog 0.
@@ -760,6 +765,7 @@ fn deleted_peer_cannot_publish_or_complete_old_dialog() -> TestResult {
             &services,
             binding,
             pending.ticket,
+            0,
             Command::Add(ADD),
         ))?;
         checked(registry.begin_delete(binding.route().link))?;
@@ -803,6 +809,7 @@ fn reassociation_cannot_revalidate_old_dialog_on_same_firmware_mapping() -> Test
             &services,
             binding,
             pending.ticket,
+            0,
             Command::Add(ADD),
         ))?;
         let link = binding.route().link;
@@ -834,6 +841,7 @@ fn reassociation_cannot_revalidate_old_dialog_on_same_firmware_mapping() -> Test
                 &services,
                 binding,
                 pending.ticket,
+                0,
                 Command::Add(ADD)
             ),
             Err(Error::Stale)
@@ -883,6 +891,7 @@ fn fixed_only_success_needs_independent_evidence_and_rejection_is_explicit() -> 
                 &services,
                 bad_protection,
                 p.ticket,
+                0,
                 Command::Add(ADD)
             ),
             Err(Error::Parameter)
@@ -893,6 +902,7 @@ fn fixed_only_success_needs_independent_evidence_and_rejection_is_explicit() -> 
             &services,
             binding,
             p.ticket,
+            0,
             Command::Add(ADD),
         ))?;
         let failure = completion(3, 0xdd, 7);
@@ -925,6 +935,7 @@ fn fixed_only_success_needs_independent_evidence_and_rejection_is_explicit() -> 
             &services,
             binding,
             next.ticket,
+            0,
             Command::Add(ADD),
         ))?;
         checked(prepared.complete(

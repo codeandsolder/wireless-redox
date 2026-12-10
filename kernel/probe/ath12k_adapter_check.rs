@@ -750,6 +750,34 @@ mod startup_codegen {
     > = Group::start_once;
     type Owner = hif_start::Owner<ProbeProtocol>;
     type Controller = htc::Controller<ProbeProtocol>;
+    type TwtDialogs = wireless_ath12k::twt_dialog::owner::Dialogs<[wireless_ath12k::twt_dialog::owner::DialogSlot; 2]>;
+    type TwtAuthority = wireless_mac80211::twt::Authority<[wireless_mac80211::twt::Slot; 2]>;
+    #[used]
+    static TWT_DIALOG_PREPARE: fn(
+        &Controller,
+        &TwtDialogs,
+        &TwtAuthority,
+        wireless_ath12k::twt_dialog::owner::Submission,
+    ) -> core::result::Result<htc::Pending, htc::PrepareError> =
+        Controller::prepare_twt_dialog;
+    #[used]
+    static TWT_DIALOG_PUBLISH: fn(
+        &Controller,
+        &super::service::Hif<Controller>,
+        &mut htc::Pending,
+        &mut TwtDialogs,
+        &TwtAuthority,
+    ) -> core::result::Result<bool, htc::PublishError> =
+        Controller::publish_twt_dialog;
+    #[used]
+    static TWT_DIALOG_COMPLETE: fn(
+        &Controller,
+        &mut TwtDialogs,
+        &mut TwtAuthority,
+        wireless_ath12k::twt_dialog::owner::Observation,
+        wireless_mac80211::twt::Completion,
+    ) -> core::result::Result<(), htc_ingress::Error> =
+        Controller::complete_twt_dialog;
     #[used]
     static TWT_RADIO_PREPARE: fn(
         &Controller,

@@ -23,7 +23,7 @@ use wireless_ath12k::{
     htc_ingress::{self, Event, Ingress},
     htt, key_program, mgmt_tx, peer, qmi_session, regulatory, regulatory_policy, ring_io, scan,
     transport::{self, BootIdentity, ControlTicket, Reservation, RetirementError, VifTarget},
-    vdev, wmi_key, wmi_regulatory, wmi_vdev,
+    twt_dialog::owner as twt_owner, vdev, wmi_key, wmi_regulatory, wmi_vdev,
 };
 
 use super::{
@@ -130,6 +130,7 @@ pub(crate) enum Ticket {
     Vdev(vdev::Ticket),
     Peer(peer::Ticket),
     TwtRadio(ControlTicket),
+    TwtDialog(ControlTicket),
 }
 
 /// A unique mapped but unpublished HTC packet, with the original credit
@@ -724,6 +725,91 @@ impl<P: Protocol> Controller<P> {
         }
         transport.twt_radio_timeout(ticket).map_err(htc_ingress::Error::Transport)?;
         Ok(true)
+    }
+
+    /// Map an original dialog reservation from its shared action owner.
+    /// The caller serializes the original authority outside IRQ locks.
+    pub(crate) fn prepare_twt_dialog<S, A>(
+        &self,
+        dialogs: &twt_owner::Dialogs<S>,
+        authority: &wireless_mac80211::twt::Authority<A>,
+        submission: twt_owner::Submission,
+    ) -> core::result::Result<Pending, PrepareError>
+    where
+        S: AsRef<[twt_owner::DialogSlot]> + AsMut<[twt_owner::DialogSlot]>,
+        A: AsRef<[wireless_mac80211::twt::Slot]> + AsMut<[wireless_mac80211::twt::Slot]>,
+    {
+        let (pipe, frame) = self.shared.peers.with_peers(|peers| {
+            let peers = peers.ok_or(transport::Error::PeerRegistryRequired)?;
+            let mut ingress = self.shared.ingress.lock();
+            self.admission()?;
+            let transport = ingress.transport_mut()?;
+            let ready = transport.radio_ready().ok_or(transport::Error::RadioNotReady)?;
+            let pipe = transport.binding(ready.plan().endpoint())
+                .ok_or(transport::Error::UnboundEndpoint)?.tx_pipe;
+            Ok::<_, PrepareError>((pipe, transport.prepare_twt_dialog(dialogs, authority, peers, submission)?))
+        })?;
+        let ticket = frame.ticket();
+        let mapped = self.map(frame.bytes());
+        self.finish_mapping(pipe, Some(Ticket::TwtDialog(ticket)), frame.into_reservation(), mapped)
+    }
+
+    /// Hold the original upper authority borrow, group peer registry and
+    /// ingress through CE commit. Generic publication cannot consume a
+    /// mapped TWT dialog command without this scoped authorization.
+    pub(crate) fn publish_twt_dialog<S, A>(
+        &self,
+        hif: &Hif<Self>,
+        pending: &mut Pending,
+        dialogs: &mut twt_owner::Dialogs<S>,
+        authority: &wireless_mac80211::twt::Authority<A>,
+    ) -> core::result::Result<bool, PublishError>
+    where
+        S: AsRef<[twt_owner::DialogSlot]> + AsMut<[twt_owner::DialogSlot]>,
+        A: AsRef<[wireless_mac80211::twt::Slot]> + AsMut<[wireless_mac80211::twt::Slot]>,
+    {
+        if pending.identity.boot != self.shared.boot {
+            return Err(PublishError::WrongBoot);
+        }
+        if pending.send.is_none() {
+            return Err(PublishError::AlreadyPublished);
+        }
+        let Some(Ticket::TwtDialog(ticket)) = pending.ticket else {
+            return Err(PublishError::Ingress(htc_ingress::Error::Transport(transport::Error::InvalidReservation)));
+        };
+        self.shared.peers.with_peers(|peers| {
+            let peers = peers.ok_or(PublishError::Ingress(htc_ingress::Error::Transport(transport::Error::PeerRegistryRequired)))?;
+            let mut ingress = self.shared.ingress.lock();
+            self.admission().map_err(PublishError::Ingress)?;
+            let transport = ingress.transport_mut().map_err(PublishError::Ingress)?;
+            transport.publish_twt_dialog(dialogs, authority, peers, ticket, |transport, peers| {
+                hif.submit(pending.identity, transport, core::slice::from_mut(&mut pending.send), Some(peers))
+                    .map(|count| count != 0)
+                    .map_err(PublishError::Ring)
+            }).map_err(|error| PublishError::Ingress(htc_ingress::Error::Transport(error)))?
+        })
+    }
+
+    /// Join an exact original ingress observation with independently
+    /// qualified negotiation/installation evidence under the same owner.
+    pub(crate) fn complete_twt_dialog<S, A>(
+        &self,
+        dialogs: &mut twt_owner::Dialogs<S>,
+        authority: &mut wireless_mac80211::twt::Authority<A>,
+        observation: twt_owner::Observation,
+        outcome: wireless_mac80211::twt::Completion,
+    ) -> core::result::Result<(), htc_ingress::Error>
+    where
+        S: AsRef<[twt_owner::DialogSlot]> + AsMut<[twt_owner::DialogSlot]>,
+        A: AsRef<[wireless_mac80211::twt::Slot]> + AsMut<[wireless_mac80211::twt::Slot]>,
+    {
+        self.shared.peers.with_peers(|peers| {
+            let peers = peers.ok_or(htc_ingress::Error::Transport(transport::Error::PeerRegistryRequired))?;
+            let mut ingress = self.shared.ingress.lock();
+            self.admission()?;
+            ingress.transport_mut()?.complete_twt_dialog(dialogs, authority, peers, observation, outcome)
+                .map_err(htc_ingress::Error::Transport)
+        })
     }
 
     /// Read the published monitor mode, without claiming firmware ACK.

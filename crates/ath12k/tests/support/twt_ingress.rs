@@ -48,6 +48,7 @@ fn twt_ingress_distinguishes_ack_completion_and_unsequenced_notification() -> Re
             radio,
             payload: actual,
             poll_tx_pipe,
+            ..
         } = check(transport.receive(PIPE.boot, 2, &packet, None))?
         else {
             return Err("TWT not routed".into());
@@ -191,9 +192,8 @@ const fn radio_enable() -> twt_dialog::RadioCommand {
     })
 }
 
-fn twt_runtime() -> Result<(Transport, Endpoint), String> {
-    use super::TX_PIPE;
-    let (mut transport, wmi) = htc_transport(PIPE.boot, TX_PIPE.pipe)?;
+fn twt_runtime(pipe: u8) -> Result<(Transport, Endpoint), String> {
+    let (mut transport, wmi) = htc_transport(PIPE.boot, pipe)?;
     // The WMI extension advertises service 152 in the original boot.
     let services = wire(3, 559, &[128, 1 << 24, 0, 0, 0])?;
     check(transport.receive(PIPE.boot, 2, &wmi_fixture::htc_event(wmi, &services)?, None))?;
@@ -229,7 +229,7 @@ fn twt_radio_result_is_owned_by_original_ce_publication() -> Result<(), String> 
         transport::TwtRadioPhase as Phase,
     };
 
-    let (mut transport, endpoint) = twt_runtime()?;
+    let (mut transport, endpoint) = twt_runtime(TX_PIPE.pipe)?;
     let phase = Phase::Inactive;
     let enable = radio_enable();
     assert_eq!(transport.twt_radio_phase(), phase);
@@ -356,4 +356,501 @@ fn twt_radio_enable_requires_actual_advertised_service() -> Result<(), String> {
         wireless_ath12k::transport::TwtRadioPhase::Inactive
     );
     Ok(())
+}
+
+mod dialog_publication {
+    use super::super::{
+        Backend, HTC_PIPE, buffer, initialize, mapped_association_peer, program_vdev_runtime,
+        publish_vdev_start, regulatory_fixture, vdev_create, vdev_response, with_peer_registry,
+    };
+    use super::*;
+    use core::num::NonZeroU64;
+    use wireless_ath12k::{
+        ce_owner::{HtcSend, IoError, OwnerSlot, Tx},
+        peer::{self, Registry},
+        transport::{ControlTicket, VifTarget},
+        twt_dialog::{
+            Add, Binding, Command, Dialog, Protection, Role,
+            owner::{DialogSlot, Dialogs, Observation, Submission},
+        },
+        vdev,
+        wmi::MessageId,
+        wmi_assoc::{Association, MAX_BYTES},
+        wmi_vdev,
+    };
+    use wireless_mac80211::{
+        telemetry::{Clock, Scope, Stamp},
+        twt::{
+            Action, Agreement, Announcement, Applied, Authority, Completion, Features, Flow, Key,
+            Owner, Recurrence, Schedule, Slot, State,
+        },
+    };
+
+    type Test<T = ()> = Result<T, String>;
+    type DialogOwner = Dialogs<[DialogSlot; 4]>;
+    type Agreements = Authority<[Slot; 2]>;
+
+    const fn nz(value: u64) -> NonZeroU64 {
+        match NonZeroU64::new(value) {
+            Some(value) => value,
+            None => NonZeroU64::MIN,
+        }
+    }
+
+    const HOST: Clock = Clock {
+        domain: nz(100),
+        hz: nz(1_000_000_000),
+    };
+    const TSF: Clock = Clock {
+        domain: nz(101),
+        hz: nz(1_000_000),
+    };
+    const EPOCH: NonZeroU64 = nz(102);
+    const SUPPORT: Features = Features::INDIVIDUAL
+        .union(Features::IMPLICIT)
+        .union(Features::ANNOUNCED)
+        .union(Features::FIRMWARE)
+        .union(Features::TRIGGER)
+        .union(Features::TERMINATE)
+        .union(Features::PAUSE)
+        .union(Features::RESUME);
+    const ADD: Add = Add {
+        interval_us: 8192,
+        mantissa: 32,
+        duration_us: 1024,
+        offset_us: 0,
+        flags: 0x200,
+        persistence: 0,
+        recommendation: 0,
+        tolerance: [0; 4],
+        tsf: 0x1234_5678_9abc_def0,
+        tail: [0; 4],
+    };
+
+    struct Fixture {
+        transport: Transport,
+        endpoint: Endpoint,
+        binding: Binding,
+        scope: Scope,
+        agreement: Agreement,
+        dialogs: DialogOwner,
+        authority: Agreements,
+    }
+
+    fn station_vif(
+        transport: &mut Transport,
+        endpoint: Endpoint,
+        peers: &mut Registry<'_>,
+    ) -> Test<VifTarget> {
+        let vif = check(transport.allocate_vdev())?;
+        let vdev::Command::Create(mut create) = vdev_create(vif) else {
+            return Err("create fixture".into());
+        };
+        create.kind = wmi_vdev::Kind::Station;
+        let frame = check(transport.prepare_vdev(vdev::Command::Create(create), Some(peers)))?;
+        let reservation = frame.into_reservation();
+        let credits = reservation.credits();
+        check(transport.published(reservation, Some(peers)))?;
+        regulatory_fixture::credits(transport, endpoint, credits)?;
+        publish_vdev_start(transport, vif, endpoint)?;
+        regulatory_fixture::credits(transport, endpoint, 1)?;
+        Ok(vif)
+    }
+
+    fn associated(
+        transport: &mut Transport,
+        endpoint: Endpoint,
+        peers: &mut Registry<'_>,
+        vif: VifTarget,
+    ) -> Test<Binding> {
+        let link = mapped_association_peer(transport, peers, vif)?;
+        regulatory_fixture::credits(transport, endpoint, 1)?;
+        let parameters = Association {
+            nss: 1,
+            new_assoc: true,
+            ..Association::default()
+        };
+        let frame = check(transport.prepare_peer(
+            peers,
+            peer::Command::Associate {
+                link,
+                parameters: &parameters,
+            },
+            &mut [0; MAX_BYTES],
+        ))?;
+        let reservation = frame.into_reservation();
+        let credits = reservation.credits();
+        check(transport.published(reservation, Some(peers)))?;
+        regulatory_fixture::credits(transport, endpoint, credits)?;
+        let confirmation = vdev_response(
+            endpoint,
+            MessageId::PEER_ASSOCIATED,
+            434,
+            &[vif.vdev, 2, 0x0100],
+        )?;
+        check(transport.receive(PIPE.boot, 2, &confirmation, Some(peers)))?;
+        check(peers.activate(link))?;
+        let route = check(peers.live_link(link))?;
+        let up = check(transport.prepare_vdev(
+            vdev::Command::Up(wmi_vdev::Up {
+                target: vif,
+                aid: 1,
+                bssid: route.spec.address,
+                non_transmitting: None,
+            }),
+            Some(peers),
+        ))?;
+        let reservation = up.into_reservation();
+        let credits = reservation.credits();
+        check(transport.published(reservation, Some(peers)))?;
+        regulatory_fixture::credits(transport, endpoint, credits)?;
+        let scope = Scope {
+            device: nz(110),
+            radio: nz(111),
+            interface: Some(vif.incarnation),
+            link: Some(link.generation()),
+            peer: Some(route.station.generation()),
+        };
+        check(Binding::new(
+            peers,
+            route,
+            scope,
+            Role::Requester,
+            Protection {
+                command_set: true,
+                event_set: true,
+            },
+        ))
+    }
+
+    impl Fixture {
+        fn new(peers: &mut Registry<'_>) -> Test<Self> {
+            let (transport, endpoint) = twt_runtime(HTC_PIPE.pipe)?;
+            let (mut transport, endpoint) = program_vdev_runtime(transport, endpoint)?;
+            let vif = station_vif(&mut transport, endpoint, peers)?;
+            let binding = associated(&mut transport, endpoint, peers, vif)?;
+            let route = binding.route();
+            let scope = Scope {
+                device: nz(110),
+                radio: nz(111),
+                interface: Some(vif.incarnation),
+                link: Some(route.link.generation()),
+                peer: Some(route.station.generation()),
+            };
+            let agreement = Agreement {
+                schedule: check(Schedule::new(
+                    Stamp {
+                        clock: TSF,
+                        ticks: ADD.tsf,
+                    },
+                    nz(8192),
+                    nz(1024),
+                    Recurrence::Implicit,
+                ))?,
+                owner: Owner::Firmware,
+                announcement: Announcement::Announced,
+                triggered: true,
+                protected: false,
+            };
+            let frame = check(transport.prepare_twt_radio(radio_enable()))?;
+            let reservation = frame.into_reservation();
+            let credits = reservation.credits();
+            check(transport.published(reservation, None))?;
+            regulatory_fixture::credits(&mut transport, endpoint, credits)?;
+            radio_result(&mut transport, endpoint, true, 0)?;
+            Ok(Self {
+                transport,
+                endpoint,
+                binding,
+                scope,
+                agreement,
+                dialogs: check(Dialogs::new(vif.radio, EPOCH, [DialogSlot::EMPTY; 4]))?,
+                authority: check(Authority::new(EPOCH, HOST, [Slot::EMPTY; 2]))?,
+            })
+        }
+
+        fn setup(&mut self, peers: &Registry<'_>, flow: u8, now: u64) -> Test<Submission> {
+            let pending = check(self.authority.setup(
+                check(Key::new(self.scope, Flow::Individual(flow)))?,
+                self.agreement,
+                SUPPORT,
+                Stamp {
+                    clock: HOST,
+                    ticks: now,
+                },
+                nz(1000),
+            ))?;
+            let services = self
+                .transport
+                .phy_capabilities()
+                .ok_or("capabilities")?
+                .services;
+            check(self.dialogs.reserve(
+                &self.authority,
+                peers,
+                &services,
+                self.binding,
+                pending.ticket,
+                Command::Add(ADD),
+            ))
+        }
+
+        fn prepare(
+            &mut self,
+            peers: &Registry<'_>,
+            submission: Submission,
+        ) -> Test<(ControlTicket, [Option<HtcSend<u32>>; 1])> {
+            let frame = check(self.transport.prepare_twt_dialog(
+                &self.dialogs,
+                &self.authority,
+                peers,
+                submission,
+            ))?;
+            let ticket = frame.ticket();
+            let len = check(u16::try_from(frame.bytes().len()))?;
+            assert_eq!(frame.bytes()[20..26], submission.dialog().peer);
+            let owner = u32::from(submission.dialog().id) + 1;
+            Ok((
+                ticket,
+                [Some(HtcSend {
+                    buffer: buffer(owner, len)?.ok_or("buffer")?,
+                    reservation: frame.into_reservation(),
+                })],
+            ))
+        }
+
+        fn observe(
+            &mut self,
+            dialog: Dialog,
+            id: u32,
+            tag: u16,
+            tail: &[u32],
+        ) -> Test<Observation> {
+            let mut words = vec![
+                dialog.vdev,
+                u32::from_le_bytes([
+                    dialog.peer[0],
+                    dialog.peer[1],
+                    dialog.peer[2],
+                    dialog.peer[3],
+                ]),
+                u32::from(u16::from_le_bytes([dialog.peer[4], dialog.peer[5]])),
+                u32::from(dialog.id),
+            ];
+            words.extend_from_slice(tail);
+            let payload = wire(id, tag, &words)?;
+            let packet = wmi_fixture::htc_event(self.endpoint, &payload)?;
+            let Inbound::Twt {
+                observation: Some(observation),
+                ..
+            } = check(self.transport.receive(PIPE.boot, 2, &packet, None))?
+            else {
+                return Err("original observation".into());
+            };
+            Ok(observation)
+        }
+
+        fn finish(
+            &mut self,
+            peers: &Registry<'_>,
+            observation: Observation,
+            outcome: Completion,
+        ) -> Test {
+            check(self.transport.complete_twt_dialog(
+                &mut self.dialogs,
+                &mut self.authority,
+                peers,
+                observation,
+                outcome,
+            ))
+        }
+
+        fn publish(&mut self, peers: &mut Registry<'_>, submission: Submission) -> Test {
+            let (ticket, mut pending) = self.prepare(peers, submission)?;
+            let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+            let mut tx = check(Tx::new(&mut Some((
+                initialize(HTC_PIPE)?.tx.ok_or("source")?,
+                Backend::default(),
+                &mut slots,
+            ))))?;
+            let credits = pending[0].as_ref().ok_or("pending")?.reservation.credits();
+            assert_eq!(
+                check(check(self.transport.publish_twt_dialog(
+                    &mut self.dialogs,
+                    &self.authority,
+                    peers,
+                    ticket,
+                    |transport, peers| tx.submit_htc(
+                        HTC_PIPE,
+                        transport,
+                        &mut pending,
+                        Some(peers)
+                    )
+                ))?)?,
+                1
+            );
+            regulatory_fixture::credits(&mut self.transport, self.endpoint, credits)?;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn twt_dialog_publication_stamps_prepublication_events_and_separates_ack() -> Test {
+        with_peer_registry(|peers| {
+            let mut f = Fixture::new(peers)?;
+            let submission = f.setup(peers, 0, 1)?;
+            let dialog = submission.dialog();
+            let (ticket, mut pending) = f.prepare(peers, submission)?;
+            let early = f.observe(dialog, 0x3e003, 0x2dd, &[0])?;
+            assert_eq!(f.dialogs.candidate(early), None);
+            let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+            let backend = Backend::default();
+            let mut tx = check(Tx::new(&mut Some((
+                initialize(HTC_PIPE)?.tx.ok_or("source")?,
+                backend.clone(),
+                &mut slots,
+            ))))?;
+            // The raw CE path cannot bypass the original upper authority.
+            assert!(
+                tx.submit_htc(HTC_PIPE, &mut f.transport, &mut pending, Some(peers))
+                    .is_err()
+            );
+            assert!(pending[0].is_some());
+            backend.fail(true);
+            let result = check(f.transport.publish_twt_dialog(
+                &mut f.dialogs,
+                &f.authority,
+                peers,
+                ticket,
+                |transport, peers| tx.submit_htc(HTC_PIPE, transport, &mut pending, Some(peers)),
+            ))?;
+            assert_eq!(result, Err(IoError::Io("write")));
+            assert!(pending[0].is_some());
+            assert!(f.dialogs.timeout(&mut f.authority, submission).is_err());
+            let still_early = f.observe(dialog, 0x3e003, 0x2dd, &[0])?;
+            backend.fail(false);
+            assert_eq!(
+                check(check(f.transport.publish_twt_dialog(
+                    &mut f.dialogs,
+                    &f.authority,
+                    peers,
+                    ticket,
+                    |transport, peers| tx.submit_htc(
+                        HTC_PIPE,
+                        transport,
+                        &mut pending,
+                        Some(peers)
+                    )
+                ))?)?,
+                1
+            );
+            assert_eq!(f.dialogs.candidate(early), None);
+            assert_eq!(f.dialogs.candidate(still_early), None);
+            let ack = f.observe(dialog, 0x3e00c, 0x3ec, &[0x3e003, 0])?;
+            assert_eq!(f.dialogs.candidate(ack), Some(submission.ticket()));
+            assert!(f.finish(peers, ack, Completion::Unknown).is_err());
+            assert_eq!(
+                f.authority
+                    .view(submission.ticket().id())
+                    .ok_or("agreement")?
+                    .state,
+                State::Negotiating
+            );
+            check(f.dialogs.timeout(&mut f.authority, submission))?;
+            let result = f.observe(dialog, 0x3e003, 0x2dd, &[0])?;
+            assert_eq!(f.dialogs.candidate(result), Some(submission.ticket()));
+            f.finish(
+                peers,
+                result,
+                Completion::Applied(Applied::Setup {
+                    flow: Flow::Individual(1),
+                    agreement: f.agreement,
+                }),
+            )?;
+            assert_eq!(
+                f.authority
+                    .view(submission.ticket().id())
+                    .ok_or("agreement")?
+                    .state,
+                State::Active
+            );
+            assert_eq!(f.dialogs.candidate(result), None);
+            assert!(f.finish(peers, result, Completion::Unknown).is_err());
+            assert!(
+                f.transport
+                    .prepare_twt_radio(twt_dialog::RadioCommand::Disable)
+                    .is_err()
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn twt_dialog_namespace_keeps_independent_pending_and_retired_handles() -> Test {
+        with_peer_registry(|peers| {
+            let mut f = Fixture::new(peers)?;
+            let first = f.setup(peers, 0, 1)?;
+            f.publish(peers, first)?;
+            check(f.dialogs.timeout(&mut f.authority, first))?;
+            let second = f.setup(peers, 1, 2)?;
+            f.publish(peers, second)?;
+            assert_ne!(first.dialog(), second.dialog());
+            let second_result = f.observe(second.dialog(), 0x3e003, 0x2dd, &[0])?;
+            f.finish(
+                peers,
+                second_result,
+                Completion::Applied(Applied::Setup {
+                    flow: Flow::Individual(1),
+                    agreement: f.agreement,
+                }),
+            )?;
+            let old_result = f.observe(first.dialog(), 0x3e003, 0x2dd, &[7])?;
+            f.finish(peers, old_result, Completion::NoEffect)?;
+            assert!(f.authority.view(first.ticket().id()).is_none());
+            let third = f.setup(peers, 2, 3)?;
+            assert_eq!(
+                third.ticket().id().storage_index(),
+                first.ticket().id().storage_index()
+            );
+            assert_ne!(third.dialog(), first.dialog());
+            f.publish(peers, third)?;
+            assert_eq!(f.dialogs.candidate(old_result), None);
+            let duplicate = f.observe(first.dialog(), 0x3e003, 0x2dd, &[0])?;
+            assert_eq!(f.dialogs.candidate(duplicate), None);
+            let rejection = f.observe(third.dialog(), 0x3e003, 0x2dd, &[7])?;
+            f.finish(peers, rejection, Completion::NoEffect)?;
+            let term = check(f.authority.begin(
+                second.ticket().id(),
+                Action::Terminate,
+                Stamp {
+                    clock: HOST,
+                    ticks: 4,
+                },
+                nz(1000),
+            ))?;
+            let services = f.transport.phy_capabilities().ok_or("caps")?.services;
+            let delete = check(f.dialogs.reserve(
+                &f.authority,
+                peers,
+                &services,
+                f.binding,
+                term.ticket,
+                Command::Delete {
+                    persistence: 0,
+                    broadcast: false,
+                },
+            ))?;
+            assert_eq!(delete.dialog(), second.dialog());
+            f.publish(peers, delete)?;
+            let result = f.observe(delete.dialog(), 0x3e004, 0x2de, &[0])?;
+            f.finish(peers, result, Completion::Applied(Applied::Terminated))?;
+            assert!(f.authority.drained());
+            assert!(
+                f.transport
+                    .prepare_twt_radio(twt_dialog::RadioCommand::Disable)
+                    .is_ok()
+            );
+            Ok(())
+        })
+    }
 }

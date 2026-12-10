@@ -3107,8 +3107,15 @@ fn vdev_runtime_from(mut transport: Transport) -> Result<(Transport, Endpoint), 
 }
 
 fn vdev_runtime() -> Result<(Transport, Endpoint), String> {
+    let (transport, endpoint) = vdev_runtime_unprogrammed()?;
+    program_vdev_runtime(transport, endpoint)
+}
+
+fn program_vdev_runtime(
+    mut transport: Transport,
+    endpoint: Endpoint,
+) -> Result<(Transport, Endpoint), String> {
     use wireless_ath12k::wmi_regulatory::ChannelList;
-    let (mut transport, endpoint) = vdev_runtime_unprogrammed()?;
     let event = regulatory_fixture::event(endpoint, 0, *b"PL", 0)?;
     check(transport.receive(PIPE.boot, 2, &event, None))?;
     let revision = transport.regulatory_rules().ok_or("rules")?.revision;

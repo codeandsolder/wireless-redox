@@ -15,6 +15,8 @@ use wireless_mac80211::{
     twt::{self, Action, Applied, Authority, Completion, Flow, Owner, Recurrence, Slot, Ticket},
 };
 
+pub mod owner;
+
 /// Maximum complete WMI command, including both headers.
 pub const MAX_BYTES: usize = 92;
 
@@ -35,6 +37,10 @@ pub enum Error {
     Action,
     /// No definitive matching result exists.
     Uncertain,
+    /// Another original operation or unresolved selector is retained.
+    Busy,
+    /// The firmware dialog namespace has no unused handles.
+    Capacity,
     /// Shared agreement authority rejected the result.
     Authority(twt::Error),
 }
@@ -204,7 +210,7 @@ pub enum Operation {
 }
 
 impl Operation {
-    const fn command(self) -> (u32, u16, usize) {
+    pub(super) const fn command(self) -> (u32, u16, usize) {
         match self {
             Self::Add => (0x3e003, 0x2d7, 84),
             Self::Delete => (0x3e004, 0x2d8, 24),
@@ -816,6 +822,12 @@ impl Binding {
         self.route
     }
 
+    /// Original qualified peer role.
+    #[must_use]
+    pub const fn role(self) -> Role {
+        self.role
+    }
+
     fn validate(self, registry: &Registry<'_>) -> Result<(), Error> {
         if live_revision(self.route, registry)? != self.peer_revision {
             return Err(Error::Stale);
@@ -832,6 +844,7 @@ pub struct Prepared {
     ticket: Ticket,
     dialog: Dialog,
     command: Command,
+    broadcast: bool,
 }
 
 fn live_revision(route: Resolved, registry: &Registry<'_>) -> Result<u64, Error> {
@@ -847,9 +860,9 @@ fn live_revision(route: Resolved, registry: &Registry<'_>) -> Result<u64, Error>
 }
 
 impl Prepared {
-    /// Reserve no extra resources: the original shared storage index is
-    /// the device-local firmware dialog ID. The adapter serializes commands
-    /// and retains one authority for that namespace.
+    /// Prepare a command for an explicitly allocated firmware handle.
+    /// The caller retains the original dialog namespace independently of
+    /// the shared authority's recyclable storage index.
     /// # Errors
     /// Stale identity, invalid action, missing capability or bad parameters.
     pub fn new<S: AsRef<[Slot]> + AsMut<[Slot]>>(
@@ -858,6 +871,7 @@ impl Prepared {
         services: &Services,
         binding: Binding,
         ticket: Ticket,
+        wire_id: u8,
         command: Command,
     ) -> Result<Self, Error> {
         binding.validate(registry)?;
@@ -902,7 +916,7 @@ impl Prepared {
         let dialog = Dialog {
             vdev: binding.route.spec.vif.vdev,
             peer: binding.route.spec.address,
-            id: u8::try_from(ticket.id().storage_index()).map_err(|_| Error::Parameter)?,
+            id: wire_id,
         };
         dialog.validate()?;
         Ok(Self {
@@ -910,6 +924,7 @@ impl Prepared {
             ticket,
             dialog,
             command,
+            broadcast,
         })
     }
 
@@ -963,6 +978,25 @@ impl Prepared {
         event: Event<'_>,
         outcome: Completion,
     ) -> Result<(), Error> {
+        self.complete_fields(
+            authority,
+            registry,
+            boot,
+            event,
+            event.parameters(),
+            outcome,
+        )
+    }
+
+    fn complete_fields<S: AsRef<[Slot]> + AsMut<[Slot]>>(
+        self,
+        authority: &mut Authority<S>,
+        registry: &Registry<'_>,
+        boot: BootIdentity,
+        event: Event<'_>,
+        parameters: impl Iterator<Item = Parameters>,
+        outcome: Completion,
+    ) -> Result<(), Error> {
         self.binding.validate(registry)?;
         if boot != self.binding.route.boot
             || event.dialog != self.dialog
@@ -980,7 +1014,7 @@ impl Prepared {
         }
         match (event.operation, actual) {
             (Operation::Add, Applied::Setup { flow, agreement }) => {
-                let mut records = event.parameters().peekable();
+                let mut records = parameters.peekable();
                 let matches = |p: Parameters| {
                     p.flags & 0xff == 4
                         && (p.flags & 0x100 != 0) == matches!(flow, Flow::Broadcast(_))

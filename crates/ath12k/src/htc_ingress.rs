@@ -161,6 +161,8 @@ pub enum Event {
         radio: transport::Radio,
         /// Validated complete WMI record within the original CPU packet.
         payload: Extent,
+        /// Original result/ACK observation stamped at ingress, not dispatch.
+        observation: Option<crate::twt_dialog::owner::Observation>,
         /// Transmit pipe to poll after dispatch.
         poll_tx_pipe: u8,
     },
@@ -257,10 +259,12 @@ impl Event {
             Inbound::Twt {
                 radio,
                 payload,
+                observation,
                 poll_tx_pipe,
             } => Self::Twt {
                 radio,
                 payload: Extent::new(8, payload.len()),
+                observation,
                 poll_tx_pipe,
             },
             Inbound::BeaconStatus {
