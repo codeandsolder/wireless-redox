@@ -2699,3 +2699,143 @@ uOxFfo qualification, comparison, RXD, snapshots, receipts, trace:
  b688e56b9e2e14ca434d63b77b687c0dcc3e3fcc1c6e3d2d23cd99635a72d1c0
  f168251d51edc66d6a097c6b1a37d2f3165ad7d652d21c29dfee235dfc29035a
  30374b45cc8ba638929ff20e95ca3a781b432de63322cb40ca211cfe769b37bd
+
+### Lean admission and newly observed latch/terminal hazards
+
+2026-12-10. The full pre-execution snapshot of cy5stl had
+median 946.736 us (mean 940.158 us), with mean latest
+frame/TMR-delivery-to-snapshot-start 415.696 us and mean
+snapshot-end-to-engine-start 82.564 us. Join each receipt to
+the last prior bracketed d001 snapshot of its exact eight PHY
+words and independent three ancillary reads. The enhanced
+`analyze-delivery.py` reproduces these admission phase spans.
+
+The selectable mode-7 lean path retains the state before/after,
+workspace selector, table bias/gate, both complete PHY reads,
+repeated coarse low, independent ancillary words and residual,
+and every original route/ready check. It omits unrelated
+diagnostic MMIO reads and does not sleep after successful
+retirement. Omitted snapshot fields remain zero (not observations).
+The original full capture remains a control. The first lean
+trial XlO5Of, module SHA 5d299d7c7ef50a6691784c1373c3ae3302d409226ea096522614764fd94ec71f,
+delivered 23 TMRs for 32 fresh frames, median snapshot
+249.507 us and median RX-to-verified-ACK 2.434 ms, but its 640
+samples ended before MCU idle. Route restored by original
+cleanup; exclude from complete-burst qualification.
+
+Replace the fixed lean sample count with bounded completion:
+up to 2048 records within the existing 3 s command wait,
+require exact state1 before/after and d803 on both route reads,
+ready not held, actual prior host-route transition. Original
+full mode stays at 640 samples. Fail if idle is not observed.
+Module SHA256
+ 366c253dcfdfeb869836f320cf6501291b99b1b5dda9911e60f6c2847e5fc500.
+Exact stock kernel link and 2 KiB stack checks pass
+(1432/872/1688 B). Actual clean qualified native captures:
+
+| Capture | Delta | Fresh frames | TMRs | Feedback pairs | Median snapshot us | Median RX-to-ACK ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| cy5stl full inline | 25 | 31 | 18 | 17 | 946.736 | 3.223 |
+| Pge0WS lean | 25 | 31 | 22 | 21 | 265.725 | 2.481 |
+| f1svtQ lean | 50 | 20 | 20 | 19 | 262.628 | 2.444 |
+
+Pge0WS mean admission 0.776 ms, mean engine service 1.889 ms.
+f1svtQ mean admission 0.708 ms, engine service 1.925 ms.
+All 42 fresh reports and two warmups match original RV32
+search and timestamp oracles; all 51 AX200 notifications match
+on-air feedback. f1svtQ is complete for the 20 emitted fresh
+action frames (not a claim that 31 were emitted).
+Replayed exact ACK event rather than sampler return as the
+same-epoch admission boundary. For captures with retire-events,
+require exactly one event per warmup/receipt, epoch+serial match,
+original delivery before start, before-W1C < verified ACK <=
+end, and next RX after previous ACK; next engine start still
+after previous engine return. Warm-to-fresh and old captures
+without events retain the original stricter return boundary.
+Versioned replay patch changes no estimator oracle operations.
+
+New selectable event-driven admission: wake sampler only when
+exact RX vector has one frame and one TMR, increment generation
+under pairing lock and wake outside it; 400 us bounded fallback
+for route/ready transitions, no new busy polling. Wake is not
+proof of latch identity. Module SHA
+ 3e5764049bace1543b36e2895ff199e7966866d4ca363f2576727f5e4ceef4d5.
+Two runs exposed distinct failures, excluded from full-burst
+qualification:
+
+- z28K5W delta25, 31 frames, 9 exact target TMR deliveries but
+  8 accepted/ACKed measurements. Dialog21 vector227 had exact
+  ACK (serial9) at 33.842 ms relative to route. Dialog22 vector232
+  and TMR selector231 were delivered at 34.382/34.401 ms. A new
+  ready15 latch was observed in rows35 onward. Its full stable
+  PHY words changed from
+  00001071 001c0008 4c003d16 46838400 0822cf2b 0a040000 20020c00 80000000
+  to
+  00000552 00200002 51003208 46837c00 0822cf2b 04040000 20020c00 80000000.
+  Both ordinary; all 43 coarse bits identical (136498987).
+  Previous TMR timestamp 3412905475 ticks, new 3426761000 ticks;
+  new raw local interval using stale coarse is 3571581250 ps
+  rather than previous 107700000 ps. Old low-word exclusion
+  silently held this latch until firmware idle. Do not assign
+  stale coarse to the new TMR or assume a second coherent read
+  alone proves freshness. New Rust checked_ordinary_snapshot
+  rejects repeated full counter within same independently
+  bounded counter domain; test exact real pair and valid low-word
+  equality with changed high bits, wrap to zero, alternate and torn
+  snapshots. Do not infer identity merely from differing coarse.
+- TvglqQ delta50, 22 target frames, 21 target TMR receipts/ACKs
+  (dialog12..32), terminal dialog0 no TMR. At ~645.896 ms after
+  route establishment, an unrelated TMR (flags 2500, selector cb,
+  peer 12:0f:fc:e0:ea:72) reached global host route; new ready15
+  and no target pair. Original bounded admission rejects ESTALE
+  and restores route, rather than assigning it to the target.
+  Target exchange had already finished transmitting by ~132 ms.
+  This motivates early terminal route release, not broadening
+  the target peer filter or accepting unrelated reports.
+
+Rust regression corpus now preserves five independently
+qualified bursts in native-sparse.bin (134 fresh original
+action frames, 96 exact delivered report inputs, 90 feedback
+pairs; one ambiguous retry source and five terminal reports).
+Size 43161 B, SHA256
+ 9b175a9bfcf5a9e15962d32619e496446de9ca0086054aeb3905fb3d3c57554f.
+Original first capture regenerated byte-identically; subsequent
+captures uOxFfo, cy5stl, Pge0WS, f1svtQ. Generic per-capture
+expected inventories and original oracle results, retry identity
+and duplicate feedback retained. 37 focused Rust tests passed
+(16 engine, 21 transaction), strict affected Clippy passed,
+format and diff clean.
+
+Current aggregate fully qualified native: 16 warmups, 173
+fresh delivered reports, 157 unambiguous feedback pairs;
+139 AX200 feedback matches, 95 joined to qualified native
+pairs. Preliminary/incomplete/rejected trials excluded.
+Patch sequence under scripts/physical-wireless/ftm-lab:
+inline-retire.patch, lean-admission.patch, event-admission.patch,
+terminal-route.patch applied in order to exact original lab
+sources identified above. replay-inline-retire.patch applies to
+fine-correction/replay-native-trace.py (base SHA
+ 433d0eb79ca66c8274cd37b9f5237aee85dc642c9a3f91a3c7baa567c401bd6a;
+updated be17d2701f8259650ab9d37814d8851fd9752152fdf4b7797a4c861fff2da553).
+Both source sequences verified with patch -p1 and cmp.
+Lean/replay/event/terminal patch SHA256:
+ 69ee7387955cc290e123ef91febff5fe7b9f8e0a9d65831fe792b43bd5b79db9
+ 142a3c8ece8dbb74c1cbb110a42fe0d29d606341b53dc0dd77a9468b099c1e44
+ 570e57c66fc706b9a4f982ca87b17548c33fb2265c7d324b164a2042c5c75de0
+ af46208996f36a4b4e5fb1f6ffd2c6ce2c4bce91509a6044fa33dc317acc6f04
+analyze-delivery.py SHA256
+ 497cb53c3c9a736735cc36ddd88006909e4a5e42e50da69cdacc70d3fbfaaba7.
+Pge0WS original RXD/snapshot/RX JSON/retire events/receipts/trace:
+ e9d09e07ad430ecec1ee68e2feb9869eb971df43e1577e7063b2b6de90691360
+ 9a1f8cd0f6341b1dddb459e7f104c1d0f4ae0d770bccb4dd3363435fd428f73b
+ 8009d5f5a68961303152c52b385db72c7e4513add7c3d607089a5bb587e30ce0
+ 2d4586b4827f04b09ccfcc10d1d4ce87d0010963b9687e589abe6d995af1466a
+ 4795e1b5cf3d7d675752208952cc5b8fdce788cff8cf50f65a4f4a7bc11821c7
+ 696b146d57e247bb066c75134c2d60d96015bd0e8c889ba6b46bac27e7cada1a
+f1svtQ original RXD/snapshot/RX JSON/retire events/receipts/trace:
+ ad38aa5de8299ee2962efa5a9b137999a7811c788018d7c5506cdbf0a69727cc
+ 5df4a91e1520d4fa8d9a393ab54a05668fde54d99d0abe154eacae9583348ecf
+ 0db2820508f6c3569154cf51221c13e6efae8cdd440efd0db47c5636a399fc2d
+ 4bab268bbcfc13b7c410564d517bac64087f4c6d9a4e476d7fa3d4ce1e70e475
+ 6ed0982367d781673926f7b0ad937112d518a9c69a8f689149de2912ced8ede0
+ f3cdbc935d6336dce4a1a953f9c6c9fb7f2a59895d93061f6be1070795d91bbc
