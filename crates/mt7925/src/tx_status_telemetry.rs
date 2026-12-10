@@ -106,16 +106,16 @@ pub struct Packet {
 /// firmware endpoint. Other firmware producers may differ.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PacketClockRelation {
-    timestamp_code: u32,
-    front_time_code: u32,
-    delay_code: u16,
+    timestamp: u32,
+    front_time: u32,
+    delay: u16,
 }
 
 impl PacketClockRelation {
     /// Nominal 32-us encoded delay, not calibrated packet or RF latency.
     #[must_use = "retain the original timing code provenance"]
     pub const fn nominal_delay_us(self) -> u32 {
-        self.delay_code as u32 * 32
+        self.delay as u32 * 32
     }
 
     /// Candidate inter-clock offset, modulo 2^30 nominal microseconds.
@@ -125,8 +125,8 @@ impl PacketClockRelation {
     /// change the offset. This is diagnostic evidence, not a timebase.
     #[must_use = "do not treat a wrapping offset as absolute time"]
     pub const fn nominal_offset_code(self) -> u32 {
-        self.timestamp_code
-            .wrapping_sub(self.front_time_code * 32)
+        self.timestamp
+            .wrapping_sub(self.front_time * 32)
             .wrapping_sub(self.nominal_delay_us())
             & 0x3fff_ffff
     }
@@ -312,9 +312,9 @@ impl Report<'_> {
         };
         let common = self.common();
         Some(PacketClockRelation {
-            timestamp_code: common.timestamp_code,
-            front_time_code: packet.front_time_code,
-            delay_code: common.delay_code,
+            timestamp: common.timestamp_code,
+            front_time: packet.front_time_code,
+            delay: common.delay_code,
         })
     }
 
