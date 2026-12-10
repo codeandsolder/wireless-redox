@@ -156,6 +156,13 @@ pub enum Event {
         /// Transmit pipe to poll after dispatch.
         poll_tx_pipe: u8,
     },
+    /// Original AP broadcast mapping timer observation.
+    BroadcastTtlm {
+        /// Exact original AP incarnation and decoded report.
+        report: crate::broadcast_ttlm::RoutedReport,
+        /// Transmit pipe to poll after dispatch.
+        poll_tx_pipe: u8,
+    },
     /// Unsequenced AP beacon transmission observation.
     BeaconStatus {
         /// Original AP incarnation and raw status.
@@ -250,6 +257,13 @@ impl Event {
                 poll_tx_pipe,
             } => Self::ManagementTx {
                 completion,
+                poll_tx_pipe,
+            },
+            Inbound::BroadcastTtlm {
+                report,
+                poll_tx_pipe,
+            } => Self::BroadcastTtlm {
+                report,
                 poll_tx_pipe,
             },
             Inbound::BeaconStatus {
@@ -561,6 +575,25 @@ impl<S: core::ops::DerefMut<Target = TransportSlot>> Ingress<S> {
     ) -> Result<Option<wmi_key::Receipt>, RetirementError> {
         match self.transport.get_mut() {
             Some(transport) => transport.cancel(reservation, peers),
+            None => Err(RetirementError {
+                reason: transport::Error::ControlState,
+                reservation,
+            }),
+        }
+    }
+
+    /// Cancel an unpublished broadcast TTLM credit token, including after
+    /// admission closure, while retaining the original AP transaction owner.
+    ///
+    /// # Errors
+    /// Returns the original reservation for missing or mismatched transport.
+    pub fn cancel_broadcast_ttlm(
+        &mut self,
+        slot: &mut crate::broadcast_ttlm::Slot,
+        reservation: Reservation,
+    ) -> Result<(), RetirementError> {
+        match self.transport.get_mut() {
+            Some(transport) => transport.cancel_broadcast_ttlm(slot, reservation),
             None => Err(RetirementError {
                 reason: transport::Error::ControlState,
                 reservation,

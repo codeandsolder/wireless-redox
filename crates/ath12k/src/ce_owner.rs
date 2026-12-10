@@ -371,6 +371,120 @@ pub struct HtcSend<T> {
     pub reservation: Reservation,
 }
 
+/// Failure before mapping ownership is transferred to a typed send.
+#[derive(Debug)]
+pub enum BroadcastMapError<E> {
+    /// Original reservation or immutable payload validation failed.
+    State(Error),
+    /// Platform mapping failed.
+    Mapping(E),
+}
+
+/// An unpublished HTC token returned on a mapping failure.
+#[derive(Debug)]
+pub struct BroadcastMapFailure<E> {
+    /// Reason mapping failed.
+    pub reason: BroadcastMapError<E>,
+    /// Original credit token, still owned by the caller.
+    pub reservation: Reservation,
+}
+
+/// Original broadcast command mapped from its reserved immutable payload.
+///
+/// Construction passes the exact original header and payload to the mapping
+/// backend before DMA ownership is transferred. There is deliberately no CPU
+/// read of an already mapped buffer and no constructor accepting an unrelated
+/// preexisting mapping.
+#[derive(Debug)]
+#[must_use = "publish or cancel the original mapping"]
+pub struct BroadcastSend<T> {
+    send: HtcSend<T>,
+}
+
+impl<T> BroadcastSend<T> {
+    /// Map the exact reserved frame through the platform's mapping backend.
+    /// The backend must copy the supplied header and payload into the
+    /// returned mapping, with no mutable aliases or later CPU access.
+    ///
+    /// # Errors
+    /// Invalid reservation, stale slot, wrong extent or mapping failure;
+    /// ownership of the original credit token returns on every failure.
+    pub fn map<E>(
+        slot: &broadcast_ttlm::Slot,
+        reservation: Reservation,
+        map: impl FnOnce(&[u8], &[u8]) -> Result<Buffer<T>, E>,
+    ) -> Result<Self, BroadcastMapFailure<E>> {
+        let result = (|| {
+            let ticket = reservation
+                .broadcast_ttlm_ticket()
+                .ok_or(BroadcastMapError::State(Error::Transport(
+                    transport::Error::InvalidReservation,
+                )))?;
+            let payload = slot
+                .transport_payload(ticket)
+                .map_err(|error| BroadcastMapError::State(Error::BroadcastTtlm(error)))?;
+            let header = reservation.header();
+            if payload.len() != usize::from(header.payload_len) {
+                return Err(BroadcastMapError::State(Error::Length));
+            }
+            let buffer = map(&header.to_wire(), payload).map_err(BroadcastMapError::Mapping)?;
+            if usize::from(buffer.window.bytes()) != payload.len() + 8 {
+                return Err(BroadcastMapError::State(Error::Length));
+            }
+            Ok(buffer)
+        })();
+        match result {
+            Ok(buffer) => Ok(Self {
+                send: HtcSend {
+                    buffer,
+                    reservation,
+                },
+            }),
+            Err(reason) => Err(BroadcastMapFailure {
+                reason,
+                reservation,
+            }),
+        }
+    }
+
+    /// Cancel through the original transport; return the mapping for
+    /// retirement outside the transport lock. A rejected cancellation
+    /// returns the entire original mapped owner.
+    ///
+    /// # Errors
+    /// Invalid slot or transport; the original owner is retained.
+    pub fn cancel(
+        self,
+        cancel: impl FnOnce(Reservation) -> Result<(), transport::RetirementError>,
+    ) -> Result<Buffer<T>, BroadcastCancelFailure<T>> {
+        let HtcSend {
+            buffer,
+            reservation,
+        } = self.send;
+        match cancel(reservation) {
+            Ok(()) => Ok(buffer),
+            Err(error) => Err(BroadcastCancelFailure {
+                reason: error.reason,
+                send: Self {
+                    send: HtcSend {
+                        buffer,
+                        reservation: error.reservation,
+                    },
+                },
+            }),
+        }
+    }
+}
+
+/// A rejected cancellation retaining the original mapped broadcast send.
+#[derive(Debug)]
+pub struct BroadcastCancelFailure<T> {
+    /// Transport rejection.
+    pub reason: transport::Error,
+    /// Original mapping and reservation.
+    pub send: BroadcastSend<T>,
+}
+
 /// One CE TX pipe; source-tail progress is the terminal DMA completion.
 #[derive(Debug)]
 pub struct Tx<T, B, O> {
@@ -471,51 +585,41 @@ impl<T, B: TxIo, O: AsRef<[OwnerSlot<T>]> + AsMut<[OwnerSlot<T>]>> Tx<T, B, O> {
     }
 
     /// Publish one original AP broadcast mapping command at the actual CE
-    /// doorbell. The callback borrows the exact immutable DMA-mapped bytes
-    /// from the pending buffer owner, including its original HTC header.
+    /// doorbell. The typed mapping owner seals the exact reserved bytes.
     /// A failed/full ring retains the original buffer, credits and shared intent.
     ///
     /// # Errors
-    /// Wrong original slot or route, changed frame, stale authority or VDEV,
-    /// or CE staging failure. A post-doorbell authority failure retains the
-    /// ingress fence requirement and must fault the AP's data admission.
+    /// Wrong original slot or route, stale authority or VDEV, or CE staging
+    /// failure. A post-doorbell authority failure retains the ingress fence
+    /// requirement and must fault the AP's data admission.
     pub fn submit_broadcast_ttlm(
         &mut self,
         identity: Identity,
         transport: &mut Transport,
-        pending: &mut Option<HtcSend<T>>,
+        pending: &mut Option<BroadcastSend<T>>,
         slot: &mut broadcast_ttlm::Slot,
         authority: &mut wireless_mac80211::tid_link::Authority,
-        bytes: impl FnOnce(&T) -> &[u8],
     ) -> Result<u32, IoError<B::Error>> {
         let send = pending.as_ref().ok_or(Error::MissingInput)?;
         let ticket = send
+            .send
             .reservation
             .broadcast_ttlm_ticket()
             .ok_or(Error::Transport(transport::Error::InvalidReservation))?;
-        if !slot.owns_transport(ticket) {
-            return Err(Error::BroadcastTtlm(broadcast_ttlm::Error::Identity).into());
-        }
-        let mapped = bytes(&send.buffer.owner);
-        let header = send.reservation.header();
-        let (actual, payload) = mapped.split_at_checked(8).ok_or(Error::Length)?;
-        if actual != header.to_wire()
-            || payload.len() != usize::from(header.payload_len)
-            || mapped.len() != usize::from(send.buffer.window.bytes())
-        {
-            return Err(Error::Length.into());
-        }
         let publication = slot
-            .publication(ticket, authority, ticket.target(), payload)
+            .publication_transport(ticket, authority)
             .map_err(Error::BroadcastTtlm)?;
-        let count = self.submit_htc_inner(
+        let mut raw = pending.take().map(|send| send.send);
+        let result = self.submit_htc_inner(
             identity,
             transport,
-            core::slice::from_mut(pending),
+            core::slice::from_mut(&mut raw),
             None,
             None,
             Some(ticket),
-        )?;
+        );
+        *pending = raw.map(|send| BroadcastSend { send });
+        let count = result?;
         if count != 0 {
             publication.published().map_err(Error::BroadcastTtlm)?;
         }

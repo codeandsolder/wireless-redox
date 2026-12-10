@@ -603,6 +603,13 @@ pub enum Inbound<'a> {
         /// Transmit pipe to poll after dispatch.
         poll_tx_pipe: u8,
     },
+    /// Original AP broadcast mapping timer observation, not a command ACK.
+    BroadcastTtlm {
+        /// Exact original AP incarnation and decoded report.
+        report: broadcast_ttlm::RoutedReport,
+        /// Transmit pipe to poll after dispatch.
+        poll_tx_pipe: u8,
+    },
     /// Unsequenced beacon transmission observation, not a lifecycle receipt.
     BeaconStatus {
         /// Status qualified by the current AP incarnation.
@@ -2432,10 +2439,10 @@ impl Transport {
         if ready.radio() != target.radio {
             return Err(Error::WrongRadioPlan);
         }
-        let snapshot = self.vdevs.snapshot(target)?;
-        if snapshot.kind != Some(wmi_vdev::Kind::Ap)
-            || snapshot.state.phase != vdev::Phase::Up
-            || snapshot.state.busy
+        let vdev = u8::try_from(target.vdev)
+            .map_err(|_| Error::BroadcastTtlm(broadcast_ttlm::Error::Identity))?;
+        if self.vdevs.broadcast_ttlm_target(ready.radio(), vdev)? != target
+            || self.vdevs.state(target)?.busy
         {
             return Err(Error::BroadcastTtlm(broadcast_ttlm::Error::Identity));
         }
@@ -3329,6 +3336,9 @@ impl Transport {
                     wmi::MessageId::INSTALL_KEY_COMPLETE => {
                         return self.accept_key(endpoint, binding, frame);
                     }
+                    id if id.get() == broadcast_ttlm::EVENT => {
+                        return self.accept_broadcast_ttlm(endpoint, binding, frame);
+                    }
                     wmi::MessageId::BEACON_TX_STATUS => {
                         return self.accept_beacon_status(endpoint, binding, frame);
                     }
@@ -3635,6 +3645,29 @@ impl Transport {
             self.lane = Lane::Faulted;
         }
         result
+    }
+
+    fn accept_broadcast_ttlm<'a>(
+        &mut self,
+        endpoint: Endpoint,
+        binding: Binding,
+        frame: htc::Frame<'a>,
+    ) -> Result<Inbound<'a>, Error> {
+        self.apply_credits(frame.trailer)?;
+        let ready = self.runtime_radio()?;
+        if endpoint != ready.plan().endpoint() {
+            return Err(Error::InvalidService);
+        }
+        let message = wmi::Message::parse(frame.payload)
+            .map_err(|_| Error::BroadcastTtlm(broadcast_ttlm::Error::Wire))?;
+        let report = broadcast_ttlm::Report::parse(message).map_err(Error::BroadcastTtlm)?;
+        let target = self
+            .vdevs
+            .broadcast_ttlm_target(ready.radio(), report.vdev)?;
+        Ok(Inbound::BroadcastTtlm {
+            report: broadcast_ttlm::RoutedReport::new(target, report),
+            poll_tx_pipe: binding.tx_pipe,
+        })
     }
 
     fn accept_beacon_status<'a>(

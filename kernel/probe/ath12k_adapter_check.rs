@@ -756,6 +756,31 @@ mod startup_codegen {
     type Owner = hif_start::Owner<ProbeProtocol>;
     type Controller = htc::Controller<ProbeProtocol>;
     #[used]
+    static BROADCAST_TTLM_PREPARE: fn(
+        &Controller,
+        &mut wireless_ath12k::broadcast_ttlm::Slot,
+        wireless_ath12k::broadcast_ttlm::Ticket,
+        &[u8],
+    ) -> core::result::Result<
+        htc::broadcast_mapping::Pending,
+        htc::PrepareError,
+    > = Controller::prepare_broadcast_ttlm;
+    #[used]
+    static BROADCAST_TTLM_PUBLISH: fn(
+        &Controller,
+        &super::service::Hif<Controller>,
+        &mut htc::broadcast_mapping::Pending,
+        &mut wireless_ath12k::broadcast_ttlm::Slot,
+        &mut wireless_mac80211::tid_link::Authority,
+    ) -> core::result::Result<bool, htc::PublishError> = Controller::publish_broadcast_ttlm;
+    #[used]
+    static BROADCAST_TTLM_CANCEL: fn(
+        &Controller,
+        &mut htc::broadcast_mapping::Pending,
+        &mut wireless_ath12k::broadcast_ttlm::Slot,
+    ) -> core::result::Result<(), htc::PublishError> = Controller::cancel_broadcast_ttlm;
+
+    #[used]
     static BEACON_PREPARE: fn(
         &Controller,
         wireless_ath12k::wmi_beacon::Template<'_>,

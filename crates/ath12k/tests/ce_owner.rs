@@ -3123,6 +3123,9 @@ fn vdev_runtime() -> Result<(Transport, Endpoint), String> {
 #[path = "support/beacon_owner.rs"]
 mod beacon_owner;
 
+#[path = "support/broadcast_ttlm_owner.rs"]
+mod broadcast_ttlm_owner;
+
 #[path = "support/mgmt_owner.rs"]
 mod mgmt_owner;
 

@@ -615,6 +615,32 @@ impl Report {
     }
 }
 
+/// Original AP timer report resolved by the WMI transport while the
+/// original VDEV incarnation is still known.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RoutedReport {
+    target: VifTarget,
+    report: Report,
+}
+
+impl RoutedReport {
+    pub(crate) const fn new(target: VifTarget, report: Report) -> Self {
+        Self { target, report }
+    }
+
+    /// Exact AP incarnation at original ingress.
+    #[must_use]
+    pub const fn target(self) -> VifTarget {
+        self.target
+    }
+
+    /// Validated firmware timer status and raw TSF.
+    #[must_use]
+    pub const fn report(self) -> Report {
+        self.report
+    }
+}
+
 /// Qualified timer observation.
 ///
 /// Expected-duration expiry has no firmware TSF or transaction serial;
@@ -643,7 +669,10 @@ impl Observation {
     /// Malformed event, absent expiry attribution, or an attribution on a
     /// switch report. This does not infer a deadline from arrival time.
     pub fn decode(message: Message<'_>, expiry: Option<BssTime>) -> Result<Self, Error> {
-        let report = Report::parse(message)?;
+        Self::from_report(Report::parse(message)?, expiry)
+    }
+
+    const fn from_report(report: Report, expiry: Option<BssTime>) -> Result<Self, Error> {
         match (report.status, expiry) {
             (Status::Expired, Some(deadline)) => Ok(Self::Expiry { report, deadline }),
             (Status::SwitchTime | Status::Switched, None) => Ok(Self::Switch(report)),
@@ -958,6 +987,17 @@ impl Slot {
         Ok(())
     }
 
+    pub(crate) fn transport_payload(&self, ticket: Ticket) -> Result<&[u8], Error> {
+        if !self.owns_transport(ticket) {
+            return Err(Error::Identity);
+        }
+        let pending = self.pending.as_ref().ok_or(Error::State)?;
+        if pending.published {
+            return Err(Error::State);
+        }
+        Ok(&self.command.bytes[..self.command.len])
+    }
+
     pub(crate) const fn reserve_transport(&mut self) {
         self.transport_reserved = true;
     }
@@ -989,9 +1029,28 @@ impl Slot {
         if target != ticket.target {
             return Err(Error::Identity);
         }
+        if self.transport_reserved {
+            return Err(Error::Busy);
+        }
         if payload != &self.command.bytes[..self.command.len] {
             return Err(Error::Wire);
         }
+        self.publication_inner(authority)
+    }
+
+    pub(crate) fn publication_transport<'a>(
+        &'a mut self,
+        ticket: Ticket,
+        authority: &'a mut Authority,
+    ) -> Result<Publication<'a>, Error> {
+        self.transport_payload(ticket)?;
+        self.publication_inner(authority)
+    }
+
+    fn publication_inner<'a>(
+        &'a mut self,
+        authority: &'a mut Authority,
+    ) -> Result<Publication<'a>, Error> {
         let pending = self.pending.as_ref().ok_or(Error::State)?;
         let current = self.current.as_ref().ok_or(Error::State)?;
         if pending.published {
@@ -1014,6 +1073,27 @@ impl Slot {
             slot: self,
             authority,
         })
+    }
+
+    /// Consume a WMI-transport-qualified report at original ordered ingress.
+    /// The AP owner must capture the active ticket before any deferred work,
+    /// and independently attribute zero-TSF expiry to its original deadline.
+    ///
+    /// # Errors
+    /// Stale ticket, wrong VIF, absent or invalid timing evidence.
+    pub fn observe_routed(
+        &mut self,
+        ticket: Ticket,
+        authority: &Authority,
+        report: RoutedReport,
+        expiry: Option<BssTime>,
+    ) -> Result<(), Error> {
+        self.observe(
+            ticket,
+            authority,
+            report.target,
+            Observation::from_report(report.report, expiry)?,
+        )
     }
 
     /// Consume an original-route timer event. Events do not advance shared time.

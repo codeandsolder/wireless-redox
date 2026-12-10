@@ -35,6 +35,9 @@ use super::{
 #[path = "management.rs"]
 pub(crate) mod management;
 
+#[path = "htc_broadcast_ttlm.rs"]
+pub(crate) mod broadcast_mapping;
+
 /// The protocol dispatcher owns WMI/HTT state and any asynchronous recovery
 /// work. It must not synchronously join CE work or destroy the HIF from a
 /// callback. Callbacks must not acquire the HIF owner, WLFW group mutex,
@@ -1667,6 +1670,7 @@ impl<P: Protocol> service::Handler for Controller<P> {
                     | Event::ManagementRx { poll_tx_pipe, .. }
                     | Event::ManagementTx { poll_tx_pipe, .. }
                     | Event::BeaconStatus { poll_tx_pipe, .. }
+                    | Event::BroadcastTtlm { poll_tx_pipe, .. }
                     | Event::Radar { poll_tx_pipe, .. }
                     | Event::Scan { poll_tx_pipe, .. }
                     | Event::Vdev { poll_tx_pipe, .. }
