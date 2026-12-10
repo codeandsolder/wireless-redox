@@ -716,71 +716,102 @@ fn captured_status_transition_does_not_admit_preceding_phy_registers() {
 }
 
 #[test]
-fn captured_native_burst_matches_all_timing_reports_and_five_peer_followups() -> Result<(), String>
-{
+fn captured_native_bursts_match_original_timestamps_and_peer_followups() -> Result<(), String> {
     use wireless_ieee80211::{frame::Frame, ranging::Ftm, scatter::Span};
     use wireless_mt7925::{
-        ftm::{Pair, TimingReport},
+        ftm::{
+            Pair, TimingReport,
+            correction::{SecondLane, TableAdjustment, TimestampCorrection},
+            fine::FineEstimate,
+        },
         mac_rx,
     };
 
-    // NZPjJa: six original RX frames, six corresponding 48-byte reports
-    // and the native timestamp pairs independently reproduced by RV32.
-    // These are diagnostic intervals, NOT calibrated propagation delays.
+    // Four actual six-frame bursts (NZPjJa, yeedP0, TXi7uu, 4PofjS).
+    // Records retain original RX frame, TMR packet, coherent PHY words,
+    // firmware-oracle fine result, actual table gate/bias and original
+    // RV32 timestamp lanes. These are nominal diagnostic intervals.
     let mut data = &include_bytes!("ftm/native-burst.bin")[..];
-    let mut previous: Option<(u8, Pair)> = None;
-    let residuals = [1_766_355_i64, 1_766_662, 1_769_127, 1_832_040, 1_761_967];
-    let mut matched = 0;
-    for (index, vector) in [213, 217, 223, 231, 235, 240].into_iter().enumerate() {
-        let (len, rest) = data.split_first_chunk::<2>().ok_or("frame length")?;
-        let (raw, rest) = rest
-            .split_at_checked(usize::from(u16::from_le_bytes(*len)))
-            .ok_or("frame")?;
-        let (tmr, rest) = rest.split_first_chunk::<48>().ok_or("timing report")?;
-        let (pair, rest) = rest.split_first_chunk::<16>().ok_or("pair")?;
+    let expected = [
+        (
+            6,
+            [1_766_355_i64, 1_766_662, 1_769_127, 1_832_040, 1_761_967],
+        ),
+        (1, [1_814_703, 1_816_123, 1_816_444, 1_815_768, 1_815_455]),
+        (11, [1_801_631, 1_768_417, 2_193_191, 1_766_454, 1_763_811]),
+        (6, [1_796_641, 1_799_326, 1_796_875, 1_796_751, 1_798_000]),
+    ];
+    for (channel, residuals) in expected {
+        let (header, rest) = data.split_first_chunk::<2>().ok_or("burst header")?;
+        assert_eq!(*header, [channel, 6]);
         data = rest;
-        let rx = mac_rx::parse(raw.chunks(7)).map_err(|e| format!("{e:?}"))?;
-        let frame = Ftm::parse(Frame::parse(&raw[rx.offset..]).map_err(|e| format!("{e:?}"))?)
-            .map_err(|e| format!("{e:?}"))?;
-        let input = TimingReport::parse(Span::linear(tmr))
-            .map_err(|e| format!("{e:?}"))?
-            .input();
-        assert_eq!(rx.rx_vector_sequence(), vector);
-        assert_eq!(
-            input.rx_vector_candidate().map(core::num::NonZeroU8::get),
-            Some(vector)
-        );
-        assert_eq!(input.address, frame.header().addresses.transmitter);
-        let pair = Pair {
-            first: u64::from_le_bytes(pair[..8].try_into().map_err(|_| "first")?),
-            second: u64::from_le_bytes(pair[8..].try_into().map_err(|_| "second")?),
-        };
-        match (previous.take(), frame.feedback()) {
-            (None, None) => assert_eq!(index, 0),
-            (Some((dialog, prior)), Some(feedback)) => {
-                assert_eq!(feedback.token.get(), dialog);
-                let local = prior.reporting_ticks().map_err(|e| format!("{e:?}"))?;
-                let local = i64::try_from(local.first - local.second).map_err(|_| "local")?;
-                let remote = i64::try_from(feedback.toa.ticks() - feedback.tod.ticks())
-                    .map_err(|_| "remote")?;
-                assert_eq!(remote - local, residuals[matched]);
-                // All peer error words in this physical capture are zero:
-                // no independently established timestamp error bound.
-                assert_eq!(feedback.tod.error().to_wire(), [0; 2]);
-                assert_eq!(feedback.toa.error().to_wire(), [0; 2]);
-                matched += 1;
+        let mut previous: Option<(u8, Pair)> = None;
+        let mut matched = 0;
+        for dialog in [Some(12), Some(13), Some(14), Some(15), Some(16), None] {
+            let (len, rest) = data.split_first_chunk::<2>().ok_or("frame length")?;
+            let (raw, rest) = rest
+                .split_at_checked(usize::from(u16::from_le_bytes(*len)))
+                .ok_or("frame")?;
+            let (tmr, rest) = rest.split_first_chunk::<48>().ok_or("timing report")?;
+            let (timing, rest) = rest.split_first_chunk::<55>().ok_or("timing inputs")?;
+            data = rest;
+            let rx = mac_rx::parse(raw.chunks(7)).map_err(|e| format!("{e:?}"))?;
+            let frame = Ftm::parse(Frame::parse(&raw[rx.offset..]).map_err(|e| format!("{e:?}"))?)
+                .map_err(|e| format!("{e:?}"))?;
+            let input = TimingReport::parse(Span::linear(tmr))
+                .map_err(|e| format!("{e:?}"))?
+                .input();
+            assert_eq!(
+                input.rx_vector_candidate().map(core::num::NonZeroU8::get),
+                Some(rx.rx_vector_sequence())
+            );
+            assert_eq!(input.address, frame.header().addresses.transmitter);
+            let mut words = [0; 8];
+            let (phy_words, trailing) = timing[..32].as_chunks::<4>();
+            assert_eq!(trailing, []);
+            for (dst, bytes) in words.iter_mut().zip(phy_words) {
+                *dst = u32::from_le_bytes(*bytes);
             }
-            _ => return Err("unmatched prior dialog".into()),
+            let phy = PhyTimingInput {
+                words: words[..7].try_into().map_err(|_| "PHY words")?,
+                width_config: words[7],
+            };
+            let fine = FineEstimate::new(i16::from_le_bytes(
+                timing[32..34].try_into().map_err(|_| "fine")?,
+            ))
+            .ok_or("fine domain")?;
+            let table = TableAdjustment::from_gate(timing[34], None).ok_or("table gate")?;
+            let bias = i32::from_le_bytes(timing[35..39].try_into().map_err(|_| "bias")?);
+            let expected_pair = Pair {
+                first: u64::from_le_bytes(timing[39..47].try_into().map_err(|_| "first")?),
+                second: u64::from_le_bytes(timing[47..55].try_into().map_err(|_| "second")?),
+            };
+            let correction =
+                TimestampCorrection::calculate(input, SecondLane::Ordinary(phy), fine, table, bias)
+                    .ok_or("correction")?;
+            assert_eq!(correction.pair, expected_pair);
+            assert_eq!(correction.next_bias, bias);
+            match (previous.take(), frame.feedback()) {
+                (None, None) => assert_eq!(dialog, Some(12)),
+                (Some((token, prior)), Some(feedback)) => {
+                    assert_eq!(feedback.token.get(), token);
+                    let local = prior.reporting_ticks().map_err(|e| format!("{e:?}"))?;
+                    let local = i64::try_from(local.first - local.second).map_err(|_| "local")?;
+                    let remote = i64::try_from(feedback.toa.ticks() - feedback.tod.ticks())
+                        .map_err(|_| "remote")?;
+                    assert_eq!(remote - local, residuals[matched]);
+                    assert_eq!(feedback.tod.error().to_wire(), [0; 2]);
+                    assert_eq!(feedback.toa.error().to_wire(), [0; 2]);
+                    matched += 1;
+                }
+                _ => return Err("unmatched prior dialog".into()),
+            }
+            assert_eq!(frame.dialog().map(core::num::NonZeroU8::get), dialog);
+            previous = dialog.map(|token| (token, correction.pair));
         }
-        let dialog = frame.dialog().map(core::num::NonZeroU8::get);
-        assert_eq!(
-            dialog,
-            [Some(12), Some(13), Some(14), Some(15), Some(16), None][index]
-        );
-        previous = dialog.map(|token| (token, pair));
+        assert!(previous.is_none());
+        assert_eq!(matched, 5);
     }
-    assert!(data.is_empty());
-    assert!(previous.is_none());
-    assert_eq!(matched, 5);
+    assert_eq!(data, []);
     Ok(())
 }
