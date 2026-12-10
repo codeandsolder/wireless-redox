@@ -575,7 +575,7 @@ impl<'a> NetworkAdvertisement<'a> {
 }
 
 /// Original associated-beacon observation, with its native arrival time.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct Beacon<'a, 'frame> {
     /// Actual PMF-admitted frame, already joined to the original connection.
     pub frame: &'a wireless_mac80211::pmf::Admitted<'frame>,
