@@ -202,3 +202,16 @@ Neither the raw wire command nor an event received after numeric-ID lookup
 in deferred work qualifies. This requires coordination with the active
 transport/frontend owners and actual MLO authorization; no hardware
 publication is claimed.
+
+## Implementation publication boundary
+
+Checkpoint 1bf71fc338d9091c92463dd09baa7e66bff4eb3d latches the first
+terminal timeout or clock failure before publication. Later valid stamps
+cannot revive encoding. Known-unpublished withdrawal remains permitted;
+late transport acceptance arms ingress and enters Recovery instead.
+The combined checkpoint passed 27 migration and 11 peer registry tests,
+and strict focused Clippy (`-D warnings`), using pinned nightly-2026-12-03
+and managed sccache. The physical acceptance task is now #416, dependent
+on #217 and #311. The portable implementation is independently eligible
+for serial validation; native MLO admission, mapped publication integration,
+and physical producer/route qualification remain mandatory for #416.
