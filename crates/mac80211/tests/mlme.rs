@@ -937,12 +937,18 @@ fn standalone_mlo_extends_exact_primary_and_gates_dormant_links() -> Test {
     )?)?;
     assert_eq!(association.links, 9);
     assert_eq!(association.dormant, 8);
+    assert_eq!(sta.association(id), None);
     check(sta.installed(installation, true, 8))?;
+    assert_eq!(sta.association(id), Some(&association));
     let opening = port(check(sta.port(id, true, 9))?, true)?;
     check(sta.port_result(opening, true, 10))?;
     assert_eq!(sta.admission(source(id, primary, 0)), Admission::Data);
     assert_eq!(sta.admission(source(id, secondary, 3)), Admission::Closed);
-    check_secondary_management(&mut sta, id, primary, secondary)
+    check_secondary_management(&mut sta, id, primary, secondary)?;
+    assert_eq!(sta.association(id), Some(&association));
+    check(sta.remove(13))?;
+    assert_eq!(sta.association(id), None);
+    Ok(())
 }
 
 fn check_secondary_management(
