@@ -413,3 +413,89 @@ counter lifetime and atomicity are not independently established.
 Physical fixture replay at ad0779ea: 25/25 focused tests and strict
 Clippy passed on the pinned nightly and managed sccache. Logs in
 /home/jan/build/wireless-redox/quality/calcache-20261210-1346/physical-replay-{clippy,test}.log.
+
+## Counter initialization, visibility and comparative observations
+
+The original four images initialize exactly 0x1520 bytes (four
+groups x 0x548 = 26 rows x 52 bytes per group). The initialization
+zeros this array, seeds the minimum field with 0xffffffff and the
+histogram interval with 2000 if zero, then sets the original
+initialization indicator. Direct call sites in the exact firmware
+disassemblies:
+
+| Image | Counter array | Initializer | Direct call |
+| --- | --- | --- | --- |
+| Stock PD1 | b0520f70 | b024eb54 | b024dc64 |
+| Stock PD2 | d058e150 | d02712c4 | d02703d4 |
+| WBE PD1 | b0537300 | b02603c8 | b025f41c |
+| WBE PD2 | d05a3768 | d027deb4 | d027cf08 |
+
+Each direct caller is the original PHY initialization sequence.
+No additional direct calls to these exact initializer entries were
+found in the four disassemblies; no aligned literal function
+pointers to those entries were found in file-backed PT_LOAD
+segments. This does not exclude other resets or indirect paths,
+so the capture owner still supplies an independently qualified
+counter incarnation, rather than equating a kernel boot or cookie
+with a counter lifetime.
+
+For the WBE PD1 producer, b024cd50–b024cd5c checks the leading
+per-type flag for 1, b024cde0 increments the group's emitted count,
+and b024cdf0–b024ce04 stops once all 26 types have been inspected
+or the first eight flagged rows have been emitted. The same geometry
+is present in the other three exact producer images. Consequently,
+a previously visible high type can be displaced from a full group
+by earlier types. An absent row must not provide a zero baseline.
+The accumulator increments count before invoking the underlying
+calibration, stores the low clock word in the last field before
+the call, and only after return replaces it with the elapsed
+interval and updates histogram/sum. The unprotected report copy
+can observe that intermediate clock word and inconsistent counter
+updates; invocation count is not completion count. Min retains its
+initial sentinel until a completed update. No inferred elapsed
+time, successful operation or cache hit follows from a zero delta.
+
+The latency comparison module accepts two original reports only
+in the same exact image, physical radio and capture-owned counter
+incarnation, with forward timestamps in the same clock domain.
+Configuration identities are preserved in both observations but
+can differ across a switch. It merges the ordered type prefixes,
+distinguishes not-emitted from potentially beyond-capacity types,
+and retains both raw rows. The arithmetic comparison reports
+nondecreasing observed differences and explicit decreases rather
+than guessing wraps or resets; histogram counts are compared only
+when bin intervals match. It allocates no storage, assigns no
+completion count and does not claim that unseen wraps or concurrent
+producer updates were absent.
+
+The existing original repeated WBE fixtures compare with zero
+observed differences across all 18 emitted rows, without
+manufacturing zero-valued absent rows. Additional behavioral tests
+exercise changing visibility in a full prefix, decreasing
+accumulated values, changed bin interval, and counter/image/boot/
+clock substitution. 28/28 focused tests and strict Clippy passed
+with managed sccache and pinned nightly. Logs:
+ /home/jan/build/wireless-redox/quality/calcache-20261210-1346/comparison-{clippy,test}.log.
+
+## Native shared transport handoff
+
+The actual deployed stock ath12k_mac_get_target_pdev_id function
+at 0x205b8 matches the local reference source: on single-pdev
+hardware, it uses the active VIF's channel-band-matched firmware
+pdev from the original service-ready PHY inventory, or the first
+firmware pdev when no VIF is active; other hardware uses the
+original physical pdev. Both captured Wave7 requests returned
+the original pdev 1 cookie on independently identified device
+members. The native upper must derive the target pdev from
+acknowledged PHY discovery, not Linux MAC index, an MLD link ID,
+or a report cookie.
+
+Shared files are actively claimed by #355/#259/#224. The live
+#355 composition is discovery-only and currently discards optional
+RawHtt/HTT Service messages in the original protocol callback;
+it has no runtime RF producer. The calibration transport handoff
+is recorded in #355 comment 7589330185: original controller-owned
+HTT reservation, definitive actual CE publication/cancellation,
+then exact original ordered HTT payload and acknowledged boot/radio
+context. No competing native transport or speculative publication
+path was added.

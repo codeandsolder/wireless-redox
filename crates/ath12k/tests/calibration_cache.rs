@@ -812,6 +812,221 @@ mod latency {
         }
         Ok(())
     }
+    #[test]
+    fn original_repeated_reports_compare_without_inventing_calibrations() -> Result<(), String> {
+        use super::{CounterScope, nz};
+        use wireless_ath12k::calibration_cache::latency::comparison::{
+            Difference, GroupComparison, Snapshot,
+        };
+        // Both independently captured repeat frames were byte-identical.
+        let fixtures = [
+            include_bytes!("support/calibration-wbe-ipq5332.bin"),
+            include_bytes!("support/calibration-wbe-qcn6432.bin"),
+        ];
+        for (index, bytes) in fixtures.into_iter().enumerate() {
+            let (chip, digest, _, _) = CATALOGS[index + 2];
+            let profile =
+                Profile::from_digest(chip, digest).map_err(|error| format!("{error:?}"))?;
+            let old = context(chip);
+            let mut new = old;
+            new.stamp.ticks += 31_000_000;
+            let scope = CounterScope {
+                radio: old.radio,
+                generation: nz(10),
+            };
+            let before =
+                Report::decode(profile, old, &bytes[16..]).map_err(|error| format!("{error:?}"))?;
+            let after =
+                Report::decode(profile, new, &bytes[16..]).map_err(|error| format!("{error:?}"))?;
+            let prior = Snapshot::new(before, scope).map_err(|error| format!("{error:?}"))?;
+            let later = Snapshot::new(after, scope).map_err(|error| format!("{error:?}"))?;
+            let comparison = later.since(prior).map_err(|error| format!("{error:?}"))?;
+            assert_eq!(comparison.before().context, old);
+            assert_eq!(comparison.after().context, new);
+            assert_eq!(
+                comparison
+                    .groups()
+                    .map(|g| g.rows().count())
+                    .collect::<Vec<_>>(),
+                [0, 8, 0, 1]
+            );
+            for row in comparison.groups().flat_map(GroupComparison::rows) {
+                let d = row
+                    .observed_differences()
+                    .ok_or("both physical rows present")?;
+                assert_eq!(d.invocations, Difference::Nondecreasing(0));
+                assert_eq!(d.total_us, Difference::Nondecreasing(0));
+                assert_eq!(d.histogram, Some([Difference::Nondecreasing(0); 3]));
+                assert_eq!(d.fault_total, Difference::Nondecreasing(0));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn changed_prefix_preserves_visibility_and_counter_discontinuity() -> Result<(), String> {
+        use super::{CounterScope, nz};
+        use wireless_ath12k::calibration_cache::latency::comparison::{
+            Difference, Presence, Snapshot,
+        };
+        let (chip, digest, _, _) = CATALOGS[2];
+        let profile = Profile::from_digest(chip, digest).map_err(|error| format!("{error:?}"))?;
+        let old = context(chip);
+        let mut new = old;
+        new.stamp.ticks += 10;
+        new.configuration = Some(nz(19));
+        let scope = CounterScope {
+            radio: old.radio,
+            generation: nz(41),
+        };
+        let mut a = fixture();
+        let mut b = fixture();
+        // Full group: a newly visible low index pushes a previously
+        // visible high index outside the producer's emitted prefix.
+        // Another previously absent low index becomes visible without
+        // receiving a synthetic zero baseline.
+        for (slot, (left, right)) in [2_u32, 4, 6, 8, 10, 12, 14, 16]
+            .into_iter()
+            .zip([1, 2, 4, 5, 6, 8, 10, 12])
+            .enumerate()
+        {
+            row(&mut a, 1404 + slot * 52, left);
+            row(&mut b, 1404 + slot * 52, right);
+        }
+        // Type 4 remains visible; its count advanced before completion,
+        // its total decreased, and the histogram interval changed.
+        let offset = 1404 + 2 * 52;
+        for (word, value) in [(0, 38_u32), (4, 10), (5, 40), (10, 14)] {
+            b[offset + word * 4..offset + word * 4 + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let before = Report::decode(profile, old, &a).map_err(|error| format!("{error:?}"))?;
+        let after = Report::decode(profile, new, &b).map_err(|error| format!("{error:?}"))?;
+        let prior = Snapshot::new(before, scope).map_err(|error| format!("{error:?}"))?;
+        let later = Snapshot::new(after, scope).map_err(|error| format!("{error:?}"))?;
+        let comparison = later.since(prior).map_err(|error| format!("{error:?}"))?;
+        let group = comparison
+            .groups()
+            .find(|g| g.kind() == GroupKind::DpdSplit)
+            .ok_or("DPD group")?;
+        let rows = group.rows().collect::<Vec<_>>();
+        assert_eq!(
+            rows.iter().map(|r| r.calibration_type).collect::<Vec<_>>(),
+            [1, 2, 4, 5, 6, 8, 10, 12, 14, 16]
+        );
+        for id in [1, 5] {
+            let r = rows
+                .iter()
+                .find(|r| r.calibration_type == id)
+                .ok_or("newly visible")?;
+            assert_eq!(r.before, Presence::NotEmitted);
+            assert!(matches!(r.after, Presence::Emitted(_)));
+            assert_eq!(r.observed_differences(), None);
+        }
+        for id in [14, 16] {
+            let r = rows
+                .iter()
+                .find(|r| r.calibration_type == id)
+                .ok_or("no longer visible")?;
+            assert!(matches!(r.before, Presence::Emitted(_)));
+            assert_eq!(r.after, Presence::BeyondCapacity);
+            assert_eq!(r.observed_differences(), None);
+        }
+        let retained = rows
+            .iter()
+            .find(|r| r.calibration_type == 4)
+            .ok_or("matched by type")?;
+        let d = retained.observed_differences().ok_or("both rows")?;
+        assert_eq!(d.invocations, Difference::Nondecreasing(1));
+        assert_eq!(
+            d.total_us,
+            Difference::Decreased {
+                before: 1000,
+                after: 10
+            }
+        );
+        assert_eq!(d.histogram, None);
+        assert_eq!(d.fault_total, Difference::Nondecreasing(3));
+        // Reversing the observations is rejected, not a wrap calculation.
+        assert_eq!(prior.since(later).err(), Some(super::Error::Unordered));
+        Ok(())
+    }
+
+    #[test]
+    fn comparisons_refuse_counter_identity_or_clock_substitution() -> Result<(), String> {
+        use super::{CounterScope, nz};
+        use wireless_ath12k::calibration_cache::latency::comparison::Snapshot;
+        let (chip, digest, _, _) = CATALOGS[2];
+        let profile = Profile::from_digest(chip, digest).map_err(|error| format!("{error:?}"))?;
+        let bytes = fixture();
+        let old = context(chip);
+        let scope = CounterScope {
+            radio: old.radio,
+            generation: nz(41),
+        };
+        let prior = Snapshot::new(
+            Report::decode(profile, old, &bytes).map_err(|error| format!("{error:?}"))?,
+            scope,
+        )
+        .map_err(|error| format!("{error:?}"))?;
+        let mut new = old;
+        new.stamp.ticks += 100;
+        let report = Report::decode(profile, new, &bytes).map_err(|error| format!("{error:?}"))?;
+        let reset_scope = CounterScope {
+            generation: nz(42),
+            ..scope
+        };
+        assert_eq!(
+            Snapshot::new(report, reset_scope)
+                .map_err(|error| format!("{error:?}"))?
+                .since(prior)
+                .err(),
+            Some(super::Error::DifferentStream)
+        );
+        let mut reboot = new;
+        reboot.radio.boot.generation = nz(87);
+        let report =
+            Report::decode(profile, reboot, &bytes).map_err(|error| format!("{error:?}"))?;
+        assert_eq!(
+            Snapshot::new(report, scope).err(),
+            Some(super::Error::DifferentStream)
+        );
+        let reboot_scope = CounterScope {
+            radio: reboot.radio,
+            ..scope
+        };
+        assert_eq!(
+            Snapshot::new(report, reboot_scope)
+                .map_err(|error| format!("{error:?}"))?
+                .since(prior)
+                .err(),
+            Some(super::Error::DifferentStream)
+        );
+        let other_profile =
+            Profile::from_digest(chip, CATALOGS[0].1).map_err(|error| format!("{error:?}"))?;
+        assert_eq!(
+            Snapshot::new(
+                Report::decode(other_profile, new, &bytes).map_err(|error| format!("{error:?}"))?,
+                scope
+            )
+            .map_err(|error| format!("{error:?}"))?
+            .since(prior)
+            .err(),
+            Some(super::Error::DifferentStream)
+        );
+        new.stamp.clock.domain = nz(88);
+        assert_eq!(
+            Snapshot::new(
+                Report::decode(profile, new, &bytes).map_err(|error| format!("{error:?}"))?,
+                scope
+            )
+            .map_err(|error| format!("{error:?}"))?
+            .since(prior)
+            .err(),
+            Some(super::Error::Unordered)
+        );
+        assert_eq!(prior.since(prior).err(), Some(super::Error::Unordered));
+        Ok(())
+    }
 }
 
 mod retention {
