@@ -1006,6 +1006,12 @@ impl Authority {
         Ok(id)
     }
 
+    /// Exact outstanding negotiation, including an uncertain peer outcome.
+    #[must_use = "do not replace an unresolved negotiation with a static map"]
+    pub fn pending(&self) -> Option<Negotiation> {
+        self.pending.map(|pending| pending.id)
+    }
+
     /// Complete proposed mapping for the exact pending peer negotiation.
     /// This is not a publication permit or firmware acknowledgment.
     ///
