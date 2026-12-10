@@ -34,8 +34,9 @@ use wireless_mt7925::{
     rx::{Frame, PacketKind},
     rx_normalize,
     scan::retirement::Layout,
-    session::{Epoch, Event},
+    session::Epoch,
     status, txfree,
+    transport::Observation,
 };
 
 use crate::{
@@ -874,7 +875,8 @@ impl Signals for Callbacks {
     }
 }
 impl mt7925_inbox::Events for Callbacks {
-    fn event(&mut self, event: Event<'_>) -> Result {
+    fn event(&mut self, observation: Observation<'_>) -> Result {
+        let event = observation.event();
         {
             let mut gate = self.0.gate.lock();
             gate.mcu = gate.mcu.saturating_add(1);

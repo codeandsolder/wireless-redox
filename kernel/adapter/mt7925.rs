@@ -25,8 +25,8 @@ use wireless_mt7925::{
     offchannel::Ticket as NativeTicket,
     pci::{RingKind, RingMemory},
     ring, rx,
-    session::{Epoch, Event},
-    transport::Received,
+    session::Epoch,
+    transport::{Observation, Received},
 };
 
 use super::{
@@ -326,7 +326,7 @@ pub(crate) trait Queues {
     fn admit(&self) -> Result;
     fn wait_tx(&mut self, ring: RingKind, deadline_ms: u64) -> Result;
     fn receive(&mut self, scratch: &mut [u8], deadline_ms: u64) -> Result<Option<Received>>;
-    fn event(&mut self, event: Event<'_>) -> Result;
+    fn event(&mut self, event: Observation<'_>) -> Result;
 }
 
 /// The concrete streaming-map implementation used by the native DmaLink.
@@ -366,7 +366,7 @@ impl<Q: Queues> dma_link::Platform for Platform<'_, Q> {
         self.queues.receive(scratch, deadline_ms)
     }
 
-    fn event(&mut self, event: Event<'_>) -> Result {
+    fn event(&mut self, event: Observation<'_>) -> Result {
         self.queues.event(event)
     }
 }

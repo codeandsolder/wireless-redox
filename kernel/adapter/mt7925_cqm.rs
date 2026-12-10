@@ -8,9 +8,9 @@ use kernel::{
 use wireless_mt7925::{
     cqm::{self, Notice, Owner, Prepared, Publication, Threshold, Ticket},
     dma_link, offchannel,
-    session::{Epoch, Event},
+    session::Epoch,
     status::Station,
-    transport,
+    transport::{self, Observation},
 };
 
 use super::{
@@ -59,9 +59,10 @@ impl<E, T: Send + 'static, C: Delivery<T>> Router<E, T, C> {
 }
 
 impl<E: Observer, T: Send + 'static, C: Delivery<T>> Events for Router<E, T, C> {
-    fn event(&mut self, event: Event<'_>) -> Result {
+    fn event(&mut self, observation: Observation<'_>) -> Result {
+        let event = observation.event();
         if !event.unified() || event.id != cqm::EVENT {
-            return self.other.event(event);
+            return self.other.event(observation);
         }
         let notice = self
             .stations

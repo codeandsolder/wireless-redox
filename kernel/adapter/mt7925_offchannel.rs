@@ -17,7 +17,7 @@ use wireless_mt7925::{
     offchannel::{self, Notice, Owner, Prepared, Progress, Ticket},
     regulatory::Regulatory,
     scan::retirement::{Layout, Observation},
-    session::{Epoch, Event, Reply},
+    session::{Epoch, Reply},
     station::{Outcome, Registry},
     status::Station,
     transport::{self, Doorbell, Publication},
@@ -69,7 +69,8 @@ impl<E> EventRouter<E> {
 }
 
 impl<E: Observer> Events for EventRouter<E> {
-    fn event(&mut self, event: Event<'_>) -> Result {
+    fn event(&mut self, observation: transport::Observation<'_>) -> Result {
+        let event = observation.event();
         if event.unified()
             && matches!(
                 event.id,
@@ -87,7 +88,7 @@ impl<E: Observer> Events for EventRouter<E> {
             }
             self.other.offchannel(notice)
         } else {
-            self.other.event(event)
+            self.other.event(observation)
         }
     }
 }

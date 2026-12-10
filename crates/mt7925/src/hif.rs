@@ -326,7 +326,7 @@ impl Owner {
             COMMAND,
             &request(self.interface, suspend),
             EVENT,
-            |event| decode(event.payload)?.confirm(self.interface, suspend),
+            |event| decode(event.event().payload)?.confirm(self.interface, suspend),
         );
         match result {
             Ok(()) => {
