@@ -2,7 +2,7 @@
 // Copyright (c) 2018-2021 The Linux Foundation. All rights reserved.
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 // Wire layouts from ath12k/hal.h, wifi7/hal_desc.h and wifi7/hal_rx.c.
-//! QCN9274-family REO command and status descriptors.
+//! Wave 7 REO command and status descriptors (QSDK13 QCA5332/QCN6432).
 //!
 //! IPQ5332 and QCN6432 on Wave 7 both use the 64-bit TLV header.
 //! A 32-bit-header chip must have its own explicit layout, not a fallback.
@@ -71,10 +71,9 @@ impl Command {
     /// address. Queue operations and entire-cache flush must request a
     /// status. Unused descriptor bytes are zeroed.
     pub fn encode(self, header: CommandHeader) -> Result<[u8; COMMAND_BYTES], Error> {
-        let (tag, body_bytes, address, flags, info1, info2) = match self {
+        let (tag, address, flags, info1, info2) = match self {
             Self::QueueStats { address, clear } => (
                 281_u32,
-                40_u32,
                 Some(address),
                 u32::from(clear) << 8,
                 0_u32,
@@ -84,7 +83,7 @@ impl Command {
                 if !header.status_required {
                     return Err(Error::StatusRequired);
                 }
-                (283, 36, None, 1 << 14, 0, 0)
+                (283, None, 1 << 14, 0, 0)
             }
             Self::Queue(operation) => {
                 if !header.status_required {
@@ -97,7 +96,6 @@ impl Command {
                         // Reset PN and sequence validity; 48-bit PN size is 1.
                         (
                             339,
-                            36,
                             Some(address),
                             (1 << 19) | (1 << 23) | (1 << 25) | (1 << 29) | (1 << 30),
                             enable << 27,
@@ -106,7 +104,7 @@ impl Command {
                     }
                     // Preserve the driver's valid-bit update workaround
                     // and the encoder's minimum BA window field (2-1).
-                    Operation::Delete { address } => (339, 36, Some(address), 1 << 9, 1 << 16, 1),
+                    Operation::Delete { address } => (339, Some(address), 1 << 9, 1 << 16, 1),
                     Operation::Flush {
                         address,
                         forward_all,
@@ -114,7 +112,6 @@ impl Command {
                         ..
                     } => (
                         283,
-                        36,
                         Some(address),
                         (u32::from(forward_all) << 8) | (u32::from(bitmap_1k) << 15),
                         0,
@@ -132,9 +129,9 @@ impl Command {
         }
         let address_bytes = address.unwrap_or(0).to_le_bytes();
         let mut entry = [0; COMMAND_BYTES];
-        // HAL encodes tag at bits 1..9, length at 10..25, zero user/reserved.
-        // Our command sizes also fit the documented 12-bit TLV64 length.
-        entry[..8].copy_from_slice(&u64::from((tag << 1) | (body_bytes << 10)).to_le_bytes());
+        // Both chip-specific generated structs contain ten dwords, including
+        // the final TLV64 padding word. QSDK HAL declares sizeof(struct).
+        entry[..8].copy_from_slice(&u64::from((tag << 1) | (40 << 10)).to_le_bytes());
         entry[8..12].copy_from_slice(&header.encode());
         entry[12..16].copy_from_slice(&address_bytes[..4]);
         entry[16..20].copy_from_slice(&(u32::from(address_bytes[4]) | flags).to_le_bytes());
@@ -159,13 +156,11 @@ pub fn decode_status(entry: &[u8]) -> Result<Status, Error> {
     let payload = tail.get(..len).ok_or(Error::TruncatedTlv)?;
     // Validate the complete known layout, even though retirement only
     // consumes the uniform header and flush error bits.
-    let minimum = match tag {
-        285 => 104,
-        287 => 100,
-        172 => 8,
+    match tag {
+        285 | 287 | 172 => {}
         _ => return Err(Error::Status(reo::Error::InvalidStatusTag(tag))),
-    };
-    if payload.len() < minimum {
+    }
+    if payload.len() != STATUS_BYTES - 8 {
         return Err(Error::Status(reo::Error::TruncatedStatus));
     }
     Ok(Status::parse(tag, payload)?)

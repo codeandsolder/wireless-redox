@@ -268,7 +268,7 @@ fn exception_snapshot_distinguishes_direct_and_link_owners() -> Result<(), Strin
 fn status_snapshot_preserves_malformed_records_without_retiring_any_command() -> Result<(), String>
 {
     let mut status = vec![0; 112];
-    let header = (u32::from(Kind::UpdateQueue.status_tag()) << 1) | (8 << 10);
+    let header = (u32::from(Kind::UpdateQueue.status_tag()) << 1) | (104 << 10);
     status[..4].copy_from_slice(&header.to_le_bytes());
     status[8..10].copy_from_slice(&1u16.to_le_bytes());
     let entries = vec![status, vec![0; 112], vec![0; 112]];

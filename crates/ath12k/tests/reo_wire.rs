@@ -31,7 +31,7 @@ fn exact_wave7_command_descriptors() -> Result<(), Error> {
         (
             Command::FlushEntireCache,
             true,
-            [(283 << 1) | (36 << 10), 0, 0x10001, 0, 0x4000, 0, 0],
+            [(283 << 1) | (40 << 10), 0, 0x10001, 0, 0x4000, 0, 0],
         ),
         (
             Command::QueueStats {
@@ -45,7 +45,7 @@ fn exact_wave7_command_descriptors() -> Result<(), Error> {
             Command::Queue(Operation::Delete { address }),
             true,
             [
-                (339 << 1) | (36 << 10),
+                (339 << 1) | (40 << 10),
                 0,
                 0x10001,
                 0x1234_5680,
@@ -62,7 +62,7 @@ fn exact_wave7_command_descriptors() -> Result<(), Error> {
                 bitmap_1k: false,
             }),
             true,
-            [(283 << 1) | (36 << 10), 0, 0x10001, 0x1234_5680, 0xab, 0, 0],
+            [(283 << 1) | (40 << 10), 0, 0x10001, 0x1234_5680, 0xab, 0, 0],
         ),
         (
             Command::Queue(Operation::Flush {
@@ -73,7 +73,7 @@ fn exact_wave7_command_descriptors() -> Result<(), Error> {
             }),
             true,
             [
-                (283 << 1) | (36 << 10),
+                (283 << 1) | (40 << 10),
                 0,
                 0x10001,
                 0x1234_5680,
@@ -118,11 +118,7 @@ fn exact_wave7_command_descriptors() -> Result<(), Error> {
 }
 
 fn make_status(number: u16, kind: Kind, raw: u32, flush: u32) -> [u8; reo_wire::STATUS_BYTES] {
-    let length = match kind {
-        Kind::QueueStats => 104,
-        Kind::FlushCache => 100,
-        Kind::UpdateQueue => 8,
-    };
+    let length = 104;
     let mut entry = [0; reo_wire::STATUS_BYTES];
     let tlv = u32::from(kind.status_tag()) << 1 | length << 10;
     entry[..4].copy_from_slice(&tlv.to_le_bytes());
@@ -138,12 +134,7 @@ fn status_tlv_geometry_and_error_indicators() -> Result<(), Error> {
         let status = reo_wire::decode_status(&bytes)?;
         assert_eq!(status.kind(), kind);
         assert_eq!(status.outcome(), Outcome::Success);
-        let min = match kind {
-            Kind::QueueStats => 112,
-            Kind::FlushCache => 108,
-            Kind::UpdateQueue => 16,
-        };
-        for len in 0..min {
+        for len in 0..reo_wire::STATUS_BYTES {
             assert!(reo_wire::decode_status(&bytes[..len]).is_err());
         }
         // A short declared TLV cannot borrow bytes from unused ring padding.
@@ -386,10 +377,12 @@ fn physical_entire_cache_flush_failure_is_correlated_not_retirement() -> Result<
             .into_iter()
             .flat_map(u32::to_le_bytes)
             .collect::<Vec<_>>();
-        assert_eq!(
-            Command::FlushEntireCache.encode(header(1, true)?)?,
-            bytes.as_slice()
-        );
+        // Mode 21 used the upstream HAL's short length. The exact chip
+        // headers include the final padding dword in the declared body.
+        let corrected = Command::FlushEntireCache.encode(header(1, true)?)?;
+        assert_eq!(bytes.get(..4), Some(0x9236_u32.to_le_bytes().as_slice()));
+        assert_eq!(corrected.get(..4), Some(0xa236_u32.to_le_bytes().as_slice()));
+        assert_eq!(corrected.get(4..), bytes.get(4..));
         assert_eq!(field(result, "len=")?, "104");
         // The receipt records the observed payload prefix, not its reserved tail.
         let mut prefix = [0; 12];
