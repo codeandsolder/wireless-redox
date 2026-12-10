@@ -3086,6 +3086,18 @@ impl Transport {
         Ok(())
     }
 
+    fn validate_twt_dependencies(&self, purpose: Purpose) -> Result<(), Error> {
+        match purpose {
+            Purpose::Vdev { ticket, .. } if Self::twt_disrupts_vif(ticket.operation()) => {
+                self.check_twt_vif_drain(ticket.target())
+            }
+            Purpose::Peer(ticket) if ticket.operation() != peer::Operation::Create => {
+                self.check_twt_peer_drain(ticket.link())
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn validate_dependencies(
         &self,
         reservation: &Reservation,
@@ -3093,15 +3105,7 @@ impl Transport {
         publish: bool,
     ) -> Result<Option<wmi_key::Ticket>, Error> {
         if publish {
-            match reservation.purpose {
-                Purpose::Vdev { ticket, .. } if Self::twt_disrupts_vif(ticket.operation()) => {
-                    self.check_twt_vif_drain(ticket.target())?;
-                }
-                Purpose::Peer(ticket) if ticket.operation() != peer::Operation::Create => {
-                    self.check_twt_peer_drain(ticket.link())?;
-                }
-                _ => {}
-            }
+            self.validate_twt_dependencies(reservation.purpose)?;
         }
         match reservation.purpose {
             Purpose::BroadcastTtlm {
