@@ -1863,8 +1863,7 @@ fn reset_reclaims_partial_chain(
     assert_eq!(pool.states(), &[State::Device, State::Device, original[2]]);
     // An unrelated live claim remains excluded from the rebuilt list.
     // Fixture: simulated old packet references are all joined.
-    let receipt = check(pool.reclaim_for_recovery(permit, &other))?;
-    drop(receipt);
+    let _receipt = check(pool.reclaim_for_recovery(permit, &other))?;
     // Fixture: deliberately repeat the original receipt to verify stale
     // rejection without any device publication.
     assert_eq!(
