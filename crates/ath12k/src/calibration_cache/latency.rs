@@ -2,6 +2,8 @@
 //! Request 52 / TLV 193 calibration latency records from the four known
 //! Wave 7 firmware producers. This is not the legacy host tag 168 layout.
 
+pub mod comparison;
+
 use super::{Context, word};
 use crate::diagnostic_catalog::Profile;
 
@@ -83,11 +85,14 @@ pub struct Row {
     pub calibration_type: u32,
     /// Number of invocations.
     pub count: u32,
-    /// Minimum recorded interval in microseconds.
+    /// Minimum recorded interval in microseconds. The initializer uses
+    /// the all-ones sentinel before any recorded completion.
     pub min_us: u32,
     /// Maximum recorded interval in microseconds.
     pub max_us: u32,
-    /// Last recorded interval in microseconds.
+    /// Last recorded interval in microseconds, or the low timer word
+    /// sampled at the beginning of an in-progress operation. The producer
+    /// does not include an independent in-progress indicator.
     pub last_us: u32,
     /// Accumulated recorded microseconds (original 32-bit counter).
     pub total_us: u32,
