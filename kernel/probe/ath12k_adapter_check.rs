@@ -997,6 +997,11 @@ mod startup_codegen {
         &Controller,
         Ticket,
     ) -> core::result::Result<(), htc_ingress::Error> = Controller::abandon_link_query;
+    #[used]
+    static LINK_QUERY_FENCE: unsafe fn(
+        &Controller,
+        Ticket,
+    ) -> core::result::Result<(), htc_ingress::Error> = Controller::link_query_ingress_fenced;
     type TwtDialogs = wireless_ath12k::twt_dialog::owner::Dialogs<
         [wireless_ath12k::twt_dialog::owner::DialogSlot; 2],
     >;

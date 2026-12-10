@@ -150,7 +150,7 @@ impl<P: Protocol> Controller<P> {
         &self,
         ticket: dynamic_link::Ticket,
     ) -> core::result::Result<bool, htc_ingress::Error> {
-        {
+        let expired = self.shared.peers.with_peers(|_| {
             let mut ingress = self.shared.ingress.lock();
             self.admission()?;
             let transport = ingress.transport_mut()?;
@@ -160,9 +160,12 @@ impl<P: Protocol> Controller<P> {
             transport
                 .abandon_link_query(ticket)
                 .map_err(htc_ingress::Error::Transport)?;
+            Ok::<_, htc_ingress::Error>(true)
+        })?;
+        if expired {
+            self.report_fault(Fault::LinkQueryAbandoned(ticket));
         }
-        self.report_fault(Fault::LinkQueryAbandoned(ticket));
-        Ok(true)
+        Ok(expired)
     }
 
     /// An observed report whose original association can no longer be
@@ -172,15 +175,38 @@ impl<P: Protocol> Controller<P> {
         &self,
         ticket: dynamic_link::Ticket,
     ) -> core::result::Result<(), htc_ingress::Error> {
-        {
+        self.shared.peers.with_peers(|_| {
             let mut ingress = self.shared.ingress.lock();
             self.admission()?;
             ingress
                 .transport_mut()?
                 .abandon_link_query(ticket)
-                .map_err(htc_ingress::Error::Transport)?;
-        }
+                .map_err(htc_ingress::Error::Transport)
+        })?;
         self.report_fault(Fault::LinkQueryAbandoned(ticket));
         Ok(())
+    }
+
+    /// Retire the exact completed query's response route under the
+    /// original group/ingress serialization, allowing the slot to be reused.
+    ///
+    /// # Safety
+    /// The caller has independently fenced this original query's firmware
+    /// response producer and joined all outstanding ingress and deferred
+    /// consumers. Receipt of a report, a timeout or transport credit return
+    /// alone does not establish that fence. The fence must remain effective
+    /// until this call returns.
+    pub(crate) unsafe fn link_query_ingress_fenced(
+        &self,
+        ticket: dynamic_link::Ticket,
+    ) -> core::result::Result<(), htc_ingress::Error> {
+        self.shared.peers.with_peers(|_| {
+            let mut ingress = self.shared.ingress.lock();
+            self.admission()?;
+            ingress
+                .transport_mut()?
+                .link_query_ingress_fenced(ticket)
+                .map_err(htc_ingress::Error::Transport)
+        })
     }
 }
