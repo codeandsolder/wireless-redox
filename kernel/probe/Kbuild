@@ -5,7 +5,7 @@
 # It never links a legacy wireless C helper or registers a physical radio.
 ifeq ($(WIRELESS_REDOX_QRTR_RETIREMENT_TEST),1)
 obj-m += wireless_qrtr_retirement_test.o
-wireless_qrtr_retirement_test-y := qrtr_retirement_test.o qrtr_helper.o
+wireless_qrtr_retirement_test-y := qrtr_retirement_test.o qrtr_helper.o qrtr_retirement_timer.o
 else ifeq ($(WIRELESS_REDOX_DFS_STORE_TEST),1)
 obj-m += wireless_dfs_store_test.o
 CFLAGS_dfs_store_helper.o += -DWIRELESS_REDOX_DFS_STORE_TEST

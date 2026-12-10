@@ -32,6 +32,6 @@ if ! timeout 60 qemu-system-x86_64 -machine q35,accel=kvm -cpu host -smp 2 -m 38
     exit 1
 fi
 cat "$work/guest.log"
-for marker in QUEUED WAKE DEADLINE 'ORIGINAL SOCKET' UNLOAD GUEST; do
+for marker in RESCHEDULE QUEUED WAKE DEADLINE 'ORIGINAL SOCKET' UNLOAD GUEST; do
     rg -qF "QRTR RETIREMENT $marker PASS" "$work/guest.log"
 done
