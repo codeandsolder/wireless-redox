@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Direct-buffer capability, configuration and release WMI records.
 use super::{Error, Module};
-use crate::wmi::{Message, Tag, Tlv, Tlvs};
+use crate::{
+    transport::Radio,
+    wmi::{Message, Tag, Tlv, Tlvs},
+};
 
 /// Advertised minimum ring dimensions for one firmware radio and module.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -97,6 +100,136 @@ impl Config {
             put(&mut out, 40 + 4 * index, word);
         }
         Ok(out)
+    }
+}
+
+/// Firmware acknowledgement of a specific DBR ring configuration.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ConfigReply {
+    /// Original firmware physical radio identifier.
+    pub pdev: u32,
+    /// Original ring module.
+    pub module: Module,
+    /// Raw `A_STATUS` configuration result; zero is success.
+    pub status: u32,
+}
+
+impl ConfigReply {
+    /// Decode the original 0x401b / 0x2c1 configuration response.
+    ///
+    /// # Errors
+    /// Wrong event, malformed TLV, unsupported module or trailing data.
+    pub fn parse(message: Message<'_>) -> Result<Self, Error> {
+        if message.header.id.get() != 0x401b {
+            return Err(Error::Wire);
+        }
+        let mut tlvs = message.tlvs.iter();
+        let [pdev, module, status] = words::<3>(tlvs.next().ok_or(Error::Wire)?, 0x2c1)?;
+        if tlvs.next().is_some() {
+            return Err(Error::Wire);
+        }
+        Ok(Self {
+            pdev,
+            module: Module::parse(module)?,
+            status,
+        })
+    }
+}
+
+/// Acknowledgement failure, preserving the original firmware result.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConfigAckError {
+    /// Wrong original boot, radio or module.
+    Identity,
+    /// Firmware rejected configuration.
+    Firmware(u32),
+}
+
+/// The single outstanding configuration for one original radio/module.
+///
+/// There is no wire nonce. The actual owner serializes configuration and
+/// retains the ingress boot before deferral; no ring-local reconfiguration
+/// is permitted until its independent producer/event fence is established.
+#[derive(Debug)]
+pub struct PendingConfig {
+    radio: Radio,
+    cap: Capability,
+    config: Config,
+}
+
+/// Receipt for a successfully acknowledged original physical ring.
+/// This proves the command result, not DMA quiescence or RF admission.
+/// The adapter retains the exact original ring while using the receipt.
+#[derive(Debug)]
+pub struct ConfiguredRing {
+    radio: Radio,
+    cap: Capability,
+    config: Config,
+}
+
+impl PendingConfig {
+    /// Retain the exact already prepared ring and serialize its request.
+    ///
+    /// # Errors
+    /// Incompatible original radio, capability or configuration extent.
+    pub fn prepare(
+        radio: Radio,
+        cap: Capability,
+        config: Config,
+    ) -> Result<(Self, [u8; 56]), Error> {
+        if cap.pdev != radio.firmware_pdev {
+            return Err(Error::Identity);
+        }
+        let bytes = config.encode(cap)?;
+        Ok((Self { radio, cap, config }, bytes))
+    }
+
+    /// Qualify a correlated reply against the original ingress radio.
+    /// A mismatched reply does not consume the pending configuration.
+    ///
+    /// # Errors
+    /// Missing pending owner, wrong original identity or firmware failure.
+    pub fn acknowledge(
+        pending: &mut Option<Self>,
+        ingress: Radio,
+        reply: ConfigReply,
+    ) -> Result<ConfiguredRing, ConfigAckError> {
+        let request = pending.as_ref().ok_or(ConfigAckError::Identity)?;
+        if ingress != request.radio
+            || reply.pdev != request.cap.pdev
+            || reply.module != request.cap.module
+        {
+            return Err(ConfigAckError::Identity);
+        }
+        let request = pending.take().ok_or(ConfigAckError::Identity)?;
+        if reply.status != 0 {
+            return Err(ConfigAckError::Firmware(reply.status));
+        }
+        Ok(ConfiguredRing {
+            radio: request.radio,
+            cap: request.cap,
+            config: request.config,
+        })
+    }
+}
+
+impl ConfiguredRing {
+    /// Original physical ring incarnation.
+    #[must_use = "retain the original radio boot"]
+    pub const fn radio(&self) -> Radio {
+        self.radio
+    }
+
+    /// Original advertised capability used for this configuration.
+    #[must_use = "retain the actual firmware capability"]
+    pub const fn capability(&self) -> Capability {
+        self.cap
+    }
+
+    /// Exact acknowledged ring geometry, not an inferred capability.
+    #[must_use = "retain the acknowledged ring geometry"]
+    pub const fn config(&self) -> Config {
+        self.config
     }
 }
 

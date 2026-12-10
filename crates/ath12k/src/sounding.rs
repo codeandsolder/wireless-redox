@@ -139,20 +139,18 @@ impl Request<'_> {
     /// The caller still owns RF legality, negotiated format and publication.
     ///
     /// # Errors
-    /// Missing service or matching ring, invalid peer set, fields or output.
+    /// Missing service or acknowledged matching ring, invalid peer set,
+    /// fields or output.
     pub fn encode(
         self,
         services: &Services,
-        cap: wire::Capability,
+        ring: &wire::ConfiguredRing,
         dst: &mut [u8],
     ) -> Result<usize, Error> {
         self.validate()?;
         if !services.contains(SERVICE)
-            || cap.pdev != self.vif.radio.firmware_pdev
-            || cap.module != direct_buffer::Module::Sounding
-            || cap.entries < 2
-            || cap.bytes == 0
-            || !cap.alignment.is_power_of_two()
+            || ring.radio() != self.vif.radio
+            || ring.capability().module != direct_buffer::Module::Sounding
         {
             return Err(Error::Unsupported);
         }
