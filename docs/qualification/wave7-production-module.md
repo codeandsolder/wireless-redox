@@ -587,3 +587,65 @@ ath12k/mac80211/cfg80211/ieee80211/mt7925 maxima 1952/1744/1456/544/1072 B.
 Candidate pushed, scratch worktree removed, 88 MiB regenerable outputs
 removed; original evidence logs retained. This is separate integration
 qualification, not publication or a live hardware test.
+
+## Concrete native discovery frontend
+
+The original boot graph now supplies a concrete Upper, Protocol and
+Device in wave7_native.rs and wave7_protocol.rs. BootControl captures
+the original qualified PHY/MAC profile, reserves the shared Core
+wiphy privately, binds its exact member and publishes it. Discovery
+is intentionally roleless: Common permits an empty role mask, no
+interface creation or RF grants are accepted, all channels are
+reported disabled, and private regulatory authority is unavailable.
+The real signed global regdb remains the sole global country owner.
+
+Member callbacks retain the same physical-epoch admission Arc and
+exact boot identity. TX metadata is uninhabited until real producers
+exist. Original RX fragments are returned to their original idle
+ring; the discovery frontend retains no RX, monitor or REO owners.
+Unexpected radar and unowned role-specific terminal observations
+halt the group without an automatic successor; the original
+physical recovery cursor still performs all retirement barriers.
+A later terminal fault can revoke a pending automatic restart.
+Group retirement marks its exact members only after the actual
+DevicesDrained proof. Persistent retains the original family and
+Services across firmware epochs; #377 must attach actual recovered
+History and Ready/Deferred journal before enabling a detector or
+RF operation. Discovery has no detector or journal mutation.
+
+Native<B> is the concrete platform Frontend, and Module<B> the
+module owner. The sole remaining type parameter is the actual
+qualified physical Backend implementing recovery::Platform and
+acquiring the exact original resources for the boot. The real
+module! entry must instantiate that backend after #354; neither
+a synthetic backend nor firmware OFF qualifies a physical fence.
+WIRELESS_REDOX_COMPOSITION_CHECK=1 instantiates the actual upper,
+boot path, callbacks and shared family against target kernel APIs
+without registering hardware or replacing the fence.
+
+Commits 6e32f210, 0a63572e, 75c51daa, 0a3ee051. Hosted cfg80211
+dispatch/inventory/production/radio_report/runtime: 78/78 pass;
+strict all-target/all-feature Clippy passes. Final exact native
+6.18.64 x86 KVM guest passes the production Core lifecycle with
+actual iw: redox-discovery shows no interface modes, a disabled
+2412 MHz channel, only get_wiphy/get_interface, rejects managed
+interface creation with EOPNOTSUPP, creates no interface, and
+emits the correct add/remove events alongside the existing
+roleful test radio. No physical RF or firmware boot in this guest.
+
+Actual ARM64 composition object: 1087 functions, max 2016 B.
+Physical member preparation, HIF allocation, firmware profile
+capture, WLFW registration and dispatch command families were
+split to avoid oversized frames. Combined candidate
+b4c46b519b1591cc981f640b0009900ccfa7cd93 preserves pending
+#356/#357/#361 ownership, reconciling the TX charge accessor with
+the queued completion node implementation. All eight compiled
+objects and 6095 measured frames pass the 2048 B limit (combined
+composition 2032 B, both adapters 2016 B, shared objects at most
+1952 B). This is object/stack qualification, not a fully linked
+physical module or hardware qualification. Actual final module
+linkage still requires #354 and the target's signed-regdb verifier
+configuration. Logs: native-discovery-final-tests.log,
+native-discovery-final-clippy.log, native-discovery-production-final.log,
+discovery-guest-final.log, native-discovery-stack.log,
+combined-native-discovery.log, combined-discovery-stack.log.
