@@ -213,6 +213,7 @@ fn paired_recovery_waits_for_both_real_host_operations_before_acknowledgement() 
     let (mut pair, mut fw) = pair()?;
     let [a, b] = fw.members;
     assert_eq!(advance(&mut pair, &mut fw)?, PairProgress::Pending);
+    assert!(!pair.needs_observation_retry());
     assert_eq!(fw.events, []);
     fw.request(1, 8);
     assert_eq!(advance(&mut pair, &mut fw)?, PairProgress::Started);
@@ -272,10 +273,13 @@ fn paired_recovery_waits_for_both_real_host_operations_before_acknowledgement() 
         }
     }
     assert_eq!(advance(&mut pair, &mut fw)?, PairProgress::Pending);
+    assert!(pair.needs_observation_retry());
     fw.words[0][8..12].fill(0);
     assert_eq!(advance(&mut pair, &mut fw)?, PairProgress::Pending);
+    assert!(pair.needs_observation_retry());
     fw.words[1][8..12].fill(0);
     assert_eq!(advance(&mut pair, &mut fw)?, PairProgress::Recovered);
+    assert!(!pair.needs_observation_retry());
 
     // Repeated recovery must come from another firmware initiation. It
     // uses a new serial and the actual new initiating member and reason.
@@ -375,6 +379,7 @@ fn asynchronous_publication_retains_original_start_and_deadline() -> Result<(), 
     fw.publish_ready = [false, true];
     fw.request(1, 8);
     assert_eq!(pair.advance(&mut fw, 10), Ok(PairProgress::Pending));
+    assert!(!pair.needs_observation_retry());
     let first = fw.attempts[0];
     let second = fw.attempts[1];
     assert_eq!(
@@ -444,6 +449,7 @@ fn unstable_sample_after_host_completion_never_replays_host_stage() -> Result<()
     );
     let deadline = pair.deadline();
     assert_eq!(pair.advance(&mut fw, 40), Ok(PairProgress::Pending));
+    assert!(pair.needs_observation_retry());
     assert_eq!(fw.permits.len(), 2);
     assert_eq!(fw.permits[0].serial(), fw.attempts[0].serial());
     assert_eq!(fw.permits[1].serial(), fw.attempts[1].serial());
@@ -454,6 +460,7 @@ fn unstable_sample_after_host_completion_never_replays_host_stage() -> Result<()
         pair.advance(&mut fw, 60),
         Ok(PairProgress::Acknowledged(Stage::PreReset))
     );
+    assert!(!pair.needs_observation_retry());
     assert_eq!(fw.permits.len(), 2);
     assert_eq!(
         pair.deadline(),

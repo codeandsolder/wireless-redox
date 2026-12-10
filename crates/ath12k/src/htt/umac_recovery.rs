@@ -425,8 +425,9 @@ pub trait PairOps {
     fn acknowledge(&mut self, acknowledgement: Acknowledgement) -> Result<(), Self::Error>;
 }
 
-/// Authority to advance exactly one original member's current host
-/// stage. Constructed only after both original firmware requests match.
+/// Authority to advance exactly one original member's current host stage.
+///
+/// Constructed only after both original firmware requests match.
 /// A backend retains the original group/serial and checks the permit
 /// before touching its resources. This is not a terminal DMA fence.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -548,6 +549,7 @@ pub struct Pair {
     budget_ms: NonZeroU32,
     deadline: Option<Deadline>,
     last_ms: Option<u64>,
+    retry_observation: bool,
 }
 
 impl Pair {
@@ -570,6 +572,7 @@ impl Pair {
             budget_ms,
             deadline: None,
             last_ms: None,
+            retry_observation: false,
         })
     }
 
@@ -578,6 +581,7 @@ impl Pair {
     pub const fn invalidate(&mut self) {
         self.phase = PairPhase::Faulted;
         self.deadline = None;
+        self.retry_observation = false;
     }
 
     /// Schedule the original serialized worker at this deadline.
@@ -585,6 +589,14 @@ impl Pair {
     #[must_use]
     pub const fn deadline(&self) -> Option<Deadline> {
         self.deadline
+    }
+
+    /// Whether this pass encountered unstable coherent words or final ACK
+    /// clearance without a promised firmware interrupt. Other pending
+    /// operations wake from their original CE, IRQ or host worker.
+    #[must_use]
+    pub const fn needs_observation_retry(&self) -> bool {
+        self.retry_observation
     }
 
     fn wait(&mut self, waiting: Waiting, now_ms: u64) {
@@ -605,6 +617,7 @@ impl Pair {
         ops: &mut O,
         now_ms: u64,
     ) -> Result<PairProgress, PairFailure<O::Error>> {
+        self.retry_observation = false;
         let result = if self.phase == PairPhase::Faulted {
             Err(PairFailure::Faulted)
         } else if self.last_ms.is_some_and(|last| now_ms < last) {
@@ -624,7 +637,7 @@ impl Pair {
     }
 
     fn observe<O: PairOps>(
-        &self,
+        &mut self,
         ops: &mut O,
     ) -> Result<Option<[Observation; 2]>, PairFailure<O::Error>> {
         let [a, b] = self.members;
@@ -635,7 +648,9 @@ impl Pair {
         {
             return Err(PairFailure::Protocol);
         }
-        Ok(a_sample.zip(b_sample).map(|(a, b)| [a, b]))
+        let samples = a_sample.zip(b_sample).map(Into::into);
+        self.retry_observation = samples.is_none();
+        Ok(samples)
     }
 
     fn step<O: PairOps>(
@@ -691,6 +706,7 @@ impl Pair {
                     self.deadline = None;
                     Ok(PairProgress::Recovered)
                 } else {
+                    self.retry_observation = true;
                     Ok(PairProgress::Pending)
                 }
             }
