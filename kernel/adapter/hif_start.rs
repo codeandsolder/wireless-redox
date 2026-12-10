@@ -6,6 +6,7 @@
 //! Every transfer of an armed allocation is recorded before another
 //! fallible operation. Even incomplete startup uses the group drain fence.
 
+use core::num::NonZeroU32;
 use kernel::{
     device::{Bound, Device},
     prelude::*,
@@ -23,6 +24,7 @@ use wireless_ath12k::{
     htt::MetadataVersion,
     platform_lifecycle::{GroupDrained, Quiesced},
     runtime_start::Stage as GroupStage,
+    startup_wait::{self, Wait, Waiting},
     transport::{BootIdentity, ControlPhase, ControlTicket},
     wmi_init::{self, Decap, MemoryProfile},
 };
@@ -33,6 +35,11 @@ use super::{
     service::{self, Hif, Owners, Retired},
     spt, streaming,
 };
+
+#[path = "hif_start/umac.rs"]
+mod umac;
+#[path = "hif_start/umac_pair.rs"]
+pub(super) mod umac_pair;
 
 const RINGS: [Kind; 3] = [Kind::Source, Kind::Destination, Kind::Status];
 const SLOTS: usize = 1 + PIPE_COUNT * RINGS.len();
@@ -73,6 +80,7 @@ pub(crate) enum Failure {
     ReadyTimeout,
     DiscoveryTimeout,
     RefillTimeout,
+    GroupWait(startup_wait::Expired),
     Wmi(wmi_init::Error),
     Datapath(ce::DatapathFailure),
     Cmem(dp_hw::Error),
@@ -115,6 +123,7 @@ struct Storage {
 }
 
 impl Storage {
+    #[inline(never)]
     fn allocate(device: &Device<Bound>, boot: BootIdentity) -> Result<Self> {
         let prepared = storage(SLOTS, |index| {
             let bytes = if index == 0 {
@@ -544,7 +553,7 @@ impl<P: htc::Protocol> Datapath<P> {
     }
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Stage {
     Connect,
     Discovery { expires: u64 },
@@ -559,23 +568,39 @@ enum Stage {
     Register,
     WaitBound,
     Lmac,
-    DfsOffload,
     WaitPublished,
     WaitEnabled,
     Runtime,
 }
 
+impl Stage {
+    const fn waiting(self) -> Option<Waiting> {
+        match self {
+            Self::Cookies => Some(Waiting::CookieTables),
+            Self::WaitGroup => Some(Waiting::PeerRegistry),
+            Self::WaitPools => Some(Waiting::SharedPools),
+            Self::WaitBound => Some(Waiting::RuntimeBound),
+            Self::WaitPublished => Some(Waiting::RuntimePublished),
+            Self::WaitEnabled => Some(Waiting::RuntimeEnabled),
+            _ => None,
+        }
+    }
+}
+
 struct State<P: htc::Protocol> {
-    storage: Storage,
+    storage: KBox<Storage>,
     interrupts: Option<platform_irq::Armed>,
     controller: htc::Controller<P>,
     hif: Option<Hif<htc::Controller<P>>>,
     active: bool,
     stage: Stage,
+    reported_stage: Option<core::mem::Discriminant<Stage>>,
     datapath: Option<KBox<Datapath<P>>>,
     response: Option<Response>,
     clock: Clock,
+    group_wait: Wait,
     pending: Option<htc::Pending>,
+    recovery: Option<KBox<umac::Member>>,
     closed: bool,
     joined: bool,
     drained: bool,
@@ -776,11 +801,13 @@ impl<P: htc::Protocol> Clone for Owner<P> {
 
 impl<P: htc::Protocol> Owner<P> {
     /// Acquire before starting firmware, using the original bound device.
+    #[inline(never)]
     pub(crate) fn prepare(
         bound: &Device<Bound>,
         resources: &platform_resources::Owner,
         peers: &peer_group::Group,
         group_admission: Arc<wireless_ath12k::platform_lifecycle::Admission>,
+        wait_ms: NonZeroU32,
         protocol: P,
     ) -> Result<Self> {
         let device = resources.with(|armed| {
@@ -792,7 +819,7 @@ impl<P: htc::Protocol> Owner<P> {
             Ok(armed.device().clone())
         })?;
         let boot = resources.boot();
-        let storage = Storage::allocate(bound, boot)?;
+        let storage = KBox::new(Storage::allocate(bound, boot)?, GFP_KERNEL)?;
         let controller = htc::Controller::new(boot, device, peers, group_admission, protocol)?;
         let state = State {
             storage,
@@ -801,10 +828,13 @@ impl<P: htc::Protocol> Owner<P> {
             hif: None,
             active: false,
             stage: Stage::Connect,
+            reported_stage: None,
             datapath: None,
             response: None,
             clock: Clock::new(),
+            group_wait: Wait::new(wait_ms),
             pending: None,
+            recovery: None,
             closed: false,
             joined: false,
             drained: false,
@@ -1085,6 +1115,32 @@ impl<P: htc::Protocol> Owner<P> {
         now: impl Fn() -> u64,
     ) -> core::result::Result<Progress, Failure> {
         let mut state = self.0.state.lock();
+        let progress = self.progress_locked(&mut state, boot, group, test_mode, decap, &now)?;
+        // A group barrier that is already satisfied wins over a stale
+        // timer invocation. Only an actually unsatisfied wait is timed.
+        let waiting = match progress {
+            Progress::Wait if state.active && state.clock.deadline().is_none() => {
+                state.stage.waiting()
+            }
+            _ => None,
+        };
+        state
+            .group_wait
+            .observe(waiting, now())
+            .map_err(Failure::GroupWait)?;
+        Ok(progress)
+    }
+
+    #[inline(never)]
+    fn progress_locked(
+        &self,
+        state: &mut State<P>,
+        boot: &mut Boot<impl AsRef<[u8]>>,
+        group: &mut datapath_group::Group,
+        test_mode: bool,
+        decap: Decap,
+        now: &impl Fn() -> u64,
+    ) -> core::result::Result<Progress, Failure> {
         if state.closed || state.hif.is_none() || boot.running_identity().is_none() {
             return Err(EINVAL.into());
         }
@@ -1096,6 +1152,11 @@ impl<P: htc::Protocol> Owner<P> {
             {
                 state.clock.ready()?;
                 state.active = true;
+                pr_info!(
+                    "Wave7 HTC ready: boot={:?} elapsed_ms={}\n",
+                    self.boot(),
+                    now()
+                );
                 return Ok(Progress::Advanced);
             }
             return match state.clock.due(now()) {
@@ -1109,11 +1170,24 @@ impl<P: htc::Protocol> Owner<P> {
                 _ => Err(EINVAL.into()),
             };
         }
+        // Report only a new stage, not each changed refill deadline.
+        // The serialized owner observes this directly, before attempting
+        // the next command or group transition.
+        let stage = core::mem::discriminant(&state.stage);
+        if state.reported_stage != Some(stage) {
+            state.reported_stage = Some(stage);
+            pr_info!(
+                "Wave7 HIF stage: boot={:?} stage={:?} elapsed_ms={}\n",
+                self.boot(),
+                state.stage,
+                now()
+            );
+        }
         if state.stage == Stage::Runtime {
             state.controller.startup_state().map_err(Failure::Ingress)?;
             return Ok(Progress::Runtime);
         }
-        if let Some(progress) = Self::advance_command(&mut state, &now)? {
+        if let Some(progress) = Self::advance_command(state, now)? {
             return Ok(progress);
         }
         match state.stage {
@@ -1134,17 +1208,17 @@ impl<P: htc::Protocol> Owner<P> {
                             .prepare_control()
                             .map_err(Failure::Prepare)?
                             .ok_or(EINVAL)?;
-                        Self::stage_command(&mut state, pending, Some(Response::Connect), now())
+                        Self::stage_command(state, pending, Some(Response::Connect), now())
                     }
                     _ => Err(EINVAL.into()),
                 }
             }
             Stage::Discovery { expires } => {
-                self.discover(&mut state, boot, group, decap, expires, now())
+                self.discover(state, boot, group, decap, expires, now())
             }
-            Stage::Cookies => Self::progress_cookies(&mut state, group, now()),
-            Stage::Htt => Self::progress_htt(&mut state, test_mode, now()),
-            Stage::Group => Self::progress_group(&mut state, group),
+            Stage::Cookies => Self::progress_cookies(state, group, now()),
+            Stage::Htt => Self::progress_htt(state, test_mode, now()),
+            Stage::Group => Self::progress_group(state, group),
             Stage::WaitGroup => {
                 if !group.installed() {
                     return Ok(Progress::Wait);
@@ -1279,7 +1353,7 @@ impl<P: htc::Protocol> Owner<P> {
             Stage::Lmac => {
                 if let Some(pending) = state.controller.prepare_lmac().map_err(Failure::Prepare)? {
                     // These commands complete on CE publication, not a firmware ACK.
-                    return Self::stage_command(&mut state, pending, None, now());
+                    return Self::stage_command(state, pending, None, now());
                 }
                 if !state
                     .controller
@@ -1288,19 +1362,9 @@ impl<P: htc::Protocol> Owner<P> {
                 {
                     return Err(EINVAL.into());
                 }
-                state.stage = Stage::DfsOffload;
-                Ok(Progress::Advanced)
-            }
-            Stage::DfsOffload => {
-                if let Some(pending) = state
-                    .controller
-                    .prepare_dfs_offload()
-                    .map_err(Failure::Prepare)?
-                {
-                    // Pinned stock ath12k enables offload at PDEV startup.
-                    // No firmware ACK is defined for this command.
-                    return Self::stage_command(&mut state, pending, None, now());
-                }
+                // PDEV DFS offload belongs to the qualified RF owner,
+                // not generic transport bring-up. Discovery has no detector
+                // authority, and CE publication is not a detector ACK.
                 group.observe_runtime(self.boot(), GroupStage::Published)?;
                 state.stage = Stage::WaitPublished;
                 Ok(Progress::Advanced)
@@ -1409,13 +1473,17 @@ impl<P: htc::Protocol> Owner<P> {
         if state.closed {
             None
         } else {
-            match state.stage {
+            let local = match state.stage {
                 Stage::Discovery { expires } => Some(expires),
                 Stage::Refill { expires, next } | Stage::MonitorRefill { expires, next } => {
                     Some(expires.min(next))
                 }
                 _ => state.clock.deadline(),
-            }
+            };
+            [local, state.group_wait.deadline()]
+                .into_iter()
+                .flatten()
+                .min()
         }
     }
 
@@ -1453,6 +1521,9 @@ impl<P: htc::Protocol> Owner<P> {
     pub(super) fn close(&self) -> Result {
         let mut state = self.0.state.lock();
         state.closed = true;
+        if let Some(recovery) = &mut state.recovery {
+            recovery.close();
+        }
         state.controller.close();
         if let Some(runtime) = state.datapath.as_ref().and_then(|dp| dp.runtime.as_ref()) {
             runtime.close();
@@ -1478,30 +1549,45 @@ impl<P: htc::Protocol> Owner<P> {
     }
 
     pub(super) fn join(&self) -> Result {
-        let mut state = self.0.state.lock();
-        if !state.closed {
-            return Err(EBUSY);
-        }
-        if let Some(hif) = &mut state.hif {
-            hif.join()?;
-        }
-        if let Some(runtime) = state.datapath.as_mut().and_then(|dp| dp.runtime.as_mut()) {
-            runtime.join()?;
-        }
-        state.joined = true;
+        let controller = {
+            let mut state = self.0.state.lock();
+            if !state.closed {
+                return Err(EBUSY);
+            }
+            if let Some(recovery) = &mut state.recovery {
+                recovery.join()?;
+            }
+            if let Some(hif) = &mut state.hif {
+                hif.join()?;
+            }
+            if let Some(runtime) = state.datapath.as_mut().and_then(|dp| dp.runtime.as_mut()) {
+                runtime.join()?;
+            }
+            state.controller.clone()
+        };
+        // CE producers have joined. The original process dispatcher may
+        // join upper-layer receipts, so never flush it under the HIF mutex.
+        controller.join_delivery()?;
+        self.0.state.lock().joined = true;
         Ok(())
     }
 
     pub(super) fn drain<'a>(&'a self, proof: &'a Quiesced) -> Result<Drained<'a, P>> {
+        let controller = {
+            let mut state = self.0.state.lock();
+            if !state.joined || !proof.contains(self.boot()) {
+                return Err(EBUSY);
+            }
+            if let Some(hif) = &mut state.hif {
+                hif.drain(proof).map_err(|_| EIO)?;
+            }
+            state.storage.drain(proof)?;
+            state.controller.clone()
+        };
+        // Fenced management retirement delivers original CPU owners to
+        // the upper protocol. The single recovery cursor owns this phase.
+        controller.drain_management(proof)?;
         let mut state = self.0.state.lock();
-        if !state.joined || !proof.contains(self.boot()) {
-            return Err(EBUSY);
-        }
-        if let Some(hif) = &mut state.hif {
-            hif.drain(proof).map_err(|_| EIO)?;
-        }
-        state.storage.drain(proof)?;
-        state.controller.drain_management(proof)?;
         if let Some(runtime) = state.datapath.as_mut().and_then(|dp| dp.runtime.as_mut()) {
             runtime.drain(proof)?;
         }
@@ -1511,12 +1597,16 @@ impl<P: htc::Protocol> Owner<P> {
         let State {
             controller,
             pending,
+            recovery,
             ..
         } = &mut *state;
         if let Some(frame) = pending {
             let _ = controller.cancel(frame);
         }
         drop(pending.take());
+        if let Some(recovery) = recovery {
+            recovery.drain(controller);
+        }
         state.drained = true;
         Ok(Drained { owner: self, proof })
     }
@@ -1542,6 +1632,10 @@ impl<P: htc::Protocol> Owner<P> {
         }
         state.datapath = None;
         state.storage.release(proof)?;
+        if let Some(recovery) = &mut state.recovery {
+            recovery.release(proof)?;
+        }
+        drop(state.recovery.take());
         if let Some(interrupts) = state.interrupts.take() {
             // SAFETY: original CE registration destroyed above; recovery
             // destroyed all NAPI registrations before this operation.

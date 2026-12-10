@@ -4,7 +4,11 @@
 // wmi.h and hw.h. The monitor role exposes PHY receive capabilities only.
 //! Boot-derived band inventory and Linux IEEE capability fields.
 
-use wireless_ieee80211::channel::{Band, Channel};
+use wireless_cfg80211::inventory::capability::Role;
+use wireless_ieee80211::{
+    channel::{Band, Channel},
+    phy::capability::{Eht, He, Ht, Vht},
+};
 
 use crate::{wmi_init::Capabilities, wmi_startup::EhtPhy, wmi_vdev::Streams};
 
@@ -64,56 +68,6 @@ const RATES: [Rate; 12] = [
     rate(480, 0, 0, 1 << 1),
     rate(540, 4, 0, 1 << 1),
 ];
-
-/// HT capability wire fields.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Ht {
-    /// IEEE HT capability bits.
-    pub cap: u16,
-    /// AMPDU exponent.
-    pub factor: u8,
-    /// Minimum MPDU spacing selector.
-    pub density: u8,
-    /// Full supported MCS field.
-    pub mcs: [u8; 16],
-}
-
-/// VHT capability wire fields.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Vht {
-    /// IEEE VHT capability bits.
-    pub cap: u32,
-    /// RX/TX MCS maps and highest-rate fields.
-    pub mcs: [u8; 8],
-}
-
-/// HE capability wire fields.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct He {
-    /// MAC element.
-    pub mac: [u8; 6],
-    /// PHY element.
-    pub phy: [u8; 11],
-    /// RX/TX maps for <=80, 160 and 80+80 MHz.
-    pub mcs: [u8; 12],
-    /// PPE threshold element storage.
-    pub ppe: [u8; 25],
-    /// 6 GHz capability word.
-    pub six_ghz: [u8; 2],
-}
-
-/// EHT capability wire fields.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Eht {
-    /// MAC element.
-    pub mac: [u8; 2],
-    /// PHY element.
-    pub phy: [u8; 9],
-    /// 20 MHz-only or <=80/160/320 MHz MCS union.
-    pub mcs: [u8; 9],
-    /// PPE threshold element storage.
-    pub ppe: [u8; 32],
-}
 
 /// Resolved band capabilities. Regulatory power and board channel policy
 /// are independent inputs to registration, not inferred from these bits.
@@ -411,6 +365,61 @@ impl BandProfile {
         self.band
     }
 
+    /// The original firmware capabilities projected for a supported data
+    /// role, using the reference ath12k HE/EHT role restrictions. Monitor
+    /// has no association capability record; the caller separately gates
+    /// roles by implemented host operations.
+    #[must_use = "publish the PHY fields for the actual interface role"]
+    pub fn role_phy(&self, role: Role) -> Option<(He, Option<Eht>)> {
+        let mut he = self.he?;
+        let mut eht = self.eht;
+        match role {
+            Role::Ap => {
+                he.mac[2] &= !0x10;
+                he.phy[3] &= !3;
+                he.phy[9] |= 8;
+                if let Some(eht) = &mut eht {
+                    eht.phy[0] &= !4;
+                    eht.phy[4] &= !1;
+                    eht.phy[5] &= !2;
+                }
+            }
+            Role::Station => {
+                he.mac[0] = (he.mac[0] & !4) | 2;
+                he.phy[9] |= 4;
+                if let Some(eht) = &mut eht {
+                    eht.phy[7] &= !0x7e;
+                }
+            }
+            Role::Mesh => {
+                // Masks are the union of the named fields in the pinned
+                // ath12k_mac_filter_{he,eht}_cap_mesh routines.
+                for (value, mask) in he.mac.iter_mut().zip([6, 0, 0x54, 0x50, 5, 0xcc]) {
+                    *value &= !mask;
+                }
+                for (value, mask) in he
+                    .phy
+                    .iter_mut()
+                    .zip([0, 0, 0xc0, 0x5b, 2, 0x80, 0x5a, 0xc3, 0x0f, 0x3f, 0])
+                {
+                    *value &= !mask;
+                }
+                if let Some(eht) = &mut eht {
+                    eht.mac[0] &= !1;
+                    for (value, mask) in eht
+                        .phy
+                        .iter_mut()
+                        .zip([0x10, 0, 0, 0xd4, 0x0f, 0xc7, 7, 0x7e, 0])
+                    {
+                        *value &= !mask;
+                    }
+                }
+            }
+            _ => return None,
+        }
+        Some((he, eht))
+    }
+
     /// Original physical channel table, restricted to the selected PHY's
     /// range. The 5.9 GHz FCC restriction is checked on channel admission.
     pub fn channels(&self) -> impl Iterator<Item = Channel> + '_ {
@@ -438,26 +447,217 @@ impl BandProfile {
         permits_region(self.band, self.upper_5g, center_mhz, width_mhz, dfs_region)
     }
 
+    // OFDM/HT/VHT, HE and EHT are independent waveform capabilities.
+    // In particular a 160 MHz HE PHY cannot authorize a 160 MHz VHT VDEV.
+    fn waveform_widths(&self) -> [u32; 3] {
+        let ofdm = if self.band == Band::Ghz6 {
+            0
+        } else if self.vht.is_some_and(|vht| vht.cap & 0xc == 4) {
+            160_000
+        } else if self.vht.is_some() {
+            80_000
+        } else if self.ht.is_some_and(|ht| ht.cap & 2 != 0) {
+            40_000
+        } else {
+            20_000
+        };
+        let he = self.he.map_or(0, |he| {
+            if self.band == Band::Ghz2 {
+                if he.phy[0] & 2 != 0 { 40_000 } else { 20_000 }
+            } else if he.phy[0] & 8 != 0 {
+                160_000
+            } else if he.phy[0] & 4 != 0 {
+                80_000
+            } else {
+                20_000
+            }
+        });
+        let eht = self.eht.map_or(0, |eht| {
+            if self.band == Band::Ghz6 && eht.phy[0] & 2 != 0 {
+                320_000
+            } else {
+                he
+            }
+        });
+        [ofdm, he, eht]
+    }
+
     /// Whether the physical PHY profile permits the contiguous width.
     #[must_use = "intersect regulatory authorization with PHY width capability"]
     pub fn supports_width(&self, mhz: u16) -> bool {
-        match mhz {
-            20 => true,
-            40 => {
-                self.he.is_some_and(|he| he.phy[0] & 0x0e != 0)
-                    || self.ht.is_some_and(|ht| ht.cap & 2 != 0)
-            }
-            80 => {
-                self.band != Band::Ghz2
-                    && (self.he.is_some_and(|he| he.phy[0] & 0x0c != 0) || self.vht.is_some())
-            }
-            160 => {
-                self.band != Band::Ghz2
-                    && (self.he.is_some_and(|he| he.phy[0] & 8 != 0)
-                        || self.vht.is_some_and(|vht| vht.cap & 0xc == 4))
-            }
-            320 => self.band == Band::Ghz6 && self.eht.is_some_and(|eht| eht.phy[0] & 2 != 0),
-            _ => false,
+        matches!(mhz, 20 | 40 | 80 | 160 | 320)
+            && self
+                .waveform_widths()
+                .into_iter()
+                .any(|width| width >= u32::from(mhz) * 1000)
+    }
+
+    /// Narrow the independently qualified board channel to the actual boot PHY.
+    /// No detector, puncturing or power permission is inferred from PHY service bits.
+    #[must_use = "retain only physically qualified channel capabilities"]
+    pub fn qualify_channel(
+        &self,
+        mut channel: wireless_cfg80211::regulatory::RadioChannel,
+    ) -> Option<wireless_cfg80211::regulatory::RadioChannel> {
+        use wireless_cfg80211::regulatory::RadioFeatures as Features;
+        if !self.channels().any(|original| original == channel.channel) {
+            return None;
         }
+        let [ofdm, he, eht] = self.waveform_widths();
+        channel.ofdm_bw_khz = channel.ofdm_bw_khz.min(ofdm).min(channel.max_bw_khz);
+        channel.he_bw_khz = channel.he_bw_khz.min(he).min(channel.max_bw_khz);
+        channel.eht_bw_khz = channel.eht_bw_khz.min(eht).min(channel.max_bw_khz);
+        let mut features = Features::NONE;
+        for (feature, supported) in [
+            (Features::CCK, self.band == Band::Ghz2),
+            (Features::PUNCTURING, channel.eht_bw_khz >= 80_000),
+            (Features::RADAR, true),
+        ] {
+            if supported && channel.features.contains(feature) {
+                features = features.union(feature);
+            }
+        }
+        // The native PHY profile explicitly removes unsupported 80+80.
+        channel.features = features;
+        let cck = if features.contains(Features::CCK) {
+            20_000
+        } else {
+            0
+        };
+        channel.max_bw_khz = channel.max_bw_khz.min(
+            channel
+                .ofdm_bw_khz
+                .max(channel.he_bw_khz)
+                .max(channel.eht_bw_khz)
+                .max(cck),
+        );
+        (channel.max_bw_khz >= 20_000).then_some(channel)
+    }
+}
+
+/// Immutable RF path selected by the Acer Wave 7 device tree and matching
+/// board/calibration package. This is not a QMI board-data lookup identity.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Wave7Rf {
+    /// Integrated 2.4 GHz front end.
+    Integrated,
+    /// External QCN6432 switched to its 5 GHz front end.
+    External5,
+    /// External QCN6432 switched to its 6 GHz front end.
+    External6,
+}
+
+/// External RF selection is absent or not qualified for this board.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UnqualifiedRf;
+
+impl Wave7Rf {
+    /// Decode the original physical chip and DT board ID.
+    /// # Errors
+    /// An absent or unknown external RF selection is not qualified.
+    pub const fn from_board(
+        chip: crate::ce_hw::Chip,
+        board_id: Option<u32>,
+    ) -> Result<Self, UnqualifiedRf> {
+        match (chip, board_id) {
+            (crate::ce_hw::Chip::Ipq5332, _) => Ok(Self::Integrated),
+            (crate::ce_hw::Chip::Qcn6432, Some(0x53)) => Ok(Self::External5),
+            (crate::ce_hw::Chip::Qcn6432, Some(0x91)) => Ok(Self::External6),
+            _ => Err(UnqualifiedRf),
+        }
+    }
+
+    /// Physical chip that owns the selected RF path.
+    #[must_use]
+    pub const fn chip(self) -> crate::ce_hw::Chip {
+        match self {
+            Self::Integrated => crate::ce_hw::Chip::Ipq5332,
+            Self::External5 | Self::External6 => crate::ce_hw::Chip::Qcn6432,
+        }
+    }
+
+    /// Complete physical primary inventory for durable history, including
+    /// the other switch position of the same QCN6432 radio. This is not
+    /// a capability or transmit grant for the disconnected band.
+    pub fn physical_channels(self) -> impl Iterator<Item = Channel> {
+        [Band::Ghz2, Band::Ghz5, Band::Ghz6]
+            .into_iter()
+            .filter(move |band| match self.chip() {
+                crate::ce_hw::Chip::Ipq5332 => *band == Band::Ghz2,
+                crate::ce_hw::Chip::Qcn6432 => *band != Band::Ghz2,
+            })
+            .flat_map(channel_inventory)
+    }
+
+    /// The one physically connected band of this radio.
+    #[must_use]
+    pub const fn band(self) -> Band {
+        match self {
+            Self::Integrated => Band::Ghz2,
+            Self::External5 => Band::Ghz5,
+            Self::External6 => Band::Ghz6,
+        }
+    }
+}
+
+/// Exact boot-scoped band inventory, independent of regulatory permission.
+/// Construct all selected bands atomically, before publishing a radio.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BootBands {
+    radio: crate::transport::Radio,
+    bands: [Option<BandProfile>; 3],
+}
+
+impl BootBands {
+    /// Build the complete physical band inventory in stable nl80211 order.
+    ///
+    /// Intersect acknowledged firmware capabilities with the actual board
+    /// wiring. Unconnected bands must not appear even if firmware reports them.
+    ///
+    /// # Errors
+    /// Malformed PHY capability, or no usable channel in any selected band.
+    pub fn new(caps: &Capabilities, allow_eht: bool, physical: &[Band]) -> Result<Self, Error> {
+        let mut bands = [None; 3];
+        for (slot, band) in bands.iter_mut().zip([Band::Ghz2, Band::Ghz5, Band::Ghz6]) {
+            if !physical.contains(&band) {
+                continue;
+            }
+            *slot = BandProfile::new(caps, band, allow_eht)?
+                .filter(|profile| profile.channels().next().is_some());
+        }
+        if bands.iter().all(Option::is_none) {
+            return Err(Error::Geometry);
+        }
+        Ok(Self {
+            radio: crate::transport::Radio {
+                boot: caps.boot,
+                firmware_pdev: u32::from(caps.radio.pdev()),
+            },
+            bands,
+        })
+    }
+
+    /// The physical radio incarnation that supplied these capabilities.
+    #[must_use]
+    pub const fn radio(&self) -> crate::transport::Radio {
+        self.radio
+    }
+
+    /// Repeatable, ordered original physical bands.
+    pub fn bands(&self) -> impl Iterator<Item = &BandProfile> {
+        self.bands.iter().flatten()
+    }
+
+    /// Contiguous physical spectrum ranges in kHz, before regulatory admission.
+    pub fn spectral_ranges(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        wireless_ieee80211::channel::spectral_ranges_20mhz(
+            self.bands().flat_map(BandProfile::channels),
+        )
+    }
+
+    /// Look up the selected physical band, preserving gaps.
+    #[must_use]
+    pub fn band(&self, band: Band) -> Option<&BandProfile> {
+        self.bands().find(|profile| profile.band() == band)
     }
 }

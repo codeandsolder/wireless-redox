@@ -350,3 +350,77 @@ fn startup_snapshots_all_groups_before_any_shared_vector_unmasks() -> Result<(),
     assert_eq!(io.events, [Event::Unmask(line)]);
     Ok(())
 }
+
+#[test]
+fn recovery_pause_joins_all_original_groups_then_repolls_same_inventory() -> Result<(), String> {
+    let inventory = check(Inventory::hybrid(
+        &messages(3)?,
+        &[nz(101)?, nz(102)?, nz(103)?],
+    ))?;
+    let (mut gate, mut io) = start(inventory)?;
+    let mut batch = check(gate.interrupt(boot(), nz(101)?, &mut io))?;
+    let running = begin(&mut gate, &mut batch, 0)?;
+    let second = begin(&mut gate, &mut batch, 3)?;
+    let Next::Process(deferred) = check(gate.finish(second, Disposition::Defer, &mut io))? else {
+        return Err("missing original process ticket".into());
+    };
+    check(gate.pause(&mut io))?;
+    assert!(io.masked.values().all(|masked| *masked));
+    assert!(!gate.paused_drained());
+    assert!(!gate.drained());
+    assert!(matches!(gate.resume_poll(&mut io), Err(Error::State)));
+    assert!(
+        check(gate.interrupt(boot(), nz(102)?, &mut io))?
+            .iter()
+            .all(Option::is_none)
+    );
+    assert!(
+        check(gate.request(boot(), 0, &mut io))?
+            .iter()
+            .all(Option::is_none)
+    );
+    assert!(matches!(
+        check(gate.finish(running, Disposition::Repoll, &mut io))?,
+        Next::Idle
+    ));
+    check(gate.cancel_process(deferred))?;
+    for ticket in batch.into_iter().flatten() {
+        check(gate.cancel_poll(ticket))?;
+    }
+    assert!(gate.paused_drained());
+    assert!(!gate.drained());
+    let batch = check(gate.resume_poll(&mut io))?;
+    assert!(io.masked.values().all(|masked| *masked));
+    assert_eq!(batch.iter().flatten().count(), usize::from(GROUPS));
+    for ticket in batch.into_iter().flatten() {
+        let running = check(gate.begin(ticket))?.ok_or("recovery poll missing")?;
+        assert!(matches!(
+            check(gate.finish(running, Disposition::Rearm, &mut io))?,
+            Next::Idle
+        ));
+    }
+    assert!(io.masked.values().all(|masked| !*masked));
+    check(gate.pause(&mut io))?;
+    gate.close(&mut io);
+    assert!(gate.drained());
+    assert!(matches!(gate.resume_poll(&mut io), Err(Error::State)));
+    Ok(())
+}
+
+#[test]
+fn in_flight_fault_during_pause_cannot_be_reopened() -> Result<(), String> {
+    let inventory = check(Inventory::direct(direct()?))?;
+    let (mut gate, mut io) = start(inventory)?;
+    let mut batch = check(gate.interrupt(boot(), nz(1)?, &mut io))?;
+    let running = begin(&mut gate, &mut batch, 0)?;
+    check(gate.pause(&mut io))?;
+    assert!(matches!(
+        check(gate.finish(running, Disposition::Fault, &mut io))?,
+        Next::Idle
+    ));
+    assert!(!gate.paused_drained());
+    assert!(matches!(gate.resume_poll(&mut io), Err(Error::State)));
+    gate.close(&mut io);
+    assert!(gate.drained());
+    Ok(())
+}

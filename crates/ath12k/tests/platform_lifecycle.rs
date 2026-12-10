@@ -2,8 +2,8 @@
 use core::num::NonZeroU64;
 use wireless_ath12k::{
     platform_lifecycle::{
-        Admission, AdmissionError, DevicesDrained, Error, GroupDrained, Inventory, MAX_DEVICES,
-        Ops, Phase, Progress, Quiesced, Recovery, Shutdown,
+        Admission, AdmissionError, DevicesDrained, Error, GroupDrained, GroupShutdown, Inventory,
+        MAX_DEVICES, Ops, Phase, Progress, Quiesced, Recovery, Shutdown,
     },
     transport::BootIdentity,
 };
@@ -47,6 +47,18 @@ impl Ops for Backend {
         })
     }
 
+    fn shutdown_group(
+        &mut self,
+        inventory: &Inventory,
+        action: GroupShutdown,
+    ) -> Result<(), Self::Error> {
+        assert_eq!(inventory.boots()[1], None);
+        assert!(inventory.contains(B));
+        self.record(Progress::Group {
+            phase: Phase::GroupShutdown(action),
+        })
+    }
+
     fn drain(&mut self, boot: BootIdentity, proof: &Quiesced) -> Result<(), Self::Error> {
         assert!(proof.contains(boot));
         assert_eq!(proof.contains(A), !proof.contains(OLD));
@@ -57,13 +69,27 @@ impl Ops for Backend {
         })
     }
 
+    fn join_producers(&mut self) -> Result<(), Self::Error> {
+        self.record(Progress::Group {
+            phase: Phase::JoinProducers,
+        })
+    }
+
+    fn join_group_callbacks(&mut self) -> Result<(), Self::Error> {
+        self.record(Progress::Group {
+            phase: Phase::JoinGroupCallbacks,
+        })
+    }
+
     fn drain_group(&mut self, proof: &DevicesDrained<'_>) -> Result<(), Self::Error> {
         assert_eq!(
             proof.quiesced().contains(A),
             !proof.quiesced().contains(OLD)
         );
         assert!(proof.quiesced().contains(B));
-        self.record(Progress::Group)
+        self.record(Progress::Group {
+            phase: Phase::DrainGroup,
+        })
     }
 
     fn release(&mut self, boot: BootIdentity, proof: &GroupDrained<'_>) -> Result<(), Self::Error> {
@@ -107,7 +133,13 @@ fn fail_then_pass(
     assert_eq!(ops.events.len(), count);
     assert_eq!(
         recovery.quiesced().is_some(),
-        !matches!(phase, Phase::Shutdown(_))
+        !matches!(
+            phase,
+            Phase::Shutdown(_)
+                | Phase::GroupShutdown(_)
+                | Phase::JoinProducers
+                | Phase::JoinGroupCallbacks
+        )
     );
     assert_eq!(
         recovery.devices_drained().is_some(),
@@ -129,19 +161,35 @@ fn every_group_barrier_covers_all_producers_and_failure_is_retryable() -> Result
     let stages = [
         Phase::Shutdown(Shutdown::CloseAdmission),
         Phase::Shutdown(Shutdown::MaskInterrupts),
+        Phase::JoinProducers,
         Phase::Shutdown(Shutdown::JoinCallbacks),
+        Phase::JoinGroupCallbacks,
+        Phase::GroupShutdown(GroupShutdown::HaltPoweredDma),
         Phase::Shutdown(Shutdown::StopFirmware),
-        Phase::Shutdown(Shutdown::StopDma),
+        Phase::GroupShutdown(GroupShutdown::StopDma),
         Phase::DrainOwners,
     ];
     for phase in stages {
+        if matches!(
+            phase,
+            Phase::JoinProducers | Phase::JoinGroupCallbacks | Phase::GroupShutdown(_)
+        ) {
+            fail_then_pass(&mut recovery, &mut ops, Progress::Group { phase })?;
+            continue;
+        }
         for boot in [A, B] {
             fail_then_pass(&mut recovery, &mut ops, Progress::Device { boot, phase })?;
         }
     }
     assert_eq!(recovery.phase(), Phase::DrainGroup);
     assert!(recovery.restart().is_err());
-    fail_then_pass(&mut recovery, &mut ops, Progress::Group)?;
+    fail_then_pass(
+        &mut recovery,
+        &mut ops,
+        Progress::Group {
+            phase: Phase::DrainGroup,
+        },
+    )?;
     for boot in [A, B] {
         fail_then_pass(
             &mut recovery,
@@ -154,7 +202,7 @@ fn every_group_barrier_covers_all_producers_and_failure_is_retryable() -> Result
     }
     assert_eq!(recovery.phase(), Phase::Retired);
     assert_eq!(check(recovery.advance(&mut ops))?, None);
-    assert_eq!(ops.events.len(), 15);
+    assert_eq!(ops.events.len(), 17);
     let restart = check(recovery.restart())?;
     assert_eq!(restart.old(), &inventory);
     let mut next = [None; MAX_DEVICES];
@@ -264,9 +312,15 @@ mod bound {
     enum Event {
         Start(BootIdentity, StartupStage),
         RetainShared,
+        Activate,
+        CloseUnbooted,
+        CancelDevice(BootIdentity),
+        CancelShared,
         Local(Progress),
         Close,
+        JoinProducers,
         Join,
+        Physical(GroupShutdown),
         Drain,
         Release,
     }
@@ -315,6 +369,22 @@ mod bound {
             record(&self.log, local(self.boot, Phase::Shutdown(action)))
         }
 
+        fn shutdown_group(
+            inventory: &Inventory,
+            devices: &mut [Option<Self>; MAX_DEVICES],
+            action: GroupShutdown,
+        ) -> Result<(), Self::Error> {
+            // The paired backend sees the actual retained members together
+            // in the original sparse positions on every retry.
+            for (slot, boot) in devices.iter().zip(inventory.boots()) {
+                assert_eq!(slot.as_ref().map(|member| member.boot), *boot);
+            }
+            let mut members = devices.iter().flatten();
+            let first = members.next().ok_or("lost first owner")?;
+            assert!(members.all(|member| Rc::ptr_eq(&first.log, &member.log)));
+            record(&first.log, Event::Physical(action))
+        }
+
         fn drain(&mut self, proof: &Quiesced) -> Result<(), Self::Error> {
             assert!(proof.contains(self.boot));
             record(&self.log, local(self.boot, Phase::DrainOwners))
@@ -340,6 +410,10 @@ mod bound {
 
         fn close(&mut self) -> Result<(), Self::Error> {
             record(&self.log, Event::Close)
+        }
+
+        fn join_producers(&mut self) -> Result<(), Self::Error> {
+            record(&self.log, Event::JoinProducers)
         }
 
         fn join(&mut self) -> Result<(), Self::Error> {
@@ -379,10 +453,22 @@ mod bound {
         fn boot_firmware(&mut self) -> Result<(), Self::Error> {
             record(&self.log, Event::Start(self.boot, StartupStage::Boot))
         }
+        fn cancel_unbooted(&mut self) -> Result<(), Self::Error> {
+            record(&self.log, Event::CancelDevice(self.boot))
+        }
     }
     impl StartupShared for Shared {
         fn retain(&mut self) -> Result<(), Self::Error> {
             record(&self.log, Event::RetainShared)
+        }
+        fn activate_firmware(&mut self) -> Result<(), Self::Error> {
+            record(&self.log, Event::Activate)
+        }
+        fn close_unbooted(&mut self) -> Result<(), Self::Error> {
+            record(&self.log, Event::CloseUnbooted)
+        }
+        fn cancel_unbooted(&mut self) -> Result<(), Self::Error> {
+            record(&self.log, Event::CancelShared)
         }
     }
 
@@ -397,6 +483,7 @@ mod bound {
             Event::Start(B, StartupStage::Retain),
             Event::Start(A, StartupStage::Connect),
             Event::Start(B, StartupStage::Connect),
+            Event::Activate,
             Event::Start(A, StartupStage::Boot),
             Event::Start(B, StartupStage::Boot),
         ];
@@ -412,27 +499,45 @@ mod bound {
                     reason: "injected",
                 },
                 Event::RetainShared => StartupFailure::Shared("injected"),
+                Event::Activate => StartupFailure::Activate("injected"),
                 _ => return Err("not a startup event".into()),
             };
             assert_eq!(err, Some(expected_error));
             assert_eq!(log.borrow().events, expected[..index]);
             assert_eq!(
+                owner.is_private(),
+                matches!(failing, Event::Start(_, StartupStage::Preflight))
+            );
+            assert_eq!(
                 owner.start_once(&Admission::new()),
                 Err(StartupFailure::Consumed)
             );
-            while check(owner.advance())?.is_some() {}
-            assert_eq!(owner.phase(), Phase::Retired);
+            let preboot = !matches!(failing, Event::Start(_, StartupStage::Boot));
+            assert_eq!(check(owner.cancel_unbooted())?, preboot);
+            if preboot {
+                let rollback = if index < 2 { &[][..] } else { &ROLLBACK[..] };
+                assert_eq!(&log.borrow().events[index..], rollback);
+                assert!(owner.is_private());
+                assert_eq!(owner.phase(), Phase::Shutdown(Shutdown::CloseAdmission));
+            } else {
+                while check(owner.advance())?.is_some() {}
+                assert_eq!(owner.phase(), Phase::Retired);
+            }
         }
         let log = Log::default();
         let mut owner = group(inv, &log)?;
         check(owner.start_once(&Admission::new()))?;
         assert_eq!(log.borrow().events, expected);
+        assert!(!owner.is_private());
+        assert!(!check(owner.cancel_unbooted())?);
         assert_eq!(
             owner.start_once(&Admission::new()),
             Err(StartupFailure::Consumed)
         );
         let mut never_started = group(inv, &log)?;
+        assert!(never_started.is_private());
         let _ = check(never_started.advance())?;
+        assert!(!never_started.is_private());
         assert_eq!(
             never_started.start_once(&Admission::new()),
             Err(StartupFailure::Consumed)
@@ -451,6 +556,7 @@ mod bound {
             Event::Start(B, StartupStage::Retain),
             Event::Start(A, StartupStage::Connect),
             Event::Start(B, StartupStage::Connect),
+            Event::Activate,
             Event::Start(A, StartupStage::Boot),
             Event::Start(B, StartupStage::Boot),
         ];
@@ -464,10 +570,23 @@ mod bound {
                 Err(StartupFailure::Admission(AdmissionError::Closed))
             );
             assert_eq!(log.borrow().events, expected[..=index]);
+            assert_eq!(
+                owner.is_private(),
+                matches!(event, Event::Start(_, StartupStage::Preflight))
+            );
             assert!(admission.drained());
             assert_eq!(owner.start_once(&admission), Err(StartupFailure::Consumed));
-            while check(owner.advance())?.is_some() {}
-            assert_eq!(owner.phase(), Phase::Retired);
+            let preboot = !matches!(event, Event::Activate | Event::Start(_, StartupStage::Boot));
+            assert_eq!(check(owner.cancel_unbooted())?, preboot);
+            if preboot {
+                let rollback = if index < 2 { &[][..] } else { &ROLLBACK[..] };
+                assert_eq!(&log.borrow().events[index + 1..], rollback);
+                assert!(owner.is_private());
+                assert_eq!(owner.phase(), Phase::Shutdown(Shutdown::CloseAdmission));
+            } else {
+                while check(owner.advance())?.is_some() {}
+                assert_eq!(owner.phase(), Phase::Retired);
+            }
         }
         let admission = Admission::new();
         admission.close();
@@ -478,7 +597,119 @@ mod bound {
             Err(StartupFailure::Admission(AdmissionError::Closed))
         );
         assert_eq!(log.borrow().events, []);
+        assert!(owner.is_private());
         assert!(admission.drained());
+        Ok(())
+    }
+
+    const ROLLBACK: [Event; 4] = [
+        Event::CloseUnbooted,
+        Event::CancelDevice(A),
+        Event::CancelDevice(B),
+        Event::CancelShared,
+    ];
+
+    #[test]
+    fn preboot_rollback_failure_retains_the_original_group_until_retry() -> Result<(), String> {
+        let inv = check(inventory(A, B))?;
+        for (index, failing) in ROLLBACK.iter().copied().enumerate() {
+            let log = Log::default();
+            let mut owner = group(inv, &log)?;
+            log.borrow_mut().fail = Some(Event::Start(B, StartupStage::Connect));
+            assert!(owner.start_once(&Admission::new()).is_err());
+            log.borrow_mut().events.clear();
+            log.borrow_mut().fail = Some(failing);
+            assert_eq!(
+                owner.cancel_unbooted(),
+                Err(OwnedError::Backend("injected"))
+            );
+            assert_eq!(log.borrow().events, ROLLBACK[..index]);
+            assert!(!owner.is_private());
+            assert_eq!(
+                owner.start_once(&Admission::new()),
+                Err(StartupFailure::Consumed)
+            );
+            assert_eq!(owner.phase(), Phase::Shutdown(Shutdown::CloseAdmission));
+
+            log.borrow_mut().events.clear();
+            assert!(check(owner.cancel_unbooted())?);
+            assert!(owner.is_private());
+            assert_eq!(log.borrow().events, ROLLBACK);
+            assert!(check(owner.cancel_unbooted())?);
+            assert_eq!(log.borrow().events, ROLLBACK);
+            assert_eq!(owner.restart().err(), Some(Error::NotRetired));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cold_boot_only_retains_original_owners_after_exposure_without_retirement()
+    -> Result<(), String> {
+        let inv = check(inventory(A, B))?;
+        for failed_start in [
+            None,
+            Some(Event::Start(B, StartupStage::Connect)),
+            Some(Event::Start(B, StartupStage::Boot)),
+        ] {
+            let log = Log::default();
+            let mut owner = group(inv, &log)?;
+            check(owner.retain_until_power_loss())?;
+            log.borrow_mut().fail = failed_start;
+            let admission = Admission::new();
+            assert_eq!(
+                owner.start_once(&admission).is_err(),
+                failed_start.is_some()
+            );
+            admission.close();
+            assert!(!check(owner.cancel_unbooted())?);
+            assert!(!owner.is_private());
+            log.borrow_mut().events.clear();
+
+            // Even a failed software barrier keeps the exact retained
+            // cursor. A retry may join software, never stop firmware.
+            log.borrow_mut().fail = Some(local(B, Phase::Shutdown(Shutdown::MaskInterrupts)));
+            loop {
+                match owner.advance() {
+                    Ok(Some(_)) => (),
+                    Ok(None) => return Err("software failure not observed".into()),
+                    Err(failure) => {
+                        assert_eq!(
+                            failure.step,
+                            Progress::Device {
+                                boot: B,
+                                phase: Phase::Shutdown(Shutdown::MaskInterrupts),
+                            }
+                        );
+                        break;
+                    }
+                }
+            }
+            while check(owner.advance())?.is_some() {}
+            assert_eq!(
+                owner.phase(),
+                Phase::GroupShutdown(GroupShutdown::HaltPoweredDma)
+            );
+            let expected = [
+                Event::Close,
+                local(A, Phase::Shutdown(Shutdown::CloseAdmission)),
+                local(B, Phase::Shutdown(Shutdown::CloseAdmission)),
+                local(A, Phase::Shutdown(Shutdown::MaskInterrupts)),
+                local(B, Phase::Shutdown(Shutdown::MaskInterrupts)),
+                Event::JoinProducers,
+                local(A, Phase::Shutdown(Shutdown::JoinCallbacks)),
+                local(B, Phase::Shutdown(Shutdown::JoinCallbacks)),
+                Event::Join,
+            ];
+            assert_eq!(log.borrow().events, expected);
+            assert!(check(owner.advance())?.is_none());
+            assert_eq!(owner.restart().err(), Some(Error::NotRetired));
+            assert!(!check(owner.cancel_unbooted())?);
+            assert_eq!(
+                owner.start_once(&Admission::new()),
+                Err(StartupFailure::Consumed)
+            );
+            assert_eq!(log.borrow().events, expected);
+        }
         Ok(())
     }
 
@@ -521,12 +752,196 @@ mod bound {
         assert!(devices.is_some());
         assert!(shared.is_some());
         devices.as_mut().ok_or("lost devices")?.swap(0, 2);
-        let mut group = Some(check(Group::new(&inventory, &mut devices, &mut shared))?);
+        let mut group = check(Group::new(&inventory, &mut devices, &mut shared))?;
         assert!(devices.is_none());
         assert!(shared.is_none());
-        assert_eq!(Group::restart(&mut group).err(), Some(Error::NotRetired));
-        assert!(group.is_some());
+        assert_eq!(group.restart().err(), Some(Error::NotRetired));
+        assert!(group.is_private());
         assert_eq!(log.borrow().events.len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn readiness_requires_each_original_member_even_with_sparse_slots() -> Result<(), String> {
+        use wireless_ath12k::platform_group::BootProgress;
+        let inventory = check(inventory(A, B))?;
+        let mut progress = BootProgress::new(inventory);
+        check(progress.ready(A))?;
+        check(progress.ready(A))?;
+        assert!(!progress.complete());
+        assert!(progress.ready(OLD).is_err());
+        assert!(!progress.complete());
+        check(progress.ready(B))?;
+        assert!(progress.complete());
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_fault_revokes_a_pending_successor_without_reopening_the_epoch() -> Result<(), String>
+    {
+        use wireless_ath12k::platform_group::{BootProgress, Error as GroupError};
+        let inventory = check(inventory(A, B))?;
+        let mut progress = BootProgress::new(inventory);
+        check(progress.ready(A))?;
+        check(progress.ready(B))?;
+        assert!(check(progress.invalidate(A, true))?);
+        assert!(progress.invalidated());
+        assert!(progress.restart_allowed());
+        // A foreign notification cannot revoke the original group's
+        // recovery while its private successor is being constructed.
+        assert_eq!(progress.invalidate(OLD, false), Err(GroupError::Foreign));
+        assert!(progress.restart_allowed());
+        // But an original member's terminal fault vetoes the commit.
+        assert!(!check(progress.invalidate(B, false))?);
+        assert!(!progress.restart_allowed());
+        assert!(!check(progress.invalidate(A, true))?);
+        assert_eq!(progress.ready(B), Err(GroupError::Closed));
+        assert!(!progress.restart_allowed());
+        assert!(progress.invalidated());
+        Ok(())
+    }
+
+    #[test]
+    fn startup_fault_cannot_be_upgraded_by_late_readiness_or_recoverable_fault()
+    -> Result<(), String> {
+        use wireless_ath12k::platform_group::{BootProgress, Error as GroupError};
+        let inventory = check(inventory(A, B))?;
+        let mut progress = BootProgress::new(inventory);
+        check(progress.ready(A))?;
+        assert!(check(progress.invalidate(A, true))?);
+        assert_eq!(progress.ready(B), Err(GroupError::Closed));
+        assert!(!check(progress.invalidate(B, true))?);
+        assert!(!progress.restart_allowed());
+        let mut local = BootProgress::new(inventory);
+        check(local.ready(A))?;
+        check(local.ready(B))?;
+        local.halt();
+        assert!(!check(local.invalidate(A, true))?);
+        assert!(!local.restart_allowed());
+        Ok(())
+    }
+
+    fn wave7_binding_fixture() -> Result<
+        (
+            wireless_ath12k::platform_group::Topology,
+            [wireless_ath12k::platform_group::Binding; 2],
+        ),
+        String,
+    > {
+        use wireless_ath12k::{
+            ce_hw::Chip,
+            platform_group::{Binding, Node, NodeId, Topology},
+            radio_profile::Wave7Rf,
+        };
+        let node_a = NodeId(A.device);
+        let node_b = NodeId(B.device);
+        let topology = check(Topology::new(&[
+            Node {
+                id: node_a,
+                chip: Chip::Ipq5332,
+                next: Some(node_b),
+                previous: Some(node_b),
+                controller: true,
+            },
+            Node {
+                id: node_b,
+                chip: Chip::Qcn6432,
+                next: Some(node_a),
+                previous: Some(node_a),
+                controller: false,
+            },
+        ]))?;
+        let first = Binding {
+            node: node_a,
+            rf: Wave7Rf::Integrated,
+            boot: A,
+            firmware_mlo: None,
+        };
+        let second = Binding {
+            node: node_b,
+            rf: Wave7Rf::External5,
+            boot: B,
+            firmware_mlo: Some(true),
+        };
+        Ok((topology, [first, second]))
+    }
+
+    #[test]
+    fn firmware_restart_preserves_linux_leases_and_rejects_stale_boots() -> Result<(), String> {
+        use wireless_ath12k::{
+            platform_group::{Binding, BindingPhase, Bindings, BootProgress},
+            radio_profile::Wave7Rf,
+        };
+        let (topology, [first, second]) = wave7_binding_fixture()?;
+        let mut leases = Bindings::new(topology);
+        assert!(check(leases.admit(second))?.is_none());
+        let inventory = check(leases.admit(first))?.ok_or("incomplete topology")?;
+        check(leases.running())?;
+
+        let log = Log::default();
+        let mut original = group(inventory, &log)?;
+        check(original.start_once(&Admission::new()))?;
+        leases.close();
+        // Fail the real final physical barrier. No successor exists yet.
+        log.borrow_mut().fail = Some(Event::Physical(GroupShutdown::StopDma));
+        while original.advance().is_ok_and(|step| step.is_some()) {}
+        assert_eq!(
+            original.phase(),
+            Phase::GroupShutdown(GroupShutdown::StopDma)
+        );
+        assert!(original.restart().is_err());
+        assert_eq!(
+            leases.detach(first),
+            Err(wireless_ath12k::platform_group::Error::Closed)
+        );
+        while check(original.advance())?.is_some() {}
+        check(leases.finish(false))?;
+        let (proof, shared) = check(original.restart())?;
+        assert!(Rc::ptr_eq(&shared.log, &log));
+        let mut replacements = [None; MAX_DEVICES];
+        let first_new = Binding {
+            boot: proof.next().boots()[0].ok_or("missing first successor")?,
+            ..first
+        };
+        let second_new = Binding {
+            boot: proof.next().boots()[1].ok_or("missing second successor")?,
+            ..second
+        };
+        replacements[0] = Some(first_new);
+        replacements[1] = Some(second_new);
+        let mut detached = leases.clone();
+        check(detached.detach(second))?;
+        assert!(detached.restart(&proof, &replacements).is_err());
+        let mut wrong = replacements;
+        wrong[1] = Some(Binding {
+            rf: Wave7Rf::External6,
+            ..second_new
+        });
+        assert!(leases.restart(&proof, &wrong).is_err());
+        check(leases.restart(&proof, &replacements))?;
+        assert_eq!(leases.phase(), BindingPhase::Starting);
+        assert!(leases.contains(first) && leases.contains(second));
+        assert!(!leases.contains(first_new) && !leases.contains(second_new));
+        let mut next = BootProgress::new(*proof.next());
+        assert!(!next.contains(A) && !next.contains(B));
+        assert!(next.ready(A).is_err());
+        assert!(next.ready(B).is_err());
+        check(next.ready(first_new.boot))?;
+        assert!(!next.complete());
+        check(next.ready(second_new.boot))?;
+        assert!(next.complete());
+
+        // A previous proof cannot reopen a later retired epoch.
+        check(leases.running())?;
+        leases.close();
+        let mut successor = group(*proof.next(), &Log::default())?;
+        check(successor.start_once(&Admission::new()))?;
+        while check(successor.advance())?.is_some() {}
+        check(leases.finish(false))?;
+        assert!(leases.restart(&proof, &replacements).is_err());
+        check(leases.detach(first))?;
+        check(leases.detach(second))?;
+        assert!(leases.reapable());
         Ok(())
     }
 
@@ -536,23 +951,25 @@ mod bound {
         let log = Log::default();
         let mut group = group(inventory, &log)?;
         let mut expected = vec![Event::Close];
-        for action in [
-            Shutdown::CloseAdmission,
-            Shutdown::MaskInterrupts,
-            Shutdown::JoinCallbacks,
-        ] {
+        for action in [Shutdown::CloseAdmission, Shutdown::MaskInterrupts] {
             expected.extend([A, B].map(|boot| local(boot, Phase::Shutdown(action))));
         }
+        expected.push(Event::JoinProducers);
+        expected.extend([A, B].map(|boot| local(boot, Phase::Shutdown(Shutdown::JoinCallbacks))));
         expected.push(Event::Join);
+        expected.push(Event::Physical(GroupShutdown::HaltPoweredDma));
         expected.extend([A, B].map(|boot| local(boot, Phase::Shutdown(Shutdown::StopFirmware))));
-        expected.extend([A, B].map(|boot| local(boot, Phase::Shutdown(Shutdown::StopDma))));
+        expected.push(Event::Physical(GroupShutdown::StopDma));
         expected.extend([A, B].map(|boot| local(boot, Phase::DrainOwners)));
         expected.extend([Event::Drain, Event::Release]);
         expected.extend([A, B].map(|boot| local(boot, Phase::ReleaseResources)));
         for event in [
             Event::Close,
+            Event::JoinProducers,
             Event::Join,
+            Event::Physical(GroupShutdown::HaltPoweredDma),
             local(B, Phase::Shutdown(Shutdown::StopFirmware)),
+            Event::Physical(GroupShutdown::StopDma),
             Event::Drain,
             Event::Release,
             local(A, Phase::ReleaseResources),
@@ -573,15 +990,146 @@ mod bound {
         }
         while check(group.advance())?.is_some() {}
         assert_eq!(group.phase(), Phase::Retired);
-        // Retrying shared join revisits the idempotent final local join;
-        // every other successful action is performed exactly once.
-        let mut actual = log.borrow().events.clone();
-        actual.dedup();
-        assert_eq!(actual, expected);
-        let (restart, shared) = check(Group::restart(&mut Some(group)))?;
+        // Each successful barrier is executed exactly once, even when a
+        // later group-wide barrier fails.
+        assert_eq!(log.borrow().events, expected);
+        let (restart, shared) = check(group.restart())?;
         assert_eq!(restart.old(), &inventory);
         assert_eq!(shared.inventory(), &inventory);
         assert!(Rc::ptr_eq(&shared.log, &log));
         Ok(())
     }
+}
+
+#[test]
+fn owned_activity_survives_original_runtime_borrow_and_close() -> Result<(), String> {
+    use std::{sync::Arc, thread};
+    let barrier = Arc::new(Admission::new());
+    let activity = check(Admission::enter_owned(barrier.clone()))?;
+    let borrowed = check(barrier.enter())?;
+    let observed = barrier.clone();
+    barrier.close();
+    drop(borrowed);
+    assert!(!observed.drained());
+    drop(barrier);
+    assert_eq!(
+        Admission::enter_owned(observed.clone()).err(),
+        Some(AdmissionError::Closed)
+    );
+    thread::spawn(move || drop(activity))
+        .join()
+        .map_err(|_| "producer thread failed".to_owned())?;
+    assert!(observed.drained());
+    Ok(())
+}
+
+#[test]
+fn same_boot_pause_drains_original_leases_and_terminal_close_wins() -> Result<(), String> {
+    use std::sync::Arc;
+    use wireless_ath12k::platform_lifecycle::PauseError;
+
+    let owner = Arc::new(Admission::new());
+    let tx = check(Admission::enter_owned(owner.clone()))?;
+    let rx = check(owner.enter())?;
+    let pause = check(Admission::pause_owned(owner.clone()))?;
+    assert!(!owner.is_open());
+    assert_eq!(owner.enter().err(), Some(AdmissionError::Closed));
+    assert_eq!(
+        Admission::pause_owned(owner.clone()).err(),
+        Some(PauseError::AlreadyPaused)
+    );
+    assert!(!owner.drained());
+    assert!(!pause.drained());
+    let Err((error, pause)) = pause.resume() else {
+        return Err("live owners must prevent resume".into());
+    };
+    assert_eq!(error, PauseError::Busy);
+    drop(tx);
+    assert!(!pause.drained());
+    drop(rx);
+    assert!(pause.drained());
+    assert!(!owner.drained(), "software pause is not terminal close");
+    check(pause.resume())?;
+    assert!(owner.enter().is_ok());
+
+    let tx = check(owner.enter())?;
+    let pause = check(Admission::pause_owned(owner.clone()))?;
+    owner.close();
+    drop(tx);
+    assert!(owner.drained());
+    assert!(!pause.drained());
+    assert_eq!(
+        pause.resume().err().map(|(reason, _)| reason),
+        Some(PauseError::Closed)
+    );
+    assert_eq!(
+        Admission::pause_owned(owner.clone()).err(),
+        Some(PauseError::Closed)
+    );
+    assert!(!owner.is_open());
+    Ok(())
+}
+
+#[test]
+fn abandoned_pause_never_reopens_admission() -> Result<(), String> {
+    use std::sync::Arc;
+    let owner = Arc::new(Admission::new());
+    drop(check(Admission::pause_owned(owner.clone()))?);
+    assert!(!owner.is_open());
+    assert!(!owner.drained());
+    owner.close();
+    assert!(owner.drained());
+    Ok(())
+}
+
+#[test]
+fn notified_producer_leases_wake_only_on_last_paused_return() -> Result<(), String> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use wireless_ath12k::platform_lifecycle::DrainWake;
+
+    #[derive(Debug, Clone)]
+    struct Gate(Arc<(Admission, AtomicUsize)>);
+    impl AsRef<Admission> for Gate {
+        fn as_ref(&self) -> &Admission {
+            &self.0.0
+        }
+    }
+    impl core::ops::Deref for Gate {
+        type Target = Admission;
+        fn deref(&self) -> &Admission {
+            self.as_ref()
+        }
+    }
+    impl DrainWake for Gate {
+        fn drained(&self) {
+            self.0.1.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let owner = Gate(Arc::new((Admission::new(), AtomicUsize::new(0))));
+    let count = || owner.0.1.load(Ordering::Relaxed);
+    drop(check(Admission::enter_notified(&owner))?);
+    assert_eq!(count(), 0);
+    let queued = check(Admission::enter_notified(owner.clone()))?;
+    let callback = check(Admission::enter_notified(&owner))?;
+    let pause = check(Admission::pause_owned(owner.clone()))?;
+    assert!(!pause.drained());
+    drop(callback);
+    assert_eq!(count(), 0);
+    drop(queued);
+    assert_eq!(count(), 1);
+    assert!(pause.drained());
+    check(pause.resume())?;
+    let queued = check(Admission::enter_notified(owner.clone()))?;
+    let pause = check(Admission::pause_owned(owner.clone()))?;
+    owner.close();
+    drop(queued);
+    assert_eq!(count(), 1);
+    assert!(owner.drained());
+    assert!(!pause.drained());
+    assert!(pause.resume().is_err());
+    Ok(())
 }
