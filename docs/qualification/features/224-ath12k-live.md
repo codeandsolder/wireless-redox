@@ -904,3 +904,69 @@ observe352 B. No new stack violation. #259 typed PPDU remains
 separate pending validator repair (job 000000202); #355 composition
 must consume the original owner API. Native #311, physical WMI
 exchange, calibrated fractional phase and RX/PPDU boundaries remain.
+
+## 2026-12-10 — original long-baseline wrap and implementation publication
+
+917904fe preserves latest chronological observation separately from the
+last independent extended count. Repeated counts never advance the
+estimator or independent continuity anchor; a later read must satisfy
+both the earliest independent and latest same-count bracket. Reject
+out-of-order and inconsistent observations without changing either
+anchor. Original 98-minute replay and expired-horizon rejection added.
+
+Same recorded stock boot 8f9239ba-03c9-42f5-bebc-9d798beebadd.
+Fresh exact FIT/ABI preflight, original observer candidate and fixed
+HIF mapping, read-only capture, stock restored, lease released.
+Receipt root stock-1915/long-baseline-2112 on Asus:
+capture/reports.bin SHA256
+37a45667095471326c0eb5dad1a04d9134a901e3bd67e77409b52c4247ca6573
+354 records, zero losses, 324 PPDU (113 IPQ/211 QCN), 10 IPQ
+0x28 and 20 direct register batches. Resolution 0xa on both.
+Latest IPQ TQM brackets 583..667 ns; QCN 1625..2250 ns.
+Total third-boot evidence across five captures: 1947 records, 80
+direct register batches, 50 IPQ offset reports with unchanged
+signed -2075208 us, 105 fractional ticks, zero compensation.
+No additional air witness or WMI request. Both retain independent
+physical counter identities.
+
+Exact rational independent replay of four WRPPDU3 receipts:
+long-baseline-2112/replay-long-baseline.py SHA256
+f30b0f39ca26b45fb7ef69d941ff0c32860167291e2b05b48354eb330fc49f1b;
+long-baseline-2112/long-baseline.txt SHA256
+1ade87abec8f4012263095358abb3f6aea0c74b4cc69144066fe0b4ec74d2320.
+40 direct samples/member, every unique extended count resolved using
+explicit test-only continuity, relative rate ±1000 ppb, endpoint
+residual ±1000 ns. Same recorded kernel boot and restored original
+binding do not prove continuous hardware counter operation between
+separated windows; the qualified tracker requires that independently.
+IPQ first raw873194610, last2463462504, elapsed host5885235192598 ns,
+one wrap, extended last6758429800, advance5885235190 counts.
+QCN first873193774, last2463359278, elapsed5885132802431 ns,
+one wrap, extended last6758326574, advance5885132800 counts.
+All-pair necessary source/host rate intervals under those residual
+assumptions: IPQ -0.780958..-0.164991 ppb; QCN
+-0.969779..+0.032971 ppb. Exact nominal phase intersection for all
+40 IPQ reads is empty by 970 ns; QCN intersection 194 ns.
+These are conditional relative-rate observations, not absolute
+calibration, constant affine fit proof, or rated oscillator limits.
+The sparse original replay exercises both wrap extensions and fits
+an uncertainty envelope; a short 150s continuity policy rejects
+the actual long gap before any mutation. No inference of reset
+from time alone. Host-arrival minus firmware-global remains an
+uncalibrated delivery relationship; passive long window 45664412138..
+45664424636 ns, prior traffic max45668509065 ns. No simultaneous
+firmware-to-host measurement inferred from that difference.
+
+278 selected regression tests, strict Clippy passed at 917904fe.
+Exact AArch64: all three objects compile; mac80211 max1744 B and
+ath12k max1952 B, adapter existing RX admission2208 B only.
+ReferenceWindow allocate1216/observe1152/fit320 B, native read96 B.
+No new violation. Reconciled current main 407fa1f9 in 2e4c759b,
+no merge conflict. The live scheduler now separates implementation
+#224 (no unmet dependencies) from actual native physical acceptance
+#410 (requires merged #224 and #311). Submit implementation to
+the original serial validator, do not claim #410, do not advertise
+PHC. Typed PPDU #259 and concrete group composition #355 retain
+separate ownership. Actual native WMI exchange, fractional phase,
+calibrated TX/RX boundaries, device continuity and userspace PHC
+semantics remain physical/upper integration requirements.
