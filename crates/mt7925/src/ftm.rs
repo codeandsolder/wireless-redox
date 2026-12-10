@@ -9,6 +9,7 @@
 //! docs/qualification/features/219-mt7925-selector.md and
 //! docs/qualification/features/219-mt7925-tmr-route.md for provenance.
 
+pub mod correction;
 pub mod engine;
 pub mod fine;
 
