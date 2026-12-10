@@ -94,7 +94,11 @@ fn reject_malformed_complete_files() -> Result<(), Error> {
     let mut bad = bytes.clone();
     bad[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
     seal(&mut bad);
-    assert_eq!(Image::parse(&bad), Err(Error::Length));
+    // Header length is opaque provenance, not a second file extent.
+    // Even a checksum-consistent different header cannot extend a
+    // slice or authorize a different packed section.
+    assert_eq!(Image::parse(&bad)?.header_length(), u32::MAX);
+    assert_eq!(Image::parse(&bad)?.bytes().len(), bytes.len());
     for offset in [0, 0x159, 0x9fff, 0xa000, 0xf7ff] {
         let mut bad = bytes.clone();
         bad[offset] ^= 1;
@@ -301,5 +305,39 @@ fn absent_zero_version_and_reference_words() -> Result<(), Error> {
             0xa632
         );
     }
+    Ok(())
+}
+
+#[test]
+fn six_ghz_donor_preserves_preceding_template_header_length() -> Result<(), Error> {
+    let mut board = fixture(4, 0x1ac00)?;
+    board[8..12].copy_from_slice(&0x18800_u32.to_le_bytes());
+    seal(&mut board);
+    let mut calibration = board.clone();
+    calibration[0x159] = 1;
+    calibration[0x1abff] = 0x42;
+    seal(&mut calibration);
+    let profile = Profile::new(
+        Chip::Qcn6432,
+        Image::parse(&board)?,
+        Some(Image::parse(&calibration)?),
+    )?;
+    assert_eq!(profile.board().header_length(), 0x18800);
+    assert_eq!(
+        profile
+            .board()
+            .band(Band::Ghz6)
+            .ok_or(Error::BandMask)?
+            .bytes()
+            .len(),
+        0x10c00
+    );
+    assert!(profile.board().band(Band::Ghz5).is_none());
+    assert_eq!(
+        profile.calibration().ok_or(Error::BandMask)?.bytes()[0x1abff],
+        0x42
+    );
+    // The advertised preceding length must not authorize truncation.
+    assert_eq!(Image::parse(&board[..0x18800]), Err(Error::Length));
     Ok(())
 }
