@@ -113,7 +113,9 @@ pub fn empty(slots: &[Slot]) -> bool {
 }
 
 /// Program the already allocated original local slot while both
-/// ingress directions for the external VP are closed. The caller
+/// ingress directions for the external VP are closed.
+///
+/// The caller
 /// serializes all access to this boot's table and retains the original
 /// external allocation until restore succeeds. AST is initially clear;
 /// the caller must program qualified peer metadata before enabling any

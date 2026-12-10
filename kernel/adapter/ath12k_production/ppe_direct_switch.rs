@@ -19,11 +19,11 @@ use kernel::{
 use wireless_ath12k::{
     platform_lifecycle::GroupDrained,
     ppe_direct_switch::{
-        InitialIndices, Port, RefillEntry, Ring, Rings, TxBinding, local_port::AstOverride,
-        wlan_control::Halt,
+        FIRST_EXTERNAL_VP, InitialIndices, Port, RefillEntry, Ring, Rings, TxBinding, VP_COUNT,
+        local_port::AstOverride, wlan_control::Halt,
     },
     srng_hw::DmaRegion,
-    transport::BootIdentity,
+    transport::{BootIdentity, VifTarget},
     wbm,
 };
 
@@ -54,6 +54,29 @@ unsafe extern "C" {
         indices: *mut RawPeerIndices,
     ) -> c_int;
     fn qcom_ppe_ds_next_completion(lease: *mut c_void, words: *mut u32) -> c_int;
+    fn qcom_ppe_ds_vp_reserve(
+        lease: *mut c_void,
+        vdev: u32,
+        incarnation: u64,
+        vp: *mut RawVp,
+    ) -> c_int;
+    fn qcom_ppe_ds_vp_release(lease: *mut c_void, vp: *const RawVp) -> c_int;
+}
+
+/// Exact provider reservation ABI, never reconstructed from a local index.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct RawVp {
+    serial: u64,
+    incarnation: u64,
+    vdev: u32,
+    port: u32,
+}
+
+struct ExternalVp {
+    vif: VifTarget,
+    raw: RawVp,
+    port: Option<Port>,
 }
 
 /// The one original EDMA DMA domain shared by qualified node leases.
@@ -222,6 +245,7 @@ pub(in super::super) struct GroupLease {
     rings: Option<KBox<Rings>>,
     wlan_rings: Option<KBox<ce::ppe::Wlan>>,
     tx: Option<TxBacking>,
+    external_vps: KVVec<Option<ExternalVp>>,
     initial: Option<InitialIndices>,
     faulted: bool,
     running: bool,
@@ -252,6 +276,11 @@ impl GroupLease {
     ) -> Result<Self> {
         if wlan.device == edma_device {
             return Err(EINVAL);
+        }
+        // Reserve all journal storage before acquiring any provider resource.
+        let mut external_vps = KVVec::with_capacity(VP_COUNT, GFP_KERNEL)?;
+        for _ in 0..VP_COUNT {
+            external_vps.push(None, GFP_KERNEL)?;
         }
         // SAFETY: the caller holds the original consumer probe lock and
         // the supplier's device is live. C validates its binding and the
@@ -284,6 +313,7 @@ impl GroupLease {
             rings: None,
             wlan_rings: None,
             tx: None,
+            external_vps,
             initial: None,
             faulted: false,
             running: false,
@@ -603,6 +633,95 @@ impl GroupLease {
         }
     }
 
+    /// Reserve an inactive external VP from the original provider.
+    /// No forwarding, queue, VSI or FDB state is configured by this API.
+    /// A clean resource shortage leaves the original node unchanged.
+    pub(in super::super) fn allocate_port(&mut self, vif: VifTarget) -> Result<Option<u8>> {
+        if !self.running || self.faulted {
+            return Err(EBUSY);
+        }
+        if vif.radio.boot != self.wlan || u8::try_from(vif.vdev).is_err() {
+            return Err(EINVAL);
+        }
+        if self
+            .external_vps
+            .iter()
+            .flatten()
+            .any(|entry| entry.vif.vdev == vif.vdev)
+        {
+            return Err(EBUSY);
+        }
+        let Some(index) = self.external_vps.iter().position(Option::is_none) else {
+            return Ok(None);
+        };
+        let raw = self.issued()?;
+        let mut vp = RawVp::default();
+        // SAFETY: the live exclusive group lease owns the original
+        // provider namespace, and the exact output record is writable.
+        let result =
+            unsafe { qcom_ppe_ds_vp_reserve(raw, vif.vdev, vif.incarnation.get(), &mut vp) };
+        if let Err(error) = kernel::error::to_result(result) {
+            if error == ENOSPC {
+                return Ok(None);
+            }
+            self.faulted = true;
+            return Err(error);
+        }
+        // Retain the actual returned token even if its identity is invalid.
+        self.external_vps[index] = Some(ExternalVp {
+            vif,
+            raw: vp,
+            port: None,
+        });
+        let port = u8::try_from(vp.port).map_err(|_| EIO);
+        if result != 0
+            || vp.serial == 0
+            || vp.incarnation != vif.incarnation.get()
+            || vp.vdev != vif.vdev
+            || !port.as_ref().is_ok_and(|p| *p >= FIRST_EXTERNAL_VP)
+            || self.external_vps.iter().enumerate().any(|(i, entry)| {
+                i != index
+                    && entry
+                        .as_ref()
+                        .is_some_and(|entry| entry.raw.port == vp.port)
+            })
+        {
+            self.faulted = true;
+            return Err(EIO);
+        }
+        port.map(Some)
+    }
+
+    fn external_index(&self, port: Port) -> Result<usize> {
+        self.external_vps
+            .iter()
+            .position(|entry| entry.as_ref().is_some_and(|entry| entry.port == Some(port)))
+            .ok_or(EINVAL)
+    }
+
+    fn release_external(&mut self, index: usize) -> Result {
+        let raw = self.issued()?;
+        let entry = self
+            .external_vps
+            .get(index)
+            .and_then(Option::as_ref)
+            .ok_or(EINVAL)?;
+        // SAFETY: the caller has joined the original local port fence
+        // (or the complete group fence). This is the exact returned token.
+        kernel::error::to_result(unsafe { qcom_ppe_ds_vp_release(raw, &entry.raw) })?;
+        self.external_vps[index] = None;
+        Ok(())
+    }
+
+    fn release_external_all(&mut self) -> Result {
+        for index in 0..self.external_vps.len() {
+            if self.external_vps[index].is_some() {
+                self.release_external(index)?;
+            }
+        }
+        Ok(())
+    }
+
     /// # Safety
     /// The caller exclusively owns the original external VP, with both
     /// ingress directions closed and the original route lock held.
@@ -615,6 +734,17 @@ impl GroupLease {
         if !self.running || self.faulted {
             return Err(EBUSY);
         }
+        let entry = self
+            .external_vps
+            .iter_mut()
+            .flatten()
+            .find(|entry| entry.vif == port.vif() && entry.raw.port == u32::from(port.ppe_vp()))
+            .ok_or(EINVAL)?;
+        if entry.port.is_some() {
+            return Err(EBUSY);
+        }
+        // Bind the incarnation before any potentially posted register write.
+        entry.port = Some(port);
         let wlan = self.wlan_rings.as_deref_mut().ok_or(EINVAL)?;
         // SAFETY: the caller retains both original ownership boundaries.
         unsafe { wlan.install_port(mapping, port, word) }.inspect_err(|_| self.faulted = true)
@@ -632,6 +762,7 @@ impl GroupLease {
         if !self.running || self.faulted {
             return Err(EBUSY);
         }
+        self.external_index(port)?;
         let wlan = self.wlan_rings.as_deref_mut().ok_or(EINVAL)?;
         // SAFETY: the caller holds the original route exclusion.
         unsafe { wlan.set_ast(mapping, port, value) }.inspect_err(|_| self.faulted = true)
@@ -640,15 +771,17 @@ impl GroupLease {
     /// # Safety
     /// The exact route's real hardware/callback fence has completed.
     /// The external VP cannot be returned until this restore succeeds.
-    pub(in super::super) unsafe fn restore_port(
+    pub(in super::super) unsafe fn release_port(
         &mut self,
         mapping: &ce::Mapping,
         port: Port,
     ) -> Result {
-        self.issued()?;
+        let index = self.external_index(port)?;
         let wlan = self.wlan_rings.as_deref_mut().ok_or(EINVAL)?;
         // SAFETY: the caller retains the original fenced VP allocation.
-        unsafe { wlan.restore_port(mapping, port) }.inspect_err(|_| self.faulted = true)
+        unsafe { wlan.restore_port(mapping, port) }.inspect_err(|_| self.faulted = true)?;
+        self.release_external(index)
+            .inspect_err(|_| self.faulted = true)
     }
 
     /// Close host admission and attempt both independent local producer
@@ -703,6 +836,9 @@ impl GroupLease {
             // SAFETY: the caller has joined the complete scoped fence.
             unsafe { wlan.retire(mapping) }?;
         }
+        // The local register restoration and actual bilateral fence
+        // precede reuse of every external provider VP identity.
+        self.release_external_all()?;
         // SAFETY: the caller establishes the scoped fence and ownership
         // join. The provider retains the group hold across this release.
         kernel::error::to_result(unsafe { qcom_ppe_ds_group_unprepare(raw) })?;
@@ -732,6 +868,7 @@ impl GroupLease {
         if let Some(wlan) = self.wlan_rings.as_deref_mut() {
             wlan.release(proof)?;
         }
+        self.release_external_all()?;
         self.release_inner()?;
         self.wlan_rings = None;
         self.tx = None;
