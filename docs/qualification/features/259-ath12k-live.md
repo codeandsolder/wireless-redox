@@ -364,3 +364,28 @@ of the optional PPDU event/poll integration on issue #355.
 Focused tests: 27 passed, including original replicated data fixtures
 and publication/cancellation. Strict Clippy initially identified a
 documentation paragraph formatting issue; corrected before checkpoint.
+
+## Reproducible replication audit (14:05 Warsaw)
+
+The Rust capture example now inventories byte-identical standalone
+ACK patterns across independent physical members and checks both
+exact and bit-25 alternative common IDs. Repeated candidate IDs
+become ambiguity rather than a best-match decision. This is a
+capture-wide diagnostic, not a live occurrence or accounting policy.
+Original-fixture regression covers unmatched, unique and ambiguous
+candidate outcomes.
+
+Both captures replayed again: 334 + 587 reports, zero loss,
+framing errors, typed errors, foreign IDs or inconsistent counts.
+Controlled replay independently reproduces all 50 replicated patterns
+(exactly one copy per member), 20/1 exact IPQ/QCN candidates, 0/29
+bit-25 alternatives, all common reports after both copies, all
+peer/TID and completion success counts matching, zero ambiguity.
+Receipts: passive-10s/wbe-extended-replay.log and
+traffic/capture/wbe-extended-replay.log. 28 distinct focused tests
+passed across the combined suites; strict focused Clippy passed after
+the documentation fix, and the changed capture example passed separately.
+Actual ARM64 Kbuild of wireless_ath12k.o and ath12k_adapter_check.o
+passed with the managed compiler wrapper; receipt
+native-wbe-extended-arm64.log. This is a compile check, not a
+new full stack-frame or physical native acceptance qualification.
