@@ -1100,3 +1100,59 @@ mac80211 452/max1744 B, ath12k 861/max1952 B, adapter
 Original 319 hosted tests and strict Clippy at 5a1d1e15 passed.
 Re-submit through original serial validator, no physical acceptance
 claim. #259 recovered source 32c8d7b0 is queued independently.
+
+## 2026-12-10 23:45 Warsaw — complete original reference corpus replay
+
+Combined integration preview reconciled exact #224 recovery 6c352718
+and #259 recovery 32c8d7b0 with main 939f209a (calibration, MU-EDCA,
+bounded RX stack fix, MT7925 FTM engine). Merges 3e3dabd4, b311fd73,
+661eb767, efef0c10 preserve all independent typed ingress and tests;
+414 focused host regressions and strict Clippy passed (job_18ea55f5960e).
+#259 separate worker recovered the strict format-argument failure at
+1df9a759, brought into preview as 4e63de86; #224 queued job237.
+
+a82476c3 introduces clock_reference_replay, using the original
+Capture decoder, TqmReferenceTracker, TqmBufferBinding and exact
+CompletionObservation projection rather than an independent wrap or
+affine implementation. Bounded input files and reference count,
+explicit chronological continuity, original aperture-valid and
+unchanged selector observations; independent receipt-local member
+identities; no inferred hardware generation or transmitter. WbmRecord
+timing_evidence uses its private status-only decode and the same
+PacketEvidence::tqm validation, never exposing the omitted DMA
+address/cookie. Original IPQ/QCN status fixtures check exact raw
+buffer/rate TSF values, both same QCN physical ring, invalid-detail
+and internal-error rejection (868b5838). 12 integration tests and
+strict Clippy passed (job_fdf02ab94b44).
+
+Complete replay of four original captures, source hashes and
+original boot in the earlier long-baseline record:
+clock_reference_replay 6000000000000 1000 1000 100000000 CAPTURE...
+(6,000s gap, +/-1000ppb device/host rate, +/-1000ns reference
+residual, 100ms buffer age, 1024-us scale with 0..1023999ns
+stamping residual, all explicit test hypotheses).
+40 independent original reads per physical member, one raw32
+wrap each; IPQ final6758429800, QCN6758326574. Fitted host/source
+relative drift integer envelope IPQ[0,1]ppb, QCN[-1,1]ppb; opposite
+orientation from earlier source/host necessary rational intervals.
+Original WBM 7 IPQ firmware-status only; QCN 59 total, 9 firmware
+status only, 50 valid TQM entries projected, 0 outside horizon,
+0 unresolved. All 50 consistent with stated hypotheses; coarse
+modular age 2..19 bins, not calibrated packet lifetime or RF end.
+Longer independently fitted horizon includes four valid observations
+outside the previous short receipt. Output receipt:
+stock-1915/ppdu-decoder-replay/typed-reference-long-baseline.txt
+SHA256 b29df05c00ff720e40c4538126d94f737027d59cec10779bef8e11147e717784.
+
+Compact regression fixture (fb8960c5) retains all 146 exact original
+register and WBM record headers and payloads, original order, from
+the same four hash-verified WRPPDU3 receipts. Only the envelope
+count is regenerated after selecting these records; this is a
+synthetic selection of original bytes, not a physical capture.
+tests/fixtures/wbe-clock-register-wbm-long-baseline.bin, 9992 bytes,
+SHA256 dd9f9f0029e62b6fa243cfeef3cf82f5cc1b55a84f9c0fa65eb7808eb3824c3e.
+40 IPQ register, 40 QCN register, 7 IPQ WBM, 59 QCN WBM.
+Regression checks original interior extended coordinates and actual
+host read brackets, expired short continuity, exact 50/50 projection
+and incompatible 1ms age (436257b6); final verification below.
+No physical operation, no inferred calibrated absolute timing.
