@@ -774,6 +774,8 @@ pub struct ReportInput {
     /// Physical PHY bank, independently supplied by the device owner.
     pub physical: u8,
     /// Raw front-end register words (83080c40, 83080ce8, 83080cc8).
+    /// The third is a second observation of PHY word six; it must agree
+    /// with the original coherent capture before any engine access.
     pub ancillary: [u32; 3],
     /// Correction table selected from the current device state.
     pub table: TableAdjustment,
@@ -858,9 +860,14 @@ impl ReportTransaction {
     pub fn new(
         owner: EngineOwner,
         input: ReportInput,
-        history: EngineHistory,
+        mut history: EngineHistory,
         poll_budget: u32,
     ) -> Result<Self, EngineHistory> {
+        // Reject foreign boot history even if input decoding also fails.
+        if owner.epoch != history.epoch {
+            history.residual = None;
+            return Err(history);
+        }
         if input.report.input_ticks > COUNTER_MASK {
             return Err(history);
         }
@@ -951,12 +958,13 @@ impl ReportTransaction {
         })
     }
 
-    /// Abort the owned engine before releasing the latch.
+    /// Abort a pending engine before releasing the latch.
+    /// A completed engine must instead retire its original latch; reject
+    /// cancellation without consuming that receipt or touching hardware.
     ///
     /// # Errors
-    /// Ownership or cleanup failed, requiring device recovery.
+    /// Already terminated, or ownership or cleanup failed, requiring recovery.
     pub fn cancel<I: EngineIo>(&mut self, io: &mut I) -> Result<(), EngineFault<I::Error>> {
-        self.completed = None;
         self.engine.cancel(io)
     }
 

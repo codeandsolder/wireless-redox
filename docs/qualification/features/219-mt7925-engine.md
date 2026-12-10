@@ -2045,3 +2045,28 @@ Evidence hashes:
 - 9yITmo/warm-timestamp-oracle.json: 4743abd60ef049e1ae387424c0843d6c0d3279d6d0b9be58fdb9927c9913493b
 
 Final expanded fixture: 15/15 engine tests and strict affected Clippy passed; 63 total focused tests.
+
+### Independent PHY flag consistency and terminal cancellation — 2026-12-10
+
+The 83080cc8 retained flag read is not a second independent input:
+it is exactly word six of the latched 83080cb0..83080cc8 array.
+The diagnostic capture performs the later read in its engine-register
+snapshot after the double PHY bracket. The old decoder accepted a
+contradictory value, losing original input coherence at the transaction
+boundary. Reject any disagreement before preparation; the coherent
+flagged case remains accepted, without assigning a physical meaning or
+correction to bits 24/25. Read-only inspection of all nine original
+mode-7 burst receipt files plus their warm-up captures (74 total, cap
+size 192, receipt size 248, PHY offset 48, ancillary offset 80) found
+74/74 exact word-six/ancillary-two matches. No new RF trial needed to
+establish that retrospective consistency.
+
+A late cancel after successful engine cleanup previously destroyed the
+only completed receipt while returning Terminated. It now rejects
+without mutating the completed receipt or hardware, so the exact
+physical latch remains retireable once. Mixed invalid input from a
+foreign boot also invalidates residual history before any decode
+rejection. Real captured inputs and the existing device model cover
+both conditions, valid flagged input, late cancellation, successful
+ACK, uncertain ACK and replaced owner. 63 focused tests, strict Clippy,
+formatting and diff checks pass on the recovered baseline.

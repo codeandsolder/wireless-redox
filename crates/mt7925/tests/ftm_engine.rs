@@ -123,6 +123,16 @@ fn decode_captured_phy_input_before_stock_correction() -> Result<(), String> {
     assert_eq!(input.noise_signal, 6);
     assert_eq!(input.retained_gain, 0x001f_945a);
     assert_eq!(input.filter_index(), Some(0));
+    assert!(!input.retained_flag);
+    // The later independent read of 83080cc8 must describe the same
+    // original latched word, not just carry a plausible flag value.
+    assert!(EngineInput::decode(report, phy, 0, 0x0101_0000, 0x801f_945a, 0x2302_0c00).is_none());
+    let mut flagged = phy;
+    flagged.words[6] = 0x2302_0c00;
+    let flagged = EngineInput::decode(report, flagged, 0, 0x0101_0000, 0x801f_945a, 0x2302_0c00)
+        .ok_or("coherent flagged report")?;
+    assert!(flagged.retained_flag);
+    assert_eq!(flagged.paths, 2);
     Ok(())
 }
 
