@@ -8,6 +8,7 @@
 mod association;
 pub mod clock;
 pub mod diagnostic;
+pub mod management;
 pub mod negotiation;
 pub mod teardown;
 

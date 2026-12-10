@@ -211,6 +211,7 @@ fn arm_visible_dialog(
 ) -> Result<(), Error> {
     let mut bytes = [0; 24 + wire::SETUP_LEN];
     dialog.write_frame(&mut bytes)?;
+    dialog.bind_packet(authority, nz(1))?;
     dialog.arm(
         associated,
         authority,
@@ -621,6 +622,8 @@ fn private_dialogue_cannot_receive_and_visible_request_cannot_be_cancelled() -> 
     ))?;
     assert_eq!(dialog.cancel(&mut authority), Err(Error::Action));
     checked(dialog.rollback(&mut authority, nz(1)))?;
+    assert_eq!(dialog.cancel(&mut authority), Err(Error::Action));
+    checked(dialog.discard_packet(&mut authority, nz(1)))?;
     assert_eq!(
         receive_reply(&mut dialog, &associated, &mut authority, &registry, reply),
         Err(Error::Stale)
@@ -2439,6 +2442,7 @@ fn private_local_teardown_rollback_restores_service() -> TestResult {
         Err(Error::Wire)
     );
     bytes[26] ^= 1;
+    checked(local.bind_packet(&mut authority, nz(1)))?;
     checked(local.arm(
         &associated,
         &mut authority,
@@ -2450,6 +2454,8 @@ fn private_local_teardown_rollback_restores_service() -> TestResult {
     assert_eq!(local.cancel(&mut authority), Err(Error::Action));
     assert_eq!(early.validate(&authority, &registry), Err(Error::Action));
     checked(local.rollback(&mut authority, nz(1)))?;
+    assert_eq!(local.cancel(&mut authority), Err(Error::Action));
+    checked(local.discard_packet(&mut authority, nz(1)))?;
     checked(local.cancel(&mut authority))?;
     assert!(
         authority
@@ -2475,6 +2481,7 @@ fn local_teardown_joins_original_packet_before_table_delete() -> TestResult {
         second.ticket,
     ))?;
     checked(local.write_frame(&mut bytes))?;
+    checked(local.bind_packet(&mut authority, nz(1)))?;
     checked(local.arm(
         &associated,
         &mut authority,
@@ -2533,6 +2540,7 @@ fn paused_agreement_terminates_without_a_second_table_delete() -> TestResult {
     ))?;
     let mut bytes = [0; 27];
     checked(local.write_frame(&mut bytes))?;
+    checked(local.bind_packet(&mut authority, nz(1)))?;
     checked(local.arm(
         &associated,
         &mut authority,
@@ -2682,6 +2690,123 @@ fn early_setup_acceptance_reserves_peer_flow_but_not_firmware_installation() -> 
     assert_eq!(
         authority.view(id).ok_or("lost installed agreement")?.state,
         State::Active
+    );
+    Ok(())
+}
+
+#[test]
+fn actual_native_management_receipt_owns_setup_until_original_terminal_join() -> TestResult {
+    use twt_dialog::management::HostPacket;
+    use wireless_mt7925::management_tx::Slot as NativeSlot;
+
+    let (registry, interface, peer, mut authority) = fixture()?;
+    let pending = setup(&mut authority, SCOPE, 1, SUPPORT)?;
+    let id = pending.ticket.id();
+    let binding = checked(Binding::new(&authority, id, &registry, peer, SCOPE))?;
+    let (associated, mut dialog) = checked(dialogue(
+        &registry,
+        peer,
+        &mut authority,
+        binding,
+        pending.ticket,
+        Mode::Suggest,
+    ))?;
+    let (mut station, route) = exchange::connected(&registry, interface, peer)?;
+    assert_eq!(route, dialog.route());
+    let body = dialog.body();
+    let mut frame = [0; 24 + wire::SETUP_LEN];
+    checked(dialog.write_frame(&mut frame))?;
+    let mut native = NativeSlot::default();
+    let teardown = checked(wire::teardown(Flow::Individual(1)))?;
+    let mut other = [0; 27];
+    other[..24].copy_from_slice(&frame[..24]);
+    other[24..].copy_from_slice(&teardown);
+    let unrelated = checked(native.reserve_action(route, &station, None, &teardown, &other))?;
+    {
+        let host = HostPacket::Setup(&mut dialog);
+        assert_eq!(
+            host.bind(&mut authority, &unrelated, &other),
+            Err(Error::Stale)
+        );
+    }
+    checked(native.finish(unrelated, false))?;
+
+    let original = checked(native.reserve_action(route, &station, None, &body, &frame))?;
+    {
+        let mut host = HostPacket::Setup(&mut dialog);
+        let mut wrong = frame;
+        wrong[26] ^= 0x80;
+        assert_eq!(
+            host.bind(&mut authority, &original, &wrong),
+            Err(Error::Wire)
+        );
+        checked(host.bind(&mut authority, &original, &frame))?;
+        assert_eq!(
+            authority.complete(pending.ticket, Completion::NoEffect),
+            Err(twt::Error::State)
+        );
+        checked(native.arm(original, route, &mut station))?;
+        checked(host.arm(
+            &mut authority,
+            &original,
+            &associated,
+            &registry,
+            NEGOTIATION_TIME,
+            &frame,
+        ))?;
+        checked(native.rollback(original, &mut station))?;
+        checked(host.rollback(&mut authority, &original))?;
+        assert_eq!(
+            authority.complete(pending.ticket, Completion::NoEffect),
+            Err(twt::Error::State)
+        );
+        checked(native.check_finish(original, false))?;
+        checked(host.finish(&mut authority, &original))?;
+        checked(native.finish(original, false))?;
+    }
+
+    let replacement = checked(native.reserve_action(route, &station, None, &body, &frame))?;
+    assert_ne!(replacement, original);
+    {
+        let mut host = HostPacket::Setup(&mut dialog);
+        checked(host.bind(&mut authority, &replacement, &frame))?;
+        checked(native.arm(replacement, route, &mut station))?;
+        checked(host.arm(
+            &mut authority,
+            &replacement,
+            &associated,
+            &registry,
+            NEGOTIATION_TIME,
+            &frame,
+        ))?;
+        assert_eq!(host.finish(&mut authority, &original), Err(Error::Stale));
+        assert_eq!(
+            host.rollback(&mut authority, &original),
+            Err(Error::Negotiation(twt::Error::State))
+        );
+        assert_eq!(
+            authority.complete(pending.ticket, Completion::NoEffect),
+            Err(twt::Error::State)
+        );
+        checked(native.check_finish(replacement, true))?;
+        checked(host.finish(&mut authority, &replacement))?;
+        checked(native.finish(replacement, true))?;
+    }
+    assert!(!native.occupied());
+    let mut reply = response(3, 0, 0, 4, 1000, 10)?;
+    reply.token = dialog.token();
+    let prepared = checked(receive_reply(
+        &mut dialog,
+        &associated,
+        &mut authority,
+        &registry,
+        reply,
+    ))?
+    .ok_or("missing installation candidate")?;
+    checked(prepared.validate(&authority, &registry))?;
+    assert_eq!(
+        authority.view(id).ok_or("agreement")?.state,
+        State::Negotiating
     );
     Ok(())
 }

@@ -122,8 +122,10 @@ pub enum State {
 /// management slot retains physical TX, DMA and status ownership.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PacketStage {
-    /// Original packet reserved but definitely not device-visible.
-    Private,
+    /// Logical packet reservation; no native slot currently owns it.
+    Reserved,
+    /// Original native slot owns this packet, definitely not device-visible.
+    Private(NonZeroU64),
     /// Original packet armed; it may be visible to the device.
     Visible(NonZeroU64),
     /// Original visible packet definitively retired. Not evidence of peer
@@ -136,6 +138,10 @@ pub enum PacketStage {
 pub enum PacketEvent {
     /// Reserve exactly one host termination packet for the original action.
     Reserve,
+    /// Bind the native slot's original packet before physical publication.
+    Bind(NonZeroU64),
+    /// Join the original definitively unpublished native packet.
+    Discard(NonZeroU64),
     /// Arm at the actual publication gate with the original physical
     /// management slot's non-reusable serial.
     Arm(NonZeroU64),
@@ -701,7 +707,7 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> Authority<S> {
             })
             .ok_or(Error::Capacity)?;
         flight.dialog_token = Some(token);
-        flight.packet = Some(PacketStage::Private);
+        flight.packet = Some(PacketStage::Reserved);
         self.slots.as_mut()[ticket.id.slot].0 = Some(entry);
         Ok(token)
     }
@@ -713,7 +719,9 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> Authority<S> {
     /// both match. A visible
     /// packet is never private unless the physical gate proves rollback.
     /// Setup reservation is made by `setup_dialog`; termination uses
-    /// Reserve here. Retirement can join before or after a setup reply.
+    /// Reserve here. Bind the native slot before Arm; Discard only after
+    /// a definitely private terminal join. A rollback does not free the
+    /// original native slot. Retirement can join before or after a setup reply.
     /// A definitive nonacceptance retires only when the packet is joined.
     /// Termination retirement closes the flow without claiming peer delivery
     /// or table deletion. Firmware-managed actions need no host packet.
@@ -735,16 +743,28 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> Authority<S> {
             return Err(Error::State);
         }
         flight.packet = Some(match (flight.packet, event) {
-            (None, PacketEvent::Reserve) if terminate && !flight.uncertain => PacketStage::Private,
-            (Some(PacketStage::Private), PacketEvent::Arm(serial))
+            (None, PacketEvent::Reserve) if terminate && !flight.uncertain => PacketStage::Reserved,
+            (Some(PacketStage::Reserved), PacketEvent::Bind(serial))
                 if !flight.uncertain && (!setup || !entry.closing && !entry.clock_lost) =>
+            {
+                PacketStage::Private(serial)
+            }
+            (Some(PacketStage::Private(original)), PacketEvent::Discard(serial))
+                if original == serial =>
+            {
+                PacketStage::Reserved
+            }
+            (Some(PacketStage::Private(original)), PacketEvent::Arm(serial))
+                if original == serial
+                    && !flight.uncertain
+                    && (!setup || !entry.closing && !entry.clock_lost) =>
             {
                 PacketStage::Visible(serial)
             }
             (Some(PacketStage::Visible(original)), PacketEvent::Rollback(serial))
                 if original == serial && !flight.setup_rejected && flight.peer_flow.is_none() =>
             {
-                PacketStage::Private
+                PacketStage::Private(serial)
             }
             (Some(PacketStage::Visible(original)), PacketEvent::Retired(serial))
                 if original == serial =>
@@ -896,11 +916,13 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> Authority<S> {
                 });
             }
             Completion::NoEffect => {
-                if matches!(flight.packet, Some(PacketStage::Visible(_)))
-                    || (flight.action == Action::Terminate
-                        && matches!(flight.packet, Some(PacketStage::Retired(_))))
+                if matches!(
+                    flight.packet,
+                    Some(PacketStage::Private(_) | PacketStage::Visible(_))
+                ) || (flight.action == Action::Terminate
+                    && matches!(flight.packet, Some(PacketStage::Retired(_))))
                 {
-                    // The original visible packet has not joined, or a
+                    // The original native slot has not joined, or a
                     // possibly delivered teardown cannot restore service.
                     return Err(Error::State);
                 }

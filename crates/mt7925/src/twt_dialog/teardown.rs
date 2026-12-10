@@ -125,6 +125,35 @@ impl Local {
         self.associated.write_action(&self.body, output)
     }
 
+    /// Join the native management slot's original reservation. The actual
+    /// slot supplies the serial after validating the exact action and route.
+    /// # Errors
+    /// Stale, uncertain, or already bound action.
+    pub fn bind_packet<S: AsRef<[Slot]> + AsMut<[Slot]>>(
+        &self,
+        authority: &mut Authority<S>,
+        serial: NonZeroU64,
+    ) -> Result<(), Error> {
+        authority
+            .management_packet(self.ticket, PacketEvent::Bind(serial))
+            .map_err(Error::Negotiation)
+    }
+
+    /// Join terminal return of the original definitively private native
+    /// slot. This does not cancel the original logical action; the caller
+    /// may retry with a new slot or explicitly cancel.
+    /// # Errors
+    /// Foreign or possibly visible native slot.
+    pub fn discard_packet<S: AsRef<[Slot]> + AsMut<[Slot]>>(
+        &self,
+        authority: &mut Authority<S>,
+        serial: NonZeroU64,
+    ) -> Result<(), Error> {
+        authority
+            .management_packet(self.ticket, PacketEvent::Discard(serial))
+            .map_err(Error::Negotiation)
+    }
+
     /// Arm under the original management physical publication gate.
     /// Revalidate the exact shared termination and current native link.
     /// # Errors
@@ -180,7 +209,7 @@ impl Local {
             .view(self.ticket.id())
             .and_then(|view| view.pending)
             .is_some_and(|pending| {
-                pending.ticket == self.ticket && pending.packet == Some(PacketStage::Private)
+                pending.ticket == self.ticket && pending.packet == Some(PacketStage::Reserved)
             })
         {
             return Err(Error::Action);

@@ -651,6 +651,7 @@ fn peer_acceptance_atomically_reserves_assigned_flow_without_installing() -> Tes
     let accepted = agreement(2000, Owner::Host)?;
     let original = checked(authority.setup(key(20, 1)?, proposal, SUPPORT, at(HOST, 0), nz(10)))?;
     let token = checked(authority.setup_dialog(original.ticket))?;
+    checked(authority.management_packet(original.ticket, PacketEvent::Bind(nz(1))))?;
     checked(authority.management_packet(original.ticket, PacketEvent::Arm(nz(1))))?;
     checked(authority.management_packet(original.ticket, PacketEvent::Retired(nz(1))))?;
     let flow = Flow::Individual(2);
@@ -719,6 +720,7 @@ fn dialog_tokens_wrap_without_reusing_a_retained_uncertain_dialogue() -> TestRes
     let proposal = agreement(1000, Owner::Host)?;
     let first = checked(authority.setup(key(20, 0)?, proposal, SUPPORT, at(HOST, 0), nz(1)))?;
     let first_token = checked(authority.setup_dialog(first.ticket))?;
+    checked(authority.management_packet(first.ticket, PacketEvent::Bind(nz(1))))?;
     checked(authority.management_packet(first.ticket, PacketEvent::Arm(nz(1))))?;
     assert_eq!(authority.setup_dialog(first.ticket), Err(Error::Busy));
     checked(authority.expire(at(HOST, 1)))?;
@@ -865,6 +867,7 @@ fn original_teardown_packet_stage_survives_timeout_and_blocks_premature_completi
         authority.complete(first.ticket, Completion::Applied(Applied::Terminated)),
         Err(Error::State)
     );
+    checked(authority.management_packet(first.ticket, PacketEvent::Bind(nz(1))))?;
     checked(authority.management_packet(first.ticket, PacketEvent::Arm(nz(1))))?;
     assert_eq!(
         authority.complete(first.ticket, Completion::NoEffect),
@@ -879,7 +882,23 @@ fn original_teardown_packet_stage_survives_timeout_and_blocks_premature_completi
         Err(Error::State)
     );
     checked(authority.management_packet(first.ticket, PacketEvent::Rollback(nz(1))))?;
-    // The original private rollback permits a newly reserved physical packet.
+    // Rollback alone retains the native packet; cancellation and replacing
+    // it are not permitted until the original slot actually returns.
+    assert_eq!(
+        authority.complete(first.ticket, Completion::NoEffect),
+        Err(Error::State)
+    );
+    assert_eq!(
+        authority.management_packet(first.ticket, PacketEvent::Bind(nz(2))),
+        Err(Error::State)
+    );
+    assert_eq!(
+        authority.management_packet(first.ticket, PacketEvent::Discard(nz(2))),
+        Err(Error::State)
+    );
+    checked(authority.management_packet(first.ticket, PacketEvent::Discard(nz(1))))?;
+    // The actual private return permits a newly reserved physical packet.
+    checked(authority.management_packet(first.ticket, PacketEvent::Bind(nz(2))))?;
     checked(authority.management_packet(first.ticket, PacketEvent::Arm(nz(2))))?;
     assert_eq!(
         authority.management_packet(first.ticket, PacketEvent::Retired(nz(1))),
@@ -897,6 +916,7 @@ fn original_teardown_packet_stage_survives_timeout_and_blocks_premature_completi
         Some(PacketStage::Visible(nz(2)))
     );
     checked(authority.management_packet(first.ticket, PacketEvent::Rollback(nz(2))))?;
+    checked(authority.management_packet(first.ticket, PacketEvent::Discard(nz(2))))?;
     checked(authority.complete(first.ticket, Completion::NoEffect))?;
     assert!(matches!(
         authority.availability(id, time),
@@ -908,6 +928,7 @@ fn original_teardown_packet_stage_survives_timeout_and_blocks_premature_completi
         Err(Error::Stale)
     );
     checked(authority.management_packet(second.ticket, PacketEvent::Reserve))?;
+    checked(authority.management_packet(second.ticket, PacketEvent::Bind(nz(1))))?;
     checked(authority.management_packet(second.ticket, PacketEvent::Arm(nz(1))))?;
     checked(authority.expire(at(HOST, 11)))?;
     checked(authority.management_packet(second.ticket, PacketEvent::Retired(nz(1))))?;
