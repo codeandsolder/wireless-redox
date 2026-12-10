@@ -111,3 +111,27 @@ manual triggers from ordinary firmware scheduling or treat a receipt
 as a hardware fence. #425 retains the physical acceptance criteria
 and depends on #311 and this implementation. No physical transmission
 or hardware mode enable in this interval.
+
+## TWT coexistence and publication recovery (2026-12-10)
+
+Serial job 000000219 rejected the merge against 34abd95e (new TWT
+implementation), before validation. Recovered via the campaign command
+and reconciled the three overlapping files at 3037badc. Both typed
+command families retain their original admission, CE publication,
+credit ownership and ingress results. Common hosted initialization
+fixtures now preserve TWT's caller-supplied transport and UL OFDMA's
+advertised-service variation without duplicating setup. The expanded
+regression passed 178 cases (120 CE/owner, 15 boot, 11 spatial reuse,
+11 transport, 11 TWT, 10 trigger); strict targeted all-feature Clippy
+passed. Actual ARM64 portable and adapter objects compiled: 824 portable
+frames max1952 B (2048 B PASS), 1260 adapter frames max2208 B (only
+the pre-existing RX admission frame).
+
+At 2aa05e81 a mixed synchronized-CE ingress regression delivers an
+original typed TWT ACK while a manual trigger is active, preserves the
+original packet extent and TWT observation, does not sample the trigger
+clock, and keeps its exact generation and phase. All six manual trigger
+integration tests passed. Import-placement lint corrected at a96f05be;
+final strict Clippy passed. Verified receipts:
+coordinator-20261205/admissions/wave7-ulofdma-20261210-2141.
+No experimental scheduler enabled; #425 physical gate unchanged.
