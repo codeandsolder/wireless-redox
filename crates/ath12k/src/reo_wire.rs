@@ -124,7 +124,6 @@ impl Command {
                         let ssn = agreement.map_or(0, |a| u32::from(a.start().get()));
                         (
                             339,
-                            36,
                             Some(address),
                             (1 << 18) | (u32::from(agreement.is_some()) << 26),
                             0,
