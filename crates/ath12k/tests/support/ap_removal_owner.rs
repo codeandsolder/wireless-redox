@@ -940,11 +940,14 @@ fn verify_probe_advertisement(
     let mut ies = [
         255, 18, 107, 2, 0, 1, 0, 5, 0x40, 0, 3, 7, 0, 0, 5, 0x41, 0, 3, 7, 0,
     ];
+    let mut timers = probe::Timers::new(mld);
+    check(timers.insert(first))?;
+    check(timers.insert(second))?;
     check(probe::apply(
         &mut ies,
-        mld,
-        &[first, second],
-        Scratch {
+        &timers,
+        probe::Coverage::Complete,
+        &mut Scratch {
             multi_link: &mut [],
             profile: &mut [],
         },

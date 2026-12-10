@@ -922,24 +922,17 @@ mod startup_codegen {
     ) -> core::result::Result<bool, htc::PublishError> = Controller::publish_ap_removal;
 
     #[used]
-    static AP_PROBE_TIMER: fn(
+    static AP_PROBE_ADVERTISEMENT: fn(
         &Controller,
         &wireless_ath12k::htc_ingress::Delivery<super::streaming::CpuPacket>,
-        wireless_ath12k::dynamic_link::ap_removal::ApRemovalTicket,
-        wireless_ath12k::dynamic_link::ap_removal::ApRemovalRoute<'_>,
-    ) -> core::result::Result<
-        Option<wireless_mac80211::link_reconfiguration::wire::probe::Timer>,
-        wireless_ath12k::htc_ingress::Error,
-    > = Controller::ap_probe_removal_timer;
-
-    #[used]
-    static AP_PROBE_ADVERTISEMENT: fn(
-        &mut [u8],
         wireless_mac80211::mlme::topology::Address,
-        &[wireless_mac80211::link_reconfiguration::wire::probe::Timer],
-        wireless_mac80211::mlme::topology::Scratch<'_>,
-    ) -> wireless_mac80211::link_reconfiguration::Result<()> =
-        wireless_mac80211::link_reconfiguration::wire::probe::apply;
+        &[htc::ProbeRoute<'_, ProbeProtocol>],
+        &mut [u8],
+        &mut wireless_mac80211::mlme::topology::Scratch<'_>,
+    ) -> core::result::Result<
+        bool,
+        super::ath12k_production::dynamic_link::Failure,
+    > = super::ath12k_production::dynamic_link::update_probe_response::<ProbeProtocol>;
 
     #[used]
     static AP_COUNTDOWN_CONSUME: fn(

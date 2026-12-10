@@ -24,6 +24,58 @@ pub struct Timer {
     pub count: u16,
 }
 
+/// Bounded, unique countdowns belonging to one AP MLD.
+#[derive(Debug)]
+pub struct Timers {
+    mld: Address,
+    entries: [Option<Timer>; LINK_COUNT],
+    mask: u16,
+}
+
+impl Timers {
+    /// Start collecting observations for the original MLD.
+    #[must_use]
+    pub const fn new(mld: Address) -> Self {
+        Self {
+            mld,
+            entries: [None; LINK_COUNT],
+            mask: 0,
+        }
+    }
+
+    /// Retain one qualified original link observation.
+    ///
+    /// # Errors
+    /// Foreign MLD, reserved link number or duplicate link.
+    pub fn insert(&mut self, timer: Timer) -> Result<()> {
+        if timer.mld != self.mld || usize::from(timer.link) >= LINK_COUNT {
+            return Err(Error::Stale);
+        }
+        let bit = 1u16 << timer.link;
+        if self.mask & bit != 0 {
+            return Err(Error::Wire);
+        }
+        self.entries[usize::from(timer.link)] = Some(timer);
+        self.mask |= bit;
+        Ok(())
+    }
+
+    /// No qualified observations have been retained.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.mask == 0
+    }
+}
+
+/// Whether other removal profiles may retain independently valid timers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Coverage {
+    /// Patch selected links, leaving the other profile bytes intact.
+    Selected,
+    /// Require an original observation for every advertised removal.
+    Complete,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Patch {
     offsets: [usize; 2],
@@ -69,40 +121,39 @@ fn timer_patch(
 
 fn patches(
     ies: &[u8],
-    mld: Address,
-    timers: &[Timer],
-    scratch: Scratch<'_>,
+    timers: &Timers,
+    coverage: Coverage,
+    scratch: &mut Scratch<'_>,
 ) -> Result<[Option<Patch>; LINK_COUNT]> {
-    let mut pending = 0u16;
-    for timer in timers {
-        if timer.mld != mld || usize::from(timer.link) >= LINK_COUNT {
-            return Err(Error::Stale);
-        }
-        let bit = 1u16 << timer.link;
-        if pending & bit != 0 {
-            return Err(Error::Wire);
-        }
-        pending |= bit;
-    }
-    let location = locate(ies)?.ok_or(Error::Wire)?;
+    let mut pending = timers.mask;
+    let Some(location) = locate(ies)? else {
+        return if pending == 0 {
+            Ok([None; LINK_COUNT])
+        } else {
+            Err(Error::Wire)
+        };
+    };
     let logical = location.logical(scratch.multi_link)?;
     let element = Element::parse(logical)?;
-    if element.common.mld.is_some_and(|address| address != mld) {
+    if element
+        .common
+        .mld
+        .is_some_and(|address| address != timers.mld)
+    {
         return Err(Error::Stale);
     }
     let mut profiles = element.profiles();
     let mut output = [None; LINK_COUNT];
     while let Some((profile, suffix)) = profiles.read_located(scratch.profile)? {
         let bit = 1u16 << profile.link;
-        if pending & bit == 0 {
+        let Some(timer) = timers.entries[usize::from(profile.link)] else {
+            if coverage == Coverage::Complete && profile.operation == Operation::ApRemoval {
+                return Err(Error::Wire);
+            }
             continue;
-        }
-        let timer = timers
-            .iter()
-            .find(|timer| timer.link == profile.link)
-            .ok_or(Error::Wire)?;
+        };
         output[usize::from(profile.link)] =
-            timer_patch(location, logical.len(), profile, suffix, *timer)?;
+            timer_patch(location, logical.len(), profile, suffix, timer)?;
         pending &= !bit;
     }
     if pending != 0 {
@@ -115,10 +166,10 @@ fn patches(
 /// other byte, including unrelated profiles, IEs and fragment headers.
 ///
 /// The caller constructs and owns the probe response and serializes
-/// the original MLD/AP owners. An empty observation set is a no-op.
+/// the original MLD/AP owners. Selected empty observations are a no-op.
 /// Timers are applied atomically after validating the complete stream,
 /// including fragmented MLEs and nested profiles. Unspecified countdowns
-/// are not synthesized; their original template fields remain unchanged.
+/// are not synthesized; complete coverage rejects unobserved removals.
 /// The caller must omit or rebuild an unqualified advertisement if that
 /// original field is no longer valid.
 ///
@@ -126,11 +177,19 @@ fn patches(
 /// Malformed/duplicate element or profile, missing requested profile,
 /// inconsistent MLD/link identity, nonzero count without timer field,
 /// or insufficient caller scratch. On failure the IE stream is unchanged.
-pub fn apply(ies: &mut [u8], mld: Address, timers: &[Timer], scratch: Scratch<'_>) -> Result<()> {
-    if timers.is_empty() {
+pub fn apply(
+    ies: &mut [u8],
+    timers: &Timers,
+    coverage: Coverage,
+    scratch: &mut Scratch<'_>,
+) -> Result<()> {
+    if timers.is_empty() && coverage == Coverage::Selected {
         return Ok(());
     }
-    for patch in patches(ies, mld, timers, scratch)?.into_iter().flatten() {
+    for patch in patches(ies, timers, coverage, scratch)?
+        .into_iter()
+        .flatten()
+    {
         for (offset, byte) in patch.offsets.into_iter().zip(patch.bytes) {
             ies[offset] = byte;
         }

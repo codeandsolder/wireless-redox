@@ -4,7 +4,7 @@ use wireless_mac80211::{
         Error,
         wire::{
             Element,
-            probe::{Timer, apply},
+            probe::{Coverage, Timer, Timers, apply},
         },
     },
     mlme::topology::{Address, Scratch},
@@ -60,12 +60,20 @@ fn profile(data: &mut Vec<u8>, link: u8, count: u16, mac: bool) {
     }
 }
 
+fn collect(timers: &[Timer]) -> Result<Timers, Error> {
+    let mut set = Timers::new(address(1).map_err(|_| Error::Wire)?);
+    for timer in timers {
+        set.insert(*timer)?;
+    }
+    Ok(set)
+}
+
 fn patch(ies: &mut [u8], timers: &[Timer]) -> Result<(), Error> {
     apply(
         ies,
-        address(1).map_err(|_| Error::Wire)?,
-        timers,
-        Scratch {
+        &collect(timers)?,
+        Coverage::Selected,
+        &mut Scratch {
             multi_link: &mut [0; 1024],
             profile: &mut [0; 512],
         },
@@ -204,9 +212,9 @@ fn insufficient_fragment_scratch_does_not_change_original() -> Test {
     assert_eq!(
         apply(
             &mut actual,
-            address(1)?,
-            &[timer(1, 4)?],
-            Scratch {
+            &collect(&[timer(1, 4)?]).map_err(|e| format!("{e:?}"))?,
+            Coverage::Selected,
+            &mut Scratch {
                 multi_link: &mut [],
                 profile: &mut []
             }
@@ -214,5 +222,59 @@ fn insufficient_fragment_scratch_does_not_change_original() -> Test {
         Err(Error::Capacity)
     );
     assert_eq!(actual, ies(&data)?);
+    Ok(())
+}
+
+#[test]
+fn complete_coverage_never_advertises_an_unobserved_removal() -> Test {
+    let mut data = common();
+    profile(&mut data, 0, 7, false);
+    profile(&mut data, 1, 9, false);
+    // An unrelated reconfiguration operation need not have a removal count.
+    data.extend_from_slice(&[0, 3, 0x82, 0, 1]);
+    let original = ies(&data)?;
+    let mut actual = original.clone();
+    let mut set = collect(&[timer(0, 1)?]).map_err(|e| format!("{e:?}"))?;
+    assert_eq!(
+        apply(
+            &mut actual,
+            &set,
+            Coverage::Complete,
+            &mut Scratch {
+                multi_link: &mut [],
+                profile: &mut [],
+            }
+        ),
+        Err(Error::Wire)
+    );
+    assert_eq!(actual, original);
+    set.insert(timer(1, 2)?).map_err(|e| format!("{e:?}"))?;
+    apply(
+        &mut actual,
+        &set,
+        Coverage::Complete,
+        &mut Scratch {
+            multi_link: &mut [],
+            profile: &mut [],
+        },
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    let mut expected = common();
+    profile(&mut expected, 0, 1, false);
+    profile(&mut expected, 1, 2, false);
+    expected.extend_from_slice(&[0, 3, 0x82, 0, 1]);
+    assert_eq!(actual, ies(&expected)?);
+    let mut other = [1, 1, 0xaa];
+    apply(
+        &mut other,
+        &Timers::new(address(1)?),
+        Coverage::Complete,
+        &mut Scratch {
+            multi_link: &mut [],
+            profile: &mut [],
+        },
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(other, [1, 1, 0xaa]);
     Ok(())
 }

@@ -45,6 +45,7 @@ mod link_query;
 
 #[path = "htc/ap_removal.rs"]
 mod ap_removal;
+pub(crate) use ap_removal::ProbeRoute;
 
 /// The protocol dispatcher owns WMI/HTT state and any asynchronous recovery
 /// work. It must not synchronously join CE work or destroy the HIF from a

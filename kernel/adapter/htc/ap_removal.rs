@@ -10,6 +10,15 @@ use wireless_ath12k::{
     htc_ingress, transport,
 };
 
+use wireless_mac80211::{link_reconfiguration::wire::probe::Timers, mlme::topology::Address};
+
+/// Original target controller and AP route for an advertised removal.
+pub(crate) struct ProbeRoute<'a, P: Protocol> {
+    pub(crate) controller: &'a Controller<P>,
+    pub(crate) ticket: ApRemovalTicket,
+    pub(crate) route: ApRemovalRoute<'a>,
+}
+
 impl<P: Protocol> Controller<P> {
     /// Reserve against the original local AP owner and map outside the IRQ
     /// locks. The frontend retains its qualified feature and initiating RF
@@ -41,31 +50,70 @@ impl<P: Protocol> Controller<P> {
         self.finish_mapping(pipe, Some(Ticket::ApRemoval(ticket)), reservation, mapped)
     }
 
-    /// Resolve a group-stamped count on the original target transport.
-    /// The delivery retains the exact validated original received packet,
-    /// even when it originated on a different group radio.
-    pub(crate) fn ap_probe_removal_timer(
+    /// Collect every advertised removal's original count under a single
+    /// group lock. No two device locks are nested; no mutable frame is
+    /// exposed while the original observations are collected.
+    ///
+    /// The caller serializes the original AP inventory and beacon owners.
+    /// Missing metadata means the response must be rebuilt or omitted;
+    /// never substitute an initial countdown for an absent observation.
+    pub(crate) fn collect_ap_probe_timers(
         &self,
         delivery: &htc_ingress::Delivery<super::CpuPacket>,
-        ticket: ApRemovalTicket,
-        route: ApRemovalRoute<'_>,
-    ) -> core::result::Result<
-        Option<wireless_mac80211::link_reconfiguration::wire::probe::Timer>,
-        htc_ingress::Error,
-    > {
-        let Some(captured) = delivery
-            .probe_removals()
-            .map_err(|error| htc_ingress::Error::Transport(transport::Error::DynamicLink(error)))?
-        else {
-            return Ok(None);
+        mld: Address,
+        routes: &[ProbeRoute<'_, P>],
+    ) -> core::result::Result<Option<Timers>, htc_ingress::Error> {
+        let htc_ingress::Event::ManagementRx { radio, frame, .. } = delivery.event() else {
+            return Err(htc_ingress::Error::Transport(
+                transport::Error::DynamicLink(wireless_ath12k::dynamic_link::Error::Identity),
+            ));
         };
+        if radio.boot != self.shared.boot {
+            return Err(htc_ingress::Error::WrongBoot);
+        }
+        let mut timers = Timers::new(mld);
+        let captured = delivery
+            .probe_removals()
+            .map_err(|error| htc_ingress::Error::Transport(transport::Error::DynamicLink(error)))?;
+        let identity_error = || {
+            htc_ingress::Error::Transport(transport::Error::DynamicLink(
+                wireless_ath12k::dynamic_link::Error::Identity,
+            ))
+        };
+        if !frame
+            .bytes(delivery.owner().as_ref())
+            .and_then(|bytes| bytes.first())
+            .is_some_and(|control| control & 0xfc == 0x40)
+        {
+            return Err(identity_error());
+        }
         self.shared.peers.with_probe(|_, group| {
-            let mut ingress = self.shared.ingress.lock();
             self.admission()?;
-            ingress
-                .transport_mut()?
-                .ap_probe_removal_timer(group, captured, ticket, route)
-                .map_err(htc_ingress::Error::Transport)
+            if routes.is_empty() {
+                return Ok(Some(timers));
+            }
+            let Some(captured) = captured else {
+                return Ok(None);
+            };
+            for candidate in routes {
+                let owner = candidate.controller;
+                if !self.shared.peers.same_group(&owner.shared.peers)
+                    || owner.shared.boot != candidate.route.target().radio.boot
+                {
+                    return Err(identity_error());
+                }
+                let mut ingress = owner.shared.ingress.lock();
+                owner.admission()?;
+                let Some(timer) = ingress
+                    .transport_mut()?
+                    .ap_probe_removal_timer(group, captured, candidate.ticket, candidate.route)
+                    .map_err(htc_ingress::Error::Transport)?
+                else {
+                    return Ok(None);
+                };
+                timers.insert(timer).map_err(|_| identity_error())?;
+            }
+            Ok(Some(timers))
         })
     }
 
