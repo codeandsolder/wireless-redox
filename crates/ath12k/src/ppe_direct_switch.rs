@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! QCN6432 PPE direct-switch DMA and virtual-port ownership.
 //!
-//! The descriptor field layouts follow pinned backports-7.2
-//! `ath12k/wifi7/hal_desc.h`. VP and routing layouts are recovered from
+//! The descriptor field layouts follow the Wave7 OpenWrt HAL
+//! and independently pinned QCN6432 firmware ABI. VP and routing layouts are recovered from
 //! Wave 7 stock 067 host code; see qualification feature 243.
 //! No platform backend or Linux offload admission is implied by these
 //! contracts. Failed/uncertain operations close admission, retaining DMA
@@ -31,12 +31,14 @@ pub const VP_COUNT: usize = 32;
 pub const SEARCH_COUNT: usize = 8;
 /// Peer PPE direct-switch route command including its WMI header.
 pub const PEER_ROUTE_BYTES: usize = 36;
-/// The two direct-switch data rings have two-word entries.
-pub const DIRECT_BYTES: u32 = 8;
+/// Both direct-switch primary data rings have eight DWORDs per entry.
+pub const DIRECT_BYTES: u32 = 32;
 /// The PPE-specific WBM release ring uses the shared WBM TX layout.
 pub const RELEASE_BYTES: u32 = 32;
 /// EDMA-owned RXFILL and TXCMPL descriptor strides.
 pub const EDMA_BYTES: u32 = 16;
+/// EDMA-only TXDESC secondary and RXDESC preheader strides.
+pub const EDMA_AUX_BYTES: u32 = 32;
 
 const DMA_LIMIT: u64 = 1 << 32;
 
@@ -65,134 +67,138 @@ fn direct_extent(region: DmaRegion) -> bool {
     region.address() + u64::from(region.bytes()) <= DMA_LIMIT
 }
 
-/// REO-to-PPE descriptor. Flags occupy the three top bits of info0.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ReoToPpe {
-    /// 32-bit shared DMA buffer address.
-    pub address: u32,
-    /// Valid data length.
-    pub length: u16,
-    /// Offset from the start of the buffer.
-    pub offset: u8,
-    /// Hardware buffer-pool identifier (five bits).
-    pub pool: u8,
-    /// Preheader, TSO, and continuation, in that bit order.
-    pub flags: u8,
-}
-
-impl ReoToPpe {
-    /// Encode the two little-endian descriptor words.
-    /// # Errors
-    /// Pool or flags cannot be represented.
-    pub fn encode(self) -> Result<[u8; 8], Error> {
-        if self.pool >= 32 || self.flags >= 8 {
-            return Err(Error::Wire);
-        }
-        let info = u32::from(self.length)
-            | u32::from(self.offset) << 16
-            | u32::from(self.pool) << 24
-            | u32::from(self.flags) << 29;
-        Ok(encode_words(self.address, info))
-    }
-
-    /// Parse one complete descriptor, independent of packet ownership.
-    /// # Errors
-    /// The record is truncated.
-    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
-        let (address, info) = decode_words(bytes)?;
-        Ok(Self {
-            address,
-            length: (info & 0xffff) as u16,
-            offset: ((info >> 16) & 255) as u8,
-            pool: ((info >> 24) & 31) as u8,
-            flags: (info >> 29) as u8,
-        })
-    }
-
-    /// Check the data window against the exact shared DMA buffer mapping.
-    /// # Errors
-    /// Wrong address, empty data or out-of-mapping data window.
-    pub fn data(self, region: DmaRegion) -> Result<DmaRegion, Error> {
-        if !direct_extent(region) || region.address() != u64::from(self.address) {
-            return Err(Error::Geometry);
-        }
-        region
-            .slice(u32::from(self.offset), u32::from(self.length))
-            .map_err(|_| Error::Geometry)
-    }
-}
-
-/// PPE-to-TCL descriptor. No upper DMA-address word exists in this layout.
+/// Full eight-DWORD PPE RX primary descriptor consumed by WLAN TCL.
+///
+/// REO-to-PPE uses the existing 32-byte `rx_wire::ReoDestination`
+/// format. Neither shared data ring is a host-produced packet ring.
+/// This copied descriptor is for inspection; it does not confer DMA
+/// ownership. The original host owner remains in its cookie pool.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PpeToTcl {
-    /// 32-bit shared DMA buffer address.
-    pub address: u32,
-    /// Data length (14 bits).
-    pub length: u16,
-    /// L4 and L3 checksum statuses, respectively.
-    pub checksums: u8,
-    /// PPE port identifier (four bits).
-    pub port: u8,
-    /// QDISC, multicast, continuation and valid toggle, respectively.
-    pub flags: u8,
+    words: [u32; 8],
 }
 
 impl PpeToTcl {
-    /// Encode one descriptor, with reserved bits zero.
+    /// Parse one full primary descriptor from the qualified QCN6432 ABI.
     /// # Errors
-    /// Length, checksum status, port or flags exceed their fields.
-    pub fn encode(self) -> Result<[u8; 8], Error> {
-        if self.length >= 1 << 14 || self.checksums >= 4 || self.port >= 16 || self.flags >= 16 {
+    /// Truncated record or nonzero reserved bits in the first info word.
+    pub fn parse(bytes: &[u8]) -> Result<Self, Error> {
+        let bytes = bytes.first_chunk::<32>().ok_or(Error::Wire)?;
+        let mut words = [0; 8];
+        for (word, chunk) in words.iter_mut().zip(bytes.as_chunks::<4>().0) {
+            *word = u32::from_le_bytes(*chunk);
+        }
+        if words[1] & ((1 << 25) | (1 << 31)) != 0 {
             return Err(Error::Wire);
         }
-        let info = u32::from(self.length)
-            | u32::from(self.checksums) << 14
-            | u32::from(self.port) << 24
-            | u32::from(self.flags) << 28;
-        Ok(encode_words(self.address, info))
+        Ok(Self { words })
     }
 
-    /// Parse one complete descriptor, rejecting reserved bits.
-    /// # Errors
-    /// Short record or nonzero bits 16 through 23.
-    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
-        let (address, info) = decode_words(bytes)?;
-        if info & 0x00ff_0000 != 0 {
-            return Err(Error::Wire);
-        }
-        Ok(Self {
-            address,
-            length: (info & 0x3fff) as u16,
-            checksums: ((info >> 14) & 3) as u8,
-            port: ((info >> 24) & 15) as u8,
-            flags: (info >> 28) as u8,
-        })
+    /// The original copied descriptor words, including all metadata.
+    #[must_use]
+    pub const fn words(self) -> [u32; 8] {
+        self.words
     }
 
-    /// Validate a DMA buffer against the mapped address and data length.
+    /// Full 40-bit address represented by the primary descriptor.
+    #[must_use]
+    pub const fn address(self) -> u64 {
+        (self.words[0] as u64) | (((self.words[1] & 255) as u64) << 32)
+    }
+
+    /// Exact 64-bit opaque field supplied by the originating buffer owner.
+    #[must_use]
+    pub const fn opaque(self) -> u64 {
+        (self.words[2] as u64) | ((self.words[3] as u64) << 32)
+    }
+
+    /// Source and destination information words.
+    #[must_use]
+    pub const fn source_destination(self) -> (u16, u16) {
+        (self.words[4] as u16, (self.words[4] >> 16) as u16)
+    }
+
+    /// Service code selected by PPE.
+    #[must_use]
+    pub const fn service_code(self) -> u16 {
+        ((self.words[1] >> 16) & 0x1ff) as u16
+    }
+
+    /// PPE internal priority.
+    #[must_use]
+    pub const fn priority(self) -> u8 {
+        ((self.words[1] >> 26) & 15) as u8
+    }
+
+    /// 18-bit packet data length.
+    #[must_use]
+    pub const fn length(self) -> u32 {
+        self.words[5] & 0x3_ffff
+    }
+
+    /// Six-bit pool identifier.
+    #[must_use]
+    pub const fn pool(self) -> u8 {
+        ((self.words[5] >> 18) & 63) as u8
+    }
+
+    /// Wi-Fi QoS byte.
+    #[must_use]
+    pub const fn wifi_qos(self) -> u8 {
+        (self.words[5] >> 24) as u8
+    }
+
+    /// Twelve-bit offset from the buffer's DMA base.
+    #[must_use]
+    pub const fn offset(self) -> u16 {
+        (self.words[6] & 0xfff) as u16
+    }
+
+    /// L4 and L3 checksum statuses, respectively.
+    #[must_use]
+    pub const fn checksums(self) -> u8 {
+        ((self.words[6] >> 12) & 3) as u8
+    }
+
+    /// PPE source port field.
+    #[must_use]
+    pub const fn port(self) -> u8 {
+        ((self.words[7] >> 12) & 15) as u8
+    }
+
+    /// Descriptor valid toggle as observed on the wire.
+    #[must_use]
+    pub const fn valid_toggle(self) -> bool {
+        self.words[7] & (1 << 8) != 0
+    }
+
+    /// Whether this packet continues into another descriptor.
+    #[must_use]
+    pub const fn continuation(self) -> bool {
+        self.words[1] & (1 << 30) != 0
+    }
+
+    /// Validate the complete packet data window against the actual shared
+    /// mapping. The EDMA-facing mapping must fit its 32-bit DMA aperture
+    /// even though the WLAN primary descriptor can represent 40 bits.
     /// # Errors
-    /// Wrong address, empty data or data outside the mapping.
+    /// Foreign address, empty data or out-of-mapping data window.
     pub fn data(self, region: DmaRegion) -> Result<DmaRegion, Error> {
-        if !direct_extent(region) || region.address() != u64::from(self.address) {
+        if !direct_extent(region) || region.address() != self.address() {
             return Err(Error::Geometry);
         }
         region
-            .slice(0, u32::from(self.length))
+            .slice(u32::from(self.offset()), self.length())
             .map_err(|_| Error::Geometry)
     }
 }
 
-fn encode_words(address: u32, info: u32) -> [u8; 8] {
-    let mut bytes = [0; 8];
-    bytes[..4].copy_from_slice(&address.to_le_bytes());
-    bytes[4..].copy_from_slice(&info.to_le_bytes());
-    bytes
-}
-
-fn decode_words(bytes: &[u8]) -> Result<(u32, u32), Error> {
-    let (a, rest) = bytes.split_first_chunk::<4>().ok_or(Error::Wire)?;
-    let b = rest.first_chunk::<4>().ok_or(Error::Wire)?;
-    Ok((u32::from_le_bytes(*a), u32::from_le_bytes(*b)))
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RingKind {
+    Shared,
+    Release,
+    Edma,
+    EdmaAux,
 }
 
 /// One qualified direct ring allocation, with a matching address in the
@@ -201,6 +207,7 @@ fn decode_words(bytes: &[u8]) -> Result<(u32, u32), Error> {
 pub struct Ring {
     region: DmaRegion,
     geometry: Geometry,
+    kind: RingKind,
 }
 
 impl Ring {
@@ -208,17 +215,17 @@ impl Ring {
     /// # Errors
     /// Different addresses/extents, out-of-domain address or invalid geometry.
     pub fn shared(wlan: DmaRegion, ppe: DmaRegion, entries: u16) -> Result<Self, Error> {
-        if wlan != ppe || !direct_extent(wlan) {
+        if wlan != ppe || !direct_extent(wlan) || !entries.is_power_of_two() {
             return Err(Error::Geometry);
         }
-        Self::new(wlan, entries, DIRECT_BYTES)
+        Self::new(wlan, entries, DIRECT_BYTES, RingKind::Shared)
     }
 
     /// Validate the WLAN-owned WBM release ring's extent.
     /// # Errors
     /// Incorrect ring extent or geometry.
     pub fn release(region: DmaRegion, entries: u16) -> Result<Self, Error> {
-        Self::new(region, entries, RELEASE_BYTES)
+        Self::new(region, entries, RELEASE_BYTES, RingKind::Release)
     }
 
     /// Validate one original EDMA-local RXFILL or TXCMPL ring.
@@ -232,15 +239,34 @@ impl Ring {
         {
             return Err(Error::Geometry);
         }
-        Self::new(region, entries, EDMA_BYTES)
+        Self::new(region, entries, EDMA_BYTES, RingKind::Edma)
     }
 
-    fn new(region: DmaRegion, entries: u16, stride: u32) -> Result<Self, Error> {
+    /// Validate one original EDMA-only secondary descriptor or preheader
+    /// array. The stock allocator rounds these 32-byte entries to 64-byte
+    /// storage alignment.
+    /// # Errors
+    /// Invalid geometry, address domain or alignment.
+    pub fn edma_aux(region: DmaRegion, entries: u16) -> Result<Self, Error> {
+        if !entries.is_power_of_two()
+            || !direct_extent(region)
+            || !region.address().is_multiple_of(64)
+        {
+            return Err(Error::Geometry);
+        }
+        Self::new(region, entries, EDMA_AUX_BYTES, RingKind::EdmaAux)
+    }
+
+    fn new(region: DmaRegion, entries: u16, stride: u32, kind: RingKind) -> Result<Self, Error> {
         let geometry = Geometry::new(u32::from(entries), stride).map_err(|_| Error::Geometry)?;
         if region.bytes() != geometry.words() * 4 || !region.address().is_multiple_of(8) {
             return Err(Error::Geometry);
         }
-        Ok(Self { region, geometry })
+        Ok(Self {
+            region,
+            geometry,
+            kind,
+        })
     }
 
     /// Exact mapped extent.
@@ -279,9 +305,11 @@ impl Ring {
 
 /// Complete original WLAN/EDMA ring resource inventory.
 ///
-/// Shared rings are mapped at the same address in both DMA domains.
-/// WLAN WBM and EDMA-local rings need not share an address space; their
-/// backing allocations must nevertheless be independently owned.
+/// Shared primaries are mapped at the same address in both DMA domains.
+/// EDMA owns four additional arrays: RXFILL, TXCMPL, RXDESC preheader,
+/// and TXDESC secondary. The WLAN-local WBM release and EDMA-local
+/// arrays can have equal IOVAs in independent domains but must retain
+/// independent physical backing allocations.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Rings {
     reo: Ring,
@@ -289,33 +317,35 @@ pub struct Rings {
     release: Ring,
     rxfill: Ring,
     txcmpl: Ring,
+    rx_preheader: Ring,
+    tx_secondary: Ring,
 }
 
 impl Rings {
-    /// Validate roles and ensure independently owned allocations do not
-    /// alias within either DMA domain.
+    /// Validate original roles, matching secondary counts and exact
+    /// non-overlapping extents within each participating DMA domain.
     /// # Errors
-    /// Incorrect strides or overlapping extents in either domain.
-    pub const fn new(
+    /// Incorrect ring kind, geometry or overlapping extents.
+    pub fn new(
         reo: Ring,
         tcl: Ring,
         release: Ring,
         rxfill: Ring,
         txcmpl: Ring,
+        rx_preheader: Ring,
+        tx_secondary: Ring,
     ) -> Result<Self, Error> {
-        if reo.geometry.stride_words() != 2
-            || tcl.geometry.stride_words() != 2
-            || release.geometry.stride_words() != 8
-            || rxfill.geometry.stride_words() != 4
-            || txcmpl.geometry.stride_words() != 4
-            || reo.region.overlaps(tcl.region)
-            || reo.region.overlaps(release.region)
-            || tcl.region.overlaps(release.region)
-            || reo.region.overlaps(rxfill.region)
-            || reo.region.overlaps(txcmpl.region)
-            || tcl.region.overlaps(rxfill.region)
-            || tcl.region.overlaps(txcmpl.region)
-            || rxfill.region.overlaps(txcmpl.region)
+        if reo.kind != RingKind::Shared
+            || tcl.kind != RingKind::Shared
+            || release.kind != RingKind::Release
+            || rxfill.kind != RingKind::Edma
+            || txcmpl.kind != RingKind::Edma
+            || rx_preheader.kind != RingKind::EdmaAux
+            || tx_secondary.kind != RingKind::EdmaAux
+            || rx_preheader.geometry.entries() != tcl.geometry.entries()
+            || tx_secondary.geometry.entries() != reo.geometry.entries()
+            || !Self::disjoint(&[reo, tcl, release])
+            || !Self::disjoint(&[reo, tcl, rxfill, txcmpl, rx_preheader, tx_secondary])
         {
             return Err(Error::Geometry);
         }
@@ -325,23 +355,33 @@ impl Rings {
             release,
             rxfill,
             txcmpl,
+            rx_preheader,
+            tx_secondary,
         })
     }
 
-    /// REO producer / PPE consumer ring.
-    #[must_use = "retain the qualified ring resource"]
+    fn disjoint(rings: &[Ring]) -> bool {
+        rings.iter().enumerate().all(|(index, ring)| {
+            rings[..index]
+                .iter()
+                .all(|other| !ring.region.overlaps(other.region))
+        })
+    }
+
+    /// REO producer / EDMA TXDESC consumer primary ring.
+    #[must_use]
     pub const fn reo(self) -> Ring {
         self.reo
     }
 
-    /// PPE producer / TCL consumer ring.
-    #[must_use = "retain the qualified ring resource"]
+    /// EDMA RXDESC producer / TCL consumer primary ring.
+    #[must_use]
     pub const fn tcl(self) -> Ring {
         self.tcl
     }
 
     /// WLAN-local WBM release ring.
-    #[must_use = "retain the qualified ring resource"]
+    #[must_use]
     pub const fn wbm(self) -> Ring {
         self.release
     }
@@ -358,10 +398,30 @@ impl Rings {
         self.txcmpl
     }
 
+    /// EDMA RXDESC preheader array, one entry per TCL primary.
+    #[must_use]
+    pub const fn rx_preheader(self) -> Ring {
+        self.rx_preheader
+    }
+
+    /// EDMA TXDESC secondary array, one entry per REO primary.
+    #[must_use]
+    pub const fn tx_secondary(self) -> Ring {
+        self.tx_secondary
+    }
+
     fn overlaps_shared_buffer(&self, region: DmaRegion) -> bool {
-        [self.reo, self.tcl, self.release, self.rxfill, self.txcmpl]
-            .iter()
-            .any(|ring| ring.region.overlaps(region))
+        [
+            self.reo,
+            self.tcl,
+            self.release,
+            self.rxfill,
+            self.txcmpl,
+            self.rx_preheader,
+            self.tx_secondary,
+        ]
+        .iter()
+        .any(|ring| ring.region.overlaps(region))
     }
 }
 
@@ -602,7 +662,7 @@ pub trait Backend {
     /// Dedicated cookie range registered for the original PPE release ring.
     fn tx_binding(&self) -> TxBinding;
 
-    /// Register all five rings and return the shared-ring initial indices.
+    /// Register all seven ring allocations and return the shared-ring initial indices.
     /// No producer or callback may start before explicit activation.
     /// # Errors
     /// Registration failed or could not be confirmed.

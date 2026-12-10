@@ -10,8 +10,8 @@ use wireless_ath12k::{
     cookie_pool::{self, Layout, Slot},
     ppe_direct_switch::{
         Backend, DrainMode, Error, InitialIndices, OperationError, Owner, Phase, Port, PortSlot,
-        PpeToTcl, Profile, RefillEntry, ReoToPpe, Ring, Rings, RouteMode, RouteRequest, TxBinding,
-        TxBuffer, TxPool, VP_COUNT,
+        PpeToTcl, Profile, RefillEntry, Ring, Rings, RouteMode, RouteRequest, TxBinding, TxBuffer,
+        TxPool, VP_COUNT,
     },
     srng_hw::DmaRegion,
     transport::{BootIdentity, Radio, VifTarget},
@@ -56,129 +56,121 @@ fn region(address: u64, bytes: u32) -> Result<DmaRegion, String> {
     check(DmaRegion::new(address, bytes))
 }
 fn rings() -> Result<Rings, String> {
-    let reo = region(0x1000, 40)?;
-    let tcl = region(0x2000, 24)?;
+    let reo = region(0x1000, 256)?;
+    let tcl = region(0x2000, 128)?;
     check(Rings::new(
-        check(Ring::shared(reo, reo, 5))?,
-        check(Ring::shared(tcl, tcl, 3))?,
+        check(Ring::shared(reo, reo, 8))?,
+        check(Ring::shared(tcl, tcl, 4))?,
         check(Ring::release(region(0x3000, 128)?, 4))?,
         check(Ring::edma(region(0x4000, 128)?, 8))?,
         check(Ring::edma(region(0x5000, 64)?, 4))?,
+        check(Ring::edma_aux(region(0x6000, 128)?, 4))?,
+        check(Ring::edma_aux(region(0x6400, 256)?, 8))?,
     ))
 }
 
 #[test]
-fn pinned_hal_descriptors_and_dma_window_boundaries() -> Result<(), String> {
-    // HAL_REO_TO_PPE_RING_INFO0: max pool, three flags, 0x7f offset, 0x1234 bytes.
-    let reo = ReoToPpe {
-        address: 0x1234_5678,
-        length: 0x1234,
-        offset: 0x7f,
-        pool: 31,
-        flags: 7,
-    };
-    let raw = [0x78, 0x56, 0x34, 0x12, 0x34, 0x12, 0x7f, 0xff];
-    assert_eq!(check(reo.encode())?, raw);
-    assert_eq!(check(ReoToPpe::decode(&raw))?, reo);
+fn pinned_full_primary_descriptors_and_dma_window_boundaries() -> Result<(), String> {
+    use wireless_ath12k::rx_wire::{BufferType, PushReason, ReoDestination};
+
+    // QCN6432 REO destination, including both converted identity words
+    // and the ring status word. The old two-DWORD overlay is not its ABI.
+    let reo = [
+        0x78, 0x56, 0x34, 0x12, 0x12, 0xe7, 0xcd, 0xab, 0x01, 0x00, 0x00, 0x00, 0x44, 0x33, 0x22,
+        0x11, 0x83, 0x09, 0x00, 0x00, 0x56, 0x34, 0x12, 0x00, 0, 0, 0, 0, 0x02, 0x40, 0xa0, 0x00,
+    ];
+    let entry = check(ReoDestination::parse(&reo))?;
+    assert_eq!(entry.buffer().address, 0x12_1234_5678);
+    assert_eq!(entry.buffer().cookie.raw(), 0xabcde);
+    assert_eq!(entry.buffer().manager, 7);
+    assert_eq!(entry.converted(), Some(0x0012_3456));
+    assert_eq!(entry.buffer_type(), BufferType::Msdu);
+    assert_eq!(entry.reason(), PushReason::Routing);
+    assert_eq!(entry.source_link(), 2);
+    assert_eq!(entry.ring_id(), 10);
+    assert_eq!(entry.msdu().length_field(), 304);
+
+    // Independent full PPE RX primary wire fixture, based on the pinned
+    // firmware masks checked by OpenWrt's test-ppe-ds-hal.py.
+    let raw = [
+        0x00, 0x00, 0x00, 0x10, 0x00, 0xe4, 0x55, 0x6d, 0x44, 0x33, 0x22, 0x11, 0x88, 0x77, 0x66,
+        0x55, 0xcd, 0xab, 0x34, 0x12, 0x34, 0x12, 0xfe, 0xab, 0x80, 0x31, 0xef, 0xbe, 0x5a, 0xf1,
+        0x21, 0x30,
+    ];
+    let tcl = check(PpeToTcl::parse(&raw))?;
+    assert_eq!(tcl.address(), 0x1000_0000);
+    assert_eq!(tcl.opaque(), 0x5566_7788_1122_3344);
+    assert_eq!(tcl.source_destination(), (0xabcd, 0x1234));
+    assert_eq!(tcl.service_code(), 0x155);
+    assert_eq!(tcl.priority(), 11);
+    assert_eq!(tcl.length(), 0x2_1234);
+    assert_eq!(tcl.pool(), 63);
+    assert_eq!(tcl.wifi_qos(), 0xab);
+    assert_eq!(tcl.offset(), 0x180);
+    assert_eq!(tcl.checksums(), 3);
+    assert_eq!(tcl.port(), 15);
+    assert!(tcl.valid_toggle() && tcl.continuation());
     assert_eq!(
-        check(reo.data(region(0x1234_5678, 0x12b3)?))?,
-        region(0x1234_56f7, 0x1234)?
-    );
-    assert!(reo.data(region(0x1234_5678, 0x12b2)?).is_err());
-    assert!(reo.data(region(0x1234_5679, 0x12b3)?).is_err());
-    assert_eq!(ReoToPpe { pool: 32, ..reo }.encode(), Err(Error::Wire));
-    assert_eq!(ReoToPpe { flags: 8, ..reo }.encode(), Err(Error::Wire));
-    // HAL_TCL_ENTRANCE_FROM_PPE: 14-bit length, L4/L3 checksums,
-    // port, QDISC, multicast, continuation, valid toggle; reserved byte zero.
-    let tcl = PpeToTcl {
-        address: 0xffff_f000,
-        length: 0x1234,
-        checksums: 3,
-        port: 15,
-        flags: 13,
-    };
-    let raw = [0, 0xf0, 0xff, 0xff, 0x34, 0xd2, 0, 0xdf];
-    assert_eq!(check(tcl.encode())?, raw);
-    assert_eq!(check(PpeToTcl::decode(&raw))?, tcl);
-    assert_eq!(
-        PpeToTcl {
-            length: 0x4000,
-            ..tcl
-        }
-        .encode(),
-        Err(Error::Wire)
+        check(tcl.data(region(0x1000_0000, 0x2_13b4)?))?,
+        region(0x1000_0180, 0x2_1234)?
     );
     assert_eq!(
-        PpeToTcl {
-            checksums: 4,
-            ..tcl
-        }
-        .encode(),
-        Err(Error::Wire)
+        tcl.data(region(0x1000_0000, 0x2_13b3)?),
+        Err(Error::Geometry)
     );
-    assert_eq!(PpeToTcl { port: 16, ..tcl }.encode(), Err(Error::Wire));
-    assert_eq!(PpeToTcl { flags: 16, ..tcl }.encode(), Err(Error::Wire));
-    assert!(tcl.data(region(0xffff_f000, 0x2000)?).is_err());
-    assert!(tcl.data(region(0xffff_f000, 0x1000)?).is_err());
-    let last = PpeToTcl {
-        length: 0x1000,
-        ..tcl
-    };
     assert_eq!(
-        check(last.data(region(0xffff_f000, 0x1000)?))?,
-        region(0xffff_f000, 0x1000)?
+        tcl.data(region(0x1000_0001, 0x2_13b4)?),
+        Err(Error::Geometry)
     );
-    assert!(
-        PpeToTcl { length: 0, ..last }
-            .data(region(0xffff_f000, 0x1000)?)
-            .is_err()
-    );
-    for length in 0..8 {
-        assert_eq!(ReoToPpe::decode(&raw[..length]), Err(Error::Wire));
-        assert_eq!(PpeToTcl::decode(&raw[..length]), Err(Error::Wire));
+    for length in 0..32 {
+        assert!(ReoDestination::parse(&reo[..length]).is_err());
+        assert_eq!(PpeToTcl::parse(&raw[..length]), Err(Error::Wire));
     }
-    for bit in 0..8 {
+    for bit in [2, 128] {
         let mut malformed = raw;
-        malformed[6] = 1 << bit;
-        assert_eq!(PpeToTcl::decode(&malformed), Err(Error::Wire));
+        malformed[7] |= bit;
+        assert_eq!(PpeToTcl::parse(&malformed), Err(Error::Wire));
     }
+    let mut wide = raw;
+    wide[4] = 1;
+    let wide = check(PpeToTcl::parse(&wide))?;
+    assert_eq!(wide.address(), 0x1_1000_0000);
+    assert_eq!(
+        wide.data(region(wide.address(), 0x2_13b4)?),
+        Err(Error::Geometry)
+    );
+    let mut empty = raw;
+    empty[20] = 0;
+    empty[21] = 0;
+    empty[22] &= !3;
+    let empty = check(PpeToTcl::parse(&empty))?;
+    assert_eq!(
+        empty.data(region(0x1000_0000, 0x2_13b4)?),
+        Err(Error::Geometry)
+    );
     Ok(())
 }
 
 #[test]
 fn ring_registration_requires_disjoint_exact_dma_views_and_checked_indices() -> Result<(), String> {
-    let exact = region(0xffff_fff0, 16)?;
+    let exact = region(0xffff_ffc0, 64)?;
     assert!(Ring::shared(exact, exact, 2).is_ok());
-    let crossing = region(0xffff_fff8, 16)?;
+    let crossing = region(0xffff_ffe0, 64)?;
     assert_eq!(Ring::shared(crossing, crossing, 2), Err(Error::Geometry));
     assert_eq!(
-        Ring::shared(exact, region(0x1000, 16)?, 2),
+        Ring::shared(exact, region(0x1000, 64)?, 2),
         Err(Error::Geometry)
     );
-    assert_eq!(Ring::shared(exact, exact, 3), Err(Error::Geometry));
-    let unaligned = region(0x1004, 16)?;
+    let old = region(0x1000, 16)?;
+    assert_eq!(Ring::shared(old, old, 2), Err(Error::Geometry));
+    let non_power_of_two = region(0x1000, 96)?;
+    assert_eq!(
+        Ring::shared(non_power_of_two, non_power_of_two, 3),
+        Err(Error::Geometry)
+    );
+    let unaligned = region(0x1004, 64)?;
     assert_eq!(Ring::shared(unaligned, unaligned, 2), Err(Error::Geometry));
-    let rings = rings()?;
-    assert_eq!(
-        Rings::new(
-            rings.reo(),
-            rings.reo(),
-            rings.wbm(),
-            rings.rxfill(),
-            rings.txcmpl()
-        ),
-        Err(Error::Geometry)
-    );
-    assert_eq!(
-        Rings::new(
-            rings.wbm(),
-            rings.tcl(),
-            rings.reo(),
-            rings.rxfill(),
-            rings.txcmpl()
-        ),
-        Err(Error::Geometry)
-    );
+
     assert_eq!(Ring::edma(region(0x6000, 48)?, 3), Err(Error::Geometry));
     assert_eq!(Ring::edma(region(0x6008, 64)?, 4), Err(Error::Geometry));
     assert_eq!(
@@ -186,45 +178,23 @@ fn ring_registration_requires_disjoint_exact_dma_views_and_checked_indices() -> 
         Err(Error::Geometry)
     );
     assert_eq!(
-        Rings::new(
-            rings.reo(),
-            rings.tcl(),
-            rings.wbm(),
-            rings.rxfill(),
-            rings.rxfill()
-        ),
+        Ring::edma_aux(region(0x6008, 128)?, 4),
         Err(Error::Geometry)
     );
-    let aliased = check(Ring::edma(region(0x1000, 64)?, 4))?;
+    assert_eq!(Ring::edma_aux(region(0x6000, 96)?, 3), Err(Error::Geometry));
     assert_eq!(
-        Rings::new(
-            rings.reo(),
-            rings.tcl(),
-            rings.wbm(),
-            aliased,
-            rings.txcmpl()
-        ),
+        Ring::edma_aux(region(0xffff_ffc0, 128)?, 4),
         Err(Error::Geometry)
     );
-    // The WBM-only and EDMA-only IOVAs can be identical in independent
-    // device domains; physical backing ownership is validated by platform.
-    let same_iova = check(Ring::edma(region(0x3000, 128)?, 8))?;
-    assert!(
-        Rings::new(
-            rings.reo(),
-            rings.tcl(),
-            rings.wbm(),
-            same_iova,
-            rings.txcmpl()
-        )
-        .is_ok()
-    );
+    let rings = rings()?;
     for (ring, count, stride) in [
-        (rings.reo(), 5, 2),
-        (rings.tcl(), 3, 2),
+        (rings.reo(), 8, 8),
+        (rings.tcl(), 4, 8),
         (rings.wbm(), 4, 8),
         (rings.rxfill(), 8, 4),
         (rings.txcmpl(), 4, 4),
+        (rings.rx_preheader(), 4, 8),
+        (rings.tx_secondary(), 8, 8),
     ] {
         for index in 0..count {
             let words = u32::from(index) * stride;
@@ -239,6 +209,61 @@ fn ring_registration_requires_disjoint_exact_dma_views_and_checked_indices() -> 
         assert_eq!(ring.index(u32::MAX), Err(Error::Geometry));
         assert_eq!(check(ring.words(0))?, 0);
     }
+    Ok(())
+}
+
+#[test]
+fn ring_inventory_rejects_role_swaps_auxiliary_count_mismatch_and_aliases() -> Result<(), String> {
+    let rings = rings()?;
+    let build = |reo, tcl, wbm, fill, cmpl, preheader, secondary| {
+        Rings::new(reo, tcl, wbm, fill, cmpl, preheader, secondary)
+    };
+    let reo = rings.reo();
+    let tcl = rings.tcl();
+    let wbm = rings.wbm();
+    let fill = rings.rxfill();
+    let cmpl = rings.txcmpl();
+    let pre = rings.rx_preheader();
+    let sec = rings.tx_secondary();
+    // Same physical stride does not make different producer classes interchangeable.
+    assert_eq!(
+        build(reo, wbm, tcl, fill, cmpl, pre, sec),
+        Err(Error::Geometry)
+    );
+    assert_eq!(
+        build(reo, tcl, wbm, fill, cmpl, tcl, sec),
+        Err(Error::Geometry)
+    );
+    assert_eq!(
+        build(reo, tcl, wbm, fill, cmpl, sec, pre),
+        Err(Error::Geometry)
+    );
+    assert_eq!(
+        build(reo, reo, wbm, fill, cmpl, sec, sec),
+        Err(Error::Geometry)
+    );
+    assert_eq!(
+        build(reo, tcl, wbm, fill, fill, pre, sec),
+        Err(Error::Geometry)
+    );
+    let alias = check(Ring::edma(region(0x1000, 64)?, 4))?;
+    assert_eq!(
+        build(reo, tcl, wbm, fill, alias, pre, sec),
+        Err(Error::Geometry)
+    );
+    let alias = check(Ring::edma_aux(region(0x4000, 128)?, 4))?;
+    assert_eq!(
+        build(reo, tcl, wbm, fill, cmpl, alias, sec),
+        Err(Error::Geometry)
+    );
+    let alias = check(Ring::edma_aux(region(0x6000, 256)?, 8))?;
+    assert_eq!(
+        build(reo, tcl, wbm, fill, cmpl, pre, alias),
+        Err(Error::Geometry)
+    );
+    // The WBM-only and EDMA-only IOVAs may be equal in independent domains.
+    let same_iova = check(Ring::edma(region(0x3000, 128)?, 8))?;
+    assert!(build(reo, tcl, wbm, same_iova, cmpl, pre, sec).is_ok());
     Ok(())
 }
 
@@ -544,7 +569,7 @@ fn activate(owner: &mut TestOwner) -> Result<(), OperationError<Fault>> {
 fn allocation_exhaustion_detach_and_stale_vp_reuse() -> Result<(), String> {
     let (mut owner, trace) = fixture(NonZeroU64::MIN)?;
     check(activate(&mut owner))?;
-    assert_eq!(trace.borrow().events, [Step::Register, Step::Start(4, 8)]);
+    assert_eq!(trace.borrow().events, [Step::Register, Step::Start(16, 32)]);
     let mut search_ports = Vec::new();
     for index in 0..8 {
         let port = check(owner.attach(VIF, PROFILE))?;
@@ -695,7 +720,7 @@ fn partial_start_and_ambiguous_control_failures_retain_resources_until_fence() -
         assert_eq!(trace.borrow().events.last(), Some(&Step::Drop));
     }
     let (mut owner, trace) = fixture(NonZeroU64::MIN)?;
-    trace.borrow_mut().indices.tcl_head = 3;
+    trace.borrow_mut().indices.tcl_head = 4;
     assert_eq!(
         owner.register(&rx_group(BOOT, 0x20000)?),
         Err(OperationError::Local(Error::Geometry))
@@ -826,7 +851,7 @@ fn global_prefill_precedes_start_and_publishes_one_exact_batch() -> Result<(), S
         ]
     );
     check(owner.start())?;
-    assert_eq!(trace.borrow().events.last(), Some(&Step::Start(4, 8)));
+    assert_eq!(trace.borrow().events.last(), Some(&Step::Start(16, 32)));
     // A port can be attached and drained while unassigned RXFILL buffers
     // are still outstanding. Its route-specific fence remains mandatory.
     let port = check(owner.attach(VIF, PROFILE))?;
@@ -875,6 +900,8 @@ fn invalid_refill_batch_leaves_every_input_unpublished() -> Result<(), String> {
         buffer(0x1000, "ring alias")?,
         buffer(0x4000, "EDMA refill alias")?,
         buffer(0x5000, "EDMA completion alias")?,
+        buffer(0x6000, "EDMA preheader alias")?,
+        buffer(0x6400, "EDMA secondary alias")?,
         buffer(1u64 << 32, "above DMA limit")?,
     ] {
         let mut batch = [Some(buffer(0x9000, "valid")?), Some(invalid)];
