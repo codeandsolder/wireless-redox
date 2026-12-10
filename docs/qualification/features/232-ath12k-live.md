@@ -27,24 +27,41 @@ transport/event route is actually fenced. Abandonment is not retirement.
 
 ## Native integration boundary
 
-At the original ordered WMI ingress, resolve the exact original
-boot/radio/VIF incarnation and retain the reservation ticket; do not
-reconstruct a ticket in deferred work from a numeric VDEV. The firmware
-event has no transaction serial, and its duration-expiry report has no
-timestamp. The ticket is host correlation, not evidence that a late
-physical event belongs to a fresh request. The transport must fence the
-original command/event stream before reusing a slot.
+The WMI transport admits only the acknowledged MLO AP incarnation on its
+original radio and endpoint with valid regulatory state. Every original
+route must be armed before reserving credits; the compact nonrepeating
+transport token is distinct from the logical TTLM reservation. Generic WMI
+send, raw HTC publication and raw cancellation reject broadcast mapping
+commands or their reserved tokens. The typed CE mapping constructor receives
+the exact immutable command and HTC header before DMA ownership transfers;
+it never reads back an already mapped buffer. Mapping and cancellation
+failure retain the original credit/mapping owners. The shared advertisement
+commits only after the actual source CE doorbell; a failed doorbell or stale
+VDEV retains the unpublished send and does not commit the advertisement.
 
-The publication guard validates the actual mapped payload, original command
-route and unchanged authority preview before the CE doorbell. The same
-exclusive guard retains the authority and slot through publication; dropping
-it does not commit intent or establish a fence. The concrete AP frontend
-must independently qualify the exact firmware
-schema, timer clocks/tokens, link inventory, beacon/RNR coherence and
-TX/BA/RF gating. A timer-complete slot is not a hardware acknowledgement.
-The live MLO frontend and physical acceptance remain under #419, dependent
-on #232 and #311. No native firmware transmission or hardware acceptance
-is claimed by this host-side change.
+The original transport decodes 0x48005 on the acknowledged WMI service and
+stamps the VIF incarnation, acknowledged VDEV TX revision and boot-specific
+ordered ingress sequence before deferred dispatch. Per-route observations
+consume each stamp at most once. The source floor advances while the
+original transport lock is held through publication, rejecting reports
+captured between arming and the doorbell. The AP frontend must retain the
+original logical ticket at ingress, serialize partner routes and verify
+physical event-stream attribution; a host sequence is not a firmware serial.
+Zero-TSF expiry needs independently attributed deadline evidence. The reset
+retirement API requires the platform device-drain proof to cover every
+original participating physical boot, including after abandonment. This is
+terminal for the old AP authority, not a logical rollback. Ordinary live
+reuse requires an independently established producer/event-stream fence;
+WMI echo alone does not establish one.
+
+The concrete kernel HTC controller now provides arm, prepare/map, publish
+and cancel operations, and forwards typed ingress via the service adapter.
+The remaining group AP frontend must bind these operations to its active
+MLD, exact firmware schema, real timer clocks/tokens, link inventory,
+beacon/RNR coherence and TX/BA/RF admission gates. Timer completion is not
+immediate-map hardware acknowledgement. Physical acceptance #419 depends
+on #232 and #311. The host fixtures exercise real software CE publication
+and WMI ingress, not native RF transmission.
 
 ## Host validation
 
