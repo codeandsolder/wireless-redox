@@ -430,3 +430,37 @@ gates are important physical evidence but not a full fence. WBM
 aggregate and MLO ring ownership plus interconnect drain remain open.
 Do not publish a physical module or claim physical quiescence from the
 partial barriers.
+
+## Original boot publication and private rollback (2026-12-10)
+
+The WLFW `BootControl` is now the sole per-member publication owner.
+After HIF runtime becomes available it captures the original acknowledged
+physical profile, clones the original controller without retaining the HIF
+mutex, allocates the real private frontend, reserves its exact Core ID,
+binds its original producers, attaches the Linux projection, and publishes.
+`RuntimeUpper` supplies actual host capabilities and original callback routes;
+it must not allocate another registration. Failure before reservation retains
+private input; failure after reservation retains the original group slot.
+One group `Publications`/`GroupRecovery` pair owns recovery, including partial
+bindings. A successful upper drain is never repeated if a later owner
+retirement fails and is retried.
+
+Shared Core now closes the original frontend even if initialization failed
+before publication. `PrivateClosing` remains invisible, rejects late
+preparation, publication, attachment and terminal userspace admission, and
+requires complete original frontend drainage before cancellation. Use
+`Phase::is_private()` for both private phases. Actual Linux projection
+removal is gated on the same readiness check as logical cancellation.
+
+Checkpoint `2934e915b9ca94082625ee7d134d89f4fe68aeb0`:
+21 hosted production-runtime tests and strict cfg80211 all-target/all-feature
+Clippy passed. Exact native 6.18.64 Wyse-kernel KVM production-core module
+passed actual iw lifecycle, private failure before and after projection,
+retained worker rejection and retirement, and clean unload. x86 core and
+mac80211 frame maxima 1688/1688 B. ARM64 core/Wave7 module/ath12k objects
+1744/1968/1952 B, respectively. Probe modpost reports existing non-allocatable
+.stack_sizes metadata warnings, not unresolved imports or objtool failures.
+The generic Wave7 publication path is compiled but not yet instantiated by
+a concrete production upper; no physical RF acceptance follows from this.
+#354 remains the real physical DMA-fence prerequisite. No competing
+implementation of pending #356/#357/#361 was introduced.
