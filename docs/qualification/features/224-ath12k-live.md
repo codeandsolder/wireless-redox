@@ -970,3 +970,21 @@ PHC. Typed PPDU #259 and concrete group composition #355 retain
 separate ownership. Actual native WMI exchange, fractional phase,
 calibrated TX/RX boundaries, device continuity and userspace PHC
 semantics remain physical/upper integration requirements.
+
+## 2026-12-10 23:13 Warsaw — serial publication recovery
+
+Job 228 failed on two shared-file merge conflicts after WMI echo
+publication. Official recover reassigned the original source 4b0f5b90
+to wr-clock-reconcile-20261210-2300. 6bdd9bdd reconciles main 354483c1,
+preserving all original clock and echo regression bodies;
+5a1d1e15 factors the combined ingress conversion with a single
+payload extent constructor. Pinned nightly managed sccache: 319
+focused host regressions and strict Clippy passed (job_03baace0ae54).
+Independent #259 recovery is under wr-ppdu-reconcile-20261210-2253;
+combined integration preview 88161332 remains available for follow-on.
+The previously observed RX admission 2208-byte frame is addressed by
+main 1ac19063 (published in 9f396afc with #249). The current #224
+candidate merges cleanly with that main. The #249 exact full stack
+audit reports 2781 functions, maximum 2032/2048 bytes.
+No Wave7 operation: the critical #404 owner has its active and held
+hardware lease. Do not equate implementation publication with #410.
