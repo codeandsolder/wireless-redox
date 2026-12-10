@@ -504,3 +504,110 @@ build directory. The #272 exact FIT passed offline admission, SHA256
 Coordinator sealed observation pins at coordinator-fit-pins-1551.
 Do not serve this artifact until the independent negative network
 control succeeds.
+
+### Qualified UART-free NAND staging and recovery (2026-12-10)
+
+Explicit volatile active_port=1 (direct 2.5G PHY) and active_port=0
+(switch game port, 1G link) negative trials both restored the original
+environment and stock AP, but neither captured any TFTP request.
+Consequently the network negative-control requirement remains unmet
+and the following independently qualified NAND path replaces TFTP
+for this board. It does not claim that bootloader Ethernet works.
+
+The owner authorized temporary writes to the otherwise unused acerdata
+partition. The exact live partition, not just its historical backup,
+was verified before the first write:
+
+- mtd26, acerdata, physical offset 0x10340000, 265027584 bytes,
+  131072-byte eraseblocks, 2048-byte NAND pages.
+- Neither UBI nor any mounted filesystem owns mtd26. Both original
+  OS slots and the bootloader partitions remain outside the staging
+  area. The complete partition read matched the all-erased factory
+  backup SHA256
+  258d5a30be59639a2a3bf46ce538ede57d1c6b781ce62daed789ceda91384da6.
+- Zero bad blocks and uncorrectable ECC errors. Recheck the live
+  geometry, ownership, boot environment and complete erased hash
+  under an exclusive lease before each new staging operation.
+
+The actual admitted FIT was 17367040 bytes (133 eraseblocks), SHA256
+292f92dfc58cb78456608a2a9eadc69ad0050e52e20c2f90f8c17b98da7cd267.
+Use the sealed observation pins from the complete package/DT/FIT
+verifier, and generate a new plan for each artifact:
+
+```sh
+scripts/physical-wireless/wave7-bootenv.sh nand-plan \
+    "$ORIGINAL/appsblenv.bin" "$ORIGINAL/fw_printenv.txt" \
+    "$RAM_FIT" "$PINS" "$OUT/nand-plan"
+```
+
+The plan seals the original/trial environment, artifact hash, exact
+length, CRC32, bounded erase count and expected complete staged
+partition hash (FIT followed by the erased tail). The original
+APPSBL's registered commands and exact handlers were recovered:
+nand 0x4a45e225, saveenv 0x4a460abd, crc32 0x4a45c029,
+itest 0x4a45bc81. The CRC writer at 0x4a48e6b0 stores network
+byte order; itest.l reads a native little-endian word. The
+generated command restores and persists bootcmd=bootipq **before**
+reading the exact FIT and checksumming it. A sentinel preinitializes
+the checksum output word to the complement of the expected value.
+Failure of any step prevents bootm; a returning bootm falls back
+to stock. The first successful boot physically exercises this path.
+
+With an issue-owned persistent recovery hold already in place,
+the exact verified image was streamed into a temporary RAM file,
+hash-checked there, and written to the still-erased acerdata using
+stock mtd -n write (no prior erase, offset zero). The entire staged
+partition SHA256 matched
+6f8b49abf35fbadd9442e5cafd311d701fb9e9cd125b3be48b57fa7aea0eea6d.
+Only after readback and health verification was the planned
+environment applied and captured. Never use mtd erase on the
+whole partition or modify either OS slot.
+
+The operator cold-cycled the board; new diagnostic boot
+f1be93f2-f8b3-43d3-9bb3-e5f8d8d9c258 was reachable on the direct
+2.5G port. The exact linked kernel note, module, config, payload,
+DT and preflight marker passed runtime checks. The immutable
+diagnostic image did not initially enforce the full live policy:
+default OpenWrt sysctl set panic=3 and sysfs remained writable.
+Before any radio exposure, all three processors were independently
+confirmed offline and the operator-supervised coordinator set
+/proc/sys/kernel/panic to 0 and remounted sysfs read-only. Full
+unexposed admission then passed. This is a runtime correction of a
+packaging defect, not qualification of automatic enforcement; #272
+must fix the image for future boots.
+
+The first one-shot module insertion reached both original platform
+probes, which returned -ETIMEDOUT at uptime 381.915893 and 443.355842.
+The module remained Live, no wiphy appeared and all three remote
+processors remained offline. No retry or warm reboot was performed.
+The exact source b422395b requests optional firmware-2.bin via
+firmware_request_nowarn, while both admitted firmware directories
+lack that file and the exact kernel enables forced userspace firmware
+fallback. Its 60-second timeout is consistent with the physical
+failures. #355 owns direct firmware loading and stage-specific
+diagnostics; physical confirmation still requires a new admitted
+artifact and independent cold boot.
+
+The second operator cold cycle booted stock
+8f9239ba-03c9-42f5-bebc-9d798beebadd. Exact stock AP identity,
+original strict SSH host key and complete 512 KiB APPSBLENV hash
+matched the pretrial state. The original bootcmd was restored
+automatically, without another env write from Linux. The temporary
+staging area was cleaned with the existing target ARM64 flash_erase
+tool, exact offset zero and count 133, after revalidating the staged
+partition and stock identity. The entire partition returned to its
+original erased hash; zero bad blocks or uncorrectable ECC errors,
+one corrected bit on final readback. The transient diagnostic SSH
+key was removed from the dedicated trust file and strict stock
+SSH was verified again. Only then was the hold cleared and the
+hardware lease released.
+
+Evidence directory on Asus:
+`/home/jan/build/wireless-redox/quality/issue-campaign-20261205/build/wr-coldboot-coordinator-1708/nand-stage-1739`.
+Sealed original/staged hashes, NAND plan, armed and restored env,
+operator witnesses, corrected unexposed receipt, native dmesg and
+state, restoration receipt and cleanup receipt are retained there.
+The physical result is recorded in #404
+(https://github.com/codeandsolder/wireless-redox/issues/404#issuecomment-7594131013).
+The UART-free boot and stock recovery are qualified; native startup
+and physical radio traffic are not.
