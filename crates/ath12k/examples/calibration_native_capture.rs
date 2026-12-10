@@ -248,8 +248,7 @@ fn main() -> Result<(), String> {
     for (key, capture) in replay(&log)? {
         let report = capture.report(key)?;
         println!(
-            "{:?} {:?} cookie={} request_ns={} arrival_ns={} raw_bytes={}",
-            key,
+            "{key:?} {:?} cookie={} request_ns={} arrival_ns={} raw_bytes={}",
             report.profile,
             key.cookie,
             capture.request_ns,
