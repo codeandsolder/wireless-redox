@@ -16,8 +16,8 @@ use wireless_ieee80211::channel::{Band, Channel};
 
 use super::geometry::{ChannelDef, Error, Width};
 use super::policy::{
-    Admission, DfsRegion, NetworkEvidence, Operation, Phy, Policy, PolicyProvider, PowerClass,
-    PowerEvidence, RadioChannel, Request, Resolved, Restrictions,
+    Admission, DfsRegion, Evaluation, EvaluationOperation, NetworkEvidence, Operation, Phy, Policy,
+    PolicyProvider, PowerClass, PowerEvidence, RadioChannel, Request, Resolved, Restrictions,
 };
 
 /// DFS availability of a physical subchannel. Time is monotonic milliseconds
@@ -490,23 +490,7 @@ impl<P: PolicyProvider> Owner<'_, P> {
         now: u64,
     ) -> Result<Admission, Error> {
         self.advance(now)?;
-        let index = self.network_slot(evidence, now)?;
-        // This token exists only within the pure policy evaluator. It is
-        // never installed, returned or accepted by resolve_request.
-        let network = NetworkGrant {
-            identity: Ticket {
-                radio: self.radio(),
-                serial: self
-                    .state
-                    .identity
-                    .serial
-                    .checked_add(1)
-                    .and_then(NonZeroU64::new)
-                    .ok_or(Error::Time)?,
-                index,
-            },
-            evidence,
-        };
+        self.network_slot(evidence, now)?;
         if self.state.retune.is_some()
             || self
                 .grants
@@ -523,9 +507,9 @@ impl<P: PolicyProvider> Owner<'_, P> {
         if !self.grants.iter().any(|slot| slot.0.is_none()) {
             return Err(Error::Capacity);
         }
-        let request = Request {
+        let request = Evaluation {
             channel: waveform.channel,
-            operation: Operation::Client(network),
+            operation: EvaluationOperation::Client(evidence),
             phy: waveform.phy,
             power: Some(waveform.power),
             expires_ms: waveform.expires_ms,
@@ -718,14 +702,14 @@ impl<P: PolicyProvider> Owner<'_, P> {
         Ok(())
     }
 
-    fn check_dfs(&self, request: Request, resolved: Resolved) -> Result<(), Error> {
+    fn check_dfs(&self, request: Evaluation, resolved: Resolved) -> Result<(), Error> {
         let dfs_mask = resolved.dfs_mask;
-        let initiating = matches!(request.operation, Operation::Initiate(_));
-        let cac = matches!(request.operation, Operation::Cac(_));
+        let initiating = matches!(request.operation, EvaluationOperation::Initiate(_));
+        let cac = matches!(request.operation, EvaluationOperation::Cac(_));
         if cac && dfs_mask == 0 {
             return Err(Error::Dfs);
         }
-        if matches!(request.operation, Operation::Listen(_)) {
+        if matches!(request.operation, EvaluationOperation::Listen(_)) {
             return Ok(());
         }
         for (i, sub) in request.channel.subchannels().enumerate() {
@@ -769,8 +753,9 @@ impl<P: PolicyProvider> Owner<'_, P> {
             return Err(Error::Stale);
         }
         let policy = self.state.policy.policy();
-        let resolved = policy.resolve(request, now)?;
-        self.check_dfs(request, resolved)?;
+        let evaluation = request.into();
+        let resolved = policy.resolve(evaluation, now)?;
+        self.check_dfs(evaluation, resolved)?;
         Ok(resolved)
     }
 
@@ -898,7 +883,7 @@ impl<P: PolicyProvider> Owner<'_, P> {
             return Err(Error::Dfs);
         }
         self.check_dfs(
-            record.grant.request,
+            record.grant.request.into(),
             Resolved {
                 admission: record.grant.admission,
                 dfs_mask: record.dfs_mask,

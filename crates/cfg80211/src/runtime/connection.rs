@@ -210,6 +210,12 @@ impl<B: AsRef<[u8]>> Request<B> {
         self.target
     }
 
+    /// Exact accepted station operation.
+    #[must_use]
+    pub const fn mode(&self) -> Mode {
+        self.mode
+    }
+
     /// Original sender namespace, retained independently of the connection
     /// lifetime ownership flag.
     #[must_use = "route notifications in the original namespace"]

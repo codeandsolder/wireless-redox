@@ -1224,6 +1224,19 @@ fn private_client_waveform_set_rolls_back_all_partial_reservations() -> Result<(
         phy: Phy::Eht,
         ..ofdm
     };
+    let preview = owner.preview_client(evidence, ofdm, 0)?;
+    assert_eq!(owner.preview_client(evidence, he, 0)?, preview);
+    assert_eq!(
+        owner.preview_client(
+            evidence,
+            ClientWaveform {
+                channel: def(Band::Ghz5, 40)?,
+                ..he
+            },
+            0
+        ),
+        Err(Error::Evidence)
+    );
     let mut overfull = [None; 3];
     assert_eq!(
         owner.reserve_client_set(evidence, &[ofdm, he, eht], &mut overfull, 1),
@@ -1248,6 +1261,7 @@ fn private_client_waveform_set_rolls_back_all_partial_reservations() -> Result<(
     let [Some(a), Some(b)] = output else {
         return Err(Error::Stale);
     };
+    assert_eq!(a.admission, preview);
     assert_eq!(a.context, b.context);
     assert_ne!(a.ticket, b.ticket);
     assert_eq!(owner.validate(a.ticket, true, 5)?, &a);
@@ -1412,5 +1426,53 @@ fn failed_client_set_restores_expired_network_receipt() -> Result<(), Error> {
         Operation::Client(new)
     );
     owner.release_client_set_after_drain(new, &mut one, 12)?;
+    Ok(())
+}
+
+#[test]
+fn candidate_preview_does_not_allocate_or_extend_network_authority() -> Result<(), Error> {
+    use wireless_cfg80211::regulatory::ClientWaveform;
+    let channels = [entry(ch(Band::Ghz5, 36))];
+    let rules = [rule(5_150_000, 5_250_000, 80_000)];
+    let mut authority = authority(
+        policy(&channels, &rules),
+        [DfsSlot::empty(); 1],
+        [GrantSlot::empty(); 1],
+        [NetworkSlot::empty(); 1],
+    )?;
+    let mut owner = authority.owner();
+    let channel = def(Band::Ghz5, 36)?;
+    let evidence = NetworkEvidence {
+        bssid: [2, 0, 0, 0, 0, 1],
+        channel,
+        class: PowerClass::Legacy,
+        limits: Limits::default(),
+        expires_ms: 100,
+    };
+    let waveform = ClientWaveform {
+        channel,
+        phy: Phy::Ofdm,
+        power: POWER,
+        expires_ms: 90,
+    };
+    let preview = owner.preview_client(evidence, waveform, 1)?;
+    for _ in 0..8 {
+        assert_eq!(owner.preview_client(evidence, waveform, 1)?, preview);
+    }
+    let mut output = [None; 1];
+    let network = owner.reserve_client_set(evidence, &[waveform], &mut output, 2)?;
+    let grant = output[0].ok_or(Error::Stale)?;
+    assert_eq!(grant.admission, preview);
+    assert_eq!(grant.context.id.serial().get(), 2);
+    assert_eq!(
+        owner.preview_client(evidence, waveform, 3),
+        Err(Error::Capacity)
+    );
+    owner.revoke_client_set(network, &output, 4)?;
+    owner.release_client_set_after_drain(network, &mut output, 5)?;
+    assert_eq!(
+        owner.preview_client(evidence, waveform, 90),
+        Err(Error::Evidence)
+    );
     Ok(())
 }

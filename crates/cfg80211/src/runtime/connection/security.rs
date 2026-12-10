@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Select protection from the original AP and STA association evidence.
-use super::ManagementProtection;
-use crate::dispatch::{Error, Limits, Qualified, Result, station::Crypto};
+use super::{Authentication, ManagementProtection};
+use crate::dispatch::{
+    Error, Limits, Qualified, Result,
+    station::{self, Connect, Crypto, Mode},
+};
 use wireless_ieee80211::{
     element::{ElementId, Elements},
     security::rsn::Rsn,
 };
+use wireless_mac80211::mlme::{AuthOwner, policy::Algorithm};
 
 fn beacon(ies: &[u8]) -> Result<bool> {
     let mut result = None;
@@ -93,5 +97,151 @@ impl ManagementProtection {
             return Err(Error::UNSUPPORTED);
         }
         Ok(Self { pmf, beacon })
+    }
+}
+
+/// Match the concrete native Open/SAE authentication transport to the actual
+/// advertised suite. An explicit split-authentication request need not
+/// contain association security IEs yet, but it cannot select an AP that
+/// offers no usable suite for that exchange.
+fn native_akm(algorithm: Algorithm, suite: u32) -> bool {
+    match algorithm {
+        // IEEE 802.1X, PSK, SHA256 variants, Suite-B, OWE and DPP.
+        Algorithm::OPEN => matches!(
+            suite,
+            0x000f_ac01
+                | 0x000f_ac02
+                | 0x000f_ac05
+                | 0x000f_ac06
+                | 0x000f_ac0b
+                | 0x000f_ac0c
+                | 0x000f_ac12
+                | 0x506f_9a02
+        ),
+        // SAE and SAE extended key. FT SAE requires its own exchange.
+        Algorithm::SAE => matches!(suite, 0x000f_ac08 | 0x000f_ac18),
+        _ => false,
+    }
+}
+
+impl ManagementProtection {
+    /// Qualify an actual AP for the native RSN or unprotected station
+    /// association. Reject privacy downgrades and missing protected
+    /// association evidence before choosing a candidate by signal strength.
+    /// Unlike split authentication, association must supply its real RSNE.
+    ///
+    /// # Errors
+    /// Incompatible privacy, unsupported security or invalid advertised
+    /// or requested RSN policy.
+    pub fn candidate(
+        request: &Connect<'_>,
+        limits: Limits<'_>,
+        capability: u16,
+        ap_ies: &[u8],
+    ) -> Result<Self> {
+        if request.mode == Mode::Authenticate {
+            return Err(Error::INVALID);
+        }
+        let privacy = capability & 0x10 != 0;
+        let ap = Rsn::from_ies(ap_ies).map_err(|_| Error::INVALID)?;
+        let sta = Rsn::from_ies(request.ies).map_err(|_| Error::INVALID)?;
+        if privacy != request.crypto.requires_protection()
+            || privacy != ap.is_some()
+            || privacy != sta.is_some()
+            || privacy && request.crypto.wpa_versions & 2 == 0
+            || request.crypto.handshake_1x
+        {
+            return Err(Error::PERMISSION);
+        }
+        Self::negotiate(request.crypto, limits, ap_ies, request.ies)
+    }
+}
+
+impl Authentication {
+    /// Select a native Open System or userspace split SAE exchange from
+    /// the actual request and AP security advertisement. Combined external
+    /// authentication is not yet a qualified native transport. Explicit
+    /// selectors never fall back to another authentication algorithm.
+    ///
+    /// # Errors
+    /// Unavailable algorithm, inconsistent security or unsupported native
+    /// exchange.
+    pub fn native_candidate(
+        request: &Connect<'_>,
+        limits: Limits<'_>,
+        capability: u16,
+        ap_ies: &[u8],
+    ) -> Result<Self> {
+        let algorithm = request.auth.unwrap_or(0);
+        let wire = station::algorithm_from_uapi(algorithm)?;
+        let owner = match (request.mode, wire) {
+            (Mode::Authenticate | Mode::Connect, Algorithm::OPEN) => AuthOwner::Open,
+            (Mode::Authenticate, Algorithm::SAE) => AuthOwner::External(Algorithm::SAE),
+            _ => return Err(Error::UNSUPPORTED),
+        };
+        let selected = Self { algorithm, owner };
+        selected.validate(request, limits)?;
+        let privacy = capability & 0x10 != 0;
+        let rsn = Rsn::from_ies(ap_ies).map_err(|_| Error::INVALID)?;
+        if privacy != rsn.is_some() {
+            return Err(Error::PERMISSION);
+        }
+        if let Some(rsn) = rsn {
+            if !limits.ciphers.contains(&rsn.group)
+                || !rsn
+                    .pairwise
+                    .iter()
+                    .any(|cipher| limits.ciphers.contains(&cipher))
+                || !rsn
+                    .akms
+                    .iter()
+                    .any(|suite| limits.akms.contains(&suite) && native_akm(wire, suite))
+                || wire == Algorithm::SAE && !rsn.capable()
+                || rsn.required() && !limits.ciphers.contains(&rsn.management)
+            {
+                return Err(Error::UNSUPPORTED);
+            }
+        } else if wire != Algorithm::OPEN {
+            return Err(Error::UNSUPPORTED);
+        }
+        match request.mode {
+            Mode::Authenticate => {
+                let _ = request.authentication()?;
+            }
+            Mode::Connect => {
+                ManagementProtection::candidate(request, limits, capability, ap_ies)?;
+                if let Some(sta) = Rsn::from_ies(request.ies).map_err(|_| Error::INVALID)?
+                    && !sta.akms.iter().all(|suite| native_akm(wire, suite))
+                {
+                    return Err(Error::UNSUPPORTED);
+                }
+            }
+            Mode::Associate => return Err(Error::INVALID),
+        }
+        Ok(selected)
+    }
+
+    /// Check the subsequent split association against the original
+    /// authenticated algorithm as well as the actual AP RSNE.
+    /// # Errors
+    /// The association selects an incompatible security exchange.
+    pub fn association_candidate(
+        self,
+        request: &Connect<'_>,
+        limits: Limits<'_>,
+        capability: u16,
+        ap_ies: &[u8],
+    ) -> Result<ManagementProtection> {
+        if request.mode != Mode::Associate {
+            return Err(Error::INVALID);
+        }
+        let management = ManagementProtection::candidate(request, limits, capability, ap_ies)?;
+        let algorithm = station::algorithm_from_uapi(self.algorithm)?;
+        match Rsn::from_ies(request.ies).map_err(|_| Error::INVALID)? {
+            Some(sta) if sta.akms.iter().all(|suite| native_akm(algorithm, suite)) => {}
+            None if algorithm == Algorithm::OPEN => {}
+            _ => return Err(Error::UNSUPPORTED),
+        }
+        Ok(management)
     }
 }

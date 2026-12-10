@@ -2332,3 +2332,65 @@ fn association_protection_uses_exact_ap_and_station_rsn() -> TestResult {
     assert!(Rsn::parse(&[2, 0]).is_err());
     Ok(())
 }
+
+#[test]
+fn native_candidate_rejects_stronger_incompatible_security_before_selection() -> TestResult {
+    use wireless_cfg80211::runtime::connection::{Authentication, ManagementProtection};
+    use wireless_mac80211::mlme::AuthOwner;
+    let mut authority = authority()?;
+    let mut registry = authority.registry();
+    let target = setup(&mut registry, Role::Station)?;
+    let frontend = Frontend::new(target.id().wiphy());
+    let limits = frontend.limits(target.id().wiphy());
+    let mut ap = [
+        48, 20, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 2, 0x80, 0,
+    ];
+    let open = message(u::NL80211_CMD_CONNECT, |a| {
+        index(a)?;
+        a.push(u::NL80211_ATTR_SSID, b"test")
+    })?;
+    let Operation::Connect(request) =
+        checked(prepare(context(), &open, 0, &registry, &frontend))?.operation
+    else {
+        return Err("connect".into());
+    };
+    assert_eq!(
+        checked(Authentication::native_candidate(&request, limits, 1, &[]))?.owner,
+        AuthOwner::Open
+    );
+    assert!(Authentication::native_candidate(&request, limits, 0x11, &ap).is_err());
+    let protected = message(u::NL80211_CMD_CONNECT, |a| {
+        index(a)?;
+        a.push(u::NL80211_ATTR_SSID, b"test")?;
+        a.flag(u::NL80211_ATTR_PRIVACY)?;
+        a.u32(u::NL80211_ATTR_WPA_VERSIONS, 2)?;
+        a.u32(u::NL80211_ATTR_CIPHER_SUITE_GROUP, CIPHERS[0])?;
+        a.push(
+            u::NL80211_ATTR_CIPHER_SUITES_PAIRWISE,
+            &CIPHERS[0].to_ne_bytes(),
+        )?;
+        a.push(u::NL80211_ATTR_AKM_SUITES, &AKMS[0].to_ne_bytes())?;
+        a.u32(u::NL80211_ATTR_USE_MFP, 1)?;
+        a.push(u::NL80211_ATTR_IE, &ap)
+    })?;
+    let Operation::Connect(request) =
+        checked(prepare(context(), &protected, 0, &registry, &frontend))?.operation
+    else {
+        return Err("connect".into());
+    };
+    assert_eq!(
+        checked(Authentication::native_candidate(
+            &request, limits, 0x11, &ap
+        ))?
+        .owner,
+        AuthOwner::Open
+    );
+    assert!(checked(ManagementProtection::candidate(&request, limits, 0x11, &ap))?.pmf);
+    assert!(Authentication::native_candidate(&request, limits, 1, &[]).is_err());
+    ap[19] = 8; // strongest BSS offers SAE only, not the original PSK.
+    assert!(Authentication::native_candidate(&request, limits, 0x11, &ap).is_err());
+    ap[19] = 2;
+    ap[20] = 0; // same cipher/AKM, but no required management protection.
+    assert!(Authentication::native_candidate(&request, limits, 0x11, &ap).is_err());
+    Ok(())
+}
