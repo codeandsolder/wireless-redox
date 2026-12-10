@@ -31,10 +31,18 @@ enum BusFault {
     Failed,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CoefficientPort {
+    Idle,
+    Selected(u32),
+    Set(u32),
+}
+
 struct Device {
     registers: BTreeMap<u32, u32>,
     uploads: usize,
-    selected_coefficient: Option<u32>,
+    coefficient: CoefficientPort,
+    selected_sample: Option<u32>,
     stages: usize,
     samples: Vec<(usize, u32)>,
     busy: u32,
@@ -62,7 +70,8 @@ impl Device {
                 (0x830a_3054, 0xc0),
             ]),
             uploads: 0,
-            selected_coefficient: None,
+            coefficient: CoefficientPort::Idle,
+            selected_sample: None,
             stages: 0,
             samples: Vec::new(),
             busy: 0,
@@ -123,6 +132,9 @@ impl EngineIo for Device {
         }
         if address == DATA {
             let index = (self.register(SELECTOR) >> 5) & 0xfff;
+            if self.selected_sample.take() != Some(index) {
+                return Err(BusFault::Failed);
+            }
             self.samples.push((self.stages, index));
             if self.empty_samples {
                 return Ok(0);
@@ -148,25 +160,30 @@ impl EngineIo for Device {
         self.verify_owner()?;
         let previous = self.register(address);
         self.writes += 1;
-        // An indexed coefficient is selected while the strobe is low,
-        // committed by raising the strobe with the same payload, and
-        // released by lowering it. A write that simultaneously replaces
-        // the command and raises the strobe is not an admitted upload.
-        if address == SELECTOR && value & 0x1f == 4 {
-            if previous & 1 != 0 {
-                if self.selected_coefficient.take() == Some(value) && self.busy == 0 {
-                    self.uploads += 1;
+        // Stock firmware writes bit 4 for each new indexed command;
+        // sampled readback has bit 4 clear. Model that distinction,
+        // not an assumed edge-trigger on bit 0 during selection.
+        if address == SELECTOR {
+            match value & 0x1e {
+                0x14 => {
+                    self.coefficient = CoefficientPort::Selected(value & !0x11);
                 }
-            } else {
-                self.selected_coefficient = Some(value);
-            }
-        }
-        if address == SELECTOR && value & 0x1f == 5 {
-            if self.uploads < 1344 && self.selected_coefficient != Some(value & !1) {
-                return Err(BusFault::Failed);
-            }
-            if previous & 1 == 0 {
-                self.busy = 1;
+                0x1a => {
+                    self.selected_sample = Some((value >> 5) & 0xfff);
+                }
+                4 if self.uploads < 1344 => {
+                    if value & 1 != 0 {
+                        if self.coefficient != CoefficientPort::Selected(value & !1) {
+                            return Err(BusFault::Failed);
+                        }
+                        self.coefficient = CoefficientPort::Set(value & !1);
+                        self.busy = 1;
+                    } else if self.busy == 0 && self.coefficient == CoefficientPort::Set(value) {
+                        self.coefficient = CoefficientPort::Idle;
+                        self.uploads += 1;
+                    }
+                }
+                _ => {}
             }
         }
         if address == CONTROL && value & 2 != 0 && previous & 2 == 0 {
@@ -179,7 +196,14 @@ impl EngineIo for Device {
             self.reset_pulses += 1;
             self.busy = 0;
         }
-        self.registers.insert(address, value);
+        self.registers.insert(
+            address,
+            if address == SELECTOR {
+                value & !0x10
+            } else {
+                value
+            },
+        );
         // Model the important case where a reported write failure
         // nevertheless changed the device.
         if self.lose_at_write == Some(self.writes) {
@@ -239,6 +263,18 @@ fn owns_fresh_complete_stage_prefixes_and_releases_engine() -> Result<(), String
     assert_eq!(device.reset_pulses, 3);
     assert_eq!(history.residual(), Some(8));
     assert!(device.waits.contains(&1));
+    device.idle();
+    Ok(())
+}
+
+#[test]
+fn retained_high_selector_strobe_does_not_prevent_new_measurement() -> Result<(), String> {
+    let mut device = Device::new();
+    device.registers.insert(SELECTOR, 0x8b);
+    let mut history = EngineHistory::from_residual(EPOCH, 0);
+    let result = measure(&mut device, input()?, &mut history, 20_000)
+        .map_err(|error| format!("{error:?}"))?;
+    assert_eq!((result.estimate.raw(), device.uploads), (90, 1344));
     device.idle();
     Ok(())
 }
