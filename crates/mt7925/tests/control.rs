@@ -2298,6 +2298,7 @@ fn execute_disconnect(
     requests: &[control::Request<'_>],
 ) -> Outcome {
     let mut mock = Mock {
+        ingress: mcu_rx::Fixture::default(),
         mode,
         attempts: Vec::new(),
         response: [0; 52],
