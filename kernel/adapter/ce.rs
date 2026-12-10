@@ -1584,6 +1584,59 @@ impl IdleBanks {
         &self.initialized
     }
 
+    /// Disable the retained idle-list ring under the original paired
+    /// post-reset-start permit, with both host datapath services joined.
+    #[inline(never)]
+    pub(crate) fn disable_for_recovery(
+        &mut self,
+        permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+        mapping: &Mapping,
+        pointers: &ReadPointers,
+    ) -> core::result::Result<u64, srng_hw::restore::Error<Error>> {
+        let remote = self.initialized.parameters().remote;
+        let mut io = Self::recovery_io(&self.allocations, mapping, pointers, &remote, self.initialized.boot())?;
+        self.initialized.disable_for_recovery(permit, &mut io)
+    }
+
+    /// Rebuild the existing banks and idle list; no allocation or new
+    /// cookie namespace. Host claims remain in their original owner.
+    #[inline(never)]
+    pub(crate) fn restore_for_recovery(
+        &mut self,
+        permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+        group_ready_ns: u64,
+        mapping: &Mapping,
+        pointers: &ReadPointers,
+    ) -> core::result::Result<srng_hw::restore::Progress, srng_hw::restore::Error<Error>> {
+        let remote = self.initialized.parameters().remote;
+        let mut io = Self::recovery_io(&self.allocations, mapping, pointers, &remote, self.initialized.boot())?;
+        self.initialized.restore_for_recovery(permit, group_ready_ns, &mut io)
+    }
+
+    fn recovery_io<'a>(
+        allocations: &'a [Option<Armed>],
+        mapping: &'a Mapping,
+        pointers: &'a ReadPointers,
+        remote: &'a DmaRegion,
+        boot: BootIdentity,
+    ) -> core::result::Result<DatapathInitializer<'a>, srng_hw::restore::Error<Error>> {
+        if mapping.boot != boot
+            || pointers.table.storage.boot != boot
+            || pointers.table.storage.region.word_range(*remote).is_err()
+            || pointers.table.retired.load(Ordering::Acquire)
+            || !pointers.idle_claimed.load(Ordering::Acquire)
+            || allocations.iter().any(|slot| slot.as_ref().is_none_or(|allocation| allocation.boot != boot))
+        {
+            return Err(srng_hw::restore::Error::Authority);
+        }
+        Ok(DatapathInitializer {
+            base: Initializer { mapping, allocations },
+            pointers,
+            pointer_words: core::slice::from_ref(remote),
+            write_pointers: None,
+        })
+    }
+
     pub(crate) fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
         self.retire(proof.quiesced())?;
         release_slots(&mut self.allocations, proof)
@@ -1801,6 +1854,17 @@ impl srng_hw::Io for DatapathInitializer<'_> {
 
     fn publish_dma(&mut self) -> Result {
         srng_hw::Io::publish_dma(&mut self.base)
+    }
+}
+
+impl srng_hw::restore::RecoveryIo for DatapathInitializer<'_> {
+    fn boot(&self) -> BootIdentity {
+        self.base.mapping.boot
+    }
+
+    fn now_ns(&mut self) -> Result<u64> {
+        use kernel::time::{ClockSource, Monotonic};
+        u64::try_from(Monotonic::ktime_get()).map_err(|_| EOVERFLOW)
     }
 }
 
