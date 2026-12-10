@@ -1054,16 +1054,17 @@ fn migration_gate_prevents_peer_retirement_until_group_reset_is_joined() -> Resu
         let mut boots = [None; platform::MAX_DEVICES];
         boots[0] = Some(old.boot);
         boots[2] = Some(new.boot);
+        boots[2] = None;
+        let partial = physical_fence(&boots)?;
+        assert_eq!(
+            registry.retire_link_after_reset(old.link, partial.quiesced().ok_or("partial fence")?),
+            Err(peer::Error::WrongBoot)
+        );
+        assert_eq!(registry.live_link(old.link), Err(peer::Error::Busy));
+        assert_eq!(registry.live_link(new.link), Err(peer::Error::Busy));
+        boots[2] = Some(new.boot);
         let recovery = physical_fence(&boots)?;
         let proof = recovery.quiesced().ok_or("complete fence")?;
-        assert_eq!(
-            registry.retire_link_after_reset(old.link, proof),
-            Err(peer::Error::Busy)
-        );
-        assert_eq!(
-            registry.retire_link_after_reset(new.link, proof),
-            Err(peer::Error::Busy)
-        );
         checked(owner.retire(ticket, registry, proof))?;
         assert!(registry.live_link(old.link).is_err());
         assert!(registry.live_link(new.link).is_err());
@@ -1214,6 +1215,71 @@ fn withdrawal_keeps_admission_closed_if_adapter_restore_fails() -> Result<(), St
         event_fences(&mut owner, registry, ticket, old, new)?;
         checked(owner.restored(ticket, registry, |_| Ok(())))?;
         assert_eq!(owner.admitted(registry), Some(old));
+        Ok(())
+    })
+}
+
+#[test]
+fn reset_retirement_does_not_depend_on_the_initiating_handle() -> Result<(), String> {
+    use wireless_ath12k::peer;
+    with_members(true, |registry, old, new, other| {
+        let third = other.ok_or("third route")?;
+        {
+            let mut lost = checked(Owner::new(registry, old))?;
+            let ticket = begin(&mut lost, registry, new)?;
+            checked(lost.published(ticket, stamp(101)))?;
+        }
+        assert!(Owner::new(registry, old).is_err());
+        let mut boots = [None; platform::MAX_DEVICES];
+        boots[0] = Some(old.boot);
+        boots[2] = Some(new.boot);
+        let partial = physical_fence(&boots)?;
+        assert_eq!(
+            registry.retire_link_after_reset(old.link, partial.quiesced().ok_or("partial fence")?),
+            Err(peer::Error::WrongBoot)
+        );
+        for route in [old, new, third] {
+            assert_eq!(registry.live_link(route.link), Err(peer::Error::Busy));
+        }
+        boots[1] = Some(third.boot);
+        let reset = physical_fence(&boots)?;
+        let proof = reset.quiesced().ok_or("complete fence")?;
+        checked(registry.retire_link_after_reset(third.link, proof))?;
+        for route in [old, new] {
+            assert!(registry.live_link(route.link).is_err());
+            checked(registry.retire_link_after_reset(route.link, proof))?;
+        }
+        checked(registry.retire_station_quiesced(old.station))?;
+        Ok(())
+    })
+}
+
+#[test]
+fn independent_reset_invalidates_an_existing_migration_handle() -> Result<(), String> {
+    with_links(|registry, old, new| {
+        let mut owner = checked(Owner::new(registry, old))?;
+        let ticket = begin(&mut owner, registry, new)?;
+        ready(&mut owner, registry, ticket, old, new)?;
+        let mut boots = [None; platform::MAX_DEVICES];
+        boots[0] = Some(old.boot);
+        boots[2] = Some(new.boot);
+        let reset = physical_fence(&boots)?;
+        let proof = reset.quiesced().ok_or("complete fence")?;
+        checked(registry.retire_link_after_reset(new.link, proof))?;
+        let mut installed = false;
+        assert!(
+            owner
+                .commit(ticket, registry, stamp(105), |_| {
+                    installed = true;
+                    Ok(())
+                })
+                .is_err()
+        );
+        assert!(!installed);
+        assert!(owner.admitted(registry).is_none());
+        assert!(registry.live_link(old.link).is_err());
+        checked(registry.retire_link_after_reset(old.link, proof))?;
+        checked(registry.retire_station_quiesced(old.station))?;
         Ok(())
     })
 }

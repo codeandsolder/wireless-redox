@@ -2006,13 +2006,23 @@ impl<'a> Registry<'a> {
         generation: NonZeroU64,
         proof: &Quiesced,
     ) -> Result<(), Error> {
-        let owner = self.migration(station, generation)?;
+        self.migration(station, generation)?;
+        self.validate_migration_reset(station, proof)?;
+        self.close_reset_station(station)
+    }
+
+    fn validate_migration_reset(&self, station: StationId, proof: &Quiesced) -> Result<(), Error> {
+        let owner = self.station(station)?;
         for slot in owner.links.iter().flatten() {
             let link = self.links[index(*slot)].0.ok_or(Error::UnknownLink)?;
             if !proof.contains(link.spec.vif.radio.boot) {
                 return Err(Error::WrongBoot);
             }
         }
+        Ok(())
+    }
+
+    fn close_reset_station(&mut self, station: StationId) -> Result<(), Error> {
         let owner = self.station_mut(station)?;
         // Reset retirement is terminal for this station. Do not reopen
         // packet lookup while the individual peer owners are still present.
@@ -2175,19 +2185,23 @@ impl<'a> Registry<'a> {
 
     /// Release an uncertain firmware owner only with the original physical
     /// producer's full shutdown proof and dependent software owners drained.
+    /// A migrating station additionally requires every original participating
+    /// boot in the proof. Reset retirement closes its migration gate permanently,
+    /// even if the initiating transaction handle no longer exists.
     /// # Errors
-    /// Stale identity or proof does not cover the original boot.
+    /// Stale identity or incomplete physical proof.
     pub fn retire_link_after_reset(&mut self, id: LinkId, proof: &Quiesced) -> Result<(), Error> {
         let link = *self.link(id)?;
         if !proof.contains(link.spec.vif.radio.boot) {
             return Err(Error::WrongBoot);
         }
         let station = self.station(link.station)?;
-        if station.migration.is_some() {
-            return Err(Error::Busy);
-        }
+        let migrating = station.migration.is_some();
         let mask = 1u16 << link.spec.hardware_link;
         let dependencies = station.links;
+        if migrating {
+            self.validate_migration_reset(link.station, proof)?;
+        }
         for slot in dependencies.iter().flatten() {
             if self.links[index(*slot)].0.as_ref().is_some_and(|other| {
                 other
@@ -2197,6 +2211,9 @@ impl<'a> Registry<'a> {
             }) {
                 return Err(Error::WrongBoot);
             }
+        }
+        if migrating {
+            self.close_reset_station(link.station)?;
         }
         for slot in dependencies.iter().flatten() {
             if let Some(other) = self.links[index(*slot)].0.as_mut()
