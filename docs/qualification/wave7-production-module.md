@@ -787,3 +787,51 @@ arm64-mlo-combined.log, arm64-mlo-combined-stack.log,
 diagnostic-combined-imports.txt, qrtr-kernel.log, x86-qrtr-test.log,
 qrtr-guest-uninterruptible.log, qrtr-guest.log,
 qrtr-qualification-sha256.txt. No hardware lease used.
+
+## Physical fence integration qualification (2026-12-10, 11:09 CET)
+
+The combined integration branch incorporates the original #354 through
+4e9d6dce, not an independent hardware fence. The joined retirement
+transport now exports diagnostic_origin and requires that exact service
+identity on every diagnostic (0b3d88e1). The socket and firmware lane
+must agree, all group producers must have drained, and no diagnostic
+may be outstanding. Retirement checks an abandoned diagnostic's
+absolute deadline before returning Busy (ef17def7). Timeout faults
+the original lane; no new firmware identity is synthesized.
+
+Combined-only changes (requiring #354's types):
+* 7487a957 transfers the initialized HIF host-source stop plan exactly
+  once after close/join, including successful UMAC initialization before
+  cursor binding. Missing initialization is not an empty DMA inventory.
+  The original plan survives failure in the physical backend.
+  Production Kbuild includes the original fence helper and Rust stages;
+  code-generation checks instantiate actual CE, host-source, TCL,
+  RXDMA0, WBM MLO, TQM, REO and GCC observation entry points.
+* df77e2b1 removes redundant full SRNG initialization plans from stop
+  witnesses, retaining the actual register geometry, DMA extents and
+  cursor. be9b75a7 validates borrowed paired RXDMA geometry separately
+  rather than constructing duplicate endpoint arrays. Both were handed
+  to #354 for publication. HIF transfer/allocator frames decreased
+  from 2816 to 80/1232 bytes; RXDMA Session::new from 2736 to 640 bytes,
+  with the separate validation helper at 1632 bytes.
+* a2ca39bb preserves the inherited whole-MPDU ownership tests while
+  replacing unwrap/panic lint violations, handed to #357.
+
+Combined 34d7361740e3a47f810dbd0a0097a16a4f244a6e: 109 original
+focused tests, three FIFO tests, and one additional abandoned-ticket
+test passed (113 distinct tests in 17 suites; affected suites rerun
+after fixes). Final strict all-target/all-feature ath12k Clippy passed.
+The real target ARM64 composite passed all 2826 measured stack frames,
+maximum 2032 bytes. 323 kernel imports resolve uniquely, with only
+__this_module remaining for final module entry. Retained OpenWrt
+configuration, kernel configuration, Module.symvers and libkernel.rmeta
+hashes all verified unchanged. Logs: fence-final-wlfw.log,
+fence-final-clippy.log, arm64-fence-final-stack.log,
+fence-combined-imports.txt and fence-scope.json.
+
+The inherited scheduler scope is now reconciled: all 134 changed files
+were registered before this documentation commit, with zero unregistered
+overlaps. Worker checkpoint succeeded. This supersedes the earlier
+scope blocker. The remaining substantive dependency is #354's actual
+physical quiescence proof; do not instantiate a pretend backend or
+claim that the composite is a loadable module. No physical lease used.
