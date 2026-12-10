@@ -536,7 +536,7 @@ fn original_buffer_fields_project_through_direct_reference_mapping() -> TestResu
         // event-time semantics and lifetime still require qualification.
         let observation = checked(buffer.observe(
             evidence,
-            mapping,
+            &mapping,
             CrossTime::point(host_event),
             checked(Interval::new(0, 100_000_000))?,
         ))?;
@@ -546,7 +546,7 @@ fn original_buffer_fields_project_through_direct_reference_mapping() -> TestResu
         );
         assert_eq!(lo.ticks / 1024 - observation.coordinate().count, age_counts);
         assert_eq!(hi.ticks / 1024 - observation.coordinate().count, age_counts);
-        let projected = checked(observation.project(mapping))?;
+        let projected = checked(observation.project(&mapping))?;
         assert!(
             checked(projected.relative_to(host_event))?
                 .contains(-i128::from(age_counts) * 1_024_000)
@@ -756,15 +756,15 @@ fn buffer_binding_rejects_foreign_epoch_scale_and_unbounded_lifetime() -> TestRe
     });
     let lifetime = checked(Interval::new(0, 800_000_000_000))?;
     assert_eq!(
-        buffer.observe(foreign, map, arrival, lifetime),
+        buffer.observe(foreign, &map, arrival, lifetime),
         Err(Error::Identity)
     );
     assert_eq!(
-        buffer.observe(rate, map, arrival, lifetime),
+        buffer.observe(rate, &map, arrival, lifetime),
         Err(Error::Packet)
     );
     assert_eq!(
-        buffer.observe(evidence, map, arrival, checked(Interval::new(-1, 0))?),
+        buffer.observe(evidence, &map, arrival, checked(Interval::new(-1, 0))?),
         Err(Error::Correlation(SharedError::Invalid))
     );
     // Two full buffer periods: the exact same raw value has at least two
@@ -772,7 +772,7 @@ fn buffer_binding_rejects_foreign_epoch_scale_and_unbounded_lifetime() -> TestRe
     assert_eq!(
         buffer.observe(
             evidence,
-            map,
+            &map,
             arrival,
             checked(Interval::new(0, 1_100_000_000_000))?
         ),

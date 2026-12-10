@@ -4,7 +4,7 @@
 //! The actual packet scheduler owns eligibility, BA, PN and publication.
 //! Probe reservations consume an advisory budget, never grant transmission.
 
-use super::{Direction, Key, Window};
+use super::{ChainDomain, Direction, Key, Window};
 use crate::telemetry::Stamp;
 use core::num::{NonZeroU32, NonZeroU64};
 
@@ -168,6 +168,7 @@ impl Authority {
             || base.rate == candidate.rate
             || !base.valid()
             || !candidate.valid()
+            || !matches!(base.chains, ChainDomain::Applied(_))
             || base.direction != Direction::Tx
             || (Key {
                 rate: candidate.rate,

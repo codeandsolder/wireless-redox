@@ -588,7 +588,7 @@ impl SnapshotBinding {
     /// # Errors
     /// Wrong route, domain or scale, missing or ambiguous wrap,
     /// invalid interval or unrepresentable coordinate.
-    pub fn from_references(
+    pub fn resolve_references(
         self,
         received: ReceivedSnapshot,
         tsf_reference: &CounterReference,
@@ -1507,13 +1507,13 @@ impl TqmReferenceBinding {
     }
 
     /// Original physical boot of the reference register.
-    #[must_use]
+    #[must_use = "retain the original hardware boot identity"]
     pub const fn boot(self) -> transport::BootIdentity {
         self.boot
     }
 
     /// The original device and host clock domains.
-    #[must_use]
+    #[must_use = "retain both qualified clock domains"]
     pub const fn pair(self) -> Pair {
         self.pair
     }
@@ -1677,25 +1677,25 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> TqmReferenceTracker<S> {
     }
 
     /// Original reference and host clock binding.
-    #[must_use]
+    #[must_use = "retain the original reference and host clock binding"]
     pub const fn binding(&self) -> TqmReferenceBinding {
         self.binding
     }
 
     /// Number of independent extended coordinates in the current window.
-    #[must_use]
+    #[must_use = "use the retained independent sample count"]
     pub const fn len(&self) -> usize {
         self.estimator.len()
     }
 
     /// Whether the estimator has retained any samples.
-    #[must_use]
+    #[must_use = "check whether independent samples are retained"]
     pub const fn is_empty(&self) -> bool {
         self.estimator.is_empty()
     }
 
     /// Last accepted extended count in the chosen coordinate.
-    #[must_use]
+    #[must_use = "retain the last accepted extended counter coordinate"]
     pub const fn last_count(&self) -> u64 {
         self.last.count
     }
@@ -1899,7 +1899,7 @@ impl CompletionObservation {
     ///
     /// # Errors
     /// Foreign clock domain, invalid interval or outside mapping validity.
-    pub fn project(self, mapping: Mapping) -> Result<CrossTime, Error> {
+    pub fn project(self, mapping: &Mapping) -> Result<CrossTime, Error> {
         if mapping.pair().source() != self.domain {
             return Err(Error::Clock);
         }
@@ -1998,7 +1998,7 @@ impl TqmBufferBinding {
     pub fn observe(
         self,
         evidence: PacketEvidence,
-        mapping: Mapping,
+        mapping: &Mapping,
         observed: CrossTime,
         age_ns: Interval,
     ) -> Result<CompletionObservation, Error> {
@@ -2151,7 +2151,7 @@ impl PacketBinding {
     /// # Errors
     /// Foreign route, field, domain or scale, absent/ambiguous wrap,
     /// invalid interval or unrepresentable coordinate.
-    pub fn from_reference(
+    pub fn resolve_reference(
         self,
         evidence: PacketEvidence,
         boundary: Boundary,
