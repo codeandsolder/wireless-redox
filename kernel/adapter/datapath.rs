@@ -857,7 +857,6 @@ impl<T: Send + 'static, S: Sink<T>> Radio<T, S> {
             .map_err(|_| ReinjectFailure::Resource(EBUSY))?;
         let _group = self
             .pools
-            .admission
             .enter()
             .map_err(|_| ReinjectFailure::Resource(EBUSY))?;
         let origin = pending
@@ -1010,7 +1009,7 @@ impl ProducerPause {
         })
     }
 
-    /// Original non-command UMAC source-ring and idle-list disable.
+    /// Original UMAC source/idle and paired REO command/status disable.
     /// The supplied permit selects the radio; the other producer gate must
     /// remain paused as well. CE/LMAC rings are deliberately excluded.
     /// This does not reconcile or retire any packet or link allocation.
@@ -1054,10 +1053,17 @@ impl ProducerPause {
                 .map_err(recovery_access_error)?;
             Ok(returned.max(idle))
         })?);
+        ready = ready.max(with(&radio.common, |common| {
+            with(&radio.command, |command| {
+                command
+                    .disable_for_recovery(&mut common.status, permit, mapping)
+                    .map_err(recovery_access_error)
+            })
+        })?);
         Ok(ready)
     }
 
-    /// Reconstruct the original idle-list and non-command UMAC sources.
+    /// Reconstruct original idle-list, UMAC sources and REO command/status.
     ///
     /// # Safety
     /// Both members' physical disable/idle and descriptor reconciliation
@@ -1105,6 +1111,56 @@ impl ProducerPause {
         }
         with(&radio.reinject, |ring| {
             ring.restore_for_recovery(permit, group_ready_ns, mapping)
+        })?;
+        with(&radio.common, |common| {
+            with(&radio.command, |command| {
+                recovery_restored(
+                    command
+                        .restore_for_recovery(&mut common.status, permit, group_ready_ns, mapping)
+                        .map_err(recovery_access_error)?,
+                )
+            })
+        })
+    }
+
+    pub(crate) fn reo_recovery<'a, T: Send + 'static, S: Sink<T>>(
+        &self,
+        radios: [&'a Radio<T, S>; 2],
+        permit: &'a wireless_ath12k::htt::umac_recovery::StagePermit,
+    ) -> Result<ReoRecovery<'a>> {
+        if !self.matches(radios)
+            || !self.drained()
+            || permit.stage() != wireless_ath12k::htt::umac_recovery::Stage::PostResetStart
+        {
+            return Err(EBUSY);
+        }
+        let radio = radios
+            .into_iter()
+            .find(|r| r.boot == permit.setup().boot())
+            .ok_or(EINVAL)?;
+        Ok(ReoRecovery {
+            command: &radio.command,
+            permit,
+        })
+    }
+
+    pub(crate) fn resume_reo<T: Send + 'static, S: Sink<T>>(
+        &self,
+        radios: [&Radio<T, S>; 2],
+        permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+    ) -> Result {
+        if !self.matches(radios)
+            || !self.drained()
+            || permit.stage() != wireless_ath12k::htt::umac_recovery::Stage::PostResetComplete
+        {
+            return Err(EBUSY);
+        }
+        let radio = radios
+            .into_iter()
+            .find(|r| r.boot == permit.setup().boot())
+            .ok_or(EINVAL)?;
+        with(&radio.command, |command| {
+            command.resume_after_recovery(permit)
         })
     }
 
@@ -1146,6 +1202,34 @@ impl ProducerPause {
             self.close();
         }
         result
+    }
+}
+
+/// Borrowed original REO namespace during post-reset-start. A ticket is
+/// copied out for its real upper owner; the command ring retains it until
+/// the exact abort receipt returns. Upper callbacks never run under a slot.
+pub(crate) struct ReoRecovery<'a> {
+    command: &'a Slot<Command>,
+    permit: &'a wireless_ath12k::htt::umac_recovery::StagePermit,
+}
+
+impl ReoRecovery<'_> {
+    pub(crate) fn next(&mut self) -> Result<Option<reo::RecoveryAbort<reo::Ticket>>> {
+        with(self.command, |command| {
+            command.next_recovery_abort(self.permit)
+        })
+    }
+
+    pub(crate) fn acknowledge(&mut self, receipt: &reo::RecoveryAbort<reo::Ticket>) -> Result {
+        with(self.command, |command| {
+            command.acknowledge_recovery_abort(self.permit, receipt)
+        })
+    }
+
+    pub(super) fn reconciled(&mut self) -> Result<bool> {
+        with(self.command, |command| {
+            command.recovery_reconciled(self.permit)
+        })
     }
 }
 

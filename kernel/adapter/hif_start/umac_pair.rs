@@ -376,9 +376,10 @@ pub(crate) unsafe trait HostStages<P: htc::Protocol> {
         members: &Members<'_, P>,
     ) -> Result<HostProgress<()>>;
 
-    /// Disable the remaining original destination and REO command rings.
-    /// The pair has already disabled the non-command source and idle-list
-    /// rings. Return the maximum hardware-qualified earliest restore time. Do not clear descriptor owners or reinitialize any ring yet.
+    /// Disable the remaining original packet destination rings.
+    /// The pair owns the source, idle-list and REO command/status rings.
+    /// Return the maximum physical earliest restore time; do not clear
+    /// descriptor owners or reinitialize any ring yet.
     fn disable(
         &mut self,
         permit: &StagePermit,
@@ -386,7 +387,7 @@ pub(crate) unsafe trait HostStages<P: htc::Protocol> {
     ) -> Result<HostProgress<u64>>;
 
     /// Verify the original hardware producer exclusion and reconcile all
-    /// packet, cookie, link and REO owners for this member. All original
+    /// packet, cookie and link owners for this member. All original
     /// rings on both members are disabled and the common settle time
     /// has elapsed. Neither member's rings are reconstructed until both
     /// reconciliations finish.
@@ -397,14 +398,24 @@ pub(crate) unsafe trait HostStages<P: htc::Protocol> {
         group_ready_ns: u64,
     ) -> Result<HostProgress<()>>;
 
-    /// Restore the remaining destination and REO command rings, using the
-    /// pair's maximum settle time (never a local time). The pair restores
-    /// the original source rings and idle list itself.
+    /// Restore the remaining packet destination rings, using the pair's
+    /// maximum settle time. The pair restores the other original rings.
     fn restore(
         &mut self,
         permit: &StagePermit,
         members: &Members<'_, P>,
         group_ready_ns: u64,
+    ) -> Result<HostProgress<()>>;
+
+    /// Handle the retained original REO abort receipts only after both
+    /// physical command/status namespaces have been reconstructed.
+    /// Each upper queue must handle its actual ticket before acknowledging
+    /// it. Completion is checked against the original command owner.
+    fn reconcile_reo(
+        &mut self,
+        permit: &StagePermit,
+        members: &Members<'_, P>,
+        command: &mut datapath::ReoRecovery<'_>,
     ) -> Result<HostProgress<()>>;
 
     /// Finish restoring the external host services. Both members' rings
@@ -426,6 +437,8 @@ struct HostState {
     reconciled: [bool; 2],
     sources_restored: [bool; 2],
     restored: [bool; 2],
+    reo_reconciled: [bool; 2],
+    reo_resumed: [bool; 2],
     complete: [bool; 2],
 }
 
@@ -439,12 +452,7 @@ impl HostState {
                 return Ok(Some(value));
             }
             HostProgress::AwaitEvent => return Ok(None),
-            HostProgress::WakeAt(next) => {
-                if next <= now_ns()? {
-                    return Err(EINVAL);
-                }
-                next
-            }
+            HostProgress::WakeAt(next) => next,
         };
         *wake = Some(wake.map_or(next, |old| old.min(next)));
         Ok(None)
@@ -523,11 +531,31 @@ impl HostState {
                         Self::record(host.restore(permit, members, group_ready_ns)?, wake)?
                             .is_some();
                 }
-                Ok(self.restored[index])
+                if self.restored != [true; 2] {
+                    return Ok(false);
+                }
+                if !self.reo_reconciled[index] {
+                    let radios = pause.check(members, permit, Stage::PostResetStart)?;
+                    let mut command = pause.pause.reo_recovery([&radios[0], &radios[1]], permit)?;
+                    if Self::record(host.reconcile_reo(permit, members, &mut command)?, wake)?
+                        .is_some()
+                    {
+                        if !command.reconciled()? {
+                            return Err(EBUSY);
+                        }
+                        self.reo_reconciled[index] = true;
+                    }
+                }
+                Ok(self.reo_reconciled[index])
             }
             Stage::PostResetComplete => {
-                if self.restored != [true; 2] {
+                if self.reo_reconciled != [true; 2] {
                     return Err(EBUSY);
+                }
+                if !self.reo_resumed[index] {
+                    let radios = pause.check(members, permit, Stage::PostResetComplete)?;
+                    pause.pause.resume_reo([&radios[0], &radios[1]], permit)?;
+                    self.reo_resumed[index] = true;
                 }
                 if !self.complete[index] {
                     self.complete[index] =
