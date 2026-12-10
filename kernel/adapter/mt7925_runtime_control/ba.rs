@@ -139,6 +139,7 @@ struct Target {
     peer: NonZeroU64,
     protected: bool,
     current: Option<(LaneTicket, Agreement)>,
+    caps: Capabilities,
     links: KVVec<BaLink>,
 }
 
@@ -172,7 +173,7 @@ impl<I: ProfileSource, F, G, R: PolicyProvider> Ingress<'_, I, F, G, R> {
                 let (route, protected) = self.core.live(self.wiphy, |frontend, registry| {
                     let data = (self.project)(frontend)?;
                     let route = data.ba_route(event.peer)?;
-                    let (_, protected) = data.ba_target(registry, route, &mut links)?;
+                    let (_, protected, _) = data.ba_target(registry, route, &mut links)?;
                     Ok::<_, dispatch::Error>((route, protected))
                 })??;
                 producer
@@ -210,16 +211,14 @@ impl<I: ProfileSource, F, G, R: PolicyProvider> Ingress<'_, I, F, G, R> {
         .map_err(errno)?
     }
 
-    /// Consume the original admitted unicast BA action once. The caller
-    /// provides the actual local/peer capability intersection, not an
-    /// inferred HE/EHT or window size. The original Port serializes
-    /// native setup against station/key reconfiguration.
+    /// Consume the original admitted unicast BA action once. Resolve the
+    /// actual local/peer intersection from the acknowledged association
+    /// under the original Port/producer/Core ordering.
     #[inline(never)]
     pub(crate) fn receive_rx_ba<P: Frontend>(
         &self,
         port: &Port<P>,
         routed: Routed,
-        caps: Capabilities,
     ) -> DResult<Outcome> {
         routed
             .into_admitted(|route, effect, frame| {
@@ -244,9 +243,7 @@ impl<I: ProfileSource, F, G, R: PolicyProvider> Ingress<'_, I, F, G, R> {
                 port.with_live(|live| {
                     let target = self.ba_target::<P>(&live, route, &frame, tid, links)?;
                     match action {
-                        Action::AddRequest(request) => {
-                            self.add::<P>(&live, route, request, caps, target)
-                        }
+                        Action::AddRequest(request) => self.add::<P>(&live, route, request, target),
                         Action::Delete(_) => self.delete::<P>(&live, tid, target),
                         _ => Err(dispatch::Error::UNSUPPORTED),
                     }
@@ -265,8 +262,8 @@ impl<I: ProfileSource, F, G, R: PolicyProvider> Ingress<'_, I, F, G, R> {
         tid: Tid,
         mut links: KVVec<BaLink>,
     ) -> DResult<Target> {
-        let (peer, protected, current) = live.association.with_producer(|producer| {
-            let (peer, protected) = self.core.live(self.wiphy, |frontend, registry| {
+        let (peer, protected, current, caps) = live.association.with_producer(|producer| {
+            let (peer, protected, caps) = self.core.live(self.wiphy, |frontend, registry| {
                 (self.project)(frontend)?.ba_target(registry, route, &mut links)
             })??;
             if protected && frame.proof.is_none() {
@@ -278,12 +275,13 @@ impl<I: ProfileSource, F, G, R: PolicyProvider> Ingress<'_, I, F, G, R> {
             if live.association.pending_ba(peer, tid).is_some() {
                 return Err(dispatch::Error::BUSY);
             }
-            Ok((peer, protected, live.association.active_ba(peer, tid)))
+            Ok((peer, protected, live.association.active_ba(peer, tid), caps))
         })?;
         Ok(Target {
             peer,
             protected,
             current,
+            caps,
             links,
         })
     }
@@ -294,12 +292,11 @@ impl<I: ProfileSource, F, G, R: PolicyProvider> Ingress<'_, I, F, G, R> {
         live: &Live<'_, P>,
         route: NoticeRoute,
         request: AddRequest<'_>,
-        caps: Capabilities,
         mut target: Target,
     ) -> DResult<Outcome> {
         let decision = match rx_ba::negotiate(
             request,
-            caps,
+            target.caps,
             target.current.map(|(_, agreement)| agreement),
         ) {
             Ok(decision) => decision,
@@ -355,7 +352,7 @@ impl<I: ProfileSource, F, G, R: PolicyProvider> Ingress<'_, I, F, G, R> {
         // the exact original shared owner again before exposing a success
         // response; the actual native lane remains owned for teardown.
         live.association.with_producer(|producer| {
-            let (peer, protected) = self.core.live(self.wiphy, |frontend, registry| {
+            let (peer, protected, caps) = self.core.live(self.wiphy, |frontend, registry| {
                 (self.project)(frontend)?.ba_target(registry, route, &mut target.links)
             })??;
             producer
@@ -363,6 +360,7 @@ impl<I: ProfileSource, F, G, R: PolicyProvider> Ingress<'_, I, F, G, R> {
                 .map_err(errno)?;
             if peer != target.peer
                 || protected != target.protected
+                || caps != target.caps
                 || live.association.active_ba(peer, agreement.tid()) != Some((ticket, agreement))
             {
                 return Err(dispatch::Error::STALE);

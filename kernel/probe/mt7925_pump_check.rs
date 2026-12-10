@@ -466,9 +466,8 @@ static RX_BA_ACTION: fn(
     &MgmtIngress<'_>,
     &Port<PciFrontend>,
     super::mt7925_runtime_control::ingress::Routed,
-    wireless_mac80211::rx_ba::Capabilities,
 ) -> DResult<super::mt7925_runtime_control::ba::Outcome> =
-    |ingress, port, routed, caps| ingress.receive_rx_ba(port, routed, caps);
+    |ingress, port, routed| ingress.receive_rx_ba(port, routed);
 #[used]
 static TAKE_ADMITTED_FRAME: fn(
     super::mt7925_runtime_control::ingress::Routed,

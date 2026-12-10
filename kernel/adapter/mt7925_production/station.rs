@@ -1834,7 +1834,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         registry: &Registry<'_, impl ProfileSource>,
         route: NoticeRoute,
         links: &mut KVVec<wireless_mt7925::control::BaLink>,
-    ) -> dispatch::Result<(NonZeroU64, bool)> {
+    ) -> dispatch::Result<(NonZeroU64, bool, wireless_mac80211::rx_ba::Capabilities)> {
         let (owner, _) = self.pmf_notice_owner(registry, route)?;
         let rx = route.binding.rx();
         if owner.native.admission(rx) == Admission::Closed {
@@ -1890,7 +1890,13 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         {
             return Err(dispatch::Error::NO_LINK);
         }
-        Ok((peer, pmf))
+        let caps = owner
+            .prepared
+            .as_ref()
+            .ok_or(dispatch::Error::STALE)?
+            .phy
+            .receive_ba(true);
+        Ok((peer, pmf, caps))
     }
 
     pub(crate) fn pmf_notice_net(

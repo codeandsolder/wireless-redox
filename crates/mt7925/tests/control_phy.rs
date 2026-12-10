@@ -114,6 +114,7 @@ fn legacy_rates_and_basic_membership_are_band_relative() -> Result<(), Error> {
     assert_eq!(phy.rates(), 0x85f);
     assert_eq!(phy.modes(), [6, 0]);
     assert!(!phy.qos());
+    assert_eq!(phy.receive_ba(true).mode, None);
     let five = local(Band::Ghz5, Width::Mhz20, 1, Modes::ALL)?;
     let phy = InitialPhy::from_bss(five, &[1, 4, 0x8c, 18, 0xb0, 108])?;
     assert_eq!(phy.peer().basic_rates, 0x11);
@@ -143,6 +144,13 @@ fn negotiated_ht_vht_directions_and_firmware_records() -> Result<(), Error> {
     ie(&mut ies, 191, &vht)?;
     let phy = InitialPhy::from_bss(five, &ies)?;
     assert_eq!(phy.peer().modes, 0x38);
+    let ba = phy.receive_ba(true);
+    assert_eq!(
+        ba.mode,
+        Some(wireless_mac80211::rx_ba::AggregationMode::HtOrS1g)
+    );
+    assert_eq!(ba.max_window.get(), 64);
+    assert!(ba.receive_amsdu && ba.admit && !ba.delayed_policy);
     assert_eq!(phy.peer().ampdu_exponent, 6);
     assert_eq!(phy.peer().ampdu_density, 4);
     assert_eq!(phy.modes(), [0x31, 0]);
@@ -181,6 +189,22 @@ fn six_ghz_he_eht_intersection_and_truncated_optional_maps() -> Result<(), Error
     let phy = InitialPhy::from_bss(six, &ies)?;
     assert_eq!(phy.modes(), [0xb1, 9]);
     assert_eq!(phy.peer().modes, 0xc8);
+    let ba = phy.receive_ba(false);
+    assert_eq!(
+        ba.mode,
+        Some(wireless_mac80211::rx_ba::AggregationMode::Eht)
+    );
+    assert_eq!(ba.max_window.get(), 1024);
+    assert!(!ba.admit);
+    let he_only = local(
+        Band::Ghz6,
+        Width::Mhz160,
+        2,
+        Modes::LEGACY.with(wireless_mt7925::profile::Mode::He),
+    )?;
+    let ba = InitialPhy::from_bss(he_only, &ies)?.receive_ba(true);
+    assert_eq!(ba.mode, Some(wireless_mac80211::rx_ba::AggregationMode::He));
+    assert_eq!(ba.max_window.get(), 256);
     assert_eq!(phy.peer().ampdu_exponent, 7);
     assert_eq!(phy.peer().ampdu_density, 3);
     let encoded = records(phy)?;

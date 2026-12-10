@@ -57,7 +57,7 @@ use crate::{
     },
     mt7925_runtime_control::{
         ba,
-        ingress::{Rejection, Routed},
+        ingress::{Ingress, Rejection, Routed},
         notices,
         service::{Effects, Service},
     },
@@ -555,6 +555,41 @@ impl Destination {
         Ok(())
     }
 
+    /// Handle only recipient-side BA actions here. Other action classes
+    /// retain their independent protocol owners; do not reinterpret
+    /// arbitrary management traffic as a BA request.
+    #[inline(never)]
+    fn receive_action(&self, routed: Routed, pending: &mut PendingControl) -> DResult<bool> {
+        use wireless_ieee80211::block_ack::Action;
+        let recipient = routed
+            .with_frame(|header, body| {
+                header.first().is_some_and(|fc| fc & 0xfc == 0xd0)
+                    && header.get(4).is_some_and(|address| address & 1 == 0)
+                    && match Action::parse_body(body) {
+                        Ok(Action::AddRequest(_)) => true,
+                        Ok(Action::Delete(delete)) => delete.parameters.initiator(),
+                        _ => false,
+                    }
+            })
+            .map_err(|error| dispatch::Error::platform(error.to_errno()))?;
+        if !recipient {
+            return Ok(false);
+        }
+        let ingress = Ingress {
+            core: &self.core,
+            wiphy: self.id,
+            project: control_data,
+        };
+        match ingress.receive_rx_ba(&self.port, routed)? {
+            ba::Outcome::Reply(reply) => {
+                pending.ba = Some(reply);
+                self.send_ba(pending)?;
+            }
+            ba::Outcome::Deleted | ba::Outcome::Ignored => {}
+        }
+        Ok(true)
+    }
+
     fn send_ba(&self, pending: &mut PendingControl) -> DResult<()> {
         let reply = pending.ba.as_ref().ok_or(dispatch::Error::STALE)?;
         let transport = self.core.live(self.id, |frontend, _| {
@@ -572,15 +607,42 @@ impl Effects for Callbacks {
 
     fn accepted(&self, routed: Routed) {
         let effect = routed.effect();
-        if effect == mlme::Effect::NONE {
-            // No MLME transition. Other admitted action classes need
-            // their negotiated owner before they can be handled.
-            self.rejected();
-            return;
-        }
         let mut pending = self.0.pending.lock();
         if !pending.empty() {
             self.notify(true);
+            return;
+        }
+        if effect == mlme::Effect::NONE {
+            let destination = self.0.destination.lock().clone();
+            let result = destination
+                .ok_or(dispatch::Error::STALE)
+                .and_then(|destination| destination.receive_action(routed, &mut pending));
+            match result {
+                Ok(true) => {}
+                Ok(false) => self.rejected(),
+                Err(error) => {
+                    // A private reply remains owned on a failed submission.
+                    // Ordinary stale/unadmitted actions need no device reset.
+                    self.rejected();
+                    if pending.ba.is_some()
+                        || !matches!(
+                            error,
+                            dispatch::Error::STALE
+                                | dispatch::Error::NOT_CONNECTED
+                                | dispatch::Error::PERMISSION
+                                | dispatch::Error::UNSUPPORTED
+                                | dispatch::Error::BUSY
+                                | dispatch::Error::NO_MEMORY
+                        )
+                    {
+                        pr_err!(
+                            "MT7925 native recipient BA transition failed: {:?}\n",
+                            error
+                        );
+                        self.notify(true);
+                    }
+                }
+            }
             return;
         }
         pending.effect = Some((routed.interface(), effect));

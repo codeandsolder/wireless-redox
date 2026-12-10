@@ -516,6 +516,33 @@ impl InitialPhy {
         self.qos
     }
 
+    /// Recipient BA limits of the mutually negotiated PHY. Connac3
+    /// supports normal immediate BA and A-MSDU within A-MPDU. Its
+    /// receiver window ceiling is 1024 for EHT, 256 for HE, 64 for
+    /// HT/VHT; the negotiated intersection, not the boot maximum,
+    /// determines the effective per-peer limit.
+    #[must_use = "negotiate only actual receiver capabilities"]
+    pub const fn receive_ba(&self, admit: bool) -> wireless_mac80211::rx_ba::Capabilities {
+        use wireless_mac80211::rx_ba::{AggregationMode as Mode, Capabilities};
+        let (mode, window) = if self.eht.is_some() {
+            (Some(Mode::Eht), 1024)
+        } else if self.he.is_some() {
+            (Some(Mode::He), 256)
+        } else if self.ht.is_some() || self.vht.is_some() {
+            (Some(Mode::HtOrS1g), 64)
+        } else {
+            (None, 1)
+        };
+        Capabilities {
+            mode,
+            max_window: core::num::NonZeroU16::new(window).unwrap(),
+            admit,
+            delayed_policy: false,
+            encoding: wireless_ieee80211::block_ack::Encoding::Normal,
+            receive_amsdu: mode.is_some(),
+        }
+    }
+
     /// Encode the qualified capability records, never advertising an
     /// advanced mode without its matching negotiated record.
     /// # Errors
