@@ -1133,3 +1133,24 @@ fn notified_producer_leases_wake_only_on_last_paused_return() -> Result<(), Stri
     assert!(pause.resume().is_err());
     Ok(())
 }
+
+#[test]
+fn ordinary_runtime_remains_paused_until_original_firmware_finishes() -> Result<(), String> {
+    use wireless_ath12k::platform_lifecycle::RuntimeRecovery;
+    let mut runtime = RuntimeRecovery::default();
+    assert!(runtime.open());
+    assert!(runtime.complete().is_err());
+    assert!(runtime.restored().is_err());
+    for _ in 0..2 {
+        check(runtime.pause())?;
+        assert!(!runtime.open());
+        assert!(runtime.pause().is_err());
+        assert!(runtime.complete().is_err());
+        check(runtime.restored())?;
+        assert!(!runtime.open());
+        assert!(runtime.restored().is_err());
+        check(runtime.complete())?;
+        assert!(runtime.open());
+    }
+    Ok(())
+}
