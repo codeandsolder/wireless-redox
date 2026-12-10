@@ -740,6 +740,7 @@ impl<P: PolicyProvider> Owner<'_, P> {
         Ok(())
     }
 
+    #[inline(never)]
     fn resolve_request(&self, request: Request, now: u64) -> Result<Resolved, Error> {
         if self.state.closed || !self.state.policy_open {
             return Err(Error::Policy);
