@@ -48,6 +48,33 @@ fn fields(bytes: &[u8]) -> Result<Vec<(u8, &[u8])>, String> {
     Ok(fields)
 }
 
+fn check_complete_receipt<B: AsRef<[u8]>>(
+    transfer: &Transfer<B>,
+    terminal: Ticket,
+    is_board: bool,
+    total: usize,
+    segments: usize,
+) -> Result<(), String> {
+    let receipt = transfer.receipt().ok_or("missing final receipt")?;
+    assert_eq!(receipt.ticket(), terminal);
+    assert_eq!(
+        receipt.kind(),
+        if is_board {
+            DownloadKind::Board {
+                board_id: -7,
+                kind: BoardKind::Elf,
+            }
+        } else {
+            DownloadKind::Ini
+        }
+    );
+    assert_eq!(receipt.total_bytes() as usize, total);
+    assert_eq!(receipt.result().result, 0);
+    assert_eq!(receipt.acknowledged_bytes() as usize, total);
+    assert_eq!(receipt.acknowledged_segments() as usize, segments);
+    Ok(())
+}
+
 #[test]
 fn segmented_files_preserve_exact_bytes_and_protocol_lengths() -> Result<(), String> {
     let chunk_bytes = usize::from(CHUNK_BYTES);
@@ -124,23 +151,7 @@ fn segmented_files_preserve_exact_bytes_and_protocol_lengths() -> Result<(), Str
             check(transfer.response(&mut session, ORIGIN, reply(ticket, SUCCESS)))?;
             assert_eq!(transfer.acknowledged_bytes() as usize, start + chunk.len());
             if start + chunk.len() == data.len() {
-                let receipt = transfer.receipt().ok_or("missing final receipt")?;
-                assert_eq!(receipt.ticket(), ticket);
-                assert_eq!(
-                    receipt.kind(),
-                    if is_board {
-                        DownloadKind::Board {
-                            board_id: -7,
-                            kind: BoardKind::Elf,
-                        }
-                    } else {
-                        DownloadKind::Ini
-                    }
-                );
-                assert_eq!(receipt.total_bytes() as usize, data.len());
-                assert_eq!(receipt.result().result, 0);
-                assert_eq!(receipt.acknowledged_bytes() as usize, data.len());
-                assert_eq!(receipt.acknowledged_segments() as usize, index + 1);
+                check_complete_receipt(&transfer, ticket, is_board, data.len(), index + 1)?;
             } else {
                 assert_eq!(transfer.receipt(), None);
             }
