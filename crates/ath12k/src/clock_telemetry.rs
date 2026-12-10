@@ -5,8 +5,8 @@
 //! signedness, direction, correction and measurement uncertainty must be
 //! established for the running firmware before any sample is admitted.
 
-use crate::{htc::Endpoint, monitor_telemetry, transport, wbm, wmi};
-use core::num::NonZeroU16;
+use crate::{dp_hw, htc::Endpoint, monitor_telemetry, transport, wbm, wmi};
+use core::num::{NonZeroU16, NonZeroU64};
 use wireless_mac80211::{
     clock_correlation::{
         self, Boundary, Class, CrossTime, Direction, Domain, PacketTimestamp, Pair, Radio, Sample,
@@ -615,16 +615,64 @@ impl PacketField {
         }
     }
 
+    const fn is_completion(self) -> bool {
+        matches!(self, Self::TqmCompletion | Self::TqmRateTsf)
+    }
+
     const fn mask(self) -> u64 {
         u64::MAX >> (64 - self.bits())
     }
+}
+
+/// Original destination ring in a specific hardware boot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CompletionRing {
+    boot: transport::BootIdentity,
+    id: u8,
+}
+
+impl CompletionRing {
+    /// Bind an original TX completion ring, not a radio or selected TX link.
+    ///
+    /// # Errors
+    /// The physical ring is not a TX completion destination in the inventory.
+    pub fn new(boot: transport::BootIdentity, id: u8) -> Result<Self, Error> {
+        if !dp_hw::RINGS
+            .iter()
+            .any(|ring| ring.id == id && matches!(ring.role, dp_hw::Role::TxCompletion(_)))
+        {
+            return Err(Error::Identity);
+        }
+        Ok(Self { boot, id })
+    }
+
+    /// The original ring's device boot, independent of the transmitting link.
+    #[must_use = "retain the original ring epoch"]
+    pub const fn boot(self) -> transport::BootIdentity {
+        self.boot
+    }
+
+    /// Physical ring identifier, not the logical TCL index.
+    #[must_use = "retain the original completion ring"]
+    pub const fn id(self) -> u8 {
+        self.id
+    }
+}
+
+/// Independent hardware provenance of a timing field.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PacketSource {
+    /// Radio-local report from the original admitted physical owner.
+    Radio(transport::Radio),
+    /// Completion ring; neither the transmitter nor its clock is implied.
+    Completion(CompletionRing),
 }
 
 /// Raw packet timing evidence retained with the original descriptor PPDU
 /// identity. RX and TX PPDU identifiers are independent producer domains.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PacketEvidence {
-    ingress: transport::Radio,
+    source: PacketSource,
     field: PacketField,
     ppdu: u32,
     raw: u64,
@@ -651,7 +699,7 @@ impl PacketEvidence {
             _ => return None,
         };
         Some(Self {
-            ingress,
+            source: PacketSource::Radio(ingress),
             field,
             ppdu: report.ppdu,
             raw,
@@ -663,7 +711,7 @@ impl PacketEvidence {
     /// data are not interpreted as timestamps.
     #[must_use = "preserve raw completion timing evidence and absence"]
     pub const fn tqm(
-        ingress: transport::Radio,
+        ring: CompletionRing,
         completion: wbm::Completion,
         field: PacketField,
     ) -> Option<Self> {
@@ -685,17 +733,17 @@ impl PacketEvidence {
             _ => return None,
         };
         Some(Self {
-            ingress,
+            source: PacketSource::Completion(ring),
             field,
             ppdu: status.ppdu,
             raw,
         })
     }
 
-    /// Actual original radio and firmware boot.
+    /// Original report radio or completion ring, not an inferred transmitter.
     #[must_use = "retain packet provenance"]
-    pub const fn ingress(self) -> transport::Radio {
-        self.ingress
+    pub const fn source(self) -> PacketSource {
+        self.source
     }
 
     /// Original field, including its direction and width.
@@ -715,9 +763,138 @@ impl PacketEvidence {
     pub const fn raw(self) -> u64 {
         self.raw
     }
+
+    fn validate(
+        self,
+        source: PacketSource,
+        field: PacketField,
+        domain: Domain,
+        raw_count: u64,
+        time: CrossTime,
+    ) -> Result<(), Error> {
+        if self.source != source {
+            return Err(Error::Identity);
+        }
+        if self.field != field || raw_count & field.mask() != self.raw {
+            return Err(Error::Packet);
+        }
+        if time.anchor().clock != domain.clock {
+            return Err(Error::Clock);
+        }
+        time.tick_bounds()?;
+        Ok(())
+    }
 }
 
-/// Boot-bound qualification of one exact packet timestamp field.
+/// Exact coordinate of an independently extended hardware counter.
+///
+/// A hardware count need not be one tick of the shared clock. For example,
+/// one count every 1024 microseconds is represented by 1024 ticks of a
+/// 1 MHz domain, without rounding 976.5625 Hz to an integer frequency.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CounterCoordinate {
+    /// Original extended hardware count, before scaling.
+    pub count: u64,
+    /// Exact number of shared-domain ticks per original count.
+    pub ticks_per_count: NonZeroU64,
+}
+
+impl CounterCoordinate {
+    /// Translate the original extended count into its exact shared coordinate.
+    ///
+    /// # Errors
+    /// Overflow requires a new qualified counter/clock epoch.
+    pub const fn ticks(self) -> Result<u64, Error> {
+        match self.count.checked_mul(self.ticks_per_count.get()) {
+            Some(ticks) => Ok(ticks),
+            None => Err(Error::Offset),
+        }
+    }
+}
+
+/// A hardware counter observation carried by a completion ring.
+///
+/// Deliberately not a shared packet timestamp: the observed ring and clock
+/// are insufficient to establish the actual transmitting radio and boundary.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CompletionObservation {
+    evidence: PacketEvidence,
+    domain: Domain,
+    coordinate: CounterCoordinate,
+    time: CrossTime,
+}
+
+impl CompletionObservation {
+    /// Qualify this exact completion observation, not every entry of its ring.
+    ///
+    /// The independently established domain must apply to this particular
+    /// field and occurrence. A ring can contain transmissions from multiple
+    /// radios and cannot establish the domain by itself. The supplied time
+    /// must include the original low bits and independently extended counter.
+    ///
+    /// # Errors
+    /// Wrong original ring, boot, field, counter bits, clock or interval.
+    pub fn qualify(
+        ring: CompletionRing,
+        evidence: PacketEvidence,
+        field: PacketField,
+        domain: Domain,
+        coordinate: CounterCoordinate,
+        time: CrossTime,
+    ) -> Result<Self, Error> {
+        if !field.is_completion() {
+            return Err(Error::Packet);
+        }
+        if !matches!(
+            domain.class,
+            Class::Tsf { .. } | Class::PacketCounter { .. } | Class::WlanGlobal(_)
+        ) {
+            return Err(Error::Clock);
+        }
+        if coordinate.ticks()? != time.anchor().ticks {
+            return Err(Error::Packet);
+        }
+        evidence.validate(
+            PacketSource::Completion(ring),
+            field,
+            domain,
+            coordinate.count,
+            time,
+        )?;
+        Ok(Self {
+            evidence,
+            domain,
+            coordinate,
+            time,
+        })
+    }
+
+    /// Original unextended timing field and ring identity.
+    #[must_use = "retain original completion provenance"]
+    pub const fn evidence(self) -> PacketEvidence {
+        self.evidence
+    }
+
+    /// Independently qualified counter domain, not the transmitter.
+    #[must_use = "retain the qualified counter domain"]
+    pub const fn domain(self) -> Domain {
+        self.domain
+    }
+
+    /// Original count and exact scale, independent of the shared coordinate.
+    #[must_use = "retain exact original counter scaling"]
+    pub const fn coordinate(self) -> CounterCoordinate {
+        self.coordinate
+    }
+
+    /// Extended anchor and uncertainty in that counter.
+    #[must_use = "retain the qualified counter interval"]
+    pub const fn time(self) -> CrossTime {
+        self.time
+    }
+}
+
+/// Boot-bound qualification of one exact radio-local packet timestamp field.
 ///
 /// A shared, qualified counter owner must extend narrow observations before
 /// admission; the binding checks that the supplied extended anchor actually
@@ -734,13 +911,16 @@ impl PacketBinding {
     /// Associate an exact hardware field with its qualified clock domain.
     ///
     /// # Errors
-    /// Host clock or a clock belonging to another radio/device.
+    /// Completion field, host clock or a clock belonging to another radio/device.
     pub fn new(
         ingress: transport::Radio,
         radio: Radio,
         field: PacketField,
         domain: Domain,
     ) -> Result<Self, Error> {
+        if field.is_completion() {
+            return Err(Error::Packet);
+        }
         PacketTimestamp::new(
             radio,
             field.direction(),
@@ -771,12 +951,13 @@ impl PacketBinding {
         boundary: Boundary,
         time: CrossTime,
     ) -> Result<PacketObservation, Error> {
-        if evidence.ingress != self.ingress {
-            return Err(Error::Identity);
-        }
-        if evidence.field != self.field || time.anchor().ticks & self.field.mask() != evidence.raw {
-            return Err(Error::Packet);
-        }
+        evidence.validate(
+            PacketSource::Radio(self.ingress),
+            self.field,
+            self.domain,
+            time.anchor().ticks,
+            time,
+        )?;
         let timestamp = PacketTimestamp::new(
             self.radio,
             self.field.direction(),

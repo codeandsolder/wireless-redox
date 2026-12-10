@@ -3,9 +3,10 @@
 use core::num::{NonZeroU16, NonZeroU64};
 use wireless_ath12k::{
     clock_telemetry::{
-        Binding, Correction, Error, MloOffset, OffsetEncoding, OffsetFormat, OffsetSense,
-        OffsetWordOrder, Origin, PacketBinding, PacketEvidence, PacketField, ReceivedOffset,
-        Selector, Snapshot, SnapshotCounters, SnapshotMode,
+        Binding, CompletionObservation, CompletionRing, Correction, CounterCoordinate, Error,
+        MloOffset, OffsetEncoding, OffsetFormat, OffsetSense, OffsetWordOrder, Origin,
+        PacketBinding, PacketEvidence, PacketField, PacketSource, ReceivedOffset, Selector,
+        Snapshot, SnapshotCounters, SnapshotMode,
     },
     htt,
     monitor_telemetry::{Common, Report, Start, Timing, USERS, User},
@@ -487,7 +488,7 @@ fn monitor_fields_preserve_presence_identity_and_exact_full_width() -> TestResul
         assert_eq!(evidence.raw(), raw);
         assert_eq!(evidence.field(), field);
         assert_eq!(evidence.field().bits(), 64);
-        assert_eq!(evidence.ingress(), ingress());
+        assert_eq!(evidence.source(), PacketSource::Radio(ingress()));
         let b = checked(PacketBinding::new(ingress(), radio(), field, domain))?;
         let time = CrossTime::around(
             Stamp {
@@ -541,8 +542,125 @@ fn completion(words: [u32; 8]) -> TestResult<Completion> {
     checked(Completion::parse(&bytes))
 }
 
+const fn coordinate(count: u64, ticks_per_count: u64) -> CounterCoordinate {
+    CounterCoordinate {
+        count,
+        ticks_per_count: nz(ticks_per_count),
+    }
+}
+
+fn counter_time(domain: Domain, coordinate: CounterCoordinate) -> TestResult<CrossTime> {
+    Ok(CrossTime::point(Stamp {
+        clock: domain.clock,
+        ticks: checked(coordinate.ticks())?,
+    }))
+}
+
+fn completion_fixture() -> TestResult<Completion> {
+    completion([
+        0,
+        0,
+        0,
+        0x8012_3456,
+        (0x4abcd << 13) | 0x17,
+        1,
+        0x89ab_cdef,
+        0,
+    ])
+}
+
+fn foreign_ring() -> TestResult<CompletionRing> {
+    checked(CompletionRing::new(
+        BootIdentity {
+            device: nz(40),
+            generation: nz(41),
+        },
+        128,
+    ))
+}
+
 #[test]
 fn completion_fields_require_original_format_and_qualified_counter_extension() -> TestResult {
+    let entry = completion_fixture()?;
+    let domain = packet_domain();
+    let ring = foreign_ring()?;
+    for (field, raw, bits) in [
+        (PacketField::TqmCompletion, 0x4abcd, 19),
+        (PacketField::TqmRateTsf, 0x89ab_cdef, 32),
+    ] {
+        let evidence = PacketEvidence::tqm(ring, entry, field).ok_or("missing TX evidence")?;
+        assert_eq!(evidence.ppdu(), 0x12_3456);
+        assert_eq!(evidence.raw(), raw);
+        assert_eq!(evidence.field().bits(), bits);
+        assert_eq!(evidence.source(), PacketSource::Completion(ring));
+        assert_eq!(
+            PacketBinding::new(ingress(), radio(), field, domain),
+            Err(Error::Packet)
+        );
+        let coord = coordinate(0x1000_0000_0000 | raw, 1);
+        let time = counter_time(domain, coord)?;
+        let result = checked(CompletionObservation::qualify(
+            ring, evidence, field, domain, coord, time,
+        ))?;
+        assert_eq!(result.evidence(), evidence);
+        assert_eq!(result.domain(), domain);
+        assert_eq!(result.coordinate(), coord);
+        assert_eq!(result.time(), time);
+        let wrong = counter_time(domain, coordinate(coord.count + 1, 1))?;
+        assert_eq!(
+            CompletionObservation::qualify(ring, evidence, field, domain, coord, wrong),
+            Err(Error::Packet)
+        );
+        let foreign = counter_time(domains().0, coord)?;
+        assert_eq!(
+            CompletionObservation::qualify(ring, evidence, field, domain, coord, foreign),
+            Err(Error::Clock)
+        );
+        let other_field = if field == PacketField::TqmCompletion {
+            PacketField::TqmRateTsf
+        } else {
+            PacketField::TqmCompletion
+        };
+        let other = PacketEvidence::tqm(ring, entry, other_field).ok_or("other field")?;
+        assert_eq!(
+            CompletionObservation::qualify(ring, other, field, domain, coord, time),
+            Err(Error::Packet)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn completion_counter_rejects_other_rings_and_boots() -> TestResult {
+    let entry = completion_fixture()?;
+    let ring = foreign_ring()?;
+    let domain = packet_domain();
+    let field = PacketField::TqmCompletion;
+    let coord = coordinate(0x4abcd, 1);
+    let time = counter_time(domain, coord)?;
+    for wrong_ring in [
+        checked(CompletionRing::new(
+            BootIdentity {
+                generation: nz(42),
+                ..ring.boot()
+            },
+            ring.id(),
+        ))?,
+        checked(CompletionRing::new(ring.boot(), 129))?,
+        checked(CompletionRing::new(ingress().boot, ring.id()))?,
+    ] {
+        let evidence =
+            PacketEvidence::tqm(wrong_ring, entry, field).ok_or("foreign ring evidence")?;
+        assert_eq!(
+            CompletionObservation::qualify(ring, evidence, field, domain, coord, time),
+            Err(Error::Identity)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn completion_clock_rejects_noncompletion_sources_and_invalid_fields() -> TestResult {
     let words = [
         0,
         0,
@@ -553,55 +671,11 @@ fn completion_fields_require_original_format_and_qualified_counter_extension() -
         0x89ab_cdef,
         0,
     ];
-    let entry = completion(words)?;
-    let domain = packet_domain();
-    let stale = Ingress {
-        boot: BootIdentity {
-            generation: nz(3),
-            ..ingress().boot
-        },
-        ..ingress()
-    };
-    for (field, raw, bits) in [
-        (PacketField::TqmCompletion, 0x4abcd, 19),
-        (PacketField::TqmRateTsf, 0x89ab_cdef, 32),
-    ] {
-        let evidence = PacketEvidence::tqm(ingress(), entry, field).ok_or("missing TX evidence")?;
-        assert_eq!(evidence.ppdu(), 0x12_3456);
-        assert_eq!(evidence.raw(), raw);
-        assert_eq!(evidence.field().bits(), bits);
-        let b = checked(PacketBinding::new(ingress(), radio(), field, domain))?;
-        let ticks = 0x1000_0000_0000 | raw;
-        let time = CrossTime::point(Stamp {
-            clock: domain.clock,
-            ticks,
-        });
-        let result = checked(b.qualify(evidence, Boundary::Unknown, time))?;
-        assert_eq!(result.evidence, evidence);
-        assert_eq!(result.timestamp.direction(), Direction::Tx);
-        assert_eq!(result.timestamp.time(), time);
-        let wrong = CrossTime::point(Stamp {
-            clock: domain.clock,
-            ticks: ticks + 1,
-        });
+    let ring = checked(CompletionRing::new(ingress().boot, 128))?;
+    for id in [0, 1, 121, 24, 132, 133, 255] {
         assert_eq!(
-            b.qualify(evidence, Boundary::Unknown, wrong),
-            Err(Error::Packet)
-        );
-        let stale_evidence = PacketEvidence::tqm(stale, entry, field).ok_or("stale evidence")?;
-        assert_eq!(
-            b.qualify(stale_evidence, Boundary::Unknown, time),
+            CompletionRing::new(ingress().boot, id),
             Err(Error::Identity)
-        );
-        let other_field = if field == PacketField::TqmCompletion {
-            PacketField::TqmRateTsf
-        } else {
-            PacketField::TqmCompletion
-        };
-        let other = PacketEvidence::tqm(ingress(), entry, other_field).ok_or("other field")?;
-        assert_eq!(
-            b.qualify(other, Boundary::Unknown, time),
-            Err(Error::Packet)
         );
     }
     for (word, value) in [(2, 3), (2, 1 << 31), (3, 0x12_3456)] {
@@ -609,22 +683,160 @@ fn completion_fields_require_original_format_and_qualified_counter_extension() -
         invalid[word] = value;
         let entry = completion(invalid)?;
         for field in [PacketField::TqmCompletion, PacketField::TqmRateTsf] {
-            assert_eq!(PacketEvidence::tqm(ingress(), entry, field), None);
+            assert_eq!(PacketEvidence::tqm(ring, entry, field), None);
         }
     }
     let mut no_rate = words;
     no_rate[5] = 0;
     let entry = completion(no_rate)?;
     assert_eq!(
-        PacketEvidence::tqm(ingress(), entry, PacketField::TqmRateTsf),
+        PacketEvidence::tqm(ring, entry, PacketField::TqmRateTsf),
         None
     );
-    assert!(PacketEvidence::tqm(ingress(), entry, PacketField::TqmCompletion).is_some());
+    assert!(PacketEvidence::tqm(ring, entry, PacketField::TqmCompletion).is_some());
+    assert_eq!(
+        PacketEvidence::tqm(ring, entry, PacketField::MonitorStart),
+        None
+    );
+    let domain = packet_domain();
     let host = Domain {
         class: Class::HostMonotonic(nz(10)),
         ..domain
     };
-    assert!(PacketBinding::new(ingress(), radio(), PacketField::TqmCompletion, host).is_err());
+    let evidence = PacketEvidence::tqm(ring, entry, PacketField::TqmCompletion)
+        .ok_or("completion evidence")?;
+    let coord = coordinate(evidence.raw(), 1);
+    let time = counter_time(domain, coord)?;
+    assert_eq!(
+        CompletionObservation::qualify(
+            ring,
+            evidence,
+            PacketField::TqmCompletion,
+            host,
+            coord,
+            time
+        ),
+        Err(Error::Clock)
+    );
+    assert_eq!(
+        CompletionObservation::qualify(
+            ring,
+            evidence,
+            PacketField::MonitorStart,
+            domain,
+            coord,
+            time
+        ),
+        Err(Error::Packet)
+    );
+    Ok(())
+}
+
+// Original #259 status-only ring captures: offsets 3336 and 76552 in
+// reports.bin. Only status words 2..7 are used; address words were never
+// captured and the zero values below are not cookie/ownership evidence.
+#[test]
+fn original_cross_member_completion_records_keep_ring_and_counter_separate() -> TestResult {
+    let ring = foreign_ring()?;
+    for (words, ppdu, coarse, tsf) in [
+        (
+            [
+                0,
+                0,
+                0x40cc_0a00,
+                0x8120_271e,
+                0xb905_a33b,
+                0x0f90_9267,
+                0x8e8f_bf0f,
+                0x1080_2000,
+            ],
+            0x0020_271e,
+            378_925,
+            0x8e8f_bf0f,
+        ),
+        (
+            [
+                0,
+                0,
+                0x4148_0a00,
+                0x8100_2708,
+                0xbb5f_233f,
+                0x01e4_6261,
+                0x8eda_ef73,
+                0x1080_2000,
+            ],
+            0x2708,
+            383_737,
+            0x8eda_ef73,
+        ),
+    ] {
+        let entry = completion(words)?;
+        for (field, raw) in [
+            (PacketField::TqmCompletion, coarse),
+            (PacketField::TqmRateTsf, tsf),
+        ] {
+            let evidence = PacketEvidence::tqm(ring, entry, field).ok_or("original status")?;
+            assert_eq!(evidence.source(), PacketSource::Completion(ring));
+            assert_eq!(evidence.ppdu(), ppdu);
+            assert_eq!(evidence.raw(), raw);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn coarse_counter_projects_exactly_across_wire_wrap() -> TestResult {
+    let ring = foreign_ring()?;
+    let domain = Domain {
+        clock: Clock {
+            hz: nz(1_000_000),
+            ..packet_domain().clock
+        },
+        ..packet_domain()
+    };
+    let field = PacketField::TqmCompletion;
+    let mut previous = None;
+    for count in [(1 << 19) - 1, 1 << 19, (1 << 19) + 1] {
+        let low = (count & 0x7ffff) as u32;
+        let entry = completion([0, 0, 0, 0x8012_3456, low << 13, 1, 0, 0])?;
+        let evidence = PacketEvidence::tqm(ring, entry, field).ok_or("coarse wrap evidence")?;
+        let coord = coordinate(count, 1024);
+        let time = counter_time(domain, coord)?;
+        let observation = checked(CompletionObservation::qualify(
+            ring, evidence, field, domain, coord, time,
+        ))?;
+        if let Some(earlier) = previous {
+            assert_eq!(
+                observation.time().anchor().elapsed_ns(earlier),
+                Some(1_024_000)
+            );
+        }
+        previous = Some(observation.time().anchor());
+        let wrong = coordinate(count + 1, 1024);
+        assert_eq!(
+            CompletionObservation::qualify(
+                ring,
+                evidence,
+                field,
+                domain,
+                wrong,
+                counter_time(domain, wrong)?
+            ),
+            Err(Error::Packet)
+        );
+        assert_eq!(
+            CompletionObservation::qualify(
+                ring,
+                evidence,
+                field,
+                domain,
+                coordinate(count, 1),
+                time
+            ),
+            Err(Error::Packet)
+        );
+    }
+    assert_eq!(coordinate(u64::MAX, 1024).ticks(), Err(Error::Offset));
     Ok(())
 }
 
