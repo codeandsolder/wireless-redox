@@ -873,6 +873,7 @@ mod management_inbox_check {
             }
         }
         fn inactive(&self, _: super::mt7925_runtime_control::ba::Inactive) {}
+        fn wake(&self) {}
     }
 
     #[used]
@@ -885,6 +886,8 @@ mod management_inbox_check {
     ) -> core::result::Result<(), ManagementPacket> = DeferredRx::enqueue;
     #[used]
     static SEAL: fn(&Arc<DeferredRx<Sink>>) = DeferredRx::seal_join;
+    #[used]
+    static KICK: fn(&Arc<DeferredRx<Sink>>) = DeferredRx::kick;
 }
 
 #[allow(dead_code, reason = "compile-only native netdev TX qualification")]

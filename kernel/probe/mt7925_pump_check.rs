@@ -408,6 +408,7 @@ static PMF_NOTICE_JOIN: fn(
 ) -> DResult<()> = |ingress, notices| ingress.join_notices(notices);
 struct ManagementEffects;
 impl super::mt7925_runtime_control::service::Effects for ManagementEffects {
+    fn wake(&self) {}
     fn accepted(&self, _: super::mt7925_runtime_control::ingress::Routed) {}
     fn rejected(&self, _: super::mt7925_runtime_control::ingress::Rejection, _: DResult<bool>) {}
     fn expired(

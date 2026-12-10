@@ -36,17 +36,20 @@ use super::{
 pub(crate) trait Receive: Send + Sync + 'static {
     fn receive(&self, packet: ManagementPacket);
     fn inactive(&self, event: ba::Inactive);
+    fn wake(&self);
 }
 
 enum Input {
     Frame(ManagementPacket),
     Inactive(ba::Inactive),
+    Wake,
 }
 
 struct Inbox {
     slots: KVVec<Option<Input>>,
     frame_limit: usize,
     frames: usize,
+    wake_pending: bool,
     head: usize,
     len: usize,
     armed: bool,
@@ -59,7 +62,13 @@ impl Inbox {
         // expiry; reserve those slots independently of RX frame pressure.
         let control =
             wireless_mt7925::status::STATION_COUNT * wireless_mt7925::rx_dispatch::peer::LANES;
-        let total = capacity.get().checked_add(control).ok_or(EINVAL)?;
+        // One independent coalesced wake can always join the FIFO even
+        // when all RX and per-lane control receipts are retained.
+        let total = capacity
+            .get()
+            .checked_add(control)
+            .and_then(|n| n.checked_add(1))
+            .ok_or(EINVAL)?;
         let mut slots = KVVec::with_capacity(total, GFP_KERNEL)?;
         for _ in 0..total {
             slots.push(None, GFP_KERNEL)?;
@@ -68,6 +77,7 @@ impl Inbox {
             slots,
             frame_limit: capacity.get(),
             frames: 0,
+            wake_pending: false,
             head: 0,
             len: 0,
             armed: false,
@@ -76,13 +86,16 @@ impl Inbox {
     }
 
     fn available(&self, frame: bool) -> bool {
-        !self.sealed && self.len < self.slots.len() && (!frame || self.frames < self.frame_limit)
+        !self.sealed
+            && self.len - usize::from(self.wake_pending) < self.slots.len() - 1
+            && (!frame || self.frames < self.frame_limit)
     }
 
     // Only the owning mutex's typed enqueue functions call this after
     // checking capacity. No conversion/recovery of another input variant.
     fn push(&mut self, input: Input) {
         self.frames += usize::from(matches!(&input, Input::Frame(_)));
+        self.wake_pending |= matches!(&input, Input::Wake);
         let index = (self.head + self.len) % self.slots.len();
         self.slots[index] = Some(input);
         self.len += 1;
@@ -96,6 +109,9 @@ impl Inbox {
         self.head = (self.head + 1) % self.slots.len();
         self.len -= 1;
         self.frames -= usize::from(matches!(&input, Some(Input::Frame(_))));
+        if matches!(&input, Some(Input::Wake)) {
+            self.wake_pending = false;
+        }
         input
     }
 }
@@ -171,6 +187,18 @@ impl<S: Receive> DeferredRx<S> {
         Ok(())
     }
 
+    /// Coalesce control/status/deadline wakes in the same FIFO as
+    /// admitted management frames. A kick while the callback is running
+    /// queues one new pass; it cannot overtake already retained RX.
+    pub(crate) fn kick(this: &Arc<Self>) {
+        let mut inbox = this.inbox.lock();
+        if inbox.sealed || inbox.wake_pending {
+            return;
+        }
+        inbox.push(Input::Wake);
+        Self::arm(this, &mut inbox);
+    }
+
     /// Stop admission and join every retained packet and active callback.
     /// Call outside Port, Core, association and worker ownership after
     /// stopping the native producers; no pending Arc is canceled.
@@ -202,6 +230,7 @@ impl<S: Receive> WorkItem for DeferredRx<S> {
             match packet {
                 Input::Frame(packet) => this.sink.receive(packet),
                 Input::Inactive(event) => this.sink.inactive(event),
+                Input::Wake => this.sink.wake(),
             }
         }
         let mut inbox = this.inbox.lock();

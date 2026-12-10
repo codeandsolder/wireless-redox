@@ -39,6 +39,9 @@ pub(crate) trait Effects: Send + Sync + 'static {
     fn rejected(&self, reason: Rejection, notification: dispatch::Result<bool>);
     /// A definitive local BA timeout result, outside all service gates.
     fn expired(&self, event: ba::Inactive, action: dispatch::Result<Option<ba::ActionTx>>);
+    /// Process retained control effects from the terminal/deadline owner
+    /// in the same serialized worker as original RX frames.
+    fn wake(&self);
 }
 
 type Project<F, R> = fn(&mut F) -> dispatch::Result<&mut Datapath<R>>;
@@ -175,6 +178,13 @@ where
         };
         self.effects.expired(event, result);
     }
+    fn wake(&self) {
+        // Do not retain the phase lock across physical work.
+        let bound = matches!(*self.phase.lock(), Phase::Bound(_));
+        if bound {
+            self.effects.wake();
+        }
+    }
 }
 
 /// Exactly one bounded inbox and worker. The frontend and physical Host
@@ -308,5 +318,19 @@ where
         drop(phase);
         drop(original);
         Ok(())
+    }
+}
+
+impl<P, I, F, G, R, Executor> crate::mt7925_production::Wake for Service<P, I, F, G, R, Executor>
+where
+    P: Frontend,
+    I: ProfileSource + Send + 'static,
+    F: Send + 'static,
+    G: Send + 'static,
+    R: PolicyProvider + 'static,
+    Executor: Effects,
+{
+    fn kick(&self) {
+        DeferredRx::kick(&self.inbox);
     }
 }
