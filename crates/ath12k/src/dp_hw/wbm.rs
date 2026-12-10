@@ -12,6 +12,7 @@ use super::{
 use crate::{srng_hw::Register, transport::BootIdentity};
 
 pub mod admission;
+pub mod parser;
 
 /// WBM scalar registers in the stock qualification capture order.
 const WORDS: [u32; 22] = [
