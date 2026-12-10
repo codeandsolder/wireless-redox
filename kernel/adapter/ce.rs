@@ -757,6 +757,14 @@ enum Registers {
     },
 }
 
+fn peer_observation_error(error: dp_hw::observation::Error<Error>) -> Error {
+    match error {
+        dp_hw::observation::Error::Read(srng_hw::ReadError::Access(error)) => error,
+        dp_hw::observation::Error::Read(srng_hw::ReadError::Unavailable(_)) => EIO,
+        dp_hw::observation::Error::Geometry(_) => EINVAL,
+    }
+}
+
 /// Owned register mapping for one boot. Fixed hybrid windows remain
 /// unchanged until all users have been stopped and joined.
 pub(crate) struct Mapping {
@@ -880,6 +888,28 @@ impl Mapping {
                     dp_hw::observation::Error::Read(srng_hw::ReadError::Unavailable(_)) => EIO,
                     dp_hw::observation::Error::Geometry(_) => EINVAL,
                 })?;
+        self.verify_fixed_windows()?;
+        Ok(observed)
+    }
+
+    /// Read the original firmware-owned TQM peer rings.
+    pub(super) fn observe_tqm(&self) -> Result<dp_hw::peer::Inventory<4>> {
+        let chip = self.verify_fixed_windows()?;
+        let observed = dp_hw::peer::Inventory::read_tqm(self.boot, chip, |register| {
+            self.read_register(register)
+        })
+        .map_err(peer_observation_error)?;
+        self.verify_fixed_windows()?;
+        Ok(observed)
+    }
+
+    /// Read the original firmware-owned REO MLO inputs.
+    pub(super) fn observe_reo_inputs(&self) -> Result<dp_hw::peer::Inventory<2>> {
+        self.verify_fixed_windows()?;
+        let observed = dp_hw::peer::Inventory::read_reo(self.boot, |register| {
+            self.read_register(register)
+        })
+        .map_err(peer_observation_error)?;
         self.verify_fixed_windows()?;
         Ok(observed)
     }

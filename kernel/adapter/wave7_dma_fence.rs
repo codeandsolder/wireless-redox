@@ -290,6 +290,46 @@ mod linux {
         Ok(())
     }
 
+    /// Sample and correlate original TQM peer geometry under the paired
+    /// powered transition locks. No idle or retirement token is produced.
+    pub(crate) fn observe_group_tqm(
+        owners: [&Owner; 2],
+        firmware: [&UserPd; 2],
+        out: &mut Option<[dp_hw::peer::Inventory<4>; 2]>,
+    ) -> Result {
+        *out = None;
+        validate_group(firmware[0], firmware[1])?;
+        for (owner, member) in owners.into_iter().zip(firmware) {
+            validate_powered_member(owner, member)?;
+        }
+        let boots = [owners[0].boot(), owners[1].boot()];
+        firmware[0].with_powered_group(firmware[1], || {
+            let first = owners[0].with(|armed| armed.fixed_mapping()?.observe_tqm())?;
+            let second = owners[1].with(|armed| armed.fixed_mapping()?.observe_tqm())?;
+            dp_hw::peer::Inventory::<4>::correlate(boots, [&first, &second])
+                .map_err(|_| EINVAL)?;
+            *out = Some([first, second]);
+            Ok(())
+        })
+    }
+
+    /// Preserve original REO MLO input routes even if the corresponding
+    /// remote RXDMA producers have not yet been resolved.
+    pub(crate) fn observe_powered_reo_inputs(
+        owner: &Owner,
+        firmware: &UserPd,
+    ) -> Result<dp_hw::peer::Inventory<2>> {
+        validate_powered_member(owner, firmware)?;
+        let observed = firmware.with_powered(|| {
+            owner.with(|armed| armed.fixed_mapping()?.observe_reo_inputs())
+        })?;
+        if observed.boot != owner.boot() {
+            return Err(EINVAL);
+        }
+        observed.validate_local().map_err(|_| EINVAL)?;
+        Ok(observed)
+    }
+
     fn validate_powered_member(owner: &Owner, firmware: &UserPd) -> Result {
         let chip = owner.chip();
         let pd = match chip {
@@ -639,7 +679,7 @@ mod linux {
 
 #[cfg(not(test))]
 pub(crate) use linux::{
-    Observation, PoweredCe, observe, observe_group_wbm, observe_powered_ce, observe_powered_umac,
+    Observation, PoweredCe, observe, observe_group_tqm, observe_group_wbm, observe_powered_ce, observe_powered_reo_inputs, observe_powered_umac,
     observe_powered_wbm,
 };
 

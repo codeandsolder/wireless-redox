@@ -1838,3 +1838,89 @@ machine registers, especially link-distributor rings and MLO peer
 TQM rings; distinguish queued free descriptors from work. Exact
 firmware-specific role and actual readbacks must precede further
 write experiments.
+
+### Residual peer rings and free-descriptor inventory (2026-12-10)
+
+Two further normal-idle qualification cycles retained the same three
+WBM admission stages, normal idle request and reversible stock
+retirement. No additional device writes were introduced. The first
+read-only residual inventory (d531e574, module SHA256
+07316d6ad82d3df787555d53c82e54e5fe433b2acbcf215869ef6d598ef44877,
+receipt wave7-fence-354-20261210-residual-inventory/cycle.txt SHA256
+80c21d2f0a14d0a0b9d930049d04acd3d62bf0c70a483c6f94775cfbb1afd5e8)
+exposed a chip-specific TQM MLO layout difference. Do not decode PD2
+TQM peer words using PD1 addresses.
+
+Exact PD1 firmware b0079584/b00795f0 uses TQM MLO ingress bases
+0xe5a3c504/0xe5a3c594. Exact PD2 d00808ac/d0080920 and
+d008036c/d0080348 use IN1/IN2 0xa3c508/0xa3c598 and OUT1/OUT2
+0xa3c628/0xa3c6b8 (four-byte shift). PD2 doorbell programming
+d007ddb4/d007ddc0, d007ddcc/d007ddd8, d007dd24/d007dd30,
+d007dd3c/d007dd48 corroborates the shift. Other common TQM
+rings retain the observed identical layout.
+
+Corrected candidate source 9b634528, module SHA256
+5bb96c71a9008319826b930b8d9709e52c4d8cfbc2e7e608ae04b4d458e8de05.
+Receipt wave7-fence-354-20261210-residual-corrected/cycle.txt SHA256
+f64d70c541f208305c66bf66e7a3090c2e6cc344c35dc3bd65ebebcdc93b6d3a.
+11653 complete events, no early coherent frees, six early streaming
+unmaps and 180 subsequent coherent frees on each member.
+Both receipts verified and restored stock AP and original boot;
+both leases released.
+
+During the real held request on both chips, common 0xa400dc = 0,
+candidate TQM SM-state words 0xa3c458..0xa3c464 = 0,
+candidate REO SM_ALL_IDLE at 0xa3a058 = 0. No positive
+interpretation of those candidate state words is asserted.
+Common actual idle signals remain 0x14, so command-ring nonempty
+indications alone do not account for the sequencer failure.
+TQM control 1 and PAUSE_CONTROL 7 indicate normal enable bits
+per QCN9224-v2 definitions, not a held TQM pause.
+
+The corrected physical peer-ring inventory:
+
+| Member / endpoint | Descriptor base | Words / stride | Writeback | Doorbell | Pointer fetch |
+| --- | --- | --- | --- | --- | --- |
+| PD1 TQM IN1 | 0x4e233dc0 | 10240 / 2 | 0x4e23de40 | 0x1000aa103c | 0x4e23de00 |
+| PD1 TQM OUT1 | 0x4e0b3dc0 | 10240 / 2 | 0x4e0bde00 | 0x1000aa1038 | 0x4e0bde40 |
+| PD2 TQM IN2 | 0x4e0b3dc0 | 10240 / 2 | 0x4e0bde40 | 0x1000aa1054 | 0x4e0bde00 |
+| PD2 TQM OUT2 | 0x4e233dc0 | 10240 / 2 | 0x4e23de00 | 0x1000aa1050 | 0x4e23de40 |
+| PD1 REO IN1 | 0x4e25e0c0 | 16384 / 8 | 0x4e26e140 | 0x1000aa1034 | 0x4e26e100 |
+| PD2 REO IN2 | 0x4e0de0c0 | 16384 / 8 | 0x4e0ee140 | 0x1000aa104c | 0x4e0ee100 |
+
+All six configured rings have MISC 0x43, zero valid words and
+zero cursor samples; all TQM descriptor extents and cross-linked
+writebacks correlate. REO MLO ingress peer producer is RXDMA,
+not the opposite REO ingress; no false REO-to-REO pair.
+PD2 unconfigured TQM IN1/OUT1 and REO IN1 have nonzero
+doorbell 0x1000a99114 and zero pointer fetch. Native inventory
+retains these. PD1/PD2 TQM common link consumer rings retain
+96/224 valid 2-word free-link descriptors; WBM link-distributor
+producer rings retain 120/248 valid descriptors at the same
+respective extents. REO link consumer retains 40 descriptors
+on each; WBM corresponding producers retain 56 each. These
+are free-link inventory rather than evidence of queued packet
+work. The WBM idle link list is also populated. Do not drain
+or erase these pools simply to get zero valid words.
+
+Common native peer geometry and route correlation now shared
+by WBM and TQM; chip-specific TQM reader and local REO input
+reader use the same unavailable-register rejection and geometry
+checks. Paired TQM inventory and local REO input inventory
+are readable under the original powered owner transitions.
+The corrected stock receipt is the new native test fixture.
+All 16 focused tests pass, including original retained WBM
+admission retry behavior. Next qualify closure of the residual
+TQM and REO ingress paths, with actual remote RXDMA producer
+geometry and exact aggregate controls, before attempting
+interconnect isolation. A request/idle state or pool occupancy
+must never be treated as a retirement witness.
+
+ARM64 real adapter compilation passed with the TQM group and REO
+input calls retained in the compile-only probe. New/changed largest
+frame 1760 B (WBM admission check, reduced from 1840 B), TQM group
+callback 1376 B, WBM progress read 736 B, TQM read/map 560 B,
+shared topology correlation 512 B, REO reader 416 B and powered
+REO entry 480 B. Existing unrelated stack-limit exceptions remain
+as previously reported to #355; these results qualify only the
+changed DMA-fence paths.

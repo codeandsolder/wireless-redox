@@ -8,6 +8,7 @@
 use core::num::NonZeroU32;
 
 pub mod observation;
+pub mod peer;
 pub mod rx_gate;
 pub mod tcl_halt;
 pub mod wbm;

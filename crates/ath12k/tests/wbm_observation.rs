@@ -2,10 +2,7 @@
 
 use std::{collections::BTreeMap, num::NonZeroU64};
 use wireless_ath12k::{
-    dp_hw::{
-        observation::Error,
-        wbm::{Observation, Topology, TopologyError},
-    },
+    dp_hw::{observation::Error, peer::TopologyError, wbm::Observation},
     srng_hw::{ReadError, Space},
     transport::BootIdentity,
 };
@@ -125,7 +122,7 @@ fn firmware_off_preserves_both_shared_ring_extents_and_non_idle_state() -> Resul
         assert!(observed.rings.iter().all(|ring| ring.state.cursors_equal()));
     }
     let topology =
-        Topology::correlate(BOOTS, &after[0], &after[1]).map_err(|e| format!("{e:?}"))?;
+        Observation::correlate(BOOTS, [&after[0], &after[1]]).map_err(|e| format!("{e:?}"))?;
     let outbound = topology.links[0][0].ok_or("missing A to B")?;
     let inbound = topology.links[1][1].ok_or("missing B to A")?;
     assert_eq!(
@@ -159,7 +156,8 @@ fn disabled_ring_keeps_its_dma_reference() -> Result<(), String> {
     a.rings[2].state.misc &= !0x40;
     assert!(!a.rings[2].state.enabled());
     assert!(
-        Topology::correlate(BOOTS, &a, &b).is_ok_and(|topology| topology.links[0][0].is_some())
+        Observation::correlate(BOOTS, [&a, &b])
+            .is_ok_and(|topology| topology.links[0][0].is_some())
     );
     Ok(())
 }
@@ -169,24 +167,24 @@ fn incomplete_or_ambiguous_peer_geometry_is_rejected() -> Result<(), String> {
     let [a, mut b] = pair()?;
     b.rings[1].state.base_msb ^= 0x100;
     assert_eq!(
-        Topology::correlate(BOOTS, &a, &b),
+        Observation::correlate(BOOTS, [&a, &b]),
         Err(TopologyError::Unpaired)
     );
     let [a, mut b] = pair()?;
     b.rings[0] = b.rings[1];
     assert_eq!(
-        Topology::correlate(BOOTS, &a, &b),
+        Observation::correlate(BOOTS, [&a, &b]),
         Err(TopologyError::Overlap)
     );
     let [a, mut b] = pair()?;
     b.rings[1].writeback = 0;
     assert_eq!(
-        Topology::correlate(BOOTS, &a, &b),
+        Observation::correlate(BOOTS, [&a, &b]),
         Err(TopologyError::Geometry)
     );
     let [a, b] = pair()?;
     assert_eq!(
-        Topology::correlate([BOOTS[1], BOOTS[0]], &a, &b),
+        Observation::correlate([BOOTS[1], BOOTS[0]], [&a, &b]),
         Err(TopologyError::Foreign)
     );
     Ok(())
@@ -597,6 +595,150 @@ mod admission {
         owner.close(&mut hw).map_err(|e| format!("{e:?}"))?;
         hw.words[0].insert(0xa3_51d8, 0x43);
         assert_eq!(owner.verify_closed(&mut hw), Err(Error::Reenabled));
+        Ok(())
+    }
+}
+
+mod residual_peer {
+    use super::*;
+    use wireless_ath12k::{ce_hw::Chip, dp_hw::peer::Inventory};
+
+    const FIXTURE: &str = include_str!("fixtures/wave7-residual-peer.txt");
+
+    // Decode the stock receipt into the register values, not into expected
+    // native data structures. Ring layout is checked by the native reader.
+    fn registers(member: usize) -> Result<BTreeMap<u32, u32>, String> {
+        let name = ["member=c000000.wifi", "member=soc@0:wifi"][member];
+        let mut values = BTreeMap::new();
+        for line in FIXTURE.lines().filter(|line| line.contains(name)) {
+            let fields: BTreeMap<_, _> = line
+                .split_whitespace()
+                .filter_map(|field| field.split_once('='))
+                .collect();
+            let raw = |key| {
+                fields
+                    .get(key)
+                    .copied()
+                    .ok_or_else(|| format!("missing {key}"))
+            };
+            let hex = |word| u32::from_str_radix(word, 16).map_err(|e| e.to_string());
+            let base = hex(raw("base")?)?;
+            let mut store = |offset, value| -> Result<(), String> {
+                if values.insert(offset, hex(value)?).is_some() {
+                    return Err(format!("duplicate offset {offset:#x}"));
+                }
+                Ok(())
+            };
+            if line.starts_with("residual-ring ") {
+                for (offset, field) in [
+                    (0, "low"),
+                    (4, "high"),
+                    (8, "id"),
+                    (12, "status"),
+                    (16, "misc"),
+                ] {
+                    store(base + offset, raw(field)?)?;
+                }
+            } else if line.starts_with("residual-peer ") {
+                let (wb, cursor) = match base {
+                    0xa3_c504 | 0xa3_c508 => (0x1c, 0xa3_f040),
+                    0xa3_c594 | 0xa3_c598 => (0x1c, 0xa3_f048),
+                    0xa3_c624 | 0xa3_c628 => (0x14, 0xa3_f050),
+                    0xa3_c6b4 | 0xa3_c6b8 => (0x14, 0xa3_f058),
+                    0xa3_8110 => (0x1c, 0xa3_b008),
+                    0xa3_81a0 => (0x1c, 0xa3_b010),
+                    _ => return Err(format!("unknown peer {base:#x}")),
+                };
+                for (offset, field) in [(wb, "wb"), (0x7c, "doorbell"), (0x84, "pointer")] {
+                    let (high, low) = raw(field)?.split_once(':').ok_or("missing address half")?;
+                    store(base + offset, low)?;
+                    store(base + offset + 4, high)?;
+                }
+                store(cursor, raw("hp")?)?;
+                store(cursor + 4, raw("tp")?)?;
+            } else {
+                return Err("unknown record".into());
+            }
+        }
+        Ok(values)
+    }
+
+    fn read_tqm(member: usize, values: &BTreeMap<u32, u32>) -> Result<Inventory<4>, Error<String>> {
+        Inventory::read_tqm(BOOTS[member], [Chip::Ipq5332, Chip::Qcn6432][member], |r| {
+            values
+                .get(&r.offset)
+                .copied()
+                .ok_or_else(|| format!("missing {r:?}"))
+        })
+    }
+
+    #[test]
+    fn exact_tqm_layout_and_peer_routes_survive_original_idle_request() -> Result<(), String> {
+        let values = [registers(0)?, registers(1)?];
+        let samples = [
+            read_tqm(0, &values[0]).map_err(|e| format!("{e:?}"))?,
+            read_tqm(1, &values[1]).map_err(|e| format!("{e:?}"))?,
+        ];
+        let topology = Inventory::<4>::correlate(BOOTS, [&samples[0], &samples[1]])
+            .map_err(|e| format!("{e:?}"))?;
+        assert!(
+            Inventory::<4>::empty_indicated(BOOTS, [&samples[0], &samples[1]])
+                .map_err(|e| format!("{e:?}"))?
+        );
+        assert!(
+            topology.links[0][0]
+                .is_some_and(|link| link.input == 1 && link.extent.address() == 0x4e0b_3dc0)
+        );
+        assert!(
+            topology.links[1][1]
+                .is_some_and(|link| link.input == 0 && link.extent.address() == 0x4e23_3dc0)
+        );
+        assert!(samples.iter().all(|sample| {
+            sample
+                .rings
+                .iter()
+                .filter(|ring| ring.configured())
+                .all(|ring| ring.state.enabled())
+        }));
+        for index in [0, 2] {
+            assert_eq!(samples[1].endpoints[index].route.doorbell, 0x0010_00a9_9114);
+            assert!(!samples[1].rings[index].configured());
+        }
+        let mut altered = samples;
+        altered[1].endpoints[1].route.pointer_read += 4;
+        assert_eq!(
+            Inventory::<4>::correlate(BOOTS, [&altered[0], &altered[1]]),
+            Err(TopologyError::Geometry)
+        );
+        let mut altered = samples;
+        altered[0].rings[2].base_lsb += 4;
+        assert_eq!(
+            Inventory::<4>::correlate(BOOTS, [&altered[0], &altered[1]]),
+            Err(TopologyError::Unpaired)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reo_inputs_preserve_addresses_without_inventing_peer_outputs() -> Result<(), String> {
+        for member in 0..2 {
+            let values = registers(member)?;
+            let sample = Inventory::<2>::read_reo(BOOTS[member], |r| {
+                values
+                    .get(&r.offset)
+                    .copied()
+                    .ok_or_else(|| format!("missing {r:?}"))
+            })
+            .map_err(|e| format!("{e:?}"))?;
+            sample.validate_local().map_err(|e| format!("{e:?}"))?;
+            assert!(sample.rings[member].state.enabled());
+            assert_eq!(sample.endpoints[member].valid_words(), 0);
+            assert_eq!(sample.endpoints[member].stride(), 8);
+            assert_eq!(
+                sample.endpoints[member].route.pointer_read,
+                [0x4e26_e100, 0x4e0e_e100][member]
+            );
+        }
         Ok(())
     }
 }
