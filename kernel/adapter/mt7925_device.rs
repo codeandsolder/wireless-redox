@@ -458,6 +458,31 @@ where
         }
     }
 
+    /// Explicit laboratory qualification, not an ordinary RF operation.
+    ///
+    /// # Safety
+    /// The original Port operation is exclusive, the exact target is
+    /// approved for the experiment, and prior response producers that
+    /// could alias this transaction have been excluded.
+    #[inline(never)]
+    pub(crate) unsafe fn qualify_hminfo<'a>(
+        &mut self,
+        probe: wireless_mt7925::hminfo::Probe,
+        output: &'a mut [u8; wireless_mt7925::hminfo::RESPONSE_LEN],
+    ) -> core::result::Result<wireless_mt7925::hminfo::Exchange<'a>, mt7925_setup::DiagnosticFailure> {
+        // SAFETY: the original Port owner supplies the qualification and
+        // physical response producer exclusion described above.
+        let result = unsafe { self.context.qualify_hminfo(self.engine, probe, output) };
+        if matches!(result, Err(mt7925_setup::DiagnosticFailure::Exchange(_)))
+            && !self.engine.ordinary_admitted()
+        {
+            // A rejected or ambiguous published command cannot silently
+            // leave an otherwise live data plane with a faulted MCU owner.
+            self.interface_fault(EIO);
+        }
+        result
+    }
+
     /// Stage an original frame only after validating the exact association,
     /// firmware link selectors, key identity and full RF egress inventory.
     /// No DMA mapping or status reservation happens before admission.
