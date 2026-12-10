@@ -57,6 +57,8 @@ mod publication;
 pub(crate) mod scan;
 #[path = "mt7925_production/scan_service.rs"]
 pub(crate) mod scan_service;
+#[path = "mt7925_production/twt_dialog.rs"]
+pub(crate) mod twt_dialog;
 
 pub(crate) use lifecycle::{Lifecycle, LifecycleService};
 pub(crate) use publication::Publication;

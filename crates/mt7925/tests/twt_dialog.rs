@@ -769,3 +769,401 @@ fn firmware_slot_is_owned_once_and_reused_only_after_definitive_retirement() -> 
     checked(third_record.validate(&authority, &registry))?;
     Ok(())
 }
+
+mod exchange {
+    use super::*;
+    use std::{cell::Cell, collections::VecDeque, rc::Rc};
+    use wireless_mt7925::{
+        descriptor::{Buffer, RawDescriptor},
+        dma_link::{DmaLink, Mapping, Owners, Platform},
+        pci::{RingKind, RingMemory},
+        ring::{Io, Ring, Slot as DmaSlot},
+        session::{Event, Session},
+        transport::{self, SessionTransport},
+        twt_dialog::{ExchangeFailure, TsfBinding},
+    };
+
+    #[derive(Debug, Default)]
+    struct Registers {
+        producer: Cell<u32>,
+        consumer: Cell<u32>,
+        doorbells: Cell<usize>,
+    }
+
+    #[derive(Clone, Debug, Default)]
+    struct Backend(Rc<Registers>);
+
+    impl Io for Backend {
+        type Error = &'static str;
+
+        fn write_descriptor(&mut self, _: usize, _: RawDescriptor) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn publish_barrier(&mut self) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn write_producer(&mut self, index: usize) -> Result<(), Self::Error> {
+            self.0
+                .producer
+                .set(u32::try_from(index).map_err(|_| "producer")?);
+            self.0.doorbells.set(self.0.doorbells.get() + 1);
+            Ok(())
+        }
+
+        fn read_consumer(&mut self) -> Result<u32, Self::Error> {
+            Ok(self.0.consumer.get())
+        }
+
+        fn consume_barrier(&mut self) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn read_rx_descriptor(&mut self, _: usize) -> Result<RawDescriptor, Self::Error> {
+            Err("not an RX ring")
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct Wire {
+        mcu: Backend,
+        frames: VecDeque<(Epoch, Vec<u8>)>,
+        writes: Vec<Vec<u8>>,
+        events: Vec<u8>,
+        clock: u64,
+    }
+
+    impl Platform for Wire {
+        type Error = &'static str;
+        type Mapping = usize;
+
+        fn map(&mut self, first: &[u8], second: &[u8]) -> Result<Mapping<usize>, Self::Error> {
+            let owner = self.writes.len();
+            let address = 0x100_0000 + u64::try_from(owner).map_err(|_| "address")? * 0x4000;
+            let buffer = Buffer::new(address, first.len() + second.len()).map_err(|_| "buffer")?;
+            self.writes.push([first, second].concat());
+            Ok(Mapping { buffer, owner })
+        }
+
+        fn reclaim(&mut self, _: usize) {}
+
+        fn now_ms(&self) -> u64 {
+            self.clock
+        }
+
+        fn wait_tx(&mut self, _: RingKind, _: u64) -> Result<(), Self::Error> {
+            self.mcu.0.consumer.set(self.mcu.0.producer.get());
+            Ok(())
+        }
+
+        fn receive(
+            &mut self,
+            scratch: &mut [u8],
+            deadline: u64,
+        ) -> Result<Option<transport::Received>, Self::Error> {
+            self.mcu.0.consumer.set(self.mcu.0.producer.get());
+            let Some((epoch, packet)) = self.frames.pop_front() else {
+                self.clock = deadline;
+                return Ok(None);
+            };
+            self.clock += 1;
+            scratch
+                .get_mut(..packet.len())
+                .ok_or("scratch")?
+                .copy_from_slice(&packet);
+            Ok(Some(transport::Received {
+                epoch,
+                len: packet.len(),
+            }))
+        }
+
+        fn event(&mut self, event: Event<'_>) -> Result<(), Self::Error> {
+            self.events.push(event.id);
+            Ok(())
+        }
+    }
+
+    type TestRing<'a> = Ring<Backend, &'a mut [DmaSlot<Owners<usize>>]>;
+    type TestTransport<'a, 'b, 'c> =
+        SessionTransport<'a, DmaLink<'b, Backend, Wire, &'c mut [DmaSlot<Owners<usize>>]>>;
+
+    fn run<R>(
+        wire: &mut Wire,
+        epoch: Epoch,
+        test: impl FnOnce(&mut TestTransport<'_, '_, '_>) -> TestResult<R>,
+    ) -> TestResult<R> {
+        let mut mcu_slots = (0..RingKind::TxMcu.spec().count)
+            .map(|_| DmaSlot::empty())
+            .collect::<Vec<_>>();
+        let mut fw_slots = (0..RingKind::TxFirmware.spec().count)
+            .map(|_| DmaSlot::empty())
+            .collect::<Vec<_>>();
+        fn ring(
+            kind: RingKind,
+            base: u64,
+            slots: &mut [DmaSlot<Owners<usize>>],
+            backend: Backend,
+        ) -> TestResult<TestRing<'_>> {
+            let memory = checked(RingMemory::new(kind, base, kind.spec().count * 16))?;
+            checked(Ring::new_after_reset(memory, slots, 0, backend))
+        }
+        let mut mcu = ring(RingKind::TxMcu, 0x10000, &mut mcu_slots, wire.mcu.clone())?;
+        let mut firmware = ring(
+            RingKind::TxFirmware,
+            0x20000,
+            &mut fw_slots,
+            Backend::default(),
+        )?;
+        let mut session = Session::new(epoch);
+        let mut scratch = [0; 128];
+        let mut link = checked(DmaLink::new(&mut mcu, &mut firmware, wire))?;
+        let result = test(&mut SessionTransport::new(
+            &mut session,
+            &mut link,
+            &mut scratch,
+        ));
+        checked(link.reap_completions())?;
+        result
+    }
+
+    fn frame(epoch: Epoch, event: u8, sequence: u8, options: u8, body: &[u8]) -> (Epoch, Vec<u8>) {
+        let mut packet = vec![0; mcu::RX_HEADER_LEN];
+        packet[36] = event;
+        packet[37] = sequence;
+        packet[38] = options;
+        packet.extend_from_slice(body);
+        (epoch, packet)
+    }
+
+    fn tsf_body(radio: u8, hardware_bssid: u8) -> [u8; 20] {
+        let mut body = [0; 20];
+        body[6] = 16;
+        body[8] = radio;
+        body[9] = hardware_bssid;
+        body[12..].copy_from_slice(&TSF_TARGET.to_le_bytes());
+        body
+    }
+
+    #[test]
+    fn tsf_matches_epoch_event_sequence_and_physical_selectors() -> TestResult {
+        let (registry, interface, _, _) = fixture()?;
+        let binding = checked(TsfBinding::new(&registry, interface, 5))?;
+        let body = tsf_body(0, 5);
+        let old_epoch = Epoch {
+            generation: nz(2),
+            ..EPOCH
+        };
+        let mut wire = Wire {
+            frames: VecDeque::from([
+                frame(old_epoch, 0x1a, 1, 0, &body),
+                frame(EPOCH, 0x14, 1, 0, &body),
+                frame(EPOCH, 0x1a, 2, 0, &body),
+                frame(EPOCH, 0x1a, 1, 4, &body),
+                frame(EPOCH, 0x1a, 1, 0, &body),
+            ]),
+            ..Wire::default()
+        };
+        let report = run(&mut wire, EPOCH, |transport| {
+            checked(binding.exchange(transport, |doorbell| {
+                checked(binding.validate(&registry))
+                    .map_err(|_| wireless_mt7925::dma_link::Error::Platform("binding"))?;
+                doorbell.commit();
+                Ok(())
+            }))
+        })?;
+        assert_eq!(report.ticks, TSF_TARGET);
+        assert_eq!(report.hardware_bssid, 5);
+        assert_eq!(wire.events, [0x1a]);
+        assert_eq!(wire.mcu.0.doorbells.get(), 1);
+        assert_eq!(wire.writes.len(), 1);
+        let command = &wire.writes[0];
+        assert_eq!(command[34], 0x1a);
+        assert_eq!(command[43], 3);
+        assert_eq!(
+            &command[mcu::UNIFIED_HEADER_LEN..],
+            &[0, 0, 0, 0, 0, 0, 8, 0, 0xff, 5, 0, 0]
+        );
+        for body in [tsf_body(0, 4), tsf_body(1, 5)] {
+            let mut wire = Wire {
+                frames: VecDeque::from([frame(EPOCH, 0x1a, 1, 0, &body)]),
+                ..Wire::default()
+            };
+            run(&mut wire, EPOCH, |transport| {
+                assert_eq!(
+                    binding.exchange(transport, |doorbell| {
+                        doorbell.commit();
+                        Ok(())
+                    }),
+                    Err(ExchangeFailure::Report(Error::Target))
+                );
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tsf_refuses_replaced_interface_and_foreign_session() -> TestResult {
+        let mut registry = Registry::new(EPOCH);
+        let interface = install_interface(
+            &mut registry,
+            Connection::InfrastructureStation,
+            BssState::Connected,
+        )?;
+        let binding = checked(TsfBinding::new(&registry, interface, 5))?;
+        checked(registry.close(interface))?;
+        assert!(binding.validate(&registry).is_err());
+        let mut wire = Wire::default();
+        run(
+            &mut wire,
+            Epoch {
+                generation: nz(6),
+                ..EPOCH
+            },
+            |transport| {
+                assert_eq!(
+                    binding.exchange(transport, |_| Ok(())),
+                    Err(ExchangeFailure::Admission)
+                );
+                Ok(())
+            },
+        )?;
+        assert_eq!(wire.mcu.0.doorbells.get(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn agreement_ack_is_not_installation_and_never_republishes_unknown_action() -> TestResult {
+        let (registry, _, peer, mut authority) = fixture()?;
+        let pending = setup(&mut authority, SCOPE, 1, SUPPORT)?;
+        let binding = checked(Binding::new(
+            &authority,
+            pending.ticket.id(),
+            &registry,
+            peer,
+            SCOPE,
+        ))?;
+        let prepared = checked(binding.prepare_setup(
+            &authority,
+            &registry,
+            pending.ticket,
+            TOKEN,
+            response(1, 0, 0, 4, 1000, 10)?,
+        ))?;
+        let mut wire = Wire {
+            frames: VecDeque::from([
+                frame(EPOCH, 1, 2, 0, &[0x15, 0, 0, 0, 0, 0, 0, 0]),
+                frame(EPOCH, 0x14, 2, 0, &[0x14, 0, 0, 0, 0, 0, 0, 0]),
+                frame(EPOCH, 1, 2, 0, &[0x14, 0, 0, 0, 0, 0, 0, 0]),
+            ]),
+            ..Wire::default()
+        };
+        run(&mut wire, EPOCH, |transport| {
+            let failure = prepared.exchange(&mut authority, transport, |_, _| {
+                Err(wireless_mt7925::dma_link::Error::Platform("revoked"))
+            });
+            assert!(failure.is_err_and(|error| error.definitely_unpublished()));
+            assert!(transport.is_idle());
+            assert!(
+                !authority
+                    .view(pending.ticket.id())
+                    .and_then(|view| view.pending)
+                    .ok_or("lost pending owner")?
+                    .uncertain
+            );
+            let ack =
+                checked(
+                    prepared.exchange(&mut authority, transport, |authority, doorbell| {
+                        prepared
+                            .validate(authority, &registry)
+                            .map_err(|_| wireless_mt7925::dma_link::Error::Platform("stale"))?;
+                        doorbell.commit();
+                        Ok(())
+                    }),
+                )?;
+            assert_eq!(ack.prepared(), prepared);
+            let view = authority
+                .view(pending.ticket.id())
+                .ok_or("lost agreement")?;
+            assert_eq!(view.state, State::Negotiating);
+            assert!(view.pending.ok_or("lost ticket")?.uncertain);
+            assert_eq!(
+                prepared.exchange(&mut authority, transport, |_, _| Ok(())),
+                Err(ExchangeFailure::Admission)
+            );
+            // The late independently established result uses the original ticket.
+            checked(authority.complete(
+                pending.ticket,
+                Completion::Applied(prepared.candidate().ok_or("no candidate")?),
+            ))?;
+            assert_eq!(
+                authority
+                    .view(pending.ticket.id())
+                    .ok_or("lost agreement")?
+                    .state,
+                State::Active
+            );
+            Ok(())
+        })?;
+        assert_eq!(wire.mcu.0.doorbells.get(), 1);
+        let command = wire.writes.last().ok_or("no command")?;
+        assert_eq!(command[34], 0x14);
+        assert_eq!(command[43], 7);
+        assert_eq!(
+            &command[mcu::UNIFIED_HEADER_LEN..],
+            prepared.record().bytes()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn timeout_or_nonzero_status_keeps_original_agreement_uncertain() -> TestResult {
+        for status in [None, Some(7_u8)] {
+            let (registry, _, peer, mut authority) = fixture()?;
+            let pending = setup(&mut authority, SCOPE, 1, SUPPORT)?;
+            let binding = checked(Binding::new(
+                &authority,
+                pending.ticket.id(),
+                &registry,
+                peer,
+                SCOPE,
+            ))?;
+            let prepared = checked(binding.prepare_setup(
+                &authority,
+                &registry,
+                pending.ticket,
+                TOKEN,
+                response(1, 0, 0, 4, 1000, 10)?,
+            ))?;
+            let mut wire = Wire::default();
+            if let Some(status) = status {
+                wire.frames
+                    .push_back(frame(EPOCH, 1, 1, 0, &[0x14, 0, 0, 0, status, 0, 0, 0]));
+            }
+            run(&mut wire, EPOCH, |transport| {
+                let result = prepared.exchange(&mut authority, transport, |_, doorbell| {
+                    doorbell.commit();
+                    Ok(())
+                });
+                match status {
+                    Some(status) => {
+                        assert_eq!(result, Err(ExchangeFailure::Status(u32::from(status))))
+                    }
+                    None => assert_eq!(
+                        result,
+                        Err(ExchangeFailure::Transport(transport::Error::Timeout))
+                    ),
+                }
+                let view = authority
+                    .view(pending.ticket.id())
+                    .ok_or("lost uncertain agreement")?;
+                assert_eq!(view.state, State::Negotiating);
+                assert!(view.pending.ok_or("lost ticket")?.uncertain);
+                Ok(())
+            })?;
+            assert_eq!(wire.mcu.0.doorbells.get(), 1);
+        }
+        Ok(())
+    }
+}

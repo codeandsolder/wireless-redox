@@ -9,16 +9,18 @@ use core::num::{NonZeroU8, NonZeroU64};
 use wireless_mac80211::{
     telemetry::{Clock, Scope, Stamp},
     twt::{
-        self, Action, Agreement, Announcement, Applied, Authority, Flow, Owner, Recurrence, Slot,
-        wire,
+        self, Action, Agreement, Announcement, Applied, Authority, Completion, Flow, Owner,
+        Recurrence, Slot, wire,
     },
 };
 
 use crate::{
     control::{BssState, Connection},
-    mcu::{Command, Operation},
+    mcu::{Command, Operation, Response},
+    session::Reply,
     station::{self, Kind, Phase, Registry},
     status::Station,
+    transport::{self, Doorbell, GuardedLink, Publication, SessionTransport},
 };
 
 /// Unified command carrying the agreement update TLV.
@@ -545,6 +547,54 @@ impl Binding {
     }
 }
 
+/// Failure of the original serialized firmware transaction. A command
+/// result status is not a TWT negotiation or service-window receipt.
+#[derive(Debug, Eq, PartialEq)]
+pub enum ExchangeFailure<E> {
+    /// Foreign or unavailable device command session; nothing submitted.
+    Admission,
+    /// Original DMA/MCU exchange failed.
+    Transport(transport::Error<E>),
+    /// Firmware returned a nonzero command result.
+    Status(u32),
+    /// Unexpected response dialect.
+    Response,
+    /// TSF report did not match the requested wire identity.
+    Report(Error),
+    /// Original agreement owner could not retain the outcome.
+    Authority(twt::Error),
+}
+
+impl<E> ExchangeFailure<E> {
+    /// Only a proven prepublication failure permits retrying a prepared
+    /// command without first resolving the original firmware operation.
+    #[must_use = "retain potentially published agreement ownership"]
+    pub const fn definitely_unpublished(&self) -> bool {
+        matches!(
+            self,
+            Self::Admission
+                | Self::Transport(
+                    transport::Error::Publication(Publication::Unpublished(_))
+                        | transport::Error::ClockOverflow
+                )
+        )
+    }
+}
+
+/// A matching unified result acknowledged a particular prepared command.
+/// This is deliberately not an Applied value: the firmware table, peer
+/// negotiation and exact cleanup scope still require independent evidence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Acknowledged(Prepared);
+
+impl Acknowledged {
+    /// Original request and shared ticket, retained for independent proof.
+    #[must_use = "join actual installation or cleanup to this action"]
+    pub const fn prepared(self) -> Prepared {
+        self.0
+    }
+}
+
 /// A command bound to the exact original shared action. The transport must
 /// serialize publication with its existing owners and recheck the binding.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -574,6 +624,56 @@ impl Prepared {
                 .map_err(Error::Negotiation)?;
         }
         Ok(())
+    }
+
+    /// Submit the original record through the device's existing MCU session,
+    /// matching the unified-result event and original command ID. The
+    /// caller's gate must revalidate this preparation with its original
+    /// shared authority and station registry at the physical doorbell.
+    /// No lock needed by RX may be retained while awaiting firmware.
+    ///
+    /// Retain the action as uncertain for every possibly published outcome,
+    /// including a matching ACK. Only independent actual installation or
+    /// cleanup evidence can finish it. A known-unpublished failure leaves
+    /// the original action eligible for retry.
+    /// # Errors
+    /// Foreign/nonidle session, stale action, guarded publication or result error.
+    pub fn exchange<L: GuardedLink, S: AsRef<[Slot]> + AsMut<[Slot]>>(
+        self,
+        authority: &mut Authority<S>,
+        transport: &mut SessionTransport<'_, L>,
+        publish: impl FnOnce(&Authority<S>, &mut Doorbell<'_>) -> Result<(), L::Error>,
+    ) -> Result<Acknowledged, ExchangeFailure<L::Error>> {
+        if transport.epoch() != self.binding.peer.epoch
+            || !transport.is_idle()
+            || !authority
+                .view(self.ticket.id())
+                .and_then(|view| view.pending)
+                .is_some_and(|pending| pending.ticket == self.ticket && !pending.uncertain)
+        {
+            return Err(ExchangeFailure::Admission);
+        }
+        let result = match transport.transact_guarded(
+            COMMAND,
+            Reply::UnifiedResult,
+            self.record.bytes(),
+            |doorbell| publish(authority, doorbell),
+        ) {
+            Ok(Response::Status(0)) => Ok(Acknowledged(self)),
+            Ok(Response::Status(status)) => Err(ExchangeFailure::Status(status)),
+            Ok(_) => Err(ExchangeFailure::Response),
+            Err(error) => Err(ExchangeFailure::Transport(error)),
+        };
+        if result
+            .as_ref()
+            .err()
+            .is_none_or(|error| !error.definitely_unpublished())
+        {
+            authority
+                .complete(self.ticket, Completion::Unknown)
+                .map_err(ExchangeFailure::Authority)?;
+        }
+        result
     }
 
     /// Original shared action receipt, not a recyclable MCU sequence.
@@ -674,6 +774,97 @@ impl TsfQuery {
             });
         }
         report.ok_or(Error::Wire)
+    }
+}
+
+/// Original acknowledged station BSS and its independently resolved
+/// hardware-BSSID selector. Reading a raw TSF does not establish a shared
+/// clock epoch or prove association, wakefulness or a service window.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TsfBinding {
+    interface: Station,
+    activation: NonZeroU64,
+    revision: station::Ticket,
+    query: TsfQuery,
+    radio: Option<u8>,
+}
+
+impl TsfBinding {
+    /// Bind a read-only query to an active infrastructure station interface.
+    /// The physical owner supplies the exact hardware-BSSID mapping; it
+    /// must not substitute a WLAN index or assume a BSS index is a MAC.
+    /// # Errors
+    /// Stale interface, missing acknowledged BSS or unsupported role.
+    pub fn new(registry: &Registry, interface: Station, hardware_bssid: u8) -> Result<Self, Error> {
+        let record = registry.record(interface).map_err(|_| Error::Stale)?;
+        let Kind::Interface { bss } = record.kind else {
+            return Err(Error::Target);
+        };
+        let profile = record.bss_profile().ok_or(Error::Stale)?;
+        let tx = registry
+            .tx_bss(interface)
+            .map_err(|_| Error::Stale)?
+            .ok_or(Error::Stale)?;
+        if record.phase != Phase::Active || profile.connection != Connection::InfrastructureStation
+        {
+            return Err(Error::Stale);
+        }
+        Ok(Self {
+            interface,
+            activation: record.activation().ok_or(Error::Stale)?,
+            revision: tx.revision(),
+            query: TsfQuery::new(bss, hardware_bssid)?,
+            radio: tx.selectors.radio,
+        })
+    }
+
+    /// Recheck the exact interface incarnation, acknowledged configuration
+    /// and resolved selectors before submission and after the response.
+    /// # Errors
+    /// Closed, replaced or reconfigured interface.
+    pub fn validate(self, registry: &Registry) -> Result<(), Error> {
+        if Self::new(registry, self.interface, self.query.hardware_bssid)? != self {
+            return Err(Error::Stale);
+        }
+        Ok(())
+    }
+
+    /// Execute a read-only TSF query through the same guarded command
+    /// session. The caller validates the original binding at the actual
+    /// doorbell and again after the wait, under the original station owner.
+    /// No host clock correlation is invented.
+    /// # Errors
+    /// Foreign/nonidle session, publication, response or selector failure.
+    pub fn exchange<L: GuardedLink>(
+        self,
+        transport: &mut SessionTransport<'_, L>,
+        publish: impl FnOnce(&mut Doorbell<'_>) -> Result<(), L::Error>,
+    ) -> Result<TsfReport, ExchangeFailure<L::Error>> {
+        if transport.epoch() != self.interface.epoch || !transport.is_idle() {
+            return Err(ExchangeFailure::Admission);
+        }
+        let Response::Data(payload) = transport
+            .transact_guarded(
+                TSF_COMMAND,
+                Reply::Event(TSF_EVENT),
+                &self.query.bytes(),
+                publish,
+            )
+            .map_err(ExchangeFailure::Transport)?
+        else {
+            return Err(ExchangeFailure::Response);
+        };
+        let report = self
+            .query
+            .decode_report(payload)
+            .map_err(ExchangeFailure::Report)?;
+        if self
+            .radio
+            .is_some_and(|radio| radio != report.radio_selector)
+        {
+            return Err(ExchangeFailure::Report(Error::Target));
+        }
+        Ok(report)
     }
 }
 
