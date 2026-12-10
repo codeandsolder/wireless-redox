@@ -102,3 +102,21 @@ impl LatchWindow {
         selected
     }
 }
+
+/// Validate a pair of full PHY reads bracketed by the active RMAC latch.
+///
+/// A status read only after the PHY registers can associate an older
+/// counter with a newly asserted report. A consistent bracket excludes
+/// that observed race and detects changing timing words during capture.
+/// This is a snapshot-coherence check, not a proof of report identity:
+/// the caller must separately own the route and match the RX records.
+#[must_use = "do not admit a torn or unasserted timing snapshot"]
+pub fn coherent_phy_snapshot(
+    before: u32,
+    first: super::PhyTimingInput,
+    second: super::PhyTimingInput,
+    after: u32,
+) -> Option<super::PhyTimingInput> {
+    const LATCH: u32 = 0xf000_0000;
+    (before & LATCH == LATCH && after & LATCH == LATCH && first == second).then_some(first)
+}
