@@ -2622,3 +2622,24 @@ Receipt wave7-fence-354-20261210-fw-teardown/cycle.txt SHA256
 11674 complete events, no early coherent frees, 17 streaming
 unmaps and 180 later coherent frees per member. AP and original
 stock module restored on the same boot.
+
+Mode 26 physical result: same original boot and lease BnvVmySu,
+same combined candidate. Concurrent full-interval histories on
+both chips captured 0/1 -> 3/1 -> 2/1 (configuration/status).
+IPQ5332 2442 samples, 3 runs, max gap 9958 ns, max read 29459 ns;
+QCN6432 521 samples, 3 runs, max gap 1792 ns, max read 21542 ns.
+Exactly one sampled pair with request asserted per chip; no
+overflow or invalid samples. Status stayed 1 across all sampled
+pairs, including asserted request. No fresh candidate completion
+in the concurrent or subsequent 2000-poll history. Self-clearing
+request is established; shorter unobserved status transients or
+wrong candidate status layout are not excluded. Both original
+configurations restored, firmware and host views agreed.
+Receipt wave7-fence-354-20261210-fw-cache-trace/cycle.txt SHA256
+5519bb5dc9e4ff27c7b31238abee2f78bc674c78e8923adc68f09be1eb8a6ece:
+11679 complete events, no early coherent frees, 21/22 streaming
+unmaps, 180 later coherent frees per member. Both physical cycles
+restored stock AP and exact module on the original boot, lease
+released. Do not repeat the same cache command or teardown wait as
+a proposed fix; identify the actual recovery handshake or independent
+fabric isolation path next.
