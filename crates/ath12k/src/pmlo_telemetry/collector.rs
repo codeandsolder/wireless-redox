@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Passive diagnostics on the original boot's acknowledged WMI service.
+//!
 //! The caller serializes the producer with its existing ingress owner and
 //! obtains the host clock and scope from the original capture source.
 
@@ -73,8 +74,10 @@ pub enum Error {
     Recorder(telemetry::Error),
 }
 
-/// Capture result. Unknown dictionary identifiers do not count as rejected
-/// PMLO observations and are not represented as traffic measurements.
+/// Capture result.
+///
+/// Unknown dictionary identifiers do not count as rejected PMLO
+/// observations and are not represented as traffic measurements.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Progress {
     /// Not this producer's diagnostic event.
@@ -89,6 +92,7 @@ pub enum Progress {
 }
 
 /// Original passive diagnostic producer and its sole shared flight recorder.
+///
 /// No allocation, clock read or additional lock during callback capture.
 #[derive(Debug)]
 pub struct Collector<S> {
@@ -144,9 +148,10 @@ impl<S: DerefMut<Target = [Option<telemetry::Record>]>> Collector<S> {
         )
     }
 
-    /// Observe the original service payload. Reject stale boots before any
-    /// capture. Every qualified batch and every rejected diagnostic is
-    /// represented separately from host retention/overwrite accounting.
+    /// Observe the original service payload.
+    ///
+    /// Reject stale boots before capture. Every qualified batch and every
+    /// rejected diagnostic is separate from host retention/overwrite accounting.
     ///
     /// # Errors
     /// Wrong boot/clock, malformed diagnostic or recorder exhaustion.

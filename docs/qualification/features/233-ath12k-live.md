@@ -48,10 +48,33 @@ tag 14 in the existing 128-byte flight format. Firmware loss and host
 recorder overwrites are independent. None of these records is measured
 service or directly authorizes link selection.
 
+## Native collector and qualification
+
+The native adapter owns a fixed kernel arena for one physical boot, accepts
+the original successful loader receipt (MDT geometry and payload hashes),
+and binds the acknowledged primary WMI endpoint and PDEV. The original host
+capture clock and radio-wide scope are independent of firmware timestamps.
+It borrows the original synchronized CPU packet extent and exports through
+the shared recorder without allocation, another lock, or firmware commands.
+Tag 15 represents framing, version or selected-observation rejection;
+firmware batch drops and host overwrite accounting remain independent.
+
+Recovered on main cfd26211; the exact code checkpoint 2b6f121a passed 21
+focused tests (5 PMLO decoders, 6 capture/transport, 3 catalog, 7 recorder).
+The actual ARM64 Kbuild driver and adapter-check objects compiled against
+the existing 6.18.64 target ABI via managed sccache: 2586 frames measured,
+maximum 2032 bytes; PMLO capture 624, allocate 112, portable decode 432.
+All original stock artifact hashes were reverified on Acer.
+
 ## Remaining integration and acceptance
 
-The production callback must supply the original physical identity,
-qualified image digest, independently sampled host clock, and its own
-serialized recorder. WBE embedded ordinals do not establish live wire IDs.
-Do not enable a speculative diagnostic producer or convert firmware
-estimates into measured service. Physical predictive evaluation is #427.
+The production Member owner still needs to bind the collector to the
+original #234 successful loader measurement and native callback once #355
+composition is available. The current collector requires a dictionary
+version configuration on its own acknowledged stream. If stock emits it
+only during early boot, retain that original version observation before
+attaching the acknowledged PDEV; do not infer it from the image name.
+WBE embedded ordinals do not establish live wire IDs. Do not enable a
+speculative diagnostic producer or convert firmware estimates into measured
+service. Physical predictive evaluation is #427, separately scheduled.
+Do not alter the corrected #272/#404 baseline for this optional capture.
