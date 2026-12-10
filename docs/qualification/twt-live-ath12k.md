@@ -242,3 +242,34 @@ producer/delivery fencing is physically qualified. Repeated
 pause/resume cycles on the same handle therefore require that additional
 qualification. No hardware lease acquired; native #311 remains the
 physical qualification dependency.
+
+## Native route ownership interlock (2026-12-10)
+
+Recovered the archived dialog implementation 53bf1d40 onto e16236cf.
+The transport now retains the exact VIF target and peer link for each
+prepared or live firmware dialog, separately from the permanent selector
+tombstone. Destructive VDEV operations, reassociation and peer deletion
+are rejected at preparation and revalidated at publication while the
+original route is owned. Unpublished cancellation returns the route;
+ACK, timeout and uncertain results do not. Definitive termination
+releases the route, but not the selector history. Unrelated VDEVs are
+not blocked. Native peer drain and deletion use the same guarded
+transport under the original group peer and ingress locks, including
+the original upper VIF identity. The enlarged host-only transport
+storage is allocated directly in KVBox; no large stack temporary.
+
+Frozen implementation d5f6613782e40b455c6c09f9bb362566baf2d000:
+114 CE tests and 11 dialog tests passed, zero failures, and strict
+focused all-feature Clippy passed. Native ARM64 probe codegen passed
+with managed sccache: peer transition 336 B, transport allocation 32 B,
+prepare_peer 320 B, prepare_vdev_payload 432 B, dependency validation
+800 B, CE commit 288 B. Largest measured TWT frame 1632 B (limit 2048 B).
+Receipts are in the qualification evidence directory
+wave7-twt-341-20261210/route-interlock-d5f66137. Temporary objects removed.
+
+Upper callers must finish or fence original TWT ownership before peer
+drain/delete, and retain ordered ingress through the original boot.
+Operational role dispatch, independently demonstrated negotiation,
+service windows, wake/teardown, recovery and power/latency remain the
+physical acceptance tranche #428, dependent on native baseline #311.
+No hardware lease was acquired for this checkpoint.
