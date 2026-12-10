@@ -474,6 +474,18 @@ impl Destination {
                 )?;
                 mlme::Effect::NONE
             }
+            mlme::Work::InstallAssociation(ticket, _) => {
+                let routed = pending.routed.as_ref().ok_or(dispatch::Error::STALE)?;
+                if routed.effect().work != work {
+                    return Err(dispatch::Error::STALE);
+                }
+                transport.program_association(routed)?;
+                // Physical BSS/STA/EDCA and original queue bindings are
+                // acknowledged. Join native control-port admission and
+                // Installed before #361 commits the original endpoint.
+                // Live notices check that endpoint before publication.
+                transport.join_data_policy(ticket)?
+            }
             mlme::Work::SetPort(ticket, _) => transport.join_data_policy(ticket)?,
             // The association/data owner, userspace notifications and
             // per-WCID physical fence are independent publication gates.

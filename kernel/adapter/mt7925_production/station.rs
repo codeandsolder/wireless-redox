@@ -1734,6 +1734,15 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         {
             return Err(dispatch::Error::STALE);
         }
+        if matches!(
+            receipt.kind,
+            super::mt7925_runtime_control::notices::Kind::Live(
+                mlme::Notice::Associated(..) | mlme::Notice::Roamed(..) | mlme::Notice::Port(..)
+            )
+        ) && owner.activation.is_none()
+        {
+            return Err(dispatch::Error::NOT_CONNECTED);
+        }
         let view = registry.terminal_interface(owner.net.id(), owner.id)?;
         let mlme = replies::Mlme {
             wiphy: owner.id.wiphy(),
@@ -2047,6 +2056,102 @@ impl<R: rf::PolicyProvider> Datapath<R> {
                 .map_err(station::mac_error)?,
         );
         Ok(())
+    }
+
+    /// Join the acknowledged client association to the sole shared peer
+    /// and queue owner while the host endpoint is still private. Every
+    /// field comes from the original management binding, RF reservation
+    /// and negotiated firmware records. Partial allocation retains the
+    /// exact peer/link receipts for terminal retirement or retry.
+    #[inline(never)]
+    pub(crate) fn install_client_queues(
+        &mut self,
+        registry: &Registry<'_, impl ProfileSource>,
+        id: InterfaceId,
+        ticket: mlme::Ticket,
+        source: management_rx::Source,
+        now: u64,
+    ) -> dispatch::Result<()> {
+        let (config, grant, register, attach) = {
+            let (work, binding) =
+                self.driver_binding(registry, id, ticket, Some(source.link().id))?;
+            let mlme::Work::InstallAssociation(_, association) = work else {
+                return Err(dispatch::Error::STALE);
+            };
+            let owner = self.station_mut(id)?;
+            let link = source.link();
+            let receipt = owner.client_rf.as_ref().ok_or(dispatch::Error::STALE)?;
+            let prepared = owner.prepared.as_ref().ok_or(dispatch::Error::STALE)?;
+            if binding.source() != source
+                || source.interface() != owner.physical
+                || owner.activation.is_some()
+                || association.links != 1
+                || association.dormant != 0
+                || link.id != 0
+                || receipt.connection != ticket.connection()
+                || !matches!(receipt.channel, ClientChannel::Published)
+                || receipt.link.number() != LinkNumber::Legacy
+                || receipt.link.lifetime() != link.lifetime
+                || registry.live_link(receipt.link)?.channel != receipt.config.channel
+            {
+                return Err(dispatch::Error::STALE);
+            }
+            let grant = receipt
+                .reservation
+                .primary()
+                .map_err(|error| dispatch::Error::platform(error.to_errno()))?;
+            if !prepared.proofs.contains(grant.ticket) {
+                return Err(dispatch::Error::STALE);
+            }
+            let config = LinkConfig {
+                inventory: receipt.link,
+                native: link,
+                policy: Policy {
+                    station: link.station,
+                    link: prepared.descriptor,
+                    flags: mac_tx::Flags::NONE,
+                },
+                proofs: prepared.proofs.clone(),
+                qos: prepared.phy.qos(),
+                wmm: prepared.edca.scheduler(),
+            };
+            if owner.peer.as_ref().is_some_and(|peer| {
+                peer.connection() != ticket.connection() || peer.lifetime() != link.peer
+            }) {
+                return Err(dispatch::Error::STALE);
+            }
+            let existing = owner.links.first().and_then(Option::as_ref);
+            if let Some(existing) = existing {
+                if existing.inventory != config.inventory
+                    || existing.native != config.native
+                    || existing.policy.station != config.policy.station
+                    || existing.policy.link != config.policy.link
+                    || existing.policy.flags != config.policy.flags
+                    || !core::ptr::eq(&*existing.proofs, &*config.proofs)
+                    || existing.queues.qos() != config.qos
+                    || existing.wmm != config.wmm
+                {
+                    return Err(dispatch::Error::STALE);
+                }
+            }
+            (
+                config,
+                grant.ticket,
+                owner.peer.is_none(),
+                existing.is_none(),
+            )
+        };
+        config
+            .proofs
+            .validate(&mut self.rf.owner(), now)
+            .map_err(|_| dispatch::Error::PERMISSION)?;
+        if register {
+            self.register_peer(registry, id)?;
+        }
+        if attach {
+            self.attach_link(id, config)?;
+        }
+        self.qualify_link(registry, id, 0, grant, now)
     }
 
     fn check_link(owner: &StationOwner, config: &LinkConfig) -> dispatch::Result<u8> {

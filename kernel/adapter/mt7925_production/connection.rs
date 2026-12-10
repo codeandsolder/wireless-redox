@@ -1482,7 +1482,13 @@ where
                             prepared.phy = config.phy;
                             prepared.edca = config.edca;
                             prepared.descriptor = descriptor;
-                            Ok(())
+                            device.data.install_client_queues(
+                                registry,
+                                self.interface,
+                                ticket,
+                                source,
+                                crate::mt7925::monotonic_ms(),
+                            )
                         })
                         .and_then(|result| result)
                 })();
