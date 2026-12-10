@@ -339,7 +339,7 @@ fn prior_key(
             rq::Direction::Tx
         },
         channel: ctx.identity.channel,
-        chains: ctx.identity.chains,
+        chains: rq::ChainDomain::Applied(ctx.identity.chains),
         sounding: user.sounding.map(|s| s.generation),
         layout: Some(layout),
         rate,
@@ -896,6 +896,7 @@ fn measured_evidence_and_variable_mpdu_sizes() -> Test {
         unit: Unit::Aggregate,
         last_end: stamp(9_900_000),
         intervals: 1,
+        points: 0,
         history_truncated: false,
         metrics: rq::Metrics {
             success: Some(rq::Metric {
@@ -985,7 +986,15 @@ fn verify_rate_evidence_identity(
             ..key
         },
         rq::Key {
-            chains: nz(999),
+            chains: rq::ChainDomain::Applied(nz(999)),
+            ..key
+        },
+        rq::Key {
+            chains: rq::ChainDomain::FirmwareManaged {
+                revision: nz(6),
+                tx_streams: 8,
+                rx_streams: 8,
+            },
             ..key
         },
         rq::Key {

@@ -356,6 +356,7 @@ fn multipart_offsets_align_nested_and_outer_u64_fields() -> TestResult {
         interface: interface()?,
         peer: [2, 0, 0, 0, 0, 2],
         generation: 7,
+        mlo: None,
         info: StationInfo {
             counters: Counters {
                 rx_bytes: Some(ByteCount::Wide(u64::MAX)),
@@ -367,7 +368,7 @@ fn multipart_offsets_align_nested_and_outer_u64_fields() -> TestResult {
     };
     let mut bytes = [0; 512];
     for start in [0, 4, 8, 124] {
-        let n = checked(report.encode(false, Encoding::new(&mut bytes, start, true)))?;
+        let n = checked(report.encode(false, false, Encoding::new(&mut bytes, start, true)))?;
         let fields = attrs(&bytes[4..n], start + 20)?;
         let wdev = fields
             .iter()
@@ -414,11 +415,15 @@ fn multipart_offsets_align_nested_and_outer_u64_fields() -> TestResult {
         }
     }
     assert_eq!(
-        report.encode(false, Encoding::new(&mut bytes, 2, true)),
+        report.encode(false, false, Encoding::new(&mut bytes, 2, true)),
         Err(Error::INVALID)
     );
     assert_eq!(
-        report.encode(false, Encoding::new(&mut bytes, usize::MAX - 3, true)),
+        report.encode(
+            false,
+            false,
+            Encoding::new(&mut bytes, usize::MAX - 3, true)
+        ),
         Err(Error::MESSAGE_SIZE)
     );
     Ok(())

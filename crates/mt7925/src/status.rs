@@ -10,7 +10,11 @@
 
 use core::{mem::replace, num::NonZeroU64};
 
-use crate::{mac_txs::Status, session::Epoch};
+use crate::{
+    mac_txs::{ReportFormat, Status},
+    session::Epoch,
+    txfree::{Counters, PairGroup},
+};
 
 /// `MT792x` firmware station inventory, including the reserved global entry.
 pub const STATION_COUNT: usize = 20;
@@ -22,6 +26,9 @@ pub const END_PID: u8 = 127;
 pub const PID_COUNT: usize = (END_PID - FIRST_PID) as usize;
 /// Reference timeout, measured after both data ownership completions.
 pub const TIMEOUT_MS: u64 = 250;
+/// Ordinary-data TXS sampling interval, matching the PCI firmware driver's
+/// quarter-second request cadence. Mandatory control status is independent.
+pub const SAMPLE_INTERVAL_MS: u64 = 250;
 
 /// Identity of one firmware station lifetime.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -40,6 +47,7 @@ pub struct Ticket {
     station: Station,
     pid: u8,
     serial: u64,
+    format: ReportFormat,
 }
 
 impl Ticket {
@@ -47,6 +55,12 @@ impl Ticket {
     #[must_use = "encode only the PID belonging to this reservation"]
     pub const fn pid(self) -> u8 {
         self.pid
+    }
+
+    /// Body format requested by the original descriptor.
+    #[must_use]
+    pub const fn format(self) -> ReportFormat {
+        self.format
     }
 
     /// Full host station identity.
@@ -72,39 +86,165 @@ impl Untracked {
     }
 }
 
+/// Order in which the serialized host status owner observed the two events.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ArrivalOrder {
+    /// Status arrived before both independent DMA/token owners returned.
+    StatusFirst,
+    /// Both DMA/token owners returned before status arrived.
+    RetirementFirst,
+}
+
+/// Host observations of the original report/CPU-owner join.
+///
+/// The caller samples the same monotonic millisecond clock under the status
+/// lock. Neither timestamp is an over-the-air TX time or firmware clock mapping.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReportTiming {
+    /// First accepted report, not a later duplicate.
+    pub report_ms: u64,
+    /// Host observed CPU ownership after both DMA/token owners returned.
+    pub retirement_ms: u64,
+    /// Actual serialized arrival order, even at equal clock ticks.
+    pub order: ArrivalOrder,
+}
+
+impl ReportTiming {
+    /// Delay between the two host observations; a reversed clock sample
+    /// provides no timing evidence, but does not invalidate packet ownership.
+    #[must_use = "do not infer RF airtime or latency from host service delay"]
+    pub const fn separation_ms(self) -> Option<u64> {
+        match self.order {
+            ArrivalOrder::StatusFirst => self.retirement_ms.checked_sub(self.report_ms),
+            ArrivalOrder::RetirementFirst => self.report_ms.checked_sub(self.retirement_ms),
+        }
+    }
+}
+
 /// Terminal status evidence. Timeout or cancellation is never an ACK.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Outcome {
-    /// Matched firmware report, including independent rate/ACK evidence.
-    Reported(Status),
+    /// Matched firmware report and the original host observation times.
+    Reported {
+        /// Original complete wire record.
+        status: Status,
+        /// Host-side observation order and timing, not RF airtime.
+        timing: ReportTiming,
+    },
     /// No report arrived before the post-retirement deadline.
     Timeout,
     /// Transmission retired during recovery, after the platform fence.
     Canceled,
 }
 
-/// Original CPU owner plus terminal status evidence.
+/// Immutable evidence issued only by the original PID owner when the
+/// original CPU packet returns. Copying metadata does not retire ownership
+/// or authorize a second accounting observation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Receipt {
+    ticket: Ticket,
+    outcome: Outcome,
+    report_sequence: Option<NonZeroU64>,
+}
+
+impl Receipt {
+    /// Exact host reservation, including station incarnation and allocation.
+    #[must_use = "retain the original reservation identity"]
+    pub const fn ticket(&self) -> Ticket {
+        self.ticket
+    }
+
+    /// Nonreused sequence of the first accepted report in this station's
+    /// serialized observation order. Late/timeout/canceled reports have none.
+    #[must_use = "use the original sequence rather than minting another sample"]
+    pub const fn report_sequence(&self) -> Option<NonZeroU64> {
+        self.report_sequence
+    }
+
+    /// Whether this report is provably newer in the original host observation
+    /// order, using the station's sequence to disambiguate equal clock ticks.
+    ///
+    /// Reports from different stations at the same tick have no common
+    /// sequence. Clock regression, replay and foreign epochs cannot replace
+    /// retained evidence.
+    #[must_use]
+    pub fn report_newer_than(&self, previous: &Self) -> bool {
+        let (Outcome::Reported { timing: now, .. }, Outcome::Reported { timing: before, .. }) =
+            (self.outcome, previous.outcome)
+        else {
+            return false;
+        };
+        let station = self.ticket.station();
+        let other = previous.ticket.station();
+        if station.epoch != other.epoch || now.report_ms < before.report_ms {
+            return false;
+        }
+        if station == other {
+            return matches!((self.report_sequence, previous.report_sequence),
+                (Some(a), Some(b)) if a > b);
+        }
+        now.report_ms > before.report_ms
+    }
+
+    /// The original terminal outcome, not a separately matched raw record.
+    #[must_use = "retain the actual terminal outcome"]
+    pub const fn outcome(&self) -> &Outcome {
+        &self.outcome
+    }
+}
+
+/// Original CPU owner plus the unforgeable terminal evidence.
 #[derive(Debug, Eq, PartialEq)]
 pub struct Completion<T> {
-    /// Original station/PID reservation.
-    pub ticket: Ticket,
-    /// Actual status evidence or explicit absence.
-    pub outcome: Outcome,
-    /// CPU-only packet and accounting owner.
-    pub owner: T,
+    receipt: Receipt,
+    owner: T,
+}
+
+impl<T> Completion<T> {
+    /// Inspect evidence without moving the original CPU packet.
+    #[must_use = "retain original completion provenance"]
+    pub const fn receipt(&self) -> &Receipt {
+        &self.receipt
+    }
+
+    /// Inspect the original returned owner.
+    #[must_use = "retain the actual returned owner"]
+    pub const fn owner(&self) -> &T {
+        &self.owner
+    }
+
+    /// Transfer the original owner and its receipt together to the next
+    /// serialized terminal consumer.
+    #[must_use = "retain both the packet and its completion evidence"]
+    pub fn into_parts(self) -> (T, Receipt) {
+        (self.owner, self.receipt)
+    }
 }
 
 #[derive(Debug)]
 struct Retired<T> {
     owner: T,
-    deadline: u64,
+    at_ms: u64,
+}
+
+impl<T> Retired<T> {
+    const fn deadline(&self) -> u64 {
+        self.at_ms.saturating_add(TIMEOUT_MS)
+    }
+}
+
+#[derive(Debug)]
+struct Observed {
+    status: Status,
+    at_ms: u64,
+    sequence: Option<NonZeroU64>,
 }
 
 #[derive(Debug)]
 struct Pending<T> {
     ticket: Ticket,
     published: bool,
-    report: Option<Status>,
+    report: Option<Observed>,
     retired: Option<Retired<T>>,
 }
 
@@ -112,7 +252,7 @@ struct Pending<T> {
 enum State<T> {
     Free,
     Live(Pending<T>),
-    Quarantined,
+    Quarantined(ReportFormat),
 }
 
 /// Caller-allocated PID metadata. No DMA-owned packet is stored here.
@@ -232,7 +372,11 @@ pub struct Pool<S> {
     untracked: usize,
     cursor: u32,
     serial: u64,
+    report_serial: u64,
     closing: bool,
+    sample: Option<u8>,
+    sample_after_ms: u64,
+    txfree: Counters,
 }
 
 impl<S: Storage> Pool<S> {
@@ -261,7 +405,11 @@ impl<S: Storage> Pool<S> {
             untracked: 0,
             cursor: 0,
             serial: 0,
+            report_serial: 0,
             closing: false,
+            sample: None,
+            sample_after_ms: 0,
+            txfree: Counters::default(),
         })
     }
 
@@ -269,6 +417,26 @@ impl<S: Storage> Pool<S> {
     #[must_use = "match the original station lifetime"]
     pub const fn station(&self) -> Station {
         self.station
+    }
+
+    /// Raw aggregate evidence attached to this exact station lifetime.
+    /// These counters cover only qualified TX-free sections, not all TX.
+    #[must_use]
+    pub const fn txfree_counters(&self) -> &Counters {
+        &self.txfree
+    }
+
+    /// Record one original pair section while its token owners are still
+    /// serialized. Reject unqualified or foreign station lifetimes.
+    ///
+    /// # Errors
+    /// Pair section does not identify this exact station.
+    pub fn record_txfree(&mut self, group: &PairGroup) -> Result<(), Error> {
+        if group.station() != Some(self.station) {
+            return Err(Error::WrongStation);
+        }
+        self.txfree.merge(group.counters());
+        Ok(())
     }
 
     /// Number of immediately allocatable PIDs, zero when closed.
@@ -289,7 +457,7 @@ impl<S: Storage> Pool<S> {
             .storage
             .slots()
             .iter()
-            .filter(|slot| matches!(slot.0, State::Quarantined))
+            .filter(|slot| matches!(slot.0, State::Quarantined(_)))
             .count();
         let quarantined = u32::try_from(quarantined).unwrap_or_default();
         let count = u32::try_from(self.storage.slots().len()).unwrap_or_default();
@@ -371,7 +539,7 @@ impl<S: Storage> Pool<S> {
     ///
     /// # Errors
     /// Admission closed, inventory exhausted or host serial exhausted.
-    pub fn reserve(&mut self) -> Result<Ticket, Error> {
+    pub fn reserve(&mut self, format: ReportFormat) -> Result<Ticket, Error> {
         if self.closing {
             return Err(Error::Closed);
         }
@@ -394,6 +562,7 @@ impl<S: Storage> Pool<S> {
             station: self.station,
             pid,
             serial,
+            format,
         };
         slot.0 = State::Live(Pending {
             ticket,
@@ -405,6 +574,33 @@ impl<S: Storage> Pool<S> {
         self.cursor = (index + 1) % u32::from(END_PID - FIRST_PID);
         self.serial = serial;
         Ok(ticket)
+    }
+
+    /// Opportunistically track an ordinary ACK-eligible data packet.
+    ///
+    /// Sample at most one live or quarantined PID per station. Leave at
+    /// least one free slot for mandatory status and limit admission to the
+    /// physical reference cadence. A missing sample cannot consume further
+    /// PID slots until the original late report or station retirement.
+    /// No sample is itself a legitimate untracked-data policy decision.
+    ///
+    /// # Errors
+    /// Closed admission or an inconsistent/exhausted original PID owner.
+    pub fn reserve_sample(
+        &mut self,
+        format: ReportFormat,
+        now_ms: u64,
+    ) -> Result<Option<Ticket>, Error> {
+        if self.closing {
+            return Err(Error::Closed);
+        }
+        if self.sample.is_some() || now_ms < self.sample_after_ms || self.free.count_ones() < 2 {
+            return Ok(None);
+        }
+        let ticket = self.reserve(format)?;
+        self.sample = Some(ticket.pid());
+        self.sample_after_ms = now_ms.saturating_add(SAMPLE_INTERVAL_MS);
+        Ok(Some(ticket))
     }
 
     fn index(&self, ticket: Ticket) -> Result<usize, Error> {
@@ -430,6 +626,12 @@ impl<S: Storage> Pool<S> {
         self.storage.slots_mut()[index].0 = State::Free;
         self.free |= 1_u128 << index;
         self.waiting &= !(1_u128 << index);
+        if self
+            .sample
+            .is_some_and(|pid| usize::from(pid - FIRST_PID) == index)
+        {
+            self.sample = None;
+        }
     }
 
     /// Check publication eligibility without changing the reservation.
@@ -507,18 +709,25 @@ impl<S: Storage> Pool<S> {
             }
             Err(reason) => return Err(RetireError { reason, owner }),
         };
-        if let Some(report) = pending.report {
+        if let Some(report) = pending.report.take() {
             self.free(usize::from(ticket.pid - FIRST_PID));
             Ok(Some(Completion {
-                ticket,
-                outcome: Outcome::Reported(report),
+                receipt: Receipt {
+                    ticket,
+                    report_sequence: report.sequence,
+                    outcome: Outcome::Reported {
+                        status: report.status,
+                        timing: ReportTiming {
+                            report_ms: report.at_ms,
+                            retirement_ms: now,
+                            order: ArrivalOrder::StatusFirst,
+                        },
+                    },
+                },
                 owner,
             }))
         } else {
-            pending.retired = Some(Retired {
-                owner,
-                deadline: now.saturating_add(TIMEOUT_MS),
-            });
+            pending.retired = Some(Retired { owner, at_ms: now });
             self.waiting |= 1_u128 << (ticket.pid - FIRST_PID);
             Ok(None)
         }
@@ -540,29 +749,50 @@ impl<S: Storage> Pool<S> {
             return Observation::Unknown;
         };
         match &mut slot.0 {
-            State::Free => Observation::Unknown,
-            State::Quarantined => {
+            State::Quarantined(format) if status.format == *format as u8 => {
                 self.free(index);
                 Observation::Late
             }
-            State::Live(pending) if !pending.published => Observation::Unknown,
+            State::Free | State::Quarantined(_) => Observation::Unknown,
+            State::Live(pending)
+                if !pending.published || status.format != pending.ticket.format as u8 =>
+            {
+                Observation::Unknown
+            }
             State::Live(pending) if pending.report.is_some() => Observation::Duplicate,
             State::Live(pending) => {
                 if let Some(retired) = pending.retired.take() {
                     let ticket = pending.ticket;
-                    let outcome = if now >= retired.deadline {
-                        Outcome::Timeout
+                    let (outcome, report_sequence) = if now >= retired.deadline() {
+                        (Outcome::Timeout, None)
                     } else {
-                        Outcome::Reported(status)
+                        (
+                            Outcome::Reported {
+                                status,
+                                timing: ReportTiming {
+                                    report_ms: now,
+                                    retirement_ms: retired.at_ms,
+                                    order: ArrivalOrder::RetirementFirst,
+                                },
+                            },
+                            next_report_sequence(&mut self.report_serial),
+                        )
                     };
                     self.free(index);
                     Observation::Complete(Completion {
-                        ticket,
-                        outcome,
+                        receipt: Receipt {
+                            ticket,
+                            outcome,
+                            report_sequence,
+                        },
                         owner: retired.owner,
                     })
                 } else {
-                    pending.report = Some(status);
+                    pending.report = Some(Observed {
+                        status,
+                        at_ms: now,
+                        sequence: next_report_sequence(&mut self.report_serial),
+                    });
                     Observation::Stored
                 }
             }
@@ -578,7 +808,7 @@ impl<S: Storage> Pool<S> {
                 if let State::Live(pending) = &self.storage.slots()[index].0
                     && let Some(retired) = &pending.retired
                 {
-                    return Some((index, retired.deadline));
+                    return Some((index, retired.deadline()));
                 }
             }
             None
@@ -597,18 +827,26 @@ impl<S: Storage> Pool<S> {
     #[must_use = "deliver each timed-out CPU owner exactly once"]
     pub fn expire_one(&mut self, now: u64) -> Option<Completion<S::Owner>> {
         let index = self.waiters().find(|(_, deadline)| now >= *deadline)?.0;
+        let slot = self.storage.slots_mut().get_mut(index)?;
+        let State::Live(pending) = &slot.0 else {
+            return None;
+        };
+        let format = pending.ticket.format;
         let State::Live(Pending {
             ticket,
             retired: Some(retired),
             ..
-        }) = replace(&mut self.storage.slots_mut()[index].0, State::Quarantined)
+        }) = replace(&mut slot.0, State::Quarantined(format))
         else {
             return None;
         };
         self.waiting &= !(1_u128 << index);
         Some(Completion {
-            ticket,
-            outcome: Outcome::Timeout,
+            receipt: Receipt {
+                ticket,
+                outcome: Outcome::Timeout,
+                report_sequence: None,
+            },
             owner: retired.owner,
         })
     }
@@ -653,8 +891,11 @@ impl<S: Storage> Pool<S> {
         };
         self.free(index);
         Ok(Some(Completion {
-            ticket,
-            outcome: Outcome::Canceled,
+            receipt: Receipt {
+                ticket,
+                outcome: Outcome::Canceled,
+                report_sequence: None,
+            },
             owner: retired.owner,
         }))
     }
@@ -679,4 +920,10 @@ impl<S: Storage> Pool<S> {
         }
         Ok(())
     }
+}
+
+fn next_report_sequence(serial: &mut u64) -> Option<NonZeroU64> {
+    let next = NonZeroU64::new(serial.checked_add(1)?)?;
+    *serial = next.get();
+    Some(next)
 }
