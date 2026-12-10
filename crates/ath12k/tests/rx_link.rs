@@ -1879,34 +1879,60 @@ fn reset_reclaims_pending_return(
 ) -> Result<(), String> {
     use wireless_ath12k::rx_exception::Returns;
     let producer = boot(1)?;
+    let partner = boot(2)?;
     let stride = NonZeroU32::new(64).ok_or("stride")?;
-    let pages = [check(ConversionPage::new(30, nz64(0x10000)?, stride))?];
-    let directory = check(Directory::new(producer, pages.as_slice()))?;
+    let pages_a = [check(ConversionPage::new(30, nz64(0x10000)?, stride))?];
+    let pages_b = [check(ConversionPage::new(31, nz64(0x20000)?, stride))?];
+    let devices = [
+        Device {
+            id: 0,
+            directory: check(Directory::new(producer, pages_a.as_slice()))?,
+        },
+        Device {
+            id: 1,
+            directory: check(Directory::new(partner, pages_b.as_slice()))?,
+        },
+    ];
     let mut links = [None; LINKS];
-    links[5] = Some(Link { device: 0, pdev: 0 });
-    let group = check(routing_fixture::group([Device { id: 0, directory }], links))?;
-    let bank = check(Bank::new(2, 0x0020_0000, nz16(1)?))?;
-    let address = check(bank.address(0, 1))?;
-    let mut states = [State::Vacant; 1];
-    let mut pool = check(Pool::new(producer, bank, 1, &mut states[..]))?;
+    links[5] = Some(Link { device: 1, pdev: 0 });
+    let group = check(routing_fixture::group(devices, links))?;
+    let bank = check(Bank::new(2, 0x0020_0000, nz16(2)?))?;
+    let address = check(bank.address(0, 2))?;
+    let unrelated = check(bank.address(1, 2))?;
+    let mut local_states = [State::Vacant; 2];
+    let mut local = check(Pool::new(producer, bank, 1, &mut local_states[..]))?;
+    let mut states = [State::Vacant; 2];
+    let mut pool = check(Pool::new(partner, bank, 2, &mut states[..]))?;
     let claim = check(pool.claim(arrival(&group, producer, address, 5)?))?;
+    let other = check(pool.claim(arrival(&group, producer, unrelated, 5)?))?;
     let original = pool.states()[0];
+    let other_state = pool.states()[1];
+    // The local bank has the same numeric geometry but a different boot.
+    assert_eq!(
+        local.reclaim_for_recovery(permit, &claim),
+        Err(rx_link::Error::WrongOrigin)
+    );
     let mut queue = check(Returns::new([None, None]))?;
     check(queue.fragment(&mut Some(claim.return_request(Action::ReleaseList))))?;
-    // Fixture: mock reset has excluded all producers and joined pages;
-    // a failed callback must retain the exact return request.
+    // An interrupted callback leaves the actual return pending.
     assert_eq!(
         queue.reconcile_for_recovery(|_| Err("blocked")),
         Err(rx_link::RecoveryError::Claim("blocked"))
     );
     assert!(queue.pending());
-    assert_eq!(pool.states(), &[original]);
-    // Fixture: exact bank and original old claim, before reconstruction.
+    assert_eq!(pool.states(), &[original, other_state]);
+    // A genuine receipt for another claim does not consume this one.
+    assert_eq!(
+        queue.reconcile_for_recovery(|_| pool.reclaim_for_recovery(permit, &other)),
+        Err(rx_link::RecoveryError::Identity)
+    );
+    assert!(queue.pending());
+    assert_eq!(pool.states(), &[original, State::Device]);
+    // The producer's permit may reconcile the partner's original bank.
     check(queue.reconcile_for_recovery(|claim| pool.reclaim_for_recovery(permit, claim)))?;
     assert!(!queue.pending());
-    assert_eq!(pool.states(), &[State::Device]);
-    // After synthetic reconstruction the same slot can be claimed, but
-    // must use a distinct serial, not the original return's identity.
+    assert_eq!(pool.states(), &[State::Device; 2]);
+    assert_eq!(local.states(), &[State::Device; 2]);
     let fresh = check(pool.claim(arrival(&group, producer, address, 5)?))?;
     assert_ne!(pool.states()[0], original);
     check(queue.fragment(&mut Some(fresh.return_request(Action::Idle))))?;

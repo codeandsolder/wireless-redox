@@ -3010,3 +3010,62 @@ without moving the aggregate through the caller: caller 64 B, helper
 1968 B. The scoped adapter retains only the pre-existing 2208 B RX
 admission exception; combined #355 already addresses it. No witness
 entrypoints are committed. The physical recovery remains unqualified.
+
+### Retained destination ownership and common RX refill contract (2026-12-10)
+
+Recovered fa3447ca on d71d5f81 in 668fbc8a, retaining both main's
+calibration receipt paths and the older DMA recovery work. Scoped
+5849439b adds original RxRing, TxRing and ExceptionRing disable, local
+reconciliation and restore. The pair must join every already-detached TX
+retirement with the original upper owner before reconciling shared TX
+pools. RX assembler continuations and numeric pending copies are cleared
+only after the paired producer and shared packet inventory barrier. The
+exception handler returns exact bank claims, including an incomplete
+chain's acquired pending read and unposted return requests, against a
+non-cloneable Reclaimed receipt matching original boot, address and serial.
+Partial reconciliation preserves unjoined claims and never republishes
+old descriptors. Original scratch allocations and bank serials survive.
+No Quiesced witness is constructed; same-boot recovery cannot authorize
+terminal DMA frees. The paired traversal belongs to #355; #243 owns the
+packet pools. Combined 25e0cd03 already incorporates the destination
+methods and routes partner claims to their original bank inventory.
+
+43 focused hosted tests pass (5 dp_poll, 16 firmware_boot, 8 rx_link,
+4 srng_restore, 10 transport), strict Clippy passes after 4514cde6.
+Forced actual ARM64 adapter codegen using temporary entrypoints (not
+committed): 1261 adapter frames, 840 ath12k frames; recovery frames
+at most 416 B, existing standalone rx_skb::admit_packets 2208 B only.
+Validation directory on Asus:
+/home/jan/build/wireless-redox/quality/coordinator-20261205/admissions/wave7-destination-recovery-20261210-2043.
+
+Vendor RX reuse is a separate host-coherent LMAC refill reconstruction,
+not physical host MMIO reset. Matching QSDK host-cmn commit
+4bc763707049adeb4d0161900b86e88cc48af033:
+
+- dp_rings_main.c:4133/4223 invoke architecture deinit/init; dp_be.c:
+  2717/2776 deinitialize/reinitialize original common RXDMA_BUF when
+  dmac_cmn_src_rxbuf_ring_enabled. Both chip-specific HAL attach paths
+  set this true (hal_5332.c:2338, hal_6432.c:2576), returned by
+  hal_api.h:3529 and copied into the SoC features at dp_main.c:14894.
+- Both RXDMA_BUF configurations are LMAC source rings with no host
+  register address (hal_5332.c:2124, hal_6432.c:2303). hal_generic_api.h:
+  188 excludes LMAC from physical disable. hal_srng_setup_idx in
+  hal_srng.c:1873–2094 clears original coherent ring memory, source
+  software cursors, rdptr and LMAC wrptr, skipping physical MMIO init.
+- dp_rx.c:878 republishes the retained in_use RX descriptor mappings
+  with original cookies up to ring capacity, queues excess for deferred
+  retirement and tops up to one third. dp_tx_desc.c:98 cleans original
+  TX owners; dp_mlo.c:1767 limits shared cleanup once per architecture.
+  This is source-level evidence for reconstructing the original refill
+  owner after paired exclusion, not proof of actual firmware producer
+  cessation. Upper/reinjected owner types must be handled individually.
+
+Source snapshots plus SHA256SUMS on Acer:
+/home/jan/firmware/wave7/research/20261210-dbr-sounding/host-cmn/umac-packet-recovery-20261210/.
+Exact dp_rings_main.c 461ec3f18198ce3c8e0b7d358d26feb778fa49e69e7ee8bf1126412c959b1129;
+dp_be.c d34df6565afcedfd500f547ad5123beaa00e7183a31522a2e4f2f67bc9331ed1;
+dp_rx.c f7d06c707b68a173433d7c70fb9b6f19390cd5ac9687078533b3bd937c7cd0f8;
+dp_tx_desc.c 6cd0a723d6d49d59b9d1ac7e2365a965445ca58df747d06f576377fe23ecc55b.
+Handoffs: #355 issuecomment-7599208014, #243 issuecomment-7599495192,
+#355 issuecomment-7599496150. No hardware session; complete same-boot
+recovery and independent terminal isolation remain unqualified.
