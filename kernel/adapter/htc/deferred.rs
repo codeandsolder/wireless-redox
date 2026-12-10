@@ -39,6 +39,8 @@ fn poll(event: Event) -> Option<u8> {
         | Event::ManagementRx { poll_tx_pipe, .. }
         | Event::ManagementTx { poll_tx_pipe, .. }
         | Event::Twt { poll_tx_pipe, .. }
+        | Event::Echo { poll_tx_pipe, .. }
+        | Event::CalibrationVersion { poll_tx_pipe }
         | Event::BeaconStatus { poll_tx_pipe, .. }
         | Event::Radar { poll_tx_pipe, .. }
         | Event::Scan { poll_tx_pipe, .. }
@@ -172,6 +174,12 @@ impl<P: Protocol> Controller<P> {
                 } else if let Some(retired) = management {
                     drop(received.owner);
                     self.deliver_management(retired);
+                } else if matches!(event, Event::Echo { .. } | Event::CalibrationVersion { .. }) {
+                    // Both replies have already been committed to the original
+                    // transport owner. Wake its consumer without delivering a
+                    // second runtime event or retaining the CE packet.
+                    drop(received.owner);
+                    self.kick();
                 } else {
                     let wake = Self::startup_event(event, &received.owner);
                     self.shared

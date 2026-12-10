@@ -125,6 +125,7 @@ pub mod wmi_assoc;
 pub mod wmi_beacon;
 pub mod wmi_calibration;
 pub mod wmi_dfs;
+pub mod wmi_echo;
 pub mod wmi_init;
 pub mod wmi_key;
 pub mod wmi_mgmt;

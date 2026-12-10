@@ -122,6 +122,7 @@ impl htc::Protocol for Protocol {
             | Event::Service { .. }
             | Event::RawHtt(_)
             | Event::Regulatory { .. }
+            | Event::Echo { .. }
             | Event::CalibrationVersion { .. }
             | Event::Discard
             | Event::ManagementRx { .. } => (),
