@@ -10,7 +10,7 @@ use wireless_ath12k::{
     dynamic_link::{
         Error as LinkError, MAX_REMOVAL_BYTES, REMOVE_CMD,
         ap_removal::{ApRemovalRoute, ApRemovalTicket},
-        group_probe::{GroupProbe, ProbeStamp},
+        group_probe::GroupProbe,
     },
     htc::Endpoint,
     platform_lifecycle::{Inventory, MAX_DEVICES},
@@ -505,8 +505,7 @@ fn retire(transport: &mut Transport, endpoint: Endpoint, ticket: ApRemovalTicket
 
 #[derive(Debug, Eq, PartialEq)]
 struct Captured {
-    stamp: ProbeStamp,
-    payload: Vec<u8>,
+    delivery: wireless_ath12k::htc_ingress::Delivery<Vec<u8>>,
 }
 impl Captured {
     fn count(
@@ -515,7 +514,8 @@ impl Captured {
         group: &GroupProbe,
         ticket: ApRemovalTicket,
     ) -> Test<Option<u16>> {
-        check(transport.ap_probe_removal_count(group, &self.stamp, ticket, &self.payload))
+        let observation = check(self.delivery.probe_removals())?.ok_or("probe observation")?;
+        check(transport.ap_probe_removal_count(group, observation, ticket))
     }
 }
 fn probe_removals(
@@ -542,22 +542,26 @@ fn probe_removals(
         }
     }
     let bytes = super::mgmt_owner::rx(endpoint, target.radio.firmware_pdev, 0, &frame, &ancillary)?;
-    let Inbound::ManagementRx(wireless_ath12k::transport::ManagementRx {
-        received, removals, ..
-    }) = check(transport.receive(target.radio.boot, 2, &bytes, None))?
+    let length = check(u16::try_from(bytes.len()))?;
+    let identity = ce_owner::Identity {
+        boot: target.radio.boot,
+        pipe: 2,
+    };
+    let received = super::receive_frame(identity, bytes, length)?;
+    let cpu = check(received.sync(|bytes, _, _| Ok::<_, ce_owner::SyncFailure<_, String>>(bytes)))?;
+    let delivery = check(
+        wireless_ath12k::htc_ingress::receive_runtime(transport, cpu, None, group).into_delivery(),
+    )?;
+    let wireless_ath12k::htc_ingress::Event::ManagementRx { frame: extent, .. } = delivery.event()
     else {
         return Err("missing management event".into());
     };
-    assert_eq!(received.bytes(), &frame);
-    let capture =
-        removals.and_then(|records| records.map_or(Ok(None), |records| group.capture(records)));
-    let payload = check(wireless_ath12k::htc::Frame::parse(&bytes))?.payload;
-    Ok(capture.map(|stamp| {
-        stamp.map(|stamp| Captured {
-            stamp,
-            payload: payload.to_vec(),
-        })
-    }))
+    assert_eq!(extent.bytes(delivery.owner()), Some(frame.as_slice()));
+    match delivery.probe_removals() {
+        Ok(Some(_)) => Ok(Ok(Some(Captured { delivery }))),
+        Ok(None) => Ok(Ok(None)),
+        Err(error) => Ok(Err(error)),
+    }
 }
 
 fn publish_removal(

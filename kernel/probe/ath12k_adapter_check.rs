@@ -393,7 +393,7 @@ mod startup_codegen {
         fn datapath_sink(&self, _: BootIdentity) -> Result<Self::Sink> {
             Ok(Self)
         }
-        fn receive(&self, _: BootIdentity, _: htc_ingress::Event, _: streaming::CpuPacket) {}
+        fn receive(&self, _: BootIdentity, _: htc_ingress::Delivery<streaming::CpuPacket>) {}
         fn management_retired(&self, _: htc::management::Retired) {}
         fn rejected(&self, _: BootIdentity, _: htc_ingress::Error) {}
         fn fault(&self, _: BootIdentity, _: htc::Fault) {}
@@ -775,8 +775,7 @@ mod startup_codegen {
     #[used]
     static AP_PROBE_COUNT: fn(
         &Controller,
-        &wireless_ath12k::htc_ingress::Event,
-        &super::streaming::CpuPacket,
+        &wireless_ath12k::htc_ingress::Delivery<super::streaming::CpuPacket>,
         wireless_ath12k::dynamic_link::ap_removal::ApRemovalTicket,
     ) -> core::result::Result<
         Option<u16>,

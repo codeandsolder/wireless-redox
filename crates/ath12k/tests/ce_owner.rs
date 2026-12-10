@@ -1141,9 +1141,9 @@ fn ingress_retains_only_current_control_ready_and_returns_cpu_owners() -> Result
         let received = receive_frame(identity, frame.clone(), 24)?;
         let cpu =
             check(received.sync(|bytes, _, _| Ok::<_, ce_owner::SyncFailure<_, String>>(bytes)))?;
-        let routed = ingress.receive(cpu, Vec::as_slice, None, &mut group);
-        assert_eq!(routed.result, Err(expected));
-        assert_eq!(routed.owner.len(), 2048);
+        let routed = ingress.receive(cpu, None, &mut group);
+        assert_eq!(routed.result(), Err(expected));
+        assert_eq!(routed.owner().len(), 2048);
     }
     for expected in [
         Ok(Event::ReadyRetained),
@@ -1153,9 +1153,9 @@ fn ingress_retains_only_current_control_ready_and_returns_cpu_owners() -> Result
         let received = receive_frame(PIPE, frame.clone(), 24)?;
         let cpu =
             check(received.sync(|bytes, _, _| Ok::<_, ce_owner::SyncFailure<_, String>>(bytes)))?;
-        let routed = ingress.receive(cpu, Vec::as_slice, None, &mut group);
-        assert_eq!(routed.result, expected);
-        assert_eq!(routed.owner.len(), 2048);
+        let routed = ingress.receive(cpu, None, &mut group);
+        assert_eq!(routed.result(), expected);
+        assert_eq!(routed.owner().len(), 2048);
     }
     assert_eq!(ingress.next_control().err(), Some(Error::Closed));
     Ok(())

@@ -3,7 +3,7 @@
 
 use super::{Binding, Error, Inbound, LinkCommand, Purpose, ScratchFrame, Transport};
 use crate::{
-    dynamic_link::group_probe::{GroupProbe, ProbeStamp},
+    dynamic_link::group_probe::{GroupProbe, ProbeObservation},
     dynamic_link::{
         self, Countdown,
         ap_removal::{ApRemovalRoute, ApRemovalTicket},
@@ -16,23 +16,22 @@ use core::num::NonZeroU64;
 impl Transport {
     /// Consume the original group-stamped probe metadata on the actual
     /// target transport, checking its retained publication epoch. The
-    /// payload must belong to the exact original received packet.
+    /// observation borrows the exact original validated delivery.
     ///
     /// # Errors
     /// Foreign group, origin, or invalid original WMI payload.
     pub fn ap_probe_removal_count(
         &self,
         group: &GroupProbe,
-        captured: &ProbeStamp,
+        captured: ProbeObservation<'_>,
         ticket: ApRemovalTicket,
-        payload: &[u8],
     ) -> Result<Option<u16>, Error> {
         let Some(epoch) = self.ap_removals.publication_epoch(ticket) else {
             return Ok(None);
         };
         let ready = self.radio_ready().ok_or(Error::RadioNotReady)?;
         group
-            .count(captured, &ready, ticket, epoch, payload)
+            .count(captured, &ready, ticket, epoch)
             .map_err(Error::DynamicLink)
     }
 

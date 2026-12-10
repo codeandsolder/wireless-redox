@@ -63,7 +63,7 @@ pub(crate) trait Protocol: Send + Sync + 'static {
     /// RF admission before returning and schedule physical shutdown and
     /// durable journal work outside the ingress lock. No CAC credit follows
     /// from this unsequenced observation.
-    fn receive(&self, boot: BootIdentity, event: Event, packet: CpuPacket);
+    fn receive(&self, boot: BootIdentity, delivery: htc_ingress::Delivery<CpuPacket>);
     /// Original independent management MPDU after its terminal event or
     /// fenced recovery. The packet is CPU-owned; never reenter HIF.
     fn management_retired(&self, retired: management::Retired);
@@ -1865,9 +1865,9 @@ impl<P: Protocol> service::Handler for Controller<P> {
             if self.admission().is_err() {
                 return Err(packet);
             }
-            let received = ingress.receive(packet, CpuPacket::bytes, peers, group);
+            let received = ingress.receive(packet, peers, group);
             let terminal = ingress.is_closed();
-            let management = match received.result {
+            let management = match received.result() {
                 Ok(Event::ManagementTx { completion, .. }) => {
                     Some(self.complete_management(completion))
                 }
@@ -1882,8 +1882,9 @@ impl<P: Protocol> service::Handler for Controller<P> {
                 return None;
             }
         };
-        match received.result {
-            Ok(event) => {
+        match received.into_delivery() {
+            Ok(delivery) => {
+                let event = delivery.event();
                 let poll = match event {
                     Event::Service { poll_tx_pipe, .. }
                     | Event::Key { poll_tx_pipe, .. }
@@ -1901,19 +1902,17 @@ impl<P: Protocol> service::Handler for Controller<P> {
                     _ => None,
                 };
                 if let Event::CalibrationVersion { poll_tx_pipe } = event {
-                    drop(received.owner);
+                    drop(delivery);
                     self.kick();
                     return Some(poll_tx_pipe);
                 }
                 if let Some(retired) = management {
-                    drop(received.owner);
+                    drop(delivery);
                     self.deliver_management(retired);
                     return poll;
                 }
-                let wake = Self::startup_event(event, &received.owner);
-                self.shared
-                    .protocol
-                    .receive(self.shared.boot, event, received.owner);
+                let wake = Self::startup_event(event, delivery.owner());
+                self.shared.protocol.receive(self.shared.boot, delivery);
                 if wake {
                     self.kick();
                 }
@@ -1946,8 +1945,8 @@ impl<P: Protocol> service::Handler for Controller<P> {
                 }
                 poll
             }
-            Err(reason) => {
-                drop(received.owner);
+            Err(htc_ingress::Rejected { owner, reason }) => {
+                drop(owner);
                 if terminal {
                     self.report_fault(Fault::Ingress(reason));
                 } else {

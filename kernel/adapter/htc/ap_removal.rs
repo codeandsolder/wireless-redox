@@ -6,7 +6,6 @@ use wireless_ath12k::{
     dynamic_link::{
         MAX_REMOVAL_BYTES,
         ap_removal::{ApRemovalRoute, ApRemovalTicket},
-        group_probe::ProbeStamp,
     },
     htc_ingress, transport,
 };
@@ -43,38 +42,25 @@ impl<P: Protocol> Controller<P> {
     }
 
     /// Resolve a group-stamped count on the original target transport.
-    /// The event and packet are the exact original received pair, even
-    /// when they originated from a different radio in this physical group.
+    /// The delivery retains the exact validated original received packet,
+    /// even when it originated on a different group radio.
     pub(crate) fn ap_probe_removal_count(
         &self,
-        event: &htc_ingress::Event,
-        packet: &super::CpuPacket,
+        delivery: &htc_ingress::Delivery<super::CpuPacket>,
         ticket: ApRemovalTicket,
     ) -> core::result::Result<Option<u16>, htc_ingress::Error> {
-        let htc_ingress::Event::ManagementRx {
-            removals, payload, ..
-        } = event
+        let Some(captured) = delivery
+            .probe_removals()
+            .map_err(|error| htc_ingress::Error::Transport(transport::Error::DynamicLink(error)))?
         else {
             return Ok(None);
         };
-        let Some(captured): Option<&ProbeStamp> = removals
-            .as_ref()
-            .map_err(|error| htc_ingress::Error::Transport(transport::Error::DynamicLink(*error)))?
-            .as_ref()
-        else {
-            return Ok(None);
-        };
-        let bytes = payload
-            .bytes(packet.bytes())
-            .ok_or(htc_ingress::Error::Transport(
-                transport::Error::DynamicLink(wireless_ath12k::dynamic_link::Error::Wire),
-            ))?;
         self.shared.peers.with_probe(|_, group| {
             let mut ingress = self.shared.ingress.lock();
             self.admission()?;
             ingress
                 .transport_mut()?
-                .ap_probe_removal_count(group, captured, ticket, bytes)
+                .ap_probe_removal_count(group, captured, ticket)
                 .map_err(htc_ingress::Error::Transport)
         })
     }

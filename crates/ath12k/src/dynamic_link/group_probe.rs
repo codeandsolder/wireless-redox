@@ -64,6 +64,20 @@ pub struct ProbeStamp {
     epoch: NonZeroU64,
 }
 
+/// Borrow of a single validated probe delivery, including its original
+/// immutable WMI payload. Only the CE ingress owner can bind the two.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ProbeObservation<'a> {
+    stamp: ProbeStamp,
+    payload: &'a [u8],
+}
+
+impl<'a> ProbeObservation<'a> {
+    pub(crate) const fn new(stamp: ProbeStamp, payload: &'a [u8]) -> Self {
+        Self { stamp, payload }
+    }
+}
+
 /// Original physical group publication clock and acknowledged radio routing.
 ///
 /// Store alongside the existing group peer authority, under its IRQ-safe
@@ -125,7 +139,10 @@ impl GroupProbe {
     ///
     /// # Errors
     /// Foreign or aliased radio, or repeated qualified record.
-    pub fn capture(&mut self, records: ProbeRecords<'_>) -> Result<Option<ProbeStamp>, Error> {
+    pub(crate) fn capture(
+        &mut self,
+        records: ProbeRecords<'_>,
+    ) -> Result<Option<ProbeStamp>, Error> {
         self.bind(records.origin)?;
         let Some(epoch) = NonZeroU64::new(self.epoch) else {
             return Ok(None);
@@ -156,12 +173,12 @@ impl GroupProbe {
     // publication epoch supplied by the actual target transport owner.
     pub(crate) fn count(
         &self,
-        stamp: &ProbeStamp,
+        observation: ProbeObservation<'_>,
         ready: &RadioReady,
         ticket: ApRemovalTicket,
         published: NonZeroU64,
-        payload: &[u8],
     ) -> Result<Option<u16>, Error> {
+        let ProbeObservation { stamp, payload } = observation;
         let target = Origin::from_ready(ready);
         if !self.origins.contains(&Some(stamp.source))
             || !self.origins.contains(&Some(target))

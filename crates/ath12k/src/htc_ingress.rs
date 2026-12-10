@@ -394,10 +394,131 @@ impl Event {
 /// Receive outcome retaining ownership of the completed packet.
 #[derive(Debug)]
 pub struct Received<T> {
-    /// Original packet owner, returned even when validation fails.
+    owner: T,
+    result: Result<Event, Error>,
+}
+
+impl<T> Received<T> {
+    /// Validated disposition or rejection of this exact packet.
+    #[must_use]
+    pub const fn result(&self) -> Result<Event, Error> {
+        self.result
+    }
+
+    /// Borrow the original CPU packet, even on a validation failure.
+    #[must_use]
+    pub const fn owner(&self) -> &T {
+        &self.owner
+    }
+
+    /// Transfer the exact admitted packet and event as a single owner.
+    ///
+    /// # Errors
+    /// Returns the original packet with its validation failure.
+    pub fn into_delivery(self) -> Result<Delivery<T>, Rejected<T>> {
+        match self.result {
+            Ok(event) => Ok(Delivery {
+                owner: self.owner,
+                event,
+            }),
+            Err(reason) => Err(Rejected {
+                owner: self.owner,
+                reason,
+            }),
+        }
+    }
+}
+
+/// A rejected packet remains CPU-owned for disposal or recycling.
+#[derive(Debug)]
+pub struct Rejected<T> {
+    /// Original completed packet.
     pub owner: T,
-    /// Owned receive disposition or rejection reason.
-    pub result: Result<Event, Error>,
+    /// Why the packet was rejected.
+    pub reason: Error,
+}
+
+/// Original validated ingress event and its immutable CPU packet.
+///
+/// The fields are private: an event copied from an earlier delivery cannot
+/// be attached to a different packet. Only validated ingress creates this
+/// owner. Consuming it to recover the packet also discards its event.
+#[derive(Debug, Eq, PartialEq)]
+pub struct Delivery<T> {
+    owner: T,
+    event: Event,
+}
+
+impl<T> Delivery<T> {
+    /// Disposition validated for this exact completed packet.
+    #[must_use]
+    pub const fn event(&self) -> Event {
+        self.event
+    }
+
+    /// Original CPU owner; do not mutate through shared references.
+    #[must_use]
+    pub const fn owner(&self) -> &T {
+        &self.owner
+    }
+
+    /// Recover the packet and discard its associated event.
+    pub fn into_owner(self) -> T {
+        self.owner
+    }
+}
+
+impl<T: AsRef<[u8]>> Delivery<T> {
+    /// Borrow original group-stamped AP probe metadata from this delivery.
+    ///
+    /// # Errors
+    /// Malformed ancillary records, or invalid validated payload extent.
+    pub fn probe_removals(
+        &self,
+    ) -> Result<
+        Option<crate::dynamic_link::group_probe::ProbeObservation<'_>>,
+        crate::dynamic_link::Error,
+    > {
+        let Event::ManagementRx {
+            removals, payload, ..
+        } = self.event
+        else {
+            return Ok(None);
+        };
+        let Some(stamp) = removals? else {
+            return Ok(None);
+        };
+        let bytes = payload
+            .bytes(self.owner.as_ref())
+            .ok_or(crate::dynamic_link::Error::Wire)?;
+        Ok(Some(
+            crate::dynamic_link::group_probe::ProbeObservation::new(stamp, bytes),
+        ))
+    }
+}
+
+/// Dispatch a synchronized CE packet through its existing runtime owner.
+///
+/// The caller serializes the physical group and transport; the original
+/// CPU owner provides its immutable bytes. The event cannot outlive or be
+/// substituted for another packet when consuming a Delivery.
+#[must_use]
+pub fn receive_runtime<T: AsRef<[u8]>>(
+    transport: &mut Transport,
+    packet: CpuReceived<T>,
+    peers: Option<&mut peer::Registry<'_>>,
+    group: &mut crate::dynamic_link::group_probe::GroupProbe,
+) -> Received<T> {
+    let Dispatch { owner, result } = packet.dispatch(
+        transport,
+        T::as_ref,
+        |event| Event::from_inbound(event, group),
+        peers,
+    );
+    Received {
+        owner,
+        result: result.map_err(Error::Completion),
+    }
 }
 
 /// Single-device ingress authority from early ready through runtime closure.
@@ -429,10 +550,9 @@ impl<S: core::ops::DerefMut<Target = TransportSlot>> Ingress<S> {
     /// Retain the synchronized Ready if HIF startup has not yet been
     /// confirmed. Subsequent protocol delivery uses the exact same owner.
     #[must_use = "return the completed packet and dispatch its validated event outside the lock"]
-    pub fn receive<T>(
+    pub fn receive<T: AsRef<[u8]>>(
         &mut self,
         packet: CpuReceived<T>,
-        bytes: impl FnOnce(&T) -> &[u8],
         peers: Option<&mut peer::Registry<'_>>,
         group: &mut crate::dynamic_link::group_probe::GroupProbe,
     ) -> Received<T> {
@@ -448,21 +568,13 @@ impl<S: core::ops::DerefMut<Target = TransportSlot>> Ingress<S> {
             };
         }
         if let Some(transport) = self.transport.get_mut() {
-            let Dispatch { owner, result } = packet.dispatch(
-                transport,
-                bytes,
-                |event| Event::from_inbound(event, group),
-                peers,
-            );
+            let received = receive_runtime(transport, packet, peers, group);
             if transport.control_phase() == ControlPhase::Faulted {
                 self.closed = true;
             }
-            return Received {
-                owner,
-                result: result.map_err(Error::Completion),
-            };
+            return received;
         }
-        self.early(identity, packet, bytes)
+        self.early(identity, packet, T::as_ref)
     }
 
     fn early<T>(
