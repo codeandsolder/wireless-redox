@@ -813,3 +813,348 @@ mod latency {
         Ok(())
     }
 }
+
+mod retention {
+    use super::{CATALOGS, context};
+    use wireless_ath12k::{
+        calibration_cache::{
+            Diagnostic, Error, FcsFailure, Observation, Validity,
+            retention::{
+                Call, CallSite, Diagnostic as Retention, EdpdSave, EdpdSaveSite, EdpdState,
+                Eligibility, EligibilityPath, InputSite, NominalPath, Parameters,
+                RegisterOperation, RestorePath,
+            },
+        },
+        diagnostic_catalog::{Identifier, Profile},
+    };
+
+    // Descriptor export order: all four independent catalogs; final two rows
+    // are WBE-only source sites and have no stock identifiers.
+    const IDS: [[Option<u32>; 4]; 26] = [
+        [Some(3470), Some(3678), Some(3298), Some(3502)],
+        [Some(3477), Some(3685), Some(3304), Some(3508)],
+        [Some(3490), Some(3698), Some(3312), Some(3516)],
+        [Some(3473), Some(3681), Some(3300), Some(3504)],
+        [Some(3474), Some(3682), Some(3301), Some(3505)],
+        [Some(3484), Some(3692), Some(3308), Some(3512)],
+        [Some(3489), Some(3697), Some(3311), Some(3515)],
+        [Some(3478), Some(3686), Some(3305), Some(3509)],
+        [Some(3491), Some(3699), Some(3313), Some(3517)],
+        [Some(3476), Some(3684), Some(3303), Some(3507)],
+        [Some(8454), Some(8718), Some(8077), Some(8334)],
+        [Some(8468), Some(8732), Some(8090), Some(8347)],
+        [Some(8471), Some(8735), Some(8093), Some(8350)],
+        [Some(3475), Some(3683), Some(3302), Some(3506)],
+        [Some(8482), Some(8746), Some(8105), Some(8362)],
+        [Some(4058), Some(4266), Some(3214), Some(3418)],
+        [Some(4059), Some(4267), Some(3215), Some(3419)],
+        [Some(3464), Some(3672), Some(3292), Some(3496)],
+        [Some(3466), Some(3674), Some(3294), Some(3498)],
+        [Some(3472), Some(3680), Some(3299), Some(3503)],
+        [Some(8485), Some(8749), Some(8108), Some(8365)],
+        [Some(8480), Some(8744), Some(8103), Some(8360)],
+        [Some(8483), Some(8747), Some(8106), Some(8363)],
+        [Some(8484), Some(8748), Some(8107), Some(8364)],
+        [None, None, Some(3297), Some(3501)],
+        [None, None, Some(8101), Some(8358)],
+    ];
+
+    #[derive(Clone, Copy)]
+    struct Catalog {
+        profile: Profile,
+        index: usize,
+        embedded: bool,
+    }
+
+    impl Catalog {
+        fn id(self, site: usize) -> Result<Identifier, Error> {
+            let number = IDS[site][self.index].ok_or(Error::UnknownIdentifier)?;
+            Ok(if self.embedded {
+                Identifier::EmbeddedOrdinal(number)
+            } else {
+                Identifier::DictionaryId(number)
+            })
+        }
+
+        fn decode(self, site: usize, words: &[u32]) -> Result<Diagnostic, Error> {
+            let ctx = context(self.profile.chip());
+            let identifier = self.id(site)?;
+            let observation = Observation::decode(self.profile, identifier, ctx, words)?;
+            assert_eq!(observation.profile, self.profile);
+            assert_eq!(observation.context, ctx);
+            assert_eq!(observation.identifier, identifier);
+            Ok(observation.diagnostic)
+        }
+    }
+
+    fn catalogs(mut test: impl FnMut(Catalog) -> Result<(), Error>) -> Result<(), Error> {
+        for (index, (chip, digest, embedded, _)) in CATALOGS.into_iter().enumerate() {
+            let profile =
+                Profile::from_digest(chip, digest).map_err(|_| Error::UnknownIdentifier)?;
+            test(Catalog {
+                profile,
+                index,
+                embedded,
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn exact_namespace_and_descriptor_shapes() -> Result<(), Error> {
+        catalogs(|catalog| {
+            let counts = [
+                2,
+                2,
+                2,
+                6,
+                7,
+                if catalog.embedded { 7 } else { 8 },
+                6,
+                4,
+                4,
+                2,
+                1,
+                1,
+                1,
+                1,
+                1,
+                8,
+                8,
+                1,
+                1,
+                1,
+                6,
+                2,
+                3,
+                4,
+                6,
+                5,
+            ];
+            for (site, count) in counts.into_iter().enumerate() {
+                let Some(number) = IDS[site][catalog.index] else {
+                    assert_eq!(
+                        catalog.decode(site, &[0; 8][..count]),
+                        Err(Error::UnknownIdentifier)
+                    );
+                    continue;
+                };
+                for len in 0..=9 {
+                    let result = catalog.decode(site, &[0; 9][..len]);
+                    if len == count {
+                        assert!(result.is_ok(), "site {site}: {result:?}");
+                    } else {
+                        assert_eq!(result, Err(Error::ArgumentCount));
+                    }
+                }
+                let wrong = if catalog.embedded {
+                    Identifier::DictionaryId(number)
+                } else {
+                    Identifier::EmbeddedOrdinal(number)
+                };
+                assert_eq!(
+                    Observation::decode(
+                        catalog.profile,
+                        wrong,
+                        context(catalog.profile.chip()),
+                        &[0; 9][..count]
+                    ),
+                    Err(Error::UnknownIdentifier)
+                );
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn result_and_call_sites_distinguish_absence_and_raw_failure() -> Result<(), Error> {
+        catalogs(|catalog| {
+            for (site, operation) in [
+                (0, RegisterOperation::Save),
+                (1, RegisterOperation::Restore),
+                (2, RegisterOperation::HomeRestore),
+            ] {
+                assert_eq!(
+                    catalog.decode(site, &[u32::MAX, 75])?,
+                    Diagnostic::Retention(Retention::RegisterResult {
+                        operation,
+                        result: -1,
+                        duration_raw: 75,
+                    })
+                );
+            }
+            let words = [0x8000_0007, 9, 0, 3, u32::MAX, 42, u32::MAX, 600];
+            let parameters = Parameters {
+                chain_mask: 0x8000_0007,
+                index: 9,
+                save: Validity::Zero,
+                restore: Validity::Other(3),
+                group: -1,
+                switch_profile: 42,
+            };
+            for (site, source, len, result, duration_raw) in [
+                (3, CallSite::EdpdRestore, 6, None, None),
+                (4, CallSite::RestoreReturn, 7, Some(-1), None),
+                (
+                    5,
+                    CallSite::HomeSave,
+                    if catalog.embedded { 7 } else { 8 },
+                    Some(-1),
+                    if catalog.embedded { None } else { Some(600) },
+                ),
+                (6, CallSite::HomeRestore, 6, None, None),
+            ] {
+                assert_eq!(
+                    catalog.decode(site, &words[..len])?,
+                    Diagnostic::Retention(Retention::Call(Call {
+                        site: source,
+                        parameters,
+                        result,
+                        duration_raw,
+                    }))
+                );
+            }
+            if catalog.embedded {
+                assert_eq!(
+                    catalog.decode(24, &words[..6])?,
+                    Diagnostic::Retention(Retention::Call(Call {
+                        site: CallSite::Save,
+                        parameters,
+                        result: None,
+                        duration_raw: None,
+                    }))
+                );
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn rejected_restore_and_nominal_paths_preserve_original_evidence() -> Result<(), Error> {
+        catalogs(|catalog| {
+            for (site, path) in [(7, RestorePath::Normal), (8, RestorePath::Home)] {
+                assert_eq!(
+                    catalog.decode(site, &[3, 42, u32::MAX, 7])?,
+                    Diagnostic::Retention(Retention::InvalidRestore {
+                        path,
+                        phy: 3,
+                        switch_profile: 42,
+                        slot: -1,
+                        saved: Validity::Other(7),
+                    })
+                );
+            }
+            assert_eq!(
+                catalog.decode(9, &[3, 42])?,
+                Diagnostic::Retention(Retention::RestoreFailure {
+                    phy: 3,
+                    switch_profile: 42,
+                })
+            );
+            for (site, path) in [
+                (10, NominalPath::Emlsr),
+                (11, NominalPath::Channel),
+                (12, NominalPath::RetentionChannel),
+            ] {
+                assert_eq!(
+                    catalog.decode(site, &[u32::MAX])?,
+                    Diagnostic::Retention(Retention::Nominal { path, result: -1 })
+                );
+            }
+            for (site, state) in [(13, EdpdState::Restore), (14, EdpdState::Clear)] {
+                assert_eq!(
+                    catalog.decode(site, &[7])?,
+                    Diagnostic::Retention(Retention::Edpd {
+                        state,
+                        value: Validity::Other(7)
+                    })
+                );
+            }
+            for (site, source) in [(15, EdpdSaveSite::Save), (16, EdpdSaveSite::End)] {
+                assert_eq!(
+                    catalog.decode(site, &[5, 6, 1, 0, 7, 8, 9, u32::MAX])?,
+                    Diagnostic::Retention(Retention::EdpdSave(EdpdSave {
+                        site: source,
+                        chain_mask: 5,
+                        index: 6,
+                        save: Validity::One,
+                        restore: Validity::Zero,
+                        group: 7,
+                        module: 8,
+                        slot: 9,
+                        saved: Validity::Other(-1),
+                    }))
+                );
+            }
+            for (site, source) in [
+                (17, InputSite::DtimSave),
+                (18, InputSite::S2wSave),
+                (19, InputSite::S2wRestore),
+            ] {
+                assert_eq!(
+                    catalog.decode(site, &[1])?,
+                    Diagnostic::Retention(Retention::Input {
+                        site: source,
+                        value: Validity::One
+                    })
+                );
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn eligibility_and_scan_rejections_do_not_imply_completion() -> Result<(), Error> {
+        catalogs(|catalog| {
+            let eligibility = Eligibility {
+                path: EligibilityPath::Channel {
+                    home_channel: Validity::Other(9),
+                },
+                phy: 3,
+                enable_mask: 0x8000_0001,
+                slot: 7,
+                saved_index: 8,
+                saved: Validity::Zero,
+            };
+            let words = [3, 0x8000_0001, 7, 8, 0, 9];
+            assert_eq!(
+                catalog.decode(20, &words)?,
+                Diagnostic::Retention(Retention::Eligible(eligibility))
+            );
+            if catalog.embedded {
+                assert_eq!(
+                    catalog.decode(25, &words[..5])?,
+                    Diagnostic::Retention(Retention::Eligible(Eligibility {
+                        path: EligibilityPath::Dtim,
+                        ..eligibility
+                    }))
+                );
+            }
+            assert_eq!(
+                catalog.decode(21, &[1, u32::MAX])?,
+                Diagnostic::Retention(Retention::HomeFlags {
+                    home_channel: Validity::One,
+                    home2: Validity::Other(-1),
+                })
+            );
+            assert_eq!(
+                catalog.decode(22, &[3, 1, 0])?,
+                Diagnostic::FcsFailure(FcsFailure::AgileScan {
+                    phy: 3,
+                    scan: Validity::One,
+                    reload_ini: Validity::Zero,
+                })
+            );
+            assert_eq!(
+                catalog.decode(23, &[3, 0, 7, u32::MAX])?,
+                Diagnostic::FcsFailure(FcsFailure::Scan {
+                    phy: 3,
+                    scan: Validity::Zero,
+                    tpc: Validity::Other(7),
+                    reload_ini: Validity::Other(-1),
+                })
+            );
+            Ok(())
+        })
+    }
+}
