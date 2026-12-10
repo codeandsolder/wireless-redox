@@ -8,7 +8,7 @@
 //! returns HTC credits. A new boot identity requires actual device quiescence.
 
 use crate::{
-    clock_telemetry::{self, MloOffset, Origin, ReceivedOffset},
+    clock_telemetry::{self, MloOffset, Origin, ReceivedOffset, ReceivedSnapshot},
     dp_lmac,
     htc::{self, ConnectRequest, ConnectResponse, Endpoint, Header, Ready, Service, Trailer},
     htt, key_program, mgmt_tx, peer,
@@ -608,6 +608,13 @@ pub enum Inbound<'a> {
         report: Result<ReceivedOffset, clock_telemetry::Error>,
         /// Transmit pipe to poll when the notification used HTC.
         poll_tx_pipe: Option<u8>,
+    },
+    /// Original WMI snapshot, not a VDEV command receipt or a clock sample.
+    ClockSnapshot {
+        /// Raw snapshot evidence or its local decoding error.
+        report: Result<ReceivedSnapshot, clock_telemetry::Error>,
+        /// Transmit pipe to poll after delivery.
+        poll_tx_pipe: u8,
     },
     /// Raw HTT payload on the data receive path.
     RawHtt(&'a [u8]),
@@ -3154,6 +3161,10 @@ impl Transport {
                     wmi::MessageId::REG_CHAN_LIST_EXT => {
                         return self.accept_regulatory(binding, frame);
                     }
+                    id if id.get() == clock_telemetry::SNAPSHOT_EVENT_ID => {
+                        self.apply_credits(frame.trailer)?;
+                        return Ok(self.snapshot_event(endpoint, binding, frame.payload));
+                    }
                     wmi::MessageId::RADAR_DETECTED => {
                         return self.accept_radar(endpoint, binding, frame);
                     }
@@ -3190,18 +3201,37 @@ impl Transport {
         if bytes.first() != Some(&clock_telemetry::MLO_OFFSET_ID) {
             return None;
         }
-        // Unsolicited observations can arrive during an unrelated command.
-        // Control-lane reservations must not erase the acknowledged radio.
-        let origin = self
-            .radio_ready
-            .as_ref()
-            .map_or(Origin::Boot(self.boot), |ready| {
-                Origin::Radio(ready.radio())
-            });
         Some(Inbound::MloOffset {
-            report: MloOffset::parse(bytes).map(|report| ReceivedOffset::new(origin, report)),
+            report: MloOffset::parse(bytes)
+                .map(|report| ReceivedOffset::new(self.timing_origin(None), report)),
             poll_tx_pipe,
         })
+    }
+
+    fn timing_origin(&self, wmi_endpoint: Option<Endpoint>) -> Origin {
+        // Unsolicited observations can arrive during an unrelated command.
+        // Control-lane reservations must not erase the acknowledged radio.
+        // An event on a different WMI endpoint is only boot-bound.
+        self.radio_ready
+            .as_ref()
+            .filter(|ready| wmi_endpoint.is_none_or(|endpoint| endpoint == ready.plan().endpoint()))
+            .map_or(Origin::Boot(self.boot), |ready| {
+                Origin::Radio(ready.radio())
+            })
+    }
+
+    fn snapshot_event<'a>(
+        &self,
+        endpoint: Endpoint,
+        binding: Binding,
+        bytes: &'a [u8],
+    ) -> Inbound<'a> {
+        let origin = self.timing_origin(Some(endpoint));
+        Inbound::ClockSnapshot {
+            report: clock_telemetry::Snapshot::parse(bytes)
+                .map(|snapshot| ReceivedSnapshot::new(origin, endpoint, snapshot)),
+            poll_tx_pipe: binding.tx_pipe,
+        }
     }
 
     fn accept_regulatory<'a>(

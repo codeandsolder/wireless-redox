@@ -9,7 +9,7 @@
 use crate::{
     ce_owner::{self, CpuReceived, Dispatch, Identity},
     ce_profile,
-    clock_telemetry::{self, ReceivedOffset},
+    clock_telemetry::{self, ReceivedOffset, ReceivedSnapshot},
     firmware_boot::{self, Boot},
     htc::{self, Endpoint, Service},
     mgmt_tx, peer, qmi_session,
@@ -188,6 +188,13 @@ pub enum Event {
         /// Transmit pipe to poll when the notification used HTC.
         poll_tx_pipe: Option<u8>,
     },
+    /// Original WMI snapshot, not a lifecycle receipt or qualified sample.
+    ClockSnapshot {
+        /// Original raw snapshot and transport ingress, or local decoding error.
+        report: Result<ReceivedSnapshot, clock_telemetry::Error>,
+        /// Transmit pipe to poll after delivery.
+        poll_tx_pipe: u8,
+    },
     /// Raw HTT payload extent within the returned packet.
     RawHtt(Extent),
     /// Frame consumed without further protocol dispatch.
@@ -282,6 +289,13 @@ impl Event {
                 report,
                 poll_tx_pipe,
             } => Self::MloOffset {
+                report,
+                poll_tx_pipe,
+            },
+            Inbound::ClockSnapshot {
+                report,
+                poll_tx_pipe,
+            } => Self::ClockSnapshot {
                 report,
                 poll_tx_pipe,
             },

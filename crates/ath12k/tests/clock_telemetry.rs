@@ -4,7 +4,8 @@ use core::num::{NonZeroU16, NonZeroU64};
 use wireless_ath12k::{
     clock_telemetry::{
         Binding, Error, Interpretation, MloOffset, OffsetEncoding, OffsetSense, Origin,
-        PacketBinding, PacketEvidence, PacketField, ReceivedOffset, Selector,
+        PacketBinding, PacketEvidence, PacketField, ReceivedOffset, Selector, Snapshot,
+        SnapshotCounters, SnapshotMode,
     },
     htt,
     monitor_telemetry::{Common, Report, Start, Timing, USERS, User},
@@ -537,5 +538,92 @@ fn completion_fields_require_original_format_and_qualified_counter_extension() -
         ..domain
     };
     assert!(PacketBinding::new(ingress(), radio(), PacketField::TqmCompletion, host).is_err());
+    Ok(())
+}
+
+// Independent byte fixture transcribed from the recovered WMI event layout.
+// Values are deliberately asymmetric, and unknown fields are nonzero.
+const SNAPSHOT: [u8; 64] = [
+    0x05, 0x50, 0x00, 0xab, 0x38, 0x00, 0x8b, 0x01, 0x12, 0, 0, 0, 0x78, 0x56, 0x34, 0x12, 0xef,
+    0xcd, 0xab, 0x90, 0x67, 0x45, 0x23, 0x01, 0x10, 0x32, 0x54, 0x76, 0x03, 0, 0, 0, 0x44, 0x33,
+    0x22, 0x11, 0x02, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x22, 0x33, 0x44, 0x88, 0x77, 0x66, 0x55, 0x04,
+    0x03, 0x02, 0x01, 0x08, 0x07, 0x06, 0x05, 0x80, 0, 0, 0,
+];
+
+#[test]
+fn explicit_snapshot_preserves_raw_words_and_counter_width() -> TestResult {
+    let report = checked(Snapshot::parse(&SNAPSHOT))?;
+    assert_eq!(report.header().id.get(), 0x5005);
+    assert_eq!(report.header().upper, 0xab);
+    assert_eq!(report.vdev(), 0x12);
+    assert_eq!(report.tsf_id(), 3);
+    assert_eq!(report.mac_id(), 2);
+    assert_eq!(report.mode(), SnapshotMode::Explicit);
+    assert_eq!(
+        report.counters(),
+        Some(SnapshotCounters::Explicit {
+            tsf: 0x90ab_cdef_1234_5678,
+            qtimer: 0x7654_3210_0123_4567,
+        })
+    );
+    assert_eq!(report.tqm_bits(), 0x0506_0708_0102_0304);
+    assert_eq!(report.hardware_state(), 0x80);
+    assert_eq!(report.words()[6], 0x1122_3344);
+    assert_eq!(report.words()[9..11], [0x4433_2211, 0x5566_7788]);
+    Ok(())
+}
+
+#[test]
+fn automatic_snapshot_never_invents_high_words_or_validity() -> TestResult {
+    let mut bytes = SNAPSHOT;
+    bytes[40] = 1;
+    let inconsistent = checked(Snapshot::parse(&bytes))?;
+    assert_eq!(inconsistent.mode(), SnapshotMode::Automatic);
+    assert_eq!(inconsistent.counters(), None);
+    bytes[16..20].fill(0);
+    bytes[24..28].fill(0);
+    let automatic = checked(Snapshot::parse(&bytes))?;
+    assert_eq!(
+        automatic.counters(),
+        Some(SnapshotCounters::Automatic {
+            tsf: 0x1234_5678,
+            qtimer: 0x0123_4567,
+        })
+    );
+    assert_eq!(automatic.tqm_bits(), inconsistent.tqm_bits());
+    assert_eq!(automatic.hardware_state(), inconsistent.hardware_state());
+    bytes[40] = 2;
+    let unknown = checked(Snapshot::parse(&bytes))?;
+    assert_eq!(unknown.mode(), SnapshotMode::Unknown(2));
+    assert_eq!(unknown.counters(), None);
+    Ok(())
+}
+
+#[test]
+fn snapshot_requires_unambiguous_complete_fixed_record() -> TestResult {
+    for len in 0..SNAPSHOT.len() {
+        assert!(Snapshot::parse(&SNAPSHOT[..len]).is_err());
+    }
+    let mut bytes = SNAPSHOT;
+    bytes[0] = 0x06;
+    assert_eq!(Snapshot::parse(&bytes), Err(Error::Message));
+    bytes = SNAPSHOT;
+    bytes[6] = 0x8c;
+    assert_eq!(Snapshot::parse(&bytes), Err(Error::Record));
+    let mut duplicate = SNAPSHOT.to_vec();
+    duplicate.extend_from_slice(&SNAPSHOT[4..]);
+    assert_eq!(Snapshot::parse(&duplicate), Err(Error::Record));
+    let mut short = SNAPSHOT[..60].to_vec();
+    short[4] = 52;
+    assert_eq!(Snapshot::parse(&short), Err(Error::Length));
+    let mut long = SNAPSHOT.to_vec();
+    long.extend_from_slice(&[0; 4]);
+    long[4] = 60;
+    assert_eq!(Snapshot::parse(&long), Err(Error::Length));
+    let mut extra = SNAPSHOT.to_vec();
+    extra.extend_from_slice(&[4, 0, 0xfe, 0, 1, 2, 3, 4]);
+    assert_eq!(Snapshot::parse(&extra), Snapshot::parse(&SNAPSHOT));
+    extra.push(0);
+    assert!(matches!(Snapshot::parse(&extra), Err(Error::Wmi(_))));
     Ok(())
 }

@@ -5,7 +5,7 @@
 //! signedness, direction, correction and measurement uncertainty must be
 //! established for the running firmware before any sample is admitted.
 
-use crate::{monitor_telemetry, transport, wbm};
+use crate::{htc::Endpoint, monitor_telemetry, transport, wbm, wmi};
 use core::num::NonZeroU16;
 use wireless_mac80211::{
     clock_correlation::{
@@ -16,10 +16,19 @@ use wireless_mac80211::{
 
 /// Target-to-host MLO timestamp offset indication identifier.
 pub const MLO_OFFSET_ID: u8 = 0x28;
+/// Firmware TSF/QTimer capture event, in the WMI receive direction.
+pub const SNAPSHOT_EVENT_ID: u32 = 0x5005;
+/// Firmware service advertising TSF synchronization support, not qualification.
+pub const SNAPSHOT_SERVICE: u16 = 372;
+const SNAPSHOT_TAG: wmi::Tag = wmi::Tag(0x18b);
 
 /// Timing wire or qualification failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Malformed WMI message or TLV sequence.
+    Wmi(wmi::Error),
+    /// Missing or repeated fixed snapshot record.
+    Record,
     /// The fixed-size firmware report has the wrong length.
     Length,
     /// The payload is not an MLO timing indication.
@@ -170,6 +179,186 @@ impl ReceivedOffset {
     #[must_use = "retain the original timing evidence"]
     pub const fn report(self) -> MloOffset {
         self.report
+    }
+}
+
+/// Width of the original TSF/QTimer snapshot, not an inferred counter width.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SnapshotCounters {
+    /// Explicit capture constructor provides both low and high words.
+    Explicit {
+        /// Original TSF counter bits.
+        tsf: u64,
+        /// Original `QTimer` counter bits.
+        qtimer: u64,
+    },
+    /// Automatic constructor provides only the low words.
+    Automatic {
+        /// Unextended TSF low word.
+        tsf: u32,
+        /// Unextended `QTimer` low word.
+        qtimer: u32,
+    },
+}
+
+/// Original snapshot constructor discriminator.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SnapshotMode {
+    /// Explicit capture event.
+    Explicit,
+    /// Automatic low-word report.
+    Automatic,
+    /// Unqualified constructor or firmware extension.
+    Unknown(u32),
+}
+
+/// Fixed firmware WMI TSF/QTimer/TQM snapshot. No counter rate, simultaneity,
+/// clock-domain relationship or validity of the hardware state bit is assumed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Snapshot {
+    header: wmi::Header,
+    words: [u32; 14],
+}
+
+impl Snapshot {
+    /// Decode exactly one 56-byte fixed record in the complete WMI event.
+    /// Unknown independent TLVs do not change the fixed record's interpretation.
+    ///
+    /// # Errors
+    /// Malformed message, wrong event ID, absent/repeated record or wrong size.
+    pub fn parse(bytes: &[u8]) -> Result<Self, Error> {
+        let message = wmi::Message::parse(bytes).map_err(Error::Wmi)?;
+        if message.header.id.get() != SNAPSHOT_EVENT_ID {
+            return Err(Error::Message);
+        }
+        let mut records = message.tlvs.iter().filter(|tlv| tlv.tag == SNAPSHOT_TAG);
+        let value: &[u8; 56] = records
+            .next()
+            .ok_or(Error::Record)?
+            .value
+            .try_into()
+            .map_err(|_| Error::Length)?;
+        if records.next().is_some() {
+            return Err(Error::Record);
+        }
+        let mut words = [0; 14];
+        for (word, chunk) in words.iter_mut().zip(value.as_chunks::<4>().0) {
+            *word = u32::from_le_bytes(*chunk);
+        }
+        Ok(Self {
+            header: message.header,
+            words,
+        })
+    }
+
+    /// Original WMI header including the independent upper byte.
+    #[must_use = "retain the original WMI evidence"]
+    pub const fn header(self) -> wmi::Header {
+        self.header
+    }
+
+    /// All original fixed record words, including unknown words and flags.
+    #[must_use = "retain the original snapshot evidence"]
+    pub const fn words(self) -> [u32; 14] {
+        self.words
+    }
+
+    /// Firmware virtual-device selector, not a host VIF incarnation.
+    #[must_use = "retain the firmware routing evidence"]
+    pub const fn vdev(self) -> u32 {
+        self.words[0]
+    }
+
+    /// Original firmware TSF selector.
+    #[must_use = "retain the firmware routing evidence"]
+    pub const fn tsf_id(self) -> u32 {
+        self.words[5]
+    }
+
+    /// Original firmware MAC selector.
+    #[must_use = "retain the firmware routing evidence"]
+    pub const fn mac_id(self) -> u32 {
+        self.words[7]
+    }
+
+    /// Original explicit/automatic discriminator.
+    #[must_use = "retain the original snapshot width"]
+    pub const fn mode(self) -> SnapshotMode {
+        match self.words[8] {
+            0 => SnapshotMode::Explicit,
+            1 => SnapshotMode::Automatic,
+            other => SnapshotMode::Unknown(other),
+        }
+    }
+
+    /// Return the original TSF/QTimer widths for the recovered constructors.
+    /// Unknown modes or automatic reports with nonzero highs remain raw only.
+    #[must_use = "do not manufacture high words for automatic snapshots"]
+    pub const fn counters(self) -> Option<SnapshotCounters> {
+        match self.mode() {
+            SnapshotMode::Explicit => Some(SnapshotCounters::Explicit {
+                tsf: (self.words[2] as u64) << 32 | self.words[1] as u64,
+                qtimer: (self.words[4] as u64) << 32 | self.words[3] as u64,
+            }),
+            SnapshotMode::Automatic if self.words[2] == 0 && self.words[4] == 0 => {
+                Some(SnapshotCounters::Automatic {
+                    tsf: self.words[1],
+                    qtimer: self.words[3],
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Raw TQM words, without a validity or simultaneous-capture assertion.
+    #[must_use = "retain raw TQM evidence without interpreting validity"]
+    pub const fn tqm_bits(self) -> u64 {
+        (self.words[12] as u64) << 32 | self.words[11] as u64
+    }
+
+    /// Original hardware-state-derived word; not a validity predicate.
+    #[must_use = "retain the unqualified hardware state"]
+    pub const fn hardware_state(self) -> u32 {
+        self.words[13]
+    }
+}
+
+/// Snapshot from the original admitted WMI endpoint. A firmware VDEV or MAC
+/// selector cannot establish a host interface incarnation or a request receipt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReceivedSnapshot {
+    origin: Origin,
+    endpoint: Endpoint,
+    snapshot: Snapshot,
+}
+
+impl ReceivedSnapshot {
+    /// Bind original wire evidence to its independently established ingress.
+    #[must_use = "retain snapshot provenance"]
+    pub const fn new(origin: Origin, endpoint: Endpoint, snapshot: Snapshot) -> Self {
+        Self {
+            origin,
+            endpoint,
+            snapshot,
+        }
+    }
+
+    /// Actual ingress boot or acknowledged physical radio.
+    #[must_use = "retain snapshot provenance"]
+    pub const fn origin(self) -> Origin {
+        self.origin
+    }
+
+    /// Actual negotiated WMI receive endpoint.
+    #[must_use = "retain snapshot provenance"]
+    pub const fn endpoint(self) -> Endpoint {
+        self.endpoint
+    }
+
+    /// Original firmware snapshot, not a correlated clock sample.
+    #[must_use = "retain snapshot provenance"]
+    pub const fn snapshot(self) -> Snapshot {
+        self.snapshot
     }
 }
 

@@ -5268,3 +5268,125 @@ fn htt_clock_observations_preserve_acknowledged_radio_during_commands() -> Resul
     assert_eq!(transport.control_phase(), transport::ControlPhase::Awaiting);
     Ok(())
 }
+
+#[test]
+fn wmi_snapshots_preserve_origin_credits_and_unrelated_control() -> Result<(), String> {
+    use wireless_ath12k::{
+        clock_telemetry::{self, Origin, ReceivedSnapshot, Snapshot},
+        htt::MetadataVersion,
+    };
+    let (mut transport, htt) = radio_initialized()?;
+    let ready = transport.radio_ready().ok_or("acknowledged radio")?;
+    let primary = ready.plan().endpoint();
+    let radio = ready.radio();
+    let pending = check(transport.prepare_htt_version(MetadataVersion::V2))?;
+    let mut report = [0; 64];
+    report[..8].copy_from_slice(&[5, 0x50, 0, 0x7f, 56, 0, 0x8b, 1]);
+    // The WMI VDEV and MAC words cannot establish a VIF or MAC identity.
+    report[8] = 99;
+    report[36] = 7;
+    let expected = ReceivedSnapshot::new(
+        Origin::Radio(radio),
+        primary,
+        check(Snapshot::parse(&report))?,
+    );
+    let before = transport.available(primary);
+    for payload in [&report[..], &report[..63]] {
+        let expected = if payload.len() == 64 {
+            Ok(expected)
+        } else {
+            Err(clock_telemetry::Error::Wmi(
+                wireless_ath12k::wmi::Error::TruncatedValue {
+                    tag: wireless_ath12k::wmi::Tag(0x18b),
+                    declared: 56,
+                    remaining: 55,
+                },
+            ))
+        };
+        let mut frame = vec![
+            primary.get(),
+            2,
+            u8::try_from(payload.len() + 8).map_err(|e| e.to_string())?,
+            0,
+            8,
+            0,
+            0,
+            0,
+        ];
+        frame.extend_from_slice(payload);
+        frame.extend_from_slice(&[1, 4, 0, 0, primary.get(), 2, 0, 0]);
+        let length = u16::try_from(frame.len()).map_err(|e| e.to_string())?;
+        let cpu = check(
+            receive_frame(Identity { pipe: 2, ..PIPE }, frame, length)?
+                .sync(|owner, _, _| Ok::<_, ce_owner::SyncFailure<_, String>>(owner)),
+        )?;
+        let delivered = cpu.dispatch(
+            &mut transport,
+            Vec::as_slice,
+            |event| {
+                assert_eq!(
+                    event,
+                    transport::Inbound::ClockSnapshot {
+                        report: expected,
+                        poll_tx_pipe: HTC_PIPE.pipe,
+                    }
+                )
+            },
+            None,
+        );
+        check(delivered.result)?;
+        assert_eq!(delivered.owner.len(), 2048);
+        assert_eq!(transport.control_phase(), transport::ControlPhase::Prepared);
+    }
+    assert_eq!(transport.available(primary), before + 4);
+    check(transport.published(pending.into_reservation(), None))?;
+    assert_eq!(transport.control_phase(), transport::ControlPhase::Awaiting);
+    let wrapped = wmi_fixture::htc_event(primary, &report)?;
+    assert_eq!(
+        check(transport.receive(PIPE.boot, 2, &wrapped, None))?,
+        transport::Inbound::ClockSnapshot {
+            report: Ok(expected),
+            poll_tx_pipe: HTC_PIPE.pipe,
+        }
+    );
+    assert_eq!(
+        transport.receive(STALE.boot, 2, &wrapped, None),
+        Err(transport::Error::WrongBoot)
+    );
+    assert_eq!(
+        transport.receive(PIPE.boot, 1, &wrapped, None),
+        Err(transport::Error::WrongPipe)
+    );
+    let unrelated = wmi_fixture::htc_event(htt, &report)?;
+    assert!(matches!(
+        check(transport.receive(PIPE.boot, 1, &unrelated, None))?,
+        transport::Inbound::Service {
+            service: Service::HTT,
+            ..
+        }
+    ));
+    assert_eq!(transport.control_phase(), transport::ControlPhase::Awaiting);
+
+    Ok(())
+}
+
+#[test]
+fn wmi_snapshots_before_radio_ack_are_only_boot_bound() -> Result<(), String> {
+    use wireless_ath12k::clock_telemetry::{Origin, ReceivedSnapshot, Snapshot};
+    let mut report = [0; 64];
+    report[..8].copy_from_slice(&[5, 0x50, 0, 0x7f, 56, 0, 0x8b, 1]);
+    let (mut early, primary) = htc_transport(PIPE.boot, HTC_PIPE.pipe)?;
+    let wrapped = wmi_fixture::htc_event(primary, &report)?;
+    assert_eq!(
+        check(early.receive(PIPE.boot, 2, &wrapped, None))?,
+        transport::Inbound::ClockSnapshot {
+            report: Ok(ReceivedSnapshot::new(
+                Origin::Boot(PIPE.boot),
+                primary,
+                check(Snapshot::parse(&report))?,
+            )),
+            poll_tx_pipe: HTC_PIPE.pipe,
+        }
+    );
+    Ok(())
+}
