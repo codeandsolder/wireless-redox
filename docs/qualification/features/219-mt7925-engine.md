@@ -2420,3 +2420,119 @@ New capture SHA256 (snapshot, conditions, RXD, qualification JSON):
 
 35 focused tests and strict affected Clippy passed, format and diff
 checks clean. No calibrated correction or production exposure.
+
+### Independent AX200 responder measurements and sparse native burst
+
+2026-12-10, Asus AX200 firmware 77.563a6e92.0 cc-a0-77.ucode
+(decompressed SHA256 1866a58a1daee56b120362122d5f7548b443b53d33f2558a7e4407d58fd27dab).
+The firmware command-version TLV declares location responder config
+0x08:04 v9 and MCSI notification 0x08:fe v3. The actual original
+32-byte responder configuration was captured via iwlwifi_dev_hcmd.
+The documented MCSI valid bit 9 and enable flag bit 2 were applied
+through send_hcmd, with every other field preserved; the original flag
+was restored explicitly. Both radios and connections restored and
+leases released after each trial. The first two setup attempts stopped
+before issuing the debug command because perf intentionally terminated
+with status 143; the capture helper now handles that outcome and
+rejects lost trace records.
+
+Actual v3 responder payload is 2296 bytes, unlike the older kernel
+header. Observed fields: dialog at 8 and 0x38, role at 9 (1),
+peer at 12:18, AP at 18:24, raw u32 counters at 0xa8/0xac,
+turnaround ps at 0x11c. The latter is exactly the on-air follow-up
+TOA minus TOD for every matched record. A varying block from
+0x150 through 0x2f8 resembles complex channel estimates but is not
+decoded or calibrated. Raw modulo-32 counter delta times 3125 ps is
+a nominal 320 MHz interpretation (7680 counts for approximately
+24 us first-versus-subsequent exchange difference), not an
+independently established clock domain or calibrated timing reference.
+
+UbUE6M: stock joint capture, ch6, delta255, five MCSI records matched
+to received follow-up bytes. RX capture had 294 invalid records and
+is excluded from timestamp qualification; these matches establish
+payload layout only.
+
+Yosx1D: native ch6, delta255, six fresh reports plus warmup, five
+unambiguous pairs, no invalid/read/output errors, exact independent
+RV32 timestamp and search oracle matches with ACK. Mean fresh service
+1.996 ms. Six responder notifications matched including warmup.
+Fresh residuals ps 2186794,1879808,1763156,1763479,2188833.
+Flagged dialog 12/16 excess over clear median 423315/425354 ps.
+Under the nominal AX200 raw-counter scale, corresponding raw-minus-local
+excess is 387000/416500 ps; responder correction remainder spans only
+41986 ps across these five exchanges. This narrows the source of the
+425 ns class but does not establish a calibrated correction.
+
+1gVOm9: native ch11, delta25 (2.5 ms), 32 fresh action frames
+including one retry, 18 actual TMR receipts, 14 frames without a
+receipt. All 18 and warmup match original RV32 search and timestamp
+oracles, with exact immediate ACK flags. The snapshot ACK counter
+progresses through every count; a periodic status may already show
+the next held latch (15) after the previous ACK's verified 15->14
+transition. Final active state has count18/status14, final idle state
+route d803. Mean fresh service 1.916 ms. Original dense qualifier
+correctly rejects incomplete burst coverage. Separate sparse qualifier
+accounts for every frame, exact TMR identities and full coherent
+bracketed inputs. 16 unambiguous feedback pairs; dialog23 original
+vector128 and retry vector132 have distinct receive identities, only
+the latter has a receipt. Do not assign peer interval to either
+attempt without additional evidence. Duplicate feedback for dialog22
+is accepted once; terminal dialog0 has no future feedback.
+All 31 MCSI records match received on-air feedback, 16 with qualified
+native pairs. Flagged dialog30 excess 424034.5 ps over clear
+noninitial median 1765307.5 ps. Nominal AX200 raw-minus-local excess
+407750 ps, correction excess 9154 ps; total correction remainder span
+43055 ps. A clear-bit metadata 034c dialog24 after the retry has a
+508423.5 ps excess (2273731 ps residual), nominal raw-minus-local
+excess 482250 ps and correction excess 19043 ps. Therefore neither
+retained flag alone nor a single 425 ns subtraction can qualify
+physical timing. No calibration inferred or production path exposed.
+
+These two joint native captures used existing exact diagnostic module
+4759ad5da45fee22255ef4fff0c39ac4a34299d29e9ee0e2b7c22de53d0358eb;
+the previous turn independently requalified the current implementation.
+Aggregate: 12 native sessions, 12 warmups, 95 fresh delivered reports,
+83 paired followups; 11 dense-qualified bursts and one explicitly
+sparse burst. 37 MCSI records matched in clean joint native captures,
+21 joined to unambiguous native pairs (three flagged). Five additional
+stock byte matches from the invalid-RXD session are separate.
+
+Reproduction directory on Asus:
+ /home/jan/analysis/mt7925-ftm-20261207/timing-handoff/ax200-mcsi-20261210
+Scripts (SHA256):
+ trace.py 8c9f8a65823682676c438f063ac6d692c3e0dcf2e2c308cc4831e880dca50a17
+ compare.py f3a34b07a8c5687b4f165c8688571b5cac56e12db94efbdcd750396aa934e597
+ trace-helper.sh 2a4ec55c8af2460f55767f444001dba107c00cc09fa87c2f777e82883def4947
+ test-leased-engine-stock-control.sh a640bd0cef765f4e697acd12a4b7a0b1646576d8c499270a677b5720da4b8fbd
+ test-leased-native-engine.sh ea787b1f67680b13457ba7680768f4f9c245584e8b37cb0c8908f3c70f7f91e3
+ qualify-sparse.py 265330856187eaefa7ed1b8f7825df0da877252ec51828f6368295b0cd128e18
+Original captures under hostapd-preparation/ap-test-{UbUE6M,Yosx1D,1gVOm9}.
+Qualification/comparison JSON SHA256:
+ UbUE6M comparison c2ddacc5764839c8ddd3c88e26f102f9edc8d9893a294725de7a1e8425e344db
+ Yosx1D qualification 3b259e00cded979a9aa9ff03539f05f680f618e466ce9b210d9b9f481718763b
+ Yosx1D comparison fee7978a6e3b07213a70809524b48f54d7aa9335a6084574cbfcf898f1b6d2cb
+ 1gVOm9 qualification f7d8066a7a10e1ce89406d2bb696682ecfa8fa4ab09055de06d1f539ca3efd61
+ 1gVOm9 comparison 19c56d217f130e7577bdffaeaf7ce2151c6ca7971e00c524dc32164754e80a63
+1gVOm9 original capture hashes:
+ hcmd.json 880a664b63c20e7b39a282bfc717f3d1f3655621f5a34ce565dda6a8db1952f4
+ mcsi-config.json 3576a8dbe3872cb1055893c86cc293865bdf3f8aed33a56fdb93f341be3fad40
+ rx.json 4492c47195d149054002db23785468d2be6dc9f69110d0e9a0dab32393a3190c
+ host-rxd.bin 47c0bc6faa9de63be5e3261836ea726bd309bad3f5ad03fba023c5fe306faebb
+ burst-receipts.bin 9a72412048b68670ce6c4003aad6765e65dfa0db72132b70cf05a1becd383831
+ burst-trace.bin 4f87084adb4543075663db429a7092d865050627f8917a19593e697dd7f07718
+ snapshots.bin a81be4bee3139b11beaaa81741776f32197425a6e3667075eb499ea830ca964d
+Yosx1D original capture hashes:
+ hcmd.json 45b6e850bf021b4d40502718e710bd216c0daa72b27f58182168816c922353d0
+ mcsi-config.json 776df735971471e0aec143002255fc41cc57361c4f9504b8df8f1af15ca5543b
+ rx.json c275f3c5168890af0835e2b3289213b6e9ed6541037b56608a5da08ba801456c
+ host-rxd.bin 8bbadb01dd68bfce6170d01255c3d6cb14cb3c9c8839c05bb8602b3c02683f7b
+ burst-receipts.bin 9863143b70955566eecf2ec20baf2623d7de5232cac60acbef8ef5811c0db0da
+ burst-trace.bin d12cfc8c80e01a0063f2c4d918e706b960dd5ae61bfb1ebb2e1a7e2e6bc75cb9
+ snapshots.bin 818df7669244a51b255382c20838fb004bb8e9dc0deb242e517d3e5371ede060
+Fixture native-burst.bin 27042 B SHA256
+ 04a7b6a03b3ff1d79af2892ad90029c92a815bd3c5431efcaa70600d4f92f150
+Fixture native-sparse.bin SHA256
+ 67131e242aad3c0f4208dae50419c916a3640c49151a425fbafee1da59a0f43d
+Sparse fixture retains all original RX timestamps/descriptors/frames,
+optional exact report and original oracle correction inputs/outputs.
+No artificial TMR for a missing report.

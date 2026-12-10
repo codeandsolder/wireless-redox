@@ -1307,3 +1307,223 @@ fn feedback_without_timing_report_can_arrive_before_preceding_engine_retires() -
     );
     Ok(())
 }
+
+struct SparseFrame {
+    stamp: u64,
+    rx: mac_rx::Metadata,
+    frame: Ftm<'static>,
+    timing: Option<(&'static [u8; 48], &'static [u8; 67])>,
+}
+
+fn sparse_frames() -> Result<Vec<SparseFrame>, String> {
+    let (count, mut rest) = include_bytes!("ftm/native-sparse.bin")
+        .split_first()
+        .ok_or("count")?;
+    let mut frames = Vec::new();
+    for _ in 0..*count {
+        let (stamp, tail) = rest.split_first_chunk::<8>().ok_or("stamp")?;
+        let (len, tail) = tail.split_first_chunk::<2>().ok_or("length")?;
+        let (raw, tail) = tail
+            .split_at_checked(usize::from(u16::from_le_bytes(*len)))
+            .ok_or("frame")?;
+        let (present, tail) = tail.split_first().ok_or("receipt presence")?;
+        let timing = match present {
+            0 => {
+                rest = tail;
+                None
+            }
+            1 => {
+                let (tmr, tail) = tail.split_first_chunk::<48>().ok_or("TMR")?;
+                let (timing, tail) = tail.split_first_chunk::<67>().ok_or("timing")?;
+                rest = tail;
+                Some((tmr, timing))
+            }
+            _ => return Err("invalid receipt presence".into()),
+        };
+        let rx = mac_rx::parse(raw.chunks(7)).map_err(|e| format!("{e:?}"))?;
+        let frame = Ftm::parse(Frame::parse(&raw[rx.offset..]).map_err(|e| format!("{e:?}"))?)
+            .map_err(|e| format!("{e:?}"))?;
+        frames.push(SparseFrame {
+            stamp: u64::from_le_bytes(*stamp),
+            rx,
+            frame,
+            timing,
+        });
+    }
+    assert!(rest.is_empty());
+    Ok(frames)
+}
+
+fn sparse_pair(
+    tmr: &[u8; 48],
+    timing: &[u8; 67],
+) -> Result<(ReportInput, wireless_mt7925::ftm::Pair), String> {
+    use wireless_mt7925::ftm::{
+        correction::{SecondLane, TimestampCorrection},
+        fine::FineEstimate,
+    };
+
+    let input = parse_report_input(tmr, timing)?;
+    let fine = FineEstimate::new(i16::from_le_bytes(
+        timing[32..34].try_into().map_err(|_| "fine")?,
+    ))
+    .ok_or("fine domain")?;
+    let corrected = TimestampCorrection::calculate(
+        input.report,
+        SecondLane::Ordinary(input.phy),
+        fine,
+        input.table,
+        input.bias,
+    )
+    .ok_or("correction")?;
+    assert_eq!(
+        corrected.pair.first,
+        u64::from_le_bytes(timing[39..47].try_into().map_err(|_| "first")?)
+    );
+    assert_eq!(
+        corrected.pair.second,
+        u64::from_le_bytes(timing[47..55].try_into().map_err(|_| "second")?)
+    );
+    assert_eq!(corrected.next_bias, input.bias);
+    Ok((input, corrected.pair))
+}
+
+const SPARSE_FEEDBACK: [(usize, usize, i64); 16] = [
+    (0, 1, 1_763_184),
+    (2, 3, 1_762_481),
+    (4, 5, 1_765_488),
+    (6, 7, 1_765_226),
+    (8, 9, 1_765_374),
+    (10, 11, 1_875_283),
+    (13, 14, 2_273_731),
+    (15, 16, 1_765_456),
+    (17, 18, 1_764_850),
+    (19, 20, 2_189_342),
+    (20, 21, 1_764_036),
+    (22, 23, 1_818_273),
+    (24, 25, 1_765_026),
+    (26, 27, 1_765_241),
+    (27, 28, 1_846_801),
+    (29, 30, 1_763_724),
+];
+
+fn sparse_capture(expected: Expectation, frame: &SparseFrame) -> Capture {
+    Capture {
+        id: expected.id,
+        received: Stamp {
+            clock: expected.started.clock,
+            ticks: frame.stamp,
+        },
+        validity: [Validity::Unknown; 2],
+        clock: PairClock::Unknown,
+    }
+}
+
+#[test]
+fn sparse_native_capture_preserves_report_identity_and_independent_feedback() -> Result<(), String>
+{
+    // All fresh RX frames from 1gVOm9, including frames without a TMR,
+    // a retransmitted measurement and a terminal measurement.
+    let frames = sparse_frames()?;
+    assert_eq!(frames.len(), 32);
+    let mut delivered = Vec::new();
+    let mut paired = 0;
+    for (index, source) in frames.iter().enumerate() {
+        let Some((tmr, timing)) = source.timing else {
+            continue;
+        };
+        delivered.push(index);
+        let (input, pair) = sparse_pair(tmr, timing)?;
+        assert_eq!(
+            input.report.rx_vector_candidate().map(NonZeroU8::get),
+            Some(source.rx.rx_vector_sequence())
+        );
+        assert_eq!(
+            input.report.address,
+            source.frame.header().addresses.transmitter
+        );
+        let Some(dialog) = source.frame.dialog() else {
+            assert_eq!(index, 31);
+            continue;
+        };
+        let mut expected = binding_fixture()?.expected;
+        expected.dialog = dialog;
+        expected.started.ticks = source.stamp;
+        expected.id.measurement =
+            NonZeroU64::new(u64::try_from(index).map_err(|_| "index")? + 1).ok_or("measurement")?;
+        let owner = EngineOwner {
+            epoch: EPOCH,
+            report: expected.id.measurement,
+        };
+        let mut binding = FrameBinding::new(
+            owner,
+            expected,
+            source.rx.channel,
+            &source.rx,
+            source.frame,
+            input.report,
+        )
+        .map_err(|e| format!("{e:?}"))?;
+        // A retransmission has its own RX identity. A receipt for it must
+        // not be attributed to the original reception of the same dialog.
+        if index == 12 {
+            let original = &frames[11];
+            assert_eq!(original.frame.dialog(), Some(dialog));
+            assert!(!original.frame.header().control.retry());
+            assert!(source.frame.header().control.retry());
+            assert!(original.timing.is_none());
+            assert!(matches!(
+                FrameBinding::new(
+                    owner,
+                    expected,
+                    source.rx.channel,
+                    &original.rx,
+                    original.frame,
+                    input.report,
+                ),
+                Err(BindingError::Identity)
+            ));
+            // Neither the receipt nor the peer token alone resolves which
+            // attempt produced the peer's turnaround; leave unpaired.
+            continue;
+        }
+        let &(_, next_index, residual) = SPARSE_FEEDBACK
+            .iter()
+            .find(|&&(i, _, _)| i == index)
+            .ok_or("feedback index")?;
+        let next = &frames[next_index];
+        let capture = sparse_capture(expected, next);
+        binding
+            .accept_feedback(expected.id, capture, capture.received, &next.rx, next.frame)
+            .map_err(|e| format!("{e:?}"))?;
+        let feedback = next.frame.feedback().ok_or("feedback")?;
+        let local = pair.reporting_ticks().map_err(|e| format!("{e:?}"))?;
+        let local = i64::try_from(local.first - local.second).map_err(|_| "local")?;
+        let remote =
+            i64::try_from(feedback.toa.ticks() - feedback.tod.ticks()).map_err(|_| "remote")?;
+        assert_eq!(remote - local, residual);
+        if index == 10 {
+            let retry = &frames[12];
+            let duplicate = sparse_capture(expected, retry);
+            assert_eq!(
+                binding.accept_feedback(
+                    expected.id,
+                    duplicate,
+                    duplicate.received,
+                    &retry.rx,
+                    retry.frame
+                ),
+                Err(FeedbackError::Correlation(CorrelationError::Duplicate))
+            );
+        }
+        paired += 1;
+    }
+    assert_eq!(
+        delivered,
+        [
+            0, 2, 4, 6, 8, 10, 12, 13, 15, 17, 19, 20, 22, 24, 26, 27, 29, 31
+        ]
+    );
+    assert_eq!(paired, SPARSE_FEEDBACK.len());
+    Ok(())
+}
