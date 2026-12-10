@@ -67,6 +67,7 @@ fn literal_wire_formats_and_all_scatter_boundaries() -> Result<(), String> {
     for record in [PACKET, AGGREGATE] {
         wire.extend(record.into_iter().flat_map(u32::to_le_bytes));
     }
+    wire[..4].copy_from_slice(&0x0001_0070_u32.to_le_bytes());
     for split in 0..=wire.len() {
         let slices = [&wire[..split], &[][..], &wire[split..]];
         let mut reports = check(Reports::parse(slices.into_iter()))?;
@@ -146,6 +147,36 @@ fn literal_wire_formats_and_all_scatter_boundaries() -> Result<(), String> {
             Some(Error::Truncated)
         );
     }
+    Ok(())
+}
+
+#[test]
+fn declared_extent_rejects_complete_prefix_suffix_and_other_transport_layouts() -> Result<(), String>
+{
+    // All candidate packets have coherent raw record contents; the
+    // producer-declared geometry, not an accidental multiple of 48,
+    // determines whether any report can be exposed.
+    let mut wire = vec![0; 16];
+    wire.extend(PACKET.into_iter().flat_map(u32::to_le_bytes));
+    wire.extend(AGGREGATE.into_iter().flat_map(u32::to_le_bytes));
+    for declared in [0_u16, 8, 15, 16, 48, 64, 80, 111, 113, 160, u16::MAX] {
+        wire[..2].copy_from_slice(&declared.to_le_bytes());
+        assert_eq!(Reports::parse(wire.chunks(7)).err(), Some(Error::Truncated));
+    }
+    wire[..4].copy_from_slice(&0x0001_0070_u32.to_le_bytes());
+    assert_eq!(check(Reports::parse(wire.chunks(7)))?.count(), 2);
+    assert_eq!(
+        Reports::parse(wire[..64].chunks(7)).err(),
+        Some(Error::Truncated)
+    );
+    // A compact skb-format frame is not a raw PCIe DMA report.
+    let mut compact = vec![0; 8];
+    compact.extend(PACKET[..8].iter().flat_map(|word| word.to_le_bytes()));
+    compact[..2].copy_from_slice(&40_u16.to_le_bytes());
+    assert_eq!(
+        Reports::parse(compact.chunks(5)).err(),
+        Some(Error::Truncated)
+    );
     Ok(())
 }
 

@@ -251,18 +251,25 @@ pub struct Reports<'a, I> {
 }
 
 impl<'a, I: Iterator<Item = &'a [u8]> + Clone> Reports<'a, I> {
-    /// Validate the complete status extent.
+    /// Validate the complete raw `PCIe` RX DMA status extent.
     ///
+    /// The stock raw RX path uses four header words and twelve-word
+    /// records. The eight-word skb framing is not this DMA contract.
     /// # Errors
-    /// Invalid packet type, truncated header or incomplete record.
+    /// Invalid packet type, truncated header or inconsistent declared
+    /// byte count/record extent.
     pub fn parse(fragments: I) -> Result<Self, Error> {
         let mut cursor = Cursor::new(fragments);
-        if rx::classify(cursor.word()?) != PacketKind::TxStatus {
+        let header = cursor.word()?;
+        if rx::classify(header) != PacketKind::TxStatus {
             return Err(Error::PacketType);
         }
+        let [lo, hi, ..] = header.to_le_bytes();
+        let declared = usize::from(u16::from_le_bytes([lo, hi]));
         cursor.skip(HEADER_BYTES - 4)?;
         let bytes = cursor.clone().remaining()?;
-        if !bytes.is_multiple_of(RECORD_BYTES) {
+        if declared.checked_sub(HEADER_BYTES) != Some(bytes) || !bytes.is_multiple_of(RECORD_BYTES)
+        {
             return Err(Error::Truncated);
         }
         Ok(Self {
