@@ -2135,3 +2135,21 @@ Receipt wave7-fence-354-20261210-fw-tqm/cycle.txt SHA256
 11646 complete events, no early coherent frees, 5 early streaming
 unmaps and 180 subsequent coherent frees/member; original AP, config
 and boot restored; lease released.
+
+Mode 13 (fw-tqm-hold) asserted both firmware-side controls before
+either OFF. Both firmware write/read pairs succeeded, then both
+host samples returned CONTROL 9, OR of all six prefetch words 8
+(no count bits 16..23), four state words zero. The same values
+persisted immediately after each original OFF and after both CE
+joins. Both OFF acknowledgements arrived normally. No explicit
+post-OFF diagnostic or HIF writes were needed. The ordinary stock
+retirement and rebind restored the AP/config on the original boot.
+
+Source 0dead400, candidate
+5a53ebe668a1eddd8cf0ae34df2c8ef5a65891d2a895b16428e9400eae88d362.
+Receipt wave7-fence-354-20261210-fw-tqm-hold/cycle.txt SHA256
+8251d3c44e9ad011631bdc3803078811e86b0bcf08416a64a5934633b1032440.
+11647 events, zero early coherent frees, 5/6 streaming unmaps and
+180 subsequent coherent frees/member. Lease released. The paired
+TQM prefetch block and sampled drain predicate survive OFF and CE
+join; they do not prove all UMAC or interconnect traffic is idle.
