@@ -773,3 +773,41 @@ Evidence: mt7925-control-360-20261208/recovered-native-20261210-c167a2bc
 stock/native states, stack report and SHA256SUMS). This
 requalifies native receive-only discovery, not association,
 encrypted TX or the general per-WCID event fence.
+
+### Solicited response identity and full-stack regression (2026-12-10)
+
+The shared MCU command response decoder also requires the solicited
+response namespace to match the original command, rather than accepting
+a legacy response with a coincident sequence and unified command payload,
+or the reverse. The explicit ordered MCU result test verifies that a
+legacy collision does not consume the pending command. This strengthens
+the existing scan marker without inventing a cross-stream station fence.
+
+Exact source 5686ff469e398e5df117beab819d0e63423aea15. The production
+x86-64 module SHA256 is
+e628d2ef70f70e8910938004a253f8e733c8833fd17bd612cc44731cf850c15b.
+Actual Kbuild/modpost passed, ABI inputs unchanged, maximum frames
+1944/968/1688 bytes (module/MT7925/mac80211). The broad affected
+all-feature ieee80211/mac80211/cfg80211/mt7925 regression passed
+992 tests, zero failures, three existing external-fixture ignores.
+Strict all-target/all-feature Clippy passed.
+
+The final module repeated the physical Wyse native test under an
+exclusive lease: two PCI firmware boots, active scan rejected,
+110 natural passive completions, 36 deliberate aborts and 140
+sequence-wrap exercise cycles across 2.4/5/6 GHz, both unbinds,
+rebind and final unload. Both retirement receipts were fault-free.
+An earlier execution completed the radio operations but the outer
+output redirection overlapped the harness's own log, causing its
+receipt-count check to fail. The final rerun used separate logs and
+the complete harness passed. The original stock kernel and firmware
+digests and wired management were verified after restoration; the
+lease was released.
+
+Evidence directory:
+mt7925-control-360-20261208/recovered-native-20261210-5686ff46.
+Includes exact source/module/ABI identities, raw physical and
+workspace test logs, harness, and SHA256SUMS. Receive-only discovery
+is qualified. Association, encrypted traffic and original per-WCID
+event publication fence are not yet qualified. Keep the claim
+unpublished until those gates are met.
