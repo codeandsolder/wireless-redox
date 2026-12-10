@@ -69,6 +69,8 @@ impl Error {
     pub const DOWN: Self = Self::new(-100);
     /// Requested object does not exist.
     pub const NO_ENTRY: Self = Self::new(-2);
+    /// Live private operation must be freshly prepared.
+    pub const AGAIN: Self = Self::new(-11);
     /// Resource/operation busy.
     pub const BUSY: Self = Self::new(-16);
     /// Operation already completed or running.

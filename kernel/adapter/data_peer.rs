@@ -183,6 +183,35 @@ impl Owner {
         self.single
     }
 
+    /// The original physical peer is not undergoing a control/key change.
+    /// The caller retains the shared control serialization until the
+    /// producer update; tx_route additionally checks the actual live map.
+    pub(crate) fn tx_identity(&self, binding: Binding) -> Result<Single> {
+        self.tx_identity_for(binding, Purpose::Remote)
+    }
+
+    pub(crate) fn group_tx_identity(&self, binding: Binding) -> Result<Single> {
+        self.tx_identity_for(binding, Purpose::ApSelf)
+    }
+
+    fn tx_identity_for(&self, binding: Binding, purpose: Purpose) -> Result<Single> {
+        if self.binding != binding || self.purpose != purpose {
+            return Err(EINVAL);
+        }
+        if self.closing
+            || self.disassociating
+            || self.drained
+            || self.retired
+            || self.key.is_some()
+            || self.mapped.is_some()
+            || self.unmapped.is_some()
+            || self.awaiting.is_some()
+        {
+            return Err(EBUSY);
+        }
+        Ok(self.single)
+    }
+
     pub(crate) fn ap_self(&self) -> Result<ApSelf> {
         if self.purpose != Purpose::ApSelf || self.closing || self.retired {
             return Err(EINVAL);
