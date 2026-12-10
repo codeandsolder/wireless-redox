@@ -1648,12 +1648,12 @@ impl<P: Protocol> Controller<P> {
 
 impl<P: Protocol> service::Handler for Controller<P> {
     fn receive(&self, packet: CpuReceived<CpuPacket>) -> Option<u8> {
-        let received = self.shared.peers.with_peers(|peers| {
+        let received = self.shared.peers.with_probe(|peers, group| {
             let mut ingress = self.shared.ingress.lock();
             if self.admission().is_err() {
                 return Err(packet);
             }
-            let received = ingress.receive(packet, CpuPacket::bytes, peers);
+            let received = ingress.receive(packet, CpuPacket::bytes, peers, group);
             let terminal = ingress.is_closed();
             let management = match received.result {
                 Ok(Event::ManagementTx { completion, .. }) => {

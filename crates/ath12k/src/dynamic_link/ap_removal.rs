@@ -2,7 +2,7 @@
 //! AP-local removal ownership. A firmware VDEV announces on behalf of the
 //! entire local AP link, independently of associated client stations.
 
-use super::{Countdown, Error, MgmtCountdowns, RemovalTarget, encode_removal};
+use super::{Countdown, Error, RemovalTarget, encode_removal};
 use crate::{
     transport::{Radio, VifTarget},
     vdev::{self, Snapshot},
@@ -162,20 +162,6 @@ impl ApRemovalStamp {
     }
 }
 
-/// AP-local probe-response countdowns captured at original WMI ingress.
-///
-/// The publication epoch distinguishes commands published after ingress,
-/// including previously reserved commands and replacement VDEVs. The
-/// retained transport resolves the original ticket before consumption.
-/// Unqualified partner-radio entries remain in the original WMI payload.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ApProbeCountdowns {
-    source: Radio,
-    epoch: u64,
-    mask: u32,
-    counts: [u16; vdev::CAPACITY],
-}
-
 #[derive(Clone, Copy, Debug)]
 struct Record {
     ticket: ApRemovalTicket,
@@ -254,19 +240,19 @@ impl ApRemovals {
         Ok(())
     }
 
-    pub(crate) fn validate_publish(&self, ticket: ApRemovalTicket) -> Result<(), Error> {
-        self.reserved(ticket)?;
-        self.serial.checked_add(1).ok_or(Error::Exhausted)?;
-        Ok(())
+    // Only the actual prevalidated CE transaction invokes this.
+    pub(crate) const fn commit_prevalidated(&mut self, ticket: ApRemovalTicket, epoch: NonZeroU64) {
+        if let Some(record) = &mut self.slots[ticket.target.vdev as usize] {
+            record.published = epoch.get();
+        }
     }
 
-    // Only the prevalidated CE transaction invokes this. The same lock
-    // excludes further reservations and publication until commitment.
-    pub(crate) const fn commit_prevalidated(&mut self, ticket: ApRemovalTicket) {
-        if let Some(record) = &mut self.slots[ticket.target.vdev as usize] {
-            self.serial += 1;
-            record.published = self.serial;
+    pub(crate) fn publication_epoch(&self, ticket: ApRemovalTicket) -> Option<NonZeroU64> {
+        let record = self.record(ticket).ok()?;
+        if record.fenced {
+            return None;
         }
+        NonZeroU64::new(record.published)
     }
 
     pub(crate) const fn cancel_prevalidated(&mut self, ticket: ApRemovalTicket) {
@@ -287,57 +273,6 @@ impl ApRemovals {
             ticket: record.ticket,
             countdown: count,
         })
-    }
-
-    // Bind only records in this exact firmware's acknowledged hardware-link
-    // namespace. Partner entries must not alias a local same-numbered VDEV.
-    pub(crate) fn capture_probe(
-        &self,
-        source: Radio,
-        hardware_link: u16,
-        records: MgmtCountdowns<'_>,
-    ) -> Result<Option<ApProbeCountdowns>, Error> {
-        let mut captured = ApProbeCountdowns {
-            source,
-            epoch: self.serial,
-            mask: 0,
-            counts: [0; vdev::CAPACITY],
-        };
-        for entry in records.entries() {
-            if u16::from(entry.hardware_link) != hardware_link {
-                continue;
-            }
-            let Ok(index) = Self::index(u32::from(entry.vdev)) else {
-                continue;
-            };
-            if !self.slots[index].is_some_and(|record| {
-                record.published != 0 && !record.fenced && record.ticket.target.radio == source
-            }) {
-                continue;
-            }
-            let bit = 1u32 << index;
-            if captured.mask & bit != 0 {
-                return Err(Error::Wire);
-            }
-            captured.mask |= bit;
-            captured.counts[index] = entry.count;
-        }
-        Ok((captured.mask != 0).then_some(captured))
-    }
-
-    pub(crate) fn probe_count(
-        &self,
-        captured: &ApProbeCountdowns,
-        ticket: ApRemovalTicket,
-    ) -> Option<u16> {
-        let record = self.record(ticket).ok()?;
-        let index = Self::index(ticket.target.vdev).ok()?;
-        (captured.source == ticket.target.radio
-            && record.published != 0
-            && !record.fenced
-            && record.published <= captured.epoch
-            && captured.mask & (1u32 << index) != 0)
-            .then_some(captured.counts[index])
     }
 
     pub(crate) fn published(&self, target: VifTarget) -> bool {

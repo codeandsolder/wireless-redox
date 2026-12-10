@@ -5,7 +5,8 @@ use super::{Controller, Hif, Pending, PrepareError, Protocol, PublishError, Tick
 use wireless_ath12k::{
     dynamic_link::{
         MAX_REMOVAL_BYTES,
-        ap_removal::{ApProbeCountdowns, ApRemovalRoute, ApRemovalTicket},
+        ap_removal::{ApRemovalRoute, ApRemovalTicket},
+        group_probe::ProbeStamp,
     },
     htc_ingress, transport,
 };
@@ -41,36 +42,62 @@ impl<P: Protocol> Controller<P> {
         self.finish_mapping(pipe, Some(Ticket::ApRemoval(ticket)), reservation, mapped)
     }
 
-    /// Resolve a probe-response count using the still-retained AP removal
-    /// command on its original transport, never a new VDEV lookup.
+    /// Resolve a group-stamped count on the original target transport.
+    /// The event and packet are the exact original received pair, even
+    /// when they originated from a different radio in this physical group.
     pub(crate) fn ap_probe_removal_count(
         &self,
-        captured: &ApProbeCountdowns,
+        event: &htc_ingress::Event,
+        packet: &super::CpuPacket,
         ticket: ApRemovalTicket,
     ) -> core::result::Result<Option<u16>, htc_ingress::Error> {
-        let mut ingress = self.shared.ingress.lock();
-        self.admission()?;
-        Ok(ingress
-            .transport_mut()?
-            .ap_probe_removal_count(captured, ticket))
+        let htc_ingress::Event::ManagementRx {
+            removals, payload, ..
+        } = event
+        else {
+            return Ok(None);
+        };
+        let Some(captured): Option<&ProbeStamp> = removals
+            .as_ref()
+            .map_err(|error| htc_ingress::Error::Transport(transport::Error::DynamicLink(*error)))?
+            .as_ref()
+        else {
+            return Ok(None);
+        };
+        let bytes = payload
+            .bytes(packet.bytes())
+            .ok_or(htc_ingress::Error::Transport(
+                transport::Error::DynamicLink(wireless_ath12k::dynamic_link::Error::Wire),
+            ))?;
+        self.shared.peers.with_probe(|_, group| {
+            let mut ingress = self.shared.ingress.lock();
+            self.admission()?;
+            ingress
+                .transport_mut()?
+                .ap_probe_removal_count(group, captured, ticket, bytes)
+                .map_err(htc_ingress::Error::Transport)
+        })
     }
 
     /// Acknowledge actual firmware countdown producer quiescence.
     ///
     /// # Safety
     /// The original producer has been physically fenced and all original
-    /// WMI events and deferred readers have drained. A terminal deletion
+    /// WMI events and deferred readers have drained on every group radio.
+    /// A terminal deletion
     /// response or a zero countdown alone is insufficient.
     pub(crate) unsafe fn ap_removal_ingress_fenced(
         &self,
         ticket: ApRemovalTicket,
     ) -> core::result::Result<(), htc_ingress::Error> {
-        let mut ingress = self.shared.ingress.lock();
-        self.admission()?;
-        ingress
-            .transport_mut()?
-            .ap_removal_ingress_fenced(ticket)
-            .map_err(htc_ingress::Error::Transport)
+        self.shared.peers.with_probe(|_, _| {
+            let mut ingress = self.shared.ingress.lock();
+            self.admission()?;
+            ingress
+                .transport_mut()?
+                .ap_removal_ingress_fenced(ticket)
+                .map_err(htc_ingress::Error::Transport)
+        })
     }
 
     /// The original shared AP/RF authority remains serialized while the
@@ -92,12 +119,12 @@ impl<P: Protocol> Controller<P> {
                 transport::Error::InvalidReservation,
             )));
         };
-        self.shared.peers.with_peers(|_| {
+        self.shared.peers.with_probe(|_, group| {
             let mut ingress = self.shared.ingress.lock();
             self.admission().map_err(PublishError::Ingress)?;
             let transport = ingress.transport_mut().map_err(PublishError::Ingress)?;
             transport
-                .publish_ap_removal(ticket, route, |transport| {
+                .publish_ap_removal(ticket, route, group, |transport| {
                     hif.submit(
                         pending.identity,
                         transport,

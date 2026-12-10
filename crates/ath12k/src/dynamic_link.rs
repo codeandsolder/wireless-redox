@@ -19,6 +19,7 @@ use wireless_mac80211::{
 };
 
 pub mod ap_removal;
+pub mod group_probe;
 
 /// Dynamic AP link-removal command (not the same-numbered report event).
 pub const REMOVE_CMD: u32 = 0x48006;
@@ -969,7 +970,7 @@ pub struct MgmtCountdown {
 
 /// Borrowed, validated removal metadata in a management RX event.
 /// Unknown, unrelated typed arrays are not interpreted.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MgmtCountdowns<'a>(Option<Tlvs<'a>>);
 
 impl<'a> MgmtCountdowns<'a> {

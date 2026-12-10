@@ -3,6 +3,7 @@
 
 use super::{Binding, Error, Inbound, LinkCommand, Purpose, ScratchFrame, Transport};
 use crate::{
+    dynamic_link::group_probe::{GroupProbe, ProbeStamp},
     dynamic_link::{
         self, Countdown,
         ap_removal::{ApRemovalRoute, ApRemovalTicket},
@@ -10,35 +11,29 @@ use crate::{
     htc::{self, Endpoint},
     wmi,
 };
+use core::num::NonZeroU64;
 
 impl Transport {
-    pub(super) fn capture_probe_removals(
-        &self,
-        ready: &super::RadioReady,
-        received: &crate::wmi_mgmt::Received<'_>,
-        payload: &[u8],
-    ) -> Result<Option<dynamic_link::ap_removal::ApProbeCountdowns>, dynamic_link::Error> {
-        // Received has already validated the frame type and header.
-        // Firmware supplies this metadata for probe requests, not for
-        // station-side removal announcements.
-        if received.bytes()[0] >> 4 != 4 || !received.metadata().status.clean() {
-            return Ok(None);
-        }
-        let message = wmi::Message::parse(payload).map_err(|_| dynamic_link::Error::Wire)?;
-        let records = dynamic_link::MgmtCountdowns::parse(message)?;
-        self.ap_removals
-            .capture_probe(ready.radio(), ready.plan().radio().hw_link(), records)
-    }
-
-    /// Resolve a captured probe count only against the still-retained
-    /// original published removal. A later publication cannot consume it.
-    #[must_use]
+    /// Consume the original group-stamped probe metadata on the actual
+    /// target transport, checking its retained publication epoch. The
+    /// payload must belong to the exact original received packet.
+    ///
+    /// # Errors
+    /// Foreign group, origin, or invalid original WMI payload.
     pub fn ap_probe_removal_count(
         &self,
-        captured: &dynamic_link::ap_removal::ApProbeCountdowns,
+        group: &GroupProbe,
+        captured: &ProbeStamp,
         ticket: ApRemovalTicket,
-    ) -> Option<u16> {
-        self.ap_removals.probe_count(captured, ticket)
+        payload: &[u8],
+    ) -> Result<Option<u16>, Error> {
+        let Some(epoch) = self.ap_removals.publication_epoch(ticket) else {
+            return Ok(None);
+        };
+        let ready = self.radio_ready().ok_or(Error::RadioNotReady)?;
+        group
+            .count(captured, &ready, ticket, epoch, payload)
+            .map_err(Error::DynamicLink)
     }
 
     /// Record the independently established physical countdown-producer
@@ -119,24 +114,35 @@ impl Transport {
         &mut self,
         ticket: ApRemovalTicket,
         route: ApRemovalRoute<'_>,
+        group: &mut GroupProbe,
         submit: impl FnOnce(&mut Self) -> R,
     ) -> Result<R, Error> {
         self.check_ap_removal_route(route)?;
         self.ap_removals
             .check_publication(ticket, route)
             .map_err(Error::DynamicLink)?;
-        self.with_link_publication(LinkCommand::Removal(ticket), submit)
+        let ready = self.radio_ready().ok_or(Error::RadioNotReady)?;
+        let epoch = group.publication(&ready).map_err(Error::DynamicLink)?;
+        let result =
+            self.with_link_publication(LinkCommand::Removal(ticket), Some(epoch), submit)?;
+        // Actual CE commitment, not the callback's return value, advances
+        // the group epoch. The group borrow and IRQ lock are still held.
+        if self.ap_removals.publication_epoch(ticket) == Some(epoch) {
+            group.commit(epoch);
+        }
+        Ok(result)
     }
 
     pub(super) fn with_link_publication<R>(
         &mut self,
         command: LinkCommand,
+        epoch: Option<NonZeroU64>,
         submit: impl FnOnce(&mut Self) -> R,
     ) -> Result<R, Error> {
         if self.link_armed.is_some() {
             return Err(Error::InvalidReservation);
         }
-        self.link_armed = Some((command, self.vdev_revision));
+        self.link_armed = Some((command, self.vdev_revision, epoch));
         let result = submit(self);
         self.link_armed = None;
         Ok(result)
@@ -147,7 +153,11 @@ impl Transport {
         command: LinkCommand,
         publish: bool,
     ) -> Result<(), Error> {
-        if publish && self.link_armed != Some((command, self.vdev_revision)) {
+        if publish
+            && !self.link_armed.is_some_and(|(armed, revision, _)| {
+                armed == command && revision == self.vdev_revision
+            })
+        {
             return Err(Error::InvalidReservation);
         }
         match command {
@@ -165,9 +175,9 @@ impl Transport {
                     .reserved(ticket)
                     .map_err(Error::DynamicLink)?;
                 if publish {
-                    self.ap_removals
-                        .validate_publish(ticket)
-                        .map_err(Error::DynamicLink)?;
+                    if self.link_armed.and_then(|(_, _, epoch)| epoch).is_none() {
+                        return Err(Error::InvalidReservation);
+                    }
                     self.check_management_vif(ticket.target())?;
                 }
             }
@@ -185,7 +195,11 @@ impl Transport {
     pub(super) const fn commit_link_prevalidated(&mut self, command: LinkCommand) {
         match command {
             LinkCommand::Query(_) => self.link_query.commit_prevalidated(),
-            LinkCommand::Removal(ticket) => self.ap_removals.commit_prevalidated(ticket),
+            LinkCommand::Removal(ticket) => {
+                if let Some((_, _, Some(epoch))) = self.link_armed {
+                    self.ap_removals.commit_prevalidated(ticket, epoch);
+                }
+            }
         }
     }
 

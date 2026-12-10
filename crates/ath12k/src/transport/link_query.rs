@@ -93,7 +93,7 @@ impl Transport {
                 authority,
             )
             .map_err(Error::DynamicLink)?;
-        self.with_link_publication(LinkCommand::Query(ticket.serial()), submit)
+        self.with_link_publication(LinkCommand::Query(ticket.serial()), None, submit)
     }
 
     pub(super) fn accept_link_query_report<'a>(

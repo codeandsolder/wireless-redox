@@ -168,7 +168,7 @@ pub enum Event {
         /// AP-local countdowns stamped at probe-request ingress, separate
         /// from MPDU validity and native MAC admission.
         removals: Result<
-            Option<crate::dynamic_link::ap_removal::ApProbeCountdowns>,
+            Option<crate::dynamic_link::group_probe::ProbeStamp>,
             crate::dynamic_link::Error,
         >,
         /// Entire validated WMI event, including ancillary metadata.
@@ -213,7 +213,10 @@ pub enum Event {
 }
 
 impl Event {
-    const fn from_inbound(event: Inbound<'_>) -> Self {
+    fn from_inbound(
+        event: Inbound<'_>,
+        group: &mut crate::dynamic_link::group_probe::GroupProbe,
+    ) -> Self {
         match event {
             Inbound::Credits => Self::Credits,
             Inbound::Connected { endpoint, service } => Self::Connected { endpoint, service },
@@ -280,7 +283,17 @@ impl Event {
                 received,
                 removals,
                 poll_tx_pipe,
-            } => Self::from_management_rx(radio, received, removals, poll_tx_pipe),
+            } => Self::from_management_rx(
+                radio,
+                received,
+                removals.and_then(|records| {
+                    records
+                        .map(|records| group.capture(records))
+                        .transpose()
+                        .map(Option::flatten)
+                }),
+                poll_tx_pipe,
+            ),
             Inbound::ManagementTx {
                 completion,
                 poll_tx_pipe,
@@ -322,7 +335,7 @@ impl Event {
         radio: transport::Radio,
         received: wmi_mgmt::Received<'_>,
         removals: Result<
-            Option<crate::dynamic_link::ap_removal::ApProbeCountdowns>,
+            Option<crate::dynamic_link::group_probe::ProbeStamp>,
             crate::dynamic_link::Error,
         >,
         poll_tx_pipe: u8,
@@ -404,6 +417,7 @@ impl<S: core::ops::DerefMut<Target = TransportSlot>> Ingress<S> {
         packet: CpuReceived<T>,
         bytes: impl FnOnce(&T) -> &[u8],
         peers: Option<&mut peer::Registry<'_>>,
+        group: &mut crate::dynamic_link::group_probe::GroupProbe,
     ) -> Received<T> {
         let identity = packet.identity();
         if self.closed || identity.boot != self.boot {
@@ -417,8 +431,12 @@ impl<S: core::ops::DerefMut<Target = TransportSlot>> Ingress<S> {
             };
         }
         if let Some(transport) = self.transport.get_mut() {
-            let Dispatch { owner, result } =
-                packet.dispatch(transport, bytes, Event::from_inbound, peers);
+            let Dispatch { owner, result } = packet.dispatch(
+                transport,
+                bytes,
+                |event| Event::from_inbound(event, group),
+                peers,
+            );
             if transport.control_phase() == ControlPhase::Faulted {
                 self.closed = true;
             }

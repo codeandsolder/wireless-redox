@@ -610,7 +610,7 @@ pub enum Inbound<'a> {
         received: wmi_mgmt::Received<'a>,
         /// Qualified local AP countdowns at probe-request ingress. Invalid
         /// ancillary metadata is reported independently of MPDU delivery.
-        removals: Result<Option<dynamic_link::ap_removal::ApProbeCountdowns>, dynamic_link::Error>,
+        removals: Result<Option<dynamic_link::group_probe::ProbeRecords<'a>>, dynamic_link::Error>,
         /// Transmit pipe to poll after dispatch.
         poll_tx_pipe: u8,
     },
@@ -833,7 +833,7 @@ pub struct Transport {
     key_peer: Option<peer::Resolved>,
     link_query: dynamic_link::QuerySlot,
     ap_removals: dynamic_link::ap_removal::ApRemovals,
-    link_armed: Option<(LinkCommand, u64)>,
+    link_armed: Option<(LinkCommand, u64, Option<NonZeroU64>)>,
 }
 
 /// Preallocated, one-shot storage for one device boot's HTC transport.
@@ -3663,7 +3663,8 @@ impl Transport {
             if received.metadata().status.fatal() {
                 return Err(wmi_mgmt::Error::ReceiveStatus.into());
             }
-            let removals = self.capture_probe_removals(&ready, &received, frame.payload);
+            let removals =
+                dynamic_link::group_probe::ProbeRecords::parse(&ready, &received, frame.payload);
             return Ok(Inbound::ManagementRx {
                 radio,
                 received,

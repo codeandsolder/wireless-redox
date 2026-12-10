@@ -10,8 +10,10 @@ use wireless_ath12k::{
     dynamic_link::{
         Error as LinkError, MAX_REMOVAL_BYTES, REMOVE_CMD,
         ap_removal::{ApRemovalRoute, ApRemovalTicket},
+        group_probe::{GroupProbe, ProbeStamp},
     },
     htc::Endpoint,
+    platform_lifecycle::{Inventory, MAX_DEVICES},
     transport::{self, Error, Inbound, Transport, VifTarget},
     vdev::{Command, Phase},
     wmi::MessageId,
@@ -34,23 +36,30 @@ type Registry<'a> = inv::Registry<'a, inv::Profile<'static>>;
 type Ap = AccessPoint<(), (), [Option<NonZeroU64>; 0], Vec<Option<ApLink<(), ()>>>>;
 const NS: NonZeroU64 = NonZeroU64::MIN;
 const MLD: [u8; 6] = [2, 1, 1, 1, 1, 1];
-const PROFILE: inv::Profile<'static> = inv::Profile {
-    radios: &[inv::Radio {
-        id: NS,
-        common: Common {
-            roles: Role::Ap.bit(),
-            features: 0,
-            extended: [0; 4],
-            mlo_roles: Role::Ap.bit(),
-            max_links: 2,
-            netns: true,
-        },
-        frequencies: &[inv::FrequencyRange {
-            low: 5_150_000,
-            high: 5_250_000,
-        }],
-        combinations: &[],
+const AP_RADIO: inv::Radio<'static> = inv::Radio {
+    id: NS,
+    common: Common {
+        roles: Role::Ap.bit(),
+        features: 0,
+        extended: [0; 4],
+        mlo_roles: Role::Ap.bit(),
+        max_links: 2,
+        netns: true,
+    },
+    frequencies: &[inv::FrequencyRange {
+        low: 5_150_000,
+        high: 5_250_000,
     }],
+    combinations: &[],
+};
+const PROFILE: inv::Profile<'static> = inv::Profile {
+    radios: &[
+        AP_RADIO,
+        inv::Radio {
+            id: NS.saturating_add(1),
+            ..AP_RADIO
+        },
+    ],
     software_roles: 0,
     combinations: &[],
 };
@@ -76,7 +85,12 @@ fn send(
     let endpoint = reservation.header().endpoint;
     let credits = reservation.credits();
     check(transport.published(reservation, peers))?;
-    regulatory_fixture::credits(transport, endpoint, credits)
+    regulatory_fixture::credits_on(
+        transport,
+        transport.radio_ready().ok_or("radio")?.radio().boot,
+        endpoint,
+        credits,
+    )
 }
 fn beacon(head: &[u8], target: VifTarget) -> Test<Template<'_>> {
     let frame = check(BeaconTemplate::new(head, &[0, 3, 97, 112, 49]))?;
@@ -119,7 +133,7 @@ fn start_vdev(
         40,
         &[target.vdev, 0, 0, 0, 3, 0, 42, 2, 2, 24],
     )?;
-    check(transport.receive(PIPE.boot, 2, &event, None))?;
+    check(transport.receive(target.radio.boot, 2, &event, None))?;
     let head = head(local(number));
     let frame = check(transport.prepare_beacon(beacon(&head, target)?, &mut [0; 128]))?;
     send(transport, frame.into_reservation(), None)?;
@@ -159,7 +173,32 @@ fn start_ap(ap: &mut ApLink<(), ()>, owner: BeaconOwner) -> Test {
     Ok(())
 }
 fn with_ap(
-    test: impl FnOnce(&mut Transport, Endpoint, &mut Registry<'_>, &mut Ap, [Binding; 2]) -> Test,
+    test: impl FnOnce(
+        &mut Transport,
+        Endpoint,
+        &mut Registry<'_>,
+        &mut Ap,
+        [Binding; 2],
+        &mut GroupProbe,
+    ) -> Test,
+) -> Test {
+    let (mut transport, endpoint) = vdev_runtime()?;
+    let targets = [
+        setup_vdev(&mut transport, endpoint, 0)?,
+        setup_vdev(&mut transport, endpoint, 1)?,
+    ];
+    let mut boots = [None; MAX_DEVICES];
+    boots[0] = Some(PIPE.boot);
+    let mut group = GroupProbe::new(&check(Inventory::new(&boots))?);
+    with_ap_inventory(targets, [NS; 2], |registry, ap, bindings| {
+        test(&mut transport, endpoint, registry, ap, bindings, &mut group)
+    })
+}
+
+fn with_ap_inventory(
+    targets: [VifTarget; 2],
+    radios: [NonZeroU64; 2],
+    test: impl FnOnce(&mut Registry<'_>, &mut Ap, [Binding; 2]) -> Test,
 ) -> Test {
     let mut inventory = check(inv::Authority::new(
         inv::Generations::default(),
@@ -181,7 +220,6 @@ fn with_ap(
     check(registry.bind_ifindex(NS, interface, NonZeroU32::MIN))?;
     check(registry.publish_interface(interface))?;
     let activation = check(registry.start(interface))?;
-    let (mut transport, endpoint) = vdev_runtime()?;
     // No client station slots exist; the local AP operation must not need one.
     let mut ap = check(AccessPoint::new(
         interface.wire(),
@@ -195,7 +233,7 @@ fn with_ap(
             activation,
             inv::LinkSpec {
                 number: inv::LinkNumber::Mld(number),
-                radio: NS,
+                radio: radios[usize::from(number)],
                 address: local(number),
                 channel: None,
                 beacon_interval: Some(100),
@@ -207,13 +245,11 @@ fn with_ap(
         bindings.push(Binding {
             inventory,
             native,
-            target: setup_vdev(&mut transport, endpoint, number)?,
+            target: targets[usize::from(number)],
         });
     }
     check(registry.publish_start(activation))?;
     test(
-        &mut transport,
-        endpoint,
         &mut registry,
         &mut ap,
         bindings.try_into().map_err(|_| "bindings")?,
@@ -260,126 +296,131 @@ fn pending(
 
 #[test]
 fn ap_removal_reserves_each_local_vdev_without_any_client_peer() -> Test {
-    with_ap(|transport, endpoint, registry, ap, [first, second]| {
-        let snapshot = check(transport.vdev_snapshot(first.target))?;
-        let other = check(transport.vdev_snapshot(second.target))?;
-        assert!(
-            ApRemovalRoute::resolve(
-                registry,
-                NS,
-                first.inventory,
-                check(ap.link(first.native))?,
-                &other
-            )
-            .is_err()
-        );
-        assert!(
-            ApRemovalRoute::resolve(
-                registry,
-                NS,
-                first.inventory,
-                check(ap.link(second.native))?,
-                &snapshot
-            )
-            .is_err()
-        );
-        let route = route(registry, ap, first, &snapshot)?;
-        let other = self::route(registry, ap, second, &other)?;
-        let available = transport.available(endpoint);
-        let mut scratch = [0; MAX_REMOVAL_BYTES];
-        let frame = check(transport.prepare_ap_removal(route, &ie(0), &mut scratch))?;
-        assert_eq!(frame.bytes(), 32);
-        assert_eq!(&scratch[..4], &REMOVE_CMD.to_le_bytes());
-        assert_eq!(&scratch[20..31], &ie(0));
-        assert_eq!(
-            transport
-                .prepare_ap_removal(route, &ie(0), &mut scratch)
-                .err(),
-            Some(Error::DynamicLink(LinkError::Busy))
-        );
-        let other_frame = check(transport.prepare_ap_removal(other, &ie(1), &mut scratch))?;
-        assert_ne!(frame.ticket(), other_frame.ticket());
-        check(transport.cancel(frame.into_reservation(), None))?;
-        check(transport.cancel(other_frame.into_reservation(), None))?;
-        assert_eq!(transport.available(endpoint), available);
-        assert_eq!(transport.reserved(endpoint), 0);
-        Ok(())
-    })
+    with_ap(
+        |transport, endpoint, registry, ap, [first, second], _group| {
+            let snapshot = check(transport.vdev_snapshot(first.target))?;
+            let other = check(transport.vdev_snapshot(second.target))?;
+            assert!(
+                ApRemovalRoute::resolve(
+                    registry,
+                    NS,
+                    first.inventory,
+                    check(ap.link(first.native))?,
+                    &other
+                )
+                .is_err()
+            );
+            assert!(
+                ApRemovalRoute::resolve(
+                    registry,
+                    NS,
+                    first.inventory,
+                    check(ap.link(second.native))?,
+                    &snapshot
+                )
+                .is_err()
+            );
+            let route = route(registry, ap, first, &snapshot)?;
+            let other = self::route(registry, ap, second, &other)?;
+            let available = transport.available(endpoint);
+            let mut scratch = [0; MAX_REMOVAL_BYTES];
+            let frame = check(transport.prepare_ap_removal(route, &ie(0), &mut scratch))?;
+            assert_eq!(frame.bytes(), 32);
+            assert_eq!(&scratch[..4], &REMOVE_CMD.to_le_bytes());
+            assert_eq!(&scratch[20..31], &ie(0));
+            assert_eq!(
+                transport
+                    .prepare_ap_removal(route, &ie(0), &mut scratch)
+                    .err(),
+                Some(Error::DynamicLink(LinkError::Busy))
+            );
+            let other_frame = check(transport.prepare_ap_removal(other, &ie(1), &mut scratch))?;
+            assert_ne!(frame.ticket(), other_frame.ticket());
+            check(transport.cancel(frame.into_reservation(), None))?;
+            check(transport.cancel(other_frame.into_reservation(), None))?;
+            assert_eq!(transport.available(endpoint), available);
+            assert_eq!(transport.reserved(endpoint), 0);
+            Ok(())
+        },
+    )
 }
 
 #[test]
 fn ap_removal_ce_commit_stamps_countdown_and_keeps_vdev_until_real_retirement() -> Test {
-    with_ap(|transport, endpoint, registry, ap, [first, second]| {
-        let snapshot = check(transport.vdev_snapshot(first.target))?;
-        let route = route(registry, ap, first, &snapshot)?;
-        let event = countdown(endpoint, first.target, 0)?;
-        let mut scratch = [0; MAX_REMOVAL_BYTES];
-        let frame = check(transport.prepare_ap_removal(route, &ie(0), &mut scratch))?;
-        let rejected = transport
-            .published(frame.into_reservation(), None)
-            .err()
-            .ok_or("raw publication")?;
-        assert_eq!(rejected.reason, Error::InvalidReservation);
-        check(transport.cancel(rejected.reservation, None))?;
-        let frame = check(transport.prepare_ap_removal(route, &ie(0), &mut scratch))?;
-        let ticket = frame.ticket();
-        let mut pending = [pending(frame)?];
-        let backend = Backend::default();
-        let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
-        let mut tx = check(Tx::new(&mut Some((
-            initialize(HTC_PIPE)?.tx.ok_or("source")?,
-            backend.clone(),
-            &mut slots,
-        ))))?;
-        let credits = transport.reserved(endpoint);
-        assert_eq!(
-            transport.receive(PIPE.boot, 2, &event, None),
-            Err(Error::DynamicLink(LinkError::State))
-        );
-        assert!(
-            tx.submit_htc(HTC_PIPE, transport, &mut pending, None)
-                .is_err()
-        );
-        backend.fail(true);
-        assert_eq!(
-            check(
-                transport.publish_ap_removal(ticket, route, |transport| tx.submit_htc(
-                    HTC_PIPE,
-                    transport,
-                    &mut pending,
-                    None
-                ))
-            )?,
-            Err(IoError::Io("write"))
-        );
-        assert!(pending[0].is_some());
-        assert_eq!(transport.reserved(endpoint), credits);
-        assert_eq!(
-            transport.receive(PIPE.boot, 2, &event, None),
-            Err(Error::DynamicLink(LinkError::State))
-        );
-        backend.fail(false);
-        assert_eq!(
-            check(check(transport.publish_ap_removal(
-                ticket,
-                route,
-                |transport| tx.submit_htc(HTC_PIPE, transport, &mut pending, None)
-            ))?)?,
-            1
-        );
-        assert!(pending[0].is_none());
-        assert_eq!(transport.reserved(endpoint), 0);
-        backend.remote(4);
-        assert_eq!(check(tx.refresh(HTC_PIPE))?, 1);
-        assert_eq!(
-            check(tx.complete(HTC_PIPE))?
-                .ok_or("complete")?
-                .into_owner(),
-            99
-        );
-        verify_countdown_retirement(transport, endpoint, first, second, route, ticket)?;
-        Ok(())
-    })
+    with_ap(
+        |transport, endpoint, registry, ap, [first, second], group| {
+            let snapshot = check(transport.vdev_snapshot(first.target))?;
+            let route = route(registry, ap, first, &snapshot)?;
+            let event = countdown(endpoint, first.target, 0)?;
+            let mut scratch = [0; MAX_REMOVAL_BYTES];
+            let frame = check(transport.prepare_ap_removal(route, &ie(0), &mut scratch))?;
+            let rejected = transport
+                .published(frame.into_reservation(), None)
+                .err()
+                .ok_or("raw publication")?;
+            assert_eq!(rejected.reason, Error::InvalidReservation);
+            check(transport.cancel(rejected.reservation, None))?;
+            let frame = check(transport.prepare_ap_removal(route, &ie(0), &mut scratch))?;
+            let ticket = frame.ticket();
+            let mut pending = [pending(frame)?];
+            let backend = Backend::default();
+            let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+            let mut tx = check(Tx::new(&mut Some((
+                initialize(HTC_PIPE)?.tx.ok_or("source")?,
+                backend.clone(),
+                &mut slots,
+            ))))?;
+            let credits = transport.reserved(endpoint);
+            assert_eq!(
+                transport.receive(PIPE.boot, 2, &event, None),
+                Err(Error::DynamicLink(LinkError::State))
+            );
+            assert!(
+                tx.submit_htc(HTC_PIPE, transport, &mut pending, None)
+                    .is_err()
+            );
+            backend.fail(true);
+            assert_eq!(
+                check(
+                    transport.publish_ap_removal(ticket, route, group, |transport| tx.submit_htc(
+                        HTC_PIPE,
+                        transport,
+                        &mut pending,
+                        None
+                    ))
+                )?,
+                Err(IoError::Io("write"))
+            );
+            assert!(pending[0].is_some());
+            assert_eq!(transport.reserved(endpoint), credits);
+            assert_eq!(
+                transport.receive(PIPE.boot, 2, &event, None),
+                Err(Error::DynamicLink(LinkError::State))
+            );
+            backend.fail(false);
+            assert_eq!(
+                check(check(transport.publish_ap_removal(
+                    ticket,
+                    route,
+                    group,
+                    |transport| tx.submit_htc(HTC_PIPE, transport, &mut pending, None)
+                ))?)?,
+                1
+            );
+            assert!(pending[0].is_none());
+            assert_eq!(transport.reserved(endpoint), 0);
+            backend.remote(4);
+            assert_eq!(check(tx.refresh(HTC_PIPE))?, 1);
+            assert_eq!(
+                check(tx.complete(HTC_PIPE))?
+                    .ok_or("complete")?
+                    .into_owner(),
+                99
+            );
+            verify_countdown_retirement(transport, endpoint, first, second, route, ticket)?;
+            Ok(())
+        },
+    )
 }
 
 fn verify_countdown_retirement(
@@ -462,13 +503,29 @@ fn retire(transport: &mut Transport, endpoint: Endpoint, ticket: ApRemovalTicket
     })
 }
 
+#[derive(Debug, Eq, PartialEq)]
+struct Captured {
+    stamp: ProbeStamp,
+    payload: Vec<u8>,
+}
+impl Captured {
+    fn count(
+        &self,
+        transport: &Transport,
+        group: &GroupProbe,
+        ticket: ApRemovalTicket,
+    ) -> Test<Option<u16>> {
+        check(transport.ap_probe_removal_count(group, &self.stamp, ticket, &self.payload))
+    }
+}
 fn probe_removals(
+    group: &mut GroupProbe,
     transport: &mut Transport,
     endpoint: Endpoint,
     target: VifTarget,
     subtype: u8,
     entries: &[(u32, u8, u16)],
-) -> Test<Result<Option<wireless_ath12k::dynamic_link::ap_removal::ApProbeCountdowns>, LinkError>> {
+) -> Test<Result<Option<Captured>, LinkError>> {
     let mut frame = [0; 24];
     frame[0] = subtype << 4;
     frame[4..10].fill(255);
@@ -487,27 +544,51 @@ fn probe_removals(
     let bytes = super::mgmt_owner::rx(endpoint, target.radio.firmware_pdev, 0, &frame, &ancillary)?;
     let Inbound::ManagementRx {
         received, removals, ..
-    } = check(transport.receive(PIPE.boot, 2, &bytes, None))?
+    } = check(transport.receive(target.radio.boot, 2, &bytes, None))?
     else {
         return Err("missing management event".into());
     };
     assert_eq!(received.bytes(), &frame);
-    Ok(removals)
+    let capture = removals.and_then(|records| match records {
+        Some(records) => group.capture(records),
+        None => Ok(None),
+    });
+    let payload = check(wireless_ath12k::htc::Frame::parse(&bytes))?.payload;
+    Ok(capture.map(|stamp| {
+        stamp.map(|stamp| Captured {
+            stamp,
+            payload: payload.to_vec(),
+        })
+    }))
 }
 
 fn publish_removal(
+    group: &mut GroupProbe,
     transport: &mut Transport,
     route: ApRemovalRoute<'_>,
     number: u8,
 ) -> Test<ApRemovalTicket> {
     let mut scratch = [0; MAX_REMOVAL_BYTES];
     let frame = check(transport.prepare_ap_removal(route, &ie(number), &mut scratch))?;
+    publish_frame(group, transport, route, frame)
+}
+
+fn publish_frame(
+    group: &mut GroupProbe,
+    transport: &mut Transport,
+    route: ApRemovalRoute<'_>,
+    frame: transport::ScratchFrame<ApRemovalTicket>,
+) -> Test<ApRemovalTicket> {
     let ticket = frame.ticket();
     let mut pending = [pending(frame)?];
+    let identity = ce_owner::Identity {
+        boot: route.target().radio.boot,
+        ..HTC_PIPE
+    };
     let backend = Backend::default();
     let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
     let mut tx = check(Tx::new(&mut Some((
-        initialize(HTC_PIPE)?.tx.ok_or("source")?,
+        initialize(identity)?.tx.ok_or("source")?,
         backend.clone(),
         &mut slots,
     ))))?;
@@ -515,113 +596,114 @@ fn publish_removal(
         check(check(transport.publish_ap_removal(
             ticket,
             route,
-            |transport| tx.submit_htc(HTC_PIPE, transport, &mut pending, None)
+            group,
+            |transport| tx.submit_htc(identity, transport, &mut pending, None)
         ))?)?,
         1
     );
     backend.remote(4);
-    assert_eq!(check(tx.refresh(HTC_PIPE))?, 1);
-    assert!(check(tx.complete(HTC_PIPE))?.is_some());
+    assert_eq!(check(tx.refresh(identity))?, 1);
+    assert!(check(tx.complete(identity))?.is_some());
     Ok(ticket)
 }
 
 #[test]
 fn probe_request_countdowns_are_stamped_at_ingress_without_client_peers() -> Test {
-    with_ap(|transport, endpoint, registry, ap, [first, second]| {
-        let hw = check(u8::try_from(
-            transport
-                .radio_ready()
-                .ok_or("radio")?
-                .plan()
-                .radio()
-                .hw_link(),
-        ))?;
-        let foreign = hw.wrapping_add(1);
-        let entries = [
-            (first.target.vdev, hw, 0),
-            (second.target.vdev, hw, 4),
-            (first.target.vdev, foreign, 9),
-        ];
-        let snapshot = check(transport.vdev_snapshot(first.target))?;
-        let other = check(transport.vdev_snapshot(second.target))?;
-        let first_route = route(registry, ap, first, &snapshot)?;
-        let other_route = route(registry, ap, second, &other)?;
-        let frame =
-            check(transport.prepare_ap_removal(first_route, &ie(0), &mut [0; MAX_REMOVAL_BYTES]))?;
-        assert_eq!(
-            probe_removals(transport, endpoint, first.target, 4, &entries)?,
-            Ok(None)
-        );
-        check(transport.cancel(frame.into_reservation(), None))?;
-        let first_ticket = publish_removal(transport, first_route, 0)?;
-        let before_second = check(probe_removals(
-            transport,
-            endpoint,
-            first.target,
-            4,
-            &entries,
-        )?)?
-        .ok_or("probe count")?;
-        assert_eq!(
-            transport.ap_probe_removal_count(&before_second, first_ticket),
-            Some(0)
-        );
-        let second_ticket = publish_removal(transport, other_route, 1)?;
-        assert_eq!(
-            transport.ap_probe_removal_count(&before_second, second_ticket),
-            None
-        );
-        let captured = check(probe_removals(
-            transport,
-            endpoint,
-            first.target,
-            4,
-            &entries,
-        )?)?
-        .ok_or("probe counts")?;
-        assert_eq!(
-            transport.ap_probe_removal_count(&captured, first_ticket),
-            Some(0)
-        );
-        assert_eq!(
-            transport.ap_probe_removal_count(&captured, second_ticket),
-            Some(4)
-        );
-        assert_eq!(
-            probe_removals(transport, endpoint, first.target, 13, &entries)?,
-            Ok(None)
-        );
-        assert_eq!(
-            probe_removals(
+    with_ap(
+        |transport, endpoint, registry, ap, [first, second], group| {
+            let hw = check(u8::try_from(
+                transport
+                    .radio_ready()
+                    .ok_or("radio")?
+                    .plan()
+                    .radio()
+                    .hw_link(),
+            ))?;
+            let foreign = hw.wrapping_add(1);
+            let entries = [
+                (first.target.vdev, hw, 0),
+                (second.target.vdev, hw, 4),
+                (first.target.vdev, foreign, 9),
+            ];
+            let snapshot = check(transport.vdev_snapshot(first.target))?;
+            let other = check(transport.vdev_snapshot(second.target))?;
+            let first_route = route(registry, ap, first, &snapshot)?;
+            let other_route = route(registry, ap, second, &other)?;
+            let frame = check(transport.prepare_ap_removal(
+                first_route,
+                &ie(0),
+                &mut [0; MAX_REMOVAL_BYTES],
+            ))?;
+            assert_eq!(
+                probe_removals(group, transport, endpoint, first.target, 4, &entries)?,
+                Ok(None)
+            );
+            check(transport.cancel(frame.into_reservation(), None))?;
+            let first_ticket = publish_removal(group, transport, first_route, 0)?;
+            let before_second = check(probe_removals(
+                group,
                 transport,
                 endpoint,
                 first.target,
                 4,
-                &[(first.target.vdev, foreign, 9)]
-            )?,
-            Ok(None)
-        );
-        assert_eq!(
-            probe_removals(
+                &entries,
+            )?)?
+            .ok_or("probe count")?;
+            assert_eq!(
+                before_second.count(transport, group, first_ticket)?,
+                Some(0)
+            );
+            let second_ticket = publish_removal(group, transport, other_route, 1)?;
+            assert_eq!(before_second.count(transport, group, second_ticket)?, None);
+            let captured = check(probe_removals(
+                group,
                 transport,
                 endpoint,
                 first.target,
                 4,
-                &[entries[0], entries[0]]
-            )?,
-            Err(LinkError::Wire)
-        );
-        verify_probe_replacement(
-            transport,
-            endpoint,
-            registry,
-            ap,
-            first,
-            [first_ticket, second_ticket],
-            &captured,
-        )?;
-        Ok(())
-    })
+                &entries,
+            )?)?
+            .ok_or("probe counts")?;
+            assert_eq!(captured.count(transport, group, first_ticket)?, Some(0));
+            assert_eq!(captured.count(transport, group, second_ticket)?, Some(4));
+            assert_eq!(
+                probe_removals(group, transport, endpoint, first.target, 13, &entries)?,
+                Ok(None)
+            );
+            assert_eq!(
+                probe_removals(
+                    group,
+                    transport,
+                    endpoint,
+                    first.target,
+                    4,
+                    &[(first.target.vdev, foreign, 9)]
+                )?,
+                Ok(None)
+            );
+            assert_eq!(
+                probe_removals(
+                    group,
+                    transport,
+                    endpoint,
+                    first.target,
+                    4,
+                    &[entries[0], entries[0]]
+                )?,
+                Err(LinkError::Wire)
+            );
+            verify_probe_replacement(
+                transport,
+                endpoint,
+                registry,
+                ap,
+                first,
+                [first_ticket, second_ticket],
+                (&captured, group),
+            )?;
+            Ok(())
+        },
+    )
 }
 
 fn verify_probe_replacement(
@@ -631,7 +713,7 @@ fn verify_probe_replacement(
     ap: &Ap,
     first: Binding,
     [first_ticket, second_ticket]: [ApRemovalTicket; 2],
-    captured: &wireless_ath12k::dynamic_link::ap_removal::ApProbeCountdowns,
+    (captured, group): (&Captured, &mut GroupProbe),
 ) -> Test {
     retire(transport, endpoint, first_ticket)?;
     let next = setup_vdev(transport, endpoint, 0)?;
@@ -647,25 +729,16 @@ fn verify_probe_replacement(
         },
         &next_snapshot,
     )?;
-    let replacement_ticket = publish_removal(transport, replacement, 0)?;
-    assert_eq!(
-        transport.ap_probe_removal_count(captured, replacement_ticket),
-        None
-    );
-    assert_eq!(
-        transport.ap_probe_removal_count(captured, first_ticket),
-        None
-    );
-    assert_eq!(
-        transport.ap_probe_removal_count(captured, second_ticket),
-        Some(4)
-    );
+    let replacement_ticket = publish_removal(group, transport, replacement, 0)?;
+    assert_eq!(captured.count(transport, group, replacement_ticket)?, None);
+    assert_eq!(captured.count(transport, group, first_ticket)?, None);
+    assert_eq!(captured.count(transport, group, second_ticket)?, Some(4));
     Ok(())
 }
 
 #[test]
 fn ap_removal_rejects_replaced_beacon_lifetime_even_with_same_vdev() -> Test {
-    with_ap(|transport, _, registry, ap, [first, _]| {
+    with_ap(|transport, _, registry, ap, [first, _], group| {
         let snapshot = check(transport.vdev_snapshot(first.target))?;
         let old = route(registry, ap, first, &snapshot)?;
         let mut scratch = [0; MAX_REMOVAL_BYTES];
@@ -683,7 +756,7 @@ fn ap_removal_rejects_replaced_beacon_lifetime_even_with_same_vdev() -> Test {
         start_ap(owner, BeaconOwner::Firmware)?;
         let replacement = route(registry, ap, first, &snapshot)?;
         assert_eq!(
-            transport.publish_ap_removal(ticket, replacement, |_| ()),
+            transport.publish_ap_removal(ticket, replacement, group, |_| ()),
             Err(Error::DynamicLink(LinkError::Identity))
         );
         check(transport.cancel(frame.into_reservation(), None))?;
@@ -692,4 +765,104 @@ fn ap_removal_rejects_replaced_beacon_lifetime_even_with_same_vdev() -> Test {
         check(transport.cancel(next.into_reservation(), None))?;
         Ok(())
     })
+}
+
+#[test]
+fn group_probe_counts_follow_original_partner_publication_not_numeric_vdev() -> Test {
+    let second_boot = transport::BootIdentity {
+        device: PIPE.boot.device.saturating_add(1),
+        ..PIPE.boot
+    };
+    let (mut first, first_endpoint) = vdev_runtime()?;
+    let (mut second, second_endpoint) = super::vdev_runtime_on(second_boot, 5)?;
+    let first_target = setup_vdev(&mut first, first_endpoint, 0)?;
+    let second_target = setup_vdev(&mut second, second_endpoint, 1)?;
+    assert_eq!(first_target.vdev, second_target.vdev);
+    assert_ne!(first_target.radio, second_target.radio);
+    let mut boots = [None; MAX_DEVICES];
+    boots[0] = Some(PIPE.boot);
+    boots[MAX_DEVICES - 1] = Some(second_boot);
+    let mut group = GroupProbe::new(&check(Inventory::new(&boots))?);
+    with_ap_inventory(
+        [first_target, second_target],
+        [NS, NS.saturating_add(1)],
+        |registry, ap, [local, partner]| {
+            let local_snapshot = check(first.vdev_snapshot(first_target))?;
+            let partner_snapshot = check(second.vdev_snapshot(second_target))?;
+            let local_route = route(registry, ap, local, &local_snapshot)?;
+            let partner_route = route(registry, ap, partner, &partner_snapshot)?;
+            let local_ticket = publish_removal(&mut group, &mut first, local_route, 0)?;
+            let prepared = check(second.prepare_ap_removal(
+                partner_route,
+                &ie(1),
+                &mut [0; MAX_REMOVAL_BYTES],
+            ))?;
+            let partner_ticket = prepared.ticket();
+            let entries = [(first_target.vdev, 1, 0), (second_target.vdev, 5, 9)];
+            let before = check(probe_removals(
+                &mut group,
+                &mut first,
+                first_endpoint,
+                first_target,
+                4,
+                &entries,
+            )?)?
+            .ok_or("local probe")?;
+            assert_eq!(before.count(&first, &group, local_ticket)?, Some(0));
+            assert_eq!(before.count(&second, &group, partner_ticket)?, None);
+            assert_eq!(
+                publish_frame(&mut group, &mut second, partner_route, prepared)?,
+                partner_ticket
+            );
+            assert_eq!(before.count(&second, &group, partner_ticket)?, None);
+            let after = check(probe_removals(
+                &mut group,
+                &mut first,
+                first_endpoint,
+                first_target,
+                4,
+                &entries,
+            )?)?
+            .ok_or("group probe")?;
+            assert_eq!(after.count(&first, &group, local_ticket)?, Some(0));
+            assert_eq!(after.count(&second, &group, partner_ticket)?, Some(9));
+            let reverse = check(probe_removals(
+                &mut group,
+                &mut second,
+                second_endpoint,
+                second_target,
+                4,
+                &entries,
+            )?)?
+            .ok_or("partner probe")?;
+            assert_eq!(reverse.count(&first, &group, local_ticket)?, Some(0));
+            assert_eq!(reverse.count(&second, &group, partner_ticket)?, Some(9));
+            assert_eq!(
+                probe_removals(
+                    &mut group,
+                    &mut first,
+                    first_endpoint,
+                    first_target,
+                    4,
+                    &[entries[1], entries[1]]
+                )?,
+                Err(LinkError::Wire)
+            );
+            let mut unrelated = [None; MAX_DEVICES];
+            unrelated[0] = Some(PIPE.boot);
+            let mut foreign_group = GroupProbe::new(&check(Inventory::new(&unrelated))?);
+            assert_eq!(
+                probe_removals(
+                    &mut foreign_group,
+                    &mut second,
+                    second_endpoint,
+                    second_target,
+                    4,
+                    &entries
+                )?,
+                Err(LinkError::Identity)
+            );
+            Ok(())
+        },
+    )
 }

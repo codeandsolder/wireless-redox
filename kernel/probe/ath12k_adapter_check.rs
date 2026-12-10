@@ -775,7 +775,8 @@ mod startup_codegen {
     #[used]
     static AP_PROBE_COUNT: fn(
         &Controller,
-        &wireless_ath12k::dynamic_link::ap_removal::ApProbeCountdowns,
+        &wireless_ath12k::htc_ingress::Event,
+        &super::streaming::CpuPacket,
         wireless_ath12k::dynamic_link::ap_removal::ApRemovalTicket,
     ) -> core::result::Result<
         Option<u16>,
