@@ -26,7 +26,7 @@ use wireless_ath12k::{
 
 use super::{
     firmware_memory, hif_start, htc,
-    irq_lock::{IrqSave, flush},
+    irq_lock::{IrqSave, flush, reschedule},
     platform_resources,
     qrtr::{self, Socket, Wake},
     remoteproc,
@@ -577,9 +577,10 @@ impl<C: Control> Worker<C> {
         let delay = msecs_to_jiffies(u32::try_from(delay).unwrap_or(u32::MAX));
         let closed = this.closed.lock();
         if !*closed {
-            // Previous deadlines are monotonically earlier. If that
-            // timer is pending it will wake us to recompute the new one.
-            let _ = workqueue::system().enqueue_delayed::<Arc<Self>, 1>(this.clone(), delay);
+            // A QMI response can replace a long command deadline with
+            // an earlier HTC or refill deadline. Move the original timer
+            // rather than leaving its obsolete deadline pending.
+            reschedule::<Self, 1>(this.clone(), delay);
         }
     }
 
