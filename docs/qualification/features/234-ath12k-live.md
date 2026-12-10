@@ -499,3 +499,51 @@ HTT reservation, definitive actual CE publication/cancellation,
 then exact original ordered HTT payload and acknowledged boot/radio
 context. No competing native transport or speculative publication
 path was added.
+
+## Original native transport and ordered ingress contract
+
+The renewed #234 claim recovered the entire previous checkpoint
+(ac8adcfc, identical source tree at 4c47efb1). The boot-local
+calibration owner now supplies a typed preparation method for the
+existing serialized Transport. It requires the acknowledged WMI
+physical radio and chip, accepted HTT version and published LMAC
+inventory. It resolves the negotiated HTT service/CE pipe and calls
+the original Transport::prepare, returning its unique reservation,
+exact 40-byte HTC frame and exchange ticket. If reservation fails,
+the unpublished exchange is cancelled while both owners remain
+exclusively borrowed. No endpoint, firmware pdev or credit is
+invented. Mapping and definitive CE publication/cancellation remain
+with the original existing transport owner.
+
+Ordered receive uses the original htc_ingress::Event and exact
+returned CPU packet. Raw HTT and negotiated HTT service payloads
+share one route, while other services, stale boot/radio, and old
+cookies do not participate. Loss of an active exchange's validated
+extent invalidates the response, not a synthetic empty packet; a
+later loss cannot retroactively invalidate an already complete
+report. The caller supplies the original acknowledged radio context
+and must not substitute a kernel clock for firmware timing.
+
+A new integration target starts the original typed QMI, HTC, WMI
+and LMAC owners using deterministic platform-register/firmware
+fixtures, preserving one original hardware/cookie witness from
+WMI INIT through LMAC. Runtime uses actual native CE Tx::submit_htc,
+Rx status/completion/synchronization and htc_ingress::Ingress.
+Tests require the real negotiated endpoint and acknowledged PDEV 1,
+reject requests before each startup milestone, wrong chip/PDEV/
+boot, prove failed descriptor publication retains the original
+mapping/reservation until cancellation, and observe a firmware
+response after the CE doorbell but before the calibration owner's
+publication receipt. They replay the exact IPQ5332 capture with only
+the opaque cookie changed to the request ticket, through both raw
+CE5 and framed HTT CE1, including nonzero unused buffer padding,
+same-byte WMI message, old cookie, stale boot, invalid extent and
+independent TX DMA completion. No hardware/native firmware echo
+claim is made from the fixture.
+
+31/31 focused tests (28 unit, 3 integration) and strict Clippy
+passed on pinned nightly through managed sccache.
+Logs: /home/jan/build/wireless-redox/quality/calcache-20261210-1606/transport-{clippy,test}.log.
+The production composition must use this reservation and ingress
+contract; the physical Wave7 remains held for the #404 diagnostic
+boot trial, so #234 has not acquired a competing hardware lease.

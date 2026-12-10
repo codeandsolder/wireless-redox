@@ -11,8 +11,11 @@ use core::num::NonZeroU64;
 use super::{Collector, Error as ExchangeError, Progress, REQUEST_BYTES, Request, State};
 use crate::{
     calibration_cache::{Context, latency},
+    ce_owner::Identity,
     diagnostic_catalog::Profile,
-    transport::{BootIdentity, Radio},
+    htc::Service,
+    htc_ingress::Event,
+    transport::{self, BootIdentity, Radio, Reservation, Transport},
 };
 
 /// Lifecycle failure, distinct from a firmware statistics response failure.
@@ -36,11 +39,21 @@ pub enum Error {
     Pending,
     /// The request or response protocol rejected an operation.
     Exchange(ExchangeError),
+    /// The original negotiated HTC owner rejected preparation.
+    Transport(transport::Error),
+    /// The original HTT event no longer has its validated packet extent.
+    InvalidExtent,
 }
 
 impl From<ExchangeError> for Error {
     fn from(error: ExchangeError) -> Self {
         Self::Exchange(error)
+    }
+}
+
+impl From<transport::Error> for Error {
+    fn from(error: transport::Error) -> Self {
+        Self::Transport(error)
     }
 }
 
@@ -72,6 +85,47 @@ pub struct Prepared {
     pub ticket: Ticket,
     /// Encode within the existing HTC service/CE owner, not a second path.
     pub bytes: [u8; REQUEST_BYTES],
+}
+
+/// Original service reservation and the one request encoded for it.
+/// Map the complete bytes into the existing CE packet; retain the
+/// reservation through definitive publication or cancellation.
+#[derive(Debug)]
+#[must_use = "publish or cancel the original transport reservation"]
+pub struct Reserved {
+    identity: Identity,
+    request: Prepared,
+    reservation: Reservation,
+}
+
+impl Reserved {
+    /// Original physical boot and negotiated transmit pipe.
+    #[must_use = "publish through this original CE owner"]
+    pub const fn identity(&self) -> Identity {
+        self.identity
+    }
+
+    /// Exchange identity to receive the definitive publication outcome.
+    #[must_use = "retain the original calibration exchange identity"]
+    pub const fn ticket(&self) -> Ticket {
+        self.request.ticket
+    }
+
+    /// Complete encoded HTC frame, including the reserved sequence/header.
+    #[must_use = "map the original frame without substituting a header"]
+    pub fn bytes(&self) -> [u8; 8 + REQUEST_BYTES] {
+        let mut bytes = [0; 8 + REQUEST_BYTES];
+        bytes[..8].copy_from_slice(&self.reservation.header().to_wire());
+        bytes[8..].copy_from_slice(&self.request.bytes);
+        bytes
+    }
+
+    /// Transfer the unique reservation to the original mapped packet,
+    /// or cancel it through the transport if mapping fails.
+    #[must_use = "retain the reservation until the original CE outcome"]
+    pub const fn into_reservation(self) -> Reservation {
+        self.reservation
+    }
 }
 
 #[derive(Debug)]
@@ -145,6 +199,70 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Owner<S> {
         Ok(Prepared { ticket, bytes })
     }
 
+    /// Prepare a read-only request on the original boot's negotiated HTT
+    /// endpoint, after its WMI/HTT/LMAC startup. The supplied context must
+    /// describe the acknowledged physical radio, including its selected
+    /// firmware pdev; no MAC index or guessed endpoint is accepted.
+    ///
+    /// The caller serializes the original HTC state and this boot-local
+    /// owner during reservation. Mapping and CE publication happen
+    /// afterwards, through the normal transport resource owner. A failed
+    /// reservation cannot leave an active calibration exchange.
+    ///
+    /// # Errors
+    /// Rejects unacknowledged or different radio/boot/chip, incomplete
+    /// startup, or unavailable transport/exchange ownership.
+    pub fn prepare_transport(
+        &mut self,
+        transport: &mut Transport,
+        profile: Profile,
+        context: Context,
+    ) -> Result<Reserved, Error> {
+        if context.radio.boot != self.boot {
+            return Err(Error::WrongBoot);
+        }
+        let ready = transport
+            .radio_ready()
+            .ok_or(transport::Error::RadioNotReady)?;
+        if ready.radio().boot != self.boot {
+            return Err(Error::WrongBoot);
+        }
+        if ready.radio() != context.radio || ready.plan().chip() != context.chip {
+            return Err(transport::Error::WrongRadioPlan.into());
+        }
+        transport
+            .htt_version()
+            .ok_or(transport::Error::HttNotReady)?;
+        if !transport.lmac_published() {
+            return Err(transport::Error::LmacNotReady.into());
+        }
+        let endpoint = transport
+            .service_endpoint(Service::HTT)
+            .ok_or(transport::Error::MissingService)?;
+        let pipe = transport
+            .binding(endpoint)
+            .ok_or(transport::Error::UnboundEndpoint)?
+            .tx_pipe;
+        let request = self.prepare(profile, context)?;
+        let reservation = match transport.prepare(endpoint, &request.bytes) {
+            Ok(reservation) => reservation,
+            Err(error) => {
+                // Both owners are exclusively borrowed; no mapped packet
+                // or concurrent ingress can exist for the failed reserve.
+                self.cancel_unpublished(request.ticket)?;
+                return Err(error.into());
+            }
+        };
+        Ok(Reserved {
+            identity: Identity {
+                boot: self.boot,
+                pipe,
+            },
+            request,
+            reservation,
+        })
+    }
+
     fn active(&self, ticket: Ticket) -> Result<&Active<S>, Error> {
         self.active
             .as_ref()
@@ -196,6 +314,51 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Owner<S> {
             active.observed = true;
         }
         Ok(progress?)
+    }
+
+    /// Route an original ordered ingress event using the exact packet owner
+    /// returned by HTC. Raw CE HTT and negotiated HTT Service extents use
+    /// the same exchange; other services are unrelated even if their bytes
+    /// resemble a calibration reply. The capture context must be sampled
+    /// from the acknowledged radio, not inferred from the response cookie.
+    ///
+    /// # Errors
+    /// Rejects loss of the validated extent for the active physical radio
+    /// and propagates correlated protocol failures.
+    pub fn observe_event(
+        &mut self,
+        origin: BootIdentity,
+        context: Context,
+        event: Event,
+        packet: &[u8],
+    ) -> Result<Progress, Error> {
+        if origin != self.boot
+            || context.radio.boot != origin
+            || self.pending_radio() != Some(context.radio)
+        {
+            return Ok(Progress::Unrelated);
+        }
+        let extent = match event {
+            Event::RawHtt(extent) => extent,
+            Event::Service {
+                service: Service::HTT,
+                payload,
+                ..
+            } => payload,
+            _ => return Ok(Progress::Unrelated),
+        };
+        let Some(bytes) = extent.bytes(packet) else {
+            // The original extent was lost, not a received empty frame.
+            if let Some(active) = self.active.as_mut() {
+                if active.collector.state != State::Pending {
+                    return Err(ExchangeError::Terminal.into());
+                }
+                active.observed = true;
+                active.collector.invalidate();
+            }
+            return Err(Error::InvalidExtent);
+        };
+        self.observe(context, bytes)
     }
 
     /// Return the original report only after definitive publication and
