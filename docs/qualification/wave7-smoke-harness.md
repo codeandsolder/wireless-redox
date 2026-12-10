@@ -170,3 +170,18 @@ features. The actual Kbuild ELF note retained by the corrected
 flat binary hashes to f739c65e83bf8ab5fd6b18d7681782e5bd039f9b7140ad1510c5622e991d93ea.
 The real stripped variant is rejected. Initial local harness regression
 and ShellCheck pass. Full native physical smoke remains #362.
+
+Final offline checks use actual 6.18.64 ARM64 Kbuild vmlinux and
+crypto/cmac.ko. The retained module note hash is
+c45d067ef39fb0f6cbd5da0b26ce855b0985aa080d8753024c33943ee8f49648;
+removing the actual module build ID is rejected as well. The receipt
+seal covers the input manifest, pins, both notes, and emitted-image
+attestation results. Native lifecycle evidence includes dmesg on exit.
+The regression suite exercises changed/extra/symlinked payload files,
+missing signature, ambiguous boot identities, zero build IDs, learned
+bridge FDB port identity (including its high byte and ambiguous/local
+records), and SquashFS bytes_used bounds. Actual target ARM64 BusyBox
+ash and applets extracted from the retained 6 GHz stock image were
+executed under QEMU: FDB port 258 and actual SquashFS bytes_used
+10940024 both match the host observations and unsquashfs. This is
+target userspace format evidence, not native hardware execution.

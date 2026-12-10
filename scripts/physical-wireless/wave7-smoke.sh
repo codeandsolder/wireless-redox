@@ -20,7 +20,7 @@ usage:
   wave7-smoke.sh cycle CAMPAIGN WORKER LEASE PINS_RECEIPT NATIVE_RECEIPT NEW_RECEIPT
   wave7-smoke.sh verify-restored CAMPAIGN WORKER LEASE STOCK_RECEIPT NEW_RECEIPT
   wave7-smoke.sh self-test [SCRATCH]
-  wave7-smoke.sh kernel-note-test KBUILD_ELF SCRATCH
+  wave7-smoke.sh note-test KBUILD_ELF KBUILD_MODULE SCRATCH
 EOF
     exit 2
 }
@@ -40,8 +40,8 @@ field() {
 
 begin_receipt() {
     local dest=$1
+    [[ ! -e $dest && ! -L $dest ]] || die 'receipt already exists'
     receipt=$(realpath -m "$dest")
-    [[ ! -e $receipt && ! -L $receipt ]] || die 'receipt already exists'
     mkdir -- "$receipt"
     printf '%s\n' incomplete > "$receipt/status"
 }
@@ -115,11 +115,11 @@ published_tree() {
     printf '%s\n' "$revision"
 }
 
-prepare() {
+prepare() (
     [[ $# == 6 ]] || usage
     local mode=$1 tree kernel nand ram=$5 work root band release base
     local binary debug dtb ram_dtb owrt source_rev knote mnote module payload
-    local kernel_size kernel_hash root_size root_hash
+    local kernel_size kernel_hash root_size root_hash nand_hash boot_hash
     [[ $mode == nand || $mode == ram ]] || usage
     tree=$(realpath -e "$2")
     kernel=$(realpath -e "$3")
@@ -151,11 +151,14 @@ prepare() {
     "$tree/scripts/wave7/verify-native-radio-image.sh" "$root" > "$receipt/root-policy.log"
     # This is the actual SquashFS and static kernel FIT payload in the
     # attested sysupgrade archive, not a re-packed staging directory.
+    nand_hash=$(digest "$nand")
+    boot_hash=$nand_hash
     kernel_size=$(tar xOf "$nand" sysupgrade-acer_wave7/kernel | wc -c)
     kernel_hash=$(tar xOf "$nand" sysupgrade-acer_wave7/kernel | stream_digest)
     root_size=$(tar xOf "$nand" sysupgrade-acer_wave7/root | wc -c)
     root_hash=$(tar xOf "$nand" sysupgrade-acer_wave7/root | stream_digest)
     if [[ $mode == ram ]]; then
+        boot_hash=$(digest "$ram")
         binary="$base/vmlinux-initramfs"
         debug="$base/vmlinux-initramfs.debug"
         sha256sum "$ram" "$binary" "$debug" "$ram_dtb" >> "$receipt/inputs.sha256"
@@ -183,16 +186,30 @@ nand_kernel_size=$kernel_size
 nand_kernel_sha256=$kernel_hash
 nand_root_size=$root_size
 nand_root_sha256=$root_hash
+nand_image_sha256=$nand_hash
+boot_image_sha256=$boot_hash
 openwrt_revision=$owrt
 wireless_revision=$source_rev
 EOF
+    pin_evidence "$receipt" "$mode" > "$receipt/pins.sha256"
     read_pins "$receipt"
     printf '%s\n' prepared > "$receipt/status"
     printf 'WAVE7 SMOKE ARTIFACT IDENTITY PREPARED: %s\n' "$receipt"
-}
+)
+
+# Recompute the fixed evidence set instead of letting an input checksum
+# file choose arbitrary paths. Receipts detect accidental changes; they
+# are not a replacement for the scheduler's publication attestation.
+pin_evidence() (
+    local root=$1 mode=$2
+    cd "$root" || return 1
+    sha256sum pins.txt kernel.note module.note payload.sha256 kernel-notes.txt \
+        module-notes.txt inputs.sha256 nand-attestation.log root-policy.log || return 1
+    if [[ $mode == ram ]]; then sha256sum ram-attestation.log || return 1; fi
+)
 
 read_pins() {
-    local root=$1 file="$1/pins.txt" key
+    local root=$1 file="$1/pins.txt" key nand_image boot_image owrt source_rev evidence
     [[ -f $file && ! -L $file ]] || die 'missing artifact pins'
     mode=$(field "$file" mode)
     release=$(field "$file" release)
@@ -204,12 +221,19 @@ read_pins() {
     khash=$(field "$file" nand_kernel_sha256)
     rsize=$(field "$file" nand_root_size)
     rhash=$(field "$file" nand_root_sha256)
+    nand_image=$(field "$file" nand_image_sha256)
+    boot_image=$(field "$file" boot_image_sha256)
+    owrt=$(field "$file" openwrt_revision)
+    source_rev=$(field "$file" wireless_revision)
     [[ $mode == nand || $mode == ram ]] || die 'invalid mode pin'
     [[ $band == 5g || $band == 6g ]] || die 'invalid RF pin'
     [[ $release =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die 'invalid release pin'
     [[ $ksize =~ ^[1-9][0-9]{0,7}$ && $rsize =~ ^[1-9][0-9]{0,7}$ ]] || die 'invalid image lengths'
     ((ksize < 71434240 && rsize <= 29204480)) || die 'image lengths outside board capacity'
-    for key in "$knote" "$mnote" "$payload" "$khash" "$rhash"; do
+    [[ $owrt =~ ^[0-9a-f]{40}$ && $source_rev =~ ^[0-9a-f]{40}$ ]] ||
+        die 'invalid source revision pin'
+    [[ $mode != nand || $nand_image == "$boot_image" ]] || die 'NAND boot image identity differs'
+    for key in "$knote" "$mnote" "$payload" "$khash" "$rhash" "$nand_image" "$boot_image"; do
         hash_value "$key" || die 'invalid artifact digest'
     done
     [[ $(digest "$root/kernel.note") == "$knote" &&
@@ -217,6 +241,8 @@ read_pins() {
        $(digest "$root/payload.sha256") == "$payload" ]] || die 'artifact pin evidence differs'
     check_build_id "$root/kernel-notes.txt" || die 'missing kernel build-ID evidence'
     check_build_id "$root/module-notes.txt" || die 'missing module build-ID evidence'
+    evidence=$(pin_evidence "$root" "$mode") || die 'incomplete artifact evidence'
+    printf '%s\n' "$evidence" | cmp -s - "$root/pins.sha256" || die 'artifact receipt seal mismatch'
 }
 
 lease_remote() {
@@ -236,7 +262,7 @@ lease_remote() {
         ((expires - $(date +%s) >= 300)) || die 'renew Wave7 lease before group lifecycle test'
     fi
     safe_args "$action" "$@"
-    cp "$lease" "$receipt/lease.txt"
+    cp "$lease" "$receipt/lease.txt" || die 'cannot record canonical lease'
     "$campaign" hardware-run "$worker" "$lease" ssh -o BatchMode=yes -o ConnectTimeout=5 \
         wave7-openwrt "sh -s -- $action $*" < "$remote"
 }
@@ -256,6 +282,9 @@ stock_observation() {
         value=$(field "$receipt/stock.txt" "$key") || die "missing $key"
         hash_value "$value" || die "invalid $key"
     done
+    value=$(field "$receipt/stock.txt" stock_root_bytes) || die 'missing stock root size'
+    [[ $value =~ ^[1-9][0-9]{0,7}$ ]] || die 'invalid stock root size'
+    (( value >= 96 && value <= 29204480 )) || die 'stock root size outside board capacity'
     [[ $(grep -c '^stock_platform=' "$receipt/stock.txt") == 2 &&
        $(grep -c '^stock_remoteproc=' "$receipt/stock.txt") == 3 ]] ||
         die 'incomplete stock physical identity'
@@ -266,7 +295,7 @@ native_observation() {
     local action=$1 campaign=$2 worker=$3 lease=$4 pins=$5 previous=$6
     [[ $(cat "$pins/status") == prepared ]] || die 'unprepared artifact identity'
     read_pins "$pins"
-    local prior id
+    local prior id actual
     if [[ $action == verify ]]; then
         [[ $(cat "$previous/status") == stock-snapshot ]] || die 'original stock snapshot required'
         prior="$previous/stock.txt"
@@ -283,6 +312,16 @@ native_observation() {
         > "$receipt/native.txt" 2>"$receipt/native.stderr"; then
         die "native observation failed; preserve state and recover using the qualified path: $receipt"
     fi
+    actual=$(field "$receipt/native.txt" boot_id)
+    boot_value "$actual" || die 'invalid observed native boot ID'
+    if [[ $action == verify ]]; then
+        [[ $actual != "$id" ]] || die 'native boot unchanged'
+    else
+        [[ $actual == "$id" ]] || die 'cycle changed boot'
+    fi
+    [[ $(field "$receipt/native.txt" kernel_note_sha256) == "$knote" &&
+       $(field "$receipt/native.txt" payload_sha256) == "$payload" ]] ||
+        die 'observed artifact identity differs'
     grep -Fxq NATIVE_INITIAL_RUNNING_PASS "$receipt/native.txt" || die 'missing initial native readiness'
     if [[ $action == cycle ]]; then
         grep -Fxq NATIVE_PAIRED_RETIREMENT_PASS "$receipt/native.txt" || die 'missing paired retirement receipt'
@@ -333,11 +372,40 @@ self_test() (
     if field "$work/duplicate" boot_id >/dev/null; then die 'ambiguous boot receipt accepted'; fi
     printf 'Build ID: %040d\n' 0 > "$work/zero-note"
     if check_build_id "$work/zero-note"; then die 'zero build ID accepted'; fi
+    # Real binary Linux bridge UAPI records, not a textual bridge mock.
+    printf '\000\340\114\150\000\155\002\000\000\000\000\000\001\000\000\000' > "$work/fdb"
+    [[ $(bash "$remote" fdb-port 00e04c68006d "$work/fdb") == 258 ]] ||
+        die 'lost bridge high port byte'
+    printf '\000\340\114\150\000\155\005\001\000\000\000\000\000\000\000\000' >> "$work/fdb"
+    [[ $(bash "$remote" fdb-port 00e04c68006d "$work/fdb") == 258 ]] ||
+        die 'local FDB entry mistaken for learned peer'
+    cat "$work/fdb" "$work/fdb" > "$work/duplicate-fdb"
+    [[ $(bash "$remote" fdb-port 00e04c68006d "$work/duplicate-fdb") == 258 ]] ||
+        die 'duplicate same-port observation rejected'
+    printf '\000\340\114\150\000\155\005\000\000\000\000\000\000\000\000\000' >> "$work/fdb"
+    if bash "$remote" fdb-port 00e04c68006d "$work/fdb" >/dev/null; then
+        die 'ambiguous learned management port accepted'
+    fi
+    if bash "$remote" fdb-port 001122334455 "$work/fdb" >/dev/null; then
+        die 'absent learned management port accepted'
+    fi
+    # SquashFS little-endian bytes_used, independent of UBI padding.
+    printf 'hsqs' > "$work/squashfs"
+    dd if=/dev/zero bs=1 count=36 status=none >> "$work/squashfs"
+    printf '\000\000\020\000\000\000\000\000' >> "$work/squashfs"
+    [[ $(bash "$remote" squashfs-bytes "$work/squashfs") == 1048576 ]] ||
+        die 'wrong SquashFS bytes_used'
+    printf '\377\377\377\377\377\377\377\377' |
+        dd of="$work/squashfs" bs=1 seek=40 conv=notrunc status=none
+    if bash "$remote" squashfs-bytes "$work/squashfs" >/dev/null; then die 'oversized SquashFS accepted'; fi
+    printf 'bad!' | dd of="$work/squashfs" bs=1 conv=notrunc status=none
+    if bash "$remote" squashfs-bytes "$work/squashfs" >/dev/null; then die 'wrong root magic accepted'; fi
+
     printf 'WAVE7 SMOKE HARNESS SELF-TEST PASS\n'
 )
 
-kernel_note_test() (
-    local debug=$1 scratch=$2 work expected
+note_test() (
+    local debug=$1 module=$2 scratch=$3 work expected module_expected
     work=$(mktemp -d "$scratch/wave7-note-test.XXXXXXXX")
     trap 'rm -rf -- "$work"' EXIT
     llvm-objcopy -O binary -R .reginfo -R .note -R .comment -R .mdebug \
@@ -349,7 +417,13 @@ kernel_note_test() (
     if kernel_note "$debug" "$work/stripped" "$work" >/dev/null 2>"$work/stripped.stderr"; then
         die 'legacy zero-filled kernel note accepted'
     fi
-    printf 'WAVE7 REAL KBUILD ELF NOTE PRESERVATION PASS %s\n' "$expected"
+    module_expected=$(module_note "$module" "$work")
+    hash_value "$module_expected"
+    llvm-objcopy -R .note.gnu.build-id "$module" "$work/module-stripped.ko"
+    if module_note "$work/module-stripped.ko" "$work" >/dev/null 2>"$work/module-stripped.stderr"; then
+        die 'stripped module note accepted'
+    fi
+    printf 'WAVE7 REAL KBUILD ELF NOTE PRESERVATION PASS %s %s\n' "$expected" "$module_expected"
 )
 
 case "${1:-}" in
@@ -383,9 +457,9 @@ case "${1:-}" in
         [[ $# -le 2 ]] || usage
         self_test "${2:-${TMPDIR:-/tmp}}"
         ;;
-    kernel-note-test)
-        [[ $# == 3 ]] || usage
-        kernel_note_test "$2" "$3"
+    note-test)
+        [[ $# == 4 ]] || usage
+        note_test "$2" "$3" "$4"
         ;;
     *) usage ;;
 esac

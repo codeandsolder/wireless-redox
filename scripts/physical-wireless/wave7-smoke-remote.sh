@@ -82,8 +82,7 @@ fdb_ports() {
     local mac="$1" file="$2"
     hexdump -v -e '16/1 "%02x " "\n"' "$file" |
         awk -v mac="$mac" '
-        function byte(s) {return 16*(index("0123456789abcdef",substr(s,1,1))-1)+
-                                   index("0123456789abcdef",substr(s,2,1))-1}
+        function byte(s) {return 16*(index("0123456789abcdef",substr(s,1,1))-1)+index("0123456789abcdef",substr(s,2,1))-1}
         NF==16 && $1$2$3$4$5$6==mac && $8=="00" {
             print byte($7)+256*byte($13)
         }' | sort -u
@@ -206,8 +205,7 @@ squashfs_bytes() {
     [ "$(hexdump -v -n 4 -e '1/1 "%02x"' "$file")" = 68737173 ] || return 1
     size=$(hexdump -v -s 40 -n 8 -e '1/1 "%02x\n"' "$file" |
         awk '
-        function byte(s) {return 16*(index("0123456789abcdef",substr(s,1,1))-1)+
-                                   index("0123456789abcdef",substr(s,2,1))-1}
+        function byte(s) {return 16*(index("0123456789abcdef",substr(s,1,1))-1)+index("0123456789abcdef",substr(s,2,1))-1}
         BEGIN {scale=1}
         {if(NF!=1 || length($1)!=2) bad=1; total+=byte($1)*scale; scale*=256}
         END {if(bad || NR!=8 || total<96 || total>29204480) exit 1; printf "%.0f\n",total}') ||
@@ -244,6 +242,11 @@ stock_identity() (
     printf '%s\n' "$snapshot" | sort | sed 's/^/stock_remoteproc=/'
     [ -z "$(cat /sys/module/firmware_class/parameters/path)" ] ||
         die 'unexpected stock firmware override'
+    release=$(uname -r) || return 1
+    for path in "updates/$release" updates "$release"; do
+        [ ! -e "/lib/firmware/$path/ath12k" ] && [ ! -L "/lib/firmware/$path/ath12k" ] ||
+            die 'higher priority stock firmware tree'
+    done
     report=$(iw dev) || die 'stock nl80211 unavailable'
     printf '%s\n' "$report" | grep -Eq '^[[:space:]]*type AP$' || die 'stock AP absent'
     printf '%s\n' "$report" | grep -Eq '^[[:space:]]*channel [0-9]+ ' || die 'stock AP channel absent'
@@ -254,7 +257,6 @@ stock_identity() (
         $1=="channel" || $1=="Radios:" || ($1=="-" && $2=="link" && $3=="ID") {
             $1=$1; print "stock_radio=" $0
         }'
-    release=$(uname -r) || return 1
     printf 'stock_release=%s\n' "$release"
     emit_digest stock_kernel_slot_sha256 /dev/ubi0_1 || return 1
     root_size=$(squashfs_bytes /dev/ubiblock0_2) || die 'invalid original SquashFS size'
@@ -433,11 +435,14 @@ native_offline() {
     wired_path
 }
 
-native_action() {
+native_action() (
     local action="$1" expected_boot="$2" mode="$3" release="$4" band="$5"
     local knote="$6" mnote="$7" payload="$8" ksize="$9"
     shift 9
-    local khash="$1" rsize="$2" rhash="$3" id work
+    local khash="$1" rsize="$2" rhash="$3" id
+    work=''
+    # shellcheck disable=SC2154
+    trap 'rc=$?; trap - EXIT; dmesg >&2 || :; if [ -n "$work" ]; then rm -rf -- "$work"; fi; exit "$rc"' EXIT
     id=$(boot_id) || die 'missing boot identity'
     case "$action" in
         verify) [ "$id" != "$expected_boot" ] || die 'not a new native boot' ;;
@@ -457,7 +462,6 @@ native_action() {
     # the remaining callback. Never force or retry failed retirement.
     idle_wireless
     work=$(mktemp -d /tmp/wave7-native-smoke.XXXXXXXX) || return 1
-    trap 'rm -rf -- "$work"' EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
     unbind_group || die 'paired group retirement failed; preserve retained owners and recover'
@@ -476,7 +480,7 @@ native_action() {
     native_running "$mnote"
     [ "$(boot_id)" = "$id" ] || die 'boot changed during group rebind'
     printf 'NATIVE_GROUP_REBIND_PASS\n'
-}
+)
 
 case "${1:-}" in
     payload)
