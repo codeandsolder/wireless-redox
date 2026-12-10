@@ -602,3 +602,124 @@ Do not declare physical native request echo or switch/cache
 acceptance from fixture replay. #355/#311 publication gates remain;
 the #224 worker held Wave7 and Wyse at this checkpoint, so no
 competing hardware operation was performed.
+
+## Exact calibration operation names
+
+The firmware's own CAL_STATS diagnostic dispatch independently identifies
+14 named operation indices. The other 12 entries of the 26-entry
+dispatch route to INVALID_CAL_ID (printed value 0xfe); that is an
+unlabelled diagnostic category, not proof of an invalid latency row.
+The two WBE images have non-null state-machine callbacks for several
+unlabelled indices (including 2, 6–12, 19, 22 and 24). Preserve them
+without inventing names. In WBE, types 18 and 20 explicitly bypass
+this timing accumulator; the printer's type 18 name alone therefore
+does not establish that it produces an active row.
+
+| Image | Printer entry | Type jump table | ADC descriptor | Default case |
+|---|---:|---:|---:|---:|
+| Stock PD1 | b02414d0 | b0430ad0 | b0556880 | b02414f8 |
+| Stock PD2 | d0263ad4 | d0493e68 | d05d68e0 | d0263afc |
+| WBE PD1 | b0251358 | b0445840 | b056a8f0 | b0251380 |
+| WBE PD2 | d026ed78 | d04a8710 | d05e98e0 | d026eda0 |
+
+The table slot, not the descriptor ordinal or its printed argument,
+is the original index. Each of the 104 file-backed table slots was
+resolved to the branch target and its descriptor. The ADC descriptor
+is loaded before the indirect branch; slot zero jumps directly to the
+shared printer. This namespace is independently joined to latency
+through the calibration state-machine input type, 52-byte indexed
+timing accumulator, and the same type byte passed to the separate
+legacy statistics updater. The latter indexes a 26-type group and
+the diagnostic printer iterates that array and calls the name
+dispatch with the original index:
+
+| Image | Timing index scale | Updater call | Type array base | Printer type-loop call |
+|---|---:|---:|---:|---:|
+| Stock PD1 | b0236910 | b0236960 | b051cf30 | b024167c |
+| Stock PD2 | d0258ec8 | d0258f18 | d058a110 | d0263c80 |
+| WBE PD1 | b0246cb0 | b0246cf0 | b05330f0 | b0251508 |
+| WBE PD2 | d02646cc | d026470c | d059f558 | d026ef28 |
+
+The WBE PD1 builder writes the same accumulator index into the final
+row word at b024cdd8. The four exact image tables agree:
+
+| Index | Original label | IPQ5332 captured us | QCN6432 captured us |
+|---:|---|---:|---:|
+| 0 | ADC | 1 | 2571 |
+| 1 | DAC | 3 | 120451 |
+| 3 | NOISE_FLOOR | — | — |
+| 4 | RXDCO | 1639 | 4180 |
+| 5 | COMB_TXLO_TXIQ_RXIQ | 33450 | 350224 |
+| 13 | DPD_MEMORYLESS | — | — |
+| 14 | DPD_MEMORY | 26 | 30 |
+| 15 | IBF | — | — |
+| 16 | PDET_AND_PAL | 372 | 672 |
+| 17 | RXDCO_IQ | — | — |
+| 18 | RXDCO_DTIM | — | — |
+| 21 | BWFILTER | 11 | 861 |
+| 23 | PADROOP | 17 | 23 |
+| 25 | RXSPUR | 4 | 17793 |
+
+Type 14 is in the captured DPD_SPLIT_CAL group; all other observed
+types are in FULL_CHAN_SWITCH. These are captured individual
+accumulator observations, not the sum or elapsed time of a
+controlled switch experiment. Dashes mean no captured row.
+
+Reproduction on Acer:
+  /home/jan/analysis/wave7-calcache-234-20261210/extract-calibration-types.py
+  sha256 f8fc62800ab8eeeedcb645dde0f5be76801165d3d705b66272fd40e8c3740c1d
+  /home/jan/analysis/wave7-calcache-234-20261210/type-dispatch.tsv
+  sha256 9ac58e684fb7ee7a54510b08c81ba878c8912bca78e63380369cc41b67e7052a
+
+Rust exposes the named operation separately from the original index
+on both latency rows and comparison rows. Unknown names do not
+alter validation or the original index; the exact four-profile
+tests cover all 26 indices, and physical capture replay checks
+the recovered operation categories alongside the raw counters.
+
+33/33 focused tests (29 unit, four integration) and strict Clippy
+passed on the pinned nightly through managed sccache.
+Receipts: calcache-20261210-1606/type-{clippy,test}.log and type.status.
+
+## Loaded image provenance handoff
+
+The actual package kernel's qcom_q6v5_mpd.c wcss_pd_load() boots
+the root PD then calls qcom_mdt_load() with the child device,
+original MDT name, PAS ID and root memory mapping. In mdt_loader.c,
+qcom_mdt_bins_are_split() detects segments outside the MDT extent;
+mdt_phdr_loadable() selects file-backed PT_LOAD records;
+__qcom_mdt_load() bounds-checks the destination and file/memory
+sizes and calls mdt_load_split_segment(), which requests the
+derived .bNN filename directly into the original destination and
+checks the exact returned size before release_firmware().
+
+Independently checked the four original outer MDT headers on Acer:
+each is 4232 bytes, three program headers, only index 2 loadable,
+p_offset 0x2000 and p_flags 0. Index 2 is therefore always loaded
+via the original split-segment path. File sizes equal the exact
+catalog .b02 extents:
+
+| Image | Outer MDT SHA-256 | .b02 physical address | File size | Memory size |
+|---|---|---:|---:|---:|
+| Stock PD1 | b0a81930843be44738f32be1ffa653be9c499ee746c991eac2c82c60bf4c7872 | 4aefd000 | 568f10 | 569000 |
+| Stock PD2 | 57b8b17a92aad2c83b747f191fa173454802b29443bd6ec29bb59cecef3dc7e4 | 4b4fd000 | 5e9250 | 5ea000 |
+| WBE PD1 | e1b51d636d3bec8e4e78b4f2cf28739c0a7c07c60dff11a382a15520e5eaac23 | 4aefd000 | 57e520 | 57f000 |
+| WBE PD2 | 33b224ad0821ca4b23581d080e800124fa335df5a814673cdf2adcc347a632f1 | 4b4fd000 | 5fd7f0 | 5fe000 |
+
+Addresses and lengths are hexadecimal. Crucially, all four outer
+MDT hash-segment bodies (136 bytes from offset 0x1000) are entirely
+zero. The exact .b02 SHA-256 is absent from each outer MDT.
+An MDT name, MDT digest, WMI version string or successful PAS
+boot alone must not select an exact diagnostic catalog.
+
+Shared native loader integration should hash the original loaded
+file extent, before zero-fill or DSP execution, and expose that
+receipt with the child PD and successful firmware boot epoch.
+A later filesystem read is not proof of what was actually loaded.
+In particular, hash p_filesz, not p_memsz. The original loader
+supports embedded and split segments; both should use the actual
+copied bytes. Do not keep a stale receipt after failed load,
+failed start or retirement. Unknown image disables exact-image
+diagnostics, not unrelated baseline device operation.
+This is a provider/composition handoff, not a change to the live
+package kernel or the held #404 diagnostic NAND trial.

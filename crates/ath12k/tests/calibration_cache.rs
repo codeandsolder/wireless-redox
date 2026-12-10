@@ -660,7 +660,7 @@ fn switch_diagnostics_reject_wrong_namespace_and_lengths() -> Result<(), Error> 
 mod latency {
     use super::{CATALOGS, context};
     use wireless_ath12k::{
-        calibration_cache::latency::{Error, GroupKind, Report, Row, TLV_BYTES},
+        calibration_cache::latency::{Error, GroupKind, Operation, Report, Row, TLV_BYTES},
         diagnostic_catalog::Profile,
     };
 
@@ -768,6 +768,63 @@ mod latency {
                     .collect::<Vec<_>>(),
                 [0, 1, 2, 3, 4, 5, 6, 7]
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn exact_firmware_type_names_preserve_unlabelled_rows() -> Result<(), Error> {
+        // File-backed dispatch table entries from each of the four original
+        // images: descriptor-selected label, not descriptor ordinal.
+        let labels = [
+            Some("ADC"),
+            Some("DAC"),
+            None,
+            Some("NOISE_FLOOR"),
+            Some("RXDCO"),
+            Some("COMB_TXLO_TXIQ_RXIQ"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("DPD_MEMORYLESS"),
+            Some("DPD_MEMORY"),
+            Some("IBF"),
+            Some("PDET_AND_PAL"),
+            Some("RXDCO_IQ"),
+            Some("RXDCO_DTIM"),
+            None,
+            None,
+            Some("BWFILTER"),
+            None,
+            Some("PADROOP"),
+            None,
+            Some("RXSPUR"),
+        ];
+        for (chip, digest, _, _) in CATALOGS {
+            let profile = Profile::from_digest(chip, digest).map_err(|_| Error::WrongChip)?;
+            // Each group holds no more than eight original rows.
+            // Replace one emitted row at a time; even unknown printer
+            // categories remain valid data and keep their original index.
+            for (index, label) in labels.into_iter().enumerate() {
+                let index = u32::try_from(index).map_err(|_| Error::CalibrationType)?;
+                let mut bytes = fixture();
+                row(&mut bytes, 988, index);
+                let report = Report::decode(profile, context(chip), &bytes)?;
+                let decoded = report
+                    .groups()
+                    .nth(2)
+                    .ok_or(Error::Count)?
+                    .rows()
+                    .next()
+                    .ok_or(Error::Count)?;
+                assert_eq!(decoded.calibration_type, index);
+                assert_eq!(decoded.operation().map(Operation::name), label);
+                assert_eq!(report.raw(), bytes);
+            }
         }
         Ok(())
     }
@@ -1380,7 +1437,7 @@ mod exchange {
         calibration_cache::{
             Context,
             exchange::{Error, Fragment, Progress, Request},
-            latency::{self, GroupKind},
+            latency::{self, GroupKind, Operation},
         },
         diagnostic_catalog::Profile,
     };
@@ -1782,6 +1839,29 @@ mod exchange {
         assert_eq!(owner.pending_radio(), None);
         Ok(())
     }
+    fn assert_physical_operations(groups: &[latency::Group<'_>]) {
+        assert_eq!(
+            groups[1]
+                .rows()
+                .map(latency::Row::operation)
+                .collect::<Vec<_>>(),
+            [
+                Some(Operation::Adc),
+                Some(Operation::Dac),
+                Some(Operation::Rxdco),
+                Some(Operation::CombinedIq),
+                Some(Operation::PdetAndPal),
+                Some(Operation::BwFilter),
+                Some(Operation::PaDroop),
+                Some(Operation::RxSpur),
+            ]
+        );
+        assert_eq!(
+            groups[3].rows().next().and_then(latency::Row::operation),
+            Some(Operation::DpdMemory)
+        );
+    }
+
     #[test]
     fn original_wbe_calibration_frames_replay_on_their_exact_physical_radios() -> Result<(), Error>
     {
@@ -1838,6 +1918,7 @@ mod exchange {
             );
             assert_eq!(groups[1].kind, GroupKind::FullChannelSwitch);
             assert_eq!(groups[3].kind, GroupKind::DpdSplit);
+            assert_physical_operations(&groups);
             for (row, (kind, raw)) in groups[1]
                 .rows()
                 .zip([0, 1, 4, 5, 16, 21, 23, 25].into_iter().zip(expected))

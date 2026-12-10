@@ -71,6 +71,92 @@ impl GroupKind {
     }
 }
 
+/// Named operation in the exact firmware's `CAL_STATS` type printer.
+///
+/// The four known producer images share this index namespace: the timing
+/// accumulator and the independently printed state-machine statistics use
+/// the same original calibration type byte. Some otherwise valid indices
+/// route to the printer's generic `INVALID_CAL_ID` case; those remain raw
+/// indices rather than being rejected or guessed to be unsupported.
+/// The names identify the operation category, not execution or success.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Operation {
+    /// Analog-to-digital converter.
+    Adc,
+    /// Digital-to-analog converter.
+    Dac,
+    /// Noise floor.
+    NoiseFloor,
+    /// Receive DC offset.
+    Rxdco,
+    /// Combined TX LO, TX IQ and RX IQ calibration.
+    CombinedIq,
+    /// Memoryless digital predistortion.
+    DpdMemoryless,
+    /// Digital predistortion with memory.
+    DpdMemory,
+    /// Implicit beamforming.
+    Ibf,
+    /// Original `PDET_AND_PAL` category.
+    PdetAndPal,
+    /// Original `RXDCO_IQ` category.
+    RxdcoIq,
+    /// Original `RXDCO_DTIM` category.
+    RxdcoDtim,
+    /// Bandwidth filter.
+    BwFilter,
+    /// Power amplifier droop.
+    PaDroop,
+    /// Receive spur.
+    RxSpur,
+}
+
+impl Operation {
+    /// Resolve only explicitly named indices in the four verified catalogs.
+    /// No label is assigned to unnamed or out-of-range values.
+    #[must_use = "retain the original index when its name is unknown"]
+    pub const fn from_index(index: u32) -> Option<Self> {
+        Some(match index {
+            0 => Self::Adc,
+            1 => Self::Dac,
+            3 => Self::NoiseFloor,
+            4 => Self::Rxdco,
+            5 => Self::CombinedIq,
+            13 => Self::DpdMemoryless,
+            14 => Self::DpdMemory,
+            15 => Self::Ibf,
+            16 => Self::PdetAndPal,
+            17 => Self::RxdcoIq,
+            18 => Self::RxdcoDtim,
+            21 => Self::BwFilter,
+            23 => Self::PaDroop,
+            25 => Self::RxSpur,
+            _ => return None,
+        })
+    }
+
+    /// The original firmware diagnostic label, excluding the format string.
+    #[must_use = "preserve the qualified firmware label"]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Adc => "ADC",
+            Self::Dac => "DAC",
+            Self::NoiseFloor => "NOISE_FLOOR",
+            Self::Rxdco => "RXDCO",
+            Self::CombinedIq => "COMB_TXLO_TXIQ_RXIQ",
+            Self::DpdMemoryless => "DPD_MEMORYLESS",
+            Self::DpdMemory => "DPD_MEMORY",
+            Self::Ibf => "IBF",
+            Self::PdetAndPal => "PDET_AND_PAL",
+            Self::RxdcoIq => "RXDCO_IQ",
+            Self::RxdcoDtim => "RXDCO_DTIM",
+            Self::BwFilter => "BWFILTER",
+            Self::PaDroop => "PADROOP",
+            Self::RxSpur => "RXSPUR",
+        }
+    }
+}
+
 /// One calibration type's accumulated producer counters.
 ///
 /// Interval units are microseconds in all four exact producer images: the
@@ -109,6 +195,12 @@ pub struct Row {
 }
 
 impl Row {
+    /// Named category of this original type, if the firmware labels it.
+    #[must_use = "keep the raw type index even when its label is absent"]
+    pub const fn operation(self) -> Option<Operation> {
+        Operation::from_index(self.calibration_type)
+    }
+
     const fn decode(bytes: &[u8; ROW_BYTES]) -> Self {
         Self {
             count: word(bytes, 0),
