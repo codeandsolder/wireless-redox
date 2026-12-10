@@ -1277,6 +1277,7 @@ fn private_client_waveform_set_rolls_back_all_partial_reservations() -> Result<(
     assert_eq!(partial, [Some(a)]);
     let new = owner.authorize_network(evidence, 8)?;
     assert_ne!(network, new);
+    owner.revoke_client_set(network, &output, 8)?;
     assert_eq!(
         owner.request(tx(channel, Operation::Client(new), 90), 8),
         Err(Error::Busy)
@@ -1347,5 +1348,69 @@ fn failed_client_set_does_not_change_existing_radio_owner() -> Result<(), Error>
     assert_eq!(one[0].ok_or(Error::Stale)?.context, listener.context);
     owner.release_client_set_after_drain(network, &mut one, 4)?;
     assert_eq!(owner.validate(listener.ticket, false, 5)?, &listener);
+    Ok(())
+}
+
+#[test]
+fn failed_client_set_restores_expired_network_receipt() -> Result<(), Error> {
+    use wireless_cfg80211::regulatory::ClientWaveform;
+    let channels = [entry(ch(Band::Ghz5, 36)), entry(ch(Band::Ghz5, 40))];
+    let rules = [rule(5_150_000, 5_250_000, 80_000)];
+    let mut authority = authority(
+        policy(&channels, &rules),
+        [DfsSlot::empty(); 2],
+        [GrantSlot::empty(); 1],
+        [NetworkSlot::empty(); 1],
+    )?;
+    let mut owner = authority.owner();
+    let channel = def(Band::Ghz5, 36)?;
+    let evidence = NetworkEvidence {
+        bssid: [2, 1, 2, 3, 4, 5],
+        channel,
+        class: PowerClass::Legacy,
+        limits: Limits::default(),
+        expires_ms: 10,
+    };
+    let original = owner.authorize_network(evidence, 0)?;
+    let waveform = ClientWaveform {
+        channel,
+        phy: Phy::Ofdm,
+        power: POWER,
+        expires_ms: 90,
+    };
+    let mut output = [None; 2];
+    let replacement = NetworkEvidence {
+        expires_ms: 100,
+        ..evidence
+    };
+    assert_eq!(
+        owner.reserve_client_set(
+            replacement,
+            &[
+                waveform,
+                ClientWaveform {
+                    phy: Phy::He,
+                    ..waveform
+                }
+            ],
+            &mut output,
+            10
+        ),
+        Err(Error::Capacity)
+    );
+    assert_eq!(output, [None; 2]);
+    // Expiration closes admission, not the owner's ability to withdraw its receipt.
+    owner.withdraw_network(original, 10)?;
+    let mut one = [None];
+    let new = owner.reserve_client_set(replacement, &[waveform], &mut one, 11)?;
+    assert_ne!(new, original);
+    assert_eq!(
+        owner
+            .validate(one[0].ok_or(Error::Stale)?.ticket, true, 11)?
+            .request
+            .operation,
+        Operation::Client(new)
+    );
+    owner.release_client_set_after_drain(new, &mut one, 12)?;
     Ok(())
 }
