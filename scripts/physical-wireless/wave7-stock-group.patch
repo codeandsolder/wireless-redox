@@ -17,11 +17,11 @@
 +/* Test module only; never use this path for crash recovery or partial boot. */
 +static unsigned int wave7_group_probe;
 +module_param(wave7_group_probe, uint, 0400);
-+MODULE_PARM_DESC(wave7_group_probe, "Lab: 1=observe shared retention barrier, 2=halt both host CE sets, 3=also halt idle host TCL rings, 4=halt every common UMAC host source, 5=also hold TCL aggregate halt, 6=also hold RXDMA0 gates, 7=also hold MLO gates, 8=observe normal UMAC idle request after MLO local disable");
++MODULE_PARM_DESC(wave7_group_probe, "Lab: 1=observe shared retention barrier, 2=halt both host CE sets, 3=also halt idle host TCL rings, 4=halt every common UMAC host source, 5=also hold TCL aggregate halt, 6=also hold RXDMA0 gates, 7=also hold MLO gates, 8=observe normal UMAC idle request after MLO local disable, 9=hold TQM prefetch block during idle request");
  
  /* protected with ath12k_hw_group_mutex */
  static struct list_head ath12k_hw_group_list = LIST_HEAD_INIT(ath12k_hw_group_list);
-@@ -2199,6 +2206,1126 @@
+@@ -2199,6 +2206,1225 @@
  	}
  }
  
@@ -29,7 +29,7 @@
 +{
 +	unsigned int i, chips = 0;
 +
-+	if ((wave7_group_probe < 1 || wave7_group_probe > 8) ||
++	if ((wave7_group_probe < 1 || wave7_group_probe > 9) ||
 +	    !of_machine_is_compatible("acer,wave7") ||
 +	    ag->num_devices != 2 || ag->num_started != 2 ||
 +	    !test_bit(ATH12K_GROUP_FLAG_REGISTERED, &ag->flags))
@@ -784,6 +784,102 @@
 +		stable, all_idle && stable, restored, poll, ktime_get_boottime_ns());
 +}
 +
++/* Exact deployed PD1 b014d270 / PD2 d0167fec set TQM CONTROL
++ * bit 3 before a bounded poll of prefetch counts and state machines.
++ * Exercise only that admission bit while holding the previous barriers;
++ * restore it before ordinary stock retirement.
++ */
++static noinline void wave7_group_tqm_idle_request(struct ath12k_hw_group *ag,
++					 struct wave7_mlo_sample original[2][4])
++{
++	u32 saved[2], held[2], prefetch[2], states[2][4];
++	unsigned int i, j, poll = 0, attempted = 0;
++	bool stable = true, drained = false, restored = true;
++	static const u32 prefetch_offsets[] = {
++		0x78, 0xf0, 0x168, 0x1e0, 0x548, 0x5d8
++	};
++
++	if (!wave7_mlo_check(ag, original, 3))
++		return;
++	for (i = 0; i < 2; i++) {
++		if (!wave7_powered_mapping(ag->ab[i]))
++			return;
++		saved[i] = ath12k_hif_read32(ag->ab[i], 0xa3c000);
++		if (saved[i] != 1)
++			return;
++	}
++	for (i = 0; i < 2; i++) {
++		attempted++;
++		ath12k_hif_write32(ag->ab[i], 0xa3c000, saved[i] | BIT(3));
++		if (ath12k_hif_read32(ag->ab[i], 0xa3c000) != (saved[i] | BIT(3))) {
++			stable = false;
++			break;
++		}
++	}
++	for (poll = 0; stable && poll < 1000; poll++) {
++		drained = true;
++		for (i = 0; i < 2; i++) {
++			struct ath12k_base *ab = ag->ab[i];
++
++			if (!wave7_powered_mapping(ab)) {
++				stable = false;
++				break;
++			}
++			held[i] = ath12k_hif_read32(ab, 0xa3c000);
++			if (held[i] != (saved[i] | BIT(3))) {
++				stable = false;
++				break;
++			}
++			prefetch[i] = 0;
++			for (j = 0; j < ARRAY_SIZE(prefetch_offsets); j++) {
++				u32 off = prefetch_offsets[j];
++				u32 word;
++
++				if (j >= 4 && ab->hw_rev == ATH12K_HW_QCN6432_HW10)
++					off += 4;
++				word = ath12k_hif_read32(ab, 0xa3c000 + off);
++				if (word == U32_MAX || word == 0xdeadc0de)
++					stable = false;
++				prefetch[i] |= word;
++			}
++			for (j = 0; j < 4; j++) {
++				states[i][j] = ath12k_hif_read32(ab, 0xa3c458 + 4*j);
++				if (states[i][j] == U32_MAX || states[i][j] == 0xdeadc0de)
++					stable = false;
++			}
++			/* Firmware's wider prefetch/state branch, plus the
++			 * independently documented fourth SM word. */
++			if ((prefetch[i] & 0xff0000) || states[i][0] ||
++			    states[i][1] || states[i][2] || states[i][3])
++				drained = false;
++		}
++		if (!wave7_mlo_check(ag, original, 3))
++			stable = false;
++		if (stable && drained)
++			break;
++		udelay(10);
++	}
++	if (stable) {
++		for (i = 0; i < 2; i++)
++			pr_info("wave7-group: tqm-prefetch member=%s control=%08x prefetch=%08x states=%08x:%08x:%08x:%08x\n",
++				dev_name(ag->ab[i]->dev), held[i], prefetch[i],
++				states[i][0], states[i][1], states[i][2], states[i][3]);
++		wave7_group_idle_request(ag, original);
++		for (i = 0; i < 2; i++)
++			if (ath12k_hif_read32(ag->ab[i], 0xa3c000) != (saved[i] | BIT(3)))
++				stable = false;
++	}
++	while (attempted) {
++		struct ath12k_base *ab = ag->ab[--attempted];
++
++		ath12k_hif_write32(ab, 0xa3c000, saved[attempted]);
++		if (ath12k_hif_read32(ab, 0xa3c000) != saved[attempted])
++			restored = false;
++	}
++	pr_info("wave7-group: tqm-experiment stable=%d drained=%d restored=%d poll=%u ns=%llu\n",
++		stable, drained && stable, restored, poll, ktime_get_boottime_ns());
++}
++
 +static noinline bool ath12k_wave7_group_mlo_halt(struct ath12k_hw_group *ag)
 +{
 +	struct wave7_mlo_sample original[2][4];
@@ -868,8 +964,11 @@
 +			stage, poll < 80, poll, ktime_get_boottime_ns());
 +		if (poll == 80)
 +			return false;
-+		if (stage == 3 && wave7_group_probe == 8) {
-+			wave7_group_idle_request(ag, original);
++		if (stage == 3 && wave7_group_probe >= 8) {
++			if (wave7_group_probe == 9)
++				wave7_group_tqm_idle_request(ag, original);
++			else
++				wave7_group_idle_request(ag, original);
 +			return false; /* Request restored before stock retirement. */
 +		}
 +	}
@@ -1114,7 +1213,7 @@
 +	if (mlo_attempted)
 +		for (i = 0; i < 2; i++)
 +			ath12k_wave7_group_idle_observe(ag->ab[i], 1);
-+	if (mlo_attempted && wave7_group_probe == 8)
++	if (mlo_attempted && wave7_group_probe >= 8)
 +		for (i = 0; i < 2; i++)
 +			wave7_group_residual_observe(ag->ab[i]);
 +	/* Capture diagnostic state even when the new MLO stage times out. */
@@ -1148,7 +1247,7 @@
  void ath12k_core_hw_group_cleanup(struct ath12k_hw_group *ag)
  {
  	struct ath12k_base *ab;
-@@ -2215,6 +3342,12 @@
+@@ -2215,6 +3441,12 @@
  	}
  
  	set_bit(ATH12K_GROUP_FLAG_UNREGISTER, &ag->flags);
