@@ -429,15 +429,28 @@ impl BootRadio {
             slot.history = Some(Stored::Qualified(store, history));
             return Err((ENODEV, policy));
         };
-        let authority = match Rf::start(
+        self.start_rf(
+            slot,
+            store,
             RfResources {
                 history,
                 policy,
                 grants,
                 networks,
             },
-            monotonic_ms(),
-        ) {
+        )
+    }
+
+    /// Keep authority construction on its own kernel stack frame rather
+    /// than overlapping its returned owner with journal qualification.
+    #[inline(never)]
+    fn start_rf<P: PolicyProvider>(
+        &self,
+        slot: &mut PhysicalRadio,
+        store: Store,
+        resources: RfResources<P>,
+    ) -> core::result::Result<ActiveRf<P>, (Error, P)> {
+        let authority = match Rf::start(resources, monotonic_ms()) {
             Ok(authority) => authority,
             Err((_, resources)) => {
                 slot.history = Some(Stored::Qualified(store, resources.history));
