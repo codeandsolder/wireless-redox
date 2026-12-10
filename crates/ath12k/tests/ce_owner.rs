@@ -5189,28 +5189,37 @@ mod tx_bank_cases;
 #[path = "support/data_vdev.rs"]
 mod data_vdev_cases;
 
-#[test]
-fn wsi_load_is_committed_only_by_the_original_ce_publication() -> Result<(), String> {
+fn wsi_owner(
+    transport: &Transport,
+    identity: NonZeroU64,
+) -> Result<wireless_ath12k::wsi_load::Owner, String> {
     use wireless_ath12k::{
         platform_lifecycle::{Inventory, MAX_DEVICES},
-        wsi_load::{Load, Member, Owner, Profile},
+        wsi_load::{Member, Owner, Profile},
     };
+    let radio = transport.radio_ready().ok_or("radio")?.radio();
+    let caps = transport.phy_capabilities().ok_or("capabilities")?;
+    let mut boots = [None; MAX_DEVICES];
+    boots[0] = Some(radio.boot);
+    check(Owner::new(
+        identity,
+        check(Inventory::new(&boots))?,
+        &[Member {
+            boot: radio.boot,
+            radios: &[radio],
+            services: &caps.services,
+            profile: Profile::Wbe14,
+        }],
+    ))
+}
+
+#[test]
+fn wsi_load_is_committed_only_by_the_original_ce_publication() -> Result<(), String> {
+    use wireless_ath12k::wsi_load::Load;
     with_peer_registry(|peers| {
         let (mut transport, endpoint) = runtime_with_wsi()?;
         let radio = transport.radio_ready().ok_or("radio")?.radio();
-        let caps = transport.phy_capabilities().ok_or("capabilities")?;
-        let mut boots = [None; MAX_DEVICES];
-        boots[0] = Some(radio.boot);
-        let mut owner = check(Owner::new(
-            NonZeroU64::MIN,
-            check(Inventory::new(&boots))?,
-            &[Member {
-                boot: radio.boot,
-                radios: &[radio],
-                services: &caps.services,
-                profile: Profile::Wbe14,
-            }],
-        ))?;
+        let mut owner = wsi_owner(&transport, NonZeroU64::MIN)?;
         check(owner.observe(NonZeroU64::MIN, peers, &[]))?;
         let stale = check(transport.prepare_wsi_load(&mut owner))?.ok_or("stale frame")?;
         let ticket = stale.ticket();
@@ -5231,7 +5240,7 @@ fn wsi_load_is_committed_only_by_the_original_ce_publication() -> Result<(), Str
         check(owner.observe(revision, peers, &[]))?;
         assert!(
             transport
-                .publish_wsi_load(&mut owner, ticket, |_| ())
+                .publish_wsi_load(&mut owner, peers, &[], ticket, |_, _| ())
                 .is_err()
         );
         let stale = pending[0].take().ok_or("retained frame")?;
@@ -5242,16 +5251,7 @@ fn wsi_load_is_committed_only_by_the_original_ce_publication() -> Result<(), Str
             .ok_or("generic cancellation split owners")?;
         assert_eq!(transport.available(endpoint), credits);
         assert!(owner.validate_pending(ticket).is_ok());
-        let mut foreign = check(Owner::new(
-            revision,
-            check(Inventory::new(&boots))?,
-            &[Member {
-                boot: radio.boot,
-                radios: &[radio],
-                services: &caps.services,
-                profile: Profile::Wbe14,
-            }],
-        ))?;
+        let mut foreign = wsi_owner(&transport, revision)?;
         let rejected = transport
             .cancel_wsi_load(&mut foreign, rejected.reservation)
             .err()
@@ -5273,14 +5273,13 @@ fn wsi_load_is_committed_only_by_the_original_ce_publication() -> Result<(), Str
         let mut pending = [vdev_packet(frame, 2)?];
         backend.fail(true);
         assert_eq!(
-            check(
-                transport.publish_wsi_load(&mut owner, ticket, |transport| tx.submit_htc(
-                    HTC_PIPE,
-                    transport,
-                    &mut pending,
-                    None
-                ))
-            )?,
+            check(transport.publish_wsi_load(
+                &mut owner,
+                peers,
+                &[],
+                ticket,
+                |transport, peers| tx.submit_htc(HTC_PIPE, transport, &mut pending, Some(peers))
+            ))?,
             Err(IoError::Io("write")),
         );
         assert_eq!(owner.submitted(radio), None);
@@ -5289,8 +5288,10 @@ fn wsi_load_is_committed_only_by_the_original_ce_publication() -> Result<(), Str
         assert_eq!(
             check(check(transport.publish_wsi_load(
                 &mut owner,
+                peers,
+                &[],
                 ticket,
-                |transport| tx.submit_htc(HTC_PIPE, transport, &mut pending, None)
+                |transport, peers| tx.submit_htc(HTC_PIPE, transport, &mut pending, Some(peers))
             ))?)?,
             1
         );

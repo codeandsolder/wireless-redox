@@ -309,6 +309,9 @@ impl Topology {
         registry: &Registry<'_>,
         peers: &[Peer],
     ) -> Result<[Load; MAX_DEVICES], Error> {
+        if !registry.matches_inventory(&self.inventory) {
+            return Err(Error::Identity);
+        }
         let mut loads = [Load::default(); MAX_DEVICES];
         // MLD IDs are unique in the existing registry's negotiated namespace.
         let mut seen = [0u64; peer::MLD_COUNT / 64];
@@ -605,8 +608,33 @@ impl Owner {
         Ok(())
     }
 
-    pub(crate) fn publication(&mut self, ticket: Ticket) -> Result<Publication<'_>, Error> {
+    /// Revalidate the retained committed input against the original live
+    /// registry while the transport transaction holds peer serialization.
+    /// The upper owner must serialize changes to participation eligibility.
+    ///
+    /// # Errors
+    /// Stale ticket, invalid topology or a changed absolute projection.
+    pub fn validate_snapshot(
+        &self,
+        ticket: Ticket,
+        registry: &Registry<'_>,
+        peers: &[Peer],
+    ) -> Result<(), Error> {
         self.validate(ticket)?;
+        let snapshot = self.desired.ok_or(Error::Busy)?;
+        if self.topology.project(registry, peers)? != snapshot.loads {
+            return Err(Error::Identity);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn publication(
+        &mut self,
+        ticket: Ticket,
+        registry: &Registry<'_>,
+        peers: &[Peer],
+    ) -> Result<Publication<'_>, Error> {
+        self.validate_snapshot(ticket, registry, peers)?;
         self.cancellation(ticket)
     }
 

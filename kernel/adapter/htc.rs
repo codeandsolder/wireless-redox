@@ -1560,6 +1560,7 @@ impl<P: Protocol> Controller<P> {
         hif: &Hif<Self>,
         pending: &mut Pending,
         owner: &mut wsi_load::Owner,
+        topology: &[wsi_load::Peer],
     ) -> core::result::Result<bool, PublishError> {
         if pending.identity.boot != self.shared.boot {
             return Err(PublishError::WrongBoot);
@@ -1573,16 +1574,19 @@ impl<P: Protocol> Controller<P> {
             )));
         };
         self.shared.peers.with_peers(|peers| {
+            let peers = peers.ok_or(PublishError::Ingress(htc_ingress::Error::Transport(
+                transport::Error::PeerRegistryRequired,
+            )))?;
             let mut ingress = self.shared.ingress.lock();
             self.admission().map_err(PublishError::Ingress)?;
             let transport = ingress.transport_mut().map_err(PublishError::Ingress)?;
             transport
-                .publish_wsi_load(owner, ticket, |transport| {
+                .publish_wsi_load(owner, peers, topology, ticket, |transport, peers| {
                     hif.submit(
                         pending.identity,
                         transport,
                         core::slice::from_mut(&mut pending.send),
-                        peers,
+                        Some(peers),
                     )
                     .map(|count| count != 0)
                     .map_err(PublishError::Ring)

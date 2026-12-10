@@ -856,8 +856,22 @@ mod startup_codegen {
     static WSI_GROUP_ADVANCE: fn(
         &mut native_wsi::Group,
         &hif_start::Runtime<'_, ProbeProtocol>,
-    ) -> core::result::Result<native_wsi::Progress, native_wsi::Error> =
+    )
+        -> core::result::Result<native_wsi::Progress, native_wsi::Error> =
         native_wsi::Group::advance::<ProbeProtocol>;
+    #[used]
+    static WSI_GROUP_BLOCK: fn(
+        &mut native_wsi::Group,
+    ) -> core::result::Result<(), native_wsi::Error> = native_wsi::Group::block;
+    #[used]
+    static WSI_GROUP_ALLOW: fn(
+        &mut native_wsi::Group,
+    ) -> core::result::Result<(), native_wsi::Error> = native_wsi::Group::allow;
+    #[used]
+    static WSI_GROUP_CLOSE: fn(&mut native_wsi::Group) = native_wsi::Group::close;
+    #[used]
+    static WSI_GROUP_SUBMITTED: fn(&native_wsi::Group) -> Option<core::num::NonZeroU64> =
+        native_wsi::Group::submitted_revision;
     #[used]
     static WSI_GROUP_RETIRE: fn(
         &mut native_wsi::Group,
@@ -875,6 +889,7 @@ mod startup_codegen {
         &super::service::Hif<Controller>,
         &mut htc::Pending,
         &mut wireless_ath12k::wsi_load::Owner,
+        &[wireless_ath12k::wsi_load::Peer],
     ) -> core::result::Result<bool, htc::PublishError> = Controller::publish_wsi_load;
     #[used]
     static WSI_CANCEL: fn(

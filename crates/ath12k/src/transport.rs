@@ -2729,15 +2729,19 @@ impl Transport {
     pub fn publish_wsi_load<R>(
         &mut self,
         owner: &mut wsi_load::Owner,
+        peers: &mut peer::Registry<'_>,
+        topology: &[wsi_load::Peer],
         ticket: wsi_load::Ticket,
-        submit: impl FnOnce(&mut Self) -> R,
+        submit: impl FnOnce(&mut Self, &mut peer::Registry<'_>) -> R,
     ) -> Result<R, Error> {
         if self.wsi_publication.is_some() || self.runtime_radio()?.radio() != ticket.radio {
             return Err(Error::InvalidReservation);
         }
-        let publication = owner.publication(ticket).map_err(Error::WsiLoad)?;
+        let publication = owner
+            .publication(ticket, peers, topology)
+            .map_err(Error::WsiLoad)?;
         self.wsi_publication = Some((ticket, false));
-        let result = submit(self);
+        let result = submit(self, peers);
         if self.wsi_publication.take() == Some((ticket, true)) {
             publication.commit();
         }

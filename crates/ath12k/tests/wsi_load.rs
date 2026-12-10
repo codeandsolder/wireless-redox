@@ -285,7 +285,7 @@ fn migrate_primary(registry: &mut Registry<'_>, old: Resolved, new: Resolved) ->
     let completion = checked(Completion::parse(checked(Message::parse(&bytes))?))?;
     let mut event = None;
     completion.capture(registry, old.spec.vif, stamp(5), |result| {
-        event = Some(result)
+        event = Some(result);
     });
     let mut event = Some(checked(event.ok_or("completion")?)?);
     checked(owner.deliver(registry, &mut event))?;
@@ -622,6 +622,32 @@ fn invalid_snapshots_are_atomic_and_qualified_against_live_registry() -> Test {
         assert!(owner.observe(nz(2), registry, &[peer]).is_err());
         checked(owner.observe(nz(2), registry, &[]))?;
         assert_eq!(owner.desired(A.boot), Some(ZERO));
+        Ok(())
+    })
+}
+
+#[test]
+fn live_registry_change_invalidates_reserved_snapshot_before_publication() -> Test {
+    with_registry(|registry| {
+        let peer = add_peer(registry, 1, &[(0, 0, 0), (2, 0, 2)], 0)?;
+        let mut owner = make_owner(5)?;
+        checked(owner.observe(nz(1), registry, &[peer]))?;
+        let ticket = prepare(&mut owner, A)?;
+        checked(owner.validate_snapshot(ticket, registry, &[peer]))?;
+        // A terminal link/station removal can happen after reservation and
+        // before the CE lane is writable. Never publish its old load.
+        remove_peer(registry, peer)?;
+        assert!(owner.validate_snapshot(ticket, registry, &[peer]).is_err());
+        assert_eq!(
+            owner.validate_snapshot(ticket, registry, &[]),
+            Err(Error::Identity)
+        );
+        assert_eq!(owner.submitted(A), None);
+        checked(owner.finish(ticket, Outcome::NotSubmitted))?;
+        checked(owner.observe(nz(2), registry, &[]))?;
+        let current = prepare(&mut owner, A)?;
+        checked(owner.validate_snapshot(current, registry, &[]))?;
+        assert_eq!(current.load, ZERO);
         Ok(())
     })
 }

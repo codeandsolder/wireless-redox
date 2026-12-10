@@ -15,13 +15,24 @@ use wireless_ath12k::{
 
 use super::super::{hif_start::Runtime, htc, peer_group};
 
-#[derive(Debug)]
 pub(crate) enum Error {
     Kernel(KernelError),
     Topology(wsi::Error),
     Ingress(htc_ingress::Error),
     Publish(htc::PublishError),
     Retirement(transport::Error),
+}
+
+impl core::fmt::Debug for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Kernel(error) => f.debug_tuple("Kernel").field(error).finish(),
+            Self::Topology(error) => f.debug_tuple("Topology").field(error).finish(),
+            Self::Ingress(error) => f.debug_tuple("Ingress").field(error).finish(),
+            Self::Publish(error) => f.debug_tuple("Publish").field(error).finish(),
+            Self::Retirement(error) => f.debug_tuple("Retirement").field(error).finish(),
+        }
+    }
 }
 
 type Result<T> = core::result::Result<T, Error>;
@@ -101,6 +112,7 @@ pub(crate) struct Group {
     inventory: Inventory,
     owner: KBox<wsi::Owner>,
     pending: KVec<Pending>,
+    topology: KVec<wsi::Peer>,
 }
 
 impl Group {
@@ -143,6 +155,7 @@ impl Group {
             inventory,
             owner,
             pending,
+            topology: KVec::new(),
         })
     }
 
@@ -151,23 +164,21 @@ impl Group {
     /// registry lock validates the authoritative primary and live links.
     /// Hold upper topology serialization until this method returns.
     pub(crate) fn observe(&mut self, revision: NonZeroU64, topology: &[wsi::Peer]) -> Result<()> {
+        let mut retained =
+            KVec::with_capacity(topology.len(), GFP_KERNEL).map_err(|_| Error::Kernel(ENOMEM))?;
+        for peer in topology {
+            retained
+                .push(*peer, GFP_KERNEL)
+                .map_err(|_| Error::Kernel(ENOMEM))?;
+        }
         self.peers.with_peers(|peers| {
             let peers = peers.ok_or(Error::Topology(wsi::Error::Identity))?;
-            for (slot, boot) in self.inventory.boots().iter().enumerate() {
-                if let Some(boot) = boot
-                    && usize::from(
-                        peers
-                            .device_for_boot(*boot)
-                            .map_err(|error| Error::Topology(wsi::Error::Peer(error)))?,
-                    ) != slot
-                {
-                    return Err(Error::Topology(wsi::Error::Identity));
-                }
-            }
             self.owner
-                .observe(revision, peers, topology)
+                .observe(revision, peers, &retained)
                 .map_err(Error::Topology)
-        })
+        })?;
+        self.topology = retained;
+        Ok(())
     }
 
     pub(crate) fn block(&mut self) -> Result<()> {
@@ -241,12 +252,13 @@ impl Group {
                 }
             }
         }
-        Self::publish(&mut self.owner, pending, runtime)
+        Self::publish(&mut self.owner, &self.topology, pending, runtime)
     }
 
     #[inline(never)]
     fn publish<P: htc::Protocol>(
         owner: &mut wsi::Owner,
+        topology: &[wsi::Peer],
         pending: &mut Pending,
         runtime: &Runtime<'_, P>,
     ) -> Result<Progress> {
@@ -271,7 +283,7 @@ impl Group {
         }
         if !runtime
             .controller
-            .publish_wsi_load(runtime.hif, mapped, owner)
+            .publish_wsi_load(runtime.hif, mapped, owner, topology)
             .map_err(Error::Publish)?
         {
             return Ok(Progress::Ring);

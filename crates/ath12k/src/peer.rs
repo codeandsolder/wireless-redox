@@ -927,6 +927,10 @@ impl<'a> Registry<'a> {
             .ok_or(Error::UnknownLink)
     }
 
+    pub(crate) fn matches_inventory(&self, inventory: &Inventory) -> bool {
+        self.boots == *inventory.boots()
+    }
+
     /// Identify the original producer in this exact group inventory.
     /// # Errors
     /// The boot is not part of this group.
