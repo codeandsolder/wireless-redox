@@ -296,6 +296,10 @@ mod data_vdev;
 #[path = "../adapter/ap_control.rs"]
 mod ap_control;
 
+#[allow(dead_code, reason = "compile-only native AP control qualification")]
+#[path = "../adapter/wave7_control.rs"]
+mod wave7_control;
+
 #[path = "../adapter/monitor_control.rs"]
 mod monitor_control;
 
@@ -593,6 +597,7 @@ mod startup_codegen {
 
     type Monitor = super::monitor_control::Owner;
     type Live<'a> = hif_start::Runtime<'a, ProbeProtocol>;
+    include!("wave7_control_check.rs");
     type MonitorFailure = super::monitor_control::Failure;
     #[used]
     static DATA_PREPARE: for<'a> fn(

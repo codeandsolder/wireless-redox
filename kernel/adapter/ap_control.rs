@@ -64,6 +64,7 @@ pub(crate) enum Progress {
     Again,
     Wait { retry_ms: u64 },
     Response { deadline_ms: u64 },
+    // Before VDEV_DOWN: retire original host peer and key producers.
     Drain,
     Complete,
 }
@@ -383,8 +384,8 @@ impl Owner {
     }
 
     /// # Safety
-    /// All original host peer, packet and beacon producers are stopped and
-    /// drained. A firmware stop acknowledgement alone is not sufficient.
+    /// All original remote peer, key, packet and host beacon consumers are
+    /// stopped and drained before publishing VDEV_DOWN.
     pub(crate) unsafe fn drained(&mut self) -> core::result::Result<(), Failure> {
         self.transaction.drained().map_err(Failure::State)
     }
@@ -409,8 +410,8 @@ impl Owner {
         self.transaction.complete(link).map_err(Failure::State)
     }
 
-    /// Cancel retained unpublished work. If a hardware command has already
-    /// become visible, the shared operation faults and retains its owners;
+    /// Cancel retained unpublished work. Stop teardown or published hardware
+    /// work faults the shared operation and retains its owners;
     /// the frontend must schedule whole-group recovery.
     pub(crate) fn abort<P: htc::Protocol, C, T>(
         &mut self,

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Typed nl80211 request routing. No transport-owned data is retained.
+pub mod ap_station;
 use super::{
     Context, DiscoveryNetdev, Error, Limits, LinkTarget, Policy, Result, Target, ap,
-    attributes::{Get, chandef, frequency, link_number, required, selector, unicast},
+    attributes::{Get, Nested, chandef, frequency, link_number, required, selector, unicast},
     common, dfs, existing_link, keys, scan, station, support, target, wiphy,
 };
 use crate::{
@@ -123,11 +124,22 @@ fn interface<'a>(
     })
 }
 
+/// Original station WMM power-save configuration.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StationWme {
+    /// U-APSD delivery ACs in WMM order.
+    pub delivery: wireless_mac80211::ap::AccessCategories,
+    /// Negotiated maximum service period.
+    pub max_service: wireless_mac80211::ap::power_save::MaxService,
+}
+
 /// Station mutation arguments.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Peer<'a> {
     /// Peer MAC; absent on delete means all peers.
     pub address: Option<[u8; 6]>,
+    /// MLD address, distinct from the original link address.
+    pub mld_address: Option<[u8; 6]>,
     /// Optional MLO link.
     pub link: Option<u8>,
     /// Association ID.
@@ -150,41 +162,144 @@ pub struct Peer<'a> {
     pub he: Option<&'a [u8]>,
     /// EHT capability.
     pub eht: Option<&'a [u8]>,
+    /// HE 6 GHz band capability, in host byte order.
+    pub he_6ghz: Option<u16>,
+    /// Operating mode notification.
+    pub operating_mode: Option<u8>,
+    /// Optional complete U-APSD policy update.
+    pub wme: Option<StationWme>,
     /// VLAN netdev index.
     pub vlan: Option<u32>,
     /// Disconnect reason.
     pub reason: Option<u16>,
 }
 
-fn peer<'a>(attrs: &Request<'a, '_>, command: u8) -> Result<Peer<'a>> {
+impl Peer<'_> {
+    /// Return only explicitly updated station flag values.
+    #[must_use = "distinguish absent and explicitly changed station flags"]
+    pub const fn flag(self, flag: u16) -> Option<bool> {
+        let Some(bit) = 1u32.checked_shl(flag as u32) else {
+            return None;
+        };
+        match self.flags {
+            Some((mask, value)) if mask & bit != 0 => Some(value & bit != 0),
+            _ => None,
+        }
+    }
+}
+
+fn station_wme<'a>(attrs: &impl Get<'a>) -> Result<Option<StationWme>> {
+    use wireless_mac80211::ap::{AccessCategories, power_save::MaxService};
+    let Some(wme) = attrs.attr(u::NL80211_ATTR_STA_WME).map(Nested) else {
+        return Ok(None);
+    };
+    let delivery = AccessCategories::new(wme.u8(u::NL80211_STA_WME_UAPSD_QUEUES)?.unwrap_or(0))
+        .map_err(|_| Error::INVALID)?;
+    let max_service = match wme.u8(u::NL80211_STA_WME_MAX_SP)?.unwrap_or(0) {
+        0 => MaxService::Unlimited,
+        1 => MaxService::Two,
+        2 => MaxService::Four,
+        3 => MaxService::Six,
+        _ => return Err(Error::INVALID),
+    };
+    Ok(Some(StationWme {
+        delivery,
+        max_service,
+    }))
+}
+
+fn peer<'a>(attrs: &Request<'a, '_>, command: u8, role: Role) -> Result<Peer<'a>> {
     let address = attrs.mac(u::NL80211_ATTR_MAC)?;
     if address.is_none() && command != u::NL80211_CMD_DEL_STATION
         || address.is_some_and(|a| !unicast(a))
     {
         return Err(Error::INVALID);
     }
-    let flags = attrs
+    let mut flags = attrs
         .bytes(u::NL80211_ATTR_STA_FLAGS2)
         .map(|s| {
             let v = s.first_chunk::<8>().ok_or(Error::INVALID)?;
             let mask = u32::from_ne_bytes([v[0], v[1], v[2], v[3]]);
             let set = u32::from_ne_bytes([v[4], v[5], v[6], v[7]]);
+            if mask & 1 != 0 {
+                return Err(Error::INVALID);
+            }
             Ok::<_, Error>((mask, set & mask))
         })
         .transpose()?;
+    if flags.is_none()
+        && let Some(legacy) = attrs.attr(u::NL80211_ATTR_STA_FLAGS)
+    {
+        let mask = match role {
+            Role::Ap | Role::ApVlan | Role::P2pGo => 0x1e,
+            Role::Station | Role::P2pClient => 0x42,
+            Role::Mesh => 0x32,
+            _ => return Err(Error::INVALID),
+        };
+        let mut set = 0u32;
+        for flag in legacy.children() {
+            if flag.kind() > u::NL80211_STA_FLAG_TDLS_PEER {
+                return Err(Error::INVALID);
+            }
+            if flag.kind() != 0 {
+                set |= 1 << flag.kind();
+            }
+        }
+        flags = Some((mask, set & mask));
+    }
+    let mut aid = attrs.u16(u::NL80211_ATTR_STA_AID)?;
+    let listen_interval = attrs.u16(u::NL80211_ATTR_STA_LISTEN_INTERVAL)?;
+    let rates = attrs.bytes(u::NL80211_ATTR_STA_SUPPORTED_RATES);
+    let mld_address = attrs.mac(u::NL80211_ATTR_MLD_ADDR)?;
+    if mld_address.is_some_and(|mac| !unicast(mac)) {
+        return Err(Error::INVALID);
+    }
+    if command == u::NL80211_CMD_NEW_STATION {
+        if let Some(peer_aid) = attrs.u16(u::NL80211_ATTR_PEER_AID)? {
+            if matches!(role, Role::Ap | Role::ApVlan | Role::P2pGo | Role::Mesh) {
+                return Err(Error::INVALID);
+            }
+            aid = Some(peer_aid);
+        }
+        if aid.is_none() || listen_interval.is_none() || rates.is_none() {
+            return Err(Error::INVALID);
+        }
+        if matches!(role, Role::Ap | Role::ApVlan | Role::P2pGo) {
+            let (mut mask, mut set) = flags.unwrap_or_default();
+            let auth_assoc =
+                (1 << u::NL80211_STA_FLAG_AUTHENTICATED) | (1 << u::NL80211_STA_FLAG_ASSOCIATED);
+            if mask & auth_assoc == 0 {
+                mask |= auth_assoc;
+                set |= auth_assoc;
+            }
+            flags = Some((mask, set));
+        }
+    }
     Ok(Peer {
         address,
+        mld_address,
         link: link_number(attrs)?,
-        aid: attrs.u16(u::NL80211_ATTR_STA_AID)?,
-        listen_interval: attrs.u16(u::NL80211_ATTR_STA_LISTEN_INTERVAL)?,
+        aid,
+        listen_interval,
         flags,
-        rates: attrs.bytes(u::NL80211_ATTR_STA_SUPPORTED_RATES),
+        rates,
         capability: attrs.u16(u::NL80211_ATTR_STA_CAPABILITY)?,
         extended: attrs.bytes(u::NL80211_ATTR_STA_EXT_CAPABILITY),
         ht: attrs.bytes(u::NL80211_ATTR_HT_CAPABILITY),
         vht: attrs.bytes(u::NL80211_ATTR_VHT_CAPABILITY),
         he: attrs.bytes(u::NL80211_ATTR_HE_CAPABILITY),
         eht: attrs.bytes(u::NL80211_ATTR_EHT_CAPABILITY),
+        he_6ghz: attrs
+            .bytes(u::NL80211_ATTR_HE_6GHZ_CAPABILITY)
+            .map(|bytes| {
+                bytes
+                    .try_into()
+                    .map(u16::from_le_bytes)
+                    .map_err(|_| Error::INVALID)
+            })
+            .transpose()?,
+        operating_mode: attrs.u8(u::NL80211_ATTR_OPMODE_NOTIF)?,
+        wme: station_wme(attrs)?,
         vlan: attrs.u32(u::NL80211_ATTR_STA_VLAN)?,
         reason: attrs.u16(u::NL80211_ATTR_REASON_CODE)?,
     })
@@ -782,9 +897,15 @@ fn interface_operation<'a, P: ProfileSource>(
         u::NL80211_CMD_GET_STATION => {
             Operation::GetStation(t, required(attrs.mac(u::NL80211_ATTR_MAC)?)?)
         }
-        u::NL80211_CMD_NEW_STATION => Operation::NewStation(t, peer(attrs, cmd)?),
-        u::NL80211_CMD_SET_STATION => Operation::SetStation(t, peer(attrs, cmd)?),
-        u::NL80211_CMD_DEL_STATION => Operation::DeleteStation(t, peer(attrs, cmd)?),
+        u::NL80211_CMD_NEW_STATION => {
+            Operation::NewStation(t, peer(attrs, cmd, t.interface.spec.role)?)
+        }
+        u::NL80211_CMD_SET_STATION => {
+            Operation::SetStation(t, peer(attrs, cmd, t.interface.spec.role)?)
+        }
+        u::NL80211_CMD_DEL_STATION => {
+            Operation::DeleteStation(t, peer(attrs, cmd, t.interface.spec.role)?)
+        }
         u::NL80211_CMD_REGISTER_FRAME => Operation::RegisterFrame(
             t,
             attrs.u16(u::NL80211_ATTR_FRAME_TYPE)?.unwrap_or(0x00d0),
