@@ -238,6 +238,18 @@ impl FirmwareDiagnostic {
     }
 }
 
+/// A diagnostic capture discontinuity, distinct from an asserted count of
+/// dropped firmware or host records.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DiagnosticGap {
+    /// Original diagnostic framing could not be decoded.
+    Framing,
+    /// Firmware dictionary version was missing or contradictory.
+    Version,
+    /// A recognized message failed its exact argument or identity contract.
+    Observation,
+}
+
 /// One typed original observation. The producer supplies actual evidence;
 /// there is deliberately no function that infers terminal status from DMA.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -250,6 +262,13 @@ pub enum Event {
         catalog: NonZeroU16,
         /// Original firmware report, independent of host recorder loss.
         dropped: u32,
+    },
+    /// Rejected diagnostic evidence in this exact producer stream.
+    FirmwareDiagnosticGap {
+        /// Independently qualified image catalog.
+        catalog: NonZeroU16,
+        /// Why the original observation could not be admitted.
+        reason: DiagnosticGap,
     },
     /// Accepted submission of an original owner.
     Submit {

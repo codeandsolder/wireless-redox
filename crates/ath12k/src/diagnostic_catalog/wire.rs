@@ -315,7 +315,7 @@ impl StockStream {
 }
 
 // The shared flight format reserves these exact stock catalog identities.
-const fn flight_catalog(profile: Profile) -> NonZeroU16 {
+pub(crate) const fn flight_catalog(profile: Profile) -> NonZeroU16 {
     match profile.chip() {
         crate::ce_hw::Chip::Ipq5332 => NonZeroU16::MIN.saturating_add(0x1000),
         crate::ce_hw::Chip::Qcn6432 => NonZeroU16::MIN.saturating_add(0x1001),

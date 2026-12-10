@@ -196,13 +196,83 @@ fn unrelated_message_and_wrong_argument_width() -> Result<(), String> {
 #[path = "support/htc.rs"]
 mod fixture;
 
+use wireless_ath12k::{
+    diagnostic_catalog::LoadedImage,
+    htc::{Endpoint, Ready},
+    pmlo_telemetry::collector::{Collector, Error as CaptureError, Origin, Progress, Source},
+    transport::{Inbound, TransportSlot},
+};
+use wireless_mac80211::telemetry::{DiagnosticGap, Event, Export, Recorder, Scope};
+
+fn binary(hex: &str) -> Result<[u8; 32], String> {
+    let mut bytes = [0; 32];
+    for (offset, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[offset * 2..offset * 2 + 2], 16)
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(bytes)
+}
+
+fn loaded(chip: Chip) -> Result<LoadedImage, String> {
+    let (length, metadata, payload) = match chip {
+        Chip::Ipq5332 => (
+            5_672_720,
+            "b0a81930843be44738f32be1ffa653be9c499ee746c991eac2c82c60bf4c7872",
+            "b8e70d08d134f678c4047706eb3471534f099b2911241adcf33efb68771df8e2",
+        ),
+        Chip::Qcn6432 => (
+            6_197_840,
+            "57b8b17a92aad2c83b747f191fa173454802b29443bd6ec29bb59cecef3dc7e4",
+            "fd962cd077de828d79fe841c1b3e2a72b8d8dadddcf44773fbb0915c19d47cf4",
+        ),
+    };
+    Ok(LoadedImage {
+        boot: RADIO.boot,
+        chip,
+        loadable_segments: 1,
+        file_bytes: length,
+        metadata_digest: binary(metadata)?,
+        payload_digest: binary(payload)?,
+    })
+}
+
+const SCOPE: Scope = Scope {
+    device: NonZeroU64::MIN,
+    radio: NonZeroU64::MIN,
+    interface: None,
+    link: None,
+    peer: None,
+};
+
+fn source(chip: Chip, endpoint: Endpoint) -> Source {
+    Source {
+        radio: RADIO,
+        chip,
+        endpoint,
+        scope: SCOPE,
+        clock: CONTEXT.stamp.clock,
+    }
+}
+
+fn wmi_batch(batch: &[u8]) -> Result<Vec<u8>, String> {
+    let mut payload = vec![0x11, 0xd0, 0x01, 0];
+    payload.extend(wire(u16::try_from(batch.len()))?.to_le_bytes());
+    payload.extend([17, 0]);
+    payload.extend(batch);
+    Ok(payload)
+}
+
+fn preferred_batch(id: u16) -> Vec<u8> {
+    let mut batch = version(STOCK_VERSION);
+    batch[..4].copy_from_slice(&7_u32.to_le_bytes());
+    let mut message = PREFERRED;
+    message[10..12].copy_from_slice(&id.to_le_bytes());
+    batch.extend(message);
+    batch
+}
+
 #[test]
 fn routed_stock_radio_diagnostics_reach_shared_recorder() -> Result<(), String> {
-    use wireless_ath12k::{
-        htc::Ready,
-        transport::{Inbound, TransportSlot},
-    };
-    use wireless_mac80211::telemetry::{Event, Recorder, Sample, Scope};
     let mut slot = TransportSlot::EMPTY;
     let transport = wire(slot.configure(
         RADIO.boot,
@@ -215,106 +285,179 @@ fn routed_stock_radio_diagnostics_reach_shared_recorder() -> Result<(), String> 
         1,
         fixture::configuration(3),
     ))?;
-    fixture::finish(transport, RADIO.boot).map_err(|e| format!("{e:?}"))?;
+    fixture::finish(transport, RADIO.boot).map_err(|error| format!("{error:?}"))?;
     let endpoint = (1..9)
-        .filter_map(wireless_ath12k::htc::Endpoint::new)
+        .filter_map(Endpoint::new)
         .find(|ep| {
             transport
                 .binding(*ep)
                 .is_some_and(|b| b.service == Service::WMI)
         })
         .ok_or("no WMI endpoint")?;
-    for (chip, digest, id, catalog) in [
-        (
-            Chip::Ipq5332,
-            "b8e70d08d134f678c4047706eb3471534f099b2911241adcf33efb68771df8e2",
-            6655_u16,
-            0x1001,
-        ),
-        (
-            Chip::Qcn6432,
-            "fd962cd077de828d79fe841c1b3e2a72b8d8dadddcf44773fbb0915c19d47cf4",
-            6898_u16,
-            0x1002,
-        ),
-    ] {
-        let mut batch = version(STOCK_VERSION);
-        batch[..4].copy_from_slice(&7_u32.to_le_bytes());
-        let mut message = PREFERRED;
-        message[10..12].copy_from_slice(&id.to_le_bytes());
-        batch.extend(message);
-        let mut payload = vec![0x11, 0xd0, 0x01, 0];
-        payload.extend(wire(u16::try_from(batch.len()))?.to_le_bytes());
-        payload.extend([17, 0]);
-        payload.extend(batch);
+    for (chip, id, catalog) in [(Chip::Ipq5332, 6655, 0x1001), (Chip::Qcn6432, 6898, 0x1002)] {
+        let payload = wmi_batch(&preferred_batch(id))?;
         let [lo, hi] = wire(u16::try_from(payload.len()))?.to_le_bytes();
         let mut frame = vec![endpoint.get(), 0, lo, hi, 0, 0, 0, 0];
         frame.extend(payload);
         let Inbound::Service {
-            service, payload, ..
+            endpoint: routed,
+            service,
+            payload,
+            ..
         } = wire(transport.receive(RADIO.boot, 2, &frame, None))?
         else {
             return Err("diagnostic was not routed".into());
         };
-        let mut stream = wire(StockStream::new(
-            wire(Profile::from_digest(chip, digest))?,
-            RADIO,
-            Service::WMI,
+        let origin = Origin {
+            boot: RADIO.boot,
+            endpoint: routed,
+            service,
+            at: CONTEXT.stamp,
+        };
+        let recorder = wire(Recorder::new(NonZeroU64::MIN, vec![None; 2]))?;
+        let mut collector = wire(Collector::new(
+            source(chip, endpoint),
+            &loaded(chip)?,
+            recorder,
         ))?;
         assert_eq!(
-            stream.receive_payload(RADIO.boot, Service::HTT, payload),
-            Ok(None)
+            collector.capture(
+                Origin {
+                    service: Service::HTT,
+                    ..origin
+                },
+                payload
+            ),
+            Ok(Progress::Ignored)
         );
-        let qualified = wire(stream.receive_payload(RADIO.boot, service, payload))?
-            .ok_or("not a diagnostic batch")?;
-        let scope = Scope {
-            device: NonZeroU64::MIN,
-            radio: NonZeroU64::MIN,
-            interface: None,
-            link: None,
-            peer: None,
-        };
-        let mut recorder = wire(Recorder::new(NonZeroU64::MIN, vec![None; 2]))?;
-        let context = Context { chip, ..CONTEXT };
-        let capture = wire(CapturedObservation::decode(
-            qualified.messages().next().ok_or("no message")?,
-            context,
-        ))?
-        .ok_or("not PMLO")?;
-        for event in [qualified.flight_event(), capture.flight_event()] {
-            wire(recorder.record(Sample {
-                at: context.stamp,
-                scope,
-                event,
-            }))?;
-        }
-        let first = recorder.pop().ok_or("missing loss")?;
+        assert_eq!(
+            collector.capture(
+                Origin {
+                    endpoint: Endpoint::CONTROL,
+                    ..origin
+                },
+                payload
+            ),
+            Ok(Progress::Ignored)
+        );
+        assert_eq!(
+            collector.capture(origin, payload),
+            Ok(Progress::Batch {
+                admitted: 1,
+                rejected: 0
+            })
+        );
+        let catalog = core::num::NonZeroU16::new(catalog).ok_or("catalog")?;
+        let first = collector.pop().ok_or("missing loss")?;
         assert_eq!(
             first.sample.event,
             Event::FirmwareDiagnosticBatch {
-                catalog: core::num::NonZeroU16::new(catalog).ok_or("catalog")?,
+                catalog,
                 dropped: 7
             }
         );
-        let second = recorder.pop().ok_or("missing message")?;
+        let second = collector.pop().ok_or("missing message")?;
         let decoded = wire(wireless_mac80211::telemetry::Record::from_words(
             second.words(),
         ))?;
         assert_eq!(decoded, second);
+        assert_eq!(decoded.sample.at, origin.at);
+        assert_eq!(decoded.sample.scope, SCOPE);
         let Event::FirmwareDiagnostic(record) = decoded.sample.event else {
             return Err("not firmware diagnostic".into());
         };
-        assert_eq!(
-            record.identity(),
-            (
-                core::num::NonZeroU16::new(catalog).ok_or("catalog")?,
-                id,
-                0x9d
-            )
-        );
+        assert_eq!(record.identity(), (catalog, id, 0x9d));
         assert_eq!(record.timestamp(), (56, 0x0012_3456_89ab_cdef));
         assert_eq!(record.arguments(), &[1, 2, 3, u32::MAX]);
-        assert_eq!(recorder.stats().overwritten, 0);
+        let Export::Snapshot { stats, .. } = collector.snapshot() else {
+            return Err("missing snapshot".into());
+        };
+        assert_eq!(
+            (stats.recorded, stats.drained, stats.overwritten),
+            (2, 2, 0)
+        );
     }
+    Ok(())
+}
+
+#[test]
+fn collector_records_version_framing_and_observation_gaps() -> Result<(), String> {
+    let chip = Chip::Ipq5332;
+    let endpoint = Endpoint::new(1).ok_or("endpoint")?;
+    let source = source(chip, endpoint);
+    let mut wrong = loaded(chip)?;
+    wrong.boot.generation = NonZeroU64::MIN.saturating_add(1);
+    let recorder = wire(Recorder::new(NonZeroU64::MIN, vec![None; 8]))?;
+    assert!(matches!(
+        Collector::new(source, &wrong, recorder),
+        Err(CaptureError::Identity)
+    ));
+    let recorder = wire(Recorder::new(NonZeroU64::MIN, vec![None; 8]))?;
+    let mut collector = wire(Collector::new(source, &loaded(chip)?, recorder))?;
+    let origin = Origin {
+        boot: RADIO.boot,
+        endpoint,
+        service: Service::WMI,
+        at: CONTEXT.stamp,
+    };
+    let correct = wmi_batch(&preferred_batch(6655))?;
+    assert_eq!(
+        collector.capture(
+            Origin {
+                boot: wrong.boot,
+                ..origin
+            },
+            &correct
+        ),
+        Err(CaptureError::Identity)
+    );
+    assert_eq!(collector.pop(), None);
+    let wrong_version = wmi_batch(&version(STOCK_VERSION + 1))?;
+    assert_eq!(
+        collector.capture(origin, &wrong_version),
+        Err(CaptureError::Wire(WireError::Version))
+    );
+    assert!(matches!(
+        collector.capture(origin, &correct[..correct.len() - 1]),
+        Err(CaptureError::Wire(WireError::Event))
+    ));
+    let mut short = version(STOCK_VERSION);
+    short.extend([0, 0, 0, 3, 4, 0, 0xff, 0x19, 0, 0, 0, 0]);
+    assert_eq!(
+        collector.capture(origin, &wmi_batch(&short)?),
+        Ok(Progress::Batch {
+            admitted: 0,
+            rejected: 1
+        })
+    );
+    let catalog = core::num::NonZeroU16::new(0x1001).ok_or("catalog")?;
+    for event in [
+        Event::FirmwareDiagnosticGap {
+            catalog,
+            reason: DiagnosticGap::Version,
+        },
+        Event::FirmwareDiagnosticGap {
+            catalog,
+            reason: DiagnosticGap::Framing,
+        },
+        Event::FirmwareDiagnosticBatch {
+            catalog,
+            dropped: 0,
+        },
+        Event::FirmwareDiagnosticGap {
+            catalog,
+            reason: DiagnosticGap::Observation,
+        },
+    ] {
+        let record = collector.pop().ok_or("missing loss evidence")?;
+        assert_eq!(record.sample.event, event);
+        assert_eq!(
+            wire(wireless_mac80211::telemetry::Record::from_words(
+                record.words()
+            ))?,
+            record
+        );
+    }
+    assert_eq!(collector.pop(), None);
     Ok(())
 }

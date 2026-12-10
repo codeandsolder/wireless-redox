@@ -7,6 +7,9 @@
 
 use core::num::NonZeroU64;
 
+/// Boot-qualified PMLO flight recorder ingress.
+pub mod collector;
+
 use crate::{
     ce_hw::Chip,
     diagnostic_catalog::{Identifier, Profile, Release},

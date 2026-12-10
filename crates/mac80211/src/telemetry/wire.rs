@@ -2,8 +2,8 @@
 //! Explicit fixed-word format, independent of Rust enum layout or padding.
 
 use super::{
-    Activity, Clock, ENCODED_LEN, Error, Event, Export, FirmwareDiagnostic, Outcome, Owner, Queue,
-    Record, Sample, Scope, Stage, Stamp, Stats, Unit, WORDS,
+    Activity, Clock, DiagnosticGap, ENCODED_LEN, Error, Event, Export, FirmwareDiagnostic, Outcome,
+    Owner, Queue, Record, Sample, Scope, Stage, Stamp, Stats, Unit, WORDS,
 };
 use crate::tx_scheduler::Ac;
 use core::num::{NonZeroU16, NonZeroU64};
@@ -184,6 +184,38 @@ fn diagnostic(
     )
 }
 
+const fn gap_code(reason: DiagnosticGap) -> u64 {
+    match reason {
+        DiagnosticGap::Framing => 0,
+        DiagnosticGap::Version => 1,
+        DiagnosticGap::Observation => 2,
+    }
+}
+
+const fn decode_gap(value: u64) -> Result<DiagnosticGap, Error> {
+    match value {
+        0 => Ok(DiagnosticGap::Framing),
+        1 => Ok(DiagnosticGap::Version),
+        2 => Ok(DiagnosticGap::Observation),
+        _ => Err(Error::Encoding),
+    }
+}
+
+const fn diagnostic_batch_words(catalog: NonZeroU16, dropped: u32) -> [u64; 6] {
+    [VERSION + 14, catalog.get() as u64, dropped as u64, 0, 0, 0]
+}
+
+const fn diagnostic_gap_words(catalog: NonZeroU16, reason: DiagnosticGap) -> [u64; 6] {
+    [
+        VERSION + 15,
+        catalog.get() as u64,
+        gap_code(reason),
+        0,
+        0,
+        0,
+    ]
+}
+
 const fn diagnostic_words(diagnostic: FirmwareDiagnostic) -> [u64; 6] {
     let [catalog_lo, catalog_hi] = diagnostic.catalog.get().to_le_bytes();
     let [id_lo, id_hi] = diagnostic.identifier.to_le_bytes();
@@ -191,8 +223,16 @@ const fn diagnostic_words(diagnostic: FirmwareDiagnostic) -> [u64; 6] {
     let [first, second, third, fourth, fifth, sixth] = diagnostic.arguments;
     [
         VERSION + 13,
-        u64::from_le_bytes([catalog_lo, catalog_hi, id_lo, id_hi, metadata_lo, metadata_hi,
-            diagnostic.timestamp_bits, diagnostic.count]),
+        u64::from_le_bytes([
+            catalog_lo,
+            catalog_hi,
+            id_lo,
+            id_hi,
+            metadata_lo,
+            metadata_hi,
+            diagnostic.timestamp_bits,
+            diagnostic.count,
+        ]),
         diagnostic.raw_timestamp,
         pair(first, second),
         pair(third, fourth),
@@ -205,7 +245,10 @@ impl Event {
         match self {
             Self::FirmwareDiagnostic(diagnostic) => diagnostic_words(diagnostic),
             Self::FirmwareDiagnosticBatch { catalog, dropped } => {
-                [VERSION + 14, catalog.get() as u64, dropped as u64, 0, 0, 0]
+                diagnostic_batch_words(catalog, dropped)
+            }
+            Self::FirmwareDiagnosticGap { catalog, reason } => {
+                diagnostic_gap_words(catalog, reason)
             }
             Self::Submit {
                 owner,
@@ -301,11 +344,11 @@ impl Event {
         }
     }
 
-    fn from_words([tag, arg1, arg2, arg3, arg4, arg5]: [u64; 6]) -> Result<Self, Error> {
-        if tag >> 32 != 1 {
-            return Err(Error::Encoding);
-        }
-        match tag ^ VERSION {
+    fn diagnostic_from_words(
+        tag: u64,
+        [arg1, arg2, arg3, arg4, arg5]: [u64; 5],
+    ) -> Result<Self, Error> {
+        match tag {
             13 => Ok(Self::FirmwareDiagnostic(diagnostic(
                 arg1,
                 arg2,
@@ -315,6 +358,20 @@ impl Event {
                 catalog: catalog(u16::try_from(arg1).map_err(|_| Error::Encoding)?)?,
                 dropped: read32(arg2)?,
             }),
+            15 => Ok(Self::FirmwareDiagnosticGap {
+                catalog: catalog(u16::try_from(arg1).map_err(|_| Error::Encoding)?)?,
+                reason: decode_gap(arg2)?,
+            }),
+            _ => Err(Error::Encoding),
+        }
+    }
+
+    fn from_words([tag, arg1, arg2, arg3, arg4, arg5]: [u64; 6]) -> Result<Self, Error> {
+        if tag >> 32 != 1 {
+            return Err(Error::Encoding);
+        }
+        match tag ^ VERSION {
+            kind @ 13..=15 => Self::diagnostic_from_words(kind, [arg1, arg2, arg3, arg4, arg5]),
             1 => Ok(Self::Submit {
                 owner: owner(arg1, arg2)?,
                 bytes: read32(arg3)?,
