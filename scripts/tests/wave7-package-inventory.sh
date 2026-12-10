@@ -53,4 +53,40 @@ printf 'iw\n' | cmp -s - "$work/missing-packages"
 # Reinstall the actual package and prove acceptance is restored.
 apk_root add --no-scripts "${packages[3]}"
 check_selected_packages "$work/subset.config" "$inventory" "$apk" "$work/root" "$work"
-echo 'WAVE7 REAL APK PACKAGE INVENTORY PASS'
+# Authenticate identities in the installed database against the same
+# actual build archives. A correct name/version alone is insufficient.
+mkdir "$work/repo"
+for package in "${packages[@]}"; do
+    ln -s "$package" "$work/repo/${package##*/}"
+done
+check_installed_package_identities "$apk" "$work/root" "$work/repo" "$work/keys" "$work"
+database="$work/root/lib/apk/db/installed"
+cp "$database" "$work/original-installed"
+# Substitute a genuine digest from a package not installed in this root.
+# This changes neither the installed names nor their versions/payloads.
+mapfile -t extras < <(find "$test_tree/bin" -type f -name 'wireless-regdb-[0-9]*.apk')
+test "${#extras[@]}" -eq 1
+hash=$("$apk" adbdump --format json "${extras[0]}" | jq -er '.info.hashes')
+other="Q1$(printf '%s' "$hash" | xxd -r -p | base64 -w0)"
+awk -v identity="$other" '
+    /^C:/ && !changed { print "C:" identity; changed=1; next }
+    { print }
+    END { if (!changed) exit 1 }
+' "$work/original-installed" > "$database"
+check_selected_packages "$work/subset.config" "$inventory" "$apk" "$work/root" "$work"
+if check_installed_package_identities "$apk" "$work/root" "$work/repo" "$work/keys" "$work" > "$work/rejected" 2>&1; then
+    echo 'Stale package identity accepted' >&2
+    exit 1
+fi
+rg -q 'installed APK identity differs' "$work/rejected"
+cp "$work/original-installed" "$database"
+archive="$work/repo/${packages[3]##*/}"
+rm "$archive"
+if check_installed_package_identities "$apk" "$work/root" "$work/repo" "$work/keys" "$work" > "$work/rejected" 2>&1; then
+    echo 'Installed package with no matching archive accepted' >&2
+    exit 1
+fi
+rg -q 'installed package has no build archive' "$work/rejected"
+ln -s "${packages[3]}" "$archive"
+check_installed_package_identities "$apk" "$work/root" "$work/repo" "$work/keys" "$work"
+echo 'WAVE7 REAL APK PACKAGE INVENTORY AND IDENTITY PASS'

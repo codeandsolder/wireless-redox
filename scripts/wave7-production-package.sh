@@ -91,6 +91,56 @@ check_selected_packages() (
     printf 'All %s selected concrete image packages installed\n' "$(wc -l < "$expected")"
 )
 
+# apk-tools 3.0.5 records the ADB package's 20-byte identity as C:Q1
+# (base64) in the installed database. Compare it to the authenticated
+# archive's info.hashes, not merely a matching package name/version.
+check_installed_package_identities() (
+    local apk=$1 root=$2 repo=$3 keys=$4 scratch=$5
+    local database="$root/lib/apk/db/installed"
+    local records="$scratch/installed-identities"
+    local names="$scratch/installed-identities-names"
+    local actual="$scratch/installed-identities-query"
+    local name version identity archive metadata hash
+    local -a packages=()
+    test -f "$database" && test ! -L "$database" || return 1
+    LC_ALL=C awk '
+        BEGIN { RS=""; FS="\n" }
+        {
+            name=version=identity=""
+            for (i=1; i<=NF; i++) {
+                if ($i ~ /^P:/) { if (name!="") exit 1; name=substr($i,3) }
+                if ($i ~ /^V:/) { if (version!="") exit 1; version=substr($i,3) }
+                if ($i ~ /^C:/) { if (identity!="") exit 1; identity=substr($i,3) }
+            }
+            if (name !~ /^[A-Za-z0-9][A-Za-z0-9_.+-]*$/ ||
+                version !~ /^[A-Za-z0-9][A-Za-z0-9_.+~:-]*$/ ||
+                identity !~ /^Q1[A-Za-z0-9+\/=]+$/ || length(identity)!=30 ||
+                seen[name]++ || seen_identity[identity]++) exit 1
+            printf "%s\t%s\t%s\n",name,version,identity
+        }
+    ' "$database" > "$records" || return 1
+    test -s "$records" || return 1
+    # Ensure no installed records were omitted by the identity parser.
+    awk -F '\t' '{print $1 "-" $2}' "$records" | LC_ALL=C sort > "$names" || return 1
+    "$apk" --root "$root" --network=no --logfile=no --repositories-file /dev/null \
+        info -v | LC_ALL=C sort > "$actual" || return 1
+    cmp -s "$names" "$actual" || fail 'installed APK database inventory differs'
+    while IFS=$'\t' read -r name version identity; do
+        archive="$repo/$name-$version.apk"
+        test -f "$archive" || fail "installed package has no build archive: $name-$version"
+        metadata=$("$apk" adbdump --format json "$archive") || return 1
+        hash=$(jq -er --arg name "$name" --arg version "$version" '
+            .info | select(.name==$name and .version==$version) |
+            .hashes | select(test("^[a-f0-9]{40}$"))
+        ' <<< "$metadata") || return 1
+        test "$identity" = "Q1$(printf '%s' "$hash" | xxd -r -p | base64 -w0)" ||
+            fail "installed APK identity differs: $name-$version"
+        packages+=("$archive")
+    done < "$records"
+    "$apk" --keys-dir "$keys" --network=no --logfile=no verify "${packages[@]}" || return 1
+    printf 'All %s installed APK identities and signatures verified\n' "${#packages[@]}"
+)
+
 reject_match() {
     if rg -q "$1" "$2"; then
         fail "unexpected matching content in $2: $1"
