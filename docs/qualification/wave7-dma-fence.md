@@ -2004,3 +2004,50 @@ bypass was attempted. Firmware-side LMAC producer observation
 and a genuine paired admission/drain mechanism remain required.
 
 Native MMIO tests: 7/7 passed, strict Clippy and formatting passed. Actual ARM64 Kbuild compiled wireless_ath12k.o and ath12k_adapter_check.o successfully using the prepared 6.18.64 kernel and managed cache. Compiler receipt: wave7-fence-354-20261210-tqm-diagnostic/compiler/host-route-arm64.log.
+
+### Standard firmware diagnostic access and RXDMA producer geometry (2026-12-10)
+
+Supersedes the previous uncertainty about read access to LMAC.
+The stock WLFW service accepts normal type-zero four-byte
+ATHDIAG_READ (message 0x30) on both radios. The lab-only QRTR client
+uses fresh local sockets, exact discovered service instances, and
+correlated request/response transactions. IPQ5332 instance 0x201
+(node 7 port 4) and QCN6432 instance 0x6101 (node 7 port 5) both
+returned TQM CONTROL 0xa3c000 = 1. RXDMA producer base 0x9427f8
+returned 0x4e0de0c0 on IPQ and zero on QCN. No direct LMAC host
+MMIO, firmware changes or diagnostic writes were performed.
+
+The complete paired sample on the same live boot establishes:
+
+* IPQ RXDMA OUT1 (0x9427f8) -> QCN REO IN2 (0xa381a0):
+  descriptor base 0x4e0de0c0, 16384 words, stride 8,
+  producer/consumer writebacks 0x4e0ee100/0x4e0ee140.
+* QCN RXDMA OUT2 (0x942888) -> IPQ REO IN1 (0xa38110):
+  descriptor base 0x4e25e0c0, 16384 words, stride 8,
+  producer/consumer writebacks 0x4e26e100/0x4e26e140.
+* Both paired endpoints have reciprocal pointer-read/writeback
+  addresses, occupancy 0x3ff80000, MISC 0x43 and engine 0xa0415.
+  Unconfigured QCN producer and ingress retain dormant doorbell
+  0x1000a99114. Candidate cursor 0x943098 returns deadc0de;
+  remaining candidate cursor zeroes do not prove their identity.
+
+Receipts: wave7-fence-354-20261210-qrtr-peers, final per-member
+SHA256 aec83860b29aeec2a3a6d276fe7389899c807afbefe4976ff377ec9701f9978d
+and 41c47d7e09166eada54df7e989238c222e0c332a300a52816b5af62085edd5f6.
+Candidate SHA256 b23f7aba6889e6c6ce3f772534532ab3190f359be77032708051e128d9e04a4b.
+Same boot b916552d-0815-4b7b-b39b-0a49020f2117, original AP and
+configuration preserved, all three remoteprocs running.
+
+Native diagnostic codec checks the common aligned 24-bit address
+domain (PD1 truncates upper address bits), exact TLV shape, explicit
+firmware rejection and inaccessible register sentinels. RXDMA
+producer geometry is typed separately from cursor-bearing rings;
+correlation reuses the common peer route/extent checks and original
+boot identities without manufacturing local cursor values. Tests
+use the real two-member register capture. Six new tests and sixteen
+existing WBM/REO tests passed; strict Clippy passed.
+
+This demonstrates powered firmware-side register observation, not
+DMA idleness. Post-OFF diagnostic availability, TQM admission
+control through firmware and the actual interconnect fence remain
+unqualified.
