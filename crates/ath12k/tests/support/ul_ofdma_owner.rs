@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 use super::{
     Backend, HTC_PIPE, PIPE, beacon_owner, check, initialize, mapped_association_peer,
-    publish_vdev_start, publish_vdev_up, regulatory_fixture, vdev_create, vdev_packet,
-    vdev_response, vdev_runtime_with_ul, with_peer_registry, wmi_fixture,
+    publish_vdev_start, publish_vdev_up, receive_frame, regulatory_fixture, vdev_create,
+    vdev_packet, vdev_response, vdev_runtime_with_ul, with_peer_registry, wmi_fixture,
 };
 use core::num::{NonZeroU8, NonZeroU16, NonZeroU64};
 use wireless_ath12k::{
@@ -216,6 +216,34 @@ fn observe(
     transport.observe_ul_ofdma(ticket, stamp(time), received, peers)
 }
 
+fn receive_notice(
+    transport: &mut Transport,
+    peers: &mut Registry<'_>,
+    time: u64,
+    packet: Vec<u8>,
+) -> Result<wireless_ath12k::htc_ingress::Event, String> {
+    let length = u16::try_from(packet.len()).map_err(|error| error.to_string())?;
+    let payload = packet[8..].to_vec();
+    let received = receive_frame(ce_owner::Identity { pipe: 2, ..PIPE }, packet, length)?;
+    let cpu = check(received.sync(|bytes, _, _| Ok::<_, ce_owner::SyncFailure<_, String>>(bytes)))?;
+    let delivered = wireless_ath12k::htc_ingress::dispatch_runtime(
+        transport,
+        cpu,
+        Vec::as_slice,
+        Some(peers),
+        || stamp(time),
+    );
+    let event = check(delivered.result)?;
+    if let wireless_ath12k::htc_ingress::Event::UlOfdma {
+        payload: extent, ..
+    } = event
+    {
+        assert_eq!(extent.bytes(&delivered.owner), Some(payload.as_slice()));
+    }
+    assert_eq!(delivered.owner.len(), 2048);
+    Ok(event)
+}
+
 #[test]
 fn manual_ul_requires_advertised_service_and_exact_geometry() -> Result<(), String> {
     with_peer_registry(|peers| {
@@ -407,10 +435,12 @@ fn manual_ul_ce_retirement_keeps_original_event_generation() -> Result<(), Strin
         let report = feedback(endpoint, vif)?;
         regulatory_fixture::credits(&mut transport, endpoint, 1)?;
         assert_eq!(transport.ul_ofdma_phase(), Phase::Active);
-        let event = check(observe(&mut transport, peers, ticket, 110, &report))?;
-        assert!(
-            matches!(event, ul_ofdma::Event::Feedback(observation) if observation.latency_ns == 10)
-        );
+        let event = receive_notice(&mut transport, peers, 110, report)?;
+        assert!(matches!(event,
+            wireless_ath12k::htc_ingress::Event::UlOfdma {
+                vif: original, generation: ONE, latency_ns: 10, poll_tx_pipe: 3, ..
+            } if original == vif));
+
         assert_eq!(transport.ul_ofdma_phase(), Phase::FeedbackEnded);
         let next = Request {
             generation: ONE.saturating_add(1),
@@ -421,8 +451,12 @@ fn manual_ul_ce_retirement_keeps_original_event_generation() -> Result<(), Strin
             Some(transport::Error::UlOfdma(Error::Phase))
         );
         let rx_report = rx(endpoint, vif)?;
-        let event = check(observe(&mut transport, peers, ticket, 111, &rx_report))?;
-        assert!(matches!(event, ul_ofdma::Event::Rx(observation) if observation.latency_ns == 11));
+        let event = receive_notice(&mut transport, peers, 111, rx_report.clone())?;
+        assert!(matches!(event,
+            wireless_ath12k::htc_ingress::Event::UlOfdma {
+                vif: original, generation: ONE, latency_ns: 11, poll_tx_pipe: 3, ..
+            } if original == vif));
+
         assert!(check(transport.expire_ul_ofdma(ticket, stamp(201)))?);
         assert_eq!(transport.ul_ofdma_phase(), Phase::Drain);
         // Model the original producer fence, not descriptor completion.
