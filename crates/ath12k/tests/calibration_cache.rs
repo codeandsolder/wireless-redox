@@ -656,3 +656,160 @@ fn switch_diagnostics_reject_wrong_namespace_and_lengths() -> Result<(), Error> 
         Ok(())
     })
 }
+
+mod latency {
+    use super::{CATALOGS, context};
+    use wireless_ath12k::{
+        calibration_cache::latency::{Error, GroupKind, Report, Row, TLV_BYTES},
+        diagnostic_catalog::Profile,
+    };
+
+    fn fixture() -> Vec<u8> {
+        let mut bytes = vec![0xA5; 1820];
+        bytes[..4].copy_from_slice(&0x0071_80c1_u32.to_le_bytes());
+        for (index, count) in [0_u32, 2, 1, 8].into_iter().enumerate() {
+            bytes[12 + index * 4..16 + index * 4].copy_from_slice(&count.to_le_bytes());
+        }
+        for (offset, name) in [
+            (60, b"FULL_CHAN_SWITCH\0".as_slice()),
+            (92, b"SCAN_CHAN_SWITCH\0".as_slice()),
+            (124, b"DPD_SPLIT_CAL\0".as_slice()),
+        ] {
+            bytes[offset..offset + name.len()].copy_from_slice(name);
+        }
+        for (offset, calibration_type) in [(572, 1_u32), (624, 25), (988, 13)] {
+            row(&mut bytes, offset, calibration_type);
+        }
+        for index in 0_u32..8 {
+            row(&mut bytes, 1404 + index as usize * 52, index);
+        }
+        bytes
+    }
+
+    fn row(bytes: &mut [u8], offset: usize, calibration_type: u32) {
+        let words = [
+            37,
+            10,
+            0xffff_ffff,
+            100,
+            1000,
+            20,
+            2,
+            3,
+            5,
+            7,
+            11,
+            13,
+            calibration_type,
+        ];
+        for (index, value) in words.into_iter().enumerate() {
+            bytes[offset + index * 4..offset + index * 4 + 4].copy_from_slice(&value.to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn exact_target_layout_and_active_rows() -> Result<(), Error> {
+        let bytes = fixture();
+        assert_eq!(TLV_BYTES, 1820);
+        for (chip, digest, _, _) in CATALOGS {
+            let profile = Profile::from_digest(chip, digest).map_err(|_| Error::WrongChip)?;
+            let report = Report::decode(profile, context(chip), &bytes)?;
+            assert_eq!(report.profile, profile);
+            assert_eq!(report.context, context(chip));
+            assert_eq!(report.raw(), bytes);
+            let groups: Vec<_> = report.groups().collect();
+            assert_eq!(
+                groups.iter().map(|g| g.kind).collect::<Vec<_>>(),
+                [
+                    GroupKind::ColdBoot,
+                    GroupKind::FullChannelSwitch,
+                    GroupKind::ScanChannelSwitch,
+                    GroupKind::DpdSplit,
+                ]
+            );
+            assert_eq!(
+                groups.iter().map(|g| g.rows().len()).collect::<Vec<_>>(),
+                [0, 2, 1, 8]
+            );
+            assert_eq!(
+                groups[1].rows().next().ok_or(Error::Count)?,
+                Row {
+                    calibration_type: 1,
+                    count: 37,
+                    min_raw: 10,
+                    max_raw: u32::MAX,
+                    last_raw: 100,
+                    total_raw: 1000,
+                    histogram_interval_raw: 20,
+                    histogram: [2, 3, 5],
+                    fault_last: 7,
+                    fault_total: 11,
+                    fault_max: 13,
+                }
+            );
+            assert_eq!(
+                groups[1]
+                    .rows()
+                    .map(|r| r.calibration_type)
+                    .collect::<Vec<_>>(),
+                [1, 25]
+            );
+            assert_eq!(
+                groups[2]
+                    .rows()
+                    .map(|r| r.calibration_type)
+                    .collect::<Vec<_>>(),
+                [13]
+            );
+            assert_eq!(
+                groups[3]
+                    .rows()
+                    .map(|r| r.calibration_type)
+                    .collect::<Vec<_>>(),
+                [0, 1, 2, 3, 4, 5, 6, 7]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_wrong_format_and_malformed_active_rows() -> Result<(), Error> {
+        let (chip, digest, _, _) = CATALOGS[0];
+        let profile = Profile::from_digest(chip, digest).map_err(|_| Error::WrongChip)?;
+        let bytes = fixture();
+        for len in 0..bytes.len() {
+            assert_eq!(
+                Report::decode(profile, context(chip), &bytes[..len]).err(),
+                Some(Error::Length)
+            );
+        }
+        let mut longer = bytes.clone();
+        longer.push(0);
+        assert_eq!(
+            Report::decode(profile, context(chip), &longer).err(),
+            Some(Error::Length)
+        );
+        assert_eq!(
+            Report::decode(profile, context(CATALOGS[1].0), &bytes).err(),
+            Some(Error::WrongChip)
+        );
+        for (offset, value, error) in [
+            (0, 0x0071_80a8_u32, Error::Tag),
+            (0, 0x0071_90c1, Error::Length),
+            (16, 9, Error::Count),
+            (16, u32::MAX, Error::Count),
+            (60, 0, Error::Name),
+            (620, 26, Error::CalibrationType),
+            (672, 1, Error::CalibrationType),
+            (672, 0, Error::CalibrationType),
+        ] {
+            let mut corrupted = bytes.clone();
+            corrupted[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            assert_eq!(
+                Report::decode(profile, context(chip), &corrupted).err(),
+                Some(error)
+            );
+        }
+        Ok(())
+    }
+}
