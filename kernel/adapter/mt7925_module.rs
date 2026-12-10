@@ -28,7 +28,6 @@ use wireless_ieee80211::channel::{Band, Channel};
 use wireless_mac80211::{mlme, tx_scheduler};
 use wireless_mt7925::{
     board_policy::{Board, Identity, Installation},
-    clc::{Country, Environment},
     cqm, mac_rx, offchannel,
     pci::RingKind,
     profile,
@@ -42,7 +41,7 @@ use wireless_mt7925::{
 use crate::{
     genl::RequestBuffer,
     irq_lock::{IrqSave, flush, reschedule},
-    mt7925::{ReceiveSink, monotonic_ms},
+    mt7925::ReceiveSink,
     mt7925_association::{self, Management},
     mt7925_cqm, mt7925_device,
     mt7925_driver::{self, DeviceRetirement, Live, Port},
@@ -580,7 +579,8 @@ struct Wyse {
     family: Family<Self>,
     identity: Identity,
     callbacks: Callbacks,
-    board: Option<Board<'static>>,
+    installation: Option<Installation<board_policy::Ranges>>,
+    board: Option<Board<board_policy::Ranges>>,
 }
 fn family_clone(family: &Family<Wyse>) -> Family<Wyse> {
     Family {
@@ -605,11 +605,13 @@ unsafe impl Host for Wyse {
     type Scan = WyseScan;
     fn prepare(pdev: &pci::Device<DeviceCore>, epoch: Epoch) -> Result<Self> {
         let identity = board_policy::identity(pdev)?;
+        let installation = board_policy::load(pdev)?;
         let family = family_clone(FAMILY.lock().as_ref().ok_or(ENODEV)?);
         Ok(Self {
             family,
             identity,
             callbacks: Callbacks::allocate(epoch)?,
+            installation: Some(installation),
             board: None,
         })
     }
@@ -669,7 +671,7 @@ unsafe impl Host for Wyse {
             Some(profile::BandLimit {
                 width,
                 modes: profile::Modes::ALL,
-                power_dbm: -63,
+                power_dbm: 30,
             })
         };
         let mut boot = Boot {
@@ -721,19 +723,9 @@ unsafe impl Host for Wyse {
             rf_networks: const { NonZeroUsize::new(1).unwrap() },
             pump_budget: const { NonZeroUsize::new(32).unwrap() },
         };
-        // This installation's country was independently observed; no
-        // indoor/outdoor or positive conducted-power evidence is assumed.
-        // A bounded receive-only lease cannot authorize any transmission.
-        let installation = Installation {
-            country: Country::new(*b"PL").map_err(|_| EINVAL)?,
-            environment: Environment::Any,
-            expires_ms: monotonic_ms()
-                .checked_add(24 * 60 * 60 * 1000)
-                .ok_or(EOVERFLOW)?,
-            ranges: &[],
-        };
+        let installation = self.installation.take().ok_or(ENODEV)?;
         let (initial, board) =
-            board_policy::prepare::<Self>(self.identity, live, &mut boot, installation)?;
+            board_policy::prepare::<Self, _>(self.identity, live, &mut boot, installation)?;
         self.board = Some(board);
         pr_info!(
             "MT7925 native firmware boot and receive-only regulatory transaction acknowledged\n"
@@ -741,7 +733,7 @@ unsafe impl Host for Wyse {
         Ok(initial)
     }
     fn scan(&mut self, _: &Published) -> Result<Option<physical::Scan<WyseScan>>> {
-        let board = self.board.ok_or(ENODEV)?;
+        let board = self.board.as_ref().ok_or(ENODEV)?;
         let layout = board.scan_layout();
         Ok(Some(physical::Scan {
             qualification: WyseScan {

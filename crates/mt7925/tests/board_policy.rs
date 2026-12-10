@@ -58,7 +58,7 @@ fn clc_bytes(mask: u8, blocked_eht: bool) -> Vec<u8> {
     out
 }
 
-fn installation(ranges: &[PowerRange]) -> Result<Installation<'_>, String> {
+fn installation(ranges: &[PowerRange]) -> Result<Installation<&[PowerRange]>, String> {
     Ok(Installation {
         country: checked(Country::new(*b"PL"))?,
         environment: Environment::Indoor,
@@ -67,7 +67,7 @@ fn installation(ranges: &[PowerRange]) -> Result<Installation<'_>, String> {
     })
 }
 
-fn board(ranges: &[PowerRange]) -> Result<Board<'_>, String> {
+fn board(ranges: &[PowerRange]) -> Result<Board<&[PowerRange]>, String> {
     let bytes = clc_bytes(2, false);
     checked(Board::new(
         Identity::WYSE,
@@ -111,7 +111,7 @@ struct Workspace {
 }
 
 impl Workspace {
-    fn new(profile: Profile, board: Board<'_>) -> Self {
+    fn new(profile: Profile, board: &Board<impl AsRef<[PowerRange]>>) -> Self {
         let channels: Vec<_> = profile
             .bands()
             .flat_map(wireless_mt7925::profile::BandProfile::channels)
@@ -149,7 +149,7 @@ impl Workspace {
 
 fn request(
     policy: rf::Policy<'_>,
-    board: Board<'_>,
+    board: Board<&[PowerRange]>,
     channel: Channel,
     operation: rf::Operation,
 ) -> Result<Option<i32>, String> {
@@ -165,7 +165,7 @@ fn request(
 
 fn request_def(
     policy: rf::Policy<'_>,
-    board: Board<'_>,
+    board: Board<&[PowerRange]>,
     def: rf::ChannelDef,
     operation: rf::Operation,
     now: u64,
@@ -207,7 +207,7 @@ fn request_def(
 fn no_installation_evidence_never_grants_tx() -> Result<(), String> {
     let board = board(&[])?;
     let profile = checked(Profile::new(caps()?, board.profile_limits(FRONTEND)))?;
-    let mut ws = Workspace::new(profile, board);
+    let mut ws = Workspace::new(profile, &board);
     let r = checked(board.resolve(profile, &mut ws.native, &mut ws.radio, &mut ws.rules))?;
     assert_eq!(r.snapshot.channels.len(), 101);
     let mut out = vec![host_regulatory::empty(); 101];
@@ -262,7 +262,7 @@ fn independent_country_limits_and_complete_channel_coverage() -> Result<(), Stri
     ];
     let board = board(&ranges)?;
     let profile = checked(Profile::new(caps()?, board.profile_limits(FRONTEND)))?;
-    let mut ws = Workspace::new(profile, board);
+    let mut ws = Workspace::new(profile, &board);
     let r = checked(board.resolve(profile, &mut ws.native, &mut ws.radio, &mut ws.rules))?;
     let mut out = vec![host_regulatory::empty(); 101];
     let native = checked(host_regulatory::resolve(
@@ -396,7 +396,7 @@ fn shared_and_native_reject_unqualified_bonded_spectrum() -> Result<(), String> 
         0,
     ))?;
     let profile = checked(Profile::new(caps()?, board.profile_limits(FRONTEND)))?;
-    let mut ws = Workspace::new(profile, board);
+    let mut ws = Workspace::new(profile, &board);
     let r = checked(board.resolve(profile, &mut ws.native, &mut ws.radio, &mut ws.rules))?;
     let primary = ch(Band::Ghz6, 1);
     let wide = checked(rf::ChannelDef::new(
@@ -446,7 +446,7 @@ fn frontend_and_expiry_constrain_shared_authority() -> Result<(), String> {
             ..FRONTEND
         }),
     ))?;
-    let mut ws = Workspace::new(profile, board);
+    let mut ws = Workspace::new(profile, &board);
     let r = checked(board.resolve(profile, &mut ws.native, &mut ws.radio, &mut ws.rules))?;
     let mut out = vec![host_regulatory::empty(); 14];
     let native = checked(host_regulatory::resolve(
@@ -509,7 +509,7 @@ fn indoor_only_channels_remain_visible_to_passive_scan() -> Result<(), String> {
             0,
         ))?;
         let profile = checked(Profile::new(caps()?, board.profile_limits(FRONTEND)))?;
-        let mut ws = Workspace::new(profile, board);
+        let mut ws = Workspace::new(profile, &board);
         let r = checked(board.resolve(profile, &mut ws.native, &mut ws.radio, &mut ws.rules))?;
         let c = ch(Band::Ghz5, 36);
         let mut out = vec![host_regulatory::empty(); r.snapshot.channels.len()];
@@ -547,5 +547,57 @@ fn indoor_only_channels_remain_visible_to_passive_scan() -> Result<(), String> {
             .is_err()
         );
     }
+    Ok(())
+}
+
+#[test]
+fn imported_owned_ranges_constrain_real_board_after_source_is_gone() -> Result<(), String> {
+    use wireless_mt7925::board_policy::record::Record;
+    let installation = {
+        let source = String::from(
+            "wireless-redox-wyse-installation-v1\nPL indoor 10000 20000\n\
+             2400000 2422000 initiate 44 36 38 4 6\n",
+        );
+        let record = checked(Record::parse(source.as_bytes()))?;
+        let ranges = checked(record.ranges().collect::<Result<Vec<_>, _>>())?;
+        checked(record.install(ranges, 12_000, 2_000))?
+    };
+    let bytes = clc_bytes(2, false);
+    let board = checked(Board::new(
+        Identity::WYSE,
+        caps()?,
+        Digests::WYSE,
+        Some(checked(Clc::parse(
+            &bytes,
+            Encapsulation::from_hardware_type(1),
+        ))?),
+        installation,
+        2_001,
+    ))?;
+    let profile = checked(Profile::new(caps()?, board.profile_limits(FRONTEND)))?;
+    let mut ws = Workspace::new(profile, &board);
+    let resolved = checked(board.resolve(profile, &mut ws.native, &mut ws.radio, &mut ws.rules))?;
+    let mut out = vec![host_regulatory::empty(); 101];
+    let native = checked(host_regulatory::resolve(
+        profile,
+        resolved.domain,
+        resolved.snapshot,
+        |c| board.limit(c),
+        &mut out,
+    ))?;
+    for (number, expected) in [
+        (1, Access::Initiate),
+        (2, Access::Listen),
+        (6, Access::Listen),
+    ] {
+        let row = native
+            .channels
+            .iter()
+            .find(|row| row.channel == ch(Band::Ghz2, number))
+            .ok_or("missing channel")?;
+        assert_eq!(row.access, expected);
+    }
+    assert_eq!(board.expires_ms(), 10_000);
+    assert_eq!(resolved.shared.expires_ms, 10_000);
     Ok(())
 }
