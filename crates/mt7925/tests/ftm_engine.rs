@@ -815,3 +815,102 @@ fn captured_native_bursts_match_original_timestamps_and_peer_followups() -> Resu
     assert_eq!(data, []);
     Ok(())
 }
+
+#[test]
+fn captured_stock_pairs_reproduce_second_lane_and_peer_feedback() -> Result<(), String> {
+    use wireless_ieee80211::{frame::Frame, ranging::Ftm};
+    use wireless_mt7925::{
+        ftm::{Pair, WorkspaceCorrection, fine::FineEstimate},
+        mac_rx,
+    };
+
+    // kHNqnA: MCU-owned route, three newly produced stable ready workspace pairs,
+    // matched by unique original RX vector/selector and following dialog.
+    // The MCU route hides the original TMR from the host, so only the second
+    // lane is independently reconstructed; the first is the actual workspace.
+    // Peer validity stayed clear; this is not a committed peer observation.
+    let mut data = &include_bytes!("ftm/stock-feedback.bin")[..];
+    for (dialog, residual, alternate) in [
+        (12, 1_766_523_i64, false),
+        (14, 1_803_378, true),
+        (16, 1_807_317, true),
+    ] {
+        let (len, rest) = data.split_first_chunk::<2>().ok_or("frame length")?;
+        let (raw, rest) = rest
+            .split_at_checked(usize::from(u16::from_le_bytes(*len)))
+            .ok_or("frame")?;
+        let (len, rest) = rest.split_first_chunk::<2>().ok_or("feedback length")?;
+        let (next_raw, rest) = rest
+            .split_at_checked(usize::from(u16::from_le_bytes(*len)))
+            .ok_or("feedback frame")?;
+        let (timing, rest) = rest.split_first_chunk::<79>().ok_or("stock timing")?;
+        data = rest;
+        let rx = mac_rx::parse(raw.chunks(7)).map_err(|e| format!("{e:?}"))?;
+        let next_rx = mac_rx::parse(next_raw.chunks(7)).map_err(|e| format!("{e:?}"))?;
+        let frame = Ftm::parse(Frame::parse(&raw[rx.offset..]).map_err(|e| format!("{e:?}"))?)
+            .map_err(|e| format!("{e:?}"))?;
+        let next =
+            Ftm::parse(Frame::parse(&next_raw[next_rx.offset..]).map_err(|e| format!("{e:?}"))?)
+                .map_err(|e| format!("{e:?}"))?;
+        assert_eq!(frame.dialog().map(core::num::NonZeroU8::get), Some(dialog));
+        assert_eq!(
+            frame.header().addresses.transmitter,
+            next.header().addresses.transmitter
+        );
+        let feedback = next.feedback().ok_or("stock followup")?;
+        assert_eq!(feedback.token.get(), dialog);
+        assert_eq!(rx.rx_vector_sequence(), timing[0] + 1);
+        let mut words = [0; 8];
+        let (phy_words, trailing) = timing[1..33].as_chunks::<4>();
+        assert_eq!(trailing, []);
+        for (dst, bytes) in words.iter_mut().zip(phy_words) {
+            *dst = u32::from_le_bytes(*bytes);
+        }
+        let phy = PhyTimingInput {
+            words: words[..7].try_into().map_err(|_| "PHY words")?,
+            width_config: words[7],
+        };
+        let fine = FineEstimate::new(i16::from_le_bytes(
+            timing[33..35].try_into().map_err(|_| "fine")?,
+        ))
+        .ok_or("fine domain")?;
+        let stored = Pair {
+            first: u64::from_le_bytes(timing[35..43].try_into().map_err(|_| "first")?),
+            second: u64::from_le_bytes(timing[43..51].try_into().map_err(|_| "second")?),
+        };
+        let workspace = WorkspaceCorrection {
+            format: timing[51],
+            fine_paths: timing[52],
+            table_state: timing[53],
+            width_shift: timing[54],
+            fraction: i16::from_le_bytes(timing[55..57].try_into().map_err(|_| "fraction")?),
+            fine: i16::from_le_bytes(timing[57..59].try_into().map_err(|_| "scaled fine")?),
+            coarse: u64::from_le_bytes(timing[59..67].try_into().map_err(|_| "coarse")?),
+            alternate: u64::from_le_bytes(timing[67..75].try_into().map_err(|_| "alternate")?),
+            last_fine_estimate: fine.raw(),
+            table_bias: i32::from_le_bytes(timing[75..79].try_into().map_err(|_| "bias")?),
+        };
+        assert_eq!(workspace.single_pass_fine(), Some(fine));
+        let candidates = workspace.coarse_candidates().ok_or("ordinary workspace")?;
+        assert_eq!(candidates[0], stored.second);
+        assert_eq!(phy.coarse(), workspace.coarse);
+        assert_eq!(
+            i32::from(phy.fraction_bits()),
+            i32::from(workspace.fraction)
+        );
+        assert_eq!(phy.width_shift(), workspace.width_shift);
+        // Post-commit PHY flag is not an authoritative format receipt.
+        assert_eq!(phy.alternate_format(), alternate);
+        assert_eq!(
+            phy.second_before_table(fine),
+            (!alternate).then_some(stored.second)
+        );
+        let local = stored.reporting_ticks().map_err(|e| format!("{e:?}"))?;
+        let local = i64::try_from(local.first - local.second).map_err(|_| "local")?;
+        let remote =
+            i64::try_from(feedback.toa.ticks() - feedback.tod.ticks()).map_err(|_| "remote")?;
+        assert_eq!(remote - local, residual);
+    }
+    assert_eq!(data, []);
+    Ok(())
+}
