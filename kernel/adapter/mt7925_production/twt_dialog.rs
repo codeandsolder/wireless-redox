@@ -147,15 +147,15 @@ pub(crate) fn submit<P: Frontend>(
     .map_err(Failure::Kernel)?
 }
 
-/// Read the guarded diagnostic BSS row under the original boot and station
-/// owner. This raw observation is deliberately separate from MCU exchange,
-/// installation completion and the clock/service-window proof.
-#[inline(never)]
-pub(crate) fn read_diagnostic<P: Frontend>(
+// The common original station and control owner bracket. A callback can
+// only read physical addresses, not reconstruct an association or table
+// receipt outside the live Port. Keep the concrete entry points below.
+fn read_guarded<P: Frontend, T>(
     port: &Port<P>,
     binding: TsfBinding,
     layout: wireless_mt7925::twt_dialog::diagnostic::Layout,
-) -> core::result::Result<wireless_mt7925::twt_dialog::diagnostic::Observation, Failure> {
+    observe: impl FnOnce(&mut dyn FnMut(u32) -> core::result::Result<u32, wireless_mt7925::boot::Error<Error>>) -> core::result::Result<T, wireless_mt7925::boot::Error<Error>>,
+) -> core::result::Result<T, Failure> {
     use crate::mt7925_irq::ControlPlane;
     use wireless_mt7925::{boot, boot::Control, mmio::Address};
 
@@ -169,7 +169,7 @@ pub(crate) fn read_diagnostic<P: Frontend>(
                 .map_err(Failure::Ownership)?;
             let sample = ControlPlane::port(&live.context.control)
                 .transaction(|regs, _| {
-                    layout.observe(binding, |address| {
+                    observe(&mut |address| {
                         regs.read(Address::Physical(address))
                             .map_err(boot::Error::Register)
                     })
@@ -184,8 +184,19 @@ pub(crate) fn read_diagnostic<P: Frontend>(
     .map_err(Failure::Kernel)?
 }
 
-/// Read one exact global scheduler row through the original station/control
-/// owners. This is diagnostic evidence, not a completion or fence receipt.
+/// Read the guarded diagnostic BSS row under the original boot and station
+/// owner. This raw observation is deliberately separate from MCU exchange,
+/// installation completion and the clock/service-window proof.
+#[inline(never)]
+pub(crate) fn read_diagnostic<P: Frontend>(
+    port: &Port<P>,
+    binding: TsfBinding,
+    layout: wireless_mt7925::twt_dialog::diagnostic::Layout,
+) -> core::result::Result<wireless_mt7925::twt_dialog::diagnostic::Observation, Failure> {
+    read_guarded(port, binding, layout, |read| layout.observe(binding, read))
+}
+
+/// Read one exact global scheduler row for standalone layout qualification.
 #[inline(never)]
 pub(crate) fn read_table<P: Frontend>(
     port: &Port<P>,
@@ -193,30 +204,17 @@ pub(crate) fn read_table<P: Frontend>(
     layout: wireless_mt7925::twt_dialog::diagnostic::Layout,
     index: u8,
 ) -> core::result::Result<wireless_mt7925::twt_dialog::diagnostic::Observation<wireless_mt7925::twt_dialog::diagnostic::TableSample>, Failure> {
-    use crate::mt7925_irq::ControlPlane;
-    use wireless_mt7925::{boot, boot::Control, mmio::Address};
+    read_guarded(port, binding, layout, |read| layout.observe_table(binding, index, read))
+}
 
-    port.with_live(|live| {
-        if !live.context.ready_for(layout.epoch()) {
-            return Err(Failure::Kernel(ENODEV));
-        }
-        live.stations.serialize_tx(|| {
-            live.stations
-                .encode(|registry| binding.validate(registry))
-                .map_err(Failure::Ownership)?;
-            let sample = ControlPlane::port(&live.context.control)
-                .transaction(|regs, _| {
-                    layout.observe_table(binding, index, |address| {
-                        regs.read(Address::Physical(address))
-                            .map_err(boot::Error::Register)
-                    })
-                })
-                .map_err(|_| Failure::Kernel(EIO))?;
-            live.stations
-                .encode(|registry| binding.validate(registry))
-                .map_err(Failure::Ownership)?;
-            Ok(sample)
-        })
-    })
-    .map_err(Failure::Kernel)?
+/// Obtain fresh evidence for the original joined publication. The Core
+/// owner releases its borrow before this sleepable Port operation and
+/// rejoins the same ticket afterwards.
+#[inline(never)]
+pub(crate) fn read_published_table<P: Frontend>(
+    port: &Port<P>,
+    layout: wireless_mt7925::twt_dialog::diagnostic::Layout,
+    publication: &wireless_mt7925::twt_dialog::diagnostic::Publication,
+) -> core::result::Result<wireless_mt7925::twt_dialog::diagnostic::Observation<wireless_mt7925::twt_dialog::diagnostic::PublishedSample>, Failure> {
+    read_guarded(port, publication.binding(), layout, |read| layout.observe_publication(publication, read))
 }

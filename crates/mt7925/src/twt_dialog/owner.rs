@@ -686,15 +686,12 @@ impl<A: AsRef<[Slot]> + AsMut<[Slot]>, R: AsRef<[ReceiptSlot]> + AsMut<[ReceiptS
         Ok(())
     }
 
-    /// The exact joined firmware publication and its original BSS binding.
-    /// The caller reads the indicated global row through the guarded Port.
-    /// No subsequent prepared command can substitute a different target.
+    /// Issue the exact joined firmware publication and original BSS binding
+    /// for a fresh guarded read. The result must rejoin this action after
+    /// the sleepable device read, not only its table index or wire selectors.
     /// # Errors
     /// Foreign or not-yet-joined publication.
-    pub fn published_table(
-        &self,
-        ticket: Ticket,
-    ) -> Result<(super::TsfBinding, super::Record), Error> {
+    pub fn published_table(&self, ticket: Ticket) -> Result<super::diagnostic::Publication, Error> {
         let context = self.context(ticket.id())?;
         let view = self.authority.view(ticket.id()).ok_or(Error::Stale)?;
         if !view.pending.is_some_and(|pending| {
@@ -703,24 +700,28 @@ impl<A: AsRef<[Slot]> + AsMut<[Slot]>, R: AsRef<[ReceiptSlot]> + AsMut<[ReceiptS
             return Err(Error::Action);
         }
         let (_, record) = context.published.ok_or(Error::Action)?;
-        Ok((context.associated.bss(), record))
+        Ok(super::diagnostic::Publication {
+            ticket,
+            binding: context.associated.bss(),
+            record,
+        })
     }
 
-    /// Compare a physical sample against the exact still-retained MCU
-    /// publication. This does not resolve the shared operation or its fence.
-    /// The caller must establish the sampling order and any peer/RF evidence.
+    /// Compare a fresh physical observation against its exact still-retained
+    /// MCU publication. A sample from another operation, even an identical
+    /// wire record and BSS, cannot be replayed as evidence for this ticket.
+    /// Does not resolve the shared operation or its producer/RF/peer fence.
     /// # Errors
-    /// Foreign BSS incarnation or missing original publication.
+    /// Foreign publication or missing original command ownership.
     pub fn compare_table(
         &self,
         ticket: Ticket,
-        sample: &super::diagnostic::TableSample,
+        sample: &super::diagnostic::PublishedSample,
     ) -> Result<super::diagnostic::TableComparison, Error> {
-        let (binding, record) = self.published_table(ticket)?;
-        if binding != sample.binding() {
+        if self.published_table(ticket)? != *sample.publication() {
             return Err(Error::Stale);
         }
-        Ok(sample.compare(record))
+        Ok(sample.sample().compare(sample.publication().record()))
     }
 
     /// Consume independently established original operation evidence.

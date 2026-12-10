@@ -5,6 +5,8 @@
 //! These are non-atomic memory observations, not command completion,
 //! RF-service, peer-teardown or producer-fence receipts.
 
+use wireless_mac80211::twt::Ticket;
+
 use crate::{board_policy::Digests, session::Epoch};
 
 use super::{Control, Diagnostic, Record, TABLE_COUNT, Target, TsfBinding};
@@ -72,6 +74,18 @@ pub enum Observation<T = Sample> {
     Unavailable,
     /// A table index lies outside the recovered firmware table.
     InvalidIndex,
+}
+
+impl<T> Observation<T> {
+    fn map<U>(self, convert: impl FnOnce(T) -> U) -> Observation<U> {
+        match self {
+            Self::Sample(sample) => Observation::Sample(convert(sample)),
+            Self::ForeignEpoch => Observation::ForeignEpoch,
+            Self::LayoutMismatch => Observation::LayoutMismatch,
+            Self::Unavailable => Observation::Unavailable,
+            Self::InvalidIndex => Observation::InvalidIndex,
+        }
+    }
 }
 
 fn guard<T, E>(read: &mut impl FnMut(u32) -> Result<u32, E>) -> Result<Option<Observation<T>>, E> {
@@ -206,6 +220,60 @@ impl TableEntry {
             role: b[0x2c],
             flags: b[0x2d],
         }
+    }
+}
+
+/// Exact original joined publication, issued only by the device agreement
+/// owner. Retaining a request is harmless after the operation is retired:
+/// the returned observation must rejoin this same ticket at the owner.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Publication {
+    pub(super) ticket: Ticket,
+    pub(super) binding: TsfBinding,
+    pub(super) record: Record,
+}
+
+impl Publication {
+    /// Original agreement/action identity, not merely a recycled row index.
+    #[must_use]
+    pub const fn ticket(&self) -> Ticket {
+        self.ticket
+    }
+
+    /// Original acknowledged BSS incarnation.
+    #[must_use]
+    pub const fn binding(&self) -> TsfBinding {
+        self.binding
+    }
+
+    /// Exact record that reached the original producer.
+    #[must_use]
+    pub const fn record(&self) -> Record {
+        self.record
+    }
+}
+
+/// A guarded observation produced by reading for an original joined
+/// publication. A raw idle-table sample cannot be relabeled as this receipt.
+/// The autonomous firmware can still mutate between reads; neither a match
+/// nor a vacant row qualifies an effect/fence by itself.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PublishedSample {
+    publication: Publication,
+    sample: TableSample,
+}
+
+impl PublishedSample {
+    /// Original joined publication used for these physical reads.
+    #[must_use]
+    pub const fn publication(&self) -> &Publication {
+        &self.publication
+    }
+
+    /// Both original raw rows.
+    #[must_use]
+    pub const fn sample(&self) -> &TableSample {
+        &self.sample
     }
 }
 
@@ -344,6 +412,24 @@ fn table_entry<E>(
 }
 
 impl Layout {
+    /// Sample the exact joined publication, not an arbitrary caller-selected
+    /// table slot. The original owner must rejoin the result after the read.
+    /// # Errors
+    /// A physical register read failed.
+    pub fn observe_publication<E>(
+        self,
+        publication: &Publication,
+        read: impl FnMut(u32) -> Result<u32, E>,
+    ) -> Result<Observation<PublishedSample>, E> {
+        self.observe_table(publication.binding, publication.record.bytes()[8], read)
+            .map(|result| {
+                result.map(|sample| PublishedSample {
+                    publication: *publication,
+                    sample,
+                })
+            })
+    }
+
     /// Read one global scheduler slot using the exact qualified firmware
     /// layout and the same original station/remap ownership as BSS reads.
     /// The caller revalidates the acknowledged BSS before and after the

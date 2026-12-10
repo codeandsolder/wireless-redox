@@ -3284,14 +3284,11 @@ mod owner_integration {
         assert_eq!(prepared.record().bytes()[11], 3);
         assert_eq!(f.owner.published_table(first), Err(Error::Action));
         f.publish(&prepared)?;
-        assert_eq!(
-            checked(f.owner.published_table(first))?,
-            (f.associated.bss(), prepared.record())
-        );
-        let mut idle = [0; 80];
-        idle[0x2b] = prepared.record().bytes()[8];
-        let sample =
-            diagnostic_observation::table_sample(f.associated.bss(), idle[0x2b], &idle, &idle)?;
+        let publication = checked(f.owner.published_table(first))?;
+        assert_eq!(publication.ticket(), first);
+        assert_eq!(publication.binding(), f.associated.bss());
+        assert_eq!(publication.record(), prepared.record());
+        let sample = diagnostic_observation::vacant_publication(&publication)?;
         assert_eq!(
             checked(f.owner.compare_table(first, &sample))?,
             twt_dialog::diagnostic::TableComparison::Vacant
@@ -3606,6 +3603,72 @@ mod owner_integration {
         Ok(())
     }
     #[test]
+    fn old_publication_read_cannot_satisfy_identical_later_delete() -> TestResult {
+        let mut f = Fixture::new()?;
+        let id = f.install(1)?;
+        let pause =
+            checked(
+                f.owner
+                    .begin_firmware_action(id, Action::Pause, NEGOTIATION_TIME, nz(100)),
+            )?;
+        let delete = checked(f.owner.prepare_delete(pause, &f.registry))?;
+        f.publish(&delete)?;
+        let previous = checked(f.owner.published_table(pause))?;
+        let sample = diagnostic_observation::vacant_publication(&previous)?;
+        assert_eq!(
+            checked(f.owner.compare_table(pause, &sample))?,
+            twt_dialog::diagnostic::TableComparison::Vacant
+        );
+        checked(
+            f.owner
+                .complete(pause, Completion::Applied(Applied::Paused)),
+        )?;
+        let target = Stamp {
+            clock: TSF,
+            ticks: TSF_TARGET.wrapping_add(1_000_000),
+        };
+        let resume = checked(f.owner.begin_firmware_action(
+            id,
+            Action::Resume(target),
+            NEGOTIATION_TIME,
+            nz(100),
+        ))?;
+        let add = checked(f.owner.prepare_resume(resume, &f.registry, target))?;
+        f.publish(&add)?;
+        assert_eq!(f.owner.compare_table(resume, &sample), Err(Error::Stale));
+        checked(
+            f.owner
+                .complete(resume, Completion::Applied(Applied::Resumed(target))),
+        )?;
+        let next =
+            checked(
+                f.owner
+                    .begin_firmware_action(id, Action::Pause, NEGOTIATION_TIME, nz(100)),
+            )?;
+        let next_delete = checked(f.owner.prepare_delete(next, &f.registry))?;
+        assert_eq!(delete.record(), next_delete.record());
+        f.publish(&next_delete)?;
+        let current = checked(f.owner.published_table(next))?;
+        assert_ne!(previous.ticket(), current.ticket());
+        assert_eq!(previous.binding(), current.binding());
+        assert_eq!(previous.record(), current.record());
+        assert_eq!(f.owner.compare_table(next, &sample), Err(Error::Stale));
+        let delayed = diagnostic_observation::vacant_publication(&previous)?;
+        assert_eq!(f.owner.compare_table(next, &delayed), Err(Error::Stale));
+        let fresh = diagnostic_observation::vacant_publication(&current)?;
+        assert_eq!(
+            checked(f.owner.compare_table(next, &fresh))?,
+            twt_dialog::diagnostic::TableComparison::Vacant
+        );
+        assert_eq!(
+            f.owner.authority().view(id).ok_or("lost agreement")?.state,
+            State::Active
+        );
+        checked(f.owner.complete(next, Completion::Applied(Applied::Paused)))?;
+        Ok(())
+    }
+
+    #[test]
     fn paused_termination_uses_confirmed_absence_but_still_requires_peer_close() -> TestResult {
         let mut f = Fixture::new()?;
         let id = f.install(1)?;
@@ -3705,6 +3768,34 @@ mod diagnostic_observation {
             }
             _ => Err(format!("unexpected physical address {address:#x}")),
         }
+    }
+
+    pub fn vacant_publication(
+        publication: &twt_dialog::diagnostic::Publication,
+    ) -> TestResult<twt_dialog::diagnostic::PublishedSample> {
+        let layout = Layout::qualify(EPOCH, Digests::WYSE).ok_or("layout")?;
+        let index = publication.record().bytes()[8];
+        let base = 0x0226_4300 + u32::from(index) * 80;
+        let mut reads = 0;
+        let Observation::Sample(sample) = layout.observe_publication(publication, |address| {
+            if (base..base + 80).contains(&address) && address.is_multiple_of(4) {
+                reads += 1;
+                // Seeded slot identity at offset 0x2b (word at 0x28).
+                Ok(if address == base + 0x28 {
+                    u32::from(index) << 24
+                } else {
+                    0
+                })
+            } else {
+                word(address)
+            }
+        })?
+        else {
+            return Err("missing publication observation".into());
+        };
+        assert_eq!(reads, 40);
+        assert_eq!(sample.publication(), publication);
+        Ok(sample)
     }
 
     pub fn table_sample(
