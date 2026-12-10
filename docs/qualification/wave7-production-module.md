@@ -1265,3 +1265,80 @@ combined-msi-final-aliases.txt, combined-msi-final-object.sha256.
 remain physical gates; no production .ko, physical bind, or
 retirement authority was claimed. No hardware leased and the
 active #404 coldboot image remains at its existing source pin.
+
+## 2026-12-10 — independent recovery IRQ candidates
+
+Exact binary FDT inspection of the archived stock live DTB
+SHA256 718e7c8be4c392c6b76aec5ef423191fa3bf1997a10f6ea0437a5d5f071ee2b7
+identifies the active IPQ5332 /soc/wifi@c0000000 and QCN6432
+/soc/wifi4@f00000 nodes. Each declares a unique umac_reset direct
+GIC interrupt, respectively SPI419 and SPI410, edge rising.
+The QCN6432 line is separate from its MSI parent. Disabled nodes
+are excluded from the inspection. The exact retained native 5G and
+6G DTBs (SHA256 ea9466820067177c2442e4924874b25996a8fa490705e5abfad26214fc526c32
+and 8c61958ee56c064deec60f377bcf29d44818befa5d24cc92a82ac6afbc36226c)
+retain IPQ SPI419 as umac-reset but omit the QCN line. #272 owns
+the future DTS correction; the active #404 source pin is untouched.
+
+Archived Wave7 qca_ol.ko SHA256
+4e2f8a9cdd6732a01528083a1db7956be555764706551be9c8d5dd78ba00298a:
+hif_get_umac_reset_irq b73bc resolves umac_reset through
+pfrm_get_irq 1130e0; hif_register_umac_reset_handler b7584
+registers the supplied IRQ and original tasklet; IRQ handler b741c
+tests a predicate before scheduling it. These establish the named
+route exists, not that it is selected on QCN6432. Archived
+ipq_cnss2.ko SHA256
+7b2cdb41c87ef05183c0d37a48c9ce69be17a748ddb0d7cc53ba7e4cc7c1a2c8:
+cnss_ahb_get_user_msi_assignment 1486c obtains the per-user base
+vector and descriptor base data separately, and cnss_get_msi_config
+15dc4 selects by target ID and instance. Native code must not
+substitute a Linux IRQ, SPI, descriptor index or GIC message for
+another. The retained target GICv2m frame starts at SPI640.
+
+Comparative X7 wifi_3_0.ko SHA256
+a702bb20a0c3f1343bd8a30c4fa219a81fda8adc1579ba445e8e03c712fde69f:
+dp_umac_reset_interrupt_attach b9644 requests the DP MSI
+assignment and falls back to the named HIF IRQ only on failure.
+On success it selects context modulo count plus base vector and
+resolves the Linux IRQ. dp_soc_umac_reset_init b97f0 aligns the
+12-byte mailbox to eight bytes, sets magic and registers the IRQ
+before setup. b99fc..b9a40 sends literal 0x1c3 (451 = IPQ SPI419+32)
+on assignment failure, otherwise context modulo count plus base
+data. dp_htt_umac_reset_send_setup_cmd 56d50 corroborates the
+five-word message encoding. This is cross-device evidence, not the
+exact Wave7 firmware route: in particular the QCN-specific <=30
+shift-selector limit cannot be applied globally to a direct GIC
+hwirq, nor can the comparative mailbox ordering be assumed valid.
+#354 has the exact distinction and evidence links.
+
+The native Routing owner now resolves the declared umac-reset
+candidate through the exact OF name on either chip, validates it
+against all assigned CE/DP lines or all 32 hybrid descriptors
+including reserved vectors, and retains it independently. Missing
+candidate does not prevent unrelated discovery; malformed declared
+IRQ or alias rejects admission. No handler or reset activation is
+introduced. Four focused routing tests and strict Clippy pass.
+The initial target code took a reference to the full Routing
+temporary for logging and inflated direct/hybrid frames to
+2336/2976 bytes. Logging now receives only the scalar IRQ candidate.
+
+Evidence: Asus worker build inspect-reset-irq.py,
+reset-irq-dtb-evidence.log, oem-reset-irq.txt,
+reset-irq-tests.log, reset-irq-clippy.log, reset-irq-arm64.log,
+reset-irq-stack.log. Acer /home/jan/analysis/wave7-reset-irq-355-20261210/
+x7-reset-irq.txt contains comparative disassembly. Handoff:
+#354 issue comments 7591045393 and 7591330753; #272 comment
+7591046211. No hardware accessed; #354 physical notification and
+independent DMA/fabric exclusion still require proof.
+
+Final corrected source 8c7796d7 linked in the original target ABI.
+Stack gate PASS: 2937 measured frames, maximum 2048 B. Direct
+928 B, hybrid 1568 B, report_reset 80 B. All 329 other imports
+resolve against retained Module.symvers; __this_module awaits the
+production entry. Object SHA256 module.o
+1952be9dd4ddf019fd7a9dc870fc101e0035e20b01dffa9227ca3ade36903dc0,
+composite
+143e4cf6136d1bcefe5e29137a152d009fd7079da8cc071c0fb3664162bab466.
+Additional evidence reset-irq-arm64-revised.log,
+reset-irq-stack-revised.log, reset-irq-undefined.txt,
+reset-irq-unresolved.txt, reset-irq-object.sha256.
