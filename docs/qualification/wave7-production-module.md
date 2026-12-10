@@ -953,3 +953,65 @@ job timeout while compiling wireless_ath12k.o; no new adapter stack
 result was produced. Production composite, input verification and
 hosted qualification above completed successfully. Do not treat
 the supplementary adapter attempt as a passing qualification.
+
+## Paired parser cache-1 hold (2026-12-10, 12:49 CET)
+
+Combined integration 9e7a096496a5fd9773f659416ad5afd59bb3d537
+contains the actual original powered mode-20 parser cache request
+(9a8f3b2b, 1b5dc846), both members' original control and status
+readback, and the mode-22 negative aggregate-idle receipt (ca269a29).
+It is not a new independent physical fence.
+
+* The retained WBM parser session samples both exact boot
+  baselines (control 4, status 0x420) before any request, and
+  records each attempt before the original powered write. It
+  requires actual first-member request readback before publishing
+  the second. Ambiguous writes are not repeated. The original
+  absolute 50ms deadline derives from the physical poll budget;
+  a previously successful request can be reobserved after that
+  deadline, but a newly late completion cannot extend it.
+* The original fixed-window MMIO adapter writes only cache-1
+  request (4 -> 5), preserving cache-2 disable, with an ordered
+  readback and original epoch checks. No forced acknowledgement.
+* PoweredStops::flush_parser drives the retained request after
+  existing CE, host-source, TCL, RXDMA0, WBM and firmware peer
+  barriers. Both local barriers and WBM admission are reverified
+  before and after each bounded step under the original group
+  transition locks; peer readbacks bracket each step. No lock is
+  held over the inter-step wait. The original completed parser
+  pair is reverified before and after read-only idle observation.
+* A previously observed parser gate loss is terminal to that
+  session. The actual mode-20 captured result (5, 0xc20 on both)
+  and restored states are replayed in the native regression.
+  No mandatory parser stage or aggregate-idle witness is inferred.
+* Mode 22 (worker #354) reached common FSM 0x11, raw interface
+  0x0063000f, error zero, on both original radios. There was no
+  later sampled transition through 2000 polls. WBM aggregate
+  0x174fff, sequence 0, actual idle signals 0x14 remained.
+  Stock restoration succeeded. Downstream handshake and independent
+  fabric isolation remain the actual critical path.
+
+Strict all-target/all-feature ath12k Clippy passed. Final focused
+tests 28/28 in four suites, including five retained parser tests.
+Actual production ARM64 composite passed 2889 stack frames,
+maximum 2032/2048 bytes. flush_parser 160, parser_step_group 208,
+paired idle observation 400, portable advance 192 bytes.
+All 323 external target kernel imports resolve uniquely (only
+__this_module remains); all four pinned target inputs unchanged.
+Separate supplementary platform-adapter build passed 1719 frames,
+maximum 2016 bytes; supersedes the earlier adapter timeout.
+Handoff #354 comment 7584810368.
+
+The original claim expired during the independent combined build.
+New worker wr-native-20261210-1247 reclaims #355 on main 7460beb7,
+merges exact previous e7c5f8ff into 90f441f8 with no conflicts or
+unclaimed paths, and checkpoints successfully. No previously
+published work was lost. Combined shared-source integration is
+separate from serial validator publication. No #355 hardware lease
+or native hardware execution this turn; no concrete module entry
+until #354 qualifies the final physical isolation.
+
+Evidence retained under the preceding worker's build directory:
+parser-final-clippy.log, parser-final-hosted.log, arm64-parser.log,
+arm64-parser-stack.log, parser-imports.txt, arm64-parser-probe.log,
+arm64-parser-probe-stack.log, reclaimed-paths.txt and scope.
