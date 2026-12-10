@@ -673,3 +673,44 @@ fn phy_snapshot_requires_held_latch_before_and_after_stable_register_reads() {
     changed.width_config ^= 1 << 24;
     assert_eq!(coherent_phy_snapshot(held, current, changed, held), None);
 }
+
+#[test]
+fn captured_status_transition_does_not_admit_preceding_phy_registers() {
+    use wireless_mt7925::ftm::admission::coherent_phy_snapshot;
+
+    // 9a2dCo, two consecutive captures separated by 1.773417 ms.
+    // The old post-only status read would accept the first snapshot:
+    // its late RMAC status is f0d34d34 even though both status reads
+    // bracketing the PHY words are e0d34d34.
+    let old = PhyTimingInput {
+        words: [
+            0x000b_063d,
+            0x0024_0002,
+            0x5200_3b08,
+            0x0003_7c00,
+            597_984,
+            0x0a02_0000,
+            0x1302_0c00,
+        ],
+        width_config: 0x8000_0000,
+    };
+    let current = PhyTimingInput {
+        words: [
+            0x0000_0547,
+            0x0024_0002,
+            0x4d80_3708,
+            0x0003_7c00,
+            693_344,
+            0x0803_0000,
+            0x2002_0c00,
+        ],
+        width_config: 0x8000_0000,
+    };
+    let idle = 0xe0d3_4d34;
+    let held = 0xf0d3_4d34;
+    assert_eq!(coherent_phy_snapshot(idle, old, old, idle), None);
+    assert_eq!(
+        coherent_phy_snapshot(held, current, current, held),
+        Some(current)
+    );
+}

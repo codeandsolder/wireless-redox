@@ -619,3 +619,71 @@ timing-handoff/engine-ownership/native-module.
 - xaD3jz/native-trace.bin: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
 - xaD3jz/native-result.bin: a5758252c8c9a57fe244cdefb78c953e9739396701e6c82da1ddcad5f19d4229
 - xaD3jz/native-capture.bin: 5d89f056865052bcb89c910d2d62872e029fb273c3db03f8968a52a41593c1b5
+
+
+### Coherent latch capture and reproduced status-read race — 2026-12-10
+
+xaD3jz contained an asserted *late* RMAC status alongside a prior
+exchange's PHY words. In the diagnostic the status was sampled after
+all timing and engine-register reads; a report can assert in this
+interval, independently of host CPU exclusion. Merely accepting a
+changed coarse counter would weaken ownership.
+
+Added admission::coherent_phy_snapshot, requiring an asserted RMAC
+latch on both sides of two identical complete PHY reads (all seven
+timing words and width). Diagnostic captures route and status before
+the first PHY read and again after the repeated read, keeps the
+existing late status, coarse and selector guard, and performs no
+admission or acknowledgement on incoherent data. First coherent
+snapshot anchors the unchanged-latch check. Expanded raw record from
+112 to 124 words, preserving original offsets: 112/113 bracket RMAC,
+114/123 bracket DMA, 115..122 second PHY read (zero if skipped).
+This addresses torn reads, not arbitrary future hardware ABA or
+production session ownership.
+
+Rebuilt module SHA256
+0eb79aa3ac6946772070584f6369f0d42a9050b2a8798d696b267f5eec85d928.
+Exact stock kernel link/modpost passed; prior objtool warnings remain.
+Native/MT7925/mac80211 max frames 856/872/1688 B. Two new atomic
+Wyse/Asus-leased runs, both successful with cleanup, latch ack,
+remap and route restoration:
+
+- BG5xoG: estimate 822, one pass/two stages, 176.708 ms,
+  max batch 1.304 ms, 10939 accesses, 1344 coefficient and
+  15 candidate selections, lanes 17866722/17314592, interval 552130.
+- 9a2dCo: estimate 1044, one pass/two stages, 179.097 ms,
+  max batch 1.542 ms, 10939 accesses, 1344 coefficient and
+  15 candidate selections, lanes 17859172/17307015, interval 552157.
+  The actual previously hypothesized race was reproduced: first record
+  starts at 829721428595 ns, bracket status e0d34d34/e0d34d34,
+  late status f0d34d34, stale coarse 597984, route d001 throughout.
+  No ack or engine admission. Following record starts 1773417 ns later,
+  bracket status f0d34d34/f0d34d34, two identical PHY inputs with
+  coarse 693344; admitted and completed. This is direct evidence
+  of late-status/old-register association and successful correction.
+
+Both fine-estimator and prospective timestamp instruction oracles
+match all actual admitted inputs exactly (five total successful
+physical captures now). Separate stock first interval 552221 ticks
+remains within native range 552097..552327. Not a calibrated
+four-timestamp ranging result. Responder success count remained 41;
+the native diagnostic still holds one report around 177 ms, longer
+than the observed inter-frame period. Multi-report ownership,
+throughput and full exchange integration remain open. No leases
+retained; both devices restored and scoped root Git trust removed.
+
+- BG5xoG/snapshots.bin: 164dbd9da27140bdaae704d1a843fbbfb1df0813cbe03412a2853e61d0a6849c
+- BG5xoG/native-trace.bin: c661953f5a6b054f74efd0c31a9d1967f17ee59208e51f576b01073dcf3ff350
+- BG5xoG/native-result.bin: f6596c4b5af7abfebf7a2eff8c2b9c0b84e5c113a4ffe075fc8f852ea8aa41a1
+- BG5xoG/native-capture.bin: f36f994a553ca975bf21b38f4742a8dab9aef51466ee9bda4946d86763b40df5
+- BG5xoG/native-replay.json: 8ce1c114f379e654515487f840a12c87fb2d3c1b4d3b577e5660412cfa2dceea
+- BG5xoG/timestamp-oracle.json: 31b960cdc81693d92a5d7baa802e707c260e16df88f37644c686f459d286f37b
+- 9a2dCo/snapshots.bin: 97fcad2e07c7511ac03a71a17384ea6f67107436e112ee20b9e01e65255b287d
+- 9a2dCo/native-trace.bin: dfc81d4f0346fb708444061950f78586531a7a8c4a98991eb9628079d8ae403f
+- 9a2dCo/native-result.bin: 8e3663e428e749a46d1f1528d05dabafb94c9d638bb7f82a392fd446296488dc
+- 9a2dCo/native-capture.bin: dbee8bb85c89ae16c3d7b4b3ac232e9d0f1a63d3e22ee8502874d0a86c9f69b1
+- 9a2dCo/native-replay.json: 61e7c08d40e7b9341a32a78128d6718c0b83ae057d20afe72b3386381b43338e
+- 9a2dCo/timestamp-oracle.json: b840208de65878ea382b55e51e5aba3542dd2d5e5d6e7b17af9a5555c39d6952
+- native.rs: f35b37bdb27d42e0c11b89b74fc52c8e804fb4eb7ee375f96362664e331fb2c0
+- native_probe.h: bc9bc02e707d6b3167c7404473585390141bf5fee887a82d9d256eb863f1924f
+- capture.c: eef3b3e669db2457cd79b92f16174b16f9c098c66ded6151de4eb540bf3ecb2d
