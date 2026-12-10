@@ -10,7 +10,7 @@ use wireless_ath12k::{
     firmware_memory::{Bus, FixedLayout, Reservation, Reservations, Span},
     platform_lifecycle::{Inventory, MAX_DEVICES},
     qmi::{Datagram, FirmwareResult, Header, Kind, MemoryGrant, MemoryType, MessageId},
-    qmi_download::{BoardKind, CHUNK_BYTES, File, MAX_DATAGRAM_BYTES},
+    qmi_download::{self, BoardKind, CHUNK_BYTES, DownloadKind, File, MAX_DATAGRAM_BYTES},
     qmi_group::{Group, Member},
     qmi_session::{self, Endpoint, Identity, Ticket},
     qmi_target::Image,
@@ -466,6 +466,57 @@ fn required_calibration_and_uncertain_publication_are_terminal() -> Result<(), S
         Err(Error::WrongPhase(Phase::Faulted))
     );
     assert!(boot.prepare_file(&mut out).is_err());
+    assert_eq!(boot.failed_file_receipt(), None);
+    Ok(())
+}
+
+#[test]
+fn required_rejection_keeps_terminal_receipt_without_claiming_completion() -> Result<(), String> {
+    let mut boot = fixed_target(
+        Policy {
+            calibration: Calibration::Required,
+            ..POLICY
+        },
+        GOOD,
+    )?;
+    check(boot.start_file(File::Board {
+        board_id: 0xff,
+        kind: BoardKind::Calibration,
+        bytes: &IPQ_CAL,
+    }))?;
+    let mut out = vec![0; MAX_DATAGRAM_BYTES];
+    let (first, _) = check(boot.prepare_file(&mut out))?;
+    accept(&mut boot, first, GOOD)?;
+    assert_eq!(boot.failed_file_receipt(), None);
+    let (terminal, _) = check(boot.prepare_file(&mut out))?;
+    check(boot.publish(terminal))?;
+    let result = FirmwareResult {
+        result: 1,
+        error: 23,
+    };
+    assert_eq!(
+        boot.response(ORIGIN, reply(terminal, DENIED)),
+        Err(Error::Download(qmi_download::Error::Rejected(result)))
+    );
+    assert_eq!(boot.phase(), Phase::Faulted);
+    let receipt = boot
+        .failed_file_receipt()
+        .ok_or("missing required rejection")?;
+    assert_eq!(receipt.ticket(), terminal);
+    assert_eq!(
+        receipt.kind(),
+        DownloadKind::Board {
+            board_id: 0xff,
+            kind: BoardKind::Calibration
+        }
+    );
+    assert_eq!(receipt.result(), result);
+    assert_eq!(receipt.total_bytes() as usize, IPQ_CAL.len());
+    assert_eq!(receipt.acknowledged_bytes(), u32::from(CHUNK_BYTES));
+    assert_eq!(receipt.acknowledged_segments(), 1);
+    let provenance = check(boot.board_provenance())?.ok_or("missing board")?;
+    assert_eq!(provenance.calibration, CalibrationState::Pending);
+    assert!(provenance.calibration_source.is_none());
     Ok(())
 }
 

@@ -468,6 +468,13 @@ impl<B: AsRef<[u8]>> Boot<B> {
         self.phase
     }
 
+    /// Explicit terminal result of a failed transfer still owned by this
+    /// boot. A malformed response or uncertain publication has no receipt.
+    #[must_use = "distinguish a correlated rejection from an unknown outcome"]
+    pub fn failed_file_receipt(&self) -> Option<Receipt> {
+        self.transfer.as_ref().and_then(Transfer::receipt)
+    }
+
     /// Optional calibration command rejection retained for diagnostics.
     #[must_use = "retain the optional calibration warning for diagnostics"]
     pub const fn calibration_rejection(&self) -> Option<FirmwareResult> {
