@@ -599,8 +599,10 @@ context, serialize its process operations with ordered callback
 delivery, and join/cancel pending work during original retirement.
 The discovery-only frontend has no operational RF producer.
 Do not declare physical native request echo or switch/cache
-acceptance from fixture replay. #355/#311 publication gates remain;
-the #224 worker held Wave7 and Wyse at this checkpoint, so no
+acceptance from fixture replay. At this historical checkpoint the
+#355/#311 publication gates still applied; the coordinator subsequently
+separated implementation publication from physical acceptance (see below).
+The #224 worker held Wave7 and Wyse at this checkpoint, so no
 competing hardware operation was performed.
 
 ## Exact calibration operation names
@@ -874,3 +876,25 @@ Combined focused revalidation after the fixture correction: 43/43 passed
 strict Clippy and the final extracted board-download helper Clippy passed.
 Logs: final-combined-test.log, final-combined.status,
 final-fixture-clippy.log and final-fixture-clippy.status.
+
+
+## Independent implementation publication and native acceptance
+
+The coordinator separated the software implementation from physical acceptance
+on 2026-12-10. The recovered #234 implementation is based on
+1629e4b45ca2f06c40b48a85aad6a062e3a37054 and is eligible for independent
+serial validation. This scope includes the exact firmware catalog, report
+and retention decoding, boot-local transaction owner, original HTC/CE
+adapter, concrete adapter codegen witnesses, captured response fixtures,
+and strict native-log replay. It does not duplicate the active #355
+physical Member or change the current #272/#404 diagnostic image.
+
+The combined native diagnostic candidate, measured-loader provider and
+integration handoffs above remain the path to exercise the actual
+physical Member. The physical acceptance issue is #412 (tracker #406);
+it requires the merged implementation and #311, not MT7925. In particular,
+native two-radio response capture, RF switch/cache measurement,
+temperature/chainmask qualification and clock/counter lifetime validation
+must not be inferred from stock captures or hosted replay. Any operational
+integration beyond the one-shot coldboot diagnostic must retain common HTT
+cookie ownership and existing RF/regulatory/retirement authority.
