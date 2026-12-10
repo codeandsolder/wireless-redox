@@ -863,12 +863,21 @@ impl<A: AsRef<[Slot]> + AsMut<[Slot]>, R: AsRef<[ReceiptSlot]> + AsMut<[ReceiptS
             return Err(Error::Stale);
         }
         self.close();
-        loop {
-            let id = self.authority.views().next().map(|view| view.id);
-            let Some(id) = id else {
-                break;
-            };
-            self.fenced(id)?;
+        // One still-owned native packet or MCU waiter must not prevent
+        // independent, physically retired slots from joining the boot.
+        let mut failure = None;
+        for index in 0..self.receipts.as_ref().len() {
+            if let Some(id) = self.receipts.as_ref()[index]
+                .0
+                .as_ref()
+                .map(|context| context.id)
+                && let Err(error) = self.fenced(id)
+            {
+                failure.get_or_insert(error);
+            }
+        }
+        if let Some(error) = failure {
+            return Err(error);
         }
         if !self.drained() {
             return Err(Error::Conflict);

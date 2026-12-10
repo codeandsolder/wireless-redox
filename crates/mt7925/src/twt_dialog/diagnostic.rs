@@ -252,14 +252,15 @@ impl Publication {
 
     /// Rejoin the original acknowledged BSS around a physical read.
     ///
-    /// The original delete may be inspected after packet admission closes,
-    /// while that exact BSS revision and activation are retained. An add,
-    /// standalone diagnostic or TSF query does not get this exception.
+    /// An already published operation may need reconciliation after
+    /// packet admission closes, including an add that raced peer teardown.
+    /// Only the exact retained revision and activation are readable.
+    /// A standalone diagnostic or TSF query cannot use this exception.
+    /// This does not authorize a new operation or reopening service.
     /// # Errors
     /// Retired, reconfigured, reopened or otherwise foreign BSS.
     pub fn validate(&self, registry: &Registry) -> Result<(), super::Error> {
-        self.binding
-            .validate_phase(registry, self.record.control() == Control::Delete)
+        self.binding.validate_phase(registry, true)
     }
 
     /// Exact record that reached the original producer.

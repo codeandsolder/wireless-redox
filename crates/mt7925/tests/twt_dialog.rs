@@ -3269,8 +3269,11 @@ mod owner_integration {
     #[test]
     fn exact_boot_retirement_retains_original_visible_management_until_joined() -> TestResult {
         let mut f = Fixture::new()?;
-        let installed = f.install(1)?;
+        // The outstanding native packet occupies an earlier table slot
+        // than the unrelated installed agreement.
         let pending = f.start(2)?;
+        let installed = f.install(1)?;
+        assert!(pending.id().storage_index() < installed.storage_index());
         let (receipt, frame) = f.reserve(pending)?;
         f.arm(receipt, &frame)?;
         let foreign = Epoch {
@@ -3292,6 +3295,7 @@ mod owner_integration {
                 .is_some_and(|view| view.closing)
         );
         assert!(!f.owner.drained());
+        assert!(f.owner.authority().view(installed).is_none());
         assert_eq!(f.finish(receipt, false)?, pending);
         checked(f.owner.retire_boot(EPOCH))?;
         assert!(f.owner.drained());
@@ -3491,7 +3495,7 @@ mod owner_integration {
     }
 
     #[test]
-    fn published_delete_can_read_retained_closing_bss_but_add_cannot() -> TestResult {
+    fn joined_publications_can_reconcile_retained_closing_bss() -> TestResult {
         let mut f = Fixture::new()?;
         let ticket = f.start(1)?;
         let (receipt, frame) = f.reserve(ticket)?;
@@ -3505,10 +3509,6 @@ mod owner_integration {
         f.publish(&prepared)?;
         let add = checked(f.owner.published_table(ticket))?;
         checked(add.validate(&f.registry))?;
-        checked(f.owner.complete(
-            ticket,
-            Completion::Applied(prepared.candidate().ok_or("candidate")?),
-        ))?;
         let close = checked(wire::teardown(Flow::Individual(1)))?;
         checked(f.receive(&close))?;
         let source = f.associated.route().source();
@@ -3516,7 +3516,25 @@ mod owner_integration {
         let peer = source.link().station;
         checked(f.registry.close(peer))?;
         checked(f.registry.close(interface))?;
-        assert_eq!(add.validate(&f.registry), Err(Error::Stale));
+        // Reconcile an add that was visible before the peer and BSS closed.
+        // This is a read of old ownership, never new admission.
+        checked(add.validate(&f.registry))?;
+        assert!(
+            f.owner
+                .authority()
+                .view(ticket.id())
+                .is_some_and(|view| view.closing)
+        );
+        checked(f.owner.complete(
+            ticket,
+            Completion::Applied(prepared.candidate().ok_or("candidate")?),
+        ))?;
+        assert!(
+            f.owner
+                .authority()
+                .view(ticket.id())
+                .is_some_and(|view| view.closing && view.state == State::Active)
+        );
         assert_eq!(f.associated.bss().validate(&f.registry), Err(Error::Stale));
         let remove = checked(f.owner.begin_firmware_action(
             ticket.id(),
