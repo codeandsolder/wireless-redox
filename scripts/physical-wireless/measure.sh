@@ -30,7 +30,7 @@ trap 'exit 143' TERM
 printf '%s\n' incomplete >"$out/status"
 date -u -Is >"$out/start-utc"
 git -C "$(dirname -- "$0")" rev-parse HEAD >"$out/harness-revision"
-sha256sum "$(dirname -- "$0")/measure.sh" "$(dirname -- "$0")/lib.sh" >"$out/harness-sha256"
+sha256sum "$(dirname -- "$0")/measure.sh" "$(dirname -- "$0")/lib.sh" "$(dirname -- "$0")/module-inventory.sh" >"$out/harness-sha256"
 {
     uname -a
     iperf3 --version
@@ -40,7 +40,7 @@ sha256sum "$(dirname -- "$0")/measure.sh" "$(dirname -- "$0")/lib.sh" >"$out/har
     cat /proc/stat
     for p in /sys/class/net/*/speed; do printf '%s ' "$p"; cat "$p" 2>/dev/null || true; done
 } >"$out/asus-inventory.txt"
-wave >"$out/wave-inventory.txt" <<'REMOTE'
+{ cat "$(dirname -- "$0")/module-inventory.sh"; cat <<'REMOTE'
 set -eu
 uname -a
 ubus call system board
@@ -55,12 +55,11 @@ ip -4 route show
 # Report only known non-secret radio/interface settings.
 uci show wireless | grep -E '\.(type|path|radio|band|channel|htmode|country|he_6ghz_reg_pwr_type|device|network|mode|ssid|encryption|ieee80211w|mlo|disabled)='
 find -L /lib/firmware/ath12k -type f -exec sha256sum {} \;
-for m in /lib/modules/"$(uname -r)"/ath12k*.ko /lib/modules/"$(uname -r)"/mac80211.ko /lib/modules/"$(uname -r)"/cfg80211.ko; do
-    [ ! -f "$m" ] || sha256sum "$m"
-done
+wireless_module_inventory /proc/modules /sys/module "/lib/modules/$(uname -r)"
 logread | grep -Ei 'ath12k.*(firmware|board|qmi|fw_version)' || true
 REMOTE
-wyse >"$out/wyse-inventory.txt" <<'REMOTE'
+} | wave >"$out/wave-inventory.txt"
+{ cat "$(dirname -- "$0")/module-inventory.sh"; cat <<'REMOTE'
 set -eu
 uname -a
 iperf3 --version
@@ -73,13 +72,11 @@ iw reg get
 ip -j address show
 ip -j route show table all
 nmcli -t -f DEVICE,TYPE,STATE,CONNECTION device status
-for m in mt7925e mt7925_common mt792x_lib mt76_connac_lib mt76 mac80211 cfg80211; do
-    modinfo "$m"
-    p=$(modinfo -n "$m"); [ ! -f "$p" ] || sha256sum "$p"
-done
+wireless_module_inventory /proc/modules /sys/module "/lib/modules/$(uname -r)"
 find -L /usr/lib/firmware/mediatek -type f -iname '*7925*' -exec sha256sum {} \;
 journalctl -k -b --no-pager 2>/dev/null | grep -Ei 'mt7925.*(firmware|version|build time)' || true
 REMOTE
+} | wyse >"$out/wyse-inventory.txt"
 if [[ $mode == inventory ]]; then
     [[ $# == 0 ]] || die "Unexpected inventory arguments"
     printf '%s\n' inventory-only >"$out/status"
