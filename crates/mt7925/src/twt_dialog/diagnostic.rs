@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Read-only observations of the exact August 2026 Wyse firmware's
-//! diagnostic BSS state.
+//! diagnostic BSS state and firmware scheduler agreement rows.
 //!
-//! This is not a hardware agreement table or a completion/fence provider:
-//! the raw fields do not encode all parameters.
+//! These are non-atomic memory observations, not command completion,
+//! RF-service, peer-teardown or producer-fence receipts.
 
 use crate::{board_policy::Digests, session::Epoch};
 
-use super::{Diagnostic, TsfBinding};
+use super::{Control, Diagnostic, Record, TABLE_COUNT, Target, TsfBinding};
 
 const GUARDS: [(u32, u32); 5] = [
     (0x0221_bfc4, 0x14),
@@ -18,6 +18,8 @@ const GUARDS: [(u32, u32); 5] = [
 ];
 const BASE: u32 = 0x0226_4e38;
 const STRIDE: u32 = 40;
+const TABLE_BASE: u32 = 0x0226_4300;
+const TABLE_STRIDE: u32 = 80;
 
 /// Layout selected from actual downloaded image digests, in one boot.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -59,18 +61,20 @@ impl Sample {
 
 /// Read-only diagnostic outcome.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Observation {
+pub enum Observation<T = Sample> {
     /// Raw paired observation with both live guards matched.
-    Sample(Sample),
+    Sample(T),
     /// Original layout and BSS belong to different boots.
     ForeignEpoch,
     /// Actual dispatch identity differs from the qualified image.
     LayoutMismatch,
     /// The device returned an unavailable guard or entire record.
     Unavailable,
+    /// A table index lies outside the recovered firmware table.
+    InvalidIndex,
 }
 
-fn guard<E>(read: &mut impl FnMut(u32) -> Result<u32, E>) -> Result<Option<Observation>, E> {
+fn guard<T, E>(read: &mut impl FnMut(u32) -> Result<u32, E>) -> Result<Option<Observation<T>>, E> {
     let mut matched = true;
     for (address, expected) in GUARDS {
         let value = read(address)?;
@@ -131,6 +135,247 @@ impl Layout {
         }
         Ok(Observation::Sample(Sample {
             binding,
+            before,
+            after,
+        }))
+    }
+}
+
+/// The firmware's copied configuration, excluding dynamic next-window
+/// timestamps and its separately allocated scheduler-context selector.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Configuration {
+    /// Original negotiated target, not the next scheduled service period.
+    pub target_tsf: u64,
+    /// Full mantissa shifted by the original exponent, in microseconds.
+    pub interval_us: u64,
+    /// Original duration converted to microseconds.
+    pub duration_us: u32,
+    /// Original peer/group selector.
+    pub peer: u16,
+    /// Original own-MAC selector.
+    pub own_mac: u8,
+    /// Original flow selector.
+    pub flow: u8,
+    /// Original firmware BSS selector.
+    pub bss: u8,
+    /// Original AP-role byte.
+    pub role: u8,
+    /// Original parameter bitmap.
+    pub flags: u8,
+}
+
+/// Exact 80-byte firmware scheduler row. The firmware retains stale
+/// configuration bytes after clearing the valid flag.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TableEntry([u8; 80]);
+
+impl TableEntry {
+    /// All original bytes, including moving window fields and opaque state.
+    #[must_use]
+    pub const fn bytes(&self) -> &[u8; 80] {
+        &self.0
+    }
+
+    /// Raw validity byte, not an inferred boolean.
+    #[must_use]
+    pub const fn valid(self) -> u8 {
+        self.0[0x20]
+    }
+
+    /// Firmware-initialized row identity.
+    #[must_use]
+    pub const fn index(self) -> u8 {
+        self.0[0x2b]
+    }
+
+    /// Full original configuration. These bytes are not authoritative
+    /// configuration when the validity byte is zero.
+    #[must_use]
+    pub fn configuration(self) -> Configuration {
+        let b = self.0;
+        let (words, _) = b.as_chunks::<8>();
+        Configuration {
+            target_tsf: u64::from_le_bytes(words[2]),
+            interval_us: u64::from_le_bytes(words[3]),
+            duration_us: u32::from_le_bytes([b[0x24], b[0x25], b[0x26], b[0x27]]),
+            peer: u16::from_le_bytes([b[0x22], b[0x23]]),
+            own_mac: b[0x21],
+            flow: b[0x28],
+            bss: b[0x2a],
+            role: b[0x2c],
+            flags: b[0x2d],
+        }
+    }
+}
+
+/// A pair of independently read scheduler rows. Neither read is atomic.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TableSample {
+    binding: TsfBinding,
+    index: u8,
+    before: TableEntry,
+    after: TableEntry,
+}
+
+/// Comparison of the two raw observations against an exact command.
+/// No variant by itself authorizes completion or recycling of an agreement.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TableComparison {
+    /// Both validity bytes are zero, with the original row identity.
+    Vacant,
+    /// Both active rows contain the exact copied add configuration.
+    MatchesAdd,
+    /// Both active rows still contain the original delete target.
+    DeleteTargetPresent,
+    /// Both active configurations agree but differ from the original command.
+    Different,
+    /// Validity or copied configuration differs between the two reads.
+    Changing,
+    /// Unqualified command or unexpected validity/row identity.
+    Unsupported,
+    /// Command and sample address different table or BSS selectors.
+    Foreign,
+}
+
+impl TableSample {
+    /// Original acknowledged BSS incarnation.
+    #[must_use]
+    pub const fn binding(&self) -> TsfBinding {
+        self.binding
+    }
+
+    /// Global firmware table index (not a BSS index).
+    #[must_use]
+    pub const fn index(&self) -> u8 {
+        self.index
+    }
+
+    /// Preserve both complete reads without treating moving windows as changes
+    /// to the installed configuration.
+    #[must_use]
+    pub const fn entries(&self) -> [TableEntry; 2] {
+        [self.before, self.after]
+    }
+
+    /// Compare the copied fields with an exact original command. A vacant
+    /// row does not establish peer cleanup, an ACK does not establish
+    /// installation, and identical reads do not exclude an ABA transition.
+    #[must_use]
+    pub fn compare(&self, record: Record) -> TableComparison {
+        let b = record.bytes();
+        if self.index != b[8] || self.binding.query.bss != b[15] {
+            return TableComparison::Foreign;
+        }
+        if Target::new(b[8], b[15], b[10], b[11], record.peer_selector()).is_err()
+            || b[1..4] != [0; 3]
+            || self.before.index() != self.index
+            || self.after.index() != self.index
+            || self.before.valid() > 1
+            || self.after.valid() > 1
+        {
+            return TableComparison::Unsupported;
+        }
+        let expected = match record.control() {
+            Control::Add => {
+                let mantissa = u64::from(u16::from_le_bytes([b[24], b[25]]));
+                let Some(interval) = mantissa.checked_shl(u32::from(b[26])) else {
+                    return TableComparison::Unsupported;
+                };
+                if interval == 0
+                    || interval >> b[26] != mantissa
+                    || b[14] == 0
+                    || b[27] != 0
+                    || b[28] & !7 != 0
+                    || b[29..].iter().any(|byte| *byte != 0)
+                {
+                    return TableComparison::Unsupported;
+                }
+                Some(Configuration {
+                    target_tsf: record.target_tsf(),
+                    interval_us: interval,
+                    duration_us: u32::from(b[14]) * 256,
+                    peer: record.peer_selector(),
+                    own_mac: b[10],
+                    flow: b[11],
+                    bss: b[15],
+                    role: b[27],
+                    flags: b[28],
+                })
+            }
+            Control::Delete if b[14] == 0 && b[16..].iter().all(|byte| *byte == 0) => None,
+            _ => return TableComparison::Unsupported,
+        };
+        if self.before.valid() != self.after.valid() {
+            return TableComparison::Changing;
+        }
+        if self.before.valid() == 0 {
+            return TableComparison::Vacant;
+        }
+        let config = self.before.configuration();
+        if config != self.after.configuration() {
+            return TableComparison::Changing;
+        }
+        if config.peer != record.peer_selector()
+            || config.own_mac != b[10]
+            || config.flow != b[11]
+            || config.bss != b[15]
+        {
+            return TableComparison::Different;
+        }
+        match expected {
+            None => TableComparison::DeleteTargetPresent,
+            Some(expected) if config == expected => TableComparison::MatchesAdd,
+            Some(_) => TableComparison::Different,
+        }
+    }
+}
+
+fn table_entry<E>(
+    read: &mut impl FnMut(u32) -> Result<u32, E>,
+    index: u8,
+) -> Result<TableEntry, E> {
+    let base = TABLE_BASE + u32::from(index) * TABLE_STRIDE;
+    let mut bytes = [0; 80];
+    for (offset, word) in (0..20_u32).zip(bytes.as_chunks_mut::<4>().0) {
+        word.copy_from_slice(&read(base + offset * 4)?.to_le_bytes());
+    }
+    Ok(TableEntry(bytes))
+}
+
+impl Layout {
+    /// Read one global scheduler slot using the exact qualified firmware
+    /// layout and the same original station/remap ownership as BSS reads.
+    /// The caller revalidates the acknowledged BSS before and after the
+    /// physical read; the firmware can still mutate its own memory.
+    /// # Errors
+    /// A physical register read failed.
+    pub fn observe_table<E>(
+        self,
+        binding: TsfBinding,
+        index: u8,
+        mut read: impl FnMut(u32) -> Result<u32, E>,
+    ) -> Result<Observation<TableSample>, E> {
+        if binding.interface.epoch != self.0 {
+            return Ok(Observation::ForeignEpoch);
+        }
+        if index >= TABLE_COUNT {
+            return Ok(Observation::InvalidIndex);
+        }
+        if let Some(failure) = guard(&mut read)? {
+            return Ok(failure);
+        }
+        let before = table_entry(&mut read, index)?;
+        let after = table_entry(&mut read, index)?;
+        if let Some(failure) = guard(&mut read)? {
+            return Ok(failure);
+        }
+        if before.bytes() == &[u8::MAX; 80] || after.bytes() == &[u8::MAX; 80] {
+            return Ok(Observation::Unavailable);
+        }
+        Ok(Observation::Sample(TableSample {
+            binding,
+            index,
             before,
             after,
         }))

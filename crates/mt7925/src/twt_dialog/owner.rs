@@ -101,7 +101,7 @@ struct Context {
     setup: Option<Prepared>,
     // Expected application of the one exact MCU publication. The shared
     // authority still owns its Armed/AwaitingProof lifecycle.
-    published: Option<Applied>,
+    published: Option<(Applied, super::Record)>,
 }
 
 /// Caller-owned auxiliary storage, indexed only by the original authority ID.
@@ -661,7 +661,7 @@ impl<A: AsRef<[Slot]> + AsMut<[Slot]>, R: AsRef<[ReceiptSlot]> + AsMut<[ReceiptS
         gate.commit(&mut self.authority, registry, now)?;
         // The existing exclusive owner borrow spans the producer gate.
         // This context cannot disappear during the actual doorbell.
-        context.published = Some(expected);
+        context.published = Some((expected, gate.prepared.record()));
         Ok(())
     }
 
@@ -686,6 +686,43 @@ impl<A: AsRef<[Slot]> + AsMut<[Slot]>, R: AsRef<[ReceiptSlot]> + AsMut<[ReceiptS
         Ok(())
     }
 
+    /// The exact joined firmware publication and its original BSS binding.
+    /// The caller reads the indicated global row through the guarded Port.
+    /// No subsequent prepared command can substitute a different target.
+    /// # Errors
+    /// Foreign or not-yet-joined publication.
+    pub fn published_table(
+        &self,
+        ticket: Ticket,
+    ) -> Result<(super::TsfBinding, super::Record), Error> {
+        let context = self.context(ticket.id())?;
+        let view = self.authority.view(ticket.id()).ok_or(Error::Stale)?;
+        if !view.pending.is_some_and(|pending| {
+            pending.ticket == ticket && pending.command == Some(CommandStage::AwaitingProof)
+        }) {
+            return Err(Error::Action);
+        }
+        let (_, record) = context.published.ok_or(Error::Action)?;
+        Ok((context.associated.bss(), record))
+    }
+
+    /// Compare a physical sample against the exact still-retained MCU
+    /// publication. This does not resolve the shared operation or its fence.
+    /// The caller must establish the sampling order and any peer/RF evidence.
+    /// # Errors
+    /// Foreign BSS incarnation or missing original publication.
+    pub fn compare_table(
+        &self,
+        ticket: Ticket,
+        sample: &super::diagnostic::TableSample,
+    ) -> Result<super::diagnostic::TableComparison, Error> {
+        let (binding, record) = self.published_table(ticket)?;
+        if binding != sample.binding() {
+            return Err(Error::Stale);
+        }
+        Ok(sample.compare(record))
+    }
+
     /// Consume independently established original operation evidence.
     ///
     /// Applied evidence must match the exact joined, possibly visible MCU
@@ -704,7 +741,9 @@ impl<A: AsRef<[Slot]> + AsMut<[Slot]>, R: AsRef<[ReceiptSlot]> + AsMut<[ReceiptS
             .ok_or(Error::Stale)?;
         if let Completion::Applied(result) = outcome {
             let published = pending.command == Some(CommandStage::AwaitingProof)
-                && context.published == Some(result);
+                && context
+                    .published
+                    .is_some_and(|(expected, _)| expected == result);
             let paused_termination = result == Applied::Terminated
                 && pending.action == Action::Terminate
                 && view.state == twt::State::Paused

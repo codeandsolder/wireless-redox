@@ -50,8 +50,10 @@ pub const TSF_EVENT: u8 = 0x1a;
 
 /// Four-byte BSS prefix plus the 32-byte agreement TLV.
 pub const BYTES: usize = 36;
-/// Agreement indices used by the examined host driver, not a hardware capability.
-pub const TABLE_COUNT: u8 = 16;
+/// Eight scheduler rows in the qualified August Wyse firmware.
+/// The Windows planner allocates sixteen host slots; the firmware ingress
+/// and add/delete handlers reject table indices above seven.
+pub const TABLE_COUNT: u8 = 8;
 
 /// Invalid wire structure, stale identity or unsupported negotiation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -176,7 +178,7 @@ pub struct Target {
 }
 
 impl Target {
-    /// Check the observed host table geometry and native station selector bounds.
+    /// Check the recovered firmware table geometry and native station selector bounds.
     /// # Errors
     /// Out-of-range table, BSS, own-MAC, flow or peer selector.
     pub const fn new(table: u8, bss: u8, own_mac: u8, flow: u8, wcid: u16) -> Result<Self, Error> {

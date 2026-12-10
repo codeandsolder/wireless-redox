@@ -183,3 +183,40 @@ pub(crate) fn read_diagnostic<P: Frontend>(
     })
     .map_err(Failure::Kernel)?
 }
+
+/// Read one exact global scheduler row through the original station/control
+/// owners. This is diagnostic evidence, not a completion or fence receipt.
+#[inline(never)]
+pub(crate) fn read_table<P: Frontend>(
+    port: &Port<P>,
+    binding: TsfBinding,
+    layout: wireless_mt7925::twt_dialog::diagnostic::Layout,
+    index: u8,
+) -> core::result::Result<wireless_mt7925::twt_dialog::diagnostic::Observation<wireless_mt7925::twt_dialog::diagnostic::TableSample>, Failure> {
+    use crate::mt7925_irq::ControlPlane;
+    use wireless_mt7925::{boot, boot::Control, mmio::Address};
+
+    port.with_live(|live| {
+        if !live.context.ready_for(layout.epoch()) {
+            return Err(Failure::Kernel(ENODEV));
+        }
+        live.stations.serialize_tx(|| {
+            live.stations
+                .encode(|registry| binding.validate(registry))
+                .map_err(Failure::Ownership)?;
+            let sample = ControlPlane::port(&live.context.control)
+                .transaction(|regs, _| {
+                    layout.observe_table(binding, index, |address| {
+                        regs.read(Address::Physical(address))
+                            .map_err(boot::Error::Register)
+                    })
+                })
+                .map_err(|_| Failure::Kernel(EIO))?;
+            live.stations
+                .encode(|registry| binding.validate(registry))
+                .map_err(Failure::Ownership)?;
+            Ok(sample)
+        })
+    })
+    .map_err(Failure::Kernel)?
+}
