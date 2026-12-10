@@ -1129,6 +1129,17 @@ fn ingress_retains_only_current_control_ready_and_returns_cpu_owners() -> Result
         0, 2, 16, 0, 8, 0, 0, 0, 1, 0, 16, 0, 0, 1, 9, 0, 1, 4, 0, 0, 0, 3, 0, 0,
     ];
     let mut ingress = check(Ingress::new(PIPE.boot, Box::new(TransportSlot::EMPTY)))?;
+    let sampled = core::cell::Cell::new(false);
+    let clock = || {
+        sampled.set(true);
+        wireless_mac80211::telemetry::Stamp {
+            clock: wireless_mac80211::telemetry::Clock {
+                domain: NonZeroU64::MIN,
+                hz: NonZeroU64::MIN,
+            },
+            ticks: 0,
+        }
+    };
     for (identity, expected) in [
         (STALE, Error::WrongBoot),
         (Identity { pipe: 2, ..PIPE }, Error::WrongPipe),
@@ -1136,7 +1147,7 @@ fn ingress_retains_only_current_control_ready_and_returns_cpu_owners() -> Result
         let received = receive_frame(identity, frame.clone(), 24)?;
         let cpu =
             check(received.sync(|bytes, _, _| Ok::<_, ce_owner::SyncFailure<_, String>>(bytes)))?;
-        let routed = ingress.receive(cpu, Vec::as_slice, None);
+        let routed = ingress.receive(cpu, Vec::as_slice, None, clock);
         assert_eq!(routed.result, Err(expected));
         assert_eq!(routed.owner.len(), 2048);
     }
@@ -1148,11 +1159,12 @@ fn ingress_retains_only_current_control_ready_and_returns_cpu_owners() -> Result
         let received = receive_frame(PIPE, frame.clone(), 24)?;
         let cpu =
             check(received.sync(|bytes, _, _| Ok::<_, ce_owner::SyncFailure<_, String>>(bytes)))?;
-        let routed = ingress.receive(cpu, Vec::as_slice, None);
+        let routed = ingress.receive(cpu, Vec::as_slice, None, clock);
         assert_eq!(routed.result, expected);
         assert_eq!(routed.owner.len(), 2048);
     }
     assert_eq!(ingress.next_control().err(), Some(Error::Closed));
+    assert!(!sampled.get());
     Ok(())
 }
 
@@ -1365,13 +1377,27 @@ fn wmi_init_timeout_faults_exact_published_ticket() -> Result<(), String> {
 }
 
 fn radio_initialized() -> Result<(Transport, Endpoint), String> {
+    radio_initialized_with_ul(false)
+}
+
+fn radio_initialized_with_ul(manual_ul: bool) -> Result<(Transport, Endpoint), String> {
     let (mut transport, wmi) = htc_transport(PIPE.boot, HTC_PIPE.pipe)?;
-    let plan = wmi_fixture::live_plan(
-        &mut transport,
-        PIPE.boot,
-        wmi,
-        wireless_ath12k::wmi_init::MemoryProfile::Low256,
-    )?;
+    let plan = if manual_ul {
+        wmi_fixture::discover_manual_ul(&mut transport, PIPE.boot, wmi)?;
+        check(transport.wmi_plan(
+            wireless_ath12k::ce_hw::Chip::Qcn6432,
+            wireless_ath12k::wmi_init::MemoryProfile::Low256,
+            wireless_ath12k::wmi_init::Decap::NativeWifi,
+        ))?
+        .ok_or("manual UL discovery")?
+    } else {
+        wmi_fixture::live_plan(
+            &mut transport,
+            PIPE.boot,
+            wmi,
+            wireless_ath12k::wmi_init::MemoryProfile::Low256,
+        )?
+    };
     let hardware = wmi_fixture::hardware(plan)?;
     let mut link_slots = [wireless_ath12k::rx_link::State::Vacant; 2];
     let idle = wmi_fixture::idle(&hardware, &mut link_slots)?;
@@ -3074,8 +3100,12 @@ fn reo_lookup_rejects_bad_extents_and_unexpected_hardware_disable() -> Result<()
 }
 
 fn vdev_runtime_unprogrammed() -> Result<(Transport, Endpoint), String> {
+    vdev_runtime_unprogrammed_with_ul(false)
+}
+
+fn vdev_runtime_unprogrammed_with_ul(manual_ul: bool) -> Result<(Transport, Endpoint), String> {
     use wireless_ath12k::dp_lmac::Plan;
-    let (mut transport, _) = radio_initialized()?;
+    let (mut transport, _) = radio_initialized_with_ul(manual_ul)?;
     assert_eq!(
         transport.allocate_vdev(),
         Err(transport::Error::HttNotReady)
@@ -3096,8 +3126,12 @@ fn vdev_runtime_unprogrammed() -> Result<(Transport, Endpoint), String> {
 }
 
 fn vdev_runtime() -> Result<(Transport, Endpoint), String> {
+    vdev_runtime_with_ul(false)
+}
+
+fn vdev_runtime_with_ul(manual_ul: bool) -> Result<(Transport, Endpoint), String> {
     use wireless_ath12k::wmi_regulatory::ChannelList;
-    let (mut transport, endpoint) = vdev_runtime_unprogrammed()?;
+    let (mut transport, endpoint) = vdev_runtime_unprogrammed_with_ul(manual_ul)?;
     let event = regulatory_fixture::event(endpoint, 0, *b"PL", 0)?;
     check(transport.receive(PIPE.boot, 2, &event, None))?;
     let revision = transport.regulatory_rules().ok_or("rules")?.revision;
@@ -5142,3 +5176,6 @@ mod tx_bank_cases;
 
 #[path = "support/data_vdev.rs"]
 mod data_vdev_cases;
+
+#[path = "support/ul_ofdma_owner.rs"]
+mod ul_ofdma_owner;

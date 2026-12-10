@@ -37,3 +37,23 @@ publication separately from the physical feature gate. #252 is still
 gated by #311; this document does not qualify firmware trigger behavior,
 actual negotiated admission, original service publication or radio
 measurements. Retain the original physical feature acceptance criteria.
+
+## Reconciled baseline repair and generic command ownership
+
+Recovered 17e83b66; cc28552b combines retained slot and peer revision
+ownership with composition 6005812e streaming validation. All current
+admission checks precede snapshot comparison, including MU rate and RU
+constraints absent from the wire. Retired slots reject non-increasing
+generations; completed reassociation invalidates reserved and active
+observations. Ten trigger tests, strict Clippy and actual ARM64 portable
+stack gate passed: 759 functions/max1952 B, arm688 B, reserve448 B,
+streaming validation736/672 B. Narrow #405 can publish cc28552b separately.
+
+6e211621 denies both manual trigger IDs on every generic WMI endpoint
+before credit or sequence reservation. Exact SU/MU wire shape and upper
+header byte regression preserves unrelated generic traffic. Final 21
+hosted tests, strict targeted all-feature Clippy after documentation-only
+a69847e7 and actual ARM64 portable stack gate passed. No trigger enabled.
+Evidence: coordinator-20261205/admissions/wave7-ulofdma-20261210-1855.
+Composition handoffs #355 issuecomment-7595510162 and 7595968901.
+Physical #252 qualification remains #311-gated.
