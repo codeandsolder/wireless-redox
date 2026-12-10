@@ -250,11 +250,11 @@ impl RadioPolicy<Profile, Domain> for Device {
 }
 
 impl Device {
-    pub(super) fn prepare_worker(&mut self, worker: NonZeroU64) {
+    pub(super) const fn prepare_worker(&mut self, worker: NonZeroU64) {
         self.private_worker = Some(worker);
     }
 
-    pub(super) fn join_worker(&mut self) -> Option<NonZeroU64> {
+    pub(super) const fn join_worker(&mut self) -> Option<NonZeroU64> {
         if self.closing {
             self.private_worker.take()
         } else {
