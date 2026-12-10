@@ -215,3 +215,41 @@ static RECOVERY_HIF_START: fn(
 #[used]
 static RECOVERY_HIF_OBSERVE: fn(&hif_start::Owner<Protocol>, Setup) -> Result<Observation> =
     |hif, setup| hif.with_recovery_mailbox(setup, |mailbox| mailbox.observe(setup));
+
+// Actual paired HIF/remoteproc binding, with the physical stage
+// implementation supplied by the retained group owner.
+use super::hif_start::umac_pair;
+type RecoveryPair = umac_pair::Owner<Protocol>;
+
+#[used]
+static RECOVERY_PAIR_PREPARE: fn(
+    [hif_start::Owner<Protocol>; 2],
+    &super::wlfw_group::Group,
+    Arc<dyn super::wlfw_group::Kick>,
+    core::num::NonZeroU32,
+    core::num::NonZeroU32,
+) -> core::result::Result<
+    Option<KBox<RecoveryPair>>,
+    umac_pair::Failure,
+> = RecoveryPair::prepare;
+
+#[used]
+static RECOVERY_PAIR_ACTIVATE: unsafe fn(
+    &mut RecoveryPair,
+    [&super::remoteproc::UserPd; 2],
+    u64,
+) -> core::result::Result<(), umac_pair::Failure> = RecoveryPair::activate;
+
+#[used]
+static RECOVERY_PAIR_ADVANCE: fn(
+    &mut RecoveryPair,
+    [&super::remoteproc::UserPd; 2],
+    &mut dyn umac_pair::HostStages<Protocol>,
+    u64,
+) -> core::result::Result<umac_pair::Progress, umac_pair::Failure> = RecoveryPair::advance;
+
+#[used]
+static RECOVERY_PAIR_CANCEL: fn(&mut RecoveryPair) -> Result = RecoveryPair::discard_private;
+
+#[used]
+static RECOVERY_PAIR_INVALIDATE: fn(&mut RecoveryPair) = RecoveryPair::invalidate;

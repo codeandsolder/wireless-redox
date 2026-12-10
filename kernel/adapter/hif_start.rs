@@ -38,6 +38,8 @@ use super::{
 
 #[path = "hif_start/umac.rs"]
 mod umac;
+#[path = "hif_start/umac_pair.rs"]
+pub(super) mod umac_pair;
 
 const RINGS: [Kind; 3] = [Kind::Source, Kind::Destination, Kind::Status];
 const SLOTS: usize = 1 + PIPE_COUNT * RINGS.len();
