@@ -105,7 +105,7 @@ impl MloOffset {
     pub const fn selector(self) -> Selector {
         Selector {
             pdev_mask: ((self.words[0] >> 8) & 3) as u8,
-            chip: ((self.words[0] >> 10) & 7) as u8,
+            chip: ((self.words[0] >> 10) & 3) as u8,
         }
     }
 
@@ -213,7 +213,7 @@ impl ReceivedOffset {
 
 /// Encode the recovered explicit capture action (4).
 ///
-/// Both unused host-supplied `QTimer` words are zero. Publication must be
+/// Both periodic-report-only period and flags words are zero. Publication must be
 /// authorized by the original transport; this command has no request cookie.
 /// The original event is an independent observation, not an ACK.
 #[must_use = "publish only through the original live VDEV transport"]
@@ -315,16 +315,46 @@ impl Snapshot {
         self.words[0]
     }
 
-    /// Original firmware TSF selector.
+    /// Raw firmware TSF selector; not necessarily valid.
     #[must_use = "retain the firmware routing evidence"]
     pub const fn tsf_id(self) -> u32 {
         self.words[5]
     }
 
-    /// Original firmware MAC selector.
+    /// Original TSF/MAC-selector validity word. In the explicit
+    /// constructor, only one denotes a valid selector pair. The automatic
+    /// producer does not initialize this field.
+    #[must_use = "retain the original selector validity evidence"]
+    pub const fn tsf_id_valid_bits(self) -> u32 {
+        self.words[6]
+    }
+
+    /// Raw firmware MAC selector; interpret according to the constructor.
     #[must_use = "retain the firmware routing evidence"]
     pub const fn mac_id(self) -> u32 {
         self.words[7]
+    }
+
+    /// Selector evidence from the exact firmware constructor.
+    ///
+    /// The automatic producer writes the MAC selector but not the TSF ID
+    /// or its validity word. The explicit producer writes both selectors
+    /// when its validity word is one. Never use uninitialized fields to
+    /// establish a clock route.
+    #[must_use = "retain only initialized selector evidence"]
+    pub const fn selectors(self) -> Option<SnapshotSelectors> {
+        match self.mode() {
+            SnapshotMode::Explicit if self.tsf_id_valid_bits() == 1 => {
+                Some(SnapshotSelectors::Explicit {
+                    tsf_id: self.tsf_id(),
+                    mac_id: self.mac_id(),
+                })
+            }
+            SnapshotMode::Automatic => Some(SnapshotSelectors::Automatic {
+                mac_id: self.mac_id(),
+            }),
+            _ => None,
+        }
     }
 
     /// Original explicit/automatic discriminator.
@@ -356,6 +386,13 @@ impl Snapshot {
         }
     }
 
+    /// Raw WLAN-global TSF words; named by the public WMI ABI but
+    /// not explicitly initialized by the examined snapshot constructors.
+    #[must_use = "retain raw global counter evidence without inferring validity"]
+    pub const fn wlan_global_tsf_bits(self) -> u64 {
+        (self.words[10] as u64) << 32 | self.words[9] as u64
+    }
+
     /// Raw TQM words, without a validity or simultaneous-capture assertion.
     /// The examined action 4 producers read a single 32-bit register and
     /// zero-extend it; action 3 can reuse the cached value. No 64-bit
@@ -365,9 +402,11 @@ impl Snapshot {
         (self.words[12] as u64) << 32 | self.words[11] as u64
     }
 
-    /// Original hardware-state-derived word; not a validity predicate.
+    /// Original hardware-state-derived word, named `use_tqm_timer` by
+    /// the public WMI ABI. This selects a reference, not a proof of
+    /// a fresh or simultaneous capture.
     #[must_use = "retain the unqualified hardware state"]
-    pub const fn hardware_state(self) -> u32 {
+    pub const fn use_tqm_timer_bits(self) -> u32 {
         self.words[13]
     }
 }
@@ -411,6 +450,27 @@ impl ReceivedSnapshot {
     }
 }
 
+/// Initialized wire selectors, specific to the snapshot constructor.
+///
+/// An automatic report carries only a MAC selector. A separately
+/// qualified automatic route must identify its TSF domain without
+/// borrowing the explicit constructor's selector pair.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SnapshotSelectors {
+    /// Explicit report with valid TSF and MAC identifiers.
+    Explicit {
+        /// Qualified original TSF identifier.
+        tsf_id: u32,
+        /// Qualified original MAC identifier.
+        mac_id: u32,
+    },
+    /// Automatic report with independently established MAC route.
+    Automatic {
+        /// Qualified original MAC identifier.
+        mac_id: u32,
+    },
+}
+
 /// Original snapshot selectors, independent of the current VIF lifetime.
 ///
 /// The event has no command-action echo, request cookie or VIF incarnation. These selectors
@@ -424,10 +484,8 @@ pub struct SnapshotRoute {
     pub endpoint: Endpoint,
     /// Wire VDEV selector, not a host VIF lifetime.
     pub vdev: u32,
-    /// Independently qualified TSF selector.
-    pub tsf_id: u32,
-    /// Independently qualified MAC selector.
-    pub mac_id: u32,
+    /// Independently qualified constructor and initialized selector evidence.
+    pub selectors: SnapshotSelectors,
 }
 
 /// Qualified counter coordinates and relative capture-time intervals.
@@ -518,8 +576,7 @@ impl SnapshotBinding {
         if received.origin() != Origin::Radio(self.route.ingress)
             || received.endpoint() != self.route.endpoint
             || report.vdev() != self.route.vdev
-            || report.tsf_id() != self.route.tsf_id
-            || report.mac_id() != self.route.mac_id
+            || report.selectors() != Some(self.route.selectors)
         {
             return Err(Error::Identity);
         }
@@ -666,7 +723,7 @@ impl Binding {
         local: Domain,
         format: OffsetFormat,
     ) -> Result<Self, Error> {
-        if !matches!(selector.pdev_mask, 1 | 2) || selector.chip > 7 {
+        if !matches!(selector.pdev_mask, 1 | 2) || selector.chip > 3 {
             return Err(Error::Identity);
         }
         if global.class != Class::WlanGlobal(radio.device)

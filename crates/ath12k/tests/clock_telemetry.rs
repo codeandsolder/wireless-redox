@@ -7,7 +7,7 @@ use wireless_ath12k::{
         MloOffset, OffsetEncoding, OffsetFormat, OffsetSense, OffsetWordOrder, Origin,
         PacketBinding, PacketEvidence, PacketField, PacketSource, ReceivedOffset, ReceivedSnapshot,
         Selector, Snapshot, SnapshotBinding, SnapshotCounters, SnapshotMeasurement, SnapshotMode,
-        SnapshotRoute,
+        SnapshotRoute, SnapshotSelectors,
     },
     htc::Endpoint,
     htt,
@@ -26,7 +26,7 @@ fn checked<T, E: core::fmt::Debug>(result: Result<T, E>) -> TestResult<T> {
     result.map_err(|error| format!("{error:?}"))
 }
 
-// Independent byte fixture: pdev mask 2, chip 5, MAC 320 MHz, reserved bits set.
+// Independent byte fixture: pdev mask 2, chip 1, MAC 320 MHz, reserved bits set.
 // The offset is -5 us only under the explicitly selected signed interpretation.
 const REPORT: [u8; 32] = [
     0x28, 0xf6, 0x40, 0x01, 0x03, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xfb, 0xff, 0xff,
@@ -82,7 +82,7 @@ const fn domains() -> (Domain, Domain) {
 const fn selector() -> Selector {
     Selector {
         pdev_mask: 2,
-        chip: 5,
+        chip: 1,
     }
 }
 
@@ -390,7 +390,7 @@ fn binding_rejects_invalid_wire_selectors() {
         Binding::new(
             ingress(),
             Selector {
-                chip: 8,
+                chip: 4,
                 ..selector()
             },
             frequency(),
@@ -846,9 +846,9 @@ fn coarse_counter_projects_exactly_across_wire_wrap() -> TestResult {
 // Values are deliberately asymmetric, and unknown fields are nonzero.
 const SNAPSHOT: [u8; 64] = [
     0x05, 0x50, 0x00, 0xab, 0x38, 0x00, 0x8b, 0x01, 0x12, 0, 0, 0, 0x78, 0x56, 0x34, 0x12, 0xef,
-    0xcd, 0xab, 0x90, 0x67, 0x45, 0x23, 0x01, 0x10, 0x32, 0x54, 0x76, 0x03, 0, 0, 0, 0x44, 0x33,
-    0x22, 0x11, 0x02, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x22, 0x33, 0x44, 0x88, 0x77, 0x66, 0x55, 0x04,
-    0x03, 0x02, 0x01, 0x08, 0x07, 0x06, 0x05, 0x80, 0, 0, 0,
+    0xcd, 0xab, 0x90, 0x67, 0x45, 0x23, 0x01, 0x10, 0x32, 0x54, 0x76, 0x03, 0, 0, 0, 1, 0, 0, 0,
+    0x02, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x22, 0x33, 0x44, 0x88, 0x77, 0x66, 0x55, 0x04, 0x03, 0x02,
+    0x01, 0x08, 0x07, 0x06, 0x05, 0x80, 0, 0, 0,
 ];
 
 #[test]
@@ -868,8 +868,9 @@ fn explicit_snapshot_preserves_raw_words_and_counter_width() -> TestResult {
         })
     );
     assert_eq!(report.tqm_bits(), 0x0506_0708_0102_0304);
-    assert_eq!(report.hardware_state(), 0x80);
-    assert_eq!(report.words()[6], 0x1122_3344);
+    assert_eq!(report.use_tqm_timer_bits(), 0x80);
+    assert_eq!(report.tsf_id_valid_bits(), 1);
+    assert_eq!(report.wlan_global_tsf_bits(), 0x5566_7788_4433_2211);
     assert_eq!(report.words()[9..11], [0x4433_2211, 0x5566_7788]);
     Ok(())
 }
@@ -892,7 +893,10 @@ fn automatic_snapshot_never_invents_high_words_or_validity() -> TestResult {
         })
     );
     assert_eq!(automatic.tqm_bits(), inconsistent.tqm_bits());
-    assert_eq!(automatic.hardware_state(), inconsistent.hardware_state());
+    assert_eq!(
+        automatic.use_tqm_timer_bits(),
+        inconsistent.use_tqm_timer_bits()
+    );
     bytes[40] = 2;
     let unknown = checked(Snapshot::parse(&bytes))?;
     assert_eq!(unknown.mode(), SnapshotMode::Unknown(2));
@@ -933,8 +937,10 @@ fn snapshot_route() -> TestResult<SnapshotRoute> {
         ingress: ingress(),
         endpoint: Endpoint::new(1).ok_or("WMI endpoint")?,
         vdev: 0x12,
-        tsf_id: 3,
-        mac_id: 2,
+        selectors: SnapshotSelectors::Explicit {
+            tsf_id: 3,
+            mac_id: 2,
+        },
     })
 }
 
@@ -1036,7 +1042,7 @@ fn snapshot_route_rejects_foreign_boot_endpoint_and_wire_selectors() -> TestResu
     let endpoint = Endpoint::new(2).ok_or("foreign endpoint")?;
     let received = ReceivedSnapshot::new(Origin::Radio(route.ingress), endpoint, report);
     assert_eq!(binding.observe(received, measurement), Err(Error::Identity));
-    for field in [8, 28, 36] {
+    for field in [8, 28, 32, 36, 40] {
         let mut bytes = SNAPSHOT;
         bytes[field] ^= 1;
         assert_eq!(
@@ -1129,7 +1135,10 @@ fn snapshot_measurement_rejects_wrong_clock_scale_and_anchor() -> TestResult {
 
 #[test]
 fn automatic_snapshot_needs_independently_extended_coordinates() -> TestResult {
-    let route = snapshot_route()?;
+    let route = SnapshotRoute {
+        selectors: SnapshotSelectors::Automatic { mac_id: 2 },
+        ..snapshot_route()?
+    };
     let binding = snapshot_binding(route)?;
     let mut bytes = SNAPSHOT;
     bytes[40] = 1;
@@ -1157,14 +1166,17 @@ fn automatic_snapshot_needs_independently_extended_coordinates() -> TestResult {
     bytes[40] = 3;
     assert_eq!(
         binding.observe(received_snapshot(route, &bytes)?, measurement),
-        Err(Error::Counter)
+        Err(Error::Identity)
     );
     Ok(())
 }
 
 #[test]
 fn snapshot_accepts_independent_exact_counter_scale_and_rejects_reuse() -> TestResult {
-    let route = snapshot_route()?;
+    let route = SnapshotRoute {
+        selectors: SnapshotSelectors::Automatic { mac_id: 2 },
+        ..snapshot_route()?
+    };
     let domain = packet_domain();
     let binding = checked(SnapshotBinding::new(
         route,
@@ -1192,6 +1204,74 @@ fn snapshot_accepts_independent_exact_counter_scale_and_rejects_reuse() -> TestR
     measurement.qtimer.ticks_per_count = nz(1);
     measurement.sample.target = counter_time(domain, measurement.qtimer)?;
     assert_eq!(binding.observe(received, measurement), Err(Error::Counter));
+    Ok(())
+}
+
+#[test]
+fn initialized_snapshot_selectors_depend_on_original_constructor() -> TestResult {
+    let explicit = snapshot_route()?;
+    let automatic = SnapshotRoute {
+        selectors: SnapshotSelectors::Automatic { mac_id: 2 },
+        ..explicit
+    };
+    let explicit_binding = snapshot_binding(explicit)?;
+    let automatic_binding = snapshot_binding(automatic)?;
+    let measurement = explicit_measurement();
+    let mut bytes = SNAPSHOT;
+    let report = checked(Snapshot::parse(&bytes))?;
+    assert_eq!(report.selectors(), Some(explicit.selectors));
+    assert_eq!(
+        automatic_binding.observe(received_snapshot(automatic, &bytes)?, measurement),
+        Err(Error::Identity)
+    );
+    for raw in [0_u32, 2, u32::MAX] {
+        bytes[32..36].copy_from_slice(&raw.to_le_bytes());
+        let report = checked(Snapshot::parse(&bytes))?;
+        assert_eq!(report.tsf_id_valid_bits(), raw);
+        assert_eq!(report.selectors(), None);
+        assert_eq!(
+            explicit_binding.observe(received_snapshot(explicit, &bytes)?, measurement),
+            Err(Error::Identity)
+        );
+    }
+    bytes[40] = 1;
+    bytes[16..20].fill(0);
+    bytes[24..28].fill(0);
+    // Automatic producer writes neither TSF selector nor its validity.
+    for raw in [0_u32, 1, 3, 0xdead_beef] {
+        bytes[28..32].copy_from_slice(&raw.to_le_bytes());
+        bytes[32..36].copy_from_slice(&(!raw).to_le_bytes());
+        let received = received_snapshot(automatic, &bytes)?;
+        assert_eq!(received.snapshot().selectors(), Some(automatic.selectors));
+        assert_eq!(
+            checked(automatic_binding.observe(received, measurement))?.received,
+            received
+        );
+        assert_eq!(
+            explicit_binding.observe(received, measurement),
+            Err(Error::Identity)
+        );
+    }
+    bytes[36] ^= 1;
+    assert_eq!(
+        automatic_binding.observe(received_snapshot(automatic, &bytes)?, measurement),
+        Err(Error::Identity)
+    );
+    Ok(())
+}
+
+#[test]
+fn reserved_chip_bits_do_not_change_the_original_two_bit_selector() -> TestResult {
+    // All four high-nibble bits are reserved in the exact producer ABI.
+    for chip in 0..4 {
+        for reserved in 0..16 {
+            let mut bytes = REPORT;
+            bytes[1] = (reserved << 4) | (chip << 2) | 2;
+            let report = checked(MloOffset::parse(&bytes))?;
+            assert_eq!(report.selector(), Selector { chip, pdev_mask: 2 });
+            assert_eq!(report.words()[0].to_le_bytes(), bytes[..4]);
+        }
+    }
     Ok(())
 }
 
