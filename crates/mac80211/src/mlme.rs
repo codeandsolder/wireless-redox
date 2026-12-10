@@ -582,6 +582,17 @@ impl Station {
             .is_some_and(|live| matches!(live.phase, Phase::Connected(..)))
     }
 
+    /// Borrow the currently installed negotiated association, including
+    /// accepted dormant links. Preparation and terminal drain are excluded.
+    #[must_use]
+    pub fn association(&self, id: ConnectionId) -> Option<&topology::Association> {
+        let live = self.live.as_ref().filter(|live| live.id == id)?;
+        match &live.phase {
+            Phase::Connected(association, _) => Some(association),
+            _ => None,
+        }
+    }
+
     /// Original request for this exact connection. A queued roam target may
     /// be inspected but cannot publish until the old owners drain.
     #[must_use = "recover the exact original request"]
