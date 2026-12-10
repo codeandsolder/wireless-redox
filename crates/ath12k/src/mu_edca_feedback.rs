@@ -7,12 +7,17 @@
 //! STA-advertised MU parameters, never proves hardware or beacon application.
 
 use crate::{
-    transport::{Radio, VifTarget},
+    htc::{Endpoint, Service},
+    transport::{BootIdentity, Radio, VifTarget},
+    vdev::{Phase, Snapshot},
     wmi::{self, Message, Tag},
+    wmi_vdev::Kind,
 };
 use core::num::{NonZeroU8, NonZeroU64};
+use wireless_ieee80211::element::{ElementId, Elements};
 use wireless_mac80211::{
-    mu_edca::{self, Control, Identity, Outcome, Record, ap},
+    ap::BeaconTemplate,
+    mu_edca::{self, Control, Identity, Outcome, Parameters, Record, ap},
     telemetry::Stamp,
     tx_scheduler::Ac,
 };
@@ -42,6 +47,10 @@ pub enum Error {
     Clock,
     /// Feature not enabled or no qualified advertised table.
     Disabled,
+    /// Source serial space exhausted.
+    Exhausted,
+    /// Missing, malformed or ambiguous advertised MU element.
+    Template,
     /// Shared AP transaction rejected.
     Shared(mu_edca::Error),
 }
@@ -213,6 +222,149 @@ pub struct Observation {
     pub feedback: Feedback,
 }
 
+/// Metadata of the original ordered WMI service delivery.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Origin {
+    /// Physical boot supplied by the CE/HTC owner.
+    pub boot: BootIdentity,
+    /// Negotiated endpoint of this packet.
+    pub endpoint: Endpoint,
+    /// Negotiated service of this packet.
+    pub service: Service,
+    /// Original receipt time, not deferred processing time.
+    pub at: Stamp,
+}
+
+/// An original AP owner and its coherent committed VDEV snapshot.
+/// The frontend supplies these under the existing AP/ingress serialization,
+/// not by resolving a queued event against a later registry.
+#[derive(Clone, Copy, Debug)]
+pub struct Candidate<'a> {
+    /// Existing exclusive device-managed AP parameter owner.
+    pub owner: &'a Owner,
+    /// Original VDEV lifecycle observation at the same receipt boundary.
+    pub vif: &'a Snapshot,
+}
+
+/// The single ordered proposal source for a physical radio boot.
+///
+/// Construct at the acknowledged WMI endpoint and retain across individual
+/// AP link lifetimes. No new source or AP incarnation may admit an unfenced
+/// old firmware producer. In particular, closing this host gate does not
+/// prove the firmware or CE producer has stopped.
+#[derive(Debug)]
+pub struct Source {
+    radio: Radio,
+    endpoint: Endpoint,
+    last: Stamp,
+    serial: u64,
+    closed: bool,
+}
+
+impl Source {
+    /// Bind the already acknowledged radio and its original WMI endpoint.
+    /// The physical owner must qualify exclusive device control and fence
+    /// any previous producer before enabling this source.
+    #[must_use = "retain the one original ordered radio proposal source"]
+    pub const fn new(radio: Radio, endpoint: Endpoint, at: Stamp) -> Self {
+        Self {
+            radio,
+            endpoint,
+            last: at,
+            serial: 0,
+            closed: false,
+        }
+    }
+
+    /// Permanently close host admission before joining the original source.
+    /// Already delivered observations must still be retired by their owners.
+    pub const fn close(&mut self) {
+        self.closed = true;
+    }
+
+    /// Decode and fan out one original received WMI payload synchronously.
+    ///
+    /// Non-MU events and non-WMI services are not consumed. Only AP VDEVs
+    /// with a confirmed baseline and no lifecycle transition receive a
+    /// proposal. All deliveries share one original serial and timestamp but
+    /// retain their own link and base generation. Do not retry an event
+    /// after a queue failure or resolve its candidates at deferred execution.
+    /// The caller owns bounded queue storage and any failure recovery; the
+    /// callback must not reenter the source or acquire HIF/process locks.
+    ///
+    /// # Errors
+    /// Matching event with foreign provenance, closed source, invalid wire
+    /// payload, incompatible receipt clock or exhausted source serial.
+    pub fn capture<'a>(
+        &mut self,
+        origin: Origin,
+        bytes: &[u8],
+        candidates: impl IntoIterator<Item = Candidate<'a>>,
+        mut deliver: impl FnMut(Observation),
+    ) -> Result<bool, Error> {
+        if !origin.service.credit_flow()
+            || bytes
+                .first_chunk::<4>()
+                .is_none_or(|header| wmi::Header::from_wire(*header).id.get() != EVENT_ID)
+        {
+            return Ok(false);
+        }
+        if self.closed || origin.boot != self.radio.boot || origin.endpoint != self.endpoint {
+            return Err(Error::Stale);
+        }
+        let feedback = Feedback::decode(bytes)?;
+        if feedback.pdev() != self.radio.firmware_pdev {
+            return Err(Error::Stale);
+        }
+        origin.at.elapsed_ns(self.last).ok_or(Error::Clock)?;
+        let serial = self
+            .serial
+            .checked_add(1)
+            .and_then(NonZeroU64::new)
+            .ok_or(Error::Exhausted)?;
+        self.serial = serial.get();
+        self.last = origin.at;
+        for Candidate { owner, vif } in candidates {
+            if let Some(observation) = owner.capture(self.radio, vif, serial, origin.at, feedback) {
+                deliver(observation);
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// Byte location of the complete MU IE within the split beacon.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Region {
+    Head,
+    Tail,
+}
+
+fn mu_location(template: BeaconTemplate<'_>) -> Result<(Region, usize, Parameters), Error> {
+    let mut found = None;
+    for (region, bytes, mut offset) in [
+        (Region::Head, &template.head()[36..], 36),
+        (Region::Tail, template.tail(), 0),
+    ] {
+        for element in Elements::new(bytes) {
+            let element = element.map_err(|_| Error::Template)?;
+            if element.id == ElementId::Extension(mu_edca::EXTENSION_ID) {
+                let parameters = Parameters::from_ie(element).map_err(|_| Error::Template)?;
+                if found.replace((region, offset, parameters)).is_some() {
+                    return Err(Error::Template);
+                }
+            }
+            offset += element.payload.len()
+                + if matches!(element.id, ElementId::Extension(_)) {
+                    3
+                } else {
+                    2
+                };
+        }
+    }
+    found.ok_or(Error::Template)
+}
+
 /// Device-feedback adapter owning the existing shared AP authority, not a
 /// second parameter controller.
 ///
@@ -244,11 +396,44 @@ impl Owner {
         Ok(Self { binding, authority })
     }
 
+    /// Original physical VDEV and shared parameter owner.
+    #[must_use = "retain the original AP link binding"]
+    pub const fn binding(&self) -> Binding {
+        self.binding
+    }
+
     /// Confirmed joined beacon/physical generation, absent during uncertainty
     /// or outstanding work.
     #[must_use = "use only confirmed joined parameter state"]
     pub fn confirmed(&self) -> Option<(ap::Publication, Stamp)> {
         self.authority.confirmed()
+    }
+
+    fn capture(
+        &self,
+        ingress: Radio,
+        vif: &Snapshot,
+        serial: NonZeroU64,
+        at: Stamp,
+        feedback: Feedback,
+    ) -> Option<Observation> {
+        if self.binding.vif != vif.target
+            || ingress != vif.target.radio
+            || vif.kind != Some(Kind::Ap)
+            || vif.state.phase != Phase::Up
+            || vif.state.busy
+        {
+            return None;
+        }
+        let (base, _) = self.confirmed()?;
+        Some(Observation {
+            ingress,
+            binding: self.binding,
+            base: Some(base.generation),
+            serial,
+            at,
+            feedback,
+        })
     }
 
     /// Last committed policy, not proof of current hardware application.
@@ -309,6 +494,43 @@ impl Owner {
     /// Wrong/closed generation or nonmonotonic clock.
     pub fn validate(&mut self, publication: ap::Publication, at: Stamp) -> Result<(), Error> {
         Ok(self.authority.validate(publication, at)?)
+    }
+
+    /// Stage an exact complete MU element in a private copy of the
+    /// existing immutable AP template. Dynamic feedback never inserts or
+    /// withdraws an element, changes the TIM split, or edits unrelated IEs.
+    /// If there is a confirmed base, its complete original table (including
+    /// the update count) must match. The AP owner retains the resulting
+    /// regions through actual publication and DMA retirement.
+    ///
+    /// # Errors
+    /// Stale publication, invalid clock, foreign base template, missing,
+    /// duplicate or malformed MU IE, or disabled advertisement.
+    /// No destination bytes are changed on rejection.
+    pub fn stage_beacon(
+        &mut self,
+        publication: ap::Publication,
+        at: Stamp,
+        head: &mut [u8],
+        tail: &mut [u8],
+    ) -> Result<(), Error> {
+        let advertised = publication.advertised.ok_or(Error::Disabled)?;
+        let template = BeaconTemplate::new(head, tail).map_err(|_| Error::Template)?;
+        let (region, offset, original) = mu_location(template)?;
+        if let Some(base) = self.authority.pending_base(publication)?
+            && base.advertised != Some(original)
+        {
+            return Err(Error::Stale);
+        }
+        let mut ie = [0; mu_edca::IE_LEN];
+        advertised.encode_ie(&mut ie)?;
+        self.validate(publication, at)?;
+        let target = match region {
+            Region::Head => head,
+            Region::Tail => tail,
+        };
+        target[offset..offset + mu_edca::IE_LEN].copy_from_slice(&ie);
+        Ok(())
     }
 
     /// Finish only on the actual joined physical and immutable beacon
