@@ -191,12 +191,12 @@ impl<A: Deref<Target = Admission>> Drop for OwnedActivity<A> {
 /// wait for that worker or access the producer's resources.
 pub trait DrainWake {
     /// Notify the original pause consumer.
-    fn drained(&self);
+    fn wake_drained(&self);
 }
 
 impl<T: DrainWake + ?Sized> DrainWake for &T {
-    fn drained(&self) {
-        T::drained(self);
+    fn wake_drained(&self) {
+        T::wake_drained(self);
     }
 }
 
@@ -215,9 +215,9 @@ impl<A: AsRef<Admission> + DrainWake> Drop for NotifiedActivity<A> {
     fn drop(&mut self) {
         let admission = self.owner.as_ref();
         if core::ptr::from_ref(admission).addr() == self.identity
-            && admission.state.fetch_sub(1, Ordering::AcqRel) == PAUSED | 1
+            && admission.state.fetch_sub(1, Ordering::AcqRel) == (PAUSED | 1)
         {
-            self.owner.drained();
+            self.owner.wake_drained();
         }
     }
 }

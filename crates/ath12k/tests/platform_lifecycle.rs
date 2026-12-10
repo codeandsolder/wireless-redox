@@ -1104,7 +1104,7 @@ fn notified_producer_leases_wake_only_on_last_paused_return() -> Result<(), Stri
         }
     }
     impl DrainWake for Gate {
-        fn drained(&self) {
+        fn wake_drained(&self) {
             self.0.1.fetch_add(1, Ordering::Relaxed);
         }
     }
