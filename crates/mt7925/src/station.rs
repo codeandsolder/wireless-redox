@@ -161,7 +161,7 @@ impl Removed {
     }
 
     /// Original device boot epoch.
-    #[must_use]
+    #[must_use = "correlate the original device epoch"]
     pub const fn epoch(self) -> Epoch {
         self.epoch
     }

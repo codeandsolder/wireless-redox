@@ -138,13 +138,13 @@ pub struct Event<'a> {
 
 impl Event<'_> {
     /// Whether this event belongs to the unified unsolicited namespace.
-    #[must_use]
+    #[must_use = "select the original event namespace"]
     pub const fn unified(self) -> bool {
         self.options & 6 == 6
     }
 
     /// Whether this event belongs to the legacy unsolicited namespace.
-    #[must_use]
+    #[must_use = "select the original event namespace"]
     pub const fn legacy(self) -> bool {
         self.options & 6 == 4
     }

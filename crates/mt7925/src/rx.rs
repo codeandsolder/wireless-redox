@@ -69,13 +69,13 @@ pub struct DrainSet<T, const N: usize> {
 
 impl<T: Copy + Eq, const N: usize> DrainSet<T, N> {
     /// Empty preallocated set of original prefix owners.
-    #[must_use]
+    #[must_use = "retain the newly initialized receive owner"]
     pub const fn new() -> Self {
         Self { slots: [None; N] }
     }
 
     /// Whether this exact original identity already has a snapshot.
-    #[must_use]
+    #[must_use = "check the existing receive owner"]
     pub fn contains(&self, owner: T) -> bool {
         self.slots
             .iter()

@@ -451,7 +451,7 @@ impl TxBss {
     }
 
     /// Exact peer or interface WCID named by the acknowledged BASIC.
-    #[must_use]
+    #[must_use = "retain the exact firmware BASIC peer reference"]
     pub const fn basic_station(&self) -> Station {
         self.basic_station
     }
