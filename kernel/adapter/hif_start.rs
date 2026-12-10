@@ -560,6 +560,7 @@ enum Stage {
     WaitBound,
     Lmac,
     DfsOffload,
+    CalibrationVersion,
     WaitPublished,
     WaitEnabled,
     Runtime,
@@ -1109,6 +1110,22 @@ impl<P: htc::Protocol> Owner<P> {
                 _ => Err(EINVAL.into()),
             };
         }
+        if let Some(wireless_ath12k::wmi_calibration::State::Reported(observation)) = state
+            .controller
+            .calibration_version()
+            .map_err(Failure::Ingress)?
+        {
+            if boot
+                .observe_calibration_version(observation)
+                .map_err(Failure::Firmware)?
+            {
+                kernel::pr_info!(
+                    "Wave7 calibration-version boot={:?} report={:?}\n",
+                    observation.boot(),
+                    observation.report(),
+                );
+            }
+        }
         if state.stage == Stage::Runtime {
             state.controller.startup_state().map_err(Failure::Ingress)?;
             return Ok(Progress::Runtime);
@@ -1299,6 +1316,18 @@ impl<P: htc::Protocol> Owner<P> {
                 {
                     // Pinned stock ath12k enables offload at PDEV startup.
                     // No firmware ACK is defined for this command.
+                    return Self::stage_command(&mut state, pending, None, now());
+                }
+                state.stage = Stage::CalibrationVersion;
+                Ok(Progress::Advanced)
+            }
+            Stage::CalibrationVersion => {
+                if let Some(pending) = state
+                    .controller
+                    .prepare_calibration_version()
+                    .map_err(Failure::Prepare)?
+                {
+                    // Optional telemetry: do not wait for an unsequenced reply.
                     return Self::stage_command(&mut state, pending, None, now());
                 }
                 group.observe_runtime(self.boot(), GroupStage::Published)?;
