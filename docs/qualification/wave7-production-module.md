@@ -739,3 +739,51 @@ arm64-runtime-stack.log in worker build wr-native-20261210-0951.
 The scheduler still rejects registration of the inherited scope; the
 complete worker branch is pushed and the combined integration branch
 is separately maintained. Physical fence remains #354.
+
+## Joined pre-OFF diagnostic transport (2026-12-10)
+
+The original joined WLFW socket now supplies typed firmware diagnostic
+transactions to the physical fence via PoweredMember::diagnostic. The
+original service, boot identity and deadline are retained; ordinary
+receive and publication remain closed. Exactly one diagnostic may be
+outstanding, its exact reply must be consumed before OFF, and stale
+replies cannot satisfy another transaction. An ambiguous send or timeout
+faults the original lane rather than opening another socket or retrying
+an uncertain write. This transport does not establish physical idleness.
+
+The original #354 diagnostic command codec (295571ea, extended by
+4c2330aa) is imported rather than independently reimplemented. The
+joined-lane tests exercise the typed MLO local-enable command; actual
+ring geometry, occupancy, state-machine checks and physical fence
+qualification remain the responsibility of #354. The current #354
+source merges cleanly with the codec import.
+
+The shared QRTR retirement receive path uses the original socket's wait
+queue and remaining absolute deadline rather than a 10 ms retry loop.
+The first actual KVM guest exposed an uninterruptible wait that did not
+wake on Linux socket callbacks. The corrected interruptible wait passed
+all six guest markers: queued data, delayed wake, empty-queue deadline,
+original socket identity, unload, and guest completion. A delayed packet
+woke after about 52 ms; the empty queue waited about 108 ms for a 100 ms
+deadline. The test uses two real kernel-local QRTR sockets, not a physical
+radio or simulated socket. The retained x86 kernel has QRTR disabled in
+its configuration, so the exact pinned kernel QRTR sources were built
+as an isolated external module and loaded with the test module.
+
+Focused hosted qualification: 23/23 tests passed (8 firmware boot,
+5 diagnostic codec, 10 WLFW). The final combined ARM64 composite
+with the MLO codec compiled against the retained production OpenWrt
+kernel; 2714 measured frames, maximum 2032 bytes (2048-byte limit).
+316 kernel imports resolve uniquely in the target Module.symvers;
+the remaining __this_module is the expected final module-entry
+dependency. The composite is not a finished loadable module.
+
+Commits: c0cdb6e6, 50e68143, 51269bfa, 5dee5105, 6f63e081, e0cef74c.
+Reproduce the guest with scripts/qrtr-retirement-qualification.sh
+and the WIRELESS_REDOX_QRTR_RETIREMENT_TEST=1 Kbuild selection.
+Evidence in worker build wr-native-20261210-0951:
+diagnostic-mlo-hosted.log, diagnostic-mlo-clippy-final.log,
+arm64-mlo-combined.log, arm64-mlo-combined-stack.log,
+diagnostic-combined-imports.txt, qrtr-kernel.log, x86-qrtr-test.log,
+qrtr-guest-uninterruptible.log, qrtr-guest.log,
+qrtr-qualification-sha256.txt. No hardware lease used.
