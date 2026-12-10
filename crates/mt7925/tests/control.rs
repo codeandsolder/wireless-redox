@@ -2160,7 +2160,18 @@ fn first_association_updates_original_wcid_and_bss_without_reactivation() -> Res
 
 #[test]
 fn disconnect_retains_exact_client_basic_and_never_reopens_admission() -> Result<(), Error> {
-    for outcome in [Outcome::Accepted, Outcome::Unpublished, Outcome::Failed] {
+    for mode in [
+        ResultMode::Success,
+        ResultMode::Unpublished,
+        ResultMode::Partial,
+        ResultMode::Ambiguous,
+        ResultMode::Rejected,
+    ] {
+        let expected_outcome = match mode {
+            ResultMode::Success => Outcome::Accepted,
+            ResultMode::Unpublished => Outcome::Unpublished,
+            _ => Outcome::Failed,
+        };
         let mut registry = Registry::new(EPOCH);
         let (interface, peer) = unassociated_peer(&mut registry)?;
         let auth = registry.begin_advance(peer, StationState::Authenticated)?;
@@ -2191,10 +2202,31 @@ fn disconnect_retains_exact_client_basic_and_never_reopens_admission() -> Result
         let mut expected = original;
         expected[16] = 1;
         assert_eq!(request.bytes(), expected);
-        let requests = [request];
+        let mut disable = [0; 8];
+        let mut arp = [0; 12];
+        let target = registry.target(ticket)?;
+        let requests = [
+            control::bss_power(
+                &registry,
+                target,
+                previous.selectors,
+                wireless_mt7925::pm::BssCommand::Disable,
+                &mut disable,
+            )?,
+            control::bss_power(
+                &registry,
+                target,
+                previous.selectors,
+                wireless_mt7925::pm::BssCommand::Arp(&[]),
+                &mut arp,
+            )?,
+            request,
+        ];
         let plan = Plan::new(&registry, ticket, &requests)?;
         assert!(!plan.requires_rf_admission());
         assert!(plan.changes_bss());
+        let outcome = execute_disconnect(&plan, mode, &requests);
+        assert_eq!(outcome, expected_outcome);
         plan.complete(&mut registry, outcome)?;
         assert_eq!(registry.record(peer)?.phase, Phase::Closing);
         assert!(registry.active(EPOCH, interface.wlan).is_none());
@@ -2234,6 +2266,40 @@ fn disconnect_retains_exact_client_basic_and_never_reopens_admission() -> Result
         }
     }
     Ok(())
+}
+
+fn execute_disconnect(
+    plan: &Plan<'_>,
+    mode: ResultMode,
+    requests: &[control::Request<'_>],
+) -> Outcome {
+    let mut mock = Mock {
+        mode,
+        attempts: Vec::new(),
+        response: [0; 52],
+    };
+    let mut session = Session::new(EPOCH);
+    let mut scratch = [0; 64];
+    let mut transport = SessionTransport::new(&mut session, &mut mock, &mut scratch);
+    let outcome = plan
+        .execute(&mut transport)
+        .map_or_else(|failure| failure.outcome, |()| Outcome::Accepted);
+    let expected_ids: &[u8] = match mode {
+        ResultMode::Success => &[2, 6, 2],
+        ResultMode::Partial => &[2, 6],
+        _ => &[2],
+    };
+    assert_eq!(
+        mock.attempts
+            .iter()
+            .map(|(command, _)| *command)
+            .collect::<Vec<_>>(),
+        expected_ids
+    );
+    for ((_, payload), request) in mock.attempts.iter().zip(requests) {
+        assert_eq!(payload.as_slice(), request.bytes());
+    }
+    outcome
 }
 
 fn execute_association(plan: &Plan<'_>, mode: ResultMode) -> Outcome {

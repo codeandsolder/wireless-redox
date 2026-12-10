@@ -793,6 +793,15 @@ where
                     .tx_bss_ref(interface)
                     .map_err(mt7925_station::Failure::Registry)?
                     .ok_or(mt7925_station::Failure::Registry(StationError::Phase))?;
+                let broadcast = registry
+                    .record(bss.broadcast)
+                    .map_err(mt7925_station::Failure::Registry)?;
+                if bss.broadcast != interface
+                    && (broadcast.kind != (Kind::Broadcast { interface })
+                        || !matches!(broadcast.phase, Phase::Active | Phase::Closing))
+                {
+                    return Err(Failure::Station(StationError::Phase.into()));
+                }
                 if !matches!(
                     record.phase,
                     Phase::Active | Phase::Closing | Phase::Retired
@@ -1008,53 +1017,84 @@ where
         interface: Station,
         peer: Station,
     ) -> core::result::Result<(), Failure> {
-        use wireless_mt7925::{control, station::Operation};
+        use wireless_mt7925::station::Operation;
         self.engine.check_data_idle()?;
         let mut output = [0; 36];
         let mut disable = [0; 8];
         let mut arp = [0; 12];
         let ticket = self.stations.begin(interface, Operation::Update)?;
         let result = self.program_advance(ticket, None, |registry, target, requests| {
-            let selectors = registry
-                .tx_bss_ref(interface)?
-                .ok_or(control::Error::Target)?
-                .selectors;
-            requests
-                .push(
-                    control::bss_power(
-                        registry,
-                        target,
-                        selectors,
-                        wireless_mt7925::pm::BssCommand::Disable,
-                        &mut disable,
-                    )?,
-                    GFP_KERNEL,
-                )
-                .map_err(|_| control::Error::Storage)?;
-            requests
-                .push(
-                    control::bss_power(
-                        registry,
-                        target,
-                        selectors,
-                        wireless_mt7925::pm::BssCommand::Arp(&[]),
-                        &mut arp,
-                    )?,
-                    GFP_KERNEL,
-                )
-                .map_err(|_| control::Error::Storage)?;
-            requests
-                .push(
-                    control::disconnect_client(registry, ticket, peer, &mut output)?,
-                    GFP_KERNEL,
-                )
-                .map_err(|_| control::Error::Storage)?;
-            Ok(())
+            Self::encode_client_disconnect(
+                registry,
+                target,
+                peer,
+                requests,
+                &mut disable,
+                &mut arp,
+                &mut output,
+            )
         });
         if result.is_err() {
             self.finish_failed_advance(ticket)?;
         }
         result
+    }
+
+    #[inline(never)]
+    fn encode_client_disconnect<'a>(
+        registry: &wireless_mt7925::station::Registry,
+        target: wireless_mt7925::station::Target,
+        peer: Station,
+        requests: &mut KVVec<wireless_mt7925::control::Request<'a>>,
+        disable: &'a mut [u8],
+        arp: &'a mut [u8],
+        output: &'a mut [u8],
+    ) -> core::result::Result<(), wireless_mt7925::control::Error> {
+        use wireless_mt7925::{control, pm::BssCommand};
+        let selectors = registry
+            .tx_bss_ref(target.interface())?
+            .ok_or(control::Error::Target)?
+            .selectors;
+        Self::push_retirement_power(
+            registry,
+            target,
+            selectors,
+            BssCommand::Disable,
+            disable,
+            requests,
+        )?;
+        Self::push_retirement_power(
+            registry,
+            target,
+            selectors,
+            BssCommand::Arp(&[]),
+            arp,
+            requests,
+        )?;
+        requests
+            .push(
+                control::disconnect_client(registry, target.ticket(), peer, output)?,
+                GFP_KERNEL,
+            )
+            .map_err(|_| control::Error::Storage)
+    }
+
+    #[inline(never)]
+    fn push_retirement_power<'a>(
+        registry: &wireless_mt7925::station::Registry,
+        target: wireless_mt7925::station::Target,
+        selectors: wireless_mt7925::control::Selectors,
+        command: wireless_mt7925::pm::BssCommand<'_>,
+        output: &'a mut [u8],
+        requests: &mut KVVec<wireless_mt7925::control::Request<'a>>,
+    ) -> core::result::Result<(), wireless_mt7925::control::Error> {
+        use wireless_mt7925::control;
+        requests
+            .push(
+                control::bss_power(registry, target, selectors, command, output)?,
+                GFP_KERNEL,
+            )
+            .map_err(|_| control::Error::Storage)
     }
 
     /// Execute the exact closed peer/group removal. The original upper

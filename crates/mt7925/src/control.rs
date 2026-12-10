@@ -497,9 +497,10 @@ impl TxBss {
     }
 }
 
-/// Disconnect the original client BSS without changing channel, MAC
-/// selectors, beacon timing or peer WCID. Like the reference client
-/// disconnect, keep BASIC active but mark the connection disconnected.
+/// Disconnect the original client BSS without changing its identity.
+///
+/// Preserve channel, MAC selectors, beacon timing and peer WCID. Like the
+/// reference client disconnect, keep BASIC active but mark it disconnected.
 /// The old peer remains retained until its independent event fence.
 ///
 /// # Errors
