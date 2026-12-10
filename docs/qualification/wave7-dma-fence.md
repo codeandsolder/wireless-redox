@@ -1924,3 +1924,11 @@ shared topology correlation 512 B, REO reader 416 B and powered
 REO entry 480 B. Existing unrelated stack-limit exceptions remain
 as previously reported to #355; these results qualify only the
 changed DMA-fence paths.
+
+### RXDMA MLO host-access negative qualification (2026-12-10)
+
+Exact WBE1.4 PD1 b0074774/b007478c and PD2 d007b6a8/d007b6b8 select RXDMA MLO producer register bases 0x9427f8 and 0x942888. PD1 uses the DSP alias 0xe5000000. PD2 d0067a18..d0067a6c pairs producer engine 0x94286c with REO ingress engine 0xa38184 (ring ID 3), and 0x9428fc with 0xa38214 (ring ID 4), for pointer-fetch interval configuration. Generic MLO programming d00868f4..d00869c4 writes engine +0x74, doorbell +0x7c/+0x80 and pointer +0x84/+0x88.
+
+Experimental candidate ba9b4087 (module SHA256 9a4a194b79d2e322757183cfddddb47716751bf10f014253899eee753c7da959) attempted a host HIF read of 0x9427f8 after the previous mode-8 gate sequence. The first read caused synchronous external abort ESR 0x96000210 in ath12k_ahb_read32+0x2c/0x58, called by wave7_group_rxdma_mlo_observe+0x88/0x138. No RXDMA register value was obtained. The router rebooted. This does not constitute a DMA fence or evidence of DMA inactivity. The experimental host access has been reverted. Do not retry LMAC host MMIO in this state or assume that a valid DSP register offset is a host-accessible address.
+
+Receipt: /home/jan/build/wireless-redox/quality/physical-qualification-20261206/wave7-fence-354-20261210-rxdma-mlo (Asus). pstore.txt SHA256 ad06e46f0e95e2b435546f57778b18602603ed441805f197df86ec25d115a0e1. Boot changed from a0a58c7e-3367-47f1-b2ce-6817babc4ff1 to b916552d-0815-4b7b-b39b-0a49020f2117. Restored stock wifi7 module and AP on both bands; original config hash aa28aa73291f2f7156f67e31b4afd3a545c22f3cd88c08974a16628d307eb183 unchanged, three remoteprocs running, stock driver bound, candidate absent. Status stock-ap-restored-after-reboot-not-fenced. Hardware lease released.
