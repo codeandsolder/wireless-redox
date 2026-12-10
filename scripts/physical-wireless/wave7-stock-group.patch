@@ -17,11 +17,11 @@
 +/* Test module only; never use this path for crash recovery or partial boot. */
 +static unsigned int wave7_group_probe;
 +module_param(wave7_group_probe, uint, 0400);
-+MODULE_PARM_DESC(wave7_group_probe, "Lab: 1=observe shared retention barrier, 2=halt both host CE sets, 3=also halt idle host TCL rings, 4=halt every common UMAC host source, 5=also hold TCL aggregate halt, 6=also hold RXDMA0 gates, 7=also hold MLO gates, 8=observe normal UMAC idle request after MLO local disable, 9=hold TQM prefetch block during idle request, 10=read firmware-owned geometry after OFF and host barriers");
++MODULE_PARM_DESC(wave7_group_probe, "Lab: 1=observe shared retention barrier, 2=halt both host CE sets, 3=also halt idle host TCL rings, 4=halt every common UMAC host source, 5=also hold TCL aggregate halt, 6=also hold RXDMA0 gates, 7=also hold MLO gates, 8=observe normal UMAC idle request after MLO local disable, 9=hold TQM prefetch block during idle request, 10=read firmware-owned geometry after OFF and host barriers, 11=read firmware control immediately after OFF/join");
  
  /* protected with ath12k_hw_group_mutex */
  static struct list_head ath12k_hw_group_list = LIST_HEAD_INIT(ath12k_hw_group_list);
-@@ -2199,6 +2206,1276 @@
+@@ -2199,6 +2206,1288 @@
  	}
  }
  
@@ -29,7 +29,7 @@
 +{
 +	unsigned int i, chips = 0;
 +
-+	if ((wave7_group_probe < 1 || wave7_group_probe > 10) ||
++	if ((wave7_group_probe < 1 || wave7_group_probe > 11) ||
 +	    !of_machine_is_compatible("acer,wave7") ||
 +	    ag->num_devices != 2 || ag->num_started != 2 ||
 +	    !test_bit(ATH12K_GROUP_FLAG_REGISTERED, &ag->flags))
@@ -784,11 +784,6 @@
 +		stable, all_idle && stable, restored, poll, ktime_get_boottime_ns());
 +}
 +
-+/* Exact deployed PD1 b014d270 / PD2 d0167fec set TQM CONTROL
-+ * bit 3 before a bounded poll of prefetch counts and state machines.
-+ * Exercise only that admission bit while holding the previous barriers;
-+ * restore it before ordinary stock retirement.
-+ */
 +/* Only the already-qualified diagnostic addresses; never write via QMI. */
 +static noinline void wave7_group_fw_observe(struct ath12k_hw_group *ag,
 +                                            struct wave7_mlo_sample original[2][4])
@@ -830,6 +825,11 @@
 +		stable, ktime_get_boottime_ns());
 +}
 +
++/* Exact deployed PD1 b014d270 / PD2 d0167fec set TQM CONTROL
++ * bit 3 before a bounded poll of prefetch counts and state machines.
++ * Exercise only that admission bit while holding the previous barriers;
++ * restore it before ordinary stock retirement.
++ */
 +static noinline void wave7_group_tqm_idle_request(struct ath12k_hw_group *ag,
 +					 struct wave7_mlo_sample original[2][4])
 +{
@@ -1229,12 +1229,24 @@
 +	}
 +	pr_info("wave7-group: retained-barrier ack=%d ns=%llu\n",
 +		acknowledged, ktime_get_boottime_ns());
-+	if (acknowledged && wave7_group_probe >= 2) {
++	if (acknowledged && wave7_group_probe == 11) {
++		for (i = 0; i < 2; i++) {
++			u32 word = U32_MAX;
++			int ret = -ENODEV;
++
++			ab = ag->ab[i];
++			if (wave7_powered_mapping(ab))
++				ret = ath12k_wave7_fw_read(ab, 0xa3c000, &word);
++			pr_info("wave7-group: fw-early member=%s register=00a3c000 value=%08x result=%d ns=%llu\n",
++				dev_name(ab->dev), word, ret, ktime_get_boottime_ns());
++		}
++	}
++	if (acknowledged && wave7_group_probe >= 2 && wave7_group_probe != 11) {
 +		acknowledged = ath12k_wave7_group_ce_halt(ag);
 +		pr_info("wave7-group: ce-barrier ack=%d ns=%llu\n",
 +			acknowledged, ktime_get_boottime_ns());
 +	}
-+	if (acknowledged && wave7_group_probe >= 3) {
++	if (acknowledged && wave7_group_probe >= 3 && wave7_group_probe != 11) {
 +		unsigned int count = wave7_group_probe == 3 ? 4 :
 +			ARRAY_SIZE(wave7_host_sources);
 +
@@ -1243,17 +1255,17 @@
 +			count == 4 ? "tcl" : "source", acknowledged,
 +			ktime_get_boottime_ns());
 +	}
-+	if (acknowledged && wave7_group_probe >= 5) {
++	if (acknowledged && wave7_group_probe >= 5 && wave7_group_probe != 11) {
 +		acknowledged = ath12k_wave7_group_tcl_block_halt(ag);
 +		pr_info("wave7-group: tcl-block-barrier ack=%d ns=%llu\n",
 +			acknowledged, ktime_get_boottime_ns());
 +	}
-+	if (acknowledged && wave7_group_probe >= 6) {
++	if (acknowledged && wave7_group_probe >= 6 && wave7_group_probe != 11) {
 +		acknowledged = ath12k_wave7_group_rx_gate_halt(ag);
 +		pr_info("wave7-group: rx-gate-barrier ack=%d ns=%llu\n",
 +			acknowledged, ktime_get_boottime_ns());
 +	}
-+	if (acknowledged && wave7_group_probe >= 7) {
++	if (acknowledged && wave7_group_probe >= 7 && wave7_group_probe != 11) {
 +		mlo_attempted = true;
 +		for (i = 0; i < 2; i++)
 +			ath12k_wave7_group_idle_observe(ag->ab[i], 0);
@@ -1298,7 +1310,7 @@
  void ath12k_core_hw_group_cleanup(struct ath12k_hw_group *ag)
  {
  	struct ath12k_base *ab;
-@@ -2215,6 +3492,12 @@
+@@ -2215,6 +3504,12 @@
  	}
  
  	set_bit(ATH12K_GROUP_FLAG_UNREGISTER, &ag->flags);

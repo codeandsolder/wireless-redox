@@ -224,6 +224,17 @@ def verify(receipt, mode):
             print(f"UMAC idle request: idle={idle}, polls={poll}; request restored; not fenced")
     else:
         require("wave7-group: mlo-stage " not in logs, "unexpected MLO halt")
+    if mode == "fw-early":
+        rows = re.findall(r"wave7-group: fw-early member=(\S+) register=00a3c000 "
+                          r"value=([0-9a-f]{8}) result=(-?\d+) ns=(\d+)$", logs, re.MULTILINE)
+        require(len(rows) == 2 and {row[0] for row in rows} == MEMBERS, "missing early firmware samples")
+        for member, value, result, ns in rows:
+            require(retained < int(ns) < retire, "early firmware sample order")
+            if int(result) == 0:
+                require(int(value, 16) not in (0xffffffff, 0xdeadc0de), "unavailable early firmware register")
+            else:
+                require(int(value, 16) == 0xffffffff, "failed early read exposed value")
+        print(f"Firmware early observation: {[(m, v, r) for m,v,r,_ in rows]}; not fenced")
     events = re.findall(r"^.*?\s(\d+\.\d+): (.+)$", trace, re.MULTILINE)
     require(len(events) == entries, "missing trace lines")
     start = Decimal(one(r"\s(\d+\.\d+): tracing_mark_write: group-unbind-start$", trace))
@@ -250,7 +261,7 @@ def verify(receipt, mode):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("receipt", type=Path)
-    parser.add_argument("mode", choices=("observe", "halt", "tcl", "sources", "tcl-block", "rx-gates", "mlo", "mlo-idle", "tqm-idle", "fw-observe"))
+    parser.add_argument("mode", choices=("observe", "halt", "tcl", "sources", "tcl-block", "rx-gates", "mlo", "mlo-idle", "tqm-idle", "fw-observe", "fw-early"))
     args = parser.parse_args()
     try:
         verify(args.receipt.read_text(), args.mode)
