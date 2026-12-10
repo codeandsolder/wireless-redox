@@ -377,3 +377,7 @@ Aggregate driver 845 functions max 1952 B PASS. Aggregate adapter
 and HIF Owner::prepare (2064 B). The 2ad43f21 follow-up extracts the
 TWT extent conversion from ingress dispatch to address the integrated
 function-length lint without changing the observation or ownership.
+
+Strict Clippy passed for all four combined test targets at 2ad43f21.
+Managed sccache was used throughout; isolated worker build directories
+were removed after validation.
