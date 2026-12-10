@@ -893,3 +893,57 @@ unproven. The actual native powered-stop path is code-generated,
 not yet exercised on physical hardware. Final concrete Platform/module
 entry still requires #354's independent physical fence. No hardware
 lease used by #355 this turn.
+
+## Joined REO cache command retirement and physical topology (2026-12-10, 12:19 CET)
+
+Worker 6591190c restricts native probe to the qualified Wave7 physical
+pair before resource acquisition: IPQ5332 controller plus QCN6432
+companion, independent of probe order. The generic topology validator
+still supports other frontends; native admission does not silently
+assume that an arbitrary topology can use the Wave7 physical fence.
+The target ipq5332-acer-wave7.dts contains the corresponding controller
+and two-chip graph. Focused worker topology/lifecycle tests: 24/24.
+
+Combined integration f03b775a63deb63dc6176dd2629b2be9ef11f7e0
+incorporates #354's entire-cache wire command and actual mode-21
+receipts (f360adb0, a3272afe), preserving existing block-ack and queue
+statistics behavior. The native joined HIF path now owns the exact
+retirement command and status correlation:
+
+* REO retirement prevents ordinary staging, publishing and completion.
+  Prior queue owners remain retained, even when their exact statuses
+  have been observed. The retirement command can reuse a slot only
+  after the original source is fully consumed and the slot's old
+  status ownership is resolved.
+* The original attempt, publication time, absolute deadline and
+  terminal status are retained; timeout or a failed hardware status
+  cannot generate another publication. Private descriptor write
+  failure may retry the same uncommitted command without moving the
+  source cursor or changing its deadline.
+* Joined original Radio/HIF and command/status ring owners are used
+  directly. Both admissions are drained. Remoteproc group locking
+  covers bounded hardware accesses, not the inter-step wait.
+  A partially initiated flush cannot be bypassed by OFF.
+* The separate Owner::flush_reo operation is intentionally not called
+  by mandatory PoweredStops::halt: both actual mode-21 stock radios
+  returned execution failure (status 0x08000001, tag 287, command 1).
+  Command transport is proven, cache invalidation is not. The original
+  failure receipt is exercised by the native retirement regression.
+  No software receipt is a substitute for independent physical idle
+  and fabric isolation.
+
+Combined strict all-target/all-feature Clippy passed; 55/55 focused
+hosted tests passed in seven suites. Actual production ARM64 composite
+passed 2870 measured frames, max 2032/2048 bytes; flush_reo 528,
+command step 384 and status polling 336 bytes. All 323 external target
+kernel imports resolve uniquely; only __this_module remains. Pinned
+target inputs unchanged. Platform-adapter rebuild evidence retained
+separately. Handoff #354 comment 7583800450. Combined-only shared-source
+work is not a worker-scope bypass or a serial-validator publication.
+No physical lease used by #355; #354 physical quiescence remains the
+blocking dependency for concrete native module entry.
+
+Evidence: reo-retirement-last-hosted.log, reo-retirement-last-clippy.log,
+wave7-topology-hosted.log, arm64-reo-retirement-merged.log,
+arm64-reo-retirement-merged-stack.log, reo-retirement-imports.txt,
+arm64-topology-probe.log and its stack report.
