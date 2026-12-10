@@ -67,7 +67,6 @@ static RF_RETURN: fn(
 // operations and proof-gated release. No firmware command or IRQ is
 // activated by this composition-only witness.
 use super::{platform_irq, wave7_umac_mailbox as mailbox};
-use kernel::device::{Bound, Device as LinuxDevice};
 use wireless_ath12k::{
     htt::umac_recovery::{Acknowledgement, Observation, Setup, Start},
     platform_lifecycle::GroupDrained,
@@ -75,7 +74,7 @@ use wireless_ath12k::{
 
 #[used]
 static RECOVERY_MAILBOX_ALLOCATE: fn(
-    &LinuxDevice<Bound>,
+    &super::platform_resources::Armed,
     &platform_irq::Armed,
 ) -> Result<mailbox::Prepared> = mailbox::Prepared::allocate;
 

@@ -6,9 +6,11 @@
 #include <linux/ioport.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/of_address.h>
 #include <linux/of_graph.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
+#include <linux/string.h>
 
 /* Only unsolicited startup indications and cross-member barriers use
  * this budget. QMI transactions, HTC responses and refill retain their
@@ -44,6 +46,7 @@ struct wireless_redox_platform_info {
 int wireless_redox_platform_info(struct device *device,
 				 struct wireless_redox_platform_info *info);
 int wireless_redox_platform_dma_mask(struct device *device);
+int wireless_redox_recovery_pcie(struct device *device, u64 address);
 int wireless_redox_platform_xo_get(struct device *device, void **handle);
 void wireless_redox_platform_xo_put(void *handle);
 int wireless_redox_platform_claim(u64 base, u64 bytes);
@@ -160,6 +163,63 @@ int wireless_redox_platform_info(struct device *device,
 		return ret;
 	return wireless_redox_platform_reservation(node, "mlo-global-mem",
 						   false, &info->mlo);
+}
+
+/*
+ * The Wave7 QCN6432 is attached to a firmware-owned PCIe controller, not
+ * a Linux-enumerated endpoint. Validate the original board slot and its
+ * disabled host controller's named DBI aperture before claiming one word.
+ * Never map a live Linux PCI host's registers or guess a slot from an IRQ.
+ */
+int wireless_redox_recovery_pcie(struct device *device, u64 address)
+{
+	struct device_node *node;
+	struct resource dbi;
+	const char *status;
+	u32 slot, domain;
+	int index, ret;
+	bool found = false;
+
+	if (!dev_is_platform(device) || !device->of_node ||
+	    !of_machine_is_compatible("acer,wave7") ||
+	    !of_device_is_compatible(device->of_node, "qcom,qcn6432-wifi"))
+		return -ENODEV;
+
+	if (of_property_count_u32_elems(device->of_node, "qcom,pci_slot_id") != 1 ||
+	    of_property_read_u32(device->of_node, "qcom,pci_slot_id", &slot) ||
+	    slot != 1)
+		return -EINVAL;
+
+	for_each_compatible_node(node, NULL, "qcom,pcie-ipq5332") {
+		if (of_property_read_u32(node, "linux,pci-domain", &domain) ||
+		    domain != slot)
+			continue;
+
+		ret = -EINVAL;
+		if (found || of_device_is_available(node) ||
+		    of_property_read_string(node, "status", &status) ||
+		    strcmp(status, "disabled"))
+			goto out;
+
+		index = of_property_match_string(node, "reg-names", "dbi");
+		if (index < 0)
+			goto out;
+		ret = of_address_to_resource(node, index, &dbi);
+		if (ret)
+			goto out;
+		ret = -EINVAL;
+		if (!(dbi.flags & IORESOURCE_MEM) || dbi.end < dbi.start ||
+		    resource_size(&dbi) < 0x888 ||
+		    address < dbi.start || address - dbi.start != 0x884)
+			goto out;
+
+		found = true;
+	}
+
+	return found ? 0 : -ENODEV;
+out:
+	of_node_put(node);
+	return ret;
 }
 
 int wireless_redox_platform_dma_mask(struct device *device)

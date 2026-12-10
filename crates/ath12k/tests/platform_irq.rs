@@ -174,6 +174,7 @@ fn original_notification_masks_until_consumed_and_cannot_reopen_after_join()
     let wrong = NonZeroU32::new(110).ok_or(ce_irq::Error::Inventory)?;
     let mut io = LineIo::new(line);
     let mut gate = RecoveryGate::new(BOOT, line);
+    assert!(gate.initially_masked());
     assert!(!gate.interrupt(BOOT, line, &mut io)?);
     assert_eq!(gate.rearm(&mut io), Err(ce_irq::Error::State));
     assert_eq!(gate.mark_joined(), Err(ce_irq::Error::State));
@@ -192,6 +193,7 @@ fn original_notification_masks_until_consumed_and_cannot_reopen_after_join()
         Err(ce_irq::Error::WrongBoot)
     );
     assert!(gate.enabled());
+    assert!(!gate.initially_masked());
     assert!(gate.interrupt(BOOT, line, &mut io)?);
     assert!(gate.pending());
     assert!(!gate.interrupt(BOOT, line, &mut io)?);
@@ -202,6 +204,7 @@ fn original_notification_masks_until_consumed_and_cannot_reopen_after_join()
     gate.close(&mut io);
     gate.mark_joined()?;
     assert!(gate.joined());
+    assert!(!gate.initially_masked());
     assert_eq!(gate.rearm(&mut io), Err(ce_irq::Error::State));
     assert_eq!(gate.start(&mut io), Err(ce_irq::Error::State));
     assert!(!gate.interrupt(BOOT, line, &mut io)?);

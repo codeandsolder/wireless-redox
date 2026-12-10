@@ -100,7 +100,7 @@ impl Member {
 
     /// # Safety
     /// The original pair owner installed its process consumer, qualified
-    /// the physical source and cleared the initial pending notification.
+    /// the physical source and established the original PCIe root is powered.
     unsafe fn activate<P: htc::Protocol>(&mut self, controller: &htc::Controller<P>) -> Result {
         let Some(Mailbox::Private(private)) = self.mailbox.as_ref() else {
             return Err(EBUSY);
@@ -234,9 +234,10 @@ impl<P: htc::Protocol> Owner<P> {
             return Ok(false);
         }
         let interrupts = state.interrupts.as_ref().ok_or(EINVAL)?;
-        let private = self.0.resources.with(|resources| {
-            mailbox::Prepared::allocate(resources.bound(), interrupts)?.register(wake)
-        })?;
+        let private = self
+            .0
+            .resources
+            .with(|resources| mailbox::Prepared::allocate(resources, interrupts)?.register(wake))?;
         state.recovery = Some(Member::new(private)?);
         Ok(true)
     }
@@ -253,7 +254,7 @@ impl<P: htc::Protocol> Owner<P> {
     }
 
     /// # Safety
-    /// Both original physical routes and their source clearing have been
+    /// Both original physical routes and their powered sources have been
     /// qualified. The serialized paired process consumer is installed.
     pub(crate) unsafe fn activate_recovery(&self) -> Result {
         let mut state = self.0.state.lock();

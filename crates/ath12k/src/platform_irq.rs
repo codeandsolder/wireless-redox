@@ -281,6 +281,12 @@ impl RecoveryGate {
         Ok(())
     }
 
+    /// The original registration has never been enabled.
+    #[must_use]
+    pub fn initially_masked(&self) -> bool {
+        self.phase == RecoveryPhase::Masked
+    }
+
     /// Delivery is enabled; no notification is outstanding.
     #[must_use]
     pub fn enabled(&self) -> bool {

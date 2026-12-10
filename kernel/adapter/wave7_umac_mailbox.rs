@@ -6,7 +6,6 @@
 use core::{mem::ManuallyDrop, num::NonZeroU32, ptr};
 use kernel::{
     bindings,
-    device::{Bound, Device},
     dma::CoherentAllocation,
     prelude::*,
     sync::{Arc, lock::Lock},
@@ -23,6 +22,7 @@ use super::{
     ath12k_production::ModulePin,
     irq::{IrqSave, LinuxIo},
     platform_irq,
+    platform_resources::{self, RecoverySource},
     wlfw_group::Kick,
 };
 
@@ -117,20 +117,26 @@ impl Registration {
         }
     }
 
-    fn start(&self) -> Result {
-        self.cookie
-            .gate
-            .lock()
-            .start(&mut LinuxIo)
-            .map_err(|_| EBUSY)
+    unsafe fn start(&self, source: &RecoverySource) -> Result {
+        let mut gate = self.cookie.gate.lock();
+        if !gate.initially_masked() {
+            return Err(EBUSY);
+        }
+        // SAFETY: inherited original powered-source contract; the line
+        // remains masked and this raw gate serializes its state.
+        unsafe { source.clear()? };
+        gate.start(&mut LinuxIo).map_err(|_| EBUSY)
     }
 
-    fn rearm(&self) -> Result {
-        self.cookie
-            .gate
-            .lock()
-            .rearm(&mut LinuxIo)
-            .map_err(|_| EBUSY)
+    unsafe fn rearm(&self, source: &RecoverySource) -> Result {
+        let mut gate = self.cookie.gate.lock();
+        if !gate.pending() {
+            return Err(EBUSY);
+        }
+        // SAFETY: inherited original powered-source contract. Clear and
+        // read back the exact pending source before unmasking the line.
+        unsafe { source.clear()? };
+        gate.rearm(&mut LinuxIo).map_err(|_| EBUSY)
     }
 
     fn close(&self) {
@@ -159,6 +165,7 @@ impl Drop for Registration {
 
 /// The private original coherent region, not yet advertised to firmware.
 pub(crate) struct Prepared {
+    source: RecoverySource,
     setup: Setup,
     irq: NonZeroU32,
     allocation: CoherentAllocation<u32>,
@@ -168,14 +175,18 @@ impl Prepared {
     /// Match the exact retained physical IRQ allocation and original
     /// bound device. Initialization can roll back before publication.
     pub(crate) fn allocate(
-        device: &Device<Bound>,
+        resources: &platform_resources::Armed,
         interrupts: &platform_irq::Armed,
     ) -> Result<Self> {
-        if ptr::from_ref(device).cast::<c_void>()
-            != interrupts.device().raw().cast::<c_void>().cast_const()
+        let device = resources.bound();
+        if resources.boot() != interrupts.boot()
+            || resources.chip() != interrupts.chip()
+            || ptr::from_ref(device).cast::<c_void>()
+                != interrupts.device().raw().cast::<c_void>().cast_const()
         {
             return Err(EINVAL);
         }
+        let source = resources.recovery_source()?;
         let irq = interrupts.routing().umac_reset_irq().ok_or(ENODEV)?;
         let allocation = CoherentAllocation::<u32>::alloc_coherent(device, WORDS, GFP_KERNEL)?;
         let region = DmaRegion::new(
@@ -192,6 +203,7 @@ impl Prepared {
         // before any later transport setup doorbell can expose this region.
         unsafe { wireless_redox_dma_wmb() };
         Ok(Self {
+            source,
             setup,
             irq,
             allocation,
@@ -211,6 +223,7 @@ impl Prepared {
         let notification = Registration::new(self.setup.boot(), self.irq, wake)?;
         Ok(Registered {
             notification,
+            source: self.source,
             setup: self.setup,
             allocation: self.allocation,
         })
@@ -221,6 +234,7 @@ impl Prepared {
 /// Drop synchronously destroys the IRQ before freeing unexposed memory.
 pub(crate) struct Registered {
     notification: Registration,
+    source: RecoverySource,
     setup: Setup,
     allocation: CoherentAllocation<u32>,
 }
@@ -236,6 +250,7 @@ impl Registered {
         Armed {
             setup: self.setup,
             allocation: ManuallyDrop::new(self.allocation),
+            source: ManuallyDrop::new(self.source),
             notification: ManuallyDrop::new(self.notification),
         }
     }
@@ -247,6 +262,7 @@ impl Registered {
 pub(crate) struct Armed {
     setup: Setup,
     allocation: ManuallyDrop<CoherentAllocation<u32>>,
+    source: ManuallyDrop<RecoverySource>,
     notification: ManuallyDrop<Registration>,
 }
 
@@ -265,20 +281,24 @@ impl Armed {
     ///
     /// # Safety
     /// The platform owner has independently qualified the physical route,
-    /// cleared the original pending source, and installed its real pair
+    /// proved the original source powered, and installed its real pair
     /// process consumer. Do not enable a speculative notification route.
     pub(crate) unsafe fn start_notification(&self) -> Result {
-        self.notification.start()
+        // SAFETY: inherited powered original route contract.
+        unsafe { self.notification.start(&self.source) }
     }
 
-    /// Rearm only after handling the original notification.
+    /// Service the original pending interrupt before advancing the mailbox
+    /// protocol. Clear the dedicated source and rearm before any ACK can
+    /// allow firmware to publish the next stage.
     ///
     /// # Safety
-    /// The original physical source has been serviced and cleared, with
-    /// the required register readback. A pending notification is not a
+    /// The original physical source remains powered and this is the sole
+    /// serialized pair process consumer. A pending notification is not a
     /// proof of firmware or DMA retirement.
     pub(crate) unsafe fn rearm_notification(&self) -> Result {
-        self.notification.rearm()
+        // SAFETY: inherited powered original route contract.
+        unsafe { self.notification.rearm(&self.source) }
     }
 
     pub(crate) fn notification_pending(&self) -> bool {
@@ -400,6 +420,7 @@ impl Armed {
         // allocation. The enclosing owner cannot be dropped again.
         unsafe {
             ManuallyDrop::drop(&mut owner.notification);
+            ManuallyDrop::drop(&mut owner.source);
             ManuallyDrop::drop(&mut owner.allocation);
         }
         Ok(())
