@@ -352,6 +352,8 @@ mod hif {
         old.epoch.generation = NonZeroU64::MIN.saturating_add(1);
         let mut solicited = result(1, &body(true, 2, 2));
         solicited.data[38] = 0;
+        let mut legacy_collision = result(1, &body(false, 0, 0));
+        legacy_collision.data[38] = 4;
         let mut wrong_ring = result(1, &body(false, 0, 0));
         wrong_ring.ring = RingKind::RxData;
         link.queue.extend([
@@ -359,6 +361,7 @@ mod hif {
             solicited,
             packet(0, 4),
             wrong_ring,
+            legacy_collision,
             result(15, &body(false, 0, 0)),
             result(1, &body(true, 2, 2)),
         ]);
@@ -379,8 +382,11 @@ mod hif {
         let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
         check(owner.transition(&mut transport, false))?;
         assert_eq!(owner.state(), State::Active);
-        assert_eq!(link.events, [9, hif::EVENT, hif::EVENT]);
-        assert_eq!(link.deadlines, [3000, 3000, 3000, 3000, 3000, 3000, 3006]);
+        assert_eq!(link.events, [9, hif::EVENT, hif::EVENT, hif::EVENT]);
+        assert_eq!(
+            link.deadlines,
+            [3000, 3000, 3000, 3000, 3000, 3000, 3000, 3007]
+        );
         assert_eq!(link.writes.len(), 2);
         assert_eq!(link.writes[0].0, RingKind::TxMcu);
         assert_eq!(link.writes[0].1[34], 7);
@@ -432,7 +438,7 @@ mod hif {
                 .collect::<Vec<_>>(),
             sequences
         );
-        assert!(link.events.is_empty());
+        assert_eq!(link.events, [] as [u8; 0]);
         Ok(())
     }
 

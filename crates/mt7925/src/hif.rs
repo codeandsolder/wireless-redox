@@ -322,7 +322,7 @@ impl Owner {
         {
             return Err(Failure::Admission(Error::State));
         }
-        let result = transport.send_and_wait_mcu_event(
+        let result = transport.send_and_wait_unified_mcu_event(
             COMMAND,
             &request(self.interface, suspend),
             EVENT,

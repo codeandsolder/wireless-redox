@@ -344,7 +344,7 @@ impl<'a, L: Link> SessionTransport<'a, L> {
             .map_err(Error::Wire)
     }
 
-    /// Publish a no-reply command and consume its dedicated, sequence-echoing
+    /// Publish a unified no-reply command and consume its dedicated, sequence-echoing
     /// unsolicited event on the ordered MCU receive stream under the same
     /// exclusive session owner. Other events are dispatched normally. The caller
     /// must still fence earlier instances
@@ -353,14 +353,14 @@ impl<'a, L: Link> SessionTransport<'a, L> {
     /// # Errors
     /// Publication, timeout, malformed receive, dispatch or validation failure.
     /// After publication any failure invalidates the session.
-    pub fn send_and_wait_mcu_event<T, V>(
+    pub fn send_and_wait_unified_mcu_event<T, V>(
         &mut self,
         command: Command,
         payload: &[u8],
         event_id: u8,
         validate: impl FnOnce(Event<'_>) -> Result<T, V>,
     ) -> Result<T, EventFailure<L::Error, V>> {
-        if command == Command::FirmwareScatter {
+        if !matches!(command, Command::Unified { .. }) {
             return Err(EventFailure::Transport(Error::InvalidCommand));
         }
         let deadline = self.deadline().map_err(EventFailure::Transport)?;
@@ -392,6 +392,7 @@ impl<'a, L: Link> SessionTransport<'a, L> {
             {
                 Ingress::Event(event)
                     if event.ring == RingKind::RxMcu
+                        && event.options & 6 == 6
                         && event.id == event_id
                         && event.sequence == ticket.sequence().get() =>
                 {
