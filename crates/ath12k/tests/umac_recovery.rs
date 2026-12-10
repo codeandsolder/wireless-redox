@@ -194,7 +194,12 @@ fn pair() -> Result<(Pair, Firmware), String> {
     )
     .map_err(|e| format!("{e:?}"))?;
     Ok((
-        Pair::new(integrated, hybrid).map_err(|e| format!("{e:?}"))?,
+        Pair::new(
+            integrated,
+            hybrid,
+            core::num::NonZeroU64::new(100).ok_or("timeout")?,
+        )
+        .map_err(|e| format!("{e:?}"))?,
         Firmware::new([integrated, hybrid]),
     ))
 }
@@ -361,6 +366,235 @@ fn terminal_invalidation_never_publishes_pending_recovery_work() -> Result<(), S
     assert_eq!(pair.advance(&mut fw), Err(PairFailure::Faulted));
     assert_eq!(fw.words[0][4..8], [16, 0, 0, 0]);
     assert_eq!(fw.events, []);
-    assert!(Pair::new(fw.members[1], fw.members[0]).is_err());
+    assert!(Pair::new(fw.members[1], fw.members[0], core::num::NonZeroU64::MIN).is_err());
+    Ok(())
+}
+
+#[test]
+fn asynchronous_publication_retains_exact_starts_and_original_deadline() -> Result<(), String> {
+    for blocked in 0..2 {
+        let (mut pair, mut fw) = pair()?;
+        fw.request(1, 8);
+        fw.now_ns = 5;
+        fw.start_ready[blocked] = false;
+        assert_eq!(advance(&mut pair, &mut fw)?, PairProgress::Pending);
+        assert_eq!(pair.deadline_ns(), Some(105));
+        let published = 1 - blocked;
+        let original = fw.start_attempts[blocked];
+        let published_start = fw.start_attempts[published];
+        assert_eq!(
+            fw.events,
+            [Event::Consume(fw.members[1]), Event::Start(published_start)]
+        );
+        fw.request(published, Stage::PreReset as u32);
+        fw.now_ns = 40;
+        assert_eq!(advance(&mut pair, &mut fw)?, PairProgress::Pending);
+        assert_eq!(fw.start_attempts.last(), Some(&original));
+        assert_eq!(fw.events.len(), 2);
+        fw.start_ready[blocked] = true;
+        fw.now_ns = 60;
+        assert_eq!(advance(&mut pair, &mut fw)?, PairProgress::Started);
+        assert_eq!(pair.deadline_ns(), Some(105));
+        assert_eq!(
+            fw.events,
+            [
+                Event::Consume(fw.members[1]),
+                Event::Start(published_start),
+                Event::Start(original)
+            ]
+        );
+        fw.request(blocked, Stage::PreReset as u32);
+        assert_eq!(
+            advance(&mut pair, &mut fw)?,
+            PairProgress::StageReady(Stage::PreReset)
+        );
+        assert_eq!(fw.permits.len(), 0);
+        assert_eq!(
+            advance(&mut pair, &mut fw)?,
+            PairProgress::Acknowledged(Stage::PreReset)
+        );
+        assert_eq!(
+            fw.permits,
+            [
+                (fw.members[0], Stage::PreReset, original.serial(), 105),
+                (fw.members[1], Stage::PreReset, original.serial(), 105),
+            ]
+        );
+        assert_eq!(pair.deadline_ns(), Some(160));
+    }
+    Ok(())
+}
+
+#[test]
+fn unstable_samples_defer_without_repeating_completed_host_work() -> Result<(), String> {
+    let (mut pair, mut fw) = pair()?;
+    fw.request(0, 8);
+    fw.unstable[1] = true;
+    assert_eq!(advance(&mut pair, &mut fw)?, PairProgress::Pending);
+    assert!(fw.events.is_empty());
+    assert_eq!(pair.deadline_ns(), None);
+    fw.unstable[1] = false;
+    assert_eq!(advance(&mut pair, &mut fw)?, PairProgress::Started);
+    fw.request(0, 1);
+    fw.request(1, 1);
+    fw.unstable[0] = true;
+    assert_eq!(advance(&mut pair, &mut fw)?, PairProgress::Pending);
+    fw.unstable[0] = false;
+    assert_eq!(
+        advance(&mut pair, &mut fw)?,
+        PairProgress::StageReady(Stage::PreReset)
+    );
+    fw.events.clear();
+    fw.unstable_after_host[1] = true;
+    assert_eq!(advance(&mut pair, &mut fw)?, PairProgress::Pending);
+    assert_eq!(
+        fw.events,
+        [
+            Event::Host(fw.members[0], Stage::PreReset),
+            Event::Host(fw.members[1], Stage::PreReset)
+        ]
+    );
+    fw.unstable[1] = false;
+    assert_eq!(
+        advance(&mut pair, &mut fw)?,
+        PairProgress::Acknowledged(Stage::PreReset)
+    );
+    assert_eq!(
+        fw.events,
+        [
+            Event::Host(fw.members[0], Stage::PreReset),
+            Event::Host(fw.members[1], Stage::PreReset),
+            Event::Ack(fw.members[0], Stage::PreReset),
+            Event::Ack(fw.members[1], Stage::PreReset),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn expired_or_regressed_clock_never_replays_or_acks() -> Result<(), String> {
+    // All non-idle phases keep a bounded deadline, including final ACK
+    // consumption and backpressure. In particular a timeout during a
+    // host callback must not publish the ACK or invoke the other member.
+    for phase in 0..5 {
+        let (mut pair, mut fw) = pair()?;
+        fw.request(0, 8);
+        if phase == 0 {
+            fw.start_ready[1] = false;
+            assert_eq!(advance(&mut pair, &mut fw)?, PairProgress::Pending);
+        } else {
+            assert_eq!(advance(&mut pair, &mut fw)?, PairProgress::Started);
+            if phase >= 2 {
+                for stage in [
+                    Stage::PreReset,
+                    Stage::PostResetStart,
+                    Stage::PostResetComplete,
+                ] {
+                    for words in &mut fw.words {
+                        words[8..12].fill(0);
+                    }
+                    fw.request(0, stage as u32);
+                    fw.request(1, stage as u32);
+                    assert_eq!(
+                        advance(&mut pair, &mut fw)?,
+                        PairProgress::StageReady(stage)
+                    );
+                    if phase == 2 {
+                        break;
+                    }
+                    if phase == 3 {
+                        fw.host_delay_ns = 100;
+                        fw.events.clear();
+                        assert_eq!(pair.advance(&mut fw), Err(PairFailure::Timeout));
+                        assert_eq!(fw.events, [Event::Host(fw.members[0], stage)]);
+                        break;
+                    }
+                    assert_eq!(
+                        advance(&mut pair, &mut fw)?,
+                        PairProgress::Acknowledged(stage)
+                    );
+                }
+            }
+        }
+        if phase != 3 {
+            fw.events.clear();
+            fw.now_ns = pair.deadline_ns().ok_or("deadline")?;
+            assert_eq!(pair.advance(&mut fw), Err(PairFailure::Timeout));
+            assert!(fw.events.is_empty());
+        }
+        let count = fw.events.len();
+        assert_eq!(pair.advance(&mut fw), Err(PairFailure::Faulted));
+        assert_eq!(fw.events.len(), count);
+    }
+    let (mut pair, mut fw) = pair()?;
+    fw.now_ns = 10;
+    assert_eq!(advance(&mut pair, &mut fw)?, PairProgress::Pending);
+    fw.now_ns = 9;
+    fw.request(0, 8);
+    assert_eq!(pair.advance(&mut fw), Err(PairFailure::Clock));
+    assert!(fw.events.is_empty());
+    Ok(())
+}
+
+#[test]
+fn uncertain_second_publication_faults_without_replaying_first() -> Result<(), String> {
+    let (mut pair, mut fw) = pair()?;
+    fw.request(1, 16);
+    fw.start_ready[1] = false;
+    assert_eq!(advance(&mut pair, &mut fw)?, PairProgress::Pending);
+    let attempted = fw.start_attempts[1];
+    fw.start_ready[1] = true;
+    fw.fail = Some(Event::Start(attempted));
+    assert_eq!(
+        pair.advance(&mut fw),
+        Err(PairFailure::Backend("injected failure"))
+    );
+    assert_eq!(
+        fw.start_attempts,
+        [fw.start_attempts[0], attempted, attempted]
+    );
+    let count = fw.events.len();
+    fw.fail = None;
+    assert_eq!(pair.advance(&mut fw), Err(PairFailure::Faulted));
+    assert_eq!(fw.events.len(), count);
+    Ok(())
+}
+
+#[test]
+fn next_stage_budget_begins_before_first_ack_and_timeout_stops_second_ack() -> Result<(), String> {
+    for ack_delay in [10, 100] {
+        let (mut pair, mut fw) = pair()?;
+        fw.request(0, 8);
+        assert_eq!(advance(&mut pair, &mut fw)?, PairProgress::Started);
+        fw.request(0, 1);
+        fw.request(1, 1);
+        assert_eq!(
+            advance(&mut pair, &mut fw)?,
+            PairProgress::StageReady(Stage::PreReset)
+        );
+        fw.now_ns = 20;
+        fw.ack_delay_ns = ack_delay;
+        fw.events.clear();
+        if ack_delay == 10 {
+            assert_eq!(
+                advance(&mut pair, &mut fw)?,
+                PairProgress::Acknowledged(Stage::PreReset)
+            );
+            assert_eq!(pair.deadline_ns(), Some(120));
+            assert_eq!(fw.now_ns, 40);
+        } else {
+            assert_eq!(pair.advance(&mut fw), Err(PairFailure::Timeout));
+            assert_eq!(
+                fw.events,
+                [
+                    Event::Host(fw.members[0], Stage::PreReset),
+                    Event::Host(fw.members[1], Stage::PreReset),
+                    Event::Ack(fw.members[0], Stage::PreReset),
+                ]
+            );
+            assert_eq!(fw.words[1][4..8], [1, 0, 0, 0]);
+            assert_eq!(fw.words[1][8..12], [0; 4]);
+        }
+    }
     Ok(())
 }

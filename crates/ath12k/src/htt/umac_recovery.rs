@@ -5,6 +5,8 @@
 //! Recovery completion is not an interconnect drain. The platform must
 //! retain the original coherent allocation for the firmware incarnation.
 
+use core::num::NonZeroU64;
+
 use crate::{ce_hw::Chip, srng_hw::DmaRegion, transport::BootIdentity};
 
 /// Firmware advertisement required before recovery setup.
@@ -346,7 +348,7 @@ pub const fn initial_mailbox() -> [u8; MAILBOX_BYTES] {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Start {
     setup: Setup,
-    serial: core::num::NonZeroU64,
+    serial: NonZeroU64,
     initiation: Initiation,
     initiator: bool,
 }
@@ -360,7 +362,7 @@ impl Start {
 
     /// Non-repeating group recovery serial within these original boots.
     #[must_use = "reject duplicate recovery start publication"]
-    pub const fn serial(self) -> core::num::NonZeroU64 {
+    pub const fn serial(self) -> NonZeroU64 {
         self.serial
     }
 
@@ -373,6 +375,45 @@ impl Start {
     }
 }
 
+/// Authority for exactly one host-stage invocation on the original member.
+///
+/// Only the paired owner can construct this non-cloneable permit, after
+/// both original mailboxes request the same stage. The backend may retain
+/// progress keyed by its setup, serial and stage, not the permit itself.
+#[derive(Debug)]
+pub struct StagePermit {
+    setup: Setup,
+    serial: NonZeroU64,
+    stage: Stage,
+    deadline_ns: u64,
+}
+
+impl StagePermit {
+    /// Original published mailbox and physical boot.
+    #[must_use]
+    pub const fn setup(&self) -> Setup {
+        self.setup
+    }
+
+    /// Exact group recovery serial.
+    #[must_use]
+    pub const fn serial(&self) -> NonZeroU64 {
+        self.serial
+    }
+
+    /// Only this host operation is authorized.
+    #[must_use]
+    pub const fn stage(&self) -> Stage {
+        self.stage
+    }
+
+    /// Absolute monotonic limit; backend work must be bounded by it.
+    #[must_use]
+    pub const fn deadline_ns(&self) -> u64 {
+        self.deadline_ns
+    }
+}
+
 /// Operations on the original retained members, under the group owner's
 /// serialization.
 ///
@@ -382,11 +423,18 @@ pub trait PairOps {
     /// Backend failure, including uncertain publication or hardware state.
     type Error;
 
+    /// Current monotonic nanoseconds, from the same clock as the worker timer.
+    ///
+    /// # Errors
+    /// Clock unavailable or unrepresentable.
+    fn now_ns(&mut self) -> Result<u64, Self::Error>;
+
     /// Read the original coherent mailbox with DMA ordering.
+    /// A changing double sample is pending, not a protocol failure.
     ///
     /// # Errors
     /// Invalid or no longer owned mailbox, or failed observation.
-    fn observe(&mut self, setup: Setup) -> Result<Observation, Self::Error>;
+    fn observe(&mut self, setup: Setup) -> Result<Option<Observation>, Self::Error>;
 
     /// Revalidate the exact initiating observation, clear only its request
     /// word, and order the write before publishing either start command.
@@ -396,11 +444,13 @@ pub trait PairOps {
     fn consume_initiation(&mut self, observation: Observation) -> Result<(), Self::Error>;
 
     /// Publish this member's typed start through its original HTT/CE lane.
-    /// Success means actual CE publication, not a queued host request.
+    /// True means actual CE publication, not a queued host request.
+    /// False means known backpressure before publication; retain the exact
+    /// prepared frame and retry only this same typed start when woken.
     ///
     /// # Errors
     /// Failure or uncertain publication must fail the pair without replay.
-    fn publish_start(&mut self, start: Start) -> Result<(), Self::Error>;
+    fn publish_start(&mut self, start: Start) -> Result<bool, Self::Error>;
 
     /// Advance the actual member's host operation, returning true only
     /// once it is complete. Retain any asynchronous progress in the host
@@ -411,7 +461,7 @@ pub trait PairOps {
     ///
     /// # Errors
     /// A failed or uncertain host operation must not be acknowledged.
-    fn host_stage(&mut self, setup: Setup, stage: Stage) -> Result<bool, Self::Error>;
+    fn host_stage(&mut self, permit: &StagePermit) -> Result<bool, Self::Error>;
 
     /// Revalidate the exact stage and publish its ordered ACK/clear writes.
     /// The firmware, not the host, subsequently clears the ACK word.
@@ -425,8 +475,15 @@ pub trait PairOps {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PairPhase {
     Idle,
+    Publishing {
+        starts: [Start; 2],
+        published: [bool; 2],
+    },
     Waiting(Stage),
-    Host { stage: Stage, done: [bool; 2] },
+    Host {
+        stage: Stage,
+        done: [bool; 2],
+    },
     Finishing,
     Faulted,
 }
@@ -434,7 +491,7 @@ enum PairPhase {
 /// Progress from one serialized event-driven recovery advancement.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PairProgress {
-    /// Waiting for an indication or a host operation; no busy wait.
+    /// Waiting for an indication, stable sample, publication or host operation; no busy wait.
     Pending,
     /// Both original start commands reached CE publication.
     Started,
@@ -454,6 +511,10 @@ pub enum PairFailure<E> {
     Protocol,
     /// Recovery sequence serial exhausted.
     SerialExhausted,
+    /// Original bounded publication, stage or final acknowledgement expired.
+    Timeout,
+    /// Monotonic time regressed or the deadline cannot be represented.
+    Clock,
     /// Backend could not establish the requested operation.
     Backend(E),
     /// A prior failure has already invalidated this recovery owner.
@@ -470,6 +531,9 @@ pub struct Pair {
     members: [Setup; 2],
     phase: PairPhase,
     serial: u64,
+    timeout_ns: NonZeroU64,
+    deadline_ns: Option<u64>,
+    last_ns: Option<u64>,
 }
 
 impl Pair {
@@ -477,7 +541,9 @@ impl Pair {
     ///
     /// # Errors
     /// Both distinct device identities and exact physical chips are required.
-    pub fn new(integrated: Setup, hybrid: Setup) -> Result<Self, Error> {
+    /// The caller selects a nonzero budget based on the actual firmware's
+    /// recovery timing and schedules deadline wakes on the same clock.
+    pub fn new(integrated: Setup, hybrid: Setup, timeout_ns: NonZeroU64) -> Result<Self, Error> {
         if integrated.route().chip() != Chip::Ipq5332
             || hybrid.route().chip() != Chip::Qcn6432
             || integrated.boot().device == hybrid.boot().device
@@ -488,6 +554,9 @@ impl Pair {
             members: [integrated, hybrid],
             phase: PairPhase::Idle,
             serial: 0,
+            timeout_ns,
+            deadline_ns: None,
+            last_ns: None,
         })
     }
 
@@ -495,13 +564,43 @@ impl Pair {
     /// Retain the original memory and platform resources for terminal fencing.
     pub const fn invalidate(&mut self) {
         self.phase = PairPhase::Faulted;
+        self.deadline_ns = None;
+    }
+
+    /// Absolute deadline of the current in-flight recovery phase. The
+    /// original worker must schedule a wake at this time even without IRQs.
+    #[must_use]
+    pub const fn deadline_ns(&self) -> Option<u64> {
+        self.deadline_ns
+    }
+
+    fn clock<O: PairOps>(&mut self, ops: &mut O) -> Result<u64, PairFailure<O::Error>> {
+        let now = ops.now_ns().map_err(PairFailure::Backend)?;
+        if self.last_ns.is_some_and(|last| now < last) {
+            return Err(PairFailure::Clock);
+        }
+        self.last_ns = Some(now);
+        if self.deadline_ns.is_some_and(|deadline| now >= deadline) {
+            return Err(PairFailure::Timeout);
+        }
+        Ok(now)
+    }
+
+    fn arm<O: PairOps>(&mut self, ops: &mut O) -> Result<(), PairFailure<O::Error>> {
+        let now = self.clock(ops)?;
+        self.deadline_ns = Some(
+            now.checked_add(self.timeout_ns.get())
+                .ok_or(PairFailure::Clock)?,
+        );
+        Ok(())
     }
 
     /// Advance once when the original IRQ, host worker or timeout owner
     /// has new evidence. No retry of uncertain writes or CE publication.
     ///
     /// # Errors
-    /// Any ambiguous protocol state or backend failure permanently closes
+    /// Changing mailbox samples and known CE backpressure remain pending.
+    /// Expiry, ambiguous protocol state or backend failure permanently closes
     /// this recovery instance; only terminal lifecycle retirement may follow.
     pub fn advance<O: PairOps>(
         &mut self,
@@ -514,21 +613,31 @@ impl Pair {
         result
     }
 
-    fn observe<O: PairOps>(&self, ops: &mut O) -> Result<[Observation; 2], PairFailure<O::Error>> {
+    fn observe<O: PairOps>(
+        &mut self,
+        ops: &mut O,
+    ) -> Result<Option<[Observation; 2]>, PairFailure<O::Error>> {
+        self.clock(ops)?;
         let [a, b] = self.members;
         let a_sample = ops.observe(a).map_err(PairFailure::Backend)?;
         let b_sample = ops.observe(b).map_err(PairFailure::Backend)?;
-        if a_sample.setup != a || b_sample.setup != b {
+        self.clock(ops)?;
+        if a_sample.is_some_and(|sample| sample.setup != a)
+            || b_sample.is_some_and(|sample| sample.setup != b)
+        {
             return Err(PairFailure::Protocol);
         }
-        Ok([a_sample, b_sample])
+        Ok(a_sample.zip(b_sample).map(|(a, b)| [a, b]))
     }
 
     fn step<O: PairOps>(&mut self, ops: &mut O) -> Result<PairProgress, PairFailure<O::Error>> {
         match self.phase {
             PairPhase::Idle => self.start(ops),
+            PairPhase::Publishing { starts, published } => self.publish(ops, starts, published),
             PairPhase::Waiting(stage) => {
-                let samples = self.observe(ops)?;
+                let Some(samples) = self.observe(ops)? else {
+                    return Ok(PairProgress::Pending);
+                };
                 let mut ready = true;
                 for sample in samples {
                     match sample.state() {
@@ -552,7 +661,10 @@ impl Pair {
             PairPhase::Host { stage, done } => self.host(ops, stage, done),
             PairPhase::Finishing => {
                 let mut finished = true;
-                for sample in self.observe(ops)? {
+                let Some(samples) = self.observe(ops)? else {
+                    return Ok(PairProgress::Pending);
+                };
+                for sample in samples {
                     match sample.state() {
                         State::Idle | State::Initiate(_) => {}
                         State::AwaitingFirmware(Stage::PostResetComplete) => finished = false,
@@ -561,6 +673,7 @@ impl Pair {
                 }
                 if finished {
                     self.phase = PairPhase::Idle;
+                    self.deadline_ns = None;
                     Ok(PairProgress::Recovered)
                 } else {
                     Ok(PairProgress::Pending)
@@ -571,7 +684,9 @@ impl Pair {
     }
 
     fn start<O: PairOps>(&mut self, ops: &mut O) -> Result<PairProgress, PairFailure<O::Error>> {
-        let samples = self.observe(ops)?;
+        let Some(samples) = self.observe(ops)? else {
+            return Ok(PairProgress::Pending);
+        };
         let (initiator, initiation) = match samples.map(Observation::state) {
             [State::Idle, State::Idle] => return Ok(PairProgress::Pending),
             [State::Initiate(initiation), State::Idle] => (0, initiation),
@@ -581,22 +696,43 @@ impl Pair {
         let serial = self
             .serial
             .checked_add(1)
-            .and_then(core::num::NonZeroU64::new)
+            .and_then(NonZeroU64::new)
             .ok_or(PairFailure::SerialExhausted)?;
+        self.arm(ops)?;
         self.serial = serial.get();
         ops.consume_initiation(samples[initiator])
             .map_err(PairFailure::Backend)?;
-        for (index, setup) in self.members.into_iter().enumerate() {
-            ops.publish_start(Start {
-                setup,
-                serial,
-                initiation,
-                initiator: index == initiator,
-            })
-            .map_err(PairFailure::Backend)?;
+        let starts = core::array::from_fn(|index| Start {
+            setup: self.members[index],
+            serial,
+            initiation,
+            initiator: index == initiator,
+        });
+        self.publish(ops, starts, [false; 2])
+    }
+
+    fn publish<O: PairOps>(
+        &mut self,
+        ops: &mut O,
+        starts: [Start; 2],
+        mut published: [bool; 2],
+    ) -> Result<PairProgress, PairFailure<O::Error>> {
+        for (start, done) in starts.into_iter().zip(&mut published) {
+            if !*done {
+                self.clock(ops)?;
+                *done = ops.publish_start(start).map_err(PairFailure::Backend)?;
+            }
         }
-        self.phase = PairPhase::Waiting(Stage::PreReset);
-        Ok(PairProgress::Started)
+        self.clock(ops)?;
+        if published.into_iter().all(core::convert::identity) {
+            self.phase = PairPhase::Waiting(Stage::PreReset);
+            // Keep the original deadline: one member may already be
+            // waiting for its pre-reset ACK while its peer was blocked.
+            Ok(PairProgress::Started)
+        } else {
+            self.phase = PairPhase::Publishing { starts, published };
+            Ok(PairProgress::Pending)
+        }
     }
 
     fn host<O: PairOps>(
@@ -606,31 +742,59 @@ impl Pair {
         mut done: [bool; 2],
     ) -> Result<PairProgress, PairFailure<O::Error>> {
         // Both notifications remain pending until both host operations finish.
-        for sample in self.observe(ops)? {
+        let Some(samples) = self.observe(ops)? else {
+            return Ok(PairProgress::Pending);
+        };
+        for sample in samples {
             if sample.state() != State::Pending(stage) {
                 return Err(PairFailure::Protocol);
             }
         }
+        let serial = NonZeroU64::new(self.serial).ok_or(PairFailure::Protocol)?;
+        let deadline_ns = self.deadline_ns.ok_or(PairFailure::Protocol)?;
         for (setup, complete) in self.members.into_iter().zip(&mut done) {
             if !*complete {
-                *complete = ops.host_stage(setup, stage).map_err(PairFailure::Backend)?;
+                self.clock(ops)?;
+                *complete = ops
+                    .host_stage(&StagePermit {
+                        setup,
+                        serial,
+                        stage,
+                        deadline_ns,
+                    })
+                    .map_err(PairFailure::Backend)?;
             }
         }
+        self.clock(ops)?;
+        self.phase = PairPhase::Host { stage, done };
         if !done.into_iter().all(core::convert::identity) {
-            self.phase = PairPhase::Host { stage, done };
             return Ok(PairProgress::Pending);
         }
-        let [a, b] = self.observe(ops)?;
+        let Some([a, b]) = self.observe(ops)? else {
+            return Ok(PairProgress::Pending);
+        };
         let acknowledgements = [
             a.acknowledgement(self.members[0], stage)
                 .map_err(|_| PairFailure::Protocol)?,
             b.acknowledgement(self.members[1], stage)
                 .map_err(|_| PairFailure::Protocol)?,
         ];
+        // The first ACK can let its firmware start the next stage before
+        // the second ACK returns. Charge that time to the next phase too.
+        let next_deadline = self
+            .clock(ops)?
+            .checked_add(self.timeout_ns.get())
+            .ok_or(PairFailure::Clock)?;
         for acknowledgement in acknowledgements {
+            self.clock(ops)?;
             ops.acknowledge(acknowledgement)
                 .map_err(PairFailure::Backend)?;
         }
+        let now = self.clock(ops)?;
+        if now >= next_deadline {
+            return Err(PairFailure::Timeout);
+        }
+        self.deadline_ns = Some(next_deadline);
         self.phase = next_stage(stage).map_or(PairPhase::Finishing, PairPhase::Waiting);
         Ok(PairProgress::Acknowledged(stage))
     }
