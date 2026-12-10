@@ -1046,3 +1046,10 @@ sccache client-status endpoint timeout without changing the wrapper.
 Final production module links with 2451 audited Rust functions;
 maximum frames 1944/968/1688/1416/520 B.
 Evidence directory mt7925-control-360-20261208/mlme-notices-20261210.
+
+Final diagnostic Kbuild/modpost passed: 2444 audited functions in adapter,
+MT7925 and mac80211 objects, maxima 2008/968/1688 B. Original ABI file
+hashes match before and after. Production module SHA256
+71c05b742fecfa376ee005378d4220c35a8077aa2ec6b9e8dfaf4bf74a27f66b;
+diagnostic cc72213807d18734e7cdcdb2c211c2d6ab1b7b3cba3a1faad14bc107e3a70849.
+Both emit the existing nonallocatable .stack_sizes modpost warning.
