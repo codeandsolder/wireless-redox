@@ -422,6 +422,46 @@ impl Registry {
         self.records.iter().flatten()
     }
 
+    /// Confirm the physical station inventory is idle for replacement
+    /// of an additional client SKU constraint. The caller still joins
+    /// every TX and offchannel producer under its exclusive Port gate.
+    ///
+    /// An acknowledged disconnected infrastructure BSS and its original
+    /// global/optional broadcast owner may remain, but no other physical
+    /// station receipt (including a removed WCID) may survive.
+    /// # Errors
+    /// Foreign identity, wrong role, or any retained producer.
+    pub fn check_client_power_idle(
+        &self,
+        global: Station,
+        interface: Station,
+    ) -> Result<(), Error> {
+        use crate::control::{BssState, Connection};
+        let owner = self.record(interface)?;
+        let management = self.record(global)?;
+        if !matches!(owner.kind, Kind::Interface { .. })
+            || management.kind != Kind::Global
+            || owner.bss_profile().is_none_or(|profile| {
+                profile.state != BssState::Disconnected
+                    || profile.connection != Connection::InfrastructureStation
+            })
+        {
+            return Err(Error::Geometry);
+        }
+        if self.records_ref().any(|record| {
+            record.phase != Phase::Active
+                || match record.kind {
+                    Kind::Global => record.station != global,
+                    Kind::Interface { .. } => record.station != interface,
+                    Kind::Broadcast { interface: parent } => parent != interface,
+                    Kind::Peer { .. } => true,
+                }
+        }) {
+            return Err(Error::Dependents);
+        }
+        Ok(())
+    }
+
     /// Reserve one peer link against an active interface incarnation.
     ///
     /// # Errors
