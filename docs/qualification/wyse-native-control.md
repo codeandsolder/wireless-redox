@@ -1053,3 +1053,46 @@ hashes match before and after. Production module SHA256
 71c05b742fecfa376ee005378d4220c35a8077aa2ec6b9e8dfaf4bf74a27f66b;
 diagnostic cc72213807d18734e7cdcdb2c211c2d6ab1b7b3cba3a1faad14bc107e3a70849.
 Both emit the existing nonallocatable .stack_sizes modpost warning.
+
+### Association contention and original queue ownership (2026-12-10 10:43 Warsaw)
+
+The initial client preparation programs explicit DCF defaults, and the
+accepted association uses the original response's EDCA/WMM parameter
+table. Both are constrained by the regulatory client limits of every
+retained waveform, including firmware fallbacks. Missing parameter
+tables use PHY-specific standard defaults; malformed, duplicate or
+conflicting tables are rejected. Zero contention window encodes exponent
+zero, rather than a default sentinel. The acknowledged BSS retains
+canonical firmware windows and the original scheduler ACM mask.
+
+Initial BSS/STA/EDCA and association BSS/STA/EDCA share one original
+firmware transaction. A rejected final EDCA ACK invalidates both BSS
+configuration and the original peer WCID. Association programming joins
+the actual management source, original RF receipt, shared peer and
+scheduler queues, then native control-port policy and Installed. The
+original host endpoint still belongs to #361; its activation must
+precede Associated and SetPort. No duplicate endpoint owner was added.
+See issue #361 comment 7581706980. Native connect/authenticate/associate
+command admission remains disabled pending the full integration,
+positive installation authority, renewal and physical retirement fence.
+
+Exact source 0f5e8494fa9189d5bc18d69fa209da6901c621f7: 385 MT7925
+all-feature tests passed (46 suites, 3 existing fixture ignores);
+strict all-target/all-feature Clippy passed. Production Kbuild/modpost
+passed with the existing nonallocatable .stack_sizes warning. The
+preparation frame initially reached 2072 B; retaining the preparation on
+the heap before RF reservation and separating completion reduced the
+final production maximum to 2024 B. All five Rust objects, 2484 frames,
+maxima 2024/1064/1688/1416/520 B. Original ABI hashes unchanged.
+Production module SHA256
+38b90ee479c64a1fd39d2481ecaff121227755b8d18fc07d5476eeeab9331f5f.
+
+Actual exclusive Wyse regression, 10:41:13–10:43:18 Warsaw: exact module
+digest verified, malformed and expired installation records rejected,
+valid zero-range record accepted, passive scans on all three bands and
+140 sequence cycles passed, active scan rejected, two fault-free native
+firmware boot/bind/unbind cycles. Stock kernel, firmware, wired eno1
+and removal of the temporary installation record verified. Lease released.
+This regression does not exercise RF TX or the new association EDCA
+command on physical hardware. Evidence:
+mt7925-control-360-20261208/edca-association-20261210.
