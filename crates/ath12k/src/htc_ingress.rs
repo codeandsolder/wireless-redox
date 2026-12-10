@@ -112,6 +112,13 @@ pub enum Event {
         /// Transmit pipe to poll after dispatch.
         poll_tx_pipe: u8,
     },
+    /// Read-only echo event consumed by the original transport.
+    Echo {
+        /// Matching published receipt, absent for stale/unmatched replies.
+        receipt: Option<crate::wmi_echo::Receipt>,
+        /// Transmit pipe to poll after consumption.
+        poll_tx_pipe: u8,
+    },
     /// Calibration-version response consumed by the original transport.
     CalibrationVersion {
         /// Transmit pipe to poll after consumption.
@@ -196,7 +203,7 @@ impl Event {
             } => Self::Service {
                 endpoint,
                 service,
-                payload: Self::htc_payload_extent(payload),
+                payload: Self::htc_extent(0, payload.len()),
                 poll_tx_pipe,
             },
             Inbound::Regulatory {
@@ -205,7 +212,14 @@ impl Event {
                 poll_tx_pipe,
             } => Self::Regulatory {
                 notice,
-                payload: Self::htc_payload_extent(payload),
+                payload: Self::htc_extent(0, payload.len()),
+                poll_tx_pipe,
+            },
+            Inbound::Echo {
+                receipt,
+                poll_tx_pipe,
+            } => Self::Echo {
+                receipt,
                 poll_tx_pipe,
             },
             Inbound::CalibrationVersion { poll_tx_pipe } => {
@@ -239,10 +253,7 @@ impl Event {
             } => Self::ManagementRx {
                 radio,
                 metadata: received.metadata(),
-                frame: Extent {
-                    start: 8 + received.offset(),
-                    len: received.bytes().len(),
-                },
+                frame: Self::htc_extent(received.offset(), received.bytes().len()),
                 poll_tx_pipe,
             },
             Inbound::ManagementTx {
@@ -282,10 +293,10 @@ impl Event {
         }
     }
 
-    const fn htc_payload_extent(payload: &[u8]) -> Extent {
+    const fn htc_extent(offset: usize, len: usize) -> Extent {
         Extent {
-            start: 8,
-            len: payload.len(),
+            start: 8 + offset,
+            len,
         }
     }
 
