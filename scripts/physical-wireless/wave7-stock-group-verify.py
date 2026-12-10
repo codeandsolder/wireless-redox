@@ -53,7 +53,7 @@ def verify(receipt, mode):
     require(max(off.values()) < min(joined.values()) <= max(joined.values()) < retained < retire,
             "OFF/join/retire ordering")
     barrier = retained
-    if mode in ("halt", "tcl", "sources", "tcl-block", "rx-gates", "mlo"):
+    if mode in ("halt", "tcl", "sources", "tcl-block", "rx-gates", "mlo", "mlo-idle"):
         _, elapsed = one(r"wave7-group: ce-halt ack=1 poll=(\d+) elapsed_ns=(\d+)$", logs)
         barrier = int(one(r"wave7-group: ce-barrier ack=1 ns=(\d+)$", logs))
         require(retained < barrier < retire and 0 < int(elapsed) <= barrier - retained,
@@ -62,7 +62,7 @@ def verify(receipt, mode):
         require("wave7-group: ce-halt " not in logs and "wave7-group: ce-barrier " not in logs,
                 "unexpected CE halt in observe mode")
 
-    if mode in ("tcl", "sources", "tcl-block", "rx-gates", "mlo"):
+    if mode in ("tcl", "sources", "tcl-block", "rx-gates", "mlo", "mlo-idle"):
         stage, count = ("tcl", 4) if mode == "tcl" else ("source", 7)
         _, elapsed = one(rf"wave7-group: {stage}-halt ack=1 poll=(\d+) elapsed_ns=(\d+)$", logs)
         tcl_barrier = int(one(rf"wave7-group: {stage}-barrier ack=1 ns=(\d+)$", logs))
@@ -79,7 +79,7 @@ def verify(receipt, mode):
     else:
         require(not re.search(r"wave7-group: (?:tcl|source)-(?:halt|barrier) ", logs),
                 "unexpected host source halt")
-    if mode in ("tcl-block", "rx-gates", "mlo"):
+    if mode in ("tcl-block", "rx-gates", "mlo", "mlo-idle"):
         poll, elapsed = one(r"wave7-group: tcl-block-halt ack=1 poll=(\d+) elapsed_ns=(\d+)$", logs)
         aggregate = int(one(r"wave7-group: tcl-block-barrier ack=1 ns=(\d+)$", logs))
         require(tcl_barrier < aggregate < retire and 0 < int(elapsed) <= aggregate - tcl_barrier
@@ -96,7 +96,7 @@ def verify(receipt, mode):
                     and not ((old >> 8) & mask & ~old), "aggregate halt or original control invalid")
     else:
         require("wave7-group: tcl-block-" not in logs, "unexpected aggregate halt")
-    if mode in ("rx-gates", "mlo"):
+    if mode in ("rx-gates", "mlo", "mlo-idle"):
         stage_ends = re.findall(r"wave7-group: rx-gate-stage stage=(\d+) ack=1 ns=(\d+)$",
                                 logs, re.MULTILINE)
         require([int(stage) for stage, _ in stage_ends] == [0, 1, 2], "missing receive stage")
@@ -135,6 +135,30 @@ def verify(receipt, mode):
             begin = timestamp
         mlo = int(one(r"wave7-group: mlo-barrier ack=1 ns=(\d+)$", logs))
         require(begin < mlo < retire, "MLO barrier order")
+    elif mode == "mlo-idle":
+        stages = re.findall(r"wave7-group: mlo-stage stage=(\d+) ack=1 poll=(\d+) ns=(\d+)$",
+                            logs, re.MULTILINE)
+        require([int(stage) for stage, _, _ in stages] == [1, 2, 3], "MLO admission stages incomplete")
+        begin = rx
+        for _, poll, timestamp in stages:
+            timestamp = int(timestamp)
+            require(begin < timestamp < retire and int(poll) < 80, "MLO stage order")
+            begin = timestamp
+        idle, poll, timestamp = one(
+            r"wave7-group: idle-experiment stable=1 idle=([01]) restored=1 poll=(\d+) ns=(\d+)$", logs)
+        require(begin < int(timestamp) < retire and int(poll) <= 2000, "idle experiment order")
+        rows = re.findall(r"wave7-group: idle-request member=(\S+) ctrl=([0-9a-f]{8}) "
+                          r"signal=([0-9a-f]{8}) wbm=([0-9a-f]{8}) seq=([0-9a-f]{8}) cache=([0-9a-f]{8})$",
+                          logs, re.MULTILINE)
+        require(len(rows) == 2 and {row[0] for row in rows} == MEMBERS, "missing held request samples")
+        for _, ctrl, signal, wbm, seq, _ in rows:
+            require(int(ctrl, 16) == 0x7df, "idle request not held")
+            if idle == "1":
+                require(int(signal, 16) == 0x1f and int(wbm, 16) & 0x8000 and
+                        int(seq, 16) & 0x10, "invalid idle indication")
+        mlo = int(one(r"wave7-group: mlo-barrier ack=0 ns=(\d+)$", logs))
+        require(int(timestamp) < mlo < retire, "restored request ordering")
+        print(f"UMAC idle request: idle={idle}, polls={poll}; request restored; not fenced")
     else:
         require("wave7-group: mlo-stage " not in logs, "unexpected MLO halt")
     events = re.findall(r"^.*?\s(\d+\.\d+): (.+)$", trace, re.MULTILINE)
@@ -163,7 +187,7 @@ def verify(receipt, mode):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("receipt", type=Path)
-    parser.add_argument("mode", choices=("observe", "halt", "tcl", "sources", "tcl-block", "rx-gates", "mlo"))
+    parser.add_argument("mode", choices=("observe", "halt", "tcl", "sources", "tcl-block", "rx-gates", "mlo", "mlo-idle"))
     args = parser.parse_args()
     try:
         verify(args.receipt.read_text(), args.mode)
