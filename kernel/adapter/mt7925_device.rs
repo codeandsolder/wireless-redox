@@ -310,6 +310,79 @@ where
     pub(crate) inventory: Inventory,
 }
 
+/// Original shared topology, resolved before touching the physical station
+/// registry. The native peer lifetime was minted by this association owner.
+#[derive(Clone, Copy)]
+pub(crate) struct PeerPreparation {
+    pub(crate) interface: Station,
+    pub(crate) peer: core::num::NonZeroU64,
+    pub(crate) number: u8,
+    pub(crate) lifetime: core::num::NonZeroU64,
+    pub(crate) local: [u8; 6],
+    pub(crate) protocol: u16,
+    pub(crate) initial: wireless_mt7925::control::InitialPeer,
+}
+
+/// One native doorbell under station-operation -> association -> Core.
+/// This receipt owns no data and is consumed by the producer write.
+pub(crate) struct TxPublication<
+    'a,
+    T: Send + 'static,
+    C: Delivery<T>,
+    D: mt7925_association::Delivery,
+> {
+    context: &'a Context,
+    stations: &'a Stations<T, C>,
+    tx: &'a Tx<T, C>,
+    producer: mt7925_association::Producer<'a, T, C, D>,
+}
+
+impl<T: Send + 'static, C: Delivery<T>, D: mt7925_association::Delivery>
+    TxPublication<'_, T, C, D>
+{
+    /// The association gate is already held, so the accepted BA response
+    /// cannot race an inactivity expiry or replacement at the doorbell.
+    pub(crate) fn check_ba(&self, reply: &super::mt7925_runtime_control::ba::ActionTx) -> Result {
+        use super::mt7925_runtime_control::ba::Guard;
+        let current = match reply.guard() {
+            Guard::None => true,
+            Guard::Active(ticket) => self.producer.check_ba(ticket, false),
+            Guard::Retired(ticket) => self.producer.check_ba(ticket, true),
+        };
+        if !current {
+            return Err(Error::from_errno(
+                wireless_cfg80211::dispatch::Error::STALE.linux(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Revalidate native owners and the shared batch before the doorbell.
+    #[inline(never)]
+    pub(crate) fn publish(
+        self,
+        upper: &mut impl tx::Publication<T, Error>,
+    ) -> core::result::Result<usize, tx::Error<Error>> {
+        self.producer.with_tx(|peer| {
+            self.stations.encode(|registry| {
+                if !self.context.ready_for(registry.epoch()) || !self.context.home_tx_allowed() {
+                    return Err(tx::Error::Publication(EBUSY));
+                }
+                self.tx.publish_checked(&mut AccountPublication {
+                    upper,
+                    validate_native: |owner: &Mapped<T>| {
+                        owner
+                            .authority()
+                            .ok_or(EIO)?
+                            .check(registry, self.context.regulatory(), &mut *peer)
+                            .map_err(|_| EACCES)
+                    },
+                })
+            })
+        })
+    }
+}
+
 impl<T, C, E, D, S, F> Live<'_, T, C, E, D, S, F>
 where
     T: Send + 'static,
@@ -451,31 +524,20 @@ where
             .and_then(core::convert::identity)
     }
 
-    /// Revalidate the original prepared batch while the association and
-    /// station registry remain serialized through the producer write.
-    /// A stale owner leaves the entire batch unpublished for cancellation.
+    /// Enter both native producer gates before borrowing shared Core. The
+    /// scoped receipt cannot escape these gates or reacquire them.
     #[inline(never)]
-    pub(crate) fn publish_tx(
+    pub(crate) fn with_tx_publication<R>(
         &self,
-        upper: &mut impl tx::Publication<T, Error>,
-    ) -> core::result::Result<usize, tx::Error<Error>> {
+        operation: impl for<'gate> FnOnce(TxPublication<'gate, T, C, D>) -> R,
+    ) -> R {
         self.stations.serialize_tx(|| {
-            self.association.with_tx(|peer| {
-                self.stations.encode(|registry| {
-                    if !self.context.ready_for(registry.epoch()) || !self.context.home_tx_allowed()
-                    {
-                        return Err(tx::Error::Publication(EBUSY));
-                    }
-                    self.tx.publish_checked(&mut AccountPublication {
-                        upper,
-                        validate_native: |owner: &Mapped<T>| {
-                            owner
-                                .authority()
-                                .ok_or(EIO)?
-                                .check(registry, self.context.regulatory(), &mut *peer)
-                                .map_err(|_| EACCES)
-                        },
-                    })
+            self.association.with_producer(|producer| {
+                operation(TxPublication {
+                    context: self.context,
+                    stations: self.stations,
+                    tx: self.tx,
+                    producer,
                 })
             })
         })
@@ -509,6 +571,245 @@ where
         Ok(link)
     }
 
+    /// Prepare a fresh original management WCID and its closed data policy.
+    /// The original association peer is already reserved; unpublished
+    /// failures release only this private link, leaving the peer retryable.
+    /// Uncertain firmware commands retain the original registry/peer and
+    /// request device recovery, never recycle the numeric WCID.
+    #[inline(never)]
+    pub(crate) fn prepare_peer(
+        &mut self,
+        config: &PeerPreparation,
+        permit: wireless_mt7925::regulatory::Permit,
+    ) -> core::result::Result<wireless_mt7925::management_rx::Source, Failure> {
+        use wireless_mac80211::{
+            mlme::Admission,
+            rx_data::{Cleartext, Role},
+        };
+        use wireless_mt7925::{regulatory::Usage, rx_admission, rx_normalize};
+        if permit.channel() != config.initial.channel
+            || !matches!(permit.usage(), Usage::Client(_))
+            || !self.context.regulatory().current(permit)
+            || config.protocol < 1536
+        {
+            return Err(EACCES.into());
+        }
+        self.engine.check_data_idle()?;
+        let station = self.stations.reserve_peer(
+            config.interface,
+            config.peer,
+            config.number,
+            config.lifetime,
+        )?;
+        let link = rx_admission::Link {
+            station,
+            peer: config.peer,
+            id: config.number,
+            lifetime: config.lifetime,
+            revision: station.incarnation,
+            addresses: rx_normalize::Context {
+                local: config.local,
+                peer: config.initial.address,
+                bssid: config.initial.address,
+            },
+        };
+        let policy = rx_admission::Policy {
+            role: Role::Station,
+            four_address: false,
+            direct_link_peer: false,
+            admission: Admission::Closed,
+            protocol: config.protocol,
+            cleartext: Cleartext::Rejected,
+            offload: rx_admission::Offload {
+                translation: true,
+                tkip: rx_admission::TkipMic::Unverified,
+            },
+        };
+        if let Err(error) = self.association.attach(link, policy) {
+            if let Err(cancel) = self.stations.cancel(station) {
+                self.interface_fault(EIO);
+                return Err(cancel.into());
+            }
+            return Err(error.into());
+        }
+        if let Err(error) = self.install_initial_peer(station, config.initial, permit) {
+            self.cleanup_initial_peer(station)?;
+            return Err(error);
+        }
+        // A newly reserved slot can only be virgin in this reset-fenced
+        // epoch, or released after the previous station's physical fence.
+        // Port excludes concurrent physical operations throughout.
+        let result = unsafe { self.activate_link_after_fence(station) };
+        let result = result.and_then(|link| {
+            self.association
+                .management_source(link)
+                .ok_or_else(|| Failure::Kernel(EPIPE))
+        });
+        if result.is_err() {
+            self.interface_fault(EIO);
+        }
+        result
+    }
+
+    #[inline(never)]
+    fn install_initial_peer(
+        &mut self,
+        station: Station,
+        initial: wireless_mt7925::control::InitialPeer,
+        permit: wireless_mt7925::regulatory::Permit,
+    ) -> core::result::Result<(), Failure> {
+        use wireless_mt7925::station::Operation;
+        let mut bytes = KBox::new([[0u8; 256]; 3], GFP_KERNEL)
+            .map_err(|error| Failure::Kernel(error.into()))?;
+        let [bss, sta, edca] = &mut *bytes;
+        let ticket = self.stations.begin(station, Operation::Install)?;
+        let result = self.program_advance(ticket, Some(permit), |registry, target, requests| {
+            Self::encode_initial_bss(initial, registry, target, bss, requests)?;
+            Self::encode_initial_sta(initial, registry, target, sta, requests)?;
+            requests
+                .push(initial.contention(registry, target, edca)?, GFP_KERNEL)
+                .map_err(|_| wireless_mt7925::control::Error::Storage)
+        });
+        if result.is_err() {
+            self.finish_failed_advance(ticket)?;
+        }
+        result
+    }
+
+    #[inline(never)]
+    fn encode_initial_bss<'a>(
+        initial: wireless_mt7925::control::InitialPeer,
+        registry: &wireless_mt7925::station::Registry,
+        target: wireless_mt7925::station::Target,
+        bytes: &'a mut [u8],
+        requests: &mut KVVec<wireless_mt7925::control::Request<'a>>,
+    ) -> core::result::Result<(), wireless_mt7925::control::Error> {
+        requests
+            .push(initial.bss(registry, target, bytes)?, GFP_KERNEL)
+            .map_err(|_| wireless_mt7925::control::Error::Storage)
+    }
+
+    #[inline(never)]
+    fn encode_initial_sta<'a>(
+        initial: wireless_mt7925::control::InitialPeer,
+        registry: &wireless_mt7925::station::Registry,
+        target: wireless_mt7925::station::Target,
+        bytes: &'a mut [u8],
+        requests: &mut KVVec<wireless_mt7925::control::Request<'a>>,
+    ) -> core::result::Result<(), wireless_mt7925::control::Error> {
+        requests
+            .push(initial.station(registry, target, bytes)?, GFP_KERNEL)
+            .map_err(|_| wireless_mt7925::control::Error::Storage)
+    }
+
+    #[inline(never)]
+    fn cleanup_initial_peer(&mut self, station: Station) -> core::result::Result<(), Failure> {
+        use wireless_mt7925::station::Phase;
+        let phase = self
+            .stations
+            .encode(|registry| registry.record(station).map(|record| record.phase))
+            .map_err(mt7925_station::Failure::Registry)?;
+        if phase == Phase::Reserved {
+            let result = (|| {
+                self.association.detach(station)?;
+                self.stations.cancel(station)?;
+                Ok(())
+            })();
+            if result.is_err() {
+                self.interface_fault(EIO);
+            }
+            result
+        } else {
+            self.interface_fault(EIO);
+            Ok(())
+        }
+    }
+
+    /// Execute an original pre-key authentication/association transition
+    /// on the already installed WCID. The caller retains its MLME ticket
+    /// and keeps data admission closed until this physical acknowledgement.
+    /// No registry/association mutex is held across the firmware command.
+    #[inline(never)]
+    pub(crate) fn advance_peer<'a>(
+        &mut self,
+        station: Station,
+        next: wireless_mt7925::control::StationState,
+        permit: Option<wireless_mt7925::regulatory::Permit>,
+        encode: impl FnOnce(
+            &wireless_mt7925::station::Registry,
+            wireless_mt7925::station::Target,
+            &mut KVVec<wireless_mt7925::control::Request<'a>>,
+        ) -> core::result::Result<(), wireless_mt7925::control::Error>,
+    ) -> core::result::Result<(), Failure> {
+        self.engine.check_data_idle()?;
+        let ticket = self.stations.begin_advance(station, next)?;
+        let result = self.program_advance(ticket, permit, encode);
+        if result.is_err() {
+            self.finish_failed_advance(ticket)?;
+        }
+        result
+    }
+
+    #[inline(never)]
+    fn program_advance<'a>(
+        &self,
+        ticket: wireless_mt7925::station::Ticket,
+        permit: Option<wireless_mt7925::regulatory::Permit>,
+        encode: impl FnOnce(
+            &wireless_mt7925::station::Registry,
+            wireless_mt7925::station::Target,
+            &mut KVVec<wireless_mt7925::control::Request<'a>>,
+        ) -> core::result::Result<(), wireless_mt7925::control::Error>,
+    ) -> core::result::Result<(), Failure> {
+        // The native commands are constructed directly into one
+        // heap-owned batch. Do not copy multi-record results through a
+        // large kernel stack frame.
+        let mut requests =
+            KVVec::with_capacity(3, GFP_KERNEL).map_err(|error| Failure::Kernel(error.into()))?;
+        self.encode_advance(ticket, &mut requests, encode)
+            .map_err(mt7925_station::Failure::Control)?;
+        self.stations
+            .program(self.context, self.engine, ticket, &requests, permit)?;
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn encode_advance<'a>(
+        &self,
+        ticket: wireless_mt7925::station::Ticket,
+        requests: &mut KVVec<wireless_mt7925::control::Request<'a>>,
+        encode: impl FnOnce(
+            &wireless_mt7925::station::Registry,
+            wireless_mt7925::station::Target,
+            &mut KVVec<wireless_mt7925::control::Request<'a>>,
+        ) -> core::result::Result<(), wireless_mt7925::control::Error>,
+    ) -> core::result::Result<(), wireless_mt7925::control::Error> {
+        self.stations
+            .encode(|registry| encode(registry, registry.target(ticket)?, requests))
+    }
+
+    #[inline(never)]
+    fn finish_failed_advance(
+        &mut self,
+        ticket: wireless_mt7925::station::Ticket,
+    ) -> core::result::Result<(), Failure> {
+        use wireless_mt7925::station::Phase;
+        let (pending, phase) = self
+            .stations
+            .encode(|registry| {
+                registry
+                    .record(ticket.station())
+                    .map(|record| (record.programming(), record.phase))
+            })
+            .map_err(mt7925_station::Failure::Registry)?;
+        if pending {
+            self.stations.abort(ticket)?;
+        } else if phase == Phase::Faulted {
+            self.interface_fault(EIO);
+        }
+        Ok(())
+    }
+
     /// Program every active link and publish the exact pending host window
     /// only after the complete firmware batch acknowledged. The upper MAC
     /// serializes negotiations, and fences a previous ambiguous operation
@@ -517,11 +818,22 @@ where
     pub(crate) fn setup_rx_ba(
         &self,
         ticket: wireless_mt7925::rx_dispatch::peer::LaneTicket,
-        agreement: wireless_mac80211::rx_ba::Agreement,
+        lane: mt7925_association::Ba,
+        previous: Option<wireless_mac80211::rx_ba::Agreement>,
         links: &[wireless_mt7925::control::BaLink],
     ) -> core::result::Result<(), Failure> {
+        let agreement = lane.agreement();
+        if lane.domain().peer != ticket.peer() {
+            return Err(EINVAL.into());
+        }
         self.association.qualify_ba(ticket, agreement, links)?;
-        let lane = Association::<T, C, D>::prepare_ba(ticket.peer(), agreement)?;
+        // Replacement closes the old software window first and explicitly
+        // disables its firmware agreement while the lane remains closed.
+        // Never allow direct RX between the old and new window.
+        if let Some(previous) = previous {
+            self.association.qualify_ba(ticket, previous, links)?;
+            self.program_rx_ba(ticket, previous, links, false)?;
+        }
         self.program_rx_ba(ticket, agreement, links, true)?;
         Association::install_ba(self.association, ticket, lane).map_err(|_| EPIPE)?;
         Ok(())
@@ -583,6 +895,7 @@ where
             lease.keys(),
             operation,
             &[binding],
+            false,
         )?;
         Ok(())
     }
@@ -598,8 +911,15 @@ where
         if lease.epoch() != self.context.mailbox.epoch() {
             return Err(Failure::Kernel(EINVAL));
         }
-        self.stations
-            .program_key(self.context, self.engine, lease.keys(), operation, bindings)?;
+        let initial = lease.initial();
+        self.stations.program_key(
+            self.context,
+            self.engine,
+            lease.keys(),
+            operation,
+            bindings,
+            initial,
+        )?;
         Ok(())
     }
 }

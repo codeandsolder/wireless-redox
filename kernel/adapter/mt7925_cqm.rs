@@ -60,7 +60,7 @@ impl<E, T: Send + 'static, C: Delivery<T>> Router<E, T, C> {
 
 impl<E: Observer, T: Send + 'static, C: Delivery<T>> Events for Router<E, T, C> {
     fn event(&mut self, event: Event<'_>) -> Result {
-        if event.id != cqm::EVENT {
+        if !event.unified() || event.id != cqm::EVENT {
             return self.other.event(event);
         }
         let notice = self

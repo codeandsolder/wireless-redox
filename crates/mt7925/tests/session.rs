@@ -40,7 +40,11 @@ fn publication_and_event_routing() -> Result<(), Error> {
         Err(Error::Busy)
     );
     assert_eq!(
-        session.receive(EPOCH, &response(seq, 3))?,
+        session.receive(
+            EPOCH,
+            wireless_mt7925::pci::RingKind::RxMcu,
+            &response(seq, 3)
+        )?,
         Ingress::Unmatched
     );
     session.published(ticket)?;
@@ -49,35 +53,57 @@ fn publication_and_event_routing() -> Result<(), Error> {
     event[36] = 0x27;
     event[38] = 6;
     assert_eq!(
-        session.receive(EPOCH, &event[..43]),
+        session.receive(EPOCH, wireless_mt7925::pci::RingKind::RxMcu, &event[..43]),
         Err(Error::Wire(WireError::TruncatedResponse))
     );
-    let Ingress::Event(event) = session.receive(EPOCH, &event)? else {
+    let Ingress::Event(event) =
+        session.receive(EPOCH, wireless_mt7925::pci::RingKind::RxMcu, &event)?
+    else {
         return Err(Error::WrongTicket);
     };
     assert_eq!(event.id, 0x27);
     assert_eq!(event.payload.len(), 8);
     assert_eq!(
-        session.receive(EPOCH, &response(seq + 1, 3))?,
+        session.receive(
+            EPOCH,
+            wireless_mt7925::pci::RingKind::RxMcu,
+            &response(seq + 1, 3)
+        )?,
         Ingress::Unmatched
     );
     assert_eq!(
-        session.receive(EPOCH, &response(seq, 4))?,
+        session.receive(
+            EPOCH,
+            wireless_mt7925::pci::RingKind::RxMcu,
+            &response(seq, 4)
+        )?,
         Ingress::Unmatched
     );
     assert_eq!(
-        session.receive(EPOCH, &response(seq, 3)[..51]),
+        session.receive(
+            EPOCH,
+            wireless_mt7925::pci::RingKind::RxMcu,
+            &response(seq, 3)[..51]
+        ),
         Err(Error::Wire(WireError::TruncatedResponse))
     );
     assert_eq!(
-        session.receive(EPOCH, &response(seq, 3))?,
+        session.receive(
+            EPOCH,
+            wireless_mt7925::pci::RingKind::RxMcu,
+            &response(seq, 3)
+        )?,
         Ingress::Completed {
             ticket,
             response: Response::Status(0)
         }
     );
     assert_eq!(
-        session.receive(EPOCH, &response(seq, 3))?,
+        session.receive(
+            EPOCH,
+            wireless_mt7925::pci::RingKind::RxMcu,
+            &response(seq, 3)
+        )?,
         Ingress::Unmatched
     );
     assert_eq!(session.fail(ticket), Err(Error::WrongTicket));
@@ -96,7 +122,11 @@ fn reset_fence_and_stale_tickets() -> Result<(), Error> {
         Err(Error::RecoveryRequired)
     );
     assert_eq!(
-        session.receive(EPOCH, &response(1, 3)),
+        session.receive(
+            EPOCH,
+            wireless_mt7925::pci::RingKind::RxMcu,
+            &response(1, 3)
+        ),
         Err(Error::RecoveryRequired)
     );
     assert_eq!(session.restart_after_fence(EPOCH), Err(Error::WrongEpoch));
@@ -116,11 +146,15 @@ fn reset_fence_and_stale_tickets() -> Result<(), Error> {
     assert_eq!(session.published(ticket), Err(Error::WrongTicket));
     session.published(new)?;
     assert_eq!(
-        session.receive(EPOCH, &response(1, 3)),
+        session.receive(
+            EPOCH,
+            wireless_mt7925::pci::RingKind::RxMcu,
+            &response(1, 3)
+        ),
         Err(Error::WrongEpoch)
     );
     assert_eq!(
-        session.receive(next, &response(1, 3))?,
+        session.receive(next, wireless_mt7925::pci::RingKind::RxMcu, &response(1, 3))?,
         Ingress::Completed {
             ticket: new,
             response: Response::Status(0)
@@ -162,10 +196,13 @@ fn explicit_event_match_and_short_patch() -> Result<(), Error> {
     session.published(ticket)?;
     let mut packet = response(ticket.sequence().get(), 3);
     packet[36] = 2;
-    assert_eq!(session.receive(EPOCH, &packet)?, Ingress::Unmatched);
+    assert_eq!(
+        session.receive(EPOCH, wireless_mt7925::pci::RingKind::RxMcu, &packet)?,
+        Ingress::Unmatched
+    );
     packet[36] = 1;
     assert_eq!(
-        session.receive(EPOCH, &packet)?,
+        session.receive(EPOCH, wireless_mt7925::pci::RingKind::RxMcu, &packet)?,
         Ingress::Completed {
             ticket,
             response: Response::Status(0)
@@ -182,20 +219,78 @@ fn explicit_event_match_and_short_patch() -> Result<(), Error> {
     short[37] = ticket.sequence().get();
     short[40] = 2;
     assert_eq!(
-        session.receive(EPOCH, &short[..40]),
+        session.receive(EPOCH, wireless_mt7925::pci::RingKind::RxMcu, &short[..40]),
         Err(Error::Wire(WireError::TruncatedResponse))
     );
     short[38] = 4;
     assert_eq!(
-        session.receive(EPOCH, &short),
+        session.receive(EPOCH, wireless_mt7925::pci::RingKind::RxMcu, &short),
         Err(Error::Wire(WireError::TruncatedResponse))
     );
     short[38] = 0;
     assert_eq!(
-        session.receive(EPOCH, &short)?,
+        session.receive(EPOCH, wireless_mt7925::pci::RingKind::RxMcu, &short)?,
         Ingress::Completed {
             ticket,
             response: Response::PatchStatus(2)
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn ordered_result_requires_the_original_receive_stream() -> Result<(), Error> {
+    use wireless_mt7925::pci::RingKind;
+    let mut session = Session::new(EPOCH);
+    let mut header = [0; 48];
+    let ticket = session.prepare(CMD, Reply::UnifiedMcuResult, 4, &mut header)?;
+    session.published(ticket)?;
+    let seq = ticket.sequence().get();
+    let mut legacy_collision = response(seq, 3);
+    legacy_collision[38] = 0;
+    assert_eq!(
+        session.receive(EPOCH, RingKind::RxMcu, &legacy_collision)?,
+        Ingress::Unmatched
+    );
+    assert!(!session.is_idle());
+    assert_eq!(
+        session.receive(EPOCH, RingKind::RxData, &response(seq, 4))?,
+        Ingress::Unmatched
+    );
+    let mut event = response(seq, 3);
+    event[36] = 0x0e;
+    event[38] = 6;
+    let Ingress::Event(event) = session.receive(EPOCH, RingKind::RxData, &event)? else {
+        return Err(Error::WrongTicket);
+    };
+    assert_eq!(event.ring, RingKind::RxData);
+    assert_eq!(
+        session.receive(EPOCH, RingKind::RxData, &response(seq, 3)),
+        Err(Error::WrongRing)
+    );
+    assert!(!session.is_idle());
+    assert_eq!(
+        session.receive(EPOCH, RingKind::TxMcu, &response(seq, 3)),
+        Err(Error::WrongRing)
+    );
+    assert_eq!(
+        session.receive(EPOCH, RingKind::RxMcu, &response(seq, 3))?,
+        Ingress::Completed {
+            ticket,
+            response: Response::Status(0)
+        }
+    );
+    let other = session.prepare(CMD, Reply::UnifiedResult, 0, &mut header)?;
+    session.published(other)?;
+    assert_eq!(
+        session.receive(
+            EPOCH,
+            RingKind::RxData,
+            &response(other.sequence().get(), 3)
+        )?,
+        Ingress::Completed {
+            ticket: other,
+            response: Response::Status(0)
         }
     );
     Ok(())

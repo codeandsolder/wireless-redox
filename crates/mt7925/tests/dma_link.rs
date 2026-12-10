@@ -192,6 +192,7 @@ impl Platform for Mock {
         self.clock += 1;
         Ok(Some(Received {
             epoch: EPOCH,
+            ring: wireless_mt7925::pci::RingKind::RxMcu,
             len: if matches!(cid, 7 | 0x10) { 41 } else { 44 },
         }))
     }

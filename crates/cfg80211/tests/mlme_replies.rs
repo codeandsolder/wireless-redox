@@ -446,3 +446,20 @@ fn fils_failed_connect_never_exports_keys_and_debug_redacts_scratch() -> Test {
     );
     Ok(())
 }
+
+#[test]
+fn association_comeback_preserves_wire_time_units_and_peer() -> Test {
+    let mlme = interface()?;
+    let interval = 0x1234_5678u32;
+    let mut output = [0xaa; 256];
+    let mut expected = header(mlme, u::NL80211_CMD_ASSOC_COMEBACK)?;
+    attr(&mut expected, u::NL80211_ATTR_MAC, &PEER)?;
+    attr(
+        &mut expected,
+        u::NL80211_ATTR_TIMEOUT,
+        &interval.to_ne_bytes(),
+    )?;
+    let event = check(mlme.comeback(PEER, interval, Encoding::new(&mut output, 0, false)))?;
+    multicast(event);
+    assert_message(&output[..event.length], &expected)
+}

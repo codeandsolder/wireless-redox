@@ -16,8 +16,8 @@ use wireless_ieee80211::channel::{Band, Channel};
 
 use super::geometry::{ChannelDef, Error, Width};
 use super::policy::{
-    Admission, DfsRegion, NetworkEvidence, Operation, Policy, PolicyProvider, PowerClass,
-    RadioChannel, Request, Resolved, Restrictions,
+    Admission, DfsRegion, Evaluation, EvaluationOperation, NetworkEvidence, Operation, Phy, Policy,
+    PolicyProvider, PowerClass, PowerEvidence, RadioChannel, Request, Resolved, Restrictions,
 };
 
 /// DFS availability of a physical subchannel. Time is monotonic milliseconds
@@ -95,6 +95,21 @@ impl NetworkGrant {
     pub const fn evidence(self) -> NetworkEvidence {
         self.evidence
     }
+}
+
+/// One possible client waveform, including firmware rate/width fallback.
+/// The network authorization is supplied by the transaction, not by each
+/// individual waveform.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ClientWaveform {
+    /// Actual occupied channel definition.
+    pub channel: ChannelDef,
+    /// Exact PHY class.
+    pub phy: Phy,
+    /// Qualified board waveform power evidence.
+    pub power: PowerEvidence,
+    /// Requested absolute monotonic expiry.
+    pub expires_ms: u64,
 }
 
 /// Caller-owned network grant storage.
@@ -429,6 +444,16 @@ impl<P: PolicyProvider> Owner<'_, P> {
         now: u64,
     ) -> Result<NetworkGrant, Error> {
         self.advance(now)?;
+        let index = self.network_slot(evidence, now)?;
+        let grant = NetworkGrant {
+            identity: self.next_ticket(index)?,
+            evidence,
+        };
+        self.networks.get_mut(index).ok_or(Error::Capacity)?.0 = Some(grant);
+        Ok(grant)
+    }
+
+    fn network_slot(&self, evidence: NetworkEvidence, now: u64) -> Result<usize, Error> {
         if self.state.closed
             || !self.state.policy_open
             || now >= self.state.policy.policy().expires_ms
@@ -448,12 +473,212 @@ impl<P: PolicyProvider> Owner<'_, P> {
             .iter()
             .position(|slot| slot.0.is_none_or(|old| old.evidence.expires_ms <= now))
             .ok_or(Error::Capacity)?;
-        let grant = NetworkGrant {
-            identity: self.next_ticket(index)?,
-            evidence,
+        Ok(index)
+    }
+
+    /// Qualify a prospective client waveform for candidate ranking without
+    /// installing a network or allocating any producer identity. The result
+    /// is a policy observation only; the actual reservation must repeat the
+    /// checks before publication under the same authoritative owner.
+    ///
+    /// # Errors
+    /// Same RF, DFS, power and channel conflicts as actual client admission.
+    pub fn preview_client(
+        &mut self,
+        evidence: NetworkEvidence,
+        waveform: ClientWaveform,
+        now: u64,
+    ) -> Result<Admission, Error> {
+        self.advance(now)?;
+        self.network_slot(evidence, now)?;
+        if self.state.retune.is_some()
+            || self
+                .grants
+                .iter()
+                .filter_map(|slot| slot.0.as_ref())
+                .any(|active| {
+                    !active.live(now)
+                        || active.grant.context.channel != evidence.channel
+                        || matches!(active.cac, CacState::Reserved | CacState::Started(_))
+                })
+        {
+            return Err(Error::Busy);
+        }
+        if !self.grants.iter().any(|slot| slot.0.is_none()) {
+            return Err(Error::Capacity);
+        }
+        let request = Evaluation {
+            channel: waveform.channel,
+            operation: EvaluationOperation::Client(evidence),
+            phy: waveform.phy,
+            power: Some(waveform.power),
+            expires_ms: waveform.expires_ms,
         };
-        self.networks.get_mut(index).ok_or(Error::Capacity)?.0 = Some(grant);
-        Ok(grant)
+        let resolved = self.state.policy.policy().resolve(request, now)?;
+        self.check_dfs(request, resolved)?;
+        Ok(resolved.admission)
+    }
+
+    /// Reserve a fresh network and its complete set of client waveforms
+    /// as one private transaction. The first waveform establishes the
+    /// tuning context (unless an existing compatible owner supplies it).
+    /// Subsequent waveforms must fit that context. No physical producer
+    /// can observe a partially reserved set under the caller's owner lock.
+    ///
+    /// The caller provides one initially empty output slot per waveform.
+    /// On any error all new reservations and the new network are removed;
+    /// pre-existing producers, network grants and DFS history are untouched.
+    /// Consumed serial identities are deliberately never reused.
+    ///
+    /// # Errors
+    /// Empty/mismatched/nonempty output, duplicate waveform, incompatible
+    /// network or channel, policy/DFS/power denial, expiry or capacity.
+    #[inline(never)]
+    pub fn reserve_client_set(
+        &mut self,
+        evidence: NetworkEvidence,
+        waveforms: &[ClientWaveform],
+        output: &mut [Option<Grant>],
+        now: u64,
+    ) -> Result<NetworkGrant, Error> {
+        if waveforms.is_empty()
+            || waveforms.len() != output.len()
+            || output.iter().any(Option::is_some)
+            || waveforms.iter().enumerate().any(|(i, waveform)| {
+                waveforms[..i]
+                    .iter()
+                    .any(|old| old.channel == waveform.channel && old.phy == waveform.phy)
+            })
+        {
+            return Err(Error::Evidence);
+        }
+        let previous = self
+            .networks
+            .iter()
+            .find(|slot| slot.0.is_none_or(|old| old.evidence.expires_ms <= now))
+            .copied();
+        let network = self.authorize_network(evidence, now)?;
+        for (waveform, slot) in waveforms.iter().zip(output.iter_mut()) {
+            match self.request(
+                Request {
+                    channel: waveform.channel,
+                    operation: Operation::Client(network),
+                    phy: waveform.phy,
+                    power: Some(waveform.power),
+                    expires_ms: waveform.expires_ms,
+                },
+                now,
+            ) {
+                Ok(grant) => *slot = Some(grant),
+                Err(error) => {
+                    // Only this fresh, private Client network can occur in
+                    // these slots. Client reservations never own a radar
+                    // monitor or durable DFS exposure. No physical drain
+                    // or credit mutation is necessary for this rollback.
+                    for grant in output.iter_mut().filter_map(Option::take) {
+                        self.grants[grant.ticket.index].0 = None;
+                    }
+                    self.networks[network.identity.index].0 = previous.and_then(|slot| slot.0);
+                    return Err(error);
+                }
+            }
+        }
+        Ok(network)
+    }
+
+    fn check_client_set(
+        &self,
+        network: NetworkGrant,
+        grants: &[Option<Grant>],
+    ) -> Result<(), Error> {
+        if grants.is_empty() {
+            return Err(Error::Evidence);
+        }
+        for (i, grant) in grants.iter().enumerate() {
+            let grant = grant.ok_or(Error::Stale)?;
+            let record = self.record(grant.ticket)?;
+            if record.grant.request.operation != Operation::Client(network)
+                || grants[..i]
+                    .iter()
+                    .flatten()
+                    .any(|old| old.ticket == grant.ticket)
+            {
+                return Err(Error::Stale);
+            }
+        }
+        // A later independently added waveform still belongs to the same
+        // network. Do not silently release it or withdraw its authority.
+        if self
+            .grants
+            .iter()
+            .filter_map(|slot| slot.0.as_ref())
+            .any(|record| {
+                record.grant.request.operation == Operation::Client(network)
+                    && !grants
+                        .iter()
+                        .flatten()
+                        .any(|grant| grant.ticket == record.grant.ticket)
+            })
+        {
+            return Err(Error::Busy);
+        }
+        Ok(())
+    }
+
+    /// Withdraw this exact client set atomically, retaining its original
+    /// producer reservations until physical drain. A replaced network
+    /// slot is left intact. Repeated revocation of the same retained
+    /// producer set is harmless.
+    /// # Errors
+    /// Missing, duplicate, foreign or incomplete tickets, or time rollback.
+    pub fn revoke_client_set(
+        &mut self,
+        network: NetworkGrant,
+        grants: &[Option<Grant>],
+        now: u64,
+    ) -> Result<(), Error> {
+        self.advance(now)?;
+        self.check_client_set(network, grants)?;
+        for grant in grants.iter().flatten() {
+            if let Some(record) = self.grants[grant.ticket.index].0.as_mut() {
+                record.revoked = true;
+            }
+        }
+        if let Some(slot) = self.networks.get_mut(network.identity.index)
+            && slot.0 == Some(network)
+        {
+            slot.0 = None;
+        }
+        Ok(())
+    }
+
+    /// Retire the exact complete client set after the physical owner has
+    /// joined every producer, or before any producer was published.
+    /// Admission should be withdrawn before draining a live set. Expiry,
+    /// prior withdrawal, or reuse of the network slot does not prevent
+    /// joining the original grant tickets; a replacement is never removed.
+    ///
+    /// # Errors
+    /// Missing, duplicate, foreign or incomplete tickets, or time rollback.
+    /// Failure preserves every original reservation and caller slot.
+    #[inline(never)]
+    pub fn release_client_set_after_drain(
+        &mut self,
+        network: NetworkGrant,
+        grants: &mut [Option<Grant>],
+        now: u64,
+    ) -> Result<(), Error> {
+        self.advance(now)?;
+        self.check_client_set(network, grants)?;
+        for grant in grants.iter_mut().filter_map(Option::take) {
+            self.grants[grant.ticket.index].0 = None;
+        }
+        if let Some(slot) = self.networks.get_mut(network.identity.index)
+            && slot.0 == Some(network)
+        {
+            slot.0 = None;
+        }
+        Ok(())
     }
 
     /// Withdraw an exact MLME authorization. Existing producers become
@@ -477,14 +702,14 @@ impl<P: PolicyProvider> Owner<'_, P> {
         Ok(())
     }
 
-    fn check_dfs(&self, request: Request, resolved: Resolved) -> Result<(), Error> {
+    fn check_dfs(&self, request: Evaluation, resolved: Resolved) -> Result<(), Error> {
         let dfs_mask = resolved.dfs_mask;
-        let initiating = matches!(request.operation, Operation::Initiate(_));
-        let cac = matches!(request.operation, Operation::Cac(_));
+        let initiating = matches!(request.operation, EvaluationOperation::Initiate(_));
+        let cac = matches!(request.operation, EvaluationOperation::Cac(_));
         if cac && dfs_mask == 0 {
             return Err(Error::Dfs);
         }
-        if matches!(request.operation, Operation::Listen(_)) {
+        if matches!(request.operation, EvaluationOperation::Listen(_)) {
             return Ok(());
         }
         for (i, sub) in request.channel.subchannels().enumerate() {
@@ -515,6 +740,7 @@ impl<P: PolicyProvider> Owner<'_, P> {
         Ok(())
     }
 
+    #[inline(never)]
     fn resolve_request(&self, request: Request, now: u64) -> Result<Resolved, Error> {
         if self.state.closed || !self.state.policy_open {
             return Err(Error::Policy);
@@ -528,8 +754,9 @@ impl<P: PolicyProvider> Owner<'_, P> {
             return Err(Error::Stale);
         }
         let policy = self.state.policy.policy();
-        let resolved = policy.resolve(request, now)?;
-        self.check_dfs(request, resolved)?;
+        let evaluation = request.into();
+        let resolved = policy.resolve(evaluation, now)?;
+        self.check_dfs(evaluation, resolved)?;
         Ok(resolved)
     }
 
@@ -657,7 +884,7 @@ impl<P: PolicyProvider> Owner<'_, P> {
             return Err(Error::Dfs);
         }
         self.check_dfs(
-            record.grant.request,
+            record.grant.request.into(),
             Resolved {
                 admission: record.grant.admission,
                 dfs_mask: record.dfs_mask,
