@@ -1,0 +1,45 @@
+--- a/capture.c
++++ b/capture.c
+@@ -453,0 +454 @@
++        u64 generation = atomic64_read(&pair_generation);
+@@ -484 +485,6 @@
+-        usleep_range(200, 400);
++        if (lean_capture() && event_admission)
++            wait_event_hrtimeout(pair_wait,
++                atomic64_read(&pair_generation) != generation ||
++                kthread_should_stop(), ns_to_ktime(400000));
++        else
++            usleep_range(200, 400);
+--- a/native_probe.h
++++ b/native_probe.h
+@@ -4,0 +5 @@
++#include <linux/wait.h>
+@@ -48,0 +50,16 @@
++static bool event_admission;
++module_param(event_admission, bool, 0400);
++static atomic64_t pair_generation = ATOMIC64_INIT(0);
++static DECLARE_WAIT_QUEUE_HEAD(pair_wait);
++
++/* RX probe context never sleeps. Publish pair completion under the same
++ * lock as the records; wake the sampler only after releasing the lock.
++ * No event is a proof of physical readiness or unique admission. */
++static bool pair_completed_locked(u8 rxv)
++{
++    if (!event_admission || pairs[rxv].frames != 1 || pairs[rxv].reports != 1)
++        return false;
++    atomic64_inc(&pair_generation);
++    return true;
++}
++
+@@ -169,0 +187 @@
++    bool wake;
+@@ -193,0 +212 @@
++        wake = pair_completed_locked(rxv);
+@@ -194,0 +214,2 @@
++        if (wake)
++            wake_up(&pair_wait);
+@@ -226,0 +248 @@
++    wake = pair_completed_locked(rxv);
+@@ -227,0 +250,2 @@
++    if (wake)
++        wake_up(&pair_wait);

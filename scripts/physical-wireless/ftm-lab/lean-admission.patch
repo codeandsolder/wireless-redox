@@ -1,0 +1,77 @@
+--- a/capture.c
++++ b/capture.c
+@@ -37 +37,2 @@
+-#define MAX_SAMPLES 640
++#define FULL_SAMPLES 640
++#define MAX_SAMPLES 2048
+@@ -217,0 +219,20 @@
++static bool lean_admission;
++module_param(lean_admission, bool, 0400);
++static bool lean_capture(void)
++{
++    return lean_admission && native_measure && native_repeat == 7;
++}
++
++/* Snapshot words omitted by the lean path remain zero, not observations.
++ * Keep every input used in route admission, table/PHY capture and replay.
++ * No active-route or latch transition is inferred from omitted registers. */
++static bool admission_ram_word(unsigned int i)
++{
++    return i == 0 || i == 1 || i == 20 || i == 30 || i == 31 || i == 42 || i == 47;
++}
++
++static bool admission_engine_word(unsigned int i)
++{
++    return i == 27 || i == 28 || i == 29 || i == 43;
++}
++
+@@ -230,0 +252,2 @@
++        if (lean_capture() && !admission_ram_word(i))
++            continue;
+@@ -238,0 +262,7 @@
++    /* Route setup needs session state even if the latch is not ready.
++     * On the lean path, skip expensive PHY reads until the exact host
++     * route and held ready indication have both been observed. */
++    if (lean_capture() &&
++        (le32_to_cpu(t->out->words[114]) != 0xd001 ||
++         le32_to_cpu(t->out->words[112]) >> 28 != 15))
++        goto capture_status;
+@@ -248,0 +279 @@
++    if (!lean_capture()) {
+@@ -257,0 +289 @@
++    }
+@@ -267,0 +300 @@
++capture_status:
+@@ -270,0 +304,5 @@
++        if (lean_capture() &&
++            (!admission_engine_word(i) ||
++             le32_to_cpu(t->out->words[112]) >> 28 != 15 ||
++             le32_to_cpu(t->out->words[114]) != 0xd001))
++            continue;
+@@ -413,2 +451,3 @@
+-    unsigned int n;
+-    for (n = 0; n < MAX_SAMPLES && !kthread_should_stop(); ++n) {
++    unsigned int n, limit = lean_capture() ? MAX_SAMPLES : FULL_SAMPLES;
++    bool idle = false;
++    for (n = 0; n < limit && !kthread_should_stop(); ++n) {
+@@ -422,0 +462,14 @@
++        /* The faster snapshot cannot use a fixed sample count as a
++         * substitute for exchange retirement. Require the exact idle
++         * state on both observations and the original route on both
++         * reads, after an actual host-route transition. */
++        if (lean_capture() && route_changed && !native_pending &&
++            le32_to_cpu(t.out->words[0]) == 1 &&
++            le32_to_cpu(t.out->words[30]) == 1 &&
++            le32_to_cpu(t.out->words[48]) == 0xd803 &&
++            le32_to_cpu(t.out->words[53]) == 0xd803 &&
++            le32_to_cpu(t.out->words[112]) >> 28 != 15 &&
++            le32_to_cpu(t.out->words[113]) >> 28 != 15) {
++            idle = true;
++            break;
++        }
+@@ -427,0 +481,2 @@
++            if (lean_capture())
++                continue;
+@@ -430,0 +486,2 @@
++    if (lean_capture() && !idle && !sample_error)
++        sample_error = -ETIMEDOUT;
