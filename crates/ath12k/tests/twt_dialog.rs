@@ -10,7 +10,7 @@ use wireless_ath12k::{
     transport::{BootIdentity, Radio, VifTarget},
     twt_dialog::{
         Ack, Add, Binding, Command, Dialog, Error, Event, NextTwt, Notification, Operation,
-        Parameters, Prepared, Protection, RadioCommand, RadioEvent, Role,
+        Parameters, Prepared, Protection, RadioCommand, RadioEvent, RadioPolicy, Role,
     },
     wmi::{Message, Services},
     wmi_assoc::{Association, MAX_BYTES},
@@ -158,7 +158,34 @@ fn other_stock_commands_preserve_extension_words() -> TestResult {
         expected.extend(tail);
         assert_eq!(words(&dst[..len]), expected);
     }
-    let policy = core::array::from_fn(|i| u32::try_from(i).unwrap_or_default() + 100);
+    Ok(())
+}
+
+const fn radio_policy() -> RadioPolicy {
+    RadioPolicy {
+        sta_config_timer_ms: 100,
+        mbss_support: true,
+        default_slot_size: 102,
+        congestion_setup: 3,
+        congestion_teardown: 4,
+        congestion_critical: 5,
+        interference_teardown: 6,
+        interference_setup: 7,
+        min_stations_setup: 108,
+        min_stations_teardown: 109,
+        broadcast_multicast_slots: 10,
+        min_twt_slots: 111,
+        max_twt_stations: 112,
+        mode_check_interval: 113,
+        add_station_slot_interval: 114,
+        remove_station_slot_interval: 115,
+    }
+}
+
+#[test]
+fn radio_commands_encode_named_policy_fields() -> TestResult {
+    let mut dst = [0x55; 96];
+    let policy = radio_policy();
     let len = checked(
         RadioCommand::Enable {
             policy,
@@ -167,7 +194,9 @@ fn other_stock_commands_preserve_extension_words() -> TestResult {
         .encode(3, &mut dst),
     )?;
     let mut expected = vec![0x3e001, 0x02d5_0048, 3];
-    expected.extend(100..116);
+    expected.extend([
+        100, 1, 102, 3, 4, 5, 6, 7, 108, 109, 10, 111, 112, 113, 114, 115,
+    ]);
     expected.push(0x69);
     assert_eq!(words(&dst[..len]), expected);
     let len = checked(
@@ -179,6 +208,65 @@ fn other_stock_commands_preserve_extension_words() -> TestResult {
     )?;
     assert_eq!(words(&dst[..len]), [0x3e002, 0x02d6_000c, 3, 0x18, 4]);
     Ok(())
+}
+
+#[test]
+fn invalid_radio_policy_leaves_destination_unchanged() {
+    let policy = radio_policy();
+    let mut dst = [0x55; 96];
+    for invalid in [
+        RadioPolicy {
+            congestion_setup: 101,
+            ..policy
+        },
+        RadioPolicy {
+            congestion_teardown: 101,
+            ..policy
+        },
+        RadioPolicy {
+            congestion_critical: 101,
+            ..policy
+        },
+        RadioPolicy {
+            interference_setup: 101,
+            ..policy
+        },
+        RadioPolicy {
+            interference_teardown: 101,
+            ..policy
+        },
+        RadioPolicy {
+            min_stations_setup: 4097,
+            ..policy
+        },
+        RadioPolicy {
+            min_stations_teardown: 4097,
+            ..policy
+        },
+        RadioPolicy {
+            broadcast_multicast_slots: 101,
+            ..policy
+        },
+        RadioPolicy {
+            min_twt_slots: 1001,
+            ..policy
+        },
+        RadioPolicy {
+            max_twt_stations: 1001,
+            ..policy
+        },
+    ] {
+        let before = dst;
+        assert_eq!(
+            RadioCommand::Enable {
+                policy: invalid,
+                flags: 0
+            }
+            .encode(3, &mut dst),
+            Err(Error::Parameter)
+        );
+        assert_eq!(dst, before);
+    }
 }
 
 const FIXED: [u8; 28] = [

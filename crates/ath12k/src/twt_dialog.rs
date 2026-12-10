@@ -345,14 +345,93 @@ impl Command {
     }
 }
 
-/// Radio-wide setup/disable commands. Policy words retain stock order,
-/// beginning with congestion timer and ending with remove-slot interval.
+/// Radio enable policy in the original stock host configuration domain.
+///
+/// The bounds below are those of the Acer 067 host configuration metadata,
+/// not a claim about all firmware-supported values. No default is assumed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RadioPolicy {
+    /// Station configuration timer in milliseconds.
+    pub sta_config_timer_ms: u32,
+    /// Multiple-BSS support.
+    pub mbss_support: bool,
+    /// Default slot size.
+    pub default_slot_size: u32,
+    /// Congestion threshold for setup (percent).
+    pub congestion_setup: u32,
+    /// Congestion threshold for teardown (percent).
+    pub congestion_teardown: u32,
+    /// Critical congestion threshold (percent).
+    pub congestion_critical: u32,
+    /// Interference threshold for teardown (percent).
+    pub interference_teardown: u32,
+    /// Interference threshold for setup (percent).
+    pub interference_setup: u32,
+    /// Minimum station count for setup.
+    pub min_stations_setup: u32,
+    /// Minimum station count for teardown.
+    pub min_stations_teardown: u32,
+    /// Number of broadcast/multicast slots.
+    pub broadcast_multicast_slots: u32,
+    /// Minimum number of TWT slots.
+    pub min_twt_slots: u32,
+    /// Maximum number of TWT stations.
+    pub max_twt_stations: u32,
+    /// Mode check interval.
+    pub mode_check_interval: u32,
+    /// Add station slot interval.
+    pub add_station_slot_interval: u32,
+    /// Remove station slot interval.
+    pub remove_station_slot_interval: u32,
+}
+
+impl RadioPolicy {
+    fn words(self) -> Result<[u32; 16], Error> {
+        if [
+            self.congestion_setup,
+            self.congestion_teardown,
+            self.congestion_critical,
+            self.interference_teardown,
+            self.interference_setup,
+            self.broadcast_multicast_slots,
+        ]
+        .into_iter()
+        .any(|value| value > 100)
+            || self.min_stations_setup > 4096
+            || self.min_stations_teardown > 4096
+            || self.min_twt_slots > 1000
+            || self.max_twt_stations > 1000
+        {
+            return Err(Error::Parameter);
+        }
+        Ok([
+            self.sta_config_timer_ms,
+            u32::from(self.mbss_support),
+            self.default_slot_size,
+            self.congestion_setup,
+            self.congestion_teardown,
+            self.congestion_critical,
+            self.interference_teardown,
+            self.interference_setup,
+            self.min_stations_setup,
+            self.min_stations_teardown,
+            self.broadcast_multicast_slots,
+            self.min_twt_slots,
+            self.max_twt_stations,
+            self.mode_check_interval,
+            self.add_station_slot_interval,
+            self.remove_station_slot_interval,
+        ])
+    }
+}
+
+/// Radio-wide setup/disable commands using the recovered stock policy layout.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RadioCommand {
     /// Enable with the original sixteen policy words and qualified flags.
     Enable {
         /// Congestion, slot, threshold, station-count and timer policy.
-        policy: [u32; 16],
+        policy: RadioPolicy,
         /// Original radio feature flags.
         flags: u32,
     },
@@ -368,13 +447,13 @@ pub enum RadioCommand {
 impl RadioCommand {
     /// Encode a radio-wide command for an already qualified PDEV.
     /// # Errors
-    /// Destination is too short.
+    /// Policy is outside the stock configuration domain or destination is too short.
     pub fn encode(self, pdev: u32, dst: &mut [u8]) -> Result<usize, Error> {
         let mut body = [0; 72];
         word(&mut body, 0, pdev);
         match self {
             Self::Enable { policy, flags } => {
-                for (i, value) in policy.into_iter().enumerate() {
+                for (i, value) in policy.words()?.into_iter().enumerate() {
                     word(&mut body, 4 + 4 * i, value);
                 }
                 word(&mut body, 68, flags);
