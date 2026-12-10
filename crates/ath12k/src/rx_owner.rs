@@ -107,6 +107,16 @@ impl<T> Buffer<T> {
     }
 }
 
+// Ordinary completion has already proved its DMA origin. The additional
+// EDMA-domain admission metadata is needed only while the slot is published,
+// not on the host RX packet/continuation hot path. The original owner still
+// retains all actual DMA mappings.
+#[derive(Debug)]
+struct Returned<T> {
+    mapping: Mapping,
+    owner: T,
+}
+
 /// Cookie slot retaining the corresponding RX buffer owner.
 pub type OwnerSlot<T> = cookie_pool::Slot<Buffer<T>>;
 
@@ -190,7 +200,7 @@ pub struct Reaped<T> {
     identity: Identity,
     origin: Origin,
     event: Event,
-    buffer: Buffer<T>,
+    buffer: Returned<T>,
 }
 
 impl<T> Reaped<T> {
@@ -292,7 +302,7 @@ pub struct CpuBuffer<T> {
     identity: Identity,
     origin: Origin,
     event: Event,
-    buffer: Buffer<T>,
+    buffer: Returned<T>,
 }
 
 impl<T> CpuBuffer<T> {
@@ -680,7 +690,10 @@ impl<T, S: cookie_pool::Storage<Buffer<T>>> Pool<T, S> {
             identity,
             origin,
             event,
-            buffer,
+            buffer: Returned {
+                mapping: buffer.mapping,
+                owner: buffer.owner,
+            },
         })
     }
 

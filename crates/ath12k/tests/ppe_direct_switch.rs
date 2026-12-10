@@ -782,7 +782,7 @@ fn terminal(entry: RefillEntry, internal_error: bool) -> Result<Terminal, String
         wire[11] = 0x80;
     }
     check(directory.terminal(BOOT, check(Completion::parse(&wire))?))?
-        .ok_or("missing terminal".into())
+        .ok_or_else(|| "missing terminal".into())
 }
 
 #[test]
@@ -884,7 +884,7 @@ fn invalid_refill_batch_leaves_every_input_unpublished() -> Result<(), String> {
         );
         assert!(batch.iter().all(Option::is_some));
         assert_eq!(owner.tx_free(), capacity);
-        assert!(staged(&trace).is_empty());
+        assert_eq!(staged(&trace), [] as [RefillEntry; 0]);
         assert_eq!(owner.phase(), Phase::Registered);
     }
     check(owner.stop())?;
@@ -1103,7 +1103,7 @@ fn stop_before_registration_requires_no_backend_fence_or_release() -> Result<(),
         owner.register(&rx_group(BOOT, 0x20000)?),
         Err(OperationError::Local(Error::Phase))
     );
-    assert!(trace.borrow().events.is_empty());
+    assert_eq!(trace.borrow().events, [] as [Step; 0]);
     drop(check(Owner::retire(&mut Some(owner)))?);
     assert_eq!(trace.borrow().events, [Step::Drop]);
     let (mut owner, trace) = fixture(NonZeroU64::MIN)?;
@@ -1358,7 +1358,7 @@ fn edma_registration_and_poll_reject_foreign_or_wide_group_before_hardware_acces
             Err(OperationError::RxRoute(reason))
         );
         assert_eq!(owner.phase(), Phase::Private);
-        assert!(trace.borrow().events.is_empty());
+        assert_eq!(trace.borrow().events, [] as [Step; 0]);
         check(activate(&mut owner))?;
         trace
             .borrow_mut()
