@@ -1960,3 +1960,88 @@ Evidence:
 - hostapd-preparation/run-stock-condition.sh: ae9c7245b3f7710c94192d35957cdf2aaecb8dbff70346e2ad1b2d9317d0013b
 - hostapd-preparation/test-leased-engine-stock-control.sh: 176c831765a423eda8aac9c3f323f815c1ef3a3c11bffb02d1813ebbb66adf6a
 - Expanded stock fixture: 51cf3f2d36f0a84452ba5b7dd1a2dc9dae9d3fc3bda0f231da4b56a2502aeee6
+
+
+### Revised retirement physical qualification — 2026-12-10
+
+Exact kernel module SHA256
+4759ad5da45fee22255ef4fff0c39ac4a34299d29e9ee0e2b7c22de53d0358eb,
+7.4.0-rc1-2-cachyos-rc link/modpost/BTF/vermagic passed; stack
+maxima 1432/872/1688 B. Existing objtool warnings remain.
+9yITmo atomic Wyse/Asus-leased channel 11 ordinary 20 MHz run,
+31 requested / 10 ms minimum spacing, warm-up plus eleven
+delivered measured reports (terminal dialog zero with TMR).
+Warm-up 938 fine, two stages, 145.306015 ms; fresh eleven
+zero coefficient reloads, all verified physical ACK and cleanup.
+Mean 1.862927 ms, range 1.530077..2.587991 ms.
+All twelve actual fine estimates and both prospective timestamp
+lanes exact on independent original RV32 replay. Complete
+capture accounting, BPF invalid/read/output errors zero; route
+d803 restored, original connections restored and lease released.
+The changed retire API physically exercised on the positive
+path, and misordering/failure paths qualified in the model.
+
+| Dialog | Fine | Service ms | PHY condition | Nominal residual ps |
+|---|---:|---:|---:|---:|
+| 12 | 1153 | 2.179544 | 0 | 1809453 |
+| 13 | 1218 | 1.825140 | 3 | 2234875 |
+| 14 | 1349 | 1.853645 | 3 | 2230138 |
+| 15 | 1084 | 1.684158 | 0 | 1809375 |
+| 16 | 1140 | 1.743772 | 0 | 1809168 |
+| 17 | 813 | 1.717366 | 0 | 1762791 |
+| 18 | 818 | 2.587991 | 0 | 1753880 |
+| 19 | 1046 | 1.775584 | 0 | 1805950 |
+| 20 | 955 | 1.753253 | 0 | 1809045 |
+| 21 | 1076 | 1.841670 | 0 | 1809300 |
+| 0 | 990 | 1.530077 | 0 | — |
+
+
+Nine independent warmed bursts: 65 measured reports, 57
+complete peer follow-ups. Seven flagged residuals across four
+bursts, 2182735..2234875 ps, median 2188780 ps; 50 unflagged
+1753880..1832040 ps, median 1768435.5 ps. Median separation
+420344.5 ps. Additional channel 11 capture shows two flagged
+events and no flagged/unflagged overlap, but between-run bias
+remains; no physical calibration or empirical correction fitted.
+Expanded actual native fixture 22080 B SHA256
+d12cb573d4894b17321457c9161fbbb70f44d5e6a8f11c596c46b9fb6f24f505.
+
+Evidence hashes:
+- 9yITmo/burst-receipts.bin: 4454ad95561c666ee7223d9828dd047e84ba8c52a947f73b8878f8ec07dd8146
+- 9yITmo/burst-trace.bin: b4b101d252afa4f5539e174412264095aedf89c52edf8aa3cfc52062d8d4bb78
+- 9yITmo/host-rxd.bin: ee178baefa57273e8f2c4e59a5d6fd13069455c252ca90f29e2f70106f620a69
+- 9yITmo/module-sha256.txt: 078a1db0d3d8acbd21272cd13672b452c9fd867fa6acd99fa4335b738284ed5b
+- 9yITmo/qualification-summary.json: ced82bf70c95dc29baaaf99399d4288f79dc3efd459ca08b2315db2dd8106dd7
+- 9yITmo/repeat-first-capture.bin: 1e1fa3bcdaf0f960504a956c16c2298fef40fe11c110e99a1205ae3de7b1fbae
+- 9yITmo/repeat-first-result.bin: a3b8104fabca84ae4b5f06d4c33543eefe996f415746d5df3498ce8c9e014b3f
+- 9yITmo/repeat-first-trace.bin: 27a25adabc10d8aa6be9b6571c72147b879fd06f0f7ac08d9353734742691262
+- 9yITmo/repeat-mode.txt: 10159baf262b43a92d95db59dae1f72c645127301661e0a3ce4e38b295a97c58
+- 9yITmo/report-1-replay.json: 229c085d27e21d826ec8929d56e8761be41923ba825c40c81c38bee019507b79
+- 9yITmo/report-1-timestamp-oracle.json: d7eb6505c0afdef12ae265febfbc15ad0928dd20e9b22deb22a36cdb0f440482
+- 9yITmo/report-10-replay.json: eabf92094947fe16541a71ee31c358a463a92fe189ad9a279cde47bb9d315878
+- 9yITmo/report-10-timestamp-oracle.json: 952fec57b083adae374e570ce371d16c5ed69f14e5ba20158c91115ab6e9bcd1
+- 9yITmo/report-11-replay.json: 9e563a48d188495200017aa04efa3aa53e1c881bf25d557ee02da428b874b4fc
+- 9yITmo/report-11-timestamp-oracle.json: 27d60bba996b2228556e6f1ccdc19a6d275a3ec716747f596b40a32e05eb5379
+- 9yITmo/report-2-replay.json: a15192dcf9c23497d3ec5ba58da92488d33b61a007c8f012b48a477b1f6a6dbc
+- 9yITmo/report-2-timestamp-oracle.json: f2a773c9c720f07d116b6c5054005e3a9965f96cfd70f76c0a5d18970e08479b
+- 9yITmo/report-3-replay.json: b1c6b660af33e5ffca5cb84c7c79ee8154c36af601c021ed5112cf93887ab237
+- 9yITmo/report-3-timestamp-oracle.json: d7f60ed7b5d81a087f44fa2d26a7fb16a6fbb04139974194e783544d333c3c42
+- 9yITmo/report-4-replay.json: 6630322e2a85da409a588f207e7e7dd95b00ee1383e3ef7aad36214a79b86702
+- 9yITmo/report-4-timestamp-oracle.json: c7446a03827d0ca940f977184024a8541d4a6b85133a5460672286143b7ce176
+- 9yITmo/report-5-replay.json: 9e12bb4aee7616073e7a8debf23bfa2fd6c06e67013adb2c18e718ce716d30d6
+- 9yITmo/report-5-timestamp-oracle.json: 546eee258992ae521434237daf56db7dc89aae4276a8489591f4dc72fec7677a
+- 9yITmo/report-6-replay.json: b7331cff07f92158495a293592f2906d141dac24c4c22166e73e9982f6704818
+- 9yITmo/report-6-timestamp-oracle.json: 5923f7127c486271a1145287002a0df08c75f3b5172e35f1e4b45785ac178b70
+- 9yITmo/report-7-replay.json: da87021a31335b40e46f444d74307752295b025c00627192f1a8a131fc53ea27
+- 9yITmo/report-7-timestamp-oracle.json: 76a9b9b413e89395f4ce5c0d76b18b975e719fd02b354b751345f5aa9f12ddc2
+- 9yITmo/report-8-replay.json: 7d965d7b65b0e34cc65562fb0dd2567400ce84f485f02a00deb9d90e1896ca57
+- 9yITmo/report-8-timestamp-oracle.json: facbd6b45c80b8c867af329c4ef60a1c09ab99c979992323f2632cbdfe15990c
+- 9yITmo/report-9-replay.json: e4d2ef905422230c4ddcf1e3334fe53863ab14dd12740f15fb5b645fcb144765
+- 9yITmo/report-9-timestamp-oracle.json: 1620372ef80e3c5a340e0d4221ce83211754623db04097c1db7eb0eb698576f0
+- 9yITmo/snapshots.bin: 9aa67ac81ae7e4068a18022ad82ac5c66b8abab5570bbd238e86107649f784d8
+- 9yITmo/warm-baseline.bin: 4ed3abe4c8ffcb7882e09a58530539a81c102fd0b34aab50fc739fcbef65594b
+- 9yITmo/warm-replay.json: d536f2ff8dd17ca53b302297bf83ccc3ebe581e9ef741f546985dc52e418709d
+- 9yITmo/warm-snapshots.bin: 21988655e7de98784ab31f2e7ecdb8b4366852bb7666f9c357c810494d0c3435
+- 9yITmo/warm-timestamp-oracle.json: 4743abd60ef049e1ae387424c0843d6c0d3279d6d0b9be58fdb9927c9913493b
+
+Final expanded fixture: 15/15 engine tests and strict affected Clippy passed; 63 total focused tests.
