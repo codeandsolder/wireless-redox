@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Loader digest and offline capture catalog selection.
 
+use core::num::NonZeroU64;
 use wireless_ath12k::{
     ce_hw::Chip,
-    diagnostic_catalog::{Error, Profile, Release},
+    diagnostic_catalog::{Error, LoadedImage, Profile, Release},
+    transport::BootIdentity,
 };
 
 const KNOWN: [(Chip, Release, &str); 4] = [
@@ -91,4 +93,95 @@ fn offline_digest_requires_canonical_exact_hexadecimal() {
             );
         }
     }
+}
+
+#[test]
+fn loaded_extent_is_not_a_concatenated_image_or_zero_fill() -> Result<(), String> {
+    // Lengths and outer MDT hashes independently obtained from the four
+    // original firmware files, not from the catalog implementation.
+    let metadata = [
+        (
+            5_672_720,
+            "b0a81930843be44738f32be1ffa653be9c499ee746c991eac2c82c60bf4c7872",
+        ),
+        (
+            6_197_840,
+            "57b8b17a92aad2c83b747f191fa173454802b29443bd6ec29bb59cecef3dc7e4",
+        ),
+        (
+            5_760_288,
+            "e1b51d636d3bec8e4e78b4f2cf28739c0a7c07c60dff11a382a15520e5eaac23",
+        ),
+        (
+            6_281_200,
+            "33b224ad0821ca4b23581d080e800124fa335df5a814673cdf2adcc347a632f1",
+        ),
+    ];
+    for ((chip, release, payload), (file_bytes, header)) in KNOWN.into_iter().zip(metadata) {
+        let boot = BootIdentity {
+            device: NonZeroU64::MIN,
+            generation: NonZeroU64::MIN,
+        };
+        let other_chip = match chip {
+            Chip::Ipq5332 => Chip::Qcn6432,
+            Chip::Qcn6432 => Chip::Ipq5332,
+        };
+        let image = LoadedImage {
+            boot,
+            chip,
+            loadable_segments: 1,
+            file_bytes,
+            metadata_digest: binary(header).map_err(|error| error.to_string())?,
+            payload_digest: binary(payload).map_err(|error| error.to_string())?,
+        };
+        let selected =
+            Profile::from_loaded_image(boot, chip, &image).map_err(|error| format!("{error:?}"))?;
+        assert_eq!(selected.release(), release);
+        for changed in [
+            LoadedImage {
+                boot: BootIdentity {
+                    device: NonZeroU64::MAX,
+                    ..boot
+                },
+                ..image
+            },
+            LoadedImage {
+                boot: BootIdentity {
+                    generation: NonZeroU64::MAX,
+                    ..boot
+                },
+                ..image
+            },
+            LoadedImage {
+                chip: other_chip,
+                ..image
+            },
+            LoadedImage {
+                loadable_segments: 0,
+                ..image
+            },
+            LoadedImage {
+                loadable_segments: 2,
+                ..image
+            },
+            LoadedImage {
+                file_bytes: file_bytes - 1,
+                ..image
+            },
+            LoadedImage {
+                file_bytes: file_bytes.next_multiple_of(4096),
+                ..image
+            },
+            LoadedImage {
+                payload_digest: image.metadata_digest,
+                ..image
+            },
+        ] {
+            assert_eq!(
+                Profile::from_loaded_image(boot, chip, &changed),
+                Err(Error::UnknownImage)
+            );
+        }
+    }
+    Ok(())
 }
