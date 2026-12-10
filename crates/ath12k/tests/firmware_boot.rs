@@ -730,7 +730,7 @@ fn ingress_retains_ready_until_hif_and_drives_required_connections() -> Result<(
 #[test]
 fn diagnostic_commands_use_original_lane_and_end_at_off() -> Result<(), String> {
     use wireless_ath12k::qmi::diagnostic::{
-        Command, MloEnable, MloRing, ReadResult, RegisterWord, Reply, TqmPrefetch,
+        Command, MloEnable, MloRing, ReadResult, RegisterWord, Reply, TqmCache, TqmPrefetch,
     };
     use wireless_ath12k::qmi_wlan::{MAX_CONFIG_DATAGRAM, OperatingMode};
     let mut boot = runtime_ready()?;
@@ -798,6 +798,20 @@ fn diagnostic_commands_use_original_lane_and_end_at_off() -> Result<(), String> 
             error: 0
         }))
     );
+    for command in [TqmCache::FlushEntire, TqmCache::Restore] {
+        let (ticket, _) = check(boot.prepare_diagnostic(Command::TqmCache(command), &mut out))?;
+        assert_eq!(boot.prepare_stop(&mut out), Err(Error::Busy));
+        accept(&mut boot, ticket, GOOD)?;
+        assert_eq!(boot.prepare_stop(&mut out), Err(Error::Busy));
+        assert_eq!(
+            boot.take_diagnostic_reply(ticket),
+            Some(Reply::Write(FirmwareResult {
+                result: 0,
+                error: 0,
+            }))
+        );
+        assert_eq!(boot.phase(), Phase::Running);
+    }
     let (stop, _) = check(boot.prepare_stop(&mut out))?;
     accept(&mut boot, stop, GOOD)?;
     assert_eq!(
@@ -806,6 +820,10 @@ fn diagnostic_commands_use_original_lane_and_end_at_off() -> Result<(), String> 
     );
     assert_eq!(
         boot.prepare_diagnostic(Command::Tqm(TqmPrefetch::Restore), &mut out),
+        Err(Error::WrongPhase(Phase::Stopped))
+    );
+    assert_eq!(
+        boot.prepare_diagnostic(Command::TqmCache(TqmCache::Restore), &mut out),
         Err(Error::WrongPhase(Phase::Stopped))
     );
     assert_eq!(boot.take_diagnostic_reply(block), None);

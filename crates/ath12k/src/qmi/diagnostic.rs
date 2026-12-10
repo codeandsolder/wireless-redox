@@ -128,6 +128,38 @@ impl TqmPrefetch {
     }
 }
 
+/// TQM entire-cache diagnostic control qualified through the original WLFW lane.
+///
+/// Both original prefetch and peer admissions must already be held and
+/// original cache configuration zero independently observed. A successful
+/// write and self-cleared request do not establish fresh cache completion.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TqmCache {
+    /// Request the firmware's entire-cache operation with invalidation.
+    FlushEntire,
+    /// Restore the independently observed original zero configuration.
+    Restore,
+}
+
+impl TqmCache {
+    /// Exact firmware command value.
+    #[must_use]
+    pub const fn word(self) -> u32 {
+        match self {
+            Self::FlushEntire => 3,
+            Self::Restore => 0,
+        }
+    }
+
+    /// Encode the qualified TQM cache control register write only.
+    ///
+    /// # Errors
+    /// The complete datagram does not fit the output buffer.
+    pub fn encode(self, transaction: u16, output: &mut [u8]) -> Result<usize, Error> {
+        encode_write(0x00a3_e038, self.word(), transaction, output)
+    }
+}
+
 fn encode_write(
     offset: u32,
     word: u32,
@@ -320,6 +352,8 @@ pub enum Command {
     Read(RegisterWord),
     /// Change the qualified TQM prefetch admission bit.
     Tqm(TqmPrefetch),
+    /// Request the qualified TQM cache diagnostic, not a drain witness.
+    TqmCache(TqmCache),
     /// Change one qualified peer MLO local enable.
     Mlo(MloEnable),
 }
@@ -330,7 +364,7 @@ impl Command {
     pub const fn message(self) -> MessageId {
         match self {
             Self::Read(_) => MessageId::ATHDIAG_READ,
-            Self::Tqm(_) | Self::Mlo(_) => MessageId::ATHDIAG_WRITE,
+            Self::Tqm(_) | Self::TqmCache(_) | Self::Mlo(_) => MessageId::ATHDIAG_WRITE,
         }
     }
 
@@ -341,6 +375,7 @@ impl Command {
         match self {
             Self::Read(word) => word.encode(transaction, output),
             Self::Tqm(command) => command.encode(transaction, output),
+            Self::TqmCache(command) => command.encode(transaction, output),
             Self::Mlo(command) => command.encode(transaction, output),
         }
     }

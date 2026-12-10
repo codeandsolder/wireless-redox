@@ -284,3 +284,57 @@ fn cache_candidate_observation_rejects_stale_unstable_and_foreign_samples() -> R
     assert!(read(0, unavailable, [1, 0]).is_err());
     Ok(())
 }
+
+#[test]
+fn actual_firmware_cache_lane_restores_original_without_fresh_completion() -> Result<(), String> {
+    use wireless_ath12k::dp_hw::tqm::CacheStatus;
+    let receipt = include_str!("fixtures/wave7-tqm-cache-lane.txt");
+    for member in ["c000000.wifi", "soc@0:wifi"] {
+        let find = |tag: &str, phase: &str| {
+            receipt
+                .lines()
+                .find(|line| {
+                    let mut fields = line.split_whitespace();
+                    fields.nth(1) == Some(tag)
+                        && fields.next().and_then(|v| v.strip_prefix("member=")) == Some(member)
+                        && fields.next().and_then(|v| v.strip_prefix("phase=")) == Some(phase)
+                })
+                .ok_or_else(|| format!("missing {member} {tag} {phase}"))
+        };
+        let original = find("fw-cache-sample", "0")?;
+        let words = original
+            .split_whitespace()
+            .find_map(|field| field.strip_prefix("host="))
+            .ok_or("missing original host view")?;
+        let words = words
+            .split(':')
+            .map(|word| u32::from_str_radix(word, 16))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        let [config, status, alternate, empty] = words.as_slice() else {
+            return Err("wrong original view extent".into());
+        };
+        let original = CacheStatus {
+            config: *config,
+            status: *status,
+            alternate: *alternate,
+            empty: *empty,
+        };
+        assert!(original.candidate_done());
+        for phase in ["4", "5", "6"] {
+            let line = find("tqm-cache", phase)?;
+            let mut fields = line.split_whitespace().skip(4);
+            let sample = CacheStatus {
+                config: hex(fields.next(), "config=")?,
+                status: hex(fields.next(), "status=")?,
+                alternate: hex(fields.next(), "alternate=")?,
+                empty: hex(fields.next(), "empty=")?,
+            };
+            assert!(sample.candidate_done());
+            assert!(!sample.activity_since(original));
+            assert_eq!(sample.request_selected(), phase != "6");
+            assert_eq!(sample.restored_to(original), phase == "6");
+        }
+    }
+    Ok(())
+}
