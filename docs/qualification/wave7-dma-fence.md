@@ -1640,3 +1640,19 @@ All configured endpoints remained enabled (MISC 0x43), with
 zero valid words and zero FIFO occupancy. Aggregate idle unchanged.
 Original AP restored in the original boot, lease released.
 Thus input busy clearance cannot be required before local disable.
+
+### All-local MLO stop: third negative physical result (2026-12-10)
+
+Exact source 3daf6bfa, candidate SHA256
+7081075fade95f372d24e9fe4082a61eb70527fe91cde5ee65ec823a6c16c341.
+Receipt wave7-fence-354-20261210-mlo-all-local/cycle.txt SHA256
+5f62d0f5b700bcd882196f38ffa16ecc99930947cf8143b6be86e909d72cd4cf.
+Both gate stages acknowledged at first poll, then all four local
+enable bits cleared. All configured MISC words changed to 0x03,
+never 0x83, and input busy remained 2/4 after 80 polls.
+FIFO and ring occupancy remained empty with unchanged geometry.
+Aggregate status 0x174fff and idle sequence 0 persisted.
+All three experiments restored the original AP in the original
+boot; the last was independently rechecked over wired SSH with
+original module parameters and all three remoteprocs running.
+No MLO local-idle witness is available from these enable controls.

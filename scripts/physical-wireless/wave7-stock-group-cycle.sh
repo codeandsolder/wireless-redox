@@ -28,7 +28,7 @@ if [[ $mode == rx-gates || $mode == mlo ]]; then
     rg -q '^scope=.*RXDMA0 receive gate halts' "$lease" || die "explicit receive gate lease required"
 fi
 if [[ $mode == mlo ]]; then
-    rg -q '^scope=.*MLO output and input gate halts' "$lease" || die "explicit MLO halt lease required"
+    rg -q '^scope=.*MLO output and input gate halts.*WBM general disable' "$lease" || die "explicit MLO halt lease required"
 fi
 [[ $(modinfo -F name "$candidate") == ath12k ]] || die "wrong candidate"
 modinfo -p "$candidate" | rg -q '^wave7_group_probe:' || die "missing lab probe parameter"

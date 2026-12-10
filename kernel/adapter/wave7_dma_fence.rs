@@ -262,7 +262,9 @@ mod linux {
     pub(crate) fn observe_group_wbm(
         owners: [&Owner; 2],
         firmware: [&UserPd; 2],
-    ) -> Result<dp_hw::wbm::GroupProgress> {
+        out: &mut Option<dp_hw::wbm::GroupProgress>,
+    ) -> Result {
+        *out = None;
         validate_group(firmware[0], firmware[1])?;
         for (owner, member) in owners.into_iter().zip(firmware) {
             validate_powered_member(owner, member)?;
@@ -271,8 +273,21 @@ mod linux {
         firmware[0].with_powered_group(firmware[1], || {
             let first = owners[0].with(|armed| armed.fixed_mapping()?.observe_wbm_progress())?;
             let second = owners[1].with(|armed| armed.fixed_mapping()?.observe_wbm_progress())?;
-            dp_hw::wbm::GroupProgress::correlate(boots, [first, second]).map_err(|_| EINVAL)
+            correlate_wbm_progress(boots, &first, &second, out)
         })
+    }
+
+    // Keep correlation and the processor-lock callback in separate frames.
+    #[inline(never)]
+    fn correlate_wbm_progress(
+        boots: [wireless_ath12k::transport::BootIdentity; 2],
+        first: &dp_hw::wbm::Progress,
+        second: &dp_hw::wbm::Progress,
+        out: &mut Option<dp_hw::wbm::GroupProgress>,
+    ) -> Result {
+        *out = Some(dp_hw::wbm::GroupProgress::correlate(boots, [*first, *second])
+            .map_err(|_| EINVAL)?);
+        Ok(())
     }
 
     fn validate_powered_member(owner: &Owner, firmware: &UserPd) -> Result {

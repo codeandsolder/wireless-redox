@@ -21,7 +21,7 @@
  
  /* protected with ath12k_hw_group_mutex */
  static struct list_head ath12k_hw_group_list = LIST_HEAD_INIT(ath12k_hw_group_list);
-@@ -2199,6 +2206,909 @@
+@@ -2199,6 +2206,926 @@
  	}
  }
  
@@ -665,7 +665,8 @@
 +			    !wave7_mlo_same(&original[i][ring], &s))
 +				return false;
 +			if (!configured || stopped) {
-+				if ((s.r.misc & 0xc0) != 0x80)
++				if ((s.r.misc & BIT(6)) ||
++				    ((!configured || stage >= 4) && !(s.r.misc & BIT(7))))
 +					return false;
 +			} else if (!(s.r.misc & BIT(6))) {
 +				return false;
@@ -676,7 +677,7 @@
 +				expected_in |= BIT(ring + 1);
 +		}
 +		if ((out & 0x600) != expected_out || (in & 6) != expected_in ||
-+		    (stage >= 3 && (busy & 6)))
++		    (stage >= 4 && (busy & 6)))
 +			return false;
 +	}
 +	return true;
@@ -714,7 +715,7 @@
 +		}
 +	if (!wave7_mlo_check(ag, original, 0))
 +		return false;
-+	for (stage = 1; stage <= 3; stage++) {
++	for (stage = 1; stage <= 4; stage++) {
 +		for (i = 0; i < 2; i++) {
 +			struct ath12k_base *ab = ag->ab[i];
 +			u32 reg = stage == 1 ? 0xa34030 : 0xa34018;
@@ -727,6 +728,22 @@
 +				if (word == U32_MAX)
 +					return false;
 +				ath12k_hif_write32(ab, reg, word & ~mask);
++			} else if (stage == 4) {
++				u32 general = ath12k_hif_read32(ab, 0xa34000);
++				u32 release = ath12k_hif_read32(ab, 0xa34034);
++				u32 msdu = ath12k_hif_read32(ab, 0xa3404c);
++				u32 link = ath12k_hif_read32(ab, 0xa34050);
++				u32 misc = ath12k_hif_read32(ab, 0xa34054);
++				u32 parser = ath12k_hif_read32(ab, 0xa34078);
++
++				/* Exact firmware general disable; no cache or reset writes. */
++				if (general == U32_MAX || release || msdu || link || misc ||
++				    parser != 0x420)
++					return false;
++				ath12k_hif_write32(ab, 0xa34000, general & ~0x1d);
++				word = ath12k_hif_read32(ab, 0xa34000);
++				if (word != (general & ~0x1d))
++					return false;
 +			} else {
 +				struct wave7_mlo_sample sample;
 +
@@ -931,7 +948,7 @@
  void ath12k_core_hw_group_cleanup(struct ath12k_hw_group *ag)
  {
  	struct ath12k_base *ab;
-@@ -2215,6 +3125,12 @@
+@@ -2215,6 +3142,12 @@
  	}
  
  	set_bit(ATH12K_GROUP_FLAG_UNREGISTER, &ag->flags);
