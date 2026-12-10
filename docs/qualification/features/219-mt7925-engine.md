@@ -1041,3 +1041,163 @@ range yet. Reproduction sources and capture hashes:
 - native.rs: 5136bd45a079331d365286426cad9070b92fe0f7fe70eed8057043ff449723fb
 - native_probe.h: d918ffd8aa01333e93d9be99868c2c735eff572e4f941430d685d22e143ea870
 - capture.c: 1d903425f1fad2c700b5d2cdc8dffd1e376025487963cdc29f80a92d899a8cf4
+
+
+### Independent warm-up and complete native physical report burst — 2026-12-10
+
+Warm-up modes 5/6 execute a separate one-frame request under
+the existing stock-driver mutex and device/runtime-PM ownership.
+The warm-up latch is fully measured and acknowledged, its route
+restored and exchange retired. Verify idle state/selector before
+and after a fresh baseline capture and unchanged associated BSSID.
+The next command acquires a fresh host-only DMA route epoch.
+Residual scratch is read from the new physical snapshot rather than
+carried across independent exchanges. Coefficient retention across
+the intervening MCU-controlled period is the experimental variable.
+
+Exact kernel module SHA256
+779af68d63bea5ed796d8f0f03ab737fa75588e6857c6131a60da97b07b5b986.
+
+| Capture | Warm-up ms | Fresh first report ms | Uploads on fresh report | Fresh reports/ACKs |
+|---|---:|---:|---:|---:|
+| UUvYiO retained | 159.441 | 3.457 | 0 | 6/6 |
+| 1IU9io reload | 155.483 | 159.694 | 1344 | 1/1 |
+
+In these controls only the fresh first report executes the native
+estimator; the remaining delivered reports are promptly acknowledged
+without measuring. Both warm-up and both fresh estimates and
+timestamp pairs independently match original RV32. Fresh report
+identity and route epoch differ from warm-up. The same-image
+hypothesis survives the tested ACK, retirement and new exchange
+setup. Both responder success counters incremented once, which
+includes the warm-up and does not separately prove burst completion.
+
+Mode 7 extends this to every fresh admitted report. A bounded trace
+and receipt buffer retains original per-report PHY/report identity,
+result, timings and actual MMIO trace. The next report has a fresh
+candidate-admission interval, serial and retained residual within
+the same route epoch. No shadow or coefficient image is inferred
+from an unrelated report. Admission failure stops the diagnostic;
+measurement failure or incomplete cleanup cannot establish residency.
+The diagnostic explicitly opts in to the tested image-retention
+hypothesis; this is not a general production lifecycle guarantee.
+
+Module SHA256
+5b0c8ebce8c2ea844a85e0866cbd4da8d1fc126e0a17fa73a207ec8fec3bf24a.
+Exact stock-kernel link and 2048-byte stack gate passed; native,
+MT7925 and mac80211 maximum stack frames 856/872/1688 bytes.
+
+NZPjJa: warm-up estimate 903, 4 stages, 157.913 ms, 1344
+coefficients. The separate 8-requested-frame exchange delivered
+six frames, including a terminal dialog-zero frame, and six timing
+reports, all measured natively with zero coefficient reloads:
+
+| Dialog | Follow-up | RXV | Report selector | Fine | Stages | Service ms | Local interval ticks |
+|---|---|---|---|---|---:|---:|---:|---:|
+| 12 | 0 | 213 | 212 | 1028 | 1 | 2.507828 | 552169 |
+| 13 | 12 | 217 | 216 | 734 | 2 | 2.317103 | 456199 |
+| 14 | 13 | 223 | 222 | 865 | 1 | 1.973229 | 456097 |
+| 15 | 14 | 231 | 230 | 997 | 1 | 1.932452 | 455994 |
+| 16 | 15 | 235 | 234 | 895 | 1 | 1.887782 | 456073 |
+| 0 | 16 | 240 | 239 | 1009 | 2 | 2.819853 | 456184 |
+
+Mean 2.239708 ms. All six plus warm-up fine estimates and both
+timestamp lanes exactly reproduced by original RV32 instruction
+oracles. No selection, remap, capture, or cleanup failures; all six
+fresh latches acknowledged, no post-route BPF frames/reports omitted.
+Residual starts at zero in fresh exchange, then retained 11108
+across stages/reports and finishes 11286. Route and normal
+connections restored. The six delivered frames are not eight
+requested frames; the terminal token establishes the observed
+exchange end, not the reason for the lower negotiated/delivered
+count. Peer success counter 43->44 includes warm-up.
+
+Five previous-dialog follow-ups (12..16) retain peer TOD=0,
+TOA 139808605/115816412/115793377/115830540/115780217 ps.
+Local nominal elapsed values
+138042250/114049750/114024250/113998500/114018250 ps;
+peer-minus-local residuals
+1766355/1766662/1769127/1832040/1761967 ps.
+Both peer error words zero on each follow-up, hence no finite
+peer-declared error bound. These are uncalibrated residuals, not
+physical distances. Terminal frame supplies final prior feedback
+but creates no further pending dialog. Preserve the six raw
+Connac3 frames, six exact 48-byte timing reports and native pairs
+as a compact regression fixture, rather than constructing fake
+feedback. The shared IEEE 802.11 parser and native report decoder
+must agree on each RX vector/selector, original peer, dialog and
+follow-up token.
+
+The throughput blocker is resolved for this tested stock-kernel
+diagnostic: 2.24 ms average against 25--30 ms arrival spacing.
+Next establish production driver exclusive lifecycle (no stock
+stop_machine dependency), actual calibration and bounded
+uncertainty, native ranging-session integration and reset/abort
+qualification. Do not expose PMSR based only on these captures.
+
+Evidence paths and hashes:
+- UUvYiO/host-rxd.bin: f68d2a5774a1ce272cd31c3ad547cf9631fbb97981c277a3ed3516b1d9210e29
+- UUvYiO/module-sha256.txt: 79cfa17f9bcc8b92c03628d40d75b3446aeb205c5c290a680748601720d0cae9
+- UUvYiO/native-capture.bin: 7f589a4352b0f3c41f843e94645c3105f3370e2ee5034bb1e2aeda4e88276291
+- UUvYiO/native-replay.json: b1f55fe202d36a8d82246efe274600b66fa7f13ba77672df31cd3c54a2d66a6c
+- UUvYiO/native-result.bin: b0587352242e003894693ba84c3797c9c82ed8a411c561387df3029431c9c29a
+- UUvYiO/native-timestamp-oracle.json: 4a55cbf533a7fbe0a9553412783237d22008b83a2cd51df0d6923c22e818065d
+- UUvYiO/native-trace.bin: f0ff96e2df443f42bd807b574c6e15b0a43c614d0004adb626ac47b3c73ef45c
+- UUvYiO/repeat-first-capture.bin: 2dc169ff25b7136574b89efd35724568810e250d7b0625b6dcea6c509e947949
+- UUvYiO/repeat-first-replay.json: 0d290fea6cfd2c7ff4dad716eab93a9ec5b83dfd8a0387751d640355e04ec217
+- UUvYiO/repeat-first-result.bin: 18cfbb22a985ca1e118078f5386a94ded58534b9238ec1c0def19e3aa379e48c
+- UUvYiO/repeat-first-timestamp-oracle.json: 67e7ccede204685460fc589fe3268142f9971568cc4afa216130130906fb93a9
+- UUvYiO/repeat-first-trace.bin: 4cf5fb8b5c3d028552701f9262d5b66afc79bbf252f4fe3b31abd2c513d0f58d
+- UUvYiO/repeat-mode.txt: f0b5c2c2211c8d67ed15e75e656c7862d086e9245420892a7de62cd9ec582a06
+- UUvYiO/snapshots.bin: 4d8c9fe18d4a14b584f538c9a65ec5ef9cadf2d2cfb46b1caca80723fed55d32
+- UUvYiO/warm-baseline.bin: b8942b9ae20e29cbdeea1bd24a94ca58c49f4e4b529bb169721281cc904d2f3d
+- UUvYiO/warm-snapshots.bin: 774b2112bee3a1b85e5a6d5fbb34259cd39f29e50353717c424783d55fdd7884
+- 1IU9io/host-rxd.bin: 8b96877a870a2fc12ec127687100356617dcc99b0a22d7d1872a5dd4b4f6828e
+- 1IU9io/module-sha256.txt: 79cfa17f9bcc8b92c03628d40d75b3446aeb205c5c290a680748601720d0cae9
+- 1IU9io/native-capture.bin: 1b9f992861c8e692bbebadc4c9a8e1b9837f9b81ef6e5e23bb440eb100e4a518
+- 1IU9io/native-replay.json: 033b6c5e88b206441832e1189927f70f87c7b73c100b2a1f4ae476c175399b4d
+- 1IU9io/native-result.bin: f2aa0f89b5176b4e4654513f5353b8d314aca3d5d67549795ecdb94a89518198
+- 1IU9io/native-timestamp-oracle.json: 5b2000bd70713075decce987d4e9b7db6c06952d63563713f833cbb285be900d
+- 1IU9io/native-trace.bin: dea0bb2de04ca3f5a33b0d1984aab35edbbf610bb6034c280ba6afe15c338539
+- 1IU9io/repeat-first-capture.bin: ad6135f3cbb0ca283906e56b2c7d3983a6b8c2b278666c203917e91ab31addb3
+- 1IU9io/repeat-first-replay.json: 520a86d0a3042d65acf63733acd2fc48d7937075e1cc21882f8b1427e78c3c12
+- 1IU9io/repeat-first-result.bin: 22a5316f41425d45cba95bd03dc7109fc2b804daef1a6dd9b5485b729581d7bf
+- 1IU9io/repeat-first-timestamp-oracle.json: 22433da76e5116682dba60d08c9eac23f71b2e4af9b61a2ced179cae68e48600
+- 1IU9io/repeat-first-trace.bin: 424582f7677a052c4bcdd570aef3fa335a4043b746ce3b31cf08abc71461c6b7
+- 1IU9io/repeat-mode.txt: 06e9d52c1720fca412803e3b07c4b228ff113e303f4c7ab94665319d832bbfb7
+- 1IU9io/snapshots.bin: 4b8ca56cf4a8ba038c656e57a1dc8e2a88fae60433309c15f5bb5abf85cff2ad
+- 1IU9io/warm-baseline.bin: c80d3a0cf9ed52226002151b4e46cc25ec922718efe3fb92705e3f9c31cd255e
+- 1IU9io/warm-snapshots.bin: ac61b7c6241ebe9462a7f981acda827a7133d68b19f83442e59eb2ca49a7b5b5
+- NZPjJa/burst-receipts.bin: 846cdf82952d2a90cc8ba94c04d3165f2a414800561de4f05089b605234d0364
+- NZPjJa/burst-trace.bin: bf58a2f1bb11c075425b7b800fb442891eb885f59f1d93e169c78ecb4b386324
+- NZPjJa/host-rxd.bin: a022572e887b770484e894ecf8db5132f30afe244231201445b8e8b1cc2c607f
+- NZPjJa/module-sha256.txt: 52d75ea5912aef6f87eaf233938c1402885cd1df684c9d94daeb7feb7594129b
+- NZPjJa/native-capture.bin: 5d89f056865052bcb89c910d2d62872e029fb273c3db03f8968a52a41593c1b5
+- NZPjJa/native-result.bin: 17b0761f87b081d5cf10757ccc89f12be355c70e2e29df288b65b30710dcbcd1
+- NZPjJa/native-trace.bin: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+- NZPjJa/repeat-first-capture.bin: b5c26f5a49eae94efe4149a3c0e8571f776317722258a01b8e88f69cb043f4ae
+- NZPjJa/repeat-first-result.bin: 677e701a4d89be9802e9ef73f98d7eaf13a63c281b696627028e7937723a71a6
+- NZPjJa/repeat-first-trace.bin: 8f9e1d99df815cdb3025452095bb440851bfb9af213b1ef5398b579e4ae2a0bc
+- NZPjJa/repeat-mode.txt: 10159baf262b43a92d95db59dae1f72c645127301661e0a3ce4e38b295a97c58
+- NZPjJa/report-1-replay.json: 89fba44a4cdc228225c397934ad99234611c231f8c2d3caff000828706697631
+- NZPjJa/report-1-timestamp-oracle.json: 324f004f3b5bda2043ac5a6cf86967bc1c9648b1b0fd31b21fa9bf344c66c3a3
+- NZPjJa/report-2-replay.json: 424d7670148b7a24aabb0144558c572b1739289a0951d3240e189502b312b2e0
+- NZPjJa/report-2-timestamp-oracle.json: c8bebb18002312225b90bee6affc7361538c47b653af64866140e5321520606b
+- NZPjJa/report-3-replay.json: 1c24ef8e3983f1ae1ea23b2a754d27fd5c79b86fc410b57daa48f16ccfa8e512
+- NZPjJa/report-3-timestamp-oracle.json: 2a94d75d3431f6ec1d5bb09a8272cfc304ad38cb428161fa41ed8cffdcbf6d6b
+- NZPjJa/report-4-replay.json: e5da8b597e73f6b1cc875dc055e65934164638aa55da43255b9391cd617a3f2a
+- NZPjJa/report-4-timestamp-oracle.json: 958f2fc61686a917473700d5acd943603635643d9e3d9b4b71f5f5c60e6d8ffe
+- NZPjJa/report-5-replay.json: 64f28074b01b8df21e4f96b40f501163f4730021d15ce8a4ffe6b76558b013d8
+- NZPjJa/report-5-timestamp-oracle.json: a4e4df17e82f458625b70d44bf5d1ad13739bc13366b8096a9cf714c4fe82f79
+- NZPjJa/report-6-replay.json: bb29cc7d2645ab8e055853bec36c353612b809cfa552f74a133aee6cc7c54d5f
+- NZPjJa/report-6-timestamp-oracle.json: e0e016068824495470a3aa9060fd8b1a6bcb241d3846998a4a20a4953581815f
+- NZPjJa/snapshots.bin: 8adad7005139940576ef654bee90d57b4a476231807ddb0ecc0dc72bb39b20b5
+- NZPjJa/warm-baseline.bin: 7f7343ad3c1ea66e6dfc3d05ce3470399e5118781d1c177150060a8ea641c83b
+- NZPjJa/warm-replay.json: 978a34366ae026e6e70580fea72cfc24a3739191f9bacb9372a61b0457d64da1
+- NZPjJa/warm-snapshots.bin: a25ca0b2242a0f34b5c678378e18e4663197d88eb803e9b1f5294ac8b1bc4ab3
+- NZPjJa/warm-timestamp-oracle.json: 1276c2532f471caffef46fb68794b4ffae03a0c034ce35dde89729d0c4fd936f
+- native.rs: 5136bd45a079331d365286426cad9070b92fe0f7fe70eed8057043ff449723fb
+- native_probe.h: 9b10fac019d78beb714f979d4a76ab7c91fe46b0a371c189e9bdab4dbff1eff3
+- capture.c: b44c085750c0517128d41120179a878edd17acfd2a8e1aa64cdc071d6acf0d91
+- replay-native-trace.py: 433d0eb79ca66c8274cd37b9f5237aee85dc642c9a3f91a3c7baa567c401bd6a
+- native-burst.bin: f04b79f9b4e4b2c8e8c769bb4dd04460a872e4ba347972efce22316f2e3b3d59
