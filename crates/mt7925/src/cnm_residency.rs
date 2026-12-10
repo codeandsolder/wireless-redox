@@ -167,14 +167,91 @@ impl Binding {
 }
 
 /// Original host receipt order and monotonic sample, taken at ingress.
-/// The serial is supplied by the serialized receive owner, not the MCU
+/// The serial is allocated by the serialized mailbox producer, not the MCU
 /// transaction sequence or a guessed firmware timestamp.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Received {
-    /// Nonreused receipt serial, increasing in the producer's epoch.
-    pub serial: NonZeroU64,
-    /// Original host receipt time and clock identity.
-    pub stamp: Stamp,
+    epoch: Epoch,
+    serial: NonZeroU64,
+    stamp: Stamp,
+}
+
+impl Received {
+    /// Original monotonic host clock sample.
+    #[must_use]
+    pub const fn stamp(self) -> Stamp {
+        self.stamp
+    }
+
+    /// Original nonreused ingress order.
+    #[must_use]
+    pub const fn serial(self) -> NonZeroU64 {
+        self.serial
+    }
+}
+
+/// A mailbox ordering boundary sampled after the external firmware/RX fence.
+/// Must be sampled with the same serialization as packet admission.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Boundary {
+    epoch: Epoch,
+    clock: Clock,
+    serial: u64,
+}
+
+/// One sequencer per original device mailbox lifetime.
+///
+/// Stamp every admitted MCU record under its existing queue lock, before
+/// releasing that lock; transport the resulting value with the record.
+/// No station lock, allocation, or firmware packet parsing is required.
+#[derive(Debug)]
+pub struct Ingress {
+    epoch: Epoch,
+    clock: Clock,
+    serial: u64,
+}
+
+impl Ingress {
+    /// Create a sequencer for the original mailbox epoch and host clock.
+    #[must_use]
+    pub const fn new(epoch: Epoch, clock: Clock) -> Self {
+        Self {
+            epoch,
+            clock,
+            serial: 0,
+        }
+    }
+
+    /// Snapshot the last admitted serial under mailbox serialization.
+    #[must_use]
+    pub const fn boundary(&self) -> Boundary {
+        Boundary {
+            epoch: self.epoch,
+            clock: self.clock,
+            serial: self.serial,
+        }
+    }
+
+    /// Stamp an original record using the clock sample at enqueue.
+    ///
+    /// # Errors
+    /// Serial exhaustion: the caller must stop admission, never wrap.
+    pub fn stamp(&mut self, ticks: u64) -> Result<Received, Error> {
+        let serial = self
+            .serial
+            .checked_add(1)
+            .and_then(NonZeroU64::new)
+            .ok_or(Error::Order)?;
+        self.serial = serial.get();
+        Ok(Received {
+            epoch: self.epoch,
+            serial,
+            stamp: Stamp {
+                clock: self.clock,
+                ticks,
+            },
+        })
+    }
 }
 
 /// Qualified CNM observation, suitable for deferred delivery and telemetry.
@@ -187,7 +264,7 @@ pub struct Receipt {
 }
 
 impl Receipt {
-    /// Original BSS and link lifetime captured before deferral.
+    /// BSS and link lifetime valid at original ingress.
     #[must_use = "never rebind an old event to a recycled BSS"]
     pub const fn binding(self) -> Binding {
         self.binding
@@ -245,6 +322,7 @@ pub enum Update {
 struct Slot {
     binding: Binding,
     latest: Option<Receipt>,
+    boundary_serial: u64,
 }
 
 /// Bounded device-epoch observation owner, one slot per firmware BSS.
@@ -270,19 +348,28 @@ impl Owner {
     }
 
     /// Bind an active BSS to its negotiated logical link after the external
-    /// firmware/RX fence. A repeated identical bind preserves observations;
+    /// firmware/RX fence. Sample the boundary after that fence and activation,
+    /// while holding registry serialization, before publishing the new binding. A repeated identical bind preserves observations;
     /// a new activation or link lifetime begins with no observation.
     ///
     /// # Errors
-    /// Wrong epoch, stale/non-interface station or invalid/aliased link.
+    /// Wrong epoch/clock, stale/non-interface station, invalid/aliased link,
+    /// or a boundary older than the previous binding or its latest receipt.
     pub fn bind_after_fence(
         &mut self,
         registry: &Registry,
         station: Station,
         link: Link,
+        boundary: Boundary,
     ) -> Result<Binding, Error> {
-        if registry.epoch() != self.epoch || station.epoch != self.epoch {
+        if registry.epoch() != self.epoch
+            || station.epoch != self.epoch
+            || boundary.epoch != self.epoch
+        {
             return Err(Error::Target);
+        }
+        if boundary.clock != self.clock {
+            return Err(Error::Clock);
         }
         if link.id.is_some_and(|id| usize::from(id) >= LINK_COUNT) {
             return Err(Error::Link);
@@ -309,15 +396,26 @@ impl Owner {
         }
         let slot = &mut self.slots[usize::from(bss)];
         if slot.is_none_or(|slot| slot.binding != binding) {
+            if slot.is_some_and(|old| {
+                boundary.serial < old.boundary_serial
+                    || old
+                        .latest
+                        .is_some_and(|receipt| boundary.serial < receipt.received.serial.get())
+            }) {
+                return Err(Error::Order);
+            }
             *slot = Some(Slot {
                 binding,
                 latest: None,
+                boundary_serial: boundary.serial,
             });
         }
         Ok(binding)
     }
 
-    /// Capture the exact active binding at RX ingress before deferred work.
+    /// Resolve a deferred record using its original mailbox admission stamp.
+    /// A record admitted before the binding boundary cannot be attributed
+    /// to that activation, even if its BSS index has since been reused.
     /// Unbound or unknown BSS indices are not attributed. The original
     /// decoded event is still available to the caller for raw diagnostics.
     ///
@@ -326,11 +424,10 @@ impl Owner {
     pub fn capture(
         &self,
         registry: &Registry,
-        epoch: Epoch,
         event: Event<'_>,
         received: Received,
     ) -> Result<Option<Receipt>, Error> {
-        if epoch != self.epoch || registry.epoch() != self.epoch {
+        if received.epoch != self.epoch || registry.epoch() != self.epoch {
             return Err(Error::Target);
         }
         if received.stamp.clock != self.clock {
@@ -346,7 +443,7 @@ impl Owner {
         else {
             return Ok(None);
         };
-        if !slot.binding.current(registry) {
+        if received.serial.get() <= slot.boundary_serial || !slot.binding.current(registry) {
             return Ok(None);
         }
         Ok(Some(Receipt {
@@ -369,7 +466,10 @@ impl Owner {
     /// # Errors
     /// Stale binding, wrong clock or out-of-order/conflicting receipt.
     pub fn observe(&mut self, registry: &Registry, receipt: Receipt) -> Result<Update, Error> {
-        if registry.epoch() != self.epoch || !receipt.binding.current(registry) {
+        if receipt.received.epoch != self.epoch
+            || registry.epoch() != self.epoch
+            || !receipt.binding.current(registry)
+        {
             return Err(Error::Target);
         }
         if receipt.received.stamp.clock != self.clock {
@@ -381,6 +481,9 @@ impl Owner {
             .and_then(Option::as_mut)
             .filter(|slot| slot.binding == receipt.binding)
             .ok_or(Error::Target)?;
+        if receipt.received.serial.get() <= slot.boundary_serial {
+            return Err(Error::Target);
+        }
         if let Some(previous) = slot.latest {
             if receipt.received.serial == previous.received.serial {
                 return if receipt == previous {
