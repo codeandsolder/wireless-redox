@@ -1,0 +1,32 @@
+wave7-group: idle-step member=c000000.wifi phase=before poll=0 fsm=00000000 intf=00030000 err=00000000 signal=00000014 nonempty=00000000 wbm=00174fff sequence=00000000 reo=00000000 ns=13961878650032
+wave7-group: idle-step member=soc@0:wifi phase=before poll=0 fsm=00000000 intf=00030000 err=00000000 signal=00000014 nonempty=00000000 wbm=00174fff sequence=00000000 reo=00000000 ns=13961886278532
+wave7-group: idle-request member=c000000.wifi ctrl=000007df signal=00000014 wbm=00174fff seq=00000000 cache=008609ff
+wave7-group: idle-request member=soc@0:wifi ctrl=000007df signal=00000014 wbm=00174fff seq=00000000 cache=008609ff
+wave7-group: idle-residual member=c000000.wifi nonempty=00000000 tqm-sm=00000000:00000000:00000000:00000000 reo-idle=00000000
+wave7-group: idle-residual member=soc@0:wifi nonempty=00000000 tqm-sm=00000000:00000000:00000000:00000000 reo-idle=00000000
+wave7-group: idle-step member=c000000.wifi phase=held poll=0 fsm=00000011 intf=0063000f err=00000000 signal=00000014 nonempty=00000000 wbm=00174fff sequence=00000000 reo=00000000 ns=13962354568615
+wave7-group: idle-step member=c000000.wifi phase=final poll=2000 fsm=00000011 intf=0063000f err=00000000 signal=00000014 nonempty=00000000 wbm=00174fff sequence=00000000 reo=00000000 ns=13962366560157
+wave7-group: idle-step member=soc@0:wifi phase=held poll=0 fsm=00000011 intf=0063000f err=00000000 signal=00000014 nonempty=00000000 wbm=00174fff sequence=00000000 reo=00000000 ns=13962404134115
+wave7-group: idle-step member=soc@0:wifi phase=final poll=2000 fsm=00000011 intf=0063000f err=00000000 signal=00000014 nonempty=00000000 wbm=00174fff sequence=00000000 reo=00000000 ns=13962412572740
+wave7-group: idle-step member=c000000.wifi phase=restored poll=2000 fsm=00000011 intf=0003000f err=00000000 signal=00000014 nonempty=00000000 wbm=00174fff sequence=00000000 reo=00000000 ns=13962449538907
+wave7-group: idle-step member=soc@0:wifi phase=restored poll=2000 fsm=00000011 intf=0003000f err=00000000 signal=00000014 nonempty=00000000 wbm=00174fff sequence=00000000 reo=00000000 ns=13962458149532
+wave7-group: idle-observe member=c000000.wifi phase=1 register=00a40014 value=0000005c
+wave7-group: idle-observe member=c000000.wifi phase=1 register=00a400cc value=000007de
+wave7-group: idle-observe member=c000000.wifi phase=1 register=00a400d0 value=00000000
+wave7-group: idle-observe member=c000000.wifi phase=1 register=00a400d4 value=00000001
+wave7-group: idle-observe member=c000000.wifi phase=1 register=00a400d8 value=00000014
+wave7-group: idle-observe member=c000000.wifi phase=1 register=00a400dc value=00000000
+wave7-group: idle-observe member=c000000.wifi phase=1 register=00a400e0 value=00000000
+wave7-group: idle-observe member=c000000.wifi phase=1 register=00a3804c value=00000003
+wave7-group: idle-observe member=soc@0:wifi phase=1 register=00a40014 value=0000005c
+wave7-group: idle-observe member=soc@0:wifi phase=1 register=00a400cc value=000007de
+wave7-group: idle-observe member=soc@0:wifi phase=1 register=00a400d0 value=00000000
+wave7-group: idle-observe member=soc@0:wifi phase=1 register=00a400d4 value=00000001
+wave7-group: idle-observe member=soc@0:wifi phase=1 register=00a400d8 value=00000014
+wave7-group: idle-observe member=soc@0:wifi phase=1 register=00a400dc value=00000000
+wave7-group: idle-observe member=soc@0:wifi phase=1 register=00a400e0 value=00000000
+wave7-group: idle-observe member=soc@0:wifi phase=1 register=00a3804c value=00000003
+wave7-group: member=c000000.wifi register=00a3405c value=00174fff
+wave7-group: member=c000000.wifi register=00a34070 value=00000000
+wave7-group: member=soc@0:wifi register=00a3405c value=00174fff
+wave7-group: member=soc@0:wifi register=00a34070 value=00000000

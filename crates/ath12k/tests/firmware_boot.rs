@@ -547,15 +547,23 @@ fn wlan_acknowledgments_gate_htc_start_and_shutdown() -> Result<(), String> {
         boot.start_transport(ORIGIN, &mut ready, &mut slot),
         Err(Error::TransportStarted)
     ));
+    assert_eq!(boot.off(), None);
     let (stop, _) = check(boot.prepare_stop(&mut out))?;
     assert_eq!(boot.running_identity(), None);
+    assert_eq!(boot.off(), None);
     check(boot.cancel(stop))?;
     assert_eq!(boot.running_identity(), Some(ORIGIN));
+    assert_eq!(boot.off(), None);
     let (stop, _) = check(boot.prepare_stop(&mut out))?;
     accept(&mut boot, stop, GOOD)?;
     assert_eq!(boot.phase(), Phase::Stopped);
     assert_eq!(boot.running_identity(), None);
     assert!(boot.service_pipes(ORIGIN, htc::Service::HTT).is_err());
+    let off = boot.off().ok_or("missing correlated OFF acknowledgement")?;
+    assert_eq!(off.identity(), ORIGIN);
+    assert_eq!(off.chip(), Chip::Ipq5332);
+    check(boot.service_lost(ORIGIN))?;
+    assert_eq!(boot.off(), None);
     Ok(())
 }
 
@@ -716,5 +724,90 @@ fn ingress_retains_ready_until_hif_and_drives_required_connections() -> Result<(
         ingress.next_control().err(),
         Some(htc_ingress::Error::Closed)
     );
+    Ok(())
+}
+
+#[test]
+fn diagnostic_commands_use_original_lane_and_end_at_off() -> Result<(), String> {
+    use wireless_ath12k::qmi::diagnostic::{
+        Command, MloEnable, MloRing, ReadResult, RegisterWord, Reply, TqmPrefetch,
+    };
+    use wireless_ath12k::qmi_wlan::{MAX_CONFIG_DATAGRAM, OperatingMode};
+    let mut boot = runtime_ready()?;
+    let mut out = [0; MAX_CONFIG_DATAGRAM];
+    let register = RegisterWord::new(0x00a3_c000).ok_or("register")?;
+    let read = Command::Read(register);
+    assert_eq!(
+        boot.prepare_diagnostic(read, &mut out),
+        Err(Error::WrongPhase(Phase::Ready))
+    );
+    let (ticket, _) = check(boot.prepare_logging(true, &mut out))?;
+    accept(&mut boot, ticket, GOOD)?;
+    let (ticket, _) = check(boot.prepare_configuration(&mut out))?;
+    accept(&mut boot, ticket, GOOD)?;
+    let (ticket, _) = check(boot.prepare_start(OperatingMode::Normal, &mut out))?;
+    accept(&mut boot, ticket, GOOD)?;
+    assert_eq!(
+        boot.prepare_diagnostic(read, &mut out),
+        Err(Error::WrongPhase(Phase::AwaitHif))
+    );
+    check(boot.confirm_hif(ORIGIN, hif_ready(ORIGIN.boot, Chip::Ipq5332)?))?;
+    let (first, _) = check(boot.prepare_diagnostic(read, &mut out))?;
+    assert_eq!(boot.prepare_stop(&mut out), Err(Error::Busy));
+    check(boot.publish(first))?;
+    let data = [2, 4, 0, 0, 0, 0, 0, 0x10, 6, 0, 4, 0, 1, 0, 0, 0];
+    let stale = Identity {
+        incarnation: ORIGIN.incarnation.saturating_add(1),
+        ..ORIGIN
+    };
+    assert_eq!(
+        boot.response(stale, reply(first, &data)),
+        Err(Error::Session(qmi_session::Error::WrongService))
+    );
+    assert_eq!(boot.take_diagnostic_reply(first), None);
+    check(boot.response(ORIGIN, reply(first, &data)))?;
+    assert_eq!(boot.phase(), Phase::Running);
+    assert_eq!(boot.prepare_stop(&mut out), Err(Error::Busy));
+    assert_eq!(
+        boot.take_diagnostic_reply(first),
+        Some(Reply::Read(ReadResult::Word(1)))
+    );
+    let (block, _) = check(boot.prepare_diagnostic(Command::Tqm(TqmPrefetch::Block), &mut out))?;
+    accept(&mut boot, block, GOOD)?;
+    assert_eq!(boot.take_diagnostic_reply(first), None);
+    assert_eq!(
+        boot.take_diagnostic_reply(block),
+        Some(Reply::Write(FirmwareResult {
+            result: 0,
+            error: 0
+        }))
+    );
+    let foreign =
+        MloEnable::new(MloRing::TqmOut1(Chip::Qcn6432), 0x43, false).ok_or("foreign ring")?;
+    assert_eq!(
+        boot.prepare_diagnostic(Command::Mlo(foreign), &mut out),
+        Err(Error::WrongDiagnosticLayout)
+    );
+    let local = MloEnable::new(MloRing::TqmOut1(Chip::Ipq5332), 0x43, false).ok_or("local ring")?;
+    let (ring, _) = check(boot.prepare_diagnostic(Command::Mlo(local), &mut out))?;
+    accept(&mut boot, ring, GOOD)?;
+    assert_eq!(
+        boot.take_diagnostic_reply(ring),
+        Some(Reply::Write(FirmwareResult {
+            result: 0,
+            error: 0
+        }))
+    );
+    let (stop, _) = check(boot.prepare_stop(&mut out))?;
+    accept(&mut boot, stop, GOOD)?;
+    assert_eq!(
+        boot.prepare_diagnostic(read, &mut out),
+        Err(Error::WrongPhase(Phase::Stopped))
+    );
+    assert_eq!(
+        boot.prepare_diagnostic(Command::Tqm(TqmPrefetch::Restore), &mut out),
+        Err(Error::WrongPhase(Phase::Stopped))
+    );
+    assert_eq!(boot.take_diagnostic_reply(block), None);
     Ok(())
 }

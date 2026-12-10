@@ -1,0 +1,290 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Common powered UMAC inventory readback for the original physical boot.
+//!
+//! The native host ring inventory and the idle link list are not the
+//! entire firmware datapath. A readback is not a group DMA fence.
+
+use super::{REO_BASE, RING_COUNT, RINGS, WBM_BASE, device};
+use crate::{
+    dp_idle,
+    srng_hw::{self, Readback, Register},
+    transport::BootIdentity,
+};
+
+/// An incomplete powered datapath observation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error<E> {
+    /// The common register geometry could not be represented.
+    Geometry(srng_hw::Error),
+    /// The original MMIO read failed.
+    Read(srng_hw::ReadError<E>),
+}
+
+/// The original device's common host rings and WBM idle link list.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Observation {
+    boot: BootIdentity,
+    /// Common host SRNG readbacks in the native initialization order.
+    pub rings: [Readback; RING_COUNT],
+    /// WBM idle link-list SRNG, distinct from packet-ring cursors.
+    pub idle: Readback,
+    /// REO general-enable register, including aging enables.
+    pub reo_enable: u32,
+    /// WBM idle-list control, including its storage mode.
+    pub idle_control: u32,
+    /// WBM idle-list size register.
+    pub idle_size: u32,
+}
+
+impl Observation {
+    /// Read the native common ring inventory and the WBM idle link list
+    /// while the original device remains powered.
+    ///
+    /// # Errors
+    /// Rejects missing or inaccessible register words. The caller must
+    /// serialize against reset and retain the original fixed UMAC mapping.
+    #[inline(never)]
+    pub fn read<E>(
+        boot: BootIdentity,
+        mut read: impl FnMut(Register) -> Result<u32, E>,
+    ) -> Result<Self, Error<E>> {
+        let mut rings = [Readback::default(); RING_COUNT];
+        for (spec, ring) in RINGS.iter().zip(&mut rings) {
+            *ring = spec
+                .registers()
+                .map_err(Error::Geometry)?
+                .readback(&mut read)
+                .map_err(Error::Read)?;
+        }
+        let idle = dp_idle::registers()
+            .map_err(Error::Geometry)?
+            .readback(&mut read)
+            .map_err(Error::Read)?;
+        let mut word = |register| {
+            let value =
+                read(register).map_err(|error| Error::Read(srng_hw::ReadError::Access(error)))?;
+            if value == u32::MAX {
+                return Err(Error::Read(srng_hw::ReadError::Unavailable(register)));
+            }
+            Ok(value)
+        };
+        Ok(Self {
+            boot,
+            rings,
+            idle,
+            reo_enable: word(device(REO_BASE))?,
+            idle_control: word(device(WBM_BASE + 0x240))?,
+            idle_size: word(device(WBM_BASE + 0x244))?,
+        })
+    }
+
+    /// Original boot of this observation.
+    #[must_use]
+    pub const fn boot(&self) -> BootIdentity {
+        self.boot
+    }
+
+    /// Bit mask of enabled common rings in the native inventory order.
+    /// The separately represented idle ring is not part of this mask.
+    #[must_use]
+    pub fn enabled(&self) -> u32 {
+        self.rings
+            .iter()
+            .enumerate()
+            .fold(0, |mask, (index, ring)| {
+                mask | (u32::from(ring.enabled()) << index)
+            })
+    }
+}
+
+/// Original common UMAC idle controller configuration.
+/// The normal request is distinct from its actual idle signals.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IdleControl {
+    /// Normal idle request, inter-state delays and block masks.
+    pub request: u32,
+    /// Software request override register.
+    pub request_override: u32,
+    /// FSM enable, force-idle and wait state control.
+    pub fsm: u32,
+    /// Software acknowledgement override register.
+    pub response_override: u32,
+}
+
+impl IdleControl {
+    fn read<E>(read: &mut impl FnMut(Register) -> Result<u32, E>) -> Result<Self, Error<E>> {
+        let mut word = |offset: u32| super::peer::word(read, 0x00a4_0000 + offset);
+        Ok(Self {
+            request: word(0xcc)?,
+            request_override: word(0xd0)?,
+            fsm: word(0xd4)?,
+            response_override: word(0xe0)?,
+        })
+    }
+
+    /// The observed request is asserted with no masks or software overrides.
+    /// This describes the controller settings, not acknowledgement.
+    #[must_use]
+    pub const fn normal_request(self) -> bool {
+        self.request & !0x0000_ffff == 0
+            && self.request & 1 != 0
+            && self.request_override == 0
+            && self.fsm == 1
+            && self.response_override == 0
+    }
+}
+
+/// Raw common idle sequencer readback, qualified on Wave7 RTL 0x5c.
+///
+/// The state number and busy bit follow the public register layout.
+/// The state transition predicates and interface bit meanings are not
+/// established; this observation does not authorize DMA reclamation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IdleSequencer {
+    /// Main state and generator busy flag.
+    pub state: u32,
+    /// Raw request/response interface word.
+    pub interface: u32,
+    /// Raw generator error status and software error-data field.
+    pub error: u32,
+}
+
+impl IdleSequencer {
+    /// Decode the state number when the register layout is valid.
+    #[must_use]
+    pub const fn main_state(self) -> Option<u8> {
+        if self.state & !0x1f == 0 {
+            Some((self.state & 0xf) as u8)
+        } else {
+            None
+        }
+    }
+
+    /// The generator is busy, distinct from downstream idle indications.
+    #[must_use]
+    pub const fn busy(self) -> Option<bool> {
+        if self.state & !0x1f == 0 {
+            Some(self.state & 0x10 != 0)
+        } else {
+            None
+        }
+    }
+
+    /// Actual error status, excluding software error-data bits.
+    #[must_use]
+    pub const fn error_flags(self) -> Option<u8> {
+        if self.error & !0x7df == 0 {
+            Some((self.error & 0x1f) as u8)
+        } else {
+            None
+        }
+    }
+}
+
+/// Read-only sample of the common idle controller from one powered boot.
+///
+/// Configurations are read on both sides of the actual signal sample.
+/// A sequential MMIO sample cannot prove an uninterrupted DMA fence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IdleObservation {
+    boot: BootIdentity,
+    /// RTL version of the common UMAC.
+    pub rtl: u32,
+    /// Controller configuration before reading status.
+    pub before: IdleControl,
+    /// Actual block idle signal bits: TQM, WBM, TCL, REO and MXI.
+    pub signals: u32,
+    /// Common WBM release, TQM, REO and TCL nonempty indications.
+    pub nonempty: u32,
+    /// WBM aggregate idle status.
+    pub wbm_status: u32,
+    /// WBM idle sequence state.
+    pub wbm_sequence: u32,
+    /// REO idle request cache and age-list flush configuration.
+    pub reo_flush_control: u32,
+    /// Raw common sequencer debug state and interface.
+    pub sequencer: IdleSequencer,
+    /// Controller configuration after reading status.
+    pub after: IdleControl,
+}
+
+impl IdleObservation {
+    /// Read the original controller without modifying hardware.
+    ///
+    /// # Errors
+    /// An unavailable register or failed access rejects the observation.
+    pub fn read<E>(
+        boot: BootIdentity,
+        mut read: impl FnMut(Register) -> Result<u32, E>,
+    ) -> Result<Self, Error<E>> {
+        use super::peer::word;
+        let rtl = word(&mut read, 0x00a4_0014)?;
+        let before = IdleControl::read(&mut read)?;
+        let signals = word(&mut read, 0x00a4_00d8)?;
+        let nonempty = word(&mut read, 0x00a4_00dc)?;
+        let wbm_status = word(&mut read, WBM_BASE + 0x5c)?;
+        let wbm_sequence = word(&mut read, WBM_BASE + 0x70)?;
+        let reo_flush_control = word(&mut read, REO_BASE + 0x4c)?;
+        let sequencer = IdleSequencer {
+            state: word(&mut read, 0x00a4_2004)?,
+            interface: word(&mut read, 0x00a4_2008)?,
+            error: word(&mut read, 0x00a4_200c)?,
+        };
+        let after = IdleControl::read(&mut read)?;
+        Ok(Self {
+            boot,
+            rtl,
+            before,
+            signals,
+            nonempty,
+            wbm_status,
+            wbm_sequence,
+            reo_flush_control,
+            sequencer,
+            after,
+        })
+    }
+
+    /// The original incarnation of the physical radio.
+    #[must_use]
+    pub const fn boot(&self) -> BootIdentity {
+        self.boot
+    }
+
+    /// Whether both control reads represent the same original, ordinary
+    /// request on the observed Wave7 RTL. A lost gate or override never
+    /// qualifies as a normal request.
+    #[must_use]
+    pub fn normal_request_held(&self) -> bool {
+        self.rtl == 0x5c
+            && self.before == self.after
+            && self.before.normal_request()
+            && self.reo_flush_control == 3
+    }
+
+    /// Bits for blocks not reporting idle in the qualified signal word.
+    /// Return None for an unqualified layout or reserved-bit readback.
+    #[must_use]
+    pub const fn missing_signals(&self) -> Option<u32> {
+        if self.rtl == 0x5c && self.signals & !0x1f == 0 {
+            Some(!self.signals & 0x1f)
+        } else {
+            None
+        }
+    }
+
+    /// All five actual idle signals and the WBM aggregate and sequence
+    /// indications observed with the normal request still held. This
+    /// does not include peer endpoint state or independent fabric isolation.
+    #[must_use]
+    pub fn aggregate_idle_indicated(&self) -> bool {
+        self.normal_request_held()
+            && self.missing_signals() == Some(0)
+            && self.sequencer.main_state().is_some()
+            && self.sequencer.interface & !0x00ff_ffff == 0
+            && self.sequencer.error_flags() == Some(0)
+            && self.nonempty == 0
+            && self.wbm_status & (1 << 15) != 0
+            && self.wbm_sequence & (1 << 4) != 0
+    }
+}

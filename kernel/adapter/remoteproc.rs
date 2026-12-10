@@ -7,11 +7,78 @@ use wireless_ath12k::{
     ce_hw::Chip,
     firmware_files::Profile,
     qrtr::Instance,
-    remoteproc_power::{self, Io, Phase, Power, Snapshot, State},
+    remoteproc_power::{self, Epoch, Io, PairSnapshot, Phase, Power, Snapshot, State},
     transport::BootIdentity,
 };
 
 use super::{ath12k_production::FaultSignal, streaming::DeviceRef};
+
+#[repr(C)]
+struct RawPair {
+    child_references: u32,
+    child_state: u32,
+    child_crashes: u32,
+    root_references: u32,
+    root_state: u32,
+    root_crashes: u32,
+}
+
+impl RawPair {
+    fn decode(&self) -> Result<PairSnapshot> {
+        Ok(PairSnapshot {
+            child: snapshot(self.child_references, self.child_state)?,
+            root: snapshot(self.root_references, self.root_state)?,
+            child_crashes: self.child_crashes,
+            root_crashes: self.root_crashes,
+        })
+    }
+}
+
+fn snapshot(references: u32, state: u32) -> Result<Snapshot> {
+    let state = match state {
+        0 => State::Offline,
+        1 => State::Running,
+        2 => State::Crashed,
+        3 => State::Other,
+        _ => return Err(EIO),
+    };
+    Ok(Snapshot { references, state })
+}
+
+struct PairCall<F, R> {
+    callback: Option<F>,
+    result: Option<Result<R>>,
+}
+
+unsafe extern "C" fn pair_callback<F, R>(owner: *mut c_void, pair: *const RawPair) -> c_int
+where
+    F: FnOnce(PairSnapshot) -> Result<R>,
+{
+    // SAFETY: the C helper synchronously invokes this callback while the
+    // stack-owned call context and paired snapshot are live.
+    let call = unsafe { &mut *owner.cast::<PairCall<F, R>>() };
+    let raw = unsafe { &*pair };
+    call.result = Some((|| {
+        let callback = call.callback.take().ok_or(EIO)?;
+        callback(raw.decode()?)
+    })());
+    0
+}
+
+unsafe extern "C" fn group_callback<F, R>(owner: *mut c_void, pairs: *const RawPair) -> c_int
+where
+    F: FnOnce([PairSnapshot; 2]) -> Result<R>,
+{
+    // SAFETY: the C group helper synchronously supplies two initialized
+    // snapshots and the original stack-owned callback context.
+    let call = unsafe { &mut *owner.cast::<PairCall<F, R>>() };
+    let raw = unsafe { &*pairs.cast::<[RawPair; 2]>() };
+    call.result = Some((|| {
+        let callback = call.callback.take().ok_or(EIO)?;
+        callback([raw[0].decode()?, raw[1].decode()?])
+    })());
+    0
+}
 
 unsafe extern "C" {
     fn wireless_redox_userpd_get(
@@ -24,6 +91,17 @@ unsafe extern "C" {
         handle: *mut c_void,
         references: *mut u32,
         state: *mut u32,
+    ) -> c_int;
+    fn wireless_redox_userpd_with_pair(
+        handle: *mut c_void,
+        owner: *mut c_void,
+        callback: unsafe extern "C" fn(*mut c_void, *const RawPair) -> c_int,
+    ) -> c_int;
+    fn wireless_redox_userpd_with_group(
+        first: *mut c_void,
+        second: *mut c_void,
+        owner: *mut c_void,
+        callback: unsafe extern "C" fn(*mut c_void, *const RawPair) -> c_int,
     ) -> c_int;
     fn wireless_redox_userpd_same_root(first: *mut c_void, second: *mut c_void) -> bool;
     fn wireless_redox_userpd_put(handle: *mut c_void);
@@ -64,13 +142,13 @@ unsafe impl Send for Handle {}
 
 impl Drop for Handle {
     fn drop(&mut self) {
-        // SAFETY: exactly one reference acquired from rproc_get_by_phandle.
+        // SAFETY: the original child and root references are owned by this handle.
         unsafe { wireless_redox_userpd_put(self.raw.as_ptr()) };
     }
 }
 
 impl Handle {
-    fn inspect(&mut self, root: bool) -> Result<Snapshot> {
+    fn inspect(&self, root: bool) -> Result<Snapshot> {
         let mut references = 0;
         let mut state = 0;
         // SAFETY: the retained child handle and both output locations are live.
@@ -82,14 +160,52 @@ impl Handle {
             }
         };
         status(result)?;
-        let state = match state {
-            0 => State::Offline,
-            1 => State::Running,
-            2 => State::Crashed,
-            3 => State::Other,
-            _ => return Err(EIO),
+        snapshot(references, state)
+    }
+
+    /// Synchronously hold the original child and root transition locks.
+    /// The callback must not re-enter remoteproc or await SSR work.
+    #[inline(never)]
+    fn with_pair<F, R>(&self, callback: F) -> Result<R>
+    where
+        F: FnOnce(PairSnapshot) -> Result<R>,
+    {
+        let mut call = PairCall {
+            callback: Some(callback),
+            result: None,
         };
-        Ok(Snapshot { references, state })
+        // SAFETY: the helper retains no callback or stack pointer. Both
+        // original processor references remain alive for the entire call.
+        status(unsafe {
+            wireless_redox_userpd_with_pair(
+                self.raw.as_ptr(),
+                (&raw mut call).cast(),
+                pair_callback::<F, R>,
+            )
+        })?;
+        call.result.ok_or(EIO)?
+    }
+
+    #[inline(never)]
+    fn with_group<F, R>(&self, peer: &Self, callback: F) -> Result<R>
+    where
+        F: FnOnce([PairSnapshot; 2]) -> Result<R>,
+    {
+        let mut call = PairCall {
+            callback: Some(callback),
+            result: None,
+        };
+        // SAFETY: both original referenced handles and the stack callback
+        // live through the synchronous call. The helper validates the root.
+        status(unsafe {
+            wireless_redox_userpd_with_group(
+                self.raw.as_ptr(),
+                peer.raw.as_ptr(),
+                (&raw mut call).cast(),
+                group_callback::<F, R>,
+            )
+        })?;
+        call.result.ok_or(EIO)?
     }
 }
 
@@ -217,6 +333,7 @@ impl Drop for RootRegistration {
 pub(crate) struct UserPd {
     handle: ManuallyDrop<Handle>,
     power: Power,
+    epoch: Option<Epoch>,
     boot: BootIdentity,
     instance: Instance,
     profile: Profile,
@@ -253,6 +370,7 @@ impl UserPd {
         Ok(Self {
             handle: ManuallyDrop::new(handle),
             power: Power::new(),
+            epoch: None,
             boot,
             instance,
             profile,
@@ -316,13 +434,72 @@ impl UserPd {
         if self.power.phase() != Phase::New {
             return Err(EBUSY);
         }
-        for root in [false, true] {
-            let snapshot = self.handle.inspect(root)?;
-            if snapshot.references != 0 || snapshot.state != State::Offline {
+        let epoch = self
+            .handle
+            .with_pair(|pair| Epoch::prepare(pair).map_err(|_| EBUSY))?;
+        if self.epoch.is_some_and(|previous| previous != epoch) {
+            return Err(EBUSY);
+        }
+        self.epoch = Some(epoch);
+        Ok(())
+    }
+
+    /// Execute against the original powered epoch. The paired transition
+    /// locks exclude Linux stop/recovery during the callback; the callback
+    /// must not call remoteproc or wait for firmware/SSR work. An abrupt
+    /// physical fault remains possible and is not a DMA fence.
+    pub(super) fn with_powered<R>(&self, callback: impl FnOnce() -> Result<R>) -> Result<R> {
+        if self.power.phase() != Phase::Held {
+            return Err(EBUSY);
+        }
+        let epoch = self.epoch.ok_or(EBUSY)?;
+        self.handle.with_pair(|pair| {
+            epoch.powered(pair).map_err(|_| EBUSY)?;
+            if self
+                .watch
+                .as_ref()
+                .is_some_and(|watch| watch.callback.gate.invalidated())
+            {
                 return Err(EBUSY);
             }
+            callback()
+        })
+    }
+
+    /// Execute a group operation with both original child transitions and
+    /// the shared root excluded. The callback may use either original
+    /// mapping but must not re-enter remoteproc or await firmware work.
+    pub(super) fn with_powered_group<R>(
+        &self,
+        peer: &Self,
+        callback: impl FnOnce() -> Result<R>,
+    ) -> Result<R> {
+        if self.boot.device == peer.boot.device
+            || self.power.phase() != Phase::Held
+            || peer.power.phase() != Phase::Held
+        {
+            return Err(EBUSY);
         }
-        Ok(())
+        let epochs = [self.epoch.ok_or(EBUSY)?, peer.epoch.ok_or(EBUSY)?];
+        let invalidated = || {
+            [self, peer].into_iter().any(|member| {
+                member
+                    .watch
+                    .as_ref()
+                    .is_some_and(|watch| watch.callback.gate.invalidated())
+            })
+        };
+        self.handle.with_group(&peer.handle, |pairs| {
+            Epoch::powered_group(epochs, pairs).map_err(|_| EBUSY)?;
+            if invalidated() {
+                return Err(EBUSY);
+            }
+            let result = callback()?;
+            if invalidated() {
+                return Err(EBUSY);
+            }
+            Ok(result)
+        })
     }
 
     /// The shared root must be offline after all child boot references
@@ -339,7 +516,12 @@ impl UserPd {
     }
 
     pub(crate) fn start(&mut self) -> core::result::Result<(), remoteproc_power::Error<Error>> {
-        self.power.start(&mut *self.handle)
+        if self.epoch.is_none() {
+            return Err(remoteproc_power::Error::Observe(EBUSY));
+        }
+        self.power.start(&mut *self.handle)?;
+        self.with_powered(|| Ok(()))
+            .map_err(remoteproc_power::Error::Observe)
     }
 
     pub(crate) fn stop_firmware(

@@ -1,0 +1,109 @@
+# Stock cycle SHA256 8fc0d5ffb40fbf718768720faca41a836a970aad0a4d1f77181e2472539e056b
+member=c000000.wifi phase=before-off state=2
+wbm=enable value=0000007d
+wbm=posted_write value=00000000
+wbm=release_enable value=0000003e
+wbm=release_enable2 value=00000002
+wbm=msdu_enable value=00000000
+wbm=link_enable value=00000013
+wbm=chip_id value=00000001
+wbm=out1_cfg value=00000005
+wbm=out2_cfg value=00000006
+wbm=misc_enable value=000002df
+wbm=release value=00000000
+wbm=release2 value=00000002
+wbm=msdu_ring value=00000000
+wbm=link_ring value=00000000
+wbm=misc_ring value=00000000
+wbm=release_flush value=00000020
+wbm=idle value=00174fff
+wbm=idle_sequence value=00000000
+wbm=parser value=00000420
+wbm=sm0 value=00000000
+wbm=sm1 value=00000000
+wbm=sm2 value=00000000
+wbm_mlo=in1 base_lsb=4e23df40 base_msb=00800000 misc=00000043 head=00000000 tail=00000000 wb_lsb=4e25dfc0 wb_msb=00000000
+wbm_mlo=in2 base_lsb=00000000 base_msb=00000000 misc=00000080 head=00000000 tail=00000000 wb_lsb=00000000 wb_msb=00000000
+wbm_mlo=out1 base_lsb=4e0bdf40 base_msb=00800000 misc=00000043 head=00000000 tail=00000000 wb_lsb=4e0ddf80 wb_msb=00000000
+wbm_mlo=out2 base_lsb=00000000 base_msb=00000000 misc=00000080 head=00000000 tail=00000000 wb_lsb=00000000 wb_msb=00000000
+member=c000000.wifi phase=after-off state=2
+wbm=enable value=0000007d
+wbm=posted_write value=00000000
+wbm=release_enable value=0000003e
+wbm=release_enable2 value=00000002
+wbm=msdu_enable value=00000000
+wbm=link_enable value=00000013
+wbm=chip_id value=00000001
+wbm=out1_cfg value=00000005
+wbm=out2_cfg value=00000006
+wbm=misc_enable value=000002df
+wbm=release value=00000000
+wbm=release2 value=00000002
+wbm=msdu_ring value=00000000
+wbm=link_ring value=00000000
+wbm=misc_ring value=00000000
+wbm=release_flush value=00000020
+wbm=idle value=00174fff
+wbm=idle_sequence value=00000000
+wbm=parser value=00000420
+wbm=sm0 value=00000000
+wbm=sm1 value=00000000
+wbm=sm2 value=00000000
+wbm_mlo=in1 base_lsb=4e23df40 base_msb=00800000 misc=00000043 head=00000000 tail=00000000 wb_lsb=4e25dfc0 wb_msb=00000000
+wbm_mlo=in2 base_lsb=00000000 base_msb=00000000 misc=00000080 head=00000000 tail=00000000 wb_lsb=00000000 wb_msb=00000000
+wbm_mlo=out1 base_lsb=4e0bdf40 base_msb=00800000 misc=00000043 head=00000000 tail=00000000 wb_lsb=4e0ddf80 wb_msb=00000000
+wbm_mlo=out2 base_lsb=00000000 base_msb=00000000 misc=00000080 head=00000000 tail=00000000 wb_lsb=00000000 wb_msb=00000000
+member=soc@0:wifi phase=before-off state=2
+wbm=enable value=0000007d
+wbm=posted_write value=00000000
+wbm=release_enable value=0000003e
+wbm=release_enable2 value=00000004
+wbm=msdu_enable value=00000000
+wbm=link_enable value=00000013
+wbm=chip_id value=00000002
+wbm=out1_cfg value=00000004
+wbm=out2_cfg value=00000003
+wbm=misc_enable value=000004df
+wbm=release value=00000000
+wbm=release2 value=00000004
+wbm=msdu_ring value=00000000
+wbm=link_ring value=00000000
+wbm=misc_ring value=00000000
+wbm=release_flush value=00000020
+wbm=idle value=00174fff
+wbm=idle_sequence value=00000000
+wbm=parser value=00000420
+wbm=sm0 value=00000000
+wbm=sm1 value=00000000
+wbm=sm2 value=00000000
+wbm_mlo=in1 base_lsb=00000000 base_msb=00000000 misc=00000080 head=00000000 tail=00000000 wb_lsb=00000000 wb_msb=00000000
+wbm_mlo=in2 base_lsb=4e0bdf40 base_msb=00800000 misc=00000043 head=00000000 tail=00000000 wb_lsb=4e0ddfc0 wb_msb=00000000
+wbm_mlo=out1 base_lsb=00000000 base_msb=00000000 misc=00000080 head=00000000 tail=00000000 wb_lsb=00000000 wb_msb=00000000
+wbm_mlo=out2 base_lsb=4e23df40 base_msb=00800000 misc=00000043 head=00000000 tail=00000000 wb_lsb=4e25df80 wb_msb=00000000
+member=soc@0:wifi phase=after-off state=2
+wbm=enable value=0000007d
+wbm=posted_write value=00000000
+wbm=release_enable value=0000003e
+wbm=release_enable2 value=00000004
+wbm=msdu_enable value=00000000
+wbm=link_enable value=00000013
+wbm=chip_id value=00000002
+wbm=out1_cfg value=00000004
+wbm=out2_cfg value=00000003
+wbm=misc_enable value=000004df
+wbm=release value=00000000
+wbm=release2 value=00000004
+wbm=msdu_ring value=00000000
+wbm=link_ring value=00000000
+wbm=misc_ring value=00000000
+wbm=release_flush value=00000020
+wbm=idle value=00174fff
+wbm=idle_sequence value=00000000
+wbm=parser value=00000420
+wbm=sm0 value=00000000
+wbm=sm1 value=00000000
+wbm=sm2 value=00000000
+wbm_mlo=in1 base_lsb=00000000 base_msb=00000000 misc=00000080 head=00000000 tail=00000000 wb_lsb=00000000 wb_msb=00000000
+wbm_mlo=in2 base_lsb=4e0bdf40 base_msb=00800000 misc=00000043 head=00000000 tail=00000000 wb_lsb=4e0ddfc0 wb_msb=00000000
+wbm_mlo=out1 base_lsb=00000000 base_msb=00000000 misc=00000080 head=00000000 tail=00000000 wb_lsb=00000000 wb_msb=00000000
+wbm_mlo=out2 base_lsb=4e23df40 base_msb=00800000 misc=00000043 head=00000000 tail=00000000 wb_lsb=4e25df80 wb_msb=00000000
