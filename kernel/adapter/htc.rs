@@ -12,6 +12,7 @@ use core::{
     sync::atomic::{AtomicBool, Ordering},
 };
 use kernel::{
+    alloc::KVBox,
     prelude::*,
     sync::{Arc, lock::Lock},
 };
@@ -23,7 +24,8 @@ use wireless_ath12k::{
     htc_ingress::{self, Event, Ingress},
     htt, key_program, mgmt_tx, peer, qmi_session, regulatory, regulatory_policy, ring_io, scan,
     transport::{self, BootIdentity, ControlTicket, Reservation, RetirementError, VifTarget},
-    twt_dialog::owner as twt_owner, vdev, wmi_key, wmi_regulatory, wmi_vdev,
+    twt_dialog::owner as twt_owner,
+    vdev, wmi_key, wmi_regulatory, wmi_vdev,
 };
 
 use super::{
@@ -167,7 +169,7 @@ struct Shared<P: Protocol> {
     group_admission: Arc<wireless_ath12k::platform_lifecycle::Admission>,
     closed: AtomicBool,
     #[pin]
-    ingress: Lock<Ingress<KBox<transport::TransportSlot>>, IrqSave>,
+    ingress: Lock<Ingress<KVBox<transport::TransportSlot>>, IrqSave>,
     #[pin]
     management: Lock<management::State, IrqSave>,
     #[pin]
@@ -196,6 +198,13 @@ impl<P: Protocol> Clone for Controller<P> {
     }
 }
 
+// Host-only state, including all retained dialog selectors. No physical
+// contiguity is required. Initialize directly into its heap allocation.
+#[inline(never)]
+fn allocate_transport() -> Result<KVBox<transport::TransportSlot>> {
+    Ok(KVBox::new_uninit(GFP_KERNEL)?.write(const { transport::TransportSlot::EMPTY }))
+}
+
 impl<P: Protocol> Controller<P> {
     pub(crate) fn new(
         boot: BootIdentity,
@@ -207,7 +216,7 @@ impl<P: Protocol> Controller<P> {
         if !peers.contains(boot) {
             return Err(EINVAL);
         }
-        let storage = KBox::new_uninit(GFP_KERNEL)?.write(transport::TransportSlot::EMPTY);
+        let storage = allocate_transport()?;
         let ingress = Ingress::new(boot, storage).map_err(|_| EINVAL)?;
         let management = management::State::new()?;
         let shared = Arc::pin_init(
@@ -692,14 +701,23 @@ impl<P: Protocol> Controller<P> {
             let mut ingress = self.shared.ingress.lock();
             self.admission()?;
             let transport = ingress.transport_mut()?;
-            let ready = transport.radio_ready().ok_or(transport::Error::RadioNotReady)?;
-            let pipe = transport.binding(ready.plan().endpoint())
-                .ok_or(transport::Error::UnboundEndpoint)?.tx_pipe;
+            let ready = transport
+                .radio_ready()
+                .ok_or(transport::Error::RadioNotReady)?;
+            let pipe = transport
+                .binding(ready.plan().endpoint())
+                .ok_or(transport::Error::UnboundEndpoint)?
+                .tx_pipe;
             (pipe, transport.prepare_twt_radio(command)?)
         };
         let ticket = frame.ticket();
         let mapped = self.map(frame.bytes());
-        self.finish_mapping(pipe, Some(Ticket::TwtRadio(ticket)), frame.into_reservation(), mapped)
+        self.finish_mapping(
+            pipe,
+            Some(Ticket::TwtRadio(ticket)),
+            frame.into_reservation(),
+            mapped,
+        )
     }
 
     /// Inspect the radio-wide result under the original ingress lock.
@@ -720,10 +738,13 @@ impl<P: Protocol> Controller<P> {
         let mut ingress = self.shared.ingress.lock();
         self.admission()?;
         let transport = ingress.transport_mut()?;
-        if !matches!(transport.twt_radio_phase(), transport::TwtRadioPhase::Awaiting { ticket: current, .. } if current == ticket) {
+        if !matches!(transport.twt_radio_phase(), transport::TwtRadioPhase::Awaiting { ticket: current, .. } if current == ticket)
+        {
             return Ok(false);
         }
-        transport.twt_radio_timeout(ticket).map_err(htc_ingress::Error::Transport)?;
+        transport
+            .twt_radio_timeout(ticket)
+            .map_err(htc_ingress::Error::Transport)?;
         Ok(true)
     }
 
@@ -744,14 +765,26 @@ impl<P: Protocol> Controller<P> {
             let mut ingress = self.shared.ingress.lock();
             self.admission()?;
             let transport = ingress.transport_mut()?;
-            let ready = transport.radio_ready().ok_or(transport::Error::RadioNotReady)?;
-            let pipe = transport.binding(ready.plan().endpoint())
-                .ok_or(transport::Error::UnboundEndpoint)?.tx_pipe;
-            Ok::<_, PrepareError>((pipe, transport.prepare_twt_dialog(dialogs, authority, peers, submission)?))
+            let ready = transport
+                .radio_ready()
+                .ok_or(transport::Error::RadioNotReady)?;
+            let pipe = transport
+                .binding(ready.plan().endpoint())
+                .ok_or(transport::Error::UnboundEndpoint)?
+                .tx_pipe;
+            Ok::<_, PrepareError>((
+                pipe,
+                transport.prepare_twt_dialog(dialogs, authority, peers, submission)?,
+            ))
         })?;
         let ticket = frame.ticket();
         let mapped = self.map(frame.bytes());
-        self.finish_mapping(pipe, Some(Ticket::TwtDialog(ticket)), frame.into_reservation(), mapped)
+        self.finish_mapping(
+            pipe,
+            Some(Ticket::TwtDialog(ticket)),
+            frame.into_reservation(),
+            mapped,
+        )
     }
 
     /// Hold the original upper authority borrow, group peer registry and
@@ -775,18 +808,29 @@ impl<P: Protocol> Controller<P> {
             return Err(PublishError::AlreadyPublished);
         }
         let Some(Ticket::TwtDialog(ticket)) = pending.ticket else {
-            return Err(PublishError::Ingress(htc_ingress::Error::Transport(transport::Error::InvalidReservation)));
+            return Err(PublishError::Ingress(htc_ingress::Error::Transport(
+                transport::Error::InvalidReservation,
+            )));
         };
         self.shared.peers.with_peers(|peers| {
-            let peers = peers.ok_or(PublishError::Ingress(htc_ingress::Error::Transport(transport::Error::PeerRegistryRequired)))?;
+            let peers = peers.ok_or(PublishError::Ingress(htc_ingress::Error::Transport(
+                transport::Error::PeerRegistryRequired,
+            )))?;
             let mut ingress = self.shared.ingress.lock();
             self.admission().map_err(PublishError::Ingress)?;
             let transport = ingress.transport_mut().map_err(PublishError::Ingress)?;
-            transport.publish_twt_dialog(dialogs, authority, peers, ticket, |transport, peers| {
-                hif.submit(pending.identity, transport, core::slice::from_mut(&mut pending.send), Some(peers))
+            transport
+                .publish_twt_dialog(dialogs, authority, peers, ticket, |transport, peers| {
+                    hif.submit(
+                        pending.identity,
+                        transport,
+                        core::slice::from_mut(&mut pending.send),
+                        Some(peers),
+                    )
                     .map(|count| count != 0)
                     .map_err(PublishError::Ring)
-            }).map_err(|error| PublishError::Ingress(htc_ingress::Error::Transport(error)))?
+                })
+                .map_err(|error| PublishError::Ingress(htc_ingress::Error::Transport(error)))?
         })
     }
 
@@ -804,10 +848,14 @@ impl<P: Protocol> Controller<P> {
         A: AsRef<[wireless_mac80211::twt::Slot]> + AsMut<[wireless_mac80211::twt::Slot]>,
     {
         self.shared.peers.with_peers(|peers| {
-            let peers = peers.ok_or(htc_ingress::Error::Transport(transport::Error::PeerRegistryRequired))?;
+            let peers = peers.ok_or(htc_ingress::Error::Transport(
+                transport::Error::PeerRegistryRequired,
+            ))?;
             let mut ingress = self.shared.ingress.lock();
             self.admission()?;
-            ingress.transport_mut()?.complete_twt_dialog(dialogs, authority, peers, observation, outcome)
+            ingress
+                .transport_mut()?
+                .complete_twt_dialog(dialogs, authority, peers, observation, outcome)
                 .map_err(htc_ingress::Error::Transport)
         })
     }
@@ -1312,6 +1360,38 @@ impl<P: Protocol> Controller<P> {
 
     /// Reserve the exact group link transition and HTC credits, then map
     /// outside both group and device ingress locks.
+    /// Join the original peer's TWT route before its upper owner closes
+    /// physical queues. Upper admission remains closed through deletion.
+    pub(crate) fn check_peer_twt_drained(&self, link: peer::LinkId) -> Result {
+        self.peer_twt_transition(link, false)
+    }
+
+    /// Close the physical peer with the same peer/ingress lock order as
+    /// TWT publication. A successful call cannot race another dialog.
+    pub(crate) fn begin_peer_delete(&self, link: peer::LinkId) -> Result {
+        self.peer_twt_transition(link, true)
+    }
+
+    fn peer_twt_transition(&self, link: peer::LinkId, delete: bool) -> Result {
+        self.shared.peers.with_peers(|peers| {
+            let peers = peers.ok_or(ENODEV)?;
+            let mut ingress = self.shared.ingress.lock();
+            self.admission().map_err(|_| ENODEV)?;
+            let transport = ingress.transport_mut().map_err(|_| ENODEV)?;
+            let result = if delete {
+                transport.begin_peer_delete(peers, link)
+            } else {
+                transport.check_peer_twt_drained(peers, link)
+            };
+            result.map_err(|error| match error {
+                transport::Error::Twt(wireless_ath12k::twt_dialog::Error::Busy)
+                | transport::Error::Peer(peer::Error::Busy | peer::Error::WrongPhase)
+                | transport::Error::Vdev(vdev::Error::WrongPhase) => EBUSY,
+                _ => EIO,
+            })
+        })
+    }
+
     pub(crate) fn prepare_peer(
         &self,
         command: peer::Command<'_>,

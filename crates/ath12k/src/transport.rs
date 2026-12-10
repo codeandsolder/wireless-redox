@@ -444,17 +444,46 @@ struct TwtPrepared {
     submission: twt_owner::Submission,
 }
 
+// Keep the exact original peer/VIF only while firmware may own an
+// agreement. The operation tombstone outlives that physical ownership.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct TwtRoute {
+    vif: VifTarget,
+    link: peer::LinkId,
+}
+
+impl TwtRoute {
+    const fn from_submission(submission: twt_owner::Submission) -> Self {
+        let route = submission.binding().route();
+        Self {
+            vif: route.spec.vif,
+            link: route.link,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct TwtUse {
+    used: u8,
+    live: Option<TwtRoute>,
+}
+
+impl TwtUse {
+    const EMPTY: Self = Self {
+        used: 0,
+        live: None,
+    };
+}
+
 #[derive(Clone, Copy, Debug)]
 struct TwtCommit {
     ticket: ControlTicket,
     handle: u8,
     mask: u8,
     epoch: NonZeroU64,
+    route: TwtRoute,
 }
 
-// Bits 0..6 retain the original published operation selectors. Bit 7
-// tracks a firmware dialog still owned by the shared agreement authority.
-const TWT_LIVE: u8 = 0x80;
 /// Country selection and its exact response reservation.
 pub type CountryFrame = CommandFrame<28>;
 
@@ -918,7 +947,7 @@ pub struct Transport {
     twt_armed: Option<ControlTicket>,
     twt_published: Option<twt_owner::Published>,
     twt_epoch: Option<NonZeroU64>,
-    twt_used: [u8; twt_owner::HANDLES],
+    twt_used: [TwtUse; twt_owner::HANDLES],
     lmac: Option<dp_lmac::Program>,
     monitor_pending: Option<Command>,
     scan_pending: Option<Command>,
@@ -975,7 +1004,7 @@ impl TransportSlot {
             twt_armed: None,
             twt_published: None,
             twt_epoch: None,
-            twt_used: [0; twt_owner::HANDLES],
+            twt_used: [TwtUse::EMPTY; twt_owner::HANDLES],
             lmac: None,
             monitor_pending: None,
             scan_pending: None,
@@ -2050,6 +2079,7 @@ impl Transport {
         target: VifTarget,
         peers: &peer::Registry<'_>,
     ) -> Result<(), Error> {
+        self.check_twt_vif_drain(target)?;
         Self::check_peer_drain(Some(peers), target)?;
         Ok(self.vdevs.release_drained(target)?)
     }
@@ -2097,6 +2127,9 @@ impl Transport {
             vdev::Command::Start(_) | vdev::Command::Up(_) | vdev::Command::Beacon(_)
         );
         let delete = matches!(command, vdev::Command::Delete(_));
+        if Self::twt_disrupts_vif(command.operation()) {
+            self.check_twt_vif_drain(command.target())?;
+        }
         if self
             .key_peer
             .is_some_and(|peer| peer.spec.vif == command.target())
@@ -2168,6 +2201,37 @@ impl Transport {
         })
     }
 
+    fn twt_routes(&self) -> impl Iterator<Item = TwtRoute> + '_ {
+        self.twt_used.iter().filter_map(|entry| entry.live).chain(
+            self.twt_prepared
+                .map(|pending| TwtRoute::from_submission(pending.submission)),
+        )
+    }
+
+    fn check_twt_vif_drain(&self, target: VifTarget) -> Result<(), Error> {
+        if self.twt_routes().any(|route| route.vif == target) {
+            return Err(Error::Twt(twt_dialog::Error::Busy));
+        }
+        Ok(())
+    }
+
+    fn check_twt_peer_drain(&self, link: peer::LinkId) -> Result<(), Error> {
+        if self.twt_routes().any(|route| route.link == link) {
+            return Err(Error::Twt(twt_dialog::Error::Busy));
+        }
+        Ok(())
+    }
+
+    const fn twt_disrupts_vif(operation: vdev::Operation) -> bool {
+        matches!(
+            operation,
+            vdev::Operation::Start
+                | vdev::Operation::Down
+                | vdev::Operation::Stop
+                | vdev::Operation::Delete
+        )
+    }
+
     /// Inspect the original radio-wide TWT state. A reported enable is
     /// not an installed agreement or authorization to perform RF work.
     #[must_use]
@@ -2195,7 +2259,7 @@ impl Transport {
         }
         if !enable
             && (self.twt_prepared.is_some()
-                || self.twt_used.iter().any(|mask| mask & TWT_LIVE != 0))
+                || self.twt_used.iter().any(|entry| entry.live.is_some()))
         {
             return Err(Error::Twt(twt_dialog::Error::Busy));
         }
@@ -2268,9 +2332,14 @@ impl Transport {
         if self.twt_epoch.is_some_and(|current| current != epoch) {
             return Err(Error::Twt(twt_dialog::Error::Stale));
         }
-        let used = self.twt_used[usize::from(submission.dialog().id)];
-        if used & submission.operation().mask() != 0
-            || (submission.operation() != twt_dialog::Operation::Add && used & TWT_LIVE == 0)
+        let entry = self.twt_used[usize::from(submission.dialog().id)];
+        let route = TwtRoute::from_submission(*submission);
+        if entry.used & submission.operation().mask() != 0
+            || if submission.operation() == twt_dialog::Operation::Add {
+                entry.live.is_some()
+            } else {
+                entry.live != Some(route)
+            }
         {
             return Err(Error::Twt(twt_dialog::Error::Busy));
         }
@@ -2390,7 +2459,7 @@ impl Transport {
             .complete(authority, peers, observation, outcome)
             .map_err(Error::Twt)?;
         if !retained {
-            self.twt_used[usize::from(handle)] &= !TWT_LIVE;
+            self.twt_used[usize::from(handle)].live = None;
         }
         Ok(())
     }
@@ -2672,6 +2741,39 @@ impl Transport {
         Ok(ticket)
     }
 
+    /// Join TWT ownership before acknowledging the original peer drain.
+    /// The caller still owes all packet/key/queue joins and must close
+    /// upper admission through the following delete transition.
+    /// # Errors
+    /// Foreign peer route or retained firmware agreement.
+    pub fn check_peer_twt_drained(
+        &self,
+        peers: &peer::Registry<'_>,
+        link: peer::LinkId,
+    ) -> Result<(), Error> {
+        // A drain may be joining a stopped VDEV or revoked RF policy.
+        // Match only the original route here; do not require new RF admission.
+        let radio = self.radio_ready().ok_or(Error::RadioNotReady)?.radio();
+        if peers.target(link)?.vif.radio != radio {
+            return Err(Error::WrongRadioPlan);
+        }
+        self.check_twt_peer_drain(link)
+    }
+
+    /// Close the original physical peer only after its TWT transactions
+    /// are resolved. Keep peer and transport serialization together so
+    /// a concurrent TWT publication cannot strand its completion route.
+    /// # Errors
+    /// Foreign/invalid peer or still-owned TWT dialog.
+    pub fn begin_peer_delete(
+        &self,
+        peers: &mut peer::Registry<'_>,
+        link: peer::LinkId,
+    ) -> Result<(), Error> {
+        self.check_peer_twt_drained(peers, link)?;
+        Ok(peers.begin_delete(link)?)
+    }
+
     /// Reserve an exact group peer command together with device-local HTC
     /// credits. Self/BSS peer creation is valid on a created, not yet started VDEV.
     /// # Errors
@@ -2687,6 +2789,9 @@ impl Transport {
             .is_some_and(|peer| peer.link == command.link())
         {
             return Err(wmi_key::Error::Busy.into());
+        }
+        if !matches!(command, peer::Command::Create { .. }) {
+            self.check_twt_peer_drain(command.link())?;
         }
         let target = peers.target(command.link())?.vif;
         self.check_peer_vif(target)?;
@@ -2723,6 +2828,17 @@ impl Transport {
         peers: Option<&peer::Registry<'_>>,
         publish: bool,
     ) -> Result<Option<wmi_key::Ticket>, Error> {
+        if publish {
+            match reservation.purpose {
+                Purpose::Vdev { ticket, .. } if Self::twt_disrupts_vif(ticket.operation()) => {
+                    self.check_twt_vif_drain(ticket.target())?;
+                }
+                Purpose::Peer(ticket) if ticket.operation() != peer::Operation::Create => {
+                    self.check_twt_peer_drain(ticket.link())?;
+                }
+                _ => {}
+            }
+        }
         match reservation.purpose {
             Purpose::TwtDialog(ticket) => {
                 let pending = self
@@ -3415,6 +3531,7 @@ impl Transport {
                 handle: pending.submission.dialog().id,
                 mask: pending.submission.operation().mask(),
                 epoch: pending.submission.ticket().id().epoch(),
+                route: TwtRoute::from_submission(pending.submission),
             });
         }
         if let Purpose::TwtRadio(ticket) = reservation.purpose {
@@ -3445,7 +3562,9 @@ impl Transport {
         self.vdevs.commit_publications(publication.vdevs);
         if let Some(dialog) = publication.twt_dialog {
             self.twt_prepared = None;
-            self.twt_used[usize::from(dialog.handle)] |= dialog.mask | TWT_LIVE;
+            let entry = &mut self.twt_used[usize::from(dialog.handle)];
+            entry.used |= dialog.mask;
+            entry.live = Some(dialog.route);
             self.twt_epoch = Some(dialog.epoch);
             self.twt_published = Some(twt_owner::Published {
                 ticket: dialog.ticket,

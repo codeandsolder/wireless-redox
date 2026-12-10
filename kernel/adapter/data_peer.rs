@@ -408,7 +408,7 @@ impl Owner {
                     drop(queues.reclaim().ok_or(EIO)?);
                     self.queues = None;
                 }
-                self.with_peer(runtime, |peers| peers.begin_delete(self.single.link()))?;
+                runtime.controller.begin_peer_delete(self.single.link())?;
                 Ok(Progress::Again)
             }
             Phase::DeletePending if self.drained => {
@@ -470,6 +470,11 @@ impl Owner {
         {
             return Err(EBUSY);
         }
+        // A retained TWT result still needs the original live peer. Do
+        // not close the hardware queue owners before that join.
+        runtime
+            .controller
+            .check_peer_twt_drained(self.single.link())?;
         if let Some(queues) = self.queues.as_deref_mut() {
             queues.close();
         }

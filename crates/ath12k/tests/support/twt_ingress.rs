@@ -821,6 +821,177 @@ mod dialog_publication {
         })
     }
 
+    fn check_dialog_route_busy(f: &mut Fixture, peers: &mut Registry<'_>) {
+        let route = f.binding.route();
+        let vif = route.spec.vif;
+        let credits = f.transport.available(f.endpoint);
+        let busy = Error::Twt(twt_dialog::Error::Busy);
+        for command in [
+            vdev::Command::Down(vif),
+            vdev::Command::Stop(vif),
+            vdev::Command::Delete(vif),
+        ] {
+            assert_eq!(
+                f.transport.prepare_vdev(command, Some(peers)).err(),
+                Some(busy)
+            );
+        }
+        let parameters = Association {
+            nss: 1,
+            new_assoc: false,
+            ..Association::default()
+        };
+        for command in [
+            peer::Command::Associate {
+                link: route.link,
+                parameters: &parameters,
+            },
+            peer::Command::Delete(route.link),
+        ] {
+            assert_eq!(
+                f.transport
+                    .prepare_peer(peers, command, &mut [0; MAX_BYTES])
+                    .err(),
+                Some(busy)
+            );
+        }
+        assert_eq!(
+            f.transport.check_peer_twt_drained(peers, route.link),
+            Err(busy)
+        );
+        assert_eq!(f.transport.begin_peer_delete(peers, route.link), Err(busy));
+        assert_eq!(peers.live_link(route.link), Ok(route));
+        assert_eq!(f.transport.release_vdev_drained(vif, peers), Err(busy));
+        assert_eq!(f.transport.available(f.endpoint), credits);
+    }
+
+    #[test]
+    fn original_twt_route_blocks_destructive_commands_until_cancel_or_definitive_retirement() -> Test
+    {
+        with_peer_registry(|peers| {
+            let mut f = Fixture::new(peers)?;
+            let original = f.binding.route();
+            let first = f.setup(peers, 0, 1)?;
+            let (_, mut pending) = f.prepare(peers, &first)?;
+            check_dialog_route_busy(&mut f, peers);
+            check(
+                f.transport
+                    .cancel(pending[0].take().ok_or("pending")?.reservation, Some(peers)),
+            )?;
+            check(f.dialogs.cancel(&mut f.authority, first))?;
+            // No physical command was published; the old VDEV is again available.
+            let down = check(
+                f.transport
+                    .prepare_vdev(vdev::Command::Down(original.spec.vif), Some(peers)),
+            )?;
+            check(f.transport.cancel(down.into_reservation(), Some(peers)))?;
+            let next = f.setup(peers, 0, 2)?;
+            f.publish(peers, &next)?;
+            check_dialog_route_busy(&mut f, peers);
+            check(f.dialogs.timeout(&mut f.authority, next))?;
+            check_dialog_route_busy(&mut f, peers);
+            let add = f.observe(next.dialog(), 0x3e003, 0x2dd, &[0])?;
+            f.finish(
+                peers,
+                add,
+                Completion::Applied(Applied::Setup {
+                    flow: Flow::Individual(0),
+                    agreement: f.agreement,
+                }),
+            )?;
+            check_dialog_route_busy(&mut f, peers);
+            // An unrelated VDEV may still be started and stopped.
+            let other = station_vif(&mut f.transport, f.endpoint, peers)?;
+            assert_ne!(other, original.spec.vif);
+            let stop = check(
+                f.transport
+                    .prepare_vdev(vdev::Command::Stop(other), Some(peers)),
+            )?;
+            check(f.transport.cancel(stop.into_reservation(), Some(peers)))?;
+            let term = check(f.authority.begin(
+                next.ticket().id(),
+                Action::Terminate,
+                Stamp {
+                    clock: HOST,
+                    ticks: 3,
+                },
+                nz(1000),
+            ))?;
+            let services = f.transport.phy_capabilities().ok_or("caps")?.services;
+            let delete = check(f.dialogs.reserve(
+                &f.authority,
+                peers,
+                &services,
+                f.binding,
+                term.ticket,
+                Command::Delete {
+                    persistence: 0,
+                    broadcast: false,
+                },
+            ))?;
+            f.publish(peers, &delete)?;
+            check_dialog_route_busy(&mut f, peers);
+            let ack = f.observe(delete.dialog(), 0x3e00c, 0x3ec, &[0x3e004, 0])?;
+            assert!(
+                f.finish(peers, ack, Completion::Applied(Applied::Terminated))
+                    .is_err()
+            );
+            check_dialog_route_busy(&mut f, peers);
+            let result = f.observe(delete.dialog(), 0x3e004, 0x2de, &[0])?;
+            f.finish(peers, result, Completion::Applied(Applied::Terminated))?;
+            assert!(f.authority.drained());
+            let down = check(
+                f.transport
+                    .prepare_vdev(vdev::Command::Down(original.spec.vif), Some(peers)),
+            )?;
+            check(f.transport.cancel(down.into_reservation(), Some(peers)))?;
+            let parameters = Association {
+                nss: 1,
+                new_assoc: false,
+                ..Association::default()
+            };
+            let reassoc = check(f.transport.prepare_peer(
+                peers,
+                peer::Command::Associate {
+                    link: original.link,
+                    parameters: &parameters,
+                },
+                &mut [0; MAX_BYTES],
+            ))?;
+            check(f.transport.cancel(reassoc.into_reservation(), Some(peers)))?;
+            check(f.transport.check_peer_twt_drained(peers, original.link))?;
+            check(f.transport.begin_peer_delete(peers, original.link))?;
+            assert_eq!(
+                check(peers.snapshot(original.link))?.phase,
+                peer::Phase::DeletePending
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn original_twt_publication_does_not_cross_a_pending_vdev_transition() -> Test {
+        with_peer_registry(|peers| {
+            let mut f = Fixture::new(peers)?;
+            let submission = f.setup(peers, 0, 1)?;
+            let down = check(
+                f.transport
+                    .prepare_vdev(vdev::Command::Down(f.binding.route().spec.vif), Some(peers)),
+            )?;
+            let credits = f.transport.available(f.endpoint);
+            assert!(
+                f.transport
+                    .prepare_twt_dialog(&f.dialogs, &f.authority, peers, submission)
+                    .is_err()
+            );
+            assert_eq!(f.transport.available(f.endpoint), credits);
+            check(f.transport.cancel(down.into_reservation(), Some(peers)))?;
+            f.publish(peers, &submission)?;
+            check_dialog_route_busy(&mut f, peers);
+            Ok(())
+        })
+    }
+
     fn drained_devices(
         boot: wireless_ath12k::transport::BootIdentity,
     ) -> Test<wireless_ath12k::platform_lifecycle::Recovery> {
