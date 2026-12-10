@@ -908,3 +908,48 @@ maximum 968 bytes. Diagnostic cfg80211 object does not emit stack-size
 metadata (production Kbuild already does); no claim of an all-object
 stack audit for this diagnostic. Existing modpost metadata warning only.
 Evidence: mt7925-control-360-20261208/client-rf-20261210-d947b7cb.
+
+### Held-BSS client RF and inventory lifecycle (2026-12-10)
+
+Recovered d206e5a5 on the new #360 worker. The original StationOwner
+now owns its exact network and waveform reservation, independently of
+the published proof snapshot. Before firmware Prepare it acquires all
+grants, stages and prepares the original inventory channel change, and
+arms that exact receipt. The management transport joins the physical ACK,
+revalidates the original topology, grant and permit, commits the channel
+change, then binds the management source. Only an unarmed receipt can
+be cancelled privately. An uncertain MCU outcome retains its owner.
+Data admission closes independently of optional terminal management
+transmission; after that transmission the exact network and grants are
+revoked, and only the original physical drain releases them. Inventory
+release checks the original link/configuration even after interface/wiphy
+closure, and rejects a conflicting transaction or replacement channel.
+
+Each BSS advertisement retains its own original receive metadata and
+source revision, including profiles derived from a transmitted BSSID.
+The latest same-BSSID/channel advertisement, rather than a preferred
+probe with aggregate cache freshness, supplies client RF evidence.
+NetworkAdvertisement parses DS/HT/VHT/HE/EHT operation and verifies the
+actual primary and compatible chosen channel. It derives the 6 GHz AP
+power category and combines the AP's country/power constraint and
+default-client transmit power envelopes. EHT PSD extension entries are
+mapped to their actual selected frequency segment. A subordinate envelope
+does not qualify an ordinary station. Evidence expires at the original
+observation's freshness limit, not at the later time of reservation.
+ManagementTransport::prepare_peer derives this evidence itself; callers
+cannot supply arbitrary network class, power ceiling or expiry.
+
+The existing common network ceiling bounds all fallback waveforms. This
+does not implement per-width power programming: if the installed native
+SKU permits a higher power than the AP-qualified ceiling, admission
+fails. Runtime beacon renewal/changed-constraint revocation, actual
+live MLME effect dispatch, terminal management TX, positive installation
+RF evidence, clock/suspend revocation and physical per-WCID fencing
+remain integration/qualification gates. No live association or RF TX is
+claimed for this checkpoint.
+
+Focused: 13 inventory tests, 17 BSS/profile tests, 4 AP-evidence tests
+passed; strict all-target/all-feature cfg80211 and MT7925 Clippy passed.
+The intermediate diagnostic at 68651700 linked against the original
+Wyse ABI and audited 1611 adapter functions (maximum 2008 B), 376 MT7925
+functions (968 B), and 449 mac80211 functions (1688 B).
