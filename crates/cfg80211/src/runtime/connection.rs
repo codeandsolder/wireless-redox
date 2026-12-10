@@ -587,8 +587,7 @@ impl<B: AsRef<[u8]>> Connection<B> {
         let view = owner.view(decode)?;
         selected.authentication.validate(&view, decode.limits)?;
         let hold = selected.bss.as_ref().ok_or(Error::INVALID)?;
-        let bss = cache.view(hold.id(), now).ok_or(Error::STALE)?;
-        validate_bss(&bss, &selected.topology, &view)?;
+        Self::validate_selected(cache, hold, &selected.topology, &view, now)?;
         let selection = owners::Selected {
             bss: hold,
             topology: selected.topology,
@@ -603,6 +602,18 @@ impl<B: AsRef<[u8]>> Connection<B> {
             &selection,
             now,
         )
+    }
+
+    #[inline(never)]
+    fn validate_selected<T: AsRef<[u8]>, S: AsRef<[bss::Slot<T>]> + AsMut<[bss::Slot<T>]>>(
+        cache: &bss::Cache<T, S>,
+        hold: &bss::Hold,
+        topology: &Topology,
+        request: &Connect<'_>,
+        now: u64,
+    ) -> Result<()> {
+        let view = cache.view(hold.id(), now).ok_or(Error::STALE)?;
+        validate_bss(&view, topology, request)
     }
 
     /// Exact original native connection and socket identity.

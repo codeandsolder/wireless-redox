@@ -299,8 +299,9 @@ impl<'a> View<'a> {
     /// The preferred probe remains available independently for selection and
     /// dumps. A newer beacon must not make an older probe's IEs appear fresh.
     #[must_use = "qualify the selected original advertisement"]
-    pub fn latest(&self) -> Advertisement<'a> {
+    pub fn latest(&self) -> &Advertisement<'a> {
         self.beacon
+            .as_ref()
             .filter(|beacon| {
                 beacon.bssid == self.preferred.bssid
                     && beacon.metadata.frequency_khz == self.preferred.metadata.frequency_khz
@@ -308,7 +309,7 @@ impl<'a> View<'a> {
                     && (beacon.metadata.seen_ms != self.preferred.metadata.seen_ms
                         || beacon.source().revision() > self.preferred.source().revision())
             })
-            .unwrap_or(self.preferred)
+            .unwrap_or(&self.preferred)
     }
 }
 

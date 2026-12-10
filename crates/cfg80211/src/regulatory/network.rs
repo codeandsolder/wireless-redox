@@ -454,7 +454,9 @@ fn country_limits(op: &Operation<'_>, used: ChannelDef) -> Result<Limits, Error>
 /// Original AP advertisement, parsed without inferring local RF authority.
 #[derive(Debug)]
 pub struct NetworkAdvertisement<'a> {
-    advertisement: Advertisement<'a>,
+    bssid: [u8; 6],
+    seen_ms: u64,
+    ies: &'a [u8],
     channel: ChannelDef,
     class: PowerClass,
     op: Operation<'a>,
@@ -464,14 +466,17 @@ impl<'a> NetworkAdvertisement<'a> {
     /// Parse the actual primary, advertised channel operation and power class.
     /// # Errors
     /// Malformed/conflicting operation or missing 6 GHz power-category evidence.
-    pub fn parse(advertisement: Advertisement<'a>, primary: Channel) -> Result<Self, Error> {
+    #[inline(never)]
+    pub fn parse(advertisement: &Advertisement<'a>, primary: Channel) -> Result<Self, Error> {
         if Some(advertisement.metadata.frequency_khz) != primary.frequency_khz() {
             return Err(Error::Evidence);
         }
         let op = Operation::parse(advertisement.ies)?;
         let (channel, class) = operation(primary, &op)?;
         Ok(Self {
-            advertisement,
+            bssid: advertisement.bssid,
+            seen_ms: advertisement.metadata.seen_ms,
+            ies: advertisement.ies,
             channel,
             class,
             op,
@@ -489,22 +494,19 @@ impl<'a> NetworkAdvertisement<'a> {
     /// the independent local regulatory and board authorities still apply.
     /// # Errors
     /// Incompatible geometry, expired observation or malformed/missing limits.
+    #[inline(never)]
     pub fn evidence(&self, used: ChannelDef, now: u64) -> Result<NetworkEvidence, Error> {
-        if self.channel.compatible(used) != Some(self.channel)
-            || !bss::recent(now, self.advertisement.metadata.seen_ms)
-        {
+        if self.channel.compatible(used) != Some(self.channel) || !bss::recent(now, self.seen_ms) {
             return Err(Error::Evidence);
         }
         let expires_ms = self
-            .advertisement
-            .metadata
             .seen_ms
             .checked_add(bss::MAX_AGE_MS)
             .filter(|&expiry| now < expiry)
             .ok_or(Error::Evidence)?;
         let mut limits = country_limits(&self.op, used)?;
         let mut have_tpe = false;
-        for element in Elements::new(self.advertisement.ies) {
+        for element in Elements::new(self.ies) {
             let element = element.map_err(|_| Error::Evidence)?;
             if element.id == ElementId::Standard(195)
                 && let Some(bound) = envelope(element.payload, self.channel, used)?
@@ -517,7 +519,7 @@ impl<'a> NetworkAdvertisement<'a> {
             return Err(Error::Evidence);
         }
         Ok(NetworkEvidence {
-            bssid: self.advertisement.bssid,
+            bssid: self.bssid,
             class: self.class,
             channel: used,
             limits,

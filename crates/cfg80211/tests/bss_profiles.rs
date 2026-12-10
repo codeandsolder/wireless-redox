@@ -148,7 +148,7 @@ fn exact_source_revision_survives_refresh_and_retains_independent_ie_owners() ->
     assert_eq!(view.preferred.ssid, Ssid::Named(b"child"));
     assert_eq!(view.preferred.capability, 1);
     assert_eq!(view.preferred.timestamp, 11);
-    assert_eq!(view.preferred.metadata, meta(10, FREQ));
+    assert_eq!(*view.preferred.metadata, meta(10, FREQ));
     assert_eq!(view.preferred.source(), source);
     assert_eq!(view.preferred.ies.as_ptr(), child_owner);
     assert_eq!(original(&view.preferred)?.ies.as_ptr(), original_ies);
