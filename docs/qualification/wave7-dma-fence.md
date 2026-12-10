@@ -2250,3 +2250,48 @@ most one pending operation and requires fresh, matching readback
 before advancing. Independent post-OFF REO observation is limited
 to the qualified UMAC mapping. Neither this admission session
 nor any local register sample creates a DMA fence witness.
+
+### TQM peer local admission qualification
+
+The exact PD1 b0061b30/b0061bfc..b0061c1c and PD2
+d0067ba8 helpers operate on TQM MLO ring MISC bit 6.
+PD2 tables at d04b89b0/d04b89c0 from q6_fw2.b02 contain
+OUT1/2 0xa3c638/0xa3c6c8 and IN1/2 0xa3c518/0xa3c5a8.
+PD1 uses the corresponding four-byte-lower offsets. Both
+check MISC bits 8..13 and engine +0x64 bits 7..8.
+
+Mode 18 used live WLFW diagnostics for both TQM producers
+then both consumers, and independent UMAC readback for all
+eight endpoints after each OFF and both joins. Configured
+MISC changed 0x43 to 0x03 and remained 0x03, inactive 0x80,
+geometry and reciprocal writebacks unchanged. All valid
+words zero, engine 0xa0415, available 10238 words and stride 2
+for the configured 10240-word rings. Local idle bit remained
+clear. TQM prefetch control remained 9.
+Source 72bfbc77, candidate SHA256
+a1d522556f037537b8632f18bbcd61cfb564feaa3d8776519263de75bf5c3c07.
+Receipt wave7-fence-354-20261210-fw-tqmmlo-hold/cycle.txt SHA256
+8202df31200abf5a92305ca62f1707f901dbaa67249a5151987324637149c045.
+11659 events, zero early coherent frees, 11/12 early streaming
+unmaps, 180 subsequent coherent frees/member.
+
+Mode 19 combined all eight configured RXDMA/REO and TQM peer
+local disables, the TQM prefetch gate, host CE and all-source
+halts, TCL aggregate and RXDMA0 gates, WBM MLO admission stages
+and the ordinary UMAC idle request. Both accessible peer
+families stayed held through OFF, joins and idle request.
+Nevertheless UMAC signal remained 0x14, WBM aggregate
+0x174fff, idle sequence 0, REO cache configuration 0x8609ff,
+nonempty mask 0, TQM SM words 0 and REO idle word 0.
+Source 6d2d764e, candidate SHA256
+4381eb856b4134a62ff64bff1568f973aa371b379b222325eb9780119d99c3c0.
+Receipt wave7-fence-354-20261210-fw-peer-idle/cycle.txt SHA256
+9303e6b6cac918551d03426a00093da7bfc24508b9d6ffbbd4c505d4d58489ad.
+11674 events, zero early coherent frees, 16/17 early streaming
+unmaps, 180 subsequent coherent frees/member. Both cycles
+restored stock AP/config/original boot; leases released.
+
+Native peer admission now uses one session for both families,
+with per-chip ring geometry and typed original diagnostic
+writes. The running boot lane rejects the other chip's TQM
+layout. Host readback cannot sample RXDMA output registers.

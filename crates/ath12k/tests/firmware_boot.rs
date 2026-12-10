@@ -729,7 +729,9 @@ fn ingress_retains_ready_until_hif_and_drives_required_connections() -> Result<(
 
 #[test]
 fn diagnostic_commands_use_original_lane_and_end_at_off() -> Result<(), String> {
-    use wireless_ath12k::qmi::diagnostic::{Command, ReadResult, RegisterWord, Reply, TqmPrefetch};
+    use wireless_ath12k::qmi::diagnostic::{
+        Command, MloEnable, MloRing, ReadResult, RegisterWord, Reply, TqmPrefetch,
+    };
     use wireless_ath12k::qmi_wlan::{MAX_CONFIG_DATAGRAM, OperatingMode};
     let mut boot = runtime_ready()?;
     let mut out = [0; MAX_CONFIG_DATAGRAM];
@@ -775,6 +777,22 @@ fn diagnostic_commands_use_original_lane_and_end_at_off() -> Result<(), String> 
     assert_eq!(boot.take_diagnostic_reply(first), None);
     assert_eq!(
         boot.take_diagnostic_reply(block),
+        Some(Reply::Write(FirmwareResult {
+            result: 0,
+            error: 0
+        }))
+    );
+    let foreign =
+        MloEnable::new(MloRing::TqmOut1(Chip::Qcn6432), 0x43, false).ok_or("foreign ring")?;
+    assert_eq!(
+        boot.prepare_diagnostic(Command::Mlo(foreign), &mut out),
+        Err(Error::WrongDiagnosticLayout)
+    );
+    let local = MloEnable::new(MloRing::TqmOut1(Chip::Ipq5332), 0x43, false).ok_or("local ring")?;
+    let (ring, _) = check(boot.prepare_diagnostic(Command::Mlo(local), &mut out))?;
+    accept(&mut boot, ring, GOOD)?;
+    assert_eq!(
+        boot.take_diagnostic_reply(ring),
         Some(Reply::Write(FirmwareResult {
             result: 0,
             error: 0

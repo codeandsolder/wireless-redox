@@ -173,6 +173,24 @@ pub enum MloRing {
 }
 
 impl MloRing {
+    /// Whether this layout matches the original running chip.
+    #[must_use]
+    pub const fn valid_on(self, chip: crate::ce_hw::Chip) -> bool {
+        match self {
+            Self::TqmOut1(layout)
+            | Self::TqmOut2(layout)
+            | Self::TqmIn1(layout)
+            | Self::TqmIn2(layout) => {
+                matches!(
+                    (layout, chip),
+                    (crate::ce_hw::Chip::Ipq5332, crate::ce_hw::Chip::Ipq5332)
+                        | (crate::ce_hw::Chip::Qcn6432, crate::ce_hw::Chip::Qcn6432)
+                )
+            }
+            _ => true,
+        }
+    }
+
     /// Original register block base.
     #[must_use]
     pub const fn base(self) -> u32 {
