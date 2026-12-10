@@ -425,3 +425,97 @@ fn association_offer_uses_rlm_streams_and_preserves_fragmented_extras() -> Resul
     );
     Ok(())
 }
+
+// Original stock associated AP beacons captured on Wyse under the
+// physical lease, 2026-12-10. The local profile fixture models the
+// observed two-stream, 160 MHz hardware; no TX power is inferred.
+#[test]
+fn wave7_physical_advertisements_support_native_station_capabilities() -> Result<(), Error> {
+    use wireless_ieee80211::{frame::Frame, management::Header};
+
+    for (band, width, bytes) in [
+        (
+            Band::Ghz2,
+            Width::Mhz20,
+            include_bytes!("fixtures/wave7-2ghz-beacon.bin").as_slice(),
+        ),
+        (
+            Band::Ghz6,
+            Width::Mhz160,
+            include_bytes!("fixtures/wave7-6ghz-beacon.bin").as_slice(),
+        ),
+    ] {
+        let frame = Frame::parse(bytes).map_err(|_| Error::Geometry)?;
+        let header = Header::parse(frame).map_err(|_| Error::Geometry)?;
+        assert_eq!(header.control.subtype(), 8);
+        let profile = local(band, Width::Mhz160, 2, Modes::ALL)?;
+        let phy = InitialPhy::from_bss(profile, frame.body().get(12..).ok_or(Error::Geometry)?)?;
+        assert!(phy.supports_width(width), "{band:?}: {phy:?}");
+        assert!(phy.qos());
+        assert_ne!(phy.rates(), 0);
+        assert!(phy.receive_ba(true).mode.is_some());
+        // The entire native STA record encoder must accept the observed
+        // capability projection, rather than only the input parser.
+        let encoded = records(phy)?;
+        assert!(encoded.len() > 5);
+    }
+    Ok(())
+}
+
+// Original successful stock association responses (full RXD and MAC
+// frame) paired with the corresponding AP's captured advertisements.
+#[test]
+fn wave7_physical_responses_qualify_the_original_native_offer() -> Result<(), Error> {
+    use wireless_ieee80211::frame::Frame;
+    use wireless_mac80211::mlme::wire::AssocResponse;
+    use wireless_mt7925::{
+        control::{AssociationOffer, OfferRequest},
+        mac_rx,
+    };
+
+    for (band, width, beacon, received) in [
+        (
+            Band::Ghz2,
+            Width::Mhz20,
+            include_bytes!("fixtures/wave7-2ghz-beacon.bin").as_slice(),
+            include_bytes!("fixtures/wave7-2ghz-assoc-rxd.bin").as_slice(),
+        ),
+        (
+            Band::Ghz6,
+            Width::Mhz160,
+            include_bytes!("fixtures/wave7-6ghz-beacon.bin").as_slice(),
+            include_bytes!("fixtures/wave7-6ghz-assoc-rxd.bin").as_slice(),
+        ),
+    ] {
+        let beacon = Frame::parse(beacon).map_err(|_| Error::Geometry)?;
+        let profile = local(band, Width::Mhz160, 2, Modes::ALL)?;
+        let offer = AssociationOffer::select(
+            profile,
+            OfferRequest {
+                width,
+                streams: [2, 2],
+                disabled: 0,
+                afc_client: (band == Band::Ghz6).then_some(false),
+                ht: None,
+                vht: None,
+            },
+            beacon.body().get(12..).ok_or(Error::Geometry)?,
+        )?;
+        let rx = mac_rx::parse(core::iter::once(received)).map_err(|_| Error::Geometry)?;
+        assert_eq!(rx.wlan, 1);
+        assert!(rx.unicast());
+        assert_eq!(rx.channel.band, band);
+        let frame = Frame::parse(received.get(rx.offset..).ok_or(Error::Geometry)?)
+            .map_err(|_| Error::Geometry)?;
+        assert_eq!(frame.control().subtype(), 1);
+        let response = AssocResponse::parse(frame.body()).map_err(|_| Error::Geometry)?;
+        assert_eq!(response.status, 0);
+        assert_eq!(response.aid.map(core::num::NonZeroU16::get), Some(1));
+        let phy = offer.response(response.ies)?;
+        assert!(phy.supports_width(width));
+        assert!(phy.qos());
+        assert_ne!(phy.rates(), 0);
+        assert!(records(phy)?.len() > 5);
+    }
+    Ok(())
+}

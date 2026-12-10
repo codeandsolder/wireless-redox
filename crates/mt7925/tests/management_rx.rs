@@ -1453,3 +1453,63 @@ fn twt_uses_same_management_slot_without_pairwise_protection() -> TestResult {
     assert!(native.connected());
     Ok(())
 }
+
+#[test]
+fn wave7_stock_association_responses_use_the_acknowledged_peer_not_parent() -> TestResult {
+    for raw in [
+        include_bytes!("fixtures/wave7-2ghz-assoc-rxd.bin").as_slice(),
+        include_bytes!("fixtures/wave7-6ghz-assoc-rxd.bin").as_slice(),
+    ] {
+        let metadata = check(wireless_mt7925::mac_rx::parse(core::iter::once(raw)))?;
+        let frame = check(Frame::parse(raw.get(metadata.offset..).ok_or("offset")?))?;
+        let header = check(Header::parse(frame))?;
+        let (registry, interface, mut link, _, _) = fixture()?;
+        link.addresses = Context {
+            local: header.addresses.receiver,
+            peer: header.addresses.transmitter,
+            bssid: header.addresses.bssid.ok_or("BSSID")?,
+        };
+        let source = check(Source::new(&registry, link))?;
+        assert_eq!(metadata.wlan, link.station.wlan);
+        assert_eq!(metadata.address_type, 1);
+        let capture = check(Capture::new(
+            source,
+            EPOCH,
+            &metadata,
+            FORMAT,
+            frame.header(),
+            &EMPTY_KEYS,
+            IntegrityEpochs::default(),
+        ))?;
+        assert_eq!(capture.descriptor(), link.station);
+        assert_eq!(capture.channel(), metadata.channel);
+        assert!(!capture.authentication());
+        assert!(
+            Source::interface_beacon(
+                &registry,
+                EPOCH,
+                &metadata,
+                frame.header(),
+                core::iter::once(link),
+            )
+            .is_err()
+        );
+        let parent = Metadata {
+            wlan: interface.wlan,
+            ..metadata
+        };
+        assert_eq!(
+            Capture::new(
+                source,
+                EPOCH,
+                &parent,
+                FORMAT,
+                frame.header(),
+                &EMPTY_KEYS,
+                IntegrityEpochs::default(),
+            ),
+            Err(Error::Hardware)
+        );
+    }
+    Ok(())
+}

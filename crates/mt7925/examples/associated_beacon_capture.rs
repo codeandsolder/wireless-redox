@@ -6,10 +6,19 @@ use std::{
     collections::BTreeMap,
     fs::File,
     io::{BufReader, Read},
+    num::NonZeroU64,
+};
+use wireless_cfg80211::regulatory::{
+    ChannelDef, Limits, PowerClass, Width, network::NetworkAdvertisement,
 };
 use wireless_ieee80211::{
     frame::Frame,
     management::{Header, Kind},
+};
+use wireless_mac80211::{
+    bip::{Binding, Crypto, Input},
+    pmf,
+    rx_security::{BipAlgorithm, Scope},
 };
 use wireless_mt7925::{
     mac_rx::{self, Payload},
@@ -43,7 +52,66 @@ struct Observation {
     offset: usize,
 }
 
-fn inspect(record: &[u8], bssid: [u8; 6]) -> Result<Option<Observation>, String> {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Network {
+    channel: ChannelDef,
+    class: PowerClass,
+    limits: Limits,
+}
+
+struct NoCrypto;
+
+impl Crypto<()> for NoCrypto {
+    type Error = ();
+
+    fn tag(&mut self, _: BipAlgorithm, (): &(), _: Input<'_>) -> Result<[u8; 16], ()> {
+        Err(())
+    }
+}
+
+/// Offline inspection only: no stock key material is available. The
+/// ordinary clear beacon path is exercised, not authenticated BIP or
+/// a claim of native RF authority.
+fn advertisement(
+    bytes: &[u8],
+    primary: wireless_ieee80211::channel::Channel,
+    bssid: [u8; 6],
+    seen_ms: u64,
+) -> Result<NetworkAdvertisement<'_>, String> {
+    let frame = error(pmf::clear_or_bip(
+        bytes,
+        pmf::Peer::Unknown,
+        Binding {
+            transmitter: bssid,
+            bssid,
+            scope: Scope::Group {
+                peer: NonZeroU64::MIN,
+                link: NonZeroU64::MIN,
+            },
+        },
+        None,
+        &mut NoCrypto,
+    ))?;
+    error(NetworkAdvertisement::from_beacon(&frame, primary, seen_ms))
+}
+
+fn network(
+    bytes: &[u8],
+    primary: wireless_ieee80211::channel::Channel,
+    bssid: [u8; 6],
+    seen_ms: u64,
+) -> Result<Network, String> {
+    let advertisement = advertisement(bytes, primary, bssid, seen_ms)?;
+    let channel = error(advertisement.channel().primary_contiguous(Width::Mhz160))?;
+    let evidence = error(advertisement.evidence(channel, seen_ms))?;
+    Ok(Network {
+        channel,
+        class: evidence.class,
+        limits: evidence.limits,
+    })
+}
+
+fn inspect(record: &[u8], bssid: [u8; 6]) -> Result<Option<(Observation, Network)>, String> {
     // Observer header: monotonic ns, kind, ring ID, hardware ring, tail,
     // ring extent, raw packet length. Queued records retain original RXD.
     if word(record, 8)? != 1 {
@@ -71,7 +139,8 @@ fn inspect(record: &[u8], bssid: [u8; 6]) -> Result<Option<Observation>, String>
     {
         return Ok(None);
     }
-    let frame = error(Frame::parse(raw.get(rx.offset..).ok_or("RX payload")?))?;
+    let payload = raw.get(rx.offset..).ok_or("RX payload")?;
+    let frame = error(Frame::parse(payload))?;
     if frame.control().frame_type() != wireless_ieee80211::frame::FrameType::Management {
         return Ok(None);
     }
@@ -88,14 +157,19 @@ fn inspect(record: &[u8], bssid: [u8; 6]) -> Result<Option<Observation>, String>
     if tail >= ring_extent {
         return Err("invalid original ring geometry".into());
     }
-    Ok(Some(Observation {
-        ring: word(record, 12)?,
-        hardware_ring: word(record, 16)?,
-        wcid: rx.wlan,
-        address_type: rx.address_type,
-        frequency_khz: rx.channel.frequency_khz().ok_or("channel frequency")?,
-        offset: rx.offset,
-    }))
+    let seen_ms = u64::from_le_bytes(error(record[..8].try_into())?) / 1_000_000;
+    let evidence = network(payload, rx.channel, bssid, seen_ms)?;
+    Ok(Some((
+        Observation {
+            ring: word(record, 12)?,
+            hardware_ring: word(record, 16)?,
+            wcid: rx.wlan,
+            address_type: rx.address_type,
+            frequency_khz: rx.channel.frequency_khz().ok_or("channel frequency")?,
+            offset: rx.offset,
+        },
+        evidence,
+    )))
 }
 
 fn read_record(input: &mut impl Read) -> Result<Option<Vec<u8>>, String> {
@@ -136,15 +210,20 @@ fn main() -> Result<(), String> {
         return Err("unexpected argument".into());
     }
     let mut input = BufReader::new(error(File::open(path))?);
-    let mut observations = BTreeMap::<Observation, usize>::new();
+    let mut observations = BTreeMap::<Observation, Vec<(Network, usize)>>::new();
     let mut records = 0;
     while let Some(record) = read_record(&mut input)? {
         records += 1;
         let time = u64::from_le_bytes(error(record[..8].try_into())?);
         if (start..end).contains(&time)
-            && let Some(beacon) = inspect(&record, bssid)?
+            && let Some((beacon, network)) = inspect(&record, bssid)?
         {
-            *observations.entry(beacon).or_default() += 1;
+            let entries = observations.entry(beacon).or_default();
+            if let Some((_, count)) = entries.iter_mut().find(|(old, _)| *old == network) {
+                *count += 1;
+            } else {
+                entries.push((network, 1));
+            }
         }
     }
     if observations.is_empty() {
@@ -152,8 +231,10 @@ fn main() -> Result<(), String> {
             "no complete valid beacons for the requested BSSID in {records} records"
         ));
     }
-    for (observation, count) in observations {
-        println!("{observation:?}: {count}");
+    for (observation, networks) in observations {
+        for (network, count) in networks {
+            println!("{observation:?}: {count}; {network:?}");
+        }
     }
     println!("total observer records: {records}");
     Ok(())
@@ -161,8 +242,10 @@ fn main() -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Observation, inspect, read_record};
+    use super::{Observation, advertisement, error, inspect, read_record};
     use std::io::Cursor;
+    use wireless_cfg80211::regulatory::{Limits, PowerClass, Width};
+    use wireless_ieee80211::channel::{Band, Channel};
 
     const BSSID: [u8; 6] = [2, 1, 2, 3, 4, 5];
 
@@ -196,7 +279,7 @@ mod tests {
     fn exact_target_beacon_retains_descriptor_identity() -> Result<(), String> {
         let bytes = original();
         assert_eq!(
-            inspect(&bytes, BSSID)?,
+            inspect(&bytes, BSSID)?.map(|(observation, _)| observation),
             Some(Observation {
                 ring: 0,
                 hardware_ring: 2,
@@ -207,6 +290,53 @@ mod tests {
             })
         );
         assert_eq!(inspect(&bytes, [2, 0, 0, 0, 0, 0])?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn captured_wave7_beacons_bound_every_primary_containing_fallback() -> Result<(), String> {
+        for (bytes, primary, bssid, class, limits, widths) in [
+            (
+                include_bytes!("../tests/fixtures/wave7-2ghz-beacon.bin").as_slice(),
+                Channel {
+                    band: Band::Ghz2,
+                    number: 1,
+                },
+                [0x70, 0x5a, 0x6f, 0x5a, 0xbb, 0x16],
+                PowerClass::Legacy,
+                Limits {
+                    eirp_mbm: Some(2000),
+                    ..Limits::default()
+                },
+                &[Width::Mhz20][..],
+            ),
+            (
+                include_bytes!("../tests/fixtures/wave7-6ghz-beacon.bin").as_slice(),
+                Channel {
+                    band: Band::Ghz6,
+                    number: 5,
+                },
+                [0x4e, 0x5a, 0x6f, 0x5a, 0xbb, 0x16],
+                PowerClass::Lpi,
+                Limits {
+                    psd_mbm_mhz: Some(-100),
+                    ..Limits::default()
+                },
+                &[Width::Mhz20, Width::Mhz40, Width::Mhz80, Width::Mhz160][..],
+            ),
+        ] {
+            let ap = advertisement(bytes, primary, bssid, 1000)?;
+            for &width in widths {
+                let used = error(ap.channel().primary_contiguous(width))?;
+                let evidence = error(ap.evidence(used, 1000))?;
+                assert_eq!(evidence.bssid, bssid);
+                assert_eq!(evidence.channel, used);
+                assert_eq!(evidence.class, class);
+                assert_eq!(evidence.limits, limits);
+                assert!(ap.evidence(used, evidence.expires_ms - 1).is_ok());
+                assert!(ap.evidence(used, evidence.expires_ms).is_err());
+            }
+        }
         Ok(())
     }
 
