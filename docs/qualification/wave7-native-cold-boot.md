@@ -312,6 +312,11 @@ b916552d-0815-4b7b-b39b-0a49020f2117:
   timeout 1000 ms); FUN_4a457b68 only automatically boots for
   autostart=yes. Exact-image evidence on Acer:
   /home/jan/analysis/wave7-uboot-network-20261210.
+  FUN_4a456eb0 recognizes && (connector 2) and semicolon (connector
+  1); FUN_4a4569d0 implements short-circuit behavior. FUN_4a456940
+  copies the running command to allocated storage, allowing its own
+  bootcmd variable to be restored in RAM. FUN_4a453238 increments
+  bootfail and dispatches the normal env save before bootipq.
   The default recovery path is static evidence, not proof of an
   atomic write or a successful physical boot following CRC failure.
 
@@ -341,10 +346,13 @@ TFTP, or bootm returns. Direct host link: Asus enp4s0f4u2u4 at
 192.168.76.2/24, Wave7 192.168.76.1. Dedicated TFTP root:
  /home/jan/firmware/wave7/tftp/coldboot-404; exact requested file
 wave7-native-coldboot-404.itb. No diagnostic file has been staged.
-Do not persist global network settings or save volatile changes.
-Keep explicit Linux-side restoration of bootcmd; do not assume that
-U-Boot modifying its currently executing command or its normal
-bootfail-save path is a verified one-shot mechanism.
+Do not persist global network settings or explicitly save volatile
+changes. The exact Hush command-list lifetime and original bootfail
+save dispatch have been recovered. Before calling bootipq, restore
+bootcmd=bootipq in RAM along with all original network variables.
+The physical negative control must prove automatic persistence of
+the original complete environment. If bootm transfers control,
+bootcmd remains armed for later cold restoration with TFTP disabled.
 
 Hosted behavior tests cover setup failure, missing file, returning
 bootm, successful transfer, original variable restoration and invalid
@@ -383,13 +391,16 @@ must be the only persistent delta.
 
 After the independent cold power cycle, require the missing-file
 packet trace, a changed stock boot ID, original stock identity and
-bootfail=0. Capture the full environment again and verify the planned
-trial variable set. Apply the sealed inverse batch script while stock
-is running, capture and verify the original complete variable set:
+bootfail=0. Capture the full environment again and verify the
+original complete variable set. A still-armed bootcmd means the
+automatic fallback has not qualified; restore the original bootcmd
+using the sealed inverse batch script from working stock, read back
+and investigate rather than crediting the negative control.
+The trial check is performed before power; the restored check after:
 
 ```sh
 scripts/physical-wireless/wave7-bootenv.sh verify trial \
-    "$AFTER_TRIAL/appsblenv.bin" "$AFTER_TRIAL/fw_printenv.txt" "$OUT/network-plan"
+    "$AFTER_ARM/appsblenv.bin" "$AFTER_ARM/fw_printenv.txt" "$OUT/network-plan"
 scripts/physical-wireless/wave7-bootenv.sh verify restored \
     "$AFTER_RESTORE/appsblenv.bin" "$AFTER_RESTORE/fw_printenv.txt" "$OUT/network-plan"
 ```
