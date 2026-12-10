@@ -2538,3 +2538,61 @@ selected config or a stale DONE bit as a drain witness.
 
 Native paired cache observer ARM64 Kbuild passed: largest new frame
 384 bytes (group callback), mapping and group entry 128 B each.
+
+### In-flight cache observation and original MLO teardown event
+
+Mode 26 (9068d6e5, cb995052, 88c2e2d9) retains mode 25's original
+WLFW lane and independent restoration checks. An online-CPU worker
+samples the host cache config/status pair before, during and after
+the write, with 100 ms bounded execution, 64 run-length encoded
+states, sample counts, timestamps and maximum observed read/gap
+durations. Join the worker before restoration or retirement.
+Sequential register reads are not atomic; coverage and an in-window
+candidate status change are diagnostic only. Failure to see a change
+does not exclude a shorter transient. Synthetic histories based on
+the actual mode 25 receipt exercised positive/negative status
+observations and rejection of incorrect sample counts. The first
+mode 26 candidate reproduced the archived stock objects and passed
+the exact import/export/metadata checks after explicitly qualifying
+__cond_resched and nr_cpu_ids against archived Module.symvers.
+Candidate SHA256
+1abd50e4fd1be5c75fd6f260388fe4ff8cb851e5019128e5983f69fe28c1ec2d.
+
+Offline exact WBE1.4-01734 firmware analysis: the WAL unit-test
+dispatcher (wal_soc_debug_prot.c line 642) selector 0x30 reaches
+PD1 b010877c..b0108788 via table b0431b5c slot b0431c1c, and
+PD2 d0123c18..d0123c28 via table d0492a94 slot d0492b54.
+Both paths write 3 to TQM 0xa3e038 and return without polling.
+This is corroboration of the debug command, not of a shutdown
+completion contract. Separate UMAC recovery code exists (PD2
+d016b33c, HTT message 0x22 with setup prerequisite), but its
+host/firmware recovery handshake is not yet qualified.
+
+The exact stock ath12k_mac_mlo_teardown path submits an asynchronous
+WMI MLO teardown (reason 0, SSR); the stock completion event handler
+parses the TLV but ignores pdev/status and the caller does not wait.
+PD2 d02b43fc dispatches the reason, with reason 0 calling d0125bc0
+and d0125c80; the separate conditional reset trigger at d02b432c
+must not be inferred from the three-word stock command.
+PD2 d02b4394 emits event 0x48003 with TLV 0x03cd0008,
+pdev and status. Firmware logs refer to teardown completion after
+UMAC reset. This does not establish isolation of any DMA fabric.
+
+Mode 27 (9303642e, 7e48d8cf) instruments the original per-pdev WMI
+submit/event handlers and retains the original group mutex. It
+requires successful submissions and one successful, well-formed
+completion for each original pdev before experimental TQM/peer
+gates and the normal UMAC idle request; otherwise skips those
+experimental writes and proceeds only with the original stock
+retirement/reprobe. It has a bounded 300 x 10 ms observation wait.
+The event has no transaction cookie; original group ownership and
+the single submission window are necessary, not proof of firmware
+incarnation or of DMA drain. The verifier accepts a synthetic
+complete history on the mode 22 receipt, rejects a claimed success
+with a missing event, and accepts diagnostic negative histories
+with missing or duplicate events on the original retention receipt.
+No synthetic trace is physical evidence. The archived WMI object
+reproduced SHA256
+949cdccc78976adfe8cc3e8a39e010efab012d57ce8cf438167ee5bd9c0892d5;
+initial zero-fuzz patch application needed an additional trailing
+context line, now corrected.
