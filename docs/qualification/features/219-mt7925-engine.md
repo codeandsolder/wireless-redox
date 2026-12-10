@@ -311,3 +311,43 @@ e93f4cdd565a75e089f350f30748145fec6b08c93900b937fb41074c80dd0103.
 The adapter source preserves the exact-address and settling variants
 as native_probe-before-settle.h and native_probe-settle.h.
 The current native_probe.h is the measured page-offset variant.
+
+## Indexed selector strobe correction (2026-12-10)
+
+Recovered the complete archived engine checkpoint 5e9423ae onto
+fa26e1c5 (recovery df48c28d). The archived cLQnBw trace showed
+coefficient selection already setting bit zero (e.g. 0x08000005),
+followed by another write of 0x08000005, then 0x08000004.
+The separate set operation therefore did not create a rising
+transition after command selection. Firmware selector helper
+e00ac346 and pulse helper e00ac588 distinguish the command fields
+from the live strobe; stock captures contain both low and high
+strobe values. Fixed the selector builders and transaction to
+preserve the current strobe on command selection, for both
+coefficient and candidate commands, and retain the separate
+pulse operations. The model now requires a selected coefficient
+and completed strobe sequence before counting an upload, rather
+than counting any falling transition. Source 31e1fb1131e8cf14e0ed56e91b259f7b23aec38b.
+
+Validation: 17 focused engine/transaction tests and strict affected
+Clippy passed on the campaign pinned nightly-2026-12-03 using
+managed sccache. The physical diagnostic module linked/modposted
+against Wyse's actual 7.4.0-rc1-2-cachyos-rc headers using the
+previously qualified distro Rust toolchain. Compiler stack metadata
+maxima: native.o 840 B, wireless_mt7925.o 872 B,
+wireless_mac80211.o 1688 B (all below 2048 B).
+Module SHA256:
+b93de769fad6083ad982ca04907a693214cf04eacbfb17774c0f739e1c146aad.
+
+This corrects an observed native/stock sequencing discrepancy.
+Whether it resolves the empty-bank failure is not established.
+No sixth physical run: root-access preflight could not execute
+through the available execution interface. No hardware was leased
+or changed in this attempt. Rebuild the diagnostic using
+timing-handoff/engine-ownership/native-module/build-native.sh,
+with Kbuild's redox-root pointing to the recovered source and
+the exact Wyse stock headers; repeat the previous channel-6
+host-only route test under an atomic Wyse/Asus lease. Compare
+coefficient selector transitions, busy response, and all indexed
+samples, then qualify actual corrected timestamps. Do not mark
+the issue complete on compilation alone.
