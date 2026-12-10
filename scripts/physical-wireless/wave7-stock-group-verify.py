@@ -225,16 +225,24 @@ def verify(receipt, mode):
     else:
         require("wave7-group: mlo-stage " not in logs, "unexpected MLO halt")
     if mode == "fw-early":
-        rows = re.findall(r"wave7-group: fw-early member=(\S+) register=00a3c000 "
+        rows = re.findall(r"wave7-group: fw-early member=(\S+) phase=([012]) register=00a3c000 "
                           r"value=([0-9a-f]{8}) result=(-?\d+) ns=(\d+)$", logs, re.MULTILINE)
-        require(len(rows) == 2 and {row[0] for row in rows} == MEMBERS, "missing early firmware samples")
-        for member, value, result, ns in rows:
-            require(retained < int(ns) < retire, "early firmware sample order")
-            if int(result) == 0:
-                require(int(value, 16) not in (0xffffffff, 0xdeadc0de), "unavailable early firmware register")
+        require(len(rows) == 6 and {(r[0], int(r[1])) for r in rows}
+                == {(member, phase) for member in MEMBERS for phase in range(3)},
+                "missing paired firmware samples")
+        for member, phase, value, result, ns in rows:
+            phase, ns = int(phase), int(ns)
+            if phase == 0:
+                require(ns < off[member], "pre-OFF sample order")
+            elif phase == 1:
+                require(off[member] < ns < min(joined.values()), "post-OFF sample order")
             else:
-                require(int(value, 16) == 0xffffffff, "failed early read exposed value")
-        print(f"Firmware early observation: {[(m, v, r) for m,v,r,_ in rows]}; not fenced")
+                require(retained < ns < retire, "post-join sample order")
+            if int(result) == 0:
+                require(int(value, 16) not in (0xffffffff, 0xdeadc0de), "unavailable firmware register")
+            else:
+                require(int(value, 16) == 0xffffffff, "failed firmware read exposed value")
+        print(f"Firmware phase observation: {[(m, p, v, r) for m,p,v,r,_ in rows]}; not fenced")
     events = re.findall(r"^.*?\s(\d+\.\d+): (.+)$", trace, re.MULTILINE)
     require(len(events) == entries, "missing trace lines")
     start = Decimal(one(r"\s(\d+\.\d+): tracing_mark_write: group-unbind-start$", trace))

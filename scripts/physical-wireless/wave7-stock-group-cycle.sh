@@ -40,7 +40,7 @@ if [[ $mode == fw-observe ]]; then
     rg -q '^scope=.*MLO output and input gate halts.*read-only firmware diagnostic' "$lease" || die "explicit firmware observation lease required"
 fi
 if [[ $mode == fw-early ]]; then
-    rg -q '^scope=.*read-only firmware diagnostic after OFF and join' "$lease" || die "explicit early firmware observation lease required"
+    rg -q '^scope=.*read-only firmware diagnostic before and after OFF and join' "$lease" || die "explicit early firmware observation lease required"
 fi
 [[ $(modinfo -F name "$candidate") == ath12k ]] || die "wrong candidate"
 modinfo -p "$candidate" | rg -q '^wave7_group_probe:' || die "missing lab probe parameter"
