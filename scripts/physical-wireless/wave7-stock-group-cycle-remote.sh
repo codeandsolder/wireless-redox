@@ -4,7 +4,7 @@
 set -eu
 [ "$#" = 5 ]
 candidate=$1 boot=$2 sha=$3 ssid=$4 mode=$5
-case "$mode" in observe) probe=1 ;; halt) probe=2 ;; tcl) probe=3 ;; sources) probe=4 ;; tcl-block) probe=5 ;; rx-gates) probe=6 ;; *) exit 1 ;; esac
+case "$mode" in observe) probe=1 ;; halt) probe=2 ;; tcl) probe=3 ;; sources) probe=4 ;; tcl-block) probe=5 ;; rx-gates) probe=6 ;; mlo) probe=7 ;; *) exit 1 ;; esac
 modules=/lib/modules/6.18.64
 driver=/sys/bus/platform/drivers/ath12k_wifi7_ahb
 trace_root=/sys/kernel/tracing
@@ -141,7 +141,7 @@ mkdir "$trace"
 echo 0 > "$trace/tracing_on"
 echo 2048 > "$trace/buffer_size_kb"
 echo boot > "$trace/trace_clock"
-awk '$1 ~ /^(ath12k_wave7_group_(cleanup|observe|ce_join|ce_halt|source_halt|tcl_block_halt|rx_gate_halt)(\..*)?|ath12k_qmi_firmware_stop|ath12k_core_hw_group_cleanup|ath12k_dp_pdev_free|ath12k_dp_rx_pdev_reo_cleanup|ath12k_ce_cleanup_pipes|ath12k_dp_cmn_device_deinit|ath12k_ahb_remove|rproc_shutdown|qcom_scm_pas_shutdown)$/ {print $1}' "$trace_root/available_filter_functions" | sort -u > "$trace/set_ftrace_filter"
+awk '$1 ~ /^(ath12k_wave7_group_(cleanup|observe|ce_join|ce_halt|source_halt|tcl_block_halt|rx_gate_halt|mlo_halt)(\..*)?|ath12k_qmi_firmware_stop|ath12k_core_hw_group_cleanup|ath12k_dp_pdev_free|ath12k_dp_rx_pdev_reo_cleanup|ath12k_ce_cleanup_pipes|ath12k_dp_cmn_device_deinit|ath12k_ahb_remove|rproc_shutdown|qcom_scm_pas_shutdown)$/ {print $1}' "$trace_root/available_filter_functions" | sort -u > "$trace/set_ftrace_filter"
 grep -q '^ath12k_wave7_group_observe' "$trace/set_ftrace_filter" || die 'group observer missing'
 for event in dma_free dma_free_pages dma_free_sgt dma_unmap_phys dma_unmap_sg; do
     dir="$trace/events/dma/$event"

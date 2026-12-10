@@ -53,7 +53,7 @@ def verify(receipt, mode):
     require(max(off.values()) < min(joined.values()) <= max(joined.values()) < retained < retire,
             "OFF/join/retire ordering")
     barrier = retained
-    if mode in ("halt", "tcl", "sources", "tcl-block", "rx-gates"):
+    if mode in ("halt", "tcl", "sources", "tcl-block", "rx-gates", "mlo"):
         _, elapsed = one(r"wave7-group: ce-halt ack=1 poll=(\d+) elapsed_ns=(\d+)$", logs)
         barrier = int(one(r"wave7-group: ce-barrier ack=1 ns=(\d+)$", logs))
         require(retained < barrier < retire and 0 < int(elapsed) <= barrier - retained,
@@ -62,7 +62,7 @@ def verify(receipt, mode):
         require("wave7-group: ce-halt " not in logs and "wave7-group: ce-barrier " not in logs,
                 "unexpected CE halt in observe mode")
 
-    if mode in ("tcl", "sources", "tcl-block", "rx-gates"):
+    if mode in ("tcl", "sources", "tcl-block", "rx-gates", "mlo"):
         stage, count = ("tcl", 4) if mode == "tcl" else ("source", 7)
         _, elapsed = one(rf"wave7-group: {stage}-halt ack=1 poll=(\d+) elapsed_ns=(\d+)$", logs)
         tcl_barrier = int(one(rf"wave7-group: {stage}-barrier ack=1 ns=(\d+)$", logs))
@@ -79,7 +79,7 @@ def verify(receipt, mode):
     else:
         require(not re.search(r"wave7-group: (?:tcl|source)-(?:halt|barrier) ", logs),
                 "unexpected host source halt")
-    if mode in ("tcl-block", "rx-gates"):
+    if mode in ("tcl-block", "rx-gates", "mlo"):
         poll, elapsed = one(r"wave7-group: tcl-block-halt ack=1 poll=(\d+) elapsed_ns=(\d+)$", logs)
         aggregate = int(one(r"wave7-group: tcl-block-barrier ack=1 ns=(\d+)$", logs))
         require(tcl_barrier < aggregate < retire and 0 < int(elapsed) <= aggregate - tcl_barrier
@@ -96,7 +96,7 @@ def verify(receipt, mode):
                     and not ((old >> 8) & mask & ~old), "aggregate halt or original control invalid")
     else:
         require("wave7-group: tcl-block-" not in logs, "unexpected aggregate halt")
-    if mode == "rx-gates":
+    if mode in ("rx-gates", "mlo"):
         stage_ends = re.findall(r"wave7-group: rx-gate-stage stage=(\d+) ack=1 ns=(\d+)$",
                                 logs, re.MULTILINE)
         require([int(stage) for stage, _ in stage_ends] == [0, 1, 2], "missing receive stage")
@@ -124,6 +124,19 @@ def verify(receipt, mode):
         require(begin < rx < retire, "missing final receive barrier")
     else:
         require("wave7-group: rx-gate-" not in logs, "unexpected receive barrier")
+    if mode == "mlo":
+        stages = re.findall(r"wave7-group: mlo-stage stage=(\d+) ack=1 poll=(\d+) ns=(\d+)$",
+                            logs, re.MULTILINE)
+        require([int(stage) for stage, _, _ in stages] == [1, 2, 3, 4], "MLO stages incomplete")
+        begin = rx
+        for _, poll, timestamp in stages:
+            timestamp = int(timestamp)
+            require(begin < timestamp < retire and int(poll) < 80, "MLO stage order")
+            begin = timestamp
+        mlo = int(one(r"wave7-group: mlo-barrier ack=1 ns=(\d+)$", logs))
+        require(begin < mlo < retire, "MLO barrier order")
+    else:
+        require("wave7-group: mlo-stage " not in logs, "unexpected MLO halt")
     events = re.findall(r"^.*?\s(\d+\.\d+): (.+)$", trace, re.MULTILINE)
     require(len(events) == entries, "missing trace lines")
     start = Decimal(one(r"\s(\d+\.\d+): tracing_mark_write: group-unbind-start$", trace))
@@ -150,7 +163,7 @@ def verify(receipt, mode):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("receipt", type=Path)
-    parser.add_argument("mode", choices=("observe", "halt", "tcl", "sources", "tcl-block", "rx-gates"))
+    parser.add_argument("mode", choices=("observe", "halt", "tcl", "sources", "tcl-block", "rx-gates", "mlo"))
     args = parser.parse_args()
     try:
         verify(args.receipt.read_text(), args.mode)

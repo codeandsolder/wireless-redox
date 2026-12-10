@@ -17,11 +17,11 @@
 +/* Test module only; never use this path for crash recovery or partial boot. */
 +static unsigned int wave7_group_probe;
 +module_param(wave7_group_probe, uint, 0400);
-+MODULE_PARM_DESC(wave7_group_probe, "Lab: 1=observe shared retention barrier, 2=halt both host CE sets, 3=also halt idle host TCL rings, 4=halt every common UMAC host source, 5=also hold TCL aggregate halt, 6=also hold RXDMA0 gates");
++MODULE_PARM_DESC(wave7_group_probe, "Lab: 1=observe shared retention barrier, 2=halt both host CE sets, 3=also halt idle host TCL rings, 4=halt every common UMAC host source, 5=also hold TCL aggregate halt, 6=also hold RXDMA0 gates, 7=also hold MLO gates");
  
  /* protected with ath12k_hw_group_mutex */
  static struct list_head ath12k_hw_group_list = LIST_HEAD_INIT(ath12k_hw_group_list);
-@@ -2199,6 +2206,721 @@
+@@ -2199,6 +2206,910 @@
  	}
  }
  
@@ -29,7 +29,7 @@
 +{
 +	unsigned int i, chips = 0;
 +
-+	if ((wave7_group_probe < 1 || wave7_group_probe > 6) ||
++	if ((wave7_group_probe < 1 || wave7_group_probe > 7) ||
 +	    !of_machine_is_compatible("acer,wave7") ||
 +	    ag->num_devices != 2 || ag->num_started != 2 ||
 +	    !test_bit(ATH12K_GROUP_FLAG_REGISTERED, &ag->flags))
@@ -573,6 +573,188 @@
 +	return true;
 +}
 +
++/* Stop MLO output admission on both chips before stopping either input.
++ * Keep the original descriptor and pointer writeback storage throughout.
++ * This idle-lab experiment does not establish a fabric fence. */
++static const struct {
++	u32 base, head, wb;
++} wave7_mlo_rings[] = {
++	{ 0xa351c8, 0xa37108, 0xa351e4 },
++	{ 0xa35258, 0xa37110, 0xa35274 },
++	{ 0xa352e8, 0xa37118, 0xa352fc },
++	{ 0xa35378, 0xa37120, 0xa3538c },
++};
++
++struct wave7_mlo_sample {
++	struct wave7_source_snapshot r;
++	u32 status, engine;
++};
++
++static bool wave7_mlo_read(struct ath12k_base *ab, unsigned int ring,
++			  struct wave7_mlo_sample *s)
++{
++	u32 base = wave7_mlo_rings[ring].base;
++	u32 head = wave7_mlo_rings[ring].head;
++	u32 wb = wave7_mlo_rings[ring].wb;
++	u32 size, stride;
++	struct wave7_source_snapshot *r = &s->r;
++
++	if (!wave7_powered_mapping(ab))
++		return false;
++	r->low = ath12k_hif_read32(ab, base);
++	r->high = ath12k_hif_read32(ab, base + 4);
++	r->id = ath12k_hif_read32(ab, base + 8);
++	r->misc = ath12k_hif_read32(ab, base + 0x10);
++	r->wb_low = ath12k_hif_read32(ab, wb);
++	r->wb_high = ath12k_hif_read32(ab, wb + 4);
++	r->head = ath12k_hif_read32(ab, head);
++	r->tail = ath12k_hif_read32(ab, head + 4);
++	s->status = ath12k_hif_read32(ab, base + 0xc);
++	s->engine = ath12k_hif_read32(ab, base + 0x74);
++	if (r->low == U32_MAX || r->high == U32_MAX || r->id == U32_MAX ||
++	    r->misc == U32_MAX || r->wb_low == U32_MAX || r->wb_high > 0xff ||
++	    s->status == U32_MAX || s->engine == U32_MAX ||
++	    !wave7_powered_mapping(ab))
++		return false;
++	size = (r->high >> 8) & 0xffff;
++	stride = r->id & 0xff;
++	if (!size)
++		return !r->low && !r->high && !r->id && !r->wb_low &&
++		       !r->wb_high && !r->head && !r->tail &&
++		       !s->status && !s->engine && (r->misc & 0xc0) == 0x80;
++	return (r->low || (r->high & 0xff)) && !(r->low & 3) &&
++	       (r->wb_low || r->wb_high) && !(r->wb_low & 3) &&
++	       stride && size > stride && !(size % stride) &&
++	       r->head < size && !(r->head % stride) &&
++	       r->head == r->tail && s->status == (size - stride) << 16;
++}
++
++static bool wave7_mlo_same(const struct wave7_mlo_sample *a,
++			   const struct wave7_mlo_sample *b)
++{
++	return a->r.low == b->r.low && a->r.high == b->r.high &&
++	       a->r.id == b->r.id && a->r.wb_low == b->r.wb_low &&
++	       a->r.wb_high == b->r.wb_high &&
++	       a->r.head == b->r.head && a->r.tail == b->r.tail;
++}
++
++static bool wave7_mlo_check(struct ath12k_hw_group *ag,
++			    struct wave7_mlo_sample original[2][4],
++			    unsigned int stage)
++{
++	unsigned int i, ring;
++	struct wave7_mlo_sample s;
++
++	for (i = 0; i < 2; i++) {
++		struct ath12k_base *ab = ag->ab[i];
++		u32 out = ath12k_hif_read32(ab, 0xa34030);
++		u32 in = ath12k_hif_read32(ab, 0xa34018);
++		u32 busy = ath12k_hif_read32(ab, 0xa34038);
++		u32 f1 = ath12k_hif_read32(ab, 0xa341f0);
++		u32 f2 = ath12k_hif_read32(ab, 0xa34200);
++		u32 expected_out = 0, expected_in = 0;
++
++		if (out == U32_MAX || in == U32_MAX || busy == U32_MAX ||
++		    f1 == U32_MAX || f2 == U32_MAX || ((f1 | f2) & 0x7f))
++			return false;
++		for (ring = 0; ring < 4; ring++) {
++			bool configured = original[i][ring].r.high != 0;
++			bool stopped = ring >= 2 ? stage >= 2 : stage >= 4;
++
++			if (!wave7_mlo_read(ab, ring, &s) ||
++			    !wave7_mlo_same(&original[i][ring], &s))
++				return false;
++			if (!configured || stopped) {
++				if ((s.r.misc & 0xc0) != 0x80)
++					return false;
++			} else if (!(s.r.misc & BIT(6))) {
++				return false;
++			}
++			if (configured && ring >= 2 && stage < 1)
++				expected_out |= BIT(ring + 7);
++			if (configured && ring < 2 && stage < 3)
++				expected_in |= BIT(ring + 1);
++		}
++		if ((out & 0x600) != expected_out || (in & 6) != expected_in ||
++		    (stage >= 3 && (busy & 6)))
++			return false;
++	}
++	return true;
++}
++
++static noinline bool ath12k_wave7_group_mlo_halt(struct ath12k_hw_group *ag)
++{
++	struct wave7_mlo_sample original[2][4];
++	unsigned int i, ring, peer, matches, stage, poll;
++	u32 word;
++
++	/* All configured output extents must have exactly one peer input,
++	 * and vice versa. No address translation or interconnect claim. */
++	for (i = 0; i < 2; i++)
++		for (ring = 0; ring < 4; ring++)
++			if (!wave7_mlo_read(ag->ab[i], ring, &original[i][ring]))
++				return false;
++	for (i = 0; i < 2; i++)
++		for (ring = 0; ring < 4; ring++) {
++			const struct wave7_source_snapshot *r = &original[i][ring].r;
++
++			if (!r->high)
++				continue;
++			matches = 0;
++			for (peer = ring < 2 ? 2 : 0; peer < (ring < 2 ? 4 : 2); peer++) {
++				const struct wave7_source_snapshot *p = &original[1-i][peer].r;
++
++				if (r->low == p->low && r->high == p->high &&
++				    (r->id & 0xff) == (p->id & 0xff) &&
++				    r->head == p->head)
++					matches++;
++			}
++			if (matches != 1)
++				return false;
++		}
++	if (!wave7_mlo_check(ag, original, 0))
++		return false;
++	for (stage = 1; stage <= 4; stage++) {
++		for (i = 0; i < 2; i++) {
++			struct ath12k_base *ab = ag->ab[i];
++			u32 reg = stage == 1 ? 0xa34030 : 0xa34018;
++			u32 mask = stage == 1 ? 0x600 : 6;
++
++			if (!wave7_powered_mapping(ab))
++				return false;
++			if (stage == 1 || stage == 3) {
++				word = ath12k_hif_read32(ab, reg);
++				if (word == U32_MAX)
++					return false;
++				ath12k_hif_write32(ab, reg, word & ~mask);
++			} else {
++				unsigned int start = stage == 2 ? 2 : 0;
++				struct wave7_mlo_sample sample;
++
++				for (ring = start; ring < start + 2; ring++) {
++					if (!original[i][ring].r.high)
++						continue;
++					if (!wave7_mlo_read(ab, ring, &sample) ||
++					    !wave7_mlo_same(&original[i][ring], &sample))
++						return false;
++					ath12k_hif_write32(ab, wave7_mlo_rings[ring].base + 0x10,
++							   sample.r.misc & ~BIT(6));
++				}
++			}
++		}
++		for (poll = 0; poll < 80; poll++) {
++			if (wave7_mlo_check(ag, original, stage))
++				break;
++			udelay(50);
++		}
++		pr_info("wave7-group: mlo-stage stage=%u ack=%d poll=%u ns=%llu\n",
++			stage, poll < 80, poll, ktime_get_boottime_ns());
++		if (poll == 80)
++			return false;
++	}
++	return true;
++}
++
 +/* Observe only previously qualified register paths. This stage is before
 + * pdev SRNG, REO destination, CE and common DP cleanup on either member.
 + * A readback is not an interconnect drain or allocation-release witness.
@@ -620,7 +802,7 @@
 +{
 +	struct ath12k_base *ab;
 +	unsigned int i;
-+	bool acknowledged = true;
++	bool acknowledged = true, mlo_attempted = false;
 +	int ret;
 +
 +	lockdep_assert_held(&ag->mutex);
@@ -708,12 +890,19 @@
 +		pr_info("wave7-group: tcl-block-barrier ack=%d ns=%llu\n",
 +			acknowledged, ktime_get_boottime_ns());
 +	}
-+	if (acknowledged && wave7_group_probe == 6) {
++	if (acknowledged && wave7_group_probe >= 6) {
 +		acknowledged = ath12k_wave7_group_rx_gate_halt(ag);
 +		pr_info("wave7-group: rx-gate-barrier ack=%d ns=%llu\n",
 +			acknowledged, ktime_get_boottime_ns());
 +	}
-+	if (acknowledged)
++	if (acknowledged && wave7_group_probe == 7) {
++		mlo_attempted = true;
++		acknowledged = ath12k_wave7_group_mlo_halt(ag);
++		pr_info("wave7-group: mlo-barrier ack=%d ns=%llu\n",
++			acknowledged, ktime_get_boottime_ns());
++	}
++	/* Capture diagnostic state even when the new MLO stage times out. */
++	if (acknowledged || mlo_attempted)
 +		for (i = 0; i < 2; i++)
 +			ath12k_wave7_group_observe(ag->ab[i]);
 +
@@ -743,7 +932,7 @@
  void ath12k_core_hw_group_cleanup(struct ath12k_hw_group *ag)
  {
  	struct ath12k_base *ab;
-@@ -2215,6 +2937,12 @@
+@@ -2215,6 +3126,12 @@
  	}
  
  	set_bit(ATH12K_GROUP_FLAG_UNREGISTER, &ag->flags);
