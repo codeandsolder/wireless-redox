@@ -8,7 +8,7 @@
 //! returns HTC credits. A new boot identity requires actual device quiescence.
 
 use crate::{
-    dp_lmac,
+    dp_lmac, dynamic_link,
     htc::{self, ConnectRequest, ConnectResponse, Endpoint, Header, Ready, Service, Trailer},
     htt, key_program, mgmt_tx, peer,
     qmi_wlan::{Configuration, Route, RouteError},
@@ -22,6 +22,9 @@ use wireless_mac80211::{
     rx_security::Keys,
     twt::{Authority as TwtAuthority, Completion as TwtCompletion, Slot as TwtSlot},
 };
+
+mod ap_removal;
+mod link_query;
 
 /// Identity supplied by the owning device lifecycle. Each device identifier
 /// must be unique among live devices; generations must never be reused
@@ -63,6 +66,8 @@ pub enum Error {
     Vdev(vdev::Error),
     /// Peer lifecycle validation failed.
     Peer(peer::Error),
+    /// Dynamic link command ownership or wire validation failed.
+    DynamicLink(dynamic_link::Error),
     /// Spatial-reuse publication or authorization was rejected.
     SpatialReuse(sr_control::Error),
     /// The operation requires the shared group peer registry.
@@ -573,6 +578,14 @@ pub(crate) struct Publication {
     capture_invalidated: bool,
     twt_radio: Option<ControlTicket>,
     twt_dialog: Option<TwtCommit>,
+    link: Option<LinkCommand>,
+    has_frames: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LinkCommand {
+    Query(NonZeroU64),
+    Removal(dynamic_link::ap_removal::ApRemovalTicket),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -583,6 +596,7 @@ enum Purpose {
     Monitor(ControlTicket),
     Scan(ControlTicket),
     Key(NonZeroU64),
+    Link(LinkCommand),
     Management(mgmt_tx::Identity),
     Vdev {
         ticket: vdev::Ticket,
@@ -670,6 +684,20 @@ enum Retirement {
     Cancelled,
 }
 
+/// Original management RX data and ancillary records.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ManagementRx<'a> {
+    /// Exact firmware radio owning the original frame.
+    pub radio: Radio,
+    /// Metadata and borrowed MPDU extent.
+    pub received: wmi_mgmt::Received<'a>,
+    /// Validated AP countdown records at probe-request ingress. Invalid
+    /// ancillary metadata is reported independently of MPDU delivery.
+    pub removals: Result<Option<dynamic_link::group_probe::ProbeRecords<'a>>, dynamic_link::Error>,
+    /// Transmit pipe to poll after dispatch.
+    pub poll_tx_pipe: u8,
+}
+
 /// A validated receive event borrowed from the synchronized CE buffer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Inbound<'a> {
@@ -730,6 +758,20 @@ pub enum Inbound<'a> {
         /// Transmit pipe to poll for completion progress.
         poll_tx_pipe: u8,
     },
+    /// AP-wide removal observation stamped before deferred dispatch.
+    ApRemovalCountdown {
+        /// Original AP removal command and raw countdown.
+        stamp: dynamic_link::ap_removal::ApRemovalStamp,
+        /// Transmit pipe to poll after dispatch.
+        poll_tx_pipe: u8,
+    },
+    /// Stamped query report from the original serialized WMI ingress.
+    LinkQueryReport {
+        /// Exact query whose original report is retained by the transport.
+        stamp: dynamic_link::ReportStamp,
+        /// Transmit pipe to poll after dispatch.
+        poll_tx_pipe: u8,
+    },
     /// Exact firmware key programming response.
     Key {
         /// Original key operation and terminal firmware status.
@@ -738,14 +780,7 @@ pub enum Inbound<'a> {
         poll_tx_pipe: u8,
     },
     /// Validated management receive event. Still requires native MAC admission.
-    ManagementRx {
-        /// Exact firmware radio owning the original frame.
-        radio: Radio,
-        /// Metadata and borrowed MPDU extent.
-        received: wmi_mgmt::Received<'a>,
-        /// Transmit pipe to poll after dispatch.
-        poll_tx_pipe: u8,
-    },
+    ManagementRx(ManagementRx<'a>),
     /// Validated management TX completion, not yet retired from the MPDU table.
     ManagementTx {
         /// Exact firmware completion.
@@ -984,6 +1019,9 @@ pub struct Transport {
     scan: Option<scan::Lane>,
     key_lane: Option<wmi_key::Lane>,
     key_peer: Option<peer::Resolved>,
+    link_query: dynamic_link::QuerySlot,
+    ap_removals: dynamic_link::ap_removal::ApRemovals,
+    link_armed: Option<(LinkCommand, u64, Option<NonZeroU64>)>,
 }
 
 /// Preallocated, one-shot storage for one device boot's HTC transport.
@@ -1043,6 +1081,9 @@ impl TransportSlot {
             scan: None,
             key_lane: None,
             key_peer: None,
+            link_query: dynamic_link::QuerySlot::EMPTY,
+            ap_removals: dynamic_link::ap_removal::ApRemovals::EMPTY,
+            link_armed: None,
             regulatory: regulatory::Owner::new(BootIdentity {
                 device: NonZeroU64::MIN,
                 generation: NonZeroU64::MIN,
@@ -2201,6 +2242,8 @@ impl Transport {
 
     /// Return a vacant or firmware-deleted VDEV only after the caller has
     /// drained ordered ingress, dependent peer/packet owners and readers.
+    /// AP removal additionally requires the original firmware countdown
+    /// producer to be fenced before allowing the wire VDEV ID to be reused.
     /// # Errors
     /// Stale, nonterminal or occupied target.
     pub fn release_vdev_drained(
@@ -2210,7 +2253,12 @@ impl Transport {
     ) -> Result<(), Error> {
         self.check_twt_vif_drain(target)?;
         Self::check_peer_drain(Some(peers), target)?;
-        Ok(self.vdevs.release_drained(target)?)
+        self.ap_removals
+            .check_release(target)
+            .map_err(Error::DynamicLink)?;
+        self.vdevs.release_drained(target)?;
+        self.ap_removals.release_drained(target);
+        Ok(())
     }
 
     /// Reserve the exact VDEV transition and negotiated HTC credits in one
@@ -2256,6 +2304,9 @@ impl Transport {
             vdev::Command::Start(_) | vdev::Command::Up(_) | vdev::Command::Beacon(_)
         );
         let delete = matches!(command, vdev::Command::Delete(_));
+        if rf && self.ap_removals.published(command.target()) {
+            return Err(Error::DynamicLink(dynamic_link::Error::Busy));
+        }
         if Self::twt_disrupts_vif(command.operation()) {
             self.check_twt_vif_drain(command.target())?;
         }
@@ -3020,6 +3071,7 @@ impl Transport {
                 }
             }
             Purpose::Key(serial) => self.validate_key(serial, peers, publish).map(Some),
+            Purpose::Link(command) => self.validate_link_command(command, publish).map(|()| None),
             Purpose::Management(identity) if publish => {
                 self.check_management_vif(identity.target).map(|()| None)
             }
@@ -3030,6 +3082,11 @@ impl Transport {
                         .is_some_and(|peer| peer.spec.vif == ticket.target()) =>
             {
                 Err(wmi_key::Error::Busy.into())
+            }
+            Purpose::Vdev {
+                ticket, rf: true, ..
+            } if publish && self.ap_removals.published(ticket.target()) => {
+                Err(Error::DynamicLink(dynamic_link::Error::Busy))
             }
             Purpose::Vdev { rf: true, .. } if publish && !self.regulatory_programmed() => {
                 Err(regulatory::Error::NotProgrammed.into())
@@ -3268,6 +3325,7 @@ impl Transport {
                     || wmi_peer::is_command(id)
                     || wmi_regulatory::is_command(id)
                     || wmi_dfs::is_command(id)
+                    || matches!(id.get(), dynamic_link::QUERY_CMD | dynamic_link::REMOVE_CMD)
                     || matches!(id.get(), 0x3e001..=0x3e009)
                     || sr_control::owns_command(payload)
                     || wmi_echo::owns(id)
@@ -3379,6 +3437,7 @@ impl Transport {
                 Purpose::Service
                 | Purpose::Echo(_)
                 | Purpose::Key(_)
+                | Purpose::Link(_)
                 | Purpose::Management(_)
                 | Purpose::Vdev { .. }
                 | Purpose::Peer(_)
@@ -3478,6 +3537,7 @@ impl Transport {
                 Purpose::Service
                 | Purpose::Echo(_)
                 | Purpose::Key(_)
+                | Purpose::Link(_)
                 | Purpose::Management(_)
                 | Purpose::Vdev { .. }
                 | Purpose::Peer(_)
@@ -3543,6 +3603,7 @@ impl Transport {
             | Purpose::Monitor(_)
             | Purpose::Scan(_)
             | Purpose::Key(_)
+            | Purpose::Link(_)
             | Purpose::Management(_)
             | Purpose::Peer(_)
             | Purpose::TwtRadio(_)
@@ -3578,6 +3639,9 @@ impl Transport {
         if let Purpose::Echo(ticket) = reservation.purpose {
             self.echo
                 .retire(ticket, retirement == Retirement::Published);
+        }
+        if let Purpose::Link(command) = reservation.purpose {
+            self.cancel_link_prevalidated(command);
         }
         if matches!(reservation.purpose, Purpose::TwtDialog(_)) {
             self.twt_prepared = None;
@@ -3678,6 +3742,18 @@ impl Transport {
             }
             publication.echo = Some(ticket);
         }
+        // A link command is one CE transaction: another VDEV transition
+        // in the same batch could invalidate its original route.
+        if publication.link.is_some() {
+            return Err(Error::InvalidReservation);
+        }
+        if let Purpose::Link(command) = reservation.purpose {
+            if publication.has_frames {
+                return Err(Error::InvalidReservation);
+            }
+            publication.link = Some(command);
+        }
+        publication.has_frames = true;
         if let Purpose::TwtDialog(ticket) = reservation.purpose {
             if publication.twt_dialog.is_some() {
                 return Err(Error::InvalidReservation);
@@ -3720,6 +3796,9 @@ impl Transport {
             state.reserved -= credits;
         }
         self.vdevs.commit_publications(publication.vdevs);
+        if let Some(command) = publication.link {
+            self.commit_link_prevalidated(command);
+        }
         if let Some(dialog) = publication.twt_dialog {
             self.twt_prepared = None;
             let entry = &mut self.twt_used[usize::from(dialog.handle)];
@@ -3759,6 +3838,7 @@ impl Transport {
         peers: Option<&mut peer::Registry<'_>>,
     ) -> Result<(), RetirementError> {
         if reservation.management_identity().is_some()
+            || matches!(reservation.purpose, Purpose::Link(_))
             || matches!(reservation.purpose, Purpose::TwtDialog(_))
         {
             return Err(RetirementError {
@@ -3880,6 +3960,12 @@ impl Transport {
                     wmi::MessageId::SCAN => return self.accept_scan(endpoint, binding, frame),
                     wmi::MessageId::INSTALL_KEY_COMPLETE => {
                         return self.accept_key(endpoint, binding, frame);
+                    }
+                    id if id.get() == dynamic_link::REPORT_EVENT => {
+                        return self.accept_link_query_report(endpoint, binding, frame);
+                    }
+                    id if id.get() == dynamic_link::COUNTDOWN_EVENT => {
+                        return self.accept_ap_removal_countdown(endpoint, binding, frame);
                     }
                     id if twt_dialog::is_event(id) => {
                         return self.accept_twt(endpoint, binding, frame);
@@ -4290,11 +4376,14 @@ impl Transport {
             if received.metadata().status.fatal() {
                 return Err(wmi_mgmt::Error::ReceiveStatus.into());
             }
-            return Ok(Inbound::ManagementRx {
+            let removals =
+                dynamic_link::group_probe::ProbeRecords::parse(&ready, &received, frame.payload);
+            return Ok(Inbound::ManagementRx(ManagementRx {
                 radio,
                 received,
+                removals,
                 poll_tx_pipe: binding.tx_pipe,
-            });
+            }));
         }
         let completion = mgmt_tx::Completion::parse(frame.payload)?;
         if completion.firmware_pdev != radio.firmware_pdev {
@@ -4384,6 +4473,7 @@ impl Transport {
                 self.radio_ready = Some(ready);
                 self.scan = Some(scan::Lane::new(ready.radio()));
                 self.key_lane = Some(wmi_key::Lane::new(ready.radio()));
+                self.link_query.bind_radio(ready.radio());
                 self.lane = Lane::Running;
                 Ok(())
             }

@@ -9,6 +9,8 @@ use crate::mlme::{
     wire::Error as MlmeError,
 };
 
+pub mod probe;
+
 /// Protected EHT action category.
 pub const CATEGORY: u8 = 37;
 /// Link reconfiguration request.
@@ -145,42 +147,13 @@ impl<'a> Element<'a> {
     /// fragment reassembly. Unknown IEs are skipped; duplicate MLEs rejected.
     /// # Errors
     /// Malformed stream, insufficient scratch or duplicate element.
-    pub fn find<'b>(mut ies: &'a [u8], scratch: &'b mut [u8]) -> Result<Option<Element<'b>>>
+    pub fn find<'b>(ies: &'a [u8], scratch: &'b mut [u8]) -> Result<Option<Element<'b>>>
     where
         'a: 'b,
     {
-        let mut found = None;
-        while let Some((tag, bytes)) = tlv(&mut ies).map_err(wire_error)? {
-            if tag != 255 {
-                continue;
-            }
-            let (&ext, data) = bytes.split_first().ok_or(Error::Wire)?;
-            if ext != EXTENSION || word(data)? & 7 != 2 {
-                continue;
-            }
-            if found.is_some() {
-                return Err(Error::Wire);
-            }
-            // Borrow scratch just once after locating the unique element.
-            let initial = ies;
-            let mut end = ies;
-            if end.first() == Some(&242) && bytes.len() != 255 {
-                return Err(Error::Wire);
-            }
-            while end.first() == Some(&242) {
-                let (_, part) = tlv(&mut end).map_err(wire_error)?.ok_or(Error::Wire)?;
-                if part.len() != 255 && end.first() == Some(&242) {
-                    return Err(Error::Wire);
-                }
-            }
-            found = Some((data, bytes.len() == 255, initial));
-            ies = end;
-        }
-        let Some((data, full, mut tail)) = found else {
-            return Ok(None);
-        };
-        Element::parse(defragment(data, full, &mut tail, 242, scratch).map_err(wire_error)?)
-            .map(Some)
+        locate(ies)?
+            .map(|location| Element::parse(location.logical(scratch)?))
+            .transpose()
     }
 
     /// Begin checked profile traversal.
@@ -191,6 +164,83 @@ impl<'a> Element<'a> {
             seen: 0,
         }
     }
+}
+
+// Keep the original fragment geometry alongside the borrowed logical MLE.
+#[derive(Clone, Copy, Debug)]
+struct Located<'a> {
+    offset: usize,
+    data: &'a [u8],
+    full: bool,
+    tail: &'a [u8],
+}
+
+impl<'a> Located<'a> {
+    fn logical<'b>(self, scratch: &'b mut [u8]) -> Result<&'b [u8]>
+    where
+        'a: 'b,
+    {
+        let mut tail = self.tail;
+        defragment(self.data, self.full, &mut tail, 242, scratch).map_err(wire_error)
+    }
+
+    // Translate a validated logical byte index back to the original IE
+    // stream, skipping outer fragment headers (including a split word).
+    fn wire_offset(self, mut index: usize) -> Result<usize> {
+        if index < self.data.len() {
+            return Ok(self.offset + index);
+        }
+        index -= self.data.len();
+        let mut offset = self.offset + self.data.len();
+        let mut tail = self.tail;
+        while tail.first() == Some(&242) {
+            let (_, part) = tlv(&mut tail).map_err(wire_error)?.ok_or(Error::Wire)?;
+            offset += 2;
+            if index < part.len() {
+                return Ok(offset + index);
+            }
+            index -= part.len();
+            offset += part.len();
+        }
+        Err(Error::Wire)
+    }
+}
+
+fn locate(mut ies: &[u8]) -> Result<Option<Located<'_>>> {
+    let total = ies.len();
+    let mut found = None;
+    while let Some((tag, bytes)) = tlv(&mut ies).map_err(wire_error)? {
+        if tag != 255 {
+            continue;
+        }
+        let (&ext, data) = bytes.split_first().ok_or(Error::Wire)?;
+        if ext != EXTENSION || word(data)? & 7 != 2 {
+            continue;
+        }
+        if found.is_some() {
+            return Err(Error::Wire);
+        }
+        let offset = total - ies.len() - data.len();
+        let initial = ies;
+        let mut end = ies;
+        if end.first() == Some(&242) && bytes.len() != 255 {
+            return Err(Error::Wire);
+        }
+        while end.first() == Some(&242) {
+            let (_, part) = tlv(&mut end).map_err(wire_error)?.ok_or(Error::Wire)?;
+            if part.len() != 255 && end.first() == Some(&242) {
+                return Err(Error::Wire);
+            }
+        }
+        found = Some(Located {
+            offset,
+            data,
+            full: bytes.len() == 255,
+            tail: initial,
+        });
+        ies = end;
+    }
+    Ok(found)
 }
 
 /// Known reconfiguration operation types.
@@ -289,6 +339,16 @@ impl<'a> Profiles<'a> {
     where
         'a: 'b,
     {
+        self.read_located(scratch)
+            .map(|result| result.map(|(profile, _)| profile))
+    }
+
+    // The suffix length identifies the first profile payload in the
+    // reassembled MLE, even when the profile itself is fragmented.
+    fn read_located<'b>(&mut self, scratch: &'b mut [u8]) -> Result<Option<(Profile<'b>, usize)>>
+    where
+        'a: 'b,
+    {
         let mut rest = self.rest;
         while let Some((tag, data)) = tlv(&mut rest).map_err(wire_error)? {
             if tag == 254 {
@@ -297,6 +357,7 @@ impl<'a> Profiles<'a> {
             if tag != 0 {
                 continue;
             }
+            let suffix = rest.len() + data.len();
             let profile = Profile::parse(
                 defragment(data, data.len() == 255, &mut rest, 254, scratch).map_err(wire_error)?,
             )?;
@@ -306,7 +367,7 @@ impl<'a> Profiles<'a> {
             }
             self.seen |= bit;
             self.rest = rest;
-            return Ok(Some(profile));
+            return Ok(Some((profile, suffix)));
         }
         self.rest = rest;
         Ok(None)
