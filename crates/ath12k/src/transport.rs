@@ -2808,11 +2808,11 @@ impl Transport {
         self.check_smps_target(pending.target)?;
         if let SmpsKind::Peer {
             original, revision, ..
-        } = pending.kind
+        } = &pending.kind
         {
             let peers = peers.ok_or(Error::PeerRegistryRequired)?;
-            if peers.live_link(original.link)? != original
-                || peers.tx_revision(original.link)? != revision
+            if peers.live_link(original.link)? != *original
+                || peers.tx_revision(original.link)? != *revision
             {
                 return Err(Error::Smps(smps::Error::Identity));
             }
@@ -2838,10 +2838,11 @@ impl Transport {
         }
         let pending = self
             .smps_prepared
+            .as_ref()
             .filter(|pending| pending.ticket == ticket)
             .ok_or(Error::InvalidReservation)?;
-        self.check_smps_prepared(&pending, peers.as_deref())?;
-        let policy = match (pending.kind, authorization) {
+        self.check_smps_prepared(pending, peers.as_deref())?;
+        let policy = match (&pending.kind, authorization) {
             (
                 SmpsKind::Policy(original),
                 smps::Authorization::Policy {
@@ -2850,9 +2851,9 @@ impl Transport {
                 },
             ) => {
                 controller
-                    .validate_armed(original, evidence)
+                    .validate_armed(*original, evidence)
                     .map_err(Error::Smps)?;
-                Some((controller, original))
+                Some((controller, *original))
             }
             (
                 SmpsKind::Peer {
@@ -2866,21 +2867,14 @@ impl Transport {
                     local_tx_nss,
                 },
             ) => {
-                let fresh = smps::peer_projection(
-                    peers.as_deref().ok_or(Error::PeerRegistryRequired)?,
+                smps::validate_peer_selection(
                     original,
-                    smps::Route {
-                        vif: pending.target,
-                        shared: selection.binding,
-                    },
+                    selection,
                     authority,
                     context,
                     local_tx_nss,
                 )
                 .map_err(Error::Smps)?;
-                if fresh.selection() != selection {
-                    return Err(Error::Smps(smps::Error::Identity));
-                }
                 None
             }
             _ => return Err(Error::InvalidReservation),

@@ -628,7 +628,6 @@ impl ChainStage {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PeerProjection {
     peer: Resolved,
-    route: Route,
     peer_revision: u64,
     selection: Selection,
     bytes: [u8; 28],
@@ -668,19 +667,37 @@ impl PeerProjection {
         ctx: Context,
         local_tx_nss: Streams,
     ) -> Result<(), Error> {
-        if peer_projection(
-            registry,
-            self.peer,
-            self.route,
-            authority,
-            ctx,
-            local_tx_nss,
-        )? != *self
+        if registry.live_link(self.peer.link)? != self.peer
+            || registry.tx_revision(self.peer.link)? != self.peer_revision
         {
             return Err(Error::Identity);
         }
-        Ok(())
+        validate_peer_selection(&self.peer, &self.selection, authority, ctx, local_tx_nss)
     }
+}
+
+// The encoded command is immutable; its original owner revision contains
+// every change to the peer mode. Revalidate that revision directly rather
+// than constructing a second complete command on the kernel stack.
+pub(crate) fn validate_peer_selection(
+    original: &Resolved,
+    selection: &Selection,
+    authority: &Authority,
+    ctx: Context,
+    local_tx_nss: Streams,
+) -> Result<(), Error> {
+    Route {
+        vif: original.spec.vif,
+        shared: selection.binding,
+    }
+    .check(ctx)?;
+    if authority.binding() != selection.binding
+        || authority.addresses().peer != original.spec.address
+        || authority.selection(ctx, local_tx_nss)? != *selection
+    {
+        return Err(Error::Identity);
+    }
+    Ok(())
 }
 
 /// Project the admitted peer mode, never the local station's RX policy.
@@ -732,7 +749,6 @@ pub fn peer_projection(
     );
     Ok(PeerProjection {
         peer,
-        route,
         peer_revision,
         selection,
         bytes,
