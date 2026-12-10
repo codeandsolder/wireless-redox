@@ -21,25 +21,25 @@ pub struct Origin {
 
 impl Origin {
     /// Original device boot epoch.
-    #[must_use]
+    #[must_use = "correlate the original device epoch"]
     pub const fn epoch(self) -> Epoch {
         self.epoch
     }
 
     /// Physical receive stream, not the descriptor packet type.
-    #[must_use]
+    #[must_use = "correlate the physical receive ring"]
     pub const fn ring(self) -> RingKind {
         self.ring
     }
 
     /// Nonreused mailbox admission sequence.
-    #[must_use]
+    #[must_use = "retain the original receive ordering"]
     pub const fn serial(self) -> NonZeroU64 {
         self.serial
     }
 
     /// Original monotonic host clock observation.
-    #[must_use]
+    #[must_use = "retain the original receive timestamp"]
     pub const fn stamp(self) -> Stamp {
         self.stamp
     }
@@ -56,26 +56,26 @@ pub struct Boundary {
 
 impl Boundary {
     /// Original mailbox epoch.
-    #[must_use]
+    #[must_use = "correlate the original device epoch"]
     pub const fn epoch(self) -> Epoch {
         self.epoch
     }
 
     /// Original mailbox clock.
-    #[must_use]
+    #[must_use = "correlate the original receive clock"]
     pub const fn clock(self) -> Clock {
         self.clock
     }
 
     /// Last admitted serial; zero denotes an empty new mailbox.
-    #[must_use]
+    #[must_use = "retain the original receive ordering"]
     pub const fn serial(self) -> u64 {
         self.serial
     }
 
     /// Whether an original receipt is strictly after this boundary, in the
     /// same mailbox epoch and clock. This does not qualify hardware output.
-    #[must_use]
+    #[must_use = "check the receive prefix boundary"]
     pub fn precedes(self, origin: Origin) -> bool {
         self.epoch == origin.epoch
             && self.clock == origin.stamp.clock
@@ -102,7 +102,7 @@ pub struct Sequencer {
 
 impl Sequencer {
     /// Start a new epoch's serialized receipt owner.
-    #[must_use]
+    #[must_use = "retain the newly initialized receive owner"]
     pub const fn new(epoch: Epoch, clock: Clock) -> Self {
         Self {
             epoch,
@@ -112,7 +112,7 @@ impl Sequencer {
     }
 
     /// Snapshot under the original mailbox lock.
-    #[must_use]
+    #[must_use = "retain the ordered receive boundary"]
     pub const fn boundary(&self) -> Boundary {
         Boundary {
             epoch: self.epoch,

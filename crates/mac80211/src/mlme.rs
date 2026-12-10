@@ -277,7 +277,7 @@ pub enum Work {
 
 impl Work {
     /// Original connection whose work has yet to execute.
-    #[must_use]
+    #[must_use = "retain the original connection identity"]
     pub const fn connection(&self) -> Option<ConnectionId> {
         match self {
             Self::None => None,

@@ -161,7 +161,7 @@ impl Removed {
     }
 
     /// Original device boot epoch.
-    #[must_use]
+    #[must_use = "correlate the original device epoch"]
     pub const fn epoch(self) -> Epoch {
         self.epoch
     }
@@ -1126,7 +1126,11 @@ impl Registry {
             return Err(Error::Exhausted);
         }
         let current = self.record(station)?;
-        if !matches!(current.phase, Phase::Prepared | Phase::Reconfigured) {
+        if !matches!(current.phase, Phase::Prepared | Phase::Reconfigured)
+            || current
+                .bss_profile
+                .is_some_and(|profile| profile.state == crate::control::BssState::Inactive)
+        {
             return Err(Error::Phase);
         }
         if let Some(interface) = current.kind.parent()

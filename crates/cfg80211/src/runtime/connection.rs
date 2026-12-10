@@ -60,7 +60,7 @@ impl PrivateTerminal {
     }
 
     /// The original connection incarnation.
-    #[must_use]
+    #[must_use = "retain the original connection identity"]
     pub const fn connection(self) -> mlme::ConnectionId {
         self.connection
     }
@@ -302,7 +302,7 @@ impl<B: AsRef<[u8]>> Request<B> {
     }
 
     /// Exact accepted station operation.
-    #[must_use]
+    #[must_use = "preserve the negotiated connection mode"]
     pub const fn mode(&self) -> Mode {
         self.mode
     }

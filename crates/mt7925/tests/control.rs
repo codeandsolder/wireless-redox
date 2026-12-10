@@ -2230,7 +2230,7 @@ fn first_association_updates_original_wcid_and_bss_without_reactivation() -> Res
 }
 
 #[test]
-fn disconnect_retains_exact_client_basic_and_never_reopens_admission() -> Result<(), Error> {
+fn deactivation_retains_exact_client_basic_and_never_reopens_admission() -> Result<(), Error> {
     for mode in [
         ResultMode::Success,
         ResultMode::Unpublished,
@@ -2252,9 +2252,10 @@ fn disconnect_retains_exact_client_basic_and_never_reopens_admission() -> Result
         registry.close(interface)?;
         let ticket = registry.begin(interface, Operation::Update)?;
         let mut output = [0; 36];
-        assert!(control::disconnect_client(&registry, ticket, interface, &mut output).is_err());
-        let request = control::disconnect_client(&registry, ticket, peer, &mut output)?;
+        assert!(control::deactivate_client(&registry, ticket, interface, &mut output).is_err());
+        let request = control::deactivate_client(&registry, ticket, peer, &mut output)?;
         let mut expected = original;
+        expected[8] = 0;
         expected[16] = 1;
         assert_eq!(request.bytes(), expected);
         let mut disable = [0; 8];
@@ -2280,19 +2281,19 @@ fn disconnect_retains_exact_client_basic_and_never_reopens_admission() -> Result
         let plan = Plan::new(&registry, ticket, &requests)?;
         assert!(!plan.requires_rf_admission());
         assert!(plan.changes_bss());
-        let outcome = execute_disconnect(&plan, mode, &requests);
+        let outcome = execute_deactivation(&plan, mode, &requests);
         assert_eq!(outcome, expected_outcome);
         plan.complete(&mut registry, outcome)?;
         assert_eq!(registry.record(peer)?.phase, Phase::Closing);
         assert!(registry.active(EPOCH, interface.wlan).is_none());
-        assert!(control::disconnect_client(&registry, ticket, peer, &mut output).is_err());
+        assert!(control::deactivate_client(&registry, ticket, peer, &mut output).is_err());
         match outcome {
             Outcome::Accepted => {
                 let profile = registry
                     .record(interface)?
                     .bss_profile()
                     .ok_or(Error::Target)?;
-                assert_eq!(profile.state, BssState::Disconnected);
+                assert_eq!(profile.state, BssState::Inactive);
                 assert_eq!(profile.revision(), ticket);
                 assert_eq!(registry.record(interface)?.phase, Phase::Reconfigured);
                 let current = registry.tx_bss(interface)?.ok_or(Error::Target)?;
@@ -2300,6 +2301,8 @@ fn disconnect_retains_exact_client_basic_and_never_reopens_admission() -> Result
                 assert_eq!(current.selectors, previous.selectors);
                 assert_eq!(current.broadcast, previous.broadcast);
                 assert_eq!(current.edca, previous.edca);
+                assert_eq!(current.basic_station(), peer);
+                assert!(registry.activate(interface).is_err());
                 // Now the original STA removal can run with the parent
                 // still closed; the receipt does not reactivate it.
                 let removal = registry.begin(peer, Operation::Remove)?;
@@ -2308,6 +2311,7 @@ fn disconnect_retains_exact_client_basic_and_never_reopens_admission() -> Result
                 Plan::new(&registry, removal, &[request])?
                     .complete(&mut registry, Outcome::Accepted)?;
                 assert!(registry.removed(removal).is_ok());
+                assert!(registry.activate(interface).is_err());
                 assert_eq!(registry.record(interface)?.phase, Phase::Reconfigured);
             }
             Outcome::Unpublished => {
@@ -2320,6 +2324,51 @@ fn disconnect_retains_exact_client_basic_and_never_reopens_admission() -> Result
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+fn deactivation_retires_a_preassociation_bss_without_reopening_it() -> Result<(), Error> {
+    let mut registry = Registry::new(EPOCH);
+    let (interface, peer) = unassociated_peer(&mut registry)?;
+    let previous = registry.tx_bss(interface)?.ok_or(Error::Target)?;
+    assert_eq!(
+        registry
+            .record(interface)?
+            .bss_profile()
+            .ok_or(Error::Target)?
+            .state,
+        BssState::Disconnected,
+    );
+    registry.close(peer)?;
+    registry.close(interface)?;
+    let ticket = registry.begin(interface, Operation::Update)?;
+    let mut output = [0; 36];
+    let request = control::deactivate_client(&registry, ticket, peer, &mut output)?;
+    assert_eq!(request.bytes()[8], 0);
+    assert_eq!(request.bytes()[16], 1);
+    let requests = [request];
+    let plan = Plan::new(&registry, ticket, &requests)?;
+    assert!(!plan.requires_rf_admission());
+    plan.complete(&mut registry, Outcome::Accepted)?;
+    let current = registry.tx_bss(interface)?.ok_or(Error::Target)?;
+    assert_eq!(current.basic_station(), peer);
+    assert_eq!(current.channel, previous.channel);
+    assert_eq!(
+        registry
+            .record(interface)?
+            .bss_profile()
+            .ok_or(Error::Target)?
+            .state,
+        BssState::Inactive,
+    );
+    assert!(registry.activate(interface).is_err());
+    let removal = registry.begin(peer, Operation::Remove)?;
+    let mut bytes = [0; 20];
+    let request = Sta::peer_removal(&registry, removal, &mut bytes)?;
+    Plan::new(&registry, removal, &[request])?.complete(&mut registry, Outcome::Accepted)?;
+    assert!(registry.removed(removal).is_ok());
+    assert!(registry.activate(interface).is_err());
     Ok(())
 }
 
@@ -2344,7 +2393,7 @@ fn associate_for_disconnect(registry: &mut Registry, peer: Station) -> Result<Ve
     Ok(original)
 }
 
-fn execute_disconnect(
+fn execute_deactivation(
     plan: &Plan<'_>,
     mode: ResultMode,
     requests: &[control::Request<'_>],
