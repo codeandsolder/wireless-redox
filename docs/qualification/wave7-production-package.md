@@ -1360,3 +1360,24 @@ Retained actual build root/cache for final production installation.
 No NAND or RAM FIT emitted with the missing driver; no physical
 deployment. Wait for published concrete #354/#355 source before
 repinning the release archive and building both wireless packages.
+
+Final root receipt after PR #58 CI sparse-checkout correction:
+OpenWrt production cd5719658a07291c3a50194f85a53af21e59d0a7,
+r39520-cd5719658a, epoch 1796898543. Rebuilt base-files and normal
+package/install again for exact source revision; all 128 identities,
+60-module closure, 46 firmware files and 56 dynamic executables pass.
+No root installation missing-file errors. All existing Wave7
+hardware-independent harness fixtures pass locally; hosted #58
+initially failed because its sparse checkout omitted rc.common.
+Added all actual registration test dependencies to the sparse list,
+pushed correction and enabled automatic merge. The actual final
+userspace preflight passes hostapd/supplicant 2.12 11ac/ax/be/SAE
+and iw 6.17. Source pin remains unchanged.
+
+Verified original retained 20261128-band-6g160 image SHA256
+8884870d299fd161d9b1967984b993c277e47f8afcfb7f5933d4e7dddbeec051.
+Extracted precisely the two manifest-pinned QCN6432 board/calibration
+files into active worker build firmware-6g-donor; complete alternate
+46-file 6g firmware closure passes. Removed temporary donor squashfs
+and test root; actual 5g staging remains unchanged. This provides the
+actual donor needed for a later explicitly selected 6g lab image.
