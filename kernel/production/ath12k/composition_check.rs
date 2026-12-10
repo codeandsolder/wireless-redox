@@ -69,19 +69,24 @@ static RF_RETURN: fn(
 use super::{platform_irq, wave7_umac_mailbox as mailbox};
 use kernel::device::{Bound, Device as LinuxDevice};
 use wireless_ath12k::{
-    htt::umac_recovery::{Acknowledgement, Observation},
+    htt::umac_recovery::{Acknowledgement, Observation, Setup, Start},
     platform_lifecycle::GroupDrained,
 };
 
 #[used]
-static RECOVERY_MAILBOX_ALLOCATE: fn(&LinuxDevice<Bound>, &platform_irq::Armed) -> Result<mailbox::Prepared> =
-    mailbox::Prepared::allocate;
+static RECOVERY_MAILBOX_ALLOCATE: fn(
+    &LinuxDevice<Bound>,
+    &platform_irq::Armed,
+) -> Result<mailbox::Prepared> = mailbox::Prepared::allocate;
 
 #[used]
-static RECOVERY_MAILBOX_ARM: fn(mailbox::Prepared) -> mailbox::Armed = mailbox::Prepared::arm;
+static RECOVERY_MAILBOX_ARM: fn(
+    mailbox::Prepared,
+    Arc<dyn super::wlfw_group::Kick>,
+) -> Result<mailbox::Armed> = mailbox::Prepared::arm;
 
 #[used]
-static RECOVERY_MAILBOX_OBSERVE: fn(&mut mailbox::Armed) -> Result<Observation> =
+static RECOVERY_MAILBOX_OBSERVE: fn(&mut mailbox::Armed, Setup) -> Result<Observation> =
     mailbox::Armed::observe;
 
 #[used]
@@ -89,5 +94,62 @@ static RECOVERY_MAILBOX_ACK: fn(&mut mailbox::Armed, Acknowledgement) -> Result 
     mailbox::Armed::acknowledge;
 
 #[used]
-static RECOVERY_MAILBOX_RELEASE: fn(mailbox::Armed, &GroupDrained<'_>) -> core::result::Result<(), mailbox::Armed> =
-    mailbox::Armed::release;
+static RECOVERY_MAILBOX_RELEASE: fn(
+    mailbox::Armed,
+    &GroupDrained<'_>,
+) -> core::result::Result<(), mailbox::Armed> = mailbox::Armed::release;
+
+#[used]
+static RECOVERY_MAILBOX_CONSUME: fn(&mut mailbox::Armed, Observation) -> Result =
+    mailbox::Armed::consume_initiation;
+
+#[used]
+static RECOVERY_NOTIFICATION_START: unsafe fn(&mailbox::Armed) -> Result =
+    mailbox::Armed::start_notification;
+
+#[used]
+static RECOVERY_NOTIFICATION_REARM: unsafe fn(&mailbox::Armed) -> Result =
+    mailbox::Armed::rearm_notification;
+
+#[used]
+static RECOVERY_NOTIFICATION_CLOSE: fn(&mailbox::Armed) = mailbox::Armed::close;
+
+#[used]
+static RECOVERY_NOTIFICATION_JOIN: fn(&mailbox::Armed) -> Result = mailbox::Armed::join;
+
+#[used]
+static RECOVERY_SETUP: fn(&mailbox::Armed) -> Result<Setup> = mailbox::Armed::setup_for_publish;
+
+#[used]
+static RECOVERY_PREPARE_SETUP: fn(
+    &super::htc::Controller<Protocol>,
+    Setup,
+) -> core::result::Result<
+    super::htc::Pending,
+    super::htc::PrepareError,
+> = super::htc::Controller::prepare_umac_recovery_setup;
+
+#[used]
+static RECOVERY_PREPARE_START: fn(
+    &super::htc::Controller<Protocol>,
+    Start,
+) -> core::result::Result<
+    super::htc::Pending,
+    super::htc::PrepareError,
+> = super::htc::Controller::prepare_umac_recovery_start;
+
+#[used]
+static RECOVERY_PUBLISHED_SETUP: fn(
+    &super::htc::Controller<Protocol>,
+) -> core::result::Result<
+    Option<Setup>,
+    wireless_ath12k::htc_ingress::Error,
+> = super::htc::Controller::published_umac_recovery_setup;
+
+#[used]
+static RECOVERY_PUBLISHED_START: fn(
+    &super::htc::Controller<Protocol>,
+) -> core::result::Result<
+    Option<Start>,
+    wireless_ath12k::htc_ingress::Error,
+> = super::htc::Controller::published_umac_recovery_start;
