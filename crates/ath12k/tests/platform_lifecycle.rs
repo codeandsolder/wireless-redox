@@ -705,6 +705,51 @@ mod bound {
         Ok(())
     }
 
+    #[test]
+    fn terminal_fault_revokes_a_pending_successor_without_reopening_the_epoch() -> Result<(), String>
+    {
+        use wireless_ath12k::platform_group::{BootProgress, Error as GroupError};
+        let inventory = check(inventory(A, B))?;
+        let mut progress = BootProgress::new(inventory);
+        check(progress.ready(A))?;
+        check(progress.ready(B))?;
+        assert!(check(progress.invalidate(A, true))?);
+        assert!(progress.invalidated());
+        assert!(progress.restart_allowed());
+        // A foreign notification cannot revoke the original group's
+        // recovery while its private successor is being constructed.
+        assert_eq!(progress.invalidate(OLD, false), Err(GroupError::Foreign));
+        assert!(progress.restart_allowed());
+        // But an original member's terminal fault vetoes the commit.
+        assert!(!check(progress.invalidate(B, false))?);
+        assert!(!progress.restart_allowed());
+        assert!(!check(progress.invalidate(A, true))?);
+        assert_eq!(progress.ready(B), Err(GroupError::Closed));
+        assert!(!progress.restart_allowed());
+        assert!(progress.invalidated());
+        Ok(())
+    }
+
+    #[test]
+    fn startup_fault_cannot_be_upgraded_by_late_readiness_or_recoverable_fault()
+    -> Result<(), String> {
+        use wireless_ath12k::platform_group::{BootProgress, Error as GroupError};
+        let inventory = check(inventory(A, B))?;
+        let mut progress = BootProgress::new(inventory);
+        check(progress.ready(A))?;
+        assert!(check(progress.invalidate(A, true))?);
+        assert_eq!(progress.ready(B), Err(GroupError::Closed));
+        assert!(!check(progress.invalidate(B, true))?);
+        assert!(!progress.restart_allowed());
+        let mut local = BootProgress::new(inventory);
+        check(local.ready(A))?;
+        check(local.ready(B))?;
+        local.halt();
+        assert!(!check(local.invalidate(A, true))?);
+        assert!(!local.restart_allowed());
+        Ok(())
+    }
+
     fn wave7_binding_fixture() -> Result<
         (
             wireless_ath12k::platform_group::Topology,
