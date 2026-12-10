@@ -192,7 +192,7 @@ impl TableEntry {
     /// Full original configuration. These bytes are not authoritative
     /// configuration when the validity byte is zero.
     #[must_use]
-    pub fn configuration(self) -> Configuration {
+    pub const fn configuration(self) -> Configuration {
         let b = self.0;
         let (words, _) = b.as_chunks::<8>();
         Configuration {

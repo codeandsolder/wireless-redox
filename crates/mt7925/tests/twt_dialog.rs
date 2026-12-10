@@ -3232,13 +3232,12 @@ mod owner_integration {
 
     #[test]
     fn device_owner_cannot_exceed_recovered_firmware_capacity() -> TestResult {
-        let owner = checked(DeviceOwner::new(
+        let _owner = checked(DeviceOwner::new(
             nz(100),
             HOST,
             [Slot::EMPTY; 8],
             core::array::from_fn::<_, 8, _>(|_| ReceiptSlot::EMPTY),
         ))?;
-        drop(owner);
         assert!(matches!(
             DeviceOwner::new(
                 nz(100),
