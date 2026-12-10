@@ -6,7 +6,7 @@
 //! ingress/CE locks; the ordered callback only admits copied observations.
 //! A new boot owns a new window. No additional transport or clock source.
 
-use kernel::prelude::*;
+use kernel::{alloc::AllocError, prelude::*};
 use wireless_ath12k::clock_telemetry::{
     self, Binding, Correction, Observation, OffsetTracker, ReceivedOffset,
 };
@@ -28,13 +28,13 @@ impl AsMut<[Slot]> for Slots {
 
 #[derive(Debug)]
 pub(crate) enum AllocateError {
-    Kernel(Error),
+    Allocation(AllocError),
     Timing(clock_telemetry::Error),
 }
 
-impl From<Error> for AllocateError {
-    fn from(value: Error) -> Self {
-        Self::Kernel(value)
+impl From<AllocError> for AllocateError {
+    fn from(value: AllocError) -> Self {
+        Self::Allocation(value)
     }
 }
 

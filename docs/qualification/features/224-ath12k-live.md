@@ -574,3 +574,55 @@ cross-boot directions. 27 clock tests and strict Clippy passed.
 Wave7 and Wyse restored and lease released. Native #311 and
 explicit snapshot exchange, fractional offset, RX/data timestamp
 boundary, calibrated host correlation remain required.
+
+## 2026-12-10 — fractional arithmetic and bounded clock fitting
+
+3032b72f replaces the single integer/symmetric correction with an
+explicit FractionalTreatment and inclusive residual nanosecond interval.
+QSDK13 documents dword5 as sub-us MAC clock ticks, and exact WBE
+producer reads the unsigned halfword from MAC+0x212f8. The two
+physical boot receipts contain 83 and 59 at 160 MHz, respectively:
+exact magnitudes 518.75 ns and 368.75 ns. These are rational unit
+conversions, not measured error or actual applied corrections.
+When the magnitude interpretation is independently established,
+Add/Subtract enclose the exact signed value using floor/ceil of
+1000*ticks/MHz; EitherDirectionOrApplied encloses both signs and
+zero. External retains the entirely independently qualified residual
+interval without interpreting the raw tick field. Reject zero rate,
+non-sub-us raw magnitude under the sub-us interpretation, and
+arithmetic overflow. Other synchronization error, timer phase,
+counter quantization and sampling skew must be independently bounded
+by the caller. No default sign, application, or uncertainty.
+
+OffsetTracker owns the exact boot/radio/domain Binding and a shared
+mac80211 Estimator over caller-supplied storage. It admits the first
+qualified report, does not count repeated identical synchronization
+coordinates again, rejects differing samples for the same sync
+coordinate as inconsistent, and rejects out-of-order or foreign
+boot reports without mutating the window. Uses the shared estimator
+for all affine slope/offset/validity calculations; no duplicate
+fitter, clock-source inference, or extrapolation outside the
+qualified limits. Retire the tracker to recover its sample storage;
+a new incarnation starts a new window. Native htc::clock_telemetry::
+OffsetWindow preallocates sample slots and pairwise workspace in
+process context from the independently chosen capacity and first
+qualified report, admits typed observations without allocation,
+and fits in process context outside ingress/CE locks. Composition
+must serialize ordered observations; no new transport or timer.
+
+Independent replay: cold-boot beacon receipt 2674cead original
+timing payloads at 6256, 15004, 85060. Fit three original
+synchronization reports with explicitly test-only 10 ppm affine
+limit, zero residual wander, zero gross outliers, 1s minimum span,
+zero extrapolation, +/-1000ns residual and either-direction-or-
+already-applied fractional magnitude. Hold out original IPQ PPDU
+59 payload at 15520, full start 615243107, and independent beacon
+prefix 80000000ffffffffffff705a6f5abb16705a6f5abb16b07305408c240000000064003104
+with TSF613171205. Fitted projection encloses the independent
+TSF; outside validity rejected. This tests algorithm and original
+integer clock relationship, not physical sub-us calibration or
+oscillator limits. Exact sign/rounding at multiple reported rates,
+conflicting/duplicate/out-of-order/foreign observations and
+arithmetic overflow covered. 32 focused clock checks and strict
+Clippy passed on the first implementation. Final full host and
+actual native codegen qualification below.
