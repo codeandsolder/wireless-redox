@@ -1888,3 +1888,49 @@ tree and the next required provider change (#64) is resolved.
 Handoff: #355 issue comment 7593874816. The current #404 diagnostic
 checkout, artifacts and source pin remain independent and untouched.
 No physical lease or premature #272 publication.
+
+## 2026-12-10 — independent direct-firmware diagnostic refresh
+
+Recovered the full #272 package gate history through 27393a2a onto
+main e16236cf. The newly qualified #355 minimal diagnostic source is
+`a7ec8b6f61dbee0da8c16b689d65226b1e496a07` on remote
+`refs/heads/integration/wave7-coldboot-direct-20261210`, based on the
+historically booted b422395b. It replaces fallback firmware lookup with
+direct lookup and adds early probe diagnostics; previous actual ARM64
+coldboot qualification passed 2847 stack frames, maximum 2032 bytes.
+Do not treat that standalone .ko as the actual new package input.
+
+New separate OpenWrt branch `wave7-coldboot-direct-20261210`, commit
+`f3b470d063`, includes the offline/wired-ready late sysfs seal and
+panic=0 diagnostic policy from 9ea47de654. The source and independently
+regenerated DFS vendor archive hashes are respectively
+`4d0324a79de6474a7d089b8fc94595e6b455cbd3980069457d6564632575d44d` and
+`d6aa151c513471b0c1d00488951c961330537393fa7fbf546ec726579c61816e`.
+The immutable OpenWrt pin names the precise integration ref; the gate
+observes its remote head, fetches that commit without updating shared
+FETCH_HEAD, requires ancestry and records the head/ref in the receipt.
+No alternate or local-only history is accepted. Real temporary Git
+remote tests cover valid exact/ancestor candidates, unrelated remote
+branch, local-only commit, duplicate/absent/wildcard/production/missing
+ref. Actual historical prepared-source inventory and negative mutations
+pass again (1164 paths). ShellCheck passes with sourced files linted
+independently. The old diagnostic retains its original gate and pin.
+
+Separate build root: /home/jan/projects/wave7-coldboot-direct-20261210.
+Original build state copied, absolute links to old root redirected and
+verified absent, copied old FIT and obsolete native/DFS APKs removed
+from the new root only. Original four historical FIT hashes reverified.
+OpenWrt defconfig unchanged (unrelated preexisting feed Kconfig
+recursive-dependency diagnostics). New normal kernel compile invoked
+through the actual OpenWrt target rule, managed sccache, job
+job_565d19ad55a2; the ordinary prepare rule chose a fresh kernel tree.
+The actual aarch64 DFS APK and corrected base-files APK compiled.
+Base-files direct-rule retry uses exact getver.sh revision
+r0+39531-f3b470d063 and source date epoch 1796929699 rather than an empty
+revision. Evidence directory:
+/home/jan/build/wireless-redox/quality/coordinator-20261205/admissions/wave7-coldboot-direct-20261210.
+
+Complete new kernel, kernel package refresh, actual native Kbuild/APK,
+root installation, linked RAM FIT and full admission remain required
+before handing the new image to #404. No physical deployment and no
+changes to the historical image or production build tree.

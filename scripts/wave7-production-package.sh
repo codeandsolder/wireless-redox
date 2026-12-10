@@ -383,6 +383,32 @@ check_published_source() {
         fail 'source revision is not published on origin/main'
 }
 
+# Diagnostic source is admitted from the exact integration ref named in
+# the immutable OpenWrt pin. Observe its remote head without sharing
+# FETCH_HEAD or updating another worker's local branch.
+check_diagnostic_source() {
+    local repo=$1 revision=$2 pin=$3 ref head remote
+    local -a refs
+    [[ "$revision" =~ ^[0-9a-f]{40}$ ]] || fail 'full source revision required'
+    mapfile -t refs < <(sed -n 's/^WIRELESS_REDOX_SOURCE_REF:=//p' "$pin")
+    [[ ${#refs[@]} == 1 ]] || fail 'one diagnostic source ref required'
+    ref=${refs[0]}
+    [[ "$ref" == refs/heads/integration/wave7-* ]] || fail 'invalid diagnostic integration ref'
+    git check-ref-format "$ref" || fail 'invalid diagnostic integration ref'
+    remote=$(git -C "$repo" ls-remote --refs --exit-code origin "$ref") ||
+        fail 'diagnostic integration ref is not published'
+    head=${remote%%$'\t'*}
+    [[ "$head" =~ ^[0-9a-f]{40}$ && "$remote" == "$head"$'\t'"$ref" ]] ||
+        fail 'ambiguous remote integration head'
+    git -C "$repo" fetch --no-tags --no-write-fetch-head origin "$head" ||
+        fail 'cannot fetch observed integration head'
+    test "$(git -C "$repo" cat-file -t "$revision")" = commit ||
+        fail 'source revision is not a commit'
+    git -C "$repo" merge-base --is-ancestor "$revision" "$head" ||
+        fail 'source is not the pinned remote integration history'
+    printf '%s\t%s\n' "$head" "$ref"
+}
+
 # A newly added patch or source file is just as significant as a tracked
 # modification. Ignore normal generated build outputs, not source overlays.
 check_clean_tree() {

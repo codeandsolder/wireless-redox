@@ -18,17 +18,15 @@ revision=$7
 evidence=$(realpath -m "$8")
 repo=$(git -C "$here" rev-parse --show-toplevel)
 [[ "$revision" =~ ^[0-9a-f]{40}$ && "$root" != / ]] || fail 'invalid source/root'
-# An unpublished diagnostic is permitted only from the actual coordinated
-# integration branch, not from an arbitrary local checkpoint.
-git -C "$repo" fetch origin refs/heads/integration/wave7-native-20261210
-git -C "$repo" merge-base --is-ancestor "$revision" FETCH_HEAD ||
-    fail 'source is not the remote integration history'
+# An unpublished diagnostic is permitted only from its explicitly pinned,
+# remote integration history, not from an arbitrary local checkpoint.
 check_clean_tree "$tree"
+pin="$tree/package/kernel/wireless-redox/source.mk"
+source_receipt=$(check_diagnostic_source "$repo" "$revision" "$pin")
 owrt_revision=$(git -C "$tree" rev-parse HEAD)
 module=wireless_ath12k_coldboot_native
 package=kmod-wireless-redox-ath12k-coldboot
 base=$(dirname "$kernel")
-pin="$tree/package/kernel/wireless-redox/source.mk"
 archive="$tree/dl/wireless-redox-$revision.tar.gz"
 vendor="$tree/dl/wireless-dfs-store-$(sed -n 's/^WIRELESS_REDOX_VERSION:=//p' "$pin")-vendor.tar.zst"
 apk="$tree/staging_dir/host/bin/apk"
@@ -132,6 +130,7 @@ uv run --offline --no-project python -B "$tree/scripts/wave7/host/wmi-transport-
 uv run --offline --no-project python -B "$here/wave7-userspace-closure.py" "$root" "$evidence/userspace-closure.json"
 printf '%s\n' "$owrt_revision" > "$evidence/openwrt-revision"
 printf '%s\n' "$revision" > "$evidence/wireless-revision"
+printf '%s\n' "$source_receipt" > "$evidence/wireless-integration-head"
 printf '%s\n' "$release" > "$evidence/kernel-release"
 check_clean_tree "$tree"
 test "$(git -C "$tree" rev-parse HEAD)" = "$owrt_revision"
