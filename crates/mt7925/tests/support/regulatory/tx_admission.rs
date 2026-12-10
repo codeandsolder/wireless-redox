@@ -899,14 +899,24 @@ fn txs_receipt_rate(
 #[test]
 fn original_mlo_egress_resolves_unique_hardware_band_not_selected_wcid() -> Result<(), String> {
     let rf = radio()?;
-    for selector in [Some(1), Some(0), None] {
+    for (left_selector, right_selector, expected) in [
+        (Some(0), Some(1), [Some(0), Some(1), None, None]),
+        (Some(0), Some(0), [None, None, None, None]),
+        (Some(0), None, [None, Some(1), Some(1), None]),
+        (None, Some(1), [Some(0), None, Some(0), None]),
+        (None, None, [None, None, None, None]),
+        (Some(2), Some(1), [None, Some(1), Some(0), None]),
+    ] {
         let mut registry = Registry::new(EPOCH);
         let first = check(registry.reserve_interface())?;
         let second = check(registry.reserve_interface())?;
         install_interface(
             &mut registry,
             first,
-            selectors(0),
+            Selectors {
+                radio: left_selector,
+                ..selectors(0)
+            },
             Some(first),
             HOME,
             Connection::InfrastructureStation,
@@ -915,7 +925,7 @@ fn original_mlo_egress_resolves_unique_hardware_band_not_selected_wcid() -> Resu
             &mut registry,
             second,
             Selectors {
-                radio: selector,
+                radio: right_selector,
                 ..selectors(1)
             },
             Some(first),
@@ -926,24 +936,26 @@ fn original_mlo_egress_resolves_unique_hardware_band_not_selected_wcid() -> Resu
         let right = install_peer(&mut registry, second, 1)?;
         let grants = [grant(first), grant(second)];
         let peers = [left, right];
+        let mut selected = request(left, true);
+        selected.link.as_mut().ok_or("link")?.band = left_selector;
         let authority = check(admit(
             &registry,
             &rf,
             Intent {
                 station: left.link.station,
-                request: request(left, true),
+                request: selected,
                 key: None,
                 grants: &grants,
             },
             &DATA,
             &peers,
         ))?;
-        for band in 0..4 {
+        for (band, expected_link) in (0..4).zip(expected) {
             let receipt = txs_receipt(left.link.station, band, 0, 0)?;
             let report = receipt.telemetry().ok_or("report")?;
             let actual = authority.packet_egress(report);
-            if selector == Some(1) && band < 2 {
-                let (interface, peer, expected_band) = if band == 0 {
+            if let Some(expected_link) = expected_link {
+                let (interface, peer, expected_band) = if expected_link == 0 {
                     (first, left, Band::Ghz5)
                 } else {
                     (second, right, Band::Ghz5)
@@ -954,7 +966,10 @@ fn original_mlo_egress_resolves_unique_hardware_band_not_selected_wcid() -> Resu
                 assert_eq!(actual.peer, peer.link.peer);
                 assert_eq!(actual.association_revision, peer.link.revision);
                 assert_eq!(actual.primary.band, expected_band);
-                assert_eq!(actual.primary.number, if band == 0 { 36 } else { 40 });
+                assert_eq!(
+                    actual.primary.number,
+                    if expected_link == 0 { 36 } else { 40 }
+                );
             } else {
                 assert_eq!(actual, None);
             }
@@ -1192,5 +1207,49 @@ fn assert_discrete_projection(
         Some(1000)
     );
     assert!(snap.metrics.airtime_ns.is_none());
+    Ok(())
+}
+
+#[test]
+fn single_automatic_radio_has_one_original_egress() -> Result<(), String> {
+    let rf = radio()?;
+    let mut registry = Registry::new(EPOCH);
+    let interface = check(registry.reserve_interface())?;
+    install_interface(
+        &mut registry,
+        interface,
+        Selectors {
+            radio: None,
+            ..selectors(0)
+        },
+        None,
+        HOME,
+        Connection::InfrastructureStation,
+    )?;
+    let peer = install_peer(&mut registry, interface, 0)?;
+    let grants = [grant(interface)];
+    let mut request = request(peer, false);
+    request.link.as_mut().ok_or("link")?.band = None;
+    let authority = check(admit(
+        &registry,
+        &rf,
+        Intent {
+            station: peer.link.station,
+            request,
+            key: None,
+            grants: &grants,
+        },
+        &DATA,
+        &[peer],
+    ))?;
+    for band in 0..4 {
+        let receipt = txs_receipt(peer.link.station, band, 0, 0)?;
+        let actual = authority.packet_egress(receipt.telemetry().ok_or("report")?);
+        if band < 3 {
+            assert_eq!(actual.ok_or("unique link")?.link, peer.link.lifetime);
+        } else {
+            assert_eq!(actual, None);
+        }
+    }
     Ok(())
 }
