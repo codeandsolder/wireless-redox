@@ -446,12 +446,17 @@ impl Layout {
         scratch: &'a mut Scratch,
         read: impl FnMut(u32) -> Result<u32, E>,
     ) -> Result<Observation<PublishedSample<'a>>, E> {
-        self.observe_scheduler(publication.binding(), publication.record().bytes()[8], read)
-            .map(|result| {
-                result.map(|sample| PublishedSample {
-                    publication: *publication,
-                    sample,
-                })
+        self.observe_scheduler(
+            publication.binding(),
+            publication.record().bytes()[8],
+            scratch,
+            read,
+        )
+        .map(|result| {
+            result.map(|sample| PublishedSample {
+                publication: *publication,
+                sample,
             })
+        })
     }
 }
