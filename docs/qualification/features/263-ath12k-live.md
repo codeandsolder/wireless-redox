@@ -297,3 +297,15 @@ retain snapshots before Runtime, preserve split startup state borrowing,
 wait diagnostics and upper runtime gate. The runtime callback borrows
 the original Boot, not a second file or independent snapshot owner.
 Actual native service advertisement and response still require #311.
+
+## Independent implementation publication
+
+Recovered all sixteen commits through 9c69eb7e on main d3e25d3a
+without conflicts; resulting checkpoint f00e64b3. The five focused
+suites passed again: 6 board, 13 boot, 10 files, 5 QMI, 5 WMI
+(39 total, no failures or ignores; pinned nightly and managed sccache).
+The coordinator now tracks physical acceptance separately in #408,
+requiring #263 and #311. The implementation is independently eligible
+for serial validation. Actual native firmware advertisement, applied
+calibration and physical RF measurements remain qualification work;
+no stock or hosted observation substitutes for them.
