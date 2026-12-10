@@ -1595,13 +1595,13 @@ mod exchange {
         (epoch, packet)
     }
 
-    pub(super) fn exercise_owner_gate<
+    pub fn exercise_owner_gate<
         A: AsRef<[Slot]> + AsMut<[Slot]>,
         R: AsRef<[wireless_mt7925::twt_dialog::owner::ReceiptSlot]>
             + AsMut<[wireless_mt7925::twt_dialog::owner::ReceiptSlot]>,
     >(
         owner: &mut wireless_mt7925::twt_dialog::owner::Owner<A, R>,
-        prepared: Prepared,
+        prepared: &Prepared,
         registry: &Registry,
         current: Option<&Associated>,
         admitted: bool,
@@ -1612,7 +1612,7 @@ mod exchange {
             ..Wire::default()
         };
         run(&mut wire, EPOCH, |transport| {
-            let result = prepared.exchange(
+            let result = (*prepared).exchange(
                 transport,
                 |gate| {
                     owner
@@ -1623,7 +1623,7 @@ mod exchange {
                 |join| owner.borrow_mut().join_command(join),
             );
             if admitted {
-                assert_eq!(checked(result)?.prepared(), prepared);
+                assert_eq!(checked(result)?.prepared(), *prepared);
             } else {
                 assert!(result.is_err_and(|error| error.definitely_unpublished()));
             }
@@ -3286,10 +3286,10 @@ mod owner_integration {
         assert_eq!(f.finish(receipt, true)?, ticket);
         let prepared =
             checked(f.owner.setup_command(ticket.id(), &f.registry))?.ok_or("missing candidate")?;
-        exchange::exercise_owner_gate(&mut f.owner, prepared, &f.registry, None, false)?;
+        exchange::exercise_owner_gate(&mut f.owner, &prepared, &f.registry, None, false)?;
         exchange::exercise_owner_gate(
             &mut f.owner,
-            prepared,
+            &prepared,
             &f.registry,
             Some(&f.associated),
             true,
@@ -3309,12 +3309,12 @@ mod owner_integration {
         let delete = checked(f.owner.prepare_delete(remove, &f.registry))?;
         exchange::exercise_owner_gate(
             &mut f.owner,
-            delete,
+            &delete,
             &f.registry,
             Some(&f.associated),
             false,
         )?;
-        exchange::exercise_owner_gate(&mut f.owner, delete, &f.registry, None, true)?;
+        exchange::exercise_owner_gate(&mut f.owner, &delete, &f.registry, None, true)?;
         checked(
             f.owner
                 .complete(remove, Completion::Applied(Applied::Terminated)),
