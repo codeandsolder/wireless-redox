@@ -1,0 +1,215 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
+# Exercise the acceptance boundary using real OpenWrt build metadata and
+# the actual Wave7 boot parser. These are negative/contract tests, never a
+# substitute for a concrete built production APK or physical acceptance.
+set -euo pipefail
+if (( $# != 7 )); then
+    echo "usage: $0 RESOLVED_DIAGNOSTIC_CONFIG RESOLVED_NATIVE_CONFIG BOOT_SCRIPT REAL_DIAGNOSTIC_APK_ADBDUMP KERNEL_CONFIG REAL_PROVIDER_IMAGE_ROOT SCRATCH" >&2
+    exit 2
+fi
+test_config=$(realpath -e "$1")
+native_config=$(realpath -e "$2")
+boot_script=$(realpath -e "$3")
+metadata=$(realpath -e "$4")
+kernel_config=$(realpath -e "$5")
+provider_root=$(realpath -e "$6")
+test_scratch=$(realpath -e "$7")
+# shellcheck source=scripts/wave7-production-package.sh
+source "$(dirname "$(realpath "$0")")/../wave7-production-package.sh"
+work=$(mktemp -d "$test_scratch/native-wave7-contract.XXXXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+trap 'exit 1' HUP INT TERM
+count=0
+pass() {
+    ( "$@" )
+    count=$((count+1))
+}
+reject() {
+    local reason=$1
+    shift
+    local status
+    set +e
+    ( set -e; "$@" ) > "$work/rejected" 2>&1
+    status=$?
+    set -e
+    if (( status == 0 )); then
+        printf 'unexpected acceptance: %s\n' "$reason" >&2
+        exit 1
+    fi
+    count=$((count+1))
+}
+pkg=kmod-wireless-redox-ath12k
+module=wireless_ath12k_native
+
+# Both inputs come from real OpenWrt Kconfig resolution.
+rg -Fxq 'CONFIG_PACKAGE_kmod-wireless-redox-qualification=m' "$test_config"
+cp "$native_config" "$work/native.config"
+pass selected_profile "$work/native.config" "$pkg"
+reject diagnostic-only selected_profile "$test_config" "$pkg"
+sed '/^CONFIG_TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7_native=y$/d' "$work/native.config" > "$work/bad.config"
+reject missing-native-profile selected_profile "$work/bad.config" "$pkg"
+for symbol in CONFIG_TARGET_MULTI_PROFILE CONFIG_TARGET_PER_DEVICE_ROOTFS CONFIG_TARGET_ROOTFS_INITRAMFS_SEPARATE CONFIG_TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7; do
+    cp "$work/native.config" "$work/bad.config"
+    printf '%s=y\n' "$symbol" >> "$work/bad.config"
+    reject "$symbol" selected_profile "$work/bad.config" "$pkg"
+done
+for required in TARGET_ROOTFS_SQUASHFS TARGET_ROOTFS_INITRAMFS TARGET_INITRAMFS_COMPRESSION_LZMA SIGNED_PACKAGES SIGNATURE_CHECK SIGN_EACH_PACKAGE; do
+    sed "/^CONFIG_$required=y$/d" "$work/native.config" > "$work/bad.config"
+    reject "missing $required" selected_profile "$work/bad.config" "$pkg"
+done
+sed 's|^CONFIG_EXTERNAL_CPIO=.*|CONFIG_EXTERNAL_CPIO="/tmp/unrelated.cpio"|' "$work/native.config" > "$work/bad.config"
+reject external-initramfs selected_profile "$work/bad.config" "$pkg"
+for required in "$pkg" iw wifi-scripts wireless-regdb wireless-dfs-store wpad-basic-mbedtls hostapd-common \
+    ucode-mod-nl80211 ucode-mod-rtnl ucode-mod-ubus kmod-qrtr kmod-qrtr-smd kmod-qrtr-mhi kmod-mhi-bus kmod-crypto-cmac; do
+    sed "/^CONFIG_PACKAGE_$required=y$/d" "$work/native.config" > "$work/bad.config"
+    reject "missing $required" selected_profile "$work/bad.config" "$pkg"
+done
+for forbidden in kmod-ath12k kmod-ath kmod-cfg80211 kmod-mac80211 \
+    kmod-qcom-qmi-helpers kmod-wireless-redox-qualification; do
+    for selection in y m; do
+        cp "$work/native.config" "$work/bad.config"
+        printf 'CONFIG_PACKAGE_%s=%s\n' "$forbidden" "$selection" >> "$work/bad.config"
+        reject "$forbidden=$selection" selected_profile "$work/bad.config" "$pkg"
+    done
+done
+sed 's|^CONFIG_EXTERNAL_SCCACHE_COMMAND=.*|CONFIG_EXTERNAL_SCCACHE_COMMAND="/usr/bin/sccache"|' \
+    "$work/native.config" > "$work/bad.config"
+reject unmanaged-compiler selected_profile "$work/bad.config" "$pkg"
+
+# A target configured to allow oversized C boundary frames must not pass.
+pass check_kernel_frame_gate "$kernel_config"
+sed 's/^CONFIG_FRAME_WARN=2048$/CONFIG_FRAME_WARN=4096/' "$kernel_config" > "$work/bad.kernel"
+reject excessive-frame-threshold check_kernel_frame_gate "$work/bad.kernel"
+sed '/^CONFIG_FRAME_WARN=/d' "$kernel_config" > "$work/bad.kernel"
+reject missing-frame-threshold check_kernel_frame_gate "$work/bad.kernel"
+sed 's/^CONFIG_WERROR=y$/# CONFIG_WERROR is not set/' "$kernel_config" > "$work/bad.kernel"
+reject nonfatal-frame-warning check_kernel_frame_gate "$work/bad.kernel"
+
+# Verify provider selection against the actual prepared kernel, including
+# modular CMAC which does not appear as a static module symbol import.
+pass check_kernel_crypto "$kernel_config"
+for symbol in CRYPTO_AEAD CRYPTO_HASH CRYPTO_MANAGER CRYPTO_AES CRYPTO_CTR CRYPTO_CCM \
+    CRYPTO_GCM CRYPTO_GHASH CRYPTO_LIB_AES CRYPTO_LIB_ARC4 CRYPTO_LIB_GF128MUL CRC32; do
+    sed "s/^CONFIG_$symbol=y$/CONFIG_$symbol=m/" "$kernel_config" > "$work/bad.kernel"
+    reject "non-built-in $symbol" check_kernel_crypto "$work/bad.kernel"
+done
+sed '/^CONFIG_CRYPTO_CMAC=[ym]$/d' "$kernel_config" > "$work/bad.kernel"
+reject missing-cmac check_kernel_crypto "$work/bad.kernel"
+
+# Actual target modules and actual stock autoload lists exercise dynamic
+# provider availability. No fake ELF or mocked modinfo.
+providers="$work/providers"
+mkdir -p "$providers/etc" "$providers/lib"
+cp -a "$provider_root/lib/modules" "$providers/lib/"
+cp -a "$provider_root/etc/modules.d" "$provider_root/etc/modules-boot.d" "$providers/etc/"
+mapfile -t releases < <(find "$providers/lib/modules" -mindepth 1 -maxdepth 1 -type d)
+test "${#releases[@]}" -eq 1
+release=${releases[0]##*/}
+moddir="$providers/lib/modules/$release"
+pass check_dynamic_providers "$kernel_config" "$providers" "$release"
+for feature in QRTR QRTR_SMD QRTR_MHI MHI_BUS CRYPTO_CMAC; do
+    sed "/^CONFIG_$feature=[ym]$/d" "$kernel_config" > "$work/bad.kernel"
+    reject "missing $feature" check_dynamic_providers "$work/bad.kernel" "$providers" "$release"
+done
+for name in qrtr qrtr-smd qrtr-mhi mhi cmac; do
+    mv "$moddir/$name.ko" "$work/saved.ko"
+    reject "missing $name module" check_dynamic_providers "$kernel_config" "$providers" "$release"
+    ln -s "$work/saved.ko" "$moddir/$name.ko"
+    reject "symlink $name module" check_dynamic_providers "$kernel_config" "$providers" "$release"
+    rm "$moddir/$name.ko"
+    mv "$work/saved.ko" "$moddir/$name.ko"
+done
+mv "$moddir/qrtr-mhi.ko" "$work/saved.ko"
+cp "$moddir/qrtr-smd.ko" "$moddir/qrtr-mhi.ko"
+reject wrong-provider check_dynamic_providers "$kernel_config" "$providers" "$release"
+rm "$moddir/qrtr-mhi.ko"
+mv "$work/saved.ko" "$moddir/qrtr-mhi.ko"
+mv "$providers/etc/modules.d/qrtr-mhi" "$work/saved.autoload"
+reject absent-transport-autoload check_dynamic_providers "$kernel_config" "$providers" "$release"
+# A built-in transport needs no module or autoload path.
+sed 's/^CONFIG_QRTR_MHI=m$/CONFIG_QRTR_MHI=y/' "$kernel_config" > "$work/builtin.kernel"
+mv "$moddir/qrtr-mhi.ko" "$work/saved.ko"
+pass check_dynamic_providers "$work/builtin.kernel" "$providers" "$release"
+mv "$work/saved.ko" "$moddir/qrtr-mhi.ko"
+mv "$work/saved.autoload" "$providers/etc/modules.d/qrtr-mhi"
+
+# The board parser is authoritative; exercise malformed marker ownership
+# and conflicting module autoload against that real script.
+root="$work/root"
+mkdir -p "$root/etc/wave7" "$root/etc/modules.d" "$root/etc/modules-boot.d"
+marker="$root/etc/wave7/native-radio-policy"
+printf '%s separate\n' "$module" > "$marker"
+pass check_policy "$boot_script" "$root" "$module" separate
+reject wrong-layout check_policy "$boot_script" "$root" "$module" group
+printf '%s separate\nextra' "$module" > "$marker"
+reject extra-line check_policy "$boot_script" "$root" "$module" separate
+printf '%s separate' "$module" > "$marker"
+reject missing-newline check_policy "$boot_script" "$root" "$module" separate
+printf '%s separate\n' "$module" > "$marker"
+mv "$marker" "$work/real-marker"
+ln -s "$work/real-marker" "$marker"
+reject symlink-marker check_policy "$boot_script" "$root" "$module" separate
+rm "$marker"
+mv "$work/real-marker" "$marker"
+for dir in modules.d modules-boot.d; do
+    for conflicting in "$module" wireless-ath12k-native ath12k ath12k_wifi7 cfg80211 mac80211 wireless_production_test wireless_redox_probe wireless_mt7925_probe wireless-future-native; do
+        printf '%s debug=1\n' "$conflicting" > "$root/etc/$dir/90-bad"
+        reject "$dir/$conflicting" check_policy "$boot_script" "$root" "$module" separate
+    done
+    rm "$root/etc/$dir/90-bad"
+done
+printf 'qrtr\n' > "$root/etc/modules.d/40-transport"
+pass check_policy "$boot_script" "$root" "$module" separate
+rm "$marker"
+reject absent-marker check_policy "$boot_script" "$root" "$module" separate
+
+# Parse a genuine APK dump. Payload names and install-script text must
+# never be treated as package metadata. Duplicate info fields are errors.
+test "$(apk_field name "$metadata")" = kmod-wireless-redox-qualification
+test "$(apk_field license "$metadata")" = GPL-2.0-only
+apk_list depends "$metadata" > "$work/deps"
+rg -Fxq '!kmod-cfg80211' "$work/deps"
+rg -Fxq '!kmod-mac80211' "$work/deps"
+test "$(wc -l < "$work/deps")" -eq 3
+count=$((count+1))
+sed '/^info:$/a\  name: kmod-wireless-redox-ath12k' "$metadata" > "$work/bad.metadata"
+reject duplicate-name apk_field name "$work/bad.metadata"
+sed '/^  name: kmod-wireless-redox-qualification$/d' "$metadata" > "$work/bad.metadata"
+reject no-info-name apk_field name "$work/bad.metadata"
+printf 'paths:\n  name: kmod-wireless-redox-ath12k\n  depends:\n    - kmod-cfg80211\n' >> "$work/bad.metadata"
+reject nested-name apk_field name "$work/bad.metadata"
+apk_list depends "$work/bad.metadata" > "$work/bad.deps"
+cmp "$work/deps" "$work/bad.deps"
+count=$((count+1))
+
+# A real Git history exercises the release boundary. A locally available
+# checkpoint is not a published source, and ignored outputs are not edits.
+source_repo="$work/source"
+git init -q -b main "$source_repo"
+printf 'build/\n' > "$source_repo/.gitignore"
+printf 'published\n' > "$source_repo/driver.rs"
+git -C "$source_repo" add .gitignore driver.rs
+git -C "$source_repo" -c user.name=fixture -c user.email=fixture@example.invalid commit -qm published
+published=$(git -C "$source_repo" rev-parse HEAD)
+git -C "$source_repo" update-ref refs/remotes/origin/main "$published"
+pass check_published_source "$source_repo" "$published"
+pass check_clean_tree "$source_repo"
+mkdir "$source_repo/build"
+touch "$source_repo/build/output.ko"
+pass check_clean_tree "$source_repo"
+printf 'uncommitted source\n' > "$source_repo/new.patch"
+reject untracked-source check_clean_tree "$source_repo"
+rm "$source_repo/new.patch"
+printf 'changed\n' >> "$source_repo/driver.rs"
+reject modified-source check_clean_tree "$source_repo"
+git -C "$source_repo" add driver.rs
+git -C "$source_repo" -c user.name=fixture -c user.email=fixture@example.invalid commit -qm unpublished
+unpublished=$(git -C "$source_repo" rev-parse HEAD)
+reject unpublished-source check_published_source "$source_repo" "$unpublished"
+pass check_clean_tree "$source_repo"
+git -C "$source_repo" update-ref refs/remotes/origin/main "$unpublished"
+pass check_published_source "$source_repo" "$unpublished"
+pass check_published_source "$source_repo" "$published"
+
+printf 'Wave7 production package acceptance contract: %d checks passed\n' "$count"
