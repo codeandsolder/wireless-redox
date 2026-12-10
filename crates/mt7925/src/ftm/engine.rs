@@ -289,10 +289,11 @@ pub struct Coefficient {
 
 impl Coefficient {
     /// Exact indexed-port write: data bits 31:17, index bits 16:5,
-    /// command bits 4:0 = 5. The port's following bit-zero pulse is separate.
-    #[must_use = "retain the original index/command geometry"]
-    pub const fn selector_word(self) -> u32 {
-        ((self.value as u32) << 17) | ((self.index as u32) << 5) | 5
+    /// command bits 4:1 = 2. Preserve the live bit-zero strobe;
+    /// the following set/clear pulse is a separate operation.
+    #[must_use = "retain the original index/command geometry and strobe"]
+    pub const fn selector_word(self, previous: u32) -> u32 {
+        ((self.value as u32) << 17) | ((self.index as u32) << 5) | 4 | (previous & 1)
     }
 }
 
@@ -387,11 +388,11 @@ impl core::iter::FusedIterator for CoefficientUpload {}
 /// Indexed read command from e0061d58/e00ac346. Each completed stage
 /// rereads the full prefix, five words for each of up to sixteen candidates.
 #[must_use = "read the corresponding data port while the engine is active"]
-pub const fn candidate_selector(candidate: u8, word: u8) -> Option<u32> {
+pub const fn candidate_selector(candidate: u8, word: u8, previous: u32) -> Option<u32> {
     if candidate >= 16 || word >= 5 {
         return None;
     }
-    Some(((candidate as u32 * 5 + word as u32) << 5) | 0xb)
+    Some(((candidate as u32 * 5 + word as u32) << 5) | 0xa | (previous & 1))
 }
 
 /// State and FFT input shift programming for one refinement stage.
