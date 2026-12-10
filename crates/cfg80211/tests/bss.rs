@@ -261,6 +261,9 @@ fn preferred_probe_and_latest_fixed_fields_are_independent() -> TestResult {
     assert_eq!(view.capability, 2);
     assert_eq!(view.interval_tu, 200);
     assert_eq!(view.metadata.seen_ms, 20);
+    assert_eq!(view.preferred.metadata.seen_ms, 10);
+    assert_eq!(view.latest().metadata.seen_ms, 20);
+    assert_eq!(view.latest().timestamp, 2);
     assert!(cache.select(selection(b"name"), 20, |_| true).is_err());
     let delayed = frame(PEER, Some(b"name"), true, 3)?;
     assert_eq!(checked(cache.inform(delayed, meta(15, FREQ)))?.id, first);
@@ -268,6 +271,13 @@ fn preferred_probe_and_latest_fixed_fields_are_independent() -> TestResult {
     assert_eq!(view.preferred.timestamp, 3);
     assert_eq!(view.capability, 2);
     assert_eq!(view.metadata.seen_ms, 20);
+    assert_eq!(view.preferred.metadata.seen_ms, 15);
+    assert_eq!(view.latest().timestamp, 2);
+    let next = frame(PEER, Some(b"name"), true, 4)?;
+    assert_eq!(checked(cache.inform(next, meta(21, FREQ)))?.id, first);
+    let view = cache.view(first, 21).ok_or("view")?;
+    assert_eq!(view.latest().timestamp, 4);
+    assert_eq!(view.latest().metadata.seen_ms, 21);
     Ok(())
 }
 

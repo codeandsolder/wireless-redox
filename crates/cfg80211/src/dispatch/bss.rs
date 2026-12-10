@@ -294,6 +294,24 @@ pub struct View<'a> {
     pub held: bool,
 }
 
+impl<'a> View<'a> {
+    /// Latest actual advertisement for this exact BSSID and receive channel.
+    /// The preferred probe remains available independently for selection and
+    /// dumps. A newer beacon must not make an older probe's IEs appear fresh.
+    #[must_use = "qualify the selected original advertisement"]
+    pub fn latest(&self) -> Advertisement<'a> {
+        self.beacon
+            .filter(|beacon| {
+                beacon.bssid == self.preferred.bssid
+                    && beacon.metadata.frequency_khz == self.preferred.metadata.frequency_khz
+                    && newer(beacon.metadata.seen_ms, self.preferred.metadata.seen_ms)
+                    && (beacon.metadata.seen_ms != self.preferred.metadata.seen_ms
+                        || beacon.source().revision() > self.preferred.source().revision())
+            })
+            .unwrap_or(self.preferred)
+    }
+}
+
 /// Retired/replaced direct frame or derived IE owners. The caller drops or recycles them after
 /// releasing the cache lock.
 #[derive(Debug)]

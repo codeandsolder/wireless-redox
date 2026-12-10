@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Independent IE owners and exact source-revision dependencies.
 
-use super::{Cache, Contents, Fixed, Frame, Id, Key, Name, Retired, Slot, Update, compatible};
+use super::{
+    Cache, Contents, Fixed, Frame, Id, Key, Metadata, Name, Retired, Slot, Update, compatible,
+};
 use crate::dispatch::{Error, Result};
 use core::num::NonZeroU64;
 use wireless_ieee80211::discovery::{self, Kind, Observation, Ssid, mbssid};
@@ -67,6 +69,8 @@ pub enum Origin<'a> {
 /// transmitter and receiver describe the original received advertisement.
 #[derive(Clone, Copy, Debug)]
 pub struct Advertisement<'a> {
+    /// Metadata of this exact original received frame, not the latest BSS update.
+    pub metadata: Metadata,
     /// Original advertisement subtype.
     pub kind: Kind,
     /// Selected BSSID (nontransmitted BSSID for a reconstructed profile).
@@ -90,8 +94,9 @@ pub struct Advertisement<'a> {
 }
 
 impl<'a> Advertisement<'a> {
-    const fn direct(source: Source, observation: Observation<'a>) -> Self {
+    const fn direct(source: Source, observation: Observation<'a>, metadata: Metadata) -> Self {
         Self {
+            metadata,
             kind: observation.kind,
             bssid: observation.bssid,
             transmitter: observation.transmitter,
@@ -108,10 +113,12 @@ impl<'a> Advertisement<'a> {
     fn derived(
         provenance: Provenance,
         observation: Observation<'a>,
+        metadata: Metadata,
         capability: u16,
         ies: &'a [u8],
     ) -> Option<Self> {
         Some(Self {
+            metadata,
             kind: observation.kind,
             bssid: provenance.identity.bssid,
             transmitter: observation.transmitter,
@@ -126,6 +133,15 @@ impl<'a> Advertisement<'a> {
                 observation,
             },
         })
+    }
+
+    /// Exact received source revision, including a reconstructed profile's parent.
+    #[must_use = "qualify the actual original observation"]
+    pub const fn source(self) -> Source {
+        match self.origin {
+            Origin::Transmitted(source) => source,
+            Origin::Reconstructed { provenance, .. } => provenance.source,
+        }
     }
 }
 
@@ -338,6 +354,7 @@ impl<T: AsRef<[u8]>, S: AsRef<[Slot<T>]> + AsMut<[Slot<T>]>> Cache<T, S> {
             FrameOrigin::Direct { .. } => Some(Advertisement::direct(
                 frame.origin.source(id, kind)?,
                 Observation::parse(frame.owner.as_ref()).ok()?,
+                frame.metadata,
             )),
             FrameOrigin::Derived {
                 provenance,
@@ -349,6 +366,7 @@ impl<T: AsRef<[u8]>, S: AsRef<[Slot<T>]> + AsMut<[Slot<T>]>> Cache<T, S> {
                 Advertisement::derived(
                     provenance,
                     Observation::parse(original.owner.as_ref()).ok()?,
+                    original.metadata,
                     capability,
                     frame.owner.as_ref().get(..length)?,
                 )
