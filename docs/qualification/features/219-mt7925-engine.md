@@ -2588,3 +2588,114 @@ ax200-mcsi-20261210/analyze-delivery.py, SHA256
 f5eb73f2baa46c2ce41bd4788c9a97934938e90460175e98fac1ca02146c6776.
 Original captures under hostapd-preparation/ap-test-{ng8BrL,uOxFfo}.
 No calibrated range inferred, no production route change.
+
+### Inline verified retirement and measured ACK boundary
+
+Isolated exact-stock-kernel diagnostic rebuilt against current Rust
+implementation (22b124db) with the versioned lab-only
+`scripts/physical-wireless/ftm-lab/inline-retire.patch`.
+The patch changes successful mode-7 retirement to occur in the final
+bounded stop_machine invocation, after restoring the original
+apertures. It uses the same Rust transaction retirement and exact
+owner revalidation/W1C/readback, not a bypass. At the verified ACK,
+while other CPUs remain stopped, the old RX pairing window is
+cleared and a new fence published. Both RX callbacks check the
+timestamp against the fence under the pairing lock; delayed
+pre-fence callbacks cannot populate the next window. Subsequent
+sampler rearm does not erase post-ACK records. Warm-to-fresh
+route transition explicitly clears the old window.
+New retire-events debugfs blob retains device epoch, report
+serial, before-W1C timestamp, verified ACK/fence timestamp.
+This patch is diagnostic only; production device integration
+should use owned device access instead of global stop_machine.
+
+Exact base source SHA256 (original lab native-module):
+ capture.c 4827d65a50738bc8fd949d22bc82351ff969d5a3af47f6a47f3778ab89942f28
+ native_probe.h 908b95f570c9b0a734f19105c5fbf1408f2aa1cccc8533b9bf20e82142c4bdc3
+ native.rs 4f75c651730de5d5a19d8a26033a93e9a115dcaafc843d64f06e5d59febced28
+ Kbuild 42cf44f32e4c76b7326a3e5171244523c495e3a34ff04f32b0d0f87ef2bfeae6
+ build-native.sh bed6445f8115aaa393d347c0906dd9b142a4392c087d9e8555e3fa9f3cbafa7a
+Versioned zero-context patch SHA256
+ 9d3bdbedd979b21ce90ad61a1bffdbb85a54362328d07f95936cd53c3d0035d8.
+Applied to exact original copies with patch -p1 and cmp confirmed
+byte-for-byte identity with the physically exercised source.
+Build using the original exact Wyse 7.4.0-rc1-2-cachyos-rc
+headers and managed sccache, with Kbuild redox-root redirected
+to this worktree. Link/modpost/BTF/vermagic completed; existing
+objtool long-symbol/.stack_sizes warnings remain. Stack max:
+ native.o 1432 B / mt7925.o 872 B / mac80211.o 1688 B.
+Module SHA256 a352734ef78ce10176f5fdb31a696bd097cfc4470754578aa84536bd4f0188f5.
+The initial oAZcIb attempt stopped during cold coefficient upload
+(20 batches, 19.502 ms, ESTALE from owner verification, no ACK).
+The original route was restored, and module unloaded. Warmup
+failure occurred before inline retirement, and is not included
+in any qualification count.
+
+Repeat cy5stl ch11/delta25: clean RX capture, 31 fresh action
+frames, 18 TMR receipts and exact verified ACKs, 17 unambiguous
+feedback pairs, one warmup, all original RV32 search/timestamp
+oracles exact. All 31 AX200 feedback notifications match on-air
+bytes. No TMR for the other 13 frames. Inline retirement does
+not solve the short-spacing physical loss.
+
+| Diagnostic interval | Minimum | Median | Maximum |
+| --- | ---: | ---: | ---: |
+| RX probe delivery to verified ACK | 2.838 ms | 3.223 ms | 3.945 ms |
+| W1C write, readback and fence | 7.866 us | 8.010 us | 8.045 us |
+| Verified ACK to sampler return | 35.172 us | 91.590 us | 301.352 us |
+| Missing-frame delivery minus preceding ACK | 14.340 us | 83.914 us | 98.182 us |
+
+All missing-frame callbacks occur after the preceding verified ACK;
+the corresponding TMR never arrived at the RX probe. These host
+arrival times are not air times. Mean frame-to-engine-start is
+1.462 ms and mean engine service (including inline retirement)
+1.968 ms. The bottleneck is the combined admission and estimator
+service time, not the ~8 us physical ACK or the post-ACK table
+reset. Next useful experiment: reduce admission overhead by
+avoiding unrelated diagnostic MMIO reads and sleeping after a
+newly verified retirement; preserve both complete PHY reads,
+independent ancillary duplicate, ownership/route checks,
+exact pair selection, table provenance and full estimator prefix.
+Production integration must avoid diagnostic global CPU exclusion
+and establish supported minimum spacing and cold image policy.
+No calibration or guaranteed minimum spacing inferred from these
+finite trials. Both devices restored and leases released.
+
+Cumulative exact native qualification: 14 successful warmups,
+131 fresh delivered TMRs, 117 unambiguous feedback pairs, 14
+sessions (11 dense, three explicitly sparse). 88 AX200 feedback
+matches in clean native captures, 55 joined to unambiguous native
+pairs. Immediate-ACK controls and failed warmup remain separate.
+
+Reproduce delivery comparison using the repository script and
+the existing original lab decoder (no duplicate RX parser):
+
+```sh
+lab=/home/jan/analysis/mt7925-ftm-20261207
+uv run --no-project python scripts/physical-wireless/ftm-lab/analyze-delivery.py \
+  --decoder "$lab/timing-handoff/fine-correction/qualify-native-burst.py" \
+  "$lab"/hostapd-preparation/ap-test-{1gVOm9,ng8BrL,uOxFfo,cy5stl}
+```
+
+Script SHA256 25e543461bc740fa725b99c080436b3a0ea33ffa6aa3f86e14d65aa94a5c0677.
+cy5stl capture SHA256:
+ delivery-summary.json 3a7a5e550da5b1d8d0d1ec293f6cbaad6449247fba422568e1cac4eae8d4ebc1
+ qualification-summary.json 754a95a11ae44830392c769c4dd7fa661df75776c8b87f0d6b764b7829f92d75
+ mcsi-comparison.json c3837a9bbfe7b9515a49cf3f29f3fae047293d38c97231f227f44821bdbc52f2
+ retire-events.bin 9e791c3474b6f2be6f32633e263ed0de1a58c1b39ad8a0221f98cc32d2d870ea
+ burst-receipts.bin 17692ddc5a1c909a6797349d07beb679fd44edd157efd55994ad4e4a0917f173
+ burst-trace.bin 38e7a6a203b7ac77ba3582a2ea01559fd3010fe234ffa349ad3dc55ae7965de6
+ host-rxd.bin 6b5d52f28abcb1c66cea0d4ab5c25948e19c27c21c0fe7d0137f5e6522edf983
+ snapshots.bin afbcbb2d830a4ac0660e5e06fdfa76546487f582cb65729ca09cd194444dfadc
+ rx.json e84dd5d57768bb639724b8c401e03d7258c89750d02658bb30082552e15f20ea
+ng8BrL original RXD/snapshot/RX JSON:
+ 74a044ea5a3b985187dde3e2b1556cee6736d60a3fd75c62f0b5a03551cdb110
+ 7098818ec3972e12500cf7dd43f2b752c1cb47e684d06653418ed0bfa9648549
+ 56fdd936398c6d56e449f88d413c87bbf15ce3982b7361a8e980b92973cb9a79
+uOxFfo qualification, comparison, RXD, snapshots, receipts, trace:
+ 78c4a33d277a6c5f72efc12c5fef15b041768cb2db207244906c4a35fe62b9d6
+ 345a02a59f8fd7cbd6fe1b2eae42269952f056ac5d004b825b95e6756894a294
+ 138f6ef4187ea464f8e56b0ee8e150ffd62d0a35c9f9b79ed69a76d27e9ca2d3
+ b688e56b9e2e14ca434d63b77b687c0dcc3e3fcc1c6e3d2d23cd99635a72d1c0
+ f168251d51edc66d6a097c6b1a37d2f3165ad7d652d21c29dfee235dfc29035a
+ 30374b45cc8ba638929ff20e95ca3a781b432de63322cb40ca211cfe769b37bd

@@ -1,0 +1,80 @@
+--- a/native_probe.h
++++ b/native_probe.h
+@@ -48,0 +49,12 @@
++
++/* Called at the verified physical retirement boundary while all other
++ * CPUs are stopped, or while the old route is disabled. RX callbacks
++ * cannot populate the next window until this boundary is published. */
++static void reset_pair_window(void)
++{
++    unsigned long irq;
++    raw_spin_lock_irqsave(&pair_lock, irq);
++    pair_since_ns = ktime_get_ns();
++    memset(pairs, 0, sizeof(pairs));
++    raw_spin_unlock_irqrestore(&pair_lock, irq);
++}
+@@ -141,0 +154,7 @@
++struct retirement_event {
++    u64 device, serial, before_ack_ns, verified_ack_ns;
++};
++static struct retirement_event retirement_events[BURST_REPORTS + 1];
++static unsigned int retirement_count;
++static struct debugfs_blob_wrapper retirement_blob = { .data = retirement_events };
++static int native_retire(void *opaque);
+@@ -167,0 +187,4 @@
++        if (ns < pair_since_ns) {
++            raw_spin_unlock_irqrestore(&pair_lock, irq);
++            return 0;
++        }
+@@ -194,0 +218,4 @@
++    if (ns < pair_since_ns) {
++        raw_spin_unlock_irqrestore(&pair_lock, irq);
++        return 0;
++    }
+@@ -467,0 +495,14 @@
++    /* Retire a completed mode-7 measurement inside this same bounded
++     * stop_machine invocation, with the original apertures restored.
++     * The Rust receipt still requires its exact owner and physical ACK.
++     * Other modes deliberately retain the same latch for controls. */
++    if (native_repeat == 7 && rc > 0 && native_result.status == 1 &&
++        !native_result.cleanup) {
++        u64 ack_begin = ktime_get_ns();
++        int retire_rc = native_retire(ctx);
++        if (native_profiling) native_profile.ack_ns = ktime_get_ns() - ack_begin;
++        if (retire_rc) {
++            native_result.cleanup = retire_rc;
++            return retire_rc;
++        }
++    }
+@@ -478,0 +520 @@
++    u64 before_ack_ns;
+@@ -492,0 +535,3 @@
++    if (retirement_count >= ARRAY_SIZE(retirement_events))
++        return -ENOSPC;
++    before_ack_ns = ktime_get_ns();
+@@ -503,0 +549,7 @@
++    reset_pair_window();
++    retirement_events[retirement_count++] = (struct retirement_event) {
++        .device = native_cap.device,
++        .serial = native_cap.report_serial,
++        .before_ack_ns = before_ack_ns,
++        .verified_ack_ns = pair_since_ns,
++    };
+@@ -579,5 +631,2 @@
+-    unsigned long irq;
+-    raw_spin_lock_irqsave(&pair_lock, irq);
+-    pair_since_ns = ktime_get_ns();
+-    memset(pairs, 0, sizeof(pairs));
+-    raw_spin_unlock_irqrestore(&pair_lock, irq);
++    /* The successful ACK already published the new RX window. Do not
++     * erase records that arrived after stop_machine released the CPUs. */
+@@ -606 +655 @@
+-    if (rc > 0 && (native_result.status == 1 ||
++    if (rc > 0 && !native_cap.acked && (native_result.status == 1 ||
+--- a/capture.c
++++ b/capture.c
+@@ -554,0 +555 @@
++        reset_pair_window();
+@@ -651,0 +653,2 @@
++            retirement_blob.size = retirement_count * sizeof(retirement_events[0]);
++            debugfs_create_blob("retire-events", 0400, root, &retirement_blob);
