@@ -418,15 +418,17 @@ fn fields<const N: usize>(
     suffix: &str,
 ) -> Result<[i32; N], Error> {
     let mut values = [0; N];
-    for (index, label) in labels.into_iter().enumerate() {
-        input = input.strip_prefix(label).ok_or(Error::Format)?;
-        let (value, rest) = if let Some(next) = labels.get(index + 1) {
-            let (value, _) = input.split_once(next).ok_or(Error::Format)?;
-            (value, &input[value.len()..])
+    let mut labels = labels.into_iter();
+    if let Some(first) = labels.next() {
+        input = input.strip_prefix(first).ok_or(Error::Format)?;
+    }
+    for value in &mut values {
+        let (text, rest) = if let Some(next) = labels.next() {
+            input.split_once(next).ok_or(Error::Format)?
         } else {
             (input.strip_suffix(suffix).ok_or(Error::Format)?, "")
         };
-        values[index] = value.parse().map_err(|_| Error::Format)?;
+        *value = text.parse().map_err(|_| Error::Format)?;
         input = rest;
     }
     Ok(values)

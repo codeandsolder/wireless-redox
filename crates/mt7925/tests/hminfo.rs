@@ -311,3 +311,28 @@ fn complete_snapshot_is_not_a_valid_prefix_or_duplicate_band() -> Result<(), Err
     ));
     Ok(())
 }
+
+#[test]
+fn numeric_fields_consume_exact_delimiters_and_reject_non_numeric_text() {
+    assert_eq!(
+        Lines::new(
+            Selector::Global,
+            "BcnRssiOffset[25/26/56]=-2147483648/0/2147483647\n"
+        )
+        .next(),
+        Some(Ok(Line::BeaconOffsets([i32::MIN, 0, i32::MAX])))
+    );
+    for malformed in [
+        "BcnRssiOffset[25/26/56]=−1/2/3\n",
+        "BcnRssiOffset[25/26/56]=1/é/3\n",
+        "BcnRssiOffset[25/26/56]=1//3\n",
+        "BcnRssiOffset[25/26/56]=1/2/3/4\n",
+        "BcnRssiOffset[25/26/56]=1/2/\n",
+        "BcnRssiOffset[25/26/56]=1/2/3suffix\n",
+    ] {
+        assert_eq!(
+            Lines::new(Selector::Global, malformed).next(),
+            Some(Err(Error::Format))
+        );
+    }
+}
