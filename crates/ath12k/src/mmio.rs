@@ -54,21 +54,46 @@ pub struct Direct {
 }
 
 impl Direct {
+    /// Resolve a host-owned CE or UMAC register, not an arbitrary DSP address.
+    /// A valid resource extent does not establish AP access permission.
+    ///
     /// # Errors
-    /// Rejects unaligned or out-of-resource 32-bit register accesses.
+    /// Rejects unaligned, unqualified or out-of-resource register accesses.
     pub const fn resolve(self, register: Register) -> Result<Register, Error> {
         let bytes = match register.space {
-            Space::Device => self.device_bytes,
+            Space::Device => {
+                if register.offset < UMAC_BASE || register.offset >= UMAC_BASE + WINDOW_BYTES {
+                    return Err(Error::Space);
+                }
+                self.device_bytes
+            }
             Space::CopyEngine => self.ce_bytes,
         };
-        if !register.offset.is_multiple_of(4) {
-            return Err(Error::Address);
+        match complete_word(register.offset, bytes) {
+            Ok(()) => Ok(register),
+            Err(error) => Err(error),
         }
-        if bytes < 4 || register.offset > bytes - 4 {
-            return Err(Error::Extent);
-        }
-        Ok(register)
     }
+
+    /// Check the separate firmware-granted CMEM aperture extent. The adapter
+    /// must obtain this address from the validated original QMI memory grant;
+    /// it is not a general host register route.
+    ///
+    /// # Errors
+    /// Rejects unaligned or out-of-resource addresses.
+    pub const fn resolve_cmem(self, offset: u32) -> Result<(), Error> {
+        complete_word(offset, self.device_bytes)
+    }
+}
+
+const fn complete_word(offset: u32, bytes: u32) -> Result<(), Error> {
+    if !offset.is_multiple_of(4) {
+        return Err(Error::Address);
+    }
+    if bytes < 4 || offset > bytes - 4 {
+        return Err(Error::Extent);
+    }
+    Ok(())
 }
 
 /// A resolved BAR access, optionally requiring the first window's page.

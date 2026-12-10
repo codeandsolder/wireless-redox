@@ -1,0 +1,330 @@
+#!/usr/bin/env python3
+"""Verify the retained-coherent stock group experiment, not a DMA fence."""
+import argparse
+from collections import Counter
+from decimal import Decimal
+from pathlib import Path
+import re
+
+MEMBERS = {"c000000.wifi", "soc@0:wifi"}
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def verify(receipt, mode):
+    def one(pattern, source):
+        matches = re.findall(pattern, source, re.MULTILINE)
+        require(len(matches) == 1, f"expected one {pattern}, found {len(matches)}")
+        return matches[0]
+
+    before, remainder = receipt.split("=== trace ===\n", 1)
+    trace, remainder = remainder.split("=== trace stats ===\n", 1)
+    stats, remainder = remainder.split("=== group logs ===\n", 1)
+    logs, restored = remainder.split("restored AP:\n", 1)
+    require(restored.rstrip().endswith("\nstock-group-cycle-restored-not-fenced"),
+            "missing restoration receipt")
+    require(one(r"^config hash=([0-9a-f]{64})$", before)
+            == one(r"^config hash=([0-9a-f]{64})$", restored), "configuration changed")
+    original_shape = before.split("original AP:\n", 1)[1].split("stock parameters:", 1)[0]
+    require(original_shape == restored.split("config hash=", 1)[0], "AP shape changed")
+
+    entries, written, cpus = map(int, one(
+        r"^# entries-in-buffer/entries-written: (\d+)/(\d+)\s+#P:(\d+)$", trace))
+    require(entries == written and entries > 0, "trace truncated")
+    for field in ("overrun", "commit overrun", "dropped events"):
+        values = list(map(int, re.findall(rf"^{field}: (\d+)$", stats, re.MULTILINE)))
+        require(len(values) == cpus and not any(values), f"trace {field}")
+    require(sum(map(int, re.findall(r"^entries: (\d+)$", stats, re.MULTILINE))) == entries,
+            "trace entries mismatch")
+
+    def member_times(pattern):
+        rows = re.findall(pattern, logs, re.MULTILINE)
+        require(len(rows) == 2 and {row[0] for row in rows} == MEMBERS,
+                "missing or duplicate member")
+        return {member: int(ns) for member, ns in rows}
+
+    off = member_times(r"wave7-group: off member=(\S+) result=7 ns=(\d+)$")
+    joined = member_times(r"wave7-group: joined member=(\S+) ns=(\d+)$")
+    retained = int(one(r"wave7-group: retained-barrier ack=1 ns=(\d+)$", logs))
+    retire = int(one(r"wave7-group: retire ns=(\d+)$", logs))
+    require(max(off.values()) < min(joined.values()) <= max(joined.values()) < retained < retire,
+            "OFF/join/retire ordering")
+    barrier = retained
+    if mode in ("halt", "tcl", "sources", "tcl-block", "rx-gates", "mlo", "mlo-idle", "tqm-idle", "fw-observe", "fw-tqm-idle"):
+        _, elapsed = one(r"wave7-group: ce-halt ack=1 poll=(\d+) elapsed_ns=(\d+)$", logs)
+        barrier = int(one(r"wave7-group: ce-barrier ack=1 ns=(\d+)$", logs))
+        require(retained < barrier < retire and 0 < int(elapsed) <= barrier - retained,
+                "CE halt ordering")
+    else:
+        require("wave7-group: ce-halt " not in logs and "wave7-group: ce-barrier " not in logs,
+                "unexpected CE halt in observe mode")
+
+    if mode in ("tcl", "sources", "tcl-block", "rx-gates", "mlo", "mlo-idle", "tqm-idle", "fw-observe", "fw-tqm-idle"):
+        stage, count = ("tcl", 4) if mode == "tcl" else ("source", 7)
+        _, elapsed = one(rf"wave7-group: {stage}-halt ack=1 poll=(\d+) elapsed_ns=(\d+)$", logs)
+        tcl_barrier = int(one(rf"wave7-group: {stage}-barrier ack=1 ns=(\d+)$", logs))
+        require(barrier < tcl_barrier < retire and 0 < int(elapsed) <= tcl_barrier - barrier,
+                "source halt ordering")
+        rows = re.findall(rf"wave7-group: {stage} " r"member=(\S+) ring=(\d+) before=([0-9a-f]{8}) "
+                          r"after=([0-9a-f]{8}) head=([0-9a-f]{8}) tail=([0-9a-f]{8})$", logs,
+                          re.MULTILINE)
+        require(len(rows) == 2 * count and {(m, int(r)) for m, r, *_ in rows}
+                == {(m, r) for m in MEMBERS for r in range(count)}, "missing host source rings")
+        for _, _, old, new, head, tail in rows:
+            require(int(old, 16) & 0xc0 == 0xc0 and int(new, 16) & 0xc0 == 0x80
+                    and head == tail, "source ring not disabled and idle")
+    else:
+        require(not re.search(r"wave7-group: (?:tcl|source)-(?:halt|barrier) ", logs),
+                "unexpected host source halt")
+    if mode in ("tcl-block", "rx-gates", "mlo", "mlo-idle", "tqm-idle", "fw-observe", "fw-tqm-idle"):
+        poll, elapsed = one(r"wave7-group: tcl-block-halt ack=1 poll=(\d+) elapsed_ns=(\d+)$", logs)
+        aggregate = int(one(r"wave7-group: tcl-block-barrier ack=1 ns=(\d+)$", logs))
+        require(tcl_barrier < aggregate < retire and 0 < int(elapsed) <= aggregate - tcl_barrier
+                and int(poll) < 1000, "aggregate halt ordering")
+        rows = re.findall(r"wave7-group: tcl-block member=(\S+) mask=([0-9a-f]{8}) "
+                          r"before=([0-9a-f]{8}) after=([0-9a-f]{8})$", logs, re.MULTILINE)
+        require(len(rows) == 2 and {row[0] for row in rows} == MEMBERS, "missing aggregate member")
+        for member, mask, old, new in rows:
+            mask, old, new = (int(value, 16) for value in (mask, old, new))
+            require(mask == (0x378 if member == "c000000.wifi" else 0x778),
+                    "wrong chip-specific aggregate mask")
+            required = mask | (mask << 8) | (1 << 19)
+            require(old != 0xffffffff and new != 0xffffffff and new & required == required
+                    and not ((old >> 8) & mask & ~old), "aggregate halt or original control invalid")
+    else:
+        require("wave7-group: tcl-block-" not in logs, "unexpected aggregate halt")
+    if mode in ("rx-gates", "mlo", "mlo-idle", "tqm-idle", "fw-observe", "fw-tqm-idle"):
+        stage_ends = re.findall(r"wave7-group: rx-gate-stage stage=(\d+) ack=1 ns=(\d+)$",
+                                logs, re.MULTILINE)
+        require([int(stage) for stage, _ in stage_ends] == [0, 1, 2], "missing receive stage")
+        rows = re.findall(r"wave7-group: rx-gate member=(\S+) stage=(\d+) "
+                          r"before=([0-9a-f]{8}) after=([0-9a-f]{8}) status=([0-9a-f]{8}) "
+                          r"misc=([0-9a-f]{8}) head=([0-9a-f]{8}) tail=([0-9a-f]{8}) "
+                          r"poll=(\d+) ns=(\d+)$", logs, re.MULTILINE)
+        require(len(rows) == 6 and {(r[0], int(r[1])) for r in rows}
+                == {(m, i) for m in MEMBERS for i in range(3)}, "missing receive member")
+        begin = aggregate
+        for stage, end in stage_ends:
+            i, end = int(stage), int(end)
+            mask, active, polls = ((0x10, 0x10, 1000), (0x20, 0x20, 80), (0xe00, 4, 80))[i]
+            require(begin < end < retire, "receive stage out of order")
+            for member, stage, old, new, status, misc, head, tail, poll, timestamp in rows:
+                if int(stage) != i:
+                    continue
+                old, new, status, misc, head, tail = (
+                    int(value, 16) for value in (old, new, status, misc, head, tail))
+                require(new == old & ~mask and not status & active and
+                        (i != 2 or misc & 0xc0 == 0x80) and int(poll) < polls
+                        and begin < int(timestamp) < end, f"{member} receive gate not held")
+            begin = end
+        rx = int(one(r"wave7-group: rx-gate-barrier ack=1 ns=(\d+)$", logs))
+        require(begin < rx < retire, "missing final receive barrier")
+    else:
+        require("wave7-group: rx-gate-" not in logs, "unexpected receive barrier")
+    if mode == "mlo":
+        stages = re.findall(r"wave7-group: mlo-stage stage=(\d+) ack=1 poll=(\d+) ns=(\d+)$",
+                            logs, re.MULTILINE)
+        require([int(stage) for stage, _, _ in stages] == [1, 2, 3, 4], "MLO stages incomplete")
+        begin = rx
+        for _, poll, timestamp in stages:
+            timestamp = int(timestamp)
+            require(begin < timestamp < retire and int(poll) < 80, "MLO stage order")
+            begin = timestamp
+        mlo = int(one(r"wave7-group: mlo-barrier ack=1 ns=(\d+)$", logs))
+        require(begin < mlo < retire, "MLO barrier order")
+    elif mode in ("mlo-idle", "tqm-idle", "fw-observe", "fw-tqm-idle"):
+        stages = re.findall(r"wave7-group: mlo-stage stage=(\d+) ack=1 poll=(\d+) ns=(\d+)$",
+                            logs, re.MULTILINE)
+        require([int(stage) for stage, _, _ in stages] == [1, 2, 3], "MLO admission stages incomplete")
+        begin = rx
+        for _, poll, timestamp in stages:
+            timestamp = int(timestamp)
+            require(begin < timestamp < retire and int(poll) < 80, "MLO stage order")
+            begin = timestamp
+        mlo = int(one(r"wave7-group: mlo-barrier ack=0 ns=(\d+)$", logs))
+        require(begin < mlo < retire, "MLO experiment order")
+        refusal = mode == "tqm-idle" and "wave7-group: tqm-experiment stable=0 " in logs
+        if mode == "fw-observe":
+            stable, timestamp = one(r"wave7-group: fw-observe stable=([01]) ns=(\d+)$", logs)
+            timestamp = int(timestamp)
+            require(begin < timestamp < mlo, "firmware observation order")
+            rows = re.findall(r"wave7-group: fw-read member=(\S+) register=([0-9a-f]{8}) "
+                              r"value=([0-9a-f]{8}) result=(-?\d+) ns=(\d+)$", logs, re.MULTILINE)
+            regs = [0xa3c000] + [base + offset for base in (0x9427f8, 0x942888)
+                                 for offset in (0, 4, 8, 12, 16, 20, 24, 0x74, 0x7c, 0x80, 0x84, 0x88)]
+            seen = set()
+            for member, reg, value, result, ns in rows:
+                key = (member, int(reg, 16))
+                require(member in MEMBERS and key[1] in regs and key not in seen
+                        and begin < int(ns) < timestamp, "invalid firmware observation")
+                seen.add(key)
+                if stable == "1":
+                    require(int(result) == 0 and int(value, 16) not in (0xffffffff, 0xdeadc0de),
+                            "unavailable firmware register")
+            if stable == "1":
+                require(seen == {(member, reg) for member in MEMBERS for reg in regs},
+                        "incomplete firmware observation")
+            require("wave7-group: idle-request " not in logs and "wave7-group: tqm-control " not in logs,
+                    "unexpected write request during firmware observation")
+            print(f"Firmware observation stable={stable}, sampled={len(rows)}; not fenced")
+        elif refusal:
+            timestamp = int(one(
+                r"wave7-group: tqm-experiment stable=0 drained=0 restored=1 poll=0 ns=(\d+)$", logs))
+            require(begin < timestamp < mlo, "TQM refusal ordering")
+            controls = re.findall(
+                r"wave7-group: tqm-control member=(\S+) original=([0-9a-f]{8}) "
+                r"requested=([0-9a-f]{8}) observed=([0-9a-f]{8})$", logs, re.MULTILINE)
+            require(1 <= len(controls) <= 2 and len({row[0] for row in controls}) == len(controls),
+                    "missing or duplicate TQM control attempts")
+            require(all(member in MEMBERS and int(original, 16) == 1 and int(requested, 16) == 9
+                        for member, original, requested, _ in controls), "invalid TQM control request")
+            require(all(int(row[3], 16) == 9 for row in controls[:-1])
+                    and int(controls[-1][3], 16) == 1, "not a clean TQM write refusal")
+            for phase in (0, 1):
+                rows = re.findall(
+                    rf"wave7-group: idle-observe member=(\S+) phase={phase} "
+                    r"register=00a3c000 value=([0-9a-f]{8})$", logs, re.MULTILINE)
+                require(len(rows) == 2 and {m for m, _ in rows} == MEMBERS
+                        and all(int(v, 16) == 1 for _, v in rows),
+                        "original TQM control not independently observed/restored")
+            require("wave7-group: idle-request " not in logs and "wave7-group: idle-experiment " not in logs
+                    and "wave7-group: tqm-prefetch " not in logs, "unexpected idle experiment after refusal")
+            print(f"TQM prefetch: {controls[-1][0]} refused block request; original controls restored; not fenced")
+        else:
+            idle, poll, timestamp = one(
+                r"wave7-group: idle-experiment stable=1 idle=([01]) restored=1 poll=(\d+) ns=(\d+)$", logs)
+            require(begin < int(timestamp) < retire and int(poll) <= 2000, "idle experiment order")
+            rows = re.findall(r"wave7-group: idle-request member=(\S+) ctrl=([0-9a-f]{8}) "
+                              r"signal=([0-9a-f]{8}) wbm=([0-9a-f]{8}) seq=([0-9a-f]{8}) cache=([0-9a-f]{8})$",
+                              logs, re.MULTILINE)
+            require(len(rows) == 2 and {row[0] for row in rows} == MEMBERS, "missing held request samples")
+            for _, ctrl, signal, wbm, seq, _ in rows:
+                require(int(ctrl, 16) == 0x7df, "idle request not held")
+                if idle == "1":
+                    require(int(signal, 16) == 0x1f and int(wbm, 16) & 0x8000 and
+                            int(seq, 16) & 0x10, "invalid idle indication")
+            require(int(timestamp) < mlo < retire, "restored request ordering")
+            if mode == "tqm-idle":
+                drained, tqm_poll, tqm_ns = one(
+                    r"wave7-group: tqm-experiment stable=1 drained=([01]) restored=1 poll=(\d+) ns=(\d+)$", logs)
+                require(int(timestamp) < int(tqm_ns) < mlo and int(tqm_poll) <= 1000, "TQM restoration order")
+                samples = re.findall(r"wave7-group: tqm-prefetch member=(\S+) control=([0-9a-f]{8}) "
+                                     r"prefetch=([0-9a-f]{8}) states=([0-9a-f]{8}):([0-9a-f]{8}):([0-9a-f]{8}):([0-9a-f]{8})$",
+                                     logs, re.MULTILINE)
+                require(len(samples) == 2 and {row[0] for row in samples} == MEMBERS, "missing TQM samples")
+                for _, control, prefetch, *states in samples:
+                    require(int(control, 16) == 9, "TQM block not held")
+                    if drained == "1":
+                        require(not (int(prefetch, 16) & 0xff0000) and all(int(v, 16) == 0 for v in states),
+                                "invalid TQM drain indication")
+                print(f"TQM prefetch: drained={drained}, polls={tqm_poll}; control restored; not fenced")
+            print(f"UMAC idle request: idle={idle}, polls={poll}; request restored; not fenced")
+    else:
+        require("wave7-group: mlo-stage " not in logs, "unexpected MLO halt")
+    if mode == "fw-early":
+        rows = re.findall(r"wave7-group: fw-early member=(\S+) phase=([012]) register=00a3c000 "
+                          r"value=([0-9a-f]{8}) result=(-?\d+) ns=(\d+)$", logs, re.MULTILINE)
+        require(len(rows) == 6 and {(r[0], int(r[1])) for r in rows}
+                == {(member, phase) for member in MEMBERS for phase in range(3)},
+                "missing paired firmware samples")
+        for member, phase, value, result, ns in rows:
+            phase, ns = int(phase), int(ns)
+            if phase == 0:
+                require(ns < off[member], "pre-OFF sample order")
+            elif phase == 1:
+                require(off[member] < ns < min(joined.values()), "post-OFF sample order")
+            else:
+                require(retained < ns < retire, "post-join sample order")
+            if int(result) == 0:
+                require(int(value, 16) not in (0xffffffff, 0xdeadc0de), "unavailable firmware register")
+            else:
+                require(int(value, 16) == 0xffffffff, "failed firmware read exposed value")
+        print(f"Firmware phase observation: {[(m, p, v, r) for m,p,v,r,_ in rows]}; not fenced")
+    if mode == "fw-tqm":
+        rows = re.findall(
+            r"wave7-group: fw-tqm member=(\S+) original=([0-9a-f]{8}) read=(-?\d+) "
+            r"same=(-?\d+) same-read=(-?\d+) before=([0-9a-f]{8}) set=(-?\d+) "
+            r"set-read=(-?\d+) held=([0-9a-f]{8}) host=([0-9a-f]{8}) "
+            r"restore=(-?\d+) restore-read=(-?\d+) restored=([0-9a-f]{8}) ns=(\d+)$", logs, re.MULTILINE)
+        require(len(rows) == 2 and {r[0] for r in rows} == MEMBERS, "missing paired firmware TQM trials")
+        for member, original, read, same, same_read, before, set_ret, set_read, held, host, restore, restore_read, restored, ns in rows:
+            require(int(ns) < off[member], "firmware TQM trial after OFF")
+            require(original == "00000001" and read == "0", "unqualified original TQM control")
+            require(restore == restore_read == "0" and restored == original, "TQM restoration not confirmed")
+            if same == same_read == "0":
+                require(before == original, "same-value write changed control")
+            if set_ret == set_read == "0":
+                require(held in ("00000001", "00000009") and host == held, "unexpected TQM readback")
+            print(f"{member}: same={same}/{same_read}, set={set_ret}/{set_read}, held={held}, host={host}, restored={restored}")
+    if mode in ("fw-tqm-hold", "fw-tqm-idle"):
+        held, timestamp = one(r"wave7-group: fw-tqm-pair held=([01]) ns=(\d+)$", logs)
+        timestamp = int(timestamp)
+        require(timestamp < min(off.values()), "pair admission after OFF")
+        writes = re.findall(r"wave7-group: fw-tqm-hold member=(\S+) write=(-?\d+) read=(-?\d+) value=([0-9a-f]{8}) ns=(\d+)$", logs, re.MULTILINE)
+        require(len(writes) <= 2 and len({r[0] for r in writes}) == len(writes)
+                and all(r[0] in MEMBERS and int(r[4]) < timestamp for r in writes), "invalid TQM writes")
+        rows = re.findall(r"wave7-group: fw-tqm-sample member=(\S+) phase=([01234]) valid=([01]) control=([0-9a-f]{8}) prefetch=([0-9a-f]{8}) states=([0-9a-f]{8}):([0-9a-f]{8}):([0-9a-f]{8}):([0-9a-f]{8}) ns=(\d+)$", logs, re.MULTILINE)
+        require(len({(r[0],r[1]) for r in rows}) == len(rows), "duplicate TQM sample")
+        if held == "1":
+            require(len(writes) == 2 and all(r[1:4] == ("0","0","00000009") for r in writes), "pair write not verified")
+            phases = 5 if mode == "fw-tqm-idle" else 3
+            require(len(rows) == 2 * phases and {(r[0], int(r[1])) for r in rows}
+                    == {(m,p) for m in MEMBERS for p in range(phases)}, "incomplete TQM hold samples")
+            for member, phase, valid, control, prefetch, *tail in rows:
+                states, ns = tail[:4], int(tail[4])
+                if phase == "0":
+                    require(int(writes[-1][4]) < ns < timestamp and valid == "1" and control == "00000009"
+                            and not int(prefetch,16) & 0xff0000 and all(int(v,16) == 0 for v in states), "TQM pre-OFF not held/drained")
+                elif phase == "1":
+                    require(off[member] < ns < min(joined.values()), "TQM post-OFF order")
+                elif phase == "2":
+                    require(retained < ns < retire, "TQM post-join order")
+                elif phase == "3":
+                    require(begin < ns < int(one(r"wave7-group: idle-experiment stable=1 idle=[01] restored=1 poll=\d+ ns=(\d+)$", logs)), "TQM pre-idle sample order")
+                else:
+                    require(int(one(r"wave7-group: idle-experiment stable=1 idle=[01] restored=1 poll=\d+ ns=(\d+)$", logs)) < ns < mlo, "TQM post-idle sample order")
+                if mode == "fw-tqm-idle":
+                    require(valid == "1" and control == "00000009" and not int(prefetch,16) & 0xff0000
+                            and all(int(v,16) == 0 for v in states), "TQM gate not retained")
+            require("wave7-group: fw-tqm-rollback " not in logs, "unexpected rollback of held gate")
+        else:
+            rollback = re.findall(r"wave7-group: fw-tqm-rollback member=(\S+) write=(-?\d+) read=(-?\d+) value=([0-9a-f]{8}) ns=(\d+)$", logs, re.MULTILINE)
+            require(len(rollback) == len(writes) and {r[0] for r in rollback} == {r[0] for r in writes}
+                    and all(r[1:4] == ("0","0","00000001") and int(r[4]) < timestamp for r in rollback), "TQM rollback unconfirmed")
+            require(all(r[1] == "0" for r in rows), "unexpected post-OFF sample after rollback")
+        print(f"TQM pair held={held}; samples={[(r[0],r[1],r[2],r[3],r[4],r[5:9]) for r in rows]}; not fenced")
+    events = re.findall(r"^.*?\s(\d+\.\d+): (.+)$", trace, re.MULTILINE)
+    require(len(events) == entries, "missing trace lines")
+    start = Decimal(one(r"\s(\d+\.\d+): tracing_mark_write: group-unbind-start$", trace))
+    end = Decimal(one(r"\s(\d+\.\d+): tracing_mark_write: group-unbind-end$", trace))
+    ns = Decimal(1_000_000_000)
+    require(start * ns < min(off.values()) and retire < end * ns, "barrier outside trace")
+    frees, completions = Counter(), Counter()
+    for timestamp, event in events:
+        parts = event.split()
+        kind = parts[0]
+        if kind.startswith(("dma_free", "dma_unmap")):
+            require(len(parts) >= 2 and parts[1] in MEMBERS, "unexpected DMA device")
+            if kind.startswith("dma_free"):
+                require(Decimal(timestamp) * ns >= retire, "coherent free before retirement")
+                frees[parts[1]] += 1
+            elif Decimal(timestamp) * ns < retire:
+                completions[parts[1]] += 1
+    require(set(frees) == MEMBERS, "missing coherent retirement for a member")
+    print(f"{mode}: {entries} complete events; both OFF/join acknowledgements; "
+          f"no early coherent frees; early streaming unmaps {dict(completions)}; "
+          f"coherent frees {dict(frees)}; restored AP; not fenced")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("receipt", type=Path)
+    parser.add_argument("mode", choices=("observe", "halt", "tcl", "sources", "tcl-block", "rx-gates", "mlo", "mlo-idle", "tqm-idle", "fw-observe", "fw-early", "fw-tqm", "fw-tqm-hold", "fw-tqm-idle"))
+    args = parser.parse_args()
+    try:
+        verify(args.receipt.read_text(), args.mode)
+    except ValueError as exc:
+        parser.exit(1, f"invalid group receipt: {exc}\n")
