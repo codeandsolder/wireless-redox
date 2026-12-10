@@ -1086,7 +1086,7 @@ impl<P: Protocol> Controller<P> {
     pub(crate) fn with_tx_route<R>(
         &self,
         expected: wireless_ath12k::tx_bank::Route,
-        publish: impl FnOnce() -> Result<R>,
+        publish: impl FnOnce(&peer::Registry<'_>) -> Result<R>,
     ) -> Result<R> {
         self.peers().with_peers(|peers| {
             let peers = peers.ok_or(ENODEV)?;
@@ -1098,7 +1098,7 @@ impl<P: Protocol> Controller<P> {
                 .tx_config(expected.config().target())
                 .map_err(|_| EBUSY)?;
             expected.validate(peers, actual).map_err(|_| EINVAL)?;
-            publish()
+            publish(peers)
         })
     }
 

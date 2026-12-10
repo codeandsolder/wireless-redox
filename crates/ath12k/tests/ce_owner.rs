@@ -5845,11 +5845,23 @@ fn sawf_peer_queue_map_retains_classes_and_uses_full_ingress_reports() -> Result
             Some(first.class())
         );
         assert_eq!(sawf_fixture::entry(&authority, install)?.accepted, None);
+        assert_eq!(
+            queues.select_tx(&authority, peers, binding, install.ticket()),
+            Err(Error::Busy)
+        );
         check(authority.finish_install(
             install,
             Install::Accepted(sawf_fixture::target()?),
             sawf_fixture::stamp(100_001),
         ))?;
+
+        let selected = check(queues.select_tx(&authority, peers, binding, install.ticket()))?;
+        assert_eq!(selected.tid(), tid);
+        assert_eq!(selected.class(), first.class());
+        // Dropping preflight models a failed descriptor publication.
+        drop(check(
+            queues.authorize_tx(&authority, peers, binding, selected),
+        )?);
 
         // Independently qualified class-local mutation permits another
         // class without forgetting the first class's observed mapping.
@@ -5896,7 +5908,24 @@ fn sawf_peer_queue_map_retains_classes_and_uses_full_ingress_reports() -> Result
             sawf_fixture::stamp(100_002),
         ))?;
 
+        assert_eq!(
+            queues
+                .authorize_tx(&authority, peers, binding, selected)
+                .err(),
+            Some(Error::Identity)
+        );
+        let current = check(queues.select_tx(&authority, peers, binding, install.ticket()))?;
+        let receipt = check(queues.authorize_tx(&authority, peers, binding, current))?.commit();
         let remove = check(authority.remove(install.ticket(), sawf_fixture::stamp(100_003)))?;
+        assert_eq!(
+            queues.begin(&authority, &mut classes, peers, binding, remove, first),
+            Err(Error::Busy)
+        );
+        assert_eq!(
+            queues.select_tx(&authority, peers, binding, install.ticket()),
+            Err(Error::Busy)
+        );
+        check(queues.retire_tx(receipt))?;
         assert_eq!(
             check(queues.begin(&authority, &mut classes, peers, binding, remove, first))?,
             State::Change

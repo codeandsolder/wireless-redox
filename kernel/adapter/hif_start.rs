@@ -715,7 +715,7 @@ impl<P: htc::Protocol> Runtime<'_, P> {
         account: impl FnOnce(super::tx_skb::Charge<P::Metadata>, wireless_ath12k::cookie_pool::Identity),
     ) -> Result<wireless_ath12k::cookie_pool::Identity> {
         self.controller
-            .with_tx_route(packet.route(), || self.radio.submit(ring, packet, account))
+            .with_tx_route(packet.route(), |_| self.radio.submit(ring, packet, account))
     }
 
     /// Prepare one original Ethernet GSO skb as a retained aggregate.
@@ -742,7 +742,7 @@ impl<P: htc::Protocol> Runtime<'_, P> {
             &[wireless_ath12k::tx_owner::Submission<super::tx_skb::Owner<P::Metadata>>],
         ),
     ) -> Result<u32> {
-        self.controller.with_tx_route(packet.route(), || {
+        self.controller.with_tx_route(packet.route(), |_| {
             self.radio.submit_tso(ring, packet, account)
         })
     }

@@ -222,12 +222,7 @@ impl Event {
                 service,
                 payload,
                 poll_tx_pipe,
-            } => Self::Service {
-                endpoint,
-                service,
-                payload: Self::htc_payload_extent(payload),
-                poll_tx_pipe,
-            },
+            } => Self::service_event(endpoint, service, payload, poll_tx_pipe),
             Inbound::Regulatory {
                 notice,
                 payload,
@@ -282,12 +277,7 @@ impl Event {
                 payload,
                 observation,
                 poll_tx_pipe,
-            } => Self::Twt {
-                radio,
-                payload: Self::htc_payload_extent(payload),
-                observation,
-                poll_tx_pipe,
-            },
+            } => Self::twt_event(radio, payload, observation, poll_tx_pipe),
             Inbound::BeaconStatus {
                 observation,
                 poll_tx_pipe,
@@ -319,6 +309,34 @@ impl Event {
             Inbound::RawHtt(payload) => Self::RawHtt(Extent::new(0, payload.len())),
             Inbound::Control(control) => Self::from_control(control),
             Inbound::Discard => Self::Discard,
+        }
+    }
+
+    const fn service_event(
+        endpoint: crate::htc::Endpoint,
+        service: crate::htc::Service,
+        payload: &[u8],
+        poll_tx_pipe: u8,
+    ) -> Self {
+        Self::Service {
+            endpoint,
+            service,
+            payload: Self::htc_payload_extent(payload),
+            poll_tx_pipe,
+        }
+    }
+
+    const fn twt_event(
+        radio: transport::Radio,
+        payload: &[u8],
+        observation: Option<crate::twt_dialog::owner::Observation>,
+        poll_tx_pipe: u8,
+    ) -> Self {
+        Self::Twt {
+            radio,
+            payload: Self::htc_payload_extent(payload),
+            observation,
+            poll_tx_pipe,
         }
     }
 

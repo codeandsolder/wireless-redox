@@ -1080,6 +1080,56 @@ mod startup_codegen {
         &mut native_sawf::QueueOwner,
         &wireless_ath12k::platform_lifecycle::DevicesDrained<'_>,
     ) -> core::result::Result<(), native_sawf::Error> = native_sawf::QueueOwner::retire_fenced;
+    type DefaultPacket<'a> = native_sawf::DefaultPacket<super::tx_skb::Prepared<'a, ()>>;
+    type DefaultTso<'a> = native_sawf::DefaultPacket<super::tx_skb::PreparedTso<'a, ()>>;
+    #[used]
+    static SAWF_TX_PREPARE: for<'a> fn(
+        &native_sawf::QueueOwner,
+        &'a hif_start::Runtime<'_, ProbeProtocol>,
+        &ServiceAuthority,
+        wireless_ath12k::sawf::Binding,
+        wireless_mac80211::service_policy::Ticket,
+        &mut Option<super::tx_skb::Skb>,
+        (),
+        wireless_ath12k::tx_bank::Packet,
+    ) -> core::result::Result<DefaultPacket<'a>, native_sawf::Error> =
+        native_sawf::QueueOwner::prepare_default::<ProbeProtocol, ServiceSlots>;
+    #[used]
+    static SAWF_TX_SUBMIT: fn(
+        &mut native_sawf::QueueOwner,
+        &hif_start::Runtime<'_, ProbeProtocol>,
+        &ServiceAuthority,
+        u8,
+        &mut DefaultPacket<'_>,
+    ) -> core::result::Result<wireless_ath12k::cookie_pool::Identity, native_sawf::Error> =
+        |owner, runtime, authority, ring, prepared| owner.submit_default(runtime, authority, ring, prepared, |_, _, _receipt| {});
+    #[used]
+    static SAWF_TSO_PREPARE: for<'a> fn(
+        &native_sawf::QueueOwner,
+        &'a hif_start::Runtime<'_, ProbeProtocol>,
+        &ServiceAuthority,
+        wireless_ath12k::sawf::Binding,
+        wireless_mac80211::service_policy::Ticket,
+        &mut Option<super::tx_skb::Skb>,
+        (),
+        wireless_ath12k::tx_bank::Packet,
+    ) -> core::result::Result<DefaultTso<'a>, native_sawf::Error> =
+        native_sawf::QueueOwner::prepare_default_tso::<ProbeProtocol, ServiceSlots>;
+    #[used]
+    static SAWF_TSO_SUBMIT: fn(
+        &mut native_sawf::QueueOwner,
+        &hif_start::Runtime<'_, ProbeProtocol>,
+        &ServiceAuthority,
+        u8,
+        &mut DefaultTso<'_>,
+    ) -> core::result::Result<u32, native_sawf::Error> =
+        |owner, runtime, authority, ring, prepared| owner.submit_default_tso(runtime, authority, ring, prepared, |_, _, _receipt| {});
+    #[used]
+    static SAWF_TX_RETIRE: fn(
+        &mut native_sawf::QueueOwner,
+        wireless_ath12k::sawf::queue_owner::TxReceipt,
+    ) -> core::result::Result<(), wireless_ath12k::sawf::queue_owner::TxRetirementError> =
+        native_sawf::QueueOwner::retire_tx;
     type TwtDialogs = wireless_ath12k::twt_dialog::owner::Dialogs<[wireless_ath12k::twt_dialog::owner::DialogSlot; 2]>;
     type TwtAuthority = wireless_mac80211::twt::Authority<[wireless_mac80211::twt::Slot; 2]>;
     #[used]

@@ -6,7 +6,7 @@
 
 use core::{num::NonZeroU64, ops::DerefMut};
 use wireless_mac80211::service_policy::{
-    self, Authority, Operation, OperationKind, Slot, Ticket as PolicyTicket,
+    self, Authority, Operation, OperationKind, Phase, Slot, Ticket as PolicyTicket,
 };
 
 use super::{Binding, ClassId, Mapping, Qualification, Report, class_owner};
@@ -146,6 +146,8 @@ struct Peer {
     operation: Operation,
     stage: Stage,
     mappings: Option<[Mapping; 8]>,
+    observed: u64,
+    inflight: [u32; 8],
 }
 
 impl Peer {
@@ -165,7 +167,7 @@ impl Peer {
         Ok(())
     }
 
-    fn state(&self) -> State {
+    const fn state(&self) -> State {
         match self.stage {
             Stage::Ready(Step::Baseline) => State::Baseline,
             Stage::Ready(Step::Map | Step::Unmap) => State::Change,
@@ -176,6 +178,68 @@ impl Peer {
             Stage::Uncertain => State::Uncertain,
         }
     }
+}
+
+/// Evidence for the observed default queue of an active shared contract.
+/// It is not a dynamic MSDUQ assignment or a packet publication receipt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DefaultTx {
+    owner: NonZeroU64,
+    slot: usize,
+    consumer: class_owner::Consumer,
+    observed: u64,
+    tid: wireless_ieee80211::qos::Tid,
+}
+
+impl DefaultTx {
+    /// Original classified TID; stock default queues use this TID directly.
+    #[must_use = "preserve the actual packet classification"]
+    pub const fn tid(self) -> wireless_ieee80211::qos::Tid {
+        self.tid
+    }
+
+    /// The observed firmware class, not an explicit dynamic queue override.
+    #[must_use = "retain the original class identity"]
+    pub const fn class(self) -> ClassId {
+        self.consumer.class()
+    }
+}
+
+/// One original skb or whole TSO aggregate, committed at TCL publication.
+/// Not clonable: the existing upper packet owner retains it until terminal
+/// retirement or the original physical fence.
+#[derive(Debug)]
+#[must_use = "retain until the original packet owner retires"]
+pub struct TxReceipt {
+    selection: DefaultTx,
+}
+
+/// Exclusive preflight of a packet publication under peer and policy
+/// serialization. Dropping it after a failed descriptor write is a no-op.
+#[must_use = "commit only from the successful descriptor publication callback"]
+pub struct TxPublication<'a> {
+    count: &'a mut u32,
+    next: u32,
+    selection: DefaultTx,
+}
+
+impl TxPublication<'_> {
+    /// Commit exactly once for the original skb/aggregate.
+    pub const fn commit(self) -> TxReceipt {
+        *self.count = self.next;
+        TxReceipt {
+            selection: self.selection,
+        }
+    }
+}
+
+/// A rejected retirement returns the original unique receipt.
+#[derive(Debug)]
+pub struct TxRetirementError {
+    /// Reason for rejection.
+    pub reason: Error,
+    /// Original still-owned packet receipt.
+    pub receipt: TxReceipt,
 }
 
 /// Bounded caller-allocated peer-wide queue storage.
@@ -300,9 +364,8 @@ impl<S: DerefMut<Target = [PeerSlot]>> Table<S> {
     {
         self.active()?;
         let (class, tid) = self.entry(authority, registry, binding, operation)?;
-        if classes.boot() != self.boot()
-            || consumer.policy() != operation.ticket()
-            || consumer.class() != class
+        let policy = operation.ticket();
+        if classes.boot() != self.boot() || consumer.policy() != policy || consumer.class() != class
         {
             return Err(Error::Identity);
         }
@@ -339,6 +402,9 @@ impl<S: DerefMut<Target = [PeerSlot]>> Table<S> {
                     hold.commit();
                 }
                 OperationKind::Remove => {
+                    if peer.inflight[tid] != 0 {
+                        return Err(Error::Busy);
+                    }
                     if peer.consumers[tid] != Some(consumer) {
                         return Err(Error::Identity);
                     }
@@ -391,6 +457,8 @@ impl<S: DerefMut<Target = [PeerSlot]>> Table<S> {
             operation,
             stage: Stage::Ready(Step::Baseline),
             mappings: None,
+            observed: 0,
+            inflight: [0; 8],
         });
         hold.commit();
         Ok(State::Baseline)
@@ -586,6 +654,7 @@ impl<S: DerefMut<Target = [PeerSlot]>> Table<S> {
             }
             Step::VerifyMap => {
                 peer.mappings = Some(mappings);
+                peer.observed = observation.stamp.sequence();
                 peer.stage = Stage::Observed;
                 Ok(State::Observed)
             }
@@ -602,6 +671,7 @@ impl<S: DerefMut<Target = [PeerSlot]>> Table<S> {
                 } else {
                     peer.consumers[peer.active_tid] = None;
                     peer.mappings = Some(mappings);
+                    peer.observed = observation.stamp.sequence();
                     peer.stage = Stage::Observed;
                     release.commit();
                     Ok(State::Observed)
@@ -640,6 +710,94 @@ impl<S: DerefMut<Target = [PeerSlot]>> Table<S> {
             Mapping::Mapped(class) => Some(*class),
             Mapping::Unmapped => None,
         }
+    }
+
+    /// Select only an observed default queue with actual shared acceptance.
+    ///
+    /// # Errors
+    /// Closed, stale route, non-active policy or absent mapping.
+    pub fn select_tx<A: DerefMut<Target = [Slot]>>(
+        &self,
+        authority: &Authority<A>,
+        registry: &Registry<'_>,
+        binding: Binding,
+        policy: PolicyTicket,
+    ) -> Result<DefaultTx, Error> {
+        self.active()?;
+        let entry = authority.view(policy).map_err(Error::Policy)?;
+        let class = binding.check(self.profile.qualification, registry, entry)?;
+        if entry.phase != Phase::Active || entry.accepted.is_none() {
+            return Err(Error::Busy);
+        }
+        let tid = entry.flow.tid;
+        if self.mapped(registry, binding, tid, policy) != Some(class) {
+            return Err(Error::Identity);
+        }
+        let slot = self.index(binding).ok_or(Error::Identity)?;
+        let peer = self.slots[slot].0.as_ref().ok_or(Error::Identity)?;
+        let consumer = peer.consumers[usize::from(tid.get())].ok_or(Error::Identity)?;
+        Ok(DefaultTx {
+            owner: self.identity,
+            slot,
+            consumer,
+            observed: peer.observed,
+            tid,
+        })
+    }
+
+    /// Revalidate the exact selection immediately before TCL publication.
+    /// No counter changes until the real packet accounting callback.
+    ///
+    /// # Errors
+    /// Stale observation, association or shared acceptance; counter exhaustion.
+    pub fn authorize_tx<A: DerefMut<Target = [Slot]>>(
+        &mut self,
+        authority: &Authority<A>,
+        registry: &Registry<'_>,
+        binding: Binding,
+        selection: DefaultTx,
+    ) -> Result<TxPublication<'_>, Error> {
+        if self.select_tx(authority, registry, binding, selection.consumer.policy())? != selection {
+            return Err(Error::Identity);
+        }
+        let peer = self.slots[selection.slot]
+            .0
+            .as_mut()
+            .ok_or(Error::Identity)?;
+        let count = &mut peer.inflight[usize::from(selection.tid.get())];
+        let next = count.checked_add(1).ok_or(Error::Full)?;
+        Ok(TxPublication {
+            count,
+            next,
+            selection,
+        })
+    }
+
+    /// Release the original packet obligation, even after admission closes
+    /// or the map becomes uncertain. A newer unrelated mapping cannot
+    /// consume the original receipt.
+    ///
+    /// # Errors
+    /// Wrong owner/consumer or no outstanding publication.
+    pub fn retire_tx(&mut self, receipt: TxReceipt) -> Result<(), TxRetirementError> {
+        let selection = receipt.selection;
+        let result = if selection.owner != self.identity {
+            Err(Error::Identity)
+        } else {
+            self.slots
+                .get_mut(selection.slot)
+                .and_then(|slot| slot.0.as_mut())
+                .filter(|peer| {
+                    peer.consumers[usize::from(selection.tid.get())] == Some(selection.consumer)
+                })
+                .ok_or(Error::Identity)
+                .and_then(|peer| {
+                    let count = &mut peer.inflight[usize::from(selection.tid.get())];
+                    *count = count.checked_sub(1).ok_or(Error::Identity)?;
+                    Ok(())
+                })
+        };
+        result.map_err(|reason| TxRetirementError { reason, receipt })
     }
 
     /// Abandon an original install only before any mutation or in-flight
