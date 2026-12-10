@@ -10,7 +10,7 @@ use wireless_ath12k::{
 };
 
 #[derive(Debug)]
-struct Mock;
+pub struct Mock;
 
 impl Ops for Mock {
     type Error = Infallible;

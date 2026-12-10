@@ -7,13 +7,15 @@
 
 use crate::{
     peer::{Registry, Resolved},
-    transport::BootIdentity,
+    transport::{BootIdentity, Radio},
     wmi::{Message, Services, Tag, Tlv, Tlvs},
 };
 use wireless_mac80211::{
     telemetry::Scope,
     twt::{self, Action, Applied, Authority, Completion, Flow, Owner, Recurrence, Slot, Ticket},
 };
+
+pub mod owner;
 
 /// Maximum complete WMI command, including both headers.
 pub const MAX_BYTES: usize = 92;
@@ -35,6 +37,10 @@ pub enum Error {
     Action,
     /// No definitive matching result exists.
     Uncertain,
+    /// Another original operation or unresolved selector is retained.
+    Busy,
+    /// The firmware dialog namespace has no unused handles.
+    Capacity,
     /// Shared agreement authority rejected the result.
     Authority(twt::Error),
 }
@@ -204,7 +210,7 @@ pub enum Operation {
 }
 
 impl Operation {
-    const fn command(self) -> (u32, u16, usize) {
+    pub(super) const fn command(self) -> (u32, u16, usize) {
         match self {
             Self::Add => (0x3e003, 0x2d7, 84),
             Self::Delete => (0x3e004, 0x2d8, 24),
@@ -345,14 +351,133 @@ impl Command {
     }
 }
 
-/// Radio-wide setup/disable commands. Policy words retain stock order,
-/// beginning with congestion timer and ending with remove-slot interval.
+/// Radio enable policy in the original stock host configuration domain.
+///
+/// The bounds below are those of the Acer 067 host configuration metadata,
+/// not a claim about all firmware-supported values. No default is assumed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RadioPolicy {
+    /// Station configuration timer in milliseconds.
+    pub sta_config_timer_ms: u32,
+    /// Multiple-BSS support.
+    pub mbss_support: bool,
+    /// Default slot size.
+    pub default_slot_size: u32,
+    /// Congestion threshold for setup (percent).
+    pub congestion_setup: u32,
+    /// Congestion threshold for teardown (percent).
+    pub congestion_teardown: u32,
+    /// Critical congestion threshold (percent).
+    pub congestion_critical: u32,
+    /// Interference threshold for teardown (percent).
+    pub interference_teardown: u32,
+    /// Interference threshold for setup (percent).
+    pub interference_setup: u32,
+    /// Minimum station count for setup.
+    pub min_stations_setup: u32,
+    /// Minimum station count for teardown.
+    pub min_stations_teardown: u32,
+    /// Number of broadcast/multicast slots.
+    pub broadcast_multicast_slots: u32,
+    /// Minimum number of TWT slots.
+    pub min_twt_slots: u32,
+    /// Maximum number of TWT stations.
+    pub max_twt_stations: u32,
+    /// Mode check interval.
+    pub mode_check_interval: u32,
+    /// Add station slot interval.
+    pub add_station_slot_interval: u32,
+    /// Remove station slot interval.
+    pub remove_station_slot_interval: u32,
+}
+
+impl RadioPolicy {
+    fn words(self) -> Result<[u32; 16], Error> {
+        if [
+            self.congestion_setup,
+            self.congestion_teardown,
+            self.congestion_critical,
+            self.interference_teardown,
+            self.interference_setup,
+            self.broadcast_multicast_slots,
+        ]
+        .into_iter()
+        .any(|value| value > 100)
+            || self.min_stations_setup > 4096
+            || self.min_stations_teardown > 4096
+            || self.min_twt_slots > 1000
+            || self.max_twt_stations > 1000
+        {
+            return Err(Error::Parameter);
+        }
+        Ok([
+            self.sta_config_timer_ms,
+            u32::from(self.mbss_support),
+            self.default_slot_size,
+            self.congestion_setup,
+            self.congestion_teardown,
+            self.congestion_critical,
+            self.interference_teardown,
+            self.interference_setup,
+            self.min_stations_setup,
+            self.min_stations_teardown,
+            self.broadcast_multicast_slots,
+            self.min_twt_slots,
+            self.max_twt_stations,
+            self.mode_check_interval,
+            self.add_station_slot_interval,
+            self.remove_station_slot_interval,
+        ])
+    }
+}
+
+/// Radio-wide command ABI emitted by the deployed Wave7 stock backports.
+///
+/// The exact stock ath12k.ko allocates 72 bytes including the enable TLV
+/// header (68-byte body), and 8 bytes including the disable TLV header
+/// (4-byte body). The older Acer vendor extension flags are not sent.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RadioCommand {
+    /// Enable with the original named sixteen policy words.
+    Enable(RadioPolicy),
+    /// Disable the acknowledged PDEV.
+    Disable,
+}
+
+impl RadioCommand {
+    /// Exact operation used to correlate the unsequenced result.
+    #[must_use]
+    pub const fn enables(self) -> bool {
+        matches!(self, Self::Enable(_))
+    }
+
+    /// Encode the deployed Wave7 fixed record.
+    ///
+    /// # Errors
+    /// Invalid policy or insufficient output.
+    pub fn encode(self, pdev: u32, dst: &mut [u8]) -> Result<usize, Error> {
+        match self {
+            Self::Enable(policy) => {
+                let mut body = [0; 68];
+                word(&mut body, 0, pdev);
+                for (i, value) in policy.words()?.into_iter().enumerate() {
+                    word(&mut body, 4 + 4 * i, value);
+                }
+                encode(0x3e001, 0x2d5, &body, dst)
+            }
+            Self::Disable => encode(0x3e002, 0x2d6, &pdev.to_le_bytes(), dst),
+        }
+    }
+}
+
+/// Extended radio commands from the original Acer 067 vendor host.
+/// The deployed Wave7 backports use a different fixed extent.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AcerRadioCommand {
     /// Enable with the original sixteen policy words and qualified flags.
     Enable {
         /// Congestion, slot, threshold, station-count and timer policy.
-        policy: [u32; 16],
+        policy: RadioPolicy,
         /// Original radio feature flags.
         flags: u32,
     },
@@ -365,16 +490,16 @@ pub enum RadioCommand {
     },
 }
 
-impl RadioCommand {
+impl AcerRadioCommand {
     /// Encode a radio-wide command for an already qualified PDEV.
     /// # Errors
-    /// Destination is too short.
+    /// Policy is outside the stock configuration domain or destination is too short.
     pub fn encode(self, pdev: u32, dst: &mut [u8]) -> Result<usize, Error> {
         let mut body = [0; 72];
         word(&mut body, 0, pdev);
         match self {
             Self::Enable { policy, flags } => {
-                for (i, value) in policy.into_iter().enumerate() {
+                for (i, value) in policy.words()?.into_iter().enumerate() {
                     word(&mut body, 4 + 4 * i, value);
                 }
                 word(&mut body, 68, flags);
@@ -593,6 +718,51 @@ impl Notification {
     }
 }
 
+/// Whether the original WMI event ID belongs to the recovered TWT interface.
+/// The unassigned 0x3e009 event is not assumed to be a known record.
+#[must_use]
+pub const fn is_event(id: crate::wmi::MessageId) -> bool {
+    matches!(id.get(), 0x3e001..=0x3e008 | 0x3e00a..=0x3e00c)
+}
+
+/// Complete typed record from the original TWT event stream. A command ACK,
+/// a radio-wide result, a notification and a dialog result are distinct.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Record<'a> {
+    /// Radio-wide enable or disable result.
+    Radio(RadioEvent),
+    /// Dialog operation result including all returned parameter records.
+    Dialog(Event<'a>),
+    /// Command acceptance, not agreement completion.
+    Ack(Ack),
+    /// Unsequenced VDEV notification.
+    Notification(Notification),
+}
+
+impl<'a> Record<'a> {
+    /// Parse the entire event on its acknowledged physical radio.
+    /// The caller must obtain the radio from the original WMI ingress,
+    /// not from a recyclable VDEV or dialog selector.
+    /// # Errors
+    /// Malformed or unknown events and a radio-wide result with another PDEV.
+    pub fn parse(radio: Radio, payload: &'a [u8]) -> Result<Self, Error> {
+        let message = Message::parse(payload).map_err(|_| Error::Wire)?;
+        match message.header.id.get() {
+            0x3e001 | 0x3e002 => {
+                let event = RadioEvent::parse(message)?;
+                if event.pdev != radio.firmware_pdev {
+                    return Err(Error::Stale);
+                }
+                Ok(Self::Radio(event))
+            }
+            0x3e003..=0x3e008 | 0x3e00a => Event::parse(message).map(Self::Dialog),
+            0x3e00b => Notification::parse(message).map(Self::Notification),
+            0x3e00c => Ack::parse(message).map(Self::Ack),
+            _ => Err(Error::Wire),
+        }
+    }
+}
+
 /// Independently qualified interpretation of bit 11 in each direction.
 ///
 /// Public header comments do not explain the examined firmware's rejection
@@ -617,14 +787,53 @@ impl Protection {
 /// boot incarnations), and fence delayed events before reusing a handle.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Binding {
-    /// Original resolved peer and physical route.
-    pub route: Resolved,
-    /// Original shared scope supplied by its owner.
-    pub scope: Scope,
-    /// Independently qualified role.
-    pub role: Role,
-    /// Independently established command and result protection polarity.
-    pub protection: Protection,
+    route: Resolved,
+    peer_revision: u64,
+    scope: Scope,
+    role: Role,
+    protection: Protection,
+}
+
+impl Binding {
+    /// Bind the owner-supplied scope and qualified role/protection to the
+    /// association that exists now. Retain this binding with that scope;
+    /// do not refresh it in place after an association transition.
+    /// # Errors
+    /// The original association is absent, transitional or stale.
+    pub fn new(
+        registry: &Registry<'_>,
+        route: Resolved,
+        scope: Scope,
+        role: Role,
+        protection: Protection,
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            route,
+            peer_revision: live_revision(route, registry)?,
+            scope,
+            role,
+            protection,
+        })
+    }
+
+    /// The original resolved peer and physical route.
+    #[must_use]
+    pub const fn route(self) -> Resolved {
+        self.route
+    }
+
+    /// Original qualified peer role.
+    #[must_use]
+    pub const fn role(self) -> Role {
+        self.role
+    }
+
+    fn validate(self, registry: &Registry<'_>) -> Result<(), Error> {
+        if live_revision(self.route, registry)? != self.peer_revision {
+            return Err(Error::Stale);
+        }
+        Ok(())
+    }
 }
 
 /// An original authority operation prepared for the firmware transport.
@@ -635,26 +844,25 @@ pub struct Prepared {
     ticket: Ticket,
     dialog: Dialog,
     command: Command,
+    broadcast: bool,
 }
 
-fn live(binding: Binding, registry: &Registry<'_>) -> Result<(), Error> {
-    let current = registry
-        .live_link(binding.route.link)
-        .map_err(|_| Error::Stale)?;
-    if current != binding.route
+fn live_revision(route: Resolved, registry: &Registry<'_>) -> Result<u64, Error> {
+    let current = registry.live_link(route.link).map_err(|_| Error::Stale)?;
+    if current != route
         || !registry
             .associated(current.link)
             .map_err(|_| Error::Stale)?
     {
         return Err(Error::Stale);
     }
-    Ok(())
+    registry.tx_revision(current.link).map_err(|_| Error::Stale)
 }
 
 impl Prepared {
-    /// Reserve no extra resources: the original shared storage index is
-    /// the device-local firmware dialog ID. The adapter serializes commands
-    /// and retains one authority for that namespace.
+    /// Prepare a command for an explicitly allocated firmware handle.
+    /// The caller retains the original dialog namespace independently of
+    /// the shared authority's recyclable storage index.
     /// # Errors
     /// Stale identity, invalid action, missing capability or bad parameters.
     pub fn new<S: AsRef<[Slot]> + AsMut<[Slot]>>(
@@ -663,9 +871,10 @@ impl Prepared {
         services: &Services,
         binding: Binding,
         ticket: Ticket,
+        wire_id: u8,
         command: Command,
     ) -> Result<Self, Error> {
-        live(binding, registry)?;
+        binding.validate(registry)?;
         let view = authority.view(ticket.id()).ok_or(Error::Stale)?;
         let pending = view.pending.ok_or(Error::Action)?;
         if view.key.scope() != binding.scope
@@ -707,7 +916,7 @@ impl Prepared {
         let dialog = Dialog {
             vdev: binding.route.spec.vif.vdev,
             peer: binding.route.spec.address,
-            id: u8::try_from(ticket.id().storage_index()).map_err(|_| Error::Parameter)?,
+            id: wire_id,
         };
         dialog.validate()?;
         Ok(Self {
@@ -715,6 +924,7 @@ impl Prepared {
             ticket,
             dialog,
             command,
+            broadcast,
         })
     }
 
@@ -734,7 +944,7 @@ impl Prepared {
         authority: &Authority<S>,
         registry: &Registry<'_>,
     ) -> Result<(), Error> {
-        live(self.binding, registry)?;
+        self.binding.validate(registry)?;
         let view = authority.view(self.ticket.id()).ok_or(Error::Stale)?;
         let pending = view.pending.ok_or(Error::Stale)?;
         if pending.ticket != self.ticket
@@ -768,7 +978,26 @@ impl Prepared {
         event: Event<'_>,
         outcome: Completion,
     ) -> Result<(), Error> {
-        live(self.binding, registry)?;
+        self.complete_fields(
+            authority,
+            registry,
+            boot,
+            event,
+            event.parameters(),
+            outcome,
+        )
+    }
+
+    fn complete_fields<S: AsRef<[Slot]> + AsMut<[Slot]>>(
+        self,
+        authority: &mut Authority<S>,
+        registry: &Registry<'_>,
+        boot: BootIdentity,
+        event: Event<'_>,
+        parameters: impl Iterator<Item = Parameters>,
+        outcome: Completion,
+    ) -> Result<(), Error> {
+        self.binding.validate(registry)?;
         if boot != self.binding.route.boot
             || event.dialog != self.dialog
             || event.operation != self.command.operation()
@@ -785,7 +1014,7 @@ impl Prepared {
         }
         match (event.operation, actual) {
             (Operation::Add, Applied::Setup { flow, agreement }) => {
-                let mut records = event.parameters().peekable();
+                let mut records = parameters.peekable();
                 let matches = |p: Parameters| {
                     p.flags & 0xff == 4
                         && (p.flags & 0x100 != 0) == matches!(flow, Flow::Broadcast(_))
