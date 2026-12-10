@@ -102,7 +102,7 @@ fn explicitly_empty_record_and_disjoint_ranges_are_valid() -> Result<(), String>
     let empty = checked(Record::parse(HEADER.as_bytes()))?;
     assert_eq!(empty.range_count(), 0);
     let installed = checked(empty.install(Vec::<PowerRange>::new(), 10_000, 0))?;
-    assert!(installed.ranges.is_empty());
+    assert_eq!(installed.ranges, [] as [PowerRange; 0]);
     let input = format!("{HEADER}{FIRST}2430000 2483500 listen 0 0 0 0 0\n");
     let record = checked(Record::parse(input.as_bytes()))?;
     let rows = checked(record.ranges().collect::<Result<Vec<_>, _>>())?;
