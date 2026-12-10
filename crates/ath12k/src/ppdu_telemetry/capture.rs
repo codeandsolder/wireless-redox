@@ -112,6 +112,24 @@ impl WbmRecord<'_> {
         Some((entry.source(), entry.reason()))
     }
 
+    /// Copy original timing evidence without exposing the omitted address
+    /// words as a completion identity. The caller must supply the actual
+    /// boot of this record's independently identified physical member.
+    ///
+    /// # Errors
+    /// The original ring is not a TX completion ring.
+    pub fn timing_evidence(
+        self,
+        boot: crate::transport::BootIdentity,
+        field: crate::clock_telemetry::PacketField,
+    ) -> Result<Option<crate::clock_telemetry::PacketEvidence>, crate::clock_telemetry::Error> {
+        use crate::clock_telemetry::{CompletionRing, PacketEvidence};
+        let ring = CompletionRing::new(boot, self.ring)?;
+        Ok(self
+            .decode()
+            .and_then(|entry| PacketEvidence::tqm(ring, entry, field)))
+    }
+
     fn decode(self) -> Option<wbm::Completion> {
         let mut bytes = [0; wbm::COMPLETION_BYTES];
         bytes[8..].copy_from_slice(self.status);
