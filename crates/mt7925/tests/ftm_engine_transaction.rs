@@ -38,6 +38,12 @@ enum CoefficientPort {
     Set(u32),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Retention {
+    Unqualified,
+    Qualified,
+}
+
 struct Device {
     registers: BTreeMap<u32, u32>,
     uploads: usize,
@@ -58,6 +64,7 @@ struct Device {
     empty_samples: bool,
     readback: SelectorReadback,
     resident: Option<CoefficientImage>,
+    retention: Retention,
     selector_reads: usize,
     selector_fault_at: Option<usize>,
     write_log: Vec<(u32, u32)>,
@@ -92,6 +99,7 @@ impl Device {
             empty_samples: false,
             readback: SelectorReadback::Live,
             resident: None,
+            retention: Retention::Unqualified,
             selector_reads: 0,
             selector_fault_at: None,
             write_log: Vec::new(),
@@ -133,11 +141,18 @@ impl EngineIo for Device {
         self.readback
     }
 
-    fn resident_coefficients(&self, banks: Banks) -> Option<CoefficientImage> {
+    fn take_resident_coefficients(&mut self, banks: Banks) -> Option<CoefficientImage> {
+        let image = self.resident.take();
         if banks.logical() == 0 && banks.physical() == 0 {
-            self.resident
+            image
         } else {
             None
+        }
+    }
+
+    fn retain_coefficients(&mut self, banks: Banks, image: CoefficientImage) {
+        if self.retention == Retention::Qualified && banks.logical() == 0 && banks.physical() == 0 {
+            self.resident = Some(image);
         }
     }
 
@@ -617,5 +632,55 @@ fn resident_image_only_omits_upload_when_it_matches_exact_geometry() -> Result<(
         .map_err(|error| format!("{error:?}"))?;
     assert_eq!(next, initial);
     assert_eq!(mismatch.uploads, 1344);
+    Ok(())
+}
+
+#[test]
+fn coefficient_certificate_is_consumed_on_partial_upload_and_restored_only_on_success()
+-> Result<(), String> {
+    let mut device = Device::new();
+    device.retention = Retention::Qualified;
+    device.resident = Some(CoefficientImage::Inverted);
+    let owner = device
+        .verify_owner()
+        .map_err(|error| format!("{error:?}"))?;
+    let mut tx = EngineTransaction::new(
+        owner,
+        input()?,
+        EngineHistory::from_residual(EPOCH, 0),
+        20_000,
+    )
+    .map_err(|_| "transaction")?;
+    assert_eq!(
+        tx.advance(&mut device, NonZeroU32::new(32).ok_or("batch")?)
+            .map_err(|error| format!("{error:?}"))?,
+        EngineProgress::Pending
+    );
+    assert!(device.uploads > 0 && device.uploads < 1344);
+    assert_eq!(device.resident, None);
+    tx.cancel(&mut device)
+        .map_err(|error| format!("{error:?}"))?;
+    assert_eq!(device.resident, None);
+    device.idle();
+
+    let mut fresh = Device::new();
+    fresh.retention = Retention::Qualified;
+    let mut history = EngineHistory::from_residual(EPOCH, 0);
+    let expected = measure(&mut fresh, input()?, &mut history, 20_000)
+        .map_err(|error| format!("{error:?}"))?;
+    assert_eq!(fresh.resident, Some(CoefficientImage::Normal));
+    assert_eq!(fresh.uploads, 1344);
+    fresh.stages = 0;
+    fresh.samples.clear();
+    let actual = measure(&mut fresh, input()?, &mut history, 20_000)
+        .map_err(|error| format!("{error:?}"))?;
+    assert_eq!(expected, actual);
+    assert_eq!(fresh.uploads, 1344);
+    assert_eq!(fresh.resident, Some(CoefficientImage::Normal));
+    fresh.stages = 0;
+    fresh.samples.clear();
+    fresh.fail_write = Some(fresh.writes + 1);
+    assert!(measure(&mut fresh, input()?, &mut history, 20_000).is_err());
+    assert_eq!(fresh.resident, None);
     Ok(())
 }
