@@ -250,7 +250,7 @@ impl Trial {
                 self.scans.push(ScanPair {
                     mcu: raw,
                     api: time,
-                    tlv: tlv,
+                    tlv,
                 });
             }
             1 => {
