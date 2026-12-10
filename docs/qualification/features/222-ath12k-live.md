@@ -49,7 +49,13 @@ disassemblies are under
   Live firmware acceptance of non-slot generations is not yet demonstrated.
   Only exact physical Quiesced proof retires outstanding mappings, then
   clears slot storage for a new boot. A ring-local quiescence/reuse protocol
-  remains unqualified.
+  remains unqualified. OEM module unregister 0xc903c..0xc9184 calls
+  target_if_deinit_dbr_ring (0xc8bb0..0xc8f00), which unmaps/frees
+  per-slot buffers at 0xc8dac..0xc8e04, then calls hal_srng_cleanup
+  and frees coherent memory at 0xc8e2c..0xc8e5c. No firmware stop
+  acknowledgement or event drain is witnessed in that routine;
+  it cannot itself establish a safe independent ring-local fence.
+  Upstream callers may provide additional ordering.
 
 ## Spectral Gen3 layout
 
