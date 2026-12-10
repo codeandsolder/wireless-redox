@@ -817,6 +817,30 @@ impl<E> From<Error> for OperationError<E> {
     }
 }
 
+/// One consumed WBM record, or an observed empty ring. Nonterminal
+/// observations count against the service budget but transfer no owner.
+#[derive(Debug)]
+pub enum TxRecord {
+    /// No available record at the original consumer cursor.
+    Empty,
+    /// A consumed nonterminal hardware record.
+    Nonterminal,
+    /// One validated terminal from the dedicated conversion directory.
+    Terminal(Terminal),
+}
+
+/// Result of one bounded original WBM completion service operation.
+#[derive(Debug)]
+#[must_use]
+pub enum TxPoll<T> {
+    /// No record available.
+    Empty,
+    /// Consumed a nonterminal without transferring a packet.
+    Nonterminal,
+    /// Transferred the original packet owner for host cleanup.
+    Completed(TxCompletion<T>),
+}
+
 /// Exclusive platform owner of the actual WLAN/PPE ring mappings, pointer
 /// access, external virtual ports and any uncertain partial registrations.
 ///
@@ -829,6 +853,10 @@ impl<E> From<Error> for OperationError<E> {
 pub trait Backend {
     /// Platform operation error.
     type Error;
+
+    /// Access borrowed from the current serialized physical service scope.
+    /// No backend needs to retain or duplicate the original MMIO owner.
+    type Context<'a>;
 
     /// WLAN boot qualified by the platform mapping owner.
     fn boot(&self) -> BootIdentity;
@@ -872,24 +900,42 @@ pub trait Backend {
     /// sides; the provided values are SRNG word offsets.
     /// # Errors
     /// Initialization/start failed or could not be confirmed.
-    fn start(&mut self, tcl_head: u32, reo_tail: u32) -> Result<(), Self::Error>;
+    fn start(
+        &mut self,
+        context: &mut Self::Context<'_>,
+        tcl_head: u32,
+        reo_tail: u32,
+    ) -> Result<(), Self::Error>;
 
     /// Allocate an external PPE VP for the exact VIF.
     /// # Errors
     /// Allocation failed ambiguously; any such allocation stays owned by the backend.
     /// A clean resource shortage returns Ok(None) without changing ownership.
-    fn allocate_port(&mut self, vif: VifTarget) -> Result<Option<u8>, Self::Error>;
+    fn allocate_port(
+        &mut self,
+        context: &mut Self::Context<'_>,
+        vif: VifTarget,
+    ) -> Result<Option<u8>, Self::Error>;
 
     /// Program the local VP and any assigned search register. Does not
     /// enable peer forwarding or authorize policy bypass.
     /// # Errors
     /// Programming failed or could not be confirmed.
-    fn install_port(&mut self, port: Port, word: u32) -> Result<(), Self::Error>;
+    fn install_port(
+        &mut self,
+        context: &mut Self::Context<'_>,
+        port: Port,
+        word: u32,
+    ) -> Result<(), Self::Error>;
 
     /// Close all ingress steering for this port and begin draining it.
     /// # Errors
     /// Route disablement failed or could not be confirmed.
-    fn disable_port(&mut self, port: Port) -> Result<(), Self::Error>;
+    fn disable_port(
+        &mut self,
+        context: &mut Self::Context<'_>,
+        port: Port,
+    ) -> Result<(), Self::Error>;
 
     /// Check that all ingress, pending route-specific DMA and callbacks
     /// for this port have drained, including route-specific host references.
@@ -897,22 +943,34 @@ pub trait Backend {
     /// Only then may its hardware identities be reused.
     /// # Errors
     /// Drain failed or could not be confirmed.
-    fn port_drained(&mut self, port: Port) -> Result<bool, Self::Error>;
+    fn port_drained(
+        &mut self,
+        context: &mut Self::Context<'_>,
+        port: Port,
+    ) -> Result<bool, Self::Error>;
 
     /// Clear the local VP/search programming and release the external VP.
     /// Called only after port drain; release failure keeps the slot reserved.
     /// # Errors
     /// Release failed or could not be confirmed.
-    fn release_port(&mut self, port: Port) -> Result<(), Self::Error>;
+    fn release_port(
+        &mut self,
+        context: &mut Self::Context<'_>,
+        port: Port,
+    ) -> Result<(), Self::Error>;
 
-    /// Acquire a terminal from the original PPE WBM release ring and its
+    /// Exchange the two shared primary ring cursors using the original
+    /// WLAN/EDMA producer observations. No packet ownership changes.
+    /// # Errors
+    /// Invalid or ambiguous cursor exchange.
+    fn exchange(&mut self, context: &mut Self::Context<'_>) -> Result<(), Self::Error>;
+
+    /// Consume at most one original PPE WBM release record, using its
     /// registered conversion directory. Never source ordinary WLAN rings.
-    /// Return None only after all available release entries have been
-    /// consumed, including any nonterminal observations. The backend
-    /// retains diagnostics and implements the required DMA read ordering.
+    /// The backend establishes visibility and terminal semantics.
     /// # Errors
     /// Release ring or cookie resolution could not be confirmed.
-    fn next_terminal(&mut self) -> Result<Option<Terminal>, Self::Error>;
+    fn next_tx_record(&mut self, context: &mut Self::Context<'_>) -> Result<TxRecord, Self::Error>;
 
     /// Acquire one terminal from the original EDMA TXCMPL ring. Stock
     /// direct switching returns the converted RX identity in word zero.
@@ -926,7 +984,7 @@ pub trait Backend {
     /// Must be safe and idempotent after a failed register/start/stop.
     /// # Errors
     /// Stop failed or could not be confirmed.
-    fn stop(&mut self) -> Result<(), Self::Error>;
+    fn stop(&mut self, context: &mut Self::Context<'_>) -> Result<(), Self::Error>;
 
     /// Check the complete two-engine DMA/callback fence.
     /// A true result guarantees no further hardware or producer callback
@@ -934,7 +992,7 @@ pub trait Backend {
     /// previously transferred packet owners can still be in host cleanup.
     /// # Errors
     /// Fence failed or could not be confirmed.
-    fn fenced(&mut self) -> Result<bool, Self::Error>;
+    fn fenced(&mut self, context: &mut Self::Context<'_>) -> Result<bool, Self::Error>;
 
     /// Release remaining registrations, VP/search resources and platform
     /// ownership only after the two-engine fence and all packet cleanup.
@@ -942,7 +1000,37 @@ pub trait Backend {
     /// not restart producers.
     /// # Errors
     /// Resource release failed or could not be confirmed.
-    fn release_all(&mut self) -> Result<(), Self::Error>;
+    fn release_all(&mut self, context: &mut Self::Context<'_>) -> Result<(), Self::Error>;
+}
+
+/// Actual acquired refill capacity and published prefix.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RefillProgress {
+    /// Entries offered by the original ring and free-cookie inventory.
+    pub offered: usize,
+    /// Original buffers actually staged and published.
+    pub published: usize,
+}
+
+impl RefillProgress {
+    /// Allocation shortage, distinct from a full ring or cookie pool.
+    #[must_use]
+    pub const fn shortage(self) -> bool {
+        self.published < self.offered
+    }
+}
+
+/// The original concrete backend's unpublished packet allocator.
+pub trait RefillBackend<T>: Backend {
+    /// Allocate one dual-mapped packet with the requested data window.
+    /// A clean resource shortage returns None; no ownership was published.
+    /// # Errors
+    /// Invalid or unqualified DMA mapping or backend failure.
+    fn allocate_tx(
+        &mut self,
+        offset: u16,
+        length: NonZeroU16,
+    ) -> Result<Option<TxBuffer<T>>, Self::Error>;
 }
 
 /// Exact dedicated TX conversion range from the platform inventory.
@@ -1005,6 +1093,12 @@ impl<T, S: Storage<TxBuffer<T>>> TxPool<T, S> {
     #[must_use]
     pub const fn binding(&self) -> TxBinding {
         self.binding
+    }
+
+    /// Exact physical WLAN group owning this dedicated range.
+    #[must_use]
+    pub const fn inventory(&self) -> &Inventory {
+        &self.group
     }
 
     /// Available original descriptor slots.
@@ -1230,13 +1324,13 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
     /// Start both engines after registration and initial RXFILL publication.
     /// # Errors
     /// Wrong phase, absent registration or failed activation.
-    pub fn start(&mut self) -> Result<(), OperationError<B::Error>> {
+    pub fn start(&mut self, context: &mut B::Context<'_>) -> Result<(), OperationError<B::Error>> {
         if self.phase != Phase::Registered {
             return Err(Error::Phase.into());
         }
         let (tcl, reo) = self.initial.ok_or(Error::Missing)?;
         self.phase = Phase::Faulted;
-        let result = self.backend()?.start(tcl, reo);
+        let result = self.backend()?.start(context, tcl, reo);
         self.operation(result)?;
         self.phase = Phase::Running;
         Ok(())
@@ -1248,6 +1342,7 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
     /// Wrong boot/phase, invalid fields, exhausted slots or backend failure.
     pub fn attach(
         &mut self,
+        context: &mut B::Context<'_>,
         vif: VifTarget,
         profile: Profile,
     ) -> Result<Port, OperationError<B::Error>> {
@@ -1294,7 +1389,7 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
             .and_then(NonZeroU64::new)
             .ok_or(Error::Exhausted)?;
         let index = u8::try_from(index).map_err(|_| Error::Full)?;
-        let result = self.backend()?.allocate_port(vif);
+        let result = self.backend()?.allocate_port(context, vif);
         let ppe_vp = self.operation(result)?.ok_or(Error::Full)?;
         if ppe_vp < FIRST_EXTERNAL_VP
             || self
@@ -1320,7 +1415,7 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
             draining: true,
         });
         let word = profile.word(vif, ppe_vp, search)?;
-        let result = self.backend()?.install_port(port, word);
+        let result = self.backend()?.install_port(context, port, word);
         self.operation(result)?;
         self.ports_mut()[usize::from(index)].0 = Some(PortState {
             port,
@@ -1344,7 +1439,11 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
     /// Close local admission before asking the platform to disable routes.
     /// # Errors
     /// Stale port, wrong phase or ambiguous route disablement.
-    pub fn detach(&mut self, port: Port) -> Result<(), OperationError<B::Error>> {
+    pub fn detach(
+        &mut self,
+        context: &mut B::Context<'_>,
+        port: Port,
+    ) -> Result<(), OperationError<B::Error>> {
         if !self.available(port) {
             return Err(Error::Identity.into());
         }
@@ -1353,7 +1452,7 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
             .as_mut()
             .ok_or(Error::Identity)?;
         entry.draining = true;
-        let result = self.backend()?.disable_port(port);
+        let result = self.backend()?.disable_port(context, port);
         self.operation(result)
     }
 
@@ -1361,7 +1460,11 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
     /// after a real port fence. Returns false while callbacks/DMA remain.
     /// # Errors
     /// Stale port, wrong phase, or ambiguous drain/release.
-    pub fn poll_detach(&mut self, port: Port) -> Result<bool, OperationError<B::Error>> {
+    pub fn poll_detach(
+        &mut self,
+        context: &mut B::Context<'_>,
+        port: Port,
+    ) -> Result<bool, OperationError<B::Error>> {
         if self.phase != Phase::Running {
             return Err(Error::Phase.into());
         }
@@ -1374,11 +1477,11 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
         if state.port != port || !state.draining {
             return Err(Error::Identity.into());
         }
-        let result = self.backend()?.port_drained(port);
+        let result = self.backend()?.port_drained(context, port);
         if !self.operation(result)? {
             return Ok(false);
         }
-        let result = self.backend()?.release_port(port);
+        let result = self.backend()?.release_port(context, port);
         self.operation(result)?;
         self.ports_mut()[index].0 = None;
         Ok(true)
@@ -1388,11 +1491,11 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
     /// ambiguous failure is allowed; successful retirement is never inferred.
     /// # Errors
     /// Wrong phase or stop failure.
-    pub fn stop(&mut self) -> Result<(), OperationError<B::Error>> {
+    pub fn stop(&mut self, context: &mut B::Context<'_>) -> Result<(), OperationError<B::Error>> {
         match self.phase {
             Phase::Registered | Phase::Running | Phase::Faulted => {
                 self.phase = Phase::Stopping;
-                let result = self.backend()?.stop();
+                let result = self.backend()?.stop(context);
                 self.operation(result)
             }
             Phase::Stopping | Phase::Fenced | Phase::Closed => Ok(()),
@@ -1406,11 +1509,14 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
     /// Observe global shutdown progress without releasing DMA early.
     /// # Errors
     /// Wrong phase or ambiguous fence.
-    pub fn poll_fence(&mut self) -> Result<bool, OperationError<B::Error>> {
+    pub fn poll_fence(
+        &mut self,
+        context: &mut B::Context<'_>,
+    ) -> Result<bool, OperationError<B::Error>> {
         match self.phase {
             Phase::Fenced | Phase::Closed => Ok(true),
             Phase::Stopping => {
-                let result = self.backend()?.fenced();
+                let result = self.backend()?.fenced(context);
                 if self.operation(result)? {
                     // The hardware is fenced, but original packet cleanup
                     // and reset-drain accounting can still be active.
@@ -1456,6 +1562,7 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
     /// an incomplete platform resource release.
     pub fn retire(
         owner: &mut Option<Self>,
+        context: &mut B::Context<'_>,
     ) -> Result<Retired<B, T, S, P>, OperationError<B::Error>> {
         let current = owner.as_mut().ok_or(Error::Missing)?;
         if !matches!(
@@ -1469,7 +1576,7 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
         if current.phase == Phase::Fenced {
             current
                 .backend()?
-                .release_all()
+                .release_all(context)
                 .map_err(OperationError::Backend)?;
         }
         let mut current = owner.take().ok_or(Error::Missing)?;
@@ -1507,17 +1614,53 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
         &mut self,
         buffers: &mut [Option<TxBuffer<T>>],
     ) -> Result<usize, OperationError<B::Error>> {
+        let count = self.refill_capacity(buffers.iter().flatten().count())?;
+        self.publish_buffers(buffers, count)
+    }
+
+    /// Allocate only the acquired RXFILL capacity from the original
+    /// backend, then publish the exact obtained prefix once. Storage
+    /// is caller-owned and must be empty; unconsumed buffers remain
+    /// private to the caller on failure. A clean shortage can publish
+    /// a shorter prefix without faulting the node.
+    /// # Errors
+    /// Occupied scratch storage, invalid phase, mapping or backend I/O.
+    pub fn replenish(
+        &mut self,
+        buffers: &mut [Option<TxBuffer<T>>],
+        offset: u16,
+        length: NonZeroU16,
+    ) -> Result<RefillProgress, OperationError<B::Error>>
+    where
+        B: RefillBackend<T>,
+    {
+        if buffers.iter().any(Option::is_some) {
+            return Err(Error::Storage.into());
+        }
+        let count = self.refill_capacity(buffers.len())?;
+        let mut allocated = 0;
+        for slot in buffers.iter_mut().take(count) {
+            let result = self.backend()?.allocate_tx(offset, length);
+            let Some(buffer) = self.operation(result)? else {
+                break;
+            };
+            *slot = Some(buffer);
+            allocated += 1;
+        }
+        let published = self.publish_buffers(buffers, allocated)?;
+        Ok(RefillProgress {
+            offered: count,
+            published,
+        })
+    }
+
+    fn refill_capacity(&mut self, requested: usize) -> Result<usize, OperationError<B::Error>> {
         if !matches!(self.phase, Phase::Registered | Phase::Running) {
             return Err(Error::Phase.into());
         }
         let ring_capacity = usize::try_from(self.rings.rxfill.geometry.entries() - 1)
             .map_err(|_| Error::Geometry)?;
-        let maximum = buffers
-            .iter()
-            .flatten()
-            .count()
-            .min(self.tx_free())
-            .min(ring_capacity);
+        let maximum = requested.min(self.tx_free()).min(ring_capacity);
         if maximum == 0 {
             return Ok(0);
         }
@@ -1527,6 +1670,14 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
             self.phase = Phase::Faulted;
             return Err(Error::Geometry.into());
         }
+        Ok(count)
+    }
+
+    fn publish_buffers(
+        &mut self,
+        buffers: &mut [Option<TxBuffer<T>>],
+        count: usize,
+    ) -> Result<usize, OperationError<B::Error>> {
         if count == 0 {
             return Ok(0);
         }
@@ -1582,27 +1733,46 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
         Ok(staged)
     }
 
-    /// Acquire the next terminal only from the original PPE release-ring
-    /// backend and transfer the exact retained TX owner. An inconsistent
-    /// terminal closes admission and retains outstanding owners.
-    ///
+    /// Exchange the actual shared ring cursors while running. Any ambiguous
+    /// exchange closes the entire instance's producer admission.
+    /// # Errors
+    /// Wrong phase or backend failure.
+    pub fn exchange(
+        &mut self,
+        context: &mut B::Context<'_>,
+    ) -> Result<(), OperationError<B::Error>> {
+        if self.phase != Phase::Running {
+            return Err(Error::Phase.into());
+        }
+        let result = self.backend()?.exchange(context);
+        self.operation(result)
+    }
+
+    /// Consume one original PPE release-ring record. A terminal transfers
+    /// the exact retained TX owner; nonterminals count as work without
+    /// transferring ownership. Inconsistent records fault the instance.
     /// # Errors
     /// Inactive ring, backend failure or invalid terminal ownership.
-    pub fn poll_tx(&mut self) -> Result<Option<TxCompletion<T>>, OperationError<B::Error>> {
+    pub fn poll_tx(
+        &mut self,
+        context: &mut B::Context<'_>,
+    ) -> Result<TxPoll<T>, OperationError<B::Error>> {
         if !matches!(
             self.phase,
             Phase::Running | Phase::Stopping | Phase::Faulted
         ) {
             return Err(Error::Phase.into());
         }
-        let result = self.backend()?.next_terminal();
-        let Some(terminal) = self.operation(result)? else {
-            return Ok(None);
+        let result = self.backend()?.next_tx_record(context);
+        let terminal = match self.operation(result)? {
+            TxRecord::Empty => return Ok(TxPoll::Empty),
+            TxRecord::Nonterminal => return Ok(TxPoll::Nonterminal),
+            TxRecord::Terminal(terminal) => terminal,
         };
         let result = self.complete_tx(terminal);
         result
             .map(|retirement| {
-                Some(TxCompletion {
+                TxPoll::Completed(TxCompletion {
                     retirement,
                     instance: self.instance,
                 })

@@ -52,7 +52,7 @@ unsafe extern "C" {
 // The production provider owns the shared DMA-domain identity and the
 // original EDMA node lease. Pool recycling only borrows that domain.
 #[path = "ath12k_production/ppe_direct_switch.rs"]
-mod ppe_provider;
+pub(super) mod ppe_provider;
 pub(super) use ppe_provider::{GroupLease, SharedDomain};
 
 struct Inner {

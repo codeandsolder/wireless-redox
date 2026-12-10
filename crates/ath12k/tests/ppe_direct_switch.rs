@@ -11,7 +11,7 @@ use wireless_ath12k::{
     ppe_direct_switch::{
         Backend, DrainMode, Error, InitialIndices, OperationError, Owner, Phase, Port, PortSlot,
         PpeToTcl, Profile, RefillEntry, Ring, Rings, RouteMode, RouteRequest, TxBinding, TxBuffer,
-        TxPool, VP_COUNT,
+        TxPoll, TxPool, TxRecord, VP_COUNT,
     },
     srng_hw::DmaRegion,
     transport::{BootIdentity, Radio, VifTarget},
@@ -590,6 +590,7 @@ fn stock_vp_and_peer_route_command_golden_words() -> Result<(), String> {
 enum Step {
     Register,
     Space(usize),
+    AllocateBuffer(u16, NonZeroU16),
     Stage(usize, RefillEntry),
     Publish(usize),
     Start(u32, u32),
@@ -598,6 +599,7 @@ enum Step {
     Disable(Port),
     Drain(Port),
     Release(Port),
+    Exchange,
     Poll,
     Stop,
     Fence,
@@ -616,6 +618,7 @@ enum Fault {
     Disable,
     Drain,
     Release,
+    Exchange,
     Poll,
     Stop,
     Fence,
@@ -629,7 +632,11 @@ struct Trace {
     next: u8,
     shortage: bool,
     refill_limit: usize,
+    allocation_limit: usize,
+    allocated: usize,
+    allocation_error: Option<usize>,
     terminals: VecDeque<Terminal>,
+    nonterminals: usize,
     rx_completions: VecDeque<[u8; 16]>,
     drained: bool,
     fenced: bool,
@@ -646,7 +653,11 @@ impl Default for Trace {
             next: 128,
             shortage: false,
             refill_limit: usize::MAX,
+            allocation_limit: usize::MAX,
+            allocated: 0,
+            allocation_error: None,
             terminals: VecDeque::new(),
+            nonterminals: 0,
             rx_completions: VecDeque::new(),
             drained: false,
             fenced: false,
@@ -677,6 +688,7 @@ impl Drop for Fake {
 }
 impl Backend for Fake {
     type Error = Fault;
+    type Context<'a> = ();
     fn boot(&self) -> BootIdentity {
         BOOT
     }
@@ -703,10 +715,10 @@ impl Backend for Fake {
     fn publish_refill(&mut self, count: usize) -> Result<(), Fault> {
         self.act(Step::Publish(count), Fault::Publish)
     }
-    fn start(&mut self, tcl_head: u32, reo_tail: u32) -> Result<(), Fault> {
+    fn start(&mut self, _: &mut (), tcl_head: u32, reo_tail: u32) -> Result<(), Fault> {
         self.act(Step::Start(tcl_head, reo_tail), Fault::Start)
     }
-    fn allocate_port(&mut self, vif: VifTarget) -> Result<Option<u8>, Fault> {
+    fn allocate_port(&mut self, _: &mut (), vif: VifTarget) -> Result<Option<u8>, Fault> {
         self.act(Step::Allocate(vif), Fault::Allocate)?;
         let mut trace = self.trace.borrow_mut();
         if trace.shortage {
@@ -716,39 +728,73 @@ impl Backend for Fake {
         trace.next = next.wrapping_add(1);
         Ok(Some(next))
     }
-    fn install_port(&mut self, port: Port, word: u32) -> Result<(), Fault> {
+    fn install_port(&mut self, _: &mut (), port: Port, word: u32) -> Result<(), Fault> {
         self.act(Step::Install(port, word), Fault::Install)
     }
-    fn disable_port(&mut self, port: Port) -> Result<(), Fault> {
+    fn disable_port(&mut self, _: &mut (), port: Port) -> Result<(), Fault> {
         self.act(Step::Disable(port), Fault::Disable)
     }
-    fn port_drained(&mut self, port: Port) -> Result<bool, Fault> {
+    fn port_drained(&mut self, _: &mut (), port: Port) -> Result<bool, Fault> {
         self.act(Step::Drain(port), Fault::Drain)?;
         Ok(self.trace.borrow().drained)
     }
-    fn release_port(&mut self, port: Port) -> Result<(), Fault> {
+    fn release_port(&mut self, _: &mut (), port: Port) -> Result<(), Fault> {
         self.act(Step::Release(port), Fault::Release)
     }
-    fn next_terminal(&mut self) -> Result<Option<Terminal>, Fault> {
+    fn exchange(&mut self, _: &mut ()) -> Result<(), Fault> {
+        self.act(Step::Exchange, Fault::Exchange)
+    }
+    fn next_tx_record(&mut self, _: &mut ()) -> Result<TxRecord, Fault> {
         self.act(Step::Poll, Fault::Poll)?;
-        Ok(self.trace.borrow_mut().terminals.pop_front())
+        let mut trace = self.trace.borrow_mut();
+        if trace.nonterminals != 0 {
+            trace.nonterminals -= 1;
+            return Ok(TxRecord::Nonterminal);
+        }
+        Ok(trace
+            .terminals
+            .pop_front()
+            .map_or(TxRecord::Empty, TxRecord::Terminal))
     }
     fn next_rx_completion(&mut self) -> Result<Option<[u8; 16]>, Fault> {
         self.act(Step::Poll, Fault::Poll)?;
         Ok(self.trace.borrow_mut().rx_completions.pop_front())
     }
-    fn stop(&mut self) -> Result<(), Fault> {
+    fn stop(&mut self, _: &mut ()) -> Result<(), Fault> {
         self.act(Step::Stop, Fault::Stop)
     }
-    fn fenced(&mut self) -> Result<bool, Fault> {
+    fn fenced(&mut self, _: &mut ()) -> Result<bool, Fault> {
         self.act(Step::Fence, Fault::Fence)?;
         Ok(self.trace.borrow().fenced)
     }
-    fn release_all(&mut self) -> Result<(), Fault> {
+    fn release_all(&mut self, _: &mut ()) -> Result<(), Fault> {
         assert!(self.trace.borrow().fenced);
         self.act(Step::ReleaseAll, Fault::ReleaseAll)
     }
 }
+impl wireless_ath12k::ppe_direct_switch::RefillBackend<&'static str> for Fake {
+    fn allocate_tx(
+        &mut self,
+        offset: u16,
+        length: NonZeroU16,
+    ) -> Result<Option<TxBuffer<&'static str>>, Fault> {
+        let mut trace = self.trace.borrow_mut();
+        trace.events.push(Step::AllocateBuffer(offset, length));
+        if trace.allocation_error == Some(trace.allocated) {
+            return Err(Fault::Allocate);
+        }
+        if trace.allocated == trace.allocation_limit {
+            return Ok(None);
+        }
+        let address = 0x7000 + (trace.allocated as u64) * 0x1000;
+        trace.allocated += 1;
+        let mut packet = buffer(address, "allocated").map_err(|_| Fault::Allocate)?;
+        packet.offset = u32::from(offset);
+        packet.length = length;
+        Ok(Some(packet))
+    }
+}
+
 type Packet = &'static str;
 type TxSlots = Vec<Slot<TxBuffer<Packet>>>;
 type PortSlots = Vec<PortSlot>;
@@ -809,7 +855,7 @@ fn fixture(instance: NonZeroU64) -> Result<Fixture, String> {
 fn activate(owner: &mut TestOwner) -> Result<(), OperationError<Fault>> {
     let group = rx_group(BOOT, 0x20000).map_err(|_| OperationError::Local(Error::Geometry))?;
     owner.register(&group)?;
-    owner.start()
+    owner.start(&mut ())
 }
 
 fn vif(index: u8) -> VifTarget {
@@ -826,14 +872,14 @@ fn allocation_exhaustion_detach_and_stale_vp_reuse() -> Result<(), String> {
     assert_eq!(trace.borrow().events, [Step::Register, Step::Start(16, 32)]);
     let mut search_ports = Vec::new();
     for index in 0..8 {
-        let port = check(owner.attach(vif(index), PROFILE))?;
+        let port = check(owner.attach(&mut (), vif(index), PROFILE))?;
         assert_eq!(port.index(), index);
         assert_eq!(port.search(), Some(index));
         search_ports.push(port);
     }
     let count = trace.borrow().events.len();
     assert_eq!(
-        owner.attach(vif(8), PROFILE),
+        owner.attach(&mut (), vif(8), PROFILE),
         Err(OperationError::Local(Error::Full))
     );
     assert_eq!(trace.borrow().events.len(), count);
@@ -844,31 +890,34 @@ fn allocation_exhaustion_detach_and_stale_vp_reuse() -> Result<(), String> {
     };
     trace.borrow_mut().shortage = true;
     assert_eq!(
-        owner.attach(vif(8), no_search),
+        owner.attach(&mut (), vif(8), no_search),
         Err(OperationError::Local(Error::Full))
     );
     assert_eq!(owner.phase(), Phase::Running);
     trace.borrow_mut().shortage = false;
     for index in 8..32 {
-        assert_eq!(check(owner.attach(vif(index), no_search))?.index(), index);
+        assert_eq!(
+            check(owner.attach(&mut (), vif(index), no_search))?.index(),
+            index
+        );
     }
     assert_eq!(
-        owner.attach(vif(32), no_search),
+        owner.attach(&mut (), vif(32), no_search),
         Err(OperationError::Local(Error::Full))
     );
     let old = search_ports[3];
-    check(owner.detach(old))?;
+    check(owner.detach(&mut (), old))?;
     assert!(!owner.available(old));
-    assert!(!check(owner.poll_detach(old))?);
+    assert!(!check(owner.poll_detach(&mut (), old))?);
     assert_eq!(
-        owner.attach(vif(32), PROFILE),
+        owner.attach(&mut (), vif(32), PROFILE),
         Err(OperationError::Local(Error::Full))
     );
     trace.borrow_mut().drained = true;
-    assert!(check(owner.poll_detach(old))?);
+    assert!(check(owner.poll_detach(&mut (), old))?);
     assert_eq!(trace.borrow().events.last(), Some(&Step::Release(old)));
     trace.borrow_mut().next = old.ppe_vp(); // hardware reuses both identities
-    let fresh = check(owner.attach(old.vif(), PROFILE))?;
+    let fresh = check(owner.attach(&mut (), old.vif(), PROFILE))?;
     assert_eq!(
         (fresh.index(), fresh.search(), fresh.ppe_vp()),
         (old.index(), old.search(), old.ppe_vp())
@@ -877,25 +926,27 @@ fn allocation_exhaustion_detach_and_stale_vp_reuse() -> Result<(), String> {
     assert!(!owner.available(old));
     assert!(owner.available(fresh));
     assert_eq!(
-        owner.detach(old),
+        owner.detach(&mut (), old),
         Err(OperationError::Local(Error::Identity))
     );
     let mut owner = Some(owner);
     assert_eq!(
-        Owner::retire(&mut owner).err(),
+        Owner::retire(&mut owner, &mut ()).err(),
         Some(OperationError::Local(Error::Phase))
     );
     let current = owner.as_mut().ok_or("lost owner")?;
-    check(current.stop())?;
+    check(current.stop(&mut ()))?;
     assert!(!current.available(fresh));
-    assert!(!check(current.poll_fence())?);
+    assert!(!check(current.poll_fence(&mut ()))?);
     assert_eq!(
-        Owner::retire(&mut owner).err(),
+        Owner::retire(&mut owner, &mut ()).err(),
         Some(OperationError::Local(Error::Phase))
     );
     trace.borrow_mut().fenced = true;
-    assert!(check(owner.as_mut().ok_or("lost owner")?.poll_fence())?);
-    drop(check(Owner::retire(&mut owner))?);
+    assert!(check(
+        owner.as_mut().ok_or("lost owner")?.poll_fence(&mut ())
+    )?);
+    drop(check(Owner::retire(&mut owner, &mut ()))?);
     assert_eq!(trace.borrow().events.last(), Some(&Step::Drop));
     assert!(owner.is_none());
     Ok(())
@@ -912,6 +963,7 @@ fn partial_start_and_ambiguous_control_failures_retain_resources_until_fence() -
         Fault::Disable,
         Fault::Drain,
         Fault::Release,
+        Fault::Exchange,
         Fault::Poll,
         Fault::Stop,
         Fault::Fence,
@@ -922,22 +974,26 @@ fn partial_start_and_ambiguous_control_failures_retain_resources_until_fence() -
             Fault::Register | Fault::Start => activate(&mut owner),
             Fault::Allocate | Fault::Install => {
                 check(activate(&mut owner))?;
-                owner.attach(VIF, PROFILE).map(|_| ())
+                owner.attach(&mut (), VIF, PROFILE).map(|_| ())
             }
             Fault::Disable | Fault::Drain | Fault::Release => {
                 check(activate(&mut owner))?;
-                let port = check(owner.attach(VIF, PROFILE))?;
+                let port = check(owner.attach(&mut (), VIF, PROFILE))?;
                 if fault == Fault::Disable {
-                    owner.detach(port)
+                    owner.detach(&mut (), port)
                 } else {
-                    check(owner.detach(port))?;
+                    check(owner.detach(&mut (), port))?;
                     trace.borrow_mut().drained = true;
-                    owner.poll_detach(port).map(|_| ())
+                    owner.poll_detach(&mut (), port).map(|_| ())
                 }
+            }
+            Fault::Exchange => {
+                check(activate(&mut owner))?;
+                owner.exchange(&mut ())
             }
             Fault::Poll => {
                 check(activate(&mut owner))?;
-                owner.poll_tx().map(|_| ())
+                owner.poll_tx(&mut ()).map(|_| ())
             }
             Fault::Space | Fault::Stage | Fault::Publish | Fault::ReleaseAll => {
                 return Err("retirement fault belongs to the fenced case".into());
@@ -945,32 +1001,32 @@ fn partial_start_and_ambiguous_control_failures_retain_resources_until_fence() -
             Fault::Stop | Fault::Fence => {
                 check(activate(&mut owner))?;
                 if fault == Fault::Stop {
-                    owner.stop()
+                    owner.stop(&mut ())
                 } else {
-                    check(owner.stop())?;
-                    owner.poll_fence().map(|_| ())
+                    check(owner.stop(&mut ()))?;
+                    owner.poll_fence(&mut ()).map(|_| ())
                 }
             }
         };
         assert_eq!(outcome, Err(OperationError::Backend(fault)));
         assert_eq!(owner.phase(), Phase::Faulted);
         assert_eq!(
-            owner.attach(VIF, PROFILE),
+            owner.attach(&mut (), VIF, PROFILE),
             Err(OperationError::Local(Error::Phase))
         );
         let mut owner = Some(owner);
         assert_eq!(
-            Owner::retire(&mut owner).err(),
+            Owner::retire(&mut owner, &mut ()).err(),
             Some(OperationError::Local(Error::Phase))
         );
         assert!(!trace.borrow().events.contains(&Step::Drop));
         trace.borrow_mut().fault = None;
         let current = owner.as_mut().ok_or("lost uncertain DMA owner")?;
-        check(current.stop())?;
-        assert!(!check(current.poll_fence())?);
+        check(current.stop(&mut ()))?;
+        assert!(!check(current.poll_fence(&mut ()))?);
         trace.borrow_mut().fenced = true;
-        assert!(check(current.poll_fence())?);
-        drop(check(Owner::retire(&mut owner))?);
+        assert!(check(current.poll_fence(&mut ()))?);
+        drop(check(Owner::retire(&mut owner, &mut ()))?);
         assert_eq!(trace.borrow().events.last(), Some(&Step::Drop));
     }
     let (mut owner, trace) = fixture(NonZeroU64::MIN)?;
@@ -981,10 +1037,10 @@ fn partial_start_and_ambiguous_control_failures_retain_resources_until_fence() -
     );
     assert_eq!(owner.phase(), Phase::Faulted);
     assert_eq!(trace.borrow().events, [Step::Register]);
-    check(owner.stop())?;
+    check(owner.stop(&mut ()))?;
     trace.borrow_mut().fenced = true;
-    assert!(check(owner.poll_fence())?);
-    drop(check(Owner::retire(&mut Some(owner)))?);
+    assert!(check(owner.poll_fence(&mut ()))?);
+    drop(check(Owner::retire(&mut Some(owner), &mut ()))?);
     assert_eq!(trace.borrow().events.last(), Some(&Step::Drop));
     let (owner, trace) = fixture(NonZeroU64::MIN)?;
     drop(owner);
@@ -1078,11 +1134,14 @@ fn global_prefill_precedes_start_and_publishes_one_exact_batch() -> Result<(), S
         owner.refill_tx(&mut inputs),
         Err(OperationError::Local(Error::Phase))
     );
-    assert_eq!(owner.start(), Err(OperationError::Local(Error::Phase)));
+    assert_eq!(
+        owner.start(&mut ()),
+        Err(OperationError::Local(Error::Phase))
+    );
     check(owner.register(&rx_group(BOOT, 0x20000)?))?;
     assert_eq!(owner.phase(), Phase::Registered);
     assert_eq!(
-        owner.attach(VIF, PROFILE),
+        owner.attach(&mut (), VIF, PROFILE),
         Err(OperationError::Local(Error::Phase))
     );
     trace.borrow_mut().refill_limit = 2;
@@ -1104,36 +1163,38 @@ fn global_prefill_precedes_start_and_publishes_one_exact_batch() -> Result<(), S
             Step::Publish(2),
         ]
     );
-    check(owner.start())?;
+    check(owner.start(&mut ()))?;
     assert_eq!(trace.borrow().events.last(), Some(&Step::Start(16, 32)));
     // A port can be attached and drained while unassigned RXFILL buffers
     // are still outstanding. Its route-specific fence remains mandatory.
-    let port = check(owner.attach(VIF, PROFILE))?;
-    check(owner.detach(port))?;
-    assert!(!check(owner.poll_detach(port))?);
+    let port = check(owner.attach(&mut (), VIF, PROFILE))?;
+    check(owner.detach(&mut (), port))?;
+    assert!(!check(owner.poll_detach(&mut (), port))?);
     trace.borrow_mut().drained = true;
-    assert!(check(owner.poll_detach(port))?);
+    assert!(check(owner.poll_detach(&mut (), port))?);
     assert_eq!(owner.tx_free(), capacity - 2);
     trace
         .borrow_mut()
         .terminals
         .push_back(terminal(entries[0], false)?);
-    let complete = check(owner.poll_tx())?.ok_or("completion")?;
+    let TxPoll::Completed(complete) = check(owner.poll_tx(&mut ()))? else {
+        return Err("missing completion".into());
+    };
     let mut receipt = Some(complete.finish(|packet| assert_eq!(packet.owner.owner, "first")));
     check(owner.finish_packet(&mut receipt))?;
-    assert!(check(owner.poll_tx())?.is_none());
-    check(owner.stop())?;
+    assert!(matches!(check(owner.poll_tx(&mut ()))?, TxPoll::Empty));
+    check(owner.stop(&mut ()))?;
     assert_eq!(
         owner.drain_tx(DrainMode::Restart, |_| {}),
         Err(cookie_pool::Error::Inactive)
     );
     trace.borrow_mut().fenced = true;
-    assert!(check(owner.poll_fence())?);
+    assert!(check(owner.poll_fence(&mut ()))?);
     let mut drained = Vec::new();
     check(owner.drain_tx(DrainMode::Restart, |packet| drained.push(packet.owner)))?;
     assert_eq!(drained, ["second"]);
     assert_eq!(owner.tx_free(), capacity);
-    drop(check(Owner::retire(&mut Some(owner)))?);
+    drop(check(Owner::retire(&mut Some(owner), &mut ()))?);
     Ok(())
 }
 
@@ -1168,10 +1229,10 @@ fn invalid_refill_batch_leaves_every_input_unpublished() -> Result<(), String> {
         assert_eq!(staged(&trace), [] as [RefillEntry; 0]);
         assert_eq!(owner.phase(), Phase::Registered);
     }
-    check(owner.stop())?;
+    check(owner.stop(&mut ()))?;
     trace.borrow_mut().fenced = true;
-    assert!(check(owner.poll_fence())?);
-    drop(check(Owner::retire(&mut Some(owner)))?);
+    assert!(check(owner.poll_fence(&mut ()))?);
+    drop(check(Owner::retire(&mut Some(owner), &mut ()))?);
     Ok(())
 }
 
@@ -1205,13 +1266,13 @@ fn uncertain_refill_retains_exact_consumed_prefix_until_scoped_fence() -> Result
             Err(cookie_pool::Error::Inactive)
         );
         trace.borrow_mut().fault = None;
-        check(owner.stop())?;
+        check(owner.stop(&mut ()))?;
         trace.borrow_mut().fenced = true;
-        assert!(check(owner.poll_fence())?);
+        assert!(check(owner.poll_fence(&mut ()))?);
         let mut drained = Vec::new();
         check(owner.drain_tx(DrainMode::Restart, |packet| drained.push(packet.owner)))?;
         assert_eq!(drained, ["first", "second"][..consumed]);
-        drop(check(Owner::retire(&mut Some(owner)))?);
+        drop(check(Owner::retire(&mut Some(owner), &mut ()))?);
     }
     Ok(())
 }
@@ -1238,19 +1299,19 @@ fn inconsistent_terminal_closes_admission_and_retains_original_packet() -> Resul
         };
         trace.borrow_mut().terminals.push_back(terminal);
         assert!(
-            matches!(owner.poll_tx(), Err(OperationError::Ownership(error))
+            matches!(owner.poll_tx(&mut ()), Err(OperationError::Ownership(error))
             if error == if internal_error { cookie_pool::Error::OwnerUnavailable }
             else { cookie_pool::Error::NotPublished })
         );
         assert_eq!(owner.phase(), Phase::Faulted);
         assert_eq!(owner.tx_free(), capacity - 1);
-        check(owner.stop())?;
+        check(owner.stop(&mut ()))?;
         trace.borrow_mut().fenced = true;
-        assert!(check(owner.poll_fence())?);
+        assert!(check(owner.poll_fence(&mut ()))?);
         let mut drained = Vec::new();
         check(owner.drain_tx(DrainMode::Restart, |packet| drained.push(packet.owner)))?;
         assert_eq!(drained, ["retained"]);
-        drop(check(Owner::retire(&mut Some(owner)))?);
+        drop(check(Owner::retire(&mut Some(owner), &mut ()))?);
     }
     Ok(())
 }
@@ -1262,13 +1323,13 @@ fn restart_drains_unused_prefill_without_recreating_cookie_epoch() -> Result<(),
     let mut batch = [Some(buffer(0x7000, "unused")?)];
     assert_eq!(check(owner.refill_tx(&mut batch))?, 1);
     let first = staged(&trace)[0];
-    check(owner.stop())?;
+    check(owner.stop(&mut ()))?;
     trace.borrow_mut().fenced = true;
-    assert!(check(owner.poll_fence())?);
+    assert!(check(owner.poll_fence(&mut ()))?);
     let mut drained = Vec::new();
     check(owner.drain_tx(DrainMode::Restart, |packet| drained.push(packet.owner)))?;
     assert_eq!(drained, ["unused"]);
-    let retired = check(Owner::retire(&mut Some(owner)))?;
+    let retired = check(Owner::retire(&mut Some(owner), &mut ()))?;
     let mut backend = Some(retired.backend);
     let mut tx = Some(retired.tx);
     let mut ports = Some(retired.ports);
@@ -1289,12 +1350,14 @@ fn restart_drains_unused_prefill_without_recreating_cookie_epoch() -> Result<(),
         .borrow_mut()
         .terminals
         .push_back(terminal(second, false)?);
-    let complete = check(next.poll_tx())?.ok_or("completion")?;
+    let TxPoll::Completed(complete) = check(next.poll_tx(&mut ()))? else {
+        return Err("missing completion".into());
+    };
     let mut receipt = Some(complete.finish(|packet| assert_eq!(packet.owner.owner, "next")));
     check(next.finish_packet(&mut receipt))?;
-    check(next.stop())?;
-    assert!(check(next.poll_fence())?);
-    drop(check(Owner::retire(&mut Some(next)))?);
+    check(next.stop(&mut ()))?;
+    assert!(check(next.poll_fence(&mut ()))?);
+    drop(check(Owner::retire(&mut Some(next), &mut ()))?);
     Ok(())
 }
 
@@ -1312,10 +1375,12 @@ fn reset_drain_joins_unclaimed_packets_without_discarding_deferred_cleanup() -> 
         .borrow_mut()
         .terminals
         .push_back(terminal(entry, false)?);
-    let complete = check(owner.poll_tx())?.ok_or("completion")?;
-    check(owner.stop())?;
+    let TxPoll::Completed(complete) = check(owner.poll_tx(&mut ()))? else {
+        return Err("missing completion".into());
+    };
+    check(owner.stop(&mut ()))?;
     trace.borrow_mut().fenced = true;
-    assert!(check(owner.poll_fence())?);
+    assert!(check(owner.poll_fence(&mut ()))?);
     let reset = check(quiescence::fenced_group(&[BOOT, PARTNER]))?;
     let stale = check(quiescence::fenced(OLD))?;
     assert_eq!(
@@ -1330,7 +1395,7 @@ fn reset_drain_joins_unclaimed_packets_without_discarding_deferred_cleanup() -> 
     assert_eq!(drained, ["reset"]);
     let mut owner = Some(owner);
     assert_eq!(
-        Owner::retire(&mut owner).err(),
+        Owner::retire(&mut owner, &mut ()).err(),
         Some(OperationError::Local(Error::Phase))
     );
     assert!(!trace.borrow().events.contains(&Step::ReleaseAll));
@@ -1342,13 +1407,13 @@ fn reset_drain_joins_unclaimed_packets_without_discarding_deferred_cleanup() -> 
     assert!(receipt.is_none());
     trace.borrow_mut().fault = Some(Fault::ReleaseAll);
     assert_eq!(
-        Owner::retire(&mut owner).err(),
+        Owner::retire(&mut owner, &mut ()).err(),
         Some(OperationError::Backend(Fault::ReleaseAll))
     );
     assert_eq!(owner.as_ref().ok_or("fenced owner")?.phase(), Phase::Fenced);
     assert!(!trace.borrow().events.contains(&Step::Drop));
     trace.borrow_mut().fault = None;
-    let retired = check(Owner::retire(&mut owner))?;
+    let retired = check(Owner::retire(&mut owner, &mut ()))?;
     let mut backend = Some(retired.backend);
     let mut tx = Some(retired.tx);
     let mut ports = Some(retired.ports);
@@ -1377,18 +1442,18 @@ fn reset_drain_joins_unclaimed_packets_without_discarding_deferred_cleanup() -> 
 #[test]
 fn stop_before_registration_requires_no_backend_fence_or_release() -> Result<(), String> {
     let (mut owner, trace) = fixture(NonZeroU64::MIN)?;
-    check(owner.stop())?;
+    check(owner.stop(&mut ()))?;
     assert_eq!(owner.phase(), Phase::Closed);
-    assert!(check(owner.poll_fence())?);
+    assert!(check(owner.poll_fence(&mut ()))?);
     assert_eq!(
         owner.register(&rx_group(BOOT, 0x20000)?),
         Err(OperationError::Local(Error::Phase))
     );
     assert_eq!(trace.borrow().events, [] as [Step; 0]);
-    drop(check(Owner::retire(&mut Some(owner)))?);
+    drop(check(Owner::retire(&mut Some(owner), &mut ()))?);
     assert_eq!(trace.borrow().events, [Step::Drop]);
     let (mut owner, trace) = fixture(NonZeroU64::MIN)?;
-    check(owner.stop())?;
+    check(owner.stop(&mut ()))?;
     drop(owner);
     assert_eq!(trace.borrow().events, [Step::Drop]);
     Ok(())
@@ -1507,18 +1572,18 @@ fn edma_converted_identity_returns_partner_page_and_joins_cleanup() -> Result<()
     assert_eq!(returned.identity().cookie.raw(), 21 << 9);
     assert_eq!(local.free(), 511);
     assert_eq!(partner.free(), 512);
-    check(owner.stop())?;
+    check(owner.stop(&mut ()))?;
     trace.borrow_mut().fenced = true;
-    assert!(check(owner.poll_fence())?);
+    assert!(check(owner.poll_fence(&mut ()))?);
     let mut owner = Some(owner);
     assert_eq!(
-        Owner::retire(&mut owner).err(),
+        Owner::retire(&mut owner, &mut ()).err(),
         Some(OperationError::Local(Error::Phase))
     );
     let mut receipt = Some(returned.finish(|buffer| assert_eq!(buffer.into_owner(), "partner")));
     check(owner.as_mut().ok_or("owner")?.finish_packet(&mut receipt))?;
     assert!(receipt.is_none());
-    drop(check(Owner::retire(&mut owner))?);
+    drop(check(Owner::retire(&mut owner, &mut ()))?);
 
     // The local page was untouched. Retire only using its original
     // WLAN quiescence proof, not a partner's EDMA completion.
@@ -1553,12 +1618,12 @@ fn edma_completion_rejects_nonshared_or_foreign_mappings() -> Result<(), String>
         );
         assert_eq!(owner.phase(), Phase::Faulted);
         assert_eq!(partner.free(), 511);
-        check(owner.stop())?;
+        check(owner.stop(&mut ()))?;
         trace.borrow_mut().fenced = true;
-        assert!(check(owner.poll_fence())?);
+        assert!(check(owner.poll_fence(&mut ()))?);
         let mut owner = Some(owner);
         assert_eq!(
-            Owner::retire(&mut owner).err(),
+            Owner::retire(&mut owner, &mut ()).err(),
             Some(OperationError::Local(Error::Phase))
         );
         let recovery = check(quiescence::fenced_group(&[BOOT, PARTNER]))?;
@@ -1578,7 +1643,7 @@ fn edma_completion_rejects_nonshared_or_foreign_mappings() -> Result<(), String>
         ))?;
         assert_eq!(confirm_group(owner_ref, &[BOOT]), Err(Error::Identity));
         check(confirm_group(owner_ref, &[BOOT, PARTNER]))?;
-        drop(check(Owner::retire(&mut owner))?);
+        drop(check(Owner::retire(&mut owner, &mut ()))?);
     }
     Ok(())
 }
@@ -1613,19 +1678,19 @@ fn edma_conversion_is_not_a_raw_cookie_or_unaligned_identity() -> Result<(), Str
         assert_eq!(result.err(), Some(OperationError::RxRoute(error)));
         assert!(!called);
         assert_eq!(owner.phase(), Phase::Faulted);
-        check(owner.stop())?;
+        check(owner.stop(&mut ()))?;
         trace.borrow_mut().fenced = true;
-        assert!(check(owner.poll_fence())?);
+        assert!(check(owner.poll_fence(&mut ()))?);
         let mut owner = Some(owner);
         assert_eq!(
-            Owner::retire(&mut owner).err(),
+            Owner::retire(&mut owner, &mut ()).err(),
             Some(OperationError::Local(Error::Phase))
         );
         check(confirm_group(
             owner.as_mut().ok_or("owner")?,
             &[BOOT, PARTNER],
         ))?;
-        drop(check(Owner::retire(&mut owner))?);
+        drop(check(Owner::retire(&mut owner, &mut ()))?);
     }
     Ok(())
 }
@@ -1661,10 +1726,10 @@ fn edma_registration_and_poll_reject_foreign_or_wide_group_before_hardware_acces
         );
         assert_eq!(trace.borrow().rx_completions.len(), 1);
         assert_eq!(owner.phase(), Phase::Running);
-        check(owner.stop())?;
+        check(owner.stop(&mut ()))?;
         trace.borrow_mut().fenced = true;
-        assert!(check(owner.poll_fence())?);
-        drop(check(Owner::retire(&mut Some(owner)))?);
+        assert!(check(owner.poll_fence(&mut ()))?);
+        drop(check(Owner::retire(&mut Some(owner), &mut ()))?);
     }
     Ok(())
 }
@@ -1685,12 +1750,14 @@ fn group_fence_requires_physical_exclusion_and_prevents_scoped_restart() -> Resu
         .borrow_mut()
         .terminals
         .push_back(terminal(entry, false)?);
-    let complete = check(owner.poll_tx())?.ok_or("completion")?;
-    check(owner.stop())?;
-    assert!(!check(owner.poll_fence())?);
+    let TxPoll::Completed(complete) = check(owner.poll_tx(&mut ()))? else {
+        return Err("missing completion".into());
+    };
+    check(owner.stop(&mut ()))?;
+    assert!(!check(owner.poll_fence(&mut ()))?);
     assert_eq!(owner.seal_group(proof).err(), Some(Error::Phase));
     trace.borrow_mut().fenced = true;
-    assert!(check(owner.poll_fence())?);
+    assert!(check(owner.poll_fence(&mut ()))?);
     // A held completion still owns a dual-mapped packet. It must join first.
     assert_eq!(owner.seal_group(proof).err(), Some(Error::Phase));
     let mut cleaned = Some(complete.finish(|packet| assert_eq!(packet.owner.owner, "return")));
@@ -1706,7 +1773,7 @@ fn group_fence_requires_physical_exclusion_and_prevents_scoped_restart() -> Resu
         Err(wireless_ath12k::cookie_pool::Error::Inactive)
     );
     check(owner.drain_tx(DrainMode::Reset(proof), |_| {}))?;
-    let retired = check(Owner::retire(&mut Some(owner)))?;
+    let retired = check(Owner::retire(&mut Some(owner), &mut ()))?;
     let mut backend = Some(retired.backend);
     let mut tx = Some(retired.tx);
     let mut ports = Some(retired.ports);
@@ -1731,12 +1798,12 @@ fn unowned_pool_seals_original_group_after_never_registered_or_scoped_retirement
         let (mut owner, trace) = fixture(NonZeroU64::MIN)?;
         if registered {
             check(activate(&mut owner))?;
-            check(owner.stop())?;
+            check(owner.stop(&mut ()))?;
             trace.borrow_mut().fenced = true;
-            assert!(check(owner.poll_fence())?);
+            assert!(check(owner.poll_fence(&mut ()))?);
             check(owner.drain_tx(DrainMode::Restart, |_| {}))?;
         }
-        let retired = check(Owner::retire(&mut Some(owner)))?;
+        let retired = check(Owner::retire(&mut Some(owner), &mut ()))?;
         let mut tx = Some(retired.tx);
         let mut backend = Some(retired.backend);
         let mut ports = Some(retired.ports);
@@ -1778,7 +1845,7 @@ fn never_registered_group_node_can_seal_without_touching_hardware() -> Result<()
     assert_eq!(owner.phase(), Phase::Closed);
     assert!(owner.register(&rx_group(BOOT, 0x20000)?).is_err());
     assert_eq!(trace.borrow().events, [] as [Step; 0]);
-    let retired = check(Owner::retire(&mut Some(owner)))?;
+    let retired = check(Owner::retire(&mut Some(owner), &mut ()))?;
     let mut backend = Some(retired.backend);
     let mut tx = Some(retired.tx);
     let mut ports = Some(retired.ports);
@@ -1841,7 +1908,7 @@ fn group_release(
 fn returned_pool_cannot_reenter_a_retired_group() -> Result<(), String> {
     // Includes a pool which was allocated but never exposed to hardware.
     let (owner, _) = fixture(NonZeroU64::MIN)?;
-    let retired = check(Owner::retire(&mut Some(owner)))?;
+    let retired = check(Owner::retire(&mut Some(owner), &mut ()))?;
     let mut tx = Some(retired.tx);
     let mut backend = Some(retired.backend);
     let mut ports = Some(retired.ports);
@@ -1903,30 +1970,30 @@ fn shared_rx_mapping_must_match_exact_window_and_domain() -> Result<(), String> 
 fn rejects_duplicate_vdev_until_fenced_and_physical_port_reply() -> Result<(), String> {
     let (mut owner, trace) = fixture(NonZeroU64::MIN)?;
     check(activate(&mut owner))?;
-    let port = check(owner.attach(VIF, PROFILE))?;
+    let port = check(owner.attach(&mut (), VIF, PROFILE))?;
     let replacement = VifTarget {
         incarnation: NonZeroU64::MAX,
         ..VIF
     };
     let count = trace.borrow().events.len();
     assert_eq!(
-        owner.attach(replacement, PROFILE),
+        owner.attach(&mut (), replacement, PROFILE),
         Err(OperationError::Local(Error::Identity))
     );
     assert_eq!(trace.borrow().events.len(), count);
-    check(owner.detach(port))?;
+    check(owner.detach(&mut (), port))?;
     let count = trace.borrow().events.len();
     assert_eq!(
-        owner.attach(replacement, PROFILE),
+        owner.attach(&mut (), replacement, PROFILE),
         Err(OperationError::Local(Error::Identity))
     );
     assert_eq!(trace.borrow().events.len(), count);
     trace.borrow_mut().drained = true;
-    assert!(check(owner.poll_detach(port))?);
-    check(owner.attach(replacement, PROFILE))?;
+    assert!(check(owner.poll_detach(&mut (), port))?);
+    check(owner.attach(&mut (), replacement, PROFILE))?;
     trace.borrow_mut().next = 63;
     assert_eq!(
-        owner.attach(vif(33), PROFILE),
+        owner.attach(&mut (), vif(33), PROFILE),
         Err(OperationError::Local(Error::Identity))
     );
     assert_eq!(owner.phase(), Phase::Faulted);
@@ -2028,8 +2095,8 @@ mod local_registers {
     fn exact_slot_fields_ast_and_fenced_restore() -> Result<(), String> {
         let (mut owner, trace) = fixture(NonZeroU64::MIN)?;
         check(activate(&mut owner))?;
-        let first = check(owner.attach(VIF, PROFILE))?;
-        let second = check(owner.attach(vif(22), PROFILE))?;
+        let first = check(owner.attach(&mut (), VIF, PROFILE))?;
+        let second = check(owner.attach(&mut (), vif(22), PROFILE))?;
         let mut io = IoFixture::seed();
         let original = io.registers.clone();
         let mut slots = slots();
@@ -2056,11 +2123,11 @@ mod local_registers {
 
         // Only the exact original fenced incarnation can restore its slot.
         check(local::restore(&mut slots, &mut io, first))?;
-        check(owner.detach(first))?;
+        check(owner.detach(&mut (), first))?;
         trace.borrow_mut().drained = true;
-        assert!(check(owner.poll_detach(first))?);
+        assert!(check(owner.poll_detach(&mut (), first))?);
         trace.borrow_mut().next = first.ppe_vp();
-        let fresh = check(owner.attach(first.vif(), PROFILE))?;
+        let fresh = check(owner.attach(&mut (), first.vif(), PROFILE))?;
         check(local::install(&mut slots, &mut io, fresh, first_word))?;
         let accesses = io.accesses;
         assert_eq!(
@@ -2082,7 +2149,7 @@ mod local_registers {
     fn partial_register_programming_retains_exact_restore_obligation() -> Result<(), String> {
         let (mut owner, _) = fixture(NonZeroU64::MIN)?;
         check(activate(&mut owner))?;
-        let port = check(owner.attach(VIF, PROFILE))?;
+        let port = check(owner.attach(&mut (), VIF, PROFILE))?;
         let word = check(PROFILE.word(port.vif(), port.ppe_vp(), port.search()))?;
         for step in 0..8 {
             for failure in [Failure::Before, Failure::After, Failure::Lost] {
@@ -2122,7 +2189,7 @@ mod local_registers {
     fn ambiguous_ast_update_blocks_further_programming_until_restore() -> Result<(), String> {
         let (mut owner, _) = fixture(NonZeroU64::MIN)?;
         check(activate(&mut owner))?;
-        let port = check(owner.attach(VIF, PROFILE))?;
+        let port = check(owner.attach(&mut (), VIF, PROFILE))?;
         let word = check(PROFILE.word(port.vif(), port.ppe_vp(), port.search()))?;
         let ast = check(local::AstOverride::new(0x4567, 12))?;
         for step in 0..4 {
@@ -2143,4 +2210,115 @@ mod local_registers {
         }
         Ok(())
     }
+}
+
+#[test]
+fn allocated_refill_uses_original_capacity_and_publishes_clean_shortage_prefix()
+-> Result<(), String> {
+    let (mut owner, trace) = fixture(NonZeroU64::MIN)?;
+    check(owner.register(&rx_group(BOOT, 0x20000)?))?;
+    let capacity = owner.tx_free();
+    let mut scratch = [None, None, None, None];
+    let length = NonZeroU16::new(382).ok_or("length")?;
+    trace.borrow_mut().refill_limit = 3;
+    trace.borrow_mut().allocation_limit = 2;
+    let progress = check(owner.replenish(&mut scratch, 130, length))?;
+    assert_eq!((progress.offered, progress.published), (3, 2));
+    assert!(progress.shortage());
+    assert!(scratch.iter().all(Option::is_none));
+    assert_eq!(owner.tx_free(), capacity - 2);
+    let entries = staged(&trace);
+    assert_eq!(
+        trace.borrow().events,
+        [
+            Step::Register,
+            Step::Space(4),
+            Step::AllocateBuffer(130, length),
+            Step::AllocateBuffer(130, length),
+            Step::AllocateBuffer(130, length),
+            Step::Stage(0, entries[0]),
+            Step::Stage(1, entries[1]),
+            Step::Publish(2),
+        ]
+    );
+    check(owner.start(&mut ()))?;
+    check(owner.exchange(&mut ()))?;
+    trace.borrow_mut().refill_limit = 0;
+    let before = trace.borrow().allocated;
+    let progress = check(owner.replenish(&mut scratch, 130, length))?;
+    assert_eq!((progress.offered, progress.published), (0, 0));
+    assert!(!progress.shortage());
+    assert_eq!(trace.borrow().allocated, before);
+    check(owner.stop(&mut ()))?;
+    trace.borrow_mut().fenced = true;
+    assert!(check(owner.poll_fence(&mut ()))?);
+    check(owner.drain_tx(DrainMode::Restart, drop))?;
+    drop(check(Owner::retire(&mut Some(owner), &mut ()))?);
+    Ok(())
+}
+
+#[test]
+fn allocated_refill_error_preserves_private_scratch_and_published_owners() -> Result<(), String> {
+    let (mut owner, trace) = fixture(NonZeroU64::MIN)?;
+    check(owner.register(&rx_group(BOOT, 0x20000)?))?;
+    let capacity = owner.tx_free();
+    let length = NonZeroU16::new(382).ok_or("length")?;
+    let mut scratch = [Some(buffer(0x7000, "private")?), None];
+    let before = trace.borrow().events.len();
+    assert_eq!(
+        owner.replenish(&mut scratch, 130, length),
+        Err(OperationError::Local(Error::Storage))
+    );
+    assert_eq!(trace.borrow().events.len(), before);
+    scratch[0] = None;
+    trace.borrow_mut().allocation_error = Some(1);
+    assert_eq!(
+        owner.replenish(&mut scratch, 130, length),
+        Err(OperationError::Backend(Fault::Allocate))
+    );
+    assert!(scratch[0].is_some() && scratch[1].is_none());
+    assert_eq!(owner.tx_free(), capacity);
+    assert!(staged(&trace).is_empty());
+    assert_eq!(owner.phase(), Phase::Faulted);
+    check(owner.stop(&mut ()))?;
+    trace.borrow_mut().fenced = true;
+    assert!(check(owner.poll_fence(&mut ()))?);
+    drop(check(Owner::retire(&mut Some(owner), &mut ()))?);
+    Ok(())
+}
+
+#[test]
+fn nonterminal_records_are_bounded_work_without_packet_transfer() -> Result<(), String> {
+    let (mut owner, trace) = fixture(NonZeroU64::MIN)?;
+    check(activate(&mut owner))?;
+    let capacity = owner.tx_free();
+    let mut batch = [Some(buffer(0x7000, "original")?)];
+    assert_eq!(check(owner.refill_tx(&mut batch))?, 1);
+    let entry = staged(&trace)[0];
+    trace.borrow_mut().nonterminals = 3;
+    trace
+        .borrow_mut()
+        .terminals
+        .push_back(terminal(entry, false)?);
+    for remaining in (0..3).rev() {
+        assert!(matches!(
+            check(owner.poll_tx(&mut ()))?,
+            TxPoll::Nonterminal
+        ));
+        assert_eq!(trace.borrow().nonterminals, remaining);
+        assert_eq!(trace.borrow().terminals.len(), 1);
+        assert_eq!(owner.tx_free(), capacity - 1);
+    }
+    let TxPoll::Completed(complete) = check(owner.poll_tx(&mut ()))? else {
+        return Err("missing original terminal".into());
+    };
+    let mut receipt = Some(complete.finish(|packet| assert_eq!(packet.owner.owner, "original")));
+    check(owner.finish_packet(&mut receipt))?;
+    assert_eq!(owner.tx_free(), capacity);
+    assert!(matches!(check(owner.poll_tx(&mut ()))?, TxPoll::Empty));
+    check(owner.stop(&mut ()))?;
+    trace.borrow_mut().fenced = true;
+    assert!(check(owner.poll_fence(&mut ()))?);
+    drop(check(Owner::retire(&mut Some(owner), &mut ()))?);
+    Ok(())
 }

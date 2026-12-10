@@ -176,6 +176,11 @@ impl AsRef<[ConversionPage]> for Pages {
 pub(crate) struct OwnedDirectory(Arc<Directory<Pages>>);
 
 impl OwnedDirectory {
+    /// Exact immutable directory identity, not merely equal page numbers.
+    pub(super) fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     fn new(boot: BootIdentity, pages: KVVec<ConversionPage>) -> Result<Self> {
         let directory = Directory::new(boot, Pages(pages)).map_err(|_| EINVAL)?;
         Ok(Self(Arc::new(directory, GFP_KERNEL)?))

@@ -16,6 +16,7 @@ use super::{
     irq::IrqSave,
     monitor_dma, monitor_skb, napi,
     packets::{self, RxClaims, RxPacket},
+    page_pool::ppe_provider::runtime as ppe_runtime,
     spt,
     tx_skb::{self, Tcl},
 };
@@ -31,7 +32,7 @@ use wireless_ath12k::{
     dp_irq,
     dp_service::{self, Group, Pending, Progress, Work, WorkError},
     platform_lifecycle::{
-        Admission, AdmissionError, DevicesDrained, GroupDrained, MAX_DEVICES, Quiesced,
+        Activity, Admission, AdmissionError, DevicesDrained, GroupDrained, MAX_DEVICES, Quiesced,
     },
     ppe_direct_switch, reo, ring_io, rx_compact, rx_exception, rx_fragment,
     rx_link::{self, ReturnRequest},
@@ -79,6 +80,28 @@ fn with<T, R>(slot: &Slot<T>, action: impl FnOnce(&mut T) -> Result<R>) -> Resul
 
 fn four<T>() -> Result<[Slot<T>; 4]> {
     Ok([slot()?, slot()?, slot()?, slot()?])
+}
+
+/// A serialized PPE service pass holds this exact group's admission
+/// through completion claim, DMA cleanup and refill. No caller can reap
+/// a shared page through a different group or outside this guard.
+pub(super) struct PpeActivity<'a> {
+    pools: &'a Pools,
+    _activity: Activity<'a>,
+}
+
+impl PpeActivity<'_> {
+    pub(super) fn poll<B, T, S, P>(
+        &self,
+        owner: &mut ppe_direct_switch::Owner<B, T, S, P>,
+    ) -> Result<bool>
+    where
+        B: ppe_direct_switch::Backend,
+        S: cookie_pool::Storage<ppe_direct_switch::TxBuffer<T>>,
+        P: ppe_direct_switch::PortStorage,
+    {
+        self.pools.poll_ppe(owner)
+    }
 }
 
 /// Partial startup ownership lives in the group before any ring claim.
@@ -229,24 +252,30 @@ impl Pools {
         Ok(device)
     }
 
+    /// One process-context PPE pass shares the group's original callback
+    /// admission. Recovery joins this guard before any physical fence.
+    pub(super) fn enter_ppe(&self) -> Result<Option<PpeActivity<'_>>> {
+        match self.admission.enter() {
+            Ok(activity) => Ok(Some(PpeActivity {
+                pools: self,
+                _activity: activity,
+            })),
+            Err(AdmissionError::Closed) => Ok(None),
+            Err(_) => Err(EOVERFLOW),
+        }
+    }
+
     /// Reap one terminal EDMA record through the original radio's claim
     /// authority. Dropping the original concrete page owner retires both
     /// DMA maps before recycling; no host RX event is fabricated. Group admission
     /// covers the claim, recycling, and completion accounting together.
-    pub(super) fn poll_ppe<B, T, S, P>(
-        &self,
-        owner: &mut ppe_direct_switch::Owner<B, T, S, P>,
-    ) -> Result<bool>
+    fn poll_ppe<B, T, S, P>(&self, owner: &mut ppe_direct_switch::Owner<B, T, S, P>) -> Result<bool>
     where
         B: ppe_direct_switch::Backend,
         S: cookie_pool::Storage<ppe_direct_switch::TxBuffer<T>>,
         P: ppe_direct_switch::PortStorage,
     {
-        let _activity = match self.admission.enter() {
-            Ok(activity) => activity,
-            Err(AdmissionError::Closed) => return Ok(false),
-            Err(_) => return Err(EOVERFLOW),
-        };
+        // The entire enclosing PPE service pass holds enter_ppe().
         let reaped = owner
             .poll_rx(&*self.routing, |completion| {
                 self.device(completion.origin())
@@ -468,6 +497,7 @@ impl Reinject {
 /// whose earlier armed owners can disappear on error.
 pub(crate) struct RadioOwners<T> {
     device: Option<Arc<tx_skb::Device>>,
+    ppe: Option<KBox<ppe_runtime::Node>>,
     tx: Option<KBox<packets::Tx<T>>>,
     tcl: [Option<KBox<Tcl>>; 4],
     tx_rings: [Option<KBox<TxRing<T>>>; 4],
@@ -485,6 +515,7 @@ impl<T> RadioOwners<T> {
         Ok(KBox::new(
             Self {
                 device: None,
+                ppe: None,
                 tx: None,
                 tcl: [const { None }; 4],
                 tx_rings: [const { None }; 4],
@@ -965,6 +996,42 @@ impl<P: super::htc::Protocol> Runtime<P> {
         }
     }
 
+    /// Transfer the qualified node to the existing heap-retained HIF
+    /// runtime before any PPE-specific fallible resource preparation.
+    pub(super) fn issue_ppe(
+        &mut self,
+        group: &mut super::datapath_group::Group,
+        boot: BootIdentity,
+        instance: core::num::NonZeroU64,
+    ) -> Result {
+        if self.pending.ppe.is_some() || self.started {
+            return Err(EBUSY);
+        }
+        self.pending.ppe = Some(ppe_runtime::Node::issue(group, boot, instance)?);
+        Ok(())
+    }
+
+    /// Original PPE process-context runtime; all callers use the HIF's
+    /// existing serialization and current powered mapping.
+    pub(super) fn ppe(&mut self) -> Option<&mut ppe_runtime::Node> {
+        self.pending.ppe.as_deref_mut()
+    }
+
+    /// Return the exact issued pair before releasing any ordinary HIF
+    /// ring or original interrupt domain. On error the node is retained.
+    pub(super) fn return_ppe(
+        &mut self,
+        group: &mut super::datapath_group::Group,
+        service: Option<&mut ppe_runtime::Service<'_>>,
+        proof: &GroupDrained<'_>,
+    ) -> Result {
+        if let Some(node) = self.pending.ppe.as_deref_mut() {
+            node.return_group(group, service, proof)?;
+            self.pending.ppe = None;
+        }
+        Ok(())
+    }
+
     pub(super) fn prime(&mut self, limit: u32) -> Result<Pending> {
         self.pending.prime(limit)
     }
@@ -1051,6 +1118,9 @@ impl<P: super::htc::Protocol> Runtime<P> {
     }
 
     pub(super) fn drain(&mut self, proof: &Quiesced) -> Result {
+        if self.pending.ppe.as_ref().is_some_and(|node| !node.sealed()) {
+            return Err(EBUSY);
+        }
         if let Some(radio) = &self.radio {
             radio.drain(proof)?;
         }
@@ -1058,6 +1128,9 @@ impl<P: super::htc::Protocol> Runtime<P> {
     }
 
     pub(super) fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
+        if self.pending.ppe.is_some() {
+            return Err(EBUSY);
+        }
         if let Some(radio) = &self.radio {
             radio.release(proof)?;
         }

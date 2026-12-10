@@ -17,14 +17,13 @@ use kernel::{
     sync::aref::ARef,
 };
 use wireless_ath12k::{
-    platform_lifecycle::GroupDrained,
+    platform_lifecycle::{GroupDrained, Quiesced},
     ppe_direct_switch::{
-        FIRST_EXTERNAL_VP, InitialIndices, Port, RefillEntry, Ring, Rings, TxBinding, VP_COUNT,
-        local_port::AstOverride, wlan_control::Halt,
+        FIRST_EXTERNAL_VP, InitialIndices, Port, RefillEntry, Ring, Rings, TxBinding, TxRecord,
+        VP_COUNT, local_port::AstOverride, wlan_control::Halt,
     },
     srng_hw::DmaRegion,
     transport::{BootIdentity, VifTarget},
-    wbm,
 };
 
 unsafe extern "C" {
@@ -588,16 +587,13 @@ impl GroupLease {
 
     /// Poll the original local WBM2SW6 ring using only the dedicated
     /// prepublished PPE TX directory, never an ordinary TX pool.
-    pub(in super::super) fn next_terminal(
-        &mut self,
-        mapping: &ce::Mapping,
-    ) -> Result<Option<wbm::Terminal>> {
+    pub(in super::super) fn next_tx_record(&mut self, mapping: &ce::Mapping) -> Result<TxRecord> {
         let directory = &self.tx.as_ref().ok_or(EINVAL)?.directory;
         let result = self
             .wlan_rings
             .as_deref_mut()
             .ok_or(EINVAL)?
-            .next_terminal(mapping, directory);
+            .next_tx_record(mapping, directory);
         if result.is_err() {
             self.faulted = true;
         }
@@ -784,15 +780,33 @@ impl GroupLease {
             .inspect_err(|_| self.faulted = true)
     }
 
-    /// Close host admission and attempt both independent local producer
-    /// stops even if one register operation fails. The caller must have
-    /// closed all peer/VP steering before requesting shutdown.
-    pub(in super::super) fn stop(&mut self, mapping: &ce::Mapping) -> Result {
+    fn stop_edma(&mut self) -> Result {
         self.running = false;
         self.faulted = true;
         let raw = self.issued()?;
         // SAFETY: exact exclusive lease, with no external pointer input.
-        let edma = kernel::error::to_result(unsafe { qcom_ppe_ds_stop(raw) });
+        kernel::error::to_result(unsafe { qcom_ppe_ds_stop(raw) })
+    }
+
+    fn edma_stop_observed(&self) -> Result<bool> {
+        let raw = self.issued()?;
+        // SAFETY: original live lease; provider only reads local controls.
+        match unsafe { qcom_ppe_ds_stop_observed(raw) } {
+            0 => Ok(false),
+            1 => Ok(true),
+            error if error < 0 => {
+                kernel::error::to_result(error)?;
+                Err(EIO)
+            }
+            _ => Err(EIO),
+        }
+    }
+
+    /// Close host admission and attempt both independent local producer
+    /// stops even if one register operation fails. The caller must have
+    /// closed all peer/VP steering before requesting shutdown.
+    pub(in super::super) fn stop(&mut self, mapping: &ce::Mapping) -> Result {
+        let edma = self.stop_edma();
         let wlan = match self.wlan_rings.as_deref_mut() {
             Some(wlan) => wlan.request_stop(mapping),
             None => Ok(()),
@@ -804,17 +818,7 @@ impl GroupLease {
     /// local enable readback nor both acknowledgments constitute a
     /// producer/callback fence.
     pub(in super::super) fn stop_observed(&mut self, mapping: &ce::Mapping) -> Result<LocalStop> {
-        let raw = self.issued()?;
-        // SAFETY: original live lease; provider only reads local controls.
-        let edma = match unsafe { qcom_ppe_ds_stop_observed(raw) } {
-            0 => false,
-            1 => true,
-            error if error < 0 => {
-                kernel::error::to_result(error)?;
-                return Err(EIO);
-            }
-            _ => return Err(EIO),
-        };
+        let edma = self.edma_stop_observed()?;
         let wlan = match self.wlan_rings.as_deref() {
             Some(wlan) => wlan.halt_observed(mapping)?,
             None => None,
@@ -841,6 +845,34 @@ impl GroupLease {
         self.release_external_all()?;
         // SAFETY: the caller establishes the scoped fence and ownership
         // join. The provider retains the group hold across this release.
+        kernel::error::to_result(unsafe { qcom_ppe_ds_group_unprepare(raw) })?;
+        self.rings = None;
+        self.initial = None;
+        self.faulted = false;
+        Ok(())
+    }
+
+    /// Retire the provider arrays after a terminal WLAN reset, without
+    /// accessing the old WLAN mapping. The independent EDMA supplier
+    /// remains powered and its own stop/restore is still mandatory.
+    /// # Safety
+    /// The caller holds the complete original bilateral hardware and
+    /// callback fence, physical WLAN reset and joined packet owners.
+    unsafe fn retire_rings_after_reset(&mut self, proof: &Quiesced) -> Result {
+        if !proof.contains(self.wlan) {
+            return Err(EINVAL);
+        }
+        let raw = self.issued()?;
+        self.running = false;
+        self.faulted = true;
+        if let Some(wlan) = self.wlan_rings.as_deref_mut() {
+            // SAFETY: terminal physical reset and packet join belong
+            // to the caller's original group retirement.
+            unsafe { wlan.retire_after_reset(proof) }?;
+        }
+        self.release_external_all()?;
+        // SAFETY: original independent EDMA fence is also joined;
+        // the provider still checks local stop and exact restoration.
         kernel::error::to_result(unsafe { qcom_ppe_ds_group_unprepare(raw) })?;
         self.rings = None;
         self.initial = None;
@@ -900,3 +932,6 @@ impl Drop for GroupLease {
         }
     }
 }
+
+#[path = "ppe_direct_switch/runtime.rs"]
+pub(in super::super) mod runtime;

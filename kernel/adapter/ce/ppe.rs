@@ -17,10 +17,10 @@ use kernel::{
 };
 use wireless_ath12k::{
     ce_hw::Chip,
-    platform_lifecycle::GroupDrained,
+    platform_lifecycle::{GroupDrained, Quiesced},
     ppe_direct_switch::{
-        self, InitialIndices, Port, Ring, Rings, WlanInitError, WlanPlan, WlanRing, local_port,
-        wlan_control,
+        self, InitialIndices, Port, Ring, Rings, TxRecord, WlanInitError, WlanPlan, WlanRing,
+        local_port, wlan_control,
     },
     srng,
     srng_hw::{self, Direction, DmaRegion, Register},
@@ -239,7 +239,7 @@ impl Wlan {
         self.release_ring
     }
 
-    fn check(&self, mapping: &Mapping) -> Result {
+    pub(in super::super) fn check(&self, mapping: &Mapping) -> Result {
         if mapping.boot != self.boot || self.read.table.retired.load(Ordering::Acquire) {
             return Err(EINVAL);
         }
@@ -469,27 +469,27 @@ impl Wlan {
 
     /// Copy and consume the original WBM2SW6 completion, then resolve only
     /// the terminal's identity in this node's dedicated conversion range.
-    /// A finite head snapshot bounds nonterminal scanning.
-    pub(in super::super) fn next_terminal(
+    /// One record per call; nonterminal work is budgeted by the caller.
+    pub(in super::super) fn next_tx_record(
         &mut self,
         mapping: &Mapping,
         directory: &OwnedDirectory,
-    ) -> Result<Option<wbm::Terminal>> {
+    ) -> Result<TxRecord> {
         if self.completion_fault || directory.boot() != self.boot {
             return Err(EBUSY);
         }
-        let result = self.next_terminal_inner(mapping, directory);
+        let result = self.next_tx_record_inner(mapping, directory);
         if result.is_err() {
             self.completion_fault = true;
         }
         result
     }
 
-    fn next_terminal_inner(
+    fn next_tx_record_inner(
         &mut self,
         mapping: &Mapping,
         directory: &OwnedDirectory,
-    ) -> Result<Option<wbm::Terminal>> {
+    ) -> Result<TxRecord> {
         self.check(mapping)?;
         let ring = self.completion.as_mut().ok_or(EBUSY)?;
         let doorbell = registers(WlanRing::Completion)?.doorbell(Direction::Destination);
@@ -498,20 +498,23 @@ impl Wlan {
             return Err(EIO);
         }
         ring.refresh().map_err(|_| EIO)?;
-        while ring.available() != 0 {
-            let mut bytes = [0; wbm::COMPLETION_BYTES];
-            if !ring.consume(|io, slot| io.read(slot, 0, &mut bytes).map_err(|_| EIO))? {
-                return Err(EIO);
-            }
-            if ring.release() != 1 || read_register(mapping, doorbell)? != ring.released_offset() {
-                return Err(EIO);
-            }
-            let completion = wbm::Completion::parse(&bytes).map_err(|_| EIO)?;
-            if let Some(terminal) = directory.terminal(self.boot, completion).map_err(|_| EIO)? {
-                return Ok(Some(terminal));
-            }
+        if ring.available() == 0 {
+            return Ok(TxRecord::Empty);
         }
-        Ok(None)
+        let mut bytes = [0; wbm::COMPLETION_BYTES];
+        if !ring.consume(|io, slot| io.read(slot, 0, &mut bytes).map_err(|_| EIO))? {
+            return Err(EIO);
+        }
+        if ring.release() != 1 || read_register(mapping, doorbell)? != ring.released_offset() {
+            return Err(EIO);
+        }
+        let completion = wbm::Completion::parse(&bytes).map_err(|_| EIO)?;
+        Ok(
+            match directory.terminal(self.boot, completion).map_err(|_| EIO)? {
+                Some(terminal) => TxRecord::Terminal(terminal),
+                None => TxRecord::Nonterminal,
+            },
+        )
     }
 
     fn recover_completion(&mut self) {
@@ -546,6 +549,26 @@ impl Wlan {
             self.recover_completion();
             self.completion_fault = false;
         }
+        Ok(())
+    }
+
+    /// Abandon old local register state after the original whole-device
+    /// reset. No old MMIO access is permitted after this transition.
+    /// # Safety
+    /// The caller has physically invalidated this WLAN boot, joined the
+    /// bilateral fence, and retired all original packet owners. A mere
+    /// local halt or callback fence cannot authorize abandoning fields.
+    pub(in super::super) unsafe fn retire_after_reset(&mut self, proof: &Quiesced) -> Result {
+        if !proof.contains(self.boot) {
+            return Err(EINVAL);
+        }
+        self.published = None;
+        self.control = None;
+        for slot in self.ports.iter_mut() {
+            *slot = local_port::Slot::vacant();
+        }
+        self.recover_completion();
+        self.completion_fault = false;
         Ok(())
     }
 
