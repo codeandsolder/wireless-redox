@@ -573,6 +573,9 @@ fn cache_retirement_reuses_only_correlated_slot_and_keeps_all_old_owners() -> Re
     };
     assert_eq!(receipt.boot(), identity);
     assert_eq!(receipt.status().number().get(), 1);
+    assert_eq!(receipt.attempt().submitted_ns, 206);
+    assert_eq!(receipt.attempt().deadline_ns, 1_000);
+
     assert_eq!(receipt.status().outcome(), Outcome::Success);
     assert_eq!(backend.0.borrow().retirement_writes.len(), 1);
     assert!(ring.published_owner(&10) && ring.published_owner(&20) && ring.published_owner(&30));
@@ -614,6 +617,15 @@ fn cache_retirement_timeout_and_failed_status_are_terminal_without_republication
             None => ring.cache_retirement_status(identity, status(1, Kind::FlushCache, 0, 0)?, 500),
         };
         assert_eq!(terminal, Err(expected));
+        let attempt = ring.cache_attempt().ok_or(Error::WrongState)?;
+        assert_eq!(attempt.number.get(), 1);
+        assert_eq!(attempt.submitted_ns, 100);
+        assert_eq!(attempt.deadline_ns, 500);
+        assert_eq!(
+            ring.cache_status().map(Status::outcome),
+            result.map(|_| Outcome::Failed)
+        );
+
         assert_eq!(ring.begin_cache_retirement(100_000), Err(expected));
         assert!(
             matches!(ring.advance_cache_retirement(501, Backend::cache_write),

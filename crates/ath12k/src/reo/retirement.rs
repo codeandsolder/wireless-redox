@@ -17,11 +17,24 @@ use crate::{
     transport::BootIdentity,
 };
 
+/// Original published final cache command identity, retained even on a
+/// failed status, timeout or transport fault.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CacheAttempt {
+    /// Actual physical command slot number.
+    pub number: NonZeroU16,
+    /// Host monotonic publication time in nanoseconds.
+    pub submitted_ns: u64,
+    /// Original absolute retirement deadline in nanoseconds.
+    pub deadline_ns: u64,
+}
+
 /// A successful, correlated entire-cache command. Not a queue allocation,
 /// hardware idle, cache-block, or physical quiescence witness.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CacheFlush {
     boot: BootIdentity,
+    attempt: CacheAttempt,
     status: Status,
 }
 
@@ -30,6 +43,12 @@ impl CacheFlush {
     #[must_use]
     pub const fn boot(self) -> BootIdentity {
         self.boot
+    }
+
+    /// Original published command identity.
+    #[must_use]
+    pub const fn attempt(self) -> CacheAttempt {
+        self.attempt
     }
 
     /// Exact correlated hardware status.
@@ -61,10 +80,16 @@ pub enum CacheAdvanceError<E> {
 #[derive(Debug)]
 pub(super) enum State {
     Live,
-    Closing { deadline: u64 },
-    Published { number: NonZeroU16, deadline: u64 },
+    Closing {
+        deadline: u64,
+    },
+    Published(CacheAttempt),
     Complete(CacheFlush),
-    Faulted(Error),
+    Faulted {
+        error: Error,
+        attempt: Option<CacheAttempt>,
+        status: Option<Status>,
+    },
 }
 
 impl<B: SourceIo, T, S: PendingStorage<T>> CommandRing<B, T, S> {
@@ -83,7 +108,7 @@ impl<B: SourceIo, T, S: PendingStorage<T>> CommandRing<B, T, S> {
                 self.retirement = State::Closing { deadline };
                 Ok(())
             }
-            State::Faulted(error) => Err(error),
+            State::Faulted { error, .. } => Err(error),
             _ => Ok(()),
         }
     }
@@ -94,24 +119,54 @@ impl<B: SourceIo, T, S: PendingStorage<T>> CommandRing<B, T, S> {
     /// # Errors
     /// Returns the supplied error, or the original terminal fault.
     pub const fn fault_cache_retirement(&mut self, error: Error) -> Result<(), Error> {
-        if let State::Faulted(original) = self.retirement {
+        if let State::Faulted {
+            error: original, ..
+        } = self.retirement
+        {
             return Err(original);
         }
-        self.retirement = State::Faulted(error);
+        self.retirement = State::Faulted {
+            error,
+            attempt: self.cache_attempt(),
+            status: self.cache_status(),
+        };
         Err(error)
     }
 
     fn check_cache_deadline(&mut self, now: u64) -> Result<(), Error> {
         let deadline = match self.retirement {
             State::Live => return Err(Error::WrongState),
-            State::Faulted(error) => return Err(error),
-            State::Closing { deadline } | State::Published { deadline, .. } => deadline,
+            State::Faulted { error, .. } => return Err(error),
+            State::Closing { deadline } => deadline,
+            State::Published(attempt) => attempt.deadline_ns,
             State::Complete(_) => return Ok(()),
         };
         if now >= deadline {
             return self.fault_cache_retirement(Error::RetirementTimeout);
         }
         Ok(())
+    }
+
+    /// The original published attempt, including after failure.
+    #[must_use]
+    pub const fn cache_attempt(&self) -> Option<CacheAttempt> {
+        match self.retirement {
+            State::Published(attempt) => Some(attempt),
+            State::Complete(receipt) => Some(receipt.attempt),
+            State::Faulted { attempt, .. } => attempt,
+            State::Live | State::Closing { .. } => None,
+        }
+    }
+
+    /// The original correlated terminal status, including hardware
+    /// failure. A missing status after timeout is not a success.
+    #[must_use]
+    pub const fn cache_status(&self) -> Option<Status> {
+        match self.retirement {
+            State::Complete(receipt) => Some(receipt.status),
+            State::Faulted { status, .. } => status,
+            _ => None,
+        }
     }
 
     /// Inspect the retained receipt or deadline without publishing.
@@ -143,7 +198,7 @@ impl<B: SourceIo, T, S: PendingStorage<T>> CommandRing<B, T, S> {
             .map_err(CacheAdvanceError::State)?;
         let deadline = match self.retirement {
             State::Complete(receipt) => return Ok(CacheProgress::Complete(receipt)),
-            State::Published { .. } => return Ok(CacheProgress::Waiting),
+            State::Published(_) => return Ok(CacheProgress::Waiting),
             State::Closing { deadline } => deadline,
             _ => return Err(CacheAdvanceError::State(Error::WrongState)),
         };
@@ -185,7 +240,11 @@ impl<B: SourceIo, T, S: PendingStorage<T>> CommandRing<B, T, S> {
             return Err(CacheAdvanceError::State(Error::RingFull));
         }
         // Record the exact status owner before making the descriptor visible.
-        self.retirement = State::Published { number, deadline };
+        self.retirement = State::Published(CacheAttempt {
+            number,
+            submitted_ns: now,
+            deadline_ns: deadline,
+        });
         self.source.publish();
         Ok(CacheProgress::Waiting)
     }
@@ -207,16 +266,25 @@ impl<B: SourceIo, T, S: PendingStorage<T>> CommandRing<B, T, S> {
             return Err(Error::WrongBoot);
         }
         self.check_cache_deadline(now)?;
-        if let State::Published { number, .. } = self.retirement
-            && status.number() == number
+        if let State::Published(attempt) = self.retirement
+            && status.number() == attempt.number
         {
             if status.kind() != Kind::FlushCache {
                 return self.fault_cache_retirement(Error::UnmatchedStatus);
             }
             if status.outcome() != Outcome::Success {
-                return self.fault_cache_retirement(Error::CacheFlushFailed);
+                self.retirement = State::Faulted {
+                    error: Error::CacheFlushFailed,
+                    attempt: Some(attempt),
+                    status: Some(status),
+                };
+                return Err(Error::CacheFlushFailed);
             }
-            self.retirement = State::Complete(CacheFlush { boot, status });
+            self.retirement = State::Complete(CacheFlush {
+                boot,
+                attempt,
+                status,
+            });
             return Ok(());
         }
         let Some(entry) = self

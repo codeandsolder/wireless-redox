@@ -767,6 +767,11 @@ fn physical_entire_cache_flush_failure_is_correlated_not_retirement() -> Result<
         );
         assert!(ring.advance_cache_retirement(11, Backend::write).is_err());
         assert_eq!(backend.0.borrow().entries.len(), 1);
+        assert_eq!(ring.cache_status(), Some(status));
+        assert_eq!(
+            ring.cache_attempt().ok_or(TestError::Stage)?.number,
+            status.number()
+        );
     }
     Ok(())
 }
