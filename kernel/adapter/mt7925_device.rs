@@ -64,6 +64,42 @@ where
     }
 }
 
+// Keep each original command construction in a separate bounded stack
+// frame. All three are still prepared under the same registry lock and
+// submitted as one ordered batch; none is published on an encode error.
+#[inline(never)]
+fn push_client_power<'a>(
+    registry: &wireless_mt7925::station::Registry,
+    target: wireless_mt7925::station::Target,
+    selectors: wireless_mt7925::control::Selectors,
+    command: wireless_mt7925::pm::BssCommand<'_>,
+    output: &'a mut [u8],
+    requests: &mut KVVec<wireless_mt7925::control::Request<'a>>,
+) -> core::result::Result<(), wireless_mt7925::control::Error> {
+    requests
+        .push(
+            wireless_mt7925::control::bss_power(registry, target, selectors, command, output)?,
+            GFP_KERNEL,
+        )
+        .map_err(|_| wireless_mt7925::control::Error::Storage)
+}
+
+#[inline(never)]
+fn push_client_disconnect<'a>(
+    registry: &wireless_mt7925::station::Registry,
+    ticket: wireless_mt7925::station::Ticket,
+    peer: Station,
+    output: &'a mut [u8],
+    requests: &mut KVVec<wireless_mt7925::control::Request<'a>>,
+) -> core::result::Result<(), wireless_mt7925::control::Error> {
+    requests
+        .push(
+            wireless_mt7925::control::disconnect_client(registry, ticket, peer, output)?,
+            GFP_KERNEL,
+        )
+        .map_err(|_| wireless_mt7925::control::Error::Storage)
+}
+
 type Status<T, C> = Arc<StatusService<T, C>>;
 type Tx<T, C> = Arc<TxService<Mapped<T>, Status<T, C>>>;
 type Rx<T, C, D> = Receiver<Arc<Association<T, C, D>>>;
@@ -1019,36 +1055,15 @@ where
                 .tx_bss_ref(interface)?
                 .ok_or(control::Error::Target)?
                 .selectors;
-            requests
-                .push(
-                    control::bss_power(
-                        registry,
-                        target,
-                        selectors,
-                        wireless_mt7925::pm::BssCommand::Disable,
-                        &mut disable,
-                    )?,
-                    GFP_KERNEL,
-                )
-                .map_err(|_| control::Error::Storage)?;
-            requests
-                .push(
-                    control::bss_power(
-                        registry,
-                        target,
-                        selectors,
-                        wireless_mt7925::pm::BssCommand::Arp(&[]),
-                        &mut arp,
-                    )?,
-                    GFP_KERNEL,
-                )
-                .map_err(|_| control::Error::Storage)?;
-            requests
-                .push(
-                    control::disconnect_client(registry, ticket, peer, &mut output)?,
-                    GFP_KERNEL,
-                )
-                .map_err(|_| control::Error::Storage)?;
+            push_client_power(
+                registry, target, selectors, wireless_mt7925::pm::BssCommand::Disable,
+                &mut disable, requests,
+            )?;
+            push_client_power(
+                registry, target, selectors, wireless_mt7925::pm::BssCommand::Arp(&[]),
+                &mut arp, requests,
+            )?;
+            push_client_disconnect(registry, ticket, peer, &mut output, requests)?;
             Ok(())
         });
         if result.is_err() {
