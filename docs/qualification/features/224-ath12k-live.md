@@ -1055,3 +1055,20 @@ user inspect1120 B, native controller start/user inspect464 B.
 No new violation. Final combined echo regression/ARM64 checks
 recorded separately below. Native #311/#410 remain actual hardware
 gates; no PHC advertisement or calibrated fractional-phase claim.
+
+Final combined echo regression/ARM64 checks (2026-12-10, Warsaw):
+- Main 96fcc41a merged at 05539279; dispatch reconciliation d71ce625.
+  Pinned nightly managed sccache focused host suite: 331 passing tests,
+  strict Clippy -D warnings passed. Includes held-out original beacon
+  mapping. Additional interleaved PPDU/offset/snapshot/echo ingress test
+  at 48926152 separately passed, including strict ce_owner Clippy
+  (332 total distinct focused regressions).
+- Exact AArch64 object rebuild: shared MAC 451 functions/max1744 B,
+  ath12k 854/max1952 B, adapter 1273/max2208 B; sole oversized frame
+  remains pre-existing rx_skb::admit_packets (#357). Transport original
+  PPDU inspect48 B/user1120 B; native controller start/user464 B.
+- Integration preview is not a serial queue publication or hardware
+  qualification. Handoffs: #224 comment 7601568971, #259 comment
+  7601569772, #355 comment 7601570681. No hardware operations or
+  coordinator-owned queue mutations. Retain the preview branch for
+  reconciliation of the independently queued candidates.
