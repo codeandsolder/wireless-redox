@@ -1101,3 +1101,64 @@ Diagnostic Kbuild/modpost passed: 2457 audited Rust frames across adapter,
 MT7925 and mac80211, maxima 2008/1064/1688 B. Original ABI hashes
 verified unchanged. Diagnostic module SHA256
 bfef8dd65c31c26168691f80f2eb24cac110a1b5b7ce5ad5c1b19d74824b43d1.
+
+### Original connection command and BSS selection (2026-12-10 11:17 Warsaw)
+
+Candidate selection checks the actual original request against the most
+recent advertisement of each eligible infrastructure BSS. Security
+qualification covers explicit Open System and split SAE exchanges, native
+cipher/AKM availability, compatible AP and STA RSNEs and required PMF;
+combined external authentication remains unqualified. 6 GHz restrictions
+are checked during selection, Prepare and split association. Channel
+selection tries mutually supported contiguous widths from widest to
+narrowest. Every possible firmware fallback waveform must satisfy the
+same board, native permit and shared RF/DFS evaluator as reservation.
+
+Cache selection returns the winning qualification together with the
+original hold. Prospective RF evaluation does not mint a network grant
+or consume an ownership serial. Prepare revalidates the original BSS
+security and exact selected channel before acquiring real authority.
+Preview is advisory: allocation and all current authority are checked
+again at actual reservation, including capacity for the whole set.
+
+The concrete command router retains the original request and installation
+board, uses the physical association owner to allocate peer identity
+under Port serialization, and transfers the exact connection/effect to
+the original station. Rejected private selection returns the peer and
+BSS hold. Superseded secure requests are retired outside owner locks
+after prior management TX has joined. No duplicate SME or endpoint.
+Public connection admission stays disabled until original endpoint
+activation (#361), private Prepare failure recovery, terminal management
+TX and physical WCID-event fence, positive installation evidence and
+runtime RF renewal are qualified.
+
+109 focused BSS/profile/dispatch/regulatory tests passed. Broader
+cfg80211/MT7925 all-feature regression: 608 passed, 0 failed, 3 existing
+ignored fixtures (69 suites); strict all-target/all-feature Clippy passed.
+Initial production b7bcff04 linked but had 2056/2616 B preparation and
+association frames. 4c48b241 separates security decoding from the
+original MLME join. Production build/modpost and all five Rust stack
+audits passed, 2530 frames, maxima 2024/1064/1688/1416/520 B.
+Production module SHA256
+4ce4dcd7d6443b6b565fcf93eea2b0419de9bb5d5a394137b98c04046b63bf84.
+
+Exclusive Wyse physical regression on exact source
+4c48b24163f71eb09b0d155294baccb7fd066bb6: malformed and expired
+installation records rejected, valid zero-range record accepted, passive
+scan across all bands with 140 sequence cycles, active scan rejected,
+two fault-free firmware boot/bind/unbind cycles. Stock kernel, firmware,
+wired eno1 and removal of the temporary installation record verified;
+lease released. This validates the production board/command binding and
+existing passive path, not actual association or RF transmission.
+
+Independent diagnostic build initially linked but reserve_client_set
+had a 2088 B frame in the borrowed-policy instantiation. 7433e1ef
+separates shared RF resolution stack from reservation; final production
+and diagnostic audits recorded separately below. Evidence:
+mt7925-control-360-20261208/connection-selection-20261210.
+
+Final diagnostic source 7433e1efd7751162550f180c1a07abf43e0876c1
+passed Kbuild/modpost and stack audit, 2490 frames, maxima
+2008/1064/1688 B. Diagnostic module SHA256
+cb3c61100445c85a16f369775ca87c356a88f41d2db7f8c0972cbb997dfe8d83.
+All 55 regulatory tests passed again after the stack-only change.
