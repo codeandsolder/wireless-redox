@@ -87,6 +87,8 @@ pub enum Error {
     RadioAlreadyReady,
     /// The firmware has not acknowledged WMI initialization.
     RadioNotReady,
+    /// Original discovery did not advertise the TSF/QTimer capture service.
+    SnapshotUnsupported,
     /// HTT version negotiation has not completed.
     HttNotReady,
     /// Required firmware ring commands have not been published.
@@ -377,6 +379,10 @@ pub type KeyFrame = ScratchFrame<wmi_key::Ticket>;
 /// Encoded WMI management command retaining the independent MPDU identity.
 pub type ManagementFrame = ScratchFrame<mgmt_tx::Identity>;
 
+/// Encoded timing capture action and exact target, not a response ticket.
+pub type ClockSnapshotFrame =
+    CommandFrame<{ clock_telemetry::SNAPSHOT_COMMAND_BYTES + 8 }, VifTarget>;
+
 /// Encoded virtual device lifecycle command.
 pub type VdevFrame = CommandFrame<{ wmi_vdev::MAX_COMMAND_BYTES + 8 }, vdev::Ticket>;
 /// Variable-length firmware beacon template with exact VDEV publication ticket.
@@ -432,6 +438,7 @@ enum Purpose {
         management_drain: bool,
     },
     Peer(peer::Ticket),
+    ClockSnapshot(VifTarget),
     SpatialReuse {
         vdev_revision: u64,
         rf: bool,
@@ -1943,6 +1950,47 @@ impl Transport {
         })
     }
 
+    /// Request an independent firmware TSF/QTimer observation for a live
+    /// started interface. No RF operation, response cookie, or exclusive
+    /// pending command lane is implied. A later event is not a completion.
+    ///
+    /// # Errors
+    /// Unsupported service, stale target, incomplete radio startup, inactive
+    /// or transitioning VDEV, or insufficient negotiated message/credits.
+    pub fn prepare_clock_snapshot(
+        &mut self,
+        target: VifTarget,
+    ) -> Result<ClockSnapshotFrame, Error> {
+        let endpoint = self.check_snapshot_target(target)?;
+        let payload = clock_telemetry::snapshot_request(target);
+        let mut frame = [0; clock_telemetry::SNAPSHOT_COMMAND_BYTES + 8];
+        frame[8..].copy_from_slice(&payload);
+        let mut reservation = self.reserve(endpoint, payload.len())?;
+        frame[..8].copy_from_slice(&reservation.header.to_wire());
+        reservation.purpose = Purpose::ClockSnapshot(target);
+        Ok(CommandFrame {
+            frame,
+            reservation,
+            ticket: target,
+        })
+    }
+
+    fn check_snapshot_target(&self, target: VifTarget) -> Result<Endpoint, Error> {
+        let ready = self.runtime_radio()?;
+        if target.radio != ready.radio() {
+            return Err(Error::WrongRadioPlan);
+        }
+        let state = self.vdevs.state(target)?;
+        if state.busy || !matches!(state.phase, vdev::Phase::Started | vdev::Phase::Up) {
+            return Err(Error::Vdev(vdev::Error::WrongPhase));
+        }
+        let caps = self.phy_capabilities().ok_or(Error::RadioNotReady)?;
+        if !caps.services.contains(clock_telemetry::SNAPSHOT_SERVICE) {
+            return Err(Error::SnapshotUnsupported);
+        }
+        Ok(ready.plan().endpoint())
+    }
+
     /// Prepare a shared MAC beacon template using caller-owned encoding scratch.
     /// # Errors
     /// Invalid AP timing/identity, missing regulatory authorization, busy VDEV,
@@ -2381,6 +2429,12 @@ impl Transport {
                     Ok(None)
                 }
             }
+            Purpose::ClockSnapshot(target) if publish => {
+                if self.check_snapshot_target(target)? != reservation.header.endpoint {
+                    return Err(Error::InvalidReservation);
+                }
+                Ok(None)
+            }
             Purpose::Key(serial) => self.validate_key(serial, peers, publish).map(Some),
             Purpose::Management(identity) if publish => {
                 self.check_management_vif(identity.target).map(|()| None)
@@ -2629,6 +2683,7 @@ impl Transport {
                     || wmi_peer::is_command(id)
                     || wmi_regulatory::is_command(id)
                     || wmi_dfs::is_command(id)
+                    || id.get() == clock_telemetry::SNAPSHOT_COMMAND_ID
                     || sr_control::owns_command(payload)
                     || matches!(
                         id,
@@ -2739,7 +2794,8 @@ impl Transport {
                 | Purpose::Management(_)
                 | Purpose::Vdev { .. }
                 | Purpose::Peer(_)
-                | Purpose::SpatialReuse { .. },
+                | Purpose::SpatialReuse { .. }
+                | Purpose::ClockSnapshot(_),
             ) => Ok(None),
             _ => Err(Error::ControlState),
         }
@@ -2831,7 +2887,8 @@ impl Transport {
                 | Purpose::Management(_)
                 | Purpose::Vdev { .. }
                 | Purpose::Peer(_)
-                | Purpose::SpatialReuse { .. },
+                | Purpose::SpatialReuse { .. }
+                | Purpose::ClockSnapshot(_),
             ) => Ok(None),
             _ => Err(Error::ControlState),
         }
@@ -2892,7 +2949,8 @@ impl Transport {
             | Purpose::Key(_)
             | Purpose::Management(_)
             | Purpose::Peer(_)
-            | Purpose::SpatialReuse { .. } => None,
+            | Purpose::SpatialReuse { .. }
+            | Purpose::ClockSnapshot(_) => None,
         };
         let state = self.state_mut(reservation.header.endpoint);
         if state.binding.is_none() || reservation.credits > state.reserved {

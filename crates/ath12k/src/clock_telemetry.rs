@@ -16,6 +16,10 @@ use wireless_mac80211::{
 
 /// Target-to-host MLO timestamp offset indication identifier.
 pub const MLO_OFFSET_ID: u8 = 0x28;
+/// Explicit TSF/QTimer capture request, in the WMI transmit direction.
+pub const SNAPSHOT_COMMAND_ID: u32 = 0x5012;
+/// Encoded WMI request including its four-byte message header.
+pub const SNAPSHOT_COMMAND_BYTES: usize = 24;
 /// Firmware TSF/QTimer capture event, in the WMI receive direction.
 pub const SNAPSHOT_EVENT_ID: u32 = 0x5005;
 /// Firmware service advertising TSF synchronization support, not qualification.
@@ -191,6 +195,20 @@ impl ReceivedOffset {
     pub const fn report(self) -> MloOffset {
         self.report
     }
+}
+
+/// Encode the recovered explicit capture action (4).
+///
+/// Both unused host-supplied `QTimer` words are zero. Publication must be
+/// authorized by the original transport; this command has no request cookie.
+/// The original event is an independent observation, not an ACK.
+#[must_use = "publish only through the original live VDEV transport"]
+pub const fn snapshot_request(target: transport::VifTarget) -> [u8; SNAPSHOT_COMMAND_BYTES] {
+    let vdev = target.vdev.to_le_bytes();
+    [
+        0x12, 0x50, 0, 0, 0x10, 0, 0x8a, 1, vdev[0], vdev[1], vdev[2], vdev[3], 4, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0,
+    ]
 }
 
 /// Width of the original TSF/QTimer snapshot, not an inferred counter width.
