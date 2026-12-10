@@ -117,6 +117,18 @@ impl<'a> LocalReport<'a> {
         }))
     }
 
+    /// Original validated physical ingress, independent of user records.
+    #[must_use = "preserve the physical radio and boot of the report"]
+    pub const fn route(self) -> Route {
+        self.route
+    }
+
+    /// Original report header, distinct from common PPDU start timing.
+    #[must_use = "retain the original report identity and timestamp"]
+    pub const fn header(self) -> super::Header {
+        self.report.header()
+    }
+
     /// Original common timing; independent of any peer registry entry.
     #[must_use = "the original timing is returned without changing peer state"]
     pub const fn common(self) -> Common {

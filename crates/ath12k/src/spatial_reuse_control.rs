@@ -633,7 +633,10 @@ enum Progress {
 /// and complete current cohort are checked for every non-disable command;
 /// the final enable is never prepared before the prior commands are ordered.
 #[derive(Debug)]
-pub struct RadioUpdate {
+pub struct RadioUpdate<C> {
+    // Owned, immutable original RF/policy cohort. Storage belongs to the
+    // caller (including heap-backed storage for the kernel adapter).
+    original: C,
     radio: Radio,
     profile: Profile,
     setting: Setting,
@@ -644,12 +647,25 @@ pub struct RadioUpdate {
     progress: Progress,
 }
 
-impl RadioUpdate {
-    /// Start a transaction from an authorized preview. The physical owner
-    /// assigns a never-reused generation for this radio boot.
-    #[must_use = "the update owns the ordered transaction"]
-    pub const fn new(program: &RadioProgram, generation: NonZeroU64) -> Self {
-        Self {
+impl<C: AsRef<[Link]>> RadioUpdate<C> {
+    /// Start a transaction and take ownership of its original RF/policy
+    /// cohort. The physical owner assigns a never-reused generation for
+    /// this radio boot. The storage may be an array, borrowed immutable
+    /// snapshot, or an owned allocation; no fixed VDEV limit is imposed.
+    ///
+    /// # Errors
+    /// The original cohort does not authorize the requested radio program.
+    pub fn begin<P: PolicyProvider>(
+        owner: &mut Owner<'_, P>,
+        context: Context<'_>,
+        original: C,
+        setting: Setting,
+        maps: Maps,
+        generation: NonZeroU64,
+    ) -> Result<Self, Error> {
+        let program = authorize_radio(owner, context, original.as_ref(), setting, maps)?;
+        Ok(Self {
+            original,
             radio: program.radio,
             profile: program.profile,
             setting: program.setting,
@@ -658,7 +674,21 @@ impl RadioUpdate {
             generation,
             attempt: 0,
             progress: Progress::Ready(0),
-        }
+        })
+    }
+
+    fn same_cohort(&self, links: &[Link]) -> bool {
+        let original = self.original.as_ref();
+        original.len() == links.len()
+            && original.iter().all(|previous| {
+                links.iter().any(|current| {
+                    previous.binding == current.binding
+                        && previous.identity == current.identity
+                        && previous.advertisement.origin == current.advertisement.origin
+                        && previous.advertisement.parameters == current.advertisement.parameters
+                        && previous.hardware == current.hardware
+                })
+            })
     }
 
     /// Current ordering state, independent of actual applied RF settings.
@@ -694,6 +724,13 @@ impl RadioUpdate {
         let mut command = if index == 0 {
             disable_radio(context)?
         } else {
+            // A new VDEV incarnation, RF grant, policy or capability needs
+            // a new transaction, not the ordered receipts from an old one.
+            // Re-observations and updated enforced power for the original
+            // cohort remain eligible, subject to fresh authorization below.
+            if !self.same_cohort(links) {
+                return Err(Error::Identity);
+            }
             let program = authorize_radio(owner, context, links, self.setting, self.maps)?;
             if program.controls != self.controls {
                 return Err(Error::Identity);
