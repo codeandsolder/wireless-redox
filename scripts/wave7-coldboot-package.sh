@@ -63,6 +63,7 @@ mkdir "$work/keys"
 cmp "$tree/public-key.pem" "$root/etc/apk/keys/public-key.pem"
 cp "$tree/public-key.pem" "$work/keys/"
 check_installed_package_identities "$apk" "$root" "$package_repo" "$work/keys" "$work"
+check_installed_kernel_abi "$work/installed-identities" "$work/installed-identities-index.json" "$release" "$abi"
 cp "$work/installed-identities" "$work/selected-packages" "$evidence/"
 version=$(inventory_field "$package" Version "$inventory")
 version=${version//<LINUX_VERSION>/$release}

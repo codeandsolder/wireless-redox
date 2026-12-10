@@ -95,6 +95,36 @@ check_selected_packages() (
     printf 'Exact set of %s selected concrete image packages installed\n' "$(wc -l < "$expected")"
 )
 
+# Every installed kmod, including a package backed entirely by built-in
+# kernel code, must depend on the exact installed kernel ABI. ELF closure
+# alone cannot attest an empty provider package. Read the independently
+# authenticated package identities and their actual generated APK index.
+check_installed_kernel_abi() (
+    local records=$1 metadata=$2 release=$3 abi=$4 expected
+    [[ "$release" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$abi" =~ ^[0-9a-f]{32}$ ]] ||
+        fail 'invalid linked kernel ABI'
+    expected=$(awk -F '\t' '$1=="kernel" {print $2; n++} END {exit n!=1}' "$records") ||
+        fail 'exactly one installed kernel APK required'
+    local prefix="$release~$abi-r"
+    [[ "$expected" == "$prefix"* && "${expected#"$prefix"}" =~ ^[0-9]+$ ]] ||
+        fail "installed kernel APK $expected differs from linked kernel $release~$abi"
+    jq -er --arg kernel "$expected" --rawfile records "$records" '
+        .packages as $index |
+        ($records | split("\n") | map(select(length>0) | split("\t"))) as $installed |
+        [$installed[] |
+            .[0] as $name | .[1] as $version |
+            [$index[] | select(.name==$name and .version==$version)] as $matches |
+            if ($matches|length)!=1 then "ambiguous package: "+$name
+            elif ($name|startswith("kmod-")) then
+                ($matches[0].depends // [] | map(select(test("^!?kernel([<>=~]|$)")))) as $deps |
+                if $deps==["kernel="+$kernel] then empty
+                else $name+": "+($deps|join(",")) end
+            else empty end] |
+        if length==0 then "All installed kmod APKs depend on exact kernel "+$kernel
+        else error("wrong installed kmod kernel dependency: "+join("; ")) end
+    ' "$metadata" || fail 'installed kmod APK ABI differs from linked kernel'
+)
+
 # OpenWrt installs from an APK index. apk-tools 3.0.5 stores the first
 # 20 bytes of the index's 32-byte package identity as C:Q1 (base64).
 # Direct APK installs use a different digest; they are not the image

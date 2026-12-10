@@ -21,12 +21,12 @@ mkdir "$work/keys" "$work/root"
 cp "$test_tree/public-key.pem" "$work/keys/"
 # Real independent package subset, with ABI-suffixed libraries, and an
 # enabled package configuration option that is not itself a package.
-rg '^CONFIG_PACKAGE_(iw|libc|libgcc|libnl-tiny|libjson-c|TAR_GZIP)=y$' "$config" > "$work/subset.config"
-for name in iw libc libgcc libnl-tiny libjson-c TAR_GZIP; do
+rg '^CONFIG_PACKAGE_(iw|libc|libgcc|libnl-tiny|libjson-c|TAR_GZIP|kmod-crypto-hash)=y$' "$config" > "$work/subset.config"
+for name in iw libc libgcc libnl-tiny libjson-c TAR_GZIP kmod-crypto-hash; do
     rg -Fxq "CONFIG_PACKAGE_$name=y" "$work/subset.config"
 done
 packages=()
-for name in kernel libc libgcc1 iw libnl-tiny1 libjson-c5; do
+for name in kernel libc libgcc1 iw libnl-tiny1 libjson-c5 kmod-crypto-hash; do
     mapfile -t matches < <(find "$test_tree/bin" -type f -name "$name-[0-9]*.apk")
     test "${#matches[@]}" -eq 1
     packages+=("${matches[0]}")
@@ -45,7 +45,7 @@ apk_root() {
     "$apk" --root "$work/root" --arch "$arch" --keys-dir "$work/keys" --network=no \
         --logfile=no --repositories-file /dev/null --repository "file://$work/repo/packages.adb" "$@"
 }
-apk_root add --initdb --usermode --no-scripts kernel libc libgcc1 iw libnl-tiny1 libjson-c5
+apk_root add --initdb --usermode --no-scripts kernel libc libgcc1 iw libnl-tiny1 libjson-c5 kmod-crypto-hash
 check_selected_packages "$work/subset.config" "$inventory" "$apk" "$work/root" "$work"
 if check_selected_packages "$config" "$inventory" "$apk" "$work/root" "$work" > "$work/rejected" 2>&1; then
     echo 'Incomplete real production package set was accepted' >&2
@@ -103,6 +103,32 @@ fi
 rg -q 'installed package has no build archive' "$work/rejected"
 ln -s "${packages[3]}" "$archive"
 check_installed_package_identities "$apk" "$work/root" "$work/repo" "$work/keys" "$work"
+# The built-in crypto-hash provider has no module ELF to audit, but its
+# actual signed APK still carries an exact kernel ABI dependency.
+kernel_pkg=$("$apk" adbdump --format json "${packages[0]}" | jq -er '.info.version')
+release=${kernel_pkg%%~*}
+abi=${kernel_pkg#*~}
+abi=${abi%-r*}
+check_installed_kernel_abi "$work/installed-identities" "$work/installed-identities-index.json" "$release" "$abi"
+other_abi=$(printf '%032d' 0)
+[[ "$abi" != "$other_abi" ]] || other_abi=$(printf '%032d' 1)
+if check_installed_kernel_abi "$work/installed-identities" "$work/installed-identities-index.json" "$release" "$other_abi" > "$work/rejected" 2>&1; then
+    echo 'Original signed kernel package accepted against a different linked ABI' >&2
+    exit 1
+fi
+rg -q 'differs from linked kernel' "$work/rejected"
+# Negative metadata controls exercise the dependency validator itself.
+# The unmodified index above was produced from real authenticated archives.
+for deps in '[]' '["kernel"]' '["kernel>=0"]' '["kernel=wrong"]' '["kernel=wrong","kernel=wrong2"]'; do
+    jq --argjson deps "$deps" '
+        .packages |= map(if .name=="kmod-crypto-hash" then .depends=$deps else . end)
+    ' "$work/installed-identities-index.json" > "$work/wrong-index.json"
+    if check_installed_kernel_abi "$work/installed-identities" "$work/wrong-index.json" "$release" "$abi" > "$work/rejected" 2>&1; then
+        echo 'Wrong built-in provider dependency accepted' >&2
+        exit 1
+    fi
+    rg -q 'wrong installed kmod kernel dependency: kmod-crypto-hash' "$work/rejected"
+done
 # The actual target loader must resolve every dynamic executable using
 # only the installed target runtime, not a same-name host library.
 closure="$(dirname "$(realpath "$0")")/../wave7-userspace-closure.py"

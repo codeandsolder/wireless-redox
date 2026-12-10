@@ -237,8 +237,10 @@ wave7_preflight() (
         cmp -s "$package" "$work/repo/${package##*/}"
     done
     if [ "$phase" = production ]; then
-        bash -c 'source "$1"; check_installed_package_identities "$2" "$3" "$4" "$5" "$6"' \
-            sh "$scripts/wave7-production-package.sh" "$apk" "$image_root" "$work/repo" "$work/keys" "$work"
+        bash -c 'source "$1"; check_installed_package_identities "$2" "$3" "$4" "$5" "$6" &&
+            check_installed_kernel_abi "$6/installed-identities" "$6/installed-identities-index.json" "$7" "$8"' \
+            sh "$scripts/wave7-production-package.sh" "$apk" "$image_root" "$work/repo" "$work/keys" "$work" \
+            "$(cat "$kernel/include/config/kernel.release")" "$(cat "$kernel/.vermagic")"
         uv run --offline --no-project python -B "$scripts/wave7-userspace-closure.py" \
             "$image_root" "$work/userspace-elf-closure.json"
         cmp -s "$wireless_apk" "$work/repo/${wireless_apk##*/}"
