@@ -52,10 +52,11 @@ pub struct Extent {
 
 impl Extent {
     const fn htc(payload: &[u8]) -> Self {
-        Self {
-            start: 8,
-            len: payload.len(),
-        }
+        Self::new(8, payload.len())
+    }
+
+    const fn new(start: usize, len: usize) -> Self {
+        Self { start, len }
     }
 
     /// Borrow this validated extent from the exact returned packet.
@@ -185,6 +186,17 @@ pub enum Event {
         /// Transmit pipe to poll after dispatch.
         poll_tx_pipe: u8,
     },
+    /// Original TWT event on the acknowledged physical radio.
+    Twt {
+        /// Boot/PDEV identity from the negotiated WMI route.
+        radio: transport::Radio,
+        /// Validated complete WMI record within the original CPU packet.
+        payload: Extent,
+        /// Original result/ACK observation stamped at ingress, not dispatch.
+        observation: Option<crate::twt_dialog::owner::Observation>,
+        /// Transmit pipe to poll after dispatch.
+        poll_tx_pipe: u8,
+    },
     /// Unsequenced AP beacon transmission observation.
     BeaconStatus {
         /// Original AP incarnation and raw status.
@@ -286,6 +298,17 @@ impl Event {
                 completion,
                 poll_tx_pipe,
             },
+            Inbound::Twt {
+                radio,
+                payload,
+                observation,
+                poll_tx_pipe,
+            } => Self::Twt {
+                radio,
+                payload: Extent::htc(payload),
+                observation,
+                poll_tx_pipe,
+            },
             Inbound::BeaconStatus {
                 observation,
                 poll_tx_pipe,
@@ -307,10 +330,7 @@ impl Event {
                 receipt,
                 poll_tx_pipe,
             },
-            Inbound::RawHtt(payload) => Self::RawHtt(Extent {
-                start: 0,
-                len: payload.len(),
-            }),
+            Inbound::RawHtt(payload) => Self::RawHtt(Extent::new(0, payload.len())),
             Inbound::Control(control) => Self::from_control(control),
             Inbound::Discard => Self::Discard,
         }

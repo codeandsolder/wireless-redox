@@ -1377,7 +1377,23 @@ fn radio_initialized_on(
     boot: BootIdentity,
     hardware_link: u16,
 ) -> Result<(Transport, Endpoint), String> {
-    let (mut transport, wmi) = htc_transport(boot, HTC_PIPE.pipe)?;
+    let (transport, wmi) = htc_transport(boot, HTC_PIPE.pipe)?;
+    radio_initialized_from_on(transport, wmi, boot, hardware_link)
+}
+
+fn radio_initialized_from(
+    transport: Transport,
+    wmi: Endpoint,
+) -> Result<(Transport, Endpoint), String> {
+    radio_initialized_from_on(transport, wmi, PIPE.boot, 1)
+}
+
+fn radio_initialized_from_on(
+    mut transport: Transport,
+    wmi: Endpoint,
+    boot: BootIdentity,
+    hardware_link: u16,
+) -> Result<(Transport, Endpoint), String> {
     let plan = wmi_fixture::live_plan_on(
         &mut transport,
         boot,
@@ -3093,8 +3109,12 @@ fn vdev_runtime_unprogrammed_on(
     boot: BootIdentity,
     hardware_link: u16,
 ) -> Result<(Transport, Endpoint), String> {
+    let (transport, _) = radio_initialized_on(boot, hardware_link)?;
+    vdev_runtime_from(transport)
+}
+
+fn vdev_runtime_from(mut transport: Transport) -> Result<(Transport, Endpoint), String> {
     use wireless_ath12k::dp_lmac::Plan;
-    let (mut transport, _) = radio_initialized_on(boot, hardware_link)?;
     assert_eq!(
         transport.allocate_vdev(),
         Err(transport::Error::HttNotReady)
@@ -3115,14 +3135,23 @@ fn vdev_runtime_unprogrammed_on(
 }
 
 fn vdev_runtime() -> Result<(Transport, Endpoint), String> {
-    vdev_runtime_on(PIPE.boot, 1)
+    let (transport, endpoint) = vdev_runtime_unprogrammed()?;
+    program_vdev_runtime(transport, endpoint)
 }
 fn vdev_runtime_on(
     boot: BootIdentity,
     hardware_link: u16,
 ) -> Result<(Transport, Endpoint), String> {
+    let (transport, endpoint) = vdev_runtime_unprogrammed_on(boot, hardware_link)?;
+    program_vdev_runtime(transport, endpoint)
+}
+
+fn program_vdev_runtime(
+    mut transport: Transport,
+    endpoint: Endpoint,
+) -> Result<(Transport, Endpoint), String> {
     use wireless_ath12k::wmi_regulatory::ChannelList;
-    let (mut transport, endpoint) = vdev_runtime_unprogrammed_on(boot, hardware_link)?;
+    let boot = transport.radio_ready().ok_or("radio")?.radio().boot;
     let event = regulatory_fixture::event(endpoint, 0, *b"PL", 0)?;
     check(transport.receive(boot, 2, &event, None))?;
     let revision = transport.regulatory_rules().ok_or("rules")?.revision;
@@ -3144,6 +3173,9 @@ fn vdev_runtime_on(
     assert!(transport.regulatory_programmed());
     Ok((transport, endpoint))
 }
+
+#[path = "support/twt_ingress.rs"]
+mod twt_ingress;
 
 #[path = "support/beacon_owner.rs"]
 mod beacon_owner;
