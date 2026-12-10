@@ -12,20 +12,26 @@ mod irq_lock;
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 use kernel::{
-    bindings,
     prelude::*,
-    sync::Arc,
+    sync::{Arc, Completion},
     time::{Instant, Monotonic, msecs_to_jiffies},
-    types::Opaque,
     workqueue::{DelayedWork, WorkItem},
 };
+
+struct DropCounter(Arc<AtomicUsize>);
+
+impl Drop for DropCounter {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::Release);
+    }
+}
 
 #[pin_data]
 struct Timer {
     calls: AtomicUsize,
-    drops: Arc<AtomicUsize>,
+    _drops: DropCounter,
     #[pin]
-    completed: Opaque<bindings::completion>,
+    completed: Completion,
     #[pin]
     work: DelayedWork<Self, 1>,
 }
@@ -39,14 +45,7 @@ impl WorkItem<1> for Timer {
 
     fn run(this: Arc<Self>) {
         this.calls.fetch_add(1, Ordering::Release);
-        // SAFETY: this invocation owns the initialized, pinned completion.
-        unsafe { bindings::complete_all(this.completed.get()) };
-    }
-}
-
-impl Drop for Timer {
-    fn drop(&mut self) {
-        self.drops.fetch_add(1, Ordering::Release);
+        this.completed.complete_all();
     }
 }
 
@@ -55,11 +54,8 @@ fn exercise() -> Result {
     let timer = Arc::pin_init(
         pin_init!(Timer {
             calls: AtomicUsize::new(0),
-            drops: drops.clone(),
-            completed <- Opaque::ffi_init(|slot| {
-                // SAFETY: the pin initializer provides the original slot.
-                unsafe { bindings::init_completion(slot) };
-            }),
+            _drops: DropCounter(drops.clone()),
+            completed <- Completion::new(),
             work <- kernel::new_delayed_work!("qrtr-deadline-reschedule"),
         }),
         GFP_KERNEL,
@@ -71,17 +67,14 @@ fn exercise() -> Result {
     let start = Instant::<Monotonic>::now();
     irq_lock::reschedule::<Timer, 1>(timer.clone(), msecs_to_jiffies(10_000));
     irq_lock::reschedule::<Timer, 1>(timer.clone(), msecs_to_jiffies(10));
-    // SAFETY: the original pinned completion remains alive until flush.
-    let completed = unsafe {
-        bindings::wait_for_completion_timeout(timer.completed.get(), msecs_to_jiffies(2_000))
-    };
+    timer.completed.wait_for_completion();
     let elapsed = start.elapsed().as_millis();
     irq_lock::flush(&timer.work);
     let calls = timer.calls.load(Ordering::Acquire);
     drop(timer);
     // Flush must reclaim exactly the queued Arc; changing a pending
     // deadline may not leak the replacement clone or queue it twice.
-    if completed == 0 || elapsed >= 2_000 || calls != 1 || drops.load(Ordering::Acquire) != 1 {
+    if elapsed >= 2_000 || calls != 1 || drops.load(Ordering::Acquire) != 1 {
         return Err(EIO);
     }
     pr_info!("QRTR RETIREMENT RESCHEDULE PASS\n");
