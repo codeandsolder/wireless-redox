@@ -649,9 +649,39 @@ struct Evidence {
     future_expired: bool,
 }
 
+// The request is a short-lived view of the AP owner's topology and beacon.
+// Keep only the inputs needed to revalidate and publish shared intent.
 #[derive(Debug)]
-struct Pending<'a> {
-    request: Request<'a>,
+enum Elements {
+    Empty,
+    One([Element; 1]),
+    Two([Element; 2]),
+}
+
+impl Elements {
+    fn new(elements: &[Element]) -> Result<Self, Error> {
+        match elements {
+            [] => Ok(Self::Empty),
+            [one] => Ok(Self::One([*one])),
+            [one, two] => Ok(Self::Two([*one, *two])),
+            _ => Err(Error::Geometry),
+        }
+    }
+
+    const fn as_slice(&self) -> &[Element] {
+        match self {
+            Self::Empty => &[],
+            Self::One(one) => one,
+            Self::Two(two) => two,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Pending {
+    beacon: BssTime,
+    elements: Elements,
+    route_count: usize,
     before: Revision,
     published: bool,
     // Preserve the original timer schedule, not a second copy of the
@@ -685,7 +715,7 @@ fn current_expiry_expected(
     }
 }
 
-impl Pending<'_> {
+impl Pending {
     fn current_expiry_expected(&self) -> Result<bool, Error> {
         current_expiry_expected(self.original_expiry, self.original_switch)
     }
@@ -701,9 +731,7 @@ impl Pending<'_> {
     }
 
     fn all(&self, test: impl Fn(&Evidence) -> bool) -> bool {
-        self.evidence[..self.request.bindings.len()]
-            .iter()
-            .all(test)
+        self.evidence[..self.route_count].iter().all(test)
     }
 }
 
@@ -715,20 +743,23 @@ impl Pending<'_> {
 /// stream; no new transaction may reuse an unretired stream. The timer event
 /// does not confirm immediate map programming or disabled-link side effects.
 #[derive(Debug, Default)]
-pub struct Slot<'a> {
-    pending: Option<Pending<'a>>,
+pub struct Slot {
+    // Fixed-capacity storage avoids borrowing caller-owned topology across
+    // asynchronous transport publication and timer ingress.
+    routes: [Option<Binding>; MAX_LINKS],
+    pending: Option<Pending>,
     current: Option<Advertisement>,
     draining: bool,
 }
 
-impl<'a> Slot<'a> {
+impl Slot {
     /// Reserve and encode before command publication, without changing TTLM.
     /// # Errors
     /// Busy slot, invalid advertisement, ambiguous timer order or short output.
     pub fn begin(
         &mut self,
         authority: &Authority,
-        request: Request<'a>,
+        request: Request<'_>,
         out: &mut [u8],
     ) -> Result<usize, Error> {
         if self.pending.is_some() || self.draining {
@@ -736,9 +767,16 @@ impl<'a> Slot<'a> {
         }
         let after = authority.preview_advertisement(request.beacon, request.elements)?;
         current_expiry_expected(after.expiry, after.planned.map(|planned| planned.switch))?;
+        let elements = Elements::new(request.elements)?;
         let size = encode_snapshot(request, &after, out)?;
+        self.routes.fill(None);
+        for (destination, source) in self.routes.iter_mut().zip(request.bindings) {
+            *destination = Some(*source);
+        }
         let pending = Pending {
-            request,
+            beacon: request.beacon,
+            elements,
+            route_count: request.bindings.len(),
             before: authority.revision(),
             published: false,
             original_expiry: after.expiry,
@@ -765,14 +803,14 @@ impl<'a> Slot<'a> {
             return Err(Error::State);
         }
         let result = (|| {
-            let request = pending.request;
+            let elements = pending.elements.as_slice();
             if authority.revision() != pending.before
-                || authority.preview_advertisement(request.beacon, request.elements)? != *current
+                || authority.preview_advertisement(pending.beacon, elements)? != *current
             {
                 return Err(Error::Identity);
             }
             authority
-                .advertise(request.beacon, request.elements)
+                .advertise(pending.beacon, elements)
                 .map_err(Error::from)
         })();
         if result.is_ok() {
@@ -801,11 +839,10 @@ impl<'a> Slot<'a> {
         };
         let pending = self.pending.as_mut().ok_or(Error::State)?;
         pending.check(authority, self.current.as_ref().ok_or(Error::State)?)?;
-        let index = pending
-            .request
-            .bindings
+        let index = self
+            .routes
             .iter()
-            .position(|route| *route == ingress)
+            .position(|route| *route == Some(ingress))
             .ok_or(Error::Identity)?;
         if u32::from(report.vdev) != ingress.vif.vdev {
             return Err(Error::Identity);
@@ -929,6 +966,7 @@ impl<'a> Slot<'a> {
     /// is fenced, or the owner proves the command was never published.
     /// This is not a hardware fence or a logical rollback.
     pub const fn ingress_fenced(&mut self) {
+        self.routes = [None; MAX_LINKS];
         self.pending = None;
         self.current = None;
         self.draining = false;

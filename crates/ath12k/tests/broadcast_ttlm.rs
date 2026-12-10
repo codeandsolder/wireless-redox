@@ -742,3 +742,47 @@ fn inventory_represents_phases_not_independent_directional_timers() -> Test {
     assert_eq!(&bytes[28..32], &[2, 0xff, 0, 0]);
     Ok(())
 }
+
+#[test]
+fn pending_publication_owns_original_topology_and_both_elements() -> Test {
+    let (mut a, original_routes) = fixture(true)?;
+    let mut slot = Slot::default();
+    let mut bytes = [0; MAX_BYTES];
+    let before = a.advertisement();
+    {
+        let routes = original_routes;
+        let elements = [
+            full(Direction::Both, FIRST, None, Some(5))?,
+            full(Direction::Both, SECOND, Some(110), Some(3))?,
+        ];
+        check(slot.begin(&a, request(&routes, &elements), &mut bytes))?;
+    }
+    assert_eq!(a.advertisement(), before);
+    check(slot.published(&mut a))?;
+    assert_eq!(
+        a.advertisement().current.mask(Direction::Both, 0),
+        Some(FIRST)
+    );
+    let mut replacement = original_routes[0];
+    replacement.vif.incarnation = nz(999);
+    assert_eq!(
+        slot.observe(&a, replacement, report(replacement, Status::SwitchTime)),
+        Err(Error::Identity)
+    );
+    for route in original_routes {
+        check(slot.observe(&a, route, report(route, Status::SwitchTime)))?;
+        check(slot.observe(&a, route, expired(time(original_routes[0], 105))))?;
+        check(slot.observe(&a, route, report(route, Status::Switched)))?;
+    }
+    check(slot.advance(&mut a, &[TimeWindow::exact(time(original_routes[0], 110))]))?;
+    assert_eq!(
+        a.advertisement().current.mask(Direction::Both, 0),
+        Some(SECOND)
+    );
+    for route in original_routes {
+        check(slot.observe(&a, route, expired(time(original_routes[0], 113))))?;
+    }
+    check(slot.advance(&mut a, &[TimeWindow::exact(time(original_routes[0], 113))]))?;
+    assert!(slot.timers_complete(&a));
+    Ok(())
+}
