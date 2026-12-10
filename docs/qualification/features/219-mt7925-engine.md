@@ -2153,3 +2153,46 @@ Prepared x86 6.18.64 core object recompiled after d26f3a01:
 frame 792 bytes, ReportTransaction::new 456 bytes. All below the
 2048-byte gate. No new physical module or generic-backend stack
 qualification implied. Managed sccache and pinned toolchain used.
+
+### Channel-11 stock MCU control via cold-storage root SSH — 2026-12-10
+
+The user supplied the authorized privileged route: SSH root@asus from
+cold-storage, with the campaign hardware-run and atomic Wyse/Asus lease
+retained. Root Git ownership check needed only the exact claimed
+worktree safe.directory in command-local Git configuration; no global
+Git or sudo policy changed. Existing exact module SHA256
+4759ad5da45fee22255ef4fff0c39ac4a34299d29e9ee0e2b7c22de53d0358eb
+ran in stock monitor mode (native_measure=0, route mask/value zero).
+Capture ap-test-56zvNL, 31 requested and 31 captured FTM frames,
+25 units minimum delta, channel 11, 20 MHz. Stock responder successes
+52 -> 53, zero failures, capture 640 snapshots and 31 BPF records,
+invalid/read/output errors all zero. RMAC route d803 unchanged.
+Three distinct bracketed coherent latches (coarse 739226, 8850536,
+15375790) all bits 24/25 clear. Stock workspace rows 34 and 59 have
+stable ready pairs from the preceding selector/coarse, with new
+selectors 113 and 164 respectively; reject via exact second-lane
+reconstruction. Row 82 has selector 164, dialog 34, first 384823530,
+second 384367532, coarse 15375790, fraction 52, raw fine 1002,
+local 113999500 ps, peer 115800630 ps, residual 1801130 ps, peer
+validity clear. Original condition bytes both zero. No calibrated
+range or flagged stock event inferred. Across three bracketed stock
+controls there are nine coherent unflagged latches and six
+reconstructible workspace/feedback pairs.
+
+Added the three actual bracketed rows to stock-feedback.bin using
+original frames matched by RX vector and next dialog. This exercises
+rejection of two stale pairs and acceptance of the later corrected
+pair for the same selector. Fixture 6983 bytes, SHA256
+9ee6d320ca1098c4806644bfc4dab8ea82b6eadcab72248c896aa32b7c6533a8.
+Original capture directory on Asus:
+/home/jan/analysis/mt7925-ftm-20261207/hostapd-preparation/ap-test-56zvNL
+- snapshots.bin a66b3f39468b5c5e20ac2929d4346828bfe7b70920833c6d4a8cec2561d8c03c
+- stock-conditions.bin 1d73f9c0d21b9c22b59aa124183a5b197531693f63db9761b71d557daa2884ed
+- host-rxd.bin 3b1ab776f7c5d8af4d9df232b162a62014ee3d425345016a5e7018e0dd33652f
+- stock-condition-summary.json a38b352f873891b6db663ddababa6c32fffcad4f2707086b99091e01c50d9cc7
+Asus Monsanto Wi-Fi and wired management restored; Wyse original stock
+kernel, wired management and managed disconnected Wi-Fi restored;
+monitor and diagnostic module removed. Both radio leases released.
+
+Expanded stock freshness regression passed; strict engine-test Clippy,
+formatting and diff checks passed using managed sccache.
