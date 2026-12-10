@@ -578,7 +578,14 @@ fn ordered_update_cancellation_stale_receipts_and_revoked_grant() -> Test {
             setting()?,
             maps(),
         ))?;
-        let mut update = RadioUpdate::new(&program, nz(42));
+        let mut update = checked(RadioUpdate::begin(
+            owner,
+            context,
+            links,
+            setting()?,
+            maps(),
+            nz(42),
+        ))?;
         let first = checked(update.prepare(owner, context, &links))?;
         let old = first.ticket().ok_or("stage")?;
         let first_bytes = first.as_bytes().to_vec();
@@ -633,7 +640,14 @@ fn full_update_and_ambiguous_stage_never_claim_applied_state() -> Test {
             setting()?,
             maps(),
         ))?;
-        let mut update = RadioUpdate::new(&program, nz(43));
+        let mut update = checked(RadioUpdate::begin(
+            owner,
+            context,
+            links,
+            setting()?,
+            maps(),
+            nz(43),
+        ))?;
         for expected in program.frames() {
             let frame = checked(update.prepare(owner, context, &links))?;
             assert_eq!(frame.as_bytes(), expected.as_bytes());
@@ -646,7 +660,14 @@ fn full_update_and_ambiguous_stage_never_claim_applied_state() -> Test {
             update.prepare(owner, context, &links),
             Err(q::Error::Transition)
         ));
-        let mut faulted = RadioUpdate::new(&program, nz(44));
+        let mut faulted = checked(RadioUpdate::begin(
+            owner,
+            context,
+            links,
+            setting()?,
+            maps(),
+            nz(44),
+        ))?;
         let pending = checked(faulted.prepare(owner, context, &links))?
             .ticket()
             .ok_or("stage")?;
@@ -658,6 +679,94 @@ fn full_update_and_ambiguous_stage_never_claim_applied_state() -> Test {
             faulted.prepare(owner, context, &links),
             Err(q::Error::Transition)
         ));
+        Ok(())
+    })
+}
+
+#[test]
+fn ordered_update_cannot_inherit_receipts_for_a_replacement_cohort() -> Test {
+    with_owner(|owner, a, b| {
+        let services = services(true)?;
+        let live = [a.binding, b.binding];
+        let context = ctx(&services, &live);
+        let setting = setting()?;
+        let mut update = checked(RadioUpdate::begin(
+            owner,
+            context,
+            [a, b],
+            setting,
+            maps(),
+            nz(45),
+        ))?;
+        let ticket = checked(update.prepare(owner, context, &[a, b]))?
+            .ticket()
+            .ok_or("disable")?;
+        checked(update.published(ticket))?;
+        checked(update.ordered(ticket))?;
+
+        // A smaller current cohort would independently authorize the
+        // exact same radio program. It is not the original transaction.
+        let smaller = [a.binding];
+        let smaller_context = ctx(&services, &smaller);
+        checked(q::authorize_radio(
+            owner,
+            smaller_context,
+            &[a],
+            setting,
+            maps(),
+        ))?;
+        assert!(matches!(
+            update.prepare(owner, smaller_context, &[a]),
+            Err(q::Error::Identity)
+        ));
+
+        // A new policy revision with otherwise identical parameters is
+        // independently authorized, but cannot reuse the old receipts.
+        let identity = Identity {
+            policy: nz(99),
+            ..b.identity
+        };
+        let changed = Link {
+            identity,
+            advertisement: Advertisement {
+                identity,
+                ..b.advertisement
+            },
+            ..b
+        };
+        checked(q::authorize_radio(
+            owner,
+            context,
+            &[a, changed],
+            setting,
+            maps(),
+        ))?;
+        assert!(matches!(
+            update.prepare(owner, context, &[a, changed]),
+            Err(q::Error::Identity)
+        ));
+
+        // A genuinely updated measurement of the same original policy
+        // and more restrictive physical power remains eligible. Cohort
+        // enumeration order is not part of the authority identity.
+        let refreshed = Link {
+            advertisement: Advertisement {
+                seen: stamp(1000),
+                ..b.advertisement
+            },
+            power: AppliedPower::Common(800),
+            ..b
+        };
+        let refreshed_context = Context {
+            now: stamp(1010),
+            rf_now_ms: 1010,
+            ..context
+        };
+        let next = checked(update.prepare(owner, refreshed_context, &[refreshed, a]))?;
+        assert_eq!(
+            next.as_bytes(),
+            Bitmap::SrgColors(maps().colors).encode(radio()).as_bytes()
+        );
         Ok(())
     })
 }

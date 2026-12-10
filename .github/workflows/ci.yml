@@ -13,7 +13,7 @@ concurrency:
 jobs:
   rust:
     name: Native nightly Linux checks and tests
-    uses: codeandsolder/ci-workflows/.github/workflows/rust-sccache.yml@34fc0b62e0ce19a21b6fd92acc34535107967a26 # main
+    uses: codeandsolder/ci-workflows/.github/workflows/rust-sccache.yml@59e778c301c5cabb7fe1e4b41abaf72cf7495900 # main
     with:
       runner: ubuntu-26.04
       rust-components: "clippy rustfmt"
@@ -54,7 +54,7 @@ jobs:
     name: CI merge gate
     if: ${{ always() }}
     needs: [rust]
-    uses: codeandsolder/ci-workflows/.github/workflows/merge-gate.yml@34fc0b62e0ce19a21b6fd92acc34535107967a26 # main
+    uses: codeandsolder/ci-workflows/.github/workflows/merge-gate.yml@59e778c301c5cabb7fe1e4b41abaf72cf7495900 # main
     with:
       needs-json: ${{ toJSON(needs) }}
       expected-results: '[["rust","success"]]'

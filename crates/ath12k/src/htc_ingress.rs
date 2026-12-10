@@ -51,6 +51,10 @@ pub struct Extent {
 }
 
 impl Extent {
+    const fn new(start: usize, len: usize) -> Self {
+        Self { start, len }
+    }
+
     /// Borrow this validated extent from the exact returned packet.
     #[must_use = "bound the protocol payload to the validated CE completion"]
     pub fn bytes(self, packet: &[u8]) -> Option<&[u8]> {
@@ -112,6 +116,18 @@ pub enum Event {
         /// Transmit pipe to poll after dispatch.
         poll_tx_pipe: u8,
     },
+    /// Read-only echo event consumed by the original transport.
+    Echo {
+        /// Matching published receipt, absent for stale/unmatched replies.
+        receipt: Option<crate::wmi_echo::Receipt>,
+        /// Transmit pipe to poll after consumption.
+        poll_tx_pipe: u8,
+    },
+    /// Calibration-version response consumed by the original transport.
+    CalibrationVersion {
+        /// Transmit pipe to poll after consumption.
+        poll_tx_pipe: u8,
+    },
     /// Radar observed by the original firmware physical radio.
     Radar {
         /// Original boot/PDEV observation, retained without a packet borrow.
@@ -148,6 +164,17 @@ pub enum Event {
     ManagementTx {
         /// Firmware descriptor and terminal status.
         completion: mgmt_tx::Completion,
+        /// Transmit pipe to poll after dispatch.
+        poll_tx_pipe: u8,
+    },
+    /// Original TWT event on the acknowledged physical radio.
+    Twt {
+        /// Boot/PDEV identity from the negotiated WMI route.
+        radio: transport::Radio,
+        /// Validated complete WMI record within the original CPU packet.
+        payload: Extent,
+        /// Original result/ACK observation stamped at ingress, not dispatch.
+        observation: Option<crate::twt_dialog::owner::Observation>,
         /// Transmit pipe to poll after dispatch.
         poll_tx_pipe: u8,
     },
@@ -191,10 +218,7 @@ impl Event {
             } => Self::Service {
                 endpoint,
                 service,
-                payload: Extent {
-                    start: 8,
-                    len: payload.len(),
-                },
+                payload: Self::htc_payload_extent(payload),
                 poll_tx_pipe,
             },
             Inbound::Regulatory {
@@ -203,12 +227,16 @@ impl Event {
                 poll_tx_pipe,
             } => Self::Regulatory {
                 notice,
-                payload: Extent {
-                    start: 8,
-                    len: payload.len(),
-                },
+                payload: Self::htc_payload_extent(payload),
                 poll_tx_pipe,
             },
+            Inbound::Echo {
+                receipt,
+                poll_tx_pipe,
+            } => Self::echo_event(receipt, poll_tx_pipe),
+            Inbound::CalibrationVersion { poll_tx_pipe } => {
+                Self::CalibrationVersion { poll_tx_pipe }
+            }
             Inbound::Radar {
                 observation,
                 poll_tx_pipe,
@@ -234,20 +262,23 @@ impl Event {
                 radio,
                 received,
                 poll_tx_pipe,
-            } => Self::ManagementRx {
-                radio,
-                metadata: received.metadata(),
-                frame: Extent {
-                    start: 8 + received.offset(),
-                    len: received.bytes().len(),
-                },
-                poll_tx_pipe,
-            },
+            } => Self::management_rx_event(radio, received, poll_tx_pipe),
             Inbound::ManagementTx {
                 completion,
                 poll_tx_pipe,
             } => Self::ManagementTx {
                 completion,
+                poll_tx_pipe,
+            },
+            Inbound::Twt {
+                radio,
+                payload,
+                observation,
+                poll_tx_pipe,
+            } => Self::Twt {
+                radio,
+                payload: Self::htc_payload_extent(payload),
+                observation,
                 poll_tx_pipe,
             },
             Inbound::BeaconStatus {
@@ -271,13 +302,34 @@ impl Event {
                 receipt,
                 poll_tx_pipe,
             },
-            Inbound::RawHtt(payload) => Self::RawHtt(Extent {
-                start: 0,
-                len: payload.len(),
-            }),
+            Inbound::RawHtt(payload) => Self::RawHtt(Extent::new(0, payload.len())),
             Inbound::Control(control) => Self::from_control(control),
             Inbound::Discard => Self::Discard,
         }
+    }
+
+    const fn management_rx_event(
+        radio: transport::Radio,
+        received: wmi_mgmt::Received<'_>,
+        poll_tx_pipe: u8,
+    ) -> Self {
+        Self::ManagementRx {
+            radio,
+            metadata: received.metadata(),
+            frame: Extent::new(8 + received.offset(), received.bytes().len()),
+            poll_tx_pipe,
+        }
+    }
+
+    const fn echo_event(receipt: Option<crate::wmi_echo::Receipt>, poll_tx_pipe: u8) -> Self {
+        Self::Echo {
+            receipt,
+            poll_tx_pipe,
+        }
+    }
+
+    const fn htc_payload_extent(payload: &[u8]) -> Extent {
+        Extent::new(8, payload.len())
     }
 
     const fn from_control(control: htc::Control<'_>) -> Self {

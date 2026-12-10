@@ -16,7 +16,10 @@ Stock PD2 Hexagon disassembly (Acer, firmware/wave7/research/
 - d0255b40: packed band-section lengths 0x5800, 0xe800, 0x10c00 after
   0xa000 common bytes, controlled by mask at 0x192.
 - d0253f08: XOR of LE16 halfwords equals 0xffff. The declared length
-  at offset 8 must agree with the actual and mask-derived lengths.
+  at offset 8 is retained as raw provenance; the checked extent is the
+  actual mask-derived size. #263 recovered the checksum caller and a
+  previously booted 6 GHz donor pair with a stale 5 GHz header word;
+  see 263-ath12k-live.md.
 - d02561cc and report d030bf30: version LE16 at 0x15d, reference design
   and customer bytes at 0x3e/0x3f, project LE16 at 0x40, revision at 0x11.
 - d024d0e0: equal masks, checksum check, no merge if calibration version
@@ -76,7 +79,7 @@ cargo test --locked --offline --target-dir "$WORKER_BUILD" -p wireless-ath12k --
 ```
 
 The focused tests exercise all seven geometries, every unsupported mask,
-header truncation, extent mismatch, checksum corruption, zero/absent
+header truncation, actual extent mismatch, retained header metadata, checksum corruption, zero/absent
 calibration, every effective skip bit and exact borrowed range identity,
 reference mismatch, and a checksum collision that must not alias identities.
 

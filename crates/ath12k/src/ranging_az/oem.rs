@@ -252,17 +252,7 @@ impl<'a> Measurement<'a> {
         {
             return Err(Error::Geometry);
         }
-        let length = u16::try_from(self.bytes.len()).map_err(|_| Error::Geometry)?;
-        let out = output
-            .get_mut(..8 + usize::from(length))
-            .ok_or(Error::Output)?;
-        Tlv {
-            tag: Tag::ARRAY_BYTE,
-            value: self.bytes,
-        }
-        .write(&mut out[4..])?;
-        out[..4].copy_from_slice(&0x27001_u32.to_le_bytes());
-        Ok(out)
+        encode_command(self.bytes, output)
     }
 }
 
@@ -288,4 +278,119 @@ fn channel<'a>(dialect: Dialect, input: &mut &'a [u8]) -> Result<Channel<'a>, Er
         peers,
         dialect,
     })
+}
+
+fn encode_command<'a>(bytes: &[u8], output: &'a mut [u8]) -> Result<&'a mut [u8], Error> {
+    let length = u16::try_from(bytes.len()).map_err(|_| Error::Geometry)?;
+    let out = output
+        .get_mut(..8 + usize::from(length))
+        .ok_or(Error::Output)?;
+    Tlv {
+        tag: Tag::ARRAY_BYTE,
+        value: bytes,
+    }
+    .write(&mut out[4..])?;
+    out[..4].copy_from_slice(&0x27001_u32.to_le_bytes());
+    Ok(out)
+}
+
+/// Recovered subtype-one capability or subtype-twenty cancellation request.
+///
+/// Neither a capability query nor a cancel command is an authorization to
+/// range, recycle a wire request ID, or release a firmware-owned resource.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Control {
+    /// Two original tag 0x22 words. Preserve without assigning unsupported
+    /// role or version semantics.
+    Capability([u32; 2]),
+    /// Original tag 0x34 word, whose low 16 bits select the target request.
+    Cancel(u32),
+}
+
+impl Control {
+    /// Canceled request ID, independent of the cancel transaction's own ID.
+    #[must_use = "retain both original request identities"]
+    pub const fn canceled_request(self) -> Option<u16> {
+        match self {
+            Self::Cancel(raw) => {
+                let [a, b, _, _] = raw.to_le_bytes();
+                Some(u16::from_le_bytes([a, b]))
+            }
+            Self::Capability(_) => None,
+        }
+    }
+}
+
+/// Fixed original control request and header metadata.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ControlRequest {
+    /// Complete original request word (request ID in low 16 bits).
+    pub request_word: u32,
+    /// Opaque final request-header word.
+    pub opaque: u32,
+    /// Exact operation and original control words.
+    pub control: Control,
+}
+
+impl ControlRequest {
+    /// Original request ID, not the canceled target's ID.
+    #[must_use = "preserve the cancel transaction or capability query identity"]
+    pub const fn request_id(self) -> u16 {
+        let [a, b, _, _] = self.request_word.to_le_bytes();
+        u16::from_le_bytes([a, b])
+    }
+
+    /// Parse the recovered fixed inner request grammars. Both are identical
+    /// in all four original images.
+    ///
+    /// # Errors
+    /// Wrong subtype, malformed or trailing records.
+    pub fn parse(mut input: &[u8]) -> Result<Self, Error> {
+        let h = required(&mut input, 0x20, 16)?;
+        let control = match word(&h[4..])? {
+            1 => {
+                let r = required(&mut input, 0x22, 12)?;
+                Control::Capability([word(&r[4..])?, word(&r[8..])?])
+            }
+            20 => {
+                let r = required(&mut input, 0x34, 8)?;
+                Control::Cancel(word(&r[4..])?)
+            }
+            _ => return Err(Error::Message),
+        };
+        if !input.is_empty() {
+            return Err(Error::Geometry);
+        }
+        Ok(Self {
+            request_word: word(&h[8..])?,
+            opaque: word(&h[12..])?,
+            control,
+        })
+    }
+
+    /// Encode exact WMI 0x27001 and the inner inclusive-length records.
+    /// No arbitrary OEM subtype, command or RF role is exposed here.
+    ///
+    /// # Errors
+    /// Insufficient output storage.
+    pub fn encode(self, output: &mut [u8]) -> Result<&mut [u8], Error> {
+        let (subtype, body, len) = match self.control {
+            Control::Capability([a, b]) => (1, [0x0022_000c, a, b], 28),
+            Control::Cancel(target) => (20, [0x0034_0008, target, 0], 24),
+        };
+        let words = [
+            0x0020_0010,
+            subtype,
+            self.request_word,
+            self.opaque,
+            body[0],
+            body[1],
+            body[2],
+        ];
+        let mut bytes = [0; 28];
+        for (dst, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+            *dst = word.to_le_bytes();
+        }
+        encode_command(&bytes[..len], output)
+    }
 }
