@@ -38,11 +38,12 @@ window or actual RF wake.
 ## Tests
 
 Managed nightly-2026-12-03 test `-p wireless-mt7925 --test twt_dialog`:
-16 passed. The new fixtures execute the original SessionTransport and
+17 passed. The new fixtures execute the original SessionTransport and
 DmaLink with independent MCU response bytes and a simulated ring backend:
 stale epoch, wrong event/sequence, unsolicited event, wrong hardware
-selector or radio, closed interface, foreign session, guarded rejection,
-matching ACK, duplicate submission, nonzero status, and timeout.
+selector or radio, extended own-MAC mapping, closed interface, foreign
+session, guarded rejection, matching ACK, duplicate submission, nonzero
+status, and timeout.
 They check the actual published command bytes and preserved agreement
 ownership. No physical firmware response is inferred from these fixtures.
 
@@ -58,16 +59,25 @@ references were removed, without enabling or invoking either operation.
 The existing nonallocatable .stack_sizes warning remains. Codegen
 artifact SHA256 2f679999d07e049230c6615e8aaf8c22afa662998662c7b9e2fea75e812be2c5.
 Evidence logs: qualification-20261205-genl/twt-342-20261210.
-Subsequent selector refinement uses the existing acknowledged BASIC
-mapping and eliminates the independent selector parameter.
+Subsequent selector refinement e89c05c0 uses the existing acknowledged
+BASIC mapping and eliminates the independent selector parameter. The
+concrete code-generation check repeated on that exact source also
+passed: the same 1031/320/447 frame counts and stack maxima, and
+1640/648-byte submit/read_tsf frames. Kernel ABI unchanged.
+Final compile-only module SHA256:
+c4cb403a0a193e9c1051dec56ef2ea2aacfb1023c6324d6a9d263e49198208aa.
+No compile-only references or generated binaries retained.
 
 ## Remaining physical gates
 
 Qualify actual MAC-info query response and hardware-BSSID mapping on
 the target firmware; correlate raw TSF with the exact clock incarnation.
 Connect original TWT action TX/RX and peer/PMF validation to the shared
-authority. Prove actual agreement installation, service-window timing
-and wake behavior, pause/resume, teardown scope, and old-event drainage.
+authority. The #360 management ingress Routed::into_admitted retains the
+original frame and replay proof for action consumers; do not reconstruct
+PMF admission or bypass the original management TX owner. Prove actual
+agreement installation, service-window timing and wake behavior,
+pause/resume, teardown scope, and old-event drainage.
 The positive transmit/association and data prerequisites #360/#361/#312
 must remain intact. Do not mark the task published on the strength of
 the software checkpoint or a raw TSF response alone.
