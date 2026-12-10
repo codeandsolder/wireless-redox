@@ -73,6 +73,18 @@ class RawDMAWitnessTests(unittest.TestCase):
         self.assertEqual(result["report_formats"], {0: 2, 1: 1})
         self.assertEqual(result["records"][0]["words"], WORDS)
 
+    def test_txfree_original_envelope_without_inventing_body(self):
+        events = [rx(), record(), end(),
+                  rx(103, length=20, header=0x30020014), end(104),
+                  rx(105, length=28, header=0x30030014), end(106),
+                  rx(107, length=20, header=0x30010014), end(108, accepted=1)]
+        result = self.run_trace(trace(events))
+        self.assertEqual(result["txfree_geometry"], {
+            "20/20/2/0": 1, "28/20/3/0": 1, "20/20/1/1": 1,
+        })
+        self.assertEqual(result["txfree_envelopes"][1]["header"], 0x30030014)
+        self.assertNotIn("tokens", result["txfree_envelopes"][0])
+
     def test_format_mismatch_is_observed_not_rewritten(self):
         events = [request(), rx(), record(), match(), end(103)]
         result = self.run_trace(trace(events))
