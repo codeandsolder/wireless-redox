@@ -691,6 +691,21 @@ mod bound {
     }
 
     #[test]
+    fn readiness_requires_each_original_member_even_with_sparse_slots() -> Result<(), String> {
+        use wireless_ath12k::platform_group::BootProgress;
+        let inventory = check(inventory(A, B))?;
+        let mut progress = BootProgress::new(inventory);
+        check(progress.ready(A))?;
+        check(progress.ready(A))?;
+        assert!(!progress.complete());
+        assert!(progress.ready(OLD).is_err());
+        assert!(!progress.complete());
+        check(progress.ready(B))?;
+        assert!(progress.complete());
+        Ok(())
+    }
+
+    #[test]
     fn firmware_restart_preserves_linux_leases_and_rejects_stale_boots() -> Result<(), String> {
         use wireless_ath12k::{
             ce_hw::Chip,
@@ -733,14 +748,6 @@ mod bound {
         assert!(check(leases.admit(second))?.is_none());
         let inventory = check(leases.admit(first))?.ok_or("incomplete topology")?;
         check(leases.running())?;
-        let mut progress = BootProgress::new(inventory);
-        check(progress.ready(A))?;
-        check(progress.ready(A))?;
-        assert!(!progress.complete());
-        assert!(progress.ready(OLD).is_err());
-        assert!(!progress.complete());
-        check(progress.ready(B))?;
-        assert!(progress.complete());
 
         let log = Log::default();
         let mut original = group(inventory, &log)?;
@@ -749,6 +756,10 @@ mod bound {
         // Fail the real final physical barrier. No successor exists yet.
         log.borrow_mut().fail = Some(Event::Physical(GroupShutdown::StopDma));
         while original.advance().is_ok_and(|step| step.is_some()) {}
+        assert_eq!(
+            original.phase(),
+            Phase::GroupShutdown(GroupShutdown::StopDma)
+        );
         assert!(original.restart().is_err());
         assert_eq!(
             leases.detach(first),
