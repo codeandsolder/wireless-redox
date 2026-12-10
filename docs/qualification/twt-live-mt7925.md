@@ -687,3 +687,80 @@ the interface operation remains EOPNOTSUPP (-95) on the #360 baseline;
 the scheduler read-only test itself passed. No RF association or active
 timer/negotiation or same-boot producer fence claimed. Hardware restored
 and lease released; associated test still depends on #360/#312.
+
+## Radio scope, closing publication and retirement — 2026-12-10 23:15 Warsaw
+
+The actual scheduler ingress at 0xe009ae8c..ae9e rejects own-MAC
+selectors above 31; this is narrower than the generic BASIC BSS
+selector. The TWT target now rejects 32..63 before sending a setup
+action. The decoder names controls 4/5/6 GlobalReset/RadioSuspend/
+RadioResume and no longer supplies a misleading per-peer reset
+encoder. Control 4 clears the entire scheduler. Control 5 at
+0xe009b2e4..b494 changes the context state and drains the selected
+radio's whole timer heap (0xe009b45e..b464). Control 6 at
+0xe009b496..b682 has both a state-4 retarget path and a whole-radio
+heap drain path. Neither is a general individual pause/resume
+operation. Control 3 also changes global power flags. Retain the
+original independent add/delete protocol and do not emit these
+destructive controls as a shortcut.
+
+The original context/timer association is now checked against
+the acknowledged BSS radio, including rejection of an unresolved
+radio as a positive linked timer observation. Raw timer membership
+remains available as diagnostics for either physical heap. A
+joined publication can be reconciled against the exact retained
+Closing BSS incarnation (including an add racing peer teardown);
+standalone TSF/diagnostic access and new operations still require
+active admission. The kernel checks the exact publication before
+and after the read under the original station operation gate.
+After physical device retirement, one retained packet/MCU owner
+no longer blocks joining unrelated higher-index agreements:
+retire each independently and return the first failure if any.
+
+Additional firmware execution ordering, from the exact archived
+ROM and PP16-decoded patch, not a physical active-flow result:
+
+- Queue 0 is the circular list at GP-0x1114 = 0x022116ec,
+  next/prev/count at +0/+4/+8. The archived idle list is
+  self/self/0. Both agreement command and timer pointer messages
+  append via 0xe009be56 -> 0x008491ce. ROM slot 0x00829bb8
+  resolves to 0x0084927c.
+- 0x0084927c..92c6 unlinks and decrements the queue count before
+  calling 0x00849058 -> 0x008ffe08 -> 0x0090208e. That dispatcher
+  selects a callback via the internal message kind at +8 and
+  calls it at 0x009020d2. Thus an empty queue can coexist with
+  an executing callback; neither queue count nor timer heap
+  absence is a completion receipt.
+- For recognized unified commands, 0xe002ef64..f0a0 dispatches
+  the handler at 0xe002f076. On the normal zero-return branch,
+  when ACK flags request it, 0xe002f040 calls 0xe002ef1c,
+  which builds the result and submits it via 0xe00850e6 at
+  0xe002ef56. The dispatcher then releases the incoming command
+  and calls the deferred queue drain through 0x00829bb8 at
+  0xe002f094..f09c. Result submission precedes this drain.
+  A subsequent command on the same serialized firmware worker
+  is a candidate for ordering the prior drain, not yet a
+  qualified same-boot producer fence: establish actual handler
+  serialization, timer cancellation versus ISR enqueue, and
+  whether a stale callback can reinsert the old timer.
+- Timer callback 0xe009a7da takes the interrupt exclusion
+  primitive via 0x008299dc; it enqueues the timer pointer before
+  removing the heap root and releases exclusion via 0x008299e0.
+  Context release 0xe009a554 clears allocation/state but leaves
+  stale copied selectors/back-pointer; requiring a null pointer
+  after every delete would incorrectly reject legitimate release.
+
+Read-only analysis evidence on Asus:
+analysis/mt7925-twt-342-20261210/queue-fence-20261210-2300/
+(queue-fence-decoded.txt, barrier-decoded.txt,
+queue-dispatch-decoded.txt, scripts and evidence.sha256).
+
+Integrated hosted regressions at 68047526 + #360 63f9b5f1:
+61 MT7925 TWT dialog, 17 shared TWT and 11 ath12k TWT tests
+passed; final retirement/closing-publication refinement reran
+all 61 MT7925 cases; strict three-crate focused Clippy passed.
+The original standalone main combination still lacks #360's
+management interfaces; use the combined tree. Exact final
+hosted source tree aae8fcb80ad6d756b651a4ec617ecb425d5def0a.
+Receipts: qualification-20261205-genl/twt-342-20261210/
+radio-scope-20261210-2254/. No new physical active-flow result.
