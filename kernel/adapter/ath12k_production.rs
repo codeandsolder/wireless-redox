@@ -24,6 +24,9 @@ use super::{
     recovery, wlfw,
 };
 
+#[path = "ath12k_production/sawf.rs"]
+pub(crate) mod sawf;
+
 unsafe extern "C" {
     fn wireless_redox_platform_module_hold() -> bool;
     fn wireless_redox_platform_module_release();

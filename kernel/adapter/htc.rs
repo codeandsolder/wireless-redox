@@ -12,6 +12,7 @@ pub(crate) mod calibration_cache;
 
 use core::{
     num::NonZeroU16,
+    ops::DerefMut,
     sync::atomic::{AtomicBool, Ordering},
 };
 use kernel::{
@@ -25,7 +26,9 @@ use wireless_ath12k::{
     firmware_boot::Boot,
     htc::{Endpoint, Service},
     htc_ingress::{self, Event, Ingress},
-    htt, key_program, mgmt_tx, peer, qmi_session, regulatory, regulatory_policy, ring_io, scan,
+    htt, key_program, mgmt_tx, peer, qmi_session, regulatory, regulatory_policy, ring_io,
+    sawf::{self, class_owner as sawf_class},
+    scan,
     transport::{self, BootIdentity, ControlTicket, Reservation, RetirementError, VifTarget},
     twt_dialog::owner as twt_owner,
     vdev, wmi_echo, wmi_key, wmi_regulatory, wmi_vdev,
@@ -137,6 +140,7 @@ pub(crate) enum Ticket {
     Peer(peer::Ticket),
     TwtRadio(ControlTicket),
     TwtDialog(ControlTicket),
+    SawfClass(sawf_class::Ticket),
 }
 
 /// A unique mapped but unpublished HTC packet, with the original credit
@@ -1518,6 +1522,123 @@ impl<P: Protocol> Controller<P> {
         self.finish_mapping(pipe, Some(Ticket::Peer(ticket)), reservation, mapped)
     }
 
+    /// Map an original SoC-wide class command after jointly reserving its
+    /// class ticket and transport credits. The table remains serialized by
+    /// the upper owner, outside the IRQ locks.
+    pub(crate) fn prepare_sawf_class<S, C>(
+        &self,
+        owner: &mut sawf_class::Table<S, C>,
+        class: sawf::ClassId,
+    ) -> core::result::Result<Option<Pending>, PrepareError>
+    where
+        S: DerefMut<Target = [sawf_class::ClassSlot]>,
+        C: DerefMut<Target = [sawf_class::ConsumerSlot]>,
+    {
+        let (pipe, frame) = {
+            let mut ingress = self.shared.ingress.lock();
+            self.admission()?;
+            let transport = ingress.transport_mut()?;
+            let ready = transport
+                .radio_ready()
+                .ok_or(transport::Error::RadioNotReady)?;
+            let pipe = transport
+                .binding(ready.plan().endpoint())
+                .ok_or(transport::Error::UnboundEndpoint)?
+                .tx_pipe;
+            let Some(frame) = transport.prepare_sawf_class(owner, class)? else {
+                return Ok(None);
+            };
+            (pipe, frame)
+        };
+        let ticket = frame.ticket();
+        let mapped = self.map(frame.bytes());
+        self.finish_mapping_with(
+            pipe,
+            Some(Ticket::SawfClass(ticket)),
+            frame.into_reservation(),
+            mapped,
+            |reservation| {
+                self.cancel_sawf_class_unmapped(owner, reservation)
+                    .map(|()| None)
+            },
+        )
+        .map(Some)
+    }
+
+    /// Keep the exact class table exclusively borrowed through CE commit.
+    /// Generic publication cannot consume this packet.
+    pub(crate) fn publish_sawf_class<S, C>(
+        &self,
+        hif: &Hif<Self>,
+        pending: &mut Pending,
+        owner: &mut sawf_class::Table<S, C>,
+    ) -> core::result::Result<bool, PublishError>
+    where
+        S: DerefMut<Target = [sawf_class::ClassSlot]>,
+        C: DerefMut<Target = [sawf_class::ConsumerSlot]>,
+    {
+        if pending.identity.boot != self.shared.boot {
+            return Err(PublishError::WrongBoot);
+        }
+        if pending.send.is_none() {
+            return Err(PublishError::AlreadyPublished);
+        }
+        let Some(Ticket::SawfClass(ticket)) = pending.ticket else {
+            return Err(PublishError::Ingress(htc_ingress::Error::Transport(
+                transport::Error::InvalidReservation,
+            )));
+        };
+        let mut ingress = self.shared.ingress.lock();
+        self.admission().map_err(PublishError::Ingress)?;
+        let transport = ingress.transport_mut().map_err(PublishError::Ingress)?;
+        transport
+            .publish_sawf_class(owner, ticket, |transport| {
+                hif.submit(
+                    pending.identity,
+                    transport,
+                    core::slice::from_mut(&mut pending.send),
+                    None,
+                )
+                .map(|count| count != 0)
+                .map_err(PublishError::Ring)
+            })
+            .map_err(|error| PublishError::Ingress(htc_ingress::Error::Transport(error)))?
+    }
+
+    /// Cancel an unpublished mapped command with its original class table.
+    pub(crate) fn cancel_sawf_class<S, C>(
+        &self,
+        pending: &mut Pending,
+        owner: &mut sawf_class::Table<S, C>,
+    ) -> core::result::Result<(), PublishError>
+    where
+        S: DerefMut<Target = [sawf_class::ClassSlot]>,
+        C: DerefMut<Target = [sawf_class::ConsumerSlot]>,
+    {
+        self.cancel_with(pending, |reservation| {
+            self.cancel_sawf_class_unmapped(owner, reservation)
+                .map(|()| None)
+        })
+        .map(|_| ())
+    }
+
+    /// Retire the original class and transport reservation after mapping
+    /// failure or after new command admission closed.
+    pub(crate) fn cancel_sawf_class_unmapped<S, C>(
+        &self,
+        owner: &mut sawf_class::Table<S, C>,
+        reservation: Reservation,
+    ) -> core::result::Result<(), RetirementError>
+    where
+        S: DerefMut<Target = [sawf_class::ClassSlot]>,
+        C: DerefMut<Target = [sawf_class::ConsumerSlot]>,
+    {
+        self.shared
+            .ingress
+            .lock()
+            .cancel_sawf_class(owner, reservation)
+    }
+
     /// Reserve service credits and map the full encoded HTC frame outside
     /// the transport lock. The pipe comes from the negotiated binding.
     pub(crate) fn prepare_service(
@@ -1587,6 +1708,23 @@ impl<P: Protocol> Controller<P> {
         reservation: Reservation,
         mapped: Result<ce_owner::Buffer<streaming::Tx>>,
     ) -> core::result::Result<Pending, PrepareError> {
+        self.finish_mapping_with(pipe, ticket, reservation, mapped, |reservation| {
+            self.shared
+                .peers
+                .with_peers(|peers| self.shared.ingress.lock().cancel(reservation, peers))
+        })
+    }
+
+    fn finish_mapping_with(
+        &self,
+        pipe: u8,
+        ticket: Option<Ticket>,
+        reservation: Reservation,
+        mapped: Result<ce_owner::Buffer<streaming::Tx>>,
+        cancel: impl FnOnce(
+            Reservation,
+        ) -> core::result::Result<Option<wmi_key::Receipt>, RetirementError>,
+    ) -> core::result::Result<Pending, PrepareError> {
         match mapped {
             Ok(buffer) => Ok(Pending {
                 identity: Identity {
@@ -1600,11 +1738,7 @@ impl<P: Protocol> Controller<P> {
                 ticket,
             }),
             Err(reason) => {
-                let (retirement, cancelled_key) = match self
-                    .shared
-                    .peers
-                    .with_peers(|peers| self.shared.ingress.lock().cancel(reservation, peers))
-                {
+                let (retirement, cancelled_key) = match cancel(reservation) {
                     Ok(receipt) => (None, receipt),
                     Err(retained) => (Some(retained), None),
                 };
@@ -1671,6 +1805,20 @@ impl<P: Protocol> Controller<P> {
         &self,
         pending: &mut Pending,
     ) -> core::result::Result<Option<wmi_key::Receipt>, PublishError> {
+        self.cancel_with(pending, |reservation| {
+            self.shared
+                .peers
+                .with_peers(|peers| self.shared.ingress.lock().cancel(reservation, peers))
+        })
+    }
+
+    fn cancel_with(
+        &self,
+        pending: &mut Pending,
+        cancel: impl FnOnce(
+            Reservation,
+        ) -> core::result::Result<Option<wmi_key::Receipt>, RetirementError>,
+    ) -> core::result::Result<Option<wmi_key::Receipt>, PublishError> {
         if pending.identity.boot != self.shared.boot {
             return Err(PublishError::WrongBoot);
         }
@@ -1678,10 +1826,7 @@ impl<P: Protocol> Controller<P> {
             buffer,
             reservation,
         } = pending.send.take().ok_or(PublishError::AlreadyPublished)?;
-        let cancelled = self
-            .shared
-            .peers
-            .with_peers(|peers| self.shared.ingress.lock().cancel(reservation, peers));
+        let cancelled = cancel(reservation);
         match cancelled {
             Ok(receipt) => {
                 drop(buffer);

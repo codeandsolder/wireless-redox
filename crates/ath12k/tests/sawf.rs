@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
-use core::num::{NonZeroU32, NonZeroU64};
+use core::num::NonZeroU64;
 use wireless_ath12k::{
     htt::PeerMap,
     peer::{Generations, LinkSlot, LinkSpec, MLD_COUNT, Mode, Registry, StationSlot, WireEvent},
@@ -13,73 +13,26 @@ use wireless_ath12k::{
     wmi_assoc::{Association, MAX_BYTES},
     wmi_peer::{Address, Event, Kind},
 };
-use wireless_ieee80211::qos::Tid;
-use wireless_mac80211::{
-    service_policy::{
-        Authority, Capacity, Contract, Delegation, EntryView, Flow, Install, Observation,
-        Operation, Phase, Policy, Resource, Slot, Targets,
-    },
-    telemetry::{Clock, Stamp},
+use wireless_mac80211::service_policy::{
+    Contract, Delegation, EntryView, Install, Operation, Phase, Targets,
+};
+
+#[path = "support/sawf.rs"]
+mod sawf_fixture;
+use sawf_fixture::{
+    Owner, admit, class_table, entry, id, nz, qualification, request, stamp, target,
 };
 
 type Test<T = ()> = Result<T, String>;
-type Owner = Authority<Vec<Slot>>;
 const ONE: NonZeroU64 = NonZeroU64::MIN;
 const BOOT: BootIdentity = BootIdentity {
     device: ONE,
     generation: ONE,
 };
 const MAC: [u8; 6] = [2, 0x11, 0x22, 0x33, 0x44, 0x55];
-const RESOURCE: Resource = Resource {
-    device: ONE,
-    domain: ONE,
-};
 
 fn check<T, E: core::fmt::Debug>(r: Result<T, E>) -> Test<T> {
     r.map_err(|e| format!("{e:?}"))
-}
-fn nz(x: u32) -> Test<NonZeroU32> {
-    NonZeroU32::new(x).ok_or_else(|| "zero".into())
-}
-fn id(x: u32) -> Test<ClassId> {
-    ClassId::new(nz(x)?).ok_or_else(|| "class".into())
-}
-const fn stamp(ticks: u64) -> Stamp {
-    Stamp {
-        clock: Clock {
-            domain: ONE,
-            hz: ONE.saturating_add(999_999),
-        },
-        ticks,
-    }
-}
-fn qualification() -> Test<Qualification> {
-    // Fixture-specific qualified scale evidence, not a production default.
-    Ok(Qualification {
-        boot: BOOT,
-        classes: true,
-        queues: true,
-        peer_latency: true,
-        units: Units {
-            class_rate_bps: nz(1000)?,
-            peer_interval_us: nz(1000)?,
-            peer_delay_us: nz(1000)?,
-            peer_rate_bps: nz(1000)?,
-            peer_burst_max: nz(65_535)?,
-        },
-    })
-}
-fn target() -> Test<Contract> {
-    Contract::new(
-        ONE.saturating_add(999_999),
-        Targets {
-            minimum_bps: 1_000_000,
-            interval_us: Some(nz(10_000)?),
-            burst_bytes: Some(nz(1500)?),
-            delay_us: Some(nz(25_000)?),
-        },
-    )
-    .ok_or_else(|| "contract".into())
 }
 fn fixture(test: impl FnOnce(&mut Registry<'_>, &mut Owner, Binding, Operation) -> Test) -> Test {
     let mut generations = Generations::default();
@@ -166,64 +119,13 @@ fn bind_peer(
         peer: incarnation,
     })
 }
-fn admit(binding: Binding) -> Test<(Owner, Operation)> {
-    let policy = Policy::new(nz(1000)?, nz(1_000_000)?, 250, 200, nz(5000)?).ok_or("policy")?;
-    let mut owner = check(Authority::new(
-        RESOURCE,
-        ONE,
-        stamp(0).clock,
-        policy,
-        (0..4).map(|_| Slot::default()).collect::<Vec<_>>(),
-    ))?;
-    check(owner.capacity(
-        Capacity {
-            resource: RESOURCE,
-            at: stamp(100_000),
-            available_us_per_second: Some(800_000),
-        },
-        stamp(100_000),
-    ))?;
-    let install = request(&mut owner, binding)?;
-    Ok((owner, install))
-}
-
-fn request(owner: &mut Owner, binding: Binding) -> Test<Operation> {
-    let flow = Flow {
-        interface: binding.interface,
-        peer: binding.peer,
-        tid: Tid::new(5).ok_or("TID")?,
-    };
-    check(owner.request(
-        flow,
-        target()?,
-        Delegation::Firmware {
-            class: id(128)?.shared(),
-        },
-        Observation {
-            resource: RESOURCE,
-            flow,
-            start: stamp(0),
-            end: stamp(100_000),
-            acked_bytes: Some(125_000),
-            airtime_us: Some(10_000),
-            queued_bytes: 1500,
-            oldest: Some(stamp(99_000)),
-            last_service: Some(stamp(99_000)),
-        },
-        stamp(100_000),
-    ))
-}
 fn wire(words: &[u32]) -> Vec<u8> {
     words.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
-fn entry(owner: &Owner, op: Operation) -> Test<EntryView> {
-    check(owner.view(op.ticket()))
-}
-
 #[test]
 fn actual_class_projection_uses_class_index_and_exact_targets_without_rate_boost() -> Test {
     fixture(|registry, owner, binding, op| {
-        let q = qualification()?;
+        let q = qualification(BOOT)?;
         let class = check(Class::project(
             q,
             registry,
@@ -278,7 +180,7 @@ fn actual_class_projection_uses_class_index_and_exact_targets_without_rate_boost
 #[test]
 fn invalid_units_or_global_parameters_cannot_silently_change_a_contract() -> Test {
     fixture(|registry, owner, binding, op| {
-        let q = qualification()?;
+        let q = qualification(BOOT)?;
         let original = entry(owner, op)?;
         let not_exact = Qualification {
             units: Units {
@@ -372,7 +274,7 @@ fn invalid_units_or_global_parameters_cannot_silently_change_a_contract() -> Tes
 #[test]
 fn class_and_queue_interface_preserve_shared_tids_and_distinguish_missing_report() -> Test {
     fixture(|registry, owner, binding, op| {
-        let q = qualification()?;
+        let q = qualification(BOOT)?;
         let e = entry(owner, op)?;
         let mut out = [0xaa; 12];
         assert_eq!(
@@ -431,7 +333,7 @@ fn class_and_queue_interface_preserve_shared_tids_and_distinguish_missing_report
 #[test]
 fn relative_ul_update_uses_accepted_not_desired_removal_amount() -> Test {
     fixture(|registry, owner, binding, op| {
-        let q = qualification()?;
+        let q = qualification(BOOT)?;
         let e = entry(owner, op)?;
         let add = check(PeerLatency::project(q, registry, binding, e, Delta::Add))?;
         let mut out = [0xaa; 64];
@@ -506,7 +408,7 @@ fn relative_ul_update_uses_accepted_not_desired_removal_amount() -> Test {
 #[test]
 fn unknown_install_does_not_invent_subtraction_or_accepted_qos() -> Test {
     fixture(|registry, owner, binding, op| {
-        let q = qualification()?;
+        let q = qualification(BOOT)?;
         check(owner.finish_install(op, Install::Unknown, stamp(100_001)))?;
         let removal = check(owner.remove(op.ticket(), stamp(100_002)))?;
         let e = entry(owner, removal)?;
@@ -526,7 +428,7 @@ fn unknown_install_does_not_invent_subtraction_or_accepted_qos() -> Test {
 #[test]
 fn all_commands_require_original_live_peer_and_independent_qualification() -> Test {
     fixture(|registry, owner, binding, op| {
-        let q = qualification()?;
+        let q = qualification(BOOT)?;
         let e = entry(owner, op)?;
         let old_boot = BootIdentity {
             generation: ONE.saturating_add(1),
@@ -625,7 +527,7 @@ fn map_reports_reject_invalid_entries_duplicates_and_partial_words() {
 fn dynamic_queue_observations_keep_remapped_tid_and_qualified_layout() -> Test {
     use sawf::{DynamicMap, QueueLayout};
     fixture(|registry, owner, binding, op| {
-        let q = qualification()?;
+        let q = qualification(BOOT)?;
         let original = entry(owner, op)?;
         let header = 0x002a_022e;
         // TID 5 host queue, TID 7 firmware queue, group 3.
@@ -679,28 +581,6 @@ fn dynamic_queue_observations_keep_remapped_tid_and_qualified_layout() -> Test {
     })
 }
 
-type ClassTable = sawf::class_owner::Table<
-    Vec<sawf::class_owner::ClassSlot>,
-    Vec<sawf::class_owner::ConsumerSlot>,
->;
-
-fn class_table(identity: NonZeroU64) -> Test<ClassTable> {
-    let mut boots = [None; MAX_DEVICES];
-    boots[0] = Some(BOOT);
-    let inventory = check(wireless_ath12k::platform_lifecycle::Inventory::new(&boots))?;
-    check(ClassTable::new(
-        identity,
-        qualification()?,
-        inventory,
-        (0..sawf::class_owner::CLASS_COUNT)
-            .map(|_| sawf::class_owner::ClassSlot::default())
-            .collect(),
-        (0..4)
-            .map(|_| sawf::class_owner::ConsumerSlot::default())
-            .collect(),
-    ))
-}
-
 #[test]
 fn soc_global_classes_share_exact_configuration_and_disable_only_after_last_consumer() -> Test {
     use sawf::class_owner::{Action, Error, Outcome};
@@ -712,7 +592,7 @@ fn soc_global_classes_share_exact_configuration_and_disable_only_after_last_cons
             ONE.saturating_add(58),
         )?;
         let install_b = request(owner, second)?;
-        let mut table = class_table(ONE)?;
+        let mut table = class_table(ONE, BOOT)?;
         let a = check(table.attach(registry, first, entry(owner, install)?, Extras::default()))?;
         assert_eq!(
             table.attach(registry, first, entry(owner, install)?, Extras::default()),
@@ -805,8 +685,8 @@ fn soc_global_classes_share_exact_configuration_and_disable_only_after_last_cons
 fn last_consumer_cancellation_cannot_publish_obsolete_create_or_reuse_foreign_ticket() -> Test {
     use sawf::class_owner::{Error, Outcome};
     fixture(|registry, owner, binding, install| {
-        let mut table = class_table(ONE)?;
-        let mut foreign = class_table(ONE.saturating_add(1))?;
+        let mut table = class_table(ONE, BOOT)?;
+        let mut foreign = class_table(ONE.saturating_add(1), BOOT)?;
         let original = entry(owner, install)?;
         let a = check(table.attach(registry, binding, original, Extras::default()))?;
         let b = check(foreign.attach(registry, binding, original, Extras::default()))?;
@@ -830,7 +710,7 @@ fn last_consumer_cancellation_cannot_publish_obsolete_create_or_reuse_foreign_ti
 fn uncertain_class_publication_prevents_replay_or_retirement_until_original_fence() -> Test {
     use sawf::class_owner::{Error, Outcome};
     fixture(|registry, owner, binding, install| {
-        let mut table = class_table(ONE)?;
+        let mut table = class_table(ONE, BOOT)?;
         let original = entry(owner, install)?;
         let consumer = check(table.attach(registry, binding, original, Extras::default()))?;
         let mut out = [0; 64];

@@ -1,0 +1,230 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Native SoC-wide SAWF class authority. Retain the original upper policy
+//! contracts and the actual mapped transport packet through backpressure.
+//! One instance per qualified boot, never one per VIF or TID.
+
+use core::num::NonZeroU64;
+use kernel::{error::Error as KernelError, prelude::*};
+use wireless_ath12k::{
+    htc_ingress,
+    platform_lifecycle::DevicesDrained,
+    sawf::{self, class_owner},
+    transport::{self, RetirementError},
+};
+use wireless_mac80211::service_policy::EntryView;
+
+use super::super::{hif_start::Runtime, htc, peer_group};
+
+type Table = class_owner::Table<KVVec<class_owner::ClassSlot>, KVVec<class_owner::ConsumerSlot>>;
+
+pub(crate) enum Error {
+    Kernel(KernelError),
+    Class(class_owner::Error),
+    Ingress(htc_ingress::Error),
+    Publish(htc::PublishError),
+    Retirement(transport::Error),
+}
+
+impl core::fmt::Debug for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Kernel(e) => f.debug_tuple("Kernel").field(e).finish(),
+            Self::Class(e) => f.debug_tuple("Class").field(e).finish(),
+            Self::Ingress(e) => f.debug_tuple("Ingress").field(e).finish(),
+            Self::Publish(e) => f.debug_tuple("Publish").field(e).finish(),
+            Self::Retirement(e) => f.debug_tuple("Retirement").field(e).finish(),
+        }
+    }
+}
+
+type Result<T> = core::result::Result<T, Error>;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Progress {
+    Idle,
+    Closed,
+    Credits,
+    Ring,
+    Cancelled,
+    Submitted(sawf::ClassId),
+}
+
+/// The actual boot-wide owner, serialized by the existing upper policy
+/// owner. Construction requires independent, positive image qualification.
+#[must_use = "retain through terminal class and transport retirement"]
+pub(crate) struct Owner {
+    peers: peer_group::Group,
+    table: Table,
+    pending: Option<htc::Pending>,
+    unmapped: Option<RetirementError>,
+}
+
+fn slots<T: Default>(count: usize) -> Result<KVVec<T>> {
+    let mut slots = KVVec::with_capacity(count, GFP_KERNEL).map_err(|_| Error::Kernel(ENOMEM))?;
+    for _ in 0..count {
+        slots
+            .push(T::default(), GFP_KERNEL)
+            .map_err(|_| Error::Kernel(ENOMEM))?;
+    }
+    Ok(slots)
+}
+
+impl Owner {
+    #[inline(never)]
+    pub(crate) fn new<P: htc::Protocol>(
+        runtime: &Runtime<'_, P>,
+        identity: NonZeroU64,
+        qualification: sawf::Qualification,
+        consumers: usize,
+    ) -> Result<Self> {
+        let controller = runtime.controller;
+        let peers = controller.peers().clone();
+        let radio = controller
+            .radio_ready()
+            .map_err(Error::Ingress)?
+            .ok_or(Error::Class(class_owner::Error::Identity))?
+            .radio();
+        if radio.boot != qualification.boot
+            || controller.boot() != qualification.boot
+            || !peers.contains(qualification.boot)
+        {
+            return Err(Error::Class(class_owner::Error::Identity));
+        }
+        let table = Table::new(
+            identity,
+            qualification,
+            peers.inventory(),
+            slots(class_owner::CLASS_COUNT)?,
+            slots(consumers)?,
+        )
+        .map_err(Error::Class)?;
+        Ok(Self {
+            peers,
+            table,
+            pending: None,
+            unmapped: None,
+        })
+    }
+
+    /// Attach only an actual shared installing entry. Upper serialization
+    /// must keep the original contract and peer ownership through removal.
+    pub(crate) fn attach(
+        &mut self,
+        binding: sawf::Binding,
+        entry: EntryView,
+        extras: sawf::Extras,
+    ) -> Result<class_owner::Consumer> {
+        self.peers.with_peers(|peers| {
+            self.table
+                .attach(
+                    peers.ok_or(Error::Class(class_owner::Error::Identity))?,
+                    binding,
+                    entry,
+                    extras,
+                )
+                .map_err(Error::Class)
+        })
+    }
+
+    /// Transport submission is not actual service acceptance.
+    pub(crate) fn submitted(&self, consumer: class_owner::Consumer) -> Result<bool> {
+        self.table.submitted(consumer).map_err(Error::Class)
+    }
+
+    /// Only the upper owner which joined queue-map and relative-latency
+    /// retirement may release its original class consumer.
+    pub(crate) fn retire_consumer(&mut self, consumer: class_owner::Consumer) -> Result<()> {
+        self.table.retire_consumer(consumer).map_err(Error::Class)
+    }
+
+    pub(crate) fn close(&mut self) {
+        self.table.close();
+    }
+
+    /// Advance the original pending operation or next dirty class on real
+    /// policy, credit or ring-space events. No worker or polling loop.
+    #[inline(never)]
+    pub(crate) fn advance<P: htc::Protocol>(
+        &mut self,
+        runtime: &Runtime<'_, P>,
+    ) -> Result<Progress> {
+        let controller = runtime.controller;
+        if controller.boot() != self.table.boot() || !self.peers.same_group(controller.peers()) {
+            return Err(Error::Class(class_owner::Error::Identity));
+        }
+        if let Some(retirement) = self.unmapped.take() {
+            if let Err(failed) =
+                controller.cancel_sawf_class_unmapped(&mut self.table, retirement.reservation)
+            {
+                let reason = failed.reason;
+                self.unmapped = Some(failed);
+                return Err(Error::Retirement(reason));
+            }
+            return Ok(Progress::Cancelled);
+        }
+        if self.pending.is_none() {
+            let class = match self.table.next_dirty() {
+                Ok(Some(class)) => class,
+                Ok(None) => return Ok(Progress::Idle),
+                Err(class_owner::Error::Closed) => return Ok(Progress::Closed),
+                Err(error) => return Err(Error::Class(error)),
+            };
+            match controller.prepare_sawf_class(&mut self.table, class) {
+                Ok(Some(pending)) => self.pending = Some(pending),
+                Ok(None) => return Ok(Progress::Idle),
+                Err(htc::PrepareError::Ingress(htc_ingress::Error::Transport(
+                    transport::Error::NoCredits { .. },
+                ))) => return Ok(Progress::Credits),
+                Err(htc::PrepareError::Ingress(error)) => return Err(Error::Ingress(error)),
+                Err(htc::PrepareError::Mapping {
+                    reason, retirement, ..
+                }) => {
+                    self.unmapped = retirement;
+                    return Err(Error::Kernel(reason));
+                }
+            }
+        }
+        self.publish(runtime)
+    }
+
+    #[inline(never)]
+    fn publish<P: htc::Protocol>(&mut self, runtime: &Runtime<'_, P>) -> Result<Progress> {
+        let pending = self
+            .pending
+            .as_mut()
+            .ok_or(Error::Class(class_owner::Error::Identity))?;
+        let Some(htc::Ticket::SawfClass(ticket)) = pending.ticket() else {
+            return Err(Error::Class(class_owner::Error::Identity));
+        };
+        match self.table.validate(ticket) {
+            Ok(()) => (),
+            Err(class_owner::Error::Busy | class_owner::Error::Closed) => {
+                runtime
+                    .controller
+                    .cancel_sawf_class(pending, &mut self.table)
+                    .map_err(Error::Publish)?;
+                self.pending = None;
+                return Ok(Progress::Cancelled);
+            }
+            Err(error) => return Err(Error::Class(error)),
+        }
+        if !runtime
+            .controller
+            .publish_sawf_class(runtime.hif, pending, &mut self.table)
+            .map_err(Error::Publish)?
+        {
+            return Ok(Progress::Ring);
+        }
+        self.pending = None;
+        Ok(Progress::Submitted(ticket.class()))
+    }
+
+    /// Retire the entire table only after the actual group-wide producer
+    /// and per-device command fence, including any unpublished mapping.
+    pub(crate) fn retire_fenced(&mut self, proof: &DevicesDrained<'_>) -> Result<()> {
+        self.table.retire_fenced(proof).map_err(Error::Class)?;
+        self.pending = None;
+        self.unmapped = None;
+        Ok(())
+    }
+}
