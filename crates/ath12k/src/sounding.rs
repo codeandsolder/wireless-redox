@@ -31,6 +31,8 @@ pub enum Error {
     Unsupported,
     /// Invalid size, field, or DMA payload extent.
     Geometry,
+    /// Firmware reports no valid feedback in this mapping.
+    NoFeedback,
     /// Duplicate or contradictory observation.
     Duplicate,
     /// Observation occurred after the logical deadline.
@@ -58,7 +60,7 @@ pub struct Parameters {
     pub grouping: u8,
     /// Codebook selector.
     pub codebook: bool,
-    /// Bandwidth selector, three bits.
+    /// Bandwidth selector: 0/1/2/3/4 = 20/40/80/160/320 MHz.
     pub bandwidth: u8,
     /// Request triggered channel-quality feedback.
     pub triggered_cqi: bool,
@@ -70,7 +72,7 @@ impl Parameters {
     fn packed(self) -> Result<u32, Error> {
         if self.feedback >= 4
             || self.grouping >= 4
-            || self.bandwidth >= 8
+            || self.bandwidth > 4
             || self.repeats == 0
             || self.repeats > REPEATS
         {
@@ -179,17 +181,64 @@ impl Request<'_> {
     }
 }
 
-/// Firmware status event. Neither raw status nor uploaded field alone is
-/// a physical producer fence. Repeat words retain original raw values.
+/// Firmware standalone sounding completion status from QSDK.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SoundStatus {
+    /// Command succeeded.
+    Ok,
+    /// Too many peers.
+    PeerCount,
+    /// Invalid grouping.
+    Grouping,
+    /// Too many repeats.
+    RepeatCount,
+    /// Peer does not support requested bandwidth.
+    Bandwidth,
+    /// Invalid peer.
+    Peer,
+    /// Invalid VDEV.
+    Vdev,
+    /// Peer does not support MU feedback.
+    MuFeedback,
+    /// DMA ring not configured.
+    DmaNotConfigured,
+    /// Complete failure.
+    CompleteFailure,
+    /// Preserve other firmware statuses without assuming success.
+    Unknown(u32),
+}
+
+impl SoundStatus {
+    /// Decode the published status enumeration, retaining unknown values.
+    #[must_use = "preserve firmware status semantics"]
+    pub const fn from_raw(raw: u32) -> Self {
+        match raw {
+            0 => Self::Ok,
+            1 => Self::PeerCount,
+            2 => Self::Grouping,
+            3 => Self::RepeatCount,
+            4 => Self::Bandwidth,
+            5 => Self::Peer,
+            6 => Self::Vdev,
+            7 => Self::MuFeedback,
+            8 => Self::DmaNotConfigured,
+            9 => Self::CompleteFailure,
+            other => Self::Unknown(other),
+        }
+    }
+}
+
+/// Firmware status event. Neither status nor the reported CV upload count
+/// alone is a physical producer fence. Repeat words are failure counts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Completion<'a> {
     /// Firmware VDEV.
     pub vdev: u32,
     /// Original firmware status code.
     pub status: u32,
-    /// Raw reported buffer-upload field.
+    /// Firmware-reported number of CV buffers uploaded.
     pub uploaded: u32,
-    /// Original repeat-result words (maximum five).
+    /// Original repeat failure counts (maximum five).
     repeats: &'a [u8],
 }
 
@@ -222,8 +271,14 @@ impl<'a> Completion<'a> {
         })
     }
 
-    /// Original repeat-result words, without inventing their semantics.
-    pub fn repeat_words(self) -> impl ExactSizeIterator<Item = u32> + 'a {
+    /// Published status code, retaining unknown values.
+    #[must_use = "distinguish command status from observed data"]
+    pub const fn outcome(self) -> SoundStatus {
+        SoundStatus::from_raw(self.status)
+    }
+
+    /// Firmware-reported failures for each sounding repetition.
+    pub fn repeat_failures(self) -> impl ExactSizeIterator<Item = u32> + 'a {
         self.repeats
             .as_chunks::<4>()
             .0
@@ -268,18 +323,18 @@ impl Range {
 /// Recovered 32-byte CV metadata including its TLV header.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Cv {
+    /// Original validity word; zero indicates no valid CV.
+    pub validity: u32,
     /// Raw firmware feedback type.
     pub feedback: u32,
-    /// Raw feedback parameters.
-    pub parameters: u32,
     /// Average SNR bytes.
     pub average: Range,
     /// Differential SNR bytes.
     pub differential: Range,
     /// Original link peer MAC.
     pub peer: [u8; 6],
-    /// Remaining raw field.
-    pub extension: u32,
+    /// Original packed Nc/NSS/DDR-buffer-index word, including reserved bits.
+    pub feedback_parameters: u32,
 }
 
 const fn pair(raw: u32) -> Range {
@@ -296,40 +351,67 @@ const fn address(low: u32, high: u32) -> [u8; 6] {
 }
 
 impl Cv {
-    /// Decode a record with its independently qualified nested tag.
+    /// Decode the exact original CV record.
     ///
     /// # Errors
     /// Wrong tag, extent or non-unicast peer.
-    pub fn parse(tlv: Tlv<'_>, tag: Tag) -> Result<Self, Error> {
+    pub fn parse(tlv: Tlv<'_>) -> Result<Self, Error> {
         let [
+            validity,
             feedback,
-            parameters,
             average,
             differential,
             low,
             high,
-            extension,
-        ] = words::<7>(tlv, tag)?;
+            feedback_parameters,
+        ] = words::<7>(tlv, wire::CV_TAG)?;
         let peer = address(low, high);
-        if !unicast(peer) {
+        if validity != 0 && !unicast(peer) {
             return Err(Error::Identity);
         }
         Ok(Self {
+            validity,
             feedback,
-            parameters,
             average: pair(average),
             differential: pair(differential),
             peer,
-            extension,
+            feedback_parameters,
         })
+    }
+
+    /// Whether firmware marks the CV as valid.
+    #[must_use = "invalid feedback is not a measurement"]
+    pub const fn is_valid(self) -> bool {
+        self.validity != 0
+    }
+
+    /// Raw two-bit Nc code.
+    #[must_use = "retain the original geometry code"]
+    pub const fn nc(self) -> u8 {
+        (self.feedback_parameters & 3) as u8
+    }
+
+    /// Raw two-bit NSS code.
+    #[must_use = "retain the original geometry code"]
+    pub const fn nss(self) -> u8 {
+        ((self.feedback_parameters >> 2) & 3) as u8
+    }
+
+    /// Raw two-bit DDR buffer index, not a DMA ownership token.
+    #[must_use = "retain the original buffer index"]
+    pub const fn ddr_buffer_index(self) -> u8 {
+        ((self.feedback_parameters >> 4) & 3) as u8
     }
 
     /// Borrow only the declared average and differential bytes. Neither is
     /// automatically a standard beamforming report or calibrated SNR.
     ///
     /// # Errors
-    /// Out-of-mapping or overlapping nonempty ranges.
+    /// Invalid feedback, out-of-mapping or overlapping nonempty ranges.
     pub fn payload(self, bytes: &[u8]) -> Result<[&[u8]; 2], Error> {
+        if !self.is_valid() {
+            return Err(Error::NoFeedback);
+        }
         let a = self.average.slice(bytes)?;
         let d = self.differential.slice(bytes)?;
         if !a.is_empty()
@@ -349,8 +431,8 @@ impl Cv {
 pub struct CqiSlot {
     /// Original sparse slot index.
     pub index: u8,
-    /// Raw two-bit slot selector.
-    pub selector: u8,
+    /// Raw two-bit Nc code for this peer.
+    pub nc: u8,
     /// Original peer address.
     pub peer: [u8; 6],
     /// Exact bounded data extent.
@@ -371,12 +453,18 @@ impl Cqi {
     ///
     /// # Errors
     /// Wrong record type, invalid active peer or overlapping slots.
-    pub fn parse(tlv: Tlv<'_>, tag: Tag) -> Result<Self, Error> {
-        let [extent, lo0, hi0, lo1, hi1, lo2, hi2, flags] = words::<8>(tlv, tag)?;
+    pub fn parse(tlv: Tlv<'_>) -> Result<Self, Error> {
+        let [extent, lo0, hi0, lo1, hi1, lo2, hi2, flags] = words::<8>(tlv, wire::CQI_TAG)?;
         let peers = [address(lo0, hi0), address(lo1, hi1), address(lo2, hi2)];
         let base = pair(extent);
         for (i, peer) in peers.iter().enumerate() {
-            if flags & (1 << i) != 0 && !unicast(*peer) {
+            if flags & (1 << i) != 0
+                && (!unicast(*peer)
+                    || peers[..i]
+                        .iter()
+                        .enumerate()
+                        .any(|(j, old)| flags & (1 << j) != 0 && old == peer))
+            {
                 return Err(Error::Identity);
             }
         }
@@ -398,7 +486,7 @@ impl Cqi {
             .filter(move |&i| self.flags & (1 << i) != 0)
             .map(move |i| CqiSlot {
                 index: i,
-                selector: ((self.flags >> (3 + 2 * i)) & 3) as u8,
+                nc: ((self.flags >> (3 + 2 * i)) & 3) as u8,
                 peer: self.peers[usize::from(i)],
                 range: Range {
                     offset: self.base.offset + u32::from(i) * 512,
@@ -437,18 +525,72 @@ pub struct Ingress {
 pub struct StatusEvidence {
     /// Raw completion status.
     pub status: u32,
-    /// Raw reported buffer-upload field.
+    /// Firmware-reported number of CV buffers uploaded.
     pub uploaded: u32,
     repeats: [u32; REPEATS as usize],
     count: usize,
 }
 
 impl StatusEvidence {
-    /// Actual original repeat-result words, excluding unused storage.
+    /// Published status code, retaining unknown values.
+    #[must_use = "distinguish firmware status from observed data"]
+    pub const fn outcome(&self) -> SoundStatus {
+        SoundStatus::from_raw(self.status)
+    }
+
+    /// Actual firmware-reported repeat failure counts, excluding unused storage.
     #[must_use = "preserve the original repeat evidence"]
-    pub fn repeats(&self) -> &[u32] {
+    pub fn repeat_failures(&self) -> &[u32] {
         &self.repeats[..self.count]
     }
+}
+
+/// One validated channel-quality sample, with its exact original peer
+/// and sparse hardware slot. Bytes are borrowed from the released mapping.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CqiSample<'a> {
+    /// Original ingress association and link identity.
+    pub peer: &'a Peer,
+    /// Original slot metadata and extent.
+    pub slot: CqiSlot,
+    /// Raw average SNR bytes.
+    pub average: &'a [u8],
+}
+
+/// Qualified raw feedback, not a normalized IEEE beamforming report.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Feedback<'a> {
+    /// Channel-vector metadata and its two original data spans.
+    Cv {
+        /// Original ingress association and link identity.
+        peer: &'a Peer,
+        /// Original metadata including reserved bits.
+        metadata: Cv,
+        /// Raw average SNR bytes.
+        average: &'a [u8],
+        /// Raw differential SNR bytes.
+        differential: &'a [u8],
+    },
+    /// Channel-quality metadata and original sparse sample inventory.
+    Cqi {
+        /// Original flags and geometry.
+        metadata: Cqi,
+        /// Samples at their actual hardware slot indices.
+        samples: [Option<CqiSample<'a>>; MAX_PEERS],
+    },
+}
+
+/// Original released mapping evidence, with borrowed raw feedback and
+/// original command identity. The lifetime is bounded by the released
+/// mapping, caller's CPU-visible bytes and captured peer inventory.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Observation<'a> {
+    /// Original command, VIF and receipt identity.
+    pub ingress: Ingress,
+    /// Original descriptor, not a reconstructed mapping.
+    pub descriptor: wire::Descriptor,
+    /// Original qualified raw spans.
+    pub feedback: Feedback<'a>,
 }
 
 /// Driver command-level observation join.
@@ -503,7 +645,7 @@ impl<'a> Exchange<'a> {
     }
 
     /// Accept status independently of data arrival. The raw uploaded field
-    /// is not assumed to be the number of unique mappings.
+    /// is a firmware CV count, not proof of unique observed mappings.
     ///
     /// # Errors
     /// Wrong ingress, duplicate status, repeat count beyond request or timeout.
@@ -515,12 +657,12 @@ impl<'a> Exchange<'a> {
         if self.status.is_some() {
             return Err(Error::Duplicate);
         }
-        if event.repeat_words().len() > self.request.parameters.repeats as usize {
+        if event.repeat_failures().len() > self.request.parameters.repeats as usize {
             return Err(Error::Geometry);
         }
         let mut repeats = [0; REPEATS as usize];
-        let count = event.repeat_words().len();
-        for (dst, word) in repeats.iter_mut().zip(event.repeat_words()) {
+        let count = event.repeat_failures().len();
+        for (dst, word) in repeats.iter_mut().zip(event.repeat_failures()) {
             *dst = word;
         }
         self.status = Some(StatusEvidence {
@@ -532,22 +674,22 @@ impl<'a> Exchange<'a> {
         Ok(())
     }
 
-    /// Record one original released buffer after validating every active
-    /// peer and DMA extent. The supplied peer identities must be those
+    /// Record and expose one original released buffer after validating every
+    /// active peer and DMA extent. The adapter supplies the CPU-visible
+    /// bytes of that exact mapping, not a separately fetched sample. The supplied peer identities must be those
     /// resolved at original ingress, not reconstructed after retune.
     ///
     /// # Errors
     /// Wrong or stale identity, malformed metadata, extent, duplicate or
     /// full observation inventory.
-    pub fn observe<T>(
+    pub fn observe<'b, T>(
         &mut self,
         ingress: Ingress,
-        released: &direct_buffer::Released<T>,
+        released: &'b direct_buffer::Released<T>,
         metadata: wire::Metadata<'_>,
-        tags: wire::FeedbackTags,
-        peers: &[Peer],
-        bytes: &[u8],
-    ) -> Result<(), Error> {
+        peers: &'b [Peer],
+        bytes: &'b [u8],
+    ) -> Result<Observation<'b>, Error> {
         self.check(ingress)?;
         let descriptor = released.descriptor;
         if descriptor.encode().is_err()
@@ -572,36 +714,64 @@ impl<'a> Exchange<'a> {
         {
             return Err(Error::Identity);
         }
-        let has_peer = |address| peers.iter().any(|p| p.target.address == address);
-        match (metadata.cv, metadata.cqi, metadata.primary) {
+        let find_peer = |address| peers.iter().find(|p| p.target.address == address);
+        let feedback = match (metadata.cv, metadata.cqi, metadata.primary) {
             (Some(tlv), None, None) => {
-                let cv = Cv::parse(tlv, tags.cv)?;
-                if peers.len() != 1 || !has_peer(cv.peer) {
+                let cv = Cv::parse(tlv)?;
+                if !cv.is_valid() {
+                    return Err(Error::NoFeedback);
+                }
+                if peers.len() != 1 {
                     return Err(Error::Identity);
                 }
-                cv.payload(bytes)?;
+                let peer = find_peer(cv.peer).ok_or(Error::Identity)?;
+                let [average, differential] = cv.payload(bytes)?;
+                Feedback::Cv {
+                    peer,
+                    metadata: cv,
+                    average,
+                    differential,
+                }
             }
             (None, Some(tlv), None) => {
-                let cqi = Cqi::parse(tlv, tags.cqi)?;
-                if peers.is_empty()
-                    || !cqi.slots().all(|slot| has_peer(slot.peer))
-                    || !peers
-                        .iter()
-                        .all(|p| cqi.slots().any(|slot| slot.peer == p.target.address))
+                let cqi = Cqi::parse(tlv)?;
+                if cqi.slots().next().is_none() {
+                    return Err(Error::NoFeedback);
+                }
+                if !peers
+                    .iter()
+                    .all(|p| cqi.slots().any(|slot| slot.peer == p.target.address))
                 {
                     return Err(Error::Identity);
                 }
-                cqi.validate_payload(bytes)?;
+                let mut samples = [None; MAX_PEERS];
+                for slot in cqi.slots() {
+                    let peer = find_peer(slot.peer).ok_or(Error::Identity)?;
+                    samples[usize::from(slot.index)] = Some(CqiSample {
+                        peer,
+                        slot,
+                        average: slot.range.slice(bytes)?,
+                    });
+                }
+                Feedback::Cqi {
+                    metadata: cqi,
+                    samples,
+                }
             }
+            (None, None, None) => return Err(Error::NoFeedback),
             _ => return Err(Error::Wire),
-        }
+        };
         let slot = self
             .seen
             .iter_mut()
             .find(|s| s.is_none())
             .ok_or(Error::Geometry)?;
         *slot = Some(descriptor);
-        Ok(())
+        Ok(Observation {
+            ingress,
+            descriptor,
+            feedback,
+        })
     }
 
     /// Stop accepting logical observations on retune or peer retirement.

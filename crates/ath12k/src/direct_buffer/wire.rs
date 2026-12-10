@@ -185,18 +185,10 @@ impl SpectralMetadata {
     }
 }
 
-/// Inner tag evidence for the two sounding-specific array records.
-///
-/// The stock host attribute table qualifies array order and stride but
-/// does not identify their nested tags. Supply these only from an exact
-/// target schema or capture, never by inferring a tag from record size.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct FeedbackTags {
-    /// Qualified channel-vector metadata tag.
-    pub cv: Tag,
-    /// Qualified channel-quality metadata tag.
-    pub cqi: Tag,
-}
+/// CV upload metadata tag in the QSDK Wave7-compatible WMI schema.
+pub const CV_TAG: Tag = Tag(0x490);
+/// CQI upload metadata tag in the same schema.
+pub const CQI_TAG: Tag = Tag(0x4b5);
 
 /// Original, per-buffer borrowed metadata. Array order is not guessed.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -225,11 +217,11 @@ pub struct Release<'a> {
 
 impl<'a> Release<'a> {
     /// Parse a complete release before permitting any owner to be transferred.
-    /// Sounding requires separately qualified nested tag evidence.
+    /// Sounding uses the exact CV/CQI tags from the matching QSDK schema.
     ///
     /// # Errors
     /// Wrong event, malformed entry, inconsistent count or ambiguous arrays.
-    pub fn parse(message: Message<'a>, feedback: Option<FeedbackTags>) -> Result<Self, Error> {
+    pub fn parse(message: Message<'a>) -> Result<Self, Error> {
         if message.header.id.get() != 0x401c {
             return Err(Error::Wire);
         }
@@ -247,13 +239,7 @@ impl<'a> Release<'a> {
             words::<2>(entry, 0x2c3)?;
         }
         let (cv, cqi) = if module == Module::Sounding {
-            let tags = feedback.ok_or(Error::Wire)?;
-            if tags.cv == tags.cqi
-                || tags.cv.0 < 32
-                || tags.cqi.0 < 32
-                || primary.iter().next().is_some()
-                || (meta_count != count && meta_count != 0)
-            {
+            if primary.iter().next().is_some() || (meta_count != count && meta_count != 0) {
                 return Err(Error::Wire);
             }
             let cv = array(tlvs.next().ok_or(Error::Wire)?)?;
@@ -268,10 +254,10 @@ impl<'a> Release<'a> {
                 return Err(Error::Wire);
             }
             for record in cv.iter() {
-                words::<7>(record, tags.cv.0)?;
+                words::<7>(record, CV_TAG.0)?;
             }
             for record in cqi.iter() {
-                words::<8>(record, tags.cqi.0)?;
+                words::<8>(record, CQI_TAG.0)?;
             }
             (Some(cv), Some(cqi))
         } else {
@@ -287,8 +273,9 @@ impl<'a> Release<'a> {
             }
             (None, None)
         };
-        // The vendor schema has a further 44-byte array whose semantics
-        // are not qualified here. Do not silently lose nonempty records.
+        // The final 44-byte-record array belongs to the distinct Wi-Fi
+        // radar module (0x4cd), not sounding, CFR or spectral. Do not
+        // silently lose nonempty records from another module.
         let max_trailing = if module == Module::Sounding { 1 } else { 3 };
         for (index, trailing) in tlvs.enumerate() {
             if index >= max_trailing
