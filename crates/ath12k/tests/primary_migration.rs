@@ -579,6 +579,44 @@ fn publish_correlated_response(
     Ok(())
 }
 
+fn reject_foreign_ingress(
+    owner: &mut Owner,
+    registry: &mut Registry<'_>,
+    ticket: Ticket,
+) -> Result<(), String> {
+    assert_eq!(
+        deliver_indication(owner, registry, ticket, boot(0), IND, stamp(102)),
+        Err(Error::Identity)
+    );
+    assert_eq!(
+        deliver_indication(
+            owner,
+            registry,
+            ticket,
+            boot(2),
+            Indication { peer: 81, ..IND },
+            stamp(102)
+        ),
+        Err(Error::Identity)
+    );
+    let stale = VifTarget {
+        incarnation: TWO,
+        ..OLD.vif
+    };
+    assert_eq!(
+        deliver_completion(
+            owner,
+            registry,
+            ticket,
+            stale,
+            completion(&GOOD)?,
+            stamp(102)
+        ),
+        Err(Error::Identity)
+    );
+    Ok(())
+}
+
 #[test]
 fn success_requires_exact_ingress_response_publication_and_real_route_install() -> Result<(), String>
 {
@@ -587,36 +625,7 @@ fn success_requires_exact_ingress_response_publication_and_real_route_install() 
             let mut owner = checked(Owner::new(registry, old))?;
             let ticket = begin(&mut owner, registry, new)?;
             checked(owner.published(ticket, registry, stamp(101)))?;
-            assert_eq!(
-                deliver_indication(&mut owner, registry, ticket, boot(0), IND, stamp(102)),
-                Err(Error::Identity)
-            );
-            assert_eq!(
-                deliver_indication(
-                    &mut owner,
-                    registry,
-                    ticket,
-                    boot(2),
-                    Indication { peer: 81, ..IND },
-                    stamp(102)
-                ),
-                Err(Error::Identity)
-            );
-            let stale = VifTarget {
-                incarnation: TWO,
-                ..OLD.vif
-            };
-            assert_eq!(
-                deliver_completion(
-                    &mut owner,
-                    registry,
-                    ticket,
-                    stale,
-                    completion(&GOOD)?,
-                    stamp(102)
-                ),
-                Err(Error::Identity)
-            );
+            reject_foreign_ingress(&mut owner, registry, ticket)?;
             if completion_first {
                 checked(deliver_completion(
                     &mut owner,
