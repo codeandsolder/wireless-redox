@@ -292,9 +292,16 @@ start_result() {
     [[ $(field "$out/start.stdout" stock_boot_id) == "$stock_boot" &&
        $(field "$out/start.stdout" phase) == unexposed &&
        $(rg -Fxc COLD_BOOT_OBSERVATION_PASS "$out/start.stdout") == 1 &&
+       $(rg -Fxc COLD_BOOT_LIVE_LOG_READY "$out/start.stdout") == 1 &&
        $(rg -Fxc "ABOUT_TO_MODPROBE $(field "$out/pins.txt" module)" "$out/start.stdout") == 1 &&
        $(rg -Fxc COLD_BOOT_START_PASS "$out/start.stdout") == 1 ]] ||
         die 'one-shot start evidence incomplete'
+    awk -v module="$(field "$out/pins.txt" module)" '
+        $0=="COLD_BOOT_LIVE_LOG_READY" {ready=NR}
+        $0=="ABOUT_TO_MODPROBE " module {attempt=NR}
+        $0=="COLD_BOOT_START_PASS" {done=NR}
+        END {exit !(ready && attempt>ready && done>attempt)}' "$out/start.stdout" ||
+        die 'live log subscription did not precede the one-shot start'
     id=$(field "$out/start.stdout" start_boot_id)
     boot_value "$id" && [[ $id != "$stock_boot" && $id == "$(field "$out/start.stdout" boot_id)" ]] ||
         die 'one-shot boot identity changed'
@@ -1181,7 +1188,7 @@ FIXTURE
 
     cp -a "$tmp/failed-start" "$tmp/start-fixture"
     cp "$tmp/unexposed-receipt/observation.txt" "$tmp/start-fixture/start.stdout"
-    printf 'ABOUT_TO_MODPROBE wireless_ath12k_coldboot_native\nstart_boot_id=%s\nCOLD_BOOT_START_PASS\n' "$fixture_boot" >>"$tmp/start-fixture/start.stdout"
+    printf 'COLD_BOOT_LIVE_LOG_READY\nABOUT_TO_MODPROBE wireless_ath12k_coldboot_native\nstart_boot_id=%s\nCOLD_BOOT_START_PASS\n' "$fixture_boot" >>"$tmp/start-fixture/start.stdout"
     printf '0\n' >"$tmp/start-fixture/start.rc"
     printf 'started-diagnostic\n' >"$tmp/start-fixture/status"
     start_seal "$tmp/start-fixture" >"$tmp/start-fixture/start.sha256"
@@ -1412,6 +1419,54 @@ MOUNTS
     rm "$service_path"
     ln -s ../init.d/wave7-firstboot-failsafe "$service_path"
     bash "$remote" coldboot-policy-manifest "$policy_root" | cmp -s - "$tmp/policy-manifest"
+    # The actual shell wrapper must subscribe before invoking its
+    # callback, preserve emitted records and stop only its own readers.
+    sed '/^case "${1:-}" in$/,$d' "$remote" >"$tmp/live-log-functions"
+    cat >"$tmp/live-log-fixture" <<'LOG_FIXTURE'
+#!/usr/bin/env bash
+set -euo pipefail
+source "$1"
+root=$2
+mode=$3
+logread() {
+    [[ $* == '-f -l 1' ]] || return 99
+    [[ $mode != no-subscription ]] || return 1
+    printf 'kernel: fixture initial record\n'
+    IFS= read -r event <"$root/event"
+    printf 'kernel: %s\n' "$event"
+    printf 'written\n' >"$root/ack"
+    # Block until the wrapper terminates this subscription.
+    IFS= read -r unused <"$root/stop"
+}
+insert() {
+    printf 'insertion\n' >"$root/inserted"
+    printf 'ABOUT_TO_MODPROBE wireless_ath12k_coldboot_native\n'
+    printf 'fixture probe event\n' >"$root/event"
+    IFS= read -r ack <"$root/ack"
+    [[ $ack == written ]]
+    [[ $mode != failed-insertion ]] || return 7
+}
+coldboot_live_log insert
+LOG_FIXTURE
+    local mode log_root code
+    for mode in success failed-insertion no-subscription; do
+        log_root="$tmp/live-log-$mode"
+        mkdir "$log_root"
+        mkfifo "$log_root/event" "$log_root/ack" "$log_root/stop"
+        code=0
+        timeout 15s bash "$tmp/live-log-fixture" "$tmp/live-log-functions" "$log_root" "$mode" >"$log_root/stdout" 2>"$log_root/stderr" || code=$?
+        if [[ $mode == no-subscription ]]; then
+            [[ $code != 0 && $code != 124 && ! -e "$log_root/inserted" ]] ||
+                die 'failed log subscription permitted module insertion'
+        else
+            if [[ $mode == success ]]; then [[ $code == 0 ]] || die 'successful insertion failed'
+            else [[ $code == 7 ]] || die 'insertion failure was lost'; fi
+            [[ $(cat "$log_root/stdout") == $'COLD_BOOT_LIVE_LOG_READY\nABOUT_TO_MODPROBE wireless_ath12k_coldboot_native' ]] ||
+                die 'insertion occurred without prior live log admission'
+            rg -Fx 'kernel: fixture initial record' "$log_root/stderr" >/dev/null
+            rg -Fx 'kernel: fixture probe event' "$log_root/stderr" >/dev/null
+        fi
+    done
     nand_io_test "$tmp"
     echo 'WAVE7 COLD BOOT OBSERVATION SELF-TEST PASS'
 )

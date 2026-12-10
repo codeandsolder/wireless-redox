@@ -789,6 +789,46 @@ coldboot_snapshot() (
     printf 'COLD_BOOT_OBSERVATION_PASS\n'
 )
 
+# Retain logs already emitted before a hard lockup can make a later
+# SSH observation impossible. logread writes records directly to its
+# output fd. Wait for the first real record from the follow subscription
+# before allowing the only module insertion. Both children are readers;
+# terminating them never cancels or retries a radio operation.
+coldboot_live_log() (
+    local directory fifo follower='' relay='' first rc=0
+    directory=$(mktemp -d /tmp/wave7-coldboot-log.XXXXXX) || return 1
+    fifo="$directory/records"
+    # shellcheck disable=SC2329 # Invoked by the EXIT trap.
+    stop_readers() {
+        if [ -n "$follower" ]; then
+            kill "$follower" 2>/dev/null || :
+            wait "$follower" 2>/dev/null || :
+        fi
+        if [ -n "$relay" ]; then wait "$relay" 2>/dev/null || :; fi
+        rm -f -- "$fifo"
+        rmdir -- "$directory"
+    }
+    trap stop_readers EXIT
+    mkfifo "$fifo" || return 1
+    logread -f -l 1 >"$fifo" &
+    follower=$!
+    exec 3<"$fifo"
+    # The logging service has already started in the admitted image.
+    # Bound this subscription handshake on the device so a stalled
+    # follower cannot unexpectedly trigger a late module insertion.
+    # shellcheck disable=SC3045 # OpenWrt BusyBox ash supports read -t.
+    if ! IFS= read -r -t 5 first <&3 || [ -z "$first" ]; then
+        die 'live log subscription did not deliver an initial record'
+    fi
+    printf '%s\n%s\n' '--- live boot log ---' "$first" >&2
+    cat <&3 >&2 &
+    relay=$!
+    exec 3<&-
+    printf 'COLD_BOOT_LIVE_LOG_READY\n'
+    "$@" || rc=$?
+    return "$rc"
+)
+
 # The host operator has admitted the external whole-board power witness
 # and holds the device. Verify the exact unexposed boot again, immediately
 # before the shared image's only permitted insertion. Never retry.
@@ -800,7 +840,7 @@ coldboot_start() (
     # shellcheck source=/dev/null
     . /lib/functions/wave7-native-radio.sh
     marker=$(image_helper wave7_native_radio_marker) || return 1
-    image_helper wave7_native_radio_start "$marker" /sys /etc "$attempt/modprobe.log" "$attempt/started" || rc=$?
+    coldboot_live_log image_helper wave7_native_radio_start "$marker" /sys /etc "$attempt/modprobe.log" "$attempt/started" || rc=$?
     if [ -f "$attempt/modprobe.log" ]; then cat "$attempt/modprobe.log" >&2; fi
     [ "$rc" = 0 ] || die 'diagnostic start failed; retain hold until cold restoration'
     [ "$(boot_id)" = "$expected" ] || die 'diagnostic boot changed during start'

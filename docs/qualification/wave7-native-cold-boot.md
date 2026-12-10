@@ -182,6 +182,19 @@ scripts/physical-wireless/wave7-cold-boot.sh diagnose \
     "$OUT/unexposed" "$OBSERVATION_SECONDS" "$OUT/failure-diagnostic"
 ```
 
+During the one-shot insertion, the same leased SSH session also
+streams the live OpenWrt logd records into the sealed start.stderr.
+The logread follow subscription must first deliver a real initial
+record (bounded by a five-second device-side handshake) before the
+single insertion is permitted. The successful start receipt requires
+the live-log readiness marker before ABOUT_TO_MODPROBE. The follower
+and relay are read-only; only these children are stopped on normal
+completion, with already-streamed records retained if a hard lockup
+later prevents SSH diagnostics. This is best-effort streaming of
+emitted records, not a guarantee of receiving the final panic record.
+Offline fixtures exercise subscription failure before insertion,
+successful and failed insertion with live records, and reader cleanup.
+
 A completed diagnostic capture is not a successful start, physical
 retirement receipt, or permission to release the hold. Preserve the
 original attempt and recover through a whole-board cold cycle.
