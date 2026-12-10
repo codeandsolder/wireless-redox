@@ -1263,3 +1263,84 @@ fn terminal_protection_uses_actual_pairwise_programming_history() -> TestResult 
     );
     Ok(())
 }
+
+#[test]
+fn twt_uses_same_management_slot_without_pairwise_protection() -> TestResult {
+    use wireless_mac80211::rx_security::{Algorithm, Keys};
+    use wireless_mt7925::management_tx::{ActionClass, Error as TxError, Purpose, Slot};
+    let (registry, interface, link, mut native, prep) = fixture()?;
+    let source = check(Source::new(&registry, link))?;
+    let binding = check(Binding::new(source, interface, &native))?;
+    establish(binding, source, link, &mut native, prep)?;
+    let mut keys = Keys::new(Scope::Pairwise { peer: PEER }, false);
+    let Install::Program(op) =
+        check(keys.stage(0, Algorithm::Ccmp128, None, &mut Some([1; 16]), &mut None))?
+    else {
+        return Err("install".into());
+    };
+    check(keys.finish_install(op, KeyOutcome::Accepted))?;
+    let epoch = keys.epoch(0).ok_or("epoch")?;
+    // Individual Demand, implicit, protected service period.
+    let setup = [
+        22, 6, 1, 216, 15, 0x10, 0xf5, 0xb6, 0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe, 12,
+        0xa0, 0x91, 0,
+    ];
+    let teardown = [22, 7, 5];
+    let ba = [3, 1, 7, 0, 0, 2, 4, 0, 0];
+    assert_eq!(ActionClass::parse(&setup), Ok(ActionClass::TwtSetup));
+    assert_eq!(ActionClass::parse(&teardown), Ok(ActionClass::TwtTeardown));
+    assert_eq!(ActionClass::parse(&ba), Ok(ActionClass::BlockAck));
+    assert!(ActionClass::BlockAck.requires_pairwise(true));
+    assert!(!ActionClass::BlockAck.requires_pairwise(false));
+    assert!(!ActionClass::TwtSetup.requires_pairwise(true));
+    assert!(!ActionClass::TwtTeardown.requires_pairwise(true));
+    for malformed in [&setup[..19], &[22, 7, 0x85], &[22, 8, 0], &[127, 0]] {
+        assert_eq!(ActionClass::parse(malformed), Err(TxError::Frame));
+    }
+    let mut slot = Slot::default();
+    let setup_frame = tx_frame(13, &setup)?;
+    let mut encrypted = setup_frame.clone();
+    encrypted[1] |= 0x40;
+    assert_eq!(
+        slot.reserve_action(binding, &native, Some(epoch), &setup, &encrypted),
+        Err(TxError::Protection)
+    );
+    assert_eq!(
+        slot.reserve_action(binding, &native, None, &setup, &encrypted),
+        Err(TxError::Frame)
+    );
+    let receipt = check(slot.reserve_action(binding, &native, None, &setup, &setup_frame))?;
+    assert!(matches!(
+        receipt.purpose(),
+        Purpose::Action {
+            class: ActionClass::TwtSetup,
+            key: None,
+            ..
+        }
+    ));
+    let teardown_frame = tx_frame(13, &teardown)?;
+    assert_eq!(receipt.check_frame(&teardown_frame), Err(TxError::Frame));
+    assert_eq!(
+        slot.reserve_action(binding, &native, None, &teardown, &teardown_frame),
+        Err(TxError::Busy)
+    );
+    assert_eq!(slot.finish(receipt, true), Err(TxError::Phase));
+    check(slot.arm(receipt, binding, &mut native))?;
+    check(slot.finish(receipt, true))?;
+    let terminal = check(slot.reserve_action(binding, &native, None, &teardown, &teardown_frame))?;
+    assert_ne!(receipt, terminal);
+    assert_eq!(slot.finish(receipt, false), Err(TxError::Stale));
+    check(slot.arm(terminal, binding, &mut native))?;
+    check(slot.finish(terminal, false))?;
+    assert!(native.connected());
+    let mut ba_frame = tx_frame(13, &ba)?;
+    ba_frame[1] |= 0x40;
+    let robust = check(slot.reserve_action(binding, &native, Some(epoch), &ba, &ba_frame))?;
+    assert!(
+        matches!(robust.purpose(), Purpose::Action { class: ActionClass::BlockAck, key: Some(key), .. } if key == epoch)
+    );
+    check(slot.arm(robust, binding, &mut native))?;
+    check(slot.finish(robust, true))?;
+    assert!(native.connected());
+    Ok(())
+}

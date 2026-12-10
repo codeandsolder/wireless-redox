@@ -361,8 +361,8 @@ impl StationOwner {
         if binding != receipt.binding() {
             return Err(dispatch::Error::STALE);
         }
-        if let management_tx::Purpose::Action { key, .. } = receipt.purpose()
-            && self.action_key(binding)? != key
+        if let management_tx::Purpose::Action { class, key, .. } = receipt.purpose()
+            && self.action_key(binding, class)? != key
         {
             return Err(dispatch::Error::STALE);
         }
@@ -371,7 +371,11 @@ impl StationOwner {
 
     /// Use the original native hardware key projection; no key bytes or
     /// PN allocation in the upper management producer.
-    fn action_key(&self, binding: management_rx::Binding) -> dispatch::Result<Option<KeyEpoch>> {
+    fn action_key(
+        &self,
+        binding: management_rx::Binding,
+        class: management_tx::ActionClass,
+    ) -> dispatch::Result<Option<KeyEpoch>> {
         let connection = self
             .connection
             .as_ref()
@@ -384,7 +388,7 @@ impl StationOwner {
         else {
             return Err(dispatch::Error::NOT_CONNECTED);
         };
-        if !pmf {
+        if !class.requires_pairwise(pmf) {
             return Ok(None);
         }
         let peer = self.peer()?;
@@ -1687,16 +1691,45 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         frame: &mut Option<CpuPacket>,
         storage: &mut Option<PacketStorage<Account>>,
     ) -> dispatch::Result<Packet<Account>> {
+        if management_tx::ActionClass::parse(reply.bytes()).map_err(management_tx_error)?
+            != management_tx::ActionClass::BlockAck
+        {
+            return Err(dispatch::Error::PROTOCOL);
+        }
+        self.reserve_associated_action(
+            registry,
+            reply.route,
+            reply.protected,
+            reply.bytes(),
+            frame,
+            storage,
+        )
+    }
+
+    /// Reserve the original associated action in the same station slot,
+    /// native packet storage, descriptor and RF proof set. The protocol
+    /// owner retains its own exact publication gate and terminal join.
+    #[inline(never)]
+    pub(crate) fn reserve_associated_action(
+        &mut self,
+        registry: &Registry<'_, impl ProfileSource>,
+        route: NoticeRoute,
+        protected: bool,
+        body: &[u8],
+        frame: &mut Option<CpuPacket>,
+        storage: &mut Option<PacketStorage<Account>>,
+    ) -> dispatch::Result<Packet<Account>> {
         if self.faulted.is_some() {
             return Err(dispatch::Error::BUSY);
         }
-        let (owner, _) = self.pmf_notice_owner(registry, reply.route)?;
+        let (owner, _) = self.pmf_notice_owner(registry, route)?;
         if owner.management_effect.is_some() {
             return Err(dispatch::Error::BUSY);
         }
-        let binding = reply.route.binding;
-        let key = owner.action_key(binding)?;
-        if key.is_some() != reply.protected {
+        let binding = route.binding;
+        let class = management_tx::ActionClass::parse(body).map_err(management_tx_error)?;
+        let key = owner.action_key(binding, class)?;
+        if key.is_some() != protected {
             return Err(dispatch::Error::STALE);
         }
         let link = owner.link(binding.rx().id)?;
@@ -1714,7 +1747,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         }
         let receipt = owner
             .management_tx
-            .reserve_action(binding, &owner.native, key, reply.bytes(), bytes)
+            .reserve_action(binding, &owner.native, key, body, bytes)
             .map_err(management_tx_error)?;
         let (Some(frame), Some(storage)) = (frame.take(), storage.take()) else {
             return Err(dispatch::Error::PROTOCOL);

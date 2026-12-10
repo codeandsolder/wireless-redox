@@ -6,6 +6,7 @@ use wireless_ieee80211::{block_ack, element::Elements, frame::Frame, management:
 use wireless_mac80211::{
     mlme::{self, Transmission, policy::Algorithm, wire},
     rx_security::{self, KeyEpoch, Scope},
+    twt::wire as twt_wire,
 };
 
 use crate::management_rx::Binding;
@@ -34,6 +35,51 @@ pub struct Receipt {
     purpose: Purpose,
 }
 
+/// Qualified wire grammar of an associated action. The original protocol
+/// owner still validates the exact body, dialog, lifetime and RF admission.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ActionClass {
+    /// Robust Block Ack action, using the existing pairwise PMF policy.
+    BlockAck,
+    /// Non-robust individual S1G TWT setup action.
+    TwtSetup,
+    /// Non-robust individual S1G TWT teardown action.
+    TwtTeardown,
+}
+
+impl ActionClass {
+    /// Validate one supported complete action body. Unknown actions are
+    /// not implicitly granted a management TX path.
+    /// # Errors
+    /// Malformed or unsupported wire action.
+    pub fn parse(body: &[u8]) -> Result<Self, Error> {
+        if block_ack::Action::parse_body(body).is_ok() {
+            return Ok(Self::BlockAck);
+        }
+        if twt_wire::Setup::parse(body).is_ok_and(|(_, rest)| rest.is_empty()) {
+            return Ok(Self::TwtSetup);
+        }
+        if twt_wire::parse_teardown(body).is_ok() {
+            return Ok(Self::TwtTeardown);
+        }
+        Err(Error::Frame)
+    }
+
+    /// The actual management action class determines the pairwise key
+    /// policy. TWT service-period protection is not PMF encryption.
+    #[must_use = "select protection from the exact action class"]
+    pub const fn requires_pairwise(self, pmf: bool) -> bool {
+        matches!(self, Self::BlockAck) && pmf
+    }
+
+    fn check_key(self, key: Option<KeyEpoch>) -> Result<(), Error> {
+        if key.is_some() && !self.requires_pairwise(true) {
+            return Err(Error::Protection);
+        }
+        Ok(())
+    }
+}
+
 /// Logical owner of one physical management transmission. Associated
 /// actions have their own serial and cannot complete an MLME ticket.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -50,10 +96,12 @@ pub enum Purpose {
         /// Exact installed hardware pairwise protection, when required.
         key: Option<KeyEpoch>,
     },
-    /// Original associated action, with exact hardware pairwise key epoch.
+    /// Original associated action, with its exact wire protection class.
     Action {
         /// Non-reusable serial of the station's management slot.
         serial: NonZeroU64,
+        /// Original approved action class.
+        class: ActionClass,
         /// Selected programming epoch, absent for clear management.
         key: Option<KeyEpoch>,
     },
@@ -294,8 +342,9 @@ impl Receipt {
                 }
                 return Ok(());
             }
-            Purpose::Action { .. } => {
-                if header.control.subtype() != 13 || block_ack::Action::parse_body(body).is_err() {
+            Purpose::Action { class, key, .. } => {
+                class.check_key(key)?;
+                if header.control.subtype() != 13 || ActionClass::parse(body)? != class {
                     return Err(Error::Frame);
                 }
                 return Ok(());
@@ -346,7 +395,7 @@ impl Receipt {
                     return Err(Error::Stale);
                 }
             }
-            Purpose::Action { key, .. } => {
+            Purpose::Action { class, key, .. } => {
                 if binding != self.binding
                     || Binding::new(binding.source(), binding.source().interface(), station).ok()
                         != Some(binding)
@@ -354,6 +403,7 @@ impl Receipt {
                 {
                     return Err(Error::Stale);
                 }
+                class.check_key(key)?;
                 Self::check_key(binding, key)?;
             }
             Purpose::Termination { ticket, key, .. } => {
@@ -462,8 +512,8 @@ impl Slot {
         Ok(())
     }
 
-    /// Reserve an independent associated Block Ack action. The original
-    /// accepted control owner supplies the exact body; the same physical
+    /// Reserve an independent supported associated action. The original
+    /// protocol owner supplies the exact body; the same physical
     /// slot, PID and DMA lifetime are used as for MLME transmissions.
     /// # Errors
     /// Occupied slot, exhausted identity, stale link, wrong key or frame.
@@ -485,7 +535,11 @@ impl Slot {
             .ok_or(Error::Phase)?;
         let receipt = Receipt {
             binding,
-            purpose: Purpose::Action { serial, key },
+            purpose: Purpose::Action {
+                serial,
+                class: ActionClass::parse(body)?,
+                key,
+            },
         };
         if Frame::parse(bytes).map_err(|_| Error::Frame)?.body() != body {
             return Err(Error::Frame);
