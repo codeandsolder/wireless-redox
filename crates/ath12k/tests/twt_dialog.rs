@@ -697,6 +697,69 @@ fn deleted_peer_cannot_publish_or_complete_old_dialog() -> TestResult {
 }
 
 #[test]
+fn reassociation_cannot_revalidate_old_dialog_on_same_firmware_mapping() -> TestResult {
+    with_peer(|registry, binding, services| {
+        let mut owner = checked(Authority::new(nz(20), HOST, [Slot::EMPTY; 1]))?;
+        let agreement = agreement()?;
+        let pending = checked(owner.setup(
+            checked(Key::new(SCOPE, Flow::Individual(0)))?,
+            agreement,
+            SUPPORT,
+            host(1),
+            nz(100),
+        ))?;
+        let original = checked(Prepared::new(
+            &owner,
+            registry,
+            &services,
+            binding,
+            pending.ticket,
+            Command::Add(ADD),
+        ))?;
+        let link = binding.route.link;
+        let association = checked(registry.prepare_associate(
+            link,
+            &Association {
+                nss: 1,
+                new_assoc: false,
+                ..Association::default()
+            },
+            &mut [0; MAX_BYTES],
+        ))?;
+        checked(registry.publication(association.ticket()))?.commit();
+        assert_eq!(original.validate(&owner, registry), Err(Error::Stale));
+        checked(registry.receive(
+            BOOT,
+            WireEvent::Wmi(PeerEvent::Associated(Address {
+                vdev: 10,
+                peer: PEER,
+            })),
+        ))?;
+        assert_eq!(checked(registry.live_link(link))?, binding.route);
+        assert!(checked(registry.associated(link))?);
+        assert_eq!(original.validate(&owner, registry), Err(Error::Stale));
+        assert_eq!(
+            original.complete(
+                &mut owner,
+                registry,
+                BOOT,
+                checked(parse(&accepted()))?,
+                Completion::Applied(Applied::Setup {
+                    flow: Flow::Individual(0),
+                    agreement
+                }),
+            ),
+            Err(Error::Stale)
+        );
+        assert_eq!(
+            owner.view(pending.ticket.id()).ok_or("missing")?.state,
+            State::Negotiating
+        );
+        Ok(())
+    })
+}
+
+#[test]
 fn fixed_only_success_needs_independent_evidence_and_rejection_is_explicit() -> TestResult {
     with_peer(|registry, binding, services| {
         let mut owner = checked(Authority::new(nz(20), HOST, [Slot::EMPTY; 2]))?;

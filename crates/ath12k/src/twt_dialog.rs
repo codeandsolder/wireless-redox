@@ -677,12 +677,13 @@ pub struct Binding {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Prepared {
     binding: Binding,
+    peer_revision: u64,
     ticket: Ticket,
     dialog: Dialog,
     command: Command,
 }
 
-fn live(binding: Binding, registry: &Registry<'_>) -> Result<(), Error> {
+fn live(binding: Binding, registry: &Registry<'_>) -> Result<u64, Error> {
     let current = registry
         .live_link(binding.route.link)
         .map_err(|_| Error::Stale)?;
@@ -693,7 +694,7 @@ fn live(binding: Binding, registry: &Registry<'_>) -> Result<(), Error> {
     {
         return Err(Error::Stale);
     }
-    Ok(())
+    registry.tx_revision(current.link).map_err(|_| Error::Stale)
 }
 
 impl Prepared {
@@ -710,7 +711,7 @@ impl Prepared {
         ticket: Ticket,
         command: Command,
     ) -> Result<Self, Error> {
-        live(binding, registry)?;
+        let peer_revision = live(binding, registry)?;
         let view = authority.view(ticket.id()).ok_or(Error::Stale)?;
         let pending = view.pending.ok_or(Error::Action)?;
         if view.key.scope() != binding.scope
@@ -757,6 +758,7 @@ impl Prepared {
         dialog.validate()?;
         Ok(Self {
             binding,
+            peer_revision,
             ticket,
             dialog,
             command,
@@ -779,7 +781,9 @@ impl Prepared {
         authority: &Authority<S>,
         registry: &Registry<'_>,
     ) -> Result<(), Error> {
-        live(self.binding, registry)?;
+        if live(self.binding, registry)? != self.peer_revision {
+            return Err(Error::Stale);
+        }
         let view = authority.view(self.ticket.id()).ok_or(Error::Stale)?;
         let pending = view.pending.ok_or(Error::Stale)?;
         if pending.ticket != self.ticket
@@ -813,7 +817,9 @@ impl Prepared {
         event: Event<'_>,
         outcome: Completion,
     ) -> Result<(), Error> {
-        live(self.binding, registry)?;
+        if live(self.binding, registry)? != self.peer_revision {
+            return Err(Error::Stale);
+        }
         if boot != self.binding.route.boot
             || event.dialog != self.dialog
             || event.operation != self.command.operation()
