@@ -687,7 +687,7 @@ enum Elements {
 }
 
 impl Elements {
-    fn new(elements: &[Element]) -> Result<Self, Error> {
+    const fn new(elements: &[Element]) -> Result<Self, Error> {
         match elements {
             [] => Ok(Self::Empty),
             [one] => Ok(Self::One([*one])),
@@ -793,6 +793,54 @@ pub struct Prepared {
     pub bytes: usize,
 }
 
+#[derive(Debug)]
+struct CommandBytes {
+    bytes: [u8; MAX_BYTES],
+    len: usize,
+}
+
+impl Default for CommandBytes {
+    fn default() -> Self {
+        Self {
+            bytes: [0; MAX_BYTES],
+            len: 0,
+        }
+    }
+}
+
+/// Exact command/authority validation held across original CE publication.
+///
+/// The caller must use the actual mapped payload and original route, retain
+/// the AP serialization, and call `published` only after the actual command
+/// publication. Dropping this guard is not a publication receipt or a fence.
+#[derive(Debug)]
+#[must_use = "retain through original CE publication or reconcile the reservation"]
+pub struct Publication<'a> {
+    slot: &'a mut Slot,
+    authority: &'a mut Authority,
+}
+
+impl Publication<'_> {
+    /// Record the actual doorbell publication and install the original intent.
+    ///
+    /// # Errors
+    /// An unexpected shared-authority failure requires abort/fence and
+    /// reconciliation; no packet admission follows from this receipt.
+    pub fn published(self) -> Result<Revision, Error> {
+        let pending = self.slot.pending.as_mut().ok_or(Error::State)?;
+        let result = self
+            .authority
+            .advertise(pending.beacon, pending.elements.as_slice())
+            .map_err(Error::from);
+        if result.is_ok() {
+            pending.published = true;
+        } else {
+            self.slot.invalidate();
+        }
+        result
+    }
+}
+
 /// One serialized AP broadcast mapping transaction.
 ///
 /// The AP owner holds publication gates and the fixed route inventory until
@@ -809,6 +857,7 @@ pub struct Slot {
     current: Option<Advertisement>,
     active: Option<Ticket>,
     sequence: u64,
+    command: CommandBytes,
 }
 
 impl Slot {
@@ -839,6 +888,8 @@ impl Slot {
         current_expiry_expected(after.expiry, after.planned.map(|planned| planned.switch))?;
         let elements = Elements::new(request.elements)?;
         let size = encode_snapshot(request, &after, out)?;
+        self.command.bytes[..size].copy_from_slice(&out[..size]);
+        self.command.len = size;
         self.routes.fill(None);
         for (destination, source) in self.routes.iter_mut().zip(request.bindings) {
             *destination = Some(EventRoute {
@@ -874,41 +925,50 @@ impl Slot {
         Ok(())
     }
 
-    /// Record actual command publication under the same AP serialization,
-    /// and install the exact intended advertisement in the shared authority.
+    /// Validate the exact mapped command and original route before CE
+    /// publication. The exclusive guard holds the same AP authority and
+    /// transaction until the actual publication transition.
     ///
-    /// An error after possible publication requires abort/fence and external
-    /// reconciliation; never reopen traffic based on a publication receipt.
     /// # Errors
-    /// Missing reservation, duplicate publication or stale shared intent.
-    pub fn published(
-        &mut self,
+    /// Foreign reservation or route, changed/truncated payload, already
+    /// published state or stale shared intent. A stale shared intent
+    /// invalidates the reservation and retains its ingress fence requirement.
+    pub fn publication<'a>(
+        &'a mut self,
         ticket: Ticket,
-        authority: &mut Authority,
-    ) -> Result<Revision, Error> {
+        authority: &'a mut Authority,
+        target: VifTarget,
+        payload: &'a [u8],
+    ) -> Result<Publication<'a>, Error> {
         self.require(ticket)?;
-        let pending = self.pending.as_mut().ok_or(Error::State)?;
+        if target != ticket.target {
+            return Err(Error::Identity);
+        }
+        if payload != &self.command.bytes[..self.command.len] {
+            return Err(Error::Wire);
+        }
+        let pending = self.pending.as_ref().ok_or(Error::State)?;
         let current = self.current.as_ref().ok_or(Error::State)?;
         if pending.published {
             return Err(Error::State);
         }
         let result = (|| {
-            let elements = pending.elements.as_slice();
             if authority.revision() != pending.before
-                || authority.preview_advertisement(pending.beacon, elements)? != *current
+                || authority.preview_advertisement(pending.beacon, pending.elements.as_slice())?
+                    != *current
             {
                 return Err(Error::Identity);
             }
-            authority
-                .advertise(pending.beacon, elements)
-                .map_err(Error::from)
+            Ok(())
         })();
-        if result.is_ok() {
-            pending.published = true;
-        } else {
+        if let Err(error) = result {
             self.invalidate();
+            return Err(error);
         }
-        result
+        Ok(Publication {
+            slot: self,
+            authority,
+        })
     }
 
     /// Consume an original-route timer event. Events do not advance shared time.
@@ -1071,9 +1131,10 @@ impl Slot {
         Ok(())
     }
 
-    fn invalidate(&mut self) {
+    const fn invalidate(&mut self) {
         self.current = None;
         self.pending = None;
+        self.command.len = 0;
         // The exact active ticket survives until retirement.
     }
 
