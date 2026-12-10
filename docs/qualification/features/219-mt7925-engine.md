@@ -1863,3 +1863,5 @@ Evidence and hashes:
 - Expanded capture fixture (18396 B): e8001f531a88e9585cd3c787864a9fe201f255fd1ac54bb3f853737b7bbee71f
 
 Validation: 62 focused tests (28 base, 14 engine, 20 transaction), strict affected Clippy, formatting and diff checks passed; refactored capture replay test rerun 14/14.
+
+Final early-feedback revision exact-kernel link, modpost, BTF, vermagic and 2048-byte stack gate passed; maxima 1432/872/1688 B. Module SHA256 61bcb7dba8433fe7788c849f6749cbd543a00d2b333935be5f4abae3389f7cce. The actual physical captures use preceding e91c7453; early-feedback owner is qualified by captured-input tests, not yet exercised in production.
