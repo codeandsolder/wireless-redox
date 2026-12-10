@@ -165,13 +165,13 @@ impl Epoch {
     }
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Pre {
     done: [bool; 2],
     drained: bool,
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Reset {
     disabled: [Option<u64>; 2],
     reconciled: [bool; 2],
@@ -179,13 +179,13 @@ struct Reset {
     reo: [bool; 2],
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Complete {
     done: [bool; 2],
     resumed: bool,
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 enum Phase {
     #[default]
     Idle,
@@ -197,7 +197,7 @@ enum Phase {
 
 /// Original paired host sequence. Retains successful operations across
 /// asynchronous member passes and rejects reuse after an uncertain error.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct Sequence {
     epoch: Option<Epoch>,
     phase: Phase,
