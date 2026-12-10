@@ -730,3 +730,76 @@ fn low_word_first_binding_reconstructs_a_positive_displacement() -> TestResult {
     assert_eq!(high_first.sample.target.anchor().ticks, 30_064_771_075);
     Ok(())
 }
+
+// Original simultaneous beacon-monitor capture; timing record byte 5320.
+const BEACON_OFFSET: [u8; 32] = [
+    0x28, 0x01, 0xa0, 0x00, 0x12, 0xec, 0x58, 0x7e, 0x00, 0x00, 0x00, 0x00, 0xbe, 0x04, 0x4a, 0x7f,
+    0x57, 0x01, 0x00, 0x00, 0x53, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
+// Only the original header and fixed parameters were retained, no IEs.
+const IPQ_BEACON: [u8; 36] = [
+    0x80, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x70, 0x5a, 0x6f, 0x5a, 0xbb, 0x16,
+    0x70, 0x5a, 0x6f, 0x5a, 0xbb, 0x16, 0x00, 0x0c, 0x05, 0x40, 0xa5, 0xfd, 0x57, 0x01, 0x00, 0x00,
+    0x64, 0x00, 0x31, 0x04,
+];
+
+const QCN_BEACON: [u8; 36] = [
+    0x80, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x4e, 0x5a, 0x6f, 0x5a, 0xbb, 0x16,
+    0x4e, 0x5a, 0x6f, 0x5a, 0xbb, 0x16, 0xe0, 0x0d, 0x04, 0x60, 0xda, 0xfd, 0x57, 0x01, 0x00, 0x00,
+    0x64, 0x00, 0x31, 0x00,
+];
+
+#[test]
+fn observed_producer_layout_reconciles_original_beacon_timestamps() -> TestResult {
+    use wireless_ieee80211::discovery::{Kind, Observation as Beacon};
+    let ipq = checked(Beacon::parse(&IPQ_BEACON))?;
+    let qcn = checked(Beacon::parse(&QCN_BEACON))?;
+    assert_eq!(ipq.kind, Kind::Beacon);
+    assert_eq!(qcn.kind, Kind::Beacon);
+    assert_eq!(ipq.timestamp, 1_477_429_248_005);
+    assert_eq!(qcn.timestamp, 1_477_432_729_604);
+    let offset = checked(MloOffset::parse(&BEACON_OFFSET))?;
+    // The independently decoded original WBE common records: byte 6712,
+    // PPDU 192 (IPQ), byte 40444, PPDU 2097374 (QCN). They are not a
+    // common clock: the latter already equals the transmitted TSF.
+    let ipq_ppdu_start = 2_119_908_167_u64;
+    let qcn_ppdu_start = 1_477_432_729_604_u64;
+    assert_eq!(qcn.timestamp, qcn_ppdu_start);
+    let ingress = Ingress {
+        firmware_pdev: 1,
+        ..ingress()
+    };
+    let (global, local) = domains();
+    let mhz = NonZeroU16::new(1280).ok_or("MAC clock frequency")?;
+    let format = OffsetFormat {
+        order: OffsetWordOrder::LowThenHigh,
+        encoding: OffsetEncoding::Unsigned,
+        sense: OffsetSense::LocalMinusGlobal,
+    };
+    let binding = checked(Binding::new(
+        ingress,
+        0,
+        mhz,
+        radio(),
+        global,
+        local,
+        format,
+    ))?;
+    // Test the integer anchors only. Fractional clock-tick compensation
+    // and precision are not established by matching whole-us beacon TSF.
+    let observed = checked(binding.observe(
+        ReceivedOffset::new(Origin::Radio(ingress), offset),
+        correction(),
+    ))?;
+    let displacement = observed
+        .sample
+        .target
+        .anchor()
+        .ticks
+        .wrapping_sub(observed.sample.source.anchor().ticks);
+    assert_eq!(ipq_ppdu_start.wrapping_add(displacement), ipq.timestamp);
+    assert_ne!(qcn_ppdu_start.wrapping_add(displacement), qcn.timestamp);
+    assert_eq!(observed.format, format);
+    Ok(())
+}

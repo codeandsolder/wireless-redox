@@ -47,10 +47,11 @@ on that ELF. The 0x28 comparison is at 0x3c954; pdev extraction
 (bits 8:9) at 0x3c95c; relocation to ath12k_mac_get_ar_by_pdev_id
 at 0x3c960. Lookup is within the original base owner. Payload words
 at offsets 0,4,8,16,12,20,24,28 are stored into pdev offsets
-0x408..0x424 in order. Thus the wire high word precedes the low word,
-as in the packed declaration in the pinned backports-7.2 source.
-The stock consumer does not establish producer clock units,
-signedness, direction, compensation or precision.
+0x408..0x424 in order. This establishes the consumer's high-before-low interpretation,
+as in the packed declaration in pinned backports-7.2. **The actual
+WBE producer uses the opposite ordering for the observed timing
+reports; see the independent raw-beacon experiment below.** The
+consumer alone does not establish producer semantics or precision.
 
 ## Physical acceptance remains gated
 
@@ -118,3 +119,123 @@ Handoff https://github.com/codeandsolder/wireless-redox/issues/259#issuecomment-
 The extended module has not been loaded. Fresh exact FIT, export,
 layout and live-symbol preflight under the Wave7 lease is mandatory.
 At 13:01 UTC the device was reserved by #354 with #271 queued.
+
+
+## Physical producer and independent beacon qualification — 2026-12-10
+
+### Current conclusion (supersedes the consumer-only ordering assumption)
+
+The exact deployed WBE producer emits the observed 0x28 integer offset
+LOW word then HIGH word. For IPQ5332 on this stock boot the offset is a
+positive local TSF minus WLAN global displacement of 1,475,309,339,838 us.
+The independent QCN6432 PPDU start field already equals its transmitted
+beacon TSF: do not add the IPQ offset to it. Do not equate the separate
+32-bit PPDU report-header timestamp with either full start field.
+
+The binding now fixes OffsetFormat { order, encoding, sense } for the
+exact firmware boot and clock pair. Raw offset words are retained;
+offset_us_bits requires explicit order. Correction/uncertainty are
+per-observation, independent of the producer format. No compatibility
+default and no format guessing. Signedness for negative reports,
+fractional offset clocks, compensation, RF reference-point precision
+and reset/rebinding qualification remain unresolved.
+
+### Receipts and observations
+
+Scoped Asus receipt root:
+ /home/jan/build/wireless-redox/quality/physical-qualification-20261206/wave7-clock-224-20261210
+
+Exact observer bb0695462cb615641f80f47c45e15c13e4fec680981206ee5c6ec3efcf559aec
+passed fresh FIT, module ABI, exports and live-symbol checks; Wave7 boot
+b916552d-0815-4b7b-b39b-0a49020f2117. The first two 10-second captures
+(passive-10s/reports.bin SHA-256
+d7a05b645f0be0864b7e25f502ecc74c09aa97815da85ba2fb10cf731a805c73;
+passive-repeat/reports.bin
+fc08d8719a7a64a0d87ecef6e4fb41d2b78b80b60e27af7e2ac9245e8aad5844)
+contain 613 reports, 593 PPDU plus 20 exact 32-byte timing reports
+from IPQ5332 only, all loss counters zero. Both members produced PPDU.
+PDEV 1/chip 0/MAC 1280 MHz, constant words 3..7
+[0x7f4a04be, 0x157, 83, 0, 0]. Global sync increased 136,005,243 us
+over arrival delta 136,005,244,524 ns (apparent rate -0.0112 ppm;
+not a calibrated host cross-timestamp). Ten reports in each window.
+No QCN 0x28 in these windows is not proof of absent capability.
+
+Initial Wyse passive scan needed temporary NM management suspension
+because managed scans returned EBUSY. The unprivileged NM request
+failed; the authorized sudo NM command succeeded, with restoration.
+A fresh 2412 MHz scan showed a plausible TSF magnitude, but subsequent
+dual-band scans demonstrated stale TSF despite advancing BSS last-seen.
+Do not use cached scan TSF for exact correlation.
+
+### Raw beacon experiment (decisive evidence)
+
+Wave7 + Wyse lease 3MSj0xuQ, original stock observer and temporary
+passive monitor on disconnected Wyse; no AP configuration change.
+Both original device boot IDs unchanged, Wyse boot
+0ce82a44-d3c4-4309-bc87-4470ee15b528. Observer unloaded, temporary monitor
+and remote scratch removed, original NM-managed/disconnected interface
+restored, wired management intact. NM's ephemeral scan/P2P MAC may
+change normally; no profile change. All leases released.
+
+beacon-monitor/htt/reports.bin SHA-256
+d9ee8e56b36ab90666049b77591e1eabae6f61bd23d7719a85c1847e6045433e:
+388 total, 378 PPDU plus 10 timing (all IPQ), zero unknown sources,
+rejections, capacity losses or binding changes.
+beacon-monitor/wyse-frames.txt SHA-256
+bc36440b82133c98a285e16b76f016436004cb05dec4f87d526be40697ec1cd3:
+30 original 2412 MHz and 29 original 5975 MHz beacon fixed prefixes.
+Capture helper beacon-witness.rs SHA-256
+37b876855cb4f341a8498debf63d07d01ef465ac85d29a5fbf067f1546aab6f8,
+built using pinned managed sccache; source + scripts retained in
+receipt root. No payload or unrelated BSS capture retained.
+
+Offline replay: cd beacon-monitor; uv run --no-project python
+verify-beacon-clock.py (script SHA-256
+32a773912af3540b1623464905994d7047f8cc73892c189b6523cb37c0d4120e).
+Complete stream validated, unique exact matches by original member,
+frequency, WBE tag 1 frame control 0x0080, tag 0 embedded PPDU ID and
+full 64-bit start (low at payload+28, high at +52).
+195 candidate beacon PPDUs; all 59 received frames uniquely match
+distinct reports, no nearest-neighbor tolerance.
+
+| Radio | Matching relationship | Exact unique pairs |
+| --- | --- | --- |
+| IPQ5332 2412 | beacon TSF = start64 + 1475309339838 us | 30/30 |
+| QCN6432 5975 | beacon TSF = start64 | 29/29 |
+
+First timing record byte 5320, arrival 21739621242907 ns, raw global
+2119756818; SHA256 4becad3d1e94e6623371011876f590b68f35858971f85acd19091cbafb78f6bb.
+First IPQ match: PPDU192 byte 6712 (392 bytes), start 2119908167,
+beacon TSF 1477429248005, SHA256
+56af99ca4e1c00b2f1dbe7bbce8047d3f77c919e8d2461c93cb2b32039874fac.
+First QCN: PPDU2097374 byte 40444 (392 bytes), start and beacon TSF
+1477432729604, SHA256
+8ced08e4249507bbc66fec227dba266f9d298bcb16d2d920b83f281a0d0b2d2f.
+Original fixed beacon prefixes and HTT report in regression tests.
+Replay result SHA-256 4f4961b10def27e17d7aead28c8487c36f7ccefa79c6418c452832d65e6e4c40.
+
+Independent coarse router-minus-Wyse boottime interval
+[20567.420,20568.290] s; 59/59 raw beacon observations compatible
+with low-first positive displacement at that coarse bracket. Exact
+PPDU/beacon match uses no host timestamp or fitted tolerance; it
+qualifies integer timestamp relationship for those beacon producers
+on this boot, not sub-microsecond accuracy, arbitrary data-frame
+boundaries, independent QCN HTT offset support or native driver.
+
+### Integration and checks
+
+Code checkpoint 6fcae232846239ca8b0c45b7480095ccf2cb97e6.
+126 focused tests passed (1 library, 106 CE owner, 12 clock, 7 HTT),
+strict focused Clippy passed. One additional test of original HTT and
+both original beacon prefixes passed and strict clock-test Clippy
+passed; aggregate 127 behavior checks. Actual AArch64 crate and adapter
+compiled at 6fcae232; exactly the same four pre-existing stack
+violations already reported to #252/#357, no new violation.
+#259 handoff https://github.com/codeandsolder/wireless-redox/issues/259#issuecomment-7588010640 ;
+#355 https://github.com/codeandsolder/wireless-redox/issues/355#issuecomment-7588011442 ;
+#342 https://github.com/codeandsolder/wireless-redox/issues/342#issuecomment-7588012501 .
+Integrate WBE PPDU full-start evidence with original per-member owner
+after #259 composition, no duplicate parser. Native #311 gate
+remains; direct native timing, QTimer/TQM snapshot service admission,
+negative/wrap/reset behavior, fractional offset and actual RX/data TX
+boundary and uncertainty remain to be demonstrated before PHC exposure.
