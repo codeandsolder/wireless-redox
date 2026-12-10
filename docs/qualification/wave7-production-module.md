@@ -465,3 +465,55 @@ The generic Wave7 publication path is compiled but not yet instantiated by
 a concrete production upper; no physical RF acceptance follows from this.
 #354 remains the real physical DMA-fence prerequisite. No competing
 implementation of pending #356/#357/#361 was introduced.
+
+## Qualified successor preparation after runtime faults
+
+The original Linux group binding and its callback tokens now survive
+successful firmware recovery. BootProgress records the exact current
+inventory members that have actually published native runtime wiphys.
+Only a fully published group may automatically attempt a successor:
+initial startup failure or a failed successor startup retires without
+looping. Faults and readiness from older epochs cannot affect the new
+gate. An unbind permanently closes the queue and joins the original
+worker before releasing a Linux binding; it cannot start a successor.
+
+A successor requires the complete original OwnedRecovery cursor to
+reach Retired, including the paired physical fence and every release
+barrier. Restart borrows the retired shared owner instead of moving
+the entire recovery graph onto the kernel stack. The original shared
+peer authority advances its generation from that exact proof. Fresh
+private physical resources are acquired from the retained still-bound
+Linux devices; topology, RF selector, descriptor slot and device
+identity must match. Binding callback tokens remain unchanged.
+A failed reacquisition does not open firmware ingress.
+
+Frontend has a mandatory physical-group Persistent owner, initialized
+once and borrowed during each boot preparation. The concrete upper
+must return drained regulatory history (including any DeferredJournal
+and its original History), non-reusable identities and other durable
+authorities to this owner before dropping the old frontend. A failed
+preparation must retain this state. It is not boot-local DMA ownership,
+and an empty history or new deferred NOP is not an acceptable restart.
+This is the contract for the pending concrete upper / #377, not an
+assertion that their physical journal attachment is implemented.
+
+Command receipts now join before the upper producer workers, preventing
+accepted commands from creating staging ownership after the upper join.
+The production Kbuild links the original probe_helper.c datapath ABI
+from #395 rather than copying the boundary.
+
+Qualification: 32 focused hosted peer/group/lifecycle tests, including
+sparse readiness, failed physical fence, original detach tokens,
+wrong RF replacement and stale restart proofs; strict ath12k all-target
+all-feature Clippy passed. Exact ARM64 6.18.64 instantiated restart
+path frames: State::restart 1088 B, Worker::restart 160 B,
+Worker::startup 128 B. The only isolated fixture violation is the
+previously identified 2208 B RX admission frame corrected by queued
+#357. Production Rust object maxima (module/ath12k/mac80211/cfg80211/
+ieee80211) are 1968/1952/1744/1456/544 B, respectively. The actual
+production Kbuild helper object defines 28 global functions and all
+35 imported symbols resolve uniquely in target Module.symvers.
+The retained diagnostic target lacks the signed-regdb verifier Kconfig,
+so full production composite linkage is not qualified here.
+Physical backend #354 and concrete production upper remain required;
+no native physical restart or RF success is claimed.
