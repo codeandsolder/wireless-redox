@@ -10,9 +10,12 @@ use std::{
 };
 use wireless_mac80211::telemetry::Clock;
 use wireless_mt7925::{
-    cnm_residency::{self, Ingress, Link, Owner, Received, Report, Update},
-    session::{Epoch, Event},
+    cnm_residency::{self, Link, Owner, Report, Update},
+    mcu_rx::{Origin, Sequencer},
+    pci::RingKind,
+    session::{Epoch, Session},
     station::{Operation, Outcome, Registry},
+    transport::{Received, Routed},
 };
 
 fn clock() -> Result<Clock, String> {
@@ -91,8 +94,8 @@ struct ScanPair {
 struct Trial {
     registry: Registry,
     owner: Owner,
-    ingress: Ingress,
-    pending_absence: Option<(Header, Received)>,
+    ingress: Sequencer,
+    pending_absence: Option<(Header, Origin)>,
     pending_scan: Option<u64>,
     request: Option<u64>,
     observations: Vec<Observation>,
@@ -108,7 +111,7 @@ impl Trial {
         };
         let mut registry = Registry::new(epoch);
         let mut owner = Owner::new(epoch, clock()?);
-        let ingress = Ingress::new(epoch, clock()?);
+        let ingress = Sequencer::new(epoch, clock()?);
         // Replay-only identities. The traces establish BSS indices, not
         // actual negotiated link IDs or station lifetimes.
         for bss in 0..2 {
@@ -140,7 +143,9 @@ impl Trial {
     }
 
     fn header(&mut self, time: u64, input: &str) -> Result<(), String> {
-        let received = check(self.ingress.stamp(time))?;
+        // The old trace does not establish a physical RX ring; the replay-only
+        // placeholder below is not a measurement of ring provenance.
+        let received = check(self.ingress.stamp(RingKind::RxMcu, time))?;
         match field::<u8>(input, "eid=")? {
             41 => {
                 let header = Header::parse(time, input)?;
@@ -179,16 +184,21 @@ impl Trial {
         let payload = [
             bss, 0, 0, 0, tag_low, tag_high, len_low, len_high, flag, quota, 0, 0,
         ];
-        let event = Event {
-            ring: wireless_mt7925::pci::RingKind::RxMcu,
-            id: cnm_residency::EVENT,
-            extended_id: header.extended,
-            sequence: header.seq,
-            options: header.option,
-            source_destination: 0,
-            payload: &payload,
+        let mut packet = [0; wireless_mt7925::mcu::RX_HEADER_LEN + 12];
+        packet[36] = cnm_residency::EVENT;
+        packet[37] = header.seq;
+        packet[38] = header.option;
+        packet[40] = header.extended;
+        packet[wireless_mt7925::mcu::RX_HEADER_LEN..].copy_from_slice(&payload);
+        let received = Received {
+            origin: received,
+            len: packet.len(),
         };
-        let receipt = check(self.owner.capture(&self.registry, event, received))?
+        let mut session = Session::new(self.registry.epoch());
+        let Routed::Event(observation) = check(received.route(&mut session, &packet))? else {
+            return Err("unmatched reconstructed event".into());
+        };
+        let receipt = check(self.owner.capture(&self.registry, observation))?
             .ok_or("unattributed trace record")?;
         if check(self.owner.observe(&self.registry, receipt))? != Update::Observed {
             return Err("unexpected duplicate trace receipt".into());

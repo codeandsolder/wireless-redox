@@ -2,10 +2,13 @@
 use core::num::NonZeroU64;
 use wireless_mac80211::telemetry::Clock;
 use wireless_mt7925::{
-    cnm_residency::{self, Absence, Binding, Error, Ingress, Link, Owner, Report, Update},
-    session::{Epoch, Event},
+    cnm_residency::{self, Absence, Binding, Error, Link, Owner, Report, Update},
+    mcu_rx::{Origin, Sequencer},
+    pci::RingKind,
+    session::{Epoch, Event, Session},
     station::{Operation, Outcome, Registry},
     status::Station,
+    transport::{Received, Routed},
 };
 
 const EPOCH: Epoch = Epoch {
@@ -53,7 +56,7 @@ fn bind(
     station: Station,
     id: u8,
     incarnation: u64,
-    ingress: &Ingress,
+    ingress: &Sequencer,
 ) -> Result<Binding, String> {
     check(owner.bind_after_fence(
         registry,
@@ -64,6 +67,33 @@ fn bind(
         },
         ingress.boundary(),
     ))
+}
+
+fn capture(
+    owner: &Owner,
+    registry: &Registry,
+    event: Event<'_>,
+    origin: Origin,
+) -> Result<Option<cnm_residency::Receipt>, Error> {
+    let mut packet = vec![0; wireless_mt7925::mcu::RX_HEADER_LEN];
+    packet[36] = event.id;
+    packet[37] = event.sequence;
+    packet[38] = event.options;
+    packet[40] = event.extended_id;
+    packet[43] = event.source_destination;
+    packet.extend_from_slice(event.payload);
+    let received = Received {
+        origin,
+        len: packet.len(),
+    };
+    let mut session = Session::new(origin.epoch());
+    match received
+        .route(&mut session, &packet)
+        .map_err(|_| Error::Geometry)?
+    {
+        Routed::Event(observation) => owner.capture(registry, observation),
+        _ => Ok(None),
+    }
 }
 
 #[test]
@@ -155,7 +185,7 @@ fn ingress_identity_and_duplicate_ordering() -> Result<(), String> {
     let first = activate(&mut registry)?;
     let second = activate(&mut registry)?;
     let mut owner = Owner::new(EPOCH, CLOCK);
-    let mut ingress = Ingress::new(EPOCH, CLOCK);
+    let mut ingress = Sequencer::new(EPOCH, CLOCK);
     let binding = bind(&mut owner, &registry, first, 9, 21, &ingress)?;
     assert_eq!(binding.bss, 0);
     assert_eq!(binding.link.id, Some(9));
@@ -177,27 +207,43 @@ fn ingress_identity_and_duplicate_ordering() -> Result<(), String> {
     );
     let b2 = bind(&mut owner, &registry, second, 2, 22, &ingress)?;
     assert_eq!(b2.bss, 1);
-    let a = check(owner.capture(
+    let a = check(capture(
+        &owner,
         &registry,
         event(&ABSENT),
-        check(ingress.stamp(u64::MAX - 2))?,
+        check(ingress.stamp(RingKind::RxMcu, u64::MAX - 2))?,
     ))?
     .ok_or("missing receipt")?;
-    let b = check(owner.capture(&registry, event(&PRESENT), check(ingress.stamp(1))?))?
-        .ok_or("missing receipt")?;
+    let b = check(capture(
+        &owner,
+        &registry,
+        event(&PRESENT),
+        check(ingress.stamp(RingKind::RxMcu, 1))?,
+    ))?
+    .ok_or("missing receipt")?;
     assert_eq!(owner.observe(&registry, a), Ok(Update::Observed));
     assert_eq!(owner.observe(&registry, a), Ok(Update::Duplicate));
-    let conflict =
-        check(owner.capture(&registry, event(&PRESENT), a.received()))?.ok_or("missing receipt")?;
+    let conflict = check(capture(&owner, &registry, event(&PRESENT), a.received()))?
+        .ok_or("missing receipt")?;
     assert_eq!(owner.observe(&registry, conflict), Err(Error::Order));
     assert_eq!(owner.observe(&registry, b), Ok(Update::Observed));
     assert_eq!(owner.observe(&registry, a), Err(Error::Order));
     assert_eq!(owner.latest(&registry, binding), Some(b));
-    let repeat = check(owner.capture(&registry, event(&PRESENT), check(ingress.stamp(1))?))?
-        .ok_or("missing receipt")?;
+    let repeat = check(capture(
+        &owner,
+        &registry,
+        event(&PRESENT),
+        check(ingress.stamp(RingKind::RxMcu, 1))?,
+    ))?
+    .ok_or("missing receipt")?;
     assert_eq!(owner.observe(&registry, repeat), Ok(Update::Observed));
-    let backwards = check(owner.capture(&registry, event(&ABSENT), check(ingress.stamp(0))?))?
-        .ok_or("missing receipt")?;
+    let backwards = check(capture(
+        &owner,
+        &registry,
+        event(&ABSENT),
+        check(ingress.stamp(RingKind::RxMcu, 0))?,
+    ))?
+    .ok_or("missing receipt")?;
     assert_eq!(owner.observe(&registry, backwards), Err(Error::Order));
     assert_eq!(owner.latest(&registry, binding), Some(repeat));
     assert_eq!(owner.latest(&registry, b2), None);
@@ -209,19 +255,24 @@ fn ingress_identity_and_duplicate_ordering() -> Result<(), String> {
     let mut unknown = ABSENT;
     unknown[0] = 255;
     assert_eq!(
-        owner.capture(&registry, event(&unknown), check(ingress.stamp(2))?),
+        capture(
+            &owner,
+            &registry,
+            event(&unknown),
+            check(ingress.stamp(RingKind::RxMcu, 2))?
+        ),
         Ok(None)
     );
-    let mut other = Ingress::new(
+    let mut other = Sequencer::new(
         EPOCH,
         Clock {
             domain: number(2)?,
             ..CLOCK
         },
     );
-    let other_clock = check(other.stamp(2))?;
+    let other_clock = check(other.stamp(RingKind::RxMcu, 2))?;
     assert_eq!(
-        owner.capture(&registry, event(&ABSENT), other_clock),
+        capture(&owner, &registry, event(&ABSENT), other_clock),
         Err(Error::Clock)
     );
     Ok(())
@@ -232,15 +283,25 @@ fn close_reopen_reuse_and_reset_never_rebind_old_receipts() -> Result<(), String
     let mut registry = Registry::new(EPOCH);
     let station = activate(&mut registry)?;
     let mut owner = Owner::new(EPOCH, CLOCK);
-    let mut ingress = Ingress::new(EPOCH, CLOCK);
+    let mut ingress = Sequencer::new(EPOCH, CLOCK);
     let initial = bind(&mut owner, &registry, station, 8, 10, &ingress)?;
-    let old = check(owner.capture(&registry, event(&ABSENT), check(ingress.stamp(1))?))?
-        .ok_or("receipt")?;
+    let old = check(capture(
+        &owner,
+        &registry,
+        event(&ABSENT),
+        check(ingress.stamp(RingKind::RxMcu, 1))?,
+    ))?
+    .ok_or("receipt")?;
     check(owner.observe(&registry, old))?;
     check(registry.close(station))?;
     assert_eq!(owner.latest(&registry, initial), None);
     assert_eq!(
-        owner.capture(&registry, event(&ABSENT), check(ingress.stamp(2))?),
+        capture(
+            &owner,
+            &registry,
+            event(&ABSENT),
+            check(ingress.stamp(RingKind::RxMcu, 2))?
+        ),
         Ok(None)
     );
     assert_eq!(owner.observe(&registry, old), Err(Error::Target));
@@ -250,8 +311,13 @@ fn close_reopen_reuse_and_reset_never_rebind_old_receipts() -> Result<(), String
     assert_ne!(reopened, initial);
     assert_eq!(owner.latest(&registry, reopened), None);
     assert_eq!(owner.observe(&registry, old), Err(Error::Target));
-    let queued = check(owner.capture(&registry, event(&PRESENT), check(ingress.stamp(3))?))?
-        .ok_or("receipt")?;
+    let queued = check(capture(
+        &owner,
+        &registry,
+        event(&PRESENT),
+        check(ingress.stamp(RingKind::RxMcu, 3))?,
+    ))?
+    .ok_or("receipt")?;
     check(registry.close(station))?;
     let remove = check(registry.begin(station, Operation::Remove))?;
     check(registry.complete(remove, Outcome::Accepted))?;
@@ -269,10 +335,15 @@ fn close_reopen_reuse_and_reset_never_rebind_old_receipts() -> Result<(), String
     let mut next = Registry::new(epoch);
     let next_station = activate(&mut next)?;
     let mut next_owner = Owner::new(epoch, CLOCK);
-    let next_ingress = Ingress::new(epoch, CLOCK);
+    let next_ingress = Sequencer::new(epoch, CLOCK);
     let next_binding = bind(&mut next_owner, &next, next_station, 11, 13, &next_ingress)?;
     assert_eq!(
-        next_owner.capture(&next, event(&ABSENT), check(ingress.stamp(4))?),
+        capture(
+            &next_owner,
+            &next,
+            event(&ABSENT),
+            check(ingress.stamp(RingKind::RxMcu, 4))?
+        ),
         Err(Error::Target)
     );
     assert_eq!(next_owner.observe(&next, queued), Err(Error::Target));
@@ -286,7 +357,7 @@ fn shared_telemetry_inverts_absence_without_inventing_rf_availability() -> Resul
     let mut registry = Registry::new(EPOCH);
     let station = activate(&mut registry)?;
     let mut owner = Owner::new(EPOCH, CLOCK);
-    let mut ingress = Ingress::new(EPOCH, CLOCK);
+    let mut ingress = Sequencer::new(EPOCH, CLOCK);
     let _binding = bind(&mut owner, &registry, station, 13, 30, &ingress)?;
     for (serial, flag, quota, expected) in [
         (1, 0, 0, Some(1)),
@@ -297,9 +368,13 @@ fn shared_telemetry_inverts_absence_without_inventing_rf_availability() -> Resul
         let mut bytes = PRESENT;
         bytes[8] = flag;
         bytes[9] = quota;
-        let receipt =
-            check(owner.capture(&registry, event(&bytes), check(ingress.stamp(serial))?))?
-                .ok_or("receipt")?;
+        let receipt = check(capture(
+            &owner,
+            &registry,
+            event(&bytes),
+            check(ingress.stamp(RingKind::RxMcu, serial))?,
+        ))?
+        .ok_or("receipt")?;
         assert_eq!(owner.observe(&registry, receipt), Ok(Update::Observed));
         assert_eq!(
             receipt.telemetry_event(),
@@ -321,16 +396,19 @@ fn queued_raw_events_cannot_cross_binding_boundaries() -> Result<(), String> {
     let station = activate(&mut registry)?;
     let second = activate(&mut registry)?;
     let mut owner = Owner::new(EPOCH, CLOCK);
-    let mut ingress = Ingress::new(EPOCH, CLOCK);
+    let mut ingress = Sequencer::new(EPOCH, CLOCK);
 
     // An unparsed record was queued before any binding existed.
-    let unbound = check(ingress.stamp(10))?;
+    let unbound = check(ingress.stamp(RingKind::RxMcu, 10))?;
     let first = bind(&mut owner, &registry, station, 1, 21, &ingress)?;
     let second_binding = bind(&mut owner, &registry, second, 2, 22, &ingress)?;
-    assert_eq!(owner.capture(&registry, event(&ABSENT), unbound), Ok(None));
-    let pending = check(ingress.stamp(11))?;
+    assert_eq!(
+        capture(&owner, &registry, event(&ABSENT), unbound),
+        Ok(None)
+    );
+    let pending = check(ingress.stamp(RingKind::RxMcu, 11))?;
     let old_boundary = ingress.boundary();
-    let another_pending = check(ingress.stamp(12))?;
+    let another_pending = check(ingress.stamp(RingKind::RxMcu, 12))?;
     let mut second_event = ABSENT;
     second_event[0] = second_binding.bss;
 
@@ -340,19 +418,28 @@ fn queued_raw_events_cannot_cross_binding_boundaries() -> Result<(), String> {
     check(registry.activate(station))?;
     let reopened = bind(&mut owner, &registry, station, 1, 21, &ingress)?;
     assert_ne!(first, reopened);
-    assert_eq!(owner.capture(&registry, event(&ABSENT), pending), Ok(None));
     assert_eq!(
-        owner.capture(&registry, event(&ABSENT), another_pending),
+        capture(&owner, &registry, event(&ABSENT), pending),
+        Ok(None)
+    );
+    assert_eq!(
+        capture(&owner, &registry, event(&ABSENT), another_pending),
         Ok(None)
     );
     // The other active BSS retains its own boundary and can still observe.
-    let other = check(owner.capture(&registry, event(&second_event), another_pending))?
-        .ok_or("unrelated BSS lost")?;
+    let other = check(capture(
+        &owner,
+        &registry,
+        event(&second_event),
+        another_pending,
+    ))?
+    .ok_or("unrelated BSS lost")?;
     check(owner.observe(&registry, other))?;
     assert_eq!(owner.latest(&registry, second_binding), Some(other));
 
-    let fresh = check(ingress.stamp(13))?;
-    let new = check(owner.capture(&registry, event(&PRESENT), fresh))?.ok_or("fresh event lost")?;
+    let fresh = check(ingress.stamp(RingKind::RxMcu, 13))?;
+    let new =
+        check(capture(&owner, &registry, event(&PRESENT), fresh))?.ok_or("fresh event lost")?;
     assert_eq!(new.binding(), reopened);
     assert_eq!(new.received().serial(), fresh.serial());
     assert_eq!(new.received().stamp().ticks, 13);
@@ -372,13 +459,16 @@ fn queued_raw_events_cannot_cross_binding_boundaries() -> Result<(), String> {
     assert_eq!(owner.latest(&registry, reopened), Some(new));
 
     // Changing only the negotiated link must also invalidate queued records.
-    let old_link = check(ingress.stamp(14))?;
+    let old_link = check(ingress.stamp(RingKind::RxMcu, 14))?;
     let changed = bind(&mut owner, &registry, station, 3, 23, &ingress)?;
-    assert_eq!(owner.capture(&registry, event(&ABSENT), old_link), Ok(None));
+    assert_eq!(
+        capture(&owner, &registry, event(&ABSENT), old_link),
+        Ok(None)
+    );
     assert_eq!(owner.observe(&registry, new), Err(Error::Target));
     assert_eq!(owner.latest(&registry, changed), None);
 
-    let wrong = Ingress::new(
+    let wrong = Sequencer::new(
         Epoch {
             generation: number(2)?,
             ..EPOCH
@@ -389,7 +479,7 @@ fn queued_raw_events_cannot_cross_binding_boundaries() -> Result<(), String> {
         owner.bind_after_fence(&registry, station, changed.link, wrong.boundary()),
         Err(Error::Target)
     );
-    let wrong = Ingress::new(
+    let wrong = Sequencer::new(
         EPOCH,
         Clock {
             domain: number(2)?,
