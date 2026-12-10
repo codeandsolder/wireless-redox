@@ -575,8 +575,8 @@ fn delete_ready(view: twt::View) -> bool {
         && view.pending.is_some_and(|pending| {
             matches!(pending.action, Action::Pause | Action::Terminate)
                 && pending
-                    .teardown
-                    .is_none_or(|stage| stage == twt::TeardownStage::Retired)
+                    .packet
+                    .is_none_or(|stage| stage == twt::PacketStage::Retired)
         })
 }
 
@@ -659,6 +659,14 @@ impl Prepared {
             return Err(Error::Action);
         }
         if let Some(candidate) = self.candidate {
+            if matches!(candidate, Applied::Setup { .. })
+                && view.pending.is_some_and(|pending| {
+                    pending.dialog_token.is_some()
+                        && pending.packet != Some(twt::PacketStage::Retired)
+                })
+            {
+                return Err(Error::Action);
+            }
             authority
                 .validate_application(self.ticket, candidate)
                 .map_err(Error::Negotiation)?;
@@ -689,7 +697,13 @@ impl Prepared {
             || !authority
                 .view(self.ticket.id())
                 .and_then(|view| view.pending)
-                .is_some_and(|pending| pending.ticket == self.ticket && !pending.uncertain)
+                .is_some_and(|pending| {
+                    pending.ticket == self.ticket
+                        && !pending.uncertain
+                        && pending
+                            .packet
+                            .is_none_or(|stage| stage == twt::PacketStage::Retired)
+                })
         {
             return Err(ExchangeFailure::Admission);
         }

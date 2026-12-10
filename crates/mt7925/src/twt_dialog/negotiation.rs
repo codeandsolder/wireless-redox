@@ -92,13 +92,6 @@ fn request(proposal: Agreement, flow: Flow, mode: Mode) -> Result<wire::Individu
     .map_err(Error::Negotiation)
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Phase {
-    Private,
-    Visible,
-    Answered(wire::Setup),
-}
-
 /// One original pending setup dialog, not a second agreement owner.
 ///
 /// Keep exactly one receipt per pending authority ticket in the existing
@@ -114,7 +107,7 @@ pub struct Dialog {
     ticket: twt::Ticket,
     request: wire::Setup,
     mode: Mode,
-    phase: Phase,
+    answer: Option<wire::Setup>,
 }
 
 impl Dialog {
@@ -155,7 +148,7 @@ impl Dialog {
             ticket,
             request,
             mode,
-            phase: Phase::Private,
+            answer: None,
         })
     }
 
@@ -187,10 +180,7 @@ impl Dialog {
     /// which may require peer/firmware reconciliation.
     #[must_use = "retain actual accepted flow for recovery"]
     pub const fn answer(&self) -> Option<wire::Setup> {
-        match self.phase {
-            Phase::Answered(answer) => Some(answer),
-            _ => None,
-        }
+        self.answer
     }
 
     /// Encode a clear S1G action on the original link addresses. Service
@@ -217,7 +207,7 @@ impl Dialog {
         now: Stamp,
         bytes: &[u8],
     ) -> Result<(), Error> {
-        if self.phase != Phase::Private || current != &self.associated {
+        if self.answer.is_some() || current != &self.associated {
             return Err(Error::Stale);
         }
         current.validate(registry)?;
@@ -232,19 +222,35 @@ impl Dialog {
         {
             return Err(Error::Stale);
         }
-        self.phase = Phase::Visible;
-        Ok(())
+        authority
+            .management_packet(self.ticket, twt::PacketEvent::Arm)
+            .map_err(Error::Negotiation)
     }
 
     /// Roll back only a definitively never-visible original physical arm.
     /// # Errors
     /// No armed request or a response has already joined it.
-    pub fn rollback(&mut self) -> Result<(), Error> {
-        if self.phase != Phase::Visible {
-            return Err(Error::Action);
-        }
-        self.phase = Phase::Private;
-        Ok(())
+    pub fn rollback<S: AsRef<[Slot]> + AsMut<[Slot]>>(
+        &self,
+        authority: &mut Authority<S>,
+    ) -> Result<(), Error> {
+        authority
+            .management_packet(self.ticket, twt::PacketEvent::Rollback)
+            .map_err(Error::Negotiation)
+    }
+
+    /// Join the original management packet after actual terminal retirement.
+    /// An admitted response may already be retained; retirement is not
+    /// evidence of peer acceptance or firmware installation.
+    /// # Errors
+    /// Foreign, private or duplicate packet receipt.
+    pub fn retired<S: AsRef<[Slot]> + AsMut<[Slot]>>(
+        &self,
+        authority: &mut Authority<S>,
+    ) -> Result<(), Error> {
+        authority
+            .management_packet(self.ticket, twt::PacketEvent::Retired)
+            .map_err(Error::Negotiation)
     }
 
     /// Complete a definitely private, retired request without peer effect.
@@ -255,15 +261,14 @@ impl Dialog {
         &self,
         authority: &mut Authority<S>,
     ) -> Result<(), Error> {
-        if self.phase != Phase::Private {
-            return Err(Error::Action);
-        }
         if !authority
             .view(self.ticket.id())
             .and_then(|view| view.pending)
-            .is_some_and(|pending| self.matches_dialog(pending))
+            .is_some_and(|pending| {
+                self.matches_dialog(pending) && pending.packet == Some(twt::PacketStage::Private)
+            })
         {
-            return Err(Error::Stale);
+            return Err(Error::Action);
         }
         authority
             .complete(self.ticket, Completion::NoEffect)
@@ -273,6 +278,7 @@ impl Dialog {
     fn matches_dialog(&self, pending: twt::Pending) -> bool {
         pending.ticket == self.ticket
             && pending.peer_flow.is_none()
+            && !pending.setup_rejected
             && matches!(pending.action, Action::Setup(_))
             && pending
                 .dialog_token
@@ -320,7 +326,7 @@ impl Dialog {
         now: Stamp,
         frame: &pmf::Admitted<'_>,
     ) -> Result<Option<Prepared>, Error> {
-        if self.phase != Phase::Visible || current != &self.associated {
+        if self.answer.is_some() || current != &self.associated {
             return Err(Error::Stale);
         }
         current.validate(registry)?;
@@ -328,9 +334,13 @@ impl Dialog {
         let view = authority.view(self.ticket.id()).ok_or(Error::Stale)?;
         if view.key.scope() != self.associated.scope()
             || view.state != twt::State::Negotiating
-            || !view
-                .pending
-                .is_some_and(|pending| self.matches_dialog(pending))
+            || !view.pending.is_some_and(|pending| {
+                self.matches_dialog(pending)
+                    && matches!(
+                        pending.packet,
+                        Some(twt::PacketStage::Visible | twt::PacketStage::Retired)
+                    )
+            })
         {
             return Err(Error::Stale);
         }
@@ -338,10 +348,10 @@ impl Dialog {
         // Nonacceptance has no local firmware effect: no install has been
         // prepared or submitted by this dialogue. A new counterproposal
         // is a new pending action, not an implicit accepted schedule.
-        self.phase = Phase::Answered(response);
+        self.answer = Some(response);
         if response.individual.request.command() != wire::Command::Accept {
             authority
-                .complete(self.ticket, Completion::NoEffect)
+                .reject_setup(self.ticket)
                 .map_err(Error::Negotiation)?;
             return Ok(None);
         }

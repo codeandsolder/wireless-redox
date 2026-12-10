@@ -203,7 +203,7 @@ fn dialogue(
     Ok((associated, dialog))
 }
 
-fn arm_dialog(
+fn arm_visible_dialog(
     dialog: &mut Dialog,
     associated: &Associated,
     authority: &mut Authority<[Slot; 4]>,
@@ -212,6 +212,18 @@ fn arm_dialog(
     let mut bytes = [0; 24 + wire::SETUP_LEN];
     dialog.write_frame(&mut bytes)?;
     dialog.arm(associated, authority, registry, NEGOTIATION_TIME, &bytes)
+}
+
+// Ordinary fixture supplies definitive physical retirement separately
+// from the request publication and independently admitted peer response.
+fn arm_dialog(
+    dialog: &mut Dialog,
+    associated: &Associated,
+    authority: &mut Authority<[Slot; 4]>,
+    registry: &Registry,
+) -> Result<(), Error> {
+    arm_visible_dialog(dialog, associated, authority, registry)?;
+    dialog.retired(authority)
 }
 
 struct NoBip;
@@ -593,14 +605,14 @@ fn private_dialogue_cannot_receive_and_visible_request_cannot_be_cancelled() -> 
         ),
         Err(Error::Wire)
     );
-    checked(arm_dialog(
+    checked(arm_visible_dialog(
         &mut dialog,
         &associated,
         &mut authority,
         &registry,
     ))?;
     assert_eq!(dialog.cancel(&mut authority), Err(Error::Action));
-    checked(dialog.rollback())?;
+    checked(dialog.rollback(&mut authority))?;
     assert_eq!(
         receive_reply(&mut dialog, &associated, &mut authority, &registry, reply),
         Err(Error::Stale)
@@ -2525,5 +2537,130 @@ fn paused_agreement_terminates_without_a_second_table_delete() -> TestResult {
     // The test supplies actual independent peer/firmware cleanup proof.
     checked(authority.complete(termination.ticket, Completion::Applied(Applied::Terminated)))?;
     assert!(authority.view(id).is_none());
+    Ok(())
+}
+
+#[test]
+fn setup_nonacceptance_before_tx_retirement_retains_original_slot_and_token() -> TestResult {
+    let (registry, _, peer, mut authority) = fixture()?;
+    let pending = setup(&mut authority, SCOPE, 1, SUPPORT)?;
+    let id = pending.ticket.id();
+    let binding = checked(Binding::new(&authority, id, &registry, peer, SCOPE))?;
+    let (associated, mut dialog) = checked(dialogue(
+        &registry,
+        peer,
+        &mut authority,
+        binding,
+        pending.ticket,
+        Mode::Suggest,
+    ))?;
+    checked(arm_visible_dialog(
+        &mut dialog,
+        &associated,
+        &mut authority,
+        &registry,
+    ))?;
+    let mut reply = response(1, 0, 0, 4, 1000, 10)?;
+    reply.token = dialog.token();
+    reply.individual.request =
+        wire::RequestType::from_raw((reply.individual.request.raw() & !0xe) | (7 << 1));
+    assert_eq!(
+        checked(receive_reply(
+            &mut dialog,
+            &associated,
+            &mut authority,
+            &registry,
+            reply,
+        ))?,
+        None
+    );
+    let retained = authority
+        .view(id)
+        .and_then(|view| view.pending)
+        .ok_or("lost original")?;
+    assert_eq!(retained.ticket, pending.ticket);
+    assert_eq!(retained.packet, Some(twt::PacketStage::Visible));
+    assert!(retained.setup_rejected);
+    assert_eq!(
+        retained.dialog_token.map(core::num::NonZeroU8::get),
+        Some(dialog.token())
+    );
+    assert_eq!(
+        authority.complete(pending.ticket, Completion::NoEffect),
+        Err(twt::Error::State)
+    );
+    assert_eq!(
+        dialog.rollback(&mut authority),
+        Err(Error::Negotiation(twt::Error::State))
+    );
+    assert!(setup(&mut authority, SCOPE, 1, SUPPORT).is_err());
+    checked(dialog.retired(&mut authority))?;
+    assert!(authority.view(id).is_none());
+    let replacement = setup(&mut authority, SCOPE, 1, SUPPORT)?;
+    assert_eq!(replacement.ticket.id().storage_index(), id.storage_index());
+    assert_ne!(replacement.ticket.id(), id);
+    assert_eq!(
+        dialog.retired(&mut authority),
+        Err(Error::Negotiation(twt::Error::Stale))
+    );
+    assert!(authority.view(replacement.ticket.id()).is_some());
+    Ok(())
+}
+
+#[test]
+fn early_setup_acceptance_reserves_peer_flow_but_not_firmware_installation() -> TestResult {
+    let (registry, _, peer, mut authority) = fixture()?;
+    let pending = setup(&mut authority, SCOPE, 1, SUPPORT)?;
+    let id = pending.ticket.id();
+    let binding = checked(Binding::new(&authority, id, &registry, peer, SCOPE))?;
+    let (associated, mut dialog) = checked(dialogue(
+        &registry,
+        peer,
+        &mut authority,
+        binding,
+        pending.ticket,
+        Mode::Suggest,
+    ))?;
+    checked(arm_visible_dialog(
+        &mut dialog,
+        &associated,
+        &mut authority,
+        &registry,
+    ))?;
+    let mut reply = response(3, 0, 0, 4, 1000, 10)?;
+    reply.token = dialog.token();
+    let Some(prepared) = checked(receive_reply(
+        &mut dialog,
+        &associated,
+        &mut authority,
+        &registry,
+        reply,
+    ))?
+    else {
+        return Err("missing candidate".into());
+    };
+    let applied = prepared.candidate().ok_or("missing accepted parameters")?;
+    assert_eq!(
+        authority.view(id).ok_or("lost owner")?.key.flow(),
+        Flow::Individual(3)
+    );
+    assert!(setup(&mut authority, SCOPE, 3, SUPPORT).is_err());
+    assert_eq!(prepared.validate(&authority, &registry), Err(Error::Action));
+    assert_eq!(
+        authority.complete(pending.ticket, Completion::Applied(applied)),
+        Err(twt::Error::State)
+    );
+    assert_eq!(
+        dialog.rollback(&mut authority),
+        Err(Error::Negotiation(twt::Error::State))
+    );
+    checked(dialog.retired(&mut authority))?;
+    checked(prepared.validate(&authority, &registry))?;
+    // The test supplies independent installation evidence after packet join.
+    checked(authority.complete(pending.ticket, Completion::Applied(applied)))?;
+    assert_eq!(
+        authority.view(id).ok_or("lost installed agreement")?.state,
+        State::Active
+    );
     Ok(())
 }

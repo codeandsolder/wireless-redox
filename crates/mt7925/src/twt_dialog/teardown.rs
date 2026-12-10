@@ -7,7 +7,7 @@
 use wireless_mac80211::{
     pmf,
     telemetry::Stamp,
-    twt::{self, Action, Authority, Completion, Key, Slot, TeardownEvent, TeardownStage, wire},
+    twt::{self, Action, Authority, Completion, Key, PacketEvent, PacketStage, Slot, wire},
 };
 
 use crate::station::Registry;
@@ -88,7 +88,7 @@ impl Local {
         }
         let body = wire::teardown(view.key.flow()).map_err(Error::Negotiation)?;
         authority
-            .teardown_dialog(ticket, TeardownEvent::Reserve)
+            .management_packet(ticket, PacketEvent::Reserve)
             .map_err(Error::Negotiation)?;
         Ok(Self {
             associated: *associated,
@@ -149,7 +149,7 @@ impl Local {
             return Err(Error::Stale);
         }
         authority
-            .teardown_dialog(self.ticket, TeardownEvent::Arm)
+            .management_packet(self.ticket, PacketEvent::Arm)
             .map_err(Error::Negotiation)
     }
 
@@ -161,7 +161,7 @@ impl Local {
         authority: &mut Authority<S>,
     ) -> Result<(), Error> {
         authority
-            .teardown_dialog(self.ticket, TeardownEvent::Rollback)
+            .management_packet(self.ticket, PacketEvent::Rollback)
             .map_err(Error::Negotiation)
     }
 
@@ -177,7 +177,7 @@ impl Local {
             .view(self.ticket.id())
             .and_then(|view| view.pending)
             .is_some_and(|pending| {
-                pending.ticket == self.ticket && pending.teardown == Some(TeardownStage::Private)
+                pending.ticket == self.ticket && pending.packet == Some(PacketStage::Private)
             })
         {
             return Err(Error::Action);
@@ -200,7 +200,7 @@ impl Local {
         authority: &mut Authority<S>,
     ) -> Result<(), Error> {
         authority
-            .teardown_dialog(self.ticket, TeardownEvent::Retired)
+            .management_packet(self.ticket, PacketEvent::Retired)
             .map_err(Error::Negotiation)
     }
 }

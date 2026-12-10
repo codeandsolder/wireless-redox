@@ -118,23 +118,23 @@ pub enum State {
     Paused,
 }
 
-/// Host-managed individual teardown packet lifecycle. The actual native
+/// Host-managed individual action packet lifecycle. The actual native
 /// management slot retains physical TX, DMA and status ownership.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum TeardownStage {
+pub enum PacketStage {
     /// Original packet reserved but definitely not device-visible.
     Private,
     /// Original packet armed; it may be visible to the device.
     Visible,
     /// Original visible packet definitively retired. Not evidence of peer
-    /// delivery, remote agreement removal or firmware-table deletion.
+    /// delivery, acceptance, remote removal or firmware-table changes.
     Retired,
 }
 
 /// Events supplied by the original management packet owner.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum TeardownEvent {
-    /// Reserve exactly one host teardown for the original action.
+pub enum PacketEvent {
+    /// Reserve exactly one host termination packet for the original action.
     Reserve,
     /// Arm at the actual publication gate.
     Arm,
@@ -153,7 +153,8 @@ struct Flight {
     setup_accepted: bool,
     dialog_token: Option<NonZeroU8>,
     peer_flow: Option<Flow>,
-    teardown: Option<TeardownStage>,
+    packet: Option<PacketStage>,
+    setup_rejected: bool,
 }
 
 /// Outstanding command and its original deadline, exposed for transport.
@@ -176,8 +177,10 @@ pub struct Pending {
     /// Actual peer-accepted flow even when its parameters conflict or
     /// cannot yet be represented. Retained until qualified reconciliation.
     pub peer_flow: Option<Flow>,
-    /// Original host-managed teardown packet stage, if reserved.
-    pub teardown: Option<TeardownStage>,
+    /// Original host-managed management packet stage, if reserved.
+    pub packet: Option<PacketStage>,
+    /// A definitive nonacceptance, awaiting original packet retirement.
+    pub setup_rejected: bool,
 }
 
 impl From<Flight> for Pending {
@@ -190,7 +193,8 @@ impl From<Flight> for Pending {
             setup_accepted: value.setup_accepted,
             dialog_token: value.dialog_token,
             peer_flow: value.peer_flow,
-            teardown: value.teardown,
+            packet: value.packet,
+            setup_rejected: value.setup_rejected,
         }
     }
 }
@@ -495,7 +499,8 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> Authority<S> {
                 setup_accepted: false,
                 dialog_token: None,
                 peer_flow: None,
-                teardown: None,
+                packet: None,
+                setup_rejected: false,
             },
             elapsed,
         ))
@@ -613,8 +618,8 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> Authority<S> {
             .ok_or(Error::Stale)?;
         if matches!(result, Applied::Terminated)
             && flight
-                .teardown
-                .is_some_and(|stage| stage != TeardownStage::Retired)
+                .packet
+                .is_some_and(|stage| stage != PacketStage::Retired)
         {
             return Err(Error::State);
         }
@@ -695,44 +700,93 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> Authority<S> {
             })
             .ok_or(Error::Capacity)?;
         flight.dialog_token = Some(token);
+        flight.packet = Some(PacketStage::Private);
         self.slots.as_mut()[ticket.id.slot].0 = Some(entry);
         Ok(token)
     }
 
-    /// Advance the original host-managed teardown packet under its
-    /// existing physical publication/retirement owner.
+    /// Advance the original host-managed action packet under its existing
+    /// physical publication and retirement owner.
     ///
     /// The original shared ticket is retained throughout. A visible
     /// packet is never private unless the physical gate proves rollback.
-    /// Retirement closes all owners of its possibly affected flow, even
-    /// after a deadline, without claiming delivery or table deletion.
-    /// A firmware-managed termination need not reserve a host packet.
+    /// Setup reservation is made by `setup_dialog`; termination uses
+    /// Reserve here. Retirement can join before or after a setup reply.
+    /// A definitive nonacceptance retires only when the packet is joined.
+    /// Termination retirement closes the flow without claiming peer delivery
+    /// or table deletion. Firmware-managed actions need no host packet.
     /// # Errors
-    /// Foreign/non-termination action, uncertain new publication or
+    /// Foreign or incompatible action, uncertain new publication or
     /// incompatible original packet transition.
-    pub fn teardown_dialog(&mut self, ticket: Ticket, event: TeardownEvent) -> Result<()> {
+    pub fn management_packet(&mut self, ticket: Ticket, event: PacketEvent) -> Result<()> {
         let mut entry = self.entry(ticket.id)?;
         let flight = entry
             .flight
             .as_mut()
             .filter(|flight| flight.ticket == ticket)
             .ok_or(Error::Stale)?;
-        if flight.action != Action::Terminate || entry.state == State::Negotiating {
+        let setup = matches!(flight.action, Action::Setup(_))
+            && flight.dialog_token.is_some()
+            && entry.state == State::Negotiating;
+        let terminate = flight.action == Action::Terminate && entry.state != State::Negotiating;
+        if !setup && !terminate {
             return Err(Error::State);
         }
-        flight.teardown = Some(match (flight.teardown, event) {
-            (None, TeardownEvent::Reserve) if !flight.uncertain => TeardownStage::Private,
-            (Some(TeardownStage::Private), TeardownEvent::Arm) if !flight.uncertain => {
-                TeardownStage::Visible
+        flight.packet = Some(match (flight.packet, event) {
+            (None, PacketEvent::Reserve) if terminate && !flight.uncertain => PacketStage::Private,
+            (Some(PacketStage::Private), PacketEvent::Arm)
+                if !flight.uncertain && (!setup || !entry.closing && !entry.clock_lost) =>
+            {
+                PacketStage::Visible
             }
-            (Some(TeardownStage::Visible), TeardownEvent::Rollback) => TeardownStage::Private,
-            (Some(TeardownStage::Visible), TeardownEvent::Retired) => TeardownStage::Retired,
+            (Some(PacketStage::Visible), PacketEvent::Rollback)
+                if !flight.setup_rejected && flight.peer_flow.is_none() =>
+            {
+                PacketStage::Private
+            }
+            (Some(PacketStage::Visible), PacketEvent::Retired) => PacketStage::Retired,
             _ => return Err(Error::State),
         });
+        if setup && flight.setup_rejected && event == PacketEvent::Retired {
+            self.slots.as_mut()[ticket.id.slot].0 = None;
+            return Ok(());
+        }
         self.slots.as_mut()[ticket.id.slot].0 = Some(entry);
-        if event == TeardownEvent::Retired {
+        if terminate && event == PacketEvent::Retired {
             self.close_flow(entry.key);
         }
+        Ok(())
+    }
+
+    /// Retain the actual admitted nonacceptance of the original host setup.
+    /// Do not release the dialogue token or table slot until the original
+    /// management packet has definitively retired.
+    /// # Errors
+    /// Foreign, private, answered or otherwise incompatible setup.
+    pub fn reject_setup(&mut self, ticket: Ticket) -> Result<()> {
+        let mut entry = self.entry(ticket.id)?;
+        let flight = entry
+            .flight
+            .as_mut()
+            .filter(|flight| flight.ticket == ticket)
+            .ok_or(Error::Stale)?;
+        if !matches!(flight.action, Action::Setup(_))
+            || flight.dialog_token.is_none()
+            || flight.peer_flow.is_some()
+            || flight.setup_rejected
+            || !matches!(
+                flight.packet,
+                Some(PacketStage::Visible | PacketStage::Retired)
+            )
+        {
+            return Err(Error::State);
+        }
+        flight.setup_rejected = true;
+        self.slots.as_mut()[ticket.id.slot].0 = if flight.packet == Some(PacketStage::Retired) {
+            None
+        } else {
+            Some(entry)
+        };
         Ok(())
     }
 
@@ -757,6 +811,12 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> Authority<S> {
             || !matches!(flight.action, Action::Setup(_))
             || core::mem::discriminant(&flow) != core::mem::discriminant(&entry.key.flow())
             || flight.peer_flow.is_some_and(|original| original != flow)
+            || flight.setup_rejected
+            || (flight.dialog_token.is_some()
+                && !matches!(
+                    flight.packet,
+                    Some(PacketStage::Visible | PacketStage::Retired)
+                ))
         {
             return Err(Error::Completion);
         }
@@ -785,6 +845,15 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> Authority<S> {
             .ok_or(Error::Completion)?;
         let mut entry = self.entry(ticket.id)?;
         let flight = entry.flight.as_mut().ok_or(Error::Stale)?;
+        if flight.setup_rejected
+            || (flight.dialog_token.is_some()
+                && !matches!(
+                    flight.packet,
+                    Some(PacketStage::Visible | PacketStage::Retired)
+                ))
+        {
+            return Err(Error::State);
+        }
         // checked_application already verifies the original setup action,
         // owner/clock, support, and uniqueness of the assigned key.
         flight.setup_accepted = true;
@@ -820,12 +889,12 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> Authority<S> {
                 });
             }
             Completion::NoEffect => {
-                if matches!(
-                    flight.teardown,
-                    Some(TeardownStage::Visible | TeardownStage::Retired)
-                ) {
-                    // A possibly visible teardown cannot be undone by a
-                    // failed local firmware command or absent TX status.
+                if flight.packet == Some(PacketStage::Visible)
+                    || (flight.action == Action::Terminate
+                        && flight.packet == Some(PacketStage::Retired))
+                {
+                    // The original visible packet has not joined, or a
+                    // possibly delivered teardown cannot restore service.
                     return Err(Error::State);
                 }
                 if matches!(flight.action, Action::Setup(_)) {
@@ -835,6 +904,14 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> Authority<S> {
                 entry.flight = None;
             }
             Completion::Applied(result) => {
+                if matches!(flight.action, Action::Setup(_))
+                    && flight.dialog_token.is_some()
+                    && (flight.packet != Some(PacketStage::Retired)
+                        || !flight.setup_accepted
+                        || flight.setup_rejected)
+                {
+                    return Err(Error::State);
+                }
                 let Some(updated) = self.checked_application(ticket, result)? else {
                     self.slots.as_mut()[ticket.id.slot].0 = None;
                     return Ok(());
