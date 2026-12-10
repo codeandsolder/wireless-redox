@@ -15,7 +15,7 @@ use kernel::{
     time::msecs_to_jiffies,
 };
 use wireless_mt7925::{
-    inbox::{self, Fifo, Message, Progress},
+    inbox::{Message, Progress},
     offchannel::Ticket as NativeTicket,
     pci::RingKind,
     rx::{Frame, PacketKind},
@@ -29,32 +29,9 @@ use super::{
     streaming::CpuPacket,
 };
 
-struct Slots<T>(KVVec<Option<T>>);
-
-impl<T> Slots<T> {
-    fn allocate(count: NonZeroUsize) -> Result<Self> {
-        let mut slots = KVVec::with_capacity(count.get(), GFP_KERNEL)?;
-        for _ in 0..count.get() {
-            slots.push(None, GFP_KERNEL)?;
-        }
-        Ok(Self(slots))
-    }
-}
-
-impl<T> inbox::Storage for Slots<T> {
-    type Item = T;
-
-    fn slots(&self) -> &[Option<T>] {
-        self.0.as_slice()
-    }
-
-    fn slots_mut(&mut self) -> &mut [Option<T>] {
-        self.0.as_mut_slice()
-    }
-}
-
 type Record = Message<FragmentSlots>;
-type RecordQueue = Fifo<Slots<Record>>;
+type RecordQueue =
+    wireless_ieee80211::fifo::Fifo<Record, super::wireless_core::Arena<Option<Record>>>;
 
 struct State {
     closed: bool,
@@ -81,8 +58,16 @@ impl Mailbox {
         records: NonZeroUsize,
         fragments_per_record: NonZeroUsize,
     ) -> Result<Arc<Self>> {
-        let mut free = Fifo::new(Slots::allocate(records)?).map_err(|_| EINVAL)?;
-        let ready = Fifo::new(Slots::allocate(records)?).map_err(|_| EINVAL)?;
+        let mut free = wireless_ieee80211::fifo::Fifo::new(super::wireless_core::Arena::allocate(
+            records.get(),
+            || None,
+        )?)
+        .map_err(|_| EINVAL)?;
+        let ready = wireless_ieee80211::fifo::Fifo::new(super::wireless_core::Arena::allocate(
+            records.get(),
+            || None,
+        )?)
+        .map_err(|_| EINVAL)?;
         for _ in 0..records.get() {
             let record =
                 Message::new(FragmentSlots::allocate(fragments_per_record)?).map_err(|_| EINVAL)?;

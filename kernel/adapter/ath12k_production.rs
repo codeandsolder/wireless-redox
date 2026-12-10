@@ -115,6 +115,19 @@ impl<F: Frontend> State<F> {
         }
         // Private assembly has never published anything.
         self.pending = None;
+        // Before firmware ingress opens, join only the original preboot
+        // registrations. No powered register access or physical proof is
+        // necessary. After activation use the complete physical barriers.
+        if let Some(group) = self.group.as_mut() {
+            match group.cancel_unbooted() {
+                Ok(true) => self.group = None,
+                Ok(false) => (),
+                Err(failure) => {
+                    pr_err!("ath12k preboot rollback failed: {:?}\n", failure);
+                    return Err(EIO);
+                }
+            }
+        }
         if let Some(group) = self.group.as_mut() {
             loop {
                 match group.advance() {

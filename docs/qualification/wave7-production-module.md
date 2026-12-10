@@ -1,0 +1,374 @@
+# Wave7 production module
+
+## Physical RF ownership
+
+The immutable Acer Wave 7 RF selection belongs to the original platform
+binding, not the QMI board-data identity. The package's two device-tree
+profiles select opposite GPIO 49/50 values and matching calibration
+firmware. The IPQ5332 integrated radio is connected to 2.4 GHz; QCN6432
+board 0x53 is connected to 5 GHz, and board 0x91 is connected to 6 GHz.
+A missing or unknown QCN6432 selector fails platform preparation before
+the original UserPD is acquired. The bound device must be a platform
+device on the acer,wave7 machine. The C boundary only reads the exact
+single-cell DT property; native Rust owns the RF policy.
+
+Binding retains Wave7Rf, from which the chip and physical band are
+derived. Exact callback and assembly identities include that RF choice.
+The boot-scoped wiphy inventory intersects the connected band with the
+original firmware PHY capabilities; it cannot advertise the disconnected
+front end. The selected RF path does not confer regulatory admission.
+
+Pinned backports 7.2 (OpenWrt revision
+cddc97c3999149e28f42fe0a2f5ede28868d7506), ath12k/qmi.c and
+ath12k/core.c, use the correlated QMI target identity for board-data
+lookup and QMI transfer file ID. Do not substitute the DT selector for
+that identity. The OpenWrt native package verifies the matching physical
+firmware/calibration manifest separately.
+
+## Actual router evidence
+
+Read-only leased observation on 2026-12-08, stock ath12k, Linux 6.18.64,
+boot a0a58c7e-3367-47f1-b2ce-6817babc4ff1:
+- Root compatible: acer,wave7 qcom,ipq5332.
+- QCN6432 DT qcom,board_id: 00000091 (big-endian).
+- QCN6432 QMI board ID: 0xff; IPQ5332 QMI board ID: 0xffffffff.
+- Operating links: 2412 MHz / 20 MHz and 5975 MHz / 160 MHz.
+
+Both leases were released after read-only inspection. This is physical
+evidence of the board identity distinction, not native driver RF
+qualification.
+
+## Original group composition
+
+Binding owns the chip-specific host advertisement. IPQ5332 advertises
+QDSS configuration-missing; QCN6432 supplies the actual root DT model
+(up to 64 bytes). WLFW retains the real memory mode, and a fresh normal
+boot does not claim completed calibration or an internal sleep clock.
+
+The original platform group prepares private member owners before
+publication. BootControl routes asynchronous failures to the physical
+group coordinator; it does not join the notifying WLFW worker.
+Publications and GroupRecovery share the same group inventory and
+registration slots. The concrete fence and upper owners must establish
+producer drainage and hardware quiescence before retiring the group.
+
+Physical spectrum ranges use the shared IEEE 802.11 union of occupied
+20 MHz intervals, preserving gaps rather than advertising a continuous
+min/max envelope. Both hardware families use this shared helper.
+
+The production Kbuild excludes the legacy netdev helper and emits stack
+sizes for all five Rust objects. The production qualification script
+requires a clean committed source tree and checks the actual linked
+ARM64 module, native-only target configuration, OF aliases, imports,
+entry/exit symbols, ABI release and stack bounds. The exact qualified
+module bytes and receipts are retained for physical qualification.
+
+## Regulatory ownership
+
+The module retains the original signed regulatory database and verified
+world domain before native family registration. The database is verified
+against the pinned kernel trust anchors and parsed in native Rust; no
+unchecked substitute or guessed country is accepted. Global discovery
+and RF policy are distinct projections of the same original ordered
+rules. Radio capabilities are additionally restricted to the connected
+physical band and acknowledged firmware PHY, without widening the
+physical restrictions in the live report.
+
+Wave7's firmware-managed domain is not replaced by the global world
+domain. Per-radio policy preserves original regulatory rule alternatives,
+passive receive, and exact firmware-programmed scan geometry. Weather
+radar CAC is scoped to affected channels. A user country transition must
+notify the original per-radio owner and revoke obsolete admission before
+changing the global report. Persistent DFS primitives from #376 are now
+in the base; #377 must connect their actual storage and radar ownership
+to the production radio lifecycle.
+
+
+Read-only stock Wave7 evidence (2026-12-08, Linux 6.18.64, boot
+a0a58c7e-3367-47f1-b2ce-6817babc4ff1): the global PL DFS-ETSI
+domain contains seven rules, while self-managed phy#9 has eight.
+The global 5470–5725 MHz rule reports 26 dBm and 0 ms CAC; the
+firmware domain splits 5490–5590, 5590–5650, and 5650–5710 MHz,
+each at 30 dBm, with 600000 ms CAC only on the middle interval.
+The connected MLD remained on 2412 MHz / 20 MHz and 5975 MHz /
+160 MHz. These are stock report observations, not a native grant,
+a new firmware transaction, or evidence that arbitrary listed RF
+power is authorized. The lease was released with no configuration
+changes. Raw log SHA-256:
+e5b24d50a42937c2ce21569a555a25bf4f0d63439f0a24189bef33c3049bc096.
+
+The common global controller now distinguishes user, cell-base and indoor
+hints. Country work retains the same authenticated database allocation and
+materializes the country outside Core; completion reaches the current original
+frontend slots across namespaces, including reserved and closing owners.
+Newer successful requests supersede older pending results; failed lookups
+preserve the current policy. An identical country and provenance is a no-op
+for RF policy and discovery revision, not another grant invalidation. Indoor
+assertions are bound to the exact owning socket incarnation; withdrawal
+removes indoor evidence without inventing outdoor evidence. Cellular hints
+require a live supporting frontend at both reservation and completion.
+
+Wave7 Family now constructs the verified controller rather than accepting
+an unrelated global owner. A frontend implements RadioPolicy against its
+original physical authority; Owner::invalidate_policy closes grants and
+network evidence synchronously without allocation or time failure, retaining
+producer tickets and radar history. Hardware work runs on the frontend's
+joined worker; failed scheduling must fault and close admission. A new
+frontend can inspect the same global snapshot while privately preparing
+its registration. No shadow inventory or manufactured firmware acknowledgement.
+Self-managed firmware-domain reports stay separate. The existing MT7925
+initial registration uses NoGlobal until its actual frontend is connected.
+
+The shared router borrows decoded commands and isolates work reservation in
+a separate frame, matching #360's independently developed stack fix. Native
+MT7925 ARM64 module frame maximum dropped from 2672 to 1920 bytes; driver
+object maximum 1072 bytes. Production-core, native-netdev, and regdb ARM64
+fixture frames were 1744, 1760, and 784 bytes respectively. The probe/MT7925
+Kbuild does not emit stack metadata for the standalone cfg80211 crate;
+these are measured object maxima, not a full composite stack qualification.
+
+An isolated native Linux 6.18.64 x86 guest using the existing Wyse-qualified
+kernel and unmodified iw exercised actual generic-netlink country operations
+with the fixture country loader: world -> JP -> world, unknown ZZ rejection
+preserving JP, unchanged private PL domain, and clean frontend/module drain.
+The real signed loader and world controller compile in the ARM64 regdb
+fixture; this guest does not claim actual Wave7 firmware programming.
+The final focused regression suite passes 166 tests and strict affected
+Clippy, including current-slot routing, supersession, same-country no-op,
+exact indoor ownership and actual RF grant invalidation. Concrete hardware
+RadioPolicy callbacks and physical qualification remain integration work.
+
+## Partial startup recovery
+
+Private preflight, retained preboot registrations, and irreversible
+firmware ingress are separate states. A failed retain or lookup keeps
+the exact original group until rollback. The QRTR lookup registers
+each original socket but its worker leaves datagrams queued; only
+successful activation after all members connect enables the firmware
+command path. Activation wakes every member before the first physical
+boot call, because one UserPD can start the shared root. A rejected
+activation leaves ingress unopened. An admitted activation is
+irreversible, even if cancellation prevents the first boot call.
+
+Preboot rollback closes the shared gate first, detaches and joins the
+original QRTR/HIF wake and remoteproc notifier registrations, verifies
+the children and shared root are offline, and reverts the retained
+platform resources to private destruction. A failed rollback retains
+the original group and may be retried. No Quiesced or GroupDrained
+receipt is issued by this path. It does not read powered DMA registers.
+After successful activation, recovery closes admission, joins all
+submission producers and native callbacks, halts powered DMA before
+firmware shutdown, establishes actual group isolation, and only then
+drains and releases resources.
+
+Eleven lifecycle tests exercise all startup failure and cancellation
+boundaries, retry at every preboot rollback operation, and the complete
+physical recovery path after activation. ARM64 instantiated adapter and
+production object compilation pass against Linux 6.18.64. Production
+object frames are within 2048 bytes. The instantiated adapter probe now
+emits stack-size metadata and exposes an existing 2208-byte RX admission
+frame in rx_skb::admit_packets; #357 owns that reserved source and has
+the exact measurement (issue comment 7515834403).
+
+## Checkpoint qualification
+
+Recovered regression suite: 306 passed, one pre-existing ignored fixture.
+Post-merge focused suite covering recovery, WSI, primary migration and
+regulatory/DFS integration: 190 passed. Strict affected Clippy passed,
+including the DFS store crate. The original UL OFDMA streaming
+revalidation fix keeps its previously reproduced 3152-byte ARM64 stack
+frame below the 2048-byte target bound. Native ARM64 object compilation
+against prepared Linux 6.18.64 succeeds: module 1968, ath12k 1952,
+mac80211 1744, cfg80211 1456, ieee80211 544 bytes maximum. Managed
+sccache and pinned nightly used.
+
+
+The preboot rollback checkpoint ce3619e was reconciled with native DFS
+requests and radar events (main 4c7deea). At merge 315d1bc all 152
+focused ath12k/cfg80211 tests passed, including lifecycle, firmware boot,
+WLFW, WMI regulation, dispatch, production, regulatory database, replies,
+policy and constraint tests.
+
+## Integration boundary
+
+The archived 933c924 shared PHY/wiphy report, verified regulatory
+database and per-radio policy changes have been reconciled with current
+main. The concrete module still requires the actual DMA fence (#354),
+upper AP/STA control (#356), and packet/completion ownership (#357).
+No dummy fence, unconnected upper or legacy fallback is permitted.
+The present checkpoint is object-qualified, not a linked or physically
+bound native module.
+
+
+The group retains executable module text until its physical owners have
+been successfully retired. Package teardown must explicitly unbind the
+devices before rmmod; a failed non-fallible unbind may leave the module
+pinned for recovery. #272 owns package integration and was notified.
+
+## Firmware-domain reporting and WLFW retirement
+
+The original acknowledged firmware scan program now materializes its
+selected source rules and the corresponding nl80211 regulatory reply
+together. The private domain carries the exact radio, control ticket,
+firmware revision, alpha2 and DFS region. It preserves rule ordering,
+explicit or resolved automatic bandwidth, antenna/EIRP units, signed
+PSD, and CAC duration. The frontend must validate domain_current and
+publish the original wiphy identity under the same policy gate. Disabled
+rows and restrictions not represented by the regulatory-rule ABI remain
+in actual channel policy; the report itself grants no RF admission.
+
+Closing WLFW now closes normal dispatch and joins both worker items and
+the QRTR/HIF wake callbacks without destroying the original socket.
+Retirement uses that same lane, socket, boot and service incarnation.
+If WLAN ON was already published, it first waits for the correlated
+original response using its unchanged deadline. It publishes only the
+single WLAN OFF transaction, accepts only the correlated response, and
+does not dispatch startup indications or extend deadlines. An unstarted
+member does not send ON or claim an OFF acknowledgment. Rejected,
+expired or uncertain publication cannot certify shutdown. The physical
+backend receives this original retirement owner during HaltPoweredDma;
+StopFirmware finishes the service only after the backend completes its
+powered operation. An OFF acknowledgment alone does not establish a DMA
+fence. The typed Off witness from #354 must be returned directly by the
+original lane when those changes are integrated.
+
+Qualification: 43 focused tests passed (WLFW, firmware boot, platform
+lifecycle, firmware regulatory and regulatory replies); strict affected
+Clippy passed. Native ARM64 module objects and the instantiated adapter
+probe plus QRTR helper compiled against Linux 6.18.64. All five production
+object frame maxima remain within 2048 bytes. Physical OFF, CE halt and
+group-isolation qualification require the actual #354 backend; this
+checkpoint is not a physically bound module.
+
+## Single installed native RF policy and discovery
+
+The native regulatory transaction retains its original independent host
+and board sources (including ordered versus conjunctive rule semantics)
+and the board channel inventory narrowed by the actual boot-derived PHY.
+OFDM/HT/VHT, HE and EHT widths are intersected independently; a supported
+HE width does not confer the same VHT width. Unconnected channels and
+unsupported 80+80 are excluded. Detector and power evidence are not
+inferred from service bits.
+
+The completed scan program exposes an exact ProgramIdentity (physical
+radio, publication ticket and rule revision). Owner::native_policy
+materializes the original selected firmware rules, the same private
+domain report, retained independent sources and programmed channel list
+into NativePolicy. Install this in wireless_core::Rf<NativePolicy>.
+The frontend checks NativePolicy::current_policy against the actual
+controller and revalidates the original publication identity at RF
+publication. A regulatory event must invalidate admission synchronously,
+retaining producer ownership until physical drain. A later same-country
+program cannot make the previous identity current again.
+
+Published::with_report and Published::private_regulatory borrow this
+same authority, not separately supplied channel rows or a global-domain
+substitute. The report retains immutable physical capabilities and shows
+only current primary-channel constraints, independent power/PSD limits
+and actual DFS history. Expired/replaced policy leaves channels closed;
+stronger ETSI CAC requirements invalidate insufficient previous credit,
+and retained NOP remains visible even if the new rule omits DFS. Wider
+channel flags are primary constraints, not evidence that an entire
+wide channel is usable or an RF grant. Exact occupied-spectrum,
+waveform, client/AFC and board evidence remain mandatory at admission.
+
+Qualification at d2df5d7: 255 focused regressions (103 CE-owner, 11
+platform lifecycle, 10 radio-profile, 13 WMI regulatory, 32 dispatch,
+20 production, 55 regulatory, 6 constraints, 5 regulatory replies).
+Strict affected Clippy passes. Wave7 and MT7925 production ARM64 objects
+compile against Linux 6.18.64, with maximum frames of 1968 and 1920
+bytes respectively; all measured production Rust objects remain within
+2048. Instantiated adapter probe compiles; its existing unrelated
+rx_skb::admit_packets frame remains 2208 bytes (#357). This is
+object-level qualification: actual Wave7 RF programming, physical
+fence and upper frontend composition still require #354/#356/#357.
+
+## Radar ingress publication fence
+
+Radar handoff now closes RF publication in the original HTC transport
+lock before the event reaches an asynchronous frontend callback. It
+carries an exact boot/PDEV receipt with monotonically increasing host
+sequence, independent of the raw firmware timestamp. Multiple reports
+cannot collapse into one bit: completing a later report, duplicating a
+receipt or supplying another boot's receipt is rejected. The sequence
+fits the existing reservation padding; exhaustion faults the boot
+instead of permitting reuse.
+
+The gate blocks new or staged data, management, beacon, VDEV RF start,
+scan start, monitor activation and RF spatial-reuse publication while
+any report is pending. The existing typed reservation and TCL route
+also retain the original observation revision, so completing a report
+cannot resurrect a command or descriptor prepared before it. Teardown
+commands, credit return and unrelated firmware startup control remain
+available. No country change or new scan-list programming is required
+merely to process radar. Passive capture delivery is not a new RF
+transmit permission.
+
+The original frontend must retain the observation and receipt, including
+events before wiphy publication, and enqueue its actual RF/DFS owner
+work. Concurrent callback delivery can be reordered by the receipt's
+serial within the same boot. Complete in order through
+Controller::complete_radar only after the actual exclusion, affected
+producer stop and required durable journal commit have succeeded.
+Queue failure or inability to establish these conditions requires
+original epoch recovery, not an artificial completion. The temporary
+radio-wide publication gate avoids relying on unqualified firmware
+detector geometry; the eventual persistent DFS authority owns exact
+affected-context exclusion. NativePolicy::current uses the original
+program identity and pending-radar gate; the retained rule domain itself
+does not change. Actual autonomous RF shutdown and persistent exclusion
+remain the responsibility of #377 and the concrete frontend.
+
+At 0da9ef8: 248 focused regressions pass, including original radar
+wire/boot/credit behavior, out-of-order and foreign completions,
+pending and already-completed handoff rejection of staged commands,
+TCL route revalidation and active VDEV shutdown. Strict all-target
+all-feature ath12k/cfg80211 Clippy passes. Instantiated ARM64 adapter
+and all five Wave7 production objects compile; production frames
+1968/1952/1744/1456/544 bytes (module/ath12k/mac80211/cfg80211/ieee80211).
+The previously documented 2208-byte unrelated RX admission probe frame
+remains #357's responsibility. The new factory-identity and DFS
+reboot qualifications from main cb3c9c5 are merged into this branch.
+No live Wave7 RF qualification is implied.
+
+## Serialized HTC callback delivery
+
+The shared allocation-free FIFO now lives in wireless_ieee80211 and
+both the MT7925 mailbox and HTC use its original optional-slot storage
+contract. Serial adds a single draining owner, not a second FIFO. The
+first enqueue claims dispatch; the final empty observation releases the
+claim under the same queue lock. push_from reserves a vacancy before
+invoking a constructor that may consume a physical owner.
+
+The HTC adapter preallocates 1280 delivery slots from the complete CE
+destination-ring inventory. It queues the original CPU packet, validated
+ingress disposition, and original management-TX retirement in the
+order the original ingress lock admits them. Dispatch runs outside the
+peer, ingress, delivery, and management locks; a concurrent producer
+cannot overtake the current callback. No cross-pipe hardware ordering is
+assumed. This is a synchronous CE callback drainer, not an additional
+process worker; the protocol's existing nonblocking enqueue contract
+still applies. Fault notification from hard IRQ can close the group
+independently of normal event delivery.
+
+Refill can replenish CE entries while delivery is active; a full queue
+therefore faults the original group before decoding or consuming the
+incoming completion. The original management table, outstanding
+physical owners, and accepted queued terminal deliveries remain
+available for recovery. No completion or radar exclusion is synthesized.
+Terminal ingress events close admission immediately under serialization.
+The HIF callback join also verifies the queue is empty and no active
+drainer remains, before retiring management or datapath ownership.
+Ordered radar receipts no longer need callback-side reordering within
+this ingress stream, but actual exclusion and journal completion still
+belong to the frontend.
+
+70108e9: 254 focused regressions pass, including shared FIFO original
+owner retention on overflow, active-drainer handoff across an empty
+queue, and MT7925 mailbox regressions. Strict all-target/all-feature
+Clippy passes for ieee80211, ath12k, cfg80211, and mt7925. ARM64 Wave7
+and MT7925 production objects compile and pass 2048-byte stack checks.
+The instantiated adapter also compiles. Splitting controller construction
+out of HIF preparation resolved the new 2176-byte frame; the known
+unrelated RX admission frame remains 2208 bytes (#357). This is
+host-regression and instantiated object qualification, not a live RF test.

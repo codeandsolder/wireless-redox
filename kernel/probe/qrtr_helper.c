@@ -111,8 +111,6 @@ int wireless_redox_qrtr_send(void *handle, u32 node, u32 port,
 	struct kvec vec = { .iov_base = (void *)bytes, .iov_len = len };
 	int ret;
 
-	if (!owner->attached)
-		return -ESHUTDOWN;
 	ret = kernel_sendmsg(owner->sock, &msg, &vec, 1, len);
 	if (ret < 0)
 		return ret;
@@ -130,8 +128,6 @@ int wireless_redox_qrtr_receive(void *handle, u8 *bytes, size_t capacity,
 	struct kvec vec = { .iov_base = bytes, .iov_len = capacity };
 	int ret;
 
-	if (!owner->attached)
-		return -ESHUTDOWN;
 	ret = kernel_recvmsg(owner->sock, &msg, &vec, 1, capacity, MSG_DONTWAIT);
 	if (ret < 0)
 		return ret;

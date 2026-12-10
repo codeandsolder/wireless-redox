@@ -11,6 +11,7 @@ use wireless_ath12k::{
     ce_hw::Chip,
     platform_group::{Node, NodeId, Topology},
     platform_lifecycle::MAX_DEVICES,
+    radio_profile::Wave7Rf,
 };
 
 #[repr(C)]
@@ -23,6 +24,7 @@ struct RawNode {
 }
 
 unsafe extern "C" {
+    fn wireless_redox_wave7_board_id(device: *mut c_void, board_id: *mut u32) -> c_int;
     fn wireless_redox_platform_node(device: *mut c_void) -> *mut c_void;
     fn wireless_redox_platform_node_put(node: *mut c_void);
     fn wireless_redox_platform_node_info(node: *mut c_void, info: *mut RawNode) -> c_int;
@@ -172,6 +174,7 @@ use wireless_ath12k::{
 /// Acquired original platform member. No boot, socket, ring or callback has
 /// been published. Every partially acquired resource can roll back normally.
 pub(crate) struct PreparedMember {
+    rf: Wave7Rf,
     graph: Graph,
     resources: platform_resources::Prepared,
     firmware: remoteproc::UserPd,
@@ -194,11 +197,23 @@ impl PreparedMember {
         if node.chip != resources.chip() {
             return Err(EINVAL);
         }
+        let mut board_id = 0;
+        // SAFETY: the original bound device remains live and the output is
+        // writable. The helper only reads its immutable device tree.
+        let board_id = match kernel::error::to_result(unsafe {
+            wireless_redox_wave7_board_id(resources.device().raw().cast(), &mut board_id)
+        }) {
+            Ok(()) => Some(board_id),
+            Err(ENOENT) => None,
+            Err(error) => return Err(error),
+        };
+        let rf = Wave7Rf::from_board(node.chip, board_id).map_err(|_| EINVAL)?;
         // SAFETY: caller retains original device and owns UserPD control.
         let firmware =
             unsafe { remoteproc::UserPd::acquire(resources.device().clone(), boot, node.chip) }?;
         let files = wlfw_files::Files::acquire(&firmware)?;
         Ok(storage.write(Self {
+            rf,
             graph,
             resources,
             firmware,
@@ -213,7 +228,7 @@ impl PreparedMember {
     pub(crate) fn binding(&self) -> Binding {
         Binding {
             node: self.graph.origin(),
-            chip: self.resources.chip(),
+            rf: self.rf,
             boot: self.firmware.boot(),
             firmware_mlo: self.files.mlo(),
         }
@@ -313,6 +328,22 @@ pub(crate) struct BootGroup<C: wlfw::Control> {
 }
 
 impl ReadyGroup {
+    pub(crate) fn inventory(&self) -> &Inventory {
+        &self.inventory
+    }
+
+    /// Share the exact already allocated peer authority, not a second
+    /// registry populated from firmware IDs. The upper owners and every
+    /// physical controller retain the same allocation through recovery.
+    pub(crate) fn peers(&self) -> peer_group::Group {
+        self.resources.peers.clone()
+    }
+
+    /// The original sparse device ordering and binding evidence.
+    pub(crate) fn bindings(&self) -> impl Iterator<Item = Binding> + '_ {
+        self.members.iter().flatten().map(|member| member.binding())
+    }
+
     /// Prepare all HIF storage and exact WLFW workers without opening any
     /// socket. The supplied upper owners are constructed once per member.
     pub(crate) fn prepare<C: wlfw::Control>(
@@ -343,6 +374,7 @@ impl ReadyGroup {
         let storage = KBox::new_uninit(GFP_KERNEL)?;
         let (protocol, control) = upper(member.binding())?;
         let PreparedMember {
+            rf: _,
             graph,
             resources,
             firmware,
@@ -423,4 +455,44 @@ impl<C: wlfw::Control> BootGroup<C> {
             recovery::Shared::new(&self.inventory, &mut Some(self.resources), &mut Some(upper))?;
         recovery::bind(&self.inventory, &mut Some(devices), &mut Some(shared))
     }
+}
+
+/// Retain the original root OF node while copying its model. Linux's
+/// property API validates the string and retains removed property storage
+/// until the node reference is released. QMI copies at most 64 bytes.
+pub(super) fn root_model() -> Result<Option<KVec<u8>>> {
+    use kernel::{bindings, str::CStr};
+    // SAFETY: static NUL-terminated path, no alias-options output requested;
+    // a nonnull return owns an OF reference.
+    let raw = unsafe {
+        bindings::of_find_node_opts_by_path(
+            kernel::c_str!("/").as_char_ptr(),
+            core::ptr::null_mut(),
+        )
+    };
+    let Some(node) = NodeRef::from_raw(raw.cast()) else {
+        return Ok(None);
+    };
+    let mut value = core::ptr::null();
+    // SAFETY: original retained node and valid writable pointer output.
+    let ret = unsafe {
+        bindings::of_property_read_string(
+            node.0.as_ptr().cast(),
+            kernel::c_str!("model").as_char_ptr(),
+            &mut value,
+        )
+    };
+    if ret == EINVAL.to_errno() {
+        return Ok(None);
+    }
+    kernel::error::to_result(ret)?;
+    if value.is_null() {
+        return Err(EIO);
+    }
+    // SAFETY: successful property read guarantees a terminated string;
+    // the original node reference keeps the property storage alive.
+    let bytes = unsafe { CStr::from_char_ptr(value) }.to_bytes();
+    let mut output = KVec::new();
+    output.extend_from_slice(&bytes[..bytes.len().min(64)], GFP_KERNEL)?;
+    Ok(Some(output))
 }

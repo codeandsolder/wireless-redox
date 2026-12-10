@@ -33,6 +33,13 @@ pub(crate) trait Platform {
     fn close(&mut self) -> Result;
     fn mask(&mut self) -> Result;
     fn join(&mut self) -> Result;
+    /// Halt producers that require powered registers, before any firmware stop.
+    /// This does not certify complete group DMA isolation.
+    fn halt_powered_dma(
+        &mut self,
+        firmware: &remoteproc::UserPd,
+        service: Option<&dyn wlfw::Retirement>,
+    ) -> Result;
     fn fence_dma(&mut self) -> Result;
     fn drain(&mut self, proof: &Quiesced) -> Result;
     fn release(&mut self, proof: &GroupDrained<'_>) -> Result;
@@ -138,7 +145,19 @@ impl<B: Platform, P: htc::Protocol> DeviceOps for DeviceState<B, P> {
             Shutdown::CloseAdmission => self.close(),
             Shutdown::MaskInterrupts => self.mask(),
             Shutdown::JoinCallbacks => self.join(),
-            Shutdown::StopFirmware => self.firmware.stop_firmware().map_err(power_error),
+            Shutdown::HaltPoweredDma => self.platform.halt_powered_dma(
+                &self.firmware,
+                self.parts
+                    .qmi
+                    .as_deref()
+                    .map(|qmi| qmi as &dyn wlfw::Retirement),
+            ),
+            Shutdown::StopFirmware => {
+                if let Some(qmi) = &self.parts.qmi {
+                    qmi.finish()?;
+                }
+                self.firmware.stop_firmware().map_err(power_error)
+            }
             Shutdown::StopDma => {
                 self.firmware.verify_root_offline()?;
                 self.platform.fence_dma()
@@ -264,12 +283,18 @@ impl<B: Platform, P: htc::Protocol> StartupDevice for Device<B, P> {
     fn boot_firmware(&mut self) -> Result {
         self.0.boot_firmware()
     }
+    fn cancel_unbooted(&mut self) -> Result {
+        self.0.cancel_unbooted()
+    }
 }
 
 /// Other station-wide owners, including external callback producers,
 /// shared station/key/reorder storage and pending management operations.
 pub(crate) trait GroupUpper {
     fn close(&mut self) -> Result;
+    /// Join submission work, including all private HIF staging leases.
+    /// Must not wait for hardware terminal events.
+    fn join_producers(&mut self) -> Result;
     fn join(&mut self) -> Result;
     fn drain(&mut self, proof: &DevicesDrained<'_>) -> Result;
 }
@@ -338,6 +363,10 @@ impl<U: GroupUpper> SharedOps for Shared<U> {
         self.resources.wlfw.close();
         self.resources.memory.close();
         self.upper.close()
+    }
+
+    fn join_producers(&mut self) -> Result {
+        self.upper.join_producers()
     }
 
     fn join(&mut self) -> Result {
@@ -482,6 +511,24 @@ impl<B: Platform, P: htc::Protocol> StartupDevice for DeviceState<B, P> {
     fn boot_firmware(&mut self) -> Result {
         self.firmware.start().map_err(power_error)
     }
+
+    fn cancel_unbooted(&mut self) -> Result {
+        // The shared gate has permanently closed before this operation.
+        // Neither the private HIF nor the upper frontend could publish.
+        self.firmware.close_watch();
+        if let Some(qmi) = &self.parts.qmi {
+            qmi.close();
+            qmi.join()?;
+            qmi.finish()?;
+        }
+        self.firmware.join_watch()?;
+        self.firmware.verify_preboot()?;
+        // SAFETY: the original group never opened firmware ingress and
+        // all of this member's preboot registrations have joined.
+        unsafe { self.resources.as_ref().ok_or(EINVAL)?.cancel_unbooted() }?;
+        self.exposed = false;
+        Ok(())
+    }
 }
 
 impl<U: GroupUpper> StartupShared for Shared<U> {
@@ -490,6 +537,29 @@ impl<U: GroupUpper> StartupShared for Shared<U> {
             return Err(EBUSY);
         }
         self.exposed = true;
+        Ok(())
+    }
+
+    fn activate_firmware(&mut self) -> Result {
+        self.resources.wlfw.activate()
+    }
+
+    fn close_unbooted(&mut self) -> Result {
+        self.resources.wlfw.close();
+        if self.resources.wlfw.activated() {
+            return Err(EBUSY);
+        }
+        self.resources.memory.close();
+        Ok(())
+    }
+
+    fn cancel_unbooted(&mut self) -> Result {
+        if self.resources.wlfw.activated() || !self.resources.wlfw.joined() {
+            return Err(EBUSY);
+        }
+        // No firmware ingress or upper publication occurred. The original
+        // private resources can drop, without a DMA retirement proof.
+        self.exposed = false;
         Ok(())
     }
 }

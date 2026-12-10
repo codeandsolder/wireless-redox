@@ -174,57 +174,8 @@ impl Frontend<Published, RequestBuffer> for Composite {
     }
 }
 
-/// No independent global regulatory owner: the acknowledged installation
-/// belongs to the exact physical device, not a fictional global radio.
-struct Global;
-impl dispatch::Policy for Global {
-    fn discovery_netdev(&self, _: Namespace, _: NonZeroU32) -> DiscoveryNetdev {
-        DiscoveryNetdev::Missing
-    }
-    fn supports(&self, _: Option<WiphyId>, _: u8) -> bool {
-        false
-    }
-    fn limits(&self, _: WiphyId) -> Limits<'_> {
-        Limits::default()
-    }
-    fn interface_state(&self, _: InterfaceId) -> InterfaceState {
-        InterfaceState::default()
-    }
-    fn ap_state(&self, _: Target, _: dispatch::LinkTarget) -> ApState {
-        ApState::Idle
-    }
-    fn scan_busy(&self, _: WiphyId) -> bool {
-        false
-    }
-    fn scan_channel(&self, _: InterfaceId, _: u32) -> ScanChannel {
-        ScanChannel::Disabled
-    }
-    fn scan_frequencies(&self, _: WiphyId) -> impl Iterator<Item = u32> + '_ {
-        core::iter::empty()
-    }
-}
-impl Control<Published, RequestBuffer> for Global {
-    type Work = Work;
-    type Completion = prod::Completion;
-    fn reserve(
-        &mut self,
-        _: &mut Registry<'_, Published>,
-        _: Reservation<'_, '_, RequestBuffer>,
-    ) -> DResult<Accepted<Work>> {
-        Err(dispatch::Error::UNSUPPORTED)
-    }
-    fn complete(
-        &mut self,
-        _: &mut Registry<'_, Published>,
-        _: prod::Completion,
-        _: replies::Encoding<'_>,
-    ) -> DResult<Response> {
-        Err(dispatch::Error::STALE)
-    }
-    fn socket_closed(&mut self, _: &mut Registry<'_, Published>, _: dispatch::Socket) {
-        // No global resource can be reserved by this owner.
-    }
-}
+/// This initial binding exposes the original physical installation only.
+type Global = wireless_cfg80211::runtime::production::NoGlobal;
 
 #[derive(Clone)]
 struct Destination {
@@ -745,7 +696,7 @@ impl kernel::Module for Module {
         // SAFETY: once per module lifetime, before any PCI callback.
         unsafe { FAMILY.init() };
         let family = FamilyRegistration::register(
-            Global,
+            wireless_cfg80211::runtime::production::NoGlobal,
             production_core::Capacities {
                 inventory: (1, 1, 1),
                 devices: 1,

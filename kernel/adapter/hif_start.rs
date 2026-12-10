@@ -1485,6 +1485,10 @@ impl<P: htc::Protocol> Owner<P> {
         if let Some(hif) = &mut state.hif {
             hif.join()?;
         }
+        // Every CE receive drainer belongs to one of the joined handlers.
+        // Never retire management/upper ownership before the ordered
+        // delivery queue and its current callback have both retired.
+        state.controller.join_delivery()?;
         if let Some(runtime) = state.datapath.as_mut().and_then(|dp| dp.runtime.as_mut()) {
             runtime.join()?;
         }

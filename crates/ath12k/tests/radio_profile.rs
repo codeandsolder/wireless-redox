@@ -189,3 +189,231 @@ fn monitor_tuning_selects_actual_generation_and_clamps_firmware_power() -> Resul
     assert_eq!(tuning.profile.channel.mode, 30);
     Ok(())
 }
+
+#[test]
+fn boot_inventory_is_atomic_ordered_and_bound_to_physical_radio() -> Result<(), String> {
+    use core::num::NonZeroU64;
+    use wireless_ath12k::radio_profile::BootBands;
+    const ALL: [Band; 3] = [Band::Ghz2, Band::Ghz5, Band::Ghz6];
+
+    let caps = inventory(0, true)?;
+    let bands = check(BootBands::new(&caps, true, &ALL))?;
+    assert_eq!(bands.radio().boot, caps.boot);
+    assert_eq!(bands.radio().firmware_pdev, 42);
+    assert_eq!(
+        bands.bands().map(BandProfile::band).collect::<Vec<_>>(),
+        [Band::Ghz2, Band::Ghz5, Band::Ghz6]
+    );
+    assert!(bands.band(Band::Ghz6).ok_or("6 GHz")?.supports_width(320));
+    assert_eq!(
+        bands.spectral_ranges().collect::<Vec<_>>(),
+        [
+            (2_402_000, 2_494_000),
+            (5_170_000, 5_330_000),
+            (5_490_000, 5_730_000),
+            (5_735_000, 5_895_000),
+            (5_925_000, 7_125_000),
+        ]
+    );
+
+    let mut next = caps;
+    next.boot.generation = NonZeroU64::new(caps.boot.generation.get() + 1).ok_or("generation")?;
+    let restricted = check(BootBands::new(&next, false, &ALL))?;
+    assert_ne!(bands.radio(), restricted.radio());
+    assert!(restricted.bands().all(|band| band.eht.is_none()));
+    assert_eq!(
+        bands
+            .bands()
+            .flat_map(BandProfile::channels)
+            .collect::<Vec<_>>(),
+        restricted
+            .bands()
+            .flat_map(BandProfile::channels)
+            .collect::<Vec<_>>()
+    );
+
+    let missing = inventory(3, true)?;
+    assert_eq!(BootBands::new(&missing, true, &ALL), Err(Error::MissingEht));
+    assert!(BootBands::new(&missing, false, &ALL).is_ok());
+    Ok(())
+}
+
+#[test]
+fn wave7_projects_only_the_wired_front_end() -> Result<(), String> {
+    use wireless_ath12k::{
+        ce_hw::Chip,
+        radio_profile::{BootBands, UnqualifiedRf, Wave7Rf},
+    };
+    let caps = inventory(0, true)?;
+    for (chip, id, expected) in [
+        (Chip::Ipq5332, None, Band::Ghz2),
+        (Chip::Qcn6432, Some(0x53), Band::Ghz5),
+        (Chip::Qcn6432, Some(0x91), Band::Ghz6),
+    ] {
+        let rf = check(Wave7Rf::from_board(chip, id))?;
+        let bands = check(BootBands::new(&caps, true, &[rf.band()]))?;
+        assert_eq!(
+            bands.bands().map(BandProfile::band).collect::<Vec<_>>(),
+            [expected]
+        );
+        assert!(bands.band(expected).is_some());
+        assert_eq!(bands.radio().boot, caps.boot);
+    }
+    for id in [None, Some(0), Some(0xff), Some(u32::MAX), Some(0x9153)] {
+        assert_eq!(Wave7Rf::from_board(Chip::Qcn6432, id), Err(UnqualifiedRf));
+    }
+    assert_eq!(BootBands::new(&caps, true, &[]), Err(Error::Geometry));
+    Ok(())
+}
+
+#[test]
+fn discovery_projects_role_specific_phy_without_changing_original() -> Result<(), String> {
+    use wireless_cfg80211::inventory::capability::Role;
+    let mut caps = inventory(0, true)?;
+    // Set each role-sensitive field so that clearing a bit is observable.
+    caps.phy.he_mac[1] = [u32::MAX; 2];
+    caps.phy.he_phy[1] = [u32::MAX; 3];
+    // Do not request malformed PPE data.
+    caps.phy.he_phy[1][1] &= !(0x80 << 16);
+    let mut raw = caps.eht.ok_or("EHT")?;
+    raw.mac_5g = [u32::MAX; 2];
+    raw.phy_5g = [u32::MAX; 3];
+    raw.phy_5g[1] &= !(8 << 8);
+    caps.eht = Some(raw);
+    let profile = check(BandProfile::new(&caps, Band::Ghz6, true))?.ok_or("6 GHz")?;
+    let original = profile;
+    let (ap, ap_eht) = profile.role_phy(Role::Ap).ok_or("AP")?;
+    let (sta, sta_eht) = profile.role_phy(Role::Station).ok_or("STA")?;
+    let (mesh, mesh_eht) = profile.role_phy(Role::Mesh).ok_or("mesh")?;
+    assert_eq!(ap.mac[2] & 0x10, 0);
+    assert_eq!(ap.phy[3] & 3, 0);
+    assert_ne!(ap.phy[9] & 8, 0);
+    assert_eq!(sta.mac[0] & 6, 2);
+    assert_ne!(sta.phy[9] & 4, 0);
+    assert_eq!(mesh.mac[0] & 6, 0);
+    assert_eq!(mesh.phy[2] & 0xc0, 0);
+    assert_eq!(mesh.phy[9] & 0x3f, 0);
+    let ap_eht = ap_eht.ok_or("AP EHT")?;
+    let sta_eht = sta_eht.ok_or("STA EHT")?;
+    let mesh_eht = mesh_eht.ok_or("mesh EHT")?;
+    assert_eq!(ap_eht.phy[0] & 4, 0);
+    assert_eq!(ap_eht.phy[4] & 1, 0);
+    assert_eq!(ap_eht.phy[5] & 2, 0);
+    assert_eq!(sta_eht.phy[7] & 0x7e, 0);
+    assert_eq!(mesh_eht.mac[0] & 1, 0);
+    assert_eq!(mesh_eht.phy[3] & 0xd4, 0);
+    assert_eq!(ap_eht.mcs_bytes(&ap, true).len(), 9);
+    assert_eq!(sta_eht.mcs_bytes(&sta, false).len(), 9);
+    assert_eq!(sta_eht.ppe_bytes().ok_or("PPE")?, []);
+    assert!(profile.role_phy(Role::Monitor).is_none());
+    assert_eq!(profile, original);
+    Ok(())
+}
+
+#[test]
+fn eht_wire_extents_exclude_padding_and_preserve_packed_thresholds() -> Result<(), String> {
+    use wireless_cfg80211::inventory::capability::Role;
+    let mut caps = inventory(0, true)?;
+    caps.phy.he_phy[0][0] &= !0x0e;
+    let mut raw = caps.eht.ok_or("EHT")?;
+    raw.phy_2g[1] |= 8 << 8;
+    raw.ppe_2g[0] = 1; // two spatial streams
+    raw.ppe_2g[1] = 5; // two RU indices
+    raw.ppe_2g[2] = 0x12345;
+    raw.ppe_2g[3] = 0x54321;
+    caps.eht = Some(raw);
+    let profile = check(BandProfile::new(&caps, Band::Ghz2, true))?.ok_or("2 GHz")?;
+    let (ap, eht) = profile.role_phy(Role::Ap).ok_or("AP")?;
+    let eht = eht.ok_or("EHT")?;
+    assert_eq!(eht.mcs_bytes(&ap, true).len(), 3);
+    assert_eq!(eht.mcs_bytes(&ap, false).len(), 4);
+    let ppe = eht.ppe_bytes().ok_or("PPE")?;
+    assert_eq!(ppe.len(), 5); // ceil((9 + 2 * 2 * 6) / 8)
+    assert_eq!(ppe[0], 0x51);
+    let mut invalid = eht;
+    invalid.ppe[..2].copy_from_slice(&0x01ffu16.to_le_bytes());
+    assert_eq!(invalid.ppe_bytes(), None);
+    Ok(())
+}
+
+#[test]
+fn board_channel_is_narrowed_by_each_boot_waveform() -> Result<(), String> {
+    use wireless_cfg80211::regulatory::{DfsRegions, RadioChannel, RadioFeatures, Restrictions};
+    use wireless_ieee80211::channel::Channel;
+    let caps = inventory(0, true)?;
+    let high = check(BandProfile::new(&caps, Band::Ghz6, true))?.ok_or("6 GHz")?;
+    let entry = RadioChannel {
+        channel: Channel {
+            band: Band::Ghz6,
+            number: 1,
+        },
+        max_bw_khz: 320_000,
+        ofdm_bw_khz: 160_000,
+        he_bw_khz: 320_000,
+        eht_bw_khz: 320_000,
+        restrictions: Restrictions::NO_IR,
+        features: RadioFeatures::CCK
+            .union(RadioFeatures::NONCONTIGUOUS)
+            .union(RadioFeatures::RADAR)
+            .union(RadioFeatures::PUNCTURING),
+        radar_regions: DfsRegions::NONE,
+    };
+    let qualified = high.qualify_channel(entry).ok_or("channel")?;
+    assert_eq!(
+        (
+            qualified.ofdm_bw_khz,
+            qualified.he_bw_khz,
+            qualified.eht_bw_khz
+        ),
+        (0, 160_000, 320_000)
+    );
+    assert!(!qualified.features.contains(RadioFeatures::CCK));
+    assert!(!qualified.features.contains(RadioFeatures::NONCONTIGUOUS));
+    assert!(qualified.features.contains(RadioFeatures::RADAR));
+    assert_eq!(qualified.restrictions, entry.restrictions);
+    let no_eht = check(BandProfile::new(&caps, Band::Ghz6, false))?.ok_or("6 GHz")?;
+    let qualified = no_eht.qualify_channel(entry).ok_or("channel")?;
+    assert_eq!((qualified.max_bw_khz, qualified.eht_bw_khz), (160_000, 0));
+    assert!(!qualified.features.contains(RadioFeatures::PUNCTURING));
+    let narrow = high
+        .qualify_channel(RadioChannel {
+            max_bw_khz: 40_000,
+            ..entry
+        })
+        .ok_or("channel")?;
+    assert_eq!(
+        (narrow.max_bw_khz, narrow.he_bw_khz, narrow.eht_bw_khz),
+        (40_000, 40_000, 40_000)
+    );
+    assert!(
+        high.qualify_channel(RadioChannel {
+            channel: Channel {
+                band: Band::Ghz5,
+                number: 36
+            },
+            ..entry
+        })
+        .is_none()
+    );
+    let mut mid = check(BandProfile::new(&caps, Band::Ghz5, true))?.ok_or("5 GHz")?;
+    mid.vht.as_mut().ok_or("VHT")?.cap &= !0xc;
+    let qualified = mid
+        .qualify_channel(RadioChannel {
+            channel: Channel {
+                band: Band::Ghz5,
+                number: 36,
+            },
+            ..entry
+        })
+        .ok_or("channel")?;
+    assert_eq!(
+        (
+            qualified.max_bw_khz,
+            qualified.ofdm_bw_khz,
+            qualified.he_bw_khz,
+            qualified.eht_bw_khz
+        ),
+        (160_000, 80_000, 160_000, 160_000)
+    );
+    Ok(())
+}

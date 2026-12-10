@@ -25,8 +25,8 @@ use wireless_cfg80211::{
     dispatch::{self, DiscoveryNetdev, Socket, replies},
     inventory::{Generations, Namespace, Phase, ProfileSource, Registry, Rename, WiphyId},
     runtime::production::{
-        self as native, Control, DeviceSlot, DispatchResult, DumpProgress, Frontend, Response,
-        WorkSlot,
+        self as native, DeviceSlot, DispatchResult, DumpProgress, Frontend, GlobalControl,
+        Response, WorkSlot,
     },
 };
 
@@ -143,6 +143,17 @@ impl<P: ProfileSource, F, G> DeviceRegistration<P, F, G> {
             return Err(dispatch::Error::BUSY);
         }
         self.core.preparing(self.id, prepare)
+    }
+
+    /// Prepare against the current original global regulatory owner.
+    pub(crate) fn preparing_with_global<T>(
+        &self,
+        prepare: impl FnOnce(&G, &mut F) -> T,
+    ) -> dispatch::Result<T> {
+        if self.phase != DevicePhase::Reserved {
+            return Err(dispatch::Error::BUSY);
+        }
+        self.core.preparing_with_global(self.id, prepare)
     }
 
     /// Project the original device into Linux before logical publication.
@@ -320,6 +331,17 @@ impl<P: ProfileSource, F, G> Core<P, F, G> {
     ) -> dispatch::Result<T> {
         let mut state = self.state.lock();
         Ok(operation(state.router.preparing(id)?))
+    }
+
+    /// Inspect the original global policy while preparing the exact
+    /// private frontend. Neither the global nor private owner can change
+    /// until this callback returns. Do not execute hardware work here.
+    pub(crate) fn preparing_with_global<T>(
+        &self,
+        id: WiphyId,
+        prepare: impl FnOnce(&G, &mut F) -> T,
+    ) -> dispatch::Result<T> {
+        self.state.lock().router.preparing_with_global(id, prepare)
     }
 
     /// Lifecycle-only inspection also permits the original private owner.
@@ -565,7 +587,7 @@ impl<P, F, G> genl::Dump for Cursor<P, F, G>
 where
     P: ProfileSource + Send + 'static,
     F: Frontend<P, genl::RequestBuffer> + Send + 'static,
-    G: Control<P, genl::RequestBuffer, Work = F::Work, Completion = F::Completion> + Send + 'static,
+    G: GlobalControl<P, genl::RequestBuffer, F> + Send + 'static,
 {
     fn emit(&mut self, writer: &mut genl::Writer<'_>) -> dispatch::Result<genl::Progress> {
         let mut committed = false;
@@ -611,7 +633,7 @@ impl<P, F, G> Handler<P, F, G>
 where
     P: ProfileSource + Send + 'static,
     F: Frontend<P, genl::RequestBuffer> + Send + 'static,
-    G: Control<P, genl::RequestBuffer, Work = F::Work, Completion = F::Completion> + Send + 'static,
+    G: GlobalControl<P, genl::RequestBuffer, F> + Send + 'static,
 {
     // Keep decode/reservation and unlocked hardware execution in separate
     // kernel stack frames. The native operation may contain a large
@@ -640,7 +662,7 @@ impl<P, F, G> Handler<P, F, G>
 where
     P: ProfileSource + Send + 'static,
     F: Frontend<P, genl::RequestBuffer> + Send + 'static,
-    G: Control<P, genl::RequestBuffer, Work = F::Work, Completion = F::Completion> + Send + 'static,
+    G: GlobalControl<P, genl::RequestBuffer, F> + Send + 'static,
 {
     #[inline(never)]
     fn execute_rename(
@@ -704,7 +726,7 @@ impl<P, F, G> genl::Handler for Handler<P, F, G>
 where
     P: ProfileSource + Send + 'static,
     F: Frontend<P, genl::RequestBuffer> + Send + 'static,
-    G: Control<P, genl::RequestBuffer, Work = F::Work, Completion = F::Completion> + Send + 'static,
+    G: GlobalControl<P, genl::RequestBuffer, F> + Send + 'static,
     F::Work: Execute<Completion = F::Completion>,
 {
     type Cursor = Cursor<P, F, G>;
@@ -775,6 +797,13 @@ where
         };
         match response {
             Response::Ack => Ok(None),
+            Response::Notify(event) => {
+                // Global policy has already committed. As with Linux
+                // regulatory multicast, absence of listeners or failure to
+                // allocate the notification does not undo that change.
+                let _ = request.publisher().notify(None, event, &output);
+                Ok(None)
+            }
             Response::Cookie(cookie) => Ok(Some(cookie)),
             Response::Reply(length) => {
                 request.reply(output.get(..length).ok_or(dispatch::Error::MESSAGE_SIZE)?)?;
@@ -832,7 +861,7 @@ pub(crate) struct Registration<P, F, G>
 where
     P: ProfileSource + Send + 'static,
     F: Frontend<P, genl::RequestBuffer> + Send + 'static,
-    G: Control<P, genl::RequestBuffer, Work = F::Work, Completion = F::Completion> + Send + 'static,
+    G: GlobalControl<P, genl::RequestBuffer, F> + Send + 'static,
     F::Work: Execute<Completion = F::Completion>,
 {
     family: genl::Registered<Handler<P, F, G>>,
@@ -842,7 +871,7 @@ impl<P, F, G> Registration<P, F, G>
 where
     P: ProfileSource + Send + 'static,
     F: Frontend<P, genl::RequestBuffer> + Send + 'static,
-    G: Control<P, genl::RequestBuffer, Work = F::Work, Completion = F::Completion> + Send + 'static,
+    G: GlobalControl<P, genl::RequestBuffer, F> + Send + 'static,
     F::Work: Execute<Completion = F::Completion>,
 {
     #[inline(never)]
@@ -864,7 +893,7 @@ impl<P, F, G> Drop for Registration<P, F, G>
 where
     P: ProfileSource + Send + 'static,
     F: Frontend<P, genl::RequestBuffer> + Send + 'static,
-    G: Control<P, genl::RequestBuffer, Work = F::Work, Completion = F::Completion> + Send + 'static,
+    G: GlobalControl<P, genl::RequestBuffer, F> + Send + 'static,
     F::Work: Execute<Completion = F::Completion>,
 {
     fn drop(&mut self) {
