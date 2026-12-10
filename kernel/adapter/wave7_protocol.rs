@@ -5,6 +5,7 @@
 
 use core::{
     convert::Infallible,
+    num::NonZeroU64,
     sync::atomic::{AtomicBool, Ordering},
 };
 use kernel::{prelude::*, sync::Arc};
@@ -25,6 +26,7 @@ use super::{
 /// No boot-local reference is retained by a successor's persistent owner.
 pub(crate) struct Member {
     boot: BootIdentity,
+    radio: NonZeroU64,
     admission: Arc<Admission>,
     fault: Arc<dyn FaultSignal>,
     retired: AtomicBool,
@@ -33,12 +35,14 @@ pub(crate) struct Member {
 impl Member {
     pub(crate) fn new(
         boot: BootIdentity,
+        radio: NonZeroU64,
         admission: Arc<Admission>,
         fault: Arc<dyn FaultSignal>,
     ) -> Result<Arc<Self>> {
         Ok(Arc::new(
             Self {
                 boot,
+                radio,
                 admission,
                 fault,
                 retired: AtomicBool::new(false),
@@ -49,6 +53,10 @@ impl Member {
 
     pub(crate) const fn boot(&self) -> BootIdentity {
         self.boot
+    }
+
+    pub(crate) const fn radio(&self) -> NonZeroU64 {
+        self.radio
     }
 
     pub(crate) fn open(&self) -> bool {

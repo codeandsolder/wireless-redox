@@ -8,8 +8,8 @@ use super::{
     family, hif_start,
     production_core::Capacities,
     regdb,
-    wave7_module::{BootControl, Family, Published},
-    wave7_native::{self, Device, NativeBoot, NativeUpper, Upper},
+    wave7_module::{BootControl, Published},
+    wave7_native::{self, Device, NativeBoot, NativeUpper, Persistent, Upper},
     wave7_protocol::Protocol,
     wlfw,
 };
@@ -18,7 +18,7 @@ use kernel::{prelude::*, sync::Arc};
 #[used]
 static PREPARE: fn(
     ReadyGroup,
-    Family<Device>,
+    &Persistent,
     Arc<dyn FaultSignal>,
 ) -> Result<(NativeBoot, NativeUpper)> = wave7_native::prepare_boot;
 
@@ -37,3 +37,6 @@ static FAMILY: fn(
 static CALLBACKS: fn(
     Arc<wlfw::Registration<BootControl<Upper>>>,
 ) -> Arc<dyn wlfw::Callbacks<Protocol>> = |registration| registration;
+
+#[used]
+static PERSISTENT: fn(&ReadyGroup) -> Result<Persistent> = Persistent::recover;

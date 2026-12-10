@@ -41,7 +41,7 @@ use super::{
         self, BootControl, Family, GroupRecovery, Published, RadioRegistration, RuntimeUpper,
     },
     wave7_protocol::{Member, Protocol},
-    wave7_services::Services,
+    wave7_services::{PhysicalRadios, Services},
 };
 
 type DResult<T> = dispatch::Result<T>;
@@ -193,6 +193,10 @@ impl RuntimeUpper for Upper {
         Ok(())
     }
 
+    fn radio_id(&self) -> core::num::NonZeroU64 {
+        self.member.radio()
+    }
+
     fn capabilities(&self) -> (Common, &[Combination]) {
         (
             Common {
@@ -217,6 +221,7 @@ impl RuntimeUpper for Upper {
         if !self.target_seen
             || !self.member.open()
             || profile.boot() != self.member.boot()
+            || profile.radio_id() != self.member.radio()
             || controller.boot() != self.member.boot()
         {
             return Err(ENODEV);
@@ -274,14 +279,33 @@ pub(crate) struct Group {
 }
 
 impl Group {
-    fn new(group: &ReadyGroup, fault: &Arc<dyn FaultSignal>) -> Result<Self> {
+    fn new(
+        group: &ReadyGroup,
+        persistent: &PhysicalRadios,
+        fault: &Arc<dyn FaultSignal>,
+    ) -> Result<Self> {
         let inventory = *group.inventory();
         let admission = group.admission();
         let mut members = core::array::from_fn(|_| None);
-        for (slot, boot) in members.iter_mut().zip(inventory.boots()) {
-            if let Some(boot) = boot {
-                *slot = Some(Member::new(*boot, admission.clone(), fault.clone())?);
+        for binding in group.bindings() {
+            let slot = usize::from(inventory.device_index(binding.boot).ok_or(EINVAL)?);
+            if members[slot].is_some() {
+                return Err(EINVAL);
             }
+            let radio = persistent.radio(&inventory, binding)?;
+            members[slot] = Some(Member::new(
+                binding.boot,
+                radio,
+                admission.clone(),
+                fault.clone(),
+            )?);
+        }
+        if members
+            .iter()
+            .zip(inventory.boots())
+            .any(|(member, boot)| member.is_some() != boot.is_some())
+        {
+            return Err(EINVAL);
         }
         Ok(Self {
             inventory,
@@ -330,10 +354,11 @@ pub(crate) type NativeGroup<B> = recovery::Group<B, Protocol, NativeUpper>;
 #[inline(never)]
 pub(crate) fn prepare_boot(
     group: ReadyGroup,
-    family: Family<Device>,
+    persistent: &Persistent,
     fault: Arc<dyn FaultSignal>,
 ) -> Result<(NativeBoot, NativeUpper)> {
-    let upper = Group::new(&group, &fault)?;
+    let upper = Group::new(&group, &persistent.radios, &fault)?;
+    let family = persistent.shared.family.clone();
     let members = upper.members.clone();
     let inventory = upper.inventory;
     // SAFETY: this exact group upper retains all member routes. There are
@@ -372,19 +397,32 @@ pub(crate) unsafe trait Backend: Platform + Send + 'static {
 }
 
 #[derive(Clone)]
-pub(crate) struct Persistent {
+struct ModuleHandles {
     family: Family<Device>,
-    // Same module-lifetime factory identity and DFS broker, retained
-    // across successor boots. Discovery has no detector or RF grants and
-    // hence does not lease or mutate a journal. Role qualification must
-    // attach the exact recovered History here before enabling RF.
-    _services: Arc<Services>,
+    services: Arc<Services>,
+}
+
+/// Exact physical history is owned once per group, not copied from the
+/// module-wide handle slot or reallocated on a firmware successor.
+pub(crate) struct Persistent {
+    shared: ModuleHandles,
+    radios: PhysicalRadios,
+}
+
+impl Persistent {
+    #[inline(never)]
+    pub(crate) fn recover(group: &ReadyGroup) -> Result<Self> {
+        // Release the module slot before the sleepable journal transport.
+        let shared = FAMILY.lock().as_ref().cloned().ok_or(ENODEV)?;
+        let radios = PhysicalRadios::new(&shared.services, group.inventory(), group.bindings())?;
+        Ok(Self { shared, radios })
+    }
 }
 
 kernel::sync::global_lock! {
     // SAFETY: initialized once before the platform driver is registered;
     // bus removal joins every original binding before slot revocation.
-    unsafe(uninit) static FAMILY: Mutex<Option<Persistent>> = None;
+    unsafe(uninit) static FAMILY: Mutex<Option<ModuleHandles>> = None;
 }
 
 pub(crate) struct FamilySlot;
@@ -395,10 +433,7 @@ impl FamilySlot {
         if slot.is_some() {
             return Err(EBUSY);
         }
-        *slot = Some(Persistent {
-            family,
-            _services: services,
-        });
+        *slot = Some(ModuleHandles { family, services });
         Ok(Self)
     }
 }
@@ -421,8 +456,8 @@ unsafe impl<B: Backend> ath12k_production::Frontend for Native<B> {
     type Upper = NativeUpper;
     type Persistent = Persistent;
 
-    fn persistent(_: &ReadyGroup) -> Result<Persistent> {
-        FAMILY.lock().as_ref().cloned().ok_or(ENODEV)
+    fn persistent(group: &ReadyGroup) -> Result<Persistent> {
+        Persistent::recover(group)
     }
 
     fn prepare(
@@ -430,7 +465,7 @@ unsafe impl<B: Backend> ath12k_production::Frontend for Native<B> {
         fault: Arc<dyn FaultSignal>,
         persistent: &mut Persistent,
     ) -> Result<NativeGroup<B>> {
-        let (boot, upper) = prepare_boot(group, persistent.family.clone(), fault.clone())?;
+        let (boot, upper) = prepare_boot(group, persistent, fault.clone())?;
         boot.bind(B::acquire, upper, fault)
     }
 }
