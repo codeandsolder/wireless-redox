@@ -303,3 +303,81 @@ fn actual_idle_control_receipt_distinguishes_request_from_idle() -> Result<(), S
     }
     Ok(())
 }
+
+#[test]
+fn block_idle_capture_uses_actual_chip_layout_and_exposes_residuals() -> Result<(), String> {
+    use wireless_ath12k::{
+        ce_hw::Chip,
+        dp_hw::observation::{BlockIdleObservation, ReoIdleStatus},
+    };
+
+    let capture = include_str!("fixtures/wave7-umac-block-idle.txt");
+    for (member, chip, expected_states, expected_log) in [
+        (
+            "c000000.wifi",
+            Chip::Ipq5332,
+            [0x4000_0000, 0],
+            [0x71d1_e1a1, 0x71d1_f346, 0x71d1_0848],
+        ),
+        (
+            "soc@0:wifi",
+            Chip::Qcn6432,
+            [0, 0x10],
+            [0x71d1_e1a1, 0x71d1_6d3c, 0x71d1_ba8e],
+        ),
+    ] {
+        for (phase, expected_sequence) in ["0", "1", "2"].into_iter().zip(expected_log) {
+            let mut words = BTreeMap::new();
+            for line in capture.lines() {
+                let fields: BTreeMap<_, _> = line
+                    .split_whitespace()
+                    .filter_map(|field| field.split_once('='))
+                    .collect();
+                if fields.get("member") != Some(&member) || fields.get("phase") != Some(&phase) {
+                    continue;
+                }
+                let register = u32::from_str_radix(fields.get("reg").ok_or("register")?, 16)
+                    .map_err(|e| e.to_string())?;
+                let value = u32::from_str_radix(fields.get("value").ok_or("value")?, 16)
+                    .map_err(|e| e.to_string())?;
+                if words.insert(register, value).is_some() {
+                    return Err("duplicate register".into());
+                }
+            }
+            // Replaying the exact sequential sample, not asserting that
+            // physical state was unchanged between MMIO reads.
+            let observed = BlockIdleObservation::read(BOOT, chip, |register| {
+                words.get(&register.offset).copied().ok_or(register.offset)
+            })
+            .map_err(|e| format!("{e:?}"))?;
+            assert_eq!(observed.boot(), BOOT);
+            assert_eq!(observed.chip(), chip);
+            assert_eq!(observed.signals, 0x14);
+            assert_eq!(observed.reo_states, expected_states);
+            assert_eq!(
+                observed.reo_status(),
+                Some(ReoIdleStatus {
+                    all_states_idle: false,
+                    in_idle: false,
+                    entrance_not_empty: false,
+                })
+            );
+            assert_eq!(observed.tqm_control, 0);
+            assert_eq!(observed.tqm_sources, 0xfefe_f3ff);
+            assert_eq!(observed.tqm_sequence, expected_sequence);
+            let wbm = observed.wbm_status().ok_or("invalid WBM status")?;
+            assert!(!wbm.producer_rings_idle());
+            assert!(!wbm.consumer_rings_idle());
+            assert!(wbm.application_idle());
+            assert!(!wbm.all_idle());
+            assert!(!wbm.in_idle());
+            assert!(!wbm.release_ring_not_empty());
+            assert_eq!(observed.before, observed.after);
+            assert_eq!(
+                observed.before.request_override,
+                if phase == "1" { 0x199 } else { 0 }
+            );
+        }
+    }
+    Ok(())
+}

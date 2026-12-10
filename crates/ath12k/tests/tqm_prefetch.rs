@@ -178,13 +178,11 @@ fn actual_cache_trial_never_produced_fresh_completion_or_full_restore() {
         CacheStatus {
             config: 0,
             status: 1,
-            alternate: 0,
             empty: 0x985a,
         },
         CacheStatus {
             config: 0,
             status: 1,
-            alternate: 0,
             empty: 0x120e8,
         },
     ];
@@ -196,10 +194,7 @@ fn actual_cache_trial_never_produced_fresh_completion_or_full_restore() {
         original[1],
     ];
     let restored = [
-        CacheStatus {
-            alternate: 1,
-            ..original[0]
-        },
+        original[0],
         CacheStatus {
             config: 2,
             ..original[1]
@@ -208,7 +203,7 @@ fn actual_cache_trial_never_produced_fresh_completion_or_full_restore() {
     assert!(during[0].request_selected());
     assert!(!during[1].request_selected());
     for (sample, initial) in during.into_iter().zip(original) {
-        assert!(sample.candidate_done());
+        assert!(sample.done());
         assert!(!sample.activity_since(initial));
     }
     assert!(restored[0].restored_to(original[0]));
@@ -218,13 +213,12 @@ fn actual_cache_trial_never_produced_fresh_completion_or_full_restore() {
 }
 
 #[test]
-fn cache_candidate_observation_rejects_stale_unstable_and_foreign_samples() -> Result<(), String> {
+fn cache_observation_rejects_stale_unstable_and_foreign_samples() -> Result<(), String> {
     use wireless_ath12k::dp_hw::tqm::{CacheObservation, CacheStatus};
     let read = |member: usize, sample: CacheStatus, closing: [u32; 2]| {
         let mut words = [
             (0xa3_e038, sample.config),
             (0xa3_e044, sample.status),
-            (0xa3_e04c, sample.alternate),
             (0xa3_e030, sample.empty),
             (0xa3_e044, closing[0]),
             (0xa3_e038, closing[1]),
@@ -242,7 +236,6 @@ fn cache_candidate_observation_rejects_stale_unstable_and_foreign_samples() -> R
     let initial = CacheStatus {
         config: 0,
         status: 1,
-        alternate: 0,
         empty: 4,
     };
     let original = read(0, initial, [1, 0])?;
@@ -278,7 +271,7 @@ fn cache_candidate_observation_rejects_stale_unstable_and_foreign_samples() -> R
     assert!(!read(1, initial, [1, 0])?.restored_to(&original));
     assert!(!read(0, initial, [1, 2])?.restored_to(&original));
     let unavailable = CacheStatus {
-        alternate: 0xdead_c0de,
+        status: 0xdead_c0de,
         ..initial
     };
     assert!(read(0, unavailable, [1, 0]).is_err());
@@ -311,26 +304,27 @@ fn actual_firmware_cache_lane_restores_original_without_fresh_completion() -> Re
             .map(|word| u32::from_str_radix(word, 16))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?;
-        let [config, status, alternate, empty] = words.as_slice() else {
+        let [config, status, _alternate, empty] = words.as_slice() else {
             return Err("wrong original view extent".into());
         };
         let original = CacheStatus {
             config: *config,
             status: *status,
-            alternate: *alternate,
             empty: *empty,
         };
-        assert!(original.candidate_done());
+        assert!(original.done());
         for phase in ["4", "5", "6"] {
             let line = find("tqm-cache", phase)?;
             let mut fields = line.split_whitespace().skip(4);
+            let config = hex(fields.next(), "config=")?;
+            let status = hex(fields.next(), "status=")?;
+            let _historical_alternate = hex(fields.next(), "alternate=")?;
             let sample = CacheStatus {
-                config: hex(fields.next(), "config=")?,
-                status: hex(fields.next(), "status=")?,
-                alternate: hex(fields.next(), "alternate=")?,
+                config,
+                status,
                 empty: hex(fields.next(), "empty=")?,
             };
-            assert!(sample.candidate_done());
+            assert!(sample.done());
             assert!(!sample.activity_since(original));
             assert_eq!(sample.request_selected(), phase != "6");
             assert_eq!(sample.restored_to(original), phase == "6");

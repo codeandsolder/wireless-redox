@@ -288,3 +288,246 @@ impl IdleObservation {
             && self.wbm_sequence & (1 << 4) != 0
     }
 }
+
+/// Block-level idle diagnostics for the exact Wave7 register variants.
+///
+/// The QSDK13 QCA5332 and QCN6432 generated layouts differ in the REO
+/// and TQM R1 register banks. These are sequential readbacks, not a
+/// synchronization witness or a license to release DMA memory.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BlockIdleObservation {
+    boot: BootIdentity,
+    chip: crate::ce_hw::Chip,
+    /// Common controller configuration before the sample.
+    pub before: IdleControl,
+    /// Common idle signals.
+    pub signals: u32,
+    /// Actual REO `SM_ALL_IDLE` word, not the owner-check address.
+    pub reo_idle: u32,
+    /// REO idle-sequence states, kept raw until state meanings are known.
+    pub reo_states: [u32; 2],
+    /// Local TQM debug request and completion.
+    pub tqm_control: u32,
+    /// Raw TQM common idle source vector.
+    pub tqm_sources: u32,
+    /// Raw TQM idle sequence log.
+    pub tqm_sequence: u32,
+    /// WBM aggregate idle status.
+    pub wbm_status: u32,
+    /// WBM idle sequence state.
+    pub wbm_sequence: u32,
+    /// Common controller configuration after the sample.
+    pub after: IdleControl,
+}
+
+impl BlockIdleObservation {
+    /// Read the actual chip-specific blocks with configuration brackets.
+    ///
+    /// # Errors
+    /// An unavailable register or failed access rejects the observation.
+    pub fn read<E>(
+        boot: BootIdentity,
+        chip: crate::ce_hw::Chip,
+        mut read: impl FnMut(Register) -> Result<u32, E>,
+    ) -> Result<Self, Error<E>> {
+        use super::peer::word;
+        let shift = match chip {
+            crate::ce_hw::Chip::Ipq5332 => 0,
+            crate::ce_hw::Chip::Qcn6432 => 8,
+        };
+        let before = IdleControl::read(&mut read)?;
+        let signals = word(&mut read, 0x00a4_00d8)?;
+        let reo_idle = word(&mut read, REO_BASE + 0x2058 + shift)?;
+        let reo_states = [
+            word(&mut read, REO_BASE + 0x20a0 + shift)?,
+            word(&mut read, REO_BASE + 0x20a4 + shift)?,
+        ];
+        let tqm_control = word(&mut read, 0x00a3_e05c + shift)?;
+        let tqm_sources = word(&mut read, 0x00a3_e074 + shift)?;
+        let tqm_sequence = word(&mut read, 0x00a3_e0a0 + shift)?;
+        let wbm_status = word(&mut read, WBM_BASE + 0x5c)?;
+        let wbm_sequence = word(&mut read, WBM_BASE + 0x70)?;
+        let after = IdleControl::read(&mut read)?;
+        Ok(Self {
+            boot,
+            chip,
+            before,
+            signals,
+            reo_idle,
+            reo_states,
+            tqm_control,
+            tqm_sources,
+            tqm_sequence,
+            wbm_status,
+            wbm_sequence,
+            after,
+        })
+    }
+
+    /// Original powered incarnation.
+    #[must_use]
+    pub const fn boot(&self) -> BootIdentity {
+        self.boot
+    }
+
+    /// Chip whose exact register layout was read.
+    #[must_use]
+    pub const fn chip(&self) -> crate::ce_hw::Chip {
+        self.chip
+    }
+
+    /// Decode the REO idle status only when no reserved bits are set.
+    #[must_use]
+    pub const fn reo_status(&self) -> Option<ReoIdleStatus> {
+        if self.reo_idle & !7 == 0 {
+            Some(ReoIdleStatus {
+                all_states_idle: self.reo_idle & 1 != 0,
+                in_idle: self.reo_idle & 2 != 0,
+                entrance_not_empty: self.reo_idle & 4 != 0,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Decode WBM aggregate groups, not individual ring ownership.
+    #[must_use]
+    pub const fn wbm_status(&self) -> Option<WbmIdleStatus> {
+        if self.wbm_status & !0x17_ffff == 0 && self.wbm_sequence & !0x3f == 0 {
+            Some(WbmIdleStatus {
+                status: self.wbm_status,
+                sequence: self.wbm_sequence,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+/// Decoded REO `SM_ALL_IDLE` register.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReoIdleStatus {
+    /// Internal state-machine idle aggregate.
+    pub all_states_idle: bool,
+    /// REO idle sequence completed.
+    pub in_idle: bool,
+    /// Entrance is not empty.
+    pub entrance_not_empty: bool,
+}
+
+/// Decoded WBM idle group and sequence indicators.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WbmIdleStatus {
+    status: u32,
+    sequence: u32,
+}
+
+impl WbmIdleStatus {
+    /// All producer rings report idle.
+    #[must_use]
+    pub const fn producer_rings_idle(self) -> bool {
+        self.status & 0x1000 != 0
+    }
+    /// All consumer rings report idle.
+    #[must_use]
+    pub const fn consumer_rings_idle(self) -> bool {
+        self.status & 0x2000 != 0
+    }
+    /// Application logic reports idle.
+    #[must_use]
+    pub const fn application_idle(self) -> bool {
+        self.status & 0x4000 != 0
+    }
+    /// Overall WBM idle aggregate.
+    #[must_use]
+    pub const fn all_idle(self) -> bool {
+        self.status & 0x8000 != 0
+    }
+    /// Idle sequence reached idle.
+    #[must_use]
+    pub const fn in_idle(self) -> bool {
+        self.sequence & 0x10 != 0
+    }
+    /// The release ring is not empty.
+    #[must_use]
+    pub const fn release_ring_not_empty(self) -> bool {
+        self.sequence & 0x20 != 0
+    }
+}
+
+/// Original powered REO queue-descriptor block information.
+///
+/// Both Wave7 variants expose the whole-cache block bit and four independent
+/// address-block resources here. A block observation is neither cache-flush
+/// completion nor a DMA fence; correlate it with the original command ring.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReoCacheBlock {
+    boot: BootIdentity,
+    word: u32,
+}
+
+impl ReoCacheBlock {
+    /// Read the exact block-information register through the original mapping.
+    ///
+    /// # Errors
+    /// An inaccessible or unavailable register rejects the sample.
+    pub fn read<E>(
+        boot: BootIdentity,
+        mut read: impl FnMut(Register) -> Result<u32, E>,
+    ) -> Result<Self, Error<E>> {
+        Ok(Self {
+            boot,
+            word: super::peer::word(&mut read, REO_BASE + 0xd48)?,
+        })
+    }
+
+    /// Original device boot.
+    #[must_use]
+    pub const fn boot(self) -> BootIdentity {
+        self.boot
+    }
+
+    /// Raw block-information word, including any unexpected reserved bits.
+    #[must_use]
+    pub const fn raw(self) -> u32 {
+        self.word
+    }
+
+    /// Whole-cache block indication, only for the documented register layout.
+    #[must_use]
+    pub const fn entire_blocked(self) -> Option<bool> {
+        if self.word & !0x1f == 0 {
+            Some(self.word & 0x10 != 0)
+        } else {
+            None
+        }
+    }
+
+    /// Exact address-resource-valid mask, independent of the whole-cache bit.
+    #[must_use]
+    pub const fn address_resources(self) -> Option<u32> {
+        if self.word & !0x1f == 0 {
+            Some(self.word & 0xf)
+        } else {
+            None
+        }
+    }
+
+    /// Compare with the pre-command state. Require the same powered boot,
+    /// a fresh whole-cache block and unchanged address-block resources.
+    #[must_use]
+    pub fn held_since(self, original: Self) -> bool {
+        self.boot == original.boot
+            && original.entire_blocked() == Some(false)
+            && self.entire_blocked() == Some(true)
+            && self.address_resources() == original.address_resources()
+    }
+
+    /// Require the original valid unblocked state on the same powered boot.
+    #[must_use]
+    pub fn restored_to(self, original: Self) -> bool {
+        self.boot == original.boot
+            && original.entire_blocked() == Some(false)
+            && self.word == original.word
+    }
+}

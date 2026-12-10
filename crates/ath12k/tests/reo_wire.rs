@@ -31,7 +31,12 @@ fn exact_wave7_command_descriptors() -> Result<(), Error> {
         (
             Command::FlushEntireCache,
             true,
-            [(283 << 1) | (36 << 10), 0, 0x10001, 0, 0x4000, 0, 0],
+            [0xa236, 0, 0x10001, 0, 0x4000, 0, 0],
+        ),
+        (
+            Command::UnblockEntireCache,
+            true,
+            [0xa238, 0, 0x10001, 1, 0, 0, 0],
         ),
         (
             Command::QueueStats {
@@ -45,7 +50,7 @@ fn exact_wave7_command_descriptors() -> Result<(), Error> {
             Command::Queue(Operation::Delete { address }),
             true,
             [
-                (339 << 1) | (36 << 10),
+                (339 << 1) | (40 << 10),
                 0,
                 0x10001,
                 0x1234_5680,
@@ -62,7 +67,7 @@ fn exact_wave7_command_descriptors() -> Result<(), Error> {
                 bitmap_1k: false,
             }),
             true,
-            [(283 << 1) | (36 << 10), 0, 0x10001, 0x1234_5680, 0xab, 0, 0],
+            [(283 << 1) | (40 << 10), 0, 0x10001, 0x1234_5680, 0xab, 0, 0],
         ),
         (
             Command::Queue(Operation::Flush {
@@ -73,7 +78,7 @@ fn exact_wave7_command_descriptors() -> Result<(), Error> {
             }),
             true,
             [
-                (283 << 1) | (36 << 10),
+                (283 << 1) | (40 << 10),
                 0,
                 0x10001,
                 0x1234_5680,
@@ -104,6 +109,10 @@ fn exact_wave7_command_descriptors() -> Result<(), Error> {
         Err(Error::StatusRequired)
     );
     assert_eq!(Command::FlushEntireCache.kind(), Kind::FlushCache);
+    assert_eq!(
+        Command::UnblockEntireCache.encode(header(1, false)?),
+        Err(Error::StatusRequired)
+    );
     for address in [0, 127, (1 << 40), u64::MAX] {
         assert_eq!(
             Command::QueueStats {
@@ -118,11 +127,7 @@ fn exact_wave7_command_descriptors() -> Result<(), Error> {
 }
 
 fn make_status(number: u16, kind: Kind, raw: u32, flush: u32) -> [u8; reo_wire::STATUS_BYTES] {
-    let length = match kind {
-        Kind::QueueStats => 104,
-        Kind::FlushCache => 100,
-        Kind::UpdateQueue => 8,
-    };
+    let length = 104;
     let mut entry = [0; reo_wire::STATUS_BYTES];
     let tlv = u32::from(kind.status_tag()) << 1 | length << 10;
     entry[..4].copy_from_slice(&tlv.to_le_bytes());
@@ -133,17 +138,26 @@ fn make_status(number: u16, kind: Kind, raw: u32, flush: u32) -> [u8; reo_wire::
 
 #[test]
 fn status_tlv_geometry_and_error_indicators() -> Result<(), Error> {
-    for kind in [Kind::QueueStats, Kind::FlushCache, Kind::UpdateQueue] {
-        let mut bytes = make_status(1, kind, 0, 0);
+    for kind in [
+        Kind::QueueStats,
+        Kind::FlushCache,
+        Kind::UpdateQueue,
+        Kind::UnblockEntireCache,
+    ] {
+        let mut bytes = make_status(
+            1,
+            kind,
+            0,
+            if kind == Kind::UnblockEntireCache {
+                2
+            } else {
+                0
+            },
+        );
         let status = reo_wire::decode_status(&bytes)?;
         assert_eq!(status.kind(), kind);
         assert_eq!(status.outcome(), Outcome::Success);
-        let min = match kind {
-            Kind::QueueStats => 112,
-            Kind::FlushCache => 108,
-            Kind::UpdateQueue => 16,
-        };
-        for len in 0..min {
+        for len in 0..reo_wire::STATUS_BYTES {
             assert!(reo_wire::decode_status(&bytes[..len]).is_err());
         }
         // A short declared TLV cannot borrow bytes from unused ring padding.
@@ -156,6 +170,10 @@ fn status_tlv_geometry_and_error_indicators() -> Result<(), Error> {
     }
     let bytes = make_status(7, Kind::FlushCache, 0, 1 << 16);
     assert_eq!(reo_wire::decode_status(&bytes)?.outcome(), Outcome::Failed);
+    for info in [0, 1, 3] {
+        let bytes = make_status(7, Kind::UnblockEntireCache, 0, info);
+        assert_eq!(reo_wire::decode_status(&bytes)?.outcome(), Outcome::Failed);
+    }
     Ok(())
 }
 
@@ -727,10 +745,15 @@ fn physical_entire_cache_flush_failure_is_correlated_not_retirement() -> Result<
             .into_iter()
             .flat_map(u32::to_le_bytes)
             .collect::<Vec<_>>();
+        // Mode 21 used the upstream HAL's short length. The exact chip
+        // headers include the final padding dword in the declared body.
+        let corrected = Command::FlushEntireCache.encode(header(1, true)?)?;
+        assert_eq!(bytes.get(..4), Some(0x9236_u32.to_le_bytes().as_slice()));
         assert_eq!(
-            Command::FlushEntireCache.encode(header(1, true)?)?,
-            bytes.as_slice()
+            corrected.get(..4),
+            Some(0xa236_u32.to_le_bytes().as_slice())
         );
+        assert_eq!(corrected.get(4..), bytes.get(4..));
         assert_eq!(field(result, "len=")?, "104");
         // The receipt records the observed payload prefix, not its reserved tail.
         let mut prefix = [0; 12];
@@ -773,5 +796,86 @@ fn physical_entire_cache_flush_failure_is_correlated_not_retirement() -> Result<
             status.number()
         );
     }
+    Ok(())
+}
+
+#[test]
+fn reversible_whole_cache_command_sequence_preserves_address_blocks() -> Result<(), TestError> {
+    use wireless_ath12k::dp_hw::observation::ReoCacheBlock;
+
+    let boot = BootIdentity {
+        device: NonZeroU64::MIN,
+        generation: NonZeroU64::MIN,
+    };
+    let stale = BootIdentity {
+        generation: NonZeroU64::new(2).ok_or(TestError::Stage)?,
+        ..boot
+    };
+    let sample = |identity, word| {
+        ReoCacheBlock::read(identity, |register| {
+            if register.offset == 0xa3_8d48 {
+                Ok(word)
+            } else {
+                Err(())
+            }
+        })
+        .map_err(|_| TestError::Stage)
+    };
+    // These are simulated command-success observations, not a physical
+    // success claim. The actual failed experiment is replayed separately.
+    let original = sample(boot, 0x5)?;
+    let blocked = sample(boot, 0x15)?;
+    assert!(!sample(boot, 0x14)?.held_since(original));
+    assert!(!sample(stale, 0x15)?.held_since(original));
+    assert!(!sample(boot, 0x35)?.held_since(original));
+    assert!(!blocked.restored_to(original));
+    let backend = Backend::default();
+    let mut pending: [Option<Pending<Command>>; 3] = core::array::from_fn(|_| None);
+    let source = Source::new(Geometry::new(3, 48)?, backend.clone());
+    let mut ring = CommandRing::new(boot, &mut Some((source, pending.as_mut_slice())))?;
+    let flush = Command::FlushEntireCache;
+    let number = ring
+        .stage(flush.kind(), Some(flush), 0, |backend, slot, header| {
+            Backend::write(backend, slot, &flush.encode(header)?).map_err(TestError::from)
+        })
+        .map_err(|_| TestError::Stage)?;
+    let success = reo_wire::decode_status(&make_status(number.get(), flush.kind(), 0, 0))?;
+    assert_eq!(ring.publish(), 1);
+    backend.consume_published();
+    assert_eq!(ring.refresh()?, 1);
+    assert!(matches!(
+        ring.complete(stale, success),
+        Err(reo::Error::WrongBoot)
+    ));
+    let completion = ring.complete(boot, success)?;
+    assert_eq!(completion.owner, flush);
+    assert_eq!(completion.status.outcome(), Outcome::Success);
+    assert!(blocked.held_since(original));
+
+    let unblock = Command::UnblockEntireCache;
+    let number = ring
+        .stage(unblock.kind(), Some(unblock), 1, |backend, slot, header| {
+            Backend::write(backend, slot, &unblock.encode(header)?).map_err(TestError::from)
+        })
+        .map_err(|_| TestError::Stage)?;
+    let wrong = reo_wire::decode_status(&make_status(number.get(), flush.kind(), 0, 0))?;
+    let success = reo_wire::decode_status(&make_status(number.get(), unblock.kind(), 0, 2))?;
+    assert!(matches!(
+        ring.complete(boot, success),
+        Err(reo::Error::UnpublishedStatus)
+    ));
+    assert_eq!(ring.publish(), 1);
+    backend.consume_published();
+    assert_eq!(ring.refresh()?, 1);
+    assert!(matches!(
+        ring.complete(boot, wrong),
+        Err(reo::Error::UnmatchedStatus)
+    ));
+    let completion = ring.complete(boot, success)?;
+    assert_eq!(completion.owner, unblock);
+    assert_eq!(completion.status.outcome(), Outcome::Success);
+    assert!(!sample(boot, 4)?.restored_to(original));
+    assert!(!sample(stale, 5)?.restored_to(original));
+    assert!(sample(boot, 5)?.restored_to(original));
     Ok(())
 }

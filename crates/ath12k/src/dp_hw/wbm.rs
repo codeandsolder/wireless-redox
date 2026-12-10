@@ -163,7 +163,7 @@ impl Observation {
         self.words[17]
     }
 
-    /// QCN9224-v2 aggregate idle indications (candidate Wave7 semantics).
+    /// QSDK13 QCA5332 and QCN6432 aggregate idle indications.
     /// A positive sample is not a drain acknowledgement.
     #[must_use]
     pub const fn idle_indicated(&self) -> bool {

@@ -290,7 +290,7 @@ fn replay_key_changes_reset_pn_and_sequence_validity_without_updating_unrelated_
             status_required: true,
         }))?;
         let words = [
-            0x0000_92a6, // update RX queue TLV, 36-byte body
+            0x0000_a2a6, // update RX queue TLV, 40-byte body
             0,
             0x0001_ffff,
             0xffff_ff80,
