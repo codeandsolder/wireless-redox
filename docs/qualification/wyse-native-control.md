@@ -1162,3 +1162,39 @@ passed Kbuild/modpost and stack audit, 2490 frames, maxima
 2008/1064/1688 B. Diagnostic module SHA256
 cb3c61100445c85a16f369775ca87c356a88f41d2db7f8c0972cbb997dfe8d83.
 All 55 regulatory tests passed again after the stack-only change.
+
+### Private initial preparation retirement (2026-12-10)
+
+Recovered the previous worker's exact b737f61079a8ea05db95195ef7613790fd76ae00
+checkpoint. d6132c93 separates actual never-published/cancelled native WCID
+preparation failures from uncertain firmware exposure. The latter remains
+closed/faulted and retains its exact station/peer/RF owners until a physical
+fence. The former can return the original CPU-only peer, restore the armed
+channel receipt only after the actual physical registry cancellation, and
+join the exact shared MLME drain. This releases the staged channel/RF and
+held BSS, retains the accepted request until the terminal event's original
+transport join, and does not fabricate a management frame or successful
+association. Timeout or administrative close during preparation uses the
+actual current retained drain rather than reissuing obsolete Prepare work.
+
+Two targeted hosted regressions passed: real MLME Prepare failure, timeout,
+expired drain and late completion rejection with exact split/combined
+terminal netlink bytes; and original accepted BSS hold and request buffer
+identity through physical-drain acknowledgement/cache release. Broader
+cfg80211/MT7925 all-feature regression: 610 passed, 0 failed, 3 existing
+ignored fixtures (69 suites); strict cfg80211 all-target/all-feature Clippy
+passed with the pinned nightly and managed sccache.
+
+First production build linked but stack gate found 2632/2056/2312-byte
+frames; split actual drain/terminal/dispatch boundaries. d6132c93 production
+rebuild linked and passed all five Rust stack audits, maxima
+2040/1064/1416/1688/520 bytes. The diagnostic instantiation had a 2120-byte
+failure in fail_private_prepare; 53691d74 selects the original retained
+effect by reference rather than copying both large effects. Exact latest
+production and diagnostic rebuild/audits are recorded separately.
+
+Evidence: /home/jan/build/wireless-redox/quality/issue-campaign-20261205/build/wr-mt-control-20261210-1039.
+Public connection admission stays passive-only pending endpoint activation,
+terminal management TX for exposed peers, cross-stream physical WCID-event
+fence, installation-specific positive RF evidence and runtime RF renewal.
+No new physical association, transmission or WCID-fence evidence is claimed.
