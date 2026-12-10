@@ -452,3 +452,43 @@ fn interval_samples_cover_every_two_outlier_placement() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn device_counter_is_neither_a_radio_clock_nor_a_firmware_global_clock() -> Result<()> {
+    let source = domain(
+        80,
+        1_000_000,
+        Class::DeviceCounter {
+            device: nz(1),
+            counter: nz(81),
+        },
+    );
+    let time = CrossTime::point(at(source, 123));
+    for owner in [radio(1), radio(2)] {
+        let packet = PacketTimestamp::new(owner, Direction::Rx, Boundary::Unknown, source, time)?;
+        assert_eq!(packet.radio(), owner);
+        assert_eq!(packet.domain(), source);
+    }
+    assert_eq!(
+        PacketTimestamp::new(
+            Radio {
+                device: nz(2),
+                radio: nz(1)
+            },
+            Direction::Rx,
+            Boundary::Unknown,
+            source,
+            time
+        ),
+        Err(Error::Clock)
+    );
+    let same_ticks_different_kind = Domain {
+        class: Class::WlanGlobal(nz(1)),
+        ..source
+    };
+    assert_eq!(
+        Pair::new(source, same_ticks_different_kind),
+        Err(Error::Clock)
+    );
+    Ok(())
+}

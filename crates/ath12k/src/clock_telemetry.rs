@@ -5,7 +5,7 @@
 //! signedness, direction, correction and measurement uncertainty must be
 //! established for the running firmware before any sample is admitted.
 
-use crate::{dp_hw, htc::Endpoint, monitor_telemetry, transport, wbm, wmi};
+use crate::{dp_hw, htc::Endpoint, monitor_telemetry, srng_hw, transport, wbm, wmi};
 use core::num::{NonZeroU16, NonZeroU64};
 use wireless_mac80211::{
     clock_correlation::{
@@ -543,7 +543,7 @@ impl SnapshotBinding {
             return Err(Error::Identity);
         }
         let qtimer_owner = match qtimer.class {
-            Class::WlanGlobal(device) => device,
+            Class::WlanGlobal(device) | Class::DeviceCounter { device, .. } => device,
             Class::PacketCounter { radio, .. } => radio.device,
             _ => return Err(Error::Clock),
         };
@@ -1365,6 +1365,182 @@ impl CounterReference {
     }
 }
 
+/// Original device-wide TQM reference timestamp register, common to
+/// QCA5332 and QCN6432 (UMAC+0x3c000+0x4c4).
+pub const TQM_REFERENCE_REGISTER: srng_hw::Register = srng_hw::Register {
+    space: srng_hw::Space::Device,
+    offset: 0x00a3_c4c4,
+};
+/// Original UMCMN buffer timestamp resolution selector (UMAC+0x40000+0x168).
+pub const BUFFER_RESOLUTION_REGISTER: srng_hw::Register = srng_hw::Register {
+    space: srng_hw::Space::Device,
+    offset: 0x00a4_0168,
+};
+
+/// Exact original hardware read and its enclosing host clock bracket.
+///
+/// The original powered HIF owner must serialize against reset and provide
+/// the actual boot. Only the TQM reference read is bracketed; the separate
+/// buffer resolution selector read records configuration, not an
+/// event-time or TSF interpretation or a stability guarantee.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TqmReferenceRead {
+    /// Actual physical device boot.
+    pub boot: transport::BootIdentity,
+    /// Original read-only 32-bit TQM reference counter.
+    pub raw: u32,
+    /// Host timestamp before the hardware read.
+    pub before: Stamp,
+    /// Host timestamp after the hardware read.
+    pub after: Stamp,
+    /// Original UMCMN resolution register observed before the timestamp.
+    pub resolution_raw: u32,
+}
+
+impl TqmReferenceRead {
+    /// Read only the original fixed UMAC registers through the existing
+    /// powered HIF I/O owner. No selector write, new mapping or command.
+    /// The caller's clock callback must sample the same host clock.
+    ///
+    /// # Errors
+    /// Propagates original register access errors without fabricating a read.
+    pub fn read<E>(
+        boot: transport::BootIdentity,
+        mut read: impl FnMut(srng_hw::Register) -> Result<u32, E>,
+        mut now: impl FnMut() -> Stamp,
+    ) -> Result<Self, E> {
+        let resolution_raw = read(BUFFER_RESOLUTION_REGISTER)?;
+        let before = now();
+        let raw = read(TQM_REFERENCE_REGISTER)?;
+        let after = now();
+        Ok(Self {
+            boot,
+            raw,
+            before,
+            after,
+            resolution_raw,
+        })
+    }
+
+    /// Observed original four-bit resolution selector, not a time unit
+    /// or proof that it was unchanged between samples.
+    #[must_use = "retain the original configuration observation"]
+    pub const fn resolution(self) -> Option<u8> {
+        if self.resolution_raw == u32::MAX {
+            None
+        } else {
+            Some((self.resolution_raw & 0xf) as u8)
+        }
+    }
+}
+
+/// Boot-bound mapping of the directly read device TQM reference clock to
+/// an independent host monotonic clock.
+///
+/// No firmware delivery latency, transmitter, buffer timestamp origin, or TSF equivalence is inferred.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TqmReferenceBinding {
+    boot: transport::BootIdentity,
+    pair: Pair,
+    resolution: u8,
+    max_bracket_ns: NonZeroU64,
+}
+
+impl TqmReferenceBinding {
+    /// Bind an independently identified device counter and host clock.
+    ///
+    /// The Wave7 physical reads establish the nominal 1 MHz TQM reference
+    /// rate; the exact counter and device incarnations and allowed host
+    /// bracket are supplied by the existing owner. The buffer resolution
+    /// selector is retained, not used as the reference counter's rate.
+    ///
+    /// # Errors
+    /// Foreign clock, non-device counter, non-host monotonic target,
+    /// wrong reference rate, invalid selector or reused clock identity.
+    pub fn new(
+        boot: transport::BootIdentity,
+        device: NonZeroU64,
+        source: Domain,
+        host: Domain,
+        resolution: u8,
+        max_bracket_ns: NonZeroU64,
+    ) -> Result<Self, Error> {
+        if !matches!(source.class, Class::DeviceCounter { device: owner, .. } if owner == device)
+            || source.clock.hz.get() != 1_000_000
+            || !matches!(host.class, Class::HostMonotonic(_))
+        {
+            return Err(Error::Clock);
+        }
+        if resolution > 0xf {
+            return Err(Error::Counter);
+        }
+        Ok(Self {
+            boot,
+            pair: Pair::new(source, host)?,
+            resolution,
+            max_bracket_ns,
+        })
+    }
+
+    /// Resolve the actual reference count within independent extended
+    /// bounds and retain the complete host bracket as an estimator sample.
+    ///
+    /// The reference's residual interval includes independently established
+    /// counter quantization/latching error. No host arrival timestamp or
+    /// assumption of zero read latency substitutes for this bracket.
+    ///
+    /// # Errors
+    /// Stale boot, changed selector, wrong domain or scale, missing or
+    /// ambiguous wrap, foreign/reversed/too-wide host bracket.
+    pub fn observe(
+        self,
+        reading: TqmReferenceRead,
+        reference: &CounterReference,
+    ) -> Result<TqmReferenceObservation, Error> {
+        if reading.boot != self.boot {
+            return Err(Error::Identity);
+        }
+        if reading.resolution() != Some(self.resolution) {
+            return Err(Error::Counter);
+        }
+        if reference.domain != self.pair.source()
+            || reading.before.clock != self.pair.target().clock
+            || reading.after.clock != self.pair.target().clock
+        {
+            return Err(Error::Clock);
+        }
+        if reference.ticks_per_count != NonZeroU64::MIN {
+            return Err(Error::Counter);
+        }
+        let (coordinate, source) = reference.resolve(u64::from(reading.raw), 32)?;
+        let target = Sample::bracket(source.anchor(), reading.before, reading.after, 0, 0)?.target;
+        if target.ns().upper() > i128::from(self.max_bracket_ns.get()) {
+            return Err(clock_correlation::Error::OutsideValidity.into());
+        }
+        target.tick_bounds()?;
+        Ok(TqmReferenceObservation {
+            reading,
+            pair: self.pair,
+            coordinate,
+            sample: Sample { source, target },
+        })
+    }
+}
+
+/// Direct hardware cross-time sample retaining original raw reference,
+/// selector, independent wrap extension and host sampling bracket.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TqmReferenceObservation {
+    /// Original hardware and host-time read.
+    pub reading: TqmReferenceRead,
+    /// Independently qualified directed reference-to-host clock pair.
+    pub pair: Pair,
+    /// Original count and exact shared coordinate.
+    pub coordinate: CounterCoordinate,
+    /// Interval sample for the shared estimator.
+    pub sample: Sample,
+}
+
 /// A hardware counter observation carried by a completion ring.
 ///
 /// Deliberately not a shared packet timestamp: the observed ring and clock
@@ -1400,7 +1576,10 @@ impl CompletionObservation {
         }
         if !matches!(
             domain.class,
-            Class::Tsf { .. } | Class::PacketCounter { .. } | Class::WlanGlobal(_)
+            Class::Tsf { .. }
+                | Class::PacketCounter { .. }
+                | Class::WlanGlobal(_)
+                | Class::DeviceCounter { .. }
         ) {
             return Err(Error::Clock);
         }
