@@ -106,6 +106,14 @@ check_kernel_crypto() {
     rg -qx 'CONFIG_CRYPTO_CMAC=[ym]' "$config" || fail 'missing CMAC provider'
 }
 
+# C boundary frames are enforced by the target compiler; Rust frames
+# additionally use the emitted metadata in the real package recipe.
+check_kernel_frame_gate() {
+    local config=$1
+    rg -Fxq CONFIG_FRAME_WARN=2048 "$config" || fail "expected 2048-byte production kernel frame threshold"
+    rg -Fxq CONFIG_WERROR=y "$config" || fail "kernel frame warnings must be fatal"
+}
+
 # Socket-family and crypto algorithm availability are not proven by a
 # successful ELF symbol closure: they are selected dynamically at runtime.
 # Built-in providers need no APK module or autoload entry. Modular
@@ -194,7 +202,7 @@ main() (
     test -x "$apk" && test -f "$boot" && test -f "$audit"
     selected_profile "$config" "$package_name"
     rg -Fxq CONFIG_RUST=y "$kernel/.config"
-    rg -Fxq CONFIG_FRAME_WARN=2048 "$kernel/.config" || fail 'expected 2048-byte production kernel frame threshold'
+    check_kernel_frame_gate "$kernel/.config"
     check_kernel_crypto "$kernel/.config"
     rg -Fxq 'CONFIG_FILE_LOCKING=y' "$kernel/.config" || fail 'DFS journal requires file locking'
     "$tree/scripts/wave7/host/check-native-regdb-kernel.sh" "$kernel"

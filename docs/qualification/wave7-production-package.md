@@ -11,9 +11,9 @@ contains exactly `wireless_ath12k_native separate\n`. The diagnostic
 package is not the physical module and must never install this marker.
 
 The external OpenWrt implementation is checkpointed at
-[9acafd68e254e789ba3cbdee1fad09038de5eabf](https://github.com/codeandsolder/openwrt-acer-wave-7/commit/9acafd68e254e789ba3cbdee1fad09038de5eabf)
+[5e99ede94e7a831cbc0a3f865a118f69b2dd8ebc](https://github.com/codeandsolder/openwrt-acer-wave-7/commit/5e99ede94e7a831cbc0a3f865a118f69b2dd8ebc)
 on `wave7-native-production-20261207-8e61`, based on OpenWrt main
-`1607040ac0f35aaaccf71494dfe6c1497d61ffd2`. It adds an opt-in
+`cb26f62361622e2d719d6f1c801fcb5398b604ce`. It adds an opt-in
 `acer_wave7_native` image and production-only package, preserves stock
 and diagnostic selections, excludes the C stack, and checks assembled
 NAND/RAM FIT roots before image generation. Kconfig excludes the
@@ -836,3 +836,21 @@ regdb feature and its dependencies. The release source pin remains
 #354 and #355 have separate active owners; do not duplicate them.
 No production module, APK, image or physical boot is claimed from
 this candidate preflight.
+
+Replay against actual OpenWrt metadata on Asus (38a6581c; package
+selection unchanged by 5e99ede9): all ten profile cases pass, including
+5/6 GHz selection, legacy/native exclusions and native-only regdb
+kernel configuration selection. The full contract suite passes all 120
+checks with current resolved production profile (SHA-256
+1df07986a4129f642687f77d411f60a1efa0ae4a6e2443f14e227342642d9209),
+retained diagnostic APK metadata, real diagnostic kernel configuration
+(e508800c0fd506418659981abd854298d9eb1303e49350adb94d89819644388b)
+and provider modules/autoload lists extracted on Asus from the actual
+20261130-6g160-pmu-seeded stock Wave7 image (SquashFS SHA-256
+329af5ebff93a8d5e7d597b2c8c876d9e3205a1e79de83e8367dd30421834799).
+The 4 additional cases accept the actual fatal 2048-byte C frame
+configuration and reject an excessive limit, missing limit and
+nonfatal warnings. OpenWrt 5e99ede94e7a831cbc0a3f865a118f69b2dd8ebc
+requires CONFIG_WERROR=y as well as CONFIG_FRAME_WARN=2048; C frame
+warnings must fail the build, not only be logged. ShellCheck and
+whitespace checks pass.

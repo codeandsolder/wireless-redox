@@ -77,6 +77,15 @@ sed 's|^CONFIG_EXTERNAL_SCCACHE_COMMAND=.*|CONFIG_EXTERNAL_SCCACHE_COMMAND="/usr
     "$work/native.config" > "$work/bad.config"
 reject unmanaged-compiler selected_profile "$work/bad.config" "$pkg"
 
+# A target configured to allow oversized C boundary frames must not pass.
+pass check_kernel_frame_gate "$kernel_config"
+sed 's/^CONFIG_FRAME_WARN=2048$/CONFIG_FRAME_WARN=4096/' "$kernel_config" > "$work/bad.kernel"
+reject excessive-frame-threshold check_kernel_frame_gate "$work/bad.kernel"
+sed '/^CONFIG_FRAME_WARN=/d' "$kernel_config" > "$work/bad.kernel"
+reject missing-frame-threshold check_kernel_frame_gate "$work/bad.kernel"
+sed 's/^CONFIG_WERROR=y$/# CONFIG_WERROR is not set/' "$kernel_config" > "$work/bad.kernel"
+reject nonfatal-frame-warning check_kernel_frame_gate "$work/bad.kernel"
+
 # Verify provider selection against the actual prepared kernel, including
 # modular CMAC which does not appear as a static module symbol import.
 pass check_kernel_crypto "$kernel_config"
