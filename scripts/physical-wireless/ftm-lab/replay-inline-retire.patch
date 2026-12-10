@@ -1,0 +1,24 @@
+--- a/replay-native-trace.py
++++ b/replay-native-trace.py
+@@ -23 +23,13 @@
+-    for rec in receipts:
++    events=None
++    if (p/'retire-events.bin').exists():
++        # A recorded verified physical retirement, not the later sampler
++        # return, fences the next RX window. Require one exact receipt per
++        # owner including the warmup and a bounded write/readback interval.
++        events=list(struct.iter_unpack('<4Q',(p/'retire-events.bin').read_bytes()))
++        assert len(events)==len(receipts)+1
++        for (ed,es,write,verified),cap in zip(events,[previous,*receipts],strict=True):
++            cd,cs,start,end,frame,report=struct.unpack_from('<6Q',cap)
++            assert (ed,es)==(cd,cs) and min(frame,report)>=cd
++            assert max(frame,report)<=start<=write<verified<=end
++            assert struct.unpack_from('<I',cap,120)[0]==1
++    for i,rec in enumerate(receipts):
+@@ -26 +38,5 @@
+-        assert serial==ps+1 and min(frame,report)>pe and start>pe
++        # Independent warm-to-fresh exchange still requires the previous
++        # sampler to return and a new route epoch. For same-epoch reports
++        # only an exact verified ACK event permits pre-return RX delivery.
++        boundary=events[i][3] if events is not None and ps!=1 else pe
++        assert serial==ps+1 and min(frame,report)>boundary and start>pe
