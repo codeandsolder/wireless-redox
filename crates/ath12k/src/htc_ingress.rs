@@ -634,6 +634,29 @@ impl<S: core::ops::DerefMut<Target = TransportSlot>> Ingress<S> {
         }
     }
 
+    /// Retire the exact relative command and its registry dependency and
+    /// credit reservation, including after closure.
+    ///
+    /// # Errors
+    /// Returns the original reservation when an owner rejects retirement.
+    pub fn cancel_sawf_latency<K>(
+        &mut self,
+        owner: &mut crate::sawf::peer_owner::Table<K>,
+        reservation: Reservation,
+        peers: &mut peer::Registry<'_>,
+    ) -> Result<(), RetirementError>
+    where
+        K: core::ops::DerefMut<Target = [crate::sawf::peer_owner::LatencySlot]>,
+    {
+        match self.transport.get_mut() {
+            Some(transport) => transport.cancel_sawf_latency(owner, reservation, peers),
+            None => Err(RetirementError {
+                reason: transport::Error::ControlState,
+                reservation,
+            }),
+        }
+    }
+
     /// Permanently close the epoch. Retain the existing transport state
     /// until the platform has joined all users and fenced DMA.
     pub const fn close(&mut self) {

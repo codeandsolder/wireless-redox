@@ -3,15 +3,17 @@
 //! contracts and the actual mapped transport packet through backpressure.
 //! One instance per qualified boot, never one per VIF or TID.
 
-use core::num::NonZeroU64;
+use core::{num::NonZeroU64, ops::DerefMut};
 use kernel::{error::Error as KernelError, prelude::*};
 use wireless_ath12k::{
     htc_ingress,
     platform_lifecycle::DevicesDrained,
-    sawf::{self, class_owner},
+    sawf::{self, class_owner, peer_owner},
     transport::{self, RetirementError},
 };
-use wireless_mac80211::service_policy::EntryView;
+use wireless_mac80211::service_policy::{
+    Authority, EntryView, Operation, Slot, Ticket as PolicyTicket,
+};
 
 use super::super::{hif_start::Runtime, htc, peer_group};
 
@@ -20,6 +22,7 @@ type Table = class_owner::Table<KVVec<class_owner::ClassSlot>, KVVec<class_owner
 pub(crate) enum Error {
     Kernel(KernelError),
     Class(class_owner::Error),
+    Latency(peer_owner::Error),
     Ingress(htc_ingress::Error),
     Publish(htc::PublishError),
     Retirement(transport::Error),
@@ -30,6 +33,7 @@ impl core::fmt::Debug for Error {
         match self {
             Self::Kernel(e) => f.debug_tuple("Kernel").field(e).finish(),
             Self::Class(e) => f.debug_tuple("Class").field(e).finish(),
+            Self::Latency(e) => f.debug_tuple("Latency").field(e).finish(),
             Self::Ingress(e) => f.debug_tuple("Ingress").field(e).finish(),
             Self::Publish(e) => f.debug_tuple("Publish").field(e).finish(),
             Self::Retirement(e) => f.debug_tuple("Retirement").field(e).finish(),
@@ -223,6 +227,201 @@ impl Owner {
     /// and per-device command fence, including any unpublished mapping.
     pub(crate) fn retire_fenced(&mut self, proof: &DevicesDrained<'_>) -> Result<()> {
         self.table.retire_fenced(proof).map_err(Error::Class)?;
+        self.pending = None;
+        self.unmapped = None;
+        Ok(())
+    }
+}
+
+type LatencyTable = peer_owner::Table<KVVec<peer_owner::LatencySlot>>;
+
+/// Boot-owned relative contribution storage. The upper policy owner
+/// serializes all access and retains outstanding effect evidence through
+/// class/queue programming, removal and the original group fence.
+#[must_use = "retain through the original relative effect and producer fence"]
+pub(crate) struct LatencyOwner {
+    peers: peer_group::Group,
+    table: LatencyTable,
+    pending: Option<htc::Pending>,
+    unmapped: Option<RetirementError>,
+}
+
+impl LatencyOwner {
+    #[inline(never)]
+    pub(crate) fn new<P: htc::Protocol>(
+        runtime: &Runtime<'_, P>,
+        identity: NonZeroU64,
+        qualification: sawf::Qualification,
+        contributions: usize,
+    ) -> Result<Self> {
+        let controller = runtime.controller;
+        let peers = controller.peers().clone();
+        let radio = controller
+            .radio_ready()
+            .map_err(Error::Ingress)?
+            .ok_or(Error::Latency(peer_owner::Error::Identity))?
+            .radio();
+        if radio.boot != qualification.boot
+            || controller.boot() != qualification.boot
+            || !peers.contains(qualification.boot)
+        {
+            return Err(Error::Latency(peer_owner::Error::Identity));
+        }
+        let table = LatencyTable::new(
+            identity,
+            qualification,
+            peers.inventory(),
+            slots(contributions)?,
+        )
+        .map_err(Error::Latency)?;
+        Ok(Self {
+            peers,
+            table,
+            pending: None,
+            unmapped: None,
+        })
+    }
+
+    fn check_runtime<P: htc::Protocol>(&self, runtime: &Runtime<'_, P>) -> Result<()> {
+        if runtime.controller.boot() != self.table.boot()
+            || !self.peers.same_group(runtime.controller.peers())
+        {
+            return Err(Error::Latency(peer_owner::Error::Identity));
+        }
+        Ok(())
+    }
+
+    /// Retain the exact shared attempt and mapped command. None indicates
+    /// credit backpressure, with no pending command or changed contribution.
+    #[inline(never)]
+    pub(crate) fn prepare<P, A>(
+        &mut self,
+        runtime: &Runtime<'_, P>,
+        authority: &Authority<A>,
+        binding: sawf::Binding,
+        operation: Operation,
+    ) -> Result<Option<peer_owner::Ticket>>
+    where
+        P: htc::Protocol,
+        A: DerefMut<Target = [Slot]>,
+    {
+        self.check_runtime(runtime)?;
+        if self.pending.is_some() || self.unmapped.is_some() {
+            return Err(Error::Latency(peer_owner::Error::Busy));
+        }
+        match runtime.controller.prepare_sawf_latency(
+            &mut self.table,
+            authority,
+            binding,
+            operation,
+        ) {
+            Ok(pending) => {
+                let ticket = pending.ticket();
+                self.pending = Some(pending);
+                let Some(htc::Ticket::SawfLatency(ticket)) = ticket else {
+                    return Err(Error::Latency(peer_owner::Error::Identity));
+                };
+                Ok(Some(ticket))
+            }
+            Err(htc::PrepareError::Ingress(htc_ingress::Error::Transport(
+                transport::Error::NoCredits { .. },
+            ))) => Ok(None),
+            Err(htc::PrepareError::Ingress(error)) => Err(Error::Ingress(error)),
+            Err(htc::PrepareError::Mapping {
+                reason, retirement, ..
+            }) => {
+                self.unmapped = retirement;
+                Err(Error::Kernel(reason))
+            }
+        }
+    }
+
+    /// Retry the original mapped packet on ring backpressure. Only a
+    /// successful CE publication changes the contribution to awaiting.
+    #[inline(never)]
+    pub(crate) fn publish<P, A>(
+        &mut self,
+        runtime: &Runtime<'_, P>,
+        authority: &Authority<A>,
+    ) -> Result<bool>
+    where
+        P: htc::Protocol,
+        A: DerefMut<Target = [Slot]>,
+    {
+        self.check_runtime(runtime)?;
+        let pending = self
+            .pending
+            .as_mut()
+            .ok_or(Error::Latency(peer_owner::Error::Identity))?;
+        let published = runtime
+            .controller
+            .publish_sawf_latency(runtime.hif, pending, &mut self.table, authority)
+            .map_err(Error::Publish)?;
+        if published {
+            self.pending = None;
+        }
+        Ok(published)
+    }
+
+    /// Retire a definitely unpublished original reservation, whether DMA
+    /// mapping failed or the exact mapped command is no longer authorized.
+    #[inline(never)]
+    pub(crate) fn cancel<P: htc::Protocol>(&mut self, runtime: &Runtime<'_, P>) -> Result<()> {
+        self.check_runtime(runtime)?;
+        if let Some(retirement) = self.unmapped.take() {
+            if let Err(failed) = runtime
+                .controller
+                .cancel_sawf_latency_unmapped(&mut self.table, retirement.reservation)
+            {
+                let reason = failed.reason;
+                self.unmapped = Some(failed);
+                return Err(Error::Retirement(reason));
+            }
+        }
+        if let Some(pending) = self.pending.as_mut() {
+            runtime
+                .controller
+                .cancel_sawf_latency(pending, &mut self.table)
+                .map_err(Error::Publish)?;
+            self.pending = None;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn state(&self, policy: PolicyTicket) -> peer_owner::State {
+        self.table.state(policy)
+    }
+
+    /// Supply only independently qualified effect evidence. Shared admission
+    /// remains with the upper authority; no DMA or credit event implies it.
+    pub(crate) fn complete<A: DerefMut<Target = [Slot]>>(
+        &mut self,
+        authority: &Authority<A>,
+        ticket: peer_owner::Ticket,
+        effect: peer_owner::Effect,
+    ) -> Result<()> {
+        self.peers.with_peers(|peers| {
+            self.table
+                .complete(
+                    authority,
+                    peers.ok_or(Error::Latency(peer_owner::Error::Identity))?,
+                    ticket,
+                    effect,
+                )
+                .map_err(Error::Latency)
+        })
+    }
+
+    pub(crate) fn uncertain(&mut self, ticket: peer_owner::Ticket) -> Result<()> {
+        self.table.uncertain(ticket).map_err(Error::Latency)
+    }
+
+    pub(crate) fn close(&mut self) {
+        self.table.close();
+    }
+
+    pub(crate) fn retire_fenced(&mut self, proof: &DevicesDrained<'_>) -> Result<()> {
+        self.table.retire_fenced(proof).map_err(Error::Latency)?;
         self.pending = None;
         self.unmapped = None;
         Ok(())

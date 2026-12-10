@@ -7,6 +7,7 @@
 //! The existing transport and peer owners serialize these operations.
 
 pub mod class_owner;
+pub mod peer_owner;
 
 use crate::{
     peer::{self, Registry, Resolved},

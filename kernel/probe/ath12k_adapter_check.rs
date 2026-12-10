@@ -945,6 +945,64 @@ mod startup_codegen {
         &mut native_sawf::Owner,
         &wireless_ath12k::platform_lifecycle::DevicesDrained<'_>,
     ) -> core::result::Result<(), native_sawf::Error> = native_sawf::Owner::retire_fenced;
+    type ServiceSlots = kernel::alloc::KVVec<wireless_mac80211::service_policy::Slot>;
+    type ServiceAuthority = wireless_mac80211::service_policy::Authority<ServiceSlots>;
+    #[used]
+    static SAWF_LATENCY_NEW: fn(
+        &hif_start::Runtime<'_, ProbeProtocol>,
+        core::num::NonZeroU64,
+        wireless_ath12k::sawf::Qualification,
+        usize,
+    ) -> core::result::Result<native_sawf::LatencyOwner, native_sawf::Error> =
+        native_sawf::LatencyOwner::new::<ProbeProtocol>;
+    #[used]
+    static SAWF_LATENCY_PREPARE: fn(
+        &mut native_sawf::LatencyOwner,
+        &hif_start::Runtime<'_, ProbeProtocol>,
+        &ServiceAuthority,
+        wireless_ath12k::sawf::Binding,
+        wireless_mac80211::service_policy::Operation,
+    ) -> core::result::Result<Option<wireless_ath12k::sawf::peer_owner::Ticket>, native_sawf::Error> =
+        native_sawf::LatencyOwner::prepare::<ProbeProtocol, ServiceSlots>;
+    #[used]
+    static SAWF_LATENCY_PUBLISH: fn(
+        &mut native_sawf::LatencyOwner,
+        &hif_start::Runtime<'_, ProbeProtocol>,
+        &ServiceAuthority,
+    ) -> core::result::Result<bool, native_sawf::Error> =
+        native_sawf::LatencyOwner::publish::<ProbeProtocol, ServiceSlots>;
+    #[used]
+    static SAWF_LATENCY_CANCEL: fn(
+        &mut native_sawf::LatencyOwner,
+        &hif_start::Runtime<'_, ProbeProtocol>,
+    ) -> core::result::Result<(), native_sawf::Error> =
+        native_sawf::LatencyOwner::cancel::<ProbeProtocol>;
+    #[used]
+    static SAWF_LATENCY_STATE: fn(
+        &native_sawf::LatencyOwner,
+        wireless_mac80211::service_policy::Ticket,
+    ) -> wireless_ath12k::sawf::peer_owner::State = native_sawf::LatencyOwner::state;
+    #[used]
+    static SAWF_LATENCY_COMPLETE: fn(
+        &mut native_sawf::LatencyOwner,
+        &ServiceAuthority,
+        wireless_ath12k::sawf::peer_owner::Ticket,
+        wireless_ath12k::sawf::peer_owner::Effect,
+    ) -> core::result::Result<(), native_sawf::Error> =
+        native_sawf::LatencyOwner::complete::<ServiceSlots>;
+    #[used]
+    static SAWF_LATENCY_UNCERTAIN: fn(
+        &mut native_sawf::LatencyOwner,
+        wireless_ath12k::sawf::peer_owner::Ticket,
+    ) -> core::result::Result<(), native_sawf::Error> =
+        native_sawf::LatencyOwner::uncertain;
+    #[used]
+    static SAWF_LATENCY_CLOSE: fn(&mut native_sawf::LatencyOwner) = native_sawf::LatencyOwner::close;
+    #[used]
+    static SAWF_LATENCY_FENCE: fn(
+        &mut native_sawf::LatencyOwner,
+        &wireless_ath12k::platform_lifecycle::DevicesDrained<'_>,
+    ) -> core::result::Result<(), native_sawf::Error> = native_sawf::LatencyOwner::retire_fenced;
     type TwtDialogs = wireless_ath12k::twt_dialog::owner::Dialogs<[wireless_ath12k::twt_dialog::owner::DialogSlot; 2]>;
     type TwtAuthority = wireless_mac80211::twt::Authority<[wireless_mac80211::twt::Slot; 2]>;
     #[used]

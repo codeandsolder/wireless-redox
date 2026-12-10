@@ -13,7 +13,7 @@ use crate::{
     htt, key_program, mgmt_tx, peer,
     qmi_wlan::{Configuration, Route, RouteError},
     regulatory, regulatory_policy,
-    sawf::{self, class_owner as sawf_class},
+    sawf::{self, class_owner as sawf_class, peer_owner as sawf_peer},
     scan, spatial_reuse_control as sr_control, twt_dialog, vdev, wmi, wmi_calibration, wmi_dfs,
     wmi_echo, wmi_init, wmi_key, wmi_mgmt, wmi_peer, wmi_regulatory, wmi_startup, wmi_vdev,
 };
@@ -24,6 +24,10 @@ use core::{
 use twt_dialog::owner as twt_owner;
 use wireless_mac80211::{
     rx_security::Keys,
+    service_policy::{
+        Authority as ServiceAuthority, Operation as ServiceOperation,
+        OperationKind as ServiceOperationKind, Slot as ServiceSlot,
+    },
     twt::{Authority as TwtAuthority, Completion as TwtCompletion, Slot as TwtSlot},
 };
 
@@ -87,6 +91,8 @@ pub enum Error {
     Key(key_program::Error),
     /// The original SoC-wide SAWF class transaction was rejected.
     SawfClass(sawf_class::Error),
+    /// A relative SAWF latency transaction was rejected.
+    SawfLatency(sawf_peer::Error),
     /// The original TWT event stream could not be validated.
     Twt(twt_dialog::Error),
     /// A firmware radar report could not be routed unambiguously.
@@ -449,6 +455,8 @@ pub type DfsOffloadFrame = CommandFrame<20>;
 pub type TwtRadioFrame = CommandFrame<84>;
 /// Encoded original SoC-wide SAWF class create/disable command.
 pub type SawfClassFrame = CommandFrame<{ sawf::CLASS_BYTES + 8 }, sawf_class::Ticket>;
+/// Encoded original relative peer latency command.
+pub type SawfLatencyFrame = CommandFrame<{ sawf::LATENCY_BYTES + 8 }, sawf_peer::Ticket>;
 /// Exact mapped dialog command and CE publication ticket.
 pub type TwtDialogFrame = CommandFrame<{ twt_dialog::MAX_BYTES + 8 }>;
 
@@ -581,7 +589,13 @@ pub(crate) struct Publication {
     capture_invalidated: bool,
     twt_radio: Option<ControlTicket>,
     twt_dialog: Option<TwtCommit>,
-    sawf_class: Option<sawf_class::Ticket>,
+    sawf: Option<SawfTicket>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SawfTicket {
+    Class(sawf_class::Ticket),
+    Latency(sawf_peer::Ticket),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -602,7 +616,7 @@ enum Purpose {
     Peer(peer::Ticket),
     TwtRadio(ControlTicket),
     TwtDialog(ControlTicket),
-    SawfClass(sawf_class::Ticket),
+    Sawf(SawfTicket),
     SpatialReuse {
         vdev_revision: u64,
         rf: bool,
@@ -653,7 +667,16 @@ impl Reservation {
     #[must_use = "cancel or publish with the original class owner"]
     pub const fn sawf_class_ticket(&self) -> Option<sawf_class::Ticket> {
         match self.purpose {
-            Purpose::SawfClass(ticket) => Some(ticket),
+            Purpose::Sawf(SawfTicket::Class(ticket)) => Some(ticket),
+            _ => None,
+        }
+    }
+
+    /// Exact peer latency transaction retaining the original relative owner.
+    #[must_use = "cancel or publish with the original relative owner"]
+    pub const fn sawf_latency_ticket(&self) -> Option<sawf_peer::Ticket> {
+        match self.purpose {
+            Purpose::Sawf(SawfTicket::Latency(ticket)) => Some(ticket),
             _ => None,
         }
     }
@@ -990,7 +1013,7 @@ pub struct Transport {
     twt_prepared: Option<TwtPrepared>,
     twt_armed: Option<ControlTicket>,
     twt_published: Option<twt_owner::Published>,
-    sawf_publication: Option<(sawf_class::Ticket, bool)>,
+    sawf_publication: Option<(SawfTicket, bool)>,
     twt_epoch: Option<NonZeroU64>,
     twt_used: [TwtUse; twt_owner::HANDLES],
     calibration_query: Option<ControlTicket>,
@@ -2722,7 +2745,7 @@ impl Transport {
                 return Err(error);
             }
         };
-        reservation.purpose = Purpose::SawfClass(ticket);
+        reservation.purpose = Purpose::Sawf(SawfTicket::Class(ticket));
         frame[..8].copy_from_slice(&reservation.header.to_wire());
         Ok(Some(CommandFrame {
             frame,
@@ -2754,12 +2777,119 @@ impl Transport {
         }
         self.runtime_radio()?;
         let commit = owner.authorize(ticket).map_err(Error::SawfClass)?;
+        let ticket = SawfTicket::Class(ticket);
         self.sawf_publication = Some((ticket, false));
         let result = submit(self);
         if self.sawf_publication.take() == Some((ticket, true)) {
             commit.commit();
         }
         Ok(result)
+    }
+
+    /// Reserve an original relative peer latency operation and its HTC
+    /// credits together. No raw send is authorized for this command.
+    ///
+    /// # Errors
+    /// Unqualified radio/association, stale shared operation or credits.
+    pub fn prepare_sawf_latency<S, A>(
+        &mut self,
+        owner: &mut sawf_peer::Table<S>,
+        authority: &ServiceAuthority<A>,
+        peers: &mut peer::Registry<'_>,
+        binding: sawf::Binding,
+        operation: ServiceOperation,
+    ) -> Result<SawfLatencyFrame, Error>
+    where
+        S: DerefMut<Target = [sawf_peer::LatencySlot]>,
+        A: DerefMut<Target = [ServiceSlot]>,
+    {
+        if self.lane != Lane::Running || owner.boot() != self.boot {
+            return Err(Error::ControlState);
+        }
+        let ready = self.runtime_radio()?;
+        self.check_sawf_latency_vif(binding.route.spec.vif, operation)?;
+        let endpoint = ready.plan().endpoint();
+        let limit = usize::from(
+            self.binding(endpoint)
+                .ok_or(Error::UnboundEndpoint)?
+                .max_message,
+        );
+        let mut frame = [0; sawf::LATENCY_BYTES + 8];
+        let ticket = owner
+            .prepare(authority, peers, binding, operation, limit, &mut frame[8..])
+            .map_err(Error::SawfLatency)?;
+        let cancellation = owner
+            .cancellation(peers, ticket)
+            .map_err(Error::SawfLatency)?;
+        let mut reservation = match self.reserve(endpoint, sawf::LATENCY_BYTES) {
+            Ok(reservation) => reservation,
+            Err(error) => {
+                cancellation.cancel();
+                return Err(error);
+            }
+        };
+        reservation.purpose = Purpose::Sawf(SawfTicket::Latency(ticket));
+        frame[..8].copy_from_slice(&reservation.header.to_wire());
+        Ok(CommandFrame {
+            frame,
+            reservation,
+            ticket,
+        })
+    }
+
+    /// Retain the exact shared attempt, live peer and relative owner through
+    /// actual CE publication. Credits and DMA completion do not prove an
+    /// installed latency contribution.
+    ///
+    /// # Errors
+    /// Foreign/stale owner, revoked original VIF or nested publication.
+    pub fn publish_sawf_latency<S, A, R>(
+        &mut self,
+        owner: &mut sawf_peer::Table<S>,
+        authority: &ServiceAuthority<A>,
+        peers: &mut peer::Registry<'_>,
+        ticket: sawf_peer::Ticket,
+        submit: impl FnOnce(&mut Self, &mut peer::Registry<'_>) -> R,
+    ) -> Result<R, Error>
+    where
+        S: DerefMut<Target = [sawf_peer::LatencySlot]>,
+        A: DerefMut<Target = [ServiceSlot]>,
+    {
+        if self.lane != Lane::Running
+            || ticket.boot() != self.boot
+            || self.sawf_publication.is_some()
+        {
+            return Err(Error::InvalidReservation);
+        }
+        self.runtime_radio()?;
+        self.check_sawf_latency_vif(
+            owner.target(ticket).map_err(Error::SawfLatency)?,
+            ticket.operation(),
+        )?;
+        let commit = owner
+            .authorize(authority, peers, ticket)
+            .map_err(Error::SawfLatency)?;
+        let ticket = SawfTicket::Latency(ticket);
+        self.sawf_publication = Some((ticket, false));
+        let result = submit(self, peers);
+        if self.sawf_publication.take() == Some((ticket, true)) {
+            commit.commit();
+        }
+        Ok(result)
+    }
+
+    fn check_sawf_latency_vif(
+        &self,
+        target: VifTarget,
+        operation: ServiceOperation,
+    ) -> Result<(), Error> {
+        if operation.kind() == ServiceOperationKind::Install {
+            self.check_management_vif(target)
+        } else {
+            // RF revocation or a stopped VIF must not strand an installed
+            // contribution. Subtraction is control accounting, not RF TX.
+            self.check_peer_vif(target)
+        }
     }
 
     fn check_peer_drain(
@@ -3375,7 +3505,7 @@ impl Transport {
                     || matches!(id.get(), 0x3e001..=0x3e009)
                     || sr_control::owns_command(payload)
                     || wmi_echo::owns(id)
-                    || matches!(id.get(), 0x49001 | 0x49002)
+                    || matches!(id.get(), 0x49001 | 0x49002 | 0x47002)
                     || matches!(
                         id,
                         wmi::MessageId::CAL_VERSION_QUERY
@@ -3479,7 +3609,7 @@ impl Transport {
                 self.validate_monitor(mode, self.monitor_mode().ok_or(Error::LmacNotReady)?)?;
                 Ok(Some(command))
             }
-            (Lane::Running, Purpose::SawfClass(ticket))
+            (Lane::Running, Purpose::Sawf(ticket))
                 if self.sawf_publication == Some((ticket, false)) =>
             {
                 Ok(None)
@@ -3593,7 +3723,7 @@ impl Transport {
                 | Purpose::Peer(_)
                 | Purpose::TwtRadio(_)
                 | Purpose::TwtDialog(_)
-                | Purpose::SawfClass(_)
+                | Purpose::Sawf(_)
                 | Purpose::SpatialReuse { .. },
             ) => Ok(None),
             _ => Err(Error::ControlState),
@@ -3658,7 +3788,7 @@ impl Transport {
             | Purpose::Peer(_)
             | Purpose::TwtRadio(_)
             | Purpose::TwtDialog(_)
-            | Purpose::SawfClass(_)
+            | Purpose::Sawf(_)
             | Purpose::SpatialReuse { .. } => None,
         };
         let state = self.state_mut(reservation.header.endpoint);
@@ -3790,11 +3920,11 @@ impl Transport {
             }
             publication.echo = Some(ticket);
         }
-        if let Purpose::SawfClass(ticket) = reservation.purpose {
-            if publication.sawf_class.is_some() {
+        if let Purpose::Sawf(ticket) = reservation.purpose {
+            if publication.sawf.is_some() {
                 return Err(Error::InvalidReservation);
             }
-            publication.sawf_class = Some(ticket);
+            publication.sawf = Some(ticket);
         }
         if let Purpose::TwtDialog(ticket) = reservation.purpose {
             if publication.twt_dialog.is_some() {
@@ -3838,7 +3968,7 @@ impl Transport {
             state.reserved -= credits;
         }
         self.vdevs.commit_publications(publication.vdevs);
-        if let Some(ticket) = publication.sawf_class {
+        if let Some(ticket) = publication.sawf {
             self.sawf_publication = Some((ticket, true));
         }
         if let Some(dialog) = publication.twt_dialog {
@@ -3882,7 +4012,7 @@ impl Transport {
         if reservation.management_identity().is_some()
             || matches!(
                 reservation.purpose,
-                Purpose::TwtDialog(_) | Purpose::SawfClass(_)
+                Purpose::TwtDialog(_) | Purpose::Sawf(_)
             )
         {
             return Err(RetirementError {
@@ -3903,7 +4033,7 @@ impl Transport {
         reservation: Reservation,
         peers: Option<&mut peer::Registry<'_>>,
     ) -> Result<Option<wmi_key::Receipt>, RetirementError> {
-        if reservation.sawf_class_ticket().is_some() {
+        if matches!(reservation.purpose, Purpose::Sawf(_)) {
             return Err(RetirementError {
                 reason: Error::InvalidReservation,
                 reservation,
@@ -3937,6 +4067,39 @@ impl Transport {
             Err(error) => {
                 return Err(RetirementError {
                     reason: Error::SawfClass(error),
+                    reservation,
+                });
+            }
+        };
+        self.retire(reservation, Retirement::Cancelled, None)?;
+        cancellation.cancel();
+        Ok(())
+    }
+
+    /// Retire the exact original relative and HTC reservations together.
+    ///
+    /// # Errors
+    /// Foreign owner/boot, stale reservation or invalid transport accounting.
+    pub fn cancel_sawf_latency<S>(
+        &mut self,
+        owner: &mut sawf_peer::Table<S>,
+        reservation: Reservation,
+        peers: &mut peer::Registry<'_>,
+    ) -> Result<(), RetirementError>
+    where
+        S: DerefMut<Target = [sawf_peer::LatencySlot]>,
+    {
+        let Some(ticket) = reservation.sawf_latency_ticket() else {
+            return Err(RetirementError {
+                reason: Error::InvalidReservation,
+                reservation,
+            });
+        };
+        let cancellation = match owner.cancellation(peers, ticket) {
+            Ok(cancellation) => cancellation,
+            Err(error) => {
+                return Err(RetirementError {
+                    reason: Error::SawfLatency(error),
                     reservation,
                 });
             }

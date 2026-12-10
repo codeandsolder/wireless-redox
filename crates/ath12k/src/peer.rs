@@ -269,6 +269,7 @@ struct Link {
     phase: Phase,
     delete_ack: bool,
     associated: bool,
+    sawf_latency: u8,
     serial: u64,
     pending: Option<Pending>,
 }
@@ -319,6 +320,18 @@ impl Link {
         self.pending
             .filter(|pending| pending.operation == ticket.operation)
             .ok_or(Error::WrongOperation)
+    }
+}
+
+// A prepared terminal dependency retirement borrows the exact link mask
+// until the owning SAWF transaction and transport reservation retire.
+pub(crate) struct LatencyRelease<'a> {
+    mask: &'a mut u8,
+    bit: u8,
+}
+impl LatencyRelease<'_> {
+    pub(crate) const fn commit(self) {
+        *self.mask &= !self.bit;
     }
 }
 
@@ -1105,6 +1118,7 @@ impl<'a> Registry<'a> {
             phase: Phase::Reserved,
             delete_ack: false,
             associated: false,
+            sawf_latency: 0,
             serial: 0,
             pending: None,
         });
@@ -1298,7 +1312,7 @@ impl<'a> Registry<'a> {
         if !matches!(link.phase, Phase::Mapped | Phase::Live) || station.deleting {
             return Err(Error::WrongPhase);
         }
-        if link.pending.is_some() {
+        if link.pending.is_some() || link.sawf_latency != 0 {
             return Err(Error::Busy);
         }
         let dependencies = self.association_dependencies(link, station, parameters)?;
@@ -1693,6 +1707,48 @@ impl<'a> Registry<'a> {
         Ok(())
     }
 
+    pub(crate) fn retain_sawf_latency(
+        &mut self,
+        route: Resolved,
+        tid: wireless_ieee80211::qos::Tid,
+        revision: u64,
+    ) -> Result<(), Error> {
+        if self.live_link(route.link)? != route
+            || self.tx_revision(route.link)? != revision
+            || !self.associated(route.link)?
+            || tid.get() >= 8
+        {
+            return Err(Error::WrongPhase);
+        }
+        let bit = 1u8 << tid.get();
+        let link = self.link_mut(route.link)?;
+        if link.sawf_latency & bit != 0 {
+            return Err(Error::Busy);
+        }
+        link.sawf_latency |= bit;
+        Ok(())
+    }
+
+    pub(crate) fn release_sawf_latency(
+        &mut self,
+        id: LinkId,
+        tid: wireless_ieee80211::qos::Tid,
+        revision: u64,
+    ) -> Result<LatencyRelease<'_>, Error> {
+        let link = self.link_mut(id)?;
+        if tid.get() >= 8 || link.serial != revision {
+            return Err(Error::WrongOperation);
+        }
+        let bit = 1u8 << tid.get();
+        if link.sawf_latency & bit == 0 {
+            return Err(Error::WrongOperation);
+        }
+        Ok(LatencyRelease {
+            mask: &mut link.sawf_latency,
+            bit,
+        })
+    }
+
     /// Last reserved control-operation serial for the exact live link.
     /// A reassociation or pending lifecycle operation invalidates old
     /// transmit evidence, even if the numeric firmware mapping is unchanged.
@@ -1892,7 +1948,7 @@ impl<'a> Registry<'a> {
         };
         for slot in slots.iter().flatten() {
             let link = self.links[index(*slot)].0.ok_or(Error::UnknownLink)?;
-            if link.phase != Phase::Live || !self.associated(link.id)? {
+            if link.phase != Phase::Live || link.sawf_latency != 0 || !self.associated(link.id)? {
                 return Err(Error::Busy);
             }
             if link.serial == u64::MAX {
@@ -2171,7 +2227,10 @@ impl<'a> Registry<'a> {
         if !matches!(link.phase, Phase::Live | Phase::Mapped) {
             return Err(Error::WrongPhase);
         }
-        if link.pending.is_some() || self.partner_referenced(station, link.spec.hardware_link) {
+        if link.pending.is_some()
+            || link.sawf_latency != 0
+            || self.partner_referenced(station, link.spec.hardware_link)
+        {
             return Err(Error::Busy);
         }
         if let Some(link) = self.links[index(id.slot)].0.as_mut() {
@@ -2272,6 +2331,7 @@ impl<'a> Registry<'a> {
     pub fn retire_link_drained(&mut self, id: LinkId) -> Result<(), Error> {
         let link = *self.link(id)?;
         if link.pending.is_some()
+            || link.sawf_latency != 0
             || (link.phase != Phase::Reserved
                 && !(link.phase == Phase::Unmapped && link.delete_ack))
         {
@@ -2375,11 +2435,18 @@ impl<'a> Registry<'a> {
     /// Rejects a stale station identity or an active migration. The
     /// migration owner must resolve or physically retire it before deletion.
     pub fn begin_station_delete(&mut self, id: StationId) -> Result<(), Error> {
-        let station = self.station_mut(id)?;
-        if station.migration.is_some() {
+        let station = self.station(id)?;
+        if station.migration.is_some()
+            || station.links.iter().flatten().any(|slot| {
+                self.links[index(*slot)]
+                    .0
+                    .as_ref()
+                    .is_some_and(|link| link.sawf_latency != 0)
+            })
+        {
             return Err(Error::Busy);
         }
-        station.deleting = true;
+        self.station_mut(id)?.deleting = true;
         Ok(())
     }
 

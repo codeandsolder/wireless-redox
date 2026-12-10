@@ -27,11 +27,15 @@ use wireless_ath12k::{
     htc::{Endpoint, Service},
     htc_ingress::{self, Event, Ingress},
     htt, key_program, mgmt_tx, peer, qmi_session, regulatory, regulatory_policy, ring_io,
-    sawf::{self, class_owner as sawf_class},
+    sawf::{self, class_owner as sawf_class, peer_owner as sawf_peer},
     scan,
     transport::{self, BootIdentity, ControlTicket, Reservation, RetirementError, VifTarget},
     twt_dialog::owner as twt_owner,
     vdev, wmi_echo, wmi_key, wmi_regulatory, wmi_vdev,
+};
+
+use wireless_mac80211::service_policy::{
+    Authority as ServiceAuthority, Operation as ServiceOperation, Slot as ServiceSlot,
 };
 
 use super::{
@@ -141,6 +145,7 @@ pub(crate) enum Ticket {
     TwtRadio(ControlTicket),
     TwtDialog(ControlTicket),
     SawfClass(sawf_class::Ticket),
+    SawfLatency(sawf_peer::Ticket),
 }
 
 /// A unique mapped but unpublished HTC packet, with the original credit
@@ -1637,6 +1642,137 @@ impl<P: Protocol> Controller<P> {
             .ingress
             .lock()
             .cancel_sawf_class(owner, reservation)
+    }
+
+    /// Map a relative latency command from its exact shared attempt and
+    /// retain the original registry dependency across DMA mapping.
+    pub(crate) fn prepare_sawf_latency<S, A>(
+        &self,
+        owner: &mut sawf_peer::Table<S>,
+        authority: &ServiceAuthority<A>,
+        binding: sawf::Binding,
+        operation: ServiceOperation,
+    ) -> core::result::Result<Pending, PrepareError>
+    where
+        S: DerefMut<Target = [sawf_peer::LatencySlot]>,
+        A: DerefMut<Target = [ServiceSlot]>,
+    {
+        let (pipe, frame) = self.shared.peers.with_peers(|peers| {
+            let peers = peers.ok_or(transport::Error::PeerRegistryRequired)?;
+            let mut ingress = self.shared.ingress.lock();
+            self.admission()?;
+            let transport = ingress.transport_mut()?;
+            let ready = transport
+                .radio_ready()
+                .ok_or(transport::Error::RadioNotReady)?;
+            let pipe = transport
+                .binding(ready.plan().endpoint())
+                .ok_or(transport::Error::UnboundEndpoint)?
+                .tx_pipe;
+            Ok::<_, PrepareError>((
+                pipe,
+                transport.prepare_sawf_latency(owner, authority, peers, binding, operation)?,
+            ))
+        })?;
+        let ticket = frame.ticket();
+        let mapped = self.map(frame.bytes());
+        self.finish_mapping_with(
+            pipe,
+            Some(Ticket::SawfLatency(ticket)),
+            frame.into_reservation(),
+            mapped,
+            |reservation| {
+                self.cancel_sawf_latency_unmapped(owner, reservation)
+                    .map(|()| None)
+            },
+        )
+    }
+
+    /// Keep the exact relative contribution, shared policy attempt, peer
+    /// registry and transport mutually serialized through real CE commit.
+    pub(crate) fn publish_sawf_latency<S, A>(
+        &self,
+        hif: &Hif<Self>,
+        pending: &mut Pending,
+        owner: &mut sawf_peer::Table<S>,
+        authority: &ServiceAuthority<A>,
+    ) -> core::result::Result<bool, PublishError>
+    where
+        S: DerefMut<Target = [sawf_peer::LatencySlot]>,
+        A: DerefMut<Target = [ServiceSlot]>,
+    {
+        if pending.identity.boot != self.shared.boot {
+            return Err(PublishError::WrongBoot);
+        }
+        if pending.send.is_none() {
+            return Err(PublishError::AlreadyPublished);
+        }
+        let Some(Ticket::SawfLatency(ticket)) = pending.ticket else {
+            return Err(PublishError::Ingress(htc_ingress::Error::Transport(
+                transport::Error::InvalidReservation,
+            )));
+        };
+        self.shared.peers.with_peers(|peers| {
+            let peers = peers.ok_or(PublishError::Ingress(htc_ingress::Error::Transport(
+                transport::Error::PeerRegistryRequired,
+            )))?;
+            let mut ingress = self.shared.ingress.lock();
+            self.admission().map_err(PublishError::Ingress)?;
+            let transport = ingress.transport_mut().map_err(PublishError::Ingress)?;
+            transport
+                .publish_sawf_latency(owner, authority, peers, ticket, |transport, peers| {
+                    hif.submit(
+                        pending.identity,
+                        transport,
+                        core::slice::from_mut(&mut pending.send),
+                        Some(peers),
+                    )
+                    .map(|count| count != 0)
+                    .map_err(PublishError::Ring)
+                })
+                .map_err(|error| PublishError::Ingress(htc_ingress::Error::Transport(error)))?
+        })
+    }
+
+    /// Cancel an unpublished mapped relative command without subtracting
+    /// any previously established contribution.
+    pub(crate) fn cancel_sawf_latency<S>(
+        &self,
+        pending: &mut Pending,
+        owner: &mut sawf_peer::Table<S>,
+    ) -> core::result::Result<(), PublishError>
+    where
+        S: DerefMut<Target = [sawf_peer::LatencySlot]>,
+    {
+        self.cancel_with(pending, |reservation| {
+            self.cancel_sawf_latency_unmapped(owner, reservation)
+                .map(|()| None)
+        })
+        .map(|_| ())
+    }
+
+    /// Retire the exact original registry, latency and credit reservations,
+    /// including after transport admission closes.
+    pub(crate) fn cancel_sawf_latency_unmapped<S>(
+        &self,
+        owner: &mut sawf_peer::Table<S>,
+        reservation: Reservation,
+    ) -> core::result::Result<(), RetirementError>
+    where
+        S: DerefMut<Target = [sawf_peer::LatencySlot]>,
+    {
+        self.shared.peers.with_peers(|peers| {
+            let Some(peers) = peers else {
+                return Err(RetirementError {
+                    reason: transport::Error::PeerRegistryRequired,
+                    reservation,
+                });
+            };
+            self.shared
+                .ingress
+                .lock()
+                .cancel_sawf_latency(owner, reservation, peers)
+        })
     }
 
     /// Reserve service credits and map the full encoded HTC frame outside

@@ -5385,3 +5385,201 @@ fn sawf_class_transport_preserves_credits_and_class_owner_until_real_doorbell() 
         Ok(())
     })
 }
+
+#[test]
+fn sawf_relative_latency_owns_exact_peer_and_shared_attempt_until_actual_effect()
+-> Result<(), String> {
+    use wireless_ath12k::{
+        peer,
+        platform_lifecycle::{Inventory, MAX_DEVICES},
+        sawf::peer_owner::{Effect, Error, LatencySlot, State, Table},
+        wmi_assoc::Association,
+    };
+    use wireless_mac80211::service_policy::{Contract, Install, Removal, Targets};
+    with_peer_registry(|peers| {
+        let (mut transport, endpoint) = vdev_runtime()?;
+        let binding = sawf_associated_binding(&mut transport, peers, endpoint)?;
+        publish_vdev_start(&mut transport, binding.route.spec.vif, endpoint)?;
+        let link = binding.route.link;
+        let (mut authority, install) = sawf_fixture::admit(binding)?;
+        let mut boots = [None; MAX_DEVICES];
+        boots[0] = Some(PIPE.boot);
+        let mut table = check(Table::new(
+            NonZeroU64::MIN,
+            sawf_fixture::qualification(PIPE.boot)?,
+            check(Inventory::new(&boots))?,
+            (0..4).map(|_| LatencySlot::default()).collect::<Vec<_>>(),
+        ))?;
+        let policy = install.ticket();
+        assert_eq!(
+            transport.prepare(endpoint, &0x47002u32.to_le_bytes()).err(),
+            Some(transport::Error::ControlState)
+        );
+        let before = transport.available(endpoint);
+        let first =
+            check(transport.prepare_sawf_latency(&mut table, &authority, peers, binding, install))?;
+        let first_ticket = first.ticket();
+        assert_eq!(table.state(policy), State::Prepared);
+        assert!(table.blocks_peer(link));
+        assert!(table.blocks_vif(binding.route.spec.vif));
+        assert_eq!(peers.begin_delete(link), Err(peer::Error::Busy));
+        assert_eq!(
+            peers.begin_station_delete(binding.route.station),
+            Err(peer::Error::Busy)
+        );
+        assert_eq!(
+            table.complete(
+                &authority,
+                peers,
+                first_ticket,
+                Effect::Added(sawf_fixture::target()?)
+            ),
+            Err(Error::Busy)
+        );
+        let reservation = transport
+            .cancel(first.into_reservation(), Some(peers))
+            .err()
+            .ok_or("generic cancellation")?
+            .reservation;
+        check(transport.cancel_sawf_latency(&mut table, reservation, peers))?;
+        assert_eq!(transport.available(endpoint), before);
+        assert_eq!(table.state(policy), State::Absent);
+        assert!(!table.blocks_peer(link));
+        let reassociate = check(peers.prepare_associate(
+            link,
+            &Association {
+                nss: 1,
+                new_assoc: false,
+                ..Association::default()
+            },
+            &mut [0; wireless_ath12k::wmi_assoc::MAX_BYTES],
+        ))?;
+        check(peers.cancel(reassociate.ticket()))?;
+
+        let add =
+            check(transport.prepare_sawf_latency(&mut table, &authority, peers, binding, install))?;
+        let ticket = add.ticket();
+        assert_ne!(ticket, first_ticket);
+        assert_eq!(&add.bytes()[8..12], &0x47002u32.to_le_bytes());
+        assert_eq!(
+            &add.bytes()[36..48],
+            &[10, 0, 0, 0, 0xdc, 5, 0, 0, 25, 0, 0, 0]
+        );
+        assert_eq!(
+            table.complete(&authority, peers, first_ticket, Effect::Unchanged),
+            Err(Error::Identity)
+        );
+        let backend = Backend::default();
+        let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+        let mut tx = check(Tx::new(&mut Some((
+            initialize(HTC_PIPE)?.tx.ok_or("source")?,
+            backend.clone(),
+            &mut slots,
+        ))))?;
+        let length = check(u16::try_from(add.bytes().len()))?;
+        let mut pending = [Some(ce_owner::HtcSend {
+            buffer: buffer(1, length)?.ok_or("buffer")?,
+            reservation: add.into_reservation(),
+        })];
+        let credits = transport.reserved(endpoint);
+        assert!(
+            tx.submit_htc(HTC_PIPE, &mut transport, &mut pending, Some(peers))
+                .is_err()
+        );
+        backend.0.borrow_mut().fail_at = Some(0);
+        let failed = check(transport.publish_sawf_latency(
+            &mut table,
+            &authority,
+            peers,
+            ticket,
+            |transport, peers| tx.submit_htc(HTC_PIPE, transport, &mut pending, Some(peers)),
+        ))?;
+        assert_eq!(failed, Err(IoError::Io("write")));
+        assert_eq!(transport.reserved(endpoint), credits);
+        assert_eq!(table.state(policy), State::Prepared);
+        backend.0.borrow_mut().fail_at = None;
+        let submitted = check(transport.publish_sawf_latency(
+            &mut table,
+            &authority,
+            peers,
+            ticket,
+            |transport, peers| tx.submit_htc(HTC_PIPE, transport, &mut pending, Some(peers)),
+        ))?;
+        assert_eq!(check(submitted)?, 1);
+        assert_eq!(table.state(policy), State::Awaiting);
+        assert_eq!(transport.reserved(endpoint), 0);
+        assert_eq!(peers.begin_delete(link), Err(peer::Error::Busy));
+        assert_eq!(sawf_fixture::entry(&authority, install)?.accepted, None);
+        let actual = Contract::new(
+            NonZeroU64::MIN.saturating_add(1_999_999),
+            Targets {
+                minimum_bps: 2_000_000,
+                interval_us: Some(sawf_fixture::nz(15_000)?),
+                burst_bytes: Some(sawf_fixture::nz(2000)?),
+                delay_us: Some(sawf_fixture::nz(30_000)?),
+            },
+        )
+        .ok_or("actual contribution")?;
+        check(table.complete(&authority, peers, ticket, Effect::Added(actual)))?;
+        assert_eq!(table.state(policy), State::Installed(actual));
+        // Other programming owners can establish a different aggregate
+        // acceptance. Removal must use the original latency contribution.
+        check(authority.finish_install(
+            install,
+            Install::Accepted(sawf_fixture::target()?),
+            sawf_fixture::stamp(100_001),
+        ))?;
+        let remove = check(authority.remove(policy, sawf_fixture::stamp(100_002)))?;
+        let sub =
+            check(transport.prepare_sawf_latency(&mut table, &authority, peers, binding, remove))?;
+        let sub_ticket = sub.ticket();
+        assert_eq!(
+            &sub.bytes()[36..48],
+            &[15, 0, 0, 0, 0xd0, 7, 0, 0, 30, 0, 0, 0]
+        );
+        assert_eq!(&sub.bytes()[52..60], &[0xd0, 7, 0, 0, 5, 0x2a, 0x10, 0]);
+        check(transport.cancel_sawf_latency(&mut table, sub.into_reservation(), peers))?;
+        assert_eq!(table.state(policy), State::Installed(actual));
+        check(authority.finish_remove(remove, Removal::Rejected, sawf_fixture::stamp(100_003)))?;
+        let remove_again = check(authority.remove(policy, sawf_fixture::stamp(100_004)))?;
+        assert_eq!(
+            transport
+                .prepare_sawf_latency(&mut table, &authority, peers, binding, remove)
+                .err(),
+            Some(transport::Error::SawfLatency(Error::Policy(
+                wireless_mac80211::service_policy::Error::Stale
+            )))
+        );
+        let sub = check(transport.prepare_sawf_latency(
+            &mut table,
+            &authority,
+            peers,
+            binding,
+            remove_again,
+        ))?;
+        let ticket = sub.ticket();
+        assert_ne!(ticket, sub_ticket);
+        let length = check(u16::try_from(sub.bytes().len()))?;
+        let mut pending = [Some(ce_owner::HtcSend {
+            buffer: buffer(2, length)?.ok_or("buffer")?,
+            reservation: sub.into_reservation(),
+        })];
+        let result = check(transport.publish_sawf_latency(
+            &mut table,
+            &authority,
+            peers,
+            ticket,
+            |transport, peers| tx.submit_htc(HTC_PIPE, transport, &mut pending, Some(peers)),
+        ))?;
+        assert_eq!(check(result)?, 1);
+        check(table.complete(&authority, peers, ticket, Effect::Removed))?;
+        assert_eq!(table.state(policy), State::Absent);
+        check(authority.finish_remove(
+            remove_again,
+            Removal::Removed,
+            sawf_fixture::stamp(100_005),
+        ))?;
+        check(peers.begin_delete(link))?;
+        Ok(())
+    })
+}

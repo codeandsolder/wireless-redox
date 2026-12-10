@@ -472,6 +472,20 @@ impl<S: DerefMut<Target = [Slot]>> Authority<S> {
         Ok(self.entry(ticket)?.view())
     }
 
+    /// Inspect a still-pending programming operation, including its exact
+    /// attempt. A contract ticket alone cannot authorize an old retry.
+    ///
+    /// # Errors
+    /// Foreign, completed or superseded operation.
+    pub fn operation_view(&self, operation: Operation) -> Result<EntryView, Error> {
+        let phase = match operation.kind {
+            OperationKind::Install => Phase::Installing,
+            OperationKind::Remove => Phase::Removing,
+        };
+        self.operation(operation, phase, operation.kind)?;
+        self.view(operation.ticket)
+    }
+
     /// Request cancellation/removal from the actual owner. A pending
     /// installation must first resolve, or be retired by a proven fence.
     ///
