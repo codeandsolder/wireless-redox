@@ -5,10 +5,11 @@
 //! The shared TTLM authority validates and resolves every advertised map and
 //! clock transition. This module does not own TX, BA, beacon or RF admission.
 
-use core::num::NonZeroU16;
+use core::num::{NonZeroU16, NonZeroU64};
 
 use crate::{
-    transport::VifTarget,
+    platform_lifecycle::DevicesDrained,
+    transport::{ControlTicket, VifTarget},
     wmi::{Message, Tag},
 };
 use wireless_mac80211::tid_link::{
@@ -42,6 +43,8 @@ pub enum Error {
     State,
     /// The required observations are not complete.
     Evidence,
+    /// The owner has exhausted its non-repeating reservation identities.
+    Exhausted,
     /// Shared TTLM authority rejected the advertisement or transition.
     Mapping(tid_link::Error),
 }
@@ -613,6 +616,44 @@ impl Report {
     }
 }
 
+/// Original AP timer report resolved by the WMI transport while the
+/// original VDEV incarnation is still known.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RoutedReport {
+    target: VifTarget,
+    report: Report,
+    stamp: ControlTicket,
+    vdev_revision: u64,
+}
+
+impl RoutedReport {
+    pub(crate) const fn new(
+        target: VifTarget,
+        report: Report,
+        stamp: ControlTicket,
+        vdev_revision: u64,
+    ) -> Self {
+        Self {
+            target,
+            report,
+            stamp,
+            vdev_revision,
+        }
+    }
+
+    /// Exact AP incarnation at original ingress.
+    #[must_use]
+    pub const fn target(self) -> VifTarget {
+        self.target
+    }
+
+    /// Validated firmware timer status and raw TSF.
+    #[must_use]
+    pub const fn report(self) -> Report {
+        self.report
+    }
+}
+
 /// Qualified timer observation.
 ///
 /// Expected-duration expiry has no firmware TSF or transaction serial;
@@ -633,6 +674,45 @@ pub enum Observation {
     },
 }
 
+impl Observation {
+    /// Decode the original WMI timer event, attaching independently qualified
+    /// expiry evidence only to the status that lacks a firmware TSF.
+    ///
+    /// # Errors
+    /// Malformed event, absent expiry attribution, or an attribution on a
+    /// switch report. This does not infer a deadline from arrival time.
+    pub fn decode(message: Message<'_>, expiry: Option<BssTime>) -> Result<Self, Error> {
+        Self::from_report(Report::parse(message)?, expiry)
+    }
+
+    const fn from_report(report: Report, expiry: Option<BssTime>) -> Result<Self, Error> {
+        match (report.status, expiry) {
+            (Status::Expired, Some(deadline)) => Ok(Self::Expiry { report, deadline }),
+            (Status::SwitchTime | Status::Switched, None) => Ok(Self::Switch(report)),
+            _ => Err(Error::Evidence),
+        }
+    }
+}
+
+// The wire event can identify only an original VIF and raw switch token.
+// The full topology/clock proof is validated at reservation; keep its
+// authoritative shared revision and the compact immutable ingress keys.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct EventRoute {
+    vif: VifTarget,
+    switch_token: Option<u32>,
+    // Original transport sequence floor and acknowledged VDEV revision.
+    // The host stamp never substitutes for the external producer fence.
+    ingress: Option<IngressArm>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct IngressArm {
+    stamp: ControlTicket,
+    vdev_revision: u64,
+    last: u64,
+}
+
 // Observed progress on one original route.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum SwitchProgress {
@@ -649,9 +729,39 @@ struct Evidence {
     future_expired: bool,
 }
 
+// The request is a short-lived view of the AP owner's topology and beacon.
+// Keep only the inputs needed to revalidate and publish shared intent.
 #[derive(Debug)]
-struct Pending<'a> {
-    request: Request<'a>,
+enum Elements {
+    Empty,
+    One([Element; 1]),
+    Two([Element; 2]),
+}
+
+impl Elements {
+    const fn new(elements: &[Element]) -> Result<Self, Error> {
+        match elements {
+            [] => Ok(Self::Empty),
+            [one] => Ok(Self::One([*one])),
+            [one, two] => Ok(Self::Two([*one, *two])),
+            _ => Err(Error::Geometry),
+        }
+    }
+
+    const fn as_slice(&self) -> &[Element] {
+        match self {
+            Self::Empty => &[],
+            Self::One(one) => one,
+            Self::Two(two) => two,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Pending {
+    beacon: BssTime,
+    elements: Elements,
+    route_count: usize,
     before: Revision,
     published: bool,
     // Preserve the original timer schedule, not a second copy of the
@@ -685,7 +795,7 @@ fn current_expiry_expected(
     }
 }
 
-impl Pending<'_> {
+impl Pending {
     fn current_expiry_expected(&self) -> Result<bool, Error> {
         current_expiry_expected(self.original_expiry, self.original_switch)
     }
@@ -701,9 +811,86 @@ impl Pending<'_> {
     }
 
     fn all(&self, test: impl Fn(&Evidence) -> bool) -> bool {
-        self.evidence[..self.request.bindings.len()]
-            .iter()
-            .all(test)
+        self.evidence[..self.route_count].iter().all(test)
+    }
+}
+
+/// Exact host-side reservation of a command and its original ingress lifetime.
+///
+/// The firmware event does not contain this ticket. The original owner must
+/// capture it at serialized ingress, before any deferred dispatch. A slot
+/// must live for the complete AP incarnation, not be reconstructed while
+/// a callback or fence from that incarnation can still arrive.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Ticket {
+    target: VifTarget,
+    before: Revision,
+    sequence: NonZeroU64,
+}
+
+impl Ticket {
+    /// Original command route, including the boot and VIF incarnation.
+    #[must_use]
+    pub const fn target(self) -> VifTarget {
+        self.target
+    }
+}
+
+/// Encoded reservation; the exact ticket travels with the publication owner.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Prepared {
+    /// Original reservation.
+    pub ticket: Ticket,
+    /// Number of initialized command bytes.
+    pub bytes: usize,
+}
+
+#[derive(Debug)]
+struct CommandBytes {
+    bytes: [u8; MAX_BYTES],
+    len: usize,
+}
+
+impl Default for CommandBytes {
+    fn default() -> Self {
+        Self {
+            bytes: [0; MAX_BYTES],
+            len: 0,
+        }
+    }
+}
+
+/// Exact command/authority validation held across original CE publication.
+///
+/// The caller must use the actual mapped payload and original route, retain
+/// the AP serialization, and call `published` only after the actual command
+/// publication. Dropping this guard is not a publication receipt or a fence.
+#[derive(Debug)]
+#[must_use = "retain through original CE publication or reconcile the reservation"]
+pub struct Publication<'a> {
+    slot: &'a mut Slot,
+    authority: &'a mut Authority,
+}
+
+impl Publication<'_> {
+    /// Record the actual doorbell publication and install the original intent.
+    ///
+    /// # Errors
+    /// An unexpected shared-authority failure requires abort/fence and
+    /// reconciliation; no packet admission follows from this receipt.
+    pub fn published(self) -> Result<Revision, Error> {
+        let pending = self.slot.pending.as_mut().ok_or(Error::State)?;
+        self.slot.transport_reserved = None;
+        let result = self
+            .authority
+            .advertise(pending.beacon, pending.elements.as_slice())
+            .map_err(Error::from);
+        if result.is_ok() {
+            pending.published = true;
+        } else {
+            self.slot.invalidate();
+        }
+        result
     }
 }
 
@@ -715,83 +902,342 @@ impl Pending<'_> {
 /// stream; no new transaction may reuse an unretired stream. The timer event
 /// does not confirm immediate map programming or disabled-link side effects.
 #[derive(Debug, Default)]
-pub struct Slot<'a> {
-    pending: Option<Pending<'a>>,
+pub struct Slot {
+    // Fixed-capacity storage avoids borrowing caller-owned topology across
+    // asynchronous transport publication and timer ingress.
+    routes: [Option<EventRoute>; MAX_LINKS],
+    pending: Option<Pending>,
     current: Option<Advertisement>,
-    draining: bool,
+    active: Option<Ticket>,
+    sequence: u64,
+    command: CommandBytes,
+    transport_reserved: Option<ControlTicket>,
 }
 
-impl<'a> Slot<'a> {
+impl Slot {
     /// Reserve and encode before command publication, without changing TTLM.
     /// # Errors
-    /// Busy slot, invalid advertisement, ambiguous timer order or short output.
+    /// Busy slot, exhausted identity space, invalid advertisement, ambiguous
+    /// timer order or short output.
     pub fn begin(
         &mut self,
         authority: &Authority,
-        request: Request<'a>,
+        request: Request<'_>,
         out: &mut [u8],
-    ) -> Result<usize, Error> {
-        if self.pending.is_some() || self.draining {
+    ) -> Result<Prepared, Error> {
+        if self.active.is_some() {
             return Err(Error::Busy);
         }
-        let after = authority.preview_advertisement(request.beacon, request.elements)?;
-        current_expiry_expected(after.expiry, after.planned.map(|planned| planned.switch))?;
-        let size = encode_snapshot(request, &after, out)?;
-        let pending = Pending {
-            request,
+        let sequence = self
+            .sequence
+            .checked_add(1)
+            .and_then(NonZeroU64::new)
+            .ok_or(Error::Exhausted)?;
+        let ticket = Ticket {
+            target: request.target,
             before: authority.revision(),
+            sequence,
+        };
+        let after = authority.preview_advertisement(request.beacon, request.elements)?;
+        self.install_reservation(ticket, request, &after, out)
+    }
+
+    // Keep owned pending-state construction out of the preview frame on ARM64.
+    #[inline(never)]
+    fn install_reservation(
+        &mut self,
+        ticket: Ticket,
+        request: Request<'_>,
+        after: &Advertisement,
+        out: &mut [u8],
+    ) -> Result<Prepared, Error> {
+        current_expiry_expected(after.expiry, after.planned.map(|planned| planned.switch))?;
+        let elements = Elements::new(request.elements)?;
+        let size = encode_snapshot(request, after, out)?;
+        self.command.bytes[..size].copy_from_slice(&out[..size]);
+        self.command.len = size;
+        self.routes.fill(None);
+        for (destination, source) in self.routes.iter_mut().zip(request.bindings) {
+            *destination = Some(EventRoute {
+                vif: source.vif,
+                switch_token: source.switch_token,
+                ingress: None,
+            });
+        }
+        let pending = Pending {
+            beacon: request.beacon,
+            elements,
+            route_count: request.bindings.len(),
+            before: ticket.before,
             published: false,
             original_expiry: after.expiry,
             original_switch: after.planned.map(|planned| planned.switch),
             original_future_expiry: after.planned.and_then(|planned| planned.expiry),
             evidence: [Evidence::default(); MAX_LINKS],
         };
-        self.current = Some(after);
+        self.current = Some(*after);
         self.pending = Some(pending);
-        Ok(size)
+        self.active = Some(ticket);
+        self.sequence = ticket.sequence.get();
+        Ok(Prepared {
+            ticket,
+            bytes: size,
+        })
     }
 
-    /// Record actual command publication under the same AP serialization,
-    /// and install the exact intended advertisement in the shared authority.
+    fn require(&self, ticket: Ticket) -> Result<(), Error> {
+        if self.active != Some(ticket) {
+            return Err(Error::Identity);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn arm_route(
+        &mut self,
+        ticket: Ticket,
+        target: VifTarget,
+        stamp: ControlTicket,
+        vdev_revision: u64,
+    ) -> Result<(), Error> {
+        self.require(ticket)?;
+        if self.transport_reserved.is_some()
+            || self
+                .pending
+                .as_ref()
+                .is_none_or(|pending| pending.published)
+        {
+            return Err(Error::Busy);
+        }
+        let route = self
+            .routes
+            .iter_mut()
+            .flatten()
+            .find(|route| route.vif == target)
+            .ok_or(Error::Identity)?;
+        if stamp.boot() != target.radio.boot || route.ingress.is_some() {
+            return Err(Error::Identity);
+        }
+        route.ingress = Some(IngressArm {
+            stamp,
+            vdev_revision,
+            last: stamp.sequence(),
+        });
+        Ok(())
+    }
+
+    pub(crate) fn validate_transport_reservation(
+        &self,
+        ticket: Ticket,
+        payload: &[u8],
+        source_revision: u64,
+    ) -> Result<(), Error> {
+        self.require(ticket)?;
+        if self.transport_reserved.is_some() {
+            return Err(Error::Busy);
+        }
+        let pending = self.pending.as_ref().ok_or(Error::State)?;
+        if pending.published {
+            return Err(Error::State);
+        }
+        if self.routes.iter().flatten().any(|route| {
+            route.ingress.is_none_or(|arm| {
+                route.vif == ticket.target && arm.vdev_revision != source_revision
+            })
+        }) {
+            return Err(Error::Identity);
+        }
+        if payload != &self.command.bytes[..self.command.len] {
+            return Err(Error::Wire);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn transport_payload(&self, ticket: ControlTicket) -> Result<&[u8], Error> {
+        if !self.owns_transport(ticket) {
+            return Err(Error::Identity);
+        }
+        let pending = self.pending.as_ref().ok_or(Error::State)?;
+        if pending.published {
+            return Err(Error::State);
+        }
+        Ok(&self.command.bytes[..self.command.len])
+    }
+
+    pub(crate) const fn reserve_transport(&mut self, ticket: ControlTicket) {
+        self.transport_reserved = Some(ticket);
+    }
+
+    pub(crate) fn owns_transport(&self, ticket: ControlTicket) -> bool {
+        self.transport_reserved == Some(ticket) && self.active.is_some()
+    }
+
+    pub(crate) const fn cancel_transport(&mut self) {
+        self.transport_reserved = None;
+    }
+
+    /// Validate the exact mapped command and original route before CE
+    /// publication. The exclusive guard holds the same AP authority and
+    /// transaction until the actual publication transition.
     ///
-    /// An error after possible publication requires abort/fence and external
-    /// reconciliation; never reopen traffic based on a publication receipt.
     /// # Errors
-    /// Missing reservation, duplicate publication or stale shared intent.
-    pub fn published(&mut self, authority: &mut Authority) -> Result<Revision, Error> {
-        let pending = self.pending.as_mut().ok_or(Error::State)?;
+    /// Foreign reservation or route, changed/truncated payload, already
+    /// published state or stale shared intent. A stale shared intent
+    /// invalidates the reservation and retains its ingress fence requirement.
+    pub fn publication<'a>(
+        &'a mut self,
+        ticket: Ticket,
+        authority: &'a mut Authority,
+        target: VifTarget,
+        payload: &[u8],
+    ) -> Result<Publication<'a>, Error> {
+        self.require(ticket)?;
+        if target != ticket.target {
+            return Err(Error::Identity);
+        }
+        if self.transport_reserved.is_some()
+            || self
+                .routes
+                .iter()
+                .flatten()
+                .any(|route| route.ingress.is_some())
+        {
+            return Err(Error::Busy);
+        }
+        if payload != &self.command.bytes[..self.command.len] {
+            return Err(Error::Wire);
+        }
+        self.publication_inner(authority)
+    }
+
+    pub(crate) fn publication_transport<'a>(
+        &'a mut self,
+        ticket: ControlTicket,
+        authority: &'a mut Authority,
+        floor: ControlTicket,
+    ) -> Result<Publication<'a>, Error> {
+        self.transport_payload(ticket)?;
+        let target = self.active.ok_or(Error::Identity)?.target;
+        let arm = self
+            .routes
+            .iter_mut()
+            .flatten()
+            .find(|route| route.vif == target)
+            .and_then(|route| route.ingress.as_mut())
+            .ok_or(Error::Identity)?;
+        if floor.boot() != arm.stamp.boot() || floor.sequence() < arm.last {
+            return Err(Error::Identity);
+        }
+        // The source transport stays exclusively borrowed through its doorbell.
+        // An event captured before this floor cannot belong to that command,
+        // even if its callback runs only after publication. Retrying safely
+        // advances the floor again. Partner routes still require group ingress
+        // serialization and independent physical-stream attribution.
+        arm.last = floor.sequence();
+        self.publication_inner(authority)
+    }
+
+    fn publication_inner<'a>(
+        &'a mut self,
+        authority: &'a mut Authority,
+    ) -> Result<Publication<'a>, Error> {
+        let pending = self.pending.as_ref().ok_or(Error::State)?;
         let current = self.current.as_ref().ok_or(Error::State)?;
         if pending.published {
             return Err(Error::State);
         }
         let result = (|| {
-            let request = pending.request;
             if authority.revision() != pending.before
-                || authority.preview_advertisement(request.beacon, request.elements)? != *current
+                || authority.preview_advertisement(pending.beacon, pending.elements.as_slice())?
+                    != *current
             {
                 return Err(Error::Identity);
             }
-            authority
-                .advertise(request.beacon, request.elements)
-                .map_err(Error::from)
+            Ok(())
         })();
-        if result.is_ok() {
-            pending.published = true;
-        } else {
-            self.abandon();
+        if let Err(error) = result {
+            self.invalidate();
+            return Err(error);
         }
-        result
+        Ok(Publication {
+            slot: self,
+            authority,
+        })
+    }
+
+    /// Consume a WMI-transport-qualified report at original ordered ingress.
+    /// The AP owner must capture the active ticket before any deferred work,
+    /// and independently attribute zero-TSF expiry to its original deadline.
+    /// Each original transport is armed before command publication, and
+    /// each stamped ingress observation can be consumed only once.
+    ///
+    /// # Errors
+    /// Stale ticket, wrong VIF, absent or invalid timing evidence.
+    pub fn observe_routed(
+        &mut self,
+        ticket: Ticket,
+        authority: &Authority,
+        report: RoutedReport,
+        expiry: Option<BssTime>,
+    ) -> Result<(), Error> {
+        self.require(ticket)?;
+        let route = self
+            .routes
+            .iter_mut()
+            .flatten()
+            .find(|route| route.vif == report.target)
+            .ok_or(Error::Identity)?;
+        let arm = route.ingress.as_mut().ok_or(Error::Identity)?;
+        if report.stamp.boot() != arm.stamp.boot()
+            || report.vdev_revision != arm.vdev_revision
+            || report.stamp.sequence() <= arm.last
+        {
+            return Err(Error::Identity);
+        }
+        // Consume original ingress order even if phase/deadline validation
+        // rejects the report. Deferred work cannot retag a rejected event.
+        arm.last = report.stamp.sequence();
+        self.observe_inner(
+            ticket,
+            authority,
+            report.target,
+            Observation::from_report(report.report, expiry)?,
+        )
     }
 
     /// Consume an original-route timer event. Events do not advance shared time.
+    ///
+    /// Pass the exact VIF incarnation resolved at original serialized ingress,
+    /// not a reconstructed topology binding or a deferred numeric VDEV lookup.
+    /// The switch token comes from the immutable reservation, never the caller's
+    /// current view of the topology.
     /// # Errors
     /// Stale route/revision, wrong token, unexpected phase or duplicate event.
     pub fn observe(
         &mut self,
+        ticket: Ticket,
         authority: &Authority,
-        ingress: Binding,
+        ingress: VifTarget,
         observation: Observation,
     ) -> Result<(), Error> {
+        if self
+            .routes
+            .iter()
+            .flatten()
+            .any(|route| route.ingress.is_some())
+        {
+            return Err(Error::State);
+        }
+        self.observe_inner(ticket, authority, ingress, observation)
+    }
+
+    fn observe_inner(
+        &mut self,
+        ticket: Ticket,
+        authority: &Authority,
+        ingress: VifTarget,
+        observation: Observation,
+    ) -> Result<(), Error> {
+        self.require(ticket)?;
         let (report, deadline) = match observation {
             Observation::Switch(report) if report.status != Status::Expired => (report, None),
             Observation::Expiry { report, deadline } if report.status == Status::Expired => {
@@ -801,13 +1247,17 @@ impl<'a> Slot<'a> {
         };
         let pending = self.pending.as_mut().ok_or(Error::State)?;
         pending.check(authority, self.current.as_ref().ok_or(Error::State)?)?;
-        let index = pending
-            .request
-            .bindings
+        let (index, route) = self
+            .routes
             .iter()
-            .position(|route| *route == ingress)
+            .enumerate()
+            .find_map(|(index, route)| {
+                route
+                    .filter(|route| route.vif == ingress)
+                    .map(|route| (index, route))
+            })
             .ok_or(Error::Identity)?;
-        if u32::from(report.vdev) != ingress.vif.vdev {
+        if u32::from(report.vdev) != ingress.vdev {
             return Err(Error::Identity);
         }
         let old_expected = pending.current_expiry_expected()?;
@@ -815,7 +1265,7 @@ impl<'a> Slot<'a> {
         let e = &mut pending.evidence[index];
         match report.status {
             Status::SwitchTime | Status::Switched => {
-                if future.is_none() || ingress.switch_token != Some(report.switch_tsf) {
+                if future.is_none() || route.switch_token != Some(report.switch_tsf) {
                     return Err(Error::Evidence);
                 }
                 if report.status == Status::SwitchTime && e.switch == SwitchProgress::Waiting {
@@ -861,9 +1311,11 @@ impl<'a> Slot<'a> {
     /// Stale transaction, invalid clock sample or missing route evidence.
     pub fn advance(
         &mut self,
+        ticket: Ticket,
         authority: &mut Authority,
         times: &[TimeWindow],
     ) -> Result<Revision, Error> {
+        self.require(ticket)?;
         let pending = self.pending.as_mut().ok_or(Error::State)?;
         let current = self.current.as_mut().ok_or(Error::State)?;
         pending.check(authority, current)?;
@@ -905,7 +1357,10 @@ impl<'a> Slot<'a> {
     /// this is true immediately after publication; it is NOT firmware
     /// acceptance or an indication that packet publication may resume.
     #[must_use = "timer completion is not hardware acknowledgement"]
-    pub fn timers_complete(&self, authority: &Authority) -> bool {
+    pub fn timers_complete(&self, ticket: Ticket, authority: &Authority) -> bool {
+        if self.require(ticket).is_err() {
+            return false;
+        }
         self.pending
             .as_ref()
             .zip(self.current.as_ref())
@@ -918,19 +1373,62 @@ impl<'a> Slot<'a> {
 
     /// Abandon a possibly published command, retaining the ingress fence
     /// requirement. The caller must reconcile actual hardware/logical state.
-    pub const fn abandon(&mut self) {
+    ///
+    /// # Errors
+    /// The ticket does not identify the active reservation.
+    pub fn abandon(&mut self, ticket: Ticket) -> Result<(), Error> {
+        self.require(ticket)?;
+        self.invalidate();
+        Ok(())
+    }
+
+    const fn invalidate(&mut self) {
         self.current = None;
-        if self.pending.take().is_some() {
-            self.draining = true;
+        self.pending = None;
+        self.command.len = 0;
+        // The exact active ticket survives until retirement.
+    }
+
+    /// Retire the original transaction after every participating physical boot
+    /// is fenced and its packet, descriptor and command owners have drained.
+    /// This is terminal for the old AP incarnation, not a logical rollback;
+    /// the upper owner must discard its old authority before restarting it.
+    ///
+    /// # Errors
+    /// Wrong ticket or a proof missing any original participating boot.
+    pub fn retire_after_reset(
+        &mut self,
+        ticket: Ticket,
+        proof: &DevicesDrained<'_>,
+    ) -> Result<(), Error> {
+        self.require(ticket)?;
+        if self
+            .routes
+            .iter()
+            .flatten()
+            .any(|route| !proof.quiesced().contains(route.vif.radio.boot))
+        {
+            return Err(Error::Identity);
         }
+        self.transport_reserved = None;
+        self.ingress_fenced(ticket)
     }
 
     /// Allow another transaction only after the actual command/event route
     /// is fenced, or the owner proves the command was never published.
-    /// This is not a hardware fence or a logical rollback.
-    pub const fn ingress_fenced(&mut self) {
-        self.pending = None;
-        self.current = None;
-        self.draining = false;
+    /// This is not a hardware fence or a logical rollback. A delayed
+    /// receipt for a previous reservation cannot retire the new one.
+    ///
+    /// # Errors
+    /// The ticket does not identify the active reservation.
+    pub fn ingress_fenced(&mut self, ticket: Ticket) -> Result<(), Error> {
+        self.require(ticket)?;
+        if self.transport_reserved.is_some() {
+            return Err(Error::Busy);
+        }
+        self.routes.fill(None);
+        self.invalidate();
+        self.active = None;
+        Ok(())
     }
 }
