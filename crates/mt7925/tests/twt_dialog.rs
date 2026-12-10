@@ -220,7 +220,7 @@ impl wireless_mac80211::bip::Crypto<()> for NoBip {
     fn tag(
         &mut self,
         _: wireless_mac80211::rx_security::BipAlgorithm,
-        _: &(),
+        (): &(),
         _: wireless_mac80211::bip::Input<'_>,
     ) -> Result<[u8; 16], ()> {
         Err(())
@@ -285,10 +285,7 @@ fn prepare_setup(
         dialogue(registry, peer, authority, binding, ticket, Mode::Suggest)?;
     response.token = dialog.token();
     arm_dialog(&mut dialog, &associated, authority, registry)?;
-    match receive_reply(&mut dialog, &associated, authority, registry, response)? {
-        Some(prepared) => Ok(prepared),
-        None => Err(Error::Action),
-    }
+    receive_reply(&mut dialog, &associated, authority, registry, response)?.ok_or(Error::Action)
 }
 
 #[test]
@@ -738,16 +735,16 @@ fn foreign_receiver_or_ambiguous_second_twt_element_cannot_consume_dialogue() ->
         Err(Error::Unsupported)
     );
     assert_eq!(authority.view(pending.ticket.id()), before);
-    assert!(matches!(
+    assert!(
         checked(receive_reply(
             &mut dialog,
             &associated,
             &mut authority,
             &registry,
             reply
-        ))?,
-        Some(_)
-    ));
+        ))?
+        .is_some()
+    );
     Ok(())
 }
 
@@ -1491,7 +1488,7 @@ mod exchange {
         number: 36,
     };
 
-    pub(super) fn connected(
+    pub fn connected(
         registry: &Registry,
         interface: Station,
         peer: Station,
@@ -1584,7 +1581,7 @@ mod exchange {
         Ok((station, binding))
     }
 
-    pub(super) fn management_frame(subtype: u8, body: &[u8]) -> Vec<u8> {
+    pub fn management_frame(subtype: u8, body: &[u8]) -> Vec<u8> {
         let mut bytes = vec![0; 24];
         bytes[0] = subtype << 4;
         bytes[4..10].copy_from_slice(&MAC);
