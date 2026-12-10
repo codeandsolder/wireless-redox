@@ -1081,21 +1081,20 @@ impl<P: htc::Protocol> Owner<P> {
         state: &State<P>,
         boot: &mut Boot<impl AsRef<[u8]>>,
     ) -> core::result::Result<(), Failure> {
-        if let Some(wireless_ath12k::wmi_calibration::State::Reported(observation)) = state
+        if let Some(snapshot) = state
             .controller
             .calibration_version()
             .map_err(Failure::Ingress)?
-        {
-            if boot
-                .observe_calibration_version(observation)
+            && boot
+                .observe_calibration_query(snapshot)
                 .map_err(Failure::Firmware)?
-            {
-                kernel::pr_info!(
-                    "Wave7 calibration-version boot={:?} report={:?}\n",
-                    observation.boot(),
-                    observation.report(),
-                );
-            }
+            && let wireless_ath12k::wmi_calibration::State::Reported(observation) = snapshot.state()
+        {
+            kernel::pr_info!(
+                "Wave7 calibration-version boot={:?} report={:?}\n",
+                observation.boot(),
+                observation.report(),
+            );
         }
         Ok(())
     }
@@ -1105,14 +1104,20 @@ impl<P: htc::Protocol> Owner<P> {
     #[inline(never)]
     fn log_calibration_query(
         state: &State<P>,
-        boot: BootIdentity,
+        boot: &mut Boot<impl AsRef<[u8]>>,
     ) -> core::result::Result<(), Failure> {
         let query = state
             .controller
             .calibration_version()
             .map_err(Failure::Ingress)?
             .ok_or(EINVAL)?;
-        kernel::pr_info!("Wave7 calibration-version boot={:?} query={:?}\n", boot, query);
+        boot.observe_calibration_query(query)
+            .map_err(Failure::Firmware)?;
+        kernel::pr_info!(
+            "Wave7 calibration-version boot={:?} query={:?}\n",
+            query.boot(),
+            query.state()
+        );
         Ok(())
     }
 
@@ -1121,6 +1126,7 @@ impl<P: htc::Protocol> Owner<P> {
         &self,
         state: &mut State<P>,
         group: &mut datapath_group::Group,
+        boot: &mut Boot<impl AsRef<[u8]>>,
         now: u64,
     ) -> core::result::Result<Progress, Failure> {
         if let Some(pending) = state
@@ -1131,7 +1137,7 @@ impl<P: htc::Protocol> Owner<P> {
             // Optional telemetry: do not wait for an unsequenced reply.
             return Self::stage_command(state, pending, None, now);
         }
-        Self::log_calibration_query(state, self.boot())?;
+        Self::log_calibration_query(state, boot)?;
         group.observe_runtime(self.boot(), GroupStage::Published)?;
         state.stage = Stage::WaitPublished;
         Ok(Progress::Advanced)
@@ -1370,7 +1376,7 @@ impl<P: htc::Protocol> Owner<P> {
                 Ok(Progress::Advanced)
             }
             Stage::CalibrationVersion => {
-                self.progress_calibration_version(&mut state, group, now())
+                self.progress_calibration_version(&mut state, group, boot, now())
             }
             Stage::WaitPublished => {
                 if group.runtime_stage() < GroupStage::Published {

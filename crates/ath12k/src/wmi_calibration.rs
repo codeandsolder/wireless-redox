@@ -182,3 +182,46 @@ pub enum State {
     /// Exactly one response was accepted from the original WMI endpoint.
     Reported(Observation),
 }
+
+/// Exact boot-bound query disposition, minted only by the live transport.
+/// A missing report is not sufficient to distinguish unsupported service,
+/// unpublished request, and an outstanding published request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Snapshot {
+    boot: BootIdentity,
+    state: State,
+}
+
+impl Snapshot {
+    pub(crate) const fn new(boot: BootIdentity, state: State) -> Self {
+        Self { boot, state }
+    }
+
+    /// Original firmware epoch, including states without a publication.
+    #[must_use = "do not reuse calibration provenance across boots"]
+    pub const fn boot(self) -> BootIdentity {
+        self.boot
+    }
+
+    /// Current disposition of the original optional query.
+    #[must_use = "distinguish absence, no publication and an outstanding reply"]
+    pub const fn state(self) -> State {
+        self.state
+    }
+
+    /// Observations may skip intermediate states but never regress or
+    /// replace the original publication. A repeated snapshot is harmless.
+    pub(crate) fn follows(self, previous: Self) -> bool {
+        if self.boot != previous.boot {
+            return false;
+        }
+        if self == previous {
+            return true;
+        }
+        match (previous.state, self.state) {
+            (State::NotSent, State::Awaiting(_) | State::Reported(_)) => true,
+            (State::Awaiting(ticket), State::Reported(report)) => report.publication() == ticket,
+            _ => false,
+        }
+    }
+}

@@ -382,8 +382,9 @@ pub struct BoardProvenance<'a, B> {
     pub calibration_source: Option<&'a B>,
     /// Correlated calibration transaction state.
     pub calibration: CalibrationState,
-    /// Original firmware-reported version check, if received in this boot.
-    pub firmware_version: Option<crate::wmi_calibration::Observation>,
+    /// Last original boot-bound query disposition. None means that the
+    /// acknowledged WMI service inventory has not yet been observed.
+    pub firmware_query: Option<crate::wmi_calibration::Snapshot>,
 }
 
 /// The sole QMI command owner for one boot.
@@ -406,7 +407,7 @@ pub struct Boot<B> {
     board: Option<(B, Receipt)>,
     calibration: Option<B>,
     calibration_state: CalibrationState,
-    firmware_version: Option<crate::wmi_calibration::Observation>,
+    firmware_query: Option<crate::wmi_calibration::Snapshot>,
     hif: Option<ce_hw::Ready>,
     transport_started: bool,
 }
@@ -432,7 +433,7 @@ impl<B: AsRef<[u8]>> Boot<B> {
                 Calibration::None => CalibrationState::NotRequested,
                 Calibration::Optional | Calibration::Required => CalibrationState::Pending,
             },
-            firmware_version: None,
+            firmware_query: None,
             hif: None,
             transport_started: false,
         }
@@ -529,33 +530,36 @@ impl<B: AsRef<[u8]>> Boot<B> {
             board_receipt: *board_receipt,
             calibration_source: self.calibration.as_ref(),
             calibration: self.calibration_state,
-            firmware_version: self.firmware_version,
+            firmware_query: self.firmware_query,
         }))
     }
 
-    /// Retain the report from the same acknowledged physical boot. The
-    /// typed observation can only originate in the one-shot WMI owner.
-    /// Returns true for the first accepted report, false for the same
-    /// retained report on a later pass.
+    /// Retain the exact optional query disposition from this running boot.
     ///
+    /// Reports and absence states are minted by the original transport.
+    /// Returns true only for the first observation or monotonic advance.
     /// # Errors
-    /// Rejects a different firmware epoch, an inactive boot or an attempt
-    /// to replace an already retained observation.
-    pub fn observe_calibration_version(
+    /// Rejects a different firmware epoch, an inactive boot, stale state
+    /// or an attempt to replace the original publication/report.
+    pub fn observe_calibration_query(
         &mut self,
-        observation: crate::wmi_calibration::Observation,
+        snapshot: crate::wmi_calibration::Snapshot,
     ) -> Result<bool, Error> {
         self.require(Phase::Running)?;
         if !self.transport_started
             || self.running_identity().is_none()
-            || observation.boot() != self.identity().boot
+            || snapshot.boot() != self.identity().boot
             || self
-                .firmware_version
-                .is_some_and(|previous| previous != observation)
+                .firmware_query
+                .is_some_and(|previous| !snapshot.follows(previous))
         {
             return Err(Error::WrongRequest);
         }
-        Ok(self.firmware_version.replace(observation).is_none())
+        if self.firmware_query == Some(snapshot) {
+            return Ok(false);
+        }
+        self.firmware_query = Some(snapshot);
+        Ok(true)
     }
 
     /// The CMEM aperture comes from the current correlated target reply,

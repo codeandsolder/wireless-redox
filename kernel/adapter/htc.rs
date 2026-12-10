@@ -714,7 +714,7 @@ impl<P: Protocol> Controller<P> {
     /// Read the original optional calibration-version observation.
     pub(crate) fn calibration_version(
         &self,
-    ) -> core::result::Result<Option<wireless_ath12k::wmi_calibration::State>, htc_ingress::Error>
+    ) -> core::result::Result<Option<wireless_ath12k::wmi_calibration::Snapshot>, htc_ingress::Error>
     {
         let mut ingress = self.shared.ingress.lock();
         self.admission()?;
