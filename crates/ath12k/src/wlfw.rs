@@ -15,6 +15,61 @@ use crate::{
 /// Reference `ATH12K_QMI_WLANFW_TIMEOUT_MS`, applied to each actual send.
 pub const COMMAND_TIMEOUT_MS: u64 = 10_000;
 
+/// Result of receiving at most one datagram on the original socket.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReceiveProgress {
+    /// A datagram was consumed, even if it carried no usable event.
+    Received,
+    /// The nonblocking receive queue was empty.
+    Empty,
+    /// Admission is closed or the original service is not activated.
+    Stopped,
+}
+
+/// The one serialized receive and firmware-progress owner.
+///
+/// Neither source of work may starve the other. The adapter checks its
+/// admission and deadlines before receive and rechecks admission before
+/// progress. No operation may publish independently of this owner.
+pub trait Pass {
+    /// Original socket or firmware failure.
+    type Error;
+
+    /// Consume at most one datagram, checking current deadlines.
+    /// # Errors
+    /// An actual receive, validation or deadline failure.
+    fn receive(&mut self) -> Result<ReceiveProgress, Self::Error>;
+
+    /// Attempt one firmware or HIF advancement after every receive.
+    /// # Errors
+    /// The original startup or runtime operation failed.
+    fn advance(&mut self) -> Result<bool, Self::Error>;
+}
+
+/// Drive both sources of work in bounded alternation.
+///
+/// Returns true when another pass is needed after exhausting the budget.
+/// A stopped owner or an empty socket with no possible advancement needs
+/// no immediate rescheduling; the original callbacks/deadline wake it.
+/// # Errors
+/// Preserve the first actual receive or advancement failure.
+pub fn drive_pass<P: Pass>(
+    owner: &mut P,
+    budget: core::num::NonZeroUsize,
+) -> Result<bool, P::Error> {
+    for _ in 0..budget.get() {
+        let received = owner.receive()?;
+        if received == ReceiveProgress::Stopped {
+            return Ok(false);
+        }
+        let advanced = owner.advance()?;
+        if received == ReceiveProgress::Empty && !advanced {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Failure of the native serialized service lane.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {

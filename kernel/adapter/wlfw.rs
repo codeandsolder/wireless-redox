@@ -6,7 +6,7 @@
 //! A separate delayed work item wakes the worker for command deadlines;
 //! it cannot dispatch or publish independently.
 
-use core::num::{NonZeroU32, NonZeroU64};
+use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use kernel::{
     prelude::*,
     sync::{Arc, ArcBorrow, Mutex, lock::Lock},
@@ -22,7 +22,7 @@ use wireless_ath12k::{
     qrtr::{Event as QrtrEvent, Phase as SocketPhase},
     startup_wait::{self, Wait, Waiting},
     transport::BootIdentity,
-    wlfw::{self, Backlog, Deferred, Event, Lane, StopOutcome, StopProgress},
+    wlfw::{self, Backlog, Deferred, Event, Lane, ReceiveProgress, StopOutcome, StopProgress},
 };
 
 use super::{
@@ -35,7 +35,7 @@ use super::{
     wlfw_group,
 };
 
-const PASS_BUDGET: usize = 64;
+const PASS_BUDGET: NonZeroUsize = NonZeroUsize::new(64).unwrap_or(NonZeroUsize::MIN);
 
 fn elapsed_ms(epoch: Instant<Monotonic>) -> u64 {
     u64::try_from(epoch.elapsed().as_millis()).unwrap_or(0)
@@ -184,6 +184,10 @@ impl<C: Control> Engine<C> {
                 Ok(true)
             }
             Event::Memory(token) => {
+                // Memory preparation can map and clear the shared MLO
+                // reservation before the command publication gate. Admit
+                // that physical operation too; recovery joins this lease.
+                let _activity = group.admission().enter().map_err(|_| ENODEV)?;
                 let (ticket, length) = resources
                     .with(|armed| armed.prepare_memory(lane.boot_mut(), &token, memory, output))?;
                 Self::send(group, lane, socket, ticket, output, length, epoch)?;
@@ -503,55 +507,13 @@ impl<C: Control> State<C> {
     }
 
     fn pass(&mut self, worker: &Worker<C>) -> Outcome<bool> {
-        let Some(socket) = &mut self.socket else {
-            return Ok(false);
-        };
-        for _ in 0..PASS_BUDGET {
-            if *worker.closed.lock() {
-                return Ok(false);
-            }
-            if !self.engine.group.active() {
-                return Err(ENODEV.into());
-            }
-            // A lookup may wake before the first firmware boot attempt.
-            // Leave all datagrams queued; activation wakes every member.
-            if !self.engine.group.activated() {
-                return Ok(false);
-            }
-            let now = worker.now();
-            let waiting = match self.engine.lane.as_ref() {
-                Some(lane) => lane.startup_wait(),
-                None => Some(Waiting::Service),
-            };
-            self.wait
-                .observe(waiting, now)
-                .map_err(Failure::StartupWait)?;
-            if let Some(lane) = &mut self.engine.lane {
-                lane.check_deadline(now)?;
-            }
-            match socket
-                .receive(&mut self.receive)
-                .map_err(Failure::Receive)?
-            {
-                Some(QrtrEvent::Ignore) => (),
-                Some(QrtrEvent::Connected(identity)) => self.engine.connect(identity)?,
-                Some(QrtrEvent::Lost(_)) => return Err(ENODEV.into()),
-                Some(QrtrEvent::Data { origin, datagram }) => {
-                    self.engine.receive(socket, origin, datagram, now)?;
-                    // Progress the boot between incoming datagrams; unrelated
-                    // traffic must not starve retained indications or sends.
-                    if !*worker.closed.lock() && self.engine.group.active() {
-                        self.engine.advance(socket, worker.now())?;
-                    }
-                }
-                None => {
-                    if !self.engine.advance(socket, now)? {
-                        return Ok(false);
-                    }
-                }
-            }
-        }
-        Ok(true)
+        wlfw::drive_pass(
+            &mut ReceivePass {
+                state: self,
+                worker,
+            },
+            PASS_BUDGET,
+        )
     }
 
     fn deadline(&self) -> Option<u64> {
@@ -563,6 +525,66 @@ impl<C: Control> State<C> {
         .into_iter()
         .flatten()
         .min()
+    }
+}
+
+struct ReceivePass<'a, C: Control> {
+    state: &'a mut State<C>,
+    worker: &'a Worker<C>,
+}
+
+impl<C: Control> wlfw::Pass for ReceivePass<'_, C> {
+    type Error = Failure;
+
+    fn receive(&mut self) -> Outcome<ReceiveProgress> {
+        let Some(socket) = &mut self.state.socket else {
+            return Ok(ReceiveProgress::Stopped);
+        };
+        if *self.worker.closed.lock() {
+            return Ok(ReceiveProgress::Stopped);
+        }
+        let engine = &mut self.state.engine;
+        if !engine.group.active() {
+            return Err(ENODEV.into());
+        }
+        // A lookup may wake before the first firmware boot attempt.
+        // Leave all datagrams queued; activation wakes every member.
+        if !engine.group.activated() {
+            return Ok(ReceiveProgress::Stopped);
+        }
+        let now = self.worker.now();
+        let waiting = match engine.lane.as_ref() {
+            Some(lane) => lane.startup_wait(),
+            None => Some(Waiting::Service),
+        };
+        self.state
+            .wait
+            .observe(waiting, now)
+            .map_err(Failure::StartupWait)?;
+        if let Some(lane) = &mut engine.lane {
+            lane.check_deadline(now)?;
+        }
+        match socket
+            .receive(&mut self.state.receive)
+            .map_err(Failure::Receive)?
+        {
+            Some(QrtrEvent::Ignore) => (),
+            Some(QrtrEvent::Connected(identity)) => engine.connect(identity)?,
+            Some(QrtrEvent::Lost(_)) => return Err(ENODEV.into()),
+            Some(QrtrEvent::Data { origin, datagram }) => {
+                engine.receive(socket, origin, datagram, now)?;
+            }
+            None => return Ok(ReceiveProgress::Empty),
+        }
+        Ok(ReceiveProgress::Received)
+    }
+
+    fn advance(&mut self) -> Outcome<bool> {
+        if *self.worker.closed.lock() || !self.state.engine.group.active() {
+            return Ok(false);
+        }
+        let socket = self.state.socket.as_mut().ok_or(ENODEV)?;
+        self.state.engine.advance(socket, self.worker.now())
     }
 }
 

@@ -815,3 +815,140 @@ fn abandoned_diagnostic_cannot_hide_its_deadline_from_retirement() -> Result<(),
     );
     Ok(())
 }
+
+#[test]
+fn continuous_unrelated_qrtr_traffic_does_not_starve_original_qmi_publication() -> Result<(), String>
+{
+    use core::num::NonZeroUsize;
+    use wireless_ath12k::{
+        qrtr::{Discovery, Event as QrtrEvent, Instance},
+        wlfw::{Pass, ReceiveProgress, drive_pass},
+    };
+    struct Service {
+        discovery: Discovery,
+        lane: TestLane,
+        input: usize,
+        sent: Vec<Ticket>,
+    }
+    impl Pass for Service {
+        type Error = String;
+
+        fn receive(&mut self) -> Result<ReceiveProgress, String> {
+            if self.input == 0 {
+                return Ok(ReceiveProgress::Empty);
+            }
+            self.input -= 1;
+            // Traffic from a different QRTR endpoint is actually rejected
+            // by the original discovery owner.
+            let event = check(
+                self.discovery
+                    .receive(Endpoint { node: 9, port: 8 }, &[0xff]),
+            )?;
+            assert_eq!(event, QrtrEvent::Ignore);
+            Ok(ReceiveProgress::Received)
+        }
+
+        fn advance(&mut self) -> Result<bool, String> {
+            if self.lane.deadline().is_some() || self.lane.boot().phase() != Phase::Phy {
+                return Ok(false);
+            }
+            let mut out = [0; 128];
+            let command = check(self.lane.boot_mut().prepare_phy(&mut out))?;
+            self.sent.push(send(&mut self.lane, command, &out, 100)?);
+            Ok(true)
+        }
+    }
+    let instance = check(Instance::wave7(Chip::Ipq5332, 1))?;
+    let mut discovery = check(Discovery::new(ORIGIN.boot, ORIGIN.incarnation, 0, instance))?;
+    check(discovery.lookup())?;
+    // Complete actual service discovery before handing its exact lane to the
+    // dispatcher; the unrelated traffic starts after the connection.
+    let mut announcement = [0; 20];
+    for (word, value) in announcement.as_chunks_mut::<4>().0.iter_mut().zip([
+        4,
+        wireless_ath12k::qmi::WLFW_SERVICE,
+        instance.packed(),
+        ORIGIN.endpoint.node,
+        ORIGIN.endpoint.port,
+    ]) {
+        *word = value.to_le_bytes();
+    }
+    let ns = Endpoint {
+        node: 0,
+        port: wireless_ath12k::qrtr::CONTROL_PORT,
+    };
+    assert_eq!(
+        check(discovery.receive(ns, &announcement))?,
+        QrtrEvent::Ignore
+    );
+    announcement[4..].fill(0);
+    assert_eq!(
+        check(discovery.receive(ns, &announcement))?,
+        QrtrEvent::Connected(ORIGIN)
+    );
+    let mut service = Service {
+        discovery,
+        lane: TestLane::new(ORIGIN, POLICY),
+        input: 129,
+        sent: Vec::new(),
+    };
+    let budget = NonZeroUsize::new(64).ok_or("budget")?;
+    assert!(check(drive_pass(&mut service, budget))?);
+    assert_eq!(service.input, 65);
+    assert_eq!(service.sent.len(), 1);
+    assert_eq!(service.lane.deadline(), Some(100 + COMMAND_TIMEOUT_MS));
+    assert!(check(drive_pass(&mut service, budget))?);
+    assert_eq!(service.input, 1);
+    assert!(!check(drive_pass(&mut service, budget))?);
+    assert_eq!(service.input, 0);
+    assert_eq!(service.sent.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn empty_socket_drives_pending_work_until_quiescent_and_stop_never_advances() -> Result<(), String>
+{
+    use core::num::NonZeroUsize;
+    use wireless_ath12k::wlfw::{Pass, ReceiveProgress, drive_pass};
+
+    struct Service {
+        pending: u8,
+        stopped: bool,
+        progressed: u8,
+    }
+    impl Pass for Service {
+        type Error = String;
+
+        fn receive(&mut self) -> Result<ReceiveProgress, String> {
+            Ok(if self.stopped {
+                ReceiveProgress::Stopped
+            } else {
+                ReceiveProgress::Empty
+            })
+        }
+        fn advance(&mut self) -> Result<bool, String> {
+            if self.pending == 0 {
+                return Ok(false);
+            }
+            self.pending -= 1;
+            self.progressed += 1;
+            Ok(true)
+        }
+    }
+    let budget = NonZeroUsize::new(2).ok_or("budget")?;
+    let mut service = Service {
+        pending: 3,
+        stopped: false,
+        progressed: 0,
+    };
+    assert!(check(drive_pass(&mut service, budget))?);
+    assert_eq!(service.progressed, 2);
+    assert!(!check(drive_pass(&mut service, budget))?);
+    assert_eq!(service.progressed, 3);
+    service.pending = 1;
+    service.stopped = true;
+    assert!(!check(drive_pass(&mut service, budget))?);
+    assert_eq!(service.pending, 1);
+    assert_eq!(service.progressed, 3);
+    Ok(())
+}
