@@ -7,7 +7,7 @@ use super::{
     window::{delta, shifted},
 };
 use crate::telemetry::{Clock, Stamp};
-use core::num::NonZeroU64;
+use core::num::{NonZeroU8, NonZeroU64};
 
 /// Exact agreement incarnation within an independently owned authority.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -124,6 +124,9 @@ struct Flight {
     action: Action,
     deadline: Stamp,
     uncertain: bool,
+    setup_accepted: bool,
+    dialog_token: Option<NonZeroU8>,
+    peer_flow: Option<Flow>,
 }
 
 /// Outstanding command and its original deadline, exposed for transport.
@@ -137,6 +140,15 @@ pub struct Pending {
     pub deadline: Stamp,
     /// Whether the action outcome is unknown or its deadline has elapsed.
     pub uncertain: bool,
+    /// A peer acceptance has reserved the effective flow and parameters,
+    /// but installation has not been confirmed.
+    pub setup_accepted: bool,
+    /// Host-managed wire dialogue, if this pending setup has one. The
+    /// token is not the lifetime identity of the action or association.
+    pub dialog_token: Option<NonZeroU8>,
+    /// Actual peer-accepted flow even when its parameters conflict or
+    /// cannot yet be represented. Retained until qualified reconciliation.
+    pub peer_flow: Option<Flow>,
 }
 
 impl From<Flight> for Pending {
@@ -146,6 +158,9 @@ impl From<Flight> for Pending {
             action: value.action,
             deadline: value.deadline,
             uncertain: value.uncertain,
+            setup_accepted: value.setup_accepted,
+            dialog_token: value.dialog_token,
+            peer_flow: value.peer_flow,
         }
     }
 }
@@ -245,9 +260,10 @@ pub struct HostService {
 pub struct View {
     /// Exact agreement incarnation.
     pub id: Id,
-    /// Original agreement scope and flow.
+    /// Agreement scope and currently reserved flow (peer-assigned after acceptance).
     pub key: Key,
-    /// Proposed parameters during negotiation, otherwise last confirmed parameters.
+    /// Proposed parameters until peer acceptance, then reserved accepted parameters
+    /// or the last confirmed installed parameters.
     pub agreement: Agreement,
     /// Last definitive lifecycle state.
     pub state: State,
@@ -260,6 +276,14 @@ pub struct View {
 }
 
 impl Entry {
+    fn holds_key(&self, key: Key) -> bool {
+        self.key == key
+            || (self.key.scope() == key.scope()
+                && self
+                    .flight
+                    .is_some_and(|flight| flight.peer_flow == Some(key.flow())))
+    }
+
     fn view(self) -> View {
         View {
             id: self.id,
@@ -328,6 +352,13 @@ impl Entry {
                     return Err(Error::Completion);
                 }
                 if core::mem::discriminant(&flow) != core::mem::discriminant(&self.key.flow()) {
+                    return Err(Error::Completion);
+                }
+                if self.flight.is_some_and(|flight| {
+                    flight.peer_flow.is_some_and(|original| original != flow)
+                        || (flight.setup_accepted
+                            && (self.key.flow() != flow || self.agreement != agreement))
+                }) {
                     return Err(Error::Completion);
                 }
                 let key = Key::new(self.key.scope(), flow)?;
@@ -431,6 +462,9 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> Authority<S> {
                 action,
                 deadline,
                 uncertain: false,
+                setup_accepted: false,
+                dialog_token: None,
+                peer_flow: None,
             },
             elapsed,
         ))
@@ -489,7 +523,7 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> Authority<S> {
             .slots
             .as_ref()
             .iter()
-            .any(|s| s.0.is_some_and(|e| e.key == key))
+            .any(|s| s.0.is_some_and(|e| e.holds_key(key)))
         {
             return Err(Error::Busy);
         }
@@ -548,14 +582,19 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> Authority<S> {
             .ok_or(Error::Stale)?;
         let updated = entry.apply(flight.action, result)?;
         if let Some(updated) = updated
-            && self.slots.as_ref().iter().any(|slot| {
-                slot.0
-                    .is_some_and(|other| other.id != updated.id && other.key == updated.key)
-            })
+            && matches!(flight.action, Action::Setup(_))
+            && self.conflicts(updated.id, updated.key)
         {
             return Err(Error::Busy);
         }
         Ok(updated)
+    }
+
+    fn conflicts(&self, id: Id, key: Key) -> bool {
+        self.slots.as_ref().iter().any(|slot| {
+            slot.0
+                .is_some_and(|other| other.id != id && other.holds_key(key))
+        })
     }
 
     /// Check whether an exact prospective result is admissible before the
@@ -568,12 +607,128 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> Authority<S> {
         self.checked_application(ticket, result).map(|_| ())
     }
 
+    /// Reserve the original host-managed wire dialogue exactly once.
+    ///
+    /// Select a nonzero token distinct from every retained setup dialogue
+    /// with the same association scope. The token can wrap; deferred
+    /// events must also match the original connection/link and ticket.
+    /// No TX ownership is created and firmware-managed setups need no
+    /// host token. The existing pending slot retains it until completion
+    /// or a qualified fence, including after an uncertain timeout.
+    ///
+    /// # Errors
+    /// Foreign/non-setup action, closed or uncertain admission, duplicate
+    /// dialogue, or exhausted wire token space.
+    pub fn setup_dialog(&mut self, ticket: Ticket) -> Result<NonZeroU8> {
+        let mut entry = self.entry(ticket.id)?;
+        let flight = entry
+            .flight
+            .as_mut()
+            .filter(|flight| flight.ticket == ticket)
+            .ok_or(Error::Stale)?;
+        if entry.state != State::Negotiating
+            || !matches!(flight.action, Action::Setup(_))
+            || flight.peer_flow.is_some()
+            || entry.closing
+            || entry.clock_lost
+            || flight.uncertain
+        {
+            return Err(Error::State);
+        }
+        if flight.dialog_token.is_some() {
+            return Err(Error::Busy);
+        }
+        // Start from the original action serial, without adding a second
+        // counter or permanently exhausting the finite on-air namespace.
+        let start = (ticket.serial.get() - 1) % 255;
+        let token = (0..255)
+            .find_map(|offset| {
+                let number = u8::try_from((start + offset) % 255 + 1).ok()?;
+                let token = NonZeroU8::new(number)?;
+                (!self.slots.as_ref().iter().any(|slot| {
+                    slot.0.is_some_and(|other| {
+                        other.key.scope() == entry.key.scope()
+                            && other
+                                .flight
+                                .is_some_and(|pending| pending.dialog_token == Some(token))
+                    })
+                }))
+                .then_some(token)
+            })
+            .ok_or(Error::Capacity)?;
+        flight.dialog_token = Some(token);
+        self.slots.as_mut()[ticket.id.slot].0 = Some(entry);
+        Ok(token)
+    }
+
+    /// Record the actual flow accepted by the peer before decoding or
+    /// applying the negotiated parameters. Even an unsupported or
+    /// conflicting response is evidence that the peer may own this flow.
+    /// Retain it alongside the original proposal until reconciliation.
+    /// A conflicting observation also blocks service prediction of the
+    /// other agreement; it does not steal or retire that original owner.
+    ///
+    /// # Errors
+    /// Foreign/non-setup ticket, invalid flow kind, or a different
+    /// flow after an original acceptance has been observed.
+    pub fn observe_setup_flow(&mut self, ticket: Ticket, flow: Flow) -> Result<()> {
+        let mut entry = self.entry(ticket.id)?;
+        let flight = entry
+            .flight
+            .as_mut()
+            .filter(|flight| flight.ticket == ticket)
+            .ok_or(Error::Stale)?;
+        if entry.state != State::Negotiating
+            || !matches!(flight.action, Action::Setup(_))
+            || core::mem::discriminant(&flow) != core::mem::discriminant(&entry.key.flow())
+            || flight.peer_flow.is_some_and(|original| original != flow)
+        {
+            return Err(Error::Completion);
+        }
+        Key::new(entry.key.scope(), flow)?;
+        flight.peer_flow = Some(flow);
+        self.slots.as_mut()[ticket.id.slot].0 = Some(entry);
+        Ok(())
+    }
+
+    /// Reserve actual accepted setup parameters before driver programming.
+    ///
+    /// The peer may assign a different flow. Atomically move the original
+    /// slot's key to that flow so another pending or active agreement cannot
+    /// claim it while firmware installation is outstanding. The state stays
+    /// Negotiating, and the original proposal remains in the pending action.
+    /// This also retains a late valid acceptance after a timeout; it does not
+    /// clear uncertainty or authorize a new physical submission.
+    ///
+    /// # Errors
+    /// Foreign/non-setup ticket, conflicting flow, unsupported parameters or
+    /// a different acceptance after the original one has been reserved.
+    pub fn accept_setup(&mut self, ticket: Ticket, flow: Flow, agreement: Agreement) -> Result<()> {
+        let candidate = Applied::Setup { flow, agreement };
+        let accepted = self
+            .checked_application(ticket, candidate)?
+            .ok_or(Error::Completion)?;
+        let mut entry = self.entry(ticket.id)?;
+        let flight = entry.flight.as_mut().ok_or(Error::Stale)?;
+        // checked_application already verifies the original setup action,
+        // owner/clock, support, and uniqueness of the assigned key.
+        flight.setup_accepted = true;
+        flight.peer_flow = Some(flow);
+        entry.key = accepted.key;
+        entry.agreement = accepted.agreement;
+        self.slots.as_mut()[ticket.id.slot].0 = Some(entry);
+        Ok(())
+    }
+
     /// Consume actual action evidence. A late definitive completion remains
     /// valid for its exact ticket; duplicates or older tickets are stale.
     ///
     /// Unknown outcomes retain the outstanding command and block service.
     /// A definitive rejection restores the last confirmed state. A setup
     /// rejection or confirmed termination returns the slot to the authority.
+    /// After peer acceptance, NoEffect requires actual reconciliation of
+    /// that accepted flow on both sides; a failed firmware command alone
+    /// does not justify releasing it.
     /// # Errors
     /// Stale ticket, mismatched action, invalid negotiated parameters.
     pub fn complete(&mut self, ticket: Ticket, outcome: Completion) -> Result<()> {
@@ -637,7 +792,11 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> Authority<S> {
     /// # Errors
     /// Stale agreement or invalid clock interval.
     pub fn availability(&self, id: Id, now: TimeRange) -> Result<Availability> {
-        self.entry(id)?.availability(now)
+        let entry = self.entry(id)?;
+        if self.conflicts(id, entry.key) {
+            return Ok(Availability::Unavailable);
+        }
+        entry.availability(now)
     }
 
     /// Qualify a host-owned service opportunity using actual external
@@ -657,7 +816,7 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> Authority<S> {
             id,
             window,
             owner: Owner::Host,
-        } = entry.availability(now)?
+        } = self.availability(id, now)?
         else {
             return Ok(None);
         };

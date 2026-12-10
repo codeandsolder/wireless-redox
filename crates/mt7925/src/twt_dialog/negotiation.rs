@@ -7,7 +7,6 @@
 //! original pending agreement. It cannot authorize RF or complete firmware
 //! installation.
 
-use core::num::NonZeroU8;
 use wireless_ieee80211::{
     element::{ElementId, Elements},
     frame::Frame,
@@ -47,12 +46,7 @@ impl Mode {
     }
 }
 
-fn request(
-    proposal: Agreement,
-    flow: Flow,
-    token: NonZeroU8,
-    mode: Mode,
-) -> Result<wire::Setup, Error> {
+fn request(proposal: Agreement, flow: Flow, mode: Mode) -> Result<wire::Individual, Error> {
     let Flow::Individual(flow) = flow else {
         return Err(Error::Unsupported);
     };
@@ -87,18 +81,15 @@ fn request(
         | (u16::from(flow) << 7)
         | (u16::from(exponent) << 10)
         | (u16::from(proposal.protected) << 15);
-    Ok(wire::Setup {
-        token: token.get(),
-        individual: wire::Individual::new(
-            0x10, // TWT Information actions are not currently qualified.
-            wire::RequestType::from_raw(bits),
-            proposal.schedule.start().ticks,
-            count,
-            mantissa,
-            0,
-        )
-        .map_err(Error::Negotiation)?,
-    })
+    wire::Individual::new(
+        0x10, // TWT Information actions are not currently qualified.
+        wire::RequestType::from_raw(bits),
+        proposal.schedule.start().ticks,
+        count,
+        mantissa,
+        0,
+    )
+    .map_err(Error::Negotiation)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -122,9 +113,9 @@ pub enum Reply {
 /// One original pending setup dialog, not a second agreement owner.
 ///
 /// Keep exactly one receipt per pending authority ticket in the existing
-/// station control owner; choose nonzero tokens distinct from every live
-/// setup dialog on this association. A wire token wraps and is not a host
-/// lifetime identifier. Deferred ingress must first rejoin the original
+/// station control owner; the shared authority allocates the token and
+/// prevents duplicate receipts and concurrent token reuse. A wire token
+/// wraps and is not a host lifetime identifier. Deferred ingress must first rejoin the original
 /// producer, live link and shared station (and the original PMF gate).
 /// No management TX or replay ownership is created here.
 #[derive(Debug)]
@@ -139,16 +130,16 @@ pub struct Dialog {
 
 impl Dialog {
     /// Prepare a request from the original pending shared proposal.
-    /// No state transition or physical publication occurs.
+    /// Reserve the original pending dialogue token; no physical publication
+    /// or installed agreement state transition occurs.
     /// # Errors
     /// Stale or incompatible agreement/source or inexact wire geometry.
     pub fn new<S: AsRef<[Slot]> + AsMut<[Slot]>>(
         associated: &Associated,
         binding: Binding,
-        authority: &Authority<S>,
+        authority: &mut Authority<S>,
         registry: &Registry,
         ticket: twt::Ticket,
-        token: NonZeroU8,
         mode: Mode,
     ) -> Result<Self, Error> {
         associated.bss().validate(registry)?;
@@ -157,11 +148,18 @@ impl Dialog {
             || binding.peer != associated.route().source().link().station
             || binding.interface != associated.route().source().interface()
             || view.state != twt::State::Negotiating
-            || !matches!(view.pending.map(|p| p.action), Some(Action::Setup(_)))
+            || !view.pending.is_some_and(|pending| {
+                pending.peer_flow.is_none() && matches!(pending.action, Action::Setup(_))
+            })
         {
             return Err(Error::Stale);
         }
-        let request = request(view.agreement, view.key.flow(), token, mode)?;
+        let individual = request(view.agreement, view.key.flow(), mode)?;
+        let token = authority.setup_dialog(ticket).map_err(Error::Negotiation)?;
+        let request = wire::Setup {
+            token: token.get(),
+            individual,
+        };
         Ok(Self {
             associated: *associated,
             binding,
@@ -254,8 +252,15 @@ impl Dialog {
             return Err(Error::Wire);
         }
         authority.expire(now).map_err(Error::Negotiation)?;
-        self.binding
+        let view = self
+            .binding
             .current(authority, registry, self.ticket, false)?;
+        if !view
+            .pending
+            .is_some_and(|pending| self.matches_dialog(pending))
+        {
+            return Err(Error::Stale);
+        }
         self.phase = Phase::Visible;
         Ok(())
     }
@@ -282,9 +287,25 @@ impl Dialog {
         if self.phase != Phase::Private {
             return Err(Error::Action);
         }
+        if !authority
+            .view(self.ticket.id())
+            .and_then(|view| view.pending)
+            .is_some_and(|pending| self.matches_dialog(pending))
+        {
+            return Err(Error::Stale);
+        }
         authority
             .complete(self.ticket, Completion::NoEffect)
             .map_err(Error::Negotiation)
+    }
+
+    fn matches_dialog(&self, pending: twt::Pending) -> bool {
+        pending.ticket == self.ticket
+            && pending.peer_flow.is_none()
+            && matches!(pending.action, Action::Setup(_))
+            && pending
+                .dialog_token
+                .is_some_and(|token| token.get() == self.token())
     }
 
     fn parse_reply(&self, frame: &pmf::Admitted<'_>) -> Result<wire::Setup, Error> {
@@ -352,9 +373,9 @@ impl Dialog {
         let view = authority.view(self.ticket.id()).ok_or(Error::Stale)?;
         if view.key.scope() != self.associated.scope()
             || view.state != twt::State::Negotiating
-            || !view.pending.is_some_and(|pending| {
-                pending.ticket == self.ticket && matches!(pending.action, Action::Setup(_))
-            })
+            || !view
+                .pending
+                .is_some_and(|pending| self.matches_dialog(pending))
         {
             return Err(Error::Stale);
         }
@@ -369,9 +390,13 @@ impl Dialog {
                 .map_err(Error::Negotiation)?;
             return Ok(Reply::Declined(response));
         }
-        let prepared = self
-            .binding
-            .prepare_setup(authority, registry, self.ticket, response)
+        let prepared = authority
+            .observe_setup_flow(self.ticket, response.individual.request.flow())
+            .map_err(Error::Negotiation)
+            .and_then(|()| {
+                self.binding
+                    .prepare_setup(authority, registry, self.ticket, response)
+            })
             .and_then(|prepared| {
                 if self.mode == Mode::Demand
                     && !matches!(

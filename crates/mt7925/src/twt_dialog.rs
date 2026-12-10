@@ -389,11 +389,24 @@ impl Binding {
         ticket: twt::Ticket,
         allow_closing: bool,
     ) -> Result<twt::View, Error> {
+        let view = self.matching(authority, registry, ticket, allow_closing)?;
+        if view.pending.is_some_and(|pending| pending.uncertain) {
+            return Err(Error::Action);
+        }
+        Ok(view)
+    }
+
+    fn matching<S: AsRef<[Slot]> + AsMut<[Slot]>>(
+        self,
+        authority: &Authority<S>,
+        registry: &Registry,
+        ticket: twt::Ticket,
+        allow_closing: bool,
+    ) -> Result<twt::View, Error> {
         let view = authority.view(self.id).ok_or(Error::Stale)?;
         let pending = view.pending.ok_or(Error::Action)?;
         if view.key.scope() != self.scope
             || pending.ticket != ticket
-            || pending.uncertain
             || (!allow_closing && (view.closing || view.clock_lost))
         {
             return Err(Error::Action);
@@ -418,18 +431,19 @@ impl Binding {
 
     /// Prepare an add from an actual peer acceptance matched to the outstanding
     /// setup dialog. Only the original negotiation receipt may call this.
-    /// No state transition occurs until independently qualified installation.
+    /// The accepted flow is reserved atomically; it remains Negotiating until
+    /// independently qualified installation.
     /// # Errors
     /// Stale ownership, wrong pending ticket, unsupported negotiation,
     /// or a conflicting accepted flow.
     fn prepare_setup<S: AsRef<[Slot]> + AsMut<[Slot]>>(
         self,
-        authority: &Authority<S>,
+        authority: &mut Authority<S>,
         registry: &Registry,
         ticket: twt::Ticket,
         response: wire::Setup,
     ) -> Result<Prepared, Error> {
-        let view = self.current(authority, registry, ticket, false)?;
+        let view = self.matching(authority, registry, ticket, false)?;
         if view.state != twt::State::Negotiating
             || !matches!(view.pending.map(|p| p.action), Some(Action::Setup(_)))
         {
@@ -445,7 +459,7 @@ impl Binding {
             agreement: accepted.agreement,
         };
         authority
-            .validate_application(ticket, candidate)
+            .accept_setup(ticket, flow, accepted.agreement)
             .map_err(|error| {
                 if error == twt::Error::Busy {
                     Error::Conflict
@@ -453,6 +467,11 @@ impl Binding {
                     Error::Negotiation(error)
                 }
             })?;
+        // A valid but late peer acceptance still owns its assigned flow.
+        // Do not publish an expired/uncertain installation.
+        if view.pending.is_some_and(|pending| pending.uncertain) {
+            return Err(Error::Action);
+        }
         let target = Target {
             flow: number,
             ..self.target

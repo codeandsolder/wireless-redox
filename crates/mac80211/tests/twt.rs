@@ -643,3 +643,143 @@ fn exact_individual_wire_fields_and_qualified_acceptance() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn peer_acceptance_atomically_reserves_assigned_flow_without_installing() -> TestResult {
+    let mut authority = checked(Authority::new(EPOCH, HOST, [Slot::EMPTY; 3]))?;
+    let proposal = agreement(1000, Owner::Host)?;
+    let accepted = agreement(2000, Owner::Host)?;
+    let original = checked(authority.setup(key(20, 1)?, proposal, SUPPORT, at(HOST, 0), nz(10)))?;
+    let token = checked(authority.setup_dialog(original.ticket))?;
+    let flow = Flow::Individual(2);
+    let id = original.ticket.id();
+    checked(authority.accept_setup(original.ticket, flow, accepted))?;
+    let view = authority.view(id).ok_or("lost acceptance")?;
+    assert_eq!(view.key, key(20, 2)?);
+    assert_eq!(view.agreement, accepted);
+    assert_eq!(view.state, State::Negotiating);
+    let pending = view.pending.ok_or("lost pending action")?;
+    assert_eq!(pending.action, Action::Setup(proposal));
+    assert!(pending.setup_accepted);
+    assert_eq!(pending.dialog_token, Some(token));
+    assert_eq!(
+        authority.availability(id, TimeRange::point(at(TSF, 2000))),
+        Ok(Availability::Unavailable)
+    );
+    assert_eq!(
+        authority.setup(key(20, 2)?, proposal, SUPPORT, at(HOST, 0), nz(10)),
+        Err(Error::Busy)
+    );
+    // The superseded proposed flow, not the accepted flow, is free again.
+    checked(authority.setup(key(20, 1)?, proposal, SUPPORT, at(HOST, 0), nz(10)))?;
+    assert_eq!(
+        authority.complete(
+            original.ticket,
+            Completion::Applied(Applied::Setup {
+                flow,
+                agreement: proposal
+            })
+        ),
+        Err(Error::Completion)
+    );
+    assert_eq!(
+        authority.accept_setup(original.ticket, flow, proposal),
+        Err(Error::Completion)
+    );
+    checked(authority.expire(at(HOST, 10)))?;
+    assert!(
+        authority
+            .view(id)
+            .and_then(|view| view.pending)
+            .is_some_and(|pending| pending.uncertain)
+    );
+    assert_eq!(
+        authority.setup(key(20, 2)?, proposal, SUPPORT, at(HOST, 10), nz(10)),
+        Err(Error::Busy)
+    );
+    checked(authority.complete(
+        original.ticket,
+        Completion::Applied(Applied::Setup {
+            flow,
+            agreement: accepted,
+        }),
+    ))?;
+    assert_eq!(
+        authority.view(id).ok_or("lost installation")?.state,
+        State::Active
+    );
+    Ok(())
+}
+
+#[test]
+fn dialog_tokens_wrap_without_reusing_a_retained_uncertain_dialogue() -> TestResult {
+    let mut authority = checked(Authority::new(EPOCH, HOST, [Slot::EMPTY; 2]))?;
+    let proposal = agreement(1000, Owner::Host)?;
+    let first = checked(authority.setup(key(20, 0)?, proposal, SUPPORT, at(HOST, 0), nz(1)))?;
+    let first_token = checked(authority.setup_dialog(first.ticket))?;
+    assert_eq!(authority.setup_dialog(first.ticket), Err(Error::Busy));
+    checked(authority.expire(at(HOST, 1)))?;
+    for _ in 0..512 {
+        let next = checked(authority.setup(key(20, 1)?, proposal, SUPPORT, at(HOST, 1), nz(10)))?;
+        let token = checked(authority.setup_dialog(next.ticket))?;
+        assert_ne!(token, first_token);
+        checked(authority.complete(next.ticket, Completion::NoEffect))?;
+    }
+    let pending = authority
+        .view(first.ticket.id())
+        .and_then(|view| view.pending)
+        .ok_or("lost unknown")?;
+    assert!(pending.uncertain);
+    assert_eq!(pending.dialog_token, Some(first_token));
+    // A real late acceptance reserves the peer-assigned flow but does not
+    // magically undo deadline uncertainty or install the agreement.
+    checked(authority.accept_setup(first.ticket, Flow::Individual(1), proposal))?;
+    let view = authority.view(first.ticket.id()).ok_or("lost acceptance")?;
+    assert_eq!(view.key.flow(), Flow::Individual(1));
+    assert!(
+        view.pending
+            .is_some_and(|pending| pending.setup_accepted && pending.uncertain)
+    );
+    assert_eq!(
+        authority.setup(key(20, 1)?, proposal, SUPPORT, at(HOST, 1), nz(10)),
+        Err(Error::Busy)
+    );
+    Ok(())
+}
+
+#[test]
+fn conflicting_observed_peer_flow_blocks_reuse_and_existing_service_until_reconciled() -> TestResult
+{
+    let mut authority = checked(Authority::new(EPOCH, HOST, [Slot::EMPTY; 3]))?;
+    let params = agreement(1000, Owner::Host)?;
+    let active = install(&mut authority, key(20, 2)?, params, 0)?;
+    let time = TimeRange::point(at(TSF, 1000));
+    assert!(matches!(
+        authority.availability(active, time),
+        Ok(Availability::Inside { .. })
+    ));
+    let proposal = checked(authority.setup(key(20, 1)?, params, SUPPORT, at(HOST, 0), nz(10)))?;
+    checked(authority.observe_setup_flow(proposal.ticket, Flow::Individual(2)))?;
+    assert_eq!(
+        authority.accept_setup(proposal.ticket, Flow::Individual(2), params),
+        Err(Error::Busy)
+    );
+    checked(authority.complete(proposal.ticket, Completion::Unknown))?;
+    assert_eq!(
+        authority.availability(active, time),
+        Ok(Availability::Unavailable)
+    );
+    let terminate = checked(authority.begin(active, Action::Terminate, at(HOST, 1), nz(10)))?;
+    checked(authority.complete(terminate.ticket, Completion::Applied(Applied::Terminated)))?;
+    assert_eq!(
+        authority.setup(key(20, 2)?, params, SUPPORT, at(HOST, 1), nz(10)),
+        Err(Error::Busy)
+    );
+    assert_eq!(
+        authority.setup(key(20, 1)?, params, SUPPORT, at(HOST, 1), nz(10)),
+        Err(Error::Busy)
+    );
+    checked(authority.complete(proposal.ticket, Completion::NoEffect))?;
+    checked(authority.setup(key(20, 2)?, params, SUPPORT, at(HOST, 1), nz(10)))?;
+    Ok(())
+}

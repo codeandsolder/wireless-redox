@@ -190,25 +190,16 @@ const NEGOTIATION_TIME: Stamp = Stamp {
 fn dialogue(
     registry: &Registry,
     peer: Station,
-    authority: &Authority<[Slot; 4]>,
+    authority: &mut Authority<[Slot; 4]>,
     binding: Binding,
     ticket: twt::Ticket,
-    token: NonZeroU8,
     mode: Mode,
 ) -> Result<(Associated, Dialog), Error> {
     let (interface, _) = registry.interface(peer).map_err(|_| Error::Stale)?;
     let (station, route) =
         exchange::connected(registry, interface, peer).map_err(|_| Error::Stale)?;
     let associated = Associated::new(registry, route, route.source().link(), &station, SCOPE)?;
-    let dialog = Dialog::new(
-        &associated,
-        binding,
-        authority,
-        registry,
-        ticket,
-        token,
-        mode,
-    )?;
+    let dialog = Dialog::new(&associated, binding, authority, registry, ticket, mode)?;
     Ok((associated, dialog))
 }
 
@@ -288,18 +279,11 @@ fn prepare_setup(
     registry: &Registry,
     peer: Station,
     ticket: twt::Ticket,
-    token: NonZeroU8,
-    response: wire::Setup,
+    mut response: wire::Setup,
 ) -> Result<Prepared, Error> {
-    let (associated, mut dialog) = dialogue(
-        registry,
-        peer,
-        authority,
-        binding,
-        ticket,
-        token,
-        Mode::Suggest,
-    )?;
+    let (associated, mut dialog) =
+        dialogue(registry, peer, authority, binding, ticket, Mode::Suggest)?;
+    response.token = dialog.token();
     arm_dialog(&mut dialog, &associated, authority, registry)?;
     match receive_reply(&mut dialog, &associated, authority, registry, response)? {
         Reply::Install(prepared) => Ok(prepared),
@@ -470,10 +454,9 @@ fn setup_counteroffer_and_delete_preserve_original_authority() -> TestResult {
     let (associated, mut dialog) = checked(dialogue(
         &registry,
         peer,
-        &authority,
+        &mut authority,
         binding,
         pending.ticket,
-        TOKEN,
         Mode::Suggest,
     ))?;
     checked(arm_dialog(
@@ -482,6 +465,7 @@ fn setup_counteroffer_and_delete_preserve_original_authority() -> TestResult {
         &mut authority,
         &registry,
     ))?;
+    assert_eq!(dialog.token(), TOKEN.get());
     let mut wrong = accepted;
     wrong.token = 2;
     assert_eq!(
@@ -509,7 +493,20 @@ fn setup_counteroffer_and_delete_preserve_original_authority() -> TestResult {
         ),
         Err(Error::Stale)
     );
-    assert_eq!(authority.view(id), before);
+    let reserved = authority.view(id).ok_or("accepted reservation")?;
+    assert_eq!(reserved.state, State::Negotiating);
+    assert_eq!(reserved.key.flow(), Flow::Individual(3));
+    assert!(
+        reserved
+            .pending
+            .is_some_and(|pending| pending.setup_accepted)
+    );
+    assert_eq!(
+        reserved.pending.map(|pending| pending.action),
+        before
+            .and_then(|view| view.pending)
+            .map(|pending| pending.action)
+    );
     assert_eq!(prepared.ticket(), pending.ticket);
     assert_eq!(
         &prepared.record().bytes()[8..16],
@@ -559,10 +556,9 @@ fn unsupported_peer_acceptance_retains_uncertain_ownership() -> TestResult {
         let (associated, mut dialog) = checked(dialogue(
             &registry,
             peer,
-            &authority,
+            &mut authority,
             binding,
             pending.ticket,
-            TOKEN,
             Mode::Suggest,
         ))?;
         checked(arm_dialog(
@@ -571,7 +567,8 @@ fn unsupported_peer_acceptance_retains_uncertain_ownership() -> TestResult {
             &mut authority,
             &registry,
         ))?;
-        let answer = response(1, flags, 0, 4, 1000, 10)?;
+        let mut answer = response(1, flags, 0, 4, 1000, 10)?;
+        answer.token = dialog.token();
         assert_eq!(
             receive_reply(&mut dialog, &associated, &mut authority, &registry, answer),
             Err(Error::Negotiation(twt::Error::Unsupported))
@@ -598,7 +595,6 @@ fn conflicting_peer_acceptance_retains_uncertain_ownership() -> TestResult {
             &registry,
             peer,
             pending.ticket,
-            TOKEN,
             response(3, 0, 0, 4, 1000, 10)?
         ),
         Err(Error::Conflict)
@@ -610,11 +606,18 @@ fn conflicting_peer_acceptance_retains_uncertain_ownership() -> TestResult {
             .is_some_and(|pending| pending.uncertain)
     );
     assert!(authority.view(other.ticket.id()).is_some());
+    let retained = authority
+        .view(id)
+        .and_then(|view| view.pending)
+        .ok_or("lost conflict")?;
+    assert_eq!(retained.peer_flow, Some(Flow::Individual(3)));
+    checked(authority.complete(other.ticket, Completion::NoEffect))?;
+    assert!(setup(&mut authority, SCOPE, 3, SUPPORT).is_err());
     Ok(())
 }
 
 #[test]
-fn flow_conflict_after_acceptance_is_revalidated_at_firmware_publication() -> TestResult {
+fn peer_assigned_flow_is_reserved_before_firmware_publication() -> TestResult {
     let (registry, _, peer, mut authority) = fixture()?;
     let pending = setup(&mut authority, SCOPE, 1, BASE)?;
     let binding = checked(Binding::new(
@@ -630,15 +633,21 @@ fn flow_conflict_after_acceptance_is_revalidated_at_firmware_publication() -> Te
         &registry,
         peer,
         pending.ticket,
-        TOKEN,
         response(2, 0, 0, 4, 1000, 10)?,
     ))?;
-    let later = setup(&mut authority, SCOPE, 2, SUPPORT)?;
-    assert_eq!(
-        prepared.validate(&authority, &registry),
-        Err(Error::Negotiation(twt::Error::Busy))
+    let reserved = authority
+        .view(pending.ticket.id())
+        .ok_or("accepted reservation")?;
+    assert_eq!(reserved.state, State::Negotiating);
+    assert_eq!(reserved.key.flow(), Flow::Individual(2));
+    assert!(
+        reserved
+            .pending
+            .is_some_and(|pending| pending.setup_accepted)
     );
-    checked(authority.complete(later.ticket, Completion::NoEffect))?;
+    assert!(setup(&mut authority, SCOPE, 2, SUPPORT).is_err());
+    let other = setup(&mut authority, SCOPE, 1, SUPPORT)?;
+    assert_ne!(other.ticket.id(), pending.ticket.id());
     checked(prepared.validate(&authority, &registry))?;
     Ok(())
 }
@@ -684,7 +693,6 @@ fn stale_peer_activation_and_wrong_scope_are_rejected() -> TestResult {
         &registry,
         peer,
         pending.ticket,
-        TOKEN,
         accepted,
     ))?;
     checked(registry.close(peer))?;
@@ -699,7 +707,6 @@ fn stale_peer_activation_and_wrong_scope_are_rejected() -> TestResult {
             &registry,
             peer,
             pending.ticket,
-            TOKEN,
             accepted
         ),
         Err(Error::Stale)
@@ -755,7 +762,6 @@ fn resume_readds_original_encoding_at_full_confirmed_target() -> TestResult {
         &registry,
         peer,
         pending.ticket,
-        TOKEN,
         response(5, 0x8010, 0x20, 3, 0x4567, 4)?,
     ))?;
     checked(authority.complete(
@@ -934,7 +940,6 @@ fn firmware_slot_is_owned_once_and_reused_only_after_definitive_retirement() -> 
         &registry,
         peer,
         first.ticket,
-        TOKEN,
         response(1, 0, 0, 4, 1000, 10)?,
     ))?;
     assert_eq!(first_record.record().bytes()[8], 0);
@@ -954,7 +959,6 @@ fn firmware_slot_is_owned_once_and_reused_only_after_definitive_retirement() -> 
         &registry,
         peer,
         second.ticket,
-        TOKEN,
         response(2, 0, 0, 4, 1000, 10)?,
     ))?;
     assert_eq!(second_record.record().bytes()[8], 1);
@@ -974,7 +978,6 @@ fn firmware_slot_is_owned_once_and_reused_only_after_definitive_retirement() -> 
         &registry,
         peer,
         third.ticket,
-        TOKEN,
         response(3, 0, 0, 4, 1000, 10)?,
     ))?;
     assert_eq!(third_record.record().bytes()[8], 0);
@@ -990,7 +993,6 @@ fn firmware_slot_is_owned_once_and_reused_only_after_definitive_retirement() -> 
             &registry,
             peer,
             third.ticket,
-            TOKEN,
             response(3, 0, 0, 4, 1000, 10)?
         )
         .is_err()
@@ -1733,7 +1735,6 @@ mod exchange {
             &registry,
             peer,
             pending.ticket,
-            TOKEN,
             response(1, 0, 0, 4, 1000, 10)?,
         ))?;
         let mut wire = Wire {
@@ -1820,7 +1821,6 @@ mod exchange {
                 &registry,
                 peer,
                 pending.ticket,
-                TOKEN,
                 response(1, 0, 0, 4, 1000, 10)?,
             ))?;
             let mut wire = Wire::default();
