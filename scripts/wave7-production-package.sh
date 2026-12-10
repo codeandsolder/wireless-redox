@@ -517,11 +517,36 @@ check_policy() {
     ' sh "$boot" "$root" "$module" "$layout" || fail "invalid boot policy or competing autoload: $root"
 }
 
-# The diagnostic's physical admission is owned by the actual installed
-# preinit/init scripts, not just the marker and configuration. Verify
-# their original committed bytes, executable modes and service links
-# independently of the signed APK/root replay. A stale but signed
-# base-files package must not satisfy a corrected OpenWrt source pin.
+# The installed base-files version must name the exact source commit.
+# getver.sh's numerical upstream count may change when a branch is
+# published; the unique commit suffix is the immutable build identity.
+check_image_source_revision() (
+    local tree=$1 revision=$2 root=$3 version suffix
+    local -a lines
+    [[ "$revision" =~ ^[0-9a-f]{40}$ ]] || fail 'full OpenWrt source revision required'
+    for path in etc/openwrt_version etc/openwrt_release; do
+        test -f "$root/$path" && test ! -L "$root/$path" ||
+            fail "missing regular image source identity: $path"
+    done
+    mapfile -t lines < "$root/etc/openwrt_version"
+    [[ ${#lines[@]} == 1 && "${lines[0]}" =~ ^r[0-9]+(\+[0-9]+)?-([0-9a-f]{7,40})$ ]] ||
+        fail 'invalid installed OpenWrt source version'
+    version=${lines[0]}
+    suffix=${BASH_REMATCH[2]}
+    printf '%s\n' "$version" | cmp -s - "$root/etc/openwrt_version" ||
+        fail 'noncanonical installed OpenWrt version'
+    [[ "$(git -C "$tree" rev-parse --verify "$suffix^{commit}")" == "$revision" ]] ||
+        fail 'installed OpenWrt source version differs from pinned commit'
+    mapfile -t lines < <(rg '^DISTRIB_REVISION=' "$root/etc/openwrt_release")
+    [[ ${#lines[@]} == 1 && "${lines[0]}" == "DISTRIB_REVISION='$version'" ]] ||
+        fail 'installed OpenWrt release revision differs from version'
+    printf 'Exact installed OpenWrt source revision: %s (%s)\n' "$version" "$revision"
+)
+
+# Physical admission is owned by the actual installed preinit/init
+# scripts, not just the marker and configuration. Verify their original
+# committed bytes, executable modes and service links independently of
+# the signed APK/root replay.
 check_boot_policy_source() (
     local tree=$1 revision=$2 root=$3 scratch=$4
     local prefix=target/linux/qualcommbe/ipq53xx/base-files
@@ -719,6 +744,7 @@ main() (
         "$image_base/wireless-redox-$source_revision" "$module"
     check_image_package_authenticity "$tree" "$root" "$work" "$release" "$abi" "$package" "$dfs_apk"
     check_image_root_replay "$tree" "$root" "$work" "$work/root-replay.json"
+    check_image_source_revision "$tree" "$owrt_revision" "$root"
     check_boot_policy_source "$tree" "$owrt_revision" "$root" "$work"
     "$tree/scripts/wave7/host/verify-wave7-apk-signatures.sh" "$tree" "$root" "$work" \
         "$receipt/image.apk" "$receipt/first.apk" "$receipt/second.apk"

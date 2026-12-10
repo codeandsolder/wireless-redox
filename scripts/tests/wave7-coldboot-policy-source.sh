@@ -33,6 +33,11 @@ reject() {
     rg -Fq "$3" "$work/rejected"
 }
 check "$work/current"
+check_image_source_revision "$tree" "$revision" "$work/current"
+if (check_image_source_revision "$tree" "$revision" "$work/old") > "$work/rejected" 2>&1; then
+    echo 'accepted old signed base-files source identity' >&2
+    exit 1
+fi
 reject "$work/old" old-signed-base-files 'installed boot policy bytes differ'
 candidate="$work/candidate"
 cp -a "$work/current" "$candidate"
@@ -55,4 +60,18 @@ rm "$candidate/$path"
 reject "$candidate" disabled-service "missing installed boot-policy link: $path"
 cp -a "$work/current/$path" "$candidate/$path"
 check "$candidate"
+check_image_source_revision "$tree" "$revision" "$candidate"
+printf '\nDISTRIB_REVISION=wrong\n' >> "$candidate/etc/openwrt_release"
+if (check_image_source_revision "$tree" "$revision" "$candidate") > "$work/rejected" 2>&1; then
+    echo 'accepted duplicate installed release revision' >&2
+    exit 1
+fi
+cp "$work/current/etc/openwrt_release" "$candidate/etc/openwrt_release"
+printf 'r1-0000000\n' > "$candidate/etc/openwrt_version"
+if (check_image_source_revision "$tree" "$revision" "$candidate") > "$work/rejected" 2>&1; then
+    echo 'accepted substituted installed source revision' >&2
+    exit 1
+fi
+cp "$work/current/etc/openwrt_version" "$candidate/etc/openwrt_version"
+check_image_source_revision "$tree" "$revision" "$candidate"
 echo WAVE7_ACTUAL_SIGNED_BOOT_POLICY_SOURCE_PASS

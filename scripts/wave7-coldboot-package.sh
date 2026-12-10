@@ -88,6 +88,7 @@ check_dynamic_providers "$kernel/.config" "$root" "$release"
 
 check_image_package_authenticity "$tree" "$root" "$work" "$release" "$abi" "$native_apk" "$dfs_apk" "$regdb_apk"
 check_image_root_replay "$tree" "$root" "$work" "$evidence/root-replay.json"
+check_image_source_revision "$tree" "$owrt_revision" "$root"
 check_boot_policy_source "$tree" "$owrt_revision" "$root" "$work"
 cp "$work/boot-policy-source.tree" "$evidence/"
 cp "$work/root-replay.log" "$evidence/"
