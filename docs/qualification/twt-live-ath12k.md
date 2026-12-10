@@ -175,3 +175,6 @@ with managed sccache and stack-size emission: Transport radio
 prepare 912 B, controller prepare 752 B, phase 48 B, timeout
 80 B, Wave7 encoder 32 B. All new measured frames below 2048 B.
 Receipts native-twt-radio-arm64.log and native-twt-radio-stack.txt.
+
+Final strict Clippy passed for both focused targets; all five TWT
+CE ingress tests passed again after the test-only helper extraction.
