@@ -2364,3 +2364,208 @@ fn peer_teardown_during_accepted_setup_revokes_unpublished_installation() -> Tes
     assert_eq!(authority.view(original.ticket.id()), Some(retained));
     Ok(())
 }
+
+#[test]
+fn local_teardown_joins_original_packet_before_table_delete_and_prevents_rollback_after_retirement()
+-> TestResult {
+    use twt_dialog::teardown::Local;
+    let (registry, _, peer, mut authority) = fixture()?;
+    let original = setup(&mut authority, SCOPE, 1, SUPPORT)?;
+    let id = original.ticket.id();
+    let binding = checked(Binding::new(&authority, id, &registry, peer, SCOPE))?;
+    let (associated, mut dialog) = checked(dialogue(
+        &registry,
+        peer,
+        &mut authority,
+        binding,
+        original.ticket,
+        Mode::Suggest,
+    ))?;
+    checked(arm_dialog(
+        &mut dialog,
+        &associated,
+        &mut authority,
+        &registry,
+    ))?;
+    let mut response = response(3, 0, 0, 4, 1000, 10)?;
+    response.token = dialog.token();
+    let Some(prepared) = checked(receive_reply(
+        &mut dialog,
+        &associated,
+        &mut authority,
+        &registry,
+        response,
+    ))?
+    else {
+        return Err("missing installation".into());
+    };
+    checked(authority.complete(
+        original.ticket,
+        Completion::Applied(prepared.candidate().ok_or("candidate")?),
+    ))?;
+    let first = checked(authority.begin(id, Action::Terminate, NEGOTIATION_TIME, nz(100)))?;
+    let early = checked(binding.prepare_delete(&authority, &registry, first.ticket))?;
+    let local = checked(Local::new(
+        &associated,
+        binding,
+        &mut authority,
+        &registry,
+        first.ticket,
+    ))?;
+    assert_eq!(local.body(), [22, 7, 3]);
+    assert!(matches!(
+        Local::new(
+            &associated,
+            binding,
+            &mut authority,
+            &registry,
+            first.ticket
+        ),
+        Err(Error::Negotiation(twt::Error::State))
+    ));
+    assert_eq!(early.validate(&authority, &registry), Err(Error::Action));
+    let mut bytes = [0; 27];
+    checked(local.write_frame(&mut bytes))?;
+    let link = associated.route().source().link();
+    assert_eq!(&bytes[..2], &[0xd0, 0]);
+    assert_eq!(&bytes[4..10], &link.addresses.peer);
+    assert_eq!(&bytes[10..16], &link.addresses.local);
+    assert_eq!(&bytes[16..22], &link.addresses.bssid);
+    bytes[26] ^= 1;
+    assert_eq!(
+        local.arm(
+            &associated,
+            &mut authority,
+            &registry,
+            NEGOTIATION_TIME,
+            &bytes
+        ),
+        Err(Error::Wire)
+    );
+    bytes[26] ^= 1;
+    checked(local.arm(
+        &associated,
+        &mut authority,
+        &registry,
+        NEGOTIATION_TIME,
+        &bytes,
+    ))?;
+    assert_eq!(local.cancel(&mut authority), Err(Error::Action));
+    assert_eq!(early.validate(&authority, &registry), Err(Error::Action));
+    checked(local.rollback(&mut authority))?;
+    checked(local.cancel(&mut authority))?;
+    assert!(
+        authority
+            .view(id)
+            .is_some_and(|view| !view.closing && view.pending.is_none())
+    );
+
+    let second = checked(authority.begin(id, Action::Terminate, NEGOTIATION_TIME, nz(100)))?;
+    let local = checked(Local::new(
+        &associated,
+        binding,
+        &mut authority,
+        &registry,
+        second.ticket,
+    ))?;
+    checked(local.write_frame(&mut bytes))?;
+    checked(local.arm(
+        &associated,
+        &mut authority,
+        &registry,
+        NEGOTIATION_TIME,
+        &bytes,
+    ))?;
+    assert_eq!(
+        binding.prepare_delete(&authority, &registry, second.ticket),
+        Err(Error::Action)
+    );
+    checked(local.retired(&mut authority))?;
+    assert_eq!(
+        local.rollback(&mut authority),
+        Err(Error::Negotiation(twt::Error::State))
+    );
+    assert_eq!(local.cancel(&mut authority), Err(Error::Action));
+    assert!(
+        authority
+            .view(id)
+            .is_some_and(|view| view.closing && view.state == State::Active)
+    );
+    let deletion = checked(binding.prepare_delete(&authority, &registry, second.ticket))?;
+    checked(deletion.validate(&authority, &registry))?;
+    assert_eq!(&deletion.record().bytes()[8..16], &[0, 2, 5, 3, 1, 0, 0, 0]);
+    checked(authority.complete(second.ticket, Completion::Unknown))?;
+    assert!(authority.view(id).is_some());
+    checked(authority.complete(second.ticket, Completion::Applied(Applied::Terminated)))?;
+    assert!(authority.view(id).is_none());
+    Ok(())
+}
+
+#[test]
+fn paused_agreement_terminates_without_a_second_table_delete() -> TestResult {
+    use twt_dialog::teardown::Local;
+    let (registry, _, peer, mut authority) = fixture()?;
+    let original = setup(&mut authority, SCOPE, 1, SUPPORT.union(Features::PAUSE))?;
+    let id = original.ticket.id();
+    let binding = checked(Binding::new(&authority, id, &registry, peer, SCOPE))?;
+    let (associated, mut dialog) = checked(dialogue(
+        &registry,
+        peer,
+        &mut authority,
+        binding,
+        original.ticket,
+        Mode::Suggest,
+    ))?;
+    checked(arm_dialog(
+        &mut dialog,
+        &associated,
+        &mut authority,
+        &registry,
+    ))?;
+    let mut response = response(1, 0, 0, 4, 1000, 10)?;
+    response.token = dialog.token();
+    let Some(prepared) = checked(receive_reply(
+        &mut dialog,
+        &associated,
+        &mut authority,
+        &registry,
+        response,
+    ))?
+    else {
+        return Err("missing installation".into());
+    };
+    checked(authority.complete(
+        original.ticket,
+        Completion::Applied(prepared.candidate().ok_or("candidate")?),
+    ))?;
+    let pause = checked(authority.begin(id, Action::Pause, NEGOTIATION_TIME, nz(100)))?;
+    checked(binding.prepare_delete(&authority, &registry, pause.ticket))?;
+    // Independent evidence that this paused table entry was removed.
+    checked(authority.complete(pause.ticket, Completion::Applied(Applied::Paused)))?;
+    let termination = checked(authority.begin(id, Action::Terminate, NEGOTIATION_TIME, nz(100)))?;
+    let local = checked(Local::new(
+        &associated,
+        binding,
+        &mut authority,
+        &registry,
+        termination.ticket,
+    ))?;
+    let mut bytes = [0; 27];
+    checked(local.write_frame(&mut bytes))?;
+    checked(local.arm(
+        &associated,
+        &mut authority,
+        &registry,
+        NEGOTIATION_TIME,
+        &bytes,
+    ))?;
+    checked(local.retired(&mut authority))?;
+    assert_eq!(
+        binding.prepare_delete(&authority, &registry, termination.ticket),
+        Err(Error::Action)
+    );
+    // The test supplies actual independent peer/firmware cleanup proof.
+    checked(authority.complete(termination.ticket, Completion::Applied(Applied::Terminated)))?;
+    assert!(authority.view(id).is_none());
+    Ok(())
+}

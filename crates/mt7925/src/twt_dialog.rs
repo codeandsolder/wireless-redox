@@ -549,12 +549,7 @@ impl Binding {
         ticket: twt::Ticket,
     ) -> Result<Prepared, Error> {
         let view = self.current(authority, registry, ticket, true)?;
-        if view.state != twt::State::Active
-            || !matches!(
-                view.pending.map(|p| p.action),
-                Some(Action::Pause | Action::Terminate)
-            )
-        {
+        if !delete_ready(view) {
             return Err(Error::Action);
         }
         let Flow::Individual(flow) = view.key.flow() else {
@@ -570,6 +565,19 @@ impl Binding {
             candidate: None,
         })
     }
+}
+
+// A host-originated teardown must join the original management packet
+// before deleting its firmware table. Peer-originated termination and
+// firmware-only cleanup need no host packet reservation.
+fn delete_ready(view: twt::View) -> bool {
+    view.state == twt::State::Active
+        && view.pending.is_some_and(|pending| {
+            matches!(pending.action, Action::Pause | Action::Terminate)
+                && pending
+                    .teardown
+                    .is_none_or(|stage| stage == twt::TeardownStage::Retired)
+        })
 }
 
 /// Failure of the original serialized firmware transaction. A command
@@ -644,8 +652,12 @@ impl Prepared {
         authority: &Authority<S>,
         registry: &Registry,
     ) -> Result<(), Error> {
-        self.binding
-            .current(authority, registry, self.ticket, self.candidate.is_none())?;
+        let view =
+            self.binding
+                .current(authority, registry, self.ticket, self.candidate.is_none())?;
+        if self.candidate.is_none() && !delete_ready(view) {
+            return Err(Error::Action);
+        }
         if let Some(candidate) = self.candidate {
             authority
                 .validate_application(self.ticket, candidate)

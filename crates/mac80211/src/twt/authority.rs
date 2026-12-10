@@ -118,6 +118,32 @@ pub enum State {
     Paused,
 }
 
+/// Host-managed individual teardown packet lifecycle. The actual native
+/// management slot retains physical TX, DMA and status ownership.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TeardownStage {
+    /// Original packet reserved but definitely not device-visible.
+    Private,
+    /// Original packet armed; it may be visible to the device.
+    Visible,
+    /// Original visible packet definitively retired. Not evidence of peer
+    /// delivery, remote agreement removal or firmware-table deletion.
+    Retired,
+}
+
+/// Events supplied by the original management packet owner.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TeardownEvent {
+    /// Reserve exactly one host teardown for the original action.
+    Reserve,
+    /// Arm at the actual publication gate.
+    Arm,
+    /// Definitive pre-doorbell rollback.
+    Rollback,
+    /// Join the original visible packet's terminal ownership.
+    Retired,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Flight {
     ticket: Ticket,
@@ -127,6 +153,7 @@ struct Flight {
     setup_accepted: bool,
     dialog_token: Option<NonZeroU8>,
     peer_flow: Option<Flow>,
+    teardown: Option<TeardownStage>,
 }
 
 /// Outstanding command and its original deadline, exposed for transport.
@@ -149,6 +176,8 @@ pub struct Pending {
     /// Actual peer-accepted flow even when its parameters conflict or
     /// cannot yet be represented. Retained until qualified reconciliation.
     pub peer_flow: Option<Flow>,
+    /// Original host-managed teardown packet stage, if reserved.
+    pub teardown: Option<TeardownStage>,
 }
 
 impl From<Flight> for Pending {
@@ -161,6 +190,7 @@ impl From<Flight> for Pending {
             setup_accepted: value.setup_accepted,
             dialog_token: value.dialog_token,
             peer_flow: value.peer_flow,
+            teardown: value.teardown,
         }
     }
 }
@@ -465,6 +495,7 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> Authority<S> {
                 setup_accepted: false,
                 dialog_token: None,
                 peer_flow: None,
+                teardown: None,
             },
             elapsed,
         ))
@@ -580,6 +611,13 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> Authority<S> {
             .flight
             .filter(|f| f.ticket == ticket)
             .ok_or(Error::Stale)?;
+        if matches!(result, Applied::Terminated)
+            && flight
+                .teardown
+                .is_some_and(|stage| stage != TeardownStage::Retired)
+        {
+            return Err(Error::State);
+        }
         let updated = entry.apply(flight.action, result)?;
         if let Some(updated) = updated
             && matches!(flight.action, Action::Setup(_))
@@ -659,6 +697,43 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> Authority<S> {
         flight.dialog_token = Some(token);
         self.slots.as_mut()[ticket.id.slot].0 = Some(entry);
         Ok(token)
+    }
+
+    /// Advance the original host-managed teardown packet under its
+    /// existing physical publication/retirement owner.
+    ///
+    /// The original shared ticket is retained throughout. A visible
+    /// packet is never private unless the physical gate proves rollback.
+    /// Retirement closes all owners of its possibly affected flow, even
+    /// after a deadline, without claiming delivery or table deletion.
+    /// A firmware-managed termination need not reserve a host packet.
+    /// # Errors
+    /// Foreign/non-termination action, uncertain new publication or
+    /// incompatible original packet transition.
+    pub fn teardown_dialog(&mut self, ticket: Ticket, event: TeardownEvent) -> Result<()> {
+        let mut entry = self.entry(ticket.id)?;
+        let flight = entry
+            .flight
+            .as_mut()
+            .filter(|flight| flight.ticket == ticket)
+            .ok_or(Error::Stale)?;
+        if flight.action != Action::Terminate || entry.state == State::Negotiating {
+            return Err(Error::State);
+        }
+        flight.teardown = Some(match (flight.teardown, event) {
+            (None, TeardownEvent::Reserve) if !flight.uncertain => TeardownStage::Private,
+            (Some(TeardownStage::Private), TeardownEvent::Arm) if !flight.uncertain => {
+                TeardownStage::Visible
+            }
+            (Some(TeardownStage::Visible), TeardownEvent::Rollback) => TeardownStage::Private,
+            (Some(TeardownStage::Visible), TeardownEvent::Retired) => TeardownStage::Retired,
+            _ => return Err(Error::State),
+        });
+        self.slots.as_mut()[ticket.id.slot].0 = Some(entry);
+        if event == TeardownEvent::Retired {
+            self.close_flow(entry.key);
+        }
+        Ok(())
     }
 
     /// Record the actual flow accepted by the peer before decoding or
@@ -745,6 +820,14 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> Authority<S> {
                 });
             }
             Completion::NoEffect => {
+                if matches!(
+                    flight.teardown,
+                    Some(TeardownStage::Visible | TeardownStage::Retired)
+                ) {
+                    // A possibly visible teardown cannot be undone by a
+                    // failed local firmware command or absent TX status.
+                    return Err(Error::State);
+                }
                 if matches!(flight.action, Action::Setup(_)) {
                     self.slots.as_mut()[ticket.id.slot].0 = None;
                     return Ok(());

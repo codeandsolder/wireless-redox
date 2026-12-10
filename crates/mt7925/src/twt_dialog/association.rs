@@ -118,7 +118,6 @@ impl Associated {
         if header != frame.header
             || header.control.subtype() != 13
             || header.control.protected()
-            || header.control.order()
             || header.group()
             || frame.proof.is_some()
             || header.addresses.receiver != link.addresses.local

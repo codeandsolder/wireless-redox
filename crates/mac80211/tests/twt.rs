@@ -845,3 +845,66 @@ fn exact_flow_close_retains_pending_conflicts_and_leaves_other_scopes_available(
     checked(authority.setup(key(20, 2)?, params, SUPPORT, at(HOST, 1), nz(10)))?;
     Ok(())
 }
+
+#[test]
+fn original_teardown_packet_stage_survives_timeout_and_blocks_premature_completion() -> TestResult {
+    let mut authority = checked(Authority::new(EPOCH, HOST, [Slot::EMPTY; 2]))?;
+    let params = agreement(1000, Owner::Host)?;
+    let id = install(&mut authority, key(20, 2)?, params, 0)?;
+    let time = TimeRange::point(at(TSF, 1000));
+    let first = checked(authority.begin(id, Action::Terminate, at(HOST, 0), nz(10)))?;
+    checked(authority.teardown_dialog(first.ticket, TeardownEvent::Reserve))?;
+    assert_eq!(
+        authority.teardown_dialog(first.ticket, TeardownEvent::Reserve),
+        Err(Error::State)
+    );
+    assert_eq!(
+        authority.complete(first.ticket, Completion::Applied(Applied::Terminated)),
+        Err(Error::State)
+    );
+    checked(authority.teardown_dialog(first.ticket, TeardownEvent::Arm))?;
+    assert_eq!(
+        authority.complete(first.ticket, Completion::NoEffect),
+        Err(Error::State)
+    );
+    checked(authority.teardown_dialog(first.ticket, TeardownEvent::Rollback))?;
+    checked(authority.complete(first.ticket, Completion::NoEffect))?;
+    assert!(matches!(
+        authority.availability(id, time),
+        Ok(Availability::Inside { .. })
+    ));
+    let second = checked(authority.begin(id, Action::Terminate, at(HOST, 1), nz(10)))?;
+    assert_eq!(
+        authority.teardown_dialog(first.ticket, TeardownEvent::Retired),
+        Err(Error::Stale)
+    );
+    checked(authority.teardown_dialog(second.ticket, TeardownEvent::Reserve))?;
+    checked(authority.teardown_dialog(second.ticket, TeardownEvent::Arm))?;
+    checked(authority.expire(at(HOST, 11)))?;
+    checked(authority.teardown_dialog(second.ticket, TeardownEvent::Retired))?;
+    let view = authority.view(id).ok_or("lost original")?;
+    assert!(view.closing);
+    let pending = view.pending.ok_or("lost command")?;
+    assert!(pending.uncertain);
+    assert_eq!(pending.teardown, Some(TeardownStage::Retired));
+    assert_eq!(
+        authority.teardown_dialog(second.ticket, TeardownEvent::Rollback),
+        Err(Error::State)
+    );
+    assert_eq!(
+        authority.teardown_dialog(second.ticket, TeardownEvent::Retired),
+        Err(Error::State)
+    );
+    assert_eq!(
+        authority.complete(second.ticket, Completion::NoEffect),
+        Err(Error::State)
+    );
+    assert_eq!(
+        authority.availability(id, time),
+        Ok(Availability::Unavailable)
+    );
+    // Independent full termination evidence can resolve the timed-out action.
+    checked(authority.complete(second.ticket, Completion::Applied(Applied::Terminated)))?;
+    assert!(authority.view(id).is_none());
+    Ok(())
+}
