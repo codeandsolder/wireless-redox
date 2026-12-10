@@ -2,6 +2,9 @@
 //! Compile the native Linux adapter as its own target-kernel object.
 //! The diagnostic deliberately performs no device access.
 
+// Kernel in-place initialization expands recursively over the original owner fields.
+#![recursion_limit = "256"]
+
 const __LOG_PREFIX: &[u8] = b"wireless_mt7925_probe\0";
 
 #[allow(dead_code, reason = "compile-only shared kernel crypto qualification")]
