@@ -1365,7 +1365,14 @@ fn wmi_init_timeout_faults_exact_published_ticket() -> Result<(), String> {
 }
 
 fn radio_initialized() -> Result<(Transport, Endpoint), String> {
-    let (mut transport, wmi) = htc_transport(PIPE.boot, HTC_PIPE.pipe)?;
+    let (transport, wmi) = htc_transport(PIPE.boot, HTC_PIPE.pipe)?;
+    radio_initialized_from(transport, wmi)
+}
+
+fn radio_initialized_from(
+    mut transport: Transport,
+    wmi: Endpoint,
+) -> Result<(Transport, Endpoint), String> {
     let plan = wmi_fixture::live_plan(
         &mut transport,
         PIPE.boot,
@@ -3074,8 +3081,12 @@ fn reo_lookup_rejects_bad_extents_and_unexpected_hardware_disable() -> Result<()
 }
 
 fn vdev_runtime_unprogrammed() -> Result<(Transport, Endpoint), String> {
+    let (transport, _) = radio_initialized()?;
+    vdev_runtime_from(transport)
+}
+
+fn vdev_runtime_from(mut transport: Transport) -> Result<(Transport, Endpoint), String> {
     use wireless_ath12k::dp_lmac::Plan;
-    let (mut transport, _) = radio_initialized()?;
     assert_eq!(
         transport.allocate_vdev(),
         Err(transport::Error::HttNotReady)
@@ -3096,8 +3107,15 @@ fn vdev_runtime_unprogrammed() -> Result<(Transport, Endpoint), String> {
 }
 
 fn vdev_runtime() -> Result<(Transport, Endpoint), String> {
+    let (transport, endpoint) = vdev_runtime_unprogrammed()?;
+    program_vdev_runtime(transport, endpoint)
+}
+
+fn program_vdev_runtime(
+    mut transport: Transport,
+    endpoint: Endpoint,
+) -> Result<(Transport, Endpoint), String> {
     use wireless_ath12k::wmi_regulatory::ChannelList;
-    let (mut transport, endpoint) = vdev_runtime_unprogrammed()?;
     let event = regulatory_fixture::event(endpoint, 0, *b"PL", 0)?;
     check(transport.receive(PIPE.boot, 2, &event, None))?;
     let revision = transport.regulatory_rules().ok_or("rules")?.revision;
@@ -3119,6 +3137,9 @@ fn vdev_runtime() -> Result<(Transport, Endpoint), String> {
     assert!(transport.regulatory_programmed());
     Ok((transport, endpoint))
 }
+
+#[path = "support/twt_ingress.rs"]
+mod twt_ingress;
 
 #[path = "support/beacon_owner.rs"]
 mod beacon_owner;
@@ -5145,3 +5166,69 @@ mod tx_bank_cases;
 
 #[path = "support/data_vdev.rs"]
 mod data_vdev_cases;
+
+#[test]
+fn wmi_echo_receipt_requires_real_ce_publication_and_firmware_reply() -> Result<(), String> {
+    use wireless_ath12k::{transport::Inbound, wmi_echo::State};
+
+    let (mut transport, _) = radio_initialized()?;
+    let backend = Backend::default();
+    let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+    let initialized = initialize(HTC_PIPE)?.tx.ok_or("source")?;
+    let mut tx = check(Tx::new(&mut Some((
+        initialized,
+        backend.clone(),
+        &mut slots,
+    ))))?;
+    let frame = check(transport.prepare_echo())?;
+    let ticket = frame.ticket();
+    let endpoint = ticket.endpoint();
+    let mut payload = [1, 0xd0, 1, 0, 4, 0, 0x36, 0, 0, 0, 0, 0];
+    payload[8..].copy_from_slice(&ticket.cookie().get().to_le_bytes());
+    let reply = wmi_fixture::htc_event(endpoint, &payload)?;
+    let mut pending = [vdev_packet(frame, 42)?];
+    let initial = transport.reserved(endpoint);
+    backend.fail(true);
+    assert_eq!(
+        tx.submit_htc(HTC_PIPE, &mut transport, &mut pending, None),
+        Err(IoError::Io("write"))
+    );
+    assert!(pending[0].is_some());
+    assert_eq!(transport.reserved(endpoint), initial);
+    assert_eq!(transport.echo_state(ticket), State::Prepared);
+    assert_eq!(
+        check(transport.receive(PIPE.boot, 2, &reply, None))?,
+        Inbound::Echo {
+            receipt: None,
+            poll_tx_pipe: 3
+        }
+    );
+    backend.fail(false);
+    assert_eq!(
+        check(tx.submit_htc(HTC_PIPE, &mut transport, &mut pending, None))?,
+        1
+    );
+    assert!(pending[0].is_none());
+    assert_eq!(transport.reserved(endpoint), 0);
+    assert_eq!(transport.echo_state(ticket), State::Awaiting);
+    backend.remote(4);
+    check(tx.refresh(HTC_PIPE))?;
+    assert_eq!(
+        check(tx.complete(HTC_PIPE))?
+            .ok_or("completed echo packet")?
+            .into_owner(),
+        42
+    );
+    // Returning the original DMA owner is not a firmware receipt.
+    assert_eq!(transport.echo_state(ticket), State::Awaiting);
+    let Inbound::Echo {
+        receipt: Some(receipt),
+        ..
+    } = check(transport.receive(PIPE.boot, 2, &reply, None))?
+    else {
+        return Err("firmware echo receipt".into());
+    };
+    assert_eq!(receipt.ticket(), ticket);
+    assert_eq!(transport.echo_state(ticket), State::Received(receipt));
+    Ok(())
+}

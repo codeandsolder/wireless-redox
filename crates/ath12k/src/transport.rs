@@ -12,12 +12,16 @@ use crate::{
     htc::{self, ConnectRequest, ConnectResponse, Endpoint, Header, Ready, Service, Trailer},
     htt, key_program, mgmt_tx, peer,
     qmi_wlan::{Configuration, Route, RouteError},
-    regulatory, regulatory_policy, scan, spatial_reuse_control as sr_control, vdev, wmi,
-    wmi_calibration, wmi_dfs, wmi_init, wmi_key, wmi_mgmt, wmi_peer, wmi_regulatory, wmi_startup,
-    wmi_vdev,
+    regulatory, regulatory_policy, scan, spatial_reuse_control as sr_control, twt_dialog, vdev,
+    wmi, wmi_calibration, wmi_dfs, wmi_echo, wmi_init, wmi_key, wmi_mgmt, wmi_peer, wmi_regulatory,
+    wmi_startup, wmi_vdev,
 };
 use core::num::{NonZeroU16, NonZeroU64};
-use wireless_mac80211::rx_security::Keys;
+use twt_dialog::owner as twt_owner;
+use wireless_mac80211::{
+    rx_security::Keys,
+    twt::{Authority as TwtAuthority, Completion as TwtCompletion, Slot as TwtSlot},
+};
 
 /// Identity supplied by the owning device lifecycle. Each device identifier
 /// must be unique among live devices; generations must never be reused
@@ -79,10 +83,14 @@ pub enum Error {
     Scan(scan::Error),
     /// Original key programming transaction failed.
     Key(key_program::Error),
+    /// The original TWT event stream could not be validated.
+    Twt(twt_dialog::Error),
     /// A firmware radar report could not be routed unambiguously.
     Radar(wmi_dfs::Error),
     /// Calibration-version response or correlation failed.
     CalibrationVersion(wmi_calibration::Error),
+    /// Original echo wire or reservation validation failed.
+    Echo(wmi_echo::Error),
     /// Management RX event validation failed.
     ManagementRx(wmi_mgmt::Error),
     /// Management TX command or completion validation failed.
@@ -265,6 +273,95 @@ pub struct ControlTicket {
     serial: NonZeroU64,
 }
 
+impl ControlTicket {
+    /// Original device boot, not a recyclable firmware ID.
+    #[must_use = "correlate the original firmware boot"]
+    pub const fn boot(self) -> BootIdentity {
+        self.boot
+    }
+
+    /// Monotonic sequence within that boot.
+    #[must_use = "retain the original ingress order"]
+    pub const fn sequence(self) -> u64 {
+        self.serial.get()
+    }
+}
+
+/// Radio-wide TWT configuration, scoped to the original firmware boot.
+///
+/// The wire result has no command generation. A published enable/disable
+/// selector cannot be reused until a producer fence is qualified. A boot
+/// retirement provides that boundary; timeout alone does not.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TwtRadioPhase {
+    /// No enable has been published in this boot.
+    Inactive,
+    /// Original command reserved, not yet visible to firmware.
+    Prepared {
+        /// Exact host publication identity.
+        ticket: ControlTicket,
+        /// Enable rather than disable.
+        enable: bool,
+    },
+    /// Published and awaiting its original result.
+    Awaiting {
+        /// Exact published operation.
+        ticket: ControlTicket,
+        /// Enable rather than disable.
+        enable: bool,
+    },
+    /// Timeout or nonzero result, with original operation retained.
+    Uncertain {
+        /// Exact unresolved operation.
+        ticket: ControlTicket,
+        /// Enable rather than disable.
+        enable: bool,
+    },
+    /// A matching enable success was received.
+    Enabled,
+    /// A matching disable success was received. No selector reuse without
+    /// fencing the original producer and delivery stream.
+    Retired,
+}
+
+impl TwtRadioPhase {
+    fn reserved(self, expected: ControlTicket) -> bool {
+        matches!(self, Self::Prepared { ticket, .. } if ticket == expected)
+    }
+
+    const fn retire(self, published: bool) -> Self {
+        match self {
+            Self::Prepared { ticket, enable } => {
+                if published {
+                    Self::Awaiting { ticket, enable }
+                } else if enable {
+                    Self::Inactive
+                } else {
+                    Self::Enabled
+                }
+            }
+            _ => self,
+        }
+    }
+
+    const fn observe(self, event: twt_dialog::RadioEvent) -> Self {
+        match self {
+            Self::Awaiting { ticket, enable } | Self::Uncertain { ticket, enable }
+                if enable == event.enable =>
+            {
+                if event.status != 0 {
+                    Self::Uncertain { ticket, enable }
+                } else if enable {
+                    Self::Enabled
+                } else {
+                    Self::Retired
+                }
+            }
+            _ => self,
+        }
+    }
+}
+
 /// Exact published monitor activation, not just a reusable VDEV ID.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CaptureRoute {
@@ -344,6 +441,57 @@ pub type HttVersionFrame = CommandFrame<16>;
 pub type LmacFrame = CommandFrame<{ dp_lmac::MAX_COMMAND_BYTES + 8 }>;
 /// Original PDEV DFS offload enable command.
 pub type DfsOffloadFrame = CommandFrame<20>;
+/// Radio-wide TWT configuration and exact CE reservation.
+pub type TwtRadioFrame = CommandFrame<84>;
+/// Exact mapped dialog command and CE publication ticket.
+pub type TwtDialogFrame = CommandFrame<{ twt_dialog::MAX_BYTES + 8 }>;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct TwtPrepared {
+    ticket: ControlTicket,
+    submission: twt_owner::Submission,
+}
+
+// Keep the exact original peer/VIF only while firmware may own an
+// agreement. The operation tombstone outlives that physical ownership.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct TwtRoute {
+    vif: VifTarget,
+    link: peer::LinkId,
+}
+
+impl TwtRoute {
+    const fn from_submission(submission: &twt_owner::Submission) -> Self {
+        let route = submission.binding().route();
+        Self {
+            vif: route.spec.vif,
+            link: route.link,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct TwtUse {
+    used: u8,
+    live: Option<TwtRoute>,
+}
+
+impl TwtUse {
+    const EMPTY: Self = Self {
+        used: 0,
+        live: None,
+    };
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TwtCommit {
+    ticket: ControlTicket,
+    handle: u8,
+    mask: u8,
+    epoch: NonZeroU64,
+    route: TwtRoute,
+}
+
 /// Encoded optional `SoC` calibration-version query.
 pub type CalibrationVersionFrame = CommandFrame<20>;
 /// Country selection and its exact response reservation.
@@ -377,6 +525,8 @@ impl<T: Copy> ScratchFrame<T> {
 
 /// Encoded spatial-reuse command and optional original update-stage identity.
 pub type SpatialReuseFrame = CommandFrame<36, Option<sr_control::StageTicket>>;
+/// Encoded WMI echo and its original boot-bound wire cookie.
+pub type EchoFrame = CommandFrame<{ wmi_echo::COMMAND_BYTES + 8 }, wmi_echo::Ticket>;
 /// Encoded regulatory scan-list or hardware scan-start command.
 pub type ScanFrame<T = ControlTicket> = ScratchFrame<T>;
 /// Encoded key command; the caller must erase its original sensitive scratch.
@@ -420,13 +570,17 @@ pub(crate) struct Publication {
     credits: [u32; htc::ENDPOINT_COUNT as usize],
     command: Option<ValidatedCommand>,
     key: Option<wmi_key::Ticket>,
+    echo: Option<wmi_echo::Ticket>,
     vdevs: vdev::Publications,
     capture_invalidated: bool,
+    twt_radio: Option<ControlTicket>,
+    twt_dialog: Option<TwtCommit>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Purpose {
     Service,
+    Echo(wmi_echo::Ticket),
     Startup(ControlTicket),
     Monitor(ControlTicket),
     Scan(ControlTicket),
@@ -443,6 +597,8 @@ enum Purpose {
         ticket: broadcast_ttlm::Ticket,
         vdev_revision: u64,
     },
+    TwtRadio(ControlTicket),
+    TwtDialog(ControlTicket),
     SpatialReuse {
         vdev_revision: u64,
         rf: bool,
@@ -561,6 +717,13 @@ pub enum Inbound<'a> {
         /// Transmit pipe to poll for completion progress.
         poll_tx_pipe: u8,
     },
+    /// Echo event consumed by the original transport.
+    Echo {
+        /// Matching published receipt, absent for stale/unmatched replies.
+        receipt: Option<wmi_echo::Receipt>,
+        /// Transmit pipe to poll after consumption.
+        poll_tx_pipe: u8,
+    },
     /// Calibration-version report retained by the original transport.
     CalibrationVersion {
         /// Transmit pipe to poll after consumption.
@@ -607,6 +770,20 @@ pub enum Inbound<'a> {
     BroadcastTtlm {
         /// Exact original AP incarnation and decoded report.
         report: broadcast_ttlm::RoutedReport,
+        /// Transmit pipe to poll after dispatch.
+        poll_tx_pipe: u8,
+    },
+    /// Original TWT event, validated on the acknowledged boot and WMI route.
+    /// The original packet is retained for complete dialog parameter decoding;
+    /// no current peer generation or agreement is inferred from its wire ID.
+    Twt {
+        /// Physical radio owning the original WMI stream.
+        radio: Radio,
+        /// Complete validated event bytes.
+        payload: &'a [u8],
+        /// Exact stamped original dialog observation, if representable
+        /// in the independently recovered Wave7 result grammar.
+        observation: Option<twt_owner::Observation>,
         /// Transmit pipe to poll after dispatch.
         poll_tx_pipe: u8,
     },
@@ -809,6 +986,13 @@ pub struct Transport {
     radio_ready: Option<RadioReady>,
     htt_version: Option<HttVersion>,
     dfs_offload: Option<ControlTicket>,
+    echo: wmi_echo::Lane,
+    twt_radio: TwtRadioPhase,
+    twt_prepared: Option<TwtPrepared>,
+    twt_armed: Option<ControlTicket>,
+    twt_published: Option<twt_owner::Published>,
+    twt_epoch: Option<NonZeroU64>,
+    twt_used: [TwtUse; twt_owner::HANDLES],
     calibration_query: Option<ControlTicket>,
     calibration_report: Option<wmi_calibration::Observation>,
     lmac: Option<dp_lmac::Program>,
@@ -862,6 +1046,13 @@ impl TransportSlot {
             radio_ready: None,
             htt_version: None,
             dfs_offload: None,
+            echo: wmi_echo::Lane::new(),
+            twt_radio: TwtRadioPhase::Inactive,
+            twt_prepared: None,
+            twt_armed: None,
+            twt_published: None,
+            twt_epoch: None,
+            twt_used: [TwtUse::EMPTY; twt_owner::HANDLES],
             calibration_query: None,
             calibration_report: None,
             lmac: None,
@@ -1293,6 +1484,49 @@ impl Transport {
             Err(Error::NoCredits { .. }) => Ok(None),
             result => result.map(Some),
         }
+    }
+
+    /// Reserve a read-only echo on the acknowledged primary WMI service.
+    /// No RF grant, HTT negotiation or LMAC setup is needed.
+    /// # Errors
+    /// Missing ready radio, outstanding echo, exhausted cookies or credits.
+    pub fn prepare_echo(&mut self) -> Result<EchoFrame, Error> {
+        let ready = self.radio_ready().ok_or(Error::RadioNotReady)?;
+        let endpoint = ready.plan().endpoint();
+        let ticket = self.echo.next(self.boot, endpoint).map_err(Error::Echo)?;
+        let payload = wmi_echo::command(ticket.cookie());
+        let mut reservation = self.reserve(endpoint, payload.len())?;
+        reservation.purpose = Purpose::Echo(ticket);
+        self.echo.prepare(ticket);
+        let mut frame = [0; wmi_echo::COMMAND_BYTES + 8];
+        frame[..8].copy_from_slice(&reservation.header.to_wire());
+        frame[8..].copy_from_slice(&payload);
+        Ok(CommandFrame {
+            frame,
+            reservation,
+            ticket,
+        })
+    }
+
+    /// State of the exact echo ticket; no reply is synthesized at CE completion.
+    #[must_use = "correlate the original firmware reply"]
+    pub fn echo_state(&self, ticket: wmi_echo::Ticket) -> wmi_echo::State {
+        self.echo.state(ticket)
+    }
+
+    /// Collect the original accepted reply and release the echo lane.
+    /// No later request may overwrite an uncollected receipt.
+    #[must_use = "retain the original firmware dispatch evidence"]
+    pub fn take_echo_receipt(&mut self, ticket: wmi_echo::Ticket) -> Option<wmi_echo::Receipt> {
+        self.echo.take_receipt(ticket)
+    }
+
+    /// Expire only the exact published read-only request. A late reply cannot
+    /// complete a later request. The caller must handle any dependent
+    /// operation's uncertainty separately.
+    #[must_use = "a false result means this ticket was no longer pending"]
+    pub fn echo_timeout_if_pending(&mut self, ticket: wmi_echo::Ticket) -> bool {
+        self.echo.timeout_if_pending(ticket)
     }
 
     fn calibration_supported(&self) -> bool {
@@ -1994,6 +2228,7 @@ impl Transport {
         target: VifTarget,
         peers: &peer::Registry<'_>,
     ) -> Result<(), Error> {
+        self.check_twt_vif_drain(target)?;
         Self::check_peer_drain(Some(peers), target)?;
         Ok(self.vdevs.release_drained(target)?)
     }
@@ -2041,6 +2276,9 @@ impl Transport {
             vdev::Command::Start(_) | vdev::Command::Up(_) | vdev::Command::Beacon(_)
         );
         let delete = matches!(command, vdev::Command::Delete(_));
+        if Self::twt_disrupts_vif(command.operation()) {
+            self.check_twt_vif_drain(command.target())?;
+        }
         if self
             .key_peer
             .is_some_and(|peer| peer.spec.vif == command.target())
@@ -2110,6 +2348,273 @@ impl Transport {
             ticket: prepared.ticket,
             bytes: prepared.bytes,
         })
+    }
+
+    fn twt_routes(&self) -> impl Iterator<Item = TwtRoute> + '_ {
+        self.twt_used.iter().filter_map(|entry| entry.live).chain(
+            self.twt_prepared
+                .as_ref()
+                .map(|pending| TwtRoute::from_submission(&pending.submission)),
+        )
+    }
+
+    fn check_twt_vif_drain(&self, target: VifTarget) -> Result<(), Error> {
+        if self.twt_routes().any(|route| route.vif == target) {
+            return Err(Error::Twt(twt_dialog::Error::Busy));
+        }
+        Ok(())
+    }
+
+    fn check_twt_peer_drain(&self, link: peer::LinkId) -> Result<(), Error> {
+        if self.twt_routes().any(|route| route.link == link) {
+            return Err(Error::Twt(twt_dialog::Error::Busy));
+        }
+        Ok(())
+    }
+
+    const fn twt_disrupts_vif(operation: vdev::Operation) -> bool {
+        matches!(
+            operation,
+            vdev::Operation::Start
+                | vdev::Operation::Down
+                | vdev::Operation::Stop
+                | vdev::Operation::Delete
+        )
+    }
+
+    /// Inspect the original radio-wide TWT state. A reported enable is
+    /// not an installed agreement or authorization to perform RF work.
+    #[must_use = "distinguish prepared, uncertain and confirmed radio state"]
+    pub const fn twt_radio_phase(&self) -> TwtRadioPhase {
+        self.twt_radio
+    }
+
+    /// Prepare a radio enable/disable using the original acknowledged
+    /// WMI endpoint. Reserve the exact result selector before mapping.
+    ///
+    /// # Errors
+    /// Unavailable runtime, missing advertised TWT roles, invalid policy,
+    /// conflicting/retired selector, or insufficient credits.
+    pub fn prepare_twt_radio(
+        &mut self,
+        command: twt_dialog::RadioCommand,
+    ) -> Result<TwtRadioFrame, Error> {
+        let ready = self.runtime_radio()?;
+        let enable = command.enables();
+        if !matches!(
+            (self.twt_radio, enable),
+            (TwtRadioPhase::Inactive, true) | (TwtRadioPhase::Enabled, false)
+        ) {
+            return Err(Error::Twt(twt_dialog::Error::Action));
+        }
+        if !enable
+            && (self.twt_prepared.is_some()
+                || self.twt_used.iter().any(|entry| entry.live.is_some()))
+        {
+            return Err(Error::Twt(twt_dialog::Error::Busy));
+        }
+        let caps = self.phy_capabilities().ok_or(Error::RadioNotReady)?;
+        if enable
+            && !twt_dialog::Role::Requester.advertised(&caps.services, false)
+            && !twt_dialog::Role::Responder.advertised(&caps.services, false)
+        {
+            return Err(Error::Twt(twt_dialog::Error::Unsupported));
+        }
+        let mut frame = [0; 84];
+        let bytes = command
+            .encode(ready.radio().firmware_pdev, &mut frame[8..])
+            .map_err(Error::Twt)?;
+        let ticket = self.next_ticket()?;
+        let mut reservation = self.reserve(ready.plan().endpoint(), bytes)?;
+        reservation.purpose = Purpose::TwtRadio(ticket);
+        frame[..8].copy_from_slice(&reservation.header.to_wire());
+        self.twt_radio = TwtRadioPhase::Prepared { ticket, enable };
+        Ok(CommandFrame {
+            frame,
+            reservation,
+            ticket,
+        })
+    }
+
+    /// Mark an exact published radio operation uncertain without releasing
+    /// its selector. A late matching success may still reconcile it.
+    ///
+    /// # Errors
+    /// Unpublished, retired or foreign operation.
+    pub fn twt_radio_timeout(&mut self, expected: ControlTicket) -> Result<(), Error> {
+        match self.twt_radio {
+            TwtRadioPhase::Awaiting { ticket, enable } if ticket == expected => {
+                self.twt_radio = TwtRadioPhase::Uncertain { ticket, enable };
+                Ok(())
+            }
+            _ => Err(Error::Twt(twt_dialog::Error::Stale)),
+        }
+    }
+
+    fn check_twt_submission(
+        &self,
+        submission: &twt_owner::Submission,
+        peers: &peer::Registry<'_>,
+    ) -> Result<(), Error> {
+        if self.twt_radio != TwtRadioPhase::Enabled {
+            return Err(Error::Twt(twt_dialog::Error::Action));
+        }
+        let binding = submission.binding();
+        let target = binding.route().spec.vif;
+        self.check_management_vif(target)?;
+        let vif = self.vdevs.snapshot(target)?;
+        if vif.state.phase != vdev::Phase::Up
+            || !matches!(
+                (binding.role(), vif.kind),
+                (twt_dialog::Role::Requester, Some(wmi_vdev::Kind::Station))
+                    | (twt_dialog::Role::Responder, Some(wmi_vdev::Kind::Ap))
+            )
+            || matches!(self.monitor_mode(), Some(dp_lmac::MonitorMode::Capture(_)))
+        {
+            return Err(Error::Twt(twt_dialog::Error::Unsupported));
+        }
+        submission.validate_peer(peers).map_err(Error::Twt)?;
+        let caps = self.phy_capabilities().ok_or(Error::RadioNotReady)?;
+        submission
+            .validate_services(&caps.services)
+            .map_err(Error::Twt)?;
+        let epoch = submission.ticket().id().epoch();
+        if self.twt_epoch.is_some_and(|current| current != epoch) {
+            return Err(Error::Twt(twt_dialog::Error::Stale));
+        }
+        let entry = self.twt_used[usize::from(submission.dialog().id)];
+        let route = TwtRoute::from_submission(submission);
+        if entry.used & submission.operation().mask() != 0
+            || if submission.operation() == twt_dialog::Operation::Add {
+                entry.live.is_some()
+            } else {
+                entry.live != Some(route)
+            }
+        {
+            return Err(Error::Twt(twt_dialog::Error::Busy));
+        }
+        Ok(())
+    }
+
+    /// Reserve one mapped dialog command for the original shared action.
+    /// Other published dialog operations remain independent; only the
+    /// short prepublication transport reservation is serialized.
+    ///
+    /// # Errors
+    /// Stale authority/peer, unavailable radio or VDEV, unpublished RF
+    /// policy, reused selector, conflicting reservation or HTC credits.
+    pub fn prepare_twt_dialog<S, A>(
+        &mut self,
+        dialogs: &twt_owner::Dialogs<S>,
+        authority: &TwtAuthority<A>,
+        peers: &peer::Registry<'_>,
+        submission: &twt_owner::Submission,
+    ) -> Result<TwtDialogFrame, Error>
+    where
+        S: AsRef<[twt_owner::DialogSlot]> + AsMut<[twt_owner::DialogSlot]>,
+        A: AsRef<[TwtSlot]> + AsMut<[TwtSlot]>,
+    {
+        if self.twt_prepared.is_some() {
+            return Err(Error::Twt(twt_dialog::Error::Busy));
+        }
+        let ready = self.runtime_radio()?;
+        if dialogs.radio() != ready.radio() {
+            return Err(Error::WrongRadioPlan);
+        }
+        dialogs
+            .validate(authority, peers, submission)
+            .map_err(Error::Twt)?;
+        self.check_twt_submission(submission, peers)?;
+        let mut frame = [0; twt_dialog::MAX_BYTES + 8];
+        let bytes = submission.encode(&mut frame[8..]).map_err(Error::Twt)?;
+        let ticket = self.next_ticket()?;
+        let mut reservation = self.reserve(ready.plan().endpoint(), bytes)?;
+        reservation.purpose = Purpose::TwtDialog(ticket);
+        frame[..8].copy_from_slice(&reservation.header.to_wire());
+        self.twt_prepared = Some(TwtPrepared {
+            ticket,
+            submission: *submission,
+        });
+        Ok(CommandFrame {
+            frame,
+            reservation,
+            ticket,
+        })
+    }
+
+    /// Serialize the original shared authority and association through the
+    /// actual CE submission. The closure must use the original CE owner;
+    /// only its successful doorbell commit produces the publication token.
+    /// Generic publication cannot consume this reservation outside this
+    /// scope. A descriptor error leaves both owners available for retry.
+    ///
+    /// # Errors
+    /// Missing, stale or already published reservation, stale association
+    /// or shared authority, or revoked RF admission.
+    pub fn publish_twt_dialog<S, A, R>(
+        &mut self,
+        dialogs: &mut twt_owner::Dialogs<S>,
+        authority: &TwtAuthority<A>,
+        peers: &mut peer::Registry<'_>,
+        ticket: ControlTicket,
+        submit: impl FnOnce(&mut Self, &mut peer::Registry<'_>) -> R,
+    ) -> Result<R, Error>
+    where
+        S: AsRef<[twt_owner::DialogSlot]> + AsMut<[twt_owner::DialogSlot]>,
+        A: AsRef<[TwtSlot]> + AsMut<[TwtSlot]>,
+    {
+        if self.twt_armed.is_some() || self.twt_published.is_some() {
+            return Err(Error::InvalidReservation);
+        }
+        let pending = self
+            .twt_prepared
+            .filter(|p| p.ticket == ticket)
+            .ok_or(Error::InvalidReservation)?;
+        let commit = dialogs
+            .authorize(authority, peers, &pending.submission)
+            .map_err(Error::Twt)?;
+        self.check_twt_submission(&pending.submission, peers)?;
+        self.twt_armed = Some(ticket);
+        let result = submit(self, peers);
+        self.twt_armed = None;
+        if let Some(published) = self.twt_published.take() {
+            commit.published(published);
+        }
+        Ok(result)
+    }
+
+    /// Join the exact stamped original result with independently
+    /// qualified negotiation, installation or no-effect evidence. ACKs,
+    /// prepublication observations and retired selectors cannot complete
+    /// a shared action. Only definitive agreement retirement releases
+    /// the radio's retained-dialog bit, not the selector history.
+    ///
+    /// # Errors
+    /// Foreign or stale namespace/operation, malformed or contradictory
+    /// outcome, or stale peer/association.
+    pub fn complete_twt_dialog<S, A>(
+        &mut self,
+        dialogs: &mut twt_owner::Dialogs<S>,
+        authority: &mut TwtAuthority<A>,
+        peers: &peer::Registry<'_>,
+        observation: twt_owner::Observation,
+        outcome: TwtCompletion,
+    ) -> Result<(), Error>
+    where
+        S: AsRef<[twt_owner::DialogSlot]> + AsMut<[twt_owner::DialogSlot]>,
+        A: AsRef<[TwtSlot]> + AsMut<[TwtSlot]>,
+    {
+        let ready = self.radio_ready().ok_or(Error::RadioNotReady)?;
+        if dialogs.radio() != ready.radio() || self.twt_epoch != Some(dialogs.epoch()) {
+            return Err(Error::Twt(twt_dialog::Error::Stale));
+        }
+        let (handle, retained) = dialogs
+            .complete(authority, peers, observation, outcome)
+            .map_err(Error::Twt)?;
+        if !retained {
+            self.twt_used[usize::from(handle)].live = None;
+        }
+        Ok(())
     }
 
     /// Reserve a typed, live-authorized spatial reuse command.
@@ -2389,6 +2894,41 @@ impl Transport {
         Ok(ticket)
     }
 
+    /// Join TWT ownership before acknowledging the original peer drain.
+    /// The caller still owes all packet/key/queue joins and must close
+    /// upper admission through the following delete transition.
+    /// # Errors
+    /// Foreign peer route or retained firmware agreement.
+    pub fn check_peer_twt_drained(
+        &self,
+        peers: &peer::Registry<'_>,
+        link: peer::LinkId,
+        expected: VifTarget,
+    ) -> Result<(), Error> {
+        // A drain may be joining a stopped VDEV or revoked RF policy.
+        // Match only the original route here; do not require new RF admission.
+        let radio = self.radio_ready().ok_or(Error::RadioNotReady)?.radio();
+        if expected.radio != radio || peers.target(link)?.vif != expected {
+            return Err(Error::WrongRadioPlan);
+        }
+        self.check_twt_peer_drain(link)
+    }
+
+    /// Close the original physical peer only after its TWT transactions
+    /// are resolved. Keep peer and transport serialization together so
+    /// a concurrent TWT publication cannot strand its completion route.
+    /// # Errors
+    /// Foreign/invalid peer or still-owned TWT dialog.
+    pub fn begin_peer_delete(
+        &self,
+        peers: &mut peer::Registry<'_>,
+        link: peer::LinkId,
+        expected: VifTarget,
+    ) -> Result<(), Error> {
+        self.check_peer_twt_drained(peers, link, expected)?;
+        Ok(peers.begin_delete(link)?)
+    }
+
     /// Reserve an exact group peer command together with device-local HTC
     /// credits. Self/BSS peer creation is valid on a created, not yet started VDEV.
     /// # Errors
@@ -2404,6 +2944,9 @@ impl Transport {
             .is_some_and(|peer| peer.link == command.link())
         {
             return Err(wmi_key::Error::Busy.into());
+        }
+        if !matches!(command, peer::Command::Create { .. }) {
+            self.check_twt_peer_drain(command.link())?;
         }
         let target = peers.target(command.link())?.vif;
         self.check_peer_vif(target)?;
@@ -2506,6 +3049,17 @@ impl Transport {
         peers: Option<&peer::Registry<'_>>,
         publish: bool,
     ) -> Result<Option<wmi_key::Ticket>, Error> {
+        if publish {
+            match reservation.purpose {
+                Purpose::Vdev { ticket, .. } if Self::twt_disrupts_vif(ticket.operation()) => {
+                    self.check_twt_vif_drain(ticket.target())?;
+                }
+                Purpose::Peer(ticket) if ticket.operation() != peer::Operation::Create => {
+                    self.check_twt_peer_drain(ticket.link())?;
+                }
+                _ => {}
+            }
+        }
         match reservation.purpose {
             Purpose::BroadcastTtlm {
                 ticket,
@@ -2515,6 +3069,35 @@ impl Transport {
                     || self.broadcast_ttlm_route(ticket.target())? != reservation.header.endpoint
                 {
                     return Err(Error::BroadcastTtlm(broadcast_ttlm::Error::Identity));
+                }
+                Ok(None)
+            }
+            Purpose::Echo(ticket) => {
+                self.echo.validate(ticket).map_err(Error::Echo)?;
+                Ok(None)
+            }
+            Purpose::TwtDialog(ticket) => {
+                let pending = self
+                    .twt_prepared
+                    .filter(|p| p.ticket == ticket)
+                    .ok_or(Error::InvalidReservation)?;
+                if publish {
+                    if self.twt_armed != Some(ticket) {
+                        return Err(Error::InvalidReservation);
+                    }
+                    self.check_twt_submission(
+                        &pending.submission,
+                        peers.ok_or(Error::PeerRegistryRequired)?,
+                    )?;
+                }
+                Ok(None)
+            }
+            Purpose::TwtRadio(ticket) => {
+                if !self.twt_radio.reserved(ticket) {
+                    return Err(Error::InvalidReservation);
+                }
+                if publish {
+                    self.runtime_radio()?;
                 }
                 Ok(None)
             }
@@ -2783,7 +3366,9 @@ impl Transport {
                     || wmi_peer::is_command(id)
                     || wmi_regulatory::is_command(id)
                     || wmi_dfs::is_command(id)
+                    || matches!(id.get(), 0x3e001..=0x3e009)
                     || sr_control::owns_command(payload)
+                    || wmi_echo::owns(id)
                     || matches!(
                         id,
                         wmi::MessageId::CAL_VERSION_QUERY
@@ -2890,11 +3475,14 @@ impl Transport {
             (
                 Lane::Running,
                 Purpose::Service
+                | Purpose::Echo(_)
                 | Purpose::Key(_)
                 | Purpose::Management(_)
                 | Purpose::Vdev { .. }
                 | Purpose::Peer(_)
                 | Purpose::BroadcastTtlm { .. }
+                | Purpose::TwtRadio(_)
+                | Purpose::TwtDialog(_)
                 | Purpose::SpatialReuse { .. },
             ) => Ok(None),
             _ => Err(Error::ControlState),
@@ -2987,11 +3575,14 @@ impl Transport {
                 Retirement::Cancelled,
                 _,
                 Purpose::Service
+                | Purpose::Echo(_)
                 | Purpose::Key(_)
                 | Purpose::Management(_)
                 | Purpose::Vdev { .. }
                 | Purpose::Peer(_)
                 | Purpose::BroadcastTtlm { .. }
+                | Purpose::TwtRadio(_)
+                | Purpose::TwtDialog(_)
                 | Purpose::SpatialReuse { .. },
             ) => Ok(None),
             _ => Err(Error::ControlState),
@@ -3047,6 +3638,7 @@ impl Transport {
                 }
             },
             Purpose::Service
+            | Purpose::Echo(_)
             | Purpose::Startup(_)
             | Purpose::Monitor(_)
             | Purpose::Scan(_)
@@ -3054,6 +3646,8 @@ impl Transport {
             | Purpose::Management(_)
             | Purpose::Peer(_)
             | Purpose::BroadcastTtlm { .. }
+            | Purpose::TwtRadio(_)
+            | Purpose::TwtDialog(_)
             | Purpose::SpatialReuse { .. } => None,
         };
         let state = self.state_mut(reservation.header.endpoint);
@@ -3081,6 +3675,16 @@ impl Transport {
             {
                 self.invalidate_capture();
             }
+        }
+        if let Purpose::Echo(ticket) = reservation.purpose {
+            self.echo
+                .retire(ticket, retirement == Retirement::Published);
+        }
+        if matches!(reservation.purpose, Purpose::TwtDialog(_)) {
+            self.twt_prepared = None;
+        }
+        if matches!(reservation.purpose, Purpose::TwtRadio(_)) {
+            self.twt_radio = self.twt_radio.retire(retirement == Retirement::Published);
         }
         self.retire_command(command, retirement);
         let receipt = key.and_then(|ticket| self.retire_key(ticket, retirement));
@@ -3169,6 +3773,34 @@ impl Transport {
             }
             publication.key = Some(ticket);
         }
+        if let Purpose::Echo(ticket) = reservation.purpose {
+            if publication.echo.is_some() {
+                return Err(Error::InvalidReservation);
+            }
+            publication.echo = Some(ticket);
+        }
+        if let Purpose::TwtDialog(ticket) = reservation.purpose {
+            if publication.twt_dialog.is_some() {
+                return Err(Error::InvalidReservation);
+            }
+            let pending = self
+                .twt_prepared
+                .filter(|p| p.ticket == ticket)
+                .ok_or(Error::InvalidReservation)?;
+            publication.twt_dialog = Some(TwtCommit {
+                ticket,
+                handle: pending.submission.dialog().id,
+                mask: pending.submission.operation().mask(),
+                epoch: pending.submission.ticket().id().epoch(),
+                route: TwtRoute::from_submission(&pending.submission),
+            });
+        }
+        if let Purpose::TwtRadio(ticket) = reservation.purpose {
+            if publication.twt_radio.is_some() {
+                return Err(Error::InvalidReservation);
+            }
+            publication.twt_radio = Some(ticket);
+        }
         if let Purpose::Vdev { ticket, .. } = reservation.purpose {
             self.vdevs
                 .validate_publication(ticket, &mut publication.vdevs)?;
@@ -3189,11 +3821,28 @@ impl Transport {
             state.reserved -= credits;
         }
         self.vdevs.commit_publications(publication.vdevs);
+        if let Some(dialog) = publication.twt_dialog {
+            self.twt_prepared = None;
+            let entry = &mut self.twt_used[usize::from(dialog.handle)];
+            entry.used |= dialog.mask;
+            entry.live = Some(dialog.route);
+            self.twt_epoch = Some(dialog.epoch);
+            self.twt_published = Some(twt_owner::Published {
+                ticket: dialog.ticket,
+                through: self.serial,
+            });
+        }
+        if publication.twt_radio.is_some() {
+            self.twt_radio = self.twt_radio.retire(true);
+        }
         if publication.capture_invalidated {
             self.invalidate_capture();
         }
         if let Some(command) = publication.command {
             self.publish_command(command.0);
+        }
+        if let Some(ticket) = publication.echo {
+            self.echo.retire(ticket, true);
         }
         if let Some(ticket) = publication.key {
             self.retire_key(ticket, Retirement::Published);
@@ -3212,6 +3861,7 @@ impl Transport {
     ) -> Result<(), RetirementError> {
         if reservation.management_identity().is_some()
             || reservation.broadcast_ttlm_ticket().is_some()
+            || matches!(reservation.purpose, Purpose::TwtDialog(_))
         {
             return Err(RetirementError {
                 reason: Error::InvalidReservation,
@@ -3326,6 +3976,9 @@ impl Transport {
                     wmi::MessageId::REG_CHAN_LIST_EXT => {
                         return self.accept_regulatory(binding, frame);
                     }
+                    id if wmi_echo::owns(id) => {
+                        return self.accept_echo(endpoint, binding, frame);
+                    }
                     wmi::MessageId::CAL_VERSION_REPORT => {
                         return self.accept_calibration_version(endpoint, binding, frame);
                     }
@@ -3338,6 +3991,9 @@ impl Transport {
                     }
                     id if id.get() == broadcast_ttlm::EVENT => {
                         return self.accept_broadcast_ttlm(endpoint, binding, frame);
+                    }
+                    id if twt_dialog::is_event(id) => {
+                        return self.accept_twt(endpoint, binding, frame);
                     }
                     wmi::MessageId::BEACON_TX_STATUS => {
                         return self.accept_beacon_status(endpoint, binding, frame);
@@ -3588,6 +4244,26 @@ impl Transport {
         self.accept_peer(peers, peer::WireEvent::Wmi(event), Some(binding.tx_pipe))
     }
 
+    fn accept_echo<'a>(
+        &mut self,
+        endpoint: Endpoint,
+        binding: Binding,
+        frame: htc::Frame<'a>,
+    ) -> Result<Inbound<'a>, Error> {
+        self.apply_credits(frame.trailer)?;
+        // An unrelated control command may be awaiting a response; retain
+        // the acknowledged radio directly rather than requiring Running.
+        let ready = self.radio_ready.ok_or(Error::RadioNotReady)?;
+        if endpoint != ready.plan().endpoint() {
+            return Err(Error::InvalidService);
+        }
+        let cookie = wmi_echo::reply(frame.payload).map_err(Error::Echo)?;
+        Ok(Inbound::Echo {
+            receipt: self.echo.observe(self.boot, endpoint, cookie),
+            poll_tx_pipe: binding.tx_pipe,
+        })
+    }
+
     fn accept_calibration_version<'a>(
         &mut self,
         endpoint: Endpoint,
@@ -3666,6 +4342,39 @@ impl Transport {
             .broadcast_ttlm_target(ready.radio(), report.vdev)?;
         Ok(Inbound::BroadcastTtlm {
             report: broadcast_ttlm::RoutedReport::new(target, report),
+            poll_tx_pipe: binding.tx_pipe,
+        })
+    }
+
+    fn accept_twt<'a>(
+        &mut self,
+        endpoint: Endpoint,
+        binding: Binding,
+        frame: htc::Frame<'a>,
+    ) -> Result<Inbound<'a>, Error> {
+        self.apply_credits(frame.trailer)?;
+        // WMI readiness, not unrelated HTT ring setup, establishes this
+        // physical route. Observations do not authorize any RF operation.
+        let ready = self.radio_ready.ok_or(Error::RadioNotReady)?;
+        if endpoint != ready.plan().endpoint() {
+            return Err(Error::InvalidService);
+        }
+        let radio = ready.radio();
+        let record = twt_dialog::Record::parse(radio, frame.payload).map_err(Error::Twt)?;
+        let observation = match record {
+            twt_dialog::Record::Radio(event) => {
+                self.twt_radio = self.twt_radio.observe(event);
+                None
+            }
+            twt_dialog::Record::Ack(_) | twt_dialog::Record::Dialog(_) => {
+                twt_owner::Observation::new(radio, self.next_ticket()?, record)
+            }
+            twt_dialog::Record::Notification(_) => None,
+        };
+        Ok(Inbound::Twt {
+            radio,
+            payload: frame.payload,
+            observation,
             poll_tx_pipe: binding.tx_pipe,
         })
     }
