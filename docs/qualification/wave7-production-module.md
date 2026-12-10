@@ -947,3 +947,9 @@ Evidence: reo-retirement-last-hosted.log, reo-retirement-last-clippy.log,
 wave7-topology-hosted.log, arm64-reo-retirement-merged.log,
 arm64-reo-retirement-merged-stack.log, reo-retirement-imports.txt,
 arm64-topology-probe.log and its stack report.
+
+Final supplementary platform-adapter rebuild hit the 600-second
+job timeout while compiling wireless_ath12k.o; no new adapter stack
+result was produced. Production composite, input verification and
+hosted qualification above completed successfully. Do not treat
+the supplementary adapter attempt as a passing qualification.
