@@ -1583,3 +1583,37 @@ or an old-event producer fence. Evidence (observer source, exact
 capture streams, command/ACK correlation decoder, hashes):
 qualification-20261205-genl/mt7925-control-360-20261208/
 management-rxd-capture-20261210.
+
+### Explicit netlink station retirement (2026-12-10)
+
+The concrete MT7925 frontend now forwards Disconnect, Deauthenticate
+and Disassociate to the original shared MLME connection. The native
+owner validates the activation, socket and peer; accepts only the
+original drain effect; closes data publication immediately; and retains
+the original optional terminal IEs under that drain ticket. A local
+state change closes management/RF admission without transmitting.
+A duplicate request does not replace the retained terminal owner.
+The terminal management encoder and physical slot check both the
+reason and the full exact IE stream, including its validated extent.
+The selected PMF key epoch and original station/link receipt still
+qualify publication. Retirement completion remains a separate physical
+join, not the netlink ACK or TX completion.
+
+The concrete adapter also forwards the existing key, controlled-port
+authorization and control-port packet operations to their original
+owners. The production capability gate remains passive until physical
+qualification, not merely successful command routing.
+
+Hosted dispatch and management RX/TX suites passed (37 + 17 tests)
+and strict Clippy passed. Evidence directory:
+qualification-20261205-genl/mt7925-control-360-20261208/
+explicit-disconnect-20261210.
+
+Additional ROM cross-reference scan on the captured 0x00800000 ROM
+confirmed pointer table slots 0x82912c -> 0x830dbc (PSE predicate),
+0x82909c -> 0x831892 (per-WCID PLE), and 0x8299ac -> 0x83247c
+(HIF busy). Their patch wrappers include e008132a, e007d152 and
+e007937a respectively. The scan is retained in
+/home/jan/analysis/mt7925-station-fence-20261210. These are corroborating
+call paths, not evidence that outstanding producers have been excluded
+or that all earlier DMA publications are visible.

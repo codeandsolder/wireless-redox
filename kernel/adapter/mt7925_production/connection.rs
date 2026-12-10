@@ -2557,21 +2557,25 @@ where
             .association
             .termination_key(binding.source(), pmf)
             .map_err(platform)?;
-        let receipt = self.core.live(self.wiphy, |frontend, _| {
+        let (receipt, extent) = self.core.live(self.wiphy, |frontend, _| {
             let owner = (self.project)(frontend)?.data.station_mut(self.interface)?;
-            management_tx::Receipt::termination(binding, &owner.native, ticket, key)
-                .map_err(management_tx_error)
+            let receipt = management_tx::Receipt::termination(binding, &owner.native, ticket, key)
+                .map_err(management_tx_error)?;
+            let extent = management_tx::Receipt::termination_extent(owner.termination_ies(ticket)?)
+                .map_err(management_tx_error)?;
+            Ok::<_, dispatch::Error>((receipt, extent))
         })??;
         let mut frame = Some(
-            CpuPacket::prepare(
-                NonZeroU16::new(26).ok_or(dispatch::Error::MESSAGE_SIZE)?,
-                |output| {
-                    receipt
-                        .write_termination(output)
-                        .map_err(|error| Error::from_errno(management_tx_error(error).linux()))
-                },
-            )
-            .map_err(platform)?,
+            self.prepare(ticket, usize::from(extent), |device, output| {
+                let owner = device.data.station_mut(self.interface)?;
+                receipt
+                    .check(binding, &owner.native)
+                    .map_err(management_tx_error)?;
+                receipt
+                    .write_termination(owner.termination_ies(ticket)?, output)
+                    .map_err(management_tx_error)
+            })?
+            .packet,
         );
         self.core.live(self.wiphy, |frontend, registry| {
             (self.project)(frontend)?.data.reserve_termination(
