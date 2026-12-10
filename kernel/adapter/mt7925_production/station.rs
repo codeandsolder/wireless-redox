@@ -159,6 +159,7 @@ pub(crate) struct ManagementContext {
 enum ClientChannel {
     Private,
     Staged(ChangeTicket),
+    Armed(ChangeTicket),
     Published,
     Joined,
 }
@@ -190,7 +191,9 @@ impl ClientRf {
     ) -> dispatch::Result<()> {
         match self.channel {
             ClientChannel::Private | ClientChannel::Joined => {}
-            ClientChannel::Staged(change) => registry.rollback_change_restored(change)?,
+            ClientChannel::Staged(change) | ClientChannel::Armed(change) => {
+                registry.rollback_change_restored(change)?
+            }
             ClientChannel::Published => registry.release_channel_drained(self.link, self.config)?,
         }
         self.channel = ClientChannel::Joined;
@@ -933,10 +936,9 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         Ok((proofs, permit))
     }
 
-    /// Verify the original staged channel and all RF grants after the
-    /// firmware acknowledgement, then publish the inventory transition.
+    /// Serialize RF validation with the exact staged inventory transition.
     #[inline(never)]
-    pub(crate) fn commit_client(
+    fn validate_client(
         &mut self,
         registry: &mut Registry<'_, impl ProfileSource>,
         id: InterfaceId,
@@ -944,12 +946,15 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         proofs: &Proofs,
         permit: wireless_mt7925::regulatory::Permit,
         now: u64,
-    ) -> dispatch::Result<Preparation> {
+        armed: bool,
+    ) -> dispatch::Result<(Preparation, ChangeTicket)> {
         let route = self.preparation(registry, id, ticket)?;
         let owner = Self::find_mut(&mut self.stations, id.wire())?;
         let receipt = owner.client_rf.as_mut().ok_or(dispatch::Error::STALE)?;
-        let ClientChannel::Staged(change) = receipt.channel else {
-            return Err(dispatch::Error::STALE);
+        let change = match receipt.channel {
+            ClientChannel::Staged(change) if !armed => change,
+            ClientChannel::Armed(change) if armed => change,
+            _ => return Err(dispatch::Error::STALE),
         };
         let mut rf = self.rf.owner();
         let grant = receipt
@@ -969,6 +974,48 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             .map_err(|_| dispatch::Error::PERMISSION)?;
         scheduled::qualify_client_grant(&grant, route.link.peer.bytes(), permit)
             .map_err(|_| dispatch::Error::PERMISSION)?;
+        Ok((route, change))
+    }
+
+    /// Arm the original private receipt immediately before the first
+    /// firmware operation. Once armed, ordinary cancellation cannot
+    /// recycle its owners even when firmware never returns an ACK.
+    pub(crate) fn arm_client(
+        &mut self,
+        registry: &mut Registry<'_, impl ProfileSource>,
+        id: InterfaceId,
+        ticket: mlme::Ticket,
+        proofs: &Proofs,
+        permit: wireless_mt7925::regulatory::Permit,
+        now: u64,
+    ) -> dispatch::Result<()> {
+        let (_, change) = self.validate_client(registry, id, ticket, proofs, permit, now, false)?;
+        self.station_mut(id)?
+            .client_rf
+            .as_mut()
+            .ok_or(dispatch::Error::STALE)?
+            .channel = ClientChannel::Armed(change);
+        Ok(())
+    }
+
+    /// Revalidate the armed channel and all RF grants after the real
+    /// firmware acknowledgement, then publish the inventory transition.
+    pub(crate) fn commit_client(
+        &mut self,
+        registry: &mut Registry<'_, impl ProfileSource>,
+        id: InterfaceId,
+        ticket: mlme::Ticket,
+        proofs: &Proofs,
+        permit: wireless_mt7925::regulatory::Permit,
+        now: u64,
+    ) -> dispatch::Result<Preparation> {
+        let (route, change) =
+            self.validate_client(registry, id, ticket, proofs, permit, now, true)?;
+        let receipt = self
+            .station_mut(id)?
+            .client_rf
+            .as_mut()
+            .ok_or(dispatch::Error::STALE)?;
         registry.commit_change(change)?;
         receipt.channel = ClientChannel::Published;
         Ok(route)
@@ -976,9 +1023,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
 
     /// Retire a failed private preparation, before any firmware operation.
     /// No current/closing association or published channel can be cleared.
-    /// # Safety
-    /// No physical operation has ever been attempted with this receipt.
-    pub(crate) unsafe fn cancel_private_client(
+    pub(crate) fn cancel_private_client(
         &mut self,
         registry: &mut Registry<'_, impl ProfileSource>,
         id: InterfaceId,
@@ -996,8 +1041,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         {
             return Err(dispatch::Error::STALE);
         }
-        // SAFETY: only the original caller before physical Prepare can
-        // invoke this private cancellation boundary.
+        // SAFETY: the retained state proves no producer was armed.
         unsafe { receipt.release(registry, &mut self.rf.owner(), now) }?;
         owner.client_rf = None;
         Ok(())
@@ -1026,9 +1070,8 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             if receipt.connection != ticket.connection() {
                 return Err(dispatch::Error::STALE);
             }
-            receipt.revoke(&mut self.rf.owner(), now)?;
         }
-        Ok(())
+        Self::close_station(owner, &mut self.radio, &mut self.rf.owner(), now, true)
     }
 
     /// Install the actual native management source before accepting its
@@ -2592,7 +2635,13 @@ impl<R: rf::PolicyProvider> Datapath<R> {
                         return Err(dispatch::Error::PROTOCOL);
                     }
                     owner.admin_effect = Some(effect);
-                    Self::close_station(owner, &mut self.radio, &mut self.rf.owner(), now)?;
+                    Self::close_station(
+                        owner,
+                        &mut self.radio,
+                        &mut self.rf.owner(),
+                        now,
+                        !matches!(effect.work, mlme::Work::Drain(_, retirement) if retirement.transmit),
+                    )?;
                 }
                 Ok(())
             })();
@@ -2666,7 +2715,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
     /// Close original queue admission and activation before physical fence.
     pub(crate) fn close(&mut self, id: InterfaceId, now: u64) -> dispatch::Result<()> {
         let owner = Self::find_mut(&mut self.stations, id.wire())?;
-        Self::close_station(owner, &mut self.radio, &mut self.rf.owner(), now)
+        Self::close_station(owner, &mut self.radio, &mut self.rf.owner(), now, true)
     }
 
     fn close_station(
@@ -2674,22 +2723,32 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         radio: &mut Radio<CpuPacket>,
         rf: &mut rf::Owner<'_, R>,
         now: u64,
+        management: bool,
     ) -> dispatch::Result<()> {
-        if let Some(receipt) = &owner.client_rf {
-            receipt.revoke(rf, now)?;
-        }
         owner.activation = None;
-        for binding in owner.management.iter_mut() {
-            *binding = None;
+        let mut failure = None;
+        if management {
+            for binding in owner.management.iter_mut() {
+                *binding = None;
+            }
+            if let Some(receipt) = &owner.client_rf
+                && let Err(error) = receipt.revoke(rf, now)
+            {
+                failure = Some(error);
+            }
         }
-        if let Some(peer) = owner.peer.as_ref() {
-            radio.close(peer).map_err(station::mac_error)?;
+        if let Some(peer) = owner.peer.as_ref()
+            && let Err(error) = radio.close(peer).map_err(station::mac_error)
+        {
+            failure.get_or_insert(error);
         }
         for link in owner.links.iter_mut().flatten() {
             link.binding = None;
-            link.queues.close(radio).map_err(station::mac_error)?;
+            if let Err(error) = link.queues.close(radio).map_err(station::mac_error) {
+                failure.get_or_insert(error);
+            }
         }
-        Ok(())
+        failure.map_or(Ok(()), Err)
     }
 
     /// Drain one original software FIFO owner; caller disposes untracked

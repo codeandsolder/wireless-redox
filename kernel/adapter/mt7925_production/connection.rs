@@ -947,17 +947,26 @@ where
                         &proofs,
                         permit,
                     )?;
+                    self.core.live(self.wiphy, |frontend, registry| {
+                        (self.project)(frontend)?.data.arm_client(
+                            registry,
+                            self.interface,
+                            ticket,
+                            &proofs,
+                            permit,
+                            crate::mt7925::monotonic_ms(),
+                        )
+                    })??;
                     Ok(basic)
                 })();
                 let basic = match preflight {
                     Ok(basic) => basic,
                     Err(error) => {
-                        // SAFETY: Port is still held and no firmware operation
-                        // has been attempted. Terminal routing joins even a
-                        // concurrent interface close.
+                        // Preflight failed before the receipt was armed.
+                        // Terminal routing also joins a concurrent close.
                         let cancelled = self
                             .core
-                            .terminal(self.wiphy, |frontend, registry| unsafe {
+                            .terminal(self.wiphy, |frontend, registry| {
                                 (self.project)(frontend)?.data.cancel_private_client(
                                     registry,
                                     self.interface,
