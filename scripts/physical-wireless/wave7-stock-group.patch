@@ -17,11 +17,11 @@
 +/* Test module only; never use this path for crash recovery or partial boot. */
 +static unsigned int wave7_group_probe;
 +module_param(wave7_group_probe, uint, 0400);
-+MODULE_PARM_DESC(wave7_group_probe, "Lab: 1=observe shared retention barrier, 2=halt both host CE sets, 3=also halt idle host TCL rings, 4=halt every common UMAC host source, 5=also hold TCL aggregate halt, 6=also hold RXDMA0 gates, 7=also hold MLO gates, 8=observe normal UMAC idle request after MLO local disable, 9=hold TQM prefetch block during idle request, 10=read firmware-owned geometry after OFF and host barriers, 11=compare firmware control before OFF, after OFF and after join, 12=reversible firmware TQM prefetch block before OFF");
++MODULE_PARM_DESC(wave7_group_probe, "Lab: 1=observe shared retention barrier, 2=halt both host CE sets, 3=also halt idle host TCL rings, 4=halt every common UMAC host source, 5=also hold TCL aggregate halt, 6=also hold RXDMA0 gates, 7=also hold MLO gates, 8=observe normal UMAC idle request after MLO local disable, 9=hold TQM prefetch block during idle request, 10=read firmware-owned geometry after OFF and host barriers, 11=compare firmware control before OFF, after OFF and after join, 12=reversible firmware TQM prefetch block before OFF, 13=paired firmware TQM prefetch block through OFF");
  
  /* protected with ath12k_hw_group_mutex */
  static struct list_head ath12k_hw_group_list = LIST_HEAD_INIT(ath12k_hw_group_list);
-@@ -2199,6 +2206,1331 @@
+@@ -2199,6 +2206,1420 @@
  	}
  }
  
@@ -29,7 +29,7 @@
 +{
 +	unsigned int i, chips = 0;
 +
-+	if ((wave7_group_probe < 1 || wave7_group_probe > 12) ||
++	if ((wave7_group_probe < 1 || wave7_group_probe > 13) ||
 +	    !of_machine_is_compatible("acer,wave7") ||
 +	    ag->num_devices != 2 || ag->num_started != 2 ||
 +	    !test_bit(ATH12K_GROUP_FLAG_REGISTERED, &ag->flags))
@@ -830,6 +830,88 @@
 +		restore_read, restored, ktime_get_boottime_ns());
 +}
 +
++/* Read all of the prefetch counts and state words tested by the actual
++ * firmware helper, without treating unavailable MMIO as zero. */
++static bool wave7_group_tqm_sample(struct ath12k_base *ab, unsigned int phase)
++{
++	static const u32 offsets[] = { 0x78, 0xf0, 0x168, 0x1e0, 0x548, 0x5d8 };
++	u32 ctrl, prefetch = 0, states[4] = { U32_MAX, U32_MAX, U32_MAX, U32_MAX };
++	unsigned int i;
++	bool valid = wave7_powered_mapping(ab);
++
++	ctrl = valid ? ath12k_hif_read32(ab, 0xa3c000) : U32_MAX;
++	if (valid) {
++		for (i = 0; i < ARRAY_SIZE(offsets); i++) {
++			u32 off = offsets[i], value;
++
++			if (i >= 4 && ab->hw_rev == ATH12K_HW_QCN6432_HW10)
++				off += 4;
++			value = ath12k_hif_read32(ab, 0xa3c000 + off);
++			valid &= value != U32_MAX && value != 0xdeadc0de;
++			prefetch |= value;
++		}
++		for (i = 0; i < ARRAY_SIZE(states); i++) {
++			states[i] = ath12k_hif_read32(ab, 0xa3c458 + 4*i);
++			valid &= states[i] != U32_MAX && states[i] != 0xdeadc0de;
++		}
++	}
++	valid &= ctrl != U32_MAX && ctrl != 0xdeadc0de;
++	pr_info("wave7-group: fw-tqm-sample member=%s phase=%u valid=%d control=%08x prefetch=%08x states=%08x:%08x:%08x:%08x ns=%llu\n",
++		dev_name(ab->dev), phase, valid, ctrl, prefetch,
++		states[0], states[1], states[2], states[3], ktime_get_boottime_ns());
++	return valid && ctrl == 9 && !(prefetch & 0xff0000) &&
++		!states[0] && !states[1] && !states[2] && !states[3];
++}
++
++static bool wave7_group_fw_tqm_hold(struct ath12k_hw_group *ag)
++{
++	unsigned int i, attempted = 0;
++	bool held = false;
++
++	/* Read both originals before the first change. */
++	for (i = 0; i < 2; i++) {
++		u32 word;
++		struct ath12k_base *ab = ag->ab[i];
++
++		if (!wave7_powered_mapping(ab) ||
++		    ath12k_wave7_fw_read(ab, 0xa3c000, &word) || word != 1)
++			goto done;
++	}
++	for (i = 0; i < 2; i++) {
++		struct ath12k_base *ab = ag->ab[i];
++		u32 word = U32_MAX;
++		int ret, read;
++
++		attempted++;
++		ret = ath12k_wave7_fw_tqm_write(ab, 9);
++		read = ath12k_wave7_fw_read(ab, 0xa3c000, &word);
++		pr_info("wave7-group: fw-tqm-hold member=%s write=%d read=%d value=%08x ns=%llu\n",
++			dev_name(ab->dev), ret, read, word, ktime_get_boottime_ns());
++		if (ret || read || word != 9)
++			goto restore;
++	}
++	/* Check both after the last write, not just at publication. */
++	held = true;
++	for (i = 0; i < 2; i++)
++		held &= wave7_group_tqm_sample(ag->ab[i], 0);
++	if (held)
++		goto done;
++restore:
++	while (attempted) {
++		struct ath12k_base *ab = ag->ab[--attempted];
++		u32 word = U32_MAX;
++		int ret = ath12k_wave7_fw_tqm_write(ab, 1);
++		int read = ath12k_wave7_fw_read(ab, 0xa3c000, &word);
++
++		pr_info("wave7-group: fw-tqm-rollback member=%s write=%d read=%d value=%08x ns=%llu\n",
++			dev_name(ab->dev), ret, read, word, ktime_get_boottime_ns());
++	}
++done:
++	pr_info("wave7-group: fw-tqm-pair held=%d ns=%llu\n",
++		held, ktime_get_boottime_ns());
++	return held;
++}
++
 +/* Only the already-qualified diagnostic addresses; never write via QMI. */
 +static noinline void wave7_group_fw_observe(struct ath12k_hw_group *ag,
 +                                            struct wave7_mlo_sample original[2][4])
@@ -1206,7 +1288,7 @@
 +{
 +	struct ath12k_base *ab;
 +	unsigned int i;
-+	bool acknowledged = true, mlo_attempted = false;
++	bool acknowledged = true, mlo_attempted = false, tqm_held = false;
 +	int ret;
 +
 +	lockdep_assert_held(&ag->mutex);
@@ -1233,6 +1315,8 @@
 +
 +	ath12k_mac_unregister(ag);
 +	ath12k_mac_mlo_teardown(ag);
++	if (wave7_group_probe == 13)
++		tqm_held = wave7_group_fw_tqm_hold(ag);
 +
 +	for (i = 0; i < 2; i++) {
 +		ab = ag->ab[i];
@@ -1253,6 +1337,8 @@
 +			acknowledged = false;
 +		pr_info("wave7-group: off member=%s result=%d ns=%llu\n",
 +			dev_name(ab->dev), ret, ktime_get_boottime_ns());
++		if (tqm_held && ret >= 0)
++			wave7_group_tqm_sample(ab, 1);
 +		if (wave7_group_probe == 11 && ret >= 0)
 +			wave7_group_fw_control(ab, 1);
 +		ath12k_acpi_stop(ab);
@@ -1281,6 +1367,9 @@
 +	}
 +	pr_info("wave7-group: retained-barrier ack=%d ns=%llu\n",
 +		acknowledged, ktime_get_boottime_ns());
++	if (acknowledged && tqm_held)
++		for (i = 0; i < 2; i++)
++			wave7_group_tqm_sample(ag->ab[i], 2);
 +	if (acknowledged && wave7_group_probe == 11)
 +		for (i = 0; i < 2; i++)
 +			wave7_group_fw_control(ag->ab[i], 2);
@@ -1353,7 +1442,7 @@
  void ath12k_core_hw_group_cleanup(struct ath12k_hw_group *ag)
  {
  	struct ath12k_base *ab;
-@@ -2215,6 +3547,12 @@
+@@ -2215,6 +3636,12 @@
  	}
  
  	set_bit(ATH12K_GROUP_FLAG_UNREGISTER, &ag->flags);

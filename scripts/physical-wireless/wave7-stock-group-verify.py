@@ -259,6 +259,35 @@ def verify(receipt, mode):
             if set_ret == set_read == "0":
                 require(held in ("00000001", "00000009") and host == held, "unexpected TQM readback")
             print(f"{member}: same={same}/{same_read}, set={set_ret}/{set_read}, held={held}, host={host}, restored={restored}")
+    if mode == "fw-tqm-hold":
+        held, timestamp = one(r"wave7-group: fw-tqm-pair held=([01]) ns=(\d+)$", logs)
+        timestamp = int(timestamp)
+        require(timestamp < min(off.values()), "pair admission after OFF")
+        writes = re.findall(r"wave7-group: fw-tqm-hold member=(\S+) write=(-?\d+) read=(-?\d+) value=([0-9a-f]{8}) ns=(\d+)$", logs, re.MULTILINE)
+        require(len(writes) <= 2 and len({r[0] for r in writes}) == len(writes)
+                and all(r[0] in MEMBERS and int(r[4]) < timestamp for r in writes), "invalid TQM writes")
+        rows = re.findall(r"wave7-group: fw-tqm-sample member=(\S+) phase=([012]) valid=([01]) control=([0-9a-f]{8}) prefetch=([0-9a-f]{8}) states=([0-9a-f]{8}):([0-9a-f]{8}):([0-9a-f]{8}):([0-9a-f]{8}) ns=(\d+)$", logs, re.MULTILINE)
+        require(len({(r[0],r[1]) for r in rows}) == len(rows), "duplicate TQM sample")
+        if held == "1":
+            require(len(writes) == 2 and all(r[1:4] == ("0","0","00000009") for r in writes), "pair write not verified")
+            require(len(rows) == 6 and {(r[0], int(r[1])) for r in rows}
+                    == {(m,p) for m in MEMBERS for p in range(3)}, "incomplete TQM hold samples")
+            for member, phase, valid, control, prefetch, *tail in rows:
+                states, ns = tail[:4], int(tail[4])
+                if phase == "0":
+                    require(int(writes[-1][4]) < ns < timestamp and valid == "1" and control == "00000009"
+                            and not int(prefetch,16) & 0xff0000 and all(int(v,16) == 0 for v in states), "TQM pre-OFF not held/drained")
+                elif phase == "1":
+                    require(off[member] < ns < min(joined.values()), "TQM post-OFF order")
+                else:
+                    require(retained < ns < retire, "TQM post-join order")
+            require("wave7-group: fw-tqm-rollback " not in logs, "unexpected rollback of held gate")
+        else:
+            rollback = re.findall(r"wave7-group: fw-tqm-rollback member=(\S+) write=(-?\d+) read=(-?\d+) value=([0-9a-f]{8}) ns=(\d+)$", logs, re.MULTILINE)
+            require(len(rollback) == len(writes) and {r[0] for r in rollback} == {r[0] for r in writes}
+                    and all(r[1:4] == ("0","0","00000001") and int(r[4]) < timestamp for r in rollback), "TQM rollback unconfirmed")
+            require(all(r[1] == "0" for r in rows), "unexpected post-OFF sample after rollback")
+        print(f"TQM pair held={held}; samples={[(r[0],r[1],r[2],r[3],r[4],r[5:9]) for r in rows]}; not fenced")
     events = re.findall(r"^.*?\s(\d+\.\d+): (.+)$", trace, re.MULTILINE)
     require(len(events) == entries, "missing trace lines")
     start = Decimal(one(r"\s(\d+\.\d+): tracing_mark_write: group-unbind-start$", trace))
@@ -285,7 +314,7 @@ def verify(receipt, mode):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("receipt", type=Path)
-    parser.add_argument("mode", choices=("observe", "halt", "tcl", "sources", "tcl-block", "rx-gates", "mlo", "mlo-idle", "tqm-idle", "fw-observe", "fw-early", "fw-tqm"))
+    parser.add_argument("mode", choices=("observe", "halt", "tcl", "sources", "tcl-block", "rx-gates", "mlo", "mlo-idle", "tqm-idle", "fw-observe", "fw-early", "fw-tqm", "fw-tqm-hold"))
     args = parser.parse_args()
     try:
         verify(args.receipt.read_text(), args.mode)
