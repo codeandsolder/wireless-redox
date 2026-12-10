@@ -631,3 +631,105 @@ Production stack maxima 1896 and 936 bytes, pinned kernel ABI
 unchanged. Evidence: mt7925-control-360-20261208/native-scan-frequency-20261209.
 This qualifies passive scanning, not active TX, MLME association,
 keys, or general per-WCID event fencing.
+
+### Physical station group retirement and PLE observation (2026-12-10)
+
+The captured STA_REC command table at 0x0221bf4c/50 resolves command 3
+to e002a836. Tag dispatch entries 0x02219938 and 0x022199c0 resolve to
+e0099612 (MLD_OFF) and e0099764 (STA_REC_REMOVE). The dispatch order
+executes MLD_OFF before REMOVE even when the host encodes the TLVs in
+the opposite order. The MLD_OFF handler walks up to three member WCIDs,
+detaches their station-specific state, clears the member MLD index,
+and calls e002a570 to clear the active byte and assign WCID 0x00ff.
+The registry tracks the actual primary incarnation and retires the
+affected group in one transaction; unrelated independently programmed
+links are not part of that transaction. Uncertain group programming
+faults affected routing owners rather than exposing partial membership.
+
+The ROM function at 0x00831892 checks the selected WCID bit at
+0x820c0600/0700/0800/0900 (all four PLE access categories). The
+native observation brackets the station active and MLD words with
+readable command/tag identity guards, and requires all four empty
+bits before clearing station counters. The station operation gate
+excludes reuse; no sleepable MMIO polling is done under the registry
+lock. This is autonomous cleanup evidence, not an RX/TXS publication
+fence.
+
+A new physical stock-driver test executed five ordinary MLO association
+and disconnect cycles using a temporary copy of the existing Wave7 lab
+profile with IP configuration disabled. Synthetic experimental EtherType
+traffic used a baseline x86-64 statically linked test generator, not the
+Asus host's x86-64-v3 glibc startup. The test captured:
+
+- 140 station commands and 140 successful, exactly sequence-matched
+  responses, including ten full station-removal requests;
+- 479 early TX-free packets containing 990 token returns and 29 full
+  TX-status packets for WCID 1;
+- 1161 additional queue-RX packets, including 14 on the data RX ring;
+- 490 guarded register samples, 14 showing the WCID 1 bit cleared in
+  the second access-category empty register (0xfffffffd), and the
+  retired state with all four registers 0xffffffff;
+- zero invalid captures, read failures, ring-buffer output failures
+  or lost captured records. No TX-free/TXS record for the affected
+  WCID was observed between its removal submission and the next
+  installation.
+
+Both peer slots returned to active-word 0x00ff0000 and MLD-word
+0xffff0000 on every cycle. Sampling was intentionally serialized with
+the stock driver, so first clean observation times (58.423–148.605 ms
+after removal submission) are not firmware latency estimates or a
+delay-based fence. Matched ACK intervals were 6.502–52.506 ms. The
+first member may already have been retired by the group operation on
+the second member. The raw early hook is necessary: stock
+mt7925_rx_check consumes TX status and token returns before they reach
+mt7925_queue_rx_skb.
+
+Evidence: mt7925-control-360-20261208/wcid-traffic-20261210, with raw
+captures, diagnostic sources, sequence correlation, and SHA256SUMS.
+Stock kernel, disconnected radio and wired management were preserved;
+the temporary profile and diagnostic module were removed. The test
+qualifies the observed cleanup predicate, not a complete cross-stream
+event fence or native transmit capability.
+
+### HIF gate and sequence qualification (2026-12-10)
+
+The PCIe HIF command dispatch entry at 0x0221bf74/78 is
+7/e00308c4. The suspend handler e00307a6 flushes the four BSS
+contexts through e0087df2 and invokes e0082162(1). The latter
+writes logical fields 0x170140, 141, 143 and 144, through ROM
+82a142, 829e1e and 8306b4. The field table resolves these to bits
+8, 9, 11 and 12 of physical PSE register 0x820c80b4, provided
+the alternate gate-owner selector byte 0x0223009c is zero.
+The suspend flag byte 0x022301a6 is stored after event enqueue
+(e00309c6/e00309e4), so response receipt alone is not confirmation.
+Resume clears the gate and flag.
+
+Two stock-driver experiments with the disconnected radio exercised
+15 suspend/resume cycles and captured 30 successful HIF results
+with status zero and TX/RX idle values of 2. All 45 guarded state
+samples agreed with the 0 -> 0x1b00 -> 0 gate transition and
+0 -> 1 -> 0 firmware flag. The second experiment captured all 15
+nonzero sequence values including wrap from 15 to 1, with exact
+command/event sequence matching. Its 20 HIF results and 10
+additional MCU events arrived on the MCU RX queue; no early TXS
+or token return was observed. Capture losses were zero.
+Suspend response intervals were 16.544--17.323 ms and resume
+7.985--9.806 ms in that experiment, not correctness deadlines.
+No system suspend, DMA shutdown, or bus-ownership change was
+performed. Stock radio management and wired access were restored.
+
+Native transport now matches the dedicated event on the MCU ring
+and its actual command sequence. The exact board firmware digests
+qualify the HIF layout; guarded register observations verify the
+gate and firmware flag before DMA suspension or reopening ordinary
+submissions. Wrong layout, inaccessible registers, or failure to
+observe the transition retain the faulted/closed state. Independent
+tests replay the captured sequence wrap and exercise unrelated
+events, wrong physical ring, stale sequence, and gate transitions.
+
+Evidence: mt7925-control-360-20261208/hif-gate-20261210 and
+hif-wrap-20261210, including raw captures, diagnostic source,
+register samples and SHA256SUMS. HIF is a global operation, not
+a qualified per-WCID event fence. The firmware's RX-ring capacity
+predicate is not proof of ring emptiness or exclusion of deferred
+publication; no WCID reuse authority is granted by this evidence.

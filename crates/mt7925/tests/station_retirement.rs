@@ -136,3 +136,47 @@ fn changing_station_state_or_layout_is_not_clean() -> Result<(), ()> {
     }
     Ok(())
 }
+
+#[test]
+fn captured_mlo_traffic_and_retired_registers() -> Result<(), ()> {
+    let layout = Layout::qualify(Digests::WYSE).ok_or(())?;
+    // Literal observations from the 2026-12-10 physical stock trace:
+    // timestamps 61847585902015 (traffic) and 61843028954631 (retired).
+    // Both MLD members have live station state during traffic; only
+    // WCID 1 has a queued access-category packet at this observation.
+    for (state, expected) in [
+        (
+            [0x0001_0201, 0, 0x0002_0201, 0, 0xffff_fffd],
+            Observation::Pending,
+        ),
+        (
+            [0x00ff_0000, 0xffff_0000, 0x00ff_0000, 0xffff_0000, u32::MAX],
+            Observation::Clean,
+        ),
+    ] {
+        for wlan in [1, 2] {
+            let station = Station {
+                epoch: EPOCH,
+                wlan,
+                incarnation: NonZeroU64::MIN,
+            };
+            assert_eq!(
+                layout.observe(station, |address| match address {
+                    0x0221_bf4c => Ok(3),
+                    0x0221_bf50 => Ok(0xe002_a836),
+                    0x0221_9938 => Ok(0xe009_9612),
+                    0x0221_99c0 => Ok(0xe009_9764),
+                    0x0223_3fb0 => Ok(state[0]),
+                    0x0223_4074 => Ok(state[1]),
+                    0x0223_40b0 => Ok(state[2]),
+                    0x0223_4174 => Ok(state[3]),
+                    0x820c_0700 => Ok(state[4]),
+                    0x820c_0600 | 0x820c_0800 | 0x820c_0900 => Ok(u32::MAX),
+                    _ => Err(()),
+                })?,
+                expected
+            );
+        }
+    }
+    Ok(())
+}
