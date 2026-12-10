@@ -453,9 +453,8 @@ it must not be used unchanged for the external shared primaries.
 Use the original provider's initialized backing and agreed initial
 index (converted to DWORDs); initialize only the WLAN-owned
 writeback words and registers before enabling the matching ring.
-Retain all mappings on partial programming. Next, implement this
-common external-ring initialization path and wire the actual
-WLAN pointer owners without introducing a second MMIO owner.
+Retain all mappings on partial programming. The common external-ring
+initialization and actual WLAN pointer owners are implemented below.
 
 Stock qca_ol.ko QCN6432 halt functions:
 0xf0164 get, 0xf0aec set, 0xf0d00 reset, 0xf0f14 done.
@@ -476,7 +475,54 @@ complete hardware fabric fence. The WLAN halt bit does not prove
 REO producer exclusion, completion of all posted DMA or EDMA
 fabric exclusion. No physical hardware was modified.
 
-Remaining: original WLAN SRNG initial programming and pointer
-owners, qualified physical radio/node mapping and interrupt
-routing, dedicated packet runtime/VP bridge admission, and actual
-bilateral fence/physical forwarding under #311/#354/#355.
+## Native WLAN SRNG ownership and cursor exchange
+
+Commit 2a2e9fa93d5a309f6917853a66666820c2c59570 implements
+poll-only QCN6432 SRNG setup on the original UMAC mapping. The
+stock qca_ol.ko hal_srng_setup_idx at 0xcce04..0xcce3c computes
+ring register addresses; 0xcce98 indexes the RDP table by physical
+ring ID times four and 0xccec4..0xccecc scales the initial index
+by descriptor stride in words. The stock CPU zero and optional
+cache maintenance at 0xcce40/0xcce6c/0xcce88 are not appropriate
+for the already streaming-mapped native provider pages.
+
+ExternalPlan reuses the ordinary validated SRNG programming sequence,
+initializing HP/TP and the coherent RDP word to the agreed empty DWORD
+cursor without accessing the external descriptor backing. WlanPlan
+checks all three ring geometries, the QCN6432 identity, and original
+RDP table bounds and disjointness before programming. Poll-only setup
+explicitly clears the MSI enable. WBM2SW6 alone receives a fresh local
+coherent descriptor allocation and zero initial cursor.
+
+The ce/ppe.rs child of the existing CE/UMAC mapping owner binds the
+three RDP slots once per WLAN boot and retains the WBM allocation
+through scoped restarts. It refuses already-enabled rings, latches
+exposure before programming, verifies register writes, and checks the
+fixed-window selector and boot. It reads actual WLAN hardware cursor
+writebacks with DMA ordering, obtains validated original EDMA peer
+observations, checks the previous host-owned cursor pair, and publishes
+only changed values with checked readback. A partially published pair
+is not reusable. WBM completion consumption copies one descriptor,
+checks its released tail and resolves terminals through only the
+original dedicated PPE TX directory, never an ordinary TX pool.
+GroupLease retains this WLAN owner alongside the exclusive EDMA lease,
+checks original consumer device identity and boot, derives WBM geometry
+from the retained allocation, and binds the dedicated directory during
+TX pool issuance. Start orders WLAN setup before EDMA enable; ambiguous
+setup or cursor publication closes producer admission. Retirement of
+shared mappings still requires an externally established bilateral
+fence; scoped retirement disables WLAN SRNGs after exclusion and keeps
+the local allocation and RDP claim until the whole-group drain.
+
+Initial focused validation: 25 PPE tests and eight CE tests passed;
+managed production ARM64 kernel object build passed. Tests check the
+physical register blocks and RDP slots, nonzero cursors, exact zeroed
+regions, MSI disable, barrier order, rejected foreign geometry and
+failure at every attempted initialization operation. This is not a
+live forwarding test or evidence of active frontend code generation.
+
+Remaining: concrete frontend Backend/scheduling, qualified physical
+radio/node and interrupt routing, SW6 cookie-conversion enable field,
+local WLAN halt and actual joined bilateral DMA/callback fence,
+dedicated packet runtime and VP bridge admission, and live forwarding
+under #311/#354/#355. No capability advertisement or hardware activation.
