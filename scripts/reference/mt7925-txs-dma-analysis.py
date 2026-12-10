@@ -28,6 +28,33 @@ def txs_header(word):
     return word >> 27 == 0 and ((word >> 16) & 0x380f) != 0x3801
 
 
+def fit_clock(rows, centered):
+    # Fit only the independently continuous host/report-clock segment,
+    # using even-indexed observations. The odd-indexed observations are
+    # held out; this is not a calibration of either RF endpoint.
+    if len(rows) < 4:
+        return None
+    t = [r["host_us"] for r in rows]
+    device = [r["words"][4] for r in rows]
+    gaps = [b-a for a,b in zip(t,t[1:])]
+    if any(gap <= 0 or gap >= 1 << 31 for gap in gaps):
+        return None
+    residual = [((b-a+(1<<31)) % (1<<32)-(1<<31))-gap
+                for a,b,gap in zip(device,device[1:],gaps)]
+    maximum = max(map(abs,residual))
+    if maximum > 10_000:
+        return dict(continuous=False, device_host_delta_residual_max_us=maximum)
+    x = [(value-t[0])/1_000_000 for value in t]
+    xx, yy = x[::2], centered[::2]
+    mx, my = sum(xx)/len(xx), sum(yy)/len(yy)
+    slope = sum((a-mx)*(b-my) for a,b in zip(xx,yy))/sum((a-mx)**2 for a in xx)
+    intercept = my-slope*mx
+    heldout = [b-(intercept+slope*a) for a,b in zip(x[1::2],centered[1::2])]
+    return dict(continuous=True, seconds=x[-1], drift_ppm=slope,
+                heldout_abs_max_us=max(map(abs,heldout)),
+                device_host_delta_residual_max_us=maximum)
+
+
 def clock_hypotheses(records, joins):
     # Candidate clock arithmetic only. Group by original hardware band,
     # format and independently marked traffic phase; do not extend a
@@ -50,6 +77,8 @@ def clock_hypotheses(records, joins):
             centered = [relative(value, offsets[0]) for value in offsets]
             scales[scale] = dict(spread=max(centered)-min(centered),
                                  relative_min=min(centered), relative_max=max(centered))
+            if scale == 32:
+                scales[scale]["heldout_fit"] = fit_clock(rows, centered)
         result[f"{band}/{fmt}"] = dict(records=len(rows), candidate_scales=scales)
     host = {}
     for scale in (1, 8, 16, 32, 64):
@@ -215,8 +244,39 @@ def analyze(path):
     )
 
 
+def analyze_stock_fixture(path):
+    # These repository fixtures preserve exact physical words and the
+    # independently captured phase markers, but no original TXD join.
+    raw = path.read_bytes()
+    runs, rows = [], []
+    phase = "association"
+    for line in raw.decode().splitlines():
+        if line.startswith("# run "):
+            if rows:
+                runs.append(rows)
+                rows = []
+            phase = "association"
+        elif line == "# BEGIN_SMALL_PINGS":
+            phase = "small"
+        elif line == "# BEGIN_LARGE_PINGS":
+            phase = "large"
+        elif not line.startswith("#"):
+            time, *words = line.split()
+            if len(words) != 12:
+                raise ValueError("incomplete stock fixture record")
+            rows.append(dict(host_us=int(time), phase=phase,
+                             words=[int(word,16) for word in words]))
+    if rows:
+        runs.append(rows)
+    return dict(sha256=hashlib.sha256(raw).hexdigest(),
+                runs=[clock_hypotheses(rows, []) for rows in runs])
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("trace", type=Path)
+    parser.add_argument("--stock-fixture", action="store_true",
+                        help="analyze a repository fixture with exact stock words and phase markers")
     args = parser.parse_args()
-    print(json.dumps(analyze(args.trace), indent=2))
+    report = analyze_stock_fixture(args.trace) if args.stock_fixture else analyze(args.trace)
+    print(json.dumps(report, indent=2))
