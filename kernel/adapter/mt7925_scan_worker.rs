@@ -60,6 +60,10 @@ impl Batch {
         self.session.host()
     }
 
+    pub(crate) fn admission(&self) -> (Target, &[Grant]) {
+        self.session.admission()
+    }
+
     pub(crate) fn abort(&mut self) {
         self.session.abort();
     }

@@ -97,12 +97,13 @@ where
                         .interfaces
                         .finish_retirement(registry, &mut device.data, &mut self.host)
                 } else {
-                    // No scan command is admitted by this frontend yet.
+                    let id = self.host.as_ref().ok_or(dispatch::Error::STALE)?.id();
+                    let scan_drained = device.scan_drained(id);
                     device.interfaces.join_host_cleanup(
                         registry,
                         &device.data,
                         &mut self.host,
-                        true,
+                        scan_drained,
                     )?;
                     Ok(None)
                 }
@@ -151,16 +152,17 @@ where
                     }
                     let next = device.interfaces.cleanup_candidates().next();
                     let Some(id) = next else { return Ok(None) };
+                    let scan_drained = device.scan_drained(id);
                     if !device
                         .interfaces
-                        .finish_down(registry, &device.data, id, true)?
+                        .finish_down(registry, &device.data, id, scan_drained)?
                     {
                         return Err(dispatch::Error::BUSY);
                     }
                     Ok(Some(device.interfaces.take_retirement(
                         &device.data,
                         id,
-                        true,
+                        scan_drained,
                     )?))
                 })??;
             }

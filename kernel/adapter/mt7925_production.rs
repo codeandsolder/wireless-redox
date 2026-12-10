@@ -47,6 +47,10 @@ mod lifecycle;
 pub(crate) mod physical;
 #[path = "mt7925_production/publication.rs"]
 mod publication;
+#[path = "mt7925_production/scan.rs"]
+pub(crate) mod scan;
+#[path = "mt7925_production/scan_service.rs"]
+pub(crate) mod scan_service;
 
 pub(crate) use lifecycle::{Lifecycle, LifecycleService};
 pub(crate) use publication::Publication;
@@ -111,6 +115,7 @@ where
     configuration: Configuration,
     binding: Option<Binding<P, I, F, G, S>>,
     channels: Option<Channels>,
+    pub(crate) scan: Option<KBox<scan::ScanState>>,
     retired: bool,
 }
 
@@ -147,6 +152,7 @@ where
                 interfaces,
                 binding: None,
                 channels: None,
+                scan: None,
                 retired: false,
             },
             GFP_KERNEL,
@@ -171,6 +177,30 @@ where
         Ok(())
     }
 
+    /// Install the original wakeable physical scan producer and cache
+    /// while this wiphy is still private. The host owns the matching
+    /// worker through callback closure and device-fenced retirement.
+    pub(crate) fn install_scan(
+        &mut self,
+        state: KBox<scan::ScanState>,
+    ) -> core::result::Result<(), (dispatch::Error, KBox<scan::ScanState>)> {
+        if self.scan.is_some()
+            || self.retired
+            || self
+                .binding
+                .as_ref()
+                .is_none_or(|binding| binding.pump.wiphy() != state.id())
+        {
+            return Err((dispatch::Error::STALE, state));
+        }
+        self.scan = Some(state);
+        Ok(())
+    }
+
+    pub(crate) fn scan_drained(&self, id: InterfaceId) -> bool {
+        self.scan.as_ref().is_none_or(|scan| !scan.references(id))
+    }
+
     pub(crate) fn wake(&self) {
         if let Some(binding) = &self.binding {
             binding.wake.kick();
@@ -187,6 +217,9 @@ where
     }
 
     pub(crate) fn down(&mut self, registry: &mut Registry<'_, I>, id: InterfaceId) -> DResult<()> {
+        if let Some(scan) = &mut self.scan {
+            scan.abort_interface(id);
+        }
         let result = self
             .interfaces
             .down(registry, &mut self.data, id, Clock::now().ms);
@@ -194,16 +227,16 @@ where
         result
     }
 
-    /// The actual scan owner must supply its drained condition when
-    /// scan support is attached. At this stage no scan is admitted.
+    /// Keep the original activation retained until its scan has joined.
     pub(crate) fn host_drained(
         &mut self,
         registry: &mut Registry<'_, I>,
         id: InterfaceId,
     ) -> DResult<()> {
+        let scan_drained = self.scan_drained(id);
         let result = self
             .interfaces
-            .host_drained(registry, &self.data, id, true)
+            .host_drained(registry, &self.data, id, scan_drained)
             .map(|_| ());
         self.wake();
         result
@@ -266,6 +299,7 @@ where
         if !retired.matches(&self.port)
             || self.binding.is_some()
             || !self.interfaces.drained()
+            || self.scan.as_ref().is_some_and(|scan| !scan.drained())
             || !self.data.status_empty()
             || self.data.faulted()
         {
@@ -471,6 +505,12 @@ where
         if id.is_some_and(|id| id != binding.pump.wiphy()) || self.retired {
             return false;
         }
+        if matches!(
+            command,
+            u::NL80211_CMD_TRIGGER_SCAN | u::NL80211_CMD_ABORT_SCAN | u::NL80211_CMD_GET_SCAN
+        ) {
+            return self.scan.is_some();
+        }
         matches!(
             command,
             u::NL80211_CMD_GET_WIPHY
@@ -505,11 +545,35 @@ where
     }
 
     fn scan_busy(&self, _: WiphyId) -> bool {
-        false
+        self.scan.as_deref().is_some_and(scan::ScanState::busy)
     }
 
-    fn scan_channel(&self, _: InterfaceId, _: u32) -> dispatch::ScanChannel {
-        dispatch::ScanChannel::Disabled
+    fn scan_channel(&self, _: InterfaceId, frequency: u32) -> dispatch::ScanChannel {
+        if !self
+            .profile
+            .hardware()
+            .bands()
+            .flat_map(|band| band.channels())
+            .any(|channel| channel.frequency_khz() == Some(frequency))
+        {
+            return dispatch::ScanChannel::Unknown;
+        }
+        let Some(row) = self
+            .channels
+            .as_ref()
+            .and_then(|rows| rows.frequency(frequency))
+        else {
+            return dispatch::ScanChannel::Disabled;
+        };
+        if row.flags.attributes().any(|flag| {
+            matches!(
+                flag,
+                u::NL80211_FREQUENCY_ATTR_DISABLED | u::NL80211_FREQUENCY_ATTR_NO_20MHZ
+            )
+        }) {
+            return dispatch::ScanChannel::Disabled;
+        }
+        dispatch::ScanChannel::Available
     }
 
     fn scan_frequencies(&self, _: WiphyId) -> impl Iterator<Item = u32> + '_ {
@@ -536,7 +600,7 @@ where
     fn reserve(
         &mut self,
         registry: &mut Registry<'_, I>,
-        request: Reservation<'_, '_, RequestBuffer>,
+        mut request: Reservation<'_, '_, RequestBuffer>,
     ) -> DResult<Accepted<Self::Work>> {
         let binding = self.binding.as_ref().ok_or(dispatch::Error::NO_DEVICE)?;
         match request.command().operation {
@@ -564,6 +628,23 @@ where
                     configuration: self.configuration,
                     net: self.net.clone(),
                 })))
+            }
+            Operation::TriggerScan(_) => {
+                let mut scan = self.scan.take().ok_or(dispatch::Error::UNSUPPORTED)?;
+                let result = scan.accept(registry, &mut request, self, Clock::now().ms);
+                self.scan = Some(scan);
+                result?;
+                if let Some(scan) = &self.scan {
+                    scan.kick();
+                }
+                Ok(Accepted::Respond(Response::Ack))
+            }
+            Operation::AbortScan(target) => {
+                self.scan
+                    .as_mut()
+                    .ok_or(dispatch::Error::UNSUPPORTED)?
+                    .abort(target)?;
+                Ok(Accepted::Respond(Response::Ack))
             }
             Operation::ControlPort(..) => Ok(Accepted::Execute(Work::ControlPort(
                 Pump::reserve_control(&binding.pump, &self.data, registry, request)?,
@@ -628,19 +709,26 @@ where
     }
 
     fn scan_generation(&self) -> Option<u32> {
-        None
+        self.scan.as_deref().map(scan::ScanState::generation)
     }
 
     fn next_bss(
         &self,
-        _: InterfaceView,
-        _: Option<dispatch::bss::Id>,
-        _: u64,
+        interface: InterfaceView,
+        after: Option<dispatch::bss::Id>,
+        now_ms: u64,
     ) -> DResult<Option<replies::ScanResult<'_>>> {
-        Err(dispatch::Error::UNSUPPORTED)
+        Ok(self
+            .scan
+            .as_ref()
+            .ok_or(dispatch::Error::UNSUPPORTED)?
+            .next_bss(interface, after, now_ms))
     }
 
     fn close(&mut self, registry: &mut Registry<'_, I>, _: WiphyId) {
+        if let Some(scan) = &mut self.scan {
+            scan.close();
+        }
         if self
             .interfaces
             .close_all(registry, &mut self.data, Clock::now().ms)
@@ -655,6 +743,7 @@ where
         self.retired
             && self.binding.is_none()
             && self.interfaces.drained()
+            && self.scan.as_deref().is_none_or(scan::ScanState::drained)
             && self.data.status_empty()
             && !self.data.faulted()
     }

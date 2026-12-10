@@ -836,7 +836,6 @@ mod scan_check {
         genl::RequestBuffer,
         lifecycle_check::Diagnostic,
         mt7925_driver::Live,
-        mt7925_interface::NativeInterface,
         mt7925_scan::{Input, Routes, Session, State},
         mt7925_setup::Failure,
         streaming::CpuPacket,
@@ -860,13 +859,8 @@ mod scan_check {
         Option<[u8; 6]>,
     ) -> Result<Input> = Input::capture::<RequestBuffer, Arena<u32>>;
     #[used]
-    static PREPARE: fn(
-        &Live<'_, Diagnostic>,
-        Ticket,
-        &NativeInterface<Diagnostic>,
-        Input,
-        Revision,
-    ) -> Result<Session> = Session::prepare::<Diagnostic>;
+    static PREPARE: fn(&Live<'_, Diagnostic>, Ticket, Input, Revision) -> Result<Session> =
+        Session::prepare::<Diagnostic>;
     #[used]
     static STATE: fn(&Session, &Live<'_, Diagnostic>) -> State = Session::state::<Diagnostic>;
     #[used]

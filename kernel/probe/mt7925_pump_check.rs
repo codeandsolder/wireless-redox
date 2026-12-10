@@ -782,3 +782,73 @@ static PREPARE_BOOT: fn(
         wireless_ieee80211::channel::Channel,
     ) -> Option<wireless_mt7925::host_regulatory::BoardLimit<'static>>,
 ) -> Result<Initial> = Initial::prepare::<WitnessHost>;
+
+// Compile-only qualification uses externally provided board and firmware
+// evidence callbacks. No instance is constructed or registered by this
+// module, and neither callback manufactures a publication fence.
+struct ScanQualification {
+    request: fn(
+        wireless_ieee80211::channel::Channel,
+        bool,
+        u64,
+    ) -> DResult<prod::scan_service::Requests>,
+    fence: fn(
+        &mut super::mt7925_driver::Live<'_, PciFrontend>,
+        wireless_mt7925::offchannel::Ticket,
+    ) -> Result<bool>,
+}
+
+// SAFETY: this is a code-generation witness for a host-supplied physical
+// qualification. A real binding must supply the documented evidence.
+unsafe impl prod::scan_service::Qualification<PciFrontend> for ScanQualification {
+    fn requests(
+        &mut self,
+        channel: wireless_ieee80211::channel::Channel,
+        passive: bool,
+        now_ms: u64,
+    ) -> DResult<prod::scan_service::Requests> {
+        (self.request)(channel, passive, now_ms)
+    }
+
+    fn fence(
+        &mut self,
+        live: &mut super::mt7925_driver::Live<'_, PciFrontend>,
+        ticket: wireless_mt7925::offchannel::Ticket,
+    ) -> Result<bool> {
+        (self.fence)(live, ticket)
+    }
+}
+
+type ScanService = prod::scan_service::ScanService<
+    PciFrontend,
+    CompositeProfile,
+    CompositeFrontend,
+    (),
+    Sink,
+    ScanQualification,
+>;
+
+#[used]
+static SCAN_SERVICE: fn(
+    SharedCore,
+    Arc<Port<PciFrontend>>,
+    WiphyId,
+    fn(&mut CompositeFrontend) -> DResult<&mut MtDevice>,
+    super::genl::Net,
+    super::genl::Publisher,
+    ScanQualification,
+    prod::scan_service::Timing,
+    u8,
+) -> Result<Arc<ScanService>> = ScanService::allocate;
+#[used]
+static BIND_SCAN_SERVICE: fn(&Arc<ScanService>, NonZeroUsize, NonZeroUsize) -> Result<()> =
+    ScanService::bind;
+#[used]
+static SEAL_SCAN_SERVICE: fn(&ScanService) -> DResult<()> = ScanService::seal_join;
+#[used]
+static RETIRE_SCAN_SERVICE: fn(
+    &ScanService,
+    &super::mt7925_driver::DeviceRetirement<'_, PciFrontend>,
+) -> DResult<()> = ScanService::retired;
+#[used]
+static RUN_SCAN_SERVICE: fn(Arc<ScanService>) = <ScanService as kernel::workqueue::WorkItem>::run;
