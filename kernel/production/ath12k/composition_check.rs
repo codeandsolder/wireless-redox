@@ -167,3 +167,24 @@ static IDLE_OBSERVATION: fn(
     &pre_off::Pair<'_, Protocol>,
 ) -> Result<[dp_hw::observation::IdleObservation; 2]> =
     pre_off::PoweredStops::observe_idle_after_parser;
+// Code-generate the real boot-local RF checkout and return using the
+// installed Wave7 policy type. No detector, AP, or RF grant is enabled.
+use super::{
+    regulatory_control::NativePolicy,
+    wave7_services::{ActiveRf, BootRadio},
+};
+use wireless_ieee80211::channel::Channel;
+
+#[used]
+static RF_CHECKOUT: fn(
+    &BootRadio,
+    NativePolicy,
+    &[Channel],
+    u64,
+    (usize, usize),
+) -> core::result::Result<ActiveRf<NativePolicy>, (Error, NativePolicy)> = BootRadio::activate;
+
+#[used]
+static RF_RETURN: fn(
+    ActiveRf<NativePolicy>,
+) -> core::result::Result<NativePolicy, (Error, ActiveRf<NativePolicy>)> = ActiveRf::finish;
