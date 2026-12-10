@@ -103,7 +103,7 @@ fn release_packet(descriptors: &[wire::Descriptor]) -> Result<Vec<u8>, String> {
 }
 fn parse_release(packet: &[u8]) -> Result<wire::Release<'_>, String> {
     let message = Message::parse(packet).map_err(|e| format!("{e:?}"))?;
-    wire::Release::parse(message, None).map_err(|e| format!("{e:?}"))
+    wire::Release::parse(message).map_err(|e| format!("{e:?}"))
 }
 const fn buffer(address: u64, owner: u32) -> db::Buffer<u32> {
     db::Buffer {
@@ -625,12 +625,8 @@ fn sounding_release_delivers_metadata_with_original_mapping() -> Result<(), Stri
     owner
         .post(&mut Some(buffer(0x5000, 11)))
         .map_err(|e| format!("{e:?}"))?;
-    // Two actual posted descriptors, in reverse order, with distinguishable CV
-    // records. Nested tag numbers are synthetic, not a hardware assertion.
-    let tags = wire::FeedbackTags {
-        cv: Tag(0x701),
-        cqi: Tag(0x702),
-    };
+    // Two actual posted descriptors in reverse order with distinguishable
+    // CV records using the qualified QSDK inner tag.
     let mut packet = vec![0x1c, 0x40, 0, 0];
     append(
         &mut packet,
@@ -643,16 +639,13 @@ fn sounding_release_delivers_metadata_with_original_mapping() -> Result<(), Stri
     append(&mut packet, 18, &entries)?;
     append(&mut packet, 18, &[])?;
     let mut cv = Vec::new();
-    append(&mut cv, 0x701, &[11; 28])?;
-    append(&mut cv, 0x701, &[10; 28])?;
+    append(&mut cv, 0x490, &[11; 28])?;
+    append(&mut cv, 0x490, &[10; 28])?;
     append(&mut packet, 18, &cv)?;
     append(&mut packet, 18, &[])?;
     append(&mut packet, 18, &[])?;
-    let event = wire::Release::parse(
-        Message::parse(&packet).map_err(|e| format!("{e:?}"))?,
-        Some(tags),
-    )
-    .map_err(|e| format!("{e:?}"))?;
+    let event = wire::Release::parse(Message::parse(&packet).map_err(|e| format!("{e:?}"))?)
+        .map_err(|e| format!("{e:?}"))?;
     let mut delivered = Vec::new();
     owner
         .release(RADIO, event, |r, m| {
