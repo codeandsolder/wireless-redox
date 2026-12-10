@@ -165,14 +165,14 @@ impl Initial {
 /// Failure during selective same-boot queue reconstruction.
 #[derive(Debug, Eq, PartialEq)]
 pub enum ResetError<E> {
-    /// Not the original initialized small-window QoS layout.
+    /// Not the original initialized small-window `QoS` layout.
     Layout,
     /// Original coherent memory access failed.
     Access(E),
 }
 
 /// Reset only the mutable sequence, PN, aging, bitmap, count and link
-/// fields of the original small-window QoS queue. The reserved capacity
+/// fields of the original small-window `QoS` queue. The reserved capacity
 /// for a future 1K layout is not initialized and is never touched.
 ///
 /// This is the QCA5332/QCN6432 vendor post-reset TID operation, not

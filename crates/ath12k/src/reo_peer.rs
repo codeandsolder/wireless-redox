@@ -161,7 +161,7 @@ struct RecoveryCursor {
 }
 
 impl RecoveryCursor {
-    fn new(permit: &StagePermit) -> Self {
+    const fn new(permit: &StagePermit) -> Self {
         Self {
             setup: permit.setup(),
             peer: permit.peer(),
@@ -529,7 +529,7 @@ impl<T, S: AsRef<[QueueSlot]> + AsMut<[QueueSlot]>> Arena<T, S> {
             .map_err(Error::Completion)
     }
 
-    /// Restore one original attached QoS descriptor during the paired
+    /// Restore one original attached `QoS` descriptor during the paired
     /// post-reset-start phase. Detached/retiring queues are not rewritten
     /// or reinstalled, and the vendor's non-QoS queue is left intact.
     /// All ordinary admission must remain closed until the group completes.

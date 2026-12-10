@@ -357,7 +357,7 @@ impl<T> Queue<T> {
 }
 
 impl<T> Queue<T> {
-    /// Reconcile one actual QoS descriptor under the arena's retained
+    /// Reconcile one actual `QoS` descriptor under the arena's retained
     /// recovery cursor. No new ordinary command or queue allocation.
     pub(crate) fn restore_tid<E>(
         &mut self,
