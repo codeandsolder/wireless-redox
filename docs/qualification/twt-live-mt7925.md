@@ -253,3 +253,38 @@ is claimed from this compile-only checkpoint. #360 action transport
 is still BA-specific; the handoff requests category-aware S1G
 dispatch using its original management TX/RX owner. The #312 gate
 is still blocked on #360 and #361.
+
+## Shared packet retirement and guarded diagnostic probe, 2026-12-10 17:00 Warsaw
+
+The recovered #342 checkpoint dba559cf868ecfccf82d6b64959b1df7e375ed51
+unifies setup and teardown packet state in the original shared authority.
+An admitted early rejection retains its flow/token until the original
+management packet retires. Early acceptance reserves the peer-selected
+flow but cannot install before packet retirement. Definite rollback,
+late response, unknown completion and duplicate retirement retain their
+original identity semantics. 55 focused tests passed (13 shared, 35
+MT7925, 7 ath12k), with strict all-target/all-feature Clippy for all three.
+Native compile-only merge with #360 454e137d8e9319079c49a6df112996bced578bd8
+(tree fb5484c8a10eafd2654d6f8cf8441aa9d14ee642) passed Kbuild, modpost,
+ABI checks and all stack gates. Setup receive 1256 B; module maximum
+2040 B. Evidence: qualification-20261205-genl/twt-342-20261210/packet-join-codegen.
+The recovered #360 transport now supports category-aware associated
+actions and original RX origin receipts; its new receive API still
+requires the corresponding hosted exchange fixture migration on merge.
+
+The guarded diagnostic reader (e52afdd01c61f88e90722077b891423d40bf2ad3)
+qualifies the exact firmware image hashes and boot epoch, verifies both
+live command and diagnostic dispatch entries around two raw BSS-row
+reads, and retains the original TSF BSS binding. BSS index is not the
+hardware BSSID selector. Raw flag/flow/count equality is not an atomic
+firmware snapshot, an installation receipt or a producer fence.
+Four additional diagnostic regressions and strict MT7925 Clippy passed.
+The reproducible disconnected native probe patch is 319409469d5ee1d53b01d75a90713bf8e178f75d.
+Combined tree 42592a71c7d4a214dcd31eeda197966e4e9facb1 passed exact
+Wyse ABI/Kbuild/modpost and stack checks (2040/1256/1688/1416/520 B);
+probe/reader 1064/1000 B. Module SHA256
+120ce5be9016213e7a11b446ce8703c0f8a3e1a960a780474a829eefc811a9d2.
+Evidence and smoke harness: qualification-20261205-genl/twt-342-20261210/native-diagnostic.
+Wyse was leased by #378 when the build finished; no hardware action
+was taken. The probe must be rebuilt from the exact recorded tree and
+patch for the next exclusive lease. #312 remains the association gate.
