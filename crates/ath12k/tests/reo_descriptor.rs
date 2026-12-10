@@ -118,7 +118,7 @@ fn reset_preserves_original_configuration_counters_and_uninitialized_capacity()
     for (i, word) in queue[3..32].iter_mut().enumerate() {
         *word = 0xfff0_0000 | u32::try_from(i + 1).map_err(|_| "index")? | 0x7fff;
     }
-    for extension in queue[32..128].chunks_exact_mut(32) {
+    for extension in queue[32..128].as_chunks_mut::<32>().0 {
         extension[1] = 0x9abc_def0;
         extension[2..].fill(0xaabb_ccdd);
     }
@@ -148,8 +148,10 @@ fn reset_preserves_original_configuration_counters_and_uninitialized_capacity()
     assert_eq!(queue[24], old[24] & 0xffff_fff0);
     assert_eq!(&queue[25..32], &old[25..32]);
     for (line, previous) in queue[32..128]
-        .chunks_exact(32)
-        .zip(old[32..128].chunks_exact(32))
+        .as_chunks::<32>()
+        .0
+        .iter()
+        .zip(old[32..128].as_chunks::<32>().0)
     {
         assert_eq!(&line[..2], &previous[..2]);
         assert!(line[2..].iter().all(|word| *word == 0));
