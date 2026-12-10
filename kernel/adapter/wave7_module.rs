@@ -690,6 +690,13 @@ impl<U: RuntimeUpper> BootControl<U> {
         }
         .map_err(|error| Error::from_errno(error.linux()))?;
         self.publication = MemberPublication::Live(id);
+        pr_info!(
+            "Wave7 native wiphy published: boot={:?} radio={} wiphy={:?} roles={:#x}\n",
+            self.binding.boot,
+            self.upper.radio_id(),
+            id,
+            common.roles
+        );
         self.fault.ready(self.binding.boot);
         Ok(())
     }

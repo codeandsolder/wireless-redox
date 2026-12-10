@@ -558,7 +558,7 @@ impl<P: htc::Protocol> Datapath<P> {
     }
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Stage {
     Connect,
     Discovery { expires: u64 },
@@ -585,6 +585,7 @@ struct State<P: htc::Protocol> {
     hif: Option<Hif<htc::Controller<P>>>,
     active: bool,
     stage: Stage,
+    reported_stage: Option<core::mem::Discriminant<Stage>>,
     datapath: Option<KBox<Datapath<P>>>,
     response: Option<Response>,
     clock: Clock,
@@ -815,6 +816,7 @@ impl<P: htc::Protocol> Owner<P> {
             hif: None,
             active: false,
             stage: Stage::Connect,
+            reported_stage: None,
             datapath: None,
             response: None,
             clock: Clock::new(),
@@ -1110,6 +1112,11 @@ impl<P: htc::Protocol> Owner<P> {
             {
                 state.clock.ready()?;
                 state.active = true;
+                pr_info!(
+                    "Wave7 HTC ready: boot={:?} elapsed_ms={}\n",
+                    self.boot(),
+                    now()
+                );
                 return Ok(Progress::Advanced);
             }
             return match state.clock.due(now()) {
@@ -1122,6 +1129,19 @@ impl<P: htc::Protocol> Owner<P> {
                 Due::ReadyTimeout => Err(Failure::ReadyTimeout),
                 _ => Err(EINVAL.into()),
             };
+        }
+        // Report only a new stage, not each changed refill deadline.
+        // The serialized owner observes this directly, before attempting
+        // the next command or group transition.
+        let stage = core::mem::discriminant(&state.stage);
+        if state.reported_stage != Some(stage) {
+            state.reported_stage = Some(stage);
+            pr_info!(
+                "Wave7 HIF stage: boot={:?} stage={:?} elapsed_ms={}\n",
+                self.boot(),
+                state.stage,
+                now()
+            );
         }
         if state.stage == Stage::Runtime {
             state.controller.startup_state().map_err(Failure::Ingress)?;

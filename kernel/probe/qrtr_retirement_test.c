@@ -169,6 +169,8 @@ static int exercise(struct fixture *fixture, void *handle,
 	return peer_receive(fixture, false);
 }
 
+int wireless_redox_test_reschedule(void);
+
 static int __init test_init(void)
 {
 	struct fixture fixture = { .wakes = ATOMIC_INIT(0) };
@@ -176,6 +178,9 @@ static int __init test_init(void)
 	void *handle = NULL;
 	int ret;
 
+	ret = wireless_redox_test_reschedule();
+	if (ret)
+		return ret;
 	ret = wireless_redox_qrtr_create(&handle, &peer.sq_node);
 	if (ret)
 		return ret;
