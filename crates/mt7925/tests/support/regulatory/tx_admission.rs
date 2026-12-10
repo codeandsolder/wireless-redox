@@ -892,7 +892,9 @@ fn txs_receipt_from_pool(
 ) -> Result<wireless_mt7925::status::Receipt, String> {
     use wireless_mt7925::{mac_txs::Status, status::Observation};
     let station = pool.station();
-    let ticket = check(pool.reserve(wireless_mt7925::mac_txs::ReportFormat::Packet))?;
+    let requested = wireless_mt7925::mac_txs::ReportFormat::decode(format)
+        .ok_or("unsupported test report format")?;
+    let ticket = check(pool.reserve(requested))?;
     check(pool.publish(ticket))?;
     let mut raw = [0; 12];
     raw[0] = (u32::from(format) << 23) | (u32::from(tid) << 26) | (1 << 15) | rate;
