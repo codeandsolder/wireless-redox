@@ -425,9 +425,49 @@ impl RadioPolicy {
     }
 }
 
-/// Radio-wide setup/disable commands using the recovered stock policy layout.
+/// Radio-wide command ABI emitted by the deployed Wave7 stock backports.
+///
+/// The exact stock ath12k.ko allocates 72 bytes including the enable TLV
+/// header (68-byte body), and 8 bytes including the disable TLV header
+/// (4-byte body). The older Acer vendor extension flags are not sent.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RadioCommand {
+    /// Enable with the original named sixteen policy words.
+    Enable(RadioPolicy),
+    /// Disable the acknowledged PDEV.
+    Disable,
+}
+
+impl RadioCommand {
+    /// Exact operation used to correlate the unsequenced result.
+    #[must_use]
+    pub const fn enables(self) -> bool {
+        matches!(self, Self::Enable(_))
+    }
+
+    /// Encode the deployed Wave7 fixed record.
+    ///
+    /// # Errors
+    /// Invalid policy or insufficient output.
+    pub fn encode(self, pdev: u32, dst: &mut [u8]) -> Result<usize, Error> {
+        match self {
+            Self::Enable(policy) => {
+                let mut body = [0; 68];
+                word(&mut body, 0, pdev);
+                for (i, value) in policy.words()?.into_iter().enumerate() {
+                    word(&mut body, 4 + 4 * i, value);
+                }
+                encode(0x3e001, 0x2d5, &body, dst)
+            }
+            Self::Disable => encode(0x3e002, 0x2d6, &pdev.to_le_bytes(), dst),
+        }
+    }
+}
+
+/// Extended radio commands from the original Acer 067 vendor host.
+/// The deployed Wave7 backports use a different fixed extent.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AcerRadioCommand {
     /// Enable with the original sixteen policy words and qualified flags.
     Enable {
         /// Congestion, slot, threshold, station-count and timer policy.
@@ -444,7 +484,7 @@ pub enum RadioCommand {
     },
 }
 
-impl RadioCommand {
+impl AcerRadioCommand {
     /// Encode a radio-wide command for an already qualified PDEV.
     /// # Errors
     /// Policy is outside the stock configuration domain or destination is too short.

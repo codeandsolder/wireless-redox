@@ -9,8 +9,8 @@ use wireless_ath12k::{
     platform_lifecycle::MAX_DEVICES,
     transport::{BootIdentity, Radio, VifTarget},
     twt_dialog::{
-        Ack, Add, Binding, Command, Dialog, Error, Event, NextTwt, Notification, Operation,
-        Parameters, Prepared, Protection, RadioCommand, RadioEvent, RadioPolicy, Role,
+        AcerRadioCommand, Ack, Add, Binding, Command, Dialog, Error, Event, NextTwt, Notification,
+        Operation, Parameters, Prepared, Protection, RadioCommand, RadioEvent, RadioPolicy, Role,
     },
     wmi::{Message, Services},
     wmi_assoc::{Association, MAX_BYTES},
@@ -187,7 +187,7 @@ fn radio_commands_encode_named_policy_fields() -> TestResult {
     let mut dst = [0x55; 96];
     let policy = radio_policy();
     let len = checked(
-        RadioCommand::Enable {
+        AcerRadioCommand::Enable {
             policy,
             flags: 0x69,
         }
@@ -200,7 +200,7 @@ fn radio_commands_encode_named_policy_fields() -> TestResult {
     expected.push(0x69);
     assert_eq!(words(&dst[..len]), expected);
     let len = checked(
-        RadioCommand::Disable {
+        AcerRadioCommand::Disable {
             flags: 0x18,
             reason: 4,
         }
@@ -258,7 +258,7 @@ fn invalid_radio_policy_leaves_destination_unchanged() {
     ] {
         let before = dst;
         assert_eq!(
-            RadioCommand::Enable {
+            AcerRadioCommand::Enable {
                 policy: invalid,
                 flags: 0
             }
@@ -940,4 +940,73 @@ fn fixed_only_success_needs_independent_evidence_and_rejection_is_explicit() -> 
         );
         Ok(())
     })
+}
+
+#[test]
+fn wave7_radio_commands_match_deployed_stock_binary_extent_and_words() -> TestResult {
+    // Deployed ath12k.ko e748..e844 and e850..e904: the stock
+    // allocations are 72 and 8 bytes including the TLV header.
+    let policy = RadioPolicy {
+        sta_config_timer_ms: 5000,
+        mbss_support: false,
+        default_slot_size: 10,
+        congestion_setup: 50,
+        congestion_teardown: 20,
+        congestion_critical: 100,
+        interference_teardown: 80,
+        interference_setup: 50,
+        min_stations_setup: 10,
+        min_stations_teardown: 2,
+        broadcast_multicast_slots: 2,
+        min_twt_slots: 2,
+        max_twt_stations: 500,
+        mode_check_interval: 10000,
+        add_station_slot_interval: 1000,
+        remove_station_slot_interval: 5000,
+    };
+    let mut dst = [0x55; 92];
+    let enable = RadioCommand::Enable(policy);
+    for extent in 0..76 {
+        assert_eq!(enable.encode(42, &mut dst[..extent]), Err(Error::Length));
+        assert_eq!(dst, [0x55; 92]);
+    }
+    let bytes = checked(enable.encode(42, &mut dst))?;
+    assert_eq!(bytes, 76);
+    assert_eq!(
+        words(&dst[..bytes]),
+        [
+            0x3e001,
+            0x02d5_0044,
+            42,
+            5000,
+            0,
+            10,
+            50,
+            20,
+            100,
+            80,
+            50,
+            10,
+            2,
+            2,
+            2,
+            500,
+            10000,
+            1000,
+            5000,
+        ]
+    );
+    assert_eq!(&dst[bytes..], &[0x55; 16]);
+    dst.fill(0x55);
+    for extent in 0..12 {
+        assert_eq!(
+            RadioCommand::Disable.encode(42, &mut dst[..extent]),
+            Err(Error::Length)
+        );
+        assert_eq!(dst, [0x55; 92]);
+    }
+    let bytes = checked(RadioCommand::Disable.encode(42, &mut dst))?;
+    assert_eq!(words(&dst[..bytes]), [0x3e002, 0x02d6_0004, 42]);
+    assert_eq!(&dst[bytes..], &[0x55; 80]);
+    Ok(())
 }

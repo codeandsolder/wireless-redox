@@ -751,6 +751,23 @@ mod startup_codegen {
     type Owner = hif_start::Owner<ProbeProtocol>;
     type Controller = htc::Controller<ProbeProtocol>;
     #[used]
+    static TWT_RADIO_PREPARE: fn(
+        &Controller,
+        wireless_ath12k::twt_dialog::RadioCommand,
+    ) -> core::result::Result<htc::Pending, htc::PrepareError> =
+        Controller::prepare_twt_radio;
+    #[used]
+    static TWT_RADIO_PHASE: fn(
+        &Controller,
+    ) -> core::result::Result<wireless_ath12k::transport::TwtRadioPhase, htc_ingress::Error> =
+        Controller::twt_radio_phase;
+    #[used]
+    static TWT_RADIO_TIMEOUT: fn(
+        &Controller,
+        wireless_ath12k::transport::ControlTicket,
+    ) -> core::result::Result<bool, htc_ingress::Error> =
+        Controller::twt_radio_timeout;
+    #[used]
     static BEACON_PREPARE: fn(
         &Controller,
         wireless_ath12k::wmi_beacon::Template<'_>,

@@ -169,3 +169,186 @@ fn twt_ingress_uses_acknowledged_wmi_endpoint_not_any_credit_service() -> Result
     ));
     Ok(())
 }
+
+fn radio_enable() -> twt_dialog::RadioCommand {
+    twt_dialog::RadioCommand::Enable(twt_dialog::RadioPolicy {
+        sta_config_timer_ms: 100,
+        mbss_support: true,
+        default_slot_size: 102,
+        congestion_setup: 3,
+        congestion_teardown: 4,
+        congestion_critical: 5,
+        interference_teardown: 6,
+        interference_setup: 7,
+        min_stations_setup: 108,
+        min_stations_teardown: 109,
+        broadcast_multicast_slots: 10,
+        min_twt_slots: 111,
+        max_twt_stations: 112,
+        mode_check_interval: 113,
+        add_station_slot_interval: 114,
+        remove_station_slot_interval: 115,
+    })
+}
+
+fn twt_runtime() -> Result<(Transport, Endpoint), String> {
+    use super::TX_PIPE;
+    let (mut transport, wmi) = htc_transport(PIPE.boot, TX_PIPE.pipe)?;
+    // The WMI extension advertises service 152 in the original boot.
+    let services = wire(3, 559, &[128, 1 << 24, 0, 0, 0])?;
+    check(transport.receive(PIPE.boot, 2, &wmi_fixture::htc_event(wmi, &services)?, None))?;
+    let (transport, _) = radio_initialized_from(transport, wmi)?;
+    vdev_runtime_from(transport)
+}
+
+fn radio_result(
+    transport: &mut Transport,
+    endpoint: Endpoint,
+    enable: bool,
+    status: u32,
+) -> Result<(), String> {
+    let payload = wire(
+        if enable { 0x3e001 } else { 0x3e002 },
+        if enable { 0x2db } else { 0x2dc },
+        &[radio(transport)?.firmware_pdev, status],
+    )?;
+    check(transport.receive(
+        PIPE.boot,
+        2,
+        &wmi_fixture::htc_event(endpoint, &payload)?,
+        None,
+    ))?;
+    Ok(())
+}
+
+#[test]
+fn twt_radio_result_is_owned_by_original_ce_publication() -> Result<(), String> {
+    use super::{Backend, TX_PIPE, buffer, tx_ring};
+    use wireless_ath12k::{
+        ce_owner::{HtcSend, IoError, OwnerSlot},
+        transport::TwtRadioPhase as Phase,
+    };
+
+    let (mut transport, endpoint) = twt_runtime()?;
+    let phase = Phase::Inactive;
+    let enable = radio_enable();
+    let disable = twt_dialog::RadioCommand::Disable;
+    assert_eq!(transport.twt_radio_phase(), phase);
+    radio_result(&mut transport, endpoint, true, 0)?;
+    assert_eq!(transport.twt_radio_phase(), phase);
+    let mut raw = [0; 92];
+    let len = check(enable.encode(radio(&transport)?.firmware_pdev, &mut raw))?;
+    assert_eq!(
+        transport.prepare(endpoint, &raw[..len]).err(),
+        Some(Error::ControlState)
+    );
+    let frame = check(transport.prepare_twt_radio(enable))?;
+    let cancelled = frame.ticket();
+    assert_eq!(
+        transport.twt_radio_phase(),
+        Phase::Prepared {
+            ticket: cancelled,
+            enable: true
+        }
+    );
+    check(transport.cancel(frame.into_reservation(), None))?;
+    assert_eq!(transport.twt_radio_phase(), phase);
+    let frame = check(transport.prepare_twt_radio(enable))?;
+    let ticket = frame.ticket();
+    assert_ne!(ticket, cancelled);
+    let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+    let backend = Backend::default();
+    let mut tx = tx_ring(backend.clone(), &mut slots)?;
+    let len = check(u16::try_from(frame.bytes().len()))?;
+    let mut pending = [Some(HtcSend {
+        buffer: buffer(1, len)?.ok_or("buffer")?,
+        reservation: frame.into_reservation(),
+    })];
+    backend.fail(true);
+    assert_eq!(
+        tx.submit_htc(TX_PIPE, &mut transport, &mut pending, None),
+        Err(IoError::Io("write"))
+    );
+    radio_result(&mut transport, endpoint, true, 0)?;
+    assert_eq!(
+        transport.twt_radio_phase(),
+        Phase::Prepared {
+            ticket,
+            enable: true
+        }
+    );
+    assert!(transport.twt_radio_timeout(ticket).is_err());
+    backend.fail(false);
+    assert_eq!(
+        check(tx.submit_htc(TX_PIPE, &mut transport, &mut pending, None))?,
+        1
+    );
+    assert_eq!(
+        transport.twt_radio_phase(),
+        Phase::Awaiting {
+            ticket,
+            enable: true
+        }
+    );
+    assert!(transport.twt_radio_timeout(cancelled).is_err());
+    radio_result(&mut transport, endpoint, false, 0)?;
+    assert_eq!(
+        transport.twt_radio_phase(),
+        Phase::Awaiting {
+            ticket,
+            enable: true
+        }
+    );
+    check(transport.twt_radio_timeout(ticket))?;
+    assert_eq!(
+        transport.twt_radio_phase(),
+        Phase::Uncertain {
+            ticket,
+            enable: true
+        }
+    );
+    radio_result(&mut transport, endpoint, true, 3)?;
+    assert_eq!(
+        transport.twt_radio_phase(),
+        Phase::Uncertain {
+            ticket,
+            enable: true
+        }
+    );
+    radio_result(&mut transport, endpoint, true, 0)?;
+    assert_eq!(transport.twt_radio_phase(), Phase::Enabled);
+    let frame = check(transport.prepare_twt_radio(disable))?;
+    check(transport.cancel(frame.into_reservation(), None))?;
+    assert_eq!(transport.twt_radio_phase(), Phase::Enabled);
+    let frame = check(transport.prepare_twt_radio(disable))?;
+    let ticket = frame.ticket();
+    check(transport.published(frame.into_reservation(), None))?;
+    radio_result(&mut transport, endpoint, true, 0)?;
+    assert_eq!(
+        transport.twt_radio_phase(),
+        Phase::Awaiting {
+            ticket,
+            enable: false
+        }
+    );
+    radio_result(&mut transport, endpoint, false, 0)?;
+    assert_eq!(transport.twt_radio_phase(), Phase::Retired);
+    assert!(transport.prepare_twt_radio(enable).is_err());
+    radio_result(&mut transport, endpoint, true, 0)?;
+    assert_eq!(transport.twt_radio_phase(), Phase::Retired);
+    Ok(())
+}
+
+#[test]
+fn twt_radio_enable_requires_actual_advertised_service() -> Result<(), String> {
+    let (mut transport, _) = vdev_runtime_unprogrammed()?;
+    assert_eq!(
+        transport.prepare_twt_radio(radio_enable()).err(),
+        Some(Error::Twt(twt_dialog::Error::Unsupported))
+    );
+    assert_eq!(
+        transport.twt_radio_phase(),
+        wireless_ath12k::transport::TwtRadioPhase::Inactive
+    );
+    Ok(())
+}

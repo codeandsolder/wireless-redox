@@ -129,6 +129,7 @@ pub(crate) enum Ticket {
     Key(wmi_key::Ticket),
     Vdev(vdev::Ticket),
     Peer(peer::Ticket),
+    TwtRadio(ControlTicket),
 }
 
 /// A unique mapped but unpublished HTC packet, with the original credit
@@ -678,6 +679,51 @@ impl<P: Protocol> Controller<P> {
             mapped,
         )
         .map(Some)
+    }
+
+    /// Map an original radio-wide TWT configuration transaction. The
+    /// transport owns its result selector at the actual CE doorbell.
+    pub(crate) fn prepare_twt_radio(
+        &self,
+        command: wireless_ath12k::twt_dialog::RadioCommand,
+    ) -> core::result::Result<Pending, PrepareError> {
+        let (pipe, frame) = {
+            let mut ingress = self.shared.ingress.lock();
+            self.admission()?;
+            let transport = ingress.transport_mut()?;
+            let ready = transport.radio_ready().ok_or(transport::Error::RadioNotReady)?;
+            let pipe = transport.binding(ready.plan().endpoint())
+                .ok_or(transport::Error::UnboundEndpoint)?.tx_pipe;
+            (pipe, transport.prepare_twt_radio(command)?)
+        };
+        let ticket = frame.ticket();
+        let mapped = self.map(frame.bytes());
+        self.finish_mapping(pipe, Some(Ticket::TwtRadio(ticket)), frame.into_reservation(), mapped)
+    }
+
+    /// Inspect the radio-wide result under the original ingress lock.
+    pub(crate) fn twt_radio_phase(
+        &self,
+    ) -> core::result::Result<transport::TwtRadioPhase, htc_ingress::Error> {
+        let mut ingress = self.shared.ingress.lock();
+        self.admission()?;
+        Ok(ingress.transport_mut()?.twt_radio_phase())
+    }
+
+    /// Expire only the exact published operation. An observed result that
+    /// won the race leaves its committed state intact.
+    pub(crate) fn twt_radio_timeout(
+        &self,
+        ticket: ControlTicket,
+    ) -> core::result::Result<bool, htc_ingress::Error> {
+        let mut ingress = self.shared.ingress.lock();
+        self.admission()?;
+        let transport = ingress.transport_mut()?;
+        if !matches!(transport.twt_radio_phase(), transport::TwtRadioPhase::Awaiting { ticket: current, .. } if current == ticket) {
+            return Ok(false);
+        }
+        transport.twt_radio_timeout(ticket).map_err(htc_ingress::Error::Transport)?;
+        Ok(true)
     }
 
     /// Read the published monitor mode, without claiming firmware ACK.

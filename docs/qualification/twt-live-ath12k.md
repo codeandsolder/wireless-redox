@@ -127,3 +127,44 @@ lines 124–126) selects `twt_enable=1`, `b_twt_enable=0`,
 `r_twt_enable=0`. These settings do not establish that the current
 physical radio advertises the relevant role or negotiated a service
 window. Never treat this reference policy as automatic admission.
+
+## 2026-12-10 — deployed Wave7 radio ABI and publication
+
+The deployed stock ath12k.ko (SHA256
+0305f554c045bdb7df6caf0fd8e978744bc719617d4966b7caeb6c0bf9313d30)
+uses a different radio-command extent from Acer 067. The original
+enable function at 0xe748 (size 0xfc) allocates 72 bytes including
+the TLV header, writes tag 0x2d5 length 68 at e7c4, PDEV and
+sixteen policy words at e7c8/e7d4/e7e0/e7e4. Command 0x3e001
+at e7cc/e7dc. The disable function at 0xe850 (size 0xb8)
+allocates 8 bytes including TLV header and writes tag 0x2d6
+length 4 and PDEV at e8a8; command 0x3e002 at e894/e8a4.
+With WMI headers the payloads are 76 and 12 bytes. The exact
+binary policy words match the earlier shipped INI reference:
+5000 0 10 50 20 100 80 50 10 2 2 2 500 10000 1000 5000.
+This is binary encoder evidence, not actual runtime admission.
+The archived matching backports wmi.c/wmi.h independently agree.
+Stock mac.c BSS_CHANGED_TWT invokes these radio commands when
+requester/responder flags change; its handlers log PDEV/status.
+
+Separate RadioCommand (Wave7 fixed) and AcerRadioCommand
+(extended vendor) types prevent appending or silently truncating
+the wrong flags/reason. Native Transport reserves exact HTC
+credits and boot ticket; descriptor failure/cancellation does not
+publish radio state. Actual CE batch commit publishes under the
+original ingress lock. Raw radio-command bypass is rejected.
+Only matching original WMI endpoint/PDEV results advance the
+published operation. Unsolicited/prepublication results do not
+authorize state; nonzero status/timeout retain the unresolved
+selector, and late matching success may reconcile it. A retired
+selector cannot be reused without original producer/delivery
+fencing: one enable/disable cycle per firmware boot until a
+within-boot fence is qualified. Enable requires advertised
+requester or responder service. The radio owner is not a
+per-dialog install or RF admission owner. Controller methods
+use the original ingress/CE mapping owner. No native RF TWT
+negotiation or service windows claimed.
+
+Receipt root /home/jan/build/wireless-redox/quality/physical-qualification-20261206/wave7-twt-341-20261210
+contains stock-radio-command-disassembly.txt. No hardware
+lease used; critical baseline work retained precedence.
