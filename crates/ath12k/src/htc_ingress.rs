@@ -201,6 +201,10 @@ pub enum Event {
 }
 
 impl Event {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exhaustive lossless translation of one original transport event"
+    )]
     const fn from_inbound(event: Inbound<'_>) -> Self {
         match event {
             Inbound::Credits => Self::Credits,

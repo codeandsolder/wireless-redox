@@ -131,6 +131,7 @@ impl htc::Protocol for Protocol {
             | Event::Scan { .. }
             | Event::Key { .. }
             | Event::ManagementTx { .. }
+            | Event::Twt { .. }
             | Event::BeaconStatus { .. }
             | Event::Vdev { .. }
             | Event::Peer { .. } => {
