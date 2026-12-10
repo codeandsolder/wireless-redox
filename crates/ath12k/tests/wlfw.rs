@@ -12,6 +12,11 @@ use wireless_ath12k::{
     wlfw::{Backlog, COMMAND_TIMEOUT_MS, Deferred, Error, Event, Lane, PublishError},
 };
 
+#[path = "support/board_raw.rs"]
+mod board_raw;
+
+static IPQ_BOARD: [u8; 0xf800] = board_raw::raw(1, 0x26);
+
 const ORIGIN: Identity = Identity {
     boot: BootIdentity {
         device: NonZeroU64::MIN,
@@ -344,15 +349,22 @@ fn configured_lane(out: &mut [u8]) -> Result<TestLane, String> {
     let command = check(lane.boot_mut().prepare_target(out))?;
     let ticket = send(&mut lane, command, out, 10)?;
     check(lane.receive(ORIGIN, response(ticket, SUCCESS), 11))?;
-    for kind in [BoardKind::Regdb, BoardKind::Elf] {
+    for (kind, bytes) in [
+        (BoardKind::Regdb, vec![1, 2, 3]),
+        (BoardKind::Binary, IPQ_BOARD.to_vec()),
+    ] {
         check(lane.boot_mut().start_file(File::Board {
             board_id: 0xff,
             kind,
-            bytes: vec![1, 2, 3],
+            bytes,
         }))?;
-        let command = check(lane.boot_mut().prepare_file(out))?;
-        let ticket = send(&mut lane, command, out, 12)?;
-        check(lane.receive(ORIGIN, response(ticket, SUCCESS), 13))?;
+        // Each transfer is fully acknowledged, including all raw board
+        // segments. The simulated exchange takes place at one timestamp.
+        while lane.boot().file_active() {
+            let command = check(lane.boot_mut().prepare_file(out))?;
+            let ticket = send(&mut lane, command, out, 12)?;
+            check(lane.receive(ORIGIN, response(ticket, SUCCESS), 12))?;
+        }
     }
     check(lane.boot_mut().skip_calibration())?;
     let command = check(lane.boot_mut().prepare_image(Image::RemoteprocM3, out))?;
