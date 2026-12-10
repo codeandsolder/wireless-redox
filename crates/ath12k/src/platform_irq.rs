@@ -53,16 +53,26 @@ pub struct Routing {
     ce_messages: [Option<Msi>; PIPE_COUNT],
     dp: Inventory,
     dp_messages: Option<MsiVectors>,
+    umac_reset: Option<NonZeroU32>,
 }
 
 impl Routing {
     /// Resolve direct IPQ5332 interrupt resources.
     /// # Errors
-    /// Invalid line inventory or alias across CE and DP.
-    pub fn direct(ce: [Option<NonZeroU32>; PIPE_COUNT], dp: dp_irq::Direct) -> Result<Self, Error> {
+    /// Invalid line inventory or alias across CE, DP and the optional
+    /// separate recovery notification candidate.
+    pub fn direct(
+        ce: [Option<NonZeroU32>; PIPE_COUNT],
+        dp: dp_irq::Direct,
+        umac_reset: Option<NonZeroU32>,
+    ) -> Result<Self, Error> {
         let ce = Lines::direct(ce).map_err(Error::Ce)?;
         let dp = Inventory::direct(dp).map_err(Error::Dp)?;
-        if ce.iter().any(|irq| dp.lines().any(|line| line == irq)) {
+        if ce.iter().any(|irq| dp.lines().any(|line| line == irq))
+            || umac_reset.is_some_and(|irq| {
+                ce.iter().any(|line| line == irq) || dp.lines().any(|line| line == irq)
+            })
+        {
             return Err(Error::Alias);
         }
         Ok(Self {
@@ -70,6 +80,7 @@ impl Routing {
             ce_messages: [None; PIPE_COUNT],
             dp,
             dp_messages: None,
+            umac_reset,
         })
     }
 
@@ -77,8 +88,12 @@ impl Routing {
     /// descriptor-index order. CE0 and CE9 share index 1. No arithmetic
     /// is performed on Linux IRQ numbers, hardware addresses or MSI data.
     /// # Errors
-    /// Invalid or aliased vector/message, or invalid derived routing.
-    pub fn hybrid(vectors: &[Vector; HYBRID_COUNT]) -> Result<Self, Error> {
+    /// Invalid or aliased vector/message, invalid derived routing, or
+    /// a separate recovery notification candidate aliasing any MSI.
+    pub fn hybrid(
+        vectors: &[Vector; HYBRID_COUNT],
+        umac_reset: Option<NonZeroU32>,
+    ) -> Result<Self, Error> {
         for (index, vector) in vectors.iter().enumerate() {
             if vector.message.address == 0
                 || !vector.message.address.is_multiple_of(4)
@@ -86,9 +101,10 @@ impl Routing {
             {
                 return Err(Error::Message);
             }
-            if vectors[..index]
-                .iter()
-                .any(|other| other.irq == vector.irq || other.message == vector.message)
+            if umac_reset == Some(vector.irq)
+                || vectors[..index]
+                    .iter()
+                    .any(|other| other.irq == vector.irq || other.message == vector.message)
             {
                 return Err(Error::Alias);
             }
@@ -116,7 +132,17 @@ impl Routing {
             ce_messages,
             dp,
             dp_messages: Some(messages),
+            umac_reset,
         })
+    }
+
+    /// The original named direct recovery interrupt, if declared.
+    /// This is a separate candidate on both Wave7 chips, not an MSI
+    /// descriptor, firmware selector, registered handler or proof of
+    /// physical delivery.
+    #[must_use]
+    pub const fn umac_reset_irq(&self) -> Option<NonZeroU32> {
+        self.umac_reset
     }
 
     /// Exact CE Linux registration inventory.

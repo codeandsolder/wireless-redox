@@ -4,6 +4,7 @@
 #include <linux/msi.h>
 #include <linux/msi_api.h>
 #include <linux/of.h>
+#include <linux/of_irq.h>
 #include <linux/platform_device.h>
 
 struct wireless_redox_msi_vector {
@@ -13,6 +14,7 @@ struct wireless_redox_msi_vector {
 };
 
 int wireless_redox_direct_irq(struct device *device, const char *name);
+int wireless_redox_umac_reset_irq(struct device *device);
 int wireless_redox_msi_allocate(struct device *device,
 			       struct wireless_redox_msi_vector *vectors,
 			       unsigned int count);
@@ -24,6 +26,32 @@ int wireless_redox_direct_irq(struct device *device, const char *name)
 	    !of_device_is_compatible(device->of_node, "qcom,ipq5332-wifi"))
 		return -EINVAL;
 	return platform_get_irq_byname(to_platform_device(device), name);
+}
+
+/*
+ * The OEM IPQ5332 and QCN6432 nodes both describe a separate direct
+ * recovery IRQ. An image without this optional feature can still boot;
+ * an explicitly declared but invalid interrupt must not be hidden.
+ * Mapping the named interrupt does not register or enable its handler.
+ */
+int wireless_redox_umac_reset_irq(struct device *device)
+{
+	struct device_node *node = device->of_node;
+	int index, irq;
+
+	if (!dev_is_platform(device) ||
+	    (!of_device_is_compatible(node, "qcom,ipq5332-wifi") &&
+	     !of_device_is_compatible(node, "qcom,qcn6432-wifi")))
+		return -EINVAL;
+
+	index = of_property_match_string(node, "interrupt-names", "umac-reset");
+	if (index == -EINVAL || index == -ENODATA)
+		return 0;
+	if (index < 0)
+		return index;
+
+	irq = of_irq_get(node, index);
+	return irq == 0 ? -EINVAL : irq;
 }
 
 static void wireless_redox_msi_write(struct msi_desc *desc, struct msi_msg *msg)
