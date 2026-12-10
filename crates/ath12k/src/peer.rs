@@ -236,6 +236,7 @@ struct Migration {
     ingress: MigrationBinding,
     ingress_armed: bool,
     events_held: u8,
+    pending_events: [u32; MAX_DEVICES],
     ingress_fault: bool,
 }
 
@@ -1907,6 +1908,7 @@ impl<'a> Registry<'a> {
             ingress,
             ingress_armed: false,
             events_held: 0,
+            pending_events: [0; MAX_DEVICES],
             ingress_fault: false,
         });
         // Previously captured TX route evidence must not become valid again
@@ -1931,17 +1933,24 @@ impl<'a> Registry<'a> {
         Ok(station)
     }
 
+    fn migration_mut(
+        &mut self,
+        station: StationId,
+        generation: NonZeroU64,
+    ) -> Result<&mut Migration, Error> {
+        self.station_mut(station)?
+            .migration
+            .as_mut()
+            .filter(|migration| migration.generation == generation)
+            .ok_or(Error::WrongOperation)
+    }
+
     pub(crate) fn arm_migration_ingress(
         &mut self,
         station: StationId,
         generation: NonZeroU64,
     ) -> Result<(), Error> {
-        let migration = self
-            .station_mut(station)?
-            .migration
-            .as_mut()
-            .filter(|migration| migration.generation == generation)
-            .ok_or(Error::WrongOperation)?;
+        let migration = self.migration_mut(station, generation)?;
         migration.ingress_armed = true;
         if migration.ingress_fault {
             return Err(Error::WrongPhase);
@@ -1955,32 +1964,51 @@ impl<'a> Registry<'a> {
         generation: NonZeroU64,
         device: u8,
     ) -> Result<(), Error> {
-        let migration = self
-            .station_mut(station)?
-            .migration
-            .as_mut()
-            .filter(|migration| migration.generation == generation)
-            .ok_or(Error::WrongOperation)?;
+        let migration = self.migration_mut(station, generation)?;
+        if migration.pending_events[usize::from(device)] != 0 {
+            return Err(Error::Busy);
+        }
         migration.events_held |= 1u8 << device;
         Ok(())
     }
 
-    // Called both at original reception and deferred dispatch. Even if
-    // the queued object is discarded, a contradicted event fence remains
-    // latched until physical retirement of the station.
-    pub(crate) fn observe_migration_event(
+    // Retain every captured event until its exact owner consumes it.
+    // A discarded token cannot be mistaken for a drained ingress queue.
+    pub(crate) fn retain_migration_event(
+        &mut self,
+        station: StationId,
+        generation: NonZeroU64,
+        boot: BootIdentity,
+    ) -> Result<(), Error> {
+        let device = self.device_for_boot(boot)?;
+        let migration = self.migration_mut(station, generation)?;
+        migration.ingress_fault |=
+            !migration.ingress_armed || migration.events_held & (1u8 << device) != 0;
+        let pending = &mut migration.pending_events[usize::from(device)];
+        let Some(next) = pending.checked_add(1) else {
+            migration.ingress_fault = true;
+            return Err(Error::Exhausted);
+        };
+        *pending = next;
+        Ok(())
+    }
+
+    // Consume a non-cloneable event token. A contradicted event fence is
+    // latched until physical retirement, even if dispatch is delayed.
+    pub(crate) fn consume_migration_event(
         &mut self,
         station: StationId,
         generation: NonZeroU64,
         boot: BootIdentity,
     ) -> Result<bool, Error> {
         let device = self.device_for_boot(boot)?;
-        let migration = self
-            .station_mut(station)?
-            .migration
-            .as_mut()
-            .filter(|migration| migration.generation == generation)
-            .ok_or(Error::WrongOperation)?;
+        let migration = self.migration_mut(station, generation)?;
+        let pending = &mut migration.pending_events[usize::from(device)];
+        let Some(next) = pending.checked_sub(1) else {
+            migration.ingress_fault = true;
+            return Err(Error::WrongOperation);
+        };
+        *pending = next;
         migration.ingress_fault |=
             !migration.ingress_armed || migration.events_held & (1u8 << device) != 0;
         Ok(migration.ingress_fault)
@@ -2078,6 +2106,12 @@ impl<'a> Registry<'a> {
     ) -> Result<MigrationFinish<'_>, Error> {
         self.migration_live(station, generation)?;
         let owner = self.migration(station, generation)?;
+        if owner
+            .migration
+            .is_some_and(|migration| migration.pending_events.iter().any(|count| *count != 0))
+        {
+            return Err(Error::Busy);
+        }
         if owner.primary != Some(route.link)
             && !owner.migration.is_some_and(|m| m.destination == route.link)
         {

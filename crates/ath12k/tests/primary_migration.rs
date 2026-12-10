@@ -383,7 +383,7 @@ fn deliver_indication(
     if captured.ticket() != ticket {
         return Err(Error::Identity);
     }
-    owner.deliver(registry, captured)
+    owner.deliver(registry, &mut Some(captured))
 }
 
 fn deliver_completion(
@@ -402,7 +402,10 @@ fn deliver_completion(
             captured = Some(event);
         }
     });
-    owner.deliver(registry, captured.ok_or(Error::Identity)?)
+    if captured.is_none() {
+        return Err(Error::Identity);
+    }
+    owner.deliver(registry, &mut captured)
 }
 
 fn data_fences(
@@ -1473,7 +1476,7 @@ fn premature_ingress_latches_fault_before_deferred_delivery() -> Result<(), Stri
         assert!(!reopened);
         assert!(owner.admitted(registry).is_none());
         assert_eq!(
-            owner.deliver(registry, captured),
+            owner.deliver(registry, &mut Some(captured)),
             Err(Error::FenceViolation)
         );
         assert_eq!(owner.phase(), Phase::Recovery);
@@ -1507,26 +1510,70 @@ fn ingress_violation_prevents_commit_even_when_deferred_event_is_discarded() -> 
 }
 
 #[test]
-fn queued_ingress_cannot_be_retagged_with_a_later_migration() -> Result<(), String> {
+fn queued_ingress_blocks_the_original_barrier_and_survives_wrong_owner_dispatch()
+-> Result<(), String> {
+    use wireless_ath12k::peer;
     with_links(|registry, old, new| {
         let mut owner = checked(Owner::new(registry, old))?;
+        let mut observer = checked(Owner::new(registry, old))?;
         let first = begin(&mut owner, registry, new)?;
         checked(owner.published(first, registry, stamp(101)))?;
-        // Simulate a deferred duplicate captured in the first generation.
-        let queued = checked(IND.capture(registry, new.boot, stamp(102)))?;
+        let mut queued = Some(checked(IND.capture(registry, new.boot, stamp(102)))?);
+        assert_eq!(
+            observer.deliver(registry, &mut queued),
+            Err(Error::Identity)
+        );
+        assert_eq!(
+            queued.as_ref().map(migration::CapturedEvent::ticket),
+            Some(first)
+        );
+
         checked(owner.abort(first, registry))?;
         data_fences(&mut owner, registry, first, old, new)?;
-        event_fences(&mut owner, registry, first, old, new)?;
+        checked(owner.fenced(registry, receipt(first, old, Producer::Events)))?;
+        assert_eq!(
+            owner.fenced(registry, receipt(first, new, Producer::Events)),
+            Err(Error::Peer(peer::Error::Busy))
+        );
+        assert_eq!(
+            owner.restored(first, registry, |_| Ok(())),
+            Err(Error::State)
+        );
+        assert_eq!(owner.deliver(registry, &mut queued), Err(Error::State));
+        assert!(queued.is_none());
+        checked(owner.fenced(registry, receipt(first, new, Producer::Events)))?;
         checked(owner.restored(first, registry, |_| Ok(())))?;
+
         let second = begin(&mut owner, registry, new)?;
-        assert_ne!(queued.ticket(), second);
+        assert_ne!(first, second);
         checked(owner.published(second, registry, stamp(101)))?;
-        assert_eq!(owner.deliver(registry, queued), Err(Error::Identity));
-        assert_eq!(owner.phase(), Phase::Published);
-        // The genuinely captured current event can still be accepted.
         let current = checked(IND.capture(registry, new.boot, stamp(102)))?;
         assert_eq!(current.ticket(), second);
-        checked(owner.deliver(registry, current))?;
+        checked(owner.deliver(registry, &mut Some(current)))?;
+        Ok(())
+    })
+}
+
+#[test]
+fn full_reset_can_retire_a_station_with_an_undelivered_event() -> Result<(), String> {
+    with_links(|registry, old, new| {
+        let mut owner = checked(Owner::new(registry, old))?;
+        let ticket = begin(&mut owner, registry, new)?;
+        checked(owner.published(ticket, registry, stamp(101)))?;
+        let mut queued = Some(checked(IND.capture(registry, new.boot, stamp(102)))?);
+        let mut boots = [None; platform::MAX_DEVICES];
+        boots[0] = Some(old.boot);
+        boots[2] = Some(new.boot);
+        let reset = physical_fence(&boots)?;
+        let proof = reset.quiesced().ok_or("complete fence")?;
+        checked(registry.retire_link_after_reset(new.link, proof))?;
+        assert!(owner.deliver(registry, &mut queued).is_err());
+        assert_eq!(
+            queued.as_ref().map(migration::CapturedEvent::ticket),
+            Some(ticket)
+        );
+        checked(registry.retire_link_after_reset(old.link, proof))?;
+        checked(registry.retire_station_quiesced(old.station))?;
         Ok(())
     })
 }
@@ -1550,7 +1597,7 @@ fn batched_completion_captures_only_the_original_matching_entry() -> Result<(), 
         assert_eq!(event.ticket().station(), old.station);
         assert!(matches!(results.next(), Some(Err(Error::Identity))));
         assert!(results.next().is_none());
-        checked(owner.deliver(registry, event))?;
+        checked(owner.deliver(registry, &mut Some(event)))?;
         assert_eq!(
             owner.status(ticket),
             Ok(Some(Status {
