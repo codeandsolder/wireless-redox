@@ -2900,3 +2900,37 @@ hofE2D RXD/snapshot/RX JSON/retire events/receipts/trace:
  4440a0aba8bb31daaa28b731421d5fa01a29bf8584eff695d345dbf52834f1de
  25c9eced211d3a5e21f5be633ab2d913e2e8eed13162c5e69a1009fe81d58384
  6f7685cf71753db956e0cc0fd9651626dd0b200eb98dd1f6b0b1d031ebb62784
+
+### Publication boundary
+
+The ordinary host-owned bank-zero, mode-zero PHY transaction is
+qualified independently of the production driver integration. The
+native transaction implements the recovered complete estimator pass
+and stage sequence, scoped bank writes, coherent admission, exact
+owner retirement, abort/cleanup, and independently witnessed
+timestamp arithmetic. Matched stock controls establish the
+ordinary clear-condition timing path; flagged PHY conditions and
+the remaining physical calibration are not qualified as range.
+
+Publish these allocation-free primitives and physical regression
+evidence without advertising or activating PMSR. Issue #219 owns
+the calibrated ranging interface and final capability decision;
+#312 owns the native MT7925 device integration baseline (including
+the producer ownership prerequisites #360/#361). Keep those
+requirements independent of landing the present code. The lab
+uses a scoped host-only route and serialized MMIO access; it does
+not constitute a deployed native driver or establish all radio
+and bandwidth modes.
+
+Performance attribution from the 85 fully qualified fresh
+reports in Pge0WS, f1svtQ, yWs8F0, hofE2D:
+75 one-stage, 7 two-stage, 2 four-stage, 1 five-stage. One
+stage generally requires 129 trace accesses and about 1.8 ms
+engine service; two stages 178-179 accesses and 2.4-2.6 ms;
+four 304 accesses and about 3.9 ms; five 383 accesses and
+4.743 ms. Retain the complete original candidate prefix at
+every stage; dropping candidates or prematurely acknowledging
+a still-owned latch to improve coverage is not an optimization.
+Future production qualification should measure the actual
+serialized MMIO backend and its bounded execution cost, with
+no diagnostic global CPU exclusion.
