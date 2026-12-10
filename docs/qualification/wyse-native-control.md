@@ -855,3 +855,46 @@ event fencing remain qualification gates. Clock correctness and suspend
 revocation must be qualified before transmit admission.
 
 Final broad affected all-feature regression: 997 passed, 0 failed, 3 ignored (114 suites).
+
+### Atomic client RF reservation and fallback proof construction (2026-12-10)
+
+The management Prepare path previously required a preexisting grant,
+native permit and arbitrary immutable Proofs snapshot, but there was no
+transaction to acquire the complete set from the shared regulatory owner.
+A client connection now has a reusable private acquisition boundary:
+
+- cfg80211 Owner::reserve_client_set installs one exact network authority
+  and all of its requested waveforms or restores the previous inventory.
+  A partial failure removes only the fresh grants; unrelated producers,
+  previous network slots, and DFS history are preserved. Consumed ticket
+  serials are never reused.
+- ClientReservation owns the original tickets independently of Arc<Proofs>.
+  Atomic revoke checks the complete set, withdraws only its matching
+  network, and retains producer reservations. Release is allowed only
+  before physical publication or after the exact producer drain.
+  A replaced network slot is never removed by stale receipt retirement.
+- MT7925 required_waveforms is used both when constructing proofs and
+  when authorizing packet emission. It enumerates each acknowledged PHY
+  and every primary-aligned bandwidth fallback; fixed legacy frames
+  occupy only the primary 20 MHz. Invalid geometry and empty PHY plans
+  fail before emission.
+- Proofs::reserve_client derives the entire plan from BSS mode bytes,
+  exact channel geometry, the current native regulatory context and
+  retained installation board. Network/operation expiration is bounded
+  by installation expiry. Board power evidence and the actual native
+  SKU must both qualify each waveform. The first grant is full-width,
+  and a foreign wider tuning context cannot substitute for it.
+  All proof/receipt allocations complete before shared grants are minted.
+  Failure after private grant creation returns the exact new set.
+
+This is the acquisition primitive for one firmware BSS/network owner,
+not an assertion that the production MLME already invokes it. Next
+integration must obtain the BSS power-category evidence, retain the
+reservation in StationOwner, prepare the inventory channel-change
+transaction, join the physical Prepare ACK, and commit inventory before
+first management TX. Revocation and exact hardware drain precede release.
+The positive installation-power record remains an independent input.
+
+Focused regression: shared regulatory 53 passed, MT7925 boot/admission
+40 passed with one existing external-firmware fixture ignore; strict
+all-target/all-feature Clippy passed for both affected crates.
