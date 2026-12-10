@@ -351,6 +351,26 @@ mod linux {
         })
     }
 
+    /// Read both cache experiment inventories under original powered group
+    /// locks. Neither the sampled DONE bit nor cache selection is a fence.
+    pub(crate) fn observe_group_tqm_cache(
+        owners: [&Owner; 2],
+        firmware: [&UserPd; 2],
+    ) -> Result<[dp_hw::tqm::CacheObservation; 2]> {
+        validate_group(firmware[0], firmware[1])?;
+        for (owner, member) in owners.into_iter().zip(firmware) {
+            validate_powered_member(owner, member)?;
+        }
+        firmware[0].with_powered_group(firmware[1], || {
+            let first = owners[0].with(|armed| armed.fixed_mapping()?.observe_tqm_cache())?;
+            let second = owners[1].with(|armed| armed.fixed_mapping()?.observe_tqm_cache())?;
+            if first.boot() != owners[0].boot() || second.boot() != owners[1].boot() {
+                return Err(EINVAL);
+            }
+            Ok([first, second])
+        })
+    }
+
     /// Reobserve both original host-accessible peer gate samples under powered group locks.
     /// The RXDMA producer state is not host-accessible.
     pub(crate) fn observe_group_peer_admission(
@@ -736,7 +756,7 @@ mod linux {
 #[cfg(not(test))]
 pub(crate) use linux::{
     Observation, PoweredCe, observe, observe_group_peer_admission, observe_group_tqm,
-    observe_group_tqm_prefetch, observe_group_umac_idle, observe_group_wbm, observe_powered_ce, observe_powered_reo_inputs,
+    observe_group_tqm_cache, observe_group_tqm_prefetch, observe_group_umac_idle, observe_group_wbm, observe_powered_ce, observe_powered_reo_inputs,
     observe_powered_umac,
     observe_powered_wbm,
 };

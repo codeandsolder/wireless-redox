@@ -168,3 +168,119 @@ fn pair_rejects_lost_gate_nonempty_prefetch_and_wrong_incarnation() -> Result<()
     assert!(!sample.status().held_and_drained());
     Ok(())
 }
+
+#[test]
+fn actual_cache_trial_never_produced_fresh_completion_or_full_restore() {
+    use wireless_ath12k::dp_hw::tqm::CacheStatus;
+    // Mode 24 receipt, member order c000000.wifi / soc@0:wifi.
+    // These are single physical samples, not invented closing brackets.
+    let original = [
+        CacheStatus {
+            config: 0,
+            status: 1,
+            alternate: 0,
+            empty: 0x985a,
+        },
+        CacheStatus {
+            config: 0,
+            status: 1,
+            alternate: 0,
+            empty: 0x120e8,
+        },
+    ];
+    let during = [
+        CacheStatus {
+            config: 3,
+            ..original[0]
+        },
+        original[1],
+    ];
+    let restored = [
+        CacheStatus {
+            alternate: 1,
+            ..original[0]
+        },
+        CacheStatus {
+            config: 2,
+            ..original[1]
+        },
+    ];
+    assert!(during[0].request_selected());
+    assert!(!during[1].request_selected());
+    for (sample, initial) in during.into_iter().zip(original) {
+        assert!(sample.candidate_done());
+        assert!(!sample.activity_since(initial));
+    }
+    assert!(restored[0].restored_to(original[0]));
+    assert!(!restored[1].restored_to(original[1]));
+    assert!(!restored[0].activity_since(original[0]));
+    assert!(!restored[1].activity_since(original[1]));
+}
+
+#[test]
+fn cache_candidate_observation_rejects_stale_unstable_and_foreign_samples() -> Result<(), String> {
+    use wireless_ath12k::dp_hw::tqm::{CacheObservation, CacheStatus};
+    let read = |member: usize, sample: CacheStatus, closing: [u32; 2]| {
+        let mut words = [
+            (0xa3_e038, sample.config),
+            (0xa3_e044, sample.status),
+            (0xa3_e04c, sample.alternate),
+            (0xa3_e030, sample.empty),
+            (0xa3_e044, closing[0]),
+            (0xa3_e038, closing[1]),
+        ]
+        .into_iter();
+        CacheObservation::read(BOOTS[member], CHIPS[member], |register| {
+            let (offset, value) = words.next().ok_or(register.offset)?;
+            if offset != register.offset {
+                return Err(register.offset);
+            }
+            Ok(value)
+        })
+        .map_err(|e| format!("{e:?}"))
+    };
+    let initial = CacheStatus {
+        config: 0,
+        status: 1,
+        alternate: 0,
+        empty: 4,
+    };
+    let original = read(0, initial, [1, 0])?;
+    let request = CacheStatus {
+        config: 3,
+        ..initial
+    };
+    assert!(!read(0, request, [1, 3])?.activity_since(&original));
+    let busy = CacheStatus {
+        status: 0x800,
+        ..request
+    };
+    assert!(read(0, busy, [0x800, 3])?.activity_since(&original));
+    let counted = CacheStatus {
+        status: 0x1001,
+        ..request
+    };
+    assert!(read(0, counted, [0x1001, 3])?.activity_since(&original));
+    assert!(!read(1, counted, [0x1001, 3])?.activity_since(&original));
+    assert!(!read(0, counted, [1, 3])?.activity_since(&original));
+    assert!(!read(0, counted, [0x1001, 0])?.activity_since(&original));
+    let error = CacheStatus {
+        status: 0x1201,
+        ..request
+    };
+    assert!(!read(0, error, [0x1201, 3])?.activity_since(&original));
+    let unselected = CacheStatus {
+        config: 0,
+        ..counted
+    };
+    assert!(!read(0, unselected, [0x1001, 0])?.activity_since(&original));
+    assert!(read(0, initial, [1, 0])?.restored_to(&original));
+    assert!(!read(1, initial, [1, 0])?.restored_to(&original));
+    assert!(!read(0, initial, [1, 2])?.restored_to(&original));
+    let unavailable = CacheStatus {
+        alternate: 0xdead_c0de,
+        ..initial
+    };
+    assert!(read(0, unavailable, [1, 0]).is_err());
+    Ok(())
+}

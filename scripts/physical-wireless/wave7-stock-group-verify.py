@@ -15,6 +15,7 @@ def require(condition, message):
 
 
 def verify(receipt, mode):
+    control_restored = True
     def one(pattern, source):
         matches = re.findall(pattern, source, re.MULTILINE)
         require(len(matches) == 1, f"expected one {pattern}, found {len(matches)}")
@@ -198,7 +199,7 @@ def verify(receipt, mode):
             require(begin < experiment_ns < mlo and "wave7-group: idle-request " not in logs,
                     "refused request mux trial ordering")
         elif mode == "fw-tqm-cache" and "wave7-group: idle-experiment " not in logs:
-            experiment_ns = int(one(r"wave7-group: tqm-cache-restored restored=1 ready=[01] ns=(\d+)$", logs))
+            experiment_ns = int(one(r"wave7-group: tqm-cache-restored restored=[01] ready=[01] ns=(\d+)$", logs))
             require(begin < experiment_ns < mlo and "wave7-group: idle-request " not in logs,
                     "cache-only trial ordering")
         else:
@@ -508,7 +509,7 @@ def verify(receipt, mode):
     if mode == "fw-tqm-cache":
         eligible, stable, done, attempted, f0, f1, e0, e1, polls, stamp = one(
             r"wave7-group: tqm-cache-trial eligible=([01]) stable=([01]) done=([01]) attempted=([012]) fresh=([01]):([01]) evidence=([0-9a-f]{8}):([0-9a-f]{8}) poll=(\d+) ns=(\d+)$", logs)
-        ready, restore_ns = one(r"wave7-group: tqm-cache-restored restored=1 ready=([01]) ns=(\d+)$", logs)
+        restored_flag, ready, restore_ns = one(r"wave7-group: tqm-cache-restored restored=([01]) ready=([01]) ns=(\d+)$", logs)
         restore_ns = int(restore_ns)
         require(begin < int(stamp) < restore_ns < mlo and int(polls) <= 2000, "cache trial order")
         rows = re.findall(r"wave7-group: tqm-cache member=(\S+) phase=([0123]) config=([0-9a-f]{8}) status=([0-9a-f]{8}) alternate=([0-9a-f]{8}) empty=([0-9a-f]{8}) ns=(\d+)$", logs, re.MULTILINE)
@@ -520,8 +521,12 @@ def verify(receipt, mode):
                 "cache attempt/restore samples incomplete")
         for m,p,c,s,a,e,ns in rows:
             require(begin < int(ns) < int(stamp) if p != "3" else int(stamp) < int(ns) < restore_ns, "cache sample order")
-        for m in writes:
-            require(samples[m,3][0] == samples[m,0][0], "flush configuration not restored")
+        mismatches = {m: (samples[m,0][0], samples[m,3][0]) for m in writes
+                      if samples[m,3][0] != samples[m,0][0]}
+        require((restored_flag == "1") == (not mismatches), "flush restoration flag contradicts readback")
+        control_restored = not mismatches
+        if mismatches:
+            print(f"TQM flush control restoration failed: {mismatches}; later stock AP restoration is separate")
         if eligible == "0":
             require(stable == done == attempted == "0", "ineligible cache write")
         if done == "1":
@@ -532,11 +537,11 @@ def verify(receipt, mode):
                         final & 0x801 == 1 and not final & 0x600 and
                         witness != 0xffffffff and (witness & 0x801 != 1 or (witness ^ initial) & 0x3ff000),
                         "stale or failed cache completion")
-        if done == ready == "1":
+        if done == ready == restored_flag == "1":
             require("wave7-group: idle-experiment " in logs and restore_ns < experiment_ns, "missing post-flush comparison")
         else:
             require("wave7-group: idle-experiment " not in logs, "unexpected idle request without fresh restored flush")
-        print(f"TQM entire-cache trial eligible={eligible} stable={stable} fresh={f0}:{f1} done={done} polls={polls}; restored; not fenced")
+        print(f"TQM entire-cache trial eligible={eligible} stable={stable} fresh={f0}:{f1} done={done} polls={polls}; control_restored={restored_flag}; not fenced")
     events = re.findall(r"^.*?\s(\d+\.\d+): (.+)$", trace, re.MULTILINE)
     require(len(events) == entries, "missing trace lines")
     start = Decimal(one(r"\s(\d+\.\d+): tracing_mark_write: group-unbind-start$", trace))
@@ -558,6 +563,7 @@ def verify(receipt, mode):
     print(f"{mode}: {entries} complete events; both OFF/join acknowledgements; "
           f"no early coherent frees; early streaming unmaps {dict(completions)}; "
           f"coherent frees {dict(frees)}; restored AP; not fenced")
+    return control_restored
 
 
 if __name__ == "__main__":
@@ -566,6 +572,7 @@ if __name__ == "__main__":
     parser.add_argument("mode", choices=("observe", "halt", "tcl", "sources", "tcl-block", "rx-gates", "mlo", "mlo-idle", "tqm-idle", "fw-observe", "fw-early", "fw-tqm", "fw-tqm-hold", "fw-tqm-idle", "fw-rxmlo", "fw-rxmlo-hold", "fw-rxmlo-idle", "fw-tqmmlo-hold", "fw-peer-idle", "fw-parser-flush", "fw-reo-flush", "fw-sequencer", "fw-block-request", "fw-tqm-cache"))
     args = parser.parse_args()
     try:
-        verify(args.receipt.read_text(), args.mode)
+        if not verify(args.receipt.read_text(), args.mode):
+            parser.exit(1, "verified negative receipt: experiment control restoration failed; stock AP restored; not fenced\n")
     except ValueError as exc:
         parser.exit(1, f"invalid group receipt: {exc}\n")
