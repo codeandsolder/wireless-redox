@@ -3,8 +3,12 @@
 //! The original provider owns all EDMA arrays and register access. The WLAN
 //! group retains the lease through every shared mapping and producer fence.
 
-use super::super::{ce, spt};
-use core::{num::NonZeroU64, ptr::NonNull};
+use super::super::{ce, packets, spt, streaming};
+use super::{Pool, Prepared};
+use core::{
+    num::{NonZeroU16, NonZeroU64},
+    ptr::NonNull,
+};
 use kernel::{
     bindings::device,
     device::{Bound, Device},
@@ -14,7 +18,7 @@ use kernel::{
 };
 use wireless_ath12k::{
     platform_lifecycle::GroupDrained,
-    ppe_direct_switch::{InitialIndices, RefillEntry, Ring, Rings},
+    ppe_direct_switch::{InitialIndices, RefillEntry, Ring, Rings, TxBinding, wlan_control::Halt},
     srng_hw::DmaRegion,
     transport::BootIdentity,
     wbm,
@@ -188,6 +192,21 @@ struct PeerPointers {
     pub reo_tail: u32,
 }
 
+/// Local control observations from both original engines. These do not
+/// attest to fabric exclusion or allow packet/mapping retirement.
+pub(in super::super) struct LocalStop {
+    pub edma: bool,
+    /// None means WLAN ring programming never began.
+    pub wlan: Option<Halt>,
+}
+
+/// The exact issued dedicated directory and its concrete page allocator.
+struct TxBacking {
+    directory: spt::OwnedDirectory,
+    binding: TxBinding,
+    pages: Option<Pool>,
+}
+
 /// Exclusive EDMA group hold obtained during the original WLAN probe.
 /// The provider retains the lease and both DMA devices even if Linux
 /// later detaches a quarantined consumer. There is no independent raw
@@ -199,7 +218,7 @@ pub(in super::super) struct GroupLease {
     consumer_identity: usize,
     rings: Option<KBox<Rings>>,
     wlan_rings: Option<KBox<ce::ppe::Wlan>>,
-    tx_directory: Option<spt::OwnedDirectory>,
+    tx: Option<TxBacking>,
     initial: Option<InitialIndices>,
     faulted: bool,
     running: bool,
@@ -261,7 +280,7 @@ impl GroupLease {
             consumer_identity: core::ptr::from_ref(consumer).addr(),
             rings: None,
             wlan_rings: None,
-            tx_directory: None,
+            tx: None,
             initial: None,
             faulted: false,
             running: false,
@@ -299,8 +318,12 @@ impl GroupLease {
 
     /// Bind the exact dedicated TX directory during group issuance.
     /// The original group has already checked its boot and page range.
-    pub(in super::super) fn bind_tx_directory(&mut self, directory: &spt::OwnedDirectory) {
-        self.tx_directory = Some(directory.clone());
+    pub(in super::super) fn bind_tx_directory(&mut self, pool: &packets::PpeTx) {
+        self.tx = Some(TxBacking {
+            directory: pool.directory.clone(),
+            binding: pool.pool.binding(),
+            pages: None,
+        });
     }
 
     /// Take the original QCN6432 WLAN completion allocation and its
@@ -313,13 +336,22 @@ impl GroupLease {
     ) -> Result {
         self.issued()?;
         if self.wlan_rings.is_some()
-            || self.tx_directory.is_none()
             || core::ptr::from_ref(device).addr() != self.consumer_identity
             || bindings.initialized().init().boot() != self.wlan
         {
             return Err(EINVAL);
         }
+        let tx = self.tx.as_mut().ok_or(EINVAL)?;
+        if tx.pages.is_some() || tx.directory.boot() != self.wlan {
+            return Err(EINVAL);
+        }
+        let count = u32::try_from(tx.binding.layout.slots_per_pool()).map_err(|_| EOVERFLOW)?;
+        // SAFETY: this is the original live consumer of the retained
+        // provider lease. Both DMA devices survive all group mappings.
+        let reference = unsafe { streaming::DeviceRef::from_bound(device) };
+        let pages = Prepared::shared(reference, self.wlan, count, &self.domain)?;
         self.wlan_rings = Some(bindings.take_ppe_wlan(device, release_entries)?);
+        tx.pages = Some(pages.arm());
         Ok(())
     }
 
@@ -396,6 +428,22 @@ impl GroupLease {
         self.issued()
     }
 
+    /// Allocate a concrete, unpublished packet from the original node's
+    /// dedicated shared page pool. The original owner supplies only a
+    /// qualified data window; neither DMA mapping can be fabricated.
+    pub(in super::super) fn allocate_tx_buffer(
+        &mut self,
+        offset: u16,
+        length: NonZeroU16,
+    ) -> Result<packets::PpeBuffer> {
+        self.producer()?;
+        self.tx
+            .as_mut()
+            .and_then(|tx| tx.pages.as_mut())
+            .ok_or(EINVAL)?
+            .allocate_ppe_tx(self.wlan, self.domain.boot(), offset, length)
+    }
+
     pub(in super::super) fn refill_space(&mut self, maximum: usize) -> Result<usize> {
         let raw = self.producer()?;
         let maximum = u32::try_from(maximum).map_err(|_| EOVERFLOW)?;
@@ -435,7 +483,7 @@ impl GroupLease {
     /// register readback is not a substitute for that external fence.
     pub(in super::super) unsafe fn start_edma(&mut self, mapping: &ce::Mapping) -> Result {
         let raw = self.producer()?;
-        if self.running || self.tx_directory.is_none() {
+        if self.running || self.tx.as_ref().is_none_or(|tx| tx.pages.is_none()) {
             return Err(EBUSY);
         }
         let rings = self.rings.as_deref().ok_or(EINVAL)?;
@@ -507,7 +555,7 @@ impl GroupLease {
         &mut self,
         mapping: &ce::Mapping,
     ) -> Result<Option<wbm::Terminal>> {
-        let directory = self.tx_directory.as_ref().ok_or(EINVAL)?;
+        let directory = &self.tx.as_ref().ok_or(EINVAL)?.directory;
         let result = self
             .wlan_rings
             .as_deref_mut()
@@ -545,31 +593,42 @@ impl GroupLease {
         }
     }
 
-    /// Close this node's local producers. Failed operations are retryable;
-    /// all DMA remains retained and no unrelated EDMA node is reset.
-    pub(in super::super) fn stop_edma(&mut self) -> Result {
+    /// Close host admission and attempt both independent local producer
+    /// stops even if one register operation fails. The caller must have
+    /// closed all peer/VP steering before requesting shutdown.
+    pub(in super::super) fn stop(&mut self, mapping: &ce::Mapping) -> Result {
         self.running = false;
         self.faulted = true;
         let raw = self.issued()?;
         // SAFETY: exact exclusive lease, with no external pointer input.
-        kernel::error::to_result(unsafe { qcom_ppe_ds_stop(raw) })
+        let edma = kernel::error::to_result(unsafe { qcom_ppe_ds_stop(raw) });
+        let wlan = match self.wlan_rings.as_deref_mut() {
+            Some(wlan) => wlan.request_stop(mapping),
+            None => Ok(()),
+        };
+        edma.and(wlan)
     }
 
-    /// Observe only local stop registers and RX disable acknowledgments.
-    /// This deliberately does not implement Backend::fenced or yield a
-    /// portable fence receipt. TXDESC readback is not fabric exclusion.
-    pub(in super::super) fn stop_observed(&mut self) -> Result<bool> {
+    /// Observe only local stop registers and acknowledgments. Neither
+    /// local enable readback nor both acknowledgments constitute a
+    /// producer/callback fence.
+    pub(in super::super) fn stop_observed(&mut self, mapping: &ce::Mapping) -> Result<LocalStop> {
         let raw = self.issued()?;
         // SAFETY: original live lease; provider only reads local controls.
-        match unsafe { qcom_ppe_ds_stop_observed(raw) } {
-            0 => Ok(false),
-            1 => Ok(true),
+        let edma = match unsafe { qcom_ppe_ds_stop_observed(raw) } {
+            0 => false,
+            1 => true,
             error if error < 0 => {
                 kernel::error::to_result(error)?;
-                Err(EIO)
+                return Err(EIO);
             }
-            _ => Err(EIO),
-        }
+            _ => return Err(EIO),
+        };
+        let wlan = match self.wlan_rings.as_deref() {
+            Some(wlan) => wlan.halt_observed(mapping)?,
+            None => None,
+        };
+        Ok(LocalStop { edma, wlan })
     }
 
     /// Retire only the node's ring allocations after a scoped fence.
@@ -603,12 +662,21 @@ impl GroupLease {
         if !proof.quiesced().contains(self.wlan) {
             return Err(EINVAL);
         }
-        self.release_inner()?;
+        // The supplier hold must survive every original shared page and
+        // its allocator. A pending page leaves the complete provider
+        // hold intact for retry.
+        if let Some(tx) = self.tx.as_mut() {
+            if let Some(pages) = tx.pages.as_mut() {
+                pages.release(proof)?;
+            }
+            tx.pages = None;
+        }
         if let Some(wlan) = self.wlan_rings.as_deref_mut() {
             wlan.release(proof)?;
         }
+        self.release_inner()?;
         self.wlan_rings = None;
-        self.tx_directory = None;
+        self.tx = None;
         Ok(())
     }
 

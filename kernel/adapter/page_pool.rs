@@ -6,6 +6,7 @@
 use super::streaming::DeviceRef;
 use core::{
     mem::ManuallyDrop,
+    num::NonZeroU16,
     ptr::{self, NonNull},
     sync::atomic::{AtomicUsize, Ordering},
 };
@@ -16,6 +17,7 @@ use kernel::{
 };
 use wireless_ath12k::{
     platform_lifecycle::GroupDrained,
+    ppe_direct_switch::TxBuffer,
     rx_wire::{RX_DMA_BYTES, Window},
     srng_hw::DmaRegion,
     transport::BootIdentity,
@@ -207,6 +209,43 @@ impl Pool {
             window,
             shared_mapped: inner.shared.is_some(),
             cpu: false,
+        })
+    }
+
+    /// Allocate a concrete EDMA RXFILL/WLAN TX packet using the original
+    /// shared no-bounce page mapper. This is a separate pool from RXDMA;
+    /// neither device gets a CPU-accessible descriptor or packet alias.
+    /// The caller qualifies the usable headroom and payload extent before
+    /// publishing the buffer through the dedicated PPE cookie owner.
+    pub(super) fn allocate_ppe_tx(
+        &mut self,
+        wlan: BootIdentity,
+        edma: BootIdentity,
+        offset: u16,
+        length: NonZeroU16,
+    ) -> Result<TxBuffer<Page>> {
+        let inner = self.inner.as_ref().ok_or(EINVAL)?;
+        if inner.boot != wlan
+            || inner
+                .shared
+                .as_ref()
+                .is_none_or(|domain| domain.boot() != edma)
+            || offset > RX_DMA_BYTES
+            || length.get() > RX_DMA_BYTES - offset
+        {
+            return Err(EINVAL);
+        }
+        let page = self.allocate()?;
+        let (domain, region) = page.shared_region()?.ok_or(EINVAL)?;
+        if domain != edma {
+            return Err(EINVAL);
+        }
+        Ok(TxBuffer {
+            region,
+            ppe_region: region,
+            offset: u32::from(offset),
+            length,
+            owner: page,
         })
     }
 

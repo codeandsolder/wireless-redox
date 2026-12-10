@@ -148,10 +148,7 @@ impl Group {
 
     /// Move the original node lease and dedicated cookie pool together.
     /// A caller cannot acquire a producer without its provider retention.
-    pub(super) fn take_ppe<T>(
-        &mut self,
-        boot: BootIdentity,
-    ) -> Result<(packets::PpeTx<T>, GroupLease)> {
+    pub(super) fn take_ppe(&mut self, boot: BootIdentity) -> Result<(packets::PpeTx, GroupLease)> {
         if !self.installed || !self.admission.is_open() {
             return Err(EBUSY);
         }
@@ -161,7 +158,7 @@ impl Group {
         let mut lease = node.lease.take().ok_or(EBUSY)?;
         match cookies.take_ppe_tx(boot) {
             Ok(pool) => {
-                lease.bind_tx_directory(&pool.directory);
+                lease.bind_tx_directory(&pool);
                 Ok((pool, lease))
             }
             Err(error) => {
@@ -174,10 +171,10 @@ impl Group {
 
     /// Join the exact retired backend lease and cookie pool together.
     /// Failure preserves both inputs; no other node can replace them.
-    pub(super) fn return_ppe<T>(
+    pub(super) fn return_ppe(
         &mut self,
         boot: BootIdentity,
-        returned: &mut Option<packets::PpeTx<T>>,
+        returned: &mut Option<packets::PpeTx>,
         lease: &mut Option<GroupLease>,
         proof: &GroupDrained<'_>,
     ) -> Result {

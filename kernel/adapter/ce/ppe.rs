@@ -18,7 +18,9 @@ use kernel::{
 use wireless_ath12k::{
     ce_hw::Chip,
     platform_lifecycle::GroupDrained,
-    ppe_direct_switch::{self, InitialIndices, Ring, Rings, WlanInitError, WlanPlan, WlanRing},
+    ppe_direct_switch::{
+        self, InitialIndices, Ring, Rings, WlanInitError, WlanPlan, WlanRing, wlan_control,
+    },
     srng,
     srng_hw::{self, Direction, DmaRegion, Register},
     transport::BootIdentity,
@@ -46,6 +48,31 @@ fn write_checked(mapping: &Mapping, register: Register, value: u32, mask: u32) -
     Ok(())
 }
 
+/// Same original fixed mapping as all SRNG operations; no independent
+/// selector or TCL common-register owner.
+struct ControlIo<'a>(&'a Mapping);
+
+impl wlan_control::Io for ControlIo<'_> {
+    type Error = Error;
+
+    fn read(&mut self, register: Register) -> Result<u32> {
+        read_register(self.0, register)
+    }
+
+    fn write(&mut self, register: Register, value: u32) -> Result {
+        let (region, offset) = self.0.resolve(register)?;
+        region.io().try_write32(value, offset)
+    }
+}
+
+fn control_error(error: wlan_control::Error<Error>) -> Error {
+    match error {
+        wlan_control::Error::Io(error) => error,
+        wlan_control::Error::State => EBUSY,
+        wlan_control::Error::Readback => EIO,
+    }
+}
+
 fn rdp(table: &ReadPointers, role: WlanRing) -> Result<DmaRegion> {
     table
         .table
@@ -67,7 +94,7 @@ pub(in super::super) struct Wlan {
     release_ring: Ring,
     release: Option<Armed>,
     completion: Option<srng::Destination<Destination>>,
-    exposed: bool,
+    control: Option<wlan_control::Control>,
     published: Option<(u32, u32)>,
     completion_fault: bool,
 }
@@ -122,7 +149,7 @@ impl UmacBindings<'_> {
             release_ring,
             release: Some(release.arm()),
             completion: None,
-            exposed: false,
+            control: None,
             published: None,
             completion_fault: false,
         }))
@@ -223,7 +250,7 @@ impl Wlan {
         initial: InitialIndices,
     ) -> Result {
         self.check(mapping)?;
-        if self.exposed || rings.wbm() != self.release_ring || self.completion.is_some() {
+        if self.control.is_some() || rings.wbm() != self.release_ring || self.completion.is_some() {
             return Err(EBUSY);
         }
         let plan = WlanPlan::new(
@@ -240,7 +267,15 @@ impl Wlan {
                 return Err(EBUSY);
             }
         }
-        self.exposed = true;
+        // Claim the inactive control state before any write, then retain
+        // that original state even on ambiguous conversion programming.
+        let mut control_io = ControlIo(mapping);
+        self.control = Some(wlan_control::Control::claim(&mut control_io).map_err(control_error)?);
+        self.control
+            .as_mut()
+            .ok_or(EINVAL)?
+            .enable(&mut control_io)
+            .map_err(control_error)?;
         let mut io = InitIo {
             mapping,
             read: &self.read,
@@ -332,6 +367,37 @@ impl Wlan {
         Ok(())
     }
 
+    /// Close local pointer publication and request actual TCL halt.
+    /// This does not disable REO steering or establish DMA exclusion.
+    pub(in super::super) fn request_stop(&mut self, mapping: &Mapping) -> Result {
+        self.published = None;
+        if self.control.is_none() {
+            // No local register programming was attempted.
+            return Ok(());
+        }
+        self.check(mapping)?;
+        self.control
+            .as_mut()
+            .ok_or(EINVAL)?
+            .request_halt(&mut ControlIo(mapping))
+            .map_err(control_error)
+    }
+
+    /// Observe the real local request/acknowledgment, not a fence.
+    pub(in super::super) fn halt_observed(
+        &self,
+        mapping: &Mapping,
+    ) -> Result<Option<wlan_control::Halt>> {
+        let Some(control) = self.control.as_ref() else {
+            return Ok(None);
+        };
+        self.check(mapping)?;
+        control
+            .observe_halt(&mut ControlIo(mapping))
+            .map(Some)
+            .map_err(control_error)
+    }
+
     /// Copy and consume the original WBM2SW6 completion, then resolve only
     /// the terminal's identity in this node's dedicated conversion range.
     /// A finite head snapshot bounds nonterminal scanning.
@@ -357,8 +423,12 @@ impl Wlan {
     ) -> Result<Option<wbm::Terminal>> {
         self.check(mapping)?;
         let ring = self.completion.as_mut().ok_or(EBUSY)?;
-        ring.refresh().map_err(|_| EIO)?;
         let doorbell = registers(WlanRing::Completion)?.doorbell(Direction::Destination);
+        // Reject foreign host-tail changes before acquiring a descriptor.
+        if read_register(mapping, doorbell)? != ring.released_offset() {
+            return Err(EIO);
+        }
+        ring.refresh().map_err(|_| EIO)?;
         while ring.available() != 0 {
             let mut bytes = [0; wbm::COMPLETION_BYTES];
             if !ring.consume(|io, slot| io.read(slot, 0, &mut bytes).map_err(|_| EIO))? {
@@ -387,7 +457,7 @@ impl Wlan {
     /// have completed for this node. A local enable readback is not proof.
     pub(in super::super) unsafe fn retire(&mut self, mapping: &Mapping) -> Result {
         self.published = None;
-        if self.exposed {
+        if self.control.is_some() {
             self.check(mapping)?;
             // Disable all three original WLAN rings after exclusion and
             // before allowing the provider to retire their shared backing.
@@ -396,8 +466,13 @@ impl Wlan {
                 let value = read_register(mapping, control)?;
                 write_checked(mapping, control, value & !ENABLE, ENABLE)?;
             }
+            self.control
+                .as_mut()
+                .ok_or(EINVAL)?
+                .restore(&mut ControlIo(mapping))
+                .map_err(control_error)?;
+            self.control = None;
             self.recover_completion();
-            self.exposed = false;
             self.completion_fault = false;
         }
         Ok(())

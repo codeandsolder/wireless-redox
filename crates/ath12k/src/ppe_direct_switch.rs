@@ -25,6 +25,8 @@ use crate::{
     wmi_peer::Target,
 };
 
+pub mod wlan_control;
+
 /// QCN6432 local TCL virtual-port table extent.
 pub const VP_COUNT: usize = 32;
 /// QCN6432 AST override search-index register extent.

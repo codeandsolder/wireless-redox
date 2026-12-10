@@ -430,7 +430,7 @@ impl ArmedGroup {
     /// Issue the dedicated PPE pool once from the already programmed
     /// directory. A failed allocation leaves the issuance authority intact.
     /// A scoped EDMA restart must retain and reuse the issued pool.
-    pub(super) fn take_ppe_tx<T>(&mut self, boot: BootIdentity) -> Result<packets::PpeTx<T>> {
+    pub(super) fn take_ppe_tx(&mut self, boot: BootIdentity) -> Result<packets::PpeTx> {
         self.programmed()?;
         let storage = self.storage.as_mut().ok_or(EINVAL)?;
         let edma = storage.ppe_domain.as_ref().ok_or(EINVAL)?.boot();
@@ -459,10 +459,10 @@ impl ArmedGroup {
     /// Join the issued pool only after its original backend has retired
     /// and the full group drain proof exists. Keep both mappings and the
     /// issuance obligation on failure.
-    pub(super) fn return_ppe_tx<T>(
+    pub(super) fn return_ppe_tx(
         &mut self,
         boot: BootIdentity,
-        returned: &mut Option<packets::PpeTx<T>>,
+        returned: &mut Option<packets::PpeTx>,
         proof: &GroupDrained<'_>,
     ) -> Result {
         let storage = self.storage.as_mut().ok_or(EINVAL)?;

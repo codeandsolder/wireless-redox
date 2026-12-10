@@ -406,12 +406,15 @@ impl Rx {
 pub(crate) type TxPool<T> = cookie_pool::Pool<T, Slots<T>>;
 
 /// Dedicated EDMA TX allocation from the pre-published PPE directory.
-pub(super) struct PpeTx<T> {
+pub(super) type PpeBuffer = ppe_direct_switch::TxBuffer<page_pool::Page>;
+pub(super) type PpePool = ppe_direct_switch::TxPool<page_pool::Page, Slots<PpeBuffer>>;
+
+pub(super) struct PpeTx {
     pub(super) directory: spt::OwnedDirectory,
-    pub(super) pool: ppe_direct_switch::TxPool<T, Slots<ppe_direct_switch::TxBuffer<T>>>,
+    pub(super) pool: PpePool,
 }
 
-impl<T> PpeTx<T> {
+impl PpeTx {
     pub(super) fn new(
         group: &Inventory,
         boot: BootIdentity,
