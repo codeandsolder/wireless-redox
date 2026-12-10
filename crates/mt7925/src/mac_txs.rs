@@ -120,10 +120,10 @@ impl Status {
             && self.format == prefix.format()
     }
 
-    /// The reference accepts formats zero and one and host PIDs >= 3.
+    /// Formats zero and one with a host PID and explicit host-report routing.
     #[must_use = "do not match firmware-only or unsupported status records"]
     pub const fn host_report(&self) -> bool {
-        self.coherent() && self.format <= 1 && self.pid >= 3
+        self.coherent() && self.format <= 1 && self.pid >= 3 && self.raw[0] & (1 << 15) != 0
     }
 
     /// Packet ACK evidence for a matched, ACK-eligible host report.

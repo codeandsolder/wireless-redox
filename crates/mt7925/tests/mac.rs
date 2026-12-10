@@ -349,7 +349,7 @@ fn rx_rate_domains() {
 #[test]
 fn status_identity_ack_and_partial_records() -> Result<(), RxError> {
     let mut words = [0; 12];
-    words[0] = (13 << 6) | (2 << 10) | (4 << 29) | 0xd;
+    words[0] = (13 << 6) | (2 << 10) | (4 << 29) | (1 << 15) | 0xd;
     words[2] = (0x321 << 16) | (1 << 28);
     words[3] = 7 << 24;
     let status = Status::decode(words);

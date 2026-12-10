@@ -1012,7 +1012,7 @@ fn txs_receipt_from_pool(
     let ticket = check(pool.reserve())?;
     check(pool.publish(ticket))?;
     let mut raw = [0; 12];
-    raw[0] = (u32::from(format) << 23) | (u32::from(tid) << 26) | rate;
+    raw[0] = (u32::from(format) << 23) | (u32::from(tid) << 26) | (1 << 15) | rate;
     raw[2] = (u32::from(station.wlan) << 16) | (u32::from(radio) << 28);
     raw[3] = u32::from(ticket.pid()) << 24;
     raw[5] = 0xc200_0000; // final QoS packet, raw count 1
@@ -1078,6 +1078,16 @@ fn original_mlo_egress_resolves_unique_hardware_band_not_selected_wcid() -> Resu
             &DATA,
             &peers,
         ))?;
+        assert_eq!(
+            authority.pair_station(left.link.station.wlan),
+            Some(left.link.station)
+        );
+        assert_eq!(
+            authority.pair_station(right.link.station.wlan),
+            Some(right.link.station)
+        );
+        assert_eq!(authority.pair_station(first.wlan), None);
+        assert_eq!(authority.pair_station(u16::MAX), None);
         for (band, expected_link) in (0..4).zip(expected) {
             let receipt = txs_receipt(left.link.station, band, 0, 0)?;
             let report = receipt.telemetry().ok_or("report")?;

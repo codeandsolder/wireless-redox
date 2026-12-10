@@ -29,7 +29,7 @@ fn pool<const N: usize>(key: Station) -> Result<Pool<[Slot<u32>; N]>, Error> {
 
 fn report(wlan: u16, pid: u8, format: u8, failed: bool) -> Status {
     let mut raw = [0; 12];
-    raw[0] = (u32::from(format) << 23) | (u32::from(failed) << 16);
+    raw[0] = (u32::from(format) << 23) | (u32::from(failed) << 16) | (1 << 15);
     raw[2] = u32::from(wlan) << 16;
     raw[3] = u32::from(pid) << 24;
     Status::decode(raw)

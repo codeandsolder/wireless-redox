@@ -427,6 +427,21 @@ impl<S: Storage> Pool<S> {
         epoch: Epoch,
         release: Release,
     ) -> Result<FirmwareProgress<S::Owner>, Error> {
+        self.firmware_free_observed(epoch, release, |_| {})
+    }
+
+    /// Apply a terminal indication and inspect the original owner exactly
+    /// once, before it can leave the pool. Unknown and duplicate indications
+    /// never invoke the observer, including when WFDMA completed first.
+    ///
+    /// # Errors
+    /// Same ownership errors as `firmware_free`.
+    pub fn firmware_free_observed(
+        &mut self,
+        epoch: Epoch,
+        release: Release,
+        observe: impl FnOnce(&S::Owner),
+    ) -> Result<FirmwareProgress<S::Owner>, Error> {
         if self.draining {
             return Err(Error::Inactive);
         }
@@ -439,10 +454,13 @@ impl<S: Storage> Pool<S> {
         match &mut slot.0 {
             State::Free { .. } => return Ok(FirmwareProgress::Unknown),
             State::Prepared { .. } => return Err(Error::NotPublished),
-            State::Published { firmware, .. } => {
+            State::Published {
+                owner, firmware, ..
+            } => {
                 if firmware.is_some() {
                     return Ok(FirmwareProgress::Duplicate);
                 }
+                observe(owner);
                 *firmware = Some(release);
             }
         }
