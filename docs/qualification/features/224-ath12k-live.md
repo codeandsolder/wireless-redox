@@ -447,3 +447,70 @@ Validation at d8952a78: 140 focused checks (1 library, 108 CE owner,
 Both AArch64 objects compiled: 768 crate and 1178 adapter functions,
 the same four existing stack violations and no new ones.
 SnapshotBinding::observe 432 B; validate_snapshot_counter 80 B.
+
+## 2026-12-10 — QSDK13 contract and actual native controller
+
+Recovered the previous checkpoint 6e926177 after the coordinator
+removed its expired worktree/remote ref. Clean merge onto current
+campaign base 45e2c335; new checkpoint 5c20ca3b preserved the history.
+
+Reuse #254's independent QSDK13 firmware API acquisition (pinned
+d6cea55b254ce1d500d7c44b569825b5af2ec6fe; Acer
+/home/jan/firmware/wave7/research/20261210-dbr-sounding).
+htt.h SHA256 a796ed3e9c9cd4d3c377ed244b705a9f621238a4cd994e707c81434c5dc38
+lines 21048..21134 and host-cmn dp_types.h:4048
+confirm PDEV bits 8..9, chip bits 10..11, reserved bits 12..15,
+frequency 16..31, low/high offset order, sub-us tick offset,
+compensation wire extent and 22-bit compensation period in us
+(nominal documented units; live compensation not yet qualified).
+The old three-bit extraction incorrectly promoted reserved bit12
+into the chip identity. Corrected and tested all 64 combinations
+of four chip IDs and 16 reserved nibbles, preserving raw words.
+Binding rejects chip index >=4. Public host consumer dp_htt.c and
+dp_main.c:9123 confirm low-first unsigned storage/getter, not proof
+of offset sign or sub-us application across all physical epochs.
+
+wmi_unified.h SHA256
+7b12309fd029e6ae66c66ff7863cb23e7f1a76de797f20e22f6db656482e7651
+lines 32666..32755 names the two trailing command words period(ms)
+and flags (periodic-only; action4 still zeroes both). Event fields
++28 tsf_id_valid, +40/+44 WLAN global TSF low/high, +56 use_tqm_timer.
+The public union names mode1 UL delay (legacy mac_id_valid);
+the exact examined WBE producers emit mode1 through their automatic
+TSF report routine. Do not equate public mode name with capture
+freshness or a packet boundary. Original full words preserved.
+
+Exact explicit producer writes tsf_id_valid = 1 iff TSF selector <=1
+and the associated context exists (e.g. stock PD2 d02bafdc..d02bb000).
+Mode1 WBE producers b027924c..b0279264 and d029a588..d029a5a0
+write VDEV, MAC, mode1, TSF/QTimer low words and zero highs,
+but do not write tsf_id or tsf_id_valid. Independent explicit route
+requires validity word exactly1 and matching TSF+MAC; automatic
+route matches only its original MAC and VDEV under independent
+clock qualification, never the uninitialized explicit selectors.
+No mode crossover. WLAN-global raw words and use_tqm_timer now
+named accessors; neither treated as valid or initialized by default.
+Synthetic tests use distinct route variants and vary every original
+selector/validity field, retaining uninitialized words for diagnostics.
+
+Native kernel htc::Controller::prepare_clock_snapshot maps the
+checked transport action4 frame via the already negotiated WMI pipe,
+original admission/credit reservation, outside-lock streaming DMA
+mapping and finish_mapping. Pending has no lifecycle ticket;
+original Controller::publish/cancel retain CE transaction semantics
+and the transport's publication-time revalidation. No timeout,
+request matching or new transport. The #355 composition can consume
+this method directly and route MloOffset/ClockSnapshot informational
+events; it must not treat a received event as an ACK. Existing CE
+behavior tests cover publish/rollback/foreign VDEV and credits.
+Persistent shared probe belongs to #263/#355; a temporary retained
+function pointer in our isolated worktree instantiates the exact
+controller for codegen, reverted after the build.
+142 focused host checks (1 library, 108 CE, 26 clock, 7 HTT) and
+strict Clippy passed after selector changes.
+Actual AArch64 at 2ccf28cf: both exact-kernel objects compiled,
+769 crate and 1180 adapter functions; unchanged four baseline stack
+violations only. Explicit instantiated Controller::prepare_clock_snapshot
+672 B, SnapshotBinding::observe 432 B, validate_snapshot_counter 80 B.
+Temporary probe pointer reverted. Old checkpoint 6e926177 verified
+reachable from remote archive/campaign-checkpoints; no lost work.
