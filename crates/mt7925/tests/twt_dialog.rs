@@ -2719,6 +2719,45 @@ fn early_setup_acceptance_reserves_peer_flow_but_not_firmware_installation() -> 
 }
 
 #[test]
+fn native_setup_rejects_an_unrelated_teardown_receipt() -> TestResult {
+    use twt_dialog::management::HostPacket;
+    use wireless_mt7925::management_tx::Slot as NativeSlot;
+
+    let (registry, interface, peer, mut authority) = fixture()?;
+    let pending = setup(&mut authority, SCOPE, 1, SUPPORT)?;
+    let id = pending.ticket.id();
+    let binding = checked(Binding::new(&authority, id, &registry, peer, SCOPE))?;
+    let (_, mut dialog) = checked(dialogue(
+        &registry,
+        peer,
+        &mut authority,
+        binding,
+        pending.ticket,
+        Mode::Suggest,
+    ))?;
+    let (station, route) = exchange::connected(&registry, interface, peer)?;
+    assert_eq!(route, dialog.route());
+    let mut frame = [0; 24 + wire::SETUP_LEN];
+    checked(dialog.write_frame(&mut frame))?;
+    let mut native = NativeSlot::default();
+    let teardown = checked(wire::teardown(Flow::Individual(1)))?;
+    let mut other = [0; 27];
+    other[..24].copy_from_slice(&frame[..24]);
+    other[24..].copy_from_slice(&teardown);
+    let unrelated = checked(native.reserve_action(route, &station, None, &teardown, &other))?;
+    {
+        let host = HostPacket::Setup(&mut dialog);
+        assert_eq!(
+            host.bind(&mut authority, &unrelated, &other),
+            Err(Error::Stale)
+        );
+    }
+    checked(native.finish(unrelated, false))?;
+
+    Ok(())
+}
+
+#[test]
 fn actual_native_management_receipt_owns_setup_until_original_terminal_join() -> TestResult {
     use twt_dialog::management::HostPacket;
     use wireless_mt7925::management_tx::Slot as NativeSlot;
@@ -2741,20 +2780,6 @@ fn actual_native_management_receipt_owns_setup_until_original_terminal_join() ->
     let mut frame = [0; 24 + wire::SETUP_LEN];
     checked(dialog.write_frame(&mut frame))?;
     let mut native = NativeSlot::default();
-    let teardown = checked(wire::teardown(Flow::Individual(1)))?;
-    let mut other = [0; 27];
-    other[..24].copy_from_slice(&frame[..24]);
-    other[24..].copy_from_slice(&teardown);
-    let unrelated = checked(native.reserve_action(route, &station, None, &teardown, &other))?;
-    {
-        let host = HostPacket::Setup(&mut dialog);
-        assert_eq!(
-            host.bind(&mut authority, &unrelated, &other),
-            Err(Error::Stale)
-        );
-    }
-    checked(native.finish(unrelated, false))?;
-
     let original = checked(native.reserve_action(route, &station, None, &body, &frame))?;
     {
         let mut host = HostPacket::Setup(&mut dialog);
