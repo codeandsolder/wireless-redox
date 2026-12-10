@@ -5,7 +5,7 @@
 
 use core::{num::NonZeroU64, pin::Pin, ptr::NonNull};
 use kernel::{
-    driver, platform,
+    driver,
     prelude::*,
     sync::{Arc, Mutex},
 };
@@ -547,15 +547,14 @@ impl<F: Frontend<Published, RequestBuffer>, G> RadioRegistration<F, G> {
     }
 }
 
-type PlatformRegistration<B> =
-    Pin<KBox<driver::Registration<platform::Adapter<ath12k_production::Driver<B>>>>>;
+type PlatformRegistration<B> = Pin<KBox<driver::Registration<ath12k_production::Adapter<B>>>>;
 
 /// Original common family handles for the concrete Wave7 frontend.
 pub(crate) type Family<F> = family::Handles<Published, F, super::regdb::Global>;
 
 /// Real Linux platform driver registration. The caller must supply the
-/// concrete qualified Frontend; this cannot instantiate a diagnostic or
-/// a success-valued stand-in physical fence.
+/// concrete qualified Frontend; a cold-boot lifetime may only retain,
+/// never manufacture a successful physical fence.
 ///
 /// # Safety
 /// Called once per module after the real family and notifier are published
@@ -564,7 +563,12 @@ pub(crate) unsafe fn register_platform<B: ath12k_production::Frontend>(
     module: &'static ThisModule,
 ) -> Result<PlatformRegistration<B>> {
     // SAFETY: caller supplies the one module lifetime.
-    unsafe { ath12k_production::register(kernel::c_str!("wireless_ath12k_native"), module) }
+    let name = if B::COLD_BOOT_ONLY {
+        kernel::c_str!("wireless_ath12k_coldboot_native")
+    } else {
+        kernel::c_str!("wireless_ath12k_native")
+    };
+    unsafe { ath12k_production::register(name, module) }
 }
 
 /// Per-member upper owners. The common boot control captures the original

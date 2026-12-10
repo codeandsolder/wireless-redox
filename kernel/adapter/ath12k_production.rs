@@ -10,11 +10,12 @@ use kernel::{
     driver, of, platform,
     prelude::*,
     sync::{Arc, Mutex, lock::Lock},
+    types::Opaque,
     workqueue::{self, DelayedWork, WorkItem},
 };
 use wireless_ath12k::{
     platform_group::{Binding, BindingPhase, Bindings, BootProgress, Topology},
-    platform_lifecycle::{Admission, Inventory, MAX_DEVICES, Phase, StartupFailure},
+    platform_lifecycle::{Admission, GroupShutdown, Inventory, MAX_DEVICES, Phase, StartupFailure},
     transport::BootIdentity,
 };
 
@@ -94,6 +95,9 @@ pub(crate) unsafe trait Frontend: Send + 'static {
     type Platform: recovery::Platform + Send + 'static;
     type Upper: recovery::GroupUpper + Send + 'static;
     type Persistent: Send + 'static;
+
+    /// A separately admitted diagnostic image never retires exposed DMA.
+    const COLD_BOOT_ONLY: bool;
 
     /// Reject a topology outside this frontend's independently qualified
     /// physical retirement domain, before acquiring any original member.
@@ -177,6 +181,9 @@ impl<F: Frontend> State<F> {
         if self.bindings.phase() != BindingPhase::Closing {
             return Ok(());
         }
+        if F::COLD_BOOT_ONLY {
+            return self.park_cold_boot();
+        }
         // Private assembly has never published anything.
         self.pending = None;
         // Before firmware ingress opens, join only the original preboot
@@ -210,11 +217,37 @@ impl<F: Frontend> State<F> {
         self.bindings.finish(false).map_err(|_| EIO)
     }
 
+    /// Close and join original software producers, but never attempt
+    /// firmware shutdown, DMA drainage, release or a successor in this
+    /// diagnostic lifetime. Even incomplete retention stays in the registry.
+    fn park_cold_boot(&mut self) -> Result {
+        if let Some(group) = self.group.as_mut() {
+            if !group.is_private() {
+                while group.phase() != Phase::GroupShutdown(GroupShutdown::HaltPoweredDma) {
+                    match group.advance() {
+                        Ok(Some(_)) => (),
+                        Ok(None) => break,
+                        Err(failure) => {
+                            pr_err!("ath12k cold-boot software park incomplete: {:?}\n", failure);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        self.bindings.finish(true).map_err(|_| EIO)?;
+        pr_err!("ath12k cold-boot epoch retained until full power removal\n");
+        Err(EBUSY)
+    }
+
     /// Reacquire only original still-bound devices, after complete physical
     /// retirement. Peer and persistent upper authorities survive; boot-local
     /// owners are fresh.
     #[inline(never)]
     fn restart(&mut self) -> Result<Inventory> {
+        if F::COLD_BOOT_ONLY {
+            return Err(ENOTSUPP);
+        }
         let (proof, peers) = {
             let (proof, shared) = self
                 .group
@@ -315,7 +348,7 @@ impl<F: Frontend> Signal<F> {
         let Some(progress) = gate.progress.as_mut() else {
             return;
         };
-        if progress.invalidate(boot, recover) == Ok(true) {
+        if progress.invalidate(boot, recover && !F::COLD_BOOT_ONLY) == Ok(true) {
             gate.admission.close();
             let _ = workqueue::system().enqueue_delayed::<Arc<Worker<F>>, 0>(self.0.clone(), 0);
         }
@@ -528,6 +561,7 @@ trait Entry: Send + Sync {
     fn topology(&self) -> &Topology;
     fn admit(&self, acquire: &mut dyn FnMut() -> Result<KBox<PreparedMember>>) -> Result<Binding>;
     fn detach(&self, binding: Binding, abandon: bool) -> bool;
+    fn refuse_remove(&self);
 }
 
 struct EntryOwner<F: Frontend> {
@@ -549,6 +583,14 @@ impl<F: Frontend> Entry for EntryOwner<F> {
     }
     fn detach(&self, binding: Binding, abandon: bool) -> bool {
         self.worker.detach(binding, abandon)
+    }
+    fn refuse_remove(&self) {
+        let mut gate = self.worker.gate.lock();
+        gate.halt();
+        if gate.queue_open {
+            let _ =
+                workqueue::system().enqueue_delayed::<Arc<Worker<F>>, 0>(self.worker.clone(), 0);
+        }
     }
 }
 
@@ -681,6 +723,14 @@ impl<F: Frontend> platform::Driver for Driver<F> {
     }
 
     fn unbind(_pdev: &platform::Device<Core>, this: Pin<&Self>) {
+        if F::COLD_BOOT_ONLY {
+            // Linux would tear down devres and the DMA configuration after
+            // this callback returned. Do not return or consume the lease.
+            if let Some(lease) = this.lease.lock().as_ref() {
+                lease.entry.refuse_remove();
+            }
+            park_remove();
+        }
         let lease = this.lease.lock().take();
         if let Some(lease) = lease {
             lease.detach(false);
@@ -693,21 +743,62 @@ impl<F: Frontend> PinnedDrop for Driver<F> {
     fn drop(self: Pin<&mut Self>) {
         let lease = self.lease.lock().take();
         if let Some(lease) = lease {
+            if F::COLD_BOOT_ONLY {
+                lease.entry.refuse_remove();
+                core::mem::forget(lease);
+                park_remove();
+            }
             pr_err!("ath12k platform drvdata dropped without unbind\n");
             lease.detach(true);
         }
     }
 }
 
+/// An unexpected remove cannot be acknowledged by a diagnostic image.
+fn park_remove() -> ! {
+    pr_err!("ath12k cold-boot removal prohibited; full power removal required\n");
+    loop {
+        kernel::time::delay::fsleep(kernel::time::Delta::from_secs(1));
+    }
+}
+
+/// Preserve Linux's actual platform adapter and callbacks. The diagnostic
+/// registration suppresses sysfs bind/unbind before it becomes visible.
+pub(crate) struct Adapter<F: Frontend>(PhantomData<F>);
+
+// SAFETY: exactly the same pinned platform_driver is registered/unregistered
+// by the kernel platform adapter; only its pre-registration policy differs.
+unsafe impl<F: Frontend> driver::RegistrationOps for Adapter<F> {
+    type RegType = kernel::bindings::platform_driver;
+
+    unsafe fn register(
+        reg: &Opaque<Self::RegType>,
+        name: &'static CStr,
+        module: &'static ThisModule,
+    ) -> Result {
+        // SAFETY: registration owns the initialized, private driver object.
+        unsafe {
+            (*reg.get()).driver.suppress_bind_attrs = F::COLD_BOOT_ONLY;
+            <platform::Adapter<Driver<F>> as driver::RegistrationOps>::register(reg, name, module)
+        }
+    }
+
+    unsafe fn unregister(reg: &Opaque<Self::RegType>) {
+        // SAFETY: same object successfully registered by the adapter.
+        unsafe { <platform::Adapter<Driver<F>> as driver::RegistrationOps>::unregister(reg) }
+    }
+}
+
 /// Register the real Linux platform entry. The concrete production module
-/// must supply a qualified upper and physical fence, never a diagnostic.
+/// supplies either a qualified physical fence or an explicitly cold-boot
+/// lifetime whose exposed owners cannot be retired.
 ///
 /// # Safety
 /// Called once per module lifetime before any platform callback.
 pub(crate) unsafe fn register<F: Frontend>(
     name: &'static CStr,
     module: &'static ThisModule,
-) -> Result<Pin<KBox<driver::Registration<platform::Adapter<Driver<F>>>>>> {
+) -> Result<Pin<KBox<driver::Registration<Adapter<F>>>>> {
     // SAFETY: caller ensures unique initialization.
     unsafe { GROUPS.init() };
     Ok(KBox::pin_init(
