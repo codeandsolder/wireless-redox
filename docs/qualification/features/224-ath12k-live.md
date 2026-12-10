@@ -853,3 +853,54 @@ objects compiled; shared mac80211 448 functions/max 1744 B, ath12k
 416 B, native Mapping::sample_tqm_reference 96 B. No new stack
 violations; global gate still reports the same four baseline frames
 (three UL OFDMA, one RX skb). Temporary forced-codegen probe restored.
+
+## 2026-12-10 — live reference continuity and buffer occurrence resolver
+
+Recovered f8ace246 onto d570e969 in fe0bc4d8, retaining both original
+calibration-version and WMI snapshot event paths. 83a5c469 implements
+Counter::forward_window using bounded host elapsed time, relative rate,
+and signed endpoint residuals; outward interval scaling followed by
+integer count intersection. TqmReferenceTracker begins a fresh clock
+coordinate at the first raw count, extends later counts with explicit
+continuity constraints, rejects foreign boots, wrong resolution,
+overlapping brackets, expired gaps and ambiguous wraps. Duplicate
+reads and valid repeated counts retain the last independent continuity
+anchor; advancing that anchor could accumulate unbounded quantization
+slack. Original per-member 134s physical capture replay and multiwrap
+and repeated-count adversarial tests pass. No automatic reanchoring
+after failure or assumed oscillator/quantization policy.
+
+Runtime::sample_tqm_reference borrows the original HIF lifetime and
+resource locks, returns only copied hardware evidence. ReferenceWindow
+preallocates slots and pairwise scratch in process context and observes
+and fits without allocations or ownership locks. Persistent codegen
+probe 76c6f4de instantiates actual Owner::with_runtime sampling plus
+allocate/observe/fit; no independent HIF or timer owner.
+
+805efbf5 adds shared Counter::occurrence_window: intersect exact
+representable scaled counts with occurrence interval minus independent
+stamping residual. Arbitrary signed intervals, nonwrapping coordinate,
+rates and scales; enumeration oracle covers fractional tick periods.
+TqmBufferBinding verifies exact boot, ring, semantic mapping pair,
+scale and field; source age interval explicitly bounds all queue and
+delivery delay, and stamp residual retains phase and quantization.
+The scaled buffer period must divide the raw 32-bit reference period
+for the initial arbitrary raw reference epoch; otherwise an independent
+absolute coordinate is necessary. No inferred buffer lifetime, phase,
+transmitter or RF boundary. Original mixed capture replay uses explicit
+test-only 100ms age bound, 1024-us bins, and independently specified
+residual. Rejects ambiguous lifetime, foreign evidence, invalid scale
+and negative age. No hardware mutation.
+
+Final at 805efbf5: all 277 selected ath12k/mac80211/MT7925 host
+regression checks passed, strict Clippy clean. Exact-kernel AArch64
+objects compiled; shared mac80211 451 functions max1744 B, ath12k
+803 functions max1952 B, both pass. Adapter 1230 functions retains
+existing rx_skb::admit_packets 2208 B violation; three prior OFDMA
+violations resolved on newer main. Native sample96 B,
+ReferenceWindow allocate1152/observe1120/fit320 B,
+TqmReferenceBinding validate336/observe288 B, TqmBufferBinding
+observe352 B. No new stack violation. #259 typed PPDU remains
+separate pending validator repair (job 000000202); #355 composition
+must consume the original owner API. Native #311, physical WMI
+exchange, calibrated fractional phase and RX/PPDU boundaries remain.
