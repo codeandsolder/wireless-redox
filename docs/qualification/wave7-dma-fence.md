@@ -1627,3 +1627,16 @@ barrier. The original boot, original stock module parameters, all
 three running remoteprocs and original two-link AP were independently
 rechecked; lease released. This disproves output-local-idle before
 peer input closure as a valid unconditional dependency.
+
+### MLO gates-first stop: second negative physical result (2026-12-10)
+
+Exact source bec3ce7a, candidate SHA256
+b56b6333928f9d3bc3f547b2f8eec4ab3889c15d5a261b21bdc51869d5987034.
+Receipt wave7-fence-354-20261210-mlo-gates-first/cycle.txt SHA256
+9dcf260483b92b80aa448970876dadd021e1c575c771e52d4f04c944bb6d74c2.
+Output admission closed on both chips at poll zero. Input gates
+then cleared to zero but input busy remained 2/4 for 80 polls.
+All configured endpoints remained enabled (MISC 0x43), with
+zero valid words and zero FIFO occupancy. Aggregate idle unchanged.
+Original AP restored in the original boot, lease released.
+Thus input busy clearance cannot be required before local disable.

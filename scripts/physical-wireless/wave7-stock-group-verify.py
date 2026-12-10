@@ -127,7 +127,7 @@ def verify(receipt, mode):
     if mode == "mlo":
         stages = re.findall(r"wave7-group: mlo-stage stage=(\d+) ack=1 poll=(\d+) ns=(\d+)$",
                             logs, re.MULTILINE)
-        require([int(stage) for stage, _, _ in stages] == [1, 2, 3, 4], "MLO stages incomplete")
+        require([int(stage) for stage, _, _ in stages] == [1, 2, 3], "MLO stages incomplete")
         begin = rx
         for _, poll, timestamp in stages:
             timestamp = int(timestamp)

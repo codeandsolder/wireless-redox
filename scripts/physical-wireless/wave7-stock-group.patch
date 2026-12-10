@@ -21,7 +21,7 @@
  
  /* protected with ath12k_hw_group_mutex */
  static struct list_head ath12k_hw_group_list = LIST_HEAD_INIT(ath12k_hw_group_list);
-@@ -2199,6 +2206,910 @@
+@@ -2199,6 +2206,909 @@
  	}
  }
  
@@ -659,7 +659,7 @@
 +			return false;
 +		for (ring = 0; ring < 4; ring++) {
 +			bool configured = original[i][ring].r.high != 0;
-+			bool stopped = ring >= 2 ? stage >= 3 : stage >= 4;
++			bool stopped = stage >= 3;
 +
 +			if (!wave7_mlo_read(ab, ring, &s) ||
 +			    !wave7_mlo_same(&original[i][ring], &s))
@@ -676,7 +676,7 @@
 +				expected_in |= BIT(ring + 1);
 +		}
 +		if ((out & 0x600) != expected_out || (in & 6) != expected_in ||
-+		    (stage >= 2 && (busy & 6)))
++		    (stage >= 3 && (busy & 6)))
 +			return false;
 +	}
 +	return true;
@@ -714,7 +714,7 @@
 +		}
 +	if (!wave7_mlo_check(ag, original, 0))
 +		return false;
-+	for (stage = 1; stage <= 4; stage++) {
++	for (stage = 1; stage <= 3; stage++) {
 +		for (i = 0; i < 2; i++) {
 +			struct ath12k_base *ab = ag->ab[i];
 +			u32 reg = stage == 1 ? 0xa34030 : 0xa34018;
@@ -728,10 +728,9 @@
 +					return false;
 +				ath12k_hif_write32(ab, reg, word & ~mask);
 +			} else {
-+				unsigned int start = stage == 3 ? 2 : 0;
 +				struct wave7_mlo_sample sample;
 +
-+				for (ring = start; ring < start + 2; ring++) {
++				for (ring = 0; ring < 4; ring++) {
 +					if (!original[i][ring].r.high)
 +						continue;
 +					if (!wave7_mlo_read(ab, ring, &sample) ||
@@ -932,7 +931,7 @@
  void ath12k_core_hw_group_cleanup(struct ath12k_hw_group *ag)
  {
  	struct ath12k_base *ab;
-@@ -2215,6 +3126,12 @@
+@@ -2215,6 +3125,12 @@
  	}
  
  	set_bit(ATH12K_GROUP_FLAG_UNREGISTER, &ag->flags);
