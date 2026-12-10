@@ -71,6 +71,20 @@ impl Consumer {
 struct Retained {
     consumer: Consumer,
     flow: Flow,
+    binding: Binding,
+    queue_held: bool,
+}
+
+// A prevalidated change to the original class consumer's queue dependency.
+pub(crate) struct QueueHold<'a> {
+    retained: &'a mut Retained,
+    held: bool,
+}
+
+impl QueueHold<'_> {
+    pub(crate) const fn commit(self) {
+        self.retained.queue_held = self.held;
+    }
 }
 
 /// Caller-allocated consumer storage, with no second peer registry.
@@ -304,6 +318,8 @@ impl<S: DerefMut<Target = [ClassSlot]>, C: DerefMut<Target = [ConsumerSlot]>> Ta
         self.consumers[free].0 = Some(Retained {
             consumer,
             flow: entry.flow,
+            binding,
+            queue_held: false,
         });
         self.serial = serial.get();
         Ok(consumer)
@@ -320,6 +336,37 @@ impl<S: DerefMut<Target = [ClassSlot]>, C: DerefMut<Target = [ConsumerSlot]>> Ta
         Ok(self.classes[Self::index(consumer.class)?].submitted)
     }
 
+    pub(crate) fn retain_queue(
+        &mut self,
+        consumer: Consumer,
+        binding: Binding,
+    ) -> Result<QueueHold<'_>, Error> {
+        if !self.submitted(consumer)? {
+            return Err(Error::Busy);
+        }
+        let index = self.consumer_index(consumer)?;
+        let retained = self.consumers[index].0.as_mut().ok_or(Error::Identity)?;
+        if retained.binding != binding || retained.queue_held {
+            return Err(Error::Busy);
+        }
+        Ok(QueueHold {
+            retained,
+            held: true,
+        })
+    }
+
+    pub(crate) fn release_queue(&mut self, consumer: Consumer) -> Result<QueueHold<'_>, Error> {
+        let index = self.consumer_index(consumer)?;
+        let retained = self.consumers[index].0.as_mut().ok_or(Error::Identity)?;
+        if !retained.queue_held {
+            return Err(Error::Identity);
+        }
+        Ok(QueueHold {
+            retained,
+            held: false,
+        })
+    }
+
     /// Retire the exact original consumer after the actual queue-map and
     /// peer-latency obligations are definitively removed or fenced by their
     /// owners. A desired-only removal request is not sufficient.
@@ -329,6 +376,13 @@ impl<S: DerefMut<Target = [ClassSlot]>, C: DerefMut<Target = [ConsumerSlot]>> Ta
     pub fn retire_consumer(&mut self, consumer: Consumer) -> Result<(), Error> {
         self.active()?;
         let index = self.consumer_index(consumer)?;
+        if self.consumers[index]
+            .0
+            .as_ref()
+            .is_some_and(|r| r.queue_held)
+        {
+            return Err(Error::Busy);
+        }
         self.consumers[index].0 = None;
         self.clear_unused(consumer.class)
     }

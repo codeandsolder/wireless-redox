@@ -87,16 +87,20 @@ pub fn admit(binding: Binding) -> Test<(Owner, Operation)> {
 }
 
 pub fn request(owner: &mut Owner, binding: Binding) -> Test<Operation> {
+    request_for(owner, binding, 5, 128)
+}
+
+pub fn request_for(owner: &mut Owner, binding: Binding, tid: u8, class: u32) -> Test<Operation> {
     let flow = Flow {
         interface: binding.interface,
         peer: binding.peer,
-        tid: Tid::new(5).ok_or("TID")?,
+        tid: Tid::new(tid).ok_or("TID")?,
     };
     check(owner.request(
         flow,
         target()?,
         Delegation::Firmware {
-            class: id(128)?.shared(),
+            class: id(class)?.shared(),
         },
         Observation {
             resource: RESOURCE,

@@ -270,6 +270,7 @@ struct Link {
     delete_ack: bool,
     associated: bool,
     sawf_latency: u8,
+    sawf_queues: bool,
     serial: u64,
     pending: Option<Pending>,
 }
@@ -1119,6 +1120,7 @@ impl<'a> Registry<'a> {
             delete_ack: false,
             associated: false,
             sawf_latency: 0,
+            sawf_queues: false,
             serial: 0,
             pending: None,
         });
@@ -1312,7 +1314,7 @@ impl<'a> Registry<'a> {
         if !matches!(link.phase, Phase::Mapped | Phase::Live) || station.deleting {
             return Err(Error::WrongPhase);
         }
-        if link.pending.is_some() || link.sawf_latency != 0 {
+        if link.pending.is_some() || (link.sawf_latency != 0 || link.sawf_queues) {
             return Err(Error::Busy);
         }
         let dependencies = self.association_dependencies(link, station, parameters)?;
@@ -1707,6 +1709,38 @@ impl<'a> Registry<'a> {
         Ok(())
     }
 
+    pub(crate) fn retain_sawf_queues(
+        &mut self,
+        route: Resolved,
+        revision: u64,
+    ) -> Result<(), Error> {
+        if self.live_link(route.link)? != route
+            || self.tx_revision(route.link)? != revision
+            || !self.associated(route.link)?
+        {
+            return Err(Error::WrongPhase);
+        }
+        let link = self.link_mut(route.link)?;
+        if link.sawf_queues {
+            return Err(Error::Busy);
+        }
+        link.sawf_queues = true;
+        Ok(())
+    }
+
+    pub(crate) fn release_sawf_queues(
+        &mut self,
+        route: Resolved,
+        revision: u64,
+    ) -> Result<(), Error> {
+        let link = self.link_mut(route.link)?;
+        if link.serial != revision || !link.sawf_queues {
+            return Err(Error::WrongOperation);
+        }
+        link.sawf_queues = false;
+        Ok(())
+    }
+
     pub(crate) fn retain_sawf_latency(
         &mut self,
         route: Resolved,
@@ -1948,7 +1982,10 @@ impl<'a> Registry<'a> {
         };
         for slot in slots.iter().flatten() {
             let link = self.links[index(*slot)].0.ok_or(Error::UnknownLink)?;
-            if link.phase != Phase::Live || link.sawf_latency != 0 || !self.associated(link.id)? {
+            if link.phase != Phase::Live
+                || (link.sawf_latency != 0 || link.sawf_queues)
+                || !self.associated(link.id)?
+            {
                 return Err(Error::Busy);
             }
             if link.serial == u64::MAX {
@@ -2228,7 +2265,7 @@ impl<'a> Registry<'a> {
             return Err(Error::WrongPhase);
         }
         if link.pending.is_some()
-            || link.sawf_latency != 0
+            || (link.sawf_latency != 0 || link.sawf_queues)
             || self.partner_referenced(station, link.spec.hardware_link)
         {
             return Err(Error::Busy);
@@ -2331,7 +2368,7 @@ impl<'a> Registry<'a> {
     pub fn retire_link_drained(&mut self, id: LinkId) -> Result<(), Error> {
         let link = *self.link(id)?;
         if link.pending.is_some()
-            || link.sawf_latency != 0
+            || (link.sawf_latency != 0 || link.sawf_queues)
             || (link.phase != Phase::Reserved
                 && !(link.phase == Phase::Unmapped && link.delete_ack))
         {
@@ -2441,7 +2478,7 @@ impl<'a> Registry<'a> {
                 self.links[index(*slot)]
                     .0
                     .as_ref()
-                    .is_some_and(|link| link.sawf_latency != 0)
+                    .is_some_and(|link| link.sawf_latency != 0 || link.sawf_queues)
             })
         {
             return Err(Error::Busy);

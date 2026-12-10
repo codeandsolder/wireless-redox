@@ -8,7 +8,7 @@ use kernel::{error::Error as KernelError, prelude::*};
 use wireless_ath12k::{
     htc_ingress,
     platform_lifecycle::DevicesDrained,
-    sawf::{self, class_owner, peer_owner},
+    sawf::{self, class_owner, peer_owner, queue_owner},
     transport::{self, RetirementError},
 };
 use wireless_mac80211::service_policy::{
@@ -23,6 +23,7 @@ pub(crate) enum Error {
     Kernel(KernelError),
     Class(class_owner::Error),
     Latency(peer_owner::Error),
+    Queue(queue_owner::Error),
     Ingress(htc_ingress::Error),
     Publish(htc::PublishError),
     Retirement(transport::Error),
@@ -34,6 +35,7 @@ impl core::fmt::Debug for Error {
             Self::Kernel(e) => f.debug_tuple("Kernel").field(e).finish(),
             Self::Class(e) => f.debug_tuple("Class").field(e).finish(),
             Self::Latency(e) => f.debug_tuple("Latency").field(e).finish(),
+            Self::Queue(e) => f.debug_tuple("Queue").field(e).finish(),
             Self::Ingress(e) => f.debug_tuple("Ingress").field(e).finish(),
             Self::Publish(e) => f.debug_tuple("Publish").field(e).finish(),
             Self::Retirement(e) => f.debug_tuple("Retirement").field(e).finish(),
@@ -422,6 +424,243 @@ impl LatencyOwner {
 
     pub(crate) fn retire_fenced(&mut self, proof: &DevicesDrained<'_>) -> Result<()> {
         self.table.retire_fenced(proof).map_err(Error::Latency)?;
+        self.pending = None;
+        self.unmapped = None;
+        Ok(())
+    }
+}
+
+type QueueTable = queue_owner::Table<KVVec<queue_owner::PeerSlot>>;
+
+/// Boot-owned peer-wide default queue programming. Original class and
+/// registry dependencies remain retained until a complete correlated report.
+#[must_use = "retain through the original queue effects and producer fence"]
+pub(crate) struct QueueOwner {
+    peers: peer_group::Group,
+    table: QueueTable,
+    pending: Option<htc::Pending>,
+    unmapped: Option<RetirementError>,
+}
+
+impl QueueOwner {
+    #[inline(never)]
+    pub(crate) fn new<P: htc::Protocol>(
+        runtime: &Runtime<'_, P>,
+        identity: NonZeroU64,
+        profile: queue_owner::Profile,
+        peer_count: usize,
+    ) -> Result<Self> {
+        let controller = runtime.controller;
+        let peers = controller.peers().clone();
+        let radio = controller
+            .radio_ready()
+            .map_err(Error::Ingress)?
+            .ok_or(Error::Queue(queue_owner::Error::Identity))?
+            .radio();
+        if radio.boot != profile.qualification.boot
+            || controller.boot() != profile.qualification.boot
+            || !peers.contains(profile.qualification.boot)
+        {
+            return Err(Error::Queue(queue_owner::Error::Identity));
+        }
+        let table = QueueTable::new(identity, profile, peers.inventory(), slots(peer_count)?)
+            .map_err(Error::Queue)?;
+        Ok(Self {
+            peers,
+            table,
+            pending: None,
+            unmapped: None,
+        })
+    }
+
+    fn check_runtime<P: htc::Protocol>(&self, runtime: &Runtime<'_, P>) -> Result<()> {
+        if runtime.controller.boot() != self.table.boot()
+            || !self.peers.same_group(runtime.controller.peers())
+        {
+            return Err(Error::Queue(queue_owner::Error::Identity));
+        }
+        Ok(())
+    }
+
+    fn check_classes(&self, classes: &Owner) -> Result<()> {
+        if classes.table.boot() != self.table.boot() || !self.peers.same_group(&classes.peers) {
+            return Err(Error::Queue(queue_owner::Error::Identity));
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    pub(crate) fn begin<A: DerefMut<Target = [Slot]>>(
+        &mut self,
+        classes: &mut Owner,
+        authority: &Authority<A>,
+        binding: sawf::Binding,
+        operation: Operation,
+        consumer: class_owner::Consumer,
+    ) -> Result<queue_owner::State> {
+        self.check_classes(classes)?;
+        self.peers.with_peers(|peers| {
+            self.table
+                .begin(
+                    authority,
+                    &mut classes.table,
+                    peers.ok_or(Error::Queue(queue_owner::Error::Identity))?,
+                    binding,
+                    operation,
+                    consumer,
+                )
+                .map_err(Error::Queue)
+        })
+    }
+
+    #[inline(never)]
+    pub(crate) fn prepare<P, A>(
+        &mut self,
+        runtime: &Runtime<'_, P>,
+        authority: &Authority<A>,
+        binding: sawf::Binding,
+    ) -> Result<queue_owner::Ticket>
+    where
+        P: htc::Protocol,
+        A: DerefMut<Target = [Slot]>,
+    {
+        self.check_runtime(runtime)?;
+        if self.pending.is_some() || self.unmapped.is_some() {
+            return Err(Error::Queue(queue_owner::Error::Busy));
+        }
+        match runtime
+            .controller
+            .prepare_sawf_queue(&mut self.table, authority, binding)
+        {
+            Ok(pending) => {
+                let ticket = pending.ticket();
+                self.pending = Some(pending);
+                let Some(htc::Ticket::SawfQueue(ticket)) = ticket else {
+                    return Err(Error::Queue(queue_owner::Error::Identity));
+                };
+                Ok(ticket)
+            }
+            Err(htc::PrepareError::Ingress(error)) => Err(Error::Ingress(error)),
+            Err(htc::PrepareError::Mapping {
+                reason, retirement, ..
+            }) => {
+                self.unmapped = retirement;
+                Err(Error::Kernel(reason))
+            }
+        }
+    }
+
+    #[inline(never)]
+    pub(crate) fn publish<P, A>(
+        &mut self,
+        runtime: &Runtime<'_, P>,
+        authority: &Authority<A>,
+    ) -> Result<bool>
+    where
+        P: htc::Protocol,
+        A: DerefMut<Target = [Slot]>,
+    {
+        self.check_runtime(runtime)?;
+        let pending = self
+            .pending
+            .as_mut()
+            .ok_or(Error::Queue(queue_owner::Error::Identity))?;
+        let published = runtime
+            .controller
+            .publish_sawf_queue(runtime.hif, pending, &mut self.table, authority)
+            .map_err(Error::Publish)?;
+        if published {
+            self.pending = None;
+        }
+        Ok(published)
+    }
+
+    #[inline(never)]
+    pub(crate) fn cancel<P: htc::Protocol>(&mut self, runtime: &Runtime<'_, P>) -> Result<()> {
+        self.check_runtime(runtime)?;
+        if let Some(retirement) = self.unmapped.take() {
+            if let Err(failed) = runtime
+                .controller
+                .cancel_sawf_queue_unmapped(&mut self.table, retirement.reservation)
+            {
+                let reason = failed.reason;
+                self.unmapped = Some(failed);
+                return Err(Error::Retirement(reason));
+            }
+        }
+        if let Some(pending) = self.pending.as_mut() {
+            runtime
+                .controller
+                .cancel_sawf_queue(pending, &mut self.table)
+                .map_err(Error::Publish)?;
+            self.pending = None;
+        }
+        Ok(())
+    }
+
+    /// Consume only the original ingress-stamped Event::SawfQueue value
+    /// through the upper serialized policy owner.
+    #[inline(never)]
+    pub(crate) fn observe<A: DerefMut<Target = [Slot]>>(
+        &mut self,
+        classes: &mut Owner,
+        authority: &Authority<A>,
+        observation: queue_owner::Observation,
+    ) -> Result<queue_owner::State> {
+        self.check_classes(classes)?;
+        self.peers.with_peers(|peers| {
+            self.table
+                .observe(
+                    authority,
+                    &mut classes.table,
+                    peers.ok_or(Error::Queue(queue_owner::Error::Identity))?,
+                    observation,
+                )
+                .map_err(Error::Queue)
+        })
+    }
+
+    pub(crate) fn state(&self, binding: sawf::Binding) -> queue_owner::State {
+        self.table.state(binding)
+    }
+
+    pub(crate) fn mapped(
+        &self,
+        binding: sawf::Binding,
+        tid: wireless_ieee80211::qos::Tid,
+        policy: PolicyTicket,
+    ) -> Option<sawf::ClassId> {
+        self.peers
+            .with_peers(|peers| self.table.mapped(peers?, binding, tid, policy))
+    }
+
+    pub(crate) fn abandon_unmapped(
+        &mut self,
+        classes: &mut Owner,
+        binding: sawf::Binding,
+    ) -> Result<()> {
+        self.check_classes(classes)?;
+        self.peers.with_peers(|peers| {
+            self.table
+                .abandon_unmapped(
+                    &mut classes.table,
+                    peers.ok_or(Error::Queue(queue_owner::Error::Identity))?,
+                    binding,
+                )
+                .map_err(Error::Queue)
+        })
+    }
+
+    pub(crate) fn uncertain(&mut self, binding: sawf::Binding) -> Result<()> {
+        self.table.uncertain(binding).map_err(Error::Queue)
+    }
+
+    pub(crate) fn close(&mut self) {
+        self.table.close();
+    }
+
+    pub(crate) fn retire_fenced(&mut self, proof: &DevicesDrained<'_>) -> Result<()> {
+        self.table.retire_fenced(proof).map_err(Error::Queue)?;
         self.pending = None;
         self.unmapped = None;
         Ok(())

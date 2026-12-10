@@ -199,6 +199,13 @@ pub enum Event {
         /// Transmit pipe to poll when the notification used HTC.
         poll_tx_pipe: Option<u8>,
     },
+    /// Original stamped SAWF report, not a guessed shared policy receipt.
+    SawfQueue {
+        /// Exact original report and ingress boundary.
+        observation: crate::sawf::queue_owner::Observation,
+        /// Transmit pipe to poll for HTC delivery.
+        poll_tx_pipe: Option<u8>,
+    },
     /// Raw HTT payload extent within the returned packet.
     RawHtt(Extent),
     /// Frame consumed without further protocol dispatch.
@@ -300,6 +307,13 @@ impl Event {
                 poll_tx_pipe,
             } => Self::Peer {
                 receipt,
+                poll_tx_pipe,
+            },
+            Inbound::SawfQueue {
+                observation,
+                poll_tx_pipe,
+            } => Self::SawfQueue {
+                observation,
                 poll_tx_pipe,
             },
             Inbound::RawHtt(payload) => Self::RawHtt(Extent::new(0, payload.len())),
@@ -650,6 +664,28 @@ impl<S: core::ops::DerefMut<Target = TransportSlot>> Ingress<S> {
     {
         match self.transport.get_mut() {
             Some(transport) => transport.cancel_sawf_latency(owner, reservation, peers),
+            None => Err(RetirementError {
+                reason: transport::Error::ControlState,
+                reservation,
+            }),
+        }
+    }
+
+    /// Retire the original peer-wide queue and HTC reservations after
+    /// mapping failure or closure.
+    ///
+    /// # Errors
+    /// Returns the original reservation when either owner rejects retirement.
+    pub fn cancel_sawf_queue<K>(
+        &mut self,
+        owner: &mut crate::sawf::queue_owner::Table<K>,
+        reservation: Reservation,
+    ) -> Result<(), RetirementError>
+    where
+        K: core::ops::DerefMut<Target = [crate::sawf::queue_owner::PeerSlot]>,
+    {
+        match self.transport.get_mut() {
+            Some(transport) => transport.cancel_sawf_queue(owner, reservation),
             None => Err(RetirementError {
                 reason: transport::Error::ControlState,
                 reservation,

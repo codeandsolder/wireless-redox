@@ -5583,3 +5583,446 @@ fn sawf_relative_latency_owns_exact_peer_and_shared_attempt_until_actual_effect(
         Ok(())
     })
 }
+
+type SawfQueues =
+    wireless_ath12k::sawf::queue_owner::Table<Vec<wireless_ath12k::sawf::queue_owner::PeerSlot>>;
+
+fn sawf_queues(
+    local: bool,
+    ordered: bool,
+) -> Result<SawfQueues, wireless_ath12k::sawf::queue_owner::Error> {
+    use wireless_ath12k::{
+        platform_lifecycle::{Inventory, MAX_DEVICES},
+        sawf::queue_owner::{Error, PeerSlot, Profile, Table},
+    };
+    let mut boots = [None; MAX_DEVICES];
+    boots[0] = Some(PIPE.boot);
+    Table::new(
+        NonZeroU64::MIN,
+        Profile {
+            qualification: sawf_fixture::qualification(PIPE.boot).map_err(|_| Error::Identity)?,
+            ordered_report: ordered,
+            class_local_mutation: local,
+        },
+        Inventory::new(&boots).map_err(|_| Error::Identity)?,
+        (0..4).map(|_| PeerSlot::default()).collect(),
+    )
+}
+
+fn install_sawf_class(
+    transport: &mut Transport,
+    peers: &mut wireless_ath12k::peer::Registry<'_>,
+    table: &mut sawf_fixture::ClassTable,
+    binding: wireless_ath12k::sawf::Binding,
+    authority: &sawf_fixture::Owner,
+    op: wireless_mac80211::service_policy::Operation,
+) -> Result<wireless_ath12k::sawf::class_owner::Consumer, String> {
+    let consumer = check(table.attach(
+        peers,
+        binding,
+        sawf_fixture::entry(authority, op)?,
+        wireless_ath12k::sawf::Extras::default(),
+    ))?;
+    let frame =
+        check(transport.prepare_sawf_class(table, consumer.class()))?.ok_or("class frame")?;
+    let ticket = frame.ticket();
+    let length = check(u16::try_from(frame.bytes().len()))?;
+    let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+    let mut tx = check(Tx::new(&mut Some((
+        initialize(HTC_PIPE)?.tx.ok_or("source")?,
+        Backend::default(),
+        &mut slots,
+    ))))?;
+    let mut pending = [Some(ce_owner::HtcSend {
+        buffer: buffer(1, length)?.ok_or("buffer")?,
+        reservation: frame.into_reservation(),
+    })];
+    let result = check(transport.publish_sawf_class(table, ticket, |transport| {
+        tx.submit_htc(HTC_PIPE, transport, &mut pending, Some(peers))
+    }))?;
+    assert_eq!(check(result)?, 1);
+    Ok(consumer)
+}
+
+fn publish_sawf_queue(
+    transport: &mut Transport,
+    peers: &mut wireless_ath12k::peer::Registry<'_>,
+    queues: &mut SawfQueues,
+    authority: &sawf_fixture::Owner,
+    frame: transport::SawfQueueFrame,
+) -> Result<(), String> {
+    let ticket = frame.ticket();
+    let length = check(u16::try_from(frame.bytes().len()))?;
+    let backend = Backend::default();
+    let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+    let mut tx = tx_ring(backend.clone(), &mut slots)?;
+    let mut pending = [Some(ce_owner::HtcSend {
+        buffer: buffer(1, length)?.ok_or("buffer")?,
+        reservation: frame.into_reservation(),
+    })];
+    assert!(
+        tx.submit_htc(TX_PIPE, transport, &mut pending, Some(peers))
+            .is_err()
+    );
+    backend.0.borrow_mut().fail_at = Some(0);
+    let failed = check(transport.publish_sawf_queue(
+        queues,
+        authority,
+        peers,
+        ticket,
+        |transport, peers| tx.submit_htc(TX_PIPE, transport, &mut pending, Some(peers)),
+    ))?;
+    assert_eq!(failed, Err(IoError::Io("write")));
+    backend.0.borrow_mut().fail_at = None;
+    let result = check(transport.publish_sawf_queue(
+        queues,
+        authority,
+        peers,
+        ticket,
+        |transport, peers| tx.submit_htc(TX_PIPE, transport, &mut pending, Some(peers)),
+    ))?;
+    assert_eq!(check(result)?, 1);
+    Ok(())
+}
+
+fn sawf_report(
+    transport: &mut Transport,
+    binding: wireless_ath12k::sawf::Binding,
+    records: &[(u8, u8)],
+) -> Result<wireless_ath12k::sawf::queue_owner::Observation, String> {
+    let [p0, p1] = binding.route.peer.peer.to_le_bytes();
+    let mut bytes = vec![0x2d, 0, p0, p1];
+    for &(tid, class) in records {
+        bytes.extend_from_slice(&[tid, class, 0, 0]);
+    }
+    let transport::Inbound::SawfQueue {
+        observation,
+        poll_tx_pipe: None,
+    } = check(transport.receive(PIPE.boot, 5, &bytes, None))?
+    else {
+        return Err("unqualified report route".into());
+    };
+    Ok(observation)
+}
+
+fn sawf_map_records(mapped: &[(u8, u8)]) -> [(u8, u8); 8] {
+    core::array::from_fn(|tid| {
+        let tid = u8::try_from(tid).unwrap_or_default();
+        (
+            tid,
+            mapped
+                .iter()
+                .find(|&(key, _)| *key == tid)
+                .map_or(255, |&(_, class)| class),
+        )
+    })
+}
+
+fn sawf_queue_step(
+    transport: &mut Transport,
+    peers: &mut wireless_ath12k::peer::Registry<'_>,
+    queues: &mut SawfQueues,
+    authority: &sawf_fixture::Owner,
+    binding: wireless_ath12k::sawf::Binding,
+    expected: &[u8],
+) -> Result<(), String> {
+    let frame = check(transport.prepare_sawf_queue(queues, authority, peers, binding))?;
+    assert_eq!(&frame.bytes()[8..], expected);
+    publish_sawf_queue(transport, peers, queues, authority, frame)
+}
+
+#[test]
+fn sawf_peer_queue_map_retains_classes_and_uses_full_ingress_reports() -> Result<(), String> {
+    use wireless_ath12k::sawf::{
+        class_owner,
+        queue_owner::{Error, State},
+    };
+    use wireless_ieee80211::qos::Tid;
+    use wireless_mac80211::service_policy::{Install, Removal};
+    with_peer_registry(|peers| {
+        let (mut transport, endpoint) = vdev_runtime()?;
+        let binding = sawf_associated_binding(&mut transport, peers, endpoint)?;
+        let [p0, p1] = binding.route.peer.peer.to_le_bytes();
+        let (mut authority, install) = sawf_fixture::admit(binding)?;
+        let other = sawf_fixture::request_for(&mut authority, binding, 6, 127)?;
+        let mut classes = sawf_fixture::class_table(NonZeroU64::MIN, PIPE.boot)?;
+        let first = install_sawf_class(
+            &mut transport,
+            peers,
+            &mut classes,
+            binding,
+            &authority,
+            install,
+        )?;
+        let second = install_sawf_class(
+            &mut transport,
+            peers,
+            &mut classes,
+            binding,
+            &authority,
+            other,
+        )?;
+        assert_eq!(sawf_queues(true, false).err(), Some(Error::Unsupported));
+        let mut queues = check(sawf_queues(true, true))?;
+        let htt = transport.service_endpoint(Service::HTT).ok_or("HTT")?;
+        for command in [0x1c, 0x1d, 0x1e] {
+            assert_eq!(
+                transport.prepare(htt, &[command, 0, p0, p1]).err(),
+                Some(transport::Error::ControlState)
+            );
+        }
+        let tid = Tid::new(5).ok_or("tid")?;
+        let tid2 = Tid::new(6).ok_or("tid")?;
+        let query = [0x1e, 255, p0, p1, 0, 0, 0, 0];
+        let empty = sawf_map_records(&[]);
+        assert_eq!(
+            check(queues.begin(&authority, &mut classes, peers, binding, install, first))?,
+            State::Baseline
+        );
+        assert_eq!(
+            classes.retire_consumer(first),
+            Err(class_owner::Error::Busy)
+        );
+        assert_eq!(
+            peers.begin_delete(binding.route.link),
+            Err(wireless_ath12k::peer::Error::Busy)
+        );
+        let frame = check(transport.prepare_sawf_queue(&mut queues, &authority, peers, binding))?;
+        assert_eq!(&frame.bytes()[8..], &query);
+        let reservation = transport
+            .cancel(frame.into_reservation(), Some(peers))
+            .err()
+            .ok_or("generic cancel")?
+            .reservation;
+        check(transport.cancel_sawf_queue(&mut queues, reservation))?;
+        assert_eq!(queues.state(binding), State::Baseline);
+        // Reports already received before the query must not become its
+        // response just because deferred processing happens later.
+        let early = sawf_report(&mut transport, binding, &empty)?;
+        sawf_queue_step(
+            &mut transport,
+            peers,
+            &mut queues,
+            &authority,
+            binding,
+            &query,
+        )?;
+        assert_eq!(
+            queues.observe(&authority, &mut classes, peers, early),
+            Err(Error::Identity)
+        );
+        let baseline = sawf_report(&mut transport, binding, &empty)?;
+        assert_eq!(
+            check(queues.observe(&authority, &mut classes, peers, baseline))?,
+            State::Change
+        );
+        sawf_queue_step(
+            &mut transport,
+            peers,
+            &mut queues,
+            &authority,
+            binding,
+            &[0x1c, 127, p0, p1],
+        )?;
+        assert_eq!(queues.state(binding), State::Query);
+        assert_eq!(queues.mapped(peers, binding, tid, install.ticket()), None);
+        sawf_queue_step(
+            &mut transport,
+            peers,
+            &mut queues,
+            &authority,
+            binding,
+            &query,
+        )?;
+        let mapped = sawf_map_records(&[(5, 127)]);
+        let report = sawf_report(&mut transport, binding, &mapped)?;
+        assert_eq!(
+            check(queues.observe(&authority, &mut classes, peers, report))?,
+            State::Observed
+        );
+        assert_eq!(
+            queues.mapped(peers, binding, tid, install.ticket()),
+            Some(first.class())
+        );
+        assert_eq!(sawf_fixture::entry(&authority, install)?.accepted, None);
+        check(authority.finish_install(
+            install,
+            Install::Accepted(sawf_fixture::target()?),
+            sawf_fixture::stamp(100_001),
+        ))?;
+
+        // Independently qualified class-local mutation permits another
+        // class without forgetting the first class's observed mapping.
+        assert_eq!(
+            check(queues.begin(&authority, &mut classes, peers, binding, other, second))?,
+            State::Change
+        );
+        sawf_queue_step(
+            &mut transport,
+            peers,
+            &mut queues,
+            &authority,
+            binding,
+            &[0x1c, 126, p0, p1],
+        )?;
+        sawf_queue_step(
+            &mut transport,
+            peers,
+            &mut queues,
+            &authority,
+            binding,
+            &query,
+        )?;
+        let both = sawf_report(
+            &mut transport,
+            binding,
+            &sawf_map_records(&[(5, 127), (6, 126)]),
+        )?;
+        assert_eq!(
+            check(queues.observe(&authority, &mut classes, peers, both))?,
+            State::Observed
+        );
+        assert_eq!(
+            queues.mapped(peers, binding, tid, install.ticket()),
+            Some(first.class())
+        );
+        assert_eq!(
+            queues.mapped(peers, binding, tid2, other.ticket()),
+            Some(second.class())
+        );
+        check(authority.finish_install(
+            other,
+            Install::Accepted(sawf_fixture::target()?),
+            sawf_fixture::stamp(100_002),
+        ))?;
+
+        let remove = check(authority.remove(install.ticket(), sawf_fixture::stamp(100_003)))?;
+        assert_eq!(
+            check(queues.begin(&authority, &mut classes, peers, binding, remove, first))?,
+            State::Change
+        );
+        sawf_queue_step(
+            &mut transport,
+            peers,
+            &mut queues,
+            &authority,
+            binding,
+            &[0x1d, 127, p0, p1],
+        )?;
+        sawf_queue_step(
+            &mut transport,
+            peers,
+            &mut queues,
+            &authority,
+            binding,
+            &query,
+        )?;
+        let report = sawf_report(&mut transport, binding, &sawf_map_records(&[(6, 126)]))?;
+        assert_eq!(
+            check(queues.observe(&authority, &mut classes, peers, report))?,
+            State::Observed
+        );
+        assert_eq!(queues.mapped(peers, binding, tid, install.ticket()), None);
+        assert_eq!(
+            queues.mapped(peers, binding, tid2, other.ticket()),
+            Some(second.class())
+        );
+        check(classes.retire_consumer(first))?;
+        assert_eq!(
+            classes.retire_consumer(second),
+            Err(class_owner::Error::Busy)
+        );
+        check(authority.finish_remove(remove, Removal::Removed, sawf_fixture::stamp(100_004)))?;
+        let remove = check(authority.remove(other.ticket(), sawf_fixture::stamp(100_005)))?;
+        assert_eq!(
+            check(queues.begin(&authority, &mut classes, peers, binding, remove, second))?,
+            State::Change
+        );
+        sawf_queue_step(
+            &mut transport,
+            peers,
+            &mut queues,
+            &authority,
+            binding,
+            &[0x1d, 126, p0, p1],
+        )?;
+        sawf_queue_step(
+            &mut transport,
+            peers,
+            &mut queues,
+            &authority,
+            binding,
+            &query,
+        )?;
+        let report = sawf_report(&mut transport, binding, &empty)?;
+        assert_eq!(
+            check(queues.observe(&authority, &mut classes, peers, report))?,
+            State::Absent
+        );
+        check(classes.retire_consumer(second))?;
+        check(authority.finish_remove(remove, Removal::Removed, sawf_fixture::stamp(100_006)))?;
+        check(peers.begin_delete(binding.route.link))?;
+        Ok(())
+    })
+}
+
+#[test]
+fn sawf_incomplete_query_quarantines_original_peer_and_class() -> Result<(), String> {
+    use wireless_ath12k::sawf::{
+        class_owner,
+        queue_owner::{Error, State},
+    };
+    with_peer_registry(|peers| {
+        let (mut transport, endpoint) = vdev_runtime()?;
+        let binding = sawf_associated_binding(&mut transport, peers, endpoint)?;
+        let (authority, install) = sawf_fixture::admit(binding)?;
+        let mut classes = sawf_fixture::class_table(NonZeroU64::MIN, PIPE.boot)?;
+        let consumer = install_sawf_class(
+            &mut transport,
+            peers,
+            &mut classes,
+            binding,
+            &authority,
+            install,
+        )?;
+        let mut queues = check(sawf_queues(false, true))?;
+        check(queues.begin(&authority, &mut classes, peers, binding, install, consumer))?;
+        check(queues.abandon_unmapped(&mut classes, peers, binding))?;
+        assert_eq!(queues.state(binding), State::Absent);
+        check(queues.begin(&authority, &mut classes, peers, binding, install, consumer))?;
+        let [p0, p1] = binding.route.peer.peer.to_le_bytes();
+        sawf_queue_step(
+            &mut transport,
+            peers,
+            &mut queues,
+            &authority,
+            binding,
+            &[0x1e, 255, p0, p1, 0, 0, 0, 0],
+        )?;
+        let incomplete = sawf_report(&mut transport, binding, &[(5, 255)])?;
+        assert_eq!(
+            queues.observe(&authority, &mut classes, peers, incomplete),
+            Err(Error::Uncertain)
+        );
+        assert_eq!(queues.state(binding), State::Uncertain);
+        assert_eq!(
+            queues.abandon_unmapped(&mut classes, peers, binding),
+            Err(Error::Busy)
+        );
+        assert_eq!(
+            classes.retire_consumer(consumer),
+            Err(class_owner::Error::Busy)
+        );
+        assert_eq!(
+            peers.begin_delete(binding.route.link),
+            Err(wireless_ath12k::peer::Error::Busy)
+        );
+        assert_eq!(
+            transport
+                .prepare_sawf_queue(&mut queues, &authority, peers, binding)
+                .err(),
+            Some(transport::Error::SawfQueue(Error::Busy))
+        );
+        Ok(())
+    })
+}

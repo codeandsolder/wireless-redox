@@ -27,7 +27,7 @@ use wireless_ath12k::{
     htc::{Endpoint, Service},
     htc_ingress::{self, Event, Ingress},
     htt, key_program, mgmt_tx, peer, qmi_session, regulatory, regulatory_policy, ring_io,
-    sawf::{self, class_owner as sawf_class, peer_owner as sawf_peer},
+    sawf::{self, class_owner as sawf_class, peer_owner as sawf_peer, queue_owner as sawf_queue},
     scan,
     transport::{self, BootIdentity, ControlTicket, Reservation, RetirementError, VifTarget},
     twt_dialog::owner as twt_owner,
@@ -146,6 +146,7 @@ pub(crate) enum Ticket {
     TwtDialog(ControlTicket),
     SawfClass(sawf_class::Ticket),
     SawfLatency(sawf_peer::Ticket),
+    SawfQueue(sawf_queue::Ticket),
 }
 
 /// A unique mapped but unpublished HTC packet, with the original credit
@@ -1775,6 +1776,125 @@ impl<P: Protocol> Controller<P> {
         })
     }
 
+    /// Map an original peer-wide queue command or report request on the
+    /// acknowledged HTT endpoint. The original owner retains the mapping
+    /// dependency even on an allocation failure.
+    pub(crate) fn prepare_sawf_queue<S, A>(
+        &self,
+        owner: &mut sawf_queue::Table<S>,
+        authority: &ServiceAuthority<A>,
+        binding: sawf::Binding,
+    ) -> core::result::Result<Pending, PrepareError>
+    where
+        S: DerefMut<Target = [sawf_queue::PeerSlot]>,
+        A: DerefMut<Target = [ServiceSlot]>,
+    {
+        let (pipe, frame) = self.shared.peers.with_peers(|peers| {
+            let peers = peers.ok_or(transport::Error::PeerRegistryRequired)?;
+            let mut ingress = self.shared.ingress.lock();
+            self.admission()?;
+            let transport = ingress.transport_mut()?;
+            let endpoint = transport
+                .service_endpoint(Service::HTT)
+                .ok_or(transport::Error::MissingService)?;
+            let pipe = transport
+                .binding(endpoint)
+                .ok_or(transport::Error::UnboundEndpoint)?
+                .tx_pipe;
+            Ok::<_, PrepareError>((
+                pipe,
+                transport.prepare_sawf_queue(owner, authority, peers, binding)?,
+            ))
+        })?;
+        let ticket = frame.ticket();
+        let mapped = self.map(frame.bytes());
+        self.finish_mapping_with(
+            pipe,
+            Some(Ticket::SawfQueue(ticket)),
+            frame.into_reservation(),
+            mapped,
+            |reservation| {
+                self.cancel_sawf_queue_unmapped(owner, reservation)
+                    .map(|()| None)
+            },
+        )
+    }
+
+    /// Retain the original peer and shared attempt through the actual CE
+    /// commit, including the receive-order boundary of a report request.
+    pub(crate) fn publish_sawf_queue<S, A>(
+        &self,
+        hif: &Hif<Self>,
+        pending: &mut Pending,
+        owner: &mut sawf_queue::Table<S>,
+        authority: &ServiceAuthority<A>,
+    ) -> core::result::Result<bool, PublishError>
+    where
+        S: DerefMut<Target = [sawf_queue::PeerSlot]>,
+        A: DerefMut<Target = [ServiceSlot]>,
+    {
+        if pending.identity.boot != self.shared.boot {
+            return Err(PublishError::WrongBoot);
+        }
+        if pending.send.is_none() {
+            return Err(PublishError::AlreadyPublished);
+        }
+        let Some(Ticket::SawfQueue(ticket)) = pending.ticket else {
+            return Err(PublishError::Ingress(htc_ingress::Error::Transport(
+                transport::Error::InvalidReservation,
+            )));
+        };
+        self.shared.peers.with_peers(|peers| {
+            let peers = peers.ok_or(PublishError::Ingress(htc_ingress::Error::Transport(
+                transport::Error::PeerRegistryRequired,
+            )))?;
+            let mut ingress = self.shared.ingress.lock();
+            self.admission().map_err(PublishError::Ingress)?;
+            let transport = ingress.transport_mut().map_err(PublishError::Ingress)?;
+            transport
+                .publish_sawf_queue(owner, authority, peers, ticket, |transport, peers| {
+                    hif.submit(
+                        pending.identity,
+                        transport,
+                        core::slice::from_mut(&mut pending.send),
+                        Some(peers),
+                    )
+                    .map(|count| count != 0)
+                    .map_err(PublishError::Ring)
+                })
+                .map_err(|error| PublishError::Ingress(htc_ingress::Error::Transport(error)))?
+        })
+    }
+
+    pub(crate) fn cancel_sawf_queue<S>(
+        &self,
+        pending: &mut Pending,
+        owner: &mut sawf_queue::Table<S>,
+    ) -> core::result::Result<(), PublishError>
+    where
+        S: DerefMut<Target = [sawf_queue::PeerSlot]>,
+    {
+        self.cancel_with(pending, |reservation| {
+            self.cancel_sawf_queue_unmapped(owner, reservation)
+                .map(|()| None)
+        })
+        .map(|_| ())
+    }
+
+    pub(crate) fn cancel_sawf_queue_unmapped<S>(
+        &self,
+        owner: &mut sawf_queue::Table<S>,
+        reservation: Reservation,
+    ) -> core::result::Result<(), RetirementError>
+    where
+        S: DerefMut<Target = [sawf_queue::PeerSlot]>,
+    {
+        self.shared
+            .ingress
+            .lock()
+            .cancel_sawf_queue(owner, reservation)
+    }
+
     /// Reserve service credits and map the full encoded HTC frame outside
     /// the transport lock. The pipe comes from the negotiated binding.
     pub(crate) fn prepare_service(
@@ -2224,7 +2344,9 @@ impl<P: Protocol> service::Handler for Controller<P> {
                     | Event::Scan { poll_tx_pipe, .. }
                     | Event::Vdev { poll_tx_pipe, .. }
                     | Event::Regulatory { poll_tx_pipe, .. } => Some(poll_tx_pipe),
-                    Event::Peer { poll_tx_pipe, .. } => poll_tx_pipe,
+                    Event::Peer { poll_tx_pipe, .. } | Event::SawfQueue { poll_tx_pipe, .. } => {
+                        poll_tx_pipe
+                    }
                     _ => None,
                 };
                 if let Event::Echo { poll_tx_pipe, .. }

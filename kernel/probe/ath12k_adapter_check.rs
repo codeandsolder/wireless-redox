@@ -1003,6 +1003,83 @@ mod startup_codegen {
         &mut native_sawf::LatencyOwner,
         &wireless_ath12k::platform_lifecycle::DevicesDrained<'_>,
     ) -> core::result::Result<(), native_sawf::Error> = native_sawf::LatencyOwner::retire_fenced;
+    #[used]
+    static SAWF_QUEUE_NEW: fn(
+        &hif_start::Runtime<'_, ProbeProtocol>,
+        core::num::NonZeroU64,
+        wireless_ath12k::sawf::queue_owner::Profile,
+        usize,
+    ) -> core::result::Result<native_sawf::QueueOwner, native_sawf::Error> =
+        native_sawf::QueueOwner::new::<ProbeProtocol>;
+    #[used]
+    static SAWF_QUEUE_BEGIN: fn(
+        &mut native_sawf::QueueOwner,
+        &mut native_sawf::Owner,
+        &ServiceAuthority,
+        wireless_ath12k::sawf::Binding,
+        wireless_mac80211::service_policy::Operation,
+        wireless_ath12k::sawf::class_owner::Consumer,
+    ) -> core::result::Result<wireless_ath12k::sawf::queue_owner::State, native_sawf::Error> =
+        native_sawf::QueueOwner::begin::<ServiceSlots>;
+    #[used]
+    static SAWF_QUEUE_PREPARE: fn(
+        &mut native_sawf::QueueOwner,
+        &hif_start::Runtime<'_, ProbeProtocol>,
+        &ServiceAuthority,
+        wireless_ath12k::sawf::Binding,
+    ) -> core::result::Result<wireless_ath12k::sawf::queue_owner::Ticket, native_sawf::Error> =
+        native_sawf::QueueOwner::prepare::<ProbeProtocol, ServiceSlots>;
+    #[used]
+    static SAWF_QUEUE_PUBLISH: fn(
+        &mut native_sawf::QueueOwner,
+        &hif_start::Runtime<'_, ProbeProtocol>,
+        &ServiceAuthority,
+    ) -> core::result::Result<bool, native_sawf::Error> =
+        native_sawf::QueueOwner::publish::<ProbeProtocol, ServiceSlots>;
+    #[used]
+    static SAWF_QUEUE_CANCEL: fn(
+        &mut native_sawf::QueueOwner,
+        &hif_start::Runtime<'_, ProbeProtocol>,
+    ) -> core::result::Result<(), native_sawf::Error> =
+        native_sawf::QueueOwner::cancel::<ProbeProtocol>;
+    #[used]
+    static SAWF_QUEUE_OBSERVE: fn(
+        &mut native_sawf::QueueOwner,
+        &mut native_sawf::Owner,
+        &ServiceAuthority,
+        wireless_ath12k::sawf::queue_owner::Observation,
+    ) -> core::result::Result<wireless_ath12k::sawf::queue_owner::State, native_sawf::Error> =
+        native_sawf::QueueOwner::observe::<ServiceSlots>;
+    #[used]
+    static SAWF_QUEUE_STATE: fn(
+        &native_sawf::QueueOwner,
+        wireless_ath12k::sawf::Binding,
+    ) -> wireless_ath12k::sawf::queue_owner::State = native_sawf::QueueOwner::state;
+    #[used]
+    static SAWF_QUEUE_MAPPED: fn(
+        &native_sawf::QueueOwner,
+        wireless_ath12k::sawf::Binding,
+        wireless_ieee80211::qos::Tid,
+        wireless_mac80211::service_policy::Ticket,
+    ) -> Option<wireless_ath12k::sawf::ClassId> = native_sawf::QueueOwner::mapped;
+    #[used]
+    static SAWF_QUEUE_ABANDON: fn(
+        &mut native_sawf::QueueOwner,
+        &mut native_sawf::Owner,
+        wireless_ath12k::sawf::Binding,
+    ) -> core::result::Result<(), native_sawf::Error> = native_sawf::QueueOwner::abandon_unmapped;
+    #[used]
+    static SAWF_QUEUE_UNCERTAIN: fn(
+        &mut native_sawf::QueueOwner,
+        wireless_ath12k::sawf::Binding,
+    ) -> core::result::Result<(), native_sawf::Error> = native_sawf::QueueOwner::uncertain;
+    #[used]
+    static SAWF_QUEUE_CLOSE: fn(&mut native_sawf::QueueOwner) = native_sawf::QueueOwner::close;
+    #[used]
+    static SAWF_QUEUE_FENCE: fn(
+        &mut native_sawf::QueueOwner,
+        &wireless_ath12k::platform_lifecycle::DevicesDrained<'_>,
+    ) -> core::result::Result<(), native_sawf::Error> = native_sawf::QueueOwner::retire_fenced;
     type TwtDialogs = wireless_ath12k::twt_dialog::owner::Dialogs<[wireless_ath12k::twt_dialog::owner::DialogSlot; 2]>;
     type TwtAuthority = wireless_mac80211::twt::Authority<[wireless_mac80211::twt::Slot; 2]>;
     #[used]

@@ -13,7 +13,7 @@ use crate::{
     htt, key_program, mgmt_tx, peer,
     qmi_wlan::{Configuration, Route, RouteError},
     regulatory, regulatory_policy,
-    sawf::{self, class_owner as sawf_class, peer_owner as sawf_peer},
+    sawf::{self, class_owner as sawf_class, peer_owner as sawf_peer, queue_owner as sawf_queue},
     scan, spatial_reuse_control as sr_control, twt_dialog, vdev, wmi, wmi_calibration, wmi_dfs,
     wmi_echo, wmi_init, wmi_key, wmi_mgmt, wmi_peer, wmi_regulatory, wmi_startup, wmi_vdev,
 };
@@ -93,6 +93,8 @@ pub enum Error {
     SawfClass(sawf_class::Error),
     /// A relative SAWF latency transaction was rejected.
     SawfLatency(sawf_peer::Error),
+    /// A peer-wide SAWF mapping transaction was rejected.
+    SawfQueue(sawf_queue::Error),
     /// The original TWT event stream could not be validated.
     Twt(twt_dialog::Error),
     /// A firmware radar report could not be routed unambiguously.
@@ -457,6 +459,8 @@ pub type TwtRadioFrame = CommandFrame<84>;
 pub type SawfClassFrame = CommandFrame<{ sawf::CLASS_BYTES + 8 }, sawf_class::Ticket>;
 /// Encoded original relative peer latency command.
 pub type SawfLatencyFrame = CommandFrame<{ sawf::LATENCY_BYTES + 8 }, sawf_peer::Ticket>;
+/// Encoded SAWF peer-wide HTT command.
+pub type SawfQueueFrame = CommandFrame<16, sawf_queue::Ticket>;
 /// Exact mapped dialog command and CE publication ticket.
 pub type TwtDialogFrame = CommandFrame<{ twt_dialog::MAX_BYTES + 8 }>;
 
@@ -596,6 +600,7 @@ pub(crate) struct Publication {
 enum SawfTicket {
     Class(sawf_class::Ticket),
     Latency(sawf_peer::Ticket),
+    Queue(sawf_queue::Ticket),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -677,6 +682,15 @@ impl Reservation {
     pub const fn sawf_latency_ticket(&self) -> Option<sawf_peer::Ticket> {
         match self.purpose {
             Purpose::Sawf(SawfTicket::Latency(ticket)) => Some(ticket),
+            _ => None,
+        }
+    }
+
+    /// Exact peer-wide queue transaction retaining the original owner.
+    #[must_use = "cancel or publish with the original queue owner"]
+    pub const fn sawf_queue_ticket(&self) -> Option<sawf_queue::Ticket> {
+        match self.purpose {
+            Purpose::Sawf(SawfTicket::Queue(ticket)) => Some(ticket),
             _ => None,
         }
     }
@@ -828,6 +842,13 @@ pub enum Inbound<'a> {
         /// Validated peer operation receipt.
         receipt: peer::Receipt,
         /// Transmit pipe to poll, if the event used an HTC endpoint.
+        poll_tx_pipe: Option<u8>,
+    },
+    /// Original SAWF queue report stamped at ingress before deferred work.
+    SawfQueue {
+        /// Boot- and receive-order-qualified report.
+        observation: sawf_queue::Observation,
+        /// Original transmit pipe to poll, if delivered through HTC.
         poll_tx_pipe: Option<u8>,
     },
     /// Raw HTT payload on the data receive path.
@@ -2876,6 +2897,93 @@ impl Transport {
         Ok(result)
     }
 
+    /// Prepare a peer-wide SAWF mapping or query on the negotiated HTT
+    /// endpoint, not on the WMI endpoint used for class/latency commands.
+    ///
+    /// # Errors
+    /// Unqualified boot, invalid peer, stale shared operation or transport.
+    pub fn prepare_sawf_queue<S, A>(
+        &mut self,
+        owner: &mut sawf_queue::Table<S>,
+        authority: &ServiceAuthority<A>,
+        peers: &peer::Registry<'_>,
+        binding: sawf::Binding,
+    ) -> Result<SawfQueueFrame, Error>
+    where
+        S: DerefMut<Target = [sawf_queue::PeerSlot]>,
+        A: DerefMut<Target = [ServiceSlot]>,
+    {
+        if self.lane != Lane::Running || owner.boot() != self.boot {
+            return Err(Error::ControlState);
+        }
+        self.runtime_radio()?;
+        self.check_peer_vif(binding.route.spec.vif)?;
+        let endpoint = self
+            .service_endpoint(Service::HTT)
+            .ok_or(Error::MissingService)?;
+        let limit = usize::from(
+            self.binding(endpoint)
+                .ok_or(Error::UnboundEndpoint)?
+                .max_message,
+        );
+        let mut frame = [0; 16];
+        let (ticket, length) = owner
+            .prepare(authority, peers, binding, limit, &mut frame[8..])
+            .map_err(Error::SawfQueue)?;
+        let cancellation = owner.cancellation(ticket).map_err(Error::SawfQueue)?;
+        let mut reservation = match self.reserve(endpoint, length) {
+            Ok(reservation) => reservation,
+            Err(error) => {
+                cancellation.cancel();
+                return Err(error);
+            }
+        };
+        reservation.purpose = Purpose::Sawf(SawfTicket::Queue(ticket));
+        frame[..8].copy_from_slice(&reservation.header.to_wire());
+        Ok(CommandFrame {
+            frame,
+            reservation,
+            ticket,
+        })
+    }
+
+    /// Keep the original peer-wide command owner serialized through the
+    /// actual CE doorbell; record the ingress boundary of a query.
+    ///
+    /// # Errors
+    /// Foreign/stale owner, invalidated peer or nested publication.
+    pub fn publish_sawf_queue<S, A, R>(
+        &mut self,
+        owner: &mut sawf_queue::Table<S>,
+        authority: &ServiceAuthority<A>,
+        peers: &mut peer::Registry<'_>,
+        ticket: sawf_queue::Ticket,
+        submit: impl FnOnce(&mut Self, &mut peer::Registry<'_>) -> R,
+    ) -> Result<R, Error>
+    where
+        S: DerefMut<Target = [sawf_queue::PeerSlot]>,
+        A: DerefMut<Target = [ServiceSlot]>,
+    {
+        if self.lane != Lane::Running
+            || ticket.boot() != self.boot
+            || self.sawf_publication.is_some()
+        {
+            return Err(Error::InvalidReservation);
+        }
+        self.runtime_radio()?;
+        self.check_peer_vif(owner.target(ticket).map_err(Error::SawfQueue)?)?;
+        let commit = owner
+            .authorize(authority, peers, ticket)
+            .map_err(Error::SawfQueue)?;
+        let ticket = SawfTicket::Queue(ticket);
+        self.sawf_publication = Some((ticket, false));
+        let result = submit(self, peers);
+        if self.sawf_publication.take() == Some((ticket, true)) {
+            commit.commit(self.serial);
+        }
+        Ok(result)
+    }
+
     fn check_sawf_latency_vif(
         &self,
         target: VifTarget,
@@ -4107,6 +4215,45 @@ impl Transport {
         Ok(())
     }
 
+    /// Retire the exact original peer-wide and HTC reservations together.
+    ///
+    /// # Errors
+    /// Foreign owner/boot, stale reservation or invalid transport accounting.
+    pub fn cancel_sawf_queue<S>(
+        &mut self,
+        owner: &mut sawf_queue::Table<S>,
+        reservation: Reservation,
+    ) -> Result<(), RetirementError>
+    where
+        S: DerefMut<Target = [sawf_queue::PeerSlot]>,
+    {
+        let Some(ticket) = reservation.sawf_queue_ticket() else {
+            return Err(RetirementError {
+                reason: Error::InvalidReservation,
+                reservation,
+            });
+        };
+        let cancellation = match owner.cancellation(ticket) {
+            Ok(cancellation) => cancellation,
+            Err(error) => {
+                return Err(RetirementError {
+                    reason: Error::SawfQueue(error),
+                    reservation,
+                });
+            }
+        };
+        self.retire(reservation, Retirement::Cancelled, None)?;
+        cancellation.cancel();
+        Ok(())
+    }
+
+    fn sawf_queue_observation(&mut self, payload: &[u8]) -> Result<sawf_queue::Observation, Error> {
+        self.runtime_radio()?;
+        let report =
+            sawf::Report::parse(payload).map_err(|error| Error::SawfQueue(error.into()))?;
+        Ok(sawf_queue::Observation::new(self.next_ticket()?, report))
+    }
+
     /// Receive one CPU-synchronized CE packet from the current boot.
     ///
     /// # Errors
@@ -4137,6 +4284,12 @@ impl Transport {
                 }
                 if let Some(event) = Self::htt_peer_event(bytes)? {
                     return self.accept_peer(peers, event, None);
+                }
+                if bytes.first() == Some(&0x2d) {
+                    return Ok(Inbound::SawfQueue {
+                        observation: self.sawf_queue_observation(bytes)?,
+                        poll_tx_pipe: None,
+                    });
                 }
                 Ok(Inbound::RawHtt(bytes))
             }
@@ -4177,6 +4330,13 @@ impl Transport {
             if let Some(event) = Self::htt_peer_event(frame.payload)? {
                 self.apply_credits(frame.trailer)?;
                 return self.accept_peer(peers, event, Some(binding.tx_pipe));
+            }
+            if frame.payload.first() == Some(&0x2d) {
+                self.apply_credits(frame.trailer)?;
+                return Ok(Inbound::SawfQueue {
+                    observation: self.sawf_queue_observation(frame.payload)?,
+                    poll_tx_pipe: Some(binding.tx_pipe),
+                });
             }
         } else if let Some(header) = frame.payload.first_chunk::<4>() {
             let id = wmi::Header::from_wire(*header).id;

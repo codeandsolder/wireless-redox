@@ -8,6 +8,7 @@
 
 pub mod class_owner;
 pub mod peer_owner;
+pub mod queue_owner;
 
 use crate::{
     peer::{self, Registry, Resolved},
@@ -542,6 +543,22 @@ impl Report {
             }
         }
         Ok(Self { peer, entries })
+    }
+
+    /// Firmware peer selector, not an association incarnation.
+    #[must_use = "correlate with the original query and boot"]
+    pub const fn peer(self) -> u16 {
+        self.peer
+    }
+
+    /// Complete observation only if all eight TIDs were reported.
+    #[must_use = "missing records are not an unmapped sentinel"]
+    pub fn complete(self) -> Option<[Mapping; 8]> {
+        let mut complete = [Mapping::Unmapped; 8];
+        for (out, observed) in complete.iter_mut().zip(self.entries) {
+            *out = observed?;
+        }
+        Some(complete)
     }
 
     /// Observe the mapping for the original shared flow.

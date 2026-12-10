@@ -164,7 +164,7 @@ pub(crate) struct Cancellation<'a> {
 }
 
 impl Cancellation<'_> {
-    pub(crate) fn cancel(self) {
+    pub(crate) const fn cancel(self) {
         if let Some(release) = self.release {
             release.commit();
             self.slot.0 = None;
