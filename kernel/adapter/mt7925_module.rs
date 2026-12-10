@@ -440,6 +440,18 @@ impl Destination {
     }
 
     #[inline(never)]
+    fn execute_terminal_drain(
+        &self,
+        id: InterfaceId,
+        ticket: mlme::Ticket,
+    ) -> DResult<mlme::Effect> {
+        let transport = self
+            .core
+            .terminal(self.id, |frontend, _| frontend.0.management_transport(id))??;
+        transport.terminate(ticket)
+    }
+
+    #[inline(never)]
     fn execute_work(
         &self,
         id: InterfaceId,
@@ -452,10 +464,7 @@ impl Destination {
         if let mlme::Work::Drain(ticket, retirement) = work
             && retirement.transmit
         {
-            let transport = self
-                .core
-                .terminal(self.id, |frontend, _| frontend.0.management_transport(id))??;
-            return transport.terminate(ticket);
+            return self.execute_terminal_drain(id, ticket);
         }
         if let mlme::Work::Drain(ticket, _) | mlme::Work::Recover(ticket) = work {
             return self.execute_private_drain(id, ticket);
