@@ -38,7 +38,7 @@ impl Registers {
         }
     }
 
-    fn inject(&mut self, step: usize, fault: Fault) {
+    const fn inject(&mut self, step: usize, fault: Fault) {
         self.access = 0;
         self.fault = Some((step, fault));
     }
@@ -101,7 +101,7 @@ fn scopes_only_sw6_and_actual_tcl_request() -> Result<(), String> {
     for original in [0x100 | 0x56, 0x100 | 0xd6] {
         let mut io = Registers::new(original, 0x2003);
         let mut control = check(Control::claim(&mut io))?;
-        assert!(io.writes.is_empty());
+        assert_eq!(io.writes, []);
         assert_eq!(check(control.observe_halt(&mut io))?, Halt::NotRequested);
         check(control.enable(&mut io))?;
         assert_eq!(io.conversion, original | SW6);
@@ -148,7 +148,7 @@ fn rejects_inherited_halt_or_disabled_global_without_writes() {
     ] {
         let mut io = Registers::new(conversion, tcl);
         assert!(matches!(Control::claim(&mut io), Err(Error::State)));
-        assert!(io.writes.is_empty());
+        assert_eq!(io.writes, []);
     }
 }
 

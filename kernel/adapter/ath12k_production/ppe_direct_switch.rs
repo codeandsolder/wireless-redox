@@ -450,8 +450,10 @@ impl GroupLease {
         let mut space = 0;
         // SAFETY: the live exclusive lease owns the original RXFILL
         // indices; space is a writable u32 and remains live.
-        kernel::error::to_result(unsafe { qcom_ppe_ds_refill_space(raw, maximum, &mut space) })?;
+        kernel::error::to_result(unsafe { qcom_ppe_ds_refill_space(raw, maximum, &mut space) })
+            .inspect_err(|_| self.faulted = true)?;
         if space > maximum {
+            self.faulted = true;
             return Err(EIO);
         }
         usize::try_from(space).map_err(|_| EOVERFLOW)
@@ -464,6 +466,7 @@ impl GroupLease {
         // SAFETY: original issued lease and the portable owner's exact
         // 16-byte descriptor. C validates its bounded staged prefix.
         kernel::error::to_result(unsafe { qcom_ppe_ds_stage_refill(raw, offset, words.as_ptr()) })
+            .inspect_err(|_| self.faulted = true)
     }
 
     pub(in super::super) fn publish_refill(&mut self, count: usize) -> Result {
@@ -472,6 +475,7 @@ impl GroupLease {
         // SAFETY: original issued lease; provider orders coherent stores
         // and verifies the exact staged prefix before returning success.
         kernel::error::to_result(unsafe { qcom_ppe_ds_publish_refill(raw, count) })
+            .inspect_err(|_| self.faulted = true)
     }
 
     /// Initialize the original WLAN shared rings and WBM2SW6, then
@@ -576,6 +580,9 @@ impl GroupLease {
         // SAFETY: the live exclusive lease owns the original coherent
         // array. C copies the record before returning consumer space.
         let result = unsafe { qcom_ppe_ds_next_completion(raw, words.as_mut_ptr()) };
+        if !matches!(result, 0 | 1) {
+            self.faulted = true;
+        }
         match result {
             0 => Ok(None),
             1 => {

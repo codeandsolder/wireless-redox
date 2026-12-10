@@ -996,6 +996,12 @@ impl<T, S: Storage<TxBuffer<T>>> TxPool<T, S> {
         })
     }
 
+    /// Exact prepublished conversion layout and dedicated pool identity.
+    #[must_use]
+    pub const fn binding(&self) -> TxBinding {
+        self.binding
+    }
+
     /// Available original descriptor slots.
     #[must_use]
     pub const fn free(&self) -> usize {
