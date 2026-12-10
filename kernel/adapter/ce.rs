@@ -757,6 +757,14 @@ enum Registers {
     },
 }
 
+fn peer_observation_error(error: dp_hw::observation::Error<Error>) -> Error {
+    match error {
+        dp_hw::observation::Error::Read(srng_hw::ReadError::Access(error)) => error,
+        dp_hw::observation::Error::Read(srng_hw::ReadError::Unavailable(_)) => EIO,
+        dp_hw::observation::Error::Geometry(_) => EINVAL,
+    }
+}
+
 /// Owned register mapping for one boot. Fixed hybrid windows remain
 /// unchanged until all users have been stopped and joined.
 pub(crate) struct Mapping {
@@ -801,6 +809,265 @@ impl Mapping {
         })
     }
 
+    fn verify_fixed_windows(&self) -> Result<ce_hw::Chip> {
+        match &self.registers {
+            Registers::Direct { .. } => Ok(ce_hw::Chip::Ipq5332),
+            Registers::Hybrid { bar, .. } => {
+                let bytes = u32::try_from(bar.io().maxsize()).map_err(|_| EOVERFLOW)?;
+                let selector = bar.io().try_read32(mmio::SELECTOR as usize)?;
+                FixedWindows::verify(bytes, selector).map_err(|_| EIO)?;
+                Ok(ce_hw::Chip::Qcn6432)
+            }
+        }
+    }
+
+    fn read_register(&self, register: Register) -> Result<u32> {
+        let (region, offset) = self.resolve(register)?;
+        region.io().try_read32(offset)
+    }
+
+    fn write_register(&self, register: Register, value: u32) -> Result {
+        let (region, offset) = self.resolve(register)?;
+        region.io().try_write32(value, offset)
+    }
+
+    /// Read all physical CE engines without creating a new mapping.
+    /// The caller must retain the original powered boot and serialize
+    /// access against power/reset transitions. A fixed-window witness
+    /// is not valid across a reset, so recheck the hybrid selector.
+    pub(super) fn observe_ce(&self) -> Result<ce_hw::observation::Observation> {
+        let chip = self.verify_fixed_windows()?;
+        let observed = ce_hw::observation::Observation::read(self.boot, chip, |register| {
+            self.read_register(register)
+        })
+        .map_err(|error| match error {
+            ce_hw::observation::Error::Access(error) => error,
+            ce_hw::observation::Error::Unavailable(_) => EIO,
+        })?;
+        self.verify_fixed_windows()?;
+        Ok(observed)
+    }
+
+    /// Read the common UMAC inventory and WBM idle link list through
+    /// the original powered fixed-window mapping.
+    pub(super) fn observe_umac(&self) -> Result<dp_hw::observation::Observation> {
+        self.verify_fixed_windows()?;
+        let observed = dp_hw::observation::Observation::read(self.boot, |register| {
+            self.read_register(register)
+        })
+        .map_err(|error| match error {
+            dp_hw::observation::Error::Read(srng_hw::ReadError::Access(error)) => error,
+            dp_hw::observation::Error::Read(srng_hw::ReadError::Unavailable(_)) => EIO,
+            dp_hw::observation::Error::Geometry(_) => EINVAL,
+        })?;
+        self.verify_fixed_windows()?;
+        Ok(observed)
+    }
+
+    /// Sample firmware-owned WBM MLO rings through the original mapping.
+    pub(super) fn observe_wbm(&self) -> Result<dp_hw::wbm::Observation> {
+        self.verify_fixed_windows()?;
+        let observed =
+            dp_hw::wbm::Observation::read(self.boot, |register| self.read_register(register))
+                .map_err(|error| match error {
+                    dp_hw::observation::Error::Read(srng_hw::ReadError::Access(error)) => error,
+                    dp_hw::observation::Error::Read(srng_hw::ReadError::Unavailable(_)) => EIO,
+                    dp_hw::observation::Error::Geometry(_) => EINVAL,
+                })?;
+        self.verify_fixed_windows()?;
+        Ok(observed)
+    }
+
+    /// Sample MLO endpoint occupancy and gate state in the original mapping.
+    pub(super) fn observe_wbm_progress(&self) -> Result<dp_hw::wbm::Progress> {
+        self.verify_fixed_windows()?;
+        let observed =
+            dp_hw::wbm::Progress::read(self.boot, |register| self.read_register(register))
+                .map_err(|error| match error {
+                    dp_hw::observation::Error::Read(srng_hw::ReadError::Access(error)) => error,
+                    dp_hw::observation::Error::Read(srng_hw::ReadError::Unavailable(_)) => EIO,
+                    dp_hw::observation::Error::Geometry(_) => EINVAL,
+                })?;
+        self.verify_fixed_windows()?;
+        Ok(observed)
+    }
+
+    /// Read the original firmware-owned TQM peer rings.
+    pub(super) fn observe_tqm(&self) -> Result<dp_hw::peer::Inventory<4>> {
+        let chip = self.verify_fixed_windows()?;
+        let observed = dp_hw::peer::Inventory::read_tqm(self.boot, chip, |register| {
+            self.read_register(register)
+        })
+        .map_err(peer_observation_error)?;
+        self.verify_fixed_windows()?;
+        Ok(observed)
+    }
+
+    /// Read the original firmware-owned REO MLO inputs.
+    pub(super) fn observe_reo_inputs(&self) -> Result<dp_hw::peer::Inventory<2>> {
+        self.verify_fixed_windows()?;
+        let observed = dp_hw::peer::Inventory::read_reo(self.boot, |register| {
+            self.read_register(register)
+        })
+        .map_err(peer_observation_error)?;
+        self.verify_fixed_windows()?;
+        Ok(observed)
+    }
+
+    /// Clear a previously sampled MLO request through the retained fixed
+    /// mapping. The caller holds the powered group transition locks.
+    pub(super) fn clear_mlo_bits(
+        &self,
+        register: Register,
+        mask: u32,
+        expected: u32,
+    ) -> Result<u32> {
+        self.verify_fixed_windows()?;
+        let word = self.read_register(register)?;
+        if matches!(word, u32::MAX | 0xdead_c0de) {
+            return Err(EIO);
+        }
+        if word & mask != expected {
+            return Err(EBUSY);
+        }
+        self.write_register(register, word & !mask)?;
+        let observed = self.read_register(register)?;
+        self.verify_fixed_windows()?;
+        Ok(observed)
+    }
+
+    /// Validate the original post-OFF inventory before either member writes.
+    pub(super) fn prepare_ce_after_off(&self, session: &mut ce_hw::halt::Session) -> Result {
+        self.with_ce_halt(session, |session, io| session.prepare_after_off(io))
+    }
+
+    /// Powered host-side halt, with original firmware OFF and host joins
+    /// established by the recovery caller. Never an allocation-release proof.
+    pub(super) fn halt_ce_after_off(&self, session: &mut ce_hw::halt::Session) -> Result {
+        self.with_ce_halt(session, |session, io| session.after_off(io))
+    }
+
+    /// Recheck the retained powered CE requests without writing hardware.
+    pub(super) fn verify_ce_held(&self, session: &mut ce_hw::halt::Session) -> Result {
+        self.with_ce_halt(session, |session, io| session.verify_held(io))
+    }
+
+    /// Preflight original common UMAC host source rings while their producers are joined.
+    pub(super) fn prepare_host_source_stop(&self, stop: &mut dp_hw::HostSourceStop) -> Result {
+        self.with_host_source_stop(stop.boot(), |io| stop.prepare(io))
+    }
+
+    /// Hold only the original local common UMAC host source rings disabled and idle.
+    pub(super) fn halt_host_sources(&self, stop: &dp_hw::HostSourceStop) -> Result {
+        self.with_host_source_stop(stop.boot(), |io| stop.stop(io))
+    }
+
+    /// Recheck original local stops after peer operations.
+    pub(super) fn verify_host_sources_held(&self, stop: &dp_hw::HostSourceStop) -> Result {
+        self.with_host_source_stop(stop.boot(), |io| stop.verify_held(io))
+    }
+
+    fn with_host_source_stop(
+        &self,
+        boot: BootIdentity,
+        operation: impl FnOnce(
+            &mut PoweredRegisterIo<'_>,
+        ) -> core::result::Result<(), srng_hw::stop::Error<Error>>,
+    ) -> Result {
+        use srng_hw::{ReadError, stop::Error as StopError};
+        self.verify_fixed_windows()?;
+        if boot != self.boot {
+            return Err(EINVAL);
+        }
+        operation(&mut PoweredRegisterIo(self)).map_err(|error| match error {
+            StopError::Read(ReadError::Access(error)) | StopError::Write(error) => error,
+            StopError::Foreign | StopError::Geometry | StopError::NotPrepared => EINVAL,
+            StopError::Busy => EBUSY,
+            StopError::Timeout => ETIMEDOUT,
+            _ => EIO,
+        })?;
+        self.verify_fixed_windows()?;
+        Ok(())
+    }
+
+    /// Execute an aggregate TCL phase through the original powered mapping.
+    pub(super) fn with_tcl_halt(
+        &self,
+        session: &mut dp_hw::tcl_halt::Session,
+        operation: impl FnOnce(
+            &mut dp_hw::tcl_halt::Session,
+            &mut PoweredRegisterIo<'_>,
+        ) -> core::result::Result<(), dp_hw::tcl_halt::Error<Error>>,
+    ) -> Result {
+        use dp_hw::tcl_halt::Error as TclError;
+        use srng_hw::ReadError;
+        let chip = self.verify_fixed_windows()?;
+        if session.boot() != self.boot || session.chip() != chip {
+            return Err(EINVAL);
+        }
+        operation(session, &mut PoweredRegisterIo(self)).map_err(|error| match error {
+            TclError::Read(ReadError::Access(error)) | TclError::Write(error) => error,
+            TclError::Foreign | TclError::NotPrepared => EINVAL,
+            TclError::Busy => EBUSY,
+            TclError::Timeout => ETIMEDOUT,
+            _ => EIO,
+        })?;
+        self.verify_fixed_windows()?;
+        Ok(())
+    }
+
+    /// Execute a receive-gate phase against the original powered mapping.
+    pub(super) fn with_rx_gate(
+        &self,
+        session: &mut dp_hw::rx_gate::Session,
+        operation: impl FnOnce(
+            &mut dp_hw::rx_gate::Session,
+            &mut PoweredRegisterIo<'_>,
+        ) -> core::result::Result<(), dp_hw::rx_gate::Error<Error>>,
+    ) -> Result {
+        use dp_hw::rx_gate::Error as GateError;
+        use srng_hw::ReadError;
+        let chip = self.verify_fixed_windows()?;
+        if session.boot() != self.boot || session.chip() != chip {
+            return Err(EINVAL);
+        }
+        operation(session, &mut PoweredRegisterIo(self)).map_err(|error| match error {
+            GateError::Read(ReadError::Access(error)) | GateError::Write(error) => error,
+            GateError::Foreign | GateError::Geometry(_) | GateError::Order(_) => EINVAL,
+            GateError::Busy(_) => EBUSY,
+            GateError::Timeout(_) => ETIMEDOUT,
+            _ => EIO,
+        })?;
+        self.verify_fixed_windows()?;
+        Ok(())
+    }
+
+    fn with_ce_halt(
+        &self,
+        session: &mut ce_hw::halt::Session,
+        operation: impl FnOnce(
+            &mut ce_hw::halt::Session,
+            &mut PoweredRegisterIo<'_>,
+        ) -> core::result::Result<(), ce_hw::halt::Error<Error>>,
+    ) -> Result {
+        use ce_hw::{halt, observation};
+        let chip = self.verify_fixed_windows()?;
+        if session.boot() != self.boot || session.chip() != chip {
+            return Err(EINVAL);
+        }
+        operation(session, &mut PoweredRegisterIo(self)).map_err(|error| match error {
+            halt::Error::Observe(observation::Error::Access(error)) | halt::Error::Write(error) => {
+                error
+            }
+            halt::Error::FirmwareActive(_) => EBUSY,
+            halt::Error::Foreign => EINVAL,
+            halt::Error::Timeout(_) => ETIMEDOUT,
+            _ => EIO,
+        })?;
+        self.verify_fixed_windows()?;
+        Ok(())
+    }
+
     fn resolve(&self, register: Register) -> Result<(&Arc<MmioRegion>, usize)> {
         let (region, offset) = match &self.registers {
             Registers::Direct {
@@ -820,6 +1087,28 @@ impl Mapping {
             }
         };
         Ok((region, usize::try_from(offset).map_err(|_| EOVERFLOW)?))
+    }
+}
+
+pub(super) struct PoweredRegisterIo<'a>(&'a Mapping);
+
+impl srng_hw::stop::Io for PoweredRegisterIo<'_> {
+    type Error = Error;
+
+    fn boot(&self) -> BootIdentity {
+        self.0.boot
+    }
+
+    fn read(&mut self, register: Register) -> Result<u32> {
+        self.0.read_register(register)
+    }
+
+    fn write(&mut self, register: Register, value: u32) -> Result {
+        self.0.write_register(register, value)
+    }
+
+    fn wait(&mut self, micros: u32) {
+        kernel::time::delay::fsleep(kernel::time::Delta::from_micros(i64::from(micros)));
     }
 }
 
@@ -933,13 +1222,11 @@ impl srng_hw::Io for Initializer<'_> {
     type Error = Error;
 
     fn write32(&mut self, register: Register, value: u32) -> Result {
-        let (region, offset) = self.mapping.resolve(register)?;
-        region.io().try_write32(value, offset)
+        self.mapping.write_register(register, value)
     }
 
     fn read32(&mut self, register: Register) -> Result<u32> {
-        let (region, offset) = self.mapping.resolve(register)?;
-        region.io().try_read32(offset)
+        self.mapping.read_register(register)
     }
 
     fn zero_dma(&mut self, region: DmaRegion) -> Result {
@@ -1879,13 +2166,11 @@ impl wireless_ath12k::tx_bank::Io for BankIo<'_> {
     }
 
     fn write(&mut self, register: Register, value: u32) -> Result {
-        let (region, offset) = self.0.resolve(register)?;
-        region.io().try_write32(value, offset)
+        self.0.write_register(register, value)
     }
 
     fn read(&mut self, register: Register) -> Result<u32> {
-        let (region, offset) = self.0.resolve(register)?;
-        region.io().try_read32(offset)
+        self.0.read_register(register)
     }
 }
 
