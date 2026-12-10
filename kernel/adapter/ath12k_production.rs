@@ -15,7 +15,7 @@ use kernel::{
 };
 use wireless_ath12k::{
     platform_group::{Binding, BindingPhase, Bindings, BootProgress, Topology},
-    platform_lifecycle::{Admission, GroupShutdown, Inventory, MAX_DEVICES, Phase, StartupFailure},
+    platform_lifecycle::{Admission, Inventory, MAX_DEVICES, Phase, StartupFailure},
     transport::BootIdentity,
 };
 
@@ -171,7 +171,11 @@ impl<F: Frontend> State<F> {
             self.persistent = Some(F::persistent(&ready)?);
         }
         let persistent = self.persistent.as_mut().ok_or(EINVAL)?;
-        self.group = Some(storage.write(F::prepare(ready, fault, persistent)?));
+        let mut group = storage.write(F::prepare(ready, fault, persistent)?);
+        if F::COLD_BOOT_ONLY {
+            group.retain_until_power_loss().map_err(|_| EIO)?;
+        }
+        self.group = Some(group);
         Ok(())
     }
 
@@ -223,7 +227,7 @@ impl<F: Frontend> State<F> {
     fn park_cold_boot(&mut self) -> Result {
         if let Some(group) = self.group.as_mut() {
             if !group.is_private() {
-                while group.phase() != Phase::GroupShutdown(GroupShutdown::HaltPoweredDma) {
+                loop {
                     match group.advance() {
                         Ok(Some(_)) => (),
                         Ok(None) => break,

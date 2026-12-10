@@ -212,6 +212,8 @@ pub enum Error {
     GenerationExhausted,
     /// Resource release has not completed for every physical producer.
     NotRetired,
+    /// A startup attempt already selected and consumed its lifetime.
+    StartupConsumed,
 }
 
 /// Ordered shutdown barriers, each completed across all physical members.
@@ -426,6 +428,7 @@ pub struct Recovery {
     proof: Quiesced,
     index: usize,
     phase: Phase,
+    retain_until_power_loss: bool,
 }
 
 impl Recovery {
@@ -439,6 +442,7 @@ impl Recovery {
             },
             index: 0,
             phase: Phase::Shutdown(Shutdown::CloseAdmission),
+            retain_until_power_loss: false,
         }
     }
 
@@ -512,7 +516,10 @@ impl Recovery {
     /// # Errors
     /// Returns the failed adapter operation without advancing its cursor.
     pub fn advance<O: Ops>(&mut self, ops: &mut O) -> Result<Option<Progress>, Failure<O::Error>> {
-        if matches!(self.phase, Phase::Retired | Phase::Restarted) {
+        if matches!(self.phase, Phase::Retired | Phase::Restarted)
+            || (self.retain_until_power_loss
+                && self.phase == Phase::GroupShutdown(GroupShutdown::HaltPoweredDma))
+        {
             return Ok(None);
         }
         let group = match self.phase {
@@ -904,6 +911,21 @@ impl<D: DeviceOps, G: SharedOps<Error = D::Error>> OwnedRecovery<D, G> {
         )
     }
 
+    /// Select a permanent cold-boot-only lifetime before any startup
+    /// attempt. Software closure and join remain real operations; the
+    /// recovery cursor can never enter powered DMA retirement or issue
+    /// a quiescence/restart proof for this group.
+    ///
+    /// # Errors
+    /// Startup was already attempted.
+    pub fn retain_until_power_loss(&mut self) -> Result<(), Error> {
+        if self.startup != Startup::PrivateReady {
+            return Err(Error::StartupConsumed);
+        }
+        self.recovery.retain_until_power_loss = true;
+        Ok(())
+    }
+
     /// Advance the original bound backend exactly one step.
     /// # Errors
     /// Retains all original owners and the failed barrier cursor.
@@ -939,6 +961,7 @@ impl<D: StartupDevice, G: StartupShared<Error = D::Error>> OwnedRecovery<D, G> {
                 return Ok(true);
             }
             Startup::Retained => return Ok(false),
+            Startup::RetainedUnbooted if self.recovery.retain_until_power_loss => return Ok(false),
             Startup::RetainedUnbooted => (),
         }
         self.ops

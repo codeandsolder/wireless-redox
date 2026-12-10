@@ -642,6 +642,77 @@ mod bound {
         Ok(())
     }
 
+    #[test]
+    fn cold_boot_only_retains_original_owners_after_exposure_without_retirement()
+    -> Result<(), String> {
+        let inv = check(inventory(A, B))?;
+        for failed_start in [
+            None,
+            Some(Event::Start(B, StartupStage::Connect)),
+            Some(Event::Start(B, StartupStage::Boot)),
+        ] {
+            let log = Log::default();
+            let mut owner = group(inv, &log)?;
+            check(owner.retain_until_power_loss())?;
+            log.borrow_mut().fail = failed_start;
+            let admission = Admission::new();
+            assert_eq!(
+                owner.start_once(&admission).is_err(),
+                failed_start.is_some()
+            );
+            admission.close();
+            assert!(!check(owner.cancel_unbooted())?);
+            assert!(!owner.is_private());
+            log.borrow_mut().events.clear();
+
+            // Even a failed software barrier keeps the exact retained
+            // cursor. A retry may join software, never stop firmware.
+            log.borrow_mut().fail = Some(local(B, Phase::Shutdown(Shutdown::MaskInterrupts)));
+            loop {
+                match owner.advance() {
+                    Ok(Some(_)) => (),
+                    Ok(None) => return Err("software failure not observed".into()),
+                    Err(failure) => {
+                        assert_eq!(
+                            failure.step,
+                            Progress::Device {
+                                boot: B,
+                                phase: Phase::Shutdown(Shutdown::MaskInterrupts),
+                            }
+                        );
+                        break;
+                    }
+                }
+            }
+            while check(owner.advance())?.is_some() {}
+            assert_eq!(
+                owner.phase(),
+                Phase::GroupShutdown(GroupShutdown::HaltPoweredDma)
+            );
+            let expected = [
+                Event::Close,
+                local(A, Phase::Shutdown(Shutdown::CloseAdmission)),
+                local(B, Phase::Shutdown(Shutdown::CloseAdmission)),
+                local(A, Phase::Shutdown(Shutdown::MaskInterrupts)),
+                local(B, Phase::Shutdown(Shutdown::MaskInterrupts)),
+                Event::JoinProducers,
+                local(A, Phase::Shutdown(Shutdown::JoinCallbacks)),
+                local(B, Phase::Shutdown(Shutdown::JoinCallbacks)),
+                Event::Join,
+            ];
+            assert_eq!(log.borrow().events, expected);
+            assert!(check(owner.advance())?.is_none());
+            assert_eq!(owner.restart().err(), Some(Error::NotRetired));
+            assert!(!check(owner.cancel_unbooted())?);
+            assert_eq!(
+                owner.start_once(&Admission::new()),
+                Err(StartupFailure::Consumed)
+            );
+            assert_eq!(log.borrow().events, expected);
+        }
+        Ok(())
+    }
+
     fn inputs(inventory: Inventory, log: &Log) -> ([Option<Device>; MAX_DEVICES], Shared) {
         (
             inventory.boots().map(|boot| {
