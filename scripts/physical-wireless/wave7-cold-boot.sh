@@ -13,7 +13,8 @@ usage() {
 wave7-cold-boot.sh stock CAMPAIGN WORKER LEASE NEW_RECEIPT
 wave7-cold-boot.sh prepare FIT VERIFIED_RAM_ROOT LINKED_ELF FLAT_KERNEL CONFIG RELEASE OPENWRT_REV WIRELESS_REV NEW_RECEIPT
 wave7-cold-boot.sh observe unexposed|running CAMPAIGN WORKER LEASE PINS_RECEIPT STOCK_RECEIPT START_OR_none NEW_RECEIPT
-wave7-cold-boot.sh start CAMPAIGN WORKER LEASE PINS_RECEIPT STOCK_RECEIPT UNEXPOSED_RECEIPT EXTERNAL_POWER_EVIDENCE NEW_RECEIPT
+wave7-cold-boot.sh start CAMPAIGN WORKER LEASE PINS_RECEIPT STOCK_RECEIPT UNEXPOSED_RECEIPT EXTERNAL_POWER_EVIDENCE OBSERVATION_SECONDS NEW_RECEIPT
+wave7-cold-boot.sh diagnose CAMPAIGN WORKER LEASE PINS_RECEIPT STOCK_RECEIPT UNEXPOSED_RECEIPT OBSERVATION_SECONDS NEW_RECEIPT
 wave7-cold-boot.sh restored CAMPAIGN WORKER LEASE STOCK_RECEIPT DIAGNOSTIC_RECEIPT_OR_none EXTERNAL_POWER_EVIDENCE NEW_RECEIPT
 wave7-cold-boot.sh measurement-pins PINS_RECEIPT RUNNING_RECEIPT
 wave7-cold-boot.sh hold-check LEASE
@@ -26,7 +27,10 @@ Neither operation is a cold-reset witness or permission to start.
 Only the supervised physical operator may invoke start after independently
 qualifying complete board power loss and a cold restoration path. The
 supplied evidence is retained verbatim; this harness cannot attest power
-loss from software. An uncertain or failed attempt leaves the hold intact.
+loss from software. An uncertain or failed attempt leaves the hold intact. The observation
+budget limits the host SSH session, not the physical lifetime; a timeout
+is never a cancellation or permission to retry. Diagnose collects
+read-only same-boot evidence independently of the start receipt.
 HELP
     exit 2
 }
@@ -219,16 +223,62 @@ verify_unexposed() {
         die 'invalid original diagnostic boot'
     printf '%s\n' "$id"
 }
+# Bound the host's observation only. The remote insertion may continue
+# after SSH disconnects; hardware must remain held through cold recovery.
+observation_budget() {
+    [[ $1 =~ ^[1-9][0-9]{0,5}$ ]] || die 'positive integer observation seconds required'
+}
+diagnostic_seal() (
+    cd "$1"
+    sha256sum pins.txt pins.sha256 stock.sha256 lease.txt hold.json harness-revision \
+        unexposed.sha256 observation-seconds diagnostic.rc diagnostic.stdout diagnostic.stderr
+)
+diagnose() (
+    [[ $# == 8 ]] || usage
+    local campaign=$1 worker=$2 lease=$3 pins=$4 stock=$5 previous=$6 seconds=$7 out=$8
+    local pin_values release module knote modhash mnote confighash payload hold prior rc=0
+    observation_budget "$seconds"
+    lease_check "$worker" "$lease"
+    hold=$(hold_check "$lease") || die 'persistent recovery hold missing'
+    pin_values=$(read_pins "$pins") || die 'invalid observation pins'
+    read -r release module knote modhash mnote confighash payload <<<"$pin_values"
+    [[ $(cat "$stock/status") == stock-snapshot ]] || die 'original stock snapshot required'
+    prior=$(verify_unexposed "$pins" "$stock" "$hold" "$previous") || die 'invalid original observation'
+    mkdir -- "$out"
+    printf 'incomplete\n' >"$out/status"
+    cp "$pins/pins.txt" "$pins/pins.sha256" "$out/"
+    cp "$lease" "$out/lease.txt"
+    printf '%s\n' "$hold" >"$out/hold.json"
+    digest "$stock/stock.txt" >"$out/stock.sha256"
+    digest "$previous/observation.sha256" >"$out/unexposed.sha256"
+    git -C "$here" rev-parse HEAD >"$out/harness-revision"
+    printf '%s\n' "$seconds" >"$out/observation-seconds"
+    safe_args coldboot-diagnose "$prior" "$release" "$knote" "$module" "$modhash" "$confighash" "$payload"
+    "$campaign" hardware-run "$worker" "$lease" timeout --foreground --kill-after=5s "${seconds}s" \
+        ssh -o BatchMode=yes -o ConnectTimeout=5 wave7-openwrt \
+        "sh -s -- coldboot-diagnose $prior $release $knote $module $modhash $confighash $payload" \
+        <"$remote" >"$out/diagnostic.stdout" 2>"$out/diagnostic.stderr" || rc=$?
+    printf '%s\n' "$rc" >"$out/diagnostic.rc"
+    diagnostic_seal "$out" >"$out/diagnostic.sha256"
+    lease_check "$worker" "$lease"
+    [[ $(hold_check "$lease") == "$hold" ]] || die 'recovery hold changed'
+    [[ $rc == 0 && $(field "$out/diagnostic.stdout" diagnostic_boot_id) == "$prior" &&
+       $(rg -Fxc COLD_BOOT_DIAGNOSTIC_CAPTURE_PASS "$out/diagnostic.stdout") == 1 ]] ||
+        die 'diagnostic capture incomplete; retain hold'
+    printf 'diagnostic-captured\n' >"$out/status"
+    printf 'COLD BOOT READ-ONLY DIAGNOSTIC: %s\n' "$out"
+)
 start_seal() (
     cd "$1"
     sha256sum pins.txt pins.sha256 stock.sha256 lease.txt hold.json harness-revision \
-        unexposed.sha256 power-evidence start.rc start.stdout start.stderr
+        unexposed.sha256 power-evidence observation-seconds start.rc start.stdout start.stderr
 )
 start_result() {
     local out=$1 stock_boot=$2 id
     [[ -s "$out/power-evidence" && -f "$out/power-evidence" && ! -L "$out/power-evidence" ]] ||
         die 'external cold-power evidence missing'
     hash_value "$(cat "$out/unexposed.sha256")" || die 'original unexposed seal missing'
+    observation_budget "$(cat "$out/observation-seconds")" || return 1
     [[ $(cat "$out/start.rc") == 0 ]] || die 'original one-shot start did not succeed'
     observation_policy "$out/start.stdout" || die 'one-shot admission policy missing'
     observation_artifact "$out/start.stdout" "$out/pins.txt" unexposed ||
@@ -253,9 +303,10 @@ verify_started() {
     start_result "$previous" "$(field "$stock/stock.txt" boot_id)"
 }
 start() (
-    [[ $# == 8 ]] || usage
-    local campaign=$1 worker=$2 lease=$3 pins=$4 stock=$5 previous=$6 evidence=$7 out=$8
+    [[ $# == 9 ]] || usage
+    local campaign=$1 worker=$2 lease=$3 pins=$4 stock=$5 previous=$6 evidence=$7 seconds=$8 out=$9
     local release module knote modhash mnote confighash payload pin_values hold stock_boot prior rc=0
+    observation_budget "$seconds"
     lease_check "$worker" "$lease"
     hold=$(hold_check "$lease") || die 'persistent recovery hold missing'
     pin_values=$(read_pins "$pins") || die 'invalid observation pins'
@@ -275,16 +326,23 @@ start() (
     digest "$stock/stock.txt" >"$out/stock.sha256"
     digest "$previous/observation.sha256" >"$out/unexposed.sha256"
     git -C "$here" rev-parse HEAD >"$out/harness-revision"
+    printf '%s\n' "$seconds" >"$out/observation-seconds"
     safe_args coldboot-start "$stock_boot" "$prior" "$release" "$knote" "$module" "$modhash" "$mnote" "$confighash" "$payload"
-    "$campaign" hardware-run "$worker" "$lease" ssh -o BatchMode=yes -o ConnectTimeout=5 wave7-openwrt \
+    "$campaign" hardware-run "$worker" "$lease" timeout --foreground --kill-after=5s "${seconds}s" \
+        ssh -o BatchMode=yes -o ConnectTimeout=5 wave7-openwrt \
         "sh -s -- coldboot-start $stock_boot $prior $release $knote $module $modhash $mnote $confighash $payload" \
         <"$remote" >"$out/start.stdout" 2>"$out/start.stderr" || rc=$?
     printf '%s\n' "$rc" >"$out/start.rc"
     start_seal "$out" >"$out/start.sha256"
     lease_check "$worker" "$lease"
     [[ $(hold_check "$lease") == "$hold" ]] || die 'recovery hold changed'
-    [[ $(start_result "$out" "$stock_boot") == "$prior" ]] ||
+    if [[ $(start_result "$out" "$stock_boot") != "$prior" ]]; then
+        # Independently capture a same-boot failure, even after SSH timed
+        # out. This is diagnostic evidence, not proof of retirement.
+        "$here/wave7-cold-boot.sh" diagnose "$campaign" "$worker" "$lease" "$pins" "$stock" "$previous" "$seconds" "$out/diagnostic" ||
+            printf 'Read-only diagnostic incomplete; original hold retained\n' >&2
         die 'one-shot start incomplete; retain hold until cold restoration'
+    fi
     printf 'started-diagnostic\n' >"$out/status"
     printf 'COLD BOOT ONE-SHOT START: %s\n' "$out"
 )
@@ -555,15 +613,59 @@ printf 'fixture transport failed\n' >&2
 exit 9
 FIXTURE
     chmod +x "$tmp/failing-campaign"
-    reject start "$tmp/failing-campaign" fixture "$lease" "$tmp/pins" "$tmp/stock" "$tmp/unexposed-receipt" "$tmp/missing-witness" "$tmp/not-started"
+    reject start "$tmp/failing-campaign" fixture "$lease" "$tmp/pins" "$tmp/stock" "$tmp/unexposed-receipt" "$tmp/missing-witness" 30 "$tmp/not-started"
     [[ ! -e "$tmp/not-started" ]] || die 'missing witness attempted exposure'
     printf 'fixture external power evidence (not physical)\n' >"$tmp/witness"
-    reject start "$tmp/failing-campaign" fixture "$lease" "$tmp/pins" "$tmp/stock" "$tmp/unexposed-receipt" "$tmp/witness" "$tmp/failed-start"
+    reject start "$tmp/failing-campaign" fixture "$lease" "$tmp/pins" "$tmp/stock" "$tmp/unexposed-receipt" "$tmp/witness" 30 "$tmp/failed-start"
     [[ $(cat "$tmp/failed-start/status") == incomplete && $(cat "$tmp/failed-start/start.rc") == 9 &&
        $(hold_check "$lease") == "$fixture_hold" ]] || die 'failed start did not retain incomplete evidence and hold'
     receipt_sealed start_seal "$tmp/failed-start" start.sha256 || die 'failed receipt was not sealed'
     cmp -s "$tmp/witness" "$tmp/failed-start/power-evidence" || die 'external evidence lost'
     reject verify_started "$tmp/pins" "$tmp/stock" "$fixture_hold" "$tmp/failed-start"
+
+    [[ $(cat "$tmp/failed-start/diagnostic/status") == incomplete &&
+       $(cat "$tmp/failed-start/diagnostic/diagnostic.rc") == 9 ]] ||
+        die 'transport failure did not preserve independent capture'
+    receipt_sealed diagnostic_seal "$tmp/failed-start/diagnostic" diagnostic.sha256 ||
+        die 'incomplete diagnostic not sealed'
+    cat >"$tmp/diagnostic-campaign" <<'FIXTURE'
+#!/bin/sh
+[ "$1" = hardware-run ] && [ "$4" = timeout ] || exit 99
+cat >/dev/null
+case "$*" in *coldboot-diagnose*)
+    printf 'diagnostic_boot_id=11111111-2222-3333-4444-555555555555\n'
+    printf 'attempt=present\nCOLD_BOOT_DIAGNOSTIC_CAPTURE_PASS\n'
+    ;;
+*) exit 99 ;;
+esac
+FIXTURE
+    chmod +x "$tmp/diagnostic-campaign"
+    diagnose "$tmp/diagnostic-campaign" fixture "$lease" "$tmp/pins" "$tmp/stock" "$tmp/unexposed-receipt" 30 "$tmp/diagnostic"
+    [[ $(cat "$tmp/diagnostic/status") == diagnostic-captured ]] ||
+        die 'same-boot diagnostic not retained'
+    receipt_sealed diagnostic_seal "$tmp/diagnostic" diagnostic.sha256
+    printf 'modified\n' >>"$tmp/diagnostic/diagnostic.stdout"
+    reject receipt_sealed diagnostic_seal "$tmp/diagnostic" diagnostic.sha256
+    reject diagnose "$tmp/diagnostic-campaign" fixture "$lease" "$tmp/pins" "$tmp/stock" "$tmp/unexposed-receipt" 0 "$tmp/invalid-budget"
+
+    sed 's/11111111-2222-3333-4444-555555555555/66666666-7777-8888-9999-aaaaaaaaaaaa/' "$tmp/diagnostic-campaign" >"$tmp/wrong-boot-campaign"
+    chmod +x "$tmp/wrong-boot-campaign"
+    reject diagnose "$tmp/wrong-boot-campaign" fixture "$lease" "$tmp/pins" "$tmp/stock" "$tmp/unexposed-receipt" 30 "$tmp/wrong-boot"
+    [[ $(cat "$tmp/wrong-boot/status") == incomplete ]] || die 'foreign boot admitted'
+    receipt_sealed diagnostic_seal "$tmp/wrong-boot" diagnostic.sha256
+    # A timeout is not a successful start, even if the remote insertion
+    # continues and a later same-boot read-only capture is available.
+    sed 's/\*) exit 99/\*) printf "fixture observation expired\\n" >\&2; exit 124/' "$tmp/diagnostic-campaign" >"$tmp/timeout-campaign"
+    chmod +x "$tmp/timeout-campaign"
+    reject start "$tmp/timeout-campaign" fixture "$lease" "$tmp/pins" "$tmp/stock" "$tmp/unexposed-receipt" "$tmp/witness" 30 "$tmp/timeout-start"
+    [[ $(cat "$tmp/timeout-start/start.rc") == 124 &&
+       $(cat "$tmp/timeout-start/status") == incomplete &&
+       $(cat "$tmp/timeout-start/diagnostic/status") == diagnostic-captured &&
+       $(hold_check "$lease") == "$fixture_hold" ]] ||
+        die 'observation expiry did not retain the hold and capture'
+    receipt_sealed start_seal "$tmp/timeout-start" start.sha256
+    receipt_sealed diagnostic_seal "$tmp/timeout-start/diagnostic" diagnostic.sha256
+    reject verify_started "$tmp/pins" "$tmp/stock" "$fixture_hold" "$tmp/timeout-start"
 
     cp -a "$tmp/failed-start" "$tmp/start-fixture"
     cp "$tmp/unexposed-receipt/observation.txt" "$tmp/start-fixture/start.stdout"
@@ -780,6 +882,7 @@ case "${1:-}" in
     prepare) shift; prepare "$@" ;;
     observe) shift; observe "$@" ;;
     start) shift; start "$@" ;;
+    diagnose) shift; diagnose "$@" ;;
     hold-check)
         [[ $# == 2 ]] || usage
         hold_check "$2"

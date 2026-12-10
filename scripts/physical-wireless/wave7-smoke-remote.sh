@@ -791,6 +791,71 @@ coldboot_start() (
     printf 'start_boot_id=%s\nCOLD_BOOT_START_PASS\n' "$expected"
 )
 
+# Read-only evidence from the original boot, including partial/failed
+# insertion. Do not require a bound driver or a successful startup, and
+# never invoke any image helper that mutates hardware state.
+coldboot_diagnose() (
+    local expected="$1" release="$2" knote="$3" module="$4" modhash="$5"
+    local config="$6" payload="$7" r d f task comm
+    [ "$module" = wireless_ath12k_coldboot_native ] || die 'wrong diagnostic module'
+    [ "$(boot_id)" = "$expected" ] || die 'diagnostic boot changed'
+    [ "$(uname -r)" = "$release" ] &&
+        [ "$(digest /sys/kernel/notes)" = "$knote" ] &&
+        [ "$(gzip -dc /proc/config.gz | stream_digest)" = "$config" ] &&
+        [ "$(digest "/lib/modules/$release/$module.ko")" = "$modhash" ] &&
+        [ "$(coldboot_payload_manifest / "$release" | stream_digest)" = "$payload" ] ||
+        die 'diagnostic identity differs'
+    coldboot_cmdline /proc/cmdline || die 'wrong diagnostic cmdline'
+    coldboot_dt_policy /sys/firmware/devicetree/base || die 'wrong diagnostic DT'
+    printf 'diagnostic_boot_id=%s\n' "$expected"
+    printf '%s\n' '--- uptime ---'
+    cat /proc/uptime
+    printf '%s\n' '--- panic and mounts ---'
+    cat /proc/sys/kernel/panic /proc/self/mountinfo
+    printf '%s\n' '--- loaded modules ---'
+    cat /proc/modules
+    printf '%s\n' '--- remoteproc ---'
+    for r in /sys/class/remoteproc/remoteproc*; do
+        [ -d "$r" ] || continue
+        printf '%s\n' "$r"
+        for f in name state firmware; do
+            printf '%s=' "$f"; cat "$r/$f"
+        done
+    done
+    printf '%s\n' '--- original platform drivers and wiphys ---'
+    for d in "$(coldboot_platform /sys qcom,ipq5332-wifi)" "$(coldboot_platform /sys qcom,qcn6432-wifi)"; do
+        [ -d "$d" ] || die 'original platform absent'
+        printf 'platform=%s\n' "$d"
+        if [ -L "$d/driver" ]; then readlink -f "$d/driver"; else printf '%s\n' unbound; fi
+    done
+    ls -l /sys/class/ieee80211/ /sys/bus/platform/drivers/"$module"/ 2>&1 || :
+    printf '%s\n' '--- one-shot marker and module log ---'
+    if [ -d /tmp/wave7-coldboot-attempt ] && [ ! -L /tmp/wave7-coldboot-attempt ]; then
+        printf '%s\n' 'attempt=present'
+        ls -l /tmp/wave7-coldboot-attempt/
+        f=/tmp/wave7-coldboot-attempt/modprobe.log
+        if [ -f "$f" ] && [ ! -L "$f" ]; then cat "$f"; fi
+    else
+        printf '%s\n' 'attempt=absent'
+    fi
+    printf '%s\n' '--- process list and module insertion waiters ---'
+    ps w
+    for task in /proc/[0-9]*; do
+        [ -r "$task/comm" ] || continue
+        comm=$(cat "$task/comm" 2>/dev/null) || continue
+        case "$comm" in modprobe|insmod|kmodloader)
+            printf 'task=%s %s\n' "$task" "$comm"
+            cat "$task/status" "$task/wchan" "$task/stack" 2>&1 || :
+            ;;
+        esac
+    done
+    printf '%s\n' '--- full kernel log ---'
+    dmesg || die 'kernel log unavailable'
+    [ "$(boot_id)" = "$expected" ] &&
+        [ "$(digest /sys/kernel/notes)" = "$knote" ] || die 'diagnostic boot changed during capture'
+    printf 'COLD_BOOT_DIAGNOSTIC_CAPTURE_PASS\n'
+)
+
 # Reuse the complete diagnostic observation before attesting the original
 # AP owner. Only stable artifact and interface identities enter the
 # before/after comparison; iw traffic counters are not identity fields.
@@ -845,6 +910,11 @@ case "${1:-}" in
         [ "$#" -eq 10 ] || die 'coldboot-start STOCK_BOOT EXPECTED_BOOT RELEASE KERNEL_NOTE MODULE MODULE_HASH MODULE_NOTE CONFIG_HASH PAYLOAD_HASH'
         shift
         coldboot_start "$@"
+        ;;
+    coldboot-diagnose)
+        [ "$#" -eq 8 ] || die 'coldboot-diagnose BOOT RELEASE KERNEL_NOTE MODULE MODULE_HASH CONFIG_HASH PAYLOAD_HASH'
+        shift
+        coldboot_diagnose "$@"
         ;;
     coldboot-ap-identity)
         [ "$#" -eq 11 ] || die 'coldboot-ap-identity requires diagnostic artifact and original AP'

@@ -149,8 +149,41 @@ leaves the receipt incomplete and the original recovery hold active.
 ```sh
 scripts/physical-wireless/wave7-cold-boot.sh start \
     "$CAMPAIGN" "$WORKER" "$LEASE" "$OUT/pins" "$OUT/stock" \
-    "$OUT/unexposed" "$INITIAL_POWER_EVIDENCE" "$OUT/start"
+    "$OUT/unexposed" "$INITIAL_POWER_EVIDENCE" "$OBSERVATION_SECONDS" "$OUT/start"
 ```
+
+Choose the observation budget explicitly from the actual startup
+protocol bounds and available lease. It bounds only the host SSH
+observation, not the radio's physical ownership or module insertion.
+For the first trial, the outer 100-second command limit expired while
+the second platform probe was still executing; the remote process
+continued, so that expiry did not cancel the insertion. Keep the
+external command execution budget above the start and independent
+diagnostic observation budgets combined, with setup/sealing margin.
+For example, 180 seconds for each observation fits a 600-second
+outer execution limit. This is not a radio protocol timeout.
+
+The harness seals the start output, exit code and requested observation
+budget even when its own observation times out. On any incomplete
+start, it automatically attempts a second, read-only diagnostic
+collection using the original unexposed receipt and same persistent
+hold. It captures the actual kernel log, module and original platform
+driver inventory, remoteproc states, attempt marker, process list and
+available module insertion waiter stacks. It independently verifies
+the same boot, kernel note, module, config and payload, and seals
+the capture even on transport failure. It does not require successful
+startup or attempt any second insertion. If an external supervisor
+interrupts the harness itself, collect the same evidence separately:
+
+```sh
+scripts/physical-wireless/wave7-cold-boot.sh diagnose \
+    "$CAMPAIGN" "$WORKER" "$LEASE" "$OUT/pins" "$OUT/stock" \
+    "$OUT/unexposed" "$OBSERVATION_SECONDS" "$OUT/failure-diagnostic"
+```
+
+A completed diagnostic capture is not a successful start, physical
+retirement receipt, or permission to release the hold. Preserve the
+original attempt and recover through a whole-board cold cycle.
 
 Only a sealed successful start receipt authorizes a running observation.
 Collect the same original boot and artifact identity:
