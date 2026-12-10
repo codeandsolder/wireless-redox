@@ -818,8 +818,14 @@ mod lifecycle_check {
     ) -> Pending = Pending::physical;
 
     #[used]
-    static PROOFS: fn(KVVec<scheduled::WaveformGrant>) -> Result<kernel::sync::Arc<Proofs>> =
-        Proofs::new;
+    static PROOFS: fn(
+        &mut rf::Owner<'_, rf::Policy<'static>>,
+        wireless_mt7925::status::Station,
+        rf::NetworkEvidence,
+        &[rf::ClientWaveform],
+        &[wireless_mt7925::regulatory::Permit],
+        u64,
+    ) -> Result<(scheduled::ClientReservation, kernel::sync::Arc<Proofs>)> = Proofs::reserve_client;
 
     #[used]
     static SUSPEND: unsafe fn(&mut Live<'_>) -> core::result::Result<(), mt7925_setup::Failure> =
@@ -1182,7 +1188,8 @@ mod worker_check {
     };
 
     #[used]
-    static NEW: fn(Session, NonZeroU64, wireless_mt7925::scan::retirement::Layout) -> Batch = Batch::new;
+    static NEW: fn(Session, NonZeroU64, wireless_mt7925::scan::retirement::Layout) -> Batch =
+        Batch::new;
     #[used]
     static ADVANCE: unsafe fn(
         &mut Batch,

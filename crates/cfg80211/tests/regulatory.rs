@@ -1189,3 +1189,163 @@ fn owned_policy_preserves_independent_source_semantics_after_input_drops() -> Re
     assert_eq!(owner.request(request, 2), Err(Error::Prohibited));
     Ok(())
 }
+
+#[test]
+fn private_client_waveform_set_rolls_back_all_partial_reservations() -> Result<(), Error> {
+    use wireless_cfg80211::regulatory::ClientWaveform;
+    let channels = [entry(ch(Band::Ghz5, 36)), entry(ch(Band::Ghz5, 40))];
+    let rules = [rule(5_150_000, 5_250_000, 80_000)];
+    let mut authority = authority(
+        policy(&channels, &rules),
+        [DfsSlot::empty(); 2],
+        [GrantSlot::empty(); 2],
+        [NetworkSlot::empty(); 1],
+    )?;
+    let mut owner = authority.owner();
+    let channel = def(Band::Ghz5, 36)?;
+    let evidence = NetworkEvidence {
+        bssid: [2, 0, 0, 0, 0, 1],
+        channel,
+        class: PowerClass::Legacy,
+        limits: Limits::default(),
+        expires_ms: 100,
+    };
+    let ofdm = ClientWaveform {
+        channel,
+        phy: Phy::Ofdm,
+        power: POWER,
+        expires_ms: 90,
+    };
+    let he = ClientWaveform {
+        phy: Phy::He,
+        ..ofdm
+    };
+    let eht = ClientWaveform {
+        phy: Phy::Eht,
+        ..ofdm
+    };
+    let mut overfull = [None; 3];
+    assert_eq!(
+        owner.reserve_client_set(evidence, &[ofdm, he, eht], &mut overfull, 1),
+        Err(Error::Capacity)
+    );
+    assert_eq!(overfull, [None; 3]);
+    let mut output = [None; 2];
+    let invalid = ClientWaveform {
+        channel: def(Band::Ghz5, 40)?,
+        ..he
+    };
+    assert_eq!(
+        owner.reserve_client_set(evidence, &[ofdm, invalid], &mut output, 2),
+        Err(Error::Evidence)
+    );
+    assert_eq!(output, [None; 2]);
+    assert_eq!(
+        owner.reserve_client_set(evidence, &[ofdm, ofdm], &mut output, 3),
+        Err(Error::Evidence)
+    );
+    let network = owner.reserve_client_set(evidence, &[ofdm, he], &mut output, 4)?;
+    let [Some(a), Some(b)] = output else {
+        return Err(Error::Stale);
+    };
+    assert_eq!(a.context, b.context);
+    assert_ne!(a.ticket, b.ticket);
+    assert_eq!(owner.validate(a.ticket, true, 5)?, &a);
+    assert_eq!(owner.validate(b.ticket, true, 5)?, &b);
+    assert_eq!(
+        owner.revoke_client_set(network, &[Some(a)], 6),
+        Err(Error::Busy)
+    );
+    assert_eq!(owner.validate(a.ticket, true, 6)?, &a);
+    assert_eq!(owner.validate(b.ticket, true, 6)?, &b);
+    owner.revoke_client_set(network, &output, 6)?;
+    owner.revoke_client_set(network, &output, 6)?;
+    assert_eq!(owner.validate(a.ticket, true, 6), Err(Error::Stale));
+    assert_eq!(owner.validate(b.ticket, true, 6), Err(Error::Stale));
+    // Reject a foreign/duplicate/incomplete receipt before freeing anything.
+    let mut duplicate = [Some(a), Some(a)];
+    assert_eq!(
+        owner.release_client_set_after_drain(network, &mut duplicate, 7),
+        Err(Error::Stale)
+    );
+    assert_eq!(duplicate, [Some(a), Some(a)]);
+    let mut partial = [Some(a)];
+    assert_eq!(
+        owner.release_client_set_after_drain(network, &mut partial, 7),
+        Err(Error::Busy)
+    );
+    assert_eq!(partial, [Some(a)]);
+    let new = owner.authorize_network(evidence, 8)?;
+    assert_ne!(network, new);
+    assert_eq!(
+        owner.request(tx(channel, Operation::Client(new), 90), 8),
+        Err(Error::Busy)
+    );
+    owner.release_client_set_after_drain(network, &mut output, 9)?;
+    assert_eq!(output, [None; 2]);
+    // The old release did not withdraw a replacement using the same slot.
+    let replacement = owner.request(tx(channel, Operation::Client(new), 90), 10)?;
+    assert_ne!(replacement.ticket, a.ticket);
+    assert_ne!(replacement.ticket, b.ticket);
+    assert_eq!(
+        owner.release_client_set_after_drain(network, &mut [Some(a), Some(b)], 11),
+        Err(Error::Stale)
+    );
+    assert_eq!(owner.validate(replacement.ticket, true, 12)?, &replacement);
+    Ok(())
+}
+
+#[test]
+fn failed_client_set_does_not_change_existing_radio_owner() -> Result<(), Error> {
+    use wireless_cfg80211::regulatory::ClientWaveform;
+    let channels = [entry(ch(Band::Ghz5, 36)), entry(ch(Band::Ghz5, 40))];
+    let rules = [rule(5_150_000, 5_250_000, 80_000)];
+    let mut authority = authority(
+        policy(&channels, &rules),
+        [DfsSlot::empty(); 2],
+        [GrantSlot::empty(); 2],
+        [NetworkSlot::empty(); 1],
+    )?;
+    let mut owner = authority.owner();
+    let channel = def(Band::Ghz5, 36)?;
+    let listener = owner.request(
+        Request {
+            channel,
+            operation: Operation::Listen(PowerClass::Legacy),
+            phy: Phy::Ofdm,
+            power: None,
+            expires_ms: 100,
+        },
+        0,
+    )?;
+    let evidence = NetworkEvidence {
+        bssid: [2, 1, 2, 3, 4, 5],
+        channel,
+        class: PowerClass::Legacy,
+        limits: Limits::default(),
+        expires_ms: 100,
+    };
+    let ofdm = ClientWaveform {
+        channel,
+        phy: Phy::Ofdm,
+        power: POWER,
+        expires_ms: 90,
+    };
+    let he = ClientWaveform {
+        phy: Phy::He,
+        ..ofdm
+    };
+    let mut output = [None; 2];
+    assert_eq!(
+        owner.reserve_client_set(evidence, &[ofdm, he], &mut output, 1),
+        Err(Error::Capacity)
+    );
+    assert_eq!(output, [None; 2]);
+    assert_eq!(owner.validate(listener.ticket, false, 2)?, &listener);
+    let mut one = [None];
+    let network = owner.reserve_client_set(evidence, &[ofdm], &mut one, 3)?;
+    assert_eq!(one[0].ok_or(Error::Stale)?.context, listener.context);
+    owner.release_client_set_after_drain(network, &mut one, 4)?;
+    assert_eq!(owner.validate(listener.ticket, false, 5)?, &listener);
+    Ok(())
+}

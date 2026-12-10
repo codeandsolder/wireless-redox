@@ -4,7 +4,10 @@
 //! All RF waveform grants and the actual MLME/scheduler receipt survive until
 //! physical retirement. The caller serializes the shared owners at publication.
 
-use kernel::{prelude::*, sync::Arc};
+use kernel::{
+    prelude::*,
+    sync::{Arc, UniqueArc},
+};
 use wireless_cfg80211::{
     dispatch,
     inventory::{ProfileSource, Registry},
@@ -51,9 +54,44 @@ use super::super::{
 /// Original shared grant for an actual firmware BSS interface.
 /// The upper RF owner reserves these for every potential firmware fallback.
 #[derive(Clone, Copy)]
-pub(crate) struct WaveformGrant {
-    pub(crate) interface: Station,
-    pub(crate) grant: rf::Grant,
+struct WaveformGrant {
+    interface: Station,
+    grant: rf::Grant,
+}
+
+/// Original network authorization and all of its RF producer reservations.
+/// The immutable proof projection may be cloned by the TX owners; only
+/// this receipt may retire the actual network/waveform set.
+#[must_use = "retain through private cancellation or physical drain"]
+pub(crate) struct ClientReservation {
+    network: rf::NetworkGrant,
+    grants: KVVec<Option<rf::Grant>>,
+}
+
+impl ClientReservation {
+    pub(crate) fn primary(&self) -> Result<rf::Grant> {
+        self.grants.first().copied().flatten().ok_or(EINVAL)
+    }
+
+    /// Close all current admission before stopping the original producers.
+    pub(crate) fn revoke<R: rf::PolicyProvider>(
+        &self,
+        owner: &mut rf::Owner<'_, R>,
+        now: u64,
+    ) -> core::result::Result<(), rf::Error> {
+        owner.revoke_client_set(self.network, self.grants.as_slice(), now)
+    }
+
+    /// # Safety
+    /// The caller has either never published these reservations or joined
+    /// every physical producer, DMA and callback referencing their tickets.
+    pub(crate) unsafe fn release<R: rf::PolicyProvider>(
+        &mut self,
+        owner: &mut rf::Owner<'_, R>,
+        now: u64,
+    ) -> core::result::Result<(), rf::Error> {
+        owner.release_client_set_after_drain(self.network, self.grants.as_mut_slice(), now)
+    }
 }
 
 /// One immutable association's original shared RF grants, and their derived
@@ -61,6 +99,16 @@ pub(crate) struct WaveformGrant {
 pub(crate) struct Proofs {
     waveforms: KVVec<WaveformGrant>,
     native: KVVec<Grant>,
+}
+
+fn rf_errno(error: rf::Error) -> Error {
+    match error {
+        rf::Error::Capacity => ENOSPC,
+        rf::Error::Busy | rf::Error::Dfs => EBUSY,
+        rf::Error::Prohibited | rf::Error::Evidence => EACCES,
+        rf::Error::Stale => ESTALE,
+        rf::Error::Geometry | rf::Error::Policy | rf::Error::Time => EINVAL,
+    }
 }
 
 fn client(class: rf::PowerClass) -> Client {
@@ -133,44 +181,65 @@ pub(crate) fn qualify_client_grant(grant: &rf::Grant, bssid: [u8; 6], permit: Pe
 }
 
 impl Proofs {
-    /// Build the immutable proof set outside packet/physical queue locks.
-    /// A native BSS has precisely one current network and power class.
+    /// Reserve all possible waveforms of one original client interface.
+    /// Preallocate the receipt, projection and Arc before any grant is
+    /// created. Failure is a private transaction: no hardware can observe
+    /// the partially built set and all of its tickets are returned.
+    ///
+    /// The first waveform supplies the full tuning context. The caller
+    /// passes a current native permit for each actual waveform, not a
+    /// fabricated conducted-power ceiling.
     #[inline(never)]
-    pub(crate) fn new(waveforms: KVVec<WaveformGrant>) -> Result<Arc<Self>> {
-        if waveforms.is_empty() {
+    pub(crate) fn reserve_client<R: rf::PolicyProvider>(
+        owner: &mut rf::Owner<'_, R>,
+        interface: Station,
+        evidence: rf::NetworkEvidence,
+        requests: &[rf::ClientWaveform],
+        permits: &[Permit],
+        now: u64,
+    ) -> Result<(ClientReservation, Arc<Self>)> {
+        if interface.epoch.device != owner.radio()
+            || requests.len() != permits.len()
+            || requests.is_empty()
+        {
             return Err(EINVAL);
         }
-        let mut native = KVVec::new();
-        for (index, entry) in waveforms.iter().enumerate() {
-            if waveforms[..index]
-                .iter()
-                .any(|old| old.grant.ticket == entry.grant.ticket)
-                || entry.grant.admission.conducted_mbm.is_none()
-            {
-                return Err(EINVAL);
-            }
-            let (usage, bssid) = operation(&entry.grant)?;
-            if let Some(old) = waveforms[..index]
-                .iter()
-                .find(|old| old.interface == entry.interface)
-            {
-                if old.grant.context != entry.grant.context
-                    || operation(&old.grant)? != (usage, bssid)
-                    || old.grant.request.operation != entry.grant.request.operation
-                {
-                    return Err(EINVAL);
-                }
-            } else {
-                native.push(
-                    Grant {
-                        interface: entry.interface,
-                        usage,
-                    },
-                    GFP_KERNEL,
-                )?;
-            }
+        let usage = Usage::Client(client(evidence.class));
+        if permits.iter().any(|permit| {
+            permit.generation().epoch() != interface.epoch
+                || permit.usage() != usage
+                || permit.limit().is_none()
+        }) {
+            return Err(EACCES);
         }
-        Ok(Arc::new(Self { waveforms, native }, GFP_KERNEL)?)
+        let mut grants = KVVec::with_capacity(requests.len(), GFP_KERNEL)?;
+        grants.resize(requests.len(), None, GFP_KERNEL)?;
+        let mut waveforms = KVVec::with_capacity(requests.len(), GFP_KERNEL)?;
+        let mut native = KVVec::with_capacity(1, GFP_KERNEL)?;
+        native.push(Grant { interface, usage }, GFP_KERNEL)?;
+        let allocation = UniqueArc::new_uninit(GFP_KERNEL)?;
+        let network = owner
+            .reserve_client_set(evidence, requests, grants.as_mut_slice(), now)
+            .map_err(rf_errno)?;
+        let mut reservation = ClientReservation { network, grants };
+        let build = (|| {
+            for (slot, permit) in reservation.grants.iter().zip(permits) {
+                let grant = slot.ok_or(EINVAL)?;
+                qualify_client_grant(&grant, evidence.bssid, *permit)?;
+                waveforms
+                    .push_within_capacity(WaveformGrant { interface, grant })
+                    .map_err(|_| ENOMEM)?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = build {
+            // SAFETY: all grant/proof ownership is still private; the
+            // sole shared authority is locked and nothing was published.
+            unsafe { reservation.release(owner, now) }.map_err(rf_errno)?;
+            return Err(error);
+        }
+        let proofs = allocation.write(Self { waveforms, native }).into();
+        Ok((reservation, proofs))
     }
 
     pub(crate) fn contains(&self, ticket: rf::Ticket) -> bool {
