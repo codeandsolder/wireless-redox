@@ -27,6 +27,7 @@ enum Kind {
         interface: InterfaceView,
         revision: u64,
         peer: Option<[u8; 6]>,
+        link_stats: bool,
     },
     Regulatory {
         revision: u64,
@@ -225,18 +226,13 @@ where
                 link_stats,
             } => {
                 let frontend = self.live(target.id().wiphy()).ok_or(Error::NO_DEVICE)?;
-                // Legacy stations have no separate link records. MLD
-                // fragmentation requires a qualified per-peer snapshot,
-                // which this scalar owner cannot yet provide.
-                if link_stats && target.interface.valid_links != 0 {
-                    return Err(Error::UNSUPPORTED);
-                }
                 Kind::Stations {
                     interface: target.interface,
                     revision: frontend
                         .station_revision(target.interface)
                         .ok_or(Error::UNSUPPORTED)?,
                     peer,
+                    link_stats,
                 }
             }
             Operation::DumpReg => Kind::Regulatory {
@@ -395,7 +391,10 @@ where
         let frontend = self.live(view.id.wiphy()).ok_or(Error::NO_DEVICE)?;
         let revision = frontend.station_revision(view).ok_or(Error::UNSUPPORTED)?;
         self.with_station::<P, B, _>(view, revision, StationSelection::Address(peer), |record| {
-            record.ok_or(Error::NO_ENTRY)?.report.encode(false, output)
+            record
+                .ok_or(Error::NO_ENTRY)?
+                .report
+                .encode(false, false, output)
         })
     }
 
@@ -413,6 +412,7 @@ where
             interface,
             revision,
             peer,
+            link_stats,
         } = cursor.kind
         else {
             return Err(Error::INVALID);
@@ -452,7 +452,7 @@ where
                 record.incarnation.get(),
                 1,
                 output,
-                |_, out| record.report.encode(false, out),
+                |_, out| record.report.encode(false, link_stats, out),
                 append,
             )?;
             Ok(DumpProgress::Record)
