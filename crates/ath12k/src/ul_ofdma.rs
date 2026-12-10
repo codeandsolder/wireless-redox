@@ -7,7 +7,7 @@
 use crate::{
     peer::{Registry, Resolved},
     transport::VifTarget,
-    wmi::{Message, Services, Tag, Tlv},
+    wmi::{Message, MessageId, Services, Tag, Tlv},
     wmi_vdev::Kind,
 };
 use core::num::{NonZeroU8, NonZeroU16, NonZeroU64};
@@ -27,6 +27,14 @@ pub const MAX_PEERS: usize = 4;
 pub const MAX_FEEDBACK_PEERS: usize = 8;
 /// Maximum complete command including the WMI header.
 pub const MAX_BYTES: usize = 52;
+
+/// Manual UL trigger commands must never pass the generic WMI publication
+/// path. They require the original experimental owner, including current
+/// admission and a retained ingress fence; no production owner is qualified.
+#[must_use = "prevent bypass of manual trigger admission"]
+pub const fn is_command(id: MessageId) -> bool {
+    matches!(id, MessageId::UL_OFDMA_SU | MessageId::UL_OFDMA_MU)
+}
 
 /// Wire or ownership rejection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -279,7 +287,7 @@ impl Request<'_> {
                     return Err(Error::Geometry);
                 }
                 let words = [
-                    0x4d001,
+                    MessageId::UL_OFDMA_SU.get(),
                     0x048c_0024,
                     self.route.vif.vdev,
                     0,
@@ -300,7 +308,7 @@ impl Request<'_> {
             Trigger::Mu => {
                 let array_len = u32::try_from(count * 8).map_err(|_| Error::Geometry)?;
                 for (word, out) in [
-                    0x4d002,
+                    MessageId::UL_OFDMA_MU.get(),
                     0x048d_0008,
                     self.route.vif.vdev,
                     ac_code(self.ac),
@@ -408,7 +416,7 @@ impl Feedback {
     /// # Errors
     /// Wrong ID, malformed framing, invalid type or duplicate peer.
     pub fn parse(message: Message<'_>) -> Result<Self, Error> {
-        if message.header.id.get() != 0x4d001 {
+        if message.header.id != MessageId::UL_OFDMA_SU {
             return Err(Error::Wire);
         }
         let mut records = message.tlvs.iter();
@@ -455,7 +463,7 @@ impl Rx {
     /// # Errors
     /// Wrong ID, malformed nested record, duplicate peer or unqualified size.
     pub fn parse(message: Message<'_>) -> Result<Self, Error> {
-        if message.header.id.get() != 0x4d002 {
+        if message.header.id != MessageId::UL_OFDMA_MU {
             return Err(Error::Wire);
         }
         let mut records = message.tlvs.iter();
