@@ -844,3 +844,12 @@ and project original WBM fields using explicitly test-only age<100ms,
 nominal floor quantization and residual assumptions. Actual native
 runtime ownership, WMI snapshot request, TX/RX boundary and fractional
 phase/skew qualification remain before #410. No PHC advertisement.
+
+Final validation at e2d48248: 272 host tests passed, zero failures;
+strict Clippy passed for the same selected targets (ath12k, mac80211,
+MT7925 including ranging/FTM). Actual exact-kernel AArch64: all three
+objects compiled; shared mac80211 448 functions/max 1744 B, ath12k
+780 functions, adapter 1179 functions. New TqmReferenceBinding::observe
+416 B, native Mapping::sample_tqm_reference 96 B. No new stack
+violations; global gate still reports the same four baseline frames
+(three UL OFDMA, one RX skb). Temporary forced-codegen probe restored.
