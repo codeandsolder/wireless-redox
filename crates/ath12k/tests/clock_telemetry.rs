@@ -1395,7 +1395,7 @@ fn observed_producer_layout_reconciles_original_beacon_timestamps() -> TestResul
     let mhz = NonZeroU16::new(160).ok_or("MAC clock frequency")?;
     let format = OffsetFormat {
         order: OffsetWordOrder::LowThenHigh,
-        encoding: OffsetEncoding::Unsigned,
+        encoding: OffsetEncoding::TwosComplement,
         sense: OffsetSense::LocalMinusGlobal,
     };
     let binding = checked(Binding::new(
@@ -1425,5 +1425,113 @@ fn observed_producer_layout_reconciles_original_beacon_timestamps() -> TestResul
     assert_eq!(ipq_ppdu_start.wrapping_add(displacement), ipq.timestamp);
     assert_ne!(qcn_ppdu_start.wrapping_add(displacement), qcn.timestamp);
     assert_eq!(observed.format, format);
+    Ok(())
+}
+
+// Cold-boot stock receipt 2674cead: original timing payload at 6256,
+// independently captured beacon prefixes; see qualification record.
+const REBOOT_OFFSET: [u8; 32] = [
+    0x28, 0x01, 0xa0, 0x00, 0x6c, 0x3e, 0x9c, 0x24, 0, 0, 0, 0, 0xa2, 0x62, 0xe0, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0x3b, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+const REBOOT_IPQ_BEACON: [u8; 36] = [
+    0x80, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x70, 0x5a, 0x6f, 0x5a, 0xbb, 0x16, 0x70,
+    0x5a, 0x6f, 0x5a, 0xbb, 0x16, 0xf0, 0x72, 0x05, 0x80, 0x79, 0x24, 0, 0, 0, 0, 0x64, 0, 0x31,
+    0x04,
+];
+const REBOOT_QCN_BEACON: [u8; 36] = [
+    0x80, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x4e, 0x5a, 0x6f, 0x5a, 0xbb, 0x16, 0x4e,
+    0x5a, 0x6f, 0x5a, 0xbb, 0x16, 0x80, 0x75, 0x04, 0x60, 0xa8, 0x24, 0, 0, 0, 0, 0x64, 0, 0x31, 0,
+];
+
+#[test]
+fn original_negative_offset_reconciles_beacons_after_cold_boot() -> TestResult {
+    use wireless_ieee80211::discovery::Observation as Beacon;
+    let ipq = checked(Beacon::parse(&REBOOT_IPQ_BEACON))?;
+    let qcn = checked(Beacon::parse(&REBOOT_QCN_BEACON))?;
+    let report = checked(MloOffset::parse(&REBOOT_OFFSET))?;
+    let old = ingress();
+    let new = Ingress {
+        boot: BootIdentity {
+            generation: nz(3),
+            ..old.boot
+        },
+        ..old
+    };
+    let (global, local) = domains();
+    let new_global = Domain {
+        clock: Clock {
+            domain: nz(30),
+            ..global.clock
+        },
+        ..global
+    };
+    let new_local = Domain {
+        clock: Clock {
+            domain: nz(31),
+            ..local.clock
+        },
+        ..local
+    };
+    let format = OffsetFormat {
+        order: OffsetWordOrder::LowThenHigh,
+        encoding: OffsetEncoding::TwosComplement,
+        sense: OffsetSense::LocalMinusGlobal,
+    };
+    let mhz = NonZeroU16::new(160).ok_or("MAC clock frequency")?;
+    let selector = Selector {
+        chip: 0,
+        pdev_mask: 1,
+    };
+    let old_binding = checked(Binding::new(
+        old,
+        selector,
+        mhz,
+        radio(),
+        global,
+        local,
+        format,
+    ))?;
+    let new_binding = checked(Binding::new(
+        new,
+        selector,
+        mhz,
+        radio(),
+        new_global,
+        new_local,
+        format,
+    ))?;
+    let received = ReceivedOffset::new(Origin::Radio(new), report);
+    assert_eq!(
+        old_binding.observe(received, correction()),
+        Err(Error::Identity)
+    );
+    assert_eq!(
+        new_binding.observe(
+            ReceivedOffset::new(
+                Origin::Radio(old),
+                checked(MloOffset::parse(&BEACON_OFFSET))?
+            ),
+            correction()
+        ),
+        Err(Error::Identity)
+    );
+    let observation = checked(new_binding.observe(received, correction()))?;
+    assert_eq!(observation.sample.source.anchor().ticks, 614_219_372);
+    assert_eq!(observation.sample.target.anchor().ticks, 612_147_470);
+    assert_eq!(observation.sample.source.anchor().clock, new_global.clock);
+    assert_eq!(observation.sample.target.anchor().clock, new_local.clock);
+    // Original IPQ PPDU 47 at byte 4912, QCN PPDU 2097239 at 30928.
+    let displacement = observation
+        .sample
+        .target
+        .anchor()
+        .ticks
+        .wrapping_sub(observation.sample.source.anchor().ticks);
+    assert_eq!(614_014_307_u64.wrapping_add(displacement), ipq.timestamp);
+    assert_eq!(ipq.timestamp, 611_942_405);
+    assert_eq!(qcn.timestamp, 615_014_404);
+    assert_ne!(615_014_404_u64.wrapping_add(displacement), qcn.timestamp);
+    assert_eq!(report.offset_clocks_bits(), 59);
     Ok(())
 }
