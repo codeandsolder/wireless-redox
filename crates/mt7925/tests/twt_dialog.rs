@@ -3491,6 +3491,62 @@ mod owner_integration {
     }
 
     #[test]
+    fn published_delete_can_read_retained_closing_bss_but_add_cannot() -> TestResult {
+        let mut f = Fixture::new()?;
+        let ticket = f.start(1)?;
+        let (receipt, frame) = f.reserve(ticket)?;
+        f.arm(receipt, &frame)?;
+        let mut accepted = response(1, 0, 0, 4, 1000, 10)?;
+        accepted.token = frame[26];
+        checked(f.receive(&accepted.encode()))?;
+        assert_eq!(f.finish(receipt, true)?, ticket);
+        let prepared =
+            checked(f.owner.setup_command(ticket.id(), &f.registry))?.ok_or("candidate")?;
+        f.publish(&prepared)?;
+        let add = checked(f.owner.published_table(ticket))?;
+        checked(add.validate(&f.registry))?;
+        checked(f.owner.complete(
+            ticket,
+            Completion::Applied(prepared.candidate().ok_or("candidate")?),
+        ))?;
+        let close = checked(wire::teardown(Flow::Individual(1)))?;
+        checked(f.receive(&close))?;
+        let source = f.associated.route().source();
+        let interface = source.interface();
+        let peer = source.link().station;
+        checked(f.registry.close(peer))?;
+        checked(f.registry.close(interface))?;
+        assert_eq!(add.validate(&f.registry), Err(Error::Stale));
+        assert_eq!(f.associated.bss().validate(&f.registry), Err(Error::Stale));
+        let remove = checked(f.owner.begin_firmware_action(
+            ticket.id(),
+            Action::Terminate,
+            NEGOTIATION_TIME,
+            nz(100),
+        ))?;
+        let delete = checked(f.owner.prepare_delete(remove, &f.registry))?;
+        f.publish(&delete)?;
+        let publication = checked(f.owner.published_table(remove))?;
+        checked(publication.validate(&f.registry))?;
+        let mut foreign = Registry::new(Epoch {
+            generation: nz(EPOCH.generation.get() + 1),
+            ..EPOCH
+        });
+        install_interface(
+            &mut foreign,
+            Connection::InfrastructureStation,
+            BssState::Connected,
+            SELECTORS,
+        )?;
+        assert_eq!(publication.validate(&foreign), Err(Error::Stale));
+        // Once the original interface enters a firmware operation it is
+        // no longer the retained closing BSS whose revision was sampled.
+        let _pending = checked(f.registry.begin(peer, Operation::Remove))?;
+        assert!(publication.validate(&f.registry).is_ok());
+        Ok(())
+    }
+
+    #[test]
     fn native_terminal_routes_to_closed_original_without_reopening_association() -> TestResult {
         for visible in [false, true] {
             let mut f = Fixture::new()?;

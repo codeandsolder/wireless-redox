@@ -7,7 +7,7 @@
 
 use wireless_mac80211::twt::Ticket;
 
-use crate::{board_policy::Digests, session::Epoch};
+use crate::{board_policy::Digests, session::Epoch, station::Registry};
 
 use super::{Control, Diagnostic, Record, TABLE_COUNT, Target, TsfBinding};
 
@@ -248,6 +248,18 @@ impl Publication {
     #[must_use]
     pub const fn binding(&self) -> TsfBinding {
         self.binding
+    }
+
+    /// Rejoin the original acknowledged BSS around a physical read.
+    ///
+    /// The original delete may be inspected after packet admission closes,
+    /// while that exact BSS revision and activation are retained. An add,
+    /// standalone diagnostic or TSF query does not get this exception.
+    /// # Errors
+    /// Retired, reconfigured, reopened or otherwise foreign BSS.
+    pub fn validate(&self, registry: &Registry) -> Result<(), super::Error> {
+        self.binding
+            .validate_phase(registry, self.record.control() == Control::Delete)
     }
 
     /// Exact record that reached the original producer.

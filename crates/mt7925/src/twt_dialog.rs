@@ -930,6 +930,14 @@ impl TsfBinding {
     /// # Errors
     /// Stale interface, missing acknowledged BSS or unsupported role.
     pub fn new(registry: &Registry, interface: Station) -> Result<Self, Error> {
+        Self::resolve(registry, interface, false)
+    }
+
+    fn resolve(
+        registry: &Registry,
+        interface: Station,
+        allow_closing: bool,
+    ) -> Result<Self, Error> {
         let record = registry.record(interface).map_err(|_| Error::Stale)?;
         let Kind::Interface { bss } = record.kind else {
             return Err(Error::Target);
@@ -939,8 +947,9 @@ impl TsfBinding {
             .tx_bss(interface)
             .map_err(|_| Error::Stale)?
             .ok_or(Error::Stale)?;
-        if record.phase != Phase::Active || profile.connection != Connection::InfrastructureStation
-        {
+        let phase_allowed =
+            record.phase == Phase::Active || (allow_closing && record.phase == Phase::Closing);
+        if !phase_allowed || profile.connection != Connection::InfrastructureStation {
             return Err(Error::Stale);
         }
         Ok(Self {
@@ -957,7 +966,11 @@ impl TsfBinding {
     /// # Errors
     /// Closed, replaced or reconfigured interface.
     pub fn validate(self, registry: &Registry) -> Result<(), Error> {
-        if Self::new(registry, self.interface)? != self {
+        self.validate_phase(registry, false)
+    }
+
+    fn validate_phase(self, registry: &Registry, allow_closing: bool) -> Result<(), Error> {
+        if Self::resolve(registry, self.interface, allow_closing)? != self {
             return Err(Error::Stale);
         }
         Ok(())

@@ -167,8 +167,8 @@ pub(crate) fn submit<P: Frontend>(
 // receipt outside the live Port. Keep the concrete entry points below.
 fn read_guarded<P: Frontend, T>(
     port: &Port<P>,
-    binding: TsfBinding,
     layout: wireless_mt7925::twt_dialog::diagnostic::Layout,
+    validate: impl Fn(&wireless_mt7925::station::Registry) -> core::result::Result<(), wireless_mt7925::twt_dialog::Error>,
     observe: impl FnOnce(&mut dyn FnMut(u32) -> core::result::Result<u32, wireless_mt7925::boot::Error<Error>>) -> core::result::Result<T, wireless_mt7925::boot::Error<Error>>,
 ) -> core::result::Result<T, Failure> {
     use crate::mt7925_irq::ControlPlane;
@@ -180,7 +180,7 @@ fn read_guarded<P: Frontend, T>(
         }
         live.stations.serialize_tx(|| {
             live.stations
-                .encode(|registry| binding.validate(registry))
+                .encode(|registry| validate(registry))
                 .map_err(Failure::Ownership)?;
             // Each register read holds the remap/IRQ-save lock only for
             // that access, not an entire autonomous firmware heap scan.
@@ -191,7 +191,7 @@ fn read_guarded<P: Frontend, T>(
                 })
             }).map_err(|_| Failure::Kernel(EIO))?;
             live.stations
-                .encode(|registry| binding.validate(registry))
+                .encode(|registry| validate(registry))
                 .map_err(Failure::Ownership)?;
             Ok(sample)
         })
@@ -208,7 +208,7 @@ pub(crate) fn read_diagnostic<P: Frontend>(
     binding: TsfBinding,
     layout: wireless_mt7925::twt_dialog::diagnostic::Layout,
 ) -> core::result::Result<wireless_mt7925::twt_dialog::diagnostic::Observation, Failure> {
-    read_guarded(port, binding, layout, |read| layout.observe(binding, read))
+    read_guarded(port, layout, |registry| binding.validate(registry), |read| layout.observe(binding, read))
 }
 
 /// Read one exact global scheduler row for standalone layout qualification.
@@ -219,7 +219,7 @@ pub(crate) fn read_table<P: Frontend>(
     layout: wireless_mt7925::twt_dialog::diagnostic::Layout,
     index: u8,
 ) -> core::result::Result<wireless_mt7925::twt_dialog::diagnostic::Observation<wireless_mt7925::twt_dialog::diagnostic::TableSample>, Failure> {
-    read_guarded(port, binding, layout, |read| layout.observe_table(binding, index, read))
+    read_guarded(port, layout, |registry| binding.validate(registry), |read| layout.observe_table(binding, index, read))
 }
 
 /// Obtain fresh evidence for the original joined publication. The Core
@@ -231,7 +231,7 @@ pub(crate) fn read_published_table<P: Frontend>(
     layout: wireless_mt7925::twt_dialog::diagnostic::Layout,
     publication: &wireless_mt7925::twt_dialog::diagnostic::Publication,
 ) -> core::result::Result<wireless_mt7925::twt_dialog::diagnostic::Observation<wireless_mt7925::twt_dialog::diagnostic::PublishedSample>, Failure> {
-    read_guarded(port, publication.binding(), layout, |read| layout.observe_publication(publication, read))
+    read_guarded(port, layout, |registry| publication.validate(registry), |read| layout.observe_publication(publication, read))
 }
 
 /// Read scheduler context and both heaps for the exact joined operation.
@@ -242,7 +242,7 @@ pub(crate) fn read_published_scheduler<'a, P: Frontend>(
     publication: &wireless_mt7925::twt_dialog::diagnostic::Publication,
     scratch: &'a mut wireless_mt7925::twt_dialog::diagnostic::scheduler::Scratch,
 ) -> core::result::Result<wireless_mt7925::twt_dialog::diagnostic::Observation<wireless_mt7925::twt_dialog::diagnostic::scheduler::PublishedSample<'a>>, Failure> {
-    read_guarded(port, publication.binding(), layout, |read| layout.observe_published_scheduler(publication, scratch, read))
+    read_guarded(port, layout, |registry| publication.validate(registry), |read| layout.observe_published_scheduler(publication, scratch, read))
 }
 
 /// Standalone physical qualification of row/context/heap layout.
@@ -254,5 +254,5 @@ pub(crate) fn read_scheduler<'a, P: Frontend>(
     index: u8,
     scratch: &'a mut wireless_mt7925::twt_dialog::diagnostic::scheduler::Scratch,
 ) -> core::result::Result<wireless_mt7925::twt_dialog::diagnostic::Observation<wireless_mt7925::twt_dialog::diagnostic::scheduler::Sample<'a>>, Failure> {
-    read_guarded(port, binding, layout, |read| layout.observe_scheduler(binding, index, scratch, read))
+    read_guarded(port, layout, |registry| binding.validate(registry), |read| layout.observe_scheduler(binding, index, scratch, read))
 }
