@@ -1574,3 +1574,39 @@ status bits describe SW4/error release rings. Do not equate masks.
 14 focused tests including captured original inventory, per-stage peer
 recheck regression, and strict
 Clippy passed.
+
+### Post-RXDMA MLO progress capture (2026-12-10)
+
+Recovered archived checkpoint 2c25781 on campaign base fa26e1c5
+(merge 29e8ad01). A stock-group observer with only additional read
+registers reproduced the original core/qmi/ahb object hashes and
+unchanged module exports/dependencies. Candidate SHA256
+75bbca95ed11ac09c56c2a0785ceddcca1a4743ea64028fbba160dbf7d3729bb.
+The standalone observer preflight expects module init/exit relocations
+and no dependencies, which are not applicable to this stock core:
+the original and candidate this_module section contents match
+(SHA256 4a846c686d820d3c0c16047c282b6cc1d156aaf4dc58348ebe1aed0a4dcd7d2e).
+Only the three previously qualified added kernel imports remain,
+and all three are present in live kallsyms. Active FIT matched.
+
+Physical receipt wave7-fence-354-20261210-mlo-progress/cycle.txt SHA256
+afbcaf15934198e63787ab8b3ddd0affe5e37af446560164351c9e4a4fd2ab73.
+Both actual OFF/join, CE/source/TCL and RXDMA gates passed;
+11648 complete trace events, no early coherent frees, four early
+streaming unmaps and 180 subsequent coherent frees per member.
+Original boot a0a58c7e-3367-47f1-b2ce-6817babc4ff1, AP and wireless
+configuration restored, lease released.
+
+Every configured MLO endpoint has 32768 words, entry stride 8,
+status 0x7ff80000 (zero valid words, one entry reserved), head/tail
+zero, MISC 0x43 (enabled, local idle clear), MLO state/config
+0x000a0417. Both unconfigured endpoints per member have all
+geometry/status/control zero and MISC 0x80. Producer FIFO detail
+registers +0x1f0/+0x200 are zero on both members. Input status
++0x38 is 2 on IPQ5332, 4 on QCN6432; aggregate +0x5c remains
+0x174fff even though both FIFO counts are zero. Do not equate FIFO
+occupancy with the aggregate idle bit. Posted-write control +0xc
+reads zero, parser control +0x74 is 4, parser status +0x78 is
+0x420. Cache current-link address registers +0x60..+0x6c all
+return 0xdeadc0de; these are not valid cache addresses and are not
+evidence of cache writeback. No new DMA-control writes were made.

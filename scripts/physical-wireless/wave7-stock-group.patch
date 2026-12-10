@@ -21,7 +21,7 @@
  
  /* protected with ath12k_hw_group_mutex */
  static struct list_head ath12k_hw_group_list = LIST_HEAD_INIT(ath12k_hw_group_list);
-@@ -2199,6 +2206,714 @@
+@@ -2199,6 +2206,721 @@
  	}
  }
  
@@ -595,6 +595,13 @@
 +		0xa35258, 0xa3525c, 0xa35268, 0xa37110, 0xa37114,
 +		0xa352e8, 0xa352ec, 0xa352f8, 0xa37118, 0xa3711c,
 +		0xa35378, 0xa3537c, 0xa35388, 0xa37120, 0xa37124,
++		/* Read-only MLO progress and cache/producer FIFO observations. */
++		0xa3400c, 0xa34028, 0xa3402c, 0xa34060, 0xa34064,
++		0xa34068, 0xa3406c, 0xa34074, 0xa341f0, 0xa34200,
++		0xa351d0, 0xa351d4, 0xa351e4, 0xa351e8, 0xa3523c,
++		0xa35260, 0xa35264, 0xa35274, 0xa35278, 0xa352cc,
++		0xa352f0, 0xa352f4, 0xa352fc, 0xa35300, 0xa3535c,
++		0xa35380, 0xa35384, 0xa3538c, 0xa35390, 0xa353ec,
 +	};
 +	unsigned int i;
 +
@@ -736,7 +743,7 @@
  void ath12k_core_hw_group_cleanup(struct ath12k_hw_group *ag)
  {
  	struct ath12k_base *ab;
-@@ -2215,6 +2930,12 @@
+@@ -2215,6 +2937,12 @@
  	}
  
  	set_bit(ATH12K_GROUP_FLAG_UNREGISTER, &ag->flags);
