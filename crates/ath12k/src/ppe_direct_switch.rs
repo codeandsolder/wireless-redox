@@ -9,10 +9,10 @@
 //! and port owners until a fence covering *both* hardware engines.
 
 use core::mem::ManuallyDrop;
-use core::num::NonZeroU64;
+use core::num::{NonZeroU16, NonZeroU64};
 
 use crate::{
-    cookie_pool::{self, Identity, Layout, Pool, ReservationError, ReserveError, Storage},
+    cookie_pool::{self, Identity, Layout, Pool, Storage},
     platform_lifecycle::Quiesced,
     srng::Geometry,
     srng_hw::DmaRegion,
@@ -32,6 +32,8 @@ pub const PEER_ROUTE_BYTES: usize = 36;
 pub const DIRECT_BYTES: u32 = 8;
 /// The PPE-specific WBM release ring uses the shared WBM TX layout.
 pub const RELEASE_BYTES: u32 = 32;
+/// EDMA-owned RXFILL and TXCMPL descriptor strides.
+pub const EDMA_BYTES: u32 = 16;
 
 const DMA_LIMIT: u64 = 1 << 32;
 
@@ -216,6 +218,20 @@ impl Ring {
         Self::new(region, entries, RELEASE_BYTES)
     }
 
+    /// Validate one original EDMA-local RXFILL or TXCMPL ring.
+    /// EDMA's index wrap uses the power-of-two entry mask.
+    /// # Errors
+    /// Invalid geometry, address domain or descriptor alignment.
+    pub fn edma(region: DmaRegion, entries: u16) -> Result<Self, Error> {
+        if !entries.is_power_of_two()
+            || !direct_extent(region)
+            || !region.address().is_multiple_of(u64::from(EDMA_BYTES))
+        {
+            return Err(Error::Geometry);
+        }
+        Self::new(region, entries, EDMA_BYTES)
+    }
+
     fn new(region: DmaRegion, entries: u16, stride: u32) -> Result<Self, Error> {
         let geometry = Geometry::new(u32::from(entries), stride).map_err(|_| Error::Geometry)?;
         if region.bytes() != geometry.words() * 4 || !region.address().is_multiple_of(8) {
@@ -258,29 +274,55 @@ impl Ring {
     }
 }
 
-/// The three non-aliasing ring resources for a direct-switch instance.
+/// Complete original WLAN/EDMA ring resource inventory.
+///
+/// Shared rings are mapped at the same address in both DMA domains.
+/// WLAN WBM and EDMA-local rings need not share an address space; their
+/// backing allocations must nevertheless be independently owned.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Rings {
     reo: Ring,
     tcl: Ring,
     release: Ring,
+    rxfill: Ring,
+    txcmpl: Ring,
 }
 
 impl Rings {
-    /// Validate ring roles and ensure independently owned allocations do not alias.
+    /// Validate roles and ensure independently owned allocations do not
+    /// alias within either DMA domain.
     /// # Errors
-    /// Incorrect strides or overlapping extents.
-    pub const fn new(reo: Ring, tcl: Ring, release: Ring) -> Result<Self, Error> {
+    /// Incorrect strides or overlapping extents in either domain.
+    pub const fn new(
+        reo: Ring,
+        tcl: Ring,
+        release: Ring,
+        rxfill: Ring,
+        txcmpl: Ring,
+    ) -> Result<Self, Error> {
         if reo.geometry.stride_words() != 2
             || tcl.geometry.stride_words() != 2
             || release.geometry.stride_words() != 8
+            || rxfill.geometry.stride_words() != 4
+            || txcmpl.geometry.stride_words() != 4
             || reo.region.overlaps(tcl.region)
             || reo.region.overlaps(release.region)
             || tcl.region.overlaps(release.region)
+            || reo.region.overlaps(rxfill.region)
+            || reo.region.overlaps(txcmpl.region)
+            || tcl.region.overlaps(rxfill.region)
+            || tcl.region.overlaps(txcmpl.region)
+            || rxfill.region.overlaps(txcmpl.region)
         {
             return Err(Error::Geometry);
         }
-        Ok(Self { reo, tcl, release })
+        Ok(Self {
+            reo,
+            tcl,
+            release,
+            rxfill,
+            txcmpl,
+        })
     }
 
     /// REO producer / PPE consumer ring.
@@ -295,10 +337,28 @@ impl Rings {
         self.tcl
     }
 
-    /// WBM release ring.
+    /// WLAN-local WBM release ring.
     #[must_use = "retain the qualified ring resource"]
     pub const fn wbm(self) -> Ring {
         self.release
+    }
+
+    /// Original EDMA RXFILL ring.
+    #[must_use]
+    pub const fn rxfill(self) -> Ring {
+        self.rxfill
+    }
+
+    /// Original EDMA TXCMPL ring.
+    #[must_use]
+    pub const fn txcmpl(self) -> Ring {
+        self.txcmpl
+    }
+
+    fn overlaps_shared_buffer(&self, region: DmaRegion) -> bool {
+        [self.reo, self.tcl, self.release, self.rxfill, self.txcmpl]
+            .iter()
+            .any(|ring| ring.region.overlaps(region))
     }
 }
 
@@ -451,8 +511,6 @@ impl Port {
 struct PortState {
     port: Port,
     draining: bool,
-    outstanding: u32,
-    cleaning: u32,
 }
 
 /// One caller-allocated local VP table slot. Allocation belongs to the
@@ -480,6 +538,9 @@ pub enum Phase {
     Private,
     /// Stopped before exposing any resources to hardware.
     Closed,
+    /// Ring registration and pointer validation succeeded; fill buffers
+    /// may be published, but packet producers are not started.
+    Registered,
     /// Both engines registered and started.
     Running,
     /// Admission closed; completion/drain work may remain.
@@ -499,8 +560,8 @@ pub enum OperationError<E> {
     Local(Error),
     /// Backend failure; DMA ownership is retained.
     Backend(E),
-    /// Invalid terminal ownership; DMA is retained for recovery.
-    Completion(cookie_pool::Error),
+    /// Invalid descriptor ownership; DMA is retained if exposed.
+    Ownership(cookie_pool::Error),
 }
 
 impl<E> From<Error> for OperationError<E> {
@@ -536,6 +597,26 @@ pub trait Backend {
     /// Registration failed or could not be confirmed.
     fn register(&mut self) -> Result<InitialIndices, Self::Error>;
 
+    /// Acquire available entries in the original EDMA RXFILL ring, up to
+    /// the specified maximum. No descriptor or producer index is modified.
+    /// This is a read-only snapshot; a later space query may replace it
+    /// if no entries were staged. Calls are serialized by the owner.
+    /// # Errors
+    /// Invalid ring indices or unavailable original ring.
+    fn refill_space(&mut self, maximum: usize) -> Result<usize, Self::Error>;
+
+    /// Stage one entry at the acquired cursor plus the batch offset.
+    /// Do not advance the producer until the complete prefix is staged.
+    /// # Errors
+    /// Cannot stage the entry in the original ring.
+    fn stage_refill(&mut self, offset: usize, entry: RefillEntry) -> Result<(), Self::Error>;
+
+    /// Order the staged descriptor writes and publish exactly this prefix
+    /// to EDMA. Partial/ambiguous publication requires a complete fence.
+    /// # Errors
+    /// Publication failed or could not be confirmed.
+    fn publish_refill(&mut self, count: usize) -> Result<(), Self::Error>;
+
     /// Install the initial pointers with proper DMA ordering and start both
     /// sides; the provided values are SRNG word offsets.
     /// # Errors
@@ -559,8 +640,10 @@ pub trait Backend {
     /// Route disablement failed or could not be confirmed.
     fn disable_port(&mut self, port: Port) -> Result<(), Self::Error>;
 
-    /// Check that all ingress, pending DMA and deferred callbacks for this
-    /// port have drained; only then may its hardware identities be reused.
+    /// Check that all ingress, pending route-specific DMA and callbacks
+    /// for this port have drained, including route-specific host references.
+    /// Global, unassigned RXFILL buffers are not a port-owned resource.
+    /// Only then may its hardware identities be reused.
     /// # Errors
     /// Drain failed or could not be confirmed.
     fn port_drained(&mut self, port: Port) -> Result<bool, Self::Error>;
@@ -678,6 +761,8 @@ pub struct Owner<B, T, S: Storage<TxBuffer<T>>, P: PortStorage> {
     rings: Rings,
     ports: Option<P>,
     serial: u64,
+    cleaning: usize,
+    initial: Option<(u32, u32)>,
     phase: Phase,
 }
 
@@ -720,6 +805,8 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
             rings,
             ports: ports.take(),
             serial: 0,
+            cleaning: 0,
+            initial: None,
             phase: Phase::Private,
         })
     }
@@ -733,11 +820,7 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
     }
 
     fn packets_joined(&self) -> bool {
-        self.tx.as_deref().is_some_and(TxPool::empty)
-            && self
-                .ports()
-                .iter()
-                .all(|slot| slot.0.is_none_or(|state| state.outstanding == 0))
+        self.tx.as_deref().is_some_and(TxPool::empty) && self.cleaning == 0
     }
 
     /// Remaining capacity in the retained original TX pool.
@@ -769,19 +852,34 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
         })
     }
 
-    /// Register and start an instance once. Invalid registration replies
-    /// are treated as partial registration and require a physical fence.
+    /// Register and validate the original rings before prefill.
+    /// Invalid replies retain partial hardware ownership for fencing.
     /// # Errors
-    /// Wrong phase, registration/start error or impossible initial pointer.
-    pub fn start(&mut self) -> Result<(), OperationError<B::Error>> {
+    /// Wrong phase, failed registration or impossible initial indices.
+    pub fn register(&mut self) -> Result<(), OperationError<B::Error>> {
         if self.phase != Phase::Private {
             return Err(Error::Phase.into());
         }
         self.phase = Phase::Faulted;
         let reply = self.backend()?.register();
         let reply = self.operation(reply)?;
-        let tcl = self.rings.tcl.words(reply.tcl_head)?;
-        let reo = self.rings.reo.words(reply.reo_tail)?;
+        self.initial = Some((
+            self.rings.tcl.words(reply.tcl_head)?,
+            self.rings.reo.words(reply.reo_tail)?,
+        ));
+        self.phase = Phase::Registered;
+        Ok(())
+    }
+
+    /// Start both engines after registration and initial RXFILL publication.
+    /// # Errors
+    /// Wrong phase, absent registration or failed activation.
+    pub fn start(&mut self) -> Result<(), OperationError<B::Error>> {
+        if self.phase != Phase::Registered {
+            return Err(Error::Phase.into());
+        }
+        let (tcl, reo) = self.initial.ok_or(Error::Missing)?;
+        self.phase = Phase::Faulted;
         let result = self.backend()?.start(tcl, reo);
         self.operation(result)?;
         self.phase = Phase::Running;
@@ -852,8 +950,6 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
         self.ports_mut()[usize::from(index)].0 = Some(PortState {
             port,
             draining: true,
-            outstanding: 0,
-            cleaning: 0,
         });
         let word = profile.word(vif, ppe_vp, search)?;
         let result = self.backend()?.install_port(port, word);
@@ -861,8 +957,6 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
         self.ports_mut()[usize::from(index)].0 = Some(PortState {
             port,
             draining: false,
-            outstanding: 0,
-            cleaning: 0,
         });
         Ok(port)
     }
@@ -913,7 +1007,7 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
             return Err(Error::Identity.into());
         }
         let result = self.backend()?.port_drained(port);
-        if !self.operation(result)? || state.outstanding != 0 {
+        if !self.operation(result)? {
             return Ok(false);
         }
         let result = self.backend()?.release_port(port);
@@ -928,7 +1022,7 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
     /// Wrong phase or stop failure.
     pub fn stop(&mut self) -> Result<(), OperationError<B::Error>> {
         match self.phase {
-            Phase::Running | Phase::Faulted => {
+            Phase::Registered | Phase::Running | Phase::Faulted => {
                 self.phase = Phase::Stopping;
                 let result = self.backend()?.stop();
                 self.operation(result)
@@ -1007,72 +1101,95 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
         })
     }
 
-    /// Lend a TX mapping to PPE. Publish the shared cookie owner before
-    /// returning the address/cookie to the external descriptor callback.
-    /// There is no externally held prepared token that could be published
-    /// after detaching its VP. The caller must authorize the packet through
-    /// the Linux policy and peer/key state before lending.
+    /// Fill the original EDMA RXFILL ring from a caller-owned batch of
+    /// mapped packet buffers. Buffers belong to the instance, not a VP;
+    /// EDMA chooses a route only after it receives a packet.
+    ///
+    /// The backend acquires space, then every accepted owner is installed
+    /// in the dedicated cookie pool before its descriptor is staged.
+    /// Publish once for the complete batch. Unconsumed inputs remain in
+    /// their original slots. On uncertain publication the owner is faulted
+    /// and all consumed inputs remain retained until the physical fence.
+    ///
     /// # Errors
-    /// Local rejection returns the original owner for the ordinary path.
-    /// An inconsistent shared-pool transition retains its reservation and
-    /// faults the instance; recover via the two-engine fence.
-    pub fn lend_tx(&mut self, port: Port, buffer: TxBuffer<T>) -> Result<Lent, LendError<T>> {
-        let reason = if port.vif.radio.boot != self.boot {
-            Some(cookie_pool::Error::WrongBoot)
-        } else if !self.available(port) || buffer.port != port {
-            Some(cookie_pool::Error::OwnerUnavailable)
-        } else if buffer.region != buffer.ppe_region
-            || !direct_extent(buffer.region)
-            || [
-                self.rings.reo.region,
-                self.rings.tcl.region,
-                self.rings.release.region,
-            ]
+    /// Invalid phase, mapping, ring capacity, ownership or backend I/O.
+    pub fn refill_tx(
+        &mut self,
+        buffers: &mut [Option<TxBuffer<T>>],
+    ) -> Result<usize, OperationError<B::Error>> {
+        if !matches!(self.phase, Phase::Registered | Phase::Running) {
+            return Err(Error::Phase.into());
+        }
+        let ring_capacity = usize::try_from(self.rings.rxfill.geometry.entries() - 1)
+            .map_err(|_| Error::Geometry)?;
+        let maximum = buffers
             .iter()
-            .any(|ring| ring.overlaps(buffer.region))
-        {
-            Some(cookie_pool::Error::InvalidGeometry)
-        } else {
-            None
-        };
-        let address = u32::try_from(buffer.region.address());
-        let Some(state) = self
-            .ports
-            .as_mut()
-            .and_then(|slots| slots.as_mut().get_mut(usize::from(port.index)))
-            .and_then(|slot| slot.0.as_mut())
-        else {
-            return Err(LendError::Rejected(ReserveError {
-                reason: reason.unwrap_or(cookie_pool::Error::OwnerUnavailable),
-                owner: buffer,
-            }));
-        };
-        let (Ok(address), Some(outstanding), None) =
-            (address, state.outstanding.checked_add(1), reason)
-        else {
-            return Err(LendError::Rejected(ReserveError {
-                reason: reason.unwrap_or(cookie_pool::Error::Exhausted),
-                owner: buffer,
-            }));
-        };
-        let Some(tx) = self.tx.as_deref_mut() else {
-            return Err(LendError::Rejected(ReserveError {
-                reason: cookie_pool::Error::Inactive,
-                owner: buffer,
-            }));
-        };
-        let reservation = tx.pool.reserve(buffer).map_err(LendError::Rejected)?;
-        // A reservation whose subsequent transition is uncertain is still
-        // an original owner and must participate in reset drainage.
-        state.outstanding = outstanding;
-        let identity = match tx.pool.publish(reservation) {
-            Ok(identity) => identity,
-            Err(error) => {
-                self.phase = Phase::Faulted;
-                return Err(LendError::Uncertain(error));
-            }
-        };
-        Ok(Lent { identity, address })
+            .flatten()
+            .count()
+            .min(self.tx_free())
+            .min(ring_capacity);
+        if maximum == 0 {
+            return Ok(0);
+        }
+        let result = self.backend()?.refill_space(maximum);
+        let count = self.operation(result)?;
+        if count > maximum {
+            self.phase = Phase::Faulted;
+            return Err(Error::Geometry.into());
+        }
+        if count == 0 {
+            return Ok(0);
+        }
+
+        for buffer in buffers.iter().flatten().take(count) {
+            buffer.window(&self.rings)?;
+        }
+        self.tx
+            .as_deref()
+            .ok_or(Error::Missing)?
+            .pool
+            .preflight(u32::try_from(count).map_err(|_| Error::Geometry)?)
+            .map_err(OperationError::Ownership)?;
+
+        let mut staged = 0;
+        for slot in buffers.iter_mut().filter(|slot| slot.is_some()).take(count) {
+            let buffer = slot.take().ok_or(Error::Missing)?;
+            let (address, length) = match buffer.window(&self.rings) {
+                Ok(window) => window,
+                Err(error) => {
+                    *slot = Some(buffer);
+                    self.phase = Phase::Faulted;
+                    return Err(error.into());
+                }
+            };
+            let tx = self.tx.as_deref_mut().ok_or(Error::Missing)?;
+            let reservation = match tx.pool.reserve(buffer) {
+                Ok(reservation) => reservation,
+                Err(error) => {
+                    *slot = Some(error.owner);
+                    self.phase = Phase::Faulted;
+                    return Err(OperationError::Ownership(error.reason));
+                }
+            };
+            let identity = match tx.pool.publish(reservation) {
+                Ok(identity) => identity,
+                Err(error) => {
+                    self.phase = Phase::Faulted;
+                    return Err(OperationError::Ownership(error.reason));
+                }
+            };
+            let entry = RefillEntry {
+                identity,
+                address,
+                length,
+            };
+            let result = self.backend()?.stage_refill(staged, entry);
+            self.operation(result)?;
+            staged += 1;
+        }
+        let result = self.backend()?.publish_refill(staged);
+        self.operation(result)?;
+        Ok(staged)
     }
 
     /// Acquire the next terminal only from the original PPE release-ring
@@ -1082,7 +1199,10 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
     /// # Errors
     /// Inactive ring, backend failure or invalid terminal ownership.
     pub fn poll_tx(&mut self) -> Result<Option<TxCompletion<T>>, OperationError<B::Error>> {
-        if matches!(self.phase, Phase::Private | Phase::Closed | Phase::Fenced) {
+        if !matches!(
+            self.phase,
+            Phase::Running | Phase::Stopping | Phase::Faulted
+        ) {
             return Err(Error::Phase.into());
         }
         let result = self.backend()?.next_terminal();
@@ -1091,10 +1211,15 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
         };
         let result = self.complete_tx(terminal);
         result
-            .map(|retirement| Some(TxCompletion { retirement }))
+            .map(|retirement| {
+                Some(TxCompletion {
+                    retirement,
+                    instance: self.instance,
+                })
+            })
             .map_err(|error| {
                 self.phase = Phase::Faulted;
-                OperationError::Completion(error)
+                OperationError::Ownership(error)
             })
     }
 
@@ -1108,25 +1233,13 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
         if terminal.completion().internal_error() {
             return Err(cookie_pool::Error::OwnerUnavailable);
         }
-        let ports = self
-            .ports
-            .as_mut()
-            .ok_or(cookie_pool::Error::Inactive)?
-            .as_mut();
+        let cleaning = self
+            .cleaning
+            .checked_add(1)
+            .ok_or(cookie_pool::Error::Exhausted)?;
         let tx = self.tx.as_deref_mut().ok_or(cookie_pool::Error::Inactive)?;
-        let retired = tx.pool.claim(terminal, |buffer| {
-            let port = buffer.port;
-            ports
-                .get(usize::from(port.index))
-                .and_then(|slot| slot.0.as_ref())
-                .is_some_and(|entry| entry.port == port && entry.outstanding > entry.cleaning)
-        })?;
-        let port = retired.owner.port;
-        // The serialized claim checked that the original count exceeds
-        // the number already transferred to host cleanup.
-        if let Some(state) = ports[usize::from(port.index)].0.as_mut() {
-            state.cleaning += 1;
-        }
+        let retired = tx.pool.claim(terminal, |_| true)?;
+        self.cleaning = cleaning;
         Ok(retired)
     }
 
@@ -1134,66 +1247,43 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
     /// outside the pool lock. Foreign receipts remain with their caller.
     ///
     /// # Errors
-    /// Absent or stale port/instance receipt.
+    /// Absent or stale boot/instance receipt.
     pub fn finish_tx(&mut self, receipt: &mut Option<TxCleaned>) -> Result<(), Error> {
         let cleaned = receipt.as_ref().ok_or(Error::Missing)?;
-        let port = cleaned.port;
-        let state = self
-            .ports_mut()
-            .get_mut(usize::from(port.index))
-            .and_then(|slot| slot.0.as_mut())
-            .filter(|state| {
-                state.port == port && state.cleaning != 0 && state.outstanding >= state.cleaning
-            })
-            .ok_or(Error::Identity)?;
-        state.cleaning -= 1;
-        state.outstanding -= 1;
+        if cleaned.boot != self.boot || cleaned.instance != self.instance || self.cleaning == 0 {
+            return Err(Error::Identity);
+        }
+        self.cleaning -= 1;
         *receipt = None;
         Ok(())
     }
 
-    /// Drain the original dedicated TX pool only after the WLAN lifecycle
-    /// proof and PPE fence both cover the original producers.
+    /// Drain the original dedicated TX pool after the complete scoped
+    /// hardware and producer callback fence. A clean restart can reuse the
+    /// original pool, retaining allocation serials. Whole-WLAN reset
+    /// retires the cookie epoch permanently.
     ///
     /// # Errors
-    /// Active PPE DMA, wrong WLAN boot or invalid retained pool storage.
+    /// Active PPE DMA, wrong reset boot or inactive retained pool.
     pub fn drain_tx(
         &mut self,
-        proof: &Quiesced,
+        mode: DrainMode<'_>,
         deliver: impl FnMut(TxBuffer<T>),
     ) -> Result<(), cookie_pool::Error> {
         if self.phase != Phase::Fenced {
             return Err(cookie_pool::Error::Inactive);
         }
-        if !proof.contains(self.boot) {
-            return Err(cookie_pool::Error::WrongBoot);
-        }
         let tx = self.tx.as_deref_mut().ok_or(cookie_pool::Error::Inactive)?;
-        let ports = self
-            .ports
-            .as_mut()
-            .ok_or(cookie_pool::Error::Inactive)?
-            .as_mut();
-        let mut deliver = deliver;
-        let mut mismatch = false;
-        tx.reset_retired = true;
-        tx.pool.drain_all(proof, |buffer| {
-            let port = buffer.port;
-            let state = ports
-                .get_mut(usize::from(port.index))
-                .and_then(|slot| slot.0.as_mut())
-                .filter(|state| state.port == port && state.outstanding > state.cleaning);
-            deliver(buffer);
-            if let Some(state) = state {
-                state.outstanding -= 1;
-            } else {
-                mismatch = true;
+        match mode {
+            DrainMode::Restart => tx.pool.drain_after_exclusive_fence(deliver),
+            DrainMode::Reset(proof) => {
+                if !proof.contains(self.boot) {
+                    return Err(cookie_pool::Error::WrongBoot);
+                }
+                tx.reset_retired = true;
+                tx.pool.drain_all(proof, deliver)
             }
-        })?;
-        if mismatch {
-            return Err(cookie_pool::Error::OwnerUnavailable);
         }
-        Ok(())
     }
 }
 
@@ -1217,6 +1307,7 @@ impl<B, T, S: Storage<TxBuffer<T>>, P: PortStorage> Drop for Owner<B, T, S, P> {
 #[must_use = "finish original host cleanup and return its receipt"]
 pub struct TxCompletion<T> {
     retirement: Retirement<TxBuffer<T>>,
+    instance: NonZeroU64,
 }
 
 impl<T> TxCompletion<T> {
@@ -1224,11 +1315,14 @@ impl<T> TxCompletion<T> {
     ///
     /// The callback must finish the cleanup, not defer the original owner
     /// again. Return the resulting receipt to the original direct-switch
-    /// owner, which retains the port until that receipt is joined.
+    /// owner, which retains the instance until that receipt is joined.
     pub fn finish(self, cleanup: impl FnOnce(Retirement<TxBuffer<T>>)) -> TxCleaned {
-        let port = self.retirement.owner.port;
+        let boot = self.retirement.identity.boot;
         cleanup(self.retirement);
-        TxCleaned { port }
+        TxCleaned {
+            boot,
+            instance: self.instance,
+        }
     }
 }
 
@@ -1236,40 +1330,85 @@ impl<T> TxCompletion<T> {
 #[derive(Debug)]
 #[must_use = "join cleanup in the original direct-switch owner"]
 pub struct TxCleaned {
-    port: Port,
+    boot: BootIdentity,
+    instance: NonZeroU64,
 }
 
-/// Published DMA identity handed to the external PPE descriptor producer.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Lent {
-    /// Shared cookie pool's published slot identity.
-    pub identity: Identity,
-    /// Exact 32-bit shared buffer DMA address.
-    pub address: u32,
-}
-
-/// Failure to lend a DMA mapping.
+/// Scope of retirement of the dedicated cookie pool.
 #[derive(Debug)]
-pub enum LendError<T> {
-    /// Ordinary rejection: original packet was never published.
-    Rejected(ReserveError<TxBuffer<T>>),
-    /// Inconsistent reservation transition, retained until recovery.
-    Uncertain(ReservationError),
+pub enum DrainMode<'a> {
+    /// Both direct-switch engines are fenced; preserve the surrounding
+    /// WLAN boot and the original cookie allocation serial sequence.
+    Restart,
+    /// The surrounding WLAN group has also been physically quiesced;
+    /// permanently retire this cookie pool.
+    Reset(&'a Quiesced),
 }
 
-/// Original PPE TX DMA mapping with the VP incarnation that owns it.
+/// One staged EDMA RXFILL record from an original published slot.
+/// Only the retained backend receives these records.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RefillEntry {
+    identity: Identity,
+    address: u32,
+    length: u16,
+}
+
+impl RefillEntry {
+    /// Exact host cookie identity for original descriptor ownership.
+    #[must_use]
+    pub const fn identity(self) -> Identity {
+        self.identity
+    }
+
+    /// Encode the 16-byte EDMA RXFILL descriptor: 32-bit data DMA
+    /// address, buffer length in the upper half of word 1, raw cookie
+    /// in opaque low word and zero opaque high word.
+    #[must_use]
+    pub const fn words(self) -> [u32; 4] {
+        [
+            self.address,
+            (self.length as u32) << 16,
+            self.identity.cookie.raw(),
+            0,
+        ]
+    }
+}
+
+/// An original globally prefilled PPE TX packet buffer.
 ///
-/// Completion uses the existing cookie directory and TX terminal owner;
-/// neither direct ring pointer advancement nor a nonterminal notification
-/// relinquishes the buffer.
+/// Before publication both actual DMA mappings must cover the same region,
+/// with a nonempty data window inside it. The original owner retains both
+/// mappings and the packet until WBM completion or exclusive scoped drain.
 #[derive(Debug)]
 pub struct TxBuffer<T> {
-    /// Port at admission time (not a reused numeric VP).
-    pub port: Port,
     /// Actual WLAN-visible DMA extent.
     pub region: DmaRegion,
     /// Actual PPE-visible DMA extent (must match the WLAN view).
     pub ppe_region: DmaRegion,
+    /// Offset to the packet data, excluding headroom.
+    pub offset: u32,
+    /// Maximum writable packet data length.
+    pub length: NonZeroU16,
     /// Original zero-copy packet/mapping/accounting owner.
     pub owner: T,
+}
+
+impl<T> TxBuffer<T> {
+    fn window(&self, rings: &Rings) -> Result<(u32, u16), Error> {
+        if self.region != self.ppe_region
+            || !direct_extent(self.region)
+            || rings.overlaps_shared_buffer(self.region)
+        {
+            return Err(Error::Geometry);
+        }
+        let data = self
+            .region
+            .slice(self.offset, u32::from(self.length.get()))
+            .map_err(|_| Error::Geometry)?;
+        Ok((
+            u32::try_from(data.address()).map_err(|_| Error::Geometry)?,
+            self.length.get(),
+        ))
+    }
 }

@@ -9,9 +9,9 @@ use wireless_ath12k::{
     cookie::{ConversionPage, Directory},
     cookie_pool::{self, Layout, Slot},
     ppe_direct_switch::{
-        Backend, Error, InitialIndices, LendError, OperationError, Owner, Phase, Port, PortSlot,
-        PpeToTcl, Profile, ReoToPpe, Ring, Rings, RouteMode, RouteRequest, TxBinding, TxBuffer,
-        TxPool, VP_COUNT,
+        Backend, DrainMode, Error, InitialIndices, OperationError, Owner, Phase, Port, PortSlot,
+        PpeToTcl, Profile, RefillEntry, ReoToPpe, Ring, Rings, RouteMode, RouteRequest, TxBinding,
+        TxBuffer, TxPool, VP_COUNT,
     },
     srng_hw::DmaRegion,
     transport::{BootIdentity, Radio, VifTarget},
@@ -58,6 +58,8 @@ fn rings() -> Result<Rings, String> {
         check(Ring::shared(reo, reo, 5))?,
         check(Ring::shared(tcl, tcl, 3))?,
         check(Ring::release(region(0x3000, 128)?, 4))?,
+        check(Ring::edma(region(0x4000, 128)?, 8))?,
+        check(Ring::edma(region(0x5000, 64)?, 4))?,
     ))
 }
 
@@ -154,17 +156,71 @@ fn ring_registration_requires_disjoint_exact_dma_views_and_checked_indices() -> 
     assert_eq!(Ring::shared(unaligned, unaligned, 2), Err(Error::Geometry));
     let rings = rings()?;
     assert_eq!(
-        Rings::new(rings.reo(), rings.reo(), rings.wbm()),
+        Rings::new(
+            rings.reo(),
+            rings.reo(),
+            rings.wbm(),
+            rings.rxfill(),
+            rings.txcmpl()
+        ),
         Err(Error::Geometry)
     );
     assert_eq!(
-        Rings::new(rings.wbm(), rings.tcl(), rings.reo()),
+        Rings::new(
+            rings.wbm(),
+            rings.tcl(),
+            rings.reo(),
+            rings.rxfill(),
+            rings.txcmpl()
+        ),
         Err(Error::Geometry)
+    );
+    assert_eq!(Ring::edma(region(0x6000, 48)?, 3), Err(Error::Geometry));
+    assert_eq!(Ring::edma(region(0x6008, 64)?, 4), Err(Error::Geometry));
+    assert_eq!(
+        Ring::edma(region(0xffff_fff0, 64)?, 4),
+        Err(Error::Geometry)
+    );
+    assert_eq!(
+        Rings::new(
+            rings.reo(),
+            rings.tcl(),
+            rings.wbm(),
+            rings.rxfill(),
+            rings.rxfill()
+        ),
+        Err(Error::Geometry)
+    );
+    let aliased = check(Ring::edma(region(0x1000, 64)?, 4))?;
+    assert_eq!(
+        Rings::new(
+            rings.reo(),
+            rings.tcl(),
+            rings.wbm(),
+            aliased,
+            rings.txcmpl()
+        ),
+        Err(Error::Geometry)
+    );
+    // The WBM-only and EDMA-only IOVAs can be identical in independent
+    // device domains; physical backing ownership is validated by platform.
+    let same_iova = check(Ring::edma(region(0x3000, 128)?, 8))?;
+    assert!(
+        Rings::new(
+            rings.reo(),
+            rings.tcl(),
+            rings.wbm(),
+            same_iova,
+            rings.txcmpl()
+        )
+        .is_ok()
     );
     for (ring, count, stride) in [
         (rings.reo(), 5, 2),
         (rings.tcl(), 3, 2),
         (rings.wbm(), 4, 8),
+        (rings.rxfill(), 8, 4),
+        (rings.txcmpl(), 4, 4),
     ] {
         for index in 0..count {
             let words = u32::from(index) * stride;
@@ -263,6 +319,9 @@ fn stock_vp_and_peer_route_command_golden_words() -> Result<(), String> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Step {
     Register,
+    Space(usize),
+    Stage(usize, RefillEntry),
+    Publish(usize),
     Start(u32, u32),
     Allocate(VifTarget),
     Install(Port, u32),
@@ -278,6 +337,9 @@ enum Step {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Fault {
     Register,
+    Space,
+    Stage,
+    Publish,
     Start,
     Allocate,
     Install,
@@ -296,6 +358,7 @@ struct Trace {
     indices: InitialIndices,
     next: u8,
     shortage: bool,
+    refill_limit: usize,
     terminals: VecDeque<Terminal>,
     drained: bool,
     fenced: bool,
@@ -311,6 +374,7 @@ impl Default for Trace {
             },
             next: 128,
             shortage: false,
+            refill_limit: usize::MAX,
             terminals: VecDeque::new(),
             drained: false,
             fenced: false,
@@ -353,6 +417,16 @@ impl Backend for Fake {
     fn register(&mut self) -> Result<InitialIndices, Fault> {
         self.act(Step::Register, Fault::Register)?;
         Ok(self.trace.borrow().indices)
+    }
+    fn refill_space(&mut self, maximum: usize) -> Result<usize, Fault> {
+        self.act(Step::Space(maximum), Fault::Space)?;
+        Ok(maximum.min(self.trace.borrow().refill_limit))
+    }
+    fn stage_refill(&mut self, offset: usize, entry: RefillEntry) -> Result<(), Fault> {
+        self.act(Step::Stage(offset, entry), Fault::Stage)
+    }
+    fn publish_refill(&mut self, count: usize) -> Result<(), Fault> {
+        self.act(Step::Publish(count), Fault::Publish)
     }
     fn start(&mut self, tcl_head: u32, reo_tail: u32) -> Result<(), Fault> {
         self.act(Step::Start(tcl_head, reo_tail), Fault::Start)
@@ -447,10 +521,15 @@ fn fixture(instance: NonZeroU64) -> Result<Fixture, String> {
     Ok((owner, trace))
 }
 
+fn activate(owner: &mut TestOwner) -> Result<(), OperationError<Fault>> {
+    owner.register()?;
+    owner.start()
+}
+
 #[test]
 fn allocation_exhaustion_detach_and_stale_vp_reuse() -> Result<(), String> {
     let (mut owner, trace) = fixture(NonZeroU64::MIN)?;
-    check(owner.start())?;
+    check(activate(&mut owner))?;
     assert_eq!(trace.borrow().events, [Step::Register, Step::Start(4, 8)]);
     let mut search_ports = Vec::new();
     for index in 0..8 {
@@ -547,13 +626,13 @@ fn partial_start_and_ambiguous_control_failures_retain_resources_until_fence() -
         let (mut owner, trace) = fixture(NonZeroU64::MIN)?;
         trace.borrow_mut().fault = Some(fault);
         let outcome = match fault {
-            Fault::Register | Fault::Start => owner.start(),
+            Fault::Register | Fault::Start => activate(&mut owner),
             Fault::Allocate | Fault::Install => {
-                check(owner.start())?;
+                check(activate(&mut owner))?;
                 owner.attach(VIF, PROFILE).map(|_| ())
             }
             Fault::Disable | Fault::Drain | Fault::Release => {
-                check(owner.start())?;
+                check(activate(&mut owner))?;
                 let port = check(owner.attach(VIF, PROFILE))?;
                 if fault == Fault::Disable {
                     owner.detach(port)
@@ -564,12 +643,14 @@ fn partial_start_and_ambiguous_control_failures_retain_resources_until_fence() -
                 }
             }
             Fault::Poll => {
-                check(owner.start())?;
+                check(activate(&mut owner))?;
                 owner.poll_tx().map(|_| ())
             }
-            Fault::ReleaseAll => return Err("retirement fault belongs to the fenced case".into()),
+            Fault::Space | Fault::Stage | Fault::Publish | Fault::ReleaseAll => {
+                return Err("retirement fault belongs to the fenced case".into());
+            }
             Fault::Stop | Fault::Fence => {
-                check(owner.start())?;
+                check(activate(&mut owner))?;
                 if fault == Fault::Stop {
                     owner.stop()
                 } else {
@@ -601,7 +682,10 @@ fn partial_start_and_ambiguous_control_failures_retain_resources_until_fence() -
     }
     let (mut owner, trace) = fixture(NonZeroU64::MIN)?;
     trace.borrow_mut().indices.tcl_head = 3;
-    assert_eq!(owner.start(), Err(OperationError::Local(Error::Geometry)));
+    assert_eq!(
+        owner.register(),
+        Err(OperationError::Local(Error::Geometry))
+    );
     assert_eq!(owner.phase(), Phase::Faulted);
     assert_eq!(trace.borrow().events, [Step::Register]);
     check(owner.stop())?;
@@ -613,132 +697,6 @@ fn partial_start_and_ambiguous_control_failures_retain_resources_until_fence() -
     drop(owner);
     assert_eq!(trace.borrow().events, [Step::Drop]);
     Ok(())
-}
-
-#[test]
-fn tx_mapping_completion_and_dual_fence_use_existing_cookie_pool() -> Result<(), String> {
-    let (mut owner, trace) = fixture(NonZeroU64::MIN)?;
-    check(owner.start())?;
-    let port = check(owner.attach(VIF, PROFILE))?;
-    let capacity = owner.tx_free();
-    let mapped = region(0x7000, 512)?;
-    let buffer = |packet| TxBuffer {
-        port,
-        region: mapped,
-        ppe_region: mapped,
-        owner: packet,
-    };
-    let invalid = TxBuffer {
-        ppe_region: region(0x8000, 512)?,
-        ..buffer("fallback")
-    };
-    let rejected = rejection(owner.lend_tx(port, invalid))?;
-    assert_eq!(rejected.reason, cookie_pool::Error::InvalidGeometry);
-    assert_eq!(rejected.owner.owner, "fallback");
-    let lent = check(owner.lend_tx(port, buffer("completed")))?;
-    assert_eq!(lent.address, 0x7000);
-    let cookie = lent.identity.cookie;
-    let page = check(ConversionPage::new(7, NonZeroU64::MIN, NonZeroU32::MIN))?;
-    let directory = check(Directory::new(BOOT, [page]))?;
-    let mut wire = [0; 32];
-    wire[4..8].copy_from_slice(&(cookie.raw() << 12).to_le_bytes());
-    wire[8] = 2; // REO is not a TX terminal source
-    assert!(check(directory.terminal(BOOT, check(Completion::parse(&wire))?))?.is_none());
-    assert_eq!(owner.tx_free(), capacity - 1);
-    wire[8] = 0;
-    check(owner.detach(port))?;
-    trace.borrow_mut().drained = true;
-    assert!(!check(owner.poll_detach(port))?);
-    let terminal = check(directory.terminal(BOOT, check(Completion::parse(&wire))?))?
-        .ok_or("missing terminal")?;
-    trace.borrow_mut().terminals.push_back(terminal);
-    let completion = check(owner.poll_tx())?.ok_or("missing completion")?;
-    // The WBM entry has been consumed and the slot returned, but the
-    // original host cleanup is still in flight.
-    assert_eq!(owner.tx_free(), capacity);
-    assert!(!check(owner.poll_detach(port))?);
-    let mut cleaned = Some(completion.finish(|packet| {
-        assert_eq!(packet.owner.owner, "completed");
-    }));
-    assert!(!check(owner.poll_detach(port))?);
-    check(owner.finish_tx(&mut cleaned))?;
-    assert!(cleaned.is_none());
-    assert!(check(owner.poll_tx())?.is_none());
-    let stale = rejection(owner.lend_tx(port, buffer("ordinary")))?;
-    assert_eq!(stale.owner.owner, "ordinary");
-    trace.borrow_mut().drained = true;
-    assert!(check(owner.poll_detach(port))?);
-    let reopened = check(owner.attach(VIF, PROFILE))?;
-    let pending = TxBuffer {
-        port: reopened,
-        ..buffer("pending")
-    };
-    check(owner.lend_tx(reopened, pending))?;
-    check(owner.stop())?;
-    let wlan = check(quiescence::fenced(BOOT))?;
-    let proof = wlan.quiesced().ok_or("missing WLAN proof")?;
-    assert_eq!(
-        owner.drain_tx(proof, |_| {}),
-        Err(cookie_pool::Error::Inactive)
-    );
-    trace.borrow_mut().fenced = true;
-    assert!(check(owner.poll_fence())?);
-    let old = check(quiescence::fenced(OLD))?;
-    assert_eq!(
-        owner.drain_tx(old.quiesced().ok_or("missing old proof")?, |_| {}),
-        Err(cookie_pool::Error::WrongBoot)
-    );
-    let mut owner = Some(owner);
-    assert_eq!(
-        Owner::retire(&mut owner).err(),
-        Some(OperationError::Local(Error::Phase))
-    );
-    assert!(!trace.borrow().events.contains(&Step::Drop));
-    let current = owner.as_mut().ok_or("retained owner")?;
-    let mut drained = Vec::new();
-    check(current.drain_tx(proof, |packet| drained.push(packet.owner)))?;
-    assert_eq!(drained, ["pending"]);
-    assert_eq!(current.tx_free(), capacity);
-    let retired = check(Owner::retire(&mut owner))?;
-    let mut backend = Some(retired.backend);
-    let mut tx = Some(retired.tx);
-    let mut ports = Some(retired.ports);
-    assert_eq!(
-        Owner::new(
-            BOOT,
-            NonZeroU64::MIN.saturating_add(1),
-            &mut backend,
-            &mut tx,
-            &mut ports
-        )
-        .err(),
-        Some(Error::Storage)
-    );
-    assert!(backend.is_some() && tx.is_some() && ports.is_some());
-    assert_instance_reuse(port)
-}
-
-fn assert_instance_reuse(port: Port) -> Result<(), String> {
-    let (mut next, next_trace) = fixture(NonZeroU64::MIN.saturating_add(1))?;
-    check(next.start())?;
-    let replacement = check(next.attach(VIF, PROFILE))?;
-    assert_eq!(replacement.index(), port.index());
-    assert_eq!(replacement.ppe_vp(), port.ppe_vp());
-    assert_ne!(replacement, port);
-    assert!(!next.available(port));
-    check(next.stop())?;
-    next_trace.borrow_mut().fenced = true;
-    assert!(check(next.poll_fence())?);
-    Ok(())
-}
-
-fn rejection<T: Debug>(
-    result: Result<wireless_ath12k::ppe_direct_switch::Lent, LendError<T>>,
-) -> Result<cookie_pool::ReserveError<TxBuffer<T>>, String> {
-    match result {
-        Err(LendError::Rejected(rejection)) => Ok(rejection),
-        other => Err(format!("expected ordinary rejection, got {other:?}")),
-    }
 }
 
 #[test]
@@ -778,105 +736,243 @@ fn rejects_foreign_conversion_range_without_taking_original_resources() -> Resul
     Ok(())
 }
 
+fn buffer(address: u64, packet: Packet) -> Result<TxBuffer<Packet>, String> {
+    let mapped = region(address, 512)?;
+    Ok(TxBuffer {
+        region: mapped,
+        ppe_region: mapped,
+        offset: 130,
+        length: NonZeroU16::new(382).ok_or("length")?,
+        owner: packet,
+    })
+}
+
+fn staged(trace: &Rc<RefCell<Trace>>) -> Vec<RefillEntry> {
+    trace
+        .borrow()
+        .events
+        .iter()
+        .filter_map(|step| match step {
+            Step::Stage(_, entry) => Some(*entry),
+            _ => None,
+        })
+        .collect()
+}
+
+fn terminal(entry: RefillEntry, internal_error: bool) -> Result<Terminal, String> {
+    let page = check(ConversionPage::new(7, NonZeroU64::MIN, NonZeroU32::MIN))?;
+    let directory = check(Directory::new(BOOT, [page]))?;
+    let mut wire = [0; 32];
+    wire[4..8].copy_from_slice(&(entry.identity().cookie.raw() << 12).to_le_bytes());
+    if internal_error {
+        wire[11] = 0x80;
+    }
+    check(directory.terminal(BOOT, check(Completion::parse(&wire))?))?
+        .ok_or("missing terminal".into())
+}
+
 #[test]
-fn inconsistent_terminal_closes_admission_and_preserves_outstanding_owner() -> Result<(), String> {
-    for internal_error in [true, false] {
+fn global_prefill_precedes_start_and_publishes_one_exact_batch() -> Result<(), String> {
+    let (mut owner, trace) = fixture(NonZeroU64::MIN)?;
+    let capacity = owner.tx_free();
+    let mut inputs = [
+        Some(buffer(0x7000, "first")?),
+        None,
+        Some(buffer(0x8000, "second")?),
+        Some(buffer(0x9000, "remaining")?),
+    ];
+    assert_eq!(
+        owner.refill_tx(&mut inputs),
+        Err(OperationError::Local(Error::Phase))
+    );
+    assert_eq!(owner.start(), Err(OperationError::Local(Error::Phase)));
+    check(owner.register())?;
+    assert_eq!(owner.phase(), Phase::Registered);
+    assert_eq!(
+        owner.attach(VIF, PROFILE),
+        Err(OperationError::Local(Error::Phase))
+    );
+    trace.borrow_mut().refill_limit = 2;
+    assert_eq!(check(owner.refill_tx(&mut inputs))?, 2);
+    assert!(inputs[..3].iter().all(Option::is_none));
+    assert_eq!(inputs[3].as_ref().ok_or("unconsumed")?.owner, "remaining");
+    assert_eq!(owner.tx_free(), capacity - 2);
+    let entries = staged(&trace);
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].words(), [0x7082, 382 << 16, 7 << 9, 0]);
+    assert_eq!(entries[1].words(), [0x8082, 382 << 16, (7 << 9) | 1, 0]);
+    assert_eq!(
+        trace.borrow().events,
+        [
+            Step::Register,
+            Step::Space(3),
+            Step::Stage(0, entries[0]),
+            Step::Stage(1, entries[1]),
+            Step::Publish(2),
+        ]
+    );
+    check(owner.start())?;
+    assert_eq!(trace.borrow().events.last(), Some(&Step::Start(4, 8)));
+    // A port can be attached and drained while unassigned RXFILL buffers
+    // are still outstanding. Its route-specific fence remains mandatory.
+    let port = check(owner.attach(VIF, PROFILE))?;
+    check(owner.detach(port))?;
+    assert!(!check(owner.poll_detach(port))?);
+    trace.borrow_mut().drained = true;
+    assert!(check(owner.poll_detach(port))?);
+    assert_eq!(owner.tx_free(), capacity - 2);
+    trace
+        .borrow_mut()
+        .terminals
+        .push_back(terminal(entries[0], false)?);
+    let complete = check(owner.poll_tx())?.ok_or("completion")?;
+    let mut receipt = Some(complete.finish(|packet| assert_eq!(packet.owner.owner, "first")));
+    check(owner.finish_tx(&mut receipt))?;
+    assert!(check(owner.poll_tx())?.is_none());
+    check(owner.stop())?;
+    assert_eq!(
+        owner.drain_tx(DrainMode::Restart, |_| {}),
+        Err(cookie_pool::Error::Inactive)
+    );
+    trace.borrow_mut().fenced = true;
+    assert!(check(owner.poll_fence())?);
+    let mut drained = Vec::new();
+    check(owner.drain_tx(DrainMode::Restart, |packet| drained.push(packet.owner)))?;
+    assert_eq!(drained, ["second"]);
+    assert_eq!(owner.tx_free(), capacity);
+    drop(check(Owner::retire(&mut Some(owner)))?);
+    Ok(())
+}
+
+#[test]
+fn invalid_refill_batch_leaves_every_input_unpublished() -> Result<(), String> {
+    let (mut owner, trace) = fixture(NonZeroU64::MIN)?;
+    check(owner.register())?;
+    let capacity = owner.tx_free();
+    for invalid in [
+        TxBuffer {
+            ppe_region: region(0x8000, 512)?,
+            ..buffer(0x7000, "foreign")?
+        },
+        TxBuffer {
+            offset: 131,
+            ..buffer(0x7000, "outside")?
+        },
+        buffer(0x1000, "ring alias")?,
+        buffer(0x4000, "EDMA refill alias")?,
+        buffer(0x5000, "EDMA completion alias")?,
+        buffer(1u64 << 32, "above DMA limit")?,
+    ] {
+        let mut batch = [Some(buffer(0x9000, "valid")?), Some(invalid)];
+        assert_eq!(
+            owner.refill_tx(&mut batch),
+            Err(OperationError::Local(Error::Geometry))
+        );
+        assert!(batch.iter().all(Option::is_some));
+        assert_eq!(owner.tx_free(), capacity);
+        assert!(staged(&trace).is_empty());
+        assert_eq!(owner.phase(), Phase::Registered);
+    }
+    check(owner.stop())?;
+    trace.borrow_mut().fenced = true;
+    assert!(check(owner.poll_fence())?);
+    drop(check(Owner::retire(&mut Some(owner)))?);
+    Ok(())
+}
+
+#[test]
+fn uncertain_refill_retains_exact_consumed_prefix_until_scoped_fence() -> Result<(), String> {
+    for fault in [Fault::Space, Fault::Stage, Fault::Publish] {
         let (mut owner, trace) = fixture(NonZeroU64::MIN)?;
-        check(owner.start())?;
-        let port = check(owner.attach(VIF, PROFILE))?;
-        let mapped = region(0x7000, 512)?;
-        let capacity = owner.tx_free();
-        let lent = check(owner.lend_tx(
-            port,
-            TxBuffer {
-                port,
-                region: mapped,
-                ppe_region: mapped,
-                owner: "retained",
-            },
-        ))?;
-        let page = check(ConversionPage::new(7, NonZeroU64::MIN, NonZeroU32::MIN))?;
-        let directory = check(Directory::new(BOOT, [page]))?;
-        let cookie = if internal_error {
-            lent.identity.cookie
-        } else {
-            check(wireless_ath12k::cookie::Cookie::new(7, 1))?
-        };
-        let mut wire = [0; 32];
-        wire[4..8].copy_from_slice(&(cookie.raw() << 12).to_le_bytes());
-        if internal_error {
-            wire[11] = 0x80;
-        }
-        let terminal = check(directory.terminal(BOOT, check(Completion::parse(&wire))?))?
-            .ok_or("missing terminal")?;
-        trace.borrow_mut().terminals.push_back(terminal);
-        assert!(matches!(
-            owner.poll_tx(),
-            Err(OperationError::Completion(error))
-            if error == if internal_error {
-                cookie_pool::Error::OwnerUnavailable
-            } else {
-                cookie_pool::Error::NotPublished
-            }
-        ));
+        check(owner.register())?;
+        let mut inputs = [
+            Some(buffer(0x7000, "first")?),
+            Some(buffer(0x8000, "second")?),
+        ];
+        trace.borrow_mut().fault = Some(fault);
+        assert_eq!(
+            owner.refill_tx(&mut inputs),
+            Err(OperationError::Backend(fault))
+        );
         assert_eq!(owner.phase(), Phase::Faulted);
-        assert!(!owner.available(port));
-        assert_eq!(owner.tx_free(), capacity - 1);
+        let consumed = match fault {
+            Fault::Space => 0,
+            Fault::Stage => 1,
+            Fault::Publish => 2,
+            _ => return Err("unexpected fault".into()),
+        };
+        assert_eq!(
+            inputs.iter().filter(|input| input.is_none()).count(),
+            consumed
+        );
+        assert_eq!(
+            owner.drain_tx(DrainMode::Restart, |_| {}),
+            Err(cookie_pool::Error::Inactive)
+        );
+        trace.borrow_mut().fault = None;
         check(owner.stop())?;
         trace.borrow_mut().fenced = true;
         assert!(check(owner.poll_fence())?);
-        let mut owner = Some(owner);
-        assert_eq!(
-            Owner::retire(&mut owner).err(),
-            Some(OperationError::Local(Error::Phase))
-        );
-        assert!(!trace.borrow().events.contains(&Step::Drop));
-        let wlan = check(quiescence::fenced(BOOT))?;
         let mut drained = Vec::new();
-        check(owner.as_mut().ok_or("lost owner")?.drain_tx(
-            wlan.quiesced().ok_or("missing proof")?,
-            |packet| {
-                drained.push(packet.owner);
-            },
-        ))?;
-        assert_eq!(drained, ["retained"]);
-        drop(check(Owner::retire(&mut owner))?);
-        assert_eq!(trace.borrow().events.last(), Some(&Step::Drop));
+        check(owner.drain_tx(DrainMode::Restart, |packet| drained.push(packet.owner)))?;
+        assert_eq!(drained, ["first", "second"][..consumed]);
+        drop(check(Owner::retire(&mut Some(owner)))?);
     }
     Ok(())
 }
 
 #[test]
-fn clean_stop_reuses_original_pool_without_resetting_allocation_serials() -> Result<(), String> {
+fn inconsistent_terminal_closes_admission_and_retains_original_packet() -> Result<(), String> {
+    for internal_error in [true, false] {
+        let (mut owner, trace) = fixture(NonZeroU64::MIN)?;
+        check(activate(&mut owner))?;
+        let capacity = owner.tx_free();
+        let mut batch = [Some(buffer(0x7000, "retained")?)];
+        assert_eq!(check(owner.refill_tx(&mut batch))?, 1);
+        let entry = staged(&trace)[0];
+        let terminal = if internal_error {
+            terminal(entry, true)?
+        } else {
+            // Terminal names a vacant slot within the original range.
+            let page = check(ConversionPage::new(7, NonZeroU64::MIN, NonZeroU32::MIN))?;
+            let directory = check(Directory::new(BOOT, [page]))?;
+            let mut wire = [0; 32];
+            wire[4..8].copy_from_slice(&(((7 << 9) | 1u32) << 12).to_le_bytes());
+            check(directory.terminal(BOOT, check(Completion::parse(&wire))?))?
+                .ok_or("missing terminal")?
+        };
+        trace.borrow_mut().terminals.push_back(terminal);
+        assert!(
+            matches!(owner.poll_tx(), Err(OperationError::Ownership(error))
+            if error == if internal_error { cookie_pool::Error::OwnerUnavailable }
+            else { cookie_pool::Error::NotPublished })
+        );
+        assert_eq!(owner.phase(), Phase::Faulted);
+        assert_eq!(owner.tx_free(), capacity - 1);
+        check(owner.stop())?;
+        trace.borrow_mut().fenced = true;
+        assert!(check(owner.poll_fence())?);
+        let mut drained = Vec::new();
+        check(owner.drain_tx(DrainMode::Restart, |packet| drained.push(packet.owner)))?;
+        assert_eq!(drained, ["retained"]);
+        drop(check(Owner::retire(&mut Some(owner)))?);
+    }
+    Ok(())
+}
+
+#[test]
+fn restart_drains_unused_prefill_without_recreating_cookie_epoch() -> Result<(), String> {
     let (mut owner, trace) = fixture(NonZeroU64::MIN)?;
-    check(owner.start())?;
-    let port = check(owner.attach(VIF, PROFILE))?;
-    let mapped = region(0x7000, 512)?;
-    let first = check(owner.lend_tx(
-        port,
-        TxBuffer {
-            port,
-            region: mapped,
-            ppe_region: mapped,
-            owner: "first",
-        },
-    ))?;
-    let page = check(ConversionPage::new(7, NonZeroU64::MIN, NonZeroU32::MIN))?;
-    let directory = check(Directory::new(BOOT, [page]))?;
-    let mut wire = [0; 32];
-    wire[4..8].copy_from_slice(&(first.identity.cookie.raw() << 12).to_le_bytes());
-    trace.borrow_mut().terminals.push_back(
-        check(directory.terminal(BOOT, check(Completion::parse(&wire))?))?
-            .ok_or("missing terminal")?,
-    );
-    let completion = check(owner.poll_tx())?.ok_or("missing first")?;
-    let mut cleaned = Some(completion.finish(|packet| {
-        assert_eq!(packet.owner.owner, "first");
-    }));
-    check(owner.finish_tx(&mut cleaned))?;
+    check(owner.register())?;
+    let mut batch = [Some(buffer(0x7000, "unused")?)];
+    assert_eq!(check(owner.refill_tx(&mut batch))?, 1);
+    let first = staged(&trace)[0];
     check(owner.stop())?;
     trace.borrow_mut().fenced = true;
     assert!(check(owner.poll_fence())?);
+    let mut drained = Vec::new();
+    check(owner.drain_tx(DrainMode::Restart, |packet| drained.push(packet.owner)))?;
+    assert_eq!(drained, ["unused"]);
     let retired = check(Owner::retire(&mut Some(owner)))?;
     let mut backend = Some(retired.backend);
     let mut tx = Some(retired.tx);
@@ -888,30 +984,19 @@ fn clean_stop_reuses_original_pool_without_resetting_allocation_serials() -> Res
         &mut tx,
         &mut ports,
     ))?;
-    check(next.start())?;
-    let next_port = check(next.attach(VIF, PROFILE))?;
-    assert!(!next.available(port));
-    let second = check(next.lend_tx(
-        next_port,
-        TxBuffer {
-            port: next_port,
-            region: mapped,
-            ppe_region: mapped,
-            owner: "second",
-        },
-    ))?;
-    assert!(second.identity.serial > first.identity.serial);
-    assert_ne!(second.identity.cookie, first.identity.cookie);
-    wire[4..8].copy_from_slice(&(second.identity.cookie.raw() << 12).to_le_bytes());
-    trace.borrow_mut().terminals.push_back(
-        check(directory.terminal(BOOT, check(Completion::parse(&wire))?))?
-            .ok_or("missing second terminal")?,
-    );
-    let completion = check(next.poll_tx())?.ok_or("missing second")?;
-    let mut cleaned = Some(completion.finish(|packet| {
-        assert_eq!(packet.owner.owner, "second");
-    }));
-    check(next.finish_tx(&mut cleaned))?;
+    check(activate(&mut next))?;
+    let mut batch = [Some(buffer(0x7000, "next")?)];
+    assert_eq!(check(next.refill_tx(&mut batch))?, 1);
+    let second = staged(&trace)[1];
+    assert!(second.identity().serial > first.identity().serial);
+    assert_ne!(second.identity().cookie, first.identity().cookie);
+    trace
+        .borrow_mut()
+        .terminals
+        .push_back(terminal(second, false)?);
+    let complete = check(next.poll_tx())?.ok_or("completion")?;
+    let mut receipt = Some(complete.finish(|packet| assert_eq!(packet.owner.owner, "next")));
+    check(next.finish_tx(&mut receipt))?;
     check(next.stop())?;
     assert!(check(next.poll_fence())?);
     drop(check(Owner::retire(&mut Some(next)))?);
@@ -921,76 +1006,70 @@ fn clean_stop_reuses_original_pool_without_resetting_allocation_serials() -> Res
 #[test]
 fn reset_drain_joins_unclaimed_packets_without_discarding_deferred_cleanup() -> Result<(), String> {
     let (mut owner, trace) = fixture(NonZeroU64::MIN)?;
-    check(owner.start())?;
-    let port = check(owner.attach(VIF, PROFILE))?;
-    let mapped = region(0x7000, 512)?;
-    let first = check(owner.lend_tx(
-        port,
-        TxBuffer {
-            port,
-            region: mapped,
-            ppe_region: mapped,
-            owner: "completed",
-        },
-    ))?;
-    let other = region(0x8000, 512)?;
-    check(owner.lend_tx(
-        port,
-        TxBuffer {
-            port,
-            region: other,
-            ppe_region: other,
-            owner: "reset",
-        },
-    ))?;
-    let page = check(ConversionPage::new(7, NonZeroU64::MIN, NonZeroU32::MIN))?;
-    let directory = check(Directory::new(BOOT, [page]))?;
-    let mut wire = [0; 32];
-    wire[4..8].copy_from_slice(&(first.identity.cookie.raw() << 12).to_le_bytes());
-    trace.borrow_mut().terminals.push_back(
-        check(directory.terminal(BOOT, check(Completion::parse(&wire))?))?
-            .ok_or("missing terminal")?,
-    );
-    let completion = check(owner.poll_tx())?.ok_or("missing completion")?;
+    check(activate(&mut owner))?;
+    let mut batch = [
+        Some(buffer(0x7000, "completed")?),
+        Some(buffer(0x8000, "reset")?),
+    ];
+    assert_eq!(check(owner.refill_tx(&mut batch))?, 2);
+    let entry = staged(&trace)[0];
+    trace
+        .borrow_mut()
+        .terminals
+        .push_back(terminal(entry, false)?);
+    let complete = check(owner.poll_tx())?.ok_or("completion")?;
     check(owner.stop())?;
     trace.borrow_mut().fenced = true;
     assert!(check(owner.poll_fence())?);
     let reset = check(quiescence::fenced(BOOT))?;
+    let stale = check(quiescence::fenced(OLD))?;
+    assert_eq!(
+        owner.drain_tx(DrainMode::Reset(stale.quiesced().ok_or("proof")?), |_| {}),
+        Err(cookie_pool::Error::WrongBoot)
+    );
     let mut drained = Vec::new();
-    check(
-        owner.drain_tx(reset.quiesced().ok_or("missing proof")?, |packet| {
-            drained.push(packet.owner);
-        }),
-    )?;
+    check(owner.drain_tx(
+        DrainMode::Reset(reset.quiesced().ok_or("proof")?),
+        |packet| drained.push(packet.owner),
+    ))?;
     assert_eq!(drained, ["reset"]);
-    assert!(!trace.borrow().events.contains(&Step::ReleaseAll));
     let mut owner = Some(owner);
     assert_eq!(
         Owner::retire(&mut owner).err(),
         Some(OperationError::Local(Error::Phase))
     );
-    let mut cleaned = Some(completion.finish(|packet| {
-        assert_eq!(packet.owner.owner, "completed");
-    }));
-    let (mut foreign, _) = fixture(NonZeroU64::MIN.saturating_add(1))?;
-    assert_eq!(foreign.finish_tx(&mut cleaned), Err(Error::Identity));
-    assert!(cleaned.is_some());
-    check(owner.as_mut().ok_or("lost owner")?.finish_tx(&mut cleaned))?;
-    assert!(cleaned.is_none());
     assert!(!trace.borrow().events.contains(&Step::ReleaseAll));
+    let mut receipt = Some(complete.finish(|packet| assert_eq!(packet.owner.owner, "completed")));
+    let (mut foreign, _) = fixture(NonZeroU64::MIN.saturating_add(1))?;
+    assert_eq!(foreign.finish_tx(&mut receipt), Err(Error::Identity));
+    assert!(receipt.is_some());
+    check(owner.as_mut().ok_or("owner")?.finish_tx(&mut receipt))?;
+    assert!(receipt.is_none());
     trace.borrow_mut().fault = Some(Fault::ReleaseAll);
     assert_eq!(
         Owner::retire(&mut owner).err(),
         Some(OperationError::Backend(Fault::ReleaseAll))
     );
-    assert_eq!(
-        owner.as_ref().ok_or("lost fenced owner")?.phase(),
-        Phase::Fenced
-    );
+    assert_eq!(owner.as_ref().ok_or("fenced owner")?.phase(), Phase::Fenced);
     assert!(!trace.borrow().events.contains(&Step::Drop));
     trace.borrow_mut().fault = None;
-    drop(check(Owner::retire(&mut owner))?);
-    assert!(owner.is_none());
+    let retired = check(Owner::retire(&mut owner))?;
+    let mut backend = Some(retired.backend);
+    let mut tx = Some(retired.tx);
+    let mut ports = Some(retired.ports);
+    assert_eq!(
+        Owner::new(
+            BOOT,
+            NonZeroU64::MIN.saturating_add(1),
+            &mut backend,
+            &mut tx,
+            &mut ports
+        )
+        .err(),
+        Some(Error::Storage)
+    );
+    assert!(backend.is_some() && tx.is_some() && ports.is_some());
+    drop(backend);
     assert!(
         trace
             .borrow()
@@ -1006,7 +1085,7 @@ fn stop_before_registration_requires_no_backend_fence_or_release() -> Result<(),
     check(owner.stop())?;
     assert_eq!(owner.phase(), Phase::Closed);
     assert!(check(owner.poll_fence())?);
-    assert_eq!(owner.start(), Err(OperationError::Local(Error::Phase)));
+    assert_eq!(owner.register(), Err(OperationError::Local(Error::Phase)));
     assert!(trace.borrow().events.is_empty());
     drop(check(Owner::retire(&mut Some(owner)))?);
     assert_eq!(trace.borrow().events, [Step::Drop]);
