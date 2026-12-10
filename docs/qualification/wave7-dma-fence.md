@@ -2089,3 +2089,29 @@ unmaps, 180 coherent frees per member. AP and original boot restored.
 This rules out later halt requests as necessary for the observed
 timeout, but does not yet isolate OFF versus CE join or validate
 the stock-session reader before OFF.
+
+### OFF acknowledgement is the diagnostic cutoff
+
+The controlled mode-11 repeat (source 0663274e, candidate
+182ef182cc08fd7d51a232efe4275b7545fa28f63febafd65be0246bf45207f9)
+used the same original QMI handle and request on each member before
+OFF, immediately after its own successful OFF and after both joins.
+Both pre-OFF reads returned TQM CONTROL = 1, result 0. Both
+immediate post-OFF reads and both post-join reads timed out (-110);
+no additional host halt/gate writes were issued. In particular IPQ
+timed out while QCN was still able to return its pre-OFF sample.
+The loss is associated with each individual OFF transition, not a
+broken diagnostic codec, group-wide join or a later host gate.
+Do not design an admission sequence that depends on successful
+WLFW diagnostics after OFF without a newly qualified transport.
+
+Receipt wave7-fence-354-20261210-fw-phases/cycle.txt SHA256
+6972f41490d5d30f03bcd41137193e4e9eee46e31aa17d761ba13dd0c0257f03.
+11675 complete events, no early coherent frees, 4/35 early
+streaming unmaps (IPQ/QCN), 180 coherent frees per member. The
+delayed OFF/join experiment is not a streaming-DMA fence.
+Stock AP, configuration and original boot restored, all three
+remoteprocs running. Lease released. The next qualification must
+establish a pre-OFF admission sequence and check its persistence
+across OFF, or establish an independent powered isolation path.
+No firmware diagnostic writes have been issued.
