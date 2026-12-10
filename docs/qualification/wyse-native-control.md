@@ -1395,3 +1395,57 @@ The final diagnostic source 5569e48d also passed Kbuild/modpost with
 Diagnostic SHA256: d377fe246958e3a136805dddb73d33c6f61f1e05b235c9b9ae9d8291b7b6bd88.
 All pinned ABI input hashes matched before/after. Verified receipts:
 qualification-20261205-genl/mt7925-control-360-20261208/exposed-retirement-20261210.
+
+## Associated RF renewal and idle expiry (2026-12-10)
+
+The original connection's complete client RF reservation now has an
+independent deadline in the existing MLME deadline worker. The earliest
+expiry among the original network and all fallback grants is checked
+even when an MLME effect is pending. The worker samples the monotonic
+clock under the serialized Core lock. Expiry closes RF/TX/management
+admission and drives the original non-transmitting MLME drain; if a
+terminal drain already exists it retains its ticket and cause but
+revokes permission to transmit. WCID, DMA and status ownership remain
+retained through actual physical retirement.
+
+The original captured management packet retains its receive timestamp
+before deferred allocation/delivery. The exact native source, PMF
+admission, current association and frame are joined before a direct AP
+beacon can refresh the original complete client set. The shared parser
+requalifies channel, class and power evidence; observation freshness
+uses arrival rather than execution time and cannot exceed installation
+expiry. Older observations cannot supersede newer authorization.
+Changed constraints, malformed evidence or an expired set cannot
+resurrect the existing producers. Expiry-only renewal preserves exact
+grant/network identity, context, waveform and power constraints, so
+immutable hardware proofs remain valid only when the current shared
+grant extends the original proof under every such constraint.
+
+Hosted qualification: 59 regulatory tests, 5 network-evidence tests,
+25 MLME tests, all passed. New coverage includes real PMF-admitted
+beacon fixtures, atomic multi-waveform renewal, installation cap, stale
+and foreign observations, expired grants, changed-constraint
+retirement, idle association loss and existing terminal-ticket reuse.
+
+Native source c6ff8e2c100098cd0e7eb9f9303905f6d153e796 passed exact
+Wyse Kbuild/modpost; all pinned ABI input hashes matched before/after.
+2636 audited functions, maximum frames 2040/1256/1688/1416/520 bytes
+(module/MT7925/mac80211/cfg80211/ieee80211). Management ingress 1928 B,
+ClientLifetime::renew 600 B, retire_client_rf 552 B, client_rf_deadline
+104 B, renew_client_beacon 88 B. Module SHA256:
+73d2c4e1e3cb68920a53905ec854f63d4375c2275fc8967fb0329985191e1a2b.
+Receipts: qualification-20261205-genl/mt7925-control-360-20261208/rf-lifetime-20261210/final.
+Temporary native build outputs removed.
+
+Physical qualification must establish which original descriptor WCID
+and address class carry associated beacons. Current native capture
+requires the exact peer WCID. Reference mt792x_rx_get_wcid maps a valid
+non-unicast peer WCID to its parent VIF's default-link WCID; it does not
+prove the original descriptor classification for beacons. Existing
+stock captures retain only 32 or 64 bytes, while observed payload
+offsets can be 78/80 bytes, so they cannot prove the beacon subtype or
+addresses. Obtain full original management frames with descriptor
+metadata on the leased stock association before broadening ingress.
+The native associated-beacon path and deadline-driven physical drain
+remain unexercised on hardware. Positive installation RF evidence
+and independent RX/TXS producer exclusion remain separate gates.

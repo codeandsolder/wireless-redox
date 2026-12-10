@@ -291,9 +291,9 @@ impl<I: ProfileSource, F, G, R: PolicyProvider> Ingress<'_, I, F, G, R> {
         association: &Association<T, C, D>,
         packet: PreparedManagementPacket,
         scratch: &mut Scratch<'_>,
-        now: u64,
     ) -> core::result::Result<Routed, Rejected> {
         let capture = packet.capture();
+        let seen_ms = packet.seen_ms();
         let result = match packet.bytes() {
             Ok(bytes) => association.with_management(capture, |admission| {
                 self.core
@@ -304,7 +304,8 @@ impl<I: ProfileSource, F, G, R: PolicyProvider> Ingress<'_, I, F, G, R> {
                             capture,
                             |policy, channel| admission.admit(bytes, policy, channel),
                             scratch,
-                            now,
+                            seen_ms,
+                            crate::mt7925::monotonic_ms(),
                         )
                     })
                     .map_err(Rejection::Route)?
