@@ -3539,10 +3539,18 @@ mod owner_integration {
             SELECTORS,
         )?;
         assert_eq!(publication.validate(&foreign), Err(Error::Stale));
-        // Once the original interface enters a firmware operation it is
-        // no longer the retained closing BSS whose revision was sampled.
-        let _pending = checked(f.registry.begin(peer, Operation::Remove))?;
-        assert!(publication.validate(&f.registry).is_ok());
+        // Peer removal does not by itself replace the BSS binding.
+        let pending = checked(f.registry.begin(peer, Operation::Remove))?;
+        checked(publication.validate(&f.registry))?;
+        checked(f.registry.complete(pending, Outcome::Accepted))?;
+        checked(f.registry.release_after_fence(peer))?;
+        // A BSS firmware operation is no longer the retained closing
+        // revision whose physical scheduler row was sampled.
+        let _pending = checked(
+            f.registry
+                .begin_interface(interface, Operation::Remove, None),
+        )?;
+        assert_eq!(publication.validate(&f.registry), Err(Error::Stale));
         Ok(())
     }
 
