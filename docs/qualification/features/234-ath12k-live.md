@@ -264,3 +264,37 @@ shared infrastructure; requested inclusion of 0x1c from both owners
 13:23 UTC. Original-stock raw request-52 response, actual native
 transport/upper integration, and native physical acceptance remain
 distinct requirements.
+
+### Deployed WBE host verification and boot-local ownership
+
+The exact deployed host ELF captured under #259, SHA-256
+0305f554c045bdb7df6caf0fd8e978744bc719617d4966b7caeb6c0bf9313d30,
+independently confirms the source layout. At 0x3da90
+ath12k_dp_tx_htt_h2t_ext_stats_req allocates 32 bytes, calls the
+target-pdev resolver at 0x3db08, places the selector at 0x3db0c,
+the one-hot target-pdev mask at 0x3db1c, configuration words at
+0x3db2c–0x3db44 and the 64-bit cookie at 0x3db48, then submits
+through HTC at 0x3db50. The 0x1c branch of the original receive
+handler at 0x3ca30 reaches the statistics handler at 0x3cbd8.
+That handler loads the cookie at 0x60f28, extracts done and length
+from the word at offset 12, and iterates TLVs from offset 16.
+It can signal completion even after a TLV parse error
+(0x6103c–0x61050 branches back to 0x6102c). Therefore an empty,
+completed debugfs read is not proof of a valid report.
+
+The boot-local Owner holds reusable bounded response storage and
+allocates strictly increasing nonzero cookies across all radios.
+Original publication is acknowledged separately from early ingress;
+no report escapes before the original transport acknowledges the
+send. Cancellation conflicting with observed ingress invalidates
+the exchange. Terminal protocol errors remain distinct from
+pending and explicit invalidation. Retiring or abandoning an
+operation never reuses its cookie and never claims DMA quiescence.
+The production composition must retain one owner across the physical
+boot and pass actual ingress context and publication receipts from
+the existing HTC/CE path (#355), rather than implement a second
+transport. Shared-path handoff: issue comment 7587609603.
+
+Validation: 24/24 focused tests and strict Clippy using the pinned
+nightly and managed sccache; logs in
+/home/jan/build/wireless-redox/quality/calcache-20261210-1346/owner-{clippy,test}.log.
