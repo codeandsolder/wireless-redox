@@ -11,6 +11,9 @@ wyse(){ runuser -u jan -- ssh -o BatchMode=yes acer "ssh -o BatchMode=yes -o Con
 [[ $(wyse 'uname -r') == 7.4.0-rc1-2-cachyos-rc ]]
 wyse 'test ! -e /sys/kernel/debug/stock_tsf_callback && test ! -e /sys/class/net/ftmhost && ! lsmod | rg -q "^(stock_tsf_callback|ftm_active_fast) "'
 [[ $(nmcli -g GENERAL.CONNECTION dev show wlan0) == Monsanto ]]
+iw dev wlan0 info | rg -q '^\s*type managed$'
+[[ $(wyse 'nmcli -g GENERAL.STATE dev show wlp2s0') == 30* ]]
+
 out=$(runuser -u jan -- mktemp -d "$lab/timing-handoff/rxd-clock-bridge-20261210/stock-callback-XXXXXX")
 echo "results: $out"
 pid=
@@ -34,8 +37,16 @@ cleanup(){
  fi
  if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; fi
  if ((ap_changed)); then
+   # hostapd may leave the device in AP mode even after clean exit.
+   # Return to the original managed type before asking NM to activate it.
+   nmcli dev set wlan0 managed no || rc=1
+   ip link set wlan0 down || rc=1
+   iw dev wlan0 set type managed || rc=1
    nmcli dev set wlan0 managed yes || rc=1
+   sleep 2
    nmcli --wait 25 con up Monsanto ifname wlan0 || rc=1
+   iw dev wlan0 info | rg -q '^\s*type managed$' || rc=1
+   [[ $(nmcli -g GENERAL.CONNECTION dev show wlan0) == Monsanto ]] || rc=1
  fi
  chown -R jan:jan "$out"
  exit "$rc"

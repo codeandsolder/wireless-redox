@@ -285,7 +285,7 @@ fn project_action(domains: Domains, rows: &[Observation], action: Action) {
     }
 }
 
-pub(super) fn analyze(
+pub fn analyze(
     path: &Path,
     actions: &[Action],
     receipts: &[Receipt],
