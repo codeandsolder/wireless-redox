@@ -41,6 +41,7 @@ pub struct Expired {
 }
 
 /// One original startup owner with a stable per-wait deadline.
+///
 /// Repeated irrelevant packets, wakeups or timer invocations never extend
 /// it; only actual phase progress (including leaving and reentering a
 /// memory negotiation phase) begins a new budget.
