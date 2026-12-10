@@ -81,6 +81,12 @@ fn check<T, E: core::fmt::Debug>(r: Result<T, E>) -> Result<T, String> {
     r.map_err(|error| format!("{error:?}"))
 }
 
+// A calibration-only or startup frame must never sample the manual
+// uplink trigger clock. A regression in dispatch fails these fixtures.
+fn unexpected_ul_clock() -> Stamp {
+    panic!("calibration ingress sampled an unrelated UL OFDMA clock")
+}
+
 const fn indication(message: MessageId, payload: &[u8]) -> Datagram<'_> {
     Datagram {
         header: Header {
@@ -421,9 +427,12 @@ impl Harness {
         let ready = [
             0, 2, 16, 0, 8, 0, 0, 0, 1, 0, 128, 0, 0, 1, 9, 0, 1, 4, 0, 0, 0, 3, 0, 0,
         ];
-        let event = h
-            .ingress
-            .receive(h.htc.complete(&ready)?, Vec::as_slice, None);
+        let event = h.ingress.receive(
+            h.htc.complete(&ready)?,
+            Vec::as_slice,
+            None,
+            unexpected_ul_clock,
+        );
         check(event.result)?;
         assert!(check(h.ingress.activate(&mut boot, ORIGIN))?);
         // Model the completed startup CE doorbells; runtime calibration
@@ -434,7 +443,12 @@ impl Harness {
             let reply = htc_fixture::response(service, endpoint, 2048);
             check(
                 h.ingress
-                    .receive(h.htc.complete(&reply)?, Vec::as_slice, None)
+                    .receive(
+                        h.htc.complete(&reply)?,
+                        Vec::as_slice,
+                        None,
+                        unexpected_ul_clock,
+                    )
                     .result,
             )?;
         }
@@ -471,7 +485,12 @@ impl Harness {
             let frame = wmi_fixture::htc_event(endpoint, &event)?;
             check(
                 self.ingress
-                    .receive(self.wmi.complete(&frame)?, Vec::as_slice, None)
+                    .receive(
+                        self.wmi.complete(&frame)?,
+                        Vec::as_slice,
+                        None,
+                        unexpected_ul_clock,
+                    )
                     .result,
             )?;
         }
@@ -504,7 +523,12 @@ impl Harness {
         let ready = wmi_fixture::ready(endpoint, 0)?;
         check(
             self.ingress
-                .receive(self.wmi.complete(&ready)?, Vec::as_slice, None)
+                .receive(
+                    self.wmi.complete(&ready)?,
+                    Vec::as_slice,
+                    None,
+                    unexpected_ul_clock,
+                )
                 .result,
         )?;
         Ok((hardware, cookies))
@@ -518,7 +542,12 @@ impl Harness {
         )?;
         check(
             self.ingress
-                .receive(self.raw.complete(&[0, 0, 3, 0])?, Vec::as_slice, None)
+                .receive(
+                    self.raw.complete(&[0, 0, 3, 0])?,
+                    Vec::as_slice,
+                    None,
+                    unexpected_ul_clock,
+                )
                 .result,
         )?;
         Ok(())
@@ -753,6 +782,7 @@ fn original_ce_publication_and_ingress_own_calibration_exchange() -> Result<(), 
         h.raw.complete(&response(cancelled_ticket))?,
         Vec::as_slice,
         None,
+        unexpected_ul_clock,
     );
     assert_eq!(
         check(owner.observe_event(BOOT, CONTEXT, check(old.result)?, &old.owner))?,
@@ -763,9 +793,12 @@ fn original_ce_publication_and_ingress_own_calibration_exchange() -> Result<(), 
     // payload is byte-for-byte identical to the expected reply.
     let wmi_endpoint = h.transport()?.service_endpoint(Service::WMI).ok_or("WMI")?;
     let wmi = wmi_fixture::htc_event(wmi_endpoint, &response(ticket))?;
-    let event = h
-        .ingress
-        .receive(h.wmi.complete(&wmi)?, Vec::as_slice, None);
+    let event = h.ingress.receive(
+        h.wmi.complete(&wmi)?,
+        Vec::as_slice,
+        None,
+        unexpected_ul_clock,
+    );
     assert_eq!(
         check(owner.observe_event(BOOT, CONTEXT, check(event.result)?, &event.owner))?,
         Progress::Unrelated
@@ -778,9 +811,12 @@ fn original_ce_publication_and_ingress_own_calibration_exchange() -> Result<(), 
         },
         ..CONTEXT
     };
-    let event = h
-        .ingress
-        .receive(h.raw.complete(&response(ticket))?, Vec::as_slice, None);
+    let event = h.ingress.receive(
+        h.raw.complete(&response(ticket))?,
+        Vec::as_slice,
+        None,
+        unexpected_ul_clock,
+    );
     let event_kind = check(event.result)?;
     assert_eq!(
         check(owner.observe_event(OTHER, stale, event_kind, &event.owner))?,
@@ -825,9 +861,12 @@ fn framed_htt_ingress_uses_only_original_extent_and_rejects_lost_packet() -> Res
         .service_endpoint(Service::HTT)
         .ok_or("HTT endpoint")?;
     let frame = wmi_fixture::htc_event(endpoint, &response(ticket))?;
-    let event = h
-        .ingress
-        .receive(h.htc.complete(&frame)?, Vec::as_slice, None);
+    let event = h.ingress.receive(
+        h.htc.complete(&frame)?,
+        Vec::as_slice,
+        None,
+        unexpected_ul_clock,
+    );
     let kind = check(event.result)?;
     assert_eq!(
         check(owner.observe_event(BOOT, CONTEXT, kind, &event.owner))?,
@@ -851,9 +890,12 @@ fn framed_htt_ingress_uses_only_original_extent_and_rejects_lost_packet() -> Res
     assert_eq!(check(h.submit(&mut Some(map(reserved)?)))?, 1);
     check(owner.published(ticket))?;
     let frame = wmi_fixture::htc_event(endpoint, &response(ticket))?;
-    let event = h
-        .ingress
-        .receive(h.htc.complete(&frame)?, Vec::as_slice, None);
+    let event = h.ingress.receive(
+        h.htc.complete(&frame)?,
+        Vec::as_slice,
+        None,
+        unexpected_ul_clock,
+    );
     let kind = check(event.result)?;
     assert_eq!(
         owner.observe_event(BOOT, CONTEXT, kind, &event.owner[..15]),
@@ -886,9 +928,12 @@ fn response_before_original_doorbell_cannot_be_published() -> Result<(), String>
     let ticket = reserved.ticket();
     let pending = map(reserved)?;
     check(owner.validate_publication(ticket))?;
-    let event = h
-        .ingress
-        .receive(h.raw.complete(&response(ticket))?, Vec::as_slice, None);
+    let event = h.ingress.receive(
+        h.raw.complete(&response(ticket))?,
+        Vec::as_slice,
+        None,
+        unexpected_ul_clock,
+    );
     assert_eq!(
         check(owner.observe_event(BOOT, CONTEXT, check(event.result)?, &event.owner))?,
         Progress::Complete
