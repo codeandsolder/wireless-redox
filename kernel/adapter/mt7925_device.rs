@@ -598,31 +598,9 @@ where
         interface: Station,
         plan: &wireless_mt7925::regulatory::ClientPowerPlan,
     ) -> core::result::Result<(), Failure> {
-        use wireless_mt7925::{
-            control::{BssState, Connection},
-            station::{Kind, Phase},
-        };
-        let idle = self.stations.encode(|registry| {
-            registry.record(interface).is_ok_and(|record| {
-                matches!(record.kind, Kind::Interface { .. })
-                    && record.phase == Phase::Active
-                    && record.bss_profile().is_some_and(|profile| {
-                        profile.state == BssState::Disconnected
-                            && profile.connection == Connection::InfrastructureStation
-                    })
-            }) && registry.records().all(|record| {
-                record.phase == Phase::Active
-                    && match record.kind {
-                        Kind::Global => record.station == self.global,
-                        Kind::Interface { .. } => record.station == interface,
-                        Kind::Broadcast { interface: parent } => parent == interface,
-                        Kind::Peer { .. } => false,
-                    }
-            })
-        });
-        if !idle {
-            return Err(EBUSY.into());
-        }
+        self.stations
+            .encode(|registry| registry.check_client_power_idle(self.global, interface))
+            .map_err(mt7925_station::Failure::Registry)?;
         self.context.apply_client_power(self.engine, plan)?;
         Ok(())
     }
