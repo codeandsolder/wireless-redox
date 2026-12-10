@@ -393,6 +393,41 @@ fn scan_program_only_advances_at_publication_and_revocation_rejects_stale_batche
 }
 
 #[test]
+fn copied_program_identity_is_current_only_after_the_exact_list_is_published() -> Result<(), String>
+{
+    use wireless_ath12k::regulatory_policy::Policy;
+    let (mut transport, endpoint) = vdev_runtime()?;
+    let host = check(transport.revoke_regulatory(None))?;
+    let revision = transport.regulatory_rules().ok_or("rules")?.revision;
+    let radio = transport.radio_ready().ok_or("ready")?.radio();
+    let channels = [channel(36)];
+    let list = check(ChannelList::new(radio, &channels))?;
+    let first = check(transport.begin_scan_program(host, revision, Policy::MONITOR, list))?;
+    let identity = first.identity();
+    assert_eq!(identity.radio(), radio);
+    assert!(!transport.regulatory_current(identity));
+    let mut scratch = [0; 52];
+    let frame = check(transport.prepare_scan_batch(&first, &mut scratch))?.ok_or("scan")?;
+    assert!(!transport.regulatory_current(identity));
+    check(transport.published(frame.into_reservation(), None))?;
+    assert!(transport.regulatory_current(identity));
+
+    // Even an identical list/country and rule revision has a distinct
+    // original publication. It cannot revive a previous copied receipt.
+    let second = check(transport.begin_scan_program(host, revision, Policy::MONITOR, list))?;
+    assert_ne!(second.identity(), identity);
+    assert!(!transport.regulatory_current(identity));
+    assert!(!transport.regulatory_current(second.identity()));
+    let frame = check(transport.prepare_scan_batch(&second, &mut scratch))?.ok_or("scan")?;
+    check(transport.published(frame.into_reservation(), None))?;
+    assert!(transport.regulatory_current(second.identity()));
+    assert!(!transport.regulatory_current(identity));
+    check(transport.receive(PIPE.boot, 2, &event(endpoint, 0, *b"DE", 0)?, None))?;
+    assert!(!transport.regulatory_current(second.identity()));
+    Ok(())
+}
+
+#[test]
 fn host_revocation_closes_prepared_vdev_and_raw_regulatory_bypass() -> Result<(), String> {
     use regulatory::Error as RegError;
     let (mut transport, endpoint) = vdev_runtime()?;
@@ -810,5 +845,186 @@ fn hardware_scan_stop_and_timeout_preserve_exact_live_owner() -> Result<(), Stri
     check(transport.scan_timeout(next))?;
     assert_eq!(transport.control_phase(), ControlPhase::Faulted);
     assert_eq!(transport.scan_state(), Some((next, State::Starting)));
+    Ok(())
+}
+
+fn radar(
+    transport: &mut Transport,
+    endpoint: Endpoint,
+) -> Result<wireless_ath12k::wmi_dfs::Receipt, String> {
+    let radio = transport.radio_ready().ok_or("radio")?.radio();
+    let mut payload = Vec::new();
+    for word in [
+        MessageId::RADAR_DETECTED.get(),
+        0x0254_0028,
+        radio.firmware_pdev,
+        3,
+        5536,
+        4,
+        6,
+        2,
+        0x1234_5678,
+        1,
+        0xffff_fff3,
+        0xffff_ff80,
+    ] {
+        payload.extend_from_slice(&word.to_le_bytes());
+    }
+    let frame = super::wmi_fixture::htc_event(endpoint, &payload)?;
+    let transport::Inbound::Radar {
+        receipt,
+        observation,
+        ..
+    } = check(transport.receive(PIPE.boot, 2, &frame, None))?
+    else {
+        return Err("original radar".into());
+    };
+    assert_eq!(observation.radio, radio);
+    Ok(receipt)
+}
+
+#[test]
+fn radar_ingress_closes_prepared_rf_publication_without_losing_country_program()
+-> Result<(), String> {
+    use regulatory::Error as RegError;
+    let (mut transport, endpoint, program, target) = scan_ready()?;
+    let identity = program.identity();
+    let frame = check(transport.prepare_vdev(vdev_start(target), None))?;
+    let first = radar(&mut transport, endpoint)?;
+    let second = radar(&mut transport, endpoint)?;
+    assert!(transport.regulatory_current(identity));
+    assert!(!transport.rf_programmed());
+    let failure = transport
+        .published(frame.into_reservation(), None)
+        .err()
+        .ok_or("radar gate")?;
+    assert_eq!(
+        failure.reason,
+        transport::Error::RegulatoryState(RegError::NotProgrammed)
+    );
+    check(transport.cancel(failure.reservation, None))?;
+    let mut output = [0; 1024];
+    assert!(
+        transport
+            .prepare_scan_start(target, &program, scan_request(&[5180]), &mut output)
+            .is_err()
+    );
+    check(transport.complete_radar(first))?;
+    assert!(!transport.rf_programmed());
+    assert!(transport.prepare_vdev(vdev_start(target), None).is_err());
+    check(transport.complete_radar(second))?;
+    assert!(transport.rf_programmed());
+    // A handoff completed before the doorbell cannot revive an RF
+    // reservation from before the radar observation.
+    let old = check(transport.prepare_vdev(vdev_start(target), None))?;
+    let receipt = radar(&mut transport, endpoint)?;
+    check(transport.complete_radar(receipt))?;
+    let failed = transport
+        .published(old.into_reservation(), None)
+        .err()
+        .ok_or("revived VDEV")?;
+    assert_eq!(
+        failed.reason,
+        transport::Error::RegulatoryState(RegError::Stale)
+    );
+    check(transport.cancel(failed.reservation, None))?;
+    let scan =
+        check(transport.prepare_scan_start(target, &program, scan_request(&[5180]), &mut output))?;
+    let receipt = radar(&mut transport, endpoint)?;
+    check(transport.complete_radar(receipt))?;
+    let failed = transport
+        .published(scan.into_reservation(), None)
+        .err()
+        .ok_or("prepared scan gate")?;
+    assert_eq!(
+        failed.reason,
+        transport::Error::RegulatoryState(RegError::Stale)
+    );
+    check(transport.cancel(failed.reservation, None))?;
+    // The country program remains valid. The upper RF owner independently
+    // controls admission to the actually affected channel after completion.
+    assert!(transport.regulatory_current(identity));
+    Ok(())
+}
+
+#[test]
+fn pending_radar_blocks_live_data_but_allows_original_vdev_stop() -> Result<(), String> {
+    use wireless_ath12k::{
+        vdev::Command,
+        wmi_vdev::{DataFormat, Parameter, SetParam},
+    };
+    let (mut transport, endpoint, program, target) = scan_ready()?;
+    let tx = check(transport.prepare_vdev(
+        Command::SetParam(SetParam {
+            target,
+            parameter: Parameter::TxEncap(DataFormat::Ethernet),
+        }),
+        None,
+    ))?;
+    let reservation = tx.into_reservation();
+    let count = reservation.credits();
+    check(transport.published(reservation, None))?;
+    credits(&mut transport, endpoint, count)?;
+    super::publish_vdev_start(&mut transport, target, endpoint)?;
+    super::beacon_owner::publish_fixture(&mut transport, target)?;
+    super::publish_vdev_up(&mut transport, target)?;
+    // An unaffected link can resume after the upper owner resolves a
+    // report, but cannot reuse a previously staged physical route.
+    super::with_peer_registry(|peers| {
+        use wireless_ath12k::{
+            htt::PeerMap,
+            peer::LinkSpec,
+            tx_bank::{self, Route},
+            wmi_peer::Kind,
+        };
+        let config = check(transport.tx_config(target))?;
+        let link = check(peers.reserve_single(LinkSpec {
+            device: 0,
+            pdev: 0,
+            hardware_link: 0,
+            logical_link: 0,
+            ieee_link: 0,
+            vif: target,
+            address: config.address(),
+        }))?
+        .link();
+        let create = check(peers.prepare_create(link, Kind::Default, &mut [0; 36]))?;
+        check(peers.publication(create.ticket()))?.commit();
+        check(peers.map_link(
+            0,
+            target.radio.boot,
+            PeerMap {
+                vdev: check(u8::try_from(target.vdev))?,
+                peer: 11,
+                address: config.address(),
+                hardware: None,
+            },
+        ))?;
+        check(peers.activate(link))?;
+        let staged = check(Route::capture(peers, config, link))?;
+        check(staged.validate(peers, config))?;
+        let receipt = radar(&mut transport, endpoint)?;
+        assert!(transport.tx_config(target).is_err());
+        check(transport.complete_radar(receipt))?;
+        let current = check(transport.tx_config(target))?;
+        assert_eq!(
+            staged.validate(peers, current),
+            Err(tx_bank::Error::Foreign)
+        );
+        check(check(Route::capture(peers, current, link))?.validate(peers, current))?;
+        Ok(())
+    })?;
+    let receipt = radar(&mut transport, endpoint)?;
+    assert!(transport.tx_config(target).is_err());
+    assert!(transport.regulatory_current(program.identity()));
+    let down = check(transport.prepare_vdev(Command::Down(target), None))?;
+    check(transport.published(down.into_reservation(), None))?;
+    let stop = check(transport.prepare_vdev(Command::Stop(target), None))?;
+    check(transport.published(stop.into_reservation(), None))?;
+    let stopped = super::vdev_response(endpoint, MessageId::VDEV_STOPPED, 41, &[target.vdev])?;
+    check(transport.receive(PIPE.boot, 2, &stopped, None))?;
+    check(transport.complete_radar(receipt))?;
+    assert!(transport.rf_programmed());
+    assert!(transport.tx_config(target).is_err());
     Ok(())
 }

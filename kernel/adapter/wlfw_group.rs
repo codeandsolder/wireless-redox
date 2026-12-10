@@ -26,6 +26,7 @@ struct State {
     datapath: KBox<datapath_group::Group>,
     workers: [Option<Arc<dyn Kick>>; MAX_DEVICES],
     reporter: Option<BootIdentity>,
+    activated: bool,
 }
 
 impl State {
@@ -65,7 +66,7 @@ impl Group {
                 inventory: *inventory,
                 admission,
                 state <- kernel::new_mutex!(State {
-                    native, datapath, workers: core::array::from_fn(|_| None), reporter: None,
+                    native, datapath, workers: core::array::from_fn(|_| None), reporter: None, activated: false,
                 }, "ath12k-wlfw-group"),
             }),
             GFP_KERNEL,
@@ -170,6 +171,46 @@ impl Group {
         self.0.admission.is_open() && self.0.state.lock().native.status() != Status::Invalidated
     }
 
+    /// Publish only the service lookup, not a firmware command. All
+    /// original sockets are installed before any ingress is enabled.
+    pub(super) fn lookup<R>(&self, boot: BootIdentity, send: impl FnOnce() -> R) -> Result<R> {
+        let state = self.0.state.lock();
+        let _activity = self.0.admission.enter().map_err(|_| ENODEV)?;
+        if state.activated
+            || state.native.status() != Status::Collecting
+            || !self.inventory().contains(boot)
+        {
+            return Err(ENODEV);
+        }
+        Ok(send())
+    }
+
+    /// First irreversible firmware boot attempt. A shared root may expose
+    /// both services during that call, so enable the complete group before
+    /// calling remoteproc, not after its synchronous return.
+    pub(super) fn activate(&self) -> Result {
+        let mut state = self.0.state.lock();
+        let _activity = self.0.admission.enter().map_err(|_| ENODEV)?;
+        if state.activated
+            || state.native.status() != Status::Collecting
+            || self
+                .inventory()
+                .boots()
+                .iter()
+                .zip(&state.workers)
+                .any(|(boot, worker)| boot.is_some() != worker.is_some())
+        {
+            return Err(EBUSY);
+        }
+        state.activated = true;
+        state.wake_all();
+        Ok(())
+    }
+
+    pub(super) fn activated(&self) -> bool {
+        self.0.state.lock().activated
+    }
+
     /// Hold group admission through the actual nonblocking socket send.
     /// No new command can be published after the group is invalidated.
     pub(super) fn publish<R, E>(
@@ -189,7 +230,10 @@ impl Group {
     ) -> Result<core::result::Result<R, E>> {
         let mut state = self.0.state.lock();
         let _activity = self.0.admission.enter().map_err(|_| ENODEV)?;
-        if state.native.status() == Status::Invalidated || !self.inventory().contains(boot) {
+        if !state.activated
+            || state.native.status() == Status::Invalidated
+            || !self.inventory().contains(boot)
+        {
             return Err(ENODEV);
         }
         let milestones = state.datapath.milestones();

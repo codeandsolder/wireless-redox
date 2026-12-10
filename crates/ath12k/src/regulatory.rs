@@ -6,7 +6,7 @@
 //! autonomous RF/DMA fence. The platform must drain autonomous users.
 
 use crate::{
-    transport::{BootIdentity, ControlTicket},
+    transport::{BootIdentity, ControlTicket, Radio},
     wmi_regulatory::{ChannelList, Country, Event, Inventory, Notice, ScanChannel},
 };
 use core::num::NonZeroU64;
@@ -23,6 +23,23 @@ pub struct Revision {
 pub struct HostRevision {
     pub(crate) ticket: ControlTicket,
     pub(crate) country: Option<Country>,
+}
+
+/// Exact identity of a completed scan-list transaction. It can be copied
+/// into the retained RF policy, but never authorizes RF by itself.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ProgramIdentity {
+    pub(crate) radio: Radio,
+    pub(crate) ticket: ControlTicket,
+    pub(crate) revision: Revision,
+}
+
+impl ProgramIdentity {
+    /// Original acknowledged physical radio.
+    #[must_use]
+    pub const fn radio(self) -> Radio {
+        self.radio
+    }
 }
 
 /// Original firmware rules borrowed from the transport owner.
@@ -47,6 +64,28 @@ pub struct Program<S> {
 }
 
 impl<S: AsRef<[ScanChannel]>> Program<S> {
+    /// Identity of this exact replace/append program, including host revision.
+    #[must_use]
+    pub const fn ticket(&self) -> ControlTicket {
+        self.ticket
+    }
+
+    /// The physical radio for which the immutable scan list was built.
+    #[must_use]
+    pub const fn radio(&self) -> Radio {
+        self.list.radio()
+    }
+
+    /// Identity of the exact immutable list, including its original rules.
+    #[must_use]
+    pub const fn identity(&self) -> ProgramIdentity {
+        ProgramIdentity {
+            radio: self.radio(),
+            ticket: self.ticket,
+            revision: self.revision,
+        }
+    }
+
     /// Complete original channel inventory of this program.
     #[must_use = "qualify requested channel geometry against the published inventory"]
     pub fn channels(&self) -> &[ScanChannel] {

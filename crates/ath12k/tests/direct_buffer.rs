@@ -469,6 +469,14 @@ fn freeze_versions_bound_optional_records_and_preserve_timestamp_ambiguity() -> 
 struct FenceOps;
 impl wireless_ath12k::platform_lifecycle::Ops for FenceOps {
     type Error = ();
+    fn shutdown_group(
+        &mut self,
+        _: &wireless_ath12k::platform_lifecycle::Inventory,
+        _: wireless_ath12k::platform_lifecycle::GroupShutdown,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
     fn shutdown(
         &mut self,
         _: BootIdentity,
@@ -481,6 +489,12 @@ impl wireless_ath12k::platform_lifecycle::Ops for FenceOps {
         _: BootIdentity,
         _: &wireless_ath12k::platform_lifecycle::Quiesced,
     ) -> Result<(), ()> {
+        Ok(())
+    }
+    fn join_producers(&mut self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    fn join_group_callbacks(&mut self) -> Result<(), Self::Error> {
         Ok(())
     }
     fn drain_group(

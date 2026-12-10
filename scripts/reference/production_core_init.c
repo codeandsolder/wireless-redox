@@ -133,6 +133,14 @@ int main(void)
     ok &= iw((char *const[]){"iw","phy",NULL}, "Available Antennas: TX 0x5 RX 0xf", NULL);
     ok &= iw((char *const[]){"iw","dev",NULL}, "Interface lo", "P2P-device");
     ok &= iw((char *const[]){"iw","reg","get",NULL}, "country PL:", NULL);
+    ok &= iw((char *const[]){"iw","reg","get",NULL}, "country 00:", NULL);
+    ok &= iw((char *const[]){"iw","reg","set","JP",NULL}, NULL, NULL);
+    ok &= iw((char *const[]){"iw","reg","get",NULL}, "country JP:", "country 00:");
+    ok &= iw((char *const[]){"iw","reg","get",NULL}, "country PL:", NULL);
+    ok &= !iw((char *const[]){"iw","reg","set","ZZ",NULL}, NULL, NULL);
+    ok &= iw((char *const[]){"iw","reg","get",NULL}, "country JP:", "country ZZ:");
+    ok &= iw((char *const[]){"iw","reg","set","00",NULL}, NULL, NULL);
+    ok &= iw((char *const[]){"iw","reg","get",NULL}, "country 00:", "country JP:");
     ok &= iw((char *const[]){"iw","dev","lo","station","dump",NULL}, "Station 02:00:00:00:00:22", NULL);
     ok &= iw((char *const[]){"iw","dev","lo","station","get","02:00:00:00:00:21",NULL}, "4294967297", NULL);
     ok &= iw((char *const[]){"iw","phy#0","interface","add","p2p-test","type","__p2pdev",NULL}, NULL, NULL);
