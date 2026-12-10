@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, fs::File, io::Read};
 use wireless_ath12k::{
     ce_hw::Chip,
     ppdu_telemetry::{
-        Framing, Profile, Tlv, Value,
+        AckBa, Completion, Framing, Profile, Report, Tlv, Value,
         capture::{Capture, MAX_BYTES, Record},
     },
 };
@@ -29,12 +29,148 @@ struct RouteSummary {
 struct Audit {
     invalid_envelopes: u64,
     routes: BTreeMap<(u8, u8, u8), RouteSummary>,
+    replication: ReplicationAudit,
 }
 
 const fn member(chip: Chip) -> u8 {
     match chip {
         Chip::Ipq5332 => 0,
         Chip::Qcn6432 => 1,
+    }
+}
+
+// A capture-wide content inventory, not an online deduplicator. Identical
+// bytes may recur in distinct occurrences; the raw counts remain visible.
+#[derive(Debug, Default)]
+struct ReplicationAudit {
+    standalone: BTreeMap<Vec<u8>, AckPattern>,
+    common: BTreeMap<u32, Vec<CommonObservation>>,
+}
+
+#[derive(Debug)]
+struct AckPattern {
+    ack: AckBa,
+    copies: [u64; 2],
+    latest_ns: u64,
+}
+
+#[derive(Debug)]
+struct CommonObservation {
+    member: u8,
+    boottime_ns: u64,
+    completions: Vec<Completion>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ReplicationSummary {
+    distinct_patterns: usize,
+    both_members: usize,
+    exactly_one_per_member: usize,
+    unmatched: usize,
+    ambiguous: usize,
+    unique_exact: [usize; 2],
+    unique_bit25: [usize; 2],
+    unique_after_all_copies: usize,
+    unique_matching_success: usize,
+}
+
+impl ReplicationAudit {
+    fn observe(&mut self, source: Record<'_>, report: Report<'_>) {
+        let header = report.header();
+        let mut iter = report.iter();
+        if let Some(first) = iter.next()
+            && let Value::AckBa(ack) = first.value
+            && iter.next().is_none()
+            && ack.ppdu == header.ppdu
+        {
+            let pattern = self
+                .standalone
+                .entry(first.tlv.value.to_vec())
+                .or_insert(AckPattern {
+                    ack,
+                    copies: [0; 2],
+                    latest_ns: 0,
+                });
+            pattern.copies[usize::from(member(source.chip))] += 1;
+            pattern.latest_ns = pattern.latest_ns.max(source.boottime_ns);
+        }
+        // Keep every common-bearing report separately. Repeated IDs are
+        // ambiguity, not permission to choose whichever report fits best.
+        if report
+            .iter()
+            .any(|r| matches!(r.value, Value::Common(c) if c.ppdu == header.ppdu))
+        {
+            let completions = report
+                .iter()
+                .filter_map(|r| match r.value {
+                    Value::Completion(c) => Some(c),
+                    _ => None,
+                })
+                .collect();
+            self.common
+                .entry(header.ppdu)
+                .or_default()
+                .push(CommonObservation {
+                    member: member(source.chip),
+                    boottime_ns: source.boottime_ns,
+                    completions,
+                });
+        }
+    }
+
+    fn summarize(&self) -> ReplicationSummary {
+        let mut result = ReplicationSummary {
+            distinct_patterns: self.standalone.len(),
+            ..ReplicationSummary::default()
+        };
+        for pattern in self.standalone.values() {
+            if pattern.copies.iter().all(|count| *count > 0) {
+                result.both_members += 1;
+            }
+            if pattern.copies == [1, 1] {
+                result.exactly_one_per_member += 1;
+            }
+            // Bit 25 is a specific observed alternative, not a mask or
+            // protocol identity. Include exact and alternative candidates.
+            let exact = self.common.get(&pattern.ack.ppdu).into_iter().flatten();
+            let alternative = self
+                .common
+                .get(&(pattern.ack.ppdu ^ (1 << 25)))
+                .into_iter()
+                .flatten();
+            let mut candidates = exact
+                .map(|c| (c, false))
+                .chain(alternative.map(|c| (c, true)));
+            let Some((candidate, bit25)) = candidates.next() else {
+                result.unmatched += 1;
+                continue;
+            };
+            if candidates.next().is_some() {
+                result.ambiguous += 1;
+                continue;
+            }
+            let index = usize::from(candidate.member);
+            if bit25 {
+                result.unique_bit25[index] += 1;
+            } else {
+                result.unique_exact[index] += 1;
+            }
+            if candidate.boottime_ns > pattern.latest_ns {
+                result.unique_after_all_copies += 1;
+            }
+            let mut matches = candidate
+                .completions
+                .iter()
+                .filter(|c| c.user == pattern.ack.user);
+            if matches
+                .next()
+                .is_some_and(|c| c.succeeded == pattern.ack.mpdus)
+                && matches.next().is_none()
+            {
+                result.unique_matching_success += 1;
+            }
+        }
+        result
     }
 }
 
@@ -109,6 +245,9 @@ impl Audit {
         match record.report(profile) {
             Ok(report) => {
                 route.marker_bytes += report.marker_tail().len() as u64;
+                if profile == Profile::Wave7Wbe {
+                    self.replication.observe(record, report);
+                }
                 for record in report.iter() {
                     if details {
                         println!(
@@ -144,6 +283,10 @@ impl Audit {
 
     fn print(&self) {
         println!("invalid_envelopes={}", self.invalid_envelopes);
+        println!(
+            "WBE diagnostic replication (not occurrence counts): {:?}",
+            self.replication.summarize()
+        );
         for (&(chip, pdev, mac), route) in &self.routes {
             let repeated_ids = route.ids.values().filter(|count| **count > 1).count();
             let repeated_reports: u64 = route.ids.values().map(|count| count - 1).sum();
@@ -252,6 +395,80 @@ mod tests {
         assert_eq!(first.raw_errors, 0);
         assert_eq!(first.trailing_bytes, 4);
         assert!(audit.failed());
+        Ok(())
+    }
+
+    #[test]
+    fn replicated_ack_inventory_does_not_choose_between_repeated_common_ids() -> Result<(), String>
+    {
+        let ipq = include_bytes!("../tests/fixtures/wbe-ppdu-ipq5332-mlo-ack.bin");
+        let qcn = include_bytes!("../tests/fixtures/wbe-ppdu-qcn6432-mlo-ack.bin");
+        let data = include_bytes!("../tests/fixtures/wbe-ppdu-ipq5332-mlo-data.bin");
+        let mut audit = ReplicationAudit::default();
+        for (chip, ns, bytes) in [
+            (Chip::Ipq5332, 1, ipq.as_slice()),
+            (Chip::Qcn6432, 2, qcn.as_slice()),
+        ] {
+            let source = Record {
+                chip,
+                boottime_ns: ns,
+                bytes,
+            };
+            audit.observe(
+                source,
+                source
+                    .report(Profile::Wave7Wbe)
+                    .map_err(|e| format!("{e:?}"))?,
+            );
+        }
+        assert_eq!(
+            audit.summarize(),
+            ReplicationSummary {
+                distinct_patterns: 1,
+                both_members: 1,
+                exactly_one_per_member: 1,
+                unmatched: 1,
+                ..ReplicationSummary::default()
+            }
+        );
+        let source = Record {
+            chip: Chip::Ipq5332,
+            boottime_ns: 3,
+            bytes: data,
+        };
+        let report = source
+            .report(Profile::Wave7Wbe)
+            .map_err(|e| format!("{e:?}"))?;
+        audit.observe(source, report);
+        assert_eq!(
+            audit.summarize(),
+            ReplicationSummary {
+                distinct_patterns: 1,
+                both_members: 1,
+                exactly_one_per_member: 1,
+                unique_exact: [1, 0],
+                unique_after_all_copies: 1,
+                unique_matching_success: 1,
+                ..ReplicationSummary::default()
+            }
+        );
+        audit.observe(
+            Record {
+                boottime_ns: 4,
+                ..source
+            },
+            report,
+        );
+        assert_eq!(
+            audit.summarize(),
+            ReplicationSummary {
+                distinct_patterns: 1,
+                both_members: 1,
+                exactly_one_per_member: 1,
+                ambiguous: 1,
+                ..ReplicationSummary::default()
+            }
+        );
         Ok(())
     }
 
