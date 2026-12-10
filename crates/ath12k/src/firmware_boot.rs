@@ -13,7 +13,7 @@ use crate::{
     htc,
     qmi::{self, Datagram, FirmwareResult, MemoryGrant, MemoryRequest, MessageId},
     qmi_boot::{self, PhyResponse, Ready, RegistrationResponse},
-    qmi_download::{self, BoardKind, File, Transfer},
+    qmi_download::{self, BoardKind, File, Receipt, Transfer},
     qmi_group::{self, Group, Observation},
     qmi_host::HostCapabilities,
     qmi_session::{self, Identity, Session, Ticket},
@@ -346,13 +346,13 @@ pub enum CalibrationState {
     /// Optional host calibration was absent.
     Missing,
     /// All original host calibration bytes were acknowledged.
-    HostAcknowledged,
+    HostAcknowledged(Receipt),
     /// Firmware acknowledged the EEPROM request, not host bytes.
-    EepromAcknowledged,
+    EepromAcknowledged(Receipt),
     /// Firmware rejected the optional host artifact.
-    HostRejected(FirmwareResult),
+    HostRejected(Receipt),
     /// Firmware rejected the optional EEPROM request.
-    EepromRejected(FirmwareResult),
+    EepromRejected(Receipt),
 }
 
 /// Read-only original board and calibration inputs for one service.
@@ -367,6 +367,8 @@ pub struct BoardProvenance<'a, B> {
     pub profile: board_data::Profile<'a>,
     /// Original retained loader allocation and selection information.
     pub board_source: &'a B,
+    /// Exact terminal acknowledgment of the original board transfer.
+    pub board_receipt: Receipt,
     /// Original retained host calibration allocation, when attempted.
     pub calibration_source: Option<&'a B>,
     /// Correlated calibration transaction state.
@@ -392,7 +394,7 @@ pub struct Boot<B> {
     memory_serial: u32,
     pending: Option<Pending>,
     transfer: Option<Transfer<B>>,
-    board: Option<B>,
+    board: Option<(B, Receipt)>,
     calibration: Option<B>,
     calibration_state: CalibrationState,
     firmware_version: Option<crate::wmi_calibration::Observation>,
@@ -470,8 +472,8 @@ impl<B: AsRef<[u8]>> Boot<B> {
     #[must_use = "retain the optional calibration warning for diagnostics"]
     pub const fn calibration_rejection(&self) -> Option<FirmwareResult> {
         match self.calibration_state {
-            CalibrationState::HostRejected(result) | CalibrationState::EepromRejected(result) => {
-                Some(result)
+            CalibrationState::HostRejected(receipt) | CalibrationState::EepromRejected(receipt) => {
+                Some(receipt.result())
             }
             _ => None,
         }
@@ -484,7 +486,7 @@ impl<B: AsRef<[u8]>> Boot<B> {
     /// # Errors
     /// An invalid original artifact or inconsistent pair is rejected.
     pub fn board_provenance(&self) -> Result<Option<BoardProvenance<'_, B>>, Error> {
-        let Some(board_source) = &self.board else {
+        let Some((board_source, board_receipt)) = &self.board else {
             return Ok(None);
         };
         let board = board_data::Image::parse(board_source.as_ref()).map_err(Error::BoardData)?;
@@ -501,6 +503,7 @@ impl<B: AsRef<[u8]>> Boot<B> {
             target: self.board_identity().ok_or(Error::MissingTarget)?,
             profile,
             board_source,
+            board_receipt: *board_receipt,
             calibration_source: self.calibration.as_ref(),
             calibration: self.calibration_state,
             firmware_version: self.firmware_version,
@@ -881,7 +884,7 @@ impl<B: AsRef<[u8]>> Boot<B> {
                 bytes,
                 ..
             } => {
-                let board = self.board.as_ref().ok_or(Error::WrongFile)?;
+                let (board, _) = self.board.as_ref().ok_or(Error::WrongFile)?;
                 let board = board_data::Image::parse(board.as_ref()).map_err(Error::BoardData)?;
                 let calibration =
                     board_data::Image::parse(bytes.as_ref()).map_err(Error::BoardData)?;
@@ -1118,14 +1121,18 @@ impl<B: AsRef<[u8]>> Boot<B> {
         let response = transfer.response(&mut self.session, origin, datagram);
         match response {
             Ok(()) if transfer.status() == qmi_download::Status::Complete => {
-                let file = self.transfer.take().ok_or(Error::WrongFile)?.into_file();
+                let (file, receipt) = self
+                    .transfer
+                    .take()
+                    .and_then(Transfer::into_terminal)
+                    .ok_or(Error::WrongFile)?;
                 match file {
                     File::Board {
                         kind: BoardKind::Binary,
                         bytes,
                         ..
                     } => {
-                        self.board = Some(bytes);
+                        self.board = Some((bytes, receipt));
                     }
                     File::Board {
                         kind: BoardKind::Calibration,
@@ -1133,10 +1140,10 @@ impl<B: AsRef<[u8]>> Boot<B> {
                         ..
                     } => {
                         self.calibration = Some(bytes);
-                        self.calibration_state = CalibrationState::HostAcknowledged;
+                        self.calibration_state = CalibrationState::HostAcknowledged(receipt);
                     }
                     File::Eeprom { .. } => {
-                        self.calibration_state = CalibrationState::EepromAcknowledged;
+                        self.calibration_state = CalibrationState::EepromAcknowledged(receipt);
                     }
                     _ => (),
                 }
@@ -1151,11 +1158,15 @@ impl<B: AsRef<[u8]>> Boot<B> {
                 };
             }
             Ok(()) => (),
-            Err(qmi_download::Error::Rejected(result))
+            Err(qmi_download::Error::Rejected(_))
                 if self.phase == Phase::Calibration
                     && self.policy.calibration == Calibration::Optional =>
             {
-                let file = self.transfer.take().ok_or(Error::WrongFile)?.into_file();
+                let (file, receipt) = self
+                    .transfer
+                    .take()
+                    .and_then(Transfer::into_terminal)
+                    .ok_or(Error::WrongFile)?;
                 self.calibration_state = match file {
                     File::Board {
                         kind: BoardKind::Calibration,
@@ -1163,9 +1174,9 @@ impl<B: AsRef<[u8]>> Boot<B> {
                         ..
                     } => {
                         self.calibration = Some(bytes);
-                        CalibrationState::HostRejected(result)
+                        CalibrationState::HostRejected(receipt)
                     }
-                    File::Eeprom { .. } => CalibrationState::EepromRejected(result),
+                    File::Eeprom { .. } => CalibrationState::EepromRejected(receipt),
                     _ => return Err(Error::WrongFile),
                 };
                 self.phase = Phase::M3;
