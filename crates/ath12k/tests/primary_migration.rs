@@ -488,6 +488,43 @@ fn each_data_and_event_barrier_is_independently_required() -> Result<(), String>
     Ok(())
 }
 
+fn publish_correlated_response(
+    owner: &mut Owner,
+    registry: &Registry<'_>,
+    ticket: Ticket,
+) -> Result<(), String> {
+    let mut prepared = Some(checked(owner.response(ticket, registry, None, stamp(104)))?);
+    assert_eq!(
+        prepared.as_ref().ok_or("response")?.frame(),
+        (
+            NEW.vif.radio.boot,
+            &[0x24, 0x52, 12, 0, 0x9a, 0, 17, 0, 0, 0, 0, 0]
+        )
+    );
+    checked(owner.response_cancel(&mut prepared))?;
+    assert!(prepared.is_none());
+    prepared = Some(checked(owner.response(
+        ticket,
+        registry,
+        NonZeroU16::new(0x1234),
+        stamp(105),
+    ))?);
+    assert!(matches!(
+        owner.response(ticket, registry, None, stamp(105)),
+        Err(Error::State)
+    ));
+    assert_eq!(
+        prepared.as_ref().ok_or("response")?.frame(),
+        (
+            NEW.vif.radio.boot,
+            &[0x24, 0x52, 12, 0, 0x9a, 0, 17, 0, 0, 0x34, 0x12, 1]
+        )
+    );
+    checked(owner.response_published(&mut prepared))?;
+    assert!(prepared.is_none());
+    Ok(())
+}
+
 #[test]
 fn success_requires_exact_ingress_response_publication_and_real_route_install() -> Result<(), String>
 {
@@ -534,35 +571,7 @@ fn success_requires_exact_ingress_response_publication_and_real_route_install() 
                 owner.fenced(registry, receipt(ticket, new, Producer::Tx)),
                 Err(Error::Duplicate)
             );
-            let mut prepared = Some(checked(owner.response(ticket, registry, None, stamp(104)))?);
-            assert_eq!(
-                prepared.as_ref().ok_or("response")?.frame(),
-                (
-                    NEW.vif.radio.boot,
-                    &[0x24, 0x52, 12, 0, 0x9a, 0, 17, 0, 0, 0, 0, 0]
-                )
-            );
-            checked(owner.response_cancel(&mut prepared))?;
-            assert!(prepared.is_none());
-            prepared = Some(checked(owner.response(
-                ticket,
-                registry,
-                NonZeroU16::new(0x1234),
-                stamp(105),
-            ))?);
-            assert!(matches!(
-                owner.response(ticket, registry, None, stamp(105)),
-                Err(Error::State)
-            ));
-            assert_eq!(
-                prepared.as_ref().ok_or("response")?.frame(),
-                (
-                    NEW.vif.radio.boot,
-                    &[0x24, 0x52, 12, 0, 0x9a, 0, 17, 0, 0, 0x34, 0x12, 1]
-                )
-            );
-            checked(owner.response_published(&mut prepared))?;
-            assert!(prepared.is_none());
+            publish_correlated_response(&mut owner, registry, ticket)?;
             if !completion_first {
                 checked(owner.complete(ticket, OLD.vif, completion(&GOOD)?, stamp(106)))?;
             }
