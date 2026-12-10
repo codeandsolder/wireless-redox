@@ -106,7 +106,7 @@ fn rf_errno(error: rf::Error) -> Error {
         rf::Error::Capacity => ENOSPC,
         rf::Error::Busy | rf::Error::Dfs => EBUSY,
         rf::Error::Prohibited | rf::Error::Evidence => EACCES,
-        rf::Error::Stale => ESTALE,
+        rf::Error::Stale => Error::from_errno(dispatch::Error::STALE.linux()),
         rf::Error::Geometry | rf::Error::Policy | rf::Error::Time => EINVAL,
     }
 }
