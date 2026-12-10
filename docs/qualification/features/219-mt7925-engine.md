@@ -476,3 +476,53 @@ hostapd-preparation/ap-test-pGISBc. SHA256:
 The scoped temporary root Git safe.directory entry was removed and
 both hardware leases released. #378 remains open for its remaining
 physical qualification and production integration gates.
+
+
+### Complete timestamp-lane arithmetic — 2026-12-10
+
+Native `ftm::correction::TimestampCorrection` now combines the raw
+report first lane, selected ordinary or alternate second-lane
+counter, signed fine estimate and optional table adjustment. It
+returns the 48-bit workspace values and next signed bias without
+committing either to a report or implying physical calibration.
+
+An independent RV32 oracle runs e00607da..e0060a70 from original
+firmware bytes, with branch relocation, PP16 expansions and Andes
+BFOZ/GP/LEA instruction expansions. It intercepts the prospective
+lane pair at e00608e0 before the original duplicate-pair gate.
+The original DLM image is mapped at 0x02200000; the gate byte,
+workspace fields and report bytes are set per synthetic case.
+600 cases exercise formats 0/1, both alternate roles, widths 0..2,
+modes 0..4, gates 0/1/2, signed fine extrema and sign-zero
+rounding, 32/48-bit boundaries and signed bias overflow. The fixture
+is the actual oracle output, not computed from Rust.
+
+A non-obvious difference in the alternate positive-fine branch:
+e006091c computes a wrapped u32 difference (scaled - offset);
+e0060920 shifts it logically right by 30, and e0060924 shifts it
+left by two. The result is a zero-extended 34-bit quantity, NOT
+a sign-extended offset. Relative to simple signed arithmetic this
+can add 2^34 ticks. Negative raw fine, including -1 which scales to
+zero, follows the separate subtraction path. Both offsets are
+selected by the original role byte: zero 0x23280, nonzero 0x11940.
+The optional table branch subtracts T3 with i32 wrap before
+sign-extending the new bias and adding unsigned T1 in a wider sum;
+T2 adds to the first lane. Only raw gate one enables adjustment.
+The production API requires explicit supplied coefficients; it
+does not embed the captured table values as defaults. Missing
+enabled coefficients or unsupported table row/column return no
+correction.
+
+All 600 exact oracle cases match Rust. 48 focused tests (28 base
+FTM, 9 engine, 11 transaction) and strict affected Clippy pass
+with managed sccache and pinned nightly. The alternate and enabled
+table branches are instruction-verified, not physically qualified.
+All retained physical captures have table gate zero. No gate
+was forced on real hardware. Actual timestamp calibration, the
+alternate source's physical semantics and report/session ownership
+remain qualification requirements.
+
+- timestamp-correction-oracle.S (Asus timing-handoff): 208126bf6b7d8f6f7403ada98339be9d5e83517c29a7b222803a338f0350aa00
+
+- timestamp-correction-vectors.py (Asus timing-handoff): 09a01028ee3e4fd8c7ca762dde7eeb438c9a580d695a85bf2570e5ac3ce4af9b
+- tests/ftm/timestamp-correction.txt: 41345905c92da79bb8a7677a1d8f9cb7b1c91c059a3b2d40eb881c69efa93a58
