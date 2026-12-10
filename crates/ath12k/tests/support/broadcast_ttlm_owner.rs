@@ -357,14 +357,12 @@ fn broadcast_mapping_uses_real_ce_doorbell_and_original_wmi_ingress() -> Result<
     assert_eq!(transport.reserved(endpoint), 0);
     assert_eq!(transport.available(endpoint), available - credits);
     assert!(authority.advertisement().planned.is_some());
-    assert_eq!(
-        slot.observe_routed(prepared.ticket, &authority, old_report, None),
-        Err(broadcast_ttlm::Error::Identity)
-    );
-    assert_eq!(
-        slot.observe_routed(prepared.ticket, &authority, pre_doorbell, None),
-        Err(broadcast_ttlm::Error::Identity)
-    );
+    for report in [old_report, pre_doorbell] {
+        assert_eq!(
+            slot.observe_routed(prepared.ticket, &authority, report, None),
+            Err(broadcast_ttlm::Error::Identity)
+        );
+    }
     observe_timer_sequence(
         &mut transport,
         &mut slot,
