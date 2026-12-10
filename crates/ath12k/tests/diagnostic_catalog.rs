@@ -96,7 +96,7 @@ fn offline_digest_requires_canonical_exact_hexadecimal() {
 }
 
 #[test]
-fn loaded_extent_is_not_a_concatenated_image_or_zero_fill() -> Result<(), String> {
+fn loaded_image_requires_original_extent_and_load_geometry() -> Result<(), String> {
     // Lengths and outer MDT hashes independently obtained from the four
     // original firmware files, not from the catalog implementation.
     let metadata = [
@@ -137,6 +137,18 @@ fn loaded_extent_is_not_a_concatenated_image_or_zero_fill() -> Result<(), String
         let selected =
             Profile::from_loaded_image(boot, chip, &image).map_err(|error| format!("{error:?}"))?;
         assert_eq!(selected.release(), release);
+        // Same known payload and byte count with any changed original
+        // header must not select the original loaded-image catalog.
+        for index in 0..image.metadata_digest.len() {
+            for bit in 0..8 {
+                let mut changed = image;
+                changed.metadata_digest[index] ^= 1 << bit;
+                assert_eq!(
+                    Profile::from_loaded_image(boot, chip, &changed),
+                    Err(Error::UnknownImage)
+                );
+            }
+        }
         for changed in [
             LoadedImage {
                 boot: BootIdentity {

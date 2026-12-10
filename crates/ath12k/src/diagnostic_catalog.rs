@@ -77,6 +77,23 @@ const WBE_QCN6432: [u8; 32] = [
     0xed, 0xe2, 0xcd, 0x9f, 0xd1, 0x2a, 0x81, 0x3c, 0xb6, 0xeb, 0xbb, 0xb4, 0x54, 0x0d, 0x0f, 0xd1,
 ];
 
+const STOCK_IPQ5332_MDT: [u8; 32] = [
+    0xb0, 0xa8, 0x19, 0x30, 0x84, 0x3b, 0xe4, 0x47, 0x38, 0xf3, 0x2b, 0xe1, 0xff, 0xa6, 0x53, 0xbe,
+    0x9c, 0x49, 0x9e, 0xe7, 0x46, 0xc9, 0x91, 0xea, 0xc2, 0xc8, 0x2c, 0x60, 0xbf, 0x4c, 0x78, 0x72,
+];
+const STOCK_QCN6432_MDT: [u8; 32] = [
+    0x57, 0xb8, 0xb1, 0x7a, 0x92, 0xaa, 0xd2, 0xc8, 0x3b, 0x74, 0x7f, 0x19, 0x1f, 0xa1, 0x73, 0x45,
+    0x48, 0x02, 0xb2, 0x94, 0x43, 0xbd, 0x6e, 0xc2, 0x9b, 0xb5, 0x9c, 0xec, 0xef, 0x3d, 0xc7, 0xe4,
+];
+const WBE_IPQ5332_MDT: [u8; 32] = [
+    0xe1, 0xb5, 0x1d, 0x63, 0x6d, 0x3b, 0xec, 0x8e, 0x4e, 0x78, 0xb4, 0xf2, 0xcf, 0x28, 0x73, 0x9c,
+    0x0a, 0x7c, 0x07, 0xc6, 0x0d, 0xff, 0x11, 0xa3, 0x82, 0xa1, 0x55, 0x20, 0xe5, 0xea, 0xac, 0x23,
+];
+const WBE_QCN6432_MDT: [u8; 32] = [
+    0x33, 0xb2, 0x24, 0xad, 0x08, 0x21, 0xca, 0x4b, 0x23, 0x58, 0x1d, 0x08, 0x0e, 0x80, 0x01, 0x24,
+    0xfa, 0x33, 0x5d, 0xf5, 0xa8, 0x14, 0x67, 0x3c, 0xdf, 0x2a, 0xdc, 0xc3, 0x47, 0xa6, 0x32, 0xf1,
+];
+
 impl Profile {
     /// Select a catalog using an independently measured exact SHA-256 digest.
     /// The binary digest is the original output of the loaded-image measurement,
@@ -96,8 +113,9 @@ impl Profile {
     /// Select the known single-segment DSP diagnostic namespace from an
     /// original loader receipt. The payload must be exactly the known
     /// segment, rather than a concatenation with the same digest.
-    /// The original metadata digest remains in the caller's receipt;
-    /// this catalog identifies DSP bytes, not the whole signed boot bundle.
+    /// Require the known original MDT too: identical payload bytes at
+    /// different load geometry do not qualify the original image. This
+    /// does not identify the shared root firmware or the board data.
     ///
     /// # Errors
     /// Unknown image, mismatched chip or unsupported loaded extent geometry.
@@ -110,13 +128,13 @@ impl Profile {
             return Err(Error::UnknownImage);
         }
         let profile = Self::from_sha256(chip, image.payload_digest)?;
-        let expected = match (profile.chip, profile.release) {
-            (Chip::Ipq5332, Release::Stock) => 0x56_8f10,
-            (Chip::Qcn6432, Release::Stock) => 0x5e_9250,
-            (Chip::Ipq5332, Release::Wbe) => 0x57_e520,
-            (Chip::Qcn6432, Release::Wbe) => 0x5f_d7f0,
+        let (expected, metadata) = match (profile.chip, profile.release) {
+            (Chip::Ipq5332, Release::Stock) => (0x56_8f10, STOCK_IPQ5332_MDT),
+            (Chip::Qcn6432, Release::Stock) => (0x5e_9250, STOCK_QCN6432_MDT),
+            (Chip::Ipq5332, Release::Wbe) => (0x57_e520, WBE_IPQ5332_MDT),
+            (Chip::Qcn6432, Release::Wbe) => (0x5f_d7f0, WBE_QCN6432_MDT),
         };
-        if image.file_bytes != expected {
+        if image.file_bytes != expected || image.metadata_digest != metadata {
             return Err(Error::UnknownImage);
         }
         Ok(profile)
