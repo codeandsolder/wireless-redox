@@ -417,3 +417,38 @@ fn board_channel_is_narrowed_by_each_boot_waveform() -> Result<(), String> {
     );
     Ok(())
 }
+
+#[test]
+fn switched_external_frontend_retains_both_physical_channel_inventories() {
+    use wireless_ath12k::radio_profile::Wave7Rf;
+    use wireless_ieee80211::channel::Channel;
+
+    let five: Vec<_> = Wave7Rf::External5.physical_channels().collect();
+    let six: Vec<_> = Wave7Rf::External6.physical_channels().collect();
+    assert_eq!(five, six);
+    assert_eq!(five.len(), 88);
+    for channel in [
+        Channel {
+            band: Band::Ghz5,
+            number: 52,
+        },
+        Channel {
+            band: Band::Ghz5,
+            number: 144,
+        },
+        Channel {
+            band: Band::Ghz6,
+            number: 2,
+        },
+        Channel {
+            band: Band::Ghz6,
+            number: 233,
+        },
+    ] {
+        assert!(five.contains(&channel));
+    }
+    assert!(five.iter().all(|channel| channel.band != Band::Ghz2));
+    let integrated: Vec<_> = Wave7Rf::Integrated.physical_channels().collect();
+    assert_eq!(integrated.len(), 14);
+    assert!(integrated.iter().all(|channel| channel.band == Band::Ghz2));
+}

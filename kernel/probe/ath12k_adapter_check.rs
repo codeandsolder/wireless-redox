@@ -1055,5 +1055,13 @@ static PLATFORM_ACQUIRE: unsafe fn(
 static PLATFORM_SEAL: fn(
     &mut Option<ath12k_platform::PendingGroup>,
     u8,
+    kernel::sync::Arc<wireless_ath12k::platform_lifecycle::Admission>,
 ) -> Result<ath12k_platform::ReadyGroup, kernel::error::Error> =
     ath12k_platform::PendingGroup::seal;
+
+#[used]
+static PLATFORM_ADMISSION: fn(
+    &ath12k_platform::ReadyGroup,
+)
+    -> kernel::sync::Arc<wireless_ath12k::platform_lifecycle::Admission> =
+    ath12k_platform::ReadyGroup::admission;
