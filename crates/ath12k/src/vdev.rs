@@ -1055,7 +1055,7 @@ impl Registry {
         &self,
         radio: Radio,
         vdev: u8,
-    ) -> Result<(VifTarget, u64), Error> {
+    ) -> Result<(VifTarget, u64, [u8; 6], [u8; 6]), Error> {
         let lane = self.slots[Self::index(u32::from(vdev))?]
             .as_ref()
             .filter(|lane| lane.target.radio == radio)
@@ -1067,7 +1067,12 @@ impl Registry {
         {
             return Err(Error::WrongPhase);
         }
-        Ok((lane.target, lane.tx_revision))
+        Ok((
+            lane.target,
+            lane.tx_revision,
+            lane.mld.ok_or(Error::WrongPhase)?,
+            lane.bssid.ok_or(Error::WrongPhase)?,
+        ))
     }
 
     pub(crate) fn beacon_observation(

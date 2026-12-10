@@ -5,6 +5,8 @@
 //! The shared TTLM authority validates and resolves every advertised map and
 //! clock transition. This module does not own TX, BA, beacon or RF admission.
 
+pub mod beacon;
+
 use core::num::{NonZeroU16, NonZeroU64};
 
 use crate::{
@@ -52,6 +54,43 @@ pub enum Error {
 impl From<tid_link::Error> for Error {
     fn from(error: tid_link::Error) -> Self {
         Self::Mapping(error)
+    }
+}
+
+/// Exact committed AP identity on the acknowledged radio. Only the WMI
+/// transport can establish this identity, including the hardware selector.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RouteIdentity {
+    pub(crate) vif: VifTarget,
+    pub(crate) revision: u64,
+    pub(crate) mld: [u8; 6],
+    pub(crate) bssid: [u8; 6],
+    pub(crate) hardware: u8,
+}
+
+impl RouteIdentity {
+    /// Original acknowledged VIF incarnation.
+    #[must_use]
+    pub const fn target(self) -> VifTarget {
+        self.vif
+    }
+
+    /// Committed local MLD address.
+    #[must_use]
+    pub const fn mld(self) -> [u8; 6] {
+        self.mld
+    }
+
+    /// Committed original BSSID, not a radio MAC.
+    #[must_use]
+    pub const fn bssid(self) -> [u8; 6] {
+        self.bssid
+    }
+
+    /// Hardware selector from the acknowledged radio resource plan.
+    #[must_use]
+    pub const fn hardware(self) -> u8 {
+        self.hardware
     }
 }
 
@@ -700,6 +739,8 @@ impl Observation {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct EventRoute {
     vif: VifTarget,
+    ieee: u8,
+    hardware: u8,
     switch_token: Option<u32>,
     // Original transport sequence floor and acknowledged VDEV revision.
     // The host stamp never substitutes for the external producer fence.
@@ -710,6 +751,7 @@ struct EventRoute {
 struct IngressArm {
     stamp: ControlTicket,
     vdev_revision: u64,
+    bssid: [u8; 6],
     last: u64,
 }
 
@@ -761,6 +803,7 @@ impl Elements {
 struct Pending {
     beacon: BssTime,
     elements: Elements,
+    disabled: u16,
     route_count: usize,
     before: Revision,
     published: bool,
@@ -894,6 +937,15 @@ impl Publication<'_> {
     }
 }
 
+/// Exact staged immutable template for an original armed VIF.
+#[derive(Clone, Copy, Debug)]
+pub struct BeaconView<'a> {
+    /// Original VIF incarnation.
+    pub target: VifTarget,
+    /// Template retained by the AP lifecycle owner.
+    pub template: wireless_mac80211::ap::BeaconTemplate<'a>,
+}
+
 /// One serialized AP broadcast mapping transaction.
 ///
 /// The AP owner holds publication gates and the fixed route inventory until
@@ -912,6 +964,8 @@ pub struct Slot {
     sequence: u64,
     command: CommandBytes,
     transport_reserved: Option<ControlTicket>,
+    mld: Option<[u8; 6]>,
+    beacons_qualified: bool,
 }
 
 impl Slot {
@@ -960,6 +1014,8 @@ impl Slot {
         for (destination, source) in self.routes.iter_mut().zip(request.bindings) {
             *destination = Some(EventRoute {
                 vif: source.vif,
+                ieee: source.ieee,
+                hardware: source.hardware,
                 switch_token: source.switch_token,
                 ingress: None,
             });
@@ -967,6 +1023,7 @@ impl Slot {
         let pending = Pending {
             beacon: request.beacon,
             elements,
+            disabled: request.disables.current,
             route_count: request.bindings.len(),
             before: ticket.before,
             published: false,
@@ -995,9 +1052,8 @@ impl Slot {
     pub(crate) fn arm_route(
         &mut self,
         ticket: Ticket,
-        target: VifTarget,
+        identity: RouteIdentity,
         stamp: ControlTicket,
-        vdev_revision: u64,
     ) -> Result<(), Error> {
         self.require(ticket)?;
         if self.transport_reserved.is_some()
@@ -1008,20 +1064,82 @@ impl Slot {
         {
             return Err(Error::Busy);
         }
+        if stamp.boot() != identity.vif.radio.boot
+            || self.mld.is_some_and(|mld| mld != identity.mld)
+            || self
+                .routes
+                .iter()
+                .flatten()
+                .any(|route| route.ingress.is_some_and(|arm| arm.bssid == identity.bssid))
+        {
+            return Err(Error::Identity);
+        }
         let route = self
             .routes
             .iter_mut()
             .flatten()
-            .find(|route| route.vif == target)
+            .find(|route| route.vif == identity.vif)
             .ok_or(Error::Identity)?;
-        if stamp.boot() != target.radio.boot || route.ingress.is_some() {
+        if route.hardware != identity.hardware || route.ingress.is_some() {
             return Err(Error::Identity);
         }
         route.ingress = Some(IngressArm {
             stamp,
-            vdev_revision,
+            vdev_revision: identity.revision,
+            bssid: identity.bssid,
             last: stamp.sequence(),
         });
+        self.mld = Some(identity.mld);
+        Ok(())
+    }
+
+    /// Qualify the entire original cohort's staged immutable beacon templates.
+    /// The caller must retain the actual AP template owners and serialize
+    /// changes through publication. This does not acknowledge firmware or RF.
+    /// Rejected or incomplete staging invalidates previous qualification.
+    ///
+    /// # Errors
+    /// Wrong ticket, unarmed/missing/duplicate member or inconsistent template.
+    pub fn qualify_beacons(
+        &mut self,
+        ticket: Ticket,
+        views: &[BeaconView<'_>],
+    ) -> Result<(), Error> {
+        self.require(ticket)?;
+        self.beacons_qualified = false;
+        let pending = self.pending.as_ref().ok_or(Error::State)?;
+        if pending.published || views.len() != pending.route_count {
+            return Err(Error::State);
+        }
+        let mut members = [None; MAX_LINKS];
+        for view in views {
+            let (index, route) = self
+                .routes
+                .iter()
+                .enumerate()
+                .find_map(|(index, route)| {
+                    route
+                        .as_ref()
+                        .filter(|route| route.vif == view.target)
+                        .map(|route| (index, route))
+                })
+                .ok_or(Error::Identity)?;
+            let arm = route.ingress.ok_or(Error::Identity)?;
+            if members[index].is_some() {
+                return Err(Error::Identity);
+            }
+            members[index] = Some(beacon::Member {
+                ieee: route.ieee,
+                bssid: arm.bssid,
+                template: view.template,
+            });
+        }
+        beacon::verify(
+            members.iter().flatten().copied(),
+            pending.elements.as_slice(),
+            pending.disabled,
+        )?;
+        self.beacons_qualified = true;
         Ok(())
     }
 
@@ -1029,7 +1147,7 @@ impl Slot {
         &self,
         ticket: Ticket,
         payload: &[u8],
-        source_revision: u64,
+        source: RouteIdentity,
     ) -> Result<(), Error> {
         self.require(ticket)?;
         if self.transport_reserved.is_some() {
@@ -1041,13 +1159,21 @@ impl Slot {
         }
         if self.routes.iter().flatten().any(|route| {
             route.ingress.is_none_or(|arm| {
-                route.vif == ticket.target && arm.vdev_revision != source_revision
+                route.vif == ticket.target
+                    && (arm.vdev_revision != source.revision
+                        || arm.bssid != source.bssid
+                        || route.hardware != source.hardware
+                        || self.mld != Some(source.mld)
+                        || source.vif != ticket.target)
             })
         }) {
             return Err(Error::Identity);
         }
         if payload != &self.command.bytes[..self.command.len] {
             return Err(Error::Wire);
+        }
+        if !self.beacons_qualified {
+            return Err(Error::Evidence);
         }
         Ok(())
     }
@@ -1116,6 +1242,9 @@ impl Slot {
         floor: ControlTicket,
     ) -> Result<Publication<'a>, Error> {
         self.transport_payload(ticket)?;
+        if !self.beacons_qualified {
+            return Err(Error::Evidence);
+        }
         let target = self.active.ok_or(Error::Identity)?.target;
         let arm = self
             .routes
@@ -1386,6 +1515,7 @@ impl Slot {
         self.current = None;
         self.pending = None;
         self.command.len = 0;
+        self.beacons_qualified = false;
         // The exact active ticket survives until retirement.
     }
 
@@ -1427,6 +1557,7 @@ impl Slot {
             return Err(Error::Busy);
         }
         self.routes.fill(None);
+        self.mld = None;
         self.invalidate();
         self.active = None;
         Ok(())

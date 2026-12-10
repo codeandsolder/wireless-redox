@@ -82,7 +82,40 @@ fn clock_time(tu: u64) -> Result<BssTime, String> {
     })
 }
 
-fn transaction(target: VifTarget) -> Result<(Authority, Slot, Prepared, [u8; MAX_BYTES]), String> {
+fn mapping_element() -> Result<Element, String> {
+    check(Element::new(
+        Direction::Both,
+        Mapping::Default,
+        Width::Two,
+        Some(110),
+        Some(3),
+    ))
+}
+
+fn qualify_beacon(slot: &mut Slot, prepared: Prepared) -> Result<(), String> {
+    use wireless_mac80211::ap::BeaconTemplate;
+    let mut head = [0; 36];
+    head[0] = 0x80;
+    head[4..10].fill(255);
+    head[10..16].copy_from_slice(&[2, 1, 2, 3, 4, 5]);
+    head[16..22].copy_from_slice(&[2, 1, 2, 3, 4, 5]);
+    head[32] = 100;
+    let mut tail = [0; 26];
+    let len = check(mapping_element()?.encode_ie(&mut tail))?;
+    let template = check(BeaconTemplate::new(&head, &tail[..len]))?;
+    check(slot.qualify_beacons(
+        prepared.ticket,
+        &[broadcast_ttlm::BeaconView {
+            target: prepared.ticket.target(),
+            template,
+        }],
+    ))
+}
+
+fn transaction_with_hardware(
+    target: VifTarget,
+    hardware: u8,
+) -> Result<(Authority, Slot, Prepared, [u8; MAX_BYTES]), String> {
     let beacon = clock_time(100)?;
     let link = Link {
         incarnation: beacon.incarnation,
@@ -95,7 +128,7 @@ fn transaction(target: VifTarget) -> Result<(Authority, Slot, Prepared, [u8; MAX
         vif: target,
         ieee: 1,
         link,
-        hardware: 2,
+        hardware,
         timing: Timing {
             switch_origin: Some(beacon),
             current_duration: None,
@@ -106,13 +139,7 @@ fn transaction(target: VifTarget) -> Result<(Authority, Slot, Prepared, [u8; MAX
         },
         switch_token: Some(0x1234_5678),
     };
-    let element = check(Element::new(
-        Direction::Both,
-        Mapping::Default,
-        Width::Two,
-        Some(110),
-        Some(3),
-    ))?;
+    let element = mapping_element()?;
     let mut slot = Slot::default();
     let mut bytes = [0; MAX_BYTES];
     let prepared = check(slot.begin(
@@ -131,6 +158,21 @@ fn transaction(target: VifTarget) -> Result<(Authority, Slot, Prepared, [u8; MAX
         &mut bytes,
     ))?;
     Ok((authority, slot, prepared, bytes))
+}
+
+fn transaction(
+    transport: &Transport,
+    target: VifTarget,
+) -> Result<(Authority, Slot, Prepared, [u8; MAX_BYTES]), String> {
+    let hardware = check(u8::try_from(
+        transport
+            .radio_ready()
+            .ok_or("radio")?
+            .plan()
+            .radio()
+            .hw_link(),
+    ))?;
+    transaction_with_hardware(target, hardware)
 }
 
 fn map(
@@ -185,6 +227,15 @@ fn checked_reservation(
             .arm_broadcast_ttlm(slot, prepared.ticket, target)
             .is_err()
     );
+    assert_eq!(
+        transport
+            .prepare_broadcast_ttlm(slot, prepared.ticket, payload)
+            .err(),
+        Some(transport::Error::BroadcastTtlm(
+            broadcast_ttlm::Error::Evidence
+        ))
+    );
+    qualify_beacon(slot, prepared)?;
     let reservation = check(transport.prepare_broadcast_ttlm(slot, prepared.ticket, payload))?;
     let credits = reservation.credits();
     assert_eq!(transport.available(endpoint), available - credits);
@@ -272,7 +323,7 @@ fn observe_timer_sequence(
 #[test]
 fn broadcast_mapping_uses_real_ce_doorbell_and_original_wmi_ingress() -> Result<(), String> {
     let (mut transport, endpoint, target) = runtime(true)?;
-    let (mut authority, mut slot, prepared, bytes) = transaction(target)?;
+    let (mut authority, mut slot, prepared, bytes) = transaction(&transport, target)?;
     let payload = &bytes[..prepared.bytes];
     let before = authority.advertisement();
     let available = transport.available(endpoint);
@@ -319,6 +370,23 @@ fn broadcast_mapping_uses_real_ce_doorbell_and_original_wmi_ingress() -> Result<
             .count()
     };
     let heads = head_count();
+    // A changed/missing immutable template revokes qualification even
+    // after mapping, before any CE doorbell or authority transition.
+    assert!(slot.qualify_beacons(prepared.ticket, &[]).is_err());
+    assert!(
+        ring.submit_broadcast_ttlm(
+            HTC_PIPE,
+            &mut transport,
+            &mut pending,
+            &mut slot,
+            &mut authority
+        )
+        .is_err()
+    );
+    assert!(pending.is_some());
+    assert_eq!(head_count(), heads);
+    assert_eq!(authority.advertisement(), before);
+    qualify_beacon(&mut slot, prepared)?;
     backend.fail(true);
     assert!(
         ring.submit_broadcast_ttlm(
@@ -375,11 +443,12 @@ fn broadcast_mapping_uses_real_ce_doorbell_and_original_wmi_ingress() -> Result<
 #[test]
 fn broadcast_mapping_cancels_failed_mapping_and_rejects_stale_vdev() -> Result<(), String> {
     let (mut transport, endpoint, target) = runtime(true)?;
-    let (mut authority, mut slot, prepared, bytes) = transaction(target)?;
+    let (mut authority, mut slot, prepared, bytes) = transaction(&transport, target)?;
     let payload = &bytes[..prepared.bytes];
     let available = transport.available(endpoint);
     let before = authority.advertisement();
     check(transport.arm_broadcast_ttlm(&mut slot, prepared.ticket, target))?;
+    qualify_beacon(&mut slot, prepared)?;
     let reservation = check(transport.prepare_broadcast_ttlm(&mut slot, prepared.ticket, payload))?;
     let mut reservation = Some(reservation);
     assert!(BroadcastSend::<u32>::map(&slot, &mut reservation, |_, _| Err("map failed")).is_err());
@@ -425,7 +494,7 @@ fn broadcast_mapping_cancels_failed_mapping_and_rejects_stale_vdev() -> Result<(
 #[test]
 fn broadcast_mapping_does_not_admit_single_link_ap() -> Result<(), String> {
     let (mut transport, endpoint, target) = runtime(false)?;
-    let (_, mut slot, prepared, bytes) = transaction(target)?;
+    let (_, mut slot, prepared, bytes) = transaction(&transport, target)?;
     assert!(
         transport
             .arm_broadcast_ttlm(&mut slot, prepared.ticket, target)
@@ -455,8 +524,8 @@ fn broadcast_mapping_does_not_admit_single_link_ap() -> Result<(), String> {
 #[test]
 fn broadcast_mapping_credit_owner_cannot_alias_an_identical_logical_ticket() -> Result<(), String> {
     let (mut transport, endpoint, target) = runtime(true)?;
-    let (_, mut first, a, bytes_a) = transaction(target)?;
-    let (_, mut second, b, bytes_b) = transaction(target)?;
+    let (_, mut first, a, bytes_a) = transaction(&transport, target)?;
+    let (_, mut second, b, bytes_b) = transaction(&transport, target)?;
     // These are intentionally independent logical slots with identical
     // local counters, authority revisions and bytes. Transport identity
     // must not be inferred from that coincidental equality.
@@ -464,6 +533,8 @@ fn broadcast_mapping_credit_owner_cannot_alias_an_identical_logical_ticket() -> 
     let available = transport.available(endpoint);
     check(transport.arm_broadcast_ttlm(&mut first, a.ticket, target))?;
     check(transport.arm_broadcast_ttlm(&mut second, b.ticket, target))?;
+    qualify_beacon(&mut first, a)?;
+    qualify_beacon(&mut second, b)?;
     let token_a =
         check(transport.prepare_broadcast_ttlm(&mut first, a.ticket, &bytes_a[..a.bytes]))?;
     let token_b =
@@ -502,5 +573,33 @@ fn broadcast_mapping_credit_owner_cannot_alias_an_identical_logical_ticket() -> 
     assert_eq!(transport.available(endpoint), available);
     check(first.ingress_fenced(a.ticket))?;
     check(second.ingress_fenced(b.ticket))?;
+    Ok(())
+}
+
+#[test]
+fn broadcast_mapping_uses_acknowledged_hardware_selector_not_caller_guess() -> Result<(), String> {
+    let (mut transport, endpoint, target) = runtime(true)?;
+    let identity = check(transport.broadcast_ttlm_identity(target))?;
+    assert_eq!(identity.mld(), [2, 6, 7, 8, 9, 10]);
+    assert_eq!(identity.bssid(), [2, 1, 2, 3, 4, 5]);
+    assert_eq!(identity.target(), target);
+    let incorrect = identity.hardware() ^ 1;
+    let (_, mut slot, prepared, bytes) = transaction_with_hardware(target, incorrect)?;
+    let available = transport.available(endpoint);
+    assert_eq!(
+        transport
+            .arm_broadcast_ttlm(&mut slot, prepared.ticket, target)
+            .err(),
+        Some(transport::Error::BroadcastTtlm(
+            broadcast_ttlm::Error::Identity
+        ))
+    );
+    assert!(
+        transport
+            .prepare_broadcast_ttlm(&mut slot, prepared.ticket, &bytes[..prepared.bytes])
+            .is_err()
+    );
+    assert_eq!(transport.available(endpoint), available);
+    check(slot.ingress_fenced(prepared.ticket))?;
     Ok(())
 }
