@@ -764,3 +764,44 @@ Provider handed to #272 and #355 without editing their active package
 or composition trees. No physical deployment of the new measurement
 provider is claimed. Detailed logs under
 /home/jan/build/wireless-redox/quality/calcache-20261210-1904/.
+
+### Native composition receipt delivery
+
+Actual consumer integration branch integration/wave7-loaded-image-20261210,
+tip [8935f119](https://github.com/codeandsolder/wireless-redox/commit/8935f119a6ec3d999284251db9583e29e3c5dcc4).
+It includes both shared catalog commits and is cleanly mergeable against
+origin/integration/wave7-native-20261210 edc1056fa9dc45b270ab308371f530b8ac23e348
+(merge-tree f945251cb2b08e5440466e88e2abab0ed64df856).
+
+The existing WLFW socket is installed before remoteproc boots. The
+physical boot owner therefore obtains the receipt only after synchronous
+successful start, inside the existing powered child/root pair callback.
+The C bridge passes a fixed-layout raw extent and digests, not the
+kernel-private receipt. No new lock acquisition occurs inside that
+callback. After releasing transition locks, the original serialized
+QMI worker accepts the receipt once, verifies boot/chip, and accepts an
+identical duplicate only. Its existing runtime pass receives an
+immutable reference. If startup raced receipt delivery, the same worker
+is requeued; no competing consumer or RF operation is created. The
+actual receipt and selected diagnostic catalog are logged. Unavailable
+or unknown measurements do not fail baseline startup.
+
+ARM64 production composition code generation with original kernel
+metadata and managed sccache passed. The first compilation detected
+the changed runtime signature in the existing composition witness;
+updated it and recompiled successfully. The C bridge compiled using
+the saved target Kbuild flags and patched provider headers. All 3074
+emitted Rust function frames across the production module and four
+native library objects are at most 2032 bytes (gate 2048). Receipt
+specific frames: pair callback 224, delivery 208, paired wrapper 176,
+accessor 48 bytes. Object SHA-256:
+- module.o: 12a62ff766b0136087aa1c27198998a942255bdebbaf940535fe73e6992d5f84
+- remoteproc_helper.o: 0bb7946b1d625c9d44774c1d6690d934dcca0f7c85c24fc1508aa602231ea9f1
+
+Full module link requires the provider export from a rebuilt package
+kernel. The current composition Upper remains discovery-only: receipt
+delivery does not claim an active calibration exchange, native HTT
+response or native RF switch acceptance. Do not mix this candidate
+into the already qualified historical coldboot image. Shared handoff:
+[#355](https://github.com/codeandsolder/wireless-redox/issues/355#issuecomment-7596834135),
+[#272](https://github.com/codeandsolder/wireless-redox/issues/272#issuecomment-7596835114).
