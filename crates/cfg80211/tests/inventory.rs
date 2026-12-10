@@ -740,3 +740,92 @@ fn reserved_wiphy_name_is_global_and_survives_cancel() -> Result<(), Error> {
     assert_eq!(r.name_reserved_wiphy(b, b"new"), Err(Error::State));
     Ok(())
 }
+
+#[test]
+fn drained_channel_release_preserves_link_and_rejects_replacement_context() -> Result<(), Error> {
+    let combos = [combo(2, 1)?];
+    let radios = [radio(RADIO, &combos)];
+    let mut owner = authority()?;
+    let mut registry = owner.registry();
+    let wiphy = register(&mut registry, NS, profile(&radios, &combos))?;
+    let id = iface(&mut registry, NS, wiphy, spec(1, Role::Station))?;
+    let activation = registry.start(id)?;
+    registry.publish_start(activation)?;
+    let link = registry.reserve_link(activation, link(LinkNumber::Legacy, 1, None))?;
+    registry.publish_link(link)?;
+    let old = ChannelConfig {
+        channel: Some(channel(1, 5_180_000)?),
+        beacon_interval: Some(100),
+    };
+    let next = ChannelConfig {
+        channel: Some(channel(2, 5_220_000)?),
+        beacon_interval: Some(200),
+    };
+    let stage = registry.begin_change(wiphy)?;
+    registry.stage_change(stage, link, old)?;
+    registry.prepare_change(stage)?;
+    assert_eq!(registry.live_link(link)?.channel, None);
+    registry.commit_change(stage)?;
+    let stage = registry.begin_change(wiphy)?;
+    registry.stage_change(stage, link, next)?;
+    registry.prepare_change(stage)?;
+    assert_eq!(
+        registry.release_channel_drained(link, old),
+        Err(Error::Busy)
+    );
+    registry.commit_change(stage)?;
+    assert_eq!(
+        registry.release_channel_drained(link, old),
+        Err(Error::Stale)
+    );
+    assert_eq!(registry.live_link(link)?.channel, next.channel);
+    registry.release_channel_drained(link, next)?;
+    assert_eq!(registry.live_link(link)?.channel, None);
+    assert_eq!(registry.live_link(link)?.beacon_interval, None);
+    assert_eq!(registry.resolve_link(id, LinkNumber::Legacy)?, link);
+    let stage = registry.begin_change(wiphy)?;
+    registry.stage_change(stage, link, old)?;
+    registry.prepare_change(stage)?;
+    registry.commit_change(stage)?;
+    registry.close_interface(id)?;
+    registry.close_wiphy(wiphy)?;
+    registry.release_channel_drained(link, old)?;
+    registry.close_link(link)?;
+    registry.retire_link_drained(link)?;
+    registry.stopped_drained(activation)?;
+    registry.retire_interface_drained(id)?;
+    registry.retire_wiphy_drained(wiphy)?;
+    Ok(())
+}
+
+#[test]
+fn staged_channel_can_join_after_wiphy_closes() -> Result<(), Error> {
+    let combos = [combo(2, 1)?];
+    let radios = [radio(RADIO, &combos)];
+    let mut owner = authority()?;
+    let mut registry = owner.registry();
+    let wiphy = register(&mut registry, NS, profile(&radios, &combos))?;
+    let id = iface(&mut registry, NS, wiphy, spec(1, Role::Station))?;
+    let activation = registry.start(id)?;
+    registry.publish_start(activation)?;
+    let link = registry.reserve_link(activation, link(LinkNumber::Legacy, 1, None))?;
+    registry.publish_link(link)?;
+    let cfg = ChannelConfig {
+        channel: Some(channel(1, 5_180_000)?),
+        beacon_interval: Some(100),
+    };
+    let stage = registry.begin_change(wiphy)?;
+    registry.stage_change(stage, link, cfg)?;
+    registry.prepare_change(stage)?;
+    registry.close_wiphy(wiphy)?;
+    assert_eq!(registry.commit_change(stage), Err(Error::State));
+    registry.rollback_change_restored(stage)?;
+    assert_eq!(registry.rollback_change_restored(stage), Err(Error::Stale));
+    registry.close_interface(id)?;
+    registry.close_link(link)?;
+    registry.retire_link_drained(link)?;
+    registry.stopped_drained(activation)?;
+    registry.retire_interface_drained(id)?;
+    registry.retire_wiphy_drained(wiphy)?;
+    Ok(())
+}

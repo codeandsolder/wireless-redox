@@ -531,7 +531,7 @@ static RECEIVE: fn(
     bool,
 ) -> DResult<control_port::Delivery> = StationOwner::receive;
 #[used]
-static CLOSE_STATION: fn(&mut Shared, InterfaceId) -> DResult<()> = Shared::close;
+static CLOSE_STATION: fn(&mut Shared, InterfaceId, u64) -> DResult<()> = Shared::close;
 #[used]
 static DRAIN: fn(&mut Shared, InterfaceId) -> DResult<Option<Joined>> = Shared::drain;
 #[used]
@@ -1067,6 +1067,7 @@ static ASSOCIATE_CONNECTION: fn(
 #[used]
 static DRAIN_CONNECTION: unsafe fn(
     &mut MtDevice,
+    &mut Inv<'_>,
     InterfaceId,
     mlme::Ticket,
     u64,
@@ -1143,10 +1144,13 @@ static RETIRE_UNSTARTED_PEER: fn(&ManagementTransport, core::num::NonZeroU64) ->
 static PREPARE_NATIVE_PEER: fn(
     &ManagementTransport,
     mlme::Ticket,
-    wireless_cfg80211::regulatory::Ticket,
-    wireless_mt7925::regulatory::Permit,
-    Arc<super::mt7925_netdev::scheduled::Proofs>,
+    &wireless_mt7925::board_policy::Board<&'static [wireless_mt7925::board_policy::PowerRange]>,
+    wireless_cfg80211::regulatory::NetworkEvidence,
+    wireless_mt7925::control::ChannelContext,
 ) -> DResult<mlme::Effect> = ManagementTransport::prepare_peer;
+#[used]
+static REVOKE_CLIENT: fn(&mut Shared, InterfaceId, mlme::Ticket, u64) -> DResult<()> =
+    Shared::revoke_client;
 #[used]
 static JOIN_DATA_POLICY: fn(&ManagementTransport, mlme::Ticket) -> DResult<mlme::Effect> =
     ManagementTransport::join_data_policy;

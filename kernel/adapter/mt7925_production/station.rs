@@ -11,7 +11,9 @@ use kernel::{prelude::*, sync::Arc};
 use wireless_cfg80211::{
     dispatch::{self, LinkTarget, Socket, Target, keys, operations::ControlFrame, replies},
     endpoint::Activation,
-    inventory::{InterfaceId, LinkId, LinkNumber, ProfileSource, Registry},
+    inventory::{
+        ChangeTicket, ChannelConfig, InterfaceId, LinkId, LinkNumber, ProfileSource, Registry,
+    },
     regulatory as rf,
     runtime::{
         connection::{Connection, DriverCompletion, ManagementProtection, Retired},
@@ -41,7 +43,8 @@ use super::{
     mt7925_driver::Frontend,
     mt7925_mac::{Packet, PacketStorage},
     mt7925_netdev::scheduled::{
-        self as scheduled, Account, Pending, Policy, Proofs, Retirement, TerminalPacket,
+        self as scheduled, Account, ClientReservation, Pending, Policy, Proofs, Retirement,
+        TerminalPacket,
         pump::{self, Clock, Doorbell, Link, NativePublication, Pick, Slot},
     },
     mt7925_production::Wake,
@@ -133,6 +136,7 @@ impl LinkOwner {
 /// the physical peer has been installed. No duplicate connection owner.
 #[derive(Clone, Copy)]
 pub(crate) struct Preparation {
+    pub(crate) inventory: LinkId,
     pub(crate) interface: PhysicalStation,
     pub(crate) peer: NonZeroU64,
     pub(crate) number: u8,
@@ -150,6 +154,62 @@ pub(crate) struct ManagementContext {
     pub(crate) phy: wireless_mt7925::control::InitialPhy,
 }
 
+/// The exact inventory transition remains owned even if the interface or
+/// wiphy closes while firmware is acknowledging Prepare.
+enum ClientChannel {
+    Private,
+    Staged(ChangeTicket),
+    Published,
+    Joined,
+}
+
+struct ClientRf {
+    connection: mlme::ConnectionId,
+    link: LinkId,
+    config: ChannelConfig,
+    reservation: ClientReservation,
+    channel: ClientChannel,
+}
+
+impl ClientRf {
+    fn revoke<R: rf::PolicyProvider>(
+        &self,
+        rf: &mut rf::Owner<'_, R>,
+        now: u64,
+    ) -> dispatch::Result<()> {
+        self.reservation.revoke(rf, now).map_err(rf_error)
+    }
+
+    /// The caller has either never published a producer, or joined every
+    /// producer using the original receipt. Keep partial joins retryable.
+    unsafe fn release<R: rf::PolicyProvider, P: ProfileSource>(
+        &mut self,
+        registry: &mut Registry<'_, P>,
+        rf: &mut rf::Owner<'_, R>,
+        now: u64,
+    ) -> dispatch::Result<()> {
+        match self.channel {
+            ClientChannel::Private | ClientChannel::Joined => {}
+            ClientChannel::Staged(change) => registry.rollback_change_restored(change)?,
+            ClientChannel::Published => registry.release_channel_drained(self.link, self.config)?,
+        }
+        self.channel = ClientChannel::Joined;
+        // SAFETY: the caller supplies the original physical drain or
+        // proves this set was never exposed.
+        unsafe { self.reservation.release(rf, now) }.map_err(rf_error)
+    }
+}
+
+fn rf_error(error: rf::Error) -> dispatch::Error {
+    match error {
+        rf::Error::Stale => dispatch::Error::STALE,
+        rf::Error::Capacity => dispatch::Error::NO_SPACE,
+        rf::Error::Busy | rf::Error::Dfs => dispatch::Error::BUSY,
+        rf::Error::Evidence | rf::Error::Prohibited => dispatch::Error::PERMISSION,
+        _ => dispatch::Error::INVALID,
+    }
+}
+
 /// One original Linux interface and its MLME. The association request
 /// owns its secure buffer and BSS hold until the real drainage completion.
 pub(crate) struct StationOwner {
@@ -159,6 +219,7 @@ pub(crate) struct StationOwner {
     pub(crate) native: KBox<mlme::Station>,
     pub(crate) connection: Option<Connection<RequestBuffer>>,
     pub(crate) prepared: Option<ManagementContext>,
+    client_rf: Option<ClientRf>,
     pub(crate) association_offer: Option<wireless_mt7925::control::AssociationOffer>,
     peer: Option<TxPeer>,
     links: Arena<Option<LinkOwner>>,
@@ -190,6 +251,7 @@ impl StationOwner {
             native,
             connection: None,
             prepared: None,
+            client_rf: None,
             association_offer: None,
             peer: None,
             links: Arena::allocate(LINK_COUNT, || None)?,
@@ -203,6 +265,10 @@ impl StationOwner {
             qos_map: None,
             admin_effect: None,
         } ? Error))
+    }
+
+    pub(crate) const fn has_client_rf(&self) -> bool {
+        self.client_rf.is_some()
     }
 
     pub(crate) const fn physical(&self) -> PhysicalStation {
@@ -726,17 +792,13 @@ impl<R: rf::PolicyProvider> Datapath<R> {
     }
 
     /// Resolve the original pending Prepare against a live inventory link,
-    /// its held BSS and current shared client RF grant. The native permit
-    /// must describe the same tuning context and power class.
+    /// its held BSS and the original running link lifetime.
     #[inline(never)]
     pub(crate) fn preparation(
         &mut self,
         registry: &Registry<'_, impl ProfileSource>,
         id: InterfaceId,
         ticket: mlme::Ticket,
-        grant: rf::Ticket,
-        permit: wireless_mt7925::regulatory::Permit,
-        now: u64,
     ) -> dispatch::Result<Preparation> {
         let owner = Self::find_mut(&mut self.stations, id.wire())?;
         let connection = owner
@@ -778,22 +840,14 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             },
         )?;
         let spec = registry.live_link(inventory)?;
-        let mut rf = self.rf.owner();
-        let proof = rf
-            .validate(grant, true, now)
-            .map_err(|_| dispatch::Error::PERMISSION)?;
         if inventory.lifetime() != link.lifetime
             || spec.address != link.local.bytes()
-            || spec.radio != proof.context.id.radio()
-            || spec.channel != Some(station::channel_use(proof))
-            || proof.request.channel != proof.context.channel
-            || permit.channel().control != link.channel
+            || spec.radio != owner.physical.epoch.device
         {
             return Err(dispatch::Error::STALE);
         }
-        scheduled::qualify_client_grant(proof, link.peer.bytes(), permit)
-            .map_err(|_| dispatch::Error::PERMISSION)?;
         Ok(Preparation {
+            inventory,
             interface: owner.physical,
             peer: original.peer_lifetime,
             number,
@@ -801,6 +855,180 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             bss: connection.binding().bss(),
             protocol: connection.primary().port_policy().ethertype,
         })
+    }
+
+    /// Reserve the original RF authority and stage the corresponding
+    /// inventory change before any physical Prepare is attempted.
+    #[inline(never)]
+    pub(crate) fn reserve_client<B: AsRef<[wireless_mt7925::board_policy::PowerRange]>>(
+        &mut self,
+        registry: &mut Registry<'_, impl ProfileSource>,
+        id: InterfaceId,
+        ticket: mlme::Ticket,
+        context: &super::mt7925_setup::Context,
+        board: &wireless_mt7925::board_policy::Board<B>,
+        evidence: rf::NetworkEvidence,
+        initial: &wireless_mt7925::control::InitialPeer,
+        now: u64,
+    ) -> dispatch::Result<(Arc<Proofs>, wireless_mt7925::regulatory::Permit)> {
+        let route = self.preparation(registry, id, ticket)?;
+        let owner = Self::find_mut(&mut self.stations, id.wire())?;
+        let spec = registry.live_link(route.inventory)?;
+        if owner.client_rf.is_some()
+            || owner.prepared.is_some()
+            || spec.channel.is_some()
+            || spec.beacon_interval.is_some()
+            || evidence.bssid != route.link.peer.bytes()
+            || initial.address != evidence.bssid
+            || initial.channel.control != route.link.channel
+        {
+            return Err(dispatch::Error::BUSY);
+        }
+        let mut rf = self.rf.owner();
+        let (reservation, proofs, permit) = Proofs::reserve_client(
+            &mut rf,
+            context,
+            board,
+            route.interface,
+            evidence,
+            initial.channel,
+            initial.phy.modes(),
+            now,
+        )
+        .map_err(|error| dispatch::Error::platform(error.to_errno()))?;
+        // Own the receipt before any later fallible registry operation.
+        owner.client_rf = Some(ClientRf {
+            connection: ticket.connection(),
+            link: route.inventory,
+            config: ChannelConfig {
+                channel: None,
+                beacon_interval: None,
+            },
+            reservation,
+            channel: ClientChannel::Private,
+        });
+        let receipt = owner.client_rf.as_mut().ok_or(dispatch::Error::STALE)?;
+        let staged = (|| {
+            let grant = receipt
+                .reservation
+                .primary()
+                .map_err(|e| dispatch::Error::platform(e.to_errno()))?;
+            receipt.config = ChannelConfig {
+                channel: Some(station::channel_use(&grant)),
+                beacon_interval: Some(initial.interval),
+            };
+            let change = registry.begin_change(id.wiphy())?;
+            receipt.channel = ClientChannel::Staged(change);
+            registry.stage_change(change, receipt.link, receipt.config)?;
+            registry.prepare_change(change)?;
+            Ok(())
+        })();
+        if let Err(error) = staged {
+            // SAFETY: no physical operation was attempted. On a
+            // contradictory cleanup failure the receipt stays retained.
+            unsafe { receipt.release(registry, &mut rf, now) }?;
+            owner.client_rf = None;
+            return Err(error);
+        }
+        Ok((proofs, permit))
+    }
+
+    /// Verify the original staged channel and all RF grants after the
+    /// firmware acknowledgement, then publish the inventory transition.
+    #[inline(never)]
+    pub(crate) fn commit_client(
+        &mut self,
+        registry: &mut Registry<'_, impl ProfileSource>,
+        id: InterfaceId,
+        ticket: mlme::Ticket,
+        proofs: &Proofs,
+        permit: wireless_mt7925::regulatory::Permit,
+        now: u64,
+    ) -> dispatch::Result<Preparation> {
+        let route = self.preparation(registry, id, ticket)?;
+        let owner = Self::find_mut(&mut self.stations, id.wire())?;
+        let receipt = owner.client_rf.as_mut().ok_or(dispatch::Error::STALE)?;
+        let ClientChannel::Staged(change) = receipt.channel else {
+            return Err(dispatch::Error::STALE);
+        };
+        let mut rf = self.rf.owner();
+        let grant = receipt
+            .reservation
+            .primary()
+            .map_err(|e| dispatch::Error::platform(e.to_errno()))?;
+        if receipt.connection != ticket.connection()
+            || receipt.link != route.inventory
+            || registry.prepared_change(change, route.inventory)? != receipt.config
+            || rf.validate(grant.ticket, true, now).map_err(rf_error)? != &grant
+            || !proofs.contains(grant.ticket)
+        {
+            return Err(dispatch::Error::STALE);
+        }
+        proofs
+            .validate(&mut rf, now)
+            .map_err(|_| dispatch::Error::PERMISSION)?;
+        scheduled::qualify_client_grant(&grant, route.link.peer.bytes(), permit)
+            .map_err(|_| dispatch::Error::PERMISSION)?;
+        registry.commit_change(change)?;
+        receipt.channel = ClientChannel::Published;
+        Ok(route)
+    }
+
+    /// Retire a failed private preparation, before any firmware operation.
+    /// No current/closing association or published channel can be cleared.
+    /// # Safety
+    /// No physical operation has ever been attempted with this receipt.
+    pub(crate) unsafe fn cancel_private_client(
+        &mut self,
+        registry: &mut Registry<'_, impl ProfileSource>,
+        id: InterfaceId,
+        ticket: mlme::Ticket,
+        now: u64,
+    ) -> dispatch::Result<()> {
+        let owner = Self::find_mut(&mut self.stations, id.wire())?;
+        let receipt = owner.client_rf.as_mut().ok_or(dispatch::Error::STALE)?;
+        if receipt.connection != ticket.connection()
+            || !matches!(
+                receipt.channel,
+                ClientChannel::Private | ClientChannel::Staged(_) | ClientChannel::Joined
+            )
+            || owner.prepared.is_some()
+        {
+            return Err(dispatch::Error::STALE);
+        }
+        // SAFETY: only the original caller before physical Prepare can
+        // invoke this private cancellation boundary.
+        unsafe { receipt.release(registry, &mut self.rf.owner(), now) }?;
+        owner.client_rf = None;
+        Ok(())
+    }
+
+    /// Close RF admission for the exact retiring connection. A local
+    /// deauthentication, if required, must already have been submitted
+    /// and joined by the physical effect owner.
+    pub(crate) fn revoke_client(
+        &mut self,
+        id: InterfaceId,
+        ticket: mlme::Ticket,
+        now: u64,
+    ) -> dispatch::Result<()> {
+        let owner = Self::find_mut(&mut self.stations, id.wire())?;
+        if !matches!(
+            owner
+                .native
+                .driver_work(ticket)
+                .map_err(dispatch::owners::mlme_error)?,
+            mlme::Work::Drain(..) | mlme::Work::Recover(..)
+        ) {
+            return Err(dispatch::Error::STALE);
+        }
+        if let Some(receipt) = owner.client_rf.as_ref() {
+            if receipt.connection != ticket.connection() {
+                return Err(dispatch::Error::STALE);
+            }
+            receipt.revoke(&mut self.rf.owner(), now)?;
+        }
+        Ok(())
     }
 
     /// Install the actual native management source before accepting its
@@ -1596,6 +1824,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
     /// callback may use its BSS or secure request allocations.
     pub(crate) unsafe fn connection_drained(
         &mut self,
+        registry: &mut Registry<'_, impl ProfileSource>,
         id: InterfaceId,
         ticket: mlme::Ticket,
         now: u64,
@@ -1613,6 +1842,28 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             || owner.management_effect.is_some()
         {
             return Err(dispatch::Error::BUSY);
+        }
+        if owner
+            .connection
+            .as_ref()
+            .is_none_or(|connection| connection.binding().id() != ticket.connection())
+            || !matches!(
+                owner
+                    .native
+                    .driver_work(ticket)
+                    .map_err(dispatch::owners::mlme_error)?,
+                mlme::Work::Drain(..) | mlme::Work::Recover(..)
+            )
+        {
+            return Err(dispatch::Error::STALE);
+        }
+        if let Some(receipt) = owner.client_rf.as_mut() {
+            if receipt.connection != ticket.connection() {
+                return Err(dispatch::Error::STALE);
+            }
+            // SAFETY: this method requires the original physical fence.
+            unsafe { receipt.release(registry, &mut self.rf.owner(), now) }?;
+            owner.client_rf = None;
         }
         let result = Connection::drained(&mut owner.connection, &mut owner.native, ticket, now);
         if let Ok(retired) = &result {
@@ -2341,7 +2592,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
                         return Err(dispatch::Error::PROTOCOL);
                     }
                     owner.admin_effect = Some(effect);
-                    Self::close_station(owner, &mut self.radio)?;
+                    Self::close_station(owner, &mut self.radio, &mut self.rf.owner(), now)?;
                 }
                 Ok(())
             })();
@@ -2372,7 +2623,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         removing: bool,
         now: u64,
     ) -> dispatch::Result<()> {
-        self.close(id)?;
+        self.close(id, now)?;
         let owner = self.station_mut(id)?;
         let effect = if removing {
             owner.native.remove(now)
@@ -2413,15 +2664,20 @@ impl<R: rf::PolicyProvider> Datapath<R> {
     }
 
     /// Close original queue admission and activation before physical fence.
-    pub(crate) fn close(&mut self, id: InterfaceId) -> dispatch::Result<()> {
+    pub(crate) fn close(&mut self, id: InterfaceId, now: u64) -> dispatch::Result<()> {
         let owner = Self::find_mut(&mut self.stations, id.wire())?;
-        Self::close_station(owner, &mut self.radio)
+        Self::close_station(owner, &mut self.radio, &mut self.rf.owner(), now)
     }
 
     fn close_station(
         owner: &mut StationOwner,
         radio: &mut Radio<CpuPacket>,
+        rf: &mut rf::Owner<'_, R>,
+        now: u64,
     ) -> dispatch::Result<()> {
+        if let Some(receipt) = &owner.client_rf {
+            receipt.revoke(rf, now)?;
+        }
         owner.activation = None;
         for binding in owner.management.iter_mut() {
             *binding = None;
@@ -2499,6 +2755,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             || self.faulted.is_some()
             || owner.peer.is_some()
             || owner.connection.is_some()
+            || owner.client_rf.is_some()
             || owner.native.current().is_some()
             || owner.activation.is_some()
             || owner.links.iter().any(Option::is_some)
