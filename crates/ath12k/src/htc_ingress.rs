@@ -116,6 +116,13 @@ pub enum Event {
         /// Transmit pipe to poll after dispatch.
         poll_tx_pipe: u8,
     },
+    /// Read-only echo event consumed by the original transport.
+    Echo {
+        /// Matching published receipt, absent for stale/unmatched replies.
+        receipt: Option<crate::wmi_echo::Receipt>,
+        /// Transmit pipe to poll after consumption.
+        poll_tx_pipe: u8,
+    },
     /// Calibration-version response consumed by the original transport.
     CalibrationVersion {
         /// Transmit pipe to poll after consumption.
@@ -223,6 +230,10 @@ impl Event {
                 payload: Self::htc_payload_extent(payload),
                 poll_tx_pipe,
             },
+            Inbound::Echo {
+                receipt,
+                poll_tx_pipe,
+            } => Self::echo_event(receipt, poll_tx_pipe),
             Inbound::CalibrationVersion { poll_tx_pipe } => {
                 Self::CalibrationVersion { poll_tx_pipe }
             }
@@ -251,12 +262,7 @@ impl Event {
                 radio,
                 received,
                 poll_tx_pipe,
-            } => Self::ManagementRx {
-                radio,
-                metadata: received.metadata(),
-                frame: Extent::new(8 + received.offset(), received.bytes().len()),
-                poll_tx_pipe,
-            },
+            } => Self::management_rx_event(radio, received, poll_tx_pipe),
             Inbound::ManagementTx {
                 completion,
                 poll_tx_pipe,
@@ -302,11 +308,28 @@ impl Event {
         }
     }
 
-    const fn htc_payload_extent(payload: &[u8]) -> Extent {
-        Extent {
-            start: 8,
-            len: payload.len(),
+    const fn management_rx_event(
+        radio: transport::Radio,
+        received: wmi_mgmt::Received<'_>,
+        poll_tx_pipe: u8,
+    ) -> Self {
+        Self::ManagementRx {
+            radio,
+            metadata: received.metadata(),
+            frame: Extent::new(8 + received.offset(), received.bytes().len()),
+            poll_tx_pipe,
         }
+    }
+
+    const fn echo_event(receipt: Option<crate::wmi_echo::Receipt>, poll_tx_pipe: u8) -> Self {
+        Self::Echo {
+            receipt,
+            poll_tx_pipe,
+        }
+    }
+
+    const fn htc_payload_extent(payload: &[u8]) -> Extent {
+        Extent::new(8, payload.len())
     }
 
     const fn from_control(control: htc::Control<'_>) -> Self {
