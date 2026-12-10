@@ -905,7 +905,7 @@ mod lifecycle_check {
     ) -> Result<(
         scheduled::ClientReservation,
         kernel::sync::Arc<Proofs>,
-        wireless_mt7925::regulatory::Permit,
+        wireless_mt7925::regulatory::ClientPowerPlan,
     )> = Proofs::reserve_client;
 
     #[used]

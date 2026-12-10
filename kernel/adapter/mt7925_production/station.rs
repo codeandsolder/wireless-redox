@@ -1116,7 +1116,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         evidence: rf::NetworkEvidence,
         initial: &wireless_mt7925::control::InitialPeer,
         now: u64,
-    ) -> dispatch::Result<(Arc<Proofs>, wireless_mt7925::regulatory::Permit)> {
+    ) -> dispatch::Result<(Arc<Proofs>, wireless_mt7925::regulatory::ClientPowerPlan)> {
         let route = self.preparation(registry, id, ticket)?;
         let owner = Self::find_mut(&mut self.stations, id.wire())?;
         let spec = registry.live_link(route.inventory)?;
@@ -1136,7 +1136,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             return Err(dispatch::Error::BUSY);
         }
         let mut rf = self.rf.owner();
-        let (reservation, proofs, permit) = Proofs::reserve_client(
+        let (reservation, proofs, plan) = Proofs::reserve_client(
             &mut rf,
             context,
             board,
@@ -1183,7 +1183,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             return Err(error);
         }
         self.wake_deadline();
-        Ok((proofs, permit))
+        Ok((proofs, plan))
     }
 
     /// Serialize RF validation with the exact staged inventory transition.

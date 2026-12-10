@@ -629,6 +629,22 @@ where
         unsafe { self.stations.bind_cnm_after_fence(&self.context.mailbox, station, link) }
     }
 
+    /// Reprogram the selected client's power envelope before its first
+    /// physical station record. An old peer, including a retained removed
+    /// WCID, prohibits restoring any previous client constraint.
+    #[inline(never)]
+    pub(crate) fn apply_client_power(
+        &mut self,
+        interface: Station,
+        plan: &wireless_mt7925::regulatory::ClientPowerPlan,
+    ) -> core::result::Result<(), Failure> {
+        self.stations
+            .encode(|registry| registry.check_client_power_idle(self.global, interface))
+            .map_err(mt7925_station::Failure::Registry)?;
+        self.context.apply_client_power(self.engine, plan)?;
+        Ok(())
+    }
+
     /// Prepare a fresh original management WCID and its closed data policy.
     /// The original association peer is already reserved; unpublished
     /// failures release only this private link, leaving the peer retryable.
