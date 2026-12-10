@@ -2,14 +2,14 @@
 //! Exercise typed peer policy through the acknowledged WMI/CE path.
 
 use super::{
-    Backend, PIPE, TX_PIPE, buffer, check, htc_transport, program_vdev_runtime, programmed_cookies,
-    publish_vdev_start, regulatory_fixture, tx_ring, vdev_create, vdev_response, vdev_runtime_from,
-    with_peer_registry, wmi_fixture,
+    Backend, HTC_PIPE, PIPE, buffer, check, htc_transport, initialize, program_vdev_runtime,
+    programmed_cookies, publish_vdev_start, regulatory_fixture, vdev_create, vdev_response,
+    vdev_runtime_from, with_peer_registry, wmi_fixture,
 };
 use core::num::{NonZeroU16, NonZeroU64};
 use wireless_ath12k::{
     ce_hw::Chip,
-    ce_owner::{HtcSend, IoError, OwnerSlot},
+    ce_owner::{HtcSend, IoError, OwnerSlot, Tx},
     htc::Endpoint,
     htt::PeerMap,
     peer::{self, Registry},
@@ -40,7 +40,7 @@ const REMOTE: [u8; 6] = [2, 0, 0, 0, 0, 7];
 const REMOTE_MLD: [u8; 6] = [2, 0, 0, 0, 0, 8];
 
 fn runtime(advertised: bool) -> Test<(Transport, Endpoint)> {
-    let (mut transport, wmi) = htc_transport(PIPE.boot, TX_PIPE.pipe)?;
+    let (mut transport, wmi) = htc_transport(PIPE.boot, HTC_PIPE.pipe)?;
     if advertised {
         // Service 379 is bit 123 of the original 256-based segment.
         let words = [3u32, 0x022f_0014, 256, 0, 0, 0, 1 << 27];
@@ -361,9 +361,14 @@ fn peer_priority_ce_scope_retains_original_credits_and_packet_on_failure() -> Te
         })];
         let backend = Backend::default();
         let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
-        let mut tx = tx_ring(backend.clone(), &mut slots)?;
+        let initialized = initialize(HTC_PIPE)?.tx.ok_or("source")?;
+        let mut tx = check(Tx::new(&mut Some((
+            initialized,
+            backend.clone(),
+            &mut slots[..],
+        ))))?;
         assert!(
-            tx.submit_htc(TX_PIPE, &mut f.transport, &mut pending, Some(peers))
+            tx.submit_htc(HTC_PIPE, &mut f.transport, &mut pending, Some(peers))
                 .is_err()
         );
         assert!(pending[0].is_some());
@@ -377,7 +382,9 @@ fn peer_priority_ce_scope_retains_original_credits_and_packet_on_failure() -> Te
                 &f.mapping,
                 &vifs,
                 ticket,
-                |transport, peers| { tx.submit_htc(TX_PIPE, transport, &mut pending, Some(peers)) }
+                |transport, peers| {
+                    tx.submit_htc(HTC_PIPE, transport, &mut pending, Some(peers))
+                }
             ))?,
             Err(IoError::Io("write"))
         );
@@ -392,7 +399,9 @@ fn peer_priority_ce_scope_retains_original_credits_and_packet_on_failure() -> Te
                 &f.mapping,
                 &vifs,
                 ticket,
-                |transport, peers| { tx.submit_htc(TX_PIPE, transport, &mut pending, Some(peers)) }
+                |transport, peers| {
+                    tx.submit_htc(HTC_PIPE, transport, &mut pending, Some(peers))
+                }
             ))?)?,
             1
         );
