@@ -1870,10 +1870,29 @@ fn fitted_cold_boot_mapping_covers_held_out_original_beacon() -> TestResult {
     let mapping = checked(tracker.fit(&mut scratch))?;
     assert_eq!(mapping.sample_count(), 3);
     let (global, local) = domains();
-    let projected = checked(mapping.project(CrossTime::point(Stamp {
-        clock: global.clock,
-        ticks: 615_243_107,
-    })))?;
+    let evidence = beacon_ppdu_start(
+        include_bytes!("fixtures/wbe-ppdu-beacon-ipq-heldout.bin"),
+        ingress(),
+    )?;
+    assert_eq!(evidence.ppdu(), 59);
+    assert_eq!(evidence.raw(), 615_243_107);
+    let binding = checked(PacketBinding::new(
+        ingress(),
+        radio(),
+        PacketField::PpduStart,
+        global,
+        nz(1),
+    ))?;
+    let reference = CounterReference {
+        domain: global,
+        counts: 0..=u64::MAX,
+        ticks_per_count: nz(1),
+        residual_ns: Interval::ZERO,
+    };
+    // Full raw64 count, independent semantic clock qualification and
+    // test-only zero integer anchor residual. No inferred RF boundary.
+    let packet = checked(binding.from_reference(evidence, Boundary::Unknown, &reference))?;
+    let projected = checked(mapping.project_packet(packet.timestamp))?;
     assert!(
         checked(projected.relative_to(Stamp {
             clock: local.clock,
