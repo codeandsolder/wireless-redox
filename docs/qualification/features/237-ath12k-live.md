@@ -72,3 +72,31 @@ ambiguous publication. No hardware leased or modified.
 Retained QSDK evidence is under
 /home/jan/build/wireless-redox/quality/qualification-20261205-genl/dynamic-link-20261207
 and the service declarations under the sibling twt-abi-339 directory.
+
+## Committed-owner integration (2026-12-10)
+
+Supersedes the earlier raw-binding admission interface. The query inventory
+now consists of borrowed AssociationLink proofs joining the shared authority,
+the exact retained peer-registry link and station, and the committed VDEV
+snapshot. The VDEV lifecycle retains the local MLD address from CREATE and
+the actual BSSID from UP. Live admission requires the shared live state,
+completed peer association, committed UP and the role-appropriate BSSID;
+retained non-live owners remain useful for observing original responses.
+AP removal encoding requires a live AP owner.
+
+The slot retains the exact original peer/station generations and hardware
+link identity in addition to the VIF and IEEE link incarnation. Duplicate
+IEEE link IDs or duplicate boot-local VDEV IDs are rejected; equal numeric
+VDEVs on distinct physical boots are independent. Publication revalidates
+the entire original route cohort (order independent), not only the target.
+Completion and observations reject replacement peer owners even when their
+numeric VDEV and shared link identity have been reused. Caller must hold
+owner/transport serialization across validation, CE publication and commit.
+No RF admission or producer fence is inferred from this proof.
+
+Validation on Asus: 29 hosted tests passed (7 dynamic-link wire, 5 owner
+integration, 11 peer registry, 6 VDEV lifecycle); strict Clippy for all four
+test targets passed using the managed compiler cache. Integration tests
+drive actual create/map/association/UP, cancellation, deletion/retirement
+and recreation, rather than inventing live bindings. Native hardware
+acceptance remains gated by #311.

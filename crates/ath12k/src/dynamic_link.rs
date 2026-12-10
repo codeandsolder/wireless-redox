@@ -6,10 +6,13 @@
 //! Firmware support and timing semantics require separate live qualification.
 
 use crate::{
+    peer,
     transport::{Radio, VifTarget},
+    vdev,
     wmi::{Message, MessageId, Tag, Tlvs},
+    wmi_vdev,
 };
-use core::num::NonZeroU64;
+use core::{marker::PhantomData, num::NonZeroU64};
 use wireless_mac80211::{
     link_reconfiguration::{Authority, Id, LinkState, Notice, wire},
     mlme::topology::{Address, LINK_COUNT, Link},
@@ -39,6 +42,8 @@ pub enum Error {
     State,
     /// Original query serial space is exhausted.
     Exhausted,
+    /// Original peer registry rejected the lookup.
+    Peer(peer::Error),
 }
 
 /// Exact original firmware route resolved by the owning inventory, alongside
@@ -66,6 +71,119 @@ impl Binding {
             return Err(Error::Identity);
         }
         Ok(link)
+    }
+}
+
+/// Checked join of the shared association, committed firmware VDEV and
+/// original peer registry.
+///
+/// Retention and live command admission are distinct. The caller keeps the original VDEV transport serialized while using its
+/// snapshot; the borrow also excludes mutation of the peer and shared owners.
+#[derive(Clone, Copy, Debug)]
+pub struct AssociationLink<'a> {
+    binding: Binding,
+    station: peer::StationId,
+    peer: peer::LinkId,
+    hardware_link: u8,
+    kind: wmi_vdev::Kind,
+    live: bool,
+    _owners: PhantomData<&'a ()>,
+}
+
+impl<'a> AssociationLink<'a> {
+    /// Resolve the original association link, including a closing peer.
+    /// No numeric identity is substituted for another namespace.
+    ///
+    /// # Errors
+    /// Stale or contradictory shared, VDEV or peer identity.
+    pub fn resolve(
+        authority: &'a Authority,
+        link: Id,
+        registry: &'a peer::Registry<'_>,
+        peer: peer::LinkId,
+        vif: &'a vdev::Snapshot,
+    ) -> Result<Self, Error> {
+        let binding = Binding {
+            vif: vif.target,
+            link,
+        };
+        let (shared, state) = binding.retained(authority)?;
+        let (station, spec, mld) = registry.retained_mld_link(peer).map_err(Error::Peer)?;
+        let kind = vif
+            .kind
+            .filter(|kind| matches!(kind, wmi_vdev::Kind::Ap | wmi_vdev::Kind::Station))
+            .ok_or(Error::Identity)?;
+        if spec.vif != vif.target
+            || spec.ieee_link != link.number
+            || spec.address != shared.peer.bytes()
+            || mld != link.mld.remote.bytes()
+            || vif.address != shared.local.bytes()
+            || vif.mld != Some(link.mld.local.bytes())
+            || vif.state.phase == vdev::Phase::Vacant
+        {
+            return Err(Error::Identity);
+        }
+        let bssid = match kind {
+            wmi_vdev::Kind::Ap => shared.local,
+            wmi_vdev::Kind::Station => shared.peer,
+            _ => return Err(Error::Identity),
+        };
+        let live = state == LinkState::Live
+            && !authority.closed()
+            && vif.state.phase == vdev::Phase::Up
+            && !vif.state.busy
+            && vif.bssid == Some(bssid.bytes())
+            && registry.associated(peer).map_err(Error::Peer)?
+            && registry
+                .live_link(peer)
+                .is_ok_and(|route| route.mld.is_some());
+        Ok(Self {
+            binding,
+            station,
+            peer,
+            hardware_link: spec.hardware_link,
+            kind,
+            live,
+            _owners: PhantomData,
+        })
+    }
+
+    /// Original cross-domain binding for the wire encoder.
+    #[must_use]
+    pub const fn binding(self) -> Binding {
+        self.binding
+    }
+
+    /// Original hardware link, independent of the IEEE link number.
+    #[must_use]
+    pub const fn hardware(self) -> HardwareBinding {
+        HardwareBinding {
+            binding: self.binding,
+            hardware_link: self.hardware_link,
+        }
+    }
+
+    /// Whether the original peer and VDEV both have committed live admission.
+    /// Feature, clock, regulatory and RF policy still belong to their owners.
+    #[must_use]
+    pub const fn is_live(self) -> bool {
+        self.live
+    }
+
+    /// Encode AP removal only through the committed live AP VDEV.
+    ///
+    /// # Errors
+    /// Inactive or non-AP link, invalid IE or insufficient output.
+    pub fn encode_ap_removal(
+        self,
+        authority: &Authority,
+        ie: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, Error> {
+        if !self.live || self.kind != wmi_vdev::Kind::Ap {
+            return Err(Error::State);
+        }
+        encode_removal(authority, self.binding, ie, out)
     }
 }
 
@@ -416,25 +534,26 @@ impl Completed<'_> {
     /// Foreign association, replaced link or mismatched firmware VDEV.
     pub fn observe(
         &self,
-        current: Binding,
+        current: AssociationLink<'_>,
         authority: &Authority,
     ) -> Result<Option<LinkInfo>, Error> {
         self.ticket.query.binding.retained(authority)?;
-        current.retained(authority)?;
-        if current.link.mld != self.ticket.query.binding.link.mld
+        let binding = current.binding;
+        binding.retained(authority)?;
+        if binding.link.mld != self.ticket.query.binding.link.mld
             || self
                 .routes
-                .get(usize::from(current.link.number))
+                .get(usize::from(binding.link.number))
                 .copied()
                 .flatten()
                 != Some(Route::from(current))
         {
             return Err(Error::Identity);
         }
-        let Some(info) = self.report.link(current.link.number) else {
+        let Some(info) = self.report.link(binding.link.number) else {
             return Ok(None);
         };
-        if u32::from(info.vdev) != current.vif.vdev {
+        if u32::from(info.vdev) != binding.vif.vdev {
             return Err(Error::Identity);
         }
         Ok(Some(info))
@@ -447,13 +566,19 @@ impl Completed<'_> {
 struct Route {
     vif: VifTarget,
     lifetime: NonZeroU64,
+    peer: peer::LinkId,
+    station: peer::StationId,
+    hardware_link: u8,
 }
 
-impl From<Binding> for Route {
-    fn from(binding: Binding) -> Self {
+impl From<AssociationLink<'_>> for Route {
+    fn from(route: AssociationLink<'_>) -> Self {
         Self {
-            vif: binding.vif,
-            lifetime: binding.link.lifetime,
+            vif: route.binding.vif,
+            lifetime: route.binding.link.lifetime,
+            peer: route.peer,
+            station: route.station,
+            hardware_link: route.hardware_link,
         }
     }
 }
@@ -530,26 +655,34 @@ impl QuerySlot {
     pub fn begin(
         &mut self,
         query: Query,
-        routes: &[Binding],
+        routes: &[AssociationLink<'_>],
         authority: &Authority,
         out: &mut [u8],
     ) -> Result<Prepared, Error> {
         if self.phase != Phase::Idle {
             return Err(Error::Busy);
         }
-        if query.binding.vif.radio != self.radio
-            || !routes.contains(&query.binding)
-            || routes.len() > LINK_COUNT
-        {
+        let target = routes
+            .iter()
+            .find(|route| route.binding == query.binding)
+            .ok_or(Error::Identity)?;
+        if query.binding.vif.radio != self.radio || !target.live || routes.len() > LINK_COUNT {
             return Err(Error::Identity);
         }
         let mut seen = 0u16;
         for (index, route) in routes.iter().enumerate() {
-            route.retained(authority)?;
-            let bit = 1u16 << route.link.number;
-            if route.link.mld != query.binding.link.mld
+            let binding = route.binding;
+            binding.retained(authority)?;
+            let bit = 1u16 << binding.link.number;
+            if binding.link.mld != query.binding.link.mld
+                || route.station != target.station
+                || route.kind != target.kind
                 || seen & bit != 0
-                || routes[..index].iter().any(|other| other.vif == route.vif)
+                || routes[..index].iter().any(|other| {
+                    let other_vif = other.binding.vif;
+                    other_vif.radio.boot == binding.vif.radio.boot
+                        && other_vif.vdev == binding.vif.vdev
+                })
             {
                 return Err(Error::Identity);
             }
@@ -563,7 +696,7 @@ impl QuerySlot {
         let bytes = query.encode(authority, out)?;
         self.routes.fill(None);
         for route in routes {
-            self.routes[usize::from(route.link.number)] = Some(Route::from(*route));
+            self.routes[usize::from(route.binding.link.number)] = Some(Route::from(*route));
         }
         let ticket = Ticket { query, serial };
         self.serial = serial.get();
@@ -580,16 +713,33 @@ impl QuerySlot {
     pub fn validate_publication(
         &self,
         ticket: Ticket,
-        current: Binding,
+        routes: &[AssociationLink<'_>],
         authority: &Authority,
     ) -> Result<(), Error> {
         if self.phase != Phase::Prepared(ticket) {
             return Err(Error::State);
         }
-        if ticket.query.binding != current {
+        if routes.len() != self.routes.iter().flatten().count() {
             return Err(Error::Identity);
         }
-        current.live(authority)?;
+        let mut seen = 0u16;
+        let mut target_live = false;
+        for route in routes {
+            let binding = route.binding;
+            binding.retained(authority)?;
+            let bit = 1u16 << binding.link.number;
+            if binding.link.mld != ticket.query.binding.link.mld
+                || seen & bit != 0
+                || self.routes[usize::from(binding.link.number)] != Some(Route::from(*route))
+            {
+                return Err(Error::Identity);
+            }
+            seen |= bit;
+            target_live |= binding == ticket.query.binding && route.live;
+        }
+        if !target_live {
+            return Err(Error::Identity);
+        }
         Ok(())
     }
 
@@ -624,7 +774,7 @@ impl QuerySlot {
     /// No published request or stale/mismatched response.
     pub fn complete(
         &mut self,
-        ingress: Binding,
+        ingress: AssociationLink<'_>,
         authority: &Authority,
         report: Report,
     ) -> Result<Completed<'_>, Error> {
@@ -633,7 +783,8 @@ impl QuerySlot {
         };
         let query = ticket.query;
         query.binding.retained(authority)?;
-        if ingress != query.binding
+        if ingress.binding != query.binding
+            || self.routes[usize::from(query.binding.link.number)] != Some(Route::from(ingress))
             || report.vdev != query.binding.vif.vdev
             || report.mld != query.address()
         {
