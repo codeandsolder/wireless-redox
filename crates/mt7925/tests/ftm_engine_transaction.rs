@@ -1350,7 +1350,7 @@ fn sparse_frames() -> Result<Vec<SparseFrame>, String> {
             timing,
         });
     }
-    assert!(rest.is_empty());
+    assert_eq!(rest, []);
     Ok(frames)
 }
 
@@ -1407,7 +1407,7 @@ const SPARSE_FEEDBACK: [(usize, usize, i64); 16] = [
     (29, 30, 1_763_724),
 ];
 
-fn sparse_capture(expected: Expectation, frame: &SparseFrame) -> Capture {
+const fn sparse_capture(expected: Expectation, frame: &SparseFrame) -> Capture {
     Capture {
         id: expected.id,
         received: Stamp {
