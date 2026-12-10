@@ -2720,6 +2720,17 @@ image; matching code exists in the installed PD1 IPQ5332 image.
   (12,8,1), (13,8,3), then terminator 0xffff. Runtime init
   c0023f00..c0024008 copies these to c0154fd0. Thus the original
   destination 12 has a configured CID8/signal1 interrupt-send route.
+  Protocol 0 attaches at c0024154; its configuration c00af988
+  has legacy dispatch enabled (bytes 12/13 = 1, byte 14 = 0),
+  CID8 legacy flag at c00af8f8+8*8+4 = 1. The legacy descriptor
+  c00af8e8 points to c00af7c8, CID8 entry c00af848 points to
+  register descriptor c00af7b8 and four signal descriptors
+  c00af6f8. Signal 1 at c00af708 supplies mask 4 and the raw
+  register base/offset 0x0d180000 + 0x8000. The send routine
+  c005ee30..c005ee44 resolves the initialized register and writes
+  that mask. This establishes the concrete legacy interrupt send
+  rather than just a generic IPCC path; runtime address translation
+  and physical delivery are not inferred from the static table.
   This corroborates the dedicated platform IRQ, not a physical
   delivery trace. Reproducible evidence on Acer at
   /home/jan/analysis/wave7-dma-fence-354-20261210-umac/:
