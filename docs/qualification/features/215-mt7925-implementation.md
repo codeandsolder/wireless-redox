@@ -32,20 +32,24 @@ driver. No transmit permission, firmware write or adaptive policy is created.
 Six archived trials on Acer:
 `/home/jan/firmware/wave7/trials/20261120-secondary-ap-guard8/client-validation/0498-20261122-{094140,100700,104300,105930,111110,113200}/client-kernel-trace.txt`.
 
-Build a filtered replay file preserving original trace timestamps and order:
+Replay the complete original capture envelopes. Do not filter the
+trace before validation. The executable verifies the mono clock, every
+CPU's entry and zero loss/read counters, total and per-CPU observed row
+counts, complete capture/cleanup markers, and original task/CPU joins.
 
 ```sh
+# Compile through the campaign's pinned managed toolchain.
+cargo build --locked -p wireless-mt7925 --example cnm_residency_replay
 for tag in 094140 100700 104300 105930 111110 113200; do
   printf 'TRIAL %s\n' "$tag"
-  rg 'mt7925_lab_absence:|mt7925_lab_mcu_rx: eid=(14|41) |api_scan_completed:|mt7925_lab_scan_req:' \
-    "$ROOT/0498-20261122-$tag/client-kernel-trace.txt"
-done > "$TRACE"
-cargo run --locked --offline --target-dir "$WORKER_BUILD" -p wireless-mt7925 \
-  --example cnm_residency_replay -- "$TRACE"
+  cat "$ROOT/0498-20261122-$tag/client-kernel-trace.txt"
+done | "$WORKER_BUILD/debug/examples/cnm_residency_replay"
 ```
 
-Filtered file SHA-256:
-`1eca4dfa22ed4cbfb0ab7bab15c649b9ea9ab4b35bf0aa2c08bb49788873a5a8`.
+Record the SHA-256 of each original file separately. The previously
+filtered derivative SHA-256 was
+`1eca4dfa22ed4cbfb0ab7bab15c649b9ea9ab4b35bf0aa2c08bb49788873a5a8`;
+it is historical evidence, not an accepted full-envelope input.
 This is a reconstruction of logged fields, not a byte-complete packet
 capture. Reserved bytes, source/destination selector, and actual link
 incarnations were not logged; placeholders are used only for offline

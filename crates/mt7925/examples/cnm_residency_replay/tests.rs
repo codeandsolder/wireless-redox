@@ -1,0 +1,101 @@
+// SPDX-License-Identifier: GPL-2.0-only
+use super::*;
+
+const VALID: &str = "TRIAL example
+TRACE_BOOT test-boot
+TRACE_CLOCK local [mono] mono_raw
+TRACE_STATS
+/sys/kernel/tracing/instances/test/per_cpu/cpu0/stats
+entries: 3
+overrun: 0
+commit overrun: 0
+dropped events: 0
+read events: 0
+/sys/kernel/tracing/instances/test/per_cpu/cpu1/stats
+entries: 3
+overrun: 0
+commit overrun: 0
+dropped events: 0
+read events: 0
+TRACE_DATA
+# entries-in-buffer/entries-written: 6/6   #P:2
+napi-1 [000] b.... 1.000010: mt7925_lab_mcu_rx: eid=41 seq=0 option=6 ext_eid=0 length=56
+napi-1 [000] b.... 1.000020: mt7925_lab_absence: bss=0 tag=0 len=8 absent=0 quota=0
+worker-1 [001] ..... 1.000030: mt7925_lab_scan_req: seq=129 bss=0
+napi-1 [000] b.... 1.000040: mt7925_lab_mcu_rx: eid=14 seq=0 option=6 ext_eid=0 length=372
+worker-2 [001] ..... 1.000050: mt7925_lab_scan_tlv: tag=0 length=12 scanning=1
+worker-2 [001] ..... 1.000060: api_scan_completed: phy0 aborted:0
+TRACE_END
+TRACE_CLEANUP rc=0
+";
+
+#[test]
+fn original_contexts_and_cross_worker_scan_correlation() -> Result<(), String> {
+    let report = replay(VALID.as_bytes())?;
+    assert_eq!((report.trials, report.trace_entries), (1, 6));
+    assert_eq!(
+        (report.present, report.paired, report.unfinished_scans),
+        (1, 1, 0)
+    );
+    assert_eq!((report.max_cnm_pair_us, report.max_scan_tlv_us), (10, 10));
+    Ok(())
+}
+
+#[test]
+fn temporal_proximity_cannot_substitute_original_execution_context() {
+    for invalid in [
+        VALID.replace("napi-1 [000] b.... 1.000020", "napi-2 [000] b.... 1.000020"),
+        VALID.replace(
+            "worker-2 [001] ..... 1.000060",
+            "worker-3 [001] ..... 1.000060",
+        ),
+        VALID.replace("scanning=1", "scanning=0"),
+        VALID.replace("tag=0 length=12", "tag=0 length=8"),
+        VALID.replace("tag=0 length=12", "tag=1 length=12"),
+    ] {
+        assert!(replay(invalid.as_bytes()).is_err());
+    }
+}
+
+#[test]
+fn full_capture_integrity_is_independent_of_selected_event_pairs() {
+    for invalid in [
+        VALID.replace("[mono]", "[local]"),
+        VALID.replace("overrun: 0", "overrun: 1"),
+        VALID.replace("read events: 0", "read events: 1"),
+        VALID.replace("dropped events: 0\n", ""),
+        VALID.replace("6/6", "6/7"),
+        VALID.replace("1.000040: mt7925_lab_mcu_rx", "1.000005: mt7925_lab_mcu_rx"),
+        VALID.replace("worker-1 [001]", "worker-1 [000]"),
+        VALID.replace("TRACE_CLEANUP rc=0", "TRACE_CLEANUP rc=1"),
+        VALID.replace("TRACE_END\n", ""),
+        format!("{VALID}unframed data"),
+    ] {
+        assert!(replay(invalid.as_bytes()).is_err());
+    }
+}
+
+#[test]
+fn unfinished_scan_is_not_a_completed_correlation() -> Result<(), String> {
+    let input = VALID
+        .replace("entries: 3", "entries: 2")
+        .replace("6/6", "4/4")
+        .replace(
+            "worker-2 [001] ..... 1.000050: mt7925_lab_scan_tlv: tag=0 length=12 scanning=1\n",
+            "",
+        )
+        .replace(
+            "worker-2 [001] ..... 1.000060: api_scan_completed: phy0 aborted:0\n",
+            "",
+        )
+        .replace(
+            "napi-1 [000] b.... 1.000040: mt7925_lab_mcu_rx: eid=14 seq=0 option=6 ext_eid=0 length=372",
+            "worker-1 [001] ..... 1.000040: tracing_mark_write: final",
+        );
+    let report = replay(input.as_bytes())?;
+    assert_eq!(
+        (report.paired, report.aborted, report.unfinished_scans),
+        (0, 0, 1)
+    );
+    Ok(())
+}
