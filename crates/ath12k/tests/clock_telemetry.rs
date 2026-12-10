@@ -308,7 +308,7 @@ fn qualified_signed_offset_wrap_and_error_bounds() -> TestResult {
 }
 
 #[test]
-fn binding_rejects_foreign_clocks_and_invalid_routing() {
+fn binding_rejects_foreign_clocks() {
     let (global, local) = domains();
     for invalid in [
         Domain {
@@ -378,6 +378,11 @@ fn binding_rejects_foreign_clocks_and_invalid_routing() {
         ),
         Err(Error::Correlation(_))
     ));
+}
+
+#[test]
+fn binding_rejects_invalid_wire_selectors() {
+    let (global, local) = domains();
     assert_eq!(
         Binding::new(
             ingress(),

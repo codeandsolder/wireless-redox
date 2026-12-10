@@ -5462,14 +5462,13 @@ fn explicit_clock_snapshot_requires_live_vdev_and_advertised_service() -> Result
             );
             assert_eq!(transport.available(endpoint), available - 1);
             check(transport.cancel(frame.into_reservation(), None))?;
-            assert_eq!(transport.available(endpoint), available);
         } else {
             assert_eq!(
                 transport.prepare_clock_snapshot(target).err(),
                 Some(Error::SnapshotUnsupported)
             );
-            assert_eq!(transport.available(endpoint), available);
         }
+        assert_eq!(transport.available(endpoint), available);
         assert_eq!(transport.control_phase(), transport::ControlPhase::Running);
     }
     Ok(())
