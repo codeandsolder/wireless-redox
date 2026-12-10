@@ -198,7 +198,7 @@ impl Snapshot {
     /// original active context, row owner pointer and observed event kind.
     ///
     /// The observed heap must agree with the acknowledged BSS radio.
-    /// An unresolved radio still exposes raw membership through timer().
+    /// An unresolved radio still exposes raw membership through `timer()`.
     /// Neither this nor repeated agreement establishes actual wakefulness.
     #[must_use]
     pub fn linked_timer(&self) -> Option<HeapMatch> {
@@ -387,7 +387,11 @@ fn heap<E>(
 }
 
 #[inline(never)]
-fn snapshot<E>(read: &mut impl FnMut(u32) -> Result<u32, E>, index: u8) -> Result<Snapshot, E> {
+fn snapshot<E>(
+    read: &mut impl FnMut(u32) -> Result<u32, E>,
+    index: u8,
+    radio: Option<u8>,
+) -> Result<Snapshot, E> {
     let row = table_entry(read, index)?;
     let context = context(read, row.bytes()[0x29])?;
     let pointer = TABLE_BASE + u32::from(index) * TABLE_STRIDE + TIMER_OFFSET;

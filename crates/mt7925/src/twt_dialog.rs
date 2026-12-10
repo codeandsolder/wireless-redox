@@ -247,7 +247,9 @@ impl PeerTarget {
         Ok(Self { bss, wcid })
     }
 
-    fn encode(self) -> Record {
+    /// Encode the separate observed peer teardown record (control 3).
+    #[must_use = "qualify the affected agreement scope before publication"]
+    pub fn encode_teardown(self) -> Record {
         Record::base(
             Target {
                 table: 0,
@@ -258,12 +260,6 @@ impl PeerTarget {
             },
             3,
         )
-    }
-
-    /// Encode the separate observed peer teardown record (control 3).
-    #[must_use = "qualify the affected agreement scope before publication"]
-    pub fn encode_teardown(self) -> Record {
-        self.encode()
     }
 }
 
