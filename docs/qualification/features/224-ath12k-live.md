@@ -365,3 +365,8 @@ both original status fixtures retain raw fields/ring, and foreign
 boot/ring/field/clock, invalid detail/rate, overflow are rejected.
 18 focused clock tests and strict Clippy passed at 7fd92973.
 No new physical capture or hardware mutation in this pass.
+Actual AArch64 at 7fd92973: both objects compiled, 766 crate
+functions and 1178 adapter functions; unchanged four existing
+stack violations, no new violation. CompletionRing::new 16 B,
+CompletionObservation::qualify 176 B, PacketBinding::new 288 B,
+PacketBinding::qualify 368 B.
