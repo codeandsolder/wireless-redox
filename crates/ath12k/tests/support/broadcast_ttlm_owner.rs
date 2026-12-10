@@ -376,6 +376,19 @@ fn foreign_proof<'a>(
     check(other.qualify_beacons(other_prepared.ticket, views))
 }
 
+fn receive_report(
+    transport: &mut Transport,
+    target: VifTarget,
+    wire: &[u8],
+) -> Result<broadcast_ttlm::RoutedReport, String> {
+    let Inbound::BroadcastTtlm { report, .. } =
+        check(transport.receive(target.radio.boot, 2, wire, None))?
+    else {
+        return Err("untyped original broadcast report".into());
+    };
+    Ok(report)
+}
+
 #[test]
 fn broadcast_mapping_uses_real_ce_doorbell_and_original_wmi_ingress() -> Result<(), String> {
     let (mut transport, endpoint, target) = runtime(true)?;
@@ -384,12 +397,7 @@ fn broadcast_mapping_uses_real_ce_doorbell_and_original_wmi_ingress() -> Result<
     let before = authority.advertisement();
     let available = transport.available(endpoint);
     let old_wire = timer(endpoint, target, 0, 0x1234_5678)?;
-    let Inbound::BroadcastTtlm {
-        report: old_report, ..
-    } = check(transport.receive(PIPE.boot, 2, &old_wire, None))?
-    else {
-        return Err("untyped original report".into());
-    };
+    let old_report = receive_report(&mut transport, target, &old_wire)?;
     let reservation = checked_reservation(
         &mut transport,
         &mut slot,
@@ -446,13 +454,7 @@ fn broadcast_mapping_uses_real_ce_doorbell_and_original_wmi_ingress() -> Result<
         assert_eq!(transport.reserved(endpoint), credits);
     }
     backend.fail(false);
-    let Inbound::BroadcastTtlm {
-        report: pre_doorbell,
-        ..
-    } = check(transport.receive(PIPE.boot, 2, &old_wire, None))?
-    else {
-        return Err("untyped pre-publication report".into());
-    };
+    let pre_doorbell = receive_report(&mut transport, target, &old_wire)?;
     assert_eq!(
         check(ring.submit_broadcast_ttlm(
             HTC_PIPE,
