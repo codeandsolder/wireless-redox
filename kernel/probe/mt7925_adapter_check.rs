@@ -972,10 +972,11 @@ mod scan_check {
         scan::Ticket,
     };
     use wireless_mt7925::{
-        regulatory_gate::Ticket as Revision, rx_normalize::Frame, session::Epoch,
+        pci::RingKind, regulatory_gate::Ticket as Revision, rx_normalize::Frame,
+        scan::retirement::Layout, session::Epoch,
     };
     #[used]
-    static OBSERVE: fn(&Routes, Epoch, &Frame<'_, '_, CpuPacket>) = Routes::receive;
+    static OBSERVE: fn(&Routes, Epoch, RingKind, &Frame<'_, '_, CpuPacket>) = Routes::receive;
     #[used]
     static CAPTURE: fn(
         &Plan<RequestBuffer, Arena<u32>>,
@@ -993,6 +994,7 @@ mod scan_check {
         &mut Session,
         &mut Live<'_, Diagnostic>,
         &Routes,
+        Layout,
         u8,
         fn(Target, &[Grant], &mut wireless_mt7925::transport::Doorbell<'_>) -> Result,
     ) -> core::result::Result<(), Failure> = Session::start::<Diagnostic>;
