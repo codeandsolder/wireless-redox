@@ -1996,6 +1996,11 @@ fn unassociated_interface(registry: &mut Registry) -> Result<Station, Error> {
 
 fn unassociated_peer(registry: &mut Registry) -> Result<(Station, Station), Error> {
     let interface = unassociated_interface(registry)?;
+    let peer = unassociated_peer_on(registry, interface)?;
+    Ok((interface, peer))
+}
+
+fn unassociated_peer_on(registry: &mut Registry, interface: Station) -> Result<Station, Error> {
     let peer = registry.reserve_peer(
         interface,
         NonZeroU64::MIN,
@@ -2028,7 +2033,7 @@ fn unassociated_peer(registry: &mut Registry) -> Result<(Station, Station), Erro
     assert_eq!(program.state, StationState::None);
     assert_eq!(program.aid, 0);
     registry.activate(peer)?;
-    Ok((interface, peer))
+    Ok(peer)
 }
 
 #[test]
@@ -2373,9 +2378,11 @@ fn deactivation_retires_a_preassociation_bss_without_reopening_it() -> Result<()
 }
 
 fn associate_for_disconnect(registry: &mut Registry, peer: Station) -> Result<Vec<u8>, Error> {
+    let interface = registry.interface(peer)?.0;
+    let selectors = registry.tx_bss(interface)?.ok_or(Error::Target)?.selectors;
     let auth = registry.begin_advance(peer, StationState::Authenticated)?;
     let mut sta_bytes = [0; 256];
-    let mut sta = Sta::new(registry.target(auth)?, SELECTORS, &mut sta_bytes)?;
+    let mut sta = Sta::new(registry.target(auth)?, selectors, &mut sta_bytes)?;
     sta.state(StationState::Authenticated, None)?;
     Plan::new(registry, auth, &[sta.finish()?])?.complete(registry, Outcome::Accepted)?;
     let assoc = registry.begin_advance(peer, StationState::Associated)?;
@@ -2585,3 +2592,6 @@ fn rejected_contention_after_association_records_fences_bss_and_peer() -> Result
     assert!(registry.active(EPOCH, peer.wlan).is_none());
     Ok(())
 }
+
+#[path = "support/client_restore.rs"]
+mod client_restore;

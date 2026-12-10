@@ -130,6 +130,7 @@ enum Form {
     Device(bool),
     Bss(Option<BssState>),
     InterfaceBasic(BssState),
+    RestoreClient,
     Offload,
     Edca,
     Station,
@@ -166,7 +167,7 @@ impl<'a> Request<'a> {
     pub const fn command(self) -> Command {
         match self.form {
             Form::Device(_) => DEVICE,
-            Form::Bss(_) | Form::InterfaceBasic(_) => BSS,
+            Form::Bss(_) | Form::InterfaceBasic(_) | Form::RestoreClient => BSS,
             Form::Station => STATION,
             Form::Offload => crate::pm::OFFLOAD,
             Form::Edca => crate::edca::COMMAND,
@@ -182,6 +183,11 @@ impl<'a> Request<'a> {
                     revision: self.target.ticket(),
                 })
             }
+            (Form::RestoreClient, Some(connection)) => Some(BssProfile {
+                connection,
+                state: BssState::Disconnected,
+                revision: self.target.ticket(),
+            }),
             _ => None,
         }
     }
@@ -349,20 +355,7 @@ pub fn interface_basic<'a>(
         return Err(Error::Target);
     }
     selectors.validate()?;
-    let bytes = output.get_mut(..36).ok_or(Error::Storage)?;
-    bytes.fill(0);
-    bytes[0] = target.bss();
-    bytes[6] = 32;
-    bytes[8] = u8::from(enable);
-    bytes[9] = selectors.own_mac;
-    bytes[10] = selectors.hardware_bss();
-    bytes[11] = selectors.radio();
-    bytes[12..16].copy_from_slice(&(connection as u32).to_le_bytes());
-    bytes[16] = u8::from(connection != Connection::Nan || !enable);
-    bytes[17] = selectors.wmm;
-    bytes[24..26].copy_from_slice(&broadcast.wlan.to_le_bytes());
-    bytes[30..32].copy_from_slice(&target.station().wlan.to_le_bytes());
-    bytes[35] = selectors.firmware_link;
+    let bytes = encode_interface_basic(target, selectors, connection, broadcast, enable, output)?;
     Ok(Request {
         target,
         form: Form::InterfaceBasic(if enable {
@@ -381,6 +374,79 @@ pub fn interface_basic<'a>(
         edca: None,
         beacon_change: None,
         enables_rf: enable,
+        bytes,
+    })
+}
+
+fn encode_interface_basic(
+    target: Target,
+    selectors: Selectors,
+    connection: Connection,
+    broadcast: Station,
+    enable: bool,
+    output: &mut [u8],
+) -> Result<&[u8], Error> {
+    let bytes = output.get_mut(..36).ok_or(Error::Storage)?;
+    bytes.fill(0);
+    bytes[0] = target.bss();
+    bytes[6] = 32;
+    bytes[8] = u8::from(enable);
+    bytes[9] = selectors.own_mac;
+    bytes[10] = selectors.hardware_bss();
+    bytes[11] = selectors.radio();
+    bytes[12..16].copy_from_slice(&(connection as u32).to_le_bytes());
+    bytes[16] = u8::from(connection != Connection::Nan || !enable);
+    bytes[17] = selectors.wmm;
+    bytes[24..26].copy_from_slice(&broadcast.wlan.to_le_bytes());
+    bytes[30..32].copy_from_slice(&target.station().wlan.to_le_bytes());
+    bytes[35] = selectors.firmware_link;
+    Ok(bytes)
+}
+
+/// Original confirmed disconnected interface installation geometry.
+/// Association BASIC updates may select other physical radio/link
+/// selectors, but cannot overwrite this original interface identity.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct InitialClient {
+    pub(crate) selectors: Selectors,
+    pub(crate) connection: Connection,
+}
+
+/// Restore the original disconnected BASIC after all peer WCIDs have
+/// been released. The current, retained broadcast alias is authoritative;
+/// the old peer's BSSID, channel, PHY, key and MLD metadata are not reused.
+///
+/// # Errors
+/// Wrong restoration reservation, retained peer or invalid output extent.
+pub fn restore_client<'a>(
+    registry: &Registry,
+    ticket: Ticket,
+    output: &'a mut [u8],
+) -> Result<Request<'a>, Error> {
+    let target = registry.target(ticket)?;
+    let (initial, profile, broadcast) = registry.client_restore(ticket)?;
+    let bytes = encode_interface_basic(
+        target,
+        initial.selectors,
+        initial.connection,
+        broadcast,
+        true,
+        output,
+    )?;
+    Ok(Request {
+        target,
+        form: Form::RestoreClient,
+        selectors: initial.selectors,
+        references: [Some(broadcast), Some(target.station()), None],
+        channel: None,
+        role: Some(initial.connection),
+        phy_mode: Some([0; 2]),
+        membership: None,
+        security: None,
+        required_profile: Some(profile),
+        edca: None,
+        beacon_change: None,
+        enables_rf: true,
         bytes,
     })
 }
@@ -457,6 +523,11 @@ impl TxBss {
     }
 
     fn apply(previous: Option<Self>, request: &Request<'_>) -> Option<Self> {
+        let previous = if request.form == Form::RestoreClient {
+            None
+        } else {
+            previous
+        };
         let mut state = if let Some(phy_mode) = request.phy_mode {
             Self {
                 selectors: request.selectors,
@@ -2287,67 +2358,74 @@ impl<'a> Plan<'a> {
         {
             return Err(Error::Records);
         }
-        let valid = match (target.kind(), ticket.operation()) {
-            (Kind::Interface { .. }, Operation::Install) => {
-                matches!(core_end, 2 | 3)
-                    && first == Form::Device(true)
-                    && requests.get(1).is_some_and(|request| {
-                        matches!(
-                            request.form,
-                            Form::Bss(Some(BssState::Disconnected | BssState::Connected))
-                                | Form::InterfaceBasic(BssState::Disconnected)
+        let valid = if ticket.restores_client() {
+            requests.len() == 1 && first == Form::RestoreClient
+        } else {
+            match (target.kind(), ticket.operation()) {
+                (Kind::Interface { .. }, Operation::Install) => {
+                    matches!(core_end, 2 | 3)
+                        && first == Form::Device(true)
+                        && requests.get(1).is_some_and(|request| {
+                            matches!(
+                                request.form,
+                                Form::Bss(Some(BssState::Disconnected | BssState::Connected))
+                                    | Form::InterfaceBasic(BssState::Disconnected)
+                            )
+                        })
+                        && requests[2..core_end]
+                            .iter()
+                            .all(|request| request.form == Form::Station)
+                }
+                (Kind::Interface { .. }, Operation::Remove) => {
+                    last == Form::Device(false)
+                        && matches!(requests.len(), 2 | 3)
+                        && matches!(
+                            requests[requests.len() - 2].form,
+                            Form::Bss(Some(BssState::Inactive))
+                                | Form::InterfaceBasic(BssState::Inactive)
                         )
-                    })
-                    && requests[2..core_end]
-                        .iter()
-                        .all(|request| request.form == Form::Station)
-            }
-            (Kind::Interface { .. }, Operation::Remove) => {
-                last == Form::Device(false)
-                    && matches!(requests.len(), 2 | 3)
-                    && matches!(
-                        requests[requests.len() - 2].form,
-                        Form::Bss(Some(BssState::Inactive))
-                            | Form::InterfaceBasic(BssState::Inactive)
+                        && requests[..requests.len() - 2]
+                            .iter()
+                            .all(|request| request.form == Form::Station)
+                }
+                (Kind::Broadcast { .. }, Operation::Install | Operation::Remove) => {
+                    requests.len() == 1
+                        && matches!(
+                            first,
+                            Form::Bss(Some(BssState::Connected | BssState::Disconnected))
+                        )
+                }
+                (Kind::Peer { .. }, Operation::Install) => {
+                    let core = &requests[..core_end];
+                    !core.is_empty()
+                        && core.len() <= 2
+                        && core
+                            .last()
+                            .is_some_and(|request| request.form == Form::Station)
+                        && core
+                            .iter()
+                            .skip(1)
+                            .all(|request| request.form == Form::Station)
+                        && matches!(
+                            first,
+                            Form::Station
+                                | Form::Bss(Some(BssState::Disconnected | BssState::Connected))
+                        )
+                        && (!edca
+                            || (core.len() == 2
+                                && first == Form::Bss(Some(BssState::Disconnected))))
+                }
+                (Kind::Peer { .. }, Operation::Remove) => {
+                    requests.len() == 1 && first == Form::Station
+                }
+                (_, Operation::Update) => requests.iter().all(|request| {
+                    matches!(
+                        request.form,
+                        Form::Bss(_) | Form::Station | Form::Offload | Form::Edca
                     )
-                    && requests[..requests.len() - 2]
-                        .iter()
-                        .all(|request| request.form == Form::Station)
+                }),
+                _ => false,
             }
-            (Kind::Broadcast { .. }, Operation::Install | Operation::Remove) => {
-                requests.len() == 1
-                    && matches!(
-                        first,
-                        Form::Bss(Some(BssState::Connected | BssState::Disconnected))
-                    )
-            }
-            (Kind::Peer { .. }, Operation::Install) => {
-                let core = &requests[..core_end];
-                !core.is_empty()
-                    && core.len() <= 2
-                    && core
-                        .last()
-                        .is_some_and(|request| request.form == Form::Station)
-                    && core
-                        .iter()
-                        .skip(1)
-                        .all(|request| request.form == Form::Station)
-                    && matches!(
-                        first,
-                        Form::Station
-                            | Form::Bss(Some(BssState::Disconnected | BssState::Connected))
-                    )
-                    && (!edca
-                        || (core.len() == 2 && first == Form::Bss(Some(BssState::Disconnected))))
-            }
-            (Kind::Peer { .. }, Operation::Remove) => requests.len() == 1 && first == Form::Station,
-            (_, Operation::Update) => requests.iter().all(|request| {
-                matches!(
-                    request.form,
-                    Form::Bss(_) | Form::Station | Form::Offload | Form::Edca
-                )
-            }),
-            _ => false,
         };
         if !valid {
             return Err(Error::Records);
@@ -2370,6 +2448,9 @@ impl<'a> Plan<'a> {
     pub fn validate(&self, registry: &Registry) -> Result<(), Error> {
         if registry.target(self.ticket())? != self.target {
             return Err(Error::Target);
+        }
+        if self.ticket().restores_client() {
+            registry.client_restore(self.ticket())?;
         }
         if let Some(next) = self.ticket().advance() {
             self.validate_advance(registry, next)?;
@@ -2524,7 +2605,11 @@ impl<'a> Plan<'a> {
         self.requests.iter().any(|request| {
             matches!(
                 request.form,
-                Form::Bss(_) | Form::InterfaceBasic(_) | Form::Offload | Form::Edca
+                Form::Bss(_)
+                    | Form::InterfaceBasic(_)
+                    | Form::RestoreClient
+                    | Form::Offload
+                    | Form::Edca
             )
         })
     }
@@ -2557,7 +2642,11 @@ impl<'a> Plan<'a> {
             for request in self.requests {
                 if matches!(
                     request.form,
-                    Form::Bss(_) | Form::InterfaceBasic(_) | Form::Offload | Form::Edca
+                    Form::Bss(_)
+                        | Form::InterfaceBasic(_)
+                        | Form::RestoreClient
+                        | Form::Offload
+                        | Form::Edca
                 ) {
                     tx = TxBss::apply(tx, request);
                 }
@@ -2609,6 +2698,24 @@ impl<'a> Plan<'a> {
                 .next_back()
         };
         registry.complete(self.ticket(), outcome)?;
+        if outcome == Outcome::Accepted
+            && self.ticket().operation() == Operation::Install
+            && matches!(self.target.kind(), Kind::Interface { .. })
+            && let Some(request) = self
+                .requests
+                .iter()
+                .find(|request| request.form == Form::InterfaceBasic(BssState::Disconnected))
+            && let Some(connection @ (Connection::InfrastructureStation | Connection::P2pClient)) =
+                request.role
+        {
+            registry.retain_initial_client(
+                interface,
+                InitialClient {
+                    selectors: request.selectors,
+                    connection,
+                },
+            )?;
+        }
         // An ambiguous membership change must retain its primary reference
         // too: the firmware may have created the group before failing.
         if let Some(primary) = mld_primary {

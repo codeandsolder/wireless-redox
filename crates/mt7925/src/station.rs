@@ -114,6 +114,7 @@ pub struct Ticket {
     serial: NonZeroU64,
     operation: Operation,
     advance: Option<crate::control::StationState>,
+    restore_client: bool,
 }
 
 impl Ticket {
@@ -133,6 +134,12 @@ impl Ticket {
     #[must_use = "the requested station transition must be applied"]
     pub const fn advance(self) -> Option<crate::control::StationState> {
         self.advance
+    }
+
+    /// Whether this reservation restores the original disconnected client BASIC.
+    #[must_use = "do not substitute an ordinary BSS update for client restoration"]
+    pub const fn restores_client(self) -> bool {
+        self.restore_client
     }
 
     /// The reserved operation.
@@ -303,6 +310,7 @@ pub struct Registry {
     serial: u64,
     records: [Option<Record>; STATION_COUNT],
     tx_bss: [Option<crate::control::TxBss>; BSS_COUNT as usize],
+    initial_client: [Option<crate::control::InitialClient>; BSS_COUNT as usize],
 }
 
 impl Registry {
@@ -314,6 +322,7 @@ impl Registry {
             serial: 0,
             records: [None; STATION_COUNT],
             tx_bss: [None; BSS_COUNT as usize],
+            initial_client: [None; BSS_COUNT as usize],
         }
     }
 
@@ -529,6 +538,18 @@ impl Registry {
         Ok(())
     }
 
+    pub(crate) fn retain_initial_client(
+        &mut self,
+        interface: Station,
+        initial: crate::control::InitialClient,
+    ) -> Result<(), Error> {
+        let Kind::Interface { bss } = self.record_ref(interface)?.kind else {
+            return Err(Error::Geometry);
+        };
+        self.initial_client[usize::from(bss)] = Some(initial);
+        Ok(())
+    }
+
     /// Retained TX configuration for this exact owning interface.
     /// # Errors
     /// Stale station or non-interface identity.
@@ -663,6 +684,156 @@ impl Registry {
         self.begin_group(station, operation, None)
     }
 
+    fn closed_client_members(&self, interface: Station) -> Result<Option<Station>, Error> {
+        let owner = self.record_ref(interface)?;
+        let bss = self.tx_bss_ref(interface)?.ok_or(Error::Phase)?;
+        if owner.data_key.is_some() || owner.mld_primary.is_some() {
+            return Err(Error::Phase);
+        }
+        let alias = (bss.broadcast != interface).then_some(bss.broadcast);
+        if self.records_ref().any(|record| {
+            record.kind.parent() == Some(interface)
+                && (Some(record.station) != alias
+                    || record.kind != (Kind::Broadcast { interface })
+                    || record.phase != Phase::Closing
+                    || record.programming()
+                    || record.data_key.is_some()
+                    || record.mld_primary.is_some())
+        }) {
+            return Err(Error::Dependents);
+        }
+        if let Some(alias) = alias
+            && self.record_ref(alias)?.kind != (Kind::Broadcast { interface })
+        {
+            return Err(Error::Geometry);
+        }
+        Ok(alias)
+    }
+
+    fn client_restore_input(
+        &self,
+        interface: Station,
+        phase: Phase,
+    ) -> Result<
+        (
+            crate::control::InitialClient,
+            crate::control::BssProfile,
+            Station,
+        ),
+        Error,
+    > {
+        use crate::control::BssState;
+        let owner = self.record_ref(interface)?;
+        let Kind::Interface { bss } = owner.kind else {
+            return Err(Error::Geometry);
+        };
+        let initial = self.initial_client[usize::from(bss)].ok_or(Error::Phase)?;
+        let profile = owner.bss_profile.ok_or(Error::Phase)?;
+        let tx = self.tx_bss_ref(interface)?.ok_or(Error::Phase)?;
+        if owner.phase != phase
+            || profile.state != BssState::Inactive
+            || profile.connection != initial.connection
+            || tx.revision() != profile.revision()
+            || tx.membership.is_some_and(|membership| {
+                matches!(membership.mode, crate::control::BssMode::Multi { .. })
+            })
+            || tx.basic_station() == interface
+            || self.record_ref(tx.basic_station()).is_ok()
+        {
+            return Err(Error::Phase);
+        }
+        self.closed_client_members(interface)?;
+        Ok((initial, profile, tx.broadcast))
+    }
+
+    /// Reserve restoration of the original disconnected client BASIC.
+    /// All peer WCIDs must already have been released after their real
+    /// producer/event fence; the interface and its BMC remain closed.
+    /// The caller must also exclude and join the retained BSS/link producers.
+    ///
+    /// # Errors
+    /// Missing original client BASIC, non-inactive BSS, retained dependents,
+    /// or exhausted operation serial.
+    pub fn begin_restore_client(&mut self, interface: Station) -> Result<Ticket, Error> {
+        self.client_restore_input(interface, Phase::Reconfigured)?;
+        let ticket = Ticket {
+            station: interface,
+            serial: self.serial()?,
+            operation: Operation::Update,
+            advance: None,
+            restore_client: true,
+        };
+        let owner = self.exact_mut(interface)?;
+        owner.phase = Phase::Updating;
+        owner.transaction = Some(ticket);
+        Ok(ticket)
+    }
+
+    pub(crate) fn client_restore(
+        &self,
+        ticket: Ticket,
+    ) -> Result<
+        (
+            crate::control::InitialClient,
+            crate::control::BssProfile,
+            Station,
+        ),
+        Error,
+    > {
+        if !ticket.restores_client() || self.target(ticket)?.station() != ticket.station() {
+            return Err(Error::Stale);
+        }
+        self.client_restore_input(ticket.station(), Phase::Updating)
+    }
+
+    /// Validate the exact acknowledged restoration before reopening the
+    /// original interface and optional separate BMC status owners.
+    ///
+    /// # Errors
+    /// Stale receipt, inconsistent BASIC, retained dependents, or exhausted
+    /// activation serials.
+    pub fn restored_client_members(&self, ticket: Ticket) -> Result<Option<Station>, Error> {
+        use crate::control::BssState;
+        if !ticket.restores_client() {
+            return Err(Error::Stale);
+        }
+        let interface = ticket.station();
+        let owner = self.record_ref(interface)?;
+        let profile = owner.bss_profile.ok_or(Error::Phase)?;
+        let tx = self.tx_bss_ref(interface)?.ok_or(Error::Phase)?;
+        if owner.phase != Phase::Reconfigured
+            || owner.programming()
+            || profile.state != BssState::Disconnected
+            || profile.revision() != ticket
+            || tx.revision() != ticket
+            || tx.basic_station() != interface
+        {
+            return Err(Error::Stale);
+        }
+        let alias = self.closed_client_members(interface)?;
+        self.serial
+            .checked_add(1 + u64::from(alias.is_some()))
+            .ok_or(Error::Exhausted)?;
+        Ok(alias)
+    }
+
+    /// Atomically reopen the original restored interface/BMC pair.
+    /// The platform has already restored both original status and host
+    /// admission owners under its serialized operation gate.
+    ///
+    /// # Errors
+    /// Stale restoration, retained dependencies, or exhausted serials.
+    pub fn activate_restored_client(&mut self, ticket: Ticket) -> Result<(), Error> {
+        let alias = self.restored_client_members(ticket)?;
+        for station in core::iter::once(ticket.station()).chain(alias) {
+            let activation = self.serial()?;
+            let record = self.exact_mut(station)?;
+            record.activation = Some(activation);
+            record.phase = Phase::Active;
+        }
+        Ok(())
+    }
+
     /// Reserve a monotonic first-association update on an active, unkeyed
     /// peer WCID. No activation serial is renewed and no PID is recycled.
     /// The original MLME/Port must prevent data publication until the
@@ -718,6 +889,7 @@ impl Registry {
             serial: self.serial()?,
             operation: Operation::Update,
             advance: Some(next),
+            restore_client: false,
         };
         self.exact_mut(station)?.transaction = Some(ticket);
         Ok(ticket)
@@ -970,6 +1142,7 @@ impl Registry {
             serial: self.serial()?,
             operation,
             advance: None,
+            restore_client: false,
         };
         let record = self.exact_mut(station)?;
         record.phase = phase;
@@ -1052,6 +1225,9 @@ impl Registry {
             }
             (_, Outcome::Failed) => Phase::Faulted,
             (Operation::Install, Outcome::Unpublished) => Phase::Reserved,
+            (Operation::Update, Outcome::Unpublished) if ticket.restores_client() => {
+                Phase::Reconfigured
+            }
             (_, Outcome::Unpublished) => Phase::Closing,
             (Operation::Remove, Outcome::Accepted) => Phase::Retired,
             (Operation::Install, Outcome::Accepted) => Phase::Prepared,
@@ -1080,6 +1256,7 @@ impl Registry {
                 || (outcome == Outcome::Accepted && ticket.operation == Operation::Remove))
         {
             self.tx_bss[usize::from(bss)] = None;
+            self.initial_client[usize::from(bss)] = None;
         }
         if let Some(alias) = alias {
             let record = self.exact_mut(alias)?;
@@ -1132,6 +1309,18 @@ impl Registry {
                 .is_some_and(|profile| profile.state == crate::control::BssState::Inactive)
         {
             return Err(Error::Phase);
+        }
+        if current
+            .bss_profile
+            .is_some_and(|profile| profile.revision().restores_client())
+            && self.tx_bss_ref(station)?.is_some_and(|bss| {
+                bss.broadcast != station
+                    && !self
+                        .record_ref(bss.broadcast)
+                        .is_ok_and(|alias| alias.phase == Phase::Active)
+            })
+        {
+            return Err(Error::Dependents);
         }
         if let Some(interface) = current.kind.parent()
             && self.record(interface)?.phase != Phase::Active
