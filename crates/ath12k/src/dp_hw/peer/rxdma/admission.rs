@@ -37,7 +37,7 @@ impl Endpoint {
         })
     }
 
-    fn eligible(self, ring: MloRing) -> bool {
+    const fn eligible(self, ring: MloRing) -> bool {
         if self.geometry.misc & 0x3f00 != 0
             || self.engine & 0x180 != 0
             || !self.progress.descriptor_valid(self.geometry)
