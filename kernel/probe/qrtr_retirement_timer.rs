@@ -51,10 +51,11 @@ impl WorkItem<1> for Timer {
 
 fn exercise() -> Result {
     let drops = Arc::new(AtomicUsize::new(0), GFP_KERNEL)?;
+    let witness = DropCounter(drops.clone());
     let timer = Arc::pin_init(
         pin_init!(Timer {
             calls: AtomicUsize::new(0),
-            _drops: DropCounter(drops.clone()),
+            _drops: witness,
             completed <- Completion::new(),
             work <- kernel::new_delayed_work!("qrtr-deadline-reschedule"),
         }),
