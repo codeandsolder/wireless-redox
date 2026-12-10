@@ -8,7 +8,7 @@
 //! returns HTC credits. A new boot identity requires actual device quiescence.
 
 use crate::{
-    dp_lmac,
+    broadcast_ttlm, dp_lmac,
     htc::{self, ConnectRequest, ConnectResponse, Endpoint, Header, Ready, Service, Trailer},
     htt, key_program, mgmt_tx, peer,
     qmi_wlan::{Configuration, Route, RouteError},
@@ -61,6 +61,8 @@ pub enum Error {
     Peer(peer::Error),
     /// Spatial-reuse publication or authorization was rejected.
     SpatialReuse(sr_control::Error),
+    /// Original AP broadcast mapping reservation or publication failed.
+    BroadcastTtlm(broadcast_ttlm::Error),
     /// The operation requires the shared group peer registry.
     PeerRegistryRequired,
     /// Dependent peer ownership prevents the requested interface operation.
@@ -437,6 +439,10 @@ enum Purpose {
         management_drain: bool,
     },
     Peer(peer::Ticket),
+    BroadcastTtlm {
+        ticket: broadcast_ttlm::Ticket,
+        vdev_revision: u64,
+    },
     SpatialReuse {
         vdev_revision: u64,
         rf: bool,
@@ -479,6 +485,13 @@ impl Reservation {
                 management_drain: true,
                 ..
             } => Some(ticket.target()),
+            _ => None,
+        }
+    }
+
+    pub(crate) const fn broadcast_ttlm_ticket(&self) -> Option<broadcast_ttlm::Ticket> {
+        match self.purpose {
+            Purpose::BroadcastTtlm { ticket, .. } => Some(ticket),
             _ => None,
         }
     }
@@ -2414,6 +2427,72 @@ impl Transport {
         })
     }
 
+    fn broadcast_ttlm_route(&self, target: VifTarget) -> Result<Endpoint, Error> {
+        let ready = self.runtime_radio()?;
+        if ready.radio() != target.radio {
+            return Err(Error::WrongRadioPlan);
+        }
+        let snapshot = self.vdevs.snapshot(target)?;
+        if snapshot.kind != Some(wmi_vdev::Kind::Ap)
+            || snapshot.state.phase != vdev::Phase::Up
+            || snapshot.state.busy
+        {
+            return Err(Error::BroadcastTtlm(broadcast_ttlm::Error::Identity));
+        }
+        if !self.regulatory_programmed() {
+            return Err(regulatory::Error::NotProgrammed.into());
+        }
+        Ok(ready.plan().endpoint())
+    }
+
+    /// Reserve the original AP mapping command on the acknowledged WMI route.
+    /// The caller retains independent firmware-schema, clock, topology and
+    /// RF admission evidence. The reservation cannot use generic publication.
+    ///
+    /// # Errors
+    /// Invalid or duplicate slot, stale AP, revoked RF or insufficient credits.
+    pub fn prepare_broadcast_ttlm(
+        &mut self,
+        slot: &mut broadcast_ttlm::Slot,
+        ticket: broadcast_ttlm::Ticket,
+        payload: &[u8],
+    ) -> Result<Reservation, Error> {
+        slot.validate_transport_reservation(ticket, payload)
+            .map_err(Error::BroadcastTtlm)?;
+        let endpoint = self.broadcast_ttlm_route(ticket.target())?;
+        let mut reservation = self.reserve(endpoint, payload.len())?;
+        reservation.purpose = Purpose::BroadcastTtlm {
+            ticket,
+            vdev_revision: self.vdev_revision,
+        };
+        slot.reserve_transport();
+        Ok(reservation)
+    }
+
+    /// Cancel the exact unpublished mapping send, restoring its credits and
+    /// releasing its slot reservation. This is not a firmware event fence.
+    ///
+    /// # Errors
+    /// Wrong slot or transport; the original token is returned on failure.
+    pub fn cancel_broadcast_ttlm(
+        &mut self,
+        slot: &mut broadcast_ttlm::Slot,
+        reservation: Reservation,
+    ) -> Result<(), RetirementError> {
+        if !reservation
+            .broadcast_ttlm_ticket()
+            .is_some_and(|ticket| slot.owns_transport(ticket))
+        {
+            return Err(RetirementError {
+                reason: Error::InvalidReservation,
+                reservation,
+            });
+        }
+        self.retire(reservation, Retirement::Cancelled, None)?;
+        slot.cancel_transport();
+        Ok(())
+    }
+
     fn validate_dependencies(
         &self,
         reservation: &Reservation,
@@ -2421,6 +2500,17 @@ impl Transport {
         publish: bool,
     ) -> Result<Option<wmi_key::Ticket>, Error> {
         match reservation.purpose {
+            Purpose::BroadcastTtlm {
+                ticket,
+                vdev_revision,
+            } if publish => {
+                if vdev_revision != self.vdev_revision
+                    || self.broadcast_ttlm_route(ticket.target())? != reservation.header.endpoint
+                {
+                    return Err(Error::BroadcastTtlm(broadcast_ttlm::Error::Identity));
+                }
+                Ok(None)
+            }
             Purpose::SpatialReuse { vdev_revision, rf } if publish => {
                 if vdev_revision != self.vdev_revision
                     || (rf
@@ -2681,7 +2771,8 @@ impl Transport {
         if binding.service.credit_flow()
             && payload.first_chunk::<4>().is_some_and(|header| {
                 let id = wmi::Header::from_wire(*header).id;
-                wmi_vdev::is_command(id)
+                id.get() == broadcast_ttlm::COMMAND
+                    || wmi_vdev::is_command(id)
                     || wmi_peer::is_command(id)
                     || wmi_regulatory::is_command(id)
                     || wmi_dfs::is_command(id)
@@ -2796,6 +2887,7 @@ impl Transport {
                 | Purpose::Management(_)
                 | Purpose::Vdev { .. }
                 | Purpose::Peer(_)
+                | Purpose::BroadcastTtlm { .. }
                 | Purpose::SpatialReuse { .. },
             ) => Ok(None),
             _ => Err(Error::ControlState),
@@ -2892,6 +2984,7 @@ impl Transport {
                 | Purpose::Management(_)
                 | Purpose::Vdev { .. }
                 | Purpose::Peer(_)
+                | Purpose::BroadcastTtlm { .. }
                 | Purpose::SpatialReuse { .. },
             ) => Ok(None),
             _ => Err(Error::ControlState),
@@ -2953,6 +3046,7 @@ impl Transport {
             | Purpose::Key(_)
             | Purpose::Management(_)
             | Purpose::Peer(_)
+            | Purpose::BroadcastTtlm { .. }
             | Purpose::SpatialReuse { .. } => None,
         };
         let state = self.state_mut(reservation.header.endpoint);
@@ -3109,7 +3203,9 @@ impl Transport {
         reservation: Reservation,
         peers: Option<&mut peer::Registry<'_>>,
     ) -> Result<(), RetirementError> {
-        if reservation.management_identity().is_some() {
+        if reservation.management_identity().is_some()
+            || reservation.broadcast_ttlm_ticket().is_some()
+        {
             return Err(RetirementError {
                 reason: Error::InvalidReservation,
                 reservation,
@@ -3128,6 +3224,12 @@ impl Transport {
         reservation: Reservation,
         peers: Option<&mut peer::Registry<'_>>,
     ) -> Result<Option<wmi_key::Receipt>, RetirementError> {
+        if reservation.broadcast_ttlm_ticket().is_some() {
+            return Err(RetirementError {
+                reason: Error::InvalidReservation,
+                reservation,
+            });
+        }
         self.retire(reservation, Retirement::Cancelled, peers)
     }
 

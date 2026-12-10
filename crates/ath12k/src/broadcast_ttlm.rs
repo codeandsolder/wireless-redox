@@ -828,6 +828,7 @@ impl Publication<'_> {
     /// reconciliation; no packet admission follows from this receipt.
     pub fn published(self) -> Result<Revision, Error> {
         let pending = self.slot.pending.as_mut().ok_or(Error::State)?;
+        self.slot.transport_reserved = false;
         let result = self
             .authority
             .advertise(pending.beacon, pending.elements.as_slice())
@@ -858,6 +859,7 @@ pub struct Slot {
     active: Option<Ticket>,
     sequence: u64,
     command: CommandBytes,
+    transport_reserved: bool,
 }
 
 impl Slot {
@@ -937,6 +939,37 @@ impl Slot {
         Ok(())
     }
 
+    pub(crate) fn validate_transport_reservation(
+        &self,
+        ticket: Ticket,
+        payload: &[u8],
+    ) -> Result<(), Error> {
+        self.require(ticket)?;
+        if self.transport_reserved {
+            return Err(Error::Busy);
+        }
+        let pending = self.pending.as_ref().ok_or(Error::State)?;
+        if pending.published {
+            return Err(Error::State);
+        }
+        if payload != &self.command.bytes[..self.command.len] {
+            return Err(Error::Wire);
+        }
+        Ok(())
+    }
+
+    pub(crate) const fn reserve_transport(&mut self) {
+        self.transport_reserved = true;
+    }
+
+    pub(crate) fn owns_transport(&self, ticket: Ticket) -> bool {
+        self.transport_reserved && self.active == Some(ticket)
+    }
+
+    pub(crate) const fn cancel_transport(&mut self) {
+        self.transport_reserved = false;
+    }
+
     /// Validate the exact mapped command and original route before CE
     /// publication. The exclusive guard holds the same AP authority and
     /// transaction until the actual publication transition.
@@ -950,7 +983,7 @@ impl Slot {
         ticket: Ticket,
         authority: &'a mut Authority,
         target: VifTarget,
-        payload: &'a [u8],
+        payload: &[u8],
     ) -> Result<Publication<'a>, Error> {
         self.require(ticket)?;
         if target != ticket.target {
@@ -1159,6 +1192,9 @@ impl Slot {
     /// The ticket does not identify the active reservation.
     pub fn ingress_fenced(&mut self, ticket: Ticket) -> Result<(), Error> {
         self.require(ticket)?;
+        if self.transport_reserved {
+            return Err(Error::Busy);
+        }
         self.routes.fill(None);
         self.invalidate();
         self.active = None;
