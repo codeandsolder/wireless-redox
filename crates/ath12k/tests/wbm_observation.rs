@@ -533,11 +533,11 @@ mod admission {
             Session::new(BOOTS).close(&mut hw),
             Err(Error::Topology(_))
         ));
-        assert!(hw.writes.is_empty());
+        assert_eq!(hw.writes, []);
         let mut hw = Hardware::original()?;
         hw.words[1].insert(0xa3_4200, 1);
         assert_eq!(Session::new(BOOTS).close(&mut hw), Err(Error::Busy));
-        assert!(hw.writes.is_empty());
+        assert_eq!(hw.writes, []);
         Ok(())
     }
 
@@ -592,7 +592,7 @@ mod admission {
             owner.close(&mut hw),
             Err(Error::Topology(TopologyError::Foreign))
         );
-        assert!(hw.writes.is_empty());
+        assert_eq!(hw.writes, []);
         let mut owner = Session::new(BOOTS);
         owner.close(&mut hw).map_err(|e| format!("{e:?}"))?;
         hw.words[0].insert(0xa3_51d8, 0x43);

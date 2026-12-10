@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Retained paired MLO admission control for the original powered group.
+//!
 //! The caller joins producers and holds the group and remoteproc locks.
 //! Success means request readback only: it is not a hardware idle or DMA
 //! retirement witness. Peer route and descriptor addresses remain live.
@@ -59,8 +60,8 @@ pub struct Session {
 
 // Compact enable mask: inputs [0,1], outputs [2,3], local SRNGs [4..7].
 fn closed(sample: &Progress) -> u8 {
-    let mut bits =
-        (((!sample.input_enable >> 1) & 3) | (((!sample.output_enable >> 9) & 3) << 2)) as u8;
+    let mut bits = (((!sample.input_enable >> 1) & 3) | (((!sample.output_enable >> 9) & 3) << 2))
+        .to_le_bytes()[0];
     for (index, ring) in sample.rings.iter().enumerate() {
         if !ring.state.enabled() {
             bits |= 1 << (index + 4);
@@ -163,7 +164,7 @@ impl Session {
         }
         // Verify geometry and both members after the write; remember any
         // confirmed clears even when the peer read subsequently fails.
-        self.closed[member] |= ((!observed >> shift) as u8) & flags;
+        self.closed[member] |= (!observed >> shift).to_le_bytes()[0] & flags;
         self.check(io)?;
         if self.closed[member] & flags != flags {
             return Err(Error::Readback);

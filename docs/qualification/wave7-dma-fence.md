@@ -1706,7 +1706,7 @@ Receipts:
   repeated the proven MLO gate/local-disable sequence and exact
   WBM general-disable. Stage 4 idle still timed out.
 
-Both original APs/config and boot restored, both leases released.
+Both cycles restored the original AP/config and boot, both leases released.
 The second capture adds the missing original address state after
 disable; all route addresses exactly match the first capture.
 
