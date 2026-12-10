@@ -156,10 +156,11 @@ The next cross-repository implementation must extend the existing
 native EDMA owner, not create a second register or DMA owner:
 
 1. Exclusive node leases and original EDMA DMA device access are
-   implemented in OpenWrt PR #63 (patch 0510). The consumer selects
+   implemented in merged OpenWrt PR #63 (patch 0510, main ceeca092fa). The consumer selects
    an admitted node explicitly; managed device links and devres preserve
-   supplier lifetime. Four local descriptor arrays are allocated
-   transactionally with 32-bit DMA extent and alignment validation.
+   supplier lifetime. Four local descriptor arrays and both shared primaries are allocated
+   transactionally with 32-bit DMA extent and alignment validation
+   (follow-up PR #64, patches 0511/0512).
    Physical WLAN identity, firmware and interrupt routing remain to be
    qualified.
 2. Register and retain both shared DMA mappings plus EDMA-owned refill
@@ -203,6 +204,34 @@ legitimate noncoherent direct mapping from a bounce mapping; extracting
 coherent pages via dma_get_sgtable() for a streaming alias is not a
 valid solution. The actual shared-ring and packet mapping acquisition
 must prove non-bounced backing on both devices, maintain DMA-domain
-ownership, and qualify inter-engine ordering. The existing provider
-only allocates local arrays and exposes neither engine to them.
+ownership, and qualify inter-engine ordering. OpenWrt [PR #64](https://github.com/codeandsolder/openwrt-acer-wave-7/pull/64)
+implements `dma_map_page_no_bounce()` for direct and IOMMU DMA and
+fails unknown DMA backends; ordinary streaming mappings are unchanged.
+The provider acquires two ordinary zeroed RAM allocations (not coherent
+aliases), maps each to both original devices, rejects unequal addresses,
+and rolls back both mappings before freeing each page. All six EDMA
+arrays are prepared transactionally with no hardware publication. DMA
+core mapping.o and composite qcom-ppe.o compiled/linked using the
+production ARM64 toolchain. Actual-source direct/IOMMU dispatch and
+provider fault-injection fixtures passed, including every shared-page
+allocation/mapping failure. The target kernel has CONFIG_ZONE_DMA32=y
+and CONFIG_SWIOTLB=y; IOMMU is not configured on this target, so the
+IOMMU branch is fixture-tested rather than target-built.
 
+## Stock feature admission evidence
+
+Stock Wave 7 0.5.5 and 0.6.7 `ini/internal/QCN6432_i.ini` both set
+`ppe_ds_enable=0`, `dp_reo2ppe_ring=2048`, `dp_ppe2tcl_ring=2048`,
+`dp_ppeds_tx_desc_hotlist_len=256`, and `dp_ppeds_tx_desc=0x2000`.
+The 0.6.7 SHA-256 is
+15962ea1aa511bbd6176e6a34002f0ea9b006654827769353eedba15e4a57e36.
+`QCA5332_i.ini` explicitly says PPEDS not supported and sets enable=0
+(SHA-256 6fd33ac95d30b3c629fe546a67a9f18e2a3be4df5463417fa59a63ddb559a7df).
+`global.ini` sets ppeds_wifi_soc_cfg=0xff; this is not a hardware
+activation witness. The startup script qcawificfg80211.sh:1914-1915
+can override that global selector. Board-default DTS has active
+IPQ5332 wifi@c0000000 and active QCN6432 wifi4@f00000, while the
+second QCN6432 node and both QCN9224 nodes are disabled. The two
+EDMA node tuples do not by themselves establish radio assignment.
+These are configuration/geometry evidence only. Do not assume stock
+firmware ever activated the path, or that IPQ5332 supports it.
