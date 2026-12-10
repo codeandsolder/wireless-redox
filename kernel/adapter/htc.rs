@@ -14,6 +14,7 @@ use core::{
 use kernel::{
     prelude::*,
     sync::{Arc, lock::Lock},
+    workqueue::{DelayedWork, WorkItem},
 };
 use wireless_ath12k::{
     ce_owner::{self, CpuReceived, HtcSend, Identity},
@@ -35,11 +36,16 @@ use super::{
 #[path = "management.rs"]
 pub(crate) mod management;
 
+#[path = "htc/deferred.rs"]
+mod deferred;
+
 /// The protocol dispatcher owns WMI/HTT state and any asynchronous recovery
 /// work. It must not synchronously join CE work or destroy the HIF from a
-/// callback. Callbacks must not acquire the HIF owner, WLFW group mutex,
-/// RTNL, wiphy or monitor endpoint locks; enqueue work to progress startup
-/// or recovery. Fault notification may occur
+/// callback. Ordered ingress delivery and management retirement run in
+/// process context outside HIF and may join shared upper-layer receipts.
+/// They must not acquire HIF, WLFW group, RTNL, wiphy or monitor endpoint
+/// locks or wait for another event on the same queue; enqueue work for
+/// those operations. Fault notification may occur
 /// in hard IRQ context and must be
 /// nonblocking, including if publication still holds the transport lock.
 pub(crate) trait Protocol: Send + Sync + 'static {
@@ -51,10 +57,11 @@ pub(crate) trait Protocol: Send + Sync + 'static {
     /// It must not acquire HIF, WLFW group, RTNL, wiphy or monitor locks,
     /// including in any callback or synchronous shutdown method.
     fn datapath_sink(&self, boot: BootIdentity) -> Result<Self::Sink>;
-    /// Dispatch original ingress synchronously. For Radar, close affected
-    /// RF admission before returning and schedule physical shutdown and
-    /// durable journal work outside the ingress lock. No CAC credit follows
-    /// from this unsequenced observation.
+    /// Dispatch original ingress on the ordered process worker. For Radar the transport
+    /// has already gated new RF publication. Retain the exact receipt and
+    /// enqueue the original RF owner's exclusion, producer-stop and journal
+    /// work. Complete the receipt only after those operations succeed.
+    /// No CAC credit follows from the observation.
     fn receive(&self, boot: BootIdentity, event: Event, packet: CpuPacket);
     /// Original independent management MPDU after its terminal event or
     /// fenced recovery. The packet is CPU-owned; never reenter HIF.
@@ -74,6 +81,7 @@ pub(crate) enum Fault {
         reason: service::Fault,
     },
     Ingress(htc_ingress::Error),
+    DeliveryOverflow,
     Timeout(ControlTicket),
     ScanTimeout(scan::Identity),
     KeyFailed(wmi_key::Ticket),
@@ -169,9 +177,25 @@ struct Shared<P: Protocol> {
     #[pin]
     management: Lock<management::State, IrqSave>,
     #[pin]
+    delivery: Lock<deferred::Queue, IrqSave>,
+    #[pin]
+    delivery_work: DelayedWork<Self>,
+    #[pin]
     wake: Lock<Option<Arc<dyn super::wlfw_group::Kick>>, IrqSave>,
     #[pin]
     monitor_wake: Lock<MonitorWake, IrqSave>,
+}
+
+kernel::impl_has_delayed_work! {
+    impl{P: Protocol} HasDelayedWork<Shared<P>> for Shared<P> { self.delivery_work }
+}
+
+impl<P: Protocol> WorkItem for Shared<P> {
+    type Pointer = Arc<Self>;
+
+    fn run(this: Arc<Self>) {
+        Controller { shared: this }.drain_delivery();
+    }
 }
 
 /// One shared ingress controller per physical device boot. Clones refer
@@ -195,6 +219,8 @@ impl<P: Protocol> Clone for Controller<P> {
 }
 
 impl<P: Protocol> Controller<P> {
+    // Keep controller allocations out of the HIF startup state frame.
+    #[inline(never)]
     pub(crate) fn new(
         boot: BootIdentity,
         device: DeviceRef,
@@ -208,6 +234,7 @@ impl<P: Protocol> Controller<P> {
         let storage = KBox::new_uninit(GFP_KERNEL)?.write(transport::TransportSlot::EMPTY);
         let ingress = Ingress::new(boot, storage).map_err(|_| EINVAL)?;
         let management = management::State::new()?;
+        let delivery = deferred::allocate()?;
         let shared = Arc::pin_init(
             pin_init!(Shared {
                 boot,
@@ -220,6 +247,8 @@ impl<P: Protocol> Controller<P> {
                 monitor_wake <- Lock::new(MonitorWake { serial: 0, worker: None },
                     kernel::c_str!("ath12k-htc-monitor-wake"), kernel::static_lock_class!()),
                 management <- Lock::new(management, kernel::c_str!("wireless-redox-mgmt-tx"), kernel::static_lock_class!()),
+                delivery <- Lock::new(delivery, kernel::c_str!("wireless-redox-htc-delivery"), kernel::static_lock_class!()),
+                delivery_work <- kernel::new_delayed_work!("ath12k-htc-delivery"),
                 ingress <- Lock::new(
                     ingress,
                     kernel::c_str!("wireless-redox-htc-ingress"),
@@ -873,6 +902,39 @@ impl<P: Protocol> Controller<P> {
         let mut ingress = self.shared.ingress.lock();
         self.admission()?;
         Ok(project(ingress.transport_mut()?.programmed_rules(program)))
+    }
+
+    /// Read the exact current programmed policy under the original ingress
+    /// lock; a new rule event invalidates this before upper callbacks run.
+    pub(crate) fn regulatory_current(&self, identity: regulatory::ProgramIdentity) -> bool {
+        let mut ingress = self.shared.ingress.lock();
+        self.admission().is_ok()
+            && ingress
+                .transport_mut()
+                .is_ok_and(|transport| transport.regulatory_current(identity))
+    }
+
+    /// Query the exact programmed domain and ingress radar gate together.
+    pub(crate) fn rf_current(&self, identity: regulatory::ProgramIdentity) -> bool {
+        let mut ingress = self.shared.ingress.lock();
+        self.admission().is_ok()
+            && ingress.transport_mut().is_ok_and(|transport| {
+                transport.regulatory_current(identity) && !transport.radar_pending()
+            })
+    }
+
+    /// Acknowledge one original delivered radar event after the actual
+    /// regulatory owner completed exclusion, producer stop and durability.
+    pub(crate) fn complete_radar(
+        &self,
+        receipt: wireless_ath12k::wmi_dfs::Receipt,
+    ) -> core::result::Result<(), htc_ingress::Error> {
+        let mut ingress = self.shared.ingress.lock();
+        self.admission()?;
+        ingress
+            .transport_mut()?
+            .complete_radar(receipt)
+            .map_err(htc_ingress::Error::Transport)
     }
 
     pub(crate) fn regulatory_programmed(&self) -> core::result::Result<bool, htc_ingress::Error> {
@@ -1596,94 +1658,7 @@ impl<P: Protocol> Controller<P> {
 
 impl<P: Protocol> service::Handler for Controller<P> {
     fn receive(&self, packet: CpuReceived<CpuPacket>) -> Option<u8> {
-        let received = self.shared.peers.with_peers(|peers| {
-            let mut ingress = self.shared.ingress.lock();
-            if self.admission().is_err() {
-                return Err(packet);
-            }
-            let received = ingress.receive(packet, CpuPacket::bytes, peers);
-            let terminal = ingress.is_closed();
-            let management = match received.result {
-                Ok(Event::ManagementTx { completion, .. }) => {
-                    Some(self.complete_management(completion))
-                }
-                _ => None,
-            };
-            Ok((received, terminal, management))
-        });
-        let (received, terminal, management) = match received {
-            Ok(received) => received,
-            Err(packet) => {
-                drop(packet);
-                return None;
-            }
-        };
-        match received.result {
-            Ok(event) => {
-                let poll = match event {
-                    Event::Service { poll_tx_pipe, .. }
-                    | Event::Key { poll_tx_pipe, .. }
-                    | Event::ManagementRx { poll_tx_pipe, .. }
-                    | Event::ManagementTx { poll_tx_pipe, .. }
-                    | Event::BeaconStatus { poll_tx_pipe, .. }
-                    | Event::Radar { poll_tx_pipe, .. }
-                    | Event::Scan { poll_tx_pipe, .. }
-                    | Event::Vdev { poll_tx_pipe, .. }
-                    | Event::Regulatory { poll_tx_pipe, .. } => Some(poll_tx_pipe),
-                    Event::Peer { poll_tx_pipe, .. } => poll_tx_pipe,
-                    _ => None,
-                };
-                if let Some(retired) = management {
-                    drop(received.owner);
-                    self.deliver_management(retired);
-                    return poll;
-                }
-                let wake = Self::startup_event(event, &received.owner);
-                self.shared
-                    .protocol
-                    .receive(self.shared.boot, event, received.owner);
-                if wake {
-                    self.kick();
-                }
-                if matches!(
-                    event,
-                    Event::Vdev { .. }
-                        | Event::Scan { .. }
-                        | Event::Regulatory { .. }
-                        | Event::Credits
-                ) {
-                    self.kick_monitor();
-                }
-                if let Event::Key { receipt, .. } = event
-                    && receipt.outcome() == Some(wireless_mac80211::rx_security::Outcome::Unknown)
-                {
-                    self.report_fault(Fault::KeyFailed(receipt.ticket()));
-                }
-                if let Event::Vdev { receipt, .. } = event
-                    && matches!(receipt.completion, vdev::Completion::StartFailed(_))
-                {
-                    self.report_fault(Fault::VdevFailed(receipt));
-                }
-                if let Event::Peer {
-                    receipt: peer::Receipt::Unmapped(unmap),
-                    ..
-                } = event
-                    && unmap.recovery_required
-                {
-                    self.report_fault(Fault::PeerLost(unmap));
-                }
-                poll
-            }
-            Err(reason) => {
-                drop(received.owner);
-                if terminal {
-                    self.report_fault(Fault::Ingress(reason));
-                } else {
-                    self.shared.protocol.rejected(self.shared.boot, reason);
-                }
-                None
-            }
-        }
+        self.enqueue_receive(packet)
     }
 
     fn fault(&self, pipe: Option<Identity>, reason: service::Fault) {

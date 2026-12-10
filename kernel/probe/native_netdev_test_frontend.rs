@@ -66,7 +66,8 @@ impl ProfileSource for Profile {
     }
 }
 
-type Core = production_core::Core<Profile, Device, Device>;
+type Core =
+    production_core::Core<Profile, Device, wireless_cfg80211::runtime::production::NoGlobal>;
 
 pub(super) struct Tx;
 // SAFETY: fixture cannot activate or publish a packet. No worker calls

@@ -2,7 +2,7 @@
 //! Exclusive Wave 7 platform register and clock acquisition.
 //! All acquired resources survive partial startup until group retirement.
 
-use core::{mem::ManuallyDrop, ptr::NonNull};
+use core::{mem::ManuallyDrop, num::NonZeroU32, ptr::NonNull};
 use kernel::{
     bindings,
     device::{Bound, Device},
@@ -24,6 +24,13 @@ use super::{
     mmio_region::{MappingOwner, MmioRegion},
     streaming::DeviceRef,
 };
+
+/// Module-wide immutable asynchronous startup policy. Reject zero before
+/// the group owns any published firmware, ring or callback.
+pub(super) fn startup_wait_ms() -> Result<NonZeroU32> {
+    // SAFETY: reads the module parameter, immutable after module load.
+    NonZeroU32::new(unsafe { wireless_redox_startup_wait_ms() }).ok_or(EINVAL)
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -60,6 +67,7 @@ struct RawInfo {
 }
 
 unsafe extern "C" {
+    fn wireless_redox_startup_wait_ms() -> u32;
     fn wireless_redox_platform_info(device: *mut c_void, info: *mut RawInfo) -> c_int;
     fn wireless_redox_platform_dma_mask(device: *mut c_void) -> c_int;
     fn wireless_redox_platform_xo_get(device: *mut c_void, handle: *mut *mut c_void) -> c_int;
@@ -224,12 +232,17 @@ impl Prepared {
         self.0.chip
     }
 
+    pub(super) const fn fixed(&self) -> Fixed {
+        self.0.fixed
+    }
+
     pub(super) fn device(&self) -> &DeviceRef {
         &self.0.device
     }
 
     /// Share private resources before any firmware or socket publication.
     /// Last-owner drop still rolls back this unpublished acquisition.
+    #[inline(never)]
     pub(crate) fn share_private(self) -> Result<Owner> {
         let shared = Arc::pin_init(
             pin_init!(Shared {
@@ -449,6 +462,21 @@ impl Owner {
                 return Err(EBUSY);
             }
             armed.1 = Retention::Exposed;
+            Ok(())
+        })
+    }
+
+    /// Return the original resource owner to private destruction.
+    /// # Safety
+    /// Firmware ingress never opened, no boot was attempted and the original
+    /// preboot callbacks have joined. The caller retains the group until
+    /// every member has completed this rollback.
+    pub(super) unsafe fn cancel_unbooted(&self) -> Result {
+        self.with(|armed| {
+            if armed.1 == Retention::Released || armed.0.memory.is_some() {
+                return Err(EBUSY);
+            }
+            armed.1 = Retention::Private;
             Ok(())
         })
     }

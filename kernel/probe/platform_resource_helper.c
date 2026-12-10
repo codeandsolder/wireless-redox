@@ -10,6 +10,21 @@
 #include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
 
+/* Only unsolicited startup indications and cross-member barriers use
+ * this budget. QMI transactions, HTC responses and refill retain their
+ * protocol-specific clocks. Read once before the original group starts.
+ */
+static unsigned int startup_wait_ms = 60000;
+module_param(startup_wait_ms, uint, 0444);
+MODULE_PARM_DESC(startup_wait_ms, "Asynchronous native startup wait per phase in milliseconds (nonzero)");
+
+u32 wireless_redox_startup_wait_ms(void);
+
+u32 wireless_redox_startup_wait_ms(void)
+{
+	return startup_wait_ms;
+}
+
 struct wireless_redox_range {
 	u64 base;
 	u64 bytes;
@@ -33,6 +48,24 @@ int wireless_redox_platform_xo_get(struct device *device, void **handle);
 void wireless_redox_platform_xo_put(void *handle);
 int wireless_redox_platform_claim(u64 base, u64 bytes);
 void wireless_redox_platform_release(u64 base, u64 bytes);
+
+int wireless_redox_wave7_board_id(struct device *device, u32 *board_id);
+
+int wireless_redox_wave7_board_id(struct device *device, u32 *board_id)
+{
+	struct device_node *node = device->of_node;
+	int count;
+
+	if (!dev_is_platform(device) || !node ||
+	    !of_machine_is_compatible("acer,wave7"))
+		return -ENODEV;
+	if (!of_property_present(node, "qcom,board_id"))
+		return -ENOENT;
+	count = of_property_count_u32_elems(node, "qcom,board_id");
+	if (count != 1)
+		return -EINVAL;
+	return of_property_read_u32(node, "qcom,board_id", board_id);
+}
 
 static int wireless_redox_platform_reservation(struct device_node *node,
 					       const char *name,
@@ -343,3 +376,32 @@ void wireless_redox_platform_module_release(void)
 {
 	module_put(THIS_MODULE);
 }
+
+#ifdef WIRELESS_REDOX_COLD_BOOT
+#include <linux/panic.h>
+
+int wireless_redox_coldboot_validate(void);
+
+int wireless_redox_coldboot_validate(void)
+{
+	struct device_node *chosen;
+	bool diagnostic;
+
+	if (IS_ENABLED(CONFIG_MODULE_UNLOAD) || IS_ENABLED(CONFIG_WATCHDOG) ||
+	    IS_ENABLED(CONFIG_MAGIC_SYSRQ) || IS_ENABLED(CONFIG_KEXEC_CORE) ||
+	    IS_ENABLED(CONFIG_CRASH_DUMP) || IS_ENABLED(CONFIG_OF_DYNAMIC) ||
+	    IS_ENABLED(CONFIG_DEBUG_FS) || READ_ONCE(panic_timeout) != 0 ||
+	    !of_machine_is_compatible("acer,wave7"))
+		return -EPERM;
+
+	chosen = of_find_node_by_path("/chosen");
+	if (!chosen)
+		return -ENODEV;
+	diagnostic = of_property_read_bool(chosen,
+					  "wireless-redox,coldboot-diagnostic");
+	of_node_put(chosen);
+
+	/* This marker is image identity, never a physical reset witness. */
+	return diagnostic ? 0 : -EPERM;
+}
+#endif

@@ -10,18 +10,21 @@ use kernel::{
     driver, of, platform,
     prelude::*,
     sync::{Arc, Mutex, lock::Lock},
+    types::Opaque,
     workqueue::{self, DelayedWork, WorkItem},
 };
 use wireless_ath12k::{
-    platform_group::{Binding, BindingPhase, Bindings, Topology},
-    platform_lifecycle::{Admission, Inventory, Phase},
+    platform_group::{Binding, BindingPhase, Bindings, BootProgress, Topology},
+    platform_lifecycle::{Admission, Inventory, MAX_DEVICES, Phase, StartupFailure},
     transport::BootIdentity,
 };
 
 use super::{
-    ath12k_platform::{Graph, PendingGroup, PreparedMember, ReadyGroup},
+    ath12k_platform::{Graph, PendingGroup, PreparedMember, ReadyGroup, probe_stage},
     irq_lock::{IrqSave, flush},
-    recovery, wlfw,
+    recovery,
+    streaming::DeviceRef,
+    wlfw,
 };
 
 unsafe extern "C" {
@@ -64,7 +67,13 @@ type Group<F> = recovery::Group<
 /// IRQ-safe original boot notification. The coordinator queues retirement,
 /// never joins the notifying WLFW, HIF or MAC worker inline.
 pub(crate) trait FaultSignal: Send + Sync {
+    /// This original member reached the real native runtime publication.
+    fn ready(&self, boot: BootIdentity);
     fn failed(&self, boot: BootIdentity);
+    /// The original epoch has an invariant failure for which automatic
+    /// successor preparation cannot establish correctness. Retire it
+    /// through the same physical barriers without restarting firmware.
+    fn halt(&self, boot: BootIdentity);
 }
 
 /// Supplies the concrete upper composition and physical fence backend.
@@ -75,35 +84,98 @@ pub(crate) trait FaultSignal: Send + Sync {
 /// such publication and retirement. Every asynchronous fault source must
 /// notify the supplied signal using its original boot. Its concrete
 /// platform fence must establish real DMA quiescence, not firmware OFF.
+/// The persistent owner must retain the original regulatory/DFS history
+/// (including deferred journal recovery), and any other non-reusable
+/// authority, across all successor preparations and failures. Upper drain
+/// must return those authorities to it before the old epoch is discarded.
+/// It must not retain boot-local callbacks or DMA ownership.
+/// A successor must reuse this authority, never initialize empty history.
 pub(crate) unsafe trait Frontend: Send + 'static {
     type Control: wlfw::Control;
     type Platform: recovery::Platform + Send + 'static;
     type Upper: recovery::GroupUpper + Send + 'static;
+    type Persistent: Send + 'static;
 
-    fn prepare(group: ReadyGroup, fault: Arc<dyn FaultSignal>) -> Result<Group<Self>>
+    /// A separately admitted diagnostic image never retires exposed DMA.
+    const COLD_BOOT_ONLY: bool;
+
+    /// Reject a topology outside this frontend's independently qualified
+    /// physical retirement domain, before acquiring any original member.
+    fn qualify_topology(topology: &Topology) -> Result;
+
+    /// Allocate the physical-group lifetime owner exactly once.
+    fn persistent(group: &ReadyGroup) -> Result<Self::Persistent>;
+
+    fn prepare(
+        group: ReadyGroup,
+        fault: Arc<dyn FaultSignal>,
+        persistent: &mut Self::Persistent,
+    ) -> Result<Group<Self>>
     where
         Self: Sized;
 }
 
 struct Gate {
     queue_open: bool,
-    invalidated: bool,
-    inventory: Option<Inventory>,
+    progress: Option<BootProgress>,
+    admission: Arc<Admission>,
+}
+
+impl Gate {
+    fn invalidated(&self) -> bool {
+        self.progress
+            .as_ref()
+            .is_some_and(BootProgress::invalidated)
+    }
+
+    fn restart_requested(&self) -> bool {
+        self.queue_open
+            && self
+                .progress
+                .as_ref()
+                .is_some_and(BootProgress::restart_allowed)
+    }
+
+    fn restart_allowed(&self) -> bool {
+        self.restart_requested() && self.admission.drained()
+    }
+
+    fn halt(&mut self) {
+        self.admission.close();
+        if let Some(progress) = &mut self.progress {
+            progress.halt();
+        }
+    }
 }
 
 struct State<F: Frontend> {
     bindings: Bindings,
     pending: Option<PendingGroup>,
+    bound: [Option<DeviceRef>; MAX_DEVICES],
     group: Option<KBox<Group<F>>>,
+    persistent: Option<F::Persistent>,
     retirement_attempted: bool,
 }
 
 impl<F: Frontend> State<F> {
     #[inline(never)]
-    fn prepare(&mut self, id: u8, fault: Arc<dyn FaultSignal>) -> Result {
+    fn prepare(
+        &mut self,
+        id: u8,
+        fault: Arc<dyn FaultSignal>,
+        admission: Arc<Admission>,
+    ) -> Result {
         let storage = KBox::new_uninit(GFP_KERNEL)?;
-        let ready = PendingGroup::seal(&mut self.pending, id)?;
-        self.group = Some(storage.write(F::prepare(ready, fault)?));
+        let ready = PendingGroup::seal(&mut self.pending, id, admission)?;
+        if self.persistent.is_none() {
+            self.persistent = Some(F::persistent(&ready)?);
+        }
+        let persistent = self.persistent.as_mut().ok_or(EINVAL)?;
+        let mut group = storage.write(F::prepare(ready, fault, persistent)?);
+        if F::COLD_BOOT_ONLY {
+            group.retain_until_power_loss().map_err(|_| EIO)?;
+        }
+        self.group = Some(group);
         Ok(())
     }
 
@@ -113,8 +185,24 @@ impl<F: Frontend> State<F> {
         if self.bindings.phase() != BindingPhase::Closing {
             return Ok(());
         }
+        if F::COLD_BOOT_ONLY {
+            return self.park_cold_boot();
+        }
         // Private assembly has never published anything.
         self.pending = None;
+        // Before firmware ingress opens, join only the original preboot
+        // registrations. No powered register access or physical proof is
+        // necessary. After activation use the complete physical barriers.
+        if let Some(group) = self.group.as_mut() {
+            match group.cancel_unbooted() {
+                Ok(true) => self.group = None,
+                Ok(false) => (),
+                Err(failure) => {
+                    pr_err!("ath12k preboot rollback failed: {:?}\n", failure);
+                    return Err(EIO);
+                }
+            }
+        }
         if let Some(group) = self.group.as_mut() {
             loop {
                 match group.advance() {
@@ -128,15 +216,97 @@ impl<F: Frontend> State<F> {
                 }
             }
         }
-        self.group = None;
+        // Keep the fully retired owner until we either derive its exact
+        // successor or decide to retire the Linux binding permanently.
         self.bindings.finish(false).map_err(|_| EIO)
+    }
+
+    /// Close and join original software producers, but never attempt
+    /// firmware shutdown, DMA drainage, release or a successor in this
+    /// diagnostic lifetime. Even incomplete retention stays in the registry.
+    fn park_cold_boot(&mut self) -> Result {
+        if let Some(group) = self.group.as_mut() {
+            if !group.is_private() {
+                loop {
+                    match group.advance() {
+                        Ok(Some(_)) => (),
+                        Ok(None) => break,
+                        Err(failure) => {
+                            pr_err!("ath12k cold-boot software park incomplete: {:?}\n", failure);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        self.bindings.finish(true).map_err(|_| EIO)?;
+        pr_err!("ath12k cold-boot epoch retained until full power removal\n");
+        Err(EBUSY)
+    }
+
+    /// Reacquire only original still-bound devices, after complete physical
+    /// retirement. Peer and persistent upper authorities survive; boot-local
+    /// owners are fresh.
+    #[inline(never)]
+    fn restart(&mut self) -> Result<Inventory> {
+        if F::COLD_BOOT_ONLY {
+            return Err(ENOTSUPP);
+        }
+        let (proof, peers) = {
+            let (proof, shared) = self
+                .group
+                .as_mut()
+                .ok_or(EINVAL)?
+                .restart()
+                .map_err(|_| EIO)?;
+            (proof, shared.peers().clone())
+        };
+        // The old resources have been released and callbacks joined before
+        // the cursor can issue this proof.
+        self.group = None;
+        peers.begin_restart(&proof).map_err(|_| EIO)?;
+        let mut pending = None;
+        let mut replacements = [None; MAX_DEVICES];
+        for (index, boot) in proof.next().boots().iter().copied().enumerate() {
+            let Some(boot) = boot else {
+                continue;
+            };
+            let device = self.bound[index].as_ref().ok_or(EINVAL)?;
+            // SAFETY: the original Linux probe lease is retained, and
+            // unbind closes the queue and synchronously joins this worker
+            // before Linux removes the bound DMA configuration. Complete
+            // retirement above released every previous mapping.
+            let bound = unsafe { device.device().as_bound() };
+            // SAFETY: the state lock serializes reacquisition of this exact
+            // group with all original Linux callbacks.
+            let mut input = Some(unsafe { PreparedMember::acquire(bound, boot) }?);
+            let member = input.as_ref().ok_or(EINVAL)?;
+            if member.topology() != self.bindings.topology()
+                || member.topology().slot(member.binding().node) != Some(index)
+            {
+                return Err(EINVAL);
+            }
+            replacements[index] = Some(member.binding());
+            if let Some(group) = pending.as_mut() {
+                PendingGroup::admit(group, &mut input)?;
+            } else {
+                pending = Some(PendingGroup::new(&mut input, Some(peers.clone()))?);
+            }
+        }
+        // No publication is possible yet. Commit the successor only when
+        // the complete private candidate and all original leases match.
+        self.bindings
+            .restart(&proof, &replacements)
+            .map_err(|_| EIO)?;
+        self.pending = pending;
+        self.retirement_attempted = false;
+        Ok(*proof.next())
     }
 }
 
 #[pin_data]
 struct Worker<F: Frontend> {
     id: u8,
-    admission: Admission,
     #[pin]
     gate: Lock<Gate, IrqSave>,
     #[pin]
@@ -154,40 +324,60 @@ kernel::impl_has_delayed_work! {
 struct Signal<F: Frontend>(Arc<Worker<F>>);
 
 impl<F: Frontend> FaultSignal for Signal<F> {
-    fn failed(&self, boot: BootIdentity) {
+    fn ready(&self, boot: BootIdentity) {
         let mut gate = self.0.gate.lock();
-        if !gate.queue_open
-            || gate.invalidated
-            || !gate
-                .inventory
-                .as_ref()
-                .is_some_and(|inventory| inventory.contains(boot))
+        if gate.queue_open
+            && gate.admission.is_open()
+            && let Some(progress) = gate.progress.as_mut()
         {
+            let _ = progress.ready(boot);
+        }
+    }
+
+    fn failed(&self, boot: BootIdentity) {
+        self.invalidate(boot, true);
+    }
+
+    fn halt(&self, boot: BootIdentity) {
+        self.invalidate(boot, false);
+    }
+}
+
+impl<F: Frontend> Signal<F> {
+    fn invalidate(&self, boot: BootIdentity, recover: bool) {
+        let mut gate = self.0.gate.lock();
+        if !gate.queue_open {
             return;
         }
-        self.0.admission.close();
-        gate.invalidated = true;
-        let _ = workqueue::system().enqueue_delayed::<Arc<Worker<F>>, 0>(self.0.clone(), 0);
+        let Some(progress) = gate.progress.as_mut() else {
+            return;
+        };
+        if progress.invalidate(boot, recover && !F::COLD_BOOT_ONLY) == Ok(true) {
+            gate.admission.close();
+            let _ = workqueue::system().enqueue_delayed::<Arc<Worker<F>>, 0>(self.0.clone(), 0);
+        }
     }
 }
 
 impl<F: Frontend> Worker<F> {
     fn new(id: u8, topology: Topology) -> Result<Arc<Self>> {
         let module = ModulePin::acquire()?;
+        let admission = Arc::new(Admission::new(), GFP_KERNEL)?;
         Arc::pin_init(
             pin_init!(Self {
                 id,
-                admission: Admission::new(),
                 gate <- Lock::new(Gate {
                     queue_open: true,
-                    invalidated: false,
-                    inventory: None,
+                    progress: None,
+                    admission,
                 }, kernel::c_str!("ath12k-platform-gate"), kernel::static_lock_class!()),
                 state <- kernel::new_mutex!(State {
                     bindings: Bindings::new(topology),
                     pending: None,
+                    bound: core::array::from_fn(|_| None),
                     group: None,
-                retirement_attempted: false,
+                    persistent: None,
+                    retirement_attempted: false,
                 }, "ath12k-platform-group"),
                 work <- kernel::new_delayed_work!("ath12k-platform-group-work"),
                 _module: module,
@@ -202,12 +392,19 @@ impl<F: Frontend> Worker<F> {
         acquire: &mut dyn FnMut() -> Result<KBox<PreparedMember>>,
     ) -> Result<Binding> {
         let mut state = this.state.lock();
-        let _activity = this.admission.enter().map_err(|_| EBUSY)?;
+        let admission = this.gate.lock().admission.clone();
+        let _activity = admission.enter().map_err(|_| EBUSY)?;
         if state.bindings.phase() != BindingPhase::Collecting {
             return Err(EBUSY);
         }
         let mut input = Some(acquire()?);
-        let binding = input.as_ref().ok_or(EINVAL)?.binding();
+        let member = input.as_ref().ok_or(EINVAL)?;
+        let binding = member.binding();
+        let slot = member.topology().slot(binding.node).ok_or(EINVAL)?;
+        if state.bound[slot].is_some() {
+            return Err(EBUSY);
+        }
+        let device = member.device().clone();
         // Stage callback admission without modifying the live callback
         // inventory. Commit only after the actual physical owner transfers.
         let mut callbacks = state.bindings.clone();
@@ -215,13 +412,21 @@ impl<F: Frontend> Worker<F> {
         if let Some(group) = state.pending.as_mut() {
             group.admit(&mut input)?;
         } else {
-            state.pending = Some(PendingGroup::new(&mut input)?);
+            state.pending = Some(PendingGroup::new(&mut input, None)?);
         }
+        state.bound[slot] = Some(device);
         state.bindings = callbacks;
+        pr_info!(
+            "Wave7 native binding: boot={:?} group={} slot={} complete={}\n",
+            binding.boot,
+            this.id,
+            slot,
+            inventory.is_some()
+        );
         if let Some(inventory) = inventory {
             let mut gate = this.gate.lock();
-            gate.inventory = Some(inventory);
-            if gate.queue_open && !gate.invalidated {
+            gate.progress = Some(BootProgress::new(inventory));
+            if gate.queue_open && !gate.invalidated() {
                 let _ = workqueue::system().enqueue_delayed::<Arc<Self>, 0>(this.clone(), 0);
             }
         }
@@ -231,8 +436,7 @@ impl<F: Frontend> Worker<F> {
     fn close_queue(&self) {
         {
             let mut gate = self.gate.lock();
-            self.admission.close();
-            gate.invalidated = true;
+            gate.halt();
             gate.queue_open = false;
         }
         // No new work can queue. Never hold a state or registry mutex
@@ -257,11 +461,67 @@ impl<F: Frontend> Worker<F> {
                 pr_err!("ath12k group permanently quarantined\n");
             }
         }
+        if state.bindings.phase() == BindingPhase::Retired {
+            state.group = None;
+        }
+        let slot = state.bindings.topology().slot(binding.node);
         if state.bindings.detach(binding).is_err() {
             pr_err!("ath12k invalid platform detach transition\n");
             return false;
         }
+        if let Some(slot) = slot {
+            state.bound[slot] = None;
+        }
         state.bindings.reapable()
+    }
+
+    #[inline(never)]
+    fn startup(this: &Arc<Self>, state: &mut State<F>) -> Result {
+        let admission = this.gate.lock().admission.clone();
+        let fault: Arc<dyn FaultSignal> = Arc::new(Signal(this.clone()), GFP_KERNEL)?;
+        state.prepare(this.id, fault, admission.clone())?;
+        if !admission.is_open() {
+            state.group = None;
+            return Err(EBUSY);
+        }
+        match state.group.as_mut().ok_or(EIO)?.start_once(&admission) {
+            Ok(()) => (),
+            // Closing the original admission can interrupt the final
+            // startup handoff after every member has already published
+            // its runtime. Only a correlated fully-ready fault can
+            // request recovery in this case. A real device/backend
+            // startup failure remains terminal.
+            Err(StartupFailure::Admission(_)) if this.gate.lock().restart_requested() => (),
+            Err(failure) => {
+                pr_err!("ath12k group startup failed: {:?}\n", failure);
+                return Err(EIO);
+            }
+        }
+        // The asynchronous original group may already have reached
+        // runtime and reported a fault before startup returns. Record the
+        // successful handoff without overwriting its correlated recovery
+        // intent; the same worker will retire it below.
+        state.bindings.running().map_err(|_| EIO)
+    }
+
+    #[inline(never)]
+    fn restart(this: &Arc<Self>, state: &mut State<F>) -> Result {
+        let admission = Arc::new(Admission::new(), GFP_KERNEL)?;
+        let inventory = state.restart()?;
+        let mut gate = this.gate.lock();
+        if !gate.restart_allowed() {
+            // Unbind or a terminal original fault arrived during private
+            // reacquisition. No new firmware owner was published. Drop
+            // the candidate without a second physical barrier.
+            drop(gate);
+            state.bindings.close();
+            state.retire()?;
+            return Err(EBUSY);
+        }
+        gate.progress = Some(BootProgress::new(inventory));
+        gate.admission = admission;
+        let _ = workqueue::system().enqueue_delayed::<Arc<Self>, 0>(this.clone(), 0);
+        Ok(())
     }
 }
 
@@ -270,46 +530,40 @@ impl<F: Frontend> WorkItem for Worker<F> {
 
     fn run(this: Arc<Self>) {
         let mut state = this.state.lock();
-        if state.bindings.phase() == BindingPhase::Starting && !this.gate.lock().invalidated {
-            let startup = (|| {
-                let fault: Arc<dyn FaultSignal> = Arc::new(Signal(this.clone()), GFP_KERNEL)?;
-                state.prepare(this.id, fault)?;
-                if this.gate.lock().invalidated {
-                    state.group = None;
-                    return Err(EBUSY);
-                }
-                state
-                    .group
-                    .as_mut()
-                    .ok_or(EIO)?
-                    .start_once(&this.admission)
-                    .map_err(|failure| {
-                        pr_err!("ath12k group startup failed: {:?}\n", failure);
-                        EIO
-                    })?;
-                let gate = this.gate.lock();
-                if gate.invalidated {
-                    return Err(EBUSY);
-                }
-                state.bindings.running().map_err(|_| EIO)
-            })();
-            if startup.is_err() {
-                let mut gate = this.gate.lock();
-                this.admission.close();
-                gate.invalidated = true;
-            }
+        let start = {
+            let gate = this.gate.lock();
+            gate.queue_open
+                && !gate.invalidated()
+                && state.bindings.phase() == BindingPhase::Starting
+        };
+        if start && let Err(error) = Self::startup(&this, &mut state) {
+            pr_err!("ath12k native startup failed: {:?}\n", error);
+            let mut gate = this.gate.lock();
+            gate.halt();
         }
         let retire = {
             let gate = this.gate.lock();
-            gate.queue_open && gate.invalidated && !state.retirement_attempted
+            gate.queue_open && gate.invalidated() && !state.retirement_attempted
         };
-        if retire {
-            // On a fault while still bound, retain a failed retirement
-            // for a final remove-time attempt. No asynchronous retry.
-            // Once unbind closes the queue, only that original callback
-            // may advance retirement while its DMA configuration is live.
-            let _ = state.retire();
+        if !retire {
+            return;
         }
+        // Keep any failed physical retirement intact for the original
+        // remove callback's final attempt. Never restart on uncertain DMA.
+        if state.retire().is_err() {
+            return;
+        }
+        let restart = {
+            let gate = this.gate.lock();
+            gate.restart_allowed()
+        };
+        if restart {
+            match Self::restart(&this, &mut state) {
+                Ok(()) => return,
+                Err(error) => pr_err!("ath12k successor preparation failed: {:?}\n", error),
+            }
+        }
+        state.group = None;
     }
 }
 
@@ -318,6 +572,7 @@ trait Entry: Send + Sync {
     fn topology(&self) -> &Topology;
     fn admit(&self, acquire: &mut dyn FnMut() -> Result<KBox<PreparedMember>>) -> Result<Binding>;
     fn detach(&self, binding: Binding, abandon: bool) -> bool;
+    fn refuse_remove(&self);
 }
 
 struct EntryOwner<F: Frontend> {
@@ -339,6 +594,14 @@ impl<F: Frontend> Entry for EntryOwner<F> {
     }
     fn detach(&self, binding: Binding, abandon: bool) -> bool {
         self.worker.detach(binding, abandon)
+    }
+    fn refuse_remove(&self) {
+        let mut gate = self.worker.gate.lock();
+        gate.halt();
+        if gate.queue_open {
+            let _ =
+                workqueue::system().enqueue_delayed::<Arc<Worker<F>>, 0>(self.worker.clone(), 0);
+        }
     }
 }
 
@@ -463,13 +726,27 @@ impl<F: Frontend> platform::Driver for Driver<F> {
         )?;
         let device: &Device<Core> = pdev.as_ref();
         let bound: &Device<Bound> = device;
-        let graph = Graph::discover(bound)?;
-        let lease = admit::<F>(graph, bound, next_boot()?)?;
+        let graph = probe_stage(bound, "physical topology", Graph::discover(bound))?;
+        probe_stage(
+            bound,
+            "topology qualification",
+            F::qualify_topology(graph.topology()),
+        )?;
+        let boot = probe_stage(bound, "boot identity", next_boot())?;
+        let lease = probe_stage(bound, "group admission", admit::<F>(graph, bound, boot))?;
         *driver.lease.lock() = Some(lease);
         Ok(driver)
     }
 
     fn unbind(_pdev: &platform::Device<Core>, this: Pin<&Self>) {
+        if F::COLD_BOOT_ONLY {
+            // Linux would tear down devres and the DMA configuration after
+            // this callback returned. Do not return or consume the lease.
+            if let Some(lease) = this.lease.lock().as_ref() {
+                lease.entry.refuse_remove();
+            }
+            park_remove();
+        }
         let lease = this.lease.lock().take();
         if let Some(lease) = lease {
             lease.detach(false);
@@ -482,21 +759,62 @@ impl<F: Frontend> PinnedDrop for Driver<F> {
     fn drop(self: Pin<&mut Self>) {
         let lease = self.lease.lock().take();
         if let Some(lease) = lease {
+            if F::COLD_BOOT_ONLY {
+                lease.entry.refuse_remove();
+                core::mem::forget(lease);
+                park_remove();
+            }
             pr_err!("ath12k platform drvdata dropped without unbind\n");
             lease.detach(true);
         }
     }
 }
 
+/// An unexpected remove cannot be acknowledged by a diagnostic image.
+fn park_remove() -> ! {
+    pr_err!("ath12k cold-boot removal prohibited; full power removal required\n");
+    loop {
+        kernel::time::delay::fsleep(kernel::time::Delta::from_secs(1));
+    }
+}
+
+/// Preserve Linux's actual platform adapter and callbacks. The diagnostic
+/// registration suppresses sysfs bind/unbind before it becomes visible.
+pub(crate) struct Adapter<F: Frontend>(PhantomData<F>);
+
+// SAFETY: exactly the same pinned platform_driver is registered/unregistered
+// by the kernel platform adapter; only its pre-registration policy differs.
+unsafe impl<F: Frontend> driver::RegistrationOps for Adapter<F> {
+    type RegType = kernel::bindings::platform_driver;
+
+    unsafe fn register(
+        reg: &Opaque<Self::RegType>,
+        name: &'static CStr,
+        module: &'static ThisModule,
+    ) -> Result {
+        // SAFETY: registration owns the initialized, private driver object.
+        unsafe {
+            (*reg.get()).driver.suppress_bind_attrs = F::COLD_BOOT_ONLY;
+            <platform::Adapter<Driver<F>> as driver::RegistrationOps>::register(reg, name, module)
+        }
+    }
+
+    unsafe fn unregister(reg: &Opaque<Self::RegType>) {
+        // SAFETY: same object successfully registered by the adapter.
+        unsafe { <platform::Adapter<Driver<F>> as driver::RegistrationOps>::unregister(reg) }
+    }
+}
+
 /// Register the real Linux platform entry. The concrete production module
-/// must supply a qualified upper and physical fence, never a diagnostic.
+/// supplies either a qualified physical fence or an explicitly cold-boot
+/// lifetime whose exposed owners cannot be retired.
 ///
 /// # Safety
 /// Called once per module lifetime before any platform callback.
 pub(crate) unsafe fn register<F: Frontend>(
     name: &'static CStr,
     module: &'static ThisModule,
-) -> Result<Pin<KBox<driver::Registration<platform::Adapter<Driver<F>>>>>> {
+) -> Result<Pin<KBox<driver::Registration<Adapter<F>>>>> {
     // SAFETY: caller ensures unique initialization.
     unsafe { GROUPS.init() };
     Ok(KBox::pin_init(
