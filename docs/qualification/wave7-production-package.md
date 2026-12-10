@@ -1556,3 +1556,64 @@ ordinary-kernel-payload.tsv, inventory-payload-regression.log and
 regdb-diagnostic-anchors.log in the diagnostic admission directory.
 This is package/provenance qualification, not an emitted diagnostic FIT
 or physical radio result.
+
+### Dedicated diagnostic ABI and package build (2026-12-10, 15:29 Warsaw)
+
+The agreed #355 source is the immutable diagnostic integration commit
+b422395bd852a0e9b4f8d5a0b23038598c2d281f, not a production pin or a
+moving integration branch. GitHub codeload archive and actual Git tree
+(contents, modes, links) match; SHA256
+c9c13c4c31b4fc5135bbcc54a7930b590be68a8273f51b6ca348e71d427b908d.
+The standard DFS cargo vendor archive SHA256 is
+cdd7542f13678173a04bb73581ffc5a798980e507741da57f0f3b2e61a912224.
+An independent archive comparison verified 1164 original paths/modes,
+exact offline Cargo configuration, and all 452 locked libc 0.2.191
+dependency files. The actual signed DFS and base-files APKs passed
+extraction and exact boot-policy source checks.
+
+OpenWrt diagnostic branch ae5aaf09f25d8caf7c4d3061e84be45a2e916dff
+matches the actual driver admission (chosen diagnostic boolean,
+DEBUG_FS/KEXEC_CORE disabled, immutable kernel config, read-only
+sysfs mounts/superblocks, no debugfs/tracefs). Both DTBs passed,
+including rejection of missing or nonboolean identity. Fixed both
+package metadata records to depend on shared source.mk; actual
+pin-touch invalidation passed. The first private build resolved the
+wrong SDK tuple and OpenWrt KERNEL_DEBUG_FS overrode the target
+fragment; stopped that attempt and removed its private wrong-tuple
+outputs. Corrected real defconfig and normalized Linux config pass.
+
+The resumed dedicated kernel build (original one-hour managed-cache
+job timed out, resumed 14:55 with -j16) completed at 15:22. Exact
+OpenWrt ABI 4b259bfa0f6cca236dfb2f9fce39e341, distinct from normal
+production 99023198c9b18a01a96efe13a5b7d7e7. Actual dedicated native
+Kbuild prelink completed (job_17acb6572145, 666.38 s) with all
+original C helpers and 2845 Rust stack frames, maximum 2032 bytes
+against 2048. Composite ELF AArch64 REL SHA256
+9815ca9ffc03e10050b3d8961eafa725d5dcac5839b2f81cf2afa327792fe4ce.
+327 undefined imports before modpost; all except Kbuild-generated
+__this_module occur in the final 10600 unique kernel export names.
+No unresolved internal wireless_redox_* imports. Config, auto.conf,
+autoconf.h and kernel.rmeta SHA256s unchanged throughout prelink.
+
+Both acceptance paths now verify every installed signed kmod's exact
+kernel APK dependency (including built-in providers with no module
+ELF) and all actual module/metadata payload bytes against signed
+package records, not only the APK database and ELF imports. Real
+seven-APK fixture and all 128 existing normal root identities,
+dependencies and 62 module/metadata files passed. Reusable actual
+linked-module build-ID/selection regression ba071899 passed against
+the original external Kbuild module, including stale note, changed
+note, extra/wrong/missing composite and relative/absolute paths.
+
+Evidence in admissions/wave7-coldboot-image-20261210. Original
+kernel and prelink jobs completed; post-kernel packaging
+job_9797a387e08c now rebuilds every kernel-dependent package, compiles
+actual native APK and installs/signature/ABI/payload checks the
+complete root under post-kernel.lock. Dependent job_277267a81bb4
+runs finish-image.sh only after exact root receipt, invokes actual
+OpenWrt RAM FIT recipe and final gate, verifies #404 FIT memory
+layout and produces physical-handoff. Both scripts are retained in
+the evidence directory. No final APK, root or FIT success inferred
+from the prelink; no hardware exposed. Normal production six ABI
+hashes still pass. No compiler cache bypass, production source
+repin, warm reset, or unqualified DMA fence.
