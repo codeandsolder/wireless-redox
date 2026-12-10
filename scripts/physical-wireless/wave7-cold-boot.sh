@@ -381,13 +381,16 @@ OBS
     reject bash "$remote" coldboot-dt-test "$tmp/dt"
 
     cat >"$tmp/mountinfo" <<'MOUNTS'
-10 1 0:4 / /sys ro,nosuid,nodev,noexec,relatime - sysfs sysfs rw
-11 1 0:4 /devices /alias ro,nosuid shared:2 - sysfs sysfs rw
+10 1 0:4 / /sys ro,nosuid,nodev,noexec,relatime - sysfs sysfs ro
+11 1 0:4 /devices /alias ro,nosuid shared:2 - sysfs sysfs ro
 12 10 0:5 / /sys/fs/cgroup rw - cgroup2 cgroup rw
 MOUNTS
     bash "$remote" coldboot-mount-test "$tmp/mountinfo"
     cp "$tmp/mountinfo" "$tmp/mountinfo.good"
-    for x in '13 1 0:4 /devices /other rw - sysfs sysfs rw' \
+    for x in '13 1 0:4 /devices /other rw - sysfs sysfs ro' \
+        '13 1 0:4 /devices /other ro - sysfs sysfs rw' \
+        '13 1 0:6 / /elsewhere ro - tracefs tracefs ro' \
+        '13 1 0:4 /devices /sys ro - sysfs sysfs ro' \
         '13 1 0:6 / /elsewhere ro - debugfs debugfs rw' \
         '13 1 0:6 / /sys ro - tmpfs tmpfs ro'; do
         cp "$tmp/mountinfo.good" "$tmp/mountinfo"

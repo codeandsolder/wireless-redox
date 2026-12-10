@@ -105,8 +105,10 @@ the one-shot startup, after the image's offline preflight completes:
 
 The physical operator must remount /sys read-only before observing or
 exposing the diagnostic driver (in the actual startup mount namespace).
-All sysfs aliases must have read-only VFS mount options, with exactly
-one complete sysfs at /sys and no debugfs mount anywhere. The observer
+All sysfs aliases must have read-only VFS and superblock options, with
+exactly one complete, unshadowed sysfs at /sys and no debugfs or tracefs
+mount anywhere. The observer also calls the exact image's shared mount
+admission function. The observer
 checks this before and after each observation, including traffic identity.
 The shared image admission must enforce the same policy immediately
 before the single exposure; observation does not authorize later

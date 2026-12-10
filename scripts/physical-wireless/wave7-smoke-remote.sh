@@ -631,21 +631,23 @@ coldboot_reboot_policy() (
     printf 'linux_reboot_policy=observed-disabled\n'
 )
 
-# Check every sysfs alias using VFS mount options, not superblock options.
+# Verify immutable diagnostic intent independently of command line.
 coldboot_dt_policy() {
     local property="$1/chosen/wireless-redox,coldboot-diagnostic"
     [ -f "$property" ] && [ ! -L "$property" ] && [ ! -s "$property" ]
 }
 
+# Require all sysfs VFS mounts and superblocks to be read-only.
 coldboot_mount_policy() {
     awk '
+      function readonly(options) {return ("," options ",") ~ /,ro,/}
       {
         separator=0
         for(i=7;i<=NF;i++) if($i=="-") {separator=i; break}
         if(!separator || separator+3!=NF) {bad=1; next}
         type=$(separator+1)
-        if(type=="debugfs") bad=1
-        if(type=="sysfs" && $6 !~ /(^|,)ro(,|$)/) bad=1
+        if(type=="debugfs" || type=="tracefs") bad=1
+        if(type=="sysfs" && (!readonly($6) || !readonly($(separator+3)))) bad=1
         if($5=="/sys") {
           root++
           if(type!="sysfs" || $4!="/") bad=1
@@ -732,13 +734,15 @@ coldboot_snapshot() (
     fi
     coldboot_reboot_policy /sys /proc /dev || return 1
     coldboot_mount_policy /proc/self/mountinfo ||
-        die 'diagnostic sysfs is not exclusively read-only or debugfs is mounted'
+        die 'diagnostic sysfs is not exclusively read-only or debug/tracefs is mounted'
     # The exact verified image owns the original DT phandle, exclusive
     # module, no-autoload, wiphy and RF-pin checks. Do not substitute
     # the diagnostic observer's inventory for that shared guard.
     # shellcheck source=/dev/null
     . /lib/functions/wave7-native-radio.sh
     marker=$(image_helper wave7_native_radio_marker) || return 1
+    image_helper wave7_native_coldboot_sysfs_readonly /proc/self/mountinfo ||
+        die 'shared image diagnostic mount policy rejected state'
     state=offline
     [ "$phase" != running ] || state=running
     image_helper wave7_native_radio_guard "$marker" /sys /etc "$state" ||
