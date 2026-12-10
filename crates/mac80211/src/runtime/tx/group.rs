@@ -4,8 +4,8 @@
 //! buffering remains with the original AP power-save arena.
 
 use super::{
-    Error, GroupSource, Intent, Packet, PortPolicy, Protection, Publication, Radio, Rejected, Reservation,
-    Reserved, Route, key::KeyAuthority,
+    Error, GroupSource, Intent, Packet, PortPolicy, Protection, Publication, Radio, Rejected,
+    Reservation, Reserved, Route, key::KeyAuthority,
 };
 use crate::{
     ap::{BeaconIdentity, GroupOwner, lifecycle::ApLink},
@@ -88,7 +88,9 @@ impl<K: KeyAuthority, C, T> Link<'_, K, C, T> {
             clear_control: false,
         };
         let epoch = crate::ap::port::group_epoch(
-            policy, self.keys, self.selected.map(|epoch| epoch.identity().index),
+            policy,
+            self.keys,
+            self.selected.map(|epoch| epoch.identity().index),
         )?;
         if epoch != self.selected {
             return Err(Error::Protection);

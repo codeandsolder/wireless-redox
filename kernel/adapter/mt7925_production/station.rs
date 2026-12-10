@@ -1300,6 +1300,10 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         match self.statuses.complete(completed) {
             Ok(Some(packet)) => {
                 if let Some((route, published)) = packet.terminal.ethernet() {
+                    let Ok(route) = route.station() else {
+                        self.faulted = Some(packet);
+                        return Joined::Fault;
+                    };
                     let stats = Self::find(&self.stations, route.source().connection.interface())
                         .ok()
                         .filter(|owner| owner.native.current() == Some(route.source().connection))

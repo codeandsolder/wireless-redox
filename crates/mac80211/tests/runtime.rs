@@ -819,14 +819,17 @@ fn closing_peer_drains_only_software_packets_and_retains_armed_owner() -> Test {
     let drained = check(queues.drain(&mut radio, &peer))?.ok_or("software packet")?;
     let (drained, terminal) = drained.retire();
     assert_eq!(drained.as_ptr(), queued_ptr);
-    assert_eq!(terminal.ethernet(), Some((control, false)));
+    assert_eq!(terminal.ethernet(), Some((control.erase(), false)));
     for (pointer, cookie) in netlink {
         let (skb, terminal) = check(queues.drain(&mut radio, &peer))?
             .ok_or("netlink owner")?
             .retire();
         assert_eq!(skb.as_ptr(), pointer);
         assert!(terminal.ethernet().is_none());
-        assert_eq!(terminal.status(), cookie.map(|c| (control, c, false)));
+        assert_eq!(
+            terminal.status(),
+            cookie.map(|c| (control.erase(), c, false))
+        );
     }
     assert!(check(queues.drain(&mut radio, &peer))?.is_none());
     assert_eq!(radio.pending_us(), pending);
@@ -840,7 +843,7 @@ fn closing_peer_drains_only_software_packets_and_retains_armed_owner() -> Test {
         .ok_or("other original packet")?;
     assert_eq!(returned.retire().0.as_ptr(), other_ptr);
     let terminal = check(radio.complete(published, Completion::Unmeasured, 6004))?;
-    assert_eq!(terminal.ethernet(), Some((control, true)));
+    assert_eq!(terminal.ethernet(), Some((control.erase(), true)));
     drop(physical_owner);
     assert_eq!(radio.pending_us(), 0);
     check(queues.retire(&mut radio, &peer))?;

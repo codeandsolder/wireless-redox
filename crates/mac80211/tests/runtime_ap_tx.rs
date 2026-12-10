@@ -753,3 +753,103 @@ fn firmware_group_cannot_survive_ap_restart_or_bypass_host_dtim() -> Test {
     check(radio.retire_group(&mut fresh))?;
     Ok(())
 }
+
+#[test]
+fn firmware_open_group_cannot_fall_back_to_cleartext_after_key_install() -> Test {
+    use wireless_mac80211::runtime::tx::{GroupSource, group};
+    let (mut ap, id) = ap()?;
+    let native = check(ap.link_mut(id))?;
+    let stop = check(native.stop())?;
+    check(native.publish(stop))?;
+    check(native.complete(stop, ApOutcome::Applied))?;
+    let start = check(native.start(Configuration {
+        channel: 36,
+        template: 1,
+        dtim_period: NonZeroU8::MIN,
+        beacon_owner: BeaconOwner::Firmware,
+        group_owner: GroupOwner::Firmware,
+    }))?;
+    check(native.publish(start))?;
+    check(native.complete(start, ApOutcome::Applied))?;
+    let source = GroupSource {
+        link: id,
+        peer: nz(99)?,
+        key_link: nz(100)?,
+    };
+    let mut radio = radio()?;
+    let mut group = check(radio.register_group(native, source, PORT.ethertype, false))?;
+    check(radio.populate_group(&mut group))?;
+    let mut keys = Keys::<[u8; 16]>::new(
+        Scope::Group {
+            peer: source.peer,
+            link: source.key_link,
+        },
+        false,
+    );
+    let mut original = packet(0x0800);
+    original[..6].fill(0xff);
+    let pointer = original.as_ptr();
+    let open = group::Link {
+        group: &group,
+        ap: native,
+        keys: &keys,
+        selected: None,
+    };
+    check(radio.enqueue_group(&open, original, header, 0))?;
+    let q = selected(&mut radio)?;
+    let (p, reservation) = check(radio.reserve_group(&open, q, |_| 100))?.into_parts();
+    let old = check(radio.prepare_group(&open, reservation))?;
+    assert_eq!(old.protection(), Protection::Clear);
+    let mut material = Some([7u8; 16]);
+    let Install::Program(op) =
+        check(keys.stage(1, Algorithm::Ccmp128, None, &mut material, &mut None))?
+    else {
+        return Err("group programming".into());
+    };
+    check(keys.finish_install(op, Outcome::Accepted))?;
+    let no_default = group::Link {
+        group: &group,
+        ap: native,
+        keys: &keys,
+        selected: None,
+    };
+    assert_eq!(radio.arm_group(&no_default, &old), Err(Error::Protection));
+    let mut second = packet(0x0800);
+    second[..6].fill(0xff);
+    let second_pointer = second.as_ptr();
+    let rejected = radio
+        .enqueue_group(&no_default, second, header, 1)
+        .err()
+        .ok_or("live key table accepted unprotected group packet")?;
+    assert_eq!(rejected.reason, Error::Protection);
+    assert_eq!(rejected.packet.as_ptr(), second_pointer);
+    let keyed = group::Link {
+        selected: keys.epoch(1),
+        ..no_default
+    };
+    assert_eq!(
+        radio.arm_group(&keyed, &old),
+        Err(Error::PublicationChanged)
+    );
+    check(radio.return_queue(q, 2))?;
+    assert!(check(radio.cancel(reservation, p, Cancel::Requeue, 3))?.is_none());
+    let q = selected(&mut radio)?;
+    let (p, reservation) = check(radio.reserve_group(&keyed, q, |_| 100))?.into_parts();
+    assert_eq!(p.as_ptr(), pointer);
+    let publication = check(radio.prepare_group(&keyed, reservation))?;
+    assert_eq!(
+        publication.protection(),
+        Protection::Hardware(keys.epoch(1).ok_or("key")?)
+    );
+    check(radio.arm_group(&keyed, &publication))?;
+    check(radio.return_queue(q, 4))?;
+    let terminal = check(radio.complete(publication.erase(), Completion::Unmeasured, 5))?;
+    assert_eq!(
+        terminal.ethernet(),
+        Some((publication.route().erase(), true))
+    );
+    check(radio.close_group(&mut group))?;
+    check(radio.retire_group(&mut group))?;
+    assert_eq!(radio.pending_us(), 0);
+    Ok(())
+}

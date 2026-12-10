@@ -173,11 +173,7 @@ unsafe impl Host for WitnessHost {
         Ok((Diagnostic, [Diagnostic, Diagnostic]))
     }
     fn family(&self) -> Result<Family<Self>> {
-        Ok(Family {
-            core: self.family.core.clone(),
-            publisher: self.family.publisher,
-            notifier: self.family.notifier.clone(),
-        })
+        Ok(self.family.clone())
     }
     fn initial(&mut self, _: &mut super::mt7925_driver::Live<'_, PciFrontend>) -> Result<Initial> {
         self.initial.take().ok_or(ENODEV)
