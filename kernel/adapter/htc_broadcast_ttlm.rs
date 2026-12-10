@@ -30,6 +30,16 @@ impl Pending {
 }
 
 impl<P: Protocol> Controller<P> {
+    /// Resolve the exact committed AP identity on its acknowledged radio.
+    pub(crate) fn broadcast_ttlm_identity(
+        &self,
+        target: transport::VifTarget,
+    ) -> core::result::Result<wireless_ath12k::broadcast_ttlm::RouteIdentity, PrepareError> {
+        let mut ingress = self.shared.ingress.lock();
+        self.admission()?;
+        Ok(ingress.transport_mut()?.broadcast_ttlm_identity(target)?)
+    }
+
     /// Capture the original ingress floor and acknowledged VDEV revision
     /// for this one member of the AP MLD before any send is reserved.
     pub(crate) fn arm_broadcast_ttlm(

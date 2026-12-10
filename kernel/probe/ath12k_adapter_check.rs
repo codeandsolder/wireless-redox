@@ -108,7 +108,6 @@ mod mu_edca_codegen {
         native::Failure::Feedback(error) => kernel::pr_err!("MU-EDCA feedback: {:?}\n", error),
         native::Failure::Ap(error) => kernel::pr_err!("MU-EDCA AP: {:?}\n", error),
     };
-
 }
 
 #[allow(dead_code, reason = "compile-only shared kernel crypto qualification")]
@@ -1007,6 +1006,65 @@ mod startup_codegen {
         &Controller,
         wireless_ath12k::wmi_echo::Ticket,
     ) -> core::result::Result<bool, htc_ingress::Error> = Controller::echo_timeout_if_pending;
+    mod broadcast_ttlm_codegen {
+        use super::super::{ath12k_production::broadcast_ttlm as native, htc};
+        use super::{ApAuthority, ApGrant, Live};
+        use wireless_ath12k::broadcast_ttlm::{Prepared, Request, Slot, Ticket};
+        use wireless_cfg80211::inventory::{Profile, Registry};
+        use wireless_mac80211::tid_link::Authority;
+        type Inventory<'a> = Registry<'a, Profile<'static>>;
+        #[used]
+        static CAPTURE: for<'a> fn(
+            &Live<'_>,
+            &mut ApAuthority<'_, '_, '_>,
+            native::Candidate<'a, ApGrant>,
+        ) -> Result<native::Member<'a>, native::Failure> = native::capture;
+        #[used]
+        static BEGIN: fn(
+            &mut Slot,
+            &Authority,
+            &Inventory<'_>,
+            Request<'_>,
+            &[native::Member<'_>],
+            &mut [u8],
+        ) -> Result<Prepared, native::Failure> = native::begin;
+        #[used]
+        static ARM: fn(
+            &Live<'_>,
+            &mut Slot,
+            Ticket,
+            &native::Member<'_>,
+        ) -> Result<(), native::Failure> = native::arm;
+        #[used]
+        static QUALIFY: fn(
+            &mut Slot,
+            Ticket,
+            &Authority,
+            &Inventory<'_>,
+            &[native::Member<'_>],
+        ) -> Result<(), native::Failure> = native::qualify;
+        #[used]
+        static PREPARE: fn(
+            &Live<'_>,
+            &mut Slot,
+            Ticket,
+            &Authority,
+            &Inventory<'_>,
+            &[native::Member<'_>],
+            &[u8],
+        ) -> Result<htc::broadcast_mapping::Pending, native::Failure> = native::prepare;
+        #[used]
+        static PUBLISH: fn(
+            &Live<'_>,
+            &mut Slot,
+            &mut Authority,
+            &Inventory<'_>,
+            Ticket,
+            &[native::Member<'_>],
+            &mut htc::broadcast_mapping::Pending,
+        ) -> Result<bool, native::Failure> = native::publish;
+    }
+
     #[used]
     static BROADCAST_TTLM_ARM: fn(
         &Controller,
