@@ -382,22 +382,6 @@ fn captured_scan_done_identifies_only_its_original_wire_request() -> Result<(), 
         owner.progress(&f.radio, 2),
         Progress::Scanning(first.ticket)
     );
-    assert_eq!(
-        check(owner.event(
-            EPOCH,
-            Event {
-                options: 4,
-                ..event(scan::EVENT, &CAPTURE_FIRST)
-            },
-            2
-        ))?
-        .immediate,
-        None
-    );
-    assert_eq!(
-        owner.progress(&f.radio, 2),
-        Progress::Scanning(first.ticket)
-    );
     let mut wrong_radio = CAPTURE_FIRST;
     wrong_radio[0] = 0x17;
     assert_eq!(
@@ -460,6 +444,52 @@ fn captured_scan_done_identifies_only_its_original_wire_request() -> Result<(), 
     assert_eq!(
         check(owner.release_after_fence(second.ticket))?,
         Termination::ScanComplete
+    );
+    Ok(())
+}
+
+#[test]
+fn legacy_event_cannot_complete_unified_scan() -> Result<(), String> {
+    let f = Fixture::new()?;
+    let channels = [f.permit(Band::Ghz5, 52, 52, Bandwidth::Mhz20, Usage::Listen)?];
+    let request = scan_request(&channels, &[]);
+    let mut owner = Owner::new(EPOCH);
+    let mut output = [0; 1024];
+    let start = check(owner.prepare_scan(
+        &f.registry,
+        &f.radio,
+        f.target(100),
+        &request,
+        0,
+        &mut output,
+    ))?;
+    check(owner.start_result(start.ticket, Outcome::Accepted))?;
+    let mut done = CAPTURE_FIRST;
+    done[0] = output[0];
+    let unified = event(scan::EVENT, &done);
+    assert_eq!(
+        check(owner.event(
+            EPOCH,
+            Event {
+                options: 4,
+                ..unified
+            },
+            1
+        ))?
+        .immediate,
+        None
+    );
+    assert_eq!(
+        owner.progress(&f.radio, 1),
+        Progress::Scanning(start.ticket)
+    );
+    assert_eq!(
+        check(owner.event(EPOCH, unified, 2))?.immediate,
+        Some(start.ticket)
+    );
+    assert_eq!(
+        owner.progress(&f.radio, 2),
+        Progress::Draining(start.ticket)
     );
     Ok(())
 }
