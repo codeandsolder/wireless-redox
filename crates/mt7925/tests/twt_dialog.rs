@@ -14,7 +14,10 @@ use wireless_mt7925::{
     session::Epoch,
     station::{Operation, Outcome, Registry},
     status::Station,
-    twt_dialog::{self, Binding, Control, Diagnostic, Error, Record, Target},
+    twt_dialog::{
+        self, Associated, Binding, Control, Diagnostic, Error, Prepared, Record, Target,
+        negotiation::{Dialog, Mode},
+    },
 };
 
 type TestResult<T = ()> = Result<T, String>;
@@ -96,13 +99,14 @@ fn install_interface(
     registry: &mut Registry,
     connection: Connection,
     state: BssState,
+    selectors: Selectors,
 ) -> TestResult<Station> {
     let station = checked(registry.reserve_interface())?;
     let ticket = checked(registry.begin(station, Operation::Install))?;
     let target = checked(registry.target(ticket))?;
     let mut dev = [0; 16];
     let mut bss = [0; 64];
-    let mut writer = checked(Bss::new(target, SELECTORS, &mut bss))?;
+    let mut writer = checked(Bss::new(target, selectors, &mut bss))?;
     checked(writer.basic(
         registry,
         BasicBss {
@@ -118,7 +122,7 @@ fn install_interface(
         },
     ))?;
     let requests = [
-        checked(control::device(target, SELECTORS, MAC, true, &mut dev))?,
+        checked(control::device(target, selectors, MAC, true, &mut dev))?,
         checked(writer.finish())?,
     ];
     let plan = checked(Plan::new(registry, ticket, &requests))?;
@@ -148,6 +152,7 @@ fn fixture() -> TestResult<(Registry, Station, Station, Authority<[Slot; 4]>)> {
         &mut registry,
         Connection::InfrastructureStation,
         BssState::Connected,
+        SELECTORS,
     )?;
     let peer = install_peer(&mut registry, interface, nz(14), 0, nz(13))?;
     let authority = checked(Authority::new(nz(100), HOST, [Slot::EMPTY; 4]))?;
@@ -175,6 +180,112 @@ fn setup(
         },
         nz(100),
     ))
+}
+
+const NEGOTIATION_TIME: Stamp = Stamp {
+    clock: HOST,
+    ticks: 10,
+};
+
+fn dialogue(
+    registry: &Registry,
+    peer: Station,
+    authority: &mut Authority<[Slot; 4]>,
+    binding: Binding,
+    ticket: twt::Ticket,
+    mode: Mode,
+) -> Result<(Associated, Dialog), Error> {
+    let (interface, _) = registry.interface(peer).map_err(|_| Error::Stale)?;
+    let (station, route) =
+        exchange::connected(registry, interface, peer).map_err(|_| Error::Stale)?;
+    let associated = Associated::new(registry, route, route.source().link(), &station, SCOPE)?;
+    let dialog = Dialog::new(&associated, binding, authority, registry, ticket, mode)?;
+    Ok((associated, dialog))
+}
+
+fn arm_dialog(
+    dialog: &mut Dialog,
+    associated: &Associated,
+    authority: &mut Authority<[Slot; 4]>,
+    registry: &Registry,
+) -> Result<(), Error> {
+    let mut bytes = [0; 24 + wire::SETUP_LEN];
+    dialog.write_frame(&mut bytes)?;
+    dialog.arm(associated, authority, registry, NEGOTIATION_TIME, &bytes)
+}
+
+struct NoBip;
+impl wireless_mac80211::bip::Crypto<()> for NoBip {
+    type Error = ();
+    fn tag(
+        &mut self,
+        _: wireless_mac80211::rx_security::BipAlgorithm,
+        (): &(),
+        _: wireless_mac80211::bip::Input<'_>,
+    ) -> Result<[u8; 16], ()> {
+        Err(())
+    }
+}
+
+fn admit_reply<'a>(
+    bytes: &'a [u8],
+    associated: &Associated,
+) -> Result<wireless_mac80211::pmf::Admitted<'a>, Error> {
+    use wireless_mac80211::{bip, pmf, rx_security};
+    let link = associated.route().source().link();
+    pmf::clear_or_bip(
+        bytes,
+        pmf::Peer::Known {
+            associated: true,
+            pmf: true,
+            pairwise_required: true,
+            beacon_required: false,
+            encrypted_association: false,
+        },
+        bip::Binding {
+            scope: rx_security::Scope::Group {
+                peer: link.peer,
+                link: link.lifetime,
+            },
+            transmitter: link.addresses.peer,
+            bssid: link.addresses.bssid,
+        },
+        None,
+        &mut NoBip,
+    )
+    .map_err(|_| Error::Wire)
+}
+
+fn receive_reply(
+    dialog: &mut Dialog,
+    associated: &Associated,
+    authority: &mut Authority<[Slot; 4]>,
+    registry: &Registry,
+    response: wire::Setup,
+) -> Result<Option<Prepared>, Error> {
+    let bytes = exchange::management_frame(13, &response.encode());
+    dialog.receive(
+        associated,
+        authority,
+        registry,
+        NEGOTIATION_TIME,
+        &admit_reply(&bytes, associated)?,
+    )
+}
+
+fn prepare_setup(
+    binding: Binding,
+    authority: &mut Authority<[Slot; 4]>,
+    registry: &Registry,
+    peer: Station,
+    ticket: twt::Ticket,
+    mut response: wire::Setup,
+) -> Result<Prepared, Error> {
+    let (associated, mut dialog) =
+        dialogue(registry, peer, authority, binding, ticket, Mode::Suggest)?;
+    response.token = dialog.token();
+    arm_dialog(&mut dialog, &associated, authority, registry)?;
+    receive_reply(&mut dialog, &associated, authority, registry, response)?.ok_or(Error::Action)
 }
 
 #[test]
@@ -331,22 +442,410 @@ fn nonacceptance_and_unrepresentable_schedule_never_encode() -> TestResult {
 }
 
 #[test]
+fn setup_request_uses_exact_geometry_and_clear_s1g_header() -> TestResult {
+    let (registry, _, peer, mut authority) = fixture()?;
+    let proposal = checked(
+        response(5, 0x8050, 0x20, 3, 0x1234, 16)?
+            .individual
+            .accepted(TSF, Owner::Firmware),
+    )?;
+    let pending = checked(authority.setup(
+        checked(Key::new(SCOPE, Flow::Individual(5)))?,
+        proposal,
+        SUPPORT,
+        NEGOTIATION_TIME,
+        nz(100),
+    ))?;
+    let binding = checked(Binding::new(
+        &authority,
+        pending.ticket.id(),
+        &registry,
+        peer,
+        SCOPE,
+    ))?;
+    let (associated, dialog) = checked(dialogue(
+        &registry,
+        peer,
+        &mut authority,
+        binding,
+        pending.ticket,
+        Mode::Demand,
+    ))?;
+    // The independently calculated canonical mantissa/exponent are
+    // 0x91a0 and 13, with 12 units of 256 us. The service-protection
+    // bit is set, but the management frame remains clear S1G.
+    let mut bytes = [0; 24 + wire::SETUP_LEN];
+    checked(dialog.write_frame(&mut bytes))?;
+    let link = associated.route().source().link();
+    assert_eq!(&bytes[..4], &[0xd0, 0, 0, 0]);
+    assert_eq!(&bytes[4..10], &link.addresses.peer);
+    assert_eq!(&bytes[10..16], &link.addresses.local);
+    assert_eq!(&bytes[16..22], &link.addresses.bssid);
+    assert_eq!(
+        &bytes[24..],
+        &[
+            22,
+            6,
+            dialog.token(),
+            216,
+            15,
+            0x10,
+            0xf5,
+            0xb6,
+            0x10,
+            0x32,
+            0x54,
+            0x76,
+            0x98,
+            0xba,
+            0xdc,
+            0xfe,
+            12,
+            0xa0,
+            0x91,
+            0
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn request_leaves_target_to_responder_but_suggest_retains_proposed_target() -> TestResult {
+    for (mode, command, target) in [
+        (Mode::Request, wire::Command::Request, 0),
+        (Mode::Suggest, wire::Command::Suggest, TSF_TARGET),
+        (Mode::Demand, wire::Command::Demand, TSF_TARGET),
+    ] {
+        let (registry, _, peer, mut authority) = fixture()?;
+        let pending = setup(&mut authority, SCOPE, 1, SUPPORT)?;
+        let binding = checked(Binding::new(
+            &authority,
+            pending.ticket.id(),
+            &registry,
+            peer,
+            SCOPE,
+        ))?;
+        let (_, dialog) = checked(dialogue(
+            &registry,
+            peer,
+            &mut authority,
+            binding,
+            pending.ticket,
+            mode,
+        ))?;
+        let body = dialog.body();
+        let (request, remaining) = checked(wire::Setup::parse(&body))?;
+        assert_eq!(remaining, []);
+        assert_eq!(request.individual.request.command(), command);
+        assert!(request.individual.request.request());
+        assert_eq!(request.individual.target, target);
+        assert_eq!(request.individual.min_duration, 4);
+    }
+    Ok(())
+}
+
+#[test]
+fn private_dialogue_cannot_receive_and_visible_request_cannot_be_cancelled() -> TestResult {
+    let (registry, _, peer, mut authority) = fixture()?;
+    let pending = setup(&mut authority, SCOPE, 1, SUPPORT)?;
+    let binding = checked(Binding::new(
+        &authority,
+        pending.ticket.id(),
+        &registry,
+        peer,
+        SCOPE,
+    ))?;
+    let (associated, mut dialog) = checked(dialogue(
+        &registry,
+        peer,
+        &mut authority,
+        binding,
+        pending.ticket,
+        Mode::Suggest,
+    ))?;
+    assert!(matches!(
+        Dialog::new(
+            &associated,
+            binding,
+            &mut authority,
+            &registry,
+            pending.ticket,
+            Mode::Suggest
+        ),
+        Err(Error::Negotiation(twt::Error::Busy))
+    ));
+    let mut reply = response(1, 0, 0, 4, 1000, 10)?;
+    reply.token = dialog.token();
+    assert_eq!(
+        receive_reply(&mut dialog, &associated, &mut authority, &registry, reply),
+        Err(Error::Stale)
+    );
+    let mut frame = [0; 24 + wire::SETUP_LEN];
+    checked(dialog.write_frame(&mut frame))?;
+    frame[26] ^= 0x80;
+    assert_eq!(
+        dialog.arm(
+            &associated,
+            &mut authority,
+            &registry,
+            NEGOTIATION_TIME,
+            &frame
+        ),
+        Err(Error::Wire)
+    );
+    checked(arm_dialog(
+        &mut dialog,
+        &associated,
+        &mut authority,
+        &registry,
+    ))?;
+    assert_eq!(dialog.cancel(&mut authority), Err(Error::Action));
+    checked(dialog.rollback())?;
+    assert_eq!(
+        receive_reply(&mut dialog, &associated, &mut authority, &registry, reply),
+        Err(Error::Stale)
+    );
+    checked(dialog.cancel(&mut authority))?;
+    assert!(authority.view(pending.ticket.id()).is_none());
+    Ok(())
+}
+
+#[test]
+fn explicit_nonacceptance_retires_original_setup_without_firmware_installation() -> TestResult {
+    for command in [3_u16, 5, 6, 7] {
+        let (registry, _, peer, mut authority) = fixture()?;
+        let pending = setup(&mut authority, SCOPE, 1, SUPPORT)?;
+        let binding = checked(Binding::new(
+            &authority,
+            pending.ticket.id(),
+            &registry,
+            peer,
+            SCOPE,
+        ))?;
+        let (associated, mut dialog) = checked(dialogue(
+            &registry,
+            peer,
+            &mut authority,
+            binding,
+            pending.ticket,
+            Mode::Suggest,
+        ))?;
+        checked(arm_dialog(
+            &mut dialog,
+            &associated,
+            &mut authority,
+            &registry,
+        ))?;
+        let mut reply = response(1, 0, 0, 4, 1000, 10)?;
+        reply.token = dialog.token();
+        reply.individual.request =
+            wire::RequestType::from_raw((reply.individual.request.raw() & !0xe) | (command << 1));
+        assert_eq!(
+            receive_reply(&mut dialog, &associated, &mut authority, &registry, reply),
+            Ok(None)
+        );
+        assert_eq!(dialog.answer(), Some(reply));
+        assert!(authority.view(pending.ticket.id()).is_none());
+        assert_eq!(
+            receive_reply(&mut dialog, &associated, &mut authority, &registry, reply),
+            Err(Error::Stale)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn late_peer_acceptance_retains_actual_flow_without_publishing_installation() -> TestResult {
+    let (registry, _, peer, mut authority) = fixture()?;
+    let pending = setup(&mut authority, SCOPE, 1, SUPPORT)?;
+    let binding = checked(Binding::new(
+        &authority,
+        pending.ticket.id(),
+        &registry,
+        peer,
+        SCOPE,
+    ))?;
+    let (associated, mut dialog) = checked(dialogue(
+        &registry,
+        peer,
+        &mut authority,
+        binding,
+        pending.ticket,
+        Mode::Suggest,
+    ))?;
+    checked(arm_dialog(
+        &mut dialog,
+        &associated,
+        &mut authority,
+        &registry,
+    ))?;
+    let mut reply = response(3, 0, 0, 4, 1000, 10)?;
+    reply.token = dialog.token();
+    let bytes = exchange::management_frame(13, &reply.encode());
+    assert_eq!(
+        dialog.receive(
+            &associated,
+            &mut authority,
+            &registry,
+            pending.deadline,
+            &checked(admit_reply(&bytes, &associated))?
+        ),
+        Err(Error::Action)
+    );
+    let retained = authority
+        .view(pending.ticket.id())
+        .ok_or("lost late acceptance")?;
+    assert_eq!(retained.key.flow(), Flow::Individual(3));
+    assert_eq!(retained.state, State::Negotiating);
+    assert!(
+        retained
+            .pending
+            .is_some_and(|pending| pending.uncertain && pending.setup_accepted)
+    );
+    assert_eq!(dialog.answer(), Some(reply));
+    assert_eq!(
+        authority.setup(
+            checked(Key::new(SCOPE, Flow::Individual(3)))?,
+            retained.agreement,
+            SUPPORT,
+            pending.deadline,
+            nz(100)
+        ),
+        Err(twt::Error::Busy)
+    );
+    Ok(())
+}
+
+#[test]
+fn foreign_receiver_or_ambiguous_second_twt_element_cannot_consume_dialogue() -> TestResult {
+    let (registry, _, peer, mut authority) = fixture()?;
+    let pending = setup(&mut authority, SCOPE, 1, SUPPORT)?;
+    let binding = checked(Binding::new(
+        &authority,
+        pending.ticket.id(),
+        &registry,
+        peer,
+        SCOPE,
+    ))?;
+    let (associated, mut dialog) = checked(dialogue(
+        &registry,
+        peer,
+        &mut authority,
+        binding,
+        pending.ticket,
+        Mode::Suggest,
+    ))?;
+    checked(arm_dialog(
+        &mut dialog,
+        &associated,
+        &mut authority,
+        &registry,
+    ))?;
+    let mut reply = response(1, 0, 0, 4, 1000, 10)?;
+    reply.token = dialog.token();
+    let body = reply.encode();
+    let mut bytes = exchange::management_frame(13, &body);
+    let before = authority.view(pending.ticket.id());
+    bytes[9] ^= 0x20;
+    assert_eq!(
+        dialog.receive(
+            &associated,
+            &mut authority,
+            &registry,
+            NEGOTIATION_TIME,
+            &checked(admit_reply(&bytes, &associated))?
+        ),
+        Err(Error::Wire)
+    );
+    bytes[9] ^= 0x20;
+    bytes.extend_from_slice(&body[3..]);
+    assert_eq!(
+        dialog.receive(
+            &associated,
+            &mut authority,
+            &registry,
+            NEGOTIATION_TIME,
+            &checked(admit_reply(&bytes, &associated))?
+        ),
+        Err(Error::Unsupported)
+    );
+    assert_eq!(authority.view(pending.ticket.id()), before);
+    assert!(
+        checked(receive_reply(
+            &mut dialog,
+            &associated,
+            &mut authority,
+            &registry,
+            reply
+        ))?
+        .is_some()
+    );
+    Ok(())
+}
+
+#[test]
 fn setup_counteroffer_and_delete_preserve_original_authority() -> TestResult {
     let (registry, _, peer, mut authority) = fixture()?;
     let pending = setup(&mut authority, SCOPE, 1, SUPPORT)?;
     let id = pending.ticket.id();
     let binding = checked(Binding::new(&authority, id, &registry, peer, SCOPE))?;
     let accepted = response(3, 0x8010, 0x20, 3, 0x4567, 4)?;
+    let (associated, mut dialog) = checked(dialogue(
+        &registry,
+        peer,
+        &mut authority,
+        binding,
+        pending.ticket,
+        Mode::Suggest,
+    ))?;
+    checked(arm_dialog(
+        &mut dialog,
+        &associated,
+        &mut authority,
+        &registry,
+    ))?;
+    assert_eq!(dialog.token(), TOKEN.get());
     let mut wrong = accepted;
     wrong.token = 2;
     assert_eq!(
-        binding.prepare_setup(&authority, &registry, pending.ticket, TOKEN, wrong),
+        receive_reply(&mut dialog, &associated, &mut authority, &registry, wrong),
         Err(Error::Action)
     );
     let before = authority.view(id);
-    let prepared =
-        checked(binding.prepare_setup(&authority, &registry, pending.ticket, TOKEN, accepted))?;
-    assert_eq!(authority.view(id), before);
+    let Some(prepared) = checked(receive_reply(
+        &mut dialog,
+        &associated,
+        &mut authority,
+        &registry,
+        accepted,
+    ))?
+    else {
+        return Err("accepted response not prepared".into());
+    };
+    assert_eq!(
+        receive_reply(
+            &mut dialog,
+            &associated,
+            &mut authority,
+            &registry,
+            accepted
+        ),
+        Err(Error::Stale)
+    );
+    let reserved = authority.view(id).ok_or("accepted reservation")?;
+    assert_eq!(reserved.state, State::Negotiating);
+    assert_eq!(reserved.key.flow(), Flow::Individual(3));
+    assert!(
+        reserved
+            .pending
+            .is_some_and(|pending| pending.setup_accepted)
+    );
+    assert_eq!(
+        reserved.pending.map(|pending| pending.action),
+        before
+            .and_then(|view| view.pending)
+            .map(|pending| pending.action)
+    );
     assert_eq!(prepared.ticket(), pending.ticket);
     assert_eq!(
         &prepared.record().bytes()[8..16],
@@ -387,53 +886,108 @@ fn setup_counteroffer_and_delete_preserve_original_authority() -> TestResult {
 }
 
 #[test]
-fn unsupported_or_conflicting_peer_counteroffer_never_prepares_command() -> TestResult {
+fn unsupported_peer_acceptance_retains_uncertain_ownership() -> TestResult {
+    for flags in [0x10, 0x40, 0x8000] {
+        let (registry, _, peer, mut authority) = fixture()?;
+        let pending = setup(&mut authority, SCOPE, 1, BASE)?;
+        let id = pending.ticket.id();
+        let binding = checked(Binding::new(&authority, id, &registry, peer, SCOPE))?;
+        let (associated, mut dialog) = checked(dialogue(
+            &registry,
+            peer,
+            &mut authority,
+            binding,
+            pending.ticket,
+            Mode::Suggest,
+        ))?;
+        checked(arm_dialog(
+            &mut dialog,
+            &associated,
+            &mut authority,
+            &registry,
+        ))?;
+        let mut answer = response(1, flags, 0, 4, 1000, 10)?;
+        answer.token = dialog.token();
+        assert_eq!(
+            receive_reply(&mut dialog, &associated, &mut authority, &registry, answer),
+            Err(Error::Negotiation(twt::Error::Unsupported))
+        );
+        assert_eq!(dialog.answer(), Some(answer));
+        let view = authority.view(id).ok_or("lost accepted ownership")?;
+        assert_eq!(view.state, State::Negotiating);
+        assert!(view.pending.is_some_and(|pending| pending.uncertain));
+    }
+    Ok(())
+}
+
+#[test]
+fn conflicting_peer_acceptance_retains_uncertain_ownership() -> TestResult {
     let (registry, _, peer, mut authority) = fixture()?;
     let pending = setup(&mut authority, SCOPE, 1, BASE)?;
     let id = pending.ticket.id();
     let binding = checked(Binding::new(&authority, id, &registry, peer, SCOPE))?;
-    let before = authority.view(id);
-    for flags in [0x10, 0x40, 0x8000] {
-        assert_eq!(
-            binding.prepare_setup(
-                &authority,
-                &registry,
-                pending.ticket,
-                TOKEN,
-                response(1, flags, 0, 4, 1000, 10)?
-            ),
-            Err(Error::Negotiation(twt::Error::Unsupported))
-        );
-    }
-    assert_eq!(authority.view(id), before);
     let other = setup(&mut authority, SCOPE, 3, SUPPORT)?;
     assert_eq!(
-        binding.prepare_setup(
-            &authority,
+        prepare_setup(
+            binding,
+            &mut authority,
             &registry,
+            peer,
             pending.ticket,
-            TOKEN,
             response(3, 0, 0, 4, 1000, 10)?
         ),
         Err(Error::Conflict)
     );
-    assert_eq!(authority.view(id), before);
-    let p = checked(binding.prepare_setup(
+    assert!(
+        authority
+            .view(id)
+            .and_then(|view| view.pending)
+            .is_some_and(|pending| pending.uncertain)
+    );
+    assert!(authority.view(other.ticket.id()).is_some());
+    let retained = authority
+        .view(id)
+        .and_then(|view| view.pending)
+        .ok_or("lost conflict")?;
+    assert_eq!(retained.peer_flow, Some(Flow::Individual(3)));
+    checked(authority.complete(other.ticket, Completion::NoEffect))?;
+    assert!(setup(&mut authority, SCOPE, 3, SUPPORT).is_err());
+    Ok(())
+}
+
+#[test]
+fn peer_assigned_flow_is_reserved_before_firmware_publication() -> TestResult {
+    let (registry, _, peer, mut authority) = fixture()?;
+    let pending = setup(&mut authority, SCOPE, 1, BASE)?;
+    let binding = checked(Binding::new(
         &authority,
+        pending.ticket.id(),
         &registry,
+        peer,
+        SCOPE,
+    ))?;
+    let prepared = checked(prepare_setup(
+        binding,
+        &mut authority,
+        &registry,
+        peer,
         pending.ticket,
-        TOKEN,
         response(2, 0, 0, 4, 1000, 10)?,
     ))?;
-    // A competing negotiation reserves the flow after the first preparation.
-    let later = setup(&mut authority, SCOPE, 2, SUPPORT)?;
-    assert_eq!(
-        p.validate(&authority, &registry),
-        Err(Error::Negotiation(twt::Error::Busy))
+    let reserved = authority
+        .view(pending.ticket.id())
+        .ok_or("accepted reservation")?;
+    assert_eq!(reserved.state, State::Negotiating);
+    assert_eq!(reserved.key.flow(), Flow::Individual(2));
+    assert!(
+        reserved
+            .pending
+            .is_some_and(|pending| pending.setup_accepted)
     );
-    checked(authority.complete(other.ticket, Completion::NoEffect))?;
-    checked(authority.complete(later.ticket, Completion::NoEffect))?;
-    checked(p.validate(&authority, &registry))?;
+    assert!(setup(&mut authority, SCOPE, 2, SUPPORT).is_err());
+    let other = setup(&mut authority, SCOPE, 1, SUPPORT)?;
+    assert_ne!(other.ticket.id(), pending.ticket.id());
+    checked(prepared.validate(&authority, &registry))?;
     Ok(())
 }
 
@@ -472,15 +1026,28 @@ fn stale_peer_activation_and_wrong_scope_are_rejected() -> TestResult {
     );
     let binding = checked(Binding::new(&authority, id, &registry, peer, SCOPE))?;
     let accepted = response(1, 0, 0, 4, 1000, 10)?;
-    let prepared =
-        checked(binding.prepare_setup(&authority, &registry, pending.ticket, TOKEN, accepted))?;
+    let prepared = checked(prepare_setup(
+        binding,
+        &mut authority,
+        &registry,
+        peer,
+        pending.ticket,
+        accepted,
+    ))?;
     checked(registry.close(peer))?;
     assert_eq!(prepared.validate(&authority, &registry), Err(Error::Stale));
     checked(registry.cancel_close(peer))?;
     checked(registry.activate(peer))?;
     assert_eq!(prepared.validate(&authority, &registry), Err(Error::Stale));
     assert_eq!(
-        binding.prepare_setup(&authority, &registry, pending.ticket, TOKEN, accepted),
+        prepare_setup(
+            binding,
+            &mut authority,
+            &registry,
+            peer,
+            pending.ticket,
+            accepted
+        ),
         Err(Error::Stale)
     );
     Ok(())
@@ -493,7 +1060,7 @@ fn only_connected_station_role_qualifies_and_diagnostic_flags_are_raw() -> TestR
         (Connection::InfrastructureAp, BssState::Connected),
     ] {
         let mut registry = Registry::new(EPOCH);
-        let interface = install_interface(&mut registry, role, state)?;
+        let interface = install_interface(&mut registry, role, state, SELECTORS)?;
         let peer = install_peer(&mut registry, interface, nz(14), 0, nz(13))?;
         let mut authority = checked(Authority::new(nz(100), HOST, [Slot::EMPTY; 4]))?;
         let p = setup(&mut authority, SCOPE, 1, SUPPORT)?;
@@ -528,11 +1095,12 @@ fn resume_readds_original_encoding_at_full_confirmed_target() -> TestResult {
     let pending = setup(&mut authority, SCOPE, 1, SUPPORT.union(Features::RESUME))?;
     let id = pending.ticket.id();
     let binding = checked(Binding::new(&authority, id, &registry, peer, SCOPE))?;
-    let initial = checked(binding.prepare_setup(
-        &authority,
+    let initial = checked(prepare_setup(
+        binding,
+        &mut authority,
         &registry,
+        peer,
         pending.ticket,
-        TOKEN,
         response(5, 0x8010, 0x20, 3, 0x4567, 4)?,
     ))?;
     checked(authority.complete(
@@ -705,11 +1273,12 @@ fn firmware_slot_is_owned_once_and_reused_only_after_definitive_retirement() -> 
         peer,
         SCOPE,
     ))?;
-    let first_record = checked(first_binding.prepare_setup(
-        &authority,
+    let first_record = checked(prepare_setup(
+        first_binding,
+        &mut authority,
         &registry,
+        peer,
         first.ticket,
-        TOKEN,
         response(1, 0, 0, 4, 1000, 10)?,
     ))?;
     assert_eq!(first_record.record().bytes()[8], 0);
@@ -723,11 +1292,12 @@ fn firmware_slot_is_owned_once_and_reused_only_after_definitive_retirement() -> 
         peer,
         SCOPE,
     ))?;
-    let second_record = checked(second_binding.prepare_setup(
-        &authority,
+    let second_record = checked(prepare_setup(
+        second_binding,
+        &mut authority,
         &registry,
+        peer,
         second.ticket,
-        TOKEN,
         response(2, 0, 0, 4, 1000, 10)?,
     ))?;
     assert_eq!(second_record.record().bytes()[8], 1);
@@ -741,11 +1311,12 @@ fn firmware_slot_is_owned_once_and_reused_only_after_definitive_retirement() -> 
         peer,
         SCOPE,
     ))?;
-    let third_record = checked(third_binding.prepare_setup(
-        &authority,
+    let third_record = checked(prepare_setup(
+        third_binding,
+        &mut authority,
         &registry,
+        peer,
         third.ticket,
-        TOKEN,
         response(3, 0, 0, 4, 1000, 10)?,
     ))?;
     assert_eq!(third_record.record().bytes()[8], 0);
@@ -755,17 +1326,1204 @@ fn firmware_slot_is_owned_once_and_reused_only_after_definitive_retirement() -> 
         Err(Error::Stale)
     );
     assert!(
-        first_binding
-            .prepare_setup(
-                &authority,
-                &registry,
-                third.ticket,
-                TOKEN,
-                response(3, 0, 0, 4, 1000, 10)?
-            )
-            .is_err()
+        prepare_setup(
+            first_binding,
+            &mut authority,
+            &registry,
+            peer,
+            third.ticket,
+            response(3, 0, 0, 4, 1000, 10)?
+        )
+        .is_err()
     );
     checked(second_record.validate(&authority, &registry))?;
     checked(third_record.validate(&authority, &registry))?;
+    Ok(())
+}
+
+mod exchange {
+    use super::*;
+    use std::{cell::Cell, collections::VecDeque, rc::Rc};
+    use wireless_mt7925::{
+        descriptor::{Buffer, RawDescriptor},
+        dma_link::{DmaLink, Mapping, Owners, Platform},
+        pci::{RingKind, RingMemory},
+        ring::{Io, Ring, Slot as DmaSlot},
+        session::{Event, Session},
+        transport::{self, SessionTransport},
+        twt_dialog::{ExchangeFailure, TsfBinding},
+    };
+
+    #[derive(Debug, Default)]
+    struct Registers {
+        producer: Cell<u32>,
+        consumer: Cell<u32>,
+        doorbells: Cell<usize>,
+    }
+
+    #[derive(Clone, Debug, Default)]
+    struct Backend(Rc<Registers>);
+
+    impl Io for Backend {
+        type Error = &'static str;
+
+        fn write_descriptor(&mut self, _: usize, _: RawDescriptor) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn publish_barrier(&mut self) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn write_producer(&mut self, index: usize) -> Result<(), Self::Error> {
+            self.0
+                .producer
+                .set(u32::try_from(index).map_err(|_| "producer")?);
+            self.0.doorbells.set(self.0.doorbells.get() + 1);
+            Ok(())
+        }
+
+        fn read_consumer(&mut self) -> Result<u32, Self::Error> {
+            Ok(self.0.consumer.get())
+        }
+
+        fn consume_barrier(&mut self) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn read_rx_descriptor(&mut self, _: usize) -> Result<RawDescriptor, Self::Error> {
+            Err("not an RX ring")
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct Wire {
+        mcu: Backend,
+        frames: VecDeque<(Epoch, Vec<u8>)>,
+        writes: Vec<Vec<u8>>,
+        events: Vec<u8>,
+        clock: u64,
+    }
+
+    impl Platform for Wire {
+        type Error = &'static str;
+        type Mapping = usize;
+
+        fn map(&mut self, first: &[u8], second: &[u8]) -> Result<Mapping<usize>, Self::Error> {
+            let owner = self.writes.len();
+            let address = 0x100_0000 + u64::try_from(owner).map_err(|_| "address")? * 0x4000;
+            let buffer = Buffer::new(address, first.len() + second.len()).map_err(|_| "buffer")?;
+            self.writes.push([first, second].concat());
+            Ok(Mapping { buffer, owner })
+        }
+
+        fn reclaim(&mut self, _: usize) {}
+
+        fn now_ms(&self) -> u64 {
+            self.clock
+        }
+
+        fn wait_tx(&mut self, _: RingKind, _: u64) -> Result<(), Self::Error> {
+            self.mcu.0.consumer.set(self.mcu.0.producer.get());
+            Ok(())
+        }
+
+        fn receive(
+            &mut self,
+            scratch: &mut [u8],
+            deadline: u64,
+        ) -> Result<Option<transport::Received>, Self::Error> {
+            self.mcu.0.consumer.set(self.mcu.0.producer.get());
+            let Some((epoch, packet)) = self.frames.pop_front() else {
+                self.clock = deadline;
+                return Ok(None);
+            };
+            self.clock += 1;
+            scratch
+                .get_mut(..packet.len())
+                .ok_or("scratch")?
+                .copy_from_slice(&packet);
+            Ok(Some(transport::Received {
+                epoch,
+                len: packet.len(),
+            }))
+        }
+
+        fn event(&mut self, event: Event<'_>) -> Result<(), Self::Error> {
+            self.events.push(event.id);
+            Ok(())
+        }
+    }
+
+    type TestRing<'a> = Ring<Backend, &'a mut [DmaSlot<Owners<usize>>]>;
+    type TestTransport<'a, 'b, 'c> =
+        SessionTransport<'a, DmaLink<'b, Backend, Wire, &'c mut [DmaSlot<Owners<usize>>]>>;
+
+    fn ring(
+        kind: RingKind,
+        base: u64,
+        slots: &mut [DmaSlot<Owners<usize>>],
+        backend: Backend,
+    ) -> TestResult<TestRing<'_>> {
+        let memory = checked(RingMemory::new(kind, base, kind.spec().count * 16))?;
+        checked(Ring::new_after_reset(memory, slots, 0, backend))
+    }
+
+    fn run<R>(
+        wire: &mut Wire,
+        epoch: Epoch,
+        test: impl FnOnce(&mut TestTransport<'_, '_, '_>) -> TestResult<R>,
+    ) -> TestResult<R> {
+        let mut mcu_slots = (0..RingKind::TxMcu.spec().count)
+            .map(|_| DmaSlot::empty())
+            .collect::<Vec<_>>();
+        let mut fw_slots = (0..RingKind::TxFirmware.spec().count)
+            .map(|_| DmaSlot::empty())
+            .collect::<Vec<_>>();
+        let mut mcu = ring(RingKind::TxMcu, 0x10000, &mut mcu_slots, wire.mcu.clone())?;
+        let mut firmware = ring(
+            RingKind::TxFirmware,
+            0x20000,
+            &mut fw_slots,
+            Backend::default(),
+        )?;
+        let mut session = Session::new(epoch);
+        let mut scratch = [0; 128];
+        let mut link = checked(DmaLink::new(&mut mcu, &mut firmware, wire))?;
+        let result = test(&mut SessionTransport::new(
+            &mut session,
+            &mut link,
+            &mut scratch,
+        ));
+        checked(link.reap_completions())?;
+        result
+    }
+
+    fn frame(epoch: Epoch, event: u8, sequence: u8, options: u8, body: &[u8]) -> (Epoch, Vec<u8>) {
+        let mut packet = vec![0; mcu::RX_HEADER_LEN];
+        packet[36] = event;
+        packet[37] = sequence;
+        packet[38] = options;
+        packet.extend_from_slice(body);
+        (epoch, packet)
+    }
+
+    fn tsf_body(radio: u8, hardware_bssid: u8) -> [u8; 20] {
+        let mut body = [0; 20];
+        body[6] = 16;
+        body[8] = radio;
+        body[9] = hardware_bssid;
+        body[12..].copy_from_slice(&TSF_TARGET.to_le_bytes());
+        body
+    }
+
+    const REMOTE: [u8; 6] = [2, 6, 7, 8, 9, 10];
+    const CHANNEL: wireless_ieee80211::channel::Channel = wireless_ieee80211::channel::Channel {
+        band: wireless_ieee80211::channel::Band::Ghz5,
+        number: 36,
+    };
+
+    pub fn connected(
+        registry: &Registry,
+        interface: Station,
+        peer: Station,
+    ) -> TestResult<(
+        wireless_mac80211::mlme::Station,
+        wireless_mt7925::management_rx::Binding,
+    )> {
+        use core::num::NonZeroU32;
+        use wireless_mac80211::mlme::{self, AuthOwner, RequestKind, Security, Work, topology};
+        use wireless_mt7925::{management_rx, rx_admission::Link, rx_normalize::Context};
+
+        let mut station = mlme::Station::new(
+            SCOPE.interface.ok_or("interface scope")?,
+            mlme::Timing {
+                reports_ack: true,
+                firmware_sme: false,
+                driver_ms: NonZeroU32::MIN.saturating_add(999),
+                external_ms: NonZeroU32::MIN.saturating_add(999),
+                firmware_ms: NonZeroU32::MIN.saturating_add(999),
+            },
+        );
+        checked(station.up())?;
+        let (_, effect) = checked(station.start(
+            mlme::Request {
+                target: checked(topology::Target::single(topology::Link {
+                    lifetime: SCOPE.link.ok_or("link scope")?,
+                    local: topology::Address::new(MAC).ok_or("local")?,
+                    peer: topology::Address::new(REMOTE).ok_or("remote")?,
+                    channel: CHANNEL,
+                }))?,
+                peer_lifetime: SCOPE.peer.ok_or("peer scope")?,
+                ssid: mlme::Ssid::new(b"network").ok_or("SSID")?,
+                authentication: AuthOwner::Open,
+                kind: RequestKind::Connect,
+                security: Security::Controlled,
+            },
+            0,
+        ))?;
+        let Work::Prepare(prep) = effect.work else {
+            return Err("prepare".into());
+        };
+        checked(station.prepared(prep, true, 1))?;
+        let source = checked(management_rx::Source::new(
+            registry,
+            Link {
+                station: peer,
+                peer: SCOPE.peer.ok_or("peer scope")?,
+                id: 0,
+                lifetime: SCOPE.link.ok_or("link scope")?,
+                revision: nz(1),
+                addresses: Context {
+                    local: MAC,
+                    peer: REMOTE,
+                    bssid: REMOTE,
+                },
+            },
+        ))?;
+        let binding = checked(management_rx::Binding::new(source, interface, &station))?;
+        let auth = management_frame(11, &[0, 0, 2, 0, 0, 0]);
+        let Work::MarkAuthenticated(mark) = checked(station.receive(
+            binding.rx(),
+            &admitted(&auth)?,
+            &mut topology::Scratch {
+                multi_link: &mut [0; 2048],
+                profile: &mut [0; 1024],
+            },
+            2,
+        ))?
+        .work
+        else {
+            return Err("authentication".into());
+        };
+        checked(station.authenticated(mark, true, 3))?;
+        let assoc = management_frame(1, &[1, 0, 0, 0, 7, 0xc0]);
+        let Work::InstallAssociation(install, _) = checked(station.receive(
+            binding.rx(),
+            &admitted(&assoc)?,
+            &mut topology::Scratch {
+                multi_link: &mut [0; 2048],
+                profile: &mut [0; 1024],
+            },
+            4,
+        ))?
+        .work
+        else {
+            return Err("association".into());
+        };
+        checked(station.installed(install, true, 5))?;
+        assert!(station.connected());
+        Ok((station, binding))
+    }
+
+    pub fn management_frame(subtype: u8, body: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0; 24];
+        bytes[0] = subtype << 4;
+        bytes[4..10].copy_from_slice(&MAC);
+        bytes[10..16].copy_from_slice(&REMOTE);
+        bytes[16..22].copy_from_slice(&REMOTE);
+        bytes.extend(body);
+        bytes
+    }
+
+    fn admitted(bytes: &[u8]) -> TestResult<wireless_mac80211::pmf::Admitted<'_>> {
+        use wireless_ieee80211::{frame::Frame, management::Header};
+        let frame = checked(Frame::parse(bytes))?;
+        Ok(wireless_mac80211::pmf::Admitted {
+            header: checked(Header::parse(frame))?,
+            wire_header: frame.header(),
+            body: frame.body(),
+            proof: None,
+        })
+    }
+
+    const HOST_DOMAIN: wireless_mac80211::clock_correlation::Domain =
+        wireless_mac80211::clock_correlation::Domain {
+            clock: HOST,
+            class: wireless_mac80211::clock_correlation::Class::HostMonotonic(nz(30)),
+        };
+
+    fn observed(
+        binding: TsfBinding,
+        host: wireless_mac80211::clock_correlation::Domain,
+        radio: u8,
+        tsf: u64,
+        before: u64,
+        after: u64,
+    ) -> TestResult<twt_dialog::clock::Observation> {
+        let mut body = tsf_body(radio, 5);
+        body[12..].copy_from_slice(&tsf.to_le_bytes());
+        let mut wire = Wire {
+            frames: VecDeque::from([frame(EPOCH, 0x1a, 1, 0, &body)]),
+            ..Wire::default()
+        };
+        let count = Cell::new(0);
+        let observation = run(&mut wire, EPOCH, |transport| {
+            checked(binding.observe(
+                transport,
+                host,
+                || {
+                    let prior = count.get();
+                    count.set(prior + 1);
+                    if prior == 0 { before } else { after }
+                },
+                |doorbell| {
+                    assert_eq!(count.get(), 1);
+                    doorbell.commit();
+                    Ok(())
+                },
+            ))
+        })?;
+        assert_eq!(count.get(), 2);
+        assert_eq!(wire.mcu.0.doorbells.get(), 1);
+        assert_eq!(observation.report().ticks, tsf);
+        assert_eq!(
+            observation.bracket(),
+            [
+                Stamp {
+                    clock: host.clock,
+                    ticks: before
+                },
+                Stamp {
+                    clock: host.clock,
+                    ticks: after
+                },
+            ]
+        );
+        Ok(observation)
+    }
+
+    const TSF_DOMAIN: wireless_mac80211::clock_correlation::Domain =
+        wireless_mac80211::clock_correlation::Domain {
+            clock: TSF,
+            class: wireless_mac80211::clock_correlation::Class::Tsf {
+                radio: wireless_mac80211::clock_correlation::Radio {
+                    device: SCOPE.device,
+                    radio: SCOPE.radio,
+                },
+                link: SCOPE.link,
+            },
+        };
+
+    fn fitted_clock(
+        associated: &twt_dialog::Associated,
+        qualified: &twt_dialog::clock::Qualified,
+    ) -> TestResult<wireless_mac80211::clock_correlation::Mapping> {
+        use wireless_mac80211::clock_correlation::{
+            Estimator, Limits, Slot as SampleSlot, Workspace,
+        };
+        let binding = associated.bss();
+        let mut estimator = checked(Estimator::new(
+            qualified.pair(),
+            Stamp {
+                clock: TSF,
+                ticks: 10_000,
+            },
+            Stamp {
+                clock: HOST,
+                ticks: 100_000_000,
+            },
+            Limits {
+                drift_ppb: 100_000,
+                wander_ppb: 0,
+                outliers: 0,
+                min_span_ns: 1_000_000,
+                extrapolation_ns: 1_000_000,
+            },
+            [SampleSlot::EMPTY; 2],
+        ))?;
+        for (tsf, host) in [(10_000, 100_000_000), (20_000, 110_000_000)] {
+            let observation = observed(binding, HOST_DOMAIN, 0, tsf, host - 2_000, host + 3_000)?;
+            let sample = checked(qualified.sample(*associated, observation, 0, 200))?;
+            assert_eq!(sample.source.ns().lower(), -1000);
+            assert_eq!(sample.source.ns().upper(), 1000);
+            assert_eq!(sample.target.ns().lower(), -200);
+            assert_eq!(sample.target.ns().upper(), 5200);
+            checked(estimator.push(sample))?;
+        }
+        checked(estimator.fit(&mut [Workspace::EMPTY; 2]))
+    }
+
+    #[test]
+    fn tsf_observations_use_original_shared_correlation_with_full_bounds() -> TestResult {
+        use wireless_mac80211::clock_correlation::{CrossTime, Pair};
+        use wireless_mt7925::twt_dialog::{Associated, clock::Qualified};
+
+        let (registry, interface, peer, _) = fixture()?;
+        let (station, route) = connected(&registry, interface, peer)?;
+        let associated = checked(Associated::new(
+            &registry,
+            route,
+            route.source().link(),
+            &station,
+            SCOPE,
+        ))?;
+        let qualified = checked(Qualified::new(
+            associated,
+            checked(Pair::new(TSF_DOMAIN, HOST_DOMAIN))?,
+            0,
+        ))?;
+        let mapping = fitted_clock(&associated, &qualified)?;
+        let range = checked(qualified.range(
+            associated,
+            mapping,
+            CrossTime::point(Stamp {
+                clock: HOST,
+                ticks: 105_000_000,
+            }),
+        ))?;
+        assert_eq!(range.earliest().clock, TSF);
+        assert!(range.earliest().ticks <= 15_000 && range.latest().ticks >= 15_000);
+        assert!(range.latest().ticks > range.earliest().ticks);
+        assert!(
+            qualified
+                .range(
+                    associated,
+                    mapping,
+                    CrossTime::point(Stamp {
+                        clock: HOST,
+                        ticks: 200_000_000
+                    }),
+                )
+                .is_err()
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn tsf_mapping_rejects_replaced_association_or_clock_identity() -> TestResult {
+        use wireless_mac80211::clock_correlation::{Class, CrossTime, Domain, Pair, Radio};
+        use wireless_mt7925::twt_dialog::{
+            Associated,
+            clock::{Failure, Qualified},
+        };
+
+        let (registry, interface, peer, _) = fixture()?;
+        let (station, route) = connected(&registry, interface, peer)?;
+        let associated = checked(Associated::new(
+            &registry,
+            route,
+            route.source().link(),
+            &station,
+            SCOPE,
+        ))?;
+        let binding = associated.bss();
+        let domain = TSF_DOMAIN;
+        let pair = checked(Pair::new(domain, HOST_DOMAIN))?;
+        let qualified = checked(Qualified::new(associated, pair, 0))?;
+        let mapping = fitted_clock(&associated, &qualified)?;
+        let foreign = Domain {
+            class: Class::HostMonotonic(nz(31)),
+            ..HOST_DOMAIN
+        };
+        let observation = observed(binding, foreign, 0, 20_000, 110_000_000, 110_003_000)?;
+        assert_eq!(
+            qualified.sample(associated, observation, 0, 0),
+            Err(Failure::Domain)
+        );
+
+        // A newly opened admission revision must not inherit the old mapping,
+        // even when firmware WCID, interface and BSS revisions are unchanged.
+        let source = route.source();
+        let reopened = checked(wireless_mt7925::management_rx::Source::new(
+            &registry,
+            wireless_mt7925::rx_admission::Link {
+                revision: nz(2),
+                ..source.link()
+            },
+        ))?;
+        let reopened = checked(wireless_mt7925::management_rx::Binding::new(
+            reopened, interface, &station,
+        ))?;
+        let current_link = reopened.source().link();
+        assert_eq!(
+            Associated::new(&registry, route, current_link, &station, SCOPE),
+            Err(twt_dialog::Error::Stale)
+        );
+        let current = checked(Associated::new(
+            &registry,
+            reopened,
+            current_link,
+            &station,
+            SCOPE,
+        ))?;
+        assert_eq!(
+            qualified.range(
+                current,
+                mapping,
+                CrossTime::point(Stamp {
+                    clock: HOST,
+                    ticks: 105_000_000
+                }),
+            ),
+            Err(Failure::Stale)
+        );
+        assert_eq!(
+            Qualified::new(
+                associated,
+                checked(Pair::new(
+                    Domain {
+                        class: Class::Tsf {
+                            radio: Radio {
+                                device: SCOPE.device,
+                                radio: nz(90)
+                            },
+                            link: SCOPE.link,
+                        },
+                        ..domain
+                    },
+                    HOST_DOMAIN
+                ))?,
+                0,
+            ),
+            Err(Failure::Domain)
+        );
+        assert_eq!(Qualified::new(associated, pair, 1), Err(Failure::Stale));
+        Ok(())
+    }
+
+    #[test]
+    fn tsf_observation_rejects_nonmonotonic_clock_and_reversed_bracket() -> TestResult {
+        use wireless_mac80211::clock_correlation::{self, Class, Domain};
+        let (registry, interface, _, _) = fixture()?;
+        let binding = checked(TsfBinding::new(&registry, interface))?;
+        let mut wire = Wire::default();
+        run(&mut wire, EPOCH, |transport| {
+            assert_eq!(
+                binding.observe(
+                    transport,
+                    Domain {
+                        class: Class::WlanGlobal(nz(30)),
+                        ..HOST_DOMAIN
+                    },
+                    || 0,
+                    |_| Ok(()),
+                ),
+                Err(ExchangeFailure::Clock(clock_correlation::Error::Clock))
+            );
+            Ok(())
+        })?;
+        assert_eq!(wire.mcu.0.doorbells.get(), 0);
+        let mut wire = Wire {
+            frames: VecDeque::from([frame(EPOCH, 0x1a, 1, 0, &tsf_body(0, 5))]),
+            ..Wire::default()
+        };
+        let mut before = true;
+        run(&mut wire, EPOCH, |transport| {
+            assert_eq!(
+                binding.observe(
+                    transport,
+                    HOST_DOMAIN,
+                    || {
+                        if core::mem::take(&mut before) {
+                            200
+                        } else {
+                            100
+                        }
+                    },
+                    |doorbell| {
+                        doorbell.commit();
+                        Ok(())
+                    }
+                ),
+                Err(ExchangeFailure::Clock(clock_correlation::Error::Ambiguous))
+            );
+            Ok(())
+        })?;
+        assert_eq!(wire.mcu.0.doorbells.get(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn tsf_matches_epoch_event_sequence_and_physical_selectors() -> TestResult {
+        let (registry, interface, _, _) = fixture()?;
+        let binding = checked(TsfBinding::new(&registry, interface))?;
+        let body = tsf_body(0, 5);
+        let old_epoch = Epoch {
+            generation: nz(2),
+            ..EPOCH
+        };
+        let mut wire = Wire {
+            frames: VecDeque::from([
+                frame(old_epoch, 0x1a, 1, 0, &body),
+                frame(EPOCH, 0x14, 1, 0, &body),
+                frame(EPOCH, 0x1a, 2, 0, &body),
+                frame(EPOCH, 0x1a, 1, 4, &body),
+                frame(EPOCH, 0x1a, 1, 0, &body),
+            ]),
+            ..Wire::default()
+        };
+        let report = run(&mut wire, EPOCH, |transport| {
+            checked(binding.exchange(transport, |doorbell| {
+                checked(binding.validate(&registry))
+                    .map_err(|_| wireless_mt7925::dma_link::Error::Platform("binding"))?;
+                doorbell.commit();
+                Ok(())
+            }))
+        })?;
+        assert_eq!(report.ticks, TSF_TARGET);
+        assert_eq!(report.hardware_bssid, 5);
+        assert_eq!(wire.events, [0x1a]);
+        assert_eq!(wire.mcu.0.doorbells.get(), 1);
+        assert_eq!(wire.writes.len(), 1);
+        let command = &wire.writes[0];
+        assert_eq!(command[34], 0x1a);
+        assert_eq!(command[43], 3);
+        assert_eq!(
+            &command[mcu::UNIFIED_HEADER_LEN..],
+            &[0, 0, 0, 0, 0, 0, 8, 0, 0xff, 5, 0, 0]
+        );
+        for body in [tsf_body(0, 4), tsf_body(1, 5)] {
+            let mut wire = Wire {
+                frames: VecDeque::from([frame(EPOCH, 0x1a, 1, 0, &body)]),
+                ..Wire::default()
+            };
+            run(&mut wire, EPOCH, |transport| {
+                assert_eq!(
+                    binding.exchange(transport, |doorbell| {
+                        doorbell.commit();
+                        Ok(())
+                    }),
+                    Err(ExchangeFailure::Report(Error::Target))
+                );
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tsf_uses_acknowledged_basic_hardware_bssid_not_own_mac() -> TestResult {
+        let mut registry = Registry::new(EPOCH);
+        // Extended own-MAC indices use hardware BSS zero in the BASIC command.
+        let interface = install_interface(
+            &mut registry,
+            Connection::InfrastructureStation,
+            BssState::Disconnected,
+            Selectors {
+                own_mac: 31,
+                ..SELECTORS
+            },
+        )?;
+        let binding = checked(TsfBinding::new(&registry, interface))?;
+        let mut wire = Wire {
+            frames: VecDeque::from([frame(EPOCH, 0x1a, 1, 0, &tsf_body(0, 0))]),
+            ..Wire::default()
+        };
+        let report = run(&mut wire, EPOCH, |transport| {
+            checked(binding.exchange(transport, |doorbell| {
+                doorbell.commit();
+                Ok(())
+            }))
+        })?;
+        assert_eq!(report.hardware_bssid, 0);
+        assert_eq!(wire.writes.len(), 1);
+        assert_eq!(
+            &wire.writes[0][mcu::UNIFIED_HEADER_LEN..],
+            &[0, 0, 0, 0, 0, 0, 8, 0, 0xff, 0, 0, 0],
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tsf_refuses_replaced_interface_and_foreign_session() -> TestResult {
+        let mut registry = Registry::new(EPOCH);
+        let interface = install_interface(
+            &mut registry,
+            Connection::InfrastructureStation,
+            BssState::Connected,
+            SELECTORS,
+        )?;
+        let binding = checked(TsfBinding::new(&registry, interface))?;
+        checked(registry.close(interface))?;
+        assert!(binding.validate(&registry).is_err());
+        let mut wire = Wire::default();
+        run(
+            &mut wire,
+            Epoch {
+                generation: nz(6),
+                ..EPOCH
+            },
+            |transport| {
+                assert_eq!(
+                    binding.exchange(transport, |_| Ok(())),
+                    Err(ExchangeFailure::Admission)
+                );
+                Ok(())
+            },
+        )?;
+        assert_eq!(wire.mcu.0.doorbells.get(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn agreement_ack_is_not_installation_and_never_republishes_unknown_action() -> TestResult {
+        let (registry, _, peer, mut authority) = fixture()?;
+        let pending = setup(&mut authority, SCOPE, 1, SUPPORT)?;
+        let binding = checked(Binding::new(
+            &authority,
+            pending.ticket.id(),
+            &registry,
+            peer,
+            SCOPE,
+        ))?;
+        let prepared = checked(prepare_setup(
+            binding,
+            &mut authority,
+            &registry,
+            peer,
+            pending.ticket,
+            response(1, 0, 0, 4, 1000, 10)?,
+        ))?;
+        let mut wire = Wire {
+            frames: VecDeque::from([
+                frame(EPOCH, 1, 2, 0, &[0x15, 0, 0, 0, 0, 0, 0, 0]),
+                frame(EPOCH, 0x14, 2, 0, &[0x14, 0, 0, 0, 0, 0, 0, 0]),
+                frame(EPOCH, 1, 2, 0, &[0x14, 0, 0, 0, 0, 0, 0, 0]),
+            ]),
+            ..Wire::default()
+        };
+        run(&mut wire, EPOCH, |transport| {
+            let failure = prepared.exchange(&mut authority, transport, |_, _| {
+                Err(wireless_mt7925::dma_link::Error::Platform("revoked"))
+            });
+            assert!(failure.is_err_and(|error| error.definitely_unpublished()));
+            assert!(transport.is_idle());
+            assert!(
+                !authority
+                    .view(pending.ticket.id())
+                    .and_then(|view| view.pending)
+                    .ok_or("lost pending owner")?
+                    .uncertain
+            );
+            let ack =
+                checked(
+                    prepared.exchange(&mut authority, transport, |authority, doorbell| {
+                        prepared
+                            .validate(authority, &registry)
+                            .map_err(|_| wireless_mt7925::dma_link::Error::Platform("stale"))?;
+                        doorbell.commit();
+                        Ok(())
+                    }),
+                )?;
+            assert_eq!(ack.prepared(), prepared);
+            let view = authority
+                .view(pending.ticket.id())
+                .ok_or("lost agreement")?;
+            assert_eq!(view.state, State::Negotiating);
+            assert!(view.pending.ok_or("lost ticket")?.uncertain);
+            assert_eq!(
+                prepared.exchange(&mut authority, transport, |_, _| Ok(())),
+                Err(ExchangeFailure::Admission)
+            );
+            // The late independently established result uses the original ticket.
+            checked(authority.complete(
+                pending.ticket,
+                Completion::Applied(prepared.candidate().ok_or("no candidate")?),
+            ))?;
+            assert_eq!(
+                authority
+                    .view(pending.ticket.id())
+                    .ok_or("lost agreement")?
+                    .state,
+                State::Active
+            );
+            Ok(())
+        })?;
+        assert_eq!(wire.mcu.0.doorbells.get(), 1);
+        let command = wire.writes.last().ok_or("no command")?;
+        assert_eq!(command[34], 0x14);
+        assert_eq!(command[43], 7);
+        assert_eq!(
+            &command[mcu::UNIFIED_HEADER_LEN..],
+            prepared.record().bytes()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn timeout_or_nonzero_status_keeps_original_agreement_uncertain() -> TestResult {
+        for status in [None, Some(7_u8)] {
+            let (registry, _, peer, mut authority) = fixture()?;
+            let pending = setup(&mut authority, SCOPE, 1, SUPPORT)?;
+            let binding = checked(Binding::new(
+                &authority,
+                pending.ticket.id(),
+                &registry,
+                peer,
+                SCOPE,
+            ))?;
+            let prepared = checked(prepare_setup(
+                binding,
+                &mut authority,
+                &registry,
+                peer,
+                pending.ticket,
+                response(1, 0, 0, 4, 1000, 10)?,
+            ))?;
+            let mut wire = Wire::default();
+            if let Some(status) = status {
+                wire.frames
+                    .push_back(frame(EPOCH, 1, 1, 0, &[0x14, 0, 0, 0, status, 0, 0, 0]));
+            }
+            run(&mut wire, EPOCH, |transport| {
+                let result = prepared.exchange(&mut authority, transport, |_, doorbell| {
+                    doorbell.commit();
+                    Ok(())
+                });
+                match status {
+                    Some(status) => {
+                        assert_eq!(result, Err(ExchangeFailure::Status(u32::from(status))));
+                    }
+                    None => assert_eq!(
+                        result,
+                        Err(ExchangeFailure::Transport(transport::Error::Timeout))
+                    ),
+                }
+                let view = authority
+                    .view(pending.ticket.id())
+                    .ok_or("lost uncertain agreement")?;
+                assert_eq!(view.state, State::Negotiating);
+                assert!(view.pending.ok_or("lost ticket")?.uncertain);
+                Ok(())
+            })?;
+            assert_eq!(wire.mcu.0.doorbells.get(), 1);
+        }
+        Ok(())
+    }
+}
+
+// Drive the admitted setup path, then supply independent synthetic
+// installation evidence in the fixture (never an MCU ACK alone).
+fn installed_fixture(
+    registry: &Registry,
+    peer: Station,
+    authority: &mut Authority<[Slot; 4]>,
+    accepted_flow: u8,
+    support: Features,
+) -> TestResult<(twt::Id, Binding, Associated)> {
+    let original = setup(authority, SCOPE, 1, support)?;
+    let id = original.ticket.id();
+    let binding = checked(Binding::new(authority, id, registry, peer, SCOPE))?;
+    let (associated, mut dialog) = checked(dialogue(
+        registry,
+        peer,
+        authority,
+        binding,
+        original.ticket,
+        Mode::Suggest,
+    ))?;
+    checked(arm_dialog(&mut dialog, &associated, authority, registry))?;
+    let mut response = response(accepted_flow, 0, 0, 4, 1000, 10)?;
+    response.token = dialog.token();
+    let Some(prepared) = checked(receive_reply(
+        &mut dialog,
+        &associated,
+        authority,
+        registry,
+        response,
+    ))?
+    else {
+        return Err("missing installation".into());
+    };
+    checked(authority.complete(
+        original.ticket,
+        Completion::Applied(prepared.candidate().ok_or("candidate")?),
+    ))?;
+    Ok((id, binding, associated))
+}
+
+#[test]
+fn admitted_peer_teardown_closes_exact_flow_without_retiring_firmware_slot() -> TestResult {
+    use twt_dialog::teardown;
+    let (registry, _, peer, mut authority) = fixture()?;
+    let (id, binding, associated) = installed_fixture(&registry, peer, &mut authority, 3, SUPPORT)?;
+    let sibling = setup(&mut authority, SCOPE, 2, SUPPORT)?;
+    let body = checked(wire::teardown(Flow::Individual(3)))?;
+    let mut bytes = exchange::management_frame(13, &body);
+    let unchanged = authority.view(id);
+    bytes[9] ^= 0x20;
+    assert_eq!(
+        teardown::receive(
+            &associated,
+            &mut authority,
+            &registry,
+            &checked(admit_reply(&bytes, &associated))?
+        ),
+        Err(Error::Wire)
+    );
+    bytes[9] ^= 0x20;
+    bytes[26] |= 0x80;
+    assert_eq!(
+        teardown::receive(
+            &associated,
+            &mut authority,
+            &registry,
+            &checked(admit_reply(&bytes, &associated))?
+        ),
+        Err(Error::Negotiation(twt::Error::Unsupported))
+    );
+    assert_eq!(authority.view(id), unchanged);
+    bytes[26] &= 0x7f;
+    let frame = checked(admit_reply(&bytes, &associated))?;
+    let observation = checked(teardown::receive(
+        &associated,
+        &mut authority,
+        &registry,
+        &frame,
+    ))?;
+    assert_eq!(
+        observation.key,
+        checked(Key::new(SCOPE, Flow::Individual(3)))?
+    );
+    assert_eq!(observation.closed, 1);
+    assert_eq!(
+        checked(teardown::receive(
+            &associated,
+            &mut authority,
+            &registry,
+            &frame
+        ))?
+        .closed,
+        0
+    );
+    let closed = authority.view(id).ok_or("premature retirement")?;
+    assert!(closed.closing);
+    assert_eq!(closed.state, State::Active);
+    assert!(
+        !authority
+            .view(sibling.ticket.id())
+            .ok_or("lost sibling")?
+            .closing
+    );
+    assert!(setup(&mut authority, SCOPE, 3, SUPPORT).is_err());
+    let terminate = checked(authority.begin(id, Action::Terminate, NEGOTIATION_TIME, nz(100)))?;
+    let deletion = checked(binding.prepare_delete(&authority, &registry, terminate.ticket))?;
+    assert_eq!(&deletion.record().bytes()[8..16], &[0, 2, 5, 3, 1, 0, 0, 0]);
+    checked(authority.complete(terminate.ticket, Completion::Unknown))?;
+    assert!(authority.view(id).is_some());
+    // Supply independent actual retirement evidence, not a received frame
+    // or an MCU ACK.
+    checked(authority.complete(terminate.ticket, Completion::Applied(Applied::Terminated)))?;
+    assert!(authority.view(id).is_none());
+    Ok(())
+}
+
+#[test]
+fn peer_teardown_during_accepted_setup_revokes_unpublished_installation() -> TestResult {
+    use twt_dialog::teardown;
+    let (mut registry, _, peer, mut authority) = fixture()?;
+    let original = setup(&mut authority, SCOPE, 1, SUPPORT)?;
+    let binding = checked(Binding::new(
+        &authority,
+        original.ticket.id(),
+        &registry,
+        peer,
+        SCOPE,
+    ))?;
+    let (associated, mut dialog) = checked(dialogue(
+        &registry,
+        peer,
+        &mut authority,
+        binding,
+        original.ticket,
+        Mode::Suggest,
+    ))?;
+    checked(arm_dialog(
+        &mut dialog,
+        &associated,
+        &mut authority,
+        &registry,
+    ))?;
+    let mut response = response(4, 0, 0, 4, 1000, 10)?;
+    response.token = dialog.token();
+    let Some(prepared) = checked(receive_reply(
+        &mut dialog,
+        &associated,
+        &mut authority,
+        &registry,
+        response,
+    ))?
+    else {
+        return Err("missing installation".into());
+    };
+    let bytes = exchange::management_frame(13, &checked(wire::teardown(Flow::Individual(4)))?);
+    let frame = checked(admit_reply(&bytes, &associated))?;
+    checked(prepared.validate(&authority, &registry))?;
+    checked(teardown::receive(
+        &associated,
+        &mut authority,
+        &registry,
+        &frame,
+    ))?;
+    assert_eq!(prepared.validate(&authority, &registry), Err(Error::Action));
+    let retained = authority
+        .view(original.ticket.id())
+        .ok_or("lost pending owner")?;
+    assert!(retained.closing);
+    assert_eq!(retained.state, State::Negotiating);
+    assert_eq!(retained.pending.map(|p| p.ticket), Some(original.ticket));
+    checked(registry.close(peer))?;
+    assert_eq!(
+        teardown::receive(&associated, &mut authority, &registry, &frame),
+        Err(Error::Stale)
+    );
+    assert_eq!(authority.view(original.ticket.id()), Some(retained));
+    Ok(())
+}
+
+#[test]
+fn private_local_teardown_rollback_restores_service() -> TestResult {
+    use twt_dialog::teardown::Local;
+    let (registry, _, peer, mut authority) = fixture()?;
+    let (id, binding, associated) = installed_fixture(&registry, peer, &mut authority, 3, SUPPORT)?;
+    let first = checked(authority.begin(id, Action::Terminate, NEGOTIATION_TIME, nz(100)))?;
+    let early = checked(binding.prepare_delete(&authority, &registry, first.ticket))?;
+    let local = checked(Local::new(
+        &associated,
+        binding,
+        &mut authority,
+        &registry,
+        first.ticket,
+    ))?;
+    assert_eq!(local.body(), [22, 7, 3]);
+    assert!(matches!(
+        Local::new(
+            &associated,
+            binding,
+            &mut authority,
+            &registry,
+            first.ticket
+        ),
+        Err(Error::Negotiation(twt::Error::State))
+    ));
+    assert_eq!(early.validate(&authority, &registry), Err(Error::Action));
+    let mut bytes = [0; 27];
+    checked(local.write_frame(&mut bytes))?;
+    let link = associated.route().source().link();
+    assert_eq!(&bytes[..2], &[0xd0, 0]);
+    assert_eq!(&bytes[4..10], &link.addresses.peer);
+    assert_eq!(&bytes[10..16], &link.addresses.local);
+    assert_eq!(&bytes[16..22], &link.addresses.bssid);
+    bytes[26] ^= 1;
+    assert_eq!(
+        local.arm(
+            &associated,
+            &mut authority,
+            &registry,
+            NEGOTIATION_TIME,
+            &bytes
+        ),
+        Err(Error::Wire)
+    );
+    bytes[26] ^= 1;
+    checked(local.arm(
+        &associated,
+        &mut authority,
+        &registry,
+        NEGOTIATION_TIME,
+        &bytes,
+    ))?;
+    assert_eq!(local.cancel(&mut authority), Err(Error::Action));
+    assert_eq!(early.validate(&authority, &registry), Err(Error::Action));
+    checked(local.rollback(&mut authority))?;
+    checked(local.cancel(&mut authority))?;
+    assert!(
+        authority
+            .view(id)
+            .is_some_and(|view| !view.closing && view.pending.is_none())
+    );
+
+    Ok(())
+}
+
+#[test]
+fn local_teardown_joins_original_packet_before_table_delete() -> TestResult {
+    use twt_dialog::teardown::Local;
+    let (registry, _, peer, mut authority) = fixture()?;
+    let (id, binding, associated) = installed_fixture(&registry, peer, &mut authority, 3, SUPPORT)?;
+    let mut bytes = [0; 27];
+    let second = checked(authority.begin(id, Action::Terminate, NEGOTIATION_TIME, nz(100)))?;
+    let local = checked(Local::new(
+        &associated,
+        binding,
+        &mut authority,
+        &registry,
+        second.ticket,
+    ))?;
+    checked(local.write_frame(&mut bytes))?;
+    checked(local.arm(
+        &associated,
+        &mut authority,
+        &registry,
+        NEGOTIATION_TIME,
+        &bytes,
+    ))?;
+    assert_eq!(
+        binding.prepare_delete(&authority, &registry, second.ticket),
+        Err(Error::Action)
+    );
+    checked(local.retired(&mut authority))?;
+    assert_eq!(
+        local.rollback(&mut authority),
+        Err(Error::Negotiation(twt::Error::State))
+    );
+    assert_eq!(local.cancel(&mut authority), Err(Error::Action));
+    assert!(
+        authority
+            .view(id)
+            .is_some_and(|view| view.closing && view.state == State::Active)
+    );
+    let deletion = checked(binding.prepare_delete(&authority, &registry, second.ticket))?;
+    checked(deletion.validate(&authority, &registry))?;
+    assert_eq!(&deletion.record().bytes()[8..16], &[0, 2, 5, 3, 1, 0, 0, 0]);
+    checked(authority.complete(second.ticket, Completion::Unknown))?;
+    assert!(authority.view(id).is_some());
+    checked(authority.complete(second.ticket, Completion::Applied(Applied::Terminated)))?;
+    assert!(authority.view(id).is_none());
+    Ok(())
+}
+
+#[test]
+fn paused_agreement_terminates_without_a_second_table_delete() -> TestResult {
+    use twt_dialog::teardown::Local;
+    let (registry, _, peer, mut authority) = fixture()?;
+    let (id, binding, associated) = installed_fixture(
+        &registry,
+        peer,
+        &mut authority,
+        1,
+        SUPPORT.union(Features::PAUSE),
+    )?;
+    let pause = checked(authority.begin(id, Action::Pause, NEGOTIATION_TIME, nz(100)))?;
+    checked(binding.prepare_delete(&authority, &registry, pause.ticket))?;
+    // Independent evidence that this paused table entry was removed.
+    checked(authority.complete(pause.ticket, Completion::Applied(Applied::Paused)))?;
+    let termination = checked(authority.begin(id, Action::Terminate, NEGOTIATION_TIME, nz(100)))?;
+    let local = checked(Local::new(
+        &associated,
+        binding,
+        &mut authority,
+        &registry,
+        termination.ticket,
+    ))?;
+    let mut bytes = [0; 27];
+    checked(local.write_frame(&mut bytes))?;
+    checked(local.arm(
+        &associated,
+        &mut authority,
+        &registry,
+        NEGOTIATION_TIME,
+        &bytes,
+    ))?;
+    checked(local.retired(&mut authority))?;
+    assert_eq!(
+        binding.prepare_delete(&authority, &registry, termination.ticket),
+        Err(Error::Action)
+    );
+    // The test supplies actual independent peer/firmware cleanup proof.
+    checked(authority.complete(termination.ticket, Completion::Applied(Applied::Terminated)))?;
+    assert!(authority.view(id).is_none());
     Ok(())
 }

@@ -1,0 +1,255 @@
+# MT7925 TWT production integration (#342)
+
+This checkpoint implements the command-session integration of the
+software agreement owner from #340. Actual native association, RF
+transmission and service-window qualification remain gated by #312.
+No TWT capability is advertised and no autonomous RF path is enabled.
+
+## Original MCU owner
+
+The existing serialized session sends the prepared 36-byte agreement
+record using unified command 0x14, with the unified-result event and
+returned command ID matched by the original transport. The actual
+physical doorbell executes under the existing station operation
+serialization and rechecks the exact shared TWT action, peer activation,
+parent activation and acknowledged BSS revision. RX does not require the
+station operation lock; the registry lock is released before waiting.
+
+A matching ACK is returned as an Acknowledged receipt, not Applied.
+The same shared authority is marked uncertain for every possibly
+published outcome, including a nonzero status, timeout and successful ACK.
+The ticket remains retained until independent definitive installation or
+cleanup evidence, preventing duplicate submission and premature slot
+reuse. A definite prepublication failure leaves the action available for
+retry by its original owner. No peer-wide teardown or reset is implied
+by the table-entry delete result.
+
+The MAC-info query (0x1a) is bound to the exact active station interface,
+its activation and acknowledged BSS revision. The hardware-BSSID is
+derived from the exact acknowledged BASIC selector using the same encoder mapping, not independently supplied or
+inferred from a recycled WCID. Physical query routing still requires
+qualification. The query requires a matching event ID,
+sequence, device epoch and hardware-BSSID selector, and checks the radio
+selector when explicitly configured. The concrete Port adapter checks
+identity at entry, doorbell and response. The full raw 64-bit counter
+does not by itself establish a shared clock incarnation, valid service
+window or actual RF wake.
+
+## Tests
+
+Managed nightly-2026-12-03 test `-p wireless-mt7925 --test twt_dialog`:
+17 passed. The new fixtures execute the original SessionTransport and
+DmaLink with independent MCU response bytes and a simulated ring backend:
+stale epoch, wrong event/sequence, unsolicited event, wrong hardware
+selector or radio, extended own-MAC mapping, closed interface, foreign
+session, guarded rejection, matching ACK, duplicate submission, nonzero
+status, and timeout.
+They check the actual published command bytes and preserved agreement
+ownership. No physical firmware response is inferred from these fixtures.
+
+## Concrete kernel code generation
+
+On checkpoint 0768bd1c, both adapter methods were instantiated using
+compile-only function references to the original Physical<Wyse> Port
+and 16-slot authority. Exact native 6.18.64 Wyse Kbuild/modpost passed;
+all ABI hashes remained unchanged. The actual emitted submit/read_tsf
+frames measured 1640/648 bytes; overall module maximum 1848 bytes
+(1031 frames), MT7925 888 and mac80211 1688 bytes. The compile-only
+references were removed, without enabling or invoking either operation.
+The existing nonallocatable .stack_sizes warning remains. Codegen
+artifact SHA256 2f679999d07e049230c6615e8aaf8c22afa662998662c7b9e2fea75e812be2c5.
+Evidence logs: qualification-20261205-genl/twt-342-20261210.
+Subsequent selector refinement e89c05c0 uses the existing acknowledged
+BASIC mapping and eliminates the independent selector parameter. The
+concrete code-generation check repeated on that exact source also
+passed: the same 1031/320/447 frame counts and stack maxima, and
+1640/648-byte submit/read_tsf frames. Kernel ABI unchanged.
+Final compile-only module SHA256:
+c4cb403a0a193e9c1051dec56ef2ea2aacfb1023c6324d6a9d263e49198208aa.
+No compile-only references or generated binaries retained.
+
+## Remaining physical gates
+
+Qualify actual MAC-info query response and hardware-BSSID mapping on
+the target firmware; correlate raw TSF with the exact clock incarnation.
+Connect original TWT action TX/RX and peer/PMF validation to the shared
+authority. The #360 management ingress Routed::into_admitted retains the
+original frame and replay proof for action consumers; do not reconstruct
+PMF admission or bypass the original management TX owner. Prove actual
+agreement installation, service-window timing and wake behavior,
+pause/resume, teardown scope, and old-event drainage.
+The positive transmit/association and data prerequisites #360/#361/#312
+must remain intact. Do not mark the task published on the strength of
+the software checkpoint or a raw TSF response alone.
+
+## Associated TSF sampling and correlation
+
+The native TSF query now captures actual host monotonic nanoseconds
+immediately before the guarded publication callback and after the
+matching firmware response. Both timestamps and the full raw report
+retain the original BSS revision; wrong host clock classes and ambiguous
+brackets cannot produce an observation. No timestamp is fabricated at
+the midpoint.
+
+Associated joins the original management RX source, native registry and
+shared connected MLME link. A qualified clock pair additionally requires
+the same physical radio/link incarnation and exact reported radio
+selector. Once independent physical evidence establishes that this
+firmware samples the associated TSF inside the command bracket, the
+adapter supplies interval-valued observations to the existing shared
+clock estimator. One TSF tick on each side and independently qualified
+measurement uncertainty are retained. The projection preserves full
+bounds and the estimator's validity horizon. A changed link admission,
+BSS revision or clock incarnation rejects previous mappings. This is
+schedule prediction only; no wake or RF authorization follows.
+
+19 focused tests pass, including actual session/DMA fixtures for
+query sampling order, reversed host interval, estimator coverage,
+different host/radio identity and replaced association admission.
+The actual firmware sampling contract remains physically unqualified.
+
+## Disconnected-BSS diagnostic, 2026-12-10
+
+Source `c81f2871` plus `scripts/physical-wireless/wyse-twt-tsf-probe.patch`
+(SHA256 `66ebc3f0f827df9f30c7ca582cc5316831acd671f50a85a3431aceb499373e38`)
+was built against the exact qualified Wyse ABI using the managed compiler.
+Kbuild/modpost passed; maximum frames 1848/888/1688 bytes (1033/324/447
+functions), and the instantiated diagnostic frame was 1000 bytes.
+Module SHA256 `451eeb31904173b6a24935301bd67c0dafa7e996f31954b30ce1234b0d603696`.
+ABI manifests before and after were identical.
+
+The first leased run stopped because the newer baseline harness expected
+an installation subcommand absent from this older worktree. Stock and
+firmware verification passed after restoration. The retry used the
+matching smoke harness in isolated scratch with one disconnected managed
+interface add/delete inserted (no link-up, scan, or association).
+The module bound PCI, booted real MT7925 firmware and acknowledged its
+receive-only regulatory transaction, but this base publishes only
+GET_WIPHY and GET_INTERFACE. NEW_INTERFACE returned EOPNOTSUPP before
+BSS creation, so the TSF probe never ran. Native retirement reported
+faulted false; stock restoration and firmware verification passed again.
+The lease was released; generated module/build scratch removed. Exact
+logs and harness copies remain in
+`qualification-20261205-genl/twt-342-20261210/physical-tsf` on Asus.
+Do not treat this as firmware rejection of MAC-info or TSF qualification.
+Repeat on the integrated #360 native client interface baseline when
+available. No TWT service windows or associated clock contract proved.
+
+## Physical MAC-info TSF receipt, 2026-12-10 14:16 Warsaw
+
+A disposable clean merge of TWT checkpoint `b349df0c3c06ce7f764b08b789af96e9f5449b75`
+and previously physically qualified #360 interface source
+`4c48b24163f71eb09b0d155294baccb7fd066bb6` yielded tree
+`e39ab14f3f2be8e87c91cc718ce8ba4fb7938e71`. The same diagnostic patch
+was applied without conflict. Exact kernel ABI unchanged; Kbuild/modpost
+passed; 1382/386/450 frames, maxima 2024/1064/1688 bytes (2048 limit).
+Module SHA256 `43de145f3c49c11fd74d027dd6ae7996c30e2425700eaad8f0e957fb583bc16b`.
+Under a separate exclusive Wyse lease, the matching harness created a
+managed interface without bringing it up, scanning or associating. The
+actual firmware answered all four native guarded MAC-info queries.
+WCID 19, generation 1, hardware BSSID 0, radio 0, reserved bytes [3,224]
+were unchanged across the four responses. Do not assign semantics to
+those reserved bytes.
+
+| TSF us | Before host ns | After host ns | RTT ns |
+| ---: | ---: | ---: | ---: |
+| 1103752 | 26405267981 | 26407532640 | 2264659 |
+| 1126627 | 26428101044 | 26430381032 | 2279988 |
+| 1149876 | 26451321302 | 26453565842 | 2244540 |
+| 1172847 | 26474301804 | 26476501957 | 2200153 |
+
+Counter delta 69095 us, host midpoint delta 69001570 ns. At nominal
+1 MHz, the intersection of host-minus-TSF brackets is
+[25301515981, 25303654957] ns (width 2138976 ns, before quantization).
+This supports a monotonic 1 MHz disconnected counter consistent with
+sampling within the command bracket; it does not prove sample timing,
+frequency accuracy or clock semantics for an associated AP. No RF or
+TWT update issued. `DEL_INTERFACE` is not exposed by this older #360
+snapshot, so the overall harness exited nonzero after successful query.
+Normal unbind/reset retired the native device with faulted false, stock
+boot/firmware and wired route verified, lease released. This is a
+positive MCU query receipt, not a full lifecycle smoke pass.
+Exact evidence and harness copies are retained at
+`qualification-20261205-genl/twt-342-20261210/combined-tsf`; generated
+combined source and module were deleted. No #360 worktree changes.
+
+## Associated setup dialogue and shared acceptance ownership
+
+The public raw setup-to-firmware preparation path is removed. The actual
+pending shared setup now reserves one host dialogue token inside its
+original authority slot. Tokens are nonzero and distinct from retained
+dialogues in the same association scope even across wrap; the token
+alone is not a host lifetime identifier. No second agreement, token
+counter, management packet slot, or firmware allocator was introduced.
+
+The native dialog derives the exact individual implicit request from
+the shared proposal, with exact representable mantissa/exponent and
+256-us installation duration geometry. It preserves all negotiated
+service flags and marks unqualified TWT Information operations disabled.
+S1G is a non-robust action under the existing PMF policy; the service
+period protection bit does not encrypt the management frame. The
+original native management owner supplies the same TX slot, DMA/PID
+ownership and actual publication/definite rollback gate. The dialogue
+verifies the exact staged frame and current associated link/BSS and
+pending ticket at arm. No response can join a private or rolled-back
+request. The existing admitted management ingress supplies the original
+frame and proof; wrong token/source/receiver, duplicate TWT IE,
+malformed or duplicate responses cannot prepare firmware installation.
+
+Explicit nonacceptance completes only the original setup with no
+installation. Actual acceptance is recorded before validating its
+parameters. The shared authority retains the observed peer-assigned
+flow even if unrepresentable or conflicting, suppresses conflicting
+service predictions and prevents reuse until qualified reconciliation.
+Valid acceptance atomically moves the original reserved key to the
+accepted flow while retaining Negotiating state and the original proposal
+in its action. The subsequent firmware installation must match that exact
+accepted result. Late acceptance retains its flow and uncertainty
+without authorizing an expired installation. The existing MCU exchange
+still marks possibly published results unknown, even when ACKed.
+
+Code checkpoints c1a62075 (dialog), b6d7ea7b (shared authority),
+89983bb7 (expanded admitted-response coverage). 11 shared, 27 MT7925
+and 7 ath12k focused regressions exercise original PMF admission, exact
+request geometry, rollback, nonacceptance, late acceptance, token wrap,
+observed-flow conflicts, actual reservation and MCU outcomes.
+
+The current #360 associated action transport validates BA bodies only
+and chooses pairwise protection for negotiated PMF. Handoff on #360
+requests category-aware use of that same physical slot for non-robust
+clear S1G, not a second management transport. #341 was informed of
+the general observed/accepted flow reservation contract. Actual
+associated AP negotiation, firmware agreement installation, service
+windows, wake/teardown, reset and #312 baseline remain physical gates.
+
+## Concrete dialogue code generation, 2026-12-10 15:21 Warsaw
+
+Request mode leaves the target wake time unset (zero); Suggest and Demand
+retain the proposed TSF. The mode distinction is verified by independently
+decoding the emitted request. See the IEEE 802.11 TWT element editor sample,
+table 9-297 and target wake time field paragraph:
+https://www.ieee802.org/11/email/stds-802-11-editors/pdfWfrAqBDNQm.pdf.
+
+Exact disposable merge of `c540b0b46de05904ae10d406d50aff4a98f505ef`
+and qualified #360 `f9e8cee5ba815d916d007eb32ab98c1935d4da17`:
+tree `d3be0382523c758e280f8b406a0f4c40b6413d84`. Compile-only
+function references instantiate the dialogue against the native
+heap-backed `Authority<Arena<Slot>>`; no code is invoked or installed.
+Kbuild/modpost passed, ABI manifest unchanged, 2048-byte stack gate
+passed. New/arm/cancel/receive frames: 616/472/248/1352 bytes;
+receive closures 904/8 bytes. Module/MT7925/MAC80211 maxima
+2040/1064/1688 bytes (1429/402/455 functions).
+Module SHA256:
+`e459a51f08a2c2625b67f693b697e51541322a4ba980609f3c08274672824e79`.
+The original compile receipt extraction failed only because Rust's
+demangled spelling included angle brackets; corrected extraction and
+the final independent rebuild both passed. Patch, ABI checks, stack
+and build logs: `qualification-20261205-genl/twt-342-20261210/dialog-codegen`.
+Disposable source and generated objects removed.
+
+All 46 focused hosted tests pass (28 MT7925, 11 shared, 7 ath12k).
+No live association, agreement installation or service-window evidence
+is claimed from this compile-only checkpoint. #360 action transport
+is still BA-specific; the handoff requests category-aware S1G
+dispatch using its original management TX/RX owner. The #312 gate
+is still blocked on #360 and #361.

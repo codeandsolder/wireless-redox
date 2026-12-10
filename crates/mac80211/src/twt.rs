@@ -12,7 +12,7 @@ pub mod wire;
 
 pub use authority::{
     Action, Applied, Authority, Availability, Completion, Evidence, HostService, Id, Pending, Slot,
-    State, Ticket, View, WindowId,
+    State, TeardownEvent, TeardownStage, Ticket, View, WindowId,
 };
 pub use window::{Position, Recurrence, Schedule, TimeRange, Window};
 
