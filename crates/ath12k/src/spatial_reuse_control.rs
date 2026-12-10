@@ -83,8 +83,12 @@ pub enum ThresholdAbi {
 /// Explicit WMI profile selected by the hardware capability owner.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Profile {
-    /// VDEV range layout and units.
-    pub vdev: VdevAbi,
+    /// Independently qualified VDEV range command, including layout and units.
+    ///
+    /// The radio threshold/bitmap services do not establish that the target
+    /// registers the optional VDEV range command. A host encoder or TLV
+    /// schema alone is not evidence that the target implements it.
+    pub vdev: Option<VdevAbi>,
     /// Actual threshold parameter units.
     pub threshold: ThresholdAbi,
 }
@@ -493,6 +497,7 @@ pub fn authorize_vdev<'a, P: PolicyProvider>(
     range: Range,
 ) -> Result<AuthorizedCommand<'a>, Error> {
     context.capability()?;
+    let abi = context.profile.vdev.ok_or(Error::Unsupported)?;
     if !setting.active() || (setting.srg.is_some() && !context.services.contains(SRG_SERVICE)) {
         return Err(Error::Unsupported);
     }
@@ -514,7 +519,7 @@ pub fn authorize_vdev<'a, P: PolicyProvider>(
     Ok(AuthorizedCommand {
         radio: context.radio,
         profile: context.profile,
-        frame: vdev_range(context.profile.vdev, link.binding.target, Some(range)),
+        frame: vdev_range(abi, link.binding.target, Some(range)),
         target: Some(link.binding.target),
         cohort: context.live,
         rf: true,
@@ -589,13 +594,14 @@ pub fn disable_vdev(
     target: VifTarget,
 ) -> Result<AuthorizedCommand<'_>, Error> {
     context.capability()?;
+    let abi = context.profile.vdev.ok_or(Error::Unsupported)?;
     if target.radio != context.radio {
         return Err(Error::Identity);
     }
     Ok(AuthorizedCommand {
         radio: context.radio,
         profile: context.profile,
-        frame: vdev_range(context.profile.vdev, target, None),
+        frame: vdev_range(abi, target, None),
         target: Some(target),
         cohort: &[],
         rf: false,
