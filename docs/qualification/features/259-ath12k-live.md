@@ -568,3 +568,57 @@ production adapter compile successfully: compare_tqm 400 bytes,
 LocalReport::resolve 592 bytes, Transport::inspect_wbe_ppdu_user
 1168 bytes, adapter controller inspection 464 bytes (stack-size
 metadata; all listed below 2048 bytes).
+
+## 2026-12-10 — shared typed timing capture replay and ingress recovery
+
+Recovered serial validator job 000000218 (merge conflict, not a
+reported decoder regression) into wr-clock-ppdu-20261210-2141.
+7f2619a0 reconciles 34abd95e, preserving both original TWT ingress
+and typed PPDU events. LocalReport exposes its original validated
+physical Route and Header independently of the current peer lookup;
+this is the interface for the subsequent #224 PPDU clock bridge,
+not a new clock assignment. The common start and report-header
+timestamp remain independent. 8c70f2ba factors original native CE5
+versus negotiated HTC PPDU extents and management RX conversion,
+without removing other typed event paths.
+
+The archived original WRPPDU1/2/3 data formats are decoded by
+one Capture implementation. WRPPDU1 and 2 can both contain HTT
+0x28 timing messages of exactly 32 bytes; only versions 2/3 admit
+WBM source records. WRPPDU3 additionally admits source bit30 for
+the original fixed 72-byte MMIO record with explicit aperture result,
+selector before/after, resolution, independent TQM/MXI host brackets
+and unmodified counter words. Source bit31 remains WBM status-only,
+combined or foreign source flags rejected. An invalid aperture record
+is retained as invalid with original raw values, not silently dropped
+or treated as a calibrated clock measurement. Valid brackets must be
+ordered inside the original record's observer boundaries. The mixed
+iterator preserves capture ordering and all loss counters; the PPDU
+iterator explicitly selects PPDU entries. No new firmware decoder,
+counter identity, epoch, frequency, packet boundary or accounting
+authorization is inferred by capture decoding.
+
+Original exact register/offset regression payloads at offsets
+124 (QCN), 1028 (IPQ), 6432 (HTT offset) of #224 third-boot
+long-baseline-2112/capture/reports.bin SHA256
+37a45667095471326c0eb5dad1a04d9134a901e3bd67e77409b52c4247ca6573.
+Raw bytes extracted from original capture, not generated from the
+expected semantic fields. Regressions exercise original host brackets
+and physical source separation, all truncations, malformed validity,
+foreign source flags, reversed bracket, version discriminators,
+preservation of failed aperture and original short HTT message.
+Original LocalReport route/header also checked against original
+common-bearing fixture.
+
+156 focused host tests and strict Clippy passed before the final
+archival HTT-only offset admission. Original four WRPPDU3 files
+(329+324+637+354 = 1644 records, zero loss) decoded successfully
+by the Rust audit, 40 MLO reports and 80 valid register batches.
+No additional hardware experiment; this is replay of the retained
+original #224 physical evidence. All capture receipts and replay
+logs remain in the original scoped Asus receipt root:
+ /home/jan/build/wireless-redox/quality/physical-qualification-20261206/wave7-clock-224-20261210/stock-1915/ppdu-decoder-replay
+The existing #224 candidate fa7264c0 also failed its serial merge
+(000000222) after new main changes. Keep implementation publication
+separate and reconcile typed timing ingress after #259 publishes;
+do not silently discard either TWT/PPDU or clock event paths.
