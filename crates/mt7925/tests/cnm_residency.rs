@@ -2,13 +2,13 @@
 use core::num::NonZeroU64;
 use wireless_mac80211::telemetry::Clock;
 use wireless_mt7925::{
-    cnm_residency::{self, Absence, Binding, Error, Link, Owner, Report, Update},
+    cnm_residency::{self, Absence, Binding, Error, Ingest, Link, Owner, Report, Update},
     mcu_rx::{Origin, Sequencer},
     pci::RingKind,
     session::{Epoch, Event, Session},
     station::{Operation, Outcome, Registry},
     status::Station,
-    transport::{Received, Routed},
+    transport::{Observation, Received, Routed},
 };
 
 const EPOCH: Epoch = Epoch {
@@ -69,12 +69,11 @@ fn bind(
     ))
 }
 
-fn capture(
-    owner: &Owner,
-    registry: &Registry,
+fn route<T>(
     event: Event<'_>,
     origin: Origin,
-) -> Result<Option<cnm_residency::Receipt>, Error> {
+    consume: impl FnOnce(Observation<'_>) -> Result<T, Error>,
+) -> Result<Option<T>, Error> {
     let mut packet = vec![0; wireless_mt7925::mcu::RX_HEADER_LEN];
     packet[36] = event.id;
     packet[37] = event.sequence;
@@ -91,9 +90,33 @@ fn capture(
         .route(&mut session, &packet)
         .map_err(|_| Error::Geometry)?
     {
-        Routed::Event(observation) => owner.capture(registry, observation),
+        Routed::Event(observation) => consume(observation).map(Some),
         _ => Ok(None),
     }
+}
+
+fn capture(
+    owner: &Owner,
+    registry: &Registry,
+    event: Event<'_>,
+    origin: Origin,
+) -> Result<Option<cnm_residency::Receipt>, Error> {
+    Ok(route(event, origin, |observation| {
+        owner.capture(registry, observation)
+    })?
+    .flatten())
+}
+
+fn ingest(
+    owner: &mut Owner,
+    registry: &Registry,
+    event: Event<'_>,
+    origin: Origin,
+) -> Result<Ingest, Error> {
+    route(event, origin, |observation| {
+        owner.ingest(registry, observation)
+    })?
+    .ok_or(Error::Geometry)
 }
 
 #[test]
@@ -489,6 +512,155 @@ fn queued_raw_events_cannot_cross_binding_boundaries() -> Result<(), String> {
     assert_eq!(
         owner.bind_after_fence(&registry, station, changed.link, wrong.boundary()),
         Err(Error::Clock)
+    );
+    Ok(())
+}
+
+#[test]
+fn raw_diagnostic_ingress_never_creates_or_rebinds_link_authority() -> Result<(), String> {
+    let mut registry = Registry::new(EPOCH);
+    let station = activate(&mut registry)?;
+    let mut owner = Owner::new(EPOCH, CLOCK);
+    let mut ingress = Sequencer::new(EPOCH, CLOCK);
+    let stale_boundary = ingress.boundary();
+    let first = check(ingress.stamp(RingKind::RxData, 11))?;
+    assert_eq!(
+        check(ingest(&mut owner, &registry, event(&ABSENT), first))?,
+        Ingest::Unbound
+    );
+    let raw = owner.latest_raw(0).ok_or("missing raw observation")?;
+    assert_eq!(raw.received(), first);
+    assert_eq!(raw.header(), [0, 0, 6, 0]);
+    assert_eq!(raw.report().absence(), Absence::Absent);
+    assert_eq!(raw.report().quota, 2);
+    let link = Link {
+        id: Some(0),
+        incarnation: number(1)?,
+    };
+    assert_eq!(
+        owner.bind_after_fence(&registry, station, link, stale_boundary),
+        Err(Error::Order)
+    );
+    let binding = check(owner.bind_after_fence(&registry, station, link, ingress.boundary()))?;
+    assert_eq!(owner.latest(&registry, binding), None);
+    assert_eq!(
+        check(ingest(&mut owner, &registry, event(&ABSENT), first))?,
+        Ingest::Duplicate
+    );
+    assert_eq!(owner.latest(&registry, binding), None);
+    assert_eq!(
+        ingest(&mut owner, &registry, event(&PRESENT), first),
+        Err(Error::Order)
+    );
+
+    let second = check(ingress.stamp(RingKind::RxMcu, 12))?;
+    assert_eq!(
+        check(ingest(&mut owner, &registry, event(&PRESENT), second))?,
+        Ingest::Observed
+    );
+    let qualified = owner
+        .latest(&registry, binding)
+        .ok_or("missing qualified observation")?;
+    assert_eq!(qualified.received(), second);
+    assert_eq!(qualified.report().absence(), Absence::Present);
+    assert_eq!(owner.latest_raw(0).ok_or("missing raw")?.received(), second);
+
+    // Rebinding cannot resurrect already consumed or queued raw observations.
+    let queued = check(ingress.stamp(RingKind::RxData, 13))?;
+    check(registry.close(station))?;
+    check(registry.cancel_close(station))?;
+    check(registry.activate(station))?;
+    let replacement = check(owner.bind_after_fence(
+        &registry,
+        station,
+        Link {
+            id: Some(0),
+            incarnation: number(2)?,
+        },
+        ingress.boundary(),
+    ))?;
+    assert_ne!(replacement, binding);
+    assert_eq!(
+        check(ingest(&mut owner, &registry, event(&ABSENT), queued))?,
+        Ingest::Unbound
+    );
+    assert_eq!(owner.latest(&registry, binding), None);
+    assert_eq!(owner.latest(&registry, replacement), None);
+    assert_eq!(
+        owner.latest_raw(0).ok_or("missing queued raw")?.received(),
+        queued
+    );
+
+    let latest = check(ingress.stamp(RingKind::RxMcu, 14))?;
+    assert_eq!(
+        check(ingest(&mut owner, &registry, event(&ABSENT), latest))?,
+        Ingest::Observed
+    );
+    assert_eq!(
+        owner
+            .latest(&registry, replacement)
+            .ok_or("missing replacement")?
+            .received(),
+        latest
+    );
+    Ok(())
+}
+
+#[test]
+fn original_serialized_ingress_orders_all_bss_and_preserves_unknown_diagnostics()
+-> Result<(), String> {
+    let registry = Registry::new(EPOCH);
+    let mut owner = Owner::new(EPOCH, CLOCK);
+    let mut ingress = Sequencer::new(EPOCH, CLOCK);
+    let first = check(ingress.stamp(RingKind::RxMcu, 10))?;
+    assert_eq!(
+        check(ingest(&mut owner, &registry, event(&ABSENT), first))?,
+        Ingest::Unbound
+    );
+    let second = check(ingress.stamp(RingKind::RxData, 11))?;
+    let mut unknown = ABSENT;
+    unknown[0] = 255;
+    unknown[8] = 99;
+    assert_eq!(
+        check(ingest(&mut owner, &registry, event(&unknown), second))?,
+        Ingest::Unbound
+    );
+    let raw = owner.latest_raw(255).ok_or("missing unknown raw")?;
+    assert_eq!(raw.report().absence(), Absence::Unknown(99));
+    assert_eq!(raw.received(), second);
+    assert_eq!(owner.latest_raw(254), None);
+    assert_eq!(
+        ingest(&mut owner, &registry, event(&PRESENT), first),
+        Err(Error::Order)
+    );
+    assert_eq!(
+        ingest(&mut owner, &registry, event(&PRESENT), second),
+        Err(Error::Order)
+    );
+    let malformed = check(ingress.stamp(RingKind::RxData, 12))?;
+    assert_eq!(
+        ingest(&mut owner, &registry, event(&unknown[..11]), malformed),
+        Err(Error::Wire(wireless_mt7925::tlv::Error::TruncatedRecord))
+    );
+    assert_eq!(owner.latest_raw(255), Some(raw));
+    assert_eq!(
+        owner
+            .latest_raw(0)
+            .ok_or("missing original raw")?
+            .received(),
+        first
+    );
+    let wrong = check(ingress.stamp(RingKind::RxData, 9))?;
+    assert_eq!(
+        ingest(&mut owner, &registry, event(&PRESENT), wrong),
+        Err(Error::Order)
+    );
+    assert_eq!(
+        owner
+            .latest_raw(0)
+            .ok_or("missing original raw")?
+            .received(),
+        first
     );
     Ok(())
 }

@@ -168,6 +168,47 @@ impl Binding {
     }
 }
 
+/// Raw decoded CNM observation. No BSS or link lifetime is inferred.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Raw {
+    received: Origin,
+    report: Report,
+    header: [u8; 4],
+}
+
+impl Raw {
+    /// Original mailbox receipt.
+    #[must_use]
+    pub const fn received(self) -> Origin {
+        self.received
+    }
+
+    /// Original flag, quota and opaque known-record fields.
+    #[must_use]
+    pub const fn report(self) -> Report {
+        self.report
+    }
+
+    /// Original extended ID, sequence, options and source/destination.
+    #[must_use]
+    pub const fn header(self) -> [u8; 4] {
+        self.header
+    }
+}
+
+/// Disposition of a record routed through the real serialized MCU consumer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Ingest {
+    /// Not a known CNM observation.
+    Unrelated,
+    /// Raw observation only, without qualified BSS/link attribution.
+    Unbound,
+    /// New qualified observation for the original active binding.
+    Observed,
+    /// Exact already-consumed receipt.
+    Duplicate,
+}
+
 /// Qualified CNM observation, suitable for deferred delivery and telemetry.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Receipt {
@@ -248,6 +289,9 @@ pub struct Owner {
     epoch: Epoch,
     clock: Clock,
     slots: [Option<Slot>; BSS_COUNT as usize],
+    raw: [Option<Raw>; BSS_COUNT as usize],
+    outside: Option<Raw>,
+    last_ingress: Option<Raw>,
 }
 
 impl Owner {
@@ -258,12 +302,16 @@ impl Owner {
             epoch,
             clock,
             slots: [None; BSS_COUNT as usize],
+            raw: [None; BSS_COUNT as usize],
+            outside: None,
+            last_ingress: None,
         }
     }
 
     /// Bind an active BSS to its negotiated logical link after the external
     /// firmware/RX fence. Sample the boundary after that fence and activation,
-    /// while holding registry serialization, before publishing the new binding. A repeated identical bind preserves observations;
+    /// while holding registry serialization, before publishing the new binding.
+    /// A repeated identical bind preserves observations;
     /// a new activation or link lifetime begins with no observation.
     ///
     /// # Errors
@@ -310,12 +358,16 @@ impl Owner {
         }
         let slot = &mut self.slots[usize::from(bss)];
         if slot.is_none_or(|slot| slot.binding != binding) {
-            if slot.is_some_and(|old| {
-                boundary.serial() < old.boundary_serial
-                    || old
-                        .latest
-                        .is_some_and(|receipt| boundary.serial() < receipt.received.serial().get())
-            }) {
+            if self
+                .last_ingress
+                .is_some_and(|last| boundary.serial() < last.received.serial().get())
+                || slot.is_some_and(|old| {
+                    boundary.serial() < old.boundary_serial
+                        || old.latest.is_some_and(|receipt| {
+                            boundary.serial() < receipt.received.serial().get()
+                        })
+                })
+            {
                 return Err(Error::Order);
             }
             *slot = Some(Slot {
@@ -340,6 +392,17 @@ impl Owner {
         registry: &Registry,
         observation: Observation<'_>,
     ) -> Result<Option<Receipt>, Error> {
+        let Some(raw) = self.decode_raw(registry, observation)? else {
+            return Ok(None);
+        };
+        Ok(self.attribute(registry, raw))
+    }
+
+    fn decode_raw(
+        &self,
+        registry: &Registry,
+        observation: Observation<'_>,
+    ) -> Result<Option<Raw>, Error> {
         let event = observation.event();
         let received = *observation.origin();
         if received.epoch() != self.epoch || registry.epoch() != self.epoch {
@@ -348,21 +411,7 @@ impl Owner {
         if received.stamp().clock != self.clock {
             return Err(Error::Clock);
         }
-        let Some(decoded) = decode(event)? else {
-            return Ok(None);
-        };
-        let Some(slot) = self
-            .slots
-            .get(usize::from(decoded.report.bss))
-            .and_then(Option::as_ref)
-        else {
-            return Ok(None);
-        };
-        if received.serial().get() <= slot.boundary_serial || !slot.binding.current(registry) {
-            return Ok(None);
-        }
-        Ok(Some(Receipt {
-            binding: slot.binding,
+        Ok(decode(event)?.map(|decoded| Raw {
             received,
             report: decoded.report,
             header: [
@@ -372,6 +421,82 @@ impl Owner {
                 event.source_destination,
             ],
         }))
+    }
+
+    fn attribute(&self, registry: &Registry, raw: Raw) -> Option<Receipt> {
+        let slot = self.slots.get(usize::from(raw.report.bss))?.as_ref()?;
+        if raw.received.serial().get() <= slot.boundary_serial || !slot.binding.current(registry) {
+            return None;
+        }
+        Some(Receipt {
+            binding: slot.binding,
+            received: raw.received,
+            report: raw.report,
+            header: raw.header,
+        })
+    }
+
+    /// Record the original wire observation independently of attribution.
+    ///
+    /// The caller serializes the original mailbox consumer and registry.
+    /// No bound slot is created implicitly. An unknown BSS selector is
+    /// retained separately, and cannot index a real host BSS.
+    ///
+    /// # Errors
+    /// Invalid wire event, wrong epoch/clock, or backward/conflicting receipt.
+    pub fn ingest(
+        &mut self,
+        registry: &Registry,
+        observation: Observation<'_>,
+    ) -> Result<Ingest, Error> {
+        let Some(raw) = self.decode_raw(registry, observation)? else {
+            return Ok(Ingest::Unrelated);
+        };
+        if let Some(previous) = self.last_ingress {
+            if raw.received.serial() == previous.received.serial() {
+                return if raw == previous {
+                    Ok(Ingest::Duplicate)
+                } else {
+                    Err(Error::Order)
+                };
+            }
+            if raw.received.serial() < previous.received.serial()
+                || raw
+                    .received
+                    .stamp()
+                    .ticks
+                    .wrapping_sub(previous.received.stamp().ticks)
+                    >= 1_u64 << 63
+            {
+                return Err(Error::Order);
+            }
+        }
+        let disposition = match self.attribute(registry, raw) {
+            None => Ingest::Unbound,
+            Some(receipt) => match self.observe(registry, receipt)? {
+                Update::Observed => Ingest::Observed,
+                Update::Duplicate => Ingest::Duplicate,
+            },
+        };
+        // Commit raw state only after validation and any qualified update.
+        // Neither the bounded raw store nor the global ingress cursor can
+        // change on an invalid/reordered receipt.
+        *self
+            .raw
+            .get_mut(usize::from(raw.report.bss))
+            .unwrap_or(&mut self.outside) = Some(raw);
+        self.last_ingress = Some(raw);
+        Ok(disposition)
+    }
+
+    /// Last raw observation for the given physical BSS selector.
+    /// Unknown selectors are retained only in one bounded diagnostic slot.
+    #[must_use]
+    pub fn latest_raw(&self, bss: u8) -> Option<Raw> {
+        self.raw
+            .get(usize::from(bss))
+            .copied()
+            .unwrap_or_else(|| self.outside.filter(|raw| raw.report.bss == bss))
     }
 
     /// Publish an original captured receipt, rejecting stale activations

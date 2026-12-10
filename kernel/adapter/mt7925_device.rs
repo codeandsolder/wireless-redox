@@ -589,6 +589,21 @@ where
         Ok(link)
     }
 
+    /// Attach CNM telemetry to the original BSS/link only after its
+    /// genuine producer fence. This is separate from peer WCID activation.
+    ///
+    /// # Safety
+    /// The caller owns the original upper lifecycle, and old BSS/link
+    /// event producers and host queues have been excluded and joined.
+    pub(crate) unsafe fn bind_cnm_after_fence(
+        &self,
+        station: Station,
+        link: wireless_mt7925::cnm_residency::Link,
+    ) -> Result<wireless_mt7925::cnm_residency::Binding> {
+        // SAFETY: the caller supplies the original BSS/link fence.
+        unsafe { self.stations.bind_cnm_after_fence(&self.context.mailbox, station, link) }
+    }
+
     /// Prepare a fresh original management WCID and its closed data policy.
     /// The original association peer is already reserved; unpublished
     /// failures release only this private link, leaving the peer retryable.
