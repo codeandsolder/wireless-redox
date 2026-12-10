@@ -134,3 +134,41 @@ logs and harness copies remain in
 Do not treat this as firmware rejection of MAC-info or TSF qualification.
 Repeat on the integrated #360 native client interface baseline when
 available. No TWT service windows or associated clock contract proved.
+
+## Physical MAC-info TSF receipt, 2026-12-10 14:16 Warsaw
+
+A disposable clean merge of TWT checkpoint `b349df0c3c06ce7f764b08b789af96e9f5449b75`
+and previously physically qualified #360 interface source
+`4c48b24163f71eb09b0d155294baccb7fd066bb6` yielded tree
+`e39ab14f3f2be8e87c91cc718ce8ba4fb7938e71`. The same diagnostic patch
+was applied without conflict. Exact kernel ABI unchanged; Kbuild/modpost
+passed; 1382/386/450 frames, maxima 2024/1064/1688 bytes (2048 limit).
+Module SHA256 `43de145f3c49c11fd74d027dd6ae7996c30e2425700eaad8f0e957fb583bc16b`.
+Under a separate exclusive Wyse lease, the matching harness created a
+managed interface without bringing it up, scanning or associating. The
+actual firmware answered all four native guarded MAC-info queries.
+WCID 19, generation 1, hardware BSSID 0, radio 0, reserved bytes [3,224]
+were unchanged across the four responses. Do not assign semantics to
+those reserved bytes.
+
+| TSF us | Before host ns | After host ns | RTT ns |
+| ---: | ---: | ---: | ---: |
+| 1103752 | 26405267981 | 26407532640 | 2264659 |
+| 1126627 | 26428101044 | 26430381032 | 2279988 |
+| 1149876 | 26451321302 | 26453565842 | 2244540 |
+| 1172847 | 26474301804 | 26476501957 | 2200153 |
+
+Counter delta 69095 us, host midpoint delta 69001570 ns. At nominal
+1 MHz, the intersection of host-minus-TSF brackets is
+[25301515981, 25303654957] ns (width 2138976 ns, before quantization).
+This supports a monotonic 1 MHz disconnected counter consistent with
+sampling within the command bracket; it does not prove sample timing,
+frequency accuracy or clock semantics for an associated AP. No RF or
+TWT update issued. `DEL_INTERFACE` is not exposed by this older #360
+snapshot, so the overall harness exited nonzero after successful query.
+Normal unbind/reset retired the native device with faulted false, stock
+boot/firmware and wired route verified, lease released. This is a
+positive MCU query receipt, not a full lifecycle smoke pass.
+Exact evidence and harness copies are retained at
+`qualification-20261205-genl/twt-342-20261210/combined-tsf`; generated
+combined source and module were deleted. No #360 worktree changes.
