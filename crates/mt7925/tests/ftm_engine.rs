@@ -767,6 +767,15 @@ const NATIVE_BURSTS: &[(u8, u8, bool, &[i64])] = &[
             1_759_066, 2_182_735, 2_184_655, 1_823_748,
         ],
     ),
+    (
+        11,
+        11,
+        false,
+        &[
+            1_809_453, 2_234_875, 2_230_138, 1_809_375, 1_809_168, 1_762_791, 1_753_880, 1_805_950,
+            1_809_045, 1_809_300,
+        ],
+    ),
 ];
 
 fn native_capture_frame<'a>(
@@ -862,7 +871,7 @@ fn check_native_feedback(
 #[test]
 fn captured_native_bursts_match_original_timestamps_and_peer_followups() -> Result<(), String> {
     use core::num::NonZeroU8;
-    // Eight actual bursts, including a terminal feedback without its own TMR.
+    // Nine actual bursts, including a terminal feedback without its own TMR.
     // Original RX frame, TMR, coherent PHY words, oracle fine/lanes and
     // table/bias. Nominal diagnostic intervals, not calibrated range.
     let mut data = &include_bytes!("ftm/native-burst.bin")[..];
