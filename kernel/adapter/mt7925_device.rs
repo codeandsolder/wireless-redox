@@ -957,22 +957,22 @@ where
             })?;
             self.remove_retirement_keys(lease, core::slice::from_ref(&link.binding))?;
         }
-        // Disconnect every BSS before MLD_OFF can retire a whole firmware
-        // group. Preserve acknowledged disconnected parents on retries.
+        // Deactivate every BSS before MLD_OFF can retire a whole firmware
+        // group. Preserve acknowledged inactive parents on retries.
         for link in &inventory {
             match self.retirement_phase(link.interface)? {
                 Phase::Closing => {
-                    self.disconnect_closed_client(link.interface, link.binding.station)?
+                    self.deactivate_closed_client(link.interface, link.binding.station)?
                 }
                 Phase::Reconfigured => {
-                    let disconnected = self.stations.encode(|registry| {
+                    let inactive = self.stations.encode(|registry| {
                         registry.record(link.interface).is_ok_and(|record| {
                             record.bss_profile().is_some_and(|profile| {
-                                profile.state == wireless_mt7925::control::BssState::Disconnected
+                                profile.state == wireless_mt7925::control::BssState::Inactive
                             })
                         })
                     });
-                    if !disconnected {
+                    if !inactive {
                         return Err(Failure::Station(StationError::Phase.into()));
                     }
                 }
@@ -1024,11 +1024,11 @@ where
         Ok(removed)
     }
 
-    /// Disconnect a closed original client BSS. All its key and TX owners
+    /// Deactivate a closed original client BSS. All its key and TX owners
     /// must already be joined. Keep the parent and broadcast status
     /// admissions closed until the independent physical event fence.
     #[inline(never)]
-    pub(crate) fn disconnect_closed_client(
+    pub(crate) fn deactivate_closed_client(
         &mut self,
         interface: Station,
         peer: Station,
@@ -1040,7 +1040,7 @@ where
         let mut arp = [0; 12];
         let ticket = self.stations.begin(interface, Operation::Update)?;
         let result = self.program_advance(ticket, None, |registry, target, requests| {
-            Self::encode_client_disconnect(
+            Self::encode_client_deactivation(
                 registry,
                 target,
                 peer,
@@ -1057,7 +1057,7 @@ where
     }
 
     #[inline(never)]
-    fn encode_client_disconnect<'a>(
+    fn encode_client_deactivation<'a>(
         registry: &wireless_mt7925::station::Registry,
         target: wireless_mt7925::station::Target,
         peer: Station,
@@ -1089,7 +1089,7 @@ where
         )?;
         requests
             .push(
-                control::disconnect_client(registry, target.ticket(), peer, output)?,
+                control::deactivate_client(registry, target.ticket(), peer, output)?,
                 GFP_KERNEL,
             )
             .map_err(|_| control::Error::Storage)
