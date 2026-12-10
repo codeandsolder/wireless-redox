@@ -742,3 +742,53 @@ mod residual_peer {
         Ok(())
     }
 }
+
+#[test]
+fn parser_cache_flush_completion_is_distinct_from_aggregate_idle() -> Result<(), String> {
+    use wireless_ath12k::dp_hw::wbm::ParserCache;
+
+    let fixture = include_str!("fixtures/wave7-wbm-parser-flush.txt");
+    let mut phases = [[false; 3]; 2];
+    let aggregate = pair()?;
+    for line in fixture.lines() {
+        let member = usize::from(line.contains("member=soc@0:wifi"));
+        let phase = if line.contains("parser-flush-before ") {
+            0
+        } else if line.contains("parser-flush-result ") {
+            1
+        } else if line.contains("parser-flush-restore ") {
+            2
+        } else {
+            return Err("unknown phase".into());
+        };
+        let field = |key: &str| -> Result<u32, String> {
+            let value = line
+                .split_whitespace()
+                .find_map(|field| field.strip_prefix(key))
+                .ok_or_else(|| format!("missing {key}"))?;
+            u32::from_str_radix(value, 16).map_err(|error| error.to_string())
+        };
+        let control = field("ctrl=")?;
+        let status = field("status=")?;
+        let observed = ParserCache::read(BOOTS[member], |register| match register.offset {
+            0xa3_4074 => Ok(control),
+            0xa3_4078 => Ok(status),
+            _ => Err("unexpected register"),
+        })
+        .map_err(|error| format!("{error:?}"))?;
+        assert_eq!(observed.boot(), BOOTS[member]);
+        assert_eq!(observed.baseline(), phase != 1);
+        assert_eq!(observed.flush_complete(), phase == 1);
+        assert!(!aggregate[member].idle_indicated());
+        assert!(!phases[member][phase]);
+        phases[member][phase] = true;
+    }
+    assert_eq!(phases, [[true; 3]; 2]);
+    for value in [u32::MAX, 0xdead_c0de] {
+        assert!(matches!(
+            ParserCache::read(BOOTS[0], |_| Ok::<_, ()>(value)),
+            Err(Error::Read(ReadError::Unavailable(_)))
+        ));
+    }
+    Ok(())
+}

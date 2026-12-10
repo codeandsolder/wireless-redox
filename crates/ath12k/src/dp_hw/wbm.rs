@@ -43,6 +43,56 @@ fn read_ring<E>(
     peer::read_ring(read, WBM_BASE + base, WBM_BASE + head, WBM_BASE + writeback)
 }
 
+/// A sample of the original WBM MSDU parser-cache controls.
+///
+/// The cache-1 flush transition was physically observed on both Wave7
+/// members. Its completion does not imply WBM aggregate idle or a DMA fence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ParserCache {
+    boot: BootIdentity,
+    /// Raw parser control.
+    pub control: u32,
+    /// Raw parser status.
+    pub status: u32,
+}
+
+impl ParserCache {
+    /// Read the parser control and status without changing hardware.
+    ///
+    /// # Errors
+    /// An unavailable register or failed MMIO read rejects the sample.
+    pub fn read<E>(
+        boot: BootIdentity,
+        mut read: impl FnMut(Register) -> Result<u32, E>,
+    ) -> Result<Self, Error<E>> {
+        Ok(Self {
+            boot,
+            control: word(&mut read, 0x74)?,
+            status: word(&mut read, 0x78)?,
+        })
+    }
+
+    /// The original device incarnation.
+    #[must_use]
+    pub const fn boot(&self) -> BootIdentity {
+        self.boot
+    }
+
+    /// Cache 2 disabled, cache-1 request clear, parser in the physically
+    /// observed initial or restored state.
+    #[must_use]
+    pub const fn baseline(&self) -> bool {
+        self.control == 4 && self.status == 0x420
+    }
+
+    /// Cache-1 request held and completion observed, with cache 2 disabled.
+    /// This is only the qualified parser-cache state.
+    #[must_use]
+    pub const fn flush_complete(&self) -> bool {
+        self.control == 5 && self.status == 0xc20
+    }
+}
+
 /// A complete sequential sample in the original powered boot.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Observation {

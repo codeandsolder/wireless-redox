@@ -2295,3 +2295,29 @@ Native peer admission now uses one session for both families,
 with per-chip ring geometry and typed original diagnostic
 writes. The running boot lane rejects the other chip's TQM
 layout. Host readback cannot sample RXDMA output registers.
+
+Mode 20 held the same admission controls and issued the ordinary WBM
+MSDU parser cache-1 flush through the powered host mapping, preserving
+cache-2 disable and all original descriptor addresses. The control
+at 0xa34074 changed 4 to 5 on each member; the status at 0xa34078
+changed 0x420 to 0xc20 on the first paired completion sample. Both
+original controls and status returned to 4 and 0x420 after the trial.
+The completion bit was therefore a real, reversible request-associated
+acknowledgement, not a pre-existing idle level.
+
+With the requests held, the ordinary UMAC idle request still exhausted
+2000 polls at signal 0x14, WBM status 0x174fff, idle sequence zero and
+REO cache configuration 0x8609ff on both members. No aggregate fence
+follows from parser completion. Source 894dcd89, candidate SHA256
+af05921fff94e6554d4c3b5751f53a2603c56688d663c88f12e060ee074456d0.
+Receipt wave7-fence-354-20261210-fw-parser-flush/cycle.txt SHA256
+139db7ec215a312830e8496f81af2ee794dbf0b3f95ae5bd53033f145caf0f18.
+11674 complete events, no early coherent frees, 16/17 early streaming
+unmaps, 180 subsequent coherent frees/member. Stock AP restored and
+lease released. The native parser observer represents the qualified
+control/status states separately from WBM aggregate idle; it does not
+introduce a production flush write as a substitute for missing drainage.
+
+The remaining investigation must establish the other TQM/WBM/REO
+aggregate-idle prerequisites and independent interconnect isolation;
+RXDMA producer state across OFF remains unavailable through host MMIO.
