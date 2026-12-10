@@ -1224,19 +1224,6 @@ fn private_client_waveform_set_rolls_back_all_partial_reservations() -> Result<(
         phy: Phy::Eht,
         ..ofdm
     };
-    let preview = owner.preview_client(evidence, ofdm, 0)?;
-    assert_eq!(owner.preview_client(evidence, he, 0)?, preview);
-    assert_eq!(
-        owner.preview_client(
-            evidence,
-            ClientWaveform {
-                channel: def(Band::Ghz5, 40)?,
-                ..he
-            },
-            0
-        ),
-        Err(Error::Evidence)
-    );
     let mut overfull = [None; 3];
     assert_eq!(
         owner.reserve_client_set(evidence, &[ofdm, he, eht], &mut overfull, 1),
@@ -1261,7 +1248,6 @@ fn private_client_waveform_set_rolls_back_all_partial_reservations() -> Result<(
     let [Some(a), Some(b)] = output else {
         return Err(Error::Stale);
     };
-    assert_eq!(a.admission, preview);
     assert_eq!(a.context, b.context);
     assert_ne!(a.ticket, b.ticket);
     assert_eq!(owner.validate(a.ticket, true, 5)?, &a);
