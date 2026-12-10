@@ -13,7 +13,7 @@ use crate::{
     htt, key_program, mgmt_tx, peer,
     qmi_wlan::{Configuration, Route, RouteError},
     regulatory, regulatory_policy, scan, spatial_reuse_control as sr_control, twt_dialog, vdev,
-    wmi, wmi_calibration, wmi_dfs, wmi_init, wmi_key, wmi_mgmt, wmi_peer, wmi_regulatory,
+    wmi, wmi_calibration, wmi_dfs, wmi_echo, wmi_init, wmi_key, wmi_mgmt, wmi_peer, wmi_regulatory,
     wmi_startup, wmi_vdev,
 };
 use core::num::{NonZeroU16, NonZeroU64};
@@ -87,6 +87,8 @@ pub enum Error {
     Radar(wmi_dfs::Error),
     /// Calibration-version response or correlation failed.
     CalibrationVersion(wmi_calibration::Error),
+    /// Original echo wire or reservation validation failed.
+    Echo(wmi_echo::Error),
     /// Management RX event validation failed.
     ManagementRx(wmi_mgmt::Error),
     /// Management TX command or completion validation failed.
@@ -521,6 +523,8 @@ impl<T: Copy> ScratchFrame<T> {
 
 /// Encoded spatial-reuse command and optional original update-stage identity.
 pub type SpatialReuseFrame = CommandFrame<36, Option<sr_control::StageTicket>>;
+/// Encoded WMI echo and its original boot-bound wire cookie.
+pub type EchoFrame = CommandFrame<{ wmi_echo::COMMAND_BYTES + 8 }, wmi_echo::Ticket>;
 /// Encoded regulatory scan-list or hardware scan-start command.
 pub type ScanFrame<T = ControlTicket> = ScratchFrame<T>;
 /// Encoded key command; the caller must erase its original sensitive scratch.
@@ -564,6 +568,7 @@ pub(crate) struct Publication {
     credits: [u32; htc::ENDPOINT_COUNT as usize],
     command: Option<ValidatedCommand>,
     key: Option<wmi_key::Ticket>,
+    echo: Option<wmi_echo::Ticket>,
     vdevs: vdev::Publications,
     capture_invalidated: bool,
     twt_radio: Option<ControlTicket>,
@@ -573,6 +578,7 @@ pub(crate) struct Publication {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Purpose {
     Service,
+    Echo(wmi_echo::Ticket),
     Startup(ControlTicket),
     Monitor(ControlTicket),
     Scan(ControlTicket),
@@ -696,6 +702,13 @@ pub enum Inbound<'a> {
         /// Complete validated payload containing the rule arrays.
         payload: &'a [u8],
         /// Transmit pipe to poll for completion progress.
+        poll_tx_pipe: u8,
+    },
+    /// Echo event consumed by the original transport.
+    Echo {
+        /// Matching published receipt, absent for stale/unmatched replies.
+        receipt: Option<wmi_echo::Receipt>,
+        /// Transmit pipe to poll after consumption.
         poll_tx_pipe: u8,
     },
     /// Calibration-version report retained by the original transport.
@@ -953,6 +966,7 @@ pub struct Transport {
     radio_ready: Option<RadioReady>,
     htt_version: Option<HttVersion>,
     dfs_offload: Option<ControlTicket>,
+    echo: wmi_echo::Lane,
     twt_radio: TwtRadioPhase,
     twt_prepared: Option<TwtPrepared>,
     twt_armed: Option<ControlTicket>,
@@ -1012,6 +1026,7 @@ impl TransportSlot {
             radio_ready: None,
             htt_version: None,
             dfs_offload: None,
+            echo: wmi_echo::Lane::new(),
             twt_radio: TwtRadioPhase::Inactive,
             twt_prepared: None,
             twt_armed: None,
@@ -1449,6 +1464,49 @@ impl Transport {
             Err(Error::NoCredits { .. }) => Ok(None),
             result => result.map(Some),
         }
+    }
+
+    /// Reserve a read-only echo on the acknowledged primary WMI service.
+    /// No RF grant, HTT negotiation or LMAC setup is needed.
+    /// # Errors
+    /// Missing ready radio, outstanding echo, exhausted cookies or credits.
+    pub fn prepare_echo(&mut self) -> Result<EchoFrame, Error> {
+        let ready = self.radio_ready().ok_or(Error::RadioNotReady)?;
+        let endpoint = ready.plan().endpoint();
+        let ticket = self.echo.next(self.boot, endpoint).map_err(Error::Echo)?;
+        let payload = wmi_echo::command(ticket.cookie());
+        let mut reservation = self.reserve(endpoint, payload.len())?;
+        reservation.purpose = Purpose::Echo(ticket);
+        self.echo.prepare(ticket);
+        let mut frame = [0; wmi_echo::COMMAND_BYTES + 8];
+        frame[..8].copy_from_slice(&reservation.header.to_wire());
+        frame[8..].copy_from_slice(&payload);
+        Ok(CommandFrame {
+            frame,
+            reservation,
+            ticket,
+        })
+    }
+
+    /// State of the exact echo ticket; no reply is synthesized at CE completion.
+    #[must_use = "correlate the original firmware reply"]
+    pub fn echo_state(&self, ticket: wmi_echo::Ticket) -> wmi_echo::State {
+        self.echo.state(ticket)
+    }
+
+    /// Collect the original accepted reply and release the echo lane.
+    /// No later request may overwrite an uncollected receipt.
+    #[must_use = "retain the original firmware dispatch evidence"]
+    pub fn take_echo_receipt(&mut self, ticket: wmi_echo::Ticket) -> Option<wmi_echo::Receipt> {
+        self.echo.take_receipt(ticket)
+    }
+
+    /// Expire only the exact published read-only request. A late reply cannot
+    /// complete a later request. The caller must handle any dependent
+    /// operation's uncertainty separately.
+    #[must_use = "a false result means this ticket was no longer pending"]
+    pub fn echo_timeout_if_pending(&mut self, ticket: wmi_echo::Ticket) -> bool {
+        self.echo.timeout_if_pending(ticket)
     }
 
     fn calibration_supported(&self) -> bool {
@@ -2917,6 +2975,10 @@ impl Transport {
             }
         }
         match reservation.purpose {
+            Purpose::Echo(ticket) => {
+                self.echo.validate(ticket).map_err(Error::Echo)?;
+                Ok(None)
+            }
             Purpose::TwtDialog(ticket) => {
                 let pending = self
                     .twt_prepared
@@ -3208,6 +3270,7 @@ impl Transport {
                     || wmi_dfs::is_command(id)
                     || matches!(id.get(), 0x3e001..=0x3e009)
                     || sr_control::owns_command(payload)
+                    || wmi_echo::owns(id)
                     || matches!(
                         id,
                         wmi::MessageId::CAL_VERSION_QUERY
@@ -3314,6 +3377,7 @@ impl Transport {
             (
                 Lane::Running,
                 Purpose::Service
+                | Purpose::Echo(_)
                 | Purpose::Key(_)
                 | Purpose::Management(_)
                 | Purpose::Vdev { .. }
@@ -3412,6 +3476,7 @@ impl Transport {
                 Retirement::Cancelled,
                 _,
                 Purpose::Service
+                | Purpose::Echo(_)
                 | Purpose::Key(_)
                 | Purpose::Management(_)
                 | Purpose::Vdev { .. }
@@ -3473,6 +3538,7 @@ impl Transport {
                 }
             },
             Purpose::Service
+            | Purpose::Echo(_)
             | Purpose::Startup(_)
             | Purpose::Monitor(_)
             | Purpose::Scan(_)
@@ -3508,6 +3574,10 @@ impl Transport {
             {
                 self.invalidate_capture();
             }
+        }
+        if let Purpose::Echo(ticket) = reservation.purpose {
+            self.echo
+                .retire(ticket, retirement == Retirement::Published);
         }
         if matches!(reservation.purpose, Purpose::TwtDialog(_)) {
             self.twt_prepared = None;
@@ -3602,6 +3672,12 @@ impl Transport {
             }
             publication.key = Some(ticket);
         }
+        if let Purpose::Echo(ticket) = reservation.purpose {
+            if publication.echo.is_some() {
+                return Err(Error::InvalidReservation);
+            }
+            publication.echo = Some(ticket);
+        }
         if let Purpose::TwtDialog(ticket) = reservation.purpose {
             if publication.twt_dialog.is_some() {
                 return Err(Error::InvalidReservation);
@@ -3663,6 +3739,9 @@ impl Transport {
         }
         if let Some(command) = publication.command {
             self.publish_command(command.0);
+        }
+        if let Some(ticket) = publication.echo {
+            self.echo.retire(ticket, true);
         }
         if let Some(ticket) = publication.key {
             self.retire_key(ticket, Retirement::Published);
@@ -3788,6 +3867,9 @@ impl Transport {
                     }
                     wmi::MessageId::REG_CHAN_LIST_EXT => {
                         return self.accept_regulatory(binding, frame);
+                    }
+                    id if wmi_echo::owns(id) => {
+                        return self.accept_echo(endpoint, binding, frame);
                     }
                     wmi::MessageId::CAL_VERSION_REPORT => {
                         return self.accept_calibration_version(endpoint, binding, frame);
@@ -4049,6 +4131,26 @@ impl Transport {
             .map_err(|_| peer::Error::Wire(wmi_peer::Error::InvalidEvent))?;
         let event = wmi_peer::Event::parse(message).map_err(peer::Error::from)?;
         self.accept_peer(peers, peer::WireEvent::Wmi(event), Some(binding.tx_pipe))
+    }
+
+    fn accept_echo<'a>(
+        &mut self,
+        endpoint: Endpoint,
+        binding: Binding,
+        frame: htc::Frame<'a>,
+    ) -> Result<Inbound<'a>, Error> {
+        self.apply_credits(frame.trailer)?;
+        // An unrelated control command may be awaiting a response; retain
+        // the acknowledged radio directly rather than requiring Running.
+        let ready = self.radio_ready.ok_or(Error::RadioNotReady)?;
+        if endpoint != ready.plan().endpoint() {
+            return Err(Error::InvalidService);
+        }
+        let cookie = wmi_echo::reply(frame.payload).map_err(Error::Echo)?;
+        Ok(Inbound::Echo {
+            receipt: self.echo.observe(self.boot, endpoint, cookie),
+            poll_tx_pipe: binding.tx_pipe,
+        })
     }
 
     fn accept_calibration_version<'a>(
