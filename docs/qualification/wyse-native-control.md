@@ -1617,3 +1617,11 @@ e007937a respectively. The scan is retained in
 /home/jan/analysis/mt7925-station-fence-20261210. These are corroborating
 call paths, not evidence that outstanding producers have been excluded
 or that all earlier DMA publications are visible.
+
+The final dispatcher split passed native Wyse Kbuild/modpost. All
+2643 emitted stack frames meet the 2048-byte budget (module maximum
+2040; MT7925 1256; mac80211 1688; cfg80211 1416; ieee80211 520).
+The original pinned ABI hashes matched. Module SHA256:
+89471af04819f3c915c95d4d1785d0fac8208a4a86348cd3d46db1f6f141ef2b.
+The expected non-allocatable stack-size section modpost warnings
+remain diagnostic only.
