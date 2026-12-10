@@ -261,3 +261,19 @@ clock calibration, cross-radio probe routing or physical ingress fence
 is claimed. Coordinate the real group/frontend wiring with #355 and
 physical bring-up #311. The current legacy data-VDEV frontend explicitly
 does not admit an MLD link. Preserve that feature gate until qualified.
+
+ARM64 Kbuild for e81e33a3 source succeeded (Linux 6.18.64, prepared
+OpenWrt ARM64 toolchain, managed sccache). Compiler-emitted stack sizes:
+
+* 36 matching driver functions, maximum 880 B.
+* 15 matching adapter functions, maximum 1056 B.
+* Driver aggregate: 798 functions, maximum 1952 B, PASS at 2048 B.
+* Adapter aggregate: 1188 functions, maximum 2208 B; FAIL at 2048 B
+  on rx_skb::admit_packets (2208 B) and hif_start::Owner::prepare (2064 B).
+  The former was previously observed; the latter was not measured in
+  the prior query checkpoint's aggregate run (which stopped on #405).
+  Do not attribute the HIF frame to this change without a baseline
+  measurement. The owning #355 integration worker needs this result.
+
+The new AP/management path and query-specific frames pass; the full
+adapter stack gate does not. No physical RF device was leased.
