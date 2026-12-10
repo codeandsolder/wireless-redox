@@ -3,8 +3,14 @@
 //! No RF, scan, connection, data authorization or physical device is faked.
 
 use core::num::NonZeroU64;
-use kernel::{prelude::*, sync::Arc};
+use kernel::prelude::*;
 
+#[allow(
+    dead_code,
+    reason = "shared family registration used by production module composition"
+)]
+#[path = "../adapter/family.rs"]
+mod family;
 #[path = "native_netdev_test_frontend.rs"]
 mod frontend;
 #[allow(
@@ -48,7 +54,7 @@ mod production_core;
 #[path = "../adapter/wireless_core.rs"]
 mod wireless_core;
 
-type Registration = production_core::Registration<
+type Registration = family::Registration<
     frontend::Profile,
     frontend::Device,
     wireless_cfg80211::runtime::production::NoGlobal,
@@ -85,7 +91,6 @@ impl kernel::Module for NativeNetdevTest {
     fn init(_: &'static ThisModule) -> Result<Self> {
         // SAFETY: the isolated kernel test creates and releases its own skbs.
         kernel::error::to_result(unsafe { wireless_redox_test_rx_payload() })?;
-        let notifier = Arc::new(native_netdev::Notifier::register()?, GFP_KERNEL)?;
         let registration = Registration::register(
             wireless_cfg80211::runtime::production::NoGlobal,
             production_core::Capacities {
@@ -96,7 +101,9 @@ impl kernel::Module for NativeNetdevTest {
             },
         )?;
         let parent = physical_parent::Parent::register()?;
-        let core = registration.core();
+        let handles = registration.handles();
+        let core = handles.core;
+        let notifier = handles.notifier;
         let radio = NonZeroU64::new(2).ok_or(EINVAL)?;
         let net = genl::Net::initial()?;
         let id = core
@@ -185,10 +192,11 @@ impl kernel::Module for NativeNetdevTest {
 
 impl Drop for NativeNetdevTest {
     fn drop(&mut self) {
-        let core = self.registration.core();
+        let handles = self.registration.handles();
+        let core = handles.core;
         let mut drained = true;
         for id in [self.sibling, Some(self.id)].into_iter().flatten() {
-            drained &= frontend::drain(&core, id, self.registration.publisher()).is_ok();
+            drained &= frontend::drain(&core, id, handles.publisher).is_ok();
             drained &= core.close(id).and_then(|()| core.retire(id)).is_ok();
         }
         core.close_registration();

@@ -29,10 +29,10 @@ use wireless_cfg80211::{
 };
 
 use super::{
-    ath12k_production,
+    ath12k_production, family,
     genl::{self, RequestBuffer},
-    hif_start, htc, native_netdev,
-    production_core::{self, Core, DeviceRegistration, Execute, Registration, native_wiphy},
+    hif_start, htc,
+    production_core::{self, Core, DeviceRegistration, Execute, native_wiphy},
     regulatory_control::NativePolicy,
     streaming::DeviceRef,
     wireless_core::Rf,
@@ -186,11 +186,14 @@ impl Published {
             let flags = closed_flags(profile);
             let mut band = KVVec::new();
             for channel in profile.channels() {
-                let closed = closed_frequency(channel, flags).map_err(|_| dispatch::Error::INVALID)?;
+                let closed =
+                    closed_frequency(channel, flags).map_err(|_| dispatch::Error::INVALID)?;
                 let row = NativePolicy::frequency(authority, channel, closed, now)?;
-                band.push(row, GFP_KERNEL).map_err(|_| dispatch::Error::NO_MEMORY)?;
+                band.push(row, GFP_KERNEL)
+                    .map_err(|_| dispatch::Error::NO_MEMORY)?;
             }
-            rows.push(band, GFP_KERNEL).map_err(|_| dispatch::Error::NO_MEMORY)?;
+            rows.push(band, GFP_KERNEL)
+                .map_err(|_| dispatch::Error::NO_MEMORY)?;
         }
         // A firmware event can supersede the immutable list while this
         // projection is allocated, even under the shared Core lock.
@@ -222,9 +225,11 @@ impl Published {
             self.radio(),
             super::monitor_control::now_ms(),
         )?;
-        Ok(policy.map_or(PrivateRegulatory::SelfManagedUnavailable, |p| {
-            PrivateRegulatory::Private(p.domain().report(wiphy))
-        }))
+        Ok(
+            policy.map_or(PrivateRegulatory::SelfManagedUnavailable, |p| {
+                PrivateRegulatory::Private(p.domain().report(wiphy))
+            }),
+        )
     }
 
     pub(crate) fn boot(&self) -> BootIdentity {
@@ -311,7 +316,10 @@ fn closed_flags(profile: &BandProfile) -> Flags {
     flags
 }
 
-fn closed_frequency(channel: wireless_ieee80211::channel::Channel, flags: Flags) -> Result<Frequency> {
+fn closed_frequency(
+    channel: wireless_ieee80211::channel::Channel,
+    flags: Flags,
+) -> Result<Frequency> {
     Ok(Frequency {
         khz: channel.frequency_khz().ok_or(EINVAL)?,
         power: 0,
@@ -493,50 +501,8 @@ impl<F: Frontend<Published, RequestBuffer>, G> RadioRegistration<F, G> {
 type PlatformRegistration<B> =
     Pin<KBox<driver::Registration<platform::Adapter<ath12k_production::Driver<B>>>>>;
 
-/// One module-owned family and native netdev notifier, shared by every
-/// physical group. Register before the bus, and unregister the bus before
-/// releasing this family. A caller-owned static slot exposes clones to the
-/// concrete Frontend::prepare callback.
-pub(crate) struct Family<F>
-where
-    F: Frontend<Published, RequestBuffer> + Send + 'static,
-    super::regdb::Global: GlobalControl<Published, RequestBuffer, F>,
-    F::Work: Execute<Completion = F::Completion>,
-{
-    registration: Registration<Published, F, super::regdb::Global>,
-    notifier: Arc<native_netdev::Notifier>,
-}
-
-impl<F> Family<F>
-where
-    F: Frontend<Published, RequestBuffer> + Send + 'static,
-    super::regdb::Global: GlobalControl<Published, RequestBuffer, F>,
-    F::Work: Execute<Completion = F::Completion>,
-{
-    /// Initialize the one global control owner with the authenticated world
-    /// domain before publishing the native family. The owner retains this
-    /// database for later country changes through its radio revocation gate.
-    pub(crate) fn register(capacity: production_core::Capacities) -> Result<Self> {
-        let registration = Registration::register(super::regdb::global()?, capacity)?;
-        let notifier = Arc::new(native_netdev::Notifier::register()?, GFP_KERNEL)?;
-        Ok(Self {
-            registration,
-            notifier,
-        })
-    }
-
-    pub(crate) fn core(&self) -> Core<Published, F, super::regdb::Global> {
-        self.registration.core()
-    }
-
-    pub(crate) fn publisher(&self) -> genl::Publisher {
-        self.registration.publisher()
-    }
-
-    pub(crate) fn notifier(&self) -> Arc<native_netdev::Notifier> {
-        self.notifier.clone()
-    }
-}
+/// Original common family handles for the concrete Wave7 frontend.
+pub(crate) type Family<F> = family::Handles<Published, F, super::regdb::Global>;
 
 /// Real Linux platform driver registration. The caller must supply the
 /// concrete qualified Frontend; this cannot instantiate a diagnostic or
@@ -664,10 +630,8 @@ where
         .bind(platform, upper, fault)
 }
 
-/// Field order is teardown order: bus unbind joins all original groups,
-/// then the caller's family-access slot closes, then the family and native
-/// notifier are released. On a failed bus registration the private slot
-/// and family roll back in that same order.
+/// Shared bus registration and family owner, using the same lifecycle
+/// as the actual MT7925 module rather than a second module-specific path.
 pub(crate) struct ModuleRegistration<B, F, S>
 where
     B: ath12k_production::Frontend,
@@ -675,9 +639,7 @@ where
     super::regdb::Global: GlobalControl<Published, RequestBuffer, F>,
     F::Work: Execute<Completion = F::Completion>,
 {
-    _platform: PlatformRegistration<B>,
-    _slot: S,
-    _family: Family<F>,
+    _owner: family::Module<PlatformRegistration<B>, S, Published, F, super::regdb::Global>,
 }
 
 impl<B, F, S> ModuleRegistration<B, F, S>
@@ -694,18 +656,14 @@ where
     pub(crate) unsafe fn register(
         module: &'static ThisModule,
         capacity: production_core::Capacities,
-        slot: impl FnOnce(&Family<F>) -> Result<S>,
+        slot: impl FnOnce(Family<F>) -> Result<S>,
     ) -> Result<Self> {
-        let family = Family::register(capacity)?;
-        let slot = slot(&family)?;
-        // SAFETY: family is already accessible to the original probe path;
-        // the unique module lifetime and real frontend are caller-proven.
-        let platform = unsafe { register_platform::<B>(module) }?;
-        Ok(Self {
-            _platform: platform,
-            _slot: slot,
-            _family: family,
-        })
+        let global = super::regdb::global()?;
+        let owner = family::Module::register(global, capacity, slot, || {
+            // SAFETY: common family/slot precede the unique physical driver.
+            unsafe { register_platform::<B>(module) }
+        })?;
+        Ok(Self { _owner: owner })
     }
 }
 

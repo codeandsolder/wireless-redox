@@ -938,6 +938,12 @@ mod native_interface_check {
     ) -> Result = Interface::release_device;
 }
 
+#[allow(
+    dead_code,
+    reason = "shared family registration used by production module composition"
+)]
+#[path = "../adapter/family.rs"]
+mod family;
 #[allow(dead_code, reason = "compile-only native endpoint namespace interface")]
 #[path = "../adapter/genl.rs"]
 mod genl;

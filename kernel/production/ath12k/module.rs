@@ -42,6 +42,12 @@ mod datapath_group;
 #[allow(dead_code, reason = "production integration in progress")]
 #[path = "../../adapter/exception.rs"]
 mod exception;
+#[allow(
+    dead_code,
+    reason = "shared family registration used by production module composition"
+)]
+#[path = "../../adapter/family.rs"]
+mod family;
 #[allow(dead_code, reason = "production integration in progress")]
 #[path = "../../adapter/firmware_blob.rs"]
 mod firmware_blob;
