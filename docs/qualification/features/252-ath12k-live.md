@@ -135,3 +135,20 @@ integration tests passed. Import-placement lint corrected at a96f05be;
 final strict Clippy passed. Verified receipts:
 coordinator-20261205/admissions/wave7-ulofdma-20261210-2141.
 No experimental scheduler enabled; #425 physical gate unchanged.
+
+## Echo/calibration coexistence and final bounded adapter (2026-12-10)
+
+Serial job 000000227 failed its merge after independent WMI echo and
+calibration publication. The recovered transaction retains both typed
+reservations and independent synchronized ingress outcomes; unrelated
+calibration/startup events must never sample the manual trigger clock.
+The focused all-feature strict lint and 188 hosted regressions passed
+at dc948829 (including calibration and echo). Exact main-reconciled
+0c7d013a7037232b30fc20de10b9e14e4df988e0 passed ARM64 Linux 6.18.64
+Kbuild for portable and adapter objects, with 859 portable frames
+(max 1952 B) and 1296 adapter frames (max 2032 B), both below 2048 B.
+The earlier oversized RX admission frame is removed by published
+main commit 1ac19063, not a local workaround. Original firmware
+scheduler remains untouched; no manual triggers enabled. Physical
+acceptance remains #425. Compact logs/sha256 receipts on Asus under
+quality/ulofdma-recovery-20261210-2302.
