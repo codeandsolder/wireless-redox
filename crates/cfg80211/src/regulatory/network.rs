@@ -13,7 +13,7 @@ use wireless_ieee80211::{
 
 use super::{ChannelDef, Error, Limits, NetworkEvidence, PowerClass, Width};
 
-fn singleton<'a>(slot: &mut Option<&'a [u8]>, bytes: &'a [u8]) -> Result<(), Error> {
+const fn singleton<'a>(slot: &mut Option<&'a [u8]>, bytes: &'a [u8]) -> Result<(), Error> {
     if slot.replace(bytes).is_some() {
         return Err(Error::Evidence);
     }
@@ -411,8 +411,8 @@ fn country_limits(op: &Operation<'_>, used: ChannelDef) -> Result<Limits, Error>
         return Err(Error::Evidence);
     }
     let triplets = &country[3..];
-    let mut chunks = triplets.chunks_exact(3);
-    if !matches!(chunks.remainder(), [] | [0]) {
+    let (chunks, remainder) = triplets.as_chunks::<3>();
+    if !matches!(remainder, [] | [0]) {
         return Err(Error::Evidence);
     }
     let mut primary = false;
@@ -421,7 +421,7 @@ fn country_limits(op: &Operation<'_>, used: ChannelDef) -> Result<Limits, Error>
     } else {
         4
     };
-    for triplet in &mut chunks {
+    for triplet in chunks {
         if triplet[0] >= 201 {
             continue;
         }
