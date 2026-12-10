@@ -3707,7 +3707,7 @@ mod diagnostic_observation {
         }
     }
 
-    pub(super) fn table_sample(
+    pub fn table_sample(
         binding: TsfBinding,
         index: u8,
         before: &[u8; 80],
@@ -3748,7 +3748,7 @@ mod diagnostic_observation {
         // Field offsets and values come from the firmware stores, not the
         // decoder or encoder under test. Interval exceeds 32 bits.
         active[0x10..0x18].copy_from_slice(&0xfedc_ba98_7654_3210_u64.to_le_bytes());
-        active[0x18..0x20].copy_from_slice(&0x22b380000_u64.to_le_bytes());
+        active[0x18..0x20].copy_from_slice(&0x0002_2b38_0000_u64.to_le_bytes());
         active[0x20..0x2e].copy_from_slice(&[1, 17, 13, 0, 0, 0x34, 0, 0, 7, 3, 1, 7, 0, 7]);
         let mut later = active;
         later[0..16].fill(0x55);
