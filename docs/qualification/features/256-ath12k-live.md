@@ -1,0 +1,82 @@
+# Wave 7 SMPS native integration (#256)
+
+The independently recovered target schema and firmware evidence are recorded
+in [#332](256-ath12k-implementation.md). The host/shared operating-mode
+authority is #255; measured-power selection is #352. This implementation
+does not enable autonomous chain changes or advertise unqualified support.
+
+## Original publication ownership
+
+- The retired shared authority used for firmware-policy handoff must be
+  closed and match the original association, channel and local role.
+  The original RF owner remains responsible for complete virtual-channel
+  or device-wide exclusive coverage, including sibling residency, TWT,
+  DTIM, EML and TDLS. A device-global DTIM selector cannot be authorized
+  by a virtual-channel lease.
+- Peer MIMO-PS uses the original live peer registry and shared mode
+  authority, verifies the link address and current peer lifecycle serial,
+  and retains the shared mode selection revision. It never projects
+  local STA receive policy as a remote peer's transmit restriction.
+- HTC reserves an original, nonreused command ticket. The actual boot's
+  service-33 advertisement is checked for firmware STA policy, in
+  addition to the previously qualified selector profile. Both forms
+  require the original acknowledged Up VDEV, active RF program and
+  absence of monitor capture or pending monitor transition. Peer
+  publication checks the actual VDEV role and original local address.
+- Raw WMI sends cannot bypass these controls (0x22001, 0x22002, 0x6004).
+  The nominal force-mode command is a target stub; other generic peer
+  parameter selectors require their own typed ownership.
+- Mapping uses the existing HTC controller and HIF CE owner. Only one
+  prepublication SMPS command occupies the transport; the exact shared
+  authorization is revalidated under original peer and ingress
+  serialization at the CE doorbell. The reservation cannot be consumed
+  by generic publication or mixed into a multi-command CE batch. Failed
+  descriptor staging retains the complete reservation and original
+  controller, and cancellation returns its HTC credits. A stale
+  association, mode revision, VDEV transition or RF gate cannot publish.
+- The transport stores the original peer resolution and selection, not
+  duplicated encoded bytes or redundant route state. Successful CE
+  commit moves the original firmware controller into reconciliation;
+  neither CE/DMA completion nor transport credit return demonstrates
+  applied chain masks. No new firmware ACK or host-controlled force
+  command is fabricated.
+
+## Fixture and target qualification
+
+The hosted CE fixture drives actual firmware discovery, WMI initialization,
+HTT/LMAC and regulatory publication, STA/AP VDEV lifecycle (including
+required AP beacon), peer map/activation, HTC credit accounting and CE
+descriptor ownership. It checks unsupported service on an otherwise live
+boot; both raw-send and unscoped CE rejection; both mixed batch orders;
+sleep after preparation; descriptor failure/retry; successful policy
+and peer publication; changed shared mode after staging; retirement
+before publication and preservation of credits. Separate shared/ath12k
+tests exercise exact wire vectors, scope ownership and physical
+mask/sibling/notification order. No RF side effects are simulated as
+successful hardware application.
+
+The native HTC adapter is compiled against the actual ARM64 kernel API.
+The compile-only probe retains function pointers to all three native SMPS
+entry points so qualification instantiates their actual target code
+rather than merely type-checking unused generic methods.
+
+Evidence directory:
+`/home/jan/build/wireless-redox/quality/coordinator-20261205/admissions/wave7-smps-20261210-2333`.
+The original #332 implementation is already published; #256 integrates
+its typed publication boundary. Physical acceptance is #422, which
+depends on this implementation and the native Wave 7 baseline #311.
+
+## Physical acceptance (not yet performed)
+
+After #311 and an exclusive campaign hardware lease, establish an actual
+native associated STA and AP peer on each independently qualified radio.
+Capture live service-ready selector evidence, original channel/association
+identity, awake/DTIM timing and complete virtual-channel or device-wide
+resource ownership. Validate firmware parameter calibration, actual
+controller retirement and reconciled physical state before activating
+the relevant policy. The nominal force command remains unavailable.
+Measure independent awake/sleep chain state, action TX completion and
+ordering, sibling service preservation, rate/throughput and latency.
+Only independent measured power evidence can justify a power optimization.
+Do not treat WMI or CE publication as applied RF state. Preserve the
+ordinary static baseline until physical acceptance.
