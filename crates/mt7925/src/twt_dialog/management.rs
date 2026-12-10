@@ -17,6 +17,7 @@ use crate::{
 /// management slot is reserved, armed or joined. The full physical receipt
 /// remains in that slot/account; the shared authority retains its serial.
 /// No second management queue, packet owner or action counter is introduced.
+#[derive(Debug)]
 pub enum HostPacket<'a> {
     /// Exact original host setup dialogue.
     Setup(&'a mut Dialog),
