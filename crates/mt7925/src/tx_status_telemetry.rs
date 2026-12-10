@@ -8,15 +8,20 @@
 //! A record is not an ownership receipt until the existing PID pool matches
 //! it and returns the original CPU packet.
 
-use core::num::NonZeroU32;
+use core::num::{NonZeroU32, NonZeroU64};
+use wireless_cfg80211::regulatory::{Context, ContextId};
 use wireless_ieee80211::{channel::Band, qos::Tid, sequence::Sequence};
-use wireless_mac80211::rate_quality::{self, Counts, Format, Index, Phy};
+use wireless_mac80211::{
+    rate_quality::{self, Counts, Format, Fraction, Index, Phy, Traffic},
+    telemetry::{Clock, Scope, Stamp, Unit},
+};
 
 use crate::{
     legacy::{self, Modulation},
     mac_rx::{Error, Mode, Width},
     mac_txs::{Prefix, Status},
-    status::{Completion, Outcome, Ticket},
+    status::{Outcome, Receipt, ReportTiming, Ticket},
+    tx_admission::{Authority, PacketEgress},
 };
 
 /// Independent status indicators in word zero, not exclusive outcomes.
@@ -90,6 +95,51 @@ pub struct Packet {
     pub rcpi_codes: [u8; 4],
 }
 
+/// Interpretation of an RCPI octet, without claiming a calibrated antenna
+/// measurement. Reserved and unavailable codes are not signal strength.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Rcpi {
+    /// At or below the lower measurement bound.
+    BelowRange,
+    /// Nominal received power in half-dBm units.
+    NominalHalfDbm(i16),
+    /// At or above the upper measurement bound.
+    AboveRange,
+    /// Reserved code, retained for diagnostics.
+    Reserved(u8),
+    /// No measurement supplied by the device.
+    Unavailable,
+}
+
+impl Rcpi {
+    /// Interpret the IEEE RCPI code domain, not the hardware's antenna mapping.
+    #[must_use = "do not convert unavailable or reserved RCPI into power"]
+    pub const fn decode(code: u8) -> Self {
+        match code {
+            0 => Self::BelowRange,
+            1..=219 => Self::NominalHalfDbm(code as i16 - 220),
+            220 => Self::AboveRange,
+            221..=254 => Self::Reserved(code),
+            255 => Self::Unavailable,
+        }
+    }
+}
+
+impl Packet {
+    /// Interpret individual RCPI codes without assigning a physical antenna
+    /// or deriving an aggregate ACK signal from unavailable chains.
+    #[must_use = "retain each RCPI observation independently"]
+    pub const fn rcpi(self) -> [Rcpi; 4] {
+        let [a, b, c, d] = self.rcpi_codes;
+        [
+            Rcpi::decode(a),
+            Rcpi::decode(b),
+            Rcpi::decode(c),
+            Rcpi::decode(d),
+        ]
+    }
+}
+
 /// Format-one MPDU count and byte fields, with the original wire extent.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Mpdu {
@@ -142,7 +192,7 @@ impl Status {
     /// a host packet. Formats two and three remain unsupported.
     #[must_use = "preserve unsupported status formats as raw data"]
     pub const fn telemetry(&self) -> Option<Report<'_>> {
-        if self.format <= 1 {
+        if self.coherent() && self.format <= 1 {
             Some(Report { status: self })
         } else {
             None
@@ -261,26 +311,21 @@ impl Report<'_> {
 pub struct Matched<'a> {
     ticket: Ticket,
     report: Report<'a>,
+    timing: ReportTiming,
 }
 
-impl<T> Completion<T> {
-    /// Obtain telemetry only from a successfully matched report, never a
-    /// timeout, fenced cancellation, unknown PID, or conflicting identity.
+impl Receipt {
+    /// Obtain telemetry only from a successfully matched report issued by
+    /// the original PID owner, never a timeout or fenced cancellation.
     #[must_use = "retain the original station incarnation and allocation"]
     pub fn telemetry(&self) -> Option<Matched<'_>> {
-        let Outcome::Reported(ref status) = self.outcome else {
+        let Outcome::Reported { status, timing } = self.outcome() else {
             return None;
         };
-        if !status.host_report()
-            || status.wlan != self.ticket.station().wlan
-            || status.pid != self.ticket.pid()
-            || Status::decode(status.raw) != *status
-        {
-            return None;
-        }
         Some(Matched {
-            ticket: self.ticket,
+            ticket: self.ticket(),
             report: status.telemetry()?,
+            timing: *timing,
         })
     }
 }
@@ -307,37 +352,37 @@ impl<'a> Matched<'a> {
         self.report
     }
 
+    /// Original host-side join timing, independent of the raw device
+    /// timestamp and unqualified per-packet RF airtime.
+    #[must_use = "preserve the original host clock observations"]
+    pub const fn timing(self) -> ReportTiming {
+        self.timing
+    }
+
     /// Qualified terminal packet ACK, only for format zero with explicit
     /// original ACK eligibility. Aggregate counters and ambiguous error
     /// combinations cannot establish an ACK.
     #[must_use = "unknown acknowledgement is not a successful transmission"]
     pub const fn packet_ack(self, policy: AckPolicy) -> Option<bool> {
-        if !matches!(policy, AckPolicy::Required) || !matches!(self.report.body(), Body::Packet(_))
-        {
+        if !matches!(policy, AckPolicy::Required) {
             return None;
         }
-        match self.report.status.acknowledged() {
-            Some(true)
-                if self.report.has(Indicator::BlockAckError)
-                    || self.report.has(Indicator::BipError)
-                    || self.report.has(Indicator::TxopTimeout) =>
-            {
-                None
-            }
-            value => value,
-        }
+        self.report.status.acknowledged()
     }
 
-    /// Only the original acknowledged payload-byte evidence is eligible
-    /// for the shared packet estimator. The caller supplies its original
-    /// payload length, not a wire MPDU length. No attempt denominator,
-    /// retry count or airtime can yet be derived from the status layout.
+    /// Original terminal packet ACK fraction and acknowledged payload
+    /// bytes, not an MPDU attempt-success fraction. The caller supplies
+    /// original payload length, not wire MPDU length. No RF attempt
+    /// denominator, retry count or airtime is inferred.
     #[must_use = "do not mix unqualified counters into packet measurements"]
     pub fn packet_counts(self, policy: AckPolicy, payload_bytes: u64) -> Counts {
+        let ack = self.packet_ack(policy);
         Counts {
-            delivered_bytes: self
-                .packet_ack(policy)
-                .map(|ack| if ack { payload_bytes } else { 0 }),
+            packet_ack: ack.map(|ack| Fraction {
+                count: u64::from(ack),
+                total: NonZeroU64::MIN,
+            }),
+            delivered_bytes: ack.map(|ack| if ack { payload_bytes } else { 0 }),
             ..Counts::default()
         }
     }
@@ -352,6 +397,158 @@ impl<'a> Matched<'a> {
     /// index and NSS, or an unrepresentable observed bandwidth.
     pub fn quality_rate(self, band: Band) -> Result<rate_quality::Rate, Error> {
         quality_rate(self.report.status, band)
+    }
+}
+
+/// Original shared packet classification and actual RF proof.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PacketBinding {
+    /// Original logical interface incarnation.
+    pub interface: NonZeroU64,
+    /// Original shared peer, not the selected firmware WCID.
+    pub peer: NonZeroU64,
+    /// Original descriptor/queue traffic classification.
+    pub traffic: Traffic,
+    /// Original payload bytes (excluding Ethernet header and padding).
+    pub payload_bytes: u32,
+    /// Actual egress RF context resolved from the original proof set.
+    pub context: Context,
+    /// Original packet's ACK policy.
+    pub ack: AckPolicy,
+}
+
+/// Immutable, original packet observation with qualified egress attribution.
+///
+/// Retain this with the existing link owner; it neither authorizes RF nor
+/// releases the packet. Missing rate/traffic/egress evidence remains in the
+/// raw receipt instead of entering an unrelated rate domain.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PacketObservation {
+    receipt: Receipt,
+    egress: PacketEgress,
+    interface: NonZeroU64,
+    context: ContextId,
+    traffic: Traffic,
+    payload_bytes: u32,
+    ack: AckPolicy,
+}
+
+impl PacketObservation {
+    /// Bind the original returned PID receipt to the retained admission and
+    /// the actual egress proof from the same original packet owner.
+    #[must_use = "do not fabricate link, traffic or rate provenance"]
+    pub fn new(receipt: Receipt, authority: &Authority, binding: &PacketBinding) -> Option<Self> {
+        let matched = receipt.telemetry()?;
+        let egress = authority.packet_egress(matched)?;
+        if egress.peer != binding.peer
+            || egress.primary != binding.context.channel.primary()
+            || !matches!(matched.report().body(), Body::Packet(_))
+            || matched.report().traffic() != binding.traffic
+        {
+            return None;
+        }
+        let rate = matched.quality_rate(egress.primary.band).ok()?;
+        let phy = match rate.phy {
+            Phy::Dsss => crate::regulatory::Phy::Cck,
+            Phy::Ofdm | Phy::Ht | Phy::Vht => crate::regulatory::Phy::Ofdm,
+            Phy::He => crate::regulatory::Phy::He,
+            Phy::Eht => crate::regulatory::Phy::Eht,
+        };
+        let width = rate.width_mhz?.get();
+        if !egress.waveforms.contains(phy, width)
+            || width > binding.context.channel.width().segment_khz() / 1000
+        {
+            return None;
+        }
+        Some(Self {
+            receipt,
+            egress,
+            interface: binding.interface,
+            context: binding.context.id,
+            traffic: binding.traffic,
+            payload_bytes: binding.payload_bytes,
+            ack: binding.ack,
+        })
+    }
+
+    /// Exact original PID receipt, including the raw firmware status.
+    #[must_use = "retain original report evidence"]
+    pub const fn receipt(&self) -> &Receipt {
+        &self.receipt
+    }
+
+    /// Original actual egress and its acknowledged configuration revision.
+    #[must_use = "do not attribute MLO fallback to the selected link"]
+    pub const fn egress(&self) -> PacketEgress {
+        self.egress
+    }
+
+    /// Original logical interface incarnation.
+    #[must_use = "route to the exact original interface owner"]
+    pub const fn interface(&self) -> NonZeroU64 {
+        self.interface
+    }
+
+    /// Original RF tuning incarnation.
+    #[must_use = "do not pool across retuning or radio replacement"]
+    pub const fn context(&self) -> ContextId {
+        self.context
+    }
+
+    /// Project original firmware-owned rate evidence into the shared
+    /// estimator. The acknowledged BSS stream envelope is intentionally
+    /// distinct from an independently applied physical chain generation.
+    /// The original PID owner supplies sequence and host observation time.
+    /// An exact payload size retains the original packet classification
+    /// without inventing a representative size or RF time interval.
+    #[must_use = "retain firmware-managed statistics without implying host control"]
+    pub fn point(&self) -> Option<rate_quality::Point> {
+        let matched = self.receipt.telemetry()?;
+        let epoch = matched.ticket().station().epoch;
+        let rate = matched.quality_rate(self.egress.primary.band).ok()?;
+        let [tx_streams, rx_streams] = self.egress.streams;
+        let key = rate_quality::Key {
+            scope: Scope {
+                device: epoch.device,
+                radio: self.context.radio(),
+                interface: Some(self.interface),
+                link: Some(self.egress.link),
+                peer: Some(self.egress.peer),
+            },
+            traffic: self.traffic,
+            direction: rate_quality::Direction::Tx,
+            channel: self.context.serial(),
+            chains: rate_quality::ChainDomain::FirmwareManaged {
+                revision: self.egress.bss_revision,
+                tx_streams,
+                rx_streams,
+            },
+            sounding: None,
+            layout: None,
+            rate,
+            size_class: rate_quality::SizeClass::Range {
+                min: self.payload_bytes,
+                max: self.payload_bytes,
+            },
+        };
+        if !key.valid() {
+            return None;
+        }
+        Some(rate_quality::Point {
+            key,
+            source: matched.ticket().station().incarnation,
+            unit: Unit::Packet,
+            sequence: self.receipt.report_sequence()?,
+            at: Stamp {
+                clock: Clock {
+                    domain: epoch.device,
+                    hz: NonZeroU64::MIN.saturating_add(999),
+                },
+                ticks: matched.timing().report_ms,
+            },
+            counts: matched.packet_counts(self.ack, u64::from(self.payload_bytes)),
+            uncertainty_ns: None,
+        })
     }
 }
 
