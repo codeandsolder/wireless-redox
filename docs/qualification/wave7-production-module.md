@@ -693,3 +693,49 @@ checkpoint rejected 113 inherited paths from the old branch. The old
 it blindly. Direct GitHub push preserves the complete implementation,
 combined integration is pushed, and coordinator must reconcile scope
 before queue publication. No PRs open and no hardware lease acquired.
+
+## Late journal qualification and upper runtime locking (2026-12-10)
+
+An unresolved preboot lease no longer caches storage availability.
+Qualification validates the exact physical candidate inventory, then
+reobserves storage under the original exclusive key. A valid late
+journal is recovered using the original unexposed radio identity.
+A newly confirmed missing/invalid journal preserves the original
+monotonic NOP origin; unavailable storage retains a deferred owner.
+Allocation or recovery failure returns the same lease. This avoids
+both needless deferral after a late daemon start and treating a lost
+daemon as writable storage. Immediate prepare makes one observation.
+
+Upper runtime passes are serialized by a separate sleepable mutex.
+The lower WLFW group state is checked for an activated, sealed exact
+member and complete enabled datapath, then released before calling
+the upper layer. Upper registration can borrow HIF/lower group state
+without recursively acquiring the original lower mutex. Faults close
+the original shared admission immediately; the upper commit still
+reenters admission. Recovery closes admission and synchronizes with
+the upper gate before visiting publication slots.
+
+Discovery no longer unconditionally publishes PDEV DFS PHY-error
+offload from generic HIF startup. The typed command remains available
+to the qualified RF owner; its CE publication is not proof of detector
+activation or CAC. The actual RF owner must explicitly perform its
+configuration with the qualified persistent history.
+
+Commits c6449bb5 and bf757665. Real DFS module/daemon KVM qualification
+passed six boots, including crash/reload and qualified clock, with
+eleven late-known and eleven late-missing checks. The first run exposed
+a fixture identity collision, corrected by separating unrelated test
+radio identities. Actual production ARM64 composite and DFS test module
+compiled against the retained OpenWrt kernel; 2776 measured frames
+maximum 2016 bytes before the runtime changes. The final standalone
+runtime composite has 2641 measured frames, maximum 2016 bytes.
+All 35 focused hosted platform group/lifecycle, WLFW, runtime-start and
+WMI DFS tests passed. The new upper mutex path is compile-qualified,
+not exercised on live WLFW hardware. Exact kernel input hashes retained.
+
+Logs: dfs-kvm.log, dfs-kvm-fixture-collision.log, arm64-production.log,
+arm64-probe.log, arm64-stack.log, hosted-runtime.log, arm64-runtime.log,
+arm64-runtime-stack.log in worker build wr-native-20261210-0951.
+The scheduler still rejects registration of the inherited scope; the
+complete worker branch is pushed and the combined integration branch
+is separately maintained. Physical fence remains #354.
