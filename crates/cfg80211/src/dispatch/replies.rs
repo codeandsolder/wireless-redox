@@ -21,6 +21,9 @@ pub use mlme::{
     Mlme, MlmeFrame,
 };
 
+mod station_rate;
+pub use station_rate::with_observed_rate;
+
 mod regulatory;
 pub use regulatory::{
     RegBandwidth, RegChange, RegChangeCommand, RegDevice, RegDomain, RegInitiator, RegReply,

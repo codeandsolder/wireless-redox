@@ -12,11 +12,12 @@ use wireless_cfg80211::{
     dispatch::{self, LinkTarget, Socket, Target, keys, operations::ControlFrame, replies},
     endpoint::Activation,
     inventory::{
-        ChangeTicket, ChannelConfig, InterfaceId, LinkId, LinkNumber, ProfileSource, Registry,
+        ChangeTicket, ChannelConfig, InterfaceId, InterfaceView, LinkId, LinkNumber, ProfileSource, Registry,
     },
     regulatory as rf,
     runtime::{
         connection::{Connection, DriverCompletion, ManagementProtection, Retired},
+        production::{StationRecord, StationSelection},
         control_port::{self as control, status},
         station::{self, LinkBinding, TxLink},
     },
@@ -25,7 +26,7 @@ use wireless_ieee80211::{msdu::EthernetHeader, scatter::Span};
 use wireless_mac80211::{
     mlme::{self, Admission, topology::LINK_COUNT},
     pmf,
-    rate_quality::{PointHistory, PointSlot},
+    rate_quality::{PointHistory, PointSlot, Rate},
     telemetry::{Clock as MeasurementClock, Stamp},
     runtime::tx::{
         Peer, Reserved, Route, SequenceSource,
@@ -138,13 +139,40 @@ const TXS_HORIZON_NS: NonZeroU64 = NonZeroU64::MIN.saturating_add(
 
 impl LinkOwner {
     #[inline(never)]
-    fn record_txs(&mut self, observation: &PacketObservation, clock: Clock) {
-        if let Some(point) = observation.point() {
-            let _ = self.txs.observe(&point, Stamp {
+    fn record_txs(&mut self, observation: &PacketObservation, clock: Clock) -> bool {
+        observation.point().is_some_and(|point| {
+            self.txs.observe(&point, Stamp {
                 clock: point.at.clock,
                 ticks: clock.ms,
-            });
-        }
+            }).is_ok()
+        })
+    }
+
+    /// The scalar station report never borrows a rate from a different
+    /// association, a stale observation, or an inactive link.
+    #[inline(never)]
+    fn last_rate(&self, now: Clock) -> Option<Rate> {
+        let binding = self.binding?;
+        let context = binding.context();
+        let epoch = self.native.station.epoch;
+        let stamp = Stamp {
+            clock: MeasurementClock {
+                domain: epoch.device,
+                hz: NonZeroU64::MIN.saturating_add(999),
+            },
+            ticks: now.ms,
+        };
+        self.txs.latest(stamp, |point| {
+            (point.key.direction == wireless_mac80211::rate_quality::Direction::Tx
+                && point.unit == wireless_mac80211::telemetry::Unit::Packet
+                && point.key.scope.device == epoch.device
+                && point.key.scope.radio == context.radio()
+                && point.key.channel == context.serial()
+                && point.key.scope.interface == Some(binding.activation().interface().wire())
+                && point.key.scope.link == Some(self.native.lifetime)
+                && point.key.scope.peer == Some(self.native.peer))
+                .then_some(point.key.rate)
+        }).ok().flatten()
     }
 
     fn number(&self) -> u8 {
@@ -292,6 +320,7 @@ pub(crate) struct StationOwner {
     pub(crate) association_ies: Option<KVVec<u8>>,
     mlme_inflight: Option<MlmeNotice>,
     peer: Option<TxPeer>,
+    station_revision: u64,
     links: Arena<Option<LinkOwner>>,
     management: Arena<Option<management_rx::Binding>>,
     management_tx: management_tx::Slot,
@@ -332,6 +361,7 @@ impl StationOwner {
             association_ies: None,
             mlme_inflight: None,
             peer: None,
+            station_revision: 0,
             links: Arena::allocate(LINK_COUNT, || None)?,
             management: Arena::allocate(LINK_COUNT, || None)?,
             management_tx: management_tx::Slot::default(),
@@ -2790,6 +2820,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
                 )
                 .map_err(station::mac_error)?,
         );
+        owner.station_revision = owner.station_revision.saturating_add(1);
         Ok(())
     }
 
@@ -3435,7 +3466,9 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         {
             return;
         }
-        link.record_txs(&observation, clock);
+        if !link.record_txs(&observation, clock) {
+            return;
+        }
         if link.last_txs.as_ref().is_some_and(|last| {
             !observation.receipt().report_newer_than(last.receipt())
         }) {
@@ -3617,6 +3650,63 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         let result = self.statuses.finish(cookie)?;
         self.wake_terminal_capacity();
         Ok(result)
+    }
+
+    /// Revision of the actual peer membership, not of mutable statistics.
+    pub(crate) fn station_revision(&self, view: InterfaceView) -> Option<u64> {
+        let owner = Self::find(&self.stations, view.id.wire()).ok()?;
+        (owner.id == view.id).then_some(owner.station_revision)
+    }
+
+    /// Read the existing original peer without acquiring Port, sampling
+    /// firmware, or allocating under Core. MLD scalar statistics do not
+    /// silently choose an arbitrary link.
+    #[inline(never)]
+    pub(crate) fn with_station<T>(
+        &self,
+        view: InterfaceView,
+        selection: StationSelection,
+        consume: impl FnOnce(Option<StationRecord<'_>>) -> dispatch::Result<T>,
+    ) -> dispatch::Result<T> {
+        let owner = Self::find(&self.stations, view.id.wire())?;
+        if owner.id != view.id {
+            return Err(dispatch::Error::STALE);
+        }
+        let Some(peer) = owner.peer.as_ref() else {
+            return consume(None);
+        };
+        let original = owner.original()?;
+        if original.peer_lifetime != peer.lifetime() {
+            return Err(dispatch::Error::STALE);
+        }
+        let address = original.target.peer().bytes();
+        if !selection.matches(peer.lifetime(), address) {
+            return consume(None);
+        }
+        let connected = owner.native.connected();
+        let rate = if connected && !original.target.mld() {
+            owner.link(0).ok().and_then(|link| link.last_rate(Clock::now()))
+        } else {
+            None
+        };
+        let [a, b, c, d, ..] = owner.station_revision.to_le_bytes();
+        let generation = u32::from_le_bytes([a, b, c, d]);
+        let associated = 1 << wireless_cfg80211::nl80211::uapi::NL80211_STA_FLAG_ASSOCIATED;
+        replies::with_observed_rate(rate, |tx_rate| {
+            consume(Some(StationRecord {
+                incarnation: peer.lifetime(),
+                report: replies::Station {
+                    interface: view,
+                    peer: address,
+                    generation,
+                    info: replies::StationInfo {
+                        flags: Some((associated, if connected { associated } else { 0 })),
+                        tx_rate,
+                        ..replies::StationInfo::default()
+                    },
+                },
+            }))
+        })
     }
 
     pub(crate) fn interface_state(&self, id: InterfaceId) -> dispatch::InterfaceState {
@@ -3829,6 +3919,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             .radio
             .retire(&mut owner.peer)
             .map_err(station::mac_error)?;
+        owner.station_revision = owner.station_revision.saturating_add(1);
         owner.qos_map = None;
         Ok(())
     }

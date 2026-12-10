@@ -22,7 +22,10 @@ use wireless_cfg80211::{
     },
     nl80211::uapi as u,
     regulatory as rf,
-    runtime::production::{Accepted, Control, Frontend, Reservation, Response, WiphyReport},
+    runtime::production::{
+        Accepted, Control, Frontend, Reservation, Response, StationRecord, StationSelection,
+        WiphyReport,
+    },
 };
 use wireless_ieee80211::channel::{Band, Channel};
 use wireless_mac80211::{mlme, tx_scheduler};
@@ -107,6 +110,7 @@ impl dispatch::Policy for Composite {
             command,
             u::NL80211_CMD_GET_WIPHY
                 | u::NL80211_CMD_GET_INTERFACE
+                | u::NL80211_CMD_GET_STATION
                 | u::NL80211_CMD_NEW_INTERFACE
                 | u::NL80211_CMD_TRIGGER_SCAN
                 | u::NL80211_CMD_ABORT_SCAN
@@ -184,6 +188,17 @@ impl Frontend<Published, RequestBuffer> for Composite {
         generation: u32,
     ) -> DResult<replies::Interface<'_>> {
         self.0.interface_report(view, generation)
+    }
+    fn station_revision(&self, view: InterfaceView) -> Option<u64> {
+        self.0.station_revision(view)
+    }
+    fn with_station<R>(
+        &self,
+        view: InterfaceView,
+        selection: StationSelection,
+        consume: impl FnOnce(Option<StationRecord<'_>>) -> DResult<R>,
+    ) -> DResult<R> {
+        self.0.with_station(view, selection, consume)
     }
     fn scan_generation(&self) -> Option<u32> {
         self.0.scan_generation()

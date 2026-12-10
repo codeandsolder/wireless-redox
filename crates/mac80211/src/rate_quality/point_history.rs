@@ -137,6 +137,74 @@ impl<S: AsRef<[PointSlot]> + AsMut<[PointSlot]>> PointHistory<S> {
             .filter(move |point| fresh(point.at.ticks, now, self.horizon_ns)))
     }
 
+    /// Select the newest fresh matching observation without inventing a
+    /// total order across independent sources.
+    ///
+    /// The projection selects the relevant domains and comparable value.
+    /// Within a source, the original sequence orders equal-clock reports.
+    /// Across sources, equally recent reports must agree. Capacity loss
+    /// through the newest selected tick also makes the answer unknown.
+    ///
+    /// # Errors
+    /// Foreign or regressed clock.
+    pub fn latest<T: Copy + Eq>(
+        &self,
+        now: Stamp,
+        project: impl Fn(&Point) -> Option<T>,
+    ) -> Result<Option<T>, Error> {
+        if now.elapsed_ns(self.last_now).is_none() {
+            return Err(Error::Stale);
+        }
+        let points = &self.storage.as_ref()[..self.len];
+        let Some(newest) = points
+            .iter()
+            .rev()
+            .filter_map(|slot| slot.0.as_ref())
+            .find(|point| fresh(point.at.ticks, now, self.horizon_ns) && project(point).is_some())
+        else {
+            return Ok(None);
+        };
+        let tick = newest.at.ticks;
+        if self.discarded_through.is_some_and(|lost| {
+            fresh(lost, now, self.horizon_ns)
+                && now.ticks.wrapping_sub(lost) <= now.ticks.wrapping_sub(tick)
+        }) {
+            return Ok(None);
+        }
+        // Only the equal-tick suffix/prefix range is relevant. This reader
+        // does not mutate the history or create an ordering between clocks.
+        let age = now.ticks.wrapping_sub(tick);
+        let start = points.partition_point(|slot| {
+            slot.0
+                .as_ref()
+                .is_some_and(|point| now.ticks.wrapping_sub(point.at.ticks) > age)
+        });
+        let end = points.partition_point(|slot| {
+            slot.0
+                .as_ref()
+                .is_some_and(|point| now.ticks.wrapping_sub(point.at.ticks) >= age)
+        });
+        let tied = points.get(start..end).ok_or(Error::Invalid)?;
+        let mut selected = None;
+        for point in tied.iter().filter_map(|slot| slot.0.as_ref()) {
+            let Some(value) = project(point) else {
+                continue;
+            };
+            if tied.iter().filter_map(|slot| slot.0.as_ref()).any(|other| {
+                other.source == point.source
+                    && other.sequence > point.sequence
+                    && project(other).is_some()
+            }) {
+                continue;
+            }
+            if selected.is_some_and(|previous| previous != value) {
+                return Ok(None);
+            }
+            selected = Some(value);
+        }
+        Ok(selected)
+    }
+
     /// Pool only one exact domain, original source, and accounting unit.
     /// Capacity loss is conservatively visible even if the evicted sample
     /// belonged to a different domain. No elapsed coverage is invented.

@@ -651,3 +651,211 @@ fn verify_mixed_scalars(attrs: &[Attr<'_>]) -> Test {
     }
     Ok(())
 }
+
+const fn observed_he_rate() -> wireless_mac80211::rate_quality::Rate {
+    use core::num::NonZeroU32;
+    use wireless_mac80211::rate_quality::{Format, Index, Mode, Phy, Rate};
+    Rate {
+        format: Some(Format::HeSu),
+        phy: Phy::He,
+        index: Index::Mcs(5),
+        nss: NonZeroU32::new(2),
+        gi_ns: None,
+        width_mhz: NonZeroU32::new(80),
+        allocation: None,
+        mode: Some(Mode::Su),
+        ldpc: None,
+        stbc: None,
+        dcm: Some(false),
+        beamformed: None,
+    }
+}
+
+type RateCase = (
+    wireless_mac80211::rate_quality::Rate,
+    &'static [(u16, &'static [u8])],
+);
+
+fn check_observed_cases(cases: &[RateCase]) -> Test {
+    use wireless_cfg80211::dispatch::replies::with_observed_rate;
+    let [interface, _] = interfaces()?;
+    for &(rate, expected) in cases {
+        with_observed_rate(Some(rate), |tx_rate| -> Test {
+            let info = StationInfo {
+                tx_rate,
+                ..StationInfo::default()
+            };
+            let mut wire = [0; 512];
+            let len =
+                check(report(interface, info).encode(false, Encoding::new(&mut wire, 0, true)))?;
+            let attrs = station_attrs(&wire[..len], interface, 0, true, false)?;
+            if expected.is_empty() {
+                assert!(attrs.is_empty());
+            } else {
+                let fields = children(one(&attrs, 8)?)?;
+                assert_eq!(fields.len(), expected.len());
+                for (kind, bytes) in expected {
+                    exact(&fields, *kind, bytes)?;
+                }
+                absent(&fields, 1);
+                absent(&fields, 5);
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn observed_phy_fields_preserve_missing_guard_interval_and_allocation() -> Test {
+    use wireless_ieee80211::phy::Ru;
+    use wireless_mac80211::rate_quality::{Allocation, Format, Index, Phy, Rate};
+    let he = observed_he_rate();
+    let cases: [RateCase; 7] = [
+        (he, &[(8, &[]), (13, &[5]), (14, &[2]), (16, &[0])]),
+        (
+            Rate {
+                gi_ns: NonZeroU32::new(1600),
+                ..he
+            },
+            &[(8, &[]), (13, &[5]), (14, &[2]), (15, &[1]), (16, &[0])],
+        ),
+        (
+            Rate {
+                phy: Phy::Eht,
+                format: Some(Format::EhtMu),
+                index: Index::Mcs(13),
+                width_mhz: NonZeroU32::new(320),
+                dcm: None,
+                ..he
+            },
+            &[(18, &[]), (19, &[13]), (20, &[2])],
+        ),
+        (
+            Rate {
+                format: Some(Format::HeMu),
+                mode: None,
+                allocation: Some(Allocation::Ru(Ru::R106)),
+                ..he
+            },
+            &[(13, &[5]), (14, &[2]), (16, &[0]), (17, &[2])],
+        ),
+        (
+            Rate {
+                phy: Phy::Eht,
+                format: Some(Format::EhtMu),
+                mode: None,
+                allocation: Some(Allocation::Ru(Ru::R996Plus484)),
+                width_mhz: NonZeroU32::new(160),
+                ..he
+            },
+            &[(19, &[5]), (20, &[2]), (22, &[9])],
+        ),
+        (
+            Rate {
+                format: Some(Format::HeMu),
+                mode: None,
+                ..he
+            },
+            &[],
+        ),
+        (
+            Rate {
+                format: Some(Format::HeExtended),
+                ..he
+            },
+            &[],
+        ),
+    ];
+    check_observed_cases(&cases)
+}
+
+#[test]
+fn observed_ht_vht_and_invalid_fields() -> Test {
+    use wireless_ieee80211::phy::Bandwidth;
+    use wireless_mac80211::rate_quality::{Allocation, Format, Phy, Rate};
+    let he = observed_he_rate();
+    let cases: [RateCase; 5] = [
+        (
+            Rate {
+                phy: Phy::Ht,
+                format: Some(Format::HtMixed),
+                width_mhz: NonZeroU32::new(40),
+                ..he
+            },
+            &[],
+        ),
+        (
+            Rate {
+                phy: Phy::Ht,
+                format: Some(Format::HtMixed),
+                width_mhz: NonZeroU32::new(40),
+                gi_ns: NonZeroU32::new(400),
+                ..he
+            },
+            &[(2, &[13]), (3, &[]), (4, &[])],
+        ),
+        (
+            Rate {
+                phy: Phy::Vht,
+                format: Some(Format::Vht),
+                gi_ns: NonZeroU32::new(800),
+                width_mhz: NonZeroU32::new(160),
+                allocation: Some(Allocation::Full(Bandwidth::M80Plus80)),
+                ..he
+            },
+            &[(6, &[5]), (7, &[2]), (9, &[])],
+        ),
+        (
+            Rate {
+                nss: NonZeroU32::new(9),
+                ..he
+            },
+            &[],
+        ),
+        (
+            Rate {
+                gi_ns: NonZeroU32::new(400),
+                ..he
+            },
+            &[],
+        ),
+    ];
+    check_observed_cases(&cases)
+}
+
+#[test]
+fn observed_legacy_rate_reports_exact_bitrate() -> Test {
+    use wireless_cfg80211::dispatch::replies::with_observed_rate;
+    use wireless_mac80211::rate_quality::{Index, Phy, Rate};
+    let [interface, _] = interfaces()?;
+    let he = observed_he_rate();
+    let legacy = Rate {
+        phy: Phy::Ofdm,
+        format: None,
+        index: Index::Legacy(NonZeroU32::MIN.saturating_add(539)),
+        nss: NonZeroU32::new(1),
+        width_mhz: NonZeroU32::new(20),
+        dcm: None,
+        ..he
+    };
+    with_observed_rate(Some(legacy), |tx_rate| -> Test {
+        let mut wire = [0; 512];
+        let len = check(
+            report(
+                interface,
+                StationInfo {
+                    tx_rate,
+                    ..StationInfo::default()
+                },
+            )
+            .encode(false, Encoding::new(&mut wire, 0, true)),
+        )?;
+        let attrs = station_attrs(&wire[..len], interface, 0, true, false)?;
+        let fields = children(one(&attrs, 8)?)?;
+        exact(&fields, 1, &540_u16.to_ne_bytes())?;
+        exact(&fields, 5, &540_u32.to_ne_bytes())?;
+        assert_eq!(fields.len(), 2);
+        Ok(())
+    })
+}
