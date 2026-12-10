@@ -969,3 +969,44 @@ SHA256 2f99c909b73dbc515d5311a99cd9818e604ed34ec401fc8dffe3f258c3bc55b7. Stack g
 The diagnostic cfg80211 and ieee80211 objects still lack stack metadata
 (production Kbuild emits it); this is not an all-object stack audit.
 Evidence: mt7925-control-360-20261208/client-channel-20261210.
+
+### Concrete production management worker (2026-12-10 09:46 Warsaw)
+
+The concrete Wyse host now binds the original management RX service, rather
+than counting and retiring every native management packet. RX frames, BA expiry
+receipts and coalesced terminal/deadline wakes share one FIFO with independently
+reserved wake capacity. The original host's close joins native RX, deadline and
+management work before the Port/frontend reference cycle is broken. The
+concrete effect executor calls the existing original preparation, authentication,
+management TX and port operations; it retains the exact effect and any still-private
+frame on error, and does not replay admitted RX or manufacture success.
+BA expiry responses use the original management TX transport. The executor
+does not yet complete notification delivery, association installation or physical
+per-WCID drain; these transitions retain their owner and request containment.
+Live association command admission remains disabled pending those joins, RF
+evidence and the #361 endpoint owner.
+
+Held AP evidence now determines the native channel directly. The shared
+primary_contiguous projection preserves the original primary segment and
+narrows 320 MHz, 80+80 and punctured geometries to a supported contiguous
+unpunctured segment; local and peer PHY qualification bound the width.
+The exact acknowledged native permit is retained for association programming.
+No caller-supplied channel is needed.
+
+Source 8e2212f8effd80c4d137610170db7a95bf0202b2: 39 focused RF/geometry/
+PHY/profile tests pass, strict cfg80211 and MT7925 Clippy pass. Initial
+production peer_preparation frame 2088 B; separated advertisement parsing.
+Production Kbuild/modpost passed, 2422 function frames across all five Rust
+objects, maxima 1944/968/1688/1416/520 B. Diagnostic Kbuild/modpost passed,
+2439 audited frames, maxima 2008/968/1688 B. Original Wyse ABI hashes
+verified unchanged. Production module SHA256
+7a36e4b74328e9e5afc31b121ec0e88c76065ca243d4debf8ab1538f739c7a5a.
+
+Physical exclusive Wyse lease, 09:43:23–09:45:22 Warsaw: malformed and
+expired installation records rejected, valid zero-range record accepted;
+110 passive scan completions, 36 deliberate aborts, 140 sequence cycles,
+2.4/5/6 GHz coverage, active scan rejection; two native bind/unbind cycles
+with faulted=false. Final unload, original stock kernel and firmware,
+wired eno1, and installation-record cleanup verified. No live association
+or RF TX was tested. Evidence retained at
+mt7925-control-360-20261208/production-control-20261210-0920.
