@@ -356,15 +356,11 @@ impl<S: DerefMut<Target = [ClassSlot]>, C: DerefMut<Target = [ConsumerSlot]>> Ta
             .fold(0u128, |mask, retained| {
                 mask | (1u128 << retained.consumer.class.wire())
             });
-        Ok(self
-            .classes
-            .iter()
-            .filter_map(|slot| {
-                let config = slot.config?;
-                let active = users & (1u128 << config.id().wire()) != 0;
-                (slot.pending.is_none() && slot.submitted != active).then_some(config.id())
-            })
-            .next())
+        Ok(self.classes.iter().find_map(|slot| {
+            let config = slot.config?;
+            let active = users & (1u128 << config.id().wire()) != 0;
+            (slot.pending.is_none() && slot.submitted != active).then_some(config.id())
+        }))
     }
 
     /// Prepare one original absolute class command, if dirty. An empty

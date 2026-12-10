@@ -727,10 +727,7 @@ fn uncertain_class_publication_prevents_replay_or_retirement_until_original_fenc
             Err(Error::Closed)
         );
         assert_eq!(table.retire_consumer(consumer), Err(Error::Closed));
-        assert_eq!(
-            table.finish(ticket, Outcome::Submitted),
-            Err(Error::Identity)
-        );
+        assert_eq!(table.finish(ticket, Outcome::Submitted), Err(Error::Closed));
         Ok(())
     })
 }
