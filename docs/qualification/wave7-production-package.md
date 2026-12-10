@@ -1888,3 +1888,29 @@ tree and the next required provider change (#64) is resolved.
 Handoff: #355 issue comment 7593874816. The current #404 diagnostic
 checkout, artifacts and source pin remain independent and untouched.
 No physical lease or premature #272 publication.
+
+### Diagnostic boot policy correction (19:22 Warsaw)
+
+Physical #404 cold boot established that OpenWrt's ordinary sysctl
+service changes the diagnostic panic timeout from 0 to 3, and leaves
+sysfs writable. The coordinator corrected both before native admission;
+the subsequent native probe still timed out (-110) for both radios.
+Stock restoration was verified and the hardware lease released.
+
+OpenWrt commit 9ea47de654, branch
+fix-wave7-coldboot-runtime-policy-20261210, based on ae5aaf09f2,
+installs a diagnostic-only 99-wave7-coldboot.conf and seals sysfs
+read-only in the enabled S99 service after wired bridge readiness.
+The service requires the original unexposed radio identities, absent
+watchdog and unconsumed admission attempt. It never loads a module
+or consumes the attempt; the admission path independently rechecks
+live state. Stock/production watchdog behavior is unchanged.
+Image admission requires the exact sysctl file and enabled service
+symlink. Both focused OpenWrt host regression suites passed, including
+missing bridge, running radio, watchdog, failed and ineffective remount,
+and consumed-attempt controls. The original signed FIT and source pin
+are untouched; this correction is for the next diagnostic image, not
+physical qualification of the existing image. Coordination: #272
+comment 7596085774; #404 comment 7596086505. The next diagnostic driver
+candidate must come from #355, with direct firmware loading and early
+probe-stage diagnostics qualified before a new package/FIT build.
