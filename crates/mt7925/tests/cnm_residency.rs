@@ -664,3 +664,60 @@ fn original_serialized_ingress_orders_all_bss_and_preserves_unknown_diagnostics(
     );
     Ok(())
 }
+
+#[test]
+fn logical_link_close_does_not_depend_on_bss_station_closure() -> Result<(), String> {
+    let mut registry = Registry::new(EPOCH);
+    let station = activate(&mut registry)?;
+    let mut owner = Owner::new(EPOCH, CLOCK);
+    let mut ingress = Sequencer::new(EPOCH, CLOCK);
+    let link = Link {
+        id: Some(0),
+        incarnation: number(1)?,
+    };
+    let original = check(owner.bind_after_fence(&registry, station, link, ingress.boundary()))?;
+    let first = check(ingress.stamp(RingKind::RxMcu, 1))?;
+    assert_eq!(
+        check(ingest(&mut owner, &registry, event(&ABSENT), first))?,
+        Ingest::Observed
+    );
+    let pending = check(ingress.stamp(RingKind::RxMcu, 2))?;
+    let captured = check(capture(&owner, &registry, event(&PRESENT), pending))?
+        .ok_or("missing deferred receipt")?;
+    check(owner.close(original))?;
+    check(owner.close(original))?;
+    assert_eq!(owner.latest(&registry, original), None);
+    assert_eq!(owner.observe(&registry, captured), Err(Error::Target));
+    assert_eq!(
+        owner.bind_after_fence(&registry, station, link, ingress.boundary()),
+        Err(Error::Target)
+    );
+    assert_eq!(
+        check(ingest(&mut owner, &registry, event(&PRESENT), pending))?,
+        Ingest::Unbound
+    );
+    let replacement = check(owner.bind_after_fence(
+        &registry,
+        station,
+        Link {
+            id: Some(0),
+            incarnation: number(2)?,
+        },
+        ingress.boundary(),
+    ))?;
+    assert_eq!(owner.close(original), Err(Error::Target));
+    assert_eq!(owner.latest(&registry, replacement), None);
+    let third = check(ingress.stamp(RingKind::RxData, 3))?;
+    assert_eq!(
+        check(ingest(&mut owner, &registry, event(&ABSENT), third))?,
+        Ingest::Observed
+    );
+    assert_eq!(
+        owner
+            .latest(&registry, replacement)
+            .ok_or("missing new link")?
+            .received(),
+        third
+    );
+    Ok(())
+}
