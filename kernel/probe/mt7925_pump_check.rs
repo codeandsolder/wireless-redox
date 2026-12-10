@@ -1143,7 +1143,7 @@ static PREPARE_NATIVE_PEER: fn(
     &wireless_mt7925::board_policy::Board<&'static [wireless_mt7925::board_policy::PowerRange]>,
 ) -> DResult<mlme::Effect> = ManagementTransport::prepare_peer;
 #[used]
-static DRAIN_CONNECTION: fn(&ManagementTransport, mlme::Ticket) -> DResult<mlme::Effect> =
+static DRAIN_MANAGEMENT_TRANSPORT: fn(&ManagementTransport, mlme::Ticket) -> DResult<mlme::Effect> =
     ManagementTransport::drain;
 #[used]
 static JOIN_DATA_POLICY: fn(&ManagementTransport, mlme::Ticket) -> DResult<mlme::Effect> =
