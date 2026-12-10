@@ -1627,6 +1627,14 @@ impl<'a> Registry<'a> {
         Ok(())
     }
 
+    /// Logical peer address belonging to the original station incarnation.
+    /// For an MLD this is distinct from any individual link address.
+    /// # Errors
+    /// The station identity is stale or no longer exists.
+    pub(crate) fn station_address(&self, id: StationId) -> Result<[u8; 6], Error> {
+        Ok(self.station(id)?.address)
+    }
+
     /// Last reserved control-operation serial for the exact live link.
     /// A reassociation or pending lifecycle operation invalidates old
     /// transmit evidence, even if the numeric firmware mapping is unchanged.

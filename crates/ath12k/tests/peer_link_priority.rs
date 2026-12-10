@@ -373,3 +373,48 @@ fn scheduled_maps_cannot_be_replaced_or_stranded_by_static_tuple() -> Result<(),
         Ok(())
     })
 }
+
+#[test]
+fn mapping_and_original_peer_lifecycle_are_revalidated_at_publication() -> Result<(), String> {
+    fixture(|registry, authority, order, _| {
+        let mut out = [0; MAX_BYTES];
+        let req = request(&order);
+        let prepared = check(encode(req, registry, authority, &[], MAX_BYTES, &mut out))?;
+        check(prepared.revalidate(registry, authority))?;
+        check(authority.set_disabled(9, order[0].shared.lifetime, true))?;
+        assert_eq!(
+            prepared.revalidate(registry, authority),
+            Err(Error::Identity)
+        );
+        check(authority.set_disabled(9, order[0].shared.lifetime, false))?;
+        let prepared = check(encode(req, registry, authority, &[], MAX_BYTES, &mut out))?;
+        check(registry.begin_delete(order[0].route.link))?;
+        assert!(prepared.revalidate(registry, authority).is_err());
+        Ok(())
+    })
+}
+
+#[test]
+fn shared_identity_must_name_the_original_station_not_just_the_link_numbers() -> Result<(), String>
+{
+    fixture(|registry, authority, mut order, _| {
+        let other = Address::new([2, 0, 0, 0, 0, 99]).ok_or("remote address")?;
+        for binding in &mut order {
+            binding.shared.mld.remote = other;
+        }
+        let mut out = [0xaa; MAX_BYTES];
+        assert_eq!(
+            encode(
+                request(&order),
+                registry,
+                authority,
+                &[],
+                MAX_BYTES,
+                &mut out
+            ),
+            Err(Error::Identity)
+        );
+        assert_eq!(out, [0xaa; MAX_BYTES]);
+        Ok(())
+    })
+}

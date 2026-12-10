@@ -89,6 +89,12 @@ pub struct Request<'a> {
     pub maps: Maps,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct LinkStamp {
+    link: LinkId,
+    serial: u64,
+}
+
 /// Requested wire projection with the original routing and mapping identity.
 /// It does not report firmware completion or actual multicast selection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -99,6 +105,35 @@ pub struct Encoded {
     pub revision: Revision,
     /// Number of initialized bytes, including WMI header.
     pub bytes: usize,
+    links: [Option<LinkStamp>; MAX_LINKS],
+}
+
+impl Encoded {
+    /// Revalidate the original projection at the actual publication boundary.
+    ///
+    /// The caller must retain serialization of both owners through publication.
+    /// This does not certify RF, key/BA quiescence or firmware completion.
+    /// # Errors
+    /// A mapping, link incarnation, peer lifecycle or topology has changed.
+    pub fn revalidate(&self, registry: &Registry<'_>, authority: &Authority) -> Result<(), Error> {
+        if authority.revision() != self.revision
+            || registry.live_link(self.target.link)? != self.target
+        {
+            return Err(Error::Identity);
+        }
+        let mut count = 0;
+        let mut exact = true;
+        registry.visit_live_links(self.target.station, |route| {
+            count += 1;
+            exact &= self.links.iter().flatten().any(|stamp| {
+                stamp.link == route.link && registry.tx_revision(route.link) == Ok(stamp.serial)
+            });
+        })?;
+        if !exact || count != self.links.iter().flatten().count() {
+            return Err(Error::Identity);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -107,6 +142,7 @@ struct Topology {
     ieee_mask: u16,
     priority: [u32; 5],
     tuple: u32,
+    links: [Option<LinkStamp>; MAX_LINKS],
 }
 
 impl Topology {
@@ -120,7 +156,10 @@ impl Topology {
             return Err(Error::Topology);
         }
         let target = registry.live_link(request.target)?;
-        if target.mld.is_none() || first.shared.mld.peer != revision.association() {
+        if target.mld.is_none()
+            || first.shared.mld.peer != revision.association()
+            || first.shared.mld.remote.bytes() != registry.station_address(target.station)?
+        {
             return Err(Error::Identity);
         }
         let mut ieee_mask = 0u16;
@@ -128,6 +167,7 @@ impl Topology {
         let mut priority = [0; 5];
         let mut tuple = 0u32;
         let mut target_found = false;
+        let mut links = [None; MAX_LINKS];
         for (index, binding) in request.order.iter().enumerate() {
             let route = binding.route;
             if registry.live_link(route.link)? != route
@@ -149,6 +189,10 @@ impl Topology {
             ieee_mask |= ieee;
             hardware_mask |= hardware;
             priority[index] = u32::from(route.spec.hardware_link);
+            links[index] = Some(LinkStamp {
+                link: route.link,
+                serial: registry.tx_revision(route.link)?,
+            });
             if request.tuple.is_some_and(|mask| mask & ieee != 0) {
                 tuple |= 1u32 << index;
             }
@@ -178,6 +222,7 @@ impl Topology {
             ieee_mask,
             priority,
             tuple,
+            links,
         })
     }
 
@@ -338,5 +383,6 @@ pub fn encode(
         target: topology.target,
         revision,
         bytes,
+        links: topology.links,
     })
 }
