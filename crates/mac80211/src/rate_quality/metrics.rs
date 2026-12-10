@@ -73,7 +73,7 @@ impl ByteAirtime {
 /// original eligible MPDUs, not the number of transmissions.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Counts {
-    /// ACKed original packets / original packets with known terminal ACK
+    /// Acknowledged original packets / original packets with known terminal ACK
     /// outcomes. A sampled population, not MPDU attempts or total traffic.
     pub packet_ack: Option<Fraction>,
     /// Acknowledged MPDU attempts / actual MPDU attempts.
