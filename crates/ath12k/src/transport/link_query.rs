@@ -3,7 +3,7 @@
 
 use super::{Binding, Error, Inbound, Lane, LinkCommand, Purpose, ScratchFrame, Transport};
 use crate::{
-    dynamic_link::{Completed, Query, Report, ReportStamp, RouteCohort, Ticket},
+    dynamic_link::{Query, Report, ReportStamp, RouteCohort, Ticket, VerifiedReport},
     htc::{self, Endpoint},
     peer, wmi,
 };
@@ -20,14 +20,14 @@ impl Transport {
     pub fn prepare_link_query(
         &mut self,
         query: Query,
-        cohort: RouteCohort<'_>,
+        cohort: &RouteCohort<'_>,
         peers: &peer::Registry<'_>,
         authority: &Authority,
         scratch: &mut [u8],
     ) -> Result<ScratchFrame<Ticket>, Error> {
         let endpoint = self.runtime_radio()?.plan().endpoint();
         self.check_peer_vif(query.binding.vif)?;
-        self.check_link_query_cohort(query, &cohort)?;
+        self.check_link_query_cohort(query, cohort)?;
         if self.lane != Lane::Running {
             return Err(Error::ControlState);
         }
@@ -82,13 +82,13 @@ impl Transport {
     pub fn publish_link_query<R>(
         &mut self,
         ticket: Ticket,
-        cohort: RouteCohort<'_>,
+        cohort: &RouteCohort<'_>,
         peers: &peer::Registry<'_>,
         authority: &Authority,
         submit: impl FnOnce(&mut Self) -> R,
     ) -> Result<R, Error> {
         self.check_peer_vif(ticket.query().binding.vif)?;
-        self.check_link_query_cohort(ticket.query(), &cohort)?;
+        self.check_link_query_cohort(ticket.query(), cohort)?;
         self.link_query
             .check_publication(
                 ticket,
@@ -132,13 +132,13 @@ impl Transport {
     ///
     /// # Errors
     /// Stale receipt or replaced original association, peer or VDEV.
-    pub fn complete_link_query(
-        &mut self,
+    pub fn complete_link_query<'t, 'a, 'p>(
+        &'t mut self,
         stamp: ReportStamp,
-        cohort: RouteCohort<'_>,
-        peers: &peer::Registry<'_>,
-        authority: &Authority,
-    ) -> Result<Completed<'_>, Error> {
+        cohort: RouteCohort<'a>,
+        peers: &'a peer::Registry<'p>,
+        authority: &'a Authority,
+    ) -> Result<VerifiedReport<'t, 'a, 'p>, Error> {
         let query = stamp.ticket().query();
         self.check_link_query_cohort(query, &cohort)?;
         let route = cohort
@@ -146,7 +146,8 @@ impl Transport {
             .iter()
             .find(|route| route.link == query.binding.link && route.vif.target == query.binding.vif)
             .ok_or(Error::DynamicLink(crate::dynamic_link::Error::Identity))?;
-        self.link_query
+        let completed = self
+            .link_query
             .complete(
                 stamp,
                 route
@@ -154,7 +155,8 @@ impl Transport {
                     .map_err(Error::DynamicLink)?,
                 authority,
             )
-            .map_err(Error::DynamicLink)
+            .map_err(Error::DynamicLink)?;
+        Ok(VerifiedReport::new(completed, cohort, peers, authority))
     }
 
     /// Check whether this exact published query still awaits its WMI

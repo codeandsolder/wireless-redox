@@ -829,8 +829,11 @@ mod startup_codegen {
     )
         -> core::result::Result<Option<LinkInfo>, htc::PrepareError> =
         |controller, stamp, routes, controllers, authority| {
-            controller.complete_link_query(stamp, routes, controllers, authority, |report, _, _| {
-                report.report().link(0)
+            controller.complete_link_query(stamp, routes, controllers, authority, |report| {
+                report
+                    .observe(stamp.ticket().query().binding.link)
+                    .ok()
+                    .flatten()
             })
         };
     #[used]

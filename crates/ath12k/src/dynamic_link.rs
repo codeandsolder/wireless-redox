@@ -607,6 +607,66 @@ impl Completed<'_> {
     }
 }
 
+/// A consumed report restricted to the verified current transport cohort.
+/// The original transport and group authorities remain borrowed until
+/// observation finishes; no caller-supplied snapshot may replace a route.
+pub struct VerifiedReport<'t, 'a, 'p> {
+    completed: Completed<'t>,
+    cohort: RouteCohort<'a>,
+    peers: &'a peer::Registry<'p>,
+    authority: &'a Authority,
+}
+
+impl<'t, 'a, 'p> VerifiedReport<'t, 'a, 'p> {
+    pub(crate) const fn new(
+        completed: Completed<'t>,
+        cohort: RouteCohort<'a>,
+        peers: &'a peer::Registry<'p>,
+        authority: &'a Authority,
+    ) -> Self {
+        Self {
+            completed,
+            cohort,
+            peers,
+            authority,
+        }
+    }
+
+    /// The original query whose report was consumed.
+    #[must_use]
+    pub const fn ticket(&self) -> Ticket {
+        self.completed.ticket()
+    }
+
+    /// Firmware's raw result status, including failed queries.
+    #[must_use]
+    pub const fn status(&self) -> u32 {
+        self.completed.report().status
+    }
+
+    /// Firmware's raw hardware mode index, not a radio identifier.
+    #[must_use]
+    pub const fn hardware_mode(&self) -> u32 {
+        self.completed.report().hw_mode
+    }
+
+    /// Resolve a current link only using the verified original cohort.
+    /// No report activity or frequency is a physical admission receipt.
+    ///
+    /// # Errors
+    /// Missing, ambiguous or replaced association route, or mismatched
+    /// reported firmware VDEV.
+    pub fn observe(&self, id: Id) -> Result<Option<LinkInfo>, Error> {
+        let mut routes = self.cohort.routes().iter().filter(|route| route.link == id);
+        let route = routes.next().ok_or(Error::Identity)?;
+        if routes.next().is_some() {
+            return Err(Error::Identity);
+        }
+        self.completed
+            .observe(route.resolve(self.authority, self.peers)?, self.authority)
+    }
+}
+
 // The association identity is already retained in Query. Keep only the
 // per-link original incarnation and route, indexed by IEEE link number.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

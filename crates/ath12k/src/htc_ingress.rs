@@ -400,7 +400,9 @@ pub struct Received<T> {
 
 impl<T> Received<T> {
     /// Validated disposition or rejection of this exact packet.
-    #[must_use]
+    ///
+    /// # Errors
+    /// Returns the original ingress validation error if rejected.
     pub const fn result(&self) -> Result<Event, Error> {
         self.result
     }

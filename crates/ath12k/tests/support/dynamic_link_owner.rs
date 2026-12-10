@@ -252,11 +252,46 @@ fn authority_for(partner: bool) -> Test<Authority> {
     ))
 }
 fn response(endpoint: Endpoint, vif: VifTarget) -> Test<Vec<u8>> {
+    report(endpoint, vif, None)
+}
+
+fn report(endpoint: Endpoint, vif: VifTarget, partner: Option<VifTarget>) -> Test<Vec<u8>> {
     let mut payload = vec![6, 0x80, 4, 0, 20, 0, 0x8a, 4, 0, 0, 0, 0];
     payload.extend_from_slice(&vif.vdev.to_le_bytes());
     payload.extend_from_slice(&PEER_MLD);
-    payload.extend_from_slice(&[0, 0, 9, 0, 0, 0, 12, 0, 0x12, 0, 8, 0, 0x8b, 4]);
+    payload.extend_from_slice(&[
+        0,
+        0,
+        9,
+        0,
+        0,
+        0,
+        if partner.is_some() { 24 } else { 12 },
+        0,
+        0x12,
+        0,
+        8,
+        0,
+        0x8b,
+        4,
+    ]);
     payload.extend_from_slice(&[check(u8::try_from(vif.vdev))?, 0, 1, 0, 0x3c, 0x14, 0, 0]);
+    if let Some(partner) = partner {
+        payload.extend_from_slice(&[
+            8,
+            0,
+            0x8b,
+            4,
+            check(u8::try_from(partner.vdev))?,
+            1,
+            0,
+            0,
+            0x6c,
+            0x14,
+            0,
+            0,
+        ]);
+    }
     wmi_fixture::htc_event(endpoint, &payload)
 }
 fn pending(
@@ -318,7 +353,7 @@ fn link_query_generic_publication_and_credit_rollback() -> Test {
         let mut scratch = [0; 20];
         let cancelled = check(transport.prepare_link_query(
             query,
-            local_cohort(query, &routes)?,
+            &local_cohort(query, &routes)?,
             peers,
             authority,
             &mut scratch,
@@ -338,7 +373,7 @@ fn link_query_generic_publication_and_credit_rollback() -> Test {
         assert!(matches!(
             transport.prepare_link_query(
                 query,
-                local_cohort(query, &routes)?,
+                &local_cohort(query, &routes)?,
                 peers,
                 authority,
                 &mut scratch
@@ -350,7 +385,7 @@ fn link_query_generic_publication_and_credit_rollback() -> Test {
         }
         let retry = check(transport.prepare_link_query(
             query,
-            local_cohort(query, &routes)?,
+            &local_cohort(query, &routes)?,
             peers,
             authority,
             &mut scratch,
@@ -369,7 +404,7 @@ fn link_query_ce_publication_and_stamped_ingress_share_one_owner() -> Test {
         let mut scratch = [0; 20];
         let frame = check(transport.prepare_link_query(
             query,
-            local_cohort(query, &routes)?,
+            &local_cohort(query, &routes)?,
             peers,
             authority,
             &mut scratch,
@@ -397,7 +432,7 @@ fn link_query_ce_publication_and_stamped_ingress_share_one_owner() -> Test {
         assert_eq!(
             check(transport.publish_link_query(
                 ticket,
-                local_cohort(query, &routes)?,
+                &local_cohort(query, &routes)?,
                 peers,
                 authority,
                 |transport| tx.submit_htc(HTC_PIPE, transport, &mut pending, None)
@@ -414,7 +449,7 @@ fn link_query_ce_publication_and_stamped_ingress_share_one_owner() -> Test {
         assert_eq!(
             check(check(transport.publish_link_query(
                 ticket,
-                local_cohort(query, &routes)?,
+                &local_cohort(query, &routes)?,
                 peers,
                 authority,
                 |transport| tx.submit_htc(HTC_PIPE, transport, &mut pending, None)
@@ -454,7 +489,7 @@ fn link_query_ce_publication_and_stamped_ingress_share_one_owner() -> Test {
         ))?;
         assert_eq!(completed.ticket(), ticket);
         assert_eq!(
-            check(completed.observe(check(routes[0].resolve(authority, peers))?, authority))?
+            check(completed.observe(routes[0].link))?
                 .ok_or("link info")?
                 .frequency_mhz,
             5180
@@ -463,7 +498,7 @@ fn link_query_ce_publication_and_stamped_ingress_share_one_owner() -> Test {
             transport
                 .prepare_link_query(
                     query,
-                    local_cohort(query, &routes)?,
+                    &local_cohort(query, &routes)?,
                     peers,
                     authority,
                     &mut scratch
@@ -474,7 +509,7 @@ fn link_query_ce_publication_and_stamped_ingress_share_one_owner() -> Test {
         check(transport.link_query_ingress_fenced(ticket))?;
         let next = check(transport.prepare_link_query(
             query,
-            local_cohort(query, &routes)?,
+            &local_cohort(query, &routes)?,
             peers,
             authority,
             &mut scratch,
@@ -610,7 +645,7 @@ fn link_query_partner_route_is_rechecked_before_publication_and_consumption() ->
         let mut scratch = [0; 20];
         let frame = check(first.prepare_link_query(
             query,
-            check(partner_cohort(query, &routes, second))?,
+            &check(partner_cohort(query, &routes, second))?,
             peers,
             authority,
             &mut scratch,
@@ -633,7 +668,7 @@ fn link_query_partner_route_is_rechecked_before_publication_and_consumption() ->
         assert_eq!(
             check(check(first.publish_link_query(
                 ticket,
-                check(partner_cohort(query, &routes, second))?,
+                &check(partner_cohort(query, &routes, second))?,
                 peers,
                 authority,
                 |transport| tx.submit_htc(HTC_PIPE, transport, &mut pending, None)
@@ -643,7 +678,7 @@ fn link_query_partner_route_is_rechecked_before_publication_and_consumption() ->
         let Inbound::LinkQueryReport { stamp, .. } = check(first.receive(
             PIPE.boot,
             2,
-            &response(endpoint, routes[0].vif.target)?,
+            &report(endpoint, routes[0].vif.target, Some(target))?,
             None,
         ))?
         else {
@@ -672,10 +707,16 @@ fn link_query_partner_route_is_rechecked_before_publication_and_consumption() ->
             authority,
         ))?;
         assert_eq!(completed.ticket(), ticket);
-        assert!(
-            check(completed.observe(check(current[0].resolve(authority, peers))?, authority))?
-                .is_some()
+        let observed = check(completed.observe(current[1].link))?.ok_or("partner report")?;
+        assert_eq!(observed.frequency_mhz, 5228);
+        assert_eq!(
+            observed.activity,
+            wireless_ath12k::dynamic_link::Activity::Inactive
         );
+        let mut stale_id = current[1].link;
+        stale_id.lifetime = stale_id.lifetime.saturating_add(1);
+        assert_eq!(completed.observe(stale_id), Err(LinkError::Identity));
+        assert!(check(completed.observe(current[0].link))?.is_some());
         Ok(())
     })
 }

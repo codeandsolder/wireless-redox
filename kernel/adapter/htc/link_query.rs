@@ -3,9 +3,8 @@
 
 use super::{Controller, Fault, Hif, Pending, PrepareError, Protocol, PublishError, Ticket};
 use wireless_ath12k::{
-    dynamic_link::{self, Completed, Query, ReportStamp, RouteCohort, RouteInput},
+    dynamic_link::{self, Query, ReportStamp, RouteCohort, RouteInput, VerifiedReport},
     htc_ingress,
-    peer::Registry,
     transport::{self, Radio, VifTarget},
 };
 use wireless_mac80211::link_reconfiguration::Authority;
@@ -62,7 +61,7 @@ impl<P: Protocol> Controller<P> {
                 .ok_or(transport::Error::UnboundEndpoint)?
                 .tx_pipe;
             let frame =
-                transport.prepare_link_query(query, cohort, peers, authority, &mut scratch)?;
+                transport.prepare_link_query(query, &cohort, peers, authority, &mut scratch)?;
             Ok::<_, PrepareError>((pipe, frame))
         })?;
         let ticket = frame.ticket();
@@ -104,7 +103,7 @@ impl<P: Protocol> Controller<P> {
             self.admission().map_err(PublishError::Ingress)?;
             let transport = ingress.transport_mut().map_err(PublishError::Ingress)?;
             transport
-                .publish_link_query(ticket, cohort, peers, authority, |transport| {
+                .publish_link_query(ticket, &cohort, peers, authority, |transport| {
                     hif.submit(
                         pending.identity,
                         transport,
@@ -127,7 +126,7 @@ impl<P: Protocol> Controller<P> {
         routes: &[RouteInput<'_>],
         controllers: &[&Self],
         authority: &Authority,
-        consume: impl FnOnce(&Completed<'_>, &Registry<'_>, &[RouteInput<'_>]) -> R,
+        consume: impl FnOnce(&VerifiedReport<'_, '_, '_>) -> R,
     ) -> core::result::Result<R, PrepareError> {
         self.shared.peers.with_peers(|peers| {
             let peers = peers.ok_or(transport::Error::PeerRegistryRequired)?;
@@ -141,7 +140,7 @@ impl<P: Protocol> Controller<P> {
             let completed = ingress
                 .transport_mut()?
                 .complete_link_query(stamp, cohort, peers, authority)?;
-            Ok(consume(&completed, peers, routes))
+            Ok(consume(&completed))
         })
     }
 
