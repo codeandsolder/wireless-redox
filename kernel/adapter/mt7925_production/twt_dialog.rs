@@ -5,11 +5,17 @@
 //! not advertise capabilities or infer installed state from a result ACK.
 //! The caller owns management action routing and independent physical proof.
 
-use kernel::prelude::*;
-use wireless_mac80211::twt::{Authority, Slot};
+use kernel::{
+    prelude::*,
+    time::{ClockSource, Monotonic},
+};
+use wireless_mac80211::{
+    clock_correlation::Domain,
+    twt::{Authority, Slot},
+};
 use wireless_mt7925::{
     dma_link,
-    twt_dialog::{Acknowledged, ExchangeFailure, Prepared, TsfBinding, TsfReport},
+    twt_dialog::{Acknowledged, ExchangeFailure, Prepared, TsfBinding, clock::Observation},
 };
 
 use crate::mt7925_driver::{Frontend, Port};
@@ -30,7 +36,11 @@ pub(crate) enum Failure {
 pub(crate) fn read_tsf<P: Frontend>(
     port: &Port<P>,
     binding: TsfBinding,
-) -> core::result::Result<TsfReport, Failure> {
+    host: Domain,
+) -> core::result::Result<Observation, Failure> {
+    if host.clock.hz.get() != 1_000_000_000 {
+        return Err(Failure::Kernel(EINVAL));
+    }
     port.with_live(|live| {
         live.stations.serialize_tx(|| {
             live.stations
@@ -39,15 +49,20 @@ pub(crate) fn read_tsf<P: Frontend>(
             let report = live
                 .engine
                 .command(|transport| {
-                    binding.exchange(transport, |doorbell| {
-                        live.stations.encode(|registry| {
-                            binding
-                                .validate(registry)
-                                .map_err(|_| dma_link::Error::Platform(EINVAL))?;
-                            doorbell.commit();
-                            Ok(())
-                        })
-                    })
+                    binding.observe(
+                        transport,
+                        host,
+                        || Monotonic::ktime_get() as u64,
+                        |doorbell| {
+                            live.stations.encode(|registry| {
+                                binding
+                                    .validate(registry)
+                                    .map_err(|_| dma_link::Error::Platform(EINVAL))?;
+                                doorbell.commit();
+                                Ok(())
+                            })
+                        },
+                    )
                 })
                 .map_err(Failure::Kernel)?
                 .map_err(Failure::Firmware)?;

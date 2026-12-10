@@ -5,8 +5,14 @@
 //! shared TWT authority owns negotiation and completion; a prepared command
 //! does not establish an installed agreement.
 
+mod association;
+pub mod clock;
+
+pub use association::Associated;
+
 use core::num::{NonZeroU8, NonZeroU64};
 use wireless_mac80211::{
+    clock_correlation::{self, Class, Domain},
     telemetry::{Clock, Scope, Stamp},
     twt::{
         self, Action, Agreement, Announcement, Applied, Authority, Completion, Flow, Owner,
@@ -563,6 +569,8 @@ pub enum ExchangeFailure<E> {
     Report(Error),
     /// Original agreement owner could not retain the outcome.
     Authority(twt::Error),
+    /// Host sampling clock is invalid. No clock sample was qualified.
+    Clock(clock_correlation::Error),
 }
 
 impl<E> ExchangeFailure<E> {
@@ -866,6 +874,47 @@ impl TsfBinding {
             return Err(ExchangeFailure::Report(Error::Target));
         }
         Ok(report)
+    }
+
+    /// Capture the actual command bracket using the original host monotonic
+    /// clock. Sample immediately before the staged publication gate and
+    /// after the matched response. This retains raw evidence, not proof
+    /// of the firmware sampling instant or of an associated TSF epoch.
+    /// # Errors
+    /// Invalid host clock/bracket or any original command failure.
+    pub fn observe<L: GuardedLink>(
+        self,
+        transport: &mut SessionTransport<'_, L>,
+        host: Domain,
+        mut now: impl FnMut() -> u64,
+        publish: impl FnOnce(&mut Doorbell<'_>) -> Result<(), L::Error>,
+    ) -> Result<clock::Observation, ExchangeFailure<L::Error>> {
+        if !matches!(host.class, Class::HostMonotonic(_)) {
+            return Err(ExchangeFailure::Clock(clock_correlation::Error::Clock));
+        }
+        let mut before = None;
+        let report = self.exchange(transport, |doorbell| {
+            before = Some(Stamp {
+                clock: host.clock,
+                ticks: now(),
+            });
+            publish(doorbell)
+        })?;
+        let after = Stamp {
+            clock: host.clock,
+            ticks: now(),
+        };
+        let before = before.ok_or(ExchangeFailure::Response)?;
+        if after.elapsed_ns(before).is_none() {
+            return Err(ExchangeFailure::Clock(clock_correlation::Error::Ambiguous));
+        }
+        Ok(clock::Observation {
+            binding: self,
+            report,
+            host,
+            before,
+            after,
+        })
     }
 }
 

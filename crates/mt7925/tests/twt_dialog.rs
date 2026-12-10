@@ -948,6 +948,372 @@ mod exchange {
         body
     }
 
+    const REMOTE: [u8; 6] = [2, 6, 7, 8, 9, 10];
+    const CHANNEL: wireless_ieee80211::channel::Channel = wireless_ieee80211::channel::Channel {
+        band: wireless_ieee80211::channel::Band::Ghz5,
+        number: 36,
+    };
+
+    fn connected(
+        registry: &Registry,
+        interface: Station,
+        peer: Station,
+    ) -> TestResult<(
+        wireless_mac80211::mlme::Station,
+        wireless_mt7925::management_rx::Binding,
+    )> {
+        use core::num::NonZeroU32;
+        use wireless_mac80211::mlme::{self, AuthOwner, RequestKind, Security, Work, topology};
+        use wireless_mt7925::{management_rx, rx_admission::Link, rx_normalize::Context};
+
+        let mut station = mlme::Station::new(
+            SCOPE.interface.ok_or("interface scope")?,
+            mlme::Timing {
+                reports_ack: true,
+                firmware_sme: false,
+                driver_ms: NonZeroU32::MIN.saturating_add(999),
+                external_ms: NonZeroU32::MIN.saturating_add(999),
+                firmware_ms: NonZeroU32::MIN.saturating_add(999),
+            },
+        );
+        checked(station.up())?;
+        let (_, effect) = checked(station.start(
+            mlme::Request {
+                target: checked(topology::Target::single(topology::Link {
+                    lifetime: SCOPE.link.ok_or("link scope")?,
+                    local: topology::Address::new(MAC).ok_or("local")?,
+                    peer: topology::Address::new(REMOTE).ok_or("remote")?,
+                    channel: CHANNEL,
+                }))?,
+                peer_lifetime: SCOPE.peer.ok_or("peer scope")?,
+                ssid: mlme::Ssid::new(b"network").ok_or("SSID")?,
+                authentication: AuthOwner::Open,
+                kind: RequestKind::Connect,
+                security: Security::Controlled,
+            },
+            0,
+        ))?;
+        let Work::Prepare(prep) = effect.work else {
+            return Err("prepare".into());
+        };
+        checked(station.prepared(prep, true, 1))?;
+        let source = checked(management_rx::Source::new(
+            registry,
+            Link {
+                station: peer,
+                peer: SCOPE.peer.ok_or("peer scope")?,
+                id: 0,
+                lifetime: SCOPE.link.ok_or("link scope")?,
+                revision: nz(1),
+                addresses: Context {
+                    local: MAC,
+                    peer: REMOTE,
+                    bssid: REMOTE,
+                },
+            },
+        ))?;
+        let binding = checked(management_rx::Binding::new(source, interface, &station))?;
+        let auth = management_frame(11, &[0, 0, 2, 0, 0, 0]);
+        let Work::MarkAuthenticated(mark) = checked(station.receive(
+            binding.rx(),
+            &admitted(&auth)?,
+            &mut topology::Scratch {
+                multi_link: &mut [0; 2048],
+                profile: &mut [0; 1024],
+            },
+            2,
+        ))?
+        .work
+        else {
+            return Err("authentication".into());
+        };
+        checked(station.authenticated(mark, true, 3))?;
+        let assoc = management_frame(1, &[1, 0, 0, 0, 7, 0xc0]);
+        let Work::InstallAssociation(install, _) = checked(station.receive(
+            binding.rx(),
+            &admitted(&assoc)?,
+            &mut topology::Scratch {
+                multi_link: &mut [0; 2048],
+                profile: &mut [0; 1024],
+            },
+            4,
+        ))?
+        .work
+        else {
+            return Err("association".into());
+        };
+        checked(station.installed(install, true, 5))?;
+        assert!(station.connected());
+        Ok((station, binding))
+    }
+
+    fn management_frame(subtype: u8, body: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0; 24];
+        bytes[0] = subtype << 4;
+        bytes[4..10].copy_from_slice(&MAC);
+        bytes[10..16].copy_from_slice(&REMOTE);
+        bytes[16..22].copy_from_slice(&REMOTE);
+        bytes.extend(body);
+        bytes
+    }
+
+    fn admitted(bytes: &[u8]) -> TestResult<wireless_mac80211::pmf::Admitted<'_>> {
+        use wireless_ieee80211::{frame::Frame, management::Header};
+        let frame = checked(Frame::parse(bytes))?;
+        Ok(wireless_mac80211::pmf::Admitted {
+            header: checked(Header::parse(frame))?,
+            wire_header: frame.header(),
+            body: frame.body(),
+            proof: None,
+        })
+    }
+
+    const HOST_DOMAIN: wireless_mac80211::clock_correlation::Domain =
+        wireless_mac80211::clock_correlation::Domain {
+            clock: HOST,
+            class: wireless_mac80211::clock_correlation::Class::HostMonotonic(nz(30)),
+        };
+
+    fn observed(
+        binding: TsfBinding,
+        host: wireless_mac80211::clock_correlation::Domain,
+        radio: u8,
+        tsf: u64,
+        before: u64,
+        after: u64,
+    ) -> TestResult<twt_dialog::clock::Observation> {
+        let mut body = tsf_body(radio, 5);
+        body[12..].copy_from_slice(&tsf.to_le_bytes());
+        let mut wire = Wire {
+            frames: VecDeque::from([frame(EPOCH, 0x1a, 1, 0, &body)]),
+            ..Wire::default()
+        };
+        let count = Cell::new(0);
+        let observation = run(&mut wire, EPOCH, |transport| {
+            checked(binding.observe(
+                transport,
+                host,
+                || {
+                    let prior = count.get();
+                    count.set(prior + 1);
+                    if prior == 0 { before } else { after }
+                },
+                |doorbell| {
+                    assert_eq!(count.get(), 1);
+                    doorbell.commit();
+                    Ok(())
+                },
+            ))
+        })?;
+        assert_eq!(count.get(), 2);
+        assert_eq!(wire.mcu.0.doorbells.get(), 1);
+        assert_eq!(observation.report().ticks, tsf);
+        assert_eq!(
+            observation.bracket(),
+            [
+                Stamp {
+                    clock: host.clock,
+                    ticks: before
+                },
+                Stamp {
+                    clock: host.clock,
+                    ticks: after
+                },
+            ]
+        );
+        Ok(observation)
+    }
+
+    #[test]
+    fn tsf_observations_use_original_shared_correlation_with_full_bounds() -> TestResult {
+        use wireless_mac80211::clock_correlation::{
+            Class, CrossTime, Domain, Estimator, Limits, Pair, Radio, Slot as SampleSlot, Workspace,
+        };
+        use wireless_mt7925::twt_dialog::{
+            Associated,
+            clock::{Failure, Qualified},
+        };
+
+        let (registry, interface, peer, _) = fixture()?;
+        let (station, route) = connected(&registry, interface, peer)?;
+        let associated = checked(Associated::new(&registry, route, &station, SCOPE))?;
+        let binding = associated.bss();
+        let domain = Domain {
+            clock: TSF,
+            class: Class::Tsf {
+                radio: Radio {
+                    device: SCOPE.device,
+                    radio: SCOPE.radio,
+                },
+                link: SCOPE.link,
+            },
+        };
+        let pair = checked(Pair::new(domain, HOST_DOMAIN))?;
+        let qualified = checked(Qualified::new(associated, pair, 0))?;
+        let mut estimator = checked(Estimator::new(
+            qualified.pair(),
+            Stamp {
+                clock: TSF,
+                ticks: 10_000,
+            },
+            Stamp {
+                clock: HOST,
+                ticks: 100_000_000,
+            },
+            Limits {
+                drift_ppb: 100_000,
+                wander_ppb: 0,
+                outliers: 0,
+                min_span_ns: 1_000_000,
+                extrapolation_ns: 1_000_000,
+            },
+            [SampleSlot::EMPTY; 2],
+        ))?;
+        for (tsf, host) in [(10_000, 100_000_000), (20_000, 110_000_000)] {
+            let observation = observed(binding, HOST_DOMAIN, 0, tsf, host - 2_000, host + 3_000)?;
+            let sample = checked(qualified.sample(associated, observation, 0, 200))?;
+            assert_eq!(sample.source.ns().lower(), -1000);
+            assert_eq!(sample.source.ns().upper(), 1000);
+            assert_eq!(sample.target.ns().lower(), -200);
+            assert_eq!(sample.target.ns().upper(), 5200);
+            checked(estimator.push(sample))?;
+        }
+        let mapping = checked(estimator.fit(&mut [Workspace::EMPTY; 2]))?;
+        let range = checked(qualified.range(
+            associated,
+            mapping,
+            CrossTime::point(Stamp {
+                clock: HOST,
+                ticks: 105_000_000,
+            }),
+        ))?;
+        assert_eq!(range.earliest().clock, TSF);
+        assert!(range.earliest().ticks <= 15_000 && range.latest().ticks >= 15_000);
+        assert!(range.latest().ticks > range.earliest().ticks);
+        assert!(
+            qualified
+                .range(
+                    associated,
+                    mapping,
+                    CrossTime::point(Stamp {
+                        clock: HOST,
+                        ticks: 200_000_000
+                    }),
+                )
+                .is_err()
+        );
+
+        let foreign = Domain {
+            class: Class::HostMonotonic(nz(31)),
+            ..HOST_DOMAIN
+        };
+        let observation = observed(binding, foreign, 0, 20_000, 110_000_000, 110_003_000)?;
+        assert_eq!(
+            qualified.sample(associated, observation, 0, 0),
+            Err(Failure::Domain)
+        );
+
+        // A newly opened admission revision must not inherit the old mapping,
+        // even when firmware WCID, interface and BSS revisions are unchanged.
+        let source = route.source();
+        let reopened = checked(wireless_mt7925::management_rx::Source::new(
+            &registry,
+            wireless_mt7925::rx_admission::Link {
+                revision: nz(2),
+                ..source.link()
+            },
+        ))?;
+        let reopened = checked(wireless_mt7925::management_rx::Binding::new(
+            reopened, interface, &station,
+        ))?;
+        let current = checked(Associated::new(&registry, reopened, &station, SCOPE))?;
+        assert_eq!(
+            qualified.range(
+                current,
+                mapping,
+                CrossTime::point(Stamp {
+                    clock: HOST,
+                    ticks: 105_000_000
+                }),
+            ),
+            Err(Failure::Stale)
+        );
+        assert_eq!(
+            Qualified::new(
+                associated,
+                checked(Pair::new(
+                    Domain {
+                        class: Class::Tsf {
+                            radio: Radio {
+                                device: SCOPE.device,
+                                radio: nz(90)
+                            },
+                            link: SCOPE.link,
+                        },
+                        ..domain
+                    },
+                    HOST_DOMAIN
+                ))?,
+                0,
+            ),
+            Err(Failure::Domain)
+        );
+        assert_eq!(Qualified::new(associated, pair, 1), Err(Failure::Stale));
+        Ok(())
+    }
+
+    #[test]
+    fn tsf_observation_rejects_nonmonotonic_clock_and_reversed_bracket() -> TestResult {
+        use wireless_mac80211::clock_correlation::{self, Class, Domain};
+        let (registry, interface, _, _) = fixture()?;
+        let binding = checked(TsfBinding::new(&registry, interface))?;
+        let mut wire = Wire::default();
+        run(&mut wire, EPOCH, |transport| {
+            assert_eq!(
+                binding.observe(
+                    transport,
+                    Domain {
+                        class: Class::WlanGlobal(nz(30)),
+                        ..HOST_DOMAIN
+                    },
+                    || 0,
+                    |_| Ok(()),
+                ),
+                Err(ExchangeFailure::Clock(clock_correlation::Error::Clock))
+            );
+            Ok(())
+        })?;
+        assert_eq!(wire.mcu.0.doorbells.get(), 0);
+        let mut wire = Wire {
+            frames: VecDeque::from([frame(EPOCH, 0x1a, 1, 0, &tsf_body(0, 5))]),
+            ..Wire::default()
+        };
+        let mut before = true;
+        run(&mut wire, EPOCH, |transport| {
+            assert_eq!(
+                binding.observe(
+                    transport,
+                    HOST_DOMAIN,
+                    || {
+                        if core::mem::take(&mut before) {
+                            200
+                        } else {
+                            100
+                        }
+                    },
+                    |doorbell| {
+                        doorbell.commit();
+                        Ok(())
+                    }
+                ),
+                Err(ExchangeFailure::Clock(clock_correlation::Error::Ambiguous))
+            );
+            Ok(())
+        })?;
+        assert_eq!(wire.mcu.0.doorbells.get(), 1);
+        Ok(())
+    }
+
     #[test]
     fn tsf_matches_epoch_event_sequence_and_physical_selectors() -> TestResult {
         let (registry, interface, _, _) = fixture()?;

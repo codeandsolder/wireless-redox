@@ -81,3 +81,29 @@ pause/resume, teardown scope, and old-event drainage.
 The positive transmit/association and data prerequisites #360/#361/#312
 must remain intact. Do not mark the task published on the strength of
 the software checkpoint or a raw TSF response alone.
+
+## Associated TSF sampling and correlation
+
+The native TSF query now captures actual host monotonic nanoseconds
+immediately before the guarded publication callback and after the
+matching firmware response. Both timestamps and the full raw report
+retain the original BSS revision; wrong host clock classes and ambiguous
+brackets cannot produce an observation. No timestamp is fabricated at
+the midpoint.
+
+Associated joins the original management RX source, native registry and
+shared connected MLME link. A qualified clock pair additionally requires
+the same physical radio/link incarnation and exact reported radio
+selector. Once independent physical evidence establishes that this
+firmware samples the associated TSF inside the command bracket, the
+adapter supplies interval-valued observations to the existing shared
+clock estimator. One TSF tick on each side and independently qualified
+measurement uncertainty are retained. The projection preserves full
+bounds and the estimator's validity horizon. A changed link admission,
+BSS revision or clock incarnation rejects previous mappings. This is
+schedule prediction only; no wake or RF authorization follows.
+
+19 focused tests pass, including actual session/DMA fixtures for
+query sampling order, reversed host interval, estimator coverage,
+different host/radio identity and replaced association admission.
+The actual firmware sampling contract remains physically unqualified.
