@@ -731,3 +731,69 @@ fn archived_htt_clock_indications_retain_exact_short_extent() -> Test {
     assert_eq!(record.bytes, &ORIGINAL_OFFSET);
     Ok(())
 }
+
+#[test]
+fn original_status_only_capture_retains_counter_evidence_without_transmitter() -> Test {
+    use wireless_ath12k::{
+        clock_telemetry::{CompletionRing, PacketField, PacketSource},
+        ppdu_telemetry::capture::WbmRecord,
+    };
+    with_live_members(true, |_peers, [(ipq, _), (qcn, _)]| {
+        let ring = CompletionRing::new(qcn.radio.boot, 128).map_err(|e| format!("{e:?}"))?;
+        for (original, ppdu, buffer, tsf) in [
+            (
+                include_bytes!("fixtures/wbe-wbm-ipq-status.bin"),
+                9_992,
+                383_737,
+                2_396_712_819,
+            ),
+            (
+                include_bytes!("fixtures/wbe-wbm-qcn-status.bin"),
+                2_107_166,
+                378_925,
+                2_391_785_231,
+            ),
+        ] {
+            let raw: &[u8; 24] = original[4..].try_into()?;
+            let record = WbmRecord {
+                boottime_ns: 0,
+                chip: Chip::Qcn6432,
+                ring: 128,
+                status: raw,
+            };
+            for (field, expected) in [
+                (PacketField::TqmBufferTimestamp, buffer),
+                (PacketField::TqmRateTsf, tsf),
+            ] {
+                let evidence = record
+                    .timing_evidence(qcn.radio.boot, field)
+                    .map_err(|e| format!("{e:?}"))?
+                    .ok_or("timing field")?;
+                assert_eq!(evidence.source(), PacketSource::Completion(ring));
+                assert_eq!(evidence.ppdu(), ppdu);
+                assert_eq!(evidence.raw(), expected);
+                assert_eq!(evidence.field(), field);
+                assert_ne!(ring.boot(), ipq.radio.boot);
+            }
+            // Hardware internal-error and details-invalid overlays cannot
+            // produce diagnostic timing evidence despite retaining raw bits.
+            for (byte, bit) in [(3, 0x80), (7, 0x80)] {
+                let mut invalid = *raw;
+                if byte == 3 {
+                    invalid[byte] |= bit;
+                } else {
+                    invalid[byte] &= !bit;
+                }
+                let invalid = WbmRecord {
+                    status: &invalid,
+                    ..record
+                };
+                assert_eq!(
+                    invalid.timing_evidence(qcn.radio.boot, PacketField::TqmBufferTimestamp),
+                    Ok(None)
+                );
+            }
+        }
+        Ok(())
+    })
+}
