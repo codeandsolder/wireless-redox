@@ -1804,3 +1804,37 @@ Progress::read 672 B, mapping 688 B, group admission callback 144 B,
 entry 176 B. All changed frames within 2048 B. The pre-existing
 unrelated four larger frames still present; see prior report to #355.
 14 focused WBM tests and strict Clippy pass.
+
+### Reversible normal UMAC idle request: negative result (2026-12-10)
+
+Exact candidate source ede886fe, SHA256
+d8dd6bee7d19171dfe71848afb19b3a37f8fecf3964d6d77da2d38884e7af0df.
+Receipt wave7-fence-354-20261210-umac-idle-request/cycle.txt SHA256
+b47c41b2cb3fc8782dc43db3f62ad7fae4c6de80acd9f86de54e41084e0e8fee.
+New mlo-idle probe mode requires explicit normal-idle/request restoration
+scope in the hardware lease. After both genuine OFF/join, CE, source,
+TCL, RX and all three MLO admission stages, preserve WBM general 0x7d.
+Verify both exact RTL 0x5c, common ctrl 0x7de, FSM 1, overrides 0,
+REO flush config 3. Assert only the normal request bit0 on both members.
+No block masks, force-idle, cache reset, fake ACK, TCSR or root bridge
+writes. For 2000 polls the paired request readback held 0x7df;
+both idle signals remained 0x14, WBM aggregate 0x174fff, sequence 0,
+REO cache configuration 0x008609ff. MLO geometry remained original.
+The physical experiment ran about 344 ms including MMIO reads.
+Original request 0x7de restored on both chips and rechecked;
+original stock AP, configuration and boot restored. Lease released.
+Dedicated negative-result receipt verifier passed: 11650 complete
+events, no early coherent frees, 5/4 early streaming unmaps and
+180 subsequent coherent frees per member. No full idle or fence.
+
+Conclusion: neither ring request closure nor missing global idle
+request is the sole blocker. Even with the real common sequencer
+requested and WBM general enable intact, WBM, REO and TQM remain
+non-idle. Do not iterate the prior gate permutations or claim the
+normal request is an idle ACK. Next inspect common RING_NOT_EMPTY_STATUS
+(0xa400dc: WBM release, TQM command, REO command, TCL command bits4..1)
+and targeted residual firmware-owned TQM/REO/WBM ring occupancy/state
+machine registers, especially link-distributor rings and MLO peer
+TQM rings; distinguish queued free descriptors from work. Exact
+firmware-specific role and actual readbacks must precede further
+write experiments.
