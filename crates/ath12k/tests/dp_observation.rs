@@ -148,3 +148,107 @@ fn missing_or_inaccessible_idle_link_word_invalidates_the_inventory() -> Result<
     ));
     Ok(())
 }
+
+fn idle_control_capture(member: &str) -> Result<BTreeMap<u32, u32>, String> {
+    let capture = include_str!("fixtures/wave7-umac-idle-control.txt");
+    let mut regs = BTreeMap::new();
+    for line in capture.lines().filter(|line| line.contains(member)) {
+        let field = |key| {
+            line.split_whitespace()
+                .find_map(|part| part.strip_prefix(key))
+                .ok_or_else(|| format!("missing {key} in {line}"))
+        };
+        if let Ok(reg) = field("register=") {
+            let addr = u32::from_str_radix(reg, 16).map_err(|e| e.to_string())?;
+            let value = u32::from_str_radix(field("value=")?, 16).map_err(|e| e.to_string())?;
+            if regs.insert(addr, value).is_some() {
+                return Err("duplicate idle register".into());
+            }
+        }
+    }
+    Ok(regs)
+}
+
+#[test]
+fn actual_idle_control_receipt_distinguishes_request_from_idle() -> Result<(), String> {
+    use wireless_ath12k::dp_hw::observation::IdleObservation;
+    let capture = include_str!("fixtures/wave7-umac-idle-control.txt");
+    for member in ["c000000.wifi", "soc@0:wifi"] {
+        let mut regs = idle_control_capture(member)?;
+        let sample = |regs: &BTreeMap<u32, u32>| {
+            IdleObservation::read(BOOT, |reg| {
+                if reg.space != Space::Device {
+                    return Err("unexpected register space".into());
+                }
+                regs.get(&reg.offset)
+                    .copied()
+                    .ok_or_else(|| format!("missing {reg:?}"))
+            })
+            .map_err(|e| format!("{e:?}"))
+        };
+        let restored = sample(&regs)?;
+        assert_eq!(restored.boot(), BOOT);
+        assert_eq!(restored.before.request, 0x7de);
+        assert_eq!(restored.missing_signals(), Some(0xb));
+        assert!(!restored.normal_request_held());
+        assert!(!restored.aggregate_idle_indicated());
+        // The held control and signal sample is recorded separately from
+        // the restored control inventory. Replay the held sample with the
+        // unchanged overrides and flush configuration checked by the lab
+        // poll; this is a reconstruction, not an atomic hardware snapshot.
+        let line = capture
+            .lines()
+            .find(|line| line.contains("idle-request") && line.contains(member))
+            .ok_or("missing held request")?;
+        for (key, address) in [
+            ("ctrl=", 0xa4_00cc),
+            ("signal=", 0xa4_00d8),
+            ("wbm=", 0xa3_405c),
+            ("seq=", 0xa3_4070),
+        ] {
+            let word = line
+                .split_whitespace()
+                .find_map(|p| p.strip_prefix(key))
+                .ok_or("missing held word")?;
+            regs.insert(
+                address,
+                u32::from_str_radix(word, 16).map_err(|e| e.to_string())?,
+            );
+        }
+        let held = sample(&regs)?;
+        assert!(held.normal_request_held());
+        assert_eq!(held.nonempty, 0);
+        assert_eq!(held.missing_signals(), Some(0xb));
+        assert!(!held.aggregate_idle_indicated());
+
+        // A hypothetical positive sample must still have the real request,
+        // no queued command indication and both WBM idle bits.
+        regs.insert(0xa4_00d8, 0x1f);
+        regs.insert(0xa3_405c, held.wbm_status | (1 << 15));
+        regs.insert(0xa3_4070, 0x10);
+        assert!(sample(&regs)?.aggregate_idle_indicated());
+        regs.insert(0xa4_00dc, 4);
+        assert!(!sample(&regs)?.aggregate_idle_indicated());
+        regs.insert(0xa4_00dc, 0);
+        regs.insert(0xa4_00e0, 1);
+        assert!(!sample(&regs)?.aggregate_idle_indicated());
+        regs.insert(0xa4_00e0, 0);
+        let mut count = 0;
+        let lost = IdleObservation::read(BOOT, |reg| {
+            if reg.offset == 0xa4_00cc {
+                count += 1;
+                if count == 2 {
+                    return Ok(0x7de);
+                }
+            }
+            regs.get(&reg.offset).copied().ok_or("missing word")
+        })
+        .map_err(|e| format!("{e:?}"))?;
+        assert!(!lost.normal_request_held());
+        assert!(!lost.aggregate_idle_indicated());
+
+        regs.insert(0xa4_00d8, 0xdeadc0de);
+        assert!(sample(&regs).is_err());
+    }
+    Ok(())
+}

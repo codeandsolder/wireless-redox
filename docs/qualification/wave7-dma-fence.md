@@ -2366,3 +2366,43 @@ The 0xa38d74 register is configuration, not a count of pending cache
 entries. The next investigation should resolve exact aggregate
 idle-request progression, REO command prerequisites and remaining WBM
 admission/credit dependencies before introducing another write.
+
+### Common idle sequencer transition capture (mode 22)
+
+Mode 22 retains the known mode 20 write sequence. The new
+observations are read-only: common R1 +0x2004 (main state and
+busy), +0x2008 (raw interface status), +0x200c (raw error), and
+the existing common signal/nonempty, WBM status/sequence and
+REO state words. These offsets are candidates from QCN9224-v2
+HWIO; their semantics on the two Wave7 members remain to be
+qualified. The interface word is not decoded as an acknowledgement.
+The bounded per-member history preserves the first eight distinct
+samples, counts all sampled changes, and records the final held
+and restored states separately. Samples are sequential, not atomic,
+and the held sample log timestamp is emission time, not the
+individual MMIO poll timestamp. This should distinguish a stalled
+common request sequencer from a downstream missing idle response.
+
+Candidate source 545397a2, SHA256
+5f46ce33408993cccf0c011fa39eb074fb5ff4dbe32a31ac66ae906c6958302b.
+Stock core/qmi/ahb stripped object reproduction and module ABI checks
+passed with the managed sccache. The single candidate is staged on
+Asus in the worker build directory as candidate-sequencer.ko.
+The physical lease was unavailable (concurrent #259, #224, then
+#260); no mode 22 hardware result is asserted.
+
+Native IdleObservation brackets the observed status words with
+the original controller configuration; distinguishes held normal
+request, missing block signals, and aggregate idle indication.
+Reads are bound to the original pair of powered owners and fixed
+window verification. The physical mode 21 fixture records the
+restored and held states separately, so the held replay is a
+reconstruction using the existing poll's invariant checks.
+It rejects unavailable registers, changed request or overrides;
+positive aggregate observations are not DMA retirement authority.
+
+Prior-art QCN9000 generated reo_flush_cache_status.h identifies
+execution status 2/3 as failures with invalid remaining status
+fields. Thus mode 21's zero flush info and duration should not be
+interpreted as meaningful cache-controller results; the matching
+failure status is the finding.
