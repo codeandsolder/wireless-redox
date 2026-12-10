@@ -892,7 +892,8 @@ impl ReportTransaction {
         io: &mut I,
         units: NonZeroU32,
     ) -> Result<ReportProgress, EngineFailure<I::Error>> {
-        self.completed = None;
+        // A mistaken extra advance cannot destroy the completed
+        // retirement receipt. The engine is already terminated.
         match self.engine.advance_inner(io, units, false)? {
             EngineProgress::Pending => Ok(ReportProgress::Pending),
             EngineProgress::Complete(measurement) => {
@@ -922,25 +923,31 @@ impl ReportTransaction {
         }
     }
 
-    /// Consume the completed transaction and retire its exact physical latch.
+    /// Consume the completed receipt and retire its exact physical latch.
     ///
-    /// The coefficient certificate and residual are returned only after
-    /// verified acknowledgement. A failed ACK consumes the transaction and
-    /// leaves no reusable certificate or history; require device recovery.
+    /// Incomplete retirement does not consume an active transaction:
+    /// the original engine can still be advanced or explicitly cancelled.
+    /// Once the completed receipt exists, an attempted ACK consumes it
+    /// and its residual before touching hardware. An uncertain ACK cannot
+    /// be retried, and only successful ACK returns reusable history.
     ///
     /// # Errors
-    /// Incomplete measurement (requires engine recovery) or failed physical acknowledgement.
+    /// Incomplete or already retired measurement, or failed physical acknowledgement.
     pub fn retire<I: ReportIo>(
-        self,
+        &mut self,
         io: &mut I,
     ) -> Result<RetiredReport, RetirementError<I::Error>> {
-        let measurement = self.completed.ok_or(RetirementError::Incomplete)?;
+        let measurement = self.completed.take().ok_or(RetirementError::Incomplete)?;
+        let history = EngineHistory {
+            epoch: self.engine.history.epoch,
+            residual: self.engine.history.residual.take(),
+        };
         io.acknowledge(measurement.owner)
             .map_err(RetirementError::Acknowledge)?;
         io.retain_coefficients(self.engine.input.banks, measurement.image);
         Ok(RetiredReport {
             measurement,
-            history: self.engine.into_history(),
+            history,
         })
     }
 

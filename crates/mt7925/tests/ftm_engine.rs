@@ -911,6 +911,14 @@ fn captured_native_bursts_match_original_timestamps_and_peer_followups() -> Resu
     Ok(())
 }
 
+fn stock_fixtures() -> Result<(&'static [u8], &'static [u8]), String> {
+    let (length, data) = include_bytes!("ftm/stock-feedback.bin")
+        .split_first_chunk::<2>()
+        .ok_or("stock fixture header")?;
+    data.split_at_checked(usize::from(u16::from_le_bytes(*length)))
+        .ok_or_else(|| "stock fixture length".into())
+}
+
 #[test]
 fn captured_stock_pairs_reproduce_second_lane_and_peer_feedback() -> Result<(), String> {
     use wireless_ieee80211::{frame::Frame, ranging::Ftm};
@@ -924,7 +932,7 @@ fn captured_stock_pairs_reproduce_second_lane_and_peer_feedback() -> Result<(), 
     // The MCU route hides the original TMR from the host, so only the second
     // lane is independently reconstructed; the first is the actual workspace.
     // Peer validity stayed clear; this is not a committed peer observation.
-    let mut data = &include_bytes!("ftm/stock-feedback.bin")[..];
+    let (mut data, _) = stock_fixtures()?;
     for (dialog, residual, alternate) in [
         (12, 1_766_523_i64, false),
         (14, 1_803_378, true),
@@ -1005,6 +1013,82 @@ fn captured_stock_pairs_reproduce_second_lane_and_peer_feedback() -> Result<(), 
         let remote =
             i64::try_from(feedback.toa.ticks() - feedback.tod.ticks()).map_err(|_| "remote")?;
         assert_eq!(remote - local, residual);
+    }
+    assert_eq!(data, []);
+    Ok(())
+}
+
+#[test]
+fn stable_stock_ready_pair_can_belong_to_previous_selector() -> Result<(), String> {
+    use core::num::NonZeroU8;
+    use wireless_mt7925::ftm::{Pair, WorkspaceCorrection};
+
+    // Actual haLTsx and qTjqJA stock MCU route captures with original
+    // workspace pair/selector/alternate/flag bracketed around the full
+    // snapshot and repeated unchanged. Row 29 of haLTsx has new selector
+    // and coarse input but the old ready pair: even a stable bracket
+    // cannot establish fresh timestamp ownership.
+    let (_, mut data) = stock_fixtures()?;
+    for (dialog, residual) in [
+        (15, Some(1_799_072)),
+        (19, Some(1_798_934)),
+        (15, None),
+        (11, Some(1_756_194)),
+        (13, Some(1_758_719)),
+        (15, Some(1_755_403)),
+    ] {
+        let (rx, frame) = native_capture_frame(&mut data)?;
+        let (_, next) = native_capture_frame(&mut data)?;
+        let (bracket, rest) = data.split_first_chunk::<64>().ok_or("stock bracket")?;
+        let (snapshot, rest) = rest.split_first_chunk::<68>().ok_or("stock snapshot")?;
+        data = rest;
+        let b: [u32; 16] =
+            core::array::from_fn(|i| u32::from_le_bytes(bracket.as_chunks::<4>().0[i]));
+        let w: [u32; 17] =
+            core::array::from_fn(|i| u32::from_le_bytes(snapshot.as_chunks::<4>().0[i]));
+        assert_eq!(b[..8], b[8..]);
+        assert_eq!(b[..7], [w[0], w[1], w[2], w[3], w[4], w[10], w[11]]);
+        assert_eq!(b[7] & 0xffff, 0);
+        let [_, _, selector, _] = w[0].to_le_bytes();
+        assert_eq!(
+            rx.rx_vector_sequence(),
+            selector.checked_add(1).ok_or("selector")?
+        );
+        assert_eq!(frame.dialog().map(NonZeroU8::get), Some(dialog));
+        assert_eq!(
+            frame.header().addresses.transmitter,
+            next.header().addresses.transmitter
+        );
+        assert_eq!(next.feedback().ok_or("feedback")?.token.get(), dialog);
+        assert_eq!(w[4].to_le_bytes()[2], 1);
+        assert_eq!(w[16].to_le_bytes()[1], 0); // peer validity did not commit
+        let ticks = |low: u32, high: u32| u64::from(low) | (u64::from(high & 65535) << 32);
+        let stored = Pair {
+            first: ticks(w[3], w[4]),
+            second: ticks(w[1], w[2]),
+        };
+        let raw = w[13].to_le_bytes();
+        let frac = w[7].to_le_bytes();
+        let workspace = WorkspaceCorrection {
+            format: w[5].to_le_bytes()[0],
+            width_shift: w[6].to_le_bytes()[0],
+            coarse: ticks(w[8], w[9]),
+            alternate: ticks(w[10], w[11]),
+            fraction: i16::from_le_bytes([frac[2], frac[3]]),
+            fine: i16::from_le_bytes([raw[2], raw[3]]),
+            last_fine_estimate: i16::from_le_bytes([raw[0], raw[1]]),
+            fine_paths: w[14].to_le_bytes()[0],
+            table_state: w[15].to_le_bytes()[1],
+            table_bias: i32::from_le_bytes(w[12].to_le_bytes()),
+        };
+        assert!(workspace.single_pass_fine().is_some());
+        let candidates = workspace.coarse_candidates().ok_or("ordinary workspace")?;
+        if let Some(residual) = residual {
+            assert!(candidates.contains(&stored.second));
+            check_native_feedback(next, dialog, stored, residual)?;
+        } else {
+            assert!(!candidates.contains(&stored.second));
+        }
     }
     assert_eq!(data, []);
     Ok(())
