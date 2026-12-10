@@ -21,7 +21,7 @@
  
  /* protected with ath12k_hw_group_mutex */
  static struct list_head ath12k_hw_group_list = LIST_HEAD_INIT(ath12k_hw_group_list);
-@@ -2199,6 +2206,1982 @@
+@@ -2199,6 +2206,2000 @@
  	}
  }
  
@@ -1668,7 +1668,7 @@
 +	struct hal_srng *dst = &ab->hal.srng_list[dp->reo_status_ring.ring_id];
 +	struct ath12k_hal_reo_cmd cmd = { .flag = BIT(0) | BIT(6) };
 +	u32 head, number, expected, cursor, tail, hp, hdr = 0, info = 0, stamp = 0;
-+	u32 block_before, block_after, count = 0, len;
++	u32 block_before, block_after, count = 0, len, status_len = 0;
 +	unsigned int poll = 0, matches = 0;
 +	int ret = -EINVAL;
 +	bool stable = false;
@@ -1676,7 +1676,7 @@
 +	if (!wave7_powered_mapping(ab) || !dp->reo_retire_stopped ||
 +	    !src->initialized || !dst->initialized ||
 +	    src->ring_dir != HAL_SRNG_DIR_SRC || dst->ring_dir != HAL_SRNG_DIR_DST ||
-+	    !src->entry_size || dst->entry_size < 5 ||
++	    src->entry_size != 12 || dst->entry_size < 27 ||
 +	    !src->ring_size || !dst->ring_size ||
 +	    src->ring_size % src->entry_size || dst->ring_size % dst->entry_size)
 +		return false;
@@ -1716,6 +1716,23 @@
 +	spin_lock_bh(&src->lock);
 +	stable = src->u.src_ring.hp == expected &&
 +		 dp->reo_cmd_pending[number - 1].status_tag == 287;
++	if (stable) {
++		const __le32 *entry = (const __le32 *)(src->ring_base_vaddr + head);
++		u32 j;
++
++		pr_info("wave7-group: reo-flush-command member=%s words=%08x:%08x:%08x:%08x:%08x:%08x:%08x:%08x:%08x:%08x:%08x:%08x ns=%llu\n",
++			dev_name(ab->dev), le32_to_cpu(entry[0]), le32_to_cpu(entry[1]),
++			le32_to_cpu(entry[2]), le32_to_cpu(entry[3]), le32_to_cpu(entry[4]),
++			le32_to_cpu(entry[5]), le32_to_cpu(entry[6]), le32_to_cpu(entry[7]),
++			le32_to_cpu(entry[8]), le32_to_cpu(entry[9]), le32_to_cpu(entry[10]),
++			le32_to_cpu(entry[11]), ktime_get_boottime_ns());
++		stable = le32_to_cpu(entry[0]) == ((283 << 1) | (36 << 10)) &&
++			 le32_to_cpu(entry[1]) == 0 &&
++			 le32_to_cpu(entry[2]) == (number | BIT(16)) &&
++			 le32_to_cpu(entry[3]) == 0 && le32_to_cpu(entry[4]) == BIT(14);
++		for (j = 5; j < 11; j++)
++			stable &= !le32_to_cpu(entry[j]);
++	}
 +	spin_unlock_bh(&src->lock);
 +	spin_unlock_bh(&dp->reo_cmd_lock);
 +	for (poll = 0; stable && poll < 1000; poll++) {
@@ -1741,11 +1758,12 @@
 +			len = FIELD_GET(HAL_TLV_HDR_LEN, tlv);
 +			if (FIELD_GET(HAL_TLV_HDR_TAG, tlv) == 287 &&
 +			    (header & 0xffff) == number) {
-+				if (len < 12 || len > dst->entry_size * sizeof(u32) - 8 ||
++				if (len < 100 || len > dst->entry_size * sizeof(u32) - 8 ||
 +				    ++matches != 1) {
 +					stable = false;
 +					break;
 +				}
++				status_len = len;
 +				hdr = header;
 +				stamp = le32_to_cpu(entry[3]);
 +				info = le32_to_cpu(entry[4]);
@@ -1759,8 +1777,8 @@
 +	}
 +done:
 +	block_after = ath12k_hif_read32(ab, 0xa38d48);
-+	pr_info("wave7-group: reo-flush-result member=%s ret=%d stable=%d matches=%u header=%08x info=%08x timestamp=%08x count=%u polls=%u block=%08x ns=%llu\n",
-+		dev_name(ab->dev), ret, stable, matches, hdr, info, stamp, count, poll,
++	pr_info("wave7-group: reo-flush-result member=%s ret=%d stable=%d matches=%u len=%u header=%08x info=%08x timestamp=%08x count=%u polls=%u block=%08x ns=%llu\n",
++		dev_name(ab->dev), ret, stable, matches, status_len, hdr, info, stamp, count, poll,
 +		block_after, ktime_get_boottime_ns());
 +	return !ret && stable && matches == 1 && !(hdr & 0x0c000000) &&
 +	       !(info & 0x00030001);
@@ -2004,7 +2022,7 @@
  void ath12k_core_hw_group_cleanup(struct ath12k_hw_group *ag)
  {
  	struct ath12k_base *ab;
-@@ -2215,6 +4198,12 @@
+@@ -2215,6 +4216,12 @@
  	}
  
  	set_bit(ATH12K_GROUP_FLAG_UNREGISTER, &ag->flags);

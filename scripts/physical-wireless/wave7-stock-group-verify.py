@@ -404,19 +404,28 @@ def verify(receipt, mode):
         before_rows = re.findall(
             r"wave7-group: reo-flush-before member=(\S+) eligible=([01]) number=(\d+) cmd-head=(\d+) status-head=(\d+) status-tail=(\d+) block=([0-9a-f]{8}) ns=(\d+)$", logs, re.MULTILINE)
         result_rows = re.findall(
-            r"wave7-group: reo-flush-result member=(\S+) ret=(-?\d+) stable=([01]) matches=(\d+) header=([0-9a-f]{8}) info=([0-9a-f]{8}) timestamp=([0-9a-f]{8}) count=(\d+) polls=(\d+) block=([0-9a-f]{8}) ns=(\d+)$", logs, re.MULTILINE)
+            r"wave7-group: reo-flush-result member=(\S+) ret=(-?\d+) stable=([01]) matches=(\d+) len=(\d+) header=([0-9a-f]{8}) info=([0-9a-f]{8}) timestamp=([0-9a-f]{8}) count=(\d+) polls=(\d+) block=([0-9a-f]{8}) ns=(\d+)$", logs, re.MULTILINE)
         pair, pair_ns = one(r"wave7-group: reo-flush-pair complete=([01]) ns=(\d+)$", logs)
         require(int(pair_ns) < min(off.values()), "REO flush must precede both OFFs")
         require(len(before_rows) == len(result_rows) == 2 and
                 {r[0] for r in before_rows} == {r[0] for r in result_rows} == MEMBERS, "missing REO flush attempt")
+        commands = re.findall(r"wave7-group: reo-flush-command member=(\S+) words=([0-9a-f:]+) ns=(\d+)$", logs, re.MULTILINE)
+        require(len(commands) <= 2 and len({r[0] for r in commands}) == len(commands)
+                and all(r[0] in MEMBERS for r in commands), "duplicate REO command capture")
         success = True
         for member, eligible, number, _, _, _, block, stamp in before_rows:
             row = next(r for r in result_rows if r[0] == member)
-            _, ret, stable, matches, header, info, _, count, polls, after, end = row
+            _, ret, stable, matches, length, header, info, _, count, polls, after, end = row
             require(int(stamp) < int(end) < int(pair_ns) and int(number) > 0 and
                     not int(block,16) & 0x10 and int(polls) <= 1000, "REO flush ordering/geometry")
+            command = next((r for r in commands if r[0] == member), None)
+            if command is not None:
+                words = [int(w,16) for w in command[1].split(":")]
+                require(len(words) == 12 and words[:5] == [(283 << 1) | (36 << 10),0,int(number) | (1 << 16),0,1 << 14]
+                        and not any(words[5:11]) and int(stamp) < int(command[2]) < int(end), "wrong REO command wire")
             if matches == "1":
-                require(int(header,16) & 0xffff == int(number) and int(count) >= 1, "wrong REO status owner")
+                require(command is not None, "completion without original command")
+                require(int(header,16) & 0xffff == int(number) and int(count) >= 1 and 100 <= int(length) <= 104, "wrong REO status owner")
             done = (eligible == "1" and ret == "0" and stable == "1" and matches == "1"
                     and not int(header,16) & 0x0c000000 and not int(info,16) & 0x00030001)
             success &= done
