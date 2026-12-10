@@ -1403,3 +1403,65 @@ retaining original boot snapshots and nonblocking fair startup.
 No change to the active #404 source pin; no physical access,
 notification activation, independent DMA isolation or production
 module load claimed.
+
+### 2026-12-10 — Calibration, reversible scheduling, HIF recovery and source ownership
+
+Exact integrated code a6bb3d11249576746096b8e869c860c57b35de60,
+on the dedicated integration branch; scope remains separate.
+Archived #263 9c69eb7e merged as a62b750f, resolving five overlaps
+with the native startup/HTC/WLFW path. Preserve optional calibration
+after LMAC before publication, exact board/caldata transfer receipts,
+boot snapshots and deferred HTC event dispatch. Preserve RF-owned DFS.
+Seven existing WLFW retirement fixtures were invalid synthetic ELF
+boards; combined ff9217b2 uses an actual complete validated binary
+board transfer and retains the original retirement assertions.
+
+Scoped 4287d47a adds exclusive OwnedPause and reversible original
+datapath IRQ/NAPI pause/join/resume. Preserve original scheduling
+tickets and callbacks; terminal close dominates, and abandonment
+does not implicitly reopen. Resume requires actual hardware restore
+and separately reopened producer admission. This is not a terminal
+DMA fence, nor does the scheduling pause join other packet producers.
+WLFW's original lane owner is heap allocated (initial 2192-byte
+constructor regression); e82edba8 places original HIF Storage on heap
+(initial 2064-byte prepare regression).
+
+Scoped 75bbef00 binds the original recovery allocation to HIF:
+private registration rollback before activation, armed original mailbox
+retained through close/join/drain/release, no reallocation on partial
+publication, exact pending HTC frame and reservation retained over ring
+backpressure, original CE reclaim and HTC progress wake the paired
+process owner. Setup returns Result<Option<Setup>>, start returns
+Result<bool>, with exact published receipts; uncertain publication is
+terminal and original owners survive fencing. The concrete
+composition witnesses instantiate these methods.
+
+Scoped 0d90fd3b validates original Wave7 QCN device slot 1 and
+unique disabled Linux PCIe domain-1 DBI root; claims/maps exactly
+four bytes at 0x18000884. The source-clear operation reads status,
+rejects all-ones, writes only W1C bit 0x100 if asserted, and verifies
+that bit cleared before unmasking. IPQ has no PCIe W1C. ef128c6e
+makes source clearing part of the gate transition, with permanently
+masked close on uncertain clear. Tests exercise failed initial and
+pending clears and reject retries. All four retained native 5g/6g
+regular/initramfs DTBs have the original slot1 and disabled root
+DBI span 0x18000000+0xf1c; they predate the QCN named SPI410
+declaration present in updated DTS. Active #404 image/pin unchanged.
+
+Exact combined qualification: 215 focused tests across 12 suites,
+strict targeted Clippy PASS. Original ABI linked ARM64 production
+composition object PASS: 3031 measured functions (module 1363,
+ath12k 894, mac80211 448, cfg80211 253, ieee80211 73), maximum
+2032 bytes / 2048 limit. HIF recovery prepare 464 B, setup publish
+624 B, start publish 528 B, IRQ rearm 48 B, NAPI resume 992 B.
+331 kernel imports resolve against original Module.symvers; only
+generated __this_module unresolved. Composite object SHA256
+c4c35a338c4218be320f3ab2b0c0eb3eeba74da973b2283ce4a14ddb38718d2a.
+Evidence recovery-gate-{tests,clippy,arm64,stack,imports}.log in the
+worker build log directory. Handoff #354 comment 7593977809,
+#272 comment 7593978485, #263 comment 7593979126. Remaining
+paired asynchronous host-stage binding requires #354 bounded
+pending observations/publications and actual ring restore permits,
+and #243 separate reversible datapath producer admission. No
+hardware access, runtime activation, independent terminal isolation,
+or production module load claimed.
