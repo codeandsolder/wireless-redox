@@ -1121,7 +1121,7 @@ fn stable_stock_ready_pair_can_belong_to_previous_selector() -> Result<(), Strin
     use core::num::NonZeroU8;
     use wireless_mt7925::ftm::{Pair, WorkspaceCorrection};
 
-    // Actual haLTsx and qTjqJA stock MCU route captures with original
+    // Actual haLTsx, qTjqJA and 56zvNL stock MCU route captures with original
     // workspace pair/selector/alternate/flag bracketed around the full
     // snapshot and repeated unchanged. Row 29 of haLTsx has new selector
     // and coarse input but the old ready pair: even a stable bracket
@@ -1134,6 +1134,11 @@ fn stable_stock_ready_pair_can_belong_to_previous_selector() -> Result<(), Strin
         (11, Some(1_756_194)),
         (13, Some(1_758_719)),
         (15, Some(1_755_403)),
+        // 56zvNL: two stable old pairs with new coarse input; the
+        // later matching selector-164 pair must still be admitted.
+        (22, None),
+        (34, None),
+        (34, Some(1_801_130)),
     ] {
         let (rx, frame) = native_capture_frame(&mut data)?;
         let (_, next) = native_capture_frame(&mut data)?;
