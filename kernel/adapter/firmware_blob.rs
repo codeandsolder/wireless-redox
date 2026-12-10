@@ -35,6 +35,15 @@ impl Firmware {
         Self::request_raw(core::ptr::from_ref(device).cast_mut().cast(), name, false)
     }
 
+    /// Request an immutable, packaged per-device object without a
+    /// userspace fallback. Absence of optional files must return promptly.
+    pub(crate) fn request_direct(
+        device: &Device<impl DeviceContext>,
+        name: &core::ffi::CStr,
+    ) -> Result<Self> {
+        Self::request_raw(core::ptr::from_ref(device).cast_mut().cast(), name, true)
+    }
+
     /// Request a global immutable firmware object with no usermode helper
     /// fallback. No physical device is registered yet during module init.
     pub(crate) fn request_global(name: &core::ffi::CStr) -> Result<Self> {
