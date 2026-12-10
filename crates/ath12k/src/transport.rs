@@ -1823,7 +1823,7 @@ impl Transport {
     /// True while the original regulatory owner has unprocessed radar
     /// observations. This gate closes under the same ingress serialization
     /// as CE/TCL publication, before dispatching the event to process context.
-    #[must_use]
+    #[must_use = "prevent RF publication during unresolved radar delivery"]
     pub const fn radar_pending(&self) -> bool {
         self.radar_delivery.pending()
     }
@@ -1848,7 +1848,7 @@ impl Transport {
 
     /// Actual current scan program and absence of an unprocessed radar
     /// observation. Passive discovery can still inspect the retained domain.
-    #[must_use]
+    #[must_use = "require the actual current RF program and radar gate"]
     pub fn rf_programmed(&self) -> bool {
         !self.radar_pending() && self.regulatory_programmed()
     }
@@ -3080,6 +3080,7 @@ impl Transport {
             && matches!(
                 reservation.purpose,
                 Purpose::Management(_)
+                    | Purpose::TwtDialog(_)
                     | Purpose::Vdev { rf: true, .. }
                     | Purpose::SpatialReuse { rf: true, .. }
             )
