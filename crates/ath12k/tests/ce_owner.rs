@@ -5897,3 +5897,89 @@ fn wmi_echo_receipt_requires_real_ce_publication_and_firmware_reply() -> Result<
     assert_eq!(transport.echo_state(ticket), State::Received(receipt));
     Ok(())
 }
+
+#[test]
+fn interleaved_clock_ppdu_and_echo_ingress_do_not_complete_the_htt_lane() -> Result<(), String> {
+    use wireless_ath12k::{
+        clock_telemetry::{MloOffset, Origin, ReceivedOffset, ReceivedSnapshot, Snapshot},
+        htt::MetadataVersion,
+        ppdu_telemetry::Framing,
+        transport::{ControlPhase, Inbound},
+        wmi_echo::State,
+    };
+    let (mut transport, htt) = radio_initialized()?;
+    let ready = transport.radio_ready().ok_or("ready radio")?;
+    let radio = ready.radio();
+    let wmi = ready.plan().endpoint();
+    let echo = check(transport.prepare_echo())?;
+    let ticket = echo.ticket();
+    check(transport.published(echo.into_reservation(), None))?;
+    let version = check(transport.prepare_htt_version(MetadataVersion::V2))?;
+    check(transport.published(version.into_reservation(), None))?;
+    let ppdu = include_bytes!("fixtures/wbe-ppdu-qcn6432-eht160.bin");
+    let header = check(Framing::parse(ppdu))?.header;
+    let offset = [
+        0x28, 1, 0xa0, 0, 0x12, 0xec, 0x58, 0x7e, 0, 0, 0, 0, 0xbe, 4, 0x4a, 0x7f, 0x57, 1, 0, 0,
+        0x53, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    let observed = ReceivedOffset::new(Origin::Radio(radio), check(MloOffset::parse(&offset))?);
+    let mut snapshot = [0; 64];
+    snapshot[..8].copy_from_slice(&[5, 0x50, 0, 0, 56, 0, 0x8b, 1]);
+    let snapshot = wmi_fixture::htc_event(wmi, &snapshot)?;
+    let malformed = wmi_fixture::htc_event(htt, &ppdu[..12])?;
+    assert_eq!(
+        check(transport.receive(PIPE.boot, 5, ppdu, None))?,
+        Inbound::Ppdu {
+            bytes: ppdu,
+            header: Ok(header),
+            poll_tx_pipe: None
+        }
+    );
+    assert_eq!(
+        check(transport.receive(PIPE.boot, 1, &malformed, None))?,
+        Inbound::Ppdu {
+            bytes: &ppdu[..12],
+            header: Err(wireless_ath12k::ppdu_telemetry::Error::Truncated),
+            poll_tx_pipe: Some(4)
+        }
+    );
+    assert_eq!(
+        check(transport.receive(PIPE.boot, 5, &offset, None))?,
+        Inbound::MloOffset {
+            report: Ok(observed),
+            poll_tx_pipe: None
+        }
+    );
+    assert!(matches!(
+        check(transport.receive(PIPE.boot, 5, &offset[..31], None))?,
+        Inbound::MloOffset { report: Err(_), .. }
+    ));
+    assert_eq!(
+        check(transport.receive(PIPE.boot, 2, &snapshot, None))?,
+        Inbound::ClockSnapshot {
+            report: Ok(ReceivedSnapshot::new(
+                Origin::Radio(radio),
+                wmi,
+                check(Snapshot::parse(&snapshot[8..]))?
+            )),
+            poll_tx_pipe: HTC_PIPE.pipe
+        }
+    );
+    assert_eq!(transport.echo_state(ticket), State::Awaiting);
+    assert_eq!(transport.control_phase(), ControlPhase::Awaiting);
+
+    let mut reply = [1, 0xd0, 1, 0, 4, 0, 0x36, 0, 0, 0, 0, 0];
+    reply[8..].copy_from_slice(&ticket.cookie().get().to_le_bytes());
+    let reply = wmi_fixture::htc_event(wmi, &reply)?;
+    let Inbound::Echo {
+        receipt: Some(receipt),
+        ..
+    } = check(transport.receive(PIPE.boot, 2, &reply, None))?
+    else {
+        return Err("original echo receipt".into());
+    };
+    assert_eq!(receipt.ticket(), ticket);
+    assert_eq!(transport.echo_state(ticket), State::Received(receipt));
+    assert_eq!(transport.control_phase(), ControlPhase::Awaiting);
+    Ok(())
+}
