@@ -5,8 +5,8 @@
 //! signedness, direction, correction and measurement uncertainty must be
 //! established for the running firmware before any sample is admitted.
 
-use crate::transport;
-use core::num::NonZeroU16;
+use crate::{dp_hw, htc::Endpoint, monitor_telemetry, transport, wbm, wmi};
+use core::num::{NonZeroU16, NonZeroU64};
 use wireless_mac80211::{
     clock_correlation::{
         self, Boundary, Class, CrossTime, Direction, Domain, PacketTimestamp, Pair, Radio, Sample,
@@ -16,20 +16,37 @@ use wireless_mac80211::{
 
 /// Target-to-host MLO timestamp offset indication identifier.
 pub const MLO_OFFSET_ID: u8 = 0x28;
+/// Explicit TSF/`QTimer` capture request, in the WMI transmit direction.
+pub const SNAPSHOT_COMMAND_ID: u32 = 0x5012;
+/// Encoded WMI request including its four-byte message header.
+pub const SNAPSHOT_COMMAND_BYTES: usize = 24;
+/// Firmware TSF/`QTimer` capture event, in the WMI receive direction.
+pub const SNAPSHOT_EVENT_ID: u32 = 0x5005;
+/// Firmware service advertising TSF synchronization support, not qualification.
+pub const SNAPSHOT_SERVICE: u16 = 372;
+const SNAPSHOT_TAG: wmi::Tag = wmi::Tag(0x18b);
 
 /// Timing wire or qualification failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Malformed WMI message or TLV sequence.
+    Wmi(wmi::Error),
+    /// Missing or repeated fixed snapshot record.
+    Record,
     /// The fixed-size firmware report has the wrong length.
     Length,
     /// The payload is not an MLO timing indication.
     Message,
+    /// Packet timestamp evidence does not match the qualified source or ticks.
+    Packet,
     /// Firmware boot, radio selector or frequency does not match.
     Identity,
     /// Clock type, incarnation or nominal rate does not match.
     Clock,
     /// Offset cannot be represented unambiguously in the clock domain.
     Offset,
+    /// Original snapshot counter width or exact coordinate does not match.
+    Counter,
     /// Shared clock interval validation failed.
     Correlation(clock_correlation::Error),
 }
@@ -43,8 +60,8 @@ impl From<clock_correlation::Error> for Error {
 /// Exact firmware selector from the indication header.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Selector {
-    /// Firmware physical device index, not a host radio identity.
-    pub pdev: u8,
+    /// One-hot HTT physical device mask, independent of the WMI PDEV ID.
+    pub pdev_mask: u8,
     /// Firmware chip index, not a host device identity.
     pub chip: u8,
 }
@@ -58,8 +75,9 @@ pub struct MloOffset {
 impl MloOffset {
     /// Parse the complete packed ath12k HTT MLO offset indication.
     ///
-    /// The packed structure (not the conflicting prose diagram) places
-    /// offset-high before offset-low.
+    /// The packed host structure and its producer disagree on the offset
+    /// word ordering on Wave7. Keep both original words; a qualified
+    /// binding supplies the producer-specific layout.
     ///
     /// # Errors
     /// Rejects any other message type or length.
@@ -86,7 +104,7 @@ impl MloOffset {
     #[must_use = "retain the original firmware timing evidence"]
     pub const fn selector(self) -> Selector {
         Selector {
-            pdev: ((self.words[0] >> 8) & 3) as u8,
+            pdev_mask: ((self.words[0] >> 8) & 3) as u8,
             chip: ((self.words[0] >> 10) & 7) as u8,
         }
     }
@@ -94,7 +112,7 @@ impl MloOffset {
     /// Reported MAC block frequency in MHz; zero is unqualified.
     #[must_use = "retain the original firmware timing evidence"]
     pub const fn mac_frequency_mhz(self) -> u16 {
-        ((self.words[0] >> 13) & 0xffff) as u16
+        (self.words[0] >> 16) as u16
     }
 
     /// Documented WLAN global sync-interrupt timestamp in microseconds.
@@ -103,10 +121,20 @@ impl MloOffset {
         (self.words[2] as u64) << 32 | self.words[1] as u64
     }
 
-    /// Raw 64-bit offset in documented microsecond units, without signedness.
+    /// Raw offset words in original wire order, without interpretation.
     #[must_use = "retain the original firmware timing evidence"]
-    pub const fn offset_us_bits(self) -> u64 {
-        (self.words[3] as u64) << 32 | self.words[4] as u64
+    pub const fn offset_words(self) -> [u32; 2] {
+        [self.words[3], self.words[4]]
+    }
+
+    /// Assemble the original offset words using an explicitly qualified layout.
+    #[must_use = "retain the original firmware timing evidence"]
+    pub const fn offset_us_bits(self, order: OffsetWordOrder) -> u64 {
+        let [first, second] = self.offset_words();
+        match order {
+            OffsetWordOrder::HighThenLow => (first as u64) << 32 | second as u64,
+            OffsetWordOrder::LowThenHigh => (second as u64) << 32 | first as u64,
+        }
     }
 
     /// Original offset clock-tick word, with unresolved signedness.
@@ -127,11 +155,443 @@ impl MloOffset {
         ((self.words[6] >> 16) & 0x3ff) as u16
     }
 
-    /// Original 22-bit periodic compensation timer field.
+    /// Signed microsecond compensation from the firmware's signed halfword.
     #[must_use = "retain the original firmware timing evidence"]
-    pub const fn compensation_timer(self) -> u32 {
+    pub const fn compensation_us(self) -> i16 {
+        i16::from_le_bytes(self.compensation_us_bits().to_le_bytes())
+    }
+
+    /// Full reported software compensation period, without inferred units.
+    #[must_use = "retain the original firmware timing evidence"]
+    pub const fn compensation_timer_bits(self) -> u32 {
+        self.words[7]
+    }
+
+    /// Low 22 bits programmed into the WBE compensation period register.
+    #[must_use = "retain the original firmware timing evidence"]
+    pub const fn compensation_timer_register_bits(self) -> u32 {
         self.words[7] & 0x003f_ffff
     }
+}
+
+/// Independently established origin of the original HTT indication.
+/// An early report is boot-bound but has no acknowledged physical radio.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Origin {
+    /// Device boot before its physical radio has been acknowledged.
+    Boot(transport::BootIdentity),
+    /// Original acknowledged radio; not reconstructed from a wire selector.
+    Radio(transport::Radio),
+}
+
+/// Original timing indication, without an inferred clock mapping.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReceivedOffset {
+    origin: Origin,
+    report: MloOffset,
+}
+
+impl ReceivedOffset {
+    /// Associate a decoded capture with its independently known origin.
+    #[must_use = "retain the original report with its transport origin"]
+    pub const fn new(origin: Origin, report: MloOffset) -> Self {
+        Self { origin, report }
+    }
+
+    /// Host-owned original transport identity, not decoded from the report.
+    #[must_use = "retain the original transport origin"]
+    pub const fn origin(self) -> Origin {
+        self.origin
+    }
+
+    /// Exact firmware report, including unqualified fields.
+    #[must_use = "retain the original timing evidence"]
+    pub const fn report(self) -> MloOffset {
+        self.report
+    }
+}
+
+/// Encode the recovered explicit capture action (4).
+///
+/// Both unused host-supplied `QTimer` words are zero. Publication must be
+/// authorized by the original transport; this command has no request cookie.
+/// The original event is an independent observation, not an ACK.
+#[must_use = "publish only through the original live VDEV transport"]
+pub const fn snapshot_request(target: transport::VifTarget) -> [u8; SNAPSHOT_COMMAND_BYTES] {
+    let vdev = target.vdev.to_le_bytes();
+    [
+        0x12, 0x50, 0, 0, 0x10, 0, 0x8a, 1, vdev[0], vdev[1], vdev[2], vdev[3], 4, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0,
+    ]
+}
+
+/// Width of the original TSF/`QTimer` snapshot, not an inferred counter width.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SnapshotCounters {
+    /// Explicit constructor contains both low and high words.
+    ///
+    /// The same constructor serves action 3 (TSF only) and action 4
+    /// (additional `QTimer`/TQM refresh); presence does not prove freshness.
+    Explicit {
+        /// Original TSF counter bits.
+        tsf: u64,
+        /// Original `QTimer` counter bits.
+        qtimer: u64,
+    },
+    /// Automatic constructor provides only the low words.
+    Automatic {
+        /// Unextended TSF low word.
+        tsf: u32,
+        /// Unextended `QTimer` low word.
+        qtimer: u32,
+    },
+}
+
+/// Original snapshot constructor discriminator.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SnapshotMode {
+    /// Explicit event constructor, not the originating command action.
+    Explicit,
+    /// Automatic low-word report.
+    Automatic,
+    /// Unqualified constructor or firmware extension.
+    Unknown(u32),
+}
+
+/// Fixed firmware WMI TSF/`QTimer`/TQM snapshot. No counter rate, simultaneity,
+/// clock-domain relationship or validity of the hardware state bit is assumed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Snapshot {
+    header: wmi::Header,
+    words: [u32; 14],
+}
+
+impl Snapshot {
+    /// Decode exactly one 56-byte fixed record in the complete WMI event.
+    /// Unknown independent TLVs do not change the fixed record's interpretation.
+    ///
+    /// # Errors
+    /// Malformed message, wrong event ID, absent/repeated record or wrong size.
+    pub fn parse(bytes: &[u8]) -> Result<Self, Error> {
+        let message = wmi::Message::parse(bytes).map_err(Error::Wmi)?;
+        if message.header.id.get() != SNAPSHOT_EVENT_ID {
+            return Err(Error::Message);
+        }
+        let mut records = message.tlvs.iter().filter(|tlv| tlv.tag == SNAPSHOT_TAG);
+        let value: &[u8; 56] = records
+            .next()
+            .ok_or(Error::Record)?
+            .value
+            .try_into()
+            .map_err(|_| Error::Length)?;
+        if records.next().is_some() {
+            return Err(Error::Record);
+        }
+        let mut words = [0; 14];
+        for (word, chunk) in words.iter_mut().zip(value.as_chunks::<4>().0) {
+            *word = u32::from_le_bytes(*chunk);
+        }
+        Ok(Self {
+            header: message.header,
+            words,
+        })
+    }
+
+    /// Original WMI header including the independent upper byte.
+    #[must_use = "retain the original WMI evidence"]
+    pub const fn header(self) -> wmi::Header {
+        self.header
+    }
+
+    /// All original fixed record words, including unknown words and flags.
+    #[must_use = "retain the original snapshot evidence"]
+    pub const fn words(self) -> [u32; 14] {
+        self.words
+    }
+
+    /// Firmware virtual-device selector, not a host VIF incarnation.
+    #[must_use = "retain the firmware routing evidence"]
+    pub const fn vdev(self) -> u32 {
+        self.words[0]
+    }
+
+    /// Original firmware TSF selector.
+    #[must_use = "retain the firmware routing evidence"]
+    pub const fn tsf_id(self) -> u32 {
+        self.words[5]
+    }
+
+    /// Original firmware MAC selector.
+    #[must_use = "retain the firmware routing evidence"]
+    pub const fn mac_id(self) -> u32 {
+        self.words[7]
+    }
+
+    /// Original explicit/automatic discriminator.
+    #[must_use = "retain the original snapshot width"]
+    pub const fn mode(self) -> SnapshotMode {
+        match self.words[8] {
+            0 => SnapshotMode::Explicit,
+            1 => SnapshotMode::Automatic,
+            other => SnapshotMode::Unknown(other),
+        }
+    }
+
+    /// Return the original TSF/`QTimer` widths for the recovered constructors.
+    /// Unknown modes or automatic reports with nonzero highs remain raw only.
+    #[must_use = "do not manufacture high words for automatic snapshots"]
+    pub const fn counters(self) -> Option<SnapshotCounters> {
+        match self.mode() {
+            SnapshotMode::Explicit => Some(SnapshotCounters::Explicit {
+                tsf: (self.words[2] as u64) << 32 | self.words[1] as u64,
+                qtimer: (self.words[4] as u64) << 32 | self.words[3] as u64,
+            }),
+            SnapshotMode::Automatic if self.words[2] == 0 && self.words[4] == 0 => {
+                Some(SnapshotCounters::Automatic {
+                    tsf: self.words[1],
+                    qtimer: self.words[3],
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Raw TQM words, without a validity or simultaneous-capture assertion.
+    /// The examined action 4 producers read a single 32-bit register and
+    /// zero-extend it; action 3 can reuse the cached value. No 64-bit
+    /// counter width follows from the wire extent.
+    #[must_use = "retain raw TQM evidence without interpreting validity"]
+    pub const fn tqm_bits(self) -> u64 {
+        (self.words[12] as u64) << 32 | self.words[11] as u64
+    }
+
+    /// Original hardware-state-derived word; not a validity predicate.
+    #[must_use = "retain the unqualified hardware state"]
+    pub const fn hardware_state(self) -> u32 {
+        self.words[13]
+    }
+}
+
+/// Snapshot from the original admitted WMI endpoint. A firmware VDEV or MAC
+/// selector cannot establish a host interface incarnation or a request receipt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReceivedSnapshot {
+    origin: Origin,
+    endpoint: Endpoint,
+    snapshot: Snapshot,
+}
+
+impl ReceivedSnapshot {
+    /// Bind original wire evidence to its independently established ingress.
+    #[must_use = "retain snapshot provenance"]
+    pub const fn new(origin: Origin, endpoint: Endpoint, snapshot: Snapshot) -> Self {
+        Self {
+            origin,
+            endpoint,
+            snapshot,
+        }
+    }
+
+    /// Actual ingress boot or acknowledged physical radio.
+    #[must_use = "retain snapshot provenance"]
+    pub const fn origin(self) -> Origin {
+        self.origin
+    }
+
+    /// Actual negotiated WMI receive endpoint.
+    #[must_use = "retain snapshot provenance"]
+    pub const fn endpoint(self) -> Endpoint {
+        self.endpoint
+    }
+
+    /// Original firmware snapshot, not a correlated clock sample.
+    #[must_use = "retain snapshot provenance"]
+    pub const fn snapshot(self) -> Snapshot {
+        self.snapshot
+    }
+}
+
+/// Original snapshot selectors, independent of the current VIF lifetime.
+///
+/// The event has no command-action echo, request cookie or VIF incarnation. These selectors
+/// constrain the wire route; they cannot establish a historical interface,
+/// prove a command completed, or promote a boot-only report.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SnapshotRoute {
+    /// Actual original acknowledged physical ingress.
+    pub ingress: transport::Radio,
+    /// Negotiated WMI endpoint of that radio.
+    pub endpoint: Endpoint,
+    /// Wire VDEV selector, not a host VIF lifetime.
+    pub vdev: u32,
+    /// Independently qualified TSF selector.
+    pub tsf_id: u32,
+    /// Independently qualified MAC selector.
+    pub mac_id: u32,
+}
+
+/// Qualified counter coordinates and relative capture-time intervals.
+///
+/// Supply intervals that cover the independently established relative
+/// sampling skew and uncertainty for this particular event. The firmware
+/// constructor, hardware-state word and command publication alone do
+/// not establish simultaneity, validity or clock rate. Both fields must
+/// be independently established as fresh for this exact observation:
+/// action 3 can emit the same explicit constructor with cached `QTimer`
+/// and TQM; action 4 can emit a zero TSF when its VDEV is inactive.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SnapshotMeasurement {
+    /// Extended TSF coordinate (one count per microsecond).
+    pub tsf: CounterCoordinate,
+    /// Extended `QTimer` coordinate, with independently qualified exact scale.
+    pub qtimer: CounterCoordinate,
+    /// TSF source and `QTimer` target capture intervals.
+    pub sample: Sample,
+}
+
+/// Route- and boot-bound TSF/`QTimer` qualification.
+///
+/// This binds a specific firmware route to independently established clock
+/// incarnations. It does not own request/response matching, counter extension
+/// or the decision that a particular event is valid for measurement.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SnapshotBinding {
+    route: SnapshotRoute,
+    pair: Pair,
+    qtimer_ticks_per_count: NonZeroU64,
+}
+
+impl SnapshotBinding {
+    /// Bind an original snapshot route to an independent hardware clock pair.
+    ///
+    /// The TSF domain must be the identified radio's microsecond TSF.
+    /// `QTimer` is a separately qualified hardware counter on the same
+    /// device; its nominal rate need not equal the TSF rate. Do not select
+    /// WLAN-global semantics unless independently established. The exact
+    /// `QTimer` coordinate scale is fixed for the clock incarnation.
+    ///
+    /// # Errors
+    /// Control endpoint, foreign or non-hardware clock, wrong TSF rate,
+    /// or reused clock incarnation.
+    pub fn new(
+        route: SnapshotRoute,
+        radio: Radio,
+        tsf: Domain,
+        qtimer: Domain,
+        qtimer_ticks_per_count: NonZeroU64,
+    ) -> Result<Self, Error> {
+        if route.endpoint == Endpoint::CONTROL {
+            return Err(Error::Identity);
+        }
+        let qtimer_owner = match qtimer.class {
+            Class::WlanGlobal(device) => device,
+            Class::PacketCounter { radio, .. } => radio.device,
+            _ => return Err(Error::Clock),
+        };
+        if !matches!(tsf.class, Class::Tsf { radio: owner, .. } if owner == radio)
+            || tsf.clock.hz.get() != 1_000_000
+            || qtimer_owner != radio.device
+        {
+            return Err(Error::Clock);
+        }
+        Ok(Self {
+            route,
+            pair: Pair::new(tsf, qtimer)?,
+            qtimer_ticks_per_count,
+        })
+    }
+
+    /// Check both original counter fields against an explicitly qualified
+    /// sample. Automatic low words require independently extended counts;
+    /// explicit full words must agree in all 64 bits. Unknown or malformed
+    /// constructors never become measurements.
+    ///
+    /// # Errors
+    /// Foreign route/boot, unqualified constructor, mismatched counter
+    /// bits, scale, clock or ambiguous interval.
+    pub fn observe(
+        self,
+        received: ReceivedSnapshot,
+        measurement: SnapshotMeasurement,
+    ) -> Result<SnapshotObservation, Error> {
+        let report = received.snapshot();
+        if received.origin() != Origin::Radio(self.route.ingress)
+            || received.endpoint() != self.route.endpoint
+            || report.vdev() != self.route.vdev
+            || report.tsf_id() != self.route.tsf_id
+            || report.mac_id() != self.route.mac_id
+        {
+            return Err(Error::Identity);
+        }
+        let (tsf, qtimer, mask) = match report.counters() {
+            Some(SnapshotCounters::Explicit { tsf, qtimer }) => (tsf, qtimer, u64::MAX),
+            Some(SnapshotCounters::Automatic { tsf, qtimer }) => {
+                (u64::from(tsf), u64::from(qtimer), u64::from(u32::MAX))
+            }
+            None => return Err(Error::Counter),
+        };
+        if measurement.tsf.ticks_per_count != NonZeroU64::MIN
+            || measurement.qtimer.ticks_per_count != self.qtimer_ticks_per_count
+        {
+            return Err(Error::Counter);
+        }
+        validate_snapshot_counter(
+            tsf,
+            mask,
+            measurement.tsf,
+            self.pair.source(),
+            measurement.sample.source,
+        )?;
+        validate_snapshot_counter(
+            qtimer,
+            mask,
+            measurement.qtimer,
+            self.pair.target(),
+            measurement.sample.target,
+        )?;
+        Ok(SnapshotObservation {
+            received,
+            pair: self.pair,
+            measurement,
+        })
+    }
+}
+
+fn validate_snapshot_counter(
+    raw: u64,
+    mask: u64,
+    coordinate: CounterCoordinate,
+    domain: Domain,
+    time: CrossTime,
+) -> Result<(), Error> {
+    if time.anchor().clock != domain.clock {
+        return Err(Error::Clock);
+    }
+    if coordinate.count & mask != raw || coordinate.ticks()? != time.anchor().ticks {
+        return Err(Error::Counter);
+    }
+    time.tick_bounds()?;
+    Ok(())
+}
+
+/// Original qualified observation; not a response receipt or packet timestamp.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SnapshotObservation {
+    /// Original radio/endpoint and complete firmware report.
+    pub received: ReceivedSnapshot,
+    /// Independently qualified clock identities.
+    pub pair: Pair,
+    /// Both raw-coordinate extensions and uncertainty intervals.
+    pub measurement: SnapshotMeasurement,
+}
+
+/// Firmware-producer-specific order of the two original offset words.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OffsetWordOrder {
+    /// Packed declaration and deployed host consumer interpretation.
+    HighThenLow,
+    /// Ordering supported by independent Wave7 WBE beacon TSF evidence.
+    LowThenHigh,
 }
 
 /// Firmware-qualified representation of the whole-microsecond offset.
@@ -152,18 +612,26 @@ pub enum OffsetSense {
     GlobalMinusLocal,
 }
 
-/// Qualified offset interpretation and residual measurement error.
-///
-/// The correction must account for the original clock-tick offset and
-/// compensation fields, including whether firmware already applied them.
-/// The caller must establish these semantics for the exact report and boot;
-/// zero adjustment is not an automatic default.
+/// Offset semantics independently established for one firmware producer.
+/// Bind the format to the original boot and clock pair, not each report.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Interpretation {
+pub struct OffsetFormat {
+    /// Qualified ordering, not inferred from the host consumer declaration.
+    pub order: OffsetWordOrder,
     /// Qualified whole-microsecond representation.
     pub encoding: OffsetEncoding,
     /// Qualified whole-microsecond direction.
     pub sense: OffsetSense,
+}
+
+/// Qualified residual correction and measurement error for this report.
+///
+/// Account for the original clock-tick offset and compensation fields,
+/// including whether firmware already applied them. The caller must
+/// establish these semantics for the exact report and boot; zero
+/// adjustment is not an automatic default.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Correction {
     /// Signed adjustment to the reconstructed local anchor in nanoseconds.
     pub adjustment_ns: i64,
     /// Bound on residual synchronization and conversion error in nanoseconds.
@@ -174,28 +642,31 @@ pub struct Interpretation {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Binding {
     ingress: transport::Radio,
-    chip: u8,
+    selector: Selector,
     frequency: NonZeroU16,
     pair: Pair,
+    format: OffsetFormat,
 }
 
 impl Binding {
     /// Establish the host-owned association of firmware routing to clock IDs.
     ///
     /// Both counters must have qualified microsecond ticks. The reported MAC
-    /// block frequency is separate and is not their tick rate.
+    /// block frequency is separate and is not their tick rate. Establish
+    /// the producer's offset format and wire selector independently for this boot.
     ///
     /// # Errors
     /// Invalid selector, clock class, rate or reused clock identity.
     pub fn new(
         ingress: transport::Radio,
-        chip: u8,
+        selector: Selector,
         frequency: NonZeroU16,
         radio: Radio,
         global: Domain,
         local: Domain,
+        format: OffsetFormat,
     ) -> Result<Self, Error> {
-        if ingress.firmware_pdev > 3 || chip > 7 {
+        if !matches!(selector.pdev_mask, 1 | 2) || selector.chip > 7 {
             return Err(Error::Identity);
         }
         if global.class != Class::WlanGlobal(radio.device)
@@ -207,9 +678,10 @@ impl Binding {
         }
         Ok(Self {
             ingress,
-            chip,
+            selector,
             frequency,
             pair: Pair::new(global, local)?,
+            format,
         })
     }
 
@@ -222,20 +694,25 @@ impl Binding {
     /// Wrong boot, selector, frequency, ambiguous offset or invalid interval.
     pub fn observe(
         self,
-        ingress: transport::Radio,
-        report: MloOffset,
-        interpretation: Interpretation,
+        received: ReceivedOffset,
+        correction: Correction,
     ) -> Result<Observation, Error> {
+        let ReceivedOffset {
+            origin: Origin::Radio(ingress),
+            report,
+        } = received
+        else {
+            return Err(Error::Identity);
+        };
         let selector = report.selector();
         if self.ingress != ingress
-            || u32::from(selector.pdev) != ingress.firmware_pdev
-            || selector.chip != self.chip
+            || selector != self.selector
             || report.mac_frequency_mhz() != self.frequency.get()
         {
             return Err(Error::Identity);
         }
-        let raw = report.offset_us_bits();
-        let delta = match interpretation.encoding {
+        let raw = report.offset_us_bits(self.format.order);
+        let delta = match self.format.encoding {
             OffsetEncoding::Unsigned => i64::try_from(raw).map_err(|_| Error::Offset)?,
             OffsetEncoding::TwosComplement => i64::from_ne_bytes(raw.to_ne_bytes()),
         };
@@ -243,7 +720,7 @@ impl Binding {
         if delta == i64::MIN {
             return Err(Error::Offset);
         }
-        let delta = match interpretation.sense {
+        let delta = match self.format.sense {
             OffsetSense::LocalMinusGlobal => delta,
             OffsetSense::GlobalMinusLocal => -delta,
         };
@@ -258,14 +735,15 @@ impl Binding {
         let sample = Sample::point(
             source,
             target,
-            interpretation.adjustment_ns,
-            interpretation.uncertainty_ns,
+            correction.adjustment_ns,
+            correction.uncertainty_ns,
         );
         sample.target.tick_bounds()?;
         Ok(Observation {
             ingress,
             report,
             pair: self.pair,
+            format: self.format,
             sample,
         })
     }
@@ -280,30 +758,354 @@ pub struct Observation {
     pub report: MloOffset,
     /// Explicit clock-domain association.
     pub pair: Pair,
+    /// Independently qualified producer format used to reconstruct the anchor.
+    pub format: OffsetFormat,
     /// Shared estimator input with residual uncertainty.
     pub sample: Sample,
 }
 
-/// Boot-bound qualification of a raw packet hardware counter.
+/// Exact hardware field, rather than an inferred common TSF clock.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PacketField {
+    /// RX monitor PPDU-start timestamp (64 bits).
+    MonitorStart,
+    /// RX monitor end timing TSFT field (64 bits).
+    MonitorTsft,
+    /// TQM completion timestamp (19 bits).
+    TqmCompletion,
+    /// TQM rate-status TSF field (32 bits).
+    TqmRateTsf,
+}
+
+impl PacketField {
+    /// Width of the original wire value, not of its underlying counter.
+    #[must_use = "retain the original timestamp width"]
+    pub const fn bits(self) -> u8 {
+        match self {
+            Self::MonitorStart | Self::MonitorTsft => 64,
+            Self::TqmCompletion => 19,
+            Self::TqmRateTsf => 32,
+        }
+    }
+
+    /// Direction from the original producer, not the clock interpretation.
+    #[must_use = "retain the original packet direction"]
+    pub const fn direction(self) -> Direction {
+        match self {
+            Self::MonitorStart | Self::MonitorTsft => Direction::Rx,
+            Self::TqmCompletion | Self::TqmRateTsf => Direction::Tx,
+        }
+    }
+
+    const fn is_completion(self) -> bool {
+        matches!(self, Self::TqmCompletion | Self::TqmRateTsf)
+    }
+
+    const fn mask(self) -> u64 {
+        u64::MAX >> (64 - self.bits())
+    }
+}
+
+/// Original destination ring in a specific hardware boot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CompletionRing {
+    boot: transport::BootIdentity,
+    id: u8,
+}
+
+impl CompletionRing {
+    /// Bind an original TX completion ring, not a radio or selected TX link.
+    ///
+    /// # Errors
+    /// The physical ring is not a TX completion destination in the inventory.
+    pub fn new(boot: transport::BootIdentity, id: u8) -> Result<Self, Error> {
+        if !dp_hw::RINGS
+            .iter()
+            .any(|ring| ring.id == id && matches!(ring.role, dp_hw::Role::TxCompletion(_)))
+        {
+            return Err(Error::Identity);
+        }
+        Ok(Self { boot, id })
+    }
+
+    /// The original ring's device boot, independent of the transmitting link.
+    #[must_use = "retain the original ring epoch"]
+    pub const fn boot(self) -> transport::BootIdentity {
+        self.boot
+    }
+
+    /// Physical ring identifier, not the logical TCL index.
+    #[must_use = "retain the original completion ring"]
+    pub const fn id(self) -> u8 {
+        self.id
+    }
+}
+
+/// Independent hardware provenance of a timing field.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PacketSource {
+    /// Radio-local report from the original admitted physical owner.
+    Radio(transport::Radio),
+    /// Completion ring; neither the transmitter nor its clock is implied.
+    Completion(CompletionRing),
+}
+
+/// Raw packet timing evidence retained with the original descriptor PPDU
+/// identity. RX and TX PPDU identifiers are independent producer domains.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PacketEvidence {
+    source: PacketSource,
+    field: PacketField,
+    ppdu: u32,
+    raw: u64,
+}
+
+impl PacketEvidence {
+    /// Extract the requested field from a completed monitor report. Missing
+    /// fields remain absent; the PHY's truncated ID is not the descriptor ID.
+    #[must_use = "preserve raw packet timestamp evidence and absence"]
+    pub const fn monitor(
+        ingress: transport::Radio,
+        report: monitor_telemetry::Report<'_>,
+        field: PacketField,
+    ) -> Option<Self> {
+        let raw = match field {
+            PacketField::MonitorStart => match report.common.start {
+                Some(start) => start.timestamp,
+                None => return None,
+            },
+            PacketField::MonitorTsft => match report.common.timing {
+                Some(timing) => timing.tsft,
+                None => return None,
+            },
+            _ => return None,
+        };
+        Some(Self {
+            source: PacketSource::Radio(ingress),
+            field,
+            ppdu: report.ppdu,
+            raw,
+        })
+    }
+
+    /// Extract the requested field from an original TQM completion with
+    /// valid status. Firmware overlays, internal errors and absent rate
+    /// data are not interpreted as timestamps.
+    #[must_use = "preserve raw completion timing evidence and absence"]
+    pub const fn tqm(
+        ring: CompletionRing,
+        completion: wbm::Completion,
+        field: PacketField,
+    ) -> Option<Self> {
+        if completion.internal_error() {
+            return None;
+        }
+        let Some(status) = completion.tqm() else {
+            return None;
+        };
+        if !status.details_valid {
+            return None;
+        }
+        let raw = match field {
+            PacketField::TqmCompletion => status.timestamp as u64,
+            PacketField::TqmRateTsf => match status.rate {
+                Some(rate) => rate.tsf as u64,
+                None => return None,
+            },
+            _ => return None,
+        };
+        Some(Self {
+            source: PacketSource::Completion(ring),
+            field,
+            ppdu: status.ppdu,
+            raw,
+        })
+    }
+
+    /// Original report radio or completion ring, not an inferred transmitter.
+    #[must_use = "retain packet provenance"]
+    pub const fn source(self) -> PacketSource {
+        self.source
+    }
+
+    /// Original field, including its direction and width.
+    #[must_use = "retain packet provenance"]
+    pub const fn field(self) -> PacketField {
+        self.field
+    }
+
+    /// Original producer-local PPDU identity.
+    #[must_use = "retain the original descriptor identity"]
+    pub const fn ppdu(self) -> u32 {
+        self.ppdu
+    }
+
+    /// Unextended hardware wire value.
+    #[must_use = "retain raw timestamp evidence"]
+    pub const fn raw(self) -> u64 {
+        self.raw
+    }
+
+    fn validate(
+        self,
+        source: PacketSource,
+        field: PacketField,
+        domain: Domain,
+        raw_count: u64,
+        time: CrossTime,
+    ) -> Result<(), Error> {
+        if self.source != source {
+            return Err(Error::Identity);
+        }
+        if self.field != field || raw_count & field.mask() != self.raw {
+            return Err(Error::Packet);
+        }
+        if time.anchor().clock != domain.clock {
+            return Err(Error::Clock);
+        }
+        time.tick_bounds()?;
+        Ok(())
+    }
+}
+
+/// Exact coordinate of an independently extended hardware counter.
 ///
-/// Low-word-only observations must first be extended by a qualified
-/// shared counter owner; no absent high word is synthesized here.
+/// A hardware count need not be one tick of the shared clock. For example,
+/// one count every 1024 microseconds is represented by 1024 ticks of a
+/// 1 MHz domain, without rounding 976.5625 Hz to an integer frequency.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CounterCoordinate {
+    /// Original extended hardware count, before scaling.
+    pub count: u64,
+    /// Exact number of shared-domain ticks per original count.
+    pub ticks_per_count: NonZeroU64,
+}
+
+impl CounterCoordinate {
+    /// Translate the original extended count into its exact shared coordinate.
+    ///
+    /// # Errors
+    /// Overflow requires a new qualified counter/clock epoch.
+    pub const fn ticks(self) -> Result<u64, Error> {
+        match self.count.checked_mul(self.ticks_per_count.get()) {
+            Some(ticks) => Ok(ticks),
+            None => Err(Error::Offset),
+        }
+    }
+}
+
+/// A hardware counter observation carried by a completion ring.
+///
+/// Deliberately not a shared packet timestamp: the observed ring and clock
+/// are insufficient to establish the actual transmitting radio and boundary.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CompletionObservation {
+    evidence: PacketEvidence,
+    domain: Domain,
+    coordinate: CounterCoordinate,
+    time: CrossTime,
+}
+
+impl CompletionObservation {
+    /// Qualify this exact completion observation, not every entry of its ring.
+    ///
+    /// The independently established domain must apply to this particular
+    /// field and occurrence. A ring can contain transmissions from multiple
+    /// radios and cannot establish the domain by itself. The supplied time
+    /// must include the original low bits and independently extended counter.
+    ///
+    /// # Errors
+    /// Wrong original ring, boot, field, counter bits, clock or interval.
+    pub fn qualify(
+        ring: CompletionRing,
+        evidence: PacketEvidence,
+        field: PacketField,
+        domain: Domain,
+        coordinate: CounterCoordinate,
+        time: CrossTime,
+    ) -> Result<Self, Error> {
+        if !field.is_completion() {
+            return Err(Error::Packet);
+        }
+        if !matches!(
+            domain.class,
+            Class::Tsf { .. } | Class::PacketCounter { .. } | Class::WlanGlobal(_)
+        ) {
+            return Err(Error::Clock);
+        }
+        if coordinate.ticks()? != time.anchor().ticks {
+            return Err(Error::Packet);
+        }
+        evidence.validate(
+            PacketSource::Completion(ring),
+            field,
+            domain,
+            coordinate.count,
+            time,
+        )?;
+        Ok(Self {
+            evidence,
+            domain,
+            coordinate,
+            time,
+        })
+    }
+
+    /// Original unextended timing field and ring identity.
+    #[must_use = "retain original completion provenance"]
+    pub const fn evidence(self) -> PacketEvidence {
+        self.evidence
+    }
+
+    /// Independently qualified counter domain, not the transmitter.
+    #[must_use = "retain the qualified counter domain"]
+    pub const fn domain(self) -> Domain {
+        self.domain
+    }
+
+    /// Original count and exact scale, independent of the shared coordinate.
+    #[must_use = "retain exact original counter scaling"]
+    pub const fn coordinate(self) -> CounterCoordinate {
+        self.coordinate
+    }
+
+    /// Extended anchor and uncertainty in that counter.
+    #[must_use = "retain the qualified counter interval"]
+    pub const fn time(self) -> CrossTime {
+        self.time
+    }
+}
+
+/// Boot-bound qualification of one exact radio-local packet timestamp field.
+///
+/// A shared, qualified counter owner must extend narrow observations before
+/// admission; the binding checks that the supplied extended anchor actually
+/// contains the original low bits. It does not manufacture high bits.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PacketBinding {
     ingress: transport::Radio,
     radio: Radio,
+    field: PacketField,
     domain: Domain,
 }
 
 impl PacketBinding {
-    /// Associate a qualified packet clock with its actual owning radio.
+    /// Associate an exact hardware field with its qualified clock domain.
     ///
     /// # Errors
-    /// Host clock or a clock belonging to another radio/device.
-    pub fn new(ingress: transport::Radio, radio: Radio, domain: Domain) -> Result<Self, Error> {
+    /// Completion field, host clock or a clock belonging to another radio/device.
+    pub fn new(
+        ingress: transport::Radio,
+        radio: Radio,
+        field: PacketField,
+        domain: Domain,
+    ) -> Result<Self, Error> {
+        if field.is_completion() {
+            return Err(Error::Packet);
+        }
         PacketTimestamp::new(
             radio,
-            Direction::Rx,
+            field.direction(),
             Boundary::Unknown,
             domain,
             CrossTime::point(Stamp {
@@ -314,30 +1116,49 @@ impl PacketBinding {
         Ok(Self {
             ingress,
             radio,
+            field,
             domain,
         })
     }
 
-    /// Attach original packet direction, boundary and measurement uncertainty.
+    /// Attach explicit physical boundary and measurement uncertainty to
+    /// the original source field. The anchor must be the same raw counter
+    /// observation, not a convenient nearby counter or software timestamp.
     ///
     /// # Errors
-    /// Stale ingress, foreign clock or an ambiguous timestamp interval.
+    /// Stale ingress, wrong field or ticks, foreign clock or ambiguous interval.
     pub fn qualify(
         self,
-        ingress: transport::Radio,
-        direction: Direction,
+        evidence: PacketEvidence,
         boundary: Boundary,
         time: CrossTime,
-    ) -> Result<PacketTimestamp, Error> {
-        if ingress != self.ingress {
-            return Err(Error::Identity);
-        }
-        Ok(PacketTimestamp::new(
+    ) -> Result<PacketObservation, Error> {
+        evidence.validate(
+            PacketSource::Radio(self.ingress),
+            self.field,
+            self.domain,
+            time.anchor().ticks,
+            time,
+        )?;
+        let timestamp = PacketTimestamp::new(
             self.radio,
-            direction,
+            self.field.direction(),
             boundary,
             self.domain,
             time,
-        )?)
+        )?;
+        Ok(PacketObservation {
+            evidence,
+            timestamp,
+        })
     }
+}
+
+/// Qualified packet clock observation with the original source evidence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PacketObservation {
+    /// Actual original hardware timestamp and producer identity.
+    pub evidence: PacketEvidence,
+    /// Shared qualified timestamp.
+    pub timestamp: PacketTimestamp,
 }

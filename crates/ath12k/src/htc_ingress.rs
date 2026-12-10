@@ -9,6 +9,7 @@
 use crate::{
     ce_owner::{self, CpuReceived, Dispatch, Identity},
     ce_profile,
+    clock_telemetry::{self, ReceivedOffset, ReceivedSnapshot},
     firmware_boot::{self, Boot},
     htc::{self, Endpoint, Service},
     mgmt_tx, peer, qmi_session,
@@ -51,6 +52,13 @@ pub struct Extent {
 }
 
 impl Extent {
+    const fn from_payload(start: usize, payload: &[u8]) -> Self {
+        Self {
+            start,
+            len: payload.len(),
+        }
+    }
+
     /// Borrow this validated extent from the exact returned packet.
     #[must_use = "bound the protocol payload to the validated CE completion"]
     pub fn bytes(self, packet: &[u8]) -> Option<&[u8]> {
@@ -172,6 +180,21 @@ pub enum Event {
         /// Transmit pipe to poll when the notification used HTC.
         poll_tx_pipe: Option<u8>,
     },
+    /// Original HTT MLO timing report, decoded after transport admission.
+    /// A malformed report is local to telemetry; HTC credits are already applied.
+    MloOffset {
+        /// Exact raw report and original independently established origin.
+        report: Result<ReceivedOffset, clock_telemetry::Error>,
+        /// Transmit pipe to poll when the notification used HTC.
+        poll_tx_pipe: Option<u8>,
+    },
+    /// Original WMI snapshot, not a lifecycle receipt or qualified sample.
+    ClockSnapshot {
+        /// Original raw snapshot and transport ingress, or local decoding error.
+        report: Result<ReceivedSnapshot, clock_telemetry::Error>,
+        /// Transmit pipe to poll after delivery.
+        poll_tx_pipe: u8,
+    },
     /// Raw HTT payload extent within the returned packet.
     RawHtt(Extent),
     /// Frame consumed without further protocol dispatch.
@@ -191,10 +214,7 @@ impl Event {
             } => Self::Service {
                 endpoint,
                 service,
-                payload: Extent {
-                    start: 8,
-                    len: payload.len(),
-                },
+                payload: Extent::from_payload(8, payload),
                 poll_tx_pipe,
             },
             Inbound::Regulatory {
@@ -203,10 +223,7 @@ impl Event {
                 poll_tx_pipe,
             } => Self::Regulatory {
                 notice,
-                payload: Extent {
-                    start: 8,
-                    len: payload.len(),
-                },
+                payload: Extent::from_payload(8, payload),
                 poll_tx_pipe,
             },
             Inbound::Radar {
@@ -237,10 +254,7 @@ impl Event {
             } => Self::ManagementRx {
                 radio,
                 metadata: received.metadata(),
-                frame: Extent {
-                    start: 8 + received.offset(),
-                    len: received.bytes().len(),
-                },
+                frame: Extent::from_payload(8 + received.offset(), received.bytes()),
                 poll_tx_pipe,
             },
             Inbound::ManagementTx {
@@ -271,10 +285,21 @@ impl Event {
                 receipt,
                 poll_tx_pipe,
             },
-            Inbound::RawHtt(payload) => Self::RawHtt(Extent {
-                start: 0,
-                len: payload.len(),
-            }),
+            Inbound::MloOffset {
+                report,
+                poll_tx_pipe,
+            } => Self::MloOffset {
+                report,
+                poll_tx_pipe,
+            },
+            Inbound::ClockSnapshot {
+                report,
+                poll_tx_pipe,
+            } => Self::ClockSnapshot {
+                report,
+                poll_tx_pipe,
+            },
+            Inbound::RawHtt(payload) => Self::RawHtt(Extent::from_payload(0, payload)),
             Inbound::Control(control) => Self::from_control(control),
             Inbound::Discard => Self::Discard,
         }
@@ -287,10 +312,7 @@ impl Event {
             htc::Control::Wakeup => Self::Control(Control::Wakeup),
             htc::Control::Unknown { id, body } => Self::Control(Control::Unknown {
                 id,
-                body: Extent {
-                    start: 12,
-                    len: body.len(),
-                },
+                body: Extent::from_payload(12, body),
             }),
             // Ready and Connect are handled by the transport itself.
             htc::Control::Ready(_) | htc::Control::Connect(_) => Self::Discard,

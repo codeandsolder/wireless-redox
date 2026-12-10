@@ -1,0 +1,449 @@
+# Qualcomm timing ingress and physical qualification (#224)
+
+## Current software checkpoint
+
+Campaign main 7460beb70d92f41d66d0cf1b2eaf9a70001a2556; tested
+candidate 3510e97e1322541e6603c65a086969b33733e41e. This integrates the
+independent #318 decoder and shared clock conversion without introducing
+a second transport or estimator.
+
+* Both raw CE5 HTT and negotiated HTC HTT classify 0x28 in the original
+  Transport receive owner. HTC credits and the negotiated TX polling pipe
+  remain independent of successful timing payload decoding. The adapter
+  dispatches an owned MloOffset event; malformed optional telemetry is
+  informational, not a firmware recovery trigger.
+* ReceivedOffset carries the actual boot and, after acknowledgement, its
+  physical radio. Unacknowledged observations remain boot-only diagnostics.
+  Radio identity survives unrelated outstanding commands. Binding rejects
+  boot-only, stale, foreign or mismatched radio/chip/frequency evidence.
+* PacketEvidence retains the exact originating descriptor format and raw
+  timestamp: monitor start/TSFT (64 bits), TQM completion (19 bits), and TQM
+  rate TSF (32 bits). Qualification requires valid original fields,
+  matching counter bits, boot/radio/domain and explicit reference point.
+  Truncated counters need an independently qualified extension. No host
+  clock substitution or invented packet boundary.
+
+Pinned nightly through managed sccache: 119 tests passed (1 library, 104
+CE owner, 7 clock telemetry, 7 HTT); strict focused Clippy passed. These
+are synthetic behavioral checks, not physical producer qualification.
+
+## Exact deployed stock consumer
+
+Read-only observations on Wave7, 2026-12-10, kernel 6.18.64, boot
+b916552d-0815-4b7b-b39b-0a49020f2117. The existing MLO AP had 2412 and
+5975 MHz links. Wireless configuration SHA-256
+063f67239835cc23eec6dac8202138c6f3ff53488e939b0a9c9805d6b2635671.
+Both read-only leases were released. No usable /sys/class/ptp or dynamic
+kprobe event interface was present. The original HTT handler was
+ftrace-filterable.
+
+The independently captured deployed stock ath12k.ko from #259, SHA-256
+0305f554c045bdb7df6caf0fd8e978744bc719617d4966b7caeb6c0bf9313d30,
+is retained at Asus:
+/home/jan/build/wireless-redox/quality/physical-qualification-20261206/wave7-ppdu-259-20261210/stock-ath12k.ko
+
+Reproduce: llvm-objdump -dr --start-address=0x3c940 --stop-address=0x3c9f8
+on that ELF. The 0x28 comparison is at 0x3c954; pdev extraction
+(bits 8:9) at 0x3c95c; relocation to ath12k_mac_get_ar_by_pdev_id
+at 0x3c960. Lookup is within the original base owner. Payload words
+at offsets 0,4,8,16,12,20,24,28 are stored into pdev offsets
+0x408..0x424 in order. This establishes the consumer's high-before-low interpretation,
+as in the packed declaration in pinned backports-7.2. **The actual
+WBE producer uses the opposite ordering for the observed timing
+reports; see the independent raw-beacon experiment below.** The
+consumer alone does not establish producer semantics or precision.
+
+## Physical acceptance remains gated
+
+Reuse #259's original HTT observer instead of another ftrace module.
+Handoff: https://github.com/codeandsolder/wireless-redox/issues/259#issuecomment-7585654682 .
+#259 physically qualified 334 PPDU reports from both radios, not 0x28
+timing reports. Requested generalized filter and preservation of original
+boot/chip/arrival boottime, subject to hardware lease and baseline priority.
+
+Production composition handoff:
+https://github.com/codeandsolder/wireless-redox/issues/355#issuecomment-7585470039 .
+The protocol consumer must handle MloOffset as optional informational
+telemetry and retain original evidence in its own existing owner, including
+the merge with the independently developed PPDU event. Do not recover
+firmware merely because timing telemetry is absent or malformed.
+
+After #311: capture actual 0x28 on both native radios; compare simultaneous
+global/TSF references, measure sign, offset direction, frequency, wrap,
+subclock offset, compensation cadence/application, uncertainty, and reset
+incarnations. Qualify packet reference points and counter extension against
+the same physical clock owner. The independent WMI 0x5012/0x5005 evidence
+is useful for cross-checking, but auto low-word-only reports are not
+full timestamps. No calibrated mapping, native physical acceptance or PHC
+is asserted until these observations pass. Publication remains behind
+the coordinator's #311 gate.
+
+## Owned WMI snapshot path and observer preparation — 2026-12-10
+
+Candidate 4aa26912e80377be874bb1c9f8cbf56b0e6b2ed3 integrates the
+independently recovered WMI 0x5005 event, fixed TLV 0x18b (56-byte
+payload). Explicit mode carries full 64-bit TSF and QTimer; automatic
+mode carries only low 32-bit words. Nonzero automatic high words or an
+unknown mode leave interpretation unavailable, without losing original
+words, selectors or header. TQM and hardware-state words remain raw.
+The source evidence, including service 372 and 0x5012 action 4, is at
+https://app.notion.com/p/42df74be902081d59bece2666566ad71 .
+No command issuance or request/response association is inferred.
+The selected WMI endpoint and acknowledged radio establish origin;
+early or other-endpoint reports are boot-only. HTC credit processing
+and unrelated control transactions remain independent.
+Production handoff: https://github.com/codeandsolder/wireless-redox/issues/355#issuecomment-7586450475 .
+
+All 124 focused host tests passed (1 library, 106 CE owner, 10 clock
+telemetry, 7 HTT). Both exact-kernel AArch64 objects compiled on the
+managed toolchain. Stack scanning found only the same baseline violations:
+UL OFDMA prepare 2272, arm 3152, reserve 2112 bytes; RX skb admit_packets
+2208 bytes. No new violation. Reports:
+https://github.com/codeandsolder/wireless-redox/issues/252#issuecomment-7586288124
+and https://github.com/codeandsolder/wireless-redox/issues/357#issuecomment-7586449668 .
+
+The #259 exact-stock observer from 0c3dc5f05ce4bd13cd7ea9713791cd0cd324f371
+was reused outside the worktree, preserving original code and format.
+Original source SHA-256 45aa9f1aeef14b4c0d7a0dfcfca04942d9854e29649be3f450aab44fde3f27ae.
+Add MLO_OFFSET_MESSAGE=0x28 alongside PPDU_MESSAGE; accept either;
+apply the 16-byte minimum only to PPDU, retaining short timing
+reports, with the original upper bound and ownership checks unchanged.
+Extended source SHA-256 daadf1db37528f5d7c37f81676d1dd0c20971f4d44cee3e5ec228fa68162069c.
+Built with OpenWrt GCC 14.4.0 toolchain-c0e63334e4 against stock
+6.18.64 Module.symvers SHA-256
+deb03395fd135a8bc0327ab85b73c9c7886a3a33fcb9fcaed51ac5530a20814b.
+Verified transfer to Asus:
+ /home/jan/build/wireless-redox/quality/physical-qualification-20261206/wave7-clock-224-20261210/observer.ko
+SHA-256 bb0695462cb615641f80f47c45e15c13e4fec680981206ee5c6ec3efcf559aec.
+Handoff https://github.com/codeandsolder/wireless-redox/issues/259#issuecomment-7586633883 .
+The extended module has not been loaded. Fresh exact FIT, export,
+layout and live-symbol preflight under the Wave7 lease is mandatory.
+At 13:01 UTC the device was reserved by #354 with #271 queued.
+
+
+## Physical producer and independent beacon qualification — 2026-12-10
+
+### Current conclusion (supersedes the consumer-only ordering assumption)
+
+The exact deployed WBE producer emits the observed 0x28 integer offset
+LOW word then HIGH word. For IPQ5332 on this stock boot the offset is a
+positive local TSF minus WLAN global displacement of 1,475,309,339,838 us.
+The independent QCN6432 PPDU start field already equals its transmitted
+beacon TSF: do not add the IPQ offset to it. Do not equate the separate
+32-bit PPDU report-header timestamp with either full start field.
+
+The binding now fixes OffsetFormat { order, encoding, sense } for the
+exact firmware boot and clock pair. Raw offset words are retained;
+offset_us_bits requires explicit order. Correction/uncertainty are
+per-observation, independent of the producer format. No compatibility
+default and no format guessing. Signedness for negative reports,
+fractional offset clocks, compensation, RF reference-point precision
+and reset/rebinding qualification remain unresolved.
+
+### Receipts and observations
+
+Scoped Asus receipt root:
+ /home/jan/build/wireless-redox/quality/physical-qualification-20261206/wave7-clock-224-20261210
+
+Exact observer bb0695462cb615641f80f47c45e15c13e4fec680981206ee5c6ec3efcf559aec
+passed fresh FIT, module ABI, exports and live-symbol checks; Wave7 boot
+b916552d-0815-4b7b-b39b-0a49020f2117. The first two 10-second captures
+(passive-10s/reports.bin SHA-256
+d7a05b645f0be0864b7e25f502ecc74c09aa97815da85ba2fb10cf731a805c73;
+passive-repeat/reports.bin
+fc08d8719a7a64a0d87ecef6e4fb41d2b78b80b60e27af7e2ac9245e8aad5844)
+contain 613 reports, 593 PPDU plus 20 exact 32-byte timing reports
+from IPQ5332 only, all loss counters zero. Both members produced PPDU.
+PDEV mask 1/chip 0/MAC 160 MHz, constant words 3..7
+[0x7f4a04be, 0x157, 83, 0, 0]. Global sync increased 136,005,243 us
+over arrival delta 136,005,244,524 ns (apparent rate -0.0112 ppm;
+not a calibrated host cross-timestamp). Ten reports in each window.
+No QCN 0x28 in these windows is not proof of absent capability.
+
+Initial Wyse passive scan needed temporary NM management suspension
+because managed scans returned EBUSY. The unprivileged NM request
+failed; the authorized sudo NM command succeeded, with restoration.
+A fresh 2412 MHz scan showed a plausible TSF magnitude, but subsequent
+dual-band scans demonstrated stale TSF despite advancing BSS last-seen.
+Do not use cached scan TSF for exact correlation.
+
+### Raw beacon experiment (decisive evidence)
+
+Wave7 + Wyse lease 3MSj0xuQ, original stock observer and temporary
+passive monitor on disconnected Wyse; no AP configuration change.
+Both original device boot IDs unchanged, Wyse boot
+0ce82a44-d3c4-4309-bc87-4470ee15b528. Observer unloaded, temporary monitor
+and remote scratch removed, original NM-managed/disconnected interface
+restored, wired management intact. NM's ephemeral scan/P2P MAC may
+change normally; no profile change. All leases released.
+
+beacon-monitor/htt/reports.bin SHA-256
+d9ee8e56b36ab90666049b77591e1eabae6f61bd23d7719a85c1847e6045433e:
+388 total, 378 PPDU plus 10 timing (all IPQ), zero unknown sources,
+rejections, capacity losses or binding changes.
+beacon-monitor/wyse-frames.txt SHA-256
+bc36440b82133c98a285e16b76f016436004cb05dec4f87d526be40697ec1cd3:
+30 original 2412 MHz and 29 original 5975 MHz beacon fixed prefixes.
+Capture helper beacon-witness.rs SHA-256
+37b876855cb4f341a8498debf63d07d01ef465ac85d29a5fbf067f1546aab6f8,
+built using pinned managed sccache; source + scripts retained in
+receipt root. No payload or unrelated BSS capture retained.
+
+Offline replay: cd beacon-monitor; uv run --no-project python
+verify-beacon-clock.py (script SHA-256
+32a773912af3540b1623464905994d7047f8cc73892c189b6523cb37c0d4120e).
+Complete stream validated, unique exact matches by original member,
+frequency, WBE tag 1 frame control 0x0080, tag 0 embedded PPDU ID and
+full 64-bit start (low at payload+28, high at +52).
+195 candidate beacon PPDUs; all 59 received frames uniquely match
+distinct reports, no nearest-neighbor tolerance.
+
+| Radio | Matching relationship | Exact unique pairs |
+| --- | --- | --- |
+| IPQ5332 2412 | beacon TSF = start64 + 1475309339838 us | 30/30 |
+| QCN6432 5975 | beacon TSF = start64 | 29/29 |
+
+First timing record byte 5320, arrival 21739621242907 ns, raw global
+2119756818; SHA256 4becad3d1e94e6623371011876f590b68f35858971f85acd19091cbafb78f6bb.
+First IPQ match: PPDU192 byte 6712 (392 bytes), start 2119908167,
+beacon TSF 1477429248005, SHA256
+56af99ca4e1c00b2f1dbe7bbce8047d3f77c919e8d2461c93cb2b32039874fac.
+First QCN: PPDU2097374 byte 40444 (392 bytes), start and beacon TSF
+1477432729604, SHA256
+8ced08e4249507bbc66fec227dba266f9d298bcb16d2d920b83f281a0d0b2d2f.
+Original fixed beacon prefixes and HTT report in regression tests.
+Replay result SHA-256 4f4961b10def27e17d7aead28c8487c36f7ccefa79c6418c452832d65e6e4c40.
+
+Independent coarse router-minus-Wyse boottime interval
+[20567.420,20568.290] s; 59/59 raw beacon observations compatible
+with low-first positive displacement at that coarse bracket. Exact
+PPDU/beacon match uses no host timestamp or fitted tolerance; it
+qualifies integer timestamp relationship for those beacon producers
+on this boot, not sub-microsecond accuracy, arbitrary data-frame
+boundaries, independent QCN HTT offset support or native driver.
+
+### Integration and checks
+
+Code checkpoint 6fcae232846239ca8b0c45b7480095ccf2cb97e6.
+126 focused tests passed (1 library, 106 CE owner, 12 clock, 7 HTT),
+strict focused Clippy passed. One additional test of original HTT and
+both original beacon prefixes passed and strict clock-test Clippy
+passed; aggregate 127 behavior checks. Actual AArch64 crate and adapter
+compiled at 6fcae232; exactly the same four pre-existing stack
+violations already reported to #252/#357, no new violation.
+#259 handoff https://github.com/codeandsolder/wireless-redox/issues/259#issuecomment-7588010640 ;
+#355 https://github.com/codeandsolder/wireless-redox/issues/355#issuecomment-7588011442 ;
+#342 https://github.com/codeandsolder/wireless-redox/issues/342#issuecomment-7588012501 .
+Integrate WBE PPDU full-start evidence with original per-member owner
+after #259 composition, no duplicate parser. Native #311 gate
+remains; direct native timing, QTimer/TQM snapshot service admission,
+negative/wrap/reset behavior, fractional offset and actual RX/data TX
+boundary and uncertainty remain to be demonstrated before PHC exposure.
+
+### Separate report-header timestamp
+
+The same capture has 97 IPQ and 98 QCN full common beacon reports.
+Subtract the member-qualified local TSF start from the original
+32-bit report-header timestamp modulo 2^32:
+- IPQ: 811..991 us (median 876), FES 559 us, PHY TX 546 us.
+- QCN: 788..892 us (median 833), FES 521 us, PHY TX 508 us.
+
+All deltas are after the reported FES, with variable residuals.
+The header is compatible with a low-32 local TSF report-time
+observation on both chips, not the original PPDU start or a fixed
+RF-end correction. Its precise reference remains unqualified.
+Handoff https://github.com/codeandsolder/wireless-redox/issues/259#issuecomment-7588227490 .
+
+### Producer instruction qualification and explicit snapshot admission
+
+All four recovered original producers (WBE 1.4 IPQ/QCN and OEM
+stock067 IPQ/QCN) encode the frequency in the high 16 bits, not
+bits 13..28 of the packed host declaration. The observed header
+0x00a00128 therefore reports 160 MHz, not 1280 MHz.
+WBE IPQ sender b010afb8..b010afe8 and QCN d0126474..d01264a4
+shift 0x100 by the local index, OR chip shifted by 10, and OR the
+HAL MAC table entry +0x3c shifted by 16. Stock IPQ
+b0107a38..b0107ab8 and QCN d01273d8..d0127458 independently do
+the same, checking the local index <=1, chip <=3 and frequency
+<=0xffff. WBE IPQ HAL initializer b0074ce0 writes 0xa0 to +0x3c;
+QCN d007bc70 writes 0xf0. QCN dynamic setter d007be78..d007bebc
+computes 160+80*index for indices 0..2. The QCN active frequency
+has not been observed through 0x28. Treat the one-hot HTT mask as
+independent from the acknowledged WMI PDEV identity.
+
+WBE IPQ sender b010b00c/b010b018 writes the offset low then high
+from context +0/+4. QCN d01264c8/d01264d4 agrees. Offset clocks
+come from unsigned halfword context +8 (MAC base+0x212f8 read at
+b006d440, then truncated to 16 bits). Compensation microseconds
+are a signed halfword (+0x20): b010adf8..b010ae04 explicitly
+selects +1/-1 according to drift sign, and b010ae0c zeros +0x22.
+The signed clock field is packed to ten bits at b010b02c..b010b040;
+its physical sign semantics are not yet established. The period is
+serialized as the full software word (+0xc), b010b050..b010b054;
+the hardware write b006d4f8..b006d518 inserts only the low 22 bits.
+Retain both the raw word and register projection. The captured 83
+clock ticks at 160 MHz would represent 518.75 ns if they are applied
+at that reported rate; their actual application and measurement
+uncertainty remain unqualified. No automatic fractional correction.
+
+Original disassembly receipt root (Acer):
+/home/jan/firmware/wave7/research/20261202-full-firmware-ghidra/metadata
+Files wbe14-pd1-llvm-disassembly.txt, wbe14-pd2-llvm-disassembly.txt,
+pd1-llvm-disassembly.txt, pd2-llvm-disassembly.txt.
+WBE image q6_fw1.b02 SHA256
+e6393d201ab084f11bb891efe558e6431d50bdc259b9e8c1b22e54323c0f1f3c;
+q6_fw2.b02 SHA256
+5048f644f4c8a7aae0ff24ab362ceb86ede2cd9fd12a813cb6ebbbb4540d0fd1.
+
+Explicit WMI action 4 (command 0x5012, TLV 0x18a) now uses the
+existing transport and CE credit reservation/publication path.
+Original service bit 372, ready physical radio, exact VDEV incarnation
+in Started/Up and no transition are required both at preparation and
+publication. Raw generic send cannot bypass admission. No pending
+exclusive response lane: the event 0x5005 is an independently owned
+observation, not a completion receipt. Native physical service
+admission and actual captured snapshot remain outstanding.
+
+Final validation at 6b080cc7: 130 focused behavior checks (1 library,
+108 CE owner, 14 clock telemetry, 7 HTT), strict Clippy passes on
+all four targets. Actual AArch64 at f7fcce17 (subsequent change
+test-only): 764 crate and 1178 adapter functions, exactly the four
+existing stack violations, no new violation. Binding::observe 256 B,
+Transport::check_snapshot_target 528 B,
+Transport::prepare_clock_snapshot 128 B.
+
+## 2026-12-10 — independent completion ring and coarse counter qualification
+
+Reuse #259 simultaneous original HTT and WBM receipt:
+wave7-ppdu-259-20261210/wbm-traffic/traffic/capture/reports.bin,
+SHA256 47dc5a40e90d5e4d5e7c47f06ce02fd2a6ef22e3f7d6cb6cf1bb98ae47f90d85.
+621 records; 50 valid TQM status observations, each with a unique
+low24 PPDU common candidate in this bounded capture. All 50
+came from QCN6432 physical ring128; 37 candidates are QCN and
+13 IPQ. Ring and transmitting radio cannot be conflated. No
+historical packet ownership or full-ID wrap witness is inferred.
+
+Offline independent replay in the existing #224 receipt directory:
+completion-replay/replay.py SHA256
+99679650730331c660390c778d90df5bc26ee4b4742b0f309509ab3d46b05254;
+completion-replay/replay.txt SHA256
+8c14981d2633f35441d87bce57a59109c8dc5a7948a990d2f15f74145b49a439.
+Original status field 19-bit coarse counter advances 9525 counts
+over 9753484 us of WBM rate TSF and 9753487797 ns of host arrival.
+Apparent rate 1023.98782 us/count; consistent with nominal 1024 us
+per count (976.5625 Hz), not 1 us or 1000 us. Nominal wrap period
+536870912 us. The 19-bit counter minus floor(rate TSF/1024),
+modulo 2^19, is 140349 or 140350 for 42/50; the remaining eight
+are earlier by 2..29 counts relative to 140350. Therefore do not
+assume the two fields sample the same event or same epoch. Maximum
+adjacent rate-TSF delta versus host arrival delta discrepancy 83708 ns.
+
+QCN rate TSF minus common start = 169 us in all 37 candidates;
+PHY durations 94/98 us and FES 288/292 us. The rate field is not
+the common start or FES end. IPQ difference modulo32 is
+1669808258 for 12/13 and 1669808190 once; previous physical
+offset cannot be reused across stock driver rebind/firmware epochs.
+Need contemporaneous 0x28 and WBM/PPDU capture to distinguish
+member clock versus ring clock and qualify reference instant.
+
+API now retains CompletionRing (validated TX destination from
+the original hardware inventory, physical ID and boot), distinct
+from PacketSource::Radio. CompletionObservation::qualify applies
+to a single original ring observation with independently qualified
+domain, field, extended raw count and exact coordinate scale.
+No ring-wide assumption or promotion to a PacketTimestamp. A
+radio-local PacketBinding rejects TQM fields. CounterCoordinate
+represents non-integer hardware frequencies exactly in an integer-Hz
+shared coordinate: 1024 ticks/count in a 1 MHz domain for the
+observed nominal coarse rate, without rounding 976.5625 Hz.
+The scale is independently qualified, not a physical rate default;
+changing it requires a new qualified counter/clock incarnation.
+Checked multiplication rejects overflow, original raw low bits
+checked before scaling, scaled anchor and clock checked separately.
+Synthetic 19-bit rollover checks exact 1024000 ns increments,
+both original status fixtures retain raw fields/ring, and foreign
+boot/ring/field/clock, invalid detail/rate, overflow are rejected.
+18 focused clock tests and strict Clippy passed at 7fd92973.
+No new physical capture or hardware mutation in this pass.
+Actual AArch64 at 7fd92973: both objects compiled, 766 crate
+functions and 1178 adapter functions; unchanged four existing
+stack violations, no new violation. CompletionRing::new 16 B,
+CompletionObservation::qualify 176 B, PacketBinding::new 288 B,
+PacketBinding::qualify 368 B.
+
+Full focused regression at 592269c8: 134 passed (1 library,
+108 CE owner, 18 clock telemetry, 7 HTT). No PR open.
+A simultaneous stock observer for HTT 0x28/0x1d and WBM was
+prepared from #259 checkpoint 379ddd1: only extend the HTT filter
+and permit short 0x28 records for validation. Exact archived stock
+kernel Kbuild 6.18.64, Module.symvers SHA256
+deb03395fd135a8bc0327ab85b73c9c7886a3a33fcb9fcaed51ac5530a20814b;
+OpenWrt GCC 14.4.0 toolchain-c0e63334e4 through managed sccache,
+-Werror=frame-larger-than=2048, build passed.
+Receipt root wave7-clock-224-20261210/combined-capture:
+source SHA256 f7429e2b586575475e832d2f88073275b80e9ce5e8e8a12f9ed240a1a06b60d5,
+module SHA256 2cc7c343cd7cc35f578bc937614c969e51b9b8b07f87c761b299b186a1df493a.
+Exact #259 capture harness retained, with a distinct temporary
+Wyse connection name. Fresh live ABI and stock FIT preflight required
+under lease before any module load. Acquisition raced with #404
+explicit-port negative-control lease on Wave7; canceled queued
+request so critical cold-boot qualification proceeds. No module
+loaded and no hardware changed. Removed regenerable build outputs;
+retained one exact observer candidate and its source for the next
+qualified window.
+
+## 2026-12-10 — snapshot freshness and paired clock admission
+
+The four firmware producers disprove any inference of a joint capture from
+mode 0 alone. Stock PD1 b0297c84..b0297d0c, PD2
+d02baebc..d02baf48; WBE1.4 PD1 b02abdf0..b02abe84,
+PD2 d02cb238..d02cb2d0 (archived exact disassemblies on Acer,
+20261202-full-firmware-ghidra/metadata). Action 3 stores only the
+TSF pair at cache+0, then jumps to the same explicit emitter.
+Action 4 stores TSF at cache+0, QTimer at +8, and TQM at +16.
+When the VDEV active bit (halfword+0x1a bit0) is clear, action 4
+uses a zero TSF while still refreshing QTimer/TQM. Neither action
+is echoed in the event. In all four action-4 paths TQM is a single
+32-bit register read zero-extended into the two wire words
+(0xe5a3c4c4 PD1; gp-relative hardware base +0xa3c4c4 PD2).
+The raw hardware state is read at emission rather than with the
+cached counter pair: stock PD2 d02bafbc..d02bafd8 calculates
+~register & 1 at base+0xb42078. It is not a joint validity proof.
+
+Stock PD2 QTimer getter d0344150 reads c31:30 then invokes a
+platform callback (table+0x30); WBE1.4 PD2 d0356ff4 and PD1
+b0331ee4 read c31:30 and use a cached fixed-point multiplier.
+WBE PD2 multiplier setup d0356f5c..d0356ff0 reads a platform
+frequency callback (+0x28), invokes unsigned 64-bit division
+d0368d60 with numerator 500000*2^32 (microsecond branch) or
+500*2^32 (other branch) and the returned frequency, then caches
+the result. The sample path performs the multiplication/shift
+by 31. This supports a scaled time representation rather than
+assuming raw 19.2-MHz ticks. The actual callback rate, runtime
+scale and capture skew remain to be measured; do not hardcode
+either Hz or 1 MHz from this static result. The identical
+TQM register is explicitly shifted right 10 for local-frame
+metadata on WBE PD2 d0170060..d017006c and PD1 b01552e0..b01552ec,
+consistent with the prior coarse 1024-us evidence, but not a
+proof of the WBM hardware completion field's phase.
+
+SnapshotBinding fixes the original radio boot, negotiated WMI
+endpoint and raw VDEV/TSF/MAC selectors, independently qualified
+TSF/QTimer domains, and exact QTimer scale for the incarnation.
+SnapshotMeasurement requires externally established freshness
+of both fields and capture-time uncertainty intervals. It
+preserves the original full 64-bit explicit coordinates, or
+checks both independently extended automatic low words; no
+extension from a zero high word or stale cached value is inferred.
+Unknown/malformed modes, stale/boot-only origin, wrong endpoint
+or selector, mismatched domain/scale/anchor and reused clock
+identity are rejected. Result retains original ReceivedSnapshot,
+Pair and measurement, never a request receipt or packet owner.
+This is the checked conversion of already-qualified evidence,
+not a new source of physical qualification.
+
+Validation at d8952a78: 140 focused checks (1 library, 108 CE owner,
+24 clock telemetry, 7 HTT), strict Clippy on all four targets passed.
+Both AArch64 objects compiled: 768 crate and 1178 adapter functions,
+the same four existing stack violations and no new ones.
+SnapshotBinding::observe 432 B; validate_snapshot_counter 80 B.

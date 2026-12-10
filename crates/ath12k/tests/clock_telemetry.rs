@@ -3,13 +3,20 @@
 use core::num::{NonZeroU16, NonZeroU64};
 use wireless_ath12k::{
     clock_telemetry::{
-        Binding, Error, Interpretation, MloOffset, OffsetEncoding, OffsetSense, PacketBinding,
-        Selector,
+        Binding, CompletionObservation, CompletionRing, Correction, CounterCoordinate, Error,
+        MloOffset, OffsetEncoding, OffsetFormat, OffsetSense, OffsetWordOrder, Origin,
+        PacketBinding, PacketEvidence, PacketField, PacketSource, ReceivedOffset, ReceivedSnapshot,
+        Selector, Snapshot, SnapshotBinding, SnapshotCounters, SnapshotMeasurement, SnapshotMode,
+        SnapshotRoute,
     },
+    htc::Endpoint,
+    htt,
+    monitor_telemetry::{Common, Report, Start, Timing, USERS, User},
     transport::{BootIdentity, Radio as Ingress},
+    wbm::Completion,
 };
 use wireless_mac80211::{
-    clock_correlation::{Boundary, Class, CrossTime, Direction, Domain, Radio},
+    clock_correlation::{Boundary, Class, CrossTime, Direction, Domain, Radio, Sample},
     telemetry::{Clock, Stamp},
 };
 
@@ -19,10 +26,10 @@ fn checked<T, E: core::fmt::Debug>(result: Result<T, E>) -> TestResult<T> {
     result.map_err(|error| format!("{error:?}"))
 }
 
-// Independent byte fixture: pdev 2, chip 5, MAC 320 MHz, reserved bits set.
+// Independent byte fixture: pdev mask 2, chip 5, MAC 320 MHz, reserved bits set.
 // The offset is -5 us only under the explicitly selected signed interpretation.
 const REPORT: [u8; 32] = [
-    0x28, 0x16, 0x28, 0xa0, 0x03, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xfb, 0xff, 0xff,
+    0x28, 0xf6, 0x40, 0x01, 0x03, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xfb, 0xff, 0xff,
     0xff, 0xef, 0xbe, 0xad, 0xde, 0x34, 0x12, 0xab, 0xfe, 0x67, 0x45, 0xe3, 0xff,
 ];
 
@@ -39,7 +46,7 @@ const fn ingress() -> Ingress {
             device: nz(1),
             generation: nz(2),
         },
-        firmware_pdev: 2,
+        firmware_pdev: 42,
     }
 }
 
@@ -72,6 +79,13 @@ const fn domains() -> (Domain, Domain) {
     )
 }
 
+const fn selector() -> Selector {
+    Selector {
+        pdev_mask: 2,
+        chip: 5,
+    }
+}
+
 const fn frequency() -> NonZeroU16 {
     match NonZeroU16::new(320) {
         Some(value) => value,
@@ -79,22 +93,33 @@ const fn frequency() -> NonZeroU16 {
     }
 }
 
-fn binding() -> TestResult<Binding> {
+const fn format() -> OffsetFormat {
+    OffsetFormat {
+        order: OffsetWordOrder::HighThenLow,
+        encoding: OffsetEncoding::TwosComplement,
+        sense: OffsetSense::LocalMinusGlobal,
+    }
+}
+
+fn binding_with(format: OffsetFormat) -> TestResult<Binding> {
     let (global, local) = domains();
     checked(Binding::new(
         ingress(),
-        5,
+        selector(),
         frequency(),
         radio(),
         global,
         local,
+        format,
     ))
 }
 
-const fn interpretation() -> Interpretation {
-    Interpretation {
-        encoding: OffsetEncoding::TwosComplement,
-        sense: OffsetSense::LocalMinusGlobal,
+fn binding() -> TestResult<Binding> {
+    binding_with(format())
+}
+
+const fn correction() -> Correction {
+    Correction {
         adjustment_ns: 125,
         uncertainty_ns: 375,
     }
@@ -103,16 +128,25 @@ const fn interpretation() -> Interpretation {
 #[test]
 fn exact_wire_order_and_raw_fields() -> TestResult {
     let report = checked(MloOffset::parse(&REPORT))?;
-    assert_eq!(report.selector(), Selector { pdev: 2, chip: 5 });
+    assert_eq!(report.selector(), selector());
     assert_eq!(report.mac_frequency_mhz(), 320);
     assert_eq!(report.sync_global_us(), 3);
-    assert_eq!(report.offset_us_bits(), u64::MAX - 4);
+    assert_eq!(
+        report.offset_us_bits(OffsetWordOrder::HighThenLow),
+        u64::MAX - 4
+    );
     assert_eq!(report.offset_clocks_bits(), 0xdead_beef);
     assert_eq!(report.compensation_us_bits(), 0x1234);
     assert_eq!(report.compensation_clocks_bits(), 0x2ab);
-    assert_eq!(report.compensation_timer(), 0x23_4567);
-    assert_eq!(report.words()[0], 0xa028_1628);
+    assert_eq!(report.compensation_timer_bits(), 0xffe3_4567);
+    assert_eq!(report.compensation_timer_register_bits(), 0x23_4567);
+    assert_eq!(report.compensation_us(), 0x1234);
+    assert_eq!(report.words()[0], 0x0140_f628);
     assert_eq!(report.words()[6..], [0xfeab_1234, 0xffe3_4567]);
+
+    let mut negative = REPORT;
+    negative[24..26].copy_from_slice(&[0xff, 0xff]);
+    assert_eq!(checked(MloOffset::parse(&negative))?.compensation_us(), -1);
 
     let mut bytes = REPORT;
     bytes[4..20].copy_from_slice(&[
@@ -121,7 +155,10 @@ fn exact_wire_order_and_raw_fields() -> TestResult {
     ]);
     let report = checked(MloOffset::parse(&bytes))?;
     assert_eq!(report.sync_global_us(), 0x90ab_cdef_1234_5678);
-    assert_eq!(report.offset_us_bits(), 0x0123_4567_89ab_cdef);
+    assert_eq!(
+        report.offset_us_bits(OffsetWordOrder::HighThenLow),
+        0x0123_4567_89ab_cdef
+    );
     Ok(())
 }
 
@@ -138,23 +175,47 @@ fn malformed_messages_and_unqualified_identity() -> TestResult {
     assert_eq!(MloOffset::parse(&bytes), Err(Error::Message));
 
     let b = binding()?;
-    for (index, bit) in [(1, 1), (1, 4), (1, 0x20), (2, 1)] {
+    for (index, bit) in [(1, 1), (1, 4), (2, 1), (3, 1)] {
         let mut bytes = REPORT;
         bytes[index] ^= bit;
         let report = checked(MloOffset::parse(&bytes))?;
         assert_eq!(
-            b.observe(ingress(), report, interpretation()),
+            b.observe(
+                ReceivedOffset::new(Origin::Radio(ingress()), report),
+                correction()
+            ),
             Err(Error::Identity)
         );
     }
+    let mut reserved = REPORT;
+    reserved[1] ^= 0xe0;
+    checked(b.observe(
+        ReceivedOffset::new(
+            Origin::Radio(ingress()),
+            checked(MloOffset::parse(&reserved))?,
+        ),
+        correction(),
+    ))?;
+    let foreign = Ingress {
+        firmware_pdev: 43,
+        ..ingress()
+    };
+    assert_eq!(
+        b.observe(
+            ReceivedOffset::new(Origin::Radio(foreign), checked(MloOffset::parse(&REPORT))?),
+            correction()
+        ),
+        Err(Error::Identity)
+    );
     let mut zero_frequency = REPORT;
-    zero_frequency[1] &= 0x1f;
-    zero_frequency[2] = 0;
-    zero_frequency[3] &= 0xe0;
+    zero_frequency[2..4].fill(0);
     let report = checked(MloOffset::parse(&zero_frequency))?;
     assert_eq!(report.mac_frequency_mhz(), 0);
     assert_eq!(
-        b.observe(ingress(), report, interpretation()),
+        b.observe(
+            ReceivedOffset::new(Origin::Radio(ingress()), report),
+            correction()
+        ),
         Err(Error::Identity)
     );
     let stale = Ingress {
@@ -165,7 +226,10 @@ fn malformed_messages_and_unqualified_identity() -> TestResult {
         ..ingress()
     };
     assert_eq!(
-        b.observe(stale, checked(MloOffset::parse(&REPORT))?, interpretation()),
+        b.observe(
+            ReceivedOffset::new(Origin::Radio(stale), checked(MloOffset::parse(&REPORT))?),
+            correction()
+        ),
         Err(Error::Identity)
     );
     Ok(())
@@ -174,8 +238,12 @@ fn malformed_messages_and_unqualified_identity() -> TestResult {
 #[test]
 fn qualified_signed_offset_wrap_and_error_bounds() -> TestResult {
     let report = checked(MloOffset::parse(&REPORT))?;
-    let observation = checked(binding()?.observe(ingress(), report, interpretation()))?;
+    let observation = checked(binding()?.observe(
+        ReceivedOffset::new(Origin::Radio(ingress()), report),
+        correction(),
+    ))?;
     assert_eq!(observation.report, report);
+    assert_eq!(observation.format, format());
     assert_eq!(observation.ingress, ingress());
     assert_eq!(observation.pair.source(), domains().0);
     assert_eq!(observation.pair.target(), domains().1);
@@ -186,18 +254,25 @@ fn qualified_signed_offset_wrap_and_error_bounds() -> TestResult {
     let bounds = checked(observation.sample.target.tick_bounds())?;
     assert_eq!(bounds.map(|stamp| stamp.ticks), [u64::MAX - 2, u64::MAX]);
 
-    let inverse = Interpretation {
+    let inverse = OffsetFormat {
         sense: OffsetSense::GlobalMinusLocal,
-        ..interpretation()
+        ..format()
     };
-    let observation = checked(binding()?.observe(ingress(), report, inverse))?;
+    let observation = checked(binding_with(inverse)?.observe(
+        ReceivedOffset::new(Origin::Radio(ingress()), report),
+        correction(),
+    ))?;
+    assert_eq!(observation.format, inverse);
     assert_eq!(observation.sample.target.anchor().ticks, 8);
-    let unsigned = Interpretation {
+    let unsigned = OffsetFormat {
         encoding: OffsetEncoding::Unsigned,
-        ..interpretation()
+        ..format()
     };
     assert_eq!(
-        binding()?.observe(ingress(), report, unsigned),
+        binding_with(unsigned)?.observe(
+            ReceivedOffset::new(Origin::Radio(ingress()), report),
+            correction()
+        ),
         Err(Error::Offset)
     );
 
@@ -205,11 +280,14 @@ fn qualified_signed_offset_wrap_and_error_bounds() -> TestResult {
     positive[12..20].copy_from_slice(&[0, 0, 0, 0, 7, 0, 0, 0]);
     let positive = checked(MloOffset::parse(&positive))?;
     assert_eq!(
-        checked(binding()?.observe(ingress(), positive, unsigned))?
-            .sample
-            .target
-            .anchor()
-            .ticks,
+        checked(binding_with(unsigned)?.observe(
+            ReceivedOffset::new(Origin::Radio(ingress()), positive),
+            correction()
+        ))?
+        .sample
+        .target
+        .anchor()
+        .ticks,
         10
     );
 
@@ -218,13 +296,13 @@ fn qualified_signed_offset_wrap_and_error_bounds() -> TestResult {
     let half = checked(MloOffset::parse(&half))?;
     for encoding in [OffsetEncoding::Unsigned, OffsetEncoding::TwosComplement] {
         assert_eq!(
-            binding()?.observe(
-                ingress(),
-                half,
-                Interpretation {
-                    encoding,
-                    ..interpretation()
-                }
+            binding_with(OffsetFormat {
+                encoding,
+                ..format()
+            })?
+            .observe(
+                ReceivedOffset::new(Origin::Radio(ingress()), half),
+                correction()
             ),
             Err(Error::Offset)
         );
@@ -233,7 +311,7 @@ fn qualified_signed_offset_wrap_and_error_bounds() -> TestResult {
 }
 
 #[test]
-fn binding_rejects_foreign_clocks_and_invalid_routing() {
+fn binding_rejects_foreign_clocks() {
     let (global, local) = domains();
     for invalid in [
         Domain {
@@ -253,7 +331,15 @@ fn binding_rejects_foreign_clocks_and_invalid_routing() {
         },
     ] {
         assert_eq!(
-            Binding::new(ingress(), 5, frequency(), radio(), invalid, local),
+            Binding::new(
+                ingress(),
+                selector(),
+                frequency(),
+                radio(),
+                invalid,
+                local,
+                format()
+            ),
             Err(Error::Clock)
         );
     }
@@ -269,46 +355,95 @@ fn binding_rejects_foreign_clocks_and_invalid_routing() {
         ..local
     };
     assert_eq!(
-        Binding::new(ingress(), 5, frequency(), radio(), global, invalid),
+        Binding::new(
+            ingress(),
+            selector(),
+            frequency(),
+            radio(),
+            global,
+            invalid,
+            format()
+        ),
         Err(Error::Clock)
     );
     assert!(matches!(
         Binding::new(
             ingress(),
-            5,
+            selector(),
             frequency(),
             radio(),
             global,
             Domain {
                 clock: global.clock,
                 ..local
-            }
+            },
+            format(),
         ),
         Err(Error::Correlation(_))
     ));
-    assert_eq!(
-        Binding::new(ingress(), 8, frequency(), radio(), global, local),
-        Err(Error::Identity)
-    );
-    assert_eq!(
-        Binding::new(
-            Ingress {
-                firmware_pdev: 4,
-                ..ingress()
-            },
-            5,
-            frequency(),
-            radio(),
-            global,
-            local
-        ),
-        Err(Error::Identity)
-    );
 }
 
 #[test]
-fn packet_timestamp_retains_hardware_clock_boundary_and_boot() -> TestResult {
-    let domain = Domain {
+fn binding_rejects_invalid_wire_selectors() {
+    let (global, local) = domains();
+    assert_eq!(
+        Binding::new(
+            ingress(),
+            Selector {
+                chip: 8,
+                ..selector()
+            },
+            frequency(),
+            radio(),
+            global,
+            local,
+            format()
+        ),
+        Err(Error::Identity)
+    );
+    for pdev_mask in [0, 3, 4] {
+        assert_eq!(
+            Binding::new(
+                ingress(),
+                Selector {
+                    pdev_mask,
+                    ..selector()
+                },
+                frequency(),
+                radio(),
+                global,
+                local,
+                format()
+            ),
+            Err(Error::Identity)
+        );
+    }
+}
+
+#[test]
+fn typed_htt_event_rejects_nonexact_clock_reports() -> TestResult {
+    let report = checked(MloOffset::parse(&REPORT))?;
+    assert_eq!(
+        checked(htt::Event::parse(&REPORT))?,
+        htt::Event::MloOffset(report)
+    );
+    for len in 4..REPORT.len() {
+        assert_eq!(
+            htt::Event::parse(&REPORT[..len]),
+            Err(htt::Error::ClockOffset(Error::Length))
+        );
+    }
+    let mut oversized = REPORT.to_vec();
+    oversized.push(0);
+    assert_eq!(
+        htt::Event::parse(&oversized),
+        Err(htt::Error::ClockOffset(Error::Length))
+    );
+    Ok(())
+}
+
+const fn packet_domain() -> Domain {
+    Domain {
         clock: Clock {
             domain: nz(32),
             hz: nz(320_000_000),
@@ -317,47 +452,898 @@ fn packet_timestamp_retains_hardware_clock_boundary_and_boot() -> TestResult {
             radio: radio(),
             counter: nz(33),
         },
-    };
-    let b = checked(PacketBinding::new(ingress(), radio(), domain))?;
-    let time = CrossTime::around(
-        Stamp {
-            clock: domain.clock,
-            ticks: 42,
-        },
-        -3,
-        5,
-    );
-    for direction in [Direction::Tx, Direction::Rx] {
-        let timestamp = checked(b.qualify(ingress(), direction, Boundary::Unknown, time))?;
-        assert_eq!(timestamp.direction(), direction);
-        assert_eq!(timestamp.boundary(), Boundary::Unknown);
-        assert_eq!(timestamp.radio(), radio());
-        assert_eq!(timestamp.domain(), domain);
-        assert_eq!(timestamp.time(), time);
     }
-    let stale = Ingress {
-        boot: BootIdentity {
-            generation: nz(3),
-            ..ingress().boot
-        },
-        ..ingress()
+}
+
+#[test]
+fn monitor_fields_preserve_presence_identity_and_exact_full_width() -> TestResult {
+    let common = Common {
+        start: Some(Start {
+            phy_id: 0x1234,
+            channel: 1,
+            frequency: 2412,
+            timestamp: 0xffff_ffff_0123_4567,
+        }),
+        timing: Some(Timing {
+            tsft: 0x1234_5678_89ab_cdef,
+            duration: 123,
+        }),
+        ..Common::default()
     };
+    let users: Box<[User; USERS]> = vec![User::default(); USERS]
+        .into_boxed_slice()
+        .try_into()
+        .map_err(|_| "monitor user arena length")?;
+    let report = Report {
+        ppdu: 0xfeed_1234,
+        common: &common,
+        users: &users,
+    };
+    let domain = packet_domain();
+    for (field, raw) in [
+        (PacketField::MonitorStart, 0xffff_ffff_0123_4567),
+        (PacketField::MonitorTsft, 0x1234_5678_89ab_cdef),
+    ] {
+        let evidence =
+            PacketEvidence::monitor(ingress(), report, field).ok_or("missing RX evidence")?;
+        assert_eq!(evidence.ppdu(), 0xfeed_1234);
+        assert_eq!(evidence.raw(), raw);
+        assert_eq!(evidence.field(), field);
+        assert_eq!(evidence.field().bits(), 64);
+        assert_eq!(evidence.source(), PacketSource::Radio(ingress()));
+        let b = checked(PacketBinding::new(ingress(), radio(), field, domain))?;
+        let time = CrossTime::around(
+            Stamp {
+                clock: domain.clock,
+                ticks: raw,
+            },
+            -3,
+            5,
+        );
+        let observation = checked(b.qualify(evidence, Boundary::Unknown, time))?;
+        assert_eq!(observation.evidence, evidence);
+        assert_eq!(observation.timestamp.direction(), Direction::Rx);
+        assert_eq!(observation.timestamp.boundary(), Boundary::Unknown);
+        assert_eq!(observation.timestamp.radio(), radio());
+        assert_eq!(observation.timestamp.domain(), domain);
+        assert_eq!(observation.timestamp.time(), time);
+        let wrong_ticks = CrossTime::point(Stamp {
+            clock: domain.clock,
+            ticks: raw ^ (1 << 32),
+        });
+        assert_eq!(
+            b.qualify(evidence, Boundary::Unknown, wrong_ticks),
+            Err(Error::Packet)
+        );
+        let other_clock = CrossTime::point(Stamp {
+            clock: domains().0.clock,
+            ticks: raw,
+        });
+        assert!(b.qualify(evidence, Boundary::Unknown, other_clock).is_err());
+    }
+    let absent = Common::default();
+    let empty = Report {
+        common: &absent,
+        ..report
+    };
+    for field in [PacketField::MonitorStart, PacketField::MonitorTsft] {
+        assert_eq!(PacketEvidence::monitor(ingress(), empty, field), None);
+    }
     assert_eq!(
-        b.qualify(stale, Direction::Rx, Boundary::PhyStart, time),
-        Err(Error::Identity)
+        PacketEvidence::monitor(ingress(), report, PacketField::TqmRateTsf),
+        None
     );
-    let other_time = CrossTime::point(Stamp {
-        clock: domains().0.clock,
-        ticks: 42,
-    });
-    assert!(
-        b.qualify(ingress(), Direction::Rx, Boundary::PhyStart, other_time)
-            .is_err()
+    Ok(())
+}
+
+fn completion(words: [u32; 8]) -> TestResult<Completion> {
+    let mut bytes = [0; 32];
+    for (chunk, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+        *chunk = word.to_le_bytes();
+    }
+    checked(Completion::parse(&bytes))
+}
+
+const fn coordinate(count: u64, ticks_per_count: u64) -> CounterCoordinate {
+    CounterCoordinate {
+        count,
+        ticks_per_count: nz(ticks_per_count),
+    }
+}
+
+fn counter_time(domain: Domain, coordinate: CounterCoordinate) -> TestResult<CrossTime> {
+    Ok(CrossTime::point(Stamp {
+        clock: domain.clock,
+        ticks: checked(coordinate.ticks())?,
+    }))
+}
+
+fn completion_fixture() -> TestResult<Completion> {
+    completion([
+        0,
+        0,
+        0,
+        0x8012_3456,
+        (0x4abcd << 13) | 0x17,
+        1,
+        0x89ab_cdef,
+        0,
+    ])
+}
+
+fn foreign_ring() -> TestResult<CompletionRing> {
+    checked(CompletionRing::new(
+        BootIdentity {
+            device: nz(40),
+            generation: nz(41),
+        },
+        128,
+    ))
+}
+
+#[test]
+fn completion_fields_require_original_format_and_qualified_counter_extension() -> TestResult {
+    let entry = completion_fixture()?;
+    let domain = packet_domain();
+    let ring = foreign_ring()?;
+    for (field, raw, bits) in [
+        (PacketField::TqmCompletion, 0x4abcd, 19),
+        (PacketField::TqmRateTsf, 0x89ab_cdef, 32),
+    ] {
+        let evidence = PacketEvidence::tqm(ring, entry, field).ok_or("missing TX evidence")?;
+        assert_eq!(evidence.ppdu(), 0x12_3456);
+        assert_eq!(evidence.raw(), raw);
+        assert_eq!(evidence.field().bits(), bits);
+        assert_eq!(evidence.source(), PacketSource::Completion(ring));
+        assert_eq!(
+            PacketBinding::new(ingress(), radio(), field, domain),
+            Err(Error::Packet)
+        );
+        let coord = coordinate(0x1000_0000_0000 | raw, 1);
+        let time = counter_time(domain, coord)?;
+        let result = checked(CompletionObservation::qualify(
+            ring, evidence, field, domain, coord, time,
+        ))?;
+        assert_eq!(result.evidence(), evidence);
+        assert_eq!(result.domain(), domain);
+        assert_eq!(result.coordinate(), coord);
+        assert_eq!(result.time(), time);
+        let wrong = counter_time(domain, coordinate(coord.count + 1, 1))?;
+        assert_eq!(
+            CompletionObservation::qualify(ring, evidence, field, domain, coord, wrong),
+            Err(Error::Packet)
+        );
+        let foreign = counter_time(domains().0, coord)?;
+        assert_eq!(
+            CompletionObservation::qualify(ring, evidence, field, domain, coord, foreign),
+            Err(Error::Clock)
+        );
+        let other_field = if field == PacketField::TqmCompletion {
+            PacketField::TqmRateTsf
+        } else {
+            PacketField::TqmCompletion
+        };
+        let other = PacketEvidence::tqm(ring, entry, other_field).ok_or("other field")?;
+        assert_eq!(
+            CompletionObservation::qualify(ring, other, field, domain, coord, time),
+            Err(Error::Packet)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn completion_counter_rejects_other_rings_and_boots() -> TestResult {
+    let entry = completion_fixture()?;
+    let ring = foreign_ring()?;
+    let domain = packet_domain();
+    let field = PacketField::TqmCompletion;
+    let coord = coordinate(0x4abcd, 1);
+    let time = counter_time(domain, coord)?;
+    for wrong_ring in [
+        checked(CompletionRing::new(
+            BootIdentity {
+                generation: nz(42),
+                ..ring.boot()
+            },
+            ring.id(),
+        ))?,
+        checked(CompletionRing::new(ring.boot(), 129))?,
+        checked(CompletionRing::new(ingress().boot, ring.id()))?,
+    ] {
+        let evidence =
+            PacketEvidence::tqm(wrong_ring, entry, field).ok_or("foreign ring evidence")?;
+        assert_eq!(
+            CompletionObservation::qualify(ring, evidence, field, domain, coord, time),
+            Err(Error::Identity)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn completion_clock_rejects_noncompletion_sources_and_invalid_fields() -> TestResult {
+    let words = [
+        0,
+        0,
+        0,
+        0x8012_3456,
+        (0x4abcd << 13) | 0x17,
+        1,
+        0x89ab_cdef,
+        0,
+    ];
+    let ring = checked(CompletionRing::new(ingress().boot, 128))?;
+    for id in [0, 1, 121, 24, 132, 133, 255] {
+        assert_eq!(
+            CompletionRing::new(ingress().boot, id),
+            Err(Error::Identity)
+        );
+    }
+    for (word, value) in [(2, 3), (2, 1 << 31), (3, 0x12_3456)] {
+        let mut invalid = words;
+        invalid[word] = value;
+        let entry = completion(invalid)?;
+        for field in [PacketField::TqmCompletion, PacketField::TqmRateTsf] {
+            assert_eq!(PacketEvidence::tqm(ring, entry, field), None);
+        }
+    }
+    let mut no_rate = words;
+    no_rate[5] = 0;
+    let entry = completion(no_rate)?;
+    assert_eq!(
+        PacketEvidence::tqm(ring, entry, PacketField::TqmRateTsf),
+        None
     );
+    assert!(PacketEvidence::tqm(ring, entry, PacketField::TqmCompletion).is_some());
+    assert_eq!(
+        PacketEvidence::tqm(ring, entry, PacketField::MonitorStart),
+        None
+    );
+    let domain = packet_domain();
     let host = Domain {
         class: Class::HostMonotonic(nz(10)),
         ..domain
     };
-    assert!(PacketBinding::new(ingress(), radio(), host).is_err());
+    let evidence = PacketEvidence::tqm(ring, entry, PacketField::TqmCompletion)
+        .ok_or("completion evidence")?;
+    let coord = coordinate(evidence.raw(), 1);
+    let time = counter_time(domain, coord)?;
+    assert_eq!(
+        CompletionObservation::qualify(
+            ring,
+            evidence,
+            PacketField::TqmCompletion,
+            host,
+            coord,
+            time
+        ),
+        Err(Error::Clock)
+    );
+    assert_eq!(
+        CompletionObservation::qualify(
+            ring,
+            evidence,
+            PacketField::MonitorStart,
+            domain,
+            coord,
+            time
+        ),
+        Err(Error::Packet)
+    );
+    Ok(())
+}
+
+// Original #259 status-only ring captures: offsets 3336 and 76552 in
+// reports.bin. Only status words 2..7 are used; address words were never
+// captured and the zero values below are not cookie/ownership evidence.
+#[test]
+fn original_cross_member_completion_records_keep_ring_and_counter_separate() -> TestResult {
+    let ring = foreign_ring()?;
+    for (words, ppdu, coarse, tsf) in [
+        (
+            [
+                0,
+                0,
+                0x40cc_0a00,
+                0x8120_271e,
+                0xb905_a33b,
+                0x0f90_9267,
+                0x8e8f_bf0f,
+                0x1080_2000,
+            ],
+            0x0020_271e,
+            378_925,
+            0x8e8f_bf0f,
+        ),
+        (
+            [
+                0,
+                0,
+                0x4148_0a00,
+                0x8100_2708,
+                0xbb5f_233f,
+                0x01e4_6261,
+                0x8eda_ef73,
+                0x1080_2000,
+            ],
+            0x2708,
+            383_737,
+            0x8eda_ef73,
+        ),
+    ] {
+        let entry = completion(words)?;
+        for (field, raw) in [
+            (PacketField::TqmCompletion, coarse),
+            (PacketField::TqmRateTsf, tsf),
+        ] {
+            let evidence = PacketEvidence::tqm(ring, entry, field).ok_or("original status")?;
+            assert_eq!(evidence.source(), PacketSource::Completion(ring));
+            assert_eq!(evidence.ppdu(), ppdu);
+            assert_eq!(evidence.raw(), raw);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn coarse_counter_projects_exactly_across_wire_wrap() -> TestResult {
+    let ring = foreign_ring()?;
+    let domain = Domain {
+        clock: Clock {
+            hz: nz(1_000_000),
+            ..packet_domain().clock
+        },
+        ..packet_domain()
+    };
+    let field = PacketField::TqmCompletion;
+    let mut previous = None;
+    for count in [(1 << 19) - 1, 1 << 19, (1 << 19) + 1] {
+        let low = (count & 0x7ffff) as u32;
+        let entry = completion([0, 0, 0, 0x8012_3456, low << 13, 1, 0, 0])?;
+        let evidence = PacketEvidence::tqm(ring, entry, field).ok_or("coarse wrap evidence")?;
+        let coord = coordinate(count, 1024);
+        let time = counter_time(domain, coord)?;
+        let observation = checked(CompletionObservation::qualify(
+            ring, evidence, field, domain, coord, time,
+        ))?;
+        if let Some(earlier) = previous {
+            assert_eq!(
+                observation.time().anchor().elapsed_ns(earlier),
+                Some(1_024_000)
+            );
+        }
+        previous = Some(observation.time().anchor());
+        let wrong = coordinate(count + 1, 1024);
+        assert_eq!(
+            CompletionObservation::qualify(
+                ring,
+                evidence,
+                field,
+                domain,
+                wrong,
+                counter_time(domain, wrong)?
+            ),
+            Err(Error::Packet)
+        );
+        assert_eq!(
+            CompletionObservation::qualify(
+                ring,
+                evidence,
+                field,
+                domain,
+                coordinate(count, 1),
+                time
+            ),
+            Err(Error::Packet)
+        );
+    }
+    assert_eq!(coordinate(u64::MAX, 1024).ticks(), Err(Error::Offset));
+    Ok(())
+}
+
+// Independent byte fixture transcribed from the recovered WMI event layout.
+// Values are deliberately asymmetric, and unknown fields are nonzero.
+const SNAPSHOT: [u8; 64] = [
+    0x05, 0x50, 0x00, 0xab, 0x38, 0x00, 0x8b, 0x01, 0x12, 0, 0, 0, 0x78, 0x56, 0x34, 0x12, 0xef,
+    0xcd, 0xab, 0x90, 0x67, 0x45, 0x23, 0x01, 0x10, 0x32, 0x54, 0x76, 0x03, 0, 0, 0, 0x44, 0x33,
+    0x22, 0x11, 0x02, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x22, 0x33, 0x44, 0x88, 0x77, 0x66, 0x55, 0x04,
+    0x03, 0x02, 0x01, 0x08, 0x07, 0x06, 0x05, 0x80, 0, 0, 0,
+];
+
+#[test]
+fn explicit_snapshot_preserves_raw_words_and_counter_width() -> TestResult {
+    let report = checked(Snapshot::parse(&SNAPSHOT))?;
+    assert_eq!(report.header().id.get(), 0x5005);
+    assert_eq!(report.header().upper, 0xab);
+    assert_eq!(report.vdev(), 0x12);
+    assert_eq!(report.tsf_id(), 3);
+    assert_eq!(report.mac_id(), 2);
+    assert_eq!(report.mode(), SnapshotMode::Explicit);
+    assert_eq!(
+        report.counters(),
+        Some(SnapshotCounters::Explicit {
+            tsf: 0x90ab_cdef_1234_5678,
+            qtimer: 0x7654_3210_0123_4567,
+        })
+    );
+    assert_eq!(report.tqm_bits(), 0x0506_0708_0102_0304);
+    assert_eq!(report.hardware_state(), 0x80);
+    assert_eq!(report.words()[6], 0x1122_3344);
+    assert_eq!(report.words()[9..11], [0x4433_2211, 0x5566_7788]);
+    Ok(())
+}
+
+#[test]
+fn automatic_snapshot_never_invents_high_words_or_validity() -> TestResult {
+    let mut bytes = SNAPSHOT;
+    bytes[40] = 1;
+    let inconsistent = checked(Snapshot::parse(&bytes))?;
+    assert_eq!(inconsistent.mode(), SnapshotMode::Automatic);
+    assert_eq!(inconsistent.counters(), None);
+    bytes[16..20].fill(0);
+    bytes[24..28].fill(0);
+    let automatic = checked(Snapshot::parse(&bytes))?;
+    assert_eq!(
+        automatic.counters(),
+        Some(SnapshotCounters::Automatic {
+            tsf: 0x1234_5678,
+            qtimer: 0x0123_4567,
+        })
+    );
+    assert_eq!(automatic.tqm_bits(), inconsistent.tqm_bits());
+    assert_eq!(automatic.hardware_state(), inconsistent.hardware_state());
+    bytes[40] = 2;
+    let unknown = checked(Snapshot::parse(&bytes))?;
+    assert_eq!(unknown.mode(), SnapshotMode::Unknown(2));
+    assert_eq!(unknown.counters(), None);
+    Ok(())
+}
+
+#[test]
+fn snapshot_requires_unambiguous_complete_fixed_record() {
+    for len in 0..SNAPSHOT.len() {
+        assert!(Snapshot::parse(&SNAPSHOT[..len]).is_err());
+    }
+    let mut bytes = SNAPSHOT;
+    bytes[0] = 0x06;
+    assert_eq!(Snapshot::parse(&bytes), Err(Error::Message));
+    bytes = SNAPSHOT;
+    bytes[6] = 0x8c;
+    assert_eq!(Snapshot::parse(&bytes), Err(Error::Record));
+    let mut duplicate = SNAPSHOT.to_vec();
+    duplicate.extend_from_slice(&SNAPSHOT[4..]);
+    assert_eq!(Snapshot::parse(&duplicate), Err(Error::Record));
+    let mut short = SNAPSHOT[..60].to_vec();
+    short[4] = 52;
+    assert_eq!(Snapshot::parse(&short), Err(Error::Length));
+    let mut long = SNAPSHOT.to_vec();
+    long.extend_from_slice(&[0; 4]);
+    long[4] = 60;
+    assert_eq!(Snapshot::parse(&long), Err(Error::Length));
+    let mut extra = SNAPSHOT.to_vec();
+    extra.extend_from_slice(&[4, 0, 0xfe, 0, 1, 2, 3, 4]);
+    assert_eq!(Snapshot::parse(&extra), Snapshot::parse(&SNAPSHOT));
+    extra.push(0);
+    assert!(matches!(Snapshot::parse(&extra), Err(Error::Wmi(_))));
+}
+
+fn snapshot_route() -> TestResult<SnapshotRoute> {
+    Ok(SnapshotRoute {
+        ingress: ingress(),
+        endpoint: Endpoint::new(1).ok_or("WMI endpoint")?,
+        vdev: 0x12,
+        tsf_id: 3,
+        mac_id: 2,
+    })
+}
+
+fn snapshot_binding(route: SnapshotRoute) -> TestResult<SnapshotBinding> {
+    checked(SnapshotBinding::new(
+        route,
+        radio(),
+        domains().1,
+        packet_domain(),
+        nz(1),
+    ))
+}
+
+fn explicit_measurement() -> SnapshotMeasurement {
+    SnapshotMeasurement {
+        tsf: coordinate(0x90ab_cdef_1234_5678, 1),
+        qtimer: coordinate(0x7654_3210_0123_4567, 1),
+        sample: Sample {
+            source: CrossTime::around(
+                Stamp {
+                    clock: domains().1.clock,
+                    ticks: 0x90ab_cdef_1234_5678,
+                },
+                -90,
+                110,
+            ),
+            target: CrossTime::around(
+                Stamp {
+                    clock: packet_domain().clock,
+                    ticks: 0x7654_3210_0123_4567,
+                },
+                40,
+                190,
+            ),
+        },
+    }
+}
+
+fn received_snapshot(route: SnapshotRoute, bytes: &[u8]) -> TestResult<ReceivedSnapshot> {
+    Ok(ReceivedSnapshot::new(
+        Origin::Radio(route.ingress),
+        route.endpoint,
+        checked(Snapshot::parse(bytes))?,
+    ))
+}
+
+#[test]
+fn explicit_snapshot_preserves_both_clock_intervals_and_full_counter_width() -> TestResult {
+    let route = snapshot_route()?;
+    let binding = snapshot_binding(route)?;
+    let received = received_snapshot(route, &SNAPSHOT)?;
+    let measurement = explicit_measurement();
+    let observation = checked(binding.observe(received, measurement))?;
+    assert_eq!(observation.received, received);
+    assert_eq!(observation.pair.source(), domains().1);
+    assert_eq!(observation.pair.target(), packet_domain());
+    assert_eq!(observation.measurement, measurement);
+    // Matching low words are not sufficient for an explicit full snapshot.
+    for index in [0, 1] {
+        let mut wrong = measurement;
+        let (coordinate, time) = if index == 0 {
+            (&mut wrong.tsf, &mut wrong.sample.source)
+        } else {
+            (&mut wrong.qtimer, &mut wrong.sample.target)
+        };
+        coordinate.count ^= 1 << 32;
+        *time = CrossTime::point(Stamp {
+            ticks: coordinate.count,
+            ..time.anchor()
+        });
+        assert_eq!(binding.observe(received, wrong), Err(Error::Counter));
+    }
+    Ok(())
+}
+
+#[test]
+fn snapshot_route_rejects_foreign_boot_endpoint_and_wire_selectors() -> TestResult {
+    let route = snapshot_route()?;
+    let binding = snapshot_binding(route)?;
+    let measurement = explicit_measurement();
+    let report = checked(Snapshot::parse(&SNAPSHOT))?;
+    for origin in [
+        Origin::Boot(route.ingress.boot),
+        Origin::Radio(Ingress {
+            boot: BootIdentity {
+                generation: nz(3),
+                ..route.ingress.boot
+            },
+            ..route.ingress
+        }),
+        Origin::Radio(Ingress {
+            firmware_pdev: 43,
+            ..route.ingress
+        }),
+    ] {
+        let received = ReceivedSnapshot::new(origin, route.endpoint, report);
+        assert_eq!(binding.observe(received, measurement), Err(Error::Identity));
+    }
+    let endpoint = Endpoint::new(2).ok_or("foreign endpoint")?;
+    let received = ReceivedSnapshot::new(Origin::Radio(route.ingress), endpoint, report);
+    assert_eq!(binding.observe(received, measurement), Err(Error::Identity));
+    for field in [8, 28, 36] {
+        let mut bytes = SNAPSHOT;
+        bytes[field] ^= 1;
+        assert_eq!(
+            binding.observe(received_snapshot(route, &bytes)?, measurement),
+            Err(Error::Identity)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn snapshot_binding_requires_distinct_hardware_clock_incarnations() -> TestResult {
+    let route = snapshot_route()?;
+    let tsf = domains().1;
+    let qtimer = packet_domain();
+    let host = Domain {
+        class: Class::HostMonotonic(nz(10)),
+        ..qtimer
+    };
+    let foreign = Domain {
+        class: Class::WlanGlobal(nz(99)),
+        ..qtimer
+    };
+    let reused = Domain {
+        clock: tsf.clock,
+        ..qtimer
+    };
+    for bad in [host, foreign, tsf] {
+        assert_eq!(
+            SnapshotBinding::new(route, radio(), tsf, bad, nz(1)),
+            Err(Error::Clock)
+        );
+    }
+    assert_eq!(
+        SnapshotBinding::new(route, radio(), tsf, reused, nz(1)),
+        Err(Error::Correlation(
+            wireless_mac80211::clock_correlation::Error::Clock
+        ))
+    );
+    let wrong_rate = Domain {
+        clock: Clock {
+            hz: nz(2_000_000),
+            ..tsf.clock
+        },
+        ..tsf
+    };
+    assert_eq!(
+        SnapshotBinding::new(route, radio(), wrong_rate, qtimer, nz(1)),
+        Err(Error::Clock)
+    );
+    assert_eq!(
+        SnapshotBinding::new(
+            SnapshotRoute {
+                endpoint: Endpoint::CONTROL,
+                ..route
+            },
+            radio(),
+            tsf,
+            qtimer,
+            nz(1)
+        ),
+        Err(Error::Identity)
+    );
+    Ok(())
+}
+
+#[test]
+fn snapshot_measurement_rejects_wrong_clock_scale_and_anchor() -> TestResult {
+    let route = snapshot_route()?;
+    let binding = snapshot_binding(route)?;
+    let received = received_snapshot(route, &SNAPSHOT)?;
+    let measurement = explicit_measurement();
+    let mut wrong = measurement;
+    wrong.sample.source = CrossTime::point(Stamp {
+        clock: domains().0.clock,
+        ..measurement.sample.source.anchor()
+    });
+    assert_eq!(binding.observe(received, wrong), Err(Error::Clock));
+    wrong = measurement;
+    wrong.sample.target = CrossTime::point(Stamp {
+        ticks: measurement.qtimer.count + 1,
+        ..measurement.sample.target.anchor()
+    });
+    assert_eq!(binding.observe(received, wrong), Err(Error::Counter));
+    wrong = measurement;
+    wrong.qtimer.ticks_per_count = nz(2);
+    assert_eq!(binding.observe(received, wrong), Err(Error::Counter));
+    Ok(())
+}
+
+#[test]
+fn automatic_snapshot_needs_independently_extended_coordinates() -> TestResult {
+    let route = snapshot_route()?;
+    let binding = snapshot_binding(route)?;
+    let mut bytes = SNAPSHOT;
+    bytes[40] = 1;
+    let measurement = explicit_measurement();
+    assert_eq!(
+        binding.observe(received_snapshot(route, &bytes)?, measurement),
+        Err(Error::Counter)
+    );
+    bytes[16..20].fill(0);
+    bytes[24..28].fill(0);
+    let received = received_snapshot(route, &bytes)?;
+    let observation = checked(binding.observe(received, measurement))?;
+    // The full count comes from the independently qualified owner, not the
+    // absent high words. Preserve the original low-word constructor.
+    assert_eq!(observation.measurement, measurement);
+    assert_eq!(
+        observation.received.snapshot().mode(),
+        SnapshotMode::Automatic
+    );
+    bytes[12] ^= 1;
+    assert_eq!(
+        binding.observe(received_snapshot(route, &bytes)?, measurement),
+        Err(Error::Counter)
+    );
+    bytes[40] = 3;
+    assert_eq!(
+        binding.observe(received_snapshot(route, &bytes)?, measurement),
+        Err(Error::Counter)
+    );
+    Ok(())
+}
+
+#[test]
+fn snapshot_accepts_independent_exact_counter_scale_and_rejects_reuse() -> TestResult {
+    let route = snapshot_route()?;
+    let domain = packet_domain();
+    let binding = checked(SnapshotBinding::new(
+        route,
+        radio(),
+        domains().1,
+        domain,
+        nz(8),
+    ))?;
+    let mut bytes = SNAPSHOT;
+    bytes[40] = 1;
+    bytes[16..20].fill(0);
+    bytes[24..28].fill(0);
+    let received = received_snapshot(route, &bytes)?;
+    let mut measurement = explicit_measurement();
+    measurement.qtimer = coordinate(0x0123_4567_0123_4567, 8);
+    measurement.sample.target = counter_time(domain, measurement.qtimer)?;
+    let result = checked(binding.observe(received, measurement))?;
+    assert_eq!(result.measurement.qtimer.count, 0x0123_4567_0123_4567);
+    assert_eq!(
+        result.measurement.sample.target.anchor().ticks,
+        0x091a_2b38_091a_2b38
+    );
+    // Reusing the same clock ID with a different scale is not accepted
+    // by this binding, even when the new anchor has matching raw bits.
+    measurement.qtimer.ticks_per_count = nz(1);
+    measurement.sample.target = counter_time(domain, measurement.qtimer)?;
+    assert_eq!(binding.observe(received, measurement), Err(Error::Counter));
+    Ok(())
+}
+
+// Physical Wave7 WBE stock captures; see the #224 qualification record.
+// Original passive-10s byte 1816; IPQ5332, arrival boottime 20089557025995 ns.
+const STOCK_FIRST: [u8; 32] = [
+    0x28, 0x01, 0xa0, 0x00, 0xb7, 0xf0, 0xfe, 0x1b, 0x00, 0x00, 0x00, 0x00, 0xbe, 0x04, 0x4a, 0x7f,
+    0x57, 0x01, 0x00, 0x00, 0x53, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
+// Original passive-repeat byte 84652; IPQ5332, arrival boottime 20225562270519 ns.
+const STOCK_LAST: [u8; 32] = [
+    0x28, 0x01, 0xa0, 0x00, 0x32, 0x37, 0x1a, 0x24, 0x00, 0x00, 0x00, 0x00, 0xbe, 0x04, 0x4a, 0x7f,
+    0x57, 0x01, 0x00, 0x00, 0x53, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
+#[test]
+fn original_ipq_timing_reports_preserve_observed_counter_and_offset_words() -> TestResult {
+    let first = checked(MloOffset::parse(&STOCK_FIRST))?;
+    let last = checked(MloOffset::parse(&STOCK_LAST))?;
+    for report in [first, last] {
+        assert_eq!(
+            report.selector(),
+            Selector {
+                pdev_mask: 1,
+                chip: 0
+            }
+        );
+        assert_eq!(report.mac_frequency_mhz(), 160);
+        // The producer and host consumer declarations disagree. Preserve
+        // both wire words and require an independently qualified ordering.
+        assert_eq!(report.offset_words(), [0x7f4a_04be, 0x157]);
+        assert_eq!(
+            report.offset_us_bits(OffsetWordOrder::HighThenLow),
+            0x7f4a_04be_0000_0157
+        );
+        assert_eq!(
+            report.offset_us_bits(OffsetWordOrder::LowThenHigh),
+            1_475_309_339_838
+        );
+        assert_eq!(report.offset_clocks_bits(), 83);
+        assert_eq!(report.compensation_us_bits(), 0);
+        assert_eq!(report.compensation_clocks_bits(), 0);
+        assert_eq!(report.compensation_timer_bits(), 0);
+    }
+    assert_eq!(first.sync_global_us(), 469_692_599);
+    assert_eq!(last.sync_global_us(), 605_697_842);
+    assert_eq!(last.sync_global_us() - first.sync_global_us(), 136_005_243);
+    Ok(())
+}
+
+#[test]
+fn low_word_first_binding_reconstructs_a_positive_displacement() -> TestResult {
+    let mut bytes = REPORT;
+    bytes[12..20].copy_from_slice(&[7, 0, 0, 0, 0, 0, 0, 0]);
+    let report = checked(MloOffset::parse(&bytes))?;
+    let format = OffsetFormat {
+        order: OffsetWordOrder::LowThenHigh,
+        encoding: OffsetEncoding::Unsigned,
+        ..format()
+    };
+    let observation = checked(binding_with(format)?.observe(
+        ReceivedOffset::new(Origin::Radio(ingress()), report),
+        correction(),
+    ))?;
+    assert_eq!(observation.sample.target.anchor().ticks, 10);
+    assert_eq!(observation.format, format);
+    // An independently qualified high-first producer with the same raw
+    // words describes a different displacement, not a heuristic fallback.
+    let high_first = checked(
+        binding_with(OffsetFormat {
+            order: OffsetWordOrder::HighThenLow,
+            ..format
+        })?
+        .observe(
+            ReceivedOffset::new(Origin::Radio(ingress()), report),
+            correction(),
+        ),
+    )?;
+    assert_eq!(high_first.sample.target.anchor().ticks, 30_064_771_075);
+    Ok(())
+}
+
+// Original simultaneous beacon-monitor capture; timing record byte 5320.
+const BEACON_OFFSET: [u8; 32] = [
+    0x28, 0x01, 0xa0, 0x00, 0x12, 0xec, 0x58, 0x7e, 0x00, 0x00, 0x00, 0x00, 0xbe, 0x04, 0x4a, 0x7f,
+    0x57, 0x01, 0x00, 0x00, 0x53, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
+// Only the original header and fixed parameters were retained, no IEs.
+const IPQ_BEACON: [u8; 36] = [
+    0x80, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x70, 0x5a, 0x6f, 0x5a, 0xbb, 0x16,
+    0x70, 0x5a, 0x6f, 0x5a, 0xbb, 0x16, 0x00, 0x0c, 0x05, 0x40, 0xa5, 0xfd, 0x57, 0x01, 0x00, 0x00,
+    0x64, 0x00, 0x31, 0x04,
+];
+
+const QCN_BEACON: [u8; 36] = [
+    0x80, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x4e, 0x5a, 0x6f, 0x5a, 0xbb, 0x16,
+    0x4e, 0x5a, 0x6f, 0x5a, 0xbb, 0x16, 0xe0, 0x0d, 0x04, 0x60, 0xda, 0xfd, 0x57, 0x01, 0x00, 0x00,
+    0x64, 0x00, 0x31, 0x00,
+];
+
+#[test]
+fn observed_producer_layout_reconciles_original_beacon_timestamps() -> TestResult {
+    use wireless_ieee80211::discovery::{Kind, Observation as Beacon};
+    let ipq = checked(Beacon::parse(&IPQ_BEACON))?;
+    let qcn = checked(Beacon::parse(&QCN_BEACON))?;
+    assert_eq!(ipq.kind, Kind::Beacon);
+    assert_eq!(qcn.kind, Kind::Beacon);
+    assert_eq!(ipq.timestamp, 1_477_429_248_005);
+    assert_eq!(qcn.timestamp, 1_477_432_729_604);
+    let offset = checked(MloOffset::parse(&BEACON_OFFSET))?;
+    // The independently decoded original WBE common records: byte 6712,
+    // PPDU 192 (IPQ), byte 40444, PPDU 2097374 (QCN). They are not a
+    // common clock: the latter already equals the transmitted TSF.
+    let ipq_ppdu_start = 2_119_908_167_u64;
+    let qcn_ppdu_start = 1_477_432_729_604_u64;
+    assert_eq!(qcn.timestamp, qcn_ppdu_start);
+    let ingress = ingress();
+    let (global, local) = domains();
+    let mhz = NonZeroU16::new(160).ok_or("MAC clock frequency")?;
+    let format = OffsetFormat {
+        order: OffsetWordOrder::LowThenHigh,
+        encoding: OffsetEncoding::Unsigned,
+        sense: OffsetSense::LocalMinusGlobal,
+    };
+    let binding = checked(Binding::new(
+        ingress,
+        Selector {
+            pdev_mask: 1,
+            chip: 0,
+        },
+        mhz,
+        radio(),
+        global,
+        local,
+        format,
+    ))?;
+    // Test the integer anchors only. Fractional clock-tick compensation
+    // and precision are not established by matching whole-us beacon TSF.
+    let observed = checked(binding.observe(
+        ReceivedOffset::new(Origin::Radio(ingress), offset),
+        correction(),
+    ))?;
+    let displacement = observed
+        .sample
+        .target
+        .anchor()
+        .ticks
+        .wrapping_sub(observed.sample.source.anchor().ticks);
+    assert_eq!(ipq_ppdu_start.wrapping_add(displacement), ipq.timestamp);
+    assert_ne!(qcn_ppdu_start.wrapping_add(displacement), qcn.timestamp);
+    assert_eq!(observed.format, format);
     Ok(())
 }

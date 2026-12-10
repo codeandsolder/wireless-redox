@@ -55,6 +55,8 @@ impl Version {
 pub enum Error {
     /// Event does not contain its required wire fields.
     Truncated,
+    /// A recognized timing report is malformed.
+    ClockOffset(crate::clock_telemetry::Error),
     /// MAC index cannot fit the derived firmware physical-device field.
     InvalidMacId,
     /// Descriptor size cannot be represented in wire words.
@@ -431,6 +433,8 @@ pub enum Event<'a> {
     },
     /// Multi-link peer mapping notification.
     MloMap(MloPeerMap),
+    /// Original MLO clock offset, without an inferred clock mapping.
+    MloOffset(crate::clock_telemetry::MloOffset),
     /// Unrecognized HTT event retained for diagnostics or dispatch.
     Unknown {
         /// Original HTT event type identifier.
@@ -445,12 +449,12 @@ fn peer_address(body: &[u8]) -> Result<[u8; 6], Error> {
 }
 
 impl<'a> Event<'a> {
-    /// Decode version and peer lifecycle events with their exact field
+    /// Decode version, peer lifecycle and MLO timing events with their exact field
     /// layouts. The three link-map wire variants normalize into one native
     /// event; old firmware may omit hardware identity entirely.
     ///
     /// # Errors
-    /// Rejects messages shorter than the fields they claim to contain.
+    /// Rejects truncated events and non-exact MLO timing report lengths.
     pub fn parse(bytes: &'a [u8]) -> Result<Self, Error> {
         let ([id, vdev, p0, p1], body) = bytes.split_first_chunk::<4>().ok_or(Error::Truncated)?;
         let peer = u16::from_le_bytes([*p0, *p1]);
@@ -492,6 +496,11 @@ impl<'a> Event<'a> {
                 }))
             }
             4 | 0x1f => Ok(Self::LinkUnmap { peer }),
+            &crate::clock_telemetry::MLO_OFFSET_ID => {
+                crate::clock_telemetry::MloOffset::parse(bytes)
+                    .map(Self::MloOffset)
+                    .map_err(Error::ClockOffset)
+            }
             0x29 => {
                 // Source requires the full event including reserved words.
                 body.first_chunk::<28>().ok_or(Error::Truncated)?;
