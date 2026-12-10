@@ -21,6 +21,34 @@ use wireless_mt7925::{
 
 use crate::mt7925_driver::{Frontend, Port};
 
+use crate::wireless_core::Arena;
+use core::num::{NonZeroU8, NonZeroU64};
+use wireless_mac80211::{telemetry::Clock, twt::Slot};
+use wireless_mt7925::twt_dialog::{
+    TABLE_COUNT,
+    owner::{Owner, ReceiptSlot},
+};
+
+/// Original device-wide table and its heap-backed protocol receipts.
+/// Store this in the existing Core frontend; no independent lock or queue.
+pub(crate) type Agreements = Owner<Arena<Slot>, Arena<ReceiptSlot>>;
+
+/// Allocate both original-slot-indexed stores before publication.
+/// The caller provides a qualified table capacity and unique device epoch.
+pub(crate) fn allocate(epoch: NonZeroU64, clock: Clock, capacity: NonZeroU8) -> Result<Agreements> {
+    if capacity.get() > TABLE_COUNT {
+        return Err(EINVAL);
+    }
+    let count = usize::from(capacity.get());
+    Owner::new(
+        epoch,
+        clock,
+        Arena::allocate(count, || Slot::EMPTY)?,
+        Arena::allocate(count, || ReceiptSlot::EMPTY)?,
+    )
+    .map_err(|_| EINVAL)
+}
+
 type FirmwareError = ExchangeFailure<dma_link::Error<Error, Error>>;
 
 #[derive(Debug)]

@@ -3024,6 +3024,378 @@ fn actual_native_management_receipt_owns_setup_until_original_terminal_join() ->
     Ok(())
 }
 
+// Exercise the actual device-wide router and original associated management
+// slot together, including callbacks arriving in either physical order.
+mod owner_integration {
+    use super::*;
+    use wireless_mt7925::{
+        management_tx::{Receipt, Slot as NativeSlot},
+        twt_dialog::owner::{Ingress, Owner as DeviceOwner, ReceiptSlot, SetupRequest},
+    };
+
+    type Agreements = DeviceOwner<[Slot; 4], [ReceiptSlot; 4]>;
+
+    struct Fixture {
+        registry: Registry,
+        station: wireless_mac80211::mlme::Station,
+        associated: Associated,
+        native: NativeSlot,
+        owner: Agreements,
+    }
+
+    fn proposal(flow: u8) -> TestResult<SetupRequest> {
+        Ok(SetupRequest {
+            flow: Flow::Individual(flow),
+            agreement: checked(
+                response(flow, 0, 0, 4, 0x1234, 3)?
+                    .individual
+                    .accepted(TSF, Owner::Firmware),
+            )?,
+            support: SUPPORT.union(Features::RESUME),
+            mode: Mode::Suggest,
+            now: NEGOTIATION_TIME,
+            timeout: nz(100),
+        })
+    }
+
+    impl Fixture {
+        fn new() -> TestResult<Self> {
+            let (registry, interface, peer, _) = fixture()?;
+            let (station, route) = exchange::connected(&registry, interface, peer)?;
+            let associated = checked(Associated::new(
+                &registry,
+                route,
+                route.source().link(),
+                &station,
+                SCOPE,
+            ))?;
+            let owner = checked(DeviceOwner::new(
+                nz(100),
+                HOST,
+                [Slot::EMPTY; 4],
+                core::array::from_fn(|_| ReceiptSlot::EMPTY),
+            ))?;
+            Ok(Self {
+                registry,
+                station,
+                associated,
+                native: NativeSlot::default(),
+                owner,
+            })
+        }
+
+        fn start(&mut self, flow: u8) -> TestResult<twt::Ticket> {
+            checked(
+                self.owner
+                    .start(&self.associated, &self.registry, proposal(flow)?),
+            )
+        }
+
+        fn reserve(&mut self, ticket: twt::Ticket) -> TestResult<(Receipt, Vec<u8>)> {
+            let (route, extent) = checked(self.owner.frame(ticket))?;
+            let mut frame = vec![0; extent];
+            checked(self.owner.write_frame(ticket, &mut frame))?;
+            let receipt = checked(self.native.reserve_action(
+                route,
+                &self.station,
+                None,
+                &frame[24..],
+                &frame,
+            ))?;
+            checked(self.owner.bind_management(ticket, &receipt, &frame))?;
+            Ok((receipt, frame))
+        }
+
+        fn arm(&mut self, receipt: Receipt, frame: &[u8]) -> TestResult {
+            checked(
+                self.native
+                    .arm(receipt, self.associated.route(), &mut self.station),
+            )?;
+            checked(self.owner.arm_management(
+                &receipt,
+                &self.associated,
+                &self.registry,
+                NEGOTIATION_TIME,
+                frame,
+            ))
+        }
+
+        fn finish(&mut self, receipt: Receipt, ack: bool) -> TestResult<twt::Ticket> {
+            checked(self.native.check_finish(receipt, ack))?;
+            let ticket = checked(self.owner.finish_management(&receipt))?;
+            checked(self.native.finish(receipt, ack))?;
+            Ok(ticket)
+        }
+
+        fn receive(&mut self, body: &[u8]) -> Result<Ingress, Error> {
+            let frame = exchange::management_frame(13, body);
+            self.owner.receive(
+                &self.associated,
+                &self.registry,
+                NEGOTIATION_TIME,
+                &admit_reply(&frame, &self.associated)?,
+            )
+        }
+
+        fn install(&mut self, flow: u8) -> TestResult<twt::Id> {
+            let ticket = self.start(flow)?;
+            let (receipt, frame) = self.reserve(ticket)?;
+            self.arm(receipt, &frame)?;
+            let mut accepted = response(flow, 0, 0, 4, 1000, 10)?;
+            accepted.token = frame[26];
+            assert_eq!(
+                checked(self.receive(&accepted.encode()))?,
+                Ingress::Setup {
+                    ticket,
+                    accepted: true
+                }
+            );
+            assert_eq!(self.finish(receipt, true)?, ticket);
+            let prepared = checked(self.owner.setup_command(ticket.id(), &self.registry))?
+                .ok_or("missing candidate")?;
+            // Independent installation proof, not an ACK.
+            checked(self.owner.complete(
+                ticket,
+                Completion::Applied(prepared.candidate().ok_or("candidate")?),
+            ))?;
+            Ok(ticket.id())
+        }
+    }
+
+    #[test]
+    fn exact_slot_routes_two_dialogues_and_early_reply_without_second_tx_owner() -> TestResult {
+        let mut f = Fixture::new()?;
+        let first = f.start(1)?;
+        let second = f.start(2)?;
+        assert_ne!(first.id(), second.id());
+        let (receipt, frame) = f.reserve(first)?;
+        let (_, second_len) = checked(f.owner.frame(second))?;
+        let mut second_frame = vec![0; second_len];
+        checked(f.owner.write_frame(second, &mut second_frame))?;
+        assert_ne!(frame[26], second_frame[26]);
+        f.arm(receipt, &frame)?;
+        let mut accepted = response(3, 0, 0, 4, 1000, 10)?;
+        accepted.token = second_frame[26];
+        assert_eq!(f.receive(&accepted.encode()), Err(Error::Stale));
+        accepted.token = frame[26];
+        assert_eq!(
+            checked(f.receive(&accepted.encode()))?,
+            Ingress::Setup {
+                ticket: first,
+                accepted: true
+            }
+        );
+        assert_eq!(
+            checked(f.owner.setup_command(first.id(), &f.registry))?,
+            None
+        );
+        assert!(f.start(3).is_err());
+        assert_eq!(f.finish(receipt, true)?, first);
+        let prepared =
+            checked(f.owner.setup_command(first.id(), &f.registry))?.ok_or("missing candidate")?;
+        assert_eq!(prepared.record().bytes()[11], 3);
+        checked(f.owner.complete(
+            first,
+            Completion::Applied(prepared.candidate().ok_or("candidate")?),
+        ))?;
+        assert_eq!(f.owner.frame(first), Err(Error::Stale));
+        let (next_receipt, next_frame) = f.reserve(second)?;
+        assert_ne!(receipt, next_receipt);
+        assert_eq!(f.owner.finish_management(&receipt), Err(Error::Stale));
+        f.arm(next_receipt, &next_frame)?;
+        let mut rejected = response(2, 0, 0, 4, 1000, 10)?;
+        rejected.token = next_frame[26];
+        rejected.individual.request =
+            wire::RequestType::from_raw((rejected.individual.request.raw() & !0xe) | (7 << 1));
+        assert_eq!(
+            checked(f.receive(&rejected.encode()))?,
+            Ingress::Setup {
+                ticket: second,
+                accepted: false
+            }
+        );
+        assert!(f.owner.authority().view(second.id()).is_some());
+        assert_eq!(f.finish(next_receipt, false)?, second);
+        assert!(f.owner.authority().view(second.id()).is_none());
+        let replacement = f.start(2)?;
+        assert_eq!(
+            replacement.id().storage_index(),
+            second.id().storage_index()
+        );
+        assert_ne!(replacement.id(), second.id());
+        assert_eq!(f.owner.finish_management(&next_receipt), Err(Error::Stale));
+        checked(f.owner.cancel(replacement))?;
+        assert_eq!(
+            f.owner
+                .authority()
+                .view(first.id())
+                .ok_or("lost first")?
+                .state,
+            State::Active
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn native_terminal_routes_to_closed_original_without_reopening_association() -> TestResult {
+        for visible in [false, true] {
+            let mut f = Fixture::new()?;
+            let ticket = f.start(1)?;
+            let (receipt, frame) = f.reserve(ticket)?;
+            if visible {
+                f.arm(receipt, &frame)?;
+            }
+            f.owner.close_peer(SCOPE.device, SCOPE.peer.ok_or("peer")?);
+            assert_eq!(
+                f.owner.fenced(ticket.id()),
+                Err(Error::Negotiation(twt::Error::State))
+            );
+            if !visible {
+                assert!(
+                    f.owner
+                        .arm_management(
+                            &receipt,
+                            &f.associated,
+                            &f.registry,
+                            NEGOTIATION_TIME,
+                            &frame
+                        )
+                        .is_err()
+                );
+            }
+            assert_eq!(f.finish(receipt, false)?, ticket);
+            checked(f.owner.fenced(ticket.id()))?;
+            assert!(f.owner.drained());
+            assert_eq!(f.owner.finish_management(&receipt), Err(Error::Stale));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_setup_rolls_back_original_table_slot_before_any_native_reservation() -> TestResult {
+        let mut f = Fixture::new()?;
+        let mut invalid = proposal(1)?;
+        invalid.agreement.owner = Owner::Host;
+        assert!(f.owner.start(&f.associated, &f.registry, invalid).is_err());
+        assert!(f.owner.drained());
+        let ticket = f.start(1)?;
+        assert_eq!(ticket.id().storage_index(), 0);
+        checked(f.owner.cancel(ticket))?;
+        assert!(f.owner.drained());
+        Ok(())
+    }
+
+    #[test]
+    fn local_termination_routes_original_receipt_before_firmware_delete() -> TestResult {
+        let mut f = Fixture::new()?;
+        let id = f.install(3)?;
+        let ticket = checked(f.owner.begin_local_teardown(
+            id,
+            &f.associated,
+            &f.registry,
+            NEGOTIATION_TIME,
+            nz(100),
+        ))?;
+        let (receipt, frame) = f.reserve(ticket)?;
+        assert_eq!(&frame[24..], &[wire::CATEGORY, wire::TEARDOWN_ACTION, 3]);
+        f.arm(receipt, &frame)?;
+        assert_eq!(
+            f.owner.prepare_delete(ticket, &f.registry),
+            Err(Error::Action)
+        );
+        assert_eq!(f.finish(receipt, true)?, ticket);
+        let delete = checked(f.owner.prepare_delete(ticket, &f.registry))?;
+        assert_eq!(
+            delete.record().bytes()[8],
+            u8::try_from(id.storage_index()).map_err(|_| "index")?
+        );
+        assert_eq!(delete.record().bytes()[11], 3);
+        checked(
+            f.owner
+                .complete(ticket, Completion::Applied(Applied::Terminated)),
+        )?;
+        assert!(f.owner.drained());
+        Ok(())
+    }
+
+    #[test]
+    fn peer_teardown_and_pause_resume_keep_exact_original_setup_record() -> TestResult {
+        let mut f = Fixture::new()?;
+        let first = f.install(1)?;
+        let second = f.install(2)?;
+        let peer_close = checked(wire::teardown(Flow::Individual(1)))?;
+        assert!(
+            matches!(checked(f.receive(&peer_close))?, Ingress::Teardown(observed) if observed.closed == 1)
+        );
+        assert!(
+            f.owner
+                .authority()
+                .view(first)
+                .is_some_and(|view| view.closing)
+        );
+        assert!(
+            f.owner
+                .authority()
+                .view(second)
+                .is_some_and(|view| !view.closing)
+        );
+        assert_eq!(
+            f.owner
+                .begin_firmware_action(second, Action::Terminate, NEGOTIATION_TIME, nz(100)),
+            Err(Error::Unsupported)
+        );
+        let remove = checked(f.owner.begin_firmware_action(
+            first,
+            Action::Terminate,
+            NEGOTIATION_TIME,
+            nz(100),
+        ))?;
+        assert_eq!(
+            checked(f.owner.prepare_delete(remove, &f.registry))?
+                .record()
+                .bytes()[11],
+            1
+        );
+        checked(
+            f.owner
+                .complete(remove, Completion::Applied(Applied::Terminated)),
+        )?;
+        let pause = checked(f.owner.begin_firmware_action(
+            second,
+            Action::Pause,
+            NEGOTIATION_TIME,
+            nz(100),
+        ))?;
+        checked(f.owner.prepare_delete(pause, &f.registry))?;
+        checked(
+            f.owner
+                .complete(pause, Completion::Applied(Applied::Paused)),
+        )?;
+        let target = Stamp {
+            clock: TSF,
+            ticks: TSF_TARGET.wrapping_add(1_000_000),
+        };
+        let resume = checked(f.owner.begin_firmware_action(
+            second,
+            Action::Resume(target),
+            NEGOTIATION_TIME,
+            nz(100),
+        ))?;
+        let record = checked(f.owner.prepare_resume(resume, &f.registry, target))?;
+        assert_eq!(record.record().bytes()[11], 2);
+        assert_eq!(record.record().target_tsf(), target.ticks);
+        checked(
+            f.owner
+                .complete(resume, Completion::Applied(Applied::Resumed(target))),
+        )?;
+        assert_eq!(
+            f.owner.authority().view(second).ok_or("lost second")?.state,
+            State::Active
+        );
+        Ok(())
+    }
+}
+
 // Independent raw words from the retained August firmware capture.
 // The second BSS row has a different timer context from the first.
 mod diagnostic_observation {

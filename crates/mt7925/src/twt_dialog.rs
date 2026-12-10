@@ -10,6 +10,7 @@ pub mod clock;
 pub mod diagnostic;
 pub mod management;
 pub mod negotiation;
+pub mod owner;
 pub mod teardown;
 
 pub use association::Associated;
