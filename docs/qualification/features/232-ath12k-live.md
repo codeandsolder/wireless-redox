@@ -79,3 +79,28 @@ All 786 emitted ath12k object frames are at or below `CONFIG_FRAME_WARN=2048`.
 Object SHA-256: `18c676e83c2abc5f9aa8cb1c890edca5a4451376184e0515eae15e98aef73df7`
 for source revision `678bf264c79461336d8e5364a19dd2f09cfefd1f`.
 This is a compiler-frame check, not a measured runtime call-chain high-water mark.
+
+### Native HTC/CE checkpoint
+
+Source `fbe6edb6`: pinned nightly-2026-12-03, managed sccache, 194/194
+hosted regressions passed: 17 broadcast TTLM, 119 CE owner (including
+three broadcast integration cases), 27 primary migration, 10 transport,
+11 TWT, six VDEV, four WMI echo. Coverage includes prepublication ingress
+replay, exact mapped bytes, failed source-ring staging, stale VDEV state,
+credit cancellation and reset proof for every original radio.
+
+ARM64 Linux 6.18.64 Kbuild of the same source emitted 833 driver frames
+(maximum 1856 B, TTLM reservation), and 1264 adapter frames. Broadcast
+adapter arm 96 B, prepare 784 B, publish 592 B, cancel 384 B; driver
+publication guard 1776 B, timed advance 1264 B, routed observation 96 B
+(inner 688 B), reset retirement 16 B. The only >2048 B adapter frame was
+pre-existing RX `admit_packets` at 2208 B, also documented in
+[263-ath12k-live.md](263-ath12k-live.md). This is not a full adapter stack
+qualification. Object SHA-256s:
+
+- wireless_ath12k.o: `7988733b0130b994434651c161d26bc6666ebc5bb5d6466a838da63adc88e2bd`
+- ath12k_adapter_check.o: `e90749e78a44a66ab3cde0580c53e12adc269410921ab8aaf8d9fd562bdee028`
+
+The full AP/MLD frontend and physical acceptance remain separate from this
+validated native transport component. Do not enable the feature until the
+frontend retains independent RF/admission and event-stream evidence.
