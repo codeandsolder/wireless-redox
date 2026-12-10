@@ -331,6 +331,14 @@ impl Plan {
 pub struct BootProgress {
     inventory: Inventory,
     ready: u32,
+    intent: RecoveryIntent,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RecoveryIntent {
+    Live,
+    Restart,
+    Retire,
 }
 
 impl BootProgress {
@@ -340,6 +348,7 @@ impl BootProgress {
         Self {
             inventory,
             ready: 0,
+            intent: RecoveryIntent::Live,
         }
     }
 
@@ -355,8 +364,56 @@ impl BootProgress {
     /// The callback is from another physical group or boot.
     pub fn ready(&mut self, boot: BootIdentity) -> Result<(), Error> {
         let index = self.inventory.device_index(boot).ok_or(Error::Foreign)?;
+        if self.invalidated() {
+            return Err(Error::Closed);
+        }
         self.ready |= 1 << index;
         Ok(())
+    }
+
+    /// Permanently invalidate this original epoch for a correlated fault.
+    /// The first fault requests retirement; only a fully ready group can
+    /// request a successor. A later terminal fault may revoke that request,
+    /// including during private successor preparation, but never upgrade it.
+    ///
+    /// # Errors
+    /// A foreign or stale boot cannot change the current recovery intent.
+    pub fn invalidate(&mut self, boot: BootIdentity, recover: bool) -> Result<bool, Error> {
+        if !self.contains(boot) {
+            return Err(Error::Foreign);
+        }
+        if self.invalidated() {
+            if !recover {
+                self.halt();
+            }
+            return Ok(false);
+        }
+        self.intent = if recover && self.complete() {
+            RecoveryIntent::Restart
+        } else {
+            RecoveryIntent::Retire
+        };
+        Ok(true)
+    }
+
+    /// Revoke all successor permission, including after a private
+    /// preparation has started. Used for local startup failure and unbind.
+    pub const fn halt(&mut self) {
+        self.intent = RecoveryIntent::Retire;
+    }
+
+    /// Whether ordinary admission is permanently invalidated.
+    #[must_use]
+    pub const fn invalidated(&self) -> bool {
+        !matches!(self.intent, RecoveryIntent::Live)
+    }
+
+    /// Whether this exact original epoch still permits a successor.
+    /// Recheck at commit, not just before private preparation. The caller
+    /// also owes the complete physical retirement proof and producer join.
+    #[must_use]
+    pub const fn restart_allowed(&self) -> bool {
+        matches!(self.intent, RecoveryIntent::Restart)
     }
 
     /// Every populated physical slot actually reached runtime.

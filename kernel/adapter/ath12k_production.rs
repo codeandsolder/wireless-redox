@@ -109,10 +109,32 @@ pub(crate) unsafe trait Frontend: Send + 'static {
 
 struct Gate {
     queue_open: bool,
-    invalidated: bool,
     progress: Option<BootProgress>,
-    restart: bool,
     admission: Arc<Admission>,
+}
+
+impl Gate {
+    fn invalidated(&self) -> bool {
+        self.progress
+            .as_ref()
+            .is_some_and(BootProgress::invalidated)
+    }
+
+    fn restart_allowed(&self) -> bool {
+        self.queue_open
+            && self.admission.drained()
+            && self
+                .progress
+                .as_ref()
+                .is_some_and(BootProgress::restart_allowed)
+    }
+
+    fn halt(&mut self) {
+        self.admission.close();
+        if let Some(progress) = &mut self.progress {
+            progress.halt();
+        }
+    }
 }
 
 struct State<F: Frontend> {
@@ -261,7 +283,6 @@ impl<F: Frontend> FaultSignal for Signal<F> {
     fn ready(&self, boot: BootIdentity) {
         let mut gate = self.0.gate.lock();
         if gate.queue_open
-            && !gate.invalidated
             && gate.admission.is_open()
             && let Some(progress) = gate.progress.as_mut()
         {
@@ -284,21 +305,13 @@ impl<F: Frontend> Signal<F> {
         if !gate.queue_open {
             return;
         }
-        let Some(progress) = gate.progress.as_ref().filter(|p| p.contains(boot)) else {
+        let Some(progress) = gate.progress.as_mut() else {
             return;
         };
-        if gate.invalidated {
-            // A second fault can forbid a successor, but can never reopen
-            // admission or upgrade an already terminal failure.
-            if !recover {
-                gate.restart = false;
-            }
-            return;
+        if progress.invalidate(boot, recover) == Ok(true) {
+            gate.admission.close();
+            let _ = workqueue::system().enqueue_delayed::<Arc<Worker<F>>, 0>(self.0.clone(), 0);
         }
-        gate.restart = recover && progress.complete();
-        gate.admission.close();
-        gate.invalidated = true;
-        let _ = workqueue::system().enqueue_delayed::<Arc<Worker<F>>, 0>(self.0.clone(), 0);
     }
 }
 
@@ -311,9 +324,7 @@ impl<F: Frontend> Worker<F> {
                 id,
                 gate <- Lock::new(Gate {
                     queue_open: true,
-                    invalidated: false,
                     progress: None,
-                    restart: false,
                     admission,
                 }, kernel::c_str!("ath12k-platform-gate"), kernel::static_lock_class!()),
                 state <- kernel::new_mutex!(State {
@@ -364,7 +375,7 @@ impl<F: Frontend> Worker<F> {
         if let Some(inventory) = inventory {
             let mut gate = this.gate.lock();
             gate.progress = Some(BootProgress::new(inventory));
-            if gate.queue_open && !gate.invalidated {
+            if gate.queue_open && !gate.invalidated() {
                 let _ = workqueue::system().enqueue_delayed::<Arc<Self>, 0>(this.clone(), 0);
             }
         }
@@ -374,10 +385,8 @@ impl<F: Frontend> Worker<F> {
     fn close_queue(&self) {
         {
             let mut gate = self.gate.lock();
-            gate.admission.close();
-            gate.invalidated = true;
+            gate.halt();
             gate.queue_open = false;
-            gate.restart = false;
         }
         // No new work can queue. Never hold a state or registry mutex
         // across the synchronous join.
@@ -433,10 +442,10 @@ impl<F: Frontend> Worker<F> {
                 pr_err!("ath12k group startup failed: {:?}\n", failure);
                 EIO
             })?;
-        let gate = this.gate.lock();
-        if gate.invalidated {
-            return Err(EBUSY);
-        }
+        // The asynchronous original group may already have reached
+        // runtime and reported a fault before startup returns. Record the
+        // successful handoff without overwriting its correlated recovery
+        // intent; the same worker will retire it below.
         state.bindings.running().map_err(|_| EIO)
     }
 
@@ -445,19 +454,17 @@ impl<F: Frontend> Worker<F> {
         let admission = Arc::new(Admission::new(), GFP_KERNEL)?;
         let inventory = state.restart()?;
         let mut gate = this.gate.lock();
-        if !gate.queue_open {
-            // Unbind arrived while private resources were reacquired.
-            // No new firmware owner was published. Drop that candidate
-            // without a second physical barrier.
+        if !gate.restart_allowed() {
+            // Unbind or a terminal original fault arrived during private
+            // reacquisition. No new firmware owner was published. Drop
+            // the candidate without a second physical barrier.
             drop(gate);
             state.bindings.close();
             state.retire()?;
             return Err(EBUSY);
         }
         gate.progress = Some(BootProgress::new(inventory));
-        gate.restart = false;
         gate.admission = admission;
-        gate.invalidated = false;
         let _ = workqueue::system().enqueue_delayed::<Arc<Self>, 0>(this.clone(), 0);
         Ok(())
     }
@@ -470,18 +477,18 @@ impl<F: Frontend> WorkItem for Worker<F> {
         let mut state = this.state.lock();
         let start = {
             let gate = this.gate.lock();
-            gate.queue_open && !gate.invalidated && state.bindings.phase() == BindingPhase::Starting
+            gate.queue_open
+                && !gate.invalidated()
+                && state.bindings.phase() == BindingPhase::Starting
         };
         if start && let Err(error) = Self::startup(&this, &mut state) {
             pr_err!("ath12k native startup failed: {:?}\n", error);
             let mut gate = this.gate.lock();
-            gate.admission.close();
-            gate.invalidated = true;
-            gate.restart = false;
+            gate.halt();
         }
         let retire = {
             let gate = this.gate.lock();
-            gate.queue_open && gate.invalidated && !state.retirement_attempted
+            gate.queue_open && gate.invalidated() && !state.retirement_attempted
         };
         if !retire {
             return;
@@ -493,7 +500,7 @@ impl<F: Frontend> WorkItem for Worker<F> {
         }
         let restart = {
             let gate = this.gate.lock();
-            gate.queue_open && gate.restart && gate.admission.drained()
+            gate.restart_allowed()
         };
         if restart {
             match Self::restart(&this, &mut state) {
