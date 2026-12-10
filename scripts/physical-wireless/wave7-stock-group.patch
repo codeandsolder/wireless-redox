@@ -21,7 +21,7 @@
  
  /* protected with ath12k_hw_group_mutex */
  static struct list_head ath12k_hw_group_list = LIST_HEAD_INIT(ath12k_hw_group_list);
-@@ -2199,6 +2206,1225 @@
+@@ -2199,6 +2206,1233 @@
  	}
  }
  
@@ -811,7 +811,10 @@
 +	for (i = 0; i < 2; i++) {
 +		attempted++;
 +		ath12k_hif_write32(ag->ab[i], 0xa3c000, saved[i] | BIT(3));
-+		if (ath12k_hif_read32(ag->ab[i], 0xa3c000) != (saved[i] | BIT(3))) {
++		held[i] = ath12k_hif_read32(ag->ab[i], 0xa3c000);
++		pr_info("wave7-group: tqm-control member=%s original=%08x requested=%08x observed=%08x\n",
++			dev_name(ag->ab[i]->dev), saved[i], saved[i] | BIT(3), held[i]);
++		if (held[i] != (saved[i] | BIT(3))) {
 +			stable = false;
 +			break;
 +		}
@@ -827,6 +830,8 @@
 +			}
 +			held[i] = ath12k_hif_read32(ab, 0xa3c000);
 +			if (held[i] != (saved[i] | BIT(3))) {
++				pr_info("wave7-group: tqm-control-lost member=%s value=%08x\n",
++					dev_name(ab->dev), held[i]);
 +				stable = false;
 +				break;
 +			}
@@ -838,8 +843,11 @@
 +				if (j >= 4 && ab->hw_rev == ATH12K_HW_QCN6432_HW10)
 +					off += 4;
 +				word = ath12k_hif_read32(ab, 0xa3c000 + off);
-+				if (word == U32_MAX || word == 0xdeadc0de)
++				if (word == U32_MAX || word == 0xdeadc0de) {
++					pr_info("wave7-group: tqm-unavailable member=%s offset=%x value=%08x\n",
++						dev_name(ab->dev), off, word);
 +					stable = false;
++				}
 +				prefetch[i] |= word;
 +			}
 +			for (j = 0; j < 4; j++) {
@@ -1247,7 +1255,7 @@
  void ath12k_core_hw_group_cleanup(struct ath12k_hw_group *ag)
  {
  	struct ath12k_base *ab;
-@@ -2215,6 +3441,12 @@
+@@ -2215,6 +3449,12 @@
  	}
  
  	set_bit(ATH12K_GROUP_FLAG_UNREGISTER, &ag->flags);
