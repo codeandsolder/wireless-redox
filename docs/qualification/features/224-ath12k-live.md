@@ -441,3 +441,9 @@ identity are rejected. Result retains original ReceivedSnapshot,
 Pair and measurement, never a request receipt or packet owner.
 This is the checked conversion of already-qualified evidence,
 not a new source of physical qualification.
+
+Validation at d8952a78: 140 focused checks (1 library, 108 CE owner,
+24 clock telemetry, 7 HTT), strict Clippy on all four targets passed.
+Both AArch64 objects compiled: 768 crate and 1178 adapter functions,
+the same four existing stack violations and no new ones.
+SnapshotBinding::observe 432 B; validate_snapshot_counter 80 B.
