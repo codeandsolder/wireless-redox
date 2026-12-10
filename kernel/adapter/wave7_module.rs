@@ -3,7 +3,7 @@
 //! the shared Core owns the userspace identity, and recovery owns the proof
 //! that allows these owners to be retired. No legacy cfg80211 registration.
 
-use core::{pin::Pin, ptr::NonNull};
+use core::{num::NonZeroU64, pin::Pin, ptr::NonNull};
 use kernel::{
     driver, platform,
     prelude::*,
@@ -11,7 +11,7 @@ use kernel::{
 };
 use wireless_ath12k::{
     platform_group::Binding,
-    platform_lifecycle::{DevicesDrained, Inventory as BootInventory, MAX_DEVICES},
+    platform_lifecycle::{Admission, DevicesDrained, Inventory as BootInventory, MAX_DEVICES},
     radio_profile::{BandProfile, BootBands},
     transport::BootIdentity,
 };
@@ -58,6 +58,7 @@ pub(crate) struct Published(Arc<Inventory>);
 
 struct Inventory {
     hardware: Hardware,
+    radio_id: NonZeroU64,
     common: Common,
     combinations: KVVec<Combination>,
     report: report::Report,
@@ -164,6 +165,7 @@ impl Published {
     #[inline(never)]
     pub(crate) fn capture<P: htc::Protocol>(
         binding: Binding,
+        radio_id: NonZeroU64,
         hif: &hif_start::Owner<P>,
         allow_eht: bool,
         common: Common,
@@ -188,6 +190,7 @@ impl Published {
         Ok(Self(Arc::new(
             Inventory {
                 hardware,
+                radio_id,
                 common,
                 combinations: owned,
                 report,
@@ -276,6 +279,10 @@ impl Published {
 
     pub(crate) fn boot(&self) -> BootIdentity {
         self.0.hardware.binding.boot
+    }
+
+    pub(crate) fn radio_id(&self) -> NonZeroU64 {
+        self.0.radio_id
     }
 
     pub(crate) fn mac(&self) -> [u8; 6] {
@@ -430,7 +437,7 @@ fn prepare_role(profile: &BandProfile, role: Role) -> Result<Option<report::Role
 impl ProfileSource for Published {
     fn radios(&self) -> impl Iterator<Item = Radio<'_>> {
         core::iter::once(Radio {
-            id: self.boot().device,
+            id: self.radio_id(),
             common: self.0.common,
             frequencies: self.0.hardware.ranges.as_slice(),
             combinations: self.0.combinations.as_slice(),
@@ -568,6 +575,8 @@ pub(crate) trait RuntimeUpper: Send + 'static {
     type Frontend: Frontend<Published, RequestBuffer> + Send + 'static;
 
     fn target(&mut self, target: wireless_ath12k::qmi_target::TargetResponse<'_>) -> Result;
+    /// Original persistent physical RF identity, never a firmware boot ID.
+    fn radio_id(&self) -> NonZeroU64;
     /// Actual implemented host capabilities, not firmware service bits.
     fn capabilities(&self) -> (Common, &[Combination]);
     fn allow_eht(&self) -> bool;
@@ -654,6 +663,7 @@ impl<U: RuntimeUpper> BootControl<U> {
         let (common, combinations) = self.upper.capabilities();
         let profile = Published::capture(
             self.binding,
+            self.upper.radio_id(),
             hif,
             self.upper.allow_eht(),
             common,
@@ -841,6 +851,7 @@ struct PublicationState<F, G> {
 #[pin_data]
 struct PublicationOwners<F, G> {
     inventory: BootInventory,
+    admission: Arc<Admission>,
     #[pin]
     state: Mutex<PublicationState<F, G>>,
 }
@@ -867,6 +878,7 @@ impl<F, G> Publications<F, G> {
         let publications = Self(Arc::pin_init(
             pin_init!(PublicationOwners {
                 inventory: *group.inventory(),
+                admission: group.admission(),
                 state <- kernel::new_mutex!(PublicationState {
                     closing: false,
                     slots: core::array::from_fn(|_| None),
@@ -934,6 +946,15 @@ impl<F, G> Publications<F, G> {
             // SAFETY: caller provides the original group gate, lock context
             // and lifetime of the retained physical parent.
             unsafe { owner.attach() }?;
+            // Projection can sleep while the IRQ fault path closes the
+            // epoch. Re-admit at the commit boundary, not just at startup.
+            // A refused commit leaves this exact private projection for
+            // recovery; an admitted commit retains its lease to completion.
+            let _commit = self
+                .0
+                .admission
+                .enter()
+                .map_err(|_| dispatch::Error::NO_DEVICE)?;
             owner.publish()?;
             Ok(id)
         })();

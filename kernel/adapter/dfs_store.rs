@@ -378,6 +378,81 @@ pub(crate) enum Recovery<D> {
     Deferred(DeferredJournal, History<D>),
 }
 
+/// A preboot read reserves the exact physical key and restores known
+/// history immediately. Unknown history cannot be initialized until the
+/// actual detector exposure inventory is qualified. In particular a
+/// discovery-only firmware boot is not evidence of an empty DFS history.
+pub(crate) enum Preboot<D> {
+    Recovered(Journal, History<D>),
+    Unqualified(UnqualifiedJournal),
+}
+
+/// Original physical key with unresolved history. No RF authority can be
+/// constructed from this owner. The monotonic origin is retained through
+/// firmware epochs; qualification must not restart its conservative NOP.
+pub(crate) struct UnqualifiedJournal {
+    lease: Arc<Lease>,
+    physical: KVVec<Channel>,
+    observed_ms: u64,
+    deferred: bool,
+}
+
+impl<D: AsRef<[DfsSlot]>> Preboot<D> {
+    pub(crate) fn radio(&self) -> NonZeroU64 {
+        match self {
+            Self::Recovered(_, history) => history.radio(),
+            Self::Unqualified(pending) => pending.lease.radio,
+        }
+    }
+}
+
+impl UnqualifiedJournal {
+    /// Initialize only the qualified potential exposure, using the original
+    /// preboot monotonic instant. Allocation/validation failures retain
+    /// the exact physical lease. Deferred recovery still requires retry
+    /// before admitting any detector; it never overwrites disk history.
+    pub(crate) fn qualify<D: AsRef<[DfsSlot]> + AsMut<[DfsSlot]>>(
+        self,
+        possible_dfs: &[Channel],
+        nop_ms: u64,
+        allocate: impl FnOnce(usize) -> Result<D>,
+    ) -> core::result::Result<Recovery<D>, (Error, Self)> {
+        let result = (|| {
+            validate_inventory(&self.physical, possible_dfs, nop_ms)?;
+            let dfs = allocate_history(&self.physical, None, allocate)?;
+            unknown_history(
+                self.lease.radio,
+                self.observed_ms,
+                nop_ms,
+                dfs,
+                possible_dfs,
+            )
+        })();
+        let (installation, history) = match result {
+            Ok(value) => value,
+            Err(error) => return Err((error, self)),
+        };
+        Ok(if self.deferred {
+            Recovery::Deferred(
+                DeferredJournal {
+                    lease: self.lease,
+                    installation,
+                    physical: self.physical,
+                },
+                history,
+            )
+        } else {
+            Recovery::Ready(
+                Journal {
+                    lease: self.lease,
+                    installation,
+                },
+                history,
+            )
+        })
+    }
+}
+
 pub(crate) struct DeferredJournal {
     lease: Arc<Lease>,
     installation: InstallationId,
@@ -544,12 +619,51 @@ impl Journal {
         ))
     }
 
-    /// Initial RF publication when the daemon may not yet be connected or
-    /// durable storage is unavailable. Only actual storage unavailability
-    /// admits deferred recovery; malformed caller input or allocation failure
-    /// still fails. Use the returned history in the sole physical RF owner.
-    /// The deferred owner may operate on unaffected channels, but cannot
-    /// acknowledge durable exposure or write a journal until real recovery.
+    /// Reserve and load the physical journal before firmware exposure.
+    /// A valid retained history is usable without knowing today's detector
+    /// inventory. Missing/damaged/unavailable storage retains the exact
+    /// original key and time without guessing which channels were exposed.
+    /// The caller must qualify unknown history before constructing RF.
+    pub(crate) fn preboot<D: AsRef<[DfsSlot]> + AsMut<[DfsSlot]>>(
+        broker: Arc<Broker>,
+        key: RadioKey,
+        radio: NonZeroU64,
+        physical: &[Channel],
+        allocate: impl FnOnce(usize) -> Result<D>,
+    ) -> Result<Preboot<D>> {
+        History::<D>::recovery_capacity(physical, None).map_err(|_| EINVAL)?;
+        let lease = Lease::reserve(broker, key, radio)?;
+        let observed_ms = monotonic_ms();
+        let deferred = match load(&lease) {
+            Ok(reply) if reply.status == Status::Ok => {
+                let (installation, history) = restore_known(reply, radio, physical, allocate)?;
+                return Ok(Preboot::Recovered(
+                    Journal {
+                        lease,
+                        installation,
+                    },
+                    history,
+                ));
+            }
+            Ok(reply) if matches!(reply.status, Status::Missing | Status::Invalid) => false,
+            Err(ENODEV | ETIMEDOUT | EIO) => true,
+            Ok(_) => return Err(EIO),
+            Err(error) => return Err(error),
+        };
+        let mut inventory = KVVec::with_capacity(physical.len(), GFP_KERNEL)?;
+        inventory.extend_from_slice(physical, GFP_KERNEL)?;
+        Ok(Preboot::Unqualified(UnqualifiedJournal {
+            lease,
+            physical: inventory,
+            observed_ms,
+            deferred,
+        }))
+    }
+
+    /// Initial RF publication with already-qualified detector candidates.
+    /// Missing/damaged history is not explicit first installation. Actual
+    /// storage unavailability retains a deferred owner, while malformed
+    /// caller input or allocation failure still fails.
     pub(crate) fn prepare<D: AsRef<[DfsSlot]> + AsMut<[DfsSlot]>>(
         broker: Arc<Broker>,
         key: RadioKey,
@@ -557,38 +671,14 @@ impl Journal {
         physical: &[Channel],
         possible_dfs: &[Channel],
         nop_ms: u64,
-        allocate: impl FnOnce(usize) -> Result<D>,
+        mut allocate: impl FnMut(usize) -> Result<D>,
     ) -> Result<Recovery<D>> {
         validate_inventory(physical, possible_dfs, nop_ms)?;
-        let lease = Lease::reserve(broker, key, radio)?;
-        match load(&lease) {
-            Ok(reply) => {
-                let (installation, history) =
-                    restore(reply, radio, physical, possible_dfs, nop_ms, allocate)?;
-                Ok(Recovery::Ready(
-                    Self {
-                        lease,
-                        installation,
-                    },
-                    history,
-                ))
-            }
-            Err(ENODEV | ETIMEDOUT | EIO) => {
-                let dfs = allocate_history(physical, None, allocate)?;
-                let (installation, history) =
-                    unknown_history(radio, monotonic_ms(), nop_ms, dfs, possible_dfs)?;
-                let mut inventory = KVVec::with_capacity(physical.len(), GFP_KERNEL)?;
-                inventory.extend_from_slice(physical, GFP_KERNEL)?;
-                Ok(Recovery::Deferred(
-                    DeferredJournal {
-                        lease,
-                        installation,
-                        physical: inventory,
-                    },
-                    history,
-                ))
-            }
-            Err(error) => Err(error),
+        match Self::preboot(broker, key, radio, physical, &mut allocate)? {
+            Preboot::Recovered(journal, history) => Ok(Recovery::Ready(journal, history)),
+            Preboot::Unqualified(pending) => pending
+                .qualify(possible_dfs, nop_ms, allocate)
+                .map_err(|(error, _)| error),
         }
     }
 
