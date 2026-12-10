@@ -440,6 +440,9 @@ mod startup_codegen {
             });
             Err(ENOTSUPP)
         }
+        fn runtime_deadline_ns(&self) -> Option<u64> {
+            None
+        }
         fn logging(&self) -> bool {
             false
         }

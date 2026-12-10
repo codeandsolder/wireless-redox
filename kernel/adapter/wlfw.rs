@@ -10,7 +10,7 @@ use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use kernel::{
     prelude::*,
     sync::{Arc, ArcBorrow, Mutex, lock::Lock},
-    time::{Instant, Monotonic, msecs_to_jiffies},
+    time::{ClockSource, Instant, Monotonic, msecs_to_jiffies},
     workqueue::{self, DelayedWork, WorkItem},
 };
 use wireless_ath12k::{
@@ -93,6 +93,8 @@ pub(crate) trait Control: Send + 'static {
         boot: &Boot<File>,
         image: Option<&wireless_ath12k::diagnostic_catalog::LoadedImage>,
     ) -> Result<bool>;
+    /// Upper runtime deadline in absolute host monotonic nanoseconds.
+    fn runtime_deadline_ns(&self) -> Option<u64>;
     /// Explicit RX decapsulation policy; independent of factory-test metadata.
     fn decap(&self) -> wireless_ath12k::wmi_init::Decap;
     fn logging(&self) -> bool;
@@ -554,9 +556,15 @@ impl<C: Control> State<C> {
     }
 
     fn deadline(&self) -> Option<u64> {
+        let runtime = self.engine.control.runtime_deadline_ns().map(|deadline| {
+            let now_ns = u64::try_from(Monotonic::ktime_get()).unwrap_or_default();
+            elapsed_ms(self.engine.epoch)
+                .saturating_add(deadline.saturating_sub(now_ns).div_ceil(1_000_000))
+        });
         [
             self.engine.lane.as_deref().and_then(Lane::deadline),
             self.engine.hif.deadline(),
+            runtime,
             self.wait.deadline(),
         ]
         .into_iter()

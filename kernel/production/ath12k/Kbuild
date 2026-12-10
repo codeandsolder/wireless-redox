@@ -34,6 +34,15 @@ ifeq ($(WIRELESS_REDOX_COLD_BOOT),1)
 RUSTFLAGS_module.o += --cfg=wireless_redox_cold_boot
 endif
 
+# Explicit non-autoload cold-boot qualification, never a normal production
+# build. Composition-check builds instantiate the same code without binding.
+ifeq ($(WIRELESS_REDOX_CALIBRATION_QUALIFICATION),1)
+ifneq ($(filter 1,$(WIRELESS_REDOX_COLD_BOOT) $(WIRELESS_REDOX_COMPOSITION_CHECK)),1)
+$(error calibration qualification requires cold boot or composition check)
+endif
+RUSTFLAGS_module.o += --cfg=wireless_redox_calibration_qualification
+endif
+
 # Instantiate the actual native frontend without supplying a fake fence.
 ifeq ($(WIRELESS_REDOX_COMPOSITION_CHECK),1)
 RUSTFLAGS_module.o += --cfg=wireless_redox_composition_check

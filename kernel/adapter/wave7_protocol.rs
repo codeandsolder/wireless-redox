@@ -8,7 +8,10 @@ use core::{
     num::NonZeroU64,
     sync::atomic::{AtomicBool, Ordering},
 };
-use kernel::{prelude::*, sync::Arc};
+use kernel::{
+    prelude::*,
+    sync::{Arc, Mutex},
+};
 use wireless_ath12k::{
     cookie, dp_service, htc_ingress, monitor_output, monitor_status,
     platform_lifecycle::Quiesced,
@@ -22,22 +25,29 @@ use super::{
     streaming::CpuPacket, tx_skb, wave7_services::BootRadio,
 };
 
+#[path = "wave7_protocol/calibration.rs"]
+mod calibration;
+
 /// One original boot's shared admission and final logical retirement.
 /// No boot-local reference is retained by a successor's persistent owner.
+#[pin_data]
 pub(crate) struct Member {
     physical: BootRadio,
     fault: Arc<dyn FaultSignal>,
     retired: AtomicBool,
+    #[pin]
+    calibration: Mutex<calibration::State>,
 }
 
 impl Member {
     pub(crate) fn new(physical: BootRadio, fault: Arc<dyn FaultSignal>) -> Result<Arc<Self>> {
-        Ok(Arc::new(
-            Self {
+        Ok(Arc::pin_init(
+            pin_init!(Self {
                 physical,
                 fault,
                 retired: AtomicBool::new(false),
-            },
+                calibration <- kernel::new_mutex!(calibration::State::new(), "wave7-calibration-qualification"),
+            }),
             GFP_KERNEL,
         )?)
     }
@@ -73,6 +83,22 @@ impl Member {
         Ok(())
     }
 
+    pub(super) fn calibration_runtime(
+        &self,
+        hif: &super::hif_start::Owner<Protocol>,
+        image: &wireless_ath12k::diagnostic_catalog::LoadedImage,
+    ) -> Result<bool> {
+        hif.with_runtime(|runtime| self.calibration.lock().advance(runtime, image))
+    }
+
+    pub(super) fn calibration_deadline(&self) -> Option<u64> {
+        self.calibration.lock().deadline()
+    }
+
+    pub(super) fn join_calibration(&self) -> Result {
+        self.calibration.lock().join()
+    }
+
     fn fail(&self) {
         self.fault.failed(self.boot());
     }
@@ -105,11 +131,30 @@ impl htc::Protocol for Protocol {
         Ok(self.clone())
     }
 
-    fn receive(&self, boot: BootIdentity, event: htc_ingress::Event, _packet: CpuPacket) {
+    fn receive(&self, boot: BootIdentity, event: htc_ingress::Event, packet: CpuPacket) {
         use htc_ingress::Event;
         if boot != self.0.boot() {
             self.0.halt();
             return;
+        }
+        if cfg!(wireless_redox_calibration_qualification)
+            && self.0.open()
+            && matches!(
+                event,
+                Event::RawHtt(_)
+                    | Event::Service {
+                        service: wireless_ath12k::htc::Service::HTT,
+                        ..
+                    }
+            )
+        {
+            if let Err(reason) = self.0.calibration.lock().observe(boot, event, &packet) {
+                pr_warn!(
+                    "Wave7 calibration ingress observation failed: {:?} {:?}\n",
+                    boot,
+                    reason
+                );
+            }
         }
         match event {
             // The original transport consumes these startup, service

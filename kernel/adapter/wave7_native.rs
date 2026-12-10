@@ -256,7 +256,7 @@ impl RuntimeUpper for Upper {
         &mut self,
         hif: &hif_start::Owner<Protocol>,
         boot: &wireless_ath12k::firmware_boot::Boot<super::wlfw_files::File>,
-        _image: Option<&wireless_ath12k::diagnostic_catalog::LoadedImage>,
+        image: Option<&wireless_ath12k::diagnostic_catalog::LoadedImage>,
         _: WiphyId,
     ) -> Result<bool> {
         if hif.boot() != self.member.boot()
@@ -265,9 +265,22 @@ impl RuntimeUpper for Upper {
         {
             return Err(ENODEV);
         }
-        // The HIF startup owner has already captured all discovery state.
-        // No polling, second firmware command or active role is required.
+        // Only a separate, explicitly enabled diagnostic image submits
+        // read-only calibration statistics. Normal discovery is unchanged.
+        if cfg!(wireless_redox_calibration_qualification)
+            && let Some(image) = image
+        {
+            return self.member.calibration_runtime(hif, image);
+        }
         Ok(false)
+    }
+
+    fn runtime_deadline_ns(&self) -> Option<u64> {
+        if cfg!(wireless_redox_calibration_qualification) {
+            self.member.calibration_deadline()
+        } else {
+            None
+        }
     }
 
     fn decap(&self) -> Decap {
@@ -323,10 +336,15 @@ impl GroupUpper for Group {
         Ok(())
     }
     fn join_producers(&mut self) -> Result {
-        // There are no upper submissions. The original CE/NAPI and WLFW
-        // workers are joined by the physical group recovery cursor.
+        // The group runtime gate is closed. Retire original unpublished
+        // diagnostics before joining the device callbacks.
         if self.admission.is_open() {
             return Err(EBUSY);
+        }
+        if cfg!(wireless_redox_calibration_qualification) {
+            for member in self.members.iter().flatten() {
+                member.join_calibration()?;
+            }
         }
         Ok(())
     }

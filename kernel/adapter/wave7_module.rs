@@ -614,6 +614,7 @@ pub(crate) trait RuntimeUpper: Send + 'static {
         image: Option<&wireless_ath12k::diagnostic_catalog::LoadedImage>,
         id: WiphyId,
     ) -> Result<bool>;
+    fn runtime_deadline_ns(&self) -> Option<u64>;
 
     fn decap(&self) -> wireless_ath12k::wmi_init::Decap;
     fn logging(&self) -> bool;
@@ -745,6 +746,10 @@ impl<U: RuntimeUpper> super::wlfw::Control for BootControl<U> {
             MemberPublication::Publishing(_) => Err(EBUSY),
             MemberPublication::Live(id) => self.upper.runtime(hif, boot, image, id),
         }
+    }
+
+    fn runtime_deadline_ns(&self) -> Option<u64> {
+        self.upper.runtime_deadline_ns()
     }
 
     fn decap(&self) -> wireless_ath12k::wmi_init::Decap {
