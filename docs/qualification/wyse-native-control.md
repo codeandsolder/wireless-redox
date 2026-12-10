@@ -1499,3 +1499,12 @@ qualification-20261205-genl/mt7925-control-360-20261208/associated-beacon-captur
 Both physical leases released; original stock AP configuration and
 wired management retained. This is stock receive-route qualification,
 not proof of native association or RX/TXS producer exclusion.
+
+Exact native production Kbuild/modpost at 7d22aeb9 passed against
+the pinned 6.18.64-wireless-redox-wyse ABI; all input hashes matched
+before and after. 2639 audited frames, maxima 2040/1256/1688/1416/520
+bytes (module/MT7925/mac80211/cfg80211/ieee80211). New management
+identity frame 1208 bytes. Module SHA256:
+b90524a1e1b9c3e0c8d163a4c86a603d241cbab86c670d6d55c53cd78de768c1.
+The usual non-allocatable .stack_sizes modpost warnings are due
+to the explicit stack audit. Evidence hashes in SHA256SUMS.
