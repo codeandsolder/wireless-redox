@@ -252,6 +252,19 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
             .map_err(|_| EINVAL)
     }
 
+    /// Close the original logical link before releasing its upper lifetime.
+    /// No physical fence is needed to stop attribution.
+    pub(crate) fn close_cnm(&self, binding: cnm_residency::Binding) -> Result {
+        let _registry = self.registry.lock();
+        self.cnm.lock().close(binding).map_err(|_| EINVAL)
+    }
+
+    /// Latest qualified observation for the original still-active lifetime.
+    pub(crate) fn cnm_latest(&self, binding: cnm_residency::Binding) -> Option<cnm_residency::Receipt> {
+        let registry = self.registry.lock();
+        self.cnm.lock().latest(&registry, binding)
+    }
+
     /// Historical raw diagnostic observation. No RF or lifetime authority.
     pub(crate) fn cnm_raw(&self, bss: u8) -> Option<cnm_residency::Raw> {
         self.cnm.lock().latest_raw(bss)
