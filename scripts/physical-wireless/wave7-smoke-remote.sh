@@ -324,11 +324,16 @@ native_payload() {
     printf 'kernel_note_sha256=%s\npayload_sha256=%s\nrf_band=%s\n' "$kernel_note" "$payload" "$band"
 }
 
-native_running() {
-    local note="$1" path
+native_group_identity() {
+    local note="$1"
     image_helper wave7_native_radio_guard "$marker" /sys /etc running || die 'native group not running'
     [ "$(digest "/sys/module/$driver/notes/.note.gnu.build-id")" = "$note" ] ||
         die 'loaded production module note mismatch'
+}
+
+native_running() {
+    local note="$1" path
+    native_group_identity "$note"
     printf 'loaded_module_note_sha256=%s\n' "$note"
     for path in /sys/class/remoteproc/*; do
         [ -d "$path" ] || continue
@@ -338,6 +343,39 @@ native_running() {
     iw dev
     wired_path
 }
+
+# Re-attest the exact boot payload, original paired platform owners and
+# the single AP interface used by the shared traffic measurement.
+# The shared native-proof functions are supplied in the SSH script stream.
+native_ap_identity() (
+    local expected_boot="$1" mode="$2" release="$3" band="$4"
+    local knote="$5" mnote="$6" payload="$7" ksize="$8" khash="$9"
+    shift 9
+    local rsize="$1" rhash="$2" ap="$3" id ipq qcn info interface again
+    native_iface_valid "$ap" || die 'invalid AP interface'
+    id=$(boot_id) || die 'missing boot identity'
+    [ "$id" = "$expected_boot" ] || die 'not the verified native boot'
+    native_payload "$mode" "$release" "$band" "$knote" "$payload" "$ksize" "$khash" "$rsize" "$rhash" >/dev/null
+    native_boot_receipts >/dev/null
+    native_group_identity "$mnote"
+    ipq=$(image_helper wave7_native_radio_platform /sys qcom,ipq5332-wifi) || die 'missing integrated platform owner'
+    qcn=$(image_helper wave7_native_radio_platform /sys qcom,qcn6432-wifi) || die 'missing hybrid platform owner'
+    [ "$ipq" != "$qcn" ] || die 'duplicate physical platform owner'
+    info=$(iw dev "$ap" info) || die 'cannot observe AP with iw'
+    interface=$(native_interface_snapshot /sys "$ap" AP "$info" "$ipq" "$qcn") ||
+        die 'AP physical identity rejected'
+    again=$(iw dev "$ap" info) || die 'cannot reobserve AP with iw'
+    [ "$interface" = "$(native_interface_snapshot /sys "$ap" AP "$again" "$ipq" "$qcn")" ] ||
+        die 'AP identity changed during observation'
+    native_group_identity "$mnote"
+    [ "$(boot_id)" = "$id" ] || die 'boot changed during observation'
+    [ "$(digest /sys/kernel/notes)" = "$knote" ] || die 'kernel note changed'
+    printf 'boot_id=%s\nkernel_release=%s\nkernel_note_sha256=%s\nmodule_note_sha256=%s\npayload_sha256=%s\n' \
+        "$id" "$release" "$knote" "$mnote" "$payload"
+    printf 'ipq5332=%s\nqcn6432=%s\n' "$(readlink -f "$ipq")" "$(readlink -f "$qcn")"
+    printf '%s\n' "$interface"
+    wired_path
+)
 
 native_boot_receipts() {
     local path
@@ -498,6 +536,11 @@ case "${1:-}" in
     stock)
         [ "$#" -eq 1 ] || die 'stock takes no arguments'
         stock_snapshot
+        ;;
+    ap-identity)
+        [ "$#" -eq 13 ] || die 'AP identity requires verified boot, artifact and interface'
+        shift
+        native_ap_identity "$@"
         ;;
     verify|cycle)
         [ "$#" -eq 12 ] || die 'native action requires artifact and boot identity'
