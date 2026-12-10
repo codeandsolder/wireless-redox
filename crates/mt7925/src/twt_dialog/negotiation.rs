@@ -28,7 +28,7 @@ use super::{Associated, Binding, Error, Prepared};
 /// Requester setup command, independent of the shared proposed schedule.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Mode {
-    /// Ask for an agreement.
+    /// Ask the responder to select the target wake time.
     Request,
     /// Suggest the proposed parameters.
     Suggest,
@@ -84,7 +84,11 @@ fn request(proposal: Agreement, flow: Flow, mode: Mode) -> Result<wire::Individu
     wire::Individual::new(
         0x10, // TWT Information actions are not currently qualified.
         wire::RequestType::from_raw(bits),
-        proposal.schedule.start().ticks,
+        if mode == Mode::Request {
+            0
+        } else {
+            proposal.schedule.start().ticks
+        },
         count,
         mantissa,
         0,
@@ -334,8 +338,11 @@ impl Dialog {
 
     /// Join one actually admitted peer response to the original visible
     /// request. `Some` is the original installation candidate, `None` is a
-    /// definitive nonacceptance whose exact parameters remain in `answer()`. The caller uses the existing ingress/producer gates and
-    /// serializes this receipt with the exact shared agreement authority.
+    /// definitive nonacceptance whose exact parameters remain in `answer()`.
+    /// Construct `current` from the admitted ingress route and independently
+    /// current native link, not from this dialogue. The caller uses the
+    /// existing ingress/producer gates and serializes this receipt with
+    /// the exact shared agreement authority.
     /// Foreign, malformed or duplicate traffic does not change the dialogue.
     /// An actual acceptance that cannot be installed retains unknown
     /// ownership and its raw response for recovery; no synthetic rejection.

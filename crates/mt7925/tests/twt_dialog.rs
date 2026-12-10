@@ -510,6 +510,41 @@ fn setup_request_uses_exact_geometry_and_clear_s1g_header() -> TestResult {
 }
 
 #[test]
+fn request_leaves_target_to_responder_but_suggest_retains_proposed_target() -> TestResult {
+    for (mode, command, target) in [
+        (Mode::Request, wire::Command::Request, 0),
+        (Mode::Suggest, wire::Command::Suggest, TSF_TARGET),
+        (Mode::Demand, wire::Command::Demand, TSF_TARGET),
+    ] {
+        let (registry, _, peer, mut authority) = fixture()?;
+        let pending = setup(&mut authority, SCOPE, 1, SUPPORT)?;
+        let binding = checked(Binding::new(
+            &authority,
+            pending.ticket.id(),
+            &registry,
+            peer,
+            SCOPE,
+        ))?;
+        let (_, dialog) = checked(dialogue(
+            &registry,
+            peer,
+            &mut authority,
+            binding,
+            pending.ticket,
+            mode,
+        ))?;
+        let body = dialog.body();
+        let (request, remaining) = checked(wire::Setup::parse(&body))?;
+        assert!(remaining.is_empty());
+        assert_eq!(request.individual.request.command(), command);
+        assert!(request.individual.request.request());
+        assert_eq!(request.individual.target, target);
+        assert_eq!(request.individual.min_duration, 4);
+    }
+    Ok(())
+}
+
+#[test]
 fn private_dialogue_cannot_receive_and_visible_request_cannot_be_cancelled() -> TestResult {
     let (registry, _, peer, mut authority) = fixture()?;
     let pending = setup(&mut authority, SCOPE, 1, SUPPORT)?;
