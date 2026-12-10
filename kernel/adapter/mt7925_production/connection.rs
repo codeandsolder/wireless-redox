@@ -1311,7 +1311,7 @@ where
                     )
                 })?
             })
-            .map_err(errno)?
+            .map_err(|error| dispatch::Error::platform(error.to_errno()))?
     }
 
     /// Execute the exact admitted association response against its original
