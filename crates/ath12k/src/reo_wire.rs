@@ -72,13 +72,9 @@ impl Command {
     /// status. Unused descriptor bytes are zeroed.
     pub fn encode(self, header: CommandHeader) -> Result<[u8; COMMAND_BYTES], Error> {
         let (tag, address, flags, info1, info2) = match self {
-            Self::QueueStats { address, clear } => (
-                281_u32,
-                Some(address),
-                u32::from(clear) << 8,
-                0_u32,
-                0_u32,
-            ),
+            Self::QueueStats { address, clear } => {
+                (281_u32, Some(address), u32::from(clear) << 8, 0_u32, 0_u32)
+            }
             Self::FlushEntireCache => {
                 if !header.status_required {
                     return Err(Error::StatusRequired);

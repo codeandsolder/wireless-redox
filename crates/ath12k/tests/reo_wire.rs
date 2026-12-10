@@ -381,7 +381,10 @@ fn physical_entire_cache_flush_failure_is_correlated_not_retirement() -> Result<
         // headers include the final padding dword in the declared body.
         let corrected = Command::FlushEntireCache.encode(header(1, true)?)?;
         assert_eq!(bytes.get(..4), Some(0x9236_u32.to_le_bytes().as_slice()));
-        assert_eq!(corrected.get(..4), Some(0xa236_u32.to_le_bytes().as_slice()));
+        assert_eq!(
+            corrected.get(..4),
+            Some(0xa236_u32.to_le_bytes().as_slice())
+        );
         assert_eq!(corrected.get(4..), bytes.get(4..));
         assert_eq!(field(result, "len=")?, "104");
         // The receipt records the observed payload prefix, not its reserved tail.
