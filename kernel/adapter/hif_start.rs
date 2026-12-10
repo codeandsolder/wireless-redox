@@ -600,7 +600,7 @@ impl Stage {
 }
 
 struct State<P: htc::Protocol> {
-    storage: Storage,
+    storage: KBox<Storage>,
     interrupts: Option<platform_irq::Armed>,
     controller: htc::Controller<P>,
     hif: Option<Hif<htc::Controller<P>>>,
@@ -831,7 +831,7 @@ impl<P: htc::Protocol> Owner<P> {
             Ok(armed.device().clone())
         })?;
         let boot = resources.boot();
-        let storage = Storage::allocate(bound, boot)?;
+        let storage = KBox::new(Storage::allocate(bound, boot)?, GFP_KERNEL)?;
         let controller = htc::Controller::new(boot, device, peers, group_admission, protocol)?;
         let state = State {
             storage,
