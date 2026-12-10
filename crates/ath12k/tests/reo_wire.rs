@@ -778,7 +778,10 @@ fn physical_entire_cache_flush_failure_is_correlated_not_retirement() -> Result<
                 .map_err(|_| TestError::Stage)?,
             reo::CacheProgress::Waiting
         );
-        assert_eq!(backend.0.borrow().entries[0].1.as_slice(), bytes.as_slice());
+        assert_eq!(backend.0.borrow().entries[0].1.as_slice(), corrected.as_slice());
+        // Inject the captured failed status into the corrected command
+        // lane to verify terminal failure handling. The physical capture
+        // used the shorter command, not this corrected publication.
         backend.consume_published();
         assert_eq!(
             ring.cache_retirement_status(boot, status, 10),
