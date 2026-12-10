@@ -1159,12 +1159,7 @@ impl<'a> CookieCmem<'a> {
                 device, extents, ..
             } => {
                 for offset in [base, last] {
-                    extents
-                        .resolve(Register {
-                            space: Space::Device,
-                            offset,
-                        })
-                        .map_err(|_| EINVAL)?;
+                    extents.resolve_cmem(offset).map_err(|_| EINVAL)?;
                 }
                 Ok(Self::Direct(device))
             }

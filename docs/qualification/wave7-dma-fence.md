@@ -1932,3 +1932,73 @@ Exact WBE1.4 PD1 b0074774/b007478c and PD2 d007b6a8/d007b6b8 select RXDMA MLO pr
 Experimental candidate ba9b4087 (module SHA256 9a4a194b79d2e322757183cfddddb47716751bf10f014253899eee753c7da959) attempted a host HIF read of 0x9427f8 after the previous mode-8 gate sequence. The first read caused synchronous external abort ESR 0x96000210 in ath12k_ahb_read32+0x2c/0x58, called by wave7_group_rxdma_mlo_observe+0x88/0x138. No RXDMA register value was obtained. The router rebooted. This does not constitute a DMA fence or evidence of DMA inactivity. The experimental host access has been reverted. Do not retry LMAC host MMIO in this state or assume that a valid DSP register offset is a host-accessible address.
 
 Receipt: /home/jan/build/wireless-redox/quality/physical-qualification-20261206/wave7-fence-354-20261210-rxdma-mlo (Asus). pstore.txt SHA256 ad06e46f0e95e2b435546f57778b18602603ed441805f197df86ec25d115a0e1. Boot changed from a0a58c7e-3367-47f1-b2ce-6817babc4ff1 to b916552d-0815-4b7b-b39b-0a49020f2117. Restored stock wifi7 module and AP on both bands; original config hash aa28aa73291f2f7156f67e31b4afd3a545c22f3cd88c08974a16628d307eb183 unchanged, three remoteprocs running, stock driver bound, candidate absent. Status stock-ap-restored-after-reboot-not-fenced. Hardware lease released.
+
+### TQM prefetch-block qualification and host route enforcement (2026-12-10)
+
+Exact WBE1.4 PD1 b014d270 and PD2 d0167fec assert TQM control
+0xa3c000 bit 3 before bounded prefetch/state-machine polling. PD1
+b008067c and PD2 d00880c4 inspect the prefetch counts (bits 16..23)
+in ordinary ingress rings and both TQM MLO ingress rings. The latter
+registers are at 0xa3c548/0xa3c5d8 on PD1, +4 on PD2. The broader
+firmware branch also checks TQM state-machine words; the narrower
+branch checks the low twenty bits of 0xa3c460. These are firmware
+operations, not necessarily writable from the host.
+
+Mode 9 (tqm-idle) adds a separate lease-qualified reversible
+experiment after the existing CE, host sources, aggregate TCL,
+RXDMA0 gates and three WBM MLO admission stages. It attempts to
+assert only bit 3 on both members, with exact readback, and only
+requests ordinary UMAC idle while both prefetch blocks remain held.
+It restores the original TQM controls before stock retirement.
+No LMAC host access, reset, override or forced idle is involved.
+
+Candidate source 73e60b33, SHA256
+3b0d1fbc8909da57d5efe72872d7b772473935d15c32eeba1a790a0204d41055:
+the paired request was rejected (stable=0, drained=0, restored=1,
+poll=0). AP and boot were restored; this initial receipt lacked
+individual write readbacks, so its qualification remained incomplete.
+Receipt wave7-fence-354-20261210-tqm-idle/cycle.txt SHA256
+0b8f62ffaaf0e1fca6cf60eda84ace6fdc7eb7c9931e13a24ef35bdd1d01bc60.
+
+Diagnostic candidate source 49c3cb9c, SHA256
+e41bc8cab4acc8ec499243c45bf9cc5236ee8b34e88c7f46debc58ba1805dcf8:
+IPQ5332 accepted 0x1 -> 0x9; QCN6432 returned 0x1 to the same
+request. The pair therefore never held the prefetch block. No
+subsequent UMAC idle request or TQM drain poll occurred. Both controls
+were restored to 0x1 and independently reobserved. Original AP,
+configuration, and boot b916552d-0815-4b7b-b39b-0a49020f2117 restored.
+Receipt wave7-fence-354-20261210-tqm-diagnostic/cycle.txt SHA256
+65334a9fd7486587a51a84ddb5374e39e4b2f2e3a571d4d6262b3be5766818a8:
+11,651 complete events, both OFF/join acknowledgements, no early
+coherent frees, 4/5 early streaming unmaps and 180 subsequent
+coherent frees per member. Both hardware leases released.
+
+Receipt verifier accepts this specific negative result only with
+exact requested/observed controls, unique members, original and
+restored controls, no subsequent idle/drain assertion and complete
+prior barrier/retirement/trace evidence. Six mutations of the real
+receipt (accepted instead of refused, failed restoration, invented
+drain, duplicate member, fake idle, truncated trace) rejected.
+Earlier corrected mode-8 receipt still passes. No paired TQM gate,
+no interconnect fence, no retirement witness.
+
+Native direct register routing now distinguishes the host-owned CE
+resource and common UMAC window from the separate firmware-granted
+CMEM aperture. Like the fixed hybrid mapping, direct MMIO rejects
+firmware-owned register addresses outside those qualified routes,
+even when the mapped resource is large enough. This rejects both
+observed RXDMA producer bases before reaching the MMIO operation.
+The existing QMI-granted CMEM route checks its extent separately;
+no arbitrary direct register route is added.
+
+Both deployed firmware images contain platform_athdiag.c read
+handlers (PD1 b0335608, PD2 d035a860), including the standard
+WLFW 0x30 request schema corroborated by ath10k qmi_wlfw_v01.
+They use runtime address translation and a runtime-initialized
+whitelist; static analysis does not yet establish the permitted
+live LMAC register-access contract. A read-only service inventory
+confirmed the stock AP remained on the restored boot; the router
+does not have qrtr-lookup or a QMI diagnostic client installed.
+No diagnostic register request, firmware change, or whitelist
+bypass was attempted. Firmware-side LMAC producer observation
+and a genuine paired admission/drain mechanism remain required.
