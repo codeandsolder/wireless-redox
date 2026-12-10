@@ -1164,3 +1164,52 @@ firmware-selection-qcn.log, firmware-selection-clippy.log,
 startup-wait-final-tests.log, startup-wait-final-clippy.log,
 arm64-startup-waits-final.log, arm64-startup-waits-final-stack.log,
 startup-waits-module-evidence.txt.
+
+## 2026-12-10 — fair WLFW dispatch and group memory admission
+
+The serialized WLFW worker now drives one advancement after each
+nonblocking receive, including unrelated QRTR messages. An empty
+receive with no possible advancement sleeps; a stopped owner never
+advances. Budget exhaustion reschedules the original worker, without
+a second command lane. A test completes actual Discovery, then floods
+it with 129 unrelated datagrams; the original Lane publishes exactly
+one PHY command during the first bounded pass, without waiting for
+the socket to empty. Other tests cover idle progress and stopping.
+The original group admission lease also covers physical mapping and
+zeroing of shared firmware memory before publication of the QMI grant.
+
+Before firmware ingress opens, PendingGroup checks the actual fixed
+reservations of every newly admitted member against every original
+member. Private DDR/M3 may not overlap other private or shared
+reservations. Two supplied MLO reservations must describe exactly
+the same physical extent. A nonparticipant may omit MLO. Existing
+firmware request layout checks remain authoritative after startup.
+
+Actual retained 5 GHz and 6 GHz image DTBs were inspected by exact
+binary node identity and phandle (not ambiguous fdtget path matching:
+the unqualified wifi node can match wifi@c000000). Both match mode 2,
+IPQ DDR 0x4a900000+0x2100000, M3 0x4ca00000+0x100000,
+BDF 0x4bd00000; QCN DDR 0x4ce00000+0xe00000,
+M3 0x4dc00000+0x100000, BDF 0x4ce00000; exact common MLO
+0x4e000000+0x900000. All reserved regions are no-map. Both variants
+pass the cross-member geometry checks. DTB SHA256s:
+5 GHz ea9466820067177c2442e4924874b25996a8fa490705e5abfad26214fc526c32
+6 GHz 8c61958ee56c064deec60f377bcf29d44818befa5d24cc92a82ac6afbc36226c.
+
+Device-specific probe diagnostics identify the original acquisition
+stage (including deferred dependencies), physical RF/QRTR identity
+and firmware manifest MLO evidence. Group admission logs actual
+boot, group, slot and whether the physical inventory is complete.
+They complement the existing firmware/HIF/wiphy stage traces.
+
+Final hosted results: 37/37 dispatch/lifecycle tests and 20/20
+resource/group/memory tests, both strict Clippy invocations passed.
+Combined source 0bc4ac6b4b2c65fca5a0331ace32e52432883134 linked the actual
+ARM64 coldboot module on the retained ordinary OpenWrt target,
+2862 measured frames, maximum 2048 bytes. The target's mod_unload
+vermagic deliberately makes this a nonadmissible link control.
+The independently running #404 negative trial and exact diagnostic
+image at b422395b are not repinned. Evidence in worker build:
+fair-pass-tests.log, fair-pass-clippy.log, group-memory-tests.log,
+group-memory-clippy.log, group-memory-actual-dtb.log,
+arm64-fair-pass-final.log, arm64-fair-pass-final-stack.log.
