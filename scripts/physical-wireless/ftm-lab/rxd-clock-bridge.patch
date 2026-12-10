@@ -1,0 +1,126 @@
+--- a/capture.c
++++ b/capture.c
+@@ -91,0 +92,23 @@
++/* Exact installed mt792x_get_tsf uses LPON band zero, TCR(n)
++ * RMW OR 3 (software read latch), then UTTR0/UTTR1. Existing
++ * diagnostic owns the sleeping device mutex and runtime wake for
++ * this exchange; do not recursively call that stock callback.
++ * Static BAR mapping 0x820eb000 -> 0x24200 verified on this part.
++ * The latch-read command does not overwrite the TSF value. */
++#define CLOCK_RECORDS 8192
++#define LPON_BAR 0x24200
++struct clock_record {
++    __le64 before_ns, after_ns, tsf, route_epoch;
++    __le32 phase, ordinal, tcr, flags;
++};
++static struct clock_record clock_records[CLOCK_RECORDS];
++static struct debugfs_blob_wrapper clock_blob = { .data = clock_records };
++static bool clock_bridge;
++module_param(clock_bridge, bool, 0400);
++static unsigned int clock_count, clock_omac, clock_matches;
++static int clock_error;
++static __le32 clock_status[3];
++static struct debugfs_blob_wrapper clock_status_blob = {
++    .data = clock_status, .size = sizeof(clock_status),
++};
++static void clock_take(void __iomem *bar, u32 phase, u32 ordinal);
+@@ -92,0 +116,50 @@
++
++static void clock_vif(void *unused, u8 *mac, struct ieee80211_vif *vif)
++{
++    struct mt792x_vif *mvif = (void *)vif->drv_priv;
++    if (vif->type != NL80211_IFTYPE_STATION || !vif->cfg.assoc ||
++        vif->valid_links || memcmp(vif->cfg.ap_addr, peer_mac, ETH_ALEN))
++        return;
++    if (mvif->bss_conf.mt76.band_idx != 0 ||
++        mvif->bss_conf.mt76.omac_idx > HW_BSSID_MAX)
++        return;
++    clock_omac = mvif->bss_conf.mt76.omac_idx;
++    clock_matches++;
++}
++
++static void clock_take(void __iomem *bar, u32 phase, u32 ordinal)
++{
++    struct clock_record *r;
++    u32 tcr, low, high;
++    u64 before, after;
++    if (!clock_bridge || clock_error)
++        return;
++    if (clock_count == ARRAY_SIZE(clock_records)) {
++        clock_error = -ENOSPC;
++        return;
++    }
++    tcr = readl(bar + LPON_BAR + 0xa8 + clock_omac * 4);
++    if (tcr == U32_MAX) {
++        clock_error = -EIO;
++        return;
++    }
++    before = ktime_get_ns();
++    writel(tcr | 3, bar + LPON_BAR + 0xa8 + clock_omac * 4);
++    low = readl(bar + LPON_BAR + 0x80);
++    high = readl(bar + LPON_BAR + 0x84);
++    after = ktime_get_ns();
++    if (low == U32_MAX && high == U32_MAX) {
++        clock_error = -EIO;
++        return;
++    }
++    r = &clock_records[clock_count++];
++    r->before_ns = cpu_to_le64(before);
++    r->after_ns = cpu_to_le64(after);
++    r->tsf = cpu_to_le64((u64)low | ((u64)high << 32));
++    r->route_epoch = cpu_to_le64(route_changed ? route_ns : 0);
++    r->phase = cpu_to_le32(phase);
++    r->ordinal = cpu_to_le32(ordinal);
++    r->tcr = cpu_to_le32(tcr);
++    r->flags = cpu_to_le32((native_measure ? 1 : 0) |
++                           (native_burst_active ? 2 : 0));
++}
+@@ -292,0 +366 @@
++    clock_take(t->bar, 0, ack_count);
+@@ -395 +469 @@
+-        u32 reg = readl(t->bar + RMAC0);
++        u32 reg;
+@@ -396,0 +471,3 @@
++        if (!native_measure)
++            clock_take(t->bar, 1, ack_count + 1);
++        reg = readl(t->bar + RMAC0);
+@@ -483,0 +561,7 @@
++            if (!native_measure) {
++                u32 after = readl(t->bar + RMAC0);
++                if (after >> 28 == 14 && readl(t->bar + DMA0) == 0xd001)
++                    clock_take(t->bar, 2, ack_count);
++                else if (clock_bridge)
++                    clock_error = -ESTALE;
++            }
+@@ -759,0 +844,16 @@
++    if (clock_bridge) {
++        static_assert(sizeof(struct mt76_vif_link) == 72);
++        static_assert(sizeof(struct mt792x_bss_conf) == 152);
++        static_assert(sizeof(struct mt792x_vif) == 6120);
++        static_assert(offsetof(struct mt792x_vif, bss_conf.mt76.omac_idx) == 2);
++        static_assert(offsetof(struct mt792x_vif, bss_conf.mt76.band_idx) == 3);
++        static_assert(offsetof(struct ieee80211_vif, drv_priv) == 0x8a8);
++        ieee80211_iterate_active_interfaces_atomic(mdev->phy.hw,
++            IEEE80211_IFACE_ITER_NORMAL, clock_vif, NULL);
++        if (clock_matches != 1) {
++            rc = -ENOTCONN;
++            pci_iounmap(pdev, bar);
++            goto release;
++        }
++        pr_info("ftm_active: clock bridge selected LPON OMAC %u\n", clock_omac);
++    }
+@@ -775,0 +876,8 @@
++    if (clock_bridge) {
++        clock_blob.size = clock_count * sizeof(clock_records[0]);
++        clock_status[0] = cpu_to_le32(clock_error);
++        clock_status[1] = cpu_to_le32(clock_omac);
++        clock_status[2] = cpu_to_le32(clock_count);
++        debugfs_create_blob("clock-bridge", 0400, root, &clock_blob);
++        debugfs_create_blob("clock-status", 0400, root, &clock_status_blob);
++    }
+--- a/native_probe.h
++++ b/native_probe.h
+@@ -561,0 +562 @@
++    clock_take(ctx->bar, 1, ack_count + 1);
+@@ -598,0 +600 @@
++    clock_take(ctx->bar, 2, ack_count);
