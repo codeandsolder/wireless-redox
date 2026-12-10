@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Native WLFW over one original Linux QRTR socket. The C boundary only
-//! owns socket operations and the callback lock, not discovery or QMI.
+//! owns socket operations and callback publication, not discovery or QMI.
 
 use core::{num::NonZeroU64, ptr::NonNull};
 use kernel::{
@@ -39,8 +39,8 @@ unsafe extern "C" {
     fn wireless_redox_qrtr_destroy(handle: *mut c_void);
 }
 
-/// Callback runs under the socket callback read lock, potentially in
-/// atomic context. Queue the original owner's work only; never take a
+/// Callback runs in an RCU read section, potentially in hard IRQ
+/// context. Queue the original owner's work only; never take a
 /// sleeping lock, reenter the socket, or synchronously recover.
 pub(crate) trait Wake: Send + Sync + Sized + 'static {
     fn wake(this: ArcBorrow<'_, Self>);
@@ -117,7 +117,7 @@ impl<W: Wake> Socket<W> {
     }
 
     unsafe extern "C" fn notify(cookie: *mut c_void) {
-        // SAFETY: attachment retains the Arc through callback-lock join.
+        // SAFETY: attachment retains the Arc through the detach RCU grace period.
         let wake = unsafe { ArcBorrow::from_raw(cookie.cast::<W>()) };
         W::wake(wake);
     }
