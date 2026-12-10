@@ -521,7 +521,7 @@ check_policy() {
 # getver.sh's numerical upstream count may change when a branch is
 # published; the unique commit suffix is the immutable build identity.
 check_image_source_revision() (
-    local tree=$1 revision=$2 root=$3 version suffix
+    local tree=$1 revision=$2 root=$3 version suffix path
     local -a lines
     [[ "$revision" =~ ^[0-9a-f]{40}$ ]] || fail 'full OpenWrt source revision required'
     for path in etc/openwrt_version etc/openwrt_release; do
@@ -535,7 +535,7 @@ check_image_source_revision() (
     suffix=${BASH_REMATCH[2]}
     printf '%s\n' "$version" | cmp -s - "$root/etc/openwrt_version" ||
         fail 'noncanonical installed OpenWrt version'
-    [[ "$(git -C "$tree" rev-parse --verify "$suffix^{commit}")" == "$revision" ]] ||
+    [[ "$revision" == "$suffix"* && "$(git -C "$tree" rev-parse --verify "$suffix^{commit}")" == "$revision" ]] ||
         fail 'installed OpenWrt source version differs from pinned commit'
     mapfile -t lines < <(rg '^DISTRIB_REVISION=' "$root/etc/openwrt_release")
     [[ ${#lines[@]} == 1 && "${lines[0]}" == "DISTRIB_REVISION='$version'" ]] ||
