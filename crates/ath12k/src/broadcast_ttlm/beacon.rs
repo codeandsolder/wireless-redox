@@ -36,7 +36,7 @@ pub struct Member<'a> {
 /// Incomplete/ambiguous cohort, malformed IEs, mismatched original BSSID,
 /// TTLM elements or current advertised disabled-link status.
 pub fn verify<'a>(
-    members: impl Iterator<Item = Member<'a>> + Clone,
+    members: &(impl Iterator<Item = Member<'a>> + Clone),
     expected: &[Element],
     disabled: u16,
 ) -> Result<(), Error> {
@@ -74,7 +74,7 @@ pub fn verify<'a>(
         let ies = head.get(36..).ok_or(Error::Wire)?;
         let tail = member.template.tail();
         check_mapping(ies, tail, expected)?;
-        check_partners(ies, tail, member.ieee, members.clone(), mask, disabled)?;
+        check_partners(ies, tail, member.ieee, members, mask, disabled)?;
     }
     Ok(())
 }
@@ -116,7 +116,7 @@ fn check_partners<'a>(
     head: &[u8],
     tail: &[u8],
     source: u8,
-    members: impl Iterator<Item = Member<'a>> + Clone,
+    members: &(impl Iterator<Item = Member<'a>> + Clone),
     mask: u16,
     disabled: u16,
 ) -> Result<(), Error> {

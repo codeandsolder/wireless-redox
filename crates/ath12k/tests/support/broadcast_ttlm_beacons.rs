@@ -66,7 +66,7 @@ fn validate(
             template: check(BeaconTemplate::new(head_b, tail_b))?,
         },
     ];
-    Ok(beacon::verify(members.into_iter(), expected, disabled))
+    Ok(beacon::verify(&members.into_iter(), expected, disabled))
 }
 
 #[test]

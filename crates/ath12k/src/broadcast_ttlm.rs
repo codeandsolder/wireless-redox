@@ -62,7 +62,7 @@ impl From<tid_link::Error> for Error {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RouteIdentity {
     pub(crate) vif: VifTarget,
-    pub(crate) revision: u64,
+    pub(crate) vdev_revision: u64,
     pub(crate) mld: [u8; 6],
     pub(crate) bssid: [u8; 6],
     pub(crate) hardware: u8,
@@ -1085,7 +1085,7 @@ impl Slot {
         }
         route.ingress = Some(IngressArm {
             stamp,
-            vdev_revision: identity.revision,
+            vdev_revision: identity.vdev_revision,
             bssid: identity.bssid,
             last: stamp.sequence(),
         });
@@ -1135,7 +1135,7 @@ impl Slot {
             });
         }
         beacon::verify(
-            members.iter().flatten().copied(),
+            &members.iter().flatten().copied(),
             pending.elements.as_slice(),
             pending.disabled,
         )?;
@@ -1160,7 +1160,7 @@ impl Slot {
         if self.routes.iter().flatten().any(|route| {
             route.ingress.is_none_or(|arm| {
                 route.vif == ticket.target
-                    && (arm.vdev_revision != source.revision
+                    && (arm.vdev_revision != source.vdev_revision
                         || arm.bssid != source.bssid
                         || route.hardware != source.hardware
                         || self.mld != Some(source.mld)

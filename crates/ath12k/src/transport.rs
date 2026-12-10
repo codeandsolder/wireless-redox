@@ -3005,7 +3005,7 @@ impl Transport {
             ready.plan().endpoint(),
             broadcast_ttlm::RouteIdentity {
                 vif: original,
-                revision,
+                vdev_revision: revision,
                 mld,
                 bssid,
                 hardware,

@@ -370,23 +370,6 @@ fn broadcast_mapping_uses_real_ce_doorbell_and_original_wmi_ingress() -> Result<
             .count()
     };
     let heads = head_count();
-    // A changed/missing immutable template revokes qualification even
-    // after mapping, before any CE doorbell or authority transition.
-    assert!(slot.qualify_beacons(prepared.ticket, &[]).is_err());
-    assert!(
-        ring.submit_broadcast_ttlm(
-            HTC_PIPE,
-            &mut transport,
-            &mut pending,
-            &mut slot,
-            &mut authority
-        )
-        .is_err()
-    );
-    assert!(pending.is_some());
-    assert_eq!(head_count(), heads);
-    assert_eq!(authority.advertisement(), before);
-    qualify_beacon(&mut slot, prepared)?;
     backend.fail(true);
     assert!(
         ring.submit_broadcast_ttlm(
@@ -601,5 +584,69 @@ fn broadcast_mapping_uses_acknowledged_hardware_selector_not_caller_guess() -> R
     );
     assert_eq!(transport.available(endpoint), available);
     check(slot.ingress_fenced(prepared.ticket))?;
+    Ok(())
+}
+
+#[test]
+fn broadcast_mapping_changed_staged_beacon_cannot_publish_mapped_command() -> Result<(), String> {
+    let (mut transport, endpoint, target) = runtime(true)?;
+    let (mut authority, mut slot, prepared, bytes) = transaction(&transport, target)?;
+    let before = authority.advertisement();
+    let payload = &bytes[..prepared.bytes];
+    check(transport.arm_broadcast_ttlm(&mut slot, prepared.ticket, target))?;
+    qualify_beacon(&mut slot, prepared)?;
+    let reservation = check(transport.prepare_broadcast_ttlm(&mut slot, prepared.ticket, payload))?;
+    let credits = reservation.credits();
+    let mut pending = Some(map(&slot, reservation, payload)?);
+    let backend = Backend::default();
+    let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+    let mut ring = check(Tx::new(&mut Some((
+        initialize(HTC_PIPE)?.tx.ok_or("source")?,
+        backend.clone(),
+        &mut slots,
+    ))))?;
+    // Incomplete requalification revokes even an already mapped command.
+    assert!(slot.qualify_beacons(prepared.ticket, &[]).is_err());
+    let heads = backend
+        .0
+        .borrow()
+        .events
+        .iter()
+        .filter(|e| matches!(e, Event::Head(_)))
+        .count();
+    assert!(
+        ring.submit_broadcast_ttlm(
+            HTC_PIPE,
+            &mut transport,
+            &mut pending,
+            &mut slot,
+            &mut authority
+        )
+        .is_err()
+    );
+    assert!(pending.is_some());
+    assert_eq!(transport.reserved(endpoint), credits);
+    assert_eq!(authority.advertisement(), before);
+    assert_eq!(
+        backend
+            .0
+            .borrow()
+            .events
+            .iter()
+            .filter(|e| matches!(e, Event::Head(_)))
+            .count(),
+        heads
+    );
+    qualify_beacon(&mut slot, prepared)?;
+    assert_eq!(
+        check(ring.submit_broadcast_ttlm(
+            HTC_PIPE,
+            &mut transport,
+            &mut pending,
+            &mut slot,
+            &mut authority
+        ))?,
+        1
+    );
     Ok(())
 }
