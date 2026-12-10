@@ -1470,12 +1470,12 @@ impl<R: rf::PolicyProvider> Datapath<R> {
     /// firmware, or allocating under Core. MLD scalar statistics do not
     /// silently choose an arbitrary link.
     #[inline(never)]
-    pub(crate) fn with_station<R>(
+    pub(crate) fn with_station<T>(
         &self,
         view: InterfaceView,
         selection: StationSelection,
-        consume: impl FnOnce(Option<StationRecord<'_>>) -> dispatch::Result<R>,
-    ) -> dispatch::Result<R> {
+        consume: impl FnOnce(Option<StationRecord<'_>>) -> dispatch::Result<T>,
+    ) -> dispatch::Result<T> {
         let owner = Self::find(&self.stations, view.id.wire())?;
         if owner.id != view.id {
             return Err(dispatch::Error::STALE);
