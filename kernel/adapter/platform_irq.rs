@@ -79,25 +79,23 @@ fn direct(device: &DeviceRef) -> Result<Routing> {
     Routing::direct(ce, dp).map_err(|_| EINVAL)
 }
 
-struct Domain(DeviceRef);
+struct Domain {
+    device: DeviceRef,
+    vectors: KBox<[Vector; HYBRID_COUNT]>,
+}
 
 impl Drop for Domain {
     fn drop(&mut self) {
         // SAFETY: exclusive original allocation; release only after its
         // physical registrations are gone and its producers are fenced.
-        unsafe { wireless_redox_msi_release(self.0.raw().cast()) };
+        unsafe { wireless_redox_msi_release(self.device.raw().cast()) };
     }
 }
 
 #[inline(never)]
 fn hybrid(device: &DeviceRef) -> Result<(Domain, Routing)> {
     let mut raw = KBox::new([RawVector::default(); HYBRID_COUNT], GFP_KERNEL)?;
-    // SAFETY: platform device is exclusively bound; output covers count.
-    kernel::error::to_result(unsafe {
-        wireless_redox_msi_allocate(device.raw().cast(), raw.as_mut_ptr(), HYBRID_COUNT as u32)
-    })?;
-    let domain = Domain(device.clone());
-    let mut vectors = KBox::new(
+    let vectors = KBox::new(
         [Vector {
             irq: NonZeroU32::MIN,
             message: Msi {
@@ -107,7 +105,15 @@ fn hybrid(device: &DeviceRef) -> Result<(Domain, Routing)> {
         }; HYBRID_COUNT],
         GFP_KERNEL,
     )?;
-    for (vector, raw) in vectors.iter_mut().zip(raw.iter().copied()) {
+    // SAFETY: platform device is exclusively bound; output covers count.
+    kernel::error::to_result(unsafe {
+        wireless_redox_msi_allocate(device.raw().cast(), raw.as_mut_ptr(), HYBRID_COUNT as u32)
+    })?;
+    let mut domain = Domain {
+        device: device.clone(),
+        vectors,
+    };
+    for (vector, raw) in domain.vectors.iter_mut().zip(raw.iter().copied()) {
         *vector = Vector {
             irq: NonZeroU32::new(raw.irq).ok_or(EINVAL)?,
             message: Msi {
@@ -116,7 +122,7 @@ fn hybrid(device: &DeviceRef) -> Result<(Domain, Routing)> {
             },
         };
     }
-    let routing = Routing::hybrid(&vectors).map_err(|_| EINVAL)?;
+    let routing = Routing::hybrid(&domain.vectors).map_err(|_| EINVAL)?;
     Ok((domain, routing))
 }
 
@@ -156,12 +162,14 @@ impl Prepared {
 
     /// Retain the domain even on incomplete ring initialization.
     pub(crate) fn arm(self) -> Armed {
-        Armed {
+        let armed = Armed {
             boot: self.boot,
             device: ManuallyDrop::new(self.device),
             domain: ManuallyDrop::new(self.domain),
             routing: self.routing,
-        }
+        };
+        armed.report_vectors();
+        armed
     }
 }
 
@@ -180,6 +188,29 @@ impl Armed {
 
     pub(crate) const fn routing(&self) -> &Routing {
         &self.routing
+    }
+
+    /// Complete original MSI allocation in descriptor-index order.
+    /// No vector is assigned to another consumer by reading this inventory.
+    /// Direct interrupt domains have no MSI descriptors.
+    pub(crate) fn hybrid_vectors(&self) -> Option<&[Vector; HYBRID_COUNT]> {
+        self.domain.as_ref().map(|domain| &*domain.vectors)
+    }
+
+    #[inline(never)]
+    fn report_vectors(&self) {
+        if let Some(vectors) = self.hybrid_vectors() {
+            for (index, vector) in vectors.iter().enumerate() {
+                pr_info!(
+                    "Wave7 MSI allocation: boot={:?} index={} irq={} address={:#x} data={:#x}\n",
+                    self.boot,
+                    index,
+                    vector.irq,
+                    vector.message.address,
+                    vector.message.data,
+                );
+            }
+        }
     }
 
     pub(crate) fn chip(&self) -> Chip {
