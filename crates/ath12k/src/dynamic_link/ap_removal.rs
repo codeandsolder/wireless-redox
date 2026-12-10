@@ -111,7 +111,7 @@ impl<'a> ApRemovalRoute<'a> {
     }
 
     /// Exact firmware VDEV incarnation, not a station or a bare wire ID.
-    #[must_use]
+    #[must_use = "route the removal to the original VDEV incarnation"]
     pub const fn target(self) -> VifTarget {
         self.identity.target
     }
@@ -147,7 +147,7 @@ pub struct ApRemovalTicket {
 
 impl ApRemovalTicket {
     /// Original physical VDEV; the host serial is not echoed by firmware.
-    #[must_use]
+    #[must_use = "correlate the original command with its physical VDEV"]
     pub const fn target(self) -> VifTarget {
         self.target
     }
@@ -164,7 +164,7 @@ pub struct ApRemovalStamp {
 
 impl ApRemovalStamp {
     /// Exact AP command whose original VDEV owns this observation.
-    #[must_use]
+    #[must_use = "consume the observation only against its original AP removal"]
     pub const fn ticket(self) -> ApRemovalTicket {
         self.ticket
     }

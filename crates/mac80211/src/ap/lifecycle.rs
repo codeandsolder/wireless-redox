@@ -282,7 +282,7 @@ impl<C, T> ApLink<C, T> {
 
     /// Identity of the original active beacon producer, distinct from a
     /// subsequent start of the same registered link.
-    #[must_use]
+    #[must_use = "bind countdowns to the exact active beacon incarnation"]
     pub const fn beacon_identity(&self) -> Option<BeaconIdentity> {
         match &self.clock {
             Some(clock) => Some(clock.identity()),

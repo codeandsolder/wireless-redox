@@ -228,20 +228,20 @@ impl<'a> AssociationLink<'a> {
     }
 
     /// Original cross-domain binding for the wire encoder.
-    #[must_use]
+    #[must_use = "use the original association binding when encoding the command"]
     pub const fn binding(self) -> Binding {
         self.binding
     }
 
     /// Original firmware hardware link, independent of IEEE numbering.
-    #[must_use]
+    #[must_use = "correlate hardware link IDs independently of IEEE numbering"]
     pub const fn hardware_link(self) -> u8 {
         self.hardware_link
     }
 
     /// Whether the original peer and VDEV both have committed live admission.
     /// Feature, clock, regulatory and RF policy still belong to their owners.
-    #[must_use]
+    #[must_use = "check that both original owners still admit the operation"]
     pub const fn is_live(self) -> bool {
         self.live
     }
@@ -562,7 +562,7 @@ pub struct Completed<'a> {
 
 impl Completed<'_> {
     /// Exact completed query; its response route still requires drain.
-    #[must_use]
+    #[must_use = "retain the exact query until its response route drains"]
     pub const fn ticket(&self) -> Ticket {
         self.ticket
     }
@@ -643,19 +643,19 @@ impl<'t, 'a, 'p> VerifiedReport<'t, 'a, 'p> {
     }
 
     /// The original query whose report was consumed.
-    #[must_use]
+    #[must_use = "correlate the verified report with its original query"]
     pub const fn ticket(&self) -> Ticket {
         self.completed.ticket()
     }
 
     /// Firmware's raw result status, including failed queries.
-    #[must_use]
+    #[must_use = "distinguish firmware failure from a successful link report"]
     pub const fn status(&self) -> u32 {
         self.completed.report().status
     }
 
     /// Firmware's raw hardware mode index, not a radio identifier.
-    #[must_use]
+    #[must_use = "retain the original hardware mode without interpreting it as a radio ID"]
     pub const fn hardware_mode(&self) -> u32 {
         self.completed.report().hw_mode
     }
@@ -709,7 +709,7 @@ pub struct Ticket {
 
 impl Ticket {
     /// Original query binding and address.
-    #[must_use]
+    #[must_use = "validate the original query against the same association"]
     pub const fn query(self) -> Query {
         self.query
     }
@@ -728,7 +728,7 @@ pub struct ReportStamp {
 
 impl ReportStamp {
     /// Exact published query whose result was retained at ingress.
-    #[must_use]
+    #[must_use = "consume only the exact report retained by ingress"]
     pub const fn ticket(self) -> Ticket {
         self.ticket
     }
@@ -793,7 +793,7 @@ pub struct QuerySlot {
 
 impl QuerySlot {
     /// Initialize private query state for the original radio's WMI ingress.
-    #[must_use]
+    #[must_use = "retain one response lane for the entire original radio lifetime"]
     pub const fn new(radio: Radio) -> Self {
         Self {
             radio: Some(radio),

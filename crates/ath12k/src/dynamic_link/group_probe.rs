@@ -92,7 +92,7 @@ pub struct GroupProbe {
 
 impl GroupProbe {
     /// Bind the complete sparse physical inventory.
-    #[must_use]
+    #[must_use = "retain one publication clock per original physical inventory"]
     pub const fn new(inventory: &Inventory) -> Self {
         Self {
             inventory: *inventory,

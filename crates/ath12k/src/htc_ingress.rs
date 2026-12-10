@@ -437,7 +437,7 @@ impl<T> Received<T> {
     }
 
     /// Borrow the original CPU packet, even on a validation failure.
-    #[must_use]
+    #[must_use = "retain the original packet even when ingress rejects it"]
     pub const fn owner(&self) -> &T {
         &self.owner
     }
@@ -482,13 +482,13 @@ pub struct Delivery<T> {
 
 impl<T> Delivery<T> {
     /// Disposition validated for this exact completed packet.
-    #[must_use]
+    #[must_use = "use the disposition validated against the original packet"]
     pub const fn event(&self) -> Event {
         self.event
     }
 
     /// Original CPU owner; do not mutate through shared references.
-    #[must_use]
+    #[must_use = "borrow the same packet used to validate the disposition"]
     pub const fn owner(&self) -> &T {
         &self.owner
     }
@@ -533,7 +533,7 @@ impl<T: AsRef<[u8]>> Delivery<T> {
 /// The caller serializes the physical group and transport; the original
 /// CPU owner provides its immutable bytes. The event cannot outlive or be
 /// substituted for another packet when consuming a Delivery.
-#[must_use]
+#[must_use = "dispose of or deliver the original synchronized packet"]
 pub fn receive_runtime<T: AsRef<[u8]>>(
     transport: &mut Transport,
     packet: CpuReceived<T>,

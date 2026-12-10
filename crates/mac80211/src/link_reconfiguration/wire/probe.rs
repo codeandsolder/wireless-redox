@@ -34,7 +34,7 @@ pub struct Timers {
 
 impl Timers {
     /// Start collecting observations for the original MLD.
-    #[must_use]
+    #[must_use = "collect all removal observations against one MLD"]
     pub const fn new(mld: Address) -> Self {
         Self {
             mld,
@@ -61,7 +61,7 @@ impl Timers {
     }
 
     /// No qualified observations have been retained.
-    #[must_use]
+    #[must_use = "distinguish absent countdowns from retained observations"]
     pub const fn is_empty(&self) -> bool {
         self.mask == 0
     }

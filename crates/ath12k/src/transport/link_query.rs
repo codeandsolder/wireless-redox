@@ -161,7 +161,7 @@ impl Transport {
 
     /// Check whether this exact published query still awaits its WMI
     /// response. A stamped report wins against a later firmware timer.
-    #[must_use]
+    #[must_use = "avoid timing out a response already stamped at ingress"]
     pub fn link_query_awaiting(&self, ticket: Ticket) -> bool {
         self.link_query.awaiting(ticket)
     }
