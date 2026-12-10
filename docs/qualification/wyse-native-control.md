@@ -1449,3 +1449,53 @@ metadata on the leased stock association before broadening ingress.
 The native associated-beacon path and deadline-driven physical drain
 remain unexercised on hardware. Positive installation RF evidence
 and independent RX/TXS producer exclusion remain separate gates.
+## Original interface-owned beacon descriptors (2026-12-10)
+
+Leased stock Wyse (7.4.0-rc1-2-cachyos-rc, firmware
+____000000-20260813113118) and the existing Wave7 lab AP were used to
+capture full original RXD plus management frame bytes within monotonic
+intervals bounded by confirmed associations. Both BTF hashes matched.
+The observer correlated the actual NAPI ring, checked its independent
+queue identity, and retained exact command/ACK records and the full
+target BSSID beacon, not unrelated data or authentication payloads.
+A temporary NetworkManager profile with no default route preserved
+wired management and was removed after each trial.
+
+Dual-link capture trial-a2S6TL: 38 direct 6 GHz beacons from
+4e:5a:6f:5a:bb:16 carried WCID 19, address class 3, qid 1/hardware
+ring 0 and payload offset 88. One 2.4 GHz beacon from the secondary
+BSSID carried unmapped WCID 0xfff. All 419 observer entries/exits
+matched, no errors, 115 records. The actual STA BASIC/ACK identifies
+the 6 GHz peer as WCID 1 with BSS 0 (interface WCID 19).
+Forced 2.4 GHz single-link trial-6Yzf0P: nine direct beacons from
+70:5a:6f:5a:bb:16 carried WCID 19, class 3, same ring and offset.
+All 308 observer entries/exits matched, no errors, 49 records.
+Thus an exact peer WCID is not sufficient to receive associated
+beacons. The unmapped secondary-link frame does not authorize an
+address-only fallback. The initial 5 GHz profile did not associate;
+it contributes no qualified observations.
+
+Native source 7d22aeb9 routes a stock-qualified class-3 direct
+broadcast AP beacon through its original active interface registry
+incarnation and the unique exact associated child matching the
+transmitter/BSSID. It then uses the existing open link, key tables,
+software integrity owner and deferred original Source validation.
+The Capture identifies which original descriptor owner was used,
+without duplicating a Station receipt. Other management frames
+continue to require the peer WCID; unknown WCIDs, inactive/foreign
+parents, ambiguous matching links and malformed/protected descriptor
+classes do not use this route. BIP and BIGTK validation, replay and
+RF renewal remain the existing shared path. Hosted tests cover both
+peer and parent captures, admitted clear and BIGTK beacons, replay,
+closed peer, ambiguity, unowned/foreign interfaces, foreign BSSID,
+wrong class and nonbeacon frames.
+
+The Rust example associated_beacon_capture decodes the original
+records using production RXD and management parsers and rejects
+truncation, invalid ring geometry, incorrect BSSID and empty
+association windows. 16 management RX and two decoder tests passed;
+strict focused all-feature Clippy passed. Evidence directory:
+qualification-20261205-genl/mt7925-control-360-20261208/associated-beacon-capture-20261210.
+Both physical leases released; original stock AP configuration and
+wired management retained. This is stock receive-route qualification,
+not proof of native association or RX/TXS producer exclusion.
