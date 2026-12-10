@@ -25,7 +25,9 @@ enum Step {
     Pre(usize),
     Drain,
     Disable(usize),
+    Detached(usize),
     Reconcile(usize, u64),
+    Local(usize),
     Restore(usize, u64),
     Reo(usize),
     Complete(usize),
@@ -100,9 +102,15 @@ impl Operations for Host {
         let i = self.index(permit)?;
         self.progress(Step::Disable(i), self.ready[i])
     }
+    fn retire_detached(&mut self, permit: &StagePermit) -> Result<Progress<()>, Self::Error> {
+        self.progress(Step::Detached(self.index(permit)?), ())
+    }
     fn reconcile(&mut self, permit: &StagePermit, ready: u64) -> Result<Progress<()>, Self::Error> {
         assert!(self.now >= ready);
         self.progress(Step::Reconcile(self.index(permit)?, ready), ())
+    }
+    fn reconcile_local(&mut self, permit: &StagePermit) -> Result<(), Self::Error> {
+        self.perform(Step::Local(self.index(permit)?))
     }
     fn restore(&mut self, permit: &StagePermit, ready: u64) -> Result<Progress<()>, Self::Error> {
         self.progress(Step::Restore(self.index(permit)?, ready), ())
@@ -268,13 +276,19 @@ fn paired_host_sequence_never_crosses_a_partial_barrier() -> Result<(), String> 
     );
 
     f.fw.now_ns = 40;
+    f.host.blocked = Some((Step::Detached(1), None));
+    f.assert_pending(&mut pair)?;
+    assert!(!f.host.steps.iter().any(|s| matches!(
+        s,
+        Step::Reconcile(..) | Step::Local(_) | Step::Restore(..) | Step::Reo(_)
+    )));
     f.host.blocked = Some((Step::Reconcile(1, 40), None));
     f.assert_pending(&mut pair)?;
     assert!(
         !f.host
             .steps
             .iter()
-            .any(|s| matches!(s, Step::Restore(..) | Step::Reo(_)))
+            .any(|s| matches!(s, Step::Local(_) | Step::Restore(..) | Step::Reo(_)))
     );
     f.host.blocked = Some((Step::Restore(1, 40), None));
     f.assert_pending(&mut pair)?;
@@ -335,6 +349,7 @@ fn uncertain_restore_never_replays_or_acknowledges_the_other_member() -> Result<
     f.assert_pending(&mut pair)?;
     f.fw.now_ns = 40;
     f.host.fail = Some(Step::Restore(0, 40));
+    f.assert_pending(&mut pair)?;
     f.assert_pending(&mut pair)?;
     assert!(f.advance(&mut pair).is_err());
     let before = f.host.steps.clone();

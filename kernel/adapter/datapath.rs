@@ -1009,26 +1009,38 @@ impl ProducerPause {
         })
     }
 
-    /// Original UMAC source/idle and paired REO command/status disable.
+    fn recovering_radio<'a, T: Send + 'static, S: Sink<T>>(
+        &self,
+        radios: [&'a Radio<T, S>; 2],
+        permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+    ) -> Result<&'a Radio<T, S>> {
+        use wireless_ath12k::htt::umac_recovery::Stage;
+        if !self.matches(radios) || !self.drained() || permit.stage() != Stage::PostResetStart {
+            return Err(EBUSY);
+        }
+        let index = radios
+            .iter()
+            .position(|radio| radio.boot == permit.setup().boot())
+            .ok_or(EINVAL)?;
+        if radios[1 - index].boot != permit.peer().boot() {
+            return Err(EINVAL);
+        }
+        Ok(radios[index])
+    }
+
+    /// Disable every original host-managed UMAC ring and WBM idle list.
     /// The supplied permit selects the radio; the other producer gate must
     /// remain paused as well. CE/LMAC rings are deliberately excluded.
     /// This does not reconcile or retire any packet or link allocation.
     #[inline(never)]
-    pub(crate) fn disable_sources<T: Send + 'static, S: Sink<T>>(
+    pub(crate) fn disable_rings<T: Send + 'static, S: Sink<T>>(
         &self,
         radios: [&Radio<T, S>; 2],
         permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
         mapping: &ce::Mapping,
         pointers: &ce::ReadPointers,
     ) -> Result<u64> {
-        use wireless_ath12k::htt::umac_recovery::Stage;
-        if !self.matches(radios) || !self.drained() || permit.stage() != Stage::PostResetStart {
-            return Err(EBUSY);
-        }
-        let radio = radios
-            .into_iter()
-            .find(|r| r.boot == permit.setup().boot())
-            .ok_or(EINVAL)?;
+        let radio = self.recovering_radio(radios, permit)?;
         let device = radio
             .pools
             .devices
@@ -1053,24 +1065,115 @@ impl ProducerPause {
                 .map_err(recovery_access_error)?;
             Ok(returned.max(idle))
         })?);
+        for ring in &radio.tx_rings {
+            ready = ready.max(with(ring, |ring| {
+                ring.disable_for_recovery(permit, mapping)
+                    .map_err(recovery_access_error)
+            })?);
+        }
+        for ring in &radio.reo_rings {
+            ready = ready.max(with(ring, |ring| {
+                ring.ring
+                    .disable_for_recovery(permit, mapping)
+                    .map_err(recovery_access_error)
+            })?);
+        }
         ready = ready.max(with(&radio.common, |common| {
-            with(&radio.command, |command| {
+            let exception = common
+                .exception
+                .disable_for_recovery(permit, mapping)
+                .map_err(recovery_access_error)?;
+            let release = common
+                .rx_release
+                .ring
+                .disable_for_recovery(permit, mapping)
+                .map_err(recovery_access_error)?;
+            let command = with(&radio.command, |command| {
                 command
                     .disable_for_recovery(&mut common.status, permit, mapping)
                     .map_err(recovery_access_error)
-            })
+            })?;
+            Ok(exception.max(release).max(command))
         })?);
         Ok(ready)
     }
 
-    /// Reconstruct original idle-list, UMAC sources and REO command/status.
+    /// Deliver one already-detached terminal TX owner outside every ring
+    /// lock, before the original shared packet pool is reconciled. This
+    /// never fabricates a completion for a still-published packet.
+    #[inline(never)]
+    pub(crate) fn retire_detached_tx<T: Send + 'static, S: Sink<T>>(
+        &self,
+        radios: [&Radio<T, S>; 2],
+        permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+    ) -> Result<bool> {
+        let radio = self.recovering_radio(radios, permit)?;
+        for ring in &radio.tx_rings {
+            let retired = with(ring, |ring| {
+                ring.take_recovery_retirement(permit)
+                    .map_err(recovery_access_error)
+            })?;
+            if let Some(retired) = retired {
+                radio.sink.tx_retired(retired);
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Reconcile local copied records, continuation pages and retained
+    /// exception link claims in the original shared bank inventory.
+    ///
+    /// # Safety
+    /// Both members' external producers are excluded and both original
+    /// RX/TX packet pools and upper packet/link references are reconciled.
+    /// No original ring or idle list has been reconstructed.
+    #[inline(never)]
+    pub(crate) unsafe fn reconcile_destinations<T: Send + 'static, S: Sink<T>>(
+        &self,
+        radios: [&Radio<T, S>; 2],
+        permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+    ) -> Result {
+        let radio = self.recovering_radio(radios, permit)?;
+        for ring in &radio.tx_rings {
+            // SAFETY: the pair holds both shared pool reconciliation receipts.
+            with(ring, |ring| {
+                unsafe { ring.reconcile_for_recovery(permit) }.map_err(recovery_access_error)
+            })?;
+        }
+        for ring in &radio.reo_rings {
+            // SAFETY: same paired packet reconciliation barrier.
+            with(ring, |ring| {
+                unsafe { ring.ring.reconcile_for_recovery(permit) }.map_err(recovery_access_error)
+            })?;
+        }
+        with(&radio.common, |common| {
+            // SAFETY: both original packet inventories are reconciled.
+            unsafe { common.rx_release.ring.reconcile_for_recovery(permit) }
+                .map_err(recovery_access_error)?;
+            // Each claim can belong to the partner's original bank. The
+            // actual origin inventory, never this radio's local index,
+            // selects the coherent owner. No return ring publication.
+            unsafe {
+                common.exception.reconcile_for_recovery(permit, |claim| {
+                    let origin = radio.pools.device(claim.origin())?;
+                    with(&origin.links, |links| {
+                        links.idle.reclaim_for_recovery(permit, claim)
+                    })
+                })
+            }
+            .map_err(recovery_access_error)
+        })
+    }
+
+    /// Reconstruct every original host-managed UMAC ring and idle list.
     ///
     /// # Safety
     /// Both members' physical disable/idle and descriptor reconciliation
     /// are complete; the shared settle deadline has elapsed. No external
     /// producer may access any original ring until paired readmission.
     #[inline(never)]
-    pub(crate) unsafe fn restore_sources<T: Send + 'static, S: Sink<T>>(
+    pub(crate) unsafe fn restore_rings<T: Send + 'static, S: Sink<T>>(
         &self,
         radios: [&Radio<T, S>; 2],
         permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
@@ -1078,14 +1181,7 @@ impl ProducerPause {
         mapping: &ce::Mapping,
         pointers: &ce::ReadPointers,
     ) -> Result {
-        use wireless_ath12k::htt::umac_recovery::Stage;
-        if !self.matches(radios) || !self.drained() || permit.stage() != Stage::PostResetStart {
-            return Err(EBUSY);
-        }
-        let radio = radios
-            .into_iter()
-            .find(|r| r.boot == permit.setup().boot())
-            .ok_or(EINVAL)?;
+        let radio = self.recovering_radio(radios, permit)?;
         let device = radio
             .pools
             .devices
@@ -1112,7 +1208,37 @@ impl ProducerPause {
         with(&radio.reinject, |ring| {
             ring.restore_for_recovery(permit, group_ready_ns, mapping)
         })?;
+        for ring in &radio.tx_rings {
+            with(ring, |ring| {
+                recovery_restored(
+                    ring.restore_for_recovery(permit, group_ready_ns, mapping)
+                        .map_err(recovery_access_error)?,
+                )
+            })?;
+        }
+        for ring in &radio.reo_rings {
+            with(ring, |ring| {
+                recovery_restored(
+                    ring.ring
+                        .restore_for_recovery(permit, group_ready_ns, mapping)
+                        .map_err(recovery_access_error)?,
+                )
+            })?;
+        }
         with(&radio.common, |common| {
+            recovery_restored(
+                common
+                    .exception
+                    .restore_for_recovery(permit, group_ready_ns, mapping)
+                    .map_err(recovery_access_error)?,
+            )?;
+            recovery_restored(
+                common
+                    .rx_release
+                    .ring
+                    .restore_for_recovery(permit, group_ready_ns, mapping)
+                    .map_err(recovery_access_error)?,
+            )?;
             with(&radio.command, |command| {
                 recovery_restored(
                     command

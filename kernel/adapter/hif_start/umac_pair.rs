@@ -245,10 +245,10 @@ impl DatapathPause {
         Ok(self.joined.into_iter().all(core::convert::identity) && self.pause.drained())
     }
 
-    /// Disable the original non-command source rings under both retained
+    /// Disable every original UMAC ring under both retained
     /// powered locks, with the original coherent writeback table.
     #[inline(never)]
-    fn disable_sources<P: htc::Protocol>(
+    fn disable_rings<P: htc::Protocol>(
         &self,
         members: &Members<'_, P>,
         permit: &StagePermit,
@@ -262,7 +262,7 @@ impl DatapathPause {
             let state = hif.0.state.lock();
             let pointers = state.storage.read.as_deref().ok_or(ENODEV)?;
             hif.0.resources.with(|armed| {
-                self.pause.disable_sources(
+                self.pause.disable_rings(
                     [&radios[0], &radios[1]],
                     permit,
                     armed.fixed_mapping()?,
@@ -272,13 +272,13 @@ impl DatapathPause {
         })
     }
 
-    /// Rebuild original non-command source rings after paired reconciliation.
+    /// Rebuild all original UMAC rings after paired reconciliation.
     ///
     /// # Safety
     /// Both physical members' descriptor reconciliation and idle barrier
     /// have completed for this permit's serial.
     #[inline(never)]
-    unsafe fn restore_sources<P: htc::Protocol>(
+    unsafe fn restore_rings<P: htc::Protocol>(
         &self,
         members: &Members<'_, P>,
         permit: &StagePermit,
@@ -295,7 +295,7 @@ impl DatapathPause {
             hif.0.resources.with(|armed| {
                 // SAFETY: caller holds paired idle and reconciliation evidence.
                 unsafe {
-                    self.pause.restore_sources(
+                    self.pause.restore_rings(
                         [&radios[0], &radios[1]],
                         permit,
                         group_ready_ns,
@@ -372,31 +372,12 @@ pub(crate) unsafe trait HostStages<P: htc::Protocol> {
         members: &Members<'_, P>,
     ) -> Result<HostProgress<()>>;
 
-    /// Disable the remaining original packet destination rings.
-    /// The pair owns the source, idle-list and REO command/status rings.
-    /// Return the maximum physical earliest restore time; do not clear
-    /// descriptor owners or reinitialize any ring yet.
-    fn disable(
-        &mut self,
-        permit: &StagePermit,
-        members: &Members<'_, P>,
-    ) -> Result<HostProgress<u64>>;
-
     /// Verify the original hardware producer exclusion and reconcile all
     /// packet, cookie and link owners for this member. All original
     /// rings on both members are disabled and the common settle time
     /// has elapsed. Neither member's rings are reconstructed until both
     /// reconciliations finish.
     fn reconcile(
-        &mut self,
-        permit: &StagePermit,
-        members: &Members<'_, P>,
-        group_ready_ns: u64,
-    ) -> Result<HostProgress<()>>;
-
-    /// Restore the remaining packet destination rings, using the pair's
-    /// maximum settle time. The pair restores the other original rings.
-    fn restore(
         &mut self,
         permit: &StagePermit,
         members: &Members<'_, P>,
@@ -427,8 +408,6 @@ pub(crate) unsafe trait HostStages<P: htc::Protocol> {
 #[derive(Default)]
 struct PhysicalState {
     pause: Option<KBox<DatapathPause>>,
-    source_disabled: [Option<u64>; 2],
-    sources_restored: [bool; 2],
     reo_resumed: [bool; 2],
 }
 
@@ -527,40 +506,55 @@ impl<P: htc::Protocol> Operations for HostBackend<'_, '_, P> {
     }
 
     fn disable(&mut self, permit: &StagePermit) -> Result<HostProgress<u64>> {
-        let index = self.members.index(permit.setup())?;
         let pause = self.physical.pause.as_ref().ok_or(EINVAL)?;
         if !pause.joined(self.members, permit)? {
             return Err(EBUSY);
         }
-        let source_ready = match self.physical.source_disabled[index] {
-            Some(ready) => ready,
-            None => {
-                let ready = pause.disable_sources(self.members, permit)?;
-                self.physical.source_disabled[index] = Some(ready);
-                ready
+        Ok(HostProgress::Complete(
+            pause.disable_rings(self.members, permit)?,
+        ))
+    }
+
+    #[inline(never)]
+    fn retire_detached(&mut self, permit: &StagePermit) -> Result<HostProgress<()>> {
+        let pause = self.physical.pause.as_ref().ok_or(EINVAL)?;
+        let radios = pause.check(self.members, permit, Stage::PostResetStart)?;
+        for _ in 0..16 {
+            if now_ns()? >= permit.deadline_ns() {
+                return Err(ETIMEDOUT);
             }
-        };
-        Ok(match self.host.disable(permit, self.members)? {
-            HostProgress::Complete(ready) => HostProgress::Complete(ready.max(source_ready)),
-            HostProgress::AwaitEvent => HostProgress::AwaitEvent,
-            HostProgress::WakeAt(next) => HostProgress::WakeAt(next),
-        })
+            if !pause
+                .pause
+                .retire_detached_tx([&radios[0], &radios[1]], permit)?
+            {
+                return Ok(HostProgress::Complete(()));
+            }
+        }
+        Ok(HostProgress::WakeAt(now_ns()?))
     }
 
     fn reconcile(&mut self, permit: &StagePermit, ready: u64) -> Result<HostProgress<()>> {
         self.host.reconcile(permit, self.members, ready)
     }
 
-    fn restore(&mut self, permit: &StagePermit, ready: u64) -> Result<HostProgress<()>> {
-        let index = self.members.index(permit.setup())?;
-        if !self.physical.sources_restored[index] {
-            let pause = self.physical.pause.as_ref().ok_or(EINVAL)?;
-            // SAFETY: the sequence holds both exact disable receipts,
-            // the common settled time and both reconciliations.
-            unsafe { pause.restore_sources(self.members, permit, ready)? };
-            self.physical.sources_restored[index] = true;
+    fn reconcile_local(&mut self, permit: &StagePermit) -> Result {
+        let pause = self.physical.pause.as_ref().ok_or(EINVAL)?;
+        let radios = pause.check(self.members, permit, Stage::PostResetStart)?;
+        // SAFETY: the sequence holds both exact shared packet and upper
+        // link reconciliation completions and the common settle barrier.
+        unsafe {
+            pause
+                .pause
+                .reconcile_destinations([&radios[0], &radios[1]], permit)
         }
-        self.host.restore(permit, self.members, ready)
+    }
+
+    fn restore(&mut self, permit: &StagePermit, ready: u64) -> Result<HostProgress<()>> {
+        let pause = self.physical.pause.as_ref().ok_or(EINVAL)?;
+        // SAFETY: both physical disables, the common settled time, both
+        // packet/link inventories and both local destinations reconciled.
+        unsafe { pause.restore_rings(self.members, permit, ready)? };
+        Ok(HostProgress::Complete(()))
     }
 
     #[inline(never)]

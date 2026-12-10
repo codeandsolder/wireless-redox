@@ -93,6 +93,13 @@ pub trait Operations {
     /// Original ring disable failed or is uncertain.
     fn disable(&mut self, permit: &StagePermit) -> Result<Progress<u64>, Self::Error>;
 
+    /// Deliver old detached terminal TX owners to their real upper owner.
+    /// Both members finish before either shared packet pool is reconciled.
+    ///
+    /// # Errors
+    /// Retained local completion ownership was inconsistent.
+    fn retire_detached(&mut self, permit: &StagePermit) -> Result<Progress<()>, Self::Error>;
+
     /// After both disables and the common settling interval, reconcile
     /// the original packet/link owners without reconstructing the rings.
     ///
@@ -103,6 +110,14 @@ pub trait Operations {
         permit: &StagePermit,
         group_ready_ns: u64,
     ) -> Result<Progress<()>, Self::Error>;
+
+    /// Clear copied completion state and reclaim old exception/link claims
+    /// in their original shared bank inventory. Both packet inventories
+    /// must already be reconciled, including cross-radio references.
+    ///
+    /// # Errors
+    /// Local packet or original link claim reconciliation failed.
+    fn reconcile_local(&mut self, permit: &StagePermit) -> Result<(), Self::Error>;
 
     /// Reconstruct the original rings after both ownership reconciliations.
     ///
@@ -174,7 +189,9 @@ struct Pre {
 #[derive(Debug, Default)]
 struct Reset {
     disabled: [Option<u64>; 2],
+    detached: [bool; 2],
     reconciled: [bool; 2],
+    local: [bool; 2],
     restored: [bool; 2],
     reo: [bool; 2],
 }
@@ -370,12 +387,27 @@ impl Sequence {
             out.wake(ready);
             return Ok(Phase::Reset(reset));
         }
+        if !reset.detached[index] {
+            let (progress, now) = self.operation(permit, ops, |ops| ops.retire_detached(permit))?;
+            reset.detached[index] = out.record(progress, now).is_some();
+        }
+        if reset.detached != [true; 2] {
+            return Ok(Phase::Reset(reset));
+        }
         if !reset.reconciled[index] {
             let (progress, now) =
                 self.operation(permit, ops, |ops| ops.reconcile(permit, ready))?;
             reset.reconciled[index] = out.record(progress, now).is_some();
         }
         if reset.reconciled != [true; 2] {
+            return Ok(Phase::Reset(reset));
+        }
+        if !reset.local[index] {
+            let (_, now) = self.operation(permit, ops, |ops| ops.reconcile_local(permit))?;
+            reset.local[index] = true;
+            out.wake(now);
+        }
+        if reset.local != [true; 2] {
             return Ok(Phase::Reset(reset));
         }
         if !reset.restored[index] {
