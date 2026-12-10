@@ -17,11 +17,11 @@
 +/* Test module only; never use this path for crash recovery or partial boot. */
 +static unsigned int wave7_group_probe;
 +module_param(wave7_group_probe, uint, 0400);
-+MODULE_PARM_DESC(wave7_group_probe, "Lab: 1=observe shared retention barrier, 2=halt both host CE sets, 3=also halt idle host TCL rings, 4=halt every common UMAC host source, 5=also hold TCL aggregate halt, 6=also hold RXDMA0 gates, 7=also hold MLO gates, 8=observe normal UMAC idle request after MLO local disable, 9=hold TQM prefetch block during idle request, 10=read firmware-owned geometry after OFF and host barriers, 11=compare firmware control before OFF, after OFF and after join, 12=reversible firmware TQM prefetch block before OFF, 13=paired firmware TQM prefetch block through OFF, 14=paired TQM block plus ordinary UMAC idle request, 15=reversible firmware RXDMA/REO MLO local ring disable, 16=hold RXDMA/REO local ring disable through OFF and observe REO, 17=combined RXDMA/REO and UMAC idle request, 18=hold firmware TQM MLO ring enables through OFF, 19=combined RXDMA/REO/TQM peer closure and UMAC idle request, 20=ordinary WBM parser cache-1 flush experiment, 21=original REO entire-cache command before OFF plus parser flush");
++MODULE_PARM_DESC(wave7_group_probe, "Lab: 1=observe shared retention barrier, 2=halt both host CE sets, 3=also halt idle host TCL rings, 4=halt every common UMAC host source, 5=also hold TCL aggregate halt, 6=also hold RXDMA0 gates, 7=also hold MLO gates, 8=observe normal UMAC idle request after MLO local disable, 9=hold TQM prefetch block during idle request, 10=read firmware-owned geometry after OFF and host barriers, 11=compare firmware control before OFF, after OFF and after join, 12=reversible firmware TQM prefetch block before OFF, 13=paired firmware TQM prefetch block through OFF, 14=paired TQM block plus ordinary UMAC idle request, 15=reversible firmware RXDMA/REO MLO local ring disable, 16=hold RXDMA/REO local ring disable through OFF and observe REO, 17=combined RXDMA/REO and UMAC idle request, 18=hold firmware TQM MLO ring enables through OFF, 19=combined RXDMA/REO/TQM peer closure and UMAC idle request, 20=ordinary WBM parser cache-1 flush experiment, 21=original REO entire-cache command before OFF plus parser flush, 22=read-only common idle sequencer transition capture");
  
  /* protected with ath12k_hw_group_mutex */
  static struct list_head ath12k_hw_group_list = LIST_HEAD_INIT(ath12k_hw_group_list);
-@@ -2199,6 +2206,2000 @@
+@@ -2199,6 +2206,2077 @@
  	}
  }
  
@@ -29,7 +29,7 @@
 +{
 +	unsigned int i, chips = 0;
 +
-+	if ((wave7_group_probe < 1 || wave7_group_probe > 21) ||
++	if ((wave7_group_probe < 1 || wave7_group_probe > 22) ||
 +	    !of_machine_is_compatible("acer,wave7") ||
 +	    ag->num_devices != 2 || ag->num_started != 2 ||
 +	    !test_bit(ATH12K_GROUP_FLAG_REGISTERED, &ag->flags))
@@ -700,6 +700,56 @@
 +	return true;
 +}
 +
++/* Candidate common sequencer registers from QCN9224-v2. Capture raw
++ * state changes in a bounded trace without printk inside the polling loop.
++ * The interface word is deliberately not decoded as an acknowledgement.
++ */
++struct wave7_idle_step {
++	u32 fsm, interface, error, signal, nonempty, wbm, sequence, reo;
++};
++
++struct wave7_idle_history {
++	struct wave7_idle_step steps[8];
++	unsigned int polls[8], count, changes;
++	struct wave7_idle_step last;
++};
++
++static void wave7_idle_step_read(struct ath12k_base *ab, struct wave7_idle_step *s)
++{
++	s->fsm = ath12k_hif_read32(ab, 0xa42004);
++	s->interface = ath12k_hif_read32(ab, 0xa42008);
++	s->error = ath12k_hif_read32(ab, 0xa4200c);
++	s->signal = ath12k_hif_read32(ab, 0xa400d8);
++	s->nonempty = ath12k_hif_read32(ab, 0xa400dc);
++	s->wbm = ath12k_hif_read32(ab, 0xa3405c);
++	s->sequence = ath12k_hif_read32(ab, 0xa34070);
++	s->reo = ath12k_hif_read32(ab, 0xa3a058);
++}
++
++static void wave7_idle_step_log(struct ath12k_base *ab, const struct wave7_idle_step *s,
++			       const char *phase, unsigned int poll)
++{
++	pr_info("wave7-group: idle-step member=%s phase=%s poll=%u fsm=%08x intf=%08x err=%08x signal=%08x nonempty=%08x wbm=%08x sequence=%08x reo=%08x ns=%llu\n",
++		dev_name(ab->dev), phase, poll, s->fsm, s->interface, s->error,
++		s->signal, s->nonempty, s->wbm, s->sequence, s->reo, ktime_get_boottime_ns());
++}
++
++static void wave7_idle_history_add(struct ath12k_base *ab, struct wave7_idle_history *h,
++				  unsigned int poll)
++{
++	struct wave7_idle_step s;
++
++	wave7_idle_step_read(ab, &s);
++	if (h->changes && !memcmp(&s, &h->last, sizeof(s)))
++		return;
++	h->last = s;
++	h->changes++;
++	if (h->count < ARRAY_SIZE(h->steps)) {
++		h->steps[h->count] = s;
++		h->polls[h->count++] = poll;
++	}
++}
++
 +/* Lab-only reversible normal idle request; never override acknowledgements
 + * or force the FSM. Keep the WBM general enable in its original state so
 + * the hardware's normal sequencer can drain. Restore the request before
@@ -711,6 +761,9 @@
 +	u32 ctrl[2], held[2], signals[2], wbm[2], seq[2], cache[2];
 +	unsigned int i, poll, attempted = 0;
 +	bool all_idle = false, stable = true, restored = true;
++	struct wave7_idle_history history[2] = {};
++	struct wave7_idle_step step;
++	bool trace = wave7_group_probe == 22;
 +
 +	if (!wave7_mlo_check(ag, original, 3))
 +		return;
@@ -729,6 +782,11 @@
 +		    ath12k_hif_read32(ab, 0xa34000) != 0x7d)
 +			return;
 +	}
++	if (trace)
++		for (i = 0; i < 2; i++) {
++			wave7_idle_step_read(ag->ab[i], &step);
++			wave7_idle_step_log(ag->ab[i], &step, "before", 0);
++		}
 +	for (i = 0; i < 2; i++) {
 +		struct ath12k_base *ab = ag->ab[i];
 +
@@ -754,6 +812,8 @@
 +			wbm[i] = ath12k_hif_read32(ab, 0xa3405c);
 +			seq[i] = ath12k_hif_read32(ab, 0xa34070);
 +			cache[i] = ath12k_hif_read32(ab, 0xa38d74);
++			if (trace)
++				wave7_idle_history_add(ab, &history[i], poll);
 +			if (((wave7_group_probe == 14 || wave7_group_probe == 17 || wave7_group_probe >= 19) &&
 +			     ath12k_hif_read32(ab, 0xa3c000) != 9) ||
 +			    ((wave7_group_probe == 17 || wave7_group_probe >= 19) &&
@@ -796,6 +856,18 @@
 +				ath12k_hif_read32(ab, 0xa3c460), ath12k_hif_read32(ab, 0xa3c464),
 +				ath12k_hif_read32(ab, 0xa3a058));
 +		}
++	if (trace && attempted == 2)
++		for (i = 0; i < 2; i++) {
++			struct wave7_idle_history *h = &history[i];
++			unsigned int j;
++
++			for (j = 0; j < h->count; j++)
++				wave7_idle_step_log(ag->ab[i], &h->steps[j], "held", h->polls[j]);
++			wave7_idle_step_read(ag->ab[i], &step);
++			wave7_idle_step_log(ag->ab[i], &step, "final", poll);
++			pr_info("wave7-group: idle-history member=%s stored=%u changes=%u ns=%llu\n",
++				dev_name(ag->ab[i]->dev), h->count, h->changes, ktime_get_boottime_ns());
++		}
 +	while (attempted) {
 +		struct ath12k_base *ab = ag->ab[--attempted];
 +
@@ -803,6 +875,11 @@
 +		if (ath12k_hif_read32(ab, 0xa400cc) != ctrl[attempted])
 +			restored = false;
 +	}
++	if (trace && restored)
++		for (i = 0; i < 2; i++) {
++			wave7_idle_step_read(ag->ab[i], &step);
++			wave7_idle_step_log(ag->ab[i], &step, "restored", poll);
++		}
 +	pr_info("wave7-group: idle-experiment stable=%d idle=%d restored=%d poll=%u ns=%llu\n",
 +		stable, all_idle && stable, restored, poll, ktime_get_boottime_ns());
 +}
@@ -2022,7 +2099,7 @@
  void ath12k_core_hw_group_cleanup(struct ath12k_hw_group *ag)
  {
  	struct ath12k_base *ab;
-@@ -2215,6 +4216,12 @@
+@@ -2215,6 +4293,12 @@
  	}
  
  	set_bit(ATH12K_GROUP_FLAG_UNREGISTER, &ag->flags);
