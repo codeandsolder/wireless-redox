@@ -6,13 +6,20 @@
 //! Firmware support and timing semantics require separate live qualification.
 
 use crate::{
-    transport::VifTarget,
+    peer,
+    transport::{Radio, VifTarget},
+    vdev,
     wmi::{Message, MessageId, Tag, Tlvs},
+    wmi_vdev,
 };
+use core::{marker::PhantomData, num::NonZeroU64};
 use wireless_mac80211::{
-    link_reconfiguration::{Authority, Id, LinkState, Notice, wire},
+    link_reconfiguration::{Authority, Id, LinkState, wire},
     mlme::topology::{Address, LINK_COUNT, Link},
 };
+
+pub mod ap_removal;
+pub mod group_probe;
 
 /// Dynamic AP link-removal command (not the same-numbered report event).
 pub const REMOVE_CMD: u32 = 0x48006;
@@ -34,8 +41,12 @@ pub enum Error {
     Geometry,
     /// Outstanding operation or required ingress fence.
     Busy,
-    /// No matching outstanding query.
+    /// No matching outstanding query or wrong publication phase.
     State,
+    /// Original operation serial space is exhausted.
+    Exhausted,
+    /// Original peer registry rejected the lookup.
+    Peer(peer::Error),
 }
 
 /// Exact original firmware route resolved by the owning inventory, alongside
@@ -66,6 +77,176 @@ impl Binding {
     }
 }
 
+/// Original route input resolved under group peer/association serialization.
+///
+/// The snapshot is checked against the local
+/// transport by the publication owner; remote VDEV snapshots remain
+/// serialized by their original transport owners.
+#[derive(Clone, Copy, Debug)]
+pub struct RouteInput<'a> {
+    /// Original shared link incarnation.
+    pub link: Id,
+    /// Original peer registry generation.
+    pub peer: peer::LinkId,
+    /// Exact committed VDEV snapshot.
+    pub vif: &'a vdev::Snapshot,
+}
+
+impl RouteInput<'_> {
+    /// Resolve the route against the current retained owners.
+    ///
+    /// # Errors
+    /// Stale or contradictory link, peer or VDEV identity.
+    pub fn resolve<'a>(
+        &'a self,
+        authority: &'a Authority,
+        peers: &'a peer::Registry<'_>,
+    ) -> Result<AssociationLink<'a>, Error> {
+        AssociationLink::resolve(authority, self.link, peers, self.peer, self.vif)
+    }
+}
+
+/// A query cohort whose partner snapshots have been checked by their
+/// original physical owners. Local snapshots are checked again by the
+/// submitting transport, without holding two device locks at once.
+///
+/// Construct anew inside the original group serialization for each
+/// prepare, publication or result-consumption operation. Keep the group
+/// locked until that operation returns.
+#[derive(Debug)]
+pub struct RouteCohort<'a> {
+    radio: Radio,
+    routes: &'a [RouteInput<'a>],
+}
+
+impl<'a> RouteCohort<'a> {
+    /// Verify every partner VDEV against its actual serialized transport.
+    /// The callback selects the original controller in the same group,
+    /// never a controller with a coincidentally matching numeric VDEV.
+    ///
+    /// # Errors
+    /// Foreign controller, missing or replaced VDEV, or a stale snapshot.
+    pub fn verify(
+        radio: Radio,
+        routes: &'a [RouteInput<'a>],
+        mut remote_snapshot: impl FnMut(VifTarget) -> Result<vdev::Snapshot, Error>,
+    ) -> Result<Self, Error> {
+        for route in routes {
+            let target = route.vif.target;
+            if target.radio.boot == radio.boot {
+                if target.radio != radio {
+                    return Err(Error::Identity);
+                }
+            } else if remote_snapshot(target)? != *route.vif {
+                return Err(Error::Identity);
+            }
+        }
+        Ok(Self { radio, routes })
+    }
+
+    pub(crate) const fn radio(&self) -> Radio {
+        self.radio
+    }
+
+    pub(crate) const fn routes(&self) -> &'a [RouteInput<'a>] {
+        self.routes
+    }
+}
+
+/// Checked join of the shared association, committed firmware VDEV and
+/// original peer registry.
+///
+/// Retention and live command admission are distinct. The caller keeps the original VDEV transport serialized while using its
+/// snapshot; the borrow also excludes mutation of the peer and shared owners.
+#[derive(Clone, Copy, Debug)]
+pub struct AssociationLink<'a> {
+    binding: Binding,
+    station: peer::StationId,
+    peer: peer::LinkId,
+    hardware_link: u8,
+    kind: wmi_vdev::Kind,
+    live: bool,
+    _owners: PhantomData<&'a ()>,
+}
+
+impl<'a> AssociationLink<'a> {
+    /// Resolve the original association link, including a closing peer.
+    /// No numeric identity is substituted for another namespace.
+    ///
+    /// # Errors
+    /// Stale or contradictory shared, VDEV or peer identity.
+    pub fn resolve(
+        authority: &'a Authority,
+        link: Id,
+        registry: &'a peer::Registry<'_>,
+        peer: peer::LinkId,
+        vif: &'a vdev::Snapshot,
+    ) -> Result<Self, Error> {
+        let binding = Binding {
+            vif: vif.target,
+            link,
+        };
+        let (shared, state) = binding.retained(authority)?;
+        let (station, spec, mld) = registry.retained_mld_link(peer).map_err(Error::Peer)?;
+        let kind = vif
+            .kind
+            .filter(|kind| matches!(kind, wmi_vdev::Kind::Ap | wmi_vdev::Kind::Station))
+            .ok_or(Error::Identity)?;
+        if spec.vif != vif.target
+            || spec.ieee_link != link.number
+            || spec.address != shared.peer.bytes()
+            || mld != link.mld.remote.bytes()
+            || vif.address != shared.local.bytes()
+            || vif.mld != Some(link.mld.local.bytes())
+            || vif.state.phase == vdev::Phase::Vacant
+        {
+            return Err(Error::Identity);
+        }
+        let bssid = match kind {
+            wmi_vdev::Kind::Ap => shared.local,
+            wmi_vdev::Kind::Station => shared.peer,
+            _ => return Err(Error::Identity),
+        };
+        let live = state == LinkState::Live
+            && !authority.closed()
+            && vif.state.phase == vdev::Phase::Up
+            && !vif.state.busy
+            && vif.bssid == Some(bssid.bytes())
+            && registry.associated(peer).map_err(Error::Peer)?
+            && registry
+                .live_link(peer)
+                .is_ok_and(|route| route.mld.is_some());
+        Ok(Self {
+            binding,
+            station,
+            peer,
+            hardware_link: spec.hardware_link,
+            kind,
+            live,
+            _owners: PhantomData,
+        })
+    }
+
+    /// Original cross-domain binding for the wire encoder.
+    #[must_use]
+    pub const fn binding(self) -> Binding {
+        self.binding
+    }
+
+    /// Original firmware hardware link, independent of IEEE numbering.
+    #[must_use]
+    pub const fn hardware_link(self) -> u8 {
+        self.hardware_link
+    }
+
+    /// Whether the original peer and VDEV both have committed live admission.
+    /// Feature, clock, regulatory and RF policy still belong to their owners.
+    #[must_use]
+    pub const fn is_live(self) -> bool {
+        self.live
+    }
+}
+
 fn word(bytes: &[u8], offset: usize) -> Result<u32, Error> {
     let bytes = bytes.get(offset..).ok_or(Error::Wire)?;
     Ok(u32::from_le_bytes(
@@ -77,27 +258,35 @@ fn put(out: &mut [u8], offset: usize, value: u32) {
     out[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 }
 
+/// Wire destination of the AP-wide removal command, independent of peers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RemovalTarget {
+    /// Original firmware VDEV number.
+    pub vdev: u32,
+    /// IEEE link identifier, not the hardware link number.
+    pub number: u8,
+    /// Local AP link address.
+    pub local: Address,
+    /// Local AP MLD address.
+    pub mld: Address,
+}
+
+/// Maximum command extent including the WMI header and IE alignment.
+pub const MAX_REMOVAL_BYTES: usize = 20 + 260;
+
 /// Encode a complete local AP removal IE, including the outer extension
 /// element header.
 ///
-/// The VDEV is the exact link to be removed (the recovered
-/// parser checks the optional profile MAC against that VDEV's address).
-///
-/// The caller qualifies the AP role, negotiated service, regulatory policy,
-/// original inventory bindings and command publication. The shared lifecycle
-/// owner remains responsible for the complete announcement and retirement.
+/// This is a wire codec; the transport's AP-local owner supplies admission
+/// and publication. The command is scoped to an AP VDEV, not one client.
 ///
 /// # Errors
-/// Wrong link or association, unsupported IE layout, or insufficient output.
+/// Invalid destination, unsupported IE layout, or insufficient output.
 /// Output is unchanged on failure.
-pub fn encode_removal(
-    authority: &Authority,
-    binding: Binding,
-    ie: &[u8],
-    out: &mut [u8],
-) -> Result<usize, Error> {
-    let link = binding.live(authority)?;
-    let target = binding.link;
+pub fn encode_removal(target: RemovalTarget, ie: &[u8], out: &mut [u8]) -> Result<usize, Error> {
+    if target.vdev > u32::from(u8::MAX) || usize::from(target.number) >= LINK_COUNT {
+        return Err(Error::Identity);
+    }
     let ([255, len, wire::EXTENSION], data) = ie.split_first_chunk::<3>().ok_or(Error::Wire)?
     else {
         return Err(Error::Wire);
@@ -112,7 +301,7 @@ pub fn encode_removal(
     if element
         .common
         .mld
-        .is_some_and(|address| address != target.mld.local)
+        .is_some_and(|address| address != target.mld)
         || !element.common.extra.is_empty()
     {
         return Err(Error::Wire);
@@ -129,7 +318,9 @@ pub fn encode_removal(
     if profile.link != target.number
         || profile.operation != wire::Operation::ApRemoval
         || profile.control & !0x006f != 0
-        || profile.address.is_some_and(|address| address != link.local)
+        || profile
+            .address
+            .is_some_and(|address| address != target.local)
         || !profile.extra.is_empty()
         || !profile.body.is_empty()
     {
@@ -143,7 +334,7 @@ pub fn encode_removal(
     out.fill(0);
     put(out, 0, REMOVE_CMD);
     put(out, 4, 0x0464_0008);
-    put(out, 8, binding.vif.vdev);
+    put(out, 8, target.vdev);
     put(out, 12, valid);
     put(out, 16, 0x0011_0000 | array);
     out[20..20 + ie.len()].copy_from_slice(ie);
@@ -193,29 +384,6 @@ impl Countdown {
             count: u16::try_from(word(time.value, 0)?).map_err(|_| Error::Wire)?,
             qtimer: u64::from(word(time.value, 4)?) | (u64::from(word(time.value, 8)?) << 32),
             tsf: u64::from(word(time.value, 12)?) | (u64::from(word(time.value, 16)?) << 32),
-        })
-    }
-
-    /// Bind the event to the original retained link. The ingress owner must
-    /// supply the actual resolved VIF, not stamp a stale event with the
-    /// newest incarnation. The notice is only one entry, not a complete
-    /// announcement; it cannot cancel other links' pending deadlines.
-    ///
-    /// # Errors
-    /// Wrong or stale firmware route or shared link.
-    pub fn notice(
-        self,
-        original: Binding,
-        ingress: Binding,
-        authority: &Authority,
-    ) -> Result<Notice, Error> {
-        original.retained(authority)?;
-        if ingress != original || self.vdev != original.vif.vdev {
-            return Err(Error::Identity);
-        }
-        Ok(Notice {
-            id: original.link,
-            count: self.count,
         })
     }
 }
@@ -387,11 +555,18 @@ impl Report {
 /// preventing an old response from being attached to a replacement link.
 #[derive(Debug)]
 pub struct Completed<'a> {
-    pending: Pending<'a>,
+    ticket: Ticket,
+    routes: &'a [Option<Route>; LINK_COUNT],
     report: Report,
 }
 
 impl Completed<'_> {
+    /// Exact completed query; its response route still requires drain.
+    #[must_use]
+    pub const fn ticket(&self) -> Ticket {
+        self.ticket
+    }
+
     /// Original report, including status and uninterpreted hardware mode.
     #[must_use = "inspect the original firmware observation"]
     pub const fn report(&self) -> &Report {
@@ -406,128 +581,499 @@ impl Completed<'_> {
     /// Foreign association, replaced link or mismatched firmware VDEV.
     pub fn observe(
         &self,
-        current: Binding,
+        current: AssociationLink<'_>,
         authority: &Authority,
     ) -> Result<Option<LinkInfo>, Error> {
-        self.pending.query.binding.retained(authority)?;
-        current.retained(authority)?;
-        if !self.pending.routes.contains(&current) {
+        self.ticket.query.binding.retained(authority)?;
+        let binding = current.binding;
+        binding.retained(authority)?;
+        if binding.link.mld != self.ticket.query.binding.link.mld
+            || self
+                .routes
+                .get(usize::from(binding.link.number))
+                .copied()
+                .flatten()
+                != Some(Route::from(current))
+        {
             return Err(Error::Identity);
         }
-        let Some(info) = self.report.link(current.link.number) else {
+        let Some(info) = self.report.link(binding.link.number) else {
             return Ok(None);
         };
-        if u32::from(info.vdev) != current.vif.vdev {
+        if u32::from(info.vdev) != binding.vif.vdev {
             return Err(Error::Identity);
         }
         Ok(Some(info))
     }
 }
 
-#[derive(Debug)]
-struct Pending<'a> {
+/// A consumed report restricted to the verified current transport cohort.
+/// The original transport and group authorities remain borrowed until
+/// observation finishes; no caller-supplied snapshot may replace a route.
+pub struct VerifiedReport<'t, 'a, 'p> {
+    completed: Completed<'t>,
+    cohort: RouteCohort<'a>,
+    peers: &'a peer::Registry<'p>,
+    authority: &'a Authority,
+}
+
+impl core::fmt::Debug for VerifiedReport<'_, '_, '_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("VerifiedReport")
+            .field("completed", &self.completed)
+            .field("cohort", &self.cohort)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'t, 'a, 'p> VerifiedReport<'t, 'a, 'p> {
+    pub(crate) const fn new(
+        completed: Completed<'t>,
+        cohort: RouteCohort<'a>,
+        peers: &'a peer::Registry<'p>,
+        authority: &'a Authority,
+    ) -> Self {
+        Self {
+            completed,
+            cohort,
+            peers,
+            authority,
+        }
+    }
+
+    /// The original query whose report was consumed.
+    #[must_use]
+    pub const fn ticket(&self) -> Ticket {
+        self.completed.ticket()
+    }
+
+    /// Firmware's raw result status, including failed queries.
+    #[must_use]
+    pub const fn status(&self) -> u32 {
+        self.completed.report().status
+    }
+
+    /// Firmware's raw hardware mode index, not a radio identifier.
+    #[must_use]
+    pub const fn hardware_mode(&self) -> u32 {
+        self.completed.report().hw_mode
+    }
+
+    /// Resolve a current link only using the verified original cohort.
+    /// No report activity or frequency is a physical admission receipt.
+    ///
+    /// # Errors
+    /// Missing, ambiguous or replaced association route, or mismatched
+    /// reported firmware VDEV.
+    pub fn observe(&self, id: Id) -> Result<Option<LinkInfo>, Error> {
+        let mut routes = self.cohort.routes().iter().filter(|route| route.link == id);
+        let route = routes.next().ok_or(Error::Identity)?;
+        if routes.next().is_some() {
+            return Err(Error::Identity);
+        }
+        self.completed
+            .observe(route.resolve(self.authority, self.peers)?, self.authority)
+    }
+}
+
+// The association identity is already retained in Query. Keep only the
+// per-link original incarnation and route, indexed by IEEE link number.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Route {
+    vif: VifTarget,
+    lifetime: NonZeroU64,
+    peer: peer::LinkId,
+    station: peer::StationId,
+    hardware_link: u8,
+}
+
+impl From<AssociationLink<'_>> for Route {
+    fn from(route: AssociationLink<'_>) -> Self {
+        Self {
+            vif: route.binding.vif,
+            lifetime: route.binding.link.lifetime,
+            peer: route.peer,
+            station: route.station,
+            hardware_link: route.hardware_link,
+        }
+    }
+}
+
+/// Original host reservation, independent of the unnumbered firmware response.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Ticket {
     query: Query,
-    routes: &'a [Binding],
+    serial: NonZeroU64,
 }
 
-/// Single outstanding query on the serialized ingress route.
+impl Ticket {
+    /// Original query binding and address.
+    #[must_use]
+    pub const fn query(self) -> Query {
+        self.query
+    }
+
+    pub(crate) const fn serial(self) -> NonZeroU64 {
+        self.serial
+    }
+}
+
+/// Original stamped ingress receipt, issued only for a published query.
+/// A queued receipt cannot consume a later operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReportStamp {
+    ticket: Ticket,
+}
+
+impl ReportStamp {
+    /// Exact published query whose result was retained at ingress.
+    #[must_use]
+    pub const fn ticket(self) -> Ticket {
+        self.ticket
+    }
+}
+
+/// Encoded command extent and exact prepublication reservation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[must_use = "publish, cancel or abandon this original reservation"]
+pub struct Prepared {
+    /// Encoded WMI payload length.
+    pub bytes: usize,
+    /// Exact original host reservation.
+    pub ticket: Ticket,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Phase {
+    Idle,
+    Prepared(Ticket),
+    Published(Ticket),
+    Observed(Ticket),
+    Draining(Ticket),
+}
+
+/// Exclusive preflight of the original query and live route cohort.
 ///
-/// Since firmware
-/// echoes no request serial, the owner must fence/drain ingress before reuse
-/// after either a response or an ambiguous publication/timeout. The original
-/// route snapshot is borrowed, not a second topology owner.
-#[derive(Debug, Default)]
-pub struct QuerySlot<'a> {
-    pending: Option<Pending<'a>>,
-    draining: bool,
+/// Dropping the witness without committing leaves the reservation prepared.
+#[must_use = "commit only after descriptor staging succeeds, before the doorbell"]
+#[derive(Debug)]
+pub struct Publication<'a> {
+    phase: &'a mut Phase,
+    ticket: Ticket,
+    _owners: PhantomData<&'a ()>,
 }
 
-impl<'a> QuerySlot<'a> {
+impl Publication<'_> {
+    /// Install firmware ownership before exposing the staged descriptor.
+    /// Keep ingress and original owner serialization across the doorbell.
+    pub const fn commit(self) {
+        *self.phase = Phase::Published(self.ticket);
+    }
+}
+
+/// Single outstanding query on one original radio's serialized WMI ingress.
+///
+/// Since firmware echoes no request serial, the owner must fence/drain ingress
+/// before reuse after either a response or an ambiguous publication/timeout.
+/// This owner retains a compact snapshot of the original routes, independently
+/// of mutable inventory storage. A completed observation borrows that snapshot
+/// until consumed; it cannot outlive or race reuse of the slot.
+///
+/// Keep exactly one slot for the original radio's entire ingress lifetime.
+/// A host serial is not a firmware correlation field or a physical fence.
+#[derive(Debug)]
+pub struct QuerySlot {
+    radio: Option<Radio>,
+    phase: Phase,
+    serial: u64,
+    routes: [Option<Route>; LINK_COUNT],
+    report: Option<Report>,
+}
+
+impl QuerySlot {
+    /// Initialize private query state for the original radio's WMI ingress.
+    #[must_use]
+    pub const fn new(radio: Radio) -> Self {
+        Self {
+            radio: Some(radio),
+            ..Self::EMPTY
+        }
+    }
+
+    // Virgin in-place transport storage; bind once at WMI READY.
+    pub(crate) const EMPTY: Self = Self {
+        radio: None,
+        phase: Phase::Idle,
+        serial: 0,
+        routes: [None; LINK_COUNT],
+        report: None,
+    };
+
+    pub(crate) const fn bind_radio(&mut self, radio: Radio) {
+        self.radio = Some(radio);
+    }
+
+    pub(crate) fn prepared(&self, ticket: Ticket) -> Result<(), Error> {
+        if self.phase != Phase::Prepared(ticket) {
+            return Err(Error::State);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn reserved(&self, serial: NonZeroU64) -> Result<Ticket, Error> {
+        match self.phase {
+            Phase::Prepared(ticket) if ticket.serial == serial => Ok(ticket),
+            _ => Err(Error::State),
+        }
+    }
+
+    // Only the transport's prevalidated CE transaction invokes this.
+    pub(crate) const fn commit_prevalidated(&mut self) {
+        if let Phase::Prepared(ticket) = self.phase {
+            self.phase = Phase::Published(ticket);
+        }
+    }
+
+    pub(crate) fn cancel_prevalidated(&mut self) {
+        self.clear();
+    }
+
+    pub(crate) fn awaiting(&self, ticket: Ticket) -> bool {
+        self.phase == Phase::Published(ticket)
+    }
+
+    pub(crate) fn unresolved(&self, ticket: Ticket) -> bool {
+        self.phase == Phase::Published(ticket) || self.phase == Phase::Observed(ticket)
+    }
+
     /// Encode and reserve a new query before publishing it. The owner
     /// supplies the immutable original resolved route inventory for the
     /// links whose observations it intends to consume.
     ///
     /// # Errors
-    /// Busy slot, duplicate or invalid binding or output.
-    pub fn begin(
+    /// Busy slot, duplicate or invalid binding, output or serial exhaustion.
+    pub fn begin<'a>(
         &mut self,
         query: Query,
-        routes: &'a [Binding],
+        routes: impl Iterator<Item = Result<AssociationLink<'a>, Error>>,
         authority: &Authority,
         out: &mut [u8],
-    ) -> Result<usize, Error> {
-        if self.pending.is_some() || self.draining {
+    ) -> Result<Prepared, Error> {
+        if self.phase != Phase::Idle {
             return Err(Error::Busy);
         }
-        if !routes.contains(&query.binding) || routes.len() > LINK_COUNT {
+        if Some(query.binding.vif.radio) != self.radio {
             return Err(Error::Identity);
         }
-        let mut seen = 0u16;
+        let serial = self
+            .serial
+            .checked_add(1)
+            .and_then(NonZeroU64::new)
+            .ok_or(Error::Exhausted)?;
+        // Idle storage is private scratch until the complete cohort and
+        // encoded command have been validated. Roll back every partial fill.
+        let result = self
+            .capture_routes(query, routes, authority)
+            .and_then(|()| query.encode(authority, out));
+        let bytes = match result {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.clear();
+                return Err(error);
+            }
+        };
+        let ticket = Ticket { query, serial };
+        self.serial = serial.get();
+        self.phase = Phase::Prepared(ticket);
+        Ok(Prepared { bytes, ticket })
+    }
+
+    fn capture_routes<'a>(
+        &mut self,
+        query: Query,
+        routes: impl Iterator<Item = Result<AssociationLink<'a>, Error>>,
+        authority: &Authority,
+    ) -> Result<(), Error> {
+        let mut association = None;
+        let mut target_live = false;
         for route in routes {
-            route.retained(authority)?;
-            let bit = 1u16 << route.link.number;
-            if route.link.mld != query.binding.link.mld || seen & bit != 0 {
+            let route = route?;
+            let binding = route.binding;
+            binding.retained(authority)?;
+            let index = usize::from(binding.link.number);
+            let owner = (route.station, route.kind);
+            if binding.link.mld != query.binding.link.mld
+                || association.is_some_and(|expected| expected != owner)
+                || self.routes[index].is_some()
+                || self.routes.iter().flatten().any(|other| {
+                    other.vif.radio.boot == binding.vif.radio.boot
+                        && other.vif.vdev == binding.vif.vdev
+                })
+            {
+                return Err(Error::Identity);
+            }
+            association = Some(owner);
+            target_live |= binding == query.binding && route.live;
+            self.routes[index] = Some(Route::from(route));
+        }
+        if !target_live {
+            return Err(Error::Identity);
+        }
+        Ok(())
+    }
+
+    /// Revalidate the original live route at the actual publication boundary.
+    /// The caller serializes this check, CE publication and phase commitment
+    /// with all original route and association owners.
+    ///
+    /// # Errors
+    /// Stale ticket, replaced binding or closed link.
+    pub fn publication<'a>(
+        &'a mut self,
+        ticket: Ticket,
+        routes: impl Iterator<Item = Result<AssociationLink<'a>, Error>>,
+        authority: &'a Authority,
+    ) -> Result<Publication<'a>, Error> {
+        self.check_publication(ticket, routes, authority)?;
+        Ok(Publication {
+            phase: &mut self.phase,
+            ticket,
+            _owners: PhantomData,
+        })
+    }
+
+    pub(crate) fn check_publication<'a>(
+        &self,
+        ticket: Ticket,
+        routes: impl Iterator<Item = Result<AssociationLink<'a>, Error>>,
+        authority: &Authority,
+    ) -> Result<(), Error> {
+        self.prepared(ticket)?;
+        let mut seen = 0u16;
+        let mut count = 0;
+        let mut target_live = false;
+        for route in routes {
+            let route = route?;
+            let binding = route.binding;
+            binding.retained(authority)?;
+            let bit = 1u16 << binding.link.number;
+            if binding.link.mld != ticket.query.binding.link.mld
+                || seen & bit != 0
+                || self.routes[usize::from(binding.link.number)] != Some(Route::from(route))
+            {
                 return Err(Error::Identity);
             }
             seen |= bit;
+            count += 1;
+            target_live |= binding == ticket.query.binding && route.live;
         }
-        let size = query.encode(authority, out)?;
-        self.pending = Some(Pending { query, routes });
-        Ok(size)
+        if !target_live || count != self.routes.iter().flatten().count() {
+            return Err(Error::Identity);
+        }
+        Ok(())
     }
 
-    /// Accept only a response correlated to the original ingress binding,
-    /// VDEV and MLD. Both success and failure require drain before reuse.
+    /// Cancel only a command proved never published to firmware.
     ///
     /// # Errors
-    /// No pending request or stale/mismatched response.
-    pub fn complete(
-        &mut self,
-        ingress: Binding,
-        authority: &Authority,
-        report: Report,
-    ) -> Result<Completed<'a>, Error> {
-        let pending = self.pending.as_ref().ok_or(Error::State)?;
-        let query = pending.query;
-        query.binding.retained(authority)?;
-        if ingress != query.binding
+    /// Ticket does not identify the original prepared command.
+    pub fn cancel_unpublished(&mut self, ticket: Ticket) -> Result<(), Error> {
+        if self.phase != Phase::Prepared(ticket) {
+            return Err(Error::State);
+        }
+        self.clear();
+        Ok(())
+    }
+
+    /// Stamp the report at original serialized WMI ingress, before any
+    /// deferred dispatch can race a later query or a new peer incarnation.
+    /// Both success and failure consume the single published response lane.
+    ///
+    /// # Errors
+    /// Unpublished, duplicate, foreign-radio or mismatched wire response.
+    pub fn receive_report(&mut self, source: Radio, report: Report) -> Result<ReportStamp, Error> {
+        let Phase::Published(ticket) = self.phase else {
+            return Err(Error::State);
+        };
+        let query = ticket.query;
+        if Some(source) != self.radio
             || report.vdev != query.binding.vif.vdev
             || report.mld != query.address()
         {
             return Err(Error::Identity);
         }
-        let pending = self.pending.take().ok_or(Error::State)?;
-        self.draining = true;
-        Ok(Completed { pending, report })
+        self.report = Some(report);
+        self.phase = Phase::Observed(ticket);
+        Ok(ReportStamp { ticket })
     }
 
-    /// Abandon a possibly published request; do not make its identity reusable.
-    pub const fn abandon(&mut self) {
-        if self.pending.take().is_some() {
-            self.draining = true;
+    /// Join the original ingress receipt to the retained association owner.
+    /// The report bytes remain in this slot, not in deferred packet scratch.
+    ///
+    /// # Errors
+    /// Stale receipt, replaced original peer/VDEV or shared association.
+    pub fn complete(
+        &mut self,
+        stamp: ReportStamp,
+        ingress: AssociationLink<'_>,
+        authority: &Authority,
+    ) -> Result<Completed<'_>, Error> {
+        let ticket = stamp.ticket;
+        if self.phase != Phase::Observed(ticket) {
+            return Err(Error::State);
         }
+        let query = ticket.query;
+        query.binding.retained(authority)?;
+        if ingress.binding != query.binding
+            || self.routes[usize::from(query.binding.link.number)] != Some(Route::from(ingress))
+        {
+            return Err(Error::Identity);
+        }
+        let report = self.report.take().ok_or(Error::State)?;
+        self.phase = Phase::Draining(ticket);
+        Ok(Completed {
+            ticket,
+            routes: &self.routes,
+            report,
+        })
+    }
+
+    /// Abandon a possibly published request, including ambiguous publication.
+    /// Do not make its identity reusable until the exact route is fenced.
+    ///
+    /// # Errors
+    /// Ticket does not identify the original outstanding command.
+    pub fn abandon(&mut self, ticket: Ticket) -> Result<(), Error> {
+        if self.phase != Phase::Prepared(ticket) && !self.unresolved(ticket) {
+            return Err(Error::State);
+        }
+        self.report = None;
+        self.phase = Phase::Draining(ticket);
+        Ok(())
     }
 
     /// Release only after the owner has actually fenced the response route
-    /// (or proved the reserved command was never published). Not a fence itself.
-    pub const fn ingress_fenced(&mut self) {
-        self.pending = None;
-        self.draining = false;
+    /// for the exact draining query. This method is not itself a fence.
+    ///
+    /// # Errors
+    /// Stale ticket or a request that has not entered the drain phase.
+    pub fn ingress_fenced(&mut self, ticket: Ticket) -> Result<(), Error> {
+        if self.phase != Phase::Draining(ticket) {
+            return Err(Error::State);
+        }
+        self.clear();
+        Ok(())
+    }
+
+    fn clear(&mut self) {
+        self.routes.fill(None);
+        self.report = None;
+        self.phase = Phase::Idle;
     }
 }
 
-/// Original firmware hardware link mapping, resolved by the association owner.
-/// The hardware index is not the IEEE link number.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct HardwareBinding {
-    /// Original retained VIF and IEEE link incarnation.
-    pub binding: Binding,
-    /// Firmware hardware link identifier.
-    pub hardware_link: u8,
-}
-
-/// Removal countdown conveyed alongside management reception.
-/// This is metadata, not authenticated frame contents or a retirement receipt.
+/// AP-local removal countdown conveyed alongside a received probe request.
+/// This is firmware metadata, not an authenticated peer announcement or a retirement receipt.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MgmtCountdown {
     /// Firmware VDEV number.
@@ -540,7 +1086,7 @@ pub struct MgmtCountdown {
 
 /// Borrowed, validated removal metadata in a management RX event.
 /// Unknown, unrelated typed arrays are not interpreted.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MgmtCountdowns<'a>(Option<Tlvs<'a>>);
 
 impl<'a> MgmtCountdowns<'a> {
@@ -591,39 +1137,5 @@ impl<'a> MgmtCountdowns<'a> {
                 count: u16::from_le_bytes([lo, hi]),
             })
         })
-    }
-
-    /// Resolve one unambiguous entry to the original shared link. Neither
-    /// missing metadata nor a zero countdown releases any resources.
-    ///
-    /// Both bindings must be resolved from the actual source routing
-    /// domain; a management frame can carry metadata about another link.
-    ///
-    /// # Errors
-    /// Stale or changed binding, or more than one matching record.
-    pub fn notice(
-        self,
-        original: HardwareBinding,
-        current: HardwareBinding,
-        authority: &Authority,
-    ) -> Result<Option<Notice>, Error> {
-        original.binding.retained(authority)?;
-        if original != current {
-            return Err(Error::Identity);
-        }
-        let mut matches = self.entries().filter(|entry| {
-            u32::from(entry.vdev) == original.binding.vif.vdev
-                && entry.hardware_link == original.hardware_link
-        });
-        let Some(entry) = matches.next() else {
-            return Ok(None);
-        };
-        if matches.next().is_some() {
-            return Err(Error::Wire);
-        }
-        Ok(Some(Notice {
-            id: original.binding.link,
-            count: entry.count,
-        }))
     }
 }
