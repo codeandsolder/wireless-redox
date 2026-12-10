@@ -1342,3 +1342,64 @@ composite
 Additional evidence reset-irq-arm64-revised.log,
 reset-irq-stack-revised.log, reset-irq-undefined.txt,
 reset-irq-unresolved.txt, reset-irq-object.sha256.
+
+## 2026-12-10 17:13 CET — dedicated recovery mailbox and IRQ ownership
+
+The exact paired firmware contract is #354 2d38a594, with deployed
+root legacy IPC descriptor evidence in 296b6bdf. IPQ SPI419 uses
+HTT data 451; QCN SPI410 uses selector 7 and root PCIe W1C
+0x18000884:0x100. Service 340 gates the typed 0x21 setup and
+0x22 start. Native OF admission checks controller compatibility,
+the exact direct GIC SPI cells and rising-edge trigger before
+mapping the original named line, independently of CE/DP/MSI.
+
+Scoped commits 78e9c66a and 71352c02 retain the original aligned
+12-byte coherent region and actual stable IRQ registration together.
+Initialization publishes magic and zero state before setup; reads
+use ordered DMA word access and matching double samples, not an
+atomic-snapshot claim. Consume compares the exact original observed
+initiation; ACK revalidates the live stage and writes ACK then
+request-clear with DMA barriers. The NO_AUTOEN IRQ gate permits
+exactly one mask per delivery, rejects wrong boot/line, rearms only
+after actual source service/clear, and cannot reopen after close.
+Hard IRQ wake queues the original pair worker without retaining the
+raw IRQ lock. Release requires hard handler join and matching
+GroupDrained; abandoned owners mask and retain registration/memory.
+The pair process worker must be joined separately by its group
+owner. Real source clearing and physical route admission remain
+prerequisites of unsafe start/rearm; no activation is introduced.
+
+Typed setup/start use existing HTC CE reserve/map/publication
+ownership with correlated published receipts; no generic command
+bypass. The concrete composition witnesses instantiate allocation,
+registration, mask/close/join, observation, request/ACK, retirement
+and both typed HTC paths. This is not yet a runtime binding of
+paired host-stage operations. Recovery completion is not a terminal
+DMA fence.
+
+The initial kernel build found pin-init sibling field borrows;
+9ad4ff5a fixes them and Clippy documentation/const issues.
+59e7462f makes the join transition const. Dependency integration
+stays on the dedicated integration branch rather than importing
+other workers' files into this scoped claim. Exact tested combined
+f9a75e39fc42a9a218990f1b153559273e18f6a1: 125 focused tests
+(109 CE, 6 platform IRQ, 10 UMAC recovery); strict targeted
+Clippy PASS. Original ABI linked ARM64 composition object PASS:
+2953 measured functions, max 2048 bytes. Mailbox allocate/arm/
+release 96 B each, observe 208 B, ACK 272 B, IRQ handler 48 B,
+typed HTC setup 736 B and start 688 B. 330 imports resolve against
+original Module.symvers; only generated __this_module unresolved.
+module.o SHA256 96edd30e5e0da849713ae4a38ed63819c5b467327bef62c52c21ccc4646dde79;
+composite SHA256 563bbb9b2d296259526c29e649de9e9a40fbcc7578f33b86365f93ae32f051df.
+Evidence: mailbox-irq-{tests,clippy,arm64,stack,undefined,unresolved}-final
+logs/text and mailbox-irq-object-final.sha256 in the worker build log
+directory. Handoff #354 comment 7592398476, #355 comment 7592399386.
+
+#263 calibration handoff b709a7b was reviewed with merge-tree:
+five conflicts in transport, firmware_boot tests, hif_start, htc,
+wlfw. Integrate separately, preserving RF-owned DFS removal,
+placing optional CalibrationVersion after LMAC acknowledgment,
+retaining original boot snapshots and nonblocking fair startup.
+No change to the active #404 source pin; no physical access,
+notification activation, independent DMA isolation or production
+module load claimed.
