@@ -5447,6 +5447,95 @@ fn wsi_load_is_committed_only_by_the_original_ce_publication() -> Result<(), Str
 }
 
 #[test]
+fn wsi_and_echo_batch_retains_independent_owners_on_failure() -> Result<(), String> {
+    use wireless_ath12k::{transport::Inbound, wmi_echo::State, wsi_load::Load};
+    with_peer_registry(|peers| {
+        let (mut transport, endpoint) = runtime_with_wsi()?;
+        let radio = transport.radio_ready().ok_or("radio")?.radio();
+        let revision = NonZeroU64::MIN;
+        let mut owner = wsi_owner(&transport, revision)?;
+        check(owner.observe(revision, peers, &[]))?;
+        let available = transport.available(endpoint);
+        let echo = check(transport.prepare_echo())?;
+        let echo_ticket = echo.ticket();
+        let wsi = check(transport.prepare_wsi_load(&mut owner))?.ok_or("WSI")?;
+        let wsi_ticket = wsi.ticket();
+        let reserved = transport.reserved(endpoint);
+        let mut pending = [vdev_packet(echo, 1)?, vdev_packet(wsi, 2)?];
+        let backend = Backend::default();
+        let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+        let initialized = initialize(HTC_PIPE)?.tx.ok_or("source")?;
+        let mut tx = check(Tx::new(&mut Some((
+            initialized,
+            backend.clone(),
+            &mut slots,
+        ))))?;
+        assert!(
+            tx.submit_htc(HTC_PIPE, &mut transport, &mut pending, Some(peers))
+                .is_err()
+        );
+        assert_eq!(transport.echo_state(echo_ticket), State::Prepared);
+        assert_eq!(owner.submitted(radio), None);
+        assert_eq!(transport.reserved(endpoint), reserved);
+        assert!(pending.iter().all(Option::is_some));
+        backend.fail(true);
+        assert_eq!(
+            check(transport.publish_wsi_load(
+                &mut owner,
+                peers,
+                &[],
+                wsi_ticket,
+                |transport, peers| tx.submit_htc(HTC_PIPE, transport, &mut pending, Some(peers))
+            ))?,
+            Err(IoError::Io("write")),
+        );
+        assert_eq!(transport.echo_state(echo_ticket), State::Prepared);
+        assert_eq!(owner.submitted(radio), None);
+        assert_eq!(transport.reserved(endpoint), reserved);
+        assert!(pending.iter().all(Option::is_some));
+        backend.fail(false);
+        assert_eq!(
+            check(check(transport.publish_wsi_load(
+                &mut owner,
+                peers,
+                &[],
+                wsi_ticket,
+                |transport, peers| tx.submit_htc(HTC_PIPE, transport, &mut pending, Some(peers))
+            ))?)?,
+            2,
+        );
+        assert!(pending.iter().all(Option::is_none));
+        assert_eq!(transport.reserved(endpoint), 0);
+        assert_eq!(transport.available(endpoint), available - reserved);
+        assert_eq!(owner.submitted(radio), Some(Load::default()));
+        assert_eq!(owner.submitted_revision(), Some(revision));
+        assert_eq!(transport.echo_state(echo_ticket), State::Awaiting);
+        backend.remote(8);
+        check(tx.refresh(HTC_PIPE))?;
+        for original in [1, 2] {
+            assert_eq!(
+                check(tx.complete(HTC_PIPE))?.ok_or("owner")?.into_owner(),
+                original
+            );
+        }
+        assert_eq!(transport.echo_state(echo_ticket), State::Awaiting);
+        let mut reply = [1, 0xd0, 1, 0, 4, 0, 0x36, 0, 0, 0, 0, 0];
+        reply[8..].copy_from_slice(&echo_ticket.cookie().get().to_le_bytes());
+        let reply = wmi_fixture::htc_event(endpoint, &reply)?;
+        let Inbound::Echo {
+            receipt: Some(receipt),
+            ..
+        } = check(transport.receive(PIPE.boot, 2, &reply, None))?
+        else {
+            return Err("original echo receipt".into());
+        };
+        assert_eq!(receipt.ticket(), echo_ticket);
+        assert_eq!(owner.submitted_revision(), Some(revision));
+        Ok(())
+    })
+}
+
+#[test]
 fn htt_clock_observations_keep_the_original_boot_and_credit_progress() -> Result<(), String> {
     use wireless_ath12k::clock_telemetry::{self, MloOffset, Origin, ReceivedOffset};
     let (mut transport, wmi) = htc_transport(PIPE.boot, HTC_PIPE.pipe)?;
