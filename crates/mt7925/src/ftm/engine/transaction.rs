@@ -688,8 +688,13 @@ pub fn measure<I: EngineIo>(
             return Err(EngineFailure::Rejected(EngineFault::Input));
         }
     };
+    // Continuous exclusive access does not release the report owner
+    // between individual work units. The backend still guards each
+    // read/write and the transaction's poll budget remains enforced.
+    // Avoid re-running the full ownership receipt twice for every poll
+    // or coefficient step as though each were a separate remap batch.
     let result = loop {
-        match transaction.advance(io, NonZeroU32::MIN) {
+        match transaction.advance(io, NonZeroU32::MAX) {
             Ok(EngineProgress::Pending) => {}
             Ok(EngineProgress::Complete(result)) => break Ok(result),
             Err(error) => break Err(error),
