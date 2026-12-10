@@ -304,6 +304,39 @@ mod linux {
         Ok(())
     }
 
+    struct MloIo<'a>([&'a Owner; 2]);
+
+    impl dp_hw::wbm::admission::Io for MloIo<'_> {
+        type Error = Error;
+
+        fn sample(&mut self, member: usize) -> Result<dp_hw::wbm::Progress> {
+            self.0.get(member).ok_or(EINVAL)?
+                .with(|armed| armed.fixed_mapping()?.observe_wbm_progress())
+        }
+
+        fn clear(
+            &mut self,
+            member: usize,
+            register: wireless_ath12k::srng_hw::Register,
+            mask: u32,
+            expected: u32,
+        ) -> Result<u32> {
+            self.0.get(member).ok_or(EINVAL)?.with(|armed| {
+                armed.fixed_mapping()?.clear_mlo_bits(register, mask, expected)
+            })
+        }
+    }
+
+    fn admission_error(error: dp_hw::wbm::admission::Error<Error>) -> Error {
+        use dp_hw::wbm::admission::Error as GateError;
+        match error {
+            GateError::Access(error) => error,
+            GateError::Topology(_) | GateError::Changed => EINVAL,
+            GateError::Busy | GateError::Reenabled => EBUSY,
+            GateError::Readback => EIO,
+        }
+    }
+
     /// The original powered CE halt owner, retained across failed polls
     /// and retries. This owns a clone of the existing platform resource
     /// owner, not a second set of MMIO mappings or DMA allocations.
@@ -530,6 +563,49 @@ mod linux {
                     })?;
                 }
                 Ok(())
+            })
+        }
+
+        fn verify_receive_held(&mut self, stop: &dp_hw::HostSourceStop) -> Result {
+            self.owner.with(|armed| {
+                let mapping = armed.fixed_mapping()?;
+                mapping.verify_ce_held(&mut self.session)?;
+                mapping.verify_host_sources_held(stop)?;
+                mapping.with_tcl_halt(&mut self.tcl, |session, io| session.verify_held(io))?;
+                mapping.with_rx_gate(&mut self.rx, |session, io| session.verify_held(io))
+            })
+        }
+
+        /// Close both members' MLO output gates, then input gates and local
+        /// SRNG requests while preserving all peer routes and ring storage.
+        /// The group recovery owner retains the same admission session
+        /// across failed operations. This is not a local-idle witness.
+        pub(crate) fn close_mlo_admission_group(
+            &mut self,
+            peer: &mut Self,
+            firmware: [&UserPd; 2],
+            stops: [&dp_hw::HostSourceStop; 2],
+            admission: &mut dp_hw::wbm::admission::Session,
+        ) -> Result {
+            validate_group(firmware[0], firmware[1])?;
+            if admission.boots() != [self.owner.boot(), peer.owner.boot()] {
+                return Err(EINVAL);
+            }
+            for ((session, member), stop) in [&*self, &*peer].into_iter().zip(firmware).zip(stops) {
+                validate_powered_member(&session.owner, member)?;
+                if stop.boot() != session.owner.boot() {
+                    return Err(EINVAL);
+                }
+            }
+            firmware[0].with_powered_group(firmware[1], || {
+                self.verify_receive_held(stops[0])?;
+                peer.verify_receive_held(stops[1])?;
+                admission.close(&mut MloIo([&self.owner, &peer.owner]))
+                    .map_err(admission_error)?;
+                self.verify_receive_held(stops[0])?;
+                peer.verify_receive_held(stops[1])?;
+                admission.verify_closed(&mut MloIo([&self.owner, &peer.owner]))
+                    .map_err(admission_error)
             })
         }
 

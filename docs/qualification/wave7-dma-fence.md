@@ -1682,3 +1682,74 @@ pre-existing UL OFDMA frames 2272/3152/2112 B and RX admit_packets
 2208 B; notified #355 owner (issuecomment-7576447931).
 Native physical fixture for all-local-disabled/busy has eight
 passing focused tests; the local stop indication remains false.
+
+### Original peer pointer-fetch and doorbell route inventory (2026-12-10)
+
+Exact deployed WBE1.4 PD2 d00868f4..d00869c4 configures MLO
+threshold/state +0x74 (clears 0x8180 from the configured word),
+doorbell +0x7c/+0x80 (sets bit4 in the high address), pointer
+read +0x84/+0x88. PD2 d007dcdc..d007de0c also initializes
+doorbell targets on several engines without necessarily enabling
+the descriptor rings. QCN9224-v2 HWIO corroborates the register
+roles; do not infer a 32-bit MMIO address from the low word alone.
+
+Two physical stock cycles used source d05a3cf0, candidate SHA256
+f7f97dfe700812bfe28dadc39d3b8e1047534d5155f64e9f25d08d7c8b08ce55.
+Receipts:
+- wave7-fence-354-20261210-mlo-peer-route/cycle.txt SHA256
+  4b92948c256471658f5ad445d56541fc32e120a9fc8a40d908102a3eb1d23620:
+  11649 complete events, no early coherent frees, 4/5 early
+  streaming unmaps and 180 subsequent coherent frees per member.
+  Prior RX gates passed.
+- wave7-fence-354-20261210-mlo-peer-route-disabled/cycle.txt SHA256
+  065d79531800c60ad722816947c06bb99cc275c7257f95ce7667f1511e72268e:
+  repeated the proven MLO gate/local-disable sequence and exact
+  WBM general-disable. Stage 4 idle still timed out.
+
+Both original APs/config and boot restored, both leases released.
+The second capture adds the missing original address state after
+disable; all route addresses exactly match the first capture.
+
+| Member / endpoint | Doorbell address | Pointer read address |
+| --- | --- | --- |
+| c000000.wifi IN1 | 0x1000aa1044 | 0x4e25df80 |
+| c000000.wifi OUT1 | 0x1000aa1040 | 0x4e0ddfc0 |
+| soc@0:wifi IN2 | 0x1000aa105c | 0x4e0ddf80 |
+| soc@0:wifi OUT2 | 0x1000aa1058 | 0x4e25dfc0 |
+| soc@0:wifi unconfigured IN1 and OUT1 | 0x1000a99114 | 0 |
+
+All four configured pointer-read words name the opposite endpoint's
+original pointer writeback, not a local descriptor-ring cursor.
+The two unconfigured endpoints with nonzero doorbells must remain
+part of the retained firmware address inventory. The other two
+unconfigured endpoints have zero routes. No route was dereferenced
+or modified. Input prefetch timer mode 3, status zero on all inputs;
+release-parser FIFO detail 0x200 (occupancy low6 zero) and MSDU-parser
+FIFO detail zero on both members. These are passive observations.
+
+Native GroupProgress validates numeric pointer-read/writeback
+correspondence and retains even unconfigured doorbell routes;
+malformed address widths/alignment and unpaired pointer reads
+reject correlation. WBM readback now rejects 0xdeadc0de uniformly,
+including raw SRNG words. The new retained admission::Session
+checks paired topology, empty queues, original epoch, address and
+cursor geometry before writes and after each individual clear.
+It closes both output gate sets before both input gate sets, then
+the four configured local requests, preserving all other register
+bits and all addresses. Repeated calls recheck confirmed clears;
+uncertain writes are retried on the same retained owner. The kernel
+adapter requires prior paired CE, source, TCL and RX gate barriers
+and rechecks them afterwards under the original group power locks.
+This is request closure, not idle or DMA retirement. Fourteen
+focused WBM tests passed, including captured routes, failure
+at each of eight physical clear operations, ignored write, peer
+re-enable, changed dormant route and nonempty peer.
+
+Exact WBE1.4 PD2 d02b43fc reads pdev, reason, trigger_umac_reset,
+and standby fields at +4/+8/+0xc/+0x10. The normal stock sender
+uses the 12-byte command with reason zero and does not await the
+MLO teardown complete event. Firmware d02b432c schedules reset
+reason 5 via d0168db0 when reset requested and prerequisites hold;
+d028fb3c sends completion via d02b4394 after the asynchronous
+recovery callback. This is not a held reset/bridge isolation
+protocol. Do not equate teardown completion with a DMA fence.

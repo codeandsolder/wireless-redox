@@ -6,9 +6,11 @@
 
 use super::{WBM_BASE, device, observation::Error};
 use crate::{
-    srng_hw::{DmaRegion, ReadError, Readback, Register, Registers, Space},
+    srng_hw::{DmaRegion, ReadError, Readback, Register},
     transport::BootIdentity,
 };
+
+pub mod admission;
 
 /// WBM scalar registers in the stock qualification capture order.
 const WORDS: [u32; 22] = [
@@ -95,10 +97,12 @@ fn read_ring<E>(
     head: u32,
     writeback: u32,
 ) -> Result<Ring, Error<E>> {
-    let state = Registers::new(Space::Device, WBM_BASE + base, WBM_BASE + head)
-        .map_err(Error::Geometry)?
-        .readback(&mut *read)
-        .map_err(Error::Read)?;
+    let state = Readback {
+        base_msb: word(read, base + 4)?,
+        misc: word(read, base + 0x10)?,
+        head: word(read, head)?,
+        tail: word(read, head + 4)?,
+    };
     Ok(Ring {
         base_lsb: word(read, base)?,
         state,
@@ -283,6 +287,32 @@ impl Topology {
     }
 }
 
+/// Peer doorbell and pointer-fetch targets in the device-visible address domain.
+/// A nonzero route is retained even when its descriptor ring is unconfigured.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PeerRoute {
+    /// Address to which the local engine can send a peer doorbell.
+    pub doorbell: u64,
+    /// Address from which the local engine can fetch the peer's cursor.
+    pub pointer_read: u64,
+}
+
+impl PeerRoute {
+    const fn valid(self) -> bool {
+        self.doorbell < (1 << 40)
+            && self.doorbell.is_multiple_of(4)
+            && self.pointer_read < (1 << 40)
+            && self.pointer_read.is_multiple_of(4)
+    }
+}
+
+fn address<E>(
+    read: &mut impl FnMut(Register) -> Result<u32, E>,
+    low: u32,
+) -> Result<u64, Error<E>> {
+    Ok(u64::from(word(read, low)?) | (u64::from(word(read, low + 4)?) << 32))
+}
+
 /// Local endpoint progress, sampled independently of WBM global activity.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct EndpointProgress {
@@ -292,6 +322,8 @@ pub struct EndpointProgress {
     pub status: u32,
     /// MLO engine state/configuration register, preserved raw.
     pub engine: u32,
+    /// Independently programmed peer MMIO/writeback targets.
+    pub route: PeerRoute,
 }
 
 impl EndpointProgress {
@@ -314,6 +346,9 @@ impl EndpointProgress {
     }
 
     fn geometry_valid(self, ring: Ring) -> bool {
+        if !self.route.valid() {
+            return false;
+        }
         if !ring.configured() {
             return self.id == 0
                 && self.status == 0
@@ -323,7 +358,9 @@ impl EndpointProgress {
         }
         let stride = self.stride();
         let size = ring.words();
-        stride != 0
+        self.route.doorbell != 0
+            && self.route.pointer_read != 0
+            && stride != 0
             && size > stride
             && size.is_multiple_of(stride)
             && self.valid_words().is_multiple_of(stride)
@@ -385,6 +422,10 @@ impl Progress {
                 id: word(&mut read, base + 8)?,
                 status: word(&mut read, base + 0xc)?,
                 engine: word(&mut read, base + 0x74)?,
+                route: PeerRoute {
+                    doorbell: address(&mut read, base + 0x7c)?,
+                    pointer_read: address(&mut read, base + 0x84)?,
+                },
             };
         }
         Ok(Self {
@@ -426,33 +467,48 @@ impl GroupProgress {
         boots: [BootIdentity; 2],
         samples: [Progress; 2],
     ) -> Result<Self, TopologyError> {
+        let topology = Self::validate_pair(boots, [&samples[0], &samples[1]])?;
+        Ok(Self { topology, samples })
+    }
+
+    fn validate_pair(
+        boots: [BootIdentity; 2],
+        samples: [&Progress; 2],
+    ) -> Result<Topology, TopologyError> {
         let topology = Topology::correlate_rings(
             boots,
             [samples[0].boot, samples[1].boot],
             [&samples[0].rings, &samples[1].rings],
         )?;
-        for sample in &samples {
+        for sample in samples {
             for (index, (endpoint, ring)) in sample.endpoints.iter().zip(sample.rings).enumerate() {
                 let active = if index < 2 {
                     (sample.input_enable | sample.input_active) & (2 << index)
                 } else {
                     sample.output_enable & (0x200 << (index - 2))
                 };
-                if !endpoint.geometry_valid(ring) || (!ring.configured() && active != 0) {
+                if !endpoint.geometry_valid(ring)
+                    || (!ring.configured() && (active != 0 || endpoint.route.pointer_read != 0))
+                {
                     return Err(TopologyError::Geometry);
                 }
             }
         }
         for (direction, links) in topology.links.iter().enumerate() {
             for link in links.iter().flatten() {
-                if samples[direction].endpoints[link.output + 2].stride()
-                    != samples[1 - direction].endpoints[link.input].stride()
+                let output = &samples[direction].endpoints[link.output + 2];
+                let input = &samples[1 - direction].endpoints[link.input];
+                if output.stride() != input.stride()
+                    || output.route.pointer_read
+                        != samples[1 - direction].rings[link.input].writeback
+                    || input.route.pointer_read
+                        != samples[direction].rings[link.output + 2].writeback
                 {
                     return Err(TopologyError::Geometry);
                 }
             }
         }
-        Ok(Self { topology, samples })
+        Ok(topology)
     }
 
     /// Numeric extent correspondence, not physical translation verification.
@@ -496,7 +552,11 @@ impl GroupProgress {
     /// enabled rings, busy engines and in-flight writes can still exist.
     #[must_use]
     pub fn empty_indicated(&self) -> bool {
-        self.samples.iter().all(|sample| {
+        Self::empty_pair(&self.topology, [&self.samples[0], &self.samples[1]])
+    }
+
+    fn empty_pair(topology: &Topology, samples: [&Progress; 2]) -> bool {
+        samples.iter().all(|sample| {
             sample
                 .output_fifo
                 .iter()
@@ -506,16 +566,11 @@ impl GroupProgress {
                     .iter()
                     .zip(sample.rings)
                     .all(|(endpoint, ring)| endpoint.empty(ring))
-        }) && self
-            .topology
-            .links
-            .iter()
-            .enumerate()
-            .all(|(direction, links)| {
-                links.iter().flatten().all(|link| {
-                    self.samples[direction].rings[link.output + 2].state.head
-                        == self.samples[1 - direction].rings[link.input].state.head
-                })
+        }) && topology.links.iter().enumerate().all(|(direction, links)| {
+            links.iter().flatten().all(|link| {
+                samples[direction].rings[link.output + 2].state.head
+                    == samples[1 - direction].rings[link.input].state.head
             })
+        })
     }
 }

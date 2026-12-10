@@ -884,6 +884,28 @@ impl Mapping {
         Ok(observed)
     }
 
+    /// Clear a previously sampled MLO request through the retained fixed
+    /// mapping. The caller holds the powered group transition locks.
+    pub(super) fn clear_mlo_bits(
+        &self,
+        register: Register,
+        mask: u32,
+        expected: u32,
+    ) -> Result<u32> {
+        self.verify_fixed_windows()?;
+        let word = self.read_register(register)?;
+        if matches!(word, u32::MAX | 0xdead_c0de) {
+            return Err(EIO);
+        }
+        if word & mask != expected {
+            return Err(EBUSY);
+        }
+        self.write_register(register, word & !mask)?;
+        let observed = self.read_register(register)?;
+        self.verify_fixed_windows()?;
+        Ok(observed)
+    }
+
     /// Validate the original post-OFF inventory before either member writes.
     pub(super) fn prepare_ce_after_off(&self, session: &mut ce_hw::halt::Session) -> Result {
         self.with_ce_halt(session, |session, io| session.prepare_after_off(io))
