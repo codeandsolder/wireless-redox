@@ -58,14 +58,6 @@ check_dynamic_providers "$kernel/.config" "$root" "$release"
 "$tree/scripts/wave7/host/verify-wave7-coldboot-fit.sh" "$fit" "$base/vmlinux-initramfs" \
     "$base/vmlinux-initramfs.debug" "$dtb" "$config" "$ram_config" "$root" "$kernel"
 
-check_selected_packages "$config" "$inventory" "$apk" "$root" "$work"
-mkdir "$work/keys"
-cmp "$tree/public-key.pem" "$root/etc/apk/keys/public-key.pem"
-cp "$tree/public-key.pem" "$work/keys/"
-check_installed_package_identities "$apk" "$root" "$package_repo" "$work/keys" "$work"
-check_installed_kernel_abi "$work/installed-identities" "$work/installed-identities-index.json" "$release" "$abi"
-check_installed_kernel_payload "$apk" "$root" "$package_repo" "$work" "$release"
-cp "$work/installed-identities" "$work/selected-packages" "$work/kernel-payload.expected" "$evidence/"
 version=$(inventory_field "$package" Version "$inventory")
 version=${version//<LINUX_VERSION>/$release}
 native_apk="$package_repo/$package-$version.apk"
@@ -73,6 +65,8 @@ dfs_version=$(inventory_field wireless-dfs-store Version "$inventory")
 dfs_apk="$package_repo/wireless-dfs-store-$dfs_version.apk"
 regdb_version=$(inventory_field wireless-regdb Version "$inventory")
 regdb_apk="$package_repo/wireless-regdb-$regdb_version.apk"
+check_image_package_authenticity "$tree" "$root" "$work" "$release" "$abi" "$native_apk" "$dfs_apk" "$regdb_apk"
+cp "$work/installed-identities" "$work/selected-packages" "$work/kernel-payload.expected" "$work/installed-archives.sha256" "$evidence/"
 "$tree/scripts/wave7/host/verify-wave7-regdb.sh" "$tree" "$kernel" "$regdb_apk" "$root" "$work" > "$evidence/regdb.log"
 [[ "${version%-r*}" == "$release.${dfs_version%-r*}" ]] || fail 'driver and DFS source versions differ'
 test "$(inventory_field "$package" Source "$inventory")" = "${archive##*/}"
@@ -102,6 +96,8 @@ test "$(modinfo -F name "$binary")" = "$module"
 llvm-readelf -h "$binary" > "$evidence/module.elf"
 rg -q 'Machine:[[:space:]]+AArch64' "$evidence/module.elf"
 check_kbuild_module "$base/wireless-redox-$revision/kernel/production/ath12k" "$module" "$binary" "$work"
+check_kbuild_packaging "$tree" "$base/wireless-redox-$revision/kernel/production/ath12k/$module.ko" "$binary" "$work"
+cp "$work/kbuild-rstrip.log" "$evidence/"
 IFS= read -r witness < "$kernel/modules.order"
 [[ "$witness" == *.o && "$witness" != /* && "$witness" != *..* ]] || fail 'invalid kernel module witness'
 vermagic=$(modinfo -F vermagic "$kernel/${witness%.o}.ko")
@@ -130,5 +126,6 @@ printf '%s\n' "$release" > "$evidence/kernel-release"
 check_clean_tree "$tree"
 test "$(git -C "$tree" rev-parse HEAD)" = "$owrt_revision"
 sha256sum -c "$evidence/inputs.sha256"
+sha256sum -c "$evidence/installed-archives.sha256"
 printf '%s\n' verified-diagnostic-ram > "$evidence/status"
 echo 'WAVE7 COLD-BOOT APK AND RAM FIT PASS (no physical radio test)'

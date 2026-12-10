@@ -243,6 +243,43 @@ check_installed_package_identities() (
     printf 'All %s installed APK identities and signatures verified\n' "${#packages[@]}"
 )
 
+# Verify the original image repository, using only the actual build trust
+# anchor. Every explicit package must be the same archive the image used.
+check_image_package_authenticity() (
+    local tree=$1 root=$2 scratch=$3 release=$4 abi=$5
+    shift 5
+    local apk="$tree/staging_dir/host/bin/apk"
+    local package_repo="$tree/staging_dir/packages/qualcommbe"
+    local key="$tree/public-key.pem" installed="$root/etc/apk/keys/public-key.pem"
+    local directory candidate archive name version
+    for directory in "$root/etc" "$root/etc/apk" "$root/etc/apk/keys"; do
+        test -d "$directory" && test ! -L "$directory" || fail 'nonregular image APK trust directory'
+    done
+    test -f "$key" && test ! -L "$key" && test -f "$installed" && test ! -L "$installed" ||
+        fail 'missing exact OpenWrt build public key'
+    cmp -s "$key" "$installed" || fail 'image build public key mismatch'
+    mkdir "$scratch/image-keys"
+    cp "$key" "$scratch/image-keys/"
+    check_selected_packages "$tree/.config" "$tree/tmp/.packageinfo" "$apk" "$root" "$scratch" || return 1
+    check_installed_package_identities "$apk" "$root" "$package_repo" "$scratch/image-keys" "$scratch" || return 1
+    check_installed_kernel_abi "$scratch/installed-identities" "$scratch/installed-identities-index.json" "$release" "$abi" || return 1
+    check_installed_kernel_payload "$apk" "$root" "$package_repo" "$scratch" "$release" || return 1
+    # Match the explicit files to the authenticated *installed* archive,
+    # even when the caller uses a different path for the same package.
+    for candidate in "$@"; do
+        archive="$package_repo/${candidate##*/}"
+        if ! { test -f "$candidate" && test -f "$archive" && cmp -s "$candidate" "$archive"; }; then
+            fail "explicit APK differs from image repository: $candidate"
+        fi
+        awk -F '\t' -v file="${archive##*/}" '$1 "-" $2 ".apk"==file {n++} END {exit n!=1}' \
+            "$scratch/installed-identities" || fail "explicit APK is not installed: $candidate"
+    done
+    sha256sum "$key" "$installed" "$root/lib/apk/db/installed" > "$scratch/installed-archives.sha256"
+    while IFS=$'\t' read -r name version _; do
+        sha256sum "$package_repo/$name-$version.apk"
+    done < "$scratch/installed-identities" >> "$scratch/installed-archives.sha256"
+)
+
 reject_match() {
     if rg -q "$1" "$2"; then
         fail "unexpected matching content in $2: $1"
@@ -408,6 +445,28 @@ check_kbuild_module() (
     fi
 )
 
+# Reproduce the actual selected package's stripping policy, with its own
+# cross-toolchain and Kconfig. A copied build ID alone does not establish
+# that the remaining ELF bytes originated from Kbuild.
+check_kbuild_packaging() (
+    local tree=$1 original=$2 packaged=$3 scratch=$4
+    local replay
+    replay=$(mktemp -d "$scratch/rstrip-replay.XXXXXXXX")
+    trap 'rm -rf -- "$replay"' EXIT
+    mkdir "$replay/payload"
+    cp "$original" "$replay/payload/"
+    cat > "$replay/verify.mk" <<'MAKE'
+.PHONY: verify-kbuild-packaging
+verify-kbuild-packaging:
+	$(RSTRIP) "$(VERIFY_DIR)"
+MAKE
+    make -C "$tree/package/kernel/wireless-redox" "TOPDIR=$tree" -f Makefile -f "$replay/verify.mk" \
+        "VERIFY_DIR=$replay/payload" V=s verify-kbuild-packaging > "$scratch/kbuild-rstrip.log" 2>&1 ||
+        fail 'could not replay actual Kbuild package stripping'
+    cmp -s "$replay/payload/${original##*/}" "$packaged" ||
+        fail 'packaged module differs from actual stripped Kbuild module'
+)
+
 main() (
     if (( $# != 11 )); then
         echo "usage: $0 OPENWRT KERNEL APK DFS_APK REBUILD_RECEIPT IMAGE_ROOT SOURCE_ARCHIVE SOURCE_REV MODULE LAYOUT SCRATCH" >&2
@@ -479,6 +538,12 @@ main() (
         "$receipt/openwrt-revision" "$receipt/source-inputs.sha256" "$receipt/apk.sha256" \
         "$receipt/first.clean.log" "$receipt/first.compile.log" "$receipt/second.clean.log" "$receipt/second.compile.log" > "$work/inputs.sha256"
     check_source_archive "$repo" "$tree" "$archive" "$source_revision" "$work"
+    check_image_package_authenticity "$tree" "$root" "$work" "$release" "$abi" "$package" "$dfs_apk"
+    "$tree/scripts/wave7/host/verify-wave7-apk-signatures.sh" "$tree" "$root" "$work" \
+        "$receipt/image.apk" "$receipt/first.apk" "$receipt/second.apk"
+    regdb_version=$(inventory_field wireless-regdb Version "$inventory")
+    regdb_apk="$tree/staging_dir/packages/qualcommbe/wireless-regdb-$regdb_version.apk"
+    "$tree/scripts/wave7/host/verify-wave7-regdb.sh" "$tree" "$kernel" "$regdb_apk" "$root" "$work"
 
     arch=$(sed -n 's/^CONFIG_TARGET_ARCH_PACKAGES="\(.*\)"$/\1/p' "$config")
     test -n "$arch"
@@ -522,6 +587,7 @@ main() (
     test "$size" -ge "$(stat -c %s "$binary")"
     test "$(modinfo -F name "$binary")" = "$module"
     check_kbuild_module "$image_base/wireless-redox-$source_revision/kernel/production/ath12k" "$module" "$binary" "$work"
+    check_kbuild_packaging "$tree" "$image_base/wireless-redox-$source_revision/kernel/production/ath12k/$module.ko" "$binary" "$work"
     llvm-readelf -h "$binary" > "$work/elf"
     rg -q 'Machine:[[:space:]]+AArch64' "$work/elf"
     modinfo -F alias "$binary" > "$work/aliases"
@@ -624,6 +690,7 @@ main() (
     printf "APK compression: ADBd (DEFLATE default level)\n"
     sha256sum "$binary" "$installed" "$root/etc/wave7/native-radio-policy"
     sha256sum -c "$work/inputs.sha256"
+    sha256sum -c "$work/installed-archives.sha256"
     test "$(git -C "$tree" rev-parse HEAD)" = "$owrt_revision"
     check_clean_tree "$tree"
     check_published_source "$repo" "$source_revision"
