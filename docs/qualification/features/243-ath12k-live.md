@@ -148,7 +148,8 @@ TXDESC, first queue, count). Native EDMA validates disjoint rings,
 queues and named level-high IRQs (rxfill, txcmpl, rxdesc). TXDESC has
 no dedicated IRQ. Resources are intentionally inactive; the native
 owner now has a consumer resource-acquisition API in OpenWrt PR #63,
-but not a hardware registration/start/stop interface.
+with inactive registration and RXFILL staging in OpenWrt PR #65;
+active start/stop and a qualified fabric fence remain open.
 These tuples do not qualify assignment of a specific node to either
 physical WLAN device, or WLAN direct-switch MSI routing.
 
@@ -160,12 +161,12 @@ native EDMA owner, not create a second register or DMA owner:
    an admitted node explicitly; managed device links and devres preserve
    supplier lifetime. Four local descriptor arrays and both shared primaries are allocated
    transactionally with 32-bit DMA extent and alignment validation
-   (follow-up PR #64, patches 0511/0512).
+   (merged PR #64, patches 0511/0512, main a1a29f1d93).
    Physical WLAN identity, firmware and interrupt routing remain to be
    qualified.
-2. Register and retain both shared DMA mappings plus EDMA-owned refill
-   and completion resources; report original initial indices. Implement
-   ordered producer/consumer exchange, refill and completion callbacks.
+2. Inactive ring registration, original initial indices and ordered
+   RXFILL publication are implemented in PR #65 (patch 0513). Active
+   producer/consumer exchange and completion callbacks remain to integrate.
 3. Close ingress and steering, stop both engines, join interrupts,
    deferred callbacks and packet cleanup; retain partial initialization
    on uncertainty. Qualify actual fabric exclusion and reset behavior.
@@ -178,9 +179,10 @@ pool issuance and handback, and original RX claim/debt integration are
 implemented as inactive adapter paths. The actual provider must call
 the reservation interface before the first WLAN cookie initialization,
 retain the issued pool across scoped restarts, and hand it back during
-the whole-group release barrier. It must also arrange real dual mappings
-for shared RX refill pages before steering can start; the existing
-ordinary page-pool path does not automatically provide these mappings.
+the whole-group release barrier. The shared RX page-pool mode now supplies real dual mappings when the
+qualified EDMA domain was reserved before cookie initialization. Ordinary
+page pools remain unchanged. The production frontend must select and
+retain the qualified provider domain.
 No physical forwarding was enabled or hardware state changed here.
 
 ## Validation and remaining shared DMA boundary
@@ -292,3 +294,58 @@ campaign logs (`wr-native-20261210-0603/restart-stack.txt`). These are
 outside the PPE change. PPE-specific non-generic emitted functions peak
 at 272 bytes; inactive generic paths are not fully codegen-qualified by
 this probe. No actual provider-backed frontend has been activated.
+
+
+## Inactive EDMA registration and refill provider (OpenWrt PR #65)
+
+PR #64 merged at a1a29f1d93ff839c3b7a68d6e2f46f5af2197b76.
+[PR #65](https://github.com/codeandsolder/openwrt-acer-wave-7/pull/65),
+commit 03068daadb36e3f5050e42c8bfd96e9a70c2942d, adds patch 0513 to
+that original EDMA driver. No separate MMIO owner is introduced.
+
+Registration accepts only leased, prepared, disabled, empty rings with
+zero bases/sizes and masked IRQs. It validates original producer and
+consumer indices without assuming zero, snapshots each affected field,
+programs six arrays and the leased queue/return mappings, and verifies
+all writes by readback. The dirty prefix includes the attempted write,
+even on an ambiguous error; restore is reverse-order and masked, so
+unrelated fields survive. Failed restoration retains allocations while
+the lease is live. For never-enabled devres teardown, a restore failure
+poisons the exact node until provider reprobe; its private arrays may be
+freed only because no engine or IRQ was enabled. Active teardown must
+replace that assumption with a genuine bilateral fence.
+
+Stock registration evidence: qca-nss-dp.ko 0.6.7 at d250..d2c8
+(TXDESC bases/count), d2cc..d39c (TXCMPL, opaque return, timer 150),
+d3a0..d408 (RXFILL), d40c..d4b8 (RXDESC, timer 1000), d4c8..d544
+(PPE queue bitmap). In addition to the EDMA QID2RID bytes, the original
+PPE backpressure bitmap is at 0x42a000 + 0x40*RXDESC + 4*(queue/32)
+relative to PPE regmap, with one bit per queue. The provider serializes
+shared register changes and masks only fields in the leased inventory.
+
+The RXFILL API queries actual producer/consumer indices, bounds capacity
+with one empty slot, stages an exact prefix into the original coherent
+16-byte descriptor array, and orders stores before publishing the
+wrapped producer index. A successful write is checked by readback; an
+ambiguous write closes registration and retains the undo record. The
+inactive consumer index must remain unchanged. No engine starts, no IRQ
+is requested or enabled, and no WLAN ring is published by this API.
+
+Validation: actual-source provider fixture covers all 66 register reads
+and 21 writes (including post-write errors), lost writes, neighboring
+field preservation, failed restore/retry, poisoned inactive unbind,
+RXFILL wraparound, full ring, partial prefix and ambiguous doorbell.
+ARM64 Linux 6.18.64 production-toolchain composite qcom-ppe.o compiled
+and linked using a private declaration overlay for merged #64. Patch
+applies with zero fuzz. Not a deployed-kernel or physical DMA witness.
+
+Remaining activation boundary: stock start c60c..c8c8 enables RXDESC
+and clears its disable request, then RXFILL, then TXDESC. Stock stop
+d770..da80 clears TXDESC enable and polls it, then requests RXDESC
+and RXFILL disable and polls DONE; it masks and joins callbacks. TXDESC
+enable readback alone is not proof of outstanding DMA fabric exclusion.
+Do not enable a node until the frontend can close ingress/steering,
+exclude both actual producer domains, join callbacks and retire packet
+ownership. Do not globally reset EDMA beneath ordinary Ethernet users.
+Physical radio/node assignment and MSI remain unqualified; #311 remains
+the baseline prerequisite.
