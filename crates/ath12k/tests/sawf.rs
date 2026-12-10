@@ -98,7 +98,18 @@ fn fixture(test: impl FnOnce(&mut Registry<'_>, &mut Owner, Binding, Operation) 
         &mut by_link,
         &mut by_mld,
     ))?;
-    let station = check(registry.create_station(MAC, Mode::Single))?;
+    let binding = bind_peer(&mut registry, MAC, 42, ONE.saturating_add(57))?;
+    let (mut owner, install) = admit(binding)?;
+    test(&mut registry, &mut owner, binding, install)
+}
+
+fn bind_peer(
+    registry: &mut Registry<'_>,
+    address: [u8; 6],
+    firmware_peer: u16,
+    incarnation: NonZeroU64,
+) -> Test<Binding> {
+    let station = check(registry.create_station(address, Mode::Single))?;
     let vif = VifTarget {
         radio: Radio {
             boot: BOOT,
@@ -116,7 +127,7 @@ fn fixture(test: impl FnOnce(&mut Registry<'_>, &mut Owner, Binding, Operation) 
             logical_link: 0,
             ieee_link: 0,
             vif,
-            address: MAC,
+            address,
         },
     ))?;
     let create = check(registry.prepare_create(link, Kind::Default, &mut [0; 36]))?;
@@ -126,8 +137,8 @@ fn fixture(test: impl FnOnce(&mut Registry<'_>, &mut Owner, Binding, Operation) 
         BOOT,
         PeerMap {
             vdev: 10,
-            address: MAC,
-            peer: 42,
+            address,
+            peer: firmware_peer,
             hardware: None,
         },
     ))?;
@@ -145,24 +156,17 @@ fn fixture(test: impl FnOnce(&mut Registry<'_>, &mut Owner, Binding, Operation) 
         BOOT,
         WireEvent::Wmi(Event::Associated(Address {
             vdev: 10,
-            peer: MAC,
+            peer: address,
         })),
     ))?;
     check(registry.activate(link))?;
-    let binding = Binding {
+    Ok(Binding {
         route: check(registry.live_link(link))?,
         interface: vif.incarnation,
-        peer: ONE.saturating_add(57),
-    };
-    let (mut owner, install) = admit(binding)?;
-    test(&mut registry, &mut owner, binding, install)
+        peer: incarnation,
+    })
 }
 fn admit(binding: Binding) -> Test<(Owner, Operation)> {
-    let flow = Flow {
-        interface: binding.interface,
-        peer: binding.peer,
-        tid: Tid::new(5).ok_or("TID")?,
-    };
     let policy = Policy::new(nz(1000)?, nz(1_000_000)?, 250, 200, nz(5000)?).ok_or("policy")?;
     let mut owner = check(Authority::new(
         RESOURCE,
@@ -179,7 +183,17 @@ fn admit(binding: Binding) -> Test<(Owner, Operation)> {
         },
         stamp(100_000),
     ))?;
-    let install = check(owner.request(
+    let install = request(&mut owner, binding)?;
+    Ok((owner, install))
+}
+
+fn request(owner: &mut Owner, binding: Binding) -> Test<Operation> {
+    let flow = Flow {
+        interface: binding.interface,
+        peer: binding.peer,
+        tid: Tid::new(5).ok_or("TID")?,
+    };
+    check(owner.request(
         flow,
         target()?,
         Delegation::Firmware {
@@ -197,8 +211,7 @@ fn admit(binding: Binding) -> Test<(Owner, Operation)> {
             last_service: Some(stamp(99_000)),
         },
         stamp(100_000),
-    ))?;
-    Ok((owner, install))
+    ))
 }
 fn wire(words: &[u32]) -> Vec<u8> {
     words.iter().flat_map(|x| x.to_le_bytes()).collect()
@@ -662,6 +675,182 @@ fn dynamic_queue_observations_keep_remapped_tid_and_qualified_layout() -> Test {
         ] {
             assert!(DynamicMap::parse(QueueLayout::Group, &wire(&words)).is_err());
         }
+        Ok(())
+    })
+}
+
+type ClassTable = sawf::class_owner::Table<
+    Vec<sawf::class_owner::ClassSlot>,
+    Vec<sawf::class_owner::ConsumerSlot>,
+>;
+
+fn class_table(identity: NonZeroU64) -> Test<ClassTable> {
+    let mut boots = [None; MAX_DEVICES];
+    boots[0] = Some(BOOT);
+    let inventory = check(wireless_ath12k::platform_lifecycle::Inventory::new(&boots))?;
+    check(ClassTable::new(
+        identity,
+        qualification()?,
+        inventory,
+        (0..sawf::class_owner::CLASS_COUNT)
+            .map(|_| sawf::class_owner::ClassSlot::default())
+            .collect(),
+        (0..4)
+            .map(|_| sawf::class_owner::ConsumerSlot::default())
+            .collect(),
+    ))
+}
+
+#[test]
+fn soc_global_classes_share_exact_configuration_and_disable_only_after_last_consumer() -> Test {
+    use sawf::class_owner::{Action, Error, Outcome};
+    fixture(|registry, owner, first, install| {
+        let second = bind_peer(
+            registry,
+            [2, 0x11, 0x22, 0x33, 0x44, 0x56],
+            43,
+            ONE.saturating_add(58),
+        )?;
+        let install_b = request(owner, second)?;
+        let mut table = class_table(ONE)?;
+        let a = check(table.attach(registry, first, entry(owner, install)?, Extras::default()))?;
+        assert_eq!(
+            table.attach(registry, first, entry(owner, install)?, Extras::default()),
+            Err(Error::Busy)
+        );
+        assert_eq!(
+            table.attach(
+                registry,
+                second,
+                entry(owner, install_b)?,
+                Extras {
+                    priority: Some(5),
+                    ..Extras::default()
+                }
+            ),
+            Err(Error::Conflict)
+        );
+        let b = check(table.attach(
+            registry,
+            second,
+            entry(owner, install_b)?,
+            Extras::default(),
+        ))?;
+        let mut bytes = [0xaa; 64];
+        assert_eq!(
+            table.prepare(a.class(), 63, &mut bytes),
+            Err(Error::Projection(sawf::Error::Length))
+        );
+        assert_eq!(bytes, [0xaa; 64]);
+        let create = check(table.prepare(a.class(), bytes.len(), &mut bytes))?.ok_or("create")?;
+        assert_eq!(create.action(), Action::Create);
+        assert_eq!(&bytes[..12], wire(&[0x49001, 0x040a_0038, 127]));
+        assert_eq!(table.submitted(a), Ok(false));
+        assert_eq!(table.submitted(b), Ok(false));
+        assert_eq!(
+            table.prepare(a.class(), bytes.len(), &mut bytes),
+            Err(Error::Busy)
+        );
+        check(table.finish(create, Outcome::NotSubmitted))?;
+        let retry = check(table.prepare(a.class(), bytes.len(), &mut bytes))?.ok_or("retry")?;
+        assert_ne!(retry, create);
+        assert_eq!(
+            table.finish(create, Outcome::Submitted),
+            Err(Error::Identity)
+        );
+        check(table.finish(retry, Outcome::Submitted))?;
+        assert_eq!(table.submitted(a), Ok(true));
+        assert_eq!(table.submitted(b), Ok(true));
+        // A doorbell is not shared admission or actual firmware acceptance.
+        assert_eq!(entry(owner, install)?.accepted, None);
+        assert_eq!(entry(owner, install_b)?.accepted, None);
+        assert_eq!(table.prepare(a.class(), bytes.len(), &mut bytes), Ok(None));
+        check(table.retire_consumer(a))?;
+        assert_eq!(table.retire_consumer(a), Err(Error::Identity));
+        assert_eq!(table.prepare(b.class(), bytes.len(), &mut bytes), Ok(None));
+        check(table.retire_consumer(b))?;
+        let disable = check(table.prepare(b.class(), bytes.len(), &mut bytes))?.ok_or("disable")?;
+        assert_eq!(disable.action(), Action::Disable);
+        assert_eq!(&bytes[..12], wire(&[0x49002, 0x040b_0004, 127]));
+        assert_eq!(
+            table.attach(
+                registry,
+                second,
+                entry(owner, install_b)?,
+                Extras::default()
+            ),
+            Err(Error::Busy)
+        );
+        check(table.finish(disable, Outcome::NotSubmitted))?;
+        let disable_retry =
+            check(table.prepare(b.class(), bytes.len(), &mut bytes))?.ok_or("disable retry")?;
+        check(table.finish(disable_retry, Outcome::Submitted))?;
+        assert_eq!(table.prepare(b.class(), bytes.len(), &mut bytes), Ok(None));
+        let c = check(table.attach(
+            registry,
+            second,
+            entry(owner, install_b)?,
+            Extras {
+                priority: Some(5),
+                ..Extras::default()
+            },
+        ))?;
+        assert_ne!(c, b);
+        assert_eq!(table.submitted(c), Ok(false));
+        Ok(())
+    })
+}
+
+#[test]
+fn last_consumer_cancellation_cannot_publish_obsolete_create_or_reuse_foreign_ticket() -> Test {
+    use sawf::class_owner::{Error, Outcome};
+    fixture(|registry, owner, binding, install| {
+        let mut table = class_table(ONE)?;
+        let mut foreign = class_table(ONE.saturating_add(1))?;
+        let original = entry(owner, install)?;
+        let a = check(table.attach(registry, binding, original, Extras::default()))?;
+        let b = check(foreign.attach(registry, binding, original, Extras::default()))?;
+        let mut out = [0; 64];
+        let ticket = check(table.prepare(a.class(), out.len(), &mut out))?.ok_or("create")?;
+        let other =
+            check(foreign.prepare(b.class(), out.len(), &mut out))?.ok_or("foreign create")?;
+        assert_eq!(table.validate(other), Err(Error::Identity));
+        assert_eq!(table.retire_consumer(b), Err(Error::Identity));
+        check(table.retire_consumer(a))?;
+        assert_eq!(table.validate(ticket), Err(Error::Busy));
+        assert_eq!(table.finish(ticket, Outcome::Submitted), Err(Error::Busy));
+        check(table.finish(ticket, Outcome::NotSubmitted))?;
+        assert_eq!(table.prepare(a.class(), out.len(), &mut out), Ok(None));
+        check(foreign.validate(other))?;
+        Ok(())
+    })
+}
+
+#[test]
+fn uncertain_class_publication_prevents_replay_or_retirement_until_original_fence() -> Test {
+    use sawf::class_owner::{Error, Outcome};
+    fixture(|registry, owner, binding, install| {
+        let mut table = class_table(ONE)?;
+        let original = entry(owner, install)?;
+        let consumer = check(table.attach(registry, binding, original, Extras::default()))?;
+        let mut out = [0; 64];
+        let ticket =
+            check(table.prepare(consumer.class(), out.len(), &mut out))?.ok_or("create")?;
+        check(table.finish(ticket, Outcome::Unknown))?;
+        assert_eq!(table.submitted(consumer), Err(Error::Closed));
+        assert_eq!(
+            table.attach(registry, binding, original, Extras::default()),
+            Err(Error::Closed)
+        );
+        assert_eq!(
+            table.prepare(consumer.class(), out.len(), &mut out),
+            Err(Error::Closed)
+        );
+        assert_eq!(table.retire_consumer(consumer), Err(Error::Closed));
+        assert_eq!(
+            table.finish(ticket, Outcome::Submitted),
+            Err(Error::Identity)
+        );
         Ok(())
     })
 }
