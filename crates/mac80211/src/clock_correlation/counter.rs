@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Producer-owned wrap extension. No reset or epoch is inferred from time.
 
-use super::{Error, Result};
+use super::{Error, Interval, Result, math};
 use crate::telemetry::{Clock, Stamp};
 
 /// A raw counter's original width (1–64 bits) and current extended stamp.
@@ -90,6 +90,47 @@ impl Counter {
             return Err(Error::Ambiguous);
         }
         Ok(count)
+    }
+
+    /// Bound a monotonic extended counter using independently qualified
+    /// elapsed time, relative rate and endpoint measurement residuals.
+    ///
+    /// The rate is source-clock time per reference-clock time, relative to
+    /// the nominal frequency. Residuals are signed source-clock nanoseconds
+    /// from each count anchor to its actual sampling instant. Bounds are
+    /// outward-rounded in time, then restricted to representable integer
+    /// ticks. This does not infer a rate, reset, or maximum sampling gap.
+    /// The caller must establish continuity and the elapsed-time interval.
+    ///
+    /// # Errors
+    /// Negative elapsed time, invalid rate, impossible integer count,
+    /// or an extended coordinate that might exceed the u64 epoch.
+    pub fn forward_window(
+        anchor: Stamp,
+        elapsed_ns: Interval,
+        rate_error_ppb: u32,
+        before_residual_ns: Interval,
+        after_residual_ns: Interval,
+    ) -> Result<core::ops::RangeInclusive<u64>> {
+        if elapsed_ns.lower() < 0 {
+            return Err(Error::OutOfOrder);
+        }
+        let rate = i128::from(rate_error_ppb);
+        if rate >= math::PPB {
+            return Err(Error::Invalid);
+        }
+        let slope = Interval::new(math::PPB - rate, math::PPB + rate)?;
+        let advance = math::product_ppb(elapsed_ns, slope)?
+            .sub(after_residual_ns.sub(before_residual_ns)?)?;
+        let ticks = math::integral_ticks(advance, anchor.clock.hz.get())?;
+        let lo = u64::try_from(ticks.lower().max(0)).map_err(|_| Error::Overflow)?;
+        if ticks.upper() < 0 {
+            return Err(Error::OutsideValidity);
+        }
+        let hi = u64::try_from(ticks.upper()).map_err(|_| Error::Overflow)?;
+        let lo = anchor.ticks.checked_add(lo).ok_or(Error::Overflow)?;
+        let hi = anchor.ticks.checked_add(hi).ok_or(Error::Overflow)?;
+        Ok(lo..=hi)
     }
 
     /// Extend a monotonic producer sample, rejecting ambiguous or backward

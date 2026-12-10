@@ -554,3 +554,106 @@ fn original_buffer_fields_project_through_direct_reference_mapping() -> TestResu
     }
     Ok(())
 }
+
+fn tracker_policy() -> TestResult<wireless_ath12k::clock_telemetry::TqmReferencePolicy> {
+    Ok(wireless_ath12k::clock_telemetry::TqmReferencePolicy {
+        rate_error_ppb: 1000,
+        max_gap_ns: nz(150_000_000_000),
+        residual_ns: checked(Interval::new(-1000, 1000))?,
+    })
+}
+
+#[test]
+fn live_tracker_admits_original_reads_without_external_wrap_estimates() -> TestResult {
+    use wireless_ath12k::clock_telemetry::TqmReferenceTracker;
+    for (member, records) in (0..2).zip(PHYSICAL) {
+        let limits = Limits {
+            drift_ppb: 1000,
+            wander_ppb: 0,
+            outliers: 0,
+            min_span_ns: 120_000_000_000,
+            extrapolation_ns: 0,
+        };
+        let (raw, before, after) = records[0];
+        let mut tracker = checked(TqmReferenceTracker::new(
+            binding(member)?,
+            reading(member, raw, before, after),
+            tracker_policy()?,
+            limits,
+            [Slot::EMPTY; 6],
+        ))?;
+        for (raw, before, after) in records.into_iter().skip(1) {
+            let read = reading(member, raw, before, after);
+            let accepted = checked(tracker.push(read))?.ok_or("missing independent read")?;
+            assert_eq!(accepted.coordinate.count, u64::from(raw));
+            assert_eq!(checked(tracker.push(read))?, None);
+        }
+        assert_eq!(tracker.len(), 6);
+        let mapping = checked(tracker.fit(&mut [Workspace::EMPTY; 15]))?;
+        assert!(mapping.drift_ppb().contains(0));
+    }
+    Ok(())
+}
+
+#[test]
+fn tracker_extends_multiple_wraps_and_rejects_repeated_count_slack() -> TestResult {
+    use wireless_ath12k::clock_telemetry::{TqmReferencePolicy, TqmReferenceTracker};
+    let policy = TqmReferencePolicy {
+        rate_error_ppb: 0,
+        max_gap_ns: nz(10_000_000_000_000),
+        residual_ns: checked(Interval::new(-1000, 1000))?,
+    };
+    let limits = Limits {
+        drift_ppb: 0,
+        wander_ppb: 0,
+        outliers: 0,
+        min_span_ns: 1,
+        extrapolation_ns: 0,
+    };
+    let start = 1_000_000;
+    let mut tracker = checked(TqmReferenceTracker::new(
+        binding(0)?,
+        reading(0, 100, start, start),
+        policy,
+        limits,
+        [Slot::EMPTY; 3],
+    ))?;
+    assert_eq!(
+        checked(tracker.push(reading(0, 100, start + 1000, start + 1000)))?,
+        None
+    );
+    assert_eq!(
+        checked(tracker.push(reading(0, 100, start + 2000, start + 2000)))?,
+        None
+    );
+    assert_eq!(
+        tracker.push(reading(0, 100, start + 3000, start + 3000)),
+        Err(Error::Correlation(SharedError::OutsideValidity))
+    );
+    let advance = 2 * (1_u64 << 32) + 7;
+    let timestamp = start + advance * 1000;
+    let read = reading(0, 107, timestamp, timestamp);
+    assert_eq!(
+        checked(tracker.push(read))?
+            .ok_or("multiple wraps")?
+            .coordinate
+            .count,
+        100 + advance
+    );
+    assert_eq!(tracker.len(), 2);
+    assert_eq!(tracker.last_count(), 100 + advance);
+    assert_eq!(
+        tracker.push(reading(1, 108, timestamp + 1000, timestamp + 1000)),
+        Err(Error::Identity)
+    );
+    assert_eq!(
+        tracker.push(reading(0, 106, timestamp + 1000, timestamp + 1000)),
+        Err(Error::Correlation(SharedError::OutsideValidity))
+    );
+    assert_eq!(
+        tracker.push(reading(0, 107, timestamp - 1000, timestamp - 1000)),
+        Err(Error::Correlation(SharedError::OutOfOrder))
+    );
+    assert_eq!(tracker.last_count(), 100 + advance);
+    Ok(())
+}

@@ -492,3 +492,73 @@ fn device_counter_is_neither_a_radio_clock_nor_a_firmware_global_clock() -> Resu
     );
     Ok(())
 }
+
+#[test]
+fn forward_window_bounds_integer_counts_with_signed_endpoint_residuals() -> Result<()> {
+    let source = tsf(1, 1_000_000);
+    let anchor = at(source, 100);
+    assert_eq!(
+        Counter::forward_window(
+            anchor,
+            Interval::new(9000, 11000)?,
+            0,
+            Interval::new(-200, 300)?,
+            Interval::new(-400, 500)?
+        )?,
+        109..=111
+    );
+    // The true elapsed source time may be a fractional tick. Integer
+    // anchors cannot be admitted merely because outward rounding covers them.
+    assert_eq!(
+        Counter::forward_window(
+            anchor,
+            Interval::new(1, 999)?,
+            0,
+            Interval::ZERO,
+            Interval::ZERO
+        ),
+        Err(Error::OutsideValidity)
+    );
+    assert_eq!(
+        Counter::forward_window(
+            anchor,
+            Interval::ZERO,
+            0,
+            Interval::new(-2000, -1000)?,
+            Interval::ZERO
+        ),
+        Err(Error::OutsideValidity)
+    );
+    assert_eq!(
+        Counter::forward_window(
+            anchor,
+            Interval::new(0, 1000)?,
+            0,
+            Interval::new(-2000, 0)?,
+            Interval::ZERO
+        )?,
+        100..=101
+    );
+    let span = 2 * (1_u64 << 32) + 77;
+    assert_eq!(
+        Counter::forward_window(
+            anchor,
+            Interval::new(i128::from(span) * 1000, i128::from(span) * 1000)?,
+            0,
+            Interval::ZERO,
+            Interval::ZERO
+        )?,
+        100 + span..=100 + span
+    );
+    assert_eq!(
+        Counter::forward_window(
+            at(source, u64::MAX),
+            Interval::new(1000, 1000)?,
+            0,
+            Interval::ZERO,
+            Interval::ZERO
+        ),
+        Err(Error::Overflow)
+    );
+    Ok(())
+}

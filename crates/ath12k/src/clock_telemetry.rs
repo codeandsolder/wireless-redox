@@ -1482,6 +1482,50 @@ impl TqmReferenceBinding {
         })
     }
 
+    /// Original physical boot of the reference register.
+    #[must_use]
+    pub const fn boot(self) -> transport::BootIdentity {
+        self.boot
+    }
+
+    /// The original device and host clock domains.
+    #[must_use]
+    pub const fn pair(self) -> Pair {
+        self.pair
+    }
+
+    fn validate_read(self, reading: TqmReferenceRead) -> Result<CrossTime, Error> {
+        if reading.boot != self.boot {
+            return Err(Error::Identity);
+        }
+        if reading.resolution() != Some(self.resolution) {
+            return Err(Error::Counter);
+        }
+        if reading.before.clock != self.pair.target().clock
+            || reading.after.clock != self.pair.target().clock
+        {
+            return Err(Error::Clock);
+        }
+        // Only the host bracket is needed here; source interpretation
+        // is independently established by the reference window.
+        let target = Sample::bracket(
+            Stamp {
+                clock: self.pair.source().clock,
+                ticks: 0,
+            },
+            reading.before,
+            reading.after,
+            0,
+            0,
+        )?
+        .target;
+        if target.ns().upper() > i128::from(self.max_bracket_ns.get()) {
+            return Err(clock_correlation::Error::OutsideValidity.into());
+        }
+        target.tick_bounds()?;
+        Ok(target)
+    }
+
     /// Resolve the actual reference count within independent extended
     /// bounds and retain the complete host bracket as an estimator sample.
     ///
@@ -1497,27 +1541,14 @@ impl TqmReferenceBinding {
         reading: TqmReferenceRead,
         reference: &CounterReference,
     ) -> Result<TqmReferenceObservation, Error> {
-        if reading.boot != self.boot {
-            return Err(Error::Identity);
-        }
-        if reading.resolution() != Some(self.resolution) {
-            return Err(Error::Counter);
-        }
-        if reference.domain != self.pair.source()
-            || reading.before.clock != self.pair.target().clock
-            || reading.after.clock != self.pair.target().clock
-        {
+        let target = self.validate_read(reading)?;
+        if reference.domain != self.pair.source() {
             return Err(Error::Clock);
         }
         if reference.ticks_per_count != NonZeroU64::MIN {
             return Err(Error::Counter);
         }
         let (coordinate, source) = reference.resolve(u64::from(reading.raw), 32)?;
-        let target = Sample::bracket(source.anchor(), reading.before, reading.after, 0, 0)?.target;
-        if target.ns().upper() > i128::from(self.max_bracket_ns.get()) {
-            return Err(clock_correlation::Error::OutsideValidity.into());
-        }
-        target.tick_bounds()?;
         Ok(TqmReferenceObservation {
             reading,
             pair: self.pair,
@@ -1539,6 +1570,186 @@ pub struct TqmReferenceObservation {
     pub coordinate: CounterCoordinate,
     /// Interval sample for the shared estimator.
     pub sample: Sample,
+}
+
+/// Independent continuity and measurement constraints for the live TQM
+/// reference stream. None of these bounds are inferred from the selector.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TqmReferencePolicy {
+    /// Maximum absolute relative rate error (device time / host time).
+    pub rate_error_ppb: u32,
+    /// Maximum host interval between the two outer sampling boundaries.
+    pub max_gap_ns: NonZeroU64,
+    /// Signed uncertainty of the actual reference latch relative to its
+    /// nominal 1-us coordinate, including quantization.
+    pub residual_ns: Interval,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ReferenceAnchor {
+    reading: TqmReferenceRead,
+    count: u64,
+}
+
+/// One original powered device-reference stream and its bounded estimator.
+///
+/// The first raw count establishes a *fresh* coordinate origin, not time
+/// since reset. The caller owns continuity of power, counter and host
+/// incarnations; a reset or lost continuity requires a new binding.
+/// Subsequent wraps are solved against physical host-bracket and rate
+/// constraints, never by assuming a nearest or single wrap.
+#[derive(Debug)]
+pub struct TqmReferenceTracker<S> {
+    binding: TqmReferenceBinding,
+    policy: TqmReferencePolicy,
+    last: ReferenceAnchor,
+    estimator: Estimator<S>,
+}
+
+impl<S: AsRef<[Slot]> + AsMut<[Slot]>> TqmReferenceTracker<S> {
+    /// Start a new independent clock coordinate at its original raw count.
+    ///
+    /// The caller must allocate a fresh source clock incarnation and supply
+    /// independently qualified rate, residual, gap and estimator limits.
+    ///
+    /// # Errors
+    /// Invalid first read, relative rate, measurement interval or storage.
+    pub fn new(
+        binding: TqmReferenceBinding,
+        reading: TqmReferenceRead,
+        policy: TqmReferencePolicy,
+        limits: Limits,
+        slots: S,
+    ) -> Result<Self, Error> {
+        if policy.rate_error_ppb >= 1_000_000_000 {
+            return Err(clock_correlation::Error::Invalid.into());
+        }
+        let count = u64::from(reading.raw);
+        let reference = CounterReference {
+            domain: binding.pair().source(),
+            counts: count..=count,
+            ticks_per_count: NonZeroU64::MIN,
+            residual_ns: policy.residual_ns,
+        };
+        let sample = binding.observe(reading, &reference)?.sample;
+        let mut estimator = Estimator::new(
+            binding.pair(),
+            sample.source.anchor(),
+            sample.target.anchor(),
+            limits,
+            slots,
+        )?;
+        estimator.push(sample)?;
+        Ok(Self {
+            binding,
+            policy,
+            last: ReferenceAnchor { reading, count },
+            estimator,
+        })
+    }
+
+    /// Original reference and host clock binding.
+    #[must_use]
+    pub const fn binding(&self) -> TqmReferenceBinding {
+        self.binding
+    }
+
+    /// Number of independent extended coordinates in the current window.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.estimator.len()
+    }
+
+    /// Whether the estimator has retained any samples.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.estimator.is_empty()
+    }
+
+    /// Last accepted extended count in the chosen coordinate.
+    #[must_use]
+    pub const fn last_count(&self) -> u64 {
+        self.last.count
+    }
+
+    fn next_reference(&self, reading: TqmReferenceRead) -> Result<CounterReference, Error> {
+        let earliest = CrossTime::point(reading.before)
+            .relative_to(self.last.reading.after)?
+            .lower();
+        let latest = CrossTime::point(reading.after)
+            .relative_to(self.last.reading.before)?
+            .upper();
+        if earliest < 0 {
+            return Err(clock_correlation::Error::OutOfOrder.into());
+        }
+        if latest > i128::from(self.policy.max_gap_ns.get()) {
+            return Err(clock_correlation::Error::OutsideValidity.into());
+        }
+        let elapsed = Interval::new(earliest, latest)?;
+        let domain = self.binding.pair().source();
+        let counts = clock_correlation::Counter::forward_window(
+            Stamp {
+                clock: domain.clock,
+                ticks: self.last.count,
+            },
+            elapsed,
+            self.policy.rate_error_ppb,
+            self.policy.residual_ns,
+            self.policy.residual_ns,
+        )?;
+        Ok(CounterReference {
+            domain,
+            counts,
+            ticks_per_count: NonZeroU64::MIN,
+            residual_ns: self.policy.residual_ns,
+        })
+    }
+
+    /// Admit a new serialized read; errors do not advance the count or
+    /// replace a fitted-window sample. Replays and repeated counts do not
+    /// add independent estimator constraints.
+    ///
+    /// A valid later read of the same count does not advance the continuity
+    /// anchor: repeated quantization intervals must not accumulate unbounded
+    /// slack. No read is silently re-anchored after lost continuity.
+    ///
+    /// # Errors
+    /// Wrong boot, changed resolution, invalid or overlapping host bracket,
+    /// expired continuity horizon, inconsistent or ambiguous extended count.
+    pub fn push(
+        &mut self,
+        reading: TqmReferenceRead,
+    ) -> Result<Option<TqmReferenceObservation>, Error> {
+        if reading == self.last.reading {
+            return Ok(None);
+        }
+        self.binding.validate_read(reading)?;
+        let reference = self.next_reference(reading)?;
+        let observation = self.binding.observe(reading, &reference)?;
+        let count = observation.coordinate.count;
+        let new_count = count != self.last.count;
+        if new_count {
+            self.estimator.push(observation.sample)?;
+            self.last = ReferenceAnchor { reading, count };
+        }
+        Ok(new_count.then_some(observation))
+    }
+
+    /// Required preallocated scratch for a full sample window.
+    ///
+    /// # Errors
+    /// Unrepresentable workspace size.
+    pub fn required_workspace(capacity: usize) -> Result<usize, Error> {
+        Ok(Estimator::<S>::required_workspace(capacity)?)
+    }
+
+    /// Fit a bounded reference-to-host mapping in process context.
+    ///
+    /// # Errors
+    /// Insufficient independent samples, incompatible limits or scratch.
+    pub fn fit(&self, scratch: &mut [Workspace]) -> Result<Mapping, Error> {
+        Ok(self.estimator.fit(scratch)?)
+    }
 }
 
 /// A hardware counter observation carried by a completion ring.

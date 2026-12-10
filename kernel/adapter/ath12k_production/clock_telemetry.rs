@@ -8,7 +8,8 @@
 
 use kernel::{alloc::AllocError, prelude::*};
 use wireless_ath12k::clock_telemetry::{
-    self, Binding, Correction, Observation, OffsetTracker, ReceivedOffset,
+    self, Binding, Correction, Observation, OffsetTracker, ReceivedOffset, TqmReferenceBinding,
+    TqmReferenceObservation, TqmReferencePolicy, TqmReferenceRead, TqmReferenceTracker,
 };
 use wireless_mac80211::clock_correlation::{Limits, Mapping, Slot, Workspace};
 
@@ -83,6 +84,50 @@ impl OffsetWindow {
     }
 
     /// Fit in process context without holding the ingress/CE locks.
+    pub(crate) fn fit(&mut self) -> core::result::Result<Mapping, clock_telemetry::Error> {
+        self.tracker.fit(self.workspace.as_mut_slice())
+    }
+}
+
+/// Original device-reference window with all estimator storage allocated
+/// in process context. No independent hardware owner or callback thread.
+pub(crate) struct ReferenceWindow {
+    tracker: TqmReferenceTracker<Slots>,
+    workspace: KVVec<Workspace>,
+}
+
+impl ReferenceWindow {
+    /// Start a fresh qualified source incarnation from the original read.
+    pub(crate) fn allocate(
+        binding: TqmReferenceBinding,
+        reading: TqmReferenceRead,
+        policy: TqmReferencePolicy,
+        limits: Limits,
+        capacity: usize,
+    ) -> core::result::Result<Self, AllocateError> {
+        let required = TqmReferenceTracker::<Slots>::required_workspace(capacity)?;
+        let mut slots = KVVec::with_capacity(capacity, GFP_KERNEL)?;
+        slots.resize(capacity, Slot::EMPTY, GFP_KERNEL)?;
+        let tracker = TqmReferenceTracker::new(binding, reading, policy, limits, Slots(slots))?;
+        let mut workspace = KVVec::with_capacity(required, GFP_KERNEL)?;
+        workspace.resize(required, Workspace::EMPTY, GFP_KERNEL)?;
+        Ok(Self { tracker, workspace })
+    }
+
+    pub(crate) fn binding(&self) -> TqmReferenceBinding {
+        self.tracker.binding()
+    }
+
+    /// The original HIF owner has returned a copied, boot-qualified read.
+    /// No allocation or hardware access occurs while extending the counter.
+    pub(crate) fn observe(
+        &mut self,
+        reading: TqmReferenceRead,
+    ) -> core::result::Result<Option<TqmReferenceObservation>, clock_telemetry::Error> {
+        self.tracker.push(reading)
+    }
+
+    /// Fit outside HIF, CE and ingress locks.
     pub(crate) fn fit(&mut self) -> core::result::Result<Mapping, clock_telemetry::Error> {
         self.tracker.fit(self.workspace.as_mut_slice())
     }

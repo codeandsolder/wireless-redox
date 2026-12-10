@@ -219,7 +219,7 @@ impl Event {
             } => Self::Service {
                 endpoint,
                 service,
-                payload: Self::htc_payload_extent(payload),
+                payload: Extent::from_payload(8, payload),
                 poll_tx_pipe,
             },
             Inbound::Regulatory {
@@ -228,7 +228,7 @@ impl Event {
                 poll_tx_pipe,
             } => Self::Regulatory {
                 notice,
-                payload: Self::htc_payload_extent(payload),
+                payload: Extent::from_payload(8, payload),
                 poll_tx_pipe,
             },
             Inbound::CalibrationVersion { poll_tx_pipe } => {
@@ -310,13 +310,6 @@ impl Event {
             Inbound::RawHtt(payload) => Self::RawHtt(Extent::from_payload(0, payload)),
             Inbound::Control(control) => Self::from_control(control),
             Inbound::Discard => Self::Discard,
-        }
-    }
-
-    const fn htc_payload_extent(payload: &[u8]) -> Extent {
-        Extent {
-            start: 8,
-            len: payload.len(),
         }
     }
 
