@@ -2,8 +2,8 @@
 #include <linux/jiffies.h>
 #include <linux/net.h>
 #include <linux/qrtr.h>
-#include <linux/rcupdate.h>
 #include <linux/slab.h>
+#include <linux/wait.h>
 #include <net/net_namespace.h>
 #include <net/sock.h>
 
@@ -13,33 +13,24 @@ struct wireless_redox_qrtr {
 	struct socket *sock;
 	void *cookie;
 	void (*wake)(void *);
-	void (*old_ready)(struct sock *);
-	void (*old_error)(struct sock *);
+	wait_queue_entry_t waiter;
 	bool attached;
 };
 
 
-static void wireless_redox_qrtr_wake(struct sock *sk)
+static int wireless_redox_qrtr_wake(wait_queue_entry_t *wait,
+				   unsigned int mode, int flags, void *key)
 {
-	struct wireless_redox_qrtr *owner;
+	struct wireless_redox_qrtr *owner =
+		container_of(wait, struct wireless_redox_qrtr, waiter);
 
-	/* GLINK can deliver QRTR datagrams directly in hard IRQ context.
-	 * Do not acquire the socket callback rwlock or change BH state.
-	 * The process owner retains the cookie until an RCU grace period
-	 * after unpublishing it. A stale callback after detach must still
-	 * wake the original retirement socket's interruptible waiter.
+	/* Normal socket data/error wakeups can run in hard IRQ context.
+	 * The waitqueue lock already serializes this nonexclusive callback
+	 * against remove_wait_queue(). Only enqueue the Rust process worker;
+	 * never reenter this socket or wait on its worker here.
 	 */
-	rcu_read_lock();
-	owner = rcu_dereference_sk_user_data(sk);
-	if (owner) {
-		owner->wake(owner->cookie);
-	} else {
-		struct socket_wq *wq = rcu_dereference(sk->sk_wq);
-
-		if (wq)
-			wake_up_interruptible_all(&wq->wait);
-	}
-	rcu_read_unlock();
+	owner->wake(owner->cookie);
+	return 0;
 }
 
 int wireless_redox_qrtr_create(void **handle, u32 *node)
@@ -85,20 +76,19 @@ int wireless_redox_qrtr_attach(void *handle, void *cookie, void (*wake)(void *))
 	struct wireless_redox_qrtr *owner = handle;
 	struct sock *sk = owner->sock->sk;
 
-	write_lock_bh(&sk->sk_callback_lock);
-	if (owner->attached || rcu_access_pointer(sk->sk_user_data)) {
-		write_unlock_bh(&sk->sk_callback_lock);
+	/* The exclusive process owner retains this kernel socket through
+	 * attach, detach and retirement. Leave the kernel's original
+	 * sk_data_ready, sk_error_report and sk_user_data untouched.
+	 */
+	if (owner->attached)
 		return -EBUSY;
-	}
+	if (!wake)
+		return -EINVAL;
 	owner->cookie = cookie;
 	owner->wake = wake;
-	owner->old_ready = sk->sk_data_ready;
-	owner->old_error = sk->sk_error_report;
-	rcu_assign_sk_user_data(sk, owner);
-	WRITE_ONCE(sk->sk_data_ready, wireless_redox_qrtr_wake);
-	WRITE_ONCE(sk->sk_error_report, wireless_redox_qrtr_wake);
+	init_waitqueue_func_entry(&owner->waiter, wireless_redox_qrtr_wake);
+	add_wait_queue(sk_sleep(sk), &owner->waiter);
 	owner->attached = true;
-	write_unlock_bh(&sk->sk_callback_lock);
 	return 0;
 }
 
@@ -171,23 +161,15 @@ int wireless_redox_qrtr_wait(void *handle, u32 timeout_ms)
 void wireless_redox_qrtr_detach(void *handle)
 {
 	struct wireless_redox_qrtr *owner = handle;
-	struct sock *sk = owner->sock->sk;
-	bool detached = false;
 
-	write_lock_bh(&sk->sk_callback_lock);
 	if (owner->attached) {
-		rcu_assign_sk_user_data(sk, NULL);
-		WRITE_ONCE(sk->sk_data_ready, owner->old_ready);
-		WRITE_ONCE(sk->sk_error_report, owner->old_error);
+		/* The same IRQ-safe lock protects wake traversal and removal.
+		 * Once removed, no queued socket wake can call module code
+		 * through this entry or borrow the original Rust cookie.
+		 */
+		remove_wait_queue(sk_sleep(owner->sock->sk), &owner->waiter);
 		owner->attached = false;
-		detached = true;
 	}
-	write_unlock_bh(&sk->sk_callback_lock);
-	/* Never wait with the socket callback lock held. The serialized
-	 * process owner cannot release or replace its cookie until here.
-	 */
-	if (detached)
-		synchronize_rcu();
 }
 
 void wireless_redox_qrtr_destroy(void *handle)
