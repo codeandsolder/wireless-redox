@@ -2510,3 +2510,31 @@ state. No post-OFF cache writes, host halt sequence or aggregate
 request. The mode is diagnostic only; completion layout remains
 a candidate. This isolates firmware ownership/asynchrony rather
 than repeating a failed post-OFF host write.
+
+Mode 25 physical result, original boot b916552d-0815-4b7b-b39b-0a49020f2117,
+lease zZbnm1aa. Candidate source 20063c44, SHA256
+50ba0ffe3b89f16c7d27e272ec12a0773bf134b38ec0aba9e3a3604186f095e9.
+Original firmware/host reads agreed exactly on both members. Both
+original WLFW ATHDIAG_WRITE(0xa3e038, 3) transactions returned success;
+both independent immediate and final host samples read configuration
+2, candidate status 1, alternate 0, unchanged empty count. No new
+candidate completion seen through 2000 polls. The request bit clears
+before the first host sample; the selection remains visible. This
+could reflect fast completion before the QMI response or another
+unqualified status behavior; no fresh completion is established.
+Both zero restores returned success, both firmware and independent
+host reads matched the complete original four-word sample, and
+post-OFF/join host observations were identical. The firmware-owned
+write/restore path is qualified, unlike post-OFF host MMIO mode 24.
+Receipt wave7-fence-354-20261210-fw-cache-lane/cycle.txt SHA256
+1ce2d373f69a5243242ec30da60fb01bb7e81e8e7c12adc3b12dc3a5d940bf47:
+11677 complete events, no early coherent frees, 20/21 early streaming
+unmaps, 180 later coherent frees/member; stock AP/config/boot restored.
+No aggregate request followed this diagnostic. Wave7 lease released.
+Next capture host MMIO concurrently with the original WLFW transaction
+to resolve the short-lived command/status transition, or identify
+the exact completion semantics from the firmware; do not treat
+selected config or a stale DONE bit as a drain witness.
+
+Native paired cache observer ARM64 Kbuild passed: largest new frame
+384 bytes (group callback), mapping and group entry 128 B each.
