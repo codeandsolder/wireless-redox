@@ -117,7 +117,11 @@ existing RX admission frame (2208 bytes); this is not a full stack-gate
 pass or physical acceptance. The production integration must use the
 coordinator-qualified baseline including those repairs.
 
-## Original countdown ingress (2026-12-10)
+## Superseded original countdown ingress experiment (2026-12-10)
+
+The association-based countdown interpretation below was superseded by AP-local
+probe-request evidence and ownership in the current integration section. It is
+retained only as the history of the identity-routing experiment.
 
 Unsolicited countdown and management metadata now require an opaque
 IngressLink captured by the original committed association owner, plus
@@ -143,7 +147,8 @@ extent alongside the exact unpadded MPDU. The HTC ingress event carries
 both extents into the returned CPU owner. This preserves nested link-removal
 TLVs after frame padding without mixing the PHY frame with WMI metadata
 or the HTC trailer. The eventual management consumer must parse the
-ancillary metadata using the original boot and retained association owner.
+ancillary metadata using the original boot and the correct retained owner.
+The AP-local meaning of this metadata was subsequently established below.
 
 The management ingress regression passed using a 99-byte MPDU, one byte
 of padding and the nested countdown TLV. The complete 31-test owner/wire
@@ -202,3 +207,57 @@ functions max 880 B; 11 affected adapter functions max 1056 B, both below
 2048 B. Aggregate stack gate failed only on known UL OFDMA frames
 (Request::prepare 2272 B, Transaction::arm 3152 B, reserve 2112 B), tracked
 by #405. No physical RF or firmware availability claim.
+
+
+## Current AP-local removal and probe metadata contract (2026-12-10)
+
+The earlier association-based countdown API was incorrect for local AP
+removal. The WMI command targets the local AP VDEV/beacon producer, not a
+particular associated client. Independent AP links may have independent
+published commands even when no stations are associated.
+
+Evidence: QSDK commit 30f8398fa2da1decd57e12f771010c5a215ecab2,
+qca/src/qca-wifi/cmn_dev/target_if/mlo_mgr/src/target_if_mlo_mgr.c,
+blob b69245a44dc7c1cc272ab40fa8ef60fdfd286492, lines 215-250.
+The comment at 229-234 explicitly limits management RX link-removal TLVs
+to probe requests before countdown completion. The extractor is
+wmi_unified_11be_tlv.c:1397-1440; it distinguishes hardware link ID,
+VDEV ID and remaining TBTTs. The retained target_if file has SHA-256
+333869b64e84769431dcc0b4f64881c8182fb502b5eadff58a75d85a7e8fc211.
+The WMI header documents hardware-link IDs as unique across SoCs, from
+the QMI handshake (wmi_unified.h:7843,8156). The standalone event handler
+extracts the fixed VDEV and TBTT timing fields at target_if:94-145.
+The evidence does not establish physical support, time conversion, or
+the producer fence.
+
+ApRemovalRoute joins the committed shared MLD AP inventory link,
+interface activation, native AP link and firmware beacon incarnation
+with the actual UP VDEV snapshot and local addresses. Preparation
+reserves transport credits and one removal ticket per local VDEV.
+Publication revalidates the original owner through the existing
+peer/ingress/CE lock order. Generic WMI cannot publish a link command,
+and cancellation/failed descriptor staging preserves correct ownership.
+The published command blocks AP restart/beacon reprogramming until
+retirement. A terminal countdown is only an observation. Deletion alone
+cannot free the VDEV: an explicit matching removal ingress fence, after
+terminal deletion and independent actual producer quiescence, is required.
+The unsafe kernel fence acknowledgment does not itself perform that fence.
+
+For valid clean probe requests, the original serialized WMI RX path
+retains qualified local AP counts with a compact publication epoch and
+VDEV mask. Consumption checks the exact retained ticket and its actual
+publication epoch; a prepared or later published ticket cannot consume
+an earlier event, even after numeric VDEV reuse. Zero remains a valid
+count; duplicate matching records are rejected independently of MPDU
+delivery. Foreign hardware-link records remain available in the original
+validated WMI payload but cannot alias a local VDEV. Cross-radio routing
+must join the original group AP ownership at ingress; it is not qualified
+by this local transport implementation. Station-side removal remains
+the shared authenticated announcement/clock/retirement authority,
+independent of these AP-local probe-response fields.
+
+No native MLO AP frontend admission, live RF feature support, countdown
+clock calibration, cross-radio probe routing or physical ingress fence
+is claimed. Coordinate the real group/frontend wiring with #355 and
+physical bring-up #311. The current legacy data-VDEV frontend explicitly
+does not admit an MLD link. Preserve that feature gate until qualified.

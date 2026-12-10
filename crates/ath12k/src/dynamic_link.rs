@@ -7,21 +7,18 @@
 
 use crate::{
     peer,
-    transport::{BootIdentity, Radio, VifTarget},
+    transport::{Radio, VifTarget},
     vdev,
     wmi::{Message, MessageId, Tag, Tlvs},
     wmi_vdev,
 };
 use core::{marker::PhantomData, num::NonZeroU64};
 use wireless_mac80211::{
-    link_reconfiguration::{Authority, Id, LinkState, Notice, wire},
+    link_reconfiguration::{Authority, Id, LinkState, wire},
     mlme::topology::{Address, LINK_COUNT, Link},
 };
 
-mod ap_removal;
-
-pub(crate) use ap_removal::ApRemovals;
-pub use ap_removal::{ApRemovalRoute, ApRemovalStamp, ApRemovalTicket};
+pub mod ap_removal;
 
 /// Dynamic AP link-removal command (not the same-numbered report event).
 pub const REMOVE_CMD: u32 = 0x48006;
@@ -188,14 +185,10 @@ impl<'a> AssociationLink<'a> {
         self.binding
     }
 
-    /// Capture the exact retained association, peer and firmware identity
-    /// at ingress, before queuing or losing the original routing context.
+    /// Original firmware hardware link, independent of IEEE numbering.
     #[must_use]
-    pub fn ingress(self) -> IngressLink {
-        IngressLink {
-            binding: self.binding,
-            route: Route::from(self),
-        }
+    pub const fn hardware_link(self) -> u8 {
+        self.hardware_link
     }
 
     /// Whether the original peer and VDEV both have committed live admission.
@@ -343,29 +336,6 @@ impl Countdown {
             count: u16::try_from(word(time.value, 0)?).map_err(|_| Error::Wire)?,
             qtimer: u64::from(word(time.value, 4)?) | (u64::from(word(time.value, 8)?) << 32),
             tsf: u64::from(word(time.value, 12)?) | (u64::from(word(time.value, 16)?) << 32),
-        })
-    }
-
-    /// Bind the event to the original retained link and source firmware boot.
-    /// The ingress owner must preserve the identity captured on receipt, not
-    /// stamp a queued event with the newest incarnation. The notice is only one entry, not a complete
-    /// announcement; it cannot cancel other links' pending deadlines.
-    ///
-    /// # Errors
-    /// Wrong or stale firmware route or shared link.
-    pub fn notice(
-        self,
-        source: BootIdentity,
-        original: IngressLink,
-        current: AssociationLink<'_>,
-    ) -> Result<Notice, Error> {
-        original.validate(source, current)?;
-        if self.vdev != original.binding.vif.vdev {
-            return Err(Error::Identity);
-        }
-        Ok(Notice {
-            id: original.binding.link,
-            count: self.count,
         })
     }
 }
@@ -985,32 +955,8 @@ impl QuerySlot {
     }
 }
 
-/// Original retained link identity captured by the ingress owner.
-/// Numeric VDEV, IEEE link and hardware link IDs alone are not generations.
-/// Only a resolved association owner can construct this witness.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct IngressLink {
-    binding: Binding,
-    route: Route,
-}
-
-impl IngressLink {
-    /// Original firmware hardware link, independent of the IEEE link number.
-    #[must_use]
-    pub const fn hardware_link(self) -> u8 {
-        self.route.hardware_link
-    }
-
-    fn validate(self, source: BootIdentity, current: AssociationLink<'_>) -> Result<(), Error> {
-        if self.binding.vif.radio.boot != source || self != current.ingress() {
-            return Err(Error::Identity);
-        }
-        Ok(())
-    }
-}
-
-/// Removal countdown conveyed alongside management reception.
-/// This is metadata, not authenticated frame contents or a retirement receipt.
+/// AP-local removal countdown conveyed alongside a received probe request.
+/// This is firmware metadata, not an authenticated peer announcement or a retirement receipt.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MgmtCountdown {
     /// Firmware VDEV number.
@@ -1074,37 +1020,5 @@ impl<'a> MgmtCountdowns<'a> {
                 count: u16::from_le_bytes([lo, hi]),
             })
         })
-    }
-
-    /// Resolve one unambiguous entry to the original shared link. Neither
-    /// missing metadata nor a zero countdown releases any resources.
-    ///
-    /// The original witness must be captured in the actual source firmware
-    /// routing domain. A management frame can carry metadata about another
-    /// link on that firmware, but not a same-numbered VDEV on another boot.
-    ///
-    /// # Errors
-    /// Stale or changed binding, or more than one matching record.
-    pub fn notice(
-        self,
-        source: BootIdentity,
-        original: IngressLink,
-        current: AssociationLink<'_>,
-    ) -> Result<Option<Notice>, Error> {
-        original.validate(source, current)?;
-        let mut matches = self.entries().filter(|entry| {
-            u32::from(entry.vdev) == original.binding.vif.vdev
-                && entry.hardware_link == original.hardware_link()
-        });
-        let Some(entry) = matches.next() else {
-            return Ok(None);
-        };
-        if matches.next().is_some() {
-            return Err(Error::Wire);
-        }
-        Ok(Some(Notice {
-            id: original.binding.link,
-            count: entry.count,
-        }))
     }
 }

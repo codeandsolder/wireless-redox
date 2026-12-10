@@ -426,7 +426,7 @@ pub(crate) struct Publication {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum LinkCommand {
     Query(NonZeroU64),
-    Removal(dynamic_link::ApRemovalTicket),
+    Removal(dynamic_link::ap_removal::ApRemovalTicket),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -573,7 +573,7 @@ pub enum Inbound<'a> {
     /// AP-wide removal observation stamped before deferred dispatch.
     ApRemovalCountdown {
         /// Original AP removal command and raw countdown.
-        stamp: dynamic_link::ApRemovalStamp,
+        stamp: dynamic_link::ap_removal::ApRemovalStamp,
         /// Transmit pipe to poll after dispatch.
         poll_tx_pipe: u8,
     },
@@ -597,6 +597,9 @@ pub enum Inbound<'a> {
         radio: Radio,
         /// Metadata and borrowed MPDU extent.
         received: wmi_mgmt::Received<'a>,
+        /// Qualified local AP countdowns at probe-request ingress. Invalid
+        /// ancillary metadata is reported independently of MPDU delivery.
+        removals: Result<Option<dynamic_link::ap_removal::ApProbeCountdowns>, dynamic_link::Error>,
         /// Transmit pipe to poll after dispatch.
         poll_tx_pipe: u8,
     },
@@ -816,7 +819,7 @@ pub struct Transport {
     key_lane: Option<wmi_key::Lane>,
     key_peer: Option<peer::Resolved>,
     link_query: dynamic_link::QuerySlot,
-    ap_removals: dynamic_link::ApRemovals,
+    ap_removals: dynamic_link::ap_removal::ApRemovals,
     link_armed: Option<(LinkCommand, u64)>,
 }
 
@@ -869,7 +872,7 @@ impl TransportSlot {
             key_lane: None,
             key_peer: None,
             link_query: dynamic_link::QuerySlot::EMPTY,
-            ap_removals: dynamic_link::ApRemovals::EMPTY,
+            ap_removals: dynamic_link::ap_removal::ApRemovals::EMPTY,
             link_armed: None,
             regulatory: regulatory::Owner::new(BootIdentity {
                 device: NonZeroU64::MIN,
@@ -3553,9 +3556,11 @@ impl Transport {
             if received.metadata().status.fatal() {
                 return Err(wmi_mgmt::Error::ReceiveStatus.into());
             }
+            let removals = self.capture_probe_removals(&ready, &received, frame.payload);
             return Ok(Inbound::ManagementRx {
                 radio,
                 received,
+                removals,
                 poll_tx_pipe: binding.tx_pipe,
             });
         }

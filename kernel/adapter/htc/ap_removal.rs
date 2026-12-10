@@ -3,7 +3,10 @@
 
 use super::{Controller, Hif, Pending, PrepareError, Protocol, PublishError, Ticket};
 use wireless_ath12k::{
-    dynamic_link::{ApRemovalRoute, MAX_REMOVAL_BYTES},
+    dynamic_link::{
+        MAX_REMOVAL_BYTES,
+        ap_removal::{ApProbeCountdowns, ApRemovalRoute, ApRemovalTicket},
+    },
     htc_ingress, transport,
 };
 
@@ -36,6 +39,38 @@ impl<P: Protocol> Controller<P> {
         let reservation = frame.into_reservation();
         let mapped = self.map_parts(&reservation.header().to_wire(), &scratch[..bytes]);
         self.finish_mapping(pipe, Some(Ticket::ApRemoval(ticket)), reservation, mapped)
+    }
+
+    /// Resolve a probe-response count using the still-retained AP removal
+    /// command on its original transport, never a new VDEV lookup.
+    pub(crate) fn ap_probe_removal_count(
+        &self,
+        captured: &ApProbeCountdowns,
+        ticket: ApRemovalTicket,
+    ) -> core::result::Result<Option<u16>, htc_ingress::Error> {
+        let mut ingress = self.shared.ingress.lock();
+        self.admission()?;
+        Ok(ingress
+            .transport_mut()?
+            .ap_probe_removal_count(captured, ticket))
+    }
+
+    /// Acknowledge actual firmware countdown producer quiescence.
+    ///
+    /// # Safety
+    /// The original producer has been physically fenced and all original
+    /// WMI events and deferred readers have drained. A terminal deletion
+    /// response or a zero countdown alone is insufficient.
+    pub(crate) unsafe fn ap_removal_ingress_fenced(
+        &self,
+        ticket: ApRemovalTicket,
+    ) -> core::result::Result<(), htc_ingress::Error> {
+        let mut ingress = self.shared.ingress.lock();
+        self.admission()?;
+        ingress
+            .transport_mut()?
+            .ap_removal_ingress_fenced(ticket)
+            .map_err(htc_ingress::Error::Transport)
     }
 
     /// The original shared AP/RF authority remains serialized while the

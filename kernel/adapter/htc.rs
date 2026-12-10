@@ -137,7 +137,7 @@ pub(crate) enum Ticket {
     Vdev(vdev::Ticket),
     Peer(peer::Ticket),
     LinkQuery(wireless_ath12k::dynamic_link::Ticket),
-    ApRemoval(wireless_ath12k::dynamic_link::ApRemovalTicket),
+    ApRemoval(wireless_ath12k::dynamic_link::ap_removal::ApRemovalTicket),
 }
 
 /// A unique mapped but unpublished HTC packet, with the original credit

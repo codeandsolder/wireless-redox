@@ -2,7 +2,7 @@
 //! AP-local removal ownership. A firmware VDEV announces on behalf of the
 //! entire local AP link, independently of associated client stations.
 
-use super::{Countdown, Error, RemovalTarget, encode_removal};
+use super::{Countdown, Error, MgmtCountdowns, RemovalTarget, encode_removal};
 use crate::{
     transport::{Radio, VifTarget},
     vdev::{self, Snapshot},
@@ -162,17 +162,32 @@ impl ApRemovalStamp {
     }
 }
 
+/// AP-local probe-response countdowns captured at original WMI ingress.
+///
+/// The publication epoch distinguishes commands published after ingress,
+/// including previously reserved commands and replacement VDEVs. The
+/// retained transport resolves the original ticket before consumption.
+/// Unqualified partner-radio entries remain in the original WMI payload.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ApProbeCountdowns {
+    source: Radio,
+    epoch: u64,
+    mask: u32,
+    counts: [u16; vdev::CAPACITY],
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Record {
     ticket: ApRemovalTicket,
     identity: Identity,
-    published: bool,
+    published: u64,
+    fenced: bool,
 }
 
 /// One original operation per boot-local VDEV, retained until its countdown
 /// producer is physically fenced and the VDEV is retired.
 #[derive(Debug)]
-pub struct ApRemovals {
+pub(crate) struct ApRemovals {
     slots: [Option<Record>; vdev::CAPACITY],
     serial: u64,
 }
@@ -213,14 +228,15 @@ impl ApRemovals {
         self.slots[index] = Some(Record {
             ticket,
             identity: route.identity,
-            published: false,
+            published: 0,
+            fenced: false,
         });
         self.serial = serial.get();
         Ok(ticket)
     }
 
     pub(crate) fn reserved(&self, ticket: ApRemovalTicket) -> Result<(), Error> {
-        if self.record(ticket)?.published {
+        if self.record(ticket)?.published != 0 {
             return Err(Error::State);
         }
         Ok(())
@@ -238,10 +254,18 @@ impl ApRemovals {
         Ok(())
     }
 
-    // Only the prevalidated CE transaction invokes this.
+    pub(crate) fn validate_publish(&self, ticket: ApRemovalTicket) -> Result<(), Error> {
+        self.reserved(ticket)?;
+        self.serial.checked_add(1).ok_or(Error::Exhausted)?;
+        Ok(())
+    }
+
+    // Only the prevalidated CE transaction invokes this. The same lock
+    // excludes further reservations and publication until commitment.
     pub(crate) const fn commit_prevalidated(&mut self, ticket: ApRemovalTicket) {
         if let Some(record) = &mut self.slots[ticket.target.vdev as usize] {
-            record.published = true;
+            self.serial += 1;
+            record.published = self.serial;
         }
     }
 
@@ -256,7 +280,7 @@ impl ApRemovals {
         if source != record.ticket.target.radio {
             return Err(Error::Identity);
         }
-        if !record.published {
+        if record.published == 0 || record.fenced {
             return Err(Error::State);
         }
         Ok(ApRemovalStamp {
@@ -265,16 +289,80 @@ impl ApRemovals {
         })
     }
 
+    // Bind only records in this exact firmware's acknowledged hardware-link
+    // namespace. Partner entries must not alias a local same-numbered VDEV.
+    pub(crate) fn capture_probe(
+        &self,
+        source: Radio,
+        hardware_link: u16,
+        records: MgmtCountdowns<'_>,
+    ) -> Result<Option<ApProbeCountdowns>, Error> {
+        let mut captured = ApProbeCountdowns {
+            source,
+            epoch: self.serial,
+            mask: 0,
+            counts: [0; vdev::CAPACITY],
+        };
+        for entry in records.entries() {
+            if u16::from(entry.hardware_link) != hardware_link {
+                continue;
+            }
+            let Ok(index) = Self::index(u32::from(entry.vdev)) else {
+                continue;
+            };
+            if !self.slots[index].is_some_and(|record| {
+                record.published != 0 && !record.fenced && record.ticket.target.radio == source
+            }) {
+                continue;
+            }
+            let bit = 1u32 << index;
+            if captured.mask & bit != 0 {
+                return Err(Error::Wire);
+            }
+            captured.mask |= bit;
+            captured.counts[index] = entry.count;
+        }
+        Ok((captured.mask != 0).then_some(captured))
+    }
+
+    pub(crate) fn probe_count(
+        &self,
+        captured: &ApProbeCountdowns,
+        ticket: ApRemovalTicket,
+    ) -> Option<u16> {
+        let record = self.record(ticket).ok()?;
+        let index = Self::index(ticket.target.vdev).ok()?;
+        (captured.source == ticket.target.radio
+            && record.published != 0
+            && !record.fenced
+            && record.published <= captured.epoch
+            && captured.mask & (1u32 << index) != 0)
+            .then_some(captured.counts[index])
+    }
+
     pub(crate) fn published(&self, target: VifTarget) -> bool {
         Self::index(target.vdev)
             .ok()
             .and_then(|index| self.slots[index])
-            .is_some_and(|record| record.ticket.target == target && record.published)
+            .is_some_and(|record| record.ticket.target == target && record.published != 0)
+    }
+
+    pub(crate) fn ingress_fenced(&mut self, ticket: ApRemovalTicket) -> Result<(), Error> {
+        let index = Self::index(ticket.target.vdev)?;
+        let record = self.slots[index].as_mut().ok_or(Error::Identity)?;
+        if record.ticket != ticket {
+            return Err(Error::Identity);
+        }
+        if record.published == 0 || record.fenced {
+            return Err(Error::State);
+        }
+        record.fenced = true;
+        Ok(())
     }
 
     pub(crate) fn check_release(&self, target: VifTarget) -> Result<(), Error> {
         if self.slots[Self::index(target.vdev)?]
-            .is_some_and(|record| record.ticket.target != target || !record.published)
+            .is_some_and(|record| record.ticket.target != target || !record.fenced)
         {
             return Err(Error::Busy);
         }

@@ -4,10 +4,7 @@
 
 use core::num::NonZeroU64;
 use wireless_ath12k::{
-    dynamic_link::{
-        AssociationLink, Completed, Countdown, Error, MgmtCountdowns, MldAddress, Query, QuerySlot,
-        Report,
-    },
+    dynamic_link::{AssociationLink, Completed, Error, MldAddress, Query, QuerySlot, Report},
     htt::PeerMap,
     peer::{
         self, Generations, LinkId, LinkSlot, LinkSpec, MLD_COUNT, Mode, Registry, StationId,
@@ -365,7 +362,7 @@ fn original_owner_join_and_role_admission() -> Test {
             let snapshots = snapshots(lanes);
             let routes = resolve_routes(registry, a, &snapshots, ids)?;
             assert!(routes.iter().all(|route| route.is_live()));
-            assert_eq!(routes[1].ingress().hardware_link(), 5);
+            assert_eq!(routes[1].hardware_link(), 5);
             let link = a.id(0).ok_or("link")?;
             for wrong in [snapshots[0]; 4]
                 .into_iter()
@@ -695,106 +692,13 @@ fn empty_report_is_observation_not_hardware_absence() -> Test {
     })
 }
 
-// Two identical numeric VDEVs are live on different original firmware
-// boots. The management metadata carries hardware rather than IEEE link IDs.
-const COUNTDOWN: [u8; 36] = [
-    4, 0x80, 4, 0, 4, 0, 0x63, 4, 7, 0, 0, 0, 20, 0, 0x62, 4, 3, 0, 0, 0, 0x78, 0x56, 0x34, 0x12,
-    0xef, 0xcd, 0xab, 0x90, 0x44, 0x33, 0x22, 0x11, 0x88, 0x77, 0x66, 0x55,
-];
-const MGMT: [u8; 16] = [1, 0x70, 0, 0, 8, 0, 0x12, 0, 4, 0, 0x61, 4, 7, 5, 0, 0];
-
 #[test]
-fn removal_ingress_preserves_original_peer_and_firmware_boot() -> Test {
-    with_fixture(Kind::Station, |registry, a, lanes, mut ids| {
-        let source = target(2).radio.boot;
-        let foreign = target(0).radio.boot;
-        let countdown = check(Countdown::parse(check(Message::parse(&COUNTDOWN))?))?;
-        let records = check(MgmtCountdowns::parse(check(Message::parse(&MGMT))?))?;
-        let original = {
-            let snapshots = snapshots(lanes);
-            let routes = resolve_routes(registry, a, &snapshots, ids)?;
-            let original = routes[1].ingress();
-            let notice = check(countdown.notice(source, original, routes[1]))?;
-            assert_eq!(notice.id, a.id(1).ok_or("link")?);
-            assert_eq!(notice.count, 3);
-            assert_eq!(
-                countdown.notice(foreign, original, routes[1]),
-                Err(Error::Identity)
-            );
-            assert_eq!(
-                countdown.notice(source, original, routes[0]),
-                Err(Error::Identity)
-            );
-            let notice = check(records.notice(source, original, routes[1]))?.ok_or("notice")?;
-            assert_eq!(notice.id, a.id(1).ok_or("link")?);
-            assert_eq!(notice.count, 0);
-            assert_eq!(
-                records.notice(foreign, original, routes[1]),
-                Err(Error::Identity)
-            );
-            assert_eq!(
-                records.notice(source, original, routes[0]),
-                Err(Error::Identity)
-            );
-            assert_eq!(
-                check(records.notice(foreign, routes[0].ingress(), routes[0]))?,
-                None
-            );
-            let mut ieee = MGMT;
-            ieee[13] = 1;
-            let ieee = check(MgmtCountdowns::parse(check(Message::parse(&ieee))?))?;
-            assert_eq!(check(ieee.notice(source, original, routes[1]))?, None);
-            let mut duplicate = MGMT.to_vec();
-            duplicate[4] = 16;
-            duplicate.extend_from_slice(&MGMT[8..]);
-            let duplicate = check(MgmtCountdowns::parse(check(Message::parse(&duplicate))?))?;
-            assert_eq!(
-                duplicate.notice(source, original, routes[1]),
-                Err(Error::Wire)
-            );
-            original
-        };
-        // The retained shared link, VDEV and wire peer address are unchanged;
-        // the actual peer generation is not.
-        ids[1] = replace_peer(registry, ids[1])?;
-        let snapshots = snapshots(lanes);
-        let routes = resolve_routes(registry, a, &snapshots, ids)?;
-        assert_eq!(
-            countdown.notice(source, original, routes[1]),
-            Err(Error::Identity)
-        );
-        assert_eq!(
-            records.notice(source, original, routes[1]),
-            Err(Error::Identity)
-        );
-        assert!(
-            countdown
-                .notice(source, routes[1].ingress(), routes[1])
-                .is_ok()
-        );
-        Ok(())
-    })
-}
-
-#[test]
-fn zero_countdown_does_not_authorize_resource_retirement() -> Test {
+fn station_removal_requires_independent_fence_and_hardware_absence() -> Test {
     with_fixture(Kind::Station, |registry, a, lanes, ids| {
-        let source = target(2).radio.boot;
         let snapshots = snapshots(lanes);
-        let mut zero = COUNTDOWN;
-        zero[16] = 0;
-        let countdown = check(Countdown::parse(check(Message::parse(&zero))?))?;
-        let (original, notice) = {
-            let routes = resolve_routes(registry, a, &snapshots, ids)?;
-            let original = routes[1].ingress();
-            (
-                original,
-                check(countdown.notice(source, original, routes[1]))?,
-            )
-        };
-        assert_eq!(notice.count, 0);
+        let id = a.id(1).ok_or("link")?;
         assert_eq!(a.live_mask(), 3);
-        assert!(a.retire(notice.id).is_err());
+        assert!(a.retire(id).is_err());
         let clock = Clock {
             domain: nz(40),
             hz: nz(1_000_000_000),
@@ -802,30 +706,29 @@ fn zero_countdown_does_not_authorize_resource_retirement() -> Test {
         let now = |ticks| CrossTime::point(Stamp { clock, ticks });
         let mut plan = [None; LINK_COUNT];
         plan[1] = Some(Removal {
-            id: notice.id,
+            id,
             deadline: check(Deadline::new(now(20)))?,
         });
+        // The authenticated station-side announcement is independent of
+        // the AP-local firmware countdown metadata.
         assert_eq!(check(a.announce(a.mld(), nz(1), &plan, now(10), 3))?, 0);
         assert_eq!(check(a.advance(now(20), 3))?, 2);
         assert_eq!(
-            a.view(notice.id).ok_or("retained")?.1,
+            a.view(id).ok_or("retained")?.1,
             LinkState::Retiring {
                 fenced: false,
                 absent: false
             }
         );
-        {
-            let routes = resolve_routes(registry, a, &snapshots, ids)?;
-            assert!(!routes[1].is_live());
-            check(countdown.notice(source, original, routes[1]))?;
-        }
-        assert!(a.retire(notice.id).is_err());
-        check(a.fenced(notice.id))?;
-        assert!(a.retire(notice.id).is_err());
-        check(a.hardware_absent(notice.id))?;
-        check(a.retire(notice.id))?;
+        let routes = resolve_routes(registry, a, &snapshots, ids)?;
+        assert!(!routes[1].is_live());
+        assert!(a.retire(id).is_err());
+        check(a.fenced(id))?;
+        assert!(a.retire(id).is_err());
+        check(a.hardware_absent(id))?;
+        check(a.retire(id))?;
         assert!(matches!(
-            AssociationLink::resolve(a, notice.id, registry, ids[1], &snapshots[1]),
+            AssociationLink::resolve(a, id, registry, ids[1], &snapshots[1]),
             Err(Error::Identity)
         ));
         Ok(())

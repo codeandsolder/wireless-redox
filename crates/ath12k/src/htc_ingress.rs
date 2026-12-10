@@ -136,7 +136,7 @@ pub enum Event {
     /// AP-wide removal observation stamped at original WMI ingress.
     ApRemovalCountdown {
         /// Original AP removal command and raw countdown.
-        stamp: crate::dynamic_link::ApRemovalStamp,
+        stamp: crate::dynamic_link::ap_removal::ApRemovalStamp,
         /// Transmit pipe to poll after dispatch.
         poll_tx_pipe: u8,
     },
@@ -160,6 +160,12 @@ pub enum Event {
         radio: transport::Radio,
         /// Firmware PHY and security status metadata.
         metadata: wmi_mgmt::Metadata,
+        /// AP-local countdowns stamped at probe-request ingress, separate
+        /// from MPDU validity and native MAC admission.
+        removals: Result<
+            Option<crate::dynamic_link::ap_removal::ApProbeCountdowns>,
+            crate::dynamic_link::Error,
+        >,
         /// Entire validated WMI event, including ancillary metadata.
         payload: Extent,
         /// Exact MPDU inside the returned CPU owner.
@@ -264,8 +270,9 @@ impl Event {
             Inbound::ManagementRx {
                 radio,
                 received,
+                removals,
                 poll_tx_pipe,
-            } => Self::from_management_rx(radio, received, poll_tx_pipe),
+            } => Self::from_management_rx(radio, received, removals, poll_tx_pipe),
             Inbound::ManagementTx {
                 completion,
                 poll_tx_pipe,
@@ -306,11 +313,16 @@ impl Event {
     const fn from_management_rx(
         radio: transport::Radio,
         received: wmi_mgmt::Received<'_>,
+        removals: Result<
+            Option<crate::dynamic_link::ap_removal::ApProbeCountdowns>,
+            crate::dynamic_link::Error,
+        >,
         poll_tx_pipe: u8,
     ) -> Self {
         Self::ManagementRx {
             radio,
             metadata: received.metadata(),
+            removals,
             payload: Extent {
                 start: 8,
                 len: received.payload_len(),

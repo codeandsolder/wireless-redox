@@ -3,12 +3,59 @@
 
 use super::{Binding, Error, Inbound, LinkCommand, Purpose, ScratchFrame, Transport};
 use crate::{
-    dynamic_link::{ApRemovalRoute, ApRemovalTicket, Countdown},
+    dynamic_link::{
+        self, Countdown,
+        ap_removal::{ApRemovalRoute, ApRemovalTicket},
+    },
     htc::{self, Endpoint},
     wmi,
 };
 
 impl Transport {
+    pub(super) fn capture_probe_removals(
+        &self,
+        ready: &super::RadioReady,
+        received: &crate::wmi_mgmt::Received<'_>,
+        payload: &[u8],
+    ) -> Result<Option<dynamic_link::ap_removal::ApProbeCountdowns>, dynamic_link::Error> {
+        // Received has already validated the frame type and header.
+        // Firmware supplies this metadata for probe requests, not for
+        // station-side removal announcements.
+        if received.bytes()[0] >> 4 != 4 || !received.metadata().status.clean() {
+            return Ok(None);
+        }
+        let message = wmi::Message::parse(payload).map_err(|_| dynamic_link::Error::Wire)?;
+        let records = dynamic_link::MgmtCountdowns::parse(message)?;
+        self.ap_removals
+            .capture_probe(ready.radio(), ready.plan().radio().hw_link(), records)
+    }
+
+    /// Resolve a captured probe count only against the still-retained
+    /// original published removal. A later publication cannot consume it.
+    #[must_use]
+    pub fn ap_probe_removal_count(
+        &self,
+        captured: &dynamic_link::ap_removal::ApProbeCountdowns,
+        ticket: ApRemovalTicket,
+    ) -> Option<u16> {
+        self.ap_removals.probe_count(captured, ticket)
+    }
+
+    /// Record the independently established physical countdown-producer
+    /// fence for a terminally deleted VDEV. Neither deletion ACK nor a
+    /// zero TBTT count by itself establishes this fence.
+    ///
+    /// # Errors
+    /// Stale ticket, nonterminal VDEV or unpublished removal.
+    pub fn ap_removal_ingress_fenced(&mut self, ticket: ApRemovalTicket) -> Result<(), Error> {
+        if self.vdev_snapshot(ticket.target())?.state.phase != crate::vdev::Phase::Deleted {
+            return Err(Error::DynamicLink(dynamic_link::Error::State));
+        }
+        self.ap_removals
+            .ingress_fenced(ticket)
+            .map_err(Error::DynamicLink)
+    }
+
     fn check_ap_removal_route(&self, route: ApRemovalRoute<'_>) -> Result<(), Error> {
         self.check_management_vif(route.target())?;
         if self.vdev_snapshot(route.target())? != *route.snapshot() {
@@ -118,6 +165,9 @@ impl Transport {
                     .reserved(ticket)
                     .map_err(Error::DynamicLink)?;
                 if publish {
+                    self.ap_removals
+                        .validate_publish(ticket)
+                        .map_err(Error::DynamicLink)?;
                     self.check_management_vif(ticket.target())?;
                 }
             }

@@ -290,7 +290,7 @@ fn management_revocation_timeout_and_fenced_retirement() -> Result<(), String> {
     Ok(())
 }
 
-fn rx(
+pub fn rx(
     endpoint: Endpoint,
     pdev: u32,
     status: u32,
@@ -348,12 +348,16 @@ fn management_rx_routes_exact_unadmitted_frame_and_status() -> Result<(), String
     )?;
     let event = check(transport.receive(PIPE.boot, 2, &bytes, None))?;
     let Inbound::ManagementRx {
-        radio, received, ..
+        radio,
+        received,
+        removals,
+        ..
     } = event
     else {
         return Err("wrong event".into());
     };
     assert_eq!(radio, vif.radio);
+    assert_eq!(removals, Ok(None));
     assert_eq!(received.bytes(), &frame[..99]);
     assert_eq!(
         received.bytes(),

@@ -756,7 +756,7 @@ mod startup_codegen {
     #[used]
     static AP_REMOVAL_PREPARE: fn(
         &Controller,
-        wireless_ath12k::dynamic_link::ApRemovalRoute<'_>,
+        wireless_ath12k::dynamic_link::ap_removal::ApRemovalRoute<'_>,
         &[u8],
     ) -> core::result::Result<htc::Pending, htc::PrepareError> = Controller::prepare_ap_removal;
     #[used]
@@ -764,8 +764,27 @@ mod startup_codegen {
         &Controller,
         &super::service::Hif<Controller>,
         &mut htc::Pending,
-        wireless_ath12k::dynamic_link::ApRemovalRoute<'_>,
+        wireless_ath12k::dynamic_link::ap_removal::ApRemovalRoute<'_>,
     ) -> core::result::Result<bool, htc::PublishError> = Controller::publish_ap_removal;
+
+    #[used]
+    static AP_PROBE_COUNT: fn(
+        &Controller,
+        &wireless_ath12k::dynamic_link::ap_removal::ApProbeCountdowns,
+        wireless_ath12k::dynamic_link::ap_removal::ApRemovalTicket,
+    ) -> core::result::Result<
+        Option<u16>,
+        wireless_ath12k::htc_ingress::Error,
+    > = Controller::ap_probe_removal_count;
+
+    #[used]
+    static AP_REMOVAL_FENCE: unsafe fn(
+        &Controller,
+        wireless_ath12k::dynamic_link::ap_removal::ApRemovalTicket,
+    ) -> core::result::Result<
+        (),
+        wireless_ath12k::htc_ingress::Error,
+    > = Controller::ap_removal_ingress_fenced;
 
     #[used]
     static LINK_QUERY_PREPARE: fn(

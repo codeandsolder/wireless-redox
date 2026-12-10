@@ -8,7 +8,8 @@ use core::num::{NonZeroU8, NonZeroU32, NonZeroU64};
 use wireless_ath12k::{
     ce_owner::{self, IoError, OwnerSlot, Tx},
     dynamic_link::{
-        ApRemovalRoute, ApRemovalTicket, Error as LinkError, MAX_REMOVAL_BYTES, REMOVE_CMD,
+        Error as LinkError, MAX_REMOVAL_BYTES, REMOVE_CMD,
+        ap_removal::{ApRemovalRoute, ApRemovalTicket},
     },
     htc::Endpoint,
     transport::{self, Error, Inbound, Transport, VifTarget},
@@ -312,7 +313,6 @@ fn ap_removal_ce_commit_stamps_countdown_and_keeps_vdev_until_real_retirement() 
         let snapshot = check(transport.vdev_snapshot(first.target))?;
         let route = route(registry, ap, first, &snapshot)?;
         let event = countdown(endpoint, first.target, 0)?;
-        let unrelated = countdown(endpoint, second.target, 0)?;
         let mut scratch = [0; MAX_REMOVAL_BYTES];
         let frame = check(transport.prepare_ap_removal(route, &ie(0), &mut scratch))?;
         let rejected = transport
@@ -377,49 +377,69 @@ fn ap_removal_ce_commit_stamps_countdown_and_keeps_vdev_until_real_retirement() 
                 .into_owner(),
             99
         );
-        let Inbound::ApRemovalCountdown {
-            stamp,
-            poll_tx_pipe,
-        } = check(transport.receive(PIPE.boot, 2, &event, None))?
-        else {
-            return Err("missing stamped countdown".into());
-        };
-        assert_eq!(stamp.ticket(), ticket);
-        assert_eq!(stamp.countdown().count, 0);
-        assert_eq!(stamp.countdown().qtimer, 0x90ab_cdef_1234_5678);
-        assert_eq!(poll_tx_pipe, HTC_PIPE.pipe);
-        assert_eq!(
-            transport.receive(PIPE.boot, 2, &unrelated, None),
-            Err(Error::DynamicLink(LinkError::State))
-        );
-        assert_eq!(check(transport.vdev_state(first.target))?.phase, Phase::Up);
-        assert_eq!(
-            transport
-                .prepare_ap_removal(route, &ie(0), &mut scratch)
-                .err(),
-            Some(Error::DynamicLink(LinkError::Busy))
-        );
-        let head = head(local(0));
-        assert_eq!(
-            transport
-                .prepare_beacon(beacon(&head, first.target)?, &mut [0; 128])
-                .err(),
-            Some(Error::DynamicLink(LinkError::Busy))
-        );
-        retire(transport, endpoint, first.target)?;
-        assert_eq!(stamp.ticket().target(), first.target);
-        let next = check(transport.allocate_vdev())?;
-        assert_eq!(next.vdev, first.target.vdev);
-        assert_ne!(next, first.target);
-        assert_eq!(
-            transport.receive(PIPE.boot, 2, &event, None),
-            Err(Error::DynamicLink(LinkError::State))
-        );
+        verify_countdown_retirement(transport, endpoint, first, second, route, ticket)?;
         Ok(())
     })
 }
 
-fn retire(transport: &mut Transport, endpoint: Endpoint, target: VifTarget) -> Test {
+fn verify_countdown_retirement(
+    transport: &mut Transport,
+    endpoint: Endpoint,
+    first: Binding,
+    second: Binding,
+    route: ApRemovalRoute<'_>,
+    ticket: ApRemovalTicket,
+) -> Test {
+    let event = countdown(endpoint, first.target, 0)?;
+    let unrelated = countdown(endpoint, second.target, 0)?;
+    let mut scratch = [0; MAX_REMOVAL_BYTES];
+    let Inbound::ApRemovalCountdown {
+        stamp,
+        poll_tx_pipe,
+    } = check(transport.receive(PIPE.boot, 2, &event, None))?
+    else {
+        return Err("missing stamped countdown".into());
+    };
+    assert_eq!(stamp.ticket(), ticket);
+    assert_eq!(stamp.countdown().count, 0);
+    assert_eq!(stamp.countdown().qtimer, 0x90ab_cdef_1234_5678);
+    assert_eq!(poll_tx_pipe, HTC_PIPE.pipe);
+    assert_eq!(
+        transport.receive(PIPE.boot, 2, &unrelated, None),
+        Err(Error::DynamicLink(LinkError::State))
+    );
+    assert_eq!(check(transport.vdev_state(first.target))?.phase, Phase::Up);
+    assert_eq!(
+        transport
+            .prepare_ap_removal(route, &ie(0), &mut scratch)
+            .err(),
+        Some(Error::DynamicLink(LinkError::Busy))
+    );
+    let head = head(local(0));
+    assert_eq!(
+        transport
+            .prepare_beacon(beacon(&head, first.target)?, &mut [0; 128])
+            .err(),
+        Some(Error::DynamicLink(LinkError::Busy))
+    );
+    retire(transport, endpoint, ticket)?;
+    assert_eq!(stamp.ticket().target(), first.target);
+    let next = check(transport.allocate_vdev())?;
+    assert_eq!(next.vdev, first.target.vdev);
+    assert_ne!(next, first.target);
+    assert_eq!(
+        transport.receive(PIPE.boot, 2, &event, None),
+        Err(Error::DynamicLink(LinkError::State))
+    );
+    Ok(())
+}
+
+fn retire(transport: &mut Transport, endpoint: Endpoint, ticket: ApRemovalTicket) -> Test {
+    let target = ticket.target();
+    assert_eq!(
+        transport.ap_removal_ingress_fenced(ticket),
+        Err(Error::DynamicLink(LinkError::State))
+    );
     with_peer_registry(|peers| {
         let frame = check(transport.prepare_vdev(Command::Down(target), Some(peers)))?;
         send(transport, frame.into_reservation(), Some(peers))?;
@@ -431,9 +451,216 @@ fn retire(transport: &mut Transport, endpoint: Endpoint, target: VifTarget) -> T
         send(transport, frame.into_reservation(), Some(peers))?;
         let delete = vdev_response(endpoint, MessageId::VDEV_DELETED, 450, &[target.vdev])?;
         check(transport.receive(PIPE.boot, 2, &delete, Some(peers)))?;
-        // Simulate the external producer fence, not the countdown as a fence.
+        // A deletion ACK is not sufficient for the new countdown producer.
+        assert_eq!(
+            transport.release_vdev_drained(target, peers),
+            Err(Error::DynamicLink(LinkError::Busy))
+        );
+        // Simulate the independent external producer fence.
+        check(transport.ap_removal_ingress_fenced(ticket))?;
         check(transport.release_vdev_drained(target, peers))
     })
+}
+
+fn probe_removals(
+    transport: &mut Transport,
+    endpoint: Endpoint,
+    target: VifTarget,
+    subtype: u8,
+    entries: &[(u32, u8, u16)],
+) -> Test<Result<Option<wireless_ath12k::dynamic_link::ap_removal::ApProbeCountdowns>, LinkError>> {
+    let mut frame = [0; 24];
+    frame[0] = subtype << 4;
+    frame[4..10].fill(255);
+    frame[10..16].copy_from_slice(&[2, 9, 8, 7, 6, 5]);
+    frame[16..22].fill(255);
+    let mut ancillary = Vec::new();
+    if !entries.is_empty() {
+        let length = check(u16::try_from(entries.len() * 8))?;
+        ancillary.extend_from_slice(&length.to_le_bytes());
+        ancillary.extend_from_slice(&[0x12, 0]);
+        for &(vdev, hardware, count) in entries {
+            ancillary.extend_from_slice(&[4, 0, 0x61, 4, check(u8::try_from(vdev))?, hardware]);
+            ancillary.extend_from_slice(&count.to_le_bytes());
+        }
+    }
+    let bytes = super::mgmt_owner::rx(endpoint, target.radio.firmware_pdev, 0, &frame, &ancillary)?;
+    let Inbound::ManagementRx {
+        received, removals, ..
+    } = check(transport.receive(PIPE.boot, 2, &bytes, None))?
+    else {
+        return Err("missing management event".into());
+    };
+    assert_eq!(received.bytes(), &frame);
+    Ok(removals)
+}
+
+fn publish_removal(
+    transport: &mut Transport,
+    route: ApRemovalRoute<'_>,
+    number: u8,
+) -> Test<ApRemovalTicket> {
+    let mut scratch = [0; MAX_REMOVAL_BYTES];
+    let frame = check(transport.prepare_ap_removal(route, &ie(number), &mut scratch))?;
+    let ticket = frame.ticket();
+    let mut pending = [pending(frame)?];
+    let backend = Backend::default();
+    let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+    let mut tx = check(Tx::new(&mut Some((
+        initialize(HTC_PIPE)?.tx.ok_or("source")?,
+        backend.clone(),
+        &mut slots,
+    ))))?;
+    assert_eq!(
+        check(check(transport.publish_ap_removal(
+            ticket,
+            route,
+            |transport| tx.submit_htc(HTC_PIPE, transport, &mut pending, None)
+        ))?)?,
+        1
+    );
+    backend.remote(4);
+    assert_eq!(check(tx.refresh(HTC_PIPE))?, 1);
+    assert!(check(tx.complete(HTC_PIPE))?.is_some());
+    Ok(ticket)
+}
+
+#[test]
+fn probe_request_countdowns_are_stamped_at_ingress_without_client_peers() -> Test {
+    with_ap(|transport, endpoint, registry, ap, [first, second]| {
+        let hw = check(u8::try_from(
+            transport
+                .radio_ready()
+                .ok_or("radio")?
+                .plan()
+                .radio()
+                .hw_link(),
+        ))?;
+        let foreign = hw.wrapping_add(1);
+        let entries = [
+            (first.target.vdev, hw, 0),
+            (second.target.vdev, hw, 4),
+            (first.target.vdev, foreign, 9),
+        ];
+        let snapshot = check(transport.vdev_snapshot(first.target))?;
+        let other = check(transport.vdev_snapshot(second.target))?;
+        let first_route = route(registry, ap, first, &snapshot)?;
+        let other_route = route(registry, ap, second, &other)?;
+        let frame =
+            check(transport.prepare_ap_removal(first_route, &ie(0), &mut [0; MAX_REMOVAL_BYTES]))?;
+        assert_eq!(
+            probe_removals(transport, endpoint, first.target, 4, &entries)?,
+            Ok(None)
+        );
+        check(transport.cancel(frame.into_reservation(), None))?;
+        let first_ticket = publish_removal(transport, first_route, 0)?;
+        let before_second = check(probe_removals(
+            transport,
+            endpoint,
+            first.target,
+            4,
+            &entries,
+        )?)?
+        .ok_or("probe count")?;
+        assert_eq!(
+            transport.ap_probe_removal_count(&before_second, first_ticket),
+            Some(0)
+        );
+        let second_ticket = publish_removal(transport, other_route, 1)?;
+        assert_eq!(
+            transport.ap_probe_removal_count(&before_second, second_ticket),
+            None
+        );
+        let captured = check(probe_removals(
+            transport,
+            endpoint,
+            first.target,
+            4,
+            &entries,
+        )?)?
+        .ok_or("probe counts")?;
+        assert_eq!(
+            transport.ap_probe_removal_count(&captured, first_ticket),
+            Some(0)
+        );
+        assert_eq!(
+            transport.ap_probe_removal_count(&captured, second_ticket),
+            Some(4)
+        );
+        assert_eq!(
+            probe_removals(transport, endpoint, first.target, 13, &entries)?,
+            Ok(None)
+        );
+        assert_eq!(
+            probe_removals(
+                transport,
+                endpoint,
+                first.target,
+                4,
+                &[(first.target.vdev, foreign, 9)]
+            )?,
+            Ok(None)
+        );
+        assert_eq!(
+            probe_removals(
+                transport,
+                endpoint,
+                first.target,
+                4,
+                &[entries[0], entries[0]]
+            )?,
+            Err(LinkError::Wire)
+        );
+        verify_probe_replacement(
+            transport,
+            endpoint,
+            registry,
+            ap,
+            first,
+            [first_ticket, second_ticket],
+            &captured,
+        )?;
+        Ok(())
+    })
+}
+
+fn verify_probe_replacement(
+    transport: &mut Transport,
+    endpoint: Endpoint,
+    registry: &Registry<'_>,
+    ap: &Ap,
+    first: Binding,
+    [first_ticket, second_ticket]: [ApRemovalTicket; 2],
+    captured: &wireless_ath12k::dynamic_link::ap_removal::ApProbeCountdowns,
+) -> Test {
+    retire(transport, endpoint, first_ticket)?;
+    let next = setup_vdev(transport, endpoint, 0)?;
+    assert_eq!(next.vdev, first.target.vdev);
+    assert_ne!(next, first.target);
+    let next_snapshot = check(transport.vdev_snapshot(next))?;
+    let replacement = route(
+        registry,
+        ap,
+        Binding {
+            target: next,
+            ..first
+        },
+        &next_snapshot,
+    )?;
+    let replacement_ticket = publish_removal(transport, replacement, 0)?;
+    assert_eq!(
+        transport.ap_probe_removal_count(captured, replacement_ticket),
+        None
+    );
+    assert_eq!(
+        transport.ap_probe_removal_count(captured, first_ticket),
+        None
+    );
+    assert_eq!(
+        transport.ap_probe_removal_count(captured, second_ticket),
+        Some(4)
+    );
+    Ok(())
 }
 
 #[test]
