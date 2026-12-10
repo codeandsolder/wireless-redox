@@ -941,6 +941,13 @@ mod aggregation {
             Some(Error::Protection)
         );
         check(peer.keys_mut().finish_install(operation, Outcome::Accepted))?;
+        // A scope-wide key operation invalidates prior TX epochs, even for
+        // another index. The original owner must explicitly refresh it.
+        assert_eq!(
+            radio.drained_peer(&peer, pause).err(),
+            Some(Error::Protection)
+        );
+        check(peer.select_key(Some(0)))?;
         assert_eq!(
             check(radio.drained_peer(&peer, pause))?.lifetime(),
             peer.lifetime()
