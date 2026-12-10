@@ -402,13 +402,13 @@ impl Layout {
     /// No autonomous firmware lock or callback fence is acquired.
     /// # Errors
     /// A physical register read failed.
-    pub fn observe_scheduler<'a, E>(
+    pub fn observe_scheduler<E>(
         self,
         binding: TsfBinding,
         index: u8,
-        scratch: &'a mut Scratch,
+        scratch: &mut Scratch,
         mut read: impl FnMut(u32) -> Result<u32, E>,
-    ) -> Result<Observation<Sample<'a>>, E> {
+    ) -> Result<Observation<Sample<'_>>, E> {
         if binding.interface.epoch != self.0 {
             return Ok(Observation::ForeignEpoch);
         }
