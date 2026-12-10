@@ -11,7 +11,8 @@ use kernel::{
 use wireless_ath12k::{
     cookie_pool::{self, Slot},
     dp_hw, dp_lmac,
-    platform_lifecycle::{GroupDrained, Quiesced},
+    platform_lifecycle::{GroupDrained, Inventory, Quiesced},
+    ppe_direct_switch,
     release_layout::WAVE7,
     rx_fragment, rx_owner, rx_reinject, rx_route, srng,
     transport::BootIdentity,
@@ -142,6 +143,19 @@ impl RxClaims {
         }
     }
 
+    /// EDMA returns to the same original refill pool as ordinary RX.
+    /// The caller performs mapping cleanup outside this lock.
+    pub(super) fn claim_ppe(
+        &self,
+        completion: ppe_direct_switch::PpeRxReturn,
+    ) -> core::result::Result<rx_owner::PpeReaped<RxPacket>, rx_owner::Error> {
+        self.slots
+            .lock()
+            .as_mut()
+            .ok_or(cookie_pool::Error::Inactive)?
+            .claim_ppe(completion)
+    }
+
     /// The group fence and callback join make taking the pool permanent.
     /// Drain and page recycling run outside the IRQ-save lock.
     fn release(&self, proof: &Quiesced) -> Result {
@@ -210,7 +224,10 @@ impl Rx {
         let claims = RxClaims::new(spt.directory(boot, true)?.clone(), slots)?;
         // SAFETY: caller provides original device and lifetime contract.
         let device = unsafe { streaming::DeviceRef::from_bound(device) };
-        let pool = page_pool::Prepared::new(device.clone(), boot, entries)?;
+        let pool = match spt.ppe_domain()? {
+            Some(domain) => page_pool::Prepared::shared(device.clone(), boot, entries, domain)?,
+            None => page_pool::Prepared::new(device.clone(), boot, entries)?,
+        };
         let scratch = super::completions::vacant(BATCH)?;
         let io = bindings.source(dp_lmac::Kind::Refill, allocation)?;
         Ok(Self {
@@ -257,10 +274,16 @@ impl Rx {
             let mut filled = 0;
             for entry in &mut batch[..count] {
                 match self.pages.allocate() {
-                    Ok(page) => {
-                        *entry = Some(rx_owner::Buffer::new(page.window(), RxPacket::Page(page)));
-                        filled += 1;
-                    }
+                    Ok(page) => match Self::refill_buffer(page) {
+                        Ok(buffer) => {
+                            *entry = Some(buffer);
+                            filled += 1;
+                        }
+                        Err(error) => {
+                            progress.blocked = Some(error);
+                            break;
+                        }
+                    },
                     Err(error) => {
                         progress.blocked = Some(error);
                         break;
@@ -302,6 +325,15 @@ impl Rx {
             }
         }
         Ok(progress)
+    }
+
+    fn refill_buffer(page: page_pool::Page) -> Result<rx_owner::Buffer<RxPacket>> {
+        let shared = page.shared_region()?;
+        let mut buffer = rx_owner::Buffer::new(page.window(), RxPacket::Page(page));
+        if let Some((boot, region)) = shared {
+            buffer.bind_ppe(boot, region).map_err(|_| EINVAL)?;
+        }
+        Ok(buffer)
     }
 
     pub(crate) fn claims(&self) -> &RxClaims {
@@ -372,6 +404,66 @@ impl Rx {
 }
 
 pub(crate) type TxPool<T> = cookie_pool::Pool<T, Slots<T>>;
+
+/// Dedicated EDMA TX allocation from the pre-published PPE directory.
+pub(super) struct PpeTx<T> {
+    pub(super) directory: spt::OwnedDirectory,
+    pub(super) pool: ppe_direct_switch::TxPool<T, Slots<ppe_direct_switch::TxBuffer<T>>>,
+}
+
+impl<T> PpeTx<T> {
+    pub(super) fn new(
+        group: &Inventory,
+        boot: BootIdentity,
+        edma: BootIdentity,
+        layout: cookie_pool::Layout,
+        directory: &spt::OwnedDirectory,
+    ) -> Result<Self> {
+        let first = usize::from(layout.first_page(0).map_err(|_| EINVAL)?);
+        if directory.boot() != boot
+            || directory.pages().len() * usize::from(wireless_ath12k::cookie::SPT_ENTRIES)
+                != layout.slots_per_pool()
+            || directory
+                .pages()
+                .iter()
+                .enumerate()
+                .any(|(index, page)| usize::from(page.page()) != first + index)
+        {
+            return Err(EINVAL);
+        }
+        let pool = ppe_direct_switch::TxPool::new(
+            group,
+            boot,
+            edma,
+            ppe_direct_switch::TxBinding { layout, index: 0 },
+            &mut Some(Slots::new(layout.slots_per_pool())?),
+        )
+        .map_err(|_| EINVAL)?;
+        Ok(Self {
+            directory: directory.clone(),
+            pool,
+        })
+    }
+
+    pub(super) fn retire(
+        &mut self,
+        boot: BootIdentity,
+        layout: cookie_pool::Layout,
+        original: &spt::OwnedDirectory,
+        proof: &GroupDrained<'_>,
+    ) -> Result {
+        if self.directory.boot() != boot || self.directory.pages() != original.pages() {
+            return Err(EINVAL);
+        }
+        self.pool
+            .retire_returned(
+                boot,
+                ppe_direct_switch::TxBinding { layout, index: 0 },
+                proof,
+            )
+            .map_err(|_| EINVAL)
+    }
+}
 
 /// Four native TCL pools from the exact per-radio SPT allocation.
 /// The worker supplies its concrete TX packet/mapping type.

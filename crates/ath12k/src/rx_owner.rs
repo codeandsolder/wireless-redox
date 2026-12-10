@@ -12,6 +12,7 @@ use core::num::NonZeroU16;
 use crate::{
     cookie::Cookie,
     cookie_pool::{self, Identity, Layout, Pool as CookiePool},
+    ppe_direct_switch::{PacketCleaned, PpeRxReturn},
     release_layout::RxManagers,
     reo,
     rx_fragment::{Live, ReplayOwner},
@@ -19,6 +20,7 @@ use crate::{
     rx_route::{Event, Origin, Resolved},
     rx_wire::{self, REFILL_BYTES, Window},
     srng::{self, Slot, Source, SourceIo},
+    srng_hw::DmaRegion,
     transport::BootIdentity,
 };
 
@@ -58,6 +60,7 @@ impl Mapping {
 #[derive(Debug)]
 pub struct Buffer<T> {
     mapping: Mapping,
+    ppe_boot: Option<BootIdentity>,
     owner: T,
 }
 
@@ -66,8 +69,29 @@ impl<T> Buffer<T> {
     pub const fn new(window: Window, owner: T) -> Self {
         Self {
             mapping: Mapping::Refill(window),
+            ppe_boot: None,
             owner,
         }
+    }
+
+    /// Bind an unpublished refill page to the additional EDMA DMA domain.
+    /// The caller must retain both actual mappings and establish their
+    /// shared device-visible data window, including DMA synchronization.
+    ///
+    /// # Errors
+    /// Rejects different address, extent, mapping class or a window
+    /// crossing the 32-bit EDMA address boundary.
+    pub fn bind_ppe(&mut self, edma: BootIdentity, region: DmaRegion) -> Result<(), Error> {
+        if !matches!(self.mapping, Mapping::Refill(_))
+            || region.address() != self.mapping.address()
+            || region.bytes() != self.mapping.mapped_bytes()
+            || region.address() + u64::from(region.bytes()) > 1u64 << 32
+            || self.ppe_boot.is_some_and(|boot| boot != edma)
+        {
+            return Err(Error::WrongMapping);
+        }
+        self.ppe_boot = Some(edma);
+        Ok(())
     }
 
     /// Mapping identity and extent attached to this unpublished owner.
@@ -81,6 +105,16 @@ impl<T> Buffer<T> {
     pub fn into_owner(self) -> T {
         self.owner
     }
+}
+
+// Ordinary completion has already proved its DMA origin. The additional
+// EDMA-domain admission metadata is needed only while the slot is published,
+// not on the host RX packet/continuation hot path. The original owner still
+// retains all actual DMA mappings.
+#[derive(Debug)]
+struct Returned<T> {
+    mapping: Mapping,
+    owner: T,
 }
 
 /// Cookie slot retaining the corresponding RX buffer owner.
@@ -166,7 +200,7 @@ pub struct Reaped<T> {
     identity: Identity,
     origin: Origin,
     event: Event,
-    buffer: Buffer<T>,
+    buffer: Returned<T>,
 }
 
 impl<T> Reaped<T> {
@@ -220,6 +254,38 @@ impl<T> Reaped<T> {
     }
 }
 
+/// Terminal EDMA return of an original shared RX page. No host receive
+/// event or packet metadata is fabricated for hardware-forwarded traffic.
+#[derive(Debug)]
+#[must_use = "recycle the original page and join the EDMA cleanup receipt"]
+pub struct PpeReaped<T> {
+    identity: Identity,
+    completion: PpeRxReturn,
+    buffer: Buffer<T>,
+}
+
+impl<T> PpeReaped<T> {
+    /// Original allocation identity, not the EDMA polling device.
+    #[must_use]
+    pub const fn identity(&self) -> Identity {
+        self.identity
+    }
+
+    /// The original WLAN refill owner, including a partner radio.
+    #[must_use]
+    pub const fn origin(&self) -> Origin {
+        self.completion.origin()
+    }
+
+    /// Recycle the original page and both DMA mappings, with required
+    /// synchronization performed by the adapter. Do not deliver a packet
+    /// to the host data path; EDMA has already forwarded it.
+    pub fn finish(self, recycle: impl FnOnce(Buffer<T>)) -> PacketCleaned {
+        recycle(self.buffer);
+        self.completion.cleaned()
+    }
+}
+
 /// Failed CPU synchronization retaining the completed DMA owner.
 #[derive(Debug)]
 pub struct SyncError<T, E> {
@@ -236,7 +302,7 @@ pub struct CpuBuffer<T> {
     identity: Identity,
     origin: Origin,
     event: Event,
-    buffer: Buffer<T>,
+    buffer: Returned<T>,
 }
 
 impl<T> CpuBuffer<T> {
@@ -532,6 +598,7 @@ impl<T, S: cookie_pool::Storage<Buffer<T>>> Pool<T, S> {
             .ok_or(Stop::Failure(Error::MissingBuffer))?;
         let buffer = Buffer {
             mapping: Mapping::Reinjected(request.window),
+            ppe_boot: None,
             owner,
         };
         let reservation = match self.slots.reserve(buffer) {
@@ -623,6 +690,29 @@ impl<T, S: cookie_pool::Storage<Buffer<T>>> Pool<T, S> {
             identity,
             origin,
             event,
+            buffer: Returned {
+                mapping: buffer.mapping,
+                owner: buffer.owner,
+            },
+        })
+    }
+
+    /// Transfer the exact published shared RX page returned by EDMA.
+    /// No ordinary refill or reinjected owner without the matching
+    /// additional EDMA mapping may be retired by this path.
+    ///
+    /// # Errors
+    /// Rejects a wrong origin, stale cookie or non-shared mapping;
+    /// the original packet remains retained on failure.
+    pub fn claim_ppe(&mut self, completion: PpeRxReturn) -> Result<PpeReaped<T>, Error> {
+        let (identity, buffer) = self.slots.claim_published(
+            completion.origin().boot,
+            completion.cookie(),
+            |buffer| buffer.ppe_boot == Some(completion.edma_boot()),
+        )?;
+        Ok(PpeReaped {
+            identity,
+            completion,
             buffer,
         })
     }

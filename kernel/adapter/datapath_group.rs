@@ -8,6 +8,7 @@
 
 use kernel::{prelude::*, sync::Arc};
 use wireless_ath12k::{
+    cookie_hw::PpeReservation,
     peer,
     platform_lifecycle::{Admission, DevicesDrained, GroupDrained, Inventory, MAX_DEVICES},
     runtime_start, rx_route,
@@ -17,14 +18,26 @@ use wireless_ath12k::{
 use super::{
     completions::Routing,
     datapath::{OriginOwners, Pools},
+    packets,
+    page_pool::{GroupLease, SharedDomain},
     peer_group, spt,
 };
+
+/// The one original provider lease travels with its issued cookie pool.
+/// Its identity survives handoff to the producer until fenced handback.
+struct PpeNode {
+    reservation: PpeReservation,
+    identity: usize,
+    lease: Option<GroupLease>,
+}
 
 pub(super) struct Group {
     inventory: Inventory,
     admission: Arc<Admission>,
     peers: peer_group::Group,
     inputs: [Option<spt::Input>; MAX_DEVICES],
+    ppe: [Option<PpeNode>; MAX_DEVICES],
+    ppe_domain: Option<SharedDomain>,
     cookies: Option<KBox<spt::ArmedGroup>>,
     ready: [Option<peer::Member>; MAX_DEVICES],
     installed: bool,
@@ -55,6 +68,8 @@ impl Group {
                 admission,
                 peers: peers.clone(),
                 inputs: core::array::from_fn(|_| None),
+                ppe: core::array::from_fn(|_| None),
+                ppe_domain: None,
                 cookies: None,
                 ready: [None; MAX_DEVICES],
                 installed: false,
@@ -87,6 +102,102 @@ impl Group {
         self.inventory.device_index(boot).ok_or(EINVAL)
     }
 
+    /// Admit a qualified EDMA node's dedicated TX range before any
+    /// member starts cookie initialization. Never renumber a live group.
+    pub(super) fn reserve_ppe(
+        &mut self,
+        reservation: PpeReservation,
+        lease: &mut Option<GroupLease>,
+    ) -> Result {
+        let index = usize::from(self.index(reservation.boot)?);
+        let owner = lease.as_ref().ok_or(EINVAL)?;
+        if owner.wlan() != reservation.boot {
+            return Err(EINVAL);
+        }
+        let domain = owner.domain();
+        if !self.admission.is_open()
+            || self.inputs.iter().any(Option::is_some)
+            || self.cookies.is_some()
+            || self.ppe[index].is_some()
+        {
+            return Err(EBUSY);
+        }
+        if self
+            .inventory
+            .boots()
+            .iter()
+            .flatten()
+            .any(|boot| boot.device == domain.boot().device)
+            || self
+                .ppe_domain
+                .as_ref()
+                .is_some_and(|previous| !previous.same(domain))
+        {
+            return Err(EINVAL);
+        }
+        if self.ppe_domain.is_none() {
+            self.ppe_domain = Some(domain.clone());
+        }
+        self.ppe[index] = Some(PpeNode {
+            reservation,
+            identity: owner.identity(),
+            lease: lease.take(),
+        });
+        Ok(())
+    }
+
+    /// Move the original node lease and dedicated cookie pool together.
+    /// A caller cannot acquire a producer without its provider retention.
+    pub(super) fn take_ppe<T>(
+        &mut self,
+        boot: BootIdentity,
+    ) -> Result<(packets::PpeTx<T>, GroupLease)> {
+        if !self.installed || !self.admission.is_open() {
+            return Err(EBUSY);
+        }
+        let index = usize::from(self.index(boot)?);
+        let node = self.ppe[index].as_mut().ok_or(ENODEV)?;
+        let cookies = self.cookies.as_deref_mut().ok_or(EINVAL)?;
+        let lease = node.lease.take().ok_or(EBUSY)?;
+        match cookies.take_ppe_tx(boot) {
+            Ok(pool) => Ok((pool, lease)),
+            Err(error) => {
+                // No cookie pool was issued. Restore the exact lease.
+                node.lease = Some(lease);
+                Err(error)
+            }
+        }
+    }
+
+    /// Join the exact retired backend lease and cookie pool together.
+    /// Failure preserves both inputs; no other node can replace them.
+    pub(super) fn return_ppe<T>(
+        &mut self,
+        boot: BootIdentity,
+        returned: &mut Option<packets::PpeTx<T>>,
+        lease: &mut Option<GroupLease>,
+        proof: &GroupDrained<'_>,
+    ) -> Result {
+        if proof.quiesced().inventory() != &self.inventory {
+            return Err(EINVAL);
+        }
+        if self.admission.is_open() {
+            return Err(EBUSY);
+        }
+        let index = usize::from(self.index(boot)?);
+        let node = self.ppe[index].as_mut().ok_or(ENODEV)?;
+        let owner = lease.as_ref().ok_or(EINVAL)?;
+        if node.lease.is_some() || owner.wlan() != boot || owner.identity() != node.identity {
+            return Err(EINVAL);
+        }
+        self.cookies
+            .as_deref_mut()
+            .ok_or(EINVAL)?
+            .return_ppe_tx(boot, returned, proof)?;
+        node.lease = lease.take();
+        Ok(())
+    }
+
     /// The last initialized radio publishes the complete group. All earlier
     /// members return to their worker without blocking on its completion.
     #[inline(never)]
@@ -109,11 +220,33 @@ impl Group {
         for input in self.inputs.iter().flatten() {
             ordered.push(input, GFP_KERNEL)?;
         }
+        let mut ppe = KVec::with_capacity(MAX_DEVICES, GFP_KERNEL)?;
+        for node in self.ppe.iter().flatten() {
+            if node.lease.is_none() {
+                return Err(EINVAL);
+            }
+            ppe.push(node.reservation, GFP_KERNEL)?;
+        }
         // All mappings are retained before any PPT word can become visible.
         let output = KBox::new_uninit(GFP_KERNEL)?;
-        self.cookies = Some(
-            output.write(spt::PreparedGroup::allocate(&self.inventory, ordered.as_slice())?.arm()),
-        );
+        let prepared = spt::PreparedGroup::allocate(
+            &self.inventory,
+            ordered.as_slice(),
+            ppe.as_slice(),
+            self.ppe_domain.as_ref(),
+        )?;
+        // The supplier hold is irreversible before any armed group owner
+        // can survive a failed publication. Its private Drop path is no
+        // longer available, even if the first PPT write fails.
+        for lease in self
+            .ppe
+            .iter_mut()
+            .flatten()
+            .filter_map(|node| node.lease.as_mut())
+        {
+            lease.arm();
+        }
+        self.cookies = Some(output.write(prepared.arm()));
         self.cookies.as_mut().ok_or(EINVAL)?.program()
     }
 
@@ -249,9 +382,30 @@ impl Group {
         self.admission.drained()
     }
 
+    /// Join each original PPE producer before group RX owners can drain.
+    pub(super) fn accept_ppe_fence(
+        &mut self,
+        receipt: &mut Option<wireless_ath12k::ppe_direct_switch::GroupFence>,
+    ) -> Result {
+        if self.admission.is_open() || !self.admission.drained() {
+            return Err(EBUSY);
+        }
+        self.cookies
+            .as_deref_mut()
+            .ok_or(EINVAL)?
+            .accept_ppe_fence(receipt)
+    }
+
     pub(super) fn drain(&mut self, proof: &DevicesDrained<'_>) -> Result {
         if proof.quiesced().inventory() != &self.inventory {
             return Err(EINVAL);
+        }
+        if self
+            .cookies
+            .as_ref()
+            .is_some_and(|cookies| !cookies.ppe_fenced())
+        {
+            return Err(EBUSY);
         }
         if let Some(pools) = &self.pools {
             pools.drain(proof)?;
@@ -265,6 +419,16 @@ impl Group {
     pub(super) fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
         if proof.quiesced().inventory() != &self.inventory {
             return Err(EINVAL);
+        }
+        // A missing PPE handback must block release of every shared DMA
+        // allocation, not only the cookie tables at the end of release.
+        if self
+            .cookies
+            .as_ref()
+            .is_some_and(|cookies| !cookies.ppe_joined())
+            || self.ppe.iter().flatten().any(|node| node.lease.is_none())
+        {
+            return Err(EBUSY);
         }
         if let Some(pools) = &self.pools {
             pools.release(proof)?;
@@ -280,6 +444,20 @@ impl Group {
         }
         self.cookies = None;
         self.inputs = core::array::from_fn(|_| None);
+        // Every original pool and immutable SPT mapping has retired.
+        // A provider error retains the exact lease for retry, never
+        // allowing devres to silently free a still-owned node.
+        for slot in &mut self.ppe {
+            if let Some(node) = slot.as_mut() {
+                let lease = node.lease.as_mut().ok_or(EINVAL)?;
+                // SAFETY: the matching group proof and the joined PPE
+                // cookie owners above cover all producers and callbacks;
+                // all packet pools and SPT mappings have been released.
+                unsafe { lease.release(proof) }?;
+                *slot = None;
+            }
+        }
+        self.ppe_domain = None;
         self.installed = false;
         Ok(())
     }

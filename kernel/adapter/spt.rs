@@ -7,12 +7,16 @@
 //! entire group is fenced. DMA API bounce mappings also see the same immutable
 //! contents; the adapter never assumes equal DMA addresses between devices.
 
-use super::{ce::CookieCmem, platform_resources, streaming::DeviceRef};
+use super::{
+    ce::CookieCmem, packets, page_pool::SharedDomain, platform_resources, streaming::DeviceRef,
+};
 use core::{mem::ManuallyDrop, ptr::NonNull};
 use kernel::{prelude::*, sync::Arc};
 use wireless_ath12k::{
-    cookie::{ConversionPage, Directory, DirectoryHandle},
-    cookie_hw::{self, DeviceLayout, GroupLayout, MappedPage, Member, Page, SPT_BYTES},
+    cookie::{ConversionPage, Directory, DirectoryHandle, SPT_ENTRIES},
+    cookie_hw::{
+        self, DeviceLayout, GroupLayout, MappedPage, Member, Page, PpeReservation, SPT_BYTES,
+    },
     dp_hw::{self, Cmem},
     platform_lifecycle::{GroupDrained, Inventory},
     qmi_host::MAX_CHIPS,
@@ -202,6 +206,9 @@ struct MemberStorage {
     backing: KVVec<Backing>,
     pages: KVVec<Page>,
     tx: OwnedDirectory,
+    ppe_tx: Option<OwnedDirectory>,
+    ppe_issued: bool,
+    ppe_fenced: bool,
     rx: OwnedDirectory,
 }
 
@@ -219,7 +226,11 @@ impl MemberStorage {
         let mut backing = KVVec::with_capacity(count, GFP_KERNEL)?;
         let mut pages = KVVec::with_capacity(count, GFP_KERNEL)?;
         let tx_count = usize::from(layout.tx_pages());
-        let mut tx = KVVec::with_capacity(tx_count, GFP_KERNEL)?;
+        let ppe_count = layout.ppe_tx.map_or(0, |layout| {
+            layout.slots_per_pool() / usize::from(SPT_ENTRIES)
+        });
+        let mut tx = KVVec::with_capacity(tx_count - ppe_count, GFP_KERNEL)?;
+        let mut ppe_tx = KVVec::with_capacity(ppe_count, GFP_KERNEL)?;
         let mut rx = KVVec::with_capacity(count - tx_count, GFP_KERNEL)?;
         for index in 0..layout.pages() {
             let owner = group
@@ -233,6 +244,8 @@ impl MemberStorage {
             pages.push(meta, GFP_KERNEL)?;
             if layout.is_rx(index) {
                 rx.push(meta.conversion, GFP_KERNEL)?;
+            } else if layout.is_ppe_tx(index) {
+                ppe_tx.push(meta.conversion, GFP_KERNEL)?;
             } else {
                 tx.push(meta.conversion, GFP_KERNEL)?;
             }
@@ -245,6 +258,13 @@ impl MemberStorage {
             backing,
             pages,
             tx: OwnedDirectory::new(layout.boot, tx)?,
+            ppe_tx: if layout.ppe_tx.is_some() {
+                Some(OwnedDirectory::new(layout.boot, ppe_tx)?)
+            } else {
+                None
+            },
+            ppe_issued: false,
+            ppe_fenced: false,
             rx: OwnedDirectory::new(layout.boot, rx)?,
         })
     }
@@ -267,13 +287,22 @@ pub(crate) struct PreparedGroup {
     physical: Inventory,
     layout: GroupLayout,
     members: KVVec<MemberStorage>,
+    ppe_domain: Option<SharedDomain>,
 }
 
 impl PreparedGroup {
     /// All input members retain their original exclusive platform binding,
     /// whose acquisition contract covers DMA views through group recovery.
-    pub(super) fn allocate(physical: &Inventory, input: &[&Input]) -> Result<Self> {
-        if input.len() != physical.boots().iter().flatten().count() || input.len() > MAX_CHIPS {
+    pub(super) fn allocate(
+        physical: &Inventory,
+        input: &[&Input],
+        ppe: &[PpeReservation],
+        ppe_domain: Option<&SharedDomain>,
+    ) -> Result<Self> {
+        if input.len() != physical.boots().iter().flatten().count()
+            || input.len() > MAX_CHIPS
+            || ppe.is_empty() != ppe_domain.is_none()
+        {
             return Err(EINVAL);
         }
         let mut inventory = KVec::with_capacity(input.len(), GFP_KERNEL)?;
@@ -286,14 +315,16 @@ impl PreparedGroup {
                 .find(|item| item.boot() == *boot)
                 .ok_or(EINVAL)?;
             let device = item.resources.with(|armed| Ok(armed.device().clone()))?;
-            if devices.iter().any(|other| other.raw() == device.raw()) {
+            if devices.iter().any(|other| other.raw() == device.raw())
+                || ppe_domain.is_some_and(|domain| domain.raw() == device.raw())
+            {
                 return Err(EINVAL);
             }
             devices.push(device, GFP_KERNEL)?;
             ordered.push(item, GFP_KERNEL)?;
             inventory.push(item.member, GFP_KERNEL)?;
         }
-        let layout = GroupLayout::new(inventory.as_slice()).map_err(|_| EINVAL)?;
+        let layout = GroupLayout::with_ppe(inventory.as_slice(), ppe).map_err(|_| EINVAL)?;
         let mut members = KVVec::with_capacity(input.len(), GFP_KERNEL)?;
         for (member, item) in layout.members().zip(ordered.iter()) {
             members.push(
@@ -311,6 +342,7 @@ impl PreparedGroup {
             physical: *physical,
             layout,
             members,
+            ppe_domain: ppe_domain.cloned(),
         };
         {
             let tables = group.tables()?;
@@ -377,6 +409,11 @@ impl ArmedGroup {
         self.programmed.as_ref().ok_or(EINVAL)
     }
 
+    pub(super) fn ppe_domain(&self) -> Result<Option<&SharedDomain>> {
+        self.programmed()?;
+        Ok(self.storage.as_ref().ok_or(EINVAL)?.ppe_domain.as_ref())
+    }
+
     pub(crate) fn directory(&self, boot: BootIdentity, rx: bool) -> Result<&OwnedDirectory> {
         self.programmed()?;
         Ok(self
@@ -388,6 +425,66 @@ impl ArmedGroup {
             .find(|member| member.layout.boot == boot)
             .ok_or(EINVAL)?
             .directory(rx))
+    }
+
+    /// Issue the dedicated PPE pool once from the already programmed
+    /// directory. A failed allocation leaves the issuance authority intact.
+    /// A scoped EDMA restart must retain and reuse the issued pool.
+    pub(super) fn take_ppe_tx<T>(&mut self, boot: BootIdentity) -> Result<packets::PpeTx<T>> {
+        self.programmed()?;
+        let storage = self.storage.as_mut().ok_or(EINVAL)?;
+        let edma = storage.ppe_domain.as_ref().ok_or(EINVAL)?.boot();
+        let physical = storage.physical;
+        let member = storage
+            .members
+            .iter_mut()
+            .find(|member| member.layout.boot == boot)
+            .ok_or(EINVAL)?;
+        let layout = member.layout.ppe_tx.ok_or(ENODEV)?;
+        if member.ppe_issued {
+            return Err(EBUSY);
+        }
+        let pool = packets::PpeTx::new(
+            &physical,
+            boot,
+            edma,
+            layout,
+            member.ppe_tx.as_ref().ok_or(EINVAL)?,
+        )?;
+        member.ppe_issued = true;
+        member.ppe_fenced = false;
+        Ok(pool)
+    }
+
+    /// Join the issued pool only after its original backend has retired
+    /// and the full group drain proof exists. Keep both mappings and the
+    /// issuance obligation on failure.
+    pub(super) fn return_ppe_tx<T>(
+        &mut self,
+        boot: BootIdentity,
+        returned: &mut Option<packets::PpeTx<T>>,
+        proof: &GroupDrained<'_>,
+    ) -> Result {
+        let storage = self.storage.as_mut().ok_or(EINVAL)?;
+        if &storage.physical != proof.quiesced().inventory() {
+            return Err(EINVAL);
+        }
+        let member = storage
+            .members
+            .iter_mut()
+            .find(|member| member.layout.boot == boot)
+            .ok_or(EINVAL)?;
+        if !member.ppe_issued || !member.ppe_fenced {
+            return Err(EINVAL);
+        }
+        let original = member.ppe_tx.as_ref().ok_or(EINVAL)?;
+        let layout = member.layout.ppe_tx.ok_or(EINVAL)?;
+        let pool = returned.as_mut().ok_or(EINVAL)?;
+        pool.retire(boot, layout, original, proof)?;
+        drop(returned.take());
+        member.ppe_tx = None;
+        member.ppe_issued = false;
+        Ok(())
     }
 
     /// Construct the shared immutable routing index from the original
@@ -414,12 +511,64 @@ impl ArmedGroup {
         Ok(output.write(group).into())
     }
 
+    /// Join the actual permanently fenced PPE node before any shared RX
+    /// mapping can be retired. A never-issued pool cannot expose a node.
+    pub(super) fn accept_ppe_fence(
+        &mut self,
+        receipt: &mut Option<wireless_ath12k::ppe_direct_switch::GroupFence>,
+    ) -> Result {
+        let fence = receipt.as_ref().ok_or(EINVAL)?;
+        let storage = self.storage.as_mut().ok_or(EINVAL)?;
+        if fence.inventory() != &storage.physical
+            || !storage
+                .ppe_domain
+                .as_ref()
+                .is_some_and(|domain| domain.boot() == fence.edma())
+        {
+            return Err(EINVAL);
+        }
+        let member = storage
+            .members
+            .iter_mut()
+            .find(|member| member.layout.boot == fence.boot())
+            .ok_or(EINVAL)?;
+        let layout = member.layout.ppe_tx.ok_or(EINVAL)?;
+        if !member.ppe_issued
+            || member.ppe_fenced
+            || fence.binding()
+                != (wireless_ath12k::ppe_direct_switch::TxBinding { layout, index: 0 })
+        {
+            return Err(EINVAL);
+        }
+        member.ppe_fenced = true;
+        *receipt = None;
+        Ok(())
+    }
+
+    pub(super) fn ppe_fenced(&self) -> bool {
+        self.storage.as_ref().is_none_or(|storage| {
+            storage
+                .members
+                .iter()
+                .all(|member| !member.ppe_issued || member.ppe_fenced)
+        })
+    }
+
+    pub(super) fn ppe_joined(&self) -> bool {
+        self.storage
+            .as_ref()
+            .is_none_or(|storage| storage.members.iter().all(|member| !member.ppe_issued))
+    }
+
     /// A partial fence must not unmap even a single partner view. Call in
     /// resource release after all group packet/command owners are drained.
     pub(crate) fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
         if let Some(storage) = &self.storage {
             if &storage.physical != proof.quiesced().inventory() {
                 return Err(EINVAL);
+            }
+            if storage.members.iter().any(|member| member.ppe_issued) {
+                return Err(EBUSY);
             }
         }
         if let Some(programmed) = &mut self.programmed {
