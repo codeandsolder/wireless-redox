@@ -23,7 +23,11 @@ OBJECT_SHA = {
     "qmi.o": "ecbd37d9ce36ab29da3dbc93fdd30e06b33a1d8e0891851b6c9f4143226b4252",
     "ahb.o": "46adc98b58c61776228180601cc2440f2786c8641c2e183ba902f3c99728ddea",
 }
-NEW_IMPORTS = {"ktime_get_with_offset", "of_machine_compatible_match", "timer_shutdown_sync"}
+NEW_IMPORTS = {
+    "ktime_get_with_offset", "of_machine_compatible_match", "timer_shutdown_sync",
+    # Concurrent diagnostic sampler: rescheduling and online CPU selection.
+    "__cond_resched", "nr_cpu_ids",
+}
 
 
 def sha(path):
@@ -106,6 +110,12 @@ def main():
     # Keep local function names for the private qualification trace.
     run([objcopy, "--strip-debug", str(tree / MODULE / "ath12k.ko"), str(candidate)])
 
+    verify_candidate(stock, candidate, kernel)
+
+
+def verify_candidate(stock, candidate, kernel):
+    require(sha(stock) == STOCK_SHA, "wrong stock module")
+    require(sha(kernel / "Module.symvers") == SYMVERS_SHA, "wrong stock kernel")
     added = symbols(candidate, "-u") - symbols(stock, "-u")
     require(added == NEW_IMPORTS, f"unexpected added imports: {sorted(added)}")
     require(
@@ -119,6 +129,8 @@ def main():
             == output(["modinfo", "-F", field, str(stock)]),
             f"module {field} changed",
         )
+    exports = {line.split()[1] for line in (kernel / "Module.symvers").read_text().splitlines() if line}
+    require(added <= exports, f"missing kernel exports: {sorted(added - exports)}")
     print("CANDIDATE", sha(candidate), str(candidate), flush=True)
 
 
