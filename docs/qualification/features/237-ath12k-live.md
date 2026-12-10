@@ -135,3 +135,18 @@ receipts remain the responsibility of the shared authority.
 6 VDEV); new integration tests drive real peer retirement and replacement,
 two boots sharing a numeric VDEV, and zero-countdown retirement controls.
 Pinned nightly, offline/locked, managed sccache. No physical acceptance.
+
+## Complete management event retention (2026-12-10)
+
+The validated management receive owner now retains the entire WMI payload
+extent alongside the exact unpadded MPDU. The HTC ingress event carries
+both extents into the returned CPU owner. This preserves nested link-removal
+TLVs after frame padding without mixing the PHY frame with WMI metadata
+or the HTC trailer. The eventual management consumer must parse the
+ancillary metadata using the original boot and retained association owner.
+
+The management ingress regression passed using a 99-byte MPDU, one byte
+of padding and the nested countdown TLV. The complete 31-test owner/wire
+suite passed again. Strict Clippy passed for ce_owner, dynamic_link,
+dynamic_link_integration, peer and vdev, followed by another successful
+targeted management test after extracting its event conversion.

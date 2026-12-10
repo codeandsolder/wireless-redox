@@ -290,7 +290,13 @@ fn management_revocation_timeout_and_fenced_retirement() -> Result<(), String> {
     Ok(())
 }
 
-fn rx(endpoint: Endpoint, pdev: u32, status: u32, frame: &[u8]) -> Result<Vec<u8>, String> {
+fn rx(
+    endpoint: Endpoint,
+    pdev: u32,
+    status: u32,
+    frame: &[u8],
+    ancillary: &[u8],
+) -> Result<Vec<u8>, String> {
     let mut payload = MessageId::MGMT_RX.get().to_le_bytes().to_vec();
     payload.extend_from_slice(&(u32::from(Tag::MGMT_RX_HEADER.0) << 16 | 0x44).to_le_bytes());
     let length = check(u32::try_from(frame.len()))?;
@@ -323,6 +329,7 @@ fn rx(endpoint: Endpoint, pdev: u32, status: u32, frame: &[u8]) -> Result<Vec<u8
         payload.len() + (frame.len().next_multiple_of(4) - frame.len()),
         0,
     );
+    payload.extend_from_slice(ancillary);
     wmi_fixture::htc_event(endpoint, &payload)
 }
 
@@ -330,7 +337,15 @@ fn rx(endpoint: Endpoint, pdev: u32, status: u32, frame: &[u8]) -> Result<Vec<u8
 fn management_rx_routes_exact_unadmitted_frame_and_status() -> Result<(), String> {
     let (mut transport, endpoint, vif) = runtime()?;
     let frame = action();
-    let bytes = rx(endpoint, vif.radio.firmware_pdev, 0x10, &frame)?;
+    // Exact nested WMI removal metadata following the padded frame.
+    let ancillary = [8, 0, 0x12, 0, 4, 0, 0x61, 4, 7, 5, 3, 0];
+    let bytes = rx(
+        endpoint,
+        vif.radio.firmware_pdev,
+        0x10,
+        &frame[..99],
+        &ancillary,
+    )?;
     let event = check(transport.receive(PIPE.boot, 2, &bytes, None))?;
     let Inbound::ManagementRx {
         radio, received, ..
@@ -339,17 +354,30 @@ fn management_rx_routes_exact_unadmitted_frame_and_status() -> Result<(), String
         return Err("wrong event".into());
     };
     assert_eq!(radio, vif.radio);
-    assert_eq!(received.bytes(), &frame);
+    assert_eq!(received.bytes(), &frame[..99]);
     assert_eq!(
         received.bytes(),
-        &bytes[8 + received.offset()..8 + received.offset() + frame.len()]
+        &bytes[8 + received.offset()..8 + received.offset() + 99]
+    );
+    let payload = &bytes[8..8 + received.payload_len()];
+    assert_eq!(&payload[payload.len() - ancillary.len()..], &ancillary);
+    let records = check(wireless_ath12k::dynamic_link::MgmtCountdowns::parse(check(
+        wireless_ath12k::wmi::Message::parse(payload),
+    )?))?;
+    assert_eq!(
+        records.entries().collect::<Vec<_>>(),
+        [wireless_ath12k::dynamic_link::MgmtCountdown {
+            vdev: 7,
+            hardware_link: 5,
+            count: 3,
+        }]
     );
     assert!(received.metadata().status.michael_failed());
     assert_eq!(
         transport.receive(
             PIPE.boot,
             2,
-            &rx(endpoint, vif.radio.firmware_pdev, 1, &frame)?,
+            &rx(endpoint, vif.radio.firmware_pdev, 1, &frame, &[])?,
             None
         ),
         Err(transport::Error::ManagementRx(
@@ -360,7 +388,13 @@ fn management_rx_routes_exact_unadmitted_frame_and_status() -> Result<(), String
         transport.receive(
             PIPE.boot,
             2,
-            &rx(endpoint, vif.radio.firmware_pdev.wrapping_add(1), 0, &frame)?,
+            &rx(
+                endpoint,
+                vif.radio.firmware_pdev.wrapping_add(1),
+                0,
+                &frame,
+                &[]
+            )?,
             None
         ),
         Err(transport::Error::ManagementRx(wmi_mgmt::Error::WrongRadio))
@@ -371,7 +405,7 @@ fn management_rx_routes_exact_unadmitted_frame_and_status() -> Result<(), String
         transport.receive(
             PIPE.boot,
             2,
-            &rx(endpoint, vif.radio.firmware_pdev, 0, &data)?,
+            &rx(endpoint, vif.radio.firmware_pdev, 0, &data, &[])?,
             None
         ),
         Err(transport::Error::ManagementRx(

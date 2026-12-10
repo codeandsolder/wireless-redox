@@ -139,6 +139,8 @@ pub enum Event {
         radio: transport::Radio,
         /// Firmware PHY and security status metadata.
         metadata: wmi_mgmt::Metadata,
+        /// Entire validated WMI event, including ancillary metadata.
+        payload: Extent,
         /// Exact MPDU inside the returned CPU owner.
         frame: Extent,
         /// Transmit pipe to poll after dispatch.
@@ -234,15 +236,7 @@ impl Event {
                 radio,
                 received,
                 poll_tx_pipe,
-            } => Self::ManagementRx {
-                radio,
-                metadata: received.metadata(),
-                frame: Extent {
-                    start: 8 + received.offset(),
-                    len: received.bytes().len(),
-                },
-                poll_tx_pipe,
-            },
+            } => Self::from_management_rx(radio, received, poll_tx_pipe),
             Inbound::ManagementTx {
                 completion,
                 poll_tx_pipe,
@@ -277,6 +271,26 @@ impl Event {
             }),
             Inbound::Control(control) => Self::from_control(control),
             Inbound::Discard => Self::Discard,
+        }
+    }
+
+    const fn from_management_rx(
+        radio: transport::Radio,
+        received: wmi_mgmt::Received<'_>,
+        poll_tx_pipe: u8,
+    ) -> Self {
+        Self::ManagementRx {
+            radio,
+            metadata: received.metadata(),
+            payload: Extent {
+                start: 8,
+                len: received.payload_len(),
+            },
+            frame: Extent {
+                start: 8 + received.offset(),
+                len: received.bytes().len(),
+            },
+            poll_tx_pipe,
         }
     }
 
