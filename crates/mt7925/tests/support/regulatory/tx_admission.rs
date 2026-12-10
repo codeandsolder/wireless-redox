@@ -23,12 +23,16 @@ use wireless_mt7925::{
 const LOCAL: [u8; 6] = [2, 0, 0, 0, 0, 1];
 const REMOTE: [u8; 6] = [2, 0, 0, 0, 0, 2];
 const PEER: NonZeroU64 = NonZeroU64::MIN;
-const CHANNELS: [HostChannel<'static>; 5] = [
+const CHANNELS: [HostChannel<'static>; 9] = [
     host(Band::Ghz5, 36, 36),
     host(Band::Ghz5, 40, 36),
     host(Band::Ghz5, 44, 36),
     host(Band::Ghz5, 48, 36),
     host(Band::Ghz2, 1, 30),
+    host(Band::Ghz6, 1, 18),
+    host(Band::Ghz6, 5, 16),
+    host(Band::Ghz6, 9, 20),
+    host(Band::Ghz6, 13, 22),
 ];
 const HOME: ChannelContext = channel(Band::Ghz5, 36, 36, Bandwidth::Mhz20);
 const OTHER: ChannelContext = channel(Band::Ghz5, 40, 40, Bandwidth::Mhz20);
@@ -104,7 +108,11 @@ fn install_interface(
             },
             beacon_interval: 100,
             dtim_period: 2,
-            phy_mode: [0x81, 4],
+            phy_mode: if channel.control.band == Band::Ghz6 {
+                [0, 9]
+            } else {
+                [0x81, 4]
+            },
             non_ht_phy: 1,
         },
     ))?;
@@ -160,10 +168,8 @@ fn install_peer(
             role: Role::Station,
             four_address: false,
             direct_link_peer: false,
-            port: wireless_mac80211::rx_data::Port {
-                authorized: true,
-                protocol: 0x888e,
-            },
+            admission: wireless_mac80211::mlme::Admission::Data,
+            protocol: 0x888e,
             cleartext: Cleartext::Allowed,
             offload: Offload {
                 translation: true,
@@ -379,7 +385,12 @@ fn controlled_port_and_exact_key_identity() -> Result<(), String> {
         key: None,
         grants: &grants,
     };
-    peer.policy.port.authorized = false;
+    peer.policy.admission = wireless_mac80211::mlme::Admission::Closed;
+    assert_eq!(
+        admit(&registry, &rf, intent, &EAPOL, &[peer]),
+        Err(Error::Port)
+    );
+    peer.policy.admission = wireless_mac80211::mlme::Admission::ControlPort;
     assert_eq!(
         admit(&registry, &rf, intent, &DATA, &[peer]),
         Err(Error::Port)
@@ -387,14 +398,14 @@ fn controlled_port_and_exact_key_identity() -> Result<(), String> {
     check(admit(&registry, &rf, intent, &EAPOL, &[peer]))?;
     let mut custom = EAPOL;
     custom[12..14].copy_from_slice(&0x88b5_u16.to_be_bytes());
-    peer.policy.port.protocol = 0x88b5;
+    peer.policy.protocol = 0x88b5;
     assert_eq!(
         admit(&registry, &rf, intent, &EAPOL, &[peer]),
         Err(Error::Port)
     );
     check(admit(&registry, &rf, intent, &custom, &[peer]))?;
-    peer.policy.port.protocol = 0x888e;
-    peer.policy.port.authorized = true;
+    peer.policy.protocol = 0x888e;
+    peer.policy.admission = wireless_mac80211::mlme::Admission::Data;
     peer.policy.cleartext = Cleartext::ControlPortOnly;
     assert_eq!(
         admit(&registry, &rf, intent, &DATA, &[peer]),
@@ -691,7 +702,7 @@ fn fixed_rates_require_primary_channel_and_known_table_entry() -> Result<(), Str
         },
     ))?;
     assert_eq!(seen, [(HOME, Phy::Ofdm)]);
-    for rate in [14, 26] {
+    for rate in [14, 27] {
         let link = req.link.as_mut().ok_or("missing descriptor link")?;
         link.basic_rate = rate;
         assert_eq!(
@@ -851,5 +862,113 @@ fn autonomous_rate_fallback_requires_every_primary_aligned_waveform() -> Result<
             Err(Error::Radio)
         );
     }
+    Ok(())
+}
+
+#[test]
+fn six_ghz_management_uses_actual_fixed_he_rate_and_all_possible_widths() -> Result<(), String> {
+    let rf = radio()?;
+    let mut registry = Registry::new(EPOCH);
+    let interface = check(registry.reserve_interface())?;
+    let wide = channel(Band::Ghz6, 1, 7, Bandwidth::Mhz80);
+    install_interface(
+        &mut registry,
+        interface,
+        0,
+        None,
+        wide,
+        Connection::InfrastructureStation,
+    )?;
+    let mut peer = install_peer(&mut registry, interface, 0)?;
+    peer.policy.admission = wireless_mac80211::mlme::Admission::Closed;
+    let bss = check(registry.tx_bss_ref(interface))?.ok_or("no acknowledged BSS")?;
+    let link = check(mac_tx::Link::management(
+        bss,
+        control::PeerPhy {
+            band: Band::Ghz6,
+            modes: 0xc8,
+            basic_rates: 0x15,
+            ampdu_exponent: 3,
+            ampdu_density: 0,
+        },
+    ))?;
+    assert_eq!(link.basic_rate, 26);
+    assert_eq!(link.own_mac, bss.selectors.own_mac);
+    let mut req = request(peer, false);
+    req.link = Some(link);
+    req.format = Format::Native;
+    req.queue = Queue::Alternate;
+    let mut bytes = [0; 30];
+    bytes[..2].copy_from_slice(&[0xb0, 0]);
+    bytes[4..10].copy_from_slice(&REMOTE);
+    bytes[10..16].copy_from_slice(&LOCAL);
+    bytes[16..22].copy_from_slice(&REMOTE);
+    bytes[26..28].copy_from_slice(&1u16.to_le_bytes());
+    let grants = [Grant {
+        interface,
+        usage: Usage::Client(Client::Lpi),
+    }];
+    let mut seen = Vec::new();
+    let mut authorize = |req, refused| {
+        tx_admission::authorize(
+            &registry,
+            &rf.0,
+            Intent {
+                station: peer.link.station,
+                request: req,
+                key: None,
+                grants: &grants,
+            },
+            Span::linear(&bytes),
+            |_| Some(OwnerContext::Peer(peer)),
+            |w| {
+                seen.push((w.channel, w.phy));
+                if refused == Some(w.channel.width) {
+                    return Err(wireless_mt7925::regulatory::Error::State);
+                }
+                rf.0.permit(&rf.1, w.channel, w.usage, w.phy)
+            },
+        )
+    };
+    check(authorize(req, None))?;
+    assert_eq!(authorize(req, Some(Bandwidth::Mhz40)), Err(Error::Radio));
+    let mut legacy = link;
+    legacy.basic_rate = 18;
+    req.link = Some(legacy);
+    assert_eq!(authorize(req, None), Err(Error::Radio));
+    assert_eq!(
+        &seen[..3],
+        &[
+            (wide, Phy::He),
+            (channel(Band::Ghz6, 1, 3, Bandwidth::Mhz40), Phy::He),
+            (channel(Band::Ghz6, 1, 1, Bandwidth::Mhz20), Phy::He),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn reservation_plan_covers_legacy_and_wide_fallback_on_mixed_phy_bss() -> Result<(), String> {
+    let wide = channel(Band::Ghz2, 1, 3, Bandwidth::Mhz40);
+    let modes = [2 | 4 | 64, 2];
+    let actual = check(tx_admission::required_waveforms(wide, modes, None))?
+        .map(|(geometry, phy)| (geometry.center.number, geometry.width, phy))
+        .collect::<Vec<_>>();
+    let mut expected = vec![(1, Bandwidth::Mhz20, Phy::Cck)];
+    for phy in [Phy::Ofdm, Phy::He, Phy::Eht] {
+        expected.extend([(3, Bandwidth::Mhz40, phy), (1, Bandwidth::Mhz20, phy)]);
+    }
+    assert_eq!(actual, expected);
+    let fixed =
+        wireless_mt7925::legacy::management_slot(Band::Ghz2, 1).ok_or("missing basic rate")?;
+    let actual =
+        check(tx_admission::required_waveforms(wide, modes, Some(fixed)))?.collect::<Vec<_>>();
+    assert_eq!(
+        actual,
+        [(channel(Band::Ghz2, 1, 1, Bandwidth::Mhz20), Phy::Cck)]
+    );
+    let invalid = channel(Band::Ghz2, 1, 3, Bandwidth::Mhz80);
+    assert!(tx_admission::required_waveforms(invalid, modes, None).is_err());
+    assert!(tx_admission::required_waveforms(wide, [0, 0], None).is_err());
     Ok(())
 }

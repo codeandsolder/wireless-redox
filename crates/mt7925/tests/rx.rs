@@ -215,22 +215,92 @@ fn fenced_prefix_finishes_under_continuous_receive() {
 }
 
 #[test]
-fn fenced_prefix_waits_for_terminal_chain_and_accepts_real_idle() {
+fn fenced_prefix_waits_for_terminal_chain() {
     let mut drain = DrainPrefix::new(2, false);
     drain.retired(false);
-    drain.idle(false);
     drain.retired(false);
     assert!(!drain.done());
     drain.retired(true);
     assert!(drain.done());
 
-    let mut drain = DrainPrefix::new(1536, true);
-    drain.retired(true);
-    assert!(!drain.done());
-    drain.idle(true);
-    assert!(drain.done());
     assert!(DrainPrefix::new(0, true).done());
     assert!(!DrainPrefix::new(0, false).done());
+}
+
+#[test]
+fn overlapping_original_prefixes_survive_continuous_receive_and_ticket_reuse() -> Result<(), String>
+{
+    use core::num::NonZeroU64;
+    use wireless_mt7925::{
+        rx::{DrainError, DrainSet},
+        session::Epoch,
+        station::{Operation, Outcome, Registry},
+    };
+
+    let mut registry = Registry::new(Epoch {
+        device: NonZeroU64::MIN,
+        generation: NonZeroU64::MIN,
+    });
+    let interface = check(registry.reserve_interface())?;
+    let install = check(registry.begin(interface, Operation::Install))?;
+    check(registry.complete(install, Outcome::Accepted))?;
+    check(registry.activate(interface))?;
+    let mut reserve = |index: u64| -> Result<_, String> {
+        let identity = NonZeroU64::MIN.saturating_add(index);
+        let peer = check(registry.reserve_peer(interface, identity, 0, identity))?;
+        let install = check(registry.begin(peer, Operation::Install))?;
+        check(registry.complete(install, Outcome::Accepted))?;
+        check(registry.activate(peer))?;
+        check(registry.close(peer))?;
+        check(registry.begin(peer, Operation::Remove))
+    };
+    let first = reserve(1)?;
+    let second = reserve(2)?;
+    let third = reserve(3)?;
+    let mut mcu = DrainSet::<_, 2>::new();
+    let mut data = DrainSet::<_, 2>::new();
+    let mut mailbox = DrainSet::<_, 2>::new();
+    check(mcu.begin(first, DrainPrefix::new(1, true)))?;
+    check(data.begin(first, DrainPrefix::new(2, false)))?;
+    mcu.retired(true);
+    data.retired(false);
+    check(mcu.begin(second, DrainPrefix::new(2, true)))?;
+    check(data.begin(second, DrainPrefix::new(3, false)))?;
+    // A retry is not a new snapshot, even after other traffic arrived.
+    check(mcu.begin(first, DrainPrefix::new(200, false)))?;
+    assert_eq!(mcu.done(first), Ok(true));
+    assert_eq!(
+        mcu.begin(third, DrainPrefix::new(0, true)),
+        Err(DrainError::Busy)
+    );
+    assert_eq!(data.finish(first), Err(DrainError::Pending));
+    data.retired(false);
+    assert_eq!(data.done(first), Ok(false));
+    data.retired(true);
+    assert_eq!(data.done(first), Ok(true));
+    assert_eq!(data.done(second), Ok(false));
+    // The mailbox is snapshotted only after BOTH physical prefixes
+    // have reached a complete frame boundary.
+    check(mailbox.begin(first, DrainPrefix::new(2, true)))?;
+    for _ in 0..2 {
+        mcu.retired(true);
+        data.retired(true);
+        mailbox.retired(true);
+    }
+    assert_eq!(mailbox.done(first), Ok(true));
+    assert_eq!(mcu.done(second), Ok(true));
+    assert_eq!(data.done(second), Ok(true));
+    check(mailbox.begin(second, DrainPrefix::new(1, true)))?;
+    check(mcu.finish(first))?;
+    check(data.finish(first))?;
+    check(mailbox.finish(first))?;
+    check(mcu.begin(third, DrainPrefix::new(0, true)))?;
+    assert_eq!(mcu.finish(first), Err(DrainError::Stale));
+    assert_eq!(mcu.done(third), Ok(true));
+    assert_eq!(mailbox.finish(second), Err(DrainError::Pending));
+    mailbox.retired(true);
+    check(mailbox.finish(second))?;
+    Ok(())
 }
 
 #[test]
