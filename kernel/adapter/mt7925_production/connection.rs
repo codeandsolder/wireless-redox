@@ -1009,23 +1009,7 @@ where
         self.port
             .with_live(|mut live| {
                 let (mut config, proofs, permit) =
-                    self.core.live(self.wiphy, |frontend, registry| {
-                        let device = (self.project)(frontend)?;
-                        let now = crate::mt7925::monotonic_ms();
-                        let (config, evidence) =
-                            device.peer_preparation(registry, self.interface, ticket, now)?;
-                        let (proofs, permit) = device.data.reserve_client(
-                            registry,
-                            self.interface,
-                            ticket,
-                            live.context,
-                            board,
-                            evidence,
-                            &config.initial,
-                            now,
-                        )?;
-                        Ok::<_, dispatch::Error>((config, proofs, permit))
-                    })??;
+                    self.reserve_preparation(&live, ticket, board)?;
                 let preflight = self.prepare_preflight(&live, ticket, &mut config, &proofs, permit);
                 let basic = match preflight {
                     Ok(basic) => basic,
@@ -1054,67 +1038,108 @@ where
                 // a missing ACK is not evidence that RF ownership is private.
                 // Keep the original receipt until the physical drain.
                 let source = live.prepare_peer(&config, permit).map_err(advance_error)?;
-                let joined = (|| {
-                    let descriptor =
-                        Self::management_descriptor(&live, source.interface(), config.initial.phy)?;
-                    if descriptor.basic_rate != basic {
-                        return Err(dispatch::Error::STALE);
-                    }
-                    self.core
-                        .live(self.wiphy, |frontend, registry| {
-                            let device = (self.project)(frontend)?;
-                            let current =
-                                device.data.preparation(registry, self.interface, ticket)?;
-                            if current.interface != config.interface
-                                || current.peer != config.peer
-                                || current.number != config.number
-                                || current.link.lifetime != config.lifetime
-                                || current.link.local.bytes() != config.local
-                                || current.link.peer.bytes() != config.initial.address
-                                || current.protocol != config.protocol
-                            {
-                                return Err(dispatch::Error::STALE);
-                            }
-                            if !live.context.regulatory().current(permit) {
-                                return Err(dispatch::Error::PERMISSION);
-                            }
-                            // Commit the exact staged context only after the
-                            // physical ACK and before management publication.
-                            device.data.commit_client(
-                                registry,
-                                self.interface,
-                                ticket,
-                                &proofs,
-                                permit,
-                                crate::mt7925::monotonic_ms(),
-                            )?;
-                            device
-                                .data
-                                .bind_management(registry, self.interface, source)?;
-                            device.data.station_mut(self.interface)?.prepared =
-                                Some(ManagementContext {
-                                    channel: config.initial.channel,
-                                    permit,
-                                    descriptor,
-                                    proofs,
-                                    phy: config.initial.phy,
-                                    edca: config.initial.edca,
-                                });
-                            device.complete_connection(
-                                self.interface,
-                                ticket,
-                                DriverCompletion::Prepared(true),
-                                crate::mt7925::monotonic_ms(),
-                            )
-                        })
-                        .and_then(|result| result)
-                })();
+                let joined =
+                    self.join_prepared_peer(&live, ticket, &config, source, proofs, permit, basic);
                 if joined.is_err() {
                     live.interface_fault(kernel::error::code::EIO);
                 }
                 joined
             })
             .map_err(|error| dispatch::Error::platform(error.to_errno()))?
+    }
+
+    #[inline(never)]
+    fn reserve_preparation<B: AsRef<[wireless_mt7925::board_policy::PowerRange]>>(
+        &self,
+        live: &crate::mt7925_driver::Live<'_, P>,
+        ticket: Ticket,
+        board: &wireless_mt7925::board_policy::Board<B>,
+    ) -> DResult<(
+        KBox<PeerPreparation>,
+        Arc<Proofs>,
+        wireless_mt7925::regulatory::Permit,
+    )> {
+        self.core.live(self.wiphy, |frontend, registry| {
+            let device = (self.project)(frontend)?;
+            let now = crate::mt7925::monotonic_ms();
+            let (config, evidence) =
+                device.peer_preparation(registry, self.interface, ticket, now)?;
+            let config = KBox::new(config, GFP_KERNEL).map_err(|_| dispatch::Error::NO_MEMORY)?;
+            let (proofs, permit) = device.data.reserve_client(
+                registry,
+                self.interface,
+                ticket,
+                live.context,
+                board,
+                evidence,
+                &config.initial,
+                now,
+            )?;
+            Ok::<_, dispatch::Error>((config, proofs, permit))
+        })?
+    }
+
+    #[inline(never)]
+    fn join_prepared_peer(
+        &self,
+        live: &crate::mt7925_driver::Live<'_, P>,
+        ticket: Ticket,
+        config: &PeerPreparation,
+        source: wireless_mt7925::management_rx::Source,
+        proofs: Arc<Proofs>,
+        permit: wireless_mt7925::regulatory::Permit,
+        basic: u8,
+    ) -> DResult<Effect> {
+        let descriptor = Self::management_descriptor(live, source.interface(), config.initial.phy)?;
+        if descriptor.basic_rate != basic {
+            return Err(dispatch::Error::STALE);
+        }
+        self.core
+            .live(self.wiphy, |frontend, registry| {
+                let device = (self.project)(frontend)?;
+                let current = device.data.preparation(registry, self.interface, ticket)?;
+                if current.interface != config.interface
+                    || current.peer != config.peer
+                    || current.number != config.number
+                    || current.link.lifetime != config.lifetime
+                    || current.link.local.bytes() != config.local
+                    || current.link.peer.bytes() != config.initial.address
+                    || current.protocol != config.protocol
+                {
+                    return Err(dispatch::Error::STALE);
+                }
+                if !live.context.regulatory().current(permit) {
+                    return Err(dispatch::Error::PERMISSION);
+                }
+                // Commit the exact staged context only after the
+                // physical ACK and before management publication.
+                device.data.commit_client(
+                    registry,
+                    self.interface,
+                    ticket,
+                    &proofs,
+                    permit,
+                    crate::mt7925::monotonic_ms(),
+                )?;
+                device
+                    .data
+                    .bind_management(registry, self.interface, source)?;
+                device.data.station_mut(self.interface)?.prepared = Some(ManagementContext {
+                    channel: config.initial.channel,
+                    permit,
+                    descriptor,
+                    proofs,
+                    phy: config.initial.phy,
+                    edca: config.initial.edca,
+                });
+                device.complete_connection(
+                    self.interface,
+                    ticket,
+                    DriverCompletion::Prepared(true),
+                    crate::mt7925::monotonic_ms(),
+                )
+            })
+            .and_then(|result| result)
     }
 
     #[inline(never)]
