@@ -848,7 +848,7 @@ fn hardware_scan_stop_and_timeout_preserve_exact_live_owner() -> Result<(), Stri
     Ok(())
 }
 
-pub(super) fn radar(
+pub fn radar(
     transport: &mut Transport,
     endpoint: Endpoint,
 ) -> Result<wireless_ath12k::wmi_dfs::Receipt, String> {

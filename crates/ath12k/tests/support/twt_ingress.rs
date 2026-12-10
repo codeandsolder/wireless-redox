@@ -1091,7 +1091,7 @@ mod dialog_publication {
         use wireless_ath12k::platform_lifecycle::Phase;
         let mut recovery = check(quiescence::fenced(boot))?;
         while recovery.phase() == Phase::DrainOwners {
-            check(recovery.advance(&mut quiescence::Mock))?;
+            check(recovery.advance(&mut quiescence::quiescence_inventory::Mock))?;
         }
         Ok(recovery)
     }

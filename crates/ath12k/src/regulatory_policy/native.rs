@@ -101,7 +101,7 @@ impl Candidate {
     }
 
     /// The original physical primary.
-    #[must_use]
+    #[must_use = "use the original physical primary channel"]
     pub const fn channel(self) -> Channel {
         self.channel
     }
@@ -112,7 +112,7 @@ impl Candidate {
     /// lower waveform forbids advertising a higher maximum modulation.
     /// The caller correlates boot, country and firmware rule revision
     /// through the existing transport owner before publishing the list.
-    #[must_use]
+    #[must_use = "retain the qualified intersection of firmware channel rules"]
     pub fn project(candidates: &[Self], event: Event<'_>) -> Option<ScanChannel> {
         let first = candidates.first()?;
         let raw = first.policy.resolve(

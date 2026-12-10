@@ -451,7 +451,7 @@ pub enum Phase {
 impl Phase {
     /// Neither the initial preparation nor its rollback may publish an
     /// event or accept a userspace request.
-    #[must_use]
+    #[must_use = "prevent publication or request admission before commit"]
     pub const fn is_private(self) -> bool {
         matches!(self, Self::Reserved | Self::PrivateClosing)
     }

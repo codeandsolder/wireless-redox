@@ -17,7 +17,7 @@ pub struct RegisterWord(u32);
 
 impl RegisterWord {
     /// Construct a firmware diagnostic word address, not a host MMIO route.
-    #[must_use]
+    #[must_use = "retain the returned owner or validated protocol value"]
     pub const fn new(offset: u32) -> Option<Self> {
         if offset < 0x0100_0000 && offset.is_multiple_of(4) {
             Some(Self(offset))
@@ -27,7 +27,7 @@ impl RegisterWord {
     }
 
     /// Register offset in the firmware device address domain.
-    #[must_use]
+    #[must_use = "use the validated firmware register address"]
     pub const fn offset(self) -> u32 {
         self.0
     }
@@ -111,7 +111,7 @@ pub enum TqmPrefetch {
 
 impl TqmPrefetch {
     /// Exact firmware control value.
-    #[must_use]
+    #[must_use = "encode the actual qualified control word"]
     pub const fn word(self) -> u32 {
         match self {
             Self::Block => 9,
@@ -224,7 +224,7 @@ impl MloRing {
     }
 
     /// Original register block base.
-    #[must_use]
+    #[must_use = "use the original register block base"]
     pub const fn base(self) -> u32 {
         match self {
             Self::RxDmaOut1 => 0x0094_27f8,
@@ -239,7 +239,7 @@ impl MloRing {
     }
 
     /// Local DMA pointer writeback register.
-    #[must_use]
+    #[must_use = "use the original pointer writeback register"]
     pub const fn writeback(self) -> u32 {
         self.base()
             + match self {
@@ -249,7 +249,7 @@ impl MloRing {
     }
 
     /// Local enable register, accessible via original firmware diagnostics.
-    #[must_use]
+    #[must_use = "use the original firmware-local control register"]
     pub const fn control(self) -> RegisterWord {
         RegisterWord(self.base() + 0x10)
     }
@@ -306,7 +306,7 @@ impl MloEnable {
     /// Construct from the actual current MISC readback. Only the enable
     /// bit changes; inactive rings and unsupported control profiles are
     /// rejected, including inaccessible register sentinels.
-    #[must_use]
+    #[must_use = "retain the returned owner or validated protocol value"]
     pub const fn new(ring: MloRing, current: u32, enabled: bool) -> Option<Self> {
         if current & !0xc0 == 3 {
             Some(Self {
@@ -319,20 +319,20 @@ impl MloEnable {
     }
 
     /// Original firmware-local endpoint.
-    #[must_use]
+    #[must_use = "retain the original hardware ring identity"]
     pub const fn ring(self) -> MloRing {
         self.ring
     }
 
     /// Resulting control word.
-    #[must_use]
+    #[must_use = "encode the actual qualified control word"]
     pub const fn word(self) -> u32 {
         self.word
     }
 
     /// Check actual readback. The idle bit may change independently;
     /// its assertion is not implied by clearing enable.
-    #[must_use]
+    #[must_use = "verify actual readback against the intended control state"]
     pub const fn matches(self, current: u32) -> bool {
         current & !0x80 == self.word & !0x80
     }
@@ -360,7 +360,7 @@ pub enum Command {
 
 impl Command {
     /// The standard WLFW wire message for this operation.
-    #[must_use]
+    #[must_use = "encode the exact firmware message identifier"]
     pub const fn message(self) -> MessageId {
         match self {
             Self::Read(_) => MessageId::ATHDIAG_READ,

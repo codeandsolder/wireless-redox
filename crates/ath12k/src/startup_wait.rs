@@ -53,7 +53,7 @@ pub struct Wait {
 
 impl Wait {
     /// Use the immutable module-selected asynchronous startup budget.
-    #[must_use]
+    #[must_use = "retain the returned owner or validated protocol value"]
     pub const fn new(budget_ms: NonZeroU32) -> Self {
         Self {
             budget_ms,
@@ -86,7 +86,7 @@ impl Wait {
     }
 
     /// Schedule the original serialized worker, not a separate dispatcher.
-    #[must_use]
+    #[must_use = "schedule the actual original worker deadline"]
     pub const fn deadline(&self) -> Option<u64> {
         match self.current {
             Some(current) => Some(current.deadline_ms),

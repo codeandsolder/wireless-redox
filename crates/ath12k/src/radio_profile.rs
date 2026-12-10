@@ -576,7 +576,7 @@ impl Wave7Rf {
     }
 
     /// Physical chip that owns the selected RF path.
-    #[must_use]
+    #[must_use = "bind the operation to the actual physical chip"]
     pub const fn chip(self) -> crate::ce_hw::Chip {
         match self {
             Self::Integrated => crate::ce_hw::Chip::Ipq5332,
@@ -598,7 +598,7 @@ impl Wave7Rf {
     }
 
     /// The one physically connected band of this radio.
-    #[must_use]
+    #[must_use = "preserve the actual qualified physical band"]
     pub const fn band(self) -> Band {
         match self {
             Self::Integrated => Band::Ghz2,
@@ -646,7 +646,7 @@ impl BootBands {
     }
 
     /// The physical radio incarnation that supplied these capabilities.
-    #[must_use]
+    #[must_use = "bind the value to its original physical radio"]
     pub const fn radio(&self) -> crate::transport::Radio {
         self.radio
     }
@@ -664,7 +664,7 @@ impl BootBands {
     }
 
     /// Look up the selected physical band, preserving gaps.
-    #[must_use]
+    #[must_use = "preserve the actual qualified physical band"]
     pub fn band(&self, band: Band) -> Option<&BandProfile> {
         self.bands().find(|profile| profile.band() == band)
     }

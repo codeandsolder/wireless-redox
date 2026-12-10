@@ -118,13 +118,13 @@ impl<T, S: AsRef<[Option<T>]> + AsMut<[Option<T>]>> Serial<T, S> {
     }
 
     /// Remaining capacity before accepting another original owner.
-    #[must_use]
+    #[must_use = "check capacity before accepting an original owner"]
     pub fn available(&self) -> usize {
         self.fifo.available()
     }
 
     /// No pending item or active drain callback.
-    #[must_use]
+    #[must_use = "establish actual callback or queue retirement"]
     pub const fn joined(&self) -> bool {
         !self.draining && self.fifo.is_empty()
     }

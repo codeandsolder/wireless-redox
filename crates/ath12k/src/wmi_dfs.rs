@@ -165,14 +165,14 @@ pub struct Receipt {
 
 impl Receipt {
     /// Radio whose RF admission was closed by this report.
-    #[must_use]
+    #[must_use = "bind the value to its original physical radio"]
     pub const fn radio(self) -> Radio {
         self.radio
     }
 
     /// Monotonic host ordering within this exact radio boot. This lets
     /// concurrent ingress callbacks enqueue in original observation order.
-    #[must_use]
+    #[must_use = "preserve the original host observation order"]
     pub const fn serial(self) -> u32 {
         self.serial
     }

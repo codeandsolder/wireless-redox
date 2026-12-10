@@ -3116,6 +3116,22 @@ impl Transport {
         })
     }
 
+    fn validate_radar_revision(&self, reservation: &Reservation) -> Result<(), Error> {
+        if !self.radar_pending()
+            && matches!(
+                reservation.purpose,
+                Purpose::Management(_)
+                    | Purpose::TwtDialog(_)
+                    | Purpose::Vdev { rf: true, .. }
+                    | Purpose::SpatialReuse { rf: true, .. }
+            )
+            && reservation.radar_revision != self.radar_delivery.revision()
+        {
+            return Err(regulatory::Error::Stale.into());
+        }
+        Ok(())
+    }
+
     fn validate_dependencies(
         &self,
         reservation: &Reservation,
@@ -3133,18 +3149,8 @@ impl Transport {
                 _ => {}
             }
         }
-        if publish
-            && !self.radar_pending()
-            && matches!(
-                reservation.purpose,
-                Purpose::Management(_)
-                    | Purpose::TwtDialog(_)
-                    | Purpose::Vdev { rf: true, .. }
-                    | Purpose::SpatialReuse { rf: true, .. }
-            )
-            && reservation.radar_revision != self.radar_delivery.revision()
-        {
-            return Err(regulatory::Error::Stale.into());
+        if publish {
+            self.validate_radar_revision(reservation)?;
         }
         match reservation.purpose {
             Purpose::Echo(ticket) => {

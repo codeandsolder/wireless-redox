@@ -88,13 +88,13 @@ pub struct Off {
 
 impl Off {
     /// Original acknowledged service and physical boot.
-    #[must_use]
+    #[must_use = "retain the original correlated service or program identity"]
     pub const fn identity(self) -> Identity {
         self.origin
     }
 
     /// Physical chip that acknowledged the request.
-    #[must_use]
+    #[must_use = "bind the operation to the actual physical chip"]
     pub const fn chip(self) -> ce_hw::Chip {
         self.chip
     }
@@ -480,7 +480,7 @@ impl<B: AsRef<[u8]>> Boot<B> {
 
     /// Obtain the original OFF acknowledgement before closing the lane.
     /// A prepared, rejected, timed-out or lost command cannot issue it.
-    #[must_use]
+    #[must_use = "require the actual correlated OFF acknowledgement"]
     pub const fn off(&self) -> Option<Off> {
         if matches!(self.phase, Phase::Stopped) {
             Some(Off {
@@ -1164,7 +1164,7 @@ impl<B: AsRef<[u8]>> Boot<B> {
 
     /// Consume the response of exactly the supplied diagnostic ticket.
     /// A stale ticket cannot consume a newer response.
-    #[must_use]
+    #[must_use = "retire exactly the original diagnostic response"]
     pub fn take_diagnostic_reply(&mut self, ticket: Ticket) -> Option<diagnostic::Reply> {
         if self.phase != Phase::Running || self.diagnostic_reply.as_ref()?.0 != ticket {
             return None;

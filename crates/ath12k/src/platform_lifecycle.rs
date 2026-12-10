@@ -249,7 +249,7 @@ pub struct OwnedPause<A: Deref<Target = Admission>> {
 impl<A: Deref<Target = Admission>> OwnedPause<A> {
     /// Whether this exact original software pause has drained.
     /// This does not establish a DMA fence or callback join.
-    #[must_use]
+    #[must_use = "require all original software owners to retire"]
     pub fn drained(&self) -> bool {
         let admission = &*self.owner;
         core::ptr::from_ref(admission).addr() == self.identity
@@ -337,7 +337,7 @@ impl RuntimeRecovery {
     }
 
     /// Ordinary runtime work is eligible only in the open phase.
-    #[must_use]
+    #[must_use = "respect current runtime admission"]
     pub const fn open(self) -> bool {
         matches!(self, Self::Open)
     }

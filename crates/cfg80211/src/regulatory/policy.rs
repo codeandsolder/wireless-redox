@@ -674,7 +674,7 @@ fn ordered_covering(
 /// a dense, immutable sequence and return None after its final rule.
 /// The full requested contiguous width must fit every selected rule's
 /// resolved bandwidth. This is a spectral calculation, not an RF grant.
-#[must_use]
+#[must_use = "use the complete spectral rule intersection"]
 pub fn ordered_rules_at(
     at: impl Fn(usize) -> Option<Rule>,
     center_khz: u32,
@@ -723,7 +723,7 @@ pub enum HostDomain<'a> {
 
 impl<'a> HostDomain<'a> {
     /// Additional global constraints only for kernel-managed devices.
-    #[must_use]
+    #[must_use = "apply global constraints only to kernel-managed devices"]
     pub const fn source(self) -> Option<Source<'a>> {
         match self {
             Self::Managed(source) => Some(source),
