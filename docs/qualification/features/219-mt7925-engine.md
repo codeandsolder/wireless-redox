@@ -1581,3 +1581,70 @@ incomplete transaction, and discard without acknowledgement.
 - native.rs: 0017090b004b3963f4201d76c173856079345e03154c1fba5f47b48d3e9812d8
 - native_probe.h: 908b95f570c9b0a734f19105c5fbf1408f2aa1cccc8533b9bf20e82142c4bdc3
 Strict affected Clippy, formatting and diff checks passed.
+
+
+### Physical exact-latch retirement qualification — 2026-12-10
+
+Exact stock 7.4.0-rc1-2-cachyos-rc module link/modpost/BTF and
+vermagic verified. SHA256
+c608ebd67244c1fbf1b5fd7a3c1fe3faac964e67c034e385b5b8c21ff3f04604.
+Maximum stack frames native/MT7925/mac80211 1304/872/1688 bytes,
+all below the 2048-byte gate. AUNG55 atomic Wyse/Asus-leased run,
+ordinary channel 6, one-frame warm-up then eight-requested-frame
+burst. Warm-up fine 937, three stages, 156.573325 ms, 1344 writes.
+Every successful ReportIo retirement verified immediate RMAC
+upper nibble e and unchanged host route before counting ACK.
+Independent later snapshots also record nibble e for all seven
+ACK transitions. Six fresh reports, no omitted frame/report,
+terminal dialog 0, no coefficient reload:
+
+| Dialog | Fine | Service ms | Nominal peer-minus-local ps |
+|---|---:|---:|---:|
+| 12 | 868 | 2.088227 | 1765283 |
+| 13 | 815 | 1.788394 | 1760285 |
+| 14 | 1062 | 1.925763 | 2188780 |
+| 15 | 1031 | 1.875761 | 1764397 |
+| 16 | 981 | 1.800058 | 1773392 |
+| 0 | 1116 | 1.844907 | — |
+
+
+Mean 1.887185 ms, all six one stage/one batch. Original RV32
+fine and both timestamp lanes exact on all seven transactions,
+capture errors and BPF invalid/read/output errors zero; cleanup,
+remaps, ACK and route restoration passed. Both radio leases
+released and original connections restored. Five follow-ups
+include another approximately 2.189 us residual outlier on
+channel 6; no calibrated distance. Six warmed bursts, 36
+delivered native reports, 30 complete peer follow-ups. A
+connector failure occurred before the first invocation began;
+confirmed no capture/process then successfully retried under
+same active lease. This proves positive physical retirement
+readback, not a destructive fault-injection test on hardware.
+
+Evidence hashes:
+- AUNG55/burst-receipts.bin: 995a511b404780e0be15255363fa4fb865e5cf7e4aa12fdb18baaac8c12edc0c
+- AUNG55/burst-trace.bin: 989a489c1a0fb0877ea666dc8b037820e1ad2ec7d7e2d70e0386a356f193f29b
+- AUNG55/host-rxd.bin: 495271947ffb86fb50311c72bc710ac679282bd8d59207f111c005da218becab
+- AUNG55/module-sha256.txt: 5a974c672667cfaa275ae8046689b8bdb5bc078edede7adbc2fd9a59b542e454
+- AUNG55/repeat-first-capture.bin: 3c6c477801bd984a3f7f23af32f8376731dd2c6f55c662d3cb5d977ec2659dd6
+- AUNG55/repeat-first-result.bin: 6caf0f169deb34311a418fd0d19f2948e11d4276509c7fb476c5001f2ca99786
+- AUNG55/repeat-first-trace.bin: 40a1387d5cc144679919dc69f3e587c5980a05a802341cec99696ce4ee7a03f9
+- AUNG55/repeat-mode.txt: 10159baf262b43a92d95db59dae1f72c645127301661e0a3ce4e38b295a97c58
+- AUNG55/report-1-replay.json: d0daaad2531108c9a49ed6d98c170e00771f9025d01b396b750be00efeaba76b
+- AUNG55/report-1-timestamp-oracle.json: ea82b950276de7511697fce29470e682140d3440eafad06862e02617015f7e26
+- AUNG55/report-2-replay.json: 6e33027d0d21896b1c54bcd1c6311856f77fe91323fd834900e7da636690dbe7
+- AUNG55/report-2-timestamp-oracle.json: b2c4ab1421deef0b5667a64293cde2ab00e1660dd27b7f04a9ab22cb5fa6bcc0
+- AUNG55/report-3-replay.json: 8fffbda303ca0181c1eb61a9e40fa6f3bf23f0d0f22db9d5daafcd22ec9cf2b7
+- AUNG55/report-3-timestamp-oracle.json: 1dac7e1439769ff38738b7bd1562bab2bb507154bc547ee35d3bbbcf3b52aa05
+- AUNG55/report-4-replay.json: 81816fdc83fce0386e1a3dc38830610fa38144a3de8fa2e26131eed0d12186c4
+- AUNG55/report-4-timestamp-oracle.json: dfb3671206e36d5789abd54ca9edcbc29bb9609d65a96795fd91a9a88c89d59f
+- AUNG55/report-5-replay.json: 5bafdb04d325fb18164bf241330448af939c4f58156c13d829258e0f5aa3151d
+- AUNG55/report-5-timestamp-oracle.json: e1d73b0e0dc4f31147f47dd567afe81be8f182abc6caae547897d0f59d590999
+- AUNG55/report-6-replay.json: 393d93ef03461bdd4a99b7087303d8ae2045467a54e2fb310f74bce4afad6058
+- AUNG55/report-6-timestamp-oracle.json: 64aa6127e319c2020023932cfc7afb8f6daed805a60bd2066330b413bfc2aa8f
+- AUNG55/retirement-summary.json: 7c41cd940e65a8cdd80387d7c90329b77b021321c19b00741969b1cceb684f57
+- AUNG55/snapshots.bin: d8b402d837a918addca99c2e85ab5688aa995fa4160e4144dbc00f4697e7d18d
+- AUNG55/warm-baseline.bin: 3da76ab7fdcf67b772e3468a8ff9d3d1181d8d26b2b298e34bea8be2811b8d4d
+- AUNG55/warm-replay.json: f0c3125e4913e7cda6609be5dda8484a307816c7f12bf9753123fc4194927d55
+- AUNG55/warm-snapshots.bin: f307b65a5b565595cf7f3a0ab7e93347423af97696909f5f5414cc5f16ba69dd
+- AUNG55/warm-timestamp-oracle.json: c65b6869014963e0535a8c51a458af7a49c6eb70e95a8b9258d2532f554f5192
