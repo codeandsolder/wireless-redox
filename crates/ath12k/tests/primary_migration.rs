@@ -371,9 +371,43 @@ const fn receipt(ticket: Ticket, route: Resolved, producer: Producer) -> FenceRe
         producer,
     }
 }
+fn deliver_indication(
+    owner: &mut Owner,
+    registry: &mut Registry<'_>,
+    ticket: Ticket,
+    boot: BootIdentity,
+    event: Indication,
+    at: Stamp,
+) -> Result<(), Error> {
+    let captured = event.capture(registry, boot, at)?;
+    if captured.ticket() != ticket {
+        return Err(Error::Identity);
+    }
+    owner.deliver(registry, captured)
+}
+
+fn deliver_completion(
+    owner: &mut Owner,
+    registry: &mut Registry<'_>,
+    ticket: Ticket,
+    vif: VifTarget,
+    event: Completion<'_>,
+    at: Stamp,
+) -> Result<(), Error> {
+    let mut captured = None;
+    event.capture(registry, vif, at, |result| {
+        if let Ok(event) = result
+            && event.ticket() == ticket
+        {
+            captured = Some(event);
+        }
+    });
+    owner.deliver(registry, captured.ok_or(Error::Identity)?)
+}
+
 fn data_fences(
     owner: &mut Owner,
-    registry: &Registry<'_>,
+    registry: &mut Registry<'_>,
     ticket: Ticket,
     old: Resolved,
     new: Resolved,
@@ -387,7 +421,7 @@ fn data_fences(
 }
 fn event_fences(
     owner: &mut Owner,
-    registry: &Registry<'_>,
+    registry: &mut Registry<'_>,
     ticket: Ticket,
     old: Resolved,
     new: Resolved,
@@ -434,7 +468,10 @@ fn prepared_cancel_keeps_old_primary_and_ticket_never_aliases() -> Result<(), St
         assert_eq!(owner.admitted(registry), Some(old));
         let next = begin(&mut owner, registry, new)?;
         assert_ne!(ticket, next);
-        assert_eq!(owner.published(ticket, stamp(101)), Err(Error::Identity));
+        assert_eq!(
+            owner.published(ticket, registry, stamp(101)),
+            Err(Error::Identity)
+        );
         checked(owner.withdraw(next, registry, |_| Ok(())))
     })
 }
@@ -445,9 +482,23 @@ fn each_data_and_event_barrier_is_independently_required() -> Result<(), String>
         with_links(|registry, old, new| {
             let mut owner = checked(Owner::new(registry, old))?;
             let ticket = begin(&mut owner, registry, new)?;
-            checked(owner.published(ticket, stamp(101)))?;
-            checked(owner.indicate(ticket, boot(2), IND, stamp(102)))?;
-            checked(owner.complete(ticket, OLD.vif, completion(&GOOD)?, stamp(103)))?;
+            checked(owner.published(ticket, registry, stamp(101)))?;
+            checked(deliver_indication(
+                &mut owner,
+                registry,
+                ticket,
+                boot(2),
+                IND,
+                stamp(102),
+            ))?;
+            checked(deliver_completion(
+                &mut owner,
+                registry,
+                ticket,
+                OLD.vif,
+                completion(&GOOD)?,
+                stamp(103),
+            ))?;
             // No event barrier may be recorded before response publication.
             assert_eq!(
                 owner.fenced(registry, receipt(ticket, old, Producer::Events)),
@@ -532,13 +583,20 @@ fn success_requires_exact_ingress_response_publication_and_real_route_install() 
         with_links(|registry, old, new| {
             let mut owner = checked(Owner::new(registry, old))?;
             let ticket = begin(&mut owner, registry, new)?;
-            checked(owner.published(ticket, stamp(101)))?;
+            checked(owner.published(ticket, registry, stamp(101)))?;
             assert_eq!(
-                owner.indicate(ticket, boot(0), IND, stamp(102)),
+                deliver_indication(&mut owner, registry, ticket, boot(0), IND, stamp(102)),
                 Err(Error::Identity)
             );
             assert_eq!(
-                owner.indicate(ticket, boot(2), Indication { peer: 81, ..IND }, stamp(102)),
+                deliver_indication(
+                    &mut owner,
+                    registry,
+                    ticket,
+                    boot(2),
+                    Indication { peer: 81, ..IND },
+                    stamp(102)
+                ),
                 Err(Error::Identity)
             );
             let stale = VifTarget {
@@ -546,15 +604,36 @@ fn success_requires_exact_ingress_response_publication_and_real_route_install() 
                 ..OLD.vif
             };
             assert_eq!(
-                owner.complete(ticket, stale, completion(&GOOD)?, stamp(102)),
+                deliver_completion(
+                    &mut owner,
+                    registry,
+                    ticket,
+                    stale,
+                    completion(&GOOD)?,
+                    stamp(102)
+                ),
                 Err(Error::Identity)
             );
             if completion_first {
-                checked(owner.complete(ticket, OLD.vif, completion(&GOOD)?, stamp(102)))?;
+                checked(deliver_completion(
+                    &mut owner,
+                    registry,
+                    ticket,
+                    OLD.vif,
+                    completion(&GOOD)?,
+                    stamp(102),
+                ))?;
             }
-            checked(owner.indicate(ticket, boot(2), IND, stamp(103)))?;
+            checked(deliver_indication(
+                &mut owner,
+                registry,
+                ticket,
+                boot(2),
+                IND,
+                stamp(103),
+            ))?;
             assert_eq!(
-                owner.indicate(ticket, boot(2), IND, stamp(103)),
+                deliver_indication(&mut owner, registry, ticket, boot(2), IND, stamp(103)),
                 Err(Error::Duplicate)
             );
             let wrong = receipt(
@@ -573,10 +652,24 @@ fn success_requires_exact_ingress_response_publication_and_real_route_install() 
             );
             publish_correlated_response(&mut owner, registry, ticket)?;
             if !completion_first {
-                checked(owner.complete(ticket, OLD.vif, completion(&GOOD)?, stamp(106)))?;
+                checked(deliver_completion(
+                    &mut owner,
+                    registry,
+                    ticket,
+                    OLD.vif,
+                    completion(&GOOD)?,
+                    stamp(106),
+                ))?;
             }
             assert_eq!(
-                owner.complete(ticket, OLD.vif, completion(&GOOD)?, stamp(107)),
+                deliver_completion(
+                    &mut owner,
+                    registry,
+                    ticket,
+                    OLD.vif,
+                    completion(&GOOD)?,
+                    stamp(107)
+                ),
                 Err(Error::Duplicate)
             );
             assert_eq!(
@@ -599,7 +692,7 @@ fn success_requires_exact_ingress_response_publication_and_real_route_install() 
             assert_eq!(actual, Some(new));
             assert_eq!(owner.admitted(registry), Some(new));
             assert_eq!(owner.phase(), Phase::Idle);
-            assert_eq!(owner.abort(ticket), Err(Error::Identity));
+            assert_eq!(owner.abort(ticket, registry), Err(Error::Identity));
             Ok(())
         })?;
     }
@@ -612,14 +705,21 @@ fn abort_timeout_and_failed_status_never_reopen_admission_without_restore() -> R
         for failure in 0..3 {
             let mut owner = checked(Owner::new(registry, old))?;
             let ticket = begin(&mut owner, registry, new)?;
-            checked(owner.published(ticket, stamp(101)))?;
+            checked(owner.published(ticket, registry, stamp(101)))?;
             match failure {
-                0 => checked(owner.abort(ticket))?,
+                0 => checked(owner.abort(ticket, registry))?,
                 1 => assert_eq!(owner.expire(ticket, stamp(1100)), Err(Error::Timeout)),
                 _ => {
                     let mut bad = GOOD;
                     bad[22] = 16;
-                    checked(owner.complete(ticket, OLD.vif, completion(&bad)?, stamp(102)))?;
+                    checked(deliver_completion(
+                        &mut owner,
+                        registry,
+                        ticket,
+                        OLD.vif,
+                        completion(&bad)?,
+                        stamp(102),
+                    ))?;
                     assert_eq!(
                         owner.status(ticket),
                         Ok(Some(Status {
@@ -661,17 +761,31 @@ fn abort_timeout_and_failed_status_never_reopen_admission_without_restore() -> R
 
 fn ready(
     owner: &mut Owner,
-    registry: &Registry<'_>,
+    registry: &mut Registry<'_>,
     ticket: Ticket,
     old: Resolved,
     new: Resolved,
 ) -> Result<(), String> {
-    checked(owner.published(ticket, stamp(101)))?;
-    checked(owner.indicate(ticket, boot(2), IND, stamp(102)))?;
+    checked(owner.published(ticket, registry, stamp(101)))?;
+    checked(deliver_indication(
+        owner,
+        registry,
+        ticket,
+        boot(2),
+        IND,
+        stamp(102),
+    ))?;
     data_fences(owner, registry, ticket, old, new)?;
     let mut prepared = Some(checked(owner.response(ticket, registry, None, stamp(103)))?);
     checked(owner.response_published(&mut prepared))?;
-    checked(owner.complete(ticket, OLD.vif, completion(&GOOD)?, stamp(104)))?;
+    checked(deliver_completion(
+        owner,
+        registry,
+        ticket,
+        OLD.vif,
+        completion(&GOOD)?,
+        stamp(104),
+    ))?;
     event_fences(owner, registry, ticket, old, new)
 }
 
@@ -742,8 +856,8 @@ fn physical_reset_requires_both_original_boots() -> Result<(), String> {
     with_links(|registry, old, new| {
         let mut owner = checked(Owner::new(registry, old))?;
         let ticket = begin(&mut owner, registry, new)?;
-        checked(owner.published(ticket, stamp(101)))?;
-        checked(owner.abort(ticket))?;
+        checked(owner.published(ticket, registry, stamp(101)))?;
+        checked(owner.abort(ticket, registry))?;
         let mut boots = [None; platform::MAX_DEVICES];
         boots[0] = Some(boot(0));
         let partial = physical_fence(&boots)?;
@@ -816,17 +930,38 @@ fn contradictory_firmware_result_invalidates_original_success() -> Result<(), St
     with_links(|registry, old, new| {
         let mut owner = checked(Owner::new(registry, old))?;
         let ticket = begin(&mut owner, registry, new)?;
-        checked(owner.published(ticket, stamp(101)))?;
-        checked(owner.indicate(ticket, boot(2), IND, stamp(102)))?;
+        checked(owner.published(ticket, registry, stamp(101)))?;
+        checked(deliver_indication(
+            &mut owner,
+            registry,
+            ticket,
+            boot(2),
+            IND,
+            stamp(102),
+        ))?;
         data_fences(&mut owner, registry, ticket, old, new)?;
         let mut response = Some(checked(owner.response(ticket, registry, None, stamp(103)))?);
         checked(owner.response_published(&mut response))?;
-        checked(owner.complete(ticket, OLD.vif, completion(&GOOD)?, stamp(104)))?;
+        checked(deliver_completion(
+            &mut owner,
+            registry,
+            ticket,
+            OLD.vif,
+            completion(&GOOD)?,
+            stamp(104),
+        ))?;
 
         let mut bad = GOOD;
         bad[22] = 16;
         assert_eq!(
-            owner.complete(ticket, OLD.vif, completion(&bad)?, stamp(105)),
+            deliver_completion(
+                &mut owner,
+                registry,
+                ticket,
+                OLD.vif,
+                completion(&bad)?,
+                stamp(105)
+            ),
             Err(Error::Duplicate)
         );
         assert_eq!(owner.phase(), Phase::Recovery);
@@ -855,17 +990,24 @@ fn original_event_after_held_ingress_barrier_requires_physical_retirement() -> R
                 let mut owner = checked(Owner::new(registry, old))?;
                 let ticket = begin(&mut owner, registry, new)?;
                 if recovering {
-                    checked(owner.published(ticket, stamp(101)))?;
-                    checked(owner.abort(ticket))?;
+                    checked(owner.published(ticket, registry, stamp(101)))?;
+                    checked(owner.abort(ticket, registry))?;
                     data_fences(&mut owner, registry, ticket, old, new)?;
                     event_fences(&mut owner, registry, ticket, old, new)?;
                 } else {
                     ready(&mut owner, registry, ticket, old, new)?;
                 }
                 let result = if htt {
-                    owner.indicate(ticket, boot(2), IND, stamp(105))
+                    deliver_indication(&mut owner, registry, ticket, boot(2), IND, stamp(105))
                 } else {
-                    owner.complete(ticket, OLD.vif, completion(&GOOD)?, stamp(105))
+                    deliver_completion(
+                        &mut owner,
+                        registry,
+                        ticket,
+                        OLD.vif,
+                        completion(&GOOD)?,
+                        stamp(105),
+                    )
                 };
                 assert_eq!(result, Err(Error::FenceViolation));
                 assert_eq!(owner.phase(), Phase::Recovery);
@@ -919,8 +1061,15 @@ fn command_and_response_routes_are_independent_of_indication_ingress() -> Result
             checked(owner.encode(ticket, registry, stamp(101), bytes.len(), &mut bytes))?;
         assert_eq!(command_vif, old.spec.vif);
         assert_eq!(len, bytes.len());
-        checked(owner.published(ticket, stamp(101)))?;
-        checked(owner.indicate(ticket, old.boot, IND, stamp(102)))?;
+        checked(owner.published(ticket, registry, stamp(101)))?;
+        checked(deliver_indication(
+            &mut owner,
+            registry,
+            ticket,
+            old.boot,
+            IND,
+            stamp(102),
+        ))?;
         data_fences(&mut owner, registry, ticket, old, new)?;
         let mut response = Some(checked(owner.response(ticket, registry, None, stamp(103)))?);
         let (response_boot, frame) = response.as_ref().ok_or("response")?.frame();
@@ -928,7 +1077,14 @@ fn command_and_response_routes_are_independent_of_indication_ingress() -> Result
         assert_ne!(response_boot, old.boot);
         assert_eq!(frame, &[0x24, 0x52, 12, 0, 0x9a, 0, 17, 0, 0, 0, 0, 0]);
         checked(owner.response_published(&mut response))?;
-        checked(owner.complete(ticket, OLD.vif, completion(&GOOD)?, stamp(104)))?;
+        checked(deliver_completion(
+            &mut owner,
+            registry,
+            ticket,
+            OLD.vif,
+            completion(&GOOD)?,
+            stamp(104),
+        ))?;
         event_fences(&mut owner, registry, ticket, old, new)?;
         assert_eq!(
             owner.commit(ticket, registry, stamp(105), |_| Ok(())),
@@ -1049,8 +1205,8 @@ fn migration_gate_prevents_peer_retirement_until_group_reset_is_joined() -> Resu
     with_links(|registry, old, new| {
         let mut owner = checked(Owner::new(registry, old))?;
         let ticket = begin(&mut owner, registry, new)?;
-        checked(owner.published(ticket, stamp(101)))?;
-        checked(owner.abort(ticket))?;
+        checked(owner.published(ticket, registry, stamp(101)))?;
+        checked(owner.abort(ticket, registry))?;
         let mut boots = [None; platform::MAX_DEVICES];
         boots[0] = Some(old.boot);
         boots[2] = Some(new.boot);
@@ -1097,8 +1253,15 @@ fn three_link_migration_requires_every_original_producer_and_invalidates_old_rou
             stamp(100),
             ONE.saturating_add(999),
         ))?;
-        checked(owner.published(ticket, stamp(101)))?;
-        checked(owner.indicate(ticket, third.boot, IND, stamp(102)))?;
+        checked(owner.published(ticket, registry, stamp(101)))?;
+        checked(deliver_indication(
+            &mut owner,
+            registry,
+            ticket,
+            third.boot,
+            IND,
+            stamp(102),
+        ))?;
         data_fences(&mut owner, registry, ticket, old, new)?;
         assert_eq!(registry.live_link(third.link), Err(peer::Error::Busy));
         assert!(matches!(
@@ -1110,7 +1273,14 @@ fn three_link_migration_requires_every_original_producer_and_invalidates_old_rou
         }
         let mut response = Some(checked(owner.response(ticket, registry, None, stamp(103)))?);
         checked(owner.response_published(&mut response))?;
-        checked(owner.complete(ticket, OLD.vif, completion(&GOOD)?, stamp(104)))?;
+        checked(deliver_completion(
+            &mut owner,
+            registry,
+            ticket,
+            OLD.vif,
+            completion(&GOOD)?,
+            stamp(104),
+        ))?;
         event_fences(&mut owner, registry, ticket, old, new)?;
         assert_eq!(
             owner.commit(ticket, registry, stamp(105), |_| Ok(())),
@@ -1133,8 +1303,8 @@ fn three_link_reset_requires_all_original_boots_and_never_reopens_admission() ->
         let third = other.ok_or("third route")?;
         let mut owner = checked(Owner::new(registry, old))?;
         let ticket = begin(&mut owner, registry, new)?;
-        checked(owner.published(ticket, stamp(101)))?;
-        checked(owner.abort(ticket))?;
+        checked(owner.published(ticket, registry, stamp(101)))?;
+        checked(owner.abort(ticket, registry))?;
         let mut boots = [None; platform::MAX_DEVICES];
         boots[0] = Some(old.boot);
         boots[2] = Some(new.boot);
@@ -1227,7 +1397,7 @@ fn reset_retirement_does_not_depend_on_the_initiating_handle() -> Result<(), Str
         {
             let mut lost = checked(Owner::new(registry, old))?;
             let ticket = begin(&mut lost, registry, new)?;
-            checked(lost.published(ticket, stamp(101)))?;
+            checked(lost.published(ticket, registry, stamp(101)))?;
         }
         assert!(Owner::new(registry, old).is_err());
         let mut boots = [None; platform::MAX_DEVICES];
@@ -1280,6 +1450,115 @@ fn independent_reset_invalidates_an_existing_migration_handle() -> Result<(), St
         assert!(registry.live_link(old.link).is_err());
         checked(registry.retire_link_after_reset(old.link, proof))?;
         checked(registry.retire_station_quiesced(old.station))?;
+        Ok(())
+    })
+}
+
+#[test]
+fn premature_ingress_latches_fault_before_deferred_delivery() -> Result<(), String> {
+    with_links(|registry, old, new| {
+        let mut owner = checked(Owner::new(registry, old))?;
+        let ticket = begin(&mut owner, registry, new)?;
+        let captured = checked(IND.capture(registry, new.boot, stamp(100)))?;
+        assert_eq!(captured.ticket(), ticket);
+        let mut reopened = false;
+        assert!(
+            owner
+                .withdraw(ticket, registry, |_| {
+                    reopened = true;
+                    Ok(())
+                })
+                .is_err()
+        );
+        assert!(!reopened);
+        assert!(owner.admitted(registry).is_none());
+        assert_eq!(
+            owner.deliver(registry, captured),
+            Err(Error::FenceViolation)
+        );
+        assert_eq!(owner.phase(), Phase::Recovery);
+        Ok(())
+    })
+}
+
+#[test]
+fn ingress_violation_prevents_commit_even_when_deferred_event_is_discarded() -> Result<(), String> {
+    with_links(|registry, old, new| {
+        let mut owner = checked(Owner::new(registry, old))?;
+        let ticket = begin(&mut owner, registry, new)?;
+        ready(&mut owner, registry, ticket, old, new)?;
+        let event = checked(IND.capture(registry, new.boot, stamp(105)))?;
+        assert_eq!(event.ticket(), ticket);
+        let mut installed = false;
+        assert!(
+            owner
+                .commit(ticket, registry, stamp(106), |_| {
+                    installed = true;
+                    Ok(())
+                })
+                .is_err()
+        );
+        assert!(!installed);
+        assert_eq!(owner.phase(), Phase::Recovery);
+        assert!(owner.restored(ticket, registry, |_| Ok(())).is_err());
+        assert!(owner.admitted(registry).is_none());
+        Ok(())
+    })
+}
+
+#[test]
+fn queued_ingress_cannot_be_retagged_with_a_later_migration() -> Result<(), String> {
+    with_links(|registry, old, new| {
+        let mut owner = checked(Owner::new(registry, old))?;
+        let first = begin(&mut owner, registry, new)?;
+        checked(owner.published(first, registry, stamp(101)))?;
+        // Simulate a deferred duplicate captured in the first generation.
+        let queued = checked(IND.capture(registry, new.boot, stamp(102)))?;
+        checked(owner.abort(first, registry))?;
+        data_fences(&mut owner, registry, first, old, new)?;
+        event_fences(&mut owner, registry, first, old, new)?;
+        checked(owner.restored(first, registry, |_| Ok(())))?;
+        let second = begin(&mut owner, registry, new)?;
+        assert_ne!(queued.ticket(), second);
+        checked(owner.published(second, registry, stamp(101)))?;
+        assert_eq!(owner.deliver(registry, queued), Err(Error::Identity));
+        assert_eq!(owner.phase(), Phase::Published);
+        // The genuinely captured current event can still be accepted.
+        let current = checked(IND.capture(registry, new.boot, stamp(102)))?;
+        assert_eq!(current.ticket(), second);
+        checked(owner.deliver(registry, current))?;
+        Ok(())
+    })
+}
+
+#[test]
+fn batched_completion_captures_only_the_original_matching_entry() -> Result<(), String> {
+    with_links(|registry, old, new| {
+        let mut owner = checked(Owner::new(registry, old))?;
+        let ticket = begin(&mut owner, registry, new)?;
+        checked(owner.published(ticket, registry, stamp(101)))?;
+        let mut bytes = GOOD.to_vec();
+        bytes[12] = 16;
+        bytes.extend_from_slice(&[4, 0, 0xa6, 4, 0x34, 2, 16, 0xa8]);
+        let mut results = Vec::new();
+        completion(&bytes)?.capture(registry, OLD.vif, stamp(102), |event| {
+            results.push(event);
+        });
+        let mut results = results.into_iter();
+        let event = checked(results.next().ok_or("missing first entry")?)?;
+        assert_eq!(event.ticket(), ticket);
+        assert_eq!(event.ticket().station(), old.station);
+        assert!(matches!(results.next(), Some(Err(Error::Identity))));
+        assert!(results.next().is_none());
+        checked(owner.deliver(registry, event))?;
+        assert_eq!(
+            owner.status(ticket),
+            Ok(Some(Status {
+                mld: 17,
+                code: 0,
+                extension: 0x37,
+            }))
+        );
         Ok(())
     })
 }

@@ -13,6 +13,7 @@ use core::num::{NonZeroU16, NonZeroU64};
 use crate::{
     htt::{MloPeerMap, PeerMap},
     platform_lifecycle::{DevicesDrained, Inventory, MAX_DEVICES, Quiesced, Restart},
+    primary_migration::Binding as MigrationBinding,
     rx_route::Origin,
     rx_wire::{LinkMetadata, PeerMetadata},
     transport::{BootIdentity, VifTarget},
@@ -232,6 +233,10 @@ struct Station {
 struct Migration {
     generation: NonZeroU64,
     destination: LinkId,
+    ingress: MigrationBinding,
+    ingress_armed: bool,
+    events_held: u8,
+    ingress_fault: bool,
 }
 
 /// Exact participating hardware links and physical boot identities.
@@ -1868,6 +1873,7 @@ impl<'a> Registry<'a> {
         &mut self,
         old: Resolved,
         new: Resolved,
+        ingress: MigrationBinding,
     ) -> Result<(NonZeroU64, MigrationMembers), Error> {
         if self.primary_route(old.station)? != old
             || self.live_link(new.link)? != new
@@ -1898,6 +1904,10 @@ impl<'a> Registry<'a> {
         self.station_mut(old.station)?.migration = Some(Migration {
             generation,
             destination: new.link,
+            ingress,
+            ingress_armed: false,
+            events_held: 0,
+            ingress_fault: false,
         });
         // Previously captured TX route evidence must not become valid again
         // after commit, withdrawal or rollback, even if a link is unchanged.
@@ -1919,6 +1929,82 @@ impl<'a> Registry<'a> {
             return Err(Error::WrongOperation);
         }
         Ok(station)
+    }
+
+    pub(crate) fn arm_migration_ingress(
+        &mut self,
+        station: StationId,
+        generation: NonZeroU64,
+    ) -> Result<(), Error> {
+        let migration = self
+            .station_mut(station)?
+            .migration
+            .as_mut()
+            .filter(|migration| migration.generation == generation)
+            .ok_or(Error::WrongOperation)?;
+        migration.ingress_armed = true;
+        if migration.ingress_fault {
+            return Err(Error::WrongPhase);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn hold_migration_events(
+        &mut self,
+        station: StationId,
+        generation: NonZeroU64,
+        device: u8,
+    ) -> Result<(), Error> {
+        let migration = self
+            .station_mut(station)?
+            .migration
+            .as_mut()
+            .filter(|migration| migration.generation == generation)
+            .ok_or(Error::WrongOperation)?;
+        migration.events_held |= 1u8 << device;
+        Ok(())
+    }
+
+    // Called both at original reception and deferred dispatch. Even if
+    // the queued object is discarded, a contradicted event fence remains
+    // latched until physical retirement of the station.
+    pub(crate) fn observe_migration_event(
+        &mut self,
+        station: StationId,
+        generation: NonZeroU64,
+        boot: BootIdentity,
+    ) -> Result<bool, Error> {
+        let device = self.device_for_boot(boot)?;
+        let migration = self
+            .station_mut(station)?
+            .migration
+            .as_mut()
+            .filter(|migration| migration.generation == generation)
+            .ok_or(Error::WrongOperation)?;
+        migration.ingress_fault |=
+            !migration.ingress_armed || migration.events_held & (1u8 << device) != 0;
+        Ok(migration.ingress_fault)
+    }
+
+    // Capture while the original ordered firmware ingress is serialized
+    // with peer admission and publication. A numeric MLD lookup after
+    // deferred dispatch could instead find a different migration.
+    pub(crate) fn migration_ingress(
+        &self,
+        mld: u16,
+    ) -> Result<(StationId, NonZeroU64, MigrationBinding), Error> {
+        let slot = self
+            .by_mld
+            .get(usize::from(mld))
+            .copied()
+            .flatten()
+            .ok_or(Error::UnknownStation)?;
+        let station = self.stations[index(slot)].0.ok_or(Error::UnknownStation)?;
+        if station.mld != Some(mld) || station.deleting {
+            return Err(Error::WrongOperation);
+        }
+        let migration = station.migration.ok_or(Error::WrongOperation)?;
+        Ok((station.id, migration.generation, migration.ingress))
     }
 
     // Original identity remains inspectable for fence evidence even if an
@@ -1971,6 +2057,12 @@ impl<'a> Registry<'a> {
         generation: NonZeroU64,
     ) -> Result<(), Error> {
         let owner = self.migration(station, generation)?;
+        if owner
+            .migration
+            .is_some_and(|migration| migration.ingress_fault)
+        {
+            return Err(Error::WrongPhase);
+        }
         for slot in owner.links.iter().flatten() {
             let link = self.links[index(*slot)].0.ok_or(Error::UnknownLink)?;
             self.migration_route(station, generation, link.id)?;
