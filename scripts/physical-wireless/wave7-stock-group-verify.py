@@ -259,7 +259,7 @@ def verify(receipt, mode):
             if set_ret == set_read == "0":
                 require(held in ("00000001", "00000009") and host == held, "unexpected TQM readback")
             print(f"{member}: same={same}/{same_read}, set={set_ret}/{set_read}, held={held}, host={host}, restored={restored}")
-    if mode in ("fw-tqm-hold", "fw-tqm-idle", "fw-rxmlo", "fw-rxmlo-hold", "fw-rxmlo-idle"):
+    if mode in ("fw-tqm-hold", "fw-tqm-idle", "fw-rxmlo", "fw-rxmlo-hold", "fw-rxmlo-idle", "fw-tqmmlo-hold"):
         held, timestamp = one(r"wave7-group: fw-tqm-pair held=([01]) ns=(\d+)$", logs)
         timestamp = int(timestamp)
         require(timestamp < min(off.values()), "pair admission after OFF")
@@ -296,15 +296,19 @@ def verify(receipt, mode):
                     and all(r[1:4] == ("0","0","00000001") and int(r[4]) < timestamp for r in rollback), "TQM rollback unconfirmed")
             require(all(r[1] == "0" for r in rows), "unexpected post-OFF sample after rollback")
         print(f"TQM pair held={held}; samples={[(r[0],r[1],r[2],r[3],r[4],r[5:9]) for r in rows]}; not fenced")
-    if mode in ("fw-rxmlo", "fw-rxmlo-hold", "fw-rxmlo-idle"):
+    if mode in ("fw-rxmlo", "fw-rxmlo-hold", "fw-rxmlo-idle", "fw-tqmmlo-hold"):
+        tqm = mode == "fw-tqmmlo-hold"
+        prefix = "tqmmlo" if tqm else "rxmlo"
+        host_prefix = "tqmmlo-host" if tqm else "rxmlo-reo"
+        host_rings = (0,1,2,3) if tqm else (2,3)
         eligible, held, restored, attempted, stamp = one(
-            r"wave7-group: rxmlo-trial eligible=([01]) held=([01]) restored=([01]) attempted=([0-9a-f]{2}) ns=(\d+)$", logs)
+            rf"wave7-group: {prefix}-trial eligible=([01]) held=([01]) restored=([01]) attempted=([0-9a-f]{{2}}) ns=(\d+)$", logs)
         require(int(stamp) < min(off.values()), "RXDMA trial after OFF")
         persistent = mode != "fw-rxmlo"
         require(eligible == held == "1" and restored == ("0" if persistent else "1"), "RXDMA trial did not hold as requested")
         samples = {}
         for member, phase, ring, words, ns in re.findall(
-            r"wave7-group: rxmlo-sample member=(\S+) phase=([012]) ring=([0-3]) words=([0-9a-f:]+) ns=(\d+)$", logs, re.MULTILINE):
+            rf"wave7-group: {prefix}-sample member=(\S+) phase=([012]) ring=([0-3]) words=([0-9a-f:]+) ns=(\d+)$", logs, re.MULTILINE):
             key = member, int(phase), int(ring)
             require(member in MEMBERS and key not in samples and int(ns) < int(stamp), "invalid RXDMA sample")
             values = tuple(int(w,16) for w in words.split(":"))
@@ -324,10 +328,10 @@ def verify(receipt, mode):
                     and values[4] & ~0xc0 == original[4] & ~0xc0, "RXDMA geometry changed")
             require(not (values[4] & 0x3f00 or values[7] & 0x180), "RXDMA state machines busy")
             if (m,r) in configured:
-                require(values[3] == 0x3ff80000 and bool(values[4] & 0x40) == (phase != 1), "RXDMA ring enable/occupancy mismatch")
+                require(values[3] == (0x27fe0000 if tqm else 0x3ff80000) and bool(values[4] & 0x40) == (phase != 1), "RXDMA ring enable/occupancy mismatch")
             else:
                 require(not values[3] and not values[4] & 0x40, "inactive RXDMA ring changed")
-        writes = re.findall(r"wave7-group: rxmlo-write member=(\S+) ring=([0-3]) enable=([01]) before=([0-9a-f]{8}) after=([0-9a-f]{8}) read=(-?\d+) write=(-?\d+) verify=(-?\d+) ns=(\d+)$", logs, re.MULTILINE)
+        writes = re.findall(rf"wave7-group: {prefix}-write member=(\S+) ring=([0-3]) enable=([01]) before=([0-9a-f]{{8}}) after=([0-9a-f]{{8}}) read=(-?\d+) write=(-?\d+) verify=(-?\d+) ns=(\d+)$", logs, re.MULTILINE)
         require(len(writes) == (4 if persistent else 8) and int(attempted,16).bit_count() == 4, "RXDMA write count")
         for enabled, group in ([(False,writes[:4])] if persistent else [(False,writes[:4]),(True,writes[4:])]):
             require({(w[0],int(w[1])) for w in group} == configured, "wrong RXDMA write targets")
@@ -339,7 +343,7 @@ def verify(receipt, mode):
         if persistent:
             reo = {}
             for m,p,r,h,words,ns in re.findall(
-                r"wave7-group: rxmlo-reo member=(\S+) phase=([1234]) ring=([23]) held=([01]) words=([0-9a-f:]+) ns=(\d+)$", logs, re.MULTILINE):
+                rf"wave7-group: {host_prefix} member=(\S+) phase=([1234]) ring=([0-3]) held=([01]) words=([0-9a-f:]+) ns=(\d+)$", logs, re.MULTILINE):
                 phase, ring, stamp_ns = int(p), int(r), int(ns)
                 key = m, phase, ring
                 require(m in MEMBERS and key not in reo, "invalid REO sample key")
@@ -361,13 +365,13 @@ def verify(receipt, mode):
                 require((h == "1") == expected, "REO held flag contradicts sample")
                 reo[key] = expected
             phases = (1,2,3,4) if mode == "fw-rxmlo-idle" else (1,2)
-            require(set(reo) == {(m,p,r) for m in MEMBERS for p in phases for r in (2,3)}, "missing independent REO samples")
+            require(set(reo) == {(m,p,r) for m in MEMBERS for p in phases for r in host_rings}, "missing independent peer samples")
             if mode == "fw-rxmlo-idle":
                 require(all(reo.values()), "REO admission not retained through idle request")
-            held_flag, stamp_ns = one(r"wave7-group: rxmlo-reo-pair held=([01]) ns=(\d+)$", logs)
-            require((held_flag == "1") == all(reo[m,2,r] for m in MEMBERS for r in (2,3))
+            held_flag, stamp_ns = one(rf"wave7-group: {host_prefix}-pair held=([01]) ns=(\d+)$", logs)
+            require((held_flag == "1") == all(reo[m,2,r] for m in MEMBERS for r in host_rings)
                     and retained < int(stamp_ns) < retire, "REO pair status mismatch")
-            print(f"RXDMA/REO pre-OFF disable verified; post-OFF REO host samples held={all(reo.values())}; RXDMA post-OFF unknown; not fenced")
+            print(f"{prefix} pre-OFF disable verified; post-OFF host samples held={all(reo.values())}; not fenced")
         else:
             print("RXDMA/REO paired firmware local gates: both producer and consumer rings disabled and restored; not fenced")
     events = re.findall(r"^.*?\s(\d+\.\d+): (.+)$", trace, re.MULTILINE)
@@ -396,7 +400,7 @@ def verify(receipt, mode):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("receipt", type=Path)
-    parser.add_argument("mode", choices=("observe", "halt", "tcl", "sources", "tcl-block", "rx-gates", "mlo", "mlo-idle", "tqm-idle", "fw-observe", "fw-early", "fw-tqm", "fw-tqm-hold", "fw-tqm-idle", "fw-rxmlo", "fw-rxmlo-hold", "fw-rxmlo-idle"))
+    parser.add_argument("mode", choices=("observe", "halt", "tcl", "sources", "tcl-block", "rx-gates", "mlo", "mlo-idle", "tqm-idle", "fw-observe", "fw-early", "fw-tqm", "fw-tqm-hold", "fw-tqm-idle", "fw-rxmlo", "fw-rxmlo-hold", "fw-rxmlo-idle", "fw-tqmmlo-hold"))
     args = parser.parse_args()
     try:
         verify(args.receipt.read_text(), args.mode)
