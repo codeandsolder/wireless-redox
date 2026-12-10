@@ -403,6 +403,8 @@ impl<'a> Matched<'a> {
 /// Original shared packet classification and actual RF proof.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PacketBinding {
+    /// Full original PID reservation retained with the submitted packet.
+    pub ticket: Ticket,
     /// Original logical interface incarnation.
     pub interface: NonZeroU64,
     /// Original shared peer, not the selected firmware WCID.
@@ -439,6 +441,9 @@ impl PacketObservation {
     #[must_use = "do not fabricate link, traffic or rate provenance"]
     pub fn new(receipt: Receipt, authority: &Authority, binding: &PacketBinding) -> Option<Self> {
         let matched = receipt.telemetry()?;
+        if matched.ticket() != binding.ticket {
+            return None;
+        }
         let egress = authority.packet_egress(matched)?;
         if egress.peer != binding.peer
             || egress.primary != binding.context.channel.primary()
