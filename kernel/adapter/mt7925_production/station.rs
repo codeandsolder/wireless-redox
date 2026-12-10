@@ -2099,7 +2099,6 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         if connection.binding().id() != ticket.connection()
             || peer.connection() != ticket.connection()
             || registry.running(id)? != activation
-            || owner.activation.is_none()
             || owner.key_pending.is_some()
         {
             return Err(dispatch::Error::STALE);
@@ -2124,6 +2123,16 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             ),
             _ => return Err(dispatch::Error::STALE),
         };
+        // Association install is private until the exact native RX
+        // policy and shared Installed completion join. The endpoint
+        // activation transaction (#361) requires that Connected state;
+        // requiring it here would create a circular prerequisite.
+        // Subsequent controlled-port transitions require the already
+        // committed activation. Both TX resolve and RX delivery reject
+        // absent activation, including the interval before host commit.
+        if owner.activation.is_some() != required.is_none() {
+            return Err(dispatch::Error::STALE);
+        }
         let original = owner.original()?;
         let mut mask = 0u16;
         let port = peer.policy();

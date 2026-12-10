@@ -1693,7 +1693,16 @@ where
             ) {
                 return Err(dispatch::Error::STALE);
             }
-            owner.association_ies = Some(bytes);
+            // Association retries have no on-wire request serial. Keep
+            // the first actual encoded IE stream immutable so a delayed
+            // response cannot be reported against a different retry.
+            if let Some(original) = &owner.association_ies {
+                if original.as_slice() != bytes.as_slice() {
+                    return Err(dispatch::Error::STALE);
+                }
+            } else {
+                owner.association_ies = Some(bytes);
+            }
             Ok(())
         })??;
         Ok(prepared)
