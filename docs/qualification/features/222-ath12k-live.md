@@ -33,8 +33,10 @@ disassemblies are under
   d01eef60..d01eef88, WBE PD1 b01d87b0..b01d87cc and
   b01d8928..b01d8950, WBE PD2 d01f3cdc..d01f3cf8 and
   d01f3e54..d01f3e7c. Bits 12..30 are not masked by these serializers.
-  WBE also emits an alternate metadata record 0x4cd/40; its association
-  and semantics are not qualified here.
+  WBE also emits metadata record 0x4cd/40 for module 3 (branch
+  b01d8774..b01d8778, distinct from modules 0..2); three preceding
+  metadata arrays are empty. Module 3 semantics remain unqualified;
+  it must not be interpreted as spectral/CFR/sounding.
 - Use the demonstrably supported 32-bit DMA aperture for owner admission,
   including coherent ring and pointer extents. Raw 40-bit address and
   20-bit upper-word context representation is retained in the descriptor
