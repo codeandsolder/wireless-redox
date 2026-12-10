@@ -1339,3 +1339,58 @@ Evidence paths and hashes:
 - 4PofjS/warm-snapshots.bin: 7bbe8c07e83bb7b2b73e1478b357c86c143ff32d47630872a991d62f96203c57
 - 4PofjS/warm-timestamp-oracle.json: 132489db5ab90b84972d2726b03d992da7b9567574854637de1e9ac19598d013
 - native-burst.bin: 783a1b4a5fe3b799b3b213c1339a928109331d87c40c9238e847d567c7ed86c3
+
+
+### Nominal residual decomposition and coefficient certificate lifecycle — 2026-12-10
+
+All 20 peer feedback pairs across four captured warmed bursts
+satisfy the exact diagnostic identity:
+
+    residual = peer_interval - raw_interval - first_adjustment + second_adjustment
+    raw_interval = 250 ps * (TMR_input - 25 * PHY_coarse)
+
+Adjustments are differences of corrected vs raw lane in nominal
+picoseconds. Ordinary 20 MHz mode, table gate zero, no wrap.
+TXi7uu ch11 dialog 14 vs 15, values in ps:
+
+| Component | 14 | 15 | Difference |
+|---|---:|---:|---:|
+| Peer elapsed | 115818191 | 115813454 | +4737 |
+| Raw local interval | 107150000 | 107350000 | -200000 |
+| First adjustment | -7000 | -7000 | 0 |
+| Second adjustment | -6482000 | -6704000 | +222000 |
+| Corrected local interval | 113625000 | 114047000 | -422000 |
+| Residual | 2193191 | 1766454 | +426737 |
+
+222 ns second adjustment = 200 ns from four fraction counts
+(58 vs 54) plus 22 ns from scaled fine (872 vs 784). Both
+agree with original instructions. Cannot determine which
+physical lane is wrong from interval alone. First vs median
+later residual slopes -64.09, -51.78, +1423.06, -33.19 ppm
+(NZPjJa, yeedP0, TXi7uu, 4PofjS) are not independent
+oscillator estimates because exchange format differs. No
+justified scalar calibration or rejection threshold from
+these measurements. Need independent rate evidence and
+controlled propagation path/delay.
+
+The EngineIo residency interface now consumes a verified
+certificate before the first preparation step, rather than
+merely querying the previous image after preparation. Every
+partial upload, interrupted preparation, cancellation or
+pending destruction leaves the backend without that certificate.
+Only a complete estimator transaction with verified cleanup
+notifies the backend of the exact programmed image. Backend
+may decline retention; it must still invalidate on ownership,
+reset, power, RF configuration or unqualified transition.
+No assumption that boot identity alone establishes retention.
+The lab Rust adapter consumes its experimental image; the
+existing lab harness separately retains successful results.
+Regression tests exercise partial mismatched upload and
+cancellation, successful cold-to-warm reuse and failed
+first preparation write. This is a software lifecycle change,
+not an additional physical retention qualification.
+
+Decomposition evidence: timing-handoff/fine-correction/native-burst-calibration-decomposition.json, SHA256 82e2e2f66923cb32bf6a13f4fd577d155b35de7236f3d1864a4577ab8c8a295c.
+All 56 focused tests (28 base, 13 engine, 15 transaction), strict
+affected Clippy and formatting passed using pinned nightly and
+managed sccache after this lifecycle change.
