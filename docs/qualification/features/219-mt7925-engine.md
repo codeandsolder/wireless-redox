@@ -266,14 +266,15 @@ Native host execution must own the still-latched report, both affected
 receive enables, the physical engine and remap access, retain residual
 history and detect epoch/latch invalidation. The ordinary report route
 experiment establishes MCU handler exclusion for that report stream,
-not a blanket exclusion guarantee. Host-driven execution and cleanup on a live latch have been
-demonstrated, but the captured candidate bank contains no signal.
-Resolve the empty-bank cause and qualify nonzero signal power, compare
-real fine corrections and complete a successful physical exchange.
-Stock upload completes in approximately 12 ms; the native diagnostic
-held the latch about 220 ms. Latency and capture-data retention are
-open hypotheses, not established causes. The special report path, unobserved bank reset mapping
-and physical timestamp calibration remain unqualified.
+not a blanket exclusion guarantee. Host-driven execution and cleanup on
+a live latch now returns nonzero physical samples and a complete
+fine-estimator result after restoring indexed selection bit 4 (see
+the December 10 physical result below). Remaining gates are repeatable
+physical operation, timestamp calibration/comparison, complete successful
+ranging exchange and production ownership. Stock upload completes in
+approximately 12 ms; the successful native diagnostic held the latch
+about 177 ms. The special report path and unobserved bank reset mapping
+remain unqualified.
 
 ## Empty-bank rejection and PCIe page mapping
 
@@ -429,3 +430,49 @@ physical trace correctly fails the new selection check (zero
 coefficient selections, five unselected samples) and records its
 original EmptySamples result with successful acknowledgement and
 cleanup. The post-correction hardware path remains to be tested.
+
+
+### First successful physical native estimator — 2026-12-10
+
+The active #378 claim expired and was recovered on current main
+4cebac2b; all five checkpoint commits cherry-picked cleanly to b21db239.
+The diagnostic module from 3874d291 was unchanged (SHA256
+48ec241d80d251a9946f5e04439fea2fb52d0ff969f2866618b198c578237db9).
+Cold-storage root SSH without explicit BatchMode reached Asus. The
+first lab attempt associated successfully but stopped before insmod
+because the cleaned BPF object was missing; it restored the network.
+Rebuilt tmr-check.bpf.o from retained source using Clang BPF target.
+
+Under atomic Wyse/Asus lease r9tybeQX, the existing stock-kernel
+diagnostic ran on channel 6, 20 MHz, eight requested frames, host-only
+DMA route 0xd001. Capture ap-test-pGISBc:
+
+* Status 1, cause 0, cleanup 0; one pass, three refinement stages.
+* Initial power 893954, gain 56; selected corrections 1044, 903, 903.
+* Original RV32 replay of all 30 actual indexed words independently
+  returns 903, with strength 498307, 728448, 875392 at the three stages.
+* Residual 12100; first/second uncalibrated timestamp-lane values
+  17963622 and 17411355. These are not a calibrated range measurement.
+* All 1344 coefficient selection writes admitted, all 30 candidate
+  writes carry bit 4, every selection retains live bit zero. Sampled
+  selector readback never contains bit 4. No selection errors.
+* 212 batches, 11013 traced accesses, total 176.781 ms; maximum
+  CPU exclusion 1.590 ms. One owned latch acknowledged, remap
+  failure 0, DMA route saved 0xd803 restored, 640 snapshots,
+  capture error 0.
+* BPF capture emitted seven records, with no invalid/read/output
+  errors. Responder success count remained 40; this is a successful
+  physical native PHY estimator transaction, not a complete successful
+  ranging burst. Stock driver and normal Asus wireless restored.
+
+The first successful raw candidate prefixes are now a Rust regression
+test. Full capture and native-replay.json are retained on Asus under
+hostapd-preparation/ap-test-pGISBc. SHA256:
+- native-trace.bin 5ac4ead5c3f3b0e6f06f49f1dea099282177e3628c0d58f5b3196646b73a92b0
+- native-result.bin 2f804fef004dae8feb1f87227c490984635bbbdd7ea4fc8fa17d4b36f4b153e2
+- native-capture.bin a954ad92e5fc2930bdda8cea1f38abe17ec40446a2a42abc239c07ac1a62565f
+- snapshots.bin f415b8acf6f4db0ab4d8686d913f619ed65b36d94b5b465f61aa7a940d01f410
+
+The scoped temporary root Git safe.directory entry was removed and
+both hardware leases released. #378 remains open for its remaining
+physical qualification and production integration gates.
