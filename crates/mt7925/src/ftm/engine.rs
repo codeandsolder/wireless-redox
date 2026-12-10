@@ -216,7 +216,9 @@ impl EngineInput {
     /// is handled separately. No mode or bank is inferred from frequency.
     ///
     /// The physical bank is supplied by the device owner; the August
-    /// CPU-report entry calls the parser with zero.
+    /// CPU-report entry calls the parser with zero. The independently
+    /// sampled retained flag word is the same register as PHY word six;
+    /// differing reads cannot describe one coherent latched input.
     #[must_use = "keep raw decoder output separate from engine ownership"]
     pub const fn decode(
         report: TimingInput,
@@ -226,7 +228,7 @@ impl EngineInput {
         retained_gain_word: u32,
         retained_flag_word: u32,
     ) -> Option<Self> {
-        if phy.alternate_format() {
+        if phy.alternate_format() || phy.words[6] != retained_flag_word {
             return None;
         }
         let Some(banks) = Banks::new((report.metadata >> 14) as u8, physical) else {
