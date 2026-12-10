@@ -1303,3 +1303,40 @@ Diagnostic audit pending. No new hardware run or
 positive RF authority in this interval. Both repositories had no open PRs
 at inspection. Evidence: qualification-20261205-genl/
 mt7925-control-360-20261208/terminal-management-and-prefix-20261210.
+
+Terminal qualification completed at 0962a3e2: production and diagnostic
+Kbuild/modpost passed, pinned kernel ABI unchanged, 2574/2515 audited
+frames with maxima 2040/2008 B. Diagnostic module SHA256
+f268d8c5259497da694f20ea4c3f8ff3af7f79e05a8305874cd5b120e795d3f6.
+Complete MT7925 all-feature regression 388 passed, 0 failed, 3 existing
+ignored fixtures; managed strict all-target/all-feature Clippy retry passed.
+
+### Exact exposed-peer removal receipts
+
+6d313b21 retains the acknowledged removal serial in every affected registry
+record independently of MLD membership. Exact Removed receipt is minted
+only from the acknowledged target; member enumeration and release validate
+the original removal even after the primary is released/reused. Rejected,
+uncertain, unrelated and stale transactions cannot acquire this receipt.
+7f68da32 adds the real STA removal encoder from the acknowledged parent
+BSS selectors, the exclusive closed-key lease removal executor, and native
+peer removal with unpublished abort/uncertain fault handling. The physical
+receive join now accepts Removed, not an arbitrary command ticket, and
+returns StationEventsJoined only after both physical prefixes and mailbox.
+Release validates the exact member and dependencies before status teardown.
+The diagnostic build instantiates these physical helpers. They are not yet
+wired into exposed MLME drain; the unsafe external producer exclusion
+precondition is deliberately unchanged. No release from a firmware ACK
+alone. BSS disconnect and key/peer lifecycle sequencing still need upper
+integration before the device can reconnect.
+
+49 identity tests followed by 55 focused tests (control 29, interface 5,
+key 8, RX 9, station 4) passed; targeted strict Clippy passed. Exact
+7f68da32 production/diagnostic Kbuild/modpost and every stack audit passed,
+2580/2531 audited frames, maxima 2040/2008 B. ABI hashes unchanged.
+Production module SHA256
+4477e09ccc171292be22a9eb61ad10c206c7ece4a7bc12e02a22644de56f970f;
+diagnostic SHA256
+0dca8ea716a4f39bbc9cd20d93ed550fe9c0d911eef90b1cc11f27a5a1ee266c.
+Receipts: qualification-20261205-genl/mt7925-control-360-20261208/
+peer-removal-receipts-20261210. No new hardware run or RF admission changes.
