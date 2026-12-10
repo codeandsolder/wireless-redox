@@ -789,6 +789,27 @@ coldboot_snapshot() (
     printf 'COLD_BOOT_OBSERVATION_PASS\n'
 )
 
+# Read the kernel's own per-CPU interrupt counters from the exact boot.
+# These are service observations, never a proof of CE descriptor
+# consumption, producer exclusion or DMA retirement.
+coldboot_irq_snapshot() (
+    local expected="$1" phase="$2" proc_root="$3" actual
+    case "$phase" in pre-start|post-start|diagnostic) ;; *) return 1 ;; esac
+    actual=$(cat "$proc_root/sys/kernel/random/boot_id") || return 1
+    [ "$actual" = "$expected" ] || return 1
+    printf 'IRQ_SNAPSHOT_BEGIN %s %s\n' "$phase" "$expected"
+    printf '%s\n' '--- irq snapshot uptime before ---'
+    cat "$proc_root/uptime" || return 1
+    printf '%s\n' '--- interrupts ---'
+    cat "$proc_root/interrupts" || return 1
+    printf '%s\n' '--- softirqs ---'
+    cat "$proc_root/softirqs" || return 1
+    printf '%s\n' '--- irq snapshot uptime after ---'
+    cat "$proc_root/uptime" || return 1
+    [ "$(cat "$proc_root/sys/kernel/random/boot_id")" = "$expected" ] || return 1
+    printf 'COLD_BOOT_IRQ_SNAPSHOT_PASS %s %s\n' "$phase" "$expected"
+)
+
 # Retain logs already emitted before a hard lockup can make a later
 # SSH observation impossible. logread writes records directly to its
 # output fd. Wait for the first real record from the follow subscription
@@ -840,8 +861,15 @@ coldboot_start() (
     # shellcheck source=/dev/null
     . /lib/functions/wave7-native-radio.sh
     marker=$(image_helper wave7_native_radio_marker) || return 1
+    coldboot_irq_snapshot "$expected" pre-start /proc || die 'pre-exposure IRQ snapshot incomplete'
     coldboot_live_log image_helper wave7_native_radio_start "$marker" /sys /etc "$attempt/modprobe.log" "$attempt/started" || rc=$?
     if [ -f "$attempt/modprobe.log" ]; then cat "$attempt/modprobe.log" >&2; fi
+    # Attempt this independent capture even when probe fails. A lockup may
+    # prevent the final read; the preceding snapshot and live log remain.
+    if ! coldboot_irq_snapshot "$expected" post-start /proc; then
+        printf '%s\n' 'post-exposure IRQ snapshot incomplete' >&2
+        [ "$rc" != 0 ] || rc=1
+    fi
     [ "$rc" = 0 ] || die 'diagnostic start failed; retain hold until cold restoration'
     [ "$(boot_id)" = "$expected" ] || die 'diagnostic boot changed during start'
     printf 'start_boot_id=%s\nCOLD_BOOT_START_PASS\n' "$expected"
@@ -868,6 +896,7 @@ coldboot_diagnose() (
     cat /proc/uptime
     printf '%s\n' '--- panic and mounts ---'
     cat /proc/sys/kernel/panic /proc/self/mountinfo
+    coldboot_irq_snapshot "$expected" diagnostic /proc || die 'diagnostic IRQ snapshot incomplete'
     printf '%s\n' '--- loaded modules ---'
     cat /proc/modules
     printf '%s\n' '--- remoteproc ---'

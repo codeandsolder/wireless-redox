@@ -269,6 +269,7 @@ diagnose() (
     lease_check "$worker" "$lease"
     [[ $(hold_check "$lease") == "$hold" ]] || die 'recovery hold changed'
     [[ $rc == 0 && $(field "$out/diagnostic.stdout" diagnostic_boot_id) == "$prior" &&
+       $(rg -Fxc "COLD_BOOT_IRQ_SNAPSHOT_PASS diagnostic $prior" "$out/diagnostic.stdout") == 1 &&
        $(rg -Fxc COLD_BOOT_DIAGNOSTIC_CAPTURE_PASS "$out/diagnostic.stdout") == 1 ]] ||
         die 'diagnostic capture incomplete; retain hold'
     printf 'diagnostic-captured\n' >"$out/status"
@@ -296,15 +297,19 @@ start_result() {
        $(rg -Fxc "ABOUT_TO_MODPROBE $(field "$out/pins.txt" module)" "$out/start.stdout") == 1 &&
        $(rg -Fxc COLD_BOOT_START_PASS "$out/start.stdout") == 1 ]] ||
         die 'one-shot start evidence incomplete'
-    awk -v module="$(field "$out/pins.txt" module)" '
-        $0=="COLD_BOOT_LIVE_LOG_READY" {ready=NR}
-        $0=="ABOUT_TO_MODPROBE " module {attempt=NR}
-        $0=="COLD_BOOT_START_PASS" {done=NR}
-        END {exit !(ready && attempt>ready && done>attempt)}' "$out/start.stdout" ||
-        die 'live log subscription did not precede the one-shot start'
     id=$(field "$out/start.stdout" start_boot_id)
     boot_value "$id" && [[ $id != "$stock_boot" && $id == "$(field "$out/start.stdout" boot_id)" ]] ||
         die 'one-shot boot identity changed'
+    # Counter snapshots must bracket the one actual insertion. Require
+    # unique exact boot-bound completion records, not a later snapshot.
+    awk -v module="$(field "$out/pins.txt" module)" -v id="$id" '
+        $0=="COLD_BOOT_IRQ_SNAPSHOT_PASS pre-start " id {pre=NR; npre++}
+        $0=="COLD_BOOT_LIVE_LOG_READY" {ready=NR}
+        $0=="ABOUT_TO_MODPROBE " module {attempt=NR}
+        $0=="COLD_BOOT_IRQ_SNAPSHOT_PASS post-start " id {post=NR; npost++}
+        $0=="COLD_BOOT_START_PASS" {done=NR}
+        END {exit !(npre==1 && npost==1 && pre<ready && ready<attempt && attempt<post && post<done)}' "$out/start.stdout" ||
+        die 'IRQ snapshots and live log did not bracket the one-shot insertion'
     printf '%s\n' "$id"
 }
 verify_started() {
@@ -1153,7 +1158,7 @@ FIXTURE
 cat >/dev/null
 case "$*" in *coldboot-diagnose*)
     printf 'diagnostic_boot_id=11111111-2222-3333-4444-555555555555\n'
-    printf 'attempt=present\nCOLD_BOOT_DIAGNOSTIC_CAPTURE_PASS\n'
+    printf 'attempt=present\nCOLD_BOOT_IRQ_SNAPSHOT_PASS diagnostic 11111111-2222-3333-4444-555555555555\nCOLD_BOOT_DIAGNOSTIC_CAPTURE_PASS\n'
     ;;
 *) exit 99 ;;
 esac
@@ -1188,7 +1193,7 @@ FIXTURE
 
     cp -a "$tmp/failed-start" "$tmp/start-fixture"
     cp "$tmp/unexposed-receipt/observation.txt" "$tmp/start-fixture/start.stdout"
-    printf 'COLD_BOOT_LIVE_LOG_READY\nABOUT_TO_MODPROBE wireless_ath12k_coldboot_native\nstart_boot_id=%s\nCOLD_BOOT_START_PASS\n' "$fixture_boot" >>"$tmp/start-fixture/start.stdout"
+    printf 'COLD_BOOT_IRQ_SNAPSHOT_PASS pre-start %s\nCOLD_BOOT_LIVE_LOG_READY\nABOUT_TO_MODPROBE wireless_ath12k_coldboot_native\nCOLD_BOOT_IRQ_SNAPSHOT_PASS post-start %s\nstart_boot_id=%s\nCOLD_BOOT_START_PASS\n' "$fixture_boot" "$fixture_boot" "$fixture_boot" >>"$tmp/start-fixture/start.stdout"
     printf '0\n' >"$tmp/start-fixture/start.rc"
     printf 'started-diagnostic\n' >"$tmp/start-fixture/status"
     start_seal "$tmp/start-fixture" >"$tmp/start-fixture/start.sha256"
@@ -1202,6 +1207,14 @@ FIXTURE
         start_seal "$tmp/start-fixture" >"$tmp/start-fixture/start.sha256"
         reject verify_started "$tmp/pins" "$tmp/stock" "$fixture_hold" "$tmp/start-fixture"
     done
+    for x in pre-start post-start; do
+        sed "/^COLD_BOOT_IRQ_SNAPSHOT_PASS $x /d" "$tmp/start.good" >"$tmp/start-fixture/start.stdout"
+        start_seal "$tmp/start-fixture" >"$tmp/start-fixture/start.sha256"
+        reject verify_started "$tmp/pins" "$tmp/stock" "$fixture_hold" "$tmp/start-fixture"
+    done
+    sed "s/^COLD_BOOT_IRQ_SNAPSHOT_PASS post-start .*/COLD_BOOT_IRQ_SNAPSHOT_PASS post-start 66666666-7777-8888-9999-aaaaaaaaaaaa/" "$tmp/start.good" >"$tmp/start-fixture/start.stdout"
+    start_seal "$tmp/start-fixture" >"$tmp/start-fixture/start.sha256"
+    reject verify_started "$tmp/pins" "$tmp/stock" "$fixture_hold" "$tmp/start-fixture"
     cp "$tmp/start.good" "$tmp/start-fixture/start.stdout"
     printf '9\n' >"$tmp/start-fixture/start.rc"
     start_seal "$tmp/start-fixture" >"$tmp/start-fixture/start.sha256"
@@ -1422,6 +1435,27 @@ MOUNTS
     # The actual shell wrapper must subscribe before invoking its
     # callback, preserve emitted records and stop only its own readers.
     sed '/^case "${1:-}" in$/,$d' "$remote" >"$tmp/live-log-functions"
+    # Run the actual read-only snapshot function on a synthetic procfs.
+    local irq_proc="$tmp/irq-proc"
+    mkdir -p "$irq_proc/sys/kernel/random"
+    printf '%s\n' "$fixture_boot" >"$irq_proc/sys/kernel/random/boot_id"
+    printf '12.34 56.78\n' >"$irq_proc/uptime"
+    printf '           CPU0       CPU1\n 42:          1          2    GICv3  42 Level  ce0\n' >"$irq_proc/interrupts"
+    printf '           CPU0       CPU1\n   NET_RX:          3          4\n' >"$irq_proc/softirqs"
+    cat >"$tmp/irq-fixture" <<'IRQ_FIXTURE'
+#!/usr/bin/env bash
+set -euo pipefail
+source "$1"
+coldboot_irq_snapshot "$2" "$3" "$4"
+IRQ_FIXTURE
+    bash "$tmp/irq-fixture" "$tmp/live-log-functions" "$fixture_boot" pre-start "$irq_proc" >"$tmp/irq-pre"
+    rg -Fx "COLD_BOOT_IRQ_SNAPSHOT_PASS pre-start $fixture_boot" "$tmp/irq-pre" >/dev/null
+    rg -Fx ' 42:          1          2    GICv3  42 Level  ce0' "$tmp/irq-pre" >/dev/null
+    rg -Fx '   NET_RX:          3          4' "$tmp/irq-pre" >/dev/null
+    reject bash "$tmp/irq-fixture" "$tmp/live-log-functions" 66666666-7777-8888-9999-aaaaaaaaaaaa post-start "$irq_proc"
+    rm "$irq_proc/interrupts"
+    reject bash "$tmp/irq-fixture" "$tmp/live-log-functions" "$fixture_boot" diagnostic "$irq_proc"
+    if rg -q '^COLD_BOOT_IRQ_SNAPSHOT_PASS' "$tmp/rejected"; then die 'incomplete counter capture admitted'; fi
     cat >"$tmp/live-log-fixture" <<'LOG_FIXTURE'
 #!/usr/bin/env bash
 set -euo pipefail

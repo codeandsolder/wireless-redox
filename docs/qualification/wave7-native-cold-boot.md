@@ -784,3 +784,46 @@ the separate read-only partition check and seal its recovery
 receipt before permitting the operator cold cycle. Use
 separate adequately bounded stage and arm executions next
 time; the whole partition reads dominate their wall time.
+
+### Second corrected trial result and restoration
+
+The independently read-back arm and sealed staged NAND were correct.
+The 2026-12-10 second diagnostic cold boot (boot ID
+6ccd69b6-c7a5-482b-b24f-a17fb1cc99d7) reached wired management and
+loaded the original module. All three remote processors reached
+running, unlike the first attempt. The IRQ-context QRTR callback
+warned at __local_bh_enable_ip; device 1 then failed first HTC
+control ticket serial 1 (HTT service CONNECT response timeout).
+There were no successful native wiphys or associated data. The
+software publication alone does not establish CE consumption.
+
+The operator cold-restored stock (boot
+bc721f2a-fe3c-4afa-a074-4ab57ecacc0c) with the observed LEDs
+extinguished plus five seconds, retaining the wired management
+cable. The reusable cleanup verified the byte-identical original
+raw boot environment, original MLO links, automatic bootfail=0
+and entire erased acerdata partition SHA256
+258d5a30be59639a2a3bf46ce538ede57d1c6b781ce62daed789ceda91384da6.
+Zero bad blocks/uncorrectable ECC; final readback corrected_bits=5.
+Original SSH trust restored, receipt seal verified, recovery hold
+cleared and lease released. Evidence under
+build/wr-coldboot-coordinator-2231/direct-nand-2240
+in the campaign state. No new exposure until #355's corrected
+startup candidate and #272's exact FIT admission.
+
+### Boot-bound interrupt evidence for the next trial
+
+The one-shot harness now records raw /proc/interrupts and
+/proc/softirqs, bracketed by monotonic uptime and exact boot ID,
+immediately before insertion and after return (including failure).
+The independent read-only diagnostic records the same observation
+on the admitted boot. A successful receipt requires complete,
+unique before/after markers from that boot in order around the
+actual insertion. A missing or foreign observation never admits
+a start; a timeout or lockup retains the earlier snapshot, live
+log and original recovery hold. No automatic retry or hardware
+operation is added. Interrupt counts are service evidence, not
+descriptor consumption, firmware response or physical DMA fencing;
+#355's original mapped CE owner observations remain required.
+The real shell self-test covers complete/missing/foreign snapshots
+and retains the original NAND and supervised start rejection tests.
