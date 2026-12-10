@@ -1282,3 +1282,31 @@ actual emitted image claimed.
 Evidence: indexed test, full solver output, actual root installed
 list, signature/identity logs and module closure JSON in the same
 wave7-package-inventory-20261210-1028 admission directory.
+
+### Actual packaged persistent storage implementation
+
+Selected signed BusyBox 1.38.0-r6 APK installed with actual musl/GCC
+runtime dependencies. Target BusyBox stat -c '%u:%a' matched host
+stat (1000:640) and stat -c '%d' matched the actual fixture device
+identifier. No target execution substitutes or hidden Kconfig-only
+assumptions.
+
+Actual signed fstools 2026.11.28~b5f65a44-r5 APK and runtime closure
+installed from signed index and verified with the corrected APK
+identity gate. Ran OpenWrt's existing
+scripts/wave7/host/tests/test-wave7-fstools-reset.sh against the
+extracted ARM64 binaries and library, using managed sccache for
+boundary fixtures and unprivileged user/mount namespace for the
+private recovery paths. WAVE7_REAL_FSTOOLS_RESET_PASS: actual
+factory reset and interrupted recovery preserved the journal and
+raw-volume fixture, rejected wrong/ambiguous mounts and raw erase
+requests, retained configuration backup as intended, and exercised
+ordinary unnamed-overlay semantics. No physical NAND operation.
+The temporary installed root was removed. Evidence logs and hashes
+retained in wave7-package-inventory-20261210-1028.
+
+Latest #355 combined candidate a2ca39bba8e7b51e4096239a531cb6ad98ad2510
+still has the exact 0508 kernel patch digest
+a4cbc5842eecdeba6f8ebdfc73a7bf2f6c1042dd07143a35fa9cc3fe66c804d7;
+the existing production kernel ABI remains applicable to that patch.
+Concrete physical fence registration still required; source pin unchanged.
