@@ -239,3 +239,17 @@ after #259 composition, no duplicate parser. Native #311 gate
 remains; direct native timing, QTimer/TQM snapshot service admission,
 negative/wrap/reset behavior, fractional offset and actual RX/data TX
 boundary and uncertainty remain to be demonstrated before PHC exposure.
+
+### Separate report-header timestamp
+
+The same capture has 97 IPQ and 98 QCN full common beacon reports.
+Subtract the member-qualified local TSF start from the original
+32-bit report-header timestamp modulo 2^32:
+- IPQ: 811..991 us (median 876), FES 559 us, PHY TX 546 us.
+- QCN: 788..892 us (median 833), FES 521 us, PHY TX 508 us.
+
+All deltas are after the reported FES, with variable residuals.
+The header is compatible with a low-32 local TSF report-time
+observation on both chips, not the original PPDU start or a fixed
+RF-end correction. Its precise reference remains unqualified.
+Handoff https://github.com/codeandsolder/wireless-redox/issues/259#issuecomment-7588227490 .
