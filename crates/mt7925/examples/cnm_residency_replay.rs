@@ -3,18 +3,10 @@
 //! These traces are not full packet captures: reserved bytes and negotiated
 //! link identities were not logged, and must not be inferred from this replay.
 
-use std::{
-    io::{self, BufRead},
-    num::NonZeroU64,
-};
-use wireless_mac80211::telemetry::Clock;
+use std::io::{self, BufRead};
 use wireless_mt7925::{
-    cnm_residency::{self, Ingest, Owner, Report},
-    mcu_rx::{Origin, Sequencer},
-    pci::RingKind,
-    session::{Epoch, Session},
-    station::Registry,
-    transport::{Received, Routed},
+    cnm_residency::{self, Report},
+    session::Event,
 };
 
 #[path = "cnm_residency_replay/trace.rs"]
@@ -22,26 +14,21 @@ mod trace;
 
 use trace::{Context, Envelope, Event as TraceEvent};
 
-fn clock() -> Result<Clock, String> {
-    Ok(Clock {
-        domain: NonZeroU64::MIN,
-        hz: number(1_000_000)?,
-    })
-}
-
 fn check<T, E: core::fmt::Debug>(result: Result<T, E>) -> Result<T, String> {
     result.map_err(|error| format!("{error:?}"))
 }
 
-fn number(n: u64) -> Result<NonZeroU64, String> {
-    NonZeroU64::new(n).ok_or_else(|| "zero identity".into())
-}
-
 fn field<T: core::str::FromStr>(input: &str, name: &str) -> Result<T, String> {
-    input
+    let mut fields = input
         .split_whitespace()
-        .find_map(|part| part.strip_prefix(name))
-        .ok_or_else(|| format!("missing {name}: {input}"))?
+        .filter_map(|part| part.strip_prefix(name));
+    let value = fields
+        .next()
+        .ok_or_else(|| format!("missing {name}: {input}"))?;
+    if fields.next().is_some() {
+        return Err(format!("duplicate {name}: {input}"));
+    }
+    value
         .parse()
         .map_err(|_| format!("invalid {name}: {input}"))
 }
@@ -81,6 +68,9 @@ impl Header {
             length: field(input, "length=")?,
         })
     }
+    fn unsolicited(&self) -> bool {
+        self.seq == 0 && self.option == 6 && self.extended == 0
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -98,13 +88,19 @@ struct ScanPair {
 }
 
 #[derive(Debug)]
+struct ScanTail {
+    pair: ScanPair,
+    context: Context,
+    remaining: usize,
+    next_tag: u16,
+}
+
+#[derive(Default, Debug)]
 struct Trial {
-    registry: Registry,
-    owner: Owner,
-    ingress: Sequencer,
-    pending_absence: Option<(Header, Origin)>,
-    pending_scan: Option<u64>,
+    pending_absence: Option<Header>,
+    pending_scan: Option<Header>,
     pending_scan_tlv: Option<(u64, Context)>,
+    scan_tail: Option<ScanTail>,
     request: Option<u64>,
     observations: Vec<Observation>,
     scans: Vec<ScanPair>,
@@ -112,45 +108,26 @@ struct Trial {
 }
 
 impl Trial {
-    fn new(index: u64) -> Result<Self, String> {
-        let epoch = Epoch {
-            device: number(index)?,
-            generation: NonZeroU64::MIN,
-        };
-        let registry = Registry::new(epoch);
-        let owner = Owner::new(epoch, clock()?);
-        let ingress = Sequencer::new(epoch, clock()?);
-        // The trace establishes firmware BSS indices, not negotiated link
-        // identities or station lifetimes. Replay exclusively as raw evidence.
-        Ok(Self {
-            registry,
-            owner,
-            ingress,
-            pending_absence: None,
-            pending_scan: None,
-            pending_scan_tlv: None,
-            request: None,
-            observations: Vec::new(),
-            scans: Vec::new(),
-            aborted: 0,
-        })
-    }
-
     fn header(&mut self, event: TraceEvent<'_>, input: &str) -> Result<(), String> {
-        // The old trace does not establish a physical RX ring; the replay-only
-        // placeholder below is not a measurement of ring provenance.
-        let received = check(self.ingress.stamp(RingKind::RxMcu, event.time))?;
         match field::<u8>(input, "eid=")? {
             41 => {
                 let header = Header::parse(event, input)?;
-                if header.length != 56 || self.pending_absence.replace((header, received)).is_some()
+                if header.length != 56
+                    || !header.unsolicited()
+                    || self.pending_absence.replace(header).is_some()
                 {
                     return Err("unmatched or unexpected CNM header".into());
                 }
             }
             14 => {
-                if self.request.is_none() || self.pending_scan.replace(event.time).is_some() {
-                    return Err("unmatched raw scan receipt".into());
+                let header = Header::parse(event, input)?;
+                if !header.unsolicited()
+                    || usize::from(header.length)
+                        < wireless_mt7925::mcu::RX_HEADER_LEN + 4 + 12 + 8 + 8
+                    || self.request.is_none_or(|request| request >= event.time)
+                    || self.pending_scan.replace(header).is_some()
+                {
+                    return Err("unmatched or unexpected raw scan receipt".into());
                 }
             }
             _ => {}
@@ -159,7 +136,7 @@ impl Trial {
     }
 
     fn absence(&mut self, event: TraceEvent<'_>, input: &str) -> Result<(), String> {
-        let (header, received) = self
+        let header = self
             .pending_absence
             .take()
             .ok_or("no original CNM header")?;
@@ -179,31 +156,18 @@ impl Trial {
         let payload = [
             bss, 0, 0, 0, tag_low, tag_high, len_low, len_high, flag, quota, 0, 0,
         ];
-        let mut packet = [0; wireless_mt7925::mcu::RX_HEADER_LEN + 12];
-        packet[36] = cnm_residency::EVENT;
-        packet[37] = header.seq;
-        packet[38] = header.option;
-        packet[40] = header.extended;
-        packet[wireless_mt7925::mcu::RX_HEADER_LEN..].copy_from_slice(&payload);
-        let received = Received {
-            origin: received,
-            len: packet.len(),
-        };
-        let mut session = Session::new(self.registry.epoch());
-        let Routed::Event(observation) = check(received.route(&mut session, &packet))? else {
-            return Err("unmatched reconstructed event".into());
-        };
-        if check(self.owner.ingest(&self.registry, observation))? != Ingest::Unbound {
-            return Err("unexpected attributed or duplicate trace record".into());
-        }
-        let raw = self
-            .owner
-            .latest_raw(bss)
-            .ok_or("missing raw trace record")?;
-        if raw.received() != received.origin {
-            return Err("raw trace receipt mismatch".into());
-        }
-        let report = raw.report();
+        // A trace is not a physical RX receipt. Exercise only the pure
+        // decoder; do not manufacture an epoch, station or ring identity.
+        let decoded = check(cnm_residency::decode(Event {
+            id: cnm_residency::EVENT,
+            extended_id: header.extended,
+            sequence: header.seq,
+            options: header.option,
+            source_destination: 0,
+            payload: &payload,
+        }))?
+        .ok_or("missing reconstructed CNM record")?;
+        let report = decoded.report;
         if (report.bss, report.flag, report.quota) != (bss, flag, quota) {
             return Err("decoded trace field mismatch".into());
         }
@@ -216,15 +180,44 @@ impl Trial {
     }
 
     fn scan_tlv(&mut self, event: TraceEvent<'_>, input: &str) -> Result<(), String> {
-        if field::<u16>(input, "tag=")? == 0
-            && (field::<u16>(input, "length=")? != 12
-                || field::<u8>(input, "scanning=")? != 1
-                || self.request.is_none()
-                || self.pending_scan.is_none_or(|raw| raw > event.time)
-                || self
-                    .pending_scan_tlv
-                    .replace((event.time, event.context()))
-                    .is_some())
+        let tag = field::<u16>(input, "tag=")?;
+        let length = field::<u16>(input, "length=")?;
+        let scanning = field::<u8>(input, "scanning=")?;
+        if let Some(tail) = self.scan_tail.as_mut() {
+            if !event.matches(&tail.context)
+                || event.time < tail.pair.api
+                || scanning != 0
+                || tag != tail.next_tag
+                || (tag == 1 && length != 8)
+                || (tag == 2 && (length < 8 || !(length - 8).is_multiple_of(8)))
+            {
+                return Err("scan suffix lacks original geometry or execution context".into());
+            }
+            tail.remaining = tail
+                .remaining
+                .checked_sub(usize::from(length))
+                .ok_or("scan TLV exceeds raw extent")?;
+            if tag == 2 {
+                if tail.remaining != 0 {
+                    return Err("scan TLVs do not cover original raw extent".into());
+                }
+                self.scans
+                    .push(self.scan_tail.take().ok_or("missing scan suffix")?.pair);
+            } else {
+                tail.next_tag = 2;
+            }
+        } else if tag != 0
+            || length != 12
+            || scanning != 1
+            || self.request.is_none()
+            || self
+                .pending_scan
+                .as_ref()
+                .is_none_or(|raw| raw.time > event.time)
+            || self
+                .pending_scan_tlv
+                .replace((event.time, event.context()))
+                .is_some()
         {
             return Err("scan TLV lacks its original active scan receipt".into());
         }
@@ -241,16 +234,29 @@ impl Trial {
                     .pending_scan_tlv
                     .take()
                     .ok_or("missing active scan TLV")?;
-                if !(event.matches(&context) && request < raw && raw <= tlv && tlv <= time)
-                    || time - raw >= 500_000
+                if !(event.matches(&context)
+                    && request < raw.time
+                    && raw.time <= tlv
+                    && tlv <= time)
+                    || time - raw.time >= 500_000
                     || time - tlv >= 1000
+                    || self.scan_tail.is_some()
                 {
                     return Err("unqualified scan correlation".into());
                 }
-                self.scans.push(ScanPair {
-                    mcu: raw,
-                    api: time,
-                    tlv,
+                // The callback is emitted inside tag zero; only the
+                // subsequent two TLV logs establish the complete extent.
+                self.scan_tail = Some(ScanTail {
+                    pair: ScanPair {
+                        mcu: raw.time,
+                        api: time,
+                        tlv,
+                    },
+                    context,
+                    remaining: usize::from(raw.length)
+                        .checked_sub(wireless_mt7925::mcu::RX_HEADER_LEN + 4 + 12)
+                        .ok_or("short scan extent")?,
+                    next_tag: 1,
                 });
             }
             1 => {
@@ -307,6 +313,7 @@ impl Counts {
         if trial.pending_absence.is_some()
             || trial.pending_scan.is_some()
             || trial.pending_scan_tlv.is_some()
+            || trial.scan_tail.is_some()
         {
             return Err("unpaired raw event at trial boundary".into());
         }
@@ -405,7 +412,6 @@ impl Counts {
 
 fn replay(input: impl BufRead) -> Result<Counts, String> {
     let mut trial = None;
-    let mut index = 0;
     let mut counts = Counts::default();
     for line in input.lines() {
         let line = check(line)?;
@@ -416,8 +422,7 @@ fn replay(input: impl BufRead) -> Result<Counts, String> {
             if let Some((old, envelope)) = trial.take() {
                 counts.trial(&old, Envelope::finish(envelope)?)?;
             }
-            index += 1;
-            trial = Some((Trial::new(index)?, Envelope::new()));
+            trial = Some((Trial::default(), Envelope::new()));
         } else {
             let (trial, envelope) = trial.as_mut().ok_or("missing trial boundary")?;
             if let Some(event) = envelope.line(&line)? {

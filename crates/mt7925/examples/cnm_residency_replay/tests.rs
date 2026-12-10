@@ -12,19 +12,21 @@ commit overrun: 0
 dropped events: 0
 read events: 0
 /sys/kernel/tracing/instances/test/per_cpu/cpu1/stats
-entries: 3
+entries: 5
 overrun: 0
 commit overrun: 0
 dropped events: 0
 read events: 0
 TRACE_DATA
-# entries-in-buffer/entries-written: 6/6   #P:2
+# entries-in-buffer/entries-written: 8/8   #P:2
 napi-1 [000] b.... 1.000010: mt7925_lab_mcu_rx: eid=41 seq=0 option=6 ext_eid=0 length=56
 napi-1 [000] b.... 1.000020: mt7925_lab_absence: bss=0 tag=0 len=8 absent=0 quota=0
 worker-1 [001] ..... 1.000030: mt7925_lab_scan_req: seq=129 bss=0
 napi-1 [000] b.... 1.000040: mt7925_lab_mcu_rx: eid=14 seq=0 option=6 ext_eid=0 length=372
 worker-2 [001] ..... 1.000050: mt7925_lab_scan_tlv: tag=0 length=12 scanning=1
 worker-2 [001] ..... 1.000060: api_scan_completed: phy0 aborted:0
+worker-2 [001] ..... 1.000061: mt7925_lab_scan_tlv: tag=1 length=8 scanning=0
+worker-2 [001] ..... 1.000062: mt7925_lab_scan_tlv: tag=2 length=304 scanning=0
 TRACE_END
 TRACE_CLEANUP rc=0
 ";
@@ -32,7 +34,7 @@ TRACE_CLEANUP rc=0
 #[test]
 fn original_contexts_and_cross_worker_scan_correlation() -> Result<(), String> {
     let report = replay(VALID.as_bytes())?;
-    assert_eq!((report.trials, report.trace_entries), (1, 6));
+    assert_eq!((report.trials, report.trace_entries), (1, 8));
     assert_eq!(
         (report.present, report.paired, report.unfinished_scans),
         (1, 1, 0)
@@ -64,7 +66,7 @@ fn full_capture_integrity_is_independent_of_selected_event_pairs() {
         VALID.replace("overrun: 0", "overrun: 1"),
         VALID.replace("read events: 0", "read events: 1"),
         VALID.replace("dropped events: 0\n", ""),
-        VALID.replace("6/6", "6/7"),
+        VALID.replace("8/8", "8/9"),
         VALID.replace("1.000040: mt7925_lab_mcu_rx", "1.000005: mt7925_lab_mcu_rx"),
         VALID.replace("worker-1 [001]", "worker-1 [000]"),
         VALID.replace("TRACE_CLEANUP rc=0", "TRACE_CLEANUP rc=1"),
@@ -79,7 +81,8 @@ fn full_capture_integrity_is_independent_of_selected_event_pairs() {
 fn unfinished_scan_is_not_a_completed_correlation() -> Result<(), String> {
     let input = VALID
         .replace("entries: 3", "entries: 2")
-        .replace("6/6", "4/4")
+        .replace("entries: 5", "entries: 2")
+        .replace("8/8", "4/4")
         .replace(
             "worker-2 [001] ..... 1.000050: mt7925_lab_scan_tlv: tag=0 length=12 scanning=1\n",
             "",
@@ -88,6 +91,8 @@ fn unfinished_scan_is_not_a_completed_correlation() -> Result<(), String> {
             "worker-2 [001] ..... 1.000060: api_scan_completed: phy0 aborted:0\n",
             "",
         )
+        .replace("worker-2 [001] ..... 1.000061: mt7925_lab_scan_tlv: tag=1 length=8 scanning=0\n", "")
+        .replace("worker-2 [001] ..... 1.000062: mt7925_lab_scan_tlv: tag=2 length=304 scanning=0\n", "")
         .replace(
             "napi-1 [000] b.... 1.000040: mt7925_lab_mcu_rx: eid=14 seq=0 option=6 ext_eid=0 length=372",
             "worker-1 [001] ..... 1.000040: tracing_mark_write: final",
@@ -98,4 +103,62 @@ fn unfinished_scan_is_not_a_completed_correlation() -> Result<(), String> {
         (0, 0, 1)
     );
     Ok(())
+}
+
+#[test]
+fn callback_alone_cannot_complete_a_scan_with_missing_or_foreign_suffix() {
+    for invalid in [
+        VALID.replace("eid=14 seq=0 option=6", "eid=14 seq=0 option=2"),
+        VALID.replace("eid=14 seq=0", "eid=14 seq=1"),
+        VALID.replace("length=372", "length=364"),
+        VALID.replace("tag=2 length=304", "tag=2 length=296"),
+        VALID.replace("tag=2 length=304", "tag=3 length=304"),
+        VALID.replace("tag=1 length=8 scanning=0", "tag=1 length=8 scanning=1"),
+        VALID.replace(
+            "worker-2 [001] ..... 1.000062",
+            "worker-3 [001] ..... 1.000062",
+        ),
+        VALID.replace(
+            "mt7925_lab_scan_tlv: tag=2 length=304 scanning=0",
+            "tracing_mark_write: not a TLV",
+        ),
+    ] {
+        assert!(replay(invalid.as_bytes()).is_err());
+    }
+}
+
+#[test]
+fn reconstructed_cnm_requires_original_unsolicited_header() {
+    for invalid in [
+        VALID.replace("eid=41 seq=0 option=6", "eid=41 seq=0 option=4"),
+        VALID.replace("eid=41 seq=0", "eid=41 seq=1"),
+        VALID.replace("ext_eid=0 length=56", "ext_eid=1 length=56"),
+    ] {
+        assert!(replay(invalid.as_bytes()).is_err());
+    }
+}
+
+#[test]
+fn next_request_may_start_while_previous_worker_finishes_suffix() -> Result<(), String> {
+    let input = VALID
+        .replace("entries: 3", "entries: 4")
+        .replace("8/8", "9/9")
+        .replace(
+            "worker-2 [001] ..... 1.000061: mt7925_lab_scan_tlv:",
+            "user-7 [000] ..... 1.000061: mt7925_lab_scan_req: seq=130 bss=0\nworker-2 [001] ..... 1.000061: mt7925_lab_scan_tlv:",
+        );
+    let report = replay(input.as_bytes())?;
+    assert_eq!((report.paired, report.unfinished_scans), (1, 1));
+    Ok(())
+}
+
+#[test]
+fn conflicting_duplicate_logged_fields_are_rejected() {
+    for invalid in [
+        VALID.replace("eid=41 seq=0", "eid=41 seq=0 seq=1"),
+        VALID.replace("tag=2 length=304", "tag=2 length=304 length=296"),
+        VALID.replace("aborted:0", "aborted:0 aborted:1"),
+    ] {
+        assert!(replay(invalid.as_bytes()).is_err());
+    }
 }
