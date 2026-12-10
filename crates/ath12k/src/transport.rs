@@ -8,6 +8,7 @@
 //! returns HTC credits. A new boot identity requires actual device quiescence.
 
 use crate::{
+    clock_telemetry::{self, MloOffset, Origin, ReceivedOffset},
     dp_lmac,
     htc::{self, ConnectRequest, ConnectResponse, Endpoint, Header, Ready, Service, Trailer},
     htt, key_program, mgmt_tx, peer,
@@ -600,6 +601,14 @@ pub enum Inbound<'a> {
         /// Transmit pipe to poll, if the event used an HTC endpoint.
         poll_tx_pipe: Option<u8>,
     },
+    /// Original timing report, independently bound to this transport's boot.
+    /// A malformed report is local to telemetry, not a lifecycle fault.
+    MloOffset {
+        /// Raw timing evidence or its exact decoding error.
+        report: Result<ReceivedOffset, clock_telemetry::Error>,
+        /// Transmit pipe to poll when the notification used HTC.
+        poll_tx_pipe: Option<u8>,
+    },
     /// Raw HTT payload on the data receive path.
     RawHtt(&'a [u8]),
     /// Frame consumed without further protocol dispatch.
@@ -1106,19 +1115,6 @@ impl Transport {
         match self.lane {
             Lane::Running => self.radio_ready,
             _ => None,
-        }
-    }
-
-    /// Identity of the acknowledged radio for unsolicited observations.
-    /// Control reservations do not erase the radio identity. This is not
-    /// runtime command or datapath admission.
-    pub(crate) const fn observation_radio(&self) -> Option<Radio> {
-        if matches!(self.lane, Lane::Faulted) {
-            return None;
-        }
-        match &self.radio_ready {
-            Some(ready) => Some(ready.radio()),
-            None => None,
         }
     }
 
@@ -3097,7 +3093,9 @@ impl Transport {
                 if let Some(event) = Self::htt_peer_event(bytes)? {
                     return self.accept_peer(peers, event, None);
                 }
-                Ok(Inbound::RawHtt(bytes))
+                Ok(self
+                    .timing_event(bytes, None)
+                    .unwrap_or(Inbound::RawHtt(bytes)))
             }
             crate::ce_profile::Receive::None => Ok(Inbound::Discard),
         }
@@ -3132,6 +3130,10 @@ impl Transport {
             if frame.payload.first() == Some(&0) {
                 self.accept_htt_version(Some(endpoint), frame.payload, Some(frame.trailer))?;
                 return Ok(service);
+            }
+            if let Some(event) = self.timing_event(frame.payload, Some(binding.tx_pipe)) {
+                self.apply_credits(frame.trailer)?;
+                return Ok(event);
             }
             if let Some(event) = Self::htt_peer_event(frame.payload)? {
                 self.apply_credits(frame.trailer)?;
@@ -3182,6 +3184,24 @@ impl Transport {
         }
         self.apply_credits(frame.trailer)?;
         Ok(service)
+    }
+
+    fn timing_event<'a>(&self, bytes: &'a [u8], poll_tx_pipe: Option<u8>) -> Option<Inbound<'a>> {
+        if bytes.first() != Some(&clock_telemetry::MLO_OFFSET_ID) {
+            return None;
+        }
+        // Unsolicited observations can arrive during an unrelated command.
+        // Control-lane reservations must not erase the acknowledged radio.
+        let origin = self
+            .radio_ready
+            .as_ref()
+            .map_or(Origin::Boot(self.boot), |ready| {
+                Origin::Radio(ready.radio())
+            });
+        Some(Inbound::MloOffset {
+            report: MloOffset::parse(bytes).map(|report| ReceivedOffset::new(origin, report)),
+            poll_tx_pipe,
+        })
     }
 
     fn accept_regulatory<'a>(

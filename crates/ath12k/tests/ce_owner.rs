@@ -5142,3 +5142,129 @@ mod tx_bank_cases;
 
 #[path = "support/data_vdev.rs"]
 mod data_vdev_cases;
+
+#[test]
+fn htt_clock_observations_keep_the_original_boot_and_credit_progress() -> Result<(), String> {
+    use wireless_ath12k::clock_telemetry::{self, MloOffset, Origin, ReceivedOffset};
+    let (mut transport, wmi) = htc_transport(PIPE.boot, HTC_PIPE.pipe)?;
+    let htt = transport
+        .service_endpoint(Service::HTT)
+        .ok_or("HTT endpoint")?;
+    let mut report = [0; 32];
+    report[0] = 0x28;
+    report[1] = 1; // Not evidence for an independently acknowledged radio.
+    let parsed = check(MloOffset::parse(&report))?;
+    let before = transport.available(wmi);
+    for payload in [&report[..], &report[..31]] {
+        let expected = if payload.len() == 32 {
+            Ok(ReceivedOffset::new(Origin::Boot(PIPE.boot), parsed))
+        } else {
+            Err(clock_telemetry::Error::Length)
+        };
+        let mut frame = vec![
+            htt.get(),
+            2,
+            u8::try_from(payload.len() + 8).map_err(|e| e.to_string())?,
+            0,
+            8,
+            0,
+            0,
+            0,
+        ];
+        frame.extend_from_slice(payload);
+        frame.extend_from_slice(&[1, 4, 0, 0, wmi.get(), 2, 0, 0]);
+        let length = u16::try_from(frame.len()).map_err(|e| e.to_string())?;
+        let cpu = check(
+            receive_frame(PIPE, frame, length)?
+                .sync(|owner, _, _| Ok::<_, ce_owner::SyncFailure<_, String>>(owner)),
+        )?;
+        let delivered = cpu.dispatch(
+            &mut transport,
+            Vec::as_slice,
+            |event| {
+                assert_eq!(
+                    event,
+                    transport::Inbound::MloOffset {
+                        report: expected,
+                        poll_tx_pipe: Some(4)
+                    }
+                );
+            },
+            None,
+        );
+        check(delivered.result)?;
+        assert_eq!(delivered.owner.len(), 2048);
+
+        let length = u16::try_from(payload.len()).map_err(|e| e.to_string())?;
+        let cpu = check(
+            receive_frame(Identity { pipe: 5, ..PIPE }, payload.to_vec(), length)?
+                .sync(|owner, _, _| Ok::<_, ce_owner::SyncFailure<_, String>>(owner)),
+        )?;
+        let delivered = cpu.dispatch(
+            &mut transport,
+            Vec::as_slice,
+            |event| {
+                assert_eq!(
+                    event,
+                    transport::Inbound::MloOffset {
+                        report: expected,
+                        poll_tx_pipe: None
+                    }
+                );
+            },
+            None,
+        );
+        check(delivered.result)?;
+        assert_eq!(delivered.owner.len(), 2048);
+    }
+    assert_eq!(transport.available(wmi), before + 4);
+    assert_eq!(transport.control_phase(), transport::ControlPhase::Running);
+    let unrelated = wmi_fixture::htc_event(wmi, &report)?;
+    assert!(matches!(
+        check(transport.receive(PIPE.boot, 2, &unrelated, None))?,
+        transport::Inbound::Service {
+            service: Service::WMI,
+            ..
+        }
+    ));
+    assert_eq!(
+        transport.receive(STALE.boot, 5, &report, None),
+        Err(transport::Error::WrongBoot)
+    );
+    Ok(())
+}
+
+#[test]
+fn htt_clock_observations_preserve_acknowledged_radio_during_commands() -> Result<(), String> {
+    use wireless_ath12k::{
+        clock_telemetry::{MloOffset, Origin, ReceivedOffset},
+        htt::MetadataVersion,
+    };
+    let (mut transport, endpoint) = radio_initialized()?;
+    let radio = transport.radio_ready().ok_or("acknowledged radio")?.radio();
+    let mut report = [0; 32];
+    report[0] = 0x28;
+    report[1] = 1;
+    let expected = ReceivedOffset::new(Origin::Radio(radio), check(MloOffset::parse(&report))?);
+    let frame = check(transport.prepare_htt_version(MetadataVersion::V2))?;
+    assert_eq!(transport.control_phase(), transport::ControlPhase::Prepared);
+    let wrapped = wmi_fixture::htc_event(endpoint, &report)?;
+    assert_eq!(
+        check(transport.receive(PIPE.boot, 1, &wrapped, None))?,
+        transport::Inbound::MloOffset {
+            report: Ok(expected),
+            poll_tx_pipe: Some(4)
+        },
+    );
+    check(transport.published(frame.into_reservation(), None))?;
+    assert_eq!(transport.control_phase(), transport::ControlPhase::Awaiting);
+    assert_eq!(
+        check(transport.receive(PIPE.boot, 5, &report, None))?,
+        transport::Inbound::MloOffset {
+            report: Ok(expected),
+            poll_tx_pipe: None
+        },
+    );
+    assert_eq!(transport.control_phase(), transport::ControlPhase::Awaiting);
+    Ok(())
+}
