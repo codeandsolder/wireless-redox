@@ -607,7 +607,12 @@ pub(crate) trait RuntimeUpper: Send + 'static {
     /// Further progress of original upper firmware owners. The published
     /// profile remains the same throughout this boot. An absent/expired
     /// RF program continues to report a closed channel inventory.
-    fn runtime(&mut self, hif: &hif_start::Owner<Self::Protocol>, id: WiphyId) -> Result<bool>;
+    fn runtime(
+        &mut self,
+        hif: &hif_start::Owner<Self::Protocol>,
+        boot: &wireless_ath12k::firmware_boot::Boot<super::wlfw_files::File>,
+        id: WiphyId,
+    ) -> Result<bool>;
 
     fn decap(&self) -> wireless_ath12k::wmi_init::Decap;
     fn logging(&self) -> bool;
@@ -717,8 +722,12 @@ impl<U: RuntimeUpper> super::wlfw::Control for BootControl<U> {
         self.upper.target(target)
     }
 
-    fn runtime(&mut self, hif: &hif_start::Owner<Self::Protocol>) -> Result<bool> {
-        if self.binding.boot != hif.boot() {
+    fn runtime(
+        &mut self,
+        hif: &hif_start::Owner<Self::Protocol>,
+        boot: &wireless_ath12k::firmware_boot::Boot<super::wlfw_files::File>,
+    ) -> Result<bool> {
+        if self.binding.boot != hif.boot() || self.binding.boot != boot.identity().boot {
             return Err(EINVAL);
         }
         match self.publication {
@@ -727,7 +736,7 @@ impl<U: RuntimeUpper> super::wlfw::Control for BootControl<U> {
                 Ok(true)
             }
             MemberPublication::Publishing(_) => Err(EBUSY),
-            MemberPublication::Live(id) => self.upper.runtime(hif, id),
+            MemberPublication::Live(id) => self.upper.runtime(hif, boot, id),
         }
     }
 

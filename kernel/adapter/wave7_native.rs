@@ -252,8 +252,13 @@ impl RuntimeUpper for Upper {
         })?
     }
 
-    fn runtime(&mut self, hif: &hif_start::Owner<Protocol>, _: WiphyId) -> Result<bool> {
-        if hif.boot() != self.member.boot() || !self.member.open() {
+    fn runtime(
+        &mut self,
+        hif: &hif_start::Owner<Protocol>,
+        boot: &wireless_ath12k::firmware_boot::Boot<super::wlfw_files::File>,
+        _: WiphyId,
+    ) -> Result<bool> {
+        if hif.boot() != self.member.boot() || boot.identity().boot != self.member.boot() || !self.member.open() {
             return Err(ENODEV);
         }
         // The HIF startup owner has already captured all discovery state.

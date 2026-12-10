@@ -42,7 +42,8 @@ fn poll(event: Event) -> Option<u8> {
         | Event::Radar { poll_tx_pipe, .. }
         | Event::Scan { poll_tx_pipe, .. }
         | Event::Vdev { poll_tx_pipe, .. }
-        | Event::Regulatory { poll_tx_pipe, .. } => Some(poll_tx_pipe),
+        | Event::Regulatory { poll_tx_pipe, .. }
+        | Event::CalibrationVersion { poll_tx_pipe } => Some(poll_tx_pipe),
         Event::Peer { poll_tx_pipe, .. } => poll_tx_pipe,
         _ => None,
     }
@@ -161,7 +162,10 @@ impl<P: Protocol> Controller<P> {
         } = delivery;
         match received.result {
             Ok(event) => {
-                if let Some(retired) = management {
+                if matches!(event, Event::CalibrationVersion { .. }) {
+                    drop(received.owner);
+                    self.kick();
+                } else if let Some(retired) = management {
                     drop(received.owner);
                     self.deliver_management(retired);
                 } else {

@@ -23,7 +23,11 @@ static PREPARE: fn(
 ) -> Result<(NativeBoot, NativeUpper)> = wave7_native::prepare_boot;
 
 #[used]
-static RUNTIME: fn(&mut BootControl<Upper>, &hif_start::Owner<Protocol>) -> Result<bool> =
+static RUNTIME: fn(
+    &mut BootControl<Upper>,
+    &hif_start::Owner<Protocol>,
+    &wireless_ath12k::firmware_boot::Boot<super::wlfw_files::File>,
+) -> Result<bool> =
     <BootControl<Upper> as wlfw::Control>::runtime;
 
 #[used]

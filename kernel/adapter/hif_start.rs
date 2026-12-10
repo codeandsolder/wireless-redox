@@ -576,6 +576,7 @@ enum Stage {
     Register,
     WaitBound,
     Lmac,
+    CalibrationVersion,
     WaitPublished,
     WaitEnabled,
     Runtime,
@@ -1109,6 +1110,75 @@ impl<P: htc::Protocol> Owner<P> {
         Ok(Progress::Advanced)
     }
 
+    // Keep diagnostic formatting and its borrowed firmware report out of
+    // the already large startup state-machine frame.
+    #[inline(never)]
+    fn retain_calibration_version(
+        state: &State<P>,
+        boot: &mut Boot<impl AsRef<[u8]>>,
+    ) -> core::result::Result<(), Failure> {
+        if let Some(snapshot) = state
+            .controller
+            .calibration_version()
+            .map_err(Failure::Ingress)?
+            && boot
+                .observe_calibration_query(snapshot)
+                .map_err(Failure::Firmware)?
+            && let wireless_ath12k::wmi_calibration::State::Reported(observation) = snapshot.state()
+        {
+            kernel::pr_info!(
+                "Wave7 calibration-version boot={:?} report={:?}\n",
+                observation.boot(),
+                observation.report(),
+            );
+        }
+        Ok(())
+    }
+
+    // Emit one boot-bound query disposition, even if firmware never replies.
+    // Keep diagnostic formatting separate from command preparation.
+    #[inline(never)]
+    fn log_calibration_query(
+        state: &State<P>,
+        boot: &mut Boot<impl AsRef<[u8]>>,
+    ) -> core::result::Result<(), Failure> {
+        let query = state
+            .controller
+            .calibration_version()
+            .map_err(Failure::Ingress)?
+            .ok_or(EINVAL)?;
+        boot.observe_calibration_query(query)
+            .map_err(Failure::Firmware)?;
+        kernel::pr_info!(
+            "Wave7 calibration-version boot={:?} query={:?}\n",
+            query.boot(),
+            query.state()
+        );
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn progress_calibration_version(
+        &self,
+        state: &mut State<P>,
+        group: &mut datapath_group::Group,
+        boot: &mut Boot<impl AsRef<[u8]>>,
+        now: u64,
+    ) -> core::result::Result<Progress, Failure> {
+        if let Some(pending) = state
+            .controller
+            .prepare_calibration_version()
+            .map_err(Failure::Prepare)?
+        {
+            // Optional telemetry: do not wait for an unsequenced reply.
+            return Self::stage_command(state, pending, None, now);
+        }
+        Self::log_calibration_query(state, boot)?;
+        group.observe_runtime(self.boot(), GroupStage::Published)?;
+        state.stage = Stage::WaitPublished;
+        Ok(Progress::Advanced)
+    }
+
     /// Drive all mandatory pre-runtime control messages under the same
     /// publication gate. No peer worker is synchronously joined or waited on.
     #[inline(never)]
@@ -1189,6 +1259,7 @@ impl<P: htc::Protocol> Owner<P> {
                 now()
             );
         }
+        Self::retain_calibration_version(&state, boot)?;
         if state.stage == Stage::Runtime {
             state.controller.startup_state().map_err(Failure::Ingress)?;
             return Ok(Progress::Runtime);
@@ -1368,12 +1439,13 @@ impl<P: htc::Protocol> Owner<P> {
                 {
                     return Err(EINVAL.into());
                 }
-                // PDEV DFS offload belongs to the qualified RF owner,
-                // not generic transport bring-up. Discovery has no detector
-                // authority, and CE publication is not a detector ACK.
-                group.observe_runtime(self.boot(), GroupStage::Published)?;
-                state.stage = Stage::WaitPublished;
+                // DFS belongs to the qualified RF owner. Optional
+                // calibration telemetry is independent of detector setup.
+                state.stage = Stage::CalibrationVersion;
                 Ok(Progress::Advanced)
+            }
+            Stage::CalibrationVersion => {
+                self.progress_calibration_version(state, group, boot, now())
             }
             Stage::WaitPublished => {
                 if group.runtime_stage() < GroupStage::Published {

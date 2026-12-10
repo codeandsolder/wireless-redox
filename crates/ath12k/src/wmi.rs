@@ -35,6 +35,10 @@ impl MessageId {
     pub const BEACON_TX_STATUS: Self = Self(0x7004);
     /// Management frame transmission completion event.
     pub const MGMT_TX_COMPLETE: Self = Self(0x7006);
+    /// Query the `SoC` calibration metadata and board version.
+    pub const CAL_VERSION_QUERY: Self = Self(0x402a);
+    /// Firmware calibration-version response.
+    pub const CAL_VERSION_REPORT: Self = Self(0x4017);
     /// Enable firmware DFS PHY-error offload for the original PDEV.
     pub const DFS_OFFLOAD_ENABLE: Self = Self(0xa005);
     /// Physical-device firmware DFS radar event.
@@ -132,6 +136,8 @@ impl Header {
 pub struct Tag(pub u16);
 
 impl Tag {
+    /// Wave 7 calibration-version response record.
+    pub const CAL_VERSION_REPORT: Self = Self(0x274);
     /// Fixed PDEV DFS PHY-error offload enable command record.
     pub const DFS_OFFLOAD_ENABLE: Self = Self(592);
     /// Physical-device firmware radar detection record.
@@ -365,6 +371,8 @@ impl<'a> Message<'a> {
 pub const SERVICE_LIMIT: u16 = 462;
 /// Firmware advertises DFS PHY-error offload. This is not detector qualification.
 pub const DFS_PHYERR_OFFLOAD: u16 = 113;
+/// Firmware supports the read-only calibration-version check.
+pub const CHECK_CAL_VERSION: u16 = 122;
 /// Firmware service identifier for Ethernet offload.
 pub const ETH_OFFLOAD: u16 = 461;
 const BASE_LIMIT: u16 = 128;

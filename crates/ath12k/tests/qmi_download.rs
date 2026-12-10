@@ -2,7 +2,9 @@
 use core::num::NonZeroU64;
 use wireless_ath12k::{
     qmi::{self, Datagram, FirmwareResult, Header, Kind, MessageId},
-    qmi_download::{BoardKind, CHUNK_BYTES, Error, File, MAX_DATAGRAM_BYTES, Status, Transfer},
+    qmi_download::{
+        BoardKind, CHUNK_BYTES, DownloadKind, Error, File, MAX_DATAGRAM_BYTES, Status, Transfer,
+    },
     qmi_session::{self, Endpoint, Identity, Session, Ticket},
     transport::BootIdentity,
 };
@@ -44,6 +46,33 @@ fn fields(bytes: &[u8]) -> Result<Vec<(u8, &[u8])>, String> {
         payload = rest;
     }
     Ok(fields)
+}
+
+fn check_complete_receipt<B: AsRef<[u8]>>(
+    transfer: &Transfer<B>,
+    terminal: Ticket,
+    is_board: bool,
+    total: usize,
+    segments: usize,
+) -> Result<(), String> {
+    let receipt = transfer.receipt().ok_or("missing final receipt")?;
+    assert_eq!(receipt.ticket(), terminal);
+    assert_eq!(
+        receipt.kind(),
+        if is_board {
+            DownloadKind::Board {
+                board_id: -7,
+                kind: BoardKind::Elf,
+            }
+        } else {
+            DownloadKind::Ini
+        }
+    );
+    assert_eq!(receipt.total_bytes() as usize, total);
+    assert_eq!(receipt.result().result, 0);
+    assert_eq!(receipt.acknowledged_bytes() as usize, total);
+    assert_eq!(receipt.acknowledged_segments() as usize, segments);
+    Ok(())
 }
 
 #[test]
@@ -116,10 +145,16 @@ fn segmented_files_preserve_exact_bytes_and_protocol_lengths() -> Result<(), Str
                 }
             );
             assert_eq!(transfer.acknowledged_bytes() as usize, start);
+            assert_eq!(transfer.receipt(), None);
             assert_eq!(out[MAX_DATAGRAM_BYTES], 0x55);
             check(transfer.publish(&mut session, ticket))?;
             check(transfer.response(&mut session, ORIGIN, reply(ticket, SUCCESS)))?;
             assert_eq!(transfer.acknowledged_bytes() as usize, start + chunk.len());
+            if start + chunk.len() == data.len() {
+                check_complete_receipt(&transfer, ticket, is_board, data.len(), index + 1)?;
+            } else {
+                assert_eq!(transfer.receipt(), None);
+            }
         }
         assert_eq!(transfer.status(), Status::Complete);
         assert_eq!(
@@ -154,6 +189,13 @@ fn eeprom_is_one_request_without_data_tlv() -> Result<(), String> {
     check(transfer.publish(&mut session, ticket))?;
     check(transfer.response(&mut session, ORIGIN, reply(ticket, SUCCESS)))?;
     assert_eq!(transfer.status(), Status::Complete);
+    let receipt = transfer.receipt().ok_or("missing EEPROM receipt")?;
+    assert_eq!(receipt.ticket(), ticket);
+    assert_eq!(receipt.result().result, 0);
+    assert_eq!(receipt.kind(), DownloadKind::Eeprom { board_id: 0x1234 });
+    assert_eq!(receipt.total_bytes(), 64);
+    assert_eq!(receipt.acknowledged_bytes(), 64);
+    assert_eq!(receipt.acknowledged_segments(), 1);
     Ok(())
 }
 
@@ -193,6 +235,7 @@ fn cancel_short_buffer_stale_reply_and_rejection_never_advance() -> Result<(), S
         transfer.cancel(&mut session, second),
         Err(Error::Session(qmi_session::Error::AlreadyPublished))
     );
+    assert_eq!(transfer.receipt(), None);
     let denied = [2, 4, 0, 1, 0, 42, 0];
     assert_eq!(
         transfer.response(&mut session, ORIGIN, reply(second, &denied)),
@@ -203,6 +246,17 @@ fn cancel_short_buffer_stale_reply_and_rejection_never_advance() -> Result<(), S
     );
     assert_eq!(transfer.status(), Status::Faulted);
     assert_eq!(transfer.acknowledged_bytes(), 0);
+    let receipt = transfer.receipt().ok_or("missing rejection receipt")?;
+    assert_eq!(receipt.ticket(), second);
+    assert_eq!(
+        receipt.result(),
+        FirmwareResult {
+            result: 1,
+            error: 42
+        }
+    );
+    assert_eq!(receipt.acknowledged_bytes(), 0);
+    assert_eq!(receipt.acknowledged_segments(), 0);
     Ok(())
 }
 
@@ -227,6 +281,7 @@ fn uncertain_publication_and_malformed_replies_fault_the_transfer() -> Result<()
         assert_eq!(transfer.status(), Status::Faulted);
         assert_eq!(session.status(), qmi_session::Status::Faulted);
         assert_eq!(transfer.acknowledged_bytes(), 0);
+        assert_eq!(transfer.receipt(), None);
     }
     Ok(())
 }
