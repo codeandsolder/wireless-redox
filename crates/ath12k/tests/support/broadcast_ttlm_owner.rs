@@ -166,6 +166,24 @@ fn broadcast_mapping_uses_real_ce_doorbell_and_original_wmi_ingress() -> Result<
         transport.prepare(endpoint, payload).err(),
         Some(transport::Error::ControlState)
     );
+    assert!(
+        transport
+            .prepare_broadcast_ttlm(&mut slot, prepared.ticket, payload)
+            .is_err()
+    );
+    let old_wire = timer(endpoint, target, 0, 0x1234_5678)?;
+    let Inbound::BroadcastTtlm {
+        report: old_report, ..
+    } = check(transport.receive(PIPE.boot, 2, &old_wire, None))?
+    else {
+        return Err("untyped original report".into());
+    };
+    check(transport.arm_broadcast_ttlm(&mut slot, prepared.ticket, target))?;
+    assert!(
+        transport
+            .arm_broadcast_ttlm(&mut slot, prepared.ticket, target)
+            .is_err()
+    );
     let reservation = check(transport.prepare_broadcast_ttlm(&mut slot, prepared.ticket, payload))?;
     let credits = reservation.credits();
     assert_eq!(transport.available(endpoint), available - credits);
@@ -253,6 +271,10 @@ fn broadcast_mapping_uses_real_ce_doorbell_and_original_wmi_ingress() -> Result<
     assert_eq!(transport.reserved(endpoint), 0);
     assert_eq!(transport.available(endpoint), available - credits);
     assert!(authority.advertisement().planned.is_some());
+    assert_eq!(
+        slot.observe_routed(prepared.ticket, &authority, old_report, None),
+        Err(broadcast_ttlm::Error::Identity)
+    );
     // Wrong boot and receive pipe cannot produce an AP report.
     let first = timer(endpoint, target, 0, 0x1234_5678)?;
     assert!(transport.receive(STALE.boot, 2, &first, None).is_err());
@@ -274,12 +296,12 @@ fn broadcast_mapping_uses_real_ce_doorbell_and_original_wmi_ingress() -> Result<
         assert_eq!(poll_tx_pipe, HTC_PIPE.pipe);
         if status == 2 {
             assert_eq!(report.report().status, Status::Expired);
-            assert_eq!(
-                slot.observe_routed(prepared.ticket, &authority, report, None),
-                Err(broadcast_ttlm::Error::Evidence)
-            );
         }
         check(slot.observe_routed(prepared.ticket, &authority, report, expiry))?;
+        assert_eq!(
+            slot.observe_routed(prepared.ticket, &authority, report, expiry),
+            Err(broadcast_ttlm::Error::Identity)
+        );
         if status == 1 {
             check(slot.advance(
                 prepared.ticket,
@@ -304,6 +326,7 @@ fn broadcast_mapping_cancels_failed_mapping_and_rejects_stale_vdev() -> Result<(
     let payload = &bytes[..prepared.bytes];
     let available = transport.available(endpoint);
     let before = authority.advertisement();
+    check(transport.arm_broadcast_ttlm(&mut slot, prepared.ticket, target))?;
     let reservation = check(transport.prepare_broadcast_ttlm(&mut slot, prepared.ticket, payload))?;
     let failure = BroadcastSend::<u32>::map(&slot, reservation, |_, _| Err("map failed"))
         .err()
@@ -348,6 +371,11 @@ fn broadcast_mapping_cancels_failed_mapping_and_rejects_stale_vdev() -> Result<(
 fn broadcast_mapping_does_not_admit_single_link_ap() -> Result<(), String> {
     let (mut transport, endpoint, target) = runtime(false)?;
     let (_, mut slot, prepared, bytes) = transaction(target)?;
+    assert!(
+        transport
+            .arm_broadcast_ttlm(&mut slot, prepared.ticket, target)
+            .is_err()
+    );
     let available = transport.available(endpoint);
     assert!(
         transport

@@ -8,7 +8,7 @@
 use core::num::{NonZeroU16, NonZeroU64};
 
 use crate::{
-    transport::VifTarget,
+    transport::{ControlTicket, VifTarget},
     wmi::{Message, Tag},
 };
 use wireless_mac80211::tid_link::{
@@ -621,11 +621,23 @@ impl Report {
 pub struct RoutedReport {
     target: VifTarget,
     report: Report,
+    stamp: ControlTicket,
+    vdev_revision: u64,
 }
 
 impl RoutedReport {
-    pub(crate) const fn new(target: VifTarget, report: Report) -> Self {
-        Self { target, report }
+    pub(crate) const fn new(
+        target: VifTarget,
+        report: Report,
+        stamp: ControlTicket,
+        vdev_revision: u64,
+    ) -> Self {
+        Self {
+            target,
+            report,
+            stamp,
+            vdev_revision,
+        }
     }
 
     /// Exact AP incarnation at original ingress.
@@ -688,6 +700,16 @@ impl Observation {
 struct EventRoute {
     vif: VifTarget,
     switch_token: Option<u32>,
+    // Original transport sequence floor and acknowledged VDEV revision.
+    // The host stamp never substitutes for the external producer fence.
+    ingress: Option<IngressArm>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct IngressArm {
+    stamp: ControlTicket,
+    vdev_revision: u64,
+    last: u64,
 }
 
 // Observed progress on one original route.
@@ -938,6 +960,7 @@ impl Slot {
             *destination = Some(EventRoute {
                 vif: source.vif,
                 switch_token: source.switch_token,
+                ingress: None,
             });
         }
         let pending = Pending {
@@ -968,10 +991,44 @@ impl Slot {
         Ok(())
     }
 
+    pub(crate) fn arm_route(
+        &mut self,
+        ticket: Ticket,
+        target: VifTarget,
+        stamp: ControlTicket,
+        vdev_revision: u64,
+    ) -> Result<(), Error> {
+        self.require(ticket)?;
+        if self.transport_reserved
+            || self
+                .pending
+                .as_ref()
+                .is_none_or(|pending| pending.published)
+        {
+            return Err(Error::Busy);
+        }
+        let route = self
+            .routes
+            .iter_mut()
+            .flatten()
+            .find(|route| route.vif == target)
+            .ok_or(Error::Identity)?;
+        if stamp.boot() != target.radio.boot || route.ingress.is_some() {
+            return Err(Error::Identity);
+        }
+        route.ingress = Some(IngressArm {
+            stamp,
+            vdev_revision,
+            last: stamp.sequence(),
+        });
+        Ok(())
+    }
+
     pub(crate) fn validate_transport_reservation(
         &self,
         ticket: Ticket,
         payload: &[u8],
+        source_revision: u64,
     ) -> Result<(), Error> {
         self.require(ticket)?;
         if self.transport_reserved {
@@ -980,6 +1037,13 @@ impl Slot {
         let pending = self.pending.as_ref().ok_or(Error::State)?;
         if pending.published {
             return Err(Error::State);
+        }
+        if self.routes.iter().flatten().any(|route| {
+            route.ingress.is_none_or(|arm| {
+                route.vif == ticket.target && arm.vdev_revision != source_revision
+            })
+        }) {
+            return Err(Error::Identity);
         }
         if payload != &self.command.bytes[..self.command.len] {
             return Err(Error::Wire);
@@ -1029,7 +1093,13 @@ impl Slot {
         if target != ticket.target {
             return Err(Error::Identity);
         }
-        if self.transport_reserved {
+        if self.transport_reserved
+            || self
+                .routes
+                .iter()
+                .flatten()
+                .any(|route| route.ingress.is_some())
+        {
             return Err(Error::Busy);
         }
         if payload != &self.command.bytes[..self.command.len] {
@@ -1078,6 +1148,8 @@ impl Slot {
     /// Consume a WMI-transport-qualified report at original ordered ingress.
     /// The AP owner must capture the active ticket before any deferred work,
     /// and independently attribute zero-TSF expiry to its original deadline.
+    /// Each original transport is armed before command publication, and
+    /// each stamped ingress observation can be consumed only once.
     ///
     /// # Errors
     /// Stale ticket, wrong VIF, absent or invalid timing evidence.
@@ -1088,7 +1160,24 @@ impl Slot {
         report: RoutedReport,
         expiry: Option<BssTime>,
     ) -> Result<(), Error> {
-        self.observe(
+        self.require(ticket)?;
+        let route = self
+            .routes
+            .iter_mut()
+            .flatten()
+            .find(|route| route.vif == report.target)
+            .ok_or(Error::Identity)?;
+        let arm = route.ingress.as_mut().ok_or(Error::Identity)?;
+        if report.stamp.boot() != arm.stamp.boot()
+            || report.vdev_revision != arm.vdev_revision
+            || report.stamp.sequence() <= arm.last
+        {
+            return Err(Error::Identity);
+        }
+        // Consume original ingress order even if phase/deadline validation
+        // rejects the report. Deferred work cannot retag a rejected event.
+        arm.last = report.stamp.sequence();
+        self.observe_inner(
             ticket,
             authority,
             report.target,
@@ -1105,6 +1194,24 @@ impl Slot {
     /// # Errors
     /// Stale route/revision, wrong token, unexpected phase or duplicate event.
     pub fn observe(
+        &mut self,
+        ticket: Ticket,
+        authority: &Authority,
+        ingress: VifTarget,
+        observation: Observation,
+    ) -> Result<(), Error> {
+        if self
+            .routes
+            .iter()
+            .flatten()
+            .any(|route| route.ingress.is_some())
+        {
+            return Err(Error::State);
+        }
+        self.observe_inner(ticket, authority, ingress, observation)
+    }
+
+    fn observe_inner(
         &mut self,
         ticket: Ticket,
         authority: &Authority,

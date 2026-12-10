@@ -1051,7 +1051,11 @@ impl Registry {
         self.lane_mut(ticket.target)?.timeout(ticket)
     }
 
-    pub(crate) fn broadcast_ttlm_target(&self, radio: Radio, vdev: u8) -> Result<VifTarget, Error> {
+    pub(crate) fn broadcast_ttlm_target(
+        &self,
+        radio: Radio,
+        vdev: u8,
+    ) -> Result<(VifTarget, u64), Error> {
         let lane = self.slots[Self::index(u32::from(vdev))?]
             .as_ref()
             .filter(|lane| lane.target.radio == radio)
@@ -1063,7 +1067,7 @@ impl Registry {
         {
             return Err(Error::WrongPhase);
         }
-        Ok(lane.target)
+        Ok((lane.target, lane.tx_revision))
     }
 
     pub(crate) fn beacon_observation(

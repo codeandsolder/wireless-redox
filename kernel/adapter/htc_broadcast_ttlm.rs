@@ -30,6 +30,22 @@ impl Pending {
 }
 
 impl<P: Protocol> Controller<P> {
+    /// Capture the original ingress floor and acknowledged VDEV revision
+    /// for this one member of the AP MLD before any send is reserved.
+    pub(crate) fn arm_broadcast_ttlm(
+        &self,
+        slot: &mut Slot,
+        ticket: Ticket,
+        target: transport::VifTarget,
+    ) -> core::result::Result<(), PrepareError> {
+        let mut ingress = self.shared.ingress.lock();
+        self.admission()?;
+        ingress
+            .transport_mut()?
+            .arm_broadcast_ttlm(slot, ticket, target)?;
+        Ok(())
+    }
+
     /// Reserve exact live WMI credits and map the original immutable frame.
     /// The caller retains the original slot, and mapping occurs outside the
     /// transport IRQ-save lock. A failed map returns/cancels its exact token.

@@ -2977,22 +2977,39 @@ impl Transport {
         })
     }
 
-    fn broadcast_ttlm_route(&self, target: VifTarget) -> Result<Endpoint, Error> {
+    fn broadcast_ttlm_route(&self, target: VifTarget) -> Result<(Endpoint, u64), Error> {
         let ready = self.runtime_radio()?;
         if ready.radio() != target.radio {
             return Err(Error::WrongRadioPlan);
         }
         let vdev = u8::try_from(target.vdev)
             .map_err(|_| Error::BroadcastTtlm(broadcast_ttlm::Error::Identity))?;
-        if self.vdevs.broadcast_ttlm_target(ready.radio(), vdev)? != target
-            || self.vdevs.state(target)?.busy
-        {
+        let (original, revision) = self.vdevs.broadcast_ttlm_target(ready.radio(), vdev)?;
+        if original != target || self.vdevs.state(target)?.busy {
             return Err(Error::BroadcastTtlm(broadcast_ttlm::Error::Identity));
         }
         if !self.regulatory_programmed() {
             return Err(regulatory::Error::NotProgrammed.into());
         }
-        Ok(ready.plan().endpoint())
+        Ok((ready.plan().endpoint(), revision))
+    }
+
+    /// Arm one original AP route at the actual transport ingress sequence.
+    /// The group AP owner must arm every original radio while retaining
+    /// the fixed topology and original producer/ingress serialization.
+    /// An ingress stamp is not a hardware event-stream fence.
+    ///
+    /// # Errors
+    /// Invalid AP or stale, duplicate or unrepresentable reservation.
+    pub fn arm_broadcast_ttlm(
+        &mut self,
+        slot: &mut broadcast_ttlm::Slot,
+        ticket: broadcast_ttlm::Ticket,
+        target: VifTarget,
+    ) -> Result<(), Error> {
+        let (_, revision) = self.broadcast_ttlm_route(target)?;
+        slot.arm_route(ticket, target, self.next_ticket()?, revision)
+            .map_err(Error::BroadcastTtlm)
     }
 
     /// Reserve the original AP mapping command on the acknowledged WMI route.
@@ -3007,9 +3024,9 @@ impl Transport {
         ticket: broadcast_ttlm::Ticket,
         payload: &[u8],
     ) -> Result<Reservation, Error> {
-        slot.validate_transport_reservation(ticket, payload)
+        let (endpoint, revision) = self.broadcast_ttlm_route(ticket.target())?;
+        slot.validate_transport_reservation(ticket, payload, revision)
             .map_err(Error::BroadcastTtlm)?;
-        let endpoint = self.broadcast_ttlm_route(ticket.target())?;
         let mut reservation = self.reserve(endpoint, payload.len())?;
         reservation.purpose = Purpose::BroadcastTtlm {
             ticket,
@@ -3066,7 +3083,7 @@ impl Transport {
                 vdev_revision,
             } if publish => {
                 if vdev_revision != self.vdev_revision
-                    || self.broadcast_ttlm_route(ticket.target())? != reservation.header.endpoint
+                    || self.broadcast_ttlm_route(ticket.target())?.0 != reservation.header.endpoint
                 {
                     return Err(Error::BroadcastTtlm(broadcast_ttlm::Error::Identity));
                 }
@@ -4337,11 +4354,12 @@ impl Transport {
         let message = wmi::Message::parse(frame.payload)
             .map_err(|_| Error::BroadcastTtlm(broadcast_ttlm::Error::Wire))?;
         let report = broadcast_ttlm::Report::parse(message).map_err(Error::BroadcastTtlm)?;
-        let target = self
+        let (target, revision) = self
             .vdevs
             .broadcast_ttlm_target(ready.radio(), report.vdev)?;
+        let stamp = self.next_ticket()?;
         Ok(Inbound::BroadcastTtlm {
-            report: broadcast_ttlm::RoutedReport::new(target, report),
+            report: broadcast_ttlm::RoutedReport::new(target, report, stamp, revision),
             poll_tx_pipe: binding.tx_pipe,
         })
     }
