@@ -1058,27 +1058,28 @@ fn rejected_host_bytes_are_retained_without_claiming_application() -> Result<(),
     Ok(())
 }
 
-#[test]
-fn firmware_report_remains_with_the_original_acknowledged_board_owner() -> Result<(), String> {
+fn start_calibration_transport(
+    boot: &mut Boot<&'static [u8]>,
+    advertised: bool,
+) -> Result<
+    (
+        wireless_ath12k::transport::Transport,
+        wireless_ath12k::htc::Endpoint,
+    ),
+    String,
+> {
     use wireless_ath12k::{
         htc::Service,
         qmi_wlan::{MAX_CONFIG_DATAGRAM, OperatingMode},
         transport::{ReadyEvent, TransportSlot},
-        wmi_calibration::{Report, State},
     };
-
-    let mut boot = runtime_ready()?;
-    let before = check(boot.board_provenance())?.ok_or("board provenance")?;
-    assert_eq!(before.firmware_version, None);
-    assert_eq!(before.origin, ORIGIN);
-    let calibration = before.calibration;
     let mut out = [0; MAX_CONFIG_DATAGRAM];
     let (logging, _) = check(boot.prepare_logging(true, &mut out))?;
-    accept(&mut boot, logging, GOOD)?;
+    accept(boot, logging, GOOD)?;
     let (config, _) = check(boot.prepare_configuration(&mut out))?;
-    accept(&mut boot, config, GOOD)?;
+    accept(boot, config, GOOD)?;
     let (start, _) = check(boot.prepare_start(OperatingMode::Normal, &mut out))?;
-    accept(&mut boot, start, GOOD)?;
+    accept(boot, start, GOOD)?;
     check(boot.confirm_hif(ORIGIN, hif_ready(ORIGIN.boot, Chip::Ipq5332)?))?;
 
     // HTC READY, 128 credits of size 256, one physical WMI endpoint.
@@ -1095,22 +1096,71 @@ fn firmware_report_remains_with_the_original_acknowledged_board_owner() -> Resul
         2048,
     ))?;
     check(htc_fixture::finish(&mut transport, ORIGIN.boot))?;
-    calibration_fixture::acknowledge(&mut transport, ORIGIN.boot, endpoint, Chip::Ipq5332, true)?;
+    calibration_fixture::acknowledge(
+        &mut transport,
+        ORIGIN.boot,
+        endpoint,
+        Chip::Ipq5332,
+        advertised,
+    )?;
+    Ok((transport, endpoint))
+}
+
+#[test]
+fn firmware_report_remains_with_the_original_acknowledged_board_owner() -> Result<(), String> {
+    use wireless_ath12k::wmi_calibration::{Report, State};
+    let mut boot = runtime_ready()?;
+    let before = check(boot.board_provenance())?.ok_or("board provenance")?;
+    assert_eq!(before.firmware_query, None);
+    assert_eq!(before.origin, ORIGIN);
+    let calibration = before.calibration;
+    let (mut transport, endpoint) = start_calibration_transport(&mut boot, true)?;
+    let unsent = transport
+        .calibration_version()
+        .ok_or("missing initial disposition")?;
+    assert_eq!(unsent.boot(), ORIGIN.boot);
+    assert_eq!(unsent.state(), State::NotSent);
+    assert!(check(boot.observe_calibration_query(unsent))?);
+    assert!(!check(boot.observe_calibration_query(unsent))?);
+    assert_eq!(
+        check(boot.board_provenance())?
+            .ok_or("board provenance")?
+            .firmware_query,
+        Some(unsent)
+    );
+
     let query = check(transport.prepare_calibration_version())?.ok_or("query")?;
+    let ticket = query.ticket();
+    assert_eq!(transport.calibration_version(), Some(unsent));
     check(transport.published(query.into_reservation(), None))?;
+    let awaiting = transport
+        .calibration_version()
+        .ok_or("missing publication")?;
+    assert_eq!(awaiting.state(), State::Awaiting(ticket));
+    assert!(check(boot.observe_calibration_query(awaiting))?);
+    assert!(boot.observe_calibration_query(unsent).is_err());
+    assert_eq!(
+        check(boot.board_provenance())?
+            .ok_or("board provenance")?
+            .firmware_query,
+        Some(awaiting)
+    );
     check(transport.receive(
         ORIGIN.boot,
         2,
         &wmi_fixture::htc_event(endpoint, &calibration_fixture::REPORT)?,
         None,
     ))?;
-    let Some(State::Reported(observed)) = transport.calibration_version() else {
+    let reported = transport.calibration_version().ok_or("missing report")?;
+    let State::Reported(observed) = reported.state() else {
         return Err("missing report".into());
     };
-    assert!(check(boot.observe_calibration_version(observed))?);
-    assert!(!check(boot.observe_calibration_version(observed))?);
+    assert_eq!(observed.publication(), ticket);
+    assert!(check(boot.observe_calibration_query(reported))?);
+    assert!(!check(boot.observe_calibration_query(reported))?);
+    assert!(boot.observe_calibration_query(awaiting).is_err());
     let after = check(boot.board_provenance())?.ok_or("board provenance")?;
-    assert_eq!(after.firmware_version, Some(observed));
+    assert_eq!(after.firmware_query, Some(reported));
     assert_eq!(after.origin, ORIGIN);
     assert_eq!(after.calibration, calibration);
     assert_eq!(after.profile.board().bytes().as_ptr(), IPQ_BOARD.as_ptr());
@@ -1119,17 +1169,67 @@ fn firmware_report_remains_with_the_original_acknowledged_board_owner() -> Resul
         check(Report::parse(&calibration_fixture::REPORT))?
     );
 
-    // Reusing the observation in a different, unactivated boot is invalid.
-    let mut other = Boot::<&[u8]>::new(
-        Identity {
-            boot: BootIdentity {
-                generation: NonZeroU64::MIN.saturating_add(1),
-                ..ORIGIN.boot
-            },
-            ..ORIGIN
+    Ok(())
+}
+
+#[test]
+fn unsupported_calibration_service_and_foreign_epoch_remain_distinct() -> Result<(), String> {
+    use wireless_ath12k::{
+        htc::{Ready, Service},
+        transport::TransportSlot,
+        wmi_calibration::State,
+    };
+    let mut boot = runtime_ready()?;
+    let (mut original, _) = start_calibration_transport(&mut boot, false)?;
+    let snapshot = original
+        .calibration_version()
+        .ok_or("missing service inventory")?;
+    assert_eq!(snapshot.state(), State::NotAdvertised);
+    assert!(check(boot.observe_calibration_query(snapshot))?);
+    assert!(!check(boot.observe_calibration_query(snapshot))?);
+    assert!(check(original.prepare_calibration_version())?.is_none());
+
+    let foreign = BootIdentity {
+        generation: NonZeroU64::MIN.saturating_add(1),
+        ..ORIGIN.boot
+    };
+    let mut slot = TransportSlot::EMPTY;
+    let transport = check(slot.configure(
+        foreign,
+        Ready {
+            credits: 128,
+            credit_size: 256,
+            max_endpoints: 9,
+            extended: None,
         },
-        POLICY,
+        1,
+        wireless_ath12k::ce_profile::configuration(Chip::Ipq5332),
+    ))?;
+    let endpoint = check(htc_fixture::install(
+        transport,
+        foreign,
+        Service::WMI,
+        1,
+        2048,
+    ))?;
+    check(htc_fixture::finish(transport, foreign))?;
+    calibration_fixture::acknowledge(transport, foreign, endpoint, Chip::Ipq5332, false)?;
+    let other = transport
+        .calibration_version()
+        .ok_or("missing foreign service inventory")?;
+    assert_eq!(other.state(), snapshot.state());
+    assert_ne!(other.boot(), snapshot.boot());
+    assert_eq!(
+        boot.observe_calibration_query(other),
+        Err(Error::WrongRequest)
     );
-    assert!(other.observe_calibration_version(observed).is_err());
+    assert_eq!(
+        check(boot.board_provenance())?
+            .ok_or("board provenance")?
+            .firmware_query,
+        Some(snapshot)
+    );
+    let mut inactive = Boot::<&[u8]>::new(ORIGIN, POLICY);
+    assert!(inactive.observe_calibration_query(snapshot).is_err());
     Ok(())
 }

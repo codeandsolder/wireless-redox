@@ -140,7 +140,12 @@ fn one_query_only_after_publication_and_on_original_endpoint() -> Result<(), Str
     let unexpected = Err(Error::CalibrationVersion(
         wmi_calibration::Error::Unexpected,
     ));
-    assert_eq!(transport.calibration_version(), Some(State::NotSent));
+    assert_eq!(
+        transport
+            .calibration_version()
+            .map(wmi_calibration::Snapshot::state),
+        Some(State::NotSent)
+    );
     assert_eq!(transport.receive(BOOT, 2, &frame, None), unexpected);
     assert_eq!(
         transport.prepare(endpoint, &wmi_calibration::query()).err(),
@@ -150,12 +155,19 @@ fn one_query_only_after_publication_and_on_original_endpoint() -> Result<(), Str
     assert_eq!(&cancelled.bytes()[8..], &wmi_calibration::query());
     assert_eq!(transport.receive(BOOT, 2, &frame, None), unexpected);
     check(transport.cancel(cancelled.into_reservation(), None))?;
-    assert_eq!(transport.calibration_version(), Some(State::NotSent));
+    assert_eq!(
+        transport
+            .calibration_version()
+            .map(wmi_calibration::Snapshot::state),
+        Some(State::NotSent)
+    );
     let published = check(transport.prepare_calibration_version())?.ok_or("query")?;
     let ticket = published.ticket();
     check(transport.published(published.into_reservation(), None))?;
     assert_eq!(
-        transport.calibration_version(),
+        transport
+            .calibration_version()
+            .map(wmi_calibration::Snapshot::state),
         Some(State::Awaiting(ticket))
     );
     assert_eq!(transport.control_phase(), ControlPhase::Running);
@@ -175,7 +187,9 @@ fn one_query_only_after_publication_and_on_original_endpoint() -> Result<(), Str
     let malformed = wmi_fixture::htc_event(endpoint, &REPORT[..43])?;
     assert!(transport.receive(BOOT, 2, &malformed, None).is_err());
     assert_eq!(
-        transport.calibration_version(),
+        transport
+            .calibration_version()
+            .map(wmi_calibration::Snapshot::state),
         Some(State::Awaiting(ticket))
     );
     // The optional response cannot own or block an unrelated publication.
@@ -186,7 +200,10 @@ fn one_query_only_after_publication_and_on_original_endpoint() -> Result<(), Str
         Inbound::CalibrationVersion { poll_tx_pipe: 3 }
     );
     assert_eq!(transport.control_phase(), ControlPhase::Prepared);
-    let Some(State::Reported(observed)) = transport.calibration_version() else {
+    let Some(State::Reported(observed)) = transport
+        .calibration_version()
+        .map(wmi_calibration::Snapshot::state)
+    else {
         return Err("missing report".into());
     };
     assert_eq!(observed.boot(), BOOT);
@@ -195,7 +212,9 @@ fn one_query_only_after_publication_and_on_original_endpoint() -> Result<(), Str
     check(transport.published(dfs.into_reservation(), None))?;
     assert_eq!(transport.receive(BOOT, 2, &frame, None), unexpected);
     assert_eq!(
-        transport.calibration_version(),
+        transport
+            .calibration_version()
+            .map(wmi_calibration::Snapshot::state),
         Some(State::Reported(observed))
     );
     assert!(check(transport.prepare_calibration_version())?.is_none());
@@ -205,7 +224,12 @@ fn one_query_only_after_publication_and_on_original_endpoint() -> Result<(), Str
 #[test]
 fn unadvertised_service_never_sends_or_accepts_a_report() -> Result<(), String> {
     let (mut transport, endpoint, _) = acknowledged(false)?;
-    assert_eq!(transport.calibration_version(), Some(State::NotAdvertised));
+    assert_eq!(
+        transport
+            .calibration_version()
+            .map(wmi_calibration::Snapshot::state),
+        Some(State::NotAdvertised)
+    );
     assert!(check(transport.prepare_calibration_version())?.is_none());
     assert_eq!(
         transport.receive(BOOT, 2, &wmi_fixture::htc_event(endpoint, &REPORT)?, None),
@@ -214,7 +238,12 @@ fn unadvertised_service_never_sends_or_accepts_a_report() -> Result<(), String> 
         ))
     );
     assert_eq!(transport.control_phase(), ControlPhase::Running);
-    assert_eq!(transport.calibration_version(), Some(State::NotAdvertised));
+    assert_eq!(
+        transport
+            .calibration_version()
+            .map(wmi_calibration::Snapshot::state),
+        Some(State::NotAdvertised)
+    );
     Ok(())
 }
 
@@ -229,7 +258,12 @@ fn unavailable_credit_does_not_block_optional_query_or_claim_a_publication() -> 
     }
     assert_eq!(transport.available(endpoint), 0);
     assert!(check(transport.prepare_calibration_version())?.is_none());
-    assert_eq!(transport.calibration_version(), Some(State::NotSent));
+    assert_eq!(
+        transport
+            .calibration_version()
+            .map(wmi_calibration::Snapshot::state),
+        Some(State::NotSent)
+    );
     assert_eq!(transport.control_phase(), ControlPhase::Running);
     Ok(())
 }

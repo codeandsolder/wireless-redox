@@ -1285,11 +1285,11 @@ impl Transport {
     /// No result is exposed before the original boot is acknowledged or
     /// after the control lane has faulted.
     #[must_use = "retain the original boot's report and availability"]
-    pub fn calibration_version(&self) -> Option<wmi_calibration::State> {
+    pub fn calibration_version(&self) -> Option<wmi_calibration::Snapshot> {
         if self.radio_ready.is_none() || self.lane == Lane::Faulted {
             return None;
         }
-        Some(self.calibration_report.map_or_else(
+        let state = self.calibration_report.map_or_else(
             || {
                 self.calibration_query.map_or_else(
                     || {
@@ -1303,7 +1303,8 @@ impl Transport {
                 )
             },
             wmi_calibration::State::Reported,
-        ))
+        );
+        Some(wmi_calibration::Snapshot::new(self.boot, state))
     }
 
     /// The original firmware offload command was published in this boot.
