@@ -1295,8 +1295,11 @@ library and changed-test Clippy passed. Full all-target MT7925 lint attempt
 hit managed native result publication failure in unrelated ftm test.
 Previous administrative reply suite rerun passed all 7. Exact d8de31be
 production Kbuild/modpost linked; stack audit detected 2136 B execute_work.
-0962a3e2 isolates terminal transport acquisition for the 2048 B budget;
-corrected production/diagnostic audits pending. No new hardware run or
+0962a3e2 isolates terminal transport acquisition for the 2048 B budget.
+Corrected production Kbuild/modpost and all five stack audits passed: 2574
+frames, maxima 2040/1064/1416/1688/520 B. Production module SHA256
+27724f78998597f522c3c930a372658ea917df3ee144c648deac0a94c145c1c3.
+Diagnostic audit pending. No new hardware run or
 positive RF authority in this interval. Both repositories had no open PRs
 at inspection. Evidence: qualification-20261205-genl/
 mt7925-control-360-20261208/terminal-management-and-prefix-20261210.
