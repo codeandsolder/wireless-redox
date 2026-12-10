@@ -1870,6 +1870,21 @@ impl<'a> Registry<'a> {
         Ok(route)
     }
 
+    /// Enumerate every MLD with an assigned identifier. An MLD whose
+    /// association or primary transition is unfinished prevents a complete
+    /// committed topology snapshot, rather than silently disappearing.
+    pub(crate) fn visit_primary_routes(
+        &self,
+        mut visit: impl FnMut(Resolved),
+    ) -> Result<(), Error> {
+        for station in self.stations.iter().filter_map(|slot| slot.0.as_ref()) {
+            if station.mld.is_some() {
+                visit(self.primary_route(station.id)?);
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn reserve_migration(
         &mut self,
         old: Resolved,

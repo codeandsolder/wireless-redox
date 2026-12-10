@@ -24,6 +24,9 @@ use super::{
     recovery, wlfw,
 };
 
+#[path = "ath12k_production/wsi_load.rs"]
+pub(crate) mod wsi_load;
+
 unsafe extern "C" {
     fn wireless_redox_platform_module_hold() -> bool;
     fn wireless_redox_platform_module_release();

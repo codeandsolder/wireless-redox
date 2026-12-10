@@ -239,7 +239,7 @@ impl Topology {
         peer: Peer,
         loads: &mut [Load; MAX_DEVICES],
     ) -> Result<u16, Error> {
-        let primary = registry.live_link(peer.primary.link)?;
+        let primary = registry.primary_route(peer.primary.station)?;
         if primary != peer.primary || !registry.associated(primary.link)? {
             return Err(Error::Association);
         }
@@ -250,6 +250,7 @@ impl Topology {
         let mut error = None;
         registry.visit_live_links(primary.station, |route| {
             let checked = (|| {
+                registry.tx_revision(route.link)?;
                 let route_device = self.device(route)?;
                 let bit = 1u8
                     .checked_shl(u32::from(route.spec.hardware_link))
@@ -319,6 +320,17 @@ impl Topology {
                 return Err(Error::Duplicate);
             }
             *word |= bit;
+        }
+        let mut complete = true;
+        registry.visit_primary_routes(|primary| {
+            complete &= primary.mld.is_some_and(|mld| {
+                let mld = usize::from(mld);
+                seen.get(mld / 64)
+                    .is_some_and(|word| word & (1u64 << (mld % 64)) != 0)
+            });
+        })?;
+        if !complete {
+            return Err(Error::Association);
         }
         Ok(loads)
     }
@@ -413,7 +425,7 @@ impl Owner {
     }
 
     /// Stage a complete committed association snapshot. The caller supplies
-    /// every eligible MLD once, including all actual primary migrations,
+    /// every committed MLD once (explicit zero for no eligible links), including all actual primary migrations,
     /// creates/deletes and reconfigurations in this revision. An empty
     /// list explicitly clears the counts. Existing published or pending
     /// commands retain their original revision; the new desired snapshot

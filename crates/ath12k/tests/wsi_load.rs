@@ -8,6 +8,7 @@ use wireless_ath12k::{
         WireEvent,
     },
     platform_lifecycle::{self as platform, Inventory, Recovery},
+    primary_migration as migration,
     transport::{BootIdentity, Radio, VifTarget},
     wmi::{Message, Services},
     wmi_assoc::{Association, LinkFlags, MAX_BYTES, Mlo},
@@ -192,10 +193,117 @@ fn add_peer(
             primary = Some(checked(registry.live_link(id))?);
         }
     }
+    let primary = primary.ok_or("no primary")?;
+    let _ = checked(migration::Owner::new(registry, primary))?;
     Ok(Peer {
-        primary: primary.ok_or("no primary")?,
+        primary,
         participating,
     })
+}
+
+fn remove_peer(registry: &mut Registry<'_>, peer: Peer) -> Test {
+    let mut routes = Vec::new();
+    checked(registry.visit_live_links(peer.primary.station, |route| routes.push(route)))?;
+    checked(registry.begin_station_delete(peer.primary.station))?;
+    for route in routes {
+        checked(registry.begin_delete(route.link))?;
+        let prepared = checked(registry.prepare_delete(route.link, &mut [0; 20]))?;
+        checked(registry.publication(prepared.ticket()))?.commit();
+        checked(registry.receive(
+            route.boot,
+            WireEvent::Wmi(Event::Deleted(Address {
+                vdev: route.spec.vif.vdev,
+                peer: route.spec.address,
+            })),
+        ))?;
+        checked(registry.receive(route.boot, WireEvent::Unmap(route.peer.peer)))?;
+        checked(registry.retire_link_drained(route.link))?;
+    }
+    checked(registry.retire_station_quiesced(peer.primary.station))
+}
+
+fn migrate_primary(registry: &mut Registry<'_>, old: Resolved, new: Resolved) -> Test {
+    use migration::{Binding, Completion, FenceReceipt, Indication, Producer};
+    use wireless_mac80211::telemetry::{Clock, Stamp};
+    let clock = Clock {
+        domain: nz(1),
+        hz: nz(1_000_000_000),
+    };
+    let stamp = |ticks| Stamp { clock, ticks };
+    let mut routes = Vec::new();
+    checked(registry.visit_live_links(old.station, |route| routes.push(route)))?;
+    let mut owner = checked(migration::Owner::new(registry, old))?;
+    let indication = Indication {
+        destination_chip: new.spec.device,
+        selector: 0,
+        vdev: checked(u16::try_from(new.spec.vif.vdev))?,
+        peer: new.peer.peer,
+        mld: new.mld.ok_or("MLD")?,
+    };
+    let binding = Binding {
+        completion: old.spec.vif,
+        htt_boot: new.boot,
+        indication,
+    };
+    let ticket = checked(owner.begin(registry, new, binding, stamp(1), nz(1000)))?;
+    checked(owner.published(ticket, registry, stamp(2)))?;
+    let mut event = Some(checked(indication.capture(registry, new.boot, stamp(3)))?);
+    checked(owner.deliver(registry, &mut event))?;
+    for &route in &routes {
+        for producer in [
+            Producer::Tx,
+            Producer::Rx,
+            Producer::Reo,
+            Producer::Tqm,
+            Producer::Ppe,
+            Producer::Crypto,
+            Producer::Routing,
+        ] {
+            checked(owner.fenced(
+                registry,
+                FenceReceipt {
+                    ticket,
+                    route,
+                    producer,
+                },
+            ))?;
+        }
+    }
+    let mut response = Some(checked(owner.response(ticket, registry, None, stamp(4)))?);
+    checked(owner.response_published(&mut response))?;
+    let mut bytes = [0; 24];
+    for (word, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip([
+        0x48009u32,
+        0x04a5_0004,
+        old.spec.vif.vdev,
+        0x0012_0008,
+        0x04a6_0004,
+        u32::from(indication.mld),
+    ]) {
+        *word = value.to_le_bytes();
+    }
+    let completion = checked(Completion::parse(checked(Message::parse(&bytes))?))?;
+    let mut event = None;
+    completion.capture(registry, old.spec.vif, stamp(5), |result| {
+        event = Some(result)
+    });
+    let mut event = Some(checked(event.ok_or("completion")?)?);
+    checked(owner.deliver(registry, &mut event))?;
+    for route in routes {
+        checked(owner.fenced(
+            registry,
+            FenceReceipt {
+                ticket,
+                route,
+                producer: Producer::Events,
+            },
+        ))?;
+    }
+    assert_eq!(
+        checked(owner.commit(ticket, registry, stamp(6), |_| Ok(())))?,
+        new
+    );
+    Ok(())
 }
 
 fn make_owner(id: u64) -> Test<Owner> {
@@ -371,6 +479,9 @@ fn association_topology_counts_once_per_mld_and_intermediate_chip() -> Test {
         submit_all(&mut owner)?;
         assert_eq!(owner.submitted_revision(), Some(nz(1)));
         // A complete deletion clears prior ingress and egress, not deltas.
+        for peer in [far, near, many] {
+            remove_peer(registry, peer)?;
+        }
         checked(owner.observe(nz(2), registry, &[]))?;
         for route in RADIOS {
             assert_eq!(owner.desired(route.boot), Some(ZERO));
@@ -410,6 +521,15 @@ fn reconfiguration_primary_migration_and_link_exclusion() -> Test {
         };
         checked(owner.block())?;
         checked(owner.block())?;
+        assert_eq!(
+            owner.observe(nz(2), registry, &[migrated]),
+            Err(Error::Association)
+        );
+        migrate_primary(registry, peer.primary, migrated.primary)?;
+        assert_eq!(
+            owner.observe(nz(2), registry, &[peer]),
+            Err(Error::Association)
+        );
         assert_eq!(owner.allow(), Ok(()));
         assert_eq!(owner.allow(), Err(Error::Busy));
         assert_eq!(
@@ -495,10 +615,11 @@ fn invalid_snapshots_are_atomic_and_qualified_against_live_registry() -> Test {
         changed.primary.boot.generation = nz(80);
         assert!(owner.observe(nz(2), registry, &[changed]).is_err());
         assert_eq!(owner.submitted_revision(), Some(nz(1)));
-        // Retiring the actual old link makes a previous peer snapshot invalid.
-        checked(registry.begin_delete(peer.primary.link))?;
-        assert!(owner.observe(nz(2), registry, &[peer]).is_err());
+        // Omitting a committed MLD cannot silently clear its contribution.
+        assert_eq!(owner.observe(nz(2), registry, &[]), Err(Error::Association));
         assert_eq!(owner.submitted_revision(), Some(nz(1)));
+        remove_peer(registry, peer)?;
+        assert!(owner.observe(nz(2), registry, &[peer]).is_err());
         checked(owner.observe(nz(2), registry, &[]))?;
         assert_eq!(owner.desired(A.boot), Some(ZERO));
         Ok(())
@@ -508,10 +629,10 @@ fn invalid_snapshots_are_atomic_and_qualified_against_live_registry() -> Test {
 #[test]
 fn absolute_updates_recover_known_partial_failure_without_replaying_other_radios() -> Test {
     with_registry(|registry| {
-        let peer = add_peer(registry, 1, &[(0, 0, 0), (2, 0, 2)], 0)?;
         let mut owner = make_owner(5)?;
         checked(owner.observe(nz(1), registry, &[]))?;
         submit_all(&mut owner)?;
+        let peer = add_peer(registry, 1, &[(0, 0, 0), (2, 0, 2)], 0)?;
         checked(owner.observe(nz(2), registry, &[peer]))?;
         let first = prepare(&mut owner, A)?;
         let second = prepare(&mut owner, B)?;
@@ -550,7 +671,14 @@ fn stale_and_unknown_publications_never_confirm_a_new_topology() -> Test {
         let old = prepare(&mut owner, A)?;
         checked(owner.validate(old))?;
         assert_eq!(owner.prepare(A, BYTES, &mut [0; BYTES]), Err(Error::Busy));
-        checked(owner.observe(nz(2), registry, &[]))?;
+        checked(owner.observe(
+            nz(2),
+            registry,
+            &[Peer {
+                participating: 0,
+                ..peer
+            }],
+        ))?;
         assert_eq!(owner.validate(old), Err(Error::Busy));
         checked(owner.finish(old, Outcome::Submitted))?;
         assert_eq!(
@@ -564,7 +692,14 @@ fn stale_and_unknown_publications_never_confirm_a_new_topology() -> Test {
         assert_eq!(newer.revision, nz(2));
         assert_eq!(newer.load, ZERO);
         let mut other = make_owner(6)?;
-        checked(other.observe(nz(2), registry, &[]))?;
+        checked(other.observe(
+            nz(2),
+            registry,
+            &[Peer {
+                participating: 0,
+                ..peer
+            }],
+        ))?;
         let other_ticket = prepare(&mut other, A)?;
         assert_eq!(
             owner.finish(other_ticket, Outcome::Submitted),
