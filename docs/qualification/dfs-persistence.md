@@ -147,3 +147,40 @@ ubifs_fsync, which synchronizes the inode and related write buffers.
 All six actual kernel/daemon guest boots on ext4 passed with the
 updated daemon, including the abrupt-power-loss, qualified-clock and
 inventory recovery checks. This is not a physical NAND power-cut test.
+
+## Deferred durable recovery at startup (#397)
+
+A storage-free RAM boot and late daemon startup must not prevent ordinary
+RF operation. Journal::prepare reserves the actual physical key before
+loading. It returns Recovery::Ready(journal, history) after successful
+storage access, or Recovery::Deferred(token, history) only for unavailable
+storage. Invalid physical inventory and failed allocations still propagate
+errors. The deferred history has conservative NOP on possible physical
+DFS exposure candidates, no positive CAC credit and no Journal capable
+of committing a durable exposure marker. Non-DFS admission is independent
+of the daemon and UTC. Never synthesize a durable acknowledgement.
+
+When storage becomes available, close and drain the original authority,
+then pass its extracted History to DeferredJournal::retry with a
+fresh never-reused proposed runtime radio identity and the arena allocator.
+The token retains the original complete physical inventory. For a valid
+existing journal, allocate the complete retained/physical union and
+transfer the physical key atomically to the new incarnation. For confirmed
+missing/damaged history, retain the original conservative history and
+runtime ticket sequence rather than restart the NOP. In either case use
+the returned History::radio() as the actual incarnation. Recovery failure
+returns the original token and drained history, permitting a later retry
+or ordinary non-DFS restart without losing ownership. No provisional
+history replaces a valid retained journal on disk.
+
+The guest module now initializes two deferred radios before the actual
+daemon starts. The actual shared RF authority admits channel 36 AP TX
+reservation, denies DFS initiation and denies detector observation
+before a durable exposure ACK. After drain and service startup the valid
+journal recovers exact retained CAC and independent NOPs; an independently
+missing journal keeps its original monotonic deadline and identity.
+The probe checks invalid input, allocation failure, duplicate physical
+key, repeated unavailable retry, invalid incarnation reuse, and collision
+with a different live radio. It verifies the old file remains byte-identical.
+All RF operations are model transitions in the isolated kernel, not on-air
+detector tests. The production frontend must consume this typed outcome.

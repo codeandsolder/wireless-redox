@@ -72,11 +72,18 @@ clean_boot() {
     if ! wait "$vm_pid"; then cat "$log"; exit 1; fi
     vm_pid=
 }
+verify_deferred() {
+    for marker in NON-DFS\ ADMISSION MISSING\ RETAINED RECOVERY; do
+        test "$(rg -c "DFS STORE DEFERRED $marker PASS" "$1")" -eq "$2"
+    done
+}
+
 for boot in first second; do
     log="$work/$boot.log"
     clean_boot "$log" clean
     printf '\n=== DFS persistent boot %s ===\n' "$boot"
     cat "$log"
+    verify_deferred "$log" 2
     test "$(rg -c 'DFS STORE PASS clock=' "$log")" -eq 2
     test "$(rg -c 'DFS STORE EXCLUSIVE JOURNAL PASS' "$log")" -eq 2
     test "$(rg -c 'DFS STORE CONCURRENT RECOVERY PASS' "$log")" -eq 4
@@ -118,12 +125,14 @@ if wait "$vm_pid" 2>/dev/null; then
 fi
 vm_pid=
 cat "$log"
+verify_deferred "$log" 1
 rg -qF 'DFS STORE CRASH EXPOSURE COMMITTED RADAR NOT SAVED' "$log"
 if rg -qF 'DFS STORE PERSISTENT BOOT PASS' "$log"; then exit 1; fi
 
 log="$work/recover.log"
 clean_boot "$log" verify-crash
 cat "$log"
+verify_deferred "$log" 2
 test "$(rg -c 'DFS STORE CRASH HISTORY RETAINED' "$log")" -eq 2
 test "$(rg -c 'DFS STORE REBOOT HISTORY RETAINED' "$log")" -eq 2
 test "$(rg -c 'DFS STORE PASS clock=None' "$log")" -eq 2
@@ -138,6 +147,7 @@ for mode in clock-seed clock-verify; do
     log="$work/$mode.log"
     clean_boot "$log" "$mode"
     cat "$log"
+    verify_deferred "$log" 2
     test "$(rg -c 'DFS CLOCK UNSYNCHRONIZED REJECTED' "$log")" -eq 1
     test "$(rg -c 'DFS CLOCK GUEST PASS' "$log")" -eq 1
     test "$(rg -c 'DFS STORE PASS clock=None' "$log")" -eq 2
