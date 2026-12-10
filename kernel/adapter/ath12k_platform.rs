@@ -2,7 +2,10 @@
 //! Retained Linux OF node graph and the native WSI group assembly.
 //! Physical slot order is decided by the portable topology, not probe order.
 
-use core::{num::NonZeroU64, ptr::NonNull};
+use core::{
+    num::{NonZeroU32, NonZeroU64},
+    ptr::NonNull,
+};
 use kernel::{
     device::{Bound, Device},
     prelude::*,
@@ -374,12 +377,18 @@ impl ReadyGroup {
         self,
         mut upper: impl FnMut(Binding) -> Result<(C::Protocol, C)>,
     ) -> Result<BootGroup<C>> {
+        let wait_ms = platform_resources::startup_wait_ms()?;
         let mut devices = core::array::from_fn(|_| None);
         for (input, output) in self.members.into_iter().zip(&mut devices) {
             let Some(member) = input else {
                 continue;
             };
-            *output = Some(Self::prepare_member(member, &self.resources, &mut upper)?);
+            *output = Some(Self::prepare_member(
+                member,
+                &self.resources,
+                wait_ms,
+                &mut upper,
+            )?);
         }
         Ok(BootGroup {
             inventory: self.inventory,
@@ -393,6 +402,7 @@ impl ReadyGroup {
     fn prepare_member<C: wlfw::Control>(
         member: KBox<PreparedMember>,
         group: &recovery::GroupResources,
+        wait_ms: NonZeroU32,
         upper: &mut impl FnMut(Binding) -> Result<(C::Protocol, C)>,
     ) -> Result<KBox<PreparedDevice<C>>> {
         let storage = KBox::new_uninit(GFP_KERNEL)?;
@@ -418,6 +428,7 @@ impl ReadyGroup {
             &resources,
             &group.peers,
             group.wlfw.admission().clone(),
+            wait_ms,
             protocol,
         )?;
         let qmi = Arc::new(
@@ -427,6 +438,7 @@ impl ReadyGroup {
                 group.wlfw.clone(),
                 files,
                 hif.clone(),
+                wait_ms,
                 control,
             )?,
             GFP_KERNEL,

@@ -6,6 +6,7 @@
 //! Every transfer of an armed allocation is recorded before another
 //! fallible operation. Even incomplete startup uses the group drain fence.
 
+use core::num::NonZeroU32;
 use kernel::{
     device::{Bound, Device},
     prelude::*,
@@ -23,6 +24,7 @@ use wireless_ath12k::{
     htt::MetadataVersion,
     platform_lifecycle::{GroupDrained, Quiesced},
     runtime_start::Stage as GroupStage,
+    startup_wait::{self, Wait, Waiting},
     transport::{BootIdentity, ControlPhase, ControlTicket},
     wmi_init::{self, Decap, MemoryProfile},
 };
@@ -73,6 +75,7 @@ pub(crate) enum Failure {
     ReadyTimeout,
     DiscoveryTimeout,
     RefillTimeout,
+    GroupWait(startup_wait::Expired),
     Wmi(wmi_init::Error),
     Datapath(ce::DatapathFailure),
     Cmem(dp_hw::Error),
@@ -565,6 +568,20 @@ enum Stage {
     Runtime,
 }
 
+impl Stage {
+    const fn waiting(self) -> Option<Waiting> {
+        match self {
+            Self::Cookies => Some(Waiting::CookieTables),
+            Self::WaitGroup => Some(Waiting::PeerRegistry),
+            Self::WaitPools => Some(Waiting::SharedPools),
+            Self::WaitBound => Some(Waiting::RuntimeBound),
+            Self::WaitPublished => Some(Waiting::RuntimePublished),
+            Self::WaitEnabled => Some(Waiting::RuntimeEnabled),
+            _ => None,
+        }
+    }
+}
+
 struct State<P: htc::Protocol> {
     storage: Storage,
     interrupts: Option<platform_irq::Armed>,
@@ -576,6 +593,7 @@ struct State<P: htc::Protocol> {
     datapath: Option<KBox<Datapath<P>>>,
     response: Option<Response>,
     clock: Clock,
+    group_wait: Wait,
     pending: Option<htc::Pending>,
     closed: bool,
     joined: bool,
@@ -783,6 +801,7 @@ impl<P: htc::Protocol> Owner<P> {
         resources: &platform_resources::Owner,
         peers: &peer_group::Group,
         group_admission: Arc<wireless_ath12k::platform_lifecycle::Admission>,
+        wait_ms: NonZeroU32,
         protocol: P,
     ) -> Result<Self> {
         let device = resources.with(|armed| {
@@ -807,6 +826,7 @@ impl<P: htc::Protocol> Owner<P> {
             datapath: None,
             response: None,
             clock: Clock::new(),
+            group_wait: Wait::new(wait_ms),
             pending: None,
             closed: false,
             joined: false,
@@ -1088,6 +1108,32 @@ impl<P: htc::Protocol> Owner<P> {
         now: impl Fn() -> u64,
     ) -> core::result::Result<Progress, Failure> {
         let mut state = self.0.state.lock();
+        let progress = self.progress_locked(&mut state, boot, group, test_mode, decap, &now)?;
+        // A group barrier that is already satisfied wins over a stale
+        // timer invocation. Only an actually unsatisfied wait is timed.
+        let waiting = match progress {
+            Progress::Wait if state.active && state.clock.deadline().is_none() => {
+                state.stage.waiting()
+            }
+            _ => None,
+        };
+        state
+            .group_wait
+            .observe(waiting, now())
+            .map_err(Failure::GroupWait)?;
+        Ok(progress)
+    }
+
+    #[inline(never)]
+    fn progress_locked(
+        &self,
+        state: &mut State<P>,
+        boot: &mut Boot<impl AsRef<[u8]>>,
+        group: &mut datapath_group::Group,
+        test_mode: bool,
+        decap: Decap,
+        now: &impl Fn() -> u64,
+    ) -> core::result::Result<Progress, Failure> {
         if state.closed || state.hif.is_none() || boot.running_identity().is_none() {
             return Err(EINVAL.into());
         }
@@ -1134,7 +1180,7 @@ impl<P: htc::Protocol> Owner<P> {
             state.controller.startup_state().map_err(Failure::Ingress)?;
             return Ok(Progress::Runtime);
         }
-        if let Some(progress) = Self::advance_command(&mut state, &now)? {
+        if let Some(progress) = Self::advance_command(state, now)? {
             return Ok(progress);
         }
         match state.stage {
@@ -1155,17 +1201,17 @@ impl<P: htc::Protocol> Owner<P> {
                             .prepare_control()
                             .map_err(Failure::Prepare)?
                             .ok_or(EINVAL)?;
-                        Self::stage_command(&mut state, pending, Some(Response::Connect), now())
+                        Self::stage_command(state, pending, Some(Response::Connect), now())
                     }
                     _ => Err(EINVAL.into()),
                 }
             }
             Stage::Discovery { expires } => {
-                self.discover(&mut state, boot, group, decap, expires, now())
+                self.discover(state, boot, group, decap, expires, now())
             }
-            Stage::Cookies => Self::progress_cookies(&mut state, group, now()),
-            Stage::Htt => Self::progress_htt(&mut state, test_mode, now()),
-            Stage::Group => Self::progress_group(&mut state, group),
+            Stage::Cookies => Self::progress_cookies(state, group, now()),
+            Stage::Htt => Self::progress_htt(state, test_mode, now()),
+            Stage::Group => Self::progress_group(state, group),
             Stage::WaitGroup => {
                 if !group.installed() {
                     return Ok(Progress::Wait);
@@ -1300,7 +1346,7 @@ impl<P: htc::Protocol> Owner<P> {
             Stage::Lmac => {
                 if let Some(pending) = state.controller.prepare_lmac().map_err(Failure::Prepare)? {
                     // These commands complete on CE publication, not a firmware ACK.
-                    return Self::stage_command(&mut state, pending, None, now());
+                    return Self::stage_command(state, pending, None, now());
                 }
                 if !state
                     .controller
@@ -1420,13 +1466,17 @@ impl<P: htc::Protocol> Owner<P> {
         if state.closed {
             None
         } else {
-            match state.stage {
+            let local = match state.stage {
                 Stage::Discovery { expires } => Some(expires),
                 Stage::Refill { expires, next } | Stage::MonitorRefill { expires, next } => {
                     Some(expires.min(next))
                 }
                 _ => state.clock.deadline(),
-            }
+            };
+            [local, state.group_wait.deadline()]
+                .into_iter()
+                .flatten()
+                .min()
         }
     }
 

@@ -10,6 +10,21 @@
 #include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
 
+/* Only unsolicited startup indications and cross-member barriers use
+ * this budget. QMI transactions, HTC responses and refill retain their
+ * protocol-specific clocks. Read once before the original group starts.
+ */
+static unsigned int startup_wait_ms = 60000;
+module_param(startup_wait_ms, uint, 0444);
+MODULE_PARM_DESC(startup_wait_ms, "Asynchronous native startup wait per phase in milliseconds (nonzero)");
+
+u32 wireless_redox_startup_wait_ms(void);
+
+u32 wireless_redox_startup_wait_ms(void)
+{
+	return startup_wait_ms;
+}
+
 struct wireless_redox_range {
 	u64 base;
 	u64 bytes;
