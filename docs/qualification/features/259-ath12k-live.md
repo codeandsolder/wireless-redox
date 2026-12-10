@@ -389,3 +389,29 @@ Actual ARM64 Kbuild of wireless_ath12k.o and ath12k_adapter_check.o
 passed with the managed compiler wrapper; receipt
 native-wbe-extended-arm64.log. This is a compile check, not a
 new full stack-frame or physical native acceptance qualification.
+
+## Current peer mapping and independent routing namespaces
+
+The WBE wire header identifies PDEV 1 / MAC 0 on both physical
+members. The native peer group uses host-local PDEV 0 and the WMI
+radio carries an independent firmware identifier. The PPDU
+assembler's key now explicitly carries the wire PDEV rather than
+assuming the WMI number fits the two-bit HTT selector.
+
+The common-anchored local inspection path resolves a selected exact
+peer/TID against the existing group registry, validates the original
+user-common VDEV and physical boot/radio, and retains independent
+rate/completion/inline ACK observations. The transport requires
+the original boot, a committed nonzero subscription and current
+VDEV incarnation; the kernel controller uses group-before-ingress
+serialization. Standalone ACK reports lack a common anchor and do
+not resolve either duplicate to a transmitting peer. The returned
+current mapping is deliberately not a historical ownership receipt:
+late reports across peer-ID reuse still need a separate lifetime
+contract before any estimator accounting.
+
+16 focused decoder/integration tests passed, including the original
+IPQ data report and both original replicated ACKs with peer 5 live
+on both simulated native registry members. Wrong wire route/VDEV
+and a peer after deletion starts are rejected. The synthetic WMI
+PDEV values deliberately exceed the two-bit wire namespace.

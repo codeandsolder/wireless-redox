@@ -1295,6 +1295,56 @@ impl Transport {
         }
     }
 
+    /// Inspect original WBE telemetry under the current transport and group
+    /// peer registry serialization. The caller selects the qualified WBE
+    /// profile from firmware identity; this does not select a profile.
+    ///
+    /// The physical report selector is 1, MAC 0, on both observed Wave7
+    /// members; peer routing uses host-local PDEV 0 independently of WMI.
+    /// The result is a current mapping, not a historical ownership receipt.
+    ///
+    /// # Errors
+    /// Closed/stale transport, inactive subscription, mismatched route,
+    /// conflicting observations, or inconsistent current peer/VDEV mapping.
+    pub fn inspect_wbe_ppdu_user(
+        &self,
+        boot: BootIdentity,
+        report: crate::ppdu_telemetry::Report<'_>,
+        wire: crate::ppdu_telemetry::PeerTid,
+        peers: &peer::Registry<'_>,
+    ) -> Result<
+        Option<crate::ppdu_telemetry::local::CurrentUser>,
+        crate::ppdu_telemetry::local::Error,
+    > {
+        use crate::ppdu_telemetry::local::{Error, LocalReport, Route};
+        let ready = self.radio_ready().ok_or(Error::Unavailable)?;
+        let radio = ready.radio();
+        if radio.boot != boot {
+            return Err(Error::Route);
+        }
+        let subscription = self.ppdu_subscription().ok_or(Error::Unavailable)?;
+        if subscription.radio != radio || subscription.tags == 0 {
+            return Err(Error::Unavailable);
+        }
+        let route = Route {
+            radio,
+            wire_pdev: 1,
+            mac: 0,
+            local_pdev: 0,
+            hardware_link: u8::try_from(ready.plan().radio().hw_link())
+                .map_err(|_| Error::Route)?,
+        };
+        let Some(local) = LocalReport::new(route, report)? else {
+            return Ok(None);
+        };
+        let Some(user) = local.resolve(peers, wire)? else {
+            return Ok(None);
+        };
+        self.vdev_state(user.mapping.spec.vif)
+            .map_err(|_| Error::Identity)?;
+        Ok(Some(user))
+    }
+
     /// Prepare the stock PDEV DFS PHY-error offload enable after Unified
     /// Ready. This command has no explicit firmware response; only the
     /// original CE publication is recorded, never a qualified detector.

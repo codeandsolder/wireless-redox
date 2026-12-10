@@ -5,6 +5,7 @@
 //! is not a packet completion, and no TLV authorizes retirement or TX credits.
 
 pub mod capture;
+pub mod local;
 pub mod wbe;
 
 use crate::transport::Radio;
@@ -923,6 +924,8 @@ pub struct Key {
     pub profile: Profile,
     /// Actual ingress boot and physical radio.
     pub ingress: Radio,
+    /// HTT-local PDEV selector, independently qualified from WMI identity.
+    pub wire_pdev: u8,
     /// Firmware local MAC selector.
     pub mac: u8,
     /// Profile-normalized firmware PPDU number.
@@ -936,7 +939,7 @@ impl Key {
         let header = report.header();
         self.profile == report.profile()
             && self.mac == header.mac()
-            && self.ingress.firmware_pdev == u32::from(header.pdev())
+            && self.wire_pdev == header.pdev()
             && self.ppdu == self.profile.ppdu(header.ppdu)
     }
 }
@@ -1162,7 +1165,7 @@ impl<'a> Assembly<'a> {
     ) -> Result<Self, Error> {
         if key.ppdu != key.profile.ppdu(key.ppdu)
             || key.mac > 3
-            || key.ingress.firmware_pdev > 3
+            || key.wire_pdev > 3
             || scope.interface.is_some()
             || scope.link.is_some()
             || scope.peer.is_some()

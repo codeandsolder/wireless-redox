@@ -634,6 +634,32 @@ impl<P: Protocol> Controller<P> {
         ingress.transport_mut().ok()?.ppdu_subscription()
     }
 
+    /// Inspect one WBE report user through the actual group and transport
+    /// owners. Parse the wire outside IRQ-save locks, then copy current
+    /// mapping evidence under the existing group-before-ingress order.
+    /// Call only for an explicitly selected qualified WBE producer.
+    pub(crate) fn inspect_wbe_ppdu_user(
+        &self,
+        boot: BootIdentity,
+        payload: &[u8],
+        user: wireless_ath12k::ppdu_telemetry::PeerTid,
+    ) -> core::result::Result<
+        Option<wireless_ath12k::ppdu_telemetry::local::CurrentUser>,
+        wireless_ath12k::ppdu_telemetry::local::Error,
+    > {
+        use wireless_ath12k::ppdu_telemetry::{Profile, Report, local::Error};
+        let report = Report::parse(Profile::Wave7Wbe, payload)?;
+        self.shared.peers.with_peers(|peers| {
+            let peers = peers.ok_or(Error::Unavailable)?;
+            let mut ingress = self.shared.ingress.lock();
+            self.admission().map_err(|_| Error::Unavailable)?;
+            ingress
+                .transport_mut()
+                .map_err(|_| Error::Unavailable)?
+                .inspect_wbe_ppdu_user(boot, report, user, peers)
+        })
+    }
+
     fn prepare_htt_publication<const N: usize>(
         &self,
         identify: fn(ControlTicket) -> Ticket,

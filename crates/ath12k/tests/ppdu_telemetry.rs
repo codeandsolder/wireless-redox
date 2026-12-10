@@ -42,8 +42,9 @@ const KEY: Key = Key {
             device: nz(1),
             generation: nz(2),
         },
-        firmware_pdev: 2,
+        firmware_pdev: 42,
     },
+    wire_pdev: 2,
     mac: 1,
     ppdu: PPDU,
     occurrence: nz(10),
@@ -804,10 +805,7 @@ fn actual_wbe_timeout_and_followup_are_observations_not_accounting_or_seals() ->
     let report = checked(Report::parse(Profile::Wave7Wbe, WBE_IPQ_TIMEOUT))?;
     let key = Key {
         profile: Profile::Wave7Wbe,
-        ingress: Radio {
-            firmware_pdev: 1,
-            ..KEY.ingress
-        },
+        wire_pdev: 1,
         mac: 0,
         ppdu: report.header().ppdu,
         ..KEY
