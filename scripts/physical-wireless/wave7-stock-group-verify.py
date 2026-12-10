@@ -441,8 +441,8 @@ def verify(receipt, mode):
                      else retained < int(ns) < retire), "REO cache sample ordering")
         print("Original REO command/status ring observed, no status consumed; not fenced")
     if mode == "fw-sequencer":
-        steps = re.findall(r"wave7-group: idle-step member=(\S+) phase=(before|held|final|restored) poll=(\d+) fsm=([0-9a-f]{8}) intf=([0-9a-f]{8}) err=([0-9a-f]{8}) signal=([0-9a-f]{8}) nonempty=([0-9a-f]{8}) wbm=([0-9a-f]{8}) sequence=([0-9a-f]{8}) reo=([0-9a-f]{8}) ns=(\d+)$", logs)
-        histories = re.findall(r"wave7-group: idle-history member=(\S+) stored=(\d+) changes=(\d+) ns=(\d+)$", logs)
+        steps = re.findall(r"wave7-group: idle-step member=(\S+) phase=(before|held|final|restored) poll=(\d+) fsm=([0-9a-f]{8}) intf=([0-9a-f]{8}) err=([0-9a-f]{8}) signal=([0-9a-f]{8}) nonempty=([0-9a-f]{8}) wbm=([0-9a-f]{8}) sequence=([0-9a-f]{8}) reo=([0-9a-f]{8}) ns=(\d+)$", logs, re.MULTILINE)
+        histories = re.findall(r"wave7-group: idle-history member=(\S+) stored=(\d+) changes=(\d+) ns=(\d+)$", logs, re.MULTILINE)
         require(len(histories) == 2 and {r[0] for r in histories} == MEMBERS, "missing sequencer history")
         idle_end = int(one(r"wave7-group: idle-experiment stable=1 idle=[01] restored=1 poll=\d+ ns=(\d+)$", logs))
         for member, stored, changes, stamp in histories:
