@@ -1010,3 +1010,39 @@ with faulted=false. Final unload, original stock kernel and firmware,
 wired eno1, and installation-record cleanup verified. No live association
 or RF TX was tested. Evidence retained at
 mt7925-control-360-20261208/production-control-20261210-0920.
+
+### Live MLME notices and recipient BA (2026-12-10 10:13 Warsaw)
+
+The original management worker now qualifies live notifications against
+the retained connection and station phase, retains the actual event
+receipt until terminal join, and never retransmits an already delivered
+notice. Split authentication, association comeback (original TUs),
+split/combined association result and port authorization use original
+event data. Association TX retains the actual transmitted IEs and
+requires immutable retry bytes. Combined external authentication and
+terminal disconnect delivery still need their native effect owners.
+
+Recipient ADDBA/DELBA routes through the original admitted management
+frame and physical association, with receive-window limits derived
+from acknowledged negotiated PHY (64 HT/VHT, 256 HE, 1024 EHT).
+The physical response path revalidates the original peer and capabilities
+after firmware acknowledgement. No caller-supplied independent BA
+capability is accepted.
+
+Initial association data-policy installation now requires no activated
+host endpoint: the native control-port RX policy and Installed completion
+precede #361's original endpoint activation, which precedes Associated
+publication and subsequent SetPort. This resolves the prior circular
+prerequisite. Actual association programming, EDCA, queue creation,
+endpoint join, terminal management work, runtime RF renewal and physical
+per-WCID fence remain integration gates; command admission is passive
+only. No new RF TX or association claimed. #378 currently owns Wyse and
+Asus hardware leases.
+
+Source bee5bba39c6748303b70fd67c7f62b6dc2b94b32: 34 focused tests passed
+(22 MLME, 6 reply, 6 PHY); strict all-target/all-feature Clippy for
+mac80211, cfg80211 and MT7925 passed after retrying a transient distributed
+sccache client-status endpoint timeout without changing the wrapper.
+Final production module links with 2451 audited Rust functions;
+maximum frames 1944/968/1688/1416/520 B.
+Evidence directory mt7925-control-360-20261208/mlme-notices-20261210.
