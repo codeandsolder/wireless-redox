@@ -467,13 +467,40 @@ impl GroupProgress {
         &self.samples
     }
 
+    /// Both MLO admission gates have been closed, regardless of occupancy
+    /// or whether local endpoint engines still report activity.
+    #[must_use]
+    pub fn admission_closed(&self) -> bool {
+        self.samples
+            .iter()
+            .all(|sample| sample.input_enable & 6 == 0 && sample.output_enable & 0x600 == 0)
+    }
+
+    /// All original endpoints report local disable and idle, and the MLO
+    /// input engines report idle. This still does not establish a fabric fence.
+    #[must_use]
+    pub fn local_stop_indicated(&self) -> bool {
+        self.admission_closed()
+            && self.empty_indicated()
+            && self.samples.iter().all(|sample| {
+                sample.input_active & 6 == 0
+                    && sample
+                        .rings
+                        .iter()
+                        .all(|ring| ring.state.misc & 0xc0 == 0x80)
+            })
+    }
+
     /// All observed descriptor queues and producer FIFOs are empty and both
     /// endpoint cursor pairs agree. This is only an occupancy observation:
     /// enabled rings, busy engines and in-flight writes can still exist.
     #[must_use]
     pub fn empty_indicated(&self) -> bool {
         self.samples.iter().all(|sample| {
-            sample.output_fifo.iter().all(|fifo| fifo.trailing_zeros() >= 7)
+            sample
+                .output_fifo
+                .iter()
+                .all(|fifo| fifo.trailing_zeros() >= 7)
                 && sample
                     .endpoints
                     .iter()

@@ -208,7 +208,7 @@ fn missing_or_inaccessible_register_invalidates_sample() -> Result<(), String> {
     Ok(())
 }
 
-fn progress_pair() -> Result<[wireless_ath12k::dp_hw::wbm::Progress; 2], String> {
+fn progress_pair_from(fixture: &str) -> Result<[wireless_ath12k::dp_hw::wbm::Progress; 2], String> {
     use wireless_ath12k::dp_hw::wbm::Progress;
     let mut samples = Vec::new();
     for (member, name) in ["member=c000000.wifi", "member=soc@0:wifi"]
@@ -216,7 +216,7 @@ fn progress_pair() -> Result<[wireless_ath12k::dp_hw::wbm::Progress; 2], String>
         .enumerate()
     {
         let mut words = BTreeMap::new();
-        for line in include_str!("fixtures/wave7-wbm-progress.txt").lines() {
+        for line in fixture.lines() {
             let mut fields = line.split_whitespace();
             if fields.next() != Some(name) {
                 continue;
@@ -249,6 +249,34 @@ fn progress_pair() -> Result<[wireless_ath12k::dp_hw::wbm::Progress; 2], String>
         );
     }
     samples.try_into().map_err(|_| "missing member".into())
+}
+
+fn progress_pair() -> Result<[wireless_ath12k::dp_hw::wbm::Progress; 2], String> {
+    progress_pair_from(include_str!("fixtures/wave7-wbm-progress.txt"))
+}
+
+#[test]
+fn closing_both_gate_sets_and_all_local_enables_does_not_establish_idle() -> Result<(), String> {
+    use wireless_ath12k::dp_hw::wbm::GroupProgress;
+    let group = GroupProgress::correlate(
+        BOOTS,
+        progress_pair_from(include_str!("fixtures/wave7-wbm-all-local.txt"))?,
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    assert!(group.admission_closed());
+    assert!(group.empty_indicated());
+    assert!(!group.local_stop_indicated());
+    for (index, sample) in group.samples().iter().enumerate() {
+        assert_eq!(sample.input_active, 2 << index);
+        for (ring_index, ring) in sample.rings.iter().enumerate() {
+            if ring.configured() {
+                assert!(!ring.state.enabled());
+                assert_eq!(sample.local_idle(ring_index), Some(false));
+            }
+        }
+    }
+    assert_eq!(group.topology().links.iter().flatten().flatten().count(), 2);
+    Ok(())
 }
 
 #[test]

@@ -1656,3 +1656,29 @@ All three experiments restored the original AP in the original
 boot; the last was independently rechecked over wired SSH with
 original module parameters and all three remoteprocs running.
 No MLO local-idle witness is available from these enable controls.
+
+### Firmware WBM general disable: fourth negative physical result (2026-12-10)
+
+Exact source a769acc9, candidate SHA256
+96851450020959516b215d512b026dde18cf4d66de3a3bf93b63c6931b12cee1.
+Receipt wave7-fence-354-20261210-wbm-general/cycle.txt SHA256
+3e1c1e3d353d504642c084113ae137e63ebdd0041e7fb2f72f43844b4b89598d.
+Both MLO gate stages and all local enable clears acknowledged at
+first poll (request readback, not idle). With residual release,
+MSDU, link and misc status zero and parser 0x420, both exact
+firmware general-disable masks cleared WBM+0x0 from 0x7d to
+0x60. The final idle poll still timed out: input busy 2/4,
+MISC 0x03 on all configured endpoints, aggregate 0x174fff,
+idle sequence zero, parser 0x420. AP/config restored; lease released.
+No new cache or fabric control writes. This disproves the firmware
+general gate as a sufficient MLO idle acknowledgement.
+
+ARM64 target compile: initial GroupProgress return through the
+remoteproc lock callback was 2304 B; caller-owned output alone
+reduced to 2128 B. Separating correlation (1344 B) from callback
+(832 B) passed the 2048 B gate for the changed functions. Entry
+176 B, mapping 528 B, read 544 B. Full scratch probe also exposed
+pre-existing UL OFDMA frames 2272/3152/2112 B and RX admit_packets
+2208 B; notified #355 owner (issuecomment-7576447931).
+Native physical fixture for all-local-disabled/busy has eight
+passing focused tests; the local stop indication remains false.
