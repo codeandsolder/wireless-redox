@@ -660,6 +660,27 @@ mod lifecycle_check {
     > = |live, origin, peer| live.remove_closed_association(origin, peer);
 
     #[used]
+    static RESTORE_DISCONNECTED_CLIENT: unsafe fn(
+        &mut Live<'_>,
+        status::Station,
+    ) -> core::result::Result<station::Ticket, mt7925_device::Failure> =
+        restore_disconnected_client;
+    unsafe fn restore_disconnected_client(
+        live: &mut Live<'_>,
+        interface: status::Station,
+    ) -> core::result::Result<station::Ticket, mt7925_device::Failure> {
+        // SAFETY: this diagnostic instantiates the adapter path only.
+        // A live caller must establish the independent producer fence.
+        unsafe { live.restore_disconnected_client(interface) }
+    }
+    #[used]
+    static ACTIVATE_RESTORED_CLIENT: fn(
+        &Live<'_>,
+        station::Ticket,
+    ) -> core::result::Result<(), mt7925_station::Failure> =
+        |live, ticket| live.stations.activate_restored_client(ticket);
+
+    #[used]
     static REMOVE_CLOSED_PEER: fn(
         &mut Live<'_>,
         status::Station,

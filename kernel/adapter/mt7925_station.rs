@@ -170,6 +170,22 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
         Ok(registry.begin(station, operation)?)
     }
 
+    /// Reserve a disconnected BASIC restoration after the caller has
+    /// excluded and joined every original physical event producer.
+    pub(crate) fn begin_restore_client(
+        &self,
+        interface: Station,
+    ) -> core::result::Result<Ticket, Failure> {
+        let _operation = self.operation.lock();
+        let mut registry = self.registry.lock();
+        let broadcast = registry.tx_bss_ref(interface)?.ok_or(station::Error::Phase)?.broadcast;
+        self.status.quiesced(interface)?;
+        if broadcast != interface {
+            self.status.quiesced(broadcast)?;
+        }
+        Ok(registry.begin_restore_client(interface)?)
+    }
+
     /// Reserve the original active pre-key peer without recycling its
     /// status or link owner. All physical publication remains serialized
     /// by the Port and station-operation gate.
@@ -628,7 +644,40 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
         Ok(())
     }
 
-    /// Release a member of the exact acknowledged removal only
+    /// Reopen both original status pools before publishing either
+    /// restored registry activation. The upper owner retains Port and
+    /// has already joined the old producer epoch.
+    #[inline(never)]
+    pub(crate) fn activate_restored_client(
+        &self,
+        ticket: Ticket,
+    ) -> core::result::Result<(), Failure> {
+        let _operation = self.operation.lock();
+        let mut registry = self.registry.lock();
+        let interface = ticket.station();
+        let alias = registry.restored_client_members(ticket)?;
+        self.status.quiesced(interface)?;
+        if let Some(alias) = alias {
+            self.status.quiesced(alias)?;
+        }
+        self.status.reopen_station(interface)?;
+        if let Some(alias) = alias
+            && let Err(error) = self.status.reopen_station(alias)
+        {
+            self.status.close_station(interface)?;
+            return Err(error.into());
+        }
+        if let Err(error) = registry.activate_restored_client(ticket) {
+            self.status.close_station(interface)?;
+            if let Some(alias) = alias {
+                self.status.close_station(alias)?;
+            }
+            return Err(error.into());
+        }
+        Ok(())
+    }
+
+    /// Release a member of the exact acknowledged peer removal only
     /// after the physical RX service joined its original event prefixes.
     /// Caller holds Port and has detached the closed association link.
     pub(crate) fn release_removed(

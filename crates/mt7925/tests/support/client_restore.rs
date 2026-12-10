@@ -1,0 +1,210 @@
+// SPDX-License-Identifier: GPL-2.0-only
+use super::*;
+
+struct Original {
+    interface: Station,
+    broadcast: Station,
+    wire: [u8; 36],
+}
+
+fn install(registry: &mut Registry, separate_bmc: bool) -> Result<Original, Error> {
+    let interface = registry.reserve_interface()?;
+    let alias = if separate_bmc {
+        Some(registry.reserve_broadcast(interface)?)
+    } else {
+        None
+    };
+    let broadcast = alias.unwrap_or(interface);
+    let ticket = registry.begin_interface(interface, Operation::Install, alias)?;
+    let target = registry.target(ticket)?;
+    let mut device = [0; 16];
+    let mut wire = [0; 36];
+    let selectors = Selectors {
+        radio: None,
+        ..SELECTORS
+    };
+    let requests = [
+        control::device(target, selectors, [2, 0, 0, 0, 0, 9], true, &mut device)?,
+        control::interface_basic(
+            registry,
+            target,
+            selectors,
+            Connection::InfrastructureStation,
+            broadcast,
+            &mut wire,
+        )?,
+    ];
+    Plan::new(registry, ticket, &requests)?.complete(registry, Outcome::Accepted)?;
+    registry.activate(interface)?;
+    if let Some(alias) = alias {
+        registry.activate(alias)?;
+    }
+    Ok(Original {
+        interface,
+        broadcast,
+        wire,
+    })
+}
+
+fn retire(
+    registry: &mut Registry,
+    original: &Original,
+    connected: bool,
+) -> Result<(Station, wireless_mt7925::station::Removed), Error> {
+    let peer = unassociated_peer_on(registry, original.interface)?;
+    if connected {
+        associate_for_disconnect(registry, peer)?;
+    }
+    registry.close(peer)?;
+    if original.broadcast != original.interface {
+        registry.close(original.broadcast)?;
+    }
+    registry.close(original.interface)?;
+    let ticket = registry.begin(original.interface, Operation::Update)?;
+    let mut bytes = [0; 36];
+    let request = control::deactivate_client(registry, ticket, peer, &mut bytes)?;
+    Plan::new(registry, ticket, &[request])?.complete(registry, Outcome::Accepted)?;
+    assert!(registry.begin_restore_client(original.interface).is_err());
+    let removal = registry.begin(peer, Operation::Remove)?;
+    let mut bytes = [0; 20];
+    let request = Sta::peer_removal(registry, removal, &mut bytes)?;
+    Plan::new(registry, removal, &[request])?.complete(registry, Outcome::Accepted)?;
+    assert!(registry.begin_restore_client(original.interface).is_err());
+    Ok((peer, registry.removed(removal)?))
+}
+
+fn execute(plan: &Plan<'_>, mode: ResultMode, wire: &[u8]) -> Outcome {
+    let mut mock = Mock {
+        ingress: mcu_rx::Fixture::default(),
+        mode,
+        attempts: Vec::new(),
+        response: [0; 52],
+    };
+    let mut session = Session::new(EPOCH);
+    let mut scratch = [0; 64];
+    let mut transport = SessionTransport::new(&mut session, &mut mock, &mut scratch);
+    let outcome = plan
+        .execute(&mut transport)
+        .map_or_else(|failure| failure.outcome, |()| Outcome::Accepted);
+    assert_eq!(mock.attempts, [(2, wire.to_vec())]);
+    outcome
+}
+
+#[test]
+fn restores_exact_original_disconnected_basic_and_activates_both_owners() -> Result<(), Error> {
+    for separate_bmc in [false, true] {
+        for connected in [false, true] {
+            let mut registry = Registry::new(EPOCH);
+            let original = install(&mut registry, separate_bmc)?;
+            let previous = registry.record(original.interface)?.activation();
+            let previous_bmc = registry.record(original.broadcast)?.activation();
+            let (peer, removed) = retire(&mut registry, &original, connected)?;
+            let old = registry.tx_bss(original.interface)?.ok_or(Error::Target)?;
+            assert_eq!(old.basic_station(), peer);
+            assert!(old.channel.is_some());
+            assert!(old.edca.is_some());
+            registry.release_removed_after_fence(removed, peer)?;
+            let restore = registry.begin_restore_client(original.interface)?;
+            let mut wire = [0; 36];
+            let request = control::restore_client(&registry, restore, &mut wire)?;
+            assert_eq!(request.bytes(), original.wire);
+            let requests = [request];
+            let plan = Plan::new(&registry, restore, &requests)?;
+            assert!(plan.requires_rf_admission());
+            assert!(plan.changes_bss());
+            assert_eq!(
+                execute(&plan, ResultMode::Success, &original.wire),
+                Outcome::Accepted
+            );
+            plan.complete(&mut registry, Outcome::Accepted)?;
+            let current = registry.tx_bss(original.interface)?.ok_or(Error::Target)?;
+            assert_eq!(current.basic_station(), original.interface);
+            assert_eq!(current.broadcast, original.broadcast);
+            assert_eq!(current.selectors.radio, None);
+            assert_eq!(current.phy_mode, [0; 2]);
+            assert_eq!(current.channel, None);
+            assert_eq!(current.edca, None);
+            assert_eq!(current.security, None);
+            assert_eq!(current.membership, None);
+            assert_eq!(
+                registry
+                    .record(original.interface)?
+                    .bss_profile()
+                    .ok_or(Error::Target)?
+                    .state,
+                BssState::Disconnected
+            );
+            assert!(registry.active(EPOCH, original.interface.wlan).is_none());
+            assert!(registry.activate(original.interface).is_err());
+            if separate_bmc {
+                assert!(registry.active(EPOCH, original.broadcast.wlan).is_none());
+            }
+            registry.activate_restored_client(restore)?;
+            assert_ne!(registry.record(original.interface)?.activation(), previous);
+            assert_ne!(
+                registry.record(original.broadcast)?.activation(),
+                previous_bmc
+            );
+            assert!(registry.active(EPOCH, original.interface.wlan).is_some());
+            assert!(registry.active(EPOCH, original.broadcast.wlan).is_some());
+            assert!(registry.activate_restored_client(restore).is_err());
+            // A later ordinary close/cancel does not revive the consumed receipt.
+            if separate_bmc {
+                registry.close(original.broadcast)?;
+            }
+            registry.close(original.interface)?;
+            registry.cancel_close(original.interface)?;
+            assert!(registry.activate_restored_client(restore).is_err());
+            registry.activate(original.interface)?;
+            if separate_bmc {
+                registry.cancel_close(original.broadcast)?;
+                registry.activate(original.broadcast)?;
+            }
+            // A second association may reuse a numeric WCID, but not the old incarnation.
+            let next = unassociated_peer_on(&mut registry, original.interface)?;
+            assert_eq!(next.wlan, peer.wlan);
+            assert_ne!(next, peer);
+            assert!(registry.release_removed_after_fence(removed, next).is_err());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn unpublished_restoration_retries_and_uncertain_restoration_stays_closed() -> Result<(), Error> {
+    for mode in [ResultMode::Ambiguous, ResultMode::Rejected] {
+        let mut registry = Registry::new(EPOCH);
+        let original = install(&mut registry, true)?;
+        let (peer, removed) = retire(&mut registry, &original, true)?;
+        registry.release_removed_after_fence(removed, peer)?;
+        let first = registry.begin_restore_client(original.interface)?;
+        let mut bytes = [0; 36];
+        let request = control::restore_client(&registry, first, &mut bytes)?;
+        let requests = [request];
+        let plan = Plan::new(&registry, first, &requests)?;
+        assert_eq!(
+            execute(&plan, ResultMode::Unpublished, &original.wire),
+            Outcome::Unpublished
+        );
+        plan.complete(&mut registry, Outcome::Unpublished)?;
+        assert_eq!(
+            registry.record(original.interface)?.phase,
+            Phase::Reconfigured
+        );
+        assert!(registry.activate_restored_client(first).is_err());
+        let next = registry.begin_restore_client(original.interface)?;
+        assert_ne!(first, next);
+        assert!(control::restore_client(&registry, first, &mut bytes).is_err());
+        let request = control::restore_client(&registry, next, &mut bytes)?;
+        let requests = [request];
+        let plan = Plan::new(&registry, next, &requests)?;
+        assert_eq!(execute(&plan, mode, &original.wire), Outcome::Failed);
+        plan.complete(&mut registry, Outcome::Failed)?;
+        assert_eq!(registry.record(original.interface)?.phase, Phase::Faulted);
+        assert!(registry.tx_bss(original.interface)?.is_none());
+        assert_eq!(registry.record(original.broadcast)?.phase, Phase::Closing);
+        assert!(registry.begin_restore_client(original.interface).is_err());
+        assert!(registry.activate_restored_client(next).is_err());
+    }
+    Ok(())
+}
