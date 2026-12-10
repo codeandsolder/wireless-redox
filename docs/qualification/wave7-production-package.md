@@ -1414,3 +1414,39 @@ and independent RAM flatten verification. Full local hardware-independent
 Wave7 harness passes. No physical deployment was attempted.
 The smoke-harness worker received the evidence and exact note hash
 in issue #400.
+
+### Linked NAND/RAM closure and failure propagation (2026-12-10)
+
+Actual retained OpenWrt image build exposed an ignored initramfs compression
+failure (host XZ lzma versus staged LZMA SDK arguments): make exited zero,
+copied the previous NAND ELF as RAM and touched the image stamp. Both ELF
+and flat SHA256 pairs were identical. Invalid RAM products were removed.
+OpenWrt PR #60 uses the explicit staged LZMA tool and propagates errors
+through both locked initramfs paths. Its failure-propagation fix is already
+on the production branch at 972ee11470. PR #59 merged as 1e42e0d001;
+PR #60 has been reconciled with that merge and retains auto-merge.
+
+The package gate now requires the exact selected installed package set
+and validates actual linked ARM64 PREL32 export tables, names and namespace
+strings against the flat bytes for both boot kernels. The normal kernel
+must match Module.symvers; each distinct export map undergoes full installed
+module closure validation. An unrelated extra RAM export is allowed.
+Missing required exports, namespace changes, corrupted flat bytes, stale
+normal metadata and malformed offsets are rejected. Real linked ARM64
+ELF/module and signed APK installation fixtures pass.
+
+Evidence directory:
+ /home/jan/build/wireless-redox/quality/coordinator-20261205/admissions/wave7-linked-kernels-20261210
+The corrected actual NAND kernel independently passed all 60 installed
+module checks against 10,635 linked built-in exports, exactly matching
+Module.symvers (retry-normal-closure.json).
+NAND flat SHA256 987b4793f102f82c68ecf13e22fbf0ab56557622618d34d0d2e75ae870107690.
+The corrected RAM stage was interrupted by the 900s tool timeout, then
+resumed incrementally with the actual KERNEL_MAKE/Kernel/CopyImage macros
+and managed sccache, without regenerating the completed normal image.
+Resume job job_4389dde39c24; evidence build-resume.log and resume-ram.mk.
+RAM completion, linked root verification and dual-kernel actual closure
+remain pending. The active kernel build is RAM-configured; restore the
+normal .modules target before building native driver APKs. No FIT image
+or physical deployment has been qualified. The only missing selected APK
+is kmod-wireless-redox-ath12k, dependent on concrete native driver work.
