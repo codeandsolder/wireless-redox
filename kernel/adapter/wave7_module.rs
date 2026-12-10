@@ -35,6 +35,7 @@ use super::{
     production_core::{self, Core, DeviceRegistration, Execute, native_wiphy},
     regulatory_control::NativePolicy,
     streaming::DeviceRef,
+    wave7_services::Services,
     wireless_core::Rf,
 };
 
@@ -751,6 +752,9 @@ where
     F::Work: Execute<Completion = F::Completion>,
 {
     _owner: family::Module<PlatformRegistration<B>, S, Published, F, super::regdb::Global>,
+    // Drop the bus, its original radio owners and family before the daemon
+    // transport. The original C fops retain the executable while open.
+    _dfs: super::dfs_store::Registration,
 }
 
 impl<B, F, S> ModuleRegistration<B, F, S>
@@ -767,14 +771,27 @@ where
     pub(crate) unsafe fn register(
         module: &'static ThisModule,
         capacity: production_core::Capacities,
-        slot: impl FnOnce(Family<F>) -> Result<S>,
+        slot: impl FnOnce(Family<F>, Arc<Services>) -> Result<S>,
     ) -> Result<Self> {
         let global = super::regdb::global()?;
-        let owner = family::Module::register(global, capacity, slot, || {
-            // SAFETY: common family/slot precede the unique physical driver.
-            unsafe { register_platform::<B>(module) }
-        })?;
-        Ok(Self { _owner: owner })
+        let dfs = super::dfs_store::Registration::register()?;
+        let services = Services::new(
+            dfs.broker(),
+            super::wave7_dfs_identity::FactoryIdentity::read()?,
+        )?;
+        let owner = family::Module::register(
+            global,
+            capacity,
+            |family| slot(family, services),
+            || {
+                // SAFETY: common family/slot precede the unique physical driver.
+                unsafe { register_platform::<B>(module) }
+            },
+        )?;
+        Ok(Self {
+            _owner: owner,
+            _dfs: dfs,
+        })
     }
 }
 
