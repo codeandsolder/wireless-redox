@@ -169,6 +169,38 @@ fn idle_control_capture(member: &str) -> Result<BTreeMap<u32, u32>, String> {
     Ok(regs)
 }
 
+fn idle_step(regs: &mut BTreeMap<u32, u32>, member: &str, phase: &str) -> Result<(), String> {
+    let line = include_str!("fixtures/wave7-umac-idle-control.txt")
+        .lines()
+        .find(|line| {
+            line.contains("idle-step")
+                && line.contains(member)
+                && line
+                    .split_whitespace()
+                    .any(|field| field.strip_prefix("phase=") == Some(phase))
+        })
+        .ok_or("missing idle sequencer sample")?;
+    for (key, address) in [
+        ("fsm=", 0xa4_2004),
+        ("intf=", 0xa4_2008),
+        ("err=", 0xa4_200c),
+        ("signal=", 0xa4_00d8),
+        ("nonempty=", 0xa4_00dc),
+        ("wbm=", 0xa3_405c),
+        ("sequence=", 0xa3_4070),
+    ] {
+        let word = line
+            .split_whitespace()
+            .find_map(|p| p.strip_prefix(key))
+            .ok_or("missing sequencer sample word")?;
+        regs.insert(
+            address,
+            u32::from_str_radix(word, 16).map_err(|e| e.to_string())?,
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn actual_idle_control_receipt_distinguishes_request_from_idle() -> Result<(), String> {
     use wireless_ath12k::dp_hw::observation::IdleObservation;
@@ -186,7 +218,16 @@ fn actual_idle_control_receipt_distinguishes_request_from_idle() -> Result<(), S
             })
             .map_err(|e| format!("{e:?}"))
         };
+        idle_step(&mut regs, member, "before")?;
+        let before = sample(&regs)?;
+        assert_eq!(before.sequencer.main_state(), Some(0));
+        assert_eq!(before.sequencer.busy(), Some(false));
+        assert_eq!(before.sequencer.interface, 0x0003_0000);
+        idle_step(&mut regs, member, "restored")?;
         let restored = sample(&regs)?;
+        assert_eq!(restored.sequencer.main_state(), Some(1));
+        assert_eq!(restored.sequencer.busy(), Some(true));
+        assert_eq!(restored.sequencer.interface, 0x0003_000f);
         assert_eq!(restored.boot(), BOOT);
         assert_eq!(restored.before.request, 0x7de);
         assert_eq!(restored.missing_signals(), Some(0xb));
@@ -215,7 +256,14 @@ fn actual_idle_control_receipt_distinguishes_request_from_idle() -> Result<(), S
                 u32::from_str_radix(word, 16).map_err(|e| e.to_string())?,
             );
         }
+        idle_step(&mut regs, member, "held")?;
         let held = sample(&regs)?;
+        idle_step(&mut regs, member, "final")?;
+        assert_eq!(held, sample(&regs)?);
+        assert_eq!(held.sequencer.main_state(), Some(1));
+        assert_eq!(held.sequencer.busy(), Some(true));
+        assert_eq!(held.sequencer.interface, 0x0063_000f);
+        assert_eq!(held.sequencer.error_flags(), Some(0));
         assert!(held.normal_request_held());
         assert_eq!(held.nonempty, 0);
         assert_eq!(held.missing_signals(), Some(0xb));
@@ -227,6 +275,9 @@ fn actual_idle_control_receipt_distinguishes_request_from_idle() -> Result<(), S
         regs.insert(0xa3_405c, held.wbm_status | (1 << 15));
         regs.insert(0xa3_4070, 0x10);
         assert!(sample(&regs)?.aggregate_idle_indicated());
+        regs.insert(0xa4_200c, 1);
+        assert!(!sample(&regs)?.aggregate_idle_indicated());
+        regs.insert(0xa4_200c, 0);
         regs.insert(0xa4_00dc, 4);
         assert!(!sample(&regs)?.aggregate_idle_indicated());
         regs.insert(0xa4_00dc, 0);

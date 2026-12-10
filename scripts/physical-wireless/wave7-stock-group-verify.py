@@ -53,7 +53,7 @@ def verify(receipt, mode):
     require(max(off.values()) < min(joined.values()) <= max(joined.values()) < retained < retire,
             "OFF/join/retire ordering")
     barrier = retained
-    if mode in ("halt", "tcl", "sources", "tcl-block", "rx-gates", "mlo", "mlo-idle", "tqm-idle", "fw-observe", "fw-tqm-idle", "fw-rxmlo-idle", "fw-peer-idle", "fw-parser-flush", "fw-reo-flush", "fw-sequencer"):
+    if mode in ("halt", "tcl", "sources", "tcl-block", "rx-gates", "mlo", "mlo-idle", "tqm-idle", "fw-observe", "fw-tqm-idle", "fw-rxmlo-idle", "fw-peer-idle", "fw-parser-flush", "fw-reo-flush", "fw-sequencer", "fw-block-request", "fw-tqm-cache"):
         _, elapsed = one(r"wave7-group: ce-halt ack=1 poll=(\d+) elapsed_ns=(\d+)$", logs)
         barrier = int(one(r"wave7-group: ce-barrier ack=1 ns=(\d+)$", logs))
         require(retained < barrier < retire and 0 < int(elapsed) <= barrier - retained,
@@ -62,7 +62,7 @@ def verify(receipt, mode):
         require("wave7-group: ce-halt " not in logs and "wave7-group: ce-barrier " not in logs,
                 "unexpected CE halt in observe mode")
 
-    if mode in ("tcl", "sources", "tcl-block", "rx-gates", "mlo", "mlo-idle", "tqm-idle", "fw-observe", "fw-tqm-idle", "fw-rxmlo-idle", "fw-peer-idle", "fw-parser-flush", "fw-reo-flush", "fw-sequencer"):
+    if mode in ("tcl", "sources", "tcl-block", "rx-gates", "mlo", "mlo-idle", "tqm-idle", "fw-observe", "fw-tqm-idle", "fw-rxmlo-idle", "fw-peer-idle", "fw-parser-flush", "fw-reo-flush", "fw-sequencer", "fw-block-request", "fw-tqm-cache"):
         stage, count = ("tcl", 4) if mode == "tcl" else ("source", 7)
         _, elapsed = one(rf"wave7-group: {stage}-halt ack=1 poll=(\d+) elapsed_ns=(\d+)$", logs)
         tcl_barrier = int(one(rf"wave7-group: {stage}-barrier ack=1 ns=(\d+)$", logs))
@@ -79,7 +79,7 @@ def verify(receipt, mode):
     else:
         require(not re.search(r"wave7-group: (?:tcl|source)-(?:halt|barrier) ", logs),
                 "unexpected host source halt")
-    if mode in ("tcl-block", "rx-gates", "mlo", "mlo-idle", "tqm-idle", "fw-observe", "fw-tqm-idle", "fw-rxmlo-idle", "fw-peer-idle", "fw-parser-flush", "fw-reo-flush", "fw-sequencer"):
+    if mode in ("tcl-block", "rx-gates", "mlo", "mlo-idle", "tqm-idle", "fw-observe", "fw-tqm-idle", "fw-rxmlo-idle", "fw-peer-idle", "fw-parser-flush", "fw-reo-flush", "fw-sequencer", "fw-block-request", "fw-tqm-cache"):
         poll, elapsed = one(r"wave7-group: tcl-block-halt ack=1 poll=(\d+) elapsed_ns=(\d+)$", logs)
         aggregate = int(one(r"wave7-group: tcl-block-barrier ack=1 ns=(\d+)$", logs))
         require(tcl_barrier < aggregate < retire and 0 < int(elapsed) <= aggregate - tcl_barrier
@@ -96,7 +96,7 @@ def verify(receipt, mode):
                     and not ((old >> 8) & mask & ~old), "aggregate halt or original control invalid")
     else:
         require("wave7-group: tcl-block-" not in logs, "unexpected aggregate halt")
-    if mode in ("rx-gates", "mlo", "mlo-idle", "tqm-idle", "fw-observe", "fw-tqm-idle", "fw-rxmlo-idle", "fw-peer-idle", "fw-parser-flush", "fw-reo-flush", "fw-sequencer"):
+    if mode in ("rx-gates", "mlo", "mlo-idle", "tqm-idle", "fw-observe", "fw-tqm-idle", "fw-rxmlo-idle", "fw-peer-idle", "fw-parser-flush", "fw-reo-flush", "fw-sequencer", "fw-block-request", "fw-tqm-cache"):
         stage_ends = re.findall(r"wave7-group: rx-gate-stage stage=(\d+) ack=1 ns=(\d+)$",
                                 logs, re.MULTILINE)
         require([int(stage) for stage, _ in stage_ends] == [0, 1, 2], "missing receive stage")
@@ -135,7 +135,7 @@ def verify(receipt, mode):
             begin = timestamp
         mlo = int(one(r"wave7-group: mlo-barrier ack=1 ns=(\d+)$", logs))
         require(begin < mlo < retire, "MLO barrier order")
-    elif mode in ("mlo-idle", "tqm-idle", "fw-observe", "fw-tqm-idle", "fw-rxmlo-idle", "fw-peer-idle", "fw-parser-flush", "fw-reo-flush", "fw-sequencer"):
+    elif mode in ("mlo-idle", "tqm-idle", "fw-observe", "fw-tqm-idle", "fw-rxmlo-idle", "fw-peer-idle", "fw-parser-flush", "fw-reo-flush", "fw-sequencer", "fw-block-request", "fw-tqm-cache"):
         stages = re.findall(r"wave7-group: mlo-stage stage=(\d+) ack=1 poll=(\d+) ns=(\d+)$",
                             logs, re.MULTILINE)
         require([int(stage) for stage, _, _ in stages] == [1, 2, 3], "MLO admission stages incomplete")
@@ -193,10 +193,19 @@ def verify(receipt, mode):
             require("wave7-group: idle-request " not in logs and "wave7-group: idle-experiment " not in logs
                     and "wave7-group: tqm-prefetch " not in logs, "unexpected idle experiment after refusal")
             print(f"TQM prefetch: {controls[-1][0]} refused block request; original controls restored; not fenced")
+        elif mode == "fw-block-request" and "wave7-group: idle-experiment " not in logs:
+            experiment_ns = int(one(r"wave7-group: block-trial stable=0 done=0 restored=1 attempted=[12] poll=\d+ signal=[0-9a-f]{8}:[0-9a-f]{8} ns=(\d+)$", logs))
+            require(begin < experiment_ns < mlo and "wave7-group: idle-request " not in logs,
+                    "refused request mux trial ordering")
+        elif mode == "fw-tqm-cache" and "wave7-group: idle-experiment " not in logs:
+            experiment_ns = int(one(r"wave7-group: tqm-cache-restored restored=1 ready=[01] ns=(\d+)$", logs))
+            require(begin < experiment_ns < mlo and "wave7-group: idle-request " not in logs,
+                    "cache-only trial ordering")
         else:
             idle, poll, timestamp = one(
                 r"wave7-group: idle-experiment stable=1 idle=([01]) restored=1 poll=(\d+) ns=(\d+)$", logs)
-            require(begin < int(timestamp) < retire and int(poll) <= 2000, "idle experiment order")
+            experiment_ns = int(timestamp)
+            require(begin < experiment_ns < retire and int(poll) <= 2000, "idle experiment order")
             rows = re.findall(r"wave7-group: idle-request member=(\S+) ctrl=([0-9a-f]{8}) "
                               r"signal=([0-9a-f]{8}) wbm=([0-9a-f]{8}) seq=([0-9a-f]{8}) cache=([0-9a-f]{8})$",
                               logs, re.MULTILINE)
@@ -259,7 +268,7 @@ def verify(receipt, mode):
             if set_ret == set_read == "0":
                 require(held in ("00000001", "00000009") and host == held, "unexpected TQM readback")
             print(f"{member}: same={same}/{same_read}, set={set_ret}/{set_read}, held={held}, host={host}, restored={restored}")
-    if mode in ("fw-tqm-hold", "fw-tqm-idle", "fw-rxmlo", "fw-rxmlo-hold", "fw-rxmlo-idle", "fw-tqmmlo-hold", "fw-peer-idle", "fw-parser-flush", "fw-reo-flush", "fw-sequencer"):
+    if mode in ("fw-tqm-hold", "fw-tqm-idle", "fw-rxmlo", "fw-rxmlo-hold", "fw-rxmlo-idle", "fw-tqmmlo-hold", "fw-peer-idle", "fw-parser-flush", "fw-reo-flush", "fw-sequencer", "fw-block-request", "fw-tqm-cache"):
         held, timestamp = one(r"wave7-group: fw-tqm-pair held=([01]) ns=(\d+)$", logs)
         timestamp = int(timestamp)
         require(timestamp < min(off.values()), "pair admission after OFF")
@@ -270,7 +279,7 @@ def verify(receipt, mode):
         require(len({(r[0],r[1]) for r in rows}) == len(rows), "duplicate TQM sample")
         if held == "1":
             require(len(writes) == 2 and all(r[1:4] == ("0","0","00000009") for r in writes), "pair write not verified")
-            phases = 5 if mode in ("fw-tqm-idle", "fw-rxmlo-idle", "fw-peer-idle", "fw-parser-flush", "fw-reo-flush", "fw-sequencer") else 3
+            phases = 5 if mode in ("fw-tqm-idle", "fw-rxmlo-idle", "fw-peer-idle", "fw-parser-flush", "fw-reo-flush", "fw-sequencer", "fw-block-request", "fw-tqm-cache") else 3
             require(len(rows) == 2 * phases and {(r[0], int(r[1])) for r in rows}
                     == {(m,p) for m in MEMBERS for p in range(phases)}, "incomplete TQM hold samples")
             for member, phase, valid, control, prefetch, *tail in rows:
@@ -283,10 +292,10 @@ def verify(receipt, mode):
                 elif phase == "2":
                     require(retained < ns < retire, "TQM post-join order")
                 elif phase == "3":
-                    require(begin < ns < int(one(r"wave7-group: idle-experiment stable=1 idle=[01] restored=1 poll=\d+ ns=(\d+)$", logs)), "TQM pre-idle sample order")
+                    require(begin < ns < experiment_ns, "TQM pre-idle sample order")
                 else:
-                    require(int(one(r"wave7-group: idle-experiment stable=1 idle=[01] restored=1 poll=\d+ ns=(\d+)$", logs)) < ns < mlo, "TQM post-idle sample order")
-                if mode in ("fw-tqm-idle", "fw-rxmlo-idle", "fw-peer-idle", "fw-parser-flush", "fw-reo-flush", "fw-sequencer"):
+                    require(experiment_ns < ns < mlo, "TQM post-idle sample order")
+                if mode in ("fw-tqm-idle", "fw-rxmlo-idle", "fw-peer-idle", "fw-parser-flush", "fw-reo-flush", "fw-sequencer", "fw-block-request", "fw-tqm-cache"):
                     require(valid == "1" and control == "00000009" and not int(prefetch,16) & 0xff0000
                             and all(int(v,16) == 0 for v in states), "TQM gate not retained")
             require("wave7-group: fw-tqm-rollback " not in logs, "unexpected rollback of held gate")
@@ -296,8 +305,8 @@ def verify(receipt, mode):
                     and all(r[1:4] == ("0","0","00000001") and int(r[4]) < timestamp for r in rollback), "TQM rollback unconfirmed")
             require(all(r[1] == "0" for r in rows), "unexpected post-OFF sample after rollback")
         print(f"TQM pair held={held}; samples={[(r[0],r[1],r[2],r[3],r[4],r[5:9]) for r in rows]}; not fenced")
-    if mode in ("fw-rxmlo", "fw-rxmlo-hold", "fw-rxmlo-idle", "fw-tqmmlo-hold", "fw-peer-idle", "fw-parser-flush", "fw-reo-flush", "fw-sequencer"):
-        families = (False, True) if mode in ("fw-peer-idle", "fw-parser-flush", "fw-reo-flush", "fw-sequencer") else (mode == "fw-tqmmlo-hold",)
+    if mode in ("fw-rxmlo", "fw-rxmlo-hold", "fw-rxmlo-idle", "fw-tqmmlo-hold", "fw-peer-idle", "fw-parser-flush", "fw-reo-flush", "fw-sequencer", "fw-block-request", "fw-tqm-cache"):
+        families = (False, True) if mode in ("fw-peer-idle", "fw-parser-flush", "fw-reo-flush", "fw-sequencer", "fw-block-request", "fw-tqm-cache") else (mode == "fw-tqmmlo-hold",)
         for tqm in families:
             prefix = "tqmmlo" if tqm else "rxmlo"
             host_prefix = "tqmmlo-host" if tqm else "rxmlo-reo"
@@ -355,9 +364,9 @@ def verify(receipt, mode):
                     elif phase == 2:
                         require(retained < stamp_ns < retire, "REO post-join sample order")
                     elif phase == 3:
-                        require(begin < stamp_ns < int(one(r"wave7-group: idle-experiment stable=1 idle=[01] restored=1 poll=\d+ ns=(\d+)$", logs)), "REO pre-idle sample order")
+                        require(begin < stamp_ns < experiment_ns, "REO pre-idle sample order")
                     else:
-                        require(int(one(r"wave7-group: idle-experiment stable=1 idle=[01] restored=1 poll=\d+ ns=(\d+)$", logs)) < stamp_ns < mlo, "REO post-idle sample order")
+                        require(experiment_ns < stamp_ns < mlo, "REO post-idle sample order")
                     original = samples[m,0,ring]
                     expected = (values[:4] == original[:4] and values[5:] == original[5:]
                                 and values[4] & ~0xc0 == original[4] & ~0xc0
@@ -365,9 +374,9 @@ def verify(receipt, mode):
                                 and not any(w in (0xffffffff,0xdeadc0de) for w in values))
                     require((h == "1") == expected, "REO held flag contradicts sample")
                     reo[key] = expected
-                phases = (1,2,3,4) if mode in ("fw-rxmlo-idle", "fw-peer-idle", "fw-parser-flush", "fw-reo-flush", "fw-sequencer") else (1,2)
+                phases = (1,2,3,4) if mode in ("fw-rxmlo-idle", "fw-peer-idle", "fw-parser-flush", "fw-reo-flush", "fw-sequencer", "fw-block-request", "fw-tqm-cache") else (1,2)
                 require(set(reo) == {(m,p,r) for m in MEMBERS for p in phases for r in host_rings}, "missing independent peer samples")
-                if mode in ("fw-rxmlo-idle", "fw-peer-idle", "fw-parser-flush", "fw-reo-flush", "fw-sequencer"):
+                if mode in ("fw-rxmlo-idle", "fw-peer-idle", "fw-parser-flush", "fw-reo-flush", "fw-sequencer", "fw-block-request", "fw-tqm-cache"):
                     require(all(reo.values()), "REO admission not retained through idle request")
                 held_flag, stamp_ns = one(rf"wave7-group: {host_prefix}-pair held=([01]) ns=(\d+)$", logs)
                 require((held_flag == "1") == all(reo[m,2,r] for m in MEMBERS for r in host_rings)
@@ -440,7 +449,7 @@ def verify(receipt, mode):
             require((int(ns) < int(pair_ns) if p == "0" else off[m] < int(ns) < min(joined.values()) if p == "1"
                      else retained < int(ns) < retire), "REO cache sample ordering")
         print("Original REO command/status ring observed, no status consumed; not fenced")
-    if mode == "fw-sequencer":
+    if mode == "fw-sequencer" or (mode in ("fw-block-request", "fw-tqm-cache") and "wave7-group: idle-experiment " in logs):
         steps = re.findall(r"wave7-group: idle-step member=(\S+) phase=(before|held|final|restored) poll=(\d+) fsm=([0-9a-f]{8}) intf=([0-9a-f]{8}) err=([0-9a-f]{8}) signal=([0-9a-f]{8}) nonempty=([0-9a-f]{8}) wbm=([0-9a-f]{8}) sequence=([0-9a-f]{8}) reo=([0-9a-f]{8}) ns=(\d+)$", logs, re.MULTILINE)
         histories = re.findall(r"wave7-group: idle-history member=(\S+) stored=(\d+) changes=(\d+) ns=(\d+)$", logs, re.MULTILINE)
         require(len(histories) == 2 and {r[0] for r in histories} == MEMBERS, "missing sequencer history")
@@ -455,6 +464,79 @@ def verify(receipt, mode):
             require(all(begin < int(r[-1]) < idle_end for r in rows) and int(rows[-2][-1]) < int(stamp) < int(rows[-1][-1]), "sequencer sample ordering")
             require(all(a[3:11] != b[3:11] for a,b in zip(held,held[1:])), "duplicate transition")
             print(f"{member}: sequencer before={rows[0][3:11]} held={[(r[2],r[3:11]) for r in held]} final={rows[-2][3:11]} restored={rows[-1][3:11]} changes={changes}; not fenced")
+    if mode == "fw-block-request":
+        stable, done, restored, attempted, polls, sig0, sig1, stamp = one(
+            r"wave7-group: block-trial stable=([01]) done=([01]) restored=([01]) attempted=([012]) poll=(\d+) signal=([0-9a-f]{8}):([0-9a-f]{8}) ns=(\d+)$", logs)
+        require(restored == "1" and int(attempted) in (1,2) and int(polls) <= 2000, "request mux trial incomplete")
+        writes = re.findall(r"wave7-group: block-write member=(\S+) observed=([0-9a-f]{8}) ns=(\d+)$", logs, re.MULTILINE)
+        require(len(writes) == int(attempted) and len({m for m,_,_ in writes}) == len(writes)
+                and all(m in MEMBERS and begin < int(ns) < int(stamp) for m,_,ns in writes),
+                "missing or duplicate request write")
+        observed = {m:int(v,16) for m,v,_ in writes}
+        if stable == "1":
+            require(int(attempted) == 2 and all(v == 0x199 for v in observed.values()),
+                    "stable request not held")
+            before_normal = min(int(row[-1]) for row in steps if row[1] == "before")
+            require(begin < int(stamp) < before_normal, "request mux trial ordering")
+        else:
+            require(done == "0" and "wave7-group: idle-experiment " not in logs,
+                    "normal request after failed independent request")
+        rows = re.findall(r"wave7-group: block-sample member=(\S+) phase=([012]) reg=([0-9a-f]{8}) value=([0-9a-f]{8}) ns=(\d+)$", logs, re.MULTILINE)
+        regs = (0xa400cc,0xa400d0,0xa400d4,0xa400d8,0xa400dc,0xa400e0,0xa42004,0xa42008,0xa4200c,
+                0xa34000,0xa3405c,0xa34070,0xa36010,0xa36014,0xa36018,0xa3804c,0xa3a058,0xa3a060,
+                0xa3a0a0,0xa3a0a4,0xa3a0a8,0xa3a0ac,0xa3e05c,0xa3e064,0xa3e074,0xa3e07c,0xa3e0a0,0xa3e0a8)
+        expected = {(m,p,r) for m in MEMBERS for p in "012" for r in regs}
+        require(len(rows) == len(expected) and {(m,p,int(r,16)) for m,p,r,_,_ in rows} == expected, "incomplete block samples")
+        for member in MEMBERS:
+            captures = {}
+            last = begin
+            for phase in "012":
+                part = [r for r in rows if r[0] == member and r[1] == phase]
+                times = [int(r[-1]) for r in part]
+                require(last < min(times) <= max(times) < int(stamp), "block phase order")
+                last = max(times)
+                values = {int(r[2],16):int(r[3],16) for r in part}
+                require(values[0xa400cc] == 0x7de and values[0xa400d0] == (observed.get(member,0) if phase == "1" else 0)
+                        and values[0xa400d4] == 1 and values[0xa400e0] == 0
+                        and values[0xa34000] == 0x7d and values[0xa3804c] == 3,
+                        "unexpected request, acknowledgement override, or original control")
+                captures[phase] = values
+            print(f"{member}: independent request mux signal transitions {[hex(captures[p][0xa400d8]) for p in captures]}; raw states {[(p,hex(v[0xa42004]),hex(v[0xa42008])) for p,v in captures.items()]}; not fenced")
+        if done == "1":
+            require(all(int(v,16) & 9 == 9 for v in (sig0,sig1)), "invalid completion")
+        print(f"REO/TQM real request mux stable={stable}, attempted={attempted}, done={done}, polls={polls}; restored; not fenced")
+    if mode == "fw-tqm-cache":
+        eligible, stable, done, attempted, f0, f1, e0, e1, polls, stamp = one(
+            r"wave7-group: tqm-cache-trial eligible=([01]) stable=([01]) done=([01]) attempted=([012]) fresh=([01]):([01]) evidence=([0-9a-f]{8}):([0-9a-f]{8}) poll=(\d+) ns=(\d+)$", logs)
+        ready, restore_ns = one(r"wave7-group: tqm-cache-restored restored=1 ready=([01]) ns=(\d+)$", logs)
+        restore_ns = int(restore_ns)
+        require(begin < int(stamp) < restore_ns < mlo and int(polls) <= 2000, "cache trial order")
+        rows = re.findall(r"wave7-group: tqm-cache member=(\S+) phase=([0123]) config=([0-9a-f]{8}) status=([0-9a-f]{8}) alternate=([0-9a-f]{8}) empty=([0-9a-f]{8}) ns=(\d+)$", logs, re.MULTILINE)
+        samples = {(m,int(p)): tuple(int(v,16) for v in (c,s,a,e)) for m,p,c,s,a,e,_ in rows}
+        require(len(rows) == len(samples) and {m for m,p in samples if p == 0} == MEMBERS, "cache baseline incomplete")
+        writes = [m for m,p,*_ in rows if p == "1"]
+        require(len(writes) == int(attempted) and len(set(writes)) == len(writes)
+                and set(samples) == ({(m,0) for m in MEMBERS} | {(m,p) for m in writes for p in (1,2,3)}),
+                "cache attempt/restore samples incomplete")
+        for m,p,c,s,a,e,ns in rows:
+            require(begin < int(ns) < int(stamp) if p != "3" else int(stamp) < int(ns) < restore_ns, "cache sample order")
+        for m in writes:
+            require(samples[m,3][0] == samples[m,0][0], "flush configuration not restored")
+        if eligible == "0":
+            require(stable == done == attempted == "0", "ineligible cache write")
+        if done == "1":
+            require(eligible == stable == f0 == f1 == "1" and attempted == "2", "cache completion without fresh observations")
+            for m, raw in zip(writes, (e0,e1)):
+                initial, final, witness = samples[m,0][1], samples[m,2][1], int(raw,16)
+                require(initial & 0x801 == 1 and not initial & 0x600 and
+                        final & 0x801 == 1 and not final & 0x600 and
+                        witness != 0xffffffff and (witness & 0x801 != 1 or (witness ^ initial) & 0x3ff000),
+                        "stale or failed cache completion")
+        if done == ready == "1":
+            require("wave7-group: idle-experiment " in logs and restore_ns < experiment_ns, "missing post-flush comparison")
+        else:
+            require("wave7-group: idle-experiment " not in logs, "unexpected idle request without fresh restored flush")
+        print(f"TQM entire-cache trial eligible={eligible} stable={stable} fresh={f0}:{f1} done={done} polls={polls}; restored; not fenced")
     events = re.findall(r"^.*?\s(\d+\.\d+): (.+)$", trace, re.MULTILINE)
     require(len(events) == entries, "missing trace lines")
     start = Decimal(one(r"\s(\d+\.\d+): tracing_mark_write: group-unbind-start$", trace))
@@ -481,7 +563,7 @@ def verify(receipt, mode):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("receipt", type=Path)
-    parser.add_argument("mode", choices=("observe", "halt", "tcl", "sources", "tcl-block", "rx-gates", "mlo", "mlo-idle", "tqm-idle", "fw-observe", "fw-early", "fw-tqm", "fw-tqm-hold", "fw-tqm-idle", "fw-rxmlo", "fw-rxmlo-hold", "fw-rxmlo-idle", "fw-tqmmlo-hold", "fw-peer-idle", "fw-parser-flush", "fw-reo-flush", "fw-sequencer"))
+    parser.add_argument("mode", choices=("observe", "halt", "tcl", "sources", "tcl-block", "rx-gates", "mlo", "mlo-idle", "tqm-idle", "fw-observe", "fw-early", "fw-tqm", "fw-tqm-hold", "fw-tqm-idle", "fw-rxmlo", "fw-rxmlo-hold", "fw-rxmlo-idle", "fw-tqmmlo-hold", "fw-peer-idle", "fw-parser-flush", "fw-reo-flush", "fw-sequencer", "fw-block-request", "fw-tqm-cache"))
     args = parser.parse_args()
     try:
         verify(args.receipt.read_text(), args.mode)
