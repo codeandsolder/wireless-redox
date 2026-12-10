@@ -745,6 +745,56 @@ where
         }
     }
 
+    /// Execute the exact closed peer/group removal. The original upper
+    /// owner has closed every member, retired its key and TX owners and
+    /// disabled affected autonomous BSS producers. No WCID is released
+    /// here, even after the firmware ACK and guarded cleanup observation.
+    #[inline(never)]
+    pub(crate) fn remove_closed_peer(
+        &mut self,
+        station: Station,
+    ) -> core::result::Result<wireless_mt7925::station::Removed, Failure> {
+        use wireless_mt7925::{control, station::Operation};
+        let mut output = [0; 20];
+        let ticket = self.stations.begin(station, Operation::Remove)?;
+        let result = self.program_advance(ticket, None, |registry, _, requests| {
+            requests
+                .push(
+                    control::Sta::peer_removal(registry, ticket, &mut output)?,
+                    GFP_KERNEL,
+                )
+                .map_err(|_| control::Error::Storage)
+        });
+        if let Err(error) = result {
+            self.finish_failed_advance(ticket)?;
+            return Err(error);
+        }
+        self.stations
+            .encode(|registry| registry.removed(ticket))
+            .map_err(mt7925_station::Failure::Registry)
+            .map_err(Failure::Station)
+    }
+
+    /// Join the ordered hardware receive prefixes and command mailbox
+    /// after genuine producer exclusion, not merely removal ACK.
+    ///
+    /// # Safety
+    /// All original member WCID/key RX/TXS producers have been excluded,
+    /// and all old events are already visible in their physical streams.
+    /// Port retains every original member and serializes their reuse.
+    #[inline(never)]
+    pub(crate) unsafe fn join_removed_events(
+        &self,
+        removed: wireless_mt7925::station::Removed,
+    ) -> core::result::Result<Option<super::mt7925_service::StationEventsJoined>, Failure> {
+        self.stations
+            .encode(|registry| registry.removed_members(removed).map(|_| ()))
+            .map_err(mt7925_station::Failure::Registry)?;
+        // SAFETY: this method requires the original producer-exclusion
+        // proof and verifies the retained acknowledged removal identity.
+        Ok(unsafe { self.engine.drain_station_events(removed)? })
+    }
+
     /// Execute an original pre-key authentication/association transition
     /// on the already installed WCID. The caller retains its MLME ticket
     /// and keeps data admission closed until this physical acknowledgement.
@@ -917,6 +967,44 @@ where
             &[binding],
             false,
         )?;
+        Ok(())
+    }
+
+    /// Remove all installed data keys in the exact exclusively leased
+    /// closed association scope. Retired material and replay history stay
+    /// in the original table until the physical event fence. The caller
+    /// restores this lease on every outcome and retains the closed links.
+    #[inline(never)]
+    pub(crate) fn remove_closed_keys(
+        &self,
+        lease: &mut mt7925_association::Lease,
+        bindings: &[wireless_mt7925::key::Binding],
+    ) -> core::result::Result<(), Failure> {
+        use wireless_mac80211::rx_security::Outcome;
+        use wireless_mt7925::key::Error as KeyError;
+        if lease.initial() || !lease.keys().stable() {
+            return Err(Failure::Kernel(EBUSY));
+        }
+        for index in 0..4 {
+            let Some(identity) = lease.keys().live(index) else {
+                continue;
+            };
+            let operation = lease
+                .keys()
+                .begin_remove(identity)
+                .map_err(|error| mt7925_station::Failure::Key(KeyError::Key(error)))?;
+            if let Err(error) = self.program_association_key(lease, operation, bindings) {
+                let table = lease.keys();
+                // Batch::execute finalizes claimed operations itself.
+                // Only an unclaimed pending removal can be rejected here.
+                if table.programming(operation).is_ok() {
+                    table
+                        .finish_remove(operation, Outcome::Rejected)
+                        .map_err(|error| mt7925_station::Failure::Key(KeyError::Key(error)))?;
+                }
+                return Err(error);
+            }
+        }
         Ok(())
     }
 

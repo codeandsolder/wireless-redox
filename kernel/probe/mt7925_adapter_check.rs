@@ -628,6 +628,46 @@ mod lifecycle_check {
         )
     };
     #[used]
+    static REMOVE_CLOSED_PEER: fn(
+        &mut Live<'_>,
+        status::Station,
+    ) -> core::result::Result<
+        station::Removed,
+        mt7925_device::Failure,
+    > = |live, station| live.remove_closed_peer(station);
+    #[used]
+    static REMOVE_CLOSED_KEYS: fn(
+        &Live<'_>,
+        &mut mt7925_association::Lease,
+        &[wireless_mt7925::key::Binding],
+    ) -> core::result::Result<(), mt7925_device::Failure> =
+        |live, lease, bindings| live.remove_closed_keys(lease, bindings);
+    #[used]
+    static JOIN_REMOVED_EVENTS: unsafe fn(
+        &Live<'_>,
+        station::Removed,
+    ) -> core::result::Result<
+        Option<mt7925_service::StationEventsJoined>,
+        mt7925_device::Failure,
+    > = join_removed_events;
+    unsafe fn join_removed_events(
+        live: &Live<'_>,
+        removed: station::Removed,
+    ) -> core::result::Result<Option<mt7925_service::StationEventsJoined>, mt7925_device::Failure>
+    {
+        // SAFETY: the diagnostic only instantiates the original receipt
+        // path; a physical caller must prove producer exclusion.
+        unsafe { live.join_removed_events(removed) }
+    }
+    #[used]
+    static RELEASE_REMOVED: fn(
+        &Live<'_>,
+        mt7925_service::StationEventsJoined,
+        status::Station,
+    ) -> core::result::Result<(), mt7925_station::Failure> =
+        |live, joined, station| live.stations.release_removed(joined, station);
+
+    #[used]
     static PROGRAM_KEY: fn(
         &Live<'_>,
         &mut mt7925_association::Lease,

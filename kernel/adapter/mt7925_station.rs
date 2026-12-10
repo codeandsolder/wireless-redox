@@ -555,6 +555,32 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
         Ok(())
     }
 
+    /// Release a member of the exact acknowledged peer removal only
+    /// after the physical RX service joined its original event prefixes.
+    /// Caller holds Port and has detached the closed association link.
+    pub(crate) fn release_removed(
+        &self,
+        joined: super::mt7925_service::StationEventsJoined,
+        station: Station,
+    ) -> core::result::Result<(), Failure> {
+        let _operation = self.operation.lock();
+        let removed = joined.removal();
+        {
+            let registry = self.registry.lock();
+            registry.check_removed(removed, station)?;
+            registry.check_release(station)?;
+        }
+        // SAFETY: the joined receipt is minted only after original
+        // physical producer exclusion and both host RX/mailbox joins.
+        // Removal programming required every physical TX owner quiesced.
+        let fence = unsafe { StationFence::after_platform_fence(station) };
+        self.status.remove_station(fence)?;
+        self.registry
+            .lock()
+            .release_removed_after_fence(removed, station)?;
+        Ok(())
+    }
+
     /// Remove status owners and release the WCID only after the external
     /// fence. Status retirement can invoke callbacks, so the registry lock
     /// is deliberately not retained across it.
@@ -568,9 +594,7 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
         station: Station,
     ) -> core::result::Result<(), Failure> {
         let _operation = self.operation.lock();
-        if self.registry.lock().record(station)?.phase != Phase::Retired {
-            return Err(station::Error::Phase.into());
-        }
+        self.registry.lock().check_release(station)?;
         // SAFETY: the caller provides the exact station fence described above.
         let fence = unsafe { StationFence::after_platform_fence(station) };
         self.status.remove_station(fence)?;

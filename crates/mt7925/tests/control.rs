@@ -101,6 +101,56 @@ fn interface_layout_and_order() -> Result<(), Error> {
 }
 
 #[test]
+fn peer_removal_uses_acknowledged_bss_selectors_and_exact_ticket() -> Result<(), Error> {
+    let mut registry = Registry::new(EPOCH);
+    let interface = registry.reserve_interface()?;
+    let ticket = registry.begin(interface, Operation::Install)?;
+    let target = registry.target(ticket)?;
+    let selectors = Selectors {
+        own_mac: 17,
+        radio: Some(1),
+        wmm: 2,
+        firmware_link: 0,
+    };
+    let mut dev = [0; 16];
+    let mut bss = [0; 64];
+    let device = control::device(target, selectors, MAC, true, &mut dev)?;
+    let mut writer = Bss::new(target, selectors, &mut bss)?;
+    writer.basic(&registry, basic(interface, BssState::Disconnected))?;
+    let requests = [device, writer.finish()?];
+    Plan::new(&registry, ticket, &requests)?.complete(&mut registry, Outcome::Accepted)?;
+    registry.activate(interface)?;
+    let peer = registry.reserve_peer(interface, NonZeroU64::MIN, 0, NonZeroU64::MIN)?;
+    activate(&mut registry, peer)?;
+    registry.close(peer)?;
+    let removal = registry.begin(peer, Operation::Remove)?;
+    let mut output = [0; 20];
+    assert!(Sta::peer_removal(&registry, ticket, &mut output).is_err());
+    let request = Sta::peer_removal(&registry, removal, &mut output)?;
+    assert_eq!(request.ticket(), removal);
+    assert_eq!(
+        request.bytes(),
+        &[
+            0, 1, 2, 0, 1, 17, 0, 0, 0x25, 0, 8, 0, 0, 0, 0, 0, 0x23, 0, 4, 0
+        ]
+    );
+    let requests = [request];
+    Plan::new(&registry, removal, &requests)?.complete(&mut registry, Outcome::Accepted)?;
+    let receipt = registry.removed(removal)?;
+    assert_eq!(
+        registry.removed_members(receipt)?.collect::<Vec<_>>(),
+        vec![peer]
+    );
+    assert!(Sta::peer_removal(&registry, removal, &mut output).is_err());
+    assert_eq!(
+        registry.tx_bss(interface)?.ok_or(Error::Target)?.selectors,
+        selectors
+    );
+    registry.release_removed_after_fence(receipt, peer)?;
+    Ok(())
+}
+
+#[test]
 fn station_records_and_membership() -> Result<(), Error> {
     let mut registry = Registry::new(EPOCH);
     let first = registry.reserve_interface()?;

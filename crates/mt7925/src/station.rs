@@ -1262,6 +1262,18 @@ impl Registry {
     /// # Errors
     /// Stale or non-retired station, or remaining dependent records.
     pub fn release_after_fence(&mut self, station: Station) -> Result<(), Error> {
+        self.check_release(station)?;
+        self.records[usize::from(station.wlan)] = None;
+        Ok(())
+    }
+
+    /// Check release dependencies before destroying an external status
+    /// or association owner. The platform serializes release with registry
+    /// changes under its original operation gate.
+    ///
+    /// # Errors
+    /// Stale/non-retired station or remaining dependent records.
+    pub fn check_release(&self, station: Station) -> Result<(), Error> {
         if self.record(station)?.phase != Phase::Retired {
             return Err(Error::Phase);
         }
@@ -1272,7 +1284,6 @@ impl Registry {
         {
             return Err(Error::Dependents);
         }
-        self.records[usize::from(station.wlan)] = None;
         Ok(())
     }
 }

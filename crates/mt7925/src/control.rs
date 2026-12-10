@@ -2072,6 +2072,29 @@ impl<'a> Sta<'a> {
         self.writer.append(0x21, &body)
     }
 
+    /// Encode an original peer removal using the actual acknowledged BSS
+    /// selectors rather than a new caller-supplied MUAR. The registry
+    /// retains all affected MLD members through this transaction.
+    ///
+    /// # Errors
+    /// Wrong original transaction, missing acknowledged BSS, or storage.
+    pub fn peer_removal(
+        registry: &Registry,
+        ticket: Ticket,
+        output: &'a mut [u8],
+    ) -> Result<Request<'a>, Error> {
+        let target = registry.target(ticket)?;
+        if !matches!(target.kind(), Kind::Peer { .. }) || ticket.operation() != Operation::Remove {
+            return Err(Error::Target);
+        }
+        let bss = registry
+            .tx_bss_ref(target.interface())?
+            .ok_or(Error::Target)?;
+        let mut writer = Self::new(target, bss.selectors, output)?;
+        writer.remove()?;
+        writer.finish()
+    }
+
     /// Encode station removal plus MLD detach in the reference order.
     ///
     /// # Errors

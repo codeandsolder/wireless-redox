@@ -196,6 +196,18 @@ pub(crate) enum PowerFailure {
     ReceiveFilter(filter::Failure<dma_link::Error<Error, Error>>),
 }
 
+/// Exact removal whose ordered host event prefixes have joined. The
+/// constructor is private to the physical RX/mailbox service. This does
+/// not confer authority over unrelated WCIDs or a replacement incarnation.
+#[derive(Clone, Copy)]
+pub(crate) struct StationEventsJoined(wireless_mt7925::station::Removed);
+
+impl StationEventsJoined {
+    pub(super) const fn removal(self) -> wireless_mt7925::station::Removed {
+        self.0
+    }
+}
+
 /// Independent command and RX locks. RX never waits for the command lock,
 /// and TX maintenance uses try_lock rather than blocking its worker.
 #[pin_data]
@@ -492,8 +504,9 @@ impl<EV: Events, S: ReceiveSink, T, F> Engine<EV, S, T, F> {
     pub(super) unsafe fn drain_station_events(
         &self,
         receipt: wireless_mt7925::station::Removed,
-    ) -> Result<bool> {
+    ) -> Result<Option<StationEventsJoined>> {
         self.drain_event_prefixes(DrainOwner::Station(receipt))
+            .map(|done| done.then_some(StationEventsJoined(receipt)))
     }
 
     #[inline(never)]
