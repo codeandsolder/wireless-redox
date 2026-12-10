@@ -754,7 +754,7 @@ impl<P: Protocol> Controller<P> {
         &self,
         dialogs: &twt_owner::Dialogs<S>,
         authority: &wireless_mac80211::twt::Authority<A>,
-        submission: twt_owner::Submission,
+        submission: &twt_owner::Submission,
     ) -> core::result::Result<Pending, PrepareError>
     where
         S: AsRef<[twt_owner::DialogSlot]> + AsMut<[twt_owner::DialogSlot]>,

@@ -604,7 +604,7 @@ mod dialog_publication {
                 &self.dialogs,
                 &self.authority,
                 peers,
-                *submission,
+                submission,
             ))?;
             let ticket = frame.ticket();
             let len = check(u16::try_from(frame.bytes().len()))?;
@@ -726,7 +726,7 @@ mod dialog_publication {
             ))?;
             assert_eq!(result, Err(IoError::Io("write")));
             assert!(pending[0].is_some());
-            assert!(f.dialogs.timeout(&mut f.authority, submission).is_err());
+            assert!(f.dialogs.timeout(&mut f.authority, &submission).is_err());
             let still_early = f.observe(dialog, 0x3e003, 0x2dd, &[0])?;
             backend.fail(false);
             assert_eq!(
@@ -756,7 +756,7 @@ mod dialog_publication {
                     .state,
                 State::Negotiating
             );
-            check(f.dialogs.timeout(&mut f.authority, submission))?;
+            check(f.dialogs.timeout(&mut f.authority, &submission))?;
             let result = f.observe(dialog, 0x3e003, 0x2dd, &[0])?;
             assert_eq!(f.dialogs.candidate(result), Some(submission.ticket()));
             f.finish(
@@ -812,7 +812,7 @@ mod dialog_publication {
             let reservation = pending[0].take().ok_or("pending")?.reservation;
             check(f.transport.cancel(reservation, Some(peers)))?;
             assert_eq!(f.transport.available(f.endpoint), before);
-            check(f.dialogs.cancel(&mut f.authority, submission))?;
+            check(f.dialogs.cancel(&mut f.authority, &submission))?;
             assert!(f.authority.drained());
             let next = f.setup(peers, 0, 2_000_000_001)?;
             assert_eq!(next.dialog(), submission.dialog());
@@ -880,7 +880,7 @@ mod dialog_publication {
                 f.transport
                     .cancel(pending[0].take().ok_or("pending")?.reservation, Some(peers)),
             )?;
-            check(f.dialogs.cancel(&mut f.authority, first))?;
+            check(f.dialogs.cancel(&mut f.authority, &first))?;
             // No physical command was published; the old VDEV is again available.
             let down = check(
                 f.transport
@@ -901,7 +901,7 @@ mod dialog_publication {
             let next = f.setup(peers, 0, 2)?;
             f.publish(peers, &next)?;
             check_dialog_route_busy(&mut f, peers);
-            check(f.dialogs.timeout(&mut f.authority, next))?;
+            check(f.dialogs.timeout(&mut f.authority, &next))?;
             check_dialog_route_busy(&mut f, peers);
             let add = f.observe(next.dialog(), 0x3e003, 0x2dd, &[0])?;
             f.finish(
@@ -1004,7 +1004,7 @@ mod dialog_publication {
             let credits = f.transport.available(f.endpoint);
             assert!(
                 f.transport
-                    .prepare_twt_dialog(&f.dialogs, &f.authority, peers, submission)
+                    .prepare_twt_dialog(&f.dialogs, &f.authority, peers, &submission)
                     .is_err()
             );
             assert_eq!(f.transport.available(f.endpoint), credits);
@@ -1033,7 +1033,7 @@ mod dialog_publication {
             let mut f = Fixture::new(peers)?;
             let submission = f.setup(peers, 0, 1)?;
             f.publish(peers, &submission)?;
-            check(f.dialogs.timeout(&mut f.authority, submission))?;
+            check(f.dialogs.timeout(&mut f.authority, &submission))?;
             let wrong = drained_devices(super::super::STALE.boot)?;
             let right = drained_devices(PIPE.boot)?;
             let proof = right.devices_drained().ok_or("group fence")?;
@@ -1060,7 +1060,7 @@ mod dialog_publication {
             let mut f = Fixture::new(peers)?;
             let first = f.setup(peers, 0, 1)?;
             f.publish(peers, &first)?;
-            check(f.dialogs.timeout(&mut f.authority, first))?;
+            check(f.dialogs.timeout(&mut f.authority, &first))?;
             let second = f.setup(peers, 1, 2)?;
             f.publish(peers, &second)?;
             assert_ne!(first.dialog(), second.dialog());

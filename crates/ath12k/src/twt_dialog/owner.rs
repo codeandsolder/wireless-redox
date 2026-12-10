@@ -392,9 +392,9 @@ impl<S: AsRef<[DialogSlot]> + AsMut<[DialogSlot]>> Dialogs<S> {
     pub fn cancel<A: AsRef<[Slot]> + AsMut<[Slot]>>(
         &mut self,
         authority: &mut Authority<A>,
-        submission: Submission,
+        submission: &Submission,
     ) -> Result<(), Error> {
-        let mut entry = self.entry(&submission)?;
+        let mut entry = self.entry(submission)?;
         if entry
             .flight
             .is_some_and(|flight| flight.published.is_some())
@@ -452,9 +452,9 @@ impl<S: AsRef<[DialogSlot]> + AsMut<[DialogSlot]>> Dialogs<S> {
     pub fn timeout<A: AsRef<[Slot]> + AsMut<[Slot]>>(
         &self,
         authority: &mut Authority<A>,
-        submission: Submission,
+        submission: &Submission,
     ) -> Result<(), Error> {
-        let entry = self.entry(&submission)?;
+        let entry = self.entry(submission)?;
         if entry.flight.is_none_or(|flight| flight.published.is_none()) {
             return Err(Error::Stale);
         }

@@ -2430,7 +2430,7 @@ impl Transport {
         dialogs: &twt_owner::Dialogs<S>,
         authority: &TwtAuthority<A>,
         peers: &peer::Registry<'_>,
-        submission: twt_owner::Submission,
+        submission: &twt_owner::Submission,
     ) -> Result<TwtDialogFrame, Error>
     where
         S: AsRef<[twt_owner::DialogSlot]> + AsMut<[twt_owner::DialogSlot]>,
@@ -2444,16 +2444,19 @@ impl Transport {
             return Err(Error::WrongRadioPlan);
         }
         dialogs
-            .validate(authority, peers, &submission)
+            .validate(authority, peers, submission)
             .map_err(Error::Twt)?;
-        self.check_twt_submission(&submission, peers)?;
+        self.check_twt_submission(submission, peers)?;
         let mut frame = [0; twt_dialog::MAX_BYTES + 8];
         let bytes = submission.encode(&mut frame[8..]).map_err(Error::Twt)?;
         let ticket = self.next_ticket()?;
         let mut reservation = self.reserve(ready.plan().endpoint(), bytes)?;
         reservation.purpose = Purpose::TwtDialog(ticket);
         frame[..8].copy_from_slice(&reservation.header.to_wire());
-        self.twt_prepared = Some(TwtPrepared { ticket, submission });
+        self.twt_prepared = Some(TwtPrepared {
+            ticket,
+            submission: *submission,
+        });
         Ok(CommandFrame {
             frame,
             reservation,

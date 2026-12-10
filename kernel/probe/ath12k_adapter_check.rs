@@ -774,14 +774,14 @@ mod startup_codegen {
     static TWT_DIALOG_CANCEL: fn(
         &mut TwtDialogs,
         &mut TwtAuthority,
-        wireless_ath12k::twt_dialog::owner::Submission,
+        &wireless_ath12k::twt_dialog::owner::Submission,
     ) -> core::result::Result<(), wireless_ath12k::twt_dialog::Error> =
         TwtDialogs::cancel;
     #[used]
     static TWT_DIALOG_TIMEOUT: fn(
         &TwtDialogs,
         &mut TwtAuthority,
-        wireless_ath12k::twt_dialog::owner::Submission,
+        &wireless_ath12k::twt_dialog::owner::Submission,
     ) -> core::result::Result<(), wireless_ath12k::twt_dialog::Error> =
         TwtDialogs::timeout;
     #[used]
@@ -796,7 +796,7 @@ mod startup_codegen {
         &Controller,
         &TwtDialogs,
         &TwtAuthority,
-        wireless_ath12k::twt_dialog::owner::Submission,
+        &wireless_ath12k::twt_dialog::owner::Submission,
     ) -> core::result::Result<htc::Pending, htc::PrepareError> =
         Controller::prepare_twt_dialog;
     #[used]
