@@ -1,0 +1,1358 @@
+--- a/drivers/net/wireless/ath/ath12k/core.c
++++ b/drivers/net/wireless/ath/ath12k/core.c
+@@ -5,6 +5,8 @@
+  */
+ 
+ #include <linux/export.h>
++#include <linux/delay.h>
++#include <linux/ktime.h>
+ #include <linux/module.h>
+ #include <linux/slab.h>
+ #include <linux/remoteproc.h>
+@@ -39,6 +41,11 @@
+ module_param_named(tx_tso, ath12k_tx_tso, bool, 0444);
+ MODULE_PARM_DESC(tx_tso, "Enable experimental Ethernet TX segmentation offload");
+ EXPORT_SYMBOL(ath12k_tx_tso);
++
++/* Test module only; never use this path for crash recovery or partial boot. */
++static unsigned int wave7_group_probe;
++module_param(wave7_group_probe, uint, 0400);
++MODULE_PARM_DESC(wave7_group_probe, "Lab: 1=observe shared retention barrier, 2=halt both host CE sets, 3=also halt idle host TCL rings, 4=halt every common UMAC host source, 5=also hold TCL aggregate halt, 6=also hold RXDMA0 gates, 7=also hold MLO gates, 8=observe normal UMAC idle request after MLO local disable, 9=hold TQM prefetch block during idle request");
+ 
+ /* protected with ath12k_hw_group_mutex */
+ static struct list_head ath12k_hw_group_list = LIST_HEAD_INIT(ath12k_hw_group_list);
+@@ -2199,6 +2206,1233 @@
+ 	}
+ }
+ 
++static bool wave7_group_eligible(struct ath12k_hw_group *ag)
++{
++	unsigned int i, chips = 0;
++
++	if ((wave7_group_probe < 1 || wave7_group_probe > 9) ||
++	    !of_machine_is_compatible("acer,wave7") ||
++	    ag->num_devices != 2 || ag->num_started != 2 ||
++	    !test_bit(ATH12K_GROUP_FLAG_REGISTERED, &ag->flags))
++		return false;
++	for (i = 0; i < 2; i++) {
++		struct ath12k_base *ab = ag->ab[i];
++
++		if (!ab || (ab->hif.bus != ATH12K_BUS_AHB &&
++			    ab->hif.bus != ATH12K_BUS_HYBRID) ||
++		    !ab->hw_group_ref ||
++		    !ath12k_ab_to_ahb(ab)->userpd_booted ||
++		    READ_ONCE(ath12k_ab_to_ahb(ab)->root_ssr_crashed) ||
++		    test_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags) ||
++		    ab->hw_params->ce_count != 12)
++			return false;
++		if (ab->hw_rev == ATH12K_HW_IPQ5332_HW10 &&
++		    ab->hif.bus == ATH12K_BUS_AHB)
++			chips |= BIT(0);
++		else if (ab->hw_rev == ATH12K_HW_QCN6432_HW10 &&
++			 ab->hif.bus == ATH12K_BUS_HYBRID)
++			chips |= BIT(1);
++		else
++			return false;
++	}
++	return chips == 3;
++}
++
++/* Identical request/ACK fields and apertures to the previously
++ * qualified per-radio CE observer. This lab path retains both ring
++ * allocations and joins both producers before any request is written.
++ */
++enum wave7_ce_word {
++	W7_SRC_HALT, W7_DST_HALT, W7_SRC_MISC, W7_DST_MISC,
++	W7_STATUS_MISC, W7_SRC_SIZE, W7_DST_SIZE, W7_STATUS_SIZE,
++	W7_CE_WORDS,
++};
++
++static const u32 wave7_ce_offset[W7_CE_WORDS] = {
++	0x58, 0x10b8, 0x10, 0x1010, 0x1068, 4, 0x1004, 0x105c,
++};
++
++#define W7_HOST_SRC (BIT(0) | BIT(3) | BIT(4))
++#define W7_HOST_DST (BIT(1) | BIT(2) | BIT(5) | BIT(9))
++
++struct wave7_ce_snapshot {
++	u32 words[12][W7_CE_WORDS];
++};
++
++static bool wave7_powered_mapping(struct ath12k_base *ab)
++{
++	struct ath12k_ahb *ahb = ath12k_ab_to_ahb(ab);
++
++	if (!ahb->userpd_booted || READ_ONCE(ahb->root_ssr_crashed) ||
++	    READ_ONCE(ahb->tgt_rproc->state) != RPROC_RUNNING ||
++	    !ab->mem)
++		return false;
++	if (ab->hw_rev == ATH12K_HW_QCN6432_HW10)
++		return ab->mem_len >= 0x200000 &&
++		       (ath12k_hif_read32(ab, 0x310c) & ~0x3fU) == 0x40014dc0;
++	return ab->mem_len >= 0xa46020 && ab->mem_ce && ab->ce_remap &&
++	       ab->ce_remap_base_addr == 0x740000 &&
++	       ab->cmem_offset == 0x100000;
++}
++
++static u32 wave7_ce_base(struct ath12k_base *ab, unsigned int ce)
++{
++	return (ab->hw_rev == ATH12K_HW_QCN6432_HW10 ? 0x1b80000 : 0) +
++	       ce * 0x2000;
++}
++
++static bool wave7_ce_read(struct ath12k_base *ab,
++			 struct wave7_ce_snapshot *sample)
++{
++	unsigned int ce, word;
++
++	if (!wave7_powered_mapping(ab))
++		return false;
++	for (ce = 0; ce < 12; ce++) {
++		u32 *r = sample->words[ce];
++
++		for (word = 0; word < W7_CE_WORDS; word++) {
++			r[word] = ath12k_hif_read32(ab, wave7_ce_base(ab, ce) +
++						   wave7_ce_offset[word]);
++			if (r[word] == U32_MAX)
++				return false;
++		}
++		if (!(W7_HOST_SRC & BIT(ce)) &&
++		    ((r[W7_SRC_MISC] & 0x40) ||
++		     ((r[W7_SRC_SIZE] || (r[W7_SRC_HALT] & 0xc)) &&
++		      (r[W7_SRC_HALT] & 0xc) != 0xc)))
++			return false;
++		if (!(W7_HOST_DST & BIT(ce)) &&
++		    (((r[W7_DST_MISC] | r[W7_STATUS_MISC]) & 0x40) ||
++		     ((r[W7_DST_SIZE] || r[W7_STATUS_SIZE] ||
++		       (r[W7_DST_HALT] & 3)) && (r[W7_DST_HALT] & 3) != 3)))
++			return false;
++		if ((W7_HOST_SRC & BIT(ce)) &&
++		    (!r[W7_SRC_SIZE] || (r[W7_SRC_HALT] & 0xc) == 8))
++			return false;
++		if ((W7_HOST_DST & BIT(ce)) &&
++		    (!r[W7_DST_SIZE] || !r[W7_STATUS_SIZE] ||
++		     (r[W7_DST_HALT] & 3) == 2))
++			return false;
++	}
++	return wave7_powered_mapping(ab);
++}
++
++static noinline bool ath12k_wave7_group_ce_halt(struct ath12k_hw_group *ag)
++{
++	struct wave7_ce_snapshot original[2], final;
++	unsigned int i, ce, word, poll;
++	bool all;
++	u64 begin = ktime_get_boottime_ns();
++
++	/* Validate both inventories before the first write. */
++	for (i = 0; i < 2; i++)
++		if (!wave7_ce_read(ag->ab[i], &original[i]))
++			return false;
++
++	for (i = 0; i < 2; i++) {
++		struct ath12k_base *ab = ag->ab[i];
++
++		if (!wave7_powered_mapping(ab))
++			return false;
++		for (ce = 0; ce < 12; ce++) {
++			u32 *r = original[i].words[ce];
++			u32 base = wave7_ce_base(ab, ce);
++
++			if ((W7_HOST_SRC & BIT(ce)) && !(r[W7_SRC_HALT] & 4))
++				ath12k_hif_write32(ab, base + 0x58,
++						   (r[W7_SRC_HALT] & 0x1b) | 4);
++			if ((W7_HOST_DST & BIT(ce)) && !(r[W7_DST_HALT] & 1))
++				ath12k_hif_write32(ab, base + 0x10b8,
++						   (r[W7_DST_HALT] & 0xe) | 1);
++		}
++	}
++	/* Recheck both original inventories after the last peer request.
++	 * Do not release a request; a failure is not a qualified halt.
++	 */
++	for (poll = 0; poll < 10; poll++) {
++		all = true;
++		for (i = 0; i < 2; i++) {
++			if (!wave7_ce_read(ag->ab[i], &final))
++				return false;
++			for (ce = 0; ce < 12; ce++) {
++				const u32 *r = original[i].words[ce];
++				const u32 *f = final.words[ce];
++
++				for (word = W7_SRC_SIZE; word < W7_CE_WORDS; word++)
++					if (r[word] != f[word])
++						return false;
++				if ((W7_HOST_SRC & BIT(ce)) && !(f[W7_SRC_HALT] & 4))
++					return false;
++				if ((W7_HOST_DST & BIT(ce)) && !(f[W7_DST_HALT] & 1))
++					return false;
++				if (((W7_HOST_SRC & BIT(ce)) || (r[W7_SRC_HALT] & 0xc)) &&
++				    (f[W7_SRC_HALT] & 0xc) != 0xc)
++					all = false;
++				if (((W7_HOST_DST & BIT(ce)) || (r[W7_DST_HALT] & 3)) &&
++				    (f[W7_DST_HALT] & 3) != 3)
++					all = false;
++			}
++		}
++		if (all)
++			break;
++		if (poll != 9)
++			udelay(100);
++	}
++	pr_info("wave7-group: ce-halt ack=%d poll=%u elapsed_ns=%llu\n",
++		all, poll, ktime_get_boottime_ns() - begin);
++	return all;
++}
++
++/*
++ * Local SRNG stop, matching the firmware clear-enable/wait-idle sequence.
++ * Only original common UMAC host sources are eligible. Both producers
++ * must already be joined, both CEs held, and each ring empty and idle.
++ * This is a local consumer acknowledgement, not an interconnect drain.
++ */
++struct wave7_source_snapshot {
++	u32 low, high, id, misc, head, tail, wb_low, wb_high;
++};
++
++static const struct { u32 base, head; } wave7_host_sources[] = {
++	{ 0xa44910, 0xa46000 }, /* SW2TCL0 */
++	{ 0xa44988, 0xa46008 }, /* SW2TCL1 */
++	{ 0xa44a00, 0xa46010 }, /* SW2TCL2 */
++	{ 0xa44a78, 0xa46018 }, /* SW2TCL3 */
++	{ 0xa38320, 0xa3b028 }, /* REO reinject */
++	{ 0xa382a8, 0xa3b020 }, /* REO command */
++	{ 0xa3437c, 0xa37010 }, /* WBM link release */
++};
++
++static bool wave7_source_read(struct ath12k_base *ab, unsigned int ring,
++			  struct wave7_source_snapshot *r)
++{
++	u32 base = wave7_host_sources[ring].base;
++	u32 head = wave7_host_sources[ring].head;
++
++	if (!wave7_powered_mapping(ab))
++		return false;
++	r->low = ath12k_hif_read32(ab, base);
++	r->high = ath12k_hif_read32(ab, base + 4);
++	r->id = ath12k_hif_read32(ab, base + 8);
++	r->misc = ath12k_hif_read32(ab, base + 0x10);
++	r->wb_low = ath12k_hif_read32(ab, base + 0x1c);
++	r->wb_high = ath12k_hif_read32(ab, base + 0x20);
++	r->head = ath12k_hif_read32(ab, head);
++	r->tail = ath12k_hif_read32(ab, head + 4);
++	return r->low != U32_MAX && r->high != U32_MAX &&
++	       r->id != U32_MAX && r->misc != U32_MAX &&
++	       r->wb_low != U32_MAX && r->wb_high != U32_MAX &&
++	       r->head != U32_MAX && r->tail != U32_MAX &&
++	       (r->high >> 8) && (r->low || (r->high & 0xff)) &&
++	       (r->wb_low || r->wb_high) && wave7_powered_mapping(ab);
++}
++
++static noinline bool ath12k_wave7_group_source_halt(struct ath12k_hw_group *ag,
++						     unsigned int count)
++{
++	struct wave7_source_snapshot original[2][ARRAY_SIZE(wave7_host_sources)];
++	struct wave7_source_snapshot final[2][ARRAY_SIZE(wave7_host_sources)];
++	const char *stage = count == 4 ? "tcl" : "source";
++	unsigned int i, ring, poll;
++	bool all;
++	u64 begin = ktime_get_boottime_ns();
++
++	/* Validate both chips before any change, retaining original geometry. */
++	for (i = 0; i < 2; i++)
++		for (ring = 0; ring < count; ring++) {
++			struct wave7_source_snapshot *r = &original[i][ring];
++
++			if (!wave7_source_read(ag->ab[i], ring, r) ||
++			    (r->misc & 0xc0) != 0xc0 || r->head != r->tail ||
++			    !(r->id & 0xff) ||
++			    r->head >= ((r->high >> 8) & 0xffff) ||
++			    r->head % (r->id & 0xff))
++				return false;
++		}
++
++	for (i = 0; i < 2; i++) {
++		if (!wave7_powered_mapping(ag->ab[i]))
++			return false;
++		for (ring = 0; ring < count; ring++)
++			ath12k_hif_write32(ag->ab[i], wave7_host_sources[ring].base + 0x10,
++					   original[i][ring].misc & ~BIT(6));
++	}
++
++	for (poll = 0; poll < 200; poll++) {
++		all = true;
++		for (i = 0; i < 2; i++)
++			for (ring = 0; ring < count; ring++) {
++				const struct wave7_source_snapshot *r = &original[i][ring];
++				struct wave7_source_snapshot *f = &final[i][ring];
++
++				if (!wave7_source_read(ag->ab[i], ring, f) ||
++				    r->low != f->low || r->high != f->high ||
++				    r->id != f->id || r->wb_low != f->wb_low ||
++				    r->wb_high != f->wb_high ||
++				    r->head != f->head || r->tail != f->tail ||
++				    (f->misc & BIT(6)))
++					return false;
++				if (!(f->misc & BIT(7)))
++					all = false;
++			}
++		if (all)
++			break;
++		if (poll != 199)
++			udelay(2);
++	}
++	for (i = 0; i < 2; i++)
++		for (ring = 0; ring < count; ring++)
++			pr_info("wave7-group: %s member=%s ring=%u before=%08x after=%08x head=%08x tail=%08x\n",
++				stage, dev_name(ag->ab[i]->dev), ring, original[i][ring].misc,
++				final[i][ring].misc, final[i][ring].head, final[i][ring].tail);
++	pr_info("wave7-group: %s-halt ack=%d poll=%u elapsed_ns=%llu\n",
++		stage, all, poll, ktime_get_boottime_ns() - begin);
++	return all;
++}
++
++/*
++ * Exact WBE1.4 PD1/PD2 common consumer control. The masks are
++ * deliberately different. Run only after both local source barriers.
++ * The native stage uses the same strict ACK + idle rule, not the
++ * firmware timeout fallback. This does not cover interconnect DMA.
++ */
++static noinline bool ath12k_wave7_group_tcl_block_halt(struct ath12k_hw_group *ag)
++{
++	struct wave7_source_snapshot original[2][ARRAY_SIZE(wave7_host_sources)], final;
++	struct wave7_ce_snapshot ce;
++	u32 before[2], after[2], mask[2];
++	unsigned int i, ring, poll;
++	bool all = false;
++	u64 begin = ktime_get_boottime_ns();
++
++	for (i = 0; i < 2; i++) {
++		struct ath12k_base *ab = ag->ab[i];
++
++		if (!wave7_powered_mapping(ab))
++			return false;
++		mask[i] = ab->hw_rev == ATH12K_HW_IPQ5332_HW10 ? 0x378 : 0x778;
++		before[i] = ath12k_hif_read32(ab, 0xa44020);
++		if (before[i] == U32_MAX || ((before[i] >> 8) & mask[i] & ~before[i]))
++			return false;
++		for (ring = 0; ring < ARRAY_SIZE(wave7_host_sources); ring++) {
++			struct wave7_source_snapshot *r = &original[i][ring];
++
++			if (!wave7_source_read(ab, ring, r) ||
++			    (r->misc & 0xc0) != 0x80 || r->head != r->tail)
++				return false;
++		}
++	}
++
++	for (i = 0; i < 2; i++) {
++		struct ath12k_base *ab = ag->ab[i];
++		u32 control;
++
++		if (!wave7_powered_mapping(ab))
++			return false;
++		control = ath12k_hif_read32(ab, 0xa44020);
++		if (control == U32_MAX || ((control >> 8) & mask[i] & ~control) ||
++		    (control & before[i] & mask[i]) != (before[i] & mask[i]))
++			return false;
++		if ((control & mask[i]) != mask[i])
++			ath12k_hif_write32(ab, 0xa44020, control | mask[i]);
++	}
++
++	for (poll = 0; poll < 1000; poll++) {
++		all = true;
++		for (i = 0; i < 2; i++) {
++			if (!wave7_powered_mapping(ag->ab[i]))
++				return false;
++			after[i] = ath12k_hif_read32(ag->ab[i], 0xa44020);
++			if (after[i] == U32_MAX || (after[i] & mask[i]) != mask[i])
++				return false;
++			if ((after[i] & ((mask[i] << 8) | BIT(19))) !=
++			    ((mask[i] << 8) | BIT(19)))
++				all = false;
++		}
++		if (all)
++			break;
++		if (poll != 999)
++			udelay(10);
++	}
++
++	/* Verify that the previously qualified local stops survived. */
++	for (i = 0; i < 2; i++) {
++		struct ath12k_base *ab = ag->ab[i];
++
++		if (!wave7_ce_read(ab, &ce))
++			return false;
++		for (ring = 0; ring < 12; ring++) {
++			const u32 *r = ce.words[ring];
++
++			if ((W7_HOST_SRC & BIT(ring)) && (r[W7_SRC_HALT] & 0xc) != 0xc)
++				return false;
++			if ((W7_HOST_DST & BIT(ring)) && (r[W7_DST_HALT] & 3) != 3)
++				return false;
++		}
++		for (ring = 0; ring < ARRAY_SIZE(wave7_host_sources); ring++) {
++			if (!wave7_source_read(ab, ring, &final) ||
++			    memcmp(&original[i][ring], &final, sizeof(final)))
++				return false;
++		}
++	}
++	for (i = 0; i < 2; i++) {
++		after[i] = ath12k_hif_read32(ag->ab[i], 0xa44020);
++		if (after[i] == U32_MAX ||
++		    (after[i] & (mask[i] | (mask[i] << 8) | BIT(19))) !=
++		    (mask[i] | (mask[i] << 8) | BIT(19)))
++			all = false;
++	}
++	for (i = 0; i < 2; i++)
++		pr_info("wave7-group: tcl-block member=%s mask=%08x before=%08x after=%08x\n",
++			dev_name(ag->ab[i]->dev), mask[i], before[i], after[i]);
++	pr_info("wave7-group: tcl-block-halt ack=%d poll=%u elapsed_ns=%llu\n",
++		all, poll, ktime_get_boottime_ns() - begin);
++	return all;
++}
++
++/*
++ * Exact WBE1.4 receive gate sequence, retaining the firmware-owned
++ * link supply (which need not be empty), release and REO ring storage.
++ */
++static const struct wave7_rx_layout {
++	u32 gate, mask, status, active, base, wb, head, polls;
++} wave7_rx_gates[] = {
++	{ 0xa34020, BIT(4), 0xa34050, BIT(4), 0xa34b74, 0xa34b88, 0xa37098, 1000 },
++	{ 0xa34014, BIT(5), 0xa34034, BIT(5), 0xa3455c, 0xa34578, 0xa37030, 80 },
++	{ 0xa38000, 0xe00, 0xa3a0a4, BIT(2), 0xa38098, 0xa380b4, 0xa3b000, 80 },
++};
++
++struct wave7_rx_snapshot {
++	struct wave7_source_snapshot ring;
++	u32 gate, status;
++};
++
++static bool wave7_rx_read(struct ath12k_base *ab, unsigned int stage,
++			  struct wave7_rx_snapshot *sample)
++{
++	const struct wave7_rx_layout *l = &wave7_rx_gates[stage];
++	struct wave7_source_snapshot *r = &sample->ring;
++	u32 status = l->status, size, stride;
++
++	if (!wave7_powered_mapping(ab))
++		return false;
++	if (stage == 2 && ab->hw_rev != ATH12K_HW_IPQ5332_HW10)
++		status += 8;
++	sample->gate = ath12k_hif_read32(ab, l->gate);
++	sample->status = ath12k_hif_read32(ab, status);
++	r->low = ath12k_hif_read32(ab, l->base);
++	r->high = ath12k_hif_read32(ab, l->base + 4);
++	r->id = ath12k_hif_read32(ab, l->base + 8);
++	r->misc = ath12k_hif_read32(ab, l->base + 0x10);
++	r->wb_low = ath12k_hif_read32(ab, l->wb);
++	r->wb_high = ath12k_hif_read32(ab, l->wb + 4);
++	r->head = ath12k_hif_read32(ab, l->head);
++	r->tail = ath12k_hif_read32(ab, l->head + 4);
++	size = (r->high >> 8) & 0xffff;
++	stride = r->id & 0xff;
++	return sample->gate != U32_MAX && sample->status != U32_MAX &&
++	       r->low != U32_MAX && r->high != U32_MAX && r->id != U32_MAX &&
++	       r->misc != U32_MAX && r->wb_low != U32_MAX && r->wb_high <= 0xff &&
++	       (r->low || (r->high & 0xff)) && !(r->low & 3) &&
++	       (r->wb_low || r->wb_high) && !(r->wb_low & 3) &&
++	       size && stride && !(size % stride) &&
++	       r->head < size && r->tail < size &&
++	       !(r->head % stride) && !(r->tail % stride) &&
++	       wave7_powered_mapping(ab);
++}
++
++static bool wave7_rx_same_geometry(const struct wave7_rx_snapshot *a,
++				   const struct wave7_rx_snapshot *b)
++{
++	return a->ring.low == b->ring.low && a->ring.high == b->ring.high &&
++	       a->ring.id == b->ring.id && a->ring.wb_low == b->ring.wb_low &&
++	       a->ring.wb_high == b->ring.wb_high;
++}
++
++static bool wave7_rx_held(unsigned int stage, const struct wave7_rx_snapshot *s)
++{
++	const struct wave7_rx_layout *l = &wave7_rx_gates[stage];
++
++	return !(s->gate & l->mask) && !(s->status & l->active) &&
++	       (stage != 2 || (s->ring.misc & 0xc0) == 0x80);
++}
++
++static noinline bool ath12k_wave7_group_rx_gate_halt(struct ath12k_hw_group *ag)
++{
++	struct wave7_rx_snapshot original[2][ARRAY_SIZE(wave7_rx_gates)], sample;
++	struct wave7_source_snapshot sources[2][ARRAY_SIZE(wave7_host_sources)], source;
++	struct wave7_ce_snapshot ce;
++	unsigned int i, ring, stage, poll;
++	u32 ctl, required;
++
++	for (i = 0; i < 2; i++) {
++		struct ath12k_base *ab = ag->ab[i];
++
++		for (stage = 0; stage < ARRAY_SIZE(wave7_rx_gates); stage++)
++			if (!wave7_rx_read(ab, stage, &original[i][stage]))
++				return false;
++		for (ring = 0; ring < ARRAY_SIZE(wave7_host_sources); ring++)
++			if (!wave7_source_read(ab, ring, &sources[i][ring]) ||
++			    (sources[i][ring].misc & 0xc0) != 0x80)
++				return false;
++	}
++
++	for (stage = 0; stage < ARRAY_SIZE(wave7_rx_gates); stage++) {
++		const struct wave7_rx_layout *l = &wave7_rx_gates[stage];
++
++		for (i = 0; i < 2; i++) {
++			struct ath12k_base *ab = ag->ab[i];
++			const struct wave7_rx_snapshot *r = &original[i][stage];
++
++			if (!wave7_rx_read(ab, stage, &sample) ||
++			    !wave7_rx_same_geometry(r, &sample))
++				return false;
++			if (sample.gate & l->mask)
++				ath12k_hif_write32(ab, l->gate, sample.gate & ~l->mask);
++			if (!wave7_rx_read(ab, stage, &sample) ||
++			    !wave7_rx_same_geometry(r, &sample) || (sample.gate & l->mask))
++				return false;
++			if (stage == 2 && (sample.ring.misc & BIT(6)))
++				ath12k_hif_write32(ab, l->base + 0x10, sample.ring.misc & ~BIT(6));
++			for (poll = 0; poll < l->polls; poll++) {
++				if (!wave7_rx_read(ab, stage, &sample) ||
++				    !wave7_rx_same_geometry(r, &sample) ||
++				    (sample.gate & l->mask) ||
++				    (stage == 2 && (sample.ring.misc & BIT(6))))
++					return false;
++				if (wave7_rx_held(stage, &sample))
++					break;
++				if (poll + 1 != l->polls) {
++					if (stage == 0)
++						udelay(4);
++					else
++						udelay(50);
++				}
++			}
++			if (poll == l->polls)
++				return false;
++			pr_info("wave7-group: rx-gate member=%s stage=%u before=%08x after=%08x status=%08x misc=%08x head=%08x tail=%08x poll=%u ns=%llu\n",
++				dev_name(ab->dev), stage, r->gate, sample.gate, sample.status,
++				sample.ring.misc, sample.ring.head, sample.ring.tail, poll,
++				ktime_get_boottime_ns());
++		}
++		/* Every earlier gate stays held after the peer operation. */
++		for (i = 0; i < 2; i++)
++			for (ring = 0; ring <= stage; ring++)
++				if (!wave7_rx_read(ag->ab[i], ring, &sample) ||
++				    !wave7_rx_same_geometry(&original[i][ring], &sample) ||
++				    !wave7_rx_held(ring, &sample))
++					return false;
++		pr_info("wave7-group: rx-gate-stage stage=%u ack=1 ns=%llu\n",
++			stage, ktime_get_boottime_ns());
++	}
++
++	for (i = 0; i < 2; i++) {
++		struct ath12k_base *ab = ag->ab[i];
++
++		if (!wave7_ce_read(ab, &ce))
++			return false;
++		for (ring = 0; ring < 12; ring++) {
++			const u32 *r = ce.words[ring];
++
++			if ((W7_HOST_SRC & BIT(ring)) && (r[W7_SRC_HALT] & 0xc) != 0xc)
++				return false;
++			if ((W7_HOST_DST & BIT(ring)) && (r[W7_DST_HALT] & 3) != 3)
++				return false;
++		}
++		for (ring = 0; ring < ARRAY_SIZE(wave7_host_sources); ring++)
++			if (!wave7_source_read(ab, ring, &source) ||
++			    memcmp(&sources[i][ring], &source, sizeof(source)))
++				return false;
++		required = ab->hw_rev == ATH12K_HW_IPQ5332_HW10 ? 0x378 : 0x778;
++		required |= (required << 8) | BIT(19);
++		ctl = ath12k_hif_read32(ab, 0xa44020);
++		if (ctl == U32_MAX || (ctl & required) != required)
++			return false;
++	}
++	return true;
++}
++
++/* Stop MLO output admission on both chips before stopping either input.
++ * Keep the original descriptor and pointer writeback storage throughout.
++ * This idle-lab experiment does not establish a fabric fence. */
++static const struct {
++	u32 base, head, wb;
++} wave7_mlo_rings[] = {
++	{ 0xa351c8, 0xa37108, 0xa351e4 },
++	{ 0xa35258, 0xa37110, 0xa35274 },
++	{ 0xa352e8, 0xa37118, 0xa352fc },
++	{ 0xa35378, 0xa37120, 0xa3538c },
++};
++
++struct wave7_mlo_sample {
++	struct wave7_source_snapshot r;
++	u32 status, engine;
++};
++
++static bool wave7_mlo_read(struct ath12k_base *ab, unsigned int ring,
++			  struct wave7_mlo_sample *s)
++{
++	u32 base = wave7_mlo_rings[ring].base;
++	u32 head = wave7_mlo_rings[ring].head;
++	u32 wb = wave7_mlo_rings[ring].wb;
++	u32 size, stride;
++	struct wave7_source_snapshot *r = &s->r;
++
++	if (!wave7_powered_mapping(ab))
++		return false;
++	r->low = ath12k_hif_read32(ab, base);
++	r->high = ath12k_hif_read32(ab, base + 4);
++	r->id = ath12k_hif_read32(ab, base + 8);
++	r->misc = ath12k_hif_read32(ab, base + 0x10);
++	r->wb_low = ath12k_hif_read32(ab, wb);
++	r->wb_high = ath12k_hif_read32(ab, wb + 4);
++	r->head = ath12k_hif_read32(ab, head);
++	r->tail = ath12k_hif_read32(ab, head + 4);
++	s->status = ath12k_hif_read32(ab, base + 0xc);
++	s->engine = ath12k_hif_read32(ab, base + 0x74);
++	if (r->low == U32_MAX || r->high == U32_MAX || r->id == U32_MAX ||
++	    r->misc == U32_MAX || r->wb_low == U32_MAX || r->wb_high > 0xff ||
++	    s->status == U32_MAX || s->engine == U32_MAX ||
++	    !wave7_powered_mapping(ab))
++		return false;
++	size = (r->high >> 8) & 0xffff;
++	stride = r->id & 0xff;
++	if (!size)
++		return !r->low && !r->high && !r->id && !r->wb_low &&
++		       !r->wb_high && !r->head && !r->tail &&
++		       !s->status && !s->engine && (r->misc & 0xc0) == 0x80;
++	return (r->low || (r->high & 0xff)) && !(r->low & 3) &&
++	       (r->wb_low || r->wb_high) && !(r->wb_low & 3) &&
++	       stride && size > stride && !(size % stride) &&
++	       r->head < size && !(r->head % stride) &&
++	       r->head == r->tail && s->status == (size - stride) << 16;
++}
++
++static bool wave7_mlo_same(const struct wave7_mlo_sample *a,
++			   const struct wave7_mlo_sample *b)
++{
++	return a->r.low == b->r.low && a->r.high == b->r.high &&
++	       a->r.id == b->r.id && a->r.wb_low == b->r.wb_low &&
++	       a->r.wb_high == b->r.wb_high &&
++	       a->r.head == b->r.head && a->r.tail == b->r.tail;
++}
++
++static bool wave7_mlo_check(struct ath12k_hw_group *ag,
++			    struct wave7_mlo_sample original[2][4],
++			    unsigned int stage)
++{
++	unsigned int i, ring;
++	struct wave7_mlo_sample s;
++
++	for (i = 0; i < 2; i++) {
++		struct ath12k_base *ab = ag->ab[i];
++		u32 out = ath12k_hif_read32(ab, 0xa34030);
++		u32 in = ath12k_hif_read32(ab, 0xa34018);
++		u32 busy = ath12k_hif_read32(ab, 0xa34038);
++		u32 f1 = ath12k_hif_read32(ab, 0xa341f0);
++		u32 f2 = ath12k_hif_read32(ab, 0xa34200);
++		u32 expected_out = 0, expected_in = 0;
++
++		if (out == U32_MAX || in == U32_MAX || busy == U32_MAX ||
++		    f1 == U32_MAX || f2 == U32_MAX || ((f1 | f2) & 0x7f))
++			return false;
++		for (ring = 0; ring < 4; ring++) {
++			bool configured = original[i][ring].r.high != 0;
++			bool stopped = stage >= 3;
++
++			if (!wave7_mlo_read(ab, ring, &s) ||
++			    !wave7_mlo_same(&original[i][ring], &s))
++				return false;
++			if (!configured || stopped) {
++				if ((s.r.misc & BIT(6)) ||
++				    ((!configured || stage >= 4) && !(s.r.misc & BIT(7))))
++					return false;
++			} else if (!(s.r.misc & BIT(6))) {
++				return false;
++			}
++			if (configured && ring >= 2 && stage < 1)
++				expected_out |= BIT(ring + 7);
++			if (configured && ring < 2 && stage < 2)
++				expected_in |= BIT(ring + 1);
++		}
++		if ((out & 0x600) != expected_out || (in & 6) != expected_in ||
++		    (stage >= 4 && (busy & 6)))
++			return false;
++	}
++	return true;
++}
++
++/* Lab-only reversible normal idle request; never override acknowledgements
++ * or force the FSM. Keep the WBM general enable in its original state so
++ * the hardware's normal sequencer can drain. Restore the request before
++ * the original stock retirement; this is not a held production fence.
++ */
++static noinline void wave7_group_idle_request(struct ath12k_hw_group *ag,
++					     struct wave7_mlo_sample original[2][4])
++{
++	u32 ctrl[2], held[2], signals[2], wbm[2], seq[2], cache[2];
++	unsigned int i, poll, attempted = 0;
++	bool all_idle = false, stable = true, restored = true;
++
++	if (!wave7_mlo_check(ag, original, 3))
++		return;
++	for (i = 0; i < 2; i++) {
++		struct ath12k_base *ab = ag->ab[i];
++
++		if (!wave7_powered_mapping(ab))
++			return;
++		ctrl[i] = ath12k_hif_read32(ab, 0xa400cc);
++		if (ath12k_hif_read32(ab, 0xa40014) != 0x5c ||
++		    ctrl[i] != 0x7de ||
++		    ath12k_hif_read32(ab, 0xa400d0) ||
++		    ath12k_hif_read32(ab, 0xa400d4) != 1 ||
++		    ath12k_hif_read32(ab, 0xa400e0) ||
++		    ath12k_hif_read32(ab, 0xa3804c) != 3 ||
++		    ath12k_hif_read32(ab, 0xa34000) != 0x7d)
++			return;
++	}
++	for (i = 0; i < 2; i++) {
++		struct ath12k_base *ab = ag->ab[i];
++
++		if (!wave7_powered_mapping(ab) ||
++		    ath12k_hif_read32(ab, 0xa400cc) != ctrl[i]) {
++			stable = false;
++			break;
++		}
++		attempted++;
++		ath12k_hif_write32(ab, 0xa400cc, ctrl[i] | BIT(0));
++		if (ath12k_hif_read32(ab, 0xa400cc) != (ctrl[i] | BIT(0))) {
++			stable = false;
++			break;
++		}
++	}
++	for (poll = 0; stable && poll < 2000; poll++) {
++		all_idle = true;
++		for (i = 0; i < 2; i++) {
++			struct ath12k_base *ab = ag->ab[i];
++
++			held[i] = ath12k_hif_read32(ab, 0xa400cc);
++			signals[i] = ath12k_hif_read32(ab, 0xa400d8);
++			wbm[i] = ath12k_hif_read32(ab, 0xa3405c);
++			seq[i] = ath12k_hif_read32(ab, 0xa34070);
++			cache[i] = ath12k_hif_read32(ab, 0xa38d74);
++			if (held[i] != (ctrl[i] | BIT(0)) ||
++			    signals[i] & ~0x1fU || wbm[i] == U32_MAX ||
++			    seq[i] == U32_MAX || cache[i] == U32_MAX ||
++			    ath12k_hif_read32(ab, 0xa400d0) ||
++			    ath12k_hif_read32(ab, 0xa400d4) != 1 ||
++			    ath12k_hif_read32(ab, 0xa400e0))
++				stable = false;
++			if (signals[i] != 0x1f || !(wbm[i] & BIT(15)) ||
++			    !(seq[i] & BIT(4)))
++				all_idle = false;
++		}
++		if (!stable || !wave7_mlo_check(ag, original, 3)) {
++			stable = false;
++			break;
++		}
++		if (all_idle && wave7_mlo_check(ag, original, 4))
++			break;
++		all_idle = false;
++		udelay(50);
++	}
++	/* Readback of the request and actual signal values, not an override. */
++	if (poll || (stable && attempted == 2))
++		for (i = 0; i < 2; i++)
++			pr_info("wave7-group: idle-request member=%s ctrl=%08x signal=%08x wbm=%08x seq=%08x cache=%08x\n",
++				dev_name(ag->ab[i]->dev), held[i], signals[i],
++				wbm[i], seq[i], cache[i]);
++	if (stable && attempted == 2)
++		for (i = 0; i < 2; i++) {
++			struct ath12k_base *ab = ag->ab[i];
++
++			pr_info("wave7-group: idle-residual member=%s nonempty=%08x tqm-sm=%08x:%08x:%08x:%08x reo-idle=%08x\n",
++				dev_name(ab->dev), ath12k_hif_read32(ab, 0xa400dc),
++				ath12k_hif_read32(ab, 0xa3c458), ath12k_hif_read32(ab, 0xa3c45c),
++				ath12k_hif_read32(ab, 0xa3c460), ath12k_hif_read32(ab, 0xa3c464),
++				ath12k_hif_read32(ab, 0xa3a058));
++		}
++	while (attempted) {
++		struct ath12k_base *ab = ag->ab[--attempted];
++
++		ath12k_hif_write32(ab, 0xa400cc, ctrl[attempted]);
++		if (ath12k_hif_read32(ab, 0xa400cc) != ctrl[attempted])
++			restored = false;
++	}
++	pr_info("wave7-group: idle-experiment stable=%d idle=%d restored=%d poll=%u ns=%llu\n",
++		stable, all_idle && stable, restored, poll, ktime_get_boottime_ns());
++}
++
++/* Exact deployed PD1 b014d270 / PD2 d0167fec set TQM CONTROL
++ * bit 3 before a bounded poll of prefetch counts and state machines.
++ * Exercise only that admission bit while holding the previous barriers;
++ * restore it before ordinary stock retirement.
++ */
++static noinline void wave7_group_tqm_idle_request(struct ath12k_hw_group *ag,
++					 struct wave7_mlo_sample original[2][4])
++{
++	u32 saved[2], held[2], prefetch[2], states[2][4];
++	unsigned int i, j, poll = 0, attempted = 0;
++	bool stable = true, drained = false, restored = true;
++	static const u32 prefetch_offsets[] = {
++		0x78, 0xf0, 0x168, 0x1e0, 0x548, 0x5d8
++	};
++
++	if (!wave7_mlo_check(ag, original, 3))
++		return;
++	for (i = 0; i < 2; i++) {
++		if (!wave7_powered_mapping(ag->ab[i]))
++			return;
++		saved[i] = ath12k_hif_read32(ag->ab[i], 0xa3c000);
++		if (saved[i] != 1)
++			return;
++	}
++	for (i = 0; i < 2; i++) {
++		attempted++;
++		ath12k_hif_write32(ag->ab[i], 0xa3c000, saved[i] | BIT(3));
++		held[i] = ath12k_hif_read32(ag->ab[i], 0xa3c000);
++		pr_info("wave7-group: tqm-control member=%s original=%08x requested=%08x observed=%08x\n",
++			dev_name(ag->ab[i]->dev), saved[i], (u32)(saved[i] | BIT(3)), held[i]);
++		if (held[i] != (saved[i] | BIT(3))) {
++			stable = false;
++			break;
++		}
++	}
++	for (poll = 0; stable && poll < 1000; poll++) {
++		drained = true;
++		for (i = 0; i < 2; i++) {
++			struct ath12k_base *ab = ag->ab[i];
++
++			if (!wave7_powered_mapping(ab)) {
++				stable = false;
++				break;
++			}
++			held[i] = ath12k_hif_read32(ab, 0xa3c000);
++			if (held[i] != (saved[i] | BIT(3))) {
++				pr_info("wave7-group: tqm-control-lost member=%s value=%08x\n",
++					dev_name(ab->dev), held[i]);
++				stable = false;
++				break;
++			}
++			prefetch[i] = 0;
++			for (j = 0; j < ARRAY_SIZE(prefetch_offsets); j++) {
++				u32 off = prefetch_offsets[j];
++				u32 word;
++
++				if (j >= 4 && ab->hw_rev == ATH12K_HW_QCN6432_HW10)
++					off += 4;
++				word = ath12k_hif_read32(ab, 0xa3c000 + off);
++				if (word == U32_MAX || word == 0xdeadc0de) {
++					pr_info("wave7-group: tqm-unavailable member=%s offset=%x value=%08x\n",
++						dev_name(ab->dev), off, word);
++					stable = false;
++				}
++				prefetch[i] |= word;
++			}
++			for (j = 0; j < 4; j++) {
++				states[i][j] = ath12k_hif_read32(ab, 0xa3c458 + 4*j);
++				if (states[i][j] == U32_MAX || states[i][j] == 0xdeadc0de)
++					stable = false;
++			}
++			/* Firmware's wider prefetch/state branch, plus the
++			 * independently documented fourth SM word. */
++			if ((prefetch[i] & 0xff0000) || states[i][0] ||
++			    states[i][1] || states[i][2] || states[i][3])
++				drained = false;
++		}
++		if (!wave7_mlo_check(ag, original, 3))
++			stable = false;
++		if (stable && drained)
++			break;
++		udelay(10);
++	}
++	if (stable) {
++		for (i = 0; i < 2; i++)
++			pr_info("wave7-group: tqm-prefetch member=%s control=%08x prefetch=%08x states=%08x:%08x:%08x:%08x\n",
++				dev_name(ag->ab[i]->dev), held[i], prefetch[i],
++				states[i][0], states[i][1], states[i][2], states[i][3]);
++		wave7_group_idle_request(ag, original);
++		for (i = 0; i < 2; i++)
++			if (ath12k_hif_read32(ag->ab[i], 0xa3c000) != (saved[i] | BIT(3)))
++				stable = false;
++	}
++	while (attempted) {
++		struct ath12k_base *ab = ag->ab[--attempted];
++
++		ath12k_hif_write32(ab, 0xa3c000, saved[attempted]);
++		if (ath12k_hif_read32(ab, 0xa3c000) != saved[attempted])
++			restored = false;
++	}
++	pr_info("wave7-group: tqm-experiment stable=%d drained=%d restored=%d poll=%u ns=%llu\n",
++		stable, drained && stable, restored, poll, ktime_get_boottime_ns());
++}
++
++static noinline bool ath12k_wave7_group_mlo_halt(struct ath12k_hw_group *ag)
++{
++	struct wave7_mlo_sample original[2][4];
++	unsigned int i, ring, peer, matches, stage, poll;
++	u32 word;
++
++	/* All configured output extents must have exactly one peer input,
++	 * and vice versa. No address translation or interconnect claim. */
++	for (i = 0; i < 2; i++)
++		for (ring = 0; ring < 4; ring++)
++			if (!wave7_mlo_read(ag->ab[i], ring, &original[i][ring]))
++				return false;
++	for (i = 0; i < 2; i++)
++		for (ring = 0; ring < 4; ring++) {
++			const struct wave7_source_snapshot *r = &original[i][ring].r;
++
++			if (!r->high)
++				continue;
++			matches = 0;
++			for (peer = ring < 2 ? 2 : 0; peer < (ring < 2 ? 4 : 2); peer++) {
++				const struct wave7_source_snapshot *p = &original[1-i][peer].r;
++
++				if (r->low == p->low && r->high == p->high &&
++				    (r->id & 0xff) == (p->id & 0xff) &&
++				    r->head == p->head)
++					matches++;
++			}
++			if (matches != 1)
++				return false;
++		}
++	if (!wave7_mlo_check(ag, original, 0))
++		return false;
++	for (stage = 1; stage <= 4; stage++) {
++		for (i = 0; i < 2; i++) {
++			struct ath12k_base *ab = ag->ab[i];
++			u32 reg = stage == 1 ? 0xa34030 : 0xa34018;
++			u32 mask = stage == 1 ? 0x600 : 6;
++
++			if (!wave7_powered_mapping(ab))
++				return false;
++			if (stage == 1 || stage == 2) {
++				word = ath12k_hif_read32(ab, reg);
++				if (word == U32_MAX)
++					return false;
++				ath12k_hif_write32(ab, reg, word & ~mask);
++			} else if (stage == 4) {
++				u32 general = ath12k_hif_read32(ab, 0xa34000);
++				u32 release = ath12k_hif_read32(ab, 0xa34034);
++				u32 msdu = ath12k_hif_read32(ab, 0xa3404c);
++				u32 link = ath12k_hif_read32(ab, 0xa34050);
++				u32 misc = ath12k_hif_read32(ab, 0xa34054);
++				u32 parser = ath12k_hif_read32(ab, 0xa34078);
++
++				/* Exact firmware general disable; no cache or reset writes. */
++				if (general == U32_MAX || release || msdu || link || misc ||
++				    parser != 0x420)
++					return false;
++				ath12k_hif_write32(ab, 0xa34000, general & ~0x1d);
++				word = ath12k_hif_read32(ab, 0xa34000);
++				if (word != (general & ~0x1d))
++					return false;
++			} else {
++				struct wave7_mlo_sample sample;
++
++				for (ring = 0; ring < 4; ring++) {
++					if (!original[i][ring].r.high)
++						continue;
++					if (!wave7_mlo_read(ab, ring, &sample) ||
++					    !wave7_mlo_same(&original[i][ring], &sample))
++						return false;
++					ath12k_hif_write32(ab, wave7_mlo_rings[ring].base + 0x10,
++							   sample.r.misc & ~BIT(6));
++				}
++			}
++		}
++		for (poll = 0; poll < 80; poll++) {
++			if (wave7_mlo_check(ag, original, stage))
++				break;
++			udelay(50);
++		}
++		pr_info("wave7-group: mlo-stage stage=%u ack=%d poll=%u ns=%llu\n",
++			stage, poll < 80, poll, ktime_get_boottime_ns());
++		if (poll == 80)
++			return false;
++		if (stage == 3 && wave7_group_probe >= 8) {
++			if (wave7_group_probe == 9)
++				wave7_group_tqm_idle_request(ag, original);
++			else
++				wave7_group_idle_request(ag, original);
++			return false; /* Request restored before stock retirement. */
++		}
++	}
++	return true;
++}
++
++/* Candidate UMAC common idle generator and REO cache controls, read
++ * only via the already mapped UMAC HIF window. Do not write requests,
++ * force-idle, override acknowledgements or dereference route addresses.
++ */
++static noinline void wave7_group_residual_observe(struct ath12k_base *ab)
++{
++	/* Candidate QCN9224-v2 register layout; read only within UMAC.
++	 * Preserve raw geometry even for unconfigured rings. */
++	static const u32 rings[] = {
++		0xa3c034, 0xa3c0ac, 0xa3c124, 0xa3c19c,
++		0xa3c214, 0xa3c28c, 0xa3c304, 0xa3c37c,
++		0xa3c504, 0xa3c594, 0xa3c624, 0xa3c6b4,
++		0xa38110, 0xa381a0, 0xa38230, 0xa382a8,
++		0xa38320, 0xa38398, 0xa38410, 0xa38488,
++		0xa389b0, 0xa38a28, 0xa38aa0,
++		0xa3428c, 0xa34304, 0xa3437c, 0xa343f4,
++		0xa3446c, 0xa344e4, 0xa34994, 0xa34a0c,
++		0xa34a84, 0xa34afc, 0xa34d3c, 0xa34d90,
++	};
++	static const u32 peer[] = {
++		0xa3c504, 0xa3c594, 0xa3c624, 0xa3c6b4,
++		0xa38110, 0xa381a0,
++	};
++	static const u32 cursors[] = {
++		0xa3f040, 0xa3f048, 0xa3f050, 0xa3f058,
++		0xa3b008, 0xa3b010,
++	};
++	unsigned int i;
++	u32 base, r[7], off;
++
++	for (i = 0; i < ARRAY_SIZE(rings); i++) {
++		base = rings[i];
++		if (ab->hw_rev == ATH12K_HW_QCN6432_HW10 &&
++		    base >= 0xa3c504 && base <= 0xa3c6b4)
++			base += 4;
++		r[0] = ath12k_hif_read32(ab, base);
++		r[1] = ath12k_hif_read32(ab, base + 4);
++		r[2] = ath12k_hif_read32(ab, base + 8);
++		r[3] = ath12k_hif_read32(ab, base + 12);
++		r[4] = ath12k_hif_read32(ab, base + 16);
++		pr_info("wave7-group: residual-ring member=%s base=%08x low=%08x high=%08x id=%08x status=%08x misc=%08x\n",
++			dev_name(ab->dev), base, r[0], r[1], r[2], r[3], r[4]);
++	}
++	for (i = 0; i < ARRAY_SIZE(peer); i++) {
++		base = peer[i];
++		if (ab->hw_rev == ATH12K_HW_QCN6432_HW10 && i < 4)
++			base += 4;
++		off = i == 2 || i == 3 ? 0x14 : 0x1c;
++		r[0] = ath12k_hif_read32(ab, base + off);
++		r[1] = ath12k_hif_read32(ab, base + off + 4);
++		r[2] = ath12k_hif_read32(ab, base + 0x7c);
++		r[3] = ath12k_hif_read32(ab, base + 0x80);
++		r[4] = ath12k_hif_read32(ab, base + 0x84);
++		r[5] = ath12k_hif_read32(ab, base + 0x88);
++		r[6] = ath12k_hif_read32(ab, cursors[i]);
++		pr_info("wave7-group: residual-peer member=%s base=%08x wb=%08x:%08x doorbell=%08x:%08x pointer=%08x:%08x hp=%08x tp=%08x\n",
++			dev_name(ab->dev), base, r[1], r[0], r[3], r[2], r[5], r[4],
++			r[6], ath12k_hif_read32(ab, cursors[i] + 4));
++	}
++}
++
++static noinline void ath12k_wave7_group_idle_observe(struct ath12k_base *ab,
++						    unsigned int phase)
++{
++	static const u32 status[] = {
++		0xa40014, 0xa400cc, 0xa400d0, 0xa400d4,
++		0xa400d8, 0xa400dc, 0xa400e0, 0xa400f4, 0xa40100,
++		0xa3c000, 0xa3c004, 0xa3c458, 0xa3c45c, 0xa3c460, 0xa3c464,
++		0xa3c3f4, 0xa3c3f8, 0xa3a058, 0xa3a0a0, 0xa3a0a4,
++		0xa3804c, 0xa38064, 0xa38d74, 0xa38d78,
++	};
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(status); i++)
++		pr_info("wave7-group: idle-observe member=%s phase=%u register=%08x value=%08x\n",
++			dev_name(ab->dev), phase, status[i],
++			ath12k_hif_read32(ab, status[i]));
++}
++
++/* Observe only previously qualified register paths. This stage is before
++ * pdev SRNG, REO destination, CE and common DP cleanup on either member.
++ * A readback is not an interconnect drain or allocation-release witness.
++ */
++static noinline void ath12k_wave7_group_observe(struct ath12k_base *ab)
++{
++	static const u32 status[] = {
++		0xa34000, 0xa34014, 0xa34018, 0xa34020, 0xa34030,
++		0xa34034, 0xa34038, 0xa3404c, 0xa34050, 0xa34054,
++		0xa34058, 0xa3405c, 0xa34070, 0xa34078, 0xa36010,
++		0xa36014, 0xa36018, 0xa38000,
++		/* Exact firmware receive-gate geometry and local state. */
++		0xa34b74, 0xa34b78, 0xa34b7c, 0xa34b84, 0xa34b88, 0xa34b8c,
++		0xa37098, 0xa3709c,
++		0xa3455c, 0xa34560, 0xa34564, 0xa3456c, 0xa34578, 0xa3457c,
++		0xa37030, 0xa37034,
++		0xa38098, 0xa3809c, 0xa380a0, 0xa380a8, 0xa380b4, 0xa380b8,
++		0xa3b000, 0xa3b004, 0xa3a0a4, 0xa3a0ac,
++		0xa351c8, 0xa351cc, 0xa351d8, 0xa37108, 0xa3710c,
++		0xa35258, 0xa3525c, 0xa35268, 0xa37110, 0xa37114,
++		0xa352e8, 0xa352ec, 0xa352f8, 0xa37118, 0xa3711c,
++		0xa35378, 0xa3537c, 0xa35388, 0xa37120, 0xa37124,
++		/* Read-only MLO progress and cache/producer FIFO observations. */
++		0xa3400c, 0xa34028, 0xa3402c, 0xa34060, 0xa34064,
++		0xa34068, 0xa3406c, 0xa34074, 0xa341f0, 0xa34200,
++		0xa351d0, 0xa351d4, 0xa351e4, 0xa351e8, 0xa3523c,
++		0xa35260, 0xa35264, 0xa35274, 0xa35278, 0xa352cc,
++		0xa352f0, 0xa352f4, 0xa352fc, 0xa35300, 0xa3535c,
++		0xa35380, 0xa35384, 0xa3538c, 0xa35390, 0xa353ec,
++		/* Peer doorbell and pointer-read DMA targets, not dereferenced. */
++		0xa35244, 0xa35248, 0xa3524c, 0xa35250,
++		0xa352d4, 0xa352d8, 0xa352dc, 0xa352e0,
++		0xa35364, 0xa35368, 0xa3536c, 0xa35370,
++		0xa353f4, 0xa353f8, 0xa353fc, 0xa35400,
++		/* Passive prefetch status and parser FIFO occupancy. */
++		0xa35208, 0xa3520c, 0xa35298, 0xa3529c,
++		0xa34150, 0xa34214,
++	};
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(status); i++)
++		pr_info("wave7-group: member=%s register=%08x value=%08x\n",
++			dev_name(ab->dev), status[i],
++			ath12k_hif_read32(ab, status[i]));
++}
++
++/* Source-level lab variant of final normal group removal. Unlike the
++ * production driver, this places both actual OFF transactions and both
++ * software joins before any pdev/common/CE ring allocation retirement.
++ * Do not change recovery or partial startup teardown.
++ */
++static noinline void ath12k_wave7_group_cleanup(struct ath12k_hw_group *ag)
++{
++	struct ath12k_base *ab;
++	unsigned int i;
++	bool acknowledged = true, mlo_attempted = false;
++	int ret;
++
++	lockdep_assert_held(&ag->mutex);
++	clear_bit(ATH12K_GROUP_FLAG_REGISTERED, &ag->flags);
++
++	/* Drop DP callback admission and unregister thermal before MAC. Keep
++	 * the original pdev objects and their DMA storage until the barrier.
++	 */
++	for (i = 2; i-- > 0;) {
++		struct ath12k_dp *dp;
++		unsigned int radio;
++
++		ab = ag->ab[i];
++		clear_bit(ATH12K_FLAG_REGISTERED, &ab->dev_flags);
++		mutex_lock(&ab->core_lock);
++		ath12k_hif_irq_disable(ab);
++		ath12k_thermal_unregister(ab);
++		dp = ath12k_ab_to_dp(ab);
++		for (radio = 0; radio < ab->num_radios; radio++)
++			rcu_assign_pointer(dp->dp_pdevs[ab->pdevs[radio].ar->pdev_idx], NULL);
++		synchronize_rcu();
++		mutex_unlock(&ab->core_lock);
++	}
++
++	ath12k_mac_unregister(ag);
++	ath12k_mac_mlo_teardown(ag);
++
++	for (i = 0; i < 2; i++) {
++		ab = ag->ab[i];
++		mutex_lock(&ab->core_lock);
++		ath12k_dp_rx_reo_stop(ath12k_ab_to_dp(ab));
++		ath12k_wmi_tx_close(ab);
++		ath12k_link_sta_rhash_tbl_destroy(ab);
++		ath12k_core_to_group_ref_put(ab);
++		if (test_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags))
++			ret = -EIO;
++		else
++			ret = ath12k_qmi_firmware_stop(ab);
++		if (ret < 0)
++			acknowledged = false;
++		pr_info("wave7-group: off member=%s result=%d ns=%llu\n",
++			dev_name(ab->dev), ret, ktime_get_boottime_ns());
++		ath12k_acpi_stop(ab);
++		mutex_unlock(&ab->core_lock);
++	}
++
++	for (i = 0; i < 2; i++) {
++		ab = ag->ab[i];
++		mutex_lock(&ab->core_lock);
++		ath12k_wave7_group_ce_join(ab);
++		mutex_unlock(&ab->core_lock);
++		pr_info("wave7-group: joined member=%s ns=%llu\n",
++			dev_name(ab->dev), ktime_get_boottime_ns());
++	}
++
++	/* Both processors must still be powered. This stock qualification
++	 * only observes the existing mappings; it does not assert new WBM,
++	 * REO, TCL or interconnect control bits.
++	 */
++	for (i = 0; i < 2; i++) {
++		struct ath12k_ahb *ahb = ath12k_ab_to_ahb(ag->ab[i]);
++
++		if (READ_ONCE(ahb->root_ssr_crashed) ||
++		    READ_ONCE(ahb->tgt_rproc->state) != RPROC_RUNNING)
++			acknowledged = false;
++	}
++	pr_info("wave7-group: retained-barrier ack=%d ns=%llu\n",
++		acknowledged, ktime_get_boottime_ns());
++	if (acknowledged && wave7_group_probe >= 2) {
++		acknowledged = ath12k_wave7_group_ce_halt(ag);
++		pr_info("wave7-group: ce-barrier ack=%d ns=%llu\n",
++			acknowledged, ktime_get_boottime_ns());
++	}
++	if (acknowledged && wave7_group_probe >= 3) {
++		unsigned int count = wave7_group_probe == 3 ? 4 :
++			ARRAY_SIZE(wave7_host_sources);
++
++		acknowledged = ath12k_wave7_group_source_halt(ag, count);
++		pr_info("wave7-group: %s-barrier ack=%d ns=%llu\n",
++			count == 4 ? "tcl" : "source", acknowledged,
++			ktime_get_boottime_ns());
++	}
++	if (acknowledged && wave7_group_probe >= 5) {
++		acknowledged = ath12k_wave7_group_tcl_block_halt(ag);
++		pr_info("wave7-group: tcl-block-barrier ack=%d ns=%llu\n",
++			acknowledged, ktime_get_boottime_ns());
++	}
++	if (acknowledged && wave7_group_probe >= 6) {
++		acknowledged = ath12k_wave7_group_rx_gate_halt(ag);
++		pr_info("wave7-group: rx-gate-barrier ack=%d ns=%llu\n",
++			acknowledged, ktime_get_boottime_ns());
++	}
++	if (acknowledged && wave7_group_probe >= 7) {
++		mlo_attempted = true;
++		for (i = 0; i < 2; i++)
++			ath12k_wave7_group_idle_observe(ag->ab[i], 0);
++		acknowledged = ath12k_wave7_group_mlo_halt(ag);
++		pr_info("wave7-group: mlo-barrier ack=%d ns=%llu\n",
++			acknowledged, ktime_get_boottime_ns());
++	}
++	if (mlo_attempted)
++		for (i = 0; i < 2; i++)
++			ath12k_wave7_group_idle_observe(ag->ab[i], 1);
++	if (mlo_attempted && wave7_group_probe >= 8)
++		for (i = 0; i < 2; i++)
++			wave7_group_residual_observe(ag->ab[i]);
++	/* Capture diagnostic state even when the new MLO stage times out. */
++	if (acknowledged || mlo_attempted)
++		for (i = 0; i < 2; i++)
++			ath12k_wave7_group_observe(ag->ab[i]);
++
++	/* Continue the original stock retirement/reprobe even if the
++	 * observation was rejected. This lab path is not a production fence.
++	 */
++	pr_info("wave7-group: retire ns=%llu\n", ktime_get_boottime_ns());
++	for (i = 2; i-- > 0;) {
++		ab = ag->ab[i];
++		mutex_lock(&ab->core_lock);
++		ath12k_dp_pdev_free(ab);
++		mutex_unlock(&ab->core_lock);
++	}
++	ath12k_mac_destroy(ag);
++
++	for (i = 0; i < 2; i++) {
++		ab = ag->ab[i];
++		mutex_lock(&ab->core_lock);
++		ath12k_dp_rx_pdev_reo_cleanup(ab);
++		ath12k_ce_cleanup_pipes(ab);
++		ath12k_wmi_detach(ab);
++		ath12k_dp_cmn_device_deinit(ath12k_ab_to_dp(ab));
++		mutex_unlock(&ab->core_lock);
++	}
++}
++
+ void ath12k_core_hw_group_cleanup(struct ath12k_hw_group *ag)
+ {
+ 	struct ath12k_base *ab;
+@@ -2215,6 +3449,12 @@
+ 	}
+ 
+ 	set_bit(ATH12K_GROUP_FLAG_UNREGISTER, &ag->flags);
++
++	if (wave7_group_eligible(ag)) {
++		ath12k_wave7_group_cleanup(ag);
++		mutex_unlock(&ag->mutex);
++		return;
++	}
+ 
+ 	ath12k_core_hw_group_stop(ag);
+ 
+--- a/drivers/net/wireless/ath/ath12k/ahb.c
++++ b/drivers/net/wireless/ath/ath12k/ahb.c
+@@ -325,6 +325,21 @@
+ 	ath12k_ce_cleanup_pipes(ab);
+ }
+ 
++/* Lab-only final removal: join both original HIFs without freeing CE
++ * buffers. The full unbind/reprobe recreates the retired retry timer.
++ */
++void ath12k_wave7_group_ce_join(struct ath12k_base *ab)
++{
++	if (ab->hw_rev == ATH12K_HW_QCN6432_HW10) {
++		ath12k_pcic_ce_irq_disable_sync(ab);
++	} else {
++		ath12k_ahb_ce_irqs_disable(ab);
++		ath12k_ahb_sync_ce_irqs(ab);
++		ath12k_ahb_cancel_workqueue(ab);
++	}
++	timer_shutdown_sync(&ab->rx_replenish_retry);
++}
++
+ /*
+  * Remoteproc exclusively owns UserPD firmware, PAS, SMP2P handshakes and
+  * the shared root-Q6 lifetime.  HIF holds precisely one rproc boot ref.
+--- a/drivers/net/wireless/ath/ath12k/ahb.h
++++ b/drivers/net/wireless/ath/ath12k/ahb.h
+@@ -48,6 +48,8 @@
+ 	return (struct ath12k_ahb *)ab->drv_priv;
+ }
+ 
++void ath12k_wave7_group_ce_join(struct ath12k_base *ab);
++
+ int ath12k_ahb_register_driver(const enum ath12k_device_family device_id,
+ 			       struct ath12k_ahb_driver *driver);
+ void ath12k_ahb_unregister_driver(const enum ath12k_device_family device_id);
+--- a/drivers/net/wireless/ath/ath12k/qmi.c
++++ b/drivers/net/wireless/ath/ath12k/qmi.c
+@@ -3927,16 +3927,12 @@
+ 
+ 	ret = qmi_txn_wait(&txn, msecs_to_jiffies(ATH12K_QMI_WLANFW_TIMEOUT_MS));
+ 	if (ret < 0) {
+-		if (mode == ATH12K_FIRMWARE_MODE_OFF && ret == -ENETRESET) {
+-			ath12k_warn(ab, "WLFW service is dis-connected\n");
+-			return 0;
+-		}
+ 		ath12k_warn(ab, "qmi failed set mode request, mode: %d, err = %d\n",
+ 			    mode, ret);
+ 		goto out;
+ 	}
+ 
+-	if (resp.resp.result != QMI_RESULT_SUCCESS_V01) {
++	if (resp.resp.result != QMI_RESULT_SUCCESS_V01 || resp.resp.error) {
+ 		ath12k_warn(ab, "Mode request failed, mode: %d, result: %d err: %d\n",
+ 			    mode, resp.resp.result, resp.resp.error);
+ 		ret = -EINVAL;
+@@ -4084,17 +4080,16 @@
+ 	return ret;
+ }
+ 
+-void ath12k_qmi_firmware_stop(struct ath12k_base *ab)
++int ath12k_qmi_firmware_stop(struct ath12k_base *ab)
+ {
+ 	int ret;
+ 
+ 	clear_bit(ATH12K_FLAG_QMI_FW_READY_COMPLETE, &ab->dev_flags);
+-
+ 	ret = ath12k_qmi_wlanfw_mode_send(ab, ATH12K_FIRMWARE_MODE_OFF);
+-	if (ret < 0) {
++	if (ret < 0)
+ 		ath12k_warn(ab, "qmi failed to send wlan mode off\n");
+-		return;
+-	}
++	return ret;
++
+ }
+ 
+ int ath12k_qmi_firmware_start(struct ath12k_base *ab,
+--- a/drivers/net/wireless/ath/ath12k/qmi.h
++++ b/drivers/net/wireless/ath/ath12k/qmi.h
+@@ -717,7 +717,7 @@
+ 
+ int ath12k_qmi_firmware_start(struct ath12k_base *ab,
+ 			      u32 mode);
+-void ath12k_qmi_firmware_stop(struct ath12k_base *ab);
++int ath12k_qmi_firmware_stop(struct ath12k_base *ab);
+ void ath12k_qmi_deinit_service(struct ath12k_base *ab);
+ int ath12k_qmi_init_service(struct ath12k_base *ab);
+ void ath12k_qmi_free_resource(struct ath12k_base *ab);

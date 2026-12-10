@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
+set -euo pipefail
+# shellcheck source=scripts/physical-wireless/lib.sh
+source "$(dirname "$0")/lib.sh"
+[[ $# == 8 ]] || die "Usage: $0 RECEIPT LEASE CANDIDATE BOOT WIRED_INTERFACE ROUTER_IPV4 LAB_SSID observe|halt|tcl|sources|tcl-block|rx-gates|mlo|mlo-idle|tqm-idle"
+out=$(realpath -m "$1")
+lease=$(realpath -e "$2")
+candidate=$(realpath -e "$3")
+boot=$4 iface=$5 router=$6 ssid=$7 mode=$8
+[[ $mode == observe || $mode == halt || $mode == tcl || $mode == sources || $mode == tcl-block || $mode == rx-gates || $mode == mlo || $mode == mlo-idle || $mode == tqm-idle ]] || die "wrong mode"
+[[ $boot =~ ^[0-9a-f-]{36}$ ]] || die "invalid boot"
+if ! token "$iface" || ! ipv4 "$router" || ! token "$ssid"; then die "invalid lab target"; fi
+rg -q '^devices=(.*,)?Wave7(,.*)?$' "$lease" || die "Wave7 lease required"
+rg -q '^scope=.*stock module replacement.*group unbind/rebind' "$lease" || die "explicit group replacement lease required"
+if [[ $mode != observe ]]; then
+    rg -q '^scope=.*both host CE halts' "$lease" || die "explicit CE halt lease required"
+fi
+if [[ $mode == sources || $mode == tcl-block || $mode == rx-gates || $mode == mlo || $mode == mlo-idle || $mode == tqm-idle ]]; then
+    rg -q '^scope=.*all common UMAC host source halts' "$lease" || die "explicit all-source halt lease required"
+elif [[ $mode == tcl ]]; then
+    rg -q '^scope=.*host TCL local halt' "$lease" || die "explicit TCL halt lease required"
+fi
+if [[ $mode == tcl-block || $mode == rx-gates || $mode == mlo || $mode == mlo-idle || $mode == tqm-idle ]]; then
+    rg -q '^scope=.*TCL aggregate halt' "$lease" || die "explicit TCL aggregate halt lease required"
+fi
+if [[ $mode == rx-gates || $mode == mlo || $mode == mlo-idle || $mode == tqm-idle ]]; then
+    rg -q '^scope=.*RXDMA0 receive gate halts' "$lease" || die "explicit receive gate lease required"
+fi
+if [[ $mode == mlo ]]; then
+    rg -q '^scope=.*MLO output and input gate halts.*WBM general disable' "$lease" || die "explicit MLO halt lease required"
+fi
+if [[ $mode == mlo-idle || $mode == tqm-idle ]]; then
+    rg -q '^scope=.*MLO output and input gate halts.*normal UMAC idle request.*restore original request' "$lease" || die "explicit reversible idle request lease required"
+fi
+if [[ $mode == tqm-idle ]]; then
+    rg -q '^scope=.*TQM prefetch block.*restore TQM control' "$lease" || die "explicit reversible TQM lease required"
+fi
+[[ $(modinfo -F name "$candidate") == ath12k ]] || die "wrong candidate"
+modinfo -p "$candidate" | rg -q '^wave7_group_probe:' || die "missing lab probe parameter"
+[[ ! -e /sys/class/net/$iface/phy80211 && ! -d /sys/class/net/$iface/wireless ]] || die "wireless management route"
+route=$(ip -j route get "$router" oif "$iface")
+source_ip=$(jq -er '.[0].prefsrc' <<< "$route")
+ipv4 "$source_ip" || die "missing wired source"
+jq -e --arg iface "$iface" 'length==1 and .[0].dev==$iface' <<< "$route" >/dev/null
+mkdir -- "$out"
+printf 'incomplete\n' > "$out/status"
+cp -- "$lease" "$out/lease.txt"
+printf '%s\n' "$route" > "$out/route.json"
+sha=$(sha256sum "$candidate" | awk '{print $1}')
+printf '%s\n' "$sha" > "$out/candidate.sha256"
+scratch=$(mktemp -d "$out/.scratch.XXXXXXXX")
+trap 'rm -rf -- "$scratch"' EXIT
+cp "$candidate" "$scratch/candidate.ko"
+cp "$(dirname "$0")/wave7-stock-group-cycle-remote.sh" "$scratch/cycle.sh"
+tar -C "$scratch" -cf - candidate.ko cycle.sh |
+    ssh -b "$source_ip" -o HostName="$router" -o BatchMode=yes -o ConnectTimeout=5 wave7-openwrt "set -eu; d=\$(mktemp -d /tmp/wave7-group.XXXXXX); trap 'rm -rf -- \"\$d\"' EXIT; tar -xf - -C \"\$d\"; sh \"\$d/cycle.sh\" \"\$d/candidate.ko\" $boot $sha $ssid $mode" > "$out/cycle.txt" 2> "$out/stderr"
+rg -qx 'stock-group-cycle-restored-not-fenced' "$out/cycle.txt" || die "missing restoration receipt"
+uv run --no-project python "$(dirname "$0")/wave7-stock-group-verify.py" "$out/cycle.txt" "$mode" > "$out/qualification.txt"
+printf 'stock-group-cycle-restored-not-fenced\n' > "$out/status"

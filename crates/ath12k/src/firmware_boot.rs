@@ -77,6 +77,29 @@ pub enum Phase {
     Lost,
 }
 
+/// Correlated acknowledgement of WLAN OFF for one original service.
+/// Retain it when closing the QMI lane. It is not a DMA fence or
+/// a guarantee that the hardware is still powered.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Off {
+    origin: Identity,
+    chip: ce_hw::Chip,
+}
+
+impl Off {
+    /// Original acknowledged service and physical boot.
+    #[must_use]
+    pub const fn identity(self) -> Identity {
+        self.origin
+    }
+
+    /// Physical chip that acknowledged the request.
+    #[must_use]
+    pub const fn chip(self) -> ce_hw::Chip {
+        self.chip
+    }
+}
+
 /// Whether calibration data must be transferred before starting firmware.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Calibration {
@@ -381,6 +404,20 @@ impl<B: AsRef<[u8]>> Boot<B> {
     #[must_use = "match platform resources to the firmware boot policy"]
     pub const fn policy(&self) -> Policy {
         self.policy
+    }
+
+    /// Obtain the original OFF acknowledgement before closing the lane.
+    /// A prepared, rejected, timed-out or lost command cannot issue it.
+    #[must_use]
+    pub const fn off(&self) -> Option<Off> {
+        if matches!(self.phase, Phase::Stopped) {
+            Some(Off {
+                origin: self.identity(),
+                chip: self.policy.chip,
+            })
+        } else {
+            None
+        }
     }
 
     /// Whether a retained file still needs acknowledged segments.
