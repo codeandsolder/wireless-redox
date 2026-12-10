@@ -5,6 +5,8 @@
 //! address translation, engine idle, or interconnect isolation.
 
 use super::{device, observation::Error};
+
+pub mod rxdma;
 use crate::{
     srng_hw::{DmaRegion, ReadError, Readback, Register},
     transport::BootIdentity,
@@ -21,23 +23,37 @@ pub struct Ring {
     pub writeback: u64,
 }
 
-impl Ring {
+/// Descriptor geometry independent of whether the local cursor registers
+/// have been identified. No cursor values are invented for such endpoints.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DescriptorGeometry {
+    /// Raw descriptor base low word.
+    pub base_lsb: u32,
+    /// Raw base high and ring size word.
+    pub base_msb: u32,
+    /// Raw local ring control word.
+    pub misc: u32,
+    /// Local DMA pointer writeback address.
+    pub writeback: u64,
+}
+
+impl DescriptorGeometry {
     /// Decode the 40-bit descriptor address.
     #[must_use]
     pub const fn address(self) -> u64 {
-        (self.base_lsb as u64) | (((self.state.base_msb & 0xff) as u64) << 32)
+        (self.base_lsb as u64) | (((self.base_msb & 0xff) as u64) << 32)
     }
 
     /// The programmed ring size in 32-bit words.
     #[must_use]
     pub const fn words(self) -> u32 {
-        (self.state.base_msb >> 8) & 0xffff
+        (self.base_msb >> 8) & 0xffff
     }
 
     /// A disabled ring can still name an allocation.
     #[must_use]
     pub const fn configured(self) -> bool {
-        self.address() != 0 || self.words() != 0 || self.writeback != 0 || self.state.enabled()
+        self.address() != 0 || self.words() != 0 || self.writeback != 0 || self.misc & 0x40 != 0
     }
 
     /// Decode a programmed extent, including disabled rings.
@@ -63,6 +79,44 @@ impl Ring {
     }
 }
 
+impl Ring {
+    /// Retain the complete descriptor geometry without interpreting cursors.
+    #[must_use]
+    pub const fn geometry(self) -> DescriptorGeometry {
+        DescriptorGeometry {
+            base_lsb: self.base_lsb,
+            base_msb: self.state.base_msb,
+            misc: self.state.misc,
+            writeback: self.writeback,
+        }
+    }
+
+    /// Decode the 40-bit descriptor address.
+    #[must_use]
+    pub const fn address(self) -> u64 {
+        self.geometry().address()
+    }
+
+    /// Programmed descriptor words.
+    #[must_use]
+    pub const fn words(self) -> u32 {
+        self.geometry().words()
+    }
+
+    /// Whether this ring still names storage.
+    #[must_use]
+    pub const fn configured(self) -> bool {
+        self.geometry().configured()
+    }
+
+    /// Decode the programmed extent, even if disabled.
+    /// # Errors
+    /// Invalid or incomplete geometry.
+    pub const fn extent(self) -> Result<Option<DmaRegion>, TopologyError> {
+        self.geometry().extent()
+    }
+}
+
 pub(super) fn word<E>(
     read: &mut impl FnMut(Register) -> Result<u32, E>,
     offset: u32,
@@ -75,28 +129,41 @@ pub(super) fn word<E>(
     Ok(value)
 }
 
+fn read_geometry<E>(
+    read: &mut impl FnMut(u32) -> Result<u32, E>,
+    base: u32,
+    writeback: u32,
+) -> Result<DescriptorGeometry, E> {
+    Ok(DescriptorGeometry {
+        base_lsb: read(base)?,
+        base_msb: read(base + 4)?,
+        misc: read(base + 0x10)?,
+        writeback: address(read, writeback)?,
+    })
+}
+
 pub(super) fn read_ring<E>(
     read: &mut impl FnMut(Register) -> Result<u32, E>,
     base: u32,
     head: u32,
     writeback: u32,
 ) -> Result<Ring, Error<E>> {
-    let state = Readback {
-        base_msb: word(read, base + 4)?,
-        misc: word(read, base + 0x10)?,
-        head: word(read, head)?,
-        tail: word(read, head + 4)?,
-    };
+    let mut read = |offset| word(read, offset);
+    let geometry = read_geometry(&mut read, base, writeback)?;
     Ok(Ring {
-        base_lsb: word(read, base)?,
-        state,
-        writeback: u64::from(word(read, writeback)?)
-            | (u64::from(word(read, writeback + 4)?) << 32),
+        base_lsb: geometry.base_lsb,
+        state: Readback {
+            base_msb: geometry.base_msb,
+            misc: geometry.misc,
+            head: read(head)?,
+            tail: read(head + 4)?,
+        },
+        writeback: geometry.writeback,
     })
 }
 
 fn local_extents<const N: usize>(
-    rings: &[Ring; N],
+    rings: &[DescriptorGeometry; N],
 ) -> Result<[Option<DmaRegion>; N], TopologyError> {
     let mut extents = [None; N];
     for (extent, ring) in extents.iter_mut().zip(rings) {
@@ -163,6 +230,15 @@ impl Topology {
         sampled: [BootIdentity; 2],
         rings: [&[Ring; 4]; 2],
     ) -> Result<Self, TopologyError> {
+        let geometry = rings.map(|rings| rings.map(Ring::geometry));
+        Self::correlate_geometry(boots, sampled, [&geometry[0], &geometry[1]])
+    }
+
+    fn correlate_geometry(
+        boots: [BootIdentity; 2],
+        sampled: [BootIdentity; 2],
+        rings: [&[DescriptorGeometry; 4]; 2],
+    ) -> Result<Self, TopologyError> {
         if boots != sampled || boots[0].device == boots[1].device {
             return Err(TopologyError::Foreign);
         }
@@ -216,11 +292,8 @@ impl PeerRoute {
     }
 }
 
-fn address<E>(
-    read: &mut impl FnMut(Register) -> Result<u32, E>,
-    low: u32,
-) -> Result<u64, Error<E>> {
-    Ok(u64::from(word(read, low)?) | (u64::from(word(read, low + 4)?) << 32))
+fn address<E>(read: &mut impl FnMut(u32) -> Result<u32, E>, low: u32) -> Result<u64, E> {
+    Ok(u64::from(read(low)?) | (u64::from(read(low + 4)?) << 32))
 }
 
 /// Local endpoint progress, sampled independently of WBM global activity.
@@ -253,18 +326,15 @@ impl EndpointProgress {
         self.status >> 16
     }
 
-    pub(super) fn geometry_valid(self, ring: Ring) -> bool {
+    const fn descriptor_valid(self, geometry: DescriptorGeometry) -> bool {
         if !self.route.valid() {
             return false;
         }
-        if !ring.configured() {
-            return self.id == 0
-                && self.status == 0
-                && ring.state.head == 0
-                && ring.state.tail == 0;
+        if !geometry.configured() {
+            return self.id == 0 && self.status == 0 && self.route.pointer_read == 0;
         }
         let stride = self.stride();
-        let size = ring.words();
+        let size = geometry.words();
         self.route.doorbell != 0
             && self.route.pointer_read != 0
             && stride != 0
@@ -273,9 +343,18 @@ impl EndpointProgress {
             && self.valid_words().is_multiple_of(stride)
             && self.available_words().is_multiple_of(stride)
             && self.valid_words() + self.available_words() <= size - stride
-            && [ring.state.head, ring.state.tail]
-                .into_iter()
-                .all(|cursor| cursor < size && cursor.is_multiple_of(stride))
+    }
+
+    pub(super) fn geometry_valid(self, ring: Ring) -> bool {
+        if !self.descriptor_valid(ring.geometry()) {
+            return false;
+        }
+        if !ring.configured() {
+            return ring.state.head == 0 && ring.state.tail == 0;
+        }
+        [ring.state.head, ring.state.tail]
+            .into_iter()
+            .all(|cursor| cursor < ring.words() && cursor.is_multiple_of(self.stride()))
     }
 
     pub(super) const fn empty(self, ring: Ring) -> bool {
@@ -302,7 +381,24 @@ impl Topology {
                 validate_endpoint(*ring, *endpoint)?;
             }
         }
-        for (direction, links) in topology.links.iter().enumerate() {
+        let geometry = rings.map(|rings| rings.map(Ring::geometry));
+        topology.validate_routes([&geometry[0], &geometry[1]], endpoints)?;
+        Ok(topology)
+    }
+
+    fn validate_routes(
+        &self,
+        rings: [&[DescriptorGeometry; 4]; 2],
+        endpoints: [&[EndpointProgress; 4]; 2],
+    ) -> Result<(), TopologyError> {
+        for (rings, endpoints) in rings.into_iter().zip(endpoints) {
+            for (geometry, endpoint) in rings.iter().zip(endpoints) {
+                if !endpoint.descriptor_valid(*geometry) {
+                    return Err(TopologyError::Geometry);
+                }
+            }
+        }
+        for (direction, links) in self.links.iter().enumerate() {
             for link in links.iter().flatten() {
                 let output = &endpoints[direction][link.output + 2];
                 let input = &endpoints[1 - direction][link.input];
@@ -314,7 +410,7 @@ impl Topology {
                 }
             }
         }
-        Ok(topology)
+        Ok(())
     }
 
     /// Check queue occupancy and paired cursor equality, not engine idle.
@@ -338,18 +434,25 @@ impl Topology {
     }
 }
 
-pub(super) fn read_endpoint<E>(
-    read: &mut impl FnMut(Register) -> Result<u32, E>,
+fn read_endpoint_words<E>(
+    read: &mut impl FnMut(u32) -> Result<u32, E>,
     base: u32,
-) -> Result<EndpointProgress, Error<E>> {
+) -> Result<EndpointProgress, E> {
     Ok(EndpointProgress {
-        id: word(read, base + 8)?,
-        status: word(read, base + 0xc)?,
+        id: read(base + 8)?,
+        status: read(base + 0xc)?,
         route: PeerRoute {
             doorbell: address(read, base + 0x7c)?,
             pointer_read: address(read, base + 0x84)?,
         },
     })
+}
+
+pub(super) fn read_endpoint<E>(
+    read: &mut impl FnMut(Register) -> Result<u32, E>,
+    base: u32,
+) -> Result<EndpointProgress, Error<E>> {
+    read_endpoint_words(&mut |offset| word(read, offset), base)
 }
 
 /// Original firmware-owned peer SRNGs of one powered radio.
@@ -391,7 +494,7 @@ impl<const N: usize> Inventory<N> {
     /// # Errors
     /// Malformed or overlapping local extents and invalid pointer routes.
     pub fn validate_local(&self) -> Result<(), TopologyError> {
-        local_extents(&self.rings)?;
+        local_extents(&self.rings.map(Ring::geometry))?;
         for (ring, endpoint) in self.rings.iter().zip(&self.endpoints) {
             validate_endpoint(*ring, *endpoint)?;
         }
