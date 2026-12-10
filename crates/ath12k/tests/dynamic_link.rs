@@ -322,7 +322,7 @@ fn query_completion_cannot_be_rebound_or_reused_without_ingress_fence() -> Test 
         binding: routes[0],
         address: MldAddress::Peer,
     };
-    let mut slot = QuerySlot::default();
+    let mut slot = QuerySlot::new(routes[0].vif.radio);
     let mut out = [0xaa; 20];
     assert_eq!(
         slot.begin(query, &routes[..0], &a, &mut out),
@@ -338,9 +338,12 @@ fn query_completion_cannot_be_rebound_or_reused_without_ingress_fence() -> Test 
         Err(Error::Identity)
     );
     assert_eq!(out, [0xaa; 20]);
-    checked(slot.begin(query, &routes, &a, &mut out))?;
+    let ticket = checked(slot.begin(query, &routes, &a, &mut out))?.ticket;
     assert_eq!(slot.begin(query, &routes, &a, &mut out), Err(Error::Busy));
     let r = checked(parse_report(&REPORT))?;
+    assert!(matches!(slot.complete(routes[0], &a, r), Err(Error::State)));
+    checked(slot.validate_publication(ticket, routes[0], &a))?;
+    checked(slot.published(ticket))?;
     let mut foreign = routes[0];
     foreign.vif.radio.boot.generation = nz(9);
     assert!(matches!(
@@ -370,13 +373,15 @@ fn query_completion_cannot_be_rebound_or_reused_without_ingress_fence() -> Test 
     assert_eq!(a.live_mask(), 3);
     assert!(matches!(slot.complete(routes[0], &a, r), Err(Error::State)));
     assert_eq!(slot.begin(query, &routes, &a, &mut out), Err(Error::Busy));
-    slot.ingress_fenced();
-    checked(slot.begin(query, &routes, &a, &mut out))?;
-    slot.abandon();
+    checked(slot.ingress_fenced(ticket))?;
+    let ticket = checked(slot.begin(query, &routes, &a, &mut out))?.ticket;
+    checked(slot.abandon(ticket))?;
     assert_eq!(slot.begin(query, &routes, &a, &mut out), Err(Error::Busy));
     assert!(matches!(slot.complete(routes[0], &a, r), Err(Error::State)));
-    slot.ingress_fenced();
-    checked(slot.begin(query, &routes, &a, &mut out))?;
+    checked(slot.ingress_fenced(ticket))?;
+    let ticket = checked(slot.begin(query, &routes, &a, &mut out))?.ticket;
+    checked(slot.validate_publication(ticket, routes[0], &a))?;
+    checked(slot.published(ticket))?;
     let mut failure = REPORT;
     failure[8] = 3;
     let failed = checked(slot.complete(routes[0], &a, checked(parse_report(&failure[..28]))?))?;
@@ -387,13 +392,77 @@ fn query_completion_cannot_be_rebound_or_reused_without_ingress_fence() -> Test 
 }
 
 #[test]
+fn only_original_published_query_can_consume_response_and_retire() -> Test {
+    let (a, routes) = fixture(100)?;
+    let q = Query {
+        binding: routes[0],
+        address: MldAddress::Peer,
+    };
+    let other = Query {
+        binding: routes[1],
+        address: MldAddress::Peer,
+    };
+    let mut slot = QuerySlot::new(routes[0].vif.radio);
+    let mut out = [0xaa; 20];
+    assert_eq!(
+        slot.begin(other, &routes, &a, &mut out),
+        Err(Error::Identity)
+    );
+    assert_eq!(out, [0xaa; 20]);
+
+    let first = checked(slot.begin(q, &routes, &a, &mut out))?;
+    assert_eq!(first.bytes, 20);
+    assert_eq!(first.ticket.query(), q);
+    let r = checked(parse_report(&REPORT))?;
+    assert!(matches!(slot.complete(routes[0], &a, r), Err(Error::State)));
+    assert_eq!(slot.ingress_fenced(first.ticket), Err(Error::State));
+    checked(slot.cancel_unpublished(first.ticket))?;
+
+    let second = checked(slot.begin(q, &routes, &a, &mut out))?.ticket;
+    assert_ne!(first.ticket, second);
+    assert_eq!(slot.published(first.ticket), Err(Error::State));
+    assert_eq!(slot.cancel_unpublished(first.ticket), Err(Error::State));
+    assert_eq!(slot.abandon(first.ticket), Err(Error::State));
+    assert_eq!(
+        slot.validate_publication(second, routes[1], &a),
+        Err(Error::Identity)
+    );
+    let mut replaced = routes[0];
+    replaced.vif.incarnation = nz(90);
+    assert_eq!(
+        slot.validate_publication(second, replaced, &a),
+        Err(Error::Identity)
+    );
+    checked(slot.validate_publication(second, routes[0], &a))?;
+    checked(slot.published(second))?;
+    assert_eq!(slot.cancel_unpublished(second), Err(Error::State));
+    assert_eq!(slot.published(second), Err(Error::State));
+    let completed = checked(slot.complete(routes[0], &a, r))?;
+    assert_eq!(completed.ticket(), second);
+    assert_eq!(slot.ingress_fenced(first.ticket), Err(Error::State));
+    assert_eq!(slot.begin(q, &routes, &a, &mut out), Err(Error::Busy));
+    checked(slot.ingress_fenced(second))?;
+
+    // Ambiguous doorbell failure is not proof of non-publication.
+    let third = checked(slot.begin(q, &routes, &a, &mut out))?.ticket;
+    checked(slot.abandon(third))?;
+    assert_eq!(slot.cancel_unpublished(third), Err(Error::State));
+    assert!(matches!(slot.complete(routes[0], &a, r), Err(Error::State)));
+    assert_eq!(slot.ingress_fenced(second), Err(Error::State));
+    checked(slot.ingress_fenced(third))?;
+    let fourth = checked(slot.begin(q, &routes, &a, &mut out))?.ticket;
+    checked(slot.cancel_unpublished(fourth))?;
+    Ok(())
+}
+
+#[test]
 fn asynchronous_query_retains_original_routes_across_inventory_updates() -> Test {
     let (a, original) = fixture(100)?;
     let q = Query {
         binding: original[0],
         address: MldAddress::Peer,
     };
-    let mut slot = QuerySlot::default();
+    let mut slot = QuerySlot::new(original[0].vif.radio);
     let mut out = [0xaa; 20];
     let mut inventory = original;
     // Two IEEE links must not resolve to one identical VIF incarnation.
@@ -405,7 +474,9 @@ fn asynchronous_query_retains_original_routes_across_inventory_updates() -> Test
     assert_eq!(out, [0xaa; 20]);
 
     inventory = original;
-    checked(slot.begin(q, &inventory, &a, &mut out))?;
+    let ticket = checked(slot.begin(q, &inventory, &a, &mut out))?.ticket;
+    checked(slot.validate_publication(ticket, inventory[0], &a))?;
+    checked(slot.published(ticket))?;
     // The owner can refresh/reuse its scratch inventory while firmware is
     // responding; the pending query must still name the original routes.
     inventory[1].vif.incarnation = nz(99);
@@ -414,8 +485,10 @@ fn asynchronous_query_retains_original_routes_across_inventory_updates() -> Test
     assert_eq!(completed.observe(inventory[1], &a), Err(Error::Identity));
     assert_eq!(checked(completed.observe(original[1], &a))?, r.link(1));
 
-    slot.ingress_fenced();
-    checked(slot.begin(q, &inventory, &a, &mut out))?;
+    checked(slot.ingress_fenced(ticket))?;
+    let ticket = checked(slot.begin(q, &inventory, &a, &mut out))?.ticket;
+    checked(slot.validate_publication(ticket, inventory[0], &a))?;
+    checked(slot.published(ticket))?;
     let completed = checked(slot.complete(inventory[0], &a, r))?;
     assert_eq!(completed.observe(original[1], &a), Err(Error::Identity));
     assert_eq!(checked(completed.observe(inventory[1], &a))?, r.link(1));
@@ -430,9 +503,11 @@ fn query_can_correlate_reused_numeric_vdev_across_distinct_radios() -> Test {
         binding: routes[0],
         address: MldAddress::Peer,
     };
-    let mut slot = QuerySlot::default();
+    let mut slot = QuerySlot::new(routes[0].vif.radio);
     let mut out = [0; 20];
-    checked(slot.begin(q, &routes, &a, &mut out))?;
+    let ticket = checked(slot.begin(q, &routes, &a, &mut out))?.ticket;
+    checked(slot.validate_publication(ticket, routes[0], &a))?;
+    checked(slot.published(ticket))?;
     let mut bytes = REPORT;
     bytes[48] = 7; // second entry uses the same numeric VDEV
     let r = checked(parse_report(&bytes))?;
@@ -452,13 +527,15 @@ fn empty_and_extended_reports_are_not_synthetic_hardware_state() -> Test {
         binding: routes[0],
         address: MldAddress::Peer,
     };
-    let mut slot = QuerySlot::default();
+    let mut slot = QuerySlot::new(routes[0].vif.radio);
     let mut empty = REPORT[..32].to_vec();
     empty[28..32].fill(0);
     let r = checked(parse_report(&empty))?;
     assert_eq!(r.status, 0);
     let mut out = [0; 20];
-    checked(slot.begin(q, &routes, &a, &mut out))?;
+    let ticket = checked(slot.begin(q, &routes, &a, &mut out))?.ticket;
+    checked(slot.validate_publication(ticket, routes[0], &a))?;
+    checked(slot.published(ticket))?;
     let completed = checked(slot.complete(routes[0], &a, r))?;
     assert_eq!(checked(completed.observe(routes[0], &a))?, None);
     assert_eq!(checked(completed.observe(routes[1], &a))?, None);

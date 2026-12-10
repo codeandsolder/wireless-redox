@@ -1,0 +1,74 @@
+# Dynamic link removal: native integration checkpoint (#237)
+
+## Software ownership contract (2026-12-10)
+
+Base: 45e2c335765e4a2bf1843f1d85651c11d22c5eea. The wire evidence in
+237-ath12k-implementation.md remains applicable. This checkpoint supersedes
+its borrowed-route query ownership description.
+
+Keep one QuerySlot per original radio's serialized WMI response ingress
+lifetime, not per VIF or association. The slot owns a bounded snapshot of
+the original VIF and IEEE link incarnations, indexed by IEEE link number.
+The common original MLD is retained in the ticket. Identical VIF routes
+cannot alias two IEEE links; identical numeric VDEV IDs on different
+firmware/radio identities are independent. Inventory scratch storage may
+be reused while the operation is pending.
+
+* begin: encode the command and reserve the exact original ticket.
+* validate_publication: revalidate the live query binding while holding
+  the owner serialization across CE publication and phase commitment.
+* published: commit actual CE publication under that serialization before
+  allowing response consumption. A prepared command cannot consume a
+  report. The host serial is not echoed by firmware.
+* cancel_unpublished: only with proof that no command was exposed.
+* complete: exact published ingress identity and echoed VDEV/MLD, even
+  for a firmware error report. Keep the route draining after completion.
+* abandon: timeout or ambiguous publication, retaining the original
+  route until drained.
+* ingress_fenced: release only the matching draining ticket after real
+  response-route quiescence. It does not perform that quiescence.
+
+The Completed observation borrows the retained snapshot; its lifetime
+prevents mutable reuse of the slot while interpreting original reports.
+Neither missing/inactive report entries nor zero TBTT counts prove link
+absence, peer retirement or DMA cessation.
+
+## Integration and qualification requirements
+
+The production transport/CE owner must carry the ticket from reservation
+through actual descriptor publication and serialized response processing.
+An asynchronous WMI event needs its original boot/radio/VIF resolution,
+not a new lookup solely by numeric VDEV. Management RX removal metadata
+must be decoded from the validated original WMI payload before losing the
+enclosing TLV extent; the MPDU by itself does not contain this metadata.
+Resolve hardware link IDs independently of IEEE link IDs.
+
+No dedicated removal/query service bit was identified in the retained
+QSDK wmi_services.h. Generic MLO, TID-to-link mapping, per-link statistics
+and MLO TSF-sync bits are not proof that this feature works. Preserve
+the production role admission gate until positive physical evidence.
+
+The shared reconfiguration authority remains responsible for complete
+announcements, deadlines, migration and TTLM consistency. A single
+firmware notice is not an authoritative announcement snapshot. Coordinate
+clock calibration with #224 and peer migration/ownership with #217.
+Physical fence and actual hardware-absence receipts remain independent.
+
+Native Wave7 baseline #311 is a publication prerequisite. Do not claim
+physical acceptance from codecs, stock evidence or hosted tests.
+Remaining physical acceptance: real supported MLO role, cross-radio
+original identity, command/report and management countdown capture,
+QTimer/TSF reference calibration, migration/TTLM interaction, delayed
+and duplicate ingress, verified resource retirement.
+
+## Validation
+
+Eleven focused behavioral tests passed on Asus using pinned nightly and
+managed sccache, offline/locked. New coverage includes inventory scratch
+reuse, distinct-radio numeric VDEV reuse, stale reservation and fence
+tickets, prepublication response rejection, proven cancellation and
+ambiguous publication. No hardware leased or modified.
+
+Retained QSDK evidence is under
+/home/jan/build/wireless-redox/quality/qualification-20261205-genl/dynamic-link-20261207
+and the service declarations under the sibling twt-abi-339 directory.

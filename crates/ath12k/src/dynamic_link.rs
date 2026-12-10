@@ -6,7 +6,7 @@
 //! Firmware support and timing semantics require separate live qualification.
 
 use crate::{
-    transport::VifTarget,
+    transport::{Radio, VifTarget},
     wmi::{Message, MessageId, Tag, Tlvs},
 };
 use core::num::NonZeroU64;
@@ -35,8 +35,10 @@ pub enum Error {
     Geometry,
     /// Outstanding operation or required ingress fence.
     Busy,
-    /// No matching outstanding query.
+    /// No matching outstanding query or wrong publication phase.
     State,
+    /// Original query serial space is exhausted.
+    Exhausted,
 }
 
 /// Exact original firmware route resolved by the owning inventory, alongside
@@ -388,12 +390,18 @@ impl Report {
 /// preventing an old response from being attached to a replacement link.
 #[derive(Debug)]
 pub struct Completed<'a> {
-    query: Query,
+    ticket: Ticket,
     routes: &'a [Option<Route>; LINK_COUNT],
     report: Report,
 }
 
 impl Completed<'_> {
+    /// Exact completed query; its response route still requires drain.
+    #[must_use]
+    pub const fn ticket(&self) -> Ticket {
+        self.ticket
+    }
+
     /// Original report, including status and uninterpreted hardware mode.
     #[must_use = "inspect the original firmware observation"]
     pub const fn report(&self) -> &Report {
@@ -411,9 +419,9 @@ impl Completed<'_> {
         current: Binding,
         authority: &Authority,
     ) -> Result<Option<LinkInfo>, Error> {
-        self.query.binding.retained(authority)?;
+        self.ticket.query.binding.retained(authority)?;
         current.retained(authority)?;
-        if current.link.mld != self.query.binding.link.mld
+        if current.link.mld != self.ticket.query.binding.link.mld
             || self
                 .routes
                 .get(usize::from(current.link.number))
@@ -450,38 +458,89 @@ impl From<Binding> for Route {
     }
 }
 
-/// Single outstanding query on the serialized ingress route.
+/// Original host reservation, independent of the unnumbered firmware response.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Ticket {
+    query: Query,
+    serial: NonZeroU64,
+}
+
+impl Ticket {
+    /// Original query binding and address.
+    #[must_use]
+    pub const fn query(self) -> Query {
+        self.query
+    }
+}
+
+/// Encoded command extent and exact prepublication reservation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[must_use = "publish, cancel or abandon this original reservation"]
+pub struct Prepared {
+    /// Encoded WMI payload length.
+    pub bytes: usize,
+    /// Exact original host reservation.
+    pub ticket: Ticket,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Phase {
+    Idle,
+    Prepared(Ticket),
+    Published(Ticket),
+    Draining(Ticket),
+}
+
+/// Single outstanding query on one original radio's serialized WMI ingress.
 ///
 /// Since firmware echoes no request serial, the owner must fence/drain ingress
 /// before reuse after either a response or an ambiguous publication/timeout.
 /// This owner retains a compact snapshot of the original routes, independently
 /// of mutable inventory storage. A completed observation borrows that snapshot
 /// until consumed; it cannot outlive or race reuse of the slot.
-#[derive(Debug, Default)]
+///
+/// Keep exactly one slot for the original radio's entire ingress lifetime.
+/// A host serial is not a firmware correlation field or a physical fence.
+#[derive(Debug)]
 pub struct QuerySlot {
-    pending: Option<Query>,
+    radio: Radio,
+    phase: Phase,
+    serial: u64,
     routes: [Option<Route>; LINK_COUNT],
-    draining: bool,
 }
 
 impl QuerySlot {
+    /// Initialize private query state for the original radio's WMI ingress.
+    #[must_use]
+    pub const fn new(radio: Radio) -> Self {
+        Self {
+            radio,
+            phase: Phase::Idle,
+            serial: 0,
+            routes: [None; LINK_COUNT],
+        }
+    }
+
     /// Encode and reserve a new query before publishing it. The owner
     /// supplies the immutable original resolved route inventory for the
     /// links whose observations it intends to consume.
     ///
     /// # Errors
-    /// Busy slot, duplicate or invalid binding or output.
+    /// Busy slot, duplicate or invalid binding, output or serial exhaustion.
     pub fn begin(
         &mut self,
         query: Query,
         routes: &[Binding],
         authority: &Authority,
         out: &mut [u8],
-    ) -> Result<usize, Error> {
-        if self.pending.is_some() || self.draining {
+    ) -> Result<Prepared, Error> {
+        if self.phase != Phase::Idle {
             return Err(Error::Busy);
         }
-        if !routes.contains(&query.binding) || routes.len() > LINK_COUNT {
+        if query.binding.vif.radio != self.radio
+            || !routes.contains(&query.binding)
+            || routes.len() > LINK_COUNT
+        {
             return Err(Error::Identity);
         }
         let mut seen = 0u16;
@@ -496,27 +555,83 @@ impl QuerySlot {
             }
             seen |= bit;
         }
-        let size = query.encode(authority, out)?;
+        let serial = self
+            .serial
+            .checked_add(1)
+            .and_then(NonZeroU64::new)
+            .ok_or(Error::Exhausted)?;
+        let bytes = query.encode(authority, out)?;
         self.routes.fill(None);
         for route in routes {
             self.routes[usize::from(route.link.number)] = Some(Route::from(*route));
         }
-        self.pending = Some(query);
-        Ok(size)
+        let ticket = Ticket { query, serial };
+        self.serial = serial.get();
+        self.phase = Phase::Prepared(ticket);
+        Ok(Prepared { bytes, ticket })
     }
 
-    /// Accept only a response correlated to the original ingress binding,
-    /// VDEV and MLD. Both success and failure require drain before reuse.
+    /// Revalidate the original live route at the actual publication boundary.
+    /// The caller serializes this check, CE publication and phase commitment
+    /// with all original route and association owners.
     ///
     /// # Errors
-    /// No pending request or stale/mismatched response.
+    /// Stale ticket, replaced binding or closed link.
+    pub fn validate_publication(
+        &self,
+        ticket: Ticket,
+        current: Binding,
+        authority: &Authority,
+    ) -> Result<(), Error> {
+        if self.phase != Phase::Prepared(ticket) {
+            return Err(Error::State);
+        }
+        if ticket.query.binding != current {
+            return Err(Error::Identity);
+        }
+        current.live(authority)?;
+        Ok(())
+    }
+
+    /// Commit actual command publication after the validated CE doorbell.
+    ///
+    /// # Errors
+    /// Ticket does not identify the original prepared command.
+    pub fn published(&mut self, ticket: Ticket) -> Result<(), Error> {
+        if self.phase != Phase::Prepared(ticket) {
+            return Err(Error::State);
+        }
+        self.phase = Phase::Published(ticket);
+        Ok(())
+    }
+
+    /// Cancel only a command proved never published to firmware.
+    ///
+    /// # Errors
+    /// Ticket does not identify the original prepared command.
+    pub fn cancel_unpublished(&mut self, ticket: Ticket) -> Result<(), Error> {
+        if self.phase != Phase::Prepared(ticket) {
+            return Err(Error::State);
+        }
+        self.clear();
+        Ok(())
+    }
+
+    /// Accept only a response correlated to the original *published* ingress
+    /// binding, VDEV and MLD. Both success and failure require drain before reuse.
+    ///
+    /// # Errors
+    /// No published request or stale/mismatched response.
     pub fn complete(
         &mut self,
         ingress: Binding,
         authority: &Authority,
         report: Report,
     ) -> Result<Completed<'_>, Error> {
-        let query = self.pending.ok_or(Error::State)?;
+        let Phase::Published(ticket) = self.phase else {
+            return Err(Error::State);
+        };
+        let query = ticket.query;
         query.binding.retained(authority)?;
         if ingress != query.binding
             || report.vdev != query.binding.vif.vdev
@@ -524,28 +639,43 @@ impl QuerySlot {
         {
             return Err(Error::Identity);
         }
-        self.pending = None;
-        self.draining = true;
+        self.phase = Phase::Draining(ticket);
         Ok(Completed {
-            query,
+            ticket,
             routes: &self.routes,
             report,
         })
     }
 
-    /// Abandon a possibly published request; do not make its identity reusable.
-    pub const fn abandon(&mut self) {
-        if self.pending.take().is_some() {
-            self.draining = true;
+    /// Abandon a possibly published request, including ambiguous publication.
+    /// Do not make its identity reusable until the exact route is fenced.
+    ///
+    /// # Errors
+    /// Ticket does not identify the original outstanding command.
+    pub fn abandon(&mut self, ticket: Ticket) -> Result<(), Error> {
+        if self.phase != Phase::Prepared(ticket) && self.phase != Phase::Published(ticket) {
+            return Err(Error::State);
         }
+        self.phase = Phase::Draining(ticket);
+        Ok(())
     }
 
     /// Release only after the owner has actually fenced the response route
-    /// (or proved the reserved command was never published). Not a fence itself.
-    pub fn ingress_fenced(&mut self) {
-        self.pending = None;
+    /// for the exact draining query. This method is not itself a fence.
+    ///
+    /// # Errors
+    /// Stale ticket or a request that has not entered the drain phase.
+    pub fn ingress_fenced(&mut self, ticket: Ticket) -> Result<(), Error> {
+        if self.phase != Phase::Draining(ticket) {
+            return Err(Error::State);
+        }
+        self.clear();
+        Ok(())
+    }
+
+    fn clear(&mut self) {
         self.routes.fill(None);
-        self.draining = false;
+        self.phase = Phase::Idle;
     }
 }
 
