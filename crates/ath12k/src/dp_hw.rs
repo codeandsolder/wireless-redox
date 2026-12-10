@@ -11,6 +11,7 @@ pub mod observation;
 pub mod peer;
 pub mod rx_gate;
 pub mod tcl_halt;
+pub mod tqm;
 pub mod wbm;
 
 use crate::{

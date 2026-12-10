@@ -903,6 +903,17 @@ impl Mapping {
         Ok(observed)
     }
 
+    /// Observe the firmware-established TQM prefetch gate through host MMIO.
+    pub(super) fn observe_tqm_prefetch(&self) -> Result<dp_hw::tqm::Observation> {
+        let chip = self.verify_fixed_windows()?;
+        let observed = dp_hw::tqm::Observation::read(self.boot, chip, |register| {
+            self.read_register(register)
+        })
+        .map_err(peer_observation_error)?;
+        self.verify_fixed_windows()?;
+        Ok(observed)
+    }
+
     /// Read the original firmware-owned REO MLO inputs.
     pub(super) fn observe_reo_inputs(&self) -> Result<dp_hw::peer::Inventory<2>> {
         self.verify_fixed_windows()?;

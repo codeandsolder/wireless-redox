@@ -313,6 +313,24 @@ mod linux {
         })
     }
 
+    /// Sample both prefetch gates under the original powered group locks.
+    /// Can be called before OFF to establish the hold, then after OFF to
+    /// recheck it. This is separate from the independent fabric fence.
+    pub(crate) fn observe_group_tqm_prefetch(
+        owners: [&Owner; 2],
+        firmware: [&UserPd; 2],
+    ) -> Result<[dp_hw::tqm::Observation; 2]> {
+        validate_group(firmware[0], firmware[1])?;
+        for (owner, member) in owners.into_iter().zip(firmware) {
+            validate_powered_member(owner, member)?;
+        }
+        firmware[0].with_powered_group(firmware[1], || {
+            let first = owners[0].with(|armed| armed.fixed_mapping()?.observe_tqm_prefetch())?;
+            let second = owners[1].with(|armed| armed.fixed_mapping()?.observe_tqm_prefetch())?;
+            Ok([first, second])
+        })
+    }
+
     /// Preserve original REO MLO input routes even if the corresponding
     /// remote RXDMA producers have not yet been resolved.
     pub(crate) fn observe_powered_reo_inputs(
