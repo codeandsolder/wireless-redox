@@ -272,6 +272,7 @@ enum Step {
     Poll,
     Stop,
     Fence,
+    ReleaseAll,
     Drop,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -286,6 +287,7 @@ enum Fault {
     Poll,
     Stop,
     Fence,
+    ReleaseAll,
 }
 #[derive(Debug)]
 struct Trace {
@@ -388,6 +390,10 @@ impl Backend for Fake {
     fn fenced(&mut self) -> Result<bool, Fault> {
         self.act(Step::Fence, Fault::Fence)?;
         Ok(self.trace.borrow().fenced)
+    }
+    fn release_all(&mut self) -> Result<(), Fault> {
+        assert!(self.trace.borrow().fenced);
+        self.act(Step::ReleaseAll, Fault::ReleaseAll)
     }
 }
 type Packet = &'static str;
@@ -503,12 +509,18 @@ fn allocation_exhaustion_detach_and_stale_vp_reuse() -> Result<(), String> {
         Err(OperationError::Local(Error::Identity))
     );
     let mut owner = Some(owner);
-    assert_eq!(Owner::retire(&mut owner).err(), Some(Error::Phase));
+    assert_eq!(
+        Owner::retire(&mut owner).err(),
+        Some(OperationError::Local(Error::Phase))
+    );
     let current = owner.as_mut().ok_or("lost owner")?;
     check(current.stop())?;
     assert!(!current.available(fresh));
     assert!(!check(current.poll_fence())?);
-    assert_eq!(Owner::retire(&mut owner).err(), Some(Error::Phase));
+    assert_eq!(
+        Owner::retire(&mut owner).err(),
+        Some(OperationError::Local(Error::Phase))
+    );
     trace.borrow_mut().fenced = true;
     assert!(check(owner.as_mut().ok_or("lost owner")?.poll_fence())?);
     drop(check(Owner::retire(&mut owner))?);
@@ -555,6 +567,7 @@ fn partial_start_and_ambiguous_control_failures_retain_resources_until_fence() -
                 check(owner.start())?;
                 owner.poll_tx().map(|_| ())
             }
+            Fault::ReleaseAll => return Err("retirement fault belongs to the fenced case".into()),
             Fault::Stop | Fault::Fence => {
                 check(owner.start())?;
                 if fault == Fault::Stop {
@@ -572,7 +585,10 @@ fn partial_start_and_ambiguous_control_failures_retain_resources_until_fence() -
             Err(OperationError::Local(Error::Phase))
         );
         let mut owner = Some(owner);
-        assert_eq!(Owner::retire(&mut owner).err(), Some(Error::Phase));
+        assert_eq!(
+            Owner::retire(&mut owner).err(),
+            Some(OperationError::Local(Error::Phase))
+        );
         assert!(!trace.borrow().events.contains(&Step::Drop));
         trace.borrow_mut().fault = None;
         let current = owner.as_mut().ok_or("lost uncertain DMA owner")?;
@@ -591,7 +607,7 @@ fn partial_start_and_ambiguous_control_failures_retain_resources_until_fence() -
     check(owner.stop())?;
     trace.borrow_mut().fenced = true;
     assert!(check(owner.poll_fence())?);
-    drop(owner);
+    drop(check(Owner::retire(&mut Some(owner)))?);
     assert_eq!(trace.borrow().events.last(), Some(&Step::Drop));
     let (owner, trace) = fixture(NonZeroU64::MIN)?;
     drop(owner);
@@ -673,7 +689,10 @@ fn tx_mapping_completion_and_dual_fence_use_existing_cookie_pool() -> Result<(),
         Err(cookie_pool::Error::WrongBoot)
     );
     let mut owner = Some(owner);
-    assert_eq!(Owner::retire(&mut owner).err(), Some(Error::Phase));
+    assert_eq!(
+        Owner::retire(&mut owner).err(),
+        Some(OperationError::Local(Error::Phase))
+    );
     assert!(!trace.borrow().events.contains(&Step::Drop));
     let current = owner.as_mut().ok_or("retained owner")?;
     let mut drained = Vec::new();
@@ -807,18 +826,19 @@ fn inconsistent_terminal_closes_admission_and_preserves_outstanding_owner() -> R
         trace.borrow_mut().fenced = true;
         assert!(check(owner.poll_fence())?);
         let mut owner = Some(owner);
-        assert_eq!(Owner::retire(&mut owner).err(), Some(Error::Phase));
+        assert_eq!(
+            Owner::retire(&mut owner).err(),
+            Some(OperationError::Local(Error::Phase))
+        );
         assert!(!trace.borrow().events.contains(&Step::Drop));
         let wlan = check(quiescence::fenced(BOOT))?;
         let mut drained = Vec::new();
-        check(
-            owner
-                .as_mut()
-                .ok_or("lost owner")?
-                .drain_tx(wlan.quiesced().ok_or("missing proof")?, |packet| {
-                    drained.push(packet.owner);
-                }),
-        )?;
+        check(owner.as_mut().ok_or("lost owner")?.drain_tx(
+            wlan.quiesced().ok_or("missing proof")?,
+            |packet| {
+                drained.push(packet.owner);
+            },
+        ))?;
         assert_eq!(drained, ["retained"]);
         drop(check(Owner::retire(&mut owner))?);
         assert_eq!(trace.borrow().events.last(), Some(&Step::Drop));
@@ -943,8 +963,12 @@ fn reset_drain_joins_unclaimed_packets_without_discarding_deferred_cleanup() -> 
         }),
     )?;
     assert_eq!(drained, ["reset"]);
+    assert!(!trace.borrow().events.contains(&Step::ReleaseAll));
     let mut owner = Some(owner);
-    assert_eq!(Owner::retire(&mut owner).err(), Some(Error::Phase));
+    assert_eq!(
+        Owner::retire(&mut owner).err(),
+        Some(OperationError::Local(Error::Phase))
+    );
     let mut cleaned = Some(completion.finish(|packet| {
         assert_eq!(packet.owner.owner, "completed");
     }));
@@ -953,7 +977,42 @@ fn reset_drain_joins_unclaimed_packets_without_discarding_deferred_cleanup() -> 
     assert!(cleaned.is_some());
     check(owner.as_mut().ok_or("lost owner")?.finish_tx(&mut cleaned))?;
     assert!(cleaned.is_none());
+    assert!(!trace.borrow().events.contains(&Step::ReleaseAll));
+    trace.borrow_mut().fault = Some(Fault::ReleaseAll);
+    assert_eq!(
+        Owner::retire(&mut owner).err(),
+        Some(OperationError::Backend(Fault::ReleaseAll))
+    );
+    assert_eq!(
+        owner.as_ref().ok_or("lost fenced owner")?.phase(),
+        Phase::Fenced
+    );
+    assert!(!trace.borrow().events.contains(&Step::Drop));
+    trace.borrow_mut().fault = None;
     drop(check(Owner::retire(&mut owner))?);
-    assert_eq!(trace.borrow().events.last(), Some(&Step::Drop));
+    assert!(owner.is_none());
+    assert!(
+        trace
+            .borrow()
+            .events
+            .ends_with(&[Step::ReleaseAll, Step::ReleaseAll, Step::Drop])
+    );
+    Ok(())
+}
+
+#[test]
+fn stop_before_registration_requires_no_backend_fence_or_release() -> Result<(), String> {
+    let (mut owner, trace) = fixture(NonZeroU64::MIN)?;
+    check(owner.stop())?;
+    assert_eq!(owner.phase(), Phase::Closed);
+    assert!(check(owner.poll_fence())?);
+    assert_eq!(owner.start(), Err(OperationError::Local(Error::Phase)));
+    assert!(trace.borrow().events.is_empty());
+    drop(check(Owner::retire(&mut Some(owner)))?);
+    assert_eq!(trace.borrow().events, [Step::Drop]);
+    let (mut owner, trace) = fixture(NonZeroU64::MIN)?;
+    check(owner.stop())?;
+    drop(owner);
+    assert_eq!(trace.borrow().events, [Step::Drop]);
     Ok(())
 }

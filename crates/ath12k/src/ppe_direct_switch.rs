@@ -478,13 +478,16 @@ impl<P: AsRef<[PortSlot]> + AsMut<[PortSlot]>> PortStorage for P {}
 pub enum Phase {
     /// Resources have never been registered or exposed to hardware.
     Private,
+    /// Stopped before exposing any resources to hardware.
+    Closed,
     /// Both engines registered and started.
     Running,
     /// Admission closed; completion/drain work may remain.
     Stopping,
     /// Hardware operation failed or had an ambiguous outcome.
     Faulted,
-    /// Both engines and host callbacks are fenced.
+    /// Both engines and producer callbacks are fenced. The backend still
+    /// retains all registrations, mappings and virtual-port resources.
     Fenced,
 }
 
@@ -583,12 +586,21 @@ pub trait Backend {
     /// Stop failed or could not be confirmed.
     fn stop(&mut self) -> Result<(), Self::Error>;
 
-    /// Check the complete two-engine DMA/callback fence, and retire all
-    /// remaining VP/search allocations and any ambiguous registrations.
-    /// A true result guarantees no further access to any owned resource.
+    /// Check the complete two-engine DMA/callback fence.
+    /// A true result guarantees no further hardware or producer callback
+    /// access. Retain all registrations, mappings and VP/search resources:
+    /// previously transferred packet owners can still be in host cleanup.
     /// # Errors
-    /// Fence or resource retirement failed or could not be confirmed.
+    /// Fence failed or could not be confirmed.
     fn fenced(&mut self) -> Result<bool, Self::Error>;
+
+    /// Release remaining registrations, VP/search resources and platform
+    /// ownership only after the two-engine fence and all packet cleanup.
+    /// Must be safe to retry after an ambiguous partial release, and must
+    /// not restart producers.
+    /// # Errors
+    /// Resource release failed or could not be confirmed.
+    fn release_all(&mut self) -> Result<(), Self::Error>;
 }
 
 /// Exact dedicated TX conversion range from the platform inventory.
@@ -921,9 +933,9 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
                 let result = self.backend()?.stop();
                 self.operation(result)
             }
-            Phase::Stopping | Phase::Fenced => Ok(()),
+            Phase::Stopping | Phase::Fenced | Phase::Closed => Ok(()),
             Phase::Private => {
-                self.phase = Phase::Fenced;
+                self.phase = Phase::Closed;
                 Ok(())
             }
         }
@@ -934,7 +946,7 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
     /// Wrong phase or ambiguous fence.
     pub fn poll_fence(&mut self) -> Result<bool, OperationError<B::Error>> {
         match self.phase {
-            Phase::Fenced => Ok(true),
+            Phase::Fenced | Phase::Closed => Ok(true),
             Phase::Stopping => {
                 let result = self.backend()?.fenced();
                 if self.operation(result)? {
@@ -952,13 +964,29 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
 
     /// Recover the original retained resources only after both producers
     /// are fenced (or never exposed) and every TX owner has been returned.
+    /// A failed platform release retains the owner and the physical fence
+    /// for retry, without restarting any producer.
     ///
     /// # Errors
-    /// Missing owner, active hardware or outstanding packet ownership.
-    pub fn retire(owner: &mut Option<Self>) -> Result<Retired<B, T, S, P>, Error> {
-        let current = owner.as_ref().ok_or(Error::Missing)?;
-        if !matches!(current.phase, Phase::Fenced | Phase::Private) || !current.packets_joined() {
-            return Err(Error::Phase);
+    /// Missing owner, active hardware, outstanding packet ownership or
+    /// an incomplete platform resource release.
+    pub fn retire(
+        owner: &mut Option<Self>,
+    ) -> Result<Retired<B, T, S, P>, OperationError<B::Error>> {
+        let current = owner.as_mut().ok_or(Error::Missing)?;
+        if !matches!(
+            current.phase,
+            Phase::Fenced | Phase::Private | Phase::Closed
+        ) || !current.packets_joined()
+        {
+            return Err(Error::Phase.into());
+        }
+        // Never-exposed resources do not require platform release.
+        if current.phase == Phase::Fenced {
+            current
+                .backend()?
+                .release_all()
+                .map_err(OperationError::Backend)?;
         }
         let mut current = owner.take().ok_or(Error::Missing)?;
         for slot in current.ports_mut() {
@@ -1054,7 +1082,7 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
     /// # Errors
     /// Inactive ring, backend failure or invalid terminal ownership.
     pub fn poll_tx(&mut self) -> Result<Option<TxCompletion<T>>, OperationError<B::Error>> {
-        if matches!(self.phase, Phase::Private | Phase::Fenced) {
+        if matches!(self.phase, Phase::Private | Phase::Closed | Phase::Fenced) {
             return Err(Error::Phase.into());
         }
         let result = self.backend()?.next_terminal();
@@ -1171,15 +1199,9 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
 
 impl<B, T, S: Storage<TxBuffer<T>>, P: PortStorage> Drop for Owner<B, T, S, P> {
     fn drop(&mut self) {
-        if matches!(self.phase, Phase::Private | Phase::Fenced)
-            && self.tx.as_deref().is_some_and(TxPool::empty)
-            && self.ports.as_ref().is_some_and(|ports| {
-                ports
-                    .as_ref()
-                    .iter()
-                    .all(|slot| slot.0.is_none_or(|state| state.outstanding == 0))
-            })
-        {
+        // Explicit retirement performs platform release in the correct
+        // context. A hardware fence alone does not establish that release.
+        if matches!(self.phase, Phase::Private | Phase::Closed) {
             if let Some(backend) = self.backend.take() {
                 drop(ManuallyDrop::into_inner(backend));
             }
