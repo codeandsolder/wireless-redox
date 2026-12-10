@@ -21,7 +21,7 @@
  
  /* protected with ath12k_hw_group_mutex */
  static struct list_head ath12k_hw_group_list = LIST_HEAD_INIT(ath12k_hw_group_list);
-@@ -2199,6 +2206,926 @@
+@@ -2199,6 +2206,934 @@
  	}
  }
  
@@ -800,6 +800,14 @@
 +		0xa35260, 0xa35264, 0xa35274, 0xa35278, 0xa352cc,
 +		0xa352f0, 0xa352f4, 0xa352fc, 0xa35300, 0xa3535c,
 +		0xa35380, 0xa35384, 0xa3538c, 0xa35390, 0xa353ec,
++		/* Peer doorbell and pointer-read DMA targets, not dereferenced. */
++		0xa35244, 0xa35248, 0xa3524c, 0xa35250,
++		0xa352d4, 0xa352d8, 0xa352dc, 0xa352e0,
++		0xa35364, 0xa35368, 0xa3536c, 0xa35370,
++		0xa353f4, 0xa353f8, 0xa353fc, 0xa35400,
++		/* Passive prefetch status and parser FIFO occupancy. */
++		0xa35208, 0xa3520c, 0xa35298, 0xa3529c,
++		0xa34150, 0xa34214,
 +	};
 +	unsigned int i;
 +
@@ -948,7 +956,7 @@
  void ath12k_core_hw_group_cleanup(struct ath12k_hw_group *ag)
  {
  	struct ath12k_base *ab;
-@@ -2215,6 +3142,12 @@
+@@ -2215,6 +3150,12 @@
  	}
  
  	set_bit(ATH12K_GROUP_FLAG_UNREGISTER, &ag->flags);
