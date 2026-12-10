@@ -828,24 +828,8 @@ fn ingress_retains_ready_until_hif_and_drives_required_connections() -> Result<(
 }
 
 #[test]
-fn original_calibration_pair_is_validated_and_retained_until_boot_end() -> Result<(), String> {
+fn invalid_calibration_never_starts_a_transfer() -> Result<(), String> {
     let mut boot = fixed_target(POLICY, GOOD)?;
-    let before = check(boot.board_provenance())?.ok_or("missing board")?;
-    assert_eq!(before.origin, ORIGIN);
-    assert_eq!(before.target.board, 0xff);
-    assert_eq!(before.calibration, CalibrationState::Pending);
-    let board_bytes = u32::try_from(IPQ_BOARD.len()).map_err(|e| format!("{e:?}"))?;
-    assert_eq!(before.board_receipt.acknowledged_bytes(), board_bytes);
-    assert_eq!(
-        before.board_receipt.acknowledged_segments(),
-        board_bytes.div_ceil(u32::from(CHUNK_BYTES))
-    );
-    assert_eq!(before.board_receipt.result().result, 0);
-    let board_receipt = before.board_receipt;
-    assert!(core::ptr::eq(
-        before.profile.board().bytes(),
-        IPQ_BOARD.as_slice()
-    ));
     assert_eq!(
         boot.start_file(File::Board {
             board_id: 0xff,
@@ -869,6 +853,35 @@ fn original_calibration_pair_is_validated_and_retained_until_boot_end() -> Resul
         ))
     );
     assert!(!boot.file_active());
+    assert_eq!(boot.phase(), Phase::Calibration);
+    assert_eq!(
+        check(boot.board_provenance())?
+            .ok_or("missing board")?
+            .calibration,
+        CalibrationState::Pending
+    );
+    Ok(())
+}
+
+#[test]
+fn original_calibration_pair_and_receipts_are_retained_until_boot_end() -> Result<(), String> {
+    let mut boot = fixed_target(POLICY, GOOD)?;
+    let before = check(boot.board_provenance())?.ok_or("missing board")?;
+    assert_eq!(before.origin, ORIGIN);
+    assert_eq!(before.target.board, 0xff);
+    assert_eq!(before.calibration, CalibrationState::Pending);
+    let board_bytes = u32::try_from(IPQ_BOARD.len()).map_err(|e| format!("{e:?}"))?;
+    assert_eq!(before.board_receipt.acknowledged_bytes(), board_bytes);
+    assert_eq!(
+        before.board_receipt.acknowledged_segments(),
+        board_bytes.div_ceil(u32::from(CHUNK_BYTES))
+    );
+    assert_eq!(before.board_receipt.result().result, 0);
+    let board_receipt = before.board_receipt;
+    assert!(core::ptr::eq(
+        before.profile.board().bytes(),
+        IPQ_BOARD.as_slice()
+    ));
     check(boot.start_file(File::Board {
         board_id: 0xff,
         kind: BoardKind::Calibration,
