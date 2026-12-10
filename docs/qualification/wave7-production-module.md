@@ -1080,3 +1080,11 @@ The exact dedicated #404 image/module is built and admitted by #272/#404,
 not inferred from this ordinary-config control. No physical native boot
 receipt yet. #272 handoff comment 7586407440, #404 comment 7586408131,
 #377 comment 7586322470. The independent physical fence work remains #354.
+
+Production composition codegen additionally instantiated the real
+NativePolicy RF checkout/return. Its original 2608-byte checkout frame
+was split (8b699c48) into 1168-byte checkout and 976-byte authority
+construction frames. All 2907 measured frames now pass (max 2032 bytes),
+combined source d1f07064a67dd7a86c085e1372b4aaf2c2cf0440. This later
+change is not reachable in the roleless diagnostic and does not change
+the already handed-off diagnostic source pin.
