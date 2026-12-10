@@ -15,6 +15,7 @@ wave7-bootenv.sh capture CAMPAIGN WORKER LEASE NEW_RECEIPT
 wave7-bootenv.sh inspect RAW_ENV PRINTENV
 wave7-bootenv.sh plan RAW_ENV PRINTENV REVIEWED_FW_SETENV_SCRIPT NEW_RECEIPT
 wave7-bootenv.sh network-plan RAW_ENV PRINTENV ACTIVE_PORT NEW_RECEIPT
+wave7-bootenv.sh nand-plan RAW_ENV PRINTENV VERIFIED_FIT PINS_RECEIPT NEW_RECEIPT
 wave7-bootenv.sh fit-layout VERIFIED_FIT VERIFIED_FLAT_ARM64_IMAGE
 wave7-bootenv.sh negative-trace CLOSED_PCAP ARMED_AT RESTORED_AT RECEIPT
 wave7-bootenv.sh verify trial|restored RAW_ENV PRINTENV RECEIPT
@@ -191,7 +192,7 @@ plan() (
         fi
     done <"$updates"
     [[ ${changed[bootcmd]+present} && ${after[bootcmd]-} != bootipq ]] ||
-        die 'network trial must explicitly change bootcmd'
+        die 'trial must explicitly change bootcmd'
     for key in "${!after[@]}"; do printf '%s=%s\n' "$key" "${after[$key]}"; done |
         sort >"$out/trial.env"
     # Bind the original binary after the read/copy and ensure it still
@@ -256,6 +257,51 @@ network_plan() (
     trap 'rm -f -- "$scratch"' EXIT
     printf 'bootcmd %s\n' "$command" >"$scratch"
     plan "$raw" "$actual" "$scratch" "$out"
+)
+
+# Exact MI04.1 Wave7 NAND geometry. A diagnostic stage is permitted only
+# in the independently verified unused acerdata partition, never either
+# OS slot. The caller must qualify the entire live partition as erased,
+# unattached and healthy before writing any bytes; this is offline only.
+nand_command() (
+    local size=$1 crc=$2 scratch le
+    [[ $size =~ ^[1-9][0-9]{0,8}$ && $crc =~ ^(0|[1-9][0-9]{0,9})$ ]] ||
+        die 'invalid FIT size or CRC32'
+    (( size % 2048 == 0 && size + 4 < 0x48400000 - 0x44000000 &&
+       crc <= 0xffffffff )) || die 'invalid NAND page or RAM layout'
+    scratch=$((0x44000000 + size))
+    # Original hash wrapper 0x4a48e6b0 stores CRC32 big-endian;
+    # itest.l reads a native little-endian word. Store a deliberately
+    # unequal sentinel first, and compare the complete FIT after read.
+    le=$(( ((crc & 255) << 24) | ((crc & 0xff00) << 8) | ((crc >> 8) & 0xff00) | (crc >> 24) ))
+    # Hush copies the running command. Never launch if persistent
+    # restoration, NAND read, or the full-image checksum fails.
+    printf "if setenv bootcmd bootipq && saveenv && nand device 0 && nand read 0x44000000 0x10340000 0x%x && mw.l 0x%x 0x%x 1 && crc32 0x44000000 0x%x 0x%x && itest.l '*0x%x' == 0x%x; then bootm 0x44000000; fi; bootipq\n" \
+        "$size" "$scratch" "$((le ^ 0xffffffff))" "$size" "$scratch" "$scratch" "$le"
+)
+nand_plan() (
+    local raw=$1 actual=$2 fit=$3 pins=$4 out=$5 size crc hash expected command scratch partition_hash
+    [[ -s $fit && -f $fit && ! -L $fit && $(cat "$pins/status") == observation-pins ]] ||
+        die 'exact admitted FIT and sealed pins required'
+    expected=$(cd "$pins"; sha256sum pins.txt config kernel.note module.note payload.sha256 inputs.sha256 layout.txt notes/kernel-notes.txt notes/module-notes.txt)
+    [[ $expected == "$(<"$pins/pins.sha256")" ]] || die 'pin seal mismatch'
+    hash=$(sha256sum "$fit"); hash=${hash%% *}
+    [[ $(rg -Fxc "boot_image_sha256=$hash" "$pins/pins.txt") == 1 &&
+       $(rg -Fxc "fit_sha256=$hash" "$pins/layout.txt") == 1 &&
+       $(rg -Fxc 'mode=diagnostic-ram' "$pins/pins.txt") == 1 ]] || die 'FIT differs from admitted pins'
+    size=$(stat -c %s "$fit")
+    [[ $(rg -Fxc "fit_bytes=$size" "$pins/layout.txt") == 1 ]] || die 'FIT length differs'
+    crc=$(cksum -a crc32b --untagged "$fit"); crc=${crc%% *}
+    command=$(nand_command "$size" "$crc") || die 'cannot generate one-shot NAND boot command'
+    partition_hash=$({ cat "$fit"; head -c "$((265027584-size))" /dev/zero | tr '\000' '\377'; } | sha256sum)
+    partition_hash=${partition_hash%% *}
+    scratch=$(mktemp)
+    trap 'rm -f -- "$scratch"' EXIT
+    printf 'bootcmd %s\n' "$command" >"$scratch"
+    plan "$raw" "$actual" "$scratch" "$out"
+    printf 'partition=acerdata\nsize=265027584\noffset=271843328\nerasesize=131072\nwritesize=2048\nfit_sha256=%s\nfit_bytes=%s\nfit_crc32=%08x\nerase_blocks=%s\nstaged_partition_sha256=%s\noriginal_partition_sha256=258d5a30be59639a2a3bf46ce538ede57d1c6b781ce62daed789ceda91384da6\npins_sha256=%s\n' \
+        "$hash" "$size" "$crc" "$(((size+131071)/131072))" "$partition_hash" "$(sha256sum "$pins/pins.sha256" | cut -d' ' -f1)" >"$out/stage.txt"
+    (cd "$out"; sha256sum plan.sha256 stage.txt) >"$out/stage.sha256"
 )
 
 # A layout check is not a FIT content verifier. The input pair MUST
@@ -520,6 +566,43 @@ COMMAND_TEST
     [[ $(cat "$temp/network-plan/restore.setenv") == 'bootcmd bootipq' ]] ||
         die 'network plan persisted more than bootcmd'
 
+    nand_command 2048 305419896 >"$temp/nand-command"
+    cat >"$temp/nand-command-test" <<'COMMAND_TEST'
+#!/usr/bin/env bash
+set -u
+mode=$1
+shift
+saved=0
+setenv() { [[ $* == 'bootcmd bootipq' ]] || exit 99; }
+saveenv() { printf 'SAVE\n'; [[ $mode != save-fail ]] || return 1; saved=1; }
+nand() {
+    [[ $saved == 1 ]] || exit 99
+    if [[ $* == 'device 0' ]]; then return 0; fi
+    [[ $* == 'read 0x44000000 0x10340000 0x800' ]] || exit 99
+    printf 'READ\n'
+    [[ $mode != read-fail ]]
+}
+mw.l() { [[ $* == '0x44000800 0x87a9cbed 1' ]] || exit 99; }
+crc32() {
+    [[ $* == '0x44000000 0x800 0x44000800' ]] || exit 99
+    printf 'CRC\n'
+    [[ $mode != crc-fail ]]
+}
+itest.l() { [[ $* == '*0x44000800 == 0x78563412' ]] || exit 99; [[ $mode != mismatch ]]; }
+bootm() { [[ $saved == 1 && $* == 0x44000000 ]] || exit 99; printf 'BOOTM\n'; [[ $mode != transferred ]] || exit 0; return 1; }
+bootipq() { printf 'STOCK\n'; }
+source "$1"
+COMMAND_TEST
+    [[ $(bash "$temp/nand-command-test" save-fail "$temp/nand-command") == $'SAVE\nSTOCK' ]] || die 'failed save could launch diagnostic'
+    [[ $(bash "$temp/nand-command-test" read-fail "$temp/nand-command") == $'SAVE\nREAD\nSTOCK' ]] || die 'failed read could launch diagnostic'
+    [[ $(bash "$temp/nand-command-test" crc-fail "$temp/nand-command") == $'SAVE\nREAD\nCRC\nSTOCK' ]] || die 'failed checksum could launch diagnostic'
+    [[ $(bash "$temp/nand-command-test" mismatch "$temp/nand-command") == $'SAVE\nREAD\nCRC\nSTOCK' ]] || die 'wrong FIT could launch diagnostic'
+    [[ $(bash "$temp/nand-command-test" transferred "$temp/nand-command") == $'SAVE\nREAD\nCRC\nBOOTM' ]] || die 'valid FIT did not launch after save'
+    [[ $(bash "$temp/nand-command-test" bootm-fail "$temp/nand-command") == $'SAVE\nREAD\nCRC\nBOOTM\nSTOCK' ]] || die 'returning bootm did not fall back'
+    reject nand_command 2049 0
+    reject nand_command 71303168 0
+    reject nand_command 2048 4294967296
+
     # FIT layout fixtures only exercise memory admission boundaries;
     # the complete real artifact must separately pass #272 verification.
     cat >"$temp/layout.dts" <<'DTS'
@@ -614,6 +697,7 @@ case "${1:-}" in
     inspect) [[ $# == 3 ]] || usage; decoded_env "$2" "$3" ;;
     plan) [[ $# == 5 ]] || usage; plan "$2" "$3" "$4" "$5" ;;
     network-plan) [[ $# == 5 ]] || usage; network_plan "$2" "$3" "$4" "$5" ;;
+    nand-plan) [[ $# == 6 ]] || usage; nand_plan "$2" "$3" "$4" "$5" "$6" ;;
     negative-trace) [[ $# == 5 ]] || usage; negative_trace "$2" "$3" "$4" "$5" ;;
     fit-layout) [[ $# == 3 ]] || usage; fit_layout "$2" "$3" ;;
     verify) [[ $# == 5 ]] || usage; verify "$2" "$3" "$4" "$5" ;;
