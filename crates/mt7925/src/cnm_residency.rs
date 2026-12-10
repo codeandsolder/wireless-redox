@@ -13,6 +13,7 @@ use wireless_mac80211::{
 };
 
 use crate::{
+    control::{BssMembership, BssMode, BssState, Connection, StationState},
     mcu_rx::{Boundary, Origin},
     session::{Epoch, Event},
     station::{BSS_COUNT, Kind, Phase, Registry},
@@ -31,7 +32,7 @@ pub enum Error {
     Geometry,
     /// Invalid TLV stream.
     Wire(tlv::Error),
-    /// Wrong device epoch or stale/non-interface BSS binding.
+    /// Wrong device epoch or stale/unassociated client BSS binding.
     Target,
     /// Invalid negotiated logical link identifier or aliased link incarnation.
     Link,
@@ -145,26 +146,180 @@ pub struct Link {
     pub incarnation: NonZeroU64,
 }
 
-/// Exact original active BSS and link binding, including activation revision.
+/// Exact original associated client BSS and peer/link binding. The wire
+/// selector alone cannot authorize either a peer or a negotiated link.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Binding {
     /// Existing firmware interface station identity (including device epoch).
     pub station: Station,
     /// Firmware BSS selector.
     pub bss: u8,
-    /// Current host-admission revision.
+    /// Current interface-admission revision.
     pub activation: NonZeroU64,
+    /// Original associated peer WCID.
+    pub peer: Station,
+    peer_activation: NonZeroU64,
+    profile_revision: NonZeroU64,
+    membership_revision: NonZeroU64,
+    primary_revision: Option<Revisions>,
     /// Negotiated host link identity.
     pub link: Link,
 }
 
-impl Binding {
-    fn current(self, registry: &Registry) -> bool {
-        registry.record(self.station).is_ok_and(|record| {
-            record.kind == Kind::Interface { bss: self.bss }
-                && record.phase == Phase::Active
-                && record.activation() == Some(self.activation)
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Revisions {
+    interface: NonZeroU64,
+    peer: NonZeroU64,
+    profile: NonZeroU64,
+    membership: NonZeroU64,
+}
+
+struct Client {
+    interface: Station,
+    bss: u8,
+    group: NonZeroU64,
+    number: u8,
+    lifetime: NonZeroU64,
+    mld_primary: Option<NonZeroU64>,
+    connection: Connection,
+    membership: Option<BssMembership>,
+    revisions: Revisions,
+}
+
+impl Client {
+    #[inline(never)]
+    fn resolve(registry: &Registry, peer: Station) -> Result<Self, Error> {
+        let record = registry.record_ref(peer).map_err(|_| Error::Target)?;
+        let Kind::Peer {
+            interface,
+            peer: group,
+            link: number,
+            lifetime,
+        } = record.kind
+        else {
+            return Err(Error::Target);
+        };
+        let program = record.peer_program().ok_or(Error::Target)?;
+        if record.phase != Phase::Active
+            || record.programming()
+            || program.state != StationState::Associated
+        {
+            return Err(Error::Target);
+        }
+        let owner = registry.record_ref(interface).map_err(|_| Error::Target)?;
+        let Kind::Interface { bss } = owner.kind else {
+            return Err(Error::Target);
+        };
+        let profile = owner.bss_profile_ref().ok_or(Error::Target)?;
+        let tx = registry
+            .tx_bss_ref(interface)
+            .map_err(|_| Error::Target)?
+            .ok_or(Error::Target)?;
+        let remote = match profile.connection {
+            Connection::InfrastructureStation => Connection::InfrastructureAp,
+            Connection::P2pClient => Connection::P2pGo,
+            _ => return Err(Error::Target),
+        };
+        if owner.phase != Phase::Active
+            || owner.programming()
+            || profile.state != BssState::Connected
+            || program.connection != remote as u32
+            || tx.basic_station() != peer
+        {
+            return Err(Error::Target);
+        }
+        Ok(Self {
+            interface,
+            bss,
+            group,
+            number,
+            lifetime,
+            mld_primary: record.mld_primary(),
+            connection: profile.connection,
+            membership: tx.membership,
+            revisions: Revisions {
+                interface: owner.activation().ok_or(Error::Target)?,
+                peer: record.activation().ok_or(Error::Target)?,
+                profile: profile.revision().serial(),
+                membership: tx.revision().serial(),
+            },
         })
+    }
+
+    fn primary(
+        &self,
+        registry: &Registry,
+        primary: Station,
+        mac: [u8; 6],
+    ) -> Result<Revisions, Error> {
+        let tx = registry
+            .tx_bss_ref(primary)
+            .map_err(|_| Error::Link)?
+            .ok_or(Error::Link)?;
+        let primary_peer = tx.basic_station();
+        let other = Self::resolve(registry, primary_peer).map_err(|_| Error::Link)?;
+        if other.interface != primary
+            || other.group != self.group
+            || other.connection != self.connection
+            || self.mld_primary != Some(primary_peer.incarnation)
+            || other.mld_primary != self.mld_primary
+            || !matches!(other.membership, Some(BssMembership {
+                mode: BssMode::Multi { primary: group, link, .. }, mac: address
+            }) if group == primary && link == other.number && address == mac)
+        {
+            return Err(Error::Link);
+        }
+        Ok(other.revisions)
+    }
+}
+
+impl Binding {
+    #[inline(never)]
+    fn resolve(registry: &Registry, peer: Station, link: Link) -> Result<Self, Error> {
+        let client = Client::resolve(registry, peer)?;
+        if client.lifetime != link.incarnation {
+            return Err(Error::Link);
+        }
+        let primary_revision = match (link.id, client.membership) {
+            (
+                None,
+                None
+                | Some(BssMembership {
+                    mode: BssMode::Single,
+                    ..
+                }),
+            ) if client.number == 0 && client.mld_primary.is_none() => None,
+            (
+                Some(id),
+                Some(BssMembership {
+                    mode:
+                        BssMode::Multi {
+                            primary,
+                            link: acknowledged,
+                            ..
+                        },
+                    mac,
+                }),
+            ) if id == client.number && id == acknowledged => {
+                Some(client.primary(registry, primary, mac)?)
+            }
+            _ => return Err(Error::Link),
+        };
+        Ok(Self {
+            station: client.interface,
+            bss: client.bss,
+            activation: client.revisions.interface,
+            peer,
+            peer_activation: client.revisions.peer,
+            profile_revision: client.revisions.profile,
+            membership_revision: client.revisions.membership,
+            primary_revision,
+            link,
+        })
+    }
+
+    fn current(self, registry: &Registry) -> bool {
+        Self::resolve(registry, self.peer, self.link) == Ok(self)
     }
 }
 
@@ -309,24 +464,25 @@ impl Owner {
         }
     }
 
-    /// Bind an active BSS to its negotiated logical link after the external
-    /// firmware/RX fence. Sample the boundary after that fence and activation,
+    /// Bind an acknowledged associated client peer/BSS to its original logical link after the external
+    /// firmware/RX fence. Raw diagnostics remain available before association.
+    /// Sample the boundary after that fence and activation,
     /// while holding registry serialization, before publishing the new binding.
     /// A repeated identical bind preserves observations;
     /// a new activation or link lifetime begins with no observation.
     ///
     /// # Errors
-    /// Wrong epoch/clock, stale/non-interface station, invalid/aliased link,
+    /// Wrong epoch/clock, stale/unassociated peer, invalid/aliased link,
     /// or a boundary older than the previous binding or its latest receipt.
     pub fn bind_after_fence(
         &mut self,
         registry: &Registry,
-        station: Station,
+        peer: Station,
         link: Link,
         boundary: Boundary,
     ) -> Result<Binding, Error> {
         if registry.epoch() != self.epoch
-            || station.epoch != self.epoch
+            || peer.epoch != self.epoch
             || boundary.epoch() != self.epoch
         {
             return Err(Error::Target);
@@ -337,19 +493,8 @@ impl Owner {
         if link.id.is_some_and(|id| usize::from(id) >= LINK_COUNT) {
             return Err(Error::Link);
         }
-        let record = registry.record(station).map_err(|_| Error::Target)?;
-        let Kind::Interface { bss } = record.kind else {
-            return Err(Error::Target);
-        };
-        if record.phase != Phase::Active {
-            return Err(Error::Target);
-        }
-        let binding = Binding {
-            station,
-            bss,
-            activation: record.activation().ok_or(Error::Target)?,
-            link,
-        };
+        let binding = Binding::resolve(registry, peer, link)?;
+        let bss = binding.bss;
         if self.slots.iter().flatten().any(|slot| {
             slot.binding.bss != bss
                 && slot.binding.link.incarnation == link.incarnation

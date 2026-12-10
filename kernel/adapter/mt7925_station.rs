@@ -238,7 +238,7 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
     pub(super) unsafe fn bind_cnm_after_fence(
         &self,
         mailbox: &Mailbox,
-        station: Station,
+        peer: Station,
         link: cnm_residency::Link,
     ) -> Result<cnm_residency::Binding> {
         let _operation = self.operation.lock();
@@ -249,7 +249,7 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
         let boundary = mailbox.boundary()?;
         self.cnm
             .lock()
-            .bind_after_fence(&registry, station, link, boundary)
+            .bind_after_fence(&registry, peer, link, boundary)
             .map_err(|_| EINVAL)
     }
 

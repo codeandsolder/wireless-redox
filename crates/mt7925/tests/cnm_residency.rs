@@ -42,12 +42,128 @@ fn number(n: u64) -> Result<NonZeroU64, String> {
     NonZeroU64::new(n).ok_or_else(|| "zero identity".into())
 }
 
-fn activate(registry: &mut Registry) -> Result<Station, String> {
+fn interface_config(registry: &mut Registry) -> Result<wireless_mt7925::interface::Config, String> {
     let station = check(registry.reserve_interface())?;
-    let ticket = check(registry.begin(station, Operation::Install))?;
-    check(registry.complete(ticket, Outcome::Accepted))?;
+    let config = check(wireless_mt7925::interface::Config::new(
+        registry,
+        station,
+        [2, 1, 2, 3, 4, 5],
+        wireless_mt7925::control::Connection::InfrastructureStation,
+    ))?;
+    let ticket = check(registry.begin_interface(station, Operation::Install, None))?;
+    ack_interface(registry, config, ticket)?;
     check(registry.activate(station))?;
-    Ok(station)
+    Ok(config)
+}
+
+fn interface(registry: &mut Registry) -> Result<Station, String> {
+    Ok(interface_config(registry)?.station())
+}
+
+fn associate(
+    registry: &mut Registry,
+    interface: Station,
+    id: Option<u8>,
+    lifetime: u64,
+    primary: Option<(Station, Station, NonZeroU64)>,
+) -> Result<Station, String> {
+    use wireless_ieee80211::channel::Band;
+    use wireless_mt7925::control::{
+        BasicBss, BasicStation, Bss, BssMembership, BssMode, BssState, Connection, Distribution,
+        PeerPhy, Plan, Sta, StationState,
+    };
+    let group = primary.map_or(number(lifetime)?, |(_, _, group)| group);
+    let peer = check(registry.reserve_peer(interface, group, id.unwrap_or(0), number(lifetime)?))?;
+    let ticket = check(registry.begin(peer, Operation::Install))?;
+    let target = check(registry.target(ticket))?;
+    let selectors = check(registry.tx_bss_ref(interface))?
+        .ok_or("missing interface BASIC")?
+        .selectors;
+    let mut bss_bytes = [0; 128];
+    let mut sta_bytes = [0; 256];
+    let mut bss = check(Bss::new(target, selectors, &mut bss_bytes))?;
+    let mac = [2, 3, 4, 5, 6, 7];
+    check(bss.basic(
+        registry,
+        BasicBss {
+            connection: Connection::InfrastructureStation,
+            state: BssState::Connected,
+            broadcast: interface,
+            station: peer,
+            bssid: mac,
+            beacon_interval: 100,
+            dtim_period: 2,
+            phy_mode: [3, 4],
+            non_ht_phy: 1,
+        },
+    ))?;
+    let (primary_bss, primary_peer, _) = primary.unwrap_or((interface, peer, group));
+    check(bss.mld(
+        registry,
+        BssMembership {
+            mode: id.map_or(BssMode::Single, |link| BssMode::Multi {
+                primary: primary_bss,
+                link,
+                eml: true,
+            }),
+            mac: [2, 1, 2, 3, 4, 5],
+        },
+    ))?;
+    let mut sta = check(Sta::new(target, selectors, &mut sta_bytes))?;
+    check(sta.basic(BasicStation {
+        connection: Connection::InfrastructureAp,
+        address: mac,
+        aid: 42,
+        qos: true,
+        newly: true,
+    }))?;
+    check(sta.phy(PeerPhy {
+        band: Band::Ghz5,
+        basic_rates: 0x15,
+        modes: 2,
+        ampdu_exponent: 0,
+        ampdu_density: 0,
+    }))?;
+    check(sta.rates(Band::Ghz5, 0xff, None))?;
+    check(sta.state(StationState::Associated, None))?;
+    check(sta.translation(Distribution::ToDs, true))?;
+    if id.is_some() {
+        let links = [primary_peer, peer];
+        let count = if primary_peer == peer { 1 } else { 2 };
+        check(sta.mld(registry, mac, primary_peer, &links[..count]))?;
+    }
+    let requests = [check(bss.finish())?, check(sta.finish())?];
+    check(check(Plan::new(registry, ticket, &requests))?.complete(registry, Outcome::Accepted))?;
+    check(registry.activate(peer))?;
+    Ok(peer)
+}
+
+fn activate(registry: &mut Registry, id: u8, lifetime: u64) -> Result<Station, String> {
+    let interface = interface(registry)?;
+    associate(registry, interface, Some(id), lifetime, None)
+}
+
+fn retire_peer(registry: &mut Registry, peer: Station) -> Result<Station, String> {
+    let (interface, _) = check(registry.interface(peer))?;
+    check(registry.close(peer))?;
+    let remove = check(registry.begin(peer, Operation::Remove))?;
+    let mut output = [0; 64];
+    let request = check(wireless_mt7925::control::Sta::peer_removal(
+        registry,
+        remove,
+        &mut output,
+    ))?;
+    check(
+        check(wireless_mt7925::control::Plan::new(
+            registry,
+            remove,
+            &[request],
+        ))?
+        .complete(registry, Outcome::Accepted),
+    )?;
+    // Model an externally qualified physical event fence, not ACK-only reuse.
+    check(registry.release_after_fence(peer))?;
+    Ok(interface)
 }
 
 fn bind(
@@ -117,6 +233,107 @@ fn ingest(
         owner.ingest(registry, observation)
     })?
     .ok_or(Error::Geometry)
+}
+
+#[test]
+fn attribution_requires_acknowledged_association_and_exact_link() -> Result<(), String> {
+    let mut registry = Registry::new(EPOCH);
+    let mut owner = Owner::new(EPOCH, CLOCK);
+    let ingress = Sequencer::new(EPOCH, CLOCK);
+    let bss = interface(&mut registry)?;
+    let legacy = Link {
+        id: None,
+        incarnation: number(1)?,
+    };
+    assert_eq!(
+        owner.bind_after_fence(&registry, bss, legacy, ingress.boundary()),
+        Err(Error::Target)
+    );
+    let unprogrammed = check(registry.reserve_peer(bss, number(3)?, 0, number(3)?))?;
+    assert_eq!(
+        owner.bind_after_fence(
+            &registry,
+            unprogrammed,
+            Link {
+                incarnation: number(3)?,
+                ..legacy
+            },
+            ingress.boundary()
+        ),
+        Err(Error::Target)
+    );
+    check(registry.cancel(unprogrammed))?;
+    let peer = associate(&mut registry, bss, None, 1, None)?;
+    assert_eq!(
+        owner.bind_after_fence(
+            &registry,
+            peer,
+            Link {
+                incarnation: number(2)?,
+                ..legacy
+            },
+            ingress.boundary()
+        ),
+        Err(Error::Link)
+    );
+    assert_eq!(
+        owner.bind_after_fence(
+            &registry,
+            peer,
+            Link {
+                id: Some(0),
+                ..legacy
+            },
+            ingress.boundary()
+        ),
+        Err(Error::Link)
+    );
+    let binding = check(owner.bind_after_fence(&registry, peer, legacy, ingress.boundary()))?;
+    assert_eq!(binding.station, bss);
+    assert_eq!(binding.peer, peer);
+    Ok(())
+}
+
+#[test]
+fn secondary_link_receipts_cannot_survive_primary_reactivation() -> Result<(), String> {
+    let mut registry = Registry::new(EPOCH);
+    let primary = interface(&mut registry)?;
+    let first = associate(&mut registry, primary, Some(3), 100, None)?;
+    let secondary = interface(&mut registry)?;
+    let second = associate(
+        &mut registry,
+        secondary,
+        Some(11),
+        101,
+        Some((primary, first, number(100)?)),
+    )?;
+    let mut owner = Owner::new(EPOCH, CLOCK);
+    let mut ingress = Sequencer::new(EPOCH, CLOCK);
+    let original = bind(&mut owner, &registry, second, 11, 101, &ingress)?;
+    let mut payload = ABSENT;
+    payload[0] = original.bss;
+    let receipt = check(capture(
+        &owner,
+        &registry,
+        event(&payload),
+        check(ingress.stamp(RingKind::RxMcu, 1))?,
+    ))?
+    .ok_or("receipt")?;
+    check(owner.observe(&registry, receipt))?;
+    assert_eq!(owner.latest(&registry, original), Some(receipt));
+    check(registry.close(first))?;
+    assert_eq!(owner.latest(&registry, original), None);
+    assert_eq!(owner.observe(&registry, receipt), Err(Error::Target));
+    check(registry.cancel_close(first))?;
+    check(registry.activate(first))?;
+    assert_eq!(owner.latest(&registry, original), None);
+    assert_eq!(owner.observe(&registry, receipt), Err(Error::Target));
+    // The host lifecycle models a completed external producer fence here.
+    let replacement = bind(&mut owner, &registry, second, 11, 101, &ingress)?;
+    assert_ne!(replacement, original);
+    assert_eq!(owner.latest(&registry, replacement), None);
+    assert_eq!(owner.observe(&registry, receipt), Err(Error::Target));
+    Ok(())
 }
 
 #[test]
@@ -205,8 +422,8 @@ fn entire_tlv_stream_must_validate() {
 #[test]
 fn ingress_identity_and_duplicate_ordering() -> Result<(), String> {
     let mut registry = Registry::new(EPOCH);
-    let first = activate(&mut registry)?;
-    let second = activate(&mut registry)?;
+    let first = activate(&mut registry, 9, 21)?;
+    let second = activate(&mut registry, 2, 22)?;
     let mut owner = Owner::new(EPOCH, CLOCK);
     let mut ingress = Sequencer::new(EPOCH, CLOCK);
     let binding = bind(&mut owner, &registry, first, 9, 21, &ingress)?;
@@ -304,7 +521,8 @@ fn ingress_identity_and_duplicate_ordering() -> Result<(), String> {
 #[test]
 fn close_reopen_reuse_and_reset_never_rebind_old_receipts() -> Result<(), String> {
     let mut registry = Registry::new(EPOCH);
-    let station = activate(&mut registry)?;
+    let config = interface_config(&mut registry)?;
+    let station = associate(&mut registry, config.station(), Some(8), 10, None)?;
     let mut owner = Owner::new(EPOCH, CLOCK);
     let mut ingress = Sequencer::new(EPOCH, CLOCK);
     let initial = bind(&mut owner, &registry, station, 8, 10, &ingress)?;
@@ -341,11 +559,12 @@ fn close_reopen_reuse_and_reset_never_rebind_old_receipts() -> Result<(), String
         check(ingress.stamp(RingKind::RxMcu, 3))?,
     ))?
     .ok_or("receipt")?;
-    check(registry.close(station))?;
-    let remove = check(registry.begin(station, Operation::Remove))?;
-    check(registry.complete(remove, Outcome::Accepted))?;
-    check(registry.release_after_fence(station))?;
-    let replacement = activate(&mut registry)?;
+    let interface = retire_peer(&mut registry, station)?;
+    check(registry.close(interface))?;
+    let remove = check(registry.begin_interface(interface, Operation::Remove, None))?;
+    ack_interface(&mut registry, config, remove)?;
+    check(registry.release_after_fence(interface))?;
+    let replacement = activate(&mut registry, 11, 12)?;
     let current = bind(&mut owner, &registry, replacement, 11, 12, &ingress)?;
     assert_eq!(current.bss, initial.bss);
     assert_ne!(replacement, station);
@@ -356,7 +575,7 @@ fn close_reopen_reuse_and_reset_never_rebind_old_receipts() -> Result<(), String
         ..EPOCH
     };
     let mut next = Registry::new(epoch);
-    let next_station = activate(&mut next)?;
+    let next_station = activate(&mut next, 11, 13)?;
     let mut next_owner = Owner::new(epoch, CLOCK);
     let next_ingress = Sequencer::new(epoch, CLOCK);
     let next_binding = bind(&mut next_owner, &next, next_station, 11, 13, &next_ingress)?;
@@ -378,7 +597,7 @@ fn close_reopen_reuse_and_reset_never_rebind_old_receipts() -> Result<(), String
 fn shared_telemetry_inverts_absence_without_inventing_rf_availability() -> Result<(), String> {
     use wireless_mac80211::telemetry::{Activity, Event as Telemetry};
     let mut registry = Registry::new(EPOCH);
-    let station = activate(&mut registry)?;
+    let station = activate(&mut registry, 13, 30)?;
     let mut owner = Owner::new(EPOCH, CLOCK);
     let mut ingress = Sequencer::new(EPOCH, CLOCK);
     let _binding = bind(&mut owner, &registry, station, 13, 30, &ingress)?;
@@ -416,8 +635,8 @@ fn shared_telemetry_inverts_absence_without_inventing_rf_availability() -> Resul
 #[test]
 fn queued_raw_events_cannot_cross_binding_boundaries() -> Result<(), String> {
     let mut registry = Registry::new(EPOCH);
-    let station = activate(&mut registry)?;
-    let second = activate(&mut registry)?;
+    let station = activate(&mut registry, 1, 21)?;
+    let second = activate(&mut registry, 2, 22)?;
     let mut owner = Owner::new(EPOCH, CLOCK);
     let mut ingress = Sequencer::new(EPOCH, CLOCK);
 
@@ -434,6 +653,7 @@ fn queued_raw_events_cannot_cross_binding_boundaries() -> Result<(), String> {
     let another_pending = check(ingress.stamp(RingKind::RxMcu, 12))?;
     let mut second_event = ABSENT;
     second_event[0] = second_binding.bss;
+    let other_pending = check(ingress.stamp(RingKind::RxMcu, 12))?;
 
     // Close and reopen while both records are still unparsed in the queue.
     check(registry.close(station))?;
@@ -454,7 +674,7 @@ fn queued_raw_events_cannot_cross_binding_boundaries() -> Result<(), String> {
         &owner,
         &registry,
         event(&second_event),
-        another_pending,
+        other_pending,
     ))?
     .ok_or("unrelated BSS lost")?;
     check(owner.observe(&registry, other))?;
@@ -467,6 +687,10 @@ fn queued_raw_events_cannot_cross_binding_boundaries() -> Result<(), String> {
     assert_eq!(new.received().serial(), fresh.serial());
     assert_eq!(new.received().stamp().ticks, 13);
     check(owner.observe(&registry, new))?;
+    assert_eq!(owner.latest(&registry, reopened), Some(new));
+    let old_link = check(ingress.stamp(RingKind::RxMcu, 14))?;
+    let parent = retire_peer(&mut registry, station)?;
+    let station = associate(&mut registry, parent, Some(3), 23, None)?;
     assert_eq!(
         owner.bind_after_fence(
             &registry,
@@ -475,14 +699,10 @@ fn queued_raw_events_cannot_cross_binding_boundaries() -> Result<(), String> {
                 id: Some(3),
                 incarnation: number(23)?
             },
-            old_boundary
+            old_boundary,
         ),
         Err(Error::Order)
     );
-    assert_eq!(owner.latest(&registry, reopened), Some(new));
-
-    // Changing only the negotiated link must also invalidate queued records.
-    let old_link = check(ingress.stamp(RingKind::RxMcu, 14))?;
     let changed = bind(&mut owner, &registry, station, 3, 23, &ingress)?;
     assert_eq!(
         capture(&owner, &registry, event(&ABSENT), old_link),
@@ -519,7 +739,7 @@ fn queued_raw_events_cannot_cross_binding_boundaries() -> Result<(), String> {
 #[test]
 fn raw_diagnostic_ingress_never_creates_or_rebinds_link_authority() -> Result<(), String> {
     let mut registry = Registry::new(EPOCH);
-    let station = activate(&mut registry)?;
+    let station = activate(&mut registry, 0, 1)?;
     let mut owner = Owner::new(EPOCH, CLOCK);
     let mut ingress = Sequencer::new(EPOCH, CLOCK);
     let stale_boundary = ingress.boundary();
@@ -570,15 +790,7 @@ fn raw_diagnostic_ingress_never_creates_or_rebinds_link_authority() -> Result<()
     check(registry.close(station))?;
     check(registry.cancel_close(station))?;
     check(registry.activate(station))?;
-    let replacement = check(owner.bind_after_fence(
-        &registry,
-        station,
-        Link {
-            id: Some(0),
-            incarnation: number(2)?,
-        },
-        ingress.boundary(),
-    ))?;
+    let replacement = check(owner.bind_after_fence(&registry, station, link, ingress.boundary()))?;
     assert_ne!(replacement, binding);
     assert_eq!(
         check(ingest(&mut owner, &registry, event(&ABSENT), queued))?,
@@ -668,7 +880,7 @@ fn original_serialized_ingress_orders_all_bss_and_preserves_unknown_diagnostics(
 #[test]
 fn logical_link_close_does_not_depend_on_bss_station_closure() -> Result<(), String> {
     let mut registry = Registry::new(EPOCH);
-    let station = activate(&mut registry)?;
+    let station = activate(&mut registry, 0, 1)?;
     let mut owner = Owner::new(EPOCH, CLOCK);
     let mut ingress = Sequencer::new(EPOCH, CLOCK);
     let link = Link {
@@ -696,15 +908,9 @@ fn logical_link_close_does_not_depend_on_bss_station_closure() -> Result<(), Str
         check(ingest(&mut owner, &registry, event(&PRESENT), pending))?,
         Ingest::Unbound
     );
-    let replacement = check(owner.bind_after_fence(
-        &registry,
-        station,
-        Link {
-            id: Some(0),
-            incarnation: number(2)?,
-        },
-        ingress.boundary(),
-    ))?;
+    let parent = retire_peer(&mut registry, station)?;
+    let station = associate(&mut registry, parent, Some(0), 2, None)?;
+    let replacement = bind(&mut owner, &registry, station, 0, 2, &ingress)?;
     assert_eq!(owner.close(original), Err(Error::Target));
     assert_eq!(owner.latest(&registry, replacement), None);
     let third = check(ingress.stamp(RingKind::RxData, 3))?;

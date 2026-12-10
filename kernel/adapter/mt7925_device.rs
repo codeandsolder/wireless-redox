@@ -623,13 +623,13 @@ where
     /// event producers and host queues have been excluded and joined.
     pub(crate) unsafe fn bind_cnm_after_fence(
         &self,
-        station: Station,
+        peer: Station,
         link: wireless_mt7925::cnm_residency::Link,
     ) -> Result<wireless_mt7925::cnm_residency::Binding> {
         // SAFETY: the caller supplies the original BSS/link fence.
         unsafe {
             self.stations
-                .bind_cnm_after_fence(&self.context.mailbox, station, link)
+                .bind_cnm_after_fence(&self.context.mailbox, peer, link)
         }
     }
 

@@ -10,11 +10,11 @@ use std::{
 };
 use wireless_mac80211::telemetry::Clock;
 use wireless_mt7925::{
-    cnm_residency::{self, Link, Owner, Report, Update},
+    cnm_residency::{self, Ingest, Owner, Report},
     mcu_rx::{Origin, Sequencer},
     pci::RingKind,
     session::{Epoch, Session},
-    station::{Operation, Outcome, Registry},
+    station::Registry,
     transport::{Received, Routed},
 };
 
@@ -109,26 +109,11 @@ impl Trial {
             device: number(index)?,
             generation: NonZeroU64::MIN,
         };
-        let mut registry = Registry::new(epoch);
-        let mut owner = Owner::new(epoch, clock()?);
+        let registry = Registry::new(epoch);
+        let owner = Owner::new(epoch, clock()?);
         let ingress = Sequencer::new(epoch, clock()?);
-        // Replay-only identities. The traces establish BSS indices, not
-        // actual negotiated link IDs or station lifetimes.
-        for bss in 0..2 {
-            let station = check(registry.reserve_interface())?;
-            let ticket = check(registry.begin(station, Operation::Install))?;
-            check(registry.complete(ticket, Outcome::Accepted))?;
-            check(registry.activate(station))?;
-            check(owner.bind_after_fence(
-                &registry,
-                station,
-                Link {
-                    id: None,
-                    incarnation: number(bss + 1)?,
-                },
-                ingress.boundary(),
-            ))?;
-        }
+        // The trace establishes firmware BSS indices, not negotiated link
+        // identities or station lifetimes. Replay exclusively as raw evidence.
         Ok(Self {
             registry,
             owner,
@@ -198,12 +183,17 @@ impl Trial {
         let Routed::Event(observation) = check(received.route(&mut session, &packet))? else {
             return Err("unmatched reconstructed event".into());
         };
-        let receipt = check(self.owner.capture(&self.registry, observation))?
-            .ok_or("unattributed trace record")?;
-        if check(self.owner.observe(&self.registry, receipt))? != Update::Observed {
-            return Err("unexpected duplicate trace receipt".into());
+        if check(self.owner.ingest(&self.registry, observation))? != Ingest::Unbound {
+            return Err("unexpected attributed or duplicate trace record".into());
         }
-        let report = receipt.report();
+        let raw = self
+            .owner
+            .latest_raw(bss)
+            .ok_or("missing raw trace record")?;
+        if raw.received() != received.origin {
+            return Err("raw trace receipt mismatch".into());
+        }
+        let report = raw.report();
         if (report.bss, report.flag, report.quota) != (bss, flag, quota) {
             return Err("decoded trace field mismatch".into());
         }
