@@ -268,7 +268,7 @@ fn manual_ul_requires_advertised_service_and_exact_geometry() -> Result<(), Stri
 }
 
 #[test]
-fn manual_ul_ce_doorbell_joins_current_authorization_and_original_events() -> Result<(), String> {
+fn manual_ul_ce_doorbell_revalidates_current_authorization() -> Result<(), String> {
     with_peer_registry(|peers| {
         let (mut transport, endpoint, vif, peer) = runtime(peers, true)?;
         let users = [user(peer)];
@@ -365,6 +365,46 @@ fn manual_ul_ce_doorbell_joins_current_authorization_and_original_events() -> Re
                 .into_owner(),
             99
         );
+        Ok(())
+    })
+}
+
+#[test]
+fn manual_ul_ce_retirement_keeps_original_event_generation() -> Result<(), String> {
+    with_peer_registry(|peers| {
+        let (mut transport, endpoint, vif, peer) = runtime(peers, true)?;
+        let users = [user(peer)];
+        let req = request(vif, &users, ONE);
+        let frame = check(transport.prepare_ul_ofdma(req, peers))?;
+        let ticket = frame.ticket();
+        let mut pending = vdev_packet(frame, 99)?;
+        let backend = Backend::default();
+        let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+        let mut ring = check(ce_owner::Tx::new(&mut Some((
+            initialize(HTC_PIPE)?.tx.ok_or("source")?,
+            backend.clone(),
+            &mut slots,
+        ))))?;
+        assert_eq!(
+            check(ring.submit_ul_ofdma(
+                HTC_PIPE,
+                &mut transport,
+                &mut pending,
+                peers,
+                req,
+                &mut || stamp(100)
+            ))?,
+            1
+        );
+        backend.remote(4);
+        check(ring.refresh(HTC_PIPE))?;
+        assert_eq!(
+            check(ring.complete(HTC_PIPE))?
+                .ok_or("command owner")?
+                .into_owner(),
+            99
+        );
+        let report = feedback(endpoint, vif)?;
         regulatory_fixture::credits(&mut transport, endpoint, 1)?;
         assert_eq!(transport.ul_ofdma_phase(), Phase::Active);
         let event = check(observe(&mut transport, peers, ticket, 110, &report))?;
