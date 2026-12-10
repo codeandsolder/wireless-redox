@@ -788,3 +788,45 @@ fn completed_reassociation_invalidates_reserved_and_active_trigger_peer_revision
         Ok(())
     })
 }
+
+#[test]
+fn arm_preserves_full_reserved_admission_not_only_encoded_command()
+-> Result<(), Box<dyn std::error::Error>> {
+    let caps = services().map_err(|e| format!("{e:?}"))?;
+    with_peers(|table, peers| {
+        let users = users(peers);
+        let original = request(&users, Trigger::Mu);
+        let mut txn = reserve(original, &caps, table).map_err(|e| format!("{e:?}"))?;
+        // MU firmware bytes omit host-qualified rate and RU admission.
+        let mut changed_rates = users;
+        changed_rates[0].rates.mcs ^= 1;
+        let mut changed_footprint = users;
+        changed_footprint[0].placement = users[1].placement;
+        changed_footprint[1].placement = users[0].placement;
+        let reordered = [users[1], users[0]];
+        for changed in [
+            &changed_rates[..],
+            &changed_footprint,
+            &reordered,
+            &users[..1],
+        ] {
+            let alternative = request(changed, Trigger::Mu);
+            assert!(reserve(alternative, &caps, table).is_ok());
+            assert_eq!(txn.arm(alternative, &caps, table), Err(Error::Identity));
+            assert_eq!(txn.phase(), Phase::Reserved);
+        }
+        // A changed first member must not hide the second member's
+        // actual loss of admission, even though no wire field changed.
+        let mut blocked = changed_rates;
+        blocked[1].admission = Admission::Blocked;
+        assert_eq!(
+            txn.arm(request(&blocked, Trigger::Mu), &caps, table),
+            Err(Error::Admission)
+        );
+        assert_eq!(txn.phase(), Phase::Reserved);
+        txn.arm(original, &caps, table)
+            .map_err(|e| format!("{e:?}"))?;
+        assert_eq!(txn.phase(), Phase::Armed);
+        Ok(())
+    })
+}

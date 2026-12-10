@@ -183,7 +183,16 @@ fn live(registry: &Registry<'_>, peer: Resolved) -> Result<u64, Error> {
 }
 
 impl Request<'_> {
-    fn header(&self, services: &Services) -> Result<Prepared, Error> {
+    // One streaming validation path, shared by reservation and revalidation.
+    // Complete current admission checks before comparing the saved request;
+    // a changed earlier member must not hide lost authorization later.
+    #[inline(never)]
+    fn validate(
+        &self,
+        services: &Services,
+        registry: &Registry<'_>,
+        mut visit: impl FnMut(usize, Member),
+    ) -> Result<Prepared, Error> {
         if self.role != Kind::Ap || !services.contains(SERVICE) || !services.contains(HE_SERVICE) {
             return Err(Error::Unsupported);
         }
@@ -198,26 +207,6 @@ impl Request<'_> {
         {
             return Err(Error::Geometry);
         }
-        let first = self.users.first().ok_or(Error::Geometry)?;
-        let (bytes, len) = self.encode(first, count)?;
-        Ok(Prepared {
-            route: self.route,
-            generation: self.generation,
-            trigger: self.trigger,
-            count,
-            timeout_ns: self.timeout_ns,
-            bytes,
-            len,
-        })
-    }
-
-    // Validate each original member directly against retained storage.
-    // No full second transaction or array of peer snapshots is created.
-    fn visit_members(
-        &self,
-        registry: &Registry<'_>,
-        mut visit: impl FnMut(usize, Member) -> Result<(), Error>,
-    ) -> Result<(), Error> {
         let first = self.users.first().ok_or(Error::Geometry)?;
         let mut occupied = [0; 4];
         for (index, user) in self.users.iter().enumerate() {
@@ -263,10 +252,20 @@ impl Request<'_> {
                     footprint,
                     rates: user.rates,
                 },
-            )?;
+            );
         }
-        Ok(())
+        let (bytes, len) = self.encode(first, count)?;
+        Ok(Prepared {
+            route: self.route,
+            generation: self.generation,
+            trigger: self.trigger,
+            count,
+            timeout_ns: self.timeout_ns,
+            bytes,
+            len,
+        })
     }
+
     fn encode(&self, first: &User<'_>, count: usize) -> Result<([u8; MAX_BYTES], usize), Error> {
         let mut bytes = [0; MAX_BYTES];
         let len = match self.trigger {
@@ -604,22 +603,23 @@ impl Transaction {
         if self.phase != Phase::Retired {
             return Err(Error::Phase);
         }
-        let prepared = request.header(services)?;
         if self
             .prepared
             .as_ref()
-            .is_some_and(|old| prepared.generation <= old.generation)
+            .is_some_and(|old| request.generation <= old.generation)
         {
             return Err(Error::Identity);
         }
         self.members.fill(None);
-        if let Err(error) = request.visit_members(registry, |index, member| {
+        let prepared = match request.validate(services, registry, |index, member| {
             self.members[index] = Some(member);
-            Ok(())
         }) {
-            self.members.fill(None);
-            return Err(error);
-        }
+            Ok(prepared) => prepared,
+            Err(error) => {
+                self.members.fill(None);
+                return Err(error);
+            }
+        };
         self.prepared = Some(prepared);
         self.phase = Phase::Reserved;
         self.published = None;
@@ -640,16 +640,13 @@ impl Transaction {
         if self.phase != Phase::Reserved {
             return Err(Error::Phase);
         }
-        if request.header(services)? != *self.header()? {
+        let mut same = true;
+        let prepared = request.validate(services, registry, |index, member| {
+            same &= self.members[index] == Some(member);
+        })?;
+        if !same || prepared != *self.header()? {
             return Err(Error::Identity);
         }
-        request.visit_members(registry, |index, member| {
-            if self.members[index] == Some(member) {
-                Ok(())
-            } else {
-                Err(Error::Identity)
-            }
-        })?;
         self.phase = Phase::Armed;
         let prepared = self.header()?;
         Ok(&prepared.bytes[..prepared.len])
