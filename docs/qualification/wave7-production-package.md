@@ -1468,3 +1468,42 @@ emitted. The current build is RAM-configured, so use the normal .modules
 target to restore the normal kernel ABI for native module packaging.
 Evidence: linked-kernel.sha256, linked-module-closure.json, ram-verify.log,
 linked-notes.log, native-guard.log and build-resume.log in the above directory.
+
+### Separate cold-boot diagnostic path (2026-12-10, #355/#404)
+
+PR #60 is merged as 70f33e957ad0c47a9528022c127c3d6bc7793a47;
+obsolete PR worktree/branch removed. Restored the actual normal production
+ABI with the ordinary OpenWrt .modules target (job job_e6277d3e8075,
+restore-normal.log, success). The normal .config, vermagic, Module.symvers,
+auto.conf, autoconf.h and vmlinux hashes survived private alternate config
+generation; the two qualified boot artifacts remain retained.
+
+The separate remote OpenWrt branch wave7-coldboot-image-20261210 at
+c53ca08790106aae594563a56745a06108ffe28a implements the agreed #355/#404
+diagnostic contract without repinning production. Profile
+acer_wave7_native_coldboot selects only kmod-wireless-redox-ath12k-coldboot,
+build switch WIRELESS_REDOX_COLD_BOOT=1 and module
+wireless_ath12k_coldboot_native. The distinct DT and immutable marker,
+RAM-only FIT recipe, explicit one-shot admission, absence of automatic
+probe and warm-reboot recovery, mandatory non-unloadable kernel ABI and
+embedded kernel config proof separate diagnosis from production. The
+production acceptance predicate explicitly rejects diagnostic profiles and
+packages. The driver owns permanent retention of exposed resources;
+packaging is not evidence that the DMA fence is implemented.
+
+Actual OpenWrt defconfig/profile tests, both RF DTB builds, RF transition
+checks, diagnostic boot-policy tests and complete Wave7 host harness pass.
+Actual merged diagnostic Linux configuration passes the config predicate;
+Linux olddefconfig normalization is a separate check (initial 180s timeout,
+retry job job_74f940548ee7). No diagnostic kernel, native APK or FIT built
+yet: use exact #355 candidate when available, rebuild all kernel modules
+for the diagnostic ABI, and attest the actual emitted root, FIT, embedded
+RAM config and linked exports. Do not copy production kernel modules into
+the non-unloadable diagnostic ABI. #404 owns the independently witnessed
+full cold reset and physical admission; Linux watchdog absence is not a
+hardware reset witness. No hardware exposed.
+
+Evidence: /home/jan/build/wireless-redox/quality/coordinator-20261205/admissions/wave7-coldboot-image-20261210.
+Contract documentation: scripts/wave7/native-wireless-coldboot.md on
+the diagnostic OpenWrt branch. See #404 comment 7586027668 and #355
+comment 7586028607 for the exact shared handoff.
