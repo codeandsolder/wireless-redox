@@ -2,6 +2,7 @@
 #include <linux/jiffies.h>
 #include <linux/net.h>
 #include <linux/qrtr.h>
+#include <linux/rcupdate.h>
 #include <linux/slab.h>
 #include <net/net_namespace.h>
 #include <net/sock.h>
@@ -22,14 +23,23 @@ static void wireless_redox_qrtr_wake(struct sock *sk)
 {
 	struct wireless_redox_qrtr *owner;
 
-	/* The callback must only enqueue the Rust process worker. Detach
-	 * takes the write side, joining every callback that saw this owner.
+	/* GLINK can deliver QRTR datagrams directly in hard IRQ context.
+	 * Do not acquire the socket callback rwlock or change BH state.
+	 * The process owner retains the cookie until an RCU grace period
+	 * after unpublishing it. A stale callback after detach must still
+	 * wake the original retirement socket's interruptible waiter.
 	 */
-	read_lock_bh(&sk->sk_callback_lock);
+	rcu_read_lock();
 	owner = rcu_dereference_sk_user_data(sk);
-	if (owner)
+	if (owner) {
 		owner->wake(owner->cookie);
-	read_unlock_bh(&sk->sk_callback_lock);
+	} else {
+		struct socket_wq *wq = rcu_dereference(sk->sk_wq);
+
+		if (wq)
+			wake_up_interruptible_all(&wq->wait);
+	}
+	rcu_read_unlock();
 }
 
 int wireless_redox_qrtr_create(void **handle, u32 *node)
@@ -85,8 +95,8 @@ int wireless_redox_qrtr_attach(void *handle, void *cookie, void (*wake)(void *))
 	owner->old_ready = sk->sk_data_ready;
 	owner->old_error = sk->sk_error_report;
 	rcu_assign_sk_user_data(sk, owner);
-	sk->sk_data_ready = wireless_redox_qrtr_wake;
-	sk->sk_error_report = wireless_redox_qrtr_wake;
+	WRITE_ONCE(sk->sk_data_ready, wireless_redox_qrtr_wake);
+	WRITE_ONCE(sk->sk_error_report, wireless_redox_qrtr_wake);
 	owner->attached = true;
 	write_unlock_bh(&sk->sk_callback_lock);
 	return 0;
@@ -162,15 +172,22 @@ void wireless_redox_qrtr_detach(void *handle)
 {
 	struct wireless_redox_qrtr *owner = handle;
 	struct sock *sk = owner->sock->sk;
+	bool detached = false;
 
 	write_lock_bh(&sk->sk_callback_lock);
 	if (owner->attached) {
 		rcu_assign_sk_user_data(sk, NULL);
-		sk->sk_data_ready = owner->old_ready;
-		sk->sk_error_report = owner->old_error;
+		WRITE_ONCE(sk->sk_data_ready, owner->old_ready);
+		WRITE_ONCE(sk->sk_error_report, owner->old_error);
 		owner->attached = false;
+		detached = true;
 	}
 	write_unlock_bh(&sk->sk_callback_lock);
+	/* Never wait with the socket callback lock held. The serialized
+	 * process owner cannot release or replace its cookie until here.
+	 */
+	if (detached)
+		synchronize_rcu();
 }
 
 void wireless_redox_qrtr_destroy(void *handle)
