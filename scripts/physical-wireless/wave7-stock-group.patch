@@ -21,7 +21,7 @@
  
  /* protected with ath12k_hw_group_mutex */
  static struct list_head ath12k_hw_group_list = LIST_HEAD_INIT(ath12k_hw_group_list);
-@@ -2199,6 +2206,1161 @@
+@@ -2199,6 +2206,1126 @@
  	}
  }
  
@@ -937,38 +937,6 @@
 +	}
 +}
 +
-+/* Exact WBE1.4 RXDMA0 MLO producer register bases. Stock HIF
-+ * serializes dynamic LMAC window selection. Observe cursor candidates
-+ * separately until their layout is corroborated by the firmware.
-+ */
-+static noinline void wave7_group_rxdma_mlo_observe(struct ath12k_base *ab)
-+{
-+	static const u32 bases[] = { 0x9427f8, 0x942888 };
-+	static const u32 offsets[] = {
-+		0, 4, 8, 0xc, 0x10, 0x14, 0x18,
-+		0x74, 0x7c, 0x80, 0x84, 0x88,
-+	};
-+	static const u32 other[] = {
-+		0x943080, 0x943084, 0x943088, 0x94308c,
-+		0x943090, 0x943094, 0x943098, 0x94309c,
-+		0x944094, 0x944098,
-+	};
-+	unsigned int i, j;
-+	u32 reg;
-+
-+	if (!wave7_powered_mapping(ab))
-+		return;
-+	for (i = 0; i < ARRAY_SIZE(bases); i++)
-+		for (j = 0; j < ARRAY_SIZE(offsets); j++) {
-+			reg = bases[i] + offsets[j];
-+			pr_info("wave7-group: rx-mlo member=%s register=%08x value=%08x\n",
-+				dev_name(ab->dev), reg, ath12k_hif_read32(ab, reg));
-+		}
-+	for (i = 0; i < ARRAY_SIZE(other); i++)
-+		pr_info("wave7-group: rx-mlo member=%s register=%08x value=%08x\n",
-+			dev_name(ab->dev), other[i], ath12k_hif_read32(ab, other[i]));
-+}
-+
 +static noinline void ath12k_wave7_group_idle_observe(struct ath12k_base *ab,
 +						    unsigned int phase)
 +{
@@ -1149,9 +1117,6 @@
 +	if (mlo_attempted && wave7_group_probe == 8)
 +		for (i = 0; i < 2; i++)
 +			wave7_group_residual_observe(ag->ab[i]);
-+	if (mlo_attempted && wave7_group_probe == 8)
-+		for (i = 0; i < 2; i++)
-+			wave7_group_rxdma_mlo_observe(ag->ab[i]);
 +	/* Capture diagnostic state even when the new MLO stage times out. */
 +	if (acknowledged || mlo_attempted)
 +		for (i = 0; i < 2; i++)
@@ -1183,7 +1148,7 @@
  void ath12k_core_hw_group_cleanup(struct ath12k_hw_group *ag)
  {
  	struct ath12k_base *ab;
-@@ -2215,6 +3377,12 @@
+@@ -2215,6 +3342,12 @@
  	}
  
  	set_bit(ATH12K_GROUP_FLAG_UNREGISTER, &ag->flags);
