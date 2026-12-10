@@ -224,21 +224,12 @@ impl Event {
                 service,
                 payload,
                 poll_tx_pipe,
-            } => Self::Service {
-                endpoint,
-                service,
-                payload: Self::htc_payload_extent(payload),
-                poll_tx_pipe,
-            },
+            } => Self::service_event(endpoint, service, payload, poll_tx_pipe),
             Inbound::Regulatory {
                 notice,
                 payload,
                 poll_tx_pipe,
-            } => Self::Regulatory {
-                notice,
-                payload: Self::htc_payload_extent(payload),
-                poll_tx_pipe,
-            },
+            } => Self::regulatory_event(notice, payload, poll_tx_pipe),
             Inbound::Echo {
                 receipt,
                 poll_tx_pipe,
@@ -323,6 +314,32 @@ impl Event {
             Inbound::RawHtt(payload) => Self::RawHtt(Extent::new(0, payload.len())),
             Inbound::Control(control) => Self::from_control(control),
             Inbound::Discard => Self::Discard,
+        }
+    }
+
+    const fn service_event(
+        endpoint: Endpoint,
+        service: Service,
+        payload: &[u8],
+        poll_tx_pipe: u8,
+    ) -> Self {
+        Self::Service {
+            endpoint,
+            service,
+            payload: Self::htc_payload_extent(payload),
+            poll_tx_pipe,
+        }
+    }
+
+    const fn regulatory_event(
+        notice: wmi_regulatory::Notice,
+        payload: &[u8],
+        poll_tx_pipe: u8,
+    ) -> Self {
+        Self::Regulatory {
+            notice,
+            payload: Self::htc_payload_extent(payload),
+            poll_tx_pipe,
         }
     }
 
