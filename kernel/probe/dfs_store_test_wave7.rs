@@ -16,18 +16,24 @@ use wireless_cfg80211::regulatory::{
 };
 
 use super::{
-    dfs_store::{Broker, Preboot, Recovery, UnqualifiedJournal, monotonic_ms},
+    dfs_store::{
+        Broker, DeferredJournal, Journal, Preboot, Recovery, UnqualifiedJournal, monotonic_ms,
+    },
     reboot::{self, CHANNELS, NOP, SAVED},
     wave7_dfs_identity::FactoryIdentity,
-    wave7_services::{PhysicalRadios, Services},
+    wave7_services::{DfsHistory, PhysicalRadios, Services},
     wireless_core::Arena,
 };
 
 struct Fixture {
     services: Arc<Services>,
     pending: UnqualifiedJournal,
-    observed: (u64, u64),
     radio: NonZeroU64,
+    missing: UnqualifiedJournal,
+    missing_observed: (u64, u64),
+    missing_radio: NonZeroU64,
+    integrated: DeferredJournal,
+    integrated_history: DfsHistory,
 }
 
 kernel::sync::global_lock! {
@@ -124,25 +130,22 @@ pub(super) fn prepare(broker: &Arc<Broker>) -> Result {
     unsafe { FIXTURE.init() };
     let services = Services::new(broker.clone(), factory()?)?;
     persistent_group(&services)?;
-    let before = monotonic_ms();
     let preboot = services.preboot(external(Wave7Rf::External6))?;
-    let after = monotonic_ms();
     let radio = preboot.radio();
     let Preboot::Unqualified(pending) = preboot else {
         return Err(EINVAL);
     };
-    // Same physical key, despite different selected RF front end.
-    if !matches!(services.preboot(external(Wave7Rf::External5)), Err(EBUSY)) {
-        return Err(EINVAL);
-    }
-    let Recovery::Deferred(_integrated, integrated) =
+    let Recovery::Deferred(integrated, integrated_history) =
         services.recover(binding(Wave7Rf::Integrated, NonZeroU64::MIN), &[], NOP)?
     else {
         return Err(EINVAL);
     };
-    if integrated.radio() == radio
-        || integrated.dfs().len() != 14
-        || integrated.dfs().iter().any(|slot| slot.state().is_some())
+    if integrated_history.radio() == radio
+        || integrated_history.dfs().len() != 14
+        || integrated_history
+            .dfs()
+            .iter()
+            .any(|slot| slot.state().is_some())
     {
         return Err(EINVAL);
     }
@@ -152,14 +155,35 @@ pub(super) fn prepare(broker: &Arc<Broker>) -> Result {
     else {
         return Err(EINVAL);
     };
+    // The failed qualification retains the same physical key even
+    // when the second request selects a different external RF path.
     if !matches!(services.preboot(external(Wave7Rf::External5)), Err(EBUSY)) {
         return Err(EINVAL);
     }
+    // A separate physical key is never written by the fixture. The
+    // late daemon must confirm absence, without restarting the NOP.
+    let missing_radio = NonZeroU64::new(100).ok_or(EINVAL)?;
+    let before = monotonic_ms();
+    let Preboot::Unqualified(missing) = Journal::preboot(
+        broker.clone(),
+        RadioKey([20; 16]),
+        missing_radio,
+        &CHANNELS,
+        |n| Arena::allocate(n, DfsSlot::empty),
+    )?
+    else {
+        return Err(EINVAL);
+    };
+    let after = monotonic_ms();
     *FIXTURE.lock() = Some(Fixture {
         services,
         pending,
-        observed: (before, after),
         radio,
+        missing,
+        missing_observed: (before, after),
+        missing_radio,
+        integrated,
+        integrated_history,
     });
     Ok(())
 }
@@ -180,44 +204,49 @@ pub(super) fn recover(broker: &Arc<Broker>) -> Result {
     let Fixture {
         services,
         pending,
-        observed,
         radio: old,
+        missing,
+        missing_observed,
+        missing_radio,
+        integrated,
+        integrated_history,
     } = FIXTURE.lock().take().ok_or(EINVAL)?;
-    // The daemon is now connected, but the original preboot load was
-    // unavailable. Qualification preserves its monotonic origin and
-    // cannot acknowledge or overwrite the newly available disk journal.
-    let Recovery::Deferred(deferred, history) = pending
+    verify_missing(missing, missing_radio, missing_observed)?;
+    // A previously qualified but deferred integrated owner may now
+    // acquire writable journal custody without losing its original time.
+    let original = (integrated_history.radio(), integrated_history.last_time());
+    let (integrated, integrated_history) = services
+        .retry(integrated, integrated_history)
+        .map_err(|(error, _, _)| error)?;
+    if (integrated_history.radio(), integrated_history.last_time()) != original
+        || integrated_history.dfs().len() != 14
+        || integrated_history
+            .dfs()
+            .iter()
+            .any(|slot| slot.state().is_some())
+    {
+        return Err(EINVAL);
+    }
+    drop((integrated, integrated_history));
+    // The daemon now has the original valid journal. A failed
+    // allocation must retain the original unresolved reservation.
+    let Err((ENOMEM, pending)) =
+        pending.qualify(&CHANNELS, NOP, |_| Err::<Arena<DfsSlot>, _>(ENOMEM))
+    else {
+        return Err(EINVAL);
+    };
+    if !matches!(services.preboot(external(Wave7Rf::External5)), Err(EBUSY)) {
+        return Err(EINVAL);
+    }
+    // The exact preboot identity has never issued a grant or checkpoint.
+    // Restore directly, with no provisional RF authority or reincarnation.
+    let Recovery::Ready(journal, history) = pending
         .qualify(&CHANNELS, NOP, |n| Arena::allocate(n, DfsSlot::empty))
         .map_err(|(error, _)| error)?
     else {
         return Err(EINVAL);
     };
-    if history.radio() != old
-        || !(observed.0..=observed.1).contains(&history.last_time())
-        || history.dfs().len() != 88
-        || history
-            .dfs()
-            .iter()
-            .filter_map(|s| s.state())
-            .map(|(c, _)| c)
-            .ne(CHANNELS)
-        || history
-            .dfs()
-            .iter()
-            .filter_map(|s| s.state())
-            .any(|(_, state)| {
-                state
-                    != (DfsState::NonOccupancy {
-                        until_ms: history.last_time() + NOP,
-                    })
-            })
-    {
-        return Err(EINVAL);
-    }
-    let (journal, history) = services
-        .retry(deferred, history)
-        .map_err(|(error, _, _)| error)?;
-    if history.radio() == old || history.dfs().len() != 88
+    if history.radio() != old || history.dfs().len() != 88
         || !history.dfs().iter().any(|slot| {
             matches!(slot.state(), Some((c, DfsState::AvailableIndefinitely { .. })) if c == CHANNELS[0])
         })
@@ -251,6 +280,43 @@ pub(super) fn recover(broker: &Arc<Broker>) -> Result {
     }
     pr_info!("DFS STORE WAVE7 PHYSICAL SWITCH PASS\n");
     pr_info!("DFS STORE WAVE7 PERSISTENT PREBOOT PASS\n");
+    pr_info!("DFS STORE WAVE7 LATE JOURNAL RECOVERY PASS\n");
+    Ok(())
+}
+
+/// A late authoritative missing reply preserves the original
+/// preboot NOP instant, rather than starting a new interval.
+#[inline(never)]
+fn verify_missing(pending: UnqualifiedJournal, radio: NonZeroU64, observed: (u64, u64)) -> Result {
+    let Recovery::Ready(_journal, history) = pending
+        .qualify(&CHANNELS, NOP, |n| Arena::allocate(n, DfsSlot::empty))
+        .map_err(|(error, _)| error)?
+    else {
+        return Err(EINVAL);
+    };
+    if history.radio() != radio
+        || !(observed.0..=observed.1).contains(&history.last_time())
+        || history.dfs().len() != CHANNELS.len()
+        || history
+            .dfs()
+            .iter()
+            .filter_map(|s| s.state())
+            .map(|(c, _)| c)
+            .ne(CHANNELS)
+        || history
+            .dfs()
+            .iter()
+            .filter_map(|s| s.state())
+            .any(|(_, state)| {
+                state
+                    != (DfsState::NonOccupancy {
+                        until_ms: history.last_time() + NOP,
+                    })
+            })
+    {
+        return Err(EINVAL);
+    }
+    pr_info!("DFS STORE WAVE7 LATE JOURNAL MISSING PASS\n");
     Ok(())
 }
 

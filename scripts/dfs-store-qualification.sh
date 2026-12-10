@@ -78,6 +78,8 @@ verify_deferred() {
     done
     test "$(rg -c 'DFS STORE WAVE7 PHYSICAL SWITCH PASS' "$1")" -eq "$2"
     test "$(rg -c 'DFS STORE WAVE7 PERSISTENT PREBOOT PASS' "$1")" -eq "$2"
+    test "$(rg -c 'DFS STORE WAVE7 LATE JOURNAL MISSING PASS' "$1")" -eq "$2"
+    test "$(rg -c 'DFS STORE WAVE7 LATE JOURNAL RECOVERY PASS' "$1")" -eq "$2"
 }
 
 for boot in first second; do
