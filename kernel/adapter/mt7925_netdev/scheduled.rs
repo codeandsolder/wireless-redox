@@ -25,9 +25,10 @@ use wireless_mt7925::{
     management_tx::Receipt as ManagementReceipt,
     regulatory::{self, Client, Permit, Usage},
     station::Kind,
-    status::{self, Station},
+    status::Station,
+    tx_status_telemetry::{AckPolicy, PacketBinding, PacketObservation},
     token, tx,
-    tx_admission::{Grant, InterfaceRoute, Waveform},
+    tx_admission::{Grant, InterfaceRoute, PacketEgress, Waveform},
     txfree,
 };
 
@@ -153,6 +154,26 @@ impl Proofs {
         Ok(Arc::new(Self { waveforms, native }, GFP_KERNEL)?)
     }
 
+    /// Original RF context for one resolved firmware egress incarnation.
+    /// All original waveform grants for that BSS must agree on context.
+    pub(crate) fn egress_context(
+        &self,
+        epoch: wireless_mt7925::session::Epoch,
+        egress: PacketEgress,
+    ) -> Option<rf::Context> {
+        let mut matching = self.waveforms.iter().filter(|entry| {
+            entry.interface.epoch == epoch
+                && entry.interface.incarnation == egress.interface
+        });
+        let context = matching.next()?.grant.context;
+        if context.channel.primary() != egress.primary
+            || matching.any(|entry| entry.grant.context != context)
+        {
+            return None;
+        }
+        Some(context)
+    }
+
     pub(crate) fn contains(&self, ticket: rf::Ticket) -> bool {
         self.waveforms
             .iter()
@@ -253,6 +274,8 @@ impl Account {
         };
         let report = if publication.mac().status_requested() {
             ReportPolicy::Required
+        } else if !publication.route().control() && !policy.flags.has(Flags::NO_ACK) {
+            ReportPolicy::Sampled
         } else {
             ReportPolicy::Untracked
         };
@@ -559,6 +582,59 @@ impl Pending {
         self.0.account.management()
     }
 
+    /// Project only the original ordinary data packet's matched receipt.
+    /// The actual fallback link is resolved from the immutable authorization,
+    /// not from today's station/BSS inventory or the originally selected WCID.
+    #[inline(never)]
+    pub(crate) fn observation(&self) -> Option<PacketObservation> {
+        use wireless_mac80211::rate_quality::Traffic as MeasuredTraffic;
+        let packet = &self.0;
+        if packet.lease.is_some() {
+            return None;
+        }
+        let Retirement::Physical {
+            token,
+            firmware,
+            status: Evidence::Tracked(receipt),
+        } = packet.account.retirement else {
+            return None;
+        };
+        if token.epoch() != packet.station.epoch
+            || token.id() != firmware.id
+            || receipt.ticket().station() != packet.station
+        {
+            return None;
+        }
+        let Owner::Data(publication) = packet.account.owner else {
+            return None;
+        };
+        let route = publication.route();
+        let traffic = match route.traffic() {
+            Traffic::Data(tid) => MeasuredTraffic::Qos(tid),
+            Traffic::NonQos => MeasuredTraffic::NonQos,
+            _ => return None,
+        };
+        let authority = packet.authority()?;
+        let egress = authority.packet_egress(receipt.telemetry()?)?;
+        let context = packet.account.proofs.egress_context(packet.station.epoch, egress)?;
+        let payload_bytes = packet.with_bytes(|span| {
+            let frame = wireless_ieee80211::msdu::Ethernet::from_wire(span).ok()?;
+            u32::try_from(frame.payload.len()).ok()
+        }).ok().flatten()?;
+        PacketObservation::new(receipt, authority, &PacketBinding {
+            interface: route.source().connection.interface(),
+            peer: publication.peer_lifetime(),
+            traffic,
+            payload_bytes,
+            context,
+            ack: if packet.request.flags.has(Flags::NO_ACK) {
+                AckPolicy::Unqualified
+            } else {
+                AckPolicy::Required
+            },
+        })
+    }
+
     /// The original status service has joined both DMA owners and its
     /// independent PID lease. Never treat a token release as a positive ACK.
     pub(crate) fn management_terminal(&self) -> Result<bool> {
@@ -572,20 +648,13 @@ impl Pending {
             Retirement::Physical {
                 token,
                 firmware,
-                status: Evidence::Tracked { ticket, outcome },
+                status: Evidence::Tracked(status),
             } if token.epoch() == packet.station.epoch
                 && token.id() == firmware.id
-                && ticket.station() == packet.station =>
+                && status.ticket().station() == packet.station =>
             {
-                match outcome {
-                    status::Outcome::Reported(report)
-                        if report.wlan == packet.station.wlan && report.pid == ticket.pid() =>
-                    {
-                        Ok(report.acknowledged() == Some(true))
-                    }
-                    status::Outcome::Timeout | status::Outcome::Canceled => Ok(false),
-                    _ => Err(EINVAL),
-                }
+                Ok(status.telemetry().and_then(|report| report.packet_ack(AckPolicy::Required))
+                    == Some(true))
             }
             Retirement::Physical { .. } => Err(EINVAL),
         }
@@ -633,17 +702,12 @@ impl Pending {
         let publication = publication.mac();
         let acked = match evidence {
             Retirement::Physical {
-                status:
-                    Evidence::Tracked {
-                        ticket,
-                        outcome: status::Outcome::Reported(report),
-                    },
+                status: Evidence::Tracked(status),
                 ..
-            } if ticket.station() == packet.station
-                && report.wlan == packet.station.wlan
-                && report.pid == ticket.pid() =>
+            } if status.ticket().station() == packet.station =>
             {
-                report.acknowledged() == Some(true)
+                status.telemetry().and_then(|report| report.packet_ack(AckPolicy::Required))
+                    == Some(true)
             }
             _ => false,
         };
