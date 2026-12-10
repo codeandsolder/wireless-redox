@@ -9,9 +9,11 @@ This document tracks the additional native transaction-ownership boundary.
 The AP owner needs one persistent slot per original AP incarnation. It is
 not valid to borrow the original beacon/request buffer or a temporary
 topology enumeration across a firmware send or a timer callback.
-The slot retains a bounded copy of the exact route inventory, beacon time,
-and up to two validated advertisement elements. It publishes only the exact
-preview under its original shared authority revision.
+The slot retains bounded original VIF/switch-token keys, beacon time, up to
+two validated advertisement elements, the authoritative projected snapshot,
+and the exact encoded command bytes. It publishes only the exact preview
+under its original shared authority revision. The full route clock and link
+proof is checked during reservation; callbacks need not reconstruct it.
 
 A successful reservation returns the command length and an opaque ticket
 containing the original target, shared revision and non-repeating slot
@@ -33,10 +35,21 @@ timestamp. The ticket is host correlation, not evidence that a late
 physical event belongs to a fresh request. The transport must fence the
 original command/event stream before reusing a slot.
 
-The concrete AP frontend must serialize CE doorbell publication with
-shared intent publication, and must independently qualify the exact firmware
+The publication guard validates the actual mapped payload, original command
+route and unchanged authority preview before the CE doorbell. The same
+exclusive guard retains the authority and slot through publication; dropping
+it does not commit intent or establish a fence. The concrete AP frontend
+must independently qualify the exact firmware
 schema, timer clocks/tokens, link inventory, beacon/RNR coherence and
 TX/BA/RF gating. A timer-complete slot is not a hardware acknowledgement.
 The live MLO frontend and physical acceptance remain under #419, dependent
 on #232 and #311. No native firmware transmission or hardware acceptance
 is claimed by this host-side change.
+
+## Host validation
+
+Pinned nightly-2026-12-03, managed sccache: all 16 focused broadcast TTLM
+behavioral tests and strict Clippy (`-D warnings`) pass. Coverage includes
+identical-command slot reuse with stale callbacks, dropped request buffers,
+raw ingress on distinct original VIFs sharing a numeric VDEV, explicit
+expiry attribution, and rejected changed/truncated mapped payloads.

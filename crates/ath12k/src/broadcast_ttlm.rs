@@ -885,9 +885,21 @@ impl Slot {
             sequence,
         };
         let after = authority.preview_advertisement(request.beacon, request.elements)?;
+        self.install_reservation(ticket, request, &after, out)
+    }
+
+    // Keep owned pending-state construction out of the preview frame on ARM64.
+    #[inline(never)]
+    fn install_reservation(
+        &mut self,
+        ticket: Ticket,
+        request: Request<'_>,
+        after: &Advertisement,
+        out: &mut [u8],
+    ) -> Result<Prepared, Error> {
         current_expiry_expected(after.expiry, after.planned.map(|planned| planned.switch))?;
         let elements = Elements::new(request.elements)?;
-        let size = encode_snapshot(request, &after, out)?;
+        let size = encode_snapshot(request, after, out)?;
         self.command.bytes[..size].copy_from_slice(&out[..size]);
         self.command.len = size;
         self.routes.fill(None);
@@ -908,10 +920,10 @@ impl Slot {
             original_future_expiry: after.planned.and_then(|planned| planned.expiry),
             evidence: [Evidence::default(); MAX_LINKS],
         };
-        self.current = Some(after);
+        self.current = Some(*after);
         self.pending = Some(pending);
         self.active = Some(ticket);
-        self.sequence = sequence.get();
+        self.sequence = ticket.sequence.get();
         Ok(Prepared {
             ticket,
             bytes: size,
