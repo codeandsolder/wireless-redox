@@ -1156,3 +1156,17 @@ Regression checks original interior extended coordinates and actual
 host read brackets, expired short continuity, exact 50/50 projection
 and incompatible 1ms age (436257b6); final verification below.
 No physical operation, no inferred calibrated absolute timing.
+
+Final combined verification: exact full ARM64 stack audit passed
+(job_fe8ba0018fa6), 2924 functions across five objects:
+IEEE80211 69/max544 B, cfg80211 225/max1456 B, mac80211
+452/max1744 B, ath12k 874/max1952 B, adapter1304/max2032 B.
+Native controller PPDU-start/user inspect464 B, direct TQM
+reference read96 B. No oversized frame remains. Final original
+146-record replay regression and strict example Clippy passed
+(job_18e22a9c9a24), including exact 50/50 projection, original
+bracket overlap and rejection of all 50 under incompatible 1ms
+maximum age. 416 distinct focused tests (414 earlier combined,
+one new WBM evidence regression, one new corpus regression).
+Latest main cfd26211 changes only CI workflow pins since prior
+main939f209a. Preview remains separate from serial publication.
