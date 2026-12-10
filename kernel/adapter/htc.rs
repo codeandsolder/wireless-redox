@@ -39,6 +39,9 @@ pub(crate) mod management;
 #[path = "htc/deferred.rs"]
 mod deferred;
 
+#[path = "htc/boot_evidence.rs"]
+mod boot_evidence;
+
 /// The protocol dispatcher owns WMI/HTT state and any asynchronous recovery
 /// work. It must not synchronously join CE work or destroy the HIF from a
 /// callback. Ordered ingress delivery and management retirement run in

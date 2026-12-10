@@ -165,6 +165,7 @@ impl<P: Protocol> Controller<P> {
                     drop(received.owner);
                     self.deliver_management(retired);
                 } else {
+                    super::boot_evidence::observe(self.shared.boot, event, &received.owner);
                     let wake = Self::startup_event(event, &received.owner);
                     self.shared
                         .protocol
