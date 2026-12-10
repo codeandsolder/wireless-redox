@@ -372,7 +372,9 @@ impl Pending {
     fn live(&self, registry: &Registry<'_>) -> Result<(), Error> {
         registry.migration_live(self.ticket.station, self.ticket.generation)?;
         for route in [self.old, self.new] {
-            if registry.migration_route(self.ticket.station, self.ticket.generation, route.link)? != route {
+            if registry.migration_route(self.ticket.station, self.ticket.generation, route.link)?
+                != route
+            {
                 return Err(Error::Identity);
             }
         }
@@ -409,9 +411,15 @@ impl Pending {
     }
 
     fn check_event_barrier(&mut self, boot: BootIdentity) -> Result<(), Error> {
-        if self.members.boots.iter().enumerate().any(|(index, original)| {
-            *original == Some(boot) && self.event_devices & (1u8 << index) != 0
-        }) {
+        if self
+            .members
+            .boots
+            .iter()
+            .enumerate()
+            .any(|(index, original)| {
+                *original == Some(boot) && self.event_devices & (1u8 << index) != 0
+            })
+        {
             // A supposedly held ingress barrier did not exclude an original
             // event. None of the recorded barriers can justify reopening.
             self.phase = Phase::Recovery;
@@ -562,7 +570,10 @@ impl Owner {
             return Err(Error::State);
         }
         p.expired(now)?;
-        p.live(registry)?;
+        if let Err(error) = p.live(registry) {
+            p.phase = Phase::Recovery;
+            return Err(error);
+        }
         let len = command(
             u8::try_from(p.old.spec.vif.vdev).map_err(|_| Error::Identity)?,
             &[Entry {
@@ -594,17 +605,35 @@ impl Owner {
         Ok(())
     }
 
-    /// Withdraw a command known never to have been published. The original
-    /// peer must still be live; actual producer gates are reopened by caller.
+    /// Withdraw a command proven never to have been published. All original
+    /// participants must remain live. Restore any adapter-local admission
+    /// gates under the exclusive registry borrow before reopening lookup.
     ///
     /// # Errors
-    /// Stale ticket, already published, or stale original peer.
-    pub fn withdraw(&mut self, ticket: Ticket, registry: &mut Registry<'_>) -> Result<(), Error> {
+    /// Stale ticket, published command, changed topology or failed restoration.
+    pub fn withdraw(
+        &mut self,
+        ticket: Ticket,
+        registry: &mut Registry<'_>,
+        restore: impl FnOnce(Resolved) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         let p = self.pending(ticket)?;
         if p.phase != Phase::Prepared {
             return Err(Error::State);
         }
-        registry.finish_migration(ticket.station, ticket.generation, p.old)?.commit();
+        let publication = match registry.finish_migration(ticket.station, ticket.generation, p.old)
+        {
+            Ok(publication) => publication,
+            Err(error) => {
+                p.phase = Phase::Recovery;
+                return Err(error.into());
+            }
+        };
+        if let Err(error) = restore(p.old) {
+            p.phase = Phase::Recovery;
+            return Err(error);
+        }
+        publication.commit();
         self.pending = None;
         Ok(())
     }
@@ -715,11 +744,7 @@ impl Owner {
     ///
     /// # Errors
     /// Stale ticket/route, duplicate domain or unpublished transaction.
-    pub fn fenced(
-        &mut self,
-        registry: &Registry<'_>,
-        receipt: FenceReceipt,
-    ) -> Result<(), Error> {
+    pub fn fenced(&mut self, registry: &Registry<'_>, receipt: FenceReceipt) -> Result<(), Error> {
         let p = self.pending(receipt.ticket)?;
         if p.phase == Phase::Prepared {
             return Err(Error::State);
@@ -899,7 +924,12 @@ impl Owner {
         proof: &Quiesced,
     ) -> Result<(), Error> {
         let p = self.pending(ticket)?;
-        if p.members.boots.iter().flatten().any(|boot| !proof.contains(*boot)) {
+        if p.members
+            .boots
+            .iter()
+            .flatten()
+            .any(|boot| !proof.contains(*boot))
+        {
             return Err(Error::Identity);
         }
         registry.retire_migration(ticket.station, ticket.generation, proof)?;

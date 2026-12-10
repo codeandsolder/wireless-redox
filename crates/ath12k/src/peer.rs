@@ -1426,7 +1426,8 @@ impl<'a> Registry<'a> {
                         serial,
                     })
                 }),
-            retirable: !migrating && link.pending.is_none()
+            retirable: !migrating
+                && link.pending.is_none()
                 && (link.phase == Phase::Reserved
                     || (link.phase == Phase::Unmapped && link.delete_ack)),
         })
@@ -1840,7 +1841,10 @@ impl<'a> Registry<'a> {
     /// Bind an independently established primary once. Subsequent callers
     /// cannot replace the original primary outside a fenced migration.
     pub(crate) fn bind_primary(&mut self, route: Resolved) -> Result<(), Error> {
-        if route.mld.is_none() || self.live_link(route.link)? != route || !self.associated(route.link)? {
+        if route.mld.is_none()
+            || self.live_link(route.link)? != route
+            || !self.associated(route.link)?
+        {
             return Err(Error::WrongPhase);
         }
         let station = self.station_mut(route.station)?;
@@ -1908,7 +1912,10 @@ impl<'a> Registry<'a> {
 
     fn migration(&self, station: StationId, generation: NonZeroU64) -> Result<&Station, Error> {
         let station = self.station(station)?;
-        if station.migration.is_none_or(|migration| migration.generation != generation) {
+        if station
+            .migration
+            .is_none_or(|migration| migration.generation != generation)
+        {
             return Err(Error::WrongOperation);
         }
         Ok(station)
@@ -1977,6 +1984,7 @@ impl<'a> Registry<'a> {
         generation: NonZeroU64,
         route: Resolved,
     ) -> Result<MigrationFinish<'_>, Error> {
+        self.migration_live(station, generation)?;
         let owner = self.migration(station, generation)?;
         if owner.primary != Some(route.link)
             && !owner.migration.is_some_and(|m| m.destination == route.link)
@@ -2017,15 +2025,17 @@ impl<'a> Registry<'a> {
     /// Stop new admission before issuing the firmware delete command.
     ///
     /// # Errors
-    /// Requires a live or mapped link.
+    /// Requires a live or mapped link outside an active migration.
     pub fn begin_delete(&mut self, id: LinkId) -> Result<(), Error> {
         let link = self.link(id)?;
+        let station = self.station(link.station)?;
+        if station.migration.is_some() {
+            return Err(Error::Busy);
+        }
         if !matches!(link.phase, Phase::Live | Phase::Mapped) {
             return Err(Error::WrongPhase);
         }
-        if link.pending.is_some()
-            || self.partner_referenced(self.station(link.station)?, link.spec.hardware_link)
-        {
+        if link.pending.is_some() || self.partner_referenced(station, link.spec.hardware_link) {
             return Err(Error::Busy);
         }
         if let Some(link) = self.links[index(id.slot)].0.as_mut() {
@@ -2132,7 +2142,8 @@ impl<'a> Registry<'a> {
             return Err(Error::WrongPhase);
         }
         let station = self.station(link.station)?;
-        if station.migration.is_some() || self.partner_referenced(station, link.spec.hardware_link) {
+        if station.migration.is_some() || self.partner_referenced(station, link.spec.hardware_link)
+        {
             return Err(Error::Busy);
         }
         self.retire_link(link)
@@ -2218,12 +2229,14 @@ impl<'a> Registry<'a> {
     /// Stop admission through every link of this station.
     ///
     /// # Errors
-    /// Rejects a stale station identity.
+    /// Rejects a stale station identity or an active migration. The
+    /// migration owner must resolve or physically retire it before deletion.
     pub fn begin_station_delete(&mut self, id: StationId) -> Result<(), Error> {
-        self.station(id)?;
-        if let Some(station) = self.stations[index(id.slot)].0.as_mut() {
-            station.deleting = true;
+        let station = self.station_mut(id)?;
+        if station.migration.is_some() {
+            return Err(Error::Busy);
         }
+        station.deleting = true;
         Ok(())
     }
 
