@@ -21,6 +21,7 @@ wave7-cold-boot.sh start CAMPAIGN WORKER LEASE PINS_RECEIPT STOCK_RECEIPT UNEXPO
 wave7-cold-boot.sh diagnose CAMPAIGN WORKER LEASE PINS_RECEIPT STOCK_RECEIPT UNEXPOSED_RECEIPT OBSERVATION_SECONDS NEW_RECEIPT
 wave7-cold-boot.sh restored CAMPAIGN WORKER LEASE STOCK_RECEIPT DIAGNOSTIC_RECEIPT_OR_none EXTERNAL_POWER_EVIDENCE NEW_RECEIPT
 wave7-cold-boot.sh measurement-pins PINS_RECEIPT RUNNING_RECEIPT
+wave7-cold-boot.sh measurement-chain PINS STOCK UNEXPOSED START RUNNING DIAGNOSE
 wave7-cold-boot.sh hold-check LEASE
 wave7-cold-boot.sh self-test [SCRATCH]
 
@@ -99,6 +100,21 @@ receipt_sealed() {
     expected=$(cat "$root/$filename") || return 1
     actual=$("$generator" "$root") || return 1
     [[ -n $expected && $actual == "$expected" ]]
+}
+# Archived measurements are self-contained regular files. Check paths from
+# the known seal generator, never from the receipt's untrusted manifest.
+archived_receipt() {
+    local generator=$1 root=$2 filename=$3 expected_status=$4 actual line path
+    [[ -d $root && ! -L $root && -f $root/status && ! -L $root/status &&
+       $(cat "$root/status") == "$expected_status" &&
+       -f $root/$filename && ! -L $root/$filename ]] || return 1
+    actual=$("$generator" "$root") || return 1
+    [[ -n $actual && $actual == "$(cat "$root/$filename")" ]] || return 1
+    while IFS= read -r line; do
+        [[ ${line:64:2} == '  ' ]] || return 1
+        path=${line:66}
+        [[ -f $root/$path && ! -L $root/$path ]] || return 1
+    done <<<"$actual"
 }
 pin_seal() (
     cd "$1"
@@ -240,6 +256,14 @@ diagnostic_seal() (
     sha256sum pins.txt pins.sha256 stock.sha256 lease.txt hold.json harness-revision \
         unexposed.sha256 observation-seconds diagnostic.rc diagnostic.stdout diagnostic.stderr
 )
+diagnostic_result() {
+    local receipt=$1 prior=$2
+    observation_budget "$(cat "$receipt/observation-seconds")" || return 1
+    [[ $(cat "$receipt/diagnostic.rc") == 0 &&
+       $(field "$receipt/diagnostic.stdout" diagnostic_boot_id) == "$prior" &&
+       $(rg -Fxc "COLD_BOOT_IRQ_SNAPSHOT_PASS diagnostic $prior" "$receipt/diagnostic.stdout") == 1 &&
+       $(rg -Fxc COLD_BOOT_DIAGNOSTIC_CAPTURE_PASS "$receipt/diagnostic.stdout") == 1 ]]
+}
 diagnose() (
     [[ $# == 8 ]] || usage
     local campaign=$1 worker=$2 lease=$3 pins=$4 stock=$5 previous=$6 seconds=$7 out=$8
@@ -269,10 +293,7 @@ diagnose() (
     diagnostic_seal "$out" >"$out/diagnostic.sha256"
     lease_check "$worker" "$lease"
     [[ $(hold_check "$lease") == "$hold" ]] || die 'recovery hold changed'
-    [[ $rc == 0 && $(field "$out/diagnostic.stdout" diagnostic_boot_id) == "$prior" &&
-       $(rg -Fxc "COLD_BOOT_IRQ_SNAPSHOT_PASS diagnostic $prior" "$out/diagnostic.stdout") == 1 &&
-       $(rg -Fxc COLD_BOOT_DIAGNOSTIC_CAPTURE_PASS "$out/diagnostic.stdout") == 1 ]] ||
-        die 'diagnostic capture incomplete; retain hold'
+    diagnostic_result "$out" "$prior" || die 'diagnostic capture incomplete; retain hold'
     printf 'diagnostic-captured\n' >"$out/status"
     printf 'COLD BOOT READ-ONLY DIAGNOSTIC: %s\n' "$out"
 )
@@ -436,6 +457,64 @@ measurement_pins() (
     observation_artifact "$running/observation.txt" "$pins/pins.txt" running ||
         die 'diagnostic observation does not bind actual artifact'
     printf '%s\n' "$stock $id $release $knote $module $modhash $mnote $confighash $payload"
+)
+# Check the original issue-owned lease scope, not its present-day expiry.
+# Different workers may recover a held device; only the original campaign
+# and issue scope have to agree throughout the historical receipt chain.
+historical_scope() {
+    local receipt=$1 campaign devices revision
+    campaign=$(field "$receipt/lease.txt" campaign) || return 1
+    devices=$(field "$receipt/lease.txt" devices) || return 1
+    revision=$(cat "$receipt/harness-revision")
+    [[ $(field "$receipt/lease.txt" issue) == 404 &&
+       -n $(field "$receipt/lease.txt" owner) &&
+       ,$devices, == *,Wave7,* &&
+       $revision =~ ^[0-9a-f]{40}$ ]] || return 1
+    jq -e --arg campaign "$campaign" '
+        type=="object" and .device=="Wave7" and .issue=="404" and
+        .campaign==$campaign and .cleared_at==null
+    ' "$receipt/hold.json" >/dev/null
+}
+
+# Read-only archived chain validation. No current lease, SSH, restoration,
+# module action or retirement proof is needed or implied by this command.
+measurement_chain() (
+    [[ $# == 6 ]] || usage
+    local pins=$1 stock=$2 before=$3 start=$4 running=$5 diagnostic=$6
+    local hold prior started values stock_boot boot rest before_hash receipt
+    [[ -d $stock && ! -L $stock && -f $stock/status && ! -L $stock/status &&
+       $(cat "$stock/status") == stock-snapshot && -f $stock/stock.txt &&
+       ! -L $stock/stock.txt ]] || die 'original stock snapshot required'
+    archived_receipt pin_seal "$pins" pins.sha256 observation-pins ||
+        die 'archived pin seal mismatch'
+    archived_receipt observation_seal "$before" observation.sha256 observed-unexposed ||
+        die 'archived pre-exposure seal mismatch'
+    archived_receipt start_seal "$start" start.sha256 started-diagnostic ||
+        die 'archived start seal mismatch'
+    archived_receipt observation_seal "$running" observation.sha256 observed-running ||
+        die 'archived running seal mismatch'
+    archived_receipt diagnostic_seal "$diagnostic" diagnostic.sha256 diagnostic-captured ||
+        die 'archived diagnostic seal mismatch'
+    hold=$(cat "$before/hold.json")
+    for receipt in "$before" "$start" "$running" "$diagnostic"; do
+        historical_scope "$receipt" || die 'invalid historical Wave7 coldboot lease scope'
+    done
+    values=$(measurement_pins "$pins" "$running") || die 'running diagnostic admission rejected'
+    read -r stock_boot boot rest <<<"$values"
+    [[ -n $rest && $stock_boot == "$(field "$stock/stock.txt" boot_id)" ]] ||
+        die 'running stock identity differs'
+    prior=$(verify_unexposed "$pins" "$stock" "$hold" "$before") || die 'invalid original observation'
+    started=$(verify_started "$pins" "$stock" "$hold" "$start") || die 'invalid original start'
+    [[ $prior == "$boot" && $started == "$boot" ]] || die 'original boot chain differs'
+    bound_inputs "$pins" "$stock" "$hold" "$running"
+    bound_inputs "$pins" "$stock" "$hold" "$diagnostic"
+    before_hash=$(digest "$before/observation.sha256")
+    [[ $(cat "$start/unexposed.sha256") == "$before_hash" &&
+       $(cat "$diagnostic/unexposed.sha256") == "$before_hash" &&
+       $(cat "$running/start-evidence.sha256") == "$(digest "$start/start.sha256")" ]] ||
+        die 'receipt chain does not bind the original pre-exposure/start observation'
+    diagnostic_result "$diagnostic" "$boot" || die 'original diagnostic capture rejected'
+    printf '%s\n' "$values"
 )
 # Restoration reuses the exact stock identity comparison. The operator's
 # external evidence is preserved, not inferred from a changed boot ID.
@@ -1360,6 +1439,38 @@ FIXTURE
     reject measurement_pins "$tmp/pins" "$tmp/running"
     digest "$tmp/start-fixture/start.sha256" >"$tmp/running/start-evidence.sha256"
     observation_seal "$tmp/running" >"$tmp/running/observation.sha256"
+    local chain_before="$tmp/unexposed-receipt" chain_start="$tmp/start-fixture"
+    local chain_running="$tmp/running" chain_diag="$tmp/chain-diagnostic"
+    git -C "$here" rev-parse HEAD >"$chain_before/harness-revision"
+    observation_seal "$chain_before" >"$chain_before/observation.sha256"
+    digest "$chain_before/observation.sha256" >"$chain_start/unexposed.sha256"
+    start_seal "$chain_start" >"$chain_start/start.sha256"
+    for x in stock.sha256 lease.txt hold.json harness-revision; do
+        cp "$chain_before/$x" "$chain_running/$x"
+    done
+    digest "$chain_start/start.sha256" >"$chain_running/start-evidence.sha256"
+    observation_seal "$chain_running" >"$chain_running/observation.sha256"
+    diagnose "$tmp/diagnostic-campaign" fixture "$lease" "$tmp/pins" "$tmp/stock" "$chain_before" 30 "$chain_diag"
+    local -a chain=("$tmp/pins" "$tmp/stock" "$chain_before" "$chain_start" "$chain_running" "$chain_diag")
+    [[ $(measurement_chain "${chain[@]}") == "$(measurement_pins "$tmp/pins" "$chain_running")" ]] ||
+        die 'valid archived chain rejected'
+    cp "$chain_diag/diagnostic.stdout" "$tmp/chain-diagnostic.good"
+    sed -i '/^COLD_BOOT_IRQ_SNAPSHOT_PASS diagnostic /d' "$chain_diag/diagnostic.stdout"
+    diagnostic_seal "$chain_diag" >"$chain_diag/diagnostic.sha256"
+    reject measurement_chain "${chain[@]}"
+    cp "$tmp/chain-diagnostic.good" "$chain_diag/diagnostic.stdout"
+    diagnostic_seal "$chain_diag" >"$chain_diag/diagnostic.sha256"
+    mv "$chain_diag/diagnostic.stdout" "$tmp/chain-log"
+    ln -s "$tmp/chain-log" "$chain_diag/diagnostic.stdout"
+    reject measurement_chain "${chain[@]}"
+    rm "$chain_diag/diagnostic.stdout"
+    mv "$tmp/chain-log" "$chain_diag/diagnostic.stdout"
+    printf 'none\n' >"$chain_running/start-evidence.sha256"
+    observation_seal "$chain_running" >"$chain_running/observation.sha256"
+    reject measurement_chain "${chain[@]}"
+    digest "$chain_start/start.sha256" >"$chain_running/start-evidence.sha256"
+    observation_seal "$chain_running" >"$chain_running/observation.sha256"
+    measurement_chain "${chain[@]}" >/dev/null
     # Restoration must retain the original hold and independent witness,
     # and compare the actual stock identity, not merely a changed boot ID.
     printf 'stock_kernel_slot_sha256=fixture\n' >>"$tmp/stock/stock.txt"
@@ -1649,6 +1760,7 @@ case "${1:-}" in
         [[ $# == 2 ]] || usage
         hold_check "$2"
         ;;
+    measurement-chain) shift; measurement_chain "$@" ;;
     measurement-pins)
         [[ $# == 3 ]] || usage
         measurement_pins "$2" "$3"
