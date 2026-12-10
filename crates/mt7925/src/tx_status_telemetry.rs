@@ -8,15 +8,21 @@
 //! A record is not an ownership receipt until the existing PID pool matches
 //! it and returns the original CPU packet.
 
-use core::num::NonZeroU32;
+use core::num::{NonZeroU32, NonZeroU64};
+use wireless_cfg80211::regulatory::{Context, ContextId};
 use wireless_ieee80211::{channel::Band, qos::Tid, sequence::Sequence};
-use wireless_mac80211::rate_quality::{self, Counts, Format, Index, Phy};
+use wireless_mac80211::{
+    rate_quality::{self, Counts, Format, Index, Phy, Traffic},
+    telemetry::{Clock, Scope, Stamp, Unit},
+};
 
 use crate::{
     legacy::{self, Modulation},
     mac_rx::{Error, Mode, Width},
     mac_txs::{Prefix, Status},
+    session::Epoch,
     status::{Outcome, Receipt, ReportTiming, Ticket},
+    tx_admission::{Authority, PacketEgress},
 };
 
 /// Independent status indicators in word zero, not exclusive outcomes.
@@ -389,6 +395,160 @@ impl<'a> Matched<'a> {
     /// index and NSS, or an unrepresentable observed bandwidth.
     pub fn quality_rate(self, band: Band) -> Result<rate_quality::Rate, Error> {
         quality_rate(self.report.status, band)
+    }
+}
+
+/// Original shared packet classification and actual RF proof.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PacketBinding {
+    /// Original logical interface incarnation.
+    pub interface: NonZeroU64,
+    /// Original shared peer, not the selected firmware WCID.
+    pub peer: NonZeroU64,
+    /// Original descriptor/queue traffic classification.
+    pub traffic: Traffic,
+    /// Original payload bytes (excluding Ethernet header and padding).
+    pub payload_bytes: u32,
+    /// Actual egress RF context resolved from the original proof set.
+    pub context: Context,
+    /// Original packet's ACK policy.
+    pub ack: AckPolicy,
+}
+
+/// Immutable, original packet observation with qualified egress attribution.
+///
+/// Retain this with the existing link owner; it neither authorizes RF nor
+/// releases the packet. Missing rate/traffic/egress evidence remains in the
+/// raw receipt instead of entering an unrelated rate domain.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PacketObservation {
+    receipt: Receipt,
+    egress: PacketEgress,
+    interface: NonZeroU64,
+    context: ContextId,
+    traffic: Traffic,
+    payload_bytes: u32,
+    ack: AckPolicy,
+}
+
+/// Independently qualified source and original applied-chain configuration.
+///
+/// The platform must retain the actual applied chain generation across
+/// original publication, not substitute a current antenna capability mask.
+/// All supplied identities belong to the same original RF/device lifetime.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PointSource {
+    /// Original device boot epoch.
+    pub epoch: Epoch,
+    /// Original shared device/reset incarnation.
+    pub device: NonZeroU64,
+    /// Original host monotonic millisecond clock domain.
+    pub clock: NonZeroU64,
+    /// Actual applied chain configuration generation for the original packet.
+    pub chains: NonZeroU64,
+    /// Qualified payload-size class containing the original packet.
+    pub size_class: rate_quality::SizeClass,
+}
+
+impl PacketObservation {
+    /// Bind the original returned PID receipt to the retained admission and
+    /// the actual egress proof from the same original packet owner.
+    #[must_use = "do not fabricate link, traffic or rate provenance"]
+    pub fn new(receipt: Receipt, authority: &Authority, binding: &PacketBinding) -> Option<Self> {
+        let matched = receipt.telemetry()?;
+        let egress = authority.packet_egress(matched)?;
+        if egress.peer != binding.peer
+            || egress.primary != binding.context.channel.primary()
+            || !matches!(matched.report().body(), Body::Packet(_))
+            || matched.report().traffic() != binding.traffic
+        {
+            return None;
+        }
+        matched.quality_rate(egress.primary.band).ok()?;
+        Some(Self {
+            receipt,
+            egress,
+            interface: binding.interface,
+            context: binding.context.id,
+            traffic: binding.traffic,
+            payload_bytes: binding.payload_bytes,
+            ack: binding.ack,
+        })
+    }
+
+    /// Exact original PID receipt, including the raw firmware status.
+    #[must_use = "retain original report evidence"]
+    pub const fn receipt(&self) -> &Receipt {
+        &self.receipt
+    }
+
+    /// Original actual egress and its acknowledged configuration revision.
+    #[must_use = "do not attribute MLO fallback to the selected link"]
+    pub const fn egress(&self) -> PacketEgress {
+        self.egress
+    }
+
+    /// Original logical interface incarnation.
+    #[must_use = "route to the exact original interface owner"]
+    pub const fn interface(&self) -> NonZeroU64 {
+        self.interface
+    }
+
+    /// Original RF tuning incarnation.
+    #[must_use = "do not pool across retuning or radio replacement"]
+    pub const fn context(&self) -> ContextId {
+        self.context
+    }
+
+    /// Project the original report into a discrete shared estimator sample.
+    ///
+    /// The report's host arrival time is the observation timestamp; neither
+    /// the raw firmware clock nor DMA join delay defines an RF interval.
+    /// A foreign device epoch or mismatched size class is rejected. The
+    /// caller supplies the original qualified chain generation, not a
+    /// reconstruction from the current link configuration. Source ordering
+    /// comes exclusively from the original PID owner, even on replay.
+    #[must_use = "feed only original qualified evidence to the estimator"]
+    pub fn point(&self, source: &PointSource) -> Option<rate_quality::Point> {
+        let matched = self.receipt.telemetry()?;
+        if source.epoch != matched.ticket().station().epoch
+            || !matches!(source.size_class, rate_quality::SizeClass::Range { min, max }
+                if (min..=max).contains(&self.payload_bytes))
+        {
+            return None;
+        }
+        let rate = matched.quality_rate(self.egress.primary.band).ok()?;
+        Some(rate_quality::Point {
+            key: rate_quality::Key {
+                scope: Scope {
+                    device: source.device,
+                    radio: self.context.radio(),
+                    interface: Some(self.interface),
+                    link: Some(self.egress.link),
+                    peer: Some(self.egress.peer),
+                },
+                traffic: self.traffic,
+                direction: rate_quality::Direction::Tx,
+                channel: self.context.serial(),
+                chains: source.chains,
+                sounding: None,
+                layout: None,
+                rate,
+                size_class: source.size_class,
+            },
+            source: matched.ticket().station().incarnation,
+            unit: Unit::Packet,
+            sequence: self.receipt.report_sequence()?,
+            at: Stamp {
+                clock: Clock {
+                    domain: source.clock,
+                    hz: NonZeroU64::MIN.saturating_add(999),
+                },
+                ticks: matched.timing().report_ms,
+            },
+            counts: matched.packet_counts(self.ack, u64::from(self.payload_bytes)),
+            uncertainty_ns: None,
+        })
     }
 }
 

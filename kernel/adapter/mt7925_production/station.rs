@@ -32,6 +32,7 @@ use wireless_mac80211::{
 use wireless_mt7925::{
     mac_tx, management_rx, management_tx, rx_admission, session::Epoch,
     status::Station as PhysicalStation, tx, tx_admission::InterfaceRoute,
+    tx_status_telemetry::PacketObservation,
 };
 
 use super::{
@@ -90,6 +91,7 @@ struct LinkOwner {
     policy: Policy,
     proofs: Arc<Proofs>,
     wmm: Wmm,
+    last_txs: Option<PacketObservation>,
 }
 
 impl LinkOwner {
@@ -956,6 +958,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             policy: config.policy,
             proofs: config.proofs,
             wmm: config.wmm,
+            last_txs: None,
         });
         Ok(())
     }
@@ -982,6 +985,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             return Err(dispatch::Error::STALE);
         }
         link.binding = None;
+        link.last_txs = None;
         link.native = config.native;
         link.policy = config.policy;
         link.proofs = config.proofs;
@@ -1196,6 +1200,43 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         }
     }
 
+    /// Retain the newest attributed report on its existing original link.
+    /// Old admission/RF revisions and out-of-order deferred reports cannot
+    /// overwrite a newer observation. Chain-dependent estimator ingestion
+    /// still requires the actual applied-chain generation at publication.
+    #[inline(never)]
+    fn observe_txs(&mut self, observation: PacketObservation) {
+        let Ok(owner) = Self::find_mut(&mut self.stations, observation.interface()) else {
+            return;
+        };
+        let egress = observation.egress();
+        let epoch = observation.receipt().ticket().station().epoch;
+        let Some(link) = owner.links.iter_mut().flatten().find(|link| {
+            link.native.lifetime == egress.link
+                && link.native.peer == egress.peer
+                && link.native.revision == egress.association_revision
+                && link.native.station.epoch == epoch
+        }) else {
+            return;
+        };
+        if link.binding.is_none()
+            || link.proofs.egress_context(epoch, egress).map(|context| context.id)
+                != Some(observation.context())
+        {
+            return;
+        }
+        let Some(report) = observation.receipt().telemetry() else {
+            return;
+        };
+        if link.last_txs.as_ref()
+            .and_then(|last| last.receipt().telemetry())
+            .is_some_and(|last| last.timing().report_ms > report.timing().report_ms)
+        {
+            return;
+        }
+        link.last_txs = Some(observation);
+    }
+
     pub(crate) fn retire_pending(
         &mut self,
         pending: Pending,
@@ -1213,6 +1254,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         {
             return Err(pending);
         }
+        let observation = pending.observation();
         let TerminalPacket {
             packet,
             terminal,
@@ -1221,6 +1263,9 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         } = pending
             .retire(&mut self.radio, clock.us)
             .map_err(|error| error.pending)?;
+        if let Some(observation) = observation {
+            self.observe_txs(observation);
+        }
         Ok(self.join_completed(Completed {
             packet: Frame { packet, evidence },
             terminal,

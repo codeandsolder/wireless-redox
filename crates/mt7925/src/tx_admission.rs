@@ -8,7 +8,7 @@
 
 use core::num::NonZeroU64;
 use wireless_ieee80211::{
-    channel::Band,
+    channel::{Band, Channel},
     frame::{FrameControl, FrameType},
     msdu,
     qos::QosControl,
@@ -30,6 +30,7 @@ use crate::{
     rx_admission::{Link, Policy},
     station::{BSS_COUNT, Kind, Phase, Record, Registry},
     status::Station,
+    tx_status_telemetry::Matched,
 };
 
 /// Resolved host network authority for an original interface incarnation.
@@ -186,12 +187,41 @@ pub enum Error {
     OffChannel,
 }
 
+/// Actual egress link resolved from the original authorized inventory.
+///
+/// The report's hardware band index is not an IEEE frequency band. The
+/// resolved identities are scoped to the original status ticket's epoch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PacketEgress {
+    /// Original firmware BSS incarnation.
+    pub interface: NonZeroU64,
+    /// Original shared peer link incarnation.
+    pub link: NonZeroU64,
+    /// Original station-wide peer incarnation.
+    pub peer: NonZeroU64,
+    /// Original acknowledged association admission revision.
+    pub association_revision: NonZeroU64,
+    /// Exact primary channel of the acknowledged BSS.
+    pub primary: Channel,
+    /// Actual programmed BSS revision, not an antenna-chain generation.
+    pub bss_revision: NonZeroU64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Egress {
+    interface: NonZeroU64,
+    link: Option<NonZeroU64>,
+    radio: Option<u8>,
+    primary: Channel,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Revision {
     station: NonZeroU64,
     interface: NonZeroU64,
     bss: NonZeroU64,
     association: Option<NonZeroU64>,
+    egress: Egress,
 }
 
 type Revisions = [Option<Revision>; BSS_COUNT as usize];
@@ -204,10 +234,43 @@ pub struct Authority {
     station: Station,
     key: Option<KeyEpoch>,
     generation: Generation,
+    peer: Option<NonZeroU64>,
     revisions: Revisions,
 }
 
 impl Authority {
+    /// Resolve a matched packet report against the original egress inventory.
+    ///
+    /// The firmware may translate a selected MLD WCID to another link.
+    /// Automatic selectors, duplicate radio selectors and unknown band
+    /// indices cannot establish one actual egress link. An old receipt
+    /// cannot be interpreted with a different station's authorization.
+    #[must_use = "do not infer the selected link from WCID or IEEE band"]
+    pub fn packet_egress(&self, report: Matched<'_>) -> Option<PacketEgress> {
+        if report.ticket().station() != self.station {
+            return None;
+        }
+        let radio = report.report().status().band;
+        let mut matched = None;
+        for revision in self.revisions.iter().flatten() {
+            if revision.egress.radio? == radio {
+                if matched.is_some() {
+                    return None;
+                }
+                matched = Some(revision);
+            }
+        }
+        let revision = matched?;
+        Some(PacketEgress {
+            interface: revision.egress.interface,
+            link: revision.egress.link?,
+            peer: self.peer?,
+            association_revision: revision.association?,
+            primary: revision.egress.primary,
+            bss_revision: revision.bss,
+        })
+    }
+
     /// Revalidate the exact original authority before any producer update.
     /// No new permission is minted for a packet already mapped/staged.
     /// # Errors
@@ -266,9 +329,7 @@ fn candidate<'a>(
         .bss_profile_ref()
         .filter(|profile| profile.state != BssState::Inactive)
         .ok_or(Error::Bss)?;
-    if bss.channel.is_none() {
-        return Err(Error::Bss);
-    }
+    let channel = bss.channel.ok_or(Error::Bss)?;
     let membership = bss.membership.as_ref().ok_or(Error::Topology)?;
     if let BssMode::Multi { primary, link, .. } = membership.mode {
         active(registry, primary)?;
@@ -340,6 +401,12 @@ fn candidate<'a>(
             interface: interface.activation().ok_or(Error::Station)?,
             bss: bss.revision().serial(),
             association: link.map(|peer| peer.link.revision),
+            egress: Egress {
+                interface: interface.station.incarnation,
+                link: link.map(|peer| peer.link.lifetime),
+                radio: bss.selectors.radio,
+                primary: channel.control,
+            },
         },
         bss,
         membership,
@@ -757,12 +824,16 @@ pub fn authorize(
         return Err(Error::Radio);
     }
     let frame = frame(packet, request)?;
+    let mut original_peer = None;
     let revisions = inventory(
         registry,
         intent.station,
         intent.key,
         &mut peer,
         |candidate, selected| {
+            if selected {
+                original_peer = candidate.peer.map(|peer| peer.link.peer);
+            }
             qualify_packet(candidate, frame, intent, selected)?;
             let mut grants = intent
                 .grants
@@ -782,6 +853,7 @@ pub fn authorize(
         station: intent.station,
         key: intent.key,
         generation,
+        peer: original_peer,
         revisions,
     })
 }

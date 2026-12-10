@@ -272,6 +272,29 @@ pub struct Window {
     pub uncertainty_ns: Option<u64>,
 }
 
+/// One original discrete observation, not an interval of RF activity.
+///
+/// The source assigns a nonreused sequence in its serialized observation
+/// order. Equal clock ticks are permitted for distinct observations.
+/// A point contributes measured counts but no elapsed-time coverage.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Point {
+    /// Exact measurement domain.
+    pub key: Key,
+    /// Original producer incarnation, including reset/correlation epoch.
+    pub source: NonZeroU64,
+    /// Original accounting granularity.
+    pub unit: Unit,
+    /// Strictly increasing source observation sequence.
+    pub sequence: NonZeroU64,
+    /// Original observation timestamp.
+    pub at: Stamp,
+    /// Independent counts for this original observation.
+    pub counts: Counts,
+    /// Maximum timing uncertainty, if qualified.
+    pub uncertainty_ns: Option<u64>,
+}
+
 /// Evidence rejection without mutation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -300,7 +323,9 @@ pub struct Snapshot {
     pub last_end: Stamp,
     /// Number of retained, fresh original observation intervals.
     pub intervals: usize,
-    /// At least one otherwise fresh interval was evicted for capacity.
+    /// Number of retained, fresh original point observations.
+    pub points: usize,
+    /// At least one otherwise fresh observation was evicted for capacity.
     pub history_truncated: bool,
     /// Only fresh, independently qualified metrics.
     pub metrics: Metrics,
@@ -310,7 +335,7 @@ pub struct Snapshot {
 struct Sample {
     start_tick: u64,
     end_tick: u64,
-    duration_ns: NonZeroU64,
+    duration_ns: u64,
     counts: Counts,
     uncertainty_ns: Option<u64>,
 }
@@ -320,9 +345,19 @@ impl Sample {
         Self {
             start_tick: window.start.ticks,
             end_tick: window.end.ticks,
-            duration_ns,
+            duration_ns: duration_ns.get(),
             counts: window.counts,
             uncertainty_ns: window.uncertainty_ns,
+        }
+    }
+
+    const fn point(point: &Point) -> Self {
+        Self {
+            start_tick: point.at.ticks,
+            end_tick: point.at.ticks,
+            duration_ns: 0,
+            counts: point.counts,
+            uncertainty_ns: point.uncertainty_ns,
         }
     }
 
@@ -344,7 +379,7 @@ pub struct Slot(Option<Sample>);
 
 /// Bounded, allocation-free owner of one rate/size/context series.
 ///
-/// Ingestion is constant-time except for amortized expiry of old intervals.
+/// Ingestion is constant-time except for amortized expiry of observations.
 /// Only policy readers replay the bounded history to independently pool
 /// fresh metrics. Capacity pressure is explicit; expired counts never
 /// acquire a new timestamp. No allocator or per-station registry is used.
@@ -355,6 +390,9 @@ pub struct Series<S> {
     source: NonZeroU64,
     unit: Unit,
     last_end: Stamp,
+    // None denotes nonoverlapping intervals. A point series never mixes
+    // with an interval series, even when both use the same source ID.
+    last_sequence: Option<NonZeroU64>,
     horizon_ns: NonZeroU64,
     head: usize,
     len: usize,
@@ -377,20 +415,60 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> Series<S> {
     /// Invalid evidence, future timestamps, insufficient history capacity,
     /// or an interval exceeding the horizon.
     pub fn new(
-        mut storage: S,
+        storage: S,
         window: &Window,
         now: Stamp,
         horizon_ns: NonZeroU64,
     ) -> Result<Self, Error> {
         let duration = validate(window, now, horizon_ns)?;
+        Self::begin(
+            storage,
+            window.key,
+            (window.source, window.unit),
+            (window.end, None),
+            horizon_ns,
+            Sample::new(window, duration),
+        )
+    }
+
+    /// Start a separate history of discrete source observations.
+    ///
+    /// # Errors
+    /// Invalid or stale evidence, or insufficient history capacity.
+    pub fn new_point(
+        storage: S,
+        point: &Point,
+        now: Stamp,
+        horizon_ns: NonZeroU64,
+    ) -> Result<Self, Error> {
+        validate_point(point, now, horizon_ns)?;
+        Self::begin(
+            storage,
+            point.key,
+            (point.source, point.unit),
+            (point.at, Some(point.sequence)),
+            horizon_ns,
+            Sample::point(point),
+        )
+    }
+
+    fn begin(
+        mut storage: S,
+        key: Key,
+        (source, unit): (NonZeroU64, Unit),
+        (last_end, last_sequence): (Stamp, Option<NonZeroU64>),
+        horizon_ns: NonZeroU64,
+        sample: Sample,
+    ) -> Result<Self, Error> {
         let slot = storage.as_mut().first_mut().ok_or(Error::Capacity)?;
-        slot.0 = Some(Sample::new(window, duration));
+        slot.0 = Some(sample);
         Ok(Self {
             storage,
-            key: window.key,
-            source: window.source,
-            unit: window.unit,
-            last_end: window.end,
+            key,
+            source,
+            unit,
+            last_end,
+            last_sequence,
             horizon_ns,
             head: 0,
             len: 1,
@@ -422,12 +500,44 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> Series<S> {
     /// Invalid, incompatible or stale evidence.
     pub fn observe(&mut self, next: &Window, now: Stamp) -> Result<(), Error> {
         let duration = validate(next, now, self.horizon_ns)?;
-        if self.key != next.key || self.source != next.source || self.unit != next.unit {
+        self.domain(next.key, next.source, next.unit)?;
+        if self.last_sequence.is_some() {
             return Err(Error::Domain);
         }
         if next.start.elapsed_ns(self.last_end).is_none() {
             return Err(Error::Stale);
         }
+        self.append(Sample::new(next, duration), next.end, now)
+    }
+
+    /// Retain a discrete original observation in source order.
+    ///
+    /// Duplicate or older sequences and reversed timestamps are rejected
+    /// without mutation. Equal timestamps for different sequences are
+    /// accepted. Point counts never acquire artificial interval coverage.
+    ///
+    /// # Errors
+    /// Invalid, incompatible, duplicate or stale evidence.
+    pub fn observe_point(&mut self, next: &Point, now: Stamp) -> Result<(), Error> {
+        validate_point(next, now, self.horizon_ns)?;
+        self.domain(next.key, next.source, next.unit)?;
+        let previous = self.last_sequence.ok_or(Error::Domain)?;
+        if next.sequence <= previous || next.at.elapsed_ns(self.last_end).is_none() {
+            return Err(Error::Stale);
+        }
+        self.append(Sample::point(next), next.at, now)?;
+        self.last_sequence = Some(next.sequence);
+        Ok(())
+    }
+
+    fn domain(&self, key: Key, source: NonZeroU64, unit: Unit) -> Result<(), Error> {
+        if self.key != key || self.source != source || self.unit != unit {
+            return Err(Error::Domain);
+        }
+        Ok(())
+    }
+
+    fn append(&mut self, sample: Sample, end: Stamp, now: Stamp) -> Result<(), Error> {
         let capacity = self.storage.as_ref().len();
         let expired = self.expired(now)?;
         let mut head = advance(self.head, expired, capacity);
@@ -445,17 +555,19 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> Series<S> {
             .as_mut()
             .get_mut(advance(head, len, capacity))
             .ok_or(Error::Invalid)?;
-        slot.0 = Some(Sample::new(next, duration));
+        slot.0 = Some(sample);
         self.head = head;
         self.len = len + 1;
         self.capacity_loss = capacity_loss;
-        self.last_end = next.end;
+        self.last_end = end;
         Ok(())
     }
 
-    /// Replay fresh whole intervals. Missing measurements do not erase or
-    /// refresh independently available evidence. A ratio is pooled only
-    /// from intervals containing both numerator and denominator.
+    /// Replay fresh whole observations.
+    ///
+    /// Missing measurements do not erase or refresh independently available
+    /// evidence. A ratio is pooled only from observations containing both
+    /// numerator and denominator.
     ///
     /// # Errors
     /// The sum of individually valid counts exceeds its representation.
@@ -467,8 +579,8 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> Series<S> {
             return Ok(None);
         }
         let expired = self.expired(now)?;
-        let intervals = self.len - expired;
-        if intervals == 0 {
+        let observations = self.len - expired;
+        if observations == 0 {
             return Ok(None);
         }
         let mut metrics = Metrics::default();
@@ -480,7 +592,16 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> Series<S> {
             source: self.source,
             unit: self.unit,
             last_end: self.last_end,
-            intervals,
+            intervals: if self.last_sequence.is_none() {
+                observations
+            } else {
+                0
+            },
+            points: if self.last_sequence.is_some() {
+                observations
+            } else {
+                0
+            },
             history_truncated: self
                 .capacity_loss
                 .is_some_and(|tick| fresh(tick, now, self.horizon_ns)),
@@ -506,4 +627,17 @@ fn validate(window: &Window, now: Stamp, horizon: NonZeroU64) -> Result<NonZeroU
         return Err(Error::Stale);
     }
     Ok(duration)
+}
+
+fn validate_point(point: &Point, now: Stamp, horizon: NonZeroU64) -> Result<(), Error> {
+    if !point.key.valid() || !point.counts.valid() {
+        return Err(Error::Invalid);
+    }
+    if now
+        .elapsed_ns(point.at)
+        .is_none_or(|age| age > horizon.get())
+    {
+        return Err(Error::Stale);
+    }
+    Ok(())
 }

@@ -1112,3 +1112,121 @@ fn retry_chain_count_boundaries_and_overflow_never_fabricate_success() -> Test {
     }
     Ok(())
 }
+
+const fn point(sequence: u64, ticks: u64, counts: Counts) -> Point {
+    Point {
+        key: KEY,
+        source: nz(9),
+        unit: Unit::Packet,
+        sequence: nz(sequence),
+        at: stamp(ticks),
+        counts,
+        uncertainty_ns: Some(2),
+    }
+}
+
+#[test]
+fn discrete_points_pool_actual_counts_without_inventing_coverage() -> Test {
+    let count = |bytes| Counts {
+        delivered_bytes: Some(bytes),
+        ..Counts::default()
+    };
+    let first = point(1, 10, count(100));
+    let mut s = check(Series::new_point(
+        [Slot::default(); 2],
+        &first,
+        first.at,
+        nz(30),
+    ))?;
+    let second = point(2, 10, count(200));
+    check(s.observe_point(&second, second.at))?;
+    assert_eq!(s.observe_point(&second, second.at), Err(Error::Stale));
+    assert_eq!(
+        s.observe_point(&point(3, 9, count(400)), second.at),
+        Err(Error::Stale)
+    );
+    let snapshot = snapshot(&s, second.at)?;
+    assert_eq!((snapshot.intervals, snapshot.points), (0, 2));
+    let bytes = snapshot.metrics.delivered_bytes.ok_or("bytes")?;
+    assert_eq!(
+        (
+            bytes.value,
+            bytes.first_tick,
+            bytes.last_tick,
+            bytes.coverage_ns
+        ),
+        (300, 10, 10, 0)
+    );
+    assert!(snapshot.metrics.measured_efficiency.is_none());
+    assert!(snapshot.metrics.success.is_none());
+
+    let third = point(4, 20, count(300));
+    check(s.observe_point(&third, third.at))?;
+    let snap = check(s.snapshot(third.at))?.ok_or("snapshot")?;
+    assert_eq!(snap.points, 2);
+    assert!(snap.history_truncated);
+    assert_eq!(snap.metrics.delivered_bytes.ok_or("bytes")?.value, 500);
+    let snap = check(s.snapshot(stamp(41)))?.ok_or("fresh point")?;
+    assert_eq!(snap.points, 1);
+    assert!(!snap.history_truncated);
+    assert_eq!(snap.metrics.delivered_bytes.ok_or("bytes")?.value, 300);
+    assert!(check(s.snapshot(stamp(51)))?.is_none());
+    Ok(())
+}
+
+#[test]
+fn discrete_points_never_mix_with_interval_or_foreign_domains() -> Test {
+    let first = point(1, 10, Counts::default());
+    let mut s = check(Series::new_point(
+        [Slot::default(); 2],
+        &first,
+        first.at,
+        nz(30),
+    ))?;
+    let interval = Window {
+        unit: Unit::Packet,
+        ..window(10, 11, Counts::default())
+    };
+    assert_eq!(s.observe(&interval, interval.end), Err(Error::Domain));
+    let mut intervals = series::<2>(&interval, 30)?;
+    assert_eq!(
+        intervals.observe_point(&point(2, 11, Counts::default()), interval.end),
+        Err(Error::Domain)
+    );
+
+    let next = point(2, 11, Counts::default());
+    for foreign in [
+        Point {
+            source: nz(123),
+            ..next
+        },
+        Point {
+            unit: Unit::Aggregate,
+            ..next
+        },
+        Point {
+            key: Key {
+                chains: nz(123),
+                ..KEY
+            },
+            ..next
+        },
+    ] {
+        assert_eq!(s.observe_point(&foreign, next.at), Err(Error::Domain));
+    }
+    let foreign = Point {
+        at: Stamp {
+            clock: Clock {
+                domain: nz(123),
+                ..CLOCK
+            },
+            ..next.at
+        },
+        ..next
+    };
+    assert_eq!(s.observe_point(&foreign, foreign.at), Err(Error::Stale));
+    assert_eq!(s.observe_point(&next, first.at), Err(Error::Stale));
+    check(s.observe_point(&next, next.at))?;
+    assert_eq!(snapshot(&s, next.at)?.points, 2);
+    Ok(())
+}

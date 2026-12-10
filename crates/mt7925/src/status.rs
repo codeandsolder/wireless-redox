@@ -133,6 +133,7 @@ pub enum Outcome {
 pub struct Receipt {
     ticket: Ticket,
     outcome: Outcome,
+    report_sequence: Option<NonZeroU64>,
 }
 
 impl Receipt {
@@ -140,6 +141,13 @@ impl Receipt {
     #[must_use = "retain the original reservation identity"]
     pub const fn ticket(&self) -> Ticket {
         self.ticket
+    }
+
+    /// Nonreused sequence of the first accepted report in this station's
+    /// serialized observation order. Late/timeout/canceled reports have none.
+    #[must_use = "use the original sequence rather than minting another sample"]
+    pub const fn report_sequence(&self) -> Option<NonZeroU64> {
+        self.report_sequence
     }
 
     /// The original terminal outcome, not a separately matched raw record.
@@ -193,6 +201,7 @@ impl<T> Retired<T> {
 struct Observed {
     status: Status,
     at_ms: u64,
+    sequence: Option<NonZeroU64>,
 }
 
 #[derive(Debug)]
@@ -327,6 +336,7 @@ pub struct Pool<S> {
     untracked: usize,
     cursor: u32,
     serial: u64,
+    report_serial: u64,
     closing: bool,
     sample: Option<u8>,
     sample_after_ms: u64,
@@ -358,6 +368,7 @@ impl<S: Storage> Pool<S> {
             untracked: 0,
             cursor: 0,
             serial: 0,
+            report_serial: 0,
             closing: false,
             sample: None,
             sample_after_ms: 0,
@@ -640,6 +651,7 @@ impl<S: Storage> Pool<S> {
             Ok(Some(Completion {
                 receipt: Receipt {
                     ticket,
+                    report_sequence: report.sequence,
                     outcome: Outcome::Reported {
                         status: report.status,
                         timing: ReportTiming {
@@ -684,25 +696,36 @@ impl<S: Storage> Pool<S> {
             State::Live(pending) => {
                 if let Some(retired) = pending.retired.take() {
                     let ticket = pending.ticket;
-                    let outcome = if now >= retired.deadline() {
-                        Outcome::Timeout
+                    let (outcome, report_sequence) = if now >= retired.deadline() {
+                        (Outcome::Timeout, None)
                     } else {
-                        Outcome::Reported {
-                            status,
-                            timing: ReportTiming {
-                                report_ms: now,
-                                retirement_ms: retired.at_ms,
-                                order: ArrivalOrder::RetirementFirst,
+                        (
+                            Outcome::Reported {
+                                status,
+                                timing: ReportTiming {
+                                    report_ms: now,
+                                    retirement_ms: retired.at_ms,
+                                    order: ArrivalOrder::RetirementFirst,
+                                },
                             },
-                        }
+                            next_report_sequence(&mut self.report_serial),
+                        )
                     };
                     self.free(index);
                     Observation::Complete(Completion {
-                        receipt: Receipt { ticket, outcome },
+                        receipt: Receipt {
+                            ticket,
+                            outcome,
+                            report_sequence,
+                        },
                         owner: retired.owner,
                     })
                 } else {
-                    pending.report = Some(Observed { status, at_ms: now });
+                    pending.report = Some(Observed {
+                        status,
+                        at_ms: now,
+                        sequence: next_report_sequence(&mut self.report_serial),
+                    });
                     Observation::Stored
                 }
             }
@@ -750,6 +773,7 @@ impl<S: Storage> Pool<S> {
             receipt: Receipt {
                 ticket,
                 outcome: Outcome::Timeout,
+                report_sequence: None,
             },
             owner: retired.owner,
         })
@@ -798,6 +822,7 @@ impl<S: Storage> Pool<S> {
             receipt: Receipt {
                 ticket,
                 outcome: Outcome::Canceled,
+                report_sequence: None,
             },
             owner: retired.owner,
         }))
@@ -823,4 +848,10 @@ impl<S: Storage> Pool<S> {
         }
         Ok(())
     }
+}
+
+fn next_report_sequence(serial: &mut u64) -> Option<NonZeroU64> {
+    let next = NonZeroU64::new(serial.checked_add(1)?)?;
+    *serial = next.get();
+    Some(next)
 }

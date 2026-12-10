@@ -896,6 +896,7 @@ fn measured_evidence_and_variable_mpdu_sizes() -> Test {
         unit: Unit::Aggregate,
         last_end: stamp(9_900_000),
         intervals: 1,
+        points: 0,
         history_truncated: false,
         metrics: rq::Metrics {
             success: Some(rq::Metric {

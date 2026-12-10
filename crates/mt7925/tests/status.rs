@@ -552,3 +552,59 @@ fn sample_quarantine_survives_quiesced_station_update_and_late_report() -> Resul
     pool.cancel_unpublished(new)?;
     Ok(())
 }
+
+#[test]
+fn report_sequence_is_original_observation_order_not_pid_or_retirement_order() -> Result<(), Error>
+{
+    let key = station(4, 1, 1)?;
+    let mut pool = pool::<3>(key)?;
+    let first = pool.reserve()?;
+    let second = pool.reserve()?;
+    let timeout = pool.reserve()?;
+    for ticket in [first, second, timeout] {
+        pool.publish(ticket)?;
+    }
+    assert_eq!(
+        pool.report(key.epoch, wire(second, false), 1),
+        Observation::Stored
+    );
+    assert_eq!(
+        pool.report(key.epoch, wire(second, false), 2),
+        Observation::Duplicate
+    );
+    assert_eq!(
+        pool.report(key.epoch, wire(first, false), 3),
+        Observation::Stored
+    );
+    let first = pool
+        .retire(first, 10, 4)
+        .map_err(|error| error.reason)?
+        .ok_or(Error::State)?;
+    let second = pool
+        .retire(second, 20, 5)
+        .map_err(|error| error.reason)?
+        .ok_or(Error::State)?;
+    assert_eq!(first.receipt().report_sequence(), NonZeroU64::new(2));
+    assert_eq!(second.receipt().report_sequence(), NonZeroU64::new(1));
+    assert_eq!(
+        pool.retire(timeout, 30, 6).map_err(|error| error.reason)?,
+        None
+    );
+    let expired = pool.expire_one(256).ok_or(Error::State)?;
+    assert_eq!(expired.receipt().report_sequence(), None);
+    assert_eq!(
+        pool.report(key.epoch, wire(timeout, false), 257),
+        Observation::Late
+    );
+    let next = pool.reserve()?;
+    pool.publish(next)?;
+    assert_eq!(
+        pool.retire(next, 40, 258).map_err(|error| error.reason)?,
+        None
+    );
+    let Observation::Complete(next) = pool.report(key.epoch, wire(next, false), 259) else {
+        return Err(Error::State);
+    };
+    assert_eq!(next.receipt().report_sequence(), NonZeroU64::new(3));
+    Ok(())
+}

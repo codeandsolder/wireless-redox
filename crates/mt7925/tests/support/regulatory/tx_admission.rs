@@ -73,7 +73,7 @@ const fn selectors(id: u8) -> Selectors {
 fn install_interface(
     registry: &mut Registry,
     interface: Station,
-    id: u8,
+    selector: Selectors,
     primary: Option<Station>,
     channel: ChannelContext,
     connection: Connection,
@@ -82,14 +82,8 @@ fn install_interface(
     let target = check(registry.target(ticket))?;
     let mut device = [0; 16];
     let mut payload = [0; 128];
-    let dev = check(control::device(
-        target,
-        selectors(id),
-        LOCAL,
-        true,
-        &mut device,
-    ))?;
-    let mut bss = check(Bss::new(target, selectors(id), &mut payload))?;
+    let dev = check(control::device(target, selector, LOCAL, true, &mut device))?;
+    let mut bss = check(Bss::new(target, selector, &mut payload))?;
     check(bss.basic(
         registry,
         BasicBss {
@@ -121,7 +115,7 @@ fn install_interface(
         BssMembership {
             mode: primary.map_or(BssMode::Single, |primary| BssMode::Multi {
                 primary,
-                link: id,
+                link: selector.firmware_link,
                 eml: false,
             }),
             mac: LOCAL,
@@ -236,7 +230,7 @@ fn station_and_regulatory_revisions_reject_staged_packets() -> Result<(), String
     install_interface(
         &mut registry,
         interface,
-        0,
+        selectors(0),
         None,
         HOME,
         Connection::InfrastructureStation,
@@ -281,7 +275,7 @@ fn multilink_requires_all_egress_permits_and_current_associations() -> Result<()
     install_interface(
         &mut registry,
         first,
-        0,
+        selectors(0),
         Some(first),
         HOME,
         Connection::InfrastructureStation,
@@ -289,7 +283,7 @@ fn multilink_requires_all_egress_permits_and_current_associations() -> Result<()
     install_interface(
         &mut registry,
         second,
-        1,
+        selectors(1),
         Some(first),
         OTHER,
         Connection::InfrastructureStation,
@@ -365,7 +359,7 @@ fn controlled_port_and_exact_key_identity() -> Result<(), String> {
     install_interface(
         &mut registry,
         interface,
-        0,
+        selectors(0),
         None,
         HOME,
         Connection::InfrastructureStation,
@@ -478,7 +472,7 @@ fn local_group_lease_and_tx_authority() -> Result<(), String> {
     install_interface(
         &mut registry,
         interface,
-        0,
+        selectors(0),
         None,
         HOME,
         Connection::InfrastructureAp,
@@ -617,7 +611,7 @@ fn acknowledged_bss_revision_follows_firmware_outcome() -> Result<(), String> {
     install_interface(
         &mut registry,
         interface,
-        0,
+        selectors(0),
         None,
         HOME,
         Connection::InfrastructureStation,
@@ -658,7 +652,7 @@ fn fixed_rates_require_primary_channel_and_known_table_entry() -> Result<(), Str
     install_interface(
         &mut registry,
         interface,
-        0,
+        selectors(0),
         None,
         wide,
         Connection::InfrastructureStation,
@@ -724,7 +718,7 @@ fn netdev_route_matches_only_original_primary_and_mld_members() -> Result<(), St
     install_interface(
         &mut registry,
         primary,
-        0,
+        selectors(0),
         Some(primary),
         HOME,
         Connection::InfrastructureStation,
@@ -732,7 +726,7 @@ fn netdev_route_matches_only_original_primary_and_mld_members() -> Result<(), St
     install_interface(
         &mut registry,
         secondary,
-        1,
+        selectors(1),
         Some(primary),
         OTHER,
         Connection::InfrastructureStation,
@@ -740,7 +734,7 @@ fn netdev_route_matches_only_original_primary_and_mld_members() -> Result<(), St
     install_interface(
         &mut registry,
         unrelated,
-        2,
+        selectors(2),
         None,
         HOME,
         Connection::InfrastructureStation,
@@ -793,7 +787,7 @@ fn autonomous_rate_fallback_requires_every_primary_aligned_waveform() -> Result<
     install_interface(
         &mut registry,
         interface,
-        0,
+        selectors(0),
         None,
         wide,
         Connection::InfrastructureStation,
@@ -850,6 +844,319 @@ fn autonomous_rate_fallback_requires_every_primary_aligned_waveform() -> Result<
             ),
             Err(Error::Radio)
         );
+    }
+    Ok(())
+}
+
+fn txs_receipt(
+    station: Station,
+    radio: u8,
+    format: u8,
+    tid: u8,
+) -> Result<wireless_mt7925::status::Receipt, String> {
+    use wireless_mt7925::{
+        mac_txs::Status,
+        status::{Observation, Pool, Slot},
+    };
+    let mut pool = check(Pool::new(station, [Slot::vacant()]))?;
+    let ticket = check(pool.reserve())?;
+    check(pool.publish(ticket))?;
+    let mut raw = [0; 12];
+    raw[0] = (u32::from(format) << 23) | (u32::from(tid) << 26) | (8 << 6) | 3;
+    raw[2] = (u32::from(station.wlan) << 16) | (u32::from(radio) << 28);
+    raw[3] = u32::from(ticket.pid()) << 24;
+    raw[5] = 0xc200_0000; // final QoS packet, raw count 1
+    assert_eq!(
+        pool.report(station.epoch, Status::decode(raw), 100),
+        Observation::Stored
+    );
+    let completion = check(pool.retire(ticket, (), 105))?.ok_or("missing receipt")?;
+    Ok(completion.into_parts().1)
+}
+
+#[test]
+fn original_mlo_egress_resolves_unique_hardware_band_not_selected_wcid() -> Result<(), String> {
+    let rf = radio()?;
+    for selector in [Some(1), Some(0), None] {
+        let mut registry = Registry::new(EPOCH);
+        let first = check(registry.reserve_interface())?;
+        let second = check(registry.reserve_interface())?;
+        install_interface(
+            &mut registry,
+            first,
+            selectors(0),
+            Some(first),
+            HOME,
+            Connection::InfrastructureStation,
+        )?;
+        install_interface(
+            &mut registry,
+            second,
+            Selectors {
+                radio: selector,
+                ..selectors(1)
+            },
+            Some(first),
+            OTHER,
+            Connection::InfrastructureStation,
+        )?;
+        let left = install_peer(&mut registry, first, 0)?;
+        let right = install_peer(&mut registry, second, 1)?;
+        let grants = [grant(first), grant(second)];
+        let peers = [left, right];
+        let authority = check(admit(
+            &registry,
+            &rf,
+            Intent {
+                station: left.link.station,
+                request: request(left, true),
+                key: None,
+                grants: &grants,
+            },
+            &DATA,
+            &peers,
+        ))?;
+        for band in 0..4 {
+            let receipt = txs_receipt(left.link.station, band, 0, 0)?;
+            let report = receipt.telemetry().ok_or("report")?;
+            let actual = authority.packet_egress(report);
+            if selector == Some(1) && band < 2 {
+                let (interface, peer, expected_band) = if band == 0 {
+                    (first, left, Band::Ghz5)
+                } else {
+                    (second, right, Band::Ghz5)
+                };
+                let actual = actual.ok_or("unique egress")?;
+                assert_eq!(actual.interface, interface.incarnation);
+                assert_eq!(actual.link, peer.link.lifetime);
+                assert_eq!(actual.peer, peer.link.peer);
+                assert_eq!(actual.association_revision, peer.link.revision);
+                assert_eq!(actual.primary.band, expected_band);
+                assert_eq!(actual.primary.number, if band == 0 { 36 } else { 40 });
+            } else {
+                assert_eq!(actual, None);
+            }
+        }
+        let foreign = txs_receipt(right.link.station, 0, 0, 0)?;
+        assert_eq!(
+            authority.packet_egress(foreign.telemetry().ok_or("foreign report")?),
+            None
+        );
+    }
+    Ok(())
+}
+
+fn shared_context(channel: Channel) -> Result<wireless_cfg80211::regulatory::Context, String> {
+    use wireless_cfg80211::regulatory as rf;
+    let center = channel.frequency_khz().ok_or("frequency")?;
+    let channel = check(rf::ChannelDef::new(
+        channel,
+        rf::Width::Mhz20,
+        center,
+        None,
+        0,
+    ))?;
+    let channels = [rf::RadioChannel {
+        channel: channel.primary(),
+        max_bw_khz: 20_000,
+        ofdm_bw_khz: 20_000,
+        he_bw_khz: 20_000,
+        eht_bw_khz: 20_000,
+        restrictions: rf::Restrictions::NONE,
+        features: rf::RadioFeatures::CCK,
+        radar_regions: rf::DfsRegions::one(rf::DfsRegion::Etsi),
+    }];
+    let rules = [rf::Rule {
+        start_khz: center - 10_000,
+        end_khz: center + 10_000,
+        max_bw_khz: 20_000,
+        auto_bw: false,
+        classes: rf::Classes::ALL,
+        restrictions: rf::Restrictions::NONE,
+        limits: rf::Limits {
+            eirp_mbm: Some(2000),
+            conducted_mbm: Some(1500),
+            antenna_gain_mbi: Some(500),
+            psd_mbm_mhz: None,
+        },
+        cac_ms: 0,
+        wmm: None,
+    }];
+    let policy = rf::Policy {
+        channels: &channels,
+        kernel: rf::Source::constraints(&rules),
+        firmware: rf::Source::constraints(&rules),
+        board: rf::Source::constraints(&rules),
+        environment: rf::Environment::Indoor,
+        expires_ms: 10000,
+        dfs_region: rf::DfsRegion::Etsi,
+        nop_ms: 1_800_000,
+        pre_cac_ms: 1000,
+        afc: None,
+    };
+    let history = check(rf::History::fresh(
+        NonZeroU64::MIN.saturating_add(5),
+        0,
+        [rf::DfsSlot::empty()],
+    ))?;
+    let mut authority = rf::Authority::start(
+        rf::Resources {
+            history,
+            policy,
+            grants: [rf::GrantSlot::empty(); 2],
+            networks: [rf::NetworkSlot::empty()],
+        },
+        0,
+    )
+    .map_err(|(error, _)| format!("{error:?}"))?;
+    Ok(check(authority.owner().request(
+        rf::Request {
+            channel,
+            operation: rf::Operation::Initiate(rf::PowerClass::Legacy),
+            phy: rf::Phy::He,
+            power: Some(rf::PowerEvidence {
+                eirp_gain: 500,
+                antenna_gain: 400,
+                spectral_spreading: 1000,
+            }),
+            expires_ms: 5000,
+        },
+        0,
+    ))?
+    .context)
+}
+
+#[test]
+fn original_txs_packet_projects_to_shared_discrete_estimator() -> Result<(), String> {
+    use wireless_mac80211::rate_quality as rq;
+    use wireless_mt7925::tx_status_telemetry::{
+        AckPolicy, PacketBinding, PacketObservation, PointSource,
+    };
+    let rf = radio()?;
+    let mut registry = Registry::new(EPOCH);
+    let interface = check(registry.reserve_interface())?;
+    install_interface(
+        &mut registry,
+        interface,
+        selectors(0),
+        None,
+        HOME,
+        Connection::InfrastructureStation,
+    )?;
+    let peer = install_peer(&mut registry, interface, 0)?;
+    let grants = [grant(interface)];
+    let authority = check(admit(
+        &registry,
+        &rf,
+        Intent {
+            station: peer.link.station,
+            request: request(peer, false),
+            key: None,
+            grants: &grants,
+        },
+        &DATA,
+        &[peer],
+    ))?;
+    let binding = PacketBinding {
+        interface: NonZeroU64::MIN.saturating_add(10),
+        peer: peer.link.peer,
+        traffic: rq::Traffic::Qos(wireless_ieee80211::qos::Tid::new(0).ok_or("TID")?),
+        payload_bytes: 4,
+        context: shared_context(HOME.control)?,
+        ack: AckPolicy::Required,
+    };
+    let receipt = txs_receipt(peer.link.station, 0, 0, 0)?;
+    let observation = PacketObservation::new(receipt, &authority, &binding).ok_or("observation")?;
+    assert_eq!(observation.egress().link, peer.link.lifetime);
+    assert_eq!(observation.context(), binding.context.id);
+    assert_eq!(observation.interface(), binding.interface);
+    let source = PointSource {
+        epoch: EPOCH,
+        device: EPOCH.device,
+        clock: NonZeroU64::MIN.saturating_add(9),
+        chains: NonZeroU64::MIN.saturating_add(6),
+        size_class: rq::SizeClass::Range { min: 0, max: 64 },
+    };
+    let point = observation.point(&source).ok_or("point")?;
+    assert_eq!(point.at.ticks, 100); // first report, not CPU join at 105
+    assert_eq!(point.at.clock.hz.get(), 1000);
+    assert_eq!(point.key.scope.interface, Some(binding.interface));
+    assert_eq!(point.key.scope.link, Some(peer.link.lifetime));
+    assert_eq!(point.key.scope.peer, Some(peer.link.peer));
+    assert_eq!(point.key.scope.radio, binding.context.id.radio());
+    assert_eq!(point.key.channel, binding.context.id.serial());
+    assert_eq!(point.key.chains, source.chains);
+    assert_eq!(point.source, peer.link.station.incarnation);
+    assert_eq!(point.sequence, NonZeroU64::MIN);
+    assert_eq!(point.key.rate.index, rq::Index::Mcs(3));
+    assert_eq!(point.key.rate.gi_ns, None);
+    assert_eq!(
+        point.counts,
+        rq::Counts {
+            delivered_bytes: Some(4),
+            ..rq::Counts::default()
+        }
+    );
+    let mut series = check(rq::Series::new_point(
+        [rq::Slot::default(); 2],
+        &point,
+        point.at,
+        NonZeroU64::MIN.saturating_add(1_000_000_000),
+    ))?;
+    assert_eq!(
+        series.observe_point(&point, point.at),
+        Err(rq::Error::Stale)
+    );
+    let snap = check(series.snapshot(point.at))?.ok_or("snapshot")?;
+    assert_eq!((snap.points, snap.intervals), (1, 0));
+    assert_eq!(snap.metrics.delivered_bytes.ok_or("bytes")?.value, 4);
+    assert!(snap.metrics.success.is_none());
+    assert!(snap.metrics.airtime_ns.is_none());
+    assert!(
+        observation
+            .point(&PointSource {
+                epoch: Epoch {
+                    generation: EPOCH.generation.saturating_add(1),
+                    ..EPOCH
+                },
+                ..source
+            })
+            .is_none()
+    );
+    assert!(
+        observation
+            .point(&PointSource {
+                size_class: rq::SizeClass::Range { min: 5, max: 64 },
+                ..source
+            })
+            .is_none()
+    );
+    for wrong in [
+        PacketBinding {
+            peer: binding.peer.saturating_add(1),
+            ..binding
+        },
+        PacketBinding {
+            traffic: rq::Traffic::NonQos,
+            ..binding
+        },
+        PacketBinding {
+            context: shared_context(Channel {
+                band: Band::Ghz2,
+                number: 1,
+            })?,
+            ..binding
+        },
+        PacketBinding {
+            context: shared_context(OTHER.control)?,
+            ..binding
+        },
+    ] {
+        assert_eq!(PacketObservation::new(receipt, &authority, &wrong), None);
+    }
+    for (band, format, tid) in [(1, 0, 0), (0, 1, 0), (0, 0, 1)] {
+        let receipt = txs_receipt(peer.link.station, band, format, tid)?;
+        assert_eq!(PacketObservation::new(receipt, &authority, &binding), None);
     }
     Ok(())
 }

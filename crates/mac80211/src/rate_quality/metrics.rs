@@ -129,8 +129,8 @@ impl Counts {
     }
 }
 
-/// One metric and exact interval coverage, all in the series clock.
-/// Gaps and windows lacking this particular metric do not add coverage.
+/// One metric and exact observation coverage, all in the series clock.
+/// Gaps, discrete points and windows lacking this metric add no time coverage.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Metric<T> {
     /// Independently pooled value.
@@ -139,7 +139,7 @@ pub struct Metric<T> {
     pub first_tick: u64,
     /// Last contributing tick, not the series closing time.
     pub last_tick: u64,
-    /// Sum of contributing observation intervals in nanoseconds.
+    /// Sum of contributing observation intervals in nanoseconds; points add zero.
     pub coverage_ns: u64,
     /// Worst qualified timing uncertainty. Unknown remains unknown.
     pub uncertainty_ns: Option<u64>,
@@ -159,7 +159,7 @@ impl<T: Copy> Metric<T> {
             value,
             first_tick: sample.start_tick,
             last_tick: sample.end_tick,
-            coverage_ns: sample.duration_ns.get(),
+            coverage_ns: sample.duration_ns,
             uncertainty_ns: sample.uncertainty_ns,
         };
         let Some(previous) = previous else {
