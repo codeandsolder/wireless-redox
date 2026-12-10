@@ -3,17 +3,17 @@
 set -euo pipefail
 # shellcheck source=scripts/physical-wireless/lib.sh
 source "$(dirname "$0")/lib.sh"
-[[ $# == 8 ]] || die "Usage: $0 RECEIPT LEASE CANDIDATE BOOT WIRED_INTERFACE ROUTER_IPV4 LAB_SSID observe|halt|tcl|sources|tcl-block|rx-gates|mlo|mlo-idle|tqm-idle|fw-observe|fw-early|fw-tqm|fw-tqm-hold|fw-tqm-idle|fw-rxmlo|fw-rxmlo-hold|fw-rxmlo-idle|fw-tqmmlo-hold|fw-peer-idle|fw-parser-flush|fw-reo-flush|fw-sequencer|fw-block-request|fw-tqm-cache"
+[[ $# == 8 ]] || die "Usage: $0 RECEIPT LEASE CANDIDATE BOOT WIRED_INTERFACE ROUTER_IPV4 LAB_SSID observe|halt|tcl|sources|tcl-block|rx-gates|mlo|mlo-idle|tqm-idle|fw-observe|fw-early|fw-tqm|fw-tqm-hold|fw-tqm-idle|fw-rxmlo|fw-rxmlo-hold|fw-rxmlo-idle|fw-tqmmlo-hold|fw-peer-idle|fw-parser-flush|fw-reo-flush|fw-sequencer|fw-block-request|fw-tqm-cache|fw-cache-lane"
 out=$(realpath -m "$1")
 lease=$(realpath -e "$2")
 candidate=$(realpath -e "$3")
 boot=$4 iface=$5 router=$6 ssid=$7 mode=$8
-[[ $mode == observe || $mode == halt || $mode == tcl || $mode == sources || $mode == tcl-block || $mode == rx-gates || $mode == mlo || $mode == mlo-idle || $mode == tqm-idle || $mode == fw-observe || $mode == fw-early || $mode == fw-tqm || $mode == fw-tqm-hold || $mode == fw-tqm-idle || $mode == fw-rxmlo || $mode == fw-rxmlo-hold || $mode == fw-rxmlo-idle || $mode == fw-tqmmlo-hold || $mode == fw-peer-idle || $mode == fw-parser-flush || $mode == fw-reo-flush || $mode == fw-sequencer || $mode == fw-block-request || $mode == fw-tqm-cache ]] || die "wrong mode"
+[[ $mode == observe || $mode == halt || $mode == tcl || $mode == sources || $mode == tcl-block || $mode == rx-gates || $mode == mlo || $mode == mlo-idle || $mode == tqm-idle || $mode == fw-observe || $mode == fw-early || $mode == fw-tqm || $mode == fw-tqm-hold || $mode == fw-tqm-idle || $mode == fw-rxmlo || $mode == fw-rxmlo-hold || $mode == fw-rxmlo-idle || $mode == fw-tqmmlo-hold || $mode == fw-peer-idle || $mode == fw-parser-flush || $mode == fw-reo-flush || $mode == fw-sequencer || $mode == fw-block-request || $mode == fw-tqm-cache || $mode == fw-cache-lane ]] || die "wrong mode"
 [[ $boot =~ ^[0-9a-f-]{36}$ ]] || die "invalid boot"
 if ! token "$iface" || ! ipv4 "$router" || ! token "$ssid"; then die "invalid lab target"; fi
 rg -q '^devices=(.*,)?Wave7(,.*)?$' "$lease" || die "Wave7 lease required"
 rg -q '^scope=.*stock module replacement.*group unbind/rebind' "$lease" || die "explicit group replacement lease required"
-if [[ $mode != observe && $mode != fw-early && $mode != fw-tqm && $mode != fw-tqm-hold && $mode != fw-rxmlo && $mode != fw-rxmlo-hold && $mode != fw-tqmmlo-hold ]]; then
+if [[ $mode != observe && $mode != fw-early && $mode != fw-tqm && $mode != fw-tqm-hold && $mode != fw-rxmlo && $mode != fw-rxmlo-hold && $mode != fw-tqmmlo-hold && $mode != fw-cache-lane ]]; then
     rg -q '^scope=.*both host CE halts' "$lease" || die "explicit CE halt lease required"
 fi
 if [[ $mode == sources || $mode == tcl-block || $mode == rx-gates || $mode == mlo || $mode == mlo-idle || $mode == tqm-idle || $mode == fw-observe || $mode == fw-tqm-idle || $mode == fw-rxmlo-idle || $mode == fw-peer-idle || $mode == fw-parser-flush || $mode == fw-reo-flush || $mode == fw-sequencer || $mode == fw-block-request || $mode == fw-tqm-cache ]]; then
@@ -71,6 +71,9 @@ if [[ $mode == fw-block-request ]]; then
 fi
 if [[ $mode == fw-tqm-cache ]]; then
     rg -q '^scope=.*firmware-exact TQM entire-cache flush.*retain original DMA owners.*restore flush control' "$lease" || die "explicit TQM cache flush lease required"
+fi
+if [[ $mode == fw-cache-lane ]]; then
+    rg -q '^scope=.*paired firmware TQM prefetch block through OFF.*RXDMA/REO MLO enable bit held through OFF.*TQM MLO ring enables held through OFF.*pre-OFF original WLFW TQM cache command.*restore flush control.*stock reset' "$lease" || die "explicit pre-OFF firmware cache lane lease required"
 fi
 [[ $(modinfo -F name "$candidate") == ath12k ]] || die "wrong candidate"
 modinfo -p "$candidate" | rg -q '^wave7_group_probe:' || die "missing lab probe parameter"
