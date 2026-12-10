@@ -484,6 +484,7 @@ pub(crate) struct Module<B: Backend> {
 impl<B: Backend> kernel::Module for Module<B> {
     fn init(module: &'static ThisModule) -> Result<Self> {
         B::validate_module()?;
+        super::platform_resources::startup_wait_ms()?;
         // SAFETY: once per module lifetime, before any platform callback.
         unsafe { FAMILY.init() };
         // SAFETY: this is the original module lifetime, with the real

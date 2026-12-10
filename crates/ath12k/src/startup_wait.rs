@@ -4,8 +4,6 @@
 
 use core::num::NonZeroU32;
 
-use crate::firmware_boot::Phase;
-
 /// The actual unsolicited event or cross-member barrier awaited.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Waiting {
@@ -31,24 +29,6 @@ pub enum Waiting {
     RuntimePublished,
     /// All original member NAPI workers are enabled.
     RuntimeEnabled,
-}
-
-impl Waiting {
-    /// The WLFW lane's current asynchronous wait, not a command flight.
-    #[must_use]
-    pub const fn wlfw(phase: Option<Phase>, command_in_flight: bool) -> Option<Self> {
-        if command_in_flight {
-            return None;
-        }
-        match phase {
-            None => Some(Self::Service),
-            Some(Phase::Group) => Some(Self::PeerCapabilities),
-            Some(Phase::AwaitMemory) => Some(Self::MemoryRequest),
-            Some(Phase::AwaitMemoryReady) => Some(Self::MemoryReady),
-            Some(Phase::AwaitFirmwareReady) => Some(Self::FirmwareReady),
-            _ => None,
-        }
-    }
 }
 
 /// The exact phase which exceeded its configured monotonic budget.

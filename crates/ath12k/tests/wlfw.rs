@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-use core::num::{NonZeroU8, NonZeroU64};
+use core::num::{NonZeroU8, NonZeroU32, NonZeroU64};
 use wireless_ath12k::{
     ce_hw::Chip,
     firmware_boot::{Calibration, Grants, HostSettings, M3Loader, MemoryMode, Phase, Policy},
@@ -7,6 +7,7 @@ use wireless_ath12k::{
     qmi::{Datagram, Header, Kind, MemoryGrant, MemoryType, MessageId},
     qmi_group::{Group, Member},
     qmi_session::{Endpoint, Identity, Ticket},
+    startup_wait::{Expired, Wait, Waiting},
     transport::BootIdentity,
     wlfw::{Backlog, COMMAND_TIMEOUT_MS, Deferred, Error, Event, Lane, PublishError},
 };
@@ -155,6 +156,7 @@ fn host_pending(lane: &mut TestLane, out: &mut [u8]) -> Result<Ticket, String> {
     let command = check(lane.boot_mut().prepare_registration(out))?;
     let ticket = send(lane, command, out, 2)?;
     check(lane.receive(ORIGIN, response(ticket, SUCCESS), 3))?;
+    assert_eq!(lane.startup_wait(), Some(Waiting::PeerCapabilities));
     let mut slots = [None; MAX_DEVICES];
     slots[0] = Some(ORIGIN.boot);
     let physical = check(Inventory::new(&slots))?;
@@ -176,6 +178,64 @@ fn host_pending(lane: &mut TestLane, out: &mut [u8]) -> Result<Ticket, String> {
     check(group.seal())?;
     let command = check(lane.boot_mut().prepare_host(&group, HOST, out))?;
     send(lane, command, out, 4)
+}
+
+#[test]
+fn actual_qmi_receipts_advance_unsolicited_waits_but_duplicates_do_not() -> Result<(), String> {
+    let mut lane = TestLane::new(ORIGIN, POLICY);
+    let mut out = [0; 512];
+    let mut wait = Wait::new(NonZeroU32::new(500).ok_or("invalid budget")?);
+    let host = host_pending(&mut lane, &mut out)?;
+    assert_eq!(lane.startup_wait(), None);
+    assert_eq!(lane.deadline(), Some(4 + COMMAND_TIMEOUT_MS));
+    check(lane.receive(ORIGIN, response(host, SUCCESS), 5))?;
+    check(wait.observe(lane.startup_wait(), 5))?;
+    assert_eq!(lane.startup_wait(), Some(Waiting::MemoryRequest));
+    assert_eq!(wait.deadline(), Some(505));
+    for now in [10, 200, 400] {
+        assert!(matches!(
+            check(lane.receive(ORIGIN, response(host, SUCCESS), now))?,
+            Event::Ignore
+        ));
+        check(wait.observe(lane.startup_wait(), now))?;
+        assert_eq!(wait.deadline(), Some(505));
+    }
+    let Event::Memory(token) =
+        check(lane.receive(ORIGIN, indication(MessageId::REQUEST_MEMORY, MEMORY), 401))?
+    else {
+        return Err("missing original memory request".into());
+    };
+    let grant = MemoryGrant {
+        address: 0x10_0000,
+        size: 4096,
+        kind: MemoryType::DDR,
+        restore: 0,
+    };
+    let command = check(lane.boot_mut().prepare_memory(
+        &token,
+        Grants::Dynamic(&[grant]),
+        &mut out,
+    ))?;
+    let ticket = send(&mut lane, command, &out, 402)?;
+    check(wait.observe(lane.startup_wait(), 402))?;
+    assert_eq!(wait.deadline(), None);
+    assert_eq!(lane.deadline(), Some(402 + COMMAND_TIMEOUT_MS));
+    check(lane.receive(ORIGIN, response(ticket, SUCCESS), 403))?;
+    check(wait.observe(lane.startup_wait(), 403))?;
+    assert_eq!(lane.startup_wait(), Some(Waiting::MemoryReady));
+    assert_eq!(wait.deadline(), Some(903));
+    // The old memory-request timer cannot fault this new actual wait.
+    check(wait.observe(lane.startup_wait(), 505))?;
+    assert_eq!(
+        wait.observe(lane.startup_wait(), 903),
+        Err(Expired {
+            waiting: Waiting::MemoryReady,
+            deadline_ms: 903,
+        })
+    );
+    check(lane.close())?;
+    assert_eq!(lane.startup_wait(), None);
+    Ok(())
 }
 
 #[test]
@@ -298,7 +358,9 @@ fn configured_lane(out: &mut [u8]) -> Result<TestLane, String> {
     let command = check(lane.boot_mut().prepare_image(Image::RemoteprocM3, out))?;
     let ticket = send(&mut lane, command, out, 14)?;
     check(lane.receive(ORIGIN, response(ticket, SUCCESS), 15))?;
+    assert_eq!(lane.startup_wait(), Some(Waiting::FirmwareReady));
     check(lane.receive(ORIGIN, indication(MessageId::FIRMWARE_READY, &[]), 16))?;
+    assert_eq!(lane.startup_wait(), None);
     let command = check(lane.boot_mut().prepare_logging(true, out))?;
     let ticket = send(&mut lane, command, out, 17)?;
     check(lane.receive(ORIGIN, response(ticket, SUCCESS), 18))?;

@@ -9,6 +9,7 @@ use crate::{
     qmi::{Datagram, Header, Kind, MessageId, diagnostic},
     qmi_session::{Identity, Ticket},
     qmi_target::TargetResponse,
+    startup_wait::Waiting,
 };
 
 /// Reference `ATH12K_QMI_WLANFW_TIMEOUT_MS`, applied to each actual send.
@@ -137,6 +138,22 @@ impl<B: AsRef<[u8]>> Lane<B> {
     pub const fn deadline(&self) -> Option<u64> {
         match self.flight {
             Some(flight) if !self.closed => Some(flight.expires),
+            _ => None,
+        }
+    }
+
+    /// The original lane is waiting for an unsolicited indication or
+    /// peer capabilities, rather than a correlated command response.
+    #[must_use]
+    pub const fn startup_wait(&self) -> Option<Waiting> {
+        if self.closed || self.retiring || self.flight.is_some() {
+            return None;
+        }
+        match self.boot.phase() {
+            Phase::Group => Some(Waiting::PeerCapabilities),
+            Phase::AwaitMemory => Some(Waiting::MemoryRequest),
+            Phase::AwaitMemoryReady => Some(Waiting::MemoryReady),
+            Phase::AwaitFirmwareReady => Some(Waiting::FirmwareReady),
             _ => None,
         }
     }

@@ -1,23 +1,20 @@
 // SPDX-License-Identifier: GPL-2.0-only
 use core::num::NonZeroU32;
-use wireless_ath12k::{
-    firmware_boot::Phase,
-    startup_wait::{Expired, Wait, Waiting},
-};
+use wireless_ath12k::startup_wait::{Expired, Wait, Waiting};
 
 #[test]
 fn irrelevant_wakeups_never_extend_an_unsatisfied_firmware_phase() {
     let budget = NonZeroU32::new(60_000).unwrap_or(NonZeroU32::MIN);
     let mut wait = Wait::new(budget);
     assert_eq!(wait.deadline(), None);
-    assert_eq!(wait.observe(Waiting::wlfw(None, false), 100), Ok(()));
+    assert_eq!(wait.observe(Some(Waiting::Service), 100), Ok(()));
     assert_eq!(wait.deadline(), Some(60_100));
     for now in [101, 10_000, 30_000, 60_099] {
-        assert_eq!(wait.observe(Waiting::wlfw(None, false), now), Ok(()));
+        assert_eq!(wait.observe(Some(Waiting::Service), now), Ok(()));
         assert_eq!(wait.deadline(), Some(60_100));
     }
     assert_eq!(
-        wait.observe(Waiting::wlfw(None, false), 60_100),
+        wait.observe(Some(Waiting::Service), 60_100),
         Err(Expired {
             waiting: Waiting::Service,
             deadline_ms: 60_100,
@@ -26,59 +23,19 @@ fn irrelevant_wakeups_never_extend_an_unsatisfied_firmware_phase() {
 }
 
 #[test]
-fn actual_progress_replaces_old_deadline_and_command_flights_keep_their_own_clock() {
+fn actual_progress_replaces_the_previous_wait() {
     let mut wait = Wait::new(NonZeroU32::new(500).unwrap_or(NonZeroU32::MIN));
-    assert_eq!(wait.observe(Waiting::wlfw(None, false), 1), Ok(()));
-    assert_eq!(
-        wait.observe(Waiting::wlfw(Some(Phase::Phy), true), 200),
-        Ok(())
-    );
-    assert_eq!(wait.deadline(), None);
-    assert_eq!(
-        wait.observe(Waiting::wlfw(Some(Phase::Group), false), 400),
-        Ok(())
-    );
+    assert_eq!(wait.observe(Some(Waiting::MemoryRequest), 400), Ok(()));
     assert_eq!(wait.deadline(), Some(900));
-    // A previous lookup timer cannot fault this new group wait.
-    assert_eq!(
-        wait.observe(Waiting::wlfw(Some(Phase::Group), false), 501),
-        Ok(())
-    );
-    assert_eq!(
-        wait.observe(Waiting::wlfw(Some(Phase::Group), true), 899),
-        Ok(())
-    );
-    assert_eq!(wait.deadline(), None);
-    assert_eq!(
-        wait.observe(Waiting::wlfw(Some(Phase::AwaitMemory), false), 901),
-        Ok(())
-    );
-    assert_eq!(wait.deadline(), Some(1401));
-    // A valid split-memory negotiation can actually leave and reenter
-    // AwaitMemory. Only that phase progress grants a new interval.
-    assert_eq!(
-        wait.observe(Waiting::wlfw(Some(Phase::MemoryRequested), true), 1000),
-        Ok(())
-    );
-    assert_eq!(
-        wait.observe(Waiting::wlfw(Some(Phase::AwaitMemory), false), 1100),
-        Ok(())
-    );
-    assert_eq!(wait.deadline(), Some(1600));
-    assert_eq!(
-        wait.observe(Waiting::wlfw(Some(Phase::AwaitMemoryReady), false), 1200),
-        Ok(())
-    );
-    assert_eq!(wait.deadline(), Some(1700));
-    assert_eq!(
-        wait.observe(Waiting::wlfw(Some(Phase::AwaitFirmwareReady), false), 1500),
-        Ok(())
-    );
-    assert_eq!(wait.deadline(), Some(2000));
-    assert_eq!(
-        wait.observe(Waiting::wlfw(Some(Phase::Running), false), 1999),
-        Ok(())
-    );
+    assert_eq!(wait.observe(None, 500), Ok(()));
+    // A real split-memory negotiation can leave and reenter the same
+    // phase. The old timer cannot expire a new wait.
+    assert_eq!(wait.observe(Some(Waiting::MemoryRequest), 600), Ok(()));
+    assert_eq!(wait.observe(Some(Waiting::MemoryRequest), 900), Ok(()));
+    assert_eq!(wait.deadline(), Some(1100));
+    assert_eq!(wait.observe(Some(Waiting::MemoryReady), 1000), Ok(()));
+    assert_eq!(wait.deadline(), Some(1500));
+    assert_eq!(wait.observe(None, 1200), Ok(()));
     assert_eq!(wait.deadline(), None);
 }
 

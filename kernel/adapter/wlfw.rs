@@ -519,11 +519,10 @@ impl<C: Control> State<C> {
                 return Ok(false);
             }
             let now = worker.now();
-            let lane = self.engine.lane.as_ref();
-            let waiting = Waiting::wlfw(
-                lane.map(|lane| lane.boot().phase()),
-                lane.is_some_and(|lane| lane.deadline().is_some()),
-            );
+            let waiting = match self.engine.lane.as_ref() {
+                Some(lane) => lane.startup_wait(),
+                None => Some(Waiting::Service),
+            };
             self.wait
                 .observe(waiting, now)
                 .map_err(Failure::StartupWait)?;
