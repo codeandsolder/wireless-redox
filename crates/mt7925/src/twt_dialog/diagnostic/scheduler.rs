@@ -47,7 +47,10 @@ impl Context {
     #[must_use]
     pub fn matches(self, row: TableEntry, index: u8) -> bool {
         let config = row.configuration();
-        self.index == row.bytes()[0x29]
+        index < TABLE_COUNT
+            && row.index() == index
+            && row.valid() == 1
+            && self.index == row.bytes()[0x29]
             && self.identity_word[3] == self.index
             && self.allocation[0] == 1
             && self.selectors[2] != 0
@@ -174,11 +177,8 @@ impl Snapshot {
     /// Whether the original active row and selected allocated context match.
     #[must_use]
     pub fn context_matches(&self) -> bool {
-        self.row.valid() == 1
-            && self.row.index() == self.index
-            && self
-                .context
-                .is_some_and(|context| context.matches(self.row, self.index))
+        self.context
+            .is_some_and(|context| context.matches(self.row, self.index))
     }
 
     /// Raw embedded deadline, kind, and owner back-pointer.

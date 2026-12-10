@@ -10,7 +10,7 @@
          Ok(original)
      }
  
-@@ -598,3 +601,77 @@
+@@ -598,3 +601,78 @@
          self.firmware.release_device(retired)
      }
  }
@@ -81,6 +81,7 @@
 +                || references != 0 || context.row_pointer() != 0
 +                || heaps.iter().any(|heap| heap.before != 0 || heap.after != 0)
 +                || snapshot.timer() != TimerPresence::Absent
++                || snapshot.linked_timer().is_some()
 +            {
 +                return Err(EIO);
 +            }
