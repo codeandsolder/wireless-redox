@@ -172,3 +172,52 @@ positive MCU query receipt, not a full lifecycle smoke pass.
 Exact evidence and harness copies are retained at
 `qualification-20261205-genl/twt-342-20261210/combined-tsf`; generated
 combined source and module were deleted. No #360 worktree changes.
+
+## Associated setup dialogue and shared acceptance ownership
+
+The public raw setup-to-firmware preparation path is removed. The actual
+pending shared setup now reserves one host dialogue token inside its
+original authority slot. Tokens are nonzero and distinct from retained
+dialogues in the same association scope even across wrap; the token
+alone is not a host lifetime identifier. No second agreement, token
+counter, management packet slot, or firmware allocator was introduced.
+
+The native dialog derives the exact individual implicit request from
+the shared proposal, with exact representable mantissa/exponent and
+256-us installation duration geometry. It preserves all negotiated
+service flags and marks unqualified TWT Information operations disabled.
+S1G is a non-robust action under the existing PMF policy; the service
+period protection bit does not encrypt the management frame. The
+original native management owner supplies the same TX slot, DMA/PID
+ownership and actual publication/definite rollback gate. The dialogue
+verifies the exact staged frame and current associated link/BSS and
+pending ticket at arm. No response can join a private or rolled-back
+request. The existing admitted management ingress supplies the original
+frame and proof; wrong token/source/receiver, duplicate TWT IE,
+malformed or duplicate responses cannot prepare firmware installation.
+
+Explicit nonacceptance completes only the original setup with no
+installation. Actual acceptance is recorded before validating its
+parameters. The shared authority retains the observed peer-assigned
+flow even if unrepresentable or conflicting, suppresses conflicting
+service predictions and prevents reuse until qualified reconciliation.
+Valid acceptance atomically moves the original reserved key to the
+accepted flow while retaining Negotiating state and the original proposal
+in its action. The subsequent firmware installation must match that exact
+accepted result. Late acceptance retains its flow and uncertainty
+without authorizing an expired installation. The existing MCU exchange
+still marks possibly published results unknown, even when ACKed.
+
+Code checkpoints c1a62075 (dialog), b6d7ea7b (shared authority),
+89983bb7 (expanded admitted-response coverage). 11 shared, 27 MT7925
+and 7 ath12k focused regressions exercise original PMF admission, exact
+request geometry, rollback, nonacceptance, late acceptance, token wrap,
+observed-flow conflicts, actual reservation and MCU outcomes.
+
+The current #360 associated action transport validates BA bodies only
+and chooses pairwise protection for negotiated PMF. Handoff on #360
+requests category-aware use of that same physical slot for non-robust
+clear S1G, not a second management transport. #341 was informed of
+the general observed/accepted flow reservation contract. Actual
+associated AP negotiation, firmware agreement installation, service
+windows, wake/teardown, reset and #312 baseline remain physical gates.
