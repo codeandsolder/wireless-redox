@@ -6,6 +6,7 @@
 use super::streaming::DeviceRef;
 use core::{
     mem::ManuallyDrop,
+    num::NonZeroU16,
     ptr::{self, NonNull},
     sync::atomic::{AtomicUsize, Ordering},
 };
@@ -16,12 +17,14 @@ use kernel::{
 };
 use wireless_ath12k::{
     platform_lifecycle::GroupDrained,
+    ppe_direct_switch::TxBuffer,
     rx_wire::{RX_DMA_BYTES, Window},
+    srng_hw::DmaRegion,
     transport::BootIdentity,
 };
 
 unsafe extern "C" {
-    fn wireless_redox_rx_pool_create(dev: *mut c_void, count: u32) -> *mut page_pool;
+    fn wireless_redox_rx_pool_create(dev: *mut c_void, count: u32, shared: bool) -> *mut page_pool;
     fn wireless_redox_rx_pool_destroy(pool: *mut page_pool);
     fn wireless_redox_rx_page_alloc(
         pool: *mut page_pool,
@@ -31,6 +34,13 @@ unsafe extern "C" {
     ) -> c_int;
     fn wireless_redox_rx_page_sync(pool: *mut page_pool, page: *mut c_void);
     fn wireless_redox_rx_page_put(pool: *mut page_pool, page: *mut c_void);
+    fn wireless_redox_rx_page_map_shared(
+        wlan: *mut c_void,
+        edma: *mut c_void,
+        page: *mut c_void,
+        address: *mut u64,
+    ) -> c_int;
+    fn wireless_redox_rx_page_unmap_shared(wlan: *mut c_void, edma: *mut c_void, address: u64);
     fn wireless_redox_rx_skb_fragment(
         skb: *mut sk_buff,
         page: *mut c_void,
@@ -39,9 +49,16 @@ unsafe extern "C" {
     ) -> c_int;
 }
 
+// The production provider owns the shared DMA-domain identity and the
+// original EDMA node lease. Pool recycling only borrows that domain.
+#[path = "ath12k_production/ppe_direct_switch.rs"]
+mod ppe_provider;
+pub(super) use ppe_provider::{GroupLease, SharedDomain};
+
 struct Inner {
     pool: NonNull<page_pool>,
-    _device: DeviceRef,
+    device: DeviceRef,
+    shared: Option<SharedDomain>,
     boot: BootIdentity,
     outstanding: AtomicUsize,
 }
@@ -61,17 +78,41 @@ pub(crate) struct Prepared {
 
 impl Prepared {
     pub(crate) fn new(device: DeviceRef, boot: BootIdentity, count: u32) -> Result<Self> {
-        if count == 0 {
+        Self::create(device, boot, count, None)
+    }
+
+    pub(super) fn shared(
+        device: DeviceRef,
+        boot: BootIdentity,
+        count: u32,
+        domain: &SharedDomain,
+    ) -> Result<Self> {
+        Self::create(device, boot, count, Some(domain.clone()))
+    }
+
+    fn create(
+        device: DeviceRef,
+        boot: BootIdentity,
+        count: u32,
+        shared: Option<SharedDomain>,
+    ) -> Result<Self> {
+        if count == 0
+            || shared
+                .as_ref()
+                .is_some_and(|domain| domain.raw() == device.raw())
+        {
             return Err(EINVAL);
         }
         // SAFETY: DeviceRef retains the bound DMA device, and creation runs
         // in process context. The helper returns a pool or ERR_PTR.
-        let raw = unsafe { wireless_redox_rx_pool_create(device.raw().cast(), count) };
+        let raw =
+            unsafe { wireless_redox_rx_pool_create(device.raw().cast(), count, shared.is_some()) };
         let pool = NonNull::new(kernel::error::from_err_ptr(raw)?).ok_or(ENOMEM)?;
         let inner = match Arc::new(
             Inner {
                 pool,
-                _device: device,
+                device,
+                shared,
                 boot,
                 outstanding: AtomicUsize::new(0),
             },
@@ -121,8 +162,41 @@ impl Pool {
         // SAFETY contract of the helper: successful allocation returns
         // a nonnull page and data pointer. Retain the page on invalid DMA.
         let raw = NonNull::new(raw).ok_or(EINVAL)?;
-        let validated = NonNull::new(data).zip(Window::new(address).ok());
-        let Some((data, window)) = validated else {
+        let Some(data) = NonNull::new(data) else {
+            // SAFETY: never published, exactly one owned page.
+            unsafe { wireless_redox_rx_page_put(inner.pool.as_ptr(), raw.as_ptr()) };
+            return Err(EINVAL);
+        };
+        if let Some(domain) = &inner.shared {
+            // SAFETY: this is an unmapped page from the shared-mode pool,
+            // retained by the original owner. Both devices are live. The
+            // helper rolls back every successful map on any failure.
+            let result = kernel::error::to_result(unsafe {
+                wireless_redox_rx_page_map_shared(
+                    inner.device.raw().cast(),
+                    domain.raw().cast(),
+                    raw.as_ptr(),
+                    &mut address,
+                )
+            });
+            if let Err(error) = result {
+                // SAFETY: helper has already rolled back both DMA maps.
+                unsafe { wireless_redox_rx_page_put(inner.pool.as_ptr(), raw.as_ptr()) };
+                return Err(error);
+            }
+        }
+        let Ok(window) = Window::new(address) else {
+            // SAFETY: a successful shared mapping has two exact views;
+            // neither has been published, so both can be retired now.
+            if let Some(domain) = &inner.shared {
+                unsafe {
+                    wireless_redox_rx_page_unmap_shared(
+                        inner.device.raw().cast(),
+                        domain.raw().cast(),
+                        address,
+                    )
+                };
+            }
             // SAFETY: never published, exactly one owned page.
             unsafe { wireless_redox_rx_page_put(inner.pool.as_ptr(), raw.as_ptr()) };
             return Err(EINVAL);
@@ -133,7 +207,45 @@ impl Pool {
             raw,
             data,
             window,
+            shared_mapped: inner.shared.is_some(),
             cpu: false,
+        })
+    }
+
+    /// Allocate a concrete EDMA RXFILL/WLAN TX packet using the original
+    /// shared no-bounce page mapper. This is a separate pool from RXDMA;
+    /// neither device gets a CPU-accessible descriptor or packet alias.
+    /// The caller qualifies the usable headroom and payload extent before
+    /// publishing the buffer through the dedicated PPE cookie owner.
+    pub(super) fn allocate_ppe_tx(
+        &mut self,
+        wlan: BootIdentity,
+        edma: BootIdentity,
+        offset: u16,
+        length: NonZeroU16,
+    ) -> Result<TxBuffer<Page>> {
+        let inner = self.inner.as_ref().ok_or(EINVAL)?;
+        if inner.boot != wlan
+            || inner
+                .shared
+                .as_ref()
+                .is_none_or(|domain| domain.boot() != edma)
+            || offset > RX_DMA_BYTES
+            || length.get() > RX_DMA_BYTES - offset
+        {
+            return Err(EINVAL);
+        }
+        let page = self.allocate()?;
+        let (domain, region) = page.shared_region()?.ok_or(EINVAL)?;
+        if domain != edma {
+            return Err(EINVAL);
+        }
+        Ok(TxBuffer {
+            region,
+            ppe_region: region,
+            offset: u32::from(offset),
+            length,
+            owner: page,
         })
     }
 
@@ -166,6 +278,7 @@ pub(crate) struct Page {
     raw: NonNull<c_void>,
     data: NonNull<u8>,
     window: Window,
+    shared_mapped: bool,
     cpu: bool,
 }
 
@@ -182,11 +295,45 @@ impl Page {
         if self.window != window || self.cpu {
             return Err(EINVAL);
         }
-        // SAFETY: native terminal ownership has returned this exact page;
-        // the helper syncs only the original 2048-byte DMA data window.
-        unsafe { wireless_redox_rx_page_sync(self.inner.pool.as_ptr(), self.raw.as_ptr()) };
+        if self.inner.shared.is_some() {
+            if !self.shared_mapped {
+                return Err(EINVAL);
+            }
+            self.unmap_shared();
+        } else {
+            // SAFETY: native terminal ownership has returned this exact
+            // ordinary page; the helper syncs its original DMA data window.
+            unsafe { wireless_redox_rx_page_sync(self.inner.pool.as_ptr(), self.raw.as_ptr()) };
+        }
         self.cpu = true;
         Ok(())
+    }
+
+    /// Exact additional DMA-domain view held by this unpublished page.
+    pub(super) fn shared_region(&self) -> Result<Option<(BootIdentity, DmaRegion)>> {
+        if !self.shared_mapped {
+            return Ok(None);
+        }
+        let domain = self.inner.shared.as_ref().ok_or(EINVAL)?;
+        let region =
+            DmaRegion::new(self.window.address(), u32::from(RX_DMA_BYTES)).map_err(|_| EINVAL)?;
+        Ok(Some((domain.boot(), region)))
+    }
+
+    fn unmap_shared(&mut self) {
+        if let Some(domain) = self.inner.shared.as_ref().filter(|_| self.shared_mapped) {
+            // SAFETY: a published owner reaches this path only after the
+            // exact terminal completion or complete bilateral group fence.
+            // Both successful mappings cover the same original data window.
+            unsafe {
+                wireless_redox_rx_page_unmap_shared(
+                    self.inner.device.raw().cast(),
+                    domain.raw().cast(),
+                    self.window.address(),
+                )
+            };
+            self.shared_mapped = false;
+        }
     }
 
     /// Add a reference to a private, staged skb. No delivery until all
@@ -223,6 +370,9 @@ impl Page {
 
 impl Drop for Page {
     fn drop(&mut self) {
+        // Retire both shared mappings before handing the page to the
+        // recycler. Ordinary pages retain their original page-pool map.
+        self.unmap_shared();
         // SAFETY: only unpublished, completed or fenced owners are dropped.
         // Published cookies retain ownership in ManuallyDrop.
         unsafe { wireless_redox_rx_page_put(self.inner.pool.as_ptr(), self.raw.as_ptr()) };

@@ -1,37 +1,49 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! QCN6432 PPE direct-switch DMA and virtual-port ownership.
 //!
-//! The descriptor field layouts follow pinned backports-7.2
-//! `ath12k/wifi7/hal_desc.h`. VP and routing layouts are recovered from
+//! The descriptor field layouts follow the Wave7 `OpenWrt` HAL
+//! and independently pinned QCN6432 firmware ABI. VP and routing layouts are recovered from
 //! Wave 7 stock 067 host code; see qualification feature 243.
 //! No platform backend or Linux offload admission is implied by these
 //! contracts. Failed/uncertain operations close admission, retaining DMA
 //! and port owners until a fence covering *both* hardware engines.
 
 use core::mem::ManuallyDrop;
-use core::num::NonZeroU64;
+use core::num::{NonZeroU16, NonZeroU64};
 
 use crate::{
-    cookie_pool::{self, Identity, Pool, ReservationError, ReserveError, Storage},
-    platform_lifecycle::Quiesced,
+    cookie::{Cookie, DirectoryHandle},
+    cookie_pool::{self, Identity, Layout, Pool, Storage},
+    platform_lifecycle::{GroupDrained, Inventory, Quiesced},
+    rx_owner::{self, PpeReaped},
+    rx_route::{self, Group, Origin},
     srng::Geometry,
-    srng_hw::DmaRegion,
+    srng_hw::{self, DmaRegion, ExternalPlan, Interrupt, Parameters, Registers, Space},
     transport::{BootIdentity, VifTarget},
     tx_owner::Retirement,
     wbm::Terminal,
     wmi_peer::Target,
 };
 
+pub mod local_port;
+pub mod wlan_control;
+
 /// QCN6432 local TCL virtual-port table extent.
 pub const VP_COUNT: usize = 32;
+/// External PPE virtual port numbers exclude the physical port namespace.
+pub const FIRST_EXTERNAL_VP: u8 = 64;
 /// QCN6432 AST override search-index register extent.
 pub const SEARCH_COUNT: usize = 8;
 /// Peer PPE direct-switch route command including its WMI header.
 pub const PEER_ROUTE_BYTES: usize = 36;
-/// The two direct-switch data rings have two-word entries.
-pub const DIRECT_BYTES: u32 = 8;
+/// Both direct-switch primary data rings have eight DWORDs per entry.
+pub const DIRECT_BYTES: u32 = 32;
 /// The PPE-specific WBM release ring uses the shared WBM TX layout.
 pub const RELEASE_BYTES: u32 = 32;
+/// EDMA-owned RXFILL and TXCMPL descriptor strides.
+pub const EDMA_BYTES: u32 = 16;
+/// EDMA-only TXDESC secondary and RXDESC preheader strides.
+pub const EDMA_AUX_BYTES: u32 = 32;
 
 const DMA_LIMIT: u64 = 1 << 32;
 
@@ -52,140 +64,150 @@ pub enum Error {
     Phase,
     /// The original resource input is absent.
     Missing,
+    /// Retained VP slot storage or TX pool is not vacant.
+    Storage,
 }
 
 fn direct_extent(region: DmaRegion) -> bool {
     region.address() + u64::from(region.bytes()) <= DMA_LIMIT
 }
 
-/// REO-to-PPE descriptor. Flags occupy the three top bits of info0.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ReoToPpe {
-    /// 32-bit shared DMA buffer address.
-    pub address: u32,
-    /// Valid data length.
-    pub length: u16,
-    /// Offset from the start of the buffer.
-    pub offset: u8,
-    /// Hardware buffer-pool identifier (five bits).
-    pub pool: u8,
-    /// Preheader, TSO, and continuation, in that bit order.
-    pub flags: u8,
-}
-
-impl ReoToPpe {
-    /// Encode the two little-endian descriptor words.
-    /// # Errors
-    /// Pool or flags cannot be represented.
-    pub fn encode(self) -> Result<[u8; 8], Error> {
-        if self.pool >= 32 || self.flags >= 8 {
-            return Err(Error::Wire);
-        }
-        let info = u32::from(self.length)
-            | u32::from(self.offset) << 16
-            | u32::from(self.pool) << 24
-            | u32::from(self.flags) << 29;
-        Ok(encode_words(self.address, info))
-    }
-
-    /// Parse one complete descriptor, independent of packet ownership.
-    /// # Errors
-    /// The record is truncated.
-    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
-        let (address, info) = decode_words(bytes)?;
-        Ok(Self {
-            address,
-            length: (info & 0xffff) as u16,
-            offset: ((info >> 16) & 255) as u8,
-            pool: ((info >> 24) & 31) as u8,
-            flags: (info >> 29) as u8,
-        })
-    }
-
-    /// Check the data window against the exact shared DMA buffer mapping.
-    /// # Errors
-    /// Wrong address, empty data or out-of-mapping data window.
-    pub fn data(self, region: DmaRegion) -> Result<DmaRegion, Error> {
-        if !direct_extent(region) || region.address() != u64::from(self.address) {
-            return Err(Error::Geometry);
-        }
-        region
-            .slice(u32::from(self.offset), u32::from(self.length))
-            .map_err(|_| Error::Geometry)
-    }
-}
-
-/// PPE-to-TCL descriptor. No upper DMA-address word exists in this layout.
+/// Full eight-DWORD PPE RX primary descriptor consumed by WLAN TCL.
+///
+/// REO-to-PPE has the same 32-byte stride as the ordinary REO destination
+/// ring, but its PPE-specific overlay must be qualified independently.
+/// Neither shared data ring is a host-produced packet ring.
+/// This copied descriptor is for inspection; it does not confer DMA
+/// ownership. The original host owner remains in its cookie pool.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PpeToTcl {
-    /// 32-bit shared DMA buffer address.
-    pub address: u32,
-    /// Data length (14 bits).
-    pub length: u16,
-    /// L4 and L3 checksum statuses, respectively.
-    pub checksums: u8,
-    /// PPE port identifier (four bits).
-    pub port: u8,
-    /// QDISC, multicast, continuation and valid toggle, respectively.
-    pub flags: u8,
+    words: [u32; 8],
 }
 
 impl PpeToTcl {
-    /// Encode one descriptor, with reserved bits zero.
+    /// Parse one full primary descriptor from the qualified QCN6432 ABI.
     /// # Errors
-    /// Length, checksum status, port or flags exceed their fields.
-    pub fn encode(self) -> Result<[u8; 8], Error> {
-        if self.length >= 1 << 14 || self.checksums >= 4 || self.port >= 16 || self.flags >= 16 {
+    /// Truncated record or nonzero reserved bits in the first info word.
+    pub fn parse(bytes: &[u8]) -> Result<Self, Error> {
+        let bytes = bytes.first_chunk::<32>().ok_or(Error::Wire)?;
+        let mut words = [0; 8];
+        for (word, chunk) in words.iter_mut().zip(bytes.as_chunks::<4>().0) {
+            *word = u32::from_le_bytes(*chunk);
+        }
+        if words[1] & ((1 << 25) | (1 << 31)) != 0 {
             return Err(Error::Wire);
         }
-        let info = u32::from(self.length)
-            | u32::from(self.checksums) << 14
-            | u32::from(self.port) << 24
-            | u32::from(self.flags) << 28;
-        Ok(encode_words(self.address, info))
+        Ok(Self { words })
     }
 
-    /// Parse one complete descriptor, rejecting reserved bits.
-    /// # Errors
-    /// Short record or nonzero bits 16 through 23.
-    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
-        let (address, info) = decode_words(bytes)?;
-        if info & 0x00ff_0000 != 0 {
-            return Err(Error::Wire);
-        }
-        Ok(Self {
-            address,
-            length: (info & 0x3fff) as u16,
-            checksums: ((info >> 14) & 3) as u8,
-            port: ((info >> 24) & 15) as u8,
-            flags: (info >> 28) as u8,
-        })
+    /// The original copied descriptor words, including all metadata.
+    #[must_use]
+    pub const fn words(self) -> [u32; 8] {
+        self.words
     }
 
-    /// Validate a DMA buffer against the mapped address and data length.
+    /// Full 40-bit address represented by the primary descriptor.
+    #[must_use]
+    pub const fn address(self) -> u64 {
+        (self.words[0] as u64) | (((self.words[1] & 255) as u64) << 32)
+    }
+
+    /// Exact 64-bit opaque field supplied by the originating buffer owner.
+    #[must_use]
+    pub const fn opaque(self) -> u64 {
+        (self.words[2] as u64) | ((self.words[3] as u64) << 32)
+    }
+
+    /// Source and destination information words.
+    #[must_use]
+    pub const fn source_destination(self) -> (u16, u16) {
+        (
+            (self.words[4] & 0xffff) as u16,
+            (self.words[4] >> 16) as u16,
+        )
+    }
+
+    /// Service code selected by PPE.
+    #[must_use]
+    pub const fn service_code(self) -> u16 {
+        ((self.words[1] >> 16) & 0x1ff) as u16
+    }
+
+    /// PPE internal priority.
+    #[must_use]
+    pub const fn priority(self) -> u8 {
+        ((self.words[1] >> 26) & 15) as u8
+    }
+
+    /// 18-bit packet data length.
+    #[must_use]
+    pub const fn length(self) -> u32 {
+        self.words[5] & 0x3_ffff
+    }
+
+    /// Six-bit pool identifier.
+    #[must_use]
+    pub const fn pool(self) -> u8 {
+        ((self.words[5] >> 18) & 63) as u8
+    }
+
+    /// Wi-Fi `QoS` byte.
+    #[must_use]
+    pub const fn wifi_qos(self) -> u8 {
+        (self.words[5] >> 24) as u8
+    }
+
+    /// Twelve-bit offset from the buffer's DMA base.
+    #[must_use]
+    pub const fn offset(self) -> u16 {
+        (self.words[6] & 0xfff) as u16
+    }
+
+    /// L4 and L3 checksum statuses, respectively.
+    #[must_use]
+    pub const fn checksums(self) -> u8 {
+        ((self.words[6] >> 12) & 3) as u8
+    }
+
+    /// PPE source port field.
+    #[must_use]
+    pub const fn port(self) -> u8 {
+        ((self.words[7] >> 12) & 15) as u8
+    }
+
+    /// Descriptor valid toggle as observed on the wire.
+    #[must_use]
+    pub const fn valid_toggle(self) -> bool {
+        self.words[7] & (1 << 8) != 0
+    }
+
+    /// Whether this packet continues into another descriptor.
+    #[must_use]
+    pub const fn continuation(self) -> bool {
+        self.words[1] & (1 << 30) != 0
+    }
+
+    /// Validate the complete packet data window against the actual shared
+    /// mapping. The EDMA-facing mapping must fit its 32-bit DMA aperture
+    /// even though the WLAN primary descriptor can represent 40 bits.
     /// # Errors
-    /// Wrong address, empty data or data outside the mapping.
+    /// Foreign address, empty data or out-of-mapping data window.
     pub fn data(self, region: DmaRegion) -> Result<DmaRegion, Error> {
-        if !direct_extent(region) || region.address() != u64::from(self.address) {
+        if !direct_extent(region) || region.address() != self.address() {
             return Err(Error::Geometry);
         }
         region
-            .slice(0, u32::from(self.length))
+            .slice(u32::from(self.offset()), self.length())
             .map_err(|_| Error::Geometry)
     }
 }
 
-fn encode_words(address: u32, info: u32) -> [u8; 8] {
-    let mut bytes = [0; 8];
-    bytes[..4].copy_from_slice(&address.to_le_bytes());
-    bytes[4..].copy_from_slice(&info.to_le_bytes());
-    bytes
-}
-
-fn decode_words(bytes: &[u8]) -> Result<(u32, u32), Error> {
-    let (a, rest) = bytes.split_first_chunk::<4>().ok_or(Error::Wire)?;
-    let b = rest.first_chunk::<4>().ok_or(Error::Wire)?;
-    Ok((u32::from_le_bytes(*a), u32::from_le_bytes(*b)))
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RingKind {
+    Shared,
+    Release,
+    Edma,
+    EdmaAux,
 }
 
 /// One qualified direct ring allocation, with a matching address in the
@@ -194,6 +216,7 @@ fn decode_words(bytes: &[u8]) -> Result<(u32, u32), Error> {
 pub struct Ring {
     region: DmaRegion,
     geometry: Geometry,
+    kind: RingKind,
 }
 
 impl Ring {
@@ -201,25 +224,58 @@ impl Ring {
     /// # Errors
     /// Different addresses/extents, out-of-domain address or invalid geometry.
     pub fn shared(wlan: DmaRegion, ppe: DmaRegion, entries: u16) -> Result<Self, Error> {
-        if wlan != ppe || !direct_extent(wlan) {
+        if wlan != ppe || !direct_extent(wlan) || !entries.is_power_of_two() {
             return Err(Error::Geometry);
         }
-        Self::new(wlan, entries, DIRECT_BYTES)
+        Self::new(wlan, entries, DIRECT_BYTES, RingKind::Shared)
     }
 
     /// Validate the WLAN-owned WBM release ring's extent.
     /// # Errors
     /// Incorrect ring extent or geometry.
     pub fn release(region: DmaRegion, entries: u16) -> Result<Self, Error> {
-        Self::new(region, entries, RELEASE_BYTES)
+        Self::new(region, entries, RELEASE_BYTES, RingKind::Release)
     }
 
-    fn new(region: DmaRegion, entries: u16, stride: u32) -> Result<Self, Error> {
+    /// Validate one original EDMA-local RXFILL or TXCMPL ring.
+    /// EDMA's index wrap uses the power-of-two entry mask.
+    /// # Errors
+    /// Invalid geometry, address domain or descriptor alignment.
+    pub fn edma(region: DmaRegion, entries: u16) -> Result<Self, Error> {
+        if !entries.is_power_of_two()
+            || !direct_extent(region)
+            || !region.address().is_multiple_of(u64::from(EDMA_BYTES))
+        {
+            return Err(Error::Geometry);
+        }
+        Self::new(region, entries, EDMA_BYTES, RingKind::Edma)
+    }
+
+    /// Validate one original EDMA-only secondary descriptor or preheader
+    /// array. The stock allocator rounds these 32-byte entries to 64-byte
+    /// storage alignment.
+    /// # Errors
+    /// Invalid geometry, address domain or alignment.
+    pub fn edma_aux(region: DmaRegion, entries: u16) -> Result<Self, Error> {
+        if !entries.is_power_of_two()
+            || !direct_extent(region)
+            || !region.address().is_multiple_of(64)
+        {
+            return Err(Error::Geometry);
+        }
+        Self::new(region, entries, EDMA_AUX_BYTES, RingKind::EdmaAux)
+    }
+
+    fn new(region: DmaRegion, entries: u16, stride: u32, kind: RingKind) -> Result<Self, Error> {
         let geometry = Geometry::new(u32::from(entries), stride).map_err(|_| Error::Geometry)?;
         if region.bytes() != geometry.words() * 4 || !region.address().is_multiple_of(8) {
             return Err(Error::Geometry);
         }
-        Ok(Self { region, geometry })
+        Ok(Self {
+            region,
+            geometry,
+            kind,
+        })
     }
 
     /// Exact mapped extent.
@@ -256,47 +312,125 @@ impl Ring {
     }
 }
 
-/// The three non-aliasing ring resources for a direct-switch instance.
+/// Complete original WLAN/EDMA ring resource inventory.
+///
+/// Shared primaries are mapped at the same address in both DMA domains.
+/// EDMA owns four additional arrays: RXFILL, TXCMPL, RXDESC preheader,
+/// and TXDESC secondary. The WLAN-local WBM release and EDMA-local
+/// arrays can have equal IOVAs in independent domains but must retain
+/// independent physical backing allocations.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Rings {
     reo: Ring,
     tcl: Ring,
     release: Ring,
+    rxfill: Ring,
+    txcmpl: Ring,
+    rx_preheader: Ring,
+    tx_secondary: Ring,
 }
 
 impl Rings {
-    /// Validate ring roles and ensure independently owned allocations do not alias.
+    /// Validate original roles, matching secondary counts and exact
+    /// non-overlapping extents within each participating DMA domain.
     /// # Errors
-    /// Incorrect strides or overlapping extents.
-    pub const fn new(reo: Ring, tcl: Ring, release: Ring) -> Result<Self, Error> {
-        if reo.geometry.stride_words() != 2
-            || tcl.geometry.stride_words() != 2
-            || release.geometry.stride_words() != 8
-            || reo.region.overlaps(tcl.region)
-            || reo.region.overlaps(release.region)
-            || tcl.region.overlaps(release.region)
+    /// Incorrect ring kind, geometry or overlapping extents.
+    pub fn new(
+        reo: Ring,
+        tcl: Ring,
+        release: Ring,
+        rxfill: Ring,
+        txcmpl: Ring,
+        rx_preheader: Ring,
+        tx_secondary: Ring,
+    ) -> Result<Self, Error> {
+        if reo.kind != RingKind::Shared
+            || tcl.kind != RingKind::Shared
+            || release.kind != RingKind::Release
+            || rxfill.kind != RingKind::Edma
+            || txcmpl.kind != RingKind::Edma
+            || rx_preheader.kind != RingKind::EdmaAux
+            || tx_secondary.kind != RingKind::EdmaAux
+            || rx_preheader.geometry.entries() != tcl.geometry.entries()
+            || tx_secondary.geometry.entries() != reo.geometry.entries()
+            || !Self::disjoint(&[reo, tcl, release])
+            || !Self::disjoint(&[reo, tcl, rxfill, txcmpl, rx_preheader, tx_secondary])
         {
             return Err(Error::Geometry);
         }
-        Ok(Self { reo, tcl, release })
+        Ok(Self {
+            reo,
+            tcl,
+            release,
+            rxfill,
+            txcmpl,
+            rx_preheader,
+            tx_secondary,
+        })
     }
 
-    /// REO producer / PPE consumer ring.
-    #[must_use = "retain the qualified ring resource"]
+    fn disjoint(rings: &[Ring]) -> bool {
+        rings.iter().enumerate().all(|(index, ring)| {
+            rings[..index]
+                .iter()
+                .all(|other| !ring.region.overlaps(other.region))
+        })
+    }
+
+    /// REO producer / EDMA TXDESC consumer primary ring.
+    #[must_use]
     pub const fn reo(self) -> Ring {
         self.reo
     }
 
-    /// PPE producer / TCL consumer ring.
-    #[must_use = "retain the qualified ring resource"]
+    /// EDMA RXDESC producer / TCL consumer primary ring.
+    #[must_use]
     pub const fn tcl(self) -> Ring {
         self.tcl
     }
 
-    /// WBM release ring.
-    #[must_use = "retain the qualified ring resource"]
+    /// WLAN-local WBM release ring.
+    #[must_use]
     pub const fn wbm(self) -> Ring {
         self.release
+    }
+
+    /// Original EDMA RXFILL ring.
+    #[must_use]
+    pub const fn rxfill(self) -> Ring {
+        self.rxfill
+    }
+
+    /// Original EDMA TXCMPL ring.
+    #[must_use]
+    pub const fn txcmpl(self) -> Ring {
+        self.txcmpl
+    }
+
+    /// EDMA RXDESC preheader array, one entry per TCL primary.
+    #[must_use]
+    pub const fn rx_preheader(self) -> Ring {
+        self.rx_preheader
+    }
+
+    /// EDMA TXDESC secondary array, one entry per REO primary.
+    #[must_use]
+    pub const fn tx_secondary(self) -> Ring {
+        self.tx_secondary
+    }
+
+    fn overlaps_shared_buffer(&self, region: DmaRegion) -> bool {
+        [
+            self.reo,
+            self.tcl,
+            self.release,
+            self.rxfill,
+            self.txcmpl,
+            self.rx_preheader,
+            self.tx_secondary,
+        ]
+        .iter()
+        .any(|ring| ring.region.overlaps(region))
     }
 }
 
@@ -307,6 +441,175 @@ pub struct InitialIndices {
     pub tcl_head: u16,
     /// REO-to-PPE consumer.
     pub reo_tail: u16,
+}
+
+/// Stock QCN6432 hardware REO-to-PPE destination ring.
+pub const REO_TO_PPE_ID: u8 = 10;
+/// Stock QCN6432 hardware PPE-to-TCL source ring.
+pub const PPE_TO_TCL_ID: u8 = 30;
+/// Stock host WBM2SW ring index 6. `WBM_PPE_RELEASE` (123) is a
+/// different source ring and is not the host PPE completion ring.
+pub const PPE_TX_COMPLETION_ID: u8 = 134;
+
+/// Original physical WLAN ring roles, disjoint from ordinary datapath
+/// inventory. Each selects its exact RDP word in the device-wide table.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WlanRing {
+    /// REO producer / EDMA consumer.
+    Reo,
+    /// EDMA producer / TCL consumer.
+    Tcl,
+    /// Host-consumed WBM2SW6 terminal ring.
+    Completion,
+}
+
+impl WlanRing {
+    /// Physical hardware ring ID and original pointer table index.
+    #[must_use]
+    pub const fn id(self) -> u8 {
+        match self {
+            Self::Reo => REO_TO_PPE_ID,
+            Self::Tcl => PPE_TO_TCL_ID,
+            Self::Completion => PPE_TX_COMPLETION_ID,
+        }
+    }
+
+    const fn ring(self, rings: &Rings) -> Ring {
+        match self {
+            Self::Reo => rings.reo,
+            Self::Tcl => rings.tcl,
+            Self::Completion => rings.release,
+        }
+    }
+
+    /// Exact register block of this stock QCN6432 physical ring.
+    /// # Errors
+    /// The physical register geometry cannot be represented.
+    pub fn registers(self) -> Result<Registers, Error> {
+        let (base, head) = match self {
+            Self::Reo => (0xa3_8938, 0xa3_b090),
+            Self::Tcl => (0xa4_4c58, 0xa4_6038),
+            Self::Completion => (0xa3_50d8, 0xa3_70f8),
+        };
+        Registers::new(Space::Device, base, head).map_err(|_| Error::Geometry)
+    }
+
+    fn parameters(self, rings: &Rings, read_table: DmaRegion) -> Result<Parameters, Error> {
+        use srng_hw::Direction::{Destination, Source};
+        let direction = match self {
+            Self::Tcl => Source,
+            Self::Reo | Self::Completion => Destination,
+        };
+        let ring = self.ring(rings);
+        Ok(Parameters {
+            registers: self.registers()?,
+            direction,
+            ring_id: self.id(),
+            geometry: ring.geometry,
+            ring: ring.region,
+            remote: read_table
+                .slice(u32::from(self.id()) * 4, 4)
+                .map_err(|_| Error::Geometry)?,
+            interrupt: Interrupt::default(),
+        })
+    }
+}
+
+/// WLAN-side SRNG initialization failure.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WlanInitError<E> {
+    /// Original ring geometry or pointer inventory is invalid.
+    Geometry(Error),
+    /// An actual platform operation failed, possibly after publication.
+    Io(E),
+}
+
+/// Validated QCN6432 WLAN plan for two externally prepared primary rings
+/// and one fresh, locally coherent host completion ring. Retain the
+/// original inventory, expanding only one register plan at a time.
+#[derive(Debug)]
+pub struct WlanPlan<'a> {
+    rings: &'a Rings,
+    read_table: DmaRegion,
+    initial: InitialIndices,
+}
+
+impl<'a> WlanPlan<'a> {
+    /// Validate every original DMA extent and agreed index before any
+    /// hardware access. The caller must qualify the original QCN6432
+    /// radio/node assignment. The initial implementation is poll-only.
+    /// # Errors
+    /// Unsupported chip, invalid RDP extent, overlap or cursor geometry.
+    pub fn new(
+        chip: crate::ce_hw::Chip,
+        rings: &'a Rings,
+        initial: InitialIndices,
+        read_table: DmaRegion,
+    ) -> Result<Self, Error> {
+        if chip != crate::ce_hw::Chip::Qcn6432 {
+            return Err(Error::Identity);
+        }
+        if !read_table.address().is_multiple_of(4)
+            || [rings.reo, rings.tcl, rings.release]
+                .iter()
+                .any(|ring| ring.region.overlaps(read_table))
+        {
+            return Err(Error::Geometry);
+        }
+        let plan = Self {
+            rings,
+            read_table,
+            initial,
+        };
+        plan.external(WlanRing::Reo)?;
+        plan.external(WlanRing::Tcl)?;
+        plan.plan(WlanRing::Completion)?;
+        Ok(plan)
+    }
+
+    /// Exact original parameters, including the physical RDP index.
+    /// # Errors
+    /// Invalid retained geometry.
+    pub fn parameters(&self, role: WlanRing) -> Result<Parameters, Error> {
+        role.parameters(self.rings, self.read_table)
+    }
+
+    fn plan(&self, role: WlanRing) -> Result<srng_hw::Plan, Error> {
+        srng_hw::Plan::new(self.parameters(role)?).map_err(|_| Error::Geometry)
+    }
+
+    fn external(&self, role: WlanRing) -> Result<ExternalPlan, Error> {
+        let index = match role {
+            WlanRing::Reo => self.initial.reo_tail,
+            WlanRing::Tcl => self.initial.tcl_head,
+            WlanRing::Completion => return Err(Error::Geometry),
+        };
+        ExternalPlan::new(self.plan(role)?, role.ring(self.rings).words(index)?)
+            .map_err(|_| Error::Geometry)
+    }
+
+    /// Initialize the original WLAN registers, matching the EDMA-agreed
+    /// empty cursors. Both engines and all steering producers must be
+    /// quiescent; the external shared backing remains provider-owned.
+    /// This does not enable EDMA or admit any VP/peer traffic.
+    /// # Errors
+    /// Any ambiguous programming retains all original mappings and
+    /// requires the real joined producer fence before retirement.
+    pub fn initialize<I: srng_hw::ExternalIo>(
+        &self,
+        io: &mut I,
+    ) -> Result<(), WlanInitError<I::Error>> {
+        for role in [WlanRing::Reo, WlanRing::Tcl] {
+            self.external(role)
+                .map_err(WlanInitError::Geometry)?
+                .initialize(io)
+                .map_err(WlanInitError::Io)?;
+        }
+        self.plan(WlanRing::Completion)
+            .map_err(WlanInitError::Geometry)?
+            .initialize_explicit_msi(io)
+            .map_err(WlanInitError::Io)
+    }
 }
 
 /// Virtual-port profile fields proved by stock host packing.
@@ -341,7 +644,9 @@ impl Profile {
     /// A selector, flag, VDEV or assigned search index is invalid.
     pub fn word(self, vif: VifTarget, ppe_vp: u8, search: Option<u8>) -> Result<u32, Error> {
         self.validate(vif)?;
-        if self.search != search.is_some() || search.is_some_and(|s| usize::from(s) >= SEARCH_COUNT)
+        if ppe_vp < FIRST_EXTERNAL_VP
+            || self.search != search.is_some()
+            || search.is_some_and(|s| usize::from(s) >= SEARCH_COUNT)
         {
             return Err(Error::Wire);
         }
@@ -449,21 +754,44 @@ impl Port {
 struct PortState {
     port: Port,
     draining: bool,
-    outstanding: u32,
 }
+
+/// One caller-allocated local VP table slot. Allocation belongs to the
+/// original process-context platform owner, not the kernel call stack.
+#[derive(Debug, Default)]
+pub struct PortSlot(Option<PortState>);
+
+impl PortSlot {
+    /// Vacant local VP storage.
+    #[must_use]
+    pub const fn vacant() -> Self {
+        Self(None)
+    }
+}
+
+/// Retained VP table storage. The extent must be exactly `VP_COUNT`.
+pub trait PortStorage: AsRef<[PortSlot]> + AsMut<[PortSlot]> {}
+
+impl<P: AsRef<[PortSlot]> + AsMut<[PortSlot]>> PortStorage for P {}
 
 /// Lifecycle of an exclusive direct-switch instance.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Phase {
     /// Resources have never been registered or exposed to hardware.
     Private,
+    /// Stopped before exposing any resources to hardware.
+    Closed,
+    /// Ring registration and pointer validation succeeded; fill buffers
+    /// may be published, but packet producers are not started.
+    Registered,
     /// Both engines registered and started.
     Running,
     /// Admission closed; completion/drain work may remain.
     Stopping,
     /// Hardware operation failed or had an ambiguous outcome.
     Faulted,
-    /// Both engines and host callbacks are fenced.
+    /// Both engines and producer callbacks are fenced. The backend still
+    /// retains all registrations, mappings and virtual-port resources.
     Fenced,
 }
 
@@ -475,6 +803,12 @@ pub enum OperationError<E> {
     Local(Error),
     /// Backend failure; DMA ownership is retained.
     Backend(E),
+    /// Invalid descriptor ownership; DMA is retained if exposed.
+    Ownership(cookie_pool::Error),
+    /// Invalid terminal EDMA receive conversion.
+    RxRoute(rx_route::Error),
+    /// Original RX pool did not accept the terminal EDMA return.
+    RxOwnership(rx_owner::Error),
 }
 
 impl<E> From<Error> for OperationError<E> {
@@ -499,13 +833,40 @@ pub trait Backend {
     /// WLAN boot qualified by the platform mapping owner.
     fn boot(&self) -> BootIdentity;
 
+    /// Physical EDMA DMA-domain boot, shared by its qualified nodes.
+    fn edma_boot(&self) -> BootIdentity;
+
     /// Exact ring mappings held by this backend.
     fn rings(&self) -> Rings;
 
-    /// Register the two shared rings and return PPE's initial indices.
+    /// Dedicated cookie range registered for the original PPE release ring.
+    fn tx_binding(&self) -> TxBinding;
+
+    /// Register all seven ring allocations and return the shared-ring initial indices.
+    /// No producer or callback may start before explicit activation.
     /// # Errors
     /// Registration failed or could not be confirmed.
     fn register(&mut self) -> Result<InitialIndices, Self::Error>;
+
+    /// Acquire available entries in the original EDMA RXFILL ring, up to
+    /// the specified maximum. No descriptor or producer index is modified.
+    /// This is a read-only snapshot; a later space query may replace it
+    /// if no entries were staged. Calls are serialized by the owner.
+    /// # Errors
+    /// Invalid ring indices or unavailable original ring.
+    fn refill_space(&mut self, maximum: usize) -> Result<usize, Self::Error>;
+
+    /// Stage one entry at the acquired cursor plus the batch offset.
+    /// Do not advance the producer until the complete prefix is staged.
+    /// # Errors
+    /// Cannot stage the entry in the original ring.
+    fn stage_refill(&mut self, offset: usize, entry: RefillEntry) -> Result<(), Self::Error>;
+
+    /// Order the staged descriptor writes and publish exactly this prefix
+    /// to EDMA. Partial/ambiguous publication requires a complete fence.
+    /// # Errors
+    /// Publication failed or could not be confirmed.
+    fn publish_refill(&mut self, count: usize) -> Result<(), Self::Error>;
 
     /// Install the initial pointers with proper DMA ordering and start both
     /// sides; the provided values are SRNG word offsets.
@@ -530,8 +891,10 @@ pub trait Backend {
     /// Route disablement failed or could not be confirmed.
     fn disable_port(&mut self, port: Port) -> Result<(), Self::Error>;
 
-    /// Check that all ingress, pending DMA and deferred callbacks for this
-    /// port have drained; only then may its hardware identities be reused.
+    /// Check that all ingress, pending route-specific DMA and callbacks
+    /// for this port have drained, including route-specific host references.
+    /// Global, unassigned RXFILL buffers are not a port-owned resource.
+    /// Only then may its hardware identities be reused.
     /// # Errors
     /// Drain failed or could not be confirmed.
     fn port_drained(&mut self, port: Port) -> Result<bool, Self::Error>;
@@ -542,57 +905,274 @@ pub trait Backend {
     /// Release failed or could not be confirmed.
     fn release_port(&mut self, port: Port) -> Result<(), Self::Error>;
 
+    /// Acquire a terminal from the original PPE WBM release ring and its
+    /// registered conversion directory. Never source ordinary WLAN rings.
+    /// Return None only after all available release entries have been
+    /// consumed, including any nonterminal observations. The backend
+    /// retains diagnostics and implements the required DMA read ordering.
+    /// # Errors
+    /// Release ring or cookie resolution could not be confirmed.
+    fn next_terminal(&mut self) -> Result<Option<Terminal>, Self::Error>;
+
+    /// Acquire one terminal from the original EDMA TXCMPL ring. Stock
+    /// direct switching returns the converted RX identity in word zero.
+    /// The backend establishes visibility and terminal semantics before
+    /// returning the record; ordinary Ethernet completions are excluded.
+    /// # Errors
+    /// Completion acquisition or terminal status could not be established.
+    fn next_rx_completion(&mut self) -> Result<Option<[u8; 16]>, Self::Error>;
+
     /// Close both producers, including all partially registered resources.
     /// Must be safe and idempotent after a failed register/start/stop.
     /// # Errors
     /// Stop failed or could not be confirmed.
     fn stop(&mut self) -> Result<(), Self::Error>;
 
-    /// Check the complete two-engine DMA/callback fence, and retire all
-    /// remaining VP/search allocations and any ambiguous registrations.
-    /// A true result guarantees no further access to any owned resource.
+    /// Check the complete two-engine DMA/callback fence.
+    /// A true result guarantees no further hardware or producer callback
+    /// access. Retain all registrations, mappings and VP/search resources:
+    /// previously transferred packet owners can still be in host cleanup.
     /// # Errors
-    /// Fence or resource retirement failed or could not be confirmed.
+    /// Fence failed or could not be confirmed.
     fn fenced(&mut self) -> Result<bool, Self::Error>;
+
+    /// Release remaining registrations, VP/search resources and platform
+    /// ownership only after the two-engine fence and all packet cleanup.
+    /// Must be safe to retry after an ambiguous partial release, and must
+    /// not restart producers.
+    /// # Errors
+    /// Resource release failed or could not be confirmed.
+    fn release_all(&mut self) -> Result<(), Self::Error>;
 }
 
-/// Device-scoped direct-switch owner. Dropping an exposed owner deliberately
-/// cannot unmap its live DMA resources. Retire explicitly after fencing.
+/// Exact dedicated TX conversion range from the platform inventory.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TxBinding {
+    /// Original conversion layout.
+    pub layout: Layout,
+    /// Dedicated pool index within that layout.
+    pub index: u16,
+}
+
+/// Dedicated original PPE TX pool and its retained capacity.
+///
+/// Cookie storage is created once through the common pool geometry. A
+/// reset-retired pool cannot be adopted by a later direct-switch instance.
 #[derive(Debug)]
-pub struct Owner<B> {
+pub struct TxPool<T, S: Storage<TxBuffer<T>>> {
+    pool: Pool<TxBuffer<T>, S>,
+    binding: TxBinding,
+    capacity: usize,
+    group: Inventory,
+    edma: BootIdentity,
+    reset_retired: bool,
+    fence_issued: bool,
+}
+
+impl<T, S: Storage<TxBuffer<T>>> TxPool<T, S> {
+    /// Initialize the dedicated pool using the original conversion layout.
+    ///
+    /// # Errors
+    /// Invalid storage, pool range or occupied owner.
+    pub fn new(
+        group: &Inventory,
+        boot: BootIdentity,
+        edma: BootIdentity,
+        binding: TxBinding,
+        storage: &mut Option<S>,
+    ) -> Result<Self, cookie_pool::Error> {
+        if !group.contains(boot)
+            || group
+                .boots()
+                .iter()
+                .flatten()
+                .any(|member| member.device == edma.device)
+        {
+            return Err(cookie_pool::Error::WrongBoot);
+        }
+        Ok(Self {
+            pool: Pool::new(boot, binding.layout, binding.index, storage)?,
+            binding,
+            capacity: binding.layout.slots_per_pool(),
+            group: *group,
+            edma,
+            reset_retired: false,
+            fence_issued: false,
+        })
+    }
+
+    /// Exact prepublished conversion layout and dedicated pool identity.
+    #[must_use]
+    pub const fn binding(&self) -> TxBinding {
+        self.binding
+    }
+
+    /// Available original descriptor slots.
+    #[must_use]
+    pub const fn free(&self) -> usize {
+        self.pool.free()
+    }
+
+    const fn empty(&self) -> bool {
+        self.free() == self.capacity
+    }
+
+    fn seal(&mut self, proof: &Quiesced) -> Result<GroupFence, Error> {
+        if self.fence_issued {
+            return Err(Error::Phase);
+        }
+        if &self.group != proof.inventory() {
+            return Err(Error::Identity);
+        }
+        // A pool that has issued a group fence can never seed another
+        // instance. Its outstanding owners remain until the real drain.
+        self.reset_retired = true;
+        self.fence_issued = true;
+        Ok(GroupFence {
+            group: self.group,
+            boot: self.pool.boot_identity(),
+            edma: self.edma,
+            binding: self.binding,
+        })
+    }
+
+    /// Seal a pool that has not been adopted by a producer or has already
+    /// been returned by explicit owner retirement after a scoped fence.
+    /// A caller holding this pool cannot simultaneously hold a live owner
+    /// of it. This also covers partial startup and deferred restart.
+    /// # Errors
+    /// Outstanding owners, foreign group or repeated seal.
+    pub fn seal_unowned(&mut self, proof: &Quiesced) -> Result<GroupFence, Error> {
+        if !self.empty() {
+            return Err(Error::Phase);
+        }
+        self.seal(proof)
+    }
+
+    /// Retire an empty, returned pool at whole-group release, including a
+    /// reserved pool which never started. This cannot take a pool from a
+    /// running owner, whose backend must first be explicitly retired.
+    ///
+    /// # Errors
+    /// Rejects a different boot/range or outstanding packet owners.
+    pub fn retire_returned(
+        &mut self,
+        boot: BootIdentity,
+        binding: TxBinding,
+        proof: &GroupDrained<'_>,
+    ) -> Result<(), cookie_pool::Error> {
+        if self.pool.boot_identity() != boot || &self.group != proof.quiesced().inventory() {
+            return Err(cookie_pool::Error::WrongBoot);
+        }
+        if self.binding != binding {
+            return Err(cookie_pool::Error::WrongPool);
+        }
+        if !self.empty() {
+            return Err(cookie_pool::Error::OwnerUnavailable);
+        }
+        self.pool.drain_all(proof.quiesced(), drop)?;
+        self.reset_retired = true;
+        Ok(())
+    }
+}
+
+/// Original retained backend, pool and VP inventory, returned together
+/// only after both hardware and host ownership have been retired.
+#[derive(Debug)]
+pub struct Retired<B, T, S: Storage<TxBuffer<T>>, P: PortStorage> {
+    /// Original platform mapping owner.
+    pub backend: B,
+    /// Original cookie pool; a reset-retired pool cannot be reused.
+    pub tx: TxPool<T, S>,
+    /// Original vacant VP table.
+    pub ports: P,
+}
+
+/// Device-scoped direct-switch owner with exactly one dedicated TX pool.
+///
+/// Dropping an exposed owner deliberately cannot release its live DMA
+/// mappings. Retire explicitly after fencing and joining packet owners.
+#[derive(Debug)]
+pub struct Owner<B, T, S: Storage<TxBuffer<T>>, P: PortStorage> {
     backend: Option<ManuallyDrop<B>>,
+    tx: Option<ManuallyDrop<TxPool<T, S>>>,
     boot: BootIdentity,
     instance: NonZeroU64,
     rings: Rings,
-    ports: [Option<PortState>; VP_COUNT],
+    ports: Option<P>,
     serial: u64,
+    cleaning: usize,
+    group: Inventory,
+    rx_uncertain: bool,
+    initial: Option<(u32, u32)>,
     phase: Phase,
 }
 
-impl<B: Backend> Owner<B> {
-    /// Take exclusive ownership of the qualified backend. The platform supplies
-    /// a non-repeating instance generation even across restart in one WLAN boot.
+impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
+    /// Adopt exactly one original dedicated pool and caller-allocated VP
+    /// table. The platform supplies a nonrepeating instance generation.
+    /// Reject mismatched resources without taking any of their ownership.
+    ///
     /// # Errors
-    /// Input backend is missing or belongs to a different WLAN boot.
+    /// Absent, foreign-boot, occupied or reset-retired resource.
     pub fn new(
         boot: BootIdentity,
         instance: NonZeroU64,
         input: &mut Option<B>,
+        tx: &mut Option<TxPool<T, S>>,
+        ports: &mut Option<P>,
     ) -> Result<Self, Error> {
-        if input.as_ref().ok_or(Error::Missing)?.boot() != boot {
+        let backend = input.as_ref().ok_or(Error::Missing)?;
+        let pool = tx.as_ref().ok_or(Error::Missing)?;
+        let slots = ports.as_ref().ok_or(Error::Missing)?.as_ref();
+        if backend.boot() != boot
+            || pool.pool.boot_identity() != boot
+            || backend.edma_boot() != pool.edma
+            || backend.tx_binding() != pool.binding
+        {
             return Err(Error::Identity);
         }
-        let backend = input.take().ok_or(Error::Missing)?;
+        if pool.reset_retired
+            || !pool.empty()
+            || slots.len() != VP_COUNT
+            || slots.iter().any(|slot| slot.0.is_some())
+        {
+            return Err(Error::Storage);
+        }
         let rings = backend.rings();
+        let group = pool.group;
         Ok(Self {
-            backend: Some(ManuallyDrop::new(backend)),
+            backend: input.take().map(ManuallyDrop::new),
+            tx: tx.take().map(ManuallyDrop::new),
             boot,
             instance,
             rings,
-            ports: [None; VP_COUNT],
+            ports: ports.take(),
             serial: 0,
+            cleaning: 0,
+            group,
+            rx_uncertain: false,
+            initial: None,
             phase: Phase::Private,
         })
+    }
+
+    fn ports(&self) -> &[PortSlot] {
+        self.ports.as_ref().map_or(&[], AsRef::as_ref)
+    }
+
+    fn ports_mut(&mut self) -> &mut [PortSlot] {
+        self.ports.as_mut().map_or(&mut [], AsMut::as_mut)
+    }
+
+    fn packets_joined(&self) -> bool {
+        self.tx.as_deref().is_some_and(TxPool::empty) && self.cleaning == 0 && !self.rx_uncertain
+    }
+
+    /// Remaining capacity in the retained original TX pool.
+    #[must_use]
+    pub fn tx_free(&self) -> usize {
+        self.tx.as_deref().map_or(0, TxPool::free)
     }
 
     /// Current admission phase.
@@ -611,26 +1191,51 @@ impl<B: Backend> Owner<B> {
         self.backend.as_deref_mut().ok_or(Error::Missing)
     }
 
-    fn operation<T>(&mut self, result: Result<T, B::Error>) -> Result<T, OperationError<B::Error>> {
+    fn operation<R>(&mut self, result: Result<R, B::Error>) -> Result<R, OperationError<B::Error>> {
         result.map_err(|error| {
             self.phase = Phase::Faulted;
             OperationError::Backend(error)
         })
     }
 
-    /// Register and start an instance once. Invalid registration replies
-    /// are treated as partial registration and require a physical fence.
+    /// Register and validate the original rings before prefill.
+    /// Invalid replies retain partial hardware ownership for fencing.
     /// # Errors
-    /// Wrong phase, registration/start error or impossible initial pointer.
-    pub fn start(&mut self) -> Result<(), OperationError<B::Error>> {
+    /// Wrong phase, invalid RX conversion inventory, failed registration
+    /// or impossible initial indices.
+    pub fn register<D: DirectoryHandle>(
+        &mut self,
+        group: &Group<D>,
+    ) -> Result<(), OperationError<B::Error>> {
         if self.phase != Phase::Private {
             return Err(Error::Phase.into());
+        }
+        group
+            .validate_ppe(self.boot)
+            .map_err(OperationError::RxRoute)?;
+        if &self.group != group.inventory() {
+            return Err(Error::Identity.into());
         }
         self.phase = Phase::Faulted;
         let reply = self.backend()?.register();
         let reply = self.operation(reply)?;
-        let tcl = self.rings.tcl.words(reply.tcl_head)?;
-        let reo = self.rings.reo.words(reply.reo_tail)?;
+        self.initial = Some((
+            self.rings.tcl.words(reply.tcl_head)?,
+            self.rings.reo.words(reply.reo_tail)?,
+        ));
+        self.phase = Phase::Registered;
+        Ok(())
+    }
+
+    /// Start both engines after registration and initial RXFILL publication.
+    /// # Errors
+    /// Wrong phase, absent registration or failed activation.
+    pub fn start(&mut self) -> Result<(), OperationError<B::Error>> {
+        if self.phase != Phase::Registered {
+            return Err(Error::Phase.into());
+        }
+        let (tcl, reo) = self.initial.ok_or(Error::Missing)?;
+        self.phase = Phase::Faulted;
         let result = self.backend()?.start(tcl, reo);
         self.operation(result)?;
         self.phase = Phase::Running;
@@ -653,18 +1258,29 @@ impl<B: Backend> Owner<B> {
             return Err(Error::Identity.into());
         }
         profile.validate(vif)?;
-        let index = self
-            .ports
+        // The TCL profile encodes only the firmware-local VDEV number.
+        // Never allow two incarnations (including a draining one) to
+        // share that numeric hardware identity.
+        if self
+            .ports()
             .iter()
-            .position(Option::is_none)
+            .filter_map(|slot| slot.0.as_ref())
+            .any(|entry| entry.port.vif.vdev == vif.vdev)
+        {
+            return Err(Error::Identity.into());
+        }
+        let index = self
+            .ports()
+            .iter()
+            .position(|slot| slot.0.is_none())
             .ok_or(Error::Full)?;
         let search = if profile.search {
             let slot = (0..SEARCH_COUNT)
                 .find(|&slot| {
                     !self
-                        .ports
+                        .ports()
                         .iter()
-                        .flatten()
+                        .filter_map(|slot| slot.0.as_ref())
                         .any(|entry| entry.port.search == u8::try_from(slot).ok())
                 })
                 .ok_or(Error::Full)?;
@@ -680,11 +1296,12 @@ impl<B: Backend> Owner<B> {
         let index = u8::try_from(index).map_err(|_| Error::Full)?;
         let result = self.backend()?.allocate_port(vif);
         let ppe_vp = self.operation(result)?.ok_or(Error::Full)?;
-        if self
-            .ports
-            .iter()
-            .flatten()
-            .any(|entry| entry.port.ppe_vp == ppe_vp)
+        if ppe_vp < FIRST_EXTERNAL_VP
+            || self
+                .ports()
+                .iter()
+                .filter_map(|slot| slot.0.as_ref())
+                .any(|entry| entry.port.ppe_vp == ppe_vp)
         {
             self.phase = Phase::Faulted;
             return Err(Error::Identity.into());
@@ -698,18 +1315,16 @@ impl<B: Backend> Owner<B> {
             search,
         };
         self.serial = serial.get();
-        self.ports[usize::from(index)] = Some(PortState {
+        self.ports_mut()[usize::from(index)].0 = Some(PortState {
             port,
             draining: true,
-            outstanding: 0,
         });
         let word = profile.word(vif, ppe_vp, search)?;
         let result = self.backend()?.install_port(port, word);
         self.operation(result)?;
-        self.ports[usize::from(index)] = Some(PortState {
+        self.ports_mut()[usize::from(index)].0 = Some(PortState {
             port,
             draining: false,
-            outstanding: 0,
         });
         Ok(port)
     }
@@ -720,11 +1335,10 @@ impl<B: Backend> Owner<B> {
     pub fn available(&self, port: Port) -> bool {
         self.phase == Phase::Running
             && self
-                .ports
+                .ports()
                 .get(usize::from(port.index))
-                .is_some_and(|entry| {
-                    entry.is_some_and(|state| state.port == port && !state.draining)
-                })
+                .and_then(|slot| slot.0.as_ref())
+                .is_some_and(|state| state.port == port && !state.draining)
     }
 
     /// Close local admission before asking the platform to disable routes.
@@ -734,7 +1348,8 @@ impl<B: Backend> Owner<B> {
         if !self.available(port) {
             return Err(Error::Identity.into());
         }
-        let entry = self.ports[usize::from(port.index)]
+        let entry = self.ports_mut()[usize::from(port.index)]
+            .0
             .as_mut()
             .ok_or(Error::Identity)?;
         entry.draining = true;
@@ -752,21 +1367,20 @@ impl<B: Backend> Owner<B> {
         }
         let index = usize::from(port.index);
         let state = self
-            .ports
+            .ports()
             .get(index)
-            .copied()
-            .flatten()
+            .and_then(|slot| slot.0)
             .ok_or(Error::Identity)?;
         if state.port != port || !state.draining {
             return Err(Error::Identity.into());
         }
         let result = self.backend()?.port_drained(port);
-        if !self.operation(result)? || state.outstanding != 0 {
+        if !self.operation(result)? {
             return Ok(false);
         }
         let result = self.backend()?.release_port(port);
         self.operation(result)?;
-        self.ports[index] = None;
+        self.ports_mut()[index].0 = None;
         Ok(true)
     }
 
@@ -776,14 +1390,14 @@ impl<B: Backend> Owner<B> {
     /// Wrong phase or stop failure.
     pub fn stop(&mut self) -> Result<(), OperationError<B::Error>> {
         match self.phase {
-            Phase::Running | Phase::Faulted => {
+            Phase::Registered | Phase::Running | Phase::Faulted => {
                 self.phase = Phase::Stopping;
                 let result = self.backend()?.stop();
                 self.operation(result)
             }
-            Phase::Stopping | Phase::Fenced => Ok(()),
+            Phase::Stopping | Phase::Fenced | Phase::Closed => Ok(()),
             Phase::Private => {
-                self.phase = Phase::Fenced;
+                self.phase = Phase::Closed;
                 Ok(())
             }
         }
@@ -794,11 +1408,12 @@ impl<B: Backend> Owner<B> {
     /// Wrong phase or ambiguous fence.
     pub fn poll_fence(&mut self) -> Result<bool, OperationError<B::Error>> {
         match self.phase {
-            Phase::Fenced => Ok(true),
+            Phase::Fenced | Phase::Closed => Ok(true),
             Phase::Stopping => {
                 let result = self.backend()?.fenced();
                 if self.operation(result)? {
-                    self.ports = [None; VP_COUNT];
+                    // The hardware is fenced, but original packet cleanup
+                    // and reset-drain accounting can still be active.
                     self.phase = Phase::Fenced;
                     Ok(true)
                 } else {
@@ -809,182 +1424,561 @@ impl<B: Backend> Owner<B> {
         }
     }
 
-    /// Recover the original mapping owner after both producers are fenced
-    /// (or if never exposed). Rejected retirement leaves it intact.
+    /// Seal this node permanently for whole-group recovery and attest
+    /// that neither of its engines nor any producer callback can access
+    /// the original shared RX pages again. This precedes group RX drain,
+    /// which can in turn be needed to resolve uncertain RX completions.
+    /// It does not assert that packet cleanup or TX retirement is complete.
+    ///
     /// # Errors
-    /// Missing owner or active/uncertain hardware ownership.
-    pub fn retire(owner: &mut Option<Self>) -> Result<B, Error> {
-        let current = owner.as_ref().ok_or(Error::Missing)?;
-        if !matches!(current.phase, Phase::Fenced | Phase::Private) {
+    /// Active hardware, foreign physical inventory, or repeated seal.
+    pub fn seal_group(&mut self, proof: &Quiesced) -> Result<GroupFence, Error> {
+        if !matches!(self.phase, Phase::Fenced | Phase::Private | Phase::Closed)
+            || self.cleaning != 0
+        {
             return Err(Error::Phase);
         }
-        let mut current = owner.take().ok_or(Error::Missing)?;
-        current
-            .backend
-            .take()
-            .map(ManuallyDrop::into_inner)
-            .ok_or(Error::Missing)
+        let tx = self.tx.as_deref_mut().ok_or(Error::Missing)?;
+        let receipt = tx.seal(proof)?;
+        if self.phase == Phase::Private {
+            self.phase = Phase::Closed;
+        }
+        Ok(receipt)
     }
 
-    /// Lend a TX mapping to PPE. Publish the shared cookie owner before
-    /// returning the address/cookie to the external descriptor callback.
-    /// There is no externally held prepared token that could be published
-    /// after detaching its VP. The caller must authorize the packet through
-    /// the Linux policy and peer/key state before lending.
+    /// Recover the original retained resources only after both producers
+    /// are fenced (or never exposed) and every TX owner has been returned.
+    /// A failed platform release retains the owner and the physical fence
+    /// for retry, without restarting any producer.
+    ///
     /// # Errors
-    /// Local rejection returns the original owner for the ordinary path.
-    /// An inconsistent shared-pool transition retains its reservation and
-    /// faults the instance; recover via the two-engine fence.
-    pub fn lend_tx<T, S: Storage<TxBuffer<T>>>(
-        &mut self,
-        port: Port,
-        pool: &mut Pool<TxBuffer<T>, S>,
-        buffer: TxBuffer<T>,
-    ) -> Result<Lent, LendError<T>> {
-        let reason = if pool.boot_identity() != self.boot || port.vif.radio.boot != self.boot {
-            Some(cookie_pool::Error::WrongBoot)
-        } else if !self.available(port) || buffer.port != port {
-            Some(cookie_pool::Error::OwnerUnavailable)
-        } else if buffer.region != buffer.ppe_region
-            || !direct_extent(buffer.region)
-            || [
-                self.rings.reo.region,
-                self.rings.tcl.region,
-                self.rings.release.region,
-            ]
-            .iter()
-            .any(|ring| ring.overlaps(buffer.region))
+    /// Missing owner, active hardware, outstanding packet ownership or
+    /// an incomplete platform resource release.
+    pub fn retire(
+        owner: &mut Option<Self>,
+    ) -> Result<Retired<B, T, S, P>, OperationError<B::Error>> {
+        let current = owner.as_mut().ok_or(Error::Missing)?;
+        if !matches!(
+            current.phase,
+            Phase::Fenced | Phase::Private | Phase::Closed
+        ) || !current.packets_joined()
         {
-            Some(cookie_pool::Error::InvalidGeometry)
-        } else {
-            None
+            return Err(Error::Phase.into());
+        }
+        // Never-exposed resources do not require platform release.
+        if current.phase == Phase::Fenced {
+            current
+                .backend()?
+                .release_all()
+                .map_err(OperationError::Backend)?;
+        }
+        let mut current = owner.take().ok_or(Error::Missing)?;
+        for slot in current.ports_mut() {
+            slot.0 = None;
+        }
+        Ok(Retired {
+            backend: current
+                .backend
+                .take()
+                .map(ManuallyDrop::into_inner)
+                .ok_or(Error::Missing)?,
+            tx: current
+                .tx
+                .take()
+                .map(ManuallyDrop::into_inner)
+                .ok_or(Error::Missing)?,
+            ports: current.ports.take().ok_or(Error::Missing)?,
+        })
+    }
+
+    /// Fill the original EDMA RXFILL ring from a caller-owned batch of
+    /// mapped packet buffers. Buffers belong to the instance, not a VP;
+    /// EDMA chooses a route only after it receives a packet.
+    ///
+    /// The backend acquires space, then every accepted owner is installed
+    /// in the dedicated cookie pool before its descriptor is staged.
+    /// Publish once for the complete batch. Unconsumed inputs remain in
+    /// their original slots. On uncertain publication the owner is faulted
+    /// and all consumed inputs remain retained until the physical fence.
+    ///
+    /// # Errors
+    /// Invalid phase, mapping, ring capacity, ownership or backend I/O.
+    pub fn refill_tx(
+        &mut self,
+        buffers: &mut [Option<TxBuffer<T>>],
+    ) -> Result<usize, OperationError<B::Error>> {
+        if !matches!(self.phase, Phase::Registered | Phase::Running) {
+            return Err(Error::Phase.into());
+        }
+        let ring_capacity = usize::try_from(self.rings.rxfill.geometry.entries() - 1)
+            .map_err(|_| Error::Geometry)?;
+        let maximum = buffers
+            .iter()
+            .flatten()
+            .count()
+            .min(self.tx_free())
+            .min(ring_capacity);
+        if maximum == 0 {
+            return Ok(0);
+        }
+        let result = self.backend()?.refill_space(maximum);
+        let count = self.operation(result)?;
+        if count > maximum {
+            self.phase = Phase::Faulted;
+            return Err(Error::Geometry.into());
+        }
+        if count == 0 {
+            return Ok(0);
+        }
+
+        for buffer in buffers.iter().flatten().take(count) {
+            buffer.window(&self.rings)?;
+        }
+        self.tx
+            .as_deref()
+            .ok_or(Error::Missing)?
+            .pool
+            .preflight(u32::try_from(count).map_err(|_| Error::Geometry)?)
+            .map_err(OperationError::Ownership)?;
+
+        let mut staged = 0;
+        for slot in buffers.iter_mut().filter(|slot| slot.is_some()).take(count) {
+            let buffer = slot.take().ok_or(Error::Missing)?;
+            let (address, length) = match buffer.window(&self.rings) {
+                Ok(window) => window,
+                Err(error) => {
+                    *slot = Some(buffer);
+                    self.phase = Phase::Faulted;
+                    return Err(error.into());
+                }
+            };
+            let tx = self.tx.as_deref_mut().ok_or(Error::Missing)?;
+            let reservation = match tx.pool.reserve(buffer) {
+                Ok(reservation) => reservation,
+                Err(error) => {
+                    *slot = Some(error.owner);
+                    self.phase = Phase::Faulted;
+                    return Err(OperationError::Ownership(error.reason));
+                }
+            };
+            let identity = match tx.pool.publish(reservation) {
+                Ok(identity) => identity,
+                Err(error) => {
+                    self.phase = Phase::Faulted;
+                    return Err(OperationError::Ownership(error.reason));
+                }
+            };
+            let entry = RefillEntry {
+                identity,
+                address,
+                length,
+            };
+            let result = self.backend()?.stage_refill(staged, entry);
+            self.operation(result)?;
+            staged += 1;
+        }
+        let result = self.backend()?.publish_refill(staged);
+        self.operation(result)?;
+        Ok(staged)
+    }
+
+    /// Acquire the next terminal only from the original PPE release-ring
+    /// backend and transfer the exact retained TX owner. An inconsistent
+    /// terminal closes admission and retains outstanding owners.
+    ///
+    /// # Errors
+    /// Inactive ring, backend failure or invalid terminal ownership.
+    pub fn poll_tx(&mut self) -> Result<Option<TxCompletion<T>>, OperationError<B::Error>> {
+        if !matches!(
+            self.phase,
+            Phase::Running | Phase::Stopping | Phase::Faulted
+        ) {
+            return Err(Error::Phase.into());
+        }
+        let result = self.backend()?.next_terminal();
+        let Some(terminal) = self.operation(result)? else {
+            return Ok(None);
         };
-        let address = u32::try_from(buffer.region.address());
-        let Some(state) = self
-            .ports
-            .get_mut(usize::from(port.index))
-            .and_then(Option::as_mut)
-        else {
-            return Err(LendError::Rejected(ReserveError {
-                reason: reason.unwrap_or(cookie_pool::Error::OwnerUnavailable),
-                owner: buffer,
-            }));
-        };
-        let (Ok(address), Some(outstanding), None) =
-            (address, state.outstanding.checked_add(1), reason)
-        else {
-            return Err(LendError::Rejected(ReserveError {
-                reason: reason.unwrap_or(cookie_pool::Error::Exhausted),
-                owner: buffer,
-            }));
-        };
-        let reservation = pool.reserve(buffer).map_err(LendError::Rejected)?;
-        let identity = match pool.publish(reservation) {
-            Ok(identity) => identity,
+        let result = self.complete_tx(terminal);
+        result
+            .map(|retirement| {
+                Some(TxCompletion {
+                    retirement,
+                    instance: self.instance,
+                })
+            })
+            .map_err(|error| {
+                self.phase = Phase::Faulted;
+                OperationError::Ownership(error)
+            })
+    }
+
+    /// Acquire an EDMA TXCMPL record and transfer the original group's
+    /// shared RX page through the caller's original RX pool authority.
+    /// The claim callback is serialized with this owner; it must not
+    /// acquire this owner recursively. A failed route/claim faults the
+    /// instance, requiring group recovery of any unclaimed RX owners.
+    ///
+    /// # Errors
+    /// Inactive producer, backend, conversion, or packet ownership error.
+    pub fn poll_rx<D: DirectoryHandle, R>(
+        &mut self,
+        group: &Group<D>,
+        claim: impl FnOnce(PpeRxReturn) -> Result<PpeReaped<R>, rx_owner::Error>,
+    ) -> Result<Option<PpeReaped<R>>, OperationError<B::Error>> {
+        if !matches!(
+            self.phase,
+            Phase::Running | Phase::Stopping | Phase::Faulted
+        ) {
+            return Err(Error::Phase.into());
+        }
+        let cleaning = self
+            .cleaning
+            .checked_add(1)
+            .ok_or(OperationError::Ownership(cookie_pool::Error::Exhausted))?;
+        // Reject foreign or unrepresentable directories before advancing
+        // the original completion consumer.
+        group
+            .validate_ppe(self.boot)
+            .map_err(OperationError::RxRoute)?;
+        if &self.group != group.inventory() {
+            return Err(OperationError::RxRoute(rx_route::Error::InventoryMismatch));
+        }
+        let edma_boot = self.backend()?.edma_boot();
+        let result = self.backend()?.next_rx_completion();
+        let record = match result {
+            Ok(Some(record)) => record,
+            Ok(None) => return Ok(None),
             Err(error) => {
                 self.phase = Phase::Faulted;
-                return Err(LendError::Uncertain(error));
+                self.rx_uncertain = true;
+                return Err(OperationError::Backend(error));
             }
         };
-        state.outstanding = outstanding;
-        Ok(Lent { identity, address })
+        // TXCMPL carries two opaque DWORDs. Never silently truncate a
+        // foreign upper word into a valid local conversion identity.
+        if record[4..8] != [0; 4] {
+            self.phase = Phase::Faulted;
+            self.rx_uncertain = true;
+            return Err(OperationError::RxRoute(rx_route::Error::PpeConversionWidth));
+        }
+        let converted = u32::from_le_bytes([record[0], record[1], record[2], record[3]]);
+        let (origin, cookie) = group.ppe_return(self.boot, converted).map_err(|error| {
+            self.phase = Phase::Faulted;
+            self.rx_uncertain = true;
+            OperationError::RxRoute(error)
+        })?;
+        let completion = PpeRxReturn {
+            origin,
+            cookie,
+            edma_boot,
+            boot: self.boot,
+            instance: self.instance,
+        };
+        let reaped = claim(completion).map_err(|error| {
+            self.phase = Phase::Faulted;
+            self.rx_uncertain = true;
+            OperationError::RxOwnership(error)
+        })?;
+        self.cleaning = cleaning;
+        Ok(Some(reaped))
     }
 
-    /// Transfer one terminal completion from the qualified PPE WBM ring.
-    /// The caller must acquire that ring and resolve the cookie in the
-    /// shared conversion directory; ordinary WLAN completion rings must
-    /// not be passed here. A completion during port drain still releases
-    /// its original packet. No descriptor-consumption event can do so.
-    /// # Errors
-    /// Wrong boot/port, invalid terminal status or unavailable pool owner.
-    pub fn complete_tx<T, S: Storage<TxBuffer<T>>>(
+    fn complete_tx(
         &mut self,
-        pool: &mut Pool<TxBuffer<T>, S>,
         terminal: Terminal,
     ) -> Result<Retirement<TxBuffer<T>>, cookie_pool::Error> {
-        if terminal.boot() != self.boot || pool.boot_identity() != self.boot {
+        if terminal.boot() != self.boot {
             return Err(cookie_pool::Error::WrongBoot);
         }
         if terminal.completion().internal_error() {
             return Err(cookie_pool::Error::OwnerUnavailable);
         }
-        let retired = pool.claim(terminal, |buffer| {
-            let port = buffer.port;
-            self.ports
-                .get(usize::from(port.index))
-                .is_some_and(|entry| {
-                    entry.is_some_and(|entry| entry.port == port && entry.outstanding != 0)
-                })
-        })?;
-        let port = retired.owner.port;
-        // The serialized claim checked the exact entry and positive count.
-        if let Some(state) = self.ports[usize::from(port.index)].as_mut() {
-            state.outstanding -= 1;
-        }
+        let cleaning = self
+            .cleaning
+            .checked_add(1)
+            .ok_or(cookie_pool::Error::Exhausted)?;
+        let tx = self.tx.as_deref_mut().ok_or(cookie_pool::Error::Inactive)?;
+        let retired = tx.pool.claim(terminal, |_| true)?;
+        self.cleaning = cleaning;
         Ok(retired)
     }
 
-    /// Drain the dedicated TX pool only after the WLAN lifecycle proof and
-    /// PPE fence both cover the original producers. Discard old tokens.
+    /// Join cleanup after the original packet owner has been released
+    /// outside the pool lock. Foreign receipts remain with their caller.
+    ///
     /// # Errors
-    /// Active PPE DMA, wrong WLAN boot or invalid pool storage.
-    pub fn drain_tx<T, S: Storage<TxBuffer<T>>>(
-        &self,
-        pool: &mut Pool<TxBuffer<T>, S>,
-        proof: &Quiesced,
+    /// Absent or stale boot/instance receipt.
+    pub fn finish_packet(&mut self, receipt: &mut Option<PacketCleaned>) -> Result<(), Error> {
+        let cleaned = receipt.as_ref().ok_or(Error::Missing)?;
+        if cleaned.boot != self.boot || cleaned.instance != self.instance || self.cleaning == 0 {
+            return Err(Error::Identity);
+        }
+        self.cleaning -= 1;
+        *receipt = None;
+        Ok(())
+    }
+
+    /// Join the whole WLAN group's owner-drain barrier after an uncertain
+    /// RX return. Its original pool may still own a consumed descriptor,
+    /// so a direct-switch-only fence cannot establish a clean restart.
+    /// The group must have joined both EDMA and WLAN DMA before issuing
+    /// its proof. Retire the now-empty PPE cookie epoch as well.
+    ///
+    /// # Errors
+    /// Rejects a foreign group, active DMA or outstanding local cleanup.
+    pub fn confirm_group_drained(&mut self, proof: &GroupDrained<'_>) -> Result<(), Error> {
+        if self.phase != Phase::Fenced || self.cleaning != 0 {
+            return Err(Error::Phase);
+        }
+        if &self.group != proof.quiesced().inventory() {
+            return Err(Error::Identity);
+        }
+        let tx = self.tx.as_deref_mut().ok_or(Error::Missing)?;
+        if !tx.empty() {
+            return Err(Error::Phase);
+        }
+        tx.pool
+            .drain_all(proof.quiesced(), drop)
+            .map_err(|_| Error::Identity)?;
+        tx.reset_retired = true;
+        self.rx_uncertain = false;
+        Ok(())
+    }
+
+    /// Drain the original dedicated TX pool after the complete scoped
+    /// hardware and producer callback fence. A clean restart can reuse the
+    /// original pool, retaining allocation serials. Whole-WLAN reset
+    /// retires the cookie epoch permanently.
+    ///
+    /// # Errors
+    /// Active PPE DMA, wrong reset boot or inactive retained pool.
+    pub fn drain_tx(
+        &mut self,
+        mode: DrainMode<'_>,
         deliver: impl FnMut(TxBuffer<T>),
     ) -> Result<(), cookie_pool::Error> {
         if self.phase != Phase::Fenced {
             return Err(cookie_pool::Error::Inactive);
         }
-        if pool.boot_identity() != self.boot {
-            return Err(cookie_pool::Error::WrongBoot);
+        let tx = self.tx.as_deref_mut().ok_or(cookie_pool::Error::Inactive)?;
+        match mode {
+            DrainMode::Restart => {
+                if self.rx_uncertain || tx.reset_retired {
+                    return Err(cookie_pool::Error::Inactive);
+                }
+                tx.pool.drain_after_exclusive_fence(deliver)
+            }
+            DrainMode::Reset(proof) => {
+                if &self.group != proof.inventory() {
+                    return Err(cookie_pool::Error::WrongBoot);
+                }
+                tx.reset_retired = true;
+                tx.pool.drain_all(proof, deliver)
+            }
         }
-        pool.drain_all(proof, deliver)
     }
 }
 
-impl<B> Drop for Owner<B> {
+impl<B, T, S: Storage<TxBuffer<T>>, P: PortStorage> Drop for Owner<B, T, S, P> {
     fn drop(&mut self) {
-        if matches!(self.phase, Phase::Private | Phase::Fenced)
-            && let Some(backend) = self.backend.take()
-        {
-            drop(ManuallyDrop::into_inner(backend));
+        // Explicit retirement performs platform release in the correct
+        // context. A hardware fence alone does not establish that release.
+        if matches!(self.phase, Phase::Private | Phase::Closed) {
+            if let Some(backend) = self.backend.take() {
+                drop(ManuallyDrop::into_inner(backend));
+            }
+            if let Some(tx) = self.tx.take() {
+                drop(ManuallyDrop::into_inner(tx));
+            }
         }
     }
 }
 
-/// Published DMA identity handed to the external PPE descriptor producer.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Lent {
-    /// Shared cookie pool's published slot identity.
-    pub identity: Identity,
-    /// Exact 32-bit shared buffer DMA address.
-    pub address: u32,
-}
-
-/// Failure to lend a DMA mapping.
-#[derive(Debug)]
-pub enum LendError<T> {
-    /// Ordinary rejection: original packet was never published.
-    Rejected(ReserveError<TxBuffer<T>>),
-    /// Inconsistent reservation transition, retained until recovery.
-    Uncertain(ReservationError),
-}
-
-/// Original PPE TX DMA mapping with the VP incarnation that owns it.
+/// Non-cloneable receipt of permanent fencing of one direct-switch node.
 ///
-/// Completion uses the existing cookie directory and TX terminal owner;
-/// neither direct ring pointer advancement nor a nonterminal notification
-/// relinquishes the buffer.
+/// The exact WLAN group may retire its shared RX owners only once every
+/// issued node is sealed. The dedicated pool cannot seed another instance.
+#[derive(Debug)]
+#[must_use = "join the fence before draining shared RX pages"]
+pub struct GroupFence {
+    group: Inventory,
+    boot: BootIdentity,
+    edma: BootIdentity,
+    binding: TxBinding,
+}
+
+impl GroupFence {
+    /// Original WLAN node owning the issued PPE pool.
+    #[must_use]
+    pub const fn boot(&self) -> BootIdentity {
+        self.boot
+    }
+
+    /// Original EDMA DMA-domain incarnation.
+    #[must_use]
+    pub const fn edma(&self) -> BootIdentity {
+        self.edma
+    }
+
+    /// Original dedicated cookie range issued to the fenced node.
+    #[must_use]
+    pub const fn binding(&self) -> TxBinding {
+        self.binding
+    }
+
+    /// Physical WLAN inventory covered by the retirement.
+    #[must_use]
+    pub const fn inventory(&self) -> &Inventory {
+        &self.group
+    }
+}
+
+/// Terminal EDMA return resolved against the original WLAN group.
+/// Only an acquired direct-switch completion may construct this value.
+#[derive(Debug)]
+pub struct PpeRxReturn {
+    origin: Origin,
+    cookie: Cookie,
+    edma_boot: BootIdentity,
+    boot: BootIdentity,
+    instance: NonZeroU64,
+}
+
+impl PpeRxReturn {
+    /// Original RX pool origin, not the EDMA polling device.
+    #[must_use]
+    pub const fn origin(&self) -> Origin {
+        self.origin
+    }
+
+    /// The validated cookie in the original WLAN RX pool.
+    #[must_use]
+    pub const fn cookie(&self) -> Cookie {
+        self.cookie
+    }
+
+    /// Original EDMA DMA-domain boot.
+    #[must_use]
+    pub const fn edma_boot(&self) -> BootIdentity {
+        self.edma_boot
+    }
+
+    pub(crate) const fn cleaned(&self) -> PacketCleaned {
+        PacketCleaned {
+            boot: self.boot,
+            instance: self.instance,
+        }
+    }
+}
+
+/// Terminal packet owner retained until host cleanup completes.
+#[derive(Debug)]
+#[must_use = "finish original host cleanup and return its receipt"]
+pub struct TxCompletion<T> {
+    retirement: Retirement<TxBuffer<T>>,
+    instance: NonZeroU64,
+}
+
+impl<T> TxCompletion<T> {
+    /// Complete original packet/DMA/accounting cleanup outside the pool lock.
+    ///
+    /// The callback must finish the cleanup, not defer the original owner
+    /// again. Return the resulting receipt to the original direct-switch
+    /// owner, which retains the instance until that receipt is joined.
+    pub fn finish(self, cleanup: impl FnOnce(Retirement<TxBuffer<T>>)) -> PacketCleaned {
+        let boot = self.retirement.identity.boot;
+        cleanup(self.retirement);
+        PacketCleaned {
+            boot,
+            instance: self.instance,
+        }
+    }
+}
+
+/// Non-cloneable receipt for the original terminal RX or TX cleanup.
+#[derive(Debug)]
+#[must_use = "join cleanup in the original direct-switch owner"]
+pub struct PacketCleaned {
+    boot: BootIdentity,
+    instance: NonZeroU64,
+}
+
+/// Scope of retirement of the dedicated cookie pool.
+#[derive(Clone, Copy, Debug)]
+pub enum DrainMode<'a> {
+    /// Both direct-switch engines are fenced; preserve the surrounding
+    /// WLAN boot and the original cookie allocation serial sequence.
+    Restart,
+    /// The surrounding WLAN group has also been physically quiesced;
+    /// permanently retire this cookie pool.
+    Reset(&'a Quiesced),
+}
+
+/// One staged EDMA RXFILL record from an original published slot.
+/// Only the retained backend receives these records.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RefillEntry {
+    identity: Identity,
+    address: u32,
+    length: u16,
+}
+
+impl RefillEntry {
+    /// Exact host cookie identity for original descriptor ownership.
+    #[must_use]
+    pub const fn identity(self) -> Identity {
+        self.identity
+    }
+
+    /// Encode the 16-byte EDMA RXFILL descriptor: 32-bit data DMA
+    /// address, buffer length in the upper half of word 1, raw cookie
+    /// in opaque low word and zero opaque high word.
+    #[must_use]
+    pub const fn words(self) -> [u32; 4] {
+        [
+            self.address,
+            (self.length as u32) << 16,
+            self.identity.cookie.raw(),
+            0,
+        ]
+    }
+}
+
+/// An original globally prefilled PPE TX packet buffer.
+///
+/// Before publication both actual DMA mappings must cover the same region,
+/// with a nonempty data window inside it. The original owner retains both
+/// mappings and the packet until WBM completion or exclusive scoped drain.
 #[derive(Debug)]
 pub struct TxBuffer<T> {
-    /// Port at admission time (not a reused numeric VP).
-    pub port: Port,
     /// Actual WLAN-visible DMA extent.
     pub region: DmaRegion,
     /// Actual PPE-visible DMA extent (must match the WLAN view).
     pub ppe_region: DmaRegion,
+    /// Offset to the packet data, excluding headroom.
+    pub offset: u32,
+    /// Maximum writable packet data length.
+    pub length: NonZeroU16,
     /// Original zero-copy packet/mapping/accounting owner.
     pub owner: T,
+}
+
+impl<T> TxBuffer<T> {
+    fn window(&self, rings: &Rings) -> Result<(u32, u16), Error> {
+        if self.region != self.ppe_region
+            || !direct_extent(self.region)
+            || rings.overlaps_shared_buffer(self.region)
+        {
+            return Err(Error::Geometry);
+        }
+        let data = self
+            .region
+            .slice(self.offset, u32::from(self.length.get()))
+            .map_err(|_| Error::Geometry)?;
+        Ok((
+            u32::try_from(data.address()).map_err(|_| Error::Geometry)?,
+            self.length.get(),
+        ))
+    }
 }
