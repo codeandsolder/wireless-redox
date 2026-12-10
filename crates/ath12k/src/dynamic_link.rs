@@ -616,6 +616,25 @@ enum Phase {
     Draining(Ticket),
 }
 
+/// Exclusive preflight of the original query and live route cohort.
+///
+/// Dropping the witness without committing leaves the reservation prepared.
+#[must_use = "commit only after descriptor staging succeeds, before the doorbell"]
+#[derive(Debug)]
+pub struct Publication<'a> {
+    phase: &'a mut Phase,
+    ticket: Ticket,
+    _owners: PhantomData<&'a ()>,
+}
+
+impl Publication<'_> {
+    /// Install firmware ownership before exposing the staged descriptor.
+    /// Keep ingress and original owner serialization across the doorbell.
+    pub const fn commit(self) {
+        *self.phase = Phase::Published(self.ticket);
+    }
+}
+
 /// Single outstanding query on one original radio's serialized WMI ingress.
 ///
 /// Since firmware echoes no request serial, the owner must fence/drain ingress
@@ -710,12 +729,12 @@ impl QuerySlot {
     ///
     /// # Errors
     /// Stale ticket, replaced binding or closed link.
-    pub fn validate_publication(
-        &self,
+    pub fn publication<'a>(
+        &'a mut self,
         ticket: Ticket,
-        routes: &[AssociationLink<'_>],
-        authority: &Authority,
-    ) -> Result<(), Error> {
+        routes: &[AssociationLink<'a>],
+        authority: &'a Authority,
+    ) -> Result<Publication<'a>, Error> {
         if self.phase != Phase::Prepared(ticket) {
             return Err(Error::State);
         }
@@ -740,19 +759,11 @@ impl QuerySlot {
         if !target_live {
             return Err(Error::Identity);
         }
-        Ok(())
-    }
-
-    /// Commit actual command publication after the validated CE doorbell.
-    ///
-    /// # Errors
-    /// Ticket does not identify the original prepared command.
-    pub fn published(&mut self, ticket: Ticket) -> Result<(), Error> {
-        if self.phase != Phase::Prepared(ticket) {
-            return Err(Error::State);
-        }
-        self.phase = Phase::Published(ticket);
-        Ok(())
+        Ok(Publication {
+            phase: &mut self.phase,
+            ticket,
+            _owners: PhantomData,
+        })
     }
 
     /// Cancel only a command proved never published to firmware.

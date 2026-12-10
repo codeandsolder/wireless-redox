@@ -100,3 +100,19 @@ test targets passed using the managed compiler cache. Integration tests
 drive actual create/map/association/UP, cancellation, deletion/retirement
 and recreation, rather than inventing live bindings. Native hardware
 acceptance remains gated by #311.
+
+Publication refinement: replace separate validation and fallible published
+calls with an exclusive Publication witness. It holds the slot phase and
+original owner borrows, commits infallibly after successful descriptor
+staging and before the CE doorbell, and leaves the reservation unchanged
+if staging fails and the witness is dropped. Keep original owner and ingress
+serialization across the doorbell. The 29 behavioral tests and strict
+Clippy passed again after this change.
+
+ARM64 Kbuild at d5cebe74 compiled both the ath12k and adapter-check objects
+against the prepared 6.18.64 kernel. The dynamic-link functions measured
+at most 432 bytes. The aggregate 2048-byte check reported three existing
+UL OFDMA frames (2272/3152/2112 bytes, independent repair #405) and the
+existing RX admission frame (2208 bytes); this is not a full stack-gate
+pass or physical acceptance. The production integration must use the
+coordinator-qualified baseline including those repairs.

@@ -419,22 +419,35 @@ fn exact_publication_and_drain_lifecycle() -> Test {
         check(slot.cancel_unpublished(first.ticket))?;
         let second = check(slot.begin(q, &routes, a, &mut out))?.ticket;
         assert_ne!(first.ticket, second);
-        assert_eq!(slot.published(first.ticket), Err(Error::State));
+        assert!(matches!(
+            slot.publication(first.ticket, &routes, a),
+            Err(Error::State)
+        ));
         assert_eq!(slot.cancel_unpublished(first.ticket), Err(Error::State));
         assert_eq!(slot.abandon(first.ticket), Err(Error::State));
-        assert_eq!(
-            slot.validate_publication(second, &routes[..1], a),
+        assert!(matches!(
+            slot.publication(second, &routes[..1], a),
             Err(Error::Identity)
-        );
-        assert_eq!(
-            slot.validate_publication(second, &[routes[0], routes[0]], a),
+        ));
+        assert!(matches!(
+            slot.publication(second, &[routes[0], routes[0]], a),
             Err(Error::Identity)
-        );
+        ));
+        // A preflight whose staging fails leaves the query prepared.
+        {
+            let _uncommitted = check(slot.publication(second, &routes, a))?;
+        }
+        assert!(matches!(
+            slot.complete(routes[0], a, report),
+            Err(Error::State)
+        ));
         // Reordering a valid inventory does not change identities.
-        check(slot.validate_publication(second, &[routes[1], routes[0]], a))?;
-        check(slot.published(second))?;
+        check(slot.publication(second, &[routes[1], routes[0]], a))?.commit();
         assert_eq!(slot.cancel_unpublished(second), Err(Error::State));
-        assert_eq!(slot.published(second), Err(Error::State));
+        assert!(matches!(
+            slot.publication(second, &routes, a),
+            Err(Error::State)
+        ));
         assert!(matches!(
             slot.complete(routes[1], a, report),
             Err(Error::Identity)
@@ -508,14 +521,13 @@ fn peer_replacement_rejects_stale_query_and_observation_even_with_same_vdev_and_
         let ticket = {
             let snapshot = snapshots(lanes);
             let routes = resolve_routes(registry, a, &snapshot, ids)?;
-            assert_eq!(
-                slot.validate_publication(ticket, &routes, a),
+            assert!(matches!(
+                slot.publication(ticket, &routes, a),
                 Err(Error::Identity)
-            );
+            ));
             check(slot.cancel_unpublished(ticket))?;
             let next = check(slot.begin(query(routes[0]), &routes, a, &mut out))?.ticket;
-            check(slot.validate_publication(next, &routes, a))?;
-            check(slot.published(next))?;
+            check(slot.publication(next, &routes, a))?.commit();
             next
         };
         // Reuse inventory scratch and change the actual partner after publication.
@@ -548,18 +560,17 @@ fn closed_target_cannot_publish_but_retained_route_can_receive_original_report()
             let snapshot = snapshots(lanes);
             let routes = resolve_routes(registry, a, &snapshot, ids)?;
             assert!(!routes[0].is_live());
-            assert_eq!(
-                slot.validate_publication(ticket, &routes, a),
+            assert!(matches!(
+                slot.publication(ticket, &routes, a),
                 Err(Error::Identity)
-            );
+            ));
             check(slot.cancel_unpublished(ticket))?;
             assert_eq!(slot.begin(q, &routes, a, &mut out), Err(Error::Identity));
             check(lanes[0].cancel(down.ticket))?;
             let snapshot = snapshots(lanes);
             let routes = resolve_routes(registry, a, &snapshot, ids)?;
             let ticket = check(slot.begin(q, &routes, a, &mut out))?.ticket;
-            check(slot.validate_publication(ticket, &routes, a))?;
-            check(slot.published(ticket))?;
+            check(slot.publication(ticket, &routes, a))?.commit();
             ticket
         };
         publish(&mut lanes[0], Command::Down(target))?;
@@ -588,8 +599,7 @@ fn empty_report_is_observation_not_hardware_absence() -> Test {
         let mut slot = QuerySlot::new(q.binding.vif.radio);
         let mut out = [0; 20];
         let ticket = check(slot.begin(q, &routes, a, &mut out))?.ticket;
-        check(slot.validate_publication(ticket, &routes, a))?;
-        check(slot.published(ticket))?;
+        check(slot.publication(ticket, &routes, a))?.commit();
         let mut empty = REPORT[..32].to_vec();
         empty[28..32].fill(0);
         let completed = check(slot.complete(routes[0], a, parse_report(&empty)?))?;
