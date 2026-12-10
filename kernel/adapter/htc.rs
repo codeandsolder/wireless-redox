@@ -1625,6 +1625,7 @@ impl<P: Protocol> service::Handler for Controller<P> {
                     | Event::Key { poll_tx_pipe, .. }
                     | Event::ManagementRx { poll_tx_pipe, .. }
                     | Event::ManagementTx { poll_tx_pipe, .. }
+                    | Event::Twt { poll_tx_pipe, .. }
                     | Event::BeaconStatus { poll_tx_pipe, .. }
                     | Event::Radar { poll_tx_pipe, .. }
                     | Event::Scan { poll_tx_pipe, .. }

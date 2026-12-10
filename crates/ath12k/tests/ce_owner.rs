@@ -1365,7 +1365,14 @@ fn wmi_init_timeout_faults_exact_published_ticket() -> Result<(), String> {
 }
 
 fn radio_initialized() -> Result<(Transport, Endpoint), String> {
-    let (mut transport, wmi) = htc_transport(PIPE.boot, HTC_PIPE.pipe)?;
+    let (transport, wmi) = htc_transport(PIPE.boot, HTC_PIPE.pipe)?;
+    radio_initialized_from(transport, wmi)
+}
+
+fn radio_initialized_from(
+    mut transport: Transport,
+    wmi: Endpoint,
+) -> Result<(Transport, Endpoint), String> {
     let plan = wmi_fixture::live_plan(
         &mut transport,
         PIPE.boot,
@@ -3074,8 +3081,12 @@ fn reo_lookup_rejects_bad_extents_and_unexpected_hardware_disable() -> Result<()
 }
 
 fn vdev_runtime_unprogrammed() -> Result<(Transport, Endpoint), String> {
+    let (transport, _) = radio_initialized()?;
+    vdev_runtime_from(transport)
+}
+
+fn vdev_runtime_from(mut transport: Transport) -> Result<(Transport, Endpoint), String> {
     use wireless_ath12k::dp_lmac::Plan;
-    let (mut transport, _) = radio_initialized()?;
     assert_eq!(
         transport.allocate_vdev(),
         Err(transport::Error::HttNotReady)
@@ -3119,6 +3130,9 @@ fn vdev_runtime() -> Result<(Transport, Endpoint), String> {
     assert!(transport.regulatory_programmed());
     Ok((transport, endpoint))
 }
+
+#[path = "support/twt_ingress.rs"]
+mod twt_ingress;
 
 #[path = "support/beacon_owner.rs"]
 mod beacon_owner;
