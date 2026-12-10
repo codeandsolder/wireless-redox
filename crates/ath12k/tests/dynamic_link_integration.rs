@@ -389,15 +389,6 @@ fn original_owner_join_and_role_admission() -> Test {
                 AssociationLink::resolve(a, link, registry, ids[1], &snapshots[0]),
                 Err(Error::Identity)
             ));
-            let mut out = [0xaa; 64];
-            let ie = [255, 9, 107, 2, 0, 1, 0, 3, 0, 0, 1];
-            let result = routes[0].encode_ap_removal(a, &ie, &mut out);
-            if kind == Kind::Ap {
-                assert_eq!(check(result)?, 32);
-            } else {
-                assert_eq!(result, Err(Error::State));
-                assert_eq!(out, [0xaa; 64]);
-            }
             // A real DOWN commits removal of BSSID, not local MLD identity.
             let target = lanes[0].target();
             publish(&mut lanes[0], Command::Down(target))?;

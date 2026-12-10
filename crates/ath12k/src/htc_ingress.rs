@@ -51,6 +51,13 @@ pub struct Extent {
 }
 
 impl Extent {
+    const fn htc(payload: &[u8]) -> Self {
+        Self {
+            start: 8,
+            len: payload.len(),
+        }
+    }
+
     /// Borrow this validated extent from the exact returned packet.
     #[must_use = "bound the protocol payload to the validated CE completion"]
     pub fn bytes(self, packet: &[u8]) -> Option<&[u8]> {
@@ -123,6 +130,13 @@ pub enum Event {
     Scan {
         /// Original scan identity and state update.
         receipt: scan::Receipt,
+        /// Transmit pipe to poll after dispatch.
+        poll_tx_pipe: u8,
+    },
+    /// AP-wide removal observation stamped at original WMI ingress.
+    ApRemovalCountdown {
+        /// Original AP removal command and raw countdown.
+        stamp: crate::dynamic_link::ApRemovalStamp,
         /// Transmit pipe to poll after dispatch.
         poll_tx_pipe: u8,
     },
@@ -200,10 +214,7 @@ impl Event {
             } => Self::Service {
                 endpoint,
                 service,
-                payload: Extent {
-                    start: 8,
-                    len: payload.len(),
-                },
+                payload: Extent::htc(payload),
                 poll_tx_pipe,
             },
             Inbound::Regulatory {
@@ -212,10 +223,7 @@ impl Event {
                 poll_tx_pipe,
             } => Self::Regulatory {
                 notice,
-                payload: Extent {
-                    start: 8,
-                    len: payload.len(),
-                },
+                payload: Extent::htc(payload),
                 poll_tx_pipe,
             },
             Inbound::Radar {
@@ -230,6 +238,13 @@ impl Event {
                 poll_tx_pipe,
             } => Self::Scan {
                 receipt,
+                poll_tx_pipe,
+            },
+            Inbound::ApRemovalCountdown {
+                stamp,
+                poll_tx_pipe,
+            } => Self::ApRemovalCountdown {
+                stamp,
                 poll_tx_pipe,
             },
             Inbound::LinkQueryReport {

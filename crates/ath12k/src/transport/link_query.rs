@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Dynamic link query reservations and reports in the original HTC owner.
 
-use super::{Binding, Error, Inbound, Lane, Purpose, ScratchFrame, Transport};
+use super::{Binding, Error, Inbound, Lane, LinkCommand, Purpose, ScratchFrame, Transport};
 use crate::{
     dynamic_link::{Completed, Query, Report, ReportStamp, RouteInput, Ticket},
     htc::{self, Endpoint},
     peer, wmi,
 };
-use core::num::NonZeroU64;
 use wireless_mac80211::link_reconfiguration::Authority;
 
 impl Transport {
@@ -39,7 +38,7 @@ impl Transport {
                 authority,
                 scratch,
             )
-            .map_err(Error::LinkQuery)?;
+            .map_err(Error::DynamicLink)?;
         let mut reservation = match self.reserve(endpoint, prepared.bytes) {
             Ok(reservation) => reservation,
             Err(error) => {
@@ -47,7 +46,7 @@ impl Transport {
                 return Err(error);
             }
         };
-        reservation.purpose = Purpose::LinkQuery(prepared.ticket.serial());
+        reservation.purpose = Purpose::Link(LinkCommand::Query(prepared.ticket.serial()));
         Ok(ScratchFrame {
             reservation,
             ticket: prepared.ticket,
@@ -64,7 +63,7 @@ impl Transport {
         for route in routes {
             let vif = route.vif.target;
             if vif.radio.boot == self.boot && self.vdev_snapshot(vif)? != *route.vif {
-                return Err(Error::LinkQuery(crate::dynamic_link::Error::Identity));
+                return Err(Error::DynamicLink(crate::dynamic_link::Error::Identity));
             }
         }
         Ok(())
@@ -86,9 +85,6 @@ impl Transport {
         authority: &Authority,
         submit: impl FnOnce(&mut Self) -> R,
     ) -> Result<R, Error> {
-        if self.link_query_armed.is_some() {
-            return Err(Error::InvalidReservation);
-        }
         self.check_link_query_routes(ticket.query(), routes)?;
         self.link_query
             .check_publication(
@@ -96,26 +92,8 @@ impl Transport {
                 routes.iter().map(|route| route.resolve(authority, peers)),
                 authority,
             )
-            .map_err(Error::LinkQuery)?;
-        self.link_query_armed = Some((ticket.serial(), self.vdev_revision));
-        let result = submit(self);
-        self.link_query_armed = None;
-        Ok(result)
-    }
-
-    pub(super) fn validate_link_query(
-        &self,
-        serial: NonZeroU64,
-        publish: bool,
-    ) -> Result<(), Error> {
-        let ticket = self.link_query.reserved(serial).map_err(Error::LinkQuery)?;
-        if publish {
-            if self.link_query_armed != Some((serial, self.vdev_revision)) {
-                return Err(Error::InvalidReservation);
-            }
-            self.check_peer_vif(ticket.query().binding.vif)?;
-        }
-        Ok(())
+            .map_err(Error::DynamicLink)?;
+        self.with_link_publication(LinkCommand::Query(ticket.serial()), submit)
     }
 
     pub(super) fn accept_link_query_report<'a>(
@@ -130,12 +108,12 @@ impl Transport {
             return Err(Error::InvalidService);
         }
         let report = wmi::Message::parse(frame.payload)
-            .map_err(|_| Error::LinkQuery(crate::dynamic_link::Error::Wire))
-            .and_then(|message| Report::parse(message).map_err(Error::LinkQuery))?;
+            .map_err(|_| Error::DynamicLink(crate::dynamic_link::Error::Wire))
+            .and_then(|message| Report::parse(message).map_err(Error::DynamicLink))?;
         let stamp = self
             .link_query
             .receive_report(ready.radio(), report)
-            .map_err(Error::LinkQuery)?;
+            .map_err(Error::DynamicLink)?;
         Ok(Inbound::LinkQueryReport {
             stamp,
             poll_tx_pipe: binding.tx_pipe,
@@ -156,15 +134,17 @@ impl Transport {
         authority: &Authority,
     ) -> Result<Completed<'_>, Error> {
         if self.vdev_snapshot(route.vif.target)? != *route.vif {
-            return Err(Error::LinkQuery(crate::dynamic_link::Error::Identity));
+            return Err(Error::DynamicLink(crate::dynamic_link::Error::Identity));
         }
         self.link_query
             .complete(
                 stamp,
-                route.resolve(authority, peers).map_err(Error::LinkQuery)?,
+                route
+                    .resolve(authority, peers)
+                    .map_err(Error::DynamicLink)?,
                 authority,
             )
-            .map_err(Error::LinkQuery)
+            .map_err(Error::DynamicLink)
     }
 
     /// Check whether this exact published query still awaits its WMI
@@ -181,9 +161,11 @@ impl Transport {
     /// Wrong or already retired ticket, or closed transport.
     pub fn abandon_link_query(&mut self, ticket: Ticket) -> Result<(), Error> {
         if self.lane == Lane::Faulted || !self.link_query.unresolved(ticket) {
-            return Err(Error::LinkQuery(crate::dynamic_link::Error::State));
+            return Err(Error::DynamicLink(crate::dynamic_link::Error::State));
         }
-        self.link_query.abandon(ticket).map_err(Error::LinkQuery)?;
+        self.link_query
+            .abandon(ticket)
+            .map_err(Error::DynamicLink)?;
         self.lane = Lane::Faulted;
         Ok(())
     }
@@ -196,6 +178,6 @@ impl Transport {
     pub fn link_query_ingress_fenced(&mut self, ticket: Ticket) -> Result<(), Error> {
         self.link_query
             .ingress_fenced(ticket)
-            .map_err(Error::LinkQuery)
+            .map_err(Error::DynamicLink)
     }
 }

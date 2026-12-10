@@ -300,7 +300,7 @@ fn link_query_ce_publication_and_stamped_ingress_share_one_owner() -> Test {
         ))))?;
         assert_eq!(
             transport.receive(PIPE.boot, 2, &report, None),
-            Err(Error::LinkQuery(LinkError::State))
+            Err(Error::DynamicLink(LinkError::State))
         );
         assert!(
             tx.submit_htc(HTC_PIPE, transport, &mut pending, None)
@@ -318,7 +318,7 @@ fn link_query_ce_publication_and_stamped_ingress_share_one_owner() -> Test {
         assert_eq!(transport.reserved(endpoint), credits);
         assert_eq!(
             transport.receive(PIPE.boot, 2, &report, None),
-            Err(Error::LinkQuery(LinkError::State))
+            Err(Error::DynamicLink(LinkError::State))
         );
         backend.fail(false);
         assert_eq!(
@@ -354,7 +354,7 @@ fn link_query_ce_publication_and_stamped_ingress_share_one_owner() -> Test {
         assert_eq!(poll_tx_pipe, HTC_PIPE.pipe);
         assert_eq!(
             transport.receive(PIPE.boot, 2, &report, None),
-            Err(Error::LinkQuery(LinkError::State))
+            Err(Error::DynamicLink(LinkError::State))
         );
         let completed = check(transport.complete_link_query(stamp, routes[0], peers, authority))?;
         assert_eq!(completed.ticket(), ticket);
@@ -368,7 +368,7 @@ fn link_query_ce_publication_and_stamped_ingress_share_one_owner() -> Test {
             transport
                 .prepare_link_query(query, &routes, peers, authority, &mut scratch)
                 .err(),
-            Some(Error::LinkQuery(LinkError::Busy))
+            Some(Error::DynamicLink(LinkError::Busy))
         );
         check(transport.link_query_ingress_fenced(ticket))?;
         let next =
@@ -376,7 +376,7 @@ fn link_query_ce_publication_and_stamped_ingress_share_one_owner() -> Test {
         assert_ne!(next.ticket(), ticket);
         assert!(matches!(
             transport.complete_link_query(stamp, routes[0], peers, authority),
-            Err(Error::LinkQuery(LinkError::State))
+            Err(Error::DynamicLink(LinkError::State))
         ));
         check(transport.cancel(next.into_reservation(), None))?;
         Ok(())

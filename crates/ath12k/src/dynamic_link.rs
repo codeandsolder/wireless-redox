@@ -18,6 +18,11 @@ use wireless_mac80211::{
     mlme::topology::{Address, LINK_COUNT, Link},
 };
 
+mod ap_removal;
+
+pub(crate) use ap_removal::ApRemovals;
+pub use ap_removal::{ApRemovalRoute, ApRemovalStamp, ApRemovalTicket};
+
 /// Dynamic AP link-removal command (not the same-numbered report event).
 pub const REMOVE_CMD: u32 = 0x48006;
 /// Firmware removal countdown event.
@@ -40,7 +45,7 @@ pub enum Error {
     Busy,
     /// No matching outstanding query or wrong publication phase.
     State,
-    /// Original query serial space is exhausted.
+    /// Original operation serial space is exhausted.
     Exhausted,
     /// Original peer registry rejected the lookup.
     Peer(peer::Error),
@@ -199,22 +204,6 @@ impl<'a> AssociationLink<'a> {
     pub const fn is_live(self) -> bool {
         self.live
     }
-
-    /// Encode AP removal only through the committed live AP VDEV.
-    ///
-    /// # Errors
-    /// Inactive or non-AP link, invalid IE or insufficient output.
-    pub fn encode_ap_removal(
-        self,
-        authority: &Authority,
-        ie: &[u8],
-        out: &mut [u8],
-    ) -> Result<usize, Error> {
-        if !self.live || self.kind != wmi_vdev::Kind::Ap {
-            return Err(Error::State);
-        }
-        encode_removal(authority, self.binding, ie, out)
-    }
 }
 
 fn word(bytes: &[u8], offset: usize) -> Result<u32, Error> {
@@ -228,27 +217,35 @@ fn put(out: &mut [u8], offset: usize, value: u32) {
     out[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 }
 
+/// Wire destination of the AP-wide removal command, independent of peers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RemovalTarget {
+    /// Original firmware VDEV number.
+    pub vdev: u32,
+    /// IEEE link identifier, not the hardware link number.
+    pub number: u8,
+    /// Local AP link address.
+    pub local: Address,
+    /// Local AP MLD address.
+    pub mld: Address,
+}
+
+/// Maximum command extent including the WMI header and IE alignment.
+pub const MAX_REMOVAL_BYTES: usize = 20 + 260;
+
 /// Encode a complete local AP removal IE, including the outer extension
 /// element header.
 ///
-/// The VDEV is the exact link to be removed (the recovered
-/// parser checks the optional profile MAC against that VDEV's address).
-///
-/// The caller qualifies the AP role, negotiated service, regulatory policy,
-/// original inventory bindings and command publication. The shared lifecycle
-/// owner remains responsible for the complete announcement and retirement.
+/// This is a wire codec; the transport's AP-local owner supplies admission
+/// and publication. The command is scoped to an AP VDEV, not one client.
 ///
 /// # Errors
-/// Wrong link or association, unsupported IE layout, or insufficient output.
+/// Invalid destination, unsupported IE layout, or insufficient output.
 /// Output is unchanged on failure.
-pub fn encode_removal(
-    authority: &Authority,
-    binding: Binding,
-    ie: &[u8],
-    out: &mut [u8],
-) -> Result<usize, Error> {
-    let link = binding.live(authority)?;
-    let target = binding.link;
+pub fn encode_removal(target: RemovalTarget, ie: &[u8], out: &mut [u8]) -> Result<usize, Error> {
+    if target.vdev > u32::from(u8::MAX) || usize::from(target.number) >= LINK_COUNT {
+        return Err(Error::Identity);
+    }
     let ([255, len, wire::EXTENSION], data) = ie.split_first_chunk::<3>().ok_or(Error::Wire)?
     else {
         return Err(Error::Wire);
@@ -263,7 +260,7 @@ pub fn encode_removal(
     if element
         .common
         .mld
-        .is_some_and(|address| address != target.mld.local)
+        .is_some_and(|address| address != target.mld)
         || !element.common.extra.is_empty()
     {
         return Err(Error::Wire);
@@ -280,7 +277,9 @@ pub fn encode_removal(
     if profile.link != target.number
         || profile.operation != wire::Operation::ApRemoval
         || profile.control & !0x006f != 0
-        || profile.address.is_some_and(|address| address != link.local)
+        || profile
+            .address
+            .is_some_and(|address| address != target.local)
         || !profile.extra.is_empty()
         || !profile.body.is_empty()
     {
@@ -294,7 +293,7 @@ pub fn encode_removal(
     out.fill(0);
     put(out, 0, REMOVE_CMD);
     put(out, 4, 0x0464_0008);
-    put(out, 8, binding.vif.vdev);
+    put(out, 8, target.vdev);
     put(out, 12, valid);
     put(out, 16, 0x0011_0000 | array);
     out[20..20 + ie.len()].copy_from_slice(ie);

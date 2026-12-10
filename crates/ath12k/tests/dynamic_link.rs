@@ -82,6 +82,15 @@ fn fixture(epoch: u64) -> Test<(Authority, [Binding; 2])> {
     let routes = [bind(0)?, bind(1)?];
     Ok((a, routes))
 }
+fn removal_target(a: &Authority, binding: Binding) -> Test<dynamic_link::RemovalTarget> {
+    let (link, _, _) = a.view(binding.link).ok_or("link")?;
+    Ok(dynamic_link::RemovalTarget {
+        vdev: binding.vif.vdev,
+        number: binding.link.number,
+        local: link.local,
+        mld: binding.link.mld.local,
+    })
+}
 fn parse_countdown(bytes: &[u8]) -> Result<Countdown, Error> {
     Countdown::parse(Message::parse(bytes).map_err(|_| Error::Wire)?)
 }
@@ -114,7 +123,11 @@ fn command_preserves_full_extension_ie_and_zero_padding() -> Test {
         6, 0x80, 4, 0, 8, 0, 0x64, 4, 8, 0, 0, 0, 25, 0, 0, 0, 28, 0, 17, 0,
     ];
     let mut out = [0xaa; 64];
-    let n = checked(dynamic_link::encode_removal(&a, routes[1], &ie, &mut out))?;
+    let n = checked(dynamic_link::encode_removal(
+        removal_target(&a, routes[1])?,
+        &ie,
+        &mut out,
+    ))?;
     assert_eq!(n, 48);
     assert_eq!(&out[..20], &expected);
     assert_eq!(&out[20..45], &ie);
@@ -122,7 +135,10 @@ fn command_preserves_full_extension_ie_and_zero_padding() -> Test {
     assert_eq!(&out[48..], &[0xaa; 16]);
     for n in 0..ie.len() {
         let mut guard = [0xaa; 64];
-        assert!(dynamic_link::encode_removal(&a, routes[1], &ie[..n], &mut guard).is_err());
+        assert!(
+            dynamic_link::encode_removal(removal_target(&a, routes[1])?, &ie[..n], &mut guard)
+                .is_err()
+        );
         assert_eq!(guard, [0xaa; 64]);
     }
     for (offset, bad) in [
@@ -139,25 +155,27 @@ fn command_preserves_full_extension_ie_and_zero_padding() -> Test {
         malformed[offset] = bad;
         let mut guard = [0xaa; 64];
         assert_eq!(
-            dynamic_link::encode_removal(&a, routes[1], &malformed, &mut guard),
+            dynamic_link::encode_removal(removal_target(&a, routes[1])?, &malformed, &mut guard),
             Err(Error::Wire)
         );
         assert_eq!(guard, [0xaa; 64]);
     }
     assert_eq!(
-        dynamic_link::encode_removal(&a, routes[0], &ie, &mut out),
+        dynamic_link::encode_removal(removal_target(&a, routes[0])?, &ie, &mut out),
         Err(Error::Wire)
     );
     let mut short = [0xaa; 47];
     assert_eq!(
-        dynamic_link::encode_removal(&a, routes[1], &ie, &mut short),
+        dynamic_link::encode_removal(removal_target(&a, routes[1])?, &ie, &mut short),
         Err(Error::Geometry)
     );
     assert_eq!(short, [0xaa; 47]);
     // Optional MLD, MAC and timer may be absent.
     let minimal = [255, 9, 107, 2, 0, 1, 0, 3, 1, 0, 1];
     let n = checked(dynamic_link::encode_removal(
-        &a, routes[1], &minimal, &mut out,
+        removal_target(&a, routes[1])?,
+        &minimal,
+        &mut out,
     ))?;
     assert_eq!(n, 32);
     assert_eq!(&out[20..31], &minimal);
@@ -306,13 +324,24 @@ fn known_common_fields_are_preserved_and_wrong_local_identity_rejected() -> Test
     ];
     let mut out = [0; 40];
     assert_eq!(
-        checked(dynamic_link::encode_removal(&a, routes[1], &ie, &mut out))?,
+        checked(dynamic_link::encode_removal(
+            removal_target(&a, routes[1])?,
+            &ie,
+            &mut out
+        ))?,
         40
     );
     assert_eq!(&out[20..37], &ie);
-    let (replacement, _) = fixture(200)?;
+    let mut invalid = removal_target(&a, routes[1])?;
+    invalid.number = 15;
     assert_eq!(
-        dynamic_link::encode_removal(&replacement, routes[1], &ie, &mut out),
+        dynamic_link::encode_removal(invalid, &ie, &mut out),
+        Err(Error::Identity)
+    );
+    invalid.number = 1;
+    invalid.vdev = 256;
+    assert_eq!(
+        dynamic_link::encode_removal(invalid, &ie, &mut out),
         Err(Error::Identity)
     );
     Ok(())

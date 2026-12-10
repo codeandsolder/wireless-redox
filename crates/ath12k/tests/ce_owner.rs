@@ -3129,6 +3129,9 @@ mod mgmt_owner;
 #[path = "support/dynamic_link_owner.rs"]
 mod dynamic_link_owner;
 
+#[path = "support/ap_removal_owner.rs"]
+mod ap_removal_owner;
+
 #[path = "support/key_owner.rs"]
 mod key_owner;
 

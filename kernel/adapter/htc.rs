@@ -38,6 +38,9 @@ pub(crate) mod management;
 #[path = "htc/link_query.rs"]
 mod link_query;
 
+#[path = "htc/ap_removal.rs"]
+mod ap_removal;
+
 /// The protocol dispatcher owns WMI/HTT state and any asynchronous recovery
 /// work. It must not synchronously join CE work or destroy the HIF from a
 /// callback. Callbacks must not acquire the HIF owner, WLFW group mutex,
@@ -134,6 +137,7 @@ pub(crate) enum Ticket {
     Vdev(vdev::Ticket),
     Peer(peer::Ticket),
     LinkQuery(wireless_ath12k::dynamic_link::Ticket),
+    ApRemoval(wireless_ath12k::dynamic_link::ApRemovalTicket),
 }
 
 /// A unique mapped but unpublished HTC packet, with the original credit
@@ -828,6 +832,8 @@ impl<P: Protocol> Controller<P> {
 
     /// Call only after dependent peers/packets, WMI events and deferred
     /// readers of this VIF have been drained by the owning platform.
+    /// For an AP removal this includes its original firmware countdown
+    /// producer; a host receive queue drain is not sufficient.
     pub(crate) fn release_vdev_drained(
         &self,
         target: VifTarget,
@@ -1629,6 +1635,7 @@ impl<P: Protocol> service::Handler for Controller<P> {
                     Event::Service { poll_tx_pipe, .. }
                     | Event::Key { poll_tx_pipe, .. }
                     | Event::LinkQueryReport { poll_tx_pipe, .. }
+                    | Event::ApRemovalCountdown { poll_tx_pipe, .. }
                     | Event::ManagementRx { poll_tx_pipe, .. }
                     | Event::ManagementTx { poll_tx_pipe, .. }
                     | Event::BeaconStatus { poll_tx_pipe, .. }

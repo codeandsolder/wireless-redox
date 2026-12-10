@@ -18,6 +18,7 @@ use crate::{
 use core::num::{NonZeroU16, NonZeroU64};
 use wireless_mac80211::rx_security::Keys;
 
+mod ap_removal;
 mod link_query;
 
 /// Identity supplied by the owning device lifecycle. Each device identifier
@@ -60,8 +61,8 @@ pub enum Error {
     Vdev(vdev::Error),
     /// Peer lifecycle validation failed.
     Peer(peer::Error),
-    /// Dynamic link query ownership or wire validation failed.
-    LinkQuery(dynamic_link::Error),
+    /// Dynamic link command ownership or wire validation failed.
+    DynamicLink(dynamic_link::Error),
     /// Spatial-reuse publication or authorization was rejected.
     SpatialReuse(sr_control::Error),
     /// The operation requires the shared group peer registry.
@@ -418,8 +419,14 @@ pub(crate) struct Publication {
     key: Option<wmi_key::Ticket>,
     vdevs: vdev::Publications,
     capture_invalidated: bool,
-    link_query: bool,
+    link: Option<LinkCommand>,
     has_frames: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LinkCommand {
+    Query(NonZeroU64),
+    Removal(dynamic_link::ApRemovalTicket),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -429,7 +436,7 @@ enum Purpose {
     Monitor(ControlTicket),
     Scan(ControlTicket),
     Key(NonZeroU64),
-    LinkQuery(NonZeroU64),
+    Link(LinkCommand),
     Management(mgmt_tx::Identity),
     Vdev {
         ticket: vdev::Ticket,
@@ -561,6 +568,13 @@ pub enum Inbound<'a> {
         /// Original scan operation and correlated update.
         receipt: scan::Receipt,
         /// Transmit pipe to poll for completion progress.
+        poll_tx_pipe: u8,
+    },
+    /// AP-wide removal observation stamped before deferred dispatch.
+    ApRemovalCountdown {
+        /// Original AP removal command and raw countdown.
+        stamp: dynamic_link::ApRemovalStamp,
+        /// Transmit pipe to poll after dispatch.
         poll_tx_pipe: u8,
     },
     /// Stamped query report from the original serialized WMI ingress.
@@ -802,7 +816,8 @@ pub struct Transport {
     key_lane: Option<wmi_key::Lane>,
     key_peer: Option<peer::Resolved>,
     link_query: dynamic_link::QuerySlot,
-    link_query_armed: Option<(NonZeroU64, u64)>,
+    ap_removals: dynamic_link::ApRemovals,
+    link_armed: Option<(LinkCommand, u64)>,
 }
 
 /// Preallocated, one-shot storage for one device boot's HTC transport.
@@ -854,7 +869,8 @@ impl TransportSlot {
             key_lane: None,
             key_peer: None,
             link_query: dynamic_link::QuerySlot::EMPTY,
-            link_query_armed: None,
+            ap_removals: dynamic_link::ApRemovals::EMPTY,
+            link_armed: None,
             regulatory: regulatory::Owner::new(BootIdentity {
                 device: NonZeroU64::MIN,
                 generation: NonZeroU64::MIN,
@@ -1914,6 +1930,8 @@ impl Transport {
 
     /// Return a vacant or firmware-deleted VDEV only after the caller has
     /// drained ordered ingress, dependent peer/packet owners and readers.
+    /// AP removal additionally requires the original firmware countdown
+    /// producer to be fenced before allowing the wire VDEV ID to be reused.
     /// # Errors
     /// Stale, nonterminal or occupied target.
     pub fn release_vdev_drained(
@@ -1922,7 +1940,12 @@ impl Transport {
         peers: &peer::Registry<'_>,
     ) -> Result<(), Error> {
         Self::check_peer_drain(Some(peers), target)?;
-        Ok(self.vdevs.release_drained(target)?)
+        self.ap_removals
+            .check_release(target)
+            .map_err(Error::DynamicLink)?;
+        self.vdevs.release_drained(target)?;
+        self.ap_removals.release_drained(target);
+        Ok(())
     }
 
     /// Reserve the exact VDEV transition and negotiated HTC credits in one
@@ -1968,6 +1991,9 @@ impl Transport {
             vdev::Command::Start(_) | vdev::Command::Up(_) | vdev::Command::Beacon(_)
         );
         let delete = matches!(command, vdev::Command::Delete(_));
+        if rf && self.ap_removals.published(command.target()) {
+            return Err(Error::DynamicLink(dynamic_link::Error::Busy));
+        }
         if self
             .key_peer
             .is_some_and(|peer| peer.spec.vif == command.target())
@@ -2384,7 +2410,7 @@ impl Transport {
                 }
             }
             Purpose::Key(serial) => self.validate_key(serial, peers, publish).map(Some),
-            Purpose::LinkQuery(serial) => self.validate_link_query(serial, publish).map(|()| None),
+            Purpose::Link(command) => self.validate_link_command(command, publish).map(|()| None),
             Purpose::Management(identity) if publish => {
                 self.check_management_vif(identity.target).map(|()| None)
             }
@@ -2395,6 +2421,11 @@ impl Transport {
                         .is_some_and(|peer| peer.spec.vif == ticket.target()) =>
             {
                 Err(wmi_key::Error::Busy.into())
+            }
+            Purpose::Vdev {
+                ticket, rf: true, ..
+            } if publish && self.ap_removals.published(ticket.target()) => {
+                Err(Error::DynamicLink(dynamic_link::Error::Busy))
             }
             Purpose::Vdev { rf: true, .. } if publish && !self.regulatory_programmed() => {
                 Err(regulatory::Error::NotProgrammed.into())
@@ -2740,7 +2771,7 @@ impl Transport {
                 Lane::Running,
                 Purpose::Service
                 | Purpose::Key(_)
-                | Purpose::LinkQuery(_)
+                | Purpose::Link(_)
                 | Purpose::Management(_)
                 | Purpose::Vdev { .. }
                 | Purpose::Peer(_)
@@ -2833,7 +2864,7 @@ impl Transport {
                 _,
                 Purpose::Service
                 | Purpose::Key(_)
-                | Purpose::LinkQuery(_)
+                | Purpose::Link(_)
                 | Purpose::Management(_)
                 | Purpose::Vdev { .. }
                 | Purpose::Peer(_)
@@ -2896,7 +2927,7 @@ impl Transport {
             | Purpose::Monitor(_)
             | Purpose::Scan(_)
             | Purpose::Key(_)
-            | Purpose::LinkQuery(_)
+            | Purpose::Link(_)
             | Purpose::Management(_)
             | Purpose::Peer(_)
             | Purpose::SpatialReuse { .. } => None,
@@ -2927,8 +2958,8 @@ impl Transport {
                 self.invalidate_capture();
             }
         }
-        if matches!(reservation.purpose, Purpose::LinkQuery(_)) {
-            self.link_query.cancel_prevalidated();
+        if let Purpose::Link(command) = reservation.purpose {
+            self.cancel_link_prevalidated(command);
         }
         self.retire_command(command, retirement);
         let receipt = key.and_then(|ticket| self.retire_key(ticket, retirement));
@@ -3016,16 +3047,16 @@ impl Transport {
             }
             publication.key = Some(ticket);
         }
-        // The authorized query is one CE transaction. A concurrent VDEV
-        // change in the same batch could invalidate its checked route.
-        if publication.link_query {
+        // A link command is one CE transaction: another VDEV transition
+        // in the same batch could invalidate its original route.
+        if publication.link.is_some() {
             return Err(Error::InvalidReservation);
         }
-        if matches!(reservation.purpose, Purpose::LinkQuery(_)) {
+        if let Purpose::Link(command) = reservation.purpose {
             if publication.has_frames {
                 return Err(Error::InvalidReservation);
             }
-            publication.link_query = true;
+            publication.link = Some(command);
         }
         publication.has_frames = true;
         if let Purpose::Vdev { ticket, .. } = reservation.purpose {
@@ -3048,8 +3079,8 @@ impl Transport {
             state.reserved -= credits;
         }
         self.vdevs.commit_publications(publication.vdevs);
-        if publication.link_query {
-            self.link_query.commit_prevalidated();
+        if let Some(command) = publication.link {
+            self.commit_link_prevalidated(command);
         }
         if publication.capture_invalidated {
             self.invalidate_capture();
@@ -3073,7 +3104,7 @@ impl Transport {
         peers: Option<&mut peer::Registry<'_>>,
     ) -> Result<(), RetirementError> {
         if reservation.management_identity().is_some()
-            || matches!(reservation.purpose, Purpose::LinkQuery(_))
+            || matches!(reservation.purpose, Purpose::Link(_))
         {
             return Err(RetirementError {
                 reason: Error::InvalidReservation,
@@ -3191,6 +3222,9 @@ impl Transport {
                     }
                     id if id.get() == dynamic_link::REPORT_EVENT => {
                         return self.accept_link_query_report(endpoint, binding, frame);
+                    }
+                    id if id.get() == dynamic_link::COUNTDOWN_EVENT => {
+                        return self.accept_ap_removal_countdown(endpoint, binding, frame);
                     }
                     wmi::MessageId::BEACON_TX_STATUS => {
                         return self.accept_beacon_status(endpoint, binding, frame);

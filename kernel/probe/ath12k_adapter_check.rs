@@ -754,6 +754,20 @@ mod startup_codegen {
     use wireless_mac80211::link_reconfiguration::Authority;
 
     #[used]
+    static AP_REMOVAL_PREPARE: fn(
+        &Controller,
+        wireless_ath12k::dynamic_link::ApRemovalRoute<'_>,
+        &[u8],
+    ) -> core::result::Result<htc::Pending, htc::PrepareError> = Controller::prepare_ap_removal;
+    #[used]
+    static AP_REMOVAL_PUBLISH: fn(
+        &Controller,
+        &super::service::Hif<Controller>,
+        &mut htc::Pending,
+        wireless_ath12k::dynamic_link::ApRemovalRoute<'_>,
+    ) -> core::result::Result<bool, htc::PublishError> = Controller::publish_ap_removal;
+
+    #[used]
     static LINK_QUERY_PREPARE: fn(
         &Controller,
         Query,
