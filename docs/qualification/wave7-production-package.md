@@ -854,3 +854,62 @@ nonfatal warnings. OpenWrt 5e99ede94e7a831cbc0a3f865a118f69b2dd8ebc
 requires CONFIG_WERROR=y as well as CONFIG_FRAME_WARN=2048; C frame
 warnings must fail the build, not only be logged. ShellCheck and
 whitespace checks pass.
+
+## Updated intermediate composite qualification (2026-12-10)
+
+Recovered 63abf80cb5ce5ac0f80f57cb6f3838c9dd9277d1 onto published
+4cebac2b; scheduler worker wr-package-20261210-0642. Independently
+extracted the exact committed #355 candidate
+63cb91ecb30cf5e5b25ea559bd00fc057b4dc8de, including 917ba583's
+production datapath helper Kbuild integration. Did not modify the
+other worker's worktree or the shared target kernel.
+
+On Asus, copied the retained Wave7 ARM64 6.18.64 diagnostic source
+into private scratch, applied actual OpenWrt production branch
+5e99ede94e7a831cbc0a3f865a118f69b2dd8ebc's patch 0509 and resolved
+olddefconfig with WIRELESS_REDOX_REGDB_VERIFY, FILE_LOCKING, WERROR
+and FRAME_WARN=2048. All twelve signature-provider Kconfig symbols
+resolved built-in; cfg80211/mac80211 remained disabled. Configuration
+SHA-256:
+097231d618745178f19a62c482b393e9494374e340d25c0e7e61013afb0ecf36.
+Used the existing managed compiler wrappers, target GCC and pinned
+Rust 1.99.1 kernel metadata. The first 60-second configure attempt
+timed out while Kconfig probed compiler features; retry completed
+without bypassing the cache. Stopped the redundant full kernel build
+after preparation because this is a diagnostic-derived configuration,
+not the final OpenWrt-generated production ABI. Built the real
+intermediate target with M=.../kernel/production/ath12k
+wireless_ath12k_native.o (no replacement helpers or stub entry).
+
+All thirteen actual C helper objects compiled with -Werror and
+-Wframe-larger-than=2048, including probe_helper.o and regdb_helper.o.
+The five real Rust objects passed emitted stack metadata:
+
+- module: 553 / 1968 bytes
+- wireless_ieee80211: 71 / 544 bytes
+- wireless_mac80211: 446 / 1744 bytes
+- wireless_cfg80211: 250 / 1456 bytes
+- wireless_ath12k: 781 / 1952 bytes
+
+2101 functions total. Linked AArch64 composite SHA-256:
+df5f7c34ad20e98b724f52194c4ddf06d0ba2c3691f4539f2a6530d66dc67afa.
+No unresolved wireless_redox_* symbols (all 19 previous internal
+ABI imports resolved). Comparing its 281 undefined symbols against
+the retained diagnostic Module.symvers leaves only __this_module
+and verify_pkcs7_signature. Independently compiled the real
+certs/system_keyring.o with the new configuration: T symbol
+verify_pkcs7_signature and __export_symbol_verify_pkcs7_signature
+both present; object SHA-256
+4c167ca614457a462cca938a3d407cb839037c4be39ebe65c87bbf7d3101f10b.
+The retained diagnostic exports are only a cross-check, not the
+production Module.symvers. This is a relocatable intermediate, not
+modpost or a loadable module. Candidate still lacks concrete module
+entry/metadata; #355 and #354 remain active dependencies. Actual
+production kernel ABI, APK and NAND/RAM boot still require the final
+published implementation. No release source pin changed.
+
+Evidence:
+`/home/jan/build/wireless-redox/quality/coordinator-20261205/admissions/wave7-composite-20261210-63cb91ec`.
+Preserved configuration, commands, symbol inventory, stack results,
+C compiler flags, logs and artifact hashes; removed private build
+source, candidate extraction and kernel/object outputs.
