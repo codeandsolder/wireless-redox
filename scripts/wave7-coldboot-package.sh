@@ -7,7 +7,7 @@ here=$(cd -- "$(dirname -- "$0")" && pwd)
 # shellcheck source=wave7-production-package.sh
 source "$here/wave7-production-package.sh"
 fail() { printf 'Wave7 cold-boot package: %s\n' "$*" >&2; exit 1; }
-[[ $# == 8 ]] || fail 'usage: OPENWRT KERNEL ROOT RAM_FIT RAM_DTB BUILT_RAM_CONFIG SOURCE_REV EVIDENCE_DIR'
+[[ $# == 9 ]] || fail 'usage: OPENWRT KERNEL ROOT RAM_FIT RAM_DTB BUILT_RAM_CONFIG SOURCE_REV OPENWRT_HOST_VERIFIER_REV EVIDENCE_DIR'
 tree=$(realpath -e "$1")
 kernel=$(realpath -e "$2")
 root=$(realpath -e "$3")
@@ -15,7 +15,8 @@ fit=$(realpath -e "$4")
 dtb=$(realpath -e "$5")
 ram_config=$(realpath -e "$6")
 revision=$7
-evidence=$(realpath -m "$8")
+host_revision=$8
+evidence=$(realpath -m "$9")
 repo=$(git -C "$here" rev-parse --show-toplevel)
 [[ "$revision" =~ ^[0-9a-f]{40}$ && "$root" != / ]] || fail 'invalid source/root'
 # An unpublished diagnostic is permitted only from its explicitly pinned,
@@ -47,6 +48,26 @@ work=$(mktemp -d "$evidence/work.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 printf '%s\n' incomplete > "$evidence/status"
+# Host-side verification is not part of the linked artifact. Pin its
+# published revision independently, so a verifier correction does not
+# relabel or rebuild the image it is verifying.
+[[ "$host_revision" =~ ^[0-9a-f]{40}$ ]] || fail 'full OpenWrt host verifier revision required'
+host_ref=refs/heads/main
+host_remote=$(git -C "$tree" ls-remote --refs --exit-code origin "$host_ref") ||
+    fail 'OpenWrt main is not published'
+host_head=${host_remote%%$'\t'*}
+[[ "$host_head" =~ ^[0-9a-f]{40}$ && "$host_remote" == "$host_head"$'\t'"$host_ref" ]] ||
+    fail 'ambiguous remote OpenWrt main'
+git -C "$tree" fetch --no-tags --no-write-fetch-head origin "$host_head"
+test "$(git -C "$tree" cat-file -t "$host_revision")" = commit ||
+    fail 'host verifier revision is not a commit'
+git -C "$tree" merge-base --is-ancestor "$host_revision" "$host_head" ||
+    fail 'host verifier is not in published OpenWrt main history'
+mkdir "$evidence/host-verifier"
+printf '%s\n' "$host_revision" > "$evidence/host-verifier/revision"
+printf '%s\n' "$host_head" > "$evidence/host-verifier/remote-main"
+git -C "$tree" show "$host_revision:scripts/wave7/host/verify-wave7-regdb.sh" > "$evidence/host-verifier/regdb.sh"
+test -s "$evidence/host-verifier/regdb.sh"
 version=$(inventory_field "$package" Version "$inventory")
 version=${version//<LINUX_VERSION>/$release}
 native_apk="$package_repo/$package-$version.apk"
@@ -61,7 +82,8 @@ sha256sum "$fit" "$base/vmlinux-initramfs" "$base/vmlinux-initramfs.debug" "$dtb
     "$config" "$kernel/.config" "$kernel/Module.symvers" "$kernel/.vermagic" \
     "$kernel/include/config/kernel.release" "$pin" "$archive" "$vendor" \
     "$inventory" "$tree/public-key.pem" "$package_repo/packages.adb" \
-    "$native_apk" "$dfs_apk" "$regdb_apk" "$installed" > "$evidence/inputs.sha256"
+    "$native_apk" "$dfs_apk" "$regdb_apk" "$installed" \
+    "$evidence/host-verifier/"{revision,remote-main,regdb.sh} > "$evidence/inputs.sha256"
 check_image_dtb_replay "$tree" "$kernel" "$work" "$dtb"
 cp "$work/dtb-replay.log" "$evidence/"
 check_source_archive "$repo" "$tree" "$archive" "$revision" "$work" \
@@ -80,7 +102,11 @@ check_coldboot_policy_source "$tree" "$owrt_revision" "$root" "$work"
 cp "$work/boot-policy-source.tree" "$evidence/"
 cp "$work/root-replay.log" "$evidence/"
 cp "$work/installed-identities" "$work/selected-packages" "$work/kernel-payload.expected" "$work/installed-archives.sha256" "$evidence/"
-"$tree/scripts/wave7/host/verify-wave7-regdb.sh" "$tree" "$kernel" "$regdb_apk" "$root" "$work" > "$evidence/regdb.log"
+bash "$evidence/host-verifier/regdb.sh" "$tree" "$kernel" "$regdb_apk" "$root" "$work" > "$evidence/regdb.log"
+# Reject any host verifier which mutates the actual linked root, including
+# empty APK cache directories; do not normalize the measured image.
+uv run --offline --no-project python -B "$here/wave7-root-inventory.py" \
+    --verify-report "$root" "$evidence/root-replay.json"
 [[ "${version%-r*}" == "$release.${dfs_version%-r*}" ]] || fail 'driver and DFS source versions differ'
 test "$(inventory_field "$package" Source "$inventory")" = "${archive##*/}"
 "$apk" adbdump "$native_apk" > "$evidence/driver-apk.metadata"

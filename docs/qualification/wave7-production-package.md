@@ -1963,3 +1963,30 @@ using a distinct emulator image-root variable; no production change.
 Temporary copies removed. Logs: boot-policy-source-test.log,
 new-source-inventory-test.log, target-busybox-seal-test-retry.log.
 Repeat on the complete new installed root before full FIT admission.
+
+### Independent diagnostic host-verifier pin
+
+The corrected coldboot FIT built from OpenWrt f3b470d063 uses
+the exact same linked root and source identity throughout admission.
+Host-only verification is separately versioned: the OpenWrt
+regulatory verifier must be extracted from an explicit full commit
+in published OpenWrt main history. The diagnostic gate records
+that commit, observed remote main head, and exact script hash with
+its immutable input receipt, then checks the linked root immediately
+after the regulatory verifier and again at the end of admission.
+
+OpenWrt #61 (96743e13a10f605c44cd55fd268c939a763976a0) makes the
+regulatory database query read-only via APK --no-cache. The old
+image-source verifier created two empty cache directories after
+independent root replay, correctly rejected by the final inventory
+check. Do not ignore cache paths or change the image source pin
+to fix host-only verification. For an already-linked artifact,
+restore only demonstrably verifier-created empty directories whose
+removal reproduces the original whole-root inventory, then perform
+the complete admission anew with the fixed published host verifier.
+
+The diagnostic command now requires the additional explicit
+OPENWRT_HOST_VERIFIER_REV argument immediately before EVIDENCE_DIR;
+the input receipt includes the exact host verifier bytes and
+provenance. No change to the compiled image or its source pin is
+implied by a host-verifier revision.
