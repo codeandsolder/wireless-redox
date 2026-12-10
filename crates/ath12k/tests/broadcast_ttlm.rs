@@ -1041,8 +1041,7 @@ fn publication_requires_exact_mapped_bytes_and_original_command_route() -> Test 
 #[test]
 fn physical_reset_retirement_requires_every_original_boot() -> Test {
     use wireless_ath12k::platform_lifecycle::Recovery;
-    fn drained(boots: &[BootIdentity]) -> Test<Recovery> {
-        let mut recovery = check(quiescence::fenced_group(boots))?;
+    fn drained(mut recovery: Recovery) -> Test<Recovery> {
         while recovery.devices_drained().is_none() {
             check(recovery.advance(&mut quiescence::Mock))?;
         }
@@ -1056,7 +1055,7 @@ fn physical_reset_retirement_requires_every_original_boot() -> Test {
     check(publish(&mut slot, &mut a, prepared, &bytes))?;
     check(slot.abandon(prepared.ticket))?;
     let boots = routes.map(|route| route.vif.radio.boot);
-    let partial = drained(&boots[..1])?;
+    let partial = drained(check(quiescence::fenced(boots[0]))?)?;
     assert_eq!(
         slot.retire_after_reset(
             prepared.ticket,
@@ -1068,7 +1067,7 @@ fn physical_reset_retirement_requires_every_original_boot() -> Test {
         slot.begin(&a, request(&routes, &elements), &mut bytes),
         Err(Error::Busy)
     );
-    let full = drained(&boots)?;
+    let full = drained(check(quiescence::fenced_group(&boots))?)?;
     let proof = full.devices_drained().ok_or("complete proof")?;
     check(slot.retire_after_reset(prepared.ticket, &proof))?;
     assert_eq!(
