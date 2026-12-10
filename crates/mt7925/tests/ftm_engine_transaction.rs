@@ -16,8 +16,8 @@ const EPOCH: Epoch = Epoch {
 
 use wireless_mt7925::ftm::engine::{
     Banks, CoefficientImage, EngineFailure, EngineFault, EngineHistory, EngineInput, EngineIo,
-    EngineOwner, EngineProgress, EngineTransaction, ReportInput, ReportProgress, ReportTransaction,
-    SelectorReadback, measure,
+    EngineOwner, EngineProgress, EngineTransaction, ReportInput, ReportIo, ReportProgress,
+    ReportTransaction, RetirementError, SelectorReadback, measure,
 };
 
 const STATUS: u32 = 0x830a_5e88;
@@ -45,6 +45,12 @@ enum Retention {
     Qualified,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Ack {
+    Clears,
+    RemainsReady,
+}
+
 struct Device {
     registers: BTreeMap<u32, u32>,
     uploads: usize,
@@ -69,6 +75,8 @@ struct Device {
     selector_reads: usize,
     selector_fault_at: Option<usize>,
     write_log: Vec<(u32, u32)>,
+    ack: Ack,
+    retired: Vec<EngineOwner>,
 }
 
 impl Device {
@@ -104,6 +112,8 @@ impl Device {
             selector_reads: 0,
             selector_fault_at: None,
             write_log: Vec::new(),
+            ack: Ack::Clears,
+            retired: Vec::new(),
         }
     }
 
@@ -263,6 +273,21 @@ impl EngineIo for Device {
 
     fn delay_us(&mut self, microseconds: u32) {
         self.waits.push(microseconds);
+    }
+}
+
+impl ReportIo for Device {
+    fn acknowledge(&mut self, owner: EngineOwner) -> Result<(), Self::Error> {
+        if self.verify_owner()? != owner {
+            return Err(BusFault::Lost);
+        }
+        self.idle();
+        self.retired.push(owner);
+        if self.ack == Ack::RemainsReady {
+            return Err(BusFault::Failed);
+        }
+        self.owned = false;
+        Ok(())
     }
 }
 
@@ -686,9 +711,7 @@ fn coefficient_certificate_is_consumed_on_partial_upload_and_restored_only_on_su
     Ok(())
 }
 
-#[test]
-fn report_transaction_binds_correction_to_original_input_and_completed_owner() -> Result<(), String>
-{
+fn captured_report_input() -> Result<ReportInput, String> {
     use wireless_ieee80211::scatter::Span;
     use wireless_mt7925::ftm::{PhyTimingInput, TimingReport, correction::TableAdjustment};
 
@@ -704,7 +727,7 @@ fn report_transaction_binds_correction_to_original_input_and_completed_owner() -
     let report = TimingReport::parse(Span::linear(&bytes))
         .map_err(|e| format!("{e:?}"))?
         .input();
-    let input = ReportInput {
+    Ok(ReportInput {
         report,
         phy: PhyTimingInput {
             words: [
@@ -722,7 +745,14 @@ fn report_transaction_binds_correction_to_original_input_and_completed_owner() -
         ancillary: [16_842_752, 2_149_553_972, 537_005_056],
         table: TableAdjustment::Disabled,
         bias: -32,
-    };
+    })
+}
+
+#[test]
+fn report_transaction_binds_correction_to_original_input_and_completed_owner() -> Result<(), String>
+{
+    let input = captured_report_input()?;
+    let report = input.report;
     let mut device = Device::new();
     let owner = device.verify_owner().map_err(|e| format!("{e:?}"))?;
     let mut tx =
@@ -744,7 +774,15 @@ fn report_transaction_binds_correction_to_original_input_and_completed_owner() -
     assert_eq!(complete.correction.pair.second, 3_298_317_870);
     assert_eq!(complete.correction.next_bias, -32);
     assert_eq!(complete.image, CoefficientImage::Normal);
-    assert_eq!(tx.into_history().residual(), Some(8));
+    assert_eq!(complete.residual, 8);
+    assert_eq!(device.resident, None);
+    let (retired, history) = tx
+        .retire(&mut device)
+        .map_err(|e| format!("{e:?}"))?
+        .into_parts();
+    assert_eq!(retired, complete);
+    assert_eq!(history.residual(), Some(8));
+    assert_eq!(device.retired, [owner]);
     device.idle();
 
     let mut wrong = input;
@@ -765,5 +803,83 @@ fn report_transaction_binds_correction_to_original_input_and_completed_owner() -
     device.report = NonZeroU64::new(2).ok_or("second report")?;
     assert!(tx.advance(&mut device, NonZeroU32::MIN).is_err());
     assert_eq!(tx.into_history().residual(), None);
+    Ok(())
+}
+
+#[test]
+fn report_retirement_gates_history_and_coefficient_residency() -> Result<(), String> {
+    let input = captured_report_input()?;
+    for (ack, replace_owner) in [
+        (Ack::Clears, false),
+        (Ack::RemainsReady, false),
+        (Ack::Clears, true),
+    ] {
+        let mut device = Device::new();
+        device.retention = Retention::Qualified;
+        device.ack = ack;
+        let owner = device.verify_owner().map_err(|e| format!("{e:?}"))?;
+        let mut tx =
+            ReportTransaction::new(owner, input, EngineHistory::from_residual(EPOCH, 0), 20_000)
+                .map_err(|_| "report transaction")?;
+        assert!(matches!(
+            tx.advance(&mut device, NonZeroU32::MAX)
+                .map_err(|e| format!("{e:?}"))?,
+            ReportProgress::Complete(_)
+        ));
+        assert_eq!(device.resident, None);
+        if replace_owner {
+            device.report = NonZeroU64::new(2).ok_or("report")?;
+        }
+        let result = tx.retire(&mut device);
+        match (ack, replace_owner) {
+            (Ack::Clears, false) => {
+                let (_, history) = result.map_err(|e| format!("{e:?}"))?.into_parts();
+                assert_eq!(history.residual(), Some(8));
+                assert_eq!(device.resident, Some(CoefficientImage::Normal));
+                assert_eq!(device.retired, [owner]);
+            }
+            (Ack::RemainsReady, false) => {
+                assert!(matches!(
+                    result,
+                    Err(RetirementError::Acknowledge(BusFault::Failed))
+                ));
+                assert_eq!(device.resident, None);
+                assert_eq!(device.retired, [owner]);
+            }
+            (_, true) => {
+                assert!(matches!(
+                    result,
+                    Err(RetirementError::Acknowledge(BusFault::Lost))
+                ));
+                assert_eq!(device.resident, None);
+                assert_eq!(device.retired, []);
+            }
+        }
+    }
+
+    let mut device = Device::new();
+    let owner = device.verify_owner().map_err(|e| format!("{e:?}"))?;
+    let tx = ReportTransaction::new(owner, input, EngineHistory::from_residual(EPOCH, 0), 20_000)
+        .map_err(|_| "report transaction")?;
+    assert!(matches!(
+        tx.retire(&mut device),
+        Err(RetirementError::Incomplete)
+    ));
+    assert_eq!(device.retired, []);
+
+    let mut device = Device::new();
+    device.retention = Retention::Qualified;
+    let owner = device.verify_owner().map_err(|e| format!("{e:?}"))?;
+    let mut tx =
+        ReportTransaction::new(owner, input, EngineHistory::from_residual(EPOCH, 0), 20_000)
+            .map_err(|_| "report transaction")?;
+    assert!(matches!(
+        tx.advance(&mut device, NonZeroU32::MAX)
+            .map_err(|e| format!("{e:?}"))?,
+        ReportProgress::Complete(_)
+    ));
+    assert_eq!(tx.into_history().residual(), None);
+    assert_eq!(device.resident, None);
+    assert_eq!(device.retired, []);
     Ok(())
 }
