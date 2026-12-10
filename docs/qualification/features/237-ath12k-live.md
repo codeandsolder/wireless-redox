@@ -412,3 +412,25 @@ No native MLD frontend or RF feature admission is inferred. The real
 firmware producer fence, independent clock correlation and physical
 acceptance remain #417 after #311. The breaking Delivery callback
 contract was handed to the #355 owner.
+
+### Pending serial-publication overlap (not accepted changes)
+
+Dry-run merge on current ba42384f: #233/job 242 and #251/job 240
+are clean. Earlier queue 239 (#252 UL OFDMA) overlaps the typed
+ingress/transport/controller and CE fixture; queue 241 (#259) overlaps
+ingress; queue 243 (#256) overlaps transport and kernel probe; queue 244
+(#224 clock telemetry) overlaps ingress/transport/CE fixture/probe;
+queue 245 (#242 WSI) overlaps transport/CE fixture/production module/probe.
+Do not merge unaccepted candidates into this issue's publication scope.
+Once earlier jobs actually land, preserve each admitted event and
+poll-pipe disposition, the original timestamp provenance, and the
+sealed Delivery owner. In particular, #252's UL OFDMA correlation
+belongs inside the existing group/transport borrow, after
+packet.dispatch using T::as_ref and Event::from_inbound(event, group),
+before constructing Received and moving the original CPU owner. Keep its
+FnOnce clock callback and independent typed rejection handling. Update
+all direct ingress callers with the group and clock arguments rather than
+reintroducing separate event/packet callbacks. #224 offset/snapshot and
+#259 PPDU events must retain their original poll-pipe routing. Recheck
+the integrated fixtures rather than assuming a textually clean merge
+establishes behavioral compatibility.
