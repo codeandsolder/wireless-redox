@@ -298,3 +298,80 @@ transport. Shared-path handoff: issue comment 7587609603.
 Validation: 24/24 focused tests and strict Clippy using the pinned
 nightly and managed sccache; logs in
 /home/jan/build/wireless-redox/quality/calcache-20261210-1346/owner-{clippy,test}.log.
+
+## Physical WBE original request-52 response (2026-12-10, 15:07 Warsaw)
+
+The shared #259 observer (0c3dc5f0) and #224's exact-stock source
+variant were reused in an isolated experiment, not another production
+path. Only message selection was changed to 0x1c, with the original
+16-byte minimum, bounded buffer, physical binding checks and frozen
+capture receipt. Source SHA256:
+8f1eb9d3eaf78d5190c3f50f366ddb6121fa105ca3730aba7fdb47fd6ebd6296.
+It built using managed sccache and GCC 14.4 against the exact archived
+stock kernel at Acer
+/home/jan/build/wave7/rebase-20261127/edma-tx-ownership-20261130/linked,
+Module.symvers deb03395fd135a8bc0327ab85b73c9c7886a3a33fcb9fcaed51ac5530a20814b.
+Candidate digest eacb6d2e80c654a200dcabb21d289c5eb945142e67ae6f3a3877cb1453e23b20;
+verified interhost transfer. Fresh FIT, shape, all 27 export checks,
+exact deployed core module, live symbols and ftrace entry passed.
+Boot b916552d-0815-4b7b-b39b-0a49020f2117.
+The two firmware segment SHA256 values above were reverified on the
+same kernel boot under a separate read-only lease:
+IPQ5332/hw1.0/q6_fw1.b02 and QCN6432/hw1.0/q6_fw2.b02.
+
+Under lease.Pzy97S26, the initial attempt found both selectors zero
+after an intervening stock firmware reload; the observer was removed
+and original binding/configuration restoration confirmed. The successful
+attempt selected read-only statistic 52 (zero configuration words)
+on both MAC0 endpoints, then read each sequentially, recording request
+brackets, response bytes, immutable capture counts and restoration.
+Original debugfs text was empty in all four successful reads.
+Neither statistics reset nor RF configuration change was requested.
+Selector 52 remains selected on both endpoints because writing the
+reserved original selector zero is rejected. Observer unloaded;
+MLD retained its 2412/5975 MHz links. Wave7 lease released.
+
+The two capture streams each contain exactly two original HTT frames,
+with zero unknown, rejected, dropped or changed-binding records.
+Independent physical member binding distinguishes IPQ5332/QCN6432 even
+though both original stock cookies equal 0xf0f0f0f000000001 (pdev 1).
+Each frame is 1836 bytes with info0=0x1c, info1=0x071c0834:
+selector 52, status 0, terminal done, exact 1820-byte payload. Exactly
+one TLV header 0x007180c1 (tag 193, body length 1816). The four group
+counts are [0,8,0,1] and both populated names and type ordering agree
+with the recovered producer. The full-channel-switch types are
+0,1,4,5,16,21,23,25; DPD split type 14. Each active row has count 1,
+min/max/last/total equal, histogram interval 2000, one appropriate
+histogram bin and zero fault statistics. No clock unit is assigned.
+
+| Member | Full channel switch raw interval values (type order above) | DPD split raw |
+| --- | --- | ---: |
+| IPQ5332 | 1,3,1639,33450,372,11,17,4 | 26 |
+| QCN6432 | 2571,120451,4180,350224,672,861,23,17793 | 30 |
+
+Repeat 31 seconds later returned bit-identical original frames on
+both devices, with a different capture envelope timestamp. This
+establishes non-destructive repeated reads over this interval, not
+counter lifetime across restart or completion/cache-hit semantics.
+
+Capture envelope SHA256:
+- first fd28f697330e09e15ca6d91b910cd2e7157864eddffa18dcb33066f0fb86b6c2
+- repeat 7640950ec5a9e42daf386ebb2099a84f3eeae0205faec9d9ff23387ffc138981
+
+Exact original response fixture SHA256:
+- tests/support/calibration-wbe-ipq5332.bin:
+  3d801aebb455b7d93975c96102f72025d59c9ca1017edcaed91d558cd5d3f6d7
+- tests/support/calibration-wbe-qcn6432.bin:
+  bbb3e35b1d6c28c93012fb5617bf424315e23d8452d2c7856e51fe124a23439f
+
+The fixtures contain only original HTT calibration frames, no capture
+envelope or AP configuration. The native replay test exercises exact
+response association and decoded group/row/histogram values, including
+the identical-cookie different-physical-device case. The full
+original receipts, verified observer source, actual candidate, capture
+and restore logs, firmware digests and raw frame inspection are at
+/home/jan/build/wireless-redox/quality/physical-qualification-20261206/wave7-calcache-234-20261210.
+Shared observer handoff: #259 comment 7588713586; issue #234 physical
+receipt comment 7588718884. This qualifies the target producer ABI
+through the reference driver; actual native HTC/CE publication and
+channel-switch acceptance remain #355/#311-gated.
