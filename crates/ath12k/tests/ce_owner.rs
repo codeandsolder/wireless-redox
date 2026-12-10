@@ -1365,13 +1365,28 @@ fn wmi_init_timeout_faults_exact_published_ticket() -> Result<(), String> {
 }
 
 fn radio_initialized() -> Result<(Transport, Endpoint), String> {
+    radio_initialized_with_wsi(false)
+}
+
+fn radio_initialized_with_wsi(wsi: bool) -> Result<(Transport, Endpoint), String> {
+    use wireless_ath12k::{
+        ce_hw::Chip,
+        wmi_init::{Decap, MemoryProfile},
+    };
     let (mut transport, wmi) = htc_transport(PIPE.boot, HTC_PIPE.pipe)?;
-    let plan = wmi_fixture::live_plan(
-        &mut transport,
-        PIPE.boot,
-        wmi,
-        wireless_ath12k::wmi_init::MemoryProfile::Low256,
-    )?;
+    let plan = if wsi {
+        for event in wmi_fixture::discovery_events_with_pdev(1, 0)? {
+            check(transport.receive(PIPE.boot, 2, &wmi_fixture::htc_event(wmi, &event)?, None))?;
+        }
+        let service = [
+            3, 0, 0, 0, 20, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16, 0, 0, 0,
+        ];
+        check(transport.receive(PIPE.boot, 2, &wmi_fixture::htc_event(wmi, &service)?, None))?;
+        check(transport.wmi_plan(Chip::Qcn6432, MemoryProfile::Low256, Decap::NativeWifi))?
+            .ok_or("complete WSI discovery")?
+    } else {
+        wmi_fixture::live_plan(&mut transport, PIPE.boot, wmi, MemoryProfile::Low256)?
+    };
     let hardware = wmi_fixture::hardware(plan)?;
     let mut link_slots = [wireless_ath12k::rx_link::State::Vacant; 2];
     let idle = wmi_fixture::idle(&hardware, &mut link_slots)?;
@@ -3074,8 +3089,12 @@ fn reo_lookup_rejects_bad_extents_and_unexpected_hardware_disable() -> Result<()
 }
 
 fn vdev_runtime_unprogrammed() -> Result<(Transport, Endpoint), String> {
+    runtime_with_wsi(false)
+}
+
+fn runtime_with_wsi(wsi: bool) -> Result<(Transport, Endpoint), String> {
     use wireless_ath12k::dp_lmac::Plan;
-    let (mut transport, _) = radio_initialized()?;
+    let (mut transport, _) = radio_initialized_with_wsi(wsi)?;
     assert_eq!(
         transport.allocate_vdev(),
         Err(transport::Error::HttNotReady)
@@ -5142,3 +5161,92 @@ mod tx_bank_cases;
 
 #[path = "support/data_vdev.rs"]
 mod data_vdev_cases;
+
+#[test]
+fn wsi_load_is_committed_only_by_the_original_ce_publication() -> Result<(), String> {
+    use wireless_ath12k::{
+        platform_lifecycle::{Inventory, MAX_DEVICES},
+        wsi_load::{self, Load, Member, Owner, Profile},
+    };
+    with_peer_registry(|peers| {
+        let (mut transport, endpoint) = runtime_with_wsi(true)?;
+        let radio = transport.radio_ready().ok_or("radio")?.radio();
+        let caps = transport.phy_capabilities().ok_or("capabilities")?;
+        let mut boots = [None; MAX_DEVICES];
+        boots[0] = Some(radio.boot);
+        let mut owner = check(Owner::new(
+            NonZeroU64::MIN,
+            check(Inventory::new(&boots))?,
+            &[Member {
+                boot: radio.boot,
+                radios: &[radio],
+                services: &caps.services,
+                profile: Profile::Wbe14,
+            }],
+        ))?;
+        check(owner.observe(NonZeroU64::MIN, peers, &[]))?;
+        let stale = check(transport.prepare_wsi_load(&mut owner))?.ok_or("stale frame")?;
+        let ticket = stale.ticket();
+        let mut pending = [vdev_packet(stale, 1)?];
+        let backend = Backend::default();
+        let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+        let mut tx = check(Tx::new(&mut Some((
+            initialize(HTC_PIPE)?.tx.ok_or("source")?,
+            backend.clone(),
+            &mut slots,
+        ))))?;
+        assert!(
+            tx.submit_htc(HTC_PIPE, &mut transport, &mut pending, None)
+                .is_err()
+        );
+        assert_eq!(owner.submitted(radio), None);
+        let revision = NonZeroU64::new(2).ok_or("revision")?;
+        check(owner.observe(revision, peers, &[]))?;
+        assert!(
+            transport
+                .publish_wsi_load(&mut owner, ticket, |_| ())
+                .is_err()
+        );
+        let stale = pending[0].take().ok_or("retained frame")?;
+        check(transport.cancel(stale.reservation, None))?;
+        check(owner.finish(ticket, wsi_load::Outcome::NotSubmitted))?;
+        let frame = check(transport.prepare_wsi_load(&mut owner))?.ok_or("new frame")?;
+        let ticket = frame.ticket();
+        assert_eq!(
+            &frame.bytes()[8..],
+            &[
+                0x51, 0x40, 0, 0, 0x0c, 0, 0xb1, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+            ]
+        );
+        assert!(transport.prepare(endpoint, &frame.bytes()[8..]).is_err());
+        let mut pending = [vdev_packet(frame, 2)?];
+        backend.fail(true);
+        assert_eq!(
+            check(
+                transport.publish_wsi_load(&mut owner, ticket, |transport| tx.submit_htc(
+                    HTC_PIPE,
+                    transport,
+                    &mut pending,
+                    None
+                ))
+            )?,
+            Err(IoError::Io("write")),
+        );
+        assert_eq!(owner.submitted(radio), None);
+        assert!(pending[0].is_some());
+        backend.fail(false);
+        assert_eq!(
+            check(check(transport.publish_wsi_load(
+                &mut owner,
+                ticket,
+                |transport| tx.submit_htc(HTC_PIPE, transport, &mut pending, None)
+            ))?)?,
+            1
+        );
+        assert_eq!(owner.submitted(radio), Some(Load::default()));
+        assert_eq!(owner.submitted_revision(), Some(revision));
+        assert!(pending[0].is_none());
+        assert!(check(transport.prepare_wsi_load(&mut owner))?.is_none());
+        Ok(())
+    })
+}

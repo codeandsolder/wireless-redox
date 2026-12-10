@@ -14,7 +14,7 @@ use crate::{
     qmi_wlan::{Configuration, Route, RouteError},
     regulatory, regulatory_policy, scan, spatial_reuse_control as sr_control, vdev, wmi,
     wmi_calibration, wmi_dfs, wmi_init, wmi_key, wmi_mgmt, wmi_peer, wmi_regulatory, wmi_startup,
-    wmi_vdev,
+    wmi_vdev, wsi_load,
 };
 use core::num::{NonZeroU16, NonZeroU64};
 use wireless_mac80211::rx_security::Keys;
@@ -61,6 +61,8 @@ pub enum Error {
     Peer(peer::Error),
     /// Spatial-reuse publication or authorization was rejected.
     SpatialReuse(sr_control::Error),
+    /// Original WSI topology publication was rejected.
+    WsiLoad(wsi_load::Error),
     /// The operation requires the shared group peer registry.
     PeerRegistryRequired,
     /// Dependent peer ownership prevents the requested interface operation.
@@ -375,6 +377,8 @@ impl<T: Copy> ScratchFrame<T> {
 
 /// Encoded spatial-reuse command and optional original update-stage identity.
 pub type SpatialReuseFrame = CommandFrame<36, Option<sr_control::StageTicket>>;
+/// Exact absolute WSI topology-load publication.
+pub type WsiLoadFrame = CommandFrame<{ wsi_load::BYTES + 8 }, wsi_load::Ticket>;
 /// Encoded regulatory scan-list or hardware scan-start command.
 pub type ScanFrame<T = ControlTicket> = ScratchFrame<T>;
 /// Encoded key command; the caller must erase its original sensitive scratch.
@@ -420,6 +424,7 @@ pub(crate) struct Publication {
     key: Option<wmi_key::Ticket>,
     vdevs: vdev::Publications,
     capture_invalidated: bool,
+    wsi_load: Option<wsi_load::Ticket>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -437,6 +442,7 @@ enum Purpose {
         management_drain: bool,
     },
     Peer(peer::Ticket),
+    WsiLoad(wsi_load::Ticket),
     SpatialReuse {
         vdev_revision: u64,
         rf: bool,
@@ -479,6 +485,15 @@ impl Reservation {
                 management_drain: true,
                 ..
             } => Some(ticket.target()),
+            _ => None,
+        }
+    }
+
+    /// Exact WSI owner reservation carried by this original mapped command.
+    #[must_use = "retire the original topology reservation with the transport"]
+    pub const fn wsi_load_ticket(&self) -> Option<wsi_load::Ticket> {
+        match self.purpose {
+            Purpose::WsiLoad(ticket) => Some(ticket),
             _ => None,
         }
     }
@@ -800,6 +815,7 @@ pub struct Transport {
     scan: Option<scan::Lane>,
     key_lane: Option<wmi_key::Lane>,
     key_peer: Option<peer::Resolved>,
+    wsi_publication: Option<(wsi_load::Ticket, bool)>,
 }
 
 /// Preallocated, one-shot storage for one device boot's HTC transport.
@@ -852,6 +868,7 @@ impl TransportSlot {
             scan: None,
             key_lane: None,
             key_peer: None,
+            wsi_publication: None,
             regulatory: regulatory::Owner::new(BootIdentity {
                 device: NonZeroU64::MIN,
                 generation: NonZeroU64::MIN,
@@ -2153,6 +2170,75 @@ impl Transport {
         })
     }
 
+    /// Reserve the original radio's dirty WSI topology snapshot and HTC
+    /// credits together. A failed transport reservation rolls back only the
+    /// new unpublished topology ticket.
+    ///
+    /// # Errors
+    /// Unready radio, absent service, stale owner or insufficient credits.
+    pub fn prepare_wsi_load(
+        &mut self,
+        owner: &mut wsi_load::Owner,
+    ) -> Result<Option<WsiLoadFrame>, Error> {
+        let ready = self.runtime_radio()?;
+        let caps = self.phy_capabilities().ok_or(Error::RadioNotReady)?;
+        if !caps.services.contains(wsi_load::SERVICE) {
+            return Err(Error::WsiLoad(wsi_load::Error::Unsupported));
+        }
+        let endpoint = ready.plan().endpoint();
+        let max_message = self
+            .binding(endpoint)
+            .ok_or(Error::UnboundEndpoint)?
+            .max_message;
+        let mut frame = [0; wsi_load::BYTES + 8];
+        let Some(ticket) = owner
+            .prepare(ready.radio(), usize::from(max_message), &mut frame[8..])
+            .map_err(Error::WsiLoad)?
+        else {
+            return Ok(None);
+        };
+        let mut reservation = match self.reserve(endpoint, wsi_load::BYTES) {
+            Ok(reservation) => reservation,
+            Err(error) => {
+                owner
+                    .finish(ticket, wsi_load::Outcome::NotSubmitted)
+                    .map_err(Error::WsiLoad)?;
+                return Err(error);
+            }
+        };
+        reservation.purpose = Purpose::WsiLoad(ticket);
+        frame[..8].copy_from_slice(&reservation.header.to_wire());
+        Ok(Some(CommandFrame {
+            frame,
+            reservation,
+            ticket,
+        }))
+    }
+
+    /// Hold the original topology authorization through the real CE
+    /// transaction. Only the CE batch commit can advance submitted state;
+    /// a failed descriptor write or a full ring retains both reservations.
+    ///
+    /// # Errors
+    /// Foreign radio, stale topology or concurrent publication.
+    pub fn publish_wsi_load<R>(
+        &mut self,
+        owner: &mut wsi_load::Owner,
+        ticket: wsi_load::Ticket,
+        submit: impl FnOnce(&mut Self) -> R,
+    ) -> Result<R, Error> {
+        if self.wsi_publication.is_some() || self.runtime_radio()?.radio() != ticket.radio {
+            return Err(Error::InvalidReservation);
+        }
+        let publication = owner.publication(ticket).map_err(Error::WsiLoad)?;
+        self.wsi_publication = Some((ticket, false));
+        let result = submit(self);
+        if self.wsi_publication.take() == Some((ticket, true)) {
+            publication.commit();
+        }
+        Ok(result)
+    }
+
     fn check_peer_drain(
         peers: Option<&peer::Registry<'_>>,
         target: VifTarget,
@@ -2685,6 +2771,7 @@ impl Transport {
                     || wmi_peer::is_command(id)
                     || wmi_regulatory::is_command(id)
                     || wmi_dfs::is_command(id)
+                    || Some(id) == wmi::MessageId::new(wsi_load::COMMAND)
                     || sr_control::owns_command(payload)
                     || matches!(
                         id,
@@ -2780,6 +2867,11 @@ impl Transport {
                     _ => return Err(Error::InvalidReservation),
                 }
                 Ok(Some(command))
+            }
+            (Lane::Running, Purpose::WsiLoad(ticket))
+                if self.wsi_publication == Some((ticket, false)) =>
+            {
+                Ok(None)
             }
             (Lane::Running, Purpose::Monitor(ticket)) => {
                 let command = self.monitor_command(ticket)?;
@@ -2892,7 +2984,8 @@ impl Transport {
                 | Purpose::Management(_)
                 | Purpose::Vdev { .. }
                 | Purpose::Peer(_)
-                | Purpose::SpatialReuse { .. },
+                | Purpose::SpatialReuse { .. }
+                | Purpose::WsiLoad(_),
             ) => Ok(None),
             _ => Err(Error::ControlState),
         }
@@ -2953,7 +3046,8 @@ impl Transport {
             | Purpose::Key(_)
             | Purpose::Management(_)
             | Purpose::Peer(_)
-            | Purpose::SpatialReuse { .. } => None,
+            | Purpose::SpatialReuse { .. }
+            | Purpose::WsiLoad(_) => None,
         };
         let state = self.state_mut(reservation.header.endpoint);
         if state.binding.is_none() || reservation.credits > state.reserved {
@@ -3073,6 +3167,12 @@ impl Transport {
                 .validate_publication(ticket, &mut publication.vdevs)?;
             publication.capture_invalidated |= self.capture_owner(ticket.target());
         }
+        if let Some(ticket) = reservation.wsi_load_ticket() {
+            if publication.wsi_load.is_some() {
+                return Err(Error::InvalidReservation);
+            }
+            publication.wsi_load = Some(ticket);
+        }
         *total = next;
         if let Some(command) = command {
             publication.command = Some(ValidatedCommand(command));
@@ -3097,6 +3197,9 @@ impl Transport {
         if let Some(ticket) = publication.key {
             self.retire_key(ticket, Retirement::Published);
         }
+        if let Some(ticket) = publication.wsi_load {
+            self.wsi_publication = Some((ticket, true));
+        }
     }
 
     /// Consume the reservation after successful CE publication. Do not
@@ -3109,7 +3212,7 @@ impl Transport {
         reservation: Reservation,
         peers: Option<&mut peer::Registry<'_>>,
     ) -> Result<(), RetirementError> {
-        if reservation.management_identity().is_some() {
+        if reservation.management_identity().is_some() || reservation.wsi_load_ticket().is_some() {
             return Err(RetirementError {
                 reason: Error::InvalidReservation,
                 reservation,

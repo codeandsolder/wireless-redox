@@ -23,7 +23,7 @@ use wireless_ath12k::{
     htc_ingress::{self, Event, Ingress},
     htt, key_program, mgmt_tx, peer, qmi_session, regulatory, regulatory_policy, ring_io, scan,
     transport::{self, BootIdentity, ControlTicket, Reservation, RetirementError, VifTarget},
-    vdev, wmi_key, wmi_regulatory, wmi_vdev,
+    vdev, wmi_key, wmi_regulatory, wmi_vdev, wsi_load,
 };
 
 use super::{
@@ -129,6 +129,7 @@ pub(crate) enum Ticket {
     Key(wmi_key::Ticket),
     Vdev(vdev::Ticket),
     Peer(peer::Ticket),
+    WsiLoad(wsi_load::Ticket),
 }
 
 /// A unique mapped but unpublished HTC packet, with the original credit
@@ -1245,6 +1246,89 @@ impl<P: Protocol> Controller<P> {
         let reservation = frame.into_reservation();
         let mapped = self.map_parts(&reservation.header().to_wire(), &scratch[..bytes]);
         self.finish_mapping(pipe, Some(Ticket::Peer(ticket)), reservation, mapped)
+    }
+
+    /// Prepare one absolute topology snapshot on its acknowledged radio.
+    /// The caller serializes the original group topology owner.
+    pub(crate) fn prepare_wsi_load(
+        &self,
+        owner: &mut wsi_load::Owner,
+    ) -> core::result::Result<Option<Pending>, PrepareError> {
+        let (pipe, frame) = {
+            let mut ingress = self.shared.ingress.lock();
+            self.admission()?;
+            let transport = ingress.transport_mut()?;
+            let ready = transport.radio_ready().ok_or(transport::Error::RadioNotReady)?;
+            let pipe = transport.binding(ready.plan().endpoint())
+                .ok_or(transport::Error::UnboundEndpoint)?.tx_pipe;
+            let Some(frame) = transport.prepare_wsi_load(owner)? else {
+                return Ok(None);
+            };
+            (pipe, frame)
+        };
+        let ticket = frame.ticket();
+        let mapped = self.map(frame.bytes());
+        let result = self.finish_mapping(
+            pipe, Some(Ticket::WsiLoad(ticket)), frame.into_reservation(), mapped,
+        );
+        if matches!(&result, Err(PrepareError::Mapping { retirement: None, .. })) {
+            owner.finish(ticket, wsi_load::Outcome::NotSubmitted)
+                .map_err(transport::Error::WsiLoad)?;
+        }
+        result.map(Some)
+    }
+
+    /// Publish under the original group owner's exclusive authority.
+    /// Descriptor failure leaves the mapped packet and ticket available.
+    pub(crate) fn publish_wsi_load(
+        &self,
+        hif: &Hif<Self>,
+        pending: &mut Pending,
+        owner: &mut wsi_load::Owner,
+    ) -> core::result::Result<bool, PublishError> {
+        if pending.identity.boot != self.shared.boot {
+            return Err(PublishError::WrongBoot);
+        }
+        if pending.send.is_none() {
+            return Err(PublishError::AlreadyPublished);
+        }
+        let Some(Ticket::WsiLoad(ticket)) = pending.ticket() else {
+            return Err(PublishError::Ingress(htc_ingress::Error::Transport(
+                transport::Error::InvalidReservation,
+            )));
+        };
+        self.shared.peers.with_peers(|peers| {
+            let mut ingress = self.shared.ingress.lock();
+            self.admission().map_err(PublishError::Ingress)?;
+            let transport = ingress.transport_mut().map_err(PublishError::Ingress)?;
+            transport.publish_wsi_load(owner, ticket, |transport| {
+                hif.submit(
+                    pending.identity,
+                    transport,
+                    core::slice::from_mut(&mut pending.send),
+                    peers,
+                ).map(|count| count != 0).map_err(PublishError::Ring)
+            }).map_err(|error| PublishError::Ingress(htc_ingress::Error::Transport(error)))?
+        })
+    }
+
+    /// Cancel an unpublished snapshot even after its revision is replaced.
+    pub(crate) fn cancel_wsi_load(
+        &self,
+        pending: &mut Pending,
+        owner: &mut wsi_load::Owner,
+    ) -> core::result::Result<(), PublishError> {
+        let Some(Ticket::WsiLoad(ticket)) = pending.ticket() else {
+            return Err(PublishError::Ingress(htc_ingress::Error::Transport(
+                transport::Error::InvalidReservation,
+            )));
+        };
+        let error = |reason| PublishError::Ingress(htc_ingress::Error::Transport(
+            transport::Error::WsiLoad(reason),
+        ));
+        owner.validate_pending(ticket).map_err(error)?;
+        self.cancel(pending)?;
+        owner.finish(ticket, wsi_load::Outcome::NotSubmitted).map_err(error)
     }
 
     /// Reserve service credits and map the full encoded HTC frame outside

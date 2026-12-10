@@ -355,6 +355,20 @@ struct RadioState {
     pending: Option<Ticket>,
 }
 
+/// Exclusively validated original radio reservation. Only the CE
+/// transaction commits it; dropping it preserves the pending operation.
+pub(crate) struct Publication<'a> {
+    state: &'a mut RadioState,
+    ticket: Ticket,
+}
+
+impl Publication<'_> {
+    pub(crate) fn commit(self) {
+        self.state.pending = None;
+        self.state.submitted = Some(self.ticket.load);
+    }
+}
+
 /// One group-wide owner for topology projections and per-radio commands.
 ///
 /// The caller serializes with the existing topology/primary ownership and
@@ -550,10 +564,7 @@ impl Owner {
     /// # Errors
     /// Closed/blocked authority, superseded revision or invalid ticket.
     pub fn validate(&self, ticket: Ticket) -> Result<(), Error> {
-        let state = &self.states[self.topology.radio_index(ticket.radio)?];
-        if state.pending != Some(ticket) {
-            return Err(Error::Identity);
-        }
+        self.validate_pending(ticket)?;
         if self.closed
             || self.block_depth != 0
             || self
@@ -563,6 +574,28 @@ impl Owner {
             return Err(Error::Busy);
         }
         Ok(())
+    }
+
+    /// Check the exact outstanding reservation, even when its revision
+    /// was superseded or admission closed.
+    ///
+    /// # Errors
+    /// Foreign or already settled ticket.
+    pub fn validate_pending(&self, ticket: Ticket) -> Result<(), Error> {
+        let state = &self.states[self.topology.radio_index(ticket.radio)?];
+        if state.pending != Some(ticket) {
+            return Err(Error::Identity);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn publication(&mut self, ticket: Ticket) -> Result<Publication<'_>, Error> {
+        self.validate(ticket)?;
+        let index = self.topology.radio_index(ticket.radio)?;
+        Ok(Publication {
+            state: &mut self.states[index],
+            ticket,
+        })
     }
 
     /// Settle the original reservation after actual transport publication.

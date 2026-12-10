@@ -756,6 +756,25 @@ mod startup_codegen {
     type Owner = hif_start::Owner<ProbeProtocol>;
     type Controller = htc::Controller<ProbeProtocol>;
     #[used]
+    static WSI_PREPARE: fn(
+        &Controller,
+        &mut wireless_ath12k::wsi_load::Owner,
+    ) -> core::result::Result<Option<htc::Pending>, htc::PrepareError> =
+        Controller::prepare_wsi_load;
+    #[used]
+    static WSI_PUBLISH: fn(
+        &Controller,
+        &super::service::Hif<Controller>,
+        &mut htc::Pending,
+        &mut wireless_ath12k::wsi_load::Owner,
+    ) -> core::result::Result<bool, htc::PublishError> = Controller::publish_wsi_load;
+    #[used]
+    static WSI_CANCEL: fn(
+        &Controller,
+        &mut htc::Pending,
+        &mut wireless_ath12k::wsi_load::Owner,
+    ) -> core::result::Result<(), htc::PublishError> = Controller::cancel_wsi_load;
+    #[used]
     static BEACON_PREPARE: fn(
         &Controller,
         wireless_ath12k::wmi_beacon::Template<'_>,
