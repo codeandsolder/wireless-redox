@@ -6,6 +6,8 @@
 //! an independently identified firmware image and validated capture decoder.
 //! Neither source is an authorization to skip calibration or transmit.
 
+pub mod latency;
+
 use core::num::NonZeroU64;
 
 use crate::{

@@ -89,3 +89,67 @@ pairs. b00fcbc8 calls b031e560; b031e574 reads c31:30 directly if the
 clock is available (otherwise the routine returns zero). This supports
 retaining original raw timing words, not assigning a microsecond unit or
 treating a zero clock reading as elapsed-time evidence.
+
+## Exact target calibration latency telemetry: HTT request 52, tag 193
+
+The earlier stock host's tag 168 is a distinct legacy calibration profile
+layout. It is not the tag emitted by the four target firmware producers.
+Read the exact ELF dispatch tables (index = request minus one); entry 51
+points to the following producer chain:
+
+| Firmware | Dispatch table | Entry 51 | Wrapper | Allocator/header path | Builder |
+|---|---:|---:|---:|---:|---:|
+| Stock PD1 | b0427780 | b0177d20 | b0142b1c | b0142adc | b023cfbc |
+| Stock PD2 | d048a8a8 | d0197e94 | d016276c | d016272c | d025f53c |
+| WBE PD1 | b043a2cc | b017dbec | b01479a8 | b0147968 | b024cd04 |
+| WBE PD2 | d049d014 | d0198c9c | d0162668 | d0162628 | d026a69c |
+
+All four allocate 0x71c bytes and set TLV word 0x007180c1 (tag 193,
+body 1816 bytes). The producer builders use the same structure:
+two unqualified words, four counts at offset 12, four 32-byte names at
+offset 28, four groups of eight 52-byte rows at offset 156 (offsets
+include TLV header). Each group scans 26 possible calibration types in
+ascending order and copies at most eight enabled records. There is no
+claim that the other eighteen types are inactive merely because they are
+not represented. Only populated group names and active rows are decoded.
+
+Independently read name-pointer tables b045f5a8, d04c7f70, b0476c88,
+d04de678 from the respective exact ELF images: all contain
+COLD_BOOT_CAL, FULL_CHAN_SWITCH, SCAN_CHAN_SWITCH, DPD_SPLIT_CAL.
+
+The stock PD1 builder b023d034–b023d0a0 emits the count and interval
+statistics from source offsets 4–24, three histogram words from offsets
+28–36, then last/accumulated/maximum fault statistics from 40/44/48,
+and raw calibration type at output offset 48. Source b0236900–b02369e0
+increments count before running the calibration, updates raw min/max,
+last and sum afterward, and increments one of three bins with thresholds
+interval and twice interval. The timer at b031e528 reads c31:30 then
+calls an indirect conversion routine (offset 0x30); conversion units
+and counter resets remain unqualified. A zero is not success, a count
+is not necessarily a completed operation, and no timing/coherence or
+cache-validity guarantee follows from these statistics.
+
+The stock 067 host `htt_htt_stats_print_tag` dispatch bound is 192.
+The userspace libwlanfw_htt.so dispatch is likewise bounded at 192;
+SHA-256 27ea4b459d1b0a66e01fd6a211c83a05309836cc4c44dad2ab2948dd198648e5
+(identical archived 006/055/067 binaries). Therefore the standard stock
+printers cannot display actual tag 193. This is a producer/consumer ABI
+mismatch, not evidence that the hardware fails to collect the data.
+
+Stock transport: `dp_h2t_ext_stats_msg_send` 583f4 allocates a 32-byte
+payload, 5846c/58474 encode selector in bits 16–23 and HTT command 0x10,
+with a physical-device selection mask in bits 8–15. The debugfs caller
+a35ac–a35d8 passes four zero configuration words. The response handler
+58f38–58f98 strips a 16-byte header and sends the raw payload to
+`htt_stats_msg_receive`, with length bounded by 2048 bytes including
+header. The receive callback be444–be490 extracts the original 12-bit
+tag and body length, and calls the text printer even for unrecognized
+tags; it also reassembles TLVs spanning receive buffers. A raw capture
+at that boundary, or the stock vendor event path, is needed for physical
+qualification, not formatted debugfs text.
+
+The native borrowed decoder is intentionally restricted to the four
+digest-qualified producer images. It verifies tag, exact extent,
+populated group names, active row counts, type bounds and ordering,
+preserves original raw bytes, and never treats unused slots as readings.
+No new RF commands, calibration skip or transmit authorization.
