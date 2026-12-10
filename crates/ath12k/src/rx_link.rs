@@ -12,6 +12,7 @@ use core::num::{NonZeroU16, NonZeroU64};
 use crate::{
     cookie::Cookie,
     cookie_pool::Identity,
+    htt::umac_recovery::{Stage, StagePermit},
     ring_io::Words,
     rx_route::Origin,
     rx_wire::{self, BufferAddress, Msdu, ReoDestination},
@@ -53,6 +54,8 @@ pub enum Error {
     AlreadyClaimed,
     /// Link claim no longer matches the original slot allocation.
     StaleClaim,
+    /// The original paired post-reset-start authority does not cover the claim.
+    WrongRecovery,
     /// Host claim serial cannot advance without reuse.
     SerialExhausted,
     /// Link descriptor bytes are incomplete.
@@ -374,6 +377,21 @@ impl Claim {
     }
 }
 
+/// Exact old claim reclaimed into its original bank before reconstruction.
+/// Only the actual bank owner can issue this receipt.
+#[derive(Debug, Eq, PartialEq)]
+pub struct Reclaimed {
+    origin: Origin,
+    address: BufferAddress,
+    serial: NonZeroU64,
+}
+
+impl Reclaimed {
+    pub(crate) fn matches(&self, claim: &Claim) -> bool {
+        self.origin == claim.origin && self.address == claim.address && self.serial == claim.serial
+    }
+}
+
 /// Action requested in the SW2WBM link return command.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Action {
@@ -396,6 +414,12 @@ impl ReturnRequest {
     #[must_use = "publish the link return on its originating device"]
     pub const fn origin(&self) -> Origin {
         self.claim.origin()
+    }
+
+    /// Original claim for reconciliation before the idle list is rebuilt.
+    #[must_use = "reconcile the original bank and claim serial"]
+    pub const fn claim(&self) -> &Claim {
+        &self.claim
     }
 
     /// Exact coherent buffer address retained across a retry.
@@ -567,6 +591,36 @@ impl<S: StateStorage> Pool<S> {
             return Err(Error::StaleClaim);
         }
         Ok(index)
+    }
+
+    /// Return one exact host-held link to the original bank inventory
+    /// without writing a return ring. The upcoming idle-list rebuild
+    /// will publish this slot once, preserving the allocation and serial.
+    ///
+    /// The adapter must first establish paired producer exclusion and
+    /// reconcile all old packet references, before rebuilding the list.
+    /// The original claim must be consumed against the returned receipt.
+    ///
+    /// # Errors
+    /// Wrong recovery stage, boot, bank, address or stale claim serial.
+    pub fn reclaim_for_recovery(
+        &mut self,
+        permit: &StagePermit,
+        claim: &Claim,
+    ) -> Result<Reclaimed, Error> {
+        let member = permit.setup().boot();
+        if permit.stage() != Stage::PostResetStart
+            || (member != claim.producer && member != claim.origin.boot)
+        {
+            return Err(Error::WrongRecovery);
+        }
+        let index = self.check_claim(claim)?;
+        self.slots.as_mut()[index] = State::Device;
+        Ok(Reclaimed {
+            origin: claim.origin,
+            address: claim.address,
+            serial: claim.serial,
+        })
     }
 
     fn validate(&self, request: &ReturnRequest) -> Result<usize, Error> {
@@ -799,6 +853,17 @@ pub enum ChainError {
     Packet(crate::rx_owner::Error),
 }
 
+/// A retained exception traversal could not be reconciled.
+#[derive(Debug, Eq, PartialEq)]
+pub enum RecoveryError<E> {
+    /// Original scratch ownership was inconsistent.
+    Storage,
+    /// Reclaim receipt did not match the retained link identity.
+    Identity,
+    /// Reclaiming the current exact link claim failed.
+    Claim(E),
+}
+
 /// Failure during one bounded chain traversal step.
 #[derive(Debug)]
 pub enum StepError<E> {
@@ -926,6 +991,60 @@ impl<S: ChainStorage> Chain<S> {
             return Err(ChainError::NotReady);
         }
         let chain = input.take().ok_or(ChainError::NotReady)?;
+        *output = Some(chain.held);
+        Ok(())
+    }
+
+    /// Abort the original exception traversal before rebuilding the
+    /// idle list. Reclaim every held link, including a claim whose
+    /// descriptor read failed. The original scratch allocation is
+    /// returned to its vacant slot only after all claims have joined.
+    ///
+    /// Both members' producers must be excluded and all old packet owners
+    /// reconciled. The callback returns the original bank's exact reclaim
+    /// receipt without publishing a ring entry.
+    ///
+    /// # Errors
+    /// Inconsistent scratch ownership or a failed claim reclaim. The
+    /// failed and later claims remain in the original chain; a successful
+    /// prefix is consumed exactly once.
+    pub fn reconcile_for_recovery<E>(
+        input: &mut Option<Self>,
+        output: &mut Option<S>,
+        mut reclaim: impl FnMut(&Claim) -> Result<Reclaimed, E>,
+    ) -> Result<(), RecoveryError<E>> {
+        let Some(chain) = input.as_mut() else {
+            return if output
+                .as_ref()
+                .is_some_and(|storage| storage.as_ref().iter().all(Option::is_none))
+            {
+                Ok(())
+            } else {
+                Err(RecoveryError::Storage)
+            };
+        };
+        if output.is_some() {
+            return Err(RecoveryError::Storage);
+        }
+        for slot in &mut chain.held.as_mut()[..chain.count] {
+            if let Some(held) = slot.as_ref() {
+                let receipt = reclaim(&held.claim).map_err(RecoveryError::Claim)?;
+                if !receipt.matches(&held.claim) {
+                    return Err(RecoveryError::Identity);
+                }
+                *slot = None;
+            }
+        }
+        if let Some(Pending::Read(claim)) = chain.pending.as_ref() {
+            let receipt = reclaim(claim).map_err(RecoveryError::Claim)?;
+            if !receipt.matches(claim) {
+                return Err(RecoveryError::Identity);
+            }
+        }
+        // An unclaimed arrival is not a host-owned link. Its old
+        // device-owned slot is covered by the original bank rebuild.
+        chain.pending = None;
+        let chain = input.take().ok_or(RecoveryError::Storage)?;
         *output = Some(chain.held);
         Ok(())
     }

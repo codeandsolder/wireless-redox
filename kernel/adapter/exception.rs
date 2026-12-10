@@ -240,6 +240,35 @@ impl Handler {
         // They are dropped with this retired Handler, never re-published.
     }
 
+    /// Join the original partial traversal and return queue before
+    /// rebuilding the retained coherent banks. Preserve the reusable
+    /// traversal scratch and dispose only already-transferred RX pages.
+    ///
+    /// # Safety
+    /// Both members' producers are excluded, old packet references are
+    /// reconciled, and reclaim joins the exact original bank claim
+    /// without publication.
+    pub(crate) unsafe fn reconcile_for_recovery(
+        &mut self,
+        mut reclaim: impl FnMut(&rx_link::Claim) -> Result<rx_link::Reclaimed>,
+    ) -> Result {
+        fn recovery_error(error: rx_link::RecoveryError<Error>) -> Error {
+            match error {
+                rx_link::RecoveryError::Storage | rx_link::RecoveryError::Identity => EINVAL,
+                rx_link::RecoveryError::Claim(error) => error,
+            }
+        }
+        self.returns
+            .reconcile_for_recovery(&mut reclaim)
+            .map_err(recovery_error)?;
+        Chain::reconcile_for_recovery(&mut self.chain, &mut self.spare, reclaim)
+            .map_err(recovery_error)?;
+        self.packets.as_mut_slice().fill_with(|| None);
+        self.phase = Phase::Reading;
+        self.growth = None;
+        Ok(())
+    }
+
     fn fail<T>(&mut self) -> Result<T> {
         self.phase = Phase::Faulted;
         Err(EIO)

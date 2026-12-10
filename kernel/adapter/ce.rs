@@ -1774,6 +1774,22 @@ impl IdleBanks {
         self.initialized.retire(proof).map_err(|_| EINVAL)
     }
 
+    /// Reclaim an exact old host-held link without touching descriptors.
+    ///
+    /// # Safety
+    /// Both group producers are excluded, old packet references joined,
+    /// and the original idle-list rebuild has not started.
+    pub(crate) unsafe fn reclaim_for_recovery(
+        &mut self,
+        permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+        claim: &wireless_ath12k::rx_link::Claim,
+    ) -> Result<wireless_ath12k::rx_link::Reclaimed> {
+        let cookie = wireless_ath12k::rx_link::LinkCookie::decode(claim.address().cookie)
+            .map_err(|_| EINVAL)?;
+        let (pool, _memory) = self.bank(cookie.bank())?;
+        pool.reclaim_for_recovery(permit, claim).map_err(|_| EINVAL)
+    }
+
     /// Bind one bank to its original coherent allocation, alongside its
     /// exclusive ownership state. Neither can be rebound independently.
     pub(crate) fn bank(
