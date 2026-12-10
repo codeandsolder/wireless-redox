@@ -893,7 +893,7 @@ fn txs_receipt_from_pool(
     let ticket = check(pool.reserve())?;
     check(pool.publish(ticket))?;
     let mut raw = [0; 12];
-    raw[0] = (u32::from(format) << 23) | (u32::from(tid) << 26) | rate;
+    raw[0] = (u32::from(format) << 23) | (u32::from(tid) << 26) | (1 << 15) | rate;
     raw[2] = (u32::from(station.wlan) << 16) | (u32::from(radio) << 28);
     raw[3] = u32::from(ticket.pid()) << 24;
     raw[5] = 0xc200_0000; // final QoS packet, raw count 1

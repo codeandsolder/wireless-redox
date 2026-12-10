@@ -176,7 +176,7 @@ fn every_status_indicator_is_independent_and_unsupported_formats_stay_raw() -> R
     }
     for format in 0..=3 {
         let mut raw = AGGREGATE;
-        raw[0] = format << 23;
+        raw[0] = (format << 23) | (1 << 15);
         let status = Status::decode(raw);
         assert_eq!(status.telemetry().is_some(), format <= 1);
         assert_eq!(status.host_report(), format <= 1);
@@ -192,6 +192,7 @@ fn complete(raw: [u32; 12], report_first: bool) -> Result<Completion<u32>, Strin
     let mut pool = pool()?;
     let ticket = check(pool.reserve())?;
     let mut raw = raw;
+    raw[0] |= 1 << 15;
     raw[2] = (raw[2] & 0xf000_ffff) | 0x0012_0000;
     raw[3] = (raw[3] & 0x00ff_ffff) | (u32::from(ticket.pid()) << 24);
     let status = Status::decode(raw);
@@ -750,7 +751,7 @@ fn raw_identity_conflicts_cannot_retire_a_live_pid() -> Result<(), String> {
     let ticket = check(pool.reserve())?;
     check(pool.publish(ticket))?;
     let mut raw = PACKET;
-    raw[0] = 0;
+    raw[0] = 1 << 15;
     raw[2] = 0x0012_0000;
     raw[3] = u32::from(ticket.pid()) << 24;
     let valid = Status::decode(raw);
@@ -872,6 +873,65 @@ fn host_clock_regression_does_not_discard_owner_or_invent_latency() -> Result<()
             assert_eq!(matched.timing().separation_ms(), later.checked_sub(100));
             assert_eq!(pool.available(), 1);
             assert_eq!(pool.report(EPOCH, report, 1000), Observation::Unknown);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn firmware_only_reports_cannot_consume_live_or_quarantined_host_pids() -> Result<(), String> {
+    for format in 0..=1 {
+        for retirement_first in [false, true] {
+            let mut pool = pool()?;
+            let ticket = check(pool.reserve())?;
+            check(pool.publish(ticket))?;
+            let mut raw = PACKET;
+            raw[0] = format << 23;
+            raw[2] = 0x0012_0000;
+            raw[3] = u32::from(ticket.pid()) << 24;
+            if retirement_first {
+                assert_eq!(check(pool.retire(ticket, 17, 1))?, None);
+            }
+            for route in [0, 1 << 14] {
+                raw[0] = (format << 23) | route;
+                let report = Status::decode(raw);
+                assert!(report.telemetry().is_some());
+                assert!(!report.host_report());
+                assert_eq!(report.acknowledged(), None);
+                assert_eq!(pool.report(EPOCH, report, 2), Observation::Unknown);
+            }
+            raw[0] |= 1 << 15;
+            let report = Status::decode(raw);
+            assert!(report.host_report());
+            let completion = if retirement_first {
+                let Observation::Complete(completion) = pool.report(EPOCH, report, 3) else {
+                    return Err("missing original owner".into());
+                };
+                completion
+            } else {
+                assert_eq!(pool.report(EPOCH, report, 3), Observation::Stored);
+                check(pool.retire(ticket, 17, 4))?.ok_or("missing original owner")?
+            };
+            assert_eq!(completion.receipt().ticket(), ticket);
+            assert_eq!(*completion.owner(), 17);
+
+            let ticket = check(pool.reserve())?;
+            check(pool.publish(ticket))?;
+            assert_eq!(check(pool.retire(ticket, 18, 10))?, None);
+            assert!(pool.expire_one(260).is_some());
+            raw[3] = u32::from(ticket.pid()) << 24;
+            raw[0] &= !(1 << 15);
+            assert_eq!(
+                pool.report(EPOCH, Status::decode(raw), 261),
+                Observation::Unknown
+            );
+            assert!(pool.reserve().is_err());
+            raw[0] |= 1 << 15;
+            assert_eq!(
+                pool.report(EPOCH, Status::decode(raw), 262),
+                Observation::Late
+            );
+            assert!(pool.reserve().is_ok());
         }
     }
     Ok(())

@@ -683,6 +683,7 @@ mod data_tx {
         check(tracker.check_prepared(a))?;
         check(tracker.check_prepared(b))?;
         let mut raw = [0; 12];
+        raw[0] = 1 << 15;
         raw[2] = u32::from(key.wlan) << 16;
         raw[3] = u32::from(a.pid()) << 24;
         let report = Status::decode(raw);
