@@ -387,6 +387,65 @@ fn query_completion_cannot_be_rebound_or_reused_without_ingress_fence() -> Test 
 }
 
 #[test]
+fn asynchronous_query_retains_original_routes_across_inventory_updates() -> Test {
+    let (a, original) = fixture(100)?;
+    let q = Query {
+        binding: original[0],
+        address: MldAddress::Peer,
+    };
+    let mut slot = QuerySlot::default();
+    let mut out = [0xaa; 20];
+    let mut inventory = original;
+    // Two IEEE links must not resolve to one identical VIF incarnation.
+    inventory[1].vif = original[0].vif;
+    assert_eq!(
+        slot.begin(q, &inventory, &a, &mut out),
+        Err(Error::Identity)
+    );
+    assert_eq!(out, [0xaa; 20]);
+
+    inventory = original;
+    checked(slot.begin(q, &inventory, &a, &mut out))?;
+    // The owner can refresh/reuse its scratch inventory while firmware is
+    // responding; the pending query must still name the original routes.
+    inventory[1].vif.incarnation = nz(99);
+    let r = checked(parse_report(&REPORT))?;
+    let completed = checked(slot.complete(inventory[0], &a, r))?;
+    assert_eq!(completed.observe(inventory[1], &a), Err(Error::Identity));
+    assert_eq!(checked(completed.observe(original[1], &a))?, r.link(1));
+
+    slot.ingress_fenced();
+    checked(slot.begin(q, &inventory, &a, &mut out))?;
+    let completed = checked(slot.complete(inventory[0], &a, r))?;
+    assert_eq!(completed.observe(original[1], &a), Err(Error::Identity));
+    assert_eq!(checked(completed.observe(inventory[1], &a))?, r.link(1));
+    Ok(())
+}
+
+#[test]
+fn query_can_correlate_reused_numeric_vdev_across_distinct_radios() -> Test {
+    let (a, mut routes) = fixture(100)?;
+    routes[1].vif.vdev = routes[0].vif.vdev;
+    let q = Query {
+        binding: routes[0],
+        address: MldAddress::Peer,
+    };
+    let mut slot = QuerySlot::default();
+    let mut out = [0; 20];
+    checked(slot.begin(q, &routes, &a, &mut out))?;
+    let mut bytes = REPORT;
+    bytes[48] = 7; // second entry uses the same numeric VDEV
+    let r = checked(parse_report(&bytes))?;
+    let completed = checked(slot.complete(routes[0], &a, r))?;
+    assert_eq!(checked(completed.observe(routes[0], &a))?, r.link(0));
+    assert_eq!(checked(completed.observe(routes[1], &a))?, r.link(1));
+    let mut wrong = routes[1];
+    wrong.vif.radio = routes[0].vif.radio;
+    assert_eq!(completed.observe(wrong, &a), Err(Error::Identity));
+    Ok(())
+}
+
+#[test]
 fn empty_and_extended_reports_are_not_synthetic_hardware_state() -> Test {
     let (a, routes) = fixture(100)?;
     let q = Query {

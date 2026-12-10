@@ -9,6 +9,7 @@ use crate::{
     transport::VifTarget,
     wmi::{Message, MessageId, Tag, Tlvs},
 };
+use core::num::NonZeroU64;
 use wireless_mac80211::{
     link_reconfiguration::{Authority, Id, LinkState, Notice, wire},
     mlme::topology::{Address, LINK_COUNT, Link},
@@ -387,7 +388,8 @@ impl Report {
 /// preventing an old response from being attached to a replacement link.
 #[derive(Debug)]
 pub struct Completed<'a> {
-    pending: Pending<'a>,
+    query: Query,
+    routes: &'a [Option<Route>; LINK_COUNT],
     report: Report,
 }
 
@@ -409,9 +411,16 @@ impl Completed<'_> {
         current: Binding,
         authority: &Authority,
     ) -> Result<Option<LinkInfo>, Error> {
-        self.pending.query.binding.retained(authority)?;
+        self.query.binding.retained(authority)?;
         current.retained(authority)?;
-        if !self.pending.routes.contains(&current) {
+        if current.link.mld != self.query.binding.link.mld
+            || self
+                .routes
+                .get(usize::from(current.link.number))
+                .copied()
+                .flatten()
+                != Some(Route::from(current))
+        {
             return Err(Error::Identity);
         }
         let Some(info) = self.report.link(current.link.number) else {
@@ -424,25 +433,38 @@ impl Completed<'_> {
     }
 }
 
-#[derive(Debug)]
-struct Pending<'a> {
-    query: Query,
-    routes: &'a [Binding],
+// The association identity is already retained in Query. Keep only the
+// per-link original incarnation and route, indexed by IEEE link number.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Route {
+    vif: VifTarget,
+    lifetime: NonZeroU64,
+}
+
+impl From<Binding> for Route {
+    fn from(binding: Binding) -> Self {
+        Self {
+            vif: binding.vif,
+            lifetime: binding.link.lifetime,
+        }
+    }
 }
 
 /// Single outstanding query on the serialized ingress route.
 ///
-/// Since firmware
-/// echoes no request serial, the owner must fence/drain ingress before reuse
-/// after either a response or an ambiguous publication/timeout. The original
-/// route snapshot is borrowed, not a second topology owner.
+/// Since firmware echoes no request serial, the owner must fence/drain ingress
+/// before reuse after either a response or an ambiguous publication/timeout.
+/// This owner retains a compact snapshot of the original routes, independently
+/// of mutable inventory storage. A completed observation borrows that snapshot
+/// until consumed; it cannot outlive or race reuse of the slot.
 #[derive(Debug, Default)]
-pub struct QuerySlot<'a> {
-    pending: Option<Pending<'a>>,
+pub struct QuerySlot {
+    pending: Option<Query>,
+    routes: [Option<Route>; LINK_COUNT],
     draining: bool,
 }
 
-impl<'a> QuerySlot<'a> {
+impl QuerySlot {
     /// Encode and reserve a new query before publishing it. The owner
     /// supplies the immutable original resolved route inventory for the
     /// links whose observations it intends to consume.
@@ -452,7 +474,7 @@ impl<'a> QuerySlot<'a> {
     pub fn begin(
         &mut self,
         query: Query,
-        routes: &'a [Binding],
+        routes: &[Binding],
         authority: &Authority,
         out: &mut [u8],
     ) -> Result<usize, Error> {
@@ -463,16 +485,23 @@ impl<'a> QuerySlot<'a> {
             return Err(Error::Identity);
         }
         let mut seen = 0u16;
-        for route in routes {
+        for (index, route) in routes.iter().enumerate() {
             route.retained(authority)?;
             let bit = 1u16 << route.link.number;
-            if route.link.mld != query.binding.link.mld || seen & bit != 0 {
+            if route.link.mld != query.binding.link.mld
+                || seen & bit != 0
+                || routes[..index].iter().any(|other| other.vif == route.vif)
+            {
                 return Err(Error::Identity);
             }
             seen |= bit;
         }
         let size = query.encode(authority, out)?;
-        self.pending = Some(Pending { query, routes });
+        self.routes.fill(None);
+        for route in routes {
+            self.routes[usize::from(route.link.number)] = Some(Route::from(*route));
+        }
+        self.pending = Some(query);
         Ok(size)
     }
 
@@ -486,9 +515,8 @@ impl<'a> QuerySlot<'a> {
         ingress: Binding,
         authority: &Authority,
         report: Report,
-    ) -> Result<Completed<'a>, Error> {
-        let pending = self.pending.as_ref().ok_or(Error::State)?;
-        let query = pending.query;
+    ) -> Result<Completed<'_>, Error> {
+        let query = self.pending.ok_or(Error::State)?;
         query.binding.retained(authority)?;
         if ingress != query.binding
             || report.vdev != query.binding.vif.vdev
@@ -496,9 +524,13 @@ impl<'a> QuerySlot<'a> {
         {
             return Err(Error::Identity);
         }
-        let pending = self.pending.take().ok_or(Error::State)?;
+        self.pending = None;
         self.draining = true;
-        Ok(Completed { pending, report })
+        Ok(Completed {
+            query,
+            routes: &self.routes,
+            report,
+        })
     }
 
     /// Abandon a possibly published request; do not make its identity reusable.
@@ -510,8 +542,9 @@ impl<'a> QuerySlot<'a> {
 
     /// Release only after the owner has actually fenced the response route
     /// (or proved the reserved command was never published). Not a fence itself.
-    pub const fn ingress_fenced(&mut self) {
+    pub fn ingress_fenced(&mut self) {
         self.pending = None;
+        self.routes.fill(None);
         self.draining = false;
     }
 }
