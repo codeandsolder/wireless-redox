@@ -10,9 +10,11 @@ use wireless_ath12k::{
     cookie_pool,
     dp_hw::{RINGS, Role},
     dp_poll::{self, Fault, RxRecord, TxRecord},
+    htt::umac_recovery::StagePermit,
     platform_lifecycle::{GroupDrained, Quiesced},
     release_layout::WAVE7,
     reo, reo_wire, ring_io, rx_compact, rx_msdu, rx_owner, rx_poll, rx_route, srng,
+    srng_hw::restore,
     transport::BootIdentity,
     tx_owner, wbm,
 };
@@ -446,6 +448,72 @@ impl Command {
             })
     }
 
+    /// Join the original command and status ring namespace during
+    /// post-reset-start. The group has joined both radio service sets.
+    #[inline(never)]
+    pub(crate) fn disable_for_recovery(
+        &mut self,
+        status: &mut Status,
+        permit: &StagePermit,
+        mapping: &ce::Mapping,
+    ) -> core::result::Result<u64, restore::Error<Error>> {
+        let status = status.recovery_worker()?;
+        self.ring()
+            .map_err(restore::Error::Access)?
+            .disable_for_recovery(status, permit, mapping)
+    }
+
+    /// Restore the same two ring allocations after the group-wide settle.
+    /// No pending REO ticket is retired by physical reset alone.
+    #[inline(never)]
+    pub(crate) fn restore_for_recovery(
+        &mut self,
+        status: &mut Status,
+        permit: &StagePermit,
+        group_ready_ns: u64,
+        mapping: &ce::Mapping,
+    ) -> core::result::Result<restore::Progress, restore::Error<Error>> {
+        let status = status.recovery_worker()?;
+        self.ring()
+            .map_err(restore::Error::Access)?
+            .restore_for_recovery(status, permit, group_ready_ns, mapping)
+    }
+
+    // Copy one original ticket for upper reconciliation outside ring locks.
+    // The corresponding pending status remains retained until exact ACK.
+    pub(crate) fn next_recovery_abort(
+        &mut self,
+        permit: &StagePermit,
+    ) -> Result<Option<reo::RecoveryAbort<reo::Ticket>>> {
+        self.ring()?
+            .next_recovery_abort(permit)
+            .map_err(cache_error)
+    }
+
+    pub(crate) fn acknowledge_recovery_abort(
+        &mut self,
+        permit: &StagePermit,
+        receipt: &reo::RecoveryAbort<reo::Ticket>,
+    ) -> Result {
+        self.ring()?
+            .acknowledge_recovery_abort(permit, receipt)
+            .map_err(cache_error)
+    }
+
+    pub(crate) fn recovery_reconciled(&mut self, permit: &StagePermit) -> Result<bool> {
+        self.ring()?
+            .recovery_reconciled(permit)
+            .map_err(cache_error)
+    }
+
+    /// Ordinary submission is reopened only during post-reset-complete;
+    /// the original group controls producer admission separately.
+    pub(crate) fn resume_after_recovery(&mut self, permit: &StagePermit) -> Result {
+        self.ring()?
+            .resume_after_recovery(permit)
+            .map_err(cache_error)
+    }
+
     pub(crate) fn ring(&mut self) -> Result<&mut CommandRing> {
         self.ring.as_mut().ok_or(EINVAL)
     }
@@ -522,6 +590,13 @@ impl Status {
             worker: Some(worker),
             scratch,
         })
+    }
+
+    fn recovery_worker(&mut self) -> core::result::Result<&mut Worker, restore::Error<Error>> {
+        if self.scratch.as_slice().iter().any(Option::is_some) {
+            return Err(restore::Error::Ownership);
+        }
+        self.worker.as_mut().ok_or(restore::Error::Ownership)
     }
 
     /// Positive-budget NAPI services this finite status snapshot before
