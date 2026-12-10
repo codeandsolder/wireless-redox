@@ -806,9 +806,10 @@ impl<H: Handler> Hif<H> {
         packet: &mut Option<ce_owner::BroadcastSend<streaming::Tx>>,
         slot: &mut wireless_ath12k::broadcast_ttlm::Slot,
         authority: &mut wireless_mac80211::tid_link::Authority,
+        proof: &wireless_ath12k::broadcast_ttlm::QualifiedBeacons<'_>,
     ) -> Result<u32, RingError> {
         let result = self.core.submit_inner(identity, |tx| {
-            tx.submit_broadcast_ttlm(identity, transport, packet, slot, authority)
+            tx.submit_broadcast_ttlm(identity, transport, packet, slot, authority, proof)
         })?;
         Ok(self.schedule_submission(identity, result))
     }

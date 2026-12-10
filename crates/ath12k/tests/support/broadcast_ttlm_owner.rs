@@ -92,8 +92,7 @@ fn mapping_element() -> Result<Element, String> {
     ))
 }
 
-fn qualify_beacon(slot: &mut Slot, prepared: Prepared) -> Result<(), String> {
-    use wireless_mac80211::ap::BeaconTemplate;
+fn beacon_bytes() -> Result<([u8; 36], Vec<u8>), String> {
     let mut head = [0; 36];
     head[0] = 0x80;
     head[4..10].fill(255);
@@ -102,14 +101,18 @@ fn qualify_beacon(slot: &mut Slot, prepared: Prepared) -> Result<(), String> {
     head[32] = 100;
     let mut tail = [0; 26];
     let len = check(mapping_element()?.encode_ie(&mut tail))?;
-    let template = check(BeaconTemplate::new(&head, &tail[..len]))?;
-    check(slot.qualify_beacons(
-        prepared.ticket,
-        &[broadcast_ttlm::BeaconView {
-            target: prepared.ticket.target(),
-            template,
-        }],
-    ))
+    Ok((head, tail[..len].to_vec()))
+}
+
+fn beacon_view<'a>(
+    target: VifTarget,
+    head: &'a [u8],
+    tail: &'a [u8],
+) -> Result<broadcast_ttlm::BeaconView<'a>, String> {
+    Ok(broadcast_ttlm::BeaconView {
+        target,
+        template: check(wireless_mac80211::ap::BeaconTemplate::new(head, tail))?,
+    })
 }
 
 fn transaction_with_hardware(
@@ -216,32 +219,24 @@ fn checked_reservation(
         transport.prepare(endpoint, payload).err(),
         Some(transport::Error::ControlState)
     );
-    assert!(
-        transport
-            .prepare_broadcast_ttlm(slot, prepared.ticket, payload)
-            .is_err()
-    );
+    let (head, tail) = beacon_bytes()?;
+    let views = [beacon_view(target, &head, &tail)?];
+    assert!(slot.qualify_beacons(prepared.ticket, &views).is_err());
     check(transport.arm_broadcast_ttlm(slot, prepared.ticket, target))?;
     assert!(
         transport
             .arm_broadcast_ttlm(slot, prepared.ticket, target)
             .is_err()
     );
-    assert_eq!(
-        transport
-            .prepare_broadcast_ttlm(slot, prepared.ticket, payload)
-            .err(),
-        Some(transport::Error::BroadcastTtlm(
-            broadcast_ttlm::Error::Evidence
-        ))
-    );
-    qualify_beacon(slot, prepared)?;
-    let reservation = check(transport.prepare_broadcast_ttlm(slot, prepared.ticket, payload))?;
+    assert!(slot.qualify_beacons(prepared.ticket, &[]).is_err());
+    let proof = check(slot.qualify_beacons(prepared.ticket, &views))?;
+    let reservation =
+        check(transport.prepare_broadcast_ttlm(slot, prepared.ticket, payload, &proof))?;
     let credits = reservation.credits();
     assert_eq!(transport.available(endpoint), available - credits);
     assert_eq!(
         transport
-            .prepare_broadcast_ttlm(slot, prepared.ticket, payload)
+            .prepare_broadcast_ttlm(slot, prepared.ticket, payload, &proof)
             .err(),
         Some(transport::Error::BroadcastTtlm(broadcast_ttlm::Error::Busy))
     );
@@ -370,23 +365,32 @@ fn broadcast_mapping_uses_real_ce_doorbell_and_original_wmi_ingress() -> Result<
             .count()
     };
     let heads = head_count();
-    // A changed/missing immutable template revokes qualification even
-    // after mapping, before any CE doorbell or authority transition.
+    // A proof from another identically numbered logical slot cannot
+    // authorize this original mapped command. Its ingress arm differs.
+    let (_, mut other, other_prepared, _) = transaction(&transport, target)?;
+    assert_eq!(other_prepared.ticket, prepared.ticket);
+    check(transport.arm_broadcast_ttlm(&mut other, other_prepared.ticket, target))?;
+    let (head, tail) = beacon_bytes()?;
+    let views = [beacon_view(target, &head, &tail)?];
+    let other_proof = check(other.qualify_beacons(other_prepared.ticket, &views))?;
     assert!(slot.qualify_beacons(prepared.ticket, &[]).is_err());
+    let wrong = [beacon_view(target, &head, &[])?];
+    assert!(slot.qualify_beacons(prepared.ticket, &wrong).is_err());
     assert!(
         ring.submit_broadcast_ttlm(
             HTC_PIPE,
             &mut transport,
             &mut pending,
             &mut slot,
-            &mut authority
+            &mut authority,
+            &other_proof
         )
         .is_err()
     );
     assert!(pending.is_some());
     assert_eq!(head_count(), heads);
     assert_eq!(authority.advertisement(), before);
-    qualify_beacon(&mut slot, prepared)?;
+    let proof = check(slot.qualify_beacons(prepared.ticket, &views))?;
     backend.fail(true);
     assert!(
         ring.submit_broadcast_ttlm(
@@ -394,7 +398,8 @@ fn broadcast_mapping_uses_real_ce_doorbell_and_original_wmi_ingress() -> Result<
             &mut transport,
             &mut pending,
             &mut slot,
-            &mut authority
+            &mut authority,
+            &proof
         )
         .is_err()
     );
@@ -416,7 +421,8 @@ fn broadcast_mapping_uses_real_ce_doorbell_and_original_wmi_ingress() -> Result<
             &mut transport,
             &mut pending,
             &mut slot,
-            &mut authority
+            &mut authority,
+            &proof
         ))?,
         1
     );
@@ -448,8 +454,11 @@ fn broadcast_mapping_cancels_failed_mapping_and_rejects_stale_vdev() -> Result<(
     let available = transport.available(endpoint);
     let before = authority.advertisement();
     check(transport.arm_broadcast_ttlm(&mut slot, prepared.ticket, target))?;
-    qualify_beacon(&mut slot, prepared)?;
-    let reservation = check(transport.prepare_broadcast_ttlm(&mut slot, prepared.ticket, payload))?;
+    let (head, tail) = beacon_bytes()?;
+    let views = [beacon_view(target, &head, &tail)?];
+    let proof = check(slot.qualify_beacons(prepared.ticket, &views))?;
+    let reservation =
+        check(transport.prepare_broadcast_ttlm(&mut slot, prepared.ticket, payload, &proof))?;
     let mut reservation = Some(reservation);
     assert!(BroadcastSend::<u32>::map(&slot, &mut reservation, |_, _| Err("map failed")).is_err());
     check(transport.cancel_broadcast_ttlm(
@@ -457,7 +466,8 @@ fn broadcast_mapping_cancels_failed_mapping_and_rejects_stale_vdev() -> Result<(
         reservation.take().ok_or("mapping lost reservation")?,
     ))?;
     assert_eq!(transport.available(endpoint), available);
-    let reservation = check(transport.prepare_broadcast_ttlm(&mut slot, prepared.ticket, payload))?;
+    let reservation =
+        check(transport.prepare_broadcast_ttlm(&mut slot, prepared.ticket, payload, &proof))?;
     let mut pending = Some(map(&slot, reservation, payload)?);
     // A newer VDEV operation invalidates the previously reserved command,
     // even if the operation is subsequently cancelled.
@@ -476,7 +486,8 @@ fn broadcast_mapping_cancels_failed_mapping_and_rejects_stale_vdev() -> Result<(
             &mut transport,
             &mut pending,
             &mut slot,
-            &mut authority
+            &mut authority,
+            &proof
         )
         .is_err()
     );
@@ -501,11 +512,10 @@ fn broadcast_mapping_does_not_admit_single_link_ap() -> Result<(), String> {
             .is_err()
     );
     let available = transport.available(endpoint);
-    assert!(
-        transport
-            .prepare_broadcast_ttlm(&mut slot, prepared.ticket, &bytes[..prepared.bytes])
-            .is_err()
-    );
+    let (head, tail) = beacon_bytes()?;
+    let views = [beacon_view(target, &head, &tail)?];
+    assert!(slot.qualify_beacons(prepared.ticket, &views).is_err());
+    assert!(prepared.bytes <= bytes.len());
     assert_eq!(transport.available(endpoint), available);
     assert!(
         transport
@@ -533,12 +543,27 @@ fn broadcast_mapping_credit_owner_cannot_alias_an_identical_logical_ticket() -> 
     let available = transport.available(endpoint);
     check(transport.arm_broadcast_ttlm(&mut first, a.ticket, target))?;
     check(transport.arm_broadcast_ttlm(&mut second, b.ticket, target))?;
-    qualify_beacon(&mut first, a)?;
-    qualify_beacon(&mut second, b)?;
-    let token_a =
-        check(transport.prepare_broadcast_ttlm(&mut first, a.ticket, &bytes_a[..a.bytes]))?;
-    let token_b =
-        check(transport.prepare_broadcast_ttlm(&mut second, b.ticket, &bytes_b[..b.bytes]))?;
+    let (head, tail) = beacon_bytes()?;
+    let views = [beacon_view(target, &head, &tail)?];
+    let proof_a = check(first.qualify_beacons(a.ticket, &views))?;
+    let proof_b = check(second.qualify_beacons(b.ticket, &views))?;
+    assert!(
+        transport
+            .prepare_broadcast_ttlm(&mut first, a.ticket, &bytes_a[..a.bytes], &proof_b)
+            .is_err()
+    );
+    let token_a = check(transport.prepare_broadcast_ttlm(
+        &mut first,
+        a.ticket,
+        &bytes_a[..a.bytes],
+        &proof_a,
+    ))?;
+    let token_b = check(transport.prepare_broadcast_ttlm(
+        &mut second,
+        b.ticket,
+        &bytes_b[..b.bytes],
+        &proof_b,
+    ))?;
     let credits = transport.available(endpoint);
     let mut token_a = Some(token_a);
     let mut called = false;
@@ -594,11 +619,10 @@ fn broadcast_mapping_uses_acknowledged_hardware_selector_not_caller_guess() -> R
             broadcast_ttlm::Error::Identity
         ))
     );
-    assert!(
-        transport
-            .prepare_broadcast_ttlm(&mut slot, prepared.ticket, &bytes[..prepared.bytes])
-            .is_err()
-    );
+    let (head, tail) = beacon_bytes()?;
+    let views = [beacon_view(target, &head, &tail)?];
+    assert!(slot.qualify_beacons(prepared.ticket, &views).is_err());
+    assert!(prepared.bytes <= bytes.len());
     assert_eq!(transport.available(endpoint), available);
     check(slot.ingress_fenced(prepared.ticket))?;
     Ok(())

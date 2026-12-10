@@ -3061,9 +3061,10 @@ impl Transport {
         slot: &mut broadcast_ttlm::Slot,
         ticket: broadcast_ttlm::Ticket,
         payload: &[u8],
+        proof: &broadcast_ttlm::QualifiedBeacons<'_>,
     ) -> Result<Reservation, Error> {
         let (endpoint, revision) = self.broadcast_ttlm_route(ticket.target())?;
-        slot.validate_transport_reservation(ticket, payload, revision)
+        slot.validate_transport_reservation(ticket, payload, revision, proof)
             .map_err(Error::BroadcastTtlm)?;
         let owner = self.next_ticket()?;
         let mut reservation = self.reserve(endpoint, payload.len())?;

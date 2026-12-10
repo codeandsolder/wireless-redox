@@ -773,7 +773,7 @@ struct Evidence {
 
 // The request is a short-lived view of the AP owner's topology and beacon.
 // Keep only the inputs needed to revalidate and publish shared intent.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Elements {
     Empty,
     One([Element; 1]),
@@ -946,6 +946,20 @@ pub struct BeaconView<'a> {
     pub template: wireless_mac80211::ap::BeaconTemplate<'a>,
 }
 
+/// A short-lived proof borrowing the entire original immutable staged cohort.
+/// No qualification is cached in the slot; each publication must retain
+/// the actual template borrow and exact armed-route identity.
+#[derive(Debug)]
+#[must_use = "retain the qualified cohort borrow through actual CE publication"]
+pub struct QualifiedBeacons<'a> {
+    ticket: Ticket,
+    elements: Elements,
+    disabled: u16,
+    mld: [u8; 6],
+    routes: [Option<(u8, ControlTicket)>; MAX_LINKS],
+    _views: &'a [BeaconView<'a>],
+}
+
 /// One serialized AP broadcast mapping transaction.
 ///
 /// The AP owner holds publication gates and the fixed route inventory until
@@ -965,7 +979,6 @@ pub struct Slot {
     command: CommandBytes,
     transport_reserved: Option<ControlTicket>,
     mld: Option<[u8; 6]>,
-    beacons_qualified: bool,
 }
 
 impl Slot {
@@ -1096,17 +1109,17 @@ impl Slot {
     /// Qualify the entire original cohort's staged immutable beacon templates.
     /// The caller must retain the actual AP template owners and serialize
     /// changes through publication. This does not acknowledge firmware or RF.
-    /// Rejected or incomplete staging invalidates previous qualification.
+    /// The returned proof borrows the cohort, so the actual immutable
+    /// template owners cannot be replaced while it is in use.
     ///
     /// # Errors
     /// Wrong ticket, unarmed/missing/duplicate member or inconsistent template.
-    pub fn qualify_beacons(
-        &mut self,
+    pub fn qualify_beacons<'a>(
+        &self,
         ticket: Ticket,
-        views: &[BeaconView<'_>],
-    ) -> Result<(), Error> {
+        views: &'a [BeaconView<'a>],
+    ) -> Result<QualifiedBeacons<'a>, Error> {
         self.require(ticket)?;
-        self.beacons_qualified = false;
         let pending = self.pending.as_ref().ok_or(Error::State)?;
         if pending.published || views.len() != pending.route_count {
             return Err(Error::State);
@@ -1139,7 +1152,31 @@ impl Slot {
             pending.elements.as_slice(),
             pending.disabled,
         )?;
-        self.beacons_qualified = true;
+        Ok(QualifiedBeacons {
+            ticket,
+            elements: pending.elements,
+            disabled: pending.disabled,
+            mld: self.mld.ok_or(Error::Identity)?,
+            routes: self.beacon_routes(),
+            _views: views,
+        })
+    }
+
+    fn beacon_routes(&self) -> [Option<(u8, ControlTicket)>; MAX_LINKS] {
+        self.routes
+            .map(|route| route.and_then(|route| route.ingress.map(|arm| (route.ieee, arm.stamp))))
+    }
+
+    fn validate_beacon_proof(&self, proof: &QualifiedBeacons<'_>) -> Result<(), Error> {
+        let pending = self.pending.as_ref().ok_or(Error::State)?;
+        if self.active != Some(proof.ticket)
+            || self.mld != Some(proof.mld)
+            || self.beacon_routes() != proof.routes
+            || pending.elements != proof.elements
+            || pending.disabled != proof.disabled
+        {
+            return Err(Error::Evidence);
+        }
         Ok(())
     }
 
@@ -1148,6 +1185,7 @@ impl Slot {
         ticket: Ticket,
         payload: &[u8],
         source: RouteIdentity,
+        proof: &QualifiedBeacons<'_>,
     ) -> Result<(), Error> {
         self.require(ticket)?;
         if self.transport_reserved.is_some() {
@@ -1172,10 +1210,7 @@ impl Slot {
         if payload != &self.command.bytes[..self.command.len] {
             return Err(Error::Wire);
         }
-        if !self.beacons_qualified {
-            return Err(Error::Evidence);
-        }
-        Ok(())
+        self.validate_beacon_proof(proof)
     }
 
     pub(crate) fn transport_payload(&self, ticket: ControlTicket) -> Result<&[u8], Error> {
@@ -1240,11 +1275,10 @@ impl Slot {
         ticket: ControlTicket,
         authority: &'a mut Authority,
         floor: ControlTicket,
+        proof: &QualifiedBeacons<'_>,
     ) -> Result<Publication<'a>, Error> {
         self.transport_payload(ticket)?;
-        if !self.beacons_qualified {
-            return Err(Error::Evidence);
-        }
+        self.validate_beacon_proof(proof)?;
         let target = self.active.ok_or(Error::Identity)?.target;
         let arm = self
             .routes
@@ -1515,7 +1549,6 @@ impl Slot {
         self.current = None;
         self.pending = None;
         self.command.len = 0;
-        self.beacons_qualified = false;
         // The exact active ticket survives until retirement.
     }
 

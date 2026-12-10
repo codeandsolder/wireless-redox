@@ -6,7 +6,7 @@
 
 use kernel::prelude::*;
 use wireless_ath12k::{
-    broadcast_ttlm::{Slot, Ticket},
+    broadcast_ttlm::{QualifiedBeacons, Slot, Ticket},
     ce_owner::{self, BroadcastMapError, BroadcastSend, Identity},
 };
 use wireless_mac80211::tid_link::Authority;
@@ -54,6 +54,7 @@ impl<P: Protocol> Controller<P> {
         slot: &mut Slot,
         ticket: Ticket,
         payload: &[u8],
+        proof: &QualifiedBeacons<'_>,
     ) -> core::result::Result<Pending, PrepareError> {
         let (pipe, reservation) = {
             let mut ingress = self.shared.ingress.lock();
@@ -68,7 +69,7 @@ impl<P: Protocol> Controller<P> {
                 .tx_pipe;
             (
                 pipe,
-                transport.prepare_broadcast_ttlm(slot, ticket, payload)?,
+                transport.prepare_broadcast_ttlm(slot, ticket, payload, proof)?,
             )
         };
         let mut reservation = Some(reservation);
@@ -108,6 +109,7 @@ impl<P: Protocol> Controller<P> {
         pending: &mut Pending,
         slot: &mut Slot,
         authority: &mut Authority,
+        proof: &QualifiedBeacons<'_>,
     ) -> core::result::Result<bool, PublishError> {
         if pending.identity.boot != self.shared.boot {
             return Err(PublishError::WrongBoot);
@@ -125,6 +127,7 @@ impl<P: Protocol> Controller<P> {
                 &mut pending.send,
                 slot,
                 authority,
+                proof,
             )
             .map(|count| count != 0)
             .map_err(PublishError::Ring)
