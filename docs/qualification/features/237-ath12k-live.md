@@ -353,3 +353,27 @@ is copied before the later guarded decrement; exact relationship to
 on-air beacon completion and cross-domain conversion still requires
 live calibration. Preserve both raw fields and the existing conservative
 producer fence; do not infer a deadline or free VDEV from count zero.
+
+Stock PD1 b031e528..b031e55c implements the same indirect conversion
+as stock PD2. WBE1.4 PD1 b0331ee4..b0331f38 uses the same fixed-point
+conversion as WBE1.4 PD2, with multiplier initialization b0331e4c and
+raw c31:30 accessor b0342674. The conditional microsecond interpretation
+therefore applies to both WBE1.4 PDs, not an assumed raw-tick ABI.
+
+### Main reconciliation and integrated regression
+
+The 5d299445 checkpoint passed all 124 hosted tests and strict Clippy.
+Main 34abd95e (native TWT, spatial reuse and migration work) was merged
+at 4addae00, preserving independent raw-command exclusion and both
+typed CE ownership paths. Link commands remain individually published.
+Common radio/VDEV test fixtures now support both the original transport
+injection and explicit secondary-radio boot/hardware-link selection.
+All 147 combined hosted tests passed (121 CE owner, 7 dynamic-link
+wire, 8 dynamic-link integration, 11 TWT dialog).
+ARM64 Kbuild at 4addae00 compiled both objects; affected driver 45
+functions max 880 B, affected adapter 26 functions max 1056 B.
+Aggregate driver 845 functions max 1952 B PASS. Aggregate adapter
+1263 functions max 2208 B FAIL on the same RX admit_packets (2208 B)
+and HIF Owner::prepare (2064 B). The 2ad43f21 follow-up extracts the
+TWT extent conversion from ingress dispatch to address the integrated
+function-length lint without changing the observation or ownership.
