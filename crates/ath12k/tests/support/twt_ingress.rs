@@ -1192,3 +1192,75 @@ mod dialog_publication {
         })
     }
 }
+
+#[test]
+fn echo_and_twt_radio_share_ce_publication_without_sharing_receipts() -> Result<(), String> {
+    use super::{Backend, TX_PIPE, tx_ring, vdev_packet};
+    use wireless_ath12k::{
+        ce_owner::{IoError, OwnerSlot},
+        transport::TwtRadioPhase as Phase,
+        wmi_echo::State,
+    };
+
+    let (mut transport, endpoint) = twt_runtime(TX_PIPE.pipe)?;
+    let echo = check(transport.prepare_echo())?;
+    let echo_ticket = echo.ticket();
+    let twt = check(transport.prepare_twt_radio(radio_enable()))?;
+    let twt_ticket = twt.ticket();
+    let reply = wmi_fixture::htc_event(
+        endpoint,
+        &wire(0x1d001, 0x36, &[echo_ticket.cookie().get()])?,
+    )?;
+    let backend = Backend::default();
+    let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+    let mut tx = tx_ring(backend.clone(), &mut slots)?;
+    let mut pending = [vdev_packet(twt, 1)?, vdev_packet(echo, 2)?];
+    let reserved = transport.reserved(endpoint);
+    let prepared = Phase::Prepared {
+        ticket: twt_ticket,
+        enable: true,
+    };
+    let awaiting = Phase::Awaiting {
+        ticket: twt_ticket,
+        enable: true,
+    };
+
+    backend.fail(true);
+    assert_eq!(
+        tx.submit_htc(TX_PIPE, &mut transport, &mut pending, None),
+        Err(IoError::Io("write"))
+    );
+    assert!(pending.iter().all(Option::is_some));
+    assert_eq!(transport.reserved(endpoint), reserved);
+    assert_eq!(transport.echo_state(echo_ticket), State::Prepared);
+    assert_eq!(transport.twt_radio_phase(), prepared);
+    assert!(matches!(
+        check(transport.receive(PIPE.boot, 2, &reply, None))?,
+        Inbound::Echo { receipt: None, .. }
+    ));
+    radio_result(&mut transport, endpoint, true, 0)?;
+    assert_eq!(transport.twt_radio_phase(), prepared);
+
+    backend.fail(false);
+    assert_eq!(
+        check(tx.submit_htc(TX_PIPE, &mut transport, &mut pending, None))?,
+        2
+    );
+    assert!(pending.iter().all(Option::is_none));
+    assert_eq!(transport.reserved(endpoint), 0);
+    assert_eq!(transport.echo_state(echo_ticket), State::Awaiting);
+    assert_eq!(transport.twt_radio_phase(), awaiting);
+    assert!(matches!(
+        check(transport.receive(PIPE.boot, 2, &reply, None))?,
+        Inbound::Echo {
+            receipt: Some(_),
+            ..
+        }
+    ));
+    assert!(transport.take_echo_receipt(echo_ticket).is_some());
+    assert_eq!(transport.twt_radio_phase(), awaiting);
+    radio_result(&mut transport, endpoint, true, 0)?;
+    assert_eq!(transport.twt_radio_phase(), Phase::Enabled);
+    assert_eq!(transport.echo_state(echo_ticket), State::Unknown);
+    Ok(())
+}
