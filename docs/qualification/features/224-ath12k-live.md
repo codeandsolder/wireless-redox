@@ -626,3 +626,14 @@ conflicting/duplicate/out-of-order/foreign observations and
 arithmetic overflow covered. 32 focused clock checks and strict
 Clippy passed on the first implementation. Final full host and
 actual native codegen qualification below.
+
+Final validation at d8aac5c7: 148 host checks (1 library, 108 CE,
+32 clock, 7 HTT), strict Clippy on all four targets passed.
+The first kernel compile found the adapter allocation error type
+mismatch; corrected to preserve AllocError. Exact AArch64 crate and
+adapter objects compiled (770 and 1185 functions), unchanged four
+baseline stack violations only. Instantiated OffsetWindow::allocate
+1600 B, observe 768 B, fit 320 B; shared estimator push 288 B,
+fit_slope 336 B, fit_offset 240 B; Correction::bounds 16 B,
+Binding::observe 432 B. Temporary shared codegen pointers reverted.
+#404 has Wave7 under a recovery hold; no physical mutation this turn.
