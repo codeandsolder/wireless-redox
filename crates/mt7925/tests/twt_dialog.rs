@@ -1700,7 +1700,7 @@ mod exchange {
         let mut body = tsf_body(radio, 5);
         body[12..].copy_from_slice(&tsf.to_le_bytes());
         let mut wire = Wire {
-            frames: VecDeque::from([frame(EPOCH, 0x1a, 1, 0, &body)]),
+            frames: VecDeque::from([frame(EPOCH, 0x1a, 1, 2, &body)]),
             ..Wire::default()
         };
         let count = Cell::new(0);
@@ -1952,7 +1952,7 @@ mod exchange {
         })?;
         assert_eq!(wire.mcu.0.doorbells.get(), 0);
         let mut wire = Wire {
-            frames: VecDeque::from([frame(EPOCH, 0x1a, 1, 0, &tsf_body(0, 5))]),
+            frames: VecDeque::from([frame(EPOCH, 0x1a, 1, 2, &tsf_body(0, 5))]),
             ..Wire::default()
         };
         let mut before = true;
@@ -1992,11 +1992,12 @@ mod exchange {
         };
         let mut wire = Wire {
             frames: VecDeque::from([
-                frame(old_epoch, 0x1a, 1, 0, &body),
-                frame(EPOCH, 0x14, 1, 0, &body),
-                frame(EPOCH, 0x1a, 2, 0, &body),
-                frame(EPOCH, 0x1a, 1, 4, &body),
-                frame(EPOCH, 0x1a, 1, 0, &body),
+                frame(old_epoch, 0x1a, 1, 2, &body),
+                frame(EPOCH, 0x14, 1, 2, &body),
+                frame(EPOCH, 0x1a, 2, 2, &body),
+                frame(EPOCH, 0x1a, 1, 0, &body), // Foreign legacy response.
+                frame(EPOCH, 0x1a, 1, 6, &body),
+                frame(EPOCH, 0x1a, 1, 2, &body),
             ]),
             ..Wire::default()
         };
@@ -2022,7 +2023,7 @@ mod exchange {
         );
         for body in [tsf_body(0, 4), tsf_body(1, 5)] {
             let mut wire = Wire {
-                frames: VecDeque::from([frame(EPOCH, 0x1a, 1, 0, &body)]),
+                frames: VecDeque::from([frame(EPOCH, 0x1a, 1, 2, &body)]),
                 ..Wire::default()
             };
             run(&mut wire, EPOCH, |transport| {
@@ -2054,7 +2055,7 @@ mod exchange {
         )?;
         let binding = checked(TsfBinding::new(&registry, interface))?;
         let mut wire = Wire {
-            frames: VecDeque::from([frame(EPOCH, 0x1a, 1, 0, &tsf_body(0, 0))]),
+            frames: VecDeque::from([frame(EPOCH, 0x1a, 1, 2, &tsf_body(0, 0))]),
             ..Wire::default()
         };
         let report = run(&mut wire, EPOCH, |transport| {
@@ -2124,9 +2125,9 @@ mod exchange {
         ))?;
         let mut wire = Wire {
             frames: VecDeque::from([
-                frame(EPOCH, 1, 2, 0, &[0x15, 0, 0, 0, 0, 0, 0, 0]),
-                frame(EPOCH, 0x14, 2, 0, &[0x14, 0, 0, 0, 0, 0, 0, 0]),
-                frame(EPOCH, 1, 2, 0, &[0x14, 0, 0, 0, 0, 0, 0, 0]),
+                frame(EPOCH, 1, 2, 2, &[0x15, 0, 0, 0, 0, 0, 0, 0]),
+                frame(EPOCH, 0x14, 2, 2, &[0x14, 0, 0, 0, 0, 0, 0, 0]),
+                frame(EPOCH, 1, 2, 2, &[0x14, 0, 0, 0, 0, 0, 0, 0]),
             ]),
             ..Wire::default()
         };
@@ -2211,7 +2212,7 @@ mod exchange {
             let mut wire = Wire::default();
             if let Some(status) = status {
                 wire.frames
-                    .push_back(frame(EPOCH, 1, 1, 0, &[0x14, 0, 0, 0, status, 0, 0, 0]));
+                    .push_back(frame(EPOCH, 1, 1, 2, &[0x14, 0, 0, 0, status, 0, 0, 0]));
             }
             run(&mut wire, EPOCH, |transport| {
                 let result = prepared.exchange(&mut authority, transport, |_, doorbell| {
