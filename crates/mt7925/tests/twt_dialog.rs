@@ -4054,47 +4054,50 @@ mod diagnostic_observation {
         Ok(())
     }
 
+    const SCHEDULER_ROW: u32 = 0x0226_4530;
+    const SCHEDULER_TIMER: u32 = 0x0226_4568;
+    const SCHEDULER_CONTEXT: u32 = 0x0226_47a0;
+    const SCHEDULER_DEADLINE: u64 = 0xfedc_ba98_7654_3210;
+
+    fn scheduler_word(address: u32) -> TestResult<u32> {
+        // Independent recovered absolute addresses: slot 7, context 3,
+        // heap 1 position 1. The timer is embedded at row offset 0x38.
+        let mut row = [0; 80];
+        row[0x20..0x2e].copy_from_slice(&[1, 17, 13, 0, 0, 0x34, 0, 0, 7, 3, 1, 7, 0, 7]);
+        row[0x38..0x40].copy_from_slice(&SCHEDULER_DEADLINE.to_le_bytes());
+        row[0x40..0x44].copy_from_slice(&1_u32.to_le_bytes());
+        row[0x44..0x48].copy_from_slice(&0x0226_4530_u32.to_le_bytes());
+        if (SCHEDULER_ROW..SCHEDULER_ROW + 80).contains(&address) {
+            let offset = usize::try_from(address - SCHEDULER_ROW).map_err(|e| e.to_string())?;
+            return Ok(u32::from_le_bytes(
+                row[offset..offset + 4].try_into().map_err(|_| "row")?,
+            ));
+        }
+        match address {
+            a if a == SCHEDULER_CONTEXT + 0x10 => Ok(1),
+            a if a == SCHEDULER_CONTEXT + 0x14 => Ok(0x0101_1100),
+            a if a == SCHEDULER_CONTEXT + 0x68 => Ok(SCHEDULER_ROW),
+            a if a == SCHEDULER_CONTEXT + 0x74 => Ok(13),
+            a if a == SCHEDULER_CONTEXT + 0x78 => Ok(0x0300_0000),
+            a if a == SCHEDULER_CONTEXT + 0x7c => Ok(7),
+            0x0226_4c20 => Ok(1),
+            0x0226_4a28 => Ok(0xdead_beef),
+            0x0226_4e28 => Ok(2),
+            0x0226_4c30 => Ok(0x0226_4620),
+            0x0226_4c40 => Ok(SCHEDULER_TIMER),
+            0x0226_4c38 => Ok(0x7654_3210),
+            0x0226_4c3c => Ok(0xfedc_ba98),
+            _ => word(address),
+        }
+    }
+
     #[test]
     fn scheduler_context_and_timer_membership_rejoin_original_row() -> TestResult {
         use twt_dialog::diagnostic::scheduler::{HeapMatch, Scratch, TimerPresence};
         let layout = Layout::qualify(EPOCH, Digests::WYSE).ok_or("layout")?;
         let binding = second_bss()?;
         let mut scratch = Scratch::new();
-        // Independent recovered absolute addresses: slot 7, context 3,
-        // heap 1 position 1. The timer is embedded at row offset 0x38.
-        let row_base = 0x0226_4530;
-        let timer = 0x0226_4568;
-        let context_base = 0x0226_47a0;
-        let deadline = 0xfedc_ba98_7654_3210_u64;
-        let mut row = [0; 80];
-        row[0x20..0x2e].copy_from_slice(&[1, 17, 13, 0, 0, 0x34, 0, 0, 7, 3, 1, 7, 0, 7]);
-        row[0x38..0x40].copy_from_slice(&deadline.to_le_bytes());
-        row[0x40..0x44].copy_from_slice(&1_u32.to_le_bytes());
-        row[0x44..0x48].copy_from_slice(&0x0226_4530_u32.to_le_bytes());
-        let read = |address: u32| -> TestResult<u32> {
-            if (row_base..row_base + 80).contains(&address) {
-                let offset = usize::try_from(address - row_base).map_err(|e| e.to_string())?;
-                return Ok(u32::from_le_bytes(
-                    row[offset..offset + 4].try_into().map_err(|_| "row")?,
-                ));
-            }
-            match address {
-                a if a == context_base + 0x10 => Ok(1),
-                a if a == context_base + 0x14 => Ok(0x0101_1100),
-                a if a == context_base + 0x68 => Ok(row_base),
-                a if a == context_base + 0x74 => Ok(13),
-                a if a == context_base + 0x78 => Ok(0x0300_0000),
-                a if a == context_base + 0x7c => Ok(7),
-                0x0226_4c20 => Ok(1),
-                0x0226_4a28 => Ok(0xdead_beef),
-                0x0226_4e28 => Ok(2),
-                0x0226_4c30 => Ok(0x0226_4620),
-                0x0226_4c40 => Ok(timer),
-                0x0226_4c38 => Ok(0x7654_3210),
-                0x0226_4c3c => Ok(0xfedc_ba98),
-                _ => word(address),
-            }
-        };
+        let read = scheduler_word;
         let Observation::Sample(sample) =
             layout.observe_scheduler(binding, 7, &mut scratch, read)?
         else {
@@ -4103,18 +4106,21 @@ mod diagnostic_observation {
         let expected = HeapMatch {
             radio: 1,
             position: 1,
-            deadline,
+            deadline: SCHEDULER_DEADLINE,
         };
         for snapshot in sample.snapshots() {
             assert!(snapshot.context_matches());
             assert_eq!(snapshot.context().ok_or("context")?.allocated(), (3, 1, 1));
             assert_eq!(snapshot.timer(), TimerPresence::Present(expected));
             assert_eq!(snapshot.linked_timer(), Some(expected));
-            assert_eq!(snapshot.embedded_timer(), (deadline, 1, row_base));
+            assert_eq!(
+                snapshot.embedded_timer(),
+                (SCHEDULER_DEADLINE, 1, SCHEDULER_ROW)
+            );
         }
         let Observation::Sample(foreign) =
             layout.observe_scheduler(binding, 7, &mut scratch, |address| {
-                if address == context_base + 0x68 {
+                if address == SCHEDULER_CONTEXT + 0x68 {
                     Ok(0x0226_4300)
                 } else {
                     read(address)
@@ -4130,7 +4136,7 @@ mod diagnostic_observation {
         assert_eq!(foreign.snapshots()[0].linked_timer(), None);
         let Observation::Sample(wrong_role) =
             layout.observe_scheduler(binding, 7, &mut scratch, |address| {
-                if address == context_base + 0x14 {
+                if address == SCHEDULER_CONTEXT + 0x14 {
                     Ok(0x0101_1101)
                 } else {
                     read(address)
@@ -4140,9 +4146,19 @@ mod diagnostic_observation {
             return Err("missing role mismatch sample".into());
         };
         assert_eq!(wrong_role.snapshots()[0].linked_timer(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn scheduler_heap_observation_distinguishes_duplicate_changing_and_unavailable() -> TestResult {
+        use twt_dialog::diagnostic::scheduler::{Scratch, TimerPresence};
+        let layout = Layout::qualify(EPOCH, Digests::WYSE).ok_or("layout")?;
+        let binding = second_bss()?;
+        let mut scratch = Scratch::new();
+        let read = scheduler_word;
         let Observation::Sample(duplicate) =
             layout.observe_scheduler(binding, 7, &mut scratch, |address| match address {
-                0x0226_4a28 => Ok(timer),
+                0x0226_4a28 => Ok(SCHEDULER_TIMER),
                 0x0226_4a20 => Ok(0x7654_3210),
                 0x0226_4a24 => Ok(0xfedc_ba98),
                 _ => read(address),
