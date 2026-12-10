@@ -249,7 +249,7 @@ impl Sequence {
     ///
     /// # Errors
     /// The host has not finished restoring both members.
-    pub fn recovered(&mut self) -> Result<(), Error<core::convert::Infallible>> {
+    pub const fn recovered(&mut self) -> Result<(), Error<core::convert::Infallible>> {
         if !matches!(&self.phase, Phase::Complete(complete) if complete.resumed) {
             self.invalidate();
             return Err(Error::Authority);
