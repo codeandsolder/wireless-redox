@@ -5,9 +5,8 @@
 //! into a mailbox does not copy its packet bytes or allocate memory.
 
 use crate::{
-    pci::RingKind,
+    mcu_rx::Origin,
     rx::{self, Frame},
-    session::Epoch,
 };
 
 /// Stable caller-owned slots for a bounded FIFO.
@@ -135,15 +134,13 @@ pub enum Error {
     Incomplete,
     /// Scratch or an actual packet extent disagrees with descriptor metadata.
     Extent,
-    /// The physical ring is not a receive ring.
-    Source,
 }
 
 /// A movable MCU message record with preallocated CPU-only fragment slots.
 #[derive(Debug)]
 pub struct Message<S> {
     storage: S,
-    origin: Option<(Epoch, RingKind)>,
+    origin: Option<Origin>,
     count: usize,
     length: usize,
 }
@@ -170,15 +167,7 @@ impl<S: rx::Storage> Message<S> {
     ///
     /// # Errors
     /// Storage is occupied, too small, or the frame no longer owns all bytes.
-    pub fn fill(
-        &mut self,
-        epoch: Epoch,
-        ring: RingKind,
-        frame: &mut Frame<'_, S::Owner>,
-    ) -> Result<(), Error> {
-        if ring.is_tx() {
-            return Err(Error::Source);
-        }
+    pub fn fill(&mut self, origin: Origin, frame: &mut Frame<'_, S::Owner>) -> Result<(), Error> {
         if self.origin.is_some() {
             return Err(Error::Storage);
         }
@@ -202,13 +191,13 @@ impl<S: rx::Storage> Message<S> {
         }
         self.count = count;
         self.length = frame.length();
-        self.origin = Some((epoch, ring));
+        self.origin = Some(origin);
         Ok(())
     }
 
     /// Original epoch and physical receive stream, including before a copy.
     #[must_use = "match the message to the active MCU session"]
-    pub const fn origin(&self) -> Option<(Epoch, RingKind)> {
+    pub const fn origin(&self) -> Option<Origin> {
         self.origin
     }
 

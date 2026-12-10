@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
+#[path = "support/mcu_rx.rs"]
+mod mcu_rx;
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
@@ -12,7 +14,7 @@ use wireless_mt7925::{
     mmio::{Address, Io, Registers},
     pci::{RINGS, RingMemory},
     session::{Epoch, Event, Session},
-    transport::{Link, Publication, Received, SessionTransport},
+    transport::{Link, Observation, Publication, Received, SessionTransport},
 };
 
 const DEVICE: NonZeroU64 = NonZeroU64::MIN;
@@ -186,7 +188,7 @@ impl Control for Port {
 
 #[derive(Debug)]
 struct MockLink {
-    epoch: Epoch,
+    ingress: mcu_rx::Fixture,
     misc: Rc<Cell<u32>>,
     last: Option<(u8, u8, u8)>,
     commands: Vec<u8>,
@@ -202,7 +204,7 @@ struct MockLink {
 impl MockLink {
     const fn new(epoch: Epoch, misc: Rc<Cell<u32>>) -> Self {
         Self {
-            epoch,
+            ingress: mcu_rx::Fixture::new(epoch),
             misc,
             last: None,
             commands: Vec::new(),
@@ -283,13 +285,15 @@ impl Link for MockLink {
         scratch[37] = seq;
         scratch[40] = status;
         Ok(Some(Received {
-            epoch: self.epoch,
-            ring: wireless_mt7925::pci::RingKind::RxMcu,
+            origin: self
+                .ingress
+                .stamp(wireless_mt7925::pci::RingKind::RxMcu, self.clock)
+                .map_err(|_| 1_u8)?,
             len: if matches!(id, 7 | 0x10) { 41 } else { 44 },
         }))
     }
 
-    fn event(&mut self, _: Event<'_>) -> Result<(), u8> {
+    fn event(&mut self, _: Observation<'_>) -> Result<(), u8> {
         Err(1)
     }
 
@@ -581,6 +585,7 @@ struct ConfigExchange {
 
 #[derive(Debug)]
 struct ConfigLink {
+    ingress: mcu_rx::Fixture,
     exchanges: std::collections::VecDeque<ConfigExchange>,
     next: Option<(u8, ConfigExchange)>,
 }
@@ -620,13 +625,15 @@ impl Link for ConfigLink {
         scratch[38] = 2;
         scratch[44..len].copy_from_slice(&exchange.response);
         Ok(Some(Received {
-            epoch: EPOCH,
-            ring: wireless_mt7925::pci::RingKind::RxMcu,
+            origin: self
+                .ingress
+                .stamp(wireless_mt7925::pci::RingKind::RxMcu, 0)
+                .map_err(|_| 1_u8)?,
             len,
         }))
     }
 
-    fn event(&mut self, _: Event<'_>) -> Result<(), u8> {
+    fn event(&mut self, _: Observation<'_>) -> Result<(), u8> {
         Err(1)
     }
     fn flush_firmware(&mut self, _: u64) -> Result<(), u8> {
@@ -699,6 +706,7 @@ fn runtime_configuration_is_epoch_bound_and_checks_result() -> Result<(), String
         board[16] = 1;
         board[49] = 1;
         let mut link = ConfigLink {
+            ingress: mcu_rx::Fixture::default(),
             exchanges: [
                 ConfigExchange {
                     command: 0x0e,

@@ -8,6 +8,7 @@
 use crate::{
     firmware::Transport,
     mcu::{self, Command, Response},
+    mcu_rx::Origin,
     pci::RingKind,
     session::{self, Epoch, Event, Ingress, Reply, Session, Ticket},
 };
@@ -24,15 +25,78 @@ pub enum Publication<E> {
     Ambiguous(E),
 }
 
-/// Extent and device generation of a complete received MCU frame.
+/// Extent and original mailbox admission of a complete received MCU frame.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Received {
-    /// Device epoch assigned when the frame entered the receive path.
-    pub epoch: Epoch,
-    /// Physical receive stream carrying the original frame.
-    pub ring: RingKind,
+    /// Original serialized admission, including physical stream and time.
+    pub origin: Origin,
     /// Actual byte count copied to the caller-provided receive storage.
     pub len: usize,
+}
+
+/// The original raw event paired with its retained ingress receipt.
+/// A borrowed receipt avoids enlarging each deferred callback's stack frame.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Observation<'a> {
+    origin: &'a Origin,
+    event: Event<'a>,
+}
+
+impl<'a> Observation<'a> {
+    /// Raw event view in its original physical stream.
+    #[must_use]
+    pub const fn event(self) -> Event<'a> {
+        self.event
+    }
+
+    /// Original mailbox receipt, not a new sample at callback time.
+    #[must_use]
+    pub const fn origin(self) -> &'a Origin {
+        self.origin
+    }
+}
+
+/// Session routing result carrying original event admission metadata.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Routed<'a> {
+    /// Original unsolicited event and host admission.
+    Event(Observation<'a>),
+    /// Valid frame unrelated to the current transaction.
+    Unmatched,
+    /// Original solicited response matched the session owner.
+    Completed {
+        /// Matched original transaction.
+        ticket: Ticket,
+        /// Decoded response.
+        response: Response<'a>,
+    },
+}
+
+impl Received {
+    /// Decode exactly the received extent under the original epoch and
+    /// physical stream, pairing an unsolicited event with its admission.
+    ///
+    /// # Errors
+    /// Invalid extent, malformed frame or invalid session routing.
+    pub fn route<'a>(
+        &'a self,
+        session: &mut Session,
+        scratch: &'a [u8],
+    ) -> Result<Routed<'a>, session::Error> {
+        let packet = scratch
+            .get(..self.len)
+            .ok_or(session::Error::Wire(mcu::Error::TruncatedResponse))?;
+        Ok(
+            match session.receive(self.origin.epoch(), self.origin.ring(), packet)? {
+                Ingress::Event(event) => Routed::Event(Observation {
+                    origin: &self.origin,
+                    event,
+                }),
+                Ingress::Unmatched => Routed::Unmatched,
+                Ingress::Completed { ticket, response } => Routed::Completed { ticket, response },
+            },
+        )
+    }
 }
 
 /// Platform-specific DMA and RX wait-queue adapter.
@@ -76,7 +140,7 @@ pub trait Link {
     ///
     /// # Errors
     /// The event could not be accepted.
-    fn event(&mut self, event: Event<'_>) -> Result<(), Self::Error>;
+    fn event(&mut self, event: Observation<'_>) -> Result<(), Self::Error>;
 
     /// Wait for all previously published firmware scatter descriptors to be
     /// consumed and reclaim their DMA mappings.
@@ -358,7 +422,7 @@ impl<'a, L: Link> SessionTransport<'a, L> {
         command: Command,
         payload: &[u8],
         event_id: u8,
-        validate: impl FnOnce(Event<'_>) -> Result<T, V>,
+        validate: impl FnOnce(Observation<'_>) -> Result<T, V>,
     ) -> Result<T, EventFailure<L::Error, V>> {
         if !matches!(command, Command::Unified { .. }) {
             return Err(EventFailure::Transport(Error::InvalidCommand));
@@ -379,31 +443,30 @@ impl<'a, L: Link> SessionTransport<'a, L> {
         ticket: Ticket,
         event_id: u8,
         deadline: u64,
-        validate: impl FnOnce(Event<'_>) -> Result<T, V>,
+        validate: impl FnOnce(Observation<'_>) -> Result<T, V>,
     ) -> Result<T, EventFailure<L::Error, V>> {
         loop {
             let frame = self
                 .receive_frame(deadline)
                 .map_err(EventFailure::Transport)?;
-            match self
-                .session
-                .receive(frame.epoch, frame.ring, &self.scratch[..frame.len])
+            match frame
+                .route(self.session, self.scratch)
                 .map_err(|error| EventFailure::Transport(Error::Session(error)))?
             {
-                Ingress::Event(event)
-                    if event.ring == RingKind::RxMcu
-                        && event.unified()
-                        && event.id == event_id
-                        && event.sequence == ticket.sequence().get() =>
+                Routed::Event(observation)
+                    if observation.origin().ring() == RingKind::RxMcu
+                        && observation.event().unified()
+                        && observation.event().id == event_id
+                        && observation.event().sequence == ticket.sequence().get() =>
                 {
-                    return validate(event).map_err(EventFailure::Rejected);
+                    return validate(observation).map_err(EventFailure::Rejected);
                 }
-                Ingress::Event(event) => self
+                Routed::Event(observation) => self
                     .link
-                    .event(event)
+                    .event(observation)
                     .map_err(|error| EventFailure::Transport(Error::Event(error)))?,
-                Ingress::Unmatched => {}
-                Ingress::Completed { .. } => {
+                Routed::Unmatched => {}
+                Routed::Completed { .. } => {
                     return Err(EventFailure::Transport(Error::UnexpectedTicket));
                 }
             }
@@ -423,7 +486,7 @@ impl<'a, L: Link> SessionTransport<'a, L> {
             if self.link.now_ms() >= deadline {
                 return Err(Error::Timeout);
             }
-            if frame.epoch != self.session.epoch() {
+            if frame.origin.epoch() != self.session.epoch() {
                 continue;
             }
             self.scratch.get(..frame.len).ok_or(Error::FrameExtent)?;
@@ -434,15 +497,13 @@ impl<'a, L: Link> SessionTransport<'a, L> {
     fn wait(&mut self, ticket: Ticket, deadline: u64) -> Result<usize, Error<L::Error>> {
         loop {
             let frame = self.receive_frame(deadline)?;
-            let packet = &self.scratch[..frame.len];
-            match self
-                .session
-                .receive(frame.epoch, frame.ring, packet)
+            match frame
+                .route(self.session, self.scratch)
                 .map_err(Error::Session)?
             {
-                Ingress::Event(event) => self.link.event(event).map_err(Error::Event)?,
-                Ingress::Unmatched => {}
-                Ingress::Completed {
+                Routed::Event(observation) => self.link.event(observation).map_err(Error::Event)?,
+                Routed::Unmatched => {}
+                Routed::Completed {
                     ticket: completed, ..
                 } => {
                     if completed != ticket {
