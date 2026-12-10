@@ -1124,32 +1124,26 @@ mod exchange {
         Ok(observation)
     }
 
-    #[test]
-    fn tsf_observations_use_original_shared_correlation_with_full_bounds() -> TestResult {
-        use wireless_mac80211::clock_correlation::{
-            Class, CrossTime, Domain, Estimator, Limits, Pair, Radio, Slot as SampleSlot, Workspace,
-        };
-        use wireless_mt7925::twt_dialog::{
-            Associated,
-            clock::{Failure, Qualified},
-        };
-
-        let (registry, interface, peer, _) = fixture()?;
-        let (station, route) = connected(&registry, interface, peer)?;
-        let associated = checked(Associated::new(&registry, route, &station, SCOPE))?;
-        let binding = associated.bss();
-        let domain = Domain {
+    const TSF_DOMAIN: wireless_mac80211::clock_correlation::Domain =
+        wireless_mac80211::clock_correlation::Domain {
             clock: TSF,
-            class: Class::Tsf {
-                radio: Radio {
+            class: wireless_mac80211::clock_correlation::Class::Tsf {
+                radio: wireless_mac80211::clock_correlation::Radio {
                     device: SCOPE.device,
                     radio: SCOPE.radio,
                 },
                 link: SCOPE.link,
             },
         };
-        let pair = checked(Pair::new(domain, HOST_DOMAIN))?;
-        let qualified = checked(Qualified::new(associated, pair, 0))?;
+
+    fn fitted_clock(
+        associated: twt_dialog::Associated,
+        qualified: twt_dialog::clock::Qualified,
+    ) -> TestResult<wireless_mac80211::clock_correlation::Mapping> {
+        use wireless_mac80211::clock_correlation::{
+            Estimator, Limits, Slot as SampleSlot, Workspace,
+        };
+        let binding = associated.bss();
         let mut estimator = checked(Estimator::new(
             qualified.pair(),
             Stamp {
@@ -1178,7 +1172,23 @@ mod exchange {
             assert_eq!(sample.target.ns().upper(), 5200);
             checked(estimator.push(sample))?;
         }
-        let mapping = checked(estimator.fit(&mut [Workspace::EMPTY; 2]))?;
+        checked(estimator.fit(&mut [Workspace::EMPTY; 2]))
+    }
+
+    #[test]
+    fn tsf_observations_use_original_shared_correlation_with_full_bounds() -> TestResult {
+        use wireless_mac80211::clock_correlation::{CrossTime, Pair};
+        use wireless_mt7925::twt_dialog::{Associated, clock::Qualified};
+
+        let (registry, interface, peer, _) = fixture()?;
+        let (station, route) = connected(&registry, interface, peer)?;
+        let associated = checked(Associated::new(&registry, route, &station, SCOPE))?;
+        let qualified = checked(Qualified::new(
+            associated,
+            checked(Pair::new(TSF_DOMAIN, HOST_DOMAIN))?,
+            0,
+        ))?;
+        let mapping = fitted_clock(associated, qualified)?;
         let range = checked(qualified.range(
             associated,
             mapping,
@@ -1203,6 +1213,25 @@ mod exchange {
                 .is_err()
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn tsf_mapping_rejects_replaced_association_or_clock_identity() -> TestResult {
+        use wireless_mac80211::clock_correlation::{Class, CrossTime, Domain, Pair, Radio};
+        use wireless_mt7925::twt_dialog::{
+            Associated,
+            clock::{Failure, Qualified},
+        };
+
+        let (registry, interface, peer, _) = fixture()?;
+        let (station, route) = connected(&registry, interface, peer)?;
+        let associated = checked(Associated::new(&registry, route, &station, SCOPE))?;
+        let binding = associated.bss();
+        let domain = TSF_DOMAIN;
+        let pair = checked(Pair::new(domain, HOST_DOMAIN))?;
+        let qualified = checked(Qualified::new(associated, pair, 0))?;
+        let mapping = fitted_clock(associated, qualified)?;
         let foreign = Domain {
             class: Class::HostMonotonic(nz(31)),
             ..HOST_DOMAIN
