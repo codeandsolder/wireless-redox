@@ -17,12 +17,17 @@ A static map is not derived from an unresolved negotiation or scheduled map.
 The exact remote MLD address must match the original station registry.
 Every live link must be present exactly once and join the shared association
 link incarnation with the original firmware peer and committed VDEV (local
-MLD, local and remote link addresses, BSSID, role, boot, VDEV revision).
+MLD, local and remote link addresses, BSSID, role, boot, VDEV revision,
+acknowledged primary channel and discovered physical hardware-link selector).
+The requested direction must match the original local AP/STA role.
 All partner radios must be ready, have the boot-local mapping service and a
 committed regulatory configuration, and have no incompatible pending
-monitor/key work. The group peer lock protects cohort capture; each original
-controller's ingress lock is acquired separately, then the destination ingress
-lock is held for reservation or CE publication.
+monitor/key work. The group peer lock protects cohort capture, and all
+participating radio ingress locks are retained through reservation or CE
+publication. The bounded cohort is checked for duplicate boot owners before
+acquisition. Nonblocking IRQ-save acquisition unwinds in reverse order on
+contention without consuming any existing reservation; partner monitor, country
+and timeout mutations cannot interleave with the destination doorbell.
 
 The typed transport owns one pending projection per radio. Mapping and
 descriptor preparation do not commit it. Generic WMI submission and generic
@@ -33,12 +38,43 @@ The group peer lock is retained through destination CE commit. DMA mapping
 is outside that lock. The controller's prepare, reserve, cohort and publish
 frames are separated for the kernel's 2048-byte stack limit.
 
+## Shared TX ownership
+
+The original shared scheduler now supports an incarnation- and serial-qualified,
+reversible peer-wide pause. It prevents new queue registration, enqueue,
+selection, reservation, arming and BA negotiation on every original link.
+Existing queued, selected, reserved and published owners retain their identity.
+The caller can explicitly drain the stopped FIFOs; the drain predicate checks
+actual packet, selection, sequence and BA ownership, including zero-airtime
+submissions and pending DELBA. Independent queue stops survive resume.
+The station runtime produces a borrowed drain witness only from this original
+scheduler, peer and stable key epoch; the native HTC publication requires that
+witness to name the same association peer. This is not a hardware crypto/PN
+or RX fence, nor a concrete native AP/MLO frontend.
+
+## Firmware observations
+
+Pinned QSDK 30f8398fa2da1decd57e12f771010c5a215ecab2
+(`wmi_unified.h`:2598–2625,47553–47560,47910–47940,50152–50160;
+`wmi_tlv_defs.h`:1445,1449,7762–7764,7892–7894) defines two separate events:
+
+- 0x4800c, tag 0x4e0, payload 36 B: MLD MAC, five raw priority IDs and
+  two five-bit-per-TID packed masks (primary TIDs 0/1/4/6, secondary 3/2/5/7).
+  Neither the valid priority count nor the mask-index namespace is inferred.
+- 0x4800d, tag 0x4e4, payload 8 B: status then VDEV. Status 0 is switch-TSF
+  observation (no TSF field), 1 switch expired, 2 duration expired. Unknown
+  status values are retained.
+
+Both events are strictly decoded on the original boot and acknowledged WMI
+endpoint, preserve their raw information, and are dispatched as unsequenced
+observations. Neither contains a command cookie or peer incarnation; neither
+retires a pending command nor proves applied configuration or multicast route.
+
 ## Remaining integration and acceptance
 
-The real upper TX, BA, key and PN producer gates must be held by the native
-MLO caller, including quiescence of incompatible queued and submitted work.
-The typed transport does not itself implement that upper-layer drain or
-prove firmware command completion. Optional tuple/preference control still
+The concrete native MLO caller must join the shared TX pause and the real
+hardware key/PN, RX and physical producer fences through the operation.
+Optional tuple/preference control still
 requires command-specific qualification for the original boot, and the
 mapping-only path does not establish a prior firmware tuple or multicast
 route. Do not infer firmware acknowledgment from CE retirement or the
