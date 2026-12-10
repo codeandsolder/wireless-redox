@@ -112,3 +112,13 @@ CE owner 117, primary migration 27, WMI echo 4, WSI load 11;
 159 tests passed, zero failed. Strict all-target/all-feature ath12k
 Clippy passed, including denied warnings, pedantic/nursery,
 panic/unwrap/expect, unsafe and reasoned attribute checks.
+
+## 2026-12-11 00:40 Warsaw — serial command recovery
+
+Job 238 compiled and passed the full 1,839-test workspace regression
+(230 binaries), including the actual WSI integration case in ce_owner
+and all wsi_load tests. Its final focused command named a nonexistent
+wsi_load_integration target, so publication failed after successful
+regression. Resubmit with wsi_load and ce_owner, retaining the actual
+implementation and all ownership checks. Exact original gate log:
+833cd504aa1004f17626ef645bd043c2799b2a33.gate.log.
