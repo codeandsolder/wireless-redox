@@ -698,7 +698,7 @@ fn two_radio_transaction(
                 hardware,
                 timing,
                 link: Link {
-                    incarnation: beacon.incarnation,
+                    incarnation: beacon.incarnation.saturating_add(u64::from(ieee - 1)),
                     clock: beacon.stamp.clock,
                 },
                 switch_token: Some(0x1234_5678),
