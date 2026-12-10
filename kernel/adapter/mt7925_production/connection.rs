@@ -14,7 +14,7 @@ use crate::{
     mt7925_runtime_control::{ba, ingress::Routed, notices},
     production_core::Core,
     production_station::{
-        Joined, ManagementContext, PortRequest, PrivatePeer, TerminalConnection,
+        ManagementContext, PortRequest, PrivatePeer, TerminalConnection,
         TerminationProgress, management_tx_error,
     },
     streaming::CpuPacket,
@@ -1603,25 +1603,27 @@ where
     /// requirement is deliberately separate from acknowledged removal.
     #[inline(never)]
     fn drain_exposed(&self, ticket: Ticket) -> DResult<Effect> {
-        let (origin, peer, recovery) = self.core.terminal(self.wiphy, |frontend, _| {
-            (self.project)(frontend)?.data.begin_exposed_drain(
-                self.interface,
-                ticket,
-                crate::mt7925::monotonic_ms(),
-            )
-        })??;
-        loop {
-            let joined = self.core.terminal(self.wiphy, |frontend, _| {
-                (self.project)(frontend)?.data.drain(self.interface)
+        let (origin, peer, recovery, endpoint, activation) =
+            self.core.terminal(self.wiphy, |frontend, _| {
+                let device = (self.project)(frontend)?;
+                let (origin, peer, recovery) = device.data.begin_exposed_drain(
+                    self.interface,
+                    ticket,
+                    crate::mt7925::monotonic_ms(),
+                )?;
+                let endpoint = device.endpoint(self.interface).ok_or(dispatch::Error::STALE)?;
+                let activation = endpoint.active();
+                Ok::<_, dispatch::Error>((origin, peer, recovery, endpoint, activation))
             })??;
-            match joined {
-                None => break,
-                Some(Joined::Release(packet)) => drop(packet),
-                Some(Joined::Status) => terminal::Deferred::request_status(&self.terminal),
-                Some(Joined::Management(..) | Joined::Fault) => {
-                    return Err(dispatch::Error::PROTOCOL);
-                }
-            }
+        // Join the exact host producer outside Core and Port. The deferred
+        // terminal service alone drains the closed software FIFO.
+        if let Some(activation) = activation
+            && !endpoint.deactivate(activation)
+        {
+            return Err(dispatch::Error::STALE);
+        }
+        if !endpoint.association_drained() {
+            return Err(dispatch::Error::BUSY);
         }
         let result = self.port.with_live(|mut live| {
             let shared = self.core.terminal(self.wiphy, |frontend, _| {

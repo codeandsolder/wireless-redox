@@ -474,6 +474,39 @@ impl Destination {
         transport.terminate(ticket)
     }
 
+    /// Join the original Installed receipt and host activation separately
+    /// from the general effect dispatcher, keeping the native stack bounded.
+    #[inline(never)]
+    fn execute_association_install(
+        &self,
+        id: InterfaceId,
+        ticket: mlme::Ticket,
+        work: mlme::Work,
+        pending: &PendingControl,
+    ) -> DResult<mlme::Effect> {
+        let routed = pending.routed.as_ref().ok_or(dispatch::Error::STALE)?;
+        if routed.effect().work != work {
+            return Err(dispatch::Error::STALE);
+        }
+        let transport = self
+            .core
+            .live(self.id, |frontend, _| frontend.0.management_transport(id))??;
+        transport.program_association(routed)?;
+        let next = transport.join_data_policy(ticket)?;
+        self.activate_installed(id, ticket.connection())?;
+        Ok(next)
+    }
+
+    /// The Installed join has completed and the original Port gate has
+    /// been released. No live success notice may escape before activation.
+    #[inline(never)]
+    fn activate_installed(&self, id: InterfaceId, connection: mlme::ConnectionId) -> DResult<()> {
+        let data = self.core.live(self.id, |frontend, _| {
+            frontend.0.data_transport(id, connection)
+        })??;
+        data.activate().map(|_| ())
+    }
+
     #[inline(never)]
     fn execute_work(
         &self,
@@ -491,6 +524,9 @@ impl Destination {
         }
         if let mlme::Work::Drain(ticket, _) | mlme::Work::Recover(ticket) = work {
             return self.execute_connection_drain(id, ticket);
+        }
+        if let mlme::Work::InstallAssociation(ticket, _) = work {
+            return self.execute_association_install(id, ticket, work, pending);
         }
         let transport = self
             .core
@@ -534,18 +570,6 @@ impl Destination {
                     },
                 )?;
                 mlme::Effect::NONE
-            }
-            mlme::Work::InstallAssociation(ticket, _) => {
-                let routed = pending.routed.as_ref().ok_or(dispatch::Error::STALE)?;
-                if routed.effect().work != work {
-                    return Err(dispatch::Error::STALE);
-                }
-                transport.program_association(routed)?;
-                // Physical BSS/STA/EDCA and original queue bindings are
-                // acknowledged. Join native control-port admission and
-                // Installed before #361 commits the original endpoint.
-                // Live notices check that endpoint before publication.
-                transport.join_data_policy(ticket)?
             }
             mlme::Work::SetPort(ticket, _) => transport.join_data_policy(ticket)?,
             // The association/data owner, userspace notifications and

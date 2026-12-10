@@ -11,7 +11,7 @@
 use core::{mem::replace, num::NonZeroU64};
 
 use crate::{
-    mac_txs::Status,
+    mac_txs::{ReportFormat, Status},
     session::Epoch,
     txfree::{Counters, PairGroup},
 };
@@ -47,6 +47,7 @@ pub struct Ticket {
     station: Station,
     pid: u8,
     serial: u64,
+    format: ReportFormat,
 }
 
 impl Ticket {
@@ -54,6 +55,12 @@ impl Ticket {
     #[must_use = "encode only the PID belonging to this reservation"]
     pub const fn pid(self) -> u8 {
         self.pid
+    }
+
+    /// Body format requested by the original descriptor.
+    #[must_use = "Qualify the received status against the original requested format"]
+    pub const fn format(self) -> ReportFormat {
+        self.format
     }
 
     /// Full host station identity.
@@ -160,7 +167,7 @@ impl Receipt {
     /// Reports from different stations at the same tick have no common
     /// sequence. Clock regression, replay and foreign epochs cannot replace
     /// retained evidence.
-    #[must_use]
+    #[must_use = "Reject stale or replayed telemetry before replacing retained evidence"]
     pub fn report_newer_than(&self, previous: &Self) -> bool {
         let (Outcome::Reported { timing: now, .. }, Outcome::Reported { timing: before, .. }) =
             (self.outcome, previous.outcome)
@@ -245,7 +252,7 @@ struct Pending<T> {
 enum State<T> {
     Free,
     Live(Pending<T>),
-    Quarantined,
+    Quarantined(ReportFormat),
 }
 
 /// Caller-allocated PID metadata. No DMA-owned packet is stored here.
@@ -414,7 +421,7 @@ impl<S: Storage> Pool<S> {
 
     /// Raw aggregate evidence attached to this exact station lifetime.
     /// These counters cover only qualified TX-free sections, not all TX.
-    #[must_use]
+    #[must_use = "Keep aggregate TX-free evidence separate from complete traffic counters"]
     pub const fn txfree_counters(&self) -> &Counters {
         &self.txfree
     }
@@ -450,7 +457,7 @@ impl<S: Storage> Pool<S> {
             .storage
             .slots()
             .iter()
-            .filter(|slot| matches!(slot.0, State::Quarantined))
+            .filter(|slot| matches!(slot.0, State::Quarantined(_)))
             .count();
         let quarantined = u32::try_from(quarantined).unwrap_or_default();
         let count = u32::try_from(self.storage.slots().len()).unwrap_or_default();
@@ -532,7 +539,7 @@ impl<S: Storage> Pool<S> {
     ///
     /// # Errors
     /// Admission closed, inventory exhausted or host serial exhausted.
-    pub fn reserve(&mut self) -> Result<Ticket, Error> {
+    pub fn reserve(&mut self, format: ReportFormat) -> Result<Ticket, Error> {
         if self.closing {
             return Err(Error::Closed);
         }
@@ -555,6 +562,7 @@ impl<S: Storage> Pool<S> {
             station: self.station,
             pid,
             serial,
+            format,
         };
         slot.0 = State::Live(Pending {
             ticket,
@@ -578,14 +586,18 @@ impl<S: Storage> Pool<S> {
     ///
     /// # Errors
     /// Closed admission or an inconsistent/exhausted original PID owner.
-    pub fn reserve_sample(&mut self, now_ms: u64) -> Result<Option<Ticket>, Error> {
+    pub fn reserve_sample(
+        &mut self,
+        format: ReportFormat,
+        now_ms: u64,
+    ) -> Result<Option<Ticket>, Error> {
         if self.closing {
             return Err(Error::Closed);
         }
         if self.sample.is_some() || now_ms < self.sample_after_ms || self.free.count_ones() < 2 {
             return Ok(None);
         }
-        let ticket = self.reserve()?;
+        let ticket = self.reserve(format)?;
         self.sample = Some(ticket.pid());
         self.sample_after_ms = now_ms.saturating_add(SAMPLE_INTERVAL_MS);
         Ok(Some(ticket))
@@ -737,12 +749,16 @@ impl<S: Storage> Pool<S> {
             return Observation::Unknown;
         };
         match &mut slot.0 {
-            State::Free => Observation::Unknown,
-            State::Quarantined => {
+            State::Quarantined(format) if status.format == *format as u8 => {
                 self.free(index);
                 Observation::Late
             }
-            State::Live(pending) if !pending.published => Observation::Unknown,
+            State::Free | State::Quarantined(_) => Observation::Unknown,
+            State::Live(pending)
+                if !pending.published || status.format != pending.ticket.format as u8 =>
+            {
+                Observation::Unknown
+            }
             State::Live(pending) if pending.report.is_some() => Observation::Duplicate,
             State::Live(pending) => {
                 if let Some(retired) = pending.retired.take() {
@@ -811,11 +827,16 @@ impl<S: Storage> Pool<S> {
     #[must_use = "deliver each timed-out CPU owner exactly once"]
     pub fn expire_one(&mut self, now: u64) -> Option<Completion<S::Owner>> {
         let index = self.waiters().find(|(_, deadline)| now >= *deadline)?.0;
+        let slot = self.storage.slots_mut().get_mut(index)?;
+        let State::Live(pending) = &slot.0 else {
+            return None;
+        };
+        let format = pending.ticket.format;
         let State::Live(Pending {
             ticket,
             retired: Some(retired),
             ..
-        }) = replace(&mut self.storage.slots_mut()[index].0, State::Quarantined)
+        }) = replace(&mut slot.0, State::Quarantined(format))
         else {
             return None;
         };

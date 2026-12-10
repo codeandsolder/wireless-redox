@@ -611,6 +611,7 @@ impl Account {
             format: Format::Ethernet { qos: tid.is_some() },
             tid: tid.map_or(0, |tid| tid.get()),
             pid: 1,
+            report_format: wireless_mt7925::mac_txs::ReportFormat::Packet,
             protection,
             flags: policy.flags,
             timing: Timing::Normal,
@@ -743,6 +744,7 @@ pub(crate) fn management_packet(
         format: Format::Native,
         tid: 0,
         pid: 1,
+        report_format: wireless_mt7925::mac_txs::ReportFormat::Packet,
         protection: if receipt.key().is_some() {
             mac_tx::Protection::Encrypt
         } else {

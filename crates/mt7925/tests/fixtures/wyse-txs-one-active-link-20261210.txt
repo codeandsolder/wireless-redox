@@ -1,0 +1,43 @@
+# Wyse stock mt7925_common, one active MLD link on 2412 MHz, 2026-12-10.
+# host trace timestamp integer microseconds followed by 12 hex words.
+# run capture.txt SHA256 f065f0ed17b907aabe4782bd476acfe0097d2aebb30b71330e657e1028ebc027
+1133154439 00008000 05800216 0001004a 0300004f 00031ff5 8217d6f4 00000000 ffff8f95 deadbeef deadbeef deadbeef deadbeef
+1133178191 00008000 05900616 0001008b 0300004f 00037ddb 8217d992 00006970 ffff9095 deadbeef deadbeef deadbeef deadbeef
+1133202076 00008000 05a01016 0001005b 0300004f 0003d6f5 8217dcac 0000534e ffff9094 deadbeef deadbeef deadbeef deadbeef
+1133262513 1c108000 00002416 000100ef 0300004f 0004c48a c217e37c 0000584d ffff9095 deadbeef deadbeef deadbeef deadbeef
+1133273528 1c108000 00102e16 000100d9 0300004f 0004ef9c c217e4e3 0000574e ffff9095 deadbeef deadbeef deadbeef deadbeef
+1133388603 000087cb 0009751a 000100ff 03000008 b01a0106 c217f2ce ffffffff ffff9699 deadbeef deadbeef deadbeef deadbeef
+1134381537 000087cb 0019121a 00010012 03000008 b02926f5 c2186cea ffffffff ffff9699 deadbeef deadbeef deadbeef deadbeef
+1135385300 000087cb 0029ac1a 0001001f 03000008 b0387808 c218e766 ffffffff ffff9599 deadbeef deadbeef deadbeef deadbeef
+1136396565 1c0087cb 0029601a 00010009 03000008 b047e78f c21962f9 ffffffff ffff9699 deadbeef deadbeef deadbeef deadbeef
+# BEGIN_SMALL_PINGS
+1136723818 000087cb 00797b1a 00010008 03000008 b04ce39e c2198ada ffffffff ffff969a deadbeef deadbeef deadbeef deadbeef
+1136983309 000087cb 00b9861a 00010009 03000008 b050db2b c219aa96 ffffffff ffff9699 deadbeef deadbeef deadbeef deadbeef
+1137330828 000087cb 00f9911a 00010074 03000008 b056278a c219d48e ffffffff ffff959a deadbeef deadbeef deadbeef deadbeef
+1137677945 000087cb 0129221a 000105f5 03000008 b05b735f c219f96b ffffffff ffff959a deadbeef deadbeef deadbeef deadbeef
+1137931861 000087cb 0149031a 00010097 03000008 b05f5308 c21a1dc7 ffffffff ffff969a deadbeef deadbeef deadbeef deadbeef
+1138229501 000087cb 0179491a 00010011 03000008 b063ddab c21a42a2 ffffffff ffff959a deadbeef deadbeef deadbeef deadbeef
+1138536740 000087cb 0199921a 0001004e 03000008 b0688dbf c21a67e6 ffffffff ffff969a deadbeef deadbeef deadbeef deadbeef
+1138833450 000087cb 01b9bb1a 00010009 03000008 b06d1424 c21a8c5e ffffffff ffff969a deadbeef deadbeef deadbeef deadbeef
+1139138277 000087cb 01d9d31a 00010008 03000008 b071bc11 c21ab19e ffffffff ffff969a deadbeef deadbeef deadbeef deadbeef
+1139440514 000087cb 02093c1a 00010013 03000008 b0765840 c21ad675 ffffffff ffff969a deadbeef deadbeef deadbeef deadbeef
+1139742648 000087cb 0229fd1a 00010009 03000008 b07af357 c21afb58 ffffffff ffff969a deadbeef deadbeef deadbeef deadbeef
+1140045462 000087cb 02493e1a 0001002a 03000008 b07f933b c21b2036 ffffffff ffff969a deadbeef deadbeef deadbeef deadbeef
+1140365309 000087cb 02698e1a 00010257 03000008 b084745c c21b4512 ffffffff ffff9598 deadbeef deadbeef deadbeef deadbeef
+1140648224 000087cb 0289a21a 00010008 03000008 b088c67b c21b69f2 ffffffff ffff979a deadbeef deadbeef deadbeef deadbeef
+# BEGIN_LARGE_PINGS
+1140968843 000087cb 02b9ff1a 000100b0 03000008 b08da9a9 c21b9065 ffffffff ffff969a deadbeef deadbeef deadbeef deadbeef
+1141267893 000087cb 02d9c41a 00010075 03000008 b0923a11 c21bb523 ffffffff ffff969a deadbeef deadbeef deadbeef deadbeef
+1141567694 000087cb 0309061a 0001000a 03000008 b096cc2e c21bda1f ffffffff ffff979a deadbeef deadbeef deadbeef deadbeef
+1141866453 000087cb 0329241a 0001000a 03000008 b09b5b4f c21bfe98 ffffffff ffff979a deadbeef deadbeef deadbeef deadbeef
+1142174606 000087cb 0349911a 0001006c 03000008 b0a00fba c21c23d9 ffffffff ffff979a deadbeef deadbeef deadbeef deadbeef
+1142473782 000087cb 0369c61a 00010014 03000008 b0a4a057 c21c48b6 ffffffff ffff979a deadbeef deadbeef deadbeef deadbeef
+1142778051 000087cb 03895a1a 0001005c 03000008 b0a944ec c21c6d93 ffffffff ffff969a deadbeef deadbeef deadbeef deadbeef
+1143077690 000087cb 03a9371a 0001000a 03000008 b0add641 c21c9270 ffffffff ffff969b deadbeef deadbeef deadbeef deadbeef
+1143377987 000087cb 03c9521a 00010038 03000008 b0b26c64 c21cb6f3 ffffffff ffff959a deadbeef deadbeef deadbeef deadbeef
+1143681668 000087cb 03e9591a 0001000a 03000008 b0b70d86 c21cdc2a ffffffff ffff959a deadbeef deadbeef deadbeef deadbeef
+1143983682 000087cb 04097e1a 00010032 03000008 b0bbaa4c c21d00e8 ffffffff ffff959a deadbeef deadbeef deadbeef deadbeef
+1144302447 000087cb 0429d91a 0001025d 03000008 b0c08764 c21d25a6 ffffffff ffff9499 deadbeef deadbeef deadbeef deadbeef
+1144588149 000087cb 0449731a 0001003d 03000008 b0c4e354 c21d4aa5 ffffffff ffff949b deadbeef deadbeef deadbeef deadbeef
+1144885394 000087cb 04699b1a 00010017 03000008 b0c96d5c c21d6f1c ffffffff ffff949a deadbeef deadbeef deadbeef deadbeef
+1145191072 000087cb 0489a81a 0001003d 03000008 b0ce1654 c21d943e ffffffff ffff949a deadbeef deadbeef deadbeef deadbeef

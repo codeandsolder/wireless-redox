@@ -3,8 +3,9 @@
 //!
 //! The accepted MT7925 record formats are 0 and 1. The wire field masks
 //! come from the pinned mt76 Connac3 header, not a second status engine.
-//! Timing, power, noise and antenna validity have not been calibrated on
-//! this device; raw field codes are not converted into physical units.
+//! The observed packet clock relation has a nominal 32-us code scale;
+//! endpoints, clock epochs, power, noise and antenna validity are not
+//! calibrated. No raw device timing is promoted to RF airtime or latency.
 //! A record is not an ownership receipt until the existing PID pool matches
 //! it and returns the original CPU packet.
 
@@ -64,7 +65,7 @@ pub struct Common {
     pub power_code: u8,
     /// Raw beamforming status code.
     pub beamforming_code: u8,
-    /// TX delay field; its unit is not qualified.
+    /// Raw TX delay field; see the nominal format-zero clock relation.
     pub delay_code: u16,
     /// Fixed-rate flag.
     pub fixed_rate: bool,
@@ -93,6 +94,42 @@ pub struct Packet {
     pub noise_codes: [u8; 4],
     /// RCPI fields in antenna order, without qualified antenna validity.
     pub rcpi_codes: [u8; 4],
+}
+
+/// Nominal relation between the three original format-zero clock codes.
+///
+/// The stock and reference-driver physical traffic captures establish
+/// that subtracting 32 times (front-time code plus delay code) from the
+/// timestamp yields a nearly constant modulo-2^30 offset within a
+/// stable device clock segment. This describes code scale, not a
+/// calibrated RF interval, globally synchronized clock, or verified
+/// firmware endpoint. Other firmware producers may differ.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PacketClockRelation {
+    timestamp: u32,
+    front_time: u32,
+    delay: u16,
+}
+
+impl PacketClockRelation {
+    /// Nominal 32-us encoded delay, not calibrated packet or RF latency.
+    #[must_use = "retain the original timing code provenance"]
+    pub const fn nominal_delay_us(self) -> u32 {
+        self.delay as u32 * 32
+    }
+
+    /// Candidate inter-clock offset, modulo 2^30 nominal microseconds.
+    ///
+    /// Compare only within an independently continuous original hardware
+    /// clock segment; authentication, resets and separate radios can
+    /// change the offset. This is diagnostic evidence, not a timebase.
+    #[must_use = "do not treat a wrapping offset as absolute time"]
+    pub const fn nominal_offset_code(self) -> u32 {
+        self.timestamp
+            .wrapping_sub(self.front_time * 32)
+            .wrapping_sub(self.nominal_delay_us())
+            & 0x3fff_ffff
+    }
 }
 
 /// Interpretation of an RCPI octet, without claiming a calibrated antenna
@@ -140,34 +177,20 @@ impl Packet {
     }
 }
 
-/// Format-one MPDU count and byte fields, with the original wire extent.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Mpdu {
-    /// Eight-bit count.
-    pub count: u8,
-    /// Twenty-four-bit byte field; coverage/retry inclusion is unqualified.
-    pub bytes: u32,
-}
-
-/// Format-one counters. No inferred success, per-packet ACK, delivered
-/// payload, or retry denominator may be derived from these fields alone.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Aggregate {
-    /// MPDU TX fields.
-    pub tx: Mpdu,
-    /// MPDU fail fields.
-    pub fail: Mpdu,
-    /// MPDU retry fields.
-    pub retry: Mpdu,
-}
-
-/// Mutually exclusive interpretation of words five through seven.
+/// Format-qualified interpretation of words five through seven.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Body {
-    /// Format zero.
+    /// Physically observed format-zero packet layout.
     Packet(Packet),
-    /// Format one; not the distinct MT7928/PPDU scaled counter format.
-    Aggregate(Aggregate),
+    /// Original format-one words, with no claimed MPDU counter semantics.
+    ///
+    /// The reference masks suggest eight-bit counts and 24-bit byte
+    /// fields. Actual MT7925 format-one reports contradict that
+    /// interpretation (e.g. failure code 255 exceeds TX code 194 in
+    /// successful traffic). Keep these words opaque until their producer
+    /// contract is established, rather than relabelling them as packet
+    /// or aggregate measurements.
+    FormatOne([u32; 3]),
 }
 
 /// Borrowed wire telemetry, including reports that have no live PID owner.
@@ -178,13 +201,6 @@ pub struct Report<'a> {
 
 const fn bits(word: u32, shift: u32, mask: u32) -> u8 {
     ((word >> shift) & mask).to_le_bytes()[0]
-}
-
-const fn mpdu(word: u32) -> Mpdu {
-    Mpdu {
-        count: word.to_le_bytes()[3],
-        bytes: word & 0x00ff_ffff,
-    }
 }
 
 impl Status {
@@ -269,8 +285,8 @@ impl Prefix {
 }
 
 impl Report<'_> {
-    /// Interpret the overlapping format-specific fields exactly once.
-    #[must_use = "keep packet and aggregate fields in separate namespaces"]
+    /// Interpret only the physically qualified format-specific fields.
+    #[must_use = "do not promote alternate format codes to qualified counters"]
     pub const fn body(self) -> Body {
         let [_, _, _, _, _, five, six, seven, ..] = self.status.raw;
         if self.status.format == 0 {
@@ -283,16 +299,27 @@ impl Report<'_> {
                 rcpi_codes: seven.to_le_bytes(),
             })
         } else {
-            Body::Aggregate(Aggregate {
-                tx: mpdu(five),
-                fail: mpdu(six),
-                retry: mpdu(seven),
-            })
+            Body::FormatOne([five, six, seven])
         }
     }
 
+    /// Observe the nominal device clock relation only for format zero.
+    /// No relation is asserted for the opaque format-one body.
+    #[must_use = "keep device timing separate from host or RF timing"]
+    pub const fn packet_clock_relation(self) -> Option<PacketClockRelation> {
+        let Body::Packet(packet) = self.body() else {
+            return None;
+        };
+        let common = self.common();
+        Some(PacketClockRelation {
+            timestamp: common.timestamp_code,
+            front_time: packet.front_time_code,
+            delay: common.delay_code,
+        })
+    }
+
     /// A known traffic class is only available from format zero's `QoS` bit.
-    #[must_use = "do not assign traffic from an aggregate-only field"]
+    #[must_use = "do not assign traffic from an unqualified body"]
     pub const fn traffic(self) -> rate_quality::Traffic {
         match self.body() {
             Body::Packet(packet) if packet.qos => match Tid::new(bits(self.status.raw[0], 26, 7)) {
@@ -300,7 +327,7 @@ impl Report<'_> {
                 None => rate_quality::Traffic::Unknown,
             },
             Body::Packet(_) => rate_quality::Traffic::NonQos,
-            Body::Aggregate(_) => rate_quality::Traffic::Unknown,
+            Body::FormatOne(_) => rate_quality::Traffic::Unknown,
         }
     }
 }
@@ -360,7 +387,7 @@ impl<'a> Matched<'a> {
     }
 
     /// Qualified terminal packet ACK, only for format zero with explicit
-    /// original ACK eligibility. Aggregate counters and ambiguous error
+    /// original ACK eligibility. Format one and ambiguous error
     /// combinations cannot establish an ACK.
     #[must_use = "unknown acknowledgement is not a successful transmission"]
     pub const fn packet_ack(self, policy: AckPolicy) -> Option<bool> {

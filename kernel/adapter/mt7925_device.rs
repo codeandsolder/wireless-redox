@@ -1100,6 +1100,47 @@ where
         result
     }
 
+    /// Reprogram the original disconnected interface BASIC, not the
+    /// retired association's BASIC or an invented new interface.
+    /// Keep both host status pools closed until the upper owner joins.
+    ///
+    /// # Safety
+    /// Port exclusively retains this interface. All original peer WCIDs
+    /// have been released after physical producer exclusion and both RX
+    /// prefixes/mailbox joined; BSS/link and BMC producers have also
+    /// been excluded and their old events joined. A removal ACK alone
+    /// cannot authorize this operation.
+    #[inline(never)]
+    pub(crate) unsafe fn restore_disconnected_client(
+        &mut self,
+        interface: Station,
+    ) -> core::result::Result<wireless_mt7925::station::Ticket, Failure> {
+        self.engine.check_data_idle()?;
+        let broadcast = self.stations.encode(|registry| {
+            registry.tx_bss_ref(interface)?
+                .map(|bss| bss.broadcast)
+                .ok_or(wireless_mt7925::station::Error::Phase)
+        }).map_err(mt7925_station::Failure::Registry)?;
+        if !self.context.offchannel_idle()
+            || self.context.cqm.references(interface)
+            || self.context.cqm.references(broadcast)
+        {
+            return Err(EBUSY.into());
+        }
+        let ticket = self.stations.begin_restore_client(interface)?;
+        let mut output = [0; 36];
+        let result = self.program_advance(ticket, None, |registry, target, requests| {
+            use wireless_mt7925::control;
+            requests.push(control::restore_client(registry, target.ticket(), &mut output)?, GFP_KERNEL)
+                .map_err(|_| control::Error::Storage)
+        });
+        if let Err(error) = result {
+            self.finish_failed_advance(ticket)?;
+            return Err(error);
+        }
+        Ok(ticket)
+    }
+
     #[inline(never)]
     fn encode_client_deactivation<'a>(
         registry: &wireless_mt7925::station::Registry,

@@ -732,8 +732,8 @@ mod data_tx {
         let mut tokens = core::array::from_fn::<_, 2, _>(|_| token::Slot::vacant());
         let (mut queue, backend) = queue(&mut descriptors, &mut tokens, 0)?;
         let metadata = check(Buffer::new(0x4000, tx::METADATA_BYTES))?;
-        let a = check(tracker.reserve())?;
-        let b = check(tracker.reserve())?;
+        let a = check(tracker.reserve(wireless_mt7925::mac_txs::ReportFormat::Packet))?;
+        let b = check(tracker.reserve(wireless_mt7925::mac_txs::ReportFormat::Packet))?;
         check(queue.stage(|_| Ok::<_, ()>((a, metadata))))?;
         check(queue.stage(|_| Ok::<_, ()>((b, metadata))))?;
         backend.0.borrow_mut().failure = Some(Event::PublishBarrier);

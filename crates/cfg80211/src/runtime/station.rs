@@ -124,7 +124,7 @@ impl LinkBinding {
     }
 
     /// Original physical tuning context, independent of grant renewal.
-    #[must_use]
+    #[must_use = "Resolve the original physical tuning context rather than a renewed grant"]
     pub const fn context(self) -> rf::ContextId {
         self.context
     }

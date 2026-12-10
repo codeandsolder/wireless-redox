@@ -12,7 +12,7 @@ use wireless_mt7925::{
     mac_txs::{Prefix, Reports, Status},
     session::Epoch,
     status::{ArrivalOrder, Completion, Observation, Outcome, Pool, ReportTiming, Slot, Station},
-    tx_status_telemetry::{AckPolicy, Aggregate, Body, Common, Indicator, Mpdu, Packet},
+    tx_status_telemetry::{AckPolicy, Body, Common, Indicator, Packet},
 };
 
 const EPOCH: Epoch = Epoch {
@@ -42,7 +42,7 @@ const PACKET: [u32; 12] = [
     0xfeed_beef,
     0xdead_cafe,
 ];
-const AGGREGATE: [u32; 12] = [
+const FORMAT_ONE: [u32; 12] = [
     0x5680_0619,
     0x0000_0000,
     0x9012_fedc,
@@ -64,9 +64,10 @@ fn check<T, E: Debug>(result: Result<T, E>) -> Result<T, String> {
 #[test]
 fn literal_wire_formats_and_all_scatter_boundaries() -> Result<(), String> {
     let mut wire = vec![0; 16];
-    for record in [PACKET, AGGREGATE] {
+    for record in [PACKET, FORMAT_ONE] {
         wire.extend(record.into_iter().flat_map(u32::to_le_bytes));
     }
+    wire[..4].copy_from_slice(&0x0001_0070_u32.to_le_bytes());
     for split in 0..=wire.len() {
         let slices = [&wire[..split], &[][..], &wire[split..]];
         let mut reports = check(Reports::parse(slices.into_iter()))?;
@@ -113,22 +114,12 @@ fn literal_wire_formats_and_all_scatter_boundaries() -> Result<(), String> {
         assert!(!report.has(Indicator::RtsTimeout));
         assert!(!report.has(Indicator::QueueTimeout));
         assert!(!report.has(Indicator::TxopTimeout));
-        let aggregate = reports.next().ok_or("missing aggregate")?;
-        assert_eq!(aggregate.raw, AGGREGATE);
-        let report = aggregate.telemetry().ok_or("missing format one")?;
+        let alternate = reports.next().ok_or("missing format one")?;
+        assert_eq!(alternate.raw, FORMAT_ONE);
+        let report = alternate.telemetry().ok_or("missing format one")?;
         assert_eq!(
             report.body(),
-            Body::Aggregate(Aggregate {
-                tx: Mpdu {
-                    count: 255,
-                    bytes: 0xff_ffff
-                },
-                fail: Mpdu { count: 0, bytes: 0 },
-                retry: Mpdu {
-                    count: 165,
-                    bytes: 0x12_3456
-                },
-            })
+            Body::FormatOne([0xffff_ffff, 0, 0xa512_3456])
         );
         assert_eq!(report.traffic(), Traffic::Unknown);
         assert_eq!(report.common().timestamp_code, 1);
@@ -138,7 +129,7 @@ fn literal_wire_formats_and_all_scatter_boundaries() -> Result<(), String> {
         check(Reports::parse(wire.chunks(1)))?
             .map(|status| status.raw)
             .collect::<Vec<_>>(),
-        [PACKET, AGGREGATE]
+        [PACKET, FORMAT_ONE]
     );
     for len in 1..48 {
         assert_eq!(
@@ -146,6 +137,36 @@ fn literal_wire_formats_and_all_scatter_boundaries() -> Result<(), String> {
             Some(Error::Truncated)
         );
     }
+    Ok(())
+}
+
+#[test]
+fn declared_extent_rejects_complete_prefix_suffix_and_other_transport_layouts() -> Result<(), String>
+{
+    // All candidate packets have coherent raw record contents; the
+    // producer-declared geometry, not an accidental multiple of 48,
+    // determines whether any report can be exposed.
+    let mut wire = vec![0; 16];
+    wire.extend(PACKET.into_iter().flat_map(u32::to_le_bytes));
+    wire.extend(FORMAT_ONE.into_iter().flat_map(u32::to_le_bytes));
+    for declared in [0_u16, 8, 15, 16, 48, 64, 80, 111, 113, 160, u16::MAX] {
+        wire[..2].copy_from_slice(&declared.to_le_bytes());
+        assert_eq!(Reports::parse(wire.chunks(7)).err(), Some(Error::Truncated));
+    }
+    wire[..4].copy_from_slice(&0x0001_0070_u32.to_le_bytes());
+    assert_eq!(check(Reports::parse(wire.chunks(7)))?.count(), 2);
+    assert_eq!(
+        Reports::parse(wire[..64].chunks(7)).err(),
+        Some(Error::Truncated)
+    );
+    // A compact skb-format frame is not a raw PCIe DMA report.
+    let mut compact = vec![0; 8];
+    compact.extend(PACKET[..8].iter().flat_map(|word| word.to_le_bytes()));
+    compact[..2].copy_from_slice(&40_u16.to_le_bytes());
+    assert_eq!(
+        Reports::parse(compact.chunks(5)).err(),
+        Some(Error::Truncated)
+    );
     Ok(())
 }
 
@@ -175,7 +196,7 @@ fn every_status_indicator_is_independent_and_unsupported_formats_stay_raw() -> R
         assert!(!status.host_report()); // PID zero: not an original owner.
     }
     for format in 0..=3 {
-        let mut raw = AGGREGATE;
+        let mut raw = FORMAT_ONE;
         raw[0] = (format << 23) | (1 << 15);
         let status = Status::decode(raw);
         assert_eq!(status.telemetry().is_some(), format <= 1);
@@ -190,7 +211,12 @@ fn pool() -> Result<Pool<[Slot<u32>; 1]>, String> {
 
 fn complete(raw: [u32; 12], report_first: bool) -> Result<Completion<u32>, String> {
     let mut pool = pool()?;
-    let ticket = check(pool.reserve())?;
+    let ticket = check(
+        pool.reserve(
+            wireless_mt7925::mac_txs::ReportFormat::decode(((raw[0] >> 23) & 3) as u8)
+                .ok_or("unsupported fixture format")?,
+        ),
+    )?;
     let mut raw = raw;
     raw[0] |= 1 << 15;
     raw[2] = (raw[2] & 0xf000_ffff) | 0x0012_0000;
@@ -213,7 +239,7 @@ fn complete(raw: [u32; 12], report_first: bool) -> Result<Completion<u32>, Strin
 }
 
 #[test]
-fn matched_packet_and_aggregate_counts_do_not_invent_denominators() -> Result<(), String> {
+fn matched_packet_and_format_one_do_not_invent_denominators() -> Result<(), String> {
     for report_first in [true, false] {
         let mut raw = PACKET;
         raw[0] = 0x0400_0203; // HE SU MCS 3, TID 1, no error.
@@ -265,11 +291,11 @@ fn matched_packet_and_aggregate_counts_do_not_invent_denominators() -> Result<()
                 }
             );
         }
-        let completion = complete(AGGREGATE, report_first)?;
+        let completion = complete(FORMAT_ONE, report_first)?;
         let matched = completion
             .receipt()
             .telemetry()
-            .ok_or("missing aggregate report")?;
+            .ok_or("missing format-one report")?;
         assert_eq!(matched.packet_ack(AckPolicy::Required), None);
         assert_eq!(
             matched.packet_counts(AckPolicy::Required, u64::MAX),
@@ -282,7 +308,7 @@ fn matched_packet_and_aggregate_counts_do_not_invent_denominators() -> Result<()
 #[test]
 fn late_stale_and_fenced_reports_never_create_measurement_receipts() -> Result<(), String> {
     let mut pool = pool()?;
-    let ticket = check(pool.reserve())?;
+    let ticket = check(pool.reserve(wireless_mt7925::mac_txs::ReportFormat::Packet))?;
     let mut raw = PACKET;
     raw[2] = 0x0012_0000;
     raw[3] = u32::from(ticket.pid()) << 24;
@@ -309,7 +335,7 @@ fn late_stale_and_fenced_reports_never_create_measurement_receipts() -> Result<(
     assert_eq!(timeout.receipt().telemetry(), None);
     assert_eq!(pool.report(EPOCH, status, 261), Observation::Late);
     assert_eq!(pool.report(EPOCH, status, 262), Observation::Unknown);
-    let next = check(pool.reserve())?;
+    let next = check(pool.reserve(wireless_mt7925::mac_txs::ReportFormat::Packet))?;
     assert_ne!(ticket, next);
     assert_eq!(ticket.pid(), next.pid());
     check(pool.publish(next))?;
@@ -707,7 +733,7 @@ fn captured_prefixes_preserve_rate_identity_and_error_evidence() -> Result<(), S
 }
 
 #[test]
-fn packet_ack_never_promotes_aggregate_or_ambiguous_status() -> Result<(), String> {
+fn packet_ack_never_promotes_format_one_or_ambiguous_status() -> Result<(), String> {
     let errors = [16, 17, 18, 19, 20, 22];
     for format in 0..=1 {
         for mask in 0..64 {
@@ -748,7 +774,7 @@ fn packet_ack_never_promotes_aggregate_or_ambiguous_status() -> Result<(), Strin
 #[test]
 fn raw_identity_conflicts_cannot_retire_a_live_pid() -> Result<(), String> {
     let mut pool = pool()?;
-    let ticket = check(pool.reserve())?;
+    let ticket = check(pool.reserve(wireless_mt7925::mac_txs::ReportFormat::Packet))?;
     check(pool.publish(ticket))?;
     let mut raw = PACKET;
     raw[0] = 1 << 15;
@@ -841,7 +867,7 @@ fn host_clock_regression_does_not_discard_owner_or_invent_latency() -> Result<()
     for report_first in [true, false] {
         for later in [99, 100, 101] {
             let mut pool = pool()?;
-            let ticket = check(pool.reserve())?;
+            let ticket = check(pool.reserve(wireless_mt7925::mac_txs::ReportFormat::Packet))?;
             check(pool.publish(ticket))?;
             let mut raw = PACKET;
             raw[2] = u32::from(ticket.station().wlan) << 16;
@@ -880,10 +906,14 @@ fn host_clock_regression_does_not_discard_owner_or_invent_latency() -> Result<()
 
 #[test]
 fn firmware_only_reports_cannot_consume_live_or_quarantined_host_pids() -> Result<(), String> {
-    for format in 0..=1 {
+    for expected in [
+        wireless_mt7925::mac_txs::ReportFormat::Packet,
+        wireless_mt7925::mac_txs::ReportFormat::FormatOne,
+    ] {
+        let format = expected as u32;
         for retirement_first in [false, true] {
             let mut pool = pool()?;
-            let ticket = check(pool.reserve())?;
+            let ticket = check(pool.reserve(expected))?;
             check(pool.publish(ticket))?;
             let mut raw = PACKET;
             raw[0] = format << 23;
@@ -915,7 +945,7 @@ fn firmware_only_reports_cannot_consume_live_or_quarantined_host_pids() -> Resul
             assert_eq!(completion.receipt().ticket(), ticket);
             assert_eq!(*completion.owner(), 17);
 
-            let ticket = check(pool.reserve())?;
+            let ticket = check(pool.reserve(expected))?;
             check(pool.publish(ticket))?;
             assert_eq!(check(pool.retire(ticket, 18, 10))?, None);
             assert!(pool.expire_one(260).is_some());
@@ -925,13 +955,13 @@ fn firmware_only_reports_cannot_consume_live_or_quarantined_host_pids() -> Resul
                 pool.report(EPOCH, Status::decode(raw), 261),
                 Observation::Unknown
             );
-            assert!(pool.reserve().is_err());
+            assert!(pool.reserve(expected).is_err());
             raw[0] |= 1 << 15;
             assert_eq!(
                 pool.report(EPOCH, Status::decode(raw), 262),
                 Observation::Late
             );
-            assert!(pool.reserve().is_ok());
+            assert!(pool.reserve(expected).is_ok());
         }
     }
     Ok(())

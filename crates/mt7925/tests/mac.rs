@@ -22,6 +22,7 @@ const REQUEST: Request = Request {
     format: Format::Native,
     tid: 5,
     pid: 0,
+    report_format: wireless_mt7925::mac_txs::ReportFormat::Packet,
     protection: Protection::None,
     flags: Flags::NONE,
     timing: Timing::Normal,
@@ -369,6 +370,7 @@ fn status_identity_ack_and_partial_records() -> Result<(), RxError> {
             bytes.extend(word.to_le_bytes());
         }
     }
+    bytes[..4].copy_from_slice(&0x0001_0070_u32.to_le_bytes());
     for split in 0..=bytes.len() {
         assert_eq!(
             Reports::parse([&bytes[..split], &bytes[split..]].into_iter())?.collect::<Vec<_>>(),

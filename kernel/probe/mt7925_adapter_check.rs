@@ -222,6 +222,7 @@ mod lifecycle_check {
     impl<T: Send + 'static> mt7925_status::Delivery<T> for Diagnostic {
         fn complete(&self, _: mt7925_status::Retired<T>, _: mt7925_status::Evidence) {}
         fn canceled(&self, _: mt7925_mac::Packet<T>) {}
+        fn credit(&self) {}
         fn record(&self, _: Epoch, _: Record) {}
         fn fault(&self, _: status::Error) {}
     }
@@ -660,6 +661,27 @@ mod lifecycle_check {
     > = |live, origin, peer| live.remove_closed_association(origin, peer);
 
     #[used]
+    static RESTORE_DISCONNECTED_CLIENT: unsafe fn(
+        &mut Live<'_>,
+        status::Station,
+    ) -> core::result::Result<station::Ticket, mt7925_device::Failure> =
+        restore_disconnected_client;
+    unsafe fn restore_disconnected_client(
+        live: &mut Live<'_>,
+        interface: status::Station,
+    ) -> core::result::Result<station::Ticket, mt7925_device::Failure> {
+        // SAFETY: this diagnostic instantiates the adapter path only.
+        // A live caller must establish the independent producer fence.
+        unsafe { live.restore_disconnected_client(interface) }
+    }
+    #[used]
+    static ACTIVATE_RESTORED_CLIENT: fn(
+        &Live<'_>,
+        station::Ticket,
+    ) -> core::result::Result<(), mt7925_station::Failure> =
+        |live, ticket| live.stations.activate_restored_client(ticket);
+
+    #[used]
     static REMOVE_CLOSED_PEER: fn(
         &mut Live<'_>,
         status::Station,
@@ -865,7 +887,7 @@ mod lifecycle_check {
         fn drained(&self) -> bool {
             true
         }
-        fn wake(&self) {}
+        fn wake(&self, _: bool) {}
         fn record(&self, _: wireless_mt7925::session::Epoch, _: wireless_mt7925::txfree::Record) {}
         fn fault(&self, _: wireless_mt7925::status::Error) {}
     }
@@ -1014,10 +1036,13 @@ mod netdev_check {
     static ACTIVATE: fn(
         &netdev::Endpoint<Consumer>,
         InterfaceRoute,
-    ) -> Result<Activation<InterfaceRoute>> = netdev::Endpoint::activate;
+        fn(Activation<InterfaceRoute>) -> wireless_cfg80211::dispatch::Result<()>,
+    ) -> wireless_cfg80211::dispatch::Result<Activation<InterfaceRoute>> =
+        netdev::Endpoint::activate;
 
     #[used]
-    static DEACTIVATE: fn(&netdev::Endpoint<Consumer>) = netdev::Endpoint::deactivate;
+    static DEACTIVATE: fn(&netdev::Endpoint<Consumer>, Activation<InterfaceRoute>) -> bool =
+        netdev::Endpoint::deactivate;
 
     #[used]
     static UNREGISTER: fn(Endpoint) = core::mem::drop;

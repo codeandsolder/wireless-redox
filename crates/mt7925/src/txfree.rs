@@ -26,6 +26,9 @@ pub enum Error {
     Version(u8),
     /// The counted record prefix is incomplete.
     Truncated,
+    /// The declared DMA extent is smaller than the header, unaligned,
+    /// or differs from the synchronized receive extent.
+    Extent,
     /// The final two-ID word would exceed the declared MSDU count.
     Count,
 }
@@ -35,8 +38,8 @@ pub enum Error {
 pub struct Header {
     /// Number of non-sentinel MSDU IDs in the counted prefix.
     pub count: u16,
-    /// Firmware's byte-length field; the actual synchronized RX extent
-    /// bounds parsing, as in the reference.
+    /// Firmware's byte-length field, checked against the original
+    /// synchronized raw `PCIe` receive extent.
     pub rx_bytes: u16,
     /// Wire version (four through fifteen).
     pub version: u8,
@@ -143,7 +146,7 @@ impl Counters {
 
     /// The reference driver's retry-code sum, not a calibrated retry count.
     /// Returns None on overflow rather than inventing a usable total.
-    #[must_use]
+    #[must_use = "Preserve unknown overflow rather than treating it as a valid retry sum"]
     pub fn reference_retry_sum(&self) -> Option<u64> {
         if self.saturated {
             return None;
@@ -158,7 +161,7 @@ impl Counters {
 
     /// The reference driver's count of nonzero aggregate status headers.
     /// Not a count of individual failed packets.
-    #[must_use]
+    #[must_use = "Preserve unknown overflow rather than treating it as a valid failure sum"]
     pub fn reference_failure_sum(&self) -> Option<u64> {
         if self.saturated {
             return None;
@@ -186,7 +189,7 @@ pub struct PairGroup {
 
 impl PairGroup {
     /// Start a new wire pair section (None for the unpaired prefix).
-    #[must_use]
+    #[must_use = "Retain the original pair section while observing token releases"]
     pub fn new(wlan: Option<u16>) -> Self {
         Self {
             wlan,
@@ -228,7 +231,7 @@ impl PairGroup {
     }
 
     /// Original station identity, only for an unambiguous complete section.
-    #[must_use]
+    #[must_use = "Only attribute complete unambiguous sections to their original station"]
     pub const fn station(&self) -> Option<Station> {
         if self.ambiguous || self.counts.tokens == 0 || self.counts.saturated {
             None
@@ -238,7 +241,7 @@ impl PairGroup {
     }
 
     /// Raw statistics even if attribution was not possible.
-    #[must_use]
+    #[must_use = "Retain raw aggregate evidence independently of attribution"]
     pub const fn counters(&self) -> &Counters {
         &self.counts
     }
@@ -278,11 +281,12 @@ pub struct Notification<'a, I> {
 
 impl<'a, I: Iterator<Item = &'a [u8]> + Clone> Notification<'a, I> {
     /// Validate the counted prefix of the complete synchronized RX frame.
-    /// Following bytes are ignored, as in the reference implementation.
+    /// Trailing complete words inside the declared extent are ignored
+    /// after the counted token prefix, as in the reference implementation.
     ///
     /// # Errors
     /// Invalid fixed header, packet type, unsupported version, or a
-    /// truncated/over-counted token prefix.
+    /// inconsistent declared DMA extent or truncated/over-counted token prefix.
     pub fn parse(fragments: I) -> Result<Self, Error> {
         let mut words = Cursor::new(fragments);
         let first = words.word().map_err(|_| Error::Header)?;
@@ -299,6 +303,11 @@ impl<'a, I: Iterator<Item = &'a [u8]> + Clone> Notification<'a, I> {
             rx_bytes: (first & 0xffff) as u16,
             version,
         };
+        let declared = usize::from(header.rx_bytes);
+        let actual = words.clone().remaining().map_err(|_| Error::Extent)?;
+        if declared.checked_sub(8) != Some(actual) || !declared.is_multiple_of(4) {
+            return Err(Error::Extent);
+        }
         let mut remaining = header.count;
         let mut wlan = None;
         let mut validation = words.clone();
