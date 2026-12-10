@@ -31,12 +31,18 @@ for name in kernel libc libgcc1 iw libnl-tiny1 libjson-c5; do
     test "${#matches[@]}" -eq 1
     packages+=("${matches[0]}")
 done
+mkdir "$work/repo"
+for package in "${packages[@]}"; do
+    ln -s "$package" "$work/repo/${package##*/}"
+done
 "$apk" --keys-dir "$work/keys" --network=no --logfile=no verify "${packages[@]}"
+"$apk" --keys-dir "$work/keys" --network=no --logfile=no mkndx \
+    --sign "$test_tree/private-key.pem" --output "$work/repo/packages.adb" "$work"/repo/*.apk
 apk_root() {
     "$apk" --root "$work/root" --arch "$arch" --keys-dir "$work/keys" --network=no \
-        --logfile=no --repositories-file /dev/null "$@"
+        --logfile=no --repositories-file /dev/null --repository "file://$work/repo/packages.adb" "$@"
 }
-apk_root add --initdb --usermode --no-scripts "${packages[@]}"
+apk_root add --initdb --usermode --no-scripts kernel libc libgcc1 iw libnl-tiny1 libjson-c5
 check_selected_packages "$work/subset.config" "$inventory" "$apk" "$work/root" "$work"
 if check_selected_packages "$config" "$inventory" "$apk" "$work/root" "$work" > "$work/rejected" 2>&1; then
     echo 'Incomplete real production package set was accepted' >&2
@@ -51,14 +57,10 @@ if check_selected_packages "$work/subset.config" "$inventory" "$apk" "$work/root
 fi
 printf 'iw\n' | cmp -s - "$work/missing-packages"
 # Reinstall the actual package and prove acceptance is restored.
-apk_root add --no-scripts "${packages[3]}"
+apk_root add --no-scripts iw
 check_selected_packages "$work/subset.config" "$inventory" "$apk" "$work/root" "$work"
 # Authenticate identities in the installed database against the same
 # actual build archives. A correct name/version alone is insufficient.
-mkdir "$work/repo"
-for package in "${packages[@]}"; do
-    ln -s "$package" "$work/repo/${package##*/}"
-done
 check_installed_package_identities "$apk" "$work/root" "$work/repo" "$work/keys" "$work"
 database="$work/root/lib/apk/db/installed"
 cp "$database" "$work/original-installed"

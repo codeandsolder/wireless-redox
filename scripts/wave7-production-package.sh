@@ -91,16 +91,19 @@ check_selected_packages() (
     printf 'All %s selected concrete image packages installed\n' "$(wc -l < "$expected")"
 )
 
-# apk-tools 3.0.5 records the ADB package's 20-byte identity as C:Q1
-# (base64) in the installed database. Compare it to the authenticated
-# archive's info.hashes, not merely a matching package name/version.
+# OpenWrt installs from an APK index. apk-tools 3.0.5 stores the first
+# 20 bytes of the index's 32-byte package identity as C:Q1 (base64).
+# Direct APK installs use a different digest; they are not the image
+# assembly path. Regenerate the index from the exact build archives.
 check_installed_package_identities() (
     local apk=$1 root=$2 repo=$3 keys=$4 scratch=$5
     local database="$root/lib/apk/db/installed"
     local records="$scratch/installed-identities"
     local names="$scratch/installed-identities-names"
     local actual="$scratch/installed-identities-query"
-    local name version identity archive metadata hash
+    local index="$scratch/installed-identities-index.adb"
+    local metadata="$scratch/installed-identities-index.json"
+    local name version identity archive hash
     local -a packages=()
     test -f "$database" && test ! -L "$database" || return 1
     LC_ALL=C awk '
@@ -125,15 +128,19 @@ check_installed_package_identities() (
     "$apk" --root "$root" --network=no --logfile=no --repositories-file /dev/null \
         info -v | LC_ALL=C sort > "$actual" || return 1
     cmp -s "$names" "$actual" || fail 'installed APK database inventory differs'
+    # Index generation hashes the actual archives, independently of any
+    # stale repository index. All matching archives are authenticated below.
+    "$apk" --keys-dir "$keys" --network=no --logfile=no mkndx \
+        --output "$index" "$repo"/*.apk || return 1
+    "$apk" adbdump --format json "$index" > "$metadata" || return 1
     while IFS=$'\t' read -r name version identity; do
         archive="$repo/$name-$version.apk"
         test -f "$archive" || fail "installed package has no build archive: $name-$version"
-        metadata=$("$apk" adbdump --format json "$archive") || return 1
         hash=$(jq -er --arg name "$name" --arg version "$version" '
-            .info | select(.name==$name and .version==$version) |
-            .hashes | select(test("^[a-f0-9]{40}$"))
-        ' <<< "$metadata") || return 1
-        test "$identity" = "Q1$(printf '%s' "$hash" | xxd -r -p | base64 -w0)" ||
+            [.packages[] | select(.name==$name and .version==$version)] |
+            select(length==1) | .[0].hashes | select(test("^[a-f0-9]{64}$"))
+        ' "$metadata") || return 1
+        test "$identity" = "Q1$(printf '%s' "${hash:0:40}" | xxd -r -p | base64 -w0)" ||
             fail "installed APK identity differs: $name-$version"
         packages+=("$archive")
     done < "$records"
