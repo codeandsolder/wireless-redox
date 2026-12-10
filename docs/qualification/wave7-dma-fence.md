@@ -2915,3 +2915,56 @@ The original-ring cache-retirement owner on that branch is
 permanently closing; the reversible diagnostic requires an
 explicit retained-owner unblock transition, not reopening the
 terminal retirement lane.
+
+### Asynchronous recovery handoff and firmware timing (2026-12-10)
+
+Scoped commits 713c7f5b and 48d72a47 implement retained partial start
+publication, unstable mailbox deferral, completed-member retention,
+serial-bound stage permits and monotonic phase deadlines. CE owner
+and recovery suites pass 105 + 15 tests. Strict Clippy's follow-up
+reports three test-only assert_is_empty violations (umac_recovery.rs
+434, 523, 535); the tuple conversion warning was fixed. #355 claimed
+these paths during this work and received the commits and remaining
+lint findings; do not create competing PairOps implementations.
+
+Exact deployed WBE1.4 q6_fw1.b02 and q6_fw2.b02 ELF32 PT_LOAD #5
+contain the little-endian u16 default c8 00 (200) at b0464868 and
+d04cd1f0 respectively. PD1 b014d008 / PD2 d0167d7c read these
+values and b014d00c / d0167d80 loop while elapsed <= threshold.
+PD2 d0167d70 computes elapsed r20, d0167e2c passes it to the
+log descriptor d05de3f0, whose embedded format specifies
+handshake_delta_ms (PD1 equivalent descriptor b055f750).
+Thus the firmware default is 200 ms, not seconds; runtime override
+has not been excluded. Host deadlines must leave margin below this,
+and account for publication, notification and scheduling latency.
+The paired phase budget begins before the first publication/ACK,
+not after both members have replied. Timing evidence handed off:
+https://github.com/codeandsolder/wireless-redox/issues/355#issuecomment-7595649200.
+
+Vendor QSDK host dp_main.c 12770-13170 establishes the restore order:
+mask interrupts, stop TX/REO admission, join service_rings_running;
+post-reset deinitialize rings and idle list, wait 2 ms, rebuild link
+list, initialize SRNGs, reuse RX descriptors, reconcile REO commands
+and TX descriptor ownership, restore peer TIDs; only then resume
+REO/TX/interrupts. The vendor also zeroes link descriptors before
+reset; do not copy this before establishing producer exclusion.
+Native DatapathStorage transfers original allocations into Radio,
+Pools, OriginOwners and IdleBanks; dp_hw::Initialized preserves
+original parameters but srng_hw::Plan::initialize alone is not a
+runtime restore operation. It would zero descriptors and writeback
+words without reconciling software cursors, outstanding cookies,
+link claims, REO commands and peer state. Recovery must operate on
+the actual retained owners under paired post-reset authority,
+retain allocation identity and claim serials, reconcile packet
+ownership, then rebuild and rebase hardware/software rings before
+readmission. IdleBanks owns both actual coherent allocations and
+rx_link::Pool states; no replacement bank or new ownership namespace
+is appropriate. Firmware restart is not terminal isolation.
+
+#404 independently restored the exact stock image and cleared its
+hardware hold. Its native initial boot exposed a separate optional
+firmware manifest request fallback (60-second probe timeout), which
+#355/#272 are addressing. No physical session was performed here:
+the existing stock teardown hook cannot safely unwind a successful
+whole-cache block with uncertain unblock. Native retained-ring
+integration and physical terminal isolation are still required.
