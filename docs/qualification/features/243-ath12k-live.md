@@ -282,3 +282,13 @@ packed 3-bit fields at 0x14..0x1c (ten fields per register;
 (0xd1a4..0xd24c). A native implementation must update only leased
 fields and serialize these shared mapping registers with the original
 EDMA owner. These observations are not a physical activation witness.
+
+ARM64 Linux 6.18.64 Kbuild passed for `wireless_ath12k.o`,
+`ath12k_adapter_check.o`, and `probe_helper.o` with the declaration
+overlay and managed production toolchain. Standalone stack audit still
+reports the existing UL OFDMA frames (3152, 2272, 2112 bytes; #405) and
+2208-byte `rx_skb::admit_packets` probe frame, also present in earlier
+campaign logs (`wr-native-20261210-0603/restart-stack.txt`). These are
+outside the PPE change. PPE-specific non-generic emitted functions peak
+at 272 bytes; inactive generic paths are not fully codegen-qualified by
+this probe. No actual provider-backed frontend has been activated.
