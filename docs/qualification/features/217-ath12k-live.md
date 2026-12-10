@@ -162,3 +162,43 @@ and 11 peer lifecycle tests passed. No physical migration or production
 publication acceptance is inferred. The native frontend still requires
 actual MLO authorization, mapped transport owners, producer barriers and
 #311 qualification.
+
+## Owned ordered ingress and reset retirement
+
+- df2b183cdacda497f80174293e685bfadca5bb8e: physical reset retirement of
+  a migrating link first checks every original station participant's boot.
+  Complete proof terminates the registry migration gate without requiring
+  the initiating handle. Partial proof leaves all original owners intact.
+- 36293a084254de057a5b1cc2c63a01942bbd3e9b: the registry now owns the
+  qualified ingress binding and publication state. Completion batches
+  and HTT indications capture the exact migration ticket at original
+  serialized ingress, including original boot/VIF and observation stamp.
+  A premature or post-fence event latches a registry fault immediately,
+  even if it is never dispatched. No later restore can clear that fault.
+- 176cb363edc76abb6fdb1354e11b9fa4a6c9c82a: each owned captured event
+  increments its original boot's outstanding count. The event fence
+  refuses to advance while that count is nonzero. Wrong-owner delivery
+  retains the exact token; correlated delivery consumes it exactly once.
+  A discarded token requires complete physical reset. Independent reset
+  invalidates an outstanding token without relying on deferred dispatch.
+
+Final test checkpoint 6b61131a51ec9125d0217a7b42cde6575b796339:
+26 migration and 11 peer lifecycle tests passed, zero failures.
+Strict focused Clippy passed after the test-only helper extraction.
+ARM64 Linux 6.18.64 Kbuild passed using managed sccache and emitted stack
+metadata (maximum migration/peer registry frame 608 bytes). Global
+stack audit still failed the three preexisting UL-OFDMA frames; #252
+was claimed independently to correct their storage ownership.
+
+For eventual HIF integration, the doorbell publication and
+`Owner::published` must execute under the same peer registry serialization.
+Do not invoke the current self-locking HTC publish helper while already
+holding that lock. Extend the original controller's publication path to
+run the typed migration publication transition before dropping the lock,
+with actual negotiated WMI/HTT endpoints and retained mapped send tokens.
+Capture with `Completion::capture` or `Indication::capture` at original
+ordered ingress, then dispatch the owned token with `Owner::deliver`.
+Neither the raw wire command nor an event received after numeric-ID lookup
+in deferred work qualifies. This requires coordination with the active
+transport/frontend owners and actual MLO authorization; no hardware
+publication is claimed.
