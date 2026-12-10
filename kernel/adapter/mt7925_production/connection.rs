@@ -682,6 +682,7 @@ where
         )?;
         owner.prepared = None;
         owner.association_offer = None;
+        owner.association_ies = None;
         owner.connection = Some(connection);
         self.data.wake_deadline();
         Ok(effect)
@@ -1250,6 +1251,69 @@ where
             .map_err(errno)?
     }
 
+    /// Join standalone authentication to the association-specific
+    /// preparation phase. The concrete Wyse profile has exactly one link;
+    /// its existing acknowledged channel/WCID remains the original owner.
+    /// No second peer or RF reservation is manufactured.
+    #[inline(never)]
+    pub(crate) fn prepare_association_transition(&self, ticket: Ticket) -> DResult<Effect> {
+        use wireless_mac80211::mlme::Work;
+        use wireless_mt7925::control::StationState;
+        self.port
+            .with_live(|live| {
+                let (work, source, program) = self.driver_route(&live, ticket, None)?;
+                if work != Work::PrepareAssociation(ticket)
+                    || program.state != StationState::Authenticated
+                    || source.link().id != 0
+                {
+                    return Err(dispatch::Error::STALE);
+                }
+                self.core.live(self.wiphy, |frontend, registry| {
+                    let device = (self.project)(frontend)?;
+                    let (work, binding) =
+                        device
+                            .data
+                            .driver_binding(registry, self.interface, ticket, None)?;
+                    if work != Work::PrepareAssociation(ticket) || binding.source() != source {
+                        return Err(dispatch::Error::STALE);
+                    }
+                    let now = crate::mt7925::monotonic_ms();
+                    let (proofs, permit) = {
+                        let owner = device.data.station_mut(self.interface)?;
+                        let connection = owner
+                            .connection
+                            .as_ref()
+                            .ok_or(dispatch::Error::NOT_CONNECTED)?;
+                        let request = owner
+                            .native
+                            .request(ticket.connection())
+                            .ok_or(dispatch::Error::STALE)?;
+                        if request.target.mld()
+                            || request.target.mask() != 1
+                            || connection.association().is_none()
+                        {
+                            return Err(dispatch::Error::UNSUPPORTED);
+                        }
+                        let prepared = owner.prepared.as_ref().ok_or(dispatch::Error::STALE)?;
+                        (prepared.proofs.clone(), prepared.permit)
+                    };
+                    if !live.context.regulatory().current(permit) {
+                        return Err(dispatch::Error::PERMISSION);
+                    }
+                    proofs
+                        .validate(&mut device.data.rf.owner(), now)
+                        .map_err(|_| dispatch::Error::PERMISSION)?;
+                    device.complete_connection(
+                        self.interface,
+                        ticket,
+                        DriverCompletion::AssociationPrepared(true),
+                        now,
+                    )
+                })?
+            })
+            .map_err(errno)?
+    }
+
     /// Execute the exact admitted association response against its original
     /// authenticated physical peer. Do not accept caller-constructed PHY
     /// or BASIC records. The final Installed acknowledgement remains separate.
@@ -1606,7 +1670,7 @@ where
         .checked_add(qualified.ies.len())
         .ok_or(dispatch::Error::MESSAGE_SIZE)?;
         let offer = offer.as_ref().ok_or(dispatch::Error::STALE)?;
-        self.prepare(ticket, length, |device, output| {
+        let prepared = self.prepare(ticket, length, |device, output| {
             if device.encode_association(
                 self.interface,
                 ticket,
@@ -1619,7 +1683,20 @@ where
                 return Err(dispatch::Error::STALE);
             }
             Ok(())
-        })
+        })?;
+        bytes.truncate(draft.length);
+        self.core.live(self.wiphy, |frontend, _| {
+            let owner = (self.project)(frontend)?.data.station_mut(self.interface)?;
+            if !matches!(
+                owner.native.transmission(ticket),
+                Ok(wireless_mac80211::mlme::Transmission::Association { .. })
+            ) {
+                return Err(dispatch::Error::STALE);
+            }
+            owner.association_ies = Some(bytes);
+            Ok(())
+        })??;
+        Ok(prepared)
     }
 
     fn prepare(

@@ -370,6 +370,7 @@ fn standalone_auth_and_association_comeback() -> Test {
             .map(|(_, drain_or_deadline)| drain_or_deadline),
         Some(5003)
     );
+    assert!(sta.accepts_notice(Notice::Authenticated(id)));
     let wrong = check(Target::single(link(4, 2)?))?;
     assert_eq!(
         sta.associate(id, &wrong, Security::Controlled, None, 4),
@@ -379,10 +380,12 @@ fn standalone_auth_and_association_comeback() -> Test {
         check(sta.associate(id, &target, Security::Controlled, None, 4))?,
         Work::PrepareAssociation,
     )?;
+    assert!(!sta.accepts_notice(Notice::Authenticated(id)));
     let first = assoc_ticket(check(sta.association_prepared(prep, true, 5))?, None)?;
     let body = [1, 0, 30, 0, 0, 0, 56, 5, 3, 255, 255, 255, 255];
     let effect = receive(&mut sta, rx, link_owner.local, link_owner.peer, 1, &body, 6)?;
     assert_eq!(effect.notice, Some(Notice::Comeback(id, u32::MAX)));
+    assert!(sta.accepts_notice(Notice::Comeback(id, u32::MAX)));
     let drain_or_deadline = 4_398_046_517;
     assert_eq!(sta.deadline(), Some((first, drain_or_deadline)));
     assert!(sta.tx_status(first, false, 7).is_err());

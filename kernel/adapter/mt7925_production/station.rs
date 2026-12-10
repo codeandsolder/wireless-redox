@@ -52,6 +52,7 @@ use super::{
         ba,
         ingress::{AcceptedManagement, NoticeRoute, Rejection},
         keys::KeyRoute,
+        notices::Receipt as MlmeNotice,
     },
     netdev::Transmit,
     production_interface::Child,
@@ -225,6 +226,8 @@ pub(crate) struct StationOwner {
     pub(crate) prepared: Option<ManagementContext>,
     client_rf: Option<ClientRf>,
     pub(crate) association_offer: Option<wireless_mt7925::control::AssociationOffer>,
+    pub(crate) association_ies: Option<KVVec<u8>>,
+    mlme_inflight: Option<MlmeNotice>,
     peer: Option<TxPeer>,
     links: Arena<Option<LinkOwner>>,
     management: Arena<Option<management_rx::Binding>>,
@@ -257,6 +260,8 @@ impl StationOwner {
             prepared: None,
             client_rf: None,
             association_offer: None,
+            association_ies: None,
+            mlme_inflight: None,
             peer: None,
             links: Arena::allocate(LINK_COUNT, || None)?,
             management: Arena::allocate(LINK_COUNT, || None)?,
@@ -1708,6 +1713,79 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         Ok((owner, mlme))
     }
 
+    /// Reserve live MLME delivery against the original connection,
+    /// not a socket number, BSSID lookup or replacement endpoint.
+    pub(crate) fn mlme_notice_owner(
+        &mut self,
+        registry: &Registry<'_, impl ProfileSource>,
+        receipt: MlmeNotice,
+    ) -> dispatch::Result<(&mut StationOwner, replies::Mlme)> {
+        let owner = self.station_mut(receipt.interface)?;
+        let connection = owner
+            .connection
+            .as_ref()
+            .ok_or(dispatch::Error::NOT_CONNECTED)?;
+        if connection.binding().id() != receipt.connection()
+            || owner.native.current() != Some(receipt.connection())
+            || registry.running(owner.id)? != connection.binding().activation()
+            || connection.primary().namespace() != owner.net.id()
+            || !receipt.current(&owner.native)
+        {
+            return Err(dispatch::Error::STALE);
+        }
+        let view = registry.terminal_interface(owner.net.id(), owner.id)?;
+        let mlme = replies::Mlme {
+            wiphy: owner.id.wiphy(),
+            ifindex: view.spec.ifindex.ok_or(dispatch::Error::STALE)?,
+            namespace: owner.net.id(),
+        };
+        Ok((owner, mlme))
+    }
+
+    pub(crate) fn reserve_mlme_notice(
+        &mut self,
+        registry: &Registry<'_, impl ProfileSource>,
+        receipt: MlmeNotice,
+        net: &Net,
+        routed: Option<&super::mt7925_runtime_control::ingress::Routed>,
+        output: replies::Encoding<'_>,
+    ) -> dispatch::Result<replies::Event> {
+        let (owner, mlme) = self.mlme_notice_owner(registry, receipt)?;
+        if owner.net.id() != net.id() || owner.mlme_inflight.is_some() {
+            return Err(dispatch::Error::BUSY);
+        }
+        if let Some(frame) = routed {
+            let route = frame.route();
+            let rx = route.binding.rx();
+            if route.interface != receipt.interface
+                || rx.connection != receipt.connection()
+                || owner.management.get(usize::from(rx.id)).copied().flatten()
+                    != Some(route.binding)
+            {
+                return Err(dispatch::Error::STALE);
+            }
+        }
+        let event = receipt.encode(
+            mlme,
+            &owner.native,
+            routed,
+            owner.association_ies.as_deref(),
+            output,
+        )?;
+        owner.mlme_inflight = Some(receipt);
+        Ok(event)
+    }
+
+    /// Join the same transport attempt even when the wiphy is closing.
+    pub(crate) fn finish_mlme_notice(&mut self, receipt: MlmeNotice) -> dispatch::Result<()> {
+        let owner = self.station_mut(receipt.interface)?;
+        if owner.mlme_inflight != Some(receipt) {
+            return Err(dispatch::Error::STALE);
+        }
+        owner.mlme_inflight = None;
+        Ok(())
+    }
+
     /// Resolve a timer event by the original peer lifetime, selecting a
     /// still-admitted management link, preferring the association link.
     pub(crate) fn ba_route(&self, peer: NonZeroU64) -> dispatch::Result<NoticeRoute> {
@@ -1883,6 +1961,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             || owner.management_tx.occupied()
             || owner.key_pending.is_some()
             || owner.pmf_inflight.is_some()
+            || owner.mlme_inflight.is_some()
             || owner.management_effect.is_some()
         {
             return Err(dispatch::Error::BUSY);
@@ -1913,6 +1992,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         if let Ok(retired) = &result {
             owner.prepared = None;
             owner.association_offer = None;
+            owner.association_ies = None;
             owner.observe_effect(retired.effect);
         }
         self.wake_deadline();
@@ -2823,6 +2903,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             || owner.management_tx.occupied()
             || owner.key_pending.is_some()
             || owner.pmf_inflight.is_some()
+            || owner.mlme_inflight.is_some()
             || owner.management_effect.is_some()
             || owner.admin_effect.is_some()
         {

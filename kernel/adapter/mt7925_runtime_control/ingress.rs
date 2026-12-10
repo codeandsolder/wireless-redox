@@ -137,6 +137,22 @@ impl Routed {
         ))
     }
 
+    /// Borrow the exact admitted contiguous frame, excluding the MMIE
+    /// already consumed by management protection. No reconstructed header
+    /// or body is accepted by the notification owner.
+    pub(crate) fn frame(&self) -> Result<&[u8]> {
+        self.packet
+            .bytes()?
+            .get(
+                ..self
+                    .accepted
+                    .header_len
+                    .checked_add(self.accepted.body_len)
+                    .ok_or(EINVAL)?,
+            )
+            .ok_or(EINVAL)
+    }
+
     /// Borrow the admitted wire header and body, excluding the MMIE.
     /// Reuse the view prepared before replay/MLME admission.
     pub(crate) fn with_frame<R>(&self, consume: impl FnOnce(&[u8], &[u8]) -> R) -> Result<R> {

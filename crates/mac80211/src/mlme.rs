@@ -596,6 +596,32 @@ impl Station {
         }
     }
 
+    /// Whether an original live notification still belongs to this exact
+    /// connection and phase. A delayed notice must not resurrect a peer
+    /// after a concurrent timeout, disconnect or replacement.
+    #[must_use = "qualify the original notification before publication"]
+    pub fn accepts_notice(&self, notice: Notice) -> bool {
+        match notice {
+            Notice::Authenticated(id) => matches!(self.phase(id), Ok(Phase::Authenticated(..))),
+            Notice::Comeback(id, _) => matches!(self.phase(id), Ok(Phase::Comeback(..))),
+            Notice::Associated(id, accepted) | Notice::Roamed(_, id, accepted) => {
+                matches!(self.phase(id), Ok(Phase::Connected(current, _)) if current == accepted)
+            }
+            Notice::Port(id, open) => {
+                matches!(
+                    self.phase(id),
+                    Ok(Phase::Connected(_, Port::Open)) if open
+                ) || matches!(
+                    self.phase(id),
+                    Ok(Phase::Connected(_, Port::Closed)) if !open
+                )
+            }
+            // Terminal notices are qualified by the original retired
+            // connection receipt, never by the replacement live state.
+            Notice::Disconnected(..) => false,
+        }
+    }
+
     /// Resolve a live management TX ticket without relying on the timer
     /// alone (a comeback/externally waiting timer is not a TX operation).
     /// The physical native owner supplies independent TX status evidence.

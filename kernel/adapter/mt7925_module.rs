@@ -58,6 +58,7 @@ use crate::{
     mt7925_runtime_control::{
         ba,
         ingress::{Rejection, Routed},
+        notices,
         service::{Effects, Service},
     },
     mt7925_rx, mt7925_service, mt7925_setup,
@@ -255,6 +256,7 @@ struct Destination {
     port: Arc<Port<Native>>,
     control: Arc<dyn Wake>,
     board: BoardOwner,
+    publisher: crate::genl::Publisher,
 }
 
 #[derive(Default)]
@@ -373,11 +375,16 @@ struct PendingControl {
     routed: Option<Routed>,
     frame: Option<prod::connection::PreparedManagement>,
     ba: Option<ba::ActionTx>,
+    notification: Option<notices::Pending>,
 }
 
 impl PendingControl {
     fn empty(&self) -> bool {
-        self.effect.is_none() && self.routed.is_none() && self.frame.is_none() && self.ba.is_none()
+        self.effect.is_none()
+            && self.routed.is_none()
+            && self.frame.is_none()
+            && self.ba.is_none()
+            && self.notification.is_none()
     }
 }
 
@@ -387,10 +394,25 @@ impl Destination {
         // Only this FIFO worker may execute an accepted effect. All
         // physical calls enter the original Port outside shared Core.
         while let Some((id, effect)) = pending.effect {
-            if effect.notice.is_some() {
-                // Publication of original MLME notifications is a
-                // distinct owner. Do not execute following work early.
-                return Err(dispatch::Error::UNSUPPORTED);
+            if let Some(notice) = effect.notice {
+                if !matches!(notice, mlme::Notice::Port(_, false)) {
+                    self.send_notice(
+                        pending,
+                        notices::Receipt {
+                            interface: id,
+                            kind: notices::Kind::Live(notice),
+                        },
+                    )?;
+                }
+                // The exact delivery was joined. Do not repeat it if
+                // the following physical work fails.
+                pending.effect = Some((
+                    id,
+                    mlme::Effect {
+                        notice: None,
+                        work: effect.work,
+                    },
+                ));
             }
             let transport = self
                 .core
@@ -419,9 +441,22 @@ impl Destination {
                     transport.submit(&mut pending.frame)?;
                     mlme::Effect::NONE
                 }
+                mlme::Work::PrepareAssociation(ticket) => {
+                    transport.prepare_association_transition(ticket)?
+                }
                 mlme::Work::SendAssociation(ticket, _) => {
                     pending.frame = Some(transport.prepare_association(ticket)?);
                     transport.submit(&mut pending.frame)?;
+                    mlme::Effect::NONE
+                }
+                mlme::Work::ExternalFrame(ticket) => {
+                    self.send_notice(
+                        pending,
+                        notices::Receipt {
+                            interface: id,
+                            kind: notices::Kind::External(ticket),
+                        },
+                    )?;
                     mlme::Effect::NONE
                 }
                 mlme::Work::SetPort(ticket, _) => transport.join_data_policy(ticket)?,
@@ -434,6 +469,78 @@ impl Destination {
             pending.effect = (next != mlme::Effect::NONE).then_some((id, next));
         }
         pending.routed = None;
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn send_notice(&self, pending: &mut PendingControl, receipt: notices::Receipt) -> DResult<()> {
+        use wireless_cfg80211::runtime::production::EventPhase;
+        if pending.notification.is_some() {
+            return Err(dispatch::Error::BUSY);
+        }
+        let (net, request_len) = self.core.live(self.id, |frontend, registry| {
+            let (owner, _) = frontend.0.data.mlme_notice_owner(registry, receipt)?;
+            Ok::<_, dispatch::Error>((
+                owner.net().clone(),
+                owner.association_ies.as_ref().map_or(0, |ies| ies.len()),
+            ))
+        })??;
+        let frame_len = match pending.routed.as_ref() {
+            Some(frame) => frame
+                .frame()
+                .map_err(|error| dispatch::Error::platform(error.to_errno()))?
+                .len(),
+            None => 0,
+        };
+        let capacity = frame_len
+            .checked_add(request_len)
+            .and_then(|n| n.checked_add(256))
+            .ok_or(dispatch::Error::MESSAGE_SIZE)?;
+        let result = self.core.notify(
+            self.id,
+            EventPhase::Live,
+            self.publisher,
+            Some(&net),
+            capacity,
+            |frontend, registry, output| {
+                let event = frontend.0.data.reserve_mlme_notice(
+                    registry,
+                    receipt,
+                    &net,
+                    pending.routed.as_ref(),
+                    output,
+                )?;
+                Ok((event, receipt))
+            },
+            |frontend, _, original, delivered| {
+                frontend.0.data.finish_mlme_notice(original)?;
+                delivered
+            },
+        );
+        match result {
+            Ok(delivered) => delivered,
+            Err(error) => {
+                if error.retained.is_some() {
+                    pending.notification = Some(notices::Pending {
+                        work: error.retained,
+                        delivered: error.delivery.ok_or(dispatch::Error::PROTOCOL)?,
+                    });
+                }
+                Err(error.error)
+            }
+        }
+    }
+
+    fn join_notice(&self, pending: &mut PendingControl) -> DResult<()> {
+        if let Some(notification) = &mut pending.notification {
+            let joined = self.core.finish_notification(
+                &mut notification.work,
+                notification.delivered,
+                |frontend, _, receipt, _| frontend.0.data.finish_mlme_notice(receipt),
+            )?;
+            pending.notification = None;
+            joined?;
+        }
         Ok(())
     }
 
@@ -1028,6 +1135,7 @@ unsafe impl Host for Wyse {
             port: port.clone(),
             control: self.management_wake()?,
             board: self.board.as_ref().ok_or(ENODEV)?.clone(),
+            publisher: family.publisher,
         })
     }
     fn close(&mut self) -> Result {
@@ -1037,6 +1145,12 @@ unsafe impl Host for Wyse {
         self.management
             .close_join()
             .map_err(|error| Error::from_errno(error.linux()))?;
+        let destination = self.callbacks.0.destination.lock().clone();
+        if let Some(destination) = destination {
+            destination
+                .join_notice(&mut self.callbacks.0.pending.lock())
+                .map_err(|error| Error::from_errno(error.linux()))?;
+        }
         self.callbacks.detach()
     }
     fn retired(&mut self, retired: &DeviceRetirement<'_, Native>) -> Result {
