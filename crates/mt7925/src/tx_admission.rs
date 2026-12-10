@@ -259,6 +259,8 @@ pub struct PacketEgress {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Egress {
+    incarnation: NonZeroU64,
+    wlan: u16,
     interface: NonZeroU64,
     link: Option<NonZeroU64>,
     radio: Option<u8>,
@@ -291,6 +293,27 @@ pub struct Authority {
 }
 
 impl Authority {
+    /// Original authorized WCID incarnation named by a TX-free pair.
+    /// Includes firmware-permitted MLD fallback siblings, but never a
+    /// later station registry lookup or inference from a physical band.
+    #[must_use]
+    pub fn pair_station(&self, wlan: u16) -> Option<Station> {
+        let mut candidates = self
+            .revisions
+            .iter()
+            .flatten()
+            .filter(|revision| revision.egress.wlan == wlan);
+        let revision = candidates.next()?;
+        if candidates.next().is_some() {
+            return None;
+        }
+        Some(Station {
+            epoch: self.station.epoch,
+            wlan,
+            incarnation: revision.egress.incarnation,
+        })
+    }
+
     /// Resolve a matched packet report against the original egress inventory.
     ///
     /// The firmware may translate a selected MLD WCID to another link.
@@ -468,6 +491,8 @@ fn candidate<'a>(
             bss: bss.revision().serial(),
             association: link.map(|peer| peer.link.revision),
             egress: Egress {
+                incarnation: record.station.incarnation,
+                wlan: record.station.wlan,
                 interface: interface.station.incarnation,
                 link: link.map(|peer| peer.link.lifetime),
                 radio: bss.selectors.radio,
