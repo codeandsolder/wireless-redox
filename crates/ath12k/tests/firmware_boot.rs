@@ -515,8 +515,16 @@ fn required_rejection_keeps_terminal_receipt_without_claiming_completion() -> Re
     assert_eq!(receipt.acknowledged_bytes(), u32::from(CHUNK_BYTES));
     assert_eq!(receipt.acknowledged_segments(), 1);
     let provenance = check(boot.board_provenance())?.ok_or("missing board")?;
-    assert_eq!(provenance.calibration, CalibrationState::Pending);
-    assert!(provenance.calibration_source.is_none());
+    assert_eq!(
+        provenance.calibration,
+        CalibrationState::HostRejected(receipt)
+    );
+    assert!(core::ptr::eq(
+        *provenance
+            .calibration_source
+            .ok_or("missing rejected source")?,
+        IPQ_CAL.as_slice()
+    ));
     Ok(())
 }
 
@@ -1041,6 +1049,12 @@ fn rejected_host_bytes_are_retained_without_claiming_application() -> Result<(),
         &IPQ_CAL
     );
     assert_eq!(boot.phase(), Phase::M3);
+    assert_eq!(boot.failed_file_receipt(), None);
+    let (ticket, _) = check(boot.prepare_image(Image::RemoteprocM3, &mut out))?;
+    check(boot.publish(ticket))?;
+    check(boot.fault(ticket))?;
+    assert_eq!(boot.phase(), Phase::Faulted);
+    assert_eq!(boot.failed_file_receipt(), None);
     Ok(())
 }
 

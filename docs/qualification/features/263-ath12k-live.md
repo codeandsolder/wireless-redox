@@ -257,3 +257,10 @@ fatal explicitly rejected retained file it emits the terminal receipt
 before closing the original worker; an ambiguous failure has none.
 Required calibration rejection remains fatal, while optional rejection
 retains its original attempted allocation and acknowledged prefix.
+
+Required and optional explicit calibration rejection now share the
+same terminal provenance and original attempted allocation; policy
+only decides whether boot may continue. A required rejection retains
+a fatal receipt and faults startup. An optional rejection followed by
+an unrelated later fault must not be reported as that fault's download
+receipt. An uncertain transfer retains no successful terminal receipt.

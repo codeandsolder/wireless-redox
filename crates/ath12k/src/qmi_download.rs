@@ -173,7 +173,7 @@ impl Receipt {
     }
 
     /// Original protocol source and target identity, not a guessed
-    /// classification from the shared BOARD_DOWNLOAD message ID.
+    /// classification from the shared `BOARD_DOWNLOAD` message ID.
     #[must_use = "retain the original download kind"]
     pub const fn kind(self) -> DownloadKind {
         self.kind
