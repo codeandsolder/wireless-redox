@@ -63,7 +63,7 @@ impl From<tlv::Error> for Error {
 }
 
 /// One observed chip-configuration response. Header fields are retained
-/// verbatim; the hminfo-specific response needs a physical capture.
+/// verbatim; selector interpretation and producer ownership are separate.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Record<'a> {
     /// Four bytes before the TLV stream.
@@ -470,7 +470,9 @@ pub enum Line {
     BeaconOffsets([i32; 3]),
     /// Timer pending value.
     Timer(i32),
-    /// Firmware WLAN index, raw RF band, long-range flag.
+    /// Firmware WLAN index, raw RF band, long-range flag. The raw
+    /// RF-band value is not the host channel center frequency (physically
+    /// observed 2407000 at 2412 MHz and 5950000 at 5975 MHz).
     Station([i32; 3]),
     /// Beacon RSSI, data RSSI, RX rate, TX rate, long-range rate, and three
     /// beacon RSSI backup observations.
