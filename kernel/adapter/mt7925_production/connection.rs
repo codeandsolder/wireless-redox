@@ -7,13 +7,13 @@
 use super::{DResult, Device};
 use crate::{
     genl::RequestBuffer,
-    mt7925_device::PeerPreparation,
+    mt7925_device::{PeerPreparation, PrepareFailure},
     mt7925_driver::{Frontend, Port},
     mt7925_mac::PacketStorage,
     mt7925_netdev::scheduled::{self, Account, Pending, Proofs, terminal},
-    mt7925_runtime_control::{ba, ingress::Routed},
+    mt7925_runtime_control::{ba, ingress::Routed, notices},
     production_core::Core,
-    production_station::{ManagementContext, PortRequest},
+    production_station::{ManagementContext, PortRequest, PrivatePeer, TerminalConnection},
     streaming::CpuPacket,
 };
 use core::num::{NonZeroU16, NonZeroU64};
@@ -947,7 +947,11 @@ where
     ) -> DResult<()> {
         let target = request.as_ref().ok_or(dispatch::Error::INVALID)?.target();
         let owner = self.data.station_mut(target.id())?;
-        if owner.connection.is_some() || owner.has_client_rf() || owner.management_effect.is_some()
+        if owner.connection.is_some()
+            || owner.private_peer.is_some()
+            || owner.terminal_connection.is_some()
+            || owner.has_client_rf()
+            || owner.management_effect.is_some()
         {
             return Err(dispatch::Error::BUSY);
         }
@@ -975,6 +979,12 @@ where
             },
             now,
         )?;
+        owner.private_peer = Some(PrivatePeer {
+            connection: connection.binding().id(),
+            peer: selected.peer,
+            origin: owner.physical(),
+            returned: false,
+        });
         owner.selected_channel = Some(channel);
         owner.prepared = None;
         owner.association_offer = None;
@@ -1238,6 +1248,52 @@ where
         unsafe { self.data.connection_drained(registry, id, ticket, now) }
     }
 
+    /// Preserve the original terminal owner before the fallible cache join.
+    #[inline(never)]
+    fn join_private_terminal(
+        &mut self,
+        registry: &mut Registry<'_, I>,
+        id: InterfaceId,
+        ticket: Ticket,
+        private: PrivatePeer,
+        notice: notices::Terminal,
+        storage: KBox<core::mem::MaybeUninit<TerminalConnection>>,
+    ) -> DResult<Effect> {
+        let retired = self.data.join_private_drain(
+            registry,
+            id,
+            ticket,
+            private,
+            crate::mt7925::monotonic_ms(),
+        )?;
+        let effect = retired.effect;
+        self.data.station_mut(id)?.terminal_connection = Some(storage.write(TerminalConnection {
+            notice,
+            retired: Some(retired),
+            released: None,
+        }));
+        self.release_terminal_connection(id)?;
+        Ok(effect)
+    }
+
+    /// Return the exact cache reference while retaining the terminal
+    /// request allocations for their original userspace notification.
+    #[inline(never)]
+    pub(crate) fn release_terminal_connection(&mut self, id: InterfaceId) -> DResult<()> {
+        let owner = self.data.station_mut(id)?;
+        let terminal = owner
+            .terminal_connection
+            .as_mut()
+            .ok_or(dispatch::Error::STALE)?;
+        if terminal.released.is_some() {
+            return Err(dispatch::Error::STALE);
+        }
+        let scan = self.scan.as_mut().ok_or(dispatch::Error::NO_DEVICE)?;
+        let (cache, _) = scan.connection_resources();
+        terminal.released = Some(Retired::release_bss(&mut terminal.retired, cache)?);
+        Ok(())
+    }
+
     /// Release the original held BSS after native drain. The returned
     /// effect and secure request allocations are consumed outside Core.
     /// A foreign or unavailable cache leaves the entire receipt owned.
@@ -1437,35 +1493,25 @@ where
         self.port
             .with_live(|mut live| {
                 let (mut config, proofs, permit) =
-                    self.reserve_preparation(&live, ticket, board)?;
-                let preflight = self.prepare_preflight(&live, ticket, &mut config, &proofs, permit);
-                let basic = match preflight {
-                    Ok(basic) => basic,
-                    Err(error) => {
-                        // Preflight failed before the receipt was armed.
-                        // Terminal routing also joins a concurrent close.
-                        let cancelled = self
-                            .core
-                            .terminal(self.wiphy, |frontend, registry| {
-                                (self.project)(frontend)?.data.cancel_private_client(
-                                    registry,
-                                    self.interface,
-                                    ticket,
-                                    crate::mt7925::monotonic_ms(),
-                                )
-                            })
-                            .and_then(|result| result);
-                        if let Err(cleanup) = cancelled {
-                            live.interface_fault(kernel::error::code::EIO);
-                            return Err(cleanup);
-                        }
-                        return Err(error);
+                    match self.reserve_preparation(&live, ticket, board) {
+                        Ok(prepared) => prepared,
+                        Err(error) => return self.fail_private_prepare(ticket, error, false),
+                    };
+                let basic =
+                    match self.prepare_preflight(&live, ticket, &mut config, &proofs, permit) {
+                        Ok(basic) => basic,
+                        Err(error) => return self.fail_private_prepare(ticket, error, false),
+                    };
+                let source = match live.prepare_peer(&config, permit) {
+                    Ok(source) => source,
+                    Err(PrepareFailure::Private(error)) => {
+                        return self.fail_private_prepare(ticket, advance_error(error), true);
+                    }
+                    Err(PrepareFailure::Uncertain(error)) => {
+                        live.interface_fault(EIO);
+                        return Err(advance_error(error));
                     }
                 };
-                // Once the first native operation has been attempted, even
-                // a missing ACK is not evidence that RF ownership is private.
-                // Keep the original receipt until the physical drain.
-                let source = live.prepare_peer(&config, permit).map_err(advance_error)?;
                 let joined =
                     self.join_prepared_peer(&live, ticket, &config, source, proofs, permit, basic);
                 if joined.is_err() {
@@ -1474,6 +1520,68 @@ where
                 joined
             })
             .map_err(|error| dispatch::Error::platform(error.to_errno()))?
+    }
+
+    #[inline(never)]
+    fn fail_private_prepare(
+        &self,
+        ticket: Ticket,
+        error: dispatch::Error,
+        restored: bool,
+    ) -> DResult<Effect> {
+        let result = self.core.terminal(self.wiphy, |frontend, _| {
+            let device = (self.project)(frontend)?;
+            if restored {
+                device.data.restore_private_client(self.interface, ticket)?;
+            }
+            device
+                .data
+                .fail_private_prepare(self.interface, ticket, crate::mt7925::monotonic_ms())
+        })?;
+        pr_debug!("MT7925 initial private preparation rejected: {:?}\n", error);
+        result
+    }
+
+    /// Retire the exact CPU-only peer and retained RF/MLME resources.
+    /// No active peer can enter this path; the separate hardware drain
+    /// must supply its real WCID-event fence.
+    #[inline(never)]
+    pub(crate) fn drain_private(&self, ticket: Ticket) -> DResult<Effect> {
+        let storage = KBox::new_uninit(GFP_KERNEL).map_err(|_| dispatch::Error::NO_MEMORY)?;
+        self.port
+            .with_live(|mut live| {
+                let (private, notice) = self.core.terminal(self.wiphy, |frontend, _| {
+                    let device = (self.project)(frontend)?;
+                    let private = device.data.private_drain(self.interface, ticket)?;
+                    let owner = device.data.station_mut(self.interface)?;
+                    let notice = notices::Terminal::capture(&owner.native, ticket)?;
+                    Ok::<_, dispatch::Error>((private, notice))
+                })??;
+                if !private.returned {
+                    live.association
+                        .retire_peer(private.origin, private.peer)
+                        .map_err(|error| advance_error(error.into()))?;
+                }
+                let result = self
+                    .core
+                    .terminal(self.wiphy, |frontend, registry| {
+                        let device = (self.project)(frontend)?;
+                        device.join_private_terminal(
+                            registry,
+                            self.interface,
+                            ticket,
+                            private,
+                            notice,
+                            storage,
+                        )
+                    })
+                    .and_then(|result| result);
+                if result.is_err() {
+                    live.interface_fault(EIO);
+                }
+                result
+            })
+            .map_err(platform)?
     }
 
     #[inline(never)]
@@ -1549,6 +1657,7 @@ where
                     permit,
                     crate::mt7925::monotonic_ms(),
                 )?;
+                device.data.station_mut(self.interface)?.private_peer = None;
                 device
                     .data
                     .bind_management(registry, self.interface, source)?;

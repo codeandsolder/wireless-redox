@@ -428,6 +428,18 @@ impl Destination {
     }
 
     #[inline(never)]
+    fn execute_private_drain(
+        &self,
+        id: InterfaceId,
+        ticket: mlme::Ticket,
+    ) -> DResult<mlme::Effect> {
+        let transport = self
+            .core
+            .terminal(self.id, |frontend, _| frontend.0.management_transport(id))??;
+        transport.drain_private(ticket)
+    }
+
+    #[inline(never)]
     fn execute_work(
         &self,
         id: InterfaceId,
@@ -436,6 +448,9 @@ impl Destination {
     ) -> DResult<mlme::Effect> {
         if work == mlme::Work::None {
             return Ok(mlme::Effect::NONE);
+        }
+        if let mlme::Work::Drain(ticket, _) | mlme::Work::Recover(ticket) = work {
+            return self.execute_private_drain(id, ticket);
         }
         let transport = self
             .core
@@ -507,7 +522,7 @@ impl Destination {
         if pending.notification.is_some() {
             return Err(dispatch::Error::BUSY);
         }
-        let (net, request_len) = self.core.live(self.id, |frontend, registry| {
+        let (net, request_len) = self.core.terminal(self.id, |frontend, registry| {
             let (owner, _) = frontend.0.data.mlme_notice_owner(registry, receipt)?;
             Ok::<_, dispatch::Error>((
                 owner.net().clone(),
@@ -527,7 +542,11 @@ impl Destination {
             .ok_or(dispatch::Error::MESSAGE_SIZE)?;
         let result = self.core.notify(
             self.id,
-            EventPhase::Live,
+            if receipt.terminal().is_some() {
+                EventPhase::Terminal
+            } else {
+                EventPhase::Live
+            },
             self.publisher,
             Some(&net),
             capacity,
@@ -542,12 +561,17 @@ impl Destination {
                 Ok((event, receipt))
             },
             |frontend, _, original, delivered| {
-                frontend.0.data.finish_mlme_notice(original)?;
-                delivered
+                let retired = frontend.0.data.finish_mlme_notice(original)?;
+                Ok::<_, dispatch::Error>((retired, delivered))
             },
         );
         match result {
-            Ok(delivered) => delivered,
+            Ok(joined) => {
+                let (retired, delivered) = joined?;
+                // The original secure request owner is destroyed outside Core.
+                drop(retired);
+                delivered
+            }
             Err(error) => {
                 if error.retained.is_some() {
                     pending.notification = Some(notices::Pending {
@@ -568,7 +592,7 @@ impl Destination {
                 |frontend, _, receipt, _| frontend.0.data.finish_mlme_notice(receipt),
             )?;
             pending.notification = None;
-            joined?;
+            drop(joined?);
         }
         Ok(())
     }

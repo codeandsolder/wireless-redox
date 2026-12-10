@@ -463,3 +463,104 @@ fn association_comeback_preserves_wire_time_units_and_peer() -> Test {
     multicast(event);
     assert_message(&output[..event.length], &expected)
 }
+
+#[test]
+fn private_prepare_failure_reports_original_attempt_without_transmitting() -> Test {
+    use wireless_cfg80211::runtime::connection::PrivateTerminal;
+    use wireless_ieee80211::channel::{Band, Channel};
+    use wireless_mac80211::mlme::{
+        self, AuthOwner, Request, RequestKind, Security, Timing, Work,
+        topology::{Address, Link, Target},
+    };
+    let mlme = interface()?;
+    let ms = NonZeroU32::new(1000).ok_or("timeout")?;
+    let mut native = mlme::Station::new(
+        NS,
+        Timing {
+            reports_ack: true,
+            firmware_sme: false,
+            driver_ms: ms,
+            external_ms: ms,
+            firmware_ms: ms,
+        },
+    );
+    check(native.up())?;
+    for (kind, timeout) in [
+        (RequestKind::Authenticate, false),
+        (RequestKind::Connect, false),
+        (RequestKind::Connect, true),
+    ] {
+        let request = Request {
+            target: check(Target::single(Link {
+                lifetime: NS,
+                local: Address::new(ADDRESS).ok_or("local")?,
+                peer: Address::new(PEER).ok_or("peer")?,
+                channel: Channel {
+                    band: Band::Ghz5,
+                    number: 36,
+                },
+            }))?,
+            peer_lifetime: NS,
+            ssid: mlme::Ssid::new(b"network").ok_or("ssid")?,
+            authentication: AuthOwner::Open,
+            kind,
+            security: Security::Open,
+        };
+        let (_, prepare) = check(native.start(request, 0))?;
+        let Work::Prepare(ticket) = prepare.work else {
+            return Err("prepare".into());
+        };
+        assert_eq!(PrivateTerminal::capture(&native, ticket), Err(Error::STALE));
+        let failed = if timeout {
+            check(native.expire(ticket, 1000))?
+        } else {
+            check(native.prepared(ticket, false, 1))?
+        };
+        let Work::Drain(drain, retirement) = failed.work else {
+            return Err("drain".into());
+        };
+        assert!(!retirement.transmit && !retirement.connected);
+        assert!(native.prepared(ticket, true, 2).is_err());
+        let terminal = check(PrivateTerminal::capture(&native, drain))?;
+        // A late drain deadline cannot resurrect the rejected preparation.
+        let recovery = check(native.expire(drain, 3000))?;
+        assert_eq!(recovery.work, Work::Recover(drain));
+        assert_eq!(check(PrivateTerminal::capture(&native, drain))?, terminal);
+        let done = check(native.drained(drain, 3001))?;
+        assert_eq!(done.work, Work::None);
+        assert!(native.current().is_none());
+        let notice = done.notice.ok_or("terminal notice")?;
+        assert!(native.drained(drain, 3002).is_err());
+        let mut output = [0xaa; 256];
+        let event = check(terminal.encode(notice, mlme, Encoding::new(&mut output, 0, false)))?;
+        multicast(event);
+        let mut expected = header(
+            mlme,
+            if kind == RequestKind::Authenticate {
+                u::NL80211_CMD_AUTHENTICATE
+            } else {
+                u::NL80211_CMD_CONNECT
+            },
+        )?;
+        attr(&mut expected, u::NL80211_ATTR_MAC, &PEER)?;
+        if kind == RequestKind::Connect {
+            attr(
+                &mut expected,
+                u::NL80211_ATTR_STATUS_CODE,
+                &1u16.to_ne_bytes(),
+            )?;
+            if timeout {
+                attr(&mut expected, u::NL80211_ATTR_TIMED_OUT, &[])?;
+                attr(
+                    &mut expected,
+                    u::NL80211_ATTR_TIMEOUT_REASON,
+                    &0u32.to_ne_bytes(),
+                )?;
+            }
+        } else {
+            attr(&mut expected, u::NL80211_ATTR_TIMED_OUT, &[])?;
+        }
+        assert_message(&output[..event.length], &expected)?;
+    }
+    Ok(())
+}

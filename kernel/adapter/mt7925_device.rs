@@ -82,6 +82,15 @@ pub(crate) enum Failure {
     Status(status::Error),
 }
 
+/// Initial peer preparation can fail before the original WCID is ever
+/// visible, or after an operation that needs the physical retirement fence.
+/// Only successful cancellation of the actual reserved WCID proves the former.
+#[derive(Debug)]
+pub(crate) enum PrepareFailure {
+    Private(Failure),
+    Uncertain(Failure),
+}
+
 #[derive(Debug)]
 pub(crate) enum OperationFailure {
     Identity,
@@ -581,7 +590,7 @@ where
         &mut self,
         config: &PeerPreparation,
         permit: wireless_mt7925::regulatory::Permit,
-    ) -> core::result::Result<wireless_mt7925::management_rx::Source, Failure> {
+    ) -> core::result::Result<wireless_mt7925::management_rx::Source, PrepareFailure> {
         use wireless_mac80211::{
             mlme::Admission,
             rx_data::{Cleartext, Role},
@@ -592,15 +601,20 @@ where
             || !self.context.regulatory().current(permit)
             || config.protocol < 1536
         {
-            return Err(EACCES.into());
+            return Err(PrepareFailure::Private(EACCES.into()));
         }
-        self.engine.check_data_idle()?;
-        let station = self.stations.reserve_peer(
-            config.interface,
-            config.peer,
-            config.number,
-            config.lifetime,
-        )?;
+        self.engine
+            .check_data_idle()
+            .map_err(|error| PrepareFailure::Private(error.into()))?;
+        let station = self
+            .stations
+            .reserve_peer(
+                config.interface,
+                config.peer,
+                config.number,
+                config.lifetime,
+            )
+            .map_err(|error| PrepareFailure::Private(error.into()))?;
         let link = rx_admission::Link {
             station,
             peer: config.peer,
@@ -628,13 +642,19 @@ where
         if let Err(error) = self.association.attach(link, policy) {
             if let Err(cancel) = self.stations.cancel(station) {
                 self.interface_fault(EIO);
-                return Err(cancel.into());
+                return Err(PrepareFailure::Uncertain(cancel.into()));
             }
-            return Err(error.into());
+            return Err(PrepareFailure::Private(error.into()));
         }
         if let Err(error) = self.install_initial_peer(station, config.initial, permit) {
-            self.cleanup_initial_peer(station)?;
-            return Err(error);
+            return match self.cleanup_initial_peer(station) {
+                Ok(true) => Err(PrepareFailure::Private(error)),
+                Ok(false) => Err(PrepareFailure::Uncertain(error)),
+                Err(cleanup) => {
+                    self.interface_fault(EIO);
+                    Err(PrepareFailure::Uncertain(cleanup))
+                }
+            };
         }
         // A newly reserved slot can only be virgin in this reset-fenced
         // epoch, or released after the previous station's physical fence.
@@ -648,7 +668,7 @@ where
         if result.is_err() {
             self.interface_fault(EIO);
         }
-        result
+        result.map_err(PrepareFailure::Uncertain)
     }
 
     #[inline(never)]
@@ -703,7 +723,7 @@ where
     }
 
     #[inline(never)]
-    fn cleanup_initial_peer(&mut self, station: Station) -> core::result::Result<(), Failure> {
+    fn cleanup_initial_peer(&mut self, station: Station) -> core::result::Result<bool, Failure> {
         use wireless_mt7925::station::Phase;
         let phase = self
             .stations
@@ -713,7 +733,7 @@ where
             let result = (|| {
                 self.association.detach(station)?;
                 self.stations.cancel(station)?;
-                Ok(())
+                Ok(true)
             })();
             if result.is_err() {
                 self.interface_fault(EIO);
@@ -721,7 +741,7 @@ where
             result
         } else {
             self.interface_fault(EIO);
-            Ok(())
+            Ok(false)
         }
     }
 

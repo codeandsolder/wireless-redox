@@ -22,11 +22,106 @@ use crate::{
     dispatch::{
         self, Context, Error, Limits, Operation, Policy, Result, Target, bss,
         owners::{self, ConnectionBinding},
+        replies,
         station::{self, Connect, ControlPort, Mode},
     },
     inventory::{ProfileSource, Registry},
     nl80211::decoder::{Features, INDEX_LEN, RequestHeader},
 };
+
+/// The exact original initial request's terminal identity, captured
+/// before draining its native owner. The returned original request
+/// allocations remain retained until this event is joined.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PrivateTerminal {
+    connection: mlme::ConnectionId,
+    kind: mlme::RequestKind,
+    peer: [u8; 6],
+}
+
+impl PrivateTerminal {
+    /// Capture the exact native request before its private peer is returned.
+    ///
+    /// # Errors
+    /// The ticket does not own an unconnected, nontransmitting drain.
+    pub fn capture(native: &mlme::Station, ticket: Ticket) -> Result<Self> {
+        if !matches!(
+            native.driver_work(ticket),
+            Ok(Work::Drain(
+                _,
+                mlme::Retirement {
+                    connected: false,
+                    transmit: false,
+                    ..
+                }
+            ) | Work::Recover(_))
+        ) {
+            return Err(Error::STALE);
+        }
+        let request = native.request(ticket.connection()).ok_or(Error::STALE)?;
+        Ok(Self {
+            connection: ticket.connection(),
+            kind: request.kind,
+            peer: request.target.peer().bytes(),
+        })
+    }
+
+    /// The original connection incarnation.
+    #[must_use]
+    pub const fn connection(self) -> mlme::ConnectionId {
+        self.connection
+    }
+
+    /// Emit the terminal notification for the exact retired request.
+    ///
+    /// # Errors
+    /// The notice has another incarnation or exposed association, or the
+    /// output cannot represent the event.
+    pub fn encode(
+        self,
+        notice: mlme::Notice,
+        mlme: replies::Mlme,
+        output: replies::Encoding<'_>,
+    ) -> dispatch::Result<replies::Event> {
+        let mlme::Notice::Disconnected(id, retirement) = notice else {
+            return Err(dispatch::Error::STALE);
+        };
+        if id != self.connection || retirement.connected || retirement.transmit {
+            return Err(dispatch::Error::STALE);
+        }
+        // No frame was received during private preparation. The split
+        // SME's no-response notification carries the original peer;
+        // the combined SME receives a failed connection result.
+        match self.kind {
+            mlme::RequestKind::Authenticate => {
+                mlme.timeout(replies::MlmeFrame::Authentication, self.peer, output)
+            }
+            mlme::RequestKind::Connect => {
+                let status = match retirement.cause {
+                    mlme::Cause::Timeout => replies::ConnectStatus::Timeout(0),
+                    mlme::Cause::Rejected(status) if status != 0 => {
+                        replies::ConnectStatus::Status(status)
+                    }
+                    _ => replies::ConnectStatus::Status(1), // IEEE unspecified failure
+                };
+                mlme.connection(
+                    replies::Connection {
+                        peer: Some(self.peer),
+                        outcome: replies::ConnectionOutcome::Connect {
+                            status,
+                            assoc_encrypted: false,
+                        },
+                        request_ies: None,
+                        response_ies: None,
+                        links: &[],
+                        fils: replies::Fils::default(),
+                    },
+                    output,
+                )
+            }
+        }
+    }
+}
 
 /// Original trusted transport facts, retained separately from untrusted bytes.
 #[derive(Clone, Copy, Debug)]

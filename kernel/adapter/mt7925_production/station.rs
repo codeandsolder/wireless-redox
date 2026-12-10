@@ -216,6 +216,25 @@ fn rf_error(error: rf::Error) -> dispatch::Error {
     }
 }
 
+/// The original CPU-only peer reservation. This receipt is created by
+/// the accepted initial command, not inferred from missing WCID records.
+/// An armed RF transaction cannot use this private retirement path.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PrivatePeer {
+    pub(crate) connection: mlme::ConnectionId,
+    pub(crate) peer: NonZeroU64,
+    pub(crate) origin: PhysicalStation,
+    pub(crate) returned: bool,
+}
+
+/// Terminal resources remain with the exact interface until the original
+/// cache hold and netlink delivery have joined.
+pub(crate) struct TerminalConnection {
+    pub(crate) notice: super::mt7925_runtime_control::notices::Terminal,
+    pub(crate) retired: Option<Retired<RequestBuffer>>,
+    pub(crate) released: Option<wireless_cfg80211::runtime::connection::Released<RequestBuffer>>,
+}
+
 /// One original Linux interface and its MLME. The association request
 /// owns its secure buffer and BSS hold until the real drainage completion.
 pub(crate) struct StationOwner {
@@ -226,6 +245,8 @@ pub(crate) struct StationOwner {
     pub(crate) connection: Option<Connection<RequestBuffer>>,
     pub(crate) selected_channel: Option<wireless_mt7925::control::ChannelContext>,
     pub(crate) private_bss: Option<dispatch::bss::Hold>,
+    pub(crate) private_peer: Option<PrivatePeer>,
+    pub(crate) terminal_connection: Option<KBox<TerminalConnection>>,
     pub(crate) prepared: Option<ManagementContext>,
     client_rf: Option<ClientRf>,
     pub(crate) association_offer: Option<wireless_mt7925::control::AssociationOffer>,
@@ -262,6 +283,8 @@ impl StationOwner {
             connection: None,
             selected_channel: None,
             private_bss: None,
+            private_peer: None,
+            terminal_connection: None,
             prepared: None,
             client_rf: None,
             association_offer: None,
@@ -888,7 +911,12 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         let route = self.preparation(registry, id, ticket)?;
         let owner = Self::find_mut(&mut self.stations, id.wire())?;
         let spec = registry.live_link(route.inventory)?;
-        if owner.client_rf.is_some()
+        if owner.private_peer.is_none_or(|private| {
+            private.connection != ticket.connection()
+                || private.peer != route.peer
+                || private.origin != route.interface
+                || private.returned
+        }) || owner.client_rf.is_some()
             || owner.prepared.is_some()
             || spec.channel.is_some()
             || spec.beacon_interval.is_some()
@@ -1032,30 +1060,192 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         Ok(route)
     }
 
-    /// Retire a failed private preparation, before any firmware operation.
-    /// No current/closing association or published channel can be cleared.
-    pub(crate) fn cancel_private_client(
+    /// A physical Prepare failure may restore the staged receipt only
+    /// after the original registry returned the unpublished WCID.
+    #[inline(never)]
+    pub(crate) fn restore_private_client(
         &mut self,
-        registry: &mut Registry<'_, impl ProfileSource>,
         id: InterfaceId,
         ticket: mlme::Ticket,
-        now: u64,
     ) -> dispatch::Result<()> {
-        let owner = Self::find_mut(&mut self.stations, id.wire())?;
+        let owner = self.station_mut(id)?;
+        let private = owner.private_peer.ok_or(dispatch::Error::STALE)?;
         let receipt = owner.client_rf.as_mut().ok_or(dispatch::Error::STALE)?;
-        if receipt.connection != ticket.connection()
-            || !matches!(
-                receipt.channel,
-                ClientChannel::Private | ClientChannel::Staged(_) | ClientChannel::Joined
-            )
+        if private.connection != ticket.connection()
+            || private.returned
+            || receipt.connection != private.connection
             || owner.prepared.is_some()
         {
             return Err(dispatch::Error::STALE);
         }
-        // SAFETY: the retained state proves no producer was armed.
-        unsafe { receipt.release(registry, &mut self.rf.owner(), now) }?;
-        owner.client_rf = None;
+        let ClientChannel::Armed(change) = receipt.channel else {
+            return Err(dispatch::Error::STALE);
+        };
+        receipt.channel = ClientChannel::Staged(change);
         Ok(())
+    }
+
+    /// Check the exact original peer is still private, including all
+    /// shared producers and the RF transaction's exposure boundary.
+    fn private_peer(
+        &self,
+        id: InterfaceId,
+        connection: mlme::ConnectionId,
+    ) -> dispatch::Result<PrivatePeer> {
+        let owner = Self::find(&self.stations, id.wire())?;
+        let private = owner.private_peer.ok_or(dispatch::Error::UNSUPPORTED)?;
+        if private.connection != connection
+            || private.origin != owner.physical
+            || owner.native.current() != Some(connection)
+            || owner
+                .connection
+                .as_ref()
+                .is_none_or(|owner| owner.binding().id() != connection)
+            || owner
+                .native
+                .request(connection)
+                .is_none_or(|request| request.peer_lifetime != private.peer)
+        {
+            return Err(dispatch::Error::STALE);
+        }
+        if self.faulted.is_some()
+            || self.statuses.owns_interface(id)
+            || owner.peer.is_some()
+            || owner.activation.is_some()
+            || owner.links.iter().any(Option::is_some)
+            || owner.management.iter().any(Option::is_some)
+            || owner.management_tx.occupied()
+            || owner.key_pending.is_some()
+            || owner.pmf_inflight.is_some()
+            || owner.mlme_inflight.is_some()
+            || owner.prepared.is_some()
+            || owner.terminal_connection.is_some()
+            || owner.client_rf.as_ref().is_some_and(|receipt| {
+                receipt.connection != connection
+                    || !matches!(
+                        receipt.channel,
+                        ClientChannel::Private | ClientChannel::Staged(_) | ClientChannel::Joined
+                    )
+            })
+        {
+            return Err(dispatch::Error::BUSY);
+        }
+        Ok(private)
+    }
+
+    /// Convert a private Prepare failure into the original MLME drain,
+    /// or take the exact newer drain already emitted by a concurrent
+    /// timeout or administrative close. No firmware operation is retried.
+    #[inline(never)]
+    pub(crate) fn fail_private_prepare(
+        &mut self,
+        id: InterfaceId,
+        ticket: mlme::Ticket,
+        now: u64,
+    ) -> dispatch::Result<mlme::Effect> {
+        self.private_peer(id, ticket.connection())?;
+        let owner = self.station_mut(id)?;
+        let effect = if owner.native.driver_work(ticket) == Ok(mlme::Work::Prepare(ticket)) {
+            owner
+                .connection
+                .as_mut()
+                .ok_or(dispatch::Error::STALE)?
+                .complete_driver(
+                    &mut owner.native,
+                    ticket,
+                    DriverCompletion::Prepared(false),
+                    now,
+                )?
+        } else {
+            // The newer effect is retained in the original owner, not
+            // reconstructed from a stale deadline or numeric peer ID.
+            let effect = [owner.management_effect, owner.admin_effect]
+                .into_iter()
+                .flatten()
+                .find(|effect| match effect.work {
+                    mlme::Work::Drain(current, _) | mlme::Work::Recover(current) => {
+                        current.connection() == ticket.connection()
+                            && owner.native.driver_work(current) == Ok(effect.work)
+                    }
+                    _ => false,
+                })
+                .ok_or(dispatch::Error::STALE)?;
+            if owner.management_effect == Some(effect) {
+                owner.management_effect = None;
+            }
+            effect
+        };
+        owner.observe_effect(effect);
+        self.wake_deadline();
+        Ok(effect)
+    }
+
+    /// Return the exact private peer for physical CPU-only retirement.
+    /// No missing receipt, armed transaction or active WCID is accepted.
+    #[inline(never)]
+    pub(crate) fn private_drain(
+        &self,
+        id: InterfaceId,
+        ticket: mlme::Ticket,
+    ) -> dispatch::Result<PrivatePeer> {
+        let private = self.private_peer(id, ticket.connection())?;
+        let owner = Self::find(&self.stations, id.wire())?;
+        if !matches!(
+            owner.native.driver_work(ticket),
+            Ok(mlme::Work::Drain(
+                _,
+                mlme::Retirement {
+                    connected: false,
+                    transmit: false,
+                    ..
+                }
+            ) | mlme::Work::Recover(_))
+        ) {
+            return Err(dispatch::Error::STALE);
+        }
+        Ok(private)
+    }
+
+    /// Complete only the exact private peer return under the original
+    /// Core. Deadline/admin effects for this same drain may have arrived
+    /// while the association owner was being retired.
+    #[inline(never)]
+    pub(crate) fn join_private_drain(
+        &mut self,
+        registry: &mut Registry<'_, impl ProfileSource>,
+        id: InterfaceId,
+        ticket: mlme::Ticket,
+        private: PrivatePeer,
+        now: u64,
+    ) -> dispatch::Result<Retired<RequestBuffer>> {
+        let owner = self.station_mut(id)?;
+        if owner.private_peer != Some(private) {
+            return Err(dispatch::Error::STALE);
+        }
+        owner
+            .private_peer
+            .as_mut()
+            .ok_or(dispatch::Error::STALE)?
+            .returned = true;
+        self.private_drain(id, ticket)?;
+        let owner = self.station_mut(id)?;
+        if let Some(effect) = owner.management_effect {
+            if !matches!(effect.work, mlme::Work::Drain(current, _) | mlme::Work::Recover(current) if current == ticket)
+            {
+                return Err(dispatch::Error::BUSY);
+            }
+            owner.management_effect = None;
+        }
+        let admin = owner.admin_effect;
+        if admin.is_some_and(|effect| !matches!(effect.work, mlme::Work::Drain(current, _) | mlme::Work::Recover(current) if current == ticket)) {
+            return Err(dispatch::Error::BUSY);
+        }
+        // SAFETY: the caller returned the exact CPU-only peer, and
+        // private_drain proves that no physical/shared producer was armed.
+        let retired = unsafe { self.connection_drained(registry, id, ticket, now) }?;
+        let owner = self.station_mut(id)?;
+        owner.admin_effect = None;
+        Ok(retired)
     }
 
     /// Close RF admission for the exact retiring connection. A local
@@ -1346,6 +1536,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             || owner.management_tx.occupied()
             || owner.admin_effect.is_some()
             || owner.mlme_inflight.is_some()
+            || owner.terminal_connection.is_some()
         {
             return Err(dispatch::Error::BUSY);
         }
@@ -1748,6 +1939,28 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         receipt: MlmeNotice,
     ) -> dispatch::Result<(&mut StationOwner, replies::Mlme)> {
         let owner = self.station_mut(receipt.interface)?;
+        if let Some(notice) = receipt.terminal() {
+            let terminal = owner
+                .terminal_connection
+                .as_ref()
+                .ok_or(dispatch::Error::STALE)?;
+            let released = terminal.released.as_ref().ok_or(dispatch::Error::STALE)?;
+            if terminal.notice.connection() != receipt.connection()
+                || released.effect.notice != Some(notice)
+                || released.primary.target().id() != owner.id
+                || released.primary.namespace() != owner.net.id()
+                || terminal.retired.is_some()
+            {
+                return Err(dispatch::Error::STALE);
+            }
+            let view = registry.terminal_interface(owner.net.id(), owner.id)?;
+            let mlme = replies::Mlme {
+                wiphy: owner.id.wiphy(),
+                ifindex: view.spec.ifindex.ok_or(dispatch::Error::STALE)?,
+                namespace: owner.net.id(),
+            };
+            return Ok((owner, mlme));
+        }
         let connection = owner
             .connection
             .as_ref()
@@ -1790,6 +2003,18 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         if owner.net.id() != net.id() || owner.mlme_inflight.is_some() {
             return Err(dispatch::Error::BUSY);
         }
+        if let Some(notice) = receipt.terminal() {
+            if routed.is_some() {
+                return Err(dispatch::Error::STALE);
+            }
+            let terminal = owner
+                .terminal_connection
+                .as_ref()
+                .ok_or(dispatch::Error::STALE)?;
+            let event = terminal.notice.encode(notice, mlme, output)?;
+            owner.mlme_inflight = Some(receipt);
+            return Ok(event);
+        }
         if let Some(frame) = routed {
             let route = frame.route();
             let rx = route.binding.rx();
@@ -1813,13 +2038,33 @@ impl<R: rf::PolicyProvider> Datapath<R> {
     }
 
     /// Join the same transport attempt even when the wiphy is closing.
-    pub(crate) fn finish_mlme_notice(&mut self, receipt: MlmeNotice) -> dispatch::Result<()> {
+    pub(crate) fn finish_mlme_notice(
+        &mut self,
+        receipt: MlmeNotice,
+    ) -> dispatch::Result<Option<KBox<TerminalConnection>>> {
         let owner = self.station_mut(receipt.interface)?;
         if owner.mlme_inflight != Some(receipt) {
             return Err(dispatch::Error::STALE);
         }
+        let retired = if let Some(notice) = receipt.terminal() {
+            let terminal = owner
+                .terminal_connection
+                .as_ref()
+                .ok_or(dispatch::Error::STALE)?;
+            if terminal
+                .released
+                .as_ref()
+                .is_none_or(|released| released.effect.notice != Some(notice))
+                || terminal.retired.is_some()
+            {
+                return Err(dispatch::Error::STALE);
+            }
+            owner.terminal_connection.take()
+        } else {
+            None
+        };
         owner.mlme_inflight = None;
-        Ok(())
+        Ok(retired)
     }
 
     /// Resolve a timer event by the original peer lifetime, selecting a
@@ -2032,6 +2277,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         }
         let result = Connection::drained(&mut owner.connection, &mut owner.native, ticket, now);
         if let Ok(retired) = &result {
+            owner.private_peer = None;
             owner.selected_channel = None;
             owner.prepared = None;
             owner.association_offer = None;
@@ -3045,6 +3291,8 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             || owner.connection.is_some()
             || owner.selected_channel.is_some()
             || owner.private_bss.is_some()
+            || owner.private_peer.is_some()
+            || owner.terminal_connection.is_some()
             || owner.client_rf.is_some()
             || owner.native.current().is_some()
             || owner.activation.is_some()

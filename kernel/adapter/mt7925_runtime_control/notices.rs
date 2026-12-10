@@ -22,6 +22,8 @@ pub(crate) struct Receipt {
     pub(crate) kind: Kind,
 }
 
+pub(crate) use wireless_cfg80211::runtime::connection::PrivateTerminal as Terminal;
+
 impl Receipt {
     pub(crate) fn connection(self) -> ConnectionId {
         match self.kind {
@@ -34,6 +36,13 @@ impl Receipt {
                 | Notice::Port(id, _)
                 | Notice::Disconnected(id, _),
             ) => id,
+        }
+    }
+
+    pub(crate) fn terminal(self) -> Option<Notice> {
+        match self.kind {
+            Kind::Live(notice @ Notice::Disconnected(..)) => Some(notice),
+            _ => None,
         }
     }
 
