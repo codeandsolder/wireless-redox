@@ -1100,6 +1100,26 @@ impl<P: htc::Protocol> Owner<P> {
         Ok(())
     }
 
+    #[inline(never)]
+    fn progress_calibration_version(
+        &self,
+        state: &mut State<P>,
+        group: &mut datapath_group::Group,
+        now: u64,
+    ) -> core::result::Result<Progress, Failure> {
+        if let Some(pending) = state
+            .controller
+            .prepare_calibration_version()
+            .map_err(Failure::Prepare)?
+        {
+            // Optional telemetry: do not wait for an unsequenced reply.
+            return Self::stage_command(state, pending, None, now);
+        }
+        group.observe_runtime(self.boot(), GroupStage::Published)?;
+        state.stage = Stage::WaitPublished;
+        Ok(Progress::Advanced)
+    }
+
     /// Drive all mandatory pre-runtime control messages under the same
     /// publication gate. No peer worker is synchronously joined or waited on.
     #[inline(never)]
@@ -1333,17 +1353,7 @@ impl<P: htc::Protocol> Owner<P> {
                 Ok(Progress::Advanced)
             }
             Stage::CalibrationVersion => {
-                if let Some(pending) = state
-                    .controller
-                    .prepare_calibration_version()
-                    .map_err(Failure::Prepare)?
-                {
-                    // Optional telemetry: do not wait for an unsequenced reply.
-                    return Self::stage_command(&mut state, pending, None, now());
-                }
-                group.observe_runtime(self.boot(), GroupStage::Published)?;
-                state.stage = Stage::WaitPublished;
-                Ok(Progress::Advanced)
+                self.progress_calibration_version(&mut state, group, now())
             }
             Stage::WaitPublished => {
                 if group.runtime_stage() < GroupStage::Published {
