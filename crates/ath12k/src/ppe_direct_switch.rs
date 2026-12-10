@@ -12,7 +12,7 @@ use core::mem::ManuallyDrop;
 use core::num::NonZeroU64;
 
 use crate::{
-    cookie_pool::{self, Identity, Pool, ReservationError, ReserveError, Storage},
+    cookie_pool::{self, Identity, Layout, Pool, ReservationError, ReserveError, Storage},
     platform_lifecycle::Quiesced,
     srng::Geometry,
     srng_hw::DmaRegion,
@@ -52,6 +52,8 @@ pub enum Error {
     Phase,
     /// The original resource input is absent.
     Missing,
+    /// Retained VP slot storage or TX pool is not vacant.
+    Storage,
 }
 
 fn direct_extent(region: DmaRegion) -> bool {
@@ -452,6 +454,24 @@ struct PortState {
     outstanding: u32,
 }
 
+/// One caller-allocated local VP table slot. Allocation belongs to the
+/// original process-context platform owner, not the kernel call stack.
+#[derive(Debug, Default)]
+pub struct PortSlot(Option<PortState>);
+
+impl PortSlot {
+    /// Vacant local VP storage.
+    #[must_use]
+    pub const fn vacant() -> Self {
+        Self(None)
+    }
+}
+
+/// Retained VP table storage. The extent must be exactly VP_COUNT.
+pub trait PortStorage: AsRef<[PortSlot]> + AsMut<[PortSlot]> {}
+
+impl<P: AsRef<[PortSlot]> + AsMut<[PortSlot]>> PortStorage for P {}
+
 /// Lifecycle of an exclusive direct-switch instance.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Phase {
@@ -475,6 +495,8 @@ pub enum OperationError<E> {
     Local(Error),
     /// Backend failure; DMA ownership is retained.
     Backend(E),
+    /// Invalid terminal ownership; DMA is retained for recovery.
+    Completion(cookie_pool::Error),
 }
 
 impl<E> From<Error> for OperationError<E> {
@@ -501,6 +523,9 @@ pub trait Backend {
 
     /// Exact ring mappings held by this backend.
     fn rings(&self) -> Rings;
+
+    /// Dedicated cookie range registered for the original PPE release ring.
+    fn tx_binding(&self) -> TxBinding;
 
     /// Register the two shared rings and return PPE's initial indices.
     /// # Errors
@@ -542,6 +567,15 @@ pub trait Backend {
     /// Release failed or could not be confirmed.
     fn release_port(&mut self, port: Port) -> Result<(), Self::Error>;
 
+    /// Acquire a terminal from the original PPE WBM release ring and its
+    /// registered conversion directory. Never source ordinary WLAN rings.
+    /// Return None only after all available release entries have been
+    /// consumed, including any nonterminal observations. The backend
+    /// retains diagnostics and implements the required DMA read ordering.
+    /// # Errors
+    /// Release ring or cookie resolution could not be confirmed.
+    fn next_terminal(&mut self) -> Result<Option<Terminal>, Self::Error>;
+
     /// Close both producers, including all partially registered resources.
     /// Must be safe and idempotent after a failed register/start/stop.
     /// # Errors
@@ -556,43 +590,139 @@ pub trait Backend {
     fn fenced(&mut self) -> Result<bool, Self::Error>;
 }
 
-/// Device-scoped direct-switch owner. Dropping an exposed owner deliberately
-/// cannot unmap its live DMA resources. Retire explicitly after fencing.
+/// Exact dedicated TX conversion range from the platform inventory.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TxBinding {
+    /// Original conversion layout.
+    pub layout: Layout,
+    /// Dedicated pool index within that layout.
+    pub index: u16,
+}
+
+/// Dedicated original PPE TX pool and its retained capacity.
+///
+/// Cookie storage is created once through the common pool geometry. A
+/// reset-retired pool cannot be adopted by a later direct-switch instance.
 #[derive(Debug)]
-pub struct Owner<B> {
+pub struct TxPool<T, S: Storage<TxBuffer<T>>> {
+    pool: Pool<TxBuffer<T>, S>,
+    binding: TxBinding,
+    capacity: usize,
+    reset_retired: bool,
+}
+
+impl<T, S: Storage<TxBuffer<T>>> TxPool<T, S> {
+    /// Initialize the dedicated pool using the original conversion layout.
+    ///
+    /// # Errors
+    /// Invalid storage, pool range or occupied owner.
+    pub fn new(
+        boot: BootIdentity,
+        binding: TxBinding,
+        storage: &mut Option<S>,
+    ) -> Result<Self, cookie_pool::Error> {
+        Ok(Self {
+            pool: Pool::new(boot, binding.layout, binding.index, storage)?,
+            binding,
+            capacity: binding.layout.slots_per_pool(),
+            reset_retired: false,
+        })
+    }
+
+    /// Available original descriptor slots.
+    #[must_use]
+    pub const fn free(&self) -> usize {
+        self.pool.free()
+    }
+
+    fn empty(&self) -> bool {
+        self.free() == self.capacity
+    }
+}
+
+/// Original retained backend, pool and VP inventory, returned together
+/// only after both hardware and host ownership have been retired.
+#[derive(Debug)]
+pub struct Retired<B, T, S: Storage<TxBuffer<T>>, P: PortStorage> {
+    /// Original platform mapping owner.
+    pub backend: B,
+    /// Original cookie pool; a reset-retired pool cannot be reused.
+    pub tx: TxPool<T, S>,
+    /// Original vacant VP table.
+    pub ports: P,
+}
+
+/// Device-scoped direct-switch owner with exactly one dedicated TX pool.
+///
+/// Dropping an exposed owner deliberately cannot release its live DMA
+/// mappings. Retire explicitly after fencing and joining packet owners.
+#[derive(Debug)]
+pub struct Owner<B, T, S: Storage<TxBuffer<T>>, P: PortStorage> {
     backend: Option<ManuallyDrop<B>>,
+    tx: Option<ManuallyDrop<TxPool<T, S>>>,
     boot: BootIdentity,
     instance: NonZeroU64,
     rings: Rings,
-    ports: [Option<PortState>; VP_COUNT],
+    ports: Option<P>,
     serial: u64,
     phase: Phase,
 }
 
-impl<B: Backend> Owner<B> {
-    /// Take exclusive ownership of the qualified backend. The platform supplies
-    /// a non-repeating instance generation even across restart in one WLAN boot.
+impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
+    /// Adopt exactly one original dedicated pool and caller-allocated VP
+    /// table. The platform supplies a nonrepeating instance generation.
+    /// Reject mismatched resources without taking any of their ownership.
+    ///
     /// # Errors
-    /// Input backend is missing or belongs to a different WLAN boot.
+    /// Absent, foreign-boot, occupied or reset-retired resource.
     pub fn new(
         boot: BootIdentity,
         instance: NonZeroU64,
         input: &mut Option<B>,
+        tx: &mut Option<TxPool<T, S>>,
+        ports: &mut Option<P>,
     ) -> Result<Self, Error> {
-        if input.as_ref().ok_or(Error::Missing)?.boot() != boot {
+        let backend = input.as_ref().ok_or(Error::Missing)?;
+        let pool = tx.as_ref().ok_or(Error::Missing)?;
+        let slots = ports.as_ref().ok_or(Error::Missing)?.as_ref();
+        if backend.boot() != boot
+            || pool.pool.boot_identity() != boot
+            || backend.tx_binding() != pool.binding
+        {
             return Err(Error::Identity);
         }
-        let backend = input.take().ok_or(Error::Missing)?;
+        if pool.reset_retired
+            || !pool.empty()
+            || slots.len() != VP_COUNT
+            || slots.iter().any(|slot| slot.0.is_some())
+        {
+            return Err(Error::Storage);
+        }
         let rings = backend.rings();
         Ok(Self {
-            backend: Some(ManuallyDrop::new(backend)),
+            backend: input.take().map(ManuallyDrop::new),
+            tx: tx.take().map(ManuallyDrop::new),
             boot,
             instance,
             rings,
-            ports: [None; VP_COUNT],
+            ports: ports.take(),
             serial: 0,
             phase: Phase::Private,
         })
+    }
+
+    fn ports(&self) -> &[PortSlot] {
+        self.ports.as_ref().map_or(&[], AsRef::as_ref)
+    }
+
+    fn ports_mut(&mut self) -> &mut [PortSlot] {
+        self.ports.as_mut().map_or(&mut [], AsMut::as_mut)
+    }
+
+    /// Remaining capacity in the retained original TX pool.
+    #[must_use]
+    pub fn tx_free(&self) -> usize {
+        self.tx.as_deref().map_or(0, TxPool::free)
     }
 
     /// Current admission phase.
@@ -611,7 +741,7 @@ impl<B: Backend> Owner<B> {
         self.backend.as_deref_mut().ok_or(Error::Missing)
     }
 
-    fn operation<T>(&mut self, result: Result<T, B::Error>) -> Result<T, OperationError<B::Error>> {
+    fn operation<R>(&mut self, result: Result<R, B::Error>) -> Result<R, OperationError<B::Error>> {
         result.map_err(|error| {
             self.phase = Phase::Faulted;
             OperationError::Backend(error)
@@ -654,17 +784,17 @@ impl<B: Backend> Owner<B> {
         }
         profile.validate(vif)?;
         let index = self
-            .ports
+            .ports()
             .iter()
-            .position(Option::is_none)
+            .position(|slot| slot.0.is_none())
             .ok_or(Error::Full)?;
         let search = if profile.search {
             let slot = (0..SEARCH_COUNT)
                 .find(|&slot| {
                     !self
-                        .ports
+                        .ports()
                         .iter()
-                        .flatten()
+                        .filter_map(|slot| slot.0.as_ref())
                         .any(|entry| entry.port.search == u8::try_from(slot).ok())
                 })
                 .ok_or(Error::Full)?;
@@ -681,9 +811,9 @@ impl<B: Backend> Owner<B> {
         let result = self.backend()?.allocate_port(vif);
         let ppe_vp = self.operation(result)?.ok_or(Error::Full)?;
         if self
-            .ports
+            .ports()
             .iter()
-            .flatten()
+            .filter_map(|slot| slot.0.as_ref())
             .any(|entry| entry.port.ppe_vp == ppe_vp)
         {
             self.phase = Phase::Faulted;
@@ -698,7 +828,7 @@ impl<B: Backend> Owner<B> {
             search,
         };
         self.serial = serial.get();
-        self.ports[usize::from(index)] = Some(PortState {
+        self.ports_mut()[usize::from(index)].0 = Some(PortState {
             port,
             draining: true,
             outstanding: 0,
@@ -706,7 +836,7 @@ impl<B: Backend> Owner<B> {
         let word = profile.word(vif, ppe_vp, search)?;
         let result = self.backend()?.install_port(port, word);
         self.operation(result)?;
-        self.ports[usize::from(index)] = Some(PortState {
+        self.ports_mut()[usize::from(index)].0 = Some(PortState {
             port,
             draining: false,
             outstanding: 0,
@@ -720,11 +850,10 @@ impl<B: Backend> Owner<B> {
     pub fn available(&self, port: Port) -> bool {
         self.phase == Phase::Running
             && self
-                .ports
+                .ports()
                 .get(usize::from(port.index))
-                .is_some_and(|entry| {
-                    entry.is_some_and(|state| state.port == port && !state.draining)
-                })
+                .and_then(|slot| slot.0.as_ref())
+                .is_some_and(|state| state.port == port && !state.draining)
     }
 
     /// Close local admission before asking the platform to disable routes.
@@ -734,7 +863,8 @@ impl<B: Backend> Owner<B> {
         if !self.available(port) {
             return Err(Error::Identity.into());
         }
-        let entry = self.ports[usize::from(port.index)]
+        let entry = self.ports_mut()[usize::from(port.index)]
+            .0
             .as_mut()
             .ok_or(Error::Identity)?;
         entry.draining = true;
@@ -752,10 +882,9 @@ impl<B: Backend> Owner<B> {
         }
         let index = usize::from(port.index);
         let state = self
-            .ports
+            .ports()
             .get(index)
-            .copied()
-            .flatten()
+            .and_then(|slot| slot.0)
             .ok_or(Error::Identity)?;
         if state.port != port || !state.draining {
             return Err(Error::Identity.into());
@@ -766,7 +895,7 @@ impl<B: Backend> Owner<B> {
         }
         let result = self.backend()?.release_port(port);
         self.operation(result)?;
-        self.ports[index] = None;
+        self.ports_mut()[index].0 = None;
         Ok(true)
     }
 
@@ -798,7 +927,9 @@ impl<B: Backend> Owner<B> {
             Phase::Stopping => {
                 let result = self.backend()?.fenced();
                 if self.operation(result)? {
-                    self.ports = [None; VP_COUNT];
+                    for slot in self.ports_mut() {
+                        slot.0 = None;
+                    }
                     self.phase = Phase::Fenced;
                     Ok(true)
                 } else {
@@ -809,21 +940,32 @@ impl<B: Backend> Owner<B> {
         }
     }
 
-    /// Recover the original mapping owner after both producers are fenced
-    /// (or if never exposed). Rejected retirement leaves it intact.
+    /// Recover the original retained resources only after both producers
+    /// are fenced (or never exposed) and every TX owner has been returned.
+    ///
     /// # Errors
-    /// Missing owner or active/uncertain hardware ownership.
-    pub fn retire(owner: &mut Option<Self>) -> Result<B, Error> {
+    /// Missing owner, active hardware or outstanding packet ownership.
+    pub fn retire(owner: &mut Option<Self>) -> Result<Retired<B, T, S, P>, Error> {
         let current = owner.as_ref().ok_or(Error::Missing)?;
-        if !matches!(current.phase, Phase::Fenced | Phase::Private) {
+        if !matches!(current.phase, Phase::Fenced | Phase::Private)
+            || !current.tx.as_deref().is_some_and(TxPool::empty)
+        {
             return Err(Error::Phase);
         }
         let mut current = owner.take().ok_or(Error::Missing)?;
-        current
-            .backend
-            .take()
-            .map(ManuallyDrop::into_inner)
-            .ok_or(Error::Missing)
+        Ok(Retired {
+            backend: current
+                .backend
+                .take()
+                .map(ManuallyDrop::into_inner)
+                .ok_or(Error::Missing)?,
+            tx: current
+                .tx
+                .take()
+                .map(ManuallyDrop::into_inner)
+                .ok_or(Error::Missing)?,
+            ports: current.ports.take().ok_or(Error::Missing)?,
+        })
     }
 
     /// Lend a TX mapping to PPE. Publish the shared cookie owner before
@@ -835,13 +977,8 @@ impl<B: Backend> Owner<B> {
     /// Local rejection returns the original owner for the ordinary path.
     /// An inconsistent shared-pool transition retains its reservation and
     /// faults the instance; recover via the two-engine fence.
-    pub fn lend_tx<T, S: Storage<TxBuffer<T>>>(
-        &mut self,
-        port: Port,
-        pool: &mut Pool<TxBuffer<T>, S>,
-        buffer: TxBuffer<T>,
-    ) -> Result<Lent, LendError<T>> {
-        let reason = if pool.boot_identity() != self.boot || port.vif.radio.boot != self.boot {
+    pub fn lend_tx(&mut self, port: Port, buffer: TxBuffer<T>) -> Result<Lent, LendError<T>> {
+        let reason = if port.vif.radio.boot != self.boot {
             Some(cookie_pool::Error::WrongBoot)
         } else if !self.available(port) || buffer.port != port {
             Some(cookie_pool::Error::OwnerUnavailable)
@@ -862,8 +999,9 @@ impl<B: Backend> Owner<B> {
         let address = u32::try_from(buffer.region.address());
         let Some(state) = self
             .ports
-            .get_mut(usize::from(port.index))
-            .and_then(Option::as_mut)
+            .as_mut()
+            .and_then(|slots| slots.as_mut().get_mut(usize::from(port.index)))
+            .and_then(|slot| slot.0.as_mut())
         else {
             return Err(LendError::Rejected(ReserveError {
                 reason: reason.unwrap_or(cookie_pool::Error::OwnerUnavailable),
@@ -878,8 +1016,14 @@ impl<B: Backend> Owner<B> {
                 owner: buffer,
             }));
         };
-        let reservation = pool.reserve(buffer).map_err(LendError::Rejected)?;
-        let identity = match pool.publish(reservation) {
+        let Some(tx) = self.tx.as_deref_mut() else {
+            return Err(LendError::Rejected(ReserveError {
+                reason: cookie_pool::Error::Inactive,
+                owner: buffer,
+            }));
+        };
+        let reservation = tx.pool.reserve(buffer).map_err(LendError::Rejected)?;
+        let identity = match tx.pool.publish(reservation) {
             Ok(identity) => identity,
             Err(error) => {
                 self.phase = Phase::Faulted;
@@ -890,66 +1034,91 @@ impl<B: Backend> Owner<B> {
         Ok(Lent { identity, address })
     }
 
-    /// Transfer one terminal completion from the qualified PPE WBM ring.
-    /// The caller must acquire that ring and resolve the cookie in the
-    /// shared conversion directory; ordinary WLAN completion rings must
-    /// not be passed here. A completion during port drain still releases
-    /// its original packet. No descriptor-consumption event can do so.
+    /// Acquire the next terminal only from the original PPE release-ring
+    /// backend and transfer the exact retained TX owner. An inconsistent
+    /// terminal closes admission and retains outstanding owners.
+    ///
     /// # Errors
-    /// Wrong boot/port, invalid terminal status or unavailable pool owner.
-    pub fn complete_tx<T, S: Storage<TxBuffer<T>>>(
+    /// Inactive ring, backend failure or invalid terminal ownership.
+    pub fn poll_tx(&mut self) -> Result<Option<Retirement<TxBuffer<T>>>, OperationError<B::Error>> {
+        if matches!(self.phase, Phase::Private | Phase::Fenced) {
+            return Err(Error::Phase.into());
+        }
+        let result = self.backend()?.next_terminal();
+        let Some(terminal) = self.operation(result)? else {
+            return Ok(None);
+        };
+        let result = self.complete_tx(terminal);
+        result.map(Some).map_err(|error| {
+            self.phase = Phase::Faulted;
+            OperationError::Completion(error)
+        })
+    }
+
+    fn complete_tx(
         &mut self,
-        pool: &mut Pool<TxBuffer<T>, S>,
         terminal: Terminal,
     ) -> Result<Retirement<TxBuffer<T>>, cookie_pool::Error> {
-        if terminal.boot() != self.boot || pool.boot_identity() != self.boot {
+        if terminal.boot() != self.boot {
             return Err(cookie_pool::Error::WrongBoot);
         }
         if terminal.completion().internal_error() {
             return Err(cookie_pool::Error::OwnerUnavailable);
         }
-        let retired = pool.claim(terminal, |buffer| {
+        let ports = self
+            .ports
+            .as_mut()
+            .ok_or(cookie_pool::Error::Inactive)?
+            .as_mut();
+        let tx = self.tx.as_deref_mut().ok_or(cookie_pool::Error::Inactive)?;
+        let retired = tx.pool.claim(terminal, |buffer| {
             let port = buffer.port;
-            self.ports
+            ports
                 .get(usize::from(port.index))
-                .is_some_and(|entry| {
-                    entry.is_some_and(|entry| entry.port == port && entry.outstanding != 0)
-                })
+                .and_then(|slot| slot.0.as_ref())
+                .is_some_and(|entry| entry.port == port && entry.outstanding != 0)
         })?;
         let port = retired.owner.port;
         // The serialized claim checked the exact entry and positive count.
-        if let Some(state) = self.ports[usize::from(port.index)].as_mut() {
+        if let Some(state) = ports[usize::from(port.index)].0.as_mut() {
             state.outstanding -= 1;
         }
         Ok(retired)
     }
 
-    /// Drain the dedicated TX pool only after the WLAN lifecycle proof and
-    /// PPE fence both cover the original producers. Discard old tokens.
+    /// Drain the original dedicated TX pool only after the WLAN lifecycle
+    /// proof and PPE fence both cover the original producers.
+    ///
     /// # Errors
-    /// Active PPE DMA, wrong WLAN boot or invalid pool storage.
-    pub fn drain_tx<T, S: Storage<TxBuffer<T>>>(
-        &self,
-        pool: &mut Pool<TxBuffer<T>, S>,
+    /// Active PPE DMA, wrong WLAN boot or invalid retained pool storage.
+    pub fn drain_tx(
+        &mut self,
         proof: &Quiesced,
         deliver: impl FnMut(TxBuffer<T>),
     ) -> Result<(), cookie_pool::Error> {
         if self.phase != Phase::Fenced {
             return Err(cookie_pool::Error::Inactive);
         }
-        if pool.boot_identity() != self.boot {
+        let tx = self.tx.as_deref_mut().ok_or(cookie_pool::Error::Inactive)?;
+        if !proof.contains(self.boot) {
             return Err(cookie_pool::Error::WrongBoot);
         }
-        pool.drain_all(proof, deliver)
+        tx.reset_retired = true;
+        tx.pool.drain_all(proof, deliver)
     }
 }
 
-impl<B> Drop for Owner<B> {
+impl<B, T, S: Storage<TxBuffer<T>>, P: PortStorage> Drop for Owner<B, T, S, P> {
     fn drop(&mut self) {
         if matches!(self.phase, Phase::Private | Phase::Fenced)
-            && let Some(backend) = self.backend.take()
+            && self.tx.as_deref().is_some_and(TxPool::empty)
         {
-            drop(ManuallyDrop::into_inner(backend));
+            if let Some(backend) = self.backend.take() {
+                drop(ManuallyDrop::into_inner(backend));
+            }
+            if let Some(tx) = self.tx.take() {
+                drop(ManuallyDrop::into_inner(tx));
+            }
         }
     }
 }
