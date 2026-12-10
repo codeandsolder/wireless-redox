@@ -214,6 +214,41 @@ impl Ticket {
     }
 }
 
+/// Fresh evidence from the original RF and controller owner, sampled
+/// under its existing publication serialization.
+#[derive(Clone, Copy, Debug)]
+pub struct PolicyEvidence {
+    /// Original live route.
+    pub route: Route,
+    /// Original controller reservation.
+    pub owner: NonZeroU64,
+    /// Complete affected physical resource scope.
+    pub coverage: Coverage,
+    /// Fresh shared RF/coexistence admission.
+    pub context: Context,
+}
+
+/// Exclusive borrow of the original authorization through CE publication.
+#[derive(Debug)]
+pub enum Authorization<'a> {
+    /// Firmware-owned STA policy, with fresh original scope evidence.
+    Policy {
+        /// Original controller, retained until the CE outcome.
+        controller: &'a mut FirmwareControl,
+        /// Fresh controller and RF admission.
+        evidence: PolicyEvidence,
+    },
+    /// Host-owned peer TX restriction, with fresh shared scheduler evidence.
+    Peer {
+        /// Original shared mode authority.
+        authority: &'a Authority,
+        /// Fresh RF/coexistence admission.
+        context: Context,
+        /// Qualified actual local transmit NSS.
+        local_tx_nss: Streams,
+    },
+}
+
 /// Result of actual transport publication, not hardware completion.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Publication {
@@ -333,6 +368,33 @@ impl FirmwareControl {
         }
         self.state = State::Armed(ticket);
         Ok(Command::encode(ticket))
+    }
+
+    pub(crate) fn validate_armed(
+        &self,
+        ticket: Ticket,
+        evidence: PolicyEvidence,
+    ) -> Result<(), Error> {
+        if self.state != State::Armed(ticket) {
+            return Err(Error::State);
+        }
+        if evidence.route != self.route
+            || evidence.owner != self.owner
+            || evidence.coverage != self.coverage
+        {
+            return Err(Error::Identity);
+        }
+        self.route.check(evidence.context)?;
+        if evidence.context.managed.eml_active || evidence.context.managed.tdls {
+            return Err(Error::Blocked);
+        }
+        Ok(())
+    }
+
+    // Only the scoped transport commit calls this, after the exact armed
+    // controller was checked and held exclusively through the CE doorbell.
+    pub(crate) const fn commit_sent(&mut self, ticket: Ticket) {
+        self.state = State::Drain(ticket);
     }
 
     /// Cancel an unarmed reservation, with no possible firmware publication.
