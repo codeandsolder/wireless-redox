@@ -120,6 +120,69 @@ fn counter_rollover_reordering_and_explicit_reset() -> Result<()> {
 }
 
 #[test]
+fn bounded_counter_extension_matches_all_small_window_candidates() {
+    // Independent exhaustive oracle: enumerate possible physical counts,
+    // including windows spanning zero, one or several raw periods.
+    for bits in 1..=5 {
+        let period = 1_u64 << bits;
+        for first in 0..=2 * period {
+            for last in first..=3 * period {
+                for raw in 0..period {
+                    let mut matches = (first..=last).filter(|count| count % period == raw);
+                    let expected = match (matches.next(), matches.next()) {
+                        (None, _) => Err(Error::OutsideValidity),
+                        (Some(count), None) => Ok(count),
+                        (Some(_), Some(_)) => Err(Error::Ambiguous),
+                    };
+                    assert_eq!(
+                        Counter::resolve(raw, bits, first..=last),
+                        expected,
+                        "bits={bits} raw={raw} window={first}..={last}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn bounded_counter_extension_handles_full_width_and_unrepresentable_wrap() {
+    assert_eq!(Counter::resolve(0, 64, 0..=u64::MAX), Ok(0));
+    assert_eq!(Counter::resolve(u64::MAX, 64, 0..=u64::MAX), Ok(u64::MAX));
+    assert_eq!(
+        Counter::resolve(0, 64, 1..=u64::MAX),
+        Err(Error::OutsideValidity)
+    );
+    assert_eq!(
+        Counter::resolve(u64::MAX - 1, 64, u64::MAX..=u64::MAX),
+        Err(Error::OutsideValidity)
+    );
+    assert_eq!(Counter::resolve(0, 63, 0..=u64::MAX), Err(Error::Ambiguous));
+    assert_eq!(
+        Counter::resolve((1 << 63) - 1, 63, (1 << 63)..=u64::MAX),
+        Ok(u64::MAX)
+    );
+    assert_eq!(
+        Counter::resolve(0, 19, (u64::MAX - 2)..=u64::MAX),
+        Err(Error::OutsideValidity)
+    );
+    assert_eq!(
+        Counter::resolve((1 << 19) - 1, 19, (u64::MAX - 2)..=u64::MAX),
+        Ok(u64::MAX)
+    );
+    assert_eq!(Counter::resolve(0, 0, 0..=0), Err(Error::Invalid));
+    assert_eq!(Counter::resolve(0, 65, 0..=0), Err(Error::Invalid));
+    assert_eq!(Counter::resolve(4, 2, 0..=8), Err(Error::Invalid));
+    assert_eq!(
+        Counter::resolve(0, 2, core::ops::RangeInclusive::new(4, 3)),
+        Err(Error::Invalid)
+    );
+    let mut consumed = 7..=7;
+    assert_eq!(consumed.next(), Some(7));
+    assert_eq!(Counter::resolve(3, 2, consumed), Err(Error::Invalid));
+}
+
+#[test]
 fn robust_drift_wander_and_outlier_coverage_across_wrap() -> Result<()> {
     let source_domain = tsf(1, 1_000_000_000);
     let target_domain = domain(2, 1_000_000_000, Class::WlanGlobal(nz(1)));
@@ -387,5 +450,45 @@ fn interval_samples_cover_every_two_outlier_placement() -> Result<()> {
             );
         }
     }
+    Ok(())
+}
+
+#[test]
+fn device_counter_is_neither_a_radio_clock_nor_a_firmware_global_clock() -> Result<()> {
+    let source = domain(
+        80,
+        1_000_000,
+        Class::DeviceCounter {
+            device: nz(1),
+            counter: nz(81),
+        },
+    );
+    let time = CrossTime::point(at(source, 123));
+    for owner in [radio(1), radio(2)] {
+        let packet = PacketTimestamp::new(owner, Direction::Rx, Boundary::Unknown, source, time)?;
+        assert_eq!(packet.radio(), owner);
+        assert_eq!(packet.domain(), source);
+    }
+    assert_eq!(
+        PacketTimestamp::new(
+            Radio {
+                device: nz(2),
+                radio: nz(1)
+            },
+            Direction::Rx,
+            Boundary::Unknown,
+            source,
+            time
+        ),
+        Err(Error::Clock)
+    );
+    let same_ticks_different_kind = Domain {
+        class: Class::WlanGlobal(nz(1)),
+        ..source
+    };
+    assert_eq!(
+        Pair::new(source, same_ticks_different_kind),
+        Err(Error::Clock)
+    );
     Ok(())
 }
