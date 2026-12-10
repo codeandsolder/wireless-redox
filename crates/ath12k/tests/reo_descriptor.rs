@@ -74,3 +74,117 @@ fn all_legal_ba_windows_fit_and_bitmap_precedes_extensions() -> Result<(), &'sta
     );
     Ok(())
 }
+
+struct Memory {
+    words: Vec<u32>,
+    writes: usize,
+}
+
+impl wireless_ath12k::ring_io::Words for Memory {
+    type Error = &'static str;
+
+    fn words(&self) -> u32 {
+        u32::try_from(self.words.len()).unwrap_or_default()
+    }
+
+    fn read_word(&mut self, index: u32) -> Result<u32, Self::Error> {
+        self.words.get(index as usize).copied().ok_or("read")
+    }
+
+    fn write_word(&mut self, index: u32, value: u32) -> Result<(), Self::Error> {
+        *self.words.get_mut(index as usize).ok_or("write")? = value;
+        self.writes += 1;
+        Ok(())
+    }
+}
+
+#[test]
+fn reset_preserves_original_configuration_counters_and_uninitialized_capacity()
+-> Result<(), &'static str> {
+    use wireless_ath12k::reo_descriptor::{ResetError, reset_qos};
+    let tid = Tid::new(3).ok_or("tid")?;
+    let initial = Initial::new(tid, 64, Some(Sequence::new(0xabc)), Replay::Enable48)
+        .map_err(|_| "initial")?;
+    // A nonzero aligned offset detects accidental writes to another queue.
+    let mut memory = Memory {
+        words: vec![0xfeed_face; 32],
+        writes: 0,
+    };
+    memory.words.extend(initial.words());
+    memory.words.extend([0xcafe_babe; 32]);
+    let queue = &mut memory.words[32..416];
+    // These are populated device-owned sequence, PN, aging, bitmap,
+    // occupancy, counters and link pointer words, not fresh zeros.
+    for (i, word) in queue[3..32].iter_mut().enumerate() {
+        *word = 0xfff0_0000 | u32::try_from(i + 1).map_err(|_| "index")? | 0x7fff;
+    }
+    for extension in queue[32..128].chunks_exact_mut(32) {
+        extension[1] = 0x9abc_def0;
+        extension[2..].fill(0xaabb_ccdd);
+    }
+    queue[128..].fill(0x1357_2468);
+    let before = memory.words.clone();
+    assert_eq!(
+        reset_qos(&mut memory, 32, tid, Some(256)),
+        Err(ResetError::Layout)
+    );
+    assert_eq!(memory.writes, 0);
+    assert_eq!(memory.words, before);
+    reset_qos(&mut memory, 32, tid, Some(64)).map_err(|_| "reset")?;
+    let queue = &memory.words[32..416];
+    let old = &before[32..416];
+    assert_eq!(&memory.words[..32], &before[..32]);
+    assert_eq!(&memory.words[416..], &before[416..]);
+    assert_eq!(&queue[..3], &old[..3]);
+    // Independent generated-field masks: sequence valid, SSN, index,
+    // PN valid; the unrelated error/state fields remain unchanged.
+    assert_eq!(queue[3] & 0x807f_ffff, 0);
+    assert_eq!(queue[3] & 0x7f80_0000, old[3] & 0x7f80_0000);
+    assert!(queue[4..11].iter().all(|word| *word == 0));
+    assert_eq!(queue[11], old[11] & 0xffff_ff00);
+    assert_eq!(queue[12], 0);
+    assert_eq!(queue[13], old[13] & 0xffff_ff00);
+    assert!(queue[14..24].iter().all(|word| *word == 0));
+    assert_eq!(queue[24], old[24] & 0xffff_fff0);
+    assert_eq!(&queue[25..32], &old[25..32]);
+    for (line, previous) in queue[32..128]
+        .chunks_exact(32)
+        .zip(old[32..128].chunks_exact(32))
+    {
+        assert_eq!(&line[..2], &previous[..2]);
+        assert!(line[2..].iter().all(|word| *word == 0));
+    }
+    assert_eq!(&queue[128..], &old[128..]);
+    Ok(())
+}
+
+#[test]
+fn reset_rejects_non_qos_large_or_corrupted_layout_before_writes() -> Result<(), &'static str> {
+    use wireless_ath12k::reo_descriptor::{ResetError, reset_qos};
+    let tid = Tid::new(5).ok_or("tid")?;
+    for (spec, requested, corrupt) in [
+        (Initial::unaggregated(Tid::NON_QOS), Tid::NON_QOS, false),
+        (
+            Initial::new(tid, 1024, None, Replay::Disable).map_err(|_| "large")?,
+            tid,
+            false,
+        ),
+        (Initial::unaggregated(tid), tid, true),
+    ] {
+        let mut memory = Memory {
+            words: spec.words().collect(),
+            writes: 0,
+        };
+        if corrupt {
+            memory.words[96] = 0x94;
+        }
+        let before = memory.words.clone();
+        assert_eq!(
+            reset_qos(&mut memory, 0, requested, None),
+            Err(ResetError::Layout)
+        );
+        assert_eq!(memory.writes, 0);
+        assert_eq!(memory.words, before);
+    }
+    Ok(())
+}

@@ -355,3 +355,56 @@ impl<T> Queue<T> {
         self.complete(ticket, Outcome::Drained, now_ms)
     }
 }
+
+impl<T> Queue<T> {
+    /// Reconcile one actual QoS descriptor under the arena's retained
+    /// recovery cursor. No new ordinary command or queue allocation.
+    pub(crate) fn restore_tid<E>(
+        &mut self,
+        permit: &StagePermit,
+        reset: impl FnOnce(super::Allocation, Option<u16>) -> Result<(), E>,
+    ) -> Result<(), super::QueueStageError<E>> {
+        use super::{QueueStageError, State};
+        if permit.setup().boot() != self.allocation.id.boot {
+            return Err(QueueStageError::State(Error::WrongBoot));
+        }
+        if permit.stage() != Stage::PostResetStart
+            || self.allocation.tid == super::Tid::NON_QOS
+            || !matches!(
+                self.state,
+                State::Live | State::ReplayFaulted | State::BlockAckFaulted
+            )
+            || self.pending().is_some()
+        {
+            return Err(QueueStageError::State(Error::WrongState));
+        }
+        // A preserved BA agreement is not a preserved statistics epoch.
+        // Consume a new host attempt identity before the coherent write
+        // can occur; do not make a faulted old configuration live.
+        let attempt = self
+            .attempt
+            .checked_add(1)
+            .and_then(NonZeroU64::new)
+            .ok_or(QueueStageError::State(Error::AttemptExhausted))?;
+        let expected_window = (self.state == State::Live).then(|| {
+            self.agreement()
+                .map_or(2, |agreement| agreement.window().get().max(2))
+        });
+        reset(self.allocation, expected_window).map_err(QueueStageError::Submit)?;
+        self.attempt = attempt.get();
+        if let Some((agreement, _)) = self.agreement {
+            self.agreement = Some((agreement, attempt));
+        }
+        if let Some(Sampling::Complete {
+            ticket,
+            result: Ok(_),
+        }) = self.sampling
+        {
+            self.sampling = Some(Sampling::Complete {
+                ticket,
+                result: Err(Outcome::Drained),
+            });
+        }
+        Ok(())
+    }
+}

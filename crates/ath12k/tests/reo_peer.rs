@@ -552,3 +552,450 @@ fn missing_reference_cannot_authorize_retirement() -> Result<(), String> {
         Ok(())
     })
 }
+
+use wireless_ath12k::{
+    ce_hw::Chip,
+    htt::umac_recovery::{
+        Acknowledgement, Observation, Pair, PairOps, PairProgress, Setup, Stage, StagePermit, Start,
+    },
+};
+#[path = "support/umac_recovery.rs"]
+mod recovery_fixture;
+
+struct Ops<F> {
+    fw: recovery_fixture::Firmware,
+    clock: Rc<Cell<u64>>,
+    operation: F,
+}
+impl<F> PairOps for Ops<F>
+where
+    F: FnMut(&StagePermit) -> Result<bool, String>,
+{
+    type Error = String;
+
+    fn now_ns(&mut self) -> Result<u64, Self::Error> {
+        Ok(self.clock.get())
+    }
+    fn observe(&mut self, setup: Setup) -> Result<Option<Observation>, Self::Error> {
+        check(self.fw.observe(setup))
+    }
+    fn consume_initiation(&mut self, observation: Observation) -> Result<(), Self::Error> {
+        check(self.fw.consume_initiation(observation))
+    }
+    fn publish_start(&mut self, start: Start) -> Result<bool, Self::Error> {
+        check(self.fw.publish_start(start))
+    }
+    fn host_stage(&mut self, permit: &StagePermit) -> Result<bool, Self::Error> {
+        (self.operation)(permit)
+    }
+    fn acknowledge(&mut self, acknowledgement: Acknowledgement) -> Result<(), Self::Error> {
+        check(self.fw.acknowledge(acknowledgement))
+    }
+}
+
+fn run_recoveries(
+    clock: &Rc<Cell<u64>>,
+    rounds: usize,
+    operation: impl FnMut(&StagePermit) -> Result<bool, String>,
+) -> Result<(), String> {
+    let a = check(Setup::new(
+        BOOT,
+        check(DmaRegion::new(0x1234_8000, 12))?,
+        Chip::Ipq5332,
+    ))?;
+    let b = check(Setup::new(
+        BootIdentity {
+            device: NonZeroU64::new(2).ok_or("device")?,
+            ..BOOT
+        },
+        check(DmaRegion::new(0x1234_9000, 12))?,
+        Chip::Qcn6432,
+    ))?;
+    let mut pair = check(Pair::new(
+        a,
+        b,
+        NonZeroU64::new(100_000_000).ok_or("timeout")?,
+    ))?;
+    let mut ops = Ops {
+        fw: recovery_fixture::Firmware::new([a, b]),
+        clock: clock.clone(),
+        operation,
+    };
+    for _ in 0..rounds {
+        ops.fw.request(0, 8);
+        assert_eq!(check(pair.advance(&mut ops))?, PairProgress::Started);
+        for stage in [
+            Stage::PreReset,
+            Stage::PostResetStart,
+            Stage::PostResetComplete,
+        ] {
+            for index in 0..2 {
+                ops.fw.words[index][8..12].fill(0);
+                ops.fw.request(index, stage as u32);
+            }
+            assert_eq!(
+                check(pair.advance(&mut ops))?,
+                PairProgress::StageReady(stage)
+            );
+            assert_eq!(
+                check(pair.advance(&mut ops))?,
+                PairProgress::Acknowledged(stage)
+            );
+        }
+        for words in &mut ops.fw.words {
+            words[8..12].fill(0);
+        }
+        assert_eq!(check(pair.advance(&mut ops))?, PairProgress::Recovered);
+    }
+    Ok(())
+}
+
+fn ba_agreement() -> Result<wireless_mac80211::rx_ba::Agreement, String> {
+    use wireless_ieee80211::{
+        block_ack::{AddRequest, Encoding, Parameters},
+        sequence::SequenceControl,
+    };
+    use wireless_mac80211::rx_ba::{self, AggregationMode, Capabilities, Decision};
+    let Decision::Install(agreement) = check(rx_ba::negotiate(
+        AddRequest {
+            encoding: Encoding::Normal,
+            dialog_token: 7,
+            parameters: Parameters::from_wire((64u16 << 6 | 3 << 2 | 3).to_le_bytes()),
+            timeout_tu: 200,
+            start: SequenceControl::from_wire((0xabc_u16 << 4).to_le_bytes()),
+            elements: &[],
+        },
+        Capabilities {
+            mode: Some(AggregationMode::He),
+            max_window: core::num::NonZeroU16::new(256).ok_or("window")?,
+            admit: true,
+            delayed_policy: false,
+            encoding: Encoding::Normal,
+            receive_amsdu: true,
+        },
+        None,
+    ))?
+    else {
+        return Err("agreement".into());
+    };
+    Ok(agreement)
+}
+
+fn install_refs(
+    arena: &mut TestArena,
+    peers: &Registry<'_>,
+    count: usize,
+) -> Result<[Option<Reference>; COUNT], String> {
+    let mut refs = [None; COUNT];
+    for _ in 0..count {
+        assert!(check(arena.install_next(peers, |queue| {
+            let allocation = queue.allocation();
+            refs[usize::from(allocation.tid().get())] =
+                Some(Reference::from_allocation(allocation));
+            Ok::<_, ()>(())
+        }))?);
+    }
+    Ok(refs)
+}
+
+#[test]
+fn original_arena_recovery_preserves_references_and_rekeys_ba_observations() -> Result<(), String> {
+    use wireless_ath12k::reo::{self, Completion, Outcome, Tid};
+    mapped(|peers, link| {
+        let count = Rc::new(Cell::new(0));
+        let mut arena = arena(peers, link, &count, &mut Serials::new(BOOT))?;
+        let refs = install_refs(&mut arena, peers, COUNT)?;
+        let tid = Tid::new(3).ok_or("tid")?;
+        let agreement = ba_agreement()?;
+        let queue = arena.queue_mut(tid).ok_or("queue")?;
+        let ticket = check(queue.stage_block_ack(Some(agreement), 1, |_| Ok::<_, ()>(())))?;
+        check(queue.complete(ticket, Outcome::Success, 2))?;
+        let (_, initial_epoch) = queue.acknowledged_agreement().ok_or("epoch")?;
+        let sample = check(queue.stage_statistics(3, |_| Ok::<_, ()>(())))?;
+        let mut status = [0; 104];
+        status[0] = 1;
+        check(queue.apply_completion(
+            &Completion {
+                owner: sample,
+                status: check(Status::parse(Kind::QueueStats.status_tag(), &status))?,
+                submitted_ns: 3_000_000,
+            },
+            4,
+        ))?;
+        let mut visits = Vec::new();
+        run_recoveries(&Rc::new(Cell::new(0)), 2, |permit| {
+            if permit.setup().boot() != BOOT || permit.stage() != Stage::PostResetStart {
+                assert!(
+                    arena
+                        .restore_next(
+                            permit,
+                            peers,
+                            |_, _| Err::<Option<Reference>, _>("unexpected lookup"),
+                            |_, _, _| Err("unexpected reset")
+                        )
+                        .is_err()
+                );
+                return Ok(true);
+            }
+            // One bounded operation per invocation; all 16 original QoS
+            // descriptors, not the non-QoS owner, must be restored.
+            for index in 0..16u8 {
+                assert!(check(arena.restore_next(
+                    permit,
+                    peers,
+                    |_, tid| Ok::<_, String>(refs[usize::from(tid.get())]),
+                    |memory, allocation, window| {
+                        assert!(Rc::ptr_eq(&memory.0, &count));
+                        assert_eq!(allocation.tid().get(), index);
+                        assert_eq!(
+                            Some(Reference::from_allocation(allocation)),
+                            refs[usize::from(index)]
+                        );
+                        assert_eq!(window, Some(if index == 3 { 64 } else { 2 }));
+                        visits.push((permit.serial(), allocation.id()));
+                        Ok(())
+                    },
+                ))?);
+            }
+            assert!(!check(arena.restore_next(
+                permit,
+                peers,
+                |_, tid| Ok::<_, String>(refs[usize::from(tid.get())]),
+                |_, _, _| Err("replayed reset".into())
+            ))?);
+            assert!(!check(arena.restore_next(
+                permit,
+                peers,
+                |_, _| Err::<Option<Reference>, _>("replayed lookup"),
+                |_, _, _| Err("replayed reset")
+            ))?);
+            Ok(true)
+        })?;
+        assert_eq!(visits.len(), 32);
+        assert_eq!(visits[0].1, visits[16].1);
+        assert!(visits[0].0 < visits[16].0);
+        let queue = arena.queue_mut(tid).ok_or("queue")?;
+        assert_eq!(queue.agreement(), Some(agreement));
+        assert_ne!(
+            queue.acknowledged_agreement().ok_or("epoch")?.1,
+            initial_epoch
+        );
+        assert_eq!(
+            check(queue.finish_statistics(sample))?,
+            Some(Err(Outcome::Drained))
+        );
+        assert_eq!(queue.state(), reo::State::Live);
+        check(arena.ready(peers, |_, tid| refs[usize::from(tid.get())]))?;
+        assert_eq!(count.get(), 0);
+        let fenced = check(quiescence::fenced(BOOT))?;
+        drop(check(arena.reclaim_quiesced(fenced.quiesced().ok_or("fence")?))?.ok_or("owner")?);
+        assert_eq!(count.get(), 1);
+        Ok(())
+    })
+}
+
+#[test]
+fn recovery_never_rewrites_detached_or_uninstalled_queues_and_retains_failed_owner()
+-> Result<(), String> {
+    use wireless_ath12k::reo_peer::Failure;
+    mapped(|peers, link| {
+        let count = Rc::new(Cell::new(0));
+        let mut arena = arena(peers, link, &count, &mut Serials::new(BOOT))?;
+        let mut refs = install_refs(&mut arena, peers, 3)?;
+        arena.close();
+        assert!(check(arena.detach_next(0, |allocation| {
+            refs[usize::from(allocation.tid().get())] = None;
+            Ok::<_, ()>(true)
+        }))?);
+        run_recoveries(&Rc::new(Cell::new(0)), 1, |permit| {
+            if permit.setup().boot() != BOOT || permit.stage() != Stage::PostResetStart {
+                return Ok(true);
+            }
+            assert!(matches!(
+                arena.restore_next(
+                    permit,
+                    peers,
+                    |_, tid| Ok::<_, ()>(if tid.get() == 1 {
+                        None
+                    } else {
+                        refs[usize::from(tid.get())]
+                    }),
+                    |_, _, _| Err(()),
+                ),
+                Err(Failure::State(wireless_ath12k::reo_peer::Error::Reference))
+            ));
+            assert!(check(arena.restore_next(
+                permit,
+                peers,
+                |_, tid| Ok::<_, String>(refs[usize::from(tid.get())]),
+                |_, allocation, _| {
+                    assert_eq!(allocation.tid().get(), 1);
+                    Ok(())
+                },
+            ))?);
+            assert!(matches!(
+                arena.restore_next(
+                    permit,
+                    peers,
+                    |_, tid| Ok(refs[usize::from(tid.get())]),
+                    |_, allocation, _| {
+                        assert_eq!(allocation.tid().get(), 2);
+                        Err("partial write")
+                    },
+                ),
+                Err(Failure::Backend("partial write"))
+            ));
+            assert!(
+                arena
+                    .restore_next(
+                        permit,
+                        peers,
+                        |_, _| Err::<Option<Reference>, _>("replayed lookup"),
+                        |_, _, _| Err("replayed reset"),
+                    )
+                    .is_err()
+            );
+            // The test pair can finish its simulated protocol; the actual
+            // kernel backend would fail the group and retain its owners.
+            Ok(true)
+        })?;
+        assert_eq!(count.get(), 0);
+        assert!(arena.reclaim().is_none());
+        let fenced = check(quiescence::fenced(BOOT))?;
+        drop(check(arena.reclaim_quiesced(fenced.quiesced().ok_or("fence")?))?.ok_or("owner")?);
+        assert_eq!(count.get(), 1);
+        Ok(())
+    })
+}
+
+#[allow(dead_code)]
+#[path = "support/wmi_init.rs"]
+mod wmi_fixture;
+
+#[derive(Default)]
+struct LookupIo {
+    registers: std::collections::BTreeMap<u32, u32>,
+    slots: std::collections::BTreeMap<u64, [u32; 2]>,
+}
+
+impl wireless_ath12k::srng_hw::Io for LookupIo {
+    type Error = &'static str;
+
+    fn write32(
+        &mut self,
+        register: wireless_ath12k::srng_hw::Register,
+        value: u32,
+    ) -> Result<(), Self::Error> {
+        self.registers.insert(register.offset, value);
+        Ok(())
+    }
+
+    fn read32(&mut self, register: wireless_ath12k::srng_hw::Register) -> Result<u32, Self::Error> {
+        Ok(self
+            .registers
+            .get(&register.offset)
+            .copied()
+            .unwrap_or_default())
+    }
+
+    fn zero_dma(&mut self, region: DmaRegion) -> Result<(), Self::Error> {
+        self.slots.retain(|address, _| {
+            *address < region.address() || *address >= region.address() + u64::from(region.bytes())
+        });
+        Ok(())
+    }
+
+    fn publish_dma(&mut self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+}
+
+impl wireless_ath12k::reo_lookup::Io for LookupIo {
+    fn write_entry(&mut self, region: DmaRegion, words: [u32; 2]) -> Result<(), Self::Error> {
+        self.slots.insert(region.address(), words);
+        Ok(())
+    }
+}
+
+#[test]
+fn reset_requires_the_original_coherent_lookup_entry_not_just_host_identity() -> Result<(), String>
+{
+    use wireless_ath12k::{
+        htc::Endpoint,
+        reo::{Allocation, Peer, Queue, Tid},
+        reo_lookup::{self, Failure},
+    };
+    let hardware = wmi_fixture::hardware(wmi_fixture::plan(
+        BOOT,
+        Endpoint::new(1).ok_or("endpoint")?,
+    )?)?;
+    let table = 0x7200_0000;
+    let regions = [
+        check(DmaRegion::new(table, reo_lookup::TABLE_BYTES))?,
+        check(DmaRegion::new(0x7300_0000, reo_lookup::TABLE_BYTES))?,
+    ];
+    let mut lookup = check(reo_lookup::Owner::new(
+        &hardware,
+        regions,
+        vec![None; reo_lookup::SLOTS],
+    ))?;
+    let mut io = LookupIo::default();
+    check(lookup.initialize(&mut io))?;
+    let tid = Tid::new(3).ok_or("tid")?;
+    let peer = Peer::Link(42);
+    let allocation = check(Allocation::new(
+        AllocationId {
+            boot: BOOT,
+            serial: NonZeroU64::MIN,
+        },
+        0x12_3456_7800,
+        1536,
+        peer,
+        tid,
+    ))?;
+    let queue = Queue::new(allocation, ());
+    check(lookup.install(&queue, &mut io))?;
+    let slot_address = table + (42 * 17 + 3) * 8;
+    let original = io.slots.get(&slot_address).copied().ok_or("slot")?;
+    assert_eq!(original, [0x3456_7800, 0x0003_0012]);
+    run_recoveries(&Rc::new(Cell::new(0)), 1, |permit| {
+        if permit.setup().boot() != BOOT || permit.stage() != Stage::PostResetStart {
+            assert!(matches!(
+                lookup.recovery_reference(permit, peer, tid, |_| Err::<[u32; 2], _>(
+                    "unexpected read"
+                )),
+                Err(Failure::State(_))
+            ));
+            return Ok(true);
+        }
+        let reference = check(lookup.recovery_reference(permit, peer, tid, |slot| {
+            assert_eq!(slot.address(), slot_address);
+            assert_eq!(slot.bytes(), 8);
+            io.slots.get(&slot.address()).copied().ok_or("missing")
+        }))?;
+        assert_eq!(reference, Some(Reference::from_allocation(allocation)));
+        for corrupted in [
+            [0, original[1]],
+            [original[0], original[1] ^ 1],
+            [original[0], original[1] ^ (1 << 16)],
+        ] {
+            assert!(matches!(
+                lookup.recovery_reference(permit, peer, tid, |_| Ok::<_, ()>(corrupted)),
+                Err(Failure::State(_))
+            ));
+            assert_eq!(check(lookup.reference(peer, tid))?, reference);
+        }
+        let empty = Tid::new(4).ok_or("empty")?;
+        assert_eq!(
+            check(lookup.recovery_reference(permit, peer, empty, |_| Ok::<_, ()>([0, 0])))?,
+            None
+        );
+        assert!(matches!(
+            lookup.recovery_reference(permit, peer, empty, |_| Ok::<_, ()>(original)),
+            Err(Failure::State(_))
+        ));
+        Ok(true)
+    })?;
+    assert_eq!(io.slots.get(&slot_address), Some(&original));
+    Ok(())
+}
