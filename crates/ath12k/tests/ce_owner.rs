@@ -1377,11 +1377,27 @@ fn wmi_init_timeout_faults_exact_published_ticket() -> Result<(), String> {
 }
 
 fn radio_initialized() -> Result<(Transport, Endpoint), String> {
-    radio_initialized_with_ul(false)
+    let (transport, wmi) = htc_transport(PIPE.boot, HTC_PIPE.pipe)?;
+    radio_initialized_from(transport, wmi)
 }
 
 fn radio_initialized_with_ul(manual_ul: bool) -> Result<(Transport, Endpoint), String> {
-    let (mut transport, wmi) = htc_transport(PIPE.boot, HTC_PIPE.pipe)?;
+    let (transport, wmi) = htc_transport(PIPE.boot, HTC_PIPE.pipe)?;
+    radio_initialized_from_with_ul(transport, wmi, manual_ul)
+}
+
+fn radio_initialized_from(
+    transport: Transport,
+    wmi: Endpoint,
+) -> Result<(Transport, Endpoint), String> {
+    radio_initialized_from_with_ul(transport, wmi, false)
+}
+
+fn radio_initialized_from_with_ul(
+    mut transport: Transport,
+    wmi: Endpoint,
+    manual_ul: bool,
+) -> Result<(Transport, Endpoint), String> {
     let plan = if manual_ul {
         wmi_fixture::discover_manual_ul(&mut transport, PIPE.boot, wmi)?;
         check(transport.wmi_plan(
@@ -3100,12 +3116,17 @@ fn reo_lookup_rejects_bad_extents_and_unexpected_hardware_disable() -> Result<()
 }
 
 fn vdev_runtime_unprogrammed() -> Result<(Transport, Endpoint), String> {
-    vdev_runtime_unprogrammed_with_ul(false)
+    let (transport, _) = radio_initialized()?;
+    vdev_runtime_from(transport)
 }
 
 fn vdev_runtime_unprogrammed_with_ul(manual_ul: bool) -> Result<(Transport, Endpoint), String> {
+    let (transport, _) = radio_initialized_with_ul(manual_ul)?;
+    vdev_runtime_from(transport)
+}
+
+fn vdev_runtime_from(mut transport: Transport) -> Result<(Transport, Endpoint), String> {
     use wireless_ath12k::dp_lmac::Plan;
-    let (mut transport, _) = radio_initialized_with_ul(manual_ul)?;
     assert_eq!(
         transport.allocate_vdev(),
         Err(transport::Error::HttNotReady)
@@ -3126,12 +3147,20 @@ fn vdev_runtime_unprogrammed_with_ul(manual_ul: bool) -> Result<(Transport, Endp
 }
 
 fn vdev_runtime() -> Result<(Transport, Endpoint), String> {
-    vdev_runtime_with_ul(false)
+    let (transport, endpoint) = vdev_runtime_unprogrammed()?;
+    program_vdev_runtime(transport, endpoint)
 }
 
 fn vdev_runtime_with_ul(manual_ul: bool) -> Result<(Transport, Endpoint), String> {
+    let (transport, endpoint) = vdev_runtime_unprogrammed_with_ul(manual_ul)?;
+    program_vdev_runtime(transport, endpoint)
+}
+
+fn program_vdev_runtime(
+    mut transport: Transport,
+    endpoint: Endpoint,
+) -> Result<(Transport, Endpoint), String> {
     use wireless_ath12k::wmi_regulatory::ChannelList;
-    let (mut transport, endpoint) = vdev_runtime_unprogrammed_with_ul(manual_ul)?;
     let event = regulatory_fixture::event(endpoint, 0, *b"PL", 0)?;
     check(transport.receive(PIPE.boot, 2, &event, None))?;
     let revision = transport.regulatory_rules().ok_or("rules")?.revision;
@@ -3153,6 +3182,9 @@ fn vdev_runtime_with_ul(manual_ul: bool) -> Result<(Transport, Endpoint), String
     assert!(transport.regulatory_programmed());
     Ok((transport, endpoint))
 }
+
+#[path = "support/twt_ingress.rs"]
+mod twt_ingress;
 
 #[path = "support/beacon_owner.rs"]
 mod beacon_owner;

@@ -3,8 +3,11 @@
 //!
 //! The four recovered firmware images establish stored BDF offsets, distinct
 //! PHY readback layouts and a nominal lookup table. They do not establish a
-//! host WMI command, physical frequency response, clock sharing or settling
-//! time. This module has no hardware access or command encoder.
+//! physical frequency response, clock sharing or settling time. The
+//! diagnostic submodule describes a recovered host command and log format,
+//! without authorizing live access or promoting logs to verified readback.
+
+pub mod diagnostic;
 
 use core::num::NonZeroU64;
 use wireless_mac80211::telemetry::{Clock, Stamp};
