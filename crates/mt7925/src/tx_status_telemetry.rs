@@ -3,8 +3,9 @@
 //!
 //! The accepted MT7925 record formats are 0 and 1. The wire field masks
 //! come from the pinned mt76 Connac3 header, not a second status engine.
-//! Timing, power, noise and antenna validity have not been calibrated on
-//! this device; raw field codes are not converted into physical units.
+//! The observed packet clock relation has a nominal 32-us code scale;
+//! endpoints, clock epochs, power, noise and antenna validity are not
+//! calibrated. No raw device timing is promoted to RF airtime or latency.
 //! A record is not an ownership receipt until the existing PID pool matches
 //! it and returns the original CPU packet.
 
@@ -64,7 +65,7 @@ pub struct Common {
     pub power_code: u8,
     /// Raw beamforming status code.
     pub beamforming_code: u8,
-    /// TX delay field; its unit is not qualified.
+    /// Raw TX delay field; see the nominal format-zero clock relation.
     pub delay_code: u16,
     /// Fixed-rate flag.
     pub fixed_rate: bool,
@@ -93,6 +94,42 @@ pub struct Packet {
     pub noise_codes: [u8; 4],
     /// RCPI fields in antenna order, without qualified antenna validity.
     pub rcpi_codes: [u8; 4],
+}
+
+/// Nominal relation between the three original format-zero clock codes.
+///
+/// The stock and reference-driver physical traffic captures establish
+/// that subtracting 32 times (front-time code plus delay code) from the
+/// timestamp yields a nearly constant modulo-2^30 offset within a
+/// stable device clock segment. This describes code scale, not a
+/// calibrated RF interval, globally synchronized clock, or verified
+/// firmware endpoint. Other firmware producers may differ.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PacketClockRelation {
+    timestamp_code: u32,
+    front_time_code: u32,
+    delay_code: u16,
+}
+
+impl PacketClockRelation {
+    /// Nominal 32-us encoded delay, not calibrated packet or RF latency.
+    #[must_use = "retain the original timing code provenance"]
+    pub const fn nominal_delay_us(self) -> u32 {
+        self.delay_code as u32 * 32
+    }
+
+    /// Candidate inter-clock offset, modulo 2^30 nominal microseconds.
+    ///
+    /// Compare only within an independently continuous original hardware
+    /// clock segment; authentication, resets and separate radios can
+    /// change the offset. This is diagnostic evidence, not a timebase.
+    #[must_use = "do not treat a wrapping offset as absolute time"]
+    pub const fn nominal_offset_code(self) -> u32 {
+        self.timestamp_code
+            .wrapping_sub(self.front_time_code * 32)
+            .wrapping_sub(self.nominal_delay_us())
+            & 0x3fff_ffff
+    }
 }
 
 /// Interpretation of an RCPI octet, without claiming a calibrated antenna
@@ -264,6 +301,21 @@ impl Report<'_> {
         } else {
             Body::FormatOne([five, six, seven])
         }
+    }
+
+    /// Observe the nominal device clock relation only for format zero.
+    /// No relation is asserted for the opaque format-one body.
+    #[must_use = "keep device timing separate from host or RF timing"]
+    pub const fn packet_clock_relation(self) -> Option<PacketClockRelation> {
+        let Body::Packet(packet) = self.body() else {
+            return None;
+        };
+        let common = self.common();
+        Some(PacketClockRelation {
+            timestamp_code: common.timestamp_code,
+            front_time_code: packet.front_time_code,
+            delay_code: common.delay_code,
+        })
     }
 
     /// A known traffic class is only available from format zero's `QoS` bit.

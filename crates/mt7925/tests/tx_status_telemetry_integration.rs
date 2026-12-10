@@ -140,6 +140,57 @@ fn physical_timestamp_discontinuity_is_not_elapsed_packet_latency() -> Result<()
     Ok(())
 }
 
+/// Compare offsets within one independently selected traffic phase, never
+/// across radio or association clock changes. The offset itself wraps at
+/// the front-clock period, not the report timestamp period.
+fn clock_spread(offsets: &[u32]) -> Result<i64, String> {
+    let (&first, _) = offsets.split_first().ok_or("no clock evidence")?;
+    let relative = |value: &u32| {
+        i64::from(value.wrapping_sub(first).wrapping_add(1 << 29) & 0x3fff_ffff) - (1 << 29)
+    };
+    let min = offsets.iter().map(relative).min().ok_or("no minimum")?;
+    let max = offsets.iter().map(relative).max().ok_or("no maximum")?;
+    Ok(max - min)
+}
+
+#[test]
+fn independent_stock_packet_clock_relation_matches_nominal_scale() -> Result<(), String> {
+    for (capture, expected_count, expected_spread) in
+        [(CAPTURE, 28, 57), (ONE_ACTIVE_LINK, 29, 107)]
+    {
+        let mut offsets = Vec::new();
+        let mut previous = None;
+        for observation in observations(capture)? {
+            let status = Status::decode(observation.raw);
+            if observation.phase == Phase::Association || status.band != 0 {
+                continue;
+            }
+            let report = status.telemetry().ok_or("physical report")?;
+            let relation = report
+                .packet_clock_relation()
+                .ok_or("packet clock relation")?;
+            let common = report.common();
+            assert_eq!(
+                relation.nominal_delay_us(),
+                u32::from(common.delay_code) * 32
+            );
+            // Independently observed monotonic host time bounds the stable
+            // report clock; the front-clock/delay relation does not prove
+            // either RF endpoint or continuity across association.
+            if let Some((last_host, last_device)) = previous {
+                let host_delta = observation.host_us - last_host;
+                let device_delta = common.timestamp_code.wrapping_sub(last_device);
+                assert!((i128::from(device_delta) - i128::from(host_delta)).abs() < 10_000);
+            }
+            previous = Some((observation.host_us, common.timestamp_code));
+            offsets.push(relation.nominal_offset_code());
+        }
+        assert_eq!(offsets.len(), expected_count);
+        assert_eq!(clock_spread(&offsets)?, expected_spread);
+    }
+    Ok(())
+}
+
 #[test]
 fn one_active_mld_link_preserves_raw_noise_and_rate_evidence() -> Result<(), String> {
     let observations = observations(ONE_ACTIVE_LINK)?;
@@ -278,6 +329,7 @@ fn physical_format_selector_is_not_an_aggregate_counter_contract() -> Result<(),
     let mut packet_like_counts = [0; 3];
     let mut large_format_one = 0;
     let mut last_time = [0; 3];
+    let mut clock_offsets = [Vec::new(), Vec::new(), Vec::new()];
     for line in CAPTURE.lines().filter(|line| !line.starts_with('#')) {
         let fields = line.split_ascii_whitespace().collect::<Vec<_>>();
         let [
@@ -345,6 +397,7 @@ fn physical_format_selector_is_not_an_aggregate_counter_contract() -> Result<(),
             let [_, _, _, _, _, five, six, seven, ..] = status.raw;
             assert_eq!(report.body(), Body::FormatOne([five, six, seven]));
             assert_eq!(status.acknowledged(), None);
+            assert_eq!(report.packet_clock_relation(), None);
             // The putative aggregate counts would have more failures
             // than TXs; this is not a measured failure or byte count.
             if six >> 24 > five >> 24 {
@@ -359,6 +412,12 @@ fn physical_format_selector_is_not_an_aggregate_counter_contract() -> Result<(),
             replay_format_one_owner(status)?;
         } else {
             assert!(matches!(report.body(), Body::Packet(_)));
+            if matches!(*phase, "small" | "large") {
+                let relation = report
+                    .packet_clock_relation()
+                    .ok_or("packet clock relation")?;
+                clock_offsets[index].push(relation.nominal_offset_code());
+            }
         }
         assert_eq!(status.raw[8..], [0xdead_beef; 4]);
     }
@@ -367,5 +426,10 @@ fn physical_format_selector_is_not_an_aggregate_counter_contract() -> Result<(),
     assert_eq!(inconsistent_counts, 32);
     assert_eq!(packet_like_counts, [0, 33, 1]);
     assert_eq!(large_format_one, 15);
+    assert_eq!(clock_offsets[0].len(), 29);
+    assert!(clock_offsets[1].is_empty());
+    assert_eq!(clock_offsets[2].len(), 29);
+    assert_eq!(clock_spread(&clock_offsets[0])?, 98);
+    assert_eq!(clock_spread(&clock_offsets[2])?, 107);
     Ok(())
 }
