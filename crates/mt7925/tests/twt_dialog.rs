@@ -1182,7 +1182,13 @@ mod exchange {
 
         let (registry, interface, peer, _) = fixture()?;
         let (station, route) = connected(&registry, interface, peer)?;
-        let associated = checked(Associated::new(&registry, route, &station, SCOPE))?;
+        let associated = checked(Associated::new(
+            &registry,
+            route,
+            route.source().link(),
+            &station,
+            SCOPE,
+        ))?;
         let qualified = checked(Qualified::new(
             associated,
             checked(Pair::new(TSF_DOMAIN, HOST_DOMAIN))?,
@@ -1226,7 +1232,13 @@ mod exchange {
 
         let (registry, interface, peer, _) = fixture()?;
         let (station, route) = connected(&registry, interface, peer)?;
-        let associated = checked(Associated::new(&registry, route, &station, SCOPE))?;
+        let associated = checked(Associated::new(
+            &registry,
+            route,
+            route.source().link(),
+            &station,
+            SCOPE,
+        ))?;
         let binding = associated.bss();
         let domain = TSF_DOMAIN;
         let pair = checked(Pair::new(domain, HOST_DOMAIN))?;
@@ -1255,7 +1267,18 @@ mod exchange {
         let reopened = checked(wireless_mt7925::management_rx::Binding::new(
             reopened, interface, &station,
         ))?;
-        let current = checked(Associated::new(&registry, reopened, &station, SCOPE))?;
+        let current_link = reopened.source().link();
+        assert_eq!(
+            Associated::new(&registry, route, current_link, &station, SCOPE),
+            Err(twt_dialog::Error::Stale)
+        );
+        let current = checked(Associated::new(
+            &registry,
+            reopened,
+            current_link,
+            &station,
+            SCOPE,
+        ))?;
         assert_eq!(
             qualified.range(
                 current,

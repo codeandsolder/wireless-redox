@@ -3,7 +3,7 @@
 
 use wireless_mac80211::{mlme, telemetry::Scope};
 
-use crate::{management_rx, station::Registry};
+use crate::{management_rx, rx_admission::Link, station::Registry};
 
 use super::{BssState, Error, TsfBinding};
 
@@ -30,20 +30,22 @@ impl Associated {
     pub fn new(
         registry: &Registry,
         route: management_rx::Binding,
+        live_link: Link,
         station: &mlme::Station,
         scope: Scope,
     ) -> Result<Self, Error> {
         let source = route.source();
-        let link = source.link();
         let rx = route.rx();
-        source.check(registry, link).map_err(|_| Error::Stale)?;
+        source
+            .check(registry, live_link)
+            .map_err(|_| Error::Stale)?;
         if management_rx::Binding::new(source, source.interface(), station)
             .map_err(|_| Error::Stale)?
             != route
             || station.admission(rx) == mlme::Admission::Closed
             || scope.interface != Some(rx.connection.interface())
-            || scope.peer != Some(link.peer)
-            || scope.link != Some(link.lifetime)
+            || scope.peer != Some(live_link.peer)
+            || scope.link != Some(live_link.lifetime)
             || registry
                 .record(source.interface())
                 .map_err(|_| Error::Stale)?
