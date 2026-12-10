@@ -47,8 +47,9 @@ redox-extern-cfg := --extern wireless_cfg80211=$(obj)/libwireless_cfg80211.rmeta
 redox-extern-mt := --extern wireless_mt7925=$(obj)/libwireless_mt7925.rmeta
 RUSTFLAGS_wireless_mt7925.o := $(redox-extern-cfg) $(redox-extern-ieee) $(redox-extern-mac) -Zemit-stack-sizes
 RUSTFLAGS_wireless_mac80211.o := $(redox-extern-ieee) -Zemit-stack-sizes
-RUSTFLAGS_wireless_ath12k.o := $(redox-extern-ieee) $(redox-extern-mac) $(redox-extern-cfg)
-RUSTFLAGS_wireless_cfg80211.o := $(redox-extern-ieee) $(redox-extern-mac)
+RUSTFLAGS_wireless_ath12k.o := $(redox-extern-ieee) $(redox-extern-mac) $(redox-extern-cfg) -Zemit-stack-sizes
+RUSTFLAGS_wireless_cfg80211.o := $(redox-extern-ieee) $(redox-extern-mac) -Zemit-stack-sizes
+RUSTFLAGS_wireless_ieee80211.o := -Zemit-stack-sizes
 RUSTFLAGS_dfs_store_test.o := $(redox-extern-ieee) $(redox-extern-mac) $(redox-extern-cfg) $(redox-extern-ath) -Ldependency=$(obj) -Zemit-stack-sizes
 RUSTFLAGS_genl_probe_main.o := $(redox-extern-ieee) $(redox-extern-mac) $(redox-extern-cfg) -Ldependency=$(obj) -Zemit-stack-sizes
 RUSTFLAGS_native_netdev_test.o := $(redox-extern-ieee) $(redox-extern-mac) $(redox-extern-cfg) -Ldependency=$(obj) -Zemit-stack-sizes
