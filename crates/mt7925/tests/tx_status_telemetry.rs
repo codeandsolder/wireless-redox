@@ -885,13 +885,14 @@ fn host_clock_regression_does_not_discard_owner_or_invent_latency() -> Result<()
 
 #[test]
 fn firmware_only_reports_cannot_consume_live_or_quarantined_host_pids() -> Result<(), String> {
-    for expected in [wireless_mt7925::mac_txs::ReportFormat::Packet, wireless_mt7925::mac_txs::ReportFormat::Aggregate] {
+    for expected in [
+        wireless_mt7925::mac_txs::ReportFormat::Packet,
+        wireless_mt7925::mac_txs::ReportFormat::Aggregate,
+    ] {
         let format = expected as u32;
         for retirement_first in [false, true] {
             let mut pool = pool()?;
-            let ticket = check(pool.reserve(
-                expected,
-            ))?;
+            let ticket = check(pool.reserve(expected))?;
             check(pool.publish(ticket))?;
             let mut raw = PACKET;
             raw[0] = format << 23;
@@ -923,9 +924,7 @@ fn firmware_only_reports_cannot_consume_live_or_quarantined_host_pids() -> Resul
             assert_eq!(completion.receipt().ticket(), ticket);
             assert_eq!(*completion.owner(), 17);
 
-            let ticket = check(pool.reserve(
-                expected,
-            ))?;
+            let ticket = check(pool.reserve(expected))?;
             check(pool.publish(ticket))?;
             assert_eq!(check(pool.retire(ticket, 18, 10))?, None);
             assert!(pool.expire_one(260).is_some());
@@ -935,23 +934,13 @@ fn firmware_only_reports_cannot_consume_live_or_quarantined_host_pids() -> Resul
                 pool.report(EPOCH, Status::decode(raw), 261),
                 Observation::Unknown
             );
-            assert!(
-                pool.reserve(
-                    expected
-                )
-                .is_err()
-            );
+            assert!(pool.reserve(expected).is_err());
             raw[0] |= 1 << 15;
             assert_eq!(
                 pool.report(EPOCH, Status::decode(raw), 262),
                 Observation::Late
             );
-            assert!(
-                pool.reserve(
-                    expected
-                )
-                .is_ok()
-            );
+            assert!(pool.reserve(expected).is_ok());
         }
     }
     Ok(())
