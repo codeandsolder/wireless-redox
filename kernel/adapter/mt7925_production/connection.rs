@@ -110,20 +110,15 @@ where
         {
             return Err(dispatch::Error::STALE);
         }
-        let mut decode = Decode {
-            limits: self.configuration.limits,
-            index,
-        };
-        let request = connection.primary().view(&mut decode)?;
-        let authentication = Authentication::native_candidate(
-            &request,
-            self.configuration.limits,
-            advertisement.capability,
-            advertisement.ies,
+        Self::revalidate_candidate(
+            connection,
+            &mut Decode {
+                limits: self.configuration.limits,
+                index,
+            },
+            advertisement,
+            route.link.channel.band,
         )?;
-        if authentication != connection.authentication() {
-            return Err(dispatch::Error::STALE);
-        }
         let (channel, evidence) = Self::qualify_network(
             self.profile.hardware(),
             advertisement,
@@ -238,6 +233,65 @@ where
         })
     }
 
+    #[inline(never)]
+    fn qualify_band_security(
+        request: &dispatch::station::Connect<'_>,
+        limits: dispatch::Limits<'_>,
+        advertisement: &bss::Advertisement<'_>,
+        band: Band,
+    ) -> DResult<()> {
+        // 6 GHz does not permit legacy unprotected association or a
+        // legacy PSK AKM. Split auth may precede the STA RSNE; the AP must
+        // already advertise required PMF and usable RSN evidence.
+        if band == Band::Ghz6 {
+            let rsn = wireless_ieee80211::security::rsn::Rsn::from_ies(advertisement.ies)
+                .map_err(|_| dispatch::Error::PROTOCOL)?
+                .ok_or(dispatch::Error::PERMISSION)?;
+            if !rsn.required()
+                || !rsn.akms.iter().any(|suite| {
+                    !matches!(suite, 0x000f_ac02 | 0x000f_ac06) && limits.akms.contains(&suite)
+                })
+            {
+                return Err(dispatch::Error::PERMISSION);
+            }
+            if request.mode != Mode::Authenticate {
+                let sta = wireless_ieee80211::security::rsn::Rsn::from_ies(request.ies)
+                    .map_err(|_| dispatch::Error::PROTOCOL)?
+                    .ok_or(dispatch::Error::PERMISSION)?;
+                if !sta.capable()
+                    || request.crypto.mfp == 0
+                    || sta
+                        .akms
+                        .iter()
+                        .any(|suite| matches!(suite, 0x000f_ac02 | 0x000f_ac06))
+                {
+                    return Err(dispatch::Error::PERMISSION);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn revalidate_candidate(
+        connection: &Connection<RequestBuffer>,
+        decode: &mut Decode<'_>,
+        advertisement: &bss::Advertisement<'_>,
+        band: Band,
+    ) -> DResult<()> {
+        let request = connection.primary().view(decode)?;
+        let authentication = Authentication::native_candidate(
+            &request,
+            decode.limits,
+            advertisement.capability,
+            advertisement.ies,
+        )?;
+        if authentication != connection.authentication() {
+            return Err(dispatch::Error::STALE);
+        }
+        Self::qualify_band_security(&request, decode.limits, advertisement, band)
+    }
+
     /// The strongest AP is not necessarily a usable candidate. First
     /// check its actual security and newest advertisement; then choose
     /// the widest mutually supported primary-containing context that all
@@ -277,35 +331,7 @@ where
             advertisement.capability,
             advertisement.ies,
         )?;
-        // 6 GHz does not permit legacy unprotected association or a
-        // legacy PSK AKM. Split auth may precede the STA RSNE; the AP must
-        // already advertise required PMF and usable RSN evidence.
-        if primary.band == Band::Ghz6 {
-            let rsn = wireless_ieee80211::security::rsn::Rsn::from_ies(advertisement.ies)
-                .map_err(|_| dispatch::Error::PROTOCOL)?
-                .ok_or(dispatch::Error::PERMISSION)?;
-            if !rsn.required()
-                || !rsn.akms.iter().any(|suite| {
-                    !matches!(suite, 0x000f_ac02 | 0x000f_ac06) && limits.akms.contains(&suite)
-                })
-            {
-                return Err(dispatch::Error::PERMISSION);
-            }
-            if request.mode == Mode::Connect {
-                let sta = wireless_ieee80211::security::rsn::Rsn::from_ies(request.ies)
-                    .map_err(|_| dispatch::Error::PROTOCOL)?
-                    .ok_or(dispatch::Error::PERMISSION)?;
-                if !sta.capable()
-                    || request.crypto.mfp == 0
-                    || sta
-                        .akms
-                        .iter()
-                        .any(|suite| matches!(suite, 0x000f_ac02 | 0x000f_ac06))
-                {
-                    return Err(dispatch::Error::PERMISSION);
-                }
-            }
-        }
+        Self::qualify_band_security(request, limits, advertisement, primary.band)?;
         let peer = Address::new(advertisement.bssid).ok_or(dispatch::Error::PROTOCOL)?;
         if local == peer {
             return Err(dispatch::Error::INVALID);
@@ -1114,10 +1140,46 @@ where
         let incoming = request.as_ref().ok_or(dispatch::Error::INVALID)?;
         let target = incoming.target();
         self.data.connection_command_ready(target.id())?;
+        self.association_preflight(incoming, now)?;
         let owner = self.data.station_mut(target.id())?;
         let connection = owner
             .connection
             .as_mut()
+            .ok_or(dispatch::Error::NOT_CONNECTED)?;
+        let original = owner
+            .native
+            .request(connection.binding().id())
+            .ok_or(dispatch::Error::STALE)?;
+        let topology = original.target;
+        let (_, index) = self
+            .scan
+            .as_mut()
+            .ok_or(dispatch::Error::NO_DEVICE)?
+            .connection_resources();
+        let effect = connection.associate(
+            registry,
+            &mut owner.native,
+            request,
+            &topology,
+            &mut Decode {
+                limits: self.configuration.limits,
+                index,
+            },
+            now,
+        )?;
+        owner.management_effect = (effect != Effect::NONE).then_some(effect);
+        self.data.wake_deadline();
+        Ok(())
+    }
+
+    /// Check the current advertisement and request on the same Core lock,
+    /// without carrying their decoding temporaries into the MLME join.
+    #[inline(never)]
+    fn association_preflight(&mut self, incoming: &Original, now: u64) -> DResult<()> {
+        let owner = self.data.station_mut(incoming.target().id())?;
+        let connection = owner
+            .connection
+            .as_ref()
             .ok_or(dispatch::Error::NOT_CONNECTED)?;
         let original = owner
             .native
@@ -1143,42 +1205,22 @@ where
         {
             return Err(dispatch::Error::STALE);
         }
-        let mut decode = Decode {
+        let checked = incoming.view(&mut Decode {
             limits: self.configuration.limits,
             index,
-        };
-        let checked = incoming.view(&mut decode)?;
-        let management = connection.authentication().association_candidate(
+        })?;
+        connection.authentication().association_candidate(
             &checked,
             self.configuration.limits,
             advertisement.capability,
             advertisement.ies,
         )?;
-        if primary.channel.band == Band::Ghz6 {
-            let rsn = wireless_ieee80211::security::rsn::Rsn::from_ies(checked.ies)
-                .map_err(|_| dispatch::Error::PROTOCOL)?
-                .ok_or(dispatch::Error::PERMISSION)?;
-            if !management.pmf
-                || rsn
-                    .akms
-                    .iter()
-                    .any(|suite| matches!(suite, 0x000f_ac02 | 0x000f_ac06))
-            {
-                return Err(dispatch::Error::PERMISSION);
-            }
-        }
-        let topology = original.target;
-        let effect = connection.associate(
-            registry,
-            &mut owner.native,
-            request,
-            &topology,
-            &mut decode,
-            now,
-        )?;
-        owner.management_effect = (effect != Effect::NONE).then_some(effect);
-        self.data.wake_deadline();
-        Ok(())
+        Self::qualify_band_security(
+            &checked,
+            self.configuration.limits,
+            advertisement,
+            primary.channel.band,
+        )
     }
 
     /// # Safety
