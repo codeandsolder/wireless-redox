@@ -298,6 +298,17 @@ impl Coefficient {
     }
 }
 
+/// The two complete images produced by the recovered coefficient generator.
+/// The five differential rows are invariant; only the sign of the final
+/// 224 coefficients changes with the filter geometry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CoefficientImage {
+    /// Original final filter.
+    Normal,
+    /// Negated final filter.
+    Inverted,
+}
+
 /// Allocation-free expansion of the original 1,344 coefficient writes.
 ///
 /// Data tables contain the compressed differential representation; this
@@ -311,6 +322,16 @@ pub struct CoefficientUpload {
 }
 
 impl CoefficientUpload {
+    /// Identify the complete coefficient RAM image, independent of iterator position.
+    #[must_use]
+    pub const fn image(&self) -> CoefficientImage {
+        if self.invert_filter {
+            CoefficientImage::Inverted
+        } else {
+            CoefficientImage::Normal
+        }
+    }
+
     /// Total number of indexed writes, each followed by a set/clear pulse.
     pub const COUNT: usize = 1_344;
 

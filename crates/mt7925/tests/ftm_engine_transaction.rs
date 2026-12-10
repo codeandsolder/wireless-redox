@@ -15,8 +15,8 @@ const EPOCH: Epoch = Epoch {
 };
 
 use wireless_mt7925::ftm::engine::{
-    Banks, EngineFailure, EngineFault, EngineHistory, EngineInput, EngineIo, EngineOwner,
-    EngineProgress, EngineTransaction, SelectorReadback, measure,
+    Banks, CoefficientImage, EngineFailure, EngineFault, EngineHistory, EngineInput, EngineIo,
+    EngineOwner, EngineProgress, EngineTransaction, SelectorReadback, measure,
 };
 
 const STATUS: u32 = 0x830a_5e88;
@@ -57,6 +57,7 @@ struct Device {
     stuck: bool,
     empty_samples: bool,
     readback: SelectorReadback,
+    resident: Option<CoefficientImage>,
     selector_reads: usize,
     selector_fault_at: Option<usize>,
     write_log: Vec<(u32, u32)>,
@@ -90,6 +91,7 @@ impl Device {
             stuck: false,
             empty_samples: false,
             readback: SelectorReadback::Live,
+            resident: None,
             selector_reads: 0,
             selector_fault_at: None,
             write_log: Vec::new(),
@@ -129,6 +131,14 @@ impl EngineIo for Device {
 
     fn selector_readback(&self) -> SelectorReadback {
         self.readback
+    }
+
+    fn resident_coefficients(&self, banks: Banks) -> Option<CoefficientImage> {
+        if banks.logical() == 0 && banks.physical() == 0 {
+            self.resident
+        } else {
+            None
+        }
     }
 
     fn read(&mut self, address: u32) -> Result<u32, Self::Error> {
@@ -572,5 +582,40 @@ fn divergent_selector_readback_rejects_measurement_and_discards_history() -> Res
     assert_eq!(tx.into_history().residual(), None);
     assert_eq!(device.stages, 0);
     device.idle();
+    Ok(())
+}
+
+#[test]
+fn resident_image_only_omits_upload_when_it_matches_exact_geometry() -> Result<(), String> {
+    let mut device = Device::new();
+    let mut history = EngineHistory::from_residual(EPOCH, 0);
+    let initial = measure(&mut device, input()?, &mut history, 20_000)
+        .map_err(|error| format!("{error:?}"))?;
+    device.idle();
+    let first_writes = device.write_log.len();
+    // Model verified RAM retention while the remaining engine registers
+    // are returned to idle and candidate data is freshly generated.
+    device.resident = Some(CoefficientImage::Normal);
+    device.stages = 0;
+    device.samples.clear();
+    let next = measure(&mut device, input()?, &mut history, 20_000)
+        .map_err(|error| format!("{error:?}"))?;
+    assert_eq!(next, initial);
+    assert_eq!(device.uploads, 1344);
+    assert_eq!(device.samples.len(), 15);
+    assert!(
+        device.write_log[first_writes..]
+            .iter()
+            .all(|&(addr, value)| addr != SELECTOR || value & 0x1e != 0x14)
+    );
+    device.idle();
+
+    let mut mismatch = Device::new();
+    mismatch.resident = Some(CoefficientImage::Inverted);
+    let mut history = EngineHistory::from_residual(EPOCH, 0);
+    let next = measure(&mut mismatch, input()?, &mut history, 20_000)
+        .map_err(|error| format!("{error:?}"))?;
+    assert_eq!(next, initial);
+    assert_eq!(mismatch.uploads, 1344);
     Ok(())
 }
