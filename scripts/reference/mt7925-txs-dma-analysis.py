@@ -1,0 +1,169 @@
+# SPDX-License-Identifier: GPL-2.0-only
+"""Qualify TXS record extent and optional reference-driver request/report joins."""
+
+import argparse
+from collections import Counter, defaultdict
+import hashlib
+import json
+from pathlib import Path
+import re
+
+EVENT = re.compile(
+    r"^\s*(.*?)\s+\[(\d+)\]\s+\S+\s+(\d+)\.(\d{6}): (\w+): (.*)$"
+)
+COUNTS = re.compile(r"^# entries-in-buffer/entries-written:\s+(\d+)/(\d+)\s+#P:(\d+)\s*$", re.M)
+LOSS = re.compile(r"^\s*(overrun|commit overrun|dropped events):\s*(\d+)\s*$", re.M)
+PROBE = re.compile(r"^\s*(wr_txs_\d+_(?:rx_end|rx|record))\s+(\d+)\s+(\d+)\s*$", re.M)
+FIELDS = re.compile(r"\b(\w+)=(0x[0-9a-fA-F]+|\d+)\b")
+
+
+def fields(line):
+    return {name: int(value, 16 if value.startswith("0x") else 10)
+            for name, value in FIELDS.findall(line)}
+
+
+def txs_header(word):
+    # Same hardware classification as the raw PCIe RX check.
+    return word >> 27 == 0 and ((word >> 16) & 0x380f) != 0x3801
+
+
+def analyze(path):
+    raw = path.read_bytes()
+    source = raw.decode()
+    preamble, sep, body = source.partition("\nTRACE\n")
+    body, end, cleanup = body.partition("\nTRACE END\n")
+    _, profile_sep, probe_profile = preamble.partition("\nPROBE_PROFILE\n")
+    profile, clock_sep, tail = probe_profile.partition("\nTRACE_CLOCK ")
+    clock, stats_sep, stats = tail.partition("\nTRACE_STATS\n")
+    totals = COUNTS.search(body)
+    loss = LOSS.findall(stats)
+    if not all((sep, end, profile_sep, clock_sep, stats_sep, totals)):
+        raise ValueError("incomplete trace envelope")
+    probes = PROBE.findall(profile)
+    if (
+        totals[1] != totals[2]
+        or totals[1] == "0"
+        or "[mono]" not in clock
+        or any(int(v) for _, v in loss)
+        or Counter(name for name, _ in loss)
+            != {name: int(totals[3]) for name in ("overrun", "commit overrun", "dropped events")}
+        or len(probes) != 3
+        or len({name.rsplit("_", 1)[0].removesuffix("_rx") for name, _, _ in probes}) != 1
+        or any(int(missed) for _, _, missed in probes)
+        or "\nRESTORED\n" not in "\n" + cleanup
+    ):
+        raise ValueError("trace loss, clock, probe profile or restoration unqualified")
+    # Use exact probe names, including unique instance identity.
+    probe_names = {}
+    for name, _, _ in probes:
+        suffix = next((s for s in ("rx_end", "record", "rx") if name.endswith("_" + s)), None)
+        if suffix in probe_names.values():
+            raise ValueError("duplicate probe identity")
+        probe_names[name] = suffix
+    events = [m for line in body.splitlines() if (m := EVENT.match(line))]
+    if len(events) != int(totals[1]):
+        raise ValueError("truncated trace rows")
+    observed = Counter()
+    active = {}
+    pending = defaultdict(list)
+    records, joins, unqualified_joins = [], [], 0
+    requested_formats = Counter()
+    lengths = Counter()
+    phase = "association"
+    for actor, cpu, sec, usec, name, payload in (m.groups() for m in events):
+        timestamp = int(sec) * 1_000_000 + int(usec)
+        context = (actor, cpu)
+        v = fields(payload)
+        if name == "tracing_mark_write":
+            phase = {"BEGIN_SMALL_PINGS": "small", "BEGIN_LARGE_PINGS": "large",
+                     "END_PINGS": "post"}.get(payload, phase)
+            continue
+        if name in probe_names:
+            observed[name] += 1
+        kind = probe_names.get(name)
+        if kind == "rx":
+            if context in active or v["buffer"] == 0:
+                raise ValueError("overlapping or null RX invocation")
+            active[context] = dict(header=v["h0"], length=v["len"], buffer=v["buffer"], rows=[])
+        elif kind == "record":
+            owner = active.get(context)
+            if owner is None or not txs_header(owner["header"]):
+                raise ValueError("handler outside original raw PCIe TXS RX invocation")
+            offset = 16 + 48 * len(owner["rows"])
+            if v["address"] != owner["buffer"] + offset or offset + 48 > owner["length"]:
+                raise ValueError("record is not at original bounded DMA offset")
+            row = dict(host_us=timestamp, phase=phase, header=owner["header"],
+                       length=owner["length"], offset=offset,
+                       words=[v[f"w{i}"] for i in range(12)])
+            owner["rows"].append(row)
+            records.append(row)
+        elif kind == "rx_end":
+            owner = active.pop(context, None)
+            if owner is None:
+                raise ValueError("unmatched RX return")
+            if txs_header(owner["header"]):
+                length = owner["length"]
+                if (
+                    v["accepted"] != 0
+                    or length != owner["header"] & 0xffff
+                    or length < 16
+                    or (length - 16) % 48
+                    or len(owner["rows"]) != (length - 16) // 48
+                ):
+                    raise ValueError("TXS declared/DMA/handler geometry mismatch")
+                lengths[length] += 1
+            elif owner["rows"]:
+                raise ValueError("non-TXS invocation carried a TXS handler")
+        elif name == "mt7925_lab_txs_request":
+            if v["pid"] < 3 or v["txd5"] & 0xff != v["pid"] or not v["txd5"] & 0x400:
+                raise ValueError("invalid original tracked descriptor request")
+            requested_formats[(v["txd5"] >> 8) & 1] += 1
+            pending[v["wcid"], v["pid"]].append((timestamp, v))
+        elif name == "mt7925_lab_txs_peer_data":
+            owner = active.get(context)
+            if owner is None or not owner["rows"]:
+                raise ValueError("stock skb match outside original DMA record")
+            row = owner["rows"][-1]
+            w0, _, w2, w3, *_ = row["words"]
+            key = (v["wcid"], v["pid"])
+            if key != ((w2 >> 16) & 0xfff, w3 >> 24) or v["format"] != (w0 >> 23) & 3:
+                raise ValueError("stock skb match contradicts wire identity")
+            if "stock_match" in row:
+                raise ValueError("duplicate stock lookup for one original record")
+            row["stock_match"] = True
+            candidates = pending.pop(key, [])
+            if len(candidates) != 1 or candidates[0][0] > row["host_us"]:
+                unqualified_joins += 1
+                continue
+            request_time, request = candidates[0]
+            if request["length"] != v["length"]:
+                unqualified_joins += 1
+                continue
+            row.update(requested_format=(request["txd5"] >> 8) & 1,
+                       report_format=v["format"], request_host_us=request_time,
+                       payload_length=v["length"])
+            joins.append(row)
+    if active or not records:
+        raise ValueError("unterminated RX invocation or no complete records")
+    if any(observed[name] != int(hits) for name, hits, _ in probes):
+        raise ValueError("probe hit counts contradict trace rows")
+    return dict(
+        sha256=hashlib.sha256(raw).hexdigest(),
+        trace_entries=len(events),
+        dma_extents=dict(lengths),
+        records=records,
+        report_formats=dict(Counter((r["words"][0] >> 23) & 3 for r in records)),
+        requested_formats=dict(requested_formats),
+        exact_peer_data_joins=len(joins),
+        unqualified_peer_data_joins=unqualified_joins,
+        request_report_pairs={f"{a}->{b}": count for (a, b), count in
+            Counter((r["requested_format"], r["report_format"]) for r in joins).items()},
+        unmatched_requests=sum(map(len, pending.values())),
+    )
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("trace", type=Path)
+    args = parser.parse_args()
+    print(json.dumps(analyze(args.trace), indent=2))
