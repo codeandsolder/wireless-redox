@@ -418,7 +418,12 @@ mod startup_codegen {
         fn decap(&self) -> wireless_ath12k::wmi_init::Decap {
             wireless_ath12k::wmi_init::Decap::NativeWifi
         }
-        fn runtime(&mut self, _: &hif_start::Owner<ProbeProtocol>) -> Result<bool> {
+        fn runtime(
+            &mut self,
+            _: &hif_start::Owner<ProbeProtocol>,
+            boot: &wireless_ath12k::firmware_boot::Boot<super::wlfw_files::File>,
+        ) -> Result<bool> {
+            let _ = boot.board_provenance().map_err(|_| EINVAL)?;
             Err(ENOTSUPP)
         }
         fn logging(&self) -> bool {
