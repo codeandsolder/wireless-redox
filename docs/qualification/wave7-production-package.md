@@ -1209,3 +1209,40 @@ ethtool, odhcp6c and dnsmasq also built; 92 of 129 concrete selected
 APK names present at 10:33. Remaining ordinary builds in the retained
 OpenWrt tree use managed sccache. Do not regenerate the kernel ABI
 or repin the driver until #354/#355 are complete.
+
+### Actual util-linux completion and installed APK identity (2026-12-10)
+
+The clean util-linux 2.42.2 rebuild finished all 720 Meson jobs and
+produced the four selected signed APKs (libblkid1, libuuid1,
+libsmartcols1, losetup). The previously failing fstrim link now
+succeeds; its build-time RPATH is relative to the source build.
+All four APK signatures pass. Installed them with real runtime
+dependencies into a private offline APK root, inspected target ELF
+dynamic tags (no private absolute build-path RPATH/RUNPATH), and
+executed losetup --version through the actual target musl loader
+with an explicit target-only library search path under QEMU.
+OpenWrt PR #57 merged at `1f3390ec3cdb1b045741f07a6b2dfe74ef2e72d0`;
+production branch remains `8b019a85`. Removed temporary PR worktree
+and local branch. The first QEMU -L-only invocation loaded a host
+library from /lib (not an ARM64 package defect); the explicit loader
+test is the valid receipt.
+
+Checkpoint `649b3d98` additionally authenticates every installed
+APK database identity (apk-tools 3.0.5 C:Q1 digest) against the actual
+corresponding output archive info.hashes and build key in the image
+gate. Real six-APK subset verification passes. A different genuine
+digest from the uninstalled wireless-regdb APK is rejected with
+names and versions unchanged; a missing archive is rejected; restoring
+both restores acceptance. Duplicate digest records are rejected
+before querying APK, since the initial duplicate-digest negative test
+exposed an apk-tools crash on malformed databases. ShellCheck and
+diff whitespace passed. The identity gate verifies installed package
+provenance, not arbitrary mutable runtime files (separate payload,
+module and image checks remain).
+
+Netifd, wifi-scripts, nftables and firewall4 also finished. 100/129
+selected concrete APK names were present at 10:53. Started the
+unblocked storage package sequence and separate e2fsprogs build;
+busybox and dropbear continue through managed compiler cache.
+Evidence in the same wave7-package-inventory-20261210-1028 admission
+directory. No production source pin changes or radio operations.
