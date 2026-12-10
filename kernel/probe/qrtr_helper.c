@@ -6,6 +6,8 @@
 #include <net/net_namespace.h>
 #include <net/sock.h>
 
+#include "qrtr_helper.h"
+
 struct wireless_redox_qrtr {
 	struct socket *sock;
 	void *cookie;
@@ -15,15 +17,6 @@ struct wireless_redox_qrtr {
 	bool attached;
 };
 
-int wireless_redox_qrtr_create(void **handle, u32 *node);
-int wireless_redox_qrtr_attach(void *handle, void *cookie, void (*wake)(void *));
-int wireless_redox_qrtr_send(void *handle, u32 node, u32 port,
-			    const u8 *bytes, size_t len);
-int wireless_redox_qrtr_receive(void *handle, u8 *bytes, size_t capacity,
-			       u32 *node, u32 *port);
-int wireless_redox_qrtr_wait(void *handle, u32 timeout_ms);
-void wireless_redox_qrtr_detach(void *handle);
-void wireless_redox_qrtr_destroy(void *handle);
 
 static void wireless_redox_qrtr_wake(struct sock *sk)
 {
@@ -151,15 +144,18 @@ int wireless_redox_qrtr_wait(void *handle, u32 timeout_ms)
 {
 	struct wireless_redox_qrtr *owner = handle;
 	struct sock *sk = owner->sock->sk;
+	long result;
 
 	if (owner->attached || !timeout_ms)
 		return -EINVAL;
-	wait_event_timeout(*sk_sleep(sk),
-			   !skb_queue_empty_lockless(&sk->sk_receive_queue) ||
-			   READ_ONCE(sk->sk_err) ||
-			   (READ_ONCE(sk->sk_shutdown) & RCV_SHUTDOWN),
-			   msecs_to_jiffies(timeout_ms));
-	return 0;
+	/* sock_def_readable/error_report wake TASK_INTERRUPTIBLE waiters. */
+	result = wait_event_interruptible_timeout(
+		*sk_sleep(sk),
+		!skb_queue_empty_lockless(&sk->sk_receive_queue) ||
+		READ_ONCE(sk->sk_err) ||
+		(READ_ONCE(sk->sk_shutdown) & RCV_SHUTDOWN),
+		msecs_to_jiffies(timeout_ms));
+	return result < 0 ? (int)result : 0;
 }
 
 void wireless_redox_qrtr_detach(void *handle)
