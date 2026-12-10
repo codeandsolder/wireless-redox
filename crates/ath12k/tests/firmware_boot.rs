@@ -210,6 +210,35 @@ fn file(boot: &mut Boot<&'static [u8]>, kind: BoardKind) -> Result<(), String> {
     finish_file(boot, GOOD)
 }
 
+fn validate_optional_board(boot: &mut Boot<&'static [u8]>) -> Result<(), String> {
+    assert_eq!(
+        boot.start_file(File::Board {
+            board_id: 0xff,
+            kind: BoardKind::Elf,
+            bytes: b"\x7fELF",
+        }),
+        Err(Error::UnsupportedBoardFormat)
+    );
+    assert_eq!(
+        boot.start_file(File::Board {
+            board_id: 0xff,
+            kind: BoardKind::Binary,
+            bytes: &[1],
+        }),
+        Err(Error::BoardData(
+            wireless_ath12k::board_data::Error::Truncated
+        ))
+    );
+    assert!(check(boot.board_provenance())?.is_none());
+    file(boot, BoardKind::Binary)?;
+    check(boot.skip_calibration())?;
+    let provenance = check(boot.board_provenance())?.ok_or("missing board")?;
+    assert_eq!(provenance.calibration, CalibrationState::Missing);
+    assert_eq!(provenance.profile.board().bytes(), &IPQ_BOARD);
+    assert!(provenance.profile.calibration().is_none());
+    Ok(())
+}
+
 #[test]
 fn dynamic_split_retry_and_early_indications_preserve_order() -> Result<(), String> {
     let mut boot = discover(POLICY)?;
@@ -266,31 +295,7 @@ fn dynamic_split_retry_and_early_indications_preserve_order() -> Result<(), Stri
         Err(Error::WrongFile)
     );
     file(&mut boot, BoardKind::Regdb)?;
-    assert_eq!(
-        boot.start_file(File::Board {
-            board_id: 0xff,
-            kind: BoardKind::Elf,
-            bytes: b"\x7fELF",
-        }),
-        Err(Error::UnsupportedBoardFormat)
-    );
-    assert_eq!(
-        boot.start_file(File::Board {
-            board_id: 0xff,
-            kind: BoardKind::Binary,
-            bytes: &[1],
-        }),
-        Err(Error::BoardData(
-            wireless_ath12k::board_data::Error::Truncated
-        ))
-    );
-    assert!(check(boot.board_provenance())?.is_none());
-    file(&mut boot, BoardKind::Binary)?;
-    check(boot.skip_calibration())?;
-    let provenance = check(boot.board_provenance())?.ok_or("missing board")?;
-    assert_eq!(provenance.calibration, CalibrationState::Missing);
-    assert_eq!(provenance.profile.board().bytes(), &IPQ_BOARD);
-    assert!(provenance.profile.calibration().is_none());
+    validate_optional_board(&mut boot)?;
     let (ticket, _) = check(boot.prepare_image(Image::RemoteprocM3, &mut out))?;
     accept(&mut boot, ticket, GOOD)?;
     assert_eq!(boot.phase(), Phase::Auxiliary);
