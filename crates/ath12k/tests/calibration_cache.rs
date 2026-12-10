@@ -1570,4 +1570,87 @@ mod exchange {
         assert_eq!(owner.pending_radio(), None);
         Ok(())
     }
+    #[test]
+    fn original_wbe_calibration_frames_replay_on_their_exact_physical_radios() -> Result<(), Error>
+    {
+        // Two original 0x1c frames from the qualified stock observer, each
+        // repeated byte-for-byte in an independent request 31 seconds later.
+        // The reference driver reuses the same cookie on the two devices;
+        // it must not be interpreted as a globally unique radio identity.
+        let fixtures = [
+            (
+                include_bytes!("support/calibration-wbe-ipq5332.bin"),
+                [1, 3, 1639, 33450, 372, 11, 17, 4],
+                26,
+            ),
+            (
+                include_bytes!("support/calibration-wbe-qcn6432.bin"),
+                [2_571, 120_451, 4_180, 350_224, 672, 861, 23, 17_793],
+                30,
+            ),
+        ];
+        for (i, (frame, expected, dpd)) in fixtures.into_iter().enumerate() {
+            let (chip, digest, _, _) = CATALOGS[i + 2];
+            let profile = Profile::from_digest(chip, digest).map_err(|_| Error::WrongChip)?;
+            let mut ctx = context(chip);
+            // Capture envelope independently identifies the original member;
+            // this test supplies distinct replay boot identities, not the
+            // reference driver's recycled cookie or host MAC index.
+            ctx.radio.boot.device = nz(100 + i as u64);
+            ctx.radio.firmware_pdev = 1;
+            let mut other = ctx;
+            other.radio.boot.device = nz(101 - i as u64);
+            let mut observed = ctx;
+            observed.stamp.ticks += 10;
+            let fragment = Fragment::parse(frame)?;
+            assert_eq!(fragment.cookie, 0xf0f0_f0f0_0000_0001);
+            assert_eq!(fragment.selector, 52);
+            assert_eq!(fragment.status, 0);
+            assert!(fragment.done);
+            assert_eq!(fragment.payload.len(), 1820);
+            let mut storage = vec![0; 1820];
+            let mut collector =
+                Request::new(profile, ctx, nz(fragment.cookie))?.collect(&mut storage);
+            assert_eq!(
+                collector.accept(other, fixtures[1 - i].0)?,
+                Progress::Unrelated
+            );
+            assert_eq!(collector.accept(observed, frame)?, Progress::Complete);
+            let report = collector.report()?;
+            assert_eq!(report.context, observed);
+            assert_eq!(report.raw(), &frame[16..]);
+            let groups = report.groups().collect::<Vec<_>>();
+            assert_eq!(
+                groups.iter().map(|g| g.rows().len()).collect::<Vec<_>>(),
+                [0, 8, 0, 1]
+            );
+            assert_eq!(groups[1].kind, GroupKind::FullChannelSwitch);
+            assert_eq!(groups[3].kind, GroupKind::DpdSplit);
+            for (row, (kind, raw)) in groups[1]
+                .rows()
+                .zip([0, 1, 4, 5, 16, 21, 23, 25].into_iter().zip(expected))
+                .chain(groups[3].rows().zip([(14, dpd)]))
+            {
+                assert_eq!(row.calibration_type, kind);
+                assert_eq!(row.count, 1);
+                assert_eq!(
+                    (row.min_raw, row.max_raw, row.last_raw, row.total_raw),
+                    (raw, raw, raw, raw)
+                );
+                assert_eq!(row.histogram_interval_raw, 2000);
+                assert_eq!(
+                    row.histogram,
+                    if raw < 2000 {
+                        [1, 0, 0]
+                    } else if raw < 4000 {
+                        [0, 1, 0]
+                    } else {
+                        [0, 0, 1]
+                    }
+                );
+                assert_eq!((row.fault_last, row.fault_total, row.fault_max), (0, 0, 0));
+            }
+        }
+        Ok(())
+    }
 }
