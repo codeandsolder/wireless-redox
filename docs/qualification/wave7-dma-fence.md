@@ -3010,3 +3010,51 @@ without moving the aggregate through the caller: caller 64 B, helper
 1968 B. The scoped adapter retains only the pre-existing 2208 B RX
 admission exception; combined #355 already addresses it. No witness
 entrypoints are committed. The physical recovery remains unqualified.
+
+### Retained peer/TID restoration (2026-12-10)
+
+QSDK host-cmn 4bc763707049adeb4d0161900b86e88cc48af033:
+`dp_main.c:13117-13142` sequences RX repopulation and TX/REO owner
+reconciliation before `dp_reset_tid_q_setup` and firmware ACK.
+`dp_rx_tid.c:860-879` walks mapped original peers, skipping non-QoS;
+`hal_be_generic_api.c:839-925` changes the original coherent descriptor
+in place. Matching QCA5332/QCN6432 generated `rx_reo_queue.h` masks:
+base word 3 clears 0x807fffff (SVLD/SSN/current index/PN valid), words
+4..10, 12 and 14..23 zero, words 11 and 13 clear 0xff, word 24 clears
+0xf. Three active small-layout extensions clear words 2..31. Headers,
+negotiated BA configuration, counters and inactive 1K capacity remain
+untouched. The current native layout supports up to 256 entries; an
+unexpected layout/window is rejected before modification.
+
+`fad3651b` / `766eee47` / `6536e65b` on
+`integration/wave7-tid-recovery-20261210` implement this against the
+combined #355 branch. `Arena::restore_next` is bound to the exact pair,
+serial and retained peer generation. Every attached queue validates its
+original host reference and actual coherent lookup entry (40-bit address
+and TID); detached or uninstalled descriptors are not rewritten. A
+bounded step restores one QoS TID and advances the cursor, retaining and
+faulting the allocation on an uncertain DMA write. The original host key
+and authenticated replay floor remain independent of the reset hardware
+PN state. Pre-reset BA statistics become Drained and a new observation
+epoch is allocated without changing the BA agreement or reviving a
+faulted queue. The kernel uses retained coherent words with DMA barriers
+and deadline checks. No replacement peer/ring allocation or normal
+command submission is needed. The #355 host-stage owner must invoke the
+original upper peer inventory to completion on both members before ACK.
+
+40 focused tests passed, including original lookup-word corruption,
+repeated serials, partial failure, detached queues and BA epoch handling.
+Strict Clippy passed. Actual ARM64 kernel Kbuild with a temporary forced
+`Owner::restore_reo_for_recovery` entrypoint succeeded: adapter 1987
+frames, max 2016 B; portable driver 910 frames, max 1952 B. New restore
+frames: upper wrapper 48 B, peer serialization 256 B, arena cursor 432 B,
+queue restore 144 B, lookup wrapper 96 B. No frame exceeds 2048 B.
+Initial build timed out under concurrent compilation; the longer retry
+completed. Temporary witness patch and logs: Asus coordinator
+`admissions/wave7-tid-recovery-20261210/`. The probe is not part of the
+committed patch. Handoff: https://github.com/codeandsolder/wireless-redox/issues/355#issuecomment-7600388251.
+
+No physical session was performed. Original hardware LUT register
+retention, integrated stage completion on actual firmware, and independent
+terminal DMA isolation still require physical evidence; coherent lookup
+verification is not terminal isolation authority.
