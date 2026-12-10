@@ -339,7 +339,7 @@ pub struct Ticket {
 
 impl Ticket {
     /// Exact station incarnation to which an owned ingress event belongs.
-    #[must_use]
+    #[must_use = "retain the original station incarnation"]
     pub const fn station(self) -> StationId {
         self.station
     }
@@ -368,7 +368,7 @@ pub struct CapturedEvent {
 
 impl CapturedEvent {
     /// Exact transaction captured at ingress, including station incarnation.
-    #[must_use]
+    #[must_use = "correlate delivery with the original migration ticket"]
     pub const fn ticket(&self) -> Ticket {
         self.ticket
     }
