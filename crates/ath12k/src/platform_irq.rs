@@ -273,7 +273,7 @@ impl RecoveryGate {
     ///
     /// # Errors
     /// Cannot join an open line.
-    pub fn mark_joined(&mut self) -> Result<(), ce_irq::Error> {
+    pub const fn mark_joined(&mut self) -> Result<(), ce_irq::Error> {
         if !self.closed() {
             return Err(ce_irq::Error::State);
         }
