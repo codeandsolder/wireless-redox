@@ -595,8 +595,7 @@ fn qualify_packet(
 /// PHY classes that the acknowledged BASIC mode bytes permit on this band.
 /// Other-band bits are irrelevant; legacy fallback for HT/VHT/HE/EHT is
 /// included on 2.4/5 GHz. 6 GHz is governed by HE/EHT authority.
-const fn modes(bss: &TxBss, channel: ChannelContext) -> [bool; 4] {
-    let [base, ext] = bss.phy_mode;
+const fn modes([base, ext]: [u8; 2], channel: ChannelContext) -> [bool; 4] {
     match channel.control.band {
         Band::Ghz2 => [
             base & 2 != 0,
@@ -660,24 +659,27 @@ pub fn fixed_geometries(channel: ChannelContext, phy: Phy) -> impl Iterator<Item
     core::iter::successors(Some(first), |channel| narrower(*channel))
 }
 
-#[inline(never)]
-fn qualify_rf(
-    candidate: &Candidate<'_>,
-    frame: Frame,
-    grant: Grant,
-    radio: &Regulatory,
-    permit: &mut impl FnMut(Waveform) -> Result<Permit, regulatory::Error>,
-) -> Result<(), Error> {
-    if grant.interface != candidate.interface.station
-        || matches!(grant.usage, Usage::Listen)
-        || !client(candidate.profile) && grant.usage != Usage::Initiate
-        || client(candidate.profile) && frame.data && !matches!(grant.usage, Usage::Client(_))
-    {
+/// Enumerate every waveform that acknowledged BASIC modes can emit,
+/// including autonomous rate fallback and primary-aligned bandwidth fallback.
+/// A fixed-rate frame narrows the PHY set to its actual programmed slot.
+/// This is shared by RF reservation and packet admission.
+/// # Errors
+/// Invalid or unsupported channel geometry, no eligible PHY, or an
+/// unsupported fixed-rate slot.
+pub fn required_waveforms(
+    channel: ChannelContext,
+    phy_mode: [u8; 2],
+    fixed: Option<u8>,
+) -> Result<impl Iterator<Item = (ChannelContext, Phy)>, Error> {
+    channel.body().map_err(|_| Error::Radio)?;
+    if !matches!(
+        channel.width,
+        Bandwidth::Mhz20 | Bandwidth::Mhz40 | Bandwidth::Mhz80 | Bandwidth::Mhz160
+    ) {
         return Err(Error::Radio);
     }
-    let channel = candidate.bss.channel.ok_or(Error::Bss)?;
-    let allowed = modes(candidate.bss, channel);
-    let required = if let Some(rate) = frame.fixed {
+    let allowed = modes(phy_mode, channel);
+    let required = if let Some(rate) = fixed {
         // A fixed slot is admissible only when native boot programmed
         // that exact waveform. 6 GHz uses HE rather than legacy OFDM.
         let index = match crate::legacy::fixed_phy(rate).ok_or(Error::Radio)? {
@@ -696,45 +698,65 @@ fn qualify_rf(
     if !required.iter().any(|mode| *mode) {
         return Err(Error::Radio);
     }
-    for (index, phy) in [Phy::Cck, Phy::Ofdm, Phy::He, Phy::Eht]
+    // Validate the entire geometry chain before providing an iterator.
+    let mut geometry = channel;
+    while geometry.width != Bandwidth::Mhz20 {
+        geometry = narrower(geometry).ok_or(Error::Radio)?;
+        geometry.body().map_err(|_| Error::Radio)?;
+    }
+    Ok([Phy::Cck, Phy::Ofdm, Phy::He, Phy::Eht]
         .into_iter()
-        .enumerate()
-    {
-        if !required[index] {
-            continue;
-        }
-        // A fixed legacy rate occupies the primary 20 MHz. Autonomous
-        // HT/VHT/HE/EHT fallback can use every narrower primary-aligned
-        // width; the native SKU and shared PSD/power ceiling may differ.
-        let fixed = phy == Phy::Cck || frame.fixed.is_some();
-        let first = if fixed {
-            fixed_geometries(channel, phy).next().ok_or(Error::Radio)?
-        } else {
-            channel
-        };
-        let mut geometry = first;
-        loop {
-            let requirement = Waveform {
-                interface: grant.interface,
-                station: candidate.record.station,
-                peer: candidate.peer.map(|peer| peer.link),
-                channel: geometry,
-                usage: grant.usage,
-                phy,
+        .zip(required)
+        .filter(|&(_, enabled)| enabled)
+        .flat_map(move |(phy, _)| {
+            let first = if matches!(phy, Phy::Cck) || (phy == Phy::Ofdm && fixed.is_some()) {
+                ChannelContext {
+                    center: channel.control,
+                    second: None,
+                    width: Bandwidth::Mhz20,
+                    ..channel
+                }
+            } else {
+                channel
             };
-            let permit = permit(requirement).map_err(|_| Error::Radio)?;
-            if !radio.current(permit)
-                || permit.channel() != geometry
-                || permit.usage() != grant.usage
-                || permit.phy() != phy
-                || permit.limit().is_none()
-            {
-                return Err(Error::Radio);
-            }
-            if geometry.width == Bandwidth::Mhz20 {
-                break;
-            }
-            geometry = narrower(geometry).ok_or(Error::Radio)?;
+            core::iter::successors(Some(first), |channel| narrower(*channel))
+                .map(move |geometry| (geometry, phy))
+        }))
+}
+
+#[inline(never)]
+fn qualify_rf(
+    candidate: &Candidate<'_>,
+    frame: Frame,
+    grant: Grant,
+    radio: &Regulatory,
+    permit: &mut impl FnMut(Waveform) -> Result<Permit, regulatory::Error>,
+) -> Result<(), Error> {
+    if grant.interface != candidate.interface.station
+        || matches!(grant.usage, Usage::Listen)
+        || !client(candidate.profile) && grant.usage != Usage::Initiate
+        || client(candidate.profile) && frame.data && !matches!(grant.usage, Usage::Client(_))
+    {
+        return Err(Error::Radio);
+    }
+    let channel = candidate.bss.channel.ok_or(Error::Bss)?;
+    for (geometry, phy) in required_waveforms(channel, candidate.bss.phy_mode, frame.fixed)? {
+        let requirement = Waveform {
+            interface: grant.interface,
+            station: candidate.record.station,
+            peer: candidate.peer.map(|peer| peer.link),
+            channel: geometry,
+            usage: grant.usage,
+            phy,
+        };
+        let permit = permit(requirement).map_err(|_| Error::Radio)?;
+        if !radio.current(permit)
+            || permit.channel() != geometry
+            || permit.usage() != grant.usage
+            || permit.phy() != phy
+            || permit.limit().is_none()
+        {
+            return Err(Error::Radio);
         }
     }
     Ok(())

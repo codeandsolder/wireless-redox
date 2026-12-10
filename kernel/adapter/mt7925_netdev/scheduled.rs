@@ -180,7 +180,97 @@ pub(crate) fn qualify_client_grant(grant: &rf::Grant, bssid: [u8; 6], permit: Pe
     Ok(())
 }
 
+fn definition(
+    channel: wireless_mt7925::control::ChannelContext,
+    evidence: rf::ChannelDef,
+) -> Result<rf::ChannelDef> {
+    let width = match channel.width {
+        Bandwidth::Mhz20 if evidence.width() == rf::Width::Legacy20 => rf::Width::Legacy20,
+        Bandwidth::Mhz20 => rf::Width::Mhz20,
+        Bandwidth::Mhz40 => rf::Width::Mhz40,
+        Bandwidth::Mhz80 => rf::Width::Mhz80,
+        Bandwidth::Mhz160 => rf::Width::Mhz160,
+        _ => return Err(EINVAL),
+    };
+    rf::ChannelDef::new(
+        channel.control,
+        width,
+        channel.center.frequency_khz().ok_or(EINVAL)?,
+        None,
+        0,
+    )
+    .map_err(rf_errno)
+}
+
 impl Proofs {
+    /// Qualify the entire autonomous firmware fallback envelope using the
+    /// live device's native SKU and the retained installation evidence.
+    /// No arbitrary subset or caller-supplied power snapshot is accepted.
+    #[inline(never)]
+    pub(crate) fn reserve_client<
+        R: rf::PolicyProvider,
+        B: AsRef<[wireless_mt7925::board_policy::PowerRange]>,
+    >(
+        owner: &mut rf::Owner<'_, R>,
+        context: &super::super::mt7925_setup::Context,
+        board: &wireless_mt7925::board_policy::Board<B>,
+        interface: Station,
+        evidence: rf::NetworkEvidence,
+        channel: wireless_mt7925::control::ChannelContext,
+        modes: [u8; 2],
+        now: u64,
+    ) -> Result<(ClientReservation, Arc<Self>, Permit)> {
+        if channel.second.is_some() || definition(channel, evidence.channel)? != evidence.channel {
+            return Err(EINVAL);
+        }
+        let usage = Usage::Client(client(evidence.class));
+        let expires_ms = evidence.expires_ms.min(board.expires_ms());
+        let mut requests = KVVec::new();
+        let mut permits = KVVec::new();
+        let mut primary = None;
+        for (geometry, phy_class) in
+            wireless_mt7925::tx_admission::required_waveforms(channel, modes, None)
+                .map_err(|_| EACCES)?
+        {
+            let def = definition(geometry, evidence.channel)?;
+            let power = board.power(def).ok_or(EACCES)?;
+            let permit = context
+                .permit(geometry, usage, phy_class)
+                .map_err(|_| EACCES)?;
+            if !context.regulatory().current(permit) {
+                return Err(EACCES);
+            }
+            if geometry == channel && primary.is_none() {
+                primary = Some(requests.len());
+            }
+            requests.push(
+                rf::ClientWaveform {
+                    channel: def,
+                    phy: phy(phy_class),
+                    power,
+                    expires_ms,
+                },
+                GFP_KERNEL,
+            )?;
+            permits.push(permit, GFP_KERNEL)?;
+        }
+        // The shared owner fixes tuning geometry with the first grant,
+        // so reserve the full context before any narrower fallback.
+        let primary = primary.ok_or(EACCES)?;
+        requests.swap(0, primary);
+        permits.swap(0, primary);
+        let permit = permits[0];
+        let (receipt, proofs) = Self::reserve_qualified_set(
+            owner,
+            interface,
+            evidence,
+            requests.as_slice(),
+            permits.as_slice(),
+            now,
+        )?;
+        Ok((receipt, proofs, permit))
+    }
+
     /// Reserve all possible waveforms of one original client interface.
     /// Preallocate the receipt, projection and Arc before any grant is
     /// created. Failure is a private transaction: no hardware can observe
@@ -190,7 +280,7 @@ impl Proofs {
     /// passes a current native permit for each actual waveform, not a
     /// fabricated conducted-power ceiling.
     #[inline(never)]
-    pub(crate) fn reserve_client<R: rf::PolicyProvider>(
+    fn reserve_qualified_set<R: rf::PolicyProvider>(
         owner: &mut rf::Owner<'_, R>,
         interface: Station,
         evidence: rf::NetworkEvidence,

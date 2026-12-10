@@ -820,12 +820,18 @@ mod lifecycle_check {
     #[used]
     static PROOFS: fn(
         &mut rf::Owner<'_, rf::Policy<'static>>,
+        &mt7925_setup::Context,
+        &wireless_mt7925::board_policy::Board<&'static [wireless_mt7925::board_policy::PowerRange]>,
         wireless_mt7925::status::Station,
         rf::NetworkEvidence,
-        &[rf::ClientWaveform],
-        &[wireless_mt7925::regulatory::Permit],
+        wireless_mt7925::control::ChannelContext,
+        [u8; 2],
         u64,
-    ) -> Result<(scheduled::ClientReservation, kernel::sync::Arc<Proofs>)> = Proofs::reserve_client;
+    ) -> Result<(
+        scheduled::ClientReservation,
+        kernel::sync::Arc<Proofs>,
+        wireless_mt7925::regulatory::Permit,
+    )> = Proofs::reserve_client;
 
     #[used]
     static SUSPEND: unsafe fn(&mut Live<'_>) -> core::result::Result<(), mt7925_setup::Failure> =
