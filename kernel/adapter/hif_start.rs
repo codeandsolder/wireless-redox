@@ -363,6 +363,17 @@ impl Storage {
     }
 }
 
+// Keep the fallible geometry constructor and its result copy outside
+// the original HIF lock/ownership transfer's stack frame.
+#[inline(never)]
+fn allocate_host_source_stop(
+    initialized: &dp_hw::Initialized,
+) -> Result<KBox<dp_hw::HostSourceStop>> {
+    let storage = KBox::new_uninit(GFP_KERNEL)?;
+    let plan = initialized.host_source_stop().map_err(|_| EINVAL)?;
+    Ok(storage.write(plan))
+}
+
 /// The original armed datapath allocation set is recorded before the
 /// first hardware write, even if initialization fails partway through.
 struct Datapath<P: htc::Protocol> {
@@ -371,6 +382,7 @@ struct Datapath<P: htc::Protocol> {
     umac: Option<ce::UmacInventory>,
     lmac: Option<ce::LmacBindings>,
     runtime: Option<KBox<datapath::Runtime<P>>>,
+    host_stop_taken: bool,
 }
 
 impl<P: htc::Protocol> Datapath<P> {
@@ -381,6 +393,7 @@ impl<P: htc::Protocol> Datapath<P> {
             umac: None,
             lmac: None,
             runtime: None,
+            host_stop_taken: false,
         }
     }
 
@@ -1487,6 +1500,41 @@ impl<P: htc::Protocol> Owner<P> {
         controller.join_delivery()?;
         self.0.state.lock().joined = true;
         Ok(())
+    }
+
+    /// Transfer the single retained stop plan derived from the exact
+    /// initialized UMAC inventory, including initialization that completed
+    /// before runtime/cursor binding. Only the joined recovery owner may
+    /// acquire it. The caller retains the original plan across all failed
+    /// physical operations; it must never rebaseline the source cursors.
+    /// Missing full initialization is not evidence that DMA is absent.
+    #[inline(never)]
+    pub(crate) fn take_host_source_stop(&self) -> Result<KBox<dp_hw::HostSourceStop>> {
+        let mut state = self.0.state.lock();
+        if !state.closed || !state.joined || state.drained || state.released {
+            return Err(EBUSY);
+        }
+        let dp = state.datapath.as_deref_mut().ok_or(ENODEV)?;
+        if dp.host_stop_taken {
+            return Err(EBUSY);
+        }
+        let initialized = match (
+            dp.umac.as_ref(),
+            dp.hardware
+                .as_ref()
+                .and_then(|hardware| hardware.umac.as_ref()),
+        ) {
+            (Some(inventory), None) => inventory.initialized(),
+            (None, Some(initialized)) => initialized,
+            (None, None) => return Err(ENODEV),
+            (Some(_), Some(_)) => return Err(EINVAL),
+        };
+        if initialized.init().boot() != self.boot() {
+            return Err(EINVAL);
+        }
+        let plan = allocate_host_source_stop(initialized)?;
+        dp.host_stop_taken = true;
+        Ok(plan)
     }
 
     pub(super) fn drain<'a>(&'a self, proof: &'a Quiesced) -> Result<Drained<'a, P>> {

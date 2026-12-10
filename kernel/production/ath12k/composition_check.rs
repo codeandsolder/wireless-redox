@@ -40,3 +40,74 @@ static CALLBACKS: fn(
 
 #[used]
 static PERSISTENT: fn(&ReadyGroup) -> Result<Persistent> = Persistent::recover;
+
+// Instantiate the original partially qualified physical stages and HIF
+// owner. These are actual code-generation witnesses, not a Platform
+// implementation or an authorization to issue a quiescence proof.
+use super::{platform_resources::Owner as Resources, remoteproc::UserPd, wave7_dma_fence as fence};
+use wireless_ath12k::{
+    dp_hw::{self, HostSourceStop},
+    firmware_boot::Off,
+};
+
+#[used]
+static SOURCE_STOP: fn(&hif_start::Owner<Protocol>) -> Result<KBox<HostSourceStop>> =
+    hif_start::Owner::take_host_source_stop;
+
+#[used]
+static FENCE_CE: fn(&Resources) -> fence::PoweredCe = fence::PoweredCe::new;
+
+#[used]
+static FENCE_CE_PAIR: fn(
+    &mut fence::PoweredCe,
+    &mut fence::PoweredCe,
+    [&UserPd; 2],
+    [Off; 2],
+) -> Result = fence::PoweredCe::halt_group;
+
+#[used]
+static FENCE_HOST_SOURCES: fn(
+    &mut fence::PoweredCe,
+    &mut fence::PoweredCe,
+    [&UserPd; 2],
+    [&mut HostSourceStop; 2],
+) -> Result = fence::PoweredCe::halt_host_sources_group;
+
+#[used]
+static FENCE_TCL: fn(
+    &mut fence::PoweredCe,
+    &mut fence::PoweredCe,
+    [&UserPd; 2],
+    [&HostSourceStop; 2],
+) -> Result = fence::PoweredCe::halt_tcl_group;
+
+#[used]
+static FENCE_RX: fn(
+    &mut fence::PoweredCe,
+    &mut fence::PoweredCe,
+    [&UserPd; 2],
+    [&HostSourceStop; 2],
+) -> Result = fence::PoweredCe::halt_receive_group;
+
+#[used]
+static FENCE_WBM_MLO: fn(
+    &mut fence::PoweredCe,
+    &mut fence::PoweredCe,
+    [&UserPd; 2],
+    [&HostSourceStop; 2],
+    &mut dp_hw::wbm::admission::Session,
+) -> Result = fence::PoweredCe::close_mlo_admission_group;
+
+#[used]
+static TQM_PREFETCH: fn([&Resources; 2], [&UserPd; 2]) -> Result<[dp_hw::tqm::Observation; 2]> =
+    fence::observe_group_tqm_prefetch;
+
+#[used]
+static REO_ADMISSION: fn(
+    [&Resources; 2],
+    [&UserPd; 2],
+) -> Result<[dp_hw::peer::rxdma::admission::ReoSample; 2]> = fence::observe_group_reo_admission;
+
+#[used]
+static GCC_OBSERVATION: fn(&UserPd, &UserPd) -> Result<fence::Observation<fence::GccRegisters>> =
+    fence::observe;

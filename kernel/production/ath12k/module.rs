@@ -162,6 +162,13 @@ mod tx_skb;
 #[allow(dead_code, reason = "production factory journal identity")]
 #[path = "../../adapter/wave7_dfs_identity.rs"]
 mod wave7_dfs_identity;
+#[allow(
+    dead_code,
+    unused_imports,
+    reason = "qualified physical fence stages awaiting final isolation proof"
+)]
+#[path = "../../adapter/wave7_dma_fence.rs"]
+mod wave7_dma_fence;
 #[allow(dead_code, reason = "production integration in progress")]
 #[path = "../../adapter/wave7_module.rs"]
 mod wave7_module;

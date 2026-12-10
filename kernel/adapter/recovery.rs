@@ -100,6 +100,22 @@ impl<B: Platform, P: htc::Protocol> PoweredMember<'_, B, P> {
         self.service.diagnostic(origin, command)
     }
 
+    /// Transfer the original initialized host-ring stop plan once.
+    /// Partial setup without an initialized witness cannot use this
+    /// stage as evidence of absent DMA. The backend retains the plan
+    /// through every subsequent powered transition and failed attempt.
+    pub(crate) fn take_host_source_stop(
+        &self,
+    ) -> Result<KBox<wireless_ath12k::dp_hw::HostSourceStop>> {
+        let hif = self.physical.hif.ok_or(ENODEV)?;
+        if hif.boot() != self.physical.platform.boot()
+            || !hif.uses_resources(self.physical.resources)
+        {
+            return Err(EINVAL);
+        }
+        hif.take_host_source_stop()
+    }
+
     /// Advance the original WLAN retirement lane, retaining its exact
     /// service and OFF witness across retries. An unstarted WLAN mode
     /// does not prove that earlier firmware memory activity was absent.
