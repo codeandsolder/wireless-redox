@@ -141,8 +141,8 @@ pub struct Member<'a> {
 pub struct Peer {
     /// Current primary link incarnation from the existing committed owner.
     pub primary: Resolved,
-    /// Qualified participating hardware-link bitset.
-    pub participating: u8,
+    /// Qualified non-primary participating hardware-link bitset.
+    pub participating: u16,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -245,14 +245,14 @@ impl Topology {
         }
         let mld = primary.mld.ok_or(Error::Association)?;
         let device = self.device(primary)?;
-        let mut mask = 0u8;
+        let mut mask = 0u16;
         let mut destinations = 0u8;
         let mut error = None;
         registry.visit_live_links(primary.station, |route| {
             let checked = (|| {
                 registry.tx_revision(route.link)?;
                 let route_device = self.device(route)?;
-                let bit = 1u8
+                let bit = 1u16
                     .checked_shl(u32::from(route.spec.hardware_link))
                     .ok_or(Error::Identity)?;
                 if mask & bit != 0 || route.mld != Some(mld) {
@@ -260,7 +260,9 @@ impl Topology {
                 }
                 mask |= bit;
                 if peer.participating & bit != 0 {
-                    if !registry.associated(route.link)? {
+                    // The recovered stock primary-marked link is never
+                    // a WSI contribution, including on the primary chip.
+                    if route.link == primary.link || !registry.associated(route.link)? {
                         return Err(Error::Association);
                     }
                     destinations |= 1 << route_device;

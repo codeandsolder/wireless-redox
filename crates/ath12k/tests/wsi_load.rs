@@ -119,7 +119,7 @@ fn add_peer(
     let address = [2, 1, 0, 0, number, 255];
     let station = checked(registry.create_station(address, Mode::FirmwareMld))?;
     let mut primary: Option<Resolved> = None;
-    let mut participating = 0u8;
+    let mut participating = 0u16;
     for &(device, pdev, hardware) in routes {
         let peer_mac = [2, 2, 0, 0, number, hardware];
         let vif = VifTarget {
@@ -136,7 +136,7 @@ fn add_peer(
             vif,
             address: peer_mac,
         };
-        let peer = u16::from(number) * 8 + u16::from(hardware);
+        let peer = u16::from(number) * 16 + u16::from(hardware);
         let id = checked(registry.create_link(station, spec))?;
         let prepared = checked(registry.prepare_create(id, Kind::Default, &mut [0; 36]))?;
         checked(registry.publication(prepared.ticket()))?.commit();
@@ -197,7 +197,7 @@ fn add_peer(
     let _ = checked(migration::Owner::new(registry, primary))?;
     Ok(Peer {
         primary,
-        participating,
+        participating: participating & !(1 << primary_hw),
     })
 }
 
@@ -517,7 +517,7 @@ fn reconfiguration_primary_migration_and_link_exclusion() -> Test {
         }))?;
         let migrated = Peer {
             primary: new_primary.ok_or("B primary")?,
-            ..peer
+            participating: 0b101,
         };
         checked(owner.block())?;
         checked(owner.block())?;
@@ -560,7 +560,7 @@ fn reconfiguration_primary_migration_and_link_exclusion() -> Test {
             nz(3),
             registry,
             &[Peer {
-                participating: 0b110,
+                participating: 0b100,
                 ..migrated
             }],
         ))?;
@@ -605,7 +605,7 @@ fn invalid_snapshots_are_atomic_and_qualified_against_live_registry() -> Test {
                 nz(2),
                 registry,
                 &[Peer {
-                    participating: 0xff,
+                    participating: u16::MAX,
                     ..peer
                 }]
             ),
@@ -862,6 +862,61 @@ fn sparse_two_chip_and_single_chip_groups_do_not_invent_transit_load() -> Test {
             checked(owner.finish(ticket, Outcome::Submitted))?;
         }
         assert_eq!(owner.submitted_revision(), Some(nz(1)));
+        Ok(())
+    })
+}
+
+#[test]
+fn primary_mark_is_excluded_and_sparse_hardware_link_ids_are_preserved() -> Test {
+    with_registry(|registry| {
+        let single = add_peer(registry, 1, &[(0, 0, 15)], 15)?;
+        let mut owner = make_owner(5)?;
+        checked(owner.observe(nz(1), registry, &[single]))?;
+        assert_eq!(owner.desired(A.boot), Some(ZERO));
+        assert_eq!(
+            owner.observe(
+                nz(2),
+                registry,
+                &[Peer {
+                    participating: 1 << 15,
+                    ..single
+                }]
+            ),
+            Err(Error::Association)
+        );
+        assert_eq!(owner.desired(A.boot), Some(ZERO));
+
+        // A non-primary record on the primary chip counts once, without
+        // any invented transit load. IDs 8 and 15 are real registry links.
+        let same_chip = add_peer(registry, 2, &[(1, 0, 15), (1, 1, 8)], 15)?;
+        checked(owner.observe(nz(2), registry, &[single, same_chip]))?;
+        assert_eq!(
+            owner.desired(B.boot),
+            Some(Load {
+                ingress: 0,
+                egress: 1
+            })
+        );
+
+        // A distant hardware link in the upper half of the 16-bit space
+        // contributes to the intermediate chip regardless of its ID.
+        let far = add_peer(registry, 3, &[(0, 0, 0), (2, 0, 15)], 0)?;
+        checked(owner.observe(nz(3), registry, &[single, same_chip, far]))?;
+        assert_eq!(
+            owner.desired(A.boot),
+            Some(Load {
+                ingress: 0,
+                egress: 1
+            })
+        );
+        assert_eq!(
+            owner.desired(B.boot),
+            Some(Load {
+                ingress: 1,
+                egress: 1
+            })
+        );
+        assert_eq!(owner.desired(C.boot), Some(ZERO));
         Ok(())
     })
 }
