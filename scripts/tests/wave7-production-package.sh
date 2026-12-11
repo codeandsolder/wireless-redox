@@ -4,17 +4,25 @@
 # the actual Wave7 boot parser. These are negative/contract tests, never a
 # substitute for a concrete built production APK or physical acceptance.
 set -euo pipefail
-if (( $# != 7 )); then
+providers_only=0
+if [[ ${1:-} == --providers-only && $# == 4 ]]; then
+    providers_only=1
+    kernel_config=$(realpath -e "$2")
+    provider_root=$(realpath -e "$3")
+    test_scratch=$(realpath -e "$4")
+elif (( $# == 7 )); then
+    test_config=$(realpath -e "$1")
+    native_config=$(realpath -e "$2")
+    boot_script=$(realpath -e "$3")
+    fixture_metadata=$(realpath -e "$4")
+    kernel_config=$(realpath -e "$5")
+    provider_root=$(realpath -e "$6")
+    test_scratch=$(realpath -e "$7")
+else
     echo "usage: $0 RESOLVED_DIAGNOSTIC_CONFIG RESOLVED_NATIVE_CONFIG BOOT_SCRIPT REAL_DIAGNOSTIC_APK_ADBDUMP KERNEL_CONFIG REAL_PROVIDER_IMAGE_ROOT SCRATCH" >&2
+    echo "       $0 --providers-only KERNEL_CONFIG REAL_PROVIDER_IMAGE_ROOT SCRATCH" >&2
     exit 2
 fi
-test_config=$(realpath -e "$1")
-native_config=$(realpath -e "$2")
-boot_script=$(realpath -e "$3")
-fixture_metadata=$(realpath -e "$4")
-kernel_config=$(realpath -e "$5")
-provider_root=$(realpath -e "$6")
-test_scratch=$(realpath -e "$7")
 # shellcheck source=scripts/wave7-production-package.sh
 source "$(dirname "$(realpath "$0")")/../wave7-production-package.sh"
 work=$(mktemp -d "$test_scratch/native-wave7-contract.XXXXXXXX")
@@ -39,6 +47,59 @@ reject() {
     fi
     count=$((count+1))
 }
+test_dynamic_providers() {
+    # Actual target modules and actual stock autoload lists exercise dynamic
+    # provider availability. No fake ELF or mocked modinfo.
+    providers="$work/providers"
+    mkdir -p "$providers/etc" "$providers/lib"
+    cp -a "$provider_root/lib/modules" "$providers/lib/"
+    cp -a "$provider_root/etc/modules.d" "$provider_root/etc/modules-boot.d" "$providers/etc/"
+    mapfile -t releases < <(find "$providers/lib/modules" -mindepth 1 -maxdepth 1 -type d)
+    test "${#releases[@]}" -eq 1
+    release=${releases[0]##*/}
+    moddir="$providers/lib/modules/$release"
+    pass check_dynamic_providers "$kernel_config" "$providers" "$release"
+    for feature in QRTR QRTR_SMD QRTR_MHI MHI_BUS CRYPTO_CMAC QCOM_PPE; do
+        sed "/^CONFIG_$feature=[ym]$/d" "$kernel_config" > "$work/bad.kernel"
+        reject "missing $feature" check_dynamic_providers "$work/bad.kernel" "$providers" "$release"
+    done
+    for name in qrtr qrtr-smd qrtr-mhi mhi cmac qcom-ppe; do
+        mv "$moddir/$name.ko" "$work/saved.ko"
+        reject "missing $name module" check_dynamic_providers "$kernel_config" "$providers" "$release"
+        ln -s "$work/saved.ko" "$moddir/$name.ko"
+        reject "symlink $name module" check_dynamic_providers "$kernel_config" "$providers" "$release"
+        rm "$moddir/$name.ko"
+        mv "$work/saved.ko" "$moddir/$name.ko"
+    done
+    mv "$moddir/qrtr-mhi.ko" "$work/saved.ko"
+    cp "$moddir/qrtr-smd.ko" "$moddir/qrtr-mhi.ko"
+    reject wrong-provider check_dynamic_providers "$kernel_config" "$providers" "$release"
+    rm "$moddir/qrtr-mhi.ko"
+    mv "$work/saved.ko" "$moddir/qrtr-mhi.ko"
+    mv "$providers/etc/modules.d/qrtr-mhi" "$work/saved.autoload"
+    reject absent-transport-autoload check_dynamic_providers "$kernel_config" "$providers" "$release"
+    # A built-in transport needs no module or autoload path.
+    sed 's/^CONFIG_QRTR_MHI=m$/CONFIG_QRTR_MHI=y/' "$kernel_config" > "$work/builtin.kernel"
+    mv "$moddir/qrtr-mhi.ko" "$work/saved.ko"
+    pass check_dynamic_providers "$work/builtin.kernel" "$providers" "$release"
+    mv "$work/saved.ko" "$moddir/qrtr-mhi.ko"
+    mv "$work/saved.autoload" "$providers/etc/modules.d/qrtr-mhi"
+    # PPE has no wireless protocol alias, but the normal Ethernet
+    # module autoload must survive the package/image selection.
+    mv "$providers/etc/modules.d/qcom-ppe" "$work/saved.autoload"
+    reject absent-wired-autoload check_dynamic_providers "$kernel_config" "$providers" "$release"
+    mv "$work/saved.autoload" "$providers/etc/modules.d/qcom-ppe"
+    mv "$moddir/qcom-ppe.ko" "$work/saved.ko"
+    cp "$moddir/qrtr.ko" "$moddir/qcom-ppe.ko"
+    reject wrong-wired-provider check_dynamic_providers "$kernel_config" "$providers" "$release"
+    rm "$moddir/qcom-ppe.ko"
+    mv "$work/saved.ko" "$moddir/qcom-ppe.ko"
+}
+if (( providers_only )); then
+    test_dynamic_providers
+    printf 'Wave7 dynamic provider acceptance contract: %d checks passed\n' "$count"
+    exit 0
+fi
 pkg=kmod-wireless-redox-ath12k
 module=wireless_ath12k_native
 
@@ -61,7 +122,7 @@ done
 sed 's|^CONFIG_EXTERNAL_CPIO=.*|CONFIG_EXTERNAL_CPIO="/tmp/unrelated.cpio"|' "$work/native.config" > "$work/bad.config"
 reject external-initramfs selected_profile "$work/bad.config" "$pkg"
 for required in "$pkg" iw wifi-scripts wireless-regdb wireless-dfs-store wpad-basic-mbedtls hostapd-common \
-    ucode-mod-nl80211 ucode-mod-rtnl ucode-mod-ubus kmod-qrtr kmod-qrtr-smd kmod-qrtr-mhi kmod-mhi-bus kmod-crypto-cmac; do
+    ucode-mod-nl80211 ucode-mod-rtnl ucode-mod-ubus kmod-qrtr kmod-qrtr-smd kmod-qrtr-mhi kmod-mhi-bus kmod-crypto-cmac kmod-qcom-ppe; do
     sed "/^CONFIG_PACKAGE_$required=y$/d" "$work/native.config" > "$work/bad.config"
     reject "missing $required" selected_profile "$work/bad.config" "$pkg"
 done
@@ -97,42 +158,7 @@ done
 sed '/^CONFIG_CRYPTO_CMAC=[ym]$/d' "$kernel_config" > "$work/bad.kernel"
 reject missing-cmac check_kernel_crypto "$work/bad.kernel"
 
-# Actual target modules and actual stock autoload lists exercise dynamic
-# provider availability. No fake ELF or mocked modinfo.
-providers="$work/providers"
-mkdir -p "$providers/etc" "$providers/lib"
-cp -a "$provider_root/lib/modules" "$providers/lib/"
-cp -a "$provider_root/etc/modules.d" "$provider_root/etc/modules-boot.d" "$providers/etc/"
-mapfile -t releases < <(find "$providers/lib/modules" -mindepth 1 -maxdepth 1 -type d)
-test "${#releases[@]}" -eq 1
-release=${releases[0]##*/}
-moddir="$providers/lib/modules/$release"
-pass check_dynamic_providers "$kernel_config" "$providers" "$release"
-for feature in QRTR QRTR_SMD QRTR_MHI MHI_BUS CRYPTO_CMAC; do
-    sed "/^CONFIG_$feature=[ym]$/d" "$kernel_config" > "$work/bad.kernel"
-    reject "missing $feature" check_dynamic_providers "$work/bad.kernel" "$providers" "$release"
-done
-for name in qrtr qrtr-smd qrtr-mhi mhi cmac; do
-    mv "$moddir/$name.ko" "$work/saved.ko"
-    reject "missing $name module" check_dynamic_providers "$kernel_config" "$providers" "$release"
-    ln -s "$work/saved.ko" "$moddir/$name.ko"
-    reject "symlink $name module" check_dynamic_providers "$kernel_config" "$providers" "$release"
-    rm "$moddir/$name.ko"
-    mv "$work/saved.ko" "$moddir/$name.ko"
-done
-mv "$moddir/qrtr-mhi.ko" "$work/saved.ko"
-cp "$moddir/qrtr-smd.ko" "$moddir/qrtr-mhi.ko"
-reject wrong-provider check_dynamic_providers "$kernel_config" "$providers" "$release"
-rm "$moddir/qrtr-mhi.ko"
-mv "$work/saved.ko" "$moddir/qrtr-mhi.ko"
-mv "$providers/etc/modules.d/qrtr-mhi" "$work/saved.autoload"
-reject absent-transport-autoload check_dynamic_providers "$kernel_config" "$providers" "$release"
-# A built-in transport needs no module or autoload path.
-sed 's/^CONFIG_QRTR_MHI=m$/CONFIG_QRTR_MHI=y/' "$kernel_config" > "$work/builtin.kernel"
-mv "$moddir/qrtr-mhi.ko" "$work/saved.ko"
-pass check_dynamic_providers "$work/builtin.kernel" "$providers" "$release"
-mv "$work/saved.ko" "$moddir/qrtr-mhi.ko"
-mv "$work/saved.autoload" "$providers/etc/modules.d/qrtr-mhi"
+test_dynamic_providers
 
 # The board parser is authoritative; exercise malformed marker ownership
 # and conflicting module autoload against that real script.

@@ -81,6 +81,7 @@ check_source_archive "$repo" "$tree" "$archive" "$revision" "$work" \
 "$tree/scripts/wave7/host/check-native-coldboot-kernel.sh" "$kernel/.config"
 check_kernel_frame_gate "$kernel/.config"
 check_kernel_crypto "$kernel/.config"
+rg -Fxq CONFIG_PACKAGE_kmod-qcom-ppe=y "$config" || fail 'missing wired PPE image package'
 check_dynamic_providers "$kernel/.config" "$root" "$release"
 "$tree/scripts/wave7/host/check-native-regdb-kernel.sh" "$kernel"
 "$tree/scripts/wave7/host/verify-wave7-coldboot-fit.sh" "$fit" "$base/vmlinux-initramfs" \

@@ -435,7 +435,7 @@ selected_profile() {
         fail 'managed compiler wrapper required'
     for pkg in "$package" iw wifi-scripts wireless-regdb wireless-dfs-store wpad-basic-mbedtls hostapd-common \
         ucode-mod-nl80211 ucode-mod-rtnl ucode-mod-ubus kmod-qrtr kmod-qrtr-smd \
-        kmod-qrtr-mhi kmod-mhi-bus kmod-crypto-cmac; do
+        kmod-qrtr-mhi kmod-mhi-bus kmod-crypto-cmac kmod-qcom-ppe; do
         rg -Fxq "CONFIG_PACKAGE_$pkg=y" "$config" || fail "missing built-in image package $pkg"
     done
     reject_match '^CONFIG_PACKAGE_kmod-(ath12k|ath|mac80211|cfg80211|qcom-qmi-helpers|wireless-redox-qualification|wireless-redox-ath12k-coldboot)=[ym]$' "$config"
@@ -499,6 +499,10 @@ check_dynamic_providers() {
     check_dynamic_provider "$config" "$root" "$release" QRTR_SMD qrtr-smd.ko rpmsg:IPCRTR yes || return 1
     check_dynamic_provider "$config" "$root" "$release" QRTR_MHI qrtr-mhi.ko mhi:IPCR yes || return 1
     check_dynamic_provider "$config" "$root" "$release" MHI_BUS mhi.ko '' yes || return 1
+    # Wired management is an independent prerequisite of both Wave7
+    # images. A closed wireless import graph cannot prove Ethernet
+    # controller availability or its normal boot-time module load.
+    check_dynamic_provider "$config" "$root" "$release" QCOM_PPE qcom-ppe.ko '' yes || return 1
     # The crypto API can request CMAC on demand, so its real alias is
     # sufficient; an autoload entry is not a necessary restriction.
     check_dynamic_provider "$config" "$root" "$release" CRYPTO_CMAC cmac.ko crypto-cmac no
@@ -872,7 +876,7 @@ main() (
     rg -q 'Machine:[[:space:]]+AArch64' "$work/dfs.elf"
     for pkg in iw wifi-scripts wireless-regdb wpad-basic-mbedtls hostapd-common \
         ucode-mod-nl80211 ucode-mod-rtnl ucode-mod-ubus kmod-qrtr kmod-qrtr-smd \
-        kmod-qrtr-mhi kmod-mhi-bus kmod-crypto-cmac; do
+        kmod-qrtr-mhi kmod-mhi-bus kmod-crypto-cmac kmod-qcom-ppe; do
         installed_pkg "$pkg" || fail "image missing $pkg"
     done
     for pkg in kmod-ath12k kmod-ath kmod-cfg80211 kmod-mac80211 \
