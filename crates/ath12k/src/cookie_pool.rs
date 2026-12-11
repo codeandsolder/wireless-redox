@@ -469,6 +469,10 @@ impl<T, S: Storage<T>> Pool<T, S> {
         }
         let index = self.index(cookie)?;
         self.retired = true;
+        Ok(self.take_slot(index))
+    }
+
+    fn take_slot(&mut self, index: usize) -> Option<T> {
         let state = replace(
             &mut self.slots.as_mut()[index].state,
             State::Free { next: None },
@@ -478,11 +482,11 @@ impl<T, S: Storage<T>> Pool<T, S> {
             State::Published { owner, .. } => ManuallyDrop::into_inner(owner),
             State::Free { .. } => {
                 self.slots.as_mut()[index].state = state;
-                return Ok(None);
+                return None;
             }
         };
         self.append_free(index);
-        Ok(Some(owner))
+        Some(owner)
     }
 
     /// Drain the complete pool after the producer group has quiesced.
@@ -495,12 +499,31 @@ impl<T, S: Storage<T>> Pool<T, S> {
             return Err(Error::WrongBoot);
         }
         self.retired = true;
+        self.drain_slots(&mut retire);
+        Ok(())
+    }
+
+    /// Drain an exclusive subengine's dedicated pool after its complete
+    /// producer and completion fence, without retiring the surrounding
+    /// WLAN boot. Only the original scoped engine owner may call this.
+    /// No later wire completion from the old instance may be possible.
+    pub(crate) fn drain_after_exclusive_fence(
+        &mut self,
+        mut retire: impl FnMut(T),
+    ) -> Result<(), Error> {
+        if self.retired {
+            return Err(Error::Inactive);
+        }
+        self.drain_slots(&mut retire);
+        Ok(())
+    }
+
+    fn drain_slots(&mut self, retire: &mut impl FnMut(T)) {
         for index in 0..self.slots.as_ref().len() {
-            if let Some(owner) = self.drain_quiesced(proof, self.cookie(index)?)? {
+            if let Some(owner) = self.take_slot(index) {
                 retire(owner);
             }
         }
-        Ok(())
     }
 }
 

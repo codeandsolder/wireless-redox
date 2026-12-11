@@ -74,6 +74,18 @@ impl Member {
     }
 }
 
+/// A dedicated PPE TX page reservation admitted before group publication.
+///
+/// The platform chooses capacity from its qualified EDMA/WLAN inventory.
+/// Do not construct this request after any group pointer table is exposed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PpeReservation {
+    /// Original WLAN device boot.
+    pub boot: BootIdentity,
+    /// Number of complete secondary tables for the dedicated pool.
+    pub pages: NonZeroU16,
+}
+
 /// Validated local TX and group RX pointer-table layout for one device.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DeviceLayout {
@@ -81,8 +93,10 @@ pub struct DeviceLayout {
     pub boot: BootIdentity,
     /// Memory profile used to derive table geometry.
     pub profile: MemoryProfile,
-    /// Device-local transmit pool layout.
+    /// Device-local ordinary TCL transmit pools.
     pub tx: Layout,
+    /// Dedicated local PPE TX pool, if reserved before publication.
+    pub ppe_tx: Option<Layout>,
     /// Group-disjoint receive pool layout.
     pub rx: Layout,
     tx_pages: u16,
@@ -103,7 +117,19 @@ impl DeviceLayout {
         index >= self.tx_pages && index < self.pages()
     }
 
-    /// Number of device-local transmit secondary tables.
+    /// Whether this local allocation index is reserved for PPE TX.
+    #[must_use]
+    pub const fn is_ppe_tx(self, index: u16) -> bool {
+        let Some(ppe) = self.ppe_tx else {
+            return false;
+        };
+        let Ok(first) = ppe.first_page(0) else {
+            return false;
+        };
+        index >= first && index < self.tx_pages
+    }
+
+    /// Number of device-local transmit secondary tables, including PPE.
     #[must_use = "split the immutable TX and RX conversion directories"]
     pub const fn tx_pages(self) -> u16 {
         self.tx_pages
@@ -134,47 +160,97 @@ pub struct GroupLayout {
 }
 
 impl GroupLayout {
+    /// Construct the ordinary datapath layout without a PPE reservation.
+    ///
     /// # Errors
-    /// Rejects an empty or oversized group, repeated physical devices,
-    /// or a layout exceeding the reference 1024-entry PPT limit.
+    /// Invalid physical group or primary-table capacity.
     pub fn new(members: &[Member]) -> Result<Self, Error> {
+        Self::with_ppe(members, &[])
+    }
+
+    /// Construct the complete group with optional dedicated PPE pools.
+    ///
+    /// Preserve the ordinary local TX cookie ranges. Each PPE range
+    /// follows its own device's ordinary TX pools, and the common RX
+    /// namespace follows the largest combined local TX prefix. As with
+    /// ordinary TX, PPE pages are mapped only in their local WLAN device.
+    /// No later addition to a published group is possible.
+    ///
+    /// # Errors
+    /// Rejects invalid inventory, foreign or duplicate PPE reservations,
+    /// or a layout exceeding the physical primary-table capacity.
+    pub fn with_ppe(members: &[Member], reservations: &[PpeReservation]) -> Result<Self, Error> {
         if members.is_empty() || members.len() > MAX_CHIPS {
             return Err(Error::Count);
         }
-        let mut rx_first = members
-            .iter()
-            .map(|member| member.tx_pages())
-            .max()
-            .ok_or(Error::Count)?;
-        let mut layouts = [None; MAX_CHIPS];
-        for (index, member) in members.iter().copied().enumerate() {
+        let mut ppe_pages = [None; MAX_CHIPS];
+        for reservation in reservations {
+            let index = members
+                .iter()
+                .position(|member| member.boot == reservation.boot)
+                .ok_or(Error::WrongBoot)?;
+            if ppe_pages[index].replace(reservation.pages).is_some() {
+                return Err(Error::Layout);
+            }
+        }
+        let mut tx_prefix = 0;
+        for (index, member) in members.iter().enumerate() {
             if members[..index]
                 .iter()
                 .any(|other| other.boot.device == member.boot.device)
             {
                 return Err(Error::DuplicateDevice);
             }
+            let pages = Self::local_tx_pages(*member, ppe_pages[index])?;
+            tx_prefix = tx_prefix.max(pages);
+        }
+        let rx_total: u32 = members
+            .iter()
+            .map(|member| u32::from(member.rx_pages().get()))
+            .sum();
+        if u32::from(tx_prefix) + rx_total > u32::from(PPT_ENTRIES) {
+            return Err(Error::Layout);
+        }
+
+        let mut rx_first = tx_prefix;
+        let mut layouts = [None; MAX_CHIPS];
+        for (index, member) in members.iter().copied().enumerate() {
             let tx = Layout::new(0, member.tx_per_pool(), TX_POOLS).map_err(|_| Error::Layout)?;
+            let ppe_tx = ppe_pages[index]
+                .map(|pages| {
+                    Layout::new(member.tx_pages(), pages, NonZeroU16::MIN)
+                        .map_err(|_| Error::Layout)
+                })
+                .transpose()?;
             let rx = Layout::new(rx_first, member.rx_pages(), NonZeroU16::MIN)
                 .map_err(|_| Error::Layout)?;
             layouts[index] = Some(DeviceLayout {
                 boot: member.boot,
                 profile: member.profile,
                 tx,
+                ppe_tx,
                 rx,
-                tx_pages: member.tx_pages(),
+                tx_pages: Self::local_tx_pages(member, ppe_pages[index])?,
                 rx_first,
                 rx_pages: member.rx_pages().get(),
             });
             rx_first += member.rx_pages().get();
         }
-        if rx_first > PPT_ENTRIES {
-            return Err(Error::Layout);
-        }
         Ok(Self {
             members: layouts,
             count: members.len(),
         })
+    }
+
+    fn local_tx_pages(member: Member, ppe: Option<NonZeroU16>) -> Result<u16, Error> {
+        let pages = member
+            .tx_pages()
+            .checked_add(ppe.map_or(0, NonZeroU16::get))
+            .ok_or(Error::Layout)?;
+        if pages > PPT_ENTRIES {
+            return Err(Error::Layout);
+        }
+        Ok(pages)
     }
 
     /// Assign distinct numeric identities to every descriptor across the
@@ -376,7 +452,7 @@ impl Page {
 pub struct Table<'a> {
     /// CMEM aperture that receives the primary-table programming.
     pub cmem: Cmem,
-    /// Local TX pages first, followed by this member's RX pages.
+    /// Local ordinary TX and PPE pages first, followed by this member's RX pages.
     pub pages: &'a [Page],
 }
 
