@@ -389,6 +389,29 @@ impl Owner {
         if transaction.state != WorkState::Pending {
             return Err(WorkError::Route(Error::State));
         }
+        // Preserve the original BAR selectors across the bounded work
+        // unit, including its ownership guards. The scope restores them
+        // before any result escapes or the IRQ-save lock can be released.
+        let result = registers
+            .scoped(|registers| self.advance_scoped(registers, session, transaction, units, delay));
+        if registers.is_faulted() {
+            self.faulted = true;
+            transaction.state = WorkState::Done;
+            if let Some(active) = self.active.as_mut() {
+                active.coefficients = None;
+            }
+        }
+        result
+    }
+
+    fn advance_scoped<B: mmio::Io>(
+        &mut self,
+        registers: &mut Registers<B>,
+        session: NonZeroU64,
+        transaction: &mut Transaction,
+        units: NonZeroU32,
+        delay: impl FnMut(u32),
+    ) -> Result<ReportProgress, WorkError<B::Error>> {
         let mut io = self
             .engine(registers, session, transaction.owner, delay)
             .map_err(WorkError::Route)?;
@@ -721,6 +744,12 @@ pub enum WorkError<E> {
     Cancel(EngineFault<Error<E>>),
     /// Exact report retirement failed.
     Retire(RetirementError<Error<E>>),
+}
+
+impl<E> From<mmio::Error<E>> for WorkError<E> {
+    fn from(error: mmio::Error<E>) -> Self {
+        Self::Route(Error::Register(error))
+    }
 }
 
 /// Borrow of the original owned report under exclusive register access.

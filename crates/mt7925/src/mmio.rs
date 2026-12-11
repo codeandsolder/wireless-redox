@@ -209,6 +209,8 @@ pub enum Error<E> {
     Mapping(MappingError),
     /// Previous remap restoration failed; recovery is required.
     Faulted,
+    /// A bounded mapping scope already owns the selectors.
+    ScopeActive,
     /// Bus access failed during selector setup or the target operation.
     Io(E),
     /// Selector readback does not match the requested mapping.
@@ -231,12 +233,98 @@ pub enum Error<E> {
     ValueOutsideMask,
 }
 
-/// Exclusive register owner that restores dynamic remaps after each access.
+#[derive(Debug, Default)]
+struct Selector {
+    original: Option<u32>,
+    selected: Option<u32>,
+    dirty: bool,
+}
+
+impl Selector {
+    fn save<B: Io>(&mut self, io: &mut B, offset: u32) -> Result<u32, Error<B::Error>> {
+        if let Some(value) = self.original {
+            return Ok(value);
+        }
+        let value = io.read32(offset).map_err(Error::Io)?;
+        self.original = Some(value);
+        Ok(value)
+    }
+
+    fn select<B: Io>(
+        &mut self,
+        io: &mut B,
+        offset: u32,
+        value: u32,
+        mask: u32,
+    ) -> Result<(), Error<B::Error>> {
+        if self.selected == Some(value) {
+            return Ok(());
+        }
+        // An unsuccessful write can have reached the device. Retain the
+        // original and invalidate the selection before attempting it.
+        self.dirty = true;
+        self.selected = None;
+        io.write32(offset, value).map_err(Error::Io)?;
+        let observed = io.read32(offset).map_err(Error::Io)?;
+        if observed & mask != value & mask {
+            return Err(Error::SelectMismatch {
+                expected: value & mask,
+                observed: observed & mask,
+            });
+        }
+        self.selected = Some(value);
+        Ok(())
+    }
+
+    fn restoration(&self) -> Option<u32> {
+        self.original.filter(|_| self.dirty)
+    }
+}
+
+#[derive(Debug, Default)]
+struct Scope {
+    l1: Selector,
+    l2: Selector,
+}
+
+impl Scope {
+    fn offset<B: Io>(&mut self, io: &mut B, mapping: Mapping) -> Result<u32, Error<B::Error>> {
+        let (selector, offset, l2) = match mapping {
+            Mapping::Direct(offset) => return Ok(offset),
+            Mapping::Level1 { selector, offset } => (selector, offset, None),
+            Mapping::Level2 { address } => (L2_L1_VALUE, APERTURE, Some(address)),
+        };
+        let original = self.l1.save(io, L1_SELECTOR)?;
+        if l2.is_some() {
+            self.l2.save(io, L2_SELECTOR)?;
+        }
+        self.l1
+            .select(io, L1_SELECTOR, (original & !L1_MASK) | selector, L1_MASK)?;
+        if let Some(address) = l2 {
+            self.l2.select(io, L2_SELECTOR, address, u32::MAX)?;
+        }
+        Ok(offset)
+    }
+}
+
+// On hosted unwinding, restore the selectors as well. If restoration
+// itself fails, Registers retains its sticky physical fault.
+struct RestoreScope<'a, B: Io>(&'a mut Registers<B>);
+
+impl<B: Io> Drop for RestoreScope<'_, B> {
+    fn drop(&mut self) {
+        let _ = self.0.finish_scope();
+    }
+}
+
+/// Exclusive register owner; dynamic remaps restore after each ordinary
+/// access or at the end of one explicitly bounded scope.
 #[derive(Debug)]
 pub struct Registers<B> {
     io: B,
     bar_bytes: u64,
     faulted: bool,
+    scope: Option<Scope>,
 }
 
 impl<B: Io> Registers<B> {
@@ -247,6 +335,7 @@ impl<B: Io> Registers<B> {
             io,
             bar_bytes,
             faulted: false,
+            scope: None,
         }
     }
 
@@ -316,6 +405,43 @@ impl<B: Io> Registers<B> {
         result
     }
 
+    fn finish_scope(&mut self) -> Result<(), Error<B::Error>> {
+        let Some(scope) = self.scope.take() else {
+            return Ok(());
+        };
+        if let Some(l1) = scope.l1.restoration() {
+            self.restore(l1, scope.l2.restoration())?;
+        }
+        Ok(())
+    }
+
+    /// Retain the verified dynamic mappings only during one bounded,
+    /// exclusively serialized operation. Direct registers remain available;
+    /// every changed selector is verified before accessing its aperture.
+    /// Restore the exact original selectors on success or error, and
+    /// override an operation result with any restoration failure. No lock
+    /// or device ownership may be released inside the operation.
+    ///
+    /// # Errors
+    /// A nested scope, previously faulted owner, operation error or
+    /// failed restoration. Restoration failure requires device recovery.
+    pub fn scoped<R, E: From<Error<B::Error>>>(
+        &mut self,
+        operation: impl FnOnce(&mut Self) -> Result<R, E>,
+    ) -> Result<R, E> {
+        if self.faulted {
+            return Err(Error::Faulted.into());
+        }
+        if self.scope.is_some() {
+            return Err(Error::ScopeActive.into());
+        }
+        self.scope = Some(Scope::default());
+        let scope = RestoreScope(self);
+        let result = operation(scope.0);
+        scope.0.finish_scope().map_err(E::from)?;
+        result
+    }
+
     fn access<R>(
         &mut self,
         address: Address,
@@ -325,6 +451,10 @@ impl<B: Io> Registers<B> {
             return Err(Error::Faulted);
         }
         let mapping = map(address, self.bar_bytes).map_err(Error::Mapping)?;
+        if let Some(scope) = &mut self.scope {
+            let offset = scope.offset(&mut self.io, mapping)?;
+            return operation(&mut self.io, offset).map_err(Error::Io);
+        }
         let (selector, offset, l2) = match mapping {
             Mapping::Direct(offset) => return operation(&mut self.io, offset).map_err(Error::Io),
             Mapping::Level1 { selector, offset } => (selector, offset, None),
