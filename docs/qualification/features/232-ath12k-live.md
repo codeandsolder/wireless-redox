@@ -172,3 +172,24 @@ Final fixture-only refactor `45f25c76` passed strict all-target ath12k
 Clippy (including mandatory must-use/allow reasons) and the combined
 focused suite: 20/20 broadcast TTLM and 122/122 CE owner tests.
 Production ARM64 inputs are unchanged from 1552be43.
+
+### Serial validator merge recovery
+
+Recovered queue 000000247 and reconciled the typed CE submission and
+native service paths with manual UL-OFDMA and PMLO changes on main
+`ab80e4f8`. Exact source `cce45388` builds against ARM64 Linux 6.18.64
+using managed sccache, with all 2960 emitted frames within 2048 B:
+
+| Object | Frames | Maximum bytes |
+|---|---:|---:|
+| ath12k_adapter_check.o | 1313 | 2032 |
+| wireless_ath12k.o | 894 | 1856 |
+| wireless_mac80211.o | 452 | 1744 |
+| wireless_cfg80211.o | 232 | 1456 |
+| wireless_ieee80211.o | 69 | 544 |
+
+The shared typed CE submission frame is 1152 B; TTLM controller
+arm/prepare/publish/cancel are 96/784/672/384 B respectively.
+
+- wireless_ath12k.o: `463c3ce7b94bfe768093c3a3fb607294f07024ef608e6ceee8f07ab54c07117d`
+- ath12k_adapter_check.o: `9cf5db41d6f5a9cdd1fe6eb24602025f4809fddbb27ed7323182b073d2290fd1`
