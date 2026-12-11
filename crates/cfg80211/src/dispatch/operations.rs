@@ -935,28 +935,7 @@ fn interface_operation<'a, P: ProfileSource>(
         u::NL80211_CMD_FRAME_WAIT_CANCEL => {
             Operation::CancelFrame(t, required(attrs.u64(u::NL80211_ATTR_COOKIE)?)?)
         }
-        u::NL80211_CMD_CONTROL_PORT_FRAME => {
-            if !limits.features.contains(super::Qualified::CONTROL_PORT_NL) {
-                return Err(Error::UNSUPPORTED);
-            }
-            let frame = ControlFrame {
-                destination: required(attrs.mac(u::NL80211_ATTR_MAC)?)?,
-                protocol: required(attrs.u16(u::NL80211_ATTR_CONTROL_PORT_ETHERTYPE)?)?,
-                payload: required(attrs.bytes(u::NL80211_ATTR_FRAME))?,
-                no_encrypt: attrs.flag(u::NL80211_ATTR_CONTROL_PORT_NO_ENCRYPT),
-                link: link_number(attrs)?,
-                status: !attrs.flag(u::NL80211_ATTR_DONT_WAIT_FOR_ACK),
-            };
-            let state = policy.interface_state(t.id());
-            match t.interface.spec.role {
-                Role::Ap | Role::P2pGo | Role::Mesh => (),
-                Role::Adhoc if state.ibss_joined => (),
-                Role::Station | Role::P2pClient if state.connected => (),
-                Role::Station | Role::P2pClient | Role::Adhoc => return Err(Error::NOT_CONNECTED),
-                _ => return Err(Error::UNSUPPORTED),
-            }
-            Operation::ControlPort(t, frame)
-        }
+        u::NL80211_CMD_CONTROL_PORT_FRAME => control_port_operation(policy, attrs, t, limits)?,
         u::NL80211_CMD_GET_POWER_SAVE => Operation::GetPowerSave(t),
         u::NL80211_CMD_SET_POWER_SAVE => Operation::SetPowerSave(
             t,
@@ -969,6 +948,34 @@ fn interface_operation<'a, P: ProfileSource>(
         _ => return Err(Error::UNSUPPORTED),
     };
     Ok(operation)
+}
+
+fn control_port_operation<'a>(
+    policy: &impl Policy,
+    attrs: &Request<'a, '_>,
+    t: Target,
+    limits: Limits<'_>,
+) -> Result<Operation<'a>> {
+    if !limits.features.contains(super::Qualified::CONTROL_PORT_NL) {
+        return Err(Error::UNSUPPORTED);
+    }
+    let frame = ControlFrame {
+        destination: required(attrs.mac(u::NL80211_ATTR_MAC)?)?,
+        protocol: required(attrs.u16(u::NL80211_ATTR_CONTROL_PORT_ETHERTYPE)?)?,
+        payload: required(attrs.bytes(u::NL80211_ATTR_FRAME))?,
+        no_encrypt: attrs.flag(u::NL80211_ATTR_CONTROL_PORT_NO_ENCRYPT),
+        link: link_number(attrs)?,
+        status: !attrs.flag(u::NL80211_ATTR_DONT_WAIT_FOR_ACK),
+    };
+    let state = policy.interface_state(t.id());
+    match t.interface.spec.role {
+        Role::Ap | Role::P2pGo | Role::Mesh => (),
+        Role::Adhoc if state.ibss_joined => (),
+        Role::Station | Role::P2pClient if state.connected => (),
+        Role::Station | Role::P2pClient | Role::Adhoc => return Err(Error::NOT_CONNECTED),
+        _ => return Err(Error::UNSUPPORTED),
+    }
+    Ok(Operation::ControlPort(t, frame))
 }
 
 #[inline(never)]
