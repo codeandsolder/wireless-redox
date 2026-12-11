@@ -7,6 +7,8 @@
 //! consumes credits, cancellation returns them. DMA completion alone never
 //! returns HTC credits. A new boot identity requires actual device quiescence.
 
+mod ppe_route;
+
 use crate::{
     dp_lmac,
     htc::{self, ConnectRequest, ConnectResponse, Endpoint, Header, Ready, Service, Trailer},
@@ -65,6 +67,8 @@ pub enum Error {
     Vdev(vdev::Error),
     /// Peer lifecycle validation failed.
     Peer(peer::Error),
+    /// Original PPE port/peer route authorization was rejected.
+    PpeRoute(crate::ppe_direct_switch::Error),
     /// Per-peer link policy admission or publication failed.
     PeerLinkPriority(crate::peer_link_priority::Error),
     /// Peer mapping observation has an invalid wire schema.
@@ -578,6 +582,8 @@ pub type VdevFrame = CommandFrame<{ wmi_vdev::MAX_COMMAND_BYTES + 8 }, vdev::Tic
 pub type BeaconFrame = ScratchFrame<vdev::Ticket>;
 /// Encoded peer creation, association, or deletion command.
 pub type PeerFrame = ScratchFrame<peer::Ticket>;
+/// Encoded original PPE peer-route command and its transport ticket.
+pub type PpeRouteFrame = CommandFrame<{ crate::ppe_direct_switch::PEER_ROUTE_BYTES + 8 }>;
 
 impl<const N: usize, T: Copy> CommandFrame<N, T> {
     /// Complete header and payload bytes to map for transmission.
@@ -607,6 +613,7 @@ struct ValidatedCommand(Command);
 pub(crate) struct Publication {
     credits: [u32; htc::ENDPOINT_COUNT as usize],
     command: Option<ValidatedCommand>,
+    ppe_route: bool,
     peer_priority: bool,
     key: Option<wmi_key::Ticket>,
     echo: Option<wmi_echo::Ticket>,
@@ -634,6 +641,7 @@ enum Purpose {
         management_drain: bool,
     },
     Peer(peer::Ticket),
+    PpeRoute(ControlTicket),
     PeerLinkPriority(ControlTicket),
     UlOfdma(NonZeroU64),
     TwtRadio(ControlTicket),
@@ -1076,6 +1084,8 @@ pub struct Transport {
     dfs_offload: Option<ControlTicket>,
     echo: wmi_echo::Lane,
     twt_radio: TwtRadioPhase,
+    ppe_route_prepared: Option<ppe_route::Prepared>,
+    ppe_route_armed: Option<ControlTicket>,
     twt_prepared: Option<TwtPrepared>,
     peer_priority: Option<peer_link_priority::Pending>,
     peer_priority_armed: Option<ControlTicket>,
@@ -1145,6 +1155,8 @@ impl TransportSlot {
             dfs_offload: None,
             echo: wmi_echo::Lane::new(),
             twt_radio: TwtRadioPhase::Inactive,
+            ppe_route_prepared: None,
+            ppe_route_armed: None,
             twt_prepared: None,
             peer_priority: None,
             peer_priority_armed: None,
@@ -1945,13 +1957,20 @@ impl Transport {
             .ok_or(Error::InvalidReservation)
     }
 
-    fn runtime_radio(&self) -> Result<RadioReady, Error> {
-        let ready = self.radio_ready().ok_or(Error::RadioNotReady)?;
+    fn runtime_radio_ref(&self) -> Result<&RadioReady, Error> {
+        if !matches!(self.lane, Lane::Running) {
+            return Err(Error::RadioNotReady);
+        }
+        let ready = self.radio_ready.as_ref().ok_or(Error::RadioNotReady)?;
         self.htt_version().ok_or(Error::HttNotReady)?;
         if !self.lmac_published() {
             return Err(Error::LmacNotReady);
         }
         Ok(ready)
+    }
+
+    fn runtime_radio(&self) -> Result<RadioReady, Error> {
+        self.runtime_radio_ref().copied()
     }
 
     /// Original firmware rules for the selected PHY, not RF authorization.
@@ -3065,7 +3084,10 @@ impl Transport {
         S: AsRef<[twt_owner::DialogSlot]> + AsMut<[twt_owner::DialogSlot]>,
         A: AsRef<[TwtSlot]> + AsMut<[TwtSlot]>,
     {
-        if self.twt_armed.is_some() || self.twt_published.is_some() {
+        if self.twt_armed.is_some()
+            || self.twt_published.is_some()
+            || self.exclusive_command_active()
+        {
             return Err(Error::InvalidReservation);
         }
         let pending = self
@@ -3239,10 +3261,8 @@ impl Transport {
         ticket: wsi_load::Ticket,
         submit: impl FnOnce(&mut Self, &mut peer::Registry<'_>) -> R,
     ) -> Result<R, Error> {
-        if self.wsi_publication.is_some()
-            || self.peer_priority_armed.is_some()
+        if self.exclusive_command_active()
             || self.twt_armed.is_some()
-            || self.smps_armed.is_some()
             || self.runtime_radio()?.radio() != ticket.radio
         {
             return Err(Error::InvalidReservation);
@@ -3410,7 +3430,7 @@ impl Transport {
         peers: Option<&mut peer::Registry<'_>>,
         submit: impl FnOnce(&mut Self, Option<&mut peer::Registry<'_>>) -> R,
     ) -> Result<R, Error> {
-        if self.smps_armed.is_some() {
+        if self.exclusive_command_active() || self.twt_armed.is_some() {
             return Err(Error::InvalidReservation);
         }
         let pending = self
@@ -3785,7 +3805,7 @@ impl Transport {
                 return Err(Error::InvalidReservation);
             }
             self.check_smps_prepared(pending, peers)?;
-        } else if self.smps_armed.is_some() {
+        } else if self.exclusive_command_active() || self.twt_armed.is_some() {
             return Err(Error::InvalidReservation);
         }
         Ok(())
@@ -3809,6 +3829,9 @@ impl Transport {
             }
         }
         match reservation.purpose {
+            Purpose::PpeRoute(ticket) => self
+                .validate_ppe_route(ticket, peers, publish)
+                .map(|()| None),
             Purpose::PeerLinkPriority(ticket) => {
                 self.validate_peer_priority(ticket, peers, publish)?;
                 Ok(None)
@@ -4131,6 +4154,7 @@ impl Transport {
                 let id = wmi::Header::from_wire(*header).id;
                 wmi_vdev::is_command(id)
                     || wmi_peer::is_command(id)
+                    || id.get() == crate::ppe_direct_switch::PEER_ROUTE_COMMAND
                     || wmi_regulatory::is_command(id)
                     || wmi_dfs::is_command(id)
                     || crate::ul_ofdma::is_command(id)
@@ -4257,6 +4281,7 @@ impl Transport {
                 | Purpose::Management(_)
                 | Purpose::Vdev { .. }
                 | Purpose::Peer(_)
+                | Purpose::PpeRoute(_)
                 | Purpose::PeerLinkPriority(_)
                 | Purpose::UlOfdma(_)
                 | Purpose::TwtRadio(_)
@@ -4343,6 +4368,7 @@ impl Transport {
         retirement: Retirement,
     ) -> Result<Option<Command>, Error> {
         match (retirement, self.lane, reservation.purpose) {
+            (Retirement::Published, _, Purpose::PpeRoute(_)) => Err(Error::InvalidReservation),
             (Retirement::Published, _, Purpose::PeerLinkPriority(_)) => {
                 Err(Error::InvalidReservation)
             }
@@ -4370,6 +4396,7 @@ impl Transport {
                 | Purpose::Management(_)
                 | Purpose::Vdev { .. }
                 | Purpose::Peer(_)
+                | Purpose::PpeRoute(_)
                 | Purpose::PeerLinkPriority(_)
                 | Purpose::UlOfdma(_)
                 | Purpose::TwtRadio(_)
@@ -4385,6 +4412,13 @@ impl Transport {
     // Validate every original dependency and credit before changing any
     // owner. Direct cancellation/publication returns the original token
     // on failure, just as the batch CE validation path does.
+    const fn exclusive_command_active(&self) -> bool {
+        self.ppe_route_armed.is_some()
+            || self.peer_priority_armed.is_some()
+            || self.smps_armed.is_some()
+            || self.wsi_publication.is_some()
+    }
+
     fn validate_retirement(
         &self,
         reservation: &Reservation,
@@ -4394,7 +4428,7 @@ impl Transport {
         if reservation.boot != self.boot {
             return Err(Error::WrongBoot);
         }
-        if self.wsi_publication.is_some() {
+        if self.exclusive_command_active() {
             return Err(Error::InvalidReservation);
         }
         let publish = retirement == Retirement::Published;
@@ -4458,6 +4492,9 @@ impl Transport {
             self.echo
                 .retire(ticket, retirement == Retirement::Published);
         }
+        if matches!(reservation.purpose, Purpose::PpeRoute(_)) {
+            self.ppe_route_prepared = None;
+        }
         if matches!(reservation.purpose, Purpose::TwtDialog(_)) {
             self.twt_prepared = None;
         }
@@ -4517,21 +4554,13 @@ impl Transport {
         }
     }
 
-    pub(crate) fn validate_ce_publication(
+    fn validate_exclusive_command(
         &self,
-        boot: BootIdentity,
-        pipe: u8,
         reservation: &Reservation,
-        frame_bytes: u16,
         publication: &mut Publication,
-        peers: Option<&peer::Registry<'_>>,
     ) -> Result<(), Error> {
-        if self.boot != boot || reservation.boot != boot {
-            return Err(Error::WrongBoot);
-        }
-        // The WSI projection is checked against the original peer
-        // topology at scope entry. No other reservation may mutate that
-        // topology in the same CE batch or before the receipt is consumed.
+        // A checked topology snapshot excludes unrelated transactions
+        // until its original CE receipt is consumed.
         if let Some((ticket, committed)) = self.wsi_publication
             && (committed
                 || reservation.purpose != Purpose::WsiLoad(ticket)
@@ -4544,9 +4573,11 @@ impl Transport {
         {
             return Err(Error::InvalidReservation);
         }
-        let command = self.check_publication(reservation)?;
-        if command.is_some() && publication.command.is_some() {
-            return Err(Error::InvalidReservation);
+        if let Some(ticket) = self.ppe_route_armed {
+            if reservation.purpose != Purpose::PpeRoute(ticket) || publication.ppe_route {
+                return Err(Error::InvalidReservation);
+            }
+            publication.ppe_route = true;
         }
         if let Some(ticket) = self.peer_priority_armed {
             if reservation.purpose != Purpose::PeerLinkPriority(ticket) || publication.peer_priority
@@ -4554,6 +4585,26 @@ impl Transport {
                 return Err(Error::InvalidReservation);
             }
             publication.peer_priority = true;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_ce_publication(
+        &self,
+        boot: BootIdentity,
+        pipe: u8,
+        reservation: &Reservation,
+        frame_bytes: u16,
+        publication: &mut Publication,
+        peers: Option<&peer::Registry<'_>>,
+    ) -> Result<(), Error> {
+        if self.boot != boot || reservation.boot != boot {
+            return Err(Error::WrongBoot);
+        }
+        self.validate_exclusive_command(reservation, publication)?;
+        let command = self.check_publication(reservation)?;
+        if command.is_some() && publication.command.is_some() {
+            return Err(Error::InvalidReservation);
         }
         let endpoint = reservation.header.endpoint;
         let state = self.state(endpoint);
@@ -4630,6 +4681,9 @@ impl Transport {
     // exclusive access to this transport and successfully staging every
     // descriptor. No fallible operation remains before the doorbell.
     pub(crate) fn commit_ce_publications(&mut self, publication: Publication) {
+        if publication.ppe_route {
+            self.ppe_route_prepared = None;
+        }
         if publication.peer_priority {
             self.peer_priority = None;
         }
@@ -4681,7 +4735,7 @@ impl Transport {
         reservation: Reservation,
         peers: Option<&mut peer::Registry<'_>>,
     ) -> Result<(), RetirementError> {
-        if self.smps_armed.is_some()
+        if self.exclusive_command_active()
             || reservation.management_identity().is_some()
             || reservation.ul_ofdma_generation().is_some()
             || matches!(

@@ -155,7 +155,7 @@ impl Transport {
         ticket: ControlTicket,
         submit: impl FnOnce(&mut Self, &mut peer::Registry<'_>) -> R,
     ) -> Result<R, Error> {
-        if self.peer_priority_armed.is_some() {
+        if self.exclusive_command_active() || self.twt_armed.is_some() {
             return Err(Error::InvalidReservation);
         }
         let priority::Publication {

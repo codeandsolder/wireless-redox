@@ -13,8 +13,13 @@ use wireless_ath12k::{
 #[path = "support/htc.rs"]
 mod htc_fixture;
 
+#[path = "support/ppe_owner_fixture.rs"]
+pub mod ppe_owner_fixture;
+
 #[path = "support/peer_link_priority_owner.rs"]
 mod peer_link_priority_owner;
+#[path = "support/ppe_route_owner.rs"]
+mod ppe_route_owner;
 
 const PIPE: Identity = Identity {
     boot: BootIdentity {
