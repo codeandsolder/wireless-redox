@@ -10,6 +10,8 @@ use crate::{
     transport::{self, EventFailure, Link, Publication, SessionTransport},
 };
 
+mod traffic;
+
 /// Unsolicited host-interface result event.
 pub const EVENT: u8 = 3;
 /// Unified host-interface control command.
@@ -168,7 +170,7 @@ pub struct PcieGateLayout(&'static [u32; 12]);
 /// Observed hardware and firmware HIF transition state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GateObservation {
-    /// PSE, both MAC arbitration gates and firmware flag agree.
+    /// The requested gate or transport-idle condition is observed.
     Confirmed,
     /// The transition is incomplete, changing, or MAC registers are asleep.
     Pending,
@@ -199,6 +201,30 @@ const GATE_REGISTERS: [u32; 12] = [
     0x0223_01a4,
 ];
 
+fn classify_identity(words: [u32; 6]) -> Option<GateObservation> {
+    let [
+        command,
+        handler,
+        ser_command,
+        ser_handler,
+        ser_state,
+        ser_progress,
+    ] = words;
+    if words.contains(&u32::MAX) {
+        return Some(GateObservation::Unavailable);
+    }
+    if let Some(fault) =
+        firmware::classify_recovery([ser_command, ser_handler, ser_state, ser_progress])
+    {
+        return Some(match fault {
+            firmware::RecoveryFault::LayoutMismatch => GateObservation::LayoutMismatch,
+            firmware::RecoveryFault::Unavailable => GateObservation::Unavailable,
+            firmware::RecoveryFault::Active => GateObservation::Recovery,
+        });
+    }
+    ([command, handler] != HIF_HANDLER).then_some(GateObservation::LayoutMismatch)
+}
+
 #[derive(Clone, Copy)]
 struct GateSample([u32; GATE_REGISTERS.len()]);
 
@@ -221,17 +247,15 @@ impl GateSample {
         if self.0.contains(&u32::MAX) {
             return GateObservation::Unavailable;
         }
-        if let Some(fault) =
-            firmware::classify_recovery([ser_command, ser_handler, ser_state, ser_progress])
-        {
-            return match fault {
-                firmware::RecoveryFault::LayoutMismatch => GateObservation::LayoutMismatch,
-                firmware::RecoveryFault::Unavailable => GateObservation::Unavailable,
-                firmware::RecoveryFault::Active => GateObservation::Recovery,
-            };
-        }
-        if [command, handler] != HIF_HANDLER {
-            return GateObservation::LayoutMismatch;
+        if let Some(fault) = classify_identity([
+            command,
+            handler,
+            ser_command,
+            ser_handler,
+            ser_state,
+            ser_progress,
+        ]) {
+            return fault;
         }
         let expected_pse = if suspended { PSE_GATE } else { 0 };
         let expected_arb = if suspended { ARB_DISABLE } else { 0 };
