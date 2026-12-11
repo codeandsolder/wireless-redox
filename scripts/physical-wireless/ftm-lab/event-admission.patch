@@ -1,45 +1,55 @@
 --- a/capture.c
 +++ b/capture.c
-@@ -453,0 +454 @@
-+        u64 generation = atomic64_read(&pair_generation);
-@@ -484 +485,6 @@
+@@ -453,0 +454,3 @@
++        /* Sample before the physical snapshot so a pair arriving
++         * after it cannot be lost between the condition and sleep. */
++        s64 generation = atomic64_read(&pair_generation);
+@@ -484 +487,14 @@
 -        usleep_range(200, 400);
-+        if (lean_capture() && event_admission)
-+            wait_event_hrtimeout(pair_wait,
++        if (native_event_admission && READ_ONCE(route_changed)) {
++            int rc;
++            event_waits++;
++            /* Only completed frame/TMR candidates signal work. The
++             * bounded watchdog still observes terminal firmware state
++             * and a held latch whose RX delivery has not completed. */
++            rc = wait_event_hrtimeout(pair_wait,
 +                atomic64_read(&pair_generation) != generation ||
 +                kthread_should_stop(), ns_to_ktime(400000));
-+        else
++            if (rc == -ETIME) event_timeouts++;
++            else event_wakes++;
++        } else {
 +            usleep_range(200, 400);
++        }
+@@ -510,0 +527 @@
++    event_waits = event_wakes = event_timeouts = 0;
+@@ -537,0 +555,2 @@
++    pr_info("ftm_active: pair_event=%u waits=%u wakes=%u timeouts=%u\n",
++            native_event_admission, event_waits, event_wakes, event_timeouts);
+@@ -544,0 +564,4 @@
++    if (native_event_admission &&
++        (!lean_capture() || !native_measure || native_repeat != 7 ||
++         native_counter_control || native_omit_gate_bit))
++        return -EINVAL;
 --- a/native_probe.h
 +++ b/native_probe.h
-@@ -4,0 +5 @@
+@@ -4,0 +5,8 @@
 +#include <linux/wait.h>
-@@ -48,0 +50,16 @@
-+static bool event_admission;
-+module_param(event_admission, bool, 0400);
-+static atomic64_t pair_generation = ATOMIC64_INIT(0);
++
++static bool native_event_admission;
++module_param(native_event_admission, bool, 0400);
 +static DECLARE_WAIT_QUEUE_HEAD(pair_wait);
++static atomic64_t pair_generation = ATOMIC64_INIT(0);
++static unsigned int event_waits, event_wakes, event_timeouts;
 +
-+/* RX probe context never sleeps. Publish pair completion under the same
-+ * lock as the records; wake the sampler only after releasing the lock.
-+ * No event is a proof of physical readiness or unique admission. */
-+static bool pair_completed_locked(u8 rxv)
-+{
-+    if (!event_admission || pairs[rxv].frames != 1 || pairs[rxv].reports != 1)
-+        return false;
-+    atomic64_inc(&pair_generation);
-+    return true;
-+}
-+
-@@ -169,0 +187 @@
-+    bool wake;
-@@ -193,0 +212 @@
-+        wake = pair_completed_locked(rxv);
-@@ -194,0 +214,2 @@
-+        if (wake)
-+            wake_up(&pair_wait);
-@@ -226,0 +248 @@
-+    wake = pair_completed_locked(rxv);
-@@ -227,0 +250,2 @@
-+    if (wake)
-+        wake_up(&pair_wait);
+@@ -203,0 +212 @@
++    bool wake = false;
+@@ -228,0 +238,2 @@
++        wake = native_event_admission && pairs[rxv].frames;
++        if (wake) atomic64_inc(&pair_generation);
+@@ -229,0 +241 @@
++        if (wake) wake_up(&pair_wait);
+@@ -261,0 +274,2 @@
++    wake = native_event_admission && pairs[rxv].reports;
++    if (wake) atomic64_inc(&pair_generation);
+@@ -262,0 +277 @@
++    if (wake) wake_up(&pair_wait);
