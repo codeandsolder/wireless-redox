@@ -1072,3 +1072,21 @@ environment against previous sealed arm. Original #404 recovery hold
 retained. New lease 4EoOd7qz. Receipts under admissions/
 wave7-powered-mlo-rearm-20261211-1553 and prior 1044 trial directory.
 Next operator cold cycle and fresh diagnostic admission required.
+
+### 16:30 CET — MLO startup physically confirmed; paired cache flush fails
+
+Operator cold-cycled after stock-side rearm. Boot 362512f0-3ca6-49a6-85ad-ad840e3776d9
+is the original fourth RAM FIT, kernel note 8d4ccdbc..., panic=0,
+sysfs ro, all three remoteprocs initially offline. Exact cda9f06a module
+57f79242... inserted once; loaded note ca1310e8... matched. Both original
+WMI MLO setups acknowledged max_ml_peer_ids=548, reciprocal partner
+selectors [1] and [0], both READY published, both native wiphys and
+Runtime reached at 3.698/3.749 s. Previous Topology(Unpaired) did not
+recur; paired REO path reached command execution. Both original cache
+flush commands #1 received explicit uniform execution Failed, time=0,
+command-specific word=0, device 1 timestamp=6544807, device 2=5798628.
+Both retained results Failed { flush: None, reason: Access(EIO) }.
+No successful flush or idle proof. Exact start and independent same-boot
+terminal capture sealed in admissions/wave7-powered-mlo-physical-trial-20261211-1628.
+Keep diagnostic epoch parked, original persistent hold, no repeated
+insertion or stock restoration until next corrected physical trial.
