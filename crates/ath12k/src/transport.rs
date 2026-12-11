@@ -7,6 +7,8 @@
 //! consumes credits, cancellation returns them. DMA completion alone never
 //! returns HTC credits. A new boot identity requires actual device quiescence.
 
+mod ppe_route;
+
 use crate::{
     dp_lmac,
     htc::{self, ConnectRequest, ConnectResponse, Endpoint, Header, Ready, Service, Trailer},
@@ -74,6 +76,8 @@ pub enum Error {
     Vdev(vdev::Error),
     /// Peer lifecycle validation failed.
     Peer(peer::Error),
+    /// Original PPE port/peer route authorization was rejected.
+    PpeRoute(crate::ppe_direct_switch::Error),
     /// Per-peer link policy admission or publication failed.
     PeerLinkPriority(crate::peer_link_priority::Error),
     /// Peer mapping observation has an invalid wire schema.
@@ -595,6 +599,8 @@ pub type VdevFrame = CommandFrame<{ wmi_vdev::MAX_COMMAND_BYTES + 8 }, vdev::Tic
 pub type BeaconFrame = ScratchFrame<vdev::Ticket>;
 /// Encoded peer creation, association, or deletion command.
 pub type PeerFrame = ScratchFrame<peer::Ticket>;
+/// Encoded original PPE peer-route command and its transport ticket.
+pub type PpeRouteFrame = CommandFrame<{ crate::ppe_direct_switch::PEER_ROUTE_BYTES + 8 }>;
 
 impl<const N: usize, T: Copy> CommandFrame<N, T> {
     /// Complete header and payload bytes to map for transmission.
@@ -656,6 +662,7 @@ enum Purpose {
         management_drain: bool,
     },
     Peer(peer::Ticket),
+    PpeRoute(ControlTicket),
     PeerLinkPriority(ControlTicket),
     UlOfdma(NonZeroU64),
     TwtRadio(ControlTicket),
@@ -673,6 +680,7 @@ enum Purpose {
 /// remains recorded until the enclosing authority has consumed its receipt.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Scope {
+    PpeRoute(ControlTicket),
     PeerPriority(ControlTicket),
     Twt(ControlTicket),
     Sawf(SawfTicket),
@@ -682,6 +690,7 @@ enum Scope {
 impl Scope {
     const fn for_purpose(purpose: Purpose) -> Option<Self> {
         match purpose {
+            Purpose::PpeRoute(ticket) => Some(Self::PpeRoute(ticket)),
             Purpose::PeerLinkPriority(ticket) => Some(Self::PeerPriority(ticket)),
             Purpose::TwtDialog(ticket) => Some(Self::Twt(ticket)),
             Purpose::Sawf(ticket) => Some(Self::Sawf(ticket)),
@@ -1162,6 +1171,7 @@ pub struct Transport {
     dfs_offload: Option<ControlTicket>,
     echo: wmi_echo::Lane,
     twt_radio: TwtRadioPhase,
+    ppe_route_prepared: Option<ppe_route::Prepared>,
     twt_prepared: Option<TwtPrepared>,
     peer_priority: Option<peer_link_priority::Pending>,
     scope: Option<ScopedPublication>,
@@ -1229,6 +1239,7 @@ impl TransportSlot {
             dfs_offload: None,
             echo: wmi_echo::Lane::new(),
             twt_radio: TwtRadioPhase::Inactive,
+            ppe_route_prepared: None,
             twt_prepared: None,
             peer_priority: None,
             scope: None,
@@ -2027,13 +2038,20 @@ impl Transport {
             .ok_or(Error::InvalidReservation)
     }
 
-    fn runtime_radio(&self) -> Result<RadioReady, Error> {
-        let ready = self.radio_ready().ok_or(Error::RadioNotReady)?;
+    fn runtime_radio_ref(&self) -> Result<&RadioReady, Error> {
+        if !matches!(self.lane, Lane::Running) {
+            return Err(Error::RadioNotReady);
+        }
+        let ready = self.radio_ready.as_ref().ok_or(Error::RadioNotReady)?;
         self.htt_version().ok_or(Error::HttNotReady)?;
         if !self.lmac_published() {
             return Err(Error::LmacNotReady);
         }
         Ok(ready)
+    }
+
+    fn runtime_radio(&self) -> Result<RadioReady, Error> {
+        self.runtime_radio_ref().copied()
     }
 
     /// Original firmware rules for the selected PHY, not RF authorization.
@@ -4078,6 +4096,9 @@ impl Transport {
             }
         }
         match reservation.purpose {
+            Purpose::PpeRoute(ticket) => self
+                .validate_ppe_route(ticket, peers, publish)
+                .map(|()| None),
             Purpose::PeerLinkPriority(ticket) => {
                 self.validate_peer_priority(ticket, peers, publish)?;
                 Ok(None)
@@ -4400,6 +4421,7 @@ impl Transport {
                 let id = wmi::Header::from_wire(*header).id;
                 wmi_vdev::is_command(id)
                     || wmi_peer::is_command(id)
+                    || id.get() == crate::ppe_direct_switch::PEER_ROUTE_COMMAND
                     || wmi_regulatory::is_command(id)
                     || wmi_dfs::is_command(id)
                     || crate::ul_ofdma::is_command(id)
@@ -4526,6 +4548,7 @@ impl Transport {
                 | Purpose::Management(_)
                 | Purpose::Vdev { .. }
                 | Purpose::Peer(_)
+                | Purpose::PpeRoute(_)
                 | Purpose::PeerLinkPriority(_)
                 | Purpose::UlOfdma(_)
                 | Purpose::TwtRadio(_)
@@ -4612,6 +4635,7 @@ impl Transport {
         retirement: Retirement,
     ) -> Result<Option<Command>, Error> {
         match (retirement, self.lane, reservation.purpose) {
+            (Retirement::Published, _, Purpose::PpeRoute(_)) => Err(Error::InvalidReservation),
             (Retirement::Published, _, Purpose::PeerLinkPriority(_)) => {
                 Err(Error::InvalidReservation)
             }
@@ -4639,6 +4663,7 @@ impl Transport {
                 | Purpose::Management(_)
                 | Purpose::Vdev { .. }
                 | Purpose::Peer(_)
+                | Purpose::PpeRoute(_)
                 | Purpose::PeerLinkPriority(_)
                 | Purpose::UlOfdma(_)
                 | Purpose::TwtRadio(_)
@@ -4726,6 +4751,9 @@ impl Transport {
         if let Purpose::Echo(ticket) = reservation.purpose {
             self.echo
                 .retire(ticket, retirement == Retirement::Published);
+        }
+        if matches!(reservation.purpose, Purpose::PpeRoute(_)) {
+            self.ppe_route_prepared = None;
         }
         if matches!(reservation.purpose, Purpose::TwtDialog(_)) {
             self.twt_prepared = None;
@@ -4898,6 +4926,7 @@ impl Transport {
         if let Some(scope) = publication.scope {
             self.scope = Some(ScopedPublication::Committed(scope));
             match scope {
+                Scope::PpeRoute(_) => self.ppe_route_prepared = None,
                 Scope::PeerPriority(_) => self.peer_priority = None,
                 Scope::Smps(_) => self.smps_prepared = None,
                 Scope::Twt(_) | Scope::Sawf(_) => (),

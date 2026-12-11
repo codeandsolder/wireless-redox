@@ -437,6 +437,13 @@ impl<B: DestinationIo> Destination<B> {
         Ok(true)
     }
 
+    /// Current published host tail in physical DWORD units. Useful for
+    /// verifying an ordered doorbell publication without a second cursor.
+    #[must_use = "verify ordered release publication against the original cursor"]
+    pub const fn released_offset(&self) -> u32 {
+        self.geometry.offset(self.released)
+    }
+
     /// Return all processed descriptor slots in one ordered pointer update.
     pub fn release(&mut self) -> u32 {
         let count = self.processed();

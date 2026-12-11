@@ -158,6 +158,12 @@ impl Registers {
         }
     }
 
+    /// Original SRNG MISC register containing its enable request.
+    #[must_use = "address the original SRNG control register"]
+    pub const fn control(self) -> Register {
+        self.register(0x10)
+    }
+
     /// Register to which the host publishes its head or tail pointer.
     #[must_use = "source owners publish to the head; destination owners to the tail"]
     pub const fn doorbell(self, direction: Direction) -> Register {
@@ -235,6 +241,62 @@ pub trait Io {
     /// # Errors
     /// The adapter cannot establish ordered DMA publication.
     fn publish_dma(&mut self) -> Result<(), Self::Error>;
+}
+
+/// A platform that can seed an original coherent pointer writeback word
+/// with a nonzero offset. The externally prepared descriptor backing is
+/// never accessed by the CPU through this interface.
+pub trait ExternalIo: Io {
+    /// Write one initial hardware pointer in little-endian word units.
+    /// # Errors
+    /// The exact coherent writeback word is not owned by this adapter.
+    fn seed_remote(&mut self, region: DmaRegion, offset_words: u32) -> Result<(), Self::Error>;
+}
+
+/// A prepared external descriptor ring with an agreed empty cursor.
+///
+/// The original platform owns the descriptor allocation and has already
+/// initialized it before publishing its streaming mappings to either DMA
+/// engine. The caller must establish quiescence and prevent both peers
+/// from producing until the complete initial configuration is installed.
+#[derive(Clone, Copy, Debug)]
+pub struct ExternalPlan {
+    plan: Plan,
+    initial: u32,
+}
+
+impl ExternalPlan {
+    /// # Errors
+    /// The external initial offset is unaligned, outside the validated
+    /// ring or the ring has no remote pointer writeback.
+    pub const fn new(plan: Plan, initial: u32) -> Result<Self, Error> {
+        let geometry = plan.parameters.geometry;
+        if plan.parameters.ring_id == WBM_IDLE_RING_ID
+            || initial >= geometry.words()
+            || !initial.is_multiple_of(geometry.stride_words())
+        {
+            return Err(Error::Field);
+        }
+        Ok(Self { plan, initial })
+    }
+
+    /// Initialize without CPU reads, writes or synchronization of the
+    /// already externally prepared descriptor allocation. Initialize both
+    /// doorbells and the coherent writeback word to the same agreed index.
+    /// # Errors
+    /// A failed hardware operation may have partially exposed the ring.
+    /// The original backing and pointer owner must remain retained.
+    pub fn initialize<I: ExternalIo>(self, io: &mut I) -> Result<(), I::Error> {
+        self.plan.program(io, self.initial, true, |io, region| {
+            io.seed_remote(region, self.initial)
+        })
+    }
+
+    /// Exact SRNG geometry and original pointer/DMA extent.
+    #[must_use = "validate the original geometry and DMA extent"]
+    pub const fn parameters(&self) -> Parameters {
+        self.plan.parameters()
+    }
 }
 
 /// Fully validated initialization of a fresh UMAC ring.
@@ -325,6 +387,27 @@ impl Plan {
     /// Stops at the first adapter error. Hardware may be partly initialized;
     /// recovery must fence the device before releasing any allocation.
     pub fn initialize<I: Io>(self, io: &mut I) -> Result<(), I::Error> {
+        io.zero_dma(self.ring)?;
+        self.program(io, 0, false, Io::zero_dma)
+    }
+
+    /// Initialize a fresh ring with explicit MSI configuration, clearing
+    /// any stale MSI enable when the plan has no configured MSI.
+    /// # Errors
+    /// As for initialize. The plan's interrupt configuration is retained;
+    /// absent MSI explicitly clears the old enable.
+    pub fn initialize_explicit_msi<I: Io>(self, io: &mut I) -> Result<(), I::Error> {
+        io.zero_dma(self.ring)?;
+        self.program(io, 0, true, Io::zero_dma)
+    }
+
+    fn program<I: Io>(
+        self,
+        io: &mut I,
+        initial: u32,
+        clear_unconfigured_msi: bool,
+        seed: impl FnOnce(&mut I, DmaRegion) -> Result<(), I::Error>,
+    ) -> Result<(), I::Error> {
         let Parameters {
             registers,
             direction,
@@ -333,12 +416,13 @@ impl Plan {
             interrupt,
             ..
         } = self.parameters;
-        io.zero_dma(self.ring)?;
         if let (Some(msi), Some(region)) = (interrupt.msi, self.msi_region) {
             let (low, high) = region.words();
             io.write32(registers.register(0x48), low)?;
             io.write32(registers.register(0x4c), high | 0x100)?;
             io.write32(registers.register(0x50), msi.data)?;
+        } else if clear_unconfigured_msi {
+            io.write32(registers.register(0x4c), 0)?;
         }
         let (low, high) = self.ring.words();
         io.write32(registers.register(0), low)?;
@@ -362,9 +446,9 @@ impl Plan {
             io.write32(registers.register(remote_offset), low)?;
             io.write32(registers.register(remote_offset + 4), high)?;
         }
-        io.write32(registers.doorbell(Direction::Source), 0)?;
-        io.write32(registers.doorbell(Direction::Destination), 0)?;
-        io.zero_dma(self.remote)?;
+        io.write32(registers.doorbell(Direction::Source), initial)?;
+        io.write32(registers.doorbell(Direction::Destination), initial)?;
+        seed(io, self.remote)?;
         io.publish_dma()?;
         io.write32(registers.register(0x10), misc | u32::from(idle))
     }
