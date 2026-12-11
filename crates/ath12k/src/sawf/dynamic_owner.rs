@@ -7,9 +7,7 @@
 
 use core::{num::NonZeroU64, ops::DerefMut};
 use wireless_ieee80211::qos::Tid;
-use wireless_mac80211::service_policy::{
-    Authority, Operation, OperationKind, Phase, Slot, Ticket as PolicyTicket,
-};
+use wireless_mac80211::service_policy::{Authority, Operation, OperationKind, Phase, Slot};
 
 use super::{
     Binding, ClassId, DynamicGeometry, Qualification, QueueKind, QueueLayout, class_owner,

@@ -446,6 +446,26 @@ impl<S: DerefMut<Target = [PeerSlot]>> Table<S> {
             }
             return Ok(peer.state());
         }
+        self.begin_peer(classes, registry, binding, operation, consumer, tid)
+    }
+
+    // Keep creation of the large eight-consumer record out of the existing
+    // peer mutation path, including when monomorphized into the kernel.
+    #[inline(never)]
+    fn begin_peer<C, U>(
+        &mut self,
+        classes: &mut class_owner::Table<C, U>,
+        registry: &mut Registry<'_>,
+        binding: Binding,
+        operation: Operation,
+        consumer: class_owner::Consumer,
+        tid: usize,
+    ) -> Result<State, Error>
+    where
+        C: DerefMut<Target = [class_owner::ClassSlot]>,
+        U: DerefMut<Target = [class_owner::ConsumerSlot]>,
+    {
+        let class = consumer.class();
         if operation.kind() != OperationKind::Install {
             return Err(Error::Identity);
         }

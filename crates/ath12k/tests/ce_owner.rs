@@ -6333,7 +6333,7 @@ fn sawf_dynamic_geometry_precedes_class_assignment_and_slot_reuse_waits_for_term
                 // before the host service class or contract exists.
                 dynamic_mapping(transport, peers, link, 21, 5)?;
                 dynamic_mapping(transport, peers, link, 30, 5)?;
-                dynamic_mapping(transport, peers, link, 22, 6)?;
+                dynamic_mapping(transport, peers, link, 31, 6)?;
                 dynamic_mapping(transport, peers, link, 21, 5)
             },
         )?;
@@ -6402,7 +6402,8 @@ fn sawf_dynamic_geometry_precedes_class_assignment_and_slot_reuse_waits_for_term
         let first_selection = check(queues.select(&authority, peers, a))?;
         let second_selection = check(queues.select(&authority, peers, b))?;
         assert_eq!(first_selection.host_queue(), 21);
-        assert_eq!(second_selection.host_queue(), 22);
+        assert_eq!(second_selection.host_queue(), 31);
+        dynamic_tx_descriptor(&transport, peers, binding, second_selection)?;
         dynamic_tx_descriptor(&transport, peers, binding, first_selection)?;
         {
             let _failed = check(queues.authorize_tx(&authority, peers, second_selection))?;
