@@ -14,7 +14,8 @@ pub mod queue_owner;
 use crate::{
     peer::{self, Registry, Resolved},
     transport::BootIdentity,
-    wmi::Services,
+    wmi::{Services, Tag, Tlv},
+    wmi_startup::Extension2,
 };
 use core::num::{NonZeroU32, NonZeroU64};
 use wireless_ieee80211::qos::Tid;
@@ -31,6 +32,13 @@ pub const DISABLE_BYTES: usize = 12;
 pub const LATENCY_BYTES: usize = 52;
 /// Raw WMI service bitmap ID for VDEV latency configuration.
 pub const VDEV_LATENCY_SERVICE: u16 = 135;
+/// WMI service for class creation and disable, not proof of scheduler enablement.
+pub const CLASS_SERVICE: u16 = 311;
+/// Later HTT queue reconfiguration service, distinct from legacy mapping.
+pub const QUEUE_RECONFIG_SERVICE: u16 = 407;
+/// Nested EXT2 queue-index to queue-type record.
+pub const QUEUE_TYPE_TAG: Tag = Tag(0x3fa);
+
 /// Stock firmware class-rate field limit.
 pub const MAX_RATE: u32 = 10_485_760;
 /// Stock class burst byte limit.
@@ -587,6 +595,65 @@ impl Report {
             return Err(Error::Identity);
         }
         Ok(self.entries[usize::from(entry.flow.tid.get())])
+    }
+}
+
+/// Borrowed queue-index to queue-type capability table from WMI EXT2.
+///
+/// This is a raw firmware observation. Queue type, index, and reserved bytes
+/// do not by themselves establish a host queue layout or admission authority.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct QueueTypes<'a>(&'a [[u8; 8]]);
+
+impl<'a> QueueTypes<'a> {
+    /// Decode the typed, densely indexed array, preserving the original bytes.
+    ///
+    /// # Errors
+    /// Rejects wrong array and record tags, lengths, and out-of-order indices.
+    pub fn parse(array: Tlv<'a>) -> Result<Self, Error> {
+        if array.tag != Tag::ARRAY_STRUCT {
+            return Err(Error::Report);
+        }
+        let (records, tail) = array.value.as_chunks::<8>();
+        if !tail.is_empty() || records.len() > 256 {
+            return Err(Error::Length);
+        }
+        for (index, record) in records.iter().enumerate() {
+            if u16::from_le_bytes([record[0], record[1]]) != 4
+                || Tag(u16::from_le_bytes([record[2], record[3]])) != QUEUE_TYPE_TAG
+                || usize::from(record[4]) != index
+            {
+                return Err(Error::Report);
+            }
+        }
+        Ok(Self(records))
+    }
+
+    /// Locate the table in the stock EXT2 positional layout (field eight).
+    ///
+    /// A missing or empty table is not affirmative capability evidence.
+    /// The caller must qualify this positional layout for the original boot.
+    ///
+    /// # Errors
+    /// A present field with incorrect tags, lengths, or indices is malformed.
+    pub fn from_stock_ext2(extension: Extension2<'a>) -> Result<Option<Self>, Error> {
+        let Some(array) = extension.message.tlvs.iter().nth(8) else {
+            return Ok(None);
+        };
+        let table = Self::parse(array)?;
+        Ok((!table.0.is_empty()).then_some(table))
+    }
+
+    /// Original complete records, including reserved upper halfwords.
+    #[must_use = "retain original firmware capability evidence"]
+    pub const fn records(self) -> &'a [[u8; 8]] {
+        self.0
+    }
+
+    /// Firmware queue type at the advertised index, without interpretation.
+    #[must_use = "do not invent a type for an absent index"]
+    pub fn queue_type(self, index: u8) -> Option<u8> {
+        self.0.get(usize::from(index)).map(|record| record[5])
     }
 }
 

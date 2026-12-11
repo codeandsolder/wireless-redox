@@ -731,3 +731,117 @@ fn uncertain_class_publication_prevents_replay_or_retirement_until_original_fenc
         Ok(())
     })
 }
+
+#[test]
+fn ext2_queue_types_preserve_original_index_type_and_reserved_fields() -> Test {
+    use sawf::QueueTypes;
+    use wireless_ath12k::wmi::{Tag, Tlv};
+
+    let mut bytes = Vec::new();
+    for index in 0..=u8::MAX {
+        bytes.extend([4, 0, 0xfa, 3, index, index ^ 0x55, 0xa5, 0x5a]);
+    }
+    let table = check(QueueTypes::parse(Tlv {
+        tag: Tag::ARRAY_STRUCT,
+        value: &bytes,
+    }))?;
+    assert_eq!(table.records().as_flattened(), bytes);
+    for index in 0..=u8::MAX {
+        assert_eq!(table.queue_type(index), Some(index ^ 0x55));
+    }
+    for (offset, value) in [(0, 8), (2, 0xf9), (12, 0)] {
+        let mut malformed = bytes.clone();
+        malformed[offset] = value;
+        assert!(
+            QueueTypes::parse(Tlv {
+                tag: Tag::ARRAY_STRUCT,
+                value: &malformed,
+            })
+            .is_err()
+        );
+    }
+    assert!(
+        QueueTypes::parse(Tlv {
+            tag: Tag::ARRAY_STRUCT,
+            value: &bytes[..63],
+        })
+        .is_err()
+    );
+    assert!(
+        QueueTypes::parse(Tlv {
+            tag: Tag::ARRAY_BYTE,
+            value: &bytes[..64],
+        })
+        .is_err()
+    );
+    let short = check(QueueTypes::parse(Tlv {
+        tag: Tag::ARRAY_STRUCT,
+        value: &bytes[..64],
+    }))?;
+    assert_eq!(short.queue_type(7), Some(7 ^ 0x55));
+    assert_eq!(short.queue_type(8), None);
+    bytes.extend([4, 0, 0xfa, 3, 0, 0, 0, 0]);
+    assert!(
+        QueueTypes::parse(Tlv {
+            tag: Tag::ARRAY_STRUCT,
+            value: &bytes,
+        })
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn ext2_queue_types_use_the_qualified_position_not_another_array() -> Test {
+    use sawf::QueueTypes;
+    use wireless_ath12k::{
+        wmi::{Message, MessageId, Tag},
+        wmi_startup::Extension2,
+    };
+
+    let mut message = MessageId::SERVICE_READY_EXT2.get().to_le_bytes().to_vec();
+    let append = |message: &mut Vec<u8>, tag: Tag, value: &[u8]| -> Test {
+        message.extend(check(u16::try_from(value.len()))?.to_le_bytes());
+        message.extend(tag.0.to_le_bytes());
+        message.extend(value);
+        Ok(())
+    };
+    append(&mut message, Tag::SERVICE_READY_EXT2, &[0; 52])?;
+    for _ in 1..=4 {
+        append(&mut message, Tag::ARRAY_STRUCT, &[])?;
+    }
+    append(&mut message, Tag(0x222), &[])?;
+    for _ in 6..=7 {
+        append(&mut message, Tag::ARRAY_STRUCT, &[])?;
+    }
+    let extension = check(Extension2::parse(check(Message::parse(&message))?))?;
+    assert_eq!(check(QueueTypes::from_stock_ext2(extension))?, None);
+
+    let mut records = Vec::new();
+    for index in 0..8 {
+        records.extend([4, 0, 0xfa, 3, index, 7 - index, 0x12, 0x34]);
+    }
+    let mut empty = message.clone();
+    append(&mut empty, Tag::ARRAY_STRUCT, &[])?;
+    let extension = check(Extension2::parse(check(Message::parse(&empty))?))?;
+    assert_eq!(check(QueueTypes::from_stock_ext2(extension))?, None);
+    let mut wrong = message.clone();
+    append(&mut wrong, Tag::ARRAY_STRUCT, &[4, 0, 0xf9, 3, 0, 1, 0, 0])?;
+    append(&mut wrong, Tag::ARRAY_STRUCT, &records)?;
+    let extension = check(Extension2::parse(check(Message::parse(&wrong))?))?;
+    assert!(QueueTypes::from_stock_ext2(extension).is_err());
+
+    append(&mut message, Tag::ARRAY_STRUCT, &records)?;
+    append(
+        &mut message,
+        Tag::ARRAY_STRUCT,
+        &[4, 0, 0xf9, 3, 0, 1, 0, 0],
+    )?;
+    let extension = check(Extension2::parse(check(Message::parse(&message))?))?;
+    let table = check(QueueTypes::from_stock_ext2(extension))?.ok_or("missing queue types")?;
+    assert_eq!(table.records().as_flattened(), records);
+    assert_eq!(table.queue_type(0), Some(7));
+    assert_eq!(table.queue_type(7), Some(0));
+    assert_eq!(table.queue_type(8), None);
+    Ok(())
+}
