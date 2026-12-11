@@ -187,6 +187,27 @@ fn rejects_log_gaps_wrong_module_and_terminal_fault_even_after_success() {
 }
 
 #[test]
+fn retained_failure_evidence_invalidates_even_a_complete_success_receipt() {
+    for failure in [
+        "Wave7 retained paired REO result: member=0 result=Some(Failed { flush: None, reason: Deadline })",
+        "Wave7 retained paired REO result: member=1 result=Some(Invalidated { reason: Foreign })",
+        "Wave7 pre-OFF TQM control mismatch: member=1 actual=0x9 expected=0x1",
+        "Wave7 pre-OFF peer endpoint: member=0 family=Rxdma ring=0 sample=Some(0)",
+    ] {
+        for position in [4, 10, 11] {
+            let mut records = messages();
+            records.insert(position, failure.into());
+            let seq = 2 * position + 101;
+            let input = raw_capture(&records).replace(
+                &format!("6,{seq},{position},-;{PREFIX}{failure}"),
+                &format!("4,{seq},{position},-;{PREFIX}{failure}"),
+            );
+            assert!(verify(&input).is_err(), "{position}: {failure}");
+        }
+    }
+}
+
+#[test]
 fn linux_boot_identity_is_strict() {
     assert!(boot_id("ad820b1a-0c54-4fd9-965f-7d4295b7c502\n").is_ok());
     for id in [
@@ -221,6 +242,15 @@ fn separate_member_record_fits_the_actual_kernel_ring_buffer() -> Result<()> {
     assert_eq!(restored.block, 15);
     let record = format!("{PREFIX}{MEMBER}{body}\n");
     assert!(record.len() < 1024, "record bytes: {}", record.len());
+    let receipt = body.strip_prefix("0 receipt=").ok_or("test fixture")?;
+    let failure = format!(
+        "{PREFIX}Wave7 retained paired REO result: member=0 result=Some(Invalidated {{ restoration: {receipt}, reason: Access(-2147483648) }})\n"
+    );
+    assert!(
+        failure.len() < 1024,
+        "failure record bytes: {}",
+        failure.len()
+    );
     Ok(())
 }
 
