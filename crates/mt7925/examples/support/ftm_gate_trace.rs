@@ -79,7 +79,25 @@ fn verify(trace: &[u8]) -> Result<usize> {
     Ok(writes)
 }
 
-pub fn analyze(path: &Path) -> Result<()> {
+pub fn analyze(path: &Path, single: bool) -> Result<()> {
+    if single {
+        let capture = read_source(path, "native-capture.bin")?;
+        let result = read_source(path, "native-result.bin")?;
+        let trace = read_source(path, "native-trace.bin")?;
+        require(
+            capture.len() == 192
+                && result.len() == 48
+                && word(&capture, 120)? == 1
+                && words::<3>(&result, 0)? == [1, 0, 0],
+            "single transaction did not complete and retire",
+        )?;
+        require(
+            usize::try_from(word(&capture, 104)?).ok() == Some(trace.len() / 16),
+            "single trace count mismatch",
+        )?;
+        println!("clock_safe_gates\t1\t{}", verify(&trace)?);
+        return Ok(());
+    }
     let warm = read_source(path, "repeat-first-capture.bin")?;
     let warm_result = read_source(path, "repeat-first-result.bin")?;
     let warm_trace = read_source(path, "repeat-first-trace.bin")?;
