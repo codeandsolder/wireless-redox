@@ -32,19 +32,19 @@ pub struct Context {
 
 impl Context {
     /// Actual allocated context identity and reference count.
-    #[must_use]
+    #[must_use = "compare the original context allocation and reference identity"]
     pub const fn allocated(self) -> (u8, u8, u8) {
         (self.index, self.allocation[0], self.selectors[2])
     }
 
     /// Raw row back-pointer; never dereferenced using device-provided data.
-    #[must_use]
+    #[must_use = "compare the raw back-pointer without dereferencing device data"]
     pub const fn row_pointer(self) -> u32 {
         self.row
     }
 
     /// Match the exact active row's context, not merely a valid index.
-    #[must_use]
+    #[must_use = "check exact context ownership of the active row"]
     pub fn matches(self, row: TableEntry, index: u8) -> bool {
         let config = row.configuration();
         index < TABLE_COUNT
@@ -126,25 +126,25 @@ pub struct Snapshot {
 
 impl Snapshot {
     /// Complete original row, including its embedded timer.
-    #[must_use]
+    #[must_use = "retain the complete original row and timer bytes"]
     pub const fn row(&self) -> &TableEntry {
         &self.row
     }
 
     /// Selected context, including a stale selector in a vacant row.
-    #[must_use]
+    #[must_use = "distinguish absent or stale context selectors from allocated contexts"]
     pub const fn context(&self) -> Option<Context> {
         self.context
     }
 
     /// Both original radio heaps, even when no pointer matched.
-    #[must_use]
+    #[must_use = "inspect both original physical timer heaps"]
     pub const fn heaps(&self) -> &[HeapScan; 2] {
         &self.heaps
     }
 
     /// Inspect pointer membership without claiming an atomic snapshot.
-    #[must_use]
+    #[must_use = "distinguish absent and ambiguous original timer membership"]
     pub fn timer(&self) -> TimerPresence {
         if self.heaps.iter().any(|heap| heap.unavailable) {
             return TimerPresence::Unavailable;
@@ -176,14 +176,14 @@ impl Snapshot {
     }
 
     /// Whether the original active row and selected allocated context match.
-    #[must_use]
+    #[must_use = "verify that an active row matches its allocated context"]
     pub fn context_matches(&self) -> bool {
         self.context
             .is_some_and(|context| context.matches(self.row, self.index))
     }
 
     /// Raw embedded deadline, kind, and owner back-pointer.
-    #[must_use]
+    #[must_use = "retain original timer fields without assuming calibrated clock semantics"]
     pub fn embedded_timer(&self) -> (u64, u32, u32) {
         let (words, _) = self.row.bytes().as_chunks::<4>();
         (
@@ -200,7 +200,7 @@ impl Snapshot {
     /// The observed heap must agree with the acknowledged BSS radio.
     /// An unresolved radio still exposes raw membership through `timer()`.
     /// Neither this nor repeated agreement establishes actual wakefulness.
-    #[must_use]
+    #[must_use = "correlate timer membership to its acknowledged BSS radio"]
     pub fn linked_timer(&self) -> Option<HeapMatch> {
         let TimerPresence::Present(found) = self.timer() else {
             return None;
@@ -227,7 +227,7 @@ pub struct Scratch {
 
 impl Scratch {
     /// Empty storage, not a qualified observation.
-    #[must_use]
+    #[must_use = "provide independently owned scratch for the paired observations"]
     pub const fn new() -> Self {
         const EMPTY_HEAP: HeapScan = HeapScan {
             before: 0,
@@ -265,25 +265,25 @@ pub struct Sample<'a> {
 
 impl Sample<'_> {
     /// Original acknowledged BSS incarnation.
-    #[must_use]
+    #[must_use = "retain the BSS identity for both paired scheduler samples"]
     pub const fn binding(&self) -> TsfBinding {
         self.binding
     }
 
     /// Global row index selected before either read.
-    #[must_use]
+    #[must_use = "compare the original global table index"]
     pub const fn index(&self) -> u8 {
         self.index
     }
 
     /// Both complete observations. No autonomous firmware lock is held.
-    #[must_use]
+    #[must_use = "inspect both samples without inferring firmware atomicity"]
     pub const fn snapshots(&self) -> &[Snapshot; 2] {
         self.snapshots
     }
 
     /// Compare just the copied configuration, using the same table reader.
-    #[must_use]
+    #[must_use = "compare the copied table configuration separately from timer membership"]
     pub const fn table(&self) -> TableSample {
         TableSample {
             binding: self.binding,
@@ -303,19 +303,19 @@ pub struct PublishedSample<'a> {
 
 impl PublishedSample<'_> {
     /// Original joined command; rejoin it at the owner after physical reads.
-    #[must_use]
+    #[must_use = "rejoin the original command receipt after reading physical state"]
     pub const fn publication(&self) -> &Publication {
         &self.publication
     }
 
     /// Raw paired scheduler observations.
-    #[must_use]
+    #[must_use = "retain the paired original context and heap observations"]
     pub const fn sample(&self) -> &Sample<'_> {
         &self.sample
     }
 
     /// Configuration comparison independent of the context/timer state.
-    #[must_use]
+    #[must_use = "compare configuration without asserting a timer or producer fence"]
     pub fn compare_table(&self) -> TableComparison {
         self.sample.table().compare(self.publication.record())
     }

@@ -41,13 +41,13 @@ pub struct Sample {
 
 impl Sample {
     /// Original acknowledged BSS revision, not a recycled BSS index.
-    #[must_use]
+    #[must_use = "correlate both reads to the original BSS incarnation"]
     pub const fn binding(self) -> TsfBinding {
         self.binding
     }
 
     /// Retain both actual reads, including changing opaque fields.
-    #[must_use]
+    #[must_use = "preserve both raw reads rather than infer a stable state"]
     pub const fn entries(self) -> [Diagnostic; 2] {
         [self.before, self.after]
     }
@@ -55,7 +55,7 @@ impl Sample {
     /// The observed flag, flow selectors and count match in both reads.
     /// This does not prove that the values stayed constant between reads,
     /// that an agreement was installed, or that RF was awake.
-    #[must_use]
+    #[must_use = "check repeated configuration without inferring installation"]
     pub fn fields_match(self) -> bool {
         self.before.agreement_flag() == self.after.agreement_flag()
             && self.before.flow_ids() == self.after.flow_ids()
@@ -113,13 +113,13 @@ fn entry<E>(read: &mut impl FnMut(u32) -> Result<u32, E>, bss: u8) -> Result<Dia
 
 impl Layout {
     /// Qualify only the exact retained firmware images of this boot.
-    #[must_use]
+    #[must_use = "use diagnostics only for the exact qualified firmware boot"]
     pub fn qualify(epoch: Epoch, digests: Digests) -> Option<Self> {
         (digests == Digests::WYSE).then_some(Self(epoch))
     }
 
     /// Original physical boot identity.
-    #[must_use]
+    #[must_use = "reject diagnostics from another physical boot"]
     pub const fn epoch(self) -> Epoch {
         self.0
     }
@@ -188,26 +188,26 @@ pub struct TableEntry([u8; 80]);
 
 impl TableEntry {
     /// All original bytes, including moving window fields and opaque state.
-    #[must_use]
+    #[must_use = "retain opaque and dynamic bytes as original evidence"]
     pub const fn bytes(&self) -> &[u8; 80] {
         &self.0
     }
 
     /// Raw validity byte, not an inferred boolean.
-    #[must_use]
+    #[must_use = "distinguish vacant from active and unknown validity states"]
     pub const fn valid(self) -> u8 {
         self.0[0x20]
     }
 
     /// Firmware-initialized row identity.
-    #[must_use]
+    #[must_use = "validate the original firmware row identity"]
     pub const fn index(self) -> u8 {
         self.0[0x2b]
     }
 
     /// Full original configuration. These bytes are not authoritative
     /// configuration when the validity byte is zero.
-    #[must_use]
+    #[must_use = "compare configuration only when its original validity is established"]
     pub const fn configuration(self) -> Configuration {
         let b = self.0;
         let (words, _) = b.as_chunks::<8>();
@@ -239,13 +239,13 @@ pub struct Publication {
 
 impl Publication {
     /// Original agreement/action identity, not merely a recycled row index.
-    #[must_use]
+    #[must_use = "bind reads to the exact original action ticket"]
     pub const fn ticket(&self) -> Ticket {
         self.ticket
     }
 
     /// Original acknowledged BSS incarnation.
-    #[must_use]
+    #[must_use = "validate the original BSS before and after the read"]
     pub const fn binding(&self) -> TsfBinding {
         self.binding
     }
@@ -264,7 +264,7 @@ impl Publication {
     }
 
     /// Exact record that reached the original producer.
-    #[must_use]
+    #[must_use = "compare against the record that actually reached the producer"]
     pub const fn record(&self) -> Record {
         self.record
     }
@@ -284,13 +284,13 @@ pub struct PublishedSample {
 
 impl PublishedSample {
     /// Original joined publication used for these physical reads.
-    #[must_use]
+    #[must_use = "rejoin the observation to the exact still-retained publication"]
     pub const fn publication(&self) -> &Publication {
         &self.publication
     }
 
     /// Both original raw rows.
-    #[must_use]
+    #[must_use = "inspect both original table reads before interpreting evidence"]
     pub const fn sample(&self) -> &TableSample {
         &self.sample
     }
@@ -327,20 +327,20 @@ pub enum TableComparison {
 
 impl TableSample {
     /// Original acknowledged BSS incarnation.
-    #[must_use]
+    #[must_use = "retain the acknowledged BSS incarnation across the read"]
     pub const fn binding(&self) -> TsfBinding {
         self.binding
     }
 
     /// Global firmware table index (not a BSS index).
-    #[must_use]
+    #[must_use = "compare the actual global table index independently of the BSS index"]
     pub const fn index(&self) -> u8 {
         self.index
     }
 
     /// Preserve both complete reads without treating moving windows as changes
     /// to the installed configuration.
-    #[must_use]
+    #[must_use = "preserve both raw rows including changing timing fields"]
     pub const fn entries(&self) -> [TableEntry; 2] {
         [self.before, self.after]
     }
@@ -348,7 +348,7 @@ impl TableSample {
     /// Compare the copied fields with an exact original command. A vacant
     /// row does not establish peer cleanup, an ACK does not establish
     /// installation, and identical reads do not exclude an ABA transition.
-    #[must_use]
+    #[must_use = "distinguish matched configuration from independent physical completion"]
     pub fn compare(&self, record: Record) -> TableComparison {
         let b = record.bytes();
         if self.index != b[8] || self.binding.query.bss != b[15] {

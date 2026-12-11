@@ -766,7 +766,7 @@ pub struct CommandGate<'a, 'b> {
 
 impl CommandGate<'_, '_> {
     /// Original action identity for routing the final association gate.
-    #[must_use]
+    #[must_use = "route publication through the original association action"]
     pub const fn ticket(&self) -> twt::Ticket {
         self.prepared.ticket
     }
@@ -807,7 +807,7 @@ pub struct CommandJoin {
 
 impl CommandJoin {
     /// Exact original action; useful for routing to the original owner.
-    #[must_use]
+    #[must_use = "join the original MCU result to its retained action"]
     pub const fn ticket(&self) -> twt::Ticket {
         self.ticket
     }

@@ -183,7 +183,7 @@ impl<A: AsRef<[Slot]> + AsMut<[Slot]>, R: AsRef<[ReceiptSlot]> + AsMut<[ReceiptS
     }
 
     /// Exact native physical device and boot incarnation.
-    #[must_use]
+    #[must_use = "bind retirement and all operations to the original device boot"]
     pub const fn boot(&self) -> Epoch {
         self.boot
     }
@@ -204,7 +204,7 @@ impl<A: AsRef<[Slot]> + AsMut<[Slot]>, R: AsRef<[ReceiptSlot]> + AsMut<[ReceiptS
     }
 
     /// The original shared authority for observation and service prediction.
-    #[must_use]
+    #[must_use = "consult the original agreement authority for service-window prediction"]
     pub const fn authority(&self) -> &Authority<A> {
         &self.authority
     }
@@ -886,7 +886,7 @@ impl<A: AsRef<[Slot]> + AsMut<[Slot]>, R: AsRef<[ReceiptSlot]> + AsMut<[ReceiptS
     }
 
     /// All original agreements and their protocol receipts have joined.
-    #[must_use]
+    #[must_use = "check that all original protocol receipts have joined before release"]
     pub fn drained(&self) -> bool {
         self.authority.drained() && self.receipts.as_ref().iter().all(|slot| slot.0.is_none())
     }
