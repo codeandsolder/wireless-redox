@@ -708,10 +708,7 @@ impl<T, B: TxIo, O: AsRef<[OwnerSlot<T>]> + AsMut<[OwnerSlot<T>]>> Tx<T, B, O> {
                     .map_err(Error::Transport)?,
                 (None, None, None, Submission::Service) => (),
                 (None, None, Some(token), Submission::BroadcastTtlm(expected))
-                    if token == *expected =>
-                {
-                    ()
-                }
+                    if token == *expected => {}
                 _ => return Err(Error::Transport(transport::Error::InvalidReservation).into()),
             }
             transport
