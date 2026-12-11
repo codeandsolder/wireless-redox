@@ -7,6 +7,8 @@
 //! consumes credits, cancellation returns them. DMA completion alone never
 //! returns HTC credits. A new boot identity requires actual device quiescence.
 
+mod ppe_route;
+
 use crate::{
     dp_lmac, dynamic_link,
     htc::{self, ConnectRequest, ConnectResponse, Endpoint, Header, Ready, Service, Trailer},
@@ -67,6 +69,8 @@ pub enum Error {
     Vdev(vdev::Error),
     /// Peer lifecycle validation failed.
     Peer(peer::Error),
+    /// Original PPE port/peer route authorization was rejected.
+    PpeRoute(crate::ppe_direct_switch::Error),
     /// Per-peer link policy admission or publication failed.
     PeerLinkPriority(crate::peer_link_priority::Error),
     /// Peer mapping observation has an invalid wire schema.
@@ -578,6 +582,8 @@ pub type VdevFrame = CommandFrame<{ wmi_vdev::MAX_COMMAND_BYTES + 8 }, vdev::Tic
 pub type BeaconFrame = ScratchFrame<vdev::Ticket>;
 /// Encoded peer creation, association, or deletion command.
 pub type PeerFrame = ScratchFrame<peer::Ticket>;
+/// Encoded original PPE peer-route command and its transport ticket.
+pub type PpeRouteFrame = CommandFrame<{ crate::ppe_direct_switch::PEER_ROUTE_BYTES + 8 }>;
 
 impl<const N: usize, T: Copy> CommandFrame<N, T> {
     /// Complete header and payload bytes to map for transmission.
@@ -625,6 +631,7 @@ enum LinkCommand {
 // closure. Retain the link-specific incarnation/epoch in that same scope.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PublicationScope {
+    PpeRoute(ControlTicket),
     PeerPriority(ControlTicket),
     Twt(ControlTicket),
     Smps(ControlTicket),
@@ -638,6 +645,7 @@ enum PublicationScope {
 impl PublicationScope {
     const fn purpose(self) -> Purpose {
         match self {
+            Self::PpeRoute(ticket) => Purpose::PpeRoute(ticket),
             Self::PeerPriority(ticket) => Purpose::PeerLinkPriority(ticket),
             Self::Twt(ticket) => Purpose::TwtDialog(ticket),
             Self::Smps(ticket) => Purpose::Smps(ticket),
@@ -649,6 +657,7 @@ impl PublicationScope {
 // One validated scoped command, committed only after all descriptors
 // have been staged. Ordinary CE batches do not carry this record.
 enum ScopedCommit {
+    PpeRoute,
     PeerPriority,
     Twt(TwtCommit),
     Smps,
@@ -675,6 +684,7 @@ enum Purpose {
         management_drain: bool,
     },
     Peer(peer::Ticket),
+    PpeRoute(ControlTicket),
     PeerLinkPriority(ControlTicket),
     UlOfdma(NonZeroU64),
     TwtRadio(ControlTicket),
@@ -1128,6 +1138,7 @@ pub struct Transport {
     dfs_offload: Option<ControlTicket>,
     echo: wmi_echo::Lane,
     twt_radio: TwtRadioPhase,
+    ppe_route_prepared: Option<ppe_route::Prepared>,
     twt_prepared: Option<TwtPrepared>,
     peer_priority: Option<peer_link_priority::Pending>,
     publication_scope: Option<PublicationScope>,
@@ -1196,6 +1207,7 @@ impl TransportSlot {
             dfs_offload: None,
             echo: wmi_echo::Lane::new(),
             twt_radio: TwtRadioPhase::Inactive,
+            ppe_route_prepared: None,
             twt_prepared: None,
             peer_priority: None,
             publication_scope: None,
@@ -1995,13 +2007,20 @@ impl Transport {
             .ok_or(Error::InvalidReservation)
     }
 
-    fn runtime_radio(&self) -> Result<RadioReady, Error> {
-        let ready = self.radio_ready().ok_or(Error::RadioNotReady)?;
+    fn runtime_radio_ref(&self) -> Result<&RadioReady, Error> {
+        if !matches!(self.lane, Lane::Running) {
+            return Err(Error::RadioNotReady);
+        }
+        let ready = self.radio_ready.as_ref().ok_or(Error::RadioNotReady)?;
         self.htt_version().ok_or(Error::HttNotReady)?;
         if !self.lmac_published() {
             return Err(Error::LmacNotReady);
         }
         Ok(ready)
+    }
+
+    fn runtime_radio(&self) -> Result<RadioReady, Error> {
+        self.runtime_radio_ref().copied()
     }
 
     /// Original firmware rules for the selected PHY, not RF authorization.
@@ -3789,6 +3808,9 @@ impl Transport {
             }
         }
         match reservation.purpose {
+            Purpose::PpeRoute(ticket) => self
+                .validate_ppe_route(ticket, peers, publish)
+                .map(|()| None),
             Purpose::PeerLinkPriority(ticket) => {
                 self.validate_peer_priority(ticket, peers, publish)?;
                 Ok(None)
@@ -4117,6 +4139,7 @@ impl Transport {
                 let id = wmi::Header::from_wire(*header).id;
                 wmi_vdev::is_command(id)
                     || wmi_peer::is_command(id)
+                    || id.get() == crate::ppe_direct_switch::PEER_ROUTE_COMMAND
                     || wmi_regulatory::is_command(id)
                     || wmi_dfs::is_command(id)
                     || matches!(id.get(), dynamic_link::QUERY_CMD | dynamic_link::REMOVE_CMD)
@@ -4239,6 +4262,7 @@ impl Transport {
                 | Purpose::Management(_)
                 | Purpose::Vdev { .. }
                 | Purpose::Peer(_)
+                | Purpose::PpeRoute(_)
                 | Purpose::PeerLinkPriority(_)
                 | Purpose::UlOfdma(_)
                 | Purpose::TwtRadio(_)
@@ -4350,6 +4374,7 @@ impl Transport {
                 | Purpose::Management(_)
                 | Purpose::Vdev { .. }
                 | Purpose::Peer(_)
+                | Purpose::PpeRoute(_)
                 | Purpose::PeerLinkPriority(_)
                 | Purpose::UlOfdma(_)
                 | Purpose::TwtRadio(_)
@@ -4439,6 +4464,9 @@ impl Transport {
         }
         if let Purpose::Link(command) = reservation.purpose {
             self.cancel_link_prevalidated(command);
+        }
+        if matches!(reservation.purpose, Purpose::PpeRoute(_)) {
+            self.ppe_route_prepared = None;
         }
         if matches!(reservation.purpose, Purpose::TwtDialog(_)) {
             self.twt_prepared = None;
@@ -4586,6 +4614,7 @@ impl Transport {
 
     fn scoped_commit(&self, scope: PublicationScope) -> Result<ScopedCommit, Error> {
         Ok(match scope {
+            PublicationScope::PpeRoute(_) => ScopedCommit::PpeRoute,
             PublicationScope::PeerPriority(_) => ScopedCommit::PeerPriority,
             PublicationScope::Smps(_) => ScopedCommit::Smps,
             PublicationScope::Link { command, epoch, .. } => ScopedCommit::Link { command, epoch },
@@ -4607,6 +4636,7 @@ impl Transport {
 
     fn commit_scope(&mut self, commit: &ScopedCommit) {
         match *commit {
+            ScopedCommit::PpeRoute => self.ppe_route_prepared = None,
             ScopedCommit::PeerPriority => self.peer_priority = None,
             ScopedCommit::Smps => self.smps_prepared = None,
             ScopedCommit::Link { command, epoch } => self.commit_link_prevalidated(command, epoch),
@@ -4665,7 +4695,7 @@ impl Transport {
         if reservation.management_identity().is_some()
             || matches!(
                 reservation.purpose,
-                Purpose::Link(_) | Purpose::PeerLinkPriority(_)
+                Purpose::Link(_) | Purpose::PeerLinkPriority(_) | Purpose::PpeRoute(_)
             )
             || reservation.ul_ofdma_generation().is_some()
             || matches!(
