@@ -75,6 +75,31 @@ mod ppe_codegen {
     static POLL: fn(&mut Runtime, &mut Service<'_>, NonZeroUsize) -> Result<Poll> = Runtime::poll;
 }
 
+// Instantiate the borrowed original AP TTLM template boundary.
+mod broadcast_ttlm_codegen {
+    use super::{
+        ap_control::TemplateBytes, ath12k_production::broadcast_ttlm as native, data_vdev,
+    };
+    use wireless_ath12k::broadcast_ttlm::{BeaconView, Error, QualifiedBeacons, Slot, Ticket};
+    use wireless_cfg80211::runtime::ap::Binding;
+    use wireless_mac80211::ap::lifecycle::{ApLink, Ticket as ApTicket};
+
+    #[used]
+    static STAGED: for<'a> fn(
+        Binding,
+        data_vdev::Binding,
+        &'a ApLink<(), TemplateBytes>,
+        ApTicket,
+    ) -> Result<BeaconView<'a>, Error> = native::staged_beacon::<()>;
+
+    #[used]
+    static QUALIFY: for<'a> fn(
+        &Slot,
+        Ticket,
+        &'a [BeaconView<'a>],
+    ) -> Result<QualifiedBeacons<'a>, Error> = Slot::qualify_beacons;
+}
+
 // Instantiate the native passive PMLO receive and allocation paths.
 mod pmlo_codegen {
     use super::{ath12k_production::pmlo_telemetry as native, streaming::CpuPacket};
@@ -648,7 +673,7 @@ mod startup_codegen {
         fn datapath_sink(&self, _: BootIdentity) -> Result<Self::Sink> {
             Ok(Self)
         }
-        fn receive(&self, _: BootIdentity, _: htc_ingress::Event, _: streaming::CpuPacket) {}
+        fn receive(&self, _: BootIdentity, _: htc_ingress::Delivery<streaming::CpuPacket>) {}
         fn management_retired(&self, _: htc::management::Retired) {}
         fn rejected(&self, _: BootIdentity, _: htc_ingress::Error) {}
         fn fault(&self, _: BootIdentity, _: htc::Fault) {}
@@ -1010,6 +1035,115 @@ mod startup_codegen {
     > = Group::start_once;
     type Owner = hif_start::Owner<ProbeProtocol>;
     type Controller = htc::Controller<ProbeProtocol>;
+    use wireless_ath12k::dynamic_link::{LinkInfo, Query, ReportStamp, RouteInput, Ticket};
+    use wireless_mac80211::link_reconfiguration::Authority;
+
+    #[used]
+    static AP_REMOVAL_PREPARE: fn(
+        &Controller,
+        wireless_ath12k::dynamic_link::ap_removal::ApRemovalRoute<'_>,
+        &[u8],
+    ) -> core::result::Result<htc::Pending, htc::PrepareError> = Controller::prepare_ap_removal;
+    #[used]
+    static AP_REMOVAL_PUBLISH: fn(
+        &Controller,
+        &super::service::Hif<Controller>,
+        &mut htc::Pending,
+        wireless_ath12k::dynamic_link::ap_removal::ApRemovalRoute<'_>,
+    ) -> core::result::Result<bool, htc::PublishError> = Controller::publish_ap_removal;
+
+    #[used]
+    static AP_PROBE_ADVERTISEMENT: fn(
+        &Controller,
+        &wireless_ath12k::htc_ingress::Delivery<super::streaming::CpuPacket>,
+        wireless_mac80211::mlme::topology::Address,
+        &[htc::ProbeRoute<'_, ProbeProtocol>],
+        &mut [u8],
+        &mut wireless_mac80211::mlme::topology::Scratch<'_>,
+    ) -> core::result::Result<
+        bool,
+        super::ath12k_production::dynamic_link::Failure,
+    > = super::ath12k_production::dynamic_link::update_probe_response::<ProbeProtocol>;
+
+    #[used]
+    static AP_PROBE_FAILURE: fn(super::ath12k_production::dynamic_link::Failure) = |failure| {
+        use super::ath12k_production::dynamic_link::Failure;
+        match failure {
+            Failure::Ingress(error) => kernel::pr_err!("AP probe ingress: {:?}\n", error),
+            Failure::Advertisement(error) => {
+                kernel::pr_err!("AP removal advertisement: {:?}\n", error)
+            }
+        }
+    };
+
+    #[used]
+    static AP_COUNTDOWN_CONSUME: fn(
+        &Controller,
+        wireless_ath12k::dynamic_link::ap_removal::ApRemovalStamp,
+        wireless_ath12k::dynamic_link::ap_removal::ApRemovalRoute<'_>,
+    ) -> core::result::Result<
+        wireless_ath12k::dynamic_link::Countdown,
+        wireless_ath12k::htc_ingress::Error,
+    > = Controller::consume_ap_removal_countdown;
+
+    #[used]
+    static AP_REMOVAL_FENCE: unsafe fn(
+        &Controller,
+        wireless_ath12k::dynamic_link::ap_removal::ApRemovalTicket,
+    ) -> core::result::Result<
+        (),
+        wireless_ath12k::htc_ingress::Error,
+    > = Controller::ap_removal_ingress_fenced;
+
+    #[used]
+    static LINK_QUERY_PREPARE: fn(
+        &Controller,
+        Query,
+        &[RouteInput<'_>],
+        &[&Controller],
+        &Authority,
+    ) -> core::result::Result<htc::Pending, htc::PrepareError> = Controller::prepare_link_query;
+    #[used]
+    static LINK_QUERY_PUBLISH: fn(
+        &Controller,
+        &super::service::Hif<Controller>,
+        &mut htc::Pending,
+        &[RouteInput<'_>],
+        &[&Controller],
+        &Authority,
+    ) -> core::result::Result<bool, htc::PublishError> = Controller::publish_link_query;
+    #[used]
+    static LINK_QUERY_COMPLETE: fn(
+        &Controller,
+        ReportStamp,
+        &[RouteInput<'_>],
+        &[&Controller],
+        &Authority,
+    )
+        -> core::result::Result<Option<LinkInfo>, htc::PrepareError> =
+        |controller, stamp, routes, controllers, authority| {
+            controller.complete_link_query(stamp, routes, controllers, authority, |report| {
+                report
+                    .observe(stamp.ticket().query().binding.link)
+                    .ok()
+                    .flatten()
+            })
+        };
+    #[used]
+    static LINK_QUERY_TIMEOUT: fn(
+        &Controller,
+        Ticket,
+    ) -> core::result::Result<bool, htc_ingress::Error> = Controller::link_query_timeout_if_pending;
+    #[used]
+    static LINK_QUERY_ABANDON: fn(
+        &Controller,
+        Ticket,
+    ) -> core::result::Result<(), htc_ingress::Error> = Controller::abandon_link_query;
+    #[used]
+    static LINK_QUERY_FENCE: unsafe fn(
+        &Controller,
+        Ticket,
+    ) -> core::result::Result<(), htc_ingress::Error> = Controller::link_query_ingress_fenced;
     use wireless_ath12k::clock_telemetry as timing;
     use wireless_mac80211::clock_correlation as correlation;
     type ReferenceWindow = htc::clock_telemetry::ReferenceWindow;
@@ -1039,7 +1173,9 @@ mod startup_codegen {
     static REFERENCE_FIT: fn(
         &mut ReferenceWindow,
     ) -> core::result::Result<correlation::Mapping, timing::Error> = ReferenceWindow::fit;
-    type TwtDialogs = wireless_ath12k::twt_dialog::owner::Dialogs<[wireless_ath12k::twt_dialog::owner::DialogSlot; 2]>;
+    type TwtDialogs = wireless_ath12k::twt_dialog::owner::Dialogs<
+        [wireless_ath12k::twt_dialog::owner::DialogSlot; 2],
+    >;
     type TwtAuthority = wireless_mac80211::twt::Authority<[wireless_mac80211::twt::Slot; 2]>;
     #[used]
     static TWT_DIALOG_RESERVE: fn(
@@ -1091,8 +1227,7 @@ mod startup_codegen {
         &[&Controller],
         &[wireless_ath12k::peer::LinkId],
         wireless_ath12k::peer_link_priority::Publication<'_>,
-    ) -> core::result::Result<bool, htc::PublishError> =
-        Controller::publish_peer_link_priority;
+    ) -> core::result::Result<bool, htc::PublishError> = Controller::publish_peer_link_priority;
     #[used]
     static TWT_DIALOG_PREPARE: fn(
         &Controller,
@@ -1311,6 +1446,40 @@ mod startup_codegen {
         wireless_ath12k::wmi_echo::Ticket,
     ) -> core::result::Result<bool, htc_ingress::Error> = Controller::echo_timeout_if_pending;
     #[used]
+    static BROADCAST_TTLM_ARM: fn(
+        &Controller,
+        &mut wireless_ath12k::broadcast_ttlm::Slot,
+        wireless_ath12k::broadcast_ttlm::Ticket,
+        wireless_ath12k::transport::VifTarget,
+    ) -> core::result::Result<(), htc::PrepareError> = Controller::arm_broadcast_ttlm;
+    #[used]
+    static BROADCAST_TTLM_PREPARE: fn(
+        &Controller,
+        &mut wireless_ath12k::broadcast_ttlm::Slot,
+        wireless_ath12k::broadcast_ttlm::Ticket,
+        &[u8],
+        &wireless_ath12k::broadcast_ttlm::QualifiedBeacons<'_>,
+    ) -> core::result::Result<
+        htc::broadcast_mapping::Pending,
+        htc::PrepareError,
+    > = Controller::prepare_broadcast_ttlm;
+    #[used]
+    static BROADCAST_TTLM_PUBLISH: fn(
+        &Controller,
+        &super::service::Hif<Controller>,
+        &mut htc::broadcast_mapping::Pending,
+        &mut wireless_ath12k::broadcast_ttlm::Slot,
+        &mut wireless_mac80211::tid_link::Authority,
+        htc::broadcast_mapping::Cohort<'_, '_, ProbeProtocol>,
+    ) -> core::result::Result<bool, htc::PublishError> = Controller::publish_broadcast_ttlm;
+    #[used]
+    static BROADCAST_TTLM_CANCEL: fn(
+        &Controller,
+        &mut htc::broadcast_mapping::Pending,
+        &mut wireless_ath12k::broadcast_ttlm::Slot,
+    ) -> core::result::Result<(), htc::PublishError> = Controller::cancel_broadcast_ttlm;
+
+    #[used]
     static BEACON_PREPARE: fn(
         &Controller,
         wireless_ath12k::wmi_beacon::Template<'_>,
@@ -1514,27 +1683,33 @@ static PLATFORM_SEAL: fn(
 // The probe owns no TX monitor DMA rings and must never publish a filter.
 mod tx_monitor_codegen {
     use wireless_ath12k::tx_monitor::{
-        CONFIG_BYTES, Completion, Config, Destination, End, Error, PacketReference,
-        Phy, PowerPair, Ppdu, Record, Reuse, Tlv,
+        CONFIG_BYTES, Completion, Config, Destination, End, Error, PacketReference, Phy, PowerPair,
+        Ppdu, Record, Reuse, Tlv,
     };
 
     #[used]
     static CONFIG: fn(Config) -> Result<[u8; CONFIG_BYTES], Error> = Config::encode;
     #[used]
-    static TLV: for<'a> fn(&'a [u8]) -> Result<(Tlv<'a>, &'a [u8]), Error> = |bytes| Tlv::split(bytes);
+    static TLV: for<'a> fn(&'a [u8]) -> Result<(Tlv<'a>, &'a [u8]), Error> =
+        |bytes| Tlv::split(bytes);
     #[used]
     static DECODE: for<'a> fn(Tlv<'a>) -> Result<Record<'a>, Error> = |tlv| tlv.decode();
     #[used]
     static DESTINATION: fn(Destination) -> Completion = Destination::completion;
     #[used]
-    static TERMINAL: fn(End<'_>) -> (Reuse, PowerPair) =
-        |end| (end.reuse(), end.commanded_power());
+    static TERMINAL: fn(End<'_>) -> (Reuse, PowerPair) = |end| (end.reuse(), end.commanded_power());
     #[used]
     static PROGRAMMED: fn(Phy<'_>) -> PowerPair = |phy| phy.programmed_power();
     #[used]
     static GRANTED: fn(Ppdu<'_>) -> PowerPair = |ppdu| ppdu.granted_power();
     #[used]
-    static PACKET: fn(PacketReference<'_>) -> (u64, u16, bool, bool, bool) =
-        |packet| (packet.cookie(), packet.dma_bytes(), packet.continuation(),
-                  packet.truncated(), packet.has_reserved_bits());
+    static PACKET: fn(PacketReference<'_>) -> (u64, u16, bool, bool, bool) = |packet| {
+        (
+            packet.cookie(),
+            packet.dma_bytes(),
+            packet.continuation(),
+            packet.truncated(),
+            packet.has_reserved_bits(),
+        )
+    };
 }

@@ -280,6 +280,16 @@ impl<C, T> ApLink<C, T> {
         self.active.as_ref()
     }
 
+    /// Identity of the original active beacon producer, distinct from a
+    /// subsequent start of the same registered link.
+    #[must_use = "bind countdowns to the exact active beacon incarnation"]
+    pub const fn beacon_identity(&self) -> Option<BeaconIdentity> {
+        match &self.clock {
+            Some(clock) => Some(clock.identity()),
+            None => None,
+        }
+    }
+
     /// Borrow the outstanding beacon update.
     #[must_use = "the returned template is not otherwise used"]
     pub const fn replacement(&self) -> Option<&T> {
