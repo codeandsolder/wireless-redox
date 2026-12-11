@@ -15,12 +15,12 @@ use wireless_mt7925::{
     pci::{RingKind, RingMemory},
     plane::Disposition,
     pm,
-    session::{Ingress, Session},
-    transport::SessionTransport,
+    session::Session,
+    transport::{Routed, SessionTransport},
 };
 
 use super::{
-    mt7925::{CommandRing, HardwareRing, Platform, ReceiveQueue, ReceiveSink, Slots},
+    mt7925::{CommandRing, DrainOwner, HardwareRing, Platform, ReceiveQueue, ReceiveSink, Slots},
     mt7925_inbox::{Events, Mailbox, MailboxLink, Router},
     mt7925_irq::{Fault, Pass, Service},
     mt7925_setup::Failure as SetupFailure,
@@ -133,11 +133,10 @@ impl<E: Events> Commands<E> {
             let Some(frame) = r.mailbox.try_receive(r.scratch.as_mut_slice())? else {
                 return Ok(false);
             };
-            let bytes = r.scratch.as_slice().get(..frame.len).ok_or(EOVERFLOW)?;
-            match r.session.receive(frame.epoch, bytes).map_err(|_| EIO)? {
-                Ingress::Event(event) => r.events.event(event)?,
-                Ingress::Unmatched => {}
-                Ingress::Completed { .. } => return Err(EIO),
+            match frame.route(&mut r.session, r.scratch.as_slice()).map_err(|_| EIO)? {
+                Routed::Event(observation) => r.events.event(observation)?,
+                Routed::Unmatched => {}
+                Routed::Completed { .. } => return Err(EIO),
             }
         }
         Ok(true)
@@ -190,6 +189,18 @@ pub(crate) enum PowerFailure {
     Kernel(Error),
     Protocol(pm::Failure<dma_link::Error<Error, Error>>),
     ReceiveFilter(filter::Failure<dma_link::Error<Error, Error>>),
+}
+
+/// Exact removal whose ordered host event prefixes have joined. The
+/// constructor is private to the physical RX/mailbox service. This does
+/// not confer authority over unrelated WCIDs or a replacement incarnation.
+#[derive(Clone, Copy)]
+pub(crate) struct StationEventsJoined(wireless_mt7925::station::Removed);
+
+impl StationEventsJoined {
+    pub(super) const fn removal(self) -> wireless_mt7925::station::Removed {
+        self.0
+    }
 }
 
 /// Independent command and RX locks. RX never waits for the command lock,
@@ -399,6 +410,7 @@ impl<EV: Events, S: ReceiveSink, T, F> Engine<EV, S, T, F> {
         owner: &mut hif::Owner,
         policy: &mut pm::Owner,
         filter: &mut filter::Owner,
+        validate_gate: impl FnOnce() -> Result,
     ) -> core::result::Result<(), PowerFailure>
     where
         T: DataTx,
@@ -412,6 +424,8 @@ impl<EV: Events, S: ReceiveSink, T, F> Engine<EV, S, T, F> {
             .with_transport(|transport| policy.resume(transport, owner))
             .map_err(PowerFailure::Kernel)?
             .map_err(PowerFailure::Protocol)?;
+        // Do not reopen publication merely because the MCU event returned.
+        validate_gate().map_err(PowerFailure::Kernel)?;
         // HIF ring retention does not qualify RFCR retention. Rebuild the
         // previous receive classes with the global drop bit cleared.
         filter.invalidate();
@@ -467,13 +481,38 @@ impl<EV: Events, S: ReceiveSink, T, F> Engine<EV, S, T, F> {
         })
     }
 
-    /// Capture and retire the original ordered RX and mailbox prefixes
-    /// after the firmware-side publication barrier. Normal IRQ workers
-    /// also advance these prefixes; later home traffic cannot extend them.
-    /// No RX lock nests with the command lock.
+    /// Join only the MCU stream and mailbox after the qualified scan
+    /// marker. Scan output is restricted to that ordered stream.
     pub(super) fn drain_scan_events(&self, ticket: NativeTicket) -> Result<bool> {
-        let mcu = self.drain_rx_prefix(&self.mcu, ticket)?;
-        let data = self.drain_rx_prefix(&self.data, ticket)?;
+        self.drain_event_prefixes(DrainOwner::Scan(ticket))
+    }
+
+    /// Join both physical receive streams and the original MCU mailbox
+    /// after a genuine station-event producer exclusion proof.
+    ///
+    /// # Safety
+    /// The original station operation remains exclusively retained.
+    /// The platform proved that every old WCID/key event is already
+    /// visible in its physical receive stream and none can arrive later.
+    /// Firmware removal ACK, empty PLE queues, HIF idle, and completed
+    /// host TX alone are not sufficient. No reuse until this join succeeds.
+    pub(super) unsafe fn drain_station_events(
+        &self,
+        receipt: wireless_mt7925::station::Removed,
+    ) -> Result<Option<StationEventsJoined>> {
+        self.drain_event_prefixes(DrainOwner::Station(receipt))
+            .map(|done| done.then_some(StationEventsJoined(receipt)))
+    }
+
+    #[inline(never)]
+    fn drain_event_prefixes(&self, owner: DrainOwner) -> Result<bool> {
+        let mcu = self.drain_rx_prefix(&self.mcu, owner)?;
+        let data = match owner {
+            DrainOwner::Scan(_) => true,
+            DrainOwner::Station(_) => self.drain_rx_prefix(&self.data, owner)?,
+        };
+        // No RX lock nests with the command lock. The latter excludes
+        // a record taken from the mailbox but not yet handled.
         let mut slot = self.commands.lock();
         let commands = slot.as_mut().ok_or(ENODEV)?;
         if !commands.ordinary {
@@ -483,39 +522,41 @@ impl<EV: Events, S: ReceiveSink, T, F> Engine<EV, S, T, F> {
             commands.idle_events(self.budget.get())?;
             return Ok(false);
         }
-        self.mailbox.begin_scan_drain(ticket)?;
+        self.mailbox.begin_drain(owner)?;
         commands.idle_events(self.budget.get())?;
-        if !self.mailbox.scan_drained(ticket)? {
+        if !self.mailbox.drained(owner)? {
             return Ok(false);
         }
-        self.mailbox.finish_scan_drain(ticket)?;
+        self.mailbox.finish_drain(owner)?;
         drop(slot);
-        self.finish_rx_prefix(&self.mcu, ticket)?;
-        self.finish_rx_prefix(&self.data, ticket)?;
+        self.finish_rx_prefix(&self.mcu, owner)?;
+        if matches!(owner, DrainOwner::Station(_)) {
+            self.finish_rx_prefix(&self.data, owner)?;
+        }
         Ok(true)
     }
 
     fn drain_rx_prefix(
         &self,
         state: &Mutex<Option<Receive<S>>>,
-        ticket: NativeTicket,
+        owner: DrainOwner,
     ) -> Result<bool> {
         let mut state = state.lock();
         let receive = state.as_mut().ok_or(ENODEV)?;
-        receive.queue.begin_scan_drain(ticket)?;
-        if !receive.queue.scan_drained(ticket)? {
+        receive.queue.begin_drain(owner)?;
+        if !receive.queue.drained(owner)? {
             self.receive_locked(receive)?;
         }
-        receive.queue.scan_drained(ticket)
+        receive.queue.drained(owner)
     }
 
-    fn finish_rx_prefix(&self, state: &Mutex<Option<Receive<S>>>, ticket: NativeTicket) -> Result {
+    fn finish_rx_prefix(&self, state: &Mutex<Option<Receive<S>>>, owner: DrainOwner) -> Result {
         state
             .lock()
             .as_mut()
             .ok_or(ENODEV)?
             .queue
-            .finish_scan_drain(ticket)
+            .finish_drain(owner)
     }
 
     /// Take the original command pair after closing and joining every

@@ -109,6 +109,16 @@ static struct ifreq named(const char *name)
     return r;
 }
 
+static void check_tx_idle(const char *name)
+{
+    char path[128];
+    const char *fields[] = {"tx_packets", "tx_bytes", "tx_dropped"};
+    for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
+        snprintf(path, sizeof(path), "/sys/class/net/%s/statistics/%s", name, fields[i]);
+        contents(path, "0\n");
+    }
+}
+
 static void check_flags(const char *name, bool up)
 {
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
@@ -232,7 +242,7 @@ static uint16_t subscribe_config(int fd)
     struct packet p;
     receive(fd, &p);
     struct nlmsghdr *h = (void *)p.data;
-    require(NLMSG_OK(h, p.length) && h->nlmsg_type == GENL_ID_CTRL &&
+    require(NLMSG_OK(h, (unsigned int)p.length) && h->nlmsg_type == GENL_ID_CTRL &&
             h->nlmsg_seq == 1, "controller reply");
     require(text_is(genl_attr(h, CTRL_ATTR_FAMILY_NAME), "nl80211"), "family identity");
     uint16_t family = (uint16_t)number(genl_attr(h, CTRL_ATTR_FAMILY_ID), sizeof(uint16_t));
@@ -256,7 +266,7 @@ static uint64_t config_event(int fd, uint16_t family, uint8_t cmd, unsigned int 
     struct packet p;
     receive(fd, &p);
     struct nlmsghdr *h = (void *)p.data;
-    require(NLMSG_OK(h, p.length) && h->nlmsg_type == family &&
+    require(NLMSG_OK(h, (unsigned int)p.length) && h->nlmsg_type == family &&
             h->nlmsg_len >= NLMSG_HDRLEN + GENL_HDRLEN, "config event header");
     require(((struct genlmsghdr *)NLMSG_DATA(h))->cmd == cmd, "config event command");
     require(number(genl_attr(h, NL80211_ATTR_IFINDEX), sizeof(uint32_t)) == index &&
@@ -273,7 +283,7 @@ static void wiphy_event(int fd, uint16_t family, uint32_t index, const char *nam
     struct packet p;
     receive(fd, &p);
     struct nlmsghdr *h = (void *)p.data;
-    require(NLMSG_OK(h, p.length) && h->nlmsg_type == family && h->nlmsg_len >= NLMSG_HDRLEN + GENL_HDRLEN, "wiphy event header");
+    require(NLMSG_OK(h, (unsigned int)p.length) && h->nlmsg_type == family && h->nlmsg_len >= NLMSG_HDRLEN + GENL_HDRLEN, "wiphy event header");
     require(((struct genlmsghdr *)NLMSG_DATA(h))->cmd == NL80211_CMD_NEW_WIPHY, "wiphy event command");
     require(number(genl_attr(h, NL80211_ATTR_WIPHY), sizeof(uint32_t)) == index && text_is(genl_attr(h, NL80211_ATTR_WIPHY_NAME), name), "wiphy event identity");
     printf("NL80211 wiphy rename index=%u name=%s\n", index, name);
@@ -286,7 +296,7 @@ static void link_event(int fd, unsigned int type, unsigned int index, const char
         struct packet p;
         receive(fd, &p);
         int remaining = p.length;
-        for (struct nlmsghdr *h = (void *)p.data; NLMSG_OK(h, remaining);
+        for (struct nlmsghdr *h = (void *)p.data; remaining >= 0 && NLMSG_OK(h, (unsigned int)remaining);
              h = NLMSG_NEXT(h, remaining)) {
             if (h->nlmsg_type != type || h->nlmsg_len < NLMSG_LENGTH(sizeof(struct ifinfomsg)))
                 continue;
@@ -397,10 +407,13 @@ int main(void)
     require(command((char *const[]){"iw","phy",NULL}, true, "Wiphy radio-test", "redox-native0"), "renamed dump");
     no_config_event(events);
     check_flags("redox0", false);
+    check_tx_idle("redox0");
     require(command((char *const[]){"ip","link","set","dev","redox0","up",NULL}, true, NULL, NULL), "first admin up");
     check_flags("redox0", true);
+    check_tx_idle("redox0");
     require(command((char *const[]){"ip","link","set","dev","redox0","down",NULL}, true, NULL, NULL), "first admin down");
     check_flags("redox0", false);
+    check_tx_idle("redox0");
 
     require(command((char *const[]){"ip","link","set","dev","redox0","name","redox-renamed",NULL},
                     true, NULL, NULL), "rename");
@@ -413,6 +426,7 @@ int main(void)
 
     require(command((char *const[]){"ip","link","set","dev","redox-renamed","up",NULL}, true, NULL, NULL), "second admin up");
     check_flags("redox-renamed", true);
+    check_tx_idle("redox-renamed");
     /* Delete while up, requiring real Linux ndo_stop and original drain. */
     require(command((char *const[]){"iw","dev","redox-renamed","del",NULL}, true, NULL, NULL), "delete running endpoint");
     require(!if_nametoindex("redox-renamed"), "original Linux registration retired");
@@ -424,6 +438,7 @@ int main(void)
                     true, NULL, NULL), "reuse name after retirement");
     require(command((char *const[]){"ip","link","set","dev","redox0","up",NULL}, true, NULL, NULL), "replacement up");
     check_flags("redox0", true);
+    check_tx_idle("redox0");
     index = if_nametoindex("redox0");
     require(index > 1, "replacement ifindex");
     uint64_t replacement = config_event(events, family, NL80211_CMD_NEW_INTERFACE, index, "redox0");

@@ -216,27 +216,35 @@ fn nic_inventory_requires_matching_published_event_and_fenced_epoch() -> TestRes
     assert_eq!(descriptor[43], 6); // Event reply, no unified ACK.
     let packet = nic_packet(1, 0x43, 2);
     assert_eq!(
-        checked(session.receive(EPOCH, &packet))?,
+        checked(session.receive(EPOCH, wireless_mt7925::pci::RingKind::RxMcu, &packet))?,
         Ingress::Unmatched
     );
     checked(session.published(ticket))?;
     assert_eq!(
-        checked(session.receive(EPOCH, &nic_packet(1, 1, 2)))?,
+        checked(session.receive(
+            EPOCH,
+            wireless_mt7925::pci::RingKind::RxMcu,
+            &nic_packet(1, 1, 2)
+        ))?,
         Ingress::Unmatched
     );
     assert_eq!(
-        checked(session.receive(EPOCH, &nic_packet(2, 0x43, 2)))?,
+        checked(session.receive(
+            EPOCH,
+            wireless_mt7925::pci::RingKind::RxMcu,
+            &nic_packet(2, 0x43, 2)
+        ))?,
         Ingress::Unmatched
     );
     let event = nic_packet(1, 0x43, 6);
     assert!(matches!(
-        checked(session.receive(EPOCH, &event))?,
+        checked(session.receive(EPOCH, wireless_mt7925::pci::RingKind::RxMcu, &event))?,
         Ingress::Event(_)
     ));
     assert!(!session.is_idle());
     checked(session.fail(ticket))?;
     assert_eq!(
-        session.receive(EPOCH, &packet),
+        session.receive(EPOCH, wireless_mt7925::pci::RingKind::RxMcu, &packet),
         Err(SessionError::RecoveryRequired)
     );
     let next = Epoch {
@@ -248,14 +256,14 @@ fn nic_inventory_requires_matching_published_event_and_fenced_epoch() -> TestRes
         checked(session.prepare(capability::COMMAND, Reply::Event(0x43), 8, &mut descriptor))?;
     checked(session.published(owner))?;
     assert_eq!(
-        session.receive(EPOCH, &packet),
+        session.receive(EPOCH, wireless_mt7925::pci::RingKind::RxMcu, &packet),
         Err(SessionError::WrongEpoch)
     );
     assert_ne!(ticket, owner);
     let Ingress::Completed {
         ticket: completed,
         response: Response::Data(body),
-    } = checked(session.receive(next, &packet))?
+    } = checked(session.receive(next, wireless_mt7925::pci::RingKind::RxMcu, &packet))?
     else {
         return Err("inventory did not complete".into());
     };
@@ -270,7 +278,10 @@ fn nic_inventory_requires_matching_published_event_and_fenced_epoch() -> TestRes
     );
     assert!(caps.firmware_regulatory());
     assert!(session.is_idle());
-    assert_eq!(checked(session.receive(next, &packet))?, Ingress::Unmatched);
+    assert_eq!(
+        checked(session.receive(next, wireless_mt7925::pci::RingKind::RxMcu, &packet))?,
+        Ingress::Unmatched
+    );
     Ok(())
 }
 

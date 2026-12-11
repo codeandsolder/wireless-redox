@@ -20,6 +20,7 @@ use kernel::{
 };
 use wireless_mt7925::{
     mac_rx::{self, Metadata},
+    pci::RingKind,
     rx::PacketKind,
     rx_normalize::{self, Context},
 };
@@ -62,6 +63,9 @@ pub(crate) enum ReportPolicy {
 pub(crate) trait Delivery<T>: Send + Sync + 'static {
     fn complete(&self, packet: Retired<T>, evidence: Evidence);
     fn canceled(&self, packet: Packet<T>);
+    /// Physical queue capacity returned independently of terminal status.
+    /// Defer this notification; never reenter the shared Core from here.
+    fn credit(&self);
     fn record(&self, epoch: Epoch, record: Record);
     fn fault(&self, error: status::Error);
 }
@@ -677,6 +681,10 @@ impl<T: Send + 'static, C: Delivery<T>> Completions<Mapped<T>> for Arc<StatusSer
         table.unattributed_txfree.merge(group.counters());
     }
 
+    fn credit(&self) {
+        self.delivery.credit();
+    }
+
     fn record(&self, epoch: Epoch, record: Record) {
         self.delivery.record(epoch, record);
     }
@@ -796,8 +804,13 @@ impl<T: Send + 'static, C: Delivery<T>, M: MacRx> MacRx for RxStatus<T, C, M> {
         self.mac.reverse_context(epoch, metadata)
     }
 
-    fn data(&mut self, epoch: Epoch, frame: rx_normalize::Frame<'_, '_, CpuPacket>) -> Result {
-        self.mac.data(epoch, frame)
+    fn data(
+        &mut self,
+        epoch: Epoch,
+        kind: RingKind,
+        frame: rx_normalize::Frame<'_, '_, CpuPacket>,
+    ) -> Result {
+        self.mac.data(epoch, kind, frame)
     }
 
     fn status(&mut self, epoch: Epoch, report: Status) -> Result {

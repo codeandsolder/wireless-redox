@@ -1,0 +1,123 @@
+diff --git a/kernel/adapter/mt7925_interface.rs b/kernel/adapter/mt7925_interface.rs
+index 0ee0e5a0..6a536895 100644
+--- a/kernel/adapter/mt7925_interface.rs
++++ b/kernel/adapter/mt7925_interface.rs
+@@ -310,6 +310,95 @@ fn remove<P: Frontend>(live: &mut Live<'_, P>, config: Config) -> Result {
+     result
+ }
+
++// Lab-only original private interface lifetime; never publishes a host
++// endpoint or releases an acknowledged BSS/WCID on the strength of an ACK.
++#[inline(never)]
++pub(crate) fn qualify_private_retirement<P: Frontend>(
++    live: &mut Live<'_, P>,
++) -> Result<()> {
++    use wireless_mt7925::hminfo::Capture;
++    let mac = live.inventory.capabilities.unicast_mac().ok_or(EINVAL)?;
++    let mut storage = kernel::alloc::KVec::with_capacity(2048, GFP_KERNEL)?;
++    storage.resize(2048, 0u8, GFP_KERNEL)?;
++    let mut capture = Capture::new(&mut storage);
++    let mut seen = 0u16;
++    diagnostic_snapshot::<P>(live, &mut capture, &mut seen, 0)?;
++    let config = match install::<P>(live, mac, Connection::InfrastructureStation, true) {
++        Ok(config) => config,
++        Err(InstallFailure::Clean(error) | InstallFailure::Retained(error, _)) => {
++            pr_err!("CNM_LAB install failed {:?}\n", error);
++            return Err(error);
++        }
++    };
++    let station = config.station();
++    let boundary = live.context.mailbox.boundary()?;
++    let (bss, alias, profile) = live.stations.encode(|registry| {
++        let record = registry.record(station).map_err(|_| EIO)?;
++        let Kind::Interface { bss } = record.kind else { return Err(EIO); };
++        let alias = registry.records().find(|r| r.kind == Kind::Broadcast { interface: station })
++            .map(|r| r.station).ok_or(EIO)?;
++        if record.phase != Phase::Active || registry.record(alias).map_err(|_| EIO)?.phase != Phase::Active {
++            return Err(EIO);
++        }
++        let profile = record.bss_profile().ok_or(EIO)?;
++        if profile.state != BssState::Disconnected { return Err(EIO); }
++        Ok::<_, Error>((bss, alias, profile))
++    })?;
++    pr_info!("CNM_LAB ACTIVE station={:?} alias={:?} bss={} profile={:?} boundary={:?}\n",
++        station, alias, bss, profile, boundary);
++    diagnostic_snapshot::<P>(live, &mut capture, &mut seen, 1)?;
++    let before = live.context.mailbox.boundary()?;
++    pr_info!("CNM_LAB REMOVE_BEGIN station={:?} boundary={:?}\n", station, before);
++    remove::<P>(live, config)?;
++    let after = live.context.mailbox.boundary()?;
++    let receipt = live.stations.encode(|registry| {
++        let receipt = registry.removed_for(station).map_err(|_| EIO)?;
++        registry.check_removed(receipt, alias).map_err(|_| EIO)?;
++        Ok::<_, Error>(receipt)
++    })?;
++    pr_info!("CNM_LAB RETAINED station={:?} bss={} receipt={:?} boundary={:?}\n",
++        station, bss, receipt, after);
++    diagnostic_snapshot::<P>(live, &mut capture, &mut seen, 2)?;
++    pr_info!("CNM_LAB RAW_LAST bss={} raw={:?}\n", bss, live.stations.cnm_raw(bss));
++    // Both original records remain reserved until the real whole-device
++    // fence. A successful removal and later diagnostic reply do not prove
++    // physical old producer exclusion, nor authorize selector reuse.
++    pr_info!("CNM_LAB COMPLETE\n");
++    Ok(())
++}
++
++#[inline(never)]
++fn diagnostic_snapshot<P: Frontend>(
++    live: &mut Live<'_, P>,
++    capture: &mut wireless_mt7925::hminfo::Capture<'_>,
++    seen: &mut u16,
++    stage: u8,
++) -> Result<()> {
++    // SAFETY: this one-shot qualification hook exclusively owns a freshly
++    // reset unregistered device. No other chip config query is installed.
++    // The three serialized diagnostics must have distinct wire sequences.
++    let result = unsafe { live.qualify_hminfo(wireless_mt7925::hminfo::Probe::Global, capture) };
++    let exchange = match result {
++        Ok(exchange) => exchange,
++        Err(error) => {
++            pr_err!("CNM_LAB diagnostic failure stage={} {:?}\n", stage, error);
++            return Err(EIO);
++        }
++    };
++    let matched = exchange.matched();
++    let sequence = matched.ticket().sequence().get();
++    let mask = 1u16 << sequence;
++    if *seen & mask != 0 { return Err(EIO); }
++    *seen |= mask;
++    let record = exchange.record().map_err(|_| EIO)?;
++    pr_info!("CNM_LAB SNAPSHOT stage={} seq={} origin={:?} ticket={:?} len={}\n",
++        stage, sequence, matched.origin(), matched.ticket(), record.data.len());
++    for (chunk, bytes) in exchange.packet().chunks(32).enumerate() {
++        pr_info!("CNM_LAB RAW stage={} chunk={} {:?}\n", stage, chunk, bytes);
++    }
++    Ok(())
++}
++
+ /// One original firmware interface independent of Linux registration.
+ /// The original Port owns its WCID even if host publication fails. No
+ /// second firmware station, route registry or MLME is introduced.
+diff --git a/kernel/adapter/mt7925_module.rs b/kernel/adapter/mt7925_module.rs
+index 4617f237..1f2bf93c 100644
+--- a/kernel/adapter/mt7925_module.rs
++++ b/kernel/adapter/mt7925_module.rs
+@@ -899,6 +899,10 @@ impl Signals for Callbacks {
+ impl mt7925_inbox::Events for Callbacks {
+     fn event(&mut self, observation: Observation<'_>) -> Result {
+         let event = observation.event();
++        if event.unified() && event.id == wireless_mt7925::cnm_residency::EVENT {
++            pr_info!("CNM_LAB EVENT origin={:?} ext={} seq={} options={} source={} bytes={:?}\n",
++                observation.origin(), event.extended_id, event.sequence, event.options, event.source_destination, event.payload);
++        }
+         {
+             let mut gate = self.0.gate.lock();
+             gate.mcu = gate.mcu.saturating_add(1);
+@@ -1247,6 +1251,7 @@ unsafe impl Host for Wyse {
+         let (initial, board) =
+             board_policy::prepare::<Self, _>(self.identity, live, &mut boot, installation)?;
+         self.board = Some(Arc::new(board, GFP_KERNEL)?);
++        crate::mt7925_interface::qualify_private_retirement::<Native>(live)?;
+         pr_info!(
+             "MT7925 native firmware boot and receive-only regulatory transaction acknowledged\n"
+         );

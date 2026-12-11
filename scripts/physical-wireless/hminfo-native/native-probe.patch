@@ -1,0 +1,77 @@
+diff --git a/kernel/adapter/mt7925_module.rs b/kernel/adapter/mt7925_module.rs
+index eca2ad82..8a6e5ccf 100644
+--- a/kernel/adapter/mt7925_module.rs
++++ b/kernel/adapter/mt7925_module.rs
+@@ -89,6 +89,64 @@ type BoardOwner = Arc<Board<board_policy::Ranges>>;
+ fn control_data(frontend: &mut Composite) -> DResult<&mut prod::Data> {
+     Ok(&mut frontend.0.data)
+ }
++// Disposable laboratory image only: one batch on the newly reset,
++// unregistered receive-only native device. No other chip-config query
++// producer is installed in this image. Stop on any error.
++#[inline(never)]
++fn hminfo_diagnostic_probe(live: &mut Live<'_, Native>) -> Result {
++    use wireless_mt7925::hminfo::{Capture, Probe, ProbeBand};
++    let mut storage = kernel::alloc::KVec::with_capacity(2048, GFP_KERNEL)?;
++    storage.resize(2048, 0u8, GFP_KERNEL)?;
++    let mut capture = Capture::new(&mut storage);
++    let mut sequences = 0u16;
++    for (index, probe) in [
++        Probe::Control,
++        Probe::Global,
++        Probe::Station(ProbeBand::Zero),
++        Probe::Station(ProbeBand::One),
++        Probe::Station(ProbeBand::Two),
++        Probe::Airtime,
++        Probe::Interference,
++        Probe::Throughput,
++    ].into_iter().enumerate() {
++        // SAFETY: this test-only initial hook owns the newly booted Port
++        // before publication. No prior diagnostic queries in this epoch;
++        // every command retires before the next, with distinct sequences.
++        // The fixed type-0 PM SET does not generate event 7.
++        let result = unsafe { live.qualify_hminfo(probe, &mut capture) };
++        let matched = match result {
++            Ok(exchange) => {
++                let matched = exchange.matched();
++                let record = exchange.record().map_err(|_| EIO)?;
++                pr_info!("wireless-redox HMINFO_PROBE index={} seq={} origin={:?} ticket={:?} data_len={}\n",
++                    index, matched.ticket().sequence().get(), matched.origin(), matched.ticket(), record.data.len());
++                matched
++            }
++            Err(error) => {
++                pr_err!("wireless-redox HMINFO_PROBE_ERROR index={} {:?}\n", index, error);
++                if let Some(packet) = capture.packet() {
++                    for (chunk, bytes) in packet.chunks(32).enumerate() {
++                        pr_info!("wireless-redox HMINFO_RAW index={} chunk={} {:?}\n", index, chunk, bytes);
++                    }
++                }
++                return Err(EIO);
++            }
++        };
++        let sequence = matched.ticket().sequence().get();
++        let mask = 1u16 << sequence;
++        if sequences & mask != 0 {
++            return Err(EIO);
++        }
++        sequences |= mask;
++        let packet = capture.packet().ok_or(EIO)?;
++        for (chunk, bytes) in packet.chunks(32).enumerate() {
++            pr_info!("wireless-redox HMINFO_RAW index={} chunk={} {:?}\n", index, chunk, bytes);
++        }
++    }
++    pr_info!("wireless-redox HMINFO_PROBE_COMPLETE\n");
++    Ok(())
++}
++
+ type PciRegistration = Pin<KBox<driver::Registration<pci::Adapter<mt7925_driver::Driver<Native>>>>>;
+ type FamilyRegistration = production_core::Registration<Published, Composite, Global>;
+
+@@ -1240,6 +1298,7 @@ unsafe impl Host for Wyse {
+         let (initial, board) =
+             board_policy::prepare::<Self, _>(self.identity, live, &mut boot, installation)?;
+         self.board = Some(Arc::new(board, GFP_KERNEL)?);
++        hminfo_diagnostic_probe(live)?;
+         pr_info!(
+             "MT7925 native firmware boot and receive-only regulatory transaction acknowledged\n"
+         );

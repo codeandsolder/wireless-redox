@@ -65,6 +65,9 @@ pub(crate) trait Completions<T>: Send + Sync + 'static {
     /// Accumulate an original pair section under queue/status lock order.
     /// Must not call the upper layer or enter the queue again.
     fn record_pair(&self, epoch: Epoch, group: &PairGroup);
+    /// A bounded batch returned actual descriptor or token capacity.
+    /// No TX status, ACK, or scheduler retirement is implied.
+    fn credit(&self);
     fn record(&self, epoch: Epoch, record: Record);
     fn canceled(&self, owner: T);
 }
@@ -246,18 +249,31 @@ impl<T: Send + 'static, C: Completions<T>> DataTx for Arc<TxService<T, C>> {
     }
 
     fn reap(&self, budget: usize) -> Result<Disposition> {
+        let mut reclaimed = false;
+        let mut disposition = Disposition::More;
         for _ in 0..budget {
             let progress = {
                 let mut slot = self.queue.lock();
                 slot.as_mut().ok_or(ENODEV)?.reap().map_err(|_| EIO)?
             };
             match progress {
-                Reap::Idle => return Ok(Disposition::Idle),
-                Reap::Pending => {}
-                Reap::Complete(completion) => self.completions.complete(completion),
+                Reap::Idle => {
+                    disposition = Disposition::Idle;
+                    break;
+                }
+                Reap::Pending => reclaimed = true,
+                Reap::Complete(completion) => {
+                    reclaimed = true;
+                    self.completions.complete(completion);
+                }
             }
         }
-        Ok(Disposition::More)
+        // One notification per bounded batch, outside the queue lock.
+        // Descriptor and token capacity return independently of TXS.
+        if reclaimed {
+            self.completions.credit();
+        }
+        Ok(disposition)
     }
 }
 
@@ -325,10 +341,14 @@ impl<T, C: Completions<T>, S: ReceiveSink> ReceiveSink for TxFreeSink<T, C, S> {
         };
         // Even a later bad ownership transition must not discard earlier
         // terminal owners or report callbacks under the token mutex.
+        let reclaimed = !self.retired.is_empty();
         for completion in self.retired.drain_all() {
             self.tx.completions.complete(completion);
         }
         result?;
+        if reclaimed {
+            self.tx.completions.credit();
+        }
         for record in note.records() {
             self.tx.completions.record(epoch, record);
         }

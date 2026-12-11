@@ -185,7 +185,12 @@ impl<P: ProfileSource> Registry<'_, P> {
     /// # Errors
     /// Stale or closed transaction.
     pub fn rollback_change_restored(&mut self, ticket: ChangeTicket) -> Result<(), Error> {
-        self.changing(ticket)?;
+        // A close can race an external hardware operation. The original
+        // transaction still owns its staged resources after lookup closes.
+        self.wiphy(ticket.wiphy)?
+            .changing
+            .filter(|change| change.ticket == ticket)
+            .ok_or(Error::Stale)?;
         let n = self.wi(ticket.wiphy)?;
         for l in self
             .links
@@ -196,6 +201,37 @@ impl<P: ProfileSource> Registry<'_, P> {
             l.staged = None;
         }
         self.wiphys[n].as_mut().ok_or(Error::Stale)?.changing = None;
+        Ok(())
+    }
+
+    /// Return the original published channel reservation after all its RF
+    /// and hardware producers have drained. A disconnect can leave the
+    /// interface running, or race interface/wiphy shutdown. Both retain
+    /// the exact link lifetime until this join. Do not clear a replacement
+    /// context or mutate an unrelated projected channel transaction.
+    ///
+    /// # Errors
+    /// Stale link/configuration or a concurrent channel transaction.
+    pub fn release_channel_drained(
+        &mut self,
+        link: LinkId,
+        expected: ChannelConfig,
+    ) -> Result<(), Error> {
+        if self.wiphy(link.interface.wiphy)?.changing.is_some() {
+            return Err(Error::Busy);
+        }
+        let index = self.li(link)?;
+        let original = self.links[index].as_mut().ok_or(Error::Stale)?;
+        if original.staged.is_some()
+            || original.spec.channel != expected.channel
+            || original.spec.beacon_interval != expected.beacon_interval
+            || expected.channel.is_none()
+        {
+            return Err(Error::Stale);
+        }
+        original.spec.channel = None;
+        original.spec.beacon_interval = None;
+        self.discovery_changed();
         Ok(())
     }
 

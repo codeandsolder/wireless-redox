@@ -7,6 +7,7 @@
 
 use core::num::{NonZeroU16, NonZeroUsize};
 use kernel::{
+    alloc::KVBox,
     device::{Bound, Core, Device},
     pci,
     prelude::*,
@@ -119,12 +120,27 @@ pub(crate) enum Failure {
     Pause(CloseReport),
 }
 
+/// Explicit laboratory diagnostic result. This is not a production
+/// capability or an adaptive RF policy input.
+#[derive(Debug)]
+pub(crate) enum DiagnosticFailure {
+    Kernel(Error),
+    Exchange(wireless_mt7925::transport::CheckedFailure<
+        dma_link::Error<Error, Error>, wireless_mt7925::hminfo::Error,
+    >),
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PowerState {
     Awake,
     Sleeping,
     HifResumePending,
     Faulted,
+}
+
+struct RetirementLayouts {
+    station: wireless_mt7925::station::retirement::Layout,
+    hif: hif::PcieGateLayout,
 }
 
 /// PCI/firmware and control owner independent of the installed ring workers.
@@ -139,6 +155,7 @@ pub(crate) struct Context {
     power: PowerState,
     images: Images,
     inventory: Option<device_config::Inventory>,
+    retirement_layouts: Option<RetirementLayouts>,
     radio: regulatory::Regulatory,
     host_gate: Arc<regulatory_gate::Gate>,
     scan_routes: Arc<mt7925_scan::Routes>,
@@ -146,7 +163,7 @@ pub(crate) struct Context {
     pub(crate) offchannel: Arc<Controller>,
     pub(crate) cqm: Arc<mt7925_cqm::Controller>,
     receive_filter: Arc<Mutex<filter::Owner>>,
-    channels: KBox<regulatory::Table>,
+    channels: KVBox<regulatory::Table>,
     policy_scratch: KVVec<u8>,
 }
 
@@ -198,6 +215,40 @@ impl Context {
             && self.sleep_policy.state() == pm::State::Runtime
             && self.boot.state() == boot::State::Ready
             && self.boot.epoch() == Some(epoch)
+    }
+
+    /// Run a single fixed diagnostic through the original command engine
+    /// on the exact retained qualified firmware image pair.
+    ///
+    /// The caller holds the exclusive native Port operation and has
+    /// qualified the physical target. No ordinary-operation caller is
+    /// installed until the live diagnostic exchange has been measured.
+    ///
+    /// # Safety
+    /// Prior response producers that could alias this wire sequence have
+    /// been excluded. The mailbox boundary proves host ordering only.
+    #[inline(never)]
+    pub(crate) unsafe fn qualify_hminfo<'a, EV: Events, S: ReceiveSink, D, F>(
+        &self,
+        engine: &Engine<EV, S, D, F>,
+        probe: wireless_mt7925::hminfo::Probe,
+        output: &'a mut wireless_mt7925::hminfo::Capture<'_>,
+    ) -> core::result::Result<wireless_mt7925::hminfo::Exchange<'a>, DiagnosticFailure> {
+        output.clear();
+        if !self.ready_for(self.resources.epoch()) || !engine.matches_mailbox(&self.mailbox) {
+            return Err(DiagnosticFailure::Kernel(EBUSY));
+        }
+        if self.images.digests() != wireless_mt7925::board_policy::Digests::WYSE {
+            return Err(DiagnosticFailure::Kernel(ENOTSUPP));
+        }
+        engine
+            .command(|transport| {
+                // Both the original transaction and this admission
+                // boundary are serialized by the command owner.
+                let boundary = self.mailbox.boundary().map_err(DiagnosticFailure::Kernel)?;
+                probe.exchange(transport, boundary, output).map_err(DiagnosticFailure::Exchange)
+            })
+            .map_err(DiagnosticFailure::Kernel)?
     }
 
     /// Clear the global other-beacon drop bit before admitting a station or radio
@@ -294,6 +345,11 @@ impl Context {
         {
             return Err(Failure::Kernel(EBUSY));
         }
+        let layout = self
+            .retirement_layouts
+            .as_ref()
+            .ok_or(Failure::Kernel(ENODEV))?
+            .hif;
         if let Err(error) = engine.suspend_hif(&mut self.hif, &mut self.sleep_policy) {
             if !engine.ordinary_admitted() {
                 self.power = PowerState::Faulted;
@@ -303,6 +359,7 @@ impl Context {
         // Every subsequent failure retains closed submission and requires
         // recovery; don't pretend a partial suspend is an awake device.
         self.power = PowerState::Faulted;
+        Self::observe_hif_gate(&self.control, layout, true).map_err(Failure::Kernel)?;
         let pause = registered.pause_and_join();
         if !pause.succeeded() {
             return Err(Failure::Pause(pause));
@@ -354,6 +411,11 @@ impl Context {
         {
             return Err(Failure::Kernel(EBUSY));
         }
+        let layout = self
+            .retirement_layouts
+            .as_ref()
+            .ok_or(Failure::Kernel(ENODEV))?
+            .hif;
         if self.power == PowerState::Sleeping {
             self.power = PowerState::Faulted;
             let mut port = ControlPlane::port(&self.control);
@@ -370,6 +432,7 @@ impl Context {
             &mut self.hif,
             &mut self.sleep_policy,
             &mut self.receive_filter.lock(),
+            || Self::observe_hif_gate(&self.control, layout, false),
         );
         match result {
             Ok(()) => {
@@ -387,6 +450,89 @@ impl Context {
                 }
                 Err(Failure::Power(error))
             }
+        }
+    }
+
+    /// Bind the independently verified board firmware layout to this
+    /// boot epoch. The caller derived it from the retained image bytes.
+    pub(crate) fn qualify_retirement_layouts(
+        &mut self,
+        station: wireless_mt7925::station::retirement::Layout,
+        hif: hif::PcieGateLayout,
+    ) -> Result {
+        if !self.ready_for(self.resources.epoch()) || self.retirement_layouts.is_some() {
+            return Err(EBUSY);
+        }
+        self.retirement_layouts = Some(RetirementLayouts { station, hif });
+        Ok(())
+    }
+
+    /// Check the firmware-owned PCIe HIF gate while publication is closed.
+    /// The suspend flag is stored after event publication; a transient
+    /// incomplete observation must not qualify the hardware transition.
+    fn observe_hif_gate(
+        control: &Arc<ControlPlane>,
+        layout: hif::PcieGateLayout,
+        suspended: bool,
+    ) -> Result {
+        use wireless_mt7925::{boot::Control, mmio::Address};
+        let mut time = LinuxTime;
+        let deadline = time.now_ms().saturating_add(100);
+        let mut port = ControlPlane::port(control);
+        loop {
+            let observation = port
+                .transaction(|regs, _| {
+                    layout.observe(suspended, |address| {
+                        regs.read(Address::Physical(address))
+                            .map_err(boot::Error::Register)
+                    })
+                })
+                .map_err(|_| EIO)?;
+            match observation {
+                hif::GateObservation::Confirmed => return Ok(()),
+                hif::GateObservation::Pending => {}
+                hif::GateObservation::LayoutMismatch => return Err(ENODEV),
+                hif::GateObservation::Unavailable => return Err(EIO),
+            }
+            if time.now_ms() >= deadline {
+                return Err(ETIMEDOUT);
+            }
+            time.sleep_ms(1);
+        }
+    }
+
+    /// Require actual firmware and PLE retirement before completing the
+    /// peer's removal transaction. This is only an autonomous cleanup
+    /// observation; old host RX/TXS publication still needs its own fence.
+    pub(crate) fn observe_peer_removal(&self, station: wireless_mt7925::status::Station) -> Result {
+        use wireless_mt7925::{boot::Control, mmio::Address, station::retirement::Observation};
+        if !self.ready_for(station.epoch) {
+            return Err(ENODEV);
+        }
+        let layout = self.retirement_layouts.as_ref().ok_or(ENODEV)?.station;
+        let mut time = LinuxTime;
+        let deadline = time.now_ms().saturating_add(100);
+        let mut port = ControlPlane::port(&self.control);
+        loop {
+            let observation = port
+                .transaction(|regs, _| {
+                    layout.observe(station, |address| {
+                        regs.read(Address::Physical(address))
+                            .map_err(boot::Error::Register)
+                    })
+                })
+                .map_err(|_| EIO)?;
+            match observation {
+                Observation::Clean => return Ok(()),
+                Observation::Pending => {}
+                Observation::LayoutMismatch => return Err(ENODEV),
+                Observation::InvalidStation => return Err(EINVAL),
+                Observation::Unavailable => return Err(EIO),
+            }
+            if time.now_ms() >= deadline {
+                return Err(ETIMEDOUT);
+            }
+            time.sleep_ms(1);
         }
     }
 
@@ -675,6 +821,38 @@ impl Context {
         .map_err(Failure::Offchannel)
     }
 
+    /// Apply the selected client's additional SKU ceilings while every
+    /// physical RF producer is absent. Live owns the station proof and
+    /// Port excludes new offchannel or TX publication.
+    #[inline(never)]
+    pub(crate) fn apply_client_power<EV: Events, S: ReceiveSink, T: DataTx, F>(
+        &mut self,
+        engine: &Engine<EV, S, T, F>,
+        plan: &regulatory::ClientPowerPlan,
+    ) -> core::result::Result<(), Failure> {
+        if !self.rf_allowed() || !self.ready_for(self.resources.epoch()) || !self.offchannel_idle()
+        {
+            return Err(Failure::Kernel(EBUSY));
+        }
+        engine.check_data_idle().map_err(Failure::Kernel)?;
+        engine
+            .command(|transport| {
+                self.radio.apply_client_power(
+                    &mut self.channels,
+                    plan,
+                    transport,
+                    self.policy_scratch.as_mut_slice(),
+                )
+            })
+            .map_err(Failure::Kernel)?
+            .map_err(Failure::Regulatory)?;
+        if !self.rf_allowed() {
+            self.radio.close();
+            return Err(Failure::Kernel(EAGAIN));
+        }
+        Ok(())
+    }
+
     /// Program the complete country, channel and power configuration
     /// using the retained original firmware and preallocated workspace.
     pub(crate) fn apply_regulatory<EV: Events, S: ReceiveSink, T: DataTx, F>(
@@ -720,8 +898,8 @@ impl Context {
 // Separate heap construction from the wider preparation graph; the table
 // has a large inline channel and rule inventory.
 #[inline(never)]
-fn allocate_channels() -> Result<KBox<regulatory::Table>> {
-    let output = KBox::new_uninit(GFP_KERNEL)?;
+fn allocate_channels() -> Result<KVBox<regulatory::Table>> {
+    let output = KVBox::new_uninit(GFP_KERNEL)?;
     Ok(output.write(const { regulatory::Table::new() }))
 }
 
@@ -787,6 +965,7 @@ impl Context {
                 power: PowerState::Awake,
                 images,
                 inventory: None,
+                retirement_layouts: None,
                 radio: regulatory::Regulatory::new(epoch),
                 host_gate,
                 scan_routes,
