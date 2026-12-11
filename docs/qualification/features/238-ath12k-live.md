@@ -47,10 +47,19 @@ Existing queued, selected, reserved and published owners retain their identity.
 The caller can explicitly drain the stopped FIFOs; the drain predicate checks
 actual packet, selection, sequence and BA ownership, including zero-airtime
 submissions and pending DELBA. Independent queue stops survive resume.
-The station runtime produces a borrowed drain witness only from this original
-scheduler, peer and stable key epoch; the native HTC publication requires that
-witness to name the same association peer. This is not a hardware crypto/PN
+The station runtime produces a borrowed drain witness only from the original
+scheduler, peer, connected MLME and stable key epoch. Its identity includes
+the live connection's interface, peer incarnation and both logical MLD
+addresses. A retained request in a draining MLME does not qualify.
+The typed transport publication requires this witness directly, not just
+the native HTC adapter. The caller must retain all original shared owners
+through the CE commit. Device/reset and link identities are separately
+qualified by the locked driver cohort. This is not a hardware crypto/PN
 or RX fence, nor a concrete native AP/MLO frontend.
+
+The armed reservation cannot be cancelled by the publication callback, and
+generic retirement cannot publish it. A scoped CE batch contains exactly the
+original peer-policy command; unrelated reservations cannot share the commit.
 
 ## Firmware observations
 
