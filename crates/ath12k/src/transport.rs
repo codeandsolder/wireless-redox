@@ -3326,6 +3326,25 @@ impl Transport {
         })
     }
 
+    fn validate_peer_dependency(
+        &self,
+        ticket: peer::Ticket,
+        peers: Option<&peer::Registry<'_>>,
+        publish: bool,
+    ) -> Result<(), Error> {
+        let peers = peers.ok_or(Error::PeerRegistryRequired)?;
+        if publish {
+            if self.key_peer.is_some_and(|peer| peer.link == ticket.link()) {
+                return Err(wmi_key::Error::Busy.into());
+            }
+            self.check_peer_vif(peers.target(ticket.link())?.vif)?;
+            peers.validate_publication(ticket)?;
+        } else {
+            peers.validate_unpublished(ticket)?;
+        }
+        Ok(())
+    }
+
     fn validate_dependencies(
         &self,
         reservation: &Reservation,
@@ -3419,19 +3438,9 @@ impl Transport {
                 delete: true,
                 ..
             } if publish => Self::check_peer_drain(peers, ticket.target()).map(|()| None),
-            Purpose::Peer(ticket) => {
-                let peers = peers.ok_or(Error::PeerRegistryRequired)?;
-                if publish {
-                    if self.key_peer.is_some_and(|peer| peer.link == ticket.link()) {
-                        return Err(wmi_key::Error::Busy.into());
-                    }
-                    self.check_peer_vif(peers.target(ticket.link())?.vif)?;
-                    peers.validate_publication(ticket)?;
-                } else {
-                    peers.validate_unpublished(ticket)?;
-                }
-                Ok(None)
-            }
+            Purpose::Peer(ticket) => self
+                .validate_peer_dependency(ticket, peers, publish)
+                .map(|()| None),
             _ => Ok(None),
         }
     }
