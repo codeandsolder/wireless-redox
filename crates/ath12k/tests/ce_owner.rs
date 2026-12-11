@@ -1385,7 +1385,24 @@ fn wmi_init_timeout_faults_exact_published_ticket() -> Result<(), String> {
 }
 
 fn radio_initialized() -> Result<(Transport, Endpoint), String> {
-    let (transport, wmi) = htc_transport(PIPE.boot, HTC_PIPE.pipe)?;
+    radio_initialized_with_snapshot_service(false)
+}
+
+fn radio_initialized_with_snapshot_service(
+    advertised: bool,
+) -> Result<(Transport, Endpoint), String> {
+    let (mut transport, wmi) = htc_transport(PIPE.boot, HTC_PIPE.pipe)?;
+    if advertised {
+        // Original service 372 in a segment at 352, bit 20. It is not
+        // the translated host service enum 282.
+        let services = vdev_response(
+            wmi,
+            wireless_ath12k::wmi::MessageId::SERVICE_AVAILABLE,
+            559,
+            &[352, 1 << 20, 0, 0, 0],
+        )?;
+        check(transport.receive(PIPE.boot, 2, &services, None))?;
+    }
     radio_initialized_from(transport, wmi)
 }
 
@@ -3222,7 +3239,13 @@ fn reo_lookup_rejects_bad_extents_and_unexpected_hardware_disable() -> Result<()
 }
 
 fn vdev_runtime_unprogrammed() -> Result<(Transport, Endpoint), String> {
-    let (transport, _) = radio_initialized()?;
+    vdev_runtime_unprogrammed_with_snapshot_service(false)
+}
+
+fn vdev_runtime_unprogrammed_with_snapshot_service(
+    advertised: bool,
+) -> Result<(Transport, Endpoint), String> {
+    let (transport, _) = radio_initialized_with_snapshot_service(advertised)?;
     vdev_runtime_from(transport)
 }
 
@@ -3259,7 +3282,11 @@ fn vdev_runtime_from(mut transport: Transport) -> Result<(Transport, Endpoint), 
 }
 
 fn vdev_runtime() -> Result<(Transport, Endpoint), String> {
-    let (transport, endpoint) = vdev_runtime_unprogrammed()?;
+    vdev_runtime_with_snapshot_service(false)
+}
+
+fn vdev_runtime_with_snapshot_service(advertised: bool) -> Result<(Transport, Endpoint), String> {
+    let (transport, endpoint) = vdev_runtime_unprogrammed_with_snapshot_service(advertised)?;
     program_vdev_runtime(transport, endpoint)
 }
 
@@ -5504,6 +5531,410 @@ fn wsi_scope_excludes_unrelated_publication_through_receipt_consumption() -> Res
 
 #[path = "support/ul_ofdma_owner.rs"]
 mod ul_ofdma_owner;
+
+#[test]
+fn htt_clock_observations_keep_the_original_boot_and_credit_progress() -> Result<(), String> {
+    use wireless_ath12k::clock_telemetry::{self, MloOffset, Origin, ReceivedOffset};
+    let (mut transport, wmi) = htc_transport(PIPE.boot, HTC_PIPE.pipe)?;
+    let htt = transport
+        .service_endpoint(Service::HTT)
+        .ok_or("HTT endpoint")?;
+    let mut report = [0; 32];
+    report[0] = 0x28;
+    report[1] = 1; // Not evidence for an independently acknowledged radio.
+    let parsed = check(MloOffset::parse(&report))?;
+    let before = transport.available(wmi);
+    for payload in [&report[..], &report[..31]] {
+        let expected = if payload.len() == 32 {
+            Ok(ReceivedOffset::new(Origin::Boot(PIPE.boot), parsed))
+        } else {
+            Err(clock_telemetry::Error::Length)
+        };
+        let mut frame = vec![
+            htt.get(),
+            2,
+            u8::try_from(payload.len() + 8).map_err(|e| e.to_string())?,
+            0,
+            8,
+            0,
+            0,
+            0,
+        ];
+        frame.extend_from_slice(payload);
+        frame.extend_from_slice(&[1, 4, 0, 0, wmi.get(), 2, 0, 0]);
+        let length = u16::try_from(frame.len()).map_err(|e| e.to_string())?;
+        let cpu = check(
+            receive_frame(PIPE, frame, length)?
+                .sync(|owner, _, _| Ok::<_, ce_owner::SyncFailure<_, String>>(owner)),
+        )?;
+        let delivered = cpu.dispatch(
+            &mut transport,
+            Vec::as_slice,
+            |event| {
+                assert_eq!(
+                    event,
+                    transport::Inbound::MloOffset {
+                        report: expected,
+                        poll_tx_pipe: Some(4)
+                    }
+                );
+            },
+            None,
+        );
+        check(delivered.result)?;
+        assert_eq!(delivered.owner.len(), 2048);
+
+        let length = u16::try_from(payload.len()).map_err(|e| e.to_string())?;
+        let cpu = check(
+            receive_frame(Identity { pipe: 5, ..PIPE }, payload.to_vec(), length)?
+                .sync(|owner, _, _| Ok::<_, ce_owner::SyncFailure<_, String>>(owner)),
+        )?;
+        let delivered = cpu.dispatch(
+            &mut transport,
+            Vec::as_slice,
+            |event| {
+                assert_eq!(
+                    event,
+                    transport::Inbound::MloOffset {
+                        report: expected,
+                        poll_tx_pipe: None
+                    }
+                );
+            },
+            None,
+        );
+        check(delivered.result)?;
+        assert_eq!(delivered.owner.len(), 2048);
+    }
+    assert_eq!(transport.available(wmi), before + 4);
+    assert_eq!(transport.control_phase(), transport::ControlPhase::Running);
+    let unrelated = wmi_fixture::htc_event(wmi, &report)?;
+    assert!(matches!(
+        check(transport.receive(PIPE.boot, 2, &unrelated, None))?,
+        transport::Inbound::Service {
+            service: Service::WMI,
+            ..
+        }
+    ));
+    assert_eq!(
+        transport.receive(STALE.boot, 5, &report, None),
+        Err(transport::Error::WrongBoot)
+    );
+    Ok(())
+}
+
+#[test]
+fn htt_clock_observations_preserve_acknowledged_radio_during_commands() -> Result<(), String> {
+    use wireless_ath12k::{
+        clock_telemetry::{MloOffset, Origin, ReceivedOffset},
+        htt::MetadataVersion,
+    };
+    let (mut transport, endpoint) = radio_initialized()?;
+    let radio = transport.radio_ready().ok_or("acknowledged radio")?.radio();
+    let mut report = [0; 32];
+    report[0] = 0x28;
+    report[1] = 1;
+    let expected = ReceivedOffset::new(Origin::Radio(radio), check(MloOffset::parse(&report))?);
+    let frame = check(transport.prepare_htt_version(MetadataVersion::V2))?;
+    assert_eq!(transport.control_phase(), transport::ControlPhase::Prepared);
+    let wrapped = wmi_fixture::htc_event(endpoint, &report)?;
+    assert_eq!(
+        check(transport.receive(PIPE.boot, 1, &wrapped, None))?,
+        transport::Inbound::MloOffset {
+            report: Ok(expected),
+            poll_tx_pipe: Some(4)
+        },
+    );
+    check(transport.published(frame.into_reservation(), None))?;
+    assert_eq!(transport.control_phase(), transport::ControlPhase::Awaiting);
+    assert_eq!(
+        check(transport.receive(PIPE.boot, 5, &report, None))?,
+        transport::Inbound::MloOffset {
+            report: Ok(expected),
+            poll_tx_pipe: None
+        },
+    );
+    assert_eq!(transport.control_phase(), transport::ControlPhase::Awaiting);
+    Ok(())
+}
+
+#[test]
+fn wmi_snapshots_preserve_origin_credits_and_unrelated_control() -> Result<(), String> {
+    use wireless_ath12k::{
+        clock_telemetry::{self, Origin, ReceivedSnapshot, Snapshot},
+        htt::MetadataVersion,
+    };
+    let (mut transport, htt) = radio_initialized()?;
+    let ready = transport.radio_ready().ok_or("acknowledged radio")?;
+    let primary = ready.plan().endpoint();
+    let radio = ready.radio();
+    let pending = check(transport.prepare_htt_version(MetadataVersion::V2))?;
+    let mut report = [0; 64];
+    report[..8].copy_from_slice(&[5, 0x50, 0, 0x7f, 56, 0, 0x8b, 1]);
+    // The WMI VDEV and MAC words cannot establish a VIF or MAC identity.
+    report[8] = 99;
+    report[36] = 7;
+    let expected = ReceivedSnapshot::new(
+        Origin::Radio(radio),
+        primary,
+        check(Snapshot::parse(&report))?,
+    );
+    let before = transport.available(primary);
+    for payload in [&report[..], &report[..63]] {
+        let expected = if payload.len() == 64 {
+            Ok(expected)
+        } else {
+            Err(clock_telemetry::Error::Wmi(
+                wireless_ath12k::wmi::Error::TruncatedValue {
+                    tag: wireless_ath12k::wmi::Tag(0x18b),
+                    declared: 56,
+                    remaining: 55,
+                },
+            ))
+        };
+        let mut frame = vec![
+            primary.get(),
+            2,
+            u8::try_from(payload.len() + 8).map_err(|e| e.to_string())?,
+            0,
+            8,
+            0,
+            0,
+            0,
+        ];
+        frame.extend_from_slice(payload);
+        frame.extend_from_slice(&[1, 4, 0, 0, primary.get(), 2, 0, 0]);
+        let length = u16::try_from(frame.len()).map_err(|e| e.to_string())?;
+        let cpu = check(
+            receive_frame(Identity { pipe: 2, ..PIPE }, frame, length)?
+                .sync(|owner, _, _| Ok::<_, ce_owner::SyncFailure<_, String>>(owner)),
+        )?;
+        let delivered = cpu.dispatch(
+            &mut transport,
+            Vec::as_slice,
+            |event| {
+                assert_eq!(
+                    event,
+                    transport::Inbound::ClockSnapshot {
+                        report: expected,
+                        poll_tx_pipe: HTC_PIPE.pipe,
+                    }
+                );
+            },
+            None,
+        );
+        check(delivered.result)?;
+        assert_eq!(delivered.owner.len(), 2048);
+        assert_eq!(transport.control_phase(), transport::ControlPhase::Prepared);
+    }
+    assert_eq!(transport.available(primary), before + 4);
+    check(transport.published(pending.into_reservation(), None))?;
+    assert_eq!(transport.control_phase(), transport::ControlPhase::Awaiting);
+    let wrapped = wmi_fixture::htc_event(primary, &report)?;
+    assert_eq!(
+        check(transport.receive(PIPE.boot, 2, &wrapped, None))?,
+        transport::Inbound::ClockSnapshot {
+            report: Ok(expected),
+            poll_tx_pipe: HTC_PIPE.pipe,
+        }
+    );
+    assert_eq!(
+        transport.receive(STALE.boot, 2, &wrapped, None),
+        Err(transport::Error::WrongBoot)
+    );
+    assert_eq!(
+        transport.receive(PIPE.boot, 1, &wrapped, None),
+        Err(transport::Error::WrongPipe)
+    );
+    let unrelated = wmi_fixture::htc_event(htt, &report)?;
+    assert!(matches!(
+        check(transport.receive(PIPE.boot, 1, &unrelated, None))?,
+        transport::Inbound::Service {
+            service: Service::HTT,
+            ..
+        }
+    ));
+    assert_eq!(transport.control_phase(), transport::ControlPhase::Awaiting);
+
+    Ok(())
+}
+
+#[test]
+fn wmi_snapshots_before_radio_ack_are_only_boot_bound() -> Result<(), String> {
+    use wireless_ath12k::clock_telemetry::{Origin, ReceivedSnapshot, Snapshot};
+    let mut report = [0; 64];
+    report[..8].copy_from_slice(&[5, 0x50, 0, 0x7f, 56, 0, 0x8b, 1]);
+    let (mut early, primary) = htc_transport(PIPE.boot, HTC_PIPE.pipe)?;
+    let wrapped = wmi_fixture::htc_event(primary, &report)?;
+    assert_eq!(
+        check(early.receive(PIPE.boot, 2, &wrapped, None))?,
+        transport::Inbound::ClockSnapshot {
+            report: Ok(ReceivedSnapshot::new(
+                Origin::Boot(PIPE.boot),
+                primary,
+                check(Snapshot::parse(&report))?,
+            )),
+            poll_tx_pipe: HTC_PIPE.pipe,
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn explicit_clock_snapshot_requires_live_vdev_and_advertised_service() -> Result<(), String> {
+    use transport::Error;
+    use wireless_ath12k::{
+        clock_telemetry,
+        vdev::{Error as VdevError, Phase},
+    };
+    for advertised in [false, true] {
+        let (mut transport, endpoint) = vdev_runtime_with_snapshot_service(advertised)?;
+        let target = check(transport.allocate_vdev())?;
+        let initial = transport.available(endpoint);
+        assert_eq!(
+            transport
+                .prepare(endpoint, &clock_telemetry::snapshot_request(target))
+                .err(),
+            Some(Error::ControlState)
+        );
+        assert_eq!(
+            transport.prepare_clock_snapshot(target).err(),
+            Some(Error::Vdev(VdevError::WrongPhase))
+        );
+        assert_eq!(transport.available(endpoint), initial);
+        let create = check(transport.prepare_vdev(vdev_create(target), None))?;
+        check(transport.published(create.into_reservation(), None))?;
+        assert_eq!(
+            transport.prepare_clock_snapshot(target).err(),
+            Some(Error::Vdev(VdevError::WrongPhase))
+        );
+        publish_vdev_start(&mut transport, target, endpoint)?;
+        assert_eq!(check(transport.vdev_state(target))?.phase, Phase::Started);
+        let available = transport.available(endpoint);
+        if advertised {
+            let frame = check(transport.prepare_clock_snapshot(target))?;
+            assert_eq!(frame.ticket(), target);
+            // Independent recovered WMI action-4 wire fixture, not an ACK.
+            assert_eq!(
+                &frame.bytes()[8..],
+                &[
+                    0x12, 0x50, 0, 0, 0x10, 0, 0x8a, 1, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    0, 0,
+                ]
+            );
+            assert_eq!(transport.available(endpoint), available - 1);
+            check(transport.cancel(frame.into_reservation(), None))?;
+        } else {
+            assert_eq!(
+                transport.prepare_clock_snapshot(target).err(),
+                Some(Error::SnapshotUnsupported)
+            );
+        }
+        assert_eq!(transport.available(endpoint), available);
+        assert_eq!(transport.control_phase(), transport::ControlPhase::Running);
+    }
+    Ok(())
+}
+
+#[test]
+fn clock_snapshot_ce_publication_revalidates_exact_live_target() -> Result<(), String> {
+    use transport::Error;
+    use wireless_ath12k::vdev::{Command, Error as VdevError};
+    let (mut transport, endpoint) = vdev_runtime_with_snapshot_service(true)?;
+    let target = check(transport.allocate_vdev())?;
+    let create = check(transport.prepare_vdev(vdev_create(target), None))?;
+    check(transport.published(create.into_reservation(), None))?;
+    publish_vdev_start(&mut transport, target, endpoint)?;
+    let backend = Backend::default();
+    let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+    let mut tx = check(Tx::new(&mut Some((
+        initialize(HTC_PIPE)?.tx.ok_or("source")?,
+        backend.clone(),
+        &mut slots,
+    ))))?;
+    let available = transport.available(endpoint);
+    let frame = check(transport.prepare_clock_snapshot(target))?;
+    let mut pending = [vdev_packet(frame, 1)?];
+    let stop = check(transport.prepare_vdev(Command::Stop(target), None))?;
+    // Even a combined batch cannot publish a request against an outstanding
+    // VDEV transition, and failed admission must preserve the owners.
+    assert_eq!(
+        tx.submit_htc(HTC_PIPE, &mut transport, &mut pending, None),
+        Err(IoError::Owner(ce_owner::Error::Transport(Error::Vdev(
+            VdevError::WrongPhase
+        ))))
+    );
+    assert!(pending[0].is_some());
+    assert_eq!(transport.reserved(endpoint), 2);
+    assert!(
+        !backend
+            .0
+            .borrow()
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::Head(_)))
+    );
+    check(transport.cancel(stop.into_reservation(), None))?;
+    backend.fail(true);
+    assert_eq!(
+        tx.submit_htc(HTC_PIPE, &mut transport, &mut pending, None),
+        Err(IoError::Io("write"))
+    );
+    assert!(pending[0].is_some());
+    assert_eq!(transport.reserved(endpoint), 1);
+    backend.fail(false);
+    assert_eq!(
+        check(tx.submit_htc(HTC_PIPE, &mut transport, &mut pending, None))?,
+        1
+    );
+    assert!(pending[0].is_none());
+    assert_eq!(transport.available(endpoint), available - 1);
+    assert_eq!(transport.reserved(endpoint), 0);
+    assert_eq!(transport.control_phase(), transport::ControlPhase::Running);
+    // No response ownership is installed, even when the observed VDEV
+    // number matches the published request.
+    let mut words = [0; 14];
+    words[0] = target.vdev;
+    let event = vdev_response(
+        endpoint,
+        check(wireless_ath12k::wmi::MessageId::new(0x5005).ok_or("event ID"))?,
+        0x18b,
+        &words,
+    )?;
+    assert!(matches!(
+        check(transport.receive(PIPE.boot, 2, &event, None))?,
+        transport::Inbound::ClockSnapshot { report: Ok(_), .. }
+    ));
+    assert_eq!(transport.control_phase(), transport::ControlPhase::Running);
+    let stale = transport::VifTarget {
+        incarnation: core::num::NonZeroU64::new(target.incarnation.get() + 1)
+            .ok_or("incarnation")?,
+        ..target
+    };
+    assert_eq!(
+        transport.prepare_clock_snapshot(stale).err(),
+        Some(Error::Vdev(VdevError::WrongTarget))
+    );
+    let late = check(transport.prepare_clock_snapshot(target))?;
+    let stop = check(transport.prepare_vdev(Command::Stop(target), None))?;
+    check(transport.published(stop.into_reservation(), None))?;
+    let stopped = vdev_response(
+        endpoint,
+        wireless_ath12k::wmi::MessageId::VDEV_STOPPED,
+        41,
+        &[target.vdev],
+    )?;
+    check(transport.receive(PIPE.boot, 2, &stopped, None))?;
+    let failure = transport
+        .published(late.into_reservation(), None)
+        .err()
+        .ok_or("stale publication")?;
+    assert_eq!(failure.reason, Error::Vdev(VdevError::WrongPhase));
+    check(transport.cancel(failure.reservation, None))?;
+    assert_eq!(transport.control_phase(), transport::ControlPhase::Running);
+    assert_eq!(transport.reserved(endpoint), 0);
+    Ok(())
+}
 
 #[test]
 fn original_ppdu_ingress_preserves_packet_and_independent_htc_credit_progress() -> Result<(), String>

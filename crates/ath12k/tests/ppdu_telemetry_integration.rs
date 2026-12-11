@@ -392,7 +392,7 @@ fn mixed_capture_preserves_wbm_status_order_without_dma_addresses() -> Test {
     assert_eq!(wbm.source(), Some((Source::Tqm, 0)));
     let tqm = wbm.tqm().ok_or("TQM")?;
     assert_eq!(
-        (tqm.ppdu, tqm.transmit_count, tqm.timestamp),
+        (tqm.ppdu, tqm.transmit_count, tqm.buffer_timestamp),
         (0x0012_3456, 2, 0x345)
     );
     assert_eq!((tqm.details_valid, tqm.peer, tqm.tid), (true, 5, 7));
