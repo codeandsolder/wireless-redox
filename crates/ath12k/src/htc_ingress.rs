@@ -311,6 +311,10 @@ pub enum Event {
 }
 
 impl Event {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one exhaustive typed ingress conversion; a fallback or second dispatch would weaken event ownership coverage"
+    )]
     fn from_inbound(
         event: Inbound<'_>,
         group: &mut crate::dynamic_link::group_probe::GroupProbe,
