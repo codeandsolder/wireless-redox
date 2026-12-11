@@ -842,11 +842,12 @@ impl<T: Send + 'static, S: Sink<T>> Radio<T, S> {
     pub(super) fn cache_flush_step(
         &self,
         original: ReoCacheBlock,
+        address: u64,
         deadline_ns: u64,
         readback: impl FnOnce() -> Result<ReoCacheBlock>,
     ) -> Result<reo::CacheProgress> {
         self.joined_cache(|command, status| {
-            command.cache_flush_step(status, original, deadline_ns, readback)
+            command.cache_flush_step(status, original, address, deadline_ns, readback)
         })
     }
 

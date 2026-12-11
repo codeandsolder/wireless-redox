@@ -13,7 +13,8 @@ use kernel::{prelude::*, sync::Arc};
 use wireless_ath12k::{
     platform_lifecycle::{
         DeviceOps, DevicesDrained, GroupDrained, GroupShutdown, Inventory, MAX_DEVICES,
-        OwnedRecovery, ParkedDiagnostic, Quiesced, SharedOps, Shutdown, StartupDevice, StartupShared,
+        OwnedRecovery, ParkedDiagnostic, Quiesced, SharedOps, Shutdown, StartupDevice,
+        StartupShared,
     },
     transport::BootIdentity,
 };
@@ -169,9 +170,11 @@ impl<P: htc::Protocol> JoinedMember<'_, P> {
     pub(crate) fn cache_flush_step(
         &self,
         original: wireless_ath12k::dp_hw::observation::ReoCacheBlock,
+        address: u64,
         deadline_ns: u64,
     ) -> Result<wireless_ath12k::reo::CacheProgress> {
-        self.cache_hif()?.cache_flush_step(original, deadline_ns)
+        self.cache_hif()?
+            .cache_flush_step(original, address, deadline_ns)
     }
 
     /// Advance the same retained lane's whole-cache unblock and readback.

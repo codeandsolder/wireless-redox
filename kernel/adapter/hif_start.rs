@@ -1314,7 +1314,11 @@ impl<P: htc::Protocol> Owner<P> {
                 if !group.installed() {
                     return Ok(Progress::Wait);
                 }
-                state.stage = if group.mlo().is_some() { Stage::MloSetup } else { Stage::WaitMloReady };
+                state.stage = if group.mlo().is_some() {
+                    Stage::MloSetup
+                } else {
+                    Stage::WaitMloReady
+                };
                 Ok(Progress::Advanced)
             }
             Stage::MloSetup => self.progress_mlo_setup(state, group, now()),
@@ -1329,7 +1333,10 @@ impl<P: htc::Protocol> Owner<P> {
             Stage::MloReady => self.progress_mlo_ready(state, group, now()),
             Stage::WaitMloReady => {
                 use wireless_ath12k::wmi_mlo_setup::Phase;
-                if group.mlo().is_some_and(|group| group.phase() != Phase::Published) {
+                if group
+                    .mlo()
+                    .is_some_and(|group| group.phase() != Phase::Published)
+                {
                     return Ok(Progress::Wait);
                 }
                 let State {
@@ -1568,13 +1575,20 @@ impl<P: htc::Protocol> Owner<P> {
         let group = group.mlo().ok_or(EINVAL)?;
         if let Some(receipt) = state.controller.mlo_setup().map_err(Failure::Ingress)? {
             group.complete_setup(receipt).map_err(|_| EINVAL)?;
-            pr_info!("Wave7 MLO setup accepted: boot={:?} max_ml_peer_ids={}\n", self.boot(), receipt.max_ml_peer_ids());
+            pr_info!(
+                "Wave7 MLO setup accepted: boot={:?} max_ml_peer_ids={}\n",
+                self.boot(),
+                receipt.max_ml_peer_ids()
+            );
             state.stage = Stage::WaitMloSetup;
             return Ok(Progress::Advanced);
         }
         let setup = group.command(self.boot()).map_err(|_| EINVAL)?;
         pr_info!("Wave7 MLO setup: {:?}\n", setup);
-        let pending = state.controller.prepare_mlo_setup(setup).map_err(Failure::Prepare)?;
+        let pending = state
+            .controller
+            .prepare_mlo_setup(setup)
+            .map_err(Failure::Prepare)?;
         Self::stage_command(state, pending, Some(Response::MloSetup), now)
     }
 
@@ -1593,7 +1607,10 @@ impl<P: htc::Protocol> Owner<P> {
             return Ok(Progress::Advanced);
         }
         let permit = group.ready(self.boot()).map_err(|_| EINVAL)?;
-        let pending = state.controller.prepare_mlo_ready(permit).map_err(Failure::Prepare)?;
+        let pending = state
+            .controller
+            .prepare_mlo_ready(permit)
+            .map_err(Failure::Prepare)?;
         Self::stage_command(state, pending, None, now)
     }
 
@@ -1758,10 +1775,11 @@ impl<P: htc::Protocol> Owner<P> {
     pub(crate) fn cache_flush_step(
         &self,
         original: dp_hw::observation::ReoCacheBlock,
+        address: u64,
         deadline_ns: u64,
     ) -> Result<wireless_ath12k::reo::CacheProgress> {
         self.joined_cache_radio()?
-            .cache_flush_step(original, deadline_ns, || self.cache_readback())
+            .cache_flush_step(original, address, deadline_ns, || self.cache_readback())
     }
 
     #[inline(never)]

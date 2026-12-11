@@ -50,7 +50,11 @@ pub enum Command {
     /// The group recovery owner must stop admission and retain all original
     /// DMA owners. A successful status is not a cache-block, idle, or
     /// interconnect isolation witness.
-    FlushEntireCache,
+    FlushEntireCache {
+        /// Optional valid queue descriptor address. QSDK MLO migration
+        /// supplies one despite the generated layout declaring it ignored.
+        address: Option<u64>,
+    },
     /// Explicitly unblock the whole cache after a whole-cache flush.
     /// The original cache owner must be retained until matching success
     /// and physical block-bit readback; per-resource unblocks are different.
@@ -64,7 +68,7 @@ impl Command {
         match self {
             Self::QueueStats { .. } => Kind::QueueStats,
             Self::Queue(operation) => operation.kind(),
-            Self::FlushEntireCache => Kind::FlushCache,
+            Self::FlushEntireCache { .. } => Kind::FlushCache,
             Self::UnblockEntireCache => Kind::UnblockEntireCache,
         }
     }
@@ -80,11 +84,11 @@ impl Command {
             Self::QueueStats { address, clear } => {
                 (281_u32, Some(address), u32::from(clear) << 8, 0_u32, 0_u32)
             }
-            Self::FlushEntireCache => {
+            Self::FlushEntireCache { address } => {
                 if !header.status_required {
                     return Err(Error::StatusRequired);
                 }
-                (283, None, 1 << 14, 0, 0)
+                (283, address, 1 << 14, 0, 0)
             }
             Self::UnblockEntireCache => {
                 if !header.status_required {
