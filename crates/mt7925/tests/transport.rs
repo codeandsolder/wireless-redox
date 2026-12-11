@@ -460,8 +460,8 @@ mod hif {
         assert!(PcieGateLayout::qualify(unrelated).is_none());
         // Actual suspended/after words in all five ARB readback cycles.
         for (gate, flag, arb, reset, expected) in [
-            (0x1b00, 0x10000, 0xf0007700, 0, true),
-            (0, 0, 0xf0007400, 1, false),
+            (0x1b00, 0x10000, 0xf000_7700, 0, true),
+            (0, 0, 0xf000_7400, 1, false),
         ] {
             let sample = |addr| -> Result<u32, u32> {
                 match addr {
@@ -483,34 +483,7 @@ mod hif {
                 layout.observe(!expected, sample),
                 Ok(GateObservation::Pending)
             );
-            for address in [
-                0x0221_bf74,
-                0x0221_bf78,
-                0x0223_009c,
-                0x820c_80b4,
-                0x0223_01a4,
-                0x820e_3000,
-                0x820f_3000,
-                0x820e_3014,
-                0x820f_3014,
-            ] {
-                assert_eq!(
-                    layout.observe(expected, |addr| if addr == address {
-                        Ok(u32::MAX)
-                    } else {
-                        sample(addr)
-                    }),
-                    Ok(GateObservation::Unavailable)
-                );
-                assert_eq!(
-                    layout.observe(expected, |addr| if addr == address {
-                        Err(addr)
-                    } else {
-                        sample(addr)
-                    }),
-                    Err(address)
-                );
-            }
+            check_gate_access(layout, expected, sample);
             for bit in [8, 9, 11, 12] {
                 assert_eq!(
                     layout.observe(expected, |addr| if addr == 0x820c_80b4 {
@@ -553,6 +526,42 @@ mod hif {
             );
         }
         Ok(())
+    }
+
+    fn check_gate_access(
+        layout: wireless_mt7925::hif::PcieGateLayout,
+        expected: bool,
+        sample: impl Fn(u32) -> Result<u32, u32>,
+    ) {
+        use wireless_mt7925::hif::GateObservation;
+        for address in [
+            0x0221_bf74,
+            0x0221_bf78,
+            0x0223_009c,
+            0x820c_80b4,
+            0x0223_01a4,
+            0x820e_3000,
+            0x820f_3000,
+            0x820e_3014,
+            0x820f_3014,
+        ] {
+            assert_eq!(
+                layout.observe(expected, |addr| if addr == address {
+                    Ok(u32::MAX)
+                } else {
+                    sample(addr)
+                }),
+                Ok(GateObservation::Unavailable)
+            );
+            assert_eq!(
+                layout.observe(expected, |addr| if addr == address {
+                    Err(addr)
+                } else {
+                    sample(addr)
+                }),
+                Err(address)
+            );
+        }
     }
 
     fn check_arb_transition(
