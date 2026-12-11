@@ -3,8 +3,10 @@
 This is the offline correlation format for the separately admitted,
 cold-only powered REO diagnostic. It does not authorize module load,
 firmware stop, DMA release, warm reset, physical fence or another
-diagnostic attempt. Successful #404 baseline, the independent #272
-image admission and physical lease remain prerequisites.
+diagnostic attempt. The successful #404 baseline, exact admitted
+kernel ABI and a supervised physical lease are prerequisites. A
+new FIT is unnecessary when the retained diagnostic kernel supplies
+the module's complete import closure.
 
 ## Source and log framing
 
@@ -32,7 +34,7 @@ record is not an acceptable success witness.
 
 The #355 owner has the exact source handoff in issue comment 7608465977;
 this offline verifier does not modify their active worktree. The
-separate powered image must include and qualify the logging change.
+separate powered module must include and qualify the logging change.
 
 ## Capture and verify
 
@@ -66,8 +68,9 @@ On the host, verify the retained artifact:
 cargo run --locked -p wireless-ath12k --example powered_reo_receipt -- verify "$capture_file"
 ```
 
-The collector is invoked as `powered_reo_receipt capture`. It must
-not be installed into or executed on the active cold-boot baseline.
+The collector is invoked as `powered_reo_receipt capture`. Upload
+it to temporary RAM storage on the supervised powered diagnostic boot,
+not the existing ordinary baseline.
 Do not filter the raw stream, reconstruct it from dmesg/logread, or
 discard unrelated records: that would break sequence continuity.
 Preserve separate admitted-image and physical-lease receipts, and
@@ -129,3 +132,48 @@ and its final strict gate before physical admission.
 
 Receipts, exact commands, hashes, synthetic CLI input and output in
 Asus campaign worker-build/wr-fence-receipt-20261211-0403.
+
+## Exact fourth diagnostic RAM kernel, 2026-12-11
+
+The independently qualified fourth discovery module e36b0750
+and paired REO diagnostic 6c479d74 are joined at 177771dc.
+The scoped candidate deliberately avoids unrelated subsequent PPE
+imports: it is an experiment against the original fourth ABI,
+not an alternative production implementation or ABI shim.
+22a87b17 adds precise per-radio rejection and gate observations;
+944e2fb9 keeps large original peer samples in a separate frame;
+a15afb30 rejects failure evidence even in an otherwise complete
+capture, including bounded invalidation records.
+
+At 5b5d23ac8c1fdd3abcacff5bd4da08d89cb55ea7 the same immutable
+coldboot marker and all original kernel restrictions apply to
+both cold-only modules. The powered variant is distinguished by
+its compiled module mode, name, and independently pinned loader
+digest, not an additional FIT marker. Build with
+WIRELESS_REDOX_COLD_BOOT=1 and WIRELESS_REDOX_POWERED_DIAGNOSTIC=1.
+Use the retained fourth FIT on a fresh physical cold boot; the
+already-bound discovery module cannot be replaced within its
+retained epoch. The #404 one-shot loader must pin the selected
+module name, digest and actual linked build note.
+
+Exact OpenWrt provider 49b23401473f526691e7d652d7ecda741c2753ba.
+Actual Kbuild with its managed compiler, isolated MO and sealed
+ABI inputs produced the powered module. 213/213 focused hosted
+tests pass; all 3252 ARM64 measured frames <=2048 bytes, maximum
+2032. Original kernel ABI and original baseline module digests
+verified before and after the build. The stripped module is 2.9
+MiB with matching vermagic 6.18.64 SMP aarch64, no autoload alias,
+no module dependencies, and unchanged linked build note.
+
+- Module SHA256: 0f326a3b4d90ad36d4ead367b709bcae2fc462e1a9077d0d8ab6cf4151bb23b5
+- Build ID: 56230514f5f4c2de7a1b4056cb39fdab03936261
+- Note SHA256: 1e76645b9dfd0404e1fac642e8fac5c2631eb72e25bdd85406a447b4b17f0b1b
+- Asus evidence/module directory:
+  /home/jan/build/wireless-redox/quality/coordinator-20261205/admissions/wave7-powered-reo-fourth-20261211
+- Physical handoff: #404 comment 7610800676.
+
+The production-powered integration a05311c7 was also linked
+against sealed normal production provider ed38d9180d (3621 frames,
+maximum 2032 bytes; 2309 hosted tests pass on bb2dfc3a).
+That production module is not the fourth RAM ABI module.
+Neither qualification establishes a physical cache restoration.
