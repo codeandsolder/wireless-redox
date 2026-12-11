@@ -289,8 +289,8 @@ fn attribution_requires_acknowledged_association_and_exact_link() -> Result<(), 
         Err(Error::Link)
     );
     let binding = check(owner.bind_after_fence(&registry, peer, legacy, ingress.boundary()))?;
-    assert_eq!(binding.station, bss);
-    assert_eq!(binding.peer, peer);
+    assert_eq!(binding.station(), bss);
+    assert_eq!(binding.peer(), peer);
     Ok(())
 }
 

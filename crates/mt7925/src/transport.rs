@@ -68,19 +68,19 @@ pub struct Solicited<'a> {
 
 impl<'a> Solicited<'a> {
     /// Original host transaction, not just its four-bit wire sequence.
-    #[must_use]
+    #[must_use = "retain original transaction identity"]
     pub const fn ticket(self) -> Ticket {
         self.ticket
     }
 
     /// Original admission of this response on its actual physical ring.
-    #[must_use]
+    #[must_use = "retain original physical receive admission"]
     pub const fn origin(self) -> &'a Origin {
         self.origin
     }
 
     /// Entire original frame, including RX descriptor and firmware header.
-    #[must_use]
+    #[must_use = "inspect the complete original response frame"]
     pub const fn packet(self) -> &'a [u8] {
         self.packet
     }
