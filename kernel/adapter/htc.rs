@@ -139,6 +139,7 @@ pub(crate) enum Ticket {
     UlOfdma(ul_ofdma::Ticket),
     TwtRadio(ControlTicket),
     TwtDialog(ControlTicket),
+    Smps(ControlTicket),
 }
 
 /// A unique mapped but unpublished HTC packet, with the original credit
@@ -933,6 +934,112 @@ impl<P: Protocol> Controller<P> {
                         transport,
                         core::slice::from_mut(&mut pending.send),
                         Some(peers),
+                    )
+                    .map(|count| count != 0)
+                    .map_err(PublishError::Ring)
+                })
+                .map_err(|error| PublishError::Ingress(htc_ingress::Error::Transport(error)))?
+        })
+    }
+
+    /// Map the exact armed firmware-policy command. The caller retains
+    /// the original controller ticket and RF reservation through cancel,
+    /// scoped publication and subsequent physical reconciliation.
+    pub(crate) fn prepare_smps_policy(
+        &self,
+        command: wireless_ath12k::smps_control::Command,
+    ) -> core::result::Result<Pending, PrepareError> {
+        let (pipe, frame) = {
+            let mut ingress = self.shared.ingress.lock();
+            self.admission()?;
+            let transport = ingress.transport_mut()?;
+            let ready = transport
+                .radio_ready()
+                .ok_or(transport::Error::RadioNotReady)?;
+            let pipe = transport
+                .binding(ready.plan().endpoint())
+                .ok_or(transport::Error::UnboundEndpoint)?
+                .tx_pipe;
+            (pipe, transport.prepare_smps_policy(command)?)
+        };
+        self.map_smps(pipe, frame)
+    }
+
+    /// Map a live shared peer restriction without inferring an association
+    /// from a recycled firmware VDEV or peer identifier.
+    pub(crate) fn prepare_smps_peer(
+        &self,
+        projection: &wireless_ath12k::smps_control::PeerProjection,
+        authority: &wireless_mac80211::smps::Authority,
+        context: wireless_mac80211::smps::Context,
+        local_tx_nss: wireless_mac80211::smps::Streams,
+    ) -> core::result::Result<Pending, PrepareError> {
+        let (pipe, frame) = self.shared.peers.with_peers(|peers| {
+            let peers = peers.ok_or(transport::Error::PeerRegistryRequired)?;
+            let mut ingress = self.shared.ingress.lock();
+            self.admission()?;
+            let transport = ingress.transport_mut()?;
+            let ready = transport
+                .radio_ready()
+                .ok_or(transport::Error::RadioNotReady)?;
+            let pipe = transport
+                .binding(ready.plan().endpoint())
+                .ok_or(transport::Error::UnboundEndpoint)?
+                .tx_pipe;
+            Ok::<_, PrepareError>((
+                pipe,
+                transport.prepare_smps_peer(projection, peers, authority, context, local_tx_nss)?,
+            ))
+        })?;
+        self.map_smps(pipe, frame)
+    }
+
+    fn map_smps<const N: usize>(
+        &self,
+        pipe: u8,
+        frame: transport::CommandFrame<N>,
+    ) -> core::result::Result<Pending, PrepareError> {
+        let ticket = frame.ticket();
+        let mapped = self.map(frame.bytes());
+        self.finish_mapping(
+            pipe,
+            Some(Ticket::Smps(ticket)),
+            frame.into_reservation(),
+            mapped,
+        )
+    }
+
+    /// Revalidate the original upper owner under group-peer and transport
+    /// serialization and publish through the actual HIF CE ring. Ring-full
+    /// and mapping/descriptor failures never acknowledge a policy.
+    pub(crate) fn publish_smps(
+        &self,
+        hif: &Hif<Self>,
+        pending: &mut Pending,
+        authorization: wireless_ath12k::smps_control::Authorization<'_>,
+    ) -> core::result::Result<bool, PublishError> {
+        if pending.identity.boot != self.shared.boot {
+            return Err(PublishError::WrongBoot);
+        }
+        if pending.send.is_none() {
+            return Err(PublishError::AlreadyPublished);
+        }
+        let Some(Ticket::Smps(ticket)) = pending.ticket else {
+            return Err(PublishError::Ingress(htc_ingress::Error::Transport(
+                transport::Error::InvalidReservation,
+            )));
+        };
+        self.shared.peers.with_peers(|peers| {
+            let mut ingress = self.shared.ingress.lock();
+            self.admission().map_err(PublishError::Ingress)?;
+            let transport = ingress.transport_mut().map_err(PublishError::Ingress)?;
+            transport
+                .publish_smps(ticket, authorization, peers, |transport, peers| {
+                    hif.submit(
+                        pending.identity,
+                        transport,
+                        core::slice::from_mut(&mut pending.send),
+                        peers,
                     )
                     .map(|count| count != 0)
                     .map_err(PublishError::Ring)
