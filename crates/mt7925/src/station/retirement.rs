@@ -1,0 +1,136 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Firmware station cleanup and physical PLE queue observations.
+//!
+//! The qualified station-remove handler clears the active byte and WCID
+//! after detaching the station's owners. ROM 0x00831892 tests the same
+//! WCID bit in all four access-category queue-empty registers. Neither
+//! observation proves that earlier RX/TXS publications reached the host.
+
+use crate::firmware;
+use crate::{board_policy::Digests, status::Station};
+
+mod bss;
+pub use bss::BssObservation;
+
+const STATION_STRIDE: u32 = 0x100;
+
+const ACTIVE: u32 = 0x18;
+const MLD: u32 = 0xdc;
+const QUEUES: [u32; 4] = [0x820c_0600, 0x820c_0700, 0x820c_0800, 0x820c_0900];
+
+/// Exact firmware layout authority for station cleanup observation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Layout {
+    station_base: u32,
+    bss_base: u32,
+}
+
+/// Observed retirement prerequisites, distinct from an event fence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Observation {
+    /// Station, group or PLE queue ownership is still retained.
+    Pending,
+    /// Firmware station is inactive and its four PLE queues are empty.
+    Clean,
+    /// Live firmware dispatch table disagrees with the image.
+    LayoutMismatch,
+    /// Firmware recovery invalidates the original runtime owner.
+    Recovery,
+    /// Device returned an unavailable value for a non-queue register.
+    Unavailable,
+    /// WCID is outside the station table.
+    InvalidStation,
+}
+
+const fn recovery_fault(fault: firmware::RecoveryFault) -> Observation {
+    match fault {
+        firmware::RecoveryFault::LayoutMismatch => Observation::LayoutMismatch,
+        firmware::RecoveryFault::Unavailable => Observation::Unavailable,
+        firmware::RecoveryFault::Active => Observation::Recovery,
+    }
+}
+
+impl Layout {
+    /// Qualify this layout against the actual downloaded firmware images.
+    #[must_use = "use only the admitted firmware layout"]
+    pub fn qualify(digests: Digests) -> Option<Self> {
+        (digests == Digests::WYSE).then_some(Self {
+            station_base: 0x0223_3e98,
+            bss_base: 0x0223_1008,
+        })
+    }
+
+    /// Observe the exact original peer record after successful removal.
+    /// The caller excludes new publication/reallocation of this station.
+    /// Checks the state and MLD index around all four PLE queue reads.
+    /// All-ones queue masks are legitimate; separately verify live
+    /// firmware command and tag dispatch guards before and after the observation.
+    ///
+    /// # Errors
+    /// A physical register access failed.
+    pub fn observe<E>(
+        self,
+        station: Station,
+        mut read: impl FnMut(u32) -> Result<u32, E>,
+    ) -> Result<Observation, E> {
+        if usize::from(station.wlan) >= crate::status::STATION_COUNT {
+            return Ok(Observation::InvalidStation);
+        }
+        if let Some(fault) = firmware::observe_recovery(&mut read)? {
+            return Ok(recovery_fault(fault));
+        }
+        let mut guards = || {
+            Ok::<_, E>([
+                read(0x0221_bf4c)?,
+                read(0x0221_bf50)?,
+                read(0x0221_9938)?,
+                read(0x0221_99c0)?,
+            ])
+        };
+        let before = guards()?;
+        if before.contains(&u32::MAX) {
+            return Ok(Observation::Unavailable);
+        }
+        if before != [3, 0xe002_a836, 0xe009_9612, 0xe009_9764] {
+            return Ok(Observation::LayoutMismatch);
+        }
+        let base = self.station_base + u32::from(station.wlan) * STATION_STRIDE;
+        let active = read(base + ACTIVE)?;
+        let mld = read(base + MLD)?;
+        let bit = 1u32 << station.wlan;
+        let mut empty = true;
+        for address in QUEUES {
+            empty &= read(address)? & bit != 0;
+        }
+        let mld_after = read(base + MLD)?;
+        let active_after = read(base + ACTIVE)?;
+        let after = [
+            read(0x0221_bf4c)?,
+            read(0x0221_bf50)?,
+            read(0x0221_9938)?,
+            read(0x0221_99c0)?,
+        ];
+        if after.contains(&u32::MAX) || [active, active_after, mld, mld_after].contains(&u32::MAX) {
+            return Ok(Observation::Unavailable);
+        }
+        if after != before {
+            return Ok(Observation::LayoutMismatch);
+        }
+        if let Some(fault) = firmware::observe_recovery(&mut read)? {
+            return Ok(recovery_fault(fault));
+        }
+        // Byte +0x18 is active; halfword +0x1a is the firmware WCID.
+        // A removed peer has WCID 0x00ff and no MLD index (+0xde).
+        // The lower halfword of the MLD word is unrelated state.
+        let clean = active == active_after
+            && active & 0xffff_00ff == 0x00ff_0000
+            && mld >> 16 == 0xffff
+            && mld_after >> 16 == 0xffff
+            && empty;
+        Ok(if clean {
+            Observation::Clean
+        } else {
+            Observation::Pending
+        })
+    }
+}

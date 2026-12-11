@@ -2,6 +2,9 @@
 //! Native MT7925 production PCI module. No diagnostic frontend or legacy
 //! cfg80211/mac80211 driver is linked into this module.
 
+// Kernel in-place initialization expands recursively over the original owner fields.
+#![recursion_limit = "256"]
+
 use kernel::prelude::*;
 
 module! {
@@ -133,6 +136,12 @@ mod mt7925_pci;
 )]
 #[path = "../../adapter/mt7925_production.rs"]
 mod mt7925_production;
+#[allow(
+    dead_code,
+    reason = "management service is staged until operational admission is qualified"
+)]
+#[path = "../../adapter/mt7925_runtime_control.rs"]
+mod mt7925_runtime_control;
 #[allow(
     dead_code,
     reason = "native graph also contains independently staged frontend operations"

@@ -1189,3 +1189,748 @@ fn owned_policy_preserves_independent_source_semantics_after_input_drops() -> Re
     assert_eq!(owner.request(request, 2), Err(Error::Prohibited));
     Ok(())
 }
+
+#[test]
+fn private_client_waveform_set_rolls_back_all_partial_reservations() -> Result<(), Error> {
+    use wireless_cfg80211::regulatory::ClientWaveform;
+    let channels = [entry(ch(Band::Ghz5, 36)), entry(ch(Band::Ghz5, 40))];
+    let rules = [rule(5_150_000, 5_250_000, 80_000)];
+    let mut authority = authority(
+        policy(&channels, &rules),
+        [DfsSlot::empty(); 2],
+        [GrantSlot::empty(); 2],
+        [NetworkSlot::empty(); 1],
+    )?;
+    let mut owner = authority.owner();
+    let channel = def(Band::Ghz5, 36)?;
+    let evidence = NetworkEvidence {
+        bssid: [2, 0, 0, 0, 0, 1],
+        channel,
+        class: PowerClass::Legacy,
+        limits: Limits::default(),
+        expires_ms: 100,
+    };
+    let ofdm = ClientWaveform {
+        channel,
+        phy: Phy::Ofdm,
+        power: POWER,
+        expires_ms: 90,
+    };
+    let he = ClientWaveform {
+        phy: Phy::He,
+        ..ofdm
+    };
+    let eht = ClientWaveform {
+        phy: Phy::Eht,
+        ..ofdm
+    };
+    let mut overfull = [None; 3];
+    assert_eq!(
+        owner.reserve_client_set(evidence, &[ofdm, he, eht], &mut overfull, 1),
+        Err(Error::Capacity)
+    );
+    assert_eq!(overfull, [None; 3]);
+    let mut output = [None; 2];
+    let invalid = ClientWaveform {
+        channel: def(Band::Ghz5, 40)?,
+        ..he
+    };
+    assert_eq!(
+        owner.reserve_client_set(evidence, &[ofdm, invalid], &mut output, 2),
+        Err(Error::Evidence)
+    );
+    assert_eq!(output, [None; 2]);
+    assert_eq!(
+        owner.reserve_client_set(evidence, &[ofdm, ofdm], &mut output, 3),
+        Err(Error::Evidence)
+    );
+    let network = owner.reserve_client_set(evidence, &[ofdm, he], &mut output, 4)?;
+    let [Some(a), Some(b)] = output else {
+        return Err(Error::Stale);
+    };
+    assert_eq!(a.context, b.context);
+    assert_ne!(a.ticket, b.ticket);
+    assert_eq!(owner.validate(a.ticket, true, 5)?, &a);
+    assert_eq!(owner.validate(b.ticket, true, 5)?, &b);
+    assert_eq!(
+        owner.revoke_client_set(network, &[Some(a)], 6),
+        Err(Error::Busy)
+    );
+    assert_eq!(owner.validate(a.ticket, true, 6)?, &a);
+    assert_eq!(owner.validate(b.ticket, true, 6)?, &b);
+    owner.revoke_client_set(network, &output, 6)?;
+    owner.revoke_client_set(network, &output, 6)?;
+    assert_eq!(owner.validate(a.ticket, true, 6), Err(Error::Stale));
+    assert_eq!(owner.validate(b.ticket, true, 6), Err(Error::Stale));
+    // Reject a foreign/duplicate/incomplete receipt before freeing anything.
+    let mut duplicate = [Some(a), Some(a)];
+    assert_eq!(
+        owner.release_client_set_after_drain(network, &mut duplicate, 7),
+        Err(Error::Stale)
+    );
+    assert_eq!(duplicate, [Some(a), Some(a)]);
+    let mut partial = [Some(a)];
+    assert_eq!(
+        owner.release_client_set_after_drain(network, &mut partial, 7),
+        Err(Error::Busy)
+    );
+    assert_eq!(partial, [Some(a)]);
+    let new = owner.authorize_network(evidence, 8)?;
+    assert_ne!(network, new);
+    owner.revoke_client_set(network, &output, 8)?;
+    assert_eq!(
+        owner.request(tx(channel, Operation::Client(new), 90), 8),
+        Err(Error::Busy)
+    );
+    owner.release_client_set_after_drain(network, &mut output, 9)?;
+    assert_eq!(output, [None; 2]);
+    // The old release did not withdraw a replacement using the same slot.
+    let replacement = owner.request(tx(channel, Operation::Client(new), 90), 10)?;
+    assert_ne!(replacement.ticket, a.ticket);
+    assert_ne!(replacement.ticket, b.ticket);
+    assert_eq!(
+        owner.release_client_set_after_drain(network, &mut [Some(a), Some(b)], 11),
+        Err(Error::Stale)
+    );
+    assert_eq!(owner.validate(replacement.ticket, true, 12)?, &replacement);
+    Ok(())
+}
+
+#[test]
+fn failed_client_set_does_not_change_existing_radio_owner() -> Result<(), Error> {
+    use wireless_cfg80211::regulatory::ClientWaveform;
+    let channels = [entry(ch(Band::Ghz5, 36)), entry(ch(Band::Ghz5, 40))];
+    let rules = [rule(5_150_000, 5_250_000, 80_000)];
+    let mut authority = authority(
+        policy(&channels, &rules),
+        [DfsSlot::empty(); 2],
+        [GrantSlot::empty(); 2],
+        [NetworkSlot::empty(); 1],
+    )?;
+    let mut owner = authority.owner();
+    let channel = def(Band::Ghz5, 36)?;
+    let listener = owner.request(
+        Request {
+            channel,
+            operation: Operation::Listen(PowerClass::Legacy),
+            phy: Phy::Ofdm,
+            power: None,
+            expires_ms: 100,
+        },
+        0,
+    )?;
+    let evidence = NetworkEvidence {
+        bssid: [2, 1, 2, 3, 4, 5],
+        channel,
+        class: PowerClass::Legacy,
+        limits: Limits::default(),
+        expires_ms: 100,
+    };
+    let ofdm = ClientWaveform {
+        channel,
+        phy: Phy::Ofdm,
+        power: POWER,
+        expires_ms: 90,
+    };
+    let he = ClientWaveform {
+        phy: Phy::He,
+        ..ofdm
+    };
+    let mut output = [None; 2];
+    assert_eq!(
+        owner.reserve_client_set(evidence, &[ofdm, he], &mut output, 1),
+        Err(Error::Capacity)
+    );
+    assert_eq!(output, [None; 2]);
+    assert_eq!(owner.validate(listener.ticket, false, 2)?, &listener);
+    let mut one = [None];
+    let network = owner.reserve_client_set(evidence, &[ofdm], &mut one, 3)?;
+    assert_eq!(one[0].ok_or(Error::Stale)?.context, listener.context);
+    owner.release_client_set_after_drain(network, &mut one, 4)?;
+    assert_eq!(owner.validate(listener.ticket, false, 5)?, &listener);
+    Ok(())
+}
+
+#[test]
+fn failed_client_set_restores_expired_network_receipt() -> Result<(), Error> {
+    use wireless_cfg80211::regulatory::ClientWaveform;
+    let channels = [entry(ch(Band::Ghz5, 36)), entry(ch(Band::Ghz5, 40))];
+    let rules = [rule(5_150_000, 5_250_000, 80_000)];
+    let mut authority = authority(
+        policy(&channels, &rules),
+        [DfsSlot::empty(); 2],
+        [GrantSlot::empty(); 1],
+        [NetworkSlot::empty(); 1],
+    )?;
+    let mut owner = authority.owner();
+    let channel = def(Band::Ghz5, 36)?;
+    let evidence = NetworkEvidence {
+        bssid: [2, 1, 2, 3, 4, 5],
+        channel,
+        class: PowerClass::Legacy,
+        limits: Limits::default(),
+        expires_ms: 10,
+    };
+    let original = owner.authorize_network(evidence, 0)?;
+    let waveform = ClientWaveform {
+        channel,
+        phy: Phy::Ofdm,
+        power: POWER,
+        expires_ms: 90,
+    };
+    let mut output = [None; 2];
+    let replacement = NetworkEvidence {
+        expires_ms: 100,
+        ..evidence
+    };
+    assert_eq!(
+        owner.reserve_client_set(
+            replacement,
+            &[
+                waveform,
+                ClientWaveform {
+                    phy: Phy::He,
+                    ..waveform
+                }
+            ],
+            &mut output,
+            10
+        ),
+        Err(Error::Capacity)
+    );
+    assert_eq!(output, [None; 2]);
+    // Expiration closes admission, not the owner's ability to withdraw its receipt.
+    owner.withdraw_network(original, 10)?;
+    let mut one = [None];
+    let new = owner.reserve_client_set(replacement, &[waveform], &mut one, 11)?;
+    assert_ne!(new, original);
+    assert_eq!(
+        owner
+            .validate(one[0].ok_or(Error::Stale)?.ticket, true, 11)?
+            .request
+            .operation,
+        Operation::Client(new)
+    );
+    owner.release_client_set_after_drain(new, &mut one, 12)?;
+    Ok(())
+}
+
+#[test]
+fn candidate_preview_does_not_allocate_or_extend_network_authority() -> Result<(), Error> {
+    use wireless_cfg80211::regulatory::ClientWaveform;
+    let channels = [entry(ch(Band::Ghz5, 36))];
+    let rules = [rule(5_150_000, 5_250_000, 80_000)];
+    let mut authority = authority(
+        policy(&channels, &rules),
+        [DfsSlot::empty(); 1],
+        [GrantSlot::empty(); 1],
+        [NetworkSlot::empty(); 1],
+    )?;
+    let mut owner = authority.owner();
+    let channel = def(Band::Ghz5, 36)?;
+    let evidence = NetworkEvidence {
+        bssid: [2, 0, 0, 0, 0, 1],
+        channel,
+        class: PowerClass::Legacy,
+        limits: Limits::default(),
+        expires_ms: 100,
+    };
+    let waveform = ClientWaveform {
+        channel,
+        phy: Phy::Ofdm,
+        power: POWER,
+        expires_ms: 90,
+    };
+    let preview = owner.preview_client(evidence, waveform, 1)?;
+    for _ in 0..8 {
+        assert_eq!(owner.preview_client(evidence, waveform, 1)?, preview);
+    }
+    let mut output = [None; 1];
+    let network = owner.reserve_client_set(evidence, &[waveform], &mut output, 2)?;
+    let grant = output[0].ok_or(Error::Stale)?;
+    assert_eq!(grant.admission, preview);
+    assert_eq!(grant.context.id.serial().get(), 2);
+    assert_eq!(
+        owner.preview_client(evidence, waveform, 3),
+        Err(Error::Capacity)
+    );
+    owner.revoke_client_set(network, &output, 4)?;
+    owner.release_client_set_after_drain(network, &mut output, 5)?;
+    assert_eq!(
+        owner.preview_client(evidence, waveform, 90),
+        Err(Error::Evidence)
+    );
+    Ok(())
+}
+
+#[test]
+fn live_client_renewal_updates_every_waveform_without_reallocating_producers() -> Result<(), Error>
+{
+    use wireless_cfg80211::regulatory::ClientWaveform;
+    let channels = [entry(ch(Band::Ghz5, 36))];
+    let rules = [rule(5_150_000, 5_250_000, 80_000)];
+    let mut authority = authority(
+        Policy {
+            expires_ms: 150,
+            ..policy(&channels, &rules)
+        },
+        [DfsSlot::empty(); 1],
+        [GrantSlot::empty(); 2],
+        [NetworkSlot::empty(); 1],
+    )?;
+    let mut owner = authority.owner();
+    let channel = def(Band::Ghz5, 36)?;
+    let evidence = NetworkEvidence {
+        bssid: [2, 0, 0, 0, 0, 1],
+        channel,
+        class: PowerClass::Legacy,
+        limits: Limits::default(),
+        expires_ms: 50,
+    };
+    let ofdm = ClientWaveform {
+        channel,
+        phy: Phy::Ofdm,
+        power: POWER,
+        expires_ms: 40,
+    };
+    let he = ClientWaveform {
+        phy: Phy::He,
+        ..ofdm
+    };
+    let mut grants = [None; 2];
+    let mut network = owner.reserve_client_set(evidence, &[ofdm, he], &mut grants, 1)?;
+    let original = grants;
+    let old_network = network;
+    assert_eq!(owner.client_set_deadline(network, &grants, 1)?, Some(40));
+    let fresh = NetworkEvidence {
+        expires_ms: 200,
+        ..evidence
+    };
+    owner.renew_client_set(&mut network, &mut grants, fresh, 190, 20)?;
+    assert_eq!(owner.client_set_deadline(network, &grants, 20)?, Some(150));
+    assert_eq!(
+        owner.client_set_deadline(old_network, &original, 20),
+        Err(Error::Stale)
+    );
+    assert_eq!(network.evidence(), fresh);
+    assert_ne!(network, old_network);
+    for (old, new) in original.into_iter().zip(grants) {
+        let old = old.ok_or(Error::Stale)?;
+        let new = new.ok_or(Error::Stale)?;
+        assert_eq!(new.ticket, old.ticket);
+        assert_eq!(new.context, old.context);
+        assert_eq!(new.request.operation, Operation::Client(network));
+        assert_eq!(new.admission.conducted_mbm, old.admission.conducted_mbm);
+        assert_eq!(new.admission.expires_ms, 150);
+        assert_eq!(owner.validate(new.ticket, true, 100)?, &new);
+    }
+    assert_eq!(owner.withdraw_network(old_network, 100), Err(Error::Stale));
+    assert_eq!(
+        owner.revoke_client_set(old_network, &original, 100),
+        Err(Error::Stale)
+    );
+    owner.revoke_client_set(network, &grants, 101)?;
+    assert_eq!(owner.client_set_deadline(network, &grants, 101)?, None);
+    for grant in grants.iter().flatten() {
+        assert_eq!(owner.validate(grant.ticket, true, 101), Err(Error::Stale));
+    }
+    owner.release_client_set_after_drain(network, &mut grants, 101)?;
+    assert_eq!(grants, [None; 2]);
+    assert!(owner.drained());
+    Ok(())
+}
+
+#[test]
+fn client_renewal_is_atomic_and_cannot_resurrect_a_partially_expired_set() -> Result<(), Error> {
+    use wireless_cfg80211::regulatory::ClientWaveform;
+    let channels = [entry(ch(Band::Ghz5, 36))];
+    let rules = [rule(5_150_000, 5_250_000, 80_000)];
+    let mut authority = authority(
+        policy(&channels, &rules),
+        [DfsSlot::empty(); 1],
+        [GrantSlot::empty(); 2],
+        [NetworkSlot::empty(); 1],
+    )?;
+    let mut owner = authority.owner();
+    let channel = def(Band::Ghz5, 36)?;
+    let evidence = NetworkEvidence {
+        bssid: [2, 0, 0, 0, 0, 1],
+        channel,
+        class: PowerClass::Legacy,
+        limits: Limits::default(),
+        expires_ms: 100,
+    };
+    let ofdm = ClientWaveform {
+        channel,
+        phy: Phy::Ofdm,
+        power: POWER,
+        expires_ms: 30,
+    };
+    let he = ClientWaveform {
+        phy: Phy::He,
+        expires_ms: 80,
+        ..ofdm
+    };
+    let mut grants = [None; 2];
+    let mut network = owner.reserve_client_set(evidence, &[ofdm, he], &mut grants, 1)?;
+    let original = grants;
+    let old_network = network;
+    assert_eq!(owner.client_set_deadline(network, &grants, 1)?, Some(30));
+    assert_eq!(
+        owner.client_set_deadline(network, &grants[..1], 1),
+        Err(Error::Busy)
+    );
+    let fresh = NetworkEvidence {
+        expires_ms: 200,
+        ..evidence
+    };
+    let mut partial = [grants[0]];
+    assert_eq!(
+        owner.renew_client_set(&mut network, &mut partial, fresh, 150, 2),
+        Err(Error::Busy)
+    );
+    assert_eq!(partial, [original[0]]);
+    let mut duplicate = [grants[0], grants[0]];
+    assert_eq!(
+        owner.renew_client_set(&mut network, &mut duplicate, fresh, 150, 2),
+        Err(Error::Stale)
+    );
+    assert_eq!(duplicate, [original[0], original[0]]);
+    let changed = NetworkEvidence {
+        limits: Limits {
+            conducted_mbm: Some(1000),
+            ..fresh.limits
+        },
+        ..fresh
+    };
+    assert_eq!(
+        owner.renew_client_set(&mut network, &mut grants, changed, 150, 3),
+        Err(Error::Evidence)
+    );
+    // First waveform could renew, second cannot. No partial update.
+    assert_eq!(
+        owner.renew_client_set(&mut network, &mut grants, fresh, 50, 4),
+        Err(Error::Evidence)
+    );
+    assert_eq!(network, old_network);
+    assert_eq!(grants, original);
+    for grant in original.iter().flatten() {
+        assert_eq!(owner.validate(grant.ticket, true, 4)?, grant);
+    }
+    assert_eq!(
+        owner.renew_client_set(&mut network, &mut grants, fresh, 150, 31),
+        Err(Error::Stale)
+    );
+    assert_eq!(network, old_network);
+    assert_eq!(grants, original);
+    assert_eq!(
+        owner.validate(original[0].ok_or(Error::Stale)?.ticket, true, 31),
+        Err(Error::Stale)
+    );
+    let second = original[1].ok_or(Error::Stale)?;
+    assert_eq!(owner.validate(second.ticket, true, 31)?, &second);
+    // The complete set expires when any fallback expires, even when
+    // another grant would still be valid in isolation.
+    assert_eq!(owner.client_set_deadline(network, &grants, 31)?, None);
+    assert!(!owner.drained());
+    owner.revoke_client_set(network, &grants, 31)?;
+    owner.release_client_set_after_drain(network, &mut grants, 31)?;
+    assert!(owner.drained());
+    Ok(())
+}
+
+mod associated_rf {
+    use super::*;
+    use wireless_cfg80211::{
+        dispatch::bss::MAX_AGE_MS,
+        regulatory::{
+            ClientWaveform,
+            network::{Beacon, ClientLifetime, NetworkAdvertisement},
+        },
+    };
+    use wireless_mac80211::{
+        bip::{Binding, Crypto, Input},
+        pmf,
+        rx_security::{BipAlgorithm, Scope},
+    };
+
+    type TestResult = Result<(), String>;
+
+    struct NoCrypto;
+    impl Crypto<()> for NoCrypto {
+        type Error = ();
+        fn tag(&mut self, _: BipAlgorithm, (): &(), _: Input<'_>) -> Result<[u8; 16], ()> {
+            Err(())
+        }
+    }
+
+    const BSSID: [u8; 6] = [2, 0, 0, 0, 0, 1];
+
+    fn beacon(bssid: [u8; 6], power: u8) -> Vec<u8> {
+        let mut bytes = vec![0; 36];
+        bytes[0] = 0x80;
+        bytes[4..10].fill(255);
+        bytes[10..16].copy_from_slice(&bssid);
+        bytes[16..22].copy_from_slice(&bssid);
+        bytes[32..34].copy_from_slice(&100u16.to_le_bytes());
+        bytes[34] = 1;
+        bytes.extend([0, 3, b'l', b'a', b'b', 7, 6, b'P', b'L', b' ', 36, 4, power]);
+        bytes.extend([61, 22, 36, 0]);
+        bytes.extend([0; 20]);
+        bytes.extend([255, 7, 36, 0, 0, 0, 0, 0, 0]);
+        bytes
+    }
+
+    fn admit(bytes: &[u8]) -> Result<pmf::Admitted<'_>, String> {
+        pmf::clear_or_bip(
+            bytes,
+            pmf::Peer::Known {
+                associated: true,
+                pmf: true,
+                pairwise_required: true,
+                beacon_required: false,
+                encrypted_association: false,
+            },
+            Binding {
+                transmitter: BSSID,
+                bssid: BSSID,
+                scope: Scope::Group {
+                    peer: NonZeroU64::MIN,
+                    link: NonZeroU64::MIN,
+                },
+            },
+            None,
+            &mut NoCrypto,
+        )
+        .map_err(|e| format!("{e:?}"))
+    }
+
+    fn check<T>(r: Result<T, Error>) -> Result<T, String> {
+        r.map_err(|e| format!("{e:?}"))
+    }
+
+    #[test]
+    fn actual_beacon_renews_all_live_tickets_with_original_power_and_installation_cap() -> TestResult
+    {
+        let channel = ch(Band::Ghz5, 36);
+        let channels = [entry(channel)];
+        let rules = [rule(5_150_000, 5_250_000, 80_000)];
+        let mut authority = check(authority(
+            policy(&channels, &rules),
+            [DfsSlot::empty(); 1],
+            [GrantSlot::empty(); 2],
+            [NetworkSlot::empty(); 1],
+        ))?;
+        let mut owner = authority.owner();
+        let geometry = check(ChannelDef::new(channel, Width::Mhz20, 5_180_000, None, 0))?;
+        let bytes = beacon(BSSID, 20);
+        let frame = admit(&bytes)?;
+        let observed = check(NetworkAdvertisement::from_beacon(&frame, channel, 100))?;
+        let initial = check(observed.evidence(geometry, 101))?;
+        assert_eq!(initial.limits.eirp_mbm, Some(2000));
+        let (mut lifetime, initial) = check(ClientLifetime::new(initial, 31_000))?;
+        let ofdm = ClientWaveform {
+            channel: geometry,
+            phy: Phy::Ofdm,
+            power: POWER,
+            expires_ms: initial.expires_ms,
+        };
+        let mut grants = [None; 2];
+        let mut network = check(owner.reserve_client_set(
+            initial,
+            &[
+                ofdm,
+                ClientWaveform {
+                    phy: Phy::He,
+                    ..ofdm
+                },
+            ],
+            &mut grants,
+            101,
+        ))?;
+        let original = grants;
+        // A delayed callback renews from the actual arrival time, never its execution time.
+        check(lifetime.renew(
+            &mut owner,
+            &mut network,
+            &mut grants,
+            Beacon {
+                frame: &frame,
+                primary: channel,
+                seen_ms: 500,
+            },
+            800,
+        ))?;
+        assert_eq!(network.evidence().expires_ms, 500 + MAX_AGE_MS);
+        assert_eq!(
+            check(owner.client_set_deadline(network, &grants, 800))?,
+            Some(30_500)
+        );
+        for (old, new) in original.into_iter().zip(grants) {
+            let old = old.ok_or("original")?;
+            let new = new.ok_or("renewed")?;
+            assert!(new.extends(&old));
+            assert!(!old.extends(&new));
+            assert_eq!(check(owner.validate(new.ticket, true, 800))?, &new);
+        }
+        check(lifetime.renew(
+            &mut owner,
+            &mut network,
+            &mut grants,
+            Beacon {
+                frame: &frame,
+                primary: channel,
+                seen_ms: 2_000,
+            },
+            2_100,
+        ))?;
+        assert_eq!(
+            check(owner.client_set_deadline(network, &grants, 2_100))?,
+            Some(31_000)
+        );
+
+        verify_changed_beacon_retirement(&mut owner, &mut lifetime, network, grants, channel)
+    }
+
+    fn verify_changed_beacon_retirement<P: PolicyProvider>(
+        owner: &mut wireless_cfg80211::regulatory::Owner<'_, P>,
+        lifetime: &mut ClientLifetime,
+        mut network: wireless_cfg80211::regulatory::NetworkGrant,
+        mut grants: [Option<wireless_cfg80211::regulatory::Grant>; 2],
+        channel: Channel,
+    ) -> TestResult {
+        let changed_bytes = beacon(BSSID, 10);
+        let changed = admit(&changed_bytes)?;
+        // An older queued observation cannot replace or retire newer authority.
+        let previous = grants;
+        check(lifetime.renew(
+            owner,
+            &mut network,
+            &mut grants,
+            Beacon {
+                frame: &changed,
+                primary: channel,
+                seen_ms: 1_000,
+            },
+            2_200,
+        ))?;
+        assert_eq!(grants, previous);
+        assert_eq!(
+            lifetime.renew(
+                owner,
+                &mut network,
+                &mut grants,
+                Beacon {
+                    frame: &changed,
+                    primary: channel,
+                    seen_ms: 2_300
+                },
+                2_301
+            ),
+            Err(Error::Evidence)
+        );
+        assert_eq!(grants, previous);
+        // Caller revokes and drains the original set on incompatible evidence.
+        check(owner.revoke_client_set(network, &grants, 2_301))?;
+        assert_eq!(
+            check(owner.client_set_deadline(network, &grants, 2_301))?,
+            None
+        );
+        assert!(!owner.drained());
+        check(owner.release_client_set_after_drain(network, &mut grants, 2_302))?;
+        assert!(owner.drained());
+        Ok(())
+    }
+
+    #[test]
+    fn foreign_unprotected_or_expired_beacon_cannot_extend_original_authorization() -> TestResult {
+        let channel = ch(Band::Ghz5, 36);
+        let channels = [entry(channel)];
+        let rules = [rule(5_150_000, 5_250_000, 80_000)];
+        let mut authority = check(authority(
+            policy(&channels, &rules),
+            [DfsSlot::empty(); 1],
+            [GrantSlot::empty(); 1],
+            [NetworkSlot::empty(); 1],
+        ))?;
+        let mut owner = authority.owner();
+        let geometry = check(ChannelDef::new(channel, Width::Mhz20, 5_180_000, None, 0))?;
+        let bytes = beacon(BSSID, 20);
+        let frame = admit(&bytes)?;
+        let original = check(
+            check(NetworkAdvertisement::from_beacon(&frame, channel, 100))?.evidence(geometry, 101),
+        )?;
+        let (mut lifetime, original) = check(ClientLifetime::new(original, DAY))?;
+        let waveform = ClientWaveform {
+            channel: geometry,
+            phy: Phy::Ofdm,
+            power: POWER,
+            expires_ms: original.expires_ms,
+        };
+        let mut grants = [None; 1];
+        let mut network = check(owner.reserve_client_set(original, &[waveform], &mut grants, 101))?;
+        let saved = grants;
+        assert!(admit(&beacon([2, 0, 0, 0, 0, 2], 20)).is_err());
+        let protected_peer = pmf::Peer::Known {
+            associated: true,
+            pmf: true,
+            pairwise_required: true,
+            beacon_required: true,
+            encrypted_association: false,
+        };
+        assert!(
+            pmf::clear_or_bip(
+                &bytes,
+                protected_peer,
+                Binding {
+                    transmitter: BSSID,
+                    bssid: BSSID,
+                    scope: Scope::Group {
+                        peer: NonZeroU64::MIN,
+                        link: NonZeroU64::MIN
+                    },
+                },
+                None,
+                &mut NoCrypto
+            )
+            .is_err()
+        );
+        assert_eq!(
+            lifetime.renew(
+                &mut owner,
+                &mut network,
+                &mut grants,
+                Beacon {
+                    frame: &frame,
+                    primary: ch(Band::Ghz5, 40),
+                    seen_ms: 200
+                },
+                201
+            ),
+            Err(Error::Evidence)
+        );
+        assert_eq!(grants, saved);
+        // A new beacon delivered after the old grant expired cannot resurrect it.
+        assert_eq!(
+            lifetime.renew(
+                &mut owner,
+                &mut network,
+                &mut grants,
+                Beacon {
+                    frame: &frame,
+                    primary: channel,
+                    seen_ms: 30_099
+                },
+                30_101
+            ),
+            Err(Error::Stale)
+        );
+        assert_eq!(network.evidence(), original);
+        assert_eq!(grants, saved);
+        assert!(!owner.drained());
+        check(owner.revoke_client_set(network, &grants, 30_101))?;
+        check(owner.release_client_set_after_drain(network, &mut grants, 30_102))?;
+        assert!(owner.drained());
+        Ok(())
+    }
+}

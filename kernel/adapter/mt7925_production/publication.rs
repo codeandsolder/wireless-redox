@@ -203,6 +203,55 @@ where
         Ok(())
     }
 
+    /// Join queued CPU packets after host and pump closure, before native
+    /// status retirement. Never-visible tracked packets retain their
+    /// original status credits; untracked owners drop outside Core.
+    #[inline(never)]
+    pub(crate) fn drain_software(&self, status: &Arc<terminal::Deferred<S>>) -> Result {
+        use crate::production_station::Joined;
+        if !self.closed {
+            return Err(EBUSY);
+        }
+        if !self.published {
+            return Ok(());
+        }
+        loop {
+            let joined = self.core.terminal(self.id(), |frontend, registry| {
+                let device = (self.project)(frontend)?;
+                if !registry.wiphy_closing(self.id())
+                    || !device.interfaces.hosts_removed()
+                    || device.binding.is_some()
+                {
+                    return Err(dispatch::Error::BUSY);
+                }
+                device.data.drain_closed_device()
+            }).and_then(core::convert::identity)
+                .map_err(|error| Error::from_errno(error.linux()))?;
+            match joined {
+                None => return Ok(()),
+                Some(Joined::Release(packet)) => drop(packet),
+                Some(Joined::Status) => terminal::Deferred::request_status(status),
+                Some(Joined::Management(..) | Joined::Fault) => return Err(EIO),
+            }
+        }
+    }
+
+    /// Release every original interface after the PCI fence but before the
+    /// cache is removed. This includes retained connection BSS references.
+    pub(crate) fn release_interfaces(&mut self, retired: &DeviceRetirement<'_, P>) -> Result {
+        if !self.closed || !retired.matches(&self.port) {
+            return Err(EBUSY);
+        }
+        if self.published {
+            self.service
+                .as_ref()
+                .ok_or(ENODEV)?
+                .release_interfaces(retired)
+                .map_err(|error| Error::from_errno(error.linux()))?;
+        }
+        Ok(())
+    }
+
     /// # Safety
     /// All original native, RX/terminal, management and dependent shared
     /// producers have joined. The proof originates from this exact PCI
@@ -217,13 +266,6 @@ where
         }
         if !self.closed || !retired.matches(&self.port) {
             return Err(EBUSY);
-        }
-        if self.published {
-            self.service
-                .as_ref()
-                .ok_or(ENODEV)?
-                .release_interfaces(retired)
-                .map_err(|error| Error::from_errno(error.linux()))?;
         }
         self.core
             .inspect_retained(self.id(), |frontend, _| {

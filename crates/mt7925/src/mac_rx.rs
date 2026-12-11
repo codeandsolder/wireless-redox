@@ -2,7 +2,7 @@
 // Copyright (C) 2023 MediaTek Inc.
 // Wire fields: mt76_connac3_mac.h; mt7925_mac_fill_rx in mt7925/mac.c.
 //! Checked Connac3 receive metadata and payload geometry, independent of skb.
-use crate::rx::{self, PacketKind};
+use crate::rx;
 use wireless_ieee80211::scatter::Cursor;
 use wireless_ieee80211::{
     channel::{Band, Channel},
@@ -419,7 +419,7 @@ pub fn parse<'a, I: Iterator<Item = &'a [u8]> + Clone>(fragments: I) -> Result<M
     let mut cursor = Cursor::new(fragments);
     let raw = cursor.words::<8>()?;
     let [first, one, two, three, four, ..] = raw;
-    if rx::classify(first) != PacketKind::Normal {
+    if !rx::classify(first).is_mac_frame() {
         return Err(Error::PacketType);
     }
     let translated = two & (1 << 7) != 0;

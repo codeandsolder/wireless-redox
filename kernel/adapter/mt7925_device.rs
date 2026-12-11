@@ -82,6 +82,15 @@ pub(crate) enum Failure {
     Status(status::Error),
 }
 
+/// Initial peer preparation can fail before the original WCID is ever
+/// visible, or after an operation that needs the physical retirement fence.
+/// Only successful cancellation of the actual reserved WCID proves the former.
+#[derive(Debug)]
+pub(crate) enum PrepareFailure {
+    Private(Failure),
+    Uncertain(Failure),
+}
+
 #[derive(Debug)]
 pub(crate) enum OperationFailure {
     Identity,
@@ -310,6 +319,88 @@ where
     pub(crate) inventory: Inventory,
 }
 
+/// Original shared topology, resolved before touching the physical station
+/// registry. The native peer lifetime was minted by this association owner.
+#[derive(Clone, Copy)]
+pub(crate) struct PeerPreparation {
+    pub(crate) interface: Station,
+    pub(crate) peer: core::num::NonZeroU64,
+    pub(crate) number: u8,
+    pub(crate) lifetime: core::num::NonZeroU64,
+    pub(crate) local: [u8; 6],
+    pub(crate) protocol: u16,
+    pub(crate) initial: wireless_mt7925::control::InitialPeer,
+}
+
+/// Exact retained client BSS and its original key-programming link.
+#[derive(Clone, Copy)]
+struct RetiringLink {
+    interface: Station,
+    broadcast: Station,
+    binding: wireless_mt7925::key::Binding,
+    lifetime: core::num::NonZeroU64,
+}
+
+/// One native doorbell under station-operation -> association -> Core.
+/// This receipt owns no data and is consumed by the producer write.
+pub(crate) struct TxPublication<
+    'a,
+    T: Send + 'static,
+    C: Delivery<T>,
+    D: mt7925_association::Delivery,
+> {
+    context: &'a Context,
+    stations: &'a Stations<T, C>,
+    tx: &'a Tx<T, C>,
+    producer: mt7925_association::Producer<'a, T, C, D>,
+}
+
+impl<T: Send + 'static, C: Delivery<T>, D: mt7925_association::Delivery>
+    TxPublication<'_, T, C, D>
+{
+    /// The association gate is already held, so the accepted BA response
+    /// cannot race an inactivity expiry or replacement at the doorbell.
+    pub(crate) fn check_ba(&self, reply: &super::mt7925_runtime_control::ba::ActionTx) -> Result {
+        use super::mt7925_runtime_control::ba::Guard;
+        let current = match reply.guard() {
+            Guard::None => true,
+            Guard::Active(ticket) => self.producer.check_ba(ticket, false),
+            Guard::Retired(ticket) => self.producer.check_ba(ticket, true),
+        };
+        if !current {
+            return Err(Error::from_errno(
+                wireless_cfg80211::dispatch::Error::STALE.linux(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Revalidate native owners and the shared batch before the doorbell.
+    #[inline(never)]
+    pub(crate) fn publish(
+        self,
+        upper: &mut impl tx::Publication<T, Error>,
+    ) -> core::result::Result<usize, tx::Error<Error>> {
+        self.producer.with_tx(|peer| {
+            self.stations.encode(|registry| {
+                if !self.context.ready_for(registry.epoch()) || !self.context.home_tx_allowed() {
+                    return Err(tx::Error::Publication(EBUSY));
+                }
+                self.tx.publish_checked(&mut AccountPublication {
+                    upper,
+                    validate_native: |owner: &Mapped<T>| {
+                        owner
+                            .authority()
+                            .ok_or(EIO)?
+                            .check(registry, self.context.regulatory(), &mut *peer)
+                            .map_err(|_| EACCES)
+                    },
+                })
+            })
+        })
+    }
+}
+
 impl<T, C, E, D, S, F> Live<'_, T, C, E, D, S, F>
 where
     T: Send + 'static,
@@ -451,31 +542,20 @@ where
             .and_then(core::convert::identity)
     }
 
-    /// Revalidate the original prepared batch while the association and
-    /// station registry remain serialized through the producer write.
-    /// A stale owner leaves the entire batch unpublished for cancellation.
+    /// Enter both native producer gates before borrowing shared Core. The
+    /// scoped receipt cannot escape these gates or reacquire them.
     #[inline(never)]
-    pub(crate) fn publish_tx(
+    pub(crate) fn with_tx_publication<R>(
         &self,
-        upper: &mut impl tx::Publication<T, Error>,
-    ) -> core::result::Result<usize, tx::Error<Error>> {
+        operation: impl for<'gate> FnOnce(TxPublication<'gate, T, C, D>) -> R,
+    ) -> R {
         self.stations.serialize_tx(|| {
-            self.association.with_tx(|peer| {
-                self.stations.encode(|registry| {
-                    if !self.context.ready_for(registry.epoch()) || !self.context.home_tx_allowed()
-                    {
-                        return Err(tx::Error::Publication(EBUSY));
-                    }
-                    self.tx.publish_checked(&mut AccountPublication {
-                        upper,
-                        validate_native: |owner: &Mapped<T>| {
-                            owner
-                                .authority()
-                                .ok_or(EIO)?
-                                .check(registry, self.context.regulatory(), &mut *peer)
-                                .map_err(|_| EACCES)
-                        },
-                    })
+            self.association.with_producer(|producer| {
+                operation(TxPublication {
+                    context: self.context,
+                    stations: self.stations,
+                    tx: self.tx,
+                    producer,
                 })
             })
         })
@@ -509,6 +589,841 @@ where
         Ok(link)
     }
 
+    /// Reprogram the selected client's power envelope before its first
+    /// physical station record. An old peer, including a retained removed
+    /// WCID, prohibits restoring any previous client constraint.
+    #[inline(never)]
+    pub(crate) fn apply_client_power(
+        &mut self,
+        interface: Station,
+        plan: &wireless_mt7925::regulatory::ClientPowerPlan,
+    ) -> core::result::Result<(), Failure> {
+        self.stations
+            .encode(|registry| registry.check_client_power_idle(self.global, interface))
+            .map_err(mt7925_station::Failure::Registry)?;
+        self.context.apply_client_power(self.engine, plan)?;
+        Ok(())
+    }
+
+    /// Prepare a fresh original management WCID and its closed data policy.
+    /// The original association peer is already reserved; unpublished
+    /// failures release only this private link, leaving the peer retryable.
+    /// Uncertain firmware commands retain the original registry/peer and
+    /// request device recovery, never recycle the numeric WCID.
+    #[inline(never)]
+    pub(crate) fn prepare_peer(
+        &mut self,
+        config: &PeerPreparation,
+        permit: wireless_mt7925::regulatory::Permit,
+    ) -> core::result::Result<wireless_mt7925::management_rx::Source, PrepareFailure> {
+        use wireless_mac80211::{
+            mlme::Admission,
+            rx_data::{Cleartext, Role},
+        };
+        use wireless_mt7925::{regulatory::Usage, rx_admission, rx_normalize};
+        if permit.channel() != config.initial.channel
+            || !matches!(permit.usage(), Usage::Client(_))
+            || !self.context.regulatory().current(permit)
+            || config.protocol < 1536
+        {
+            return Err(PrepareFailure::Private(EACCES.into()));
+        }
+        self.engine
+            .check_data_idle()
+            .map_err(|error| PrepareFailure::Private(error.into()))?;
+        let station = self
+            .stations
+            .reserve_peer(
+                config.interface,
+                config.peer,
+                config.number,
+                config.lifetime,
+            )
+            .map_err(|error| PrepareFailure::Private(error.into()))?;
+        let link = rx_admission::Link {
+            station,
+            peer: config.peer,
+            id: config.number,
+            lifetime: config.lifetime,
+            revision: station.incarnation,
+            addresses: rx_normalize::Context {
+                local: config.local,
+                peer: config.initial.address,
+                bssid: config.initial.address,
+            },
+        };
+        let policy = rx_admission::Policy {
+            role: Role::Station,
+            four_address: false,
+            direct_link_peer: false,
+            admission: Admission::Closed,
+            protocol: config.protocol,
+            cleartext: Cleartext::Rejected,
+            offload: rx_admission::Offload {
+                translation: true,
+                tkip: rx_admission::TkipMic::Unverified,
+            },
+        };
+        if let Err(error) = self.association.attach(link, policy) {
+            if let Err(cancel) = self.stations.cancel(station) {
+                self.interface_fault(EIO);
+                return Err(PrepareFailure::Uncertain(cancel.into()));
+            }
+            return Err(PrepareFailure::Private(error.into()));
+        }
+        if let Err(error) = self.install_initial_peer(station, config.initial, permit) {
+            return match self.cleanup_initial_peer(station) {
+                Ok(true) => Err(PrepareFailure::Private(error)),
+                Ok(false) => Err(PrepareFailure::Uncertain(error)),
+                Err(cleanup) => {
+                    self.interface_fault(EIO);
+                    Err(PrepareFailure::Uncertain(cleanup))
+                }
+            };
+        }
+        // A newly reserved slot can only be virgin in this reset-fenced
+        // epoch, or released after the previous station's physical fence.
+        // Port excludes concurrent physical operations throughout.
+        let result = unsafe { self.activate_link_after_fence(station) };
+        let result = result.and_then(|link| {
+            self.association
+                .management_source(link)
+                .ok_or_else(|| Failure::Kernel(EPIPE))
+        });
+        if result.is_err() {
+            self.interface_fault(EIO);
+        }
+        result.map_err(PrepareFailure::Uncertain)
+    }
+
+    #[inline(never)]
+    fn install_initial_peer(
+        &mut self,
+        station: Station,
+        initial: wireless_mt7925::control::InitialPeer,
+        permit: wireless_mt7925::regulatory::Permit,
+    ) -> core::result::Result<(), Failure> {
+        use wireless_mt7925::station::Operation;
+        let mut bytes = KBox::new([[0u8; 256]; 3], GFP_KERNEL)
+            .map_err(|error| Failure::Kernel(error.into()))?;
+        let [bss, sta, edca] = &mut *bytes;
+        let ticket = self.stations.begin(station, Operation::Install)?;
+        let result = self.program_advance(ticket, Some(permit), |registry, target, requests| {
+            Self::encode_initial_bss(initial, registry, target, bss, requests)?;
+            Self::encode_initial_sta(initial, registry, target, sta, requests)?;
+            requests
+                .push(initial.contention(registry, target, edca)?, GFP_KERNEL)
+                .map_err(|_| wireless_mt7925::control::Error::Storage)
+        });
+        if result.is_err() {
+            self.finish_failed_advance(ticket)?;
+        }
+        result
+    }
+
+    #[inline(never)]
+    fn encode_initial_bss<'a>(
+        initial: wireless_mt7925::control::InitialPeer,
+        registry: &wireless_mt7925::station::Registry,
+        target: wireless_mt7925::station::Target,
+        bytes: &'a mut [u8],
+        requests: &mut KVVec<wireless_mt7925::control::Request<'a>>,
+    ) -> core::result::Result<(), wireless_mt7925::control::Error> {
+        requests
+            .push(initial.bss(registry, target, bytes)?, GFP_KERNEL)
+            .map_err(|_| wireless_mt7925::control::Error::Storage)
+    }
+
+    #[inline(never)]
+    fn encode_initial_sta<'a>(
+        initial: wireless_mt7925::control::InitialPeer,
+        registry: &wireless_mt7925::station::Registry,
+        target: wireless_mt7925::station::Target,
+        bytes: &'a mut [u8],
+        requests: &mut KVVec<wireless_mt7925::control::Request<'a>>,
+    ) -> core::result::Result<(), wireless_mt7925::control::Error> {
+        requests
+            .push(initial.station(registry, target, bytes)?, GFP_KERNEL)
+            .map_err(|_| wireless_mt7925::control::Error::Storage)
+    }
+
+    #[inline(never)]
+    fn cleanup_initial_peer(&mut self, station: Station) -> core::result::Result<bool, Failure> {
+        use wireless_mt7925::station::Phase;
+        let phase = self
+            .stations
+            .encode(|registry| registry.record(station).map(|record| record.phase))
+            .map_err(mt7925_station::Failure::Registry)?;
+        if phase == Phase::Reserved {
+            let result = (|| {
+                self.association.detach(station)?;
+                self.stations.cancel(station)?;
+                Ok(true)
+            })();
+            if result.is_err() {
+                self.interface_fault(EIO);
+            }
+            result
+        } else {
+            self.interface_fault(EIO);
+            Ok(false)
+        }
+    }
+
+    /// Build a retirement inventory from the actual original association,
+    /// not the now-revoked management capture routes. Verify all native
+    /// WCIDs belonging to the peer and the exact owning client BSS.
+    #[inline(never)]
+    fn retirement_inventory(
+        &self,
+        origin: Station,
+        peer: core::num::NonZeroU64,
+    ) -> core::result::Result<KVVec<RetiringLink>, Failure> {
+        use wireless_mt7925::{
+            control::Connection,
+            station::{Error as StationError, Kind, Phase},
+        };
+        let links = self.association.retirement_links(origin, peer)?;
+        let mut inventory = KVVec::with_capacity(links.len(), GFP_KERNEL)
+            .map_err(|error| Failure::Kernel(error.into()))?;
+        self.stations.encode(|registry| {
+            if registry
+                .records()
+                .filter(|r| matches!(r.kind, Kind::Peer { peer: p, .. } if p == peer))
+                .count()
+                != links.len()
+            {
+                return Err(Failure::Station(StationError::Dependents.into()));
+            }
+            for link in &links {
+                let record = registry
+                    .record(link.station)
+                    .map_err(mt7925_station::Failure::Registry)?;
+                let (interface, _) = registry
+                    .interface(link.station)
+                    .map_err(mt7925_station::Failure::Registry)?;
+                let parent = registry
+                    .record(interface)
+                    .map_err(mt7925_station::Failure::Registry)?;
+                let bss = registry
+                    .tx_bss_ref(interface)
+                    .map_err(mt7925_station::Failure::Registry)?
+                    .ok_or(mt7925_station::Failure::Registry(StationError::Phase))?;
+                let broadcast = registry
+                    .record(bss.broadcast)
+                    .map_err(mt7925_station::Failure::Registry)?;
+                if bss.broadcast != interface
+                    && (broadcast.kind != (Kind::Broadcast { interface })
+                        || !matches!(broadcast.phase, Phase::Active | Phase::Closing))
+                {
+                    return Err(Failure::Station(StationError::Phase.into()));
+                }
+                if !matches!(
+                    record.phase,
+                    Phase::Active | Phase::Closing | Phase::Retired
+                ) || !matches!(
+                    parent.phase,
+                    Phase::Active | Phase::Closing | Phase::Reconfigured
+                ) || bss.basic_station() != link.station
+                    || parent.bss_profile().is_none_or(|profile| {
+                        !matches!(
+                            profile.connection,
+                            Connection::InfrastructureStation | Connection::P2pClient
+                        )
+                    })
+                    || inventory
+                        .iter()
+                        .any(|old: &RetiringLink| old.interface == interface)
+                    || registry.records().any(|r| {
+                        r.kind.parent() == Some(interface)
+                            && !matches!(r.kind, Kind::Peer { peer: p, .. } if p == peer)
+                            && r.station != bss.broadcast
+                    })
+                {
+                    return Err(Failure::Station(StationError::Phase.into()));
+                }
+                inventory
+                    .push(
+                        RetiringLink {
+                            interface,
+                            broadcast: bss.broadcast,
+                            binding: wireless_mt7925::key::Binding {
+                                station: link.station,
+                                address: link.addresses.peer,
+                                bssid: link.addresses.bssid,
+                                own_mac: bss.selectors.own_mac,
+                            },
+                            lifetime: link.lifetime,
+                        },
+                        GFP_KERNEL,
+                    )
+                    .map_err(|error| Failure::Kernel(error.into()))?;
+            }
+            if !inventory.iter().any(|link| link.interface == origin) {
+                return Err(Failure::Station(StationError::Stale.into()));
+            }
+            Ok(inventory)
+        })
+    }
+
+    fn retirement_phase(
+        &self,
+        station: Station,
+    ) -> core::result::Result<wireless_mt7925::station::Phase, Failure> {
+        self.stations
+            .encode(|registry| registry.record(station).map(|record| record.phase))
+            .map_err(mt7925_station::Failure::Registry)
+            .map_err(Failure::Station)
+    }
+
+    fn close_retirement_station(&self, station: Station) -> core::result::Result<(), Failure> {
+        use wireless_mt7925::station::{Error as StationError, Phase};
+        match self.retirement_phase(station)? {
+            Phase::Active => self.stations.close(station)?,
+            Phase::Closing | Phase::Retired | Phase::Reconfigured => {}
+            _ => return Err(Failure::Station(StationError::Phase.into())),
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn remove_retirement_keys(
+        &mut self,
+        mut lease: mt7925_association::Lease,
+        bindings: &[wireless_mt7925::key::Binding],
+    ) -> core::result::Result<(), Failure> {
+        let result = self.remove_closed_keys(&mut lease, bindings);
+        if self.association.restore_key(lease).is_err() {
+            self.interface_fault(EIO);
+            return Err(EIO.into());
+        }
+        result
+    }
+
+    /// Retire the firmware owners of a closed client association. Upper
+    /// Port/Core serialization must have retired the shared TX scheduler,
+    /// including all its original key views. Native RX, key tables and
+    /// WCIDs stay owned throughout. An acknowledged removal is recoverable
+    /// on retry from any retained member. No physical event fence is
+    /// inferred here, and no association, status or WCID is released.
+    #[inline(never)]
+    pub(crate) fn remove_closed_association(
+        &mut self,
+        origin: Station,
+        peer: core::num::NonZeroU64,
+    ) -> core::result::Result<KVVec<wireless_mt7925::station::Removed>, Failure> {
+        use wireless_mac80211::rx_security::Scope;
+        use wireless_mt7925::station::{Error as StationError, Phase};
+
+        let inventory = self.retirement_inventory(origin, peer)?;
+        let mut bindings = KVVec::with_capacity(inventory.len(), GFP_KERNEL)
+            .map_err(|error| Failure::Kernel(error.into()))?;
+        let mut removed = KVVec::with_capacity(inventory.len(), GFP_KERNEL)
+            .map_err(|error| Failure::Kernel(error.into()))?;
+        // Close all peer admissions before closing their BSS parents.
+        for link in &inventory {
+            self.association.close_link(link.binding.station)?;
+            self.close_retirement_station(link.binding.station)?;
+            bindings
+                .push(link.binding, GFP_KERNEL)
+                .map_err(|error| Failure::Kernel(error.into()))?;
+        }
+        self.association.close_retirement_ba(origin, peer)?;
+        for link in &inventory {
+            if link.broadcast != link.interface {
+                self.close_retirement_station(link.broadcast)?;
+            }
+            self.close_retirement_station(link.interface)?;
+        }
+        self.engine.check_data_idle()?;
+        for link in &inventory {
+            for station in [link.binding.station, link.broadcast, link.interface] {
+                self.stations.check_retirement_idle(station)?;
+                if self.context.offchannel.references(station)
+                    || self.context.cqm.references(station)
+                {
+                    return Err(EBUSY.into());
+                }
+            }
+        }
+        // Every key operation uses the complete closed hardware scope,
+        // with its original exclusive table returned on every result.
+        let lease = self.association.take_retirement_pairwise(peer)?;
+        self.remove_retirement_keys(lease, &bindings)?;
+        for link in &inventory {
+            let lease = self.association.take_group_key(Scope::Group {
+                peer,
+                link: link.lifetime,
+            })?;
+            self.remove_retirement_keys(lease, core::slice::from_ref(&link.binding))?;
+        }
+        // Deactivate every BSS before MLD_OFF can retire a whole firmware
+        // group. Preserve acknowledged inactive parents on retries.
+        for link in &inventory {
+            match self.retirement_phase(link.interface)? {
+                Phase::Closing => {
+                    self.deactivate_closed_client(link.interface, link.binding.station)?
+                }
+                Phase::Reconfigured => {
+                    let inactive = self.stations.encode(|registry| {
+                        registry.record(link.interface).is_ok_and(|record| {
+                            record.bss_profile().is_some_and(|profile| {
+                                profile.state == wireless_mt7925::control::BssState::Inactive
+                            })
+                        })
+                    });
+                    if !inactive {
+                        return Err(Failure::Station(StationError::Phase.into()));
+                    }
+                }
+                _ => return Err(Failure::Station(StationError::Phase.into())),
+            }
+        }
+        // A primary WCID can anchor an MLD without being a member of
+        // that firmware group. Remove an eligible group first, then its
+        // now-unreferenced anchor. Each iteration retires at least one.
+        for _ in 0..inventory.len() {
+            let next = self
+                .stations
+                .encode(|registry| {
+                    let mut pending = false;
+                    for link in &inventory {
+                        let station = link.binding.station;
+                        match registry.record(station)?.phase {
+                            Phase::Retired => {}
+                            Phase::Closing => {
+                                pending = true;
+                                if registry.check_peer_removal(station).is_ok() {
+                                    return Ok(Some(station));
+                                }
+                            }
+                            _ => return Err(StationError::Phase),
+                        }
+                    }
+                    if pending {
+                        Err(StationError::Dependents)
+                    } else {
+                        Ok(None)
+                    }
+                })
+                .map_err(mt7925_station::Failure::Registry)?;
+            let Some(station) = next else { break };
+            self.remove_closed_peer(station)?;
+        }
+        for link in &inventory {
+            let receipt = self
+                .stations
+                .encode(|registry| registry.removed_for(link.binding.station))
+                .map_err(mt7925_station::Failure::Registry)?;
+            if !removed.contains(&receipt) {
+                removed
+                    .push(receipt, GFP_KERNEL)
+                    .map_err(|error| Failure::Kernel(error.into()))?;
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Deactivate a closed original client BSS. All its key and TX owners
+    /// must already be joined. Keep the parent and broadcast status
+    /// admissions closed until the independent physical event fence.
+    #[inline(never)]
+    pub(crate) fn deactivate_closed_client(
+        &mut self,
+        interface: Station,
+        peer: Station,
+    ) -> core::result::Result<(), Failure> {
+        use wireless_mt7925::station::Operation;
+        self.engine.check_data_idle()?;
+        let mut output = [0; 36];
+        let mut disable = [0; 8];
+        let mut arp = [0; 12];
+        let ticket = self.stations.begin(interface, Operation::Update)?;
+        let result = self.program_advance(ticket, None, |registry, target, requests| {
+            Self::encode_client_deactivation(
+                registry,
+                target,
+                peer,
+                requests,
+                &mut disable,
+                &mut arp,
+                &mut output,
+            )
+        });
+        if result.is_err() {
+            self.finish_failed_advance(ticket)?;
+        }
+        result
+    }
+
+    /// Reprogram the original disconnected interface BASIC, not the
+    /// retired association's BASIC or an invented new interface.
+    /// Keep both host status pools closed until the upper owner joins.
+    ///
+    /// # Safety
+    /// Port exclusively retains this interface. All original peer WCIDs
+    /// have been released after physical producer exclusion and both RX
+    /// prefixes/mailbox joined; BSS/link and BMC producers have also
+    /// been excluded and their old events joined. A removal ACK alone
+    /// cannot authorize this operation.
+    #[inline(never)]
+    pub(crate) unsafe fn restore_disconnected_client(
+        &mut self,
+        interface: Station,
+    ) -> core::result::Result<wireless_mt7925::station::Ticket, Failure> {
+        self.engine.check_data_idle()?;
+        let broadcast = self
+            .stations
+            .encode(|registry| {
+                registry
+                    .tx_bss_ref(interface)?
+                    .map(|bss| bss.broadcast)
+                    .ok_or(wireless_mt7925::station::Error::Phase)
+            })
+            .map_err(mt7925_station::Failure::Registry)?;
+        if !self.context.offchannel_idle()
+            || self.context.cqm.references(interface)
+            || self.context.cqm.references(broadcast)
+        {
+            return Err(EBUSY.into());
+        }
+        self.observe_inactive_bss(interface)?;
+        let ticket = self.stations.begin_restore_client(interface)?;
+        let mut output = [0; 36];
+        let result = self.program_advance(ticket, None, |registry, target, requests| {
+            use wireless_mt7925::control;
+            requests
+                .push(
+                    control::restore_client(registry, target.ticket(), &mut output)?,
+                    GFP_KERNEL,
+                )
+                .map_err(|_| control::Error::Storage)
+        });
+        if let Err(error) = result {
+            self.finish_failed_advance(ticket)?;
+            return Err(error);
+        }
+        Ok(ticket)
+    }
+
+    #[inline(never)]
+    fn encode_client_deactivation<'a>(
+        registry: &wireless_mt7925::station::Registry,
+        target: wireless_mt7925::station::Target,
+        peer: Station,
+        requests: &mut KVVec<wireless_mt7925::control::Request<'a>>,
+        disable: &'a mut [u8],
+        arp: &'a mut [u8],
+        output: &'a mut [u8],
+    ) -> core::result::Result<(), wireless_mt7925::control::Error> {
+        use wireless_mt7925::{control, pm::BssCommand};
+        let selectors = registry
+            .tx_bss_ref(target.interface())?
+            .ok_or(control::Error::Target)?
+            .selectors;
+        Self::push_retirement_power(
+            registry,
+            target,
+            selectors,
+            BssCommand::Disable,
+            disable,
+            requests,
+        )?;
+        Self::push_retirement_power(
+            registry,
+            target,
+            selectors,
+            BssCommand::Arp(&[]),
+            arp,
+            requests,
+        )?;
+        requests
+            .push(
+                control::deactivate_client(registry, target.ticket(), peer, output)?,
+                GFP_KERNEL,
+            )
+            .map_err(|_| control::Error::Storage)
+    }
+
+    #[inline(never)]
+    fn push_retirement_power<'a>(
+        registry: &wireless_mt7925::station::Registry,
+        target: wireless_mt7925::station::Target,
+        selectors: wireless_mt7925::control::Selectors,
+        command: wireless_mt7925::pm::BssCommand<'_>,
+        output: &'a mut [u8],
+        requests: &mut KVVec<wireless_mt7925::control::Request<'a>>,
+    ) -> core::result::Result<(), wireless_mt7925::control::Error> {
+        use wireless_mt7925::control;
+        requests
+            .push(
+                control::bss_power(registry, target, selectors, command, output)?,
+                GFP_KERNEL,
+            )
+            .map_err(|_| control::Error::Storage)
+    }
+
+    /// Execute the exact closed peer/group removal. The original upper
+    /// owner has closed every member, retired its key and TX owners and
+    /// disabled affected autonomous BSS producers. No WCID is released
+    /// here, even after the firmware ACK and guarded cleanup observation.
+    #[inline(never)]
+    pub(crate) fn remove_closed_peer(
+        &mut self,
+        station: Station,
+    ) -> core::result::Result<wireless_mt7925::station::Removed, Failure> {
+        use wireless_mt7925::{control, station::Operation};
+        let mut output = [0; 20];
+        let ticket = self.stations.begin(station, Operation::Remove)?;
+        let result = self.program_advance(ticket, None, |registry, _, requests| {
+            requests
+                .push(
+                    control::Sta::peer_removal(registry, ticket, &mut output)?,
+                    GFP_KERNEL,
+                )
+                .map_err(|_| control::Error::Storage)
+        });
+        if let Err(error) = result {
+            self.finish_failed_advance(ticket)?;
+            return Err(error);
+        }
+        self.stations
+            .encode(|registry| registry.removed(ticket))
+            .map_err(mt7925_station::Failure::Registry)
+            .map_err(Failure::Station)
+    }
+
+    /// Join the ordered hardware receive prefixes and command mailbox
+    /// after genuine producer exclusion, not merely removal ACK.
+    ///
+    /// # Safety
+    /// All original member WCID/key RX/TXS producers have been excluded,
+    /// and all old events are already visible in their physical streams.
+    /// Port retains every original member and serializes their reuse.
+    #[inline(never)]
+    pub(crate) unsafe fn join_removed_events(
+        &self,
+        removed: wireless_mt7925::station::Removed,
+    ) -> core::result::Result<Option<super::mt7925_service::StationEventsJoined>, Failure> {
+        self.stations
+            .encode(|registry| registry.removed_members(removed).map(|_| ()))
+            .map_err(mt7925_station::Failure::Registry)?;
+        // SAFETY: this method requires the original producer-exclusion
+        // proof and verifies the retained acknowledged removal identity.
+        Ok(unsafe { self.engine.drain_station_events(removed)? })
+    }
+
+    #[inline(never)]
+    fn observe_inactive_bss(&self, interface: Station) -> core::result::Result<(), Failure> {
+        let bss = self
+            .stations
+            .encode(|registry| {
+                let (owner, bss) = registry.interface(interface)?;
+                if owner != interface {
+                    return Err(wireless_mt7925::station::Error::Stale);
+                }
+                Ok(bss)
+            })
+            .map_err(mt7925_station::Failure::Registry)?;
+        self.context.observe_bss_removal(interface, bss)?;
+        Ok(())
+    }
+
+    /// Recover the complete original acknowledged peer scope, including
+    /// independent firmware groups. Each parent BSS and its broadcast
+    /// owner must remain closed with the inactive BASIC acknowledged.
+    #[inline(never)]
+    fn closed_peer_scope(
+        &self,
+        origin: Station,
+        peer: core::num::NonZeroU64,
+    ) -> core::result::Result<(wireless_mt7925::station::RemovedPeer, KVVec<RetiringLink>), Failure>
+    {
+        use wireless_mt7925::{
+            control::BssState,
+            station::{Error as StationError, Phase},
+        };
+        let inventory = self.retirement_inventory(origin, peer)?;
+        let receipt = self
+            .stations
+            .encode(|registry| {
+                for link in &inventory {
+                    let parent = registry.record(link.interface)?;
+                    if parent.phase != Phase::Reconfigured
+                        || parent
+                            .bss_profile()
+                            .is_none_or(|profile| profile.state != BssState::Inactive)
+                        || (link.broadcast != link.interface
+                            && registry.record(link.broadcast)?.phase != Phase::Closing)
+                    {
+                        return Err(StationError::Phase);
+                    }
+                    registry.check_release(link.binding.station)?;
+                }
+                registry.removed_peer(origin, peer)
+            })
+            .map_err(mt7925_station::Failure::Registry)?;
+        for link in &inventory {
+            self.observe_inactive_bss(link.interface)?;
+        }
+        Ok((receipt, inventory))
+    }
+
+    /// Join both hardware RX prefixes and the command mailbox for the
+    /// complete original peer retirement, preserving finite progress
+    /// across repeated calls for that exact scope.
+    ///
+    /// # Safety
+    /// All original peer/key and BSS/link/BMC producers have actually
+    /// been excluded, and all their old events are visible in their
+    /// physical streams. Port retains all original owners exclusively.
+    #[inline(never)]
+    pub(crate) unsafe fn join_closed_peer_events(
+        &self,
+        origin: Station,
+        peer: core::num::NonZeroU64,
+    ) -> core::result::Result<Option<super::mt7925_service::PeerEventsJoined>, Failure> {
+        let (receipt, _) = self.closed_peer_scope(origin, peer)?;
+        // SAFETY: the caller proved exclusion for the entire exact scope.
+        Ok(unsafe { self.engine.drain_peer_events(receipt)? })
+    }
+
+    /// Release the entire peer only after its complete event join.
+    /// Return the original inactive BSS owners for subsequent restoration.
+    /// The Port caller retains the upper connection and all BSS owners.
+    #[inline(never)]
+    pub(crate) fn release_joined_peer(
+        &mut self,
+        joined: super::mt7925_service::PeerEventsJoined,
+    ) -> core::result::Result<KVVec<Station>, Failure> {
+        let receipt = joined.removal();
+        let (current, inventory) = self.closed_peer_scope(receipt.origin(), receipt.peer())?;
+        if current != receipt {
+            return Err(Failure::Station(
+                wireless_mt7925::station::Error::Stale.into(),
+            ));
+        }
+        self.engine.check_data_idle()?;
+        let mut parents = KVVec::with_capacity(inventory.len(), GFP_KERNEL)
+            .map_err(|error| Failure::Kernel(error.into()))?;
+        for link in &inventory {
+            for station in [link.binding.station, link.broadcast, link.interface] {
+                self.stations.check_retirement_idle(station)?;
+                if self.context.offchannel.references(station)
+                    || self.context.cqm.references(station)
+                {
+                    return Err(Failure::Station(
+                        wireless_mt7925::station::Error::Dependents.into(),
+                    ));
+                }
+            }
+            parents
+                .push(link.interface, GFP_KERNEL)
+                .map_err(|error| Failure::Kernel(error.into()))?;
+        }
+        // Every fallible owner mutation follows complete preflight.
+        // A partial release is a device fault, never another scope join.
+        let result = (|| {
+            for link in &inventory {
+                self.association.detach(link.binding.station)?;
+                self.stations
+                    .release_peer_member(joined, link.binding.station)?;
+            }
+            self.association
+                .retire_peer(receipt.origin(), receipt.peer())?;
+            Ok(parents)
+        })();
+        if result.is_err() {
+            self.interface_fault(EIO);
+        }
+        result
+    }
+
+    /// Execute an original pre-key authentication/association transition
+    /// on the already installed WCID. The caller retains its MLME ticket
+    /// and keeps data admission closed until this physical acknowledgement.
+    /// No registry/association mutex is held across the firmware command.
+    #[inline(never)]
+    pub(crate) fn advance_peer<'a>(
+        &mut self,
+        station: Station,
+        next: wireless_mt7925::control::StationState,
+        permit: Option<wireless_mt7925::regulatory::Permit>,
+        encode: impl FnOnce(
+            &wireless_mt7925::station::Registry,
+            wireless_mt7925::station::Target,
+            &mut KVVec<wireless_mt7925::control::Request<'a>>,
+        ) -> core::result::Result<(), wireless_mt7925::control::Error>,
+    ) -> core::result::Result<(), Failure> {
+        self.engine.check_data_idle()?;
+        let ticket = self.stations.begin_advance(station, next)?;
+        let result = self.program_advance(ticket, permit, encode);
+        if result.is_err() {
+            self.finish_failed_advance(ticket)?;
+        }
+        result
+    }
+
+    #[inline(never)]
+    fn program_advance<'a>(
+        &self,
+        ticket: wireless_mt7925::station::Ticket,
+        permit: Option<wireless_mt7925::regulatory::Permit>,
+        encode: impl FnOnce(
+            &wireless_mt7925::station::Registry,
+            wireless_mt7925::station::Target,
+            &mut KVVec<wireless_mt7925::control::Request<'a>>,
+        ) -> core::result::Result<(), wireless_mt7925::control::Error>,
+    ) -> core::result::Result<(), Failure> {
+        // The native commands are constructed directly into one
+        // heap-owned batch. Do not copy multi-record results through a
+        // large kernel stack frame.
+        let mut requests =
+            KVVec::with_capacity(3, GFP_KERNEL).map_err(|error| Failure::Kernel(error.into()))?;
+        self.encode_advance(ticket, &mut requests, encode)
+            .map_err(mt7925_station::Failure::Control)?;
+        self.stations
+            .program(self.context, self.engine, ticket, &requests, permit)?;
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn encode_advance<'a>(
+        &self,
+        ticket: wireless_mt7925::station::Ticket,
+        requests: &mut KVVec<wireless_mt7925::control::Request<'a>>,
+        encode: impl FnOnce(
+            &wireless_mt7925::station::Registry,
+            wireless_mt7925::station::Target,
+            &mut KVVec<wireless_mt7925::control::Request<'a>>,
+        ) -> core::result::Result<(), wireless_mt7925::control::Error>,
+    ) -> core::result::Result<(), wireless_mt7925::control::Error> {
+        self.stations
+            .encode(|registry| encode(registry, registry.target(ticket)?, requests))
+    }
+
+    #[inline(never)]
+    fn finish_failed_advance(
+        &mut self,
+        ticket: wireless_mt7925::station::Ticket,
+    ) -> core::result::Result<(), Failure> {
+        use wireless_mt7925::station::Phase;
+        let (pending, phase) = self
+            .stations
+            .encode(|registry| {
+                registry
+                    .record(ticket.station())
+                    .map(|record| (record.programming(), record.phase))
+            })
+            .map_err(mt7925_station::Failure::Registry)?;
+        if pending {
+            self.stations.abort(ticket)?;
+        } else if phase == Phase::Faulted {
+            self.interface_fault(EIO);
+        }
+        Ok(())
+    }
+
     /// Program every active link and publish the exact pending host window
     /// only after the complete firmware batch acknowledged. The upper MAC
     /// serializes negotiations, and fences a previous ambiguous operation
@@ -517,11 +1432,22 @@ where
     pub(crate) fn setup_rx_ba(
         &self,
         ticket: wireless_mt7925::rx_dispatch::peer::LaneTicket,
-        agreement: wireless_mac80211::rx_ba::Agreement,
+        lane: mt7925_association::Ba,
+        previous: Option<wireless_mac80211::rx_ba::Agreement>,
         links: &[wireless_mt7925::control::BaLink],
     ) -> core::result::Result<(), Failure> {
+        let agreement = lane.agreement();
+        if lane.domain().peer != ticket.peer() {
+            return Err(EINVAL.into());
+        }
         self.association.qualify_ba(ticket, agreement, links)?;
-        let lane = Association::<T, C, D>::prepare_ba(ticket.peer(), agreement)?;
+        // Replacement closes the old software window first and explicitly
+        // disables its firmware agreement while the lane remains closed.
+        // Never allow direct RX between the old and new window.
+        if let Some(previous) = previous {
+            self.association.qualify_ba(ticket, previous, links)?;
+            self.program_rx_ba(ticket, previous, links, false)?;
+        }
         self.program_rx_ba(ticket, agreement, links, true)?;
         Association::install_ba(self.association, ticket, lane).map_err(|_| EPIPE)?;
         Ok(())
@@ -583,7 +1509,46 @@ where
             lease.keys(),
             operation,
             &[binding],
+            false,
         )?;
+        Ok(())
+    }
+
+    /// Remove all installed data keys in the exact exclusively leased
+    /// closed association scope. Retired material and replay history stay
+    /// in the original table until the physical event fence. The caller
+    /// restores this lease on every outcome and retains the closed links.
+    #[inline(never)]
+    pub(crate) fn remove_closed_keys(
+        &self,
+        lease: &mut mt7925_association::Lease,
+        bindings: &[wireless_mt7925::key::Binding],
+    ) -> core::result::Result<(), Failure> {
+        use wireless_mac80211::rx_security::Outcome;
+        use wireless_mt7925::key::Error as KeyError;
+        if lease.initial() || !lease.keys().stable() {
+            return Err(Failure::Kernel(EBUSY));
+        }
+        for index in 0..4 {
+            let Some(identity) = lease.keys().live(index) else {
+                continue;
+            };
+            let operation = lease
+                .keys()
+                .begin_remove(identity)
+                .map_err(|error| mt7925_station::Failure::Key(KeyError::Key(error)))?;
+            if let Err(error) = self.program_association_key(lease, operation, bindings) {
+                let table = lease.keys();
+                // Batch::execute finalizes claimed operations itself.
+                // Only an unclaimed pending removal can be rejected here.
+                if table.programming(operation).is_ok() {
+                    table
+                        .finish_remove(operation, Outcome::Rejected)
+                        .map_err(|error| mt7925_station::Failure::Key(KeyError::Key(error)))?;
+                }
+                return Err(error);
+            }
+        }
         Ok(())
     }
 
@@ -598,8 +1563,15 @@ where
         if lease.epoch() != self.context.mailbox.epoch() {
             return Err(Failure::Kernel(EINVAL));
         }
-        self.stations
-            .program_key(self.context, self.engine, lease.keys(), operation, bindings)?;
+        let initial = lease.initial();
+        self.stations.program_key(
+            self.context,
+            self.engine,
+            lease.keys(),
+            operation,
+            bindings,
+            initial,
+        )?;
         Ok(())
     }
 }

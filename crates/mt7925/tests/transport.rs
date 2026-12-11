@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
+#[path = "support/mcu_rx.rs"]
+mod mcu_rx;
 use std::collections::VecDeque;
 use std::num::NonZeroU64;
 use wireless_mt7925::{
     firmware::Transport,
     mcu::{Command, Destination, LegacyKind, Response},
     pci::RingKind,
-    session::{self, Epoch, Event, Session},
-    transport::{Error, Link, Publication, Received, SessionTransport},
+    session::{self, Epoch, Session},
+    transport::{Error, Link, Observation, Publication, Received, SessionTransport},
 };
 
 const EPOCH: Epoch = Epoch {
@@ -22,6 +24,7 @@ const CMD: Command = Command::Legacy {
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Frame {
     epoch: Epoch,
+    ring: RingKind,
     data: Vec<u8>,
     delay: u64,
 }
@@ -34,6 +37,7 @@ fn packet(seq: u8, option: u8) -> Frame {
     data[44] = 42;
     Frame {
         epoch: EPOCH,
+        ring: RingKind::RxMcu,
         data,
         delay: 1,
     }
@@ -51,10 +55,12 @@ enum Fault {
 
 #[derive(Debug, Default)]
 struct Mock {
+    ingress: mcu_rx::Fixture,
     clock: u64,
     queue: VecDeque<Frame>,
     writes: Vec<(RingKind, Vec<u8>, Vec<u8>)>,
     events: Vec<u8>,
+    origins: Vec<wireless_mt7925::mcu_rx::Origin>,
     deadlines: Vec<u64>,
     publication: Option<Publication<u8>>,
     script: VecDeque<Option<Publication<u8>>>,
@@ -90,9 +96,15 @@ impl Link for Mock {
             return Ok(None);
         };
         self.clock += frame.delay;
+        let origin = if frame.epoch == EPOCH {
+            self.ingress.stamp(frame.ring, self.clock)
+        } else {
+            mcu_rx::Fixture::new(frame.epoch).stamp(frame.ring, self.clock)
+        }
+        .map_err(|_| 1_u8)?;
         if self.fault == Fault::Extent {
             return Ok(Some(Received {
-                epoch: frame.epoch,
+                origin,
                 len: scratch.len() + 1,
             }));
         }
@@ -101,17 +113,15 @@ impl Link for Mock {
             .get_mut(..len)
             .ok_or(8_u8)?
             .copy_from_slice(&frame.data);
-        Ok(Some(Received {
-            epoch: frame.epoch,
-            len,
-        }))
+        Ok(Some(Received { origin, len }))
     }
 
-    fn event(&mut self, event: Event<'_>) -> Result<(), u8> {
+    fn event(&mut self, event: Observation<'_>) -> Result<(), u8> {
         if self.fault == Fault::Event {
             return Err(3);
         }
-        self.events.push(event.id);
+        self.events.push(event.event().id);
+        self.origins.push(*event.origin());
         Ok(())
     }
 
@@ -260,6 +270,9 @@ fn failed_firmware_fence_faults_even_idle_session() -> Result<(), Error<u8>> {
     Ok(())
 }
 
+#[path = "support/recovery_guard.rs"]
+mod recovery_guard;
+
 mod hif {
     use super::*;
     use wireless_mt7925::hif::{self, Basic, Failure, Interface, Owner, State};
@@ -276,8 +289,8 @@ mod hif {
         bytes
     }
 
-    fn result(payload: &[u8]) -> Frame {
-        let mut frame = packet(0, 4);
+    fn result(sequence: u8, payload: &[u8]) -> Frame {
+        let mut frame = packet(sequence, 6);
         frame.data.truncate(44);
         frame.data[36] = hif::EVENT;
         frame.data.extend_from_slice(payload);
@@ -344,12 +357,23 @@ mod hif {
     #[test]
     fn qualified_suspend_and_resume_preserve_other_events() -> Result<(), String> {
         let mut link = Mock::default();
-        let mut old = result(&body(true, 2, 2));
+        let mut old = result(1, &body(true, 2, 2));
         old.epoch.generation = NonZeroU64::MIN.saturating_add(1);
-        let mut solicited = result(&body(true, 2, 2));
+        let mut solicited = result(1, &body(true, 2, 2));
         solicited.data[38] = 0;
-        link.queue
-            .extend([old, solicited, packet(0, 4), result(&body(true, 2, 2))]);
+        let mut legacy_collision = result(1, &body(false, 0, 0));
+        legacy_collision.data[38] = 4;
+        let mut wrong_ring = result(1, &body(false, 0, 0));
+        wrong_ring.ring = RingKind::RxData;
+        link.queue.extend([
+            old,
+            solicited,
+            packet(0, 4),
+            wrong_ring,
+            legacy_collision,
+            result(15, &body(false, 0, 0)),
+            result(1, &body(true, 2, 2)),
+        ]);
         let mut session = Session::new(EPOCH);
         let mut owner = Owner::new(EPOCH, Interface::Pcie);
         let mut scratch = [0; 128];
@@ -363,18 +387,279 @@ mod hif {
                 Err(Failure::Admission(hif::Error::State))
             );
         }
-        link.queue.push_back(result(&body(false, 1, 0)));
+        link.queue.push_back(result(2, &body(false, 1, 0)));
         let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
         check(owner.transition(&mut transport, false))?;
         assert_eq!(owner.state(), State::Active);
-        assert_eq!(link.events, [9]);
-        assert_eq!(link.deadlines, [3000, 3000, 3000, 3000, 3004]);
+        assert_eq!(link.events, [9, hif::EVENT, hif::EVENT, hif::EVENT]);
+        assert_eq!(
+            link.deadlines,
+            [3000, 3000, 3000, 3000, 3000, 3000, 3000, 3007]
+        );
         assert_eq!(link.writes.len(), 2);
         assert_eq!(link.writes[0].0, RingKind::TxMcu);
         assert_eq!(link.writes[0].1[34], 7);
         assert_eq!(link.writes[0].2, hif::request(Interface::Pcie, true));
         assert_eq!(link.writes[1].2, hif::request(Interface::Pcie, false));
         Ok(())
+    }
+
+    #[test]
+    fn captured_hif_events_cross_sequence_wrap() -> Result<(), String> {
+        // Literal body from the 2026-12-10 Wyse firmware capture.
+        let suspended = [
+            0, 0, 0, 0, 0, 0, 0x14, 0, 7, 0, 0, 0, 0, 0, 0, 0, 2, 2, 2, 1, 0, 0, 0, 0,
+        ];
+        let mut resumed = suspended;
+        resumed[19] = 0;
+        let mut link = Mock::default();
+        let mut session = Session::new(EPOCH);
+        let mut owner = Owner::new(EPOCH, Interface::Pcie);
+        let mut scratch = [0; 128];
+        // Advance the actual session to the first captured HIF sequence.
+        for _ in 0..9 {
+            let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+            check(transport.send(CMD, &[]))?;
+        }
+        let sequences = [
+            10, 11, 12, 13, 14, 15, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
+        ];
+        for (i, sequence) in sequences.into_iter().enumerate() {
+            let suspend = i % 2 == 0;
+            let payload = if suspend { &suspended } else { &resumed };
+            link.queue.push_back(result(sequence, payload));
+            let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+            check(owner.transition(&mut transport, suspend))?;
+            assert_eq!(
+                owner.state(),
+                if suspend {
+                    State::Suspended
+                } else {
+                    State::Active
+                }
+            );
+            assert!(transport.is_idle());
+        }
+        assert_eq!(
+            link.writes[9..]
+                .iter()
+                .map(|(_, header, _)| header[39])
+                .collect::<Vec<_>>(),
+            sequences
+        );
+        assert_eq!(link.events, [] as [u8; 0]);
+        Ok(())
+    }
+
+    #[test]
+    fn physical_gate_requires_pse_both_mac_gates_and_firmware_flag() -> Result<(), String> {
+        use wireless_mt7925::{
+            board_policy::Digests,
+            hif::{GateObservation, PcieGateLayout},
+        };
+        let layout = PcieGateLayout::qualify(Digests::WYSE).ok_or("qualified image")?;
+        let mut unrelated = Digests::WYSE;
+        unrelated.ram[0] ^= 1;
+        assert!(PcieGateLayout::qualify(unrelated).is_none());
+        // Actual suspended/after words in all five ARB readback cycles.
+        for (gate, flag, arb, reset, expected) in [
+            (0x1b00, 0x10000, 0xf000_7700, 0, true),
+            (0, 0, 0xf000_7400, 1, false),
+        ] {
+            let sample = |addr| -> Result<u32, u32> {
+                match addr {
+                    0x0221_bf74 => Ok(7),
+                    0x0221_bf78 => Ok(0xe003_08c4),
+                    0x820c_80b4 => Ok(gate),
+                    0x0223_01a4 => Ok(flag),
+                    0x820e_3000 | 0x820f_3000 => Ok(arb),
+                    0x820e_3014 | 0x820f_3014 => Ok(reset),
+                    _ => crate::recovery_guard::read(addr).ok_or(addr),
+                }
+            };
+            assert_eq!(
+                layout.observe(expected, sample),
+                Ok(GateObservation::Confirmed)
+            );
+            assert_eq!(
+                layout.observe(!expected, sample),
+                Ok(GateObservation::Pending)
+            );
+            check_gate_access(layout, expected, sample);
+            for bit in [8, 9, 11, 12] {
+                assert_eq!(
+                    layout.observe(expected, |addr| if addr == 0x820c_80b4 {
+                        Ok(gate ^ (1 << bit))
+                    } else {
+                        sample(addr)
+                    }),
+                    Ok(GateObservation::Pending)
+                );
+            }
+            assert_eq!(
+                layout.observe(expected, |addr| if addr == 0x0221_bf78 {
+                    Ok(0xe003_08c0)
+                } else {
+                    sample(addr)
+                }),
+                Ok(GateObservation::LayoutMismatch)
+            );
+            // Either original SER word being nonzero invalidates the
+            // transition. The full word must be checked at either read.
+            for address in [0x0223_009c, 0x0223_00c8] {
+                for bit in 0..32 {
+                    for changed_sample in [1, 2] {
+                        let mut seen = 0;
+                        assert_eq!(
+                            layout.observe(expected, |addr| {
+                                if addr == address {
+                                    seen += 1;
+                                    if seen == changed_sample {
+                                        return Ok(1 << bit);
+                                    }
+                                }
+                                sample(addr)
+                            }),
+                            Ok(GateObservation::Recovery)
+                        );
+                    }
+                }
+            }
+            check_arb_transition(layout, expected, arb, reset, sample);
+            let mut seen = 0;
+            assert_eq!(
+                layout.observe(expected, |addr| {
+                    if addr == 0x0223_01a4 {
+                        seen += 1;
+                        if seen == 2 {
+                            return Ok(flag ^ 0x10000);
+                        }
+                    }
+                    sample(addr)
+                }),
+                Ok(GateObservation::Pending)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn captured_hif_power_policy_does_not_certify_incomplete_gate() -> Result<(), String> {
+        use wireless_mt7925::{
+            board_policy::Digests,
+            hif::{GateObservation, PcieGateLayout},
+        };
+        let layout = PcieGateLayout::qualify(Digests::WYSE).ok_or("qualified image")?;
+        // Exact immediate and held observations from the 2026-12-11
+        // stock-driver post-removal experiments. The firmware flag and
+        // successful suspend response alone cannot certify PSE/ARB.
+        for (pse, arb0, arb1, expected) in [
+            (0x1b00, 0xf000_7700, 0xf000_7700, GateObservation::Confirmed),
+            (0, 0, 0, GateObservation::Pending),
+            (0, 0, 0xf000_7700, GateObservation::Pending),
+            (0, 0xf000_7700, 0xf000_7700, GateObservation::Pending),
+        ] {
+            let sample = |addr| -> Result<u32, u32> {
+                match addr {
+                    0x0221_bf74 => Ok(7),
+                    0x0221_bf78 => Ok(0xe003_08c4),
+                    0x820e_3014 | 0x820f_3014 => Ok(0),
+                    0x820c_80b4 => Ok(pse),
+                    0x820e_3000 => Ok(arb0),
+                    0x820f_3000 => Ok(arb1),
+                    0x0223_01a4 => Ok(0x10000),
+                    _ => crate::recovery_guard::read(addr).ok_or(addr),
+                }
+            };
+            assert_eq!(layout.observe(true, sample), Ok(expected));
+            assert_eq!(layout.observe(false, sample), Ok(GateObservation::Pending));
+        }
+        Ok(())
+    }
+
+    fn check_gate_access(
+        layout: wireless_mt7925::hif::PcieGateLayout,
+        expected: bool,
+        sample: impl Fn(u32) -> Result<u32, u32>,
+    ) {
+        use wireless_mt7925::hif::GateObservation;
+        for address in [
+            0x0221_bf74,
+            0x0221_bf78,
+            0x0221_bfbc,
+            0x0221_bfc0,
+            0x0223_009c,
+            0x0223_00c8,
+            0x820c_80b4,
+            0x0223_01a4,
+            0x820e_3000,
+            0x820f_3000,
+            0x820e_3014,
+            0x820f_3014,
+        ] {
+            assert_eq!(
+                layout.observe(expected, |addr| if addr == address {
+                    Ok(u32::MAX)
+                } else {
+                    sample(addr)
+                }),
+                Ok(GateObservation::Unavailable)
+            );
+            assert_eq!(
+                layout.observe(expected, |addr| if addr == address {
+                    Err(addr)
+                } else {
+                    sample(addr)
+                }),
+                Err(address)
+            );
+        }
+    }
+
+    fn check_arb_transition(
+        layout: wireless_mt7925::hif::PcieGateLayout,
+        expected: bool,
+        arb: u32,
+        reset: u32,
+        sample: impl Fn(u32) -> Result<u32, u32>,
+    ) {
+        use wireless_mt7925::hif::GateObservation;
+        for address in [0x820e_3000, 0x820f_3000] {
+            for bad in [0, arb ^ (1 << 8), arb ^ (1 << 9)] {
+                for changed_sample in [1, 2] {
+                    let mut seen = 0;
+                    assert_eq!(
+                        layout.observe(expected, |addr| {
+                            if addr == address {
+                                seen += 1;
+                                if seen == changed_sample {
+                                    return Ok(bad);
+                                }
+                            }
+                            sample(addr)
+                        }),
+                        Ok(GateObservation::Pending)
+                    );
+                }
+            }
+        }
+        for address in [0x820e_3014, 0x820f_3014] {
+            for changed_sample in [1, 2] {
+                let mut seen = 0;
+                assert_eq!(
+                    layout.observe(expected, |addr| {
+                        if addr == address {
+                            seen += 1;
+                            if seen == changed_sample {
+                                return Ok(reset | 4);
+                            }
+                        }
+                        sample(addr)
+                    }),
+                    Ok(GateObservation::Pending)
+                );
+            }
+        }
     }
 
     #[test]
@@ -422,7 +707,7 @@ mod hif {
             let mut bytes = idle;
             bytes[index] = value;
             let mut link = Mock::default();
-            link.queue.push_back(result(&bytes));
+            link.queue.push_back(result(1, &bytes));
             let mut owner = Owner::new(EPOCH, Interface::Pcie);
             let mut session = Session::new(EPOCH);
             let mut scratch = [0; 128];
@@ -458,7 +743,7 @@ mod hif {
         );
         assert_eq!(owner.state(), State::Active);
         assert!(transport.is_idle());
-        link.queue.push_back(result(&body(true, 2, 2)));
+        link.queue.push_back(result(2, &body(true, 2, 2)));
         let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
         check(owner.transition(&mut transport, true))?;
         link.publication = Some(Publication::Unpublished(8));
@@ -497,7 +782,7 @@ mod hif {
         let mut session = Session::new(EPOCH);
         let mut unrelated = packet(0, 4);
         unrelated.delay = 1500;
-        let mut late = result(&body(true, 2, 2));
+        let mut late = result(1, &body(true, 2, 2));
         late.delay = 1500;
         link.queue.extend([unrelated, late]);
         let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
@@ -538,7 +823,7 @@ mod hif {
             ]
         );
         assert!(link.writes[0].2[30..].iter().all(|&b| b == 0));
-        link.queue.push_back(result(&body(true, 2, 2)));
+        link.queue.push_back(result(3, &body(true, 2, 2)));
         {
             let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
             check(policy.suspend(&mut transport, &mut hif))?;
@@ -561,7 +846,7 @@ mod hif {
             assert!(policy.resume_pending(&hif));
             assert_eq!(hif.state(), State::Suspended);
         }
-        link.queue.push_back(result(&body(false, 1, 0)));
+        link.queue.push_back(result(5, &body(false, 1, 0)));
         link.script
             .extend([None, Some(Publication::Unpublished(6))]);
         {
@@ -660,7 +945,7 @@ mod hif {
         let mut session = Session::new(EPOCH);
         let mut scratch = [0; 128];
         link.queue
-            .extend([result(&body(true, 2, 2)), result(&body(false, 1, 0))]);
+            .extend([result(2, &body(true, 2, 2)), result(3, &body(false, 1, 0))]);
         let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
         check(policy.set(&mut transport, Policy::AllowDeepSleep))?;
         check(policy.suspend(&mut transport, &mut hif))?;
