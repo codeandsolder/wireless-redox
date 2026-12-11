@@ -2077,3 +2077,34 @@ when build-stage=verified and normal-abi.sha256 verifies. Existing
 diagnostic and prior production receipts remain separate. The native
 production driver source pin and complete clean reproducible APK and
 NAND/RAM admission still require #354/#355. No physical deployment.
+
+### Wired management provider admission (2026-12-11)
+
+The shared dynamic provider gate must independently qualify the PPE
+Ethernet controller; the wireless ELF import graph alone cannot prove
+management connectivity. Both image admissions require the real
+QCOM_PPE provider and its normal autoload when modular. The production
+profile requires kmod-qcom-ppe selected and installed; the coldboot
+profile requires it selected, with the full authenticated root replay
+proving installation. Built-in providers retain the normal shared
+dynamic-provider rule. No presumed direct-switch imports are added to
+the driver's APK dependency policy before the actual driver composition.
+
+24 dynamic-provider checks passed against the third diagnostic's real
+kernel config, modules and autoload lists, including missing PPE
+selection/module, symlink, wrong module identity and omitted autoload.
+Actual production config passes, deletion of kmod-qcom-ppe selection
+fails. The entire signed third diagnostic FIT re-admission at 24ba377d
+passed with the new gate, all original input hashes unchanged before
+and after, identical root replay and module closure reports.
+No image change or hardware operation. See
+coordinator-20261205/admissions/wave7-production-abi-20261211/
+wired-diagnostic-revalidation and wired-provider-regression.log.
+
+OpenWrt PR #71 (4bc45b76) supplies reusable exact linked provider
+verification, with the real Kbuild common-object vermagic and full
+GPL/namespace policy. ARM64 fixture, entire local Wave7 harness and
+actual diagnostic QRTR provider pass. The original protected normal
+production build remains pinned to ed38d918 and its sealed initial gate;
+apply the new independent checks after linking, not by changing the
+source or gate of the active command.
