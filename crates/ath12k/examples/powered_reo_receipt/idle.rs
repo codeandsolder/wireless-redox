@@ -5,7 +5,7 @@ use super::wire::{Boot, Cursor, Result};
 use wireless_ath12k::{
     ce_hw::Chip,
     dp_hw::{
-        idle_trial::{BlockTimed, Sample, Timed, Transition, Words},
+        idle_trial::{BlockCutoff, BlockTimed, Sample, Timed, Transition, Words},
         observation::{BlockIdleObservation, IdleControl, IdleSequencer, WbmIdleStatus},
     },
     srng_hw::Space,
@@ -48,9 +48,18 @@ struct Member {
     restored: Option<Timed>,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct Summary {
+    outcome: Outcome,
+    polls: u32,
+    max_polls: u32,
+    deadline: u64,
+    cutoff: Option<BlockCutoff>,
+}
+
 #[derive(Debug, Default)]
 pub struct Trial {
-    summary: Option<(Outcome, u32, u64)>,
+    summary: Option<Summary>,
     members: [Member; 2],
 }
 
@@ -373,9 +382,7 @@ impl Member {
                         || item.end_ns > restored.begin_ns
                         || item.sample.chip() != chip
                         || !original.matches_block(item.sample)
-                        || item.sample.signals & !0x1f != 0
-                        || item.sample.reo_status().is_none()
-                        || item.sample.wbm_status().is_none()
+                        || !item.sample.valid_status()
                     {
                         return Err("invalid or foreign held block snapshot".into());
                     }
@@ -387,39 +394,132 @@ impl Member {
     }
 }
 
+fn cutoff(input: &str) -> Result<Option<BlockCutoff>> {
+    if input == "None" {
+        return Ok(None);
+    }
+    let mut c = Cursor(input);
+    c.literal("Some(BlockCutoff { poll: ")?;
+    let poll = c.field(", member: ")?;
+    let member = c.field(", observed_ns: ")?;
+    let observed_ns = c.field(", after_read: ")?;
+    let after_read = c.field(" })")?;
+    c.finish()?;
+    Ok(Some(BlockCutoff {
+        poll,
+        member,
+        observed_ns,
+        after_read,
+    }))
+}
+
+fn check_capture(
+    poll: u32,
+    snapshots: [Option<BlockTimed>; 2],
+    stop: Option<BlockCutoff>,
+    mut after: u64,
+    deadline: u64,
+) -> Result<()> {
+    let count = stop.map_or(2, |stop| stop.member + usize::from(stop.after_read));
+    for (slot, item) in snapshots.into_iter().enumerate() {
+        if slot >= count {
+            if item.is_some() {
+                return Err("extra block read after cutoff".into());
+            }
+            continue;
+        }
+        let item = item.ok_or("missing scheduled original block read")?;
+        if item.poll != poll || item.begin_ns < after || item.begin_ns >= deadline {
+            return Err("block snapshot outside original held poll".into());
+        }
+        let late = stop.is_some_and(|stop| stop.after_read && stop.member == slot);
+        if late {
+            if stop.is_none_or(|stop| item.end_ns != stop.observed_ns) {
+                return Err("late block sample differs from actual cutoff".into());
+            }
+        } else if item.end_ns >= deadline {
+            return Err("unreported block read cutoff".into());
+        }
+        after = item.end_ns;
+    }
+    if stop.is_some_and(|stop| !stop.after_read && stop.observed_ns < after) {
+        return Err("block cutoff precedes original reads".into());
+    }
+    Ok(())
+}
+
 fn check_block_pair(
     snapshots: [[Option<BlockTimed>; 2]; 2],
     first_held: [Transition; 2],
     last_held: [Transition; 2],
-    polls: u32,
-    deadline: u64,
+    summary: Summary,
     restore_begin: u64,
 ) -> Result<()> {
-    for index in 0..2 {
-        let [left, right] = [snapshots[0][index], snapshots[1][index]];
-        if let Some(right) = right {
-            let left = left.ok_or("right block snapshot without original left")?;
-            if left.poll < right.poll || (left.poll == right.poll && left.end_ns > right.begin_ns) {
-                return Err("invalid original paired block read order".into());
-            }
-        }
-        for item in [left, right].into_iter().flatten() {
-            if item.begin_ns < first_held[1].end_ns
-                || item.end_ns > restore_begin
-                || (item.poll == polls && item.begin_ns < last_held[1].end_ns)
-                || (item.end_ns >= deadline && item.poll != polls)
-            {
-                return Err("block snapshot outside original held poll".into());
-            }
-        }
+    let Summary {
+        outcome,
+        polls,
+        max_polls,
+        deadline,
+        cutoff,
+    } = summary;
+    if cutoff.is_some_and(|stop| {
+        stop.member >= 2
+            || stop.poll != polls
+            || stop.observed_ns < deadline
+            || stop.observed_ns > restore_begin
+    }) {
+        return Err("invalid original block cutoff".into());
     }
-    // A read that crosses the deadline is the final extra read. No peer
-    // or subsequent sample may begin after that observation.
-    if let Some(left) = snapshots[0][1]
-        && left.end_ns >= deadline
-        && snapshots[1][1].is_some_and(|right| right.poll >= left.poll)
+    let first = snapshots.map(|samples| samples[0]);
+    let latest = snapshots.map(|samples| samples[1]);
+    let timely = last_held[1].end_ns < deadline;
+    let scheduled_first = polls > 1 || (polls == 1 && timely);
+    let scheduled_last =
+        polls > 1 && timely && (outcome == Outcome::Indicated || polls == max_polls);
+    if !scheduled_first {
+        if snapshots.iter().flatten().any(Option::is_some) || cutoff.is_some() {
+            return Err("unscheduled block reads".into());
+        }
+        return Ok(());
+    }
+    let after_first = if polls == 1 {
+        last_held[1].end_ns
+    } else {
+        first_held[1].end_ns
+    };
+    check_capture(
+        1,
+        first,
+        cutoff.filter(|s| s.poll == 1),
+        after_first,
+        deadline,
+    )?;
+    if scheduled_last {
+        let terminal = latest.map(|sample| sample.filter(|item| item.poll == polls));
+        let after_last = first[1].map_or(last_held[1].end_ns, |item| {
+            item.end_ns.max(last_held[1].end_ns)
+        });
+        check_capture(
+            polls,
+            terminal,
+            cutoff.filter(|s| s.poll == polls),
+            after_last,
+            deadline,
+        )?;
+        for slot in 0..2 {
+            if latest[slot] != terminal[slot].or(first[slot]) {
+                return Err("missing or replaced historical block observation".into());
+            }
+        }
+    } else if latest != first || cutoff.is_some_and(|s| s.poll != 1) {
+        return Err("unexpected extra block snapshot".into());
+    }
+    if latest
+        .into_iter()
+        .flatten()
+        .any(|item| item.end_ns > restore_begin)
     {
-        return Err("additional block read after deadline".into());
+        return Err("block read after original held phase".into());
     }
     Ok(())
 }
@@ -435,14 +535,26 @@ impl Trial {
             "NotIndicated" => Outcome::NotIndicated,
             _ => return Err("unsuccessful idle diagnostic".into()),
         };
-        let polls = c.field(" deadline_ns=")?;
-        let deadline = c.field(" failure=")?;
+        let polls = c.field(" max_polls=")?;
+        let max_polls = c.field(" deadline_ns=")?;
+        let deadline = c.field(" block_cutoff=")?;
+        let cutoff = cutoff(c.field::<String>(" failure=")?.as_str())?;
         c.literal("None")?;
         c.finish()?;
-        if polls > 2000 || (outcome == Outcome::Indicated && polls == 0) {
+        if max_polls == 0
+            || max_polls > 2000
+            || polls > max_polls
+            || (outcome == Outcome::Indicated && polls == 0)
+        {
             return Err("invalid idle poll count".into());
         }
-        self.summary = Some((outcome, polls, deadline));
+        self.summary = Some(Summary {
+            outcome,
+            polls,
+            max_polls,
+            deadline,
+            cutoff,
+        });
         Ok(())
     }
 
@@ -509,6 +621,11 @@ impl Trial {
     }
 
     pub fn report(&self) -> Result<()> {
+        let summary = self.summary.ok_or("missing idle summary")?;
+        println!(
+            "idle_deadline_ns={} idle_max_polls={} block_cutoff={:?}",
+            summary.deadline, summary.max_polls, summary.cutoff
+        );
         for (slot, member) in self.members.iter().enumerate() {
             let (samples, changes) = member.counts.ok_or("missing idle counts")?;
             let base = member.baseline.ok_or("missing idle baseline")?;
@@ -533,7 +650,7 @@ impl Trial {
                 .zip(member.blocks)
             {
                 match item.ok_or("missing block snapshot")? {
-                    Some(item) => print_blocks(slot, name, item),
+                    Some(item) => print_blocks(slot, name, item)?,
                     None => println!("idle_slot={slot} observation={name} absent=true"),
                 }
             }
@@ -542,7 +659,13 @@ impl Trial {
     }
 
     pub fn check(&self, owners: [Boot; 2], after_reo: u64) -> Result<(Outcome, u32)> {
-        let (outcome, polls, deadline) = self.summary.ok_or("missing idle summary")?;
+        let summary = self.summary.ok_or("missing idle summary")?;
+        let Summary {
+            outcome,
+            polls,
+            deadline,
+            ..
+        } = summary;
         // Member zero has one extra observation during the second assertion.
         let (base0, last0, restore0) = self.members[0].check(owners[0], polls + 2)?;
         let (base1, last1, restore1) = self.members[1].check(owners[1], polls + 1)?;
@@ -556,8 +679,11 @@ impl Trial {
             || restore0.begin_ns < last0.end_ns.max(last1.end_ns)
             || restore1.begin_ns < restore0.end_ns
             || base1.end_ns >= deadline
-            || (outcome == Outcome::Indicated
-                && !(indicated(last0.words) && indicated(last1.words) && last1.end_ns < deadline))
+            || ((outcome == Outcome::Indicated)
+                != (polls > 0
+                    && indicated(last0.words)
+                    && indicated(last1.words)
+                    && last1.end_ns < deadline))
         {
             return Err("inconsistent paired idle chronology or outcome".into());
         }
@@ -568,8 +694,7 @@ impl Trial {
             ],
             [first0, first1],
             [last0, last1],
-            polls,
-            deadline,
+            summary,
             restore0.begin_ns,
         )?;
         Ok((outcome, polls))
@@ -593,7 +718,7 @@ fn print_words(slot: usize, kind: &str, item: Transition) {
     );
 }
 
-fn print_blocks(slot: usize, kind: &str, item: BlockTimed) {
+fn print_blocks(slot: usize, kind: &str, item: BlockTimed) -> Result<()> {
     let b = item.sample;
     println!(
         "idle_slot={slot} observation={kind} poll={} time_ns={}..{} chip={:?} request=0x{:08x} signals=0x{:08x} reo_idle=0x{:08x} reo_states=0x{:08x},0x{:08x} tqm_control=0x{:08x} tqm_sources=0x{:08x} tqm_sequence=0x{:08x} wbm=0x{:08x} wbm_sequence=0x{:08x}",
@@ -612,4 +737,33 @@ fn print_blocks(slot: usize, kind: &str, item: BlockTimed) {
         b.wbm_status,
         b.wbm_sequence,
     );
+    let reo = b.reo_status().ok_or("invalid REO status")?;
+    let tqm = b.tqm_debug().ok_or("invalid TQM control")?;
+    let log = b.tqm_log().ok_or("invalid TQM timer log")?;
+    let wbm = b.wbm_status().ok_or("invalid WBM status")?;
+    let missing = ["TQM", "WBM", "TCL", "REO", "MXI"]
+        .into_iter()
+        .enumerate()
+        .filter_map(|(bit, name)| (b.signals & (1 << bit) == 0).then_some(name))
+        .collect::<Vec<_>>()
+        .join(",");
+    println!(
+        "idle_slot={slot} observation={kind} missing_signals={missing} reo_all_states_idle={} reo_in_idle={} reo_entrance_nonempty={} tqm_debug_request={} tqm_debug_done={} tqm_timer0_raw={} tqm_timer1_raw={} tqm_index={} wbm_fifo_not_idle_mask=0x{:08x} wbm_producers_idle={} wbm_consumers_idle={} wbm_application_idle={} wbm_all_idle={} wbm_in_idle={} wbm_release_nonempty={}",
+        reo.all_states_idle,
+        reo.in_idle,
+        reo.entrance_not_empty,
+        tqm.requested,
+        tqm.done,
+        log.timers[0],
+        log.timers[1],
+        log.index,
+        wbm.fifo_not_idle_mask(),
+        wbm.producer_rings_idle(),
+        wbm.consumer_rings_idle(),
+        wbm.application_idle(),
+        wbm.all_idle(),
+        wbm.in_idle(),
+        wbm.release_ring_not_empty(),
+    );
+    Ok(())
 }

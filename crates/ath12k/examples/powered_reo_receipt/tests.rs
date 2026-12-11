@@ -341,6 +341,7 @@ mod idle_receipts {
         requested: [bool; 2],
         indicated: bool,
         oscillate: bool,
+        block_delay: u64,
     }
 
     impl Io for Model {
@@ -408,6 +409,7 @@ mod idle_receipts {
         ) -> std::result::Result<BlockIdleObservation, Self::Error> {
             let chip = [Chip::Ipq5332, Chip::Qcn6432][slot];
             let common = self.sample(slot)?.idle;
+            self.clock += self.block_delay;
             let shift = if slot == 0 { 0 } else { 8 };
             BlockIdleObservation::read(self.boots[slot], chip, |reg| {
                 Ok(match reg.offset {
@@ -458,6 +460,14 @@ mod idle_receipts {
     }
 
     fn session(indicated: bool, oscillate: bool) -> Result<Session<&'static str>> {
+        session_with_delay(indicated, oscillate, 0)
+    }
+
+    fn session_with_delay(
+        indicated: bool,
+        oscillate: bool,
+        block_delay: u64,
+    ) -> Result<Session<&'static str>> {
         let boots = [BOOT1, BOOT2].map(|text| {
             let value = wire::Cursor(text).boot().expect("fixed fixture boot");
             BootIdentity {
@@ -471,6 +481,7 @@ mod idle_receipts {
             requested: [false; 2],
             indicated,
             oscillate,
+            block_delay,
         };
         let mut trial = Session::new(boots, 10_000, 10_000, 40).ok_or("trial")?;
         for _ in 0..100 {
@@ -495,10 +506,12 @@ mod idle_receipts {
         out.pop();
         out.push(idle::SELECT.into());
         out.push(format!(
-            "Wave7 ordinary idle diagnostic: outcome={:?} polls={} deadline_ns={} failure={:?}",
+            "Wave7 ordinary idle diagnostic: outcome={:?} polls={} max_polls={} deadline_ns={} block_cutoff={:?} failure={:?}",
             trial.outcome(),
             trial.polls(),
+            trial.max_polls(),
             trial.deadline(),
+            trial.block_cutoff(),
             trial.failure()
         ));
         for (member, record) in trial.members().iter().enumerate() {
@@ -571,6 +584,83 @@ mod idle_receipts {
                 ))
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn block_receipt_requires_every_scheduled_read_or_exact_cutoff() -> Result<()> {
+        let trial = session(false, false)?;
+        let mut records = captured(&trial);
+        for record in &mut records {
+            if record.starts_with("Wave7 ordinary idle first blocks: member=0")
+                || record.starts_with("Wave7 ordinary idle last blocks: member=0")
+            {
+                *record =
+                    record.split_once(" sample=").ok_or("sample")?.0.to_owned() + " sample=None";
+            }
+        }
+        assert!(verify(&raw_capture(&records)).is_err());
+
+        let late = session_with_delay(false, false, 10_000)?;
+        let stop = late.block_cutoff().ok_or("cutoff")?;
+        assert_eq!((stop.poll, stop.member, stop.after_read), (1, 0, true));
+        assert!(stop.observed_ns >= late.deadline());
+        let original = captured(&late);
+        let receipt = verify(&raw_capture(&original))?;
+        assert_eq!(receipt.idle_result, Some((idle::Outcome::NotIndicated, 1)));
+        for (old, new) in [
+            ("after_read: true", "after_read: false"),
+            ("member: 0,", "member: 1,"),
+            ("poll: 1,", "poll: 2,"),
+        ] {
+            let mut records = original.clone();
+            let summary = records
+                .iter_mut()
+                .find(|line| line.starts_with("Wave7 ordinary idle diagnostic:"))
+                .ok_or("summary")?;
+            *summary = summary.replace(old, new);
+            assert!(verify(&raw_capture(&records)).is_err(), "{old}");
+        }
+        let mut records = original.clone();
+        let summary = records
+            .iter_mut()
+            .find(|line| line.starts_with("Wave7 ordinary idle diagnostic:"))
+            .ok_or("summary")?;
+        *summary = summary.replace(
+            &format!("block_cutoff={:?}", late.block_cutoff()),
+            "block_cutoff=None",
+        );
+        assert!(verify(&raw_capture(&records)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn block_receipt_checks_actual_chip_status_and_positive_outcome() -> Result<()> {
+        let trial = session(true, false)?;
+        let original = captured(&trial);
+        for (old, new) in [
+            ("chip: Ipq5332", "chip: Qcn6432"),
+            ("tqm_control: 0", "tqm_control: 4"),
+            ("reo_idle: 0", "reo_idle: 8"),
+            ("signals: 31", "signals: 63"),
+            ("request: 2015", "request: 2014"),
+        ] {
+            let mut records = original.clone();
+            let record = records
+                .iter_mut()
+                .find(|line| line.starts_with("Wave7 ordinary idle first blocks: member=0"))
+                .ok_or("first blocks")?;
+            assert!(record.contains(old));
+            *record = record.replace(old, new);
+            assert!(verify(&raw_capture(&records)).is_err(), "{old}");
+        }
+        let mut records = original;
+        let summary = records
+            .iter_mut()
+            .find(|line| line.starts_with("Wave7 ordinary idle diagnostic:"))
+            .ok_or("summary")?;
+        *summary = summary.replace("Some(Indicated)", "Some(NotIndicated)");
+        assert!(verify(&raw_capture(&records)).is_err());
         Ok(())
     }
 

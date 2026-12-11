@@ -215,6 +215,20 @@ impl BlockHistory {
     }
 }
 
+/// First actual observation of the original deadline during the optional
+/// block snapshot. A skipped read is not a fabricated empty sample.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BlockCutoff {
+    /// Paired poll whose extra block read was bounded.
+    pub poll: u32,
+    /// Physical member at which the cutoff was observed.
+    pub member: usize,
+    /// Monotonic time at or after the original request deadline.
+    pub observed_ns: u64,
+    /// True if the member's original read completed before this check.
+    pub after_read: bool,
+}
+
 /// Raw common sequencer/status transition. Do not assign semantics to
 /// undocumented interface bits or state numbers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -408,6 +422,7 @@ pub struct Session<E> {
     last_clock: Option<u64>,
     max_polls: u32,
     polls: u32,
+    block_cutoff: Option<BlockCutoff>,
     outcome: Outcome,
     failure: Option<(Option<usize>, Failure<E>)>,
 }
@@ -445,6 +460,7 @@ impl<E: Copy> Session<E> {
             last_clock: None,
             max_polls,
             polls: 0,
+            block_cutoff: None,
             outcome: Outcome::Failed,
             failure: None,
         })
@@ -472,6 +488,18 @@ impl<E: Copy> Session<E> {
     #[must_use = "report the original time bound"]
     pub const fn deadline(&self) -> u64 {
         self.deadline
+    }
+
+    /// Original bounded poll count.
+    #[must_use = "report the original poll bound"]
+    pub const fn max_polls(&self) -> u32 {
+        self.max_polls
+    }
+
+    /// Actual cutoff of extra block reads, if the original deadline won.
+    #[must_use = "distinguish a missing sample from a skipped read"]
+    pub const fn block_cutoff(&self) -> Option<BlockCutoff> {
+        self.block_cutoff
     }
 
     /// Actual number of paired observation passes.
@@ -659,7 +687,15 @@ impl<E: Copy> Session<E> {
         for (member, chip) in [Chip::Ipq5332, Chip::Qcn6432].into_iter().enumerate() {
             let begin_ns = match self.clock(io) {
                 Ok(now) if now < self.deadline => now,
-                Ok(_) => return false,
+                Ok(now) => {
+                    self.block_cutoff = Some(BlockCutoff {
+                        poll: self.polls,
+                        member,
+                        observed_ns: now,
+                        after_read: false,
+                    });
+                    return false;
+                }
                 Err(reason) => {
                     self.fail(member, reason);
                     return false;
@@ -696,14 +732,17 @@ impl<E: Copy> Session<E> {
                 self.fail(member, Failure::Configuration);
                 return false;
             }
-            if sample.signals & !0x1f != 0
-                || sample.reo_status().is_none()
-                || sample.wbm_status().is_none()
-            {
+            if !sample.valid_status() {
                 self.fail(member, Failure::Status);
                 return false;
             }
             if end_ns >= self.deadline {
+                self.block_cutoff = Some(BlockCutoff {
+                    poll: self.polls,
+                    member,
+                    observed_ns: end_ns,
+                    after_read: true,
+                });
                 return false;
             }
         }

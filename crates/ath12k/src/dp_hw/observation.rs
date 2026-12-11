@@ -391,11 +391,67 @@ impl BlockIdleObservation {
         }
     }
 
+    /// Decode the exact common TQM debug request and completion bits.
+    #[must_use = "reject reserved bits in the original TQM debug word"]
+    pub const fn tqm_debug(&self) -> Option<TqmIdleDebug> {
+        if self.tqm_control & !3 != 0 {
+            return None;
+        }
+        Some(TqmIdleDebug {
+            requested: self.tqm_control & 2 != 0,
+            done: self.tqm_control & 1 != 0,
+        })
+    }
+
+    /// The two raw fifteen-bit sequence timers and the active index.
+    /// Timer units and internal source-vector meanings are unqualified.
+    #[must_use = "retain the original sequence timer fields"]
+    pub const fn tqm_log(&self) -> Option<TqmIdleLog> {
+        if self.tqm_sequence & !0x7fff_ffff != 0 {
+            return None;
+        }
+        Some(TqmIdleLog {
+            timers: [
+                ((self.tqm_sequence >> 1) & 0x7fff) as u16,
+                ((self.tqm_sequence >> 16) & 0x7fff) as u16,
+            ],
+            index: self.tqm_sequence & 1 != 0,
+        })
+    }
+
+    /// Exact known register layouts, without implying any idle outcome.
+    #[must_use = "separate valid negative observations from malformed status"]
+    pub const fn valid_status(&self) -> bool {
+        self.signals & !0x1f == 0
+            && self.reo_status().is_some()
+            && self.tqm_debug().is_some()
+            && self.tqm_log().is_some()
+            && self.wbm_status().is_some()
+    }
+
     /// Decode WBM aggregate groups, not individual ring ownership.
     #[must_use]
     pub const fn wbm_status(&self) -> Option<WbmIdleStatus> {
         WbmIdleStatus::decode(self.wbm_status, self.wbm_sequence)
     }
+}
+
+/// Exact local TQM debug request and completion, not aggregate idle.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TqmIdleDebug {
+    /// Local debug request.
+    pub requested: bool,
+    /// Local debug request completion.
+    pub done: bool,
+}
+
+/// Decoded TQM sequence log; timer units are deliberately not inferred.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TqmIdleLog {
+    /// Raw timer 0 and timer 1.
+    pub timers: [u16; 2],
+    /// Original index bit.
+    pub index: bool,
 }
 
 /// Decoded REO `SM_ALL_IDLE` register.
@@ -439,6 +495,14 @@ impl WbmIdleStatus {
             && self.all_idle()
             && self.in_idle()
             && !self.release_ring_not_empty()
+    }
+
+    /// Individual FIFO indicators not reporting idle. This excludes the
+    /// four aggregate bits and reserved bits. The generated register
+    /// names identify these FIFO signals, not every internal ring.
+    #[must_use = "distinguish individual FIFO state from aggregate idle"]
+    pub const fn fifo_not_idle_mask(self) -> u32 {
+        !self.status & 0x17_0fff
     }
 
     /// All producer rings report idle.

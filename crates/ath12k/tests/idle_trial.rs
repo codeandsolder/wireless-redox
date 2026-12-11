@@ -678,6 +678,16 @@ fn expired_block_read_does_not_trigger_another_sample_or_request() -> Result<(),
     assert!(first.begin_ns < session.deadline() && first.end_ns >= session.deadline());
     assert_eq!(session.members()[0].blocks.last, Some(first));
     assert_eq!(session.members()[1].blocks.first, None);
+    let cutoff = session.block_cutoff().ok_or("missing cutoff")?;
+    assert_eq!(
+        (
+            cutoff.poll,
+            cutoff.member,
+            cutoff.observed_ns,
+            cutoff.after_read
+        ),
+        (1, 0, first.end_ns, true)
+    );
     assert_restored(&session, &hw)?;
     assert_eq!(hw.writes.len(), 4);
     Ok(())
@@ -711,5 +721,25 @@ fn block_access_and_foreign_receipt_fail_but_restore_original_requests() -> Resu
         assert_eq!(session.members()[1].blocks.first.is_some(), foreign);
         assert_eq!(hw.writes.len(), 4);
     }
+    Ok(())
+}
+
+#[test]
+fn malformed_block_status_preserves_raw_evidence_and_restores() -> Result<(), String> {
+    let mut hw = Hardware::new()?;
+    // The local TQM debug control has exactly two defined bits.
+    hw.block_registers[1].insert(0xa3_e064, 4);
+    let mut session = trial(1000, 4)?;
+    start(&mut session, &mut hw);
+    assert_eq!(finish(&mut session, &mut hw)?, Outcome::Failed);
+    assert_eq!(session.failure(), Some((Some(1), Failure::Status)));
+    assert_eq!(hw.block_reads, [(0, 2), (1, 2)]);
+    let block = session.members()[1]
+        .blocks
+        .first
+        .ok_or("original malformed block")?;
+    assert_eq!(block.sample.tqm_control, 4);
+    assert!(block.sample.tqm_debug().is_none());
+    assert_restored(&session, &hw)?;
     Ok(())
 }
