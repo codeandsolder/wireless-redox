@@ -29,7 +29,10 @@ use crate::{
 };
 
 pub mod local_port;
+pub mod peer_route;
 pub mod wlan_control;
+
+use peer_route::{ClosingPorts, RoutePort};
 
 /// QCN6432 local TCL virtual-port table extent.
 pub const VP_COUNT: usize = 32;
@@ -37,6 +40,8 @@ pub const VP_COUNT: usize = 32;
 pub const FIRST_EXTERNAL_VP: u8 = 64;
 /// QCN6432 AST override search-index register extent.
 pub const SEARCH_COUNT: usize = 8;
+/// Stock peer direct-switch routing WMI command identifier.
+pub const PEER_ROUTE_COMMAND: u32 = 0x601f;
 /// Peer PPE direct-switch route command including its WMI header.
 pub const PEER_ROUTE_BYTES: usize = 36;
 /// Both direct-switch primary data rings have eight DWORDs per entry.
@@ -700,7 +705,7 @@ impl RouteRequest {
             return Err(Error::Wire);
         }
         let words = [
-            0x601f,
+            PEER_ROUTE_COMMAND,
             0x03ea_001c,
             u32::from_le_bytes([address[0], address[1], address[2], address[3]]),
             u32::from(u16::from_le_bytes([address[4], address[5]])),
@@ -870,6 +875,7 @@ enum PortPhase {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct PortState {
     port: Port,
+    route_revision: NonZeroU64,
     phase: PortPhase,
 }
 
@@ -1041,7 +1047,7 @@ pub trait Backend {
     fn install_port(
         &mut self,
         context: &mut Self::Context<'_>,
-        port: Port,
+        port: RoutePort<'_>,
         word: u32,
     ) -> Result<(), Self::Error>;
 
@@ -1051,7 +1057,7 @@ pub trait Backend {
     fn disable_port(
         &mut self,
         context: &mut Self::Context<'_>,
-        port: Port,
+        port: RoutePort<'_>,
     ) -> Result<(), Self::Error>;
 
     /// Check that all ingress, pending route-specific DMA and callbacks
@@ -1115,7 +1121,11 @@ pub trait Backend {
     /// Must be safe and idempotent after a failed register/start/stop.
     /// # Errors
     /// Stop failed or could not be confirmed.
-    fn stop(&mut self, context: &mut Self::Context<'_>) -> Result<(), Self::Error>;
+    fn stop(
+        &mut self,
+        context: &mut Self::Context<'_>,
+        ports: ClosingPorts<'_>,
+    ) -> Result<(), Self::Error>;
 
     /// Check the complete two-engine DMA/callback fence.
     /// A true result guarantees no further hardware or producer callback
@@ -1541,16 +1551,20 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
             search,
         };
         self.serial = serial.get();
-        self.ports_mut()[usize::from(index)].0 = Some(PortState {
+        let closing = PortState {
             port,
+            route_revision: serial,
             phase: PortPhase::Detaching,
-        });
+        };
+        self.ports_mut()[usize::from(index)].0 = Some(closing);
         let word = profile.word(vif, ppe_vp, search)?;
-        let result = self.backend()?.install_port(context, port, word);
+        let result = self
+            .backend()?
+            .install_port(context, RoutePort::new(&closing, false), word);
         self.operation(result)?;
         self.ports_mut()[usize::from(index)].0 = Some(PortState {
-            port,
             phase: PortPhase::Installed(AstSelection::Clear),
+            ..closing
         });
         Ok(port)
     }
@@ -1576,6 +1590,26 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
             PortPhase::Installed(selection) if state.port == port => Some(selection),
             _ => None,
         }
+    }
+
+    /// Borrow the exact original port through a peer route publication.
+    /// The upper bridge/key/RF admission or closure remains independently
+    /// serialized by its original owner. Updating, closed and detaching
+    /// slots allow only ordinary-path publication.
+    ///
+    /// # Errors
+    /// Stale port or inactive instance.
+    pub fn route_port(&self, port: Port) -> Result<RoutePort<'_>, Error> {
+        if self.phase != Phase::Running {
+            return Err(Error::Phase);
+        }
+        let state = self
+            .ports()
+            .get(usize::from(port.index))
+            .and_then(|slot| slot.0.as_ref())
+            .filter(|state| state.port == port)
+            .ok_or(Error::Identity)?;
+        Ok(RoutePort::new(state, true))
     }
 
     /// Close admission and begin a retained AST update transaction.
@@ -1616,12 +1650,16 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
             .ok_or(Error::Exhausted)?;
         let ticket = AstTicket { port, serial };
         self.serial = serial.get();
-        self.ports_mut()[index].0 = Some(PortState {
+        let closing = PortState {
             port,
+            route_revision: serial,
             phase: PortPhase::Updating { ticket, selection },
-        });
+        };
+        self.ports_mut()[index].0 = Some(closing);
         if matches!(state.phase, PortPhase::Installed(_)) {
-            let result = self.backend()?.disable_port(context, port);
+            let result = self
+                .backend()?
+                .disable_port(context, RoutePort::new(&closing, false));
             self.operation(result)?;
         }
         Ok(ticket)
@@ -1665,6 +1703,7 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
         let applied = self.operation(result)?;
         self.ports_mut()[index].0 = Some(PortState {
             port,
+            route_revision: state.route_revision,
             phase: if applied {
                 PortPhase::Installed(selection)
             } else {
@@ -1700,12 +1739,15 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
         if state.port != port || state.phase == PortPhase::Detaching {
             return Err(Error::Identity.into());
         }
-        self.ports_mut()[index].0 = Some(PortState {
-            port,
+        let closing = PortState {
             phase: PortPhase::Detaching,
-        });
+            ..state
+        };
+        self.ports_mut()[index].0 = Some(closing);
         if matches!(state.phase, PortPhase::Installed(_)) {
-            let result = self.backend()?.disable_port(context, port);
+            let result = self
+                .backend()?
+                .disable_port(context, RoutePort::new(&closing, false));
             self.operation(result)?;
         }
         Ok(())
@@ -1750,7 +1792,12 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
         match self.phase {
             Phase::Registered | Phase::Running | Phase::Faulted => {
                 self.phase = Phase::Stopping;
-                let result = self.backend()?.stop(context);
+                let ports = ClosingPorts::new(self.ports.as_ref().map_or(&[], AsRef::as_ref));
+                let result = self
+                    .backend
+                    .as_deref_mut()
+                    .ok_or(Error::Missing)?
+                    .stop(context, ports);
                 self.operation(result)
             }
             Phase::Stopping | Phase::Fenced | Phase::Closed => Ok(()),

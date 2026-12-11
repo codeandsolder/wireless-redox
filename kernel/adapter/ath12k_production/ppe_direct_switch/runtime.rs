@@ -20,7 +20,9 @@ use wireless_ath12k::{
     ppe_direct_switch::{
         self, AstProgress, AstSelection, AstTicket, DrainMode, GroupFence, InitialIndices,
         OperationError, Owner, Phase, Port, PortSlot, Profile, RefillEntry, RefillProgress, Rings,
-        TxBinding, TxPoll, TxRecord, VP_COUNT, wlan_control::Halt,
+        TxBinding, TxPoll, TxRecord, VP_COUNT,
+        peer_route::{ClosingPorts, RoutePort},
+        wlan_control::Halt,
     },
     transport::{BootIdentity, VifTarget},
     vdev::TxConfig,
@@ -48,7 +50,7 @@ pub(in super::super::super) struct NodeIdentity {
 pub(in super::super::super) unsafe trait RouteControl {
     fn identity(&self) -> NodeIdentity;
     fn prepare_start(&mut self) -> Result;
-    fn close_port(&mut self, port: Port) -> Result;
+    fn close_port(&mut self, port: RoutePort<'_>) -> Result;
     fn port_drained(&mut self, port: Port) -> Result<bool>;
     /// Lend the actual original registry and committed VDEV under the
     /// original group then transport ingress locks, with upper route
@@ -62,7 +64,7 @@ pub(in super::super::super) unsafe trait RouteControl {
         link: LinkId,
         update: &mut dyn FnMut(Option<(&Registry<'_>, TxConfig)>) -> Result,
     ) -> Result;
-    fn close_all(&mut self) -> Result;
+    fn close_all(&mut self, ports: ClosingPorts<'_>) -> Result;
     fn fenced(&mut self) -> Result<bool>;
 }
 
@@ -265,16 +267,21 @@ impl wireless_ath12k::ppe_direct_switch::Backend for NodeBackend {
         self.lease.allocate_port(vif)
     }
 
-    fn install_port(&mut self, service: &mut Service<'_>, port: Port, word: u32) -> Result {
+    fn install_port(
+        &mut self,
+        service: &mut Service<'_>,
+        port: RoutePort<'_>,
+        word: u32,
+    ) -> Result {
         let mapping = self.live_mapping(service)?;
         // The provider reservation and route authority are both closed.
         // SAFETY: the original route controller closes steering before
         // this local programming, including any previous VDEV route.
         service.routes.close_port(port)?;
-        unsafe { self.lease.install_port(mapping, port, word) }
+        unsafe { self.lease.install_port(mapping, port.port(), word) }
     }
 
-    fn disable_port(&mut self, service: &mut Service<'_>, port: Port) -> Result {
+    fn disable_port(&mut self, service: &mut Service<'_>, port: RoutePort<'_>) -> Result {
         self.live_mapping(service)?;
         service.routes.close_port(port)
     }
@@ -343,9 +350,9 @@ impl wireless_ath12k::ppe_direct_switch::Backend for NodeBackend {
         self.lease.next_rx_completion()
     }
 
-    fn stop(&mut self, service: &mut Service<'_>) -> Result {
+    fn stop(&mut self, service: &mut Service<'_>, ports: ClosingPorts<'_>) -> Result {
         self.adopt_reset(service)?;
-        let routes = service.routes.close_all();
+        let routes = service.routes.close_all(ports);
         // Always attempt both independent local producer stops, even
         // if route closure failed. No fence can pass on a failed stop.
         let local = match service.access {
@@ -692,6 +699,17 @@ impl Runtime {
 
     /// The original route controller must revalidate this exact
     /// installed selection before admitting a hardware route.
+    /// Borrow the original installed or closing port for the typed HTC
+    /// peer-route command. Upper bridge/key/RF exclusion remains held
+    /// by the actual route controller.
+    pub(in super::super::super) fn route_port(&self, port: Port) -> Result<RoutePort<'_>> {
+        self.owner
+            .as_ref()
+            .ok_or(EINVAL)?
+            .route_port(port)
+            .map_err(|_| EINVAL)
+    }
+
     pub(in super::super::super) fn ast_selection(&self, port: Port) -> Option<AstSelection> {
         self.owner.as_ref()?.ast_selection(port)
     }

@@ -135,6 +135,7 @@ pub(crate) enum Ticket {
     Key(wmi_key::Ticket),
     Vdev(vdev::Ticket),
     Peer(peer::Ticket),
+    PpeRoute(ControlTicket),
     UlOfdma(ul_ofdma::Ticket),
     TwtRadio(ControlTicket),
     TwtDialog(ControlTicket),
@@ -1517,6 +1518,85 @@ impl<P: Protocol> Controller<P> {
         let reservation = frame.into_reservation();
         let mapped = self.map_parts(&reservation.header().to_wire(), &scratch[..bytes]);
         self.finish_mapping(pipe, Some(Ticket::Peer(ticket)), reservation, mapped)
+    }
+
+    /// Map the original typed PPE route command under group/transport
+    /// ownership. The original upper route exclusion remains held by
+    /// the caller; mapping alone neither enables nor fences the route.
+    #[inline(never)]
+    pub(crate) fn prepare_ppe_route(
+        &self,
+        port: wireless_ath12k::ppe_direct_switch::peer_route::RoutePort<'_>,
+        link: peer::LinkId,
+        parameters: wireless_ath12k::ppe_direct_switch::peer_route::RouteParameters,
+    ) -> core::result::Result<Pending, PrepareError> {
+        let (pipe, frame) = self.shared.peers.with_peers(|peers| {
+            let peers = peers.ok_or(transport::Error::PeerRegistryRequired)?;
+            let mut ingress = self.shared.ingress.lock();
+            self.admission()?;
+            let transport = ingress.transport_mut()?;
+            let ready = transport
+                .radio_ready()
+                .ok_or(transport::Error::RadioNotReady)?;
+            let pipe = transport
+                .binding(ready.plan().endpoint())
+                .ok_or(transport::Error::UnboundEndpoint)?
+                .tx_pipe;
+            Ok::<_, PrepareError>((
+                pipe,
+                transport.prepare_ppe_route(port, peers, link, parameters)?,
+            ))
+        })?;
+        let ticket = frame.ticket();
+        let mapped = self.map(frame.bytes());
+        self.finish_mapping(
+            pipe,
+            Some(Ticket::PpeRoute(ticket)),
+            frame.into_reservation(),
+            mapped,
+        )
+    }
+
+    /// Keep the original route permit and upper exclusion through the
+    /// exact CE commit. Successful publication is only firmware enqueue.
+    #[inline(never)]
+    pub(crate) fn publish_ppe_route(
+        &self,
+        hif: &Hif<Self>,
+        pending: &mut Pending,
+        port: wireless_ath12k::ppe_direct_switch::peer_route::RoutePort<'_>,
+    ) -> core::result::Result<bool, PublishError> {
+        if pending.identity.boot != self.shared.boot {
+            return Err(PublishError::WrongBoot);
+        }
+        if pending.send.is_none() {
+            return Err(PublishError::AlreadyPublished);
+        }
+        let Some(Ticket::PpeRoute(ticket)) = pending.ticket else {
+            return Err(PublishError::Ingress(htc_ingress::Error::Transport(
+                transport::Error::InvalidReservation,
+            )));
+        };
+        self.shared.peers.with_peers(|peers| {
+            let peers = peers.ok_or(PublishError::Ingress(htc_ingress::Error::Transport(
+                transport::Error::PeerRegistryRequired,
+            )))?;
+            let mut ingress = self.shared.ingress.lock();
+            self.admission().map_err(PublishError::Ingress)?;
+            let transport = ingress.transport_mut().map_err(PublishError::Ingress)?;
+            transport
+                .publish_ppe_route(port, peers, ticket, |transport, peers| {
+                    hif.submit(
+                        pending.identity,
+                        transport,
+                        core::slice::from_mut(&mut pending.send),
+                        Some(peers),
+                    )
+                    .map(|count| count != 0)
+                    .map_err(PublishError::Ring)
+                })
+                .map_err(|error| PublishError::Ingress(htc_ingress::Error::Transport(error)))?
+        })
     }
 
     /// Map the original experimental manual trigger outside the peer and

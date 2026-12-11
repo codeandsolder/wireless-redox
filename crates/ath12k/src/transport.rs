@@ -7,6 +7,8 @@
 //! consumes credits, cancellation returns them. DMA completion alone never
 //! returns HTC credits. A new boot identity requires actual device quiescence.
 
+mod ppe_route;
+
 use crate::{
     dp_lmac,
     htc::{self, ConnectRequest, ConnectResponse, Endpoint, Header, Ready, Service, Trailer},
@@ -63,6 +65,8 @@ pub enum Error {
     Vdev(vdev::Error),
     /// Peer lifecycle validation failed.
     Peer(peer::Error),
+    /// Original PPE port/peer route authorization was rejected.
+    PpeRoute(crate::ppe_direct_switch::Error),
     /// Spatial-reuse publication or authorization was rejected.
     SpatialReuse(sr_control::Error),
     /// Experimental manual UL trigger ownership or authorization failed.
@@ -543,6 +547,8 @@ pub type VdevFrame = CommandFrame<{ wmi_vdev::MAX_COMMAND_BYTES + 8 }, vdev::Tic
 pub type BeaconFrame = ScratchFrame<vdev::Ticket>;
 /// Encoded peer creation, association, or deletion command.
 pub type PeerFrame = ScratchFrame<peer::Ticket>;
+/// Encoded original PPE peer-route command and its transport ticket.
+pub type PpeRouteFrame = CommandFrame<{ crate::ppe_direct_switch::PEER_ROUTE_BYTES + 8 }>;
 
 impl<const N: usize, T: Copy> CommandFrame<N, T> {
     /// Complete header and payload bytes to map for transmission.
@@ -572,6 +578,7 @@ struct ValidatedCommand(Command);
 pub(crate) struct Publication {
     credits: [u32; htc::ENDPOINT_COUNT as usize],
     command: Option<ValidatedCommand>,
+    ppe_route: bool,
     key: Option<wmi_key::Ticket>,
     echo: Option<wmi_echo::Ticket>,
     vdevs: vdev::Publications,
@@ -596,6 +603,7 @@ enum Purpose {
         management_drain: bool,
     },
     Peer(peer::Ticket),
+    PpeRoute(ControlTicket),
     UlOfdma(NonZeroU64),
     TwtRadio(ControlTicket),
     TwtDialog(ControlTicket),
@@ -981,6 +989,8 @@ pub struct Transport {
     dfs_offload: Option<ControlTicket>,
     echo: wmi_echo::Lane,
     twt_radio: TwtRadioPhase,
+    ppe_route_prepared: Option<ppe_route::Prepared>,
+    ppe_route_armed: Option<ControlTicket>,
     twt_prepared: Option<TwtPrepared>,
     twt_armed: Option<ControlTicket>,
     twt_published: Option<twt_owner::Published>,
@@ -1044,6 +1054,8 @@ impl TransportSlot {
             dfs_offload: None,
             echo: wmi_echo::Lane::new(),
             twt_radio: TwtRadioPhase::Inactive,
+            ppe_route_prepared: None,
+            ppe_route_armed: None,
             twt_prepared: None,
             twt_armed: None,
             twt_published: None,
@@ -3293,6 +3305,9 @@ impl Transport {
             }
         }
         match reservation.purpose {
+            Purpose::PpeRoute(ticket) => self
+                .validate_ppe_route(ticket, peers, publish)
+                .map(|()| None),
             Purpose::UlOfdma(generation) => self
                 .ul_ofdma
                 .check_armed(generation)
@@ -3589,6 +3604,7 @@ impl Transport {
                 let id = wmi::Header::from_wire(*header).id;
                 wmi_vdev::is_command(id)
                     || wmi_peer::is_command(id)
+                    || id.get() == crate::ppe_direct_switch::PEER_ROUTE_COMMAND
                     || wmi_regulatory::is_command(id)
                     || wmi_dfs::is_command(id)
                     || crate::ul_ofdma::is_command(id)
@@ -3706,6 +3722,7 @@ impl Transport {
                 | Purpose::Management(_)
                 | Purpose::Vdev { .. }
                 | Purpose::Peer(_)
+                | Purpose::PpeRoute(_)
                 | Purpose::UlOfdma(_)
                 | Purpose::TwtRadio(_)
                 | Purpose::TwtDialog(_)
@@ -3782,6 +3799,7 @@ impl Transport {
         retirement: Retirement,
     ) -> Result<Option<Command>, Error> {
         match (retirement, self.lane, reservation.purpose) {
+            (Retirement::Published, _, Purpose::PpeRoute(_)) => Err(Error::InvalidReservation),
             (Retirement::Published, _, _) => self.check_publication(reservation),
             (Retirement::Cancelled, Lane::Prepared(command), Purpose::Startup(ticket))
                 if command.ticket == ticket =>
@@ -3806,6 +3824,7 @@ impl Transport {
                 | Purpose::Management(_)
                 | Purpose::Vdev { .. }
                 | Purpose::Peer(_)
+                | Purpose::PpeRoute(_)
                 | Purpose::UlOfdma(_)
                 | Purpose::TwtRadio(_)
                 | Purpose::TwtDialog(_)
@@ -3871,6 +3890,7 @@ impl Transport {
             | Purpose::Key(_)
             | Purpose::Management(_)
             | Purpose::Peer(_)
+            | Purpose::PpeRoute(_)
             | Purpose::UlOfdma(_)
             | Purpose::TwtRadio(_)
             | Purpose::TwtDialog(_)
@@ -3908,6 +3928,9 @@ impl Transport {
         if let Purpose::Echo(ticket) = reservation.purpose {
             self.echo
                 .retire(ticket, retirement == Retirement::Published);
+        }
+        if matches!(reservation.purpose, Purpose::PpeRoute(_)) {
+            self.ppe_route_prepared = None;
         }
         if matches!(reservation.purpose, Purpose::TwtDialog(_)) {
             self.twt_prepared = None;
@@ -3980,6 +4003,12 @@ impl Transport {
         if command.is_some() && publication.command.is_some() {
             return Err(Error::InvalidReservation);
         }
+        if let Some(ticket) = self.ppe_route_armed {
+            if reservation.purpose != Purpose::PpeRoute(ticket) || publication.ppe_route {
+                return Err(Error::InvalidReservation);
+            }
+            publication.ppe_route = true;
+        }
         let endpoint = reservation.header.endpoint;
         let state = self.state(endpoint);
         let binding = state.binding.ok_or(Error::InvalidReservation)?;
@@ -4046,6 +4075,9 @@ impl Transport {
     // exclusive access to this transport and successfully staging every
     // descriptor. No fallible operation remains before the doorbell.
     pub(crate) fn commit_ce_publications(&mut self, publication: Publication) {
+        if publication.ppe_route {
+            self.ppe_route_prepared = None;
+        }
         for (state, credits) in self.endpoints.iter_mut().zip(publication.credits) {
             state.reserved -= credits;
         }
@@ -4088,7 +4120,8 @@ impl Transport {
         reservation: Reservation,
         peers: Option<&mut peer::Registry<'_>>,
     ) -> Result<(), RetirementError> {
-        if reservation.management_identity().is_some()
+        if self.ppe_route_armed.is_some()
+            || reservation.management_identity().is_some()
             || reservation.ul_ofdma_generation().is_some()
             || matches!(reservation.purpose, Purpose::TwtDialog(_))
         {
