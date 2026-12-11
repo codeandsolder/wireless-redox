@@ -674,6 +674,25 @@ the successful physical recovery (SHA256
 The staging receipt keeps a small sealed copy of this essential
 recovery tool so a later build cleanup cannot remove the recovery path.
 
+A separate read-only readiness observation can be taken before the
+operator is available, without creating a persistent recovery hold:
+
+```sh
+scripts/physical-wireless/wave7-cold-boot.sh nand-preflight \
+    "$CAMPAIGN" "$WORKER" "$LEASE" "$PINS" "$RAM_FIT" \
+    "$FLASH_ERASE" "$OUT/preflight"
+```
+
+This shares the stock, bootloader capture, exact FIT plan and remote
+NAND guard with staging, but exits after the complete original erased
+partition hash and final health check. It requires the canonical #404
+lease and produces only `nand-preflight` and `preflight.sha256` evidence,
+not a staged receipt or mutation authorization. It never writes NAND,
+changes the environment, creates a hold, reboots or exposes DMA. A later
+stage must independently repeat all fresh checks under the recovery hold.
+The arm readback and preflight share strict read-only result validation,
+including rejection of early completion and any mutation marker.
+
 ```sh
 scripts/physical-wireless/wave7-cold-boot.sh nand-stage \
     "$CAMPAIGN" "$WORKER" "$LEASE" "$PINS" "$RAM_FIT" \
