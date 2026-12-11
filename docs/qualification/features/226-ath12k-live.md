@@ -230,3 +230,18 @@ Hosted tests use real peer and shared policy authorities, negotiated
 transport, CE descriptor publication and injected write failure. No live
 radio change or automatic feature enablement in this implementation
 checkpoint. Physical qualification remains an explicit separate gate.
+
+## Reconciliation after SMPS and spatial reuse
+
+Source fc2c9f5e (documentation-only follow-up 197520ac) resolves the
+job 256 conflicts while retaining both original typed scope owners.
+Exact scoped publication validation rejects mixed CE batches in both
+orders and direct retirement while a conflicting scope is armed.
+The common retirement and dependency refactoring is shared with #238.
+All-target all-feature strict Clippy for ath12k/mac80211 and 193 focused
+regressions passed (134 CE, 6 PMLO integration, 13 PPDU, 11 PPDU
+integration, 13 SAWF, 7 SMPS, 9 service-policy).
+The native Linux 6.18.64 ARM64 probe passed all 3100 stack frames
+(1438 adapter, 909 ath12k, 452 mac80211, 232 cfg80211, 69 ieee80211),
+maximum 2032 bytes of the 2048-byte limit. The validated source contains
+the exact EXT2 queue-type decoder; no live radio admission is claimed.
