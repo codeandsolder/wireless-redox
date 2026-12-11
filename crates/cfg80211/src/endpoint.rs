@@ -66,6 +66,7 @@ enum Admission<R> {
 }
 
 /// Retain the original host activation across shared association closure.
+///
 /// Closing rejects new shared submissions immediately, but the original
 /// host producer must still join before replacement or peer retirement.
 #[derive(Debug)]
@@ -329,10 +330,10 @@ impl<R: Copy + Eq, T, S: AsMut<[Option<Packet<R, T>>]> + AsRef<[Option<Packet<R,
     /// A never-exposed association has no original host packet owners.
     #[must_use = "do not close a replacement association"]
     pub fn matches_close(&self, expected: Option<Activation<R>>) -> bool {
-        match expected {
-            Some(activation) => self.last == Some(activation),
-            None => self.active.is_none() && self.drained(),
-        }
+        expected.map_or_else(
+            || self.active.is_none() && self.drained(),
+            |activation| self.last == Some(activation),
+        )
     }
 
     /// Obtain the original closure receipt after no queued or dispatched
