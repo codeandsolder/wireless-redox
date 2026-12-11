@@ -1654,7 +1654,8 @@ fn whole_device_retirement_releases_exact_connection_cache_without_restart() -> 
     ))?;
     assert!(slot.is_none());
     assert_eq!(released.effect, Effect::NONE);
-    assert_eq!(released.primary.into_buffer().as_ptr(), ptr);
+    let original = released.primary.into_buffer();
+    assert_eq!(original.as_ptr(), ptr);
     assert!(cache.expire(100_000, None).is_some());
     assert_eq!(
         Connection::release_after_device(&mut slot, &registry, &mut cache).err(),
