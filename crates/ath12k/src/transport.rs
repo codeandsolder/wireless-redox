@@ -610,7 +610,6 @@ pub(crate) struct Publication {
     twt_dialog: Option<TwtCommit>,
     link: Option<LinkCommand>,
     smps: Option<ControlTicket>,
-    has_frames: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -3339,7 +3338,7 @@ impl Transport {
         peers: Option<&mut peer::Registry<'_>>,
         submit: impl FnOnce(&mut Self, Option<&mut peer::Registry<'_>>) -> R,
     ) -> Result<R, Error> {
-        if self.smps_armed.is_some() {
+        if self.smps_armed.is_some() || self.link_armed.is_some() {
             return Err(Error::InvalidReservation);
         }
         let pending = self
@@ -4470,6 +4469,11 @@ impl Transport {
         {
             return Err(Error::InvalidReservation);
         }
+        if let Some((command, _, _)) = self.link_armed
+            && (reservation.purpose != Purpose::Link(command) || publication.link.is_some())
+        {
+            return Err(Error::InvalidReservation);
+        }
         let command = self.check_publication(reservation)?;
         if command.is_some() && publication.command.is_some() {
             return Err(Error::InvalidReservation);
@@ -4502,18 +4506,9 @@ impl Transport {
             }
             publication.echo = Some(ticket);
         }
-        // A link command is one CE transaction: another VDEV transition
-        // in the same batch could invalidate its original route.
-        if publication.link.is_some() {
-            return Err(Error::InvalidReservation);
-        }
         if let Purpose::Link(command) = reservation.purpose {
-            if publication.has_frames {
-                return Err(Error::InvalidReservation);
-            }
             publication.link = Some(command);
         }
-        publication.has_frames = true;
         if let Purpose::TwtDialog(ticket) = reservation.purpose {
             if publication.twt_dialog.is_some() {
                 return Err(Error::InvalidReservation);
@@ -4604,6 +4599,7 @@ impl Transport {
         peers: Option<&mut peer::Registry<'_>>,
     ) -> Result<(), RetirementError> {
         if self.smps_armed.is_some()
+            || self.link_armed.is_some()
             || reservation.management_identity().is_some()
             || matches!(reservation.purpose, Purpose::Link(_))
             || reservation.ul_ofdma_generation().is_some()

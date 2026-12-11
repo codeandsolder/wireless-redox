@@ -496,6 +496,98 @@ fn link_query_ce_publication_and_stamped_ingress_share_one_owner() -> Test {
 }
 
 #[test]
+fn link_publication_scope_rejects_unrelated_singletons_and_armed_retirement() -> Test {
+    with_query(|transport, endpoint, peers, authority, route, query| {
+        let routes = [route];
+        let cohort = local_cohort(query, &routes)?;
+        let mut scratch = [0; 20];
+        let frame =
+            check(transport.prepare_link_query(query, &cohort, peers, authority, &mut scratch))?;
+        let ticket = frame.ticket();
+        let mut query_pending = pending(frame)?;
+        let mut echo = super::vdev_packet(check(transport.prepare_echo())?, 42)?;
+        let credits = transport.reserved(endpoint);
+        let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+        let mut tx = check(Tx::new(&mut Some((
+            initialize(HTC_PIPE)?.tx.ok_or("source")?,
+            Backend::default(),
+            &mut slots,
+        ))))?;
+        let rejected = Err(IoError::Owner(ce_owner::Error::Transport(
+            Error::InvalidReservation,
+        )));
+        assert_eq!(
+            check(
+                transport.publish_link_query(ticket, &cohort, peers, authority, |transport| {
+                    tx.submit_htc(HTC_PIPE, transport, core::slice::from_mut(&mut echo), None)
+                })
+            )?,
+            rejected
+        );
+        let mut send = echo.take().ok_or("echo retained")?;
+        send.reservation = check(check(transport.publish_link_query(
+            ticket,
+            &cohort,
+            peers,
+            authority,
+            |transport| {
+                let error = transport
+                    .published(send.reservation, None)
+                    .err()
+                    .ok_or("unrelated direct retirement accepted")?;
+                assert_eq!(error.reason, Error::InvalidReservation);
+                Ok::<_, String>(error.reservation)
+            },
+        ))?)?;
+        let mut query_send = query_pending.take().ok_or("query retained")?;
+        query_send.reservation = check(check(transport.publish_link_query(
+            ticket,
+            &cohort,
+            peers,
+            authority,
+            |transport| {
+                let error = transport
+                    .cancel(query_send.reservation, None)
+                    .err()
+                    .ok_or("armed cancellation accepted")?;
+                assert_eq!(error.reason, Error::InvalidReservation);
+                Ok::<_, String>(error.reservation)
+            },
+        ))?)?;
+        let mut batch = [Some(query_send), Some(send)];
+        for _ in 0..2 {
+            assert_eq!(
+                check(transport.publish_link_query(
+                    ticket,
+                    &cohort,
+                    peers,
+                    authority,
+                    |transport| { tx.submit_htc(HTC_PIPE, transport, &mut batch, None) }
+                ))?,
+                rejected
+            );
+            assert_eq!(transport.reserved(endpoint), credits);
+            batch.swap(0, 1);
+        }
+        let echo = batch[1].take().ok_or("echo retained")?;
+        check(transport.cancel(echo.reservation, None))?;
+        assert_eq!(
+            check(check(transport.publish_link_query(
+                ticket,
+                &cohort,
+                peers,
+                authority,
+                |transport| { tx.submit_htc(HTC_PIPE, transport, &mut batch[..1], None) }
+            ))?)?,
+            1
+        );
+        assert!(transport.link_query_awaiting(ticket));
+        assert_eq!(transport.reserved(endpoint), 0);
+        Ok(())
+    })
+}
+
+#[test]
 fn echo_receipt_does_not_retire_an_unqualified_link_response_route() -> Test {
     with_query(|transport, endpoint, peers, authority, route, query| {
         let routes = [route];

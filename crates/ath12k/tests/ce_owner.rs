@@ -1487,6 +1487,7 @@ fn radio_initialized_with_plan(
     wmi: Endpoint,
     plan: wireless_ath12k::wmi_init::Plan,
 ) -> Result<(Transport, Endpoint), String> {
+    let boot = plan.boot();
     let hardware = wmi_fixture::hardware(plan)?;
     let mut link_slots = [wireless_ath12k::rx_link::State::Vacant; 2];
     let idle = wmi_fixture::idle(&hardware, &mut link_slots)?;

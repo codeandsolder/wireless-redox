@@ -166,7 +166,7 @@ impl Transport {
         epoch: Option<NonZeroU64>,
         submit: impl FnOnce(&mut Self) -> R,
     ) -> Result<R, Error> {
-        if self.link_armed.is_some() {
+        if self.link_armed.is_some() || self.smps_armed.is_some() {
             return Err(Error::InvalidReservation);
         }
         self.link_armed = Some((command, self.vdev_revision, epoch));
@@ -180,11 +180,13 @@ impl Transport {
         command: LinkCommand,
         publish: bool,
     ) -> Result<(), Error> {
-        if publish
-            && !self.link_armed.is_some_and(|(armed, revision, _)| {
+        if publish {
+            if !self.link_armed.is_some_and(|(armed, revision, _)| {
                 armed == command && revision == self.vdev_revision
-            })
-        {
+            }) {
+                return Err(Error::InvalidReservation);
+            }
+        } else if self.link_armed.is_some() {
             return Err(Error::InvalidReservation);
         }
         match command {
