@@ -1,0 +1,1004 @@
+# Wave7 diagnostic cold boot (#404)
+
+## Current contract
+
+This is an independent initial-operation milestone. It does not replace
+#354 physical DMA retirement, #355 production module composition, #272
+production packaging, #362 production bind/recovery or #311 production
+encrypted network qualification.
+
+Use the same original native driver, frontend, physical platform, HIF
+and firmware owners through #355's explicit
+`WIRELESS_REDOX_COLD_BOOT=1` build. The separate module and platform
+driver identity is `wireless_ath12k_coldboot_native`. It must retain
+every exposed owner, including partial/failed probe, until a separately
+verified full-board reset. Suppress bind/unbind attributes; do not
+unload, unbind, restart, hot-remove, force reset or enter a new kernel.
+Do not treat an unproven physical fence as successful. The normal
+production path must retain its independent physical fence requirement.
+
+#272 owns the exact RAM-only OpenWrt diagnostic profile
+`acer_wave7_native_coldboot`, distinct package
+`kmod-wireless-redox-ath12k-coldboot`, exact policy
+`wireless_ath12k_coldboot_native separate` and both RF firmware
+manifests. The diagnostic DT bootargs append is:
+
+    root=/dev/ram0 rdinit=/init panic=0 wave7.coldboot=1 clk_ignore_unused ubi.no_autoattach=1
+
+Do not emit/install a production NAND image for this path. Build with
+MODULE_UNLOAD, MODULE_FORCE_UNLOAD, KEXEC, KEXEC_CORE, KEXEC_FILE, KEXEC_HANDOVER,
+CRASH_DUMP, OF_DYNAMIC, OF_OVERLAY, WATCHDOG, QCOM_WDT, MAGIC_SYSRQ and DEBUG_FS disabled;
+PANIC_TIMEOUT=0 and IKCONFIG/IKCONFIG_PROC/MODULES enabled. Disabling
+Linux's watchdog interface does not prove a preexisting secure/bootloader
+watchdog stopped. #272 owns preinit/startup no-autoprobe and failsafe
+policy; #355 owns actual retained lifetime and driver callbacks.
+
+#403 established that actual QSEE PSCI SYSTEM_RESET can select different
+reset paths and RESET2 is unsupported. No demonstrated reset-domain
+contract covers QCN6432, its firmware-managed PCIe root port, integrated
+WCSS and DDR. An ordinary warm reboot, new boot ID, device outage, PSCI
+return or UART banner alone cannot authorize release. Require independent
+evidence of complete board power loss, including both radio and DDR
+supplies, and absence of external backfeed; or independently qualify
+the exact whole-board reset contract. Record evidence from the operator
+or actual power instrumentation; the harness must never synthesize it.
+Before exposing any DMA, ensure the operator can complete full cold
+restoration within the lease, including on loss of SSH. No unattended
+diagnostic start while that reset/rollback path is unavailable.
+
+## Supervised diagnostic harness
+
+Artifact preparation and observations never invoke the one-shot startup,
+change boot selection, flash, alter firmware, write bootfail, unload,
+reboot or power-cycle. Only the explicitly named NAND stage, arm and
+cleanup commands below perform the separately authorized flash operations. Physical actions require a canonical #404 lease.
+Do not nest these commands inside hardware-run; the harness invokes
+the scheduler operation itself. Only the explicit start command invokes
+the image's original one-shot startup. Maintain the lease continuously across
+the diagnostic transition and recovery. No other worker may exercise
+the device while retained DMA owners are exposed.
+
+First complete #272's actual diagnostic FIT, linked initramfs and
+selected-root verification. Use its exact artifacts, not staging files
+that were never compared to the emitted image. The pin extractor is
+not another package verifier:
+
+```sh
+scripts/physical-wireless/wave7-cold-boot.sh prepare \
+    "$RAM_FIT" "$VERIFIED_RAM_ROOT" "$LINKED_RAM_ELF" "$FLAT_RAM_KERNEL" \
+    "$KERNEL_CONFIG" "$RELEASE" "$OPENWRT_REV" "$WIRELESS_REV" "$OUT/pins"
+```
+
+This reuses the #400 note-extraction functions to reproduce the actual
+flat kernel from the linked ELF, verify allocated kernel notes at
+the original linker symbols, and extract the original module GNU note.
+It pins exact FIT hash, source revisions, config bytes, module file,
+kernel/module notes and a selected runtime payload manifest (common
+boot policy, module closure, all preinit scripts and all original
+firmware bytes). The full emitted FIT/initramfs/DTB proof remains #272's
+responsibility. Pins are sealed using fixed filenames. Status
+`observation-pins` is not production image acceptance or cold-reset
+authority.
+
+Take the original stock snapshot under lease before any boot changes:
+
+```sh
+scripts/physical-wireless/wave7-cold-boot.sh stock \
+    "$CAMPAIGN" "$WORKER" "$LEASE" "$OUT/stock"
+```
+
+Before any boot changes or exposure, establish the durable recovery hold:
+
+```sh
+"$CAMPAIGN" hardware-hold "$WORKER" "$LEASE" 'Cold-boot diagnostic; independent power restoration required' Wave7
+```
+
+This survives expiry, release or worker replacement. The observation
+and diagnostic traffic proof both require the same active hold; the
+original hold record is sealed into their evidence. A replacement #404
+worker can acquire a recovery lease, but other issues cannot acquire
+Wave7 while held. Do not clear the hold merely because the lease expires.
+The ordinary exclusive operation lease is still required for every command.
+
+Use the separately qualified external cold-power and RAM boot procedure.
+Do not use the stock production auto-probe/watchdog or ordinary warm
+reboot workflow. When the verified RAM diagnostic is running but before
+the one-shot startup, after the image's offline preflight completes:
+
+The physical operator must remount /sys read-only before observing or
+exposing the diagnostic driver (in the actual startup mount namespace).
+All sysfs aliases must have read-only VFS and superblock options, with
+exactly one complete, unshadowed sysfs at /sys and no debugfs or tracefs
+mount anywhere. The observer also calls the exact image's shared mount
+admission function. The observer
+checks this before and after each observation, including traffic identity.
+The shared image admission must enforce the same policy immediately
+before the single exposure; observation does not authorize later
+remounts. The observer itself makes no mount changes. The exact live DT must also
+carry the zero-length /chosen/wireless-redox,coldboot-diagnostic boolean.
+Both sealed observations must bind the DT, read-only sysfs and disabled
+Linux reboot policy; older receipts lacking those observations cannot
+authorize diagnostic traffic.
+
+```sh
+scripts/physical-wireless/wave7-cold-boot.sh observe unexposed \
+    "$CAMPAIGN" "$WORKER" "$LEASE" "$OUT/pins" "$OUT/stock" none "$OUT/unexposed"
+```
+
+The observation requires actual changed boot ID, wired management on the
+physical bridge FDB port, RAM root without NAND mount, exact diagnostic
+command-line keys (no conflicting duplicates), immutable marker,
+running kernel notes, exact decompressed /proc/config.gz, module file
+and runtime payload. It checks disabled Linux reboot mechanisms, no
+watchdog interface, original completed preflight and no attempted
+exposure. It reuses the verified image's actual radio guard and live
+firmware guard, including the original DT phandle links and no
+autoload/competing-module policy. Both original platform devices and
+three original root/UserPD remoteprocs must be unbound/offline.
+
+After independent power/reset admission, the supervising physical
+operator invokes #272/#355's original one-shot startup through the
+scheduler. Supply the actual external cold-power evidence file, including
+the verified restoration path. The file is preserved verbatim; its
+presence is not itself proof of a physical reset. The harness rechecks
+the sealed unexposed receipt and same live boot immediately before
+calling the shared startup helper, records the raw output, return code
+and external evidence, and seals the result. Do not retry if exposure
+fails; retained resources may already be visible to hardware. Failure
+leaves the receipt incomplete and the original recovery hold active.
+
+```sh
+scripts/physical-wireless/wave7-cold-boot.sh start \
+    "$CAMPAIGN" "$WORKER" "$LEASE" "$OUT/pins" "$OUT/stock" \
+    "$OUT/unexposed" "$INITIAL_POWER_EVIDENCE" "$OBSERVATION_SECONDS" "$OUT/start"
+```
+
+Choose the observation budget explicitly from the actual startup
+protocol bounds and available lease. It bounds only the host SSH
+observation, not the radio's physical ownership or module insertion.
+For the first trial, the outer 100-second command limit expired while
+the second platform probe was still executing; the remote process
+continued, so that expiry did not cancel the insertion. Keep the
+external command execution budget above the start and independent
+diagnostic observation budgets combined, with setup/sealing margin.
+For example, 180 seconds for each observation fits a 600-second
+outer execution limit. This is not a radio protocol timeout.
+
+The harness seals the start output, exit code and requested observation
+budget even when its own observation times out. On any incomplete
+start, it automatically attempts a second, read-only diagnostic
+collection using the original unexposed receipt and same persistent
+hold. It captures the actual kernel log, module and original platform
+driver inventory, remoteproc states, attempt marker, process list and
+available module insertion waiter stacks. It independently verifies
+the same boot, kernel note, module, config and payload, and seals
+the capture even on transport failure. It does not require successful
+startup or attempt any second insertion. If an external supervisor
+interrupts the harness itself, collect the same evidence separately:
+
+```sh
+scripts/physical-wireless/wave7-cold-boot.sh diagnose \
+    "$CAMPAIGN" "$WORKER" "$LEASE" "$OUT/pins" "$OUT/stock" \
+    "$OUT/unexposed" "$OBSERVATION_SECONDS" "$OUT/failure-diagnostic"
+```
+
+During the one-shot insertion, the same leased SSH session also
+streams the live OpenWrt logd records into the sealed start.stderr.
+The logread follow subscription must first deliver a real initial
+record (bounded by a five-second device-side handshake) before the
+single insertion is permitted. The successful start receipt requires
+the live-log readiness marker before ABOUT_TO_MODPROBE. The follower
+and relay are read-only; only these children are stopped on normal
+completion, with already-streamed records retained if a hard lockup
+later prevents SSH diagnostics. This is best-effort streaming of
+emitted records, not a guarantee of receiving the final panic record.
+Offline fixtures exercise subscription failure before insertion,
+successful and failed insertion with live records, and reader cleanup.
+
+A completed diagnostic capture is not a successful start, physical
+retirement receipt, or permission to release the hold. Preserve the
+original attempt and recover through a whole-board cold cycle.
+
+Only a sealed successful start receipt authorizes a running observation.
+Collect the same original boot and artifact identity:
+
+```sh
+scripts/physical-wireless/wave7-cold-boot.sh observe running \
+    "$CAMPAIGN" "$WORKER" "$LEASE" "$OUT/pins" "$OUT/stock" "$OUT/start" "$OUT/running"
+```
+
+Requires the exact one-shot attempt directory, same boot and sealed pins,
+both original platform devices bound to the exact diagnostic module
+and driver, no bind/unbind attributes, both distinct physical wiphys,
+three running original remoteprocs, actual iw observations and exact
+loaded module GNU note. The payload and RF guards use the original
+shared implementation. Neither observation can write a production
+`native-verified` or cycle/retirement status. Failed receipts remain
+incomplete. Observation seals bind exact captured outputs and inputs, including
+the successful start receipt's seal for the running phase.
+
+The diagnostic AP proof uses #402's existing original AP/traffic
+identity logic and the shared negotiated-security, peer, route and
+counter measurements. The original boot and sealed pins must match the
+completed running observation; the diagnostic runtime observation is
+repeated before and after the traffic. Acquire Wave7 and Wyse together
+and invoke the entire measurement inside one hardware-run (unlike the
+stock/boot observer commands above):
+
+```sh
+"$CAMPAIGN" hardware-run "$WORKER" "$LEASE" \
+    scripts/physical-wireless/wave7-native-proof.sh coldboot-run \
+    "$OUT/traffic" "$LEASE" "$OUT/pins" "$OUT/running" none \
+    "$AP_IF" "$STA_IF" "$BSSID" "$FREQ_MHZ" "$WIDTH_MHZ" SAE CCMP CCMP yes \
+    "$STA_IP" "$SERVER_IF" "$SERVER_IP" 30 1 3 "$PORT"
+```
+
+The mode requires issue #404 and both devices. A production lease cannot
+emit a diagnostic proof, and a diagnostic lease cannot emit a production
+proof. Use actual expected security and authorized channel/width, not
+example values as RF permission. The stock peer argument `none` makes
+no claim about the station driver. Every direction's actual iw AP sample
+must match the original physical parent, ifindex, WDEV and wiphy.
+Outer receipt directory starts with wave7-coldboot-run and status is
+`diagnostic-measured` (or `diagnostic-checked` for coldboot-check).
+No production `measured` or `native-verified` receipt is created by
+this outer path. The ordinary inner measurement remains reusable evidence
+but cannot by itself authorize #311/#246. Native encrypted association
+and sustained bidirectional traffic are still required; no physical
+positive run yet. The diagnostic does not establish production recovery.
+
+Restore by the independently witnessed whole-board cold power procedure,
+not ordinary software reboot. Verify the original stock contents and
+physical management/AP, with a boot ID different from both the original
+stock and the diagnostic:
+
+```sh
+scripts/physical-wireless/wave7-cold-boot.sh restored \
+    "$CAMPAIGN" "$WORKER" "$LEASE" "$OUT/stock" "$OUT/unexposed" \
+    "$RESTORE_POWER_EVIDENCE" "$OUT/restored"
+# Only after independent power-loss evidence AND successful stock verification:
+"$CAMPAIGN" hardware-unhold "$WORKER" "$LEASE" "Cold-power witness and restored stock: $OUT/restored/restoration.sha256" Wave7
+"$CAMPAIGN" hardware-release "$WORKER" "$LEASE"
+```
+
+This reuses the exact #400 stock restoration comparison inside the
+`stock/` subreceipt. The outer `diagnostic-restored` receipt seals the
+external restoration power evidence, both boot identities, original
+stock and diagnostic receipt hashes and original active recovery hold.
+It does not itself clear that hold. If no diagnostic boot was observed,
+use `none` only for that missing observation; it is not evidence that
+no DMA was exposed. Stock identity equality does not by itself prove
+supply loss. The physical operator must independently verify the
+external evidence before clearing the hold.
+
+## Implementation and evidence, 2026-12-10
+
+The observer and explicit one-shot start transaction are implemented; candidate-specific positive observations,
+actual diagnostic image/startup and independently witnessed cold power
+transition remain outstanding. #355 and #272 are implementing those
+candidate pieces. No native driver was loaded and no radio configuration,
+boot or firmware was changed by this checkpoint.
+
+Real read-only stock negative under lease.HRZ9TqwV, 13:15 Warsaw:
+original boot b916552d-0815-4b7b-b39b-0a49020f2117; kernel 6.18.64,
+wired lan, original two-link AP and stock ath12k bound on both physical
+nodes. The actual three remoteproc DT nodes were
+/soc@0/remoteproc@d100000, /remoteproc-pd1, /remoteproc-pd2, with
+expected root/AHB/PCIe compatible strings. The actual BusyBox ash
+remote observer rejected the bound stock radio as unexposed. The stock
+snapshot completed, and the lease was released immediately.
+
+Evidence under
+`/home/jan/build/wireless-redox/quality/issue-campaign-20261205/build/wr-coldboot-coordinator-1210/stock-negative.3smbsaoq`:
+topology.txt SHA256 f7e346dc6018d6ed8e52cc0256b37d6fe2a2c3de11603c156b4d37bf530512d3,
+negative.stderr e25cdef9fd02210fc3ced6bf9bb3dfa48689749a870f6989519dfd5daf52daa3,
+stock/stock.txt ce32865d8b3f401ab9ca63af7c2e6f7391eb55b11a751370d732b45e6e243f13.
+
+Actual generic ELF note extraction tested against the existing rebuilt
+production normal ARM64 kernel and actual cmac.ko; these are not a
+diagnostic image. All original input hashes were unchanged. The actual
+84-byte allocated kernel note SHA256 is
+e7be6e14d70eddc6e0e9a417f0222867fbb9f107212b9a89eba658af218b5dfd;
+36-byte module note
+dcf053b02b4a42a1a512dac42c4297001f4a5c1e700706a9d65ba70163d584fc.
+Existing stripped-note negative tests pass on the same inputs.
+Evidence actual-note-test.Q72bIWt8 in the same worker build directory.
+
+Hosted checks pass: actual config policy rejects enabled unload,
+watchdog, crash/reboot, dynamic OF and missing config access; command
+line rejects conflicting and missing diagnostic keys; sealed payload
+tampering, changed physical module/wiphy owner, exposed unbind,
+incorrect remoteproc state and unrelated UserPD topology are rejected.
+Existing Wave7 smoke, Wave7 native identity and Wyse native identity
+self-tests pass; full ShellCheck passes. These are harness fixtures,
+not positive diagnostic hardware acceptance.
+
+The diagnostic traffic join subsequently passed its sealed running
+receipt negative cases (production status, unexposed phase, modified
+payload), both directions of lease-class rejection, the existing
+Wave7/Wyse owner fixtures and shared actual bidirectional loopback
+lifecycle/security/counter tests. The same shared measurement is used;
+no separate throughput engine or synthetic production boot receipt.
+
+## UART-free network boot and stock fallback investigation
+
+The operator can provide independently witnessed physical cold power
+cycling. UART is not inherently required if the original U-Boot network
+boot and NAND fallback are qualified. No persistent environment change
+or power transition has yet been performed. The exact negative
+missing-file trial must precede any positive diagnostic boot.
+
+### Exact live bootloader and environment
+
+Read-only capture under scheduler lease.5ieoTIoD, stock boot
+b916552d-0815-4b7b-b39b-0a49020f2117:
+
+- Both APPSBL copies (mtd14 and mtd15) SHA256
+  dd53893371e7641296a2dc4868ac32074687d4be614835f08691b8be076cc937.
+- Both bootconfig copies SHA256
+  021ebe92d0e77855b14f11952f3a15e587e66da5e3ba7e41c4b75ba2f1b0024e.
+- mtd13 is 512 KiB, erase size 128 KiB, exact fw_env.config
+  `/dev/mtd13 0x0 0x40000 0x20000 0x2`.
+- Complete raw environment SHA256
+  72d3b3741cfc1b6fa9615f2806840a196acf108046cb202187b68ff862ec9641.
+  First 256 KiB stores little-endian IEEE CRC32 0x9bf91ecd over
+  bytes [4,0x40000); remaining 256 KiB all FF. Zero bad blocks and ECC
+  failures, seven corrected bits. All 22 decoded variables match
+  fw_printenv. This is a **single-copy** environment, not an atomic
+  redundant update.
+- Original bootcmd=bootipq, bootfail=0, ipaddr=192.168.10.10,
+  serverip=192.168.10.1, netmask=255.255.255.0,
+  fdt_high=0x48500000. Preserve all unrelated variables exactly.
+- The coordinator matched live APPSBL to the archived exact image:
+  default env at 0x4a497280 contains bootcmd=bootipq, and the warning
+  path FUN_4a4614ac imports defaults. Recovered command descriptors:
+  setenv 0x4a4a8b00, tftpboot 0x4a4a8ba0, bootm 0x4a4a8678,
+  bootipq 0x4a4a8664. Hush reserved-word table at 0x4a4a3790.
+  FUN_4a4911cc implements netretry=no -> no restart;
+  FUN_4a49115c uses tftptimeout and tftptimeoutcountmax (minimum
+  timeout 1000 ms); FUN_4a457b68 only automatically boots for
+  autostart=yes. Exact-image evidence on Acer:
+  /home/jan/analysis/wave7-uboot-network-20261210.
+  FUN_4a456eb0 recognizes && (connector 2) and semicolon (connector
+  1); FUN_4a4569d0 implements short-circuit behavior. FUN_4a456940
+  copies the running command to allocated storage, allowing its own
+  bootcmd variable to be restored in RAM. FUN_4a453238 increments
+  bootfail and dispatches the normal env save before bootipq.
+  The default recovery path is static evidence, not proof of an
+  atomic write or a successful physical boot following CRC failure.
+
+### Offline and read-only harness
+
+`wave7-bootenv.sh capture` takes the exact current bootloader/env
+identity, checks the live partition layout and NAND health, binds raw
+bytes to the device hash and the complete printed variable set, and
+requires a stable boot and unchanged partition hashes throughout.
+Use a fresh capture under #404 lease before arming:
+
+```sh
+scripts/physical-wireless/wave7-bootenv.sh capture \
+    "$CAMPAIGN" "$WORKER" "$LEASE" "$OUT/original-env"
+scripts/physical-wireless/wave7-bootenv.sh network-plan \
+    "$OUT/original-env/appsblenv.bin" "$OUT/original-env/fw_printenv.txt" \
+    "$ACTIVE_PORT" "$OUT/network-plan"
+```
+
+Choose ACTIVE_PORT from verified physical cable attachment (0 = switch,
+1 = direct QCA8081); it is restored or deleted before stock fallback.
+
+The plan seals the original raw bytes, exact original and candidate
+variable sets, trial and inverse fw_setenv batch scripts. The network
+plan changes only bootcmd persistently. It conditionally applies
+volatile network settings and a single bounded TFTP attempt, calls
+bootm only on TFTP success, restores the original volatile values
+(including transfer bookkeeping), and reaches bootipq if the setup,
+TFTP, or bootm returns. Direct host link: Asus enp4s0f4u2u4 at
+192.168.76.2/24, Wave7 192.168.76.1. Dedicated TFTP root:
+ /home/jan/firmware/wave7/tftp/coldboot-404; exact requested file
+wave7-native-coldboot-404.itb. No diagnostic file has been staged.
+Do not persist global network settings or explicitly save volatile
+changes. The exact Hush command-list lifetime and original bootfail
+save dispatch have been recovered. Before calling bootipq, restore
+bootcmd=bootipq in RAM along with all original network variables.
+The physical negative control must prove automatic persistence of
+the original complete environment. If bootm transfers control,
+bootcmd remains armed for later cold restoration with TFTP disabled.
+
+Hosted behavior tests cover setup failure, missing file, returning
+bootm, successful transfer, original variable restoration and invalid
+environment CRC/geometry/duplicates, unexpected variables and modified
+plan receipts. The actual Wave7 fw_setenv/printenv binaries were
+tested under lease.RdabPShk using a regular-file copy and explicit
+alternate config and lock (not /dev/mtd13). Both trial and inverse
+scripts matched complete CRC-qualified variable sets. The regular-file
+backend truncates to 256 KiB; the known erased half was appended
+**only to simulated partition fixtures** for the offline parser.
+The actual NAND environment before and after the fixture was byte-
+identical to the original capture. The fixture proves userspace batch
+semantics, not actual NAND write atomicity or U-Boot execution.
+Both leases were released. Detailed binary evidence is in the
+worker build directory bootloader-readonly.
+
+### Physical negative control (pending)
+
+Coordinate exact command-list short-circuit semantics and explicit
+operator handoff with the coordinator. Do not interrupt #354's current
+hardware lease. Once the device is available, take a fresh stock and
+environment snapshot, establish the persistent #404 recovery hold and
+verify the complete trial plan. A root TFTP-only server on the dedicated
+wired address must serve the **empty** root, with no DNS or DHCP
+service and no diagnostic file. Capture actual U-Boot ARP/RRQ and
+missing-file error on the direct interface. Confirm root and packet
+capture readiness before any environment write.
+
+Only under the supervised handoff, apply the exact sealed
+trial.setenv using the actual stock fw_setenv batch tool, capture and
+verify all resulting variables and CRC against the trial plan before
+requesting physical power. No writes by the offline harness. Do not
+power-cycle mid-write. If the readback fails, restore while original
+stock SSH is still available; do not proceed. The original bootcmd
+must be the only persistent delta.
+
+After the independent cold power cycle, require the missing-file
+packet trace, a changed stock boot ID, original stock identity and
+bootfail=0. Capture the full environment again and verify the
+original complete variable set. A still-armed bootcmd means the
+automatic fallback has not qualified; restore the original bootcmd
+using the sealed inverse batch script from working stock, read back
+and investigate rather than crediting the negative control.
+The trial check is performed before power; the restored check after:
+
+```sh
+scripts/physical-wireless/wave7-bootenv.sh verify trial \
+    "$AFTER_ARM/appsblenv.bin" "$AFTER_ARM/fw_printenv.txt" "$OUT/network-plan"
+scripts/physical-wireless/wave7-bootenv.sh verify restored \
+    "$AFTER_RESTORE/appsblenv.bin" "$AFTER_RESTORE/fw_printenv.txt" "$OUT/network-plan"
+```
+
+Stop the temporary server/capture. Record the arm and restored
+observation timestamps as absolute ISO-8601 values. Verify the closed
+capture independently:
+
+```sh
+scripts/physical-wireless/wave7-bootenv.sh negative-trace \
+    "$OUT/network.pcapng" "$OUT/armed-at" "$OUT/restored-at" \
+    "$OUT/network-plan" >"$OUT/negative-trace.txt"
+```
+
+The packet check requires an RRQ for the exact missing filename from
+an original board Ethernet identity to the dedicated host's UDP/69,
+and a subsequent file-not-found response to the same client MAC and
+UDP port. It rejects unrelated requests/replies, data transfers,
+truncated frames and incomplete exchanges. It seals capture and plan
+hashes and the time interval. No packet proof implies stock restoration:
+the independently witnessed cold cycle, changed boot ID, original stock
+identity, and restored environment are all still required. Clear the
+recovery hold only with the actual external power and stock restoration
+evidence. A boot
+without the observed TFTP request/error does not establish this
+network fallback. If any unexpected env side effects occur, preserve
+the capture and determine their source before proceeding. No native
+DMA is exposed during the negative control.
+
+### Positive diagnostic FIT memory gate
+
+Before serving any exact emitted #272 artifact, independently verify
+the actual FIT, linked flat ARM64 Image, root, DT and config through
+#272's complete verifier; then run:
+
+```sh
+scripts/physical-wireless/wave7-bootenv.sh fit-layout "$RAM_FIT" "$FLAT_RAM_KERNEL"
+```
+
+The layout gate checks exact default FIT kernel/DT references, ARM64
+kernel type and load/entry 0x41000000, ARM64 Image magic and header
+image_size. Both actual flat byte extent and declared in-memory extent
+must end at or below 0x44000000 (48 MiB from load); the complete FIT
+at 0x44000000 must end below 0x48400000 (strictly less than 68 MiB).
+This leaves margin below fdt_high and the observed reserved range.
+The same layout gate runs automatically during diagnostic `prepare`;
+its output is sealed with the observation pins, with exact FIT and
+flat kernel hashes correlated. A prepared receipt cannot omit or
+substitute that layout result.
+Do not move addresses or bypass the gate if the actual diagnostic
+image exceeds the window: qualify a new staging range against exact
+bootloader and physical memory evidence. A missing-file negative
+control has no payload extent and does not qualify positive loading.
+After any native exposure, disable the diagnostic TFTP path before
+independently witnessed whole-board cold restoration. Never warm boot
+from retained DMA ownership.
+
+### 2026-12-10 physical stock fallback and exact Ethernet selector
+
+The first cold missing-file trial restored stock with changed boot ID
+b916552d-0815-4b7b-b39b-0a49020f2117 -> 9d44b760-9399-4181-959f-5fc3b7a3cc37.
+The full 512 KiB original environment was restored byte-for-byte, SHA256
+72d3b3741cfc1b6fa9615f2806840a196acf108046cb202187b68ff862ec9641.
+The packet trace (SHA256
+3d56b81eb12839bd90ffaa5f66f381cba70a3b70a12e861af4ef4bec27436ba1)
+contained 667 frames, zero capture drops and zero TFTP requests.
+Stock recovery is physically proven; TFTP is not.
+
+Exact APPSBL SHA256 dd53893371e7641296a2dc4868ac32074687d4be614835f08691b8be076cc937
+matches both live copies. Its gzip member at file offset 0x699d0
+decodes five FDTs (27344 bytes, SHA256
+34afeab63f484863137cf452b831b402eda7c9d28c8b9b24ec1438c08b347f25).
+At 0x4a489904 the selector reads SMEM board identity via 0x4a450da4,
+then translates it via 0x4a455170. The explicit mapping
+0x08060007 -> 0x08060004 selects the mi04.1 FDT at decoded offset
+0x2dc0 (SHA256 30034b22c247c1a6d5c39fe1cef680cd74802543e91655a7fb6c2126c7aa89fa).
+Its two PHYs match the Linux board descriptions:
+
+| U-Boot active_port | MDIO | PHY type | Connection |
+| --- | --- | --- | --- |
+| 0 | 0x1d | 8 | RTL8367S switch |
+| 1 | 0x18 | 2 | QCA8081 direct port |
+
+FUN_4a47259c registers one eth0; its Thumb init callback 0x4a4716e5
+reads active_port at 0x4a471714, accepts 0/1 and uses -1 when absent.
+At 0x4a471762-0x4a471772 it disables the nonselected PHY.
+ethact/ethprime are not physical selectors. Verify actual cable via
+stock bridge FDB before selecting a port. The next negative control
+explicitly selects that port in volatile environment only, preserving
+the proven stock fallback; it must still demonstrate the RRQ and
+missing-file reply. Static port mapping does not prove carrier.
+
+Evidence: Asus /home/jan/analysis/wave7-uboot-port-404-20261210.
+Physical trial: coordinator-negative-1519 under the original worker
+build directory. The #272 exact FIT passed offline admission, SHA256
+292f92dfc58cb78456608a2a9eadc69ad0050e52e20c2f90f8c17b98da7cd267,
+17367040 bytes; load/entry 0x41000000, kernel end 0x42af0000.
+Coordinator sealed observation pins at coordinator-fit-pins-1551.
+Do not serve this artifact until the independent negative network
+control succeeds.
+
+### Qualified UART-free NAND staging and recovery (2026-12-10)
+
+Explicit volatile active_port=1 (direct 2.5G PHY) and active_port=0
+(switch game port, 1G link) negative trials both restored the original
+environment and stock AP, but neither captured any TFTP request.
+Consequently the network negative-control requirement remains unmet
+and the following independently qualified NAND path replaces TFTP
+for this board. It does not claim that bootloader Ethernet works.
+
+The owner authorized temporary writes to the otherwise unused acerdata
+partition. The exact live partition, not just its historical backup,
+was verified before the first write:
+
+- mtd26, acerdata, physical offset 0x10340000, 265027584 bytes,
+  131072-byte eraseblocks, 2048-byte NAND pages.
+- Neither UBI nor any mounted filesystem owns mtd26. Both original
+  OS slots and the bootloader partitions remain outside the staging
+  area. The complete partition read matched the all-erased factory
+  backup SHA256
+  258d5a30be59639a2a3bf46ce538ede57d1c6b781ce62daed789ceda91384da6.
+- Zero bad blocks and uncorrectable ECC errors. Recheck the live
+  geometry, ownership, boot environment and complete erased hash
+  under an exclusive lease before each new staging operation.
+
+The actual admitted FIT was 17367040 bytes (133 eraseblocks), SHA256
+292f92dfc58cb78456608a2a9eadc69ad0050e52e20c2f90f8c17b98da7cd267.
+Use the sealed observation pins from the complete package/DT/FIT
+verifier, and generate a new plan for each artifact:
+
+```sh
+scripts/physical-wireless/wave7-bootenv.sh nand-plan \
+    "$ORIGINAL/appsblenv.bin" "$ORIGINAL/fw_printenv.txt" \
+    "$RAM_FIT" "$PINS" "$OUT/nand-plan"
+```
+
+The plan seals the original/trial environment, artifact hash, exact
+length, CRC32, bounded erase count and expected complete staged
+partition hash (FIT followed by the erased tail). The original
+APPSBL's registered commands and exact handlers were recovered:
+nand 0x4a45e225, saveenv 0x4a460abd, crc32 0x4a45c029,
+itest 0x4a45bc81. The CRC writer at 0x4a48e6b0 stores network
+byte order; itest.l reads a native little-endian word. The
+generated command restores and persists bootcmd=bootipq **before**
+reading the exact FIT and checksumming it. A sentinel preinitializes
+the checksum output word to the complement of the expected value.
+Failure of any step prevents bootm; a returning bootm falls back
+to stock. The first successful boot physically exercises this path.
+
+With an issue-owned persistent recovery hold already in place,
+the exact verified image was streamed into a temporary RAM file,
+hash-checked there, and written to the still-erased acerdata using
+stock mtd -n write (no prior erase, offset zero). The entire staged
+partition SHA256 matched
+6f8b49abf35fbadd9442e5cafd311d701fb9e9cd125b3be48b57fa7aea0eea6d.
+Only after readback and health verification was the planned
+environment applied and captured. Never use mtd erase on the
+whole partition or modify either OS slot.
+
+The operator cold-cycled the board; new diagnostic boot
+f1be93f2-f8b3-43d3-9bb3-e5f8d8d9c258 was reachable on the direct
+2.5G port. The exact linked kernel note, module, config, payload,
+DT and preflight marker passed runtime checks. The immutable
+diagnostic image did not initially enforce the full live policy:
+default OpenWrt sysctl set panic=3 and sysfs remained writable.
+Before any radio exposure, all three processors were independently
+confirmed offline and the operator-supervised coordinator set
+/proc/sys/kernel/panic to 0 and remounted sysfs read-only. Full
+unexposed admission then passed. This is a runtime correction of a
+packaging defect, not qualification of automatic enforcement; #272
+must fix the image for future boots.
+
+The first one-shot module insertion reached both original platform
+probes, which returned -ETIMEDOUT at uptime 381.915893 and 443.355842.
+The module remained Live, no wiphy appeared and all three remote
+processors remained offline. No retry or warm reboot was performed.
+The exact source b422395b requests optional firmware-2.bin via
+firmware_request_nowarn, while both admitted firmware directories
+lack that file and the exact kernel enables forced userspace firmware
+fallback. Its 60-second timeout is consistent with the physical
+failures. #355 owns direct firmware loading and stage-specific
+diagnostics; physical confirmation still requires a new admitted
+artifact and independent cold boot.
+
+The second operator cold cycle booted stock
+8f9239ba-03c9-42f5-bebc-9d798beebadd. Exact stock AP identity,
+original strict SSH host key and complete 512 KiB APPSBLENV hash
+matched the pretrial state. The original bootcmd was restored
+automatically, without another env write from Linux. The temporary
+staging area was cleaned with the existing target ARM64 flash_erase
+tool, exact offset zero and count 133, after revalidating the staged
+partition and stock identity. The entire partition returned to its
+original erased hash; zero bad blocks or uncorrectable ECC errors,
+one corrected bit on final readback. The transient diagnostic SSH
+key was removed from the dedicated trust file and strict stock
+SSH was verified again. Only then was the hold cleared and the
+hardware lease released.
+
+Evidence directory on Asus:
+`/home/jan/build/wireless-redox/quality/issue-campaign-20261205/build/wr-coldboot-coordinator-1708/nand-stage-1739`.
+Sealed original/staged hashes, NAND plan, armed and restored env,
+operator witnesses, corrected unexposed receipt, native dmesg and
+state, restoration receipt and cleanup receipt are retained there.
+The physical result is recorded in #404
+(https://github.com/codeandsolder/wireless-redox/issues/404#issuecomment-7594131013).
+The UART-free boot and stock recovery are qualified; native startup
+and physical radio traffic are not.
+
+### Reusable NAND staging, arming and cleanup
+
+The physically proven operations above are now integrated into the
+existing supervised harness. These are explicit mutations, not
+observations. The operator must first establish the canonical #404
+lease and issue-owned persistent recovery hold and authorize the
+temporary use of the original erased acerdata staging region.
+
+After #272 admits the new candidate and the diagnostic prepare
+receipt is sealed, retain the exact ARM64 flash_erase binary used in
+the successful physical recovery (SHA256
+3960efd691a0018558874a9bd45babc8ab6bbad47374a889a010326a4e152e28).
+The staging receipt keeps a small sealed copy of this essential
+recovery tool so a later build cleanup cannot remove the recovery path.
+
+A separate read-only readiness observation can be taken before the
+operator is available, without creating a persistent recovery hold:
+
+```sh
+scripts/physical-wireless/wave7-cold-boot.sh nand-preflight \
+    "$CAMPAIGN" "$WORKER" "$LEASE" "$PINS" "$RAM_FIT" \
+    "$FLASH_ERASE" "$OUT/preflight"
+```
+
+This shares the stock, bootloader capture, exact FIT plan and remote
+NAND guard with staging, but exits after the complete original erased
+partition hash and final health check. It requires the canonical #404
+lease and produces only `nand-preflight` and `preflight.sha256` evidence,
+not a staged receipt or mutation authorization. It never writes NAND,
+changes the environment, creates a hold, reboots or exposes DMA. A later
+stage must independently repeat all fresh checks under the recovery hold.
+The arm readback and preflight share strict read-only result validation,
+including rejection of early completion and any mutation marker.
+
+```sh
+scripts/physical-wireless/wave7-cold-boot.sh nand-stage \
+    "$CAMPAIGN" "$WORKER" "$LEASE" "$PINS" "$RAM_FIT" \
+    "$FLASH_ERASE" "$OUT/stage"
+scripts/physical-wireless/wave7-cold-boot.sh nand-arm \
+    "$CAMPAIGN" "$WORKER" "$LEASE" "$OUT/stage" "$OUT/arm"
+```
+
+Stage creates a fresh exact stock snapshot, complete bootloader
+capture and new sealed NAND plan before any write. The full partition
+must match its original erased hash, with the original boot and env,
+exact geometry, unique acerdata MTD name, no UBI attachment/mount,
+and no bad blocks or uncorrectable ECC errors. It writes the exact
+hash-checked FIT with stock mtd -n and independently reads the entire
+partition back. A successful stage is not armed. Arm repeats the
+same stock and staged partition admission, writes only the exact
+planned environment and independently captures and verifies the
+complete raw environment before writing the armed timestamp. Neither
+command reboots the board. Only a complete nand-armed receipt permits
+requesting the operator's physical cold cycle. If a transport or outer
+supervisor interruption occurred after the arm mutation marker, do not
+write the same environment again. Use the independent read-only path:
+
+```sh
+scripts/physical-wireless/wave7-cold-boot.sh nand-arm-verify \
+    "$CAMPAIGN" "$WORKER" "$LEASE" "$OUT/stage" "$OUT/arm" "$OUT/arm-verified"
+```
+
+This requires the complete sealed original stage and the exact prewrite
+staged partition hash preceding one mutation marker in the interrupted
+arm. It verifies the original stock boot, captures and fully decodes the
+actual trial environment, hashes the complete staged partition, and
+rechecks that the raw environment and boot are unchanged. Neither the
+environment nor NAND is written. Its distinct nand-arm-verified status
+and arm-verification.sha256 receipt qualify the same next cold-cycle
+decision without reconstructing a successful mutation receipt. Tests
+exercise the actual remote program, wrong raw environment, wrong staged
+image, ambiguous/early/duplicate mutation markers, and the original
+historical second-trial interrupted arm receipt offline.
+
+Use the stage's stock snapshot for the existing observation and
+one-shot start transaction. If a separate diagnostic SSH key is
+needed, retain the original stock trust file, pin the observed
+diagnostic key only for this held physical board, and restore the
+original trust after recovery. Obtain the actual external whole-board
+cold-power witness before exposure and before restoration.
+
+```sh
+scripts/physical-wireless/wave7-cold-boot.sh restored \
+    "$CAMPAIGN" "$WORKER" "$LEASE" "$OUT/stage/stock" \
+    "$OUT/unexposed" "$RESTORATION_POWER_EVIDENCE" "$OUT/restored"
+scripts/physical-wireless/wave7-cold-boot.sh nand-cleanup \
+    "$CAMPAIGN" "$WORKER" "$LEASE" "$OUT/stage" "$OUT/restored" \
+    "$OUT/cleanup"
+```
+
+Cleanup requires the exact cold-restored stock receipt, same
+persistent hold, new stock boot ID, original raw environment,
+geometry and stored erase tool. It erases only the original bounded
+staging blocks and verifies the entire erased partition. An already
+erased partition is verified without another erase; interrupted
+staging or erasure may resume only with the original sealed admission
+and observed erased preimage before mutation, plus the independently
+verified erased tail beyond the original staging region. An altered
+tail, changed environment, unqualified tool, or missing evidence
+leaves the hold intact. A corrected ECC bit is recorded rather than
+treated as a reason to repeat an erase; uncorrectable errors and bad
+blocks fail. The cleanup receipt does not itself clear the hold.
+Before releasing the hold, independently verify the full nested
+restoration chain against the active hold:
+
+```sh
+scripts/physical-wireless/wave7-cold-boot.sh nand-release-check \
+    "$LEASE" "$OUT/stage" "$OUT/restored" "$OUT/cleanup"
+```
+
+The check is offline: it verifies the stage admission and preimage,
+cold stock identity, original raw environment and its nested capture
+seal, exact restoration binding, the qualified erase tool, and the
+ordered NAND preimage/mutation/postimage/completion evidence with
+zero bad blocks and uncorrectable ECC errors. It neither contacts the
+board nor clears the hold. The original live cleanup also performs
+the same chain validation before emitting nand-restored. Restore
+the original stock SSH trust and verify it independently before the
+operator clears the hold. The actual second-trial cleanup receipt
+passed the new offline verifier; altered operation output, altered
+raw environment, a different restoration digest even with a recomputed
+outer seal, and uncorrectable ECC evidence even with recomputed seals
+were all rejected. No hardware was touched in these tests.
+
+All three operations have been exercised through the actual shell
+program against ordinary-file simulated NAND, including SSH command
+quoting, exact pre/post hash, wrong boot/geometry, attached or mounted
+partition, changed tail/input, repeated stage, refusal to erase an
+armed target, resumed partial erase and already-erased recovery.
+The historical actual FIT/environment independently regenerated the
+same original boot command and complete staged hash and passed the
+new receipt admission. These fixtures qualify the harness logic,
+not a second physical trial. The new reusable commands must still
+be exercised on the next admitted diagnostic image.
+
+For the corrected automatic boot-policy image, the diagnostic payload
+manifest also binds the exact non-symlink 99-wave7-coldboot.conf bytes
+(kernel.panic=0) and the literal relative S99wave7-firstboot-failsafe
+enablement link. New preparation rejects the earlier uncorrected image;
+its historical receipts remain preserved. Live read-only admission still
+requires panic=0 and every sysfs mount read-only independently of those
+file identities. Missing, changed, substituted or differently targeted
+policy entries fail the manifest fixture.
+
+The actual stock board's read-only NAND admission was independently
+exercised again on 2026-12-10, using the reusable remote program's
+unmodified guard, complete partition read and health functions over
+the same leased SSH shell transport. Stock snapshot and complete
+bootloader capture passed; the full erased acerdata hash matched,
+with zero bad blocks, zero uncorrectable ECC errors and one corrected
+bit. No flash or environment mutation occurred. The lease was
+released. Evidence on Asus:
+`/home/jan/build/wireless-redox/quality/issue-campaign-20261205/build/wr-coldboot-coordinator-2015/stock-guard-2027`
+(sealed guard.stdout, guard.stderr and executed read-only program).
+This qualifies the actual stock admission/transport, not the yet
+unexercised reusable write or cleanup operation.
+
+### Second corrected diagnostic artifact (2026-12-10)
+
+The direct-loader correction a7ec8b6f and OpenWrt automatic policy
+f3b470d063 are linked into a separately admitted FIT (17367040 bytes,
+SHA256 70b9ca4b9873991ebf7fa6f0692e9de7a69e58d427a02044acded27bc6964424).
+The signed package, complete independent root replay and embedded
+initramfs/DT/ABI verification passed with the published read-only
+host regulatory verifier 96743e13a10f605c44cd55fd268c939a763976a0.
+The image source remains unchanged. Exact observation pins and
+physical handoff are under the coordinator admission
+wave7-coldboot-direct-20261210. Original artifact hashes are intact.
+
+The reusable NAND stage was physically exercised on the original
+stock boot 8f9239ba-03c9-42f5-bebc-9d798beebadd. Exact erased
+preimage, original environment and partition geometry passed;
+full staged partition hash
+c539d5faced4b77346d73c37fd797c6f0093684c22e586b982ee12842e549425
+matched the new plan. Zero bad blocks and uncorrectable ECC,
+one corrected bit. The combined 240-second external command
+budget expired during the subsequent arm's final partition
+readback, after the mutation marker. Do not retry the arm:
+the independent complete environment capture verified the
+exact planned trial and the original boot identity. Complete
+the separate read-only partition check and seal its recovery
+receipt before permitting the operator cold cycle. Use
+separate adequately bounded stage and arm executions next
+time; the whole partition reads dominate their wall time.
+
+### Second corrected trial result and restoration
+
+The independently read-back arm and sealed staged NAND were correct.
+The 2026-12-10 second diagnostic cold boot (boot ID
+6ccd69b6-c7a5-482b-b24f-a17fb1cc99d7) reached wired management and
+loaded the original module. All three remote processors reached
+running, unlike the first attempt. The IRQ-context QRTR callback
+warned at __local_bh_enable_ip; device 1 then failed first HTC
+control ticket serial 1 (HTT service CONNECT response timeout).
+There were no successful native wiphys or associated data. The
+software publication alone does not establish CE consumption.
+
+The operator cold-restored stock (boot
+bc721f2a-fe3c-4afa-a074-4ab57ecacc0c) with the observed LEDs
+extinguished plus five seconds, retaining the wired management
+cable. The reusable cleanup verified the byte-identical original
+raw boot environment, original MLO links, automatic bootfail=0
+and entire erased acerdata partition SHA256
+258d5a30be59639a2a3bf46ce538ede57d1c6b781ce62daed789ceda91384da6.
+Zero bad blocks/uncorrectable ECC; final readback corrected_bits=5.
+Original SSH trust restored, receipt seal verified, recovery hold
+cleared and lease released. Evidence under
+build/wr-coldboot-coordinator-2231/direct-nand-2240
+in the campaign state. No new exposure until #355's corrected
+startup candidate and #272's exact FIT admission.
+
+### Boot-bound interrupt evidence for the next trial
+
+The one-shot harness now records raw /proc/interrupts and
+/proc/softirqs, bracketed by monotonic uptime and exact boot ID,
+immediately before insertion and after return (including failure).
+The independent read-only diagnostic records the same observation
+on the admitted boot. A successful receipt requires complete,
+unique before/after markers from that boot in order around the
+actual insertion. A missing or foreign observation never admits
+a start; a timeout or lockup retains the earlier snapshot, live
+log and original recovery hold. No automatic retry or hardware
+operation is added. Interrupt counts are service evidence, not
+descriptor consumption, firmware response or physical DMA fencing;
+#355's original mapped CE owner observations remain required.
+The real shell self-test covers complete/missing/foreign snapshots
+and retains the original NAND and supervised start rejection tests.
+
+The second physical restoration also qualified the shorter operator
+procedure (remove DC power, wait until the LEDs extinguish, then five
+additional seconds; reconnect with original direct Ethernet). The
+operator's physical witness and independently observed new stock boot
+remain required; this is not a measured discharge guarantee for every
+rail. On the second trial the original stock MLO links, original raw
+boot environment and complete original erased acerdata hash all
+returned. The reusable bounded 133-block cleanup passed on actual
+NAND, zero bad blocks and uncorrectable ECC, five corrected bits.
+Original SSH trust was restored and the hold and lease cleared.
+Use separate adequately bounded stage/arm/cleanup calls, rather than a
+combined transport budget that can expire during full readback.
+
+### Third corrected diagnostic FIT: actual read-only readiness (2026-12-11)
+
+Exact independently admitted diagnostic FIT SHA256
+`c92e5d8ae68261ce8e7e6b472facc423d62e19440ea74d3b7242121c037c3817`
+(OpenWrt 45d60d4cca354a781f4c04d7852121358d1ee74d, wireless
+ d51cc1e632dbdbd959db7b70e1e461ca3a94d11b). All four final linked artifact
+hashes match the #272 handoff. Fresh observation pins and exact NAND plan:
+17,367,040 bytes, CRC32 aa5a1165, 133 eraseblocks, expected full staged
+partition SHA256
+`f917a8c5b2ef805b46d73af85347878e62732b56525f961c86edeffb64f1148a`.
+
+New explicit read-only preflight (0401c193) passed both shell self-tests,
+including original stage/arm/cleanup fixtures, early completion rejection,
+foreign boot rejection and staged-partition rejection, and ShellCheck
+with source following. Actual leased board readback passed on original
+stock boot bc721f2a-fe3c-4afa-a074-4ab57ecacc0c. Complete original raw
+boot environment SHA256
+`72d3b3741cfc1b6fa9615f2806840a196acf108046cb202187b68ff862ec9641`,
+complete erased acerdata SHA256
+`258d5a30be59639a2a3bf46ce538ede57d1c6b781ce62daed789ceda91384da6`.
+Zero bad blocks, zero uncorrectable ECC errors, corrected_bits=5.
+Exact stock identity and bootloader capture, original erase tool, new
+plan and preflight evidence seals all verified. Durable evidence:
+`/home/jan/build/wireless-redox/quality/coordinator-20261205/admissions/wave7-coldboot-physical-preflight-20261211-0209`.
+
+No flash or environment mutation, hold creation, reboot or module
+insertion occurred. Lease released. The next physical trial requires an
+available operator for both cold transitions and an active #404 recovery
+hold; repeat fresh stage admission under that lease. This preflight is
+not a native startup or traffic acceptance receipt.
+
+### Fourth corrected diagnostic FIT: actual read-only readiness (04:12 CET)
+
+The independent #272 final admission passed for wireless 8078400f and
+OpenWrt 49b23401; exact FIT SHA256
+097507437b3636c5705ace81ab00cd4ba1904edd1b1727af4db301704a7919fe.
+All final linked artifact hashes verified before observation pin creation.
+Fresh leased read-only preflight passed on original stock boot
+9072ae65-b366-4ee6-b150-7f5b8d175176. Original two MLO links, raw boot
+environment SHA256 72d3b3741cfc1b6fa9615f2806840a196acf108046cb202187b68ff862ec9641
+and complete erased acerdata SHA256
+258d5a30be59639a2a3bf46ce538ede57d1c6b781ce62daed789ceda91384da6
+match. Zero bad blocks and uncorrectable ECC, corrected_bits=2.
+Exact offline NAND plan and evidence sealed, lease released.
+Evidence: coordinator-20261205/admissions/wave7-coldboot-fourth-preflight-20261211-0406/read-only-retry.
+The initial preflight invocation incorrectly nested hardware-run and was
+rejected before board observation; invoking the harness directly lets
+it acquire its original per-operation lock. No NAND/environment mutation,
+hold, reboot or module insertion occurred. An available operator is
+required for both cold transitions; repeat fresh stage admission under
+the original #404 hold. Physical startup and traffic remain untested.
+
+### Retained development session after fourth trial
+
+Fourth diagnostic boot 3e35f1d5 reproduced the RX monitor fault as
+Wire(Value(293)) in a 95-byte PPDU status record. The reference
+wifi7/dp_mon.c ends interpretation on HAL_DUMMY, HAL_RX_PPDU_END_STATUS_DONE
+and tag 0 without consuming their advertised value; the old parser
+incorrectly bounded that unused payload before recognizing the marker.
+e36b0750 corrects all terminal markers and the QCA5332/QCN6432 MRV
+header length (bit 25 selects the 9-bit length instead of 12-bit).
+Actual raw status bytes were not retained, so the 95-byte regression
+reconstructs the observed extent rather than claiming exact replay.
+166 focused tests, actual linked admitted RAM-kernel module, 2870
+frames max2032 B, unchanged ABI. Stripped development module SHA256
+ea511eb87d9492ae02eceb94819e5827f36326af7200436791f42b9303a402c9;
+build-id note SHA256 e7f02ab3b7622079e6087920a3696d66e71b84931c827fecb9705d10dfc429b3.
+Evidence: fourth physical trial/dev-parser-e36b0750.
+
+Keep the original #404 hold and staged FIT for the development
+session. Re-arm only the original sealed one-shot boot command
+after verifying the current environment and check planned env once
+after write. No restaging or partition erasure. The U-Boot command
+itself verifies staged FIT CRC. After operator's cold power cycle,
+upload the exact new module to /tmp/wave7-development/<sha256>.ko;
+invoke coldboot-dev-start with previous/current boot IDs, original
+kernel release/note and new module hash/note under hardware-run.
+The original firmware/offline/one-shot admission guard is reused,
+the immutable package module is not replaced, and one explicit
+insmod loads the new module. Development results are not a formal
+image qualification. Keep wired control, original DMA/IRQ/firmware
+owners and hold across attempts; no unload, warm restart or stock
+restoration until the session ends. First rearm passed at 04:42 CET.
+
+### First retained development boot: native PHY discovery succeeds
+
+2026-12-11 04:45 CET: operator cold-cycled the original staged FIT.
+New boot 9d6abf84-9d58-4b1c-8e5e-1348ebd0036e, three remoteprocs
+initially offline. Uploaded the corrected e36b0750 module to tmpfs;
+exact digest verified, one insertion, loaded module note matched.
+COLD_BOOT_DEVELOPMENT_START_PASS, rc=0. Both original platform
+devices now have native PHYs (phy0 IPQ5332, phy1 QCN6432); all three
+remoteprocs running. Between uptime 61.30 and 79.63 seconds native
+DP IRQ 74 advanced 30->77 and IRQ 109 advanced 3789->8246.
+No recurrence of marker-293 fault, epoch retention, Oops or BUG in
+captured logs. Actual positive discovery result, not production
+recovery or AP/association/traffic qualification. Current diagnostic
+frontend remains discovery-only. Leave this boot running, retain
+#404 hold and wired management; no needless stock transition.
+Evidence in dev-parser-e36b0750/{initial.txt,upload.log,start.stdout,
+start.stderr,start.rc,running-observation.txt,running-later.txt,
+running-final.txt}. The original sealed FIT was reused unchanged.
