@@ -14,6 +14,7 @@ use core::num::{NonZeroU16, NonZeroU64};
 use crate::{
     cookie::{Cookie, DirectoryHandle},
     cookie_pool::{self, Identity, Layout, Pool, Storage},
+    peer::{LinkId, Registry},
     platform_lifecycle::{GroupDrained, Inventory, Quiesced},
     rx_owner::{self, PpeReaped},
     rx_route::{self, Group, Origin},
@@ -750,10 +751,111 @@ impl Port {
     }
 }
 
+/// Exact original peer-map and control revision selected for an AST
+/// override.
+///
+/// No numeric peer or AST supplied by a caller is trusted.
+/// The route authority additionally qualifies the VIF/bank and upper
+/// authorization policy under its existing serialization.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AstPeer {
+    port: Port,
+    link: LinkId,
+    revision: u64,
+    hardware: crate::htt::PeerHardware,
+}
+
+impl AstPeer {
+    /// Capture the associated, live link from the original registry.
+    /// # Errors
+    /// Stale or transitional peer, wrong VIF, absent AST or search slot.
+    pub fn capture(registry: &Registry<'_>, port: Port, link: LinkId) -> Result<Self, Error> {
+        let peer = registry.live_link(link).map_err(|_| Error::Identity)?;
+        if port.search.is_none()
+            || peer.spec.vif != port.vif
+            || peer.boot != port.vif.radio.boot
+            || !registry.associated(link).map_err(|_| Error::Identity)?
+        {
+            return Err(Error::Identity);
+        }
+        Ok(Self {
+            port,
+            link,
+            revision: registry.tx_revision(link).map_err(|_| Error::Identity)?,
+            hardware: peer.peer.hardware.ok_or(Error::Missing)?,
+        })
+    }
+
+    /// Revalidate at the actual register update after route drainage.
+    /// The original registry and upper policy exclusion must remain
+    /// held through the register write; a previous validation is stale.
+    #[must_use]
+    pub fn matches(self, registry: &Registry<'_>, port: Port) -> bool {
+        self.port == port && Self::capture(registry, port, self.link) == Ok(self)
+    }
+
+    /// Exact link incarnation for upper authorization checks.
+    #[must_use]
+    pub const fn link(self) -> LinkId {
+        self.link
+    }
+
+    /// Derive the register field after revalidation. The AST hash is
+    /// the low four bits of the original firmware hardware map.
+    /// # Errors
+    /// Invalid hardware encoding.
+    pub const fn value(self) -> Result<local_port::AstOverride, Error> {
+        local_port::AstOverride::new(
+            self.hardware.hardware_peer,
+            self.hardware.ast_hash.to_le_bytes()[0] & 15,
+        )
+    }
+}
+
+/// Requested search state, retained by the original port owner.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AstSelection {
+    /// Clear the override after draining both ingress directions.
+    Clear,
+    /// Install only if the original peer evidence remains current.
+    Peer(AstPeer),
+}
+
+/// Exact update incarnation; an older asynchronous poll cannot
+/// complete a subsequent update even on the same installed port.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AstTicket {
+    port: Port,
+    serial: NonZeroU64,
+}
+
+/// Result of a bounded AST progress pass.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AstProgress {
+    /// Original route still has pending DMA or callbacks.
+    Pending,
+    /// Requested register state is installed. Routes remain closed.
+    Applied,
+    /// The requested peer became ineligible; override cleared and
+    /// route remains closed until a new qualified update or detach.
+    Superseded,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PortPhase {
+    Installed(AstSelection),
+    Updating {
+        ticket: AstTicket,
+        selection: AstSelection,
+    },
+    Closed,
+    Detaching,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct PortState {
     port: Port,
-    draining: bool,
+    phase: PortPhase,
 }
 
 /// One caller-allocated local VP table slot. Allocation belongs to the
@@ -947,6 +1049,20 @@ pub trait Backend {
         &mut self,
         context: &mut Self::Context<'_>,
         port: Port,
+    ) -> Result<bool, Self::Error>;
+
+    /// Update the exact original AST search slot only after route drain.
+    /// Revalidate the retained peer against the live registry and upper
+    /// authorization while holding route exclusion through the write.
+    /// Return false if the peer is superseded; clear the override in
+    /// that case. Neither outcome may reopen either ingress direction.
+    /// # Errors
+    /// Access failed or the register state cannot be confirmed.
+    fn apply_ast(
+        &mut self,
+        context: &mut Self::Context<'_>,
+        port: Port,
+        selection: AstSelection,
     ) -> Result<bool, Self::Error>;
 
     /// Clear the local VP/search programming and release the external VP.
@@ -1412,14 +1528,14 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
         self.serial = serial.get();
         self.ports_mut()[usize::from(index)].0 = Some(PortState {
             port,
-            draining: true,
+            phase: PortPhase::Detaching,
         });
         let word = profile.word(vif, ppe_vp, search)?;
         let result = self.backend()?.install_port(context, port, word);
         self.operation(result)?;
         self.ports_mut()[usize::from(index)].0 = Some(PortState {
             port,
-            draining: false,
+            phase: PortPhase::Installed(AstSelection::Clear),
         });
         Ok(port)
     }
@@ -1428,15 +1544,128 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
     /// peer/key admission must additionally authorize any forwarding.
     #[must_use = "check the exact port incarnation before use"]
     pub fn available(&self, port: Port) -> bool {
-        self.phase == Phase::Running
-            && self
-                .ports()
-                .get(usize::from(port.index))
-                .and_then(|slot| slot.0.as_ref())
-                .is_some_and(|state| state.port == port && !state.draining)
+        self.ast_selection(port).is_some()
+    }
+
+    /// Last successfully installed search state of this exact port.
+    /// Before reopening a peer route, the original authority must
+    /// compare this selection with its current registry/upper policy.
+    /// A closed, updating, faulted or stale port has no eligible state.
+    #[must_use]
+    pub fn ast_selection(&self, port: Port) -> Option<AstSelection> {
+        if self.phase != Phase::Running {
+            return None;
+        }
+        let state = self.ports().get(usize::from(port.index))?.0?;
+        match state.phase {
+            PortPhase::Installed(selection) if state.port == port => Some(selection),
+            _ => None,
+        }
+    }
+
+    /// Close admission and begin a retained AST update transaction.
+    /// An installed port is not available during the update. A previous
+    /// superseded update is already closed and can be replaced directly.
+    /// # Errors
+    /// Stale port/peer, absent search slot, concurrent update or failed closure.
+    pub fn begin_ast(
+        &mut self,
+        context: &mut B::Context<'_>,
+        port: Port,
+        selection: AstSelection,
+    ) -> Result<AstTicket, OperationError<B::Error>> {
+        if self.phase != Phase::Running {
+            return Err(Error::Phase.into());
+        }
+        if port.search.is_none()
+            || matches!(selection, AstSelection::Peer(peer) if peer.port != port)
+        {
+            return Err(Error::Identity.into());
+        }
+        let index = usize::from(port.index);
+        let state = self
+            .ports()
+            .get(index)
+            .and_then(|slot| slot.0)
+            .ok_or(Error::Identity)?;
+        if state.port != port {
+            return Err(Error::Identity.into());
+        }
+        if !matches!(state.phase, PortPhase::Installed(_) | PortPhase::Closed) {
+            return Err(Error::Phase.into());
+        }
+        let serial = self
+            .serial
+            .checked_add(1)
+            .and_then(NonZeroU64::new)
+            .ok_or(Error::Exhausted)?;
+        let ticket = AstTicket { port, serial };
+        self.serial = serial.get();
+        self.ports_mut()[index].0 = Some(PortState {
+            port,
+            phase: PortPhase::Updating { ticket, selection },
+        });
+        if matches!(state.phase, PortPhase::Installed(_)) {
+            let result = self.backend()?.disable_port(context, port);
+            self.operation(result)?;
+        }
+        Ok(ticket)
+    }
+
+    /// Poll the original route drain and apply its retained AST request.
+    /// The exact update ticket is consumed on success or supersession.
+    /// All route reopening remains with separate qualified admission.
+    /// # Errors
+    /// Stale ticket, invalid lifecycle or ambiguous drain/update.
+    pub fn poll_ast(
+        &mut self,
+        context: &mut B::Context<'_>,
+        ticket: AstTicket,
+    ) -> Result<AstProgress, OperationError<B::Error>> {
+        if self.phase != Phase::Running {
+            return Err(Error::Phase.into());
+        }
+        let port = ticket.port;
+        let index = usize::from(port.index);
+        let state = self
+            .ports()
+            .get(index)
+            .and_then(|slot| slot.0)
+            .ok_or(Error::Identity)?;
+        let PortPhase::Updating {
+            ticket: active,
+            selection,
+        } = state.phase
+        else {
+            return Err(Error::Identity.into());
+        };
+        if state.port != port || active != ticket {
+            return Err(Error::Identity.into());
+        }
+        let result = self.backend()?.port_drained(context, port);
+        if !self.operation(result)? {
+            return Ok(AstProgress::Pending);
+        }
+        let result = self.backend()?.apply_ast(context, port, selection);
+        let applied = self.operation(result)?;
+        self.ports_mut()[index].0 = Some(PortState {
+            port,
+            phase: if applied {
+                PortPhase::Installed(selection)
+            } else {
+                PortPhase::Closed
+            },
+        });
+        Ok(if applied {
+            AstProgress::Applied
+        } else {
+            AstProgress::Superseded
+        })
     }
 
     /// Close local admission before asking the platform to disable routes.
+    /// An in-progress AST update is cancelled, retaining its original
+    /// route fence and port allocation until detach completes.
     /// # Errors
     /// Stale port, wrong phase or ambiguous route disablement.
     pub fn detach(
@@ -1444,16 +1673,27 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
         context: &mut B::Context<'_>,
         port: Port,
     ) -> Result<(), OperationError<B::Error>> {
-        if !self.available(port) {
+        if self.phase != Phase::Running {
+            return Err(Error::Phase.into());
+        }
+        let index = usize::from(port.index);
+        let state = self
+            .ports()
+            .get(index)
+            .and_then(|slot| slot.0)
+            .ok_or(Error::Identity)?;
+        if state.port != port || state.phase == PortPhase::Detaching {
             return Err(Error::Identity.into());
         }
-        let entry = self.ports_mut()[usize::from(port.index)]
-            .0
-            .as_mut()
-            .ok_or(Error::Identity)?;
-        entry.draining = true;
-        let result = self.backend()?.disable_port(context, port);
-        self.operation(result)
+        self.ports_mut()[index].0 = Some(PortState {
+            port,
+            phase: PortPhase::Detaching,
+        });
+        if matches!(state.phase, PortPhase::Installed(_)) {
+            let result = self.backend()?.disable_port(context, port);
+            self.operation(result)?;
+        }
+        Ok(())
     }
 
     /// Poll a draining VP and release its local and external resources only
@@ -1474,7 +1714,7 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
             .get(index)
             .and_then(|slot| slot.0)
             .ok_or(Error::Identity)?;
-        if state.port != port || !state.draining {
+        if state.port != port || state.phase != PortPhase::Detaching {
             return Err(Error::Identity.into());
         }
         let result = self.backend()?.port_drained(context, port);

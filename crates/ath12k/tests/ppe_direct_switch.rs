@@ -9,9 +9,9 @@ use wireless_ath12k::{
     cookie::{ConversionPage, Directory},
     cookie_pool::{self, Layout, Slot},
     ppe_direct_switch::{
-        Backend, DrainMode, Error, InitialIndices, OperationError, Owner, Phase, Port, PortSlot,
-        PpeToTcl, Profile, RefillEntry, Ring, Rings, RouteMode, RouteRequest, TxBinding, TxBuffer,
-        TxPoll, TxPool, TxRecord, VP_COUNT,
+        AstPeer, AstProgress, AstSelection, Backend, DrainMode, Error, InitialIndices,
+        OperationError, Owner, Phase, Port, PortSlot, PpeToTcl, Profile, RefillEntry, Ring, Rings,
+        RouteMode, RouteRequest, TxBinding, TxBuffer, TxPoll, TxPool, TxRecord, VP_COUNT,
     },
     srng_hw::DmaRegion,
     transport::{BootIdentity, Radio, VifTarget},
@@ -598,6 +598,10 @@ enum Step {
     Install(Port, u32),
     Disable(Port),
     Drain(Port),
+    Ast(
+        Port,
+        Option<wireless_ath12k::ppe_direct_switch::local_port::AstOverride>,
+    ),
     Release(Port),
     Exchange,
     Poll,
@@ -617,6 +621,7 @@ enum Fault {
     Install,
     Disable,
     Drain,
+    Ast,
     Release,
     Exchange,
     Poll,
@@ -639,6 +644,7 @@ struct Trace {
     nonterminals: usize,
     rx_completions: VecDeque<[u8; 16]>,
     drained: bool,
+    ast_authorized: Option<AstPeer>,
     fenced: bool,
 }
 impl Default for Trace {
@@ -660,6 +666,7 @@ impl Default for Trace {
             nonterminals: 0,
             rx_completions: VecDeque::new(),
             drained: false,
+            ast_authorized: None,
             fenced: false,
         }
     }
@@ -737,6 +744,24 @@ impl Backend for Fake {
     fn port_drained(&mut self, (): &mut (), port: Port) -> Result<bool, Fault> {
         self.act(Step::Drain(port), Fault::Drain)?;
         Ok(self.trace.borrow().drained)
+    }
+    fn apply_ast(
+        &mut self,
+        (): &mut (),
+        port: Port,
+        selection: AstSelection,
+    ) -> Result<bool, Fault> {
+        let authorized = self.trace.borrow().ast_authorized;
+        let (value, applied) = match selection {
+            AstSelection::Clear => (None, true),
+            AstSelection::Peer(peer) if Some(peer) == authorized => {
+                (Some(peer.value().map_err(|_| Fault::Ast)?), true)
+            }
+            AstSelection::Peer(_) => (None, false),
+        };
+        assert!(self.trace.borrow().drained);
+        self.act(Step::Ast(port, value), Fault::Ast)?;
+        Ok(applied)
     }
     fn release_port(&mut self, (): &mut (), port: Port) -> Result<(), Fault> {
         self.act(Step::Release(port), Fault::Release)
@@ -952,6 +977,243 @@ fn allocation_exhaustion_detach_and_stale_vp_reuse() -> Result<(), String> {
     Ok(())
 }
 
+mod ast_updates {
+    use super::*;
+    use wireless_ath12k::{
+        htt::{PeerHardware, PeerMap},
+        peer::{
+            Generations, LinkId, LinkSlot, LinkSpec, MLD_COUNT, Registry, StationSlot, WireEvent,
+        },
+        platform_lifecycle::MAX_DEVICES,
+        wmi_assoc::{Association, MAX_BYTES},
+        wmi_peer::{self, Kind},
+    };
+
+    const HARDWARE: PeerHardware = PeerHardware {
+        ast_hash: 0x912b,
+        hardware_peer: 0x351,
+    };
+
+    fn with_registry(
+        test: impl FnOnce(&mut Registry<'_>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut generations = Generations::default();
+        let mut stations = [StationSlot::default(); 4];
+        let mut links = [LinkSlot::default(); 4];
+        let mut by_link = [None; 128];
+        let mut by_mld = [None; MLD_COUNT];
+        let mut boots = [None; MAX_DEVICES];
+        boots[0] = Some(BOOT);
+        let mut registry = check(Registry::new(
+            &mut generations,
+            boots,
+            128,
+            &mut stations,
+            &mut links,
+            &mut by_link,
+            &mut by_mld,
+        ))?;
+        test(&mut registry)
+    }
+
+    fn reserve_peer(
+        registry: &mut Registry<'_>,
+        target: VifTarget,
+        hardware: Option<PeerHardware>,
+        associate: bool,
+    ) -> Result<LinkId, String> {
+        let address = [2, 1, 2, 3, 4, target.vdev.to_le_bytes()[0]];
+        let owner = check(registry.reserve_single(LinkSpec {
+            device: 0,
+            pdev: 0,
+            hardware_link: 1,
+            logical_link: 0,
+            ieee_link: 0,
+            vif: target,
+            address,
+        }))?;
+        let link = owner.link();
+        let command = check(registry.prepare_create(link, Kind::Default, &mut [0; 36]))?;
+        check(registry.publication(command.ticket()))?.commit();
+        check(registry.map_link(
+            0,
+            BOOT,
+            PeerMap {
+                vdev: target.vdev.to_le_bytes()[0],
+                peer: u16::try_from(target.vdev).map_err(|_| "peer")?,
+                address,
+                hardware,
+            },
+        ))?;
+        if associate {
+            associate_peer(registry, target, link, address)?;
+        }
+        check(registry.activate(link))?;
+        Ok(link)
+    }
+
+    fn associate_peer(
+        registry: &mut Registry<'_>,
+        target: VifTarget,
+        link: LinkId,
+        address: [u8; 6],
+    ) -> Result<(), String> {
+        let command = check(registry.prepare_associate(
+            link,
+            &Association {
+                nss: 1,
+                new_assoc: true,
+                ..Association::default()
+            },
+            &mut [0; MAX_BYTES],
+        ))?;
+        check(registry.publication(command.ticket()))?.commit();
+        check(registry.receive(
+            BOOT,
+            WireEvent::Wmi(wmi_peer::Event::Associated(wmi_peer::Address {
+                vdev: target.vdev,
+                peer: address,
+            })),
+        ))?;
+        Ok(())
+    }
+
+    #[test]
+    fn exact_peer_revision_and_port_retained_across_drain() -> Result<(), String> {
+        with_registry(|registry| {
+            let (mut owner, trace) = fixture(NonZeroU64::MIN)?;
+            check(activate(&mut owner))?;
+            let port = check(owner.attach(&mut (), VIF, PROFILE))?;
+            let link = reserve_peer(registry, VIF, Some(HARDWARE), true)?;
+            let peer = check(AstPeer::capture(registry, port, link))?;
+            assert_eq!(peer.link(), link);
+            assert!(peer.matches(registry, port));
+            assert_eq!(
+                peer.value(),
+                wireless_ath12k::ppe_direct_switch::local_port::AstOverride::new(0x351, 11)
+            );
+            let other = check(owner.attach(&mut (), vif(8), PROFILE))?;
+            assert!(!peer.matches(registry, other));
+            assert_eq!(
+                AstPeer::capture(registry, other, link),
+                Err(Error::Identity)
+            );
+            let before = trace.borrow().events.len();
+            assert_eq!(
+                owner.begin_ast(&mut (), other, AstSelection::Peer(peer)),
+                Err(OperationError::Local(Error::Identity))
+            );
+            assert_eq!(trace.borrow().events.len(), before);
+
+            let first = check(owner.begin_ast(&mut (), port, AstSelection::Peer(peer)))?;
+            assert!(!owner.available(port));
+            assert!(owner.available(other));
+            assert_eq!(owner.ast_selection(port), None);
+            assert_eq!(trace.borrow().events.last(), Some(&Step::Disable(port)));
+            assert_eq!(check(owner.poll_ast(&mut (), first))?, AstProgress::Pending);
+            assert_eq!(trace.borrow().events.last(), Some(&Step::Drain(port)));
+            assert_eq!(
+                owner.begin_ast(&mut (), port, AstSelection::Clear),
+                Err(OperationError::Local(Error::Phase))
+            );
+            assert_eq!(
+                owner.poll_detach(&mut (), port),
+                Err(OperationError::Local(Error::Identity))
+            );
+            // A new control operation invalidates the previously captured
+            // revision, even if the numeric AST and peer map are unchanged.
+            associate_peer(registry, VIF, link, [2, 1, 2, 3, 4, 9])?;
+            assert!(!peer.matches(registry, port));
+            trace.borrow_mut().drained = true;
+            assert_eq!(
+                check(owner.poll_ast(&mut (), first))?,
+                AstProgress::Superseded
+            );
+            assert_eq!(trace.borrow().events.last(), Some(&Step::Ast(port, None)));
+            assert!(!owner.available(port));
+            assert_eq!(owner.ast_selection(port), None);
+            let fresh = check(AstPeer::capture(registry, port, link))?;
+            assert_ne!(fresh, peer);
+            trace.borrow_mut().ast_authorized = Some(fresh);
+            let second = check(owner.begin_ast(&mut (), port, AstSelection::Peer(fresh)))?;
+            assert_ne!(first, second);
+            let before = trace.borrow().events.len();
+            assert_eq!(
+                owner.poll_ast(&mut (), first),
+                Err(OperationError::Local(Error::Identity))
+            );
+            assert_eq!(trace.borrow().events.len(), before);
+            assert_eq!(
+                check(owner.poll_ast(&mut (), second))?,
+                AstProgress::Applied
+            );
+            assert_eq!(
+                trace.borrow().events.last(),
+                Some(&Step::Ast(port, Some(check(fresh.value())?)))
+            );
+            assert_eq!(owner.ast_selection(port), Some(AstSelection::Peer(fresh)));
+            let third = check(owner.begin_ast(&mut (), port, AstSelection::Clear))?;
+            assert_eq!(check(owner.poll_ast(&mut (), third))?, AstProgress::Applied);
+            assert_eq!(owner.ast_selection(port), Some(AstSelection::Clear));
+
+            let fourth = check(owner.begin_ast(&mut (), port, AstSelection::Peer(fresh)))?;
+            check(owner.detach(&mut (), port))?;
+            assert_eq!(
+                owner.poll_ast(&mut (), fourth),
+                Err(OperationError::Local(Error::Identity))
+            );
+            assert!(check(owner.poll_detach(&mut (), port))?);
+            assert_eq!(trace.borrow().events.last(), Some(&Step::Release(port)));
+            trace.borrow_mut().next = port.ppe_vp();
+            let reused = check(owner.attach(&mut (), VIF, PROFILE))?;
+            assert_ne!(reused, port);
+            assert_eq!(
+                owner.begin_ast(&mut (), reused, AstSelection::Peer(fresh)),
+                Err(OperationError::Local(Error::Identity))
+            );
+            assert_eq!(owner.ast_selection(reused), Some(AstSelection::Clear));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn unassociated_missing_ast_and_no_search_are_rejected() -> Result<(), String> {
+        with_registry(|registry| {
+            let (mut owner, trace) = fixture(NonZeroU64::MIN)?;
+            check(activate(&mut owner))?;
+            let port = check(owner.attach(&mut (), vif(5), PROFILE))?;
+            let link = reserve_peer(registry, vif(5), Some(HARDWARE), false)?;
+            assert_eq!(AstPeer::capture(registry, port, link), Err(Error::Identity));
+            let missing = check(owner.attach(&mut (), vif(6), PROFILE))?;
+            let link = reserve_peer(registry, vif(6), None, true)?;
+            assert_eq!(
+                AstPeer::capture(registry, missing, link),
+                Err(Error::Missing)
+            );
+            let no_search = check(owner.attach(
+                &mut (),
+                vif(7),
+                Profile {
+                    search: false,
+                    ..PROFILE
+                },
+            ))?;
+            let link = reserve_peer(registry, vif(7), Some(HARDWARE), true)?;
+            assert_eq!(
+                AstPeer::capture(registry, no_search, link),
+                Err(Error::Identity)
+            );
+            let before = trace.borrow().events.len();
+            assert_eq!(
+                owner.begin_ast(&mut (), no_search, AstSelection::Clear),
+                Err(OperationError::Local(Error::Identity))
+            );
+            assert_eq!(trace.borrow().events.len(), before);
+            Ok(())
+        })
+    }
+}
+
 #[test]
 fn partial_start_and_ambiguous_control_failures_retain_resources_until_fence() -> Result<(), String>
 {
@@ -962,6 +1224,7 @@ fn partial_start_and_ambiguous_control_failures_retain_resources_until_fence() -
         Fault::Install,
         Fault::Disable,
         Fault::Drain,
+        Fault::Ast,
         Fault::Release,
         Fault::Exchange,
         Fault::Poll,
@@ -986,6 +1249,13 @@ fn partial_start_and_ambiguous_control_failures_retain_resources_until_fence() -
                     trace.borrow_mut().drained = true;
                     owner.poll_detach(&mut (), port).map(|_| ())
                 }
+            }
+            Fault::Ast => {
+                check(activate(&mut owner))?;
+                let port = check(owner.attach(&mut (), VIF, PROFILE))?;
+                let ticket = check(owner.begin_ast(&mut (), port, AstSelection::Clear))?;
+                trace.borrow_mut().drained = true;
+                owner.poll_ast(&mut (), ticket).map(|_| ())
             }
             Fault::Exchange => {
                 check(activate(&mut owner))?;

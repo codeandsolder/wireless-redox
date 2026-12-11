@@ -15,11 +15,12 @@ use kernel::{
 };
 use wireless_ath12k::{
     dp_service::Pending,
+    peer::{LinkId, Registry},
     platform_lifecycle::{GroupDrained, Quiesced},
     ppe_direct_switch::{
-        self, DrainMode, GroupFence, InitialIndices, OperationError, Owner, Phase, Port, PortSlot,
-        Profile, RefillEntry, RefillProgress, Rings, TxBinding, TxPoll, TxRecord, VP_COUNT,
-        wlan_control::Halt,
+        self, AstProgress, AstSelection, AstTicket, DrainMode, GroupFence, InitialIndices,
+        OperationError, Owner, Phase, Port, PortSlot, Profile, RefillEntry, RefillProgress, Rings,
+        TxBinding, TxPoll, TxRecord, VP_COUNT, wlan_control::Halt,
     },
     transport::{BootIdentity, VifTarget},
 };
@@ -48,6 +49,17 @@ pub(in super::super::super) unsafe trait RouteControl {
     fn prepare_start(&mut self) -> Result;
     fn close_port(&mut self, port: Port) -> Result;
     fn port_drained(&mut self, port: Port) -> Result<bool>;
+    /// Lend the actual original registry under its IRQ-save lock, and
+    /// the upper route exclusion, for one synchronous MMIO-only update.
+    /// Call update exactly once with Some(registry) only if the upper
+    /// policy authorizes this exact port/link; otherwise call with None.
+    /// The callback neither sleeps nor sends a protocol command.
+    fn with_ast_registry(
+        &mut self,
+        port: Port,
+        link: LinkId,
+        update: &mut dyn FnMut(Option<&Registry<'_>>) -> Result,
+    ) -> Result;
     fn close_all(&mut self) -> Result;
     fn fenced(&mut self) -> Result<bool>;
 }
@@ -268,6 +280,43 @@ impl wireless_ath12k::ppe_direct_switch::Backend for NodeBackend {
     fn port_drained(&mut self, service: &mut Service<'_>, port: Port) -> Result<bool> {
         self.live_mapping(service)?;
         service.routes.port_drained(port)
+    }
+
+    fn apply_ast(
+        &mut self,
+        service: &mut Service<'_>,
+        port: Port,
+        selection: AstSelection,
+    ) -> Result<bool> {
+        let mapping = self.live_mapping(service)?;
+        let AstSelection::Peer(peer) = selection else {
+            // SAFETY: the retained bilateral port drain covers the
+            // original search slot. Clearing requires no live peer.
+            unsafe { self.lease.set_ast(mapping, port, None) }?;
+            return Ok(true);
+        };
+        let mut outcome = None;
+        service
+            .routes
+            .with_ast_registry(port, peer.link(), &mut |registry| {
+                if outcome.is_some() {
+                    outcome = Some(Err(EIO));
+                    return Err(EIO);
+                }
+                let applied = registry.is_some_and(|registry| peer.matches(registry, port));
+                let value = if applied {
+                    Some(peer.value().map_err(|_| EINVAL)?)
+                } else {
+                    None
+                };
+                // SAFETY: actual registry and upper route exclusion remain
+                // held in this callback, through the MMIO write/readback.
+                // No provider mutex, allocation or protocol callback here.
+                let result = unsafe { self.lease.set_ast(mapping, port, value) };
+                outcome = Some(result.map(|()| applied));
+                result
+            })?;
+        outcome.ok_or(EIO)?
     }
 
     fn release_port(&mut self, service: &mut Service<'_>, port: Port) -> Result {
@@ -635,6 +684,39 @@ impl Runtime {
             .as_mut()
             .ok_or(EINVAL)?
             .attach(service, vif, profile)
+            .map_err(operation_error)
+    }
+
+    /// The original route controller must revalidate this exact
+    /// installed selection before admitting a hardware route.
+    pub(in super::super::super) fn ast_selection(&self, port: Port) -> Option<AstSelection> {
+        self.owner.as_ref()?.ast_selection(port)
+    }
+
+    pub(in super::super::super) fn begin_ast(
+        &mut self,
+        service: &mut Service<'_>,
+        port: Port,
+        selection: AstSelection,
+    ) -> Result<AstTicket> {
+        let _activity = self.pools.enter_ppe()?.ok_or(EBUSY)?;
+        self.owner
+            .as_mut()
+            .ok_or(EINVAL)?
+            .begin_ast(service, port, selection)
+            .map_err(operation_error)
+    }
+
+    pub(in super::super::super) fn poll_ast(
+        &mut self,
+        service: &mut Service<'_>,
+        ticket: AstTicket,
+    ) -> Result<AstProgress> {
+        let _activity = self.pools.enter_ppe()?.ok_or(EBUSY)?;
+        self.owner
+            .as_mut()
+            .ok_or(EINVAL)?
+            .poll_ast(service, ticket)
             .map_err(operation_error)
     }
 
