@@ -131,6 +131,7 @@ pub(crate) enum Ticket {
     Startup(ControlTicket),
     Echo(wmi_echo::Ticket),
     Monitor(ControlTicket),
+    Ppdu(ControlTicket),
     Regulatory(ControlTicket),
     ScanStart(scan::Identity),
     ScanStop(scan::Identity),
@@ -631,13 +632,59 @@ impl<P: Protocol> Controller<P> {
         result
     }
 
-    fn prepare_htt_publication(
+    /// Map an explicit PPDU subscription update. Publication records only
+    /// the original request, not a firmware response or TX owner.
+    pub(crate) fn prepare_ppdu_stats(
+        &self,
+        radio: transport::Radio,
+        tags: u16,
+    ) -> core::result::Result<Option<Pending>, PrepareError> {
+        self.prepare_htt_publication(Ticket::Ppdu, |transport| {
+            transport.prepare_ppdu_stats(radio, tags)
+        })
+    }
+
+    /// Observe the original committed report subscription under the same
+    /// transport admission used for publication.
+    pub(crate) fn ppdu_subscription(&self) -> Option<transport::PpduSubscription> {
+        let mut ingress = self.shared.ingress.lock();
+        self.admission().ok()?;
+        ingress.transport_mut().ok()?.ppdu_subscription()
+    }
+
+    /// Inspect one WBE report user through the actual group and transport
+    /// owners. Parse the wire outside IRQ-save locks, then copy current
+    /// mapping evidence under the existing group-before-ingress order.
+    /// Call only for an explicitly selected qualified WBE producer.
+    pub(crate) fn inspect_wbe_ppdu_user(
+        &self,
+        boot: BootIdentity,
+        payload: &[u8],
+        user: wireless_ath12k::ppdu_telemetry::PeerTid,
+    ) -> core::result::Result<
+        Option<wireless_ath12k::ppdu_telemetry::local::CurrentUser>,
+        wireless_ath12k::ppdu_telemetry::local::Error,
+    > {
+        use wireless_ath12k::ppdu_telemetry::{Profile, Report, local::Error};
+        let report = Report::parse(Profile::Wave7Wbe, payload)?;
+        self.shared.peers.with_peers(|peers| {
+            let peers = peers.ok_or(Error::Unavailable)?;
+            let mut ingress = self.shared.ingress.lock();
+            self.admission().map_err(|_| Error::Unavailable)?;
+            ingress
+                .transport_mut()
+                .map_err(|_| Error::Unavailable)?
+                .inspect_wbe_ppdu_user(boot, report, user, peers)
+        })
+    }
+
+    fn prepare_htt_publication<const N: usize>(
         &self,
         identify: fn(ControlTicket) -> Ticket,
         prepare: impl FnOnce(
             &mut transport::Transport,
         )
-            -> core::result::Result<Option<transport::LmacFrame>, transport::Error>,
+            -> core::result::Result<Option<transport::CommandFrame<N>>, transport::Error>,
     ) -> core::result::Result<Option<Pending>, PrepareError> {
         let (pipe, frame) = {
             let mut ingress = self.shared.ingress.lock();
@@ -2099,9 +2146,9 @@ impl<P: Protocol> service::Handler for Controller<P> {
                     | Event::Scan { poll_tx_pipe, .. }
                     | Event::Vdev { poll_tx_pipe, .. }
                     | Event::Regulatory { poll_tx_pipe, .. } => Some(poll_tx_pipe),
-                    Event::Peer { poll_tx_pipe, .. } | Event::MloOffset { poll_tx_pipe, .. } => {
-                        poll_tx_pipe
-                    }
+                    Event::Peer { poll_tx_pipe, .. }
+                    | Event::MloOffset { poll_tx_pipe, .. }
+                    | Event::Ppdu { poll_tx_pipe, .. } => poll_tx_pipe,
                     _ => None,
                 };
                 if let Event::UlOfdmaRejected {

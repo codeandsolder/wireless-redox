@@ -9,6 +9,8 @@
 
 use core::num::NonZeroU16;
 
+use crate::ppdu_telemetry;
+
 /// HTT major protocol version supported by this implementation.
 pub const TARGET_MAJOR: u8 = 3;
 
@@ -57,6 +59,8 @@ pub enum Error {
     Truncated,
     /// A recognized timing report is malformed.
     ClockOffset(crate::clock_telemetry::Error),
+    /// Invalid original PPDU report framing.
+    Ppdu(ppdu_telemetry::Error),
     /// MAC index cannot fit the derived firmware physical-device field.
     InvalidMacId,
     /// Descriptor size cannot be represented in wire words.
@@ -376,6 +380,13 @@ impl RingSetup {
     }
 }
 
+/// Original Wave7 WBE stock PPDU report subscription.
+///
+/// Includes common,
+/// user-common, rate, scheduler, completion, ACK/BA, flush and user array.
+/// The firmware can additionally emit MLO scheduling notifications.
+pub const PPDU_STATS_DEFAULT: u16 = 0x0e67;
+
 /// PPDU statistics subscription, including the reserved `SoC` stats bit.
 ///
 /// # Errors
@@ -435,6 +446,8 @@ pub enum Event<'a> {
     MloMap(MloPeerMap),
     /// Original MLO clock offset, without an inferred clock mapping.
     MloOffset(crate::clock_telemetry::MloOffset),
+    /// Original PPDU framing, without assuming the firmware TLV profile.
+    Ppdu(ppdu_telemetry::Framing<'a>),
     /// Unrecognized HTT event retained for diagnostics or dispatch.
     Unknown {
         /// Original HTT event type identifier.
@@ -448,14 +461,25 @@ fn peer_address(body: &[u8]) -> Result<[u8; 6], Error> {
     body.first_chunk::<6>().copied().ok_or(Error::Truncated)
 }
 
+/// Identify the PPDU indication before attempting typed report decoding.
+/// A malformed known indication is still distinct from an unknown event.
+pub(crate) fn ppdu_indication(
+    bytes: &[u8],
+) -> Option<Result<ppdu_telemetry::Framing<'_>, ppdu_telemetry::Error>> {
+    (bytes.first() == Some(&ppdu_telemetry::MESSAGE)).then(|| ppdu_telemetry::Framing::parse(bytes))
+}
+
 impl<'a> Event<'a> {
-    /// Decode version, peer lifecycle and MLO timing events with their exact field
+    /// Decode version, original PPDU framing, MLO timing and peer lifecycle events with exact field
     /// layouts. The three link-map wire variants normalize into one native
     /// event; old firmware may omit hardware identity entirely.
     ///
     /// # Errors
     /// Rejects truncated events and non-exact MLO timing report lengths.
     pub fn parse(bytes: &'a [u8]) -> Result<Self, Error> {
+        if let Some(report) = ppdu_indication(bytes) {
+            return report.map(Self::Ppdu).map_err(Error::Ppdu);
+        }
         let ([id, vdev, p0, p1], body) = bytes.split_first_chunk::<4>().ok_or(Error::Truncated)?;
         let peer = u16::from_le_bytes([*p0, *p1]);
         match id {
