@@ -458,15 +458,21 @@ impl Context {
     }
 
     /// Require actual firmware and PLE retirement before completing the
-    /// peer's removal transaction. This is only an autonomous cleanup
+    /// peer's removal transaction, including the physical hardware table.
+    /// This is only an autonomous cleanup
     /// observation; old host RX/TXS publication still needs its own fence.
-    pub(crate) fn observe_peer_removal(&self, station: wireless_mt7925::status::Station) -> Result {
+    pub(crate) fn observe_peer_removal<EV: Events, S: ReceiveSink, D, F>(
+        &self,
+        engine: &Engine<EV, S, D, F>,
+        station: wireless_mt7925::status::Station,
+    ) -> Result {
         use wireless_mt7925::{boot::Control, mmio::Address, station::retirement::{Observation, PeerCleanup}};
-        if !self.ready_for(station.epoch) {
+        if !self.ready_for(station.epoch) || !engine.matches_mailbox(&self.mailbox) {
             return Err(ENODEV);
         }
         let layout = self.retirement_layouts.as_ref().ok_or(ENODEV)?.station;
         let mut cleanup = PeerCleanup::new(layout, station);
+        let wtbl = layout.wtbl(station).ok_or(EINVAL)?;
         let mut time = LinuxTime;
         let deadline = time.now_ms().saturating_add(100);
         let mut port = ControlPlane::port(&self.control);
@@ -480,7 +486,15 @@ impl Context {
                 })
                 .map_err(|_| EIO)?;
             match observation {
-                Observation::Clean => return Ok(()),
+                Observation::Clean => {
+                    match self.observe_peer_wtbl(engine, layout, wtbl)? {
+                        Observation::Clean => return Ok(()),
+                        Observation::Pending => cleanup = PeerCleanup::new(layout, station),
+                        Observation::LayoutMismatch => return Err(ENODEV),
+                        Observation::InvalidStation => return Err(EINVAL),
+                        Observation::Unavailable | Observation::Recovery => return Err(EIO),
+                    }
+                }
                 Observation::Pending => {}
                 Observation::LayoutMismatch => return Err(ENODEV),
                 Observation::InvalidStation => return Err(EINVAL),
@@ -491,6 +505,41 @@ impl Context {
             }
             time.sleep_ms(1);
         }
+    }
+
+    // One exclusive command owner covers the live dispatch check, the
+    // bank-qualified hardware reads and the subsequent SRAM/PLE recheck.
+    // No physical register lock is retained while waiting for firmware.
+    #[inline(never)]
+    fn observe_peer_wtbl<EV: Events, S: ReceiveSink, D, F>(
+        &self,
+        engine: &Engine<EV, S, D, F>,
+        layout: wireless_mt7925::station::retirement::Layout,
+        wtbl: wireless_mt7925::station::retirement::Wtbl,
+    ) -> Result<wireless_mt7925::station::retirement::Observation> {
+        use wireless_mt7925::{boot::Control, mmio::Address, station::retirement::Observation};
+        engine.command(|transport| {
+            if transport.epoch() != wtbl.station().epoch {
+                return Err(ENODEV);
+            }
+            let mut port = ControlPlane::port(&self.control);
+            let before = port.observe_runtime(|regs| {
+                wtbl.guard(|address| regs.read(Address::Physical(address)).map_err(boot::Error::Register))
+            }).map_err(|_| EIO)?;
+            if before != Observation::Clean {
+                return Ok(before);
+            }
+            let observed = wtbl.observe(transport).map_err(|_| EIO)?;
+            let after = port.observe_runtime(|regs| {
+                let mut read = |address| regs.read(Address::Physical(address)).map_err(boot::Error::Register);
+                let guard = wtbl.guard(&mut read)?;
+                if guard != Observation::Clean {
+                    return Ok(guard);
+                }
+                layout.observe(wtbl.station(), read)
+            }).map_err(|_| EIO)?;
+            Ok(if after == Observation::Clean { observed } else { after })
+        })?
     }
 
     /// Confirm firmware-local BSS and MLD cleanup independently of the

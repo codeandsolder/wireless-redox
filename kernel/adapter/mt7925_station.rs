@@ -350,7 +350,7 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
         };
         if outcome == Outcome::Accepted
             && ticket.operation() == Operation::Remove
-            && let Err(error) = self.finish_removed_stations(context, ticket, alias)
+            && let Err(error) = self.finish_removed_stations(context, engine, ticket, alias)
         {
             self.complete_program(&plan, Outcome::Failed)?;
             return Err(error);
@@ -387,9 +387,10 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
     }
 
     #[inline(never)]
-    fn finish_removed_stations(
+    fn finish_removed_stations<EV: Events, S: ReceiveSink, D, F>(
         &self,
         context: &Context,
+        engine: &Engine<EV, S, D, F>,
         ticket: Ticket,
         alias: Option<Station>,
     ) -> core::result::Result<(), Failure> {
@@ -407,7 +408,7 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
         for (member, peer) in members.iter().flatten() {
             if *peer {
                 context
-                    .observe_peer_removal(*member)
+                    .observe_peer_removal(engine, *member)
                     .map_err(Failure::Kernel)?;
             }
         }

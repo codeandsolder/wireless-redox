@@ -11,6 +11,8 @@ use crate::{board_policy::Digests, status::Station};
 
 mod bss;
 pub use bss::BssObservation;
+mod wtbl;
+pub use wtbl::Wtbl;
 
 const STATION_STRIDE: u32 = 0x100;
 
@@ -23,6 +25,7 @@ const QUEUES: [u32; 4] = [0x820c_0600, 0x820c_0700, 0x820c_0800, 0x820c_0900];
 pub struct Layout {
     station_base: u32,
     bss_base: u32,
+    register_dispatch: u32,
 }
 
 /// Observed retirement prerequisites, distinct from an event fence.
@@ -106,6 +109,7 @@ impl Layout {
         (digests == Digests::WYSE).then_some(Self {
             station_base: 0x0223_3e98,
             bss_base: 0x0223_1008,
+            register_dispatch: 0x0221_bf94,
         })
     }
 

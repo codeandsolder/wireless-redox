@@ -382,3 +382,38 @@ fn retirement_requires_three_uninterrupted_qualified_samples() -> Result<(), ()>
     assert_eq!(cleanup.observe(sample)?, Observation::Clean);
     Ok(())
 }
+
+#[test]
+fn hardware_table_query_requires_live_dispatch_and_original_epoch() -> Result<(), ()> {
+    let station = Station {
+        epoch: EPOCH,
+        wlan: 1,
+        incarnation: NonZeroU64::MIN,
+    };
+    let layout = Layout::qualify(Digests::WYSE).ok_or(())?;
+    let wtbl = layout.wtbl(station).ok_or(())?;
+    assert_eq!(wtbl.station(), station);
+    let read = |address| match address {
+        0x0221_bf94 => Ok(0x0d),
+        0x0221_bf98 => Ok(0xe002_f768),
+        _ => recovery_guard::read(address).ok_or(()),
+    };
+    assert_eq!(wtbl.guard(read)?, Observation::Clean);
+    for (address, value, expected) in [
+        (0x0221_bf94, 0x0c, Observation::LayoutMismatch),
+        (0x0221_bf98, 0xe002_f770, Observation::LayoutMismatch),
+        (0x0221_bf98, u32::MAX, Observation::Unavailable),
+        (0x0223_009c, 1, Observation::Recovery),
+    ] {
+        assert_eq!(
+            wtbl.guard(|a| if a == address { Ok(value) } else { read(a) })?,
+            expected
+        );
+    }
+    let invalid = Station {
+        wlan: 20,
+        ..station
+    };
+    assert!(layout.wtbl(invalid).is_none());
+    Ok(())
+}
