@@ -10,6 +10,7 @@ use crate::firmware;
 use crate::{board_policy::Digests, status::Station};
 
 mod bss;
+mod private;
 pub use bss::BssObservation;
 mod wtbl;
 pub use wtbl::Wtbl;
@@ -25,6 +26,7 @@ const QUEUES: [u32; 4] = [0x820c_0600, 0x820c_0700, 0x820c_0800, 0x820c_0900];
 pub struct Layout {
     station_base: u32,
     bss_base: u32,
+    private_base: u32,
     register_dispatch: u32,
 }
 
@@ -33,7 +35,7 @@ pub struct Layout {
 pub enum Observation {
     /// Station, group or PLE queue ownership is still retained.
     Pending,
-    /// Firmware station is inactive and its four PLE queues are empty.
+    /// Station and private owners are retired and all four PLE queues are empty.
     Clean,
     /// Live firmware dispatch table disagrees with the image.
     LayoutMismatch,
@@ -109,13 +111,15 @@ impl Layout {
         (digests == Digests::WYSE).then_some(Self {
             station_base: 0x0223_3e98,
             bss_base: 0x0223_1008,
+            private_base: 0x0223_269c,
             register_dispatch: 0x0221_bf94,
         })
     }
 
     /// Observe the exact original peer record after successful removal.
     /// The caller excludes new publication/reallocation of this station.
-    /// Checks the state and MLD index around all four PLE queue reads.
+    /// Checks station-private owners and all four PLE queues, bracketed
+    /// by the station state, MLD index, and live firmware guards.
     /// All-ones queue masks are legitimate; separately verify live
     /// firmware command and tag dispatch guards before and after the observation.
     ///
@@ -150,6 +154,7 @@ impl Layout {
         let base = self.station_base + u32::from(station.wlan) * STATION_STRIDE;
         let active = read(base + ACTIVE)?;
         let mld = read(base + MLD)?;
+        let private = self.observe_private(station.wlan, base, &mut read)?;
         let bit = 1u32 << station.wlan;
         let mut empty = true;
         for address in QUEUES {
@@ -172,6 +177,10 @@ impl Layout {
         if let Some(fault) = firmware::observe_recovery(&mut read)? {
             return Ok(recovery_fault(fault));
         }
+        match private {
+            Observation::Clean | Observation::Pending => {}
+            fault => return Ok(fault),
+        }
         // Byte +0x18 is active; halfword +0x1a is the firmware WCID.
         // A removed peer has WCID 0x00ff and no MLD index (+0xde).
         // The lower halfword of the MLD word is unrelated state.
@@ -179,7 +188,8 @@ impl Layout {
             && active & 0xffff_00ff == 0x00ff_0000
             && mld >> 16 == 0xffff
             && mld_after >> 16 == 0xffff
-            && empty;
+            && empty
+            && private == Observation::Clean;
         Ok(if clean {
             Observation::Clean
         } else {
