@@ -1,0 +1,1718 @@
+# Wyse native MT7925 control path (#360)
+
+## Management RX ownership
+
+The #266 foundation (published at 182f06d) retains the original MLME,
+connection BSS hold, exact management TX ticket/physical PID and deadline
+service. #360 extends those owners; it must not allocate a parallel SME.
+
+The receive adapter now captures the station and parent activation, original
+link admission revision, normalized header, channel and (for authenticated
+hardware plaintext) the actual installed key programming epoch and RX PN.
+The source is resolved under the native association delivery gate before the
+ring may reuse its descriptor. An unqualified non-data callback is
+discovery/monitor input only, not a way to resolve a new station for an old
+packet.
+
+The reference MT7925 RX descriptor handling
+(drivers/net/wireless/mediatek/mt76/mt7925/mac.c in the qualified kernel
+source) sets DECRYPTED, IV_STRIPPED, MMIC_STRIPPED and MIC_STRIPPED together
+after successful cipher processing. ICV/MIC errors are not authenticated
+ingress. Group 1 supplies the PN for supported CCMP and GCMP ciphers.
+The Rust driver uses its existing cipher selector and exact original RX
+key table; it rejects incompatible restored IV, direction/address class,
+wrong transmitter/BSSID/receiver, missing PN, FCS/ICV/TKIP-MIC errors,
+hardware cipher mismatch and unavailable key programming epoch. It does
+not infer BIP or FILS authentication from a generic decrypted flag.
+
+The shared PMF hardware-plaintext path applies the same protected body
+classification as software AEAD and commits only the management replay
+domain after checking the exact captured key epoch. No data replay floor
+is reset. The final MLME binding requires the matching management proof
+and exact PN, not just a protected bit. The caller must revalidate the
+original source under the native delivery gate and supply the actual
+connection's negotiated policy and operating channel.
+
+ManagementPacket detaches the existing normalized skb fragments into
+owned metadata. The native callback receives that owner, not a borrowed
+ring view. DeferredRx is a preallocated bounded FIFO with an explicit
+seal/join boundary: it rejects overload or closure by returning the
+original packet, calls the control sink outside the queue mutex, and
+drains queued owners before the worker joins. The contiguous path borrows
+original payload bytes; a scattered frame is linearized only in the
+sleepable control worker.
+
+## Current qualification
+
+- Shared PMF: 9 tests passed.
+- MT7925 management RX/TX: 8 tests passed, including all five modern
+  hardware cipher selector values, missing descriptor evidence, wrong
+  channel/header, invalid plaintext, replay, and reprogramming the same
+  key without losing independent replay floors.
+- Strict all-target/all-feature Clippy passed for wireless-mac80211 and
+  wireless-mt7925 with the managed sccache wrapper.
+- Real cfg80211-free ARM64 MT7925 diagnostic module linked; adapter,
+  MT7925 and shared MAC maximum stack frames 2016, 1072 and 1744 bytes
+  respectively, below the 2048-byte qualification limit.
+- The diagnostic instantiates the detached owner and DeferredRx allocation,
+  enqueue and join signatures. This is compile qualification, not a
+  registered production device or runtime hardware proof.
+
+## Integration boundary
+
+Concrete Host (#359) must bind and own the management inbox, arrange
+negotiated PMF policy and host BIP/crypto owners, and call the existing
+association revalidation and Datapath::receive_management bridge.
+Management effects execute outside native and shared owner locks and use
+the existing management transport and deadline service. Join the worker
+and all event producers before per-WCID retirement/reuse. The complete
+scan/MLME/key/event fence remains #360; physical binding and traffic
+qualification are subsequent issues. No synthetic feature capability,
+device registration, firmware acknowledgment or physical fence is used.
+
+## Joined management ingress and ordered publication
+
+- The retained per-link integrity owner uses the original synchronous kernel
+  AES-CMAC/GMAC transform and shared BIP replay table. IGTK/BIGTK are host RX
+  keys, not firmware data keys. Install/remove correlate the native source
+  and exact key identity. The receive capture snapshots the key programming
+  revisions; scope-wide key reprogramming invalidates queued old frames.
+- The accepted connection owns the original MFP preference and one selected
+  PMF/beacon policy, qualified by the caller against the retained BSS and
+  complete association request. Required/optional MFP cannot publish
+  association TX without that selection. Pairwise protection history remains
+  sticky through key removal, failed rekey and uncertain programming.
+- Ingress::route consumes the original ManagementPacket, enters the original
+  association delivery gate, then shared Core, validates the exact connection,
+  station/link revision, channel and policy, and only then authenticates and
+  commits replay in the native key table. The returned Routed owner retains
+  the original header/body and MLME effect (without the BIP MMIE); Rejected
+  retains the exact packet and admission error for reportable PMF notices.
+  Neither executes firmware nor publishes notices inside the locks.
+- The pre-existing TX producer ordering was inverted relative to native RX.
+  Both scheduled data and management doorbells now acquire Port, station
+  operation, association delivery gate, then Core. The scoped TxPublication
+  receipt only borrows native state/registry at validation and doorbell,
+  and cannot escape its gates. Pairwise checkout/rejoin uses the same scoped
+  association producer rather than reacquiring the gate under Core.
+- Full concrete Host integration must call the ingress bridge and qualify
+  management policy before association RX / TX. Authentication RX uses the
+  original subtype and may proceed before selection on an unassociated
+  station. The association view remains inspectable before selection;
+  ManagementTransport::qualify_management joins the negotiated policy
+  before encoding and reservation, without a circular prerequisite.
+  Execute retained effects and reportable notices after leaving the gates.
+  Physical MLME, scan and per-WCID fencing still require actual MCU receipts
+  and producer joins, not synthetic completions.
+
+Qualification: 27 cfg80211 dispatch, 9 shared PMF and 10 MT7925 management
+tests pass. Actual cfg80211-free ARM64 MT7925 module links/modposts with the
+joined ingress and ordered producer instantiated; maximum stack frames
+2016/1072/1744 bytes (adapter/MT7925/shared MAC, limit 2048). This does not
+constitute on-device qualification or a runtime lockdep result.
+
+## PMF rejection notification delivery
+
+The original interface owns one NoticeGate and at most one retained PMF
+notification receipt. The gate resets on actual connection/roam/retirement
+results. Ingress::report_rejection consumes a rejected original
+ManagementPacket, selects only pmf::Notice::from_rejection results, checks
+the exact retained management Binding and namespace twice (destination
+selection and event reservation), applies the existing nl80211 encoder/rate
+gate, and sends outside Core and native gates. Closing the interface revokes
+new admission but cannot retire the connection/interface while its original
+notification is outstanding. Ingress::join_notices completes the retained
+Core event receipt without resending; the host joins after sealing the RX
+inbox. Transport failure is not an MLME admission or retry.
+
+Actual cfg80211-free ARM64 probe instantiates publication and terminal join,
+max adapter stack 2016 bytes / 2048. This is compile qualification; real
+multicast against the physical frontend still requires native deployment.
+
+## Bound management RX service
+
+runtime_control::service::Service allocates the existing DeferredRx inbox
+and its one control worker before native boot. Host clones the original
+handle into its callback owner, and binds the actual private WiphyId,
+physical Port, shared Core, projector, publisher and two topology scratch
+spans before PHY publication. The receive callback only enqueues the
+original detached packet; on overload or closure it gets the packet back.
+
+The worker acquires Port, association delivery gate and Core in order to
+authenticate and advance the original MLME; it releases Port before
+publishing reportable rejection notices. The actual Host's Effects
+executor receives the complete Routed original frame after all service,
+native and Core locks are dropped. No second queue, key lookup or
+management state machine is allocated. Host must execute/retire accepted
+effects and join them before native connection retirement. close_join seals
+the existing inbox, joins its callbacks and any retained notification
+receipt, and breaks the temporary Port ownership cycle before native
+retirement. Partial binding/closure remains retryable.
+
+The probe instantiates allocation, private binding, enqueue, actual worker
+routing and close_join on the concrete composite/PCI types. ARM64 cfg80211-
+free Kbuild/modpost passed, stack maxima 2016/1072/1744 B, limit 2048.
+Focused regression: 27 dispatch, 5 MLME replies, 14 production router,
+9 PMF, 10 MT7925 management tests; strict affected Clippy passed.
+
+## Host integrity key commands
+
+The native Device now reserves original checked NEW_KEY, DEL_KEY and
+GET_KEY operations for station RX IGTK/BIGTK. The exact connection,
+activation, physical management binding, link inventory and index are
+retained in KeyRoute. One pending command per interface prevents a delayed
+delete from crossing a subsequent install; connection/interface retirement
+joins that command. Work prepares the real crypto transform outside Core,
+then Port -> association delivery gate -> Core -> native integrity owner
+revalidates and executes the original operation. Completion joins even
+after Port closure. GET_KEY returns the live suite and actual host IPN,
+with the explicit MLO link selector and no key material. No receive-only
+integrity key is programmed into firmware or exposed as a group TX key.
+
+BipKeys::install_receive_integrity supports atomic replacement of a live
+software RX key, without first removing it. Identical live material
+preserves the original generation and replay floor; invalid/duplicate
+material leaves the original slot untouched. The stage operation's
+live-replacement exception is private to the synchronous RX BIP path.
+New material invalidates old deferred captures. Data-key programming still
+uses the existing asynchronous firmware lease path, not this software API.
+
+Qualification: 27 cfg80211 dispatch, 10 PMF, 10 MT7925 management tests;
+strict Clippy for all three crates; cfg80211-free ARM64 Kbuild/modpost
+and stack maxima 2016/1072/1744 B, limit 2048. Logs integrity-command-tests,
+integrity-command-clippy, integrity-command-kbuild-3 and
+integrity-command-stack-3 under the original worker build directory.
+
+## Associated management and recipient BA control
+
+Shared MLME accepts admitted action and beacon frames on every negotiated
+associated link (including dormant data links), preserving exact link
+lifetime and address checks. Authentication and association exchanges
+remain primary-link transitions. Broadcast-only disconnect and beacon
+rules remain enforced. The deferred Routed owner retains the original
+authentication/replay proof, frame header and normalized body; its
+consuming into_admitted operation joins the same proof to action
+processing without a second replay commit.
+
+Ingress::receive_rx_ba consumes an original admitted recipient-side
+ADDBA request or originator DELBA. The concrete host supplies the actual
+local/peer capability intersection. Under the physical Port, shared
+station ownership resolves the exact connection, peer, native management
+binding and full associated firmware link inventory. The association
+producer verifies the original pairwise proof against the current
+programming epoch when protected. A repeat negotiation retains the
+installed agreement. New/replacement negotiation allocates the real
+reorder window before closing the original lane; replacement disables
+the previous firmware agreement without reopening direct RX, then
+programs the new agreement across the original links and publishes the
+prepared window only after acknowledgement. Failed setup attempts
+definitive firmware disable; failed cleanup retains the closed lane and
+requests recovery. Peer DELBA closes and disables the exact agreement.
+
+The returned ba::Reply owns the actual encoded response body, exact
+connection/link route and negotiated protection requirement. It is not
+a physical transmission receipt. The concrete host must join protected
+action TX, capability qualification and expiration/DELBA notification
+before advertising BA support. TX-side BA agreement negotiation is
+separate. No fabricated TX completion or hardware event fence is used.
+
+Focused regression: 107 tests across cfg80211 dispatch, shared MLME,
+PMF, RX BA, MT7925 control, management RX and RX admission. The added
+secondary-link management cases verify exact-link acceptance and
+foreign-link rejection; the protected beacon case reaches the original
+MLME using the real BIGTK admission/replay proof and rejects replay.
+Compile qualification instantiates the recipient BA bridge in the
+cfg80211-free ARM64 probe; it does not assert on-device BA operation.
+
+## Physical associated action TX and inactivity
+
+The original management TX slot now distinguishes MLME tickets from
+associated BA actions with a non-reusable slot serial and exact pairwise
+KeyEpoch. Associated actions derive the actual descriptor policy and
+waveform grants from the retained link. PMF uses the single current native
+pairwise key projection; TXD protection requests hardware IV/PN and tag
+generation (same key-based TXD3_PROTECT_FRAME and non-GENERATE_IV path as
+the pinned Linux mt7925 driver). No independent software PN or key table.
+Port serializes staging and the native/shared producer gates revalidate
+the exact link and key at doorbell. The original slot, token and PID
+retire through the same terminal inbox, without applying an MLME result.
+
+BA window setup retains its original LaneTicket throughout the installed
+lifetime. Successful ADDBA replies require that exact active receipt
+before reservation and under the association gate at publication.
+A newer identical agreement does not qualify the old response.
+ManagementTransport::submit_ba consumes an original ba::ActionTx only
+when it transfers into the physical packet owner; private rejection
+retains the original action for retry.
+
+The original native inactivity callback supplies ba::Inactive to
+Service::enqueue_inactive. The same FIFO reserves control capacity for
+every possible station/TID in addition to the configured RX frame limit.
+The worker resolves the original peer and actual current management
+link, validates the exact closed timer receipt and programs firmware
+disable. It returns an original recipient DELBA (reason 39) with a
+completed teardown receipt; a new negotiation invalidates that receipt
+even when parameters match. Direct RX reopens after acknowledgement.
+Effects::expired receives the exact event and result outside all locks;
+the physical Host must submit the action, retain BUSY/NO_MEMORY retries
+and account for closing/failed recovery. No second BA owner or control
+queue.
+
+Qualification: action TX 51 focused tests and strict MT7925 Clippy;
+expiry 71 focused tests and strict MAC/MT7925 Clippy. ARM64 cfg80211-free
+probe Kbuild/modpost passed with instantiated control FIFO and action
+publication; maximum frame 2016/1072/1744 B, limit 2048. Logs action-tx-*
+and ba-expiry-* in the original worker build directory. Hardware TX and
+initial data-key installation remain physical qualification work.
+
+### First association data keys
+
+The station key command now resolves the logical pairwise peer or exact group
+link to the original connection and physical link inventory, reserving one
+ordered key command on the station. A first-ever PTK or GTK is programmed with
+the original replay table exclusively leased, not copied. The pairwise
+scheduler key view is revoked during checkout and refreshed only after
+definitive firmware completion and restoration. Port and the station
+operation gate serialize programming with TX publication; neither the Core
+nor association mutex is held across firmware I/O. The affected active WCIDs,
+status pools, link revisions, and activation receipts are preserved.
+The GTK transaction covers the owning BSS interface and any broadcast alias;
+pairwise coverage is independent.
+
+The live-install mode requires a virgin scope (no successful or uncertain
+prior programming), complete active physical inventory, and unassigned
+firmware key targets. Definite unpublished failures restore a retryable
+table; ambiguous firmware completion faults the affected records, closes
+status admission and requests native recovery. An identical already-live
+install acknowledges without touching firmware packet numbers or replay
+floors. GET_KEY reports the actual data cipher but does not fabricate a
+hardware TX sequence from RX replay state. Replacement, data-key removal
+and extended-key TX enable remain unsupported until their old-event and
+firmware PN/coverage transitions are qualified; no virgin-scope bypass is
+available after any successful or uncertain prior programming.
+
+Qualification: 52 focused MT7925 tests (control, key, management RX, RX
+admission), strict all-target/all-feature Clippy, and cfg80211-free ARM64
+kernel probe build/modpost and 2048-byte stack gate passed. No physical
+firmware or over-the-air validation is implied by these host/probe checks.
+
+### Live pre-key station-state transitions
+
+The native station registry now retains the peer BASIC address, firmware
+role, AID, and STA_REC_STATE from the acknowledged command bytes. A
+pre-key client peer can reserve a monotonic authentication/association
+advance without replacing its active WCID, activation, management link,
+or status pool. The reservation excludes overlapping related key and
+station transactions. The original MLME and Port owners keep data
+publication closed during the transition.
+
+Authentication uses the retained management source and exact pending
+MarkAuthenticated ticket. Association uses the actual accepted link
+inventory and AID from the pending InstallAssociation ticket. The
+firmware batch must contain BSS Connected followed by the corresponding
+peer BASIC/PHY/rates/state command, on the original BSS and channel
+authority. No synthetic AID is supplied. The caller still joins
+Installed after the link policy and scheduler owners are actually
+installed. An unpublished failure returns the same active station;
+an ambiguous or partially acknowledged batch faults the record, revokes
+affected BSS authority and closes its status gate for recovery.
+
+Focused regressions cover the original activation across both advances,
+pending-key exclusion, wrong peer/BSS, retry, and partial firmware
+completion. The native kernel probe instantiates both actual transport
+operations. This is a firmware-command and ownership implementation,
+not a hardware association qualification; initial peer preparation,
+physical event fencing and service composition remain separate work.
+
+### Initial physical peer preparation
+
+The original association owner mints a peer identity tied to the physical
+interface. Prepare qualifies the pending MLME ticket, held BSS and live
+shared/native RF grants, then reserves a dynamic WCID and attaches a closed
+RX policy. The physical transaction encodes the disconnected BSS (including
+observed beacon timing and operating channel) before STA_REC with AID zero
+and state None. The same WCID and management source survive authentication
+and association. Unpublished failure cancels the private reservation;
+uncertain firmware completion or failed cleanup requests recovery.
+After acknowledgement, the shared authority is checked again before joining
+the management source and completing Prepare.
+
+The pre-association PHY evidence is still supplied by the upper caller;
+the production service must derive it from the selected BSS and local PHY
+inventory and supply the original RF permit. Controlled-port installation,
+service composition, and hardware qualification remain separate.
+
+### Recovered control implementation and prepared RX (2026-12-08)
+
+Recovered the expired #360 checkpoint b3bca37 on physically qualified
+main d957515 without replacing the EEPROM or CLC wire fixes. Recovered
+production module built against the exact Wyse 6.18.64 ABI; maximum
+stack frame 1864 bytes. Focused control/security/MLME tests: 172 passed,
+two ignored. The subsequent management RX change retains the original
+detached packet, prepares a stable byte view before replay and MLME
+admission, and reuses it for dispatch and notification. Contiguous
+packets remain borrowed; scattered packets are copied only once.
+All eight RX normalization tests passed, including every fragment
+extent, exact-size copy checks and original owner lifetime. The kernel
+diagnostic instantiating the actual management service built with a
+1944-byte maximum frame (limit 2048). Strict four-crate Clippy passed.
+
+Firmware investigation uses the existing August 2026 captured device
+memory and PP16 dictionary. The unified command dispatch table starts
+at 0x221bf3c (GP 0x2212800), with scan command 0x16 at 0xe00508f6
+and station-record command 0x03 at 0xe002a836. The scan handler
+checks TLV bounds and dispatches tags 1/2 to 0xe0051de8 and tags
+3/4/5 to 0xe00a718c. This establishes concrete control-flow roots,
+not an event publication barrier. Captured hashes and decoded
+instructions are retained in the qualification evidence directory.
+The concrete module remains discovery-only: the management executor,
+RF authority and scan/per-WCID publication fences still require
+composition and qualification.
+
+### Physically verified immediate scan completion identity (2026-12-08)
+
+Stock Wyse (MT7925e, firmware ____000000-20260813113118) MCU send/receive
+capture correlates four natural completions with full request bytes
+0x97, 0x98, 0x99 and 0x9b. The canceled request 0x9a used cancel
+sequence 0x1a and had no observed completion. All six TX and four RX
+records were captured with zero capture errors. The test ran over wired
+management with the hardware lease, and left the WLAN disconnected.
+Raw packets, capture program, runner, logs and decoded firmware paths
+are retained in the qualification evidence scan-sequence directory.
+
+The unified scan callback at 0xe0051b10 stores the original sequence
+in the event payload before publication of event 0x0e. The BASIC TLV
+has an eight-byte body: completed channel count, scan state, version,
+PNO-enabled flag and little-endian beacon count. Immediate scan owner
+now matches the entire wire sequence (including radio bit), while
+cancel still encodes only the seven-bit counter. Malformed BASIC
+records fail parsing and delayed mismatched completions cannot advance
+the current scan. Tests use actual literal captured event bytes.
+
+The cancel path 0xe0051d76 -> 0xe005042c -> 0xe00a82b6 followed
+by 0xe00503fc drives the scan state machine toward state zero.
+The state-zero handler 0xe004ff62 performs scan and timer cleanup.
+This does not yet establish a WFDMA event publication fence; sequence
+wrap and autonomous RF completion remain distinct from that fence.
+
+### Live scan cleanup observation (2026-12-08)
+
+A stock-driver trace combined timestamped MCU TX/RX captures with
+71 guarded firmware RAM samples, using the existing PCI remap window.
+The MCU register-query command returned zero for known nonzero words;
+the physical remap read path instead verified the exact dispatch
+entries at 0x022162b8 and 0x022162bc. The host serialized remap
+transactions without stopping the MCU. Ten MCU records were captured
+without loss: four commands, four ACKs and two scan-done events.
+
+The three-channel scan (0x97) completed at 372.777 ms and the first
+subsequent idle sample was at 382.787 ms. The seven-channel scan (0x98)
+was canceled with bare sequence 0x18; ACK at 920.680 ms preceded the
+idle sample at 921.080 ms, with no scan-done event. The following scan
+(0x99) completed at 1292.174 ms and was observed idle at 1309.878 ms.
+These are observation times, not precise firmware transition latencies.
+
+The native retirement layout is selected by the exact uncompressed
+Wyse image digests and checked against both live dispatch words.
+At context 0x0224ace0 the idle state and previous state are zero,
+kind is six, the context sequence is zero, the pending list links
+both point to its own head, and the count and callback fields are
+zero. Word 0x0222ff80 retains the completed wire sequence in byte one
+with active byte zero. State, identity and active word are bracketed
+to detect changes while reading. Bus failures, unavailable words
+and layout mismatch cannot satisfy cleanup.
+
+The worker now observes this predicate through the original serialized
+control transaction after the exact ticket reaches Draining, before
+attempting the separate firmware publication barrier. Captured running
+and retired values, cancellation, subsequent operation, partial cleanup,
+changed samples and unavailable or foreign firmware are covered by
+focused tests. Forty tests passed (one ignored); native diagnostic
+build passed with maximum frames of 1944 bytes (adapter) and 936 bytes
+(crate), with the original 22 ABI hashes unchanged.
+
+The event callback calls 0xe00850e6 and the publication path reaches
+0xe007ccaa, which invokes a ROM service through 0x00829020.
+The autonomous state predicate alone does not establish that queued
+events or received frames have crossed WFDMA. Native RF scan publication
+remains gated on that separate barrier and board qualification.
+Raw captures, timestamp decoder, diagnostic sources, firmware disassembly
+and build/test logs are retained in the scan-retirement evidence directory.
+
+### Scan-event retry records and ROM publication (2026-12-08)
+
+The exact ROM table slot 0x00829020 resolves to 0x00830f5a. The
+scan event path e0051b10 -> e00850e6 -> e008516c -> e0085052 ->
+e0084fb6 reaches e007ccaa and this ROM service. The service invokes
+0x0083086e, which writes the hardware PSE enqueue command at
+0x820c8320 and polls its execution bit 31 before returning. This
+proves enqueue completion, not completion of the downstream RX DMA.
+
+On allocation failure, e0051b56 -> e00518d4 reserves one of two
+records at 0x0224b468 and 0x0224b474. It increments the count byte at
+GP+0x1d77e = 0x0222ff7e. e0051870 clears matching records and
+decrements that count. Each empty record is (2, 0xffffffff, 0).
+A second stock Wyse trace (71 samples, six MCU RX and four TX packets,
+zero capture loss) observed scan 0x99, canceled 0x9a and scan 0x9b.
+All retry records were empty. The canceled scan left the adjacent byte
+one at five (word 0x00000500), but byte two remained zero. Checking the
+entire word would incorrectly prevent a valid cancellation from retiring.
+
+The native retirement check now brackets the retry count, checks both
+records, and rechecks the original active/sequence word. The legitimate
+all-ones reason sentinel is not interpreted as a bus failure. Independent
+tests cover every occupied or inconsistent record, a changing retry count,
+the actual cancellation word, and unavailable reads. 41 focused tests
+passed (one ignored), strict all-target/all-feature Clippy passed, and
+native diagnostic Kbuild/modpost passed at 1944/936-byte maximum stack
+frames, with all 22 immutable ABI hashes unchanged.
+
+Physical PSE status 0x820c80b0 was 0x9fffffff at idle and 0x9ffffff7
+during one active scan sample; 0x820c80b4=0 and 0x820c80bc=0xffff9fbf.
+ROM 0x00830dbc tests specific PSE bits; its callers do not prove an
+end-to-end scan publication fence. The separate HIF command 0x07
+handler e00308c4 invokes e00307a6, and the PCI suspend path waits via
+e0077c76 on e00793e2 and e0079372. The latter checks MCU-wrap and
+host HIF busy bit zero (ROM 0x83247c), enabled host interrupts
+(0x832468) and RX ring capacity (e00ad230). These are concrete
+firmware-derived predicates; they do not justify substituting a
+sampled idle bit for a producer/publication barrier. Evidence is
+retained in rom-publication, including raw capture and disassembly.
+
+### MCU-stream marker and completed RX prefix (2026-12-08)
+
+Disassembly of unified command 0x16 at e00508f6 shows that a four-byte
+header with no TLV returns success before dispatch. The generic result
+producer e002ef1c calls e00850e6 with type 6, argument zero, exactly
+like the scan-done producer. Both follow the same PSE enqueue path.
+This makes a zero-TLV command an ordered marker on the MCU publication
+stream after autonomous scan cleanup, rather than a guessed delay or
+the stop command's earlier ACK.
+
+A real stock-driver diagnostic on Wyse issued that exact four-byte
+zero payload at idle, after natural scan 0x91, after canceled scan 0x92,
+and after subsequent scan 0x93. All four commands returned status zero,
+with their distinct matching ACK sequences 15, 2, 5 and 7. Measured
+command-to-ACK intervals were 6.343, 6.208, 1.986 and 6.202 ms; these
+are observed intervals, not a timeout or retirement criterion.
+All eight scan/control commands received status zero; natural scans
+produced DONE 0x91 and 0x93, with no DONE for the canceled scan.
+
+The additional capture at mt7925_queue_rx_skb recorded all 34 RX
+packets without loss: 18 type-7 flag-0 MCU events and 16 type-7 flag-1
+firmware-forwarded MAC frames, all on the stock MCU queue (queue 1).
+No scan frame followed its corresponding marker in this experiment.
+The native worker now issues the marker once for the exact retained
+ticket after its guarded cleanup observation, using the existing
+serialized command session and matching response validation.
+It retains a separate platform publication qualification for other
+RX paths. These observations do not establish an unconditional
+cross-stream or per-WCID fence, and native RF is not enabled by them.
+
+The host RX drain now snapshots the contiguous DDONE descriptor prefix
+rather than the number of posted buffers, validates geometry without
+taking ownership, and waits for the terminal frame boundary. Subsequent
+arrivals do not extend the snapshot. Invalid descriptor geometry retains
+all owners for fault retirement. Regression tests exercise actual wrap
+on the 1536-entry ring, later arrivals, ownership and invalid lengths.
+
+The ordinary MAC parser and adapter also now accept genuine Connac3
+NormalMcu frames as well as Normal and the software-frame override,
+while command events cannot enter MAC normalization. The normalization
+regression checks all fragment splits for all three wire encodings
+and rejects an ordinary type-7 event.
+
+Raw physical captures, diagnostic and BPF source, timestamp analysis,
+disassembly, and validation receipts are retained in scan-marker and
+rx-prefix evidence directories.
+
+### Scan stream qualification through sequence wrap (2026-12-08)
+
+The isolated stock-driver run executed 140 passive scans, 35 cancellations,
+141 zero-TLV markers, and 316 successful command acknowledgments.
+All 105 natural completions matched the retained sequence, including the
+seven-bit wrap from ff to 80. The capture contained 821 complete RX
+packets (669 MCU events, 152 firmware-forwarded beacons), all on the
+MCU queue, with zero capture loss. No old scan report was observed
+after its marker and before the following scan. Marker latency
+min/median/max was 1.411/6.297/11.466 ms, not an admission criterion.
+An initial run completed 58 explicit cycles before NetworkManager's
+competing request; the isolated run restored its prior managed state.
+
+Firmware e0084f72 rewrites the type-2/3 report header at e0084f96,
+clearing the low seven bits and setting 3801; type 6 sets 3800.
+The type-2/3 and type-6 producers share the default queue path through
+e00867ee/e00799c2/e00ad148 and the enqueue routine e0084fb6/e007ccaa.
+The qualified scan observation therefore accepts only MCU-ring reports
+with the actual software-frame encoding; unrelated data-ring frames
+remain normal MAC input. The original receive ring survives ownership
+transfer into the mailbox, response matching and event dispatch.
+An exact marker response on the wrong physical ring cannot satisfy
+the ordered result; an immediate scan DONE from another ring is invalid.
+
+Passive retirement requires guarded autonomous cleanup, the ordered
+MCU marker, the completed MCU RX prefix and mailbox prefix. No drain
+of unrelated data traffic is required. Initiating scans still need
+their autonomous TX retirement qualification. This does not establish
+a general per-WCID fence. The production board retains its exact
+firmware layout authority and admits listen-only scan requests bounded
+by the installation expiry. No active scan capability is advertised.
+
+Evidence: mt7925-control-360-20261208/scan-wrap, including both raw
+captures, independently matched identities, disassembly, diagnostic
+sources, analysis and SHA256SUMS. Native production Kbuild linked,
+but the initial stack check found a 2760-byte shared dispatch frame
+against the existing 2048-byte limit. Native scan execution requires
+the corrected stack check and physical verification.
+
+### Native physical scan (2026-12-08)
+
+With the exact qualified x86-64 kernel and current firmware digests,
+the production module bound the physical PCI function, created an
+actual native station netdev (renamed by udev to enp2s0), and brought
+it up. NetworkManager did not recognize the native netdev. The
+active scan request was rejected. Passive scans on 2412/2437/2462 and
+5500/5520/5745/5765 MHz returned through the real nl80211 scan path;
+the BSS dump included actual received beacons. A seven-frequency scan
+was triggered and aborted; the userspace listener observed the actual
+scan-aborted event before a successful subsequent passive scan. An
+immediate restart before the terminal event correctly returned busy.
+
+The native interface was brought down and the original driver unbound,
+rebound, unbound again and unloaded, with both retirement receipts
+reporting faulted false, no legacy wireless module, and wired management
+retained. Evidence is retained in native-scan, including the actual
+module digest, kernel and firmware verification, event and BSS logs,
+dependency manifest and script. Initial harness failures were ordinary
+udev renaming / absent NetworkManager device, not driver failures.
+
+The production stack limit was met without a waiver: the shared
+reservation now borrows its already decoded command, interface creation
+retains only the necessary configuration fields, and a distinct native
+reservation phase avoids concurrent large decoded/work stack values.
+Production maximum frames 1896/936 bytes, all 22 immutable ABI hashes
+verified. 565 shared cfg80211 and MT7925 tests passed (3 ignored), with
+strict all-target/all-feature Clippy passing.
+
+The physical attempt on 5180–5240 MHz exposed unnecessary environment
+gating of passive reception. The board inventory now retains otherwise
+qualified frequencies with their indoor restriction intact; the native
+signed-rule intersection and channel table reduce both TX classes to
+Listen when the physical environment does not match. This aligns with
+the shared RF authority's existing Listen behavior. No conducted power
+is granted, and the inactive SKU sentinel remains in use. Independent
+board and native tests check passive admission and rejection of
+initiation/client emission for unknown/outdoor environments.
+
+### Native physical sequence reuse and complete 6 GHz terminal result (2026-12-09)
+
+The previous 140-cycle run actually contained one unintended abort of
+5955/5975/5995/6015 MHz. iw scan can return success on a scan-aborted
+event. The generic inverse 5 GHz channel arithmetic accepted 5995 MHz
+as channel 199, shadowing its actual 6 GHz primary 9. Native resolution
+now filters the band-specific conversion through the physical primary
+inventory. The independent frequency-grid regression covers all 101
+primaries and unsupported grid points, including the 4.9 GHz exception.
+
+The maintained scan harness now checks exactly one expected terminal
+notification for every request. On the actual Wyse PCI radio, the
+corrected module completed 110 natural scans and 36 intentional aborts
+(140 repeated cycles plus initial band and restart checks). The full
+5955/5975/5995/6015 MHz scan explicitly finished; the repeated 6 GHz
+test uses 5995 MHz, not the previously unaffected 5955 MHz. Active
+scan rejection, physical interface activation, unbind/rebind/unload
+passed. Both native retirement receipts were fault-free. Stock boot,
+firmware digests and wired management verified after restoration;
+hardware lease released.
+
+Exact tested source d2548c3e881c39014592e6ad0cd15dfee17f27f3;
+573 cfg80211/MT7925 tests passed, three ignored; strict Clippy passed.
+Production stack maxima 1896 and 936 bytes, pinned kernel ABI
+unchanged. Evidence: mt7925-control-360-20261208/native-scan-frequency-20261209.
+This qualifies passive scanning, not active TX, MLME association,
+keys, or general per-WCID event fencing.
+
+### Physical station group retirement and PLE observation (2026-12-10)
+
+The captured STA_REC command table at 0x0221bf4c/50 resolves command 3
+to e002a836. Tag dispatch entries 0x02219938 and 0x022199c0 resolve to
+e0099612 (MLD_OFF) and e0099764 (STA_REC_REMOVE). The dispatch order
+executes MLD_OFF before REMOVE even when the host encodes the TLVs in
+the opposite order. The MLD_OFF handler walks up to three member WCIDs,
+detaches their station-specific state, clears the member MLD index,
+and calls e002a570 to clear the active byte and assign WCID 0x00ff.
+The registry tracks the actual primary incarnation and retires the
+affected group in one transaction; unrelated independently programmed
+links are not part of that transaction. Uncertain group programming
+faults affected routing owners rather than exposing partial membership.
+
+The ROM function at 0x00831892 checks the selected WCID bit at
+0x820c0600/0700/0800/0900 (all four PLE access categories). The
+native observation brackets the station active and MLD words with
+readable command/tag identity guards, and requires all four empty
+bits before clearing station counters. The station operation gate
+excludes reuse; no sleepable MMIO polling is done under the registry
+lock. This is autonomous cleanup evidence, not an RX/TXS publication
+fence.
+
+A new physical stock-driver test executed five ordinary MLO association
+and disconnect cycles using a temporary copy of the existing Wave7 lab
+profile with IP configuration disabled. Synthetic experimental EtherType
+traffic used a baseline x86-64 statically linked test generator, not the
+Asus host's x86-64-v3 glibc startup. The test captured:
+
+- 140 station commands and 140 successful, exactly sequence-matched
+  responses, including ten full station-removal requests;
+- 479 early TX-free packets containing 990 token returns and 29 full
+  TX-status packets for WCID 1;
+- 1161 additional queue-RX packets, including 14 on the data RX ring;
+- 490 guarded register samples, 14 showing the WCID 1 bit cleared in
+  the second access-category empty register (0xfffffffd), and the
+  retired state with all four registers 0xffffffff;
+- zero invalid captures, read failures, ring-buffer output failures
+  or lost captured records. No TX-free/TXS record for the affected
+  WCID was observed between its removal submission and the next
+  installation.
+
+Both peer slots returned to active-word 0x00ff0000 and MLD-word
+0xffff0000 on every cycle. Sampling was intentionally serialized with
+the stock driver, so first clean observation times (58.423–148.605 ms
+after removal submission) are not firmware latency estimates or a
+delay-based fence. Matched ACK intervals were 6.502–52.506 ms. The
+first member may already have been retired by the group operation on
+the second member. The raw early hook is necessary: stock
+mt7925_rx_check consumes TX status and token returns before they reach
+mt7925_queue_rx_skb.
+
+Evidence: mt7925-control-360-20261208/wcid-traffic-20261210, with raw
+captures, diagnostic sources, sequence correlation, and SHA256SUMS.
+Stock kernel, disconnected radio and wired management were preserved;
+the temporary profile and diagnostic module were removed. The test
+qualifies the observed cleanup predicate, not a complete cross-stream
+event fence or native transmit capability.
+
+### HIF gate and sequence qualification (2026-12-10)
+
+The PCIe HIF command dispatch entry at 0x0221bf74/78 is
+7/e00308c4. The suspend handler e00307a6 flushes the four BSS
+contexts through e0087df2 and invokes e0082162(1). The latter
+writes logical fields 0x170140, 141, 143 and 144, through ROM
+82a142, 829e1e and 8306b4. The field table resolves these to bits
+8, 9, 11 and 12 of physical PSE register 0x820c80b4, provided
+the alternate gate-owner selector byte 0x0223009c is zero.
+The suspend flag byte 0x022301a6 is stored after event enqueue
+(e00309c6/e00309e4), so response receipt alone is not confirmation.
+Resume clears the gate and flag.
+
+Two stock-driver experiments with the disconnected radio exercised
+15 suspend/resume cycles and captured 30 successful HIF results
+with status zero and TX/RX idle values of 2. All 45 guarded state
+samples agreed with the 0 -> 0x1b00 -> 0 gate transition and
+0 -> 1 -> 0 firmware flag. The second experiment captured all 15
+nonzero sequence values including wrap from 15 to 1, with exact
+command/event sequence matching. Its 20 HIF results and 10
+additional MCU events arrived on the MCU RX queue; no early TXS
+or token return was observed. Capture losses were zero.
+Suspend response intervals were 16.544--17.323 ms and resume
+7.985--9.806 ms in that experiment, not correctness deadlines.
+No system suspend, DMA shutdown, or bus-ownership change was
+performed. Stock radio management and wired access were restored.
+
+Native transport now matches the dedicated event on the MCU ring
+and its actual command sequence. The exact board firmware digests
+qualify the HIF layout; guarded register observations verify the
+gate and firmware flag before DMA suspension or reopening ordinary
+submissions. Wrong layout, inaccessible registers, or failure to
+observe the transition retain the faulted/closed state. Independent
+tests replay the captured sequence wrap and exercise unrelated
+events, wrong physical ring, stale sequence, and gate transitions.
+
+Evidence: mt7925-control-360-20261208/hif-gate-20261210 and
+hif-wrap-20261210, including raw captures, diagnostic source,
+register samples and SHA256SUMS. HIF is a global operation, not
+a qualified per-WCID event fence. The firmware's RX-ring capacity
+predicate is not proof of ring emptiness or exclusion of deferred
+publication; no WCID reuse authority is granted by this evidence.
+
+### Recovered native module and event namespace regression (2026-12-10)
+
+The archived control chain through 5a0e4ade was recovered onto
+fa26e1c5. The physical scan capture contains 316 solicited unified
+result headers (event 1, options 2) and 105 unsolicited scan
+headers (event 14, options 6); the HIF capture uses event 3,
+options 6. Event ID and sequence alone are insufficient to
+identify the unified namespace. The native HIF, scan/ROC,
+CNM and CQM dispatchers now reject legacy namespace collisions;
+the legacy coredump and unified firmware assertion routes use
+their actual distinct option bits. The station and HIF layout
+authorities are installed together in the boot owner.
+
+Production module 65e8703d52cb501f162e260fc53b01626bd70731
+SHA256 12c3e3d953d1c79c4de57c471fc3e93aa623c29eecace54be5869847e2ca2df1
+built and passed modpost against the original physical Wyse
+6.18.64-wireless-redox-wyse ABI. All original ABI input hashes
+matched before and after the build. Rust maximum frames:
+module 1944, MT7925 968, mac80211 1688 bytes (2048 limit).
+Focused boot/transport/CNM/CQM tests on c167a2bc passed 66
+cases, one unchanged external-firmware fixture ignored, strict
+all-target MT7925 Clippy passed. The intervening commit changes
+only the independent regression test, not the module.
+
+Physical qualification under the exclusive Wyse scheduler lease
+at 06:28--06:31 Warsaw: exact firmware hashes and original
+stock state verified, one-shot boot of the qualified native
+kernel, two real native PCI firmware boots, 110 natural scan
+completions and 36 deliberate aborts across 2.4/5/6 GHz,
+140 sequence exercise cycles, two unbinds, rebind and final
+module unload. Both retirement records reported faulted false.
+Original stock kernel 7.4.0-rc1-2-cachyos-rc and wired
+management were reverified before releasing the lease.
+
+Evidence: mt7925-control-360-20261208/recovered-native-20261210-c167a2bc
+(raw physical bind log, module and source identities, verified
+stock/native states, stack report and SHA256SUMS). This
+requalifies native receive-only discovery, not association,
+encrypted TX or the general per-WCID event fence.
+
+### Solicited response identity and full-stack regression (2026-12-10)
+
+The shared MCU command response decoder also requires the solicited
+response namespace to match the original command, rather than accepting
+a legacy response with a coincident sequence and unified command payload,
+or the reverse. The explicit ordered MCU result test verifies that a
+legacy collision does not consume the pending command. This strengthens
+the existing scan marker without inventing a cross-stream station fence.
+
+Exact source 5686ff469e398e5df117beab819d0e63423aea15. The production
+x86-64 module SHA256 is
+e628d2ef70f70e8910938004a253f8e733c8833fd17bd612cc44731cf850c15b.
+Actual Kbuild/modpost passed, ABI inputs unchanged, maximum frames
+1944/968/1688 bytes (module/MT7925/mac80211). The broad affected
+all-feature ieee80211/mac80211/cfg80211/mt7925 regression passed
+992 tests, zero failures, three existing external-fixture ignores.
+Strict all-target/all-feature Clippy passed.
+
+The final module repeated the physical Wyse native test under an
+exclusive lease: two PCI firmware boots, active scan rejected,
+110 natural passive completions, 36 deliberate aborts and 140
+sequence-wrap exercise cycles across 2.4/5/6 GHz, both unbinds,
+rebind and final unload. Both retirement receipts were fault-free.
+An earlier execution completed the radio operations but the outer
+output redirection overlapped the harness's own log, causing its
+receipt-count check to fail. The final rerun used separate logs and
+the complete harness passed. The original stock kernel and firmware
+digests and wired management were verified after restoration; the
+lease was released.
+
+Evidence directory:
+mt7925-control-360-20261208/recovered-native-20261210-5686ff46.
+Includes exact source/module/ABI identities, raw physical and
+workspace test logs, harness, and SHA256SUMS. Receive-only discovery
+is qualified. Association, encrypted traffic and original per-WCID
+event publication fence are not yet qualified. Keep the claim
+unpublished until those gates are met.
+
+### Owned installation evidence and physical probe admission (2026-12-10)
+
+Recovered the preceding tested #360 branch onto current main. The native
+driver now loads an optional installation record before acquiring device
+resources, validates its entire content and validity interval, and retains
+the owned ranges with the physical board. Only a missing record selects
+the existing receive-only default. Invalid or expired records reject
+the probe. The evidence contract and exact format are documented in
+wyse-board-policy.md; installation authority still cannot override the
+independent board, firmware, CLC and regulatory ceilings.
+
+Physical source e122bfb8666a1f057efec63d153809ef74a5d8ff, module SHA256
+dc70e8193b4c748da7abe643960741826b86a6019eac326ecafeeaa8adf5835d.
+Harness revision ab6a4f21. Actual Wyse lease 06:27:58–06:29:52 UTC:
+malformed and expired records each rejected with -EINVAL before
+device enable, without publishing a wiphy. The valid temporary record
+contains no transmit-power ranges. Both native boots admitted this
+record; active scanning remained rejected. All 110 passive completions,
+36 intentional aborts and 140 sequence cycles passed across 2.4/5/6 GHz.
+Both firmware boot/retirement receipts were clean. Final unload removed
+the native family, and the original stock boot, firmware, wired
+management and temporary record cleanup were verified before releasing
+the exclusive Wyse lease.
+
+Eleven focused tests passed, with strict MT7925 all-target/all-feature
+Clippy. The original kernel ABI remained unchanged through build and
+modpost. A timed-out initial build was retried using managed sccache.
+The separate metadata-only Kbuild correction ec779ee7d6c1669a052aaec680267ee2e6837856
+emits stack-size metadata for all five Rust objects: 2258 functions
+audited, maximum frames 1944/968/1688/1416/520 bytes
+(module/MT7925/mac80211/cfg80211/ieee80211). Its module SHA256 is
+9a125811cd7c44bf5dfd564873fc4a12f1368378f3d035f53661da2552da5b9e.
+Build/modpost passed with existing non-allocatable stack-size metadata
+warnings; this is a build-only correction to the physically tested code.
+
+Evidence: mt7925-control-360-20261208/installation-20261210-e122bfb8.
+The actual positive transmit-power evidence remains to be acquired from
+the installation owner; no synthetic power authorization was installed.
+Live MLME association, encrypted traffic and cross-stream per-WCID
+event fencing remain qualification gates. Clock correctness and suspend
+revocation must be qualified before transmit admission.
+
+Final broad affected all-feature regression: 997 passed, 0 failed, 3 ignored (114 suites).
+
+### Atomic client RF reservation and fallback proof construction (2026-12-10)
+
+The management Prepare path previously required a preexisting grant,
+native permit and arbitrary immutable Proofs snapshot, but there was no
+transaction to acquire the complete set from the shared regulatory owner.
+A client connection now has a reusable private acquisition boundary:
+
+- cfg80211 Owner::reserve_client_set installs one exact network authority
+  and all of its requested waveforms or restores the previous inventory.
+  A partial failure removes only the fresh grants; unrelated producers,
+  previous network slots, and DFS history are preserved. Consumed ticket
+  serials are never reused.
+- ClientReservation owns the original tickets independently of Arc<Proofs>.
+  Atomic revoke checks the complete set, withdraws only its matching
+  network, and retains producer reservations. Release is allowed only
+  before physical publication or after the exact producer drain.
+  A replaced network slot is never removed by stale receipt retirement.
+- MT7925 required_waveforms is used both when constructing proofs and
+  when authorizing packet emission. It enumerates each acknowledged PHY
+  and every primary-aligned bandwidth fallback; fixed legacy frames
+  occupy only the primary 20 MHz. Invalid geometry and empty PHY plans
+  fail before emission.
+- Proofs::reserve_client derives the entire plan from BSS mode bytes,
+  exact channel geometry, the current native regulatory context and
+  retained installation board. Network/operation expiration is bounded
+  by installation expiry. Board power evidence and the actual native
+  SKU must both qualify each waveform. The first grant is full-width,
+  and a foreign wider tuning context cannot substitute for it.
+  All proof/receipt allocations complete before shared grants are minted.
+  Failure after private grant creation returns the exact new set.
+
+This is the acquisition primitive for one firmware BSS/network owner,
+not an assertion that the production MLME already invokes it. Next
+integration must obtain the BSS power-category evidence, retain the
+reservation in StationOwner, prepare the inventory channel-change
+transaction, join the physical Prepare ACK, and commit inventory before
+first management TX. Revocation and exact hardware drain precede release.
+The positive installation-power record remains an independent input.
+
+Focused regression: shared regulatory 54 passed, MT7925 boot/admission
+40 passed with one existing external-firmware fixture ignore; strict
+all-target/all-feature Clippy passed for both affected crates.
+
+The exact Wyse ABI diagnostic probe built and linked at source
+1d333c19afc95f759d97538eef725a912f65708f; module SHA256 52b86f1373c6b7cae8950811fd9fcf1857ee918b7efc6e38ef0a6de3d1c07fdf.
+The original ABI hashes match before/after. The recovered scan compile
+anchors now carry the actual RX ring identity and retirement layout.
+Adapter 1590 functions, maximum frame 2008 bytes; MT7925 376 functions,
+maximum 968 bytes. Diagnostic cfg80211 object does not emit stack-size
+metadata (production Kbuild already does); no claim of an all-object
+stack audit for this diagnostic. Existing modpost metadata warning only.
+Evidence: mt7925-control-360-20261208/client-rf-20261210-d947b7cb.
+
+### Held-BSS client RF and inventory lifecycle (2026-12-10)
+
+Recovered d206e5a5 on the new #360 worker. The original StationOwner
+now owns its exact network and waveform reservation, independently of
+the published proof snapshot. Before firmware Prepare it acquires all
+grants, stages and prepares the original inventory channel change, and
+arms that exact receipt. The management transport joins the physical ACK,
+revalidates the original topology, grant and permit, commits the channel
+change, then binds the management source. Only an unarmed receipt can
+be cancelled privately. An uncertain MCU outcome retains its owner.
+Data admission closes independently of optional terminal management
+transmission; after that transmission the exact network and grants are
+revoked, and only the original physical drain releases them. Inventory
+release checks the original link/configuration even after interface/wiphy
+closure, and rejects a conflicting transaction or replacement channel.
+
+Each BSS advertisement retains its own original receive metadata and
+source revision, including profiles derived from a transmitted BSSID.
+The latest same-BSSID/channel advertisement, rather than a preferred
+probe with aggregate cache freshness, supplies client RF evidence.
+NetworkAdvertisement parses DS/HT/VHT/HE/EHT operation and verifies the
+actual primary and compatible chosen channel. It derives the 6 GHz AP
+power category and combines the AP's country/power constraint and
+default-client transmit power envelopes. EHT PSD extension entries are
+mapped to their actual selected frequency segment. A subordinate envelope
+does not qualify an ordinary station. Evidence expires at the original
+observation's freshness limit, not at the later time of reservation.
+ManagementTransport::prepare_peer derives this evidence itself; callers
+cannot supply arbitrary network class, power ceiling or expiry.
+
+The existing common network ceiling bounds all fallback waveforms. This
+does not implement per-width power programming: if the installed native
+SKU permits a higher power than the AP-qualified ceiling, admission
+fails. Runtime beacon renewal/changed-constraint revocation, actual
+live MLME effect dispatch, terminal management TX, positive installation
+RF evidence, clock/suspend revocation and physical per-WCID fencing
+remain integration/qualification gates. No live association or RF TX is
+claimed for this checkpoint.
+
+Focused: 13 inventory tests, 17 BSS/profile tests, 4 AP-evidence tests
+passed; strict all-target/all-feature cfg80211 and MT7925 Clippy passed.
+The intermediate diagnostic at 68651700 linked against the original
+Wyse ABI and audited 1611 adapter functions (maximum 2008 B), 376 MT7925
+functions (968 B), and 449 mac80211 functions (1688 B).
+
+Combined all-feature hosted regression (ea9211e4): 1007 passed, zero
+failed, three existing external fixture ignores across 115 suites.
+The first combined diagnostic linked but failed the stack gate
+(prepare_begin 2168 B and peer_preparation 2824 B). Commit 540711a7
+borrows metadata and isolates the observation validation/parser frames
+rather than copying the complete BSS view. Subsequent 21 BSS/profile/
+evidence tests, 34 dispatch tests and strict Clippy passed.
+
+Exact kernel diagnostic source 540711a7f02da566ba7f8720c55f1d7f0bdd5966
+built and passed modpost; original Wyse ABI hashes unchanged. Module
+SHA256 2f99c909b73dbc515d5311a99cd9818e604ed34ec401fc8dffe3f258c3bc55b7. Stack gate: 1611 adapter functions, max 2008 B;
+376 MT7925 functions max 968 B; 449 mac80211 functions max 1688 B.
+The diagnostic cfg80211 and ieee80211 objects still lack stack metadata
+(production Kbuild emits it); this is not an all-object stack audit.
+Evidence: mt7925-control-360-20261208/client-channel-20261210.
+
+### Concrete production management worker (2026-12-10 09:46 Warsaw)
+
+The concrete Wyse host now binds the original management RX service, rather
+than counting and retiring every native management packet. RX frames, BA expiry
+receipts and coalesced terminal/deadline wakes share one FIFO with independently
+reserved wake capacity. The original host's close joins native RX, deadline and
+management work before the Port/frontend reference cycle is broken. The
+concrete effect executor calls the existing original preparation, authentication,
+management TX and port operations; it retains the exact effect and any still-private
+frame on error, and does not replay admitted RX or manufacture success.
+BA expiry responses use the original management TX transport. The executor
+does not yet complete notification delivery, association installation or physical
+per-WCID drain; these transitions retain their owner and request containment.
+Live association command admission remains disabled pending those joins, RF
+evidence and the #361 endpoint owner.
+
+Held AP evidence now determines the native channel directly. The shared
+primary_contiguous projection preserves the original primary segment and
+narrows 320 MHz, 80+80 and punctured geometries to a supported contiguous
+unpunctured segment; local and peer PHY qualification bound the width.
+The exact acknowledged native permit is retained for association programming.
+No caller-supplied channel is needed.
+
+Source 8e2212f8effd80c4d137610170db7a95bf0202b2: 39 focused RF/geometry/
+PHY/profile tests pass, strict cfg80211 and MT7925 Clippy pass. Initial
+production peer_preparation frame 2088 B; separated advertisement parsing.
+Production Kbuild/modpost passed, 2422 function frames across all five Rust
+objects, maxima 1944/968/1688/1416/520 B. Diagnostic Kbuild/modpost passed,
+2439 audited frames, maxima 2008/968/1688 B. Original Wyse ABI hashes
+verified unchanged. Production module SHA256
+7a36e4b74328e9e5afc31b121ec0e88c76065ca243d4debf8ab1538f739c7a5a.
+
+Physical exclusive Wyse lease, 09:43:23–09:45:22 Warsaw: malformed and
+expired installation records rejected, valid zero-range record accepted;
+110 passive scan completions, 36 deliberate aborts, 140 sequence cycles,
+2.4/5/6 GHz coverage, active scan rejection; two native bind/unbind cycles
+with faulted=false. Final unload, original stock kernel and firmware,
+wired eno1, and installation-record cleanup verified. No live association
+or RF TX was tested. Evidence retained at
+mt7925-control-360-20261208/production-control-20261210-0920.
+
+### Live MLME notices and recipient BA (2026-12-10 10:13 Warsaw)
+
+The original management worker now qualifies live notifications against
+the retained connection and station phase, retains the actual event
+receipt until terminal join, and never retransmits an already delivered
+notice. Split authentication, association comeback (original TUs),
+split/combined association result and port authorization use original
+event data. Association TX retains the actual transmitted IEs and
+requires immutable retry bytes. Combined external authentication and
+terminal disconnect delivery still need their native effect owners.
+
+Recipient ADDBA/DELBA routes through the original admitted management
+frame and physical association, with receive-window limits derived
+from acknowledged negotiated PHY (64 HT/VHT, 256 HE, 1024 EHT).
+The physical response path revalidates the original peer and capabilities
+after firmware acknowledgement. No caller-supplied independent BA
+capability is accepted.
+
+Initial association data-policy installation now requires no activated
+host endpoint: the native control-port RX policy and Installed completion
+precede #361's original endpoint activation, which precedes Associated
+publication and subsequent SetPort. This resolves the prior circular
+prerequisite. Actual association programming, EDCA, queue creation,
+endpoint join, terminal management work, runtime RF renewal and physical
+per-WCID fence remain integration gates; command admission is passive
+only. No new RF TX or association claimed. #378 currently owns Wyse and
+Asus hardware leases.
+
+Source bee5bba39c6748303b70fd67c7f62b6dc2b94b32: 34 focused tests passed
+(22 MLME, 6 reply, 6 PHY); strict all-target/all-feature Clippy for
+mac80211, cfg80211 and MT7925 passed after retrying a transient distributed
+sccache client-status endpoint timeout without changing the wrapper.
+Final production module links with 2451 audited Rust functions;
+maximum frames 1944/968/1688/1416/520 B.
+Evidence directory mt7925-control-360-20261208/mlme-notices-20261210.
+
+Final diagnostic Kbuild/modpost passed: 2444 audited functions in adapter,
+MT7925 and mac80211 objects, maxima 2008/968/1688 B. Original ABI file
+hashes match before and after. Production module SHA256
+71c05b742fecfa376ee005378d4220c35a8077aa2ec6b9e8dfaf4bf74a27f66b;
+diagnostic cc72213807d18734e7cdcdb2c211c2d6ab1b7b3cba3a1faad14bc107e3a70849.
+Both emit the existing nonallocatable .stack_sizes modpost warning.
+
+### Association contention and original queue ownership (2026-12-10 10:43 Warsaw)
+
+The initial client preparation programs explicit DCF defaults, and the
+accepted association uses the original response's EDCA/WMM parameter
+table. Both are constrained by the regulatory client limits of every
+retained waveform, including firmware fallbacks. Missing parameter
+tables use PHY-specific standard defaults; malformed, duplicate or
+conflicting tables are rejected. Zero contention window encodes exponent
+zero, rather than a default sentinel. The acknowledged BSS retains
+canonical firmware windows and the original scheduler ACM mask.
+
+Initial BSS/STA/EDCA and association BSS/STA/EDCA share one original
+firmware transaction. A rejected final EDCA ACK invalidates both BSS
+configuration and the original peer WCID. Association programming joins
+the actual management source, original RF receipt, shared peer and
+scheduler queues, then native control-port policy and Installed. The
+original host endpoint still belongs to #361; its activation must
+precede Associated and SetPort. No duplicate endpoint owner was added.
+See issue #361 comment 7581706980. Native connect/authenticate/associate
+command admission remains disabled pending the full integration,
+positive installation authority, renewal and physical retirement fence.
+
+Exact source 0f5e8494fa9189d5bc18d69fa209da6901c621f7: 385 MT7925
+all-feature tests passed (46 suites, 3 existing fixture ignores);
+strict all-target/all-feature Clippy passed. Production Kbuild/modpost
+passed with the existing nonallocatable .stack_sizes warning. The
+preparation frame initially reached 2072 B; retaining the preparation on
+the heap before RF reservation and separating completion reduced the
+final production maximum to 2024 B. All five Rust objects, 2484 frames,
+maxima 2024/1064/1688/1416/520 B. Original ABI hashes unchanged.
+Production module SHA256
+38b90ee479c64a1fd39d2481ecaff121227755b8d18fc07d5476eeeab9331f5f.
+
+Actual exclusive Wyse regression, 10:41:13–10:43:18 Warsaw: exact module
+digest verified, malformed and expired installation records rejected,
+valid zero-range record accepted, passive scans on all three bands and
+140 sequence cycles passed, active scan rejected, two fault-free native
+firmware boot/bind/unbind cycles. Stock kernel, firmware, wired eno1
+and removal of the temporary installation record verified. Lease released.
+This regression does not exercise RF TX or the new association EDCA
+command on physical hardware. Evidence:
+mt7925-control-360-20261208/edca-association-20261210.
+
+Diagnostic Kbuild/modpost passed: 2457 audited Rust frames across adapter,
+MT7925 and mac80211, maxima 2008/1064/1688 B. Original ABI hashes
+verified unchanged. Diagnostic module SHA256
+bfef8dd65c31c26168691f80f2eb24cac110a1b5b7ce5ad5c1b19d74824b43d1.
+
+### Original connection command and BSS selection (2026-12-10 11:17 Warsaw)
+
+Candidate selection checks the actual original request against the most
+recent advertisement of each eligible infrastructure BSS. Security
+qualification covers explicit Open System and split SAE exchanges, native
+cipher/AKM availability, compatible AP and STA RSNEs and required PMF;
+combined external authentication remains unqualified. 6 GHz restrictions
+are checked during selection, Prepare and split association. Channel
+selection tries mutually supported contiguous widths from widest to
+narrowest. Every possible firmware fallback waveform must satisfy the
+same board, native permit and shared RF/DFS evaluator as reservation.
+
+Cache selection returns the winning qualification together with the
+original hold. Prospective RF evaluation does not mint a network grant
+or consume an ownership serial. Prepare revalidates the original BSS
+security and exact selected channel before acquiring real authority.
+Preview is advisory: allocation and all current authority are checked
+again at actual reservation, including capacity for the whole set.
+
+The concrete command router retains the original request and installation
+board, uses the physical association owner to allocate peer identity
+under Port serialization, and transfers the exact connection/effect to
+the original station. Rejected private selection returns the peer and
+BSS hold. Superseded secure requests are retired outside owner locks
+after prior management TX has joined. No duplicate SME or endpoint.
+Public connection admission stays disabled until original endpoint
+activation (#361), private Prepare failure recovery, terminal management
+TX and physical WCID-event fence, positive installation evidence and
+runtime RF renewal are qualified.
+
+109 focused BSS/profile/dispatch/regulatory tests passed. Broader
+cfg80211/MT7925 all-feature regression: 608 passed, 0 failed, 3 existing
+ignored fixtures (69 suites); strict all-target/all-feature Clippy passed.
+Initial production b7bcff04 linked but had 2056/2616 B preparation and
+association frames. 4c48b241 separates security decoding from the
+original MLME join. Production build/modpost and all five Rust stack
+audits passed, 2530 frames, maxima 2024/1064/1688/1416/520 B.
+Production module SHA256
+4ce4dcd7d6443b6b565fcf93eea2b0419de9bb5d5a394137b98c04046b63bf84.
+
+Exclusive Wyse physical regression on exact source
+4c48b24163f71eb09b0d155294baccb7fd066bb6: malformed and expired
+installation records rejected, valid zero-range record accepted, passive
+scan across all bands with 140 sequence cycles, active scan rejected,
+two fault-free firmware boot/bind/unbind cycles. Stock kernel, firmware,
+wired eno1 and removal of the temporary installation record verified;
+lease released. This validates the production board/command binding and
+existing passive path, not actual association or RF transmission.
+
+Independent diagnostic build initially linked but reserve_client_set
+had a 2088 B frame in the borrowed-policy instantiation. 7433e1ef
+separates shared RF resolution stack from reservation; final production
+and diagnostic audits recorded separately below. Evidence:
+mt7925-control-360-20261208/connection-selection-20261210.
+
+Final diagnostic source 7433e1efd7751162550f180c1a07abf43e0876c1
+passed Kbuild/modpost and stack audit, 2490 frames, maxima
+2008/1064/1688 B. Diagnostic module SHA256
+cb3c61100445c85a16f369775ca87c356a88f41d2db7f8c0972cbb997dfe8d83.
+All 55 regulatory tests passed again after the stack-only change.
+
+### Private initial preparation retirement (2026-12-10)
+
+Recovered the previous worker's exact b737f61079a8ea05db95195ef7613790fd76ae00
+checkpoint. d6132c93 separates actual never-published/cancelled native WCID
+preparation failures from uncertain firmware exposure. The latter remains
+closed/faulted and retains its exact station/peer/RF owners until a physical
+fence. The former can return the original CPU-only peer, restore the armed
+channel receipt only after the actual physical registry cancellation, and
+join the exact shared MLME drain. This releases the staged channel/RF and
+held BSS, retains the accepted request until the terminal event's original
+transport join, and does not fabricate a management frame or successful
+association. Timeout or administrative close during preparation uses the
+actual current retained drain rather than reissuing obsolete Prepare work.
+
+Two targeted hosted regressions passed: real MLME Prepare failure, timeout,
+expired drain and late completion rejection with exact split/combined
+terminal netlink bytes; and original accepted BSS hold and request buffer
+identity through physical-drain acknowledgement/cache release. Broader
+cfg80211/MT7925 all-feature regression: 610 passed, 0 failed, 3 existing
+ignored fixtures (69 suites); strict cfg80211 all-target/all-feature Clippy
+passed with the pinned nightly and managed sccache.
+
+First production build linked but stack gate found 2632/2056/2312-byte
+frames; split actual drain/terminal/dispatch boundaries. d6132c93 production
+rebuild linked and passed all five Rust stack audits, maxima
+2040/1064/1416/1688/520 bytes. The diagnostic instantiation had a 2120-byte
+failure in fail_private_prepare; 53691d74 selects the original retained
+effect by reference rather than copying both large effects. Exact latest
+production and diagnostic rebuild/audits are recorded separately.
+
+Evidence: /home/jan/build/wireless-redox/quality/issue-campaign-20261205/build/wr-mt-control-20261210-1039.
+Public connection admission stays passive-only pending endpoint activation,
+terminal management TX for exposed peers, cross-stream physical WCID-event
+fence, installation-specific positive RF evidence and runtime RF renewal.
+No new physical association, transmission or WCID-fence evidence is claimed.
+
+### Administrative retirement and physical ring attribution (2026-12-10)
+
+abf9dcefe8737610bda43de91056dbc0fcf54957 routes administrative drain
+selection through the original station and retained MLME receipt, including
+expired Recover. Superseded, unexecuted connection work is discarded without
+losing queued notices. Private retirement must match the exact retained
+cause and flags; an exposed or terminal-TX-required peer cannot take the
+private path even after expiry. Endpoint-down completion joins the original
+activation after host/scan drainage, with returned request destruction outside
+Core. 66 focused tests passed (36 dispatch, 7 reply, 23 MLME).
+
+Exact production/diagnostic Kbuild and modpost passed, ABI hashes unchanged.
+53691d74 production and diagnostic maxima were 2040/2008 B. At abf9dcef,
+production audited 2555 frames (2040/1064/1416/1688/520 B); diagnostic
+2500 (2008/1064/1688 B). Module SHA256 respectively:
+cd0a772a63b5351914a84c537d7f350a34ceaaf1d01c5f3670694862b52430e1
+and 92f2cfde58fcadce0f3013305fe70afee3f05349d5ab3c6d6547d3b503431fd2.
+
+Physical stock Wyse (7.4.0-rc1-2-cachyos-rc, firmware 20260813113118),
+Wave7 lab AP, exclusive leases for both: instrument actual NAPI poll scope
+at entry/return, derive qid from mt76_dev.napi and q_rx using exact verified
+BTF layout, independently compare qid at mt7925_queue_rx_skb. Observe early
+mt7925_rx_check descriptors (status/token records and MAC header metadata),
+queued RX descriptors and original station command/response receipts. No
+firmware or MMIO changes; temporary no-default-route lab profile, synthetic
+TX and bounded inbound UDP; management remained on eno1.
+
+| Capture | Records | Joined poll scopes | STA ACKs | Token returns | TXS | MCU MAC | Data MAC |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| TX-only | 3014 | 1566 | 140 | 995 | 30 | 238 | 14 |
+| Bidirectional, corrected observer | 26307 | 7611 | 190 | 3985 | 48 | 234 | 10453 |
+
+Five association/disconnection cycles per run, ten WCID 1/2 removal intervals
+per run, zero post-removal-submission records for the removed identity before
+next install. All measured token returns and TXS arrived on MCU qid 1/hw 0
+(512 descriptors); MAC descriptors arrived on both that ring and data qid
+0/hw 2 (1536 descriptors). Corrected bidirectional run: 10439 WCID-1 data
+MACs, 35 WCID-1 MCU MACs, zero nested/unknown/mismatch/invalid/read/output
+errors. Preliminary bidirectional capture (22776 records) had one unmatched
+poll at observer detach; corrected detach closes entry and data hooks first,
+waits for tracked scopes to return, then removes return hook. No unmatched
+scopes in corrected run. This wait only qualifies the observer, not hardware.
+Initial observer executables linked on Asus required x86-64-v3; corrected by
+managed baseline object compilation and linking against Wyse's own runtime.
+Stock kernel, disconnected profile, original profiles and eno1 route verified;
+both leases released.
+
+Evidence: qualification-20261205-genl/mt7925-control-360-20261208/
+wcid-ring-capture-20261210 (source, BTF hash/layout, raw captures, decoded
+analysis and SHA256SUMS). The full physical producer exclusion contract is
+still unresolved: empirical zero late records is not a proof of future
+exclusion. A firmware MCU acknowledgement alone cannot fence both host
+receive streams. Require actual cross-stream producer exclusion plus both
+host prefix joins before reusing an exposed WCID. Public connect remains
+closed pending this, terminal management TX, original endpoint activation
+and positive installation RF evidence/renewal.
+
+Full mac80211/cfg80211/MT7925 all-feature hosted regression: 949 passed,
+0 failed, 3 existing ignored fixtures (103 suites). Test-only refactors
+through 0eb2a796 preserve original assertions and pass strict three-crate
+all-target/all-feature Clippy. Exact kernel production code remains abf9dcef.
+Build and regression receipts: qualification-20261205-genl/
+mt7925-control-360-20261208/administrative-retirement-20261210.
+
+### Terminal management and concurrent receive-prefix ownership
+
+Commits d0a78e0c/b93f51cb/8e3e9622 retain the actual original drain
+identity, primary management link, frame subtype/reason, CPU packet and
+key epoch in the existing native management TX slot. Ordinary data queues
+close before terminal TX; management/RF remain until physical completion.
+The original wait is armed under Core before Port capacity is checked;
+actual completion wakes it. The terminal result does not release the WCID
+or acknowledge MLME Drained. No new terminal TX on Recover or replay.
+Explicit local reason is preserved; internal failure/roam without an
+explicit reason uses deauthentication reason 3. PMF selects a unique stable
+hardware pairwise epoch, permitting clear only when no PTK has ever been
+installed; removed, unstable or ambiguous keys cannot downgrade PMF.
+The exposed drain currently contains after terminal join and RF revocation:
+actual firmware removal and producer exclusion still require integration.
+
+Commit d8de31be introduces independent finite receive-prefix ownership
+(2 preallocated slots per ring/mailbox). The original scan still joins
+only the qualified MCU stream; the station entry point requires genuine
+external producer exclusion, then joins both physical receive prefixes and
+the mailbox under the command lock. Unrelated later traffic cannot extend
+the snapshot. Exact tickets prevent another drain clearing a retained
+owner. No claim that ACK, HIF idle, PLE empty or host TX completion alone
+proves station exclusion. Station entry is not yet invoked by a qualified
+physical fence provider.
+
+Focused regression: 53 passed, 0 failed (4 inbox, 13 management RX/TX,
+19 ring, 9 RX, 5 scan retirement, 3 station retirement). Targeted strict
+library and changed-test Clippy passed. Full all-target MT7925 lint attempt
+hit managed native result publication failure in unrelated ftm test.
+Previous administrative reply suite rerun passed all 7. Exact d8de31be
+production Kbuild/modpost linked; stack audit detected 2136 B execute_work.
+0962a3e2 isolates terminal transport acquisition for the 2048 B budget.
+Corrected production Kbuild/modpost and all five stack audits passed: 2574
+frames, maxima 2040/1064/1416/1688/520 B. Production module SHA256
+27724f78998597f522c3c930a372658ea917df3ee144c648deac0a94c145c1c3.
+Diagnostic audit pending. No new hardware run or
+positive RF authority in this interval. Both repositories had no open PRs
+at inspection. Evidence: qualification-20261205-genl/
+mt7925-control-360-20261208/terminal-management-and-prefix-20261210.
+
+Terminal qualification completed at 0962a3e2: production and diagnostic
+Kbuild/modpost passed, pinned kernel ABI unchanged, 2574/2515 audited
+frames with maxima 2040/2008 B. Diagnostic module SHA256
+f268d8c5259497da694f20ea4c3f8ff3af7f79e05a8305874cd5b120e795d3f6.
+Complete MT7925 all-feature regression 388 passed, 0 failed, 3 existing
+ignored fixtures; managed strict all-target/all-feature Clippy retry passed.
+
+### Exact exposed-peer removal receipts
+
+6d313b21 retains the acknowledged removal serial in every affected registry
+record independently of MLD membership. Exact Removed receipt is minted
+only from the acknowledged target; member enumeration and release validate
+the original removal even after the primary is released/reused. Rejected,
+uncertain, unrelated and stale transactions cannot acquire this receipt.
+7f68da32 adds the real STA removal encoder from the acknowledged parent
+BSS selectors, the exclusive closed-key lease removal executor, and native
+peer removal with unpublished abort/uncertain fault handling. The physical
+receive join now accepts Removed, not an arbitrary command ticket, and
+returns StationEventsJoined only after both physical prefixes and mailbox.
+Release validates the exact member and dependencies before status teardown.
+The diagnostic build instantiates these physical helpers. They are not yet
+wired into exposed MLME drain; the unsafe external producer exclusion
+precondition is deliberately unchanged. No release from a firmware ACK
+alone. BSS disconnect and key/peer lifecycle sequencing still need upper
+integration before the device can reconnect.
+
+49 identity tests followed by 55 focused tests (control 29, interface 5,
+key 8, RX 9, station 4) passed; targeted strict Clippy passed. Exact
+7f68da32 production/diagnostic Kbuild/modpost and every stack audit passed,
+2580/2531 audited frames, maxima 2040/2008 B. ABI hashes unchanged.
+Production module SHA256
+4477e09ccc171292be22a9eb61ad10c206c7ece4a7bc12e02a22644de56f970f;
+diagnostic SHA256
+0dca8ea716a4f39bbc9cd20d93ed550fe9c0d911eef90b1cc11f27a5a1ee266c.
+Receipts: qualification-20261205-genl/mt7925-control-360-20261208/
+peer-removal-receipts-20261210. No new hardware run or RF admission changes.
+
+### Exposed MLME firmware retirement (2026-12-10)
+
+The original acknowledged BASIC body now retains its exact native station
+reference, BSSID, timing, radio/own-MAC selectors and PHY modes. Client
+disconnect changes connection state without fabricating a new BSS or
+retargeting the peer. The complete closed-BSS transaction disables power
+offload, clears the ARP offload list and disconnects BASIC before station
+removal; it requires no new RF admission.
+
+Both terminal local disconnect and non-transmitting/recovery work use the
+same exposed drain. It retains the original MLME and peer incarnation,
+revokes management and data admission, joins queued/published shared TX and
+status owners, retires the shared hardware key view, and parks when an
+original completion is still pending. Native retirement inventories the
+original association links, closes RX/BA/status, removes pairwise and group
+keys with their original exclusive leases, disconnects each parent BSS,
+then removes firmware groups and dependent primaries in eligible order.
+Each acknowledged removal is recoverable from any retained member. An
+unrelated broadcast WCID, outstanding key or wrong incarnation is rejected.
+
+Production code at 8f1c3ed4 passed Kbuild/modpost against the pinned
+6.18.64-wireless-redox-wyse ABI, with 2620 audited functions and maximum
+2040/1256/1416/1688/520-byte frames (module/MT7925/cfg80211/mac80211/ieee80211).
+Module SHA256:
+3ae5d9e997c21cc955628b6a4eda9b5086b9533c750598a59d7b1c9a5659cc64.
+The 69 focused hosted tests passed. The complete three-command teardown
+regression additionally checks success, unpublished first submission,
+partial publication, ambiguous publication and firmware rejection,
+with exact ordered wire payloads and retained owner states. All 30 control
+tests and strict all-target/all-feature MT7925 Clippy pass at a9c8e594.
+Subsequent diagnostic-only commits instantiate the transport drain.
+
+The physical producer fence remains distinct: ACK/PLE-empty/HIF-idle
+do not prove all earlier WCID events have crossed both RX rings.
+The exposed path now performs firmware retirement, but requests
+containment rather than falsely reporting MLME Drained. Releasing
+the original peer, resetting disconnected BSS authority and releasing
+the RF receipt require that actual fence. No physical native association
+or transmit run was attempted in this interval.
+
+Potential physical follow-up: the reference mt792x ARB SCR bits 8/9
+gate TX/RX at 0x820e3080 and 0x820f3080. Reference timing updates use
+these bits with a short delay, not as a producer fence. Related
+mt7915/mt7996 PSE debug maps identify bits 18/20 as MDP_RXQ/SEC_RXQ,
+which overlap the ROM 0x00830dbc idle predicate; that mapping alone
+does not qualify the MT7925 layout, the remaining queues, or downstream
+DMA visibility. Do not promote this lead into a station fence without
+the actual hardware/firmware producer contract.
+
+The final diagnostic source 5569e48d also passed Kbuild/modpost with
+2587 audited functions, maximum 2008/1256/1688-byte frames.
+Diagnostic SHA256: d377fe246958e3a136805dddb73d33c6f61f1e05b235c9b9ae9d8291b7b6bd88.
+All pinned ABI input hashes matched before/after. Verified receipts:
+qualification-20261205-genl/mt7925-control-360-20261208/exposed-retirement-20261210.
+
+## Associated RF renewal and idle expiry (2026-12-10)
+
+The original connection's complete client RF reservation now has an
+independent deadline in the existing MLME deadline worker. The earliest
+expiry among the original network and all fallback grants is checked
+even when an MLME effect is pending. The worker samples the monotonic
+clock under the serialized Core lock. Expiry closes RF/TX/management
+admission and drives the original non-transmitting MLME drain; if a
+terminal drain already exists it retains its ticket and cause but
+revokes permission to transmit. WCID, DMA and status ownership remain
+retained through actual physical retirement.
+
+The original captured management packet retains its receive timestamp
+before deferred allocation/delivery. The exact native source, PMF
+admission, current association and frame are joined before a direct AP
+beacon can refresh the original complete client set. The shared parser
+requalifies channel, class and power evidence; observation freshness
+uses arrival rather than execution time and cannot exceed installation
+expiry. Older observations cannot supersede newer authorization.
+Changed constraints, malformed evidence or an expired set cannot
+resurrect the existing producers. Expiry-only renewal preserves exact
+grant/network identity, context, waveform and power constraints, so
+immutable hardware proofs remain valid only when the current shared
+grant extends the original proof under every such constraint.
+
+Hosted qualification: 59 regulatory tests, 5 network-evidence tests,
+25 MLME tests, all passed. New coverage includes real PMF-admitted
+beacon fixtures, atomic multi-waveform renewal, installation cap, stale
+and foreign observations, expired grants, changed-constraint
+retirement, idle association loss and existing terminal-ticket reuse.
+
+Native source c6ff8e2c100098cd0e7eb9f9303905f6d153e796 passed exact
+Wyse Kbuild/modpost; all pinned ABI input hashes matched before/after.
+2636 audited functions, maximum frames 2040/1256/1688/1416/520 bytes
+(module/MT7925/mac80211/cfg80211/ieee80211). Management ingress 1928 B,
+ClientLifetime::renew 600 B, retire_client_rf 552 B, client_rf_deadline
+104 B, renew_client_beacon 88 B. Module SHA256:
+73d2c4e1e3cb68920a53905ec854f63d4375c2275fc8967fb0329985191e1a2b.
+Receipts: qualification-20261205-genl/mt7925-control-360-20261208/rf-lifetime-20261210/final.
+Temporary native build outputs removed.
+
+Physical qualification must establish which original descriptor WCID
+and address class carry associated beacons. Current native capture
+requires the exact peer WCID. Reference mt792x_rx_get_wcid maps a valid
+non-unicast peer WCID to its parent VIF's default-link WCID; it does not
+prove the original descriptor classification for beacons. Existing
+stock captures retain only 32 or 64 bytes, while observed payload
+offsets can be 78/80 bytes, so they cannot prove the beacon subtype or
+addresses. Obtain full original management frames with descriptor
+metadata on the leased stock association before broadening ingress.
+The native associated-beacon path and deadline-driven physical drain
+remain unexercised on hardware. Positive installation RF evidence
+and independent RX/TXS producer exclusion remain separate gates.
+## Original interface-owned beacon descriptors (2026-12-10)
+
+Leased stock Wyse (7.4.0-rc1-2-cachyos-rc, firmware
+____000000-20260813113118) and the existing Wave7 lab AP were used to
+capture full original RXD plus management frame bytes within monotonic
+intervals bounded by confirmed associations. Both BTF hashes matched.
+The observer correlated the actual NAPI ring, checked its independent
+queue identity, and retained exact command/ACK records and the full
+target BSSID beacon, not unrelated data or authentication payloads.
+A temporary NetworkManager profile with no default route preserved
+wired management and was removed after each trial.
+
+Dual-link capture trial-a2S6TL: 38 direct 6 GHz beacons from
+4e:5a:6f:5a:bb:16 carried WCID 19, address class 3, qid 1/hardware
+ring 0 and payload offset 88. One 2.4 GHz beacon from the secondary
+BSSID carried unmapped WCID 0xfff. All 419 observer entries/exits
+matched, no errors, 115 records. The actual STA BASIC/ACK identifies
+the 6 GHz peer as WCID 1 with BSS 0 (interface WCID 19).
+Forced 2.4 GHz single-link trial-6Yzf0P: nine direct beacons from
+70:5a:6f:5a:bb:16 carried WCID 19, class 3, same ring and offset.
+All 308 observer entries/exits matched, no errors, 49 records.
+Thus an exact peer WCID is not sufficient to receive associated
+beacons. The unmapped secondary-link frame does not authorize an
+address-only fallback. The initial 5 GHz profile did not associate;
+it contributes no qualified observations.
+
+Native source 7d22aeb9 routes a stock-qualified class-3 direct
+broadcast AP beacon through its original active interface registry
+incarnation and the unique exact associated child matching the
+transmitter/BSSID. It then uses the existing open link, key tables,
+software integrity owner and deferred original Source validation.
+The Capture identifies which original descriptor owner was used,
+without duplicating a Station receipt. Other management frames
+continue to require the peer WCID; unknown WCIDs, inactive/foreign
+parents, ambiguous matching links and malformed/protected descriptor
+classes do not use this route. BIP and BIGTK validation, replay and
+RF renewal remain the existing shared path. Hosted tests cover both
+peer and parent captures, admitted clear and BIGTK beacons, replay,
+closed peer, ambiguity, unowned/foreign interfaces, foreign BSSID,
+wrong class and nonbeacon frames.
+
+The Rust example associated_beacon_capture decodes the original
+records using production RXD and management parsers and rejects
+truncation, invalid ring geometry, incorrect BSSID and empty
+association windows. 16 management RX and two decoder tests passed;
+strict focused all-feature Clippy passed. Evidence directory:
+qualification-20261205-genl/mt7925-control-360-20261208/associated-beacon-capture-20261210.
+Both physical leases released; original stock AP configuration and
+wired management retained. This is stock receive-route qualification,
+not proof of native association or RX/TXS producer exclusion.
+
+Exact native production Kbuild/modpost at 7d22aeb9 passed against
+the pinned 6.18.64-wireless-redox-wyse ABI; all input hashes matched
+before and after. 2639 audited frames, maxima 2040/1256/1688/1416/520
+bytes (module/MT7925/mac80211/cfg80211/ieee80211). New management
+identity frame 1208 bytes. Module SHA256:
+b90524a1e1b9c3e0c8d163a4c86a603d241cbab86c670d6d55c53cd78de768c1.
+The usual non-allocatable .stack_sizes modpost warnings are due
+to the explicit stack audit. Evidence hashes in SHA256SUMS.
+
+### Original Wave7 advertisement replay (2026-12-10)
+
+The stock capture records from the interface-WCID qualification above
+were replayed through the real RXD, clear-management, network-advertisement
+and RF evidence parsers. All 38 6 GHz beacons agree on primary 5, 5975 MHz,
+160 MHz center 6025 MHz, LPI and ordinary-client PSD -1 dBm/MHz.
+The separate subordinate-client +5 dBm/MHz TPE is not ordinary-client
+authority. All ten 2.4 GHz observations agree on primary 1, 2412 MHz,
+20 MHz, legacy and 20 dBm country EIRP; one unmapped-WCID observation
+remains discovery-only, not an associated renewal source.
+
+Two byte-exact MAC-frame fixtures are retained in
+`crates/mt7925/tests/fixtures/`:
+
+- `wave7-2ghz-beacon.bin`: trial-6Yzf0P, monotonic ns
+  14843082177702, 381 bytes, SHA-256
+  3319bef2d05afe26ba9fe65bcb2c5b30f383808b1700152f5f0b48502cd93945.
+- `wave7-6ghz-beacon.bin`: trial-a2S6TL, monotonic ns
+  14580114229817, 357 bytes, SHA-256
+  22c71850cbf30d4bb610632b490f7e31a3d318022ac7edf67defd38c34c76cde.
+
+Both records originated on WCID 19. The regression checks native
+STA capability encoding with the modeled two-stream hardware
+capabilities, AP evidence at all applicable fallback widths, and the
+exact expiration boundary. The offline replay has no stock key material
+and does not establish PMF verification or live native TX permission.
+The 6 GHz AP's density limit must additionally bound every autonomous
+and host emission in the actual native SKU; no spreading credit or
+installation power/gain evidence is inferred from these captures.
+
+Evidence: associated-beacon-capture-20261210/rf-replay-20261210
+under the existing Wyse qualification evidence directory. Ten focused
+tests and strict Clippy passed.
+
+### Stock peer-directed authentication and association RXD (2026-12-10)
+
+Two stock associations were captured with both Wyse and Wave7 leased:
+2.4 GHz single-link (trial-tE9N7K), and the 6 GHz setup link of a
+successful two-link MLO association (trial-M9pMHf). Every relevant
+response arrived on original peer WCID 1, address class 1, qid 1/hw 0,
+payload offset 88, after the exact STA BASIC install and successful
+matching MCU ACK for the transmitting AP. The 2.4 GHz responses
+arrived 35.029/47.171/73.001 ms after ACK; 6 GHz responses
+153.182/165.502/189.593 ms after ACK. Both authentication exchanges
+were SAE algorithm 3, sequence 1/status 126 (H2E) and sequence 2/status
+0. Only the authentication fixed fields were retained. Both complete
+association responses reported status 0 and AID 1.
+
+Observer scope joins were 301/301 and 383/383 with zero nested,
+unknown, mismatch, invalid, read, and output errors; 39/71 total
+records. The original interface was disconnected and temporary
+profiles removed after both trials, with wired management unchanged.
+This independently corroborates the peer-only pre-association route:
+do not generalize the separately qualified interface-owned beacon
+route to authentication or association responses.
+
+Byte-exact RXD and MAC frame fixtures in crates/mt7925/tests/fixtures:
+
+- wave7-2ghz-assoc-rxd.bin, ns 17319501506496, 342 bytes,
+  SHA256 10419b23f7dcf965795453b3591e1986d789c52fcf139afdac0f34bf8f721279.
+- wave7-6ghz-assoc-rxd.bin, ns 17350748940986, 534 bytes,
+  SHA256 36cd386eccc5c16f5a6db982e0a9d2316613d5651f5a0b2d3900633696f6b7cd.
+
+The physical response regressions decode the original RXD, capture
+against the exact active peer/parent revisions, reject a parent-WCID
+substitution and feed the successful responses through the native
+association offer and STA encoder. The native offer is modeled from
+the captured beacon and local two-stream profile, not asserted to be
+identical to the stock supplicant's original offer. Both 20 MHz and
+160 MHz response negotiation succeed. This is not a native association
+or an old-event producer fence. Evidence (observer source, exact
+capture streams, command/ACK correlation decoder, hashes):
+qualification-20261205-genl/mt7925-control-360-20261208/
+management-rxd-capture-20261210.
+
+### Explicit netlink station retirement (2026-12-10)
+
+The concrete MT7925 frontend now forwards Disconnect, Deauthenticate
+and Disassociate to the original shared MLME connection. The native
+owner validates the activation, socket and peer; accepts only the
+original drain effect; closes data publication immediately; and retains
+the original optional terminal IEs under that drain ticket. A local
+state change closes management/RF admission without transmitting.
+A duplicate request does not replace the retained terminal owner.
+The terminal management encoder and physical slot check both the
+reason and the full exact IE stream, including its validated extent.
+The selected PMF key epoch and original station/link receipt still
+qualify publication. Retirement completion remains a separate physical
+join, not the netlink ACK or TX completion.
+
+The concrete adapter also forwards the existing key, controlled-port
+authorization and control-port packet operations to their original
+owners. The production capability gate remains passive until physical
+qualification, not merely successful command routing.
+
+Hosted dispatch and management RX/TX suites passed (37 + 17 tests)
+and strict Clippy passed. Evidence directory:
+qualification-20261205-genl/mt7925-control-360-20261208/
+explicit-disconnect-20261210.
+
+Additional ROM cross-reference scan on the captured 0x00800000 ROM
+confirmed pointer table slots 0x82912c -> 0x830dbc (PSE predicate),
+0x82909c -> 0x831892 (per-WCID PLE), and 0x8299ac -> 0x83247c
+(HIF busy). Their patch wrappers include e008132a, e007d152 and
+e007937a respectively. The scan is retained in
+/home/jan/analysis/mt7925-station-fence-20261210. These are corroborating
+call paths, not evidence that outstanding producers have been excluded
+or that all earlier DMA publications are visible.
+
+The final dispatcher split passed native Wyse Kbuild/modpost. All
+2643 emitted stack frames meet the 2048-byte budget (module maximum
+2040; MT7925 1256; mac80211 1688; cfg80211 1416; ieee80211 520).
+The original pinned ABI hashes matched. Module SHA256:
+89471af04819f3c915c95d4d1785d0fac8208a4a86348cd3d46db1f6f141ef2b.
+The expected non-allocatable stack-size section modpost warnings
+remain diagnostic only.
+
+### Closed client BSS deactivation (2026-12-10)
+
+Before removing any member of an exposed peer group, the original
+station owner closes and joins all peer, broadcast and interface
+admission, retires shared TX and BA, and removes the original installed
+key scopes. Each closed client BSS is then disabled, its ARP offload
+cleared, and its original BASIC profile updated to inactive with the
+original peer WCID retained. Acknowledged inactive parents remain
+closed across retries; the operation does not resurrect admission.
+Only after all parents reach that state may dependency-ordered peer
+removal proceed. The exact removed-group receipts remain retained.
+
+This ordering does not prove that the firmware has excluded old
+WCID/key or BSS/link producers (including CNM). Both hardware receive
+prefixes and the original mailbox must still join after that exclusion,
+before releasing any original owners or restoring disconnected BASIC.
+
+Exact source 8562d88e7e768f8773c1cc32402260055286e2dd passed native
+Wyse Kbuild/modpost, pinned ABI verification before and after the
+build, and stack audit of 2655 functions. Maximum frames in the
+module/MT7925/cfg80211/mac80211/ieee80211 objects were
+2040/1256/1416/1688/520 bytes respectively (2048-byte limit).
+Module SHA256 a261e72716a7a284e756b97a046040d576c0fb005bd10afbdd4621e07f85e7db.
+Compact verified receipt: qualification-20261205-genl/
+mt7925-control-360-20261208/bss-deactivation-8562d88e.
+The recovery merge ccef22d845adbb8c52cf03447ee347b54f7edb46
+changes only ath12k sources and ath12k qualification documents relative
+to the tested revision; the MT7925 production build inputs are unchanged.
+
+### Disconnected BASIC restoration and complete peer-scope join (2026-12-10)
+
+Disconnected BASIC restoration checkpoint c0847234 passed native
+production/diagnostic Kbuild, ABI and stack qualification (2668/2640
+functions, maxima 2040/2008 bytes). The subsequent association-scope
+implementation e88cd72c retains all acknowledged removal groups under
+one exact original peer receipt. The receipt binds interface, peer,
+boot epoch, removal serial and retained member count. The engine joins
+both receive prefixes and the original mailbox only after physical
+producer exclusion. Release preflights every original owner before
+mutation, rejects foreign/reused identities and partially retired
+groups, retires the CPU peer, and returns the original inactive
+parents for restoration. Mutation failure faults the device.
+
+The 52 focused control/inbox/RX/station-retirement tests and strict
+Clippy passed. Exact native revision f5616670 (probe-only lifetime
+correction after e88cd72c) passed both production and diagnostic
+Kbuild/modpost, pinned ABI verification, and all 2671/2653 audited
+stack frames (maxima 2040/2008 bytes). Module hashes:
+production e1ee1bae5f53f9e37abdc6621decf9c6aabbf180a389b851b18d3a8a6690783d;
+diagnostic 9348e22b4aa781c9c524d3fb17fa3d62fe792011c4721cfa1a7e903181847d82.
+All eight compact receipt entries verified:
+qualification-20261205-genl/mt7925-control-360-20261208/peer-scope-f5616670.
+The diagnostic probe instantiates the new join/release path. Live
+terminal MLME completion remains gated by physical exclusion and
+event-publication proof; this is not yet a live disconnect result.
+
+### Physical ARB gating during HIF suspend (2026-12-10)
+
+ROM resolver 0x82e6ea maps logical fields 0/1 to bits 8/9 of
+0x820e3000/0x820f3000; fields 0x622/0x623/0x624 map to bits
+4/2/0 of each ARB base + 0x14. ROM 0x82e852 clears fields
+0x622/0x624, requests bit 2 and polls its clearing, returning 4
+on timeout. ROM 0x82ed08 masks bit 2 when saving that register,
+and 0x82ed1c restores it. Firmware e007a7aa controls per-band
+mode state. The stock HIF suspend handler calls mode 1 for both
+bands before e0082162(1); resume calls mode 0 before e0082162(0).
+Some mode-state reset branches ignore the reset result; these
+cannot substitute for a verified producer fence.
+
+Five guarded stock-driver HIF suspend/resume cycles on disconnected
+Wyse confirmed both ARB registers read 0xf0007700 while suspended
+and 0xf0007400 after resume, establishing the bits 8/9 gate
+transition. Both offset-0x14 registers read 0 while suspended and
+1 after resume. PSE 0x820c80b4 changed 0 -> 0x1b00 -> 0 and
+firmware word 0x022301a4 changed 0 -> 0x10000 -> 0. Pre-suspend
+zero ARB readings are not evidence of register contents because
+clock/power/accessibility may differ. All command statuses were
+zero. Observed suspend/resume durations were 17.103–17.346 ms
+and 8.283–9.700 ms, not timing guarantees.
+
+No packet capture was performed in this experiment. The MAC gate
+transition does not prove that earlier deferred RX/TXS/CNM/BSS
+events have reached the host rings, or that old per-WCID producers
+cannot resume. Keep the live retirement gate closed pending that
+proof. Stock driver, disconnected state and Ethernet management
+were restored and verified, and the hardware lease released.
+Evidence: qualification-20261205-genl/mt7925-control-360-20261208/
+hif-arb-20261210 (11 verified SHA256 entries). ROM disassembly and
+cross-references: /home/jan/analysis/mt7925-station-fence-20261210/
+arb-pse-register-xrefs.

@@ -6,6 +6,9 @@
 //! select the current board CLC and acknowledge its signed PL record.
 //! Missing installation evidence permits only reception.
 
+#[path = "board_policy/record.rs"]
+pub mod record;
+
 use wireless_cfg80211::regulatory as rf;
 use wireless_ieee80211::channel::{Band, Channel};
 
@@ -138,7 +141,7 @@ pub struct PowerRange {
 /// are useful for first receive-only boot. No environment is inferred
 /// from the regulatory country or country IE.
 #[derive(Clone, Copy, Debug)]
-pub struct Installation<'a> {
+pub struct Installation<R> {
     /// Independently selected country; this captured policy is PL only.
     pub country: Country,
     /// Confirmed installation environment.
@@ -146,7 +149,7 @@ pub struct Installation<'a> {
     /// Absolute monotonic expiry of this authority.
     pub expires_ms: u64,
     /// Sorted, disjoint power evidence intervals. Gaps confer no TX grant.
-    pub ranges: &'a [PowerRange],
+    pub ranges: R,
 }
 
 /// Qualification failure.
@@ -356,30 +359,35 @@ const fn environment(value: Environment) -> rf::Environment {
     }
 }
 
-fn installation_valid(installation: Installation<'_>, now: u64) -> bool {
+fn range_valid(range: &PowerRange) -> bool {
+    range.start_khz < range.end_khz
+        && range.power.valid()
+        && SPECTRUM
+            .iter()
+            .any(|&(_, start, end)| start <= range.start_khz && range.end_khz <= end)
+}
+
+fn installation_valid<R: AsRef<[PowerRange]>>(installation: &Installation<R>, now: u64) -> bool {
+    let ranges = installation.ranges.as_ref();
     installation.expires_ms > now
-        && installation.ranges.iter().all(|range| {
-            range.start_khz < range.end_khz
-                && range.power.valid()
-                && SPECTRUM
-                    .iter()
-                    .any(|&(_, start, end)| start <= range.start_khz && range.end_khz <= end)
-        })
-        && installation
-            .ranges
+        && ranges.iter().all(range_valid)
+        && ranges
             .windows(2)
             .all(|pair| pair[0].end_khz <= pair[1].start_khz)
 }
 
 /// Board authority bound to the current firmware inventory and installation.
 #[derive(Clone, Copy, Debug)]
-pub struct Board<'a> {
-    installation: Installation<'a>,
+pub struct Board<R> {
+    installation: Installation<R>,
+    scan_layout: crate::scan::retirement::Layout,
+    station_layout: crate::station::retirement::Layout,
+    hif_layout: crate::hif::PcieGateLayout,
     unii: u8,
     eht: bool,
 }
 
-impl<'a> Board<'a> {
+impl<R: AsRef<[PowerRange]>> Board<R> {
     /// Validate the actual boot inventory's selected CLC. Both original
     /// power tables and the signed PL entry must exist. Their opaque
     /// contents are verified/programmed by the original native transaction.
@@ -392,18 +400,20 @@ impl<'a> Board<'a> {
         caps: Capabilities,
         digests: Digests,
         clc: Option<Clc<'_>>,
-        installation: Installation<'a>,
+        installation: Installation<R>,
         now: u64,
     ) -> Result<Self, Error> {
         if identity != Identity::WYSE || installation.country.bytes() != *b"PL" {
             return Err(Error::Identity);
         }
-        if !installation_valid(installation, now) {
+        if !installation_valid(&installation, now) {
             return Err(Error::Installation);
         }
-        if digests != Digests::WYSE {
-            return Err(Error::Firmware);
-        }
+        let scan_layout =
+            crate::scan::retirement::Layout::qualify(digests).ok_or(Error::Firmware)?;
+        let station_layout =
+            crate::station::retirement::Layout::qualify(digests).ok_or(Error::Firmware)?;
+        let hif_layout = crate::hif::PcieGateLayout::qualify(digests).ok_or(Error::Firmware)?;
         let clc = clc.ok_or(Error::Firmware)?;
         if !caps.firmware_regulatory()
             || clc
@@ -426,19 +436,47 @@ impl<'a> Board<'a> {
                 unii &= rule.channel_flags();
             }
         }
+        let eht = caps.phy.supports_eht()
+            && clc
+                .eht
+                .is_some_and(|table| !table.blocks_eht(installation.country));
         Ok(Self {
             installation,
+            scan_layout,
+            station_layout,
+            hif_layout,
             unii,
-            eht: caps.phy.supports_eht()
-                && clc
-                    .eht
-                    .is_some_and(|table| !table.blocks_eht(installation.country)),
+            eht,
         })
+    }
+
+    /// Absolute expiry of the already validated installation authority.
+    #[must_use = "bound operation lifetime to the qualified installation"]
+    pub const fn expires_ms(&self) -> u64 {
+        self.installation.expires_ms
+    }
+
+    /// Exact layout authority retained from the validated firmware digests.
+    #[must_use = "use only the scan layout qualified for the installed firmware"]
+    pub const fn scan_layout(&self) -> crate::scan::retirement::Layout {
+        self.scan_layout
+    }
+
+    /// Exact firmware station cleanup layout.
+    #[must_use = "retain the qualified station layout for retirement"]
+    pub const fn station_layout(&self) -> crate::station::retirement::Layout {
+        self.station_layout
+    }
+
+    /// Exact firmware `PCIe` HIF hardware gate layout.
+    #[must_use = "retain the qualified HIF gate layout"]
+    pub const fn hif_layout(&self) -> crate::hif::PcieGateLayout {
+        self.hif_layout
     }
 
     /// Original native country control input.
     #[must_use = "retain the same domain in both RF owners"]
-    pub const fn domain(self) -> Domain {
+    pub const fn domain(&self) -> Domain {
         Domain {
             environment: self.installation.environment,
             unii: self.unii,
@@ -450,7 +488,7 @@ impl<'a> Board<'a> {
     /// Intersect actual frontend limits with the installed two-chain board.
     /// No conducted-power ceiling is invented for unqualified bands.
     #[must_use = "use these limits to construct the live boot profile"]
-    pub fn profile_limits(self, mut frontend: profile::Limits) -> profile::Limits {
+    pub fn profile_limits(&self, mut frontend: profile::Limits) -> profile::Limits {
         frontend.streams = frontend.streams.min(2);
         for (limit, &(band, start, end)) in frontend.bands.iter_mut().zip(&SPECTRUM) {
             let Some(limit) = limit.as_mut() else {
@@ -459,6 +497,7 @@ impl<'a> Board<'a> {
             let ceiling = self
                 .installation
                 .ranges
+                .as_ref()
                 .iter()
                 .filter(|range| {
                     start <= range.start_khz
@@ -485,10 +524,10 @@ impl<'a> Board<'a> {
         frontend
     }
 
-    fn span_power(self, start: u32, end: u32) -> Option<Power> {
+    fn span_power(&self, start: u32, end: u32) -> Option<Power> {
         let mut cursor = start;
         let mut resolved: Option<Power> = None;
-        for range in self.installation.ranges {
+        for range in self.installation.ranges.as_ref() {
             if range.end_khz <= cursor {
                 continue;
             }
@@ -506,7 +545,7 @@ impl<'a> Board<'a> {
 
     /// Original native board limit for the full primary occupied spectrum.
     #[must_use = "missing installation evidence means receive-only"]
-    pub fn limit(self, channel: Channel) -> Option<BoardLimit<'static>> {
+    pub fn limit(&self, channel: Channel) -> Option<BoardLimit<'static>> {
         let freq = channel.frequency_khz()?;
         self.span_power(freq.checked_sub(10_000)?, freq.checked_add(10_000)?)
             .map(Power::board_limit)
@@ -515,7 +554,7 @@ impl<'a> Board<'a> {
     /// Shared RF waveform evidence for the entire operating definition,
     /// including every subchannel. No unmeasured PSD spreading credit.
     #[must_use = "use actual installation evidence for every TX grant"]
-    pub fn power(self, definition: rf::ChannelDef) -> Option<rf::PowerEvidence> {
+    pub fn power(&self, definition: rf::ChannelDef) -> Option<rf::PowerEvidence> {
         let mut power: Option<Power> = None;
         for sub in definition.subchannels() {
             let current = self.span_power(sub.center_khz - 10_000, sub.center_khz + 10_000)?;
@@ -533,12 +572,13 @@ impl<'a> Board<'a> {
     /// installation evidence. A neighboring TX range cannot authorize a
     /// missing half of an occupied channel. `AUTO_BW` joins contiguous pieces;
     /// each overlapping restriction still applies to every subchannel.
-    pub fn board_rules(self) -> impl Iterator<Item = rf::Rule> + 'a {
+    pub fn board_rules(&self) -> impl Iterator<Item = rf::Rule> + '_ {
         SPECTRUM.into_iter().flat_map(move |(band, start, end)| {
             let mut cursor = start;
             let mut ranges = self
                 .installation
                 .ranges
+                .as_ref()
                 .iter()
                 .filter(move |range| start <= range.start_khz && range.end_khz <= end)
                 .peekable();
@@ -576,7 +616,7 @@ impl<'a> Board<'a> {
     /// # Errors
     /// Workspace does not exactly fit the real profile/installation.
     pub fn resolve<'out>(
-        self,
+        &self,
         profile: Profile,
         snapshot: &'out mut [ChannelSnapshot],
         radio: &'out mut [rf::RadioChannel],
@@ -642,7 +682,7 @@ impl<'a> Board<'a> {
         })
     }
 
-    fn channel(self, band: BandProfile, channel: Channel) -> (ChannelSnapshot, rf::RadioChannel) {
+    fn channel(&self, band: BandProfile, channel: Channel) -> (ChannelSnapshot, rf::RadioChannel) {
         let mut snap = ChannelSnapshot {
             channel,
             flags: flags::DISABLED | band.flags(),
@@ -679,8 +719,6 @@ impl<'a> Board<'a> {
             radar_regions: rf::DfsRegions::NONE,
         };
         if let Some((limits, restrictions, width)) = country_channel(channel)
-            && (!restrictions.intersects(INDOOR)
-                || self.installation.environment == Environment::Indoor)
             && (channel.band != Band::Ghz6 || self.unii & 2 != 0)
         {
             snap.flags = band.flags() | native_flags(restrictions) | width_flags(width);

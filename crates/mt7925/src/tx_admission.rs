@@ -713,7 +713,10 @@ fn qualify_packet(
             let port = peer
                 .policy
                 .cleartext
-                .admit(intent.key.is_some(), peer.policy.port)
+                .admit(
+                    intent.key.is_some(),
+                    peer.policy.port().map_err(|_| Error::Port)?,
+                )
                 .map_err(|_| Error::Port)?;
             let control_port = frame
                 .protocol
@@ -751,8 +754,7 @@ fn qualify_packet(
 /// PHY classes that the acknowledged BASIC mode bytes permit on this band.
 /// Other-band bits are irrelevant; legacy fallback for HT/VHT/HE/EHT is
 /// included on 2.4/5 GHz. 6 GHz is governed by HE/EHT authority.
-const fn modes(bss: &TxBss, channel: ChannelContext) -> [bool; 4] {
-    let [base, ext] = bss.phy_mode;
+const fn modes([base, ext]: [u8; 2], channel: ChannelContext) -> [bool; 4] {
     match channel.control.band {
         Band::Ghz2 => [
             base & 2 != 0,
@@ -799,6 +801,89 @@ fn narrower(channel: ChannelContext) -> Option<ChannelContext> {
     })
 }
 
+/// Widths that a programmed fixed-rate waveform can occupy. Legacy
+/// modulation always uses the primary 20 MHz; HE uses the same
+/// primary-aligned width possibilities as native rate fallback.
+pub fn fixed_geometries(channel: ChannelContext, phy: Phy) -> impl Iterator<Item = ChannelContext> {
+    let first = if matches!(phy, Phy::Cck | Phy::Ofdm) {
+        ChannelContext {
+            center: channel.control,
+            second: None,
+            width: Bandwidth::Mhz20,
+            ..channel
+        }
+    } else {
+        channel
+    };
+    core::iter::successors(Some(first), |channel| narrower(*channel))
+}
+
+/// Enumerate every waveform that acknowledged BASIC modes can emit,
+/// including autonomous rate fallback and primary-aligned bandwidth fallback.
+///
+/// A fixed-rate frame narrows the PHY set to its actual programmed slot.
+/// This is shared by RF reservation and packet admission.
+/// # Errors
+/// Invalid or unsupported channel geometry, no eligible PHY, or an
+/// unsupported fixed-rate slot.
+pub fn required_waveforms(
+    channel: ChannelContext,
+    phy_mode: [u8; 2],
+    fixed: Option<u8>,
+) -> Result<impl Iterator<Item = (ChannelContext, Phy)>, Error> {
+    channel.body().map_err(|_| Error::Radio)?;
+    if !matches!(
+        channel.width,
+        Bandwidth::Mhz20 | Bandwidth::Mhz40 | Bandwidth::Mhz80 | Bandwidth::Mhz160
+    ) {
+        return Err(Error::Radio);
+    }
+    let allowed = modes(phy_mode, channel);
+    let required = if let Some(rate) = fixed {
+        // A fixed slot is admissible only when native boot programmed
+        // that exact waveform. 6 GHz uses HE rather than legacy OFDM.
+        let index = match crate::legacy::fixed_phy(rate).ok_or(Error::Radio)? {
+            Phy::Cck => 0,
+            Phy::Ofdm => 1,
+            Phy::He => 2,
+            Phy::Eht => 3,
+        };
+        if !allowed[index] {
+            return Err(Error::Radio);
+        }
+        core::array::from_fn(|i| i == index)
+    } else {
+        allowed
+    };
+    if !required.iter().any(|mode| *mode) {
+        return Err(Error::Radio);
+    }
+    // Validate the entire geometry chain before providing an iterator.
+    let mut geometry = channel;
+    while geometry.width != Bandwidth::Mhz20 {
+        geometry = narrower(geometry).ok_or(Error::Radio)?;
+        geometry.body().map_err(|_| Error::Radio)?;
+    }
+    Ok([Phy::Cck, Phy::Ofdm, Phy::He, Phy::Eht]
+        .into_iter()
+        .zip(required)
+        .filter(|&(_, enabled)| enabled)
+        .flat_map(move |(phy, _)| {
+            let first = if matches!(phy, Phy::Cck) || (phy == Phy::Ofdm && fixed.is_some()) {
+                ChannelContext {
+                    center: channel.control,
+                    second: None,
+                    width: Bandwidth::Mhz20,
+                    ..channel
+                }
+            } else {
+                channel
+            };
+            core::iter::successors(Some(first), |channel| narrower(*channel))
+                .map(move |geometry| (geometry, phy))
+        }))
+}
+
 #[inline(never)]
 fn qualify_rf(
     candidate: &Candidate<'_>,
@@ -815,69 +900,26 @@ fn qualify_rf(
         return Err(Error::Radio);
     }
     let channel = candidate.bss.channel.ok_or(Error::Bss)?;
-    let allowed = modes(candidate.bss, channel);
-    let required = if let Some(rate) = frame.fixed {
-        // Native startup installs the reference legacy rate table 14..25.
-        // Other indices have no proven programming/PHY authority here.
-        let index = match crate::legacy::fixed(rate).ok_or(Error::Radio)?.modulation {
-            crate::legacy::Modulation::Cck => 0,
-            crate::legacy::Modulation::Ofdm => 1,
+    let mut waveforms = Waveforms::default();
+    for (geometry, phy) in required_waveforms(channel, candidate.bss.phy_mode, frame.fixed)? {
+        let requirement = Waveform {
+            interface: grant.interface,
+            station: candidate.record.station,
+            peer: candidate.peer.map(|peer| peer.link),
+            channel: geometry,
+            usage: grant.usage,
+            phy,
         };
-        if !allowed[index] {
+        let permit = permit(requirement).map_err(|_| Error::Radio)?;
+        if !radio.current(permit)
+            || permit.channel() != geometry
+            || permit.usage() != grant.usage
+            || permit.phy() != phy
+            || permit.limit().is_none()
+        {
             return Err(Error::Radio);
         }
-        core::array::from_fn(|i| i == index)
-    } else {
-        allowed
-    };
-    if !required.iter().any(|mode| *mode) {
-        return Err(Error::Radio);
-    }
-    let mut waveforms = Waveforms::default();
-    for (index, phy) in [Phy::Cck, Phy::Ofdm, Phy::He, Phy::Eht]
-        .into_iter()
-        .enumerate()
-    {
-        if !required[index] {
-            continue;
-        }
-        // A fixed legacy rate occupies the primary 20 MHz. Autonomous
-        // HT/VHT/HE/EHT fallback can use every narrower primary-aligned
-        // width; the native SKU and shared PSD/power ceiling may differ.
-        let mut geometry = if phy == Phy::Cck || frame.fixed.is_some() {
-            ChannelContext {
-                center: channel.control,
-                second: None,
-                width: Bandwidth::Mhz20,
-                ..channel
-            }
-        } else {
-            channel
-        };
-        loop {
-            let requirement = Waveform {
-                interface: grant.interface,
-                station: candidate.record.station,
-                peer: candidate.peer.map(|peer| peer.link),
-                channel: geometry,
-                usage: grant.usage,
-                phy,
-            };
-            let permit = permit(requirement).map_err(|_| Error::Radio)?;
-            if !radio.current(permit)
-                || permit.channel() != geometry
-                || permit.usage() != grant.usage
-                || permit.phy() != phy
-                || permit.limit().is_none()
-            {
-                return Err(Error::Radio);
-            }
-            waveforms.insert(phy, geometry.width)?;
-            if geometry.width == Bandwidth::Mhz20 {
-                break;
-            }
-            geometry = narrower(geometry).ok_or(Error::Radio)?;
-        }
+        waveforms.insert(phy, geometry.width)?;
     }
     Ok(waveforms)
 }

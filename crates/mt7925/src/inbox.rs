@@ -5,8 +5,8 @@
 //! into a mailbox does not copy its packet bytes or allocate memory.
 
 use crate::{
+    mcu_rx::Origin,
     rx::{self, Frame},
-    session::Epoch,
 };
 
 /// Stable caller-owned slots for a bounded FIFO.
@@ -140,7 +140,7 @@ pub enum Error {
 #[derive(Debug)]
 pub struct Message<S> {
     storage: S,
-    epoch: Option<Epoch>,
+    origin: Option<Origin>,
     count: usize,
     length: usize,
 }
@@ -156,7 +156,7 @@ impl<S: rx::Storage> Message<S> {
         }
         Ok(Self {
             storage,
-            epoch: None,
+            origin: None,
             count: 0,
             length: 0,
         })
@@ -167,8 +167,8 @@ impl<S: rx::Storage> Message<S> {
     ///
     /// # Errors
     /// Storage is occupied, too small, or the frame no longer owns all bytes.
-    pub fn fill(&mut self, epoch: Epoch, frame: &mut Frame<'_, S::Owner>) -> Result<(), Error> {
-        if self.epoch.is_some() {
+    pub fn fill(&mut self, origin: Origin, frame: &mut Frame<'_, S::Owner>) -> Result<(), Error> {
+        if self.origin.is_some() {
             return Err(Error::Storage);
         }
         let count = frame.fragments().count();
@@ -191,14 +191,14 @@ impl<S: rx::Storage> Message<S> {
         }
         self.count = count;
         self.length = frame.length();
-        self.epoch = Some(epoch);
+        self.origin = Some(origin);
         Ok(())
     }
 
-    /// Epoch carried with the queued frame, including before a copy.
+    /// Original epoch and physical receive stream, including before a copy.
     #[must_use = "match the message to the active MCU session"]
-    pub const fn epoch(&self) -> Option<Epoch> {
-        self.epoch
+    pub const fn origin(&self) -> Option<Origin> {
+        self.origin
     }
 
     /// Copy the complete response into the caller's contiguous scratch
@@ -211,7 +211,7 @@ impl<S: rx::Storage> Message<S> {
         scratch: &mut [u8],
         bytes: impl for<'a> Fn(&'a S::Owner) -> &'a [u8],
     ) -> Result<usize, Error> {
-        if self.epoch.is_none() {
+        if self.origin.is_none() {
             return Err(Error::Incomplete);
         }
         let output = scratch.get_mut(..self.length).ok_or(Error::Extent)?;
@@ -243,7 +243,7 @@ impl<S: rx::Storage> Message<S> {
         for slot in &mut self.storage.slots_mut()[..self.count] {
             *slot = None;
         }
-        self.epoch = None;
+        self.origin = None;
         self.count = 0;
         self.length = 0;
     }
