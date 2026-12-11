@@ -4187,21 +4187,30 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             .ok_or(dispatch::Error::STALE)
     }
 
-    /// Join the shared inventory retirement and the original station in
-    /// the same serialization. No fallible owner check follows the
-    /// inventory mutation; the returned station drops outside Core.
-    pub(crate) fn retire_station(
+    /// Destroy the original station only in terminal device retirement.
+    /// The PCI proof has joined every native producer; the original host
+    /// registration and terminal callbacks have also been joined. Retained
+    /// software/RF state belongs to this dead device graph, never a new
+    /// interface. The returned station is destroyed outside Core.
+    pub(crate) fn retire_station_after_device(
         &mut self,
         registry: &mut Registry<'_, impl ProfileSource>,
         id: InterfaceId,
     ) -> dispatch::Result<KBox<StationOwner>> {
-        self.station_idle(id)?;
-        let slot = self
-            .stations
-            .iter_mut()
+        if !self.status_empty() {
+            return Err(dispatch::Error::BUSY);
+        }
+        let slot = self.stations.iter_mut()
             .find(|slot| slot.as_ref().is_some_and(|owner| owner.id == id))
             .ok_or(dispatch::Error::STALE)?;
-        registry.retire_interface_drained(id)?;
+        let owner = slot.as_ref().ok_or(dispatch::Error::STALE)?;
+        if owner.connection.is_some() || owner.private_bss.is_some()
+            || owner.terminal_connection.as_ref().is_some_and(|terminal| terminal.retired.is_some())
+            || owner.mlme_inflight.is_some() || owner.pmf_inflight.is_some()
+        {
+            return Err(dispatch::Error::BUSY);
+        }
+        registry.retire_interface_after_wiphy_fence(id)?;
         slot.take().ok_or(dispatch::Error::STALE)
     }
 }

@@ -284,6 +284,71 @@ fn activation_link_and_completion_incarnations() -> Result<(), Error> {
 }
 
 #[test]
+fn whole_wiphy_fence_retires_only_original_closed_interface_tree() -> Result<(), Error> {
+    let radios = [radio(RADIO, &[])];
+    let other_radios = [radio(nz(2)?, &[])];
+    let snapshot = profile(&radios, &[]);
+    let mut owner = authority()?;
+    let mut registry = owner.registry();
+    let wiphy = register(&mut registry, NS, snapshot)?;
+    let other = register(&mut registry, NS, profile(&other_radios, &[]))?;
+    let id = iface(&mut registry, NS, wiphy, spec(1, Role::Station))?;
+    let second = iface(&mut registry, NS, wiphy, spec(2, Role::Station))?;
+    let mut unrelated_spec = spec(3, Role::Station);
+    unrelated_spec.radio = nz(2)?;
+    let unrelated = iface(&mut registry, NS, other, unrelated_spec)?;
+    let act = registry.start(id)?;
+    registry.publish_start(act)?;
+    let original = registry.reserve_link(act, link(LinkNumber::Legacy, 1, None))?;
+    registry.publish_link(original)?;
+    let mut other_link = link(LinkNumber::Legacy, 3, None);
+    other_link.radio = nz(2)?;
+    let other_act = registry.start(unrelated)?;
+    registry.publish_start(other_act)?;
+    let unrelated_link = registry.reserve_link(other_act, other_link)?;
+    registry.publish_link(unrelated_link)?;
+
+    registry.close_interface(id)?;
+    assert_eq!(registry.retire_interface_drained(id), Err(Error::Busy));
+    assert_eq!(
+        registry.retire_interface_after_wiphy_fence(id),
+        Err(Error::State)
+    );
+    registry.close_wiphy(wiphy)?;
+    assert_eq!(
+        registry.retire_interface_after_wiphy_fence(second),
+        Err(Error::State)
+    );
+    registry.retire_interface_after_wiphy_fence(id)?;
+    assert_eq!(registry.retire_link_drained(original), Err(Error::Stale));
+    assert_eq!(
+        registry.retire_interface_after_wiphy_fence(id),
+        Err(Error::Stale)
+    );
+    assert_eq!(registry.running(unrelated)?, other_act);
+    assert_eq!(
+        registry.resolve_link(unrelated, LinkNumber::Legacy)?,
+        unrelated_link
+    );
+    registry.close_interface(second)?;
+    registry.retire_interface_after_wiphy_fence(second)?;
+    registry.retire_wiphy_drained(wiphy)?;
+    let replacement = register(&mut registry, NS, snapshot)?;
+    let new_id = iface(&mut registry, NS, replacement, spec(1, Role::Station))?;
+    let new_act = registry.start(new_id)?;
+    registry.publish_start(new_act)?;
+    let new_link = registry.reserve_link(new_act, link(LinkNumber::Legacy, 1, None))?;
+    registry.publish_link(new_link)?;
+    assert_ne!(original, new_link);
+    assert_eq!(
+        registry.retire_interface_after_wiphy_fence(id),
+        Err(Error::Stale)
+    );
+    assert_eq!(registry.resolve_link(new_id, LinkNumber::Legacy)?, new_link);
+    Ok(())
+}
+
+#[test]
 fn mld_link_domain_and_capability_intersection() -> Result<(), Error> {
     let mut second = radio(nz(2)?, &[]);
     second.common.features = 0x55;

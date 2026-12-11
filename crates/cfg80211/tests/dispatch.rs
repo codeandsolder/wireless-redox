@@ -1592,6 +1592,77 @@ fn runtime_rejects_foreign_bss_and_algorithm_without_consuming_request() -> Test
     Ok(())
 }
 
+#[test]
+fn whole_device_retirement_releases_exact_connection_cache_without_restart() -> TestResult {
+    use wireless_cfg80211::runtime::connection::{Authentication, Connection, Selection};
+    use wireless_mac80211::mlme::{AuthOwner, Effect, Work, policy::Algorithm};
+    let mut authority = authority()?;
+    let mut registry = authority.registry();
+    let target = setup(&mut registry, Role::Station)?;
+    let frontend = Frontend::new(target.id().wiphy());
+    let mut slots = [bss::Slot::empty()];
+    let mut cache = checked(bss::Cache::new(target.id().wiphy(), &mut slots))?;
+    let good = checked(cache.inform(advertisement(PEER, b"test", false)?, meta(0, -5000)))?;
+    let mut buffer = Some(station_auth_message(4, Some(&[1, 0, 0, 0, 7]), false)?);
+    let ptr = buffer.as_ref().ok_or("buffer")?.as_ptr();
+    let mut request = Some(retained_request(
+        context(),
+        &mut buffer,
+        &registry,
+        &frontend,
+    )?);
+    let mut index = [0; INDEX_LEN];
+    let mut decode = connection_decode(&frontend, target, &mut index);
+    let mut selected = Selection {
+        bss: Some(checked(cache.hold(good.id, 0))?),
+        topology: station_topology()?,
+        peer: NS,
+        authentication: Authentication {
+            algorithm: 4,
+            owner: AuthOwner::External(Algorithm::SAE),
+        },
+    };
+    let mut native = native_station(target)?;
+    let (connection, effect) = checked(Connection::begin(
+        &registry,
+        &cache,
+        &mut native,
+        &mut request,
+        &mut selected,
+        &mut decode,
+        0,
+    ))?;
+    assert!(matches!(effect.work, Work::Prepare(_)));
+    let mut slot = Some(connection);
+    assert_eq!(
+        Connection::release_after_device(&mut slot, &registry, &mut cache).err(),
+        Some(Error::BUSY)
+    );
+    assert!(slot.is_some());
+    registry.close_wiphy(target.id().wiphy())?;
+    registry.close_interface(target.id())?;
+    let mut foreign_slots: [bss::Slot<Vec<u8>>; 1] = [bss::Slot::empty()];
+    let mut foreign = checked(bss::Cache::new(target.id().wiphy(), &mut foreign_slots))?;
+    assert_eq!(
+        Connection::release_after_device(&mut slot, &registry, &mut foreign).err(),
+        Some(Error::STALE)
+    );
+    assert!(slot.is_some());
+    assert!(cache.expire(100_000, None).is_none());
+    let released = checked(Connection::release_after_device(
+        &mut slot, &registry, &mut cache,
+    ))?;
+    assert!(slot.is_none());
+    assert_eq!(released.effect, Effect::NONE);
+    assert_eq!(released.primary.into_buffer().as_ptr(), ptr);
+    assert!(cache.expire(100_000, None).is_some());
+    assert_eq!(
+        Connection::release_after_device(&mut slot, &registry, &mut cache).err(),
+        Some(Error::STALE)
+    );
+    Ok(())
+}
+
 fn authentication_bytes(
     connection: &wireless_cfg80211::runtime::connection::Connection<Vec<u8>>,
     native: &wireless_mac80211::mlme::Station,

@@ -1327,6 +1327,39 @@ where
         Ok(())
     }
 
+    /// Whole-device terminal retirement releases cache holds before the
+    /// original scan cache is destroyed. No per-WCID fence is fabricated
+    /// and no MLME replacement can be started on this device.
+    #[inline(never)]
+    pub(crate) fn release_connection_after_device(
+        &mut self,
+        registry: &Registry<'_, I>,
+        id: InterfaceId,
+        retired: &crate::mt7925_driver::DeviceRetirement<'_, P>,
+    ) -> DResult<Option<ReleasedConnection>> {
+        if !retired.matches(&self.port) || !registry.wiphy_closing(id.wiphy())
+            || self.binding.is_some() || !self.interfaces.hosts_removed()
+            || !self.data.status_empty()
+        {
+            return Err(dispatch::Error::BUSY);
+        }
+        if self.data.station_mut(id)?.private_bss.is_some() {
+            self.release_private_bss(id)?;
+        }
+        if self.data.station_mut(id)?.terminal_connection.as_ref()
+            .is_some_and(|terminal| terminal.retired.is_some())
+        {
+            self.release_terminal_connection(id)?;
+        }
+        let owner = self.data.station_mut(id)?;
+        if owner.connection.is_none() {
+            return Ok(None);
+        }
+        let scan = self.scan.as_mut().ok_or(dispatch::Error::NO_DEVICE)?;
+        let (cache, _) = scan.connection_resources();
+        Connection::release_after_device(&mut owner.connection, registry, cache).map(Some)
+    }
+
     /// Release the original held BSS after native drain. The returned
     /// effect and secure request allocations are consumed outside Core.
     /// A foreign or unavailable cache leaves the entire receipt owned.
