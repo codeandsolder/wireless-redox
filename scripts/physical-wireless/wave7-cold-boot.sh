@@ -1,0 +1,1737 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
+# Artifact-bound diagnostic evidence and explicit supervised one-shot start.
+# Never unbind, reboot, reset or automatically retry an exposed radio.
+set -euo pipefail
+umask 077
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+# shellcheck source=./lib.sh
+source "$here/lib.sh"
+remote="$here/wave7-smoke-remote.sh"
+usage() {
+    cat >&2 <<'HELP'
+wave7-cold-boot.sh stock CAMPAIGN WORKER LEASE NEW_RECEIPT
+wave7-cold-boot.sh nand-stage CAMPAIGN WORKER LEASE PINS_RECEIPT FIT FLASH_ERASE NEW_RECEIPT
+wave7-cold-boot.sh nand-arm CAMPAIGN WORKER LEASE STAGE_RECEIPT NEW_RECEIPT
+wave7-cold-boot.sh nand-arm-verify CAMPAIGN WORKER LEASE STAGE_RECEIPT INTERRUPTED_ARM_RECEIPT NEW_RECEIPT
+wave7-cold-boot.sh nand-cleanup CAMPAIGN WORKER LEASE STAGE_RECEIPT RESTORATION_RECEIPT NEW_RECEIPT
+wave7-cold-boot.sh nand-release-check LEASE STAGE_RECEIPT RESTORATION_RECEIPT CLEANUP_RECEIPT
+wave7-cold-boot.sh prepare FIT VERIFIED_RAM_ROOT LINKED_ELF FLAT_KERNEL CONFIG RELEASE OPENWRT_REV WIRELESS_REV NEW_RECEIPT
+wave7-cold-boot.sh observe unexposed|running CAMPAIGN WORKER LEASE PINS_RECEIPT STOCK_RECEIPT START_OR_none NEW_RECEIPT
+wave7-cold-boot.sh start CAMPAIGN WORKER LEASE PINS_RECEIPT STOCK_RECEIPT UNEXPOSED_RECEIPT EXTERNAL_POWER_EVIDENCE OBSERVATION_SECONDS NEW_RECEIPT
+wave7-cold-boot.sh diagnose CAMPAIGN WORKER LEASE PINS_RECEIPT STOCK_RECEIPT UNEXPOSED_RECEIPT OBSERVATION_SECONDS NEW_RECEIPT
+wave7-cold-boot.sh restored CAMPAIGN WORKER LEASE STOCK_RECEIPT DIAGNOSTIC_RECEIPT_OR_none EXTERNAL_POWER_EVIDENCE NEW_RECEIPT
+wave7-cold-boot.sh measurement-pins PINS_RECEIPT RUNNING_RECEIPT
+wave7-cold-boot.sh hold-check LEASE
+wave7-cold-boot.sh self-test [SCRATCH]
+
+Prepare consumes the exact #272-verified RAM FIT, root, linked kernel
+and config. It enforces the recovered UART-free memory layout and
+extracts observation pins; it does not independently admit an image. Observe reuses those sealed pins and only reads the target.
+Neither operation is a cold-reset witness or permission to start.
+Only the supervised physical operator may invoke start after independently
+qualifying complete board power loss and a cold restoration path. The
+supplied evidence is retained verbatim; this harness cannot attest power
+loss from software. An uncertain or failed attempt leaves the hold intact. The observation
+budget limits the host SSH session, not the physical lifetime; a timeout
+is never a cancellation or permission to retry. Diagnose collects
+read-only same-boot evidence independently of the start receipt. NAND
+operations require an existing issue-owned hold and the exact previously
+qualified unused acerdata partition. Stage and arm are separate; neither
+reboots. Cleanup requires the exact cold stock restoration. The offline
+release check verifies the entire sealed chain against the active hold;
+it does not clear the hold or attest current SSH trust.
+HELP
+    exit 2
+}
+field() {
+    awk -v key="$2=" 'index($0,key)==1 {n++; value=substr($0,length(key)+1)}
+        END {if(n!=1 || value=="") exit 1; print value}' "$1"
+}
+digest() { local result; result=$(sha256sum "$1") || return 1; printf '%s\n' "${result%% *}"; }
+hash_value() { [[ $1 =~ ^[0-9a-f]{64}$ && $1 != "$(printf '%064d' 0)" ]]; }
+boot_value() { [[ $1 =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; }
+
+lease_check() {
+    local worker=$1 lease=$2 devices expiry
+    [[ -f $lease && ! -L $lease ]] || die 'canonical lease required'
+    [[ $(field "$lease" owner) == "$worker" && $(field "$lease" issue) == 404 ]] ||
+        die 'cold-boot observations require the #404 issue lease'
+    devices=$(field "$lease" devices)
+    [[ ,$devices, == *,Wave7,* ]] || die 'Wave7 not reserved'
+    ! rg -q '^released=' "$lease" || die 'lease already released'
+    expiry=$(date -d "$(field "$lease" expiry)" +%s)
+    ((expiry>$(date +%s))) || die 'lease expired'
+}
+# The coordinator atomically replaces this audit registry. Reading it
+# inside hardware-run does not acquire another operation lock.
+hold_check() {
+    local lease=$1 canonical root
+    lease_check "$(field "$lease" owner)" "$lease"
+    canonical=$(realpath -e "$lease")
+    root=$(dirname "$(dirname "$canonical")")
+    [[ $(basename "$root") == hardware-leases &&
+       $(basename "$(dirname "$canonical")") =~ ^lease\.[A-Za-z0-9]+$ &&
+       $(basename "$canonical") == lease.txt ]] || die 'canonical lease required'
+    jq -ceS --arg campaign "$(field "$lease" campaign)" '
+        [.[]|select(.cleared_at==null and .device=="Wave7" and
+            .campaign==$campaign and .issue=="404")] |
+        select(length==1) | .[0]
+    ' "$root/holds.json" || die 'persistent Wave7 recovery hold required'
+}
+config_check() {
+    local cfg=$1 name
+    for name in MODULE_UNLOAD MODULE_FORCE_UNLOAD KEXEC KEXEC_CORE KEXEC_FILE KEXEC_HANDOVER CRASH_DUMP OF_DYNAMIC OF_OVERLAY WATCHDOG QCOM_WDT MAGIC_SYSRQ DEBUG_FS; do
+        # A dependency-disabled Kconfig option may be absent entirely.
+        # Reject any enabled/module value, duplicate or unrecognized assignment.
+        awk -v k="CONFIG_$name" '
+          $0=="# " k " is not set" {n++}
+          index($0,k "=")==1 {n++; if($0!=k "=n") bad=1}
+          END {exit (n>1 || bad)}' "$cfg" || die "unsafe kernel option: CONFIG_$name"
+    done
+    for name in IKCONFIG IKCONFIG_PROC MODULES; do
+        awk -v k="CONFIG_$name" '
+          index($0,k "=")==1 || $0=="# " k " is not set" {n++; if($0!=k "=y") bad=1}
+          END {exit (n!=1 || bad)}' "$cfg" || die "missing required kernel option: CONFIG_$name"
+    done
+    awk 'index($0,"CONFIG_PANIC_TIMEOUT=")==1 {n++; if($0!="CONFIG_PANIC_TIMEOUT=0") bad=1}
+         END {exit (n!=1 || bad)}' "$cfg" || die 'kernel panic timeout is not zero'
+}
+receipt_sealed() {
+    local generator=$1 root=$2 filename=$3 expected actual
+    expected=$(cat "$root/$filename") || return 1
+    actual=$("$generator" "$root") || return 1
+    [[ -n $expected && $actual == "$expected" ]]
+}
+pin_seal() (
+    cd "$1"
+    sha256sum pins.txt config kernel.note module.note payload.sha256 inputs.sha256 layout.txt \
+        notes/kernel-notes.txt notes/module-notes.txt
+)
+read_pins() {
+    local root=$1 pins="$1/pins.txt" cfg="$1/config" value
+    local release module knote modhash mnote confighash payload
+    [[ $(cat "$root/status") == observation-pins ]] || die 'observation pins not sealed'
+    receipt_sealed pin_seal "$root" pins.sha256 || die 'observation pin seal mismatch'
+    [[ $(field "$pins" mode) == diagnostic-ram ]] || die 'not a diagnostic RAM artifact'
+    release=$(field "$pins" release)
+    module=$(field "$pins" module)
+    knote=$(field "$pins" kernel_note_sha256)
+    modhash=$(field "$pins" module_sha256)
+    mnote=$(field "$pins" module_note_sha256)
+    confighash=$(field "$pins" config_sha256)
+    payload=$(field "$pins" payload_sha256)
+    [[ $release =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && $module == wireless_ath12k_coldboot_native ]] ||
+        die 'wrong diagnostic release or module name'
+    for value in "$knote" "$modhash" "$mnote" "$confighash" "$payload" "$(field "$pins" boot_image_sha256)"; do
+        hash_value "$value" || die 'invalid artifact hash'
+    done
+    [[ $(field "$pins" openwrt_revision) =~ ^[0-9a-f]{40}$ &&
+       $(field "$pins" wireless_revision) =~ ^[0-9a-f]{40}$ ]] || die 'invalid source revision'
+    [[ $(digest "$cfg") == "$confighash" && $(digest "$root/kernel.note") == "$knote" &&
+       $(digest "$root/module.note") == "$mnote" && $(digest "$root/payload.sha256") == "$payload" ]] ||
+        die 'diagnostic observation pin digest mismatch'
+    [[ $(rg -Fxc "WAVE7 FIT LAYOUT PASS (not image admission)" "$root/layout.txt") == 1 &&
+       $(field "$root/layout.txt" fit_sha256) == "$(field "$pins" boot_image_sha256)" &&
+       $(field "$root/layout.txt" flat_sha256) == "$(field "$pins" flat_kernel_sha256)" ]] ||
+        die 'layout receipt does not identify the pinned FIT and flat kernel'
+    hash_value "$(field "$pins" flat_kernel_sha256)" || die 'invalid flat kernel hash'
+    config_check "$cfg"
+    printf '%s\n' "$release $module $knote $modhash $mnote $confighash $payload"
+}
+prepare() (
+    [[ $# == 9 ]] || usage
+    local fit root elf flat cfg release=$6 owrt=$7 source=$8 out=$9
+    local module=wireless_ath12k_coldboot_native ko
+    fit=$(realpath -e "$1"); root=$(realpath -e "$2"); elf=$(realpath -e "$3")
+    flat=$(realpath -e "$4"); cfg=$(realpath -e "$5")
+    [[ $release =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && $owrt =~ ^[0-9a-f]{40}$ && $source =~ ^[0-9a-f]{40}$ ]] ||
+        die 'invalid artifact release or source revision'
+    config_check "$cfg"
+    ko="$root/lib/modules/$release/$module.ko"
+    [[ -f $ko && ! -L $ko && $(modinfo -F name "$ko") == "$module" ]] || die 'wrong diagnostic module'
+    printf '%s separate\n' "$module" | cmp -s - "$root/etc/wave7/native-radio-policy" ||
+        die 'wrong diagnostic marker in verified RAM root'
+    mkdir -- "$out"
+    printf 'incomplete\n' >"$out/status"
+    cp "$cfg" "$out/config"
+    sha256sum "$fit" "$elf" "$flat" "$cfg" "$ko" >"$out/inputs.sha256"
+    "$here/wave7-bootenv.sh" fit-layout "$fit" "$flat" >"$out/layout.txt"
+    "$here/wave7-smoke.sh" artifact-notes "$elf" "$flat" "$ko" "$out/notes"
+    cp "$out/notes/kernel.note" "$out/notes/module.note" "$out/"
+    bash "$remote" coldboot-payload "$root" "$release" >"$out/payload.sha256"
+    cat >"$out/pins.txt" <<PINS
+mode=diagnostic-ram
+release=$release
+module=$module
+kernel_note_sha256=$(digest "$out/kernel.note")
+module_sha256=$(digest "$ko")
+module_note_sha256=$(digest "$out/module.note")
+config_sha256=$(digest "$out/config")
+payload_sha256=$(digest "$out/payload.sha256")
+boot_image_sha256=$(digest "$fit")
+flat_kernel_sha256=$(digest "$flat")
+openwrt_revision=$owrt
+wireless_revision=$source
+PINS
+    sha256sum -c --status "$out/inputs.sha256"
+    bash "$remote" coldboot-payload "$root" "$release" | cmp -s - "$out/payload.sha256" ||
+        die 'verified RAM payload changed while extracting pins'
+    pin_seal "$out" >"$out/pins.sha256"
+    printf 'observation-pins\n' >"$out/status"
+    read_pins "$out" >/dev/null
+    printf 'COLD BOOT OBSERVATION PINS: %s\n' "$out"
+)
+observation_seal() (
+    cd "$1"
+    sha256sum pins.txt pins.sha256 stock.sha256 lease.txt hold.json harness-revision start-evidence.sha256 observation.txt observation.stderr
+)
+observation_policy() {
+    [[ $(rg -Fxc 'sysfs_policy=observed-read-only' "$1") == 1 &&
+       $(rg -Fxc 'dt_policy=observed-coldboot' "$1") == 1 &&
+       $(rg -Fxc 'linux_reboot_policy=observed-disabled' "$1") == 1 ]]
+}
+observation_artifact() {
+    local obs=$1 pins=$2 phase=$3 key expected actual
+    for key in kernel_note_sha256 module_sha256 config_sha256 payload_sha256; do
+        expected=$(field "$pins" "$key") || return 1
+        actual=$(field "$obs" "$key") || return 1
+        [[ $expected == "$actual" ]] || return 1
+    done
+    if [[ $phase == running ]]; then
+        expected=$(field "$pins" module_note_sha256) || return 1
+        actual=$(field "$obs" loaded_module_note_sha256) || return 1
+        [[ $expected == "$actual" ]] || return 1
+    fi
+}
+bound_inputs() {
+    local pins=$1 stock=$2 hold=$3 previous=$4
+    if ! cmp -s "$pins/pins.txt" "$previous/pins.txt" ||
+       ! cmp -s "$pins/pins.sha256" "$previous/pins.sha256"; then
+        die 'diagnostic artifact changed'
+    fi
+    [[ $(digest "$stock/stock.txt") == "$(cat "$previous/stock.sha256")" ]] ||
+        die 'stock baseline changed'
+    [[ $hold == "$(cat "$previous/hold.json")" ]] || die 'recovery hold changed'
+}
+verify_unexposed() {
+    local pins=$1 stock=$2 hold=$3 previous=$4 id
+    [[ $(cat "$previous/status") == observed-unexposed ]] || die 'original unexposed observation required'
+    receipt_sealed observation_seal "$previous" observation.sha256 ||
+        die 'original observation seal mismatch'
+    bound_inputs "$pins" "$stock" "$hold" "$previous"
+    observation_policy "$previous/observation.txt" || die 'original admission policy missing'
+    observation_artifact "$previous/observation.txt" "$pins/pins.txt" unexposed ||
+        die 'original unexposed artifact differs'
+    [[ $(cat "$previous/start-evidence.sha256") == none &&
+       $(field "$previous/observation.txt" phase) == unexposed &&
+       $(field "$previous/observation.txt" stock_boot_id) == "$(field "$stock/stock.txt" boot_id)" &&
+       $(rg -Fxc COLD_BOOT_OBSERVATION_PASS "$previous/observation.txt") == 1 ]] ||
+        die 'original unexposed receipt is incomplete'
+    id=$(field "$previous/observation.txt" boot_id)
+    boot_value "$id" && [[ $id != "$(field "$stock/stock.txt" boot_id)" ]] ||
+        die 'invalid original diagnostic boot'
+    printf '%s\n' "$id"
+}
+# Bound the host's observation only. The remote insertion may continue
+# after SSH disconnects; hardware must remain held through cold recovery.
+observation_budget() {
+    [[ $1 =~ ^[1-9][0-9]{0,5}$ ]] || die 'positive integer observation seconds required'
+}
+diagnostic_seal() (
+    cd "$1"
+    sha256sum pins.txt pins.sha256 stock.sha256 lease.txt hold.json harness-revision \
+        unexposed.sha256 observation-seconds diagnostic.rc diagnostic.stdout diagnostic.stderr
+)
+diagnose() (
+    [[ $# == 8 ]] || usage
+    local campaign=$1 worker=$2 lease=$3 pins=$4 stock=$5 previous=$6 seconds=$7 out=$8
+    local pin_values release module knote modhash mnote confighash payload hold prior rc=0
+    observation_budget "$seconds"
+    lease_check "$worker" "$lease"
+    hold=$(hold_check "$lease") || die 'persistent recovery hold missing'
+    pin_values=$(read_pins "$pins") || die 'invalid observation pins'
+    read -r release module knote modhash mnote confighash payload <<<"$pin_values"
+    [[ $(cat "$stock/status") == stock-snapshot ]] || die 'original stock snapshot required'
+    prior=$(verify_unexposed "$pins" "$stock" "$hold" "$previous") || die 'invalid original observation'
+    mkdir -- "$out"
+    printf 'incomplete\n' >"$out/status"
+    cp "$pins/pins.txt" "$pins/pins.sha256" "$out/"
+    cp "$lease" "$out/lease.txt"
+    printf '%s\n' "$hold" >"$out/hold.json"
+    digest "$stock/stock.txt" >"$out/stock.sha256"
+    digest "$previous/observation.sha256" >"$out/unexposed.sha256"
+    git -C "$here" rev-parse HEAD >"$out/harness-revision"
+    printf '%s\n' "$seconds" >"$out/observation-seconds"
+    safe_args coldboot-diagnose "$prior" "$release" "$knote" "$module" "$modhash" "$confighash" "$payload"
+    "$campaign" hardware-run "$worker" "$lease" timeout --foreground --kill-after=5s "${seconds}s" \
+        ssh -o BatchMode=yes -o ConnectTimeout=5 wave7-openwrt \
+        "sh -s -- coldboot-diagnose $prior $release $knote $module $modhash $confighash $payload" \
+        <"$remote" >"$out/diagnostic.stdout" 2>"$out/diagnostic.stderr" || rc=$?
+    printf '%s\n' "$rc" >"$out/diagnostic.rc"
+    diagnostic_seal "$out" >"$out/diagnostic.sha256"
+    lease_check "$worker" "$lease"
+    [[ $(hold_check "$lease") == "$hold" ]] || die 'recovery hold changed'
+    [[ $rc == 0 && $(field "$out/diagnostic.stdout" diagnostic_boot_id) == "$prior" &&
+       $(rg -Fxc "COLD_BOOT_IRQ_SNAPSHOT_PASS diagnostic $prior" "$out/diagnostic.stdout") == 1 &&
+       $(rg -Fxc COLD_BOOT_DIAGNOSTIC_CAPTURE_PASS "$out/diagnostic.stdout") == 1 ]] ||
+        die 'diagnostic capture incomplete; retain hold'
+    printf 'diagnostic-captured\n' >"$out/status"
+    printf 'COLD BOOT READ-ONLY DIAGNOSTIC: %s\n' "$out"
+)
+start_seal() (
+    cd "$1"
+    sha256sum pins.txt pins.sha256 stock.sha256 lease.txt hold.json harness-revision \
+        unexposed.sha256 power-evidence observation-seconds start.rc start.stdout start.stderr
+)
+start_result() {
+    local out=$1 stock_boot=$2 id
+    [[ -s "$out/power-evidence" && -f "$out/power-evidence" && ! -L "$out/power-evidence" ]] ||
+        die 'external cold-power evidence missing'
+    hash_value "$(cat "$out/unexposed.sha256")" || die 'original unexposed seal missing'
+    observation_budget "$(cat "$out/observation-seconds")" || return 1
+    [[ $(cat "$out/start.rc") == 0 ]] || die 'original one-shot start did not succeed'
+    observation_policy "$out/start.stdout" || die 'one-shot admission policy missing'
+    observation_artifact "$out/start.stdout" "$out/pins.txt" unexposed ||
+        die 'one-shot artifact differs'
+    [[ $(field "$out/start.stdout" stock_boot_id) == "$stock_boot" &&
+       $(field "$out/start.stdout" phase) == unexposed &&
+       $(rg -Fxc COLD_BOOT_OBSERVATION_PASS "$out/start.stdout") == 1 &&
+       $(rg -Fxc COLD_BOOT_LIVE_LOG_READY "$out/start.stdout") == 1 &&
+       $(rg -Fxc "ABOUT_TO_MODPROBE $(field "$out/pins.txt" module)" "$out/start.stdout") == 1 &&
+       $(rg -Fxc COLD_BOOT_START_PASS "$out/start.stdout") == 1 ]] ||
+        die 'one-shot start evidence incomplete'
+    id=$(field "$out/start.stdout" start_boot_id)
+    boot_value "$id" && [[ $id != "$stock_boot" && $id == "$(field "$out/start.stdout" boot_id)" ]] ||
+        die 'one-shot boot identity changed'
+    # Counter snapshots must bracket the one actual insertion. Require
+    # unique exact boot-bound completion records, not a later snapshot.
+    awk -v module="$(field "$out/pins.txt" module)" -v id="$id" '
+        $0=="COLD_BOOT_IRQ_SNAPSHOT_PASS pre-start " id {pre=NR; npre++}
+        $0=="COLD_BOOT_LIVE_LOG_READY" {ready=NR}
+        $0=="ABOUT_TO_MODPROBE " module {attempt=NR}
+        $0=="COLD_BOOT_IRQ_SNAPSHOT_PASS post-start " id {post=NR; npost++}
+        $0=="COLD_BOOT_START_PASS" {done=NR}
+        END {exit !(npre==1 && npost==1 && pre<ready && ready<attempt && attempt<post && post<done)}' "$out/start.stdout" ||
+        die 'IRQ snapshots and live log did not bracket the one-shot insertion'
+    printf '%s\n' "$id"
+}
+verify_started() {
+    local pins=$1 stock=$2 hold=$3 previous=$4
+    [[ $(cat "$previous/status") == started-diagnostic ]] || die 'successful one-shot receipt required'
+    receipt_sealed start_seal "$previous" start.sha256 ||
+        die 'one-shot start seal mismatch'
+    bound_inputs "$pins" "$stock" "$hold" "$previous"
+    start_result "$previous" "$(field "$stock/stock.txt" boot_id)"
+}
+start() (
+    [[ $# == 9 ]] || usage
+    local campaign=$1 worker=$2 lease=$3 pins=$4 stock=$5 previous=$6 evidence=$7 seconds=$8 out=$9
+    local release module knote modhash mnote confighash payload pin_values hold stock_boot prior rc=0
+    observation_budget "$seconds"
+    lease_check "$worker" "$lease"
+    hold=$(hold_check "$lease") || die 'persistent recovery hold missing'
+    pin_values=$(read_pins "$pins") || die 'invalid observation pins'
+    read -r release module knote modhash mnote confighash payload <<<"$pin_values"
+    [[ $(cat "$stock/status") == stock-snapshot ]] || die 'original stock snapshot required'
+    stock_boot=$(field "$stock/stock.txt" boot_id)
+    boot_value "$stock_boot" || die 'invalid original stock boot'
+    prior=$(verify_unexposed "$pins" "$stock" "$hold" "$previous") || die 'invalid pre-exposure observation'
+    [[ -f $evidence && ! -L $evidence && -s $evidence ]] || die 'external cold-power evidence file required'
+    mkdir -- "$out"
+    printf 'incomplete\n' >"$out/status"
+    cp "$pins/pins.txt" "$pins/pins.sha256" "$out/"
+    cp "$lease" "$out/lease.txt"
+    cp -- "$evidence" "$out/power-evidence"
+    [[ -s "$out/power-evidence" ]] || die 'empty external cold-power evidence'
+    printf '%s\n' "$hold" >"$out/hold.json"
+    digest "$stock/stock.txt" >"$out/stock.sha256"
+    digest "$previous/observation.sha256" >"$out/unexposed.sha256"
+    git -C "$here" rev-parse HEAD >"$out/harness-revision"
+    printf '%s\n' "$seconds" >"$out/observation-seconds"
+    safe_args coldboot-start "$stock_boot" "$prior" "$release" "$knote" "$module" "$modhash" "$mnote" "$confighash" "$payload"
+    "$campaign" hardware-run "$worker" "$lease" timeout --foreground --kill-after=5s "${seconds}s" \
+        ssh -o BatchMode=yes -o ConnectTimeout=5 wave7-openwrt \
+        "sh -s -- coldboot-start $stock_boot $prior $release $knote $module $modhash $mnote $confighash $payload" \
+        <"$remote" >"$out/start.stdout" 2>"$out/start.stderr" || rc=$?
+    printf '%s\n' "$rc" >"$out/start.rc"
+    start_seal "$out" >"$out/start.sha256"
+    lease_check "$worker" "$lease"
+    [[ $(hold_check "$lease") == "$hold" ]] || die 'recovery hold changed'
+    if [[ $(start_result "$out" "$stock_boot") != "$prior" ]]; then
+        # Independently capture a same-boot failure, even after SSH timed
+        # out. This is diagnostic evidence, not proof of retirement.
+        "$here/wave7-cold-boot.sh" diagnose "$campaign" "$worker" "$lease" "$pins" "$stock" "$previous" "$seconds" "$out/diagnostic" ||
+            printf 'Read-only diagnostic incomplete; original hold retained\n' >&2
+        die 'one-shot start incomplete; retain hold until cold restoration'
+    fi
+    printf 'started-diagnostic\n' >"$out/status"
+    printf 'COLD BOOT ONE-SHOT START: %s\n' "$out"
+)
+observe() (
+    [[ $# == 8 ]] || usage
+    local phase=$1 campaign=$2 worker=$3 lease=$4 pins=$5 stock=$6 previous=$7 out=$8
+    local release module knote modhash mnote confighash payload stock_boot prior=none actual pin_values hold
+    [[ $phase == unexposed || $phase == running ]] || usage
+    lease_check "$worker" "$lease"
+    hold=$(hold_check "$lease") || die 'persistent recovery hold missing'
+    pin_values=$(read_pins "$pins") || die 'invalid observation pins'
+    read -r release module knote modhash mnote confighash payload <<<"$pin_values"
+    [[ $(cat "$stock/status") == stock-snapshot ]] || die 'original stock snapshot required'
+    stock_boot=$(field "$stock/stock.txt" boot_id)
+    boot_value "$stock_boot" || die 'invalid original stock boot'
+    local start_evidence=none
+    if [[ $phase == running ]]; then
+        prior=$(verify_started "$pins" "$stock" "$hold" "$previous") || die 'invalid one-shot start receipt'
+        start_evidence=$(digest "$previous/start.sha256")
+    else
+        [[ $previous == none ]] || usage
+    fi
+    mkdir -- "$out"
+    printf 'incomplete\n' >"$out/status"
+    cp "$pins/pins.txt" "$pins/pins.sha256" "$out/"
+    cp "$lease" "$out/lease.txt"
+    printf '%s\n' "$hold" >"$out/hold.json"
+    digest "$stock/stock.txt" >"$out/stock.sha256"
+    git -C "$here" rev-parse HEAD >"$out/harness-revision"
+    printf '%s\n' "$start_evidence" >"$out/start-evidence.sha256"
+    safe_args coldboot-observe "$phase" "$stock_boot" "$prior" "$release" "$knote" "$module" "$modhash" "$mnote" "$confighash" "$payload"
+    "$campaign" hardware-run "$worker" "$lease" ssh -o BatchMode=yes -o ConnectTimeout=5 wave7-openwrt \
+        "sh -s -- coldboot-observe $phase $stock_boot $prior $release $knote $module $modhash $mnote $confighash $payload" \
+        <"$remote" >"$out/observation.txt" 2>"$out/observation.stderr"
+    lease_check "$worker" "$lease"
+    [[ $(hold_check "$lease") == "$hold" ]] || die 'recovery hold changed'
+    observation_policy "$out/observation.txt" || die 'incomplete diagnostic admission policy'
+    actual=$(field "$out/observation.txt" boot_id)
+    boot_value "$actual" && [[ $actual != "$stock_boot" ]] || die 'wrong observed boot'
+    [[ $(field "$out/observation.txt" phase) == "$phase" &&
+       $(field "$out/observation.txt" stock_boot_id) == "$stock_boot" &&
+       $(rg -Fxc COLD_BOOT_OBSERVATION_PASS "$out/observation.txt") == 1 ]] || die 'incomplete diagnostic observation'
+    observation_artifact "$out/observation.txt" "$pins/pins.txt" "$phase" ||
+        die 'diagnostic observation artifact differs'
+    if [[ $phase == running ]]; then
+        [[ $actual == "$prior" ]] || die 'running diagnostic owner differs'
+    fi
+    # Deliberately never write native-verified, retirement, or cold-reset
+    # completion. Those require the separate physical and artifact gates.
+    observation_seal "$out" >"$out/observation.sha256"
+    printf 'observed-%s\n' "$phase" >"$out/status"
+    printf 'COLD BOOT %s OBSERVATION: %s\n' "$phase" "$out"
+)
+measurement_pins() (
+    local pins=$1 running=$2 id stock release module knote modhash mnote confighash payload pin_values
+    pin_values=$(read_pins "$pins") || die 'invalid diagnostic pins'
+    read -r release module knote modhash mnote confighash payload <<<"$pin_values"
+    [[ $(cat "$running/status") == observed-running ]] || die 'completed diagnostic running observation required'
+    receipt_sealed observation_seal "$running" observation.sha256 ||
+        die 'diagnostic observation seal mismatch'
+    if ! cmp -s "$pins/pins.txt" "$running/pins.txt" || ! cmp -s "$pins/pins.sha256" "$running/pins.sha256"; then
+        die 'diagnostic artifact differs from running observation'
+    fi
+    observation_policy "$running/observation.txt" || die 'running diagnostic admission policy missing'
+    hash_value "$(cat "$running/start-evidence.sha256")" || die 'original one-shot start evidence missing'
+    id=$(field "$running/observation.txt" boot_id)
+    stock=$(field "$running/observation.txt" stock_boot_id)
+    boot_value "$id" && boot_value "$stock" && [[ $id != "$stock" ]] || die 'invalid original diagnostic boot'
+    [[ $(field "$running/observation.txt" phase) == running &&
+       $(rg -Fxc COLD_BOOT_OBSERVATION_PASS "$running/observation.txt") == 1 ]] ||
+        die 'incomplete diagnostic running observation'
+    observation_artifact "$running/observation.txt" "$pins/pins.txt" running ||
+        die 'diagnostic observation does not bind actual artifact'
+    printf '%s\n' "$stock $id $release $knote $module $modhash $mnote $confighash $payload"
+)
+# Restoration reuses the exact stock identity comparison. The operator's
+# external evidence is preserved, not inferred from a changed boot ID.
+# Only the supervising operator may subsequently clear the hardware hold.
+restore_inputs() {
+    local stock=$1 diagnostic=$2 hold=$3 diagnostic_boot=none
+    [[ $(cat "$stock/status") == stock-snapshot ]] || die 'original stock snapshot required'
+    boot_value "$(field "$stock/stock.txt" boot_id)" || die 'invalid original stock boot'
+    grep '^stock_' "$stock/stock.txt" | cmp -s - "$stock/stock-identity.txt" ||
+        die 'stock identity does not match original observation'
+    if [[ $diagnostic != none ]]; then
+        [[ $(cat "$diagnostic/status") == observed-unexposed || $(cat "$diagnostic/status") == observed-running ]] ||
+            die 'original diagnostic observation required'
+        receipt_sealed observation_seal "$diagnostic" observation.sha256 ||
+            die 'original diagnostic observation seal mismatch'
+        [[ $(digest "$stock/stock.txt") == "$(cat "$diagnostic/stock.sha256")" ]] ||
+            die 'original stock baseline differs'
+        [[ $hold == "$(cat "$diagnostic/hold.json")" ]] || die 'recovery hold changed'
+        diagnostic_boot=$(field "$diagnostic/observation.txt" boot_id)
+        boot_value "$diagnostic_boot" || die 'invalid original diagnostic boot'
+    fi
+    printf '%s\n' "$diagnostic_boot"
+}
+restore_result() {
+    local stock=$1 diagnostic_boot=$2 out=$3 id
+    [[ $(cat "$out/stock/status") == stock-restored ]] || die 'exact stock restoration required'
+    id=$(field "$out/stock/stock.txt" boot_id)
+    boot_value "$id" && [[ $id != "$(field "$stock/stock.txt" boot_id)" && $id != "$diagnostic_boot" ]] ||
+        die 'restored stock boot did not change'
+    cmp -s "$stock/stock-identity.txt" "$out/stock/stock-identity.txt" ||
+        die 'restored stock identity differs'
+    grep '^stock_' "$out/stock/stock.txt" | cmp -s - "$out/stock/stock-identity.txt" ||
+        die 'restored stock identity does not match observation'
+    [[ -f "$out/power-evidence" && ! -L "$out/power-evidence" && -s "$out/power-evidence" ]] ||
+        die 'external restoration power evidence missing'
+}
+restore_seal() (
+    cd "$1"
+    sha256sum original-stock.sha256 diagnostic.sha256 diagnostic-boot.txt lease.txt hold.json \
+        harness-revision power-evidence stock/status stock/stock.txt stock/stock-identity.txt stock/stock.stderr
+)
+restored() (
+    [[ $# == 7 ]] || usage
+    local campaign=$1 worker=$2 lease=$3 stock=$4 diagnostic=$5 evidence=$6 out=$7 hold diagnostic_boot
+    lease_check "$worker" "$lease"
+    hold=$(hold_check "$lease") || die 'persistent recovery hold missing'
+    diagnostic_boot=$(restore_inputs "$stock" "$diagnostic" "$hold") || die 'invalid restoration baseline'
+    [[ -f $evidence && ! -L $evidence && -s $evidence ]] || die 'external restoration power evidence file required'
+    mkdir -- "$out"
+    printf 'incomplete\n' >"$out/status"
+    cp "$lease" "$out/lease.txt"
+    cp -- "$evidence" "$out/power-evidence"
+    printf '%s\n' "$hold" >"$out/hold.json"
+    digest "$stock/stock.txt" >"$out/original-stock.sha256"
+    printf '%s\n' "$diagnostic_boot" >"$out/diagnostic-boot.txt"
+    if [[ $diagnostic == none ]]; then
+        printf 'none\n' >"$out/diagnostic.sha256"
+    else
+        digest "$diagnostic/observation.sha256" >"$out/diagnostic.sha256"
+    fi
+    git -C "$here" rev-parse HEAD >"$out/harness-revision"
+    "$here/wave7-smoke.sh" verify-restored "$campaign" "$worker" "$lease" "$stock" "$out/stock"
+    lease_check "$worker" "$lease"
+    [[ $(hold_check "$lease") == "$hold" ]] || die 'recovery hold changed'
+    restore_result "$stock" "$diagnostic_boot" "$out" || die 'restoration receipt incomplete'
+    restore_seal "$out" >"$out/restoration.sha256"
+    printf 'diagnostic-restored\n' >"$out/status"
+    printf 'COLD BOOT RESTORATION OBSERVATION: %s (hold remains active)\n' "$out"
+)
+# One physical board, exact proven partition and geometry. Keep the
+# flash-writing transport here, separate from the offline bootenv planner.
+# The same guard runs immediately before each physical mutation.
+nand_remote_program() {
+    cat <<'REMOTE'
+set -eu
+set -o pipefail
+action=$1
+expected_boot=$2
+env_hash=$3
+erased_hash=$4
+stage_hash=$5
+input_hash=$6
+fit_bytes=$7
+blocks=$8
+tail_hash=$9
+root=${10}
+fail() { printf 'Wave7 NAND: %s\n' "$*" >&2; exit 1; }
+file_hash() { local result; result=$(sha256sum "$1") || return 1; printf '%s\n' "${result%% *}"; }
+guard() {
+    [ "$(cat "$root/proc/sys/kernel/random/boot_id")" = "$expected_boot" ] || fail 'stock boot changed'
+    [ "$(file_hash "$root/dev/mtd13")" = "$env_hash" ] || fail 'boot environment changed'
+    [ "$(fw_printenv -n bootfail)" = 0 ] || fail 'stock bootfail not committed'
+    # For arm verification, env_hash comes from an independently
+    # captured and fully decoded exact trial environment, not the
+    # original stock command. This action never reaches mutation.
+    if [ "$action" != verify-arm ]; then
+        [ "$(fw_printenv -n bootcmd)" = bootipq ] || fail 'stock boot command not restored'
+    fi
+    [ "$(cat "$root/sys/class/mtd/mtd26/name")" = acerdata ] &&
+        [ "$(cat "$root/sys/class/mtd/mtd26/size")" = 265027584 ] &&
+        [ "$(cat "$root/sys/class/mtd/mtd26/offset")" = 271843328 ] &&
+        [ "$(cat "$root/sys/class/mtd/mtd26/erasesize")" = 131072 ] &&
+        [ "$(cat "$root/sys/class/mtd/mtd26/writesize")" = 2048 ] || fail 'different NAND geometry'
+    awk '$4 ~ /^"acerdata"$/ {n++; if($1!="mtd26:") bad=1}
+        END {exit (n!=1 || bad)}' "$root/proc/mtd" || fail 'ambiguous acerdata MTD name'
+    [ "$(cat "$root/sys/class/mtd/mtd26/bad_blocks")" = 0 ] &&
+        [ "$(cat "$root/sys/class/mtd/mtd26/ecc_failures")" = 0 ] || fail 'unhealthy NAND'
+    for f in "$root"/sys/class/ubi/ubi*/mtd_num; do
+        [ -e "$f" ] || continue
+        [ "$(cat "$f")" != 26 ] || fail 'acerdata attached to UBI'
+    done
+    awk '$0 ~ / - [^ ]+ (\/dev\/mtd(block)?26|mtd:acerdata|acerdata) / {bad=1}
+        END {exit bad}' "$root/proc/self/mountinfo" || fail 'acerdata mounted'
+}
+observe_partition() {
+    local expected=$1 actual
+    actual=$(file_hash "$root/dev/mtd26ro") || fail 'complete partition read failed'
+    [ "$actual" = "$expected" ] || fail 'complete partition hash differs'
+    printf 'partition_sha256=%s\n' "$actual"
+}
+health() {
+    local key value
+    for key in bad_blocks ecc_failures corrected_bits; do
+        value=$(cat "$root/sys/class/mtd/mtd26/$key") || return 1
+        printf '%s=%s\n' "$key" "$value"
+    done
+    [ "$(cat "$root/sys/class/mtd/mtd26/bad_blocks")" = 0 ] &&
+        [ "$(cat "$root/sys/class/mtd/mtd26/ecc_failures")" = 0 ]
+}
+guard
+[ "$fit_bytes" -gt 0 ] && [ "$((fit_bytes % 2048))" = 0 ] &&
+    [ "$((fit_bytes + 4))" -lt "$((0x48400000 - 0x44000000))" ] &&
+    [ "$blocks" = "$(((fit_bytes + 131071) / 131072))" ] || fail 'invalid staging extent'
+if [ "$action" = verify-arm ]; then
+    printf 'operation=verify-arm\nboot_id=%s\nenvironment_sha256=%s\n' "$expected_boot" "$env_hash"
+    observe_partition "$stage_hash"
+    guard
+    health || fail 'NAND health no longer qualifies'
+    printf '%s\n' NAND_ARM_VERIFY_PASS
+    exit 0
+fi
+case "$action" in
+    stage) before=$erased_hash; after=$stage_hash ;;
+    arm) before=$stage_hash; after=$stage_hash ;;
+    cleanup) before=$stage_hash; after=$erased_hash ;;
+    *) fail 'invalid NAND operation' ;;
+esac
+printf 'operation=%s\nboot_id=%s\n' "$action" "$expected_boot"
+printf '%s\n' '--- pre-mutation complete partition ---'
+cleanup_state=none
+if [ "$action" = cleanup ]; then
+    actual=$(file_hash "$root/dev/mtd26ro") || fail 'complete partition read failed'
+    printf 'partition_sha256=%s\n' "$actual"
+    case "$actual" in
+        "$erased_hash") cleanup_state=already-erased ;;
+        "$stage_hash") cleanup_state=staged ;;
+        *)
+            # Power loss or transport expiry during a prior bounded
+            # erase may leave partially erased staging blocks. The tail
+            # must be independently identical to the original erased
+            # bytes; never broaden the erase range.
+            actual_tail=$(dd if="$root/dev/mtd26ro" bs=131072 skip="$blocks" 2>/dev/null | sha256sum) ||
+                fail 'complete staging tail read failed'
+            actual_tail=${actual_tail%% *}
+            [ "$actual_tail" = "$tail_hash" ] || fail 'outside staging extent changed'
+            printf 'erased_tail_sha256=%s\n' "$actual_tail"
+            cleanup_state=partial
+            ;;
+    esac
+    printf 'cleanup_state=%s\n' "$cleanup_state"
+else
+    observe_partition "$before"
+fi
+guard
+umask 077
+file=$(mktemp "$root/tmp/wave7-404-$action.XXXXXX")
+trap 'rm -f -- "$file"' EXIT
+cat >"$file"
+[ "$(file_hash "$file")" = "$input_hash" ] || fail 'transferred input hash differs'
+guard
+printf '%s\n' NAND_MUTATION_BEGIN
+case "$action" in
+    stage)
+        [ "$(wc -c <"$file")" = "$fit_bytes" ] || fail 'transferred FIT size differs'
+        mtd -n -q write "$file" acerdata >&2
+        ;;
+    arm)
+        fw_setenv --script "$file" >&2
+        # Bootcmd is now intentionally different. The host captures the
+        # entire raw env and verifies the exact planned variable set.
+        [ "$(cat "$root/proc/sys/kernel/random/boot_id")" = "$expected_boot" ] ||
+            fail 'boot changed during environment arm'
+        ;;
+    cleanup)
+        if [ "$cleanup_state" != already-erased ]; then
+            chmod 700 "$file"
+            "$file" "$root/dev/mtd26" 0 "$blocks" >&2
+        fi
+        ;;
+esac
+sync
+printf '%s\n' '--- post-mutation complete partition ---'
+observe_partition "$after"
+if [ "$action" != arm ]; then guard; fi
+health || fail 'NAND health no longer qualifies'
+[ "$(cat "$root/proc/sys/kernel/random/boot_id")" = "$expected_boot" ] || fail 'boot changed during operation'
+printf '%s\n' NAND_OPERATION_PASS
+REMOTE
+}
+nand_remote() {
+    local campaign=$1 worker=$2 lease=$3 program quoted
+    shift 3
+    safe_args "$@"
+    program=$(nand_remote_program)
+    # POSIX single-quote escaping; stdin is the actual binary or env
+    # script, not shell code. The only production root is the real board.
+    quoted=${program//\'/\'\\\'\'}
+    "$campaign" hardware-run "$worker" "$lease" ssh -o BatchMode=yes -o ConnectTimeout=5 wave7-openwrt \
+        "sh -c '$quoted' sh $* /"
+}
+nand_operation_result() {
+    local receipt=$1 action=$2 boot=$3 before=$4 after=$5 tail=${6:-} observed state
+    local -a hashes
+    [[ $(cat "$receipt/operation.rc") == 0 &&
+       $(field "$receipt/operation.stdout" operation) == "$action" &&
+       $(field "$receipt/operation.stdout" boot_id) == "$boot" &&
+       $(rg -Fxc NAND_MUTATION_BEGIN "$receipt/operation.stdout") == 1 &&
+       $(rg -Fxc NAND_OPERATION_PASS "$receipt/operation.stdout") == 1 &&
+       $(field "$receipt/operation.stdout" bad_blocks) == 0 &&
+       $(field "$receipt/operation.stdout" ecc_failures) == 0 &&
+       $(field "$receipt/operation.stdout" corrected_bits) =~ ^[0-9]+$ ]] ||
+        die 'incomplete NAND operation'
+    mapfile -t hashes < <(sed -n 's/^partition_sha256=//p' "$receipt/operation.stdout")
+    [[ ${#hashes[@]} == 2 && ${hashes[1]} == "$after" ]] ||
+        die 'unexpected NAND post-operation identity'
+    observed=${hashes[0]}
+    # Both hash records must bracket the one actual mutation marker;
+    # the final completion must follow the post-operation readback.
+    awk '
+        /^partition_sha256=/ {hashes++; if (hashes==1) pre=NR; if (hashes==2) post=NR}
+        $0=="NAND_MUTATION_BEGIN" {mutation=NR}
+        $0=="NAND_OPERATION_PASS" {done=NR}
+        END {exit !(pre && pre<mutation && mutation<post && post<done)}' "$receipt/operation.stdout" ||
+        die 'NAND operation evidence is out of order'
+    if [[ $action == cleanup ]]; then
+        state=$(field "$receipt/operation.stdout" cleanup_state) || die 'cleanup state missing'
+        case "$state" in
+            staged) [[ $observed == "$before" ]] || die 'staged cleanup preimage differs' ;;
+            already-erased) [[ $observed == "$after" ]] || die 'erased cleanup preimage differs' ;;
+            partial)
+                hash_value "$observed" && [[ $observed != "$before" && $observed != "$after" &&
+                    $(field "$receipt/operation.stdout" erased_tail_sha256) == "$tail" ]] ||
+                    die 'partial cleanup lacks exact erased tail'
+                ;;
+            *) die 'unknown cleanup state' ;;
+        esac
+    else
+        [[ $observed == "$before" ]] || die 'unexpected NAND pre-operation identity'
+    fi
+}
+nand_admission_seal() (
+    cd "$1"
+    sha256sum pins.txt pins.sha256 stock/status stock/stock.txt stock/stock-identity.txt \
+        original-env/capture.sha256 nand-plan/plan.sha256 nand-plan/stage.sha256         flash-erase lease.txt hold.json harness-revision
+)
+nand_operation_seal() (
+    cd "$1"
+    sha256sum operation.rc operation.stdout operation.stderr
+)
+nand_admission_inputs() {
+    local stage=$1 hold=$2 plan="$1/nand-plan" metadata="$1/nand-plan/stage.txt" boot size blocks
+    receipt_sealed nand_admission_seal "$stage" admission.sha256 || die 'NAND admission seal mismatch'
+    [[ $(cat "$stage/hold.json") == "$hold" ]] || die 'recovery hold changed'
+    (cd "$stage/original-env"; sha256sum -c --status capture.sha256) || die 'original environment capture changed'
+    [[ $(cat "$stage/original-env/status") == captured &&
+       $(cat "$stage/stock/status") == stock-snapshot ]] || die 'original stock/environment required'
+    boot=$(field "$stage/stock/stock.txt" boot_id)
+    boot_value "$boot" && [[ $(cat "$stage/original-env/boot-id.before") == "$boot" &&
+       $(cat "$stage/original-env/boot-id.after") == "$boot" ]] || die 'original boot identity changed'
+    grep '^stock_' "$stage/stock/stock.txt" | cmp -s - "$stage/stock/stock-identity.txt" ||
+        die 'original stock identity mismatch'
+    "$here/wave7-bootenv.sh" verify restored "$stage/original-env/appsblenv.bin" "$stage/original-env/fw_printenv.txt" "$plan" >/dev/null ||
+        die 'original environment plan differs'
+    cmp -s "$stage/original-env/appsblenv.bin" "$plan/original.bin" || die 'original raw environment differs'
+    (cd "$plan"; sha256sum -c --status stage.sha256) || die 'staging plan seal mismatch'
+    [[ $(field "$metadata" partition) == acerdata &&
+       $(field "$metadata" size) == 265027584 &&
+       $(field "$metadata" offset) == 271843328 &&
+       $(field "$metadata" erasesize) == 131072 &&
+       $(field "$metadata" writesize) == 2048 &&
+       $(field "$metadata" original_partition_sha256) == 258d5a30be59639a2a3bf46ce538ede57d1c6b781ce62daed789ceda91384da6 &&
+       $(field "$metadata" pins_sha256) == "$(digest "$stage/pins.sha256")" &&
+       $(field "$metadata" fit_sha256) == "$(field "$stage/pins.txt" boot_image_sha256)" ]] ||
+        die 'different NAND staging domain or artifact'
+    size=$(field "$metadata" fit_bytes)
+    blocks=$(field "$metadata" erase_blocks)
+    [[ $size =~ ^[1-9][0-9]{0,8}$ && $blocks =~ ^[1-9][0-9]{0,3}$ ]] ||
+        die 'invalid NAND staging extent'
+    ((size % 2048 == 0 && size + 4 < 0x48400000 - 0x44000000 && blocks == (size + 131071) / 131072)) ||
+        die 'invalid NAND staging extent'
+    hash_value "$(field "$metadata" staged_partition_sha256)" || die 'invalid staged hash'
+    hash_value "$(field "$metadata" erased_tail_sha256)" || die 'invalid tail hash'
+    [[ -f "$stage/flash-erase" && ! -L "$stage/flash-erase" &&
+       $(digest "$stage/flash-erase") == 3960efd691a0018558874a9bd45babc8ab6bbad47374a889a010326a4e152e28 ]] ||
+        die 'qualified ARM64 flash_erase binary required'
+}
+nand_stage_inputs() {
+    local stage=$1 hold=$2 metadata="$1/nand-plan/stage.txt" boot
+    nand_admission_inputs "$stage" "$hold"
+    receipt_sealed nand_operation_seal "$stage" operation.sha256 || die 'NAND stage seal mismatch'
+    boot=$(field "$stage/stock/stock.txt" boot_id)
+    nand_operation_result "$stage" stage "$boot" "$(field "$metadata" original_partition_sha256)" "$(field "$metadata" staged_partition_sha256)"
+}
+# Both interrupted mutations must retain exactly one matching preimage
+# before exactly one mutation marker. Postwrite hashes do not authorize
+# a mutation that lacked its original preimage.
+nand_mutation_preimage() {
+    awk -v expected="partition_sha256=$2" '
+        $0==expected && !markers {preimages++}
+        $0=="NAND_MUTATION_BEGIN" {markers++; if(preimages!=1) invalid=1}
+        END {exit (markers!=1 || preimages!=1 || invalid)}' "$1"
+}
+# An interrupted initial stage has no complete stage seal, but the
+# already-sealed admission and the original full-erased preimage must
+# precede its mutation marker. Only cold-restored stock may clean that
+# bounded region, and the remote cleanup verifies the entire tail.
+nand_recovery_inputs() {
+    local stage=$1 hold=$2 metadata="$1/nand-plan/stage.txt" boot
+    case "$(cat "$stage/status")" in
+        nand-staged) nand_stage_inputs "$stage" "$hold" ;;
+        incomplete)
+            nand_admission_inputs "$stage" "$hold"
+            boot=$(field "$stage/stock/stock.txt" boot_id)
+            [[ -f "$stage/operation.stdout" && ! -L "$stage/operation.stdout" &&
+               $(field "$stage/operation.stdout" operation) == stage &&
+               $(field "$stage/operation.stdout" boot_id) == "$boot" ]] ||
+                die 'no original staging operation evidence'
+            nand_mutation_preimage "$stage/operation.stdout" "$(field "$metadata" original_partition_sha256)" ||
+                die 'interrupted stage lacks original erased preimage before write'
+            if [[ -e "$stage/operation.sha256" ]]; then
+                receipt_sealed nand_operation_seal "$stage" operation.sha256 ||
+                    die 'interrupted stage seal mismatch'
+            fi
+            ;;
+        *) die 'unknown staging receipt status' ;;
+    esac
+}
+nand_execute() {
+    local action=$1 campaign=$2 worker=$3 lease=$4 stage=$5 boot=$6 input=$7 out=$8
+    local metadata="$stage/nand-plan/stage.txt" rc=0 input_hash
+    input_hash=$(digest "$input") || die 'cannot checksum NAND input'
+    case "$action" in
+        stage) [[ $input_hash == "$(field "$metadata" fit_sha256)" ]] || die 'FIT changed before write' ;;
+        arm) (cd "$stage/nand-plan"; sha256sum -c --status plan.sha256) || die 'environment plan changed before arm' ;;
+        cleanup) [[ $input_hash == 3960efd691a0018558874a9bd45babc8ab6bbad47374a889a010326a4e152e28 ]] || die 'erase tool changed' ;;
+        *) die 'invalid NAND operation' ;;
+    esac
+    nand_remote "$campaign" "$worker" "$lease" "$action" "$boot" \
+        "$(digest "$stage/original-env/appsblenv.bin")" "$(field "$metadata" original_partition_sha256)" \
+        "$(field "$metadata" staged_partition_sha256)" "$input_hash" \
+        "$(field "$metadata" fit_bytes)" "$(field "$metadata" erase_blocks)" "$(field "$metadata" erased_tail_sha256)" \
+        <"$input" >"$out/operation.stdout" 2>"$out/operation.stderr" || rc=$?
+    printf '%s\n' "$rc" >"$out/operation.rc"
+    nand_operation_seal "$out" >"$out/operation.sha256"
+    [[ $rc == 0 ]] || die 'NAND operation incomplete; retain recovery hold'
+}
+nand_stage() (
+    [[ $# == 7 ]] || usage
+    local campaign=$1 worker=$2 lease=$3 pins=$4 fit=$5 erase=$6 out=$7 hold boot
+    lease_check "$worker" "$lease"
+    hold=$(hold_check "$lease") || die 'persistent recovery hold missing'
+    read_pins "$pins" >/dev/null
+    [[ -s $fit && -f $fit && ! -L $fit && $(digest "$fit") == "$(field "$pins/pins.txt" boot_image_sha256)" ]] ||
+        die 'exact admitted FIT required'
+    [[ -s $erase && -f $erase && ! -L $erase &&
+       $(digest "$erase") == 3960efd691a0018558874a9bd45babc8ab6bbad47374a889a010326a4e152e28 ]] ||
+        die 'qualified ARM64 flash_erase binary required before staging'
+    mkdir -- "$out"
+    printf 'incomplete\n' >"$out/status"
+    cp -- "$erase" "$out/flash-erase"
+    cp "$pins/pins.txt" "$pins/pins.sha256" "$out/"
+    cp "$lease" "$out/lease.txt"
+    printf '%s\n' "$hold" >"$out/hold.json"
+    git -C "$here" rev-parse HEAD >"$out/harness-revision"
+    "$here/wave7-smoke.sh" stock-snapshot "$campaign" "$worker" "$lease" "$out/stock"
+    "$here/wave7-bootenv.sh" capture "$campaign" "$worker" "$lease" "$out/original-env"
+    boot=$(field "$out/stock/stock.txt" boot_id)
+    boot_value "$boot" && [[ $(cat "$out/original-env/boot-id.before") == "$boot" &&
+       $(cat "$out/original-env/boot-id.after") == "$boot" ]] || die 'stock boot changed'
+    "$here/wave7-bootenv.sh" nand-plan "$out/original-env/appsblenv.bin" "$out/original-env/fw_printenv.txt" "$fit" "$pins" "$out/nand-plan"
+    nand_admission_seal "$out" >"$out/admission.sha256"
+    nand_admission_inputs "$out" "$hold"
+    [[ $(hold_check "$lease") == "$hold" ]] || die 'recovery hold changed'
+    nand_execute stage "$campaign" "$worker" "$lease" "$out" "$boot" "$fit" "$out"
+    [[ $(hold_check "$lease") == "$hold" ]] || die 'recovery hold changed'
+    nand_operation_result "$out" stage "$boot" "$(field "$out/nand-plan/stage.txt" original_partition_sha256)" "$(field "$out/nand-plan/stage.txt" staged_partition_sha256)"
+    nand_stage_inputs "$out" "$hold"
+    printf 'nand-staged\n' >"$out/status"
+    printf 'WAVE7 EXACT NAND STAGE: %s (not armed)\n' "$out"
+)
+nand_arm() (
+    [[ $# == 5 ]] || usage
+    local campaign=$1 worker=$2 lease=$3 stage=$4 out=$5 hold boot staged
+    lease_check "$worker" "$lease"
+    hold=$(hold_check "$lease") || die 'persistent recovery hold missing'
+    [[ $(cat "$stage/status") == nand-staged ]] || die 'complete staged NAND receipt required'
+    nand_stage_inputs "$stage" "$hold"
+    boot=$(field "$stage/stock/stock.txt" boot_id)
+    staged=$(field "$stage/nand-plan/stage.txt" staged_partition_sha256)
+    mkdir -- "$out"
+    printf 'incomplete\n' >"$out/status"
+    digest "$stage/admission.sha256" >"$out/admission.sha256"
+    digest "$stage/operation.sha256" >"$out/stage-operation.sha256"
+    cp "$lease" "$out/lease.txt"
+    printf '%s\n' "$hold" >"$out/hold.json"
+    git -C "$here" rev-parse HEAD >"$out/harness-revision"
+    nand_execute arm "$campaign" "$worker" "$lease" "$stage" "$boot" "$stage/nand-plan/trial.setenv" "$out"
+    nand_operation_result "$out" arm "$boot" "$staged" "$staged"
+    "$here/wave7-bootenv.sh" capture "$campaign" "$worker" "$lease" "$out/armed-env"
+    [[ $(cat "$out/armed-env/boot-id.before") == "$boot" && $(cat "$out/armed-env/boot-id.after") == "$boot" ]] ||
+        die 'boot changed during arm'
+    "$here/wave7-bootenv.sh" verify trial "$out/armed-env/appsblenv.bin" "$out/armed-env/fw_printenv.txt" "$stage/nand-plan"
+    [[ $(hold_check "$lease") == "$hold" ]] || die 'recovery hold changed'
+    date -u -Is >"$out/armed-at"
+    (cd "$out"; sha256sum admission.sha256 stage-operation.sha256 lease.txt hold.json harness-revision operation.sha256 armed-env/capture.sha256 armed-at) >"$out/arm.sha256"
+    printf 'nand-armed\n' >"$out/status"
+    printf 'WAVE7 EXACT NAND ARM: %s (operator cold cycle required)\n' "$out"
+)
+# Recovery is a fresh, read-only receipt, not a reconstruction of a
+# successful mutation. Require the exact stage and actual prewrite arm
+# evidence. An arm that never reached its mutation marker cannot claim
+# a successful trial merely because an unrelated environment is present.
+nand_arm_interrupted_inputs() {
+    local stage=$1 arm=$2 hold=$3 boot staged
+    [[ $(cat "$stage/status") == nand-staged &&
+       $(cat "$arm/status") == incomplete ]] || die 'interrupted arm required'
+    nand_stage_inputs "$stage" "$hold"
+    boot=$(field "$stage/stock/stock.txt" boot_id)
+    staged=$(field "$stage/nand-plan/stage.txt" staged_partition_sha256)
+    [[ $(cat "$arm/admission.sha256") == "$(digest "$stage/admission.sha256")" &&
+       $(cat "$arm/stage-operation.sha256") == "$(digest "$stage/operation.sha256")" &&
+       $(cat "$arm/hold.json") == "$hold" &&
+       -f "$arm/operation.stdout" && ! -L "$arm/operation.stdout" &&
+       -f "$arm/operation.stderr" && ! -L "$arm/operation.stderr" &&
+       $(field "$arm/operation.stdout" operation) == arm &&
+       $(field "$arm/operation.stdout" boot_id) == "$boot" ]] ||
+        die 'interrupted arm is not from this admitted stage'
+    nand_mutation_preimage "$arm/operation.stdout" "$staged" ||
+        die 'interrupted arm lacks exact staged preimage before mutation'
+    if [[ -e "$arm/operation.sha256" ]]; then
+        receipt_sealed nand_operation_seal "$arm" operation.sha256 ||
+            die 'interrupted arm operation seal mismatch'
+    fi
+}
+nand_arm_readback_result() {
+    local receipt=$1 boot=$2 env_hash=$3 staged=$4
+    [[ $(cat "$receipt/operation.rc") == 0 &&
+       $(field "$receipt/operation.stdout" operation) == verify-arm &&
+       $(field "$receipt/operation.stdout" boot_id) == "$boot" &&
+       $(field "$receipt/operation.stdout" environment_sha256) == "$env_hash" &&
+       $(field "$receipt/operation.stdout" partition_sha256) == "$staged" &&
+       $(field "$receipt/operation.stdout" bad_blocks) == 0 &&
+       $(field "$receipt/operation.stdout" ecc_failures) == 0 &&
+       $(field "$receipt/operation.stdout" corrected_bits) =~ ^[0-9]+$ &&
+       $(rg -Fxc NAND_ARM_VERIFY_PASS "$receipt/operation.stdout") == 1 ]] ||
+        die 'exact read-only arm verification failed'
+    ! rg -Fxq NAND_MUTATION_BEGIN "$receipt/operation.stdout" ||
+        die 'read-only verification unexpectedly attempted mutation'
+}
+nand_arm_verify() (
+    [[ $# == 6 ]] || usage
+    local campaign=$1 worker=$2 lease=$3 stage=$4 arm=$5 out=$6 hold boot metadata env_hash rc=0
+    lease_check "$worker" "$lease"
+    hold=$(hold_check "$lease") || die 'persistent recovery hold missing'
+    nand_arm_interrupted_inputs "$stage" "$arm" "$hold"
+    boot=$(field "$stage/stock/stock.txt" boot_id)
+    metadata="$stage/nand-plan/stage.txt"
+    mkdir -- "$out"
+    printf 'incomplete\n' >"$out/status"
+    digest "$stage/admission.sha256" >"$out/admission.sha256"
+    digest "$stage/operation.sha256" >"$out/stage-operation.sha256"
+    digest "$arm/operation.stdout" >"$out/interrupted-stdout.sha256"
+    digest "$arm/operation.stderr" >"$out/interrupted-stderr.sha256"
+    cp "$lease" "$out/lease.txt"
+    printf '%s\n' "$hold" >"$out/hold.json"
+    git -C "$here" rev-parse HEAD >"$out/harness-revision"
+    "$here/wave7-bootenv.sh" capture "$campaign" "$worker" "$lease" "$out/armed-env"
+    [[ $(cat "$out/armed-env/boot-id.before") == "$boot" &&
+       $(cat "$out/armed-env/boot-id.after") == "$boot" ]] ||
+        die 'boot changed during interrupted arm recovery'
+    "$here/wave7-bootenv.sh" verify trial "$out/armed-env/appsblenv.bin" "$out/armed-env/fw_printenv.txt" "$stage/nand-plan"
+    env_hash=$(digest "$out/armed-env/appsblenv.bin")
+    [[ $(hold_check "$lease") == "$hold" ]] || die 'recovery hold changed'
+    nand_remote "$campaign" "$worker" "$lease" verify-arm "$boot" "$env_hash" \
+        "$(field "$metadata" original_partition_sha256)" "$(field "$metadata" staged_partition_sha256)" \
+        "$env_hash" "$(field "$metadata" fit_bytes)" "$(field "$metadata" erase_blocks)" \
+        "$(field "$metadata" erased_tail_sha256)" </dev/null >"$out/operation.stdout" 2>"$out/operation.stderr" || rc=$?
+    printf '%s\n' "$rc" >"$out/operation.rc"
+    nand_operation_seal "$out" >"$out/operation.sha256"
+    nand_arm_readback_result "$out" "$boot" "$env_hash" "$(field "$metadata" staged_partition_sha256)"
+    [[ $(hold_check "$lease") == "$hold" ]] || die 'recovery hold changed'
+    date -u -Is >"$out/armed-at"
+    (cd "$out"; sha256sum admission.sha256 stage-operation.sha256 interrupted-stdout.sha256 interrupted-stderr.sha256 lease.txt hold.json harness-revision armed-env/capture.sha256 operation.sha256 armed-at) >"$out/arm-verification.sha256"
+    printf 'nand-arm-verified\n' >"$out/status"
+    printf 'WAVE7 EXACT INTERRUPTED NAND ARM READBACK: %s (operator cold cycle required)\n' "$out"
+)
+nand_cleanup_inputs() {
+    local stage=$1 restored=$2 hold=$3 diagnostic_boot
+    nand_recovery_inputs "$stage" "$hold"
+    [[ $(cat "$restored/status") == diagnostic-restored ]] ||
+        die 'exact cold stock restoration required'
+    receipt_sealed restore_seal "$restored" restoration.sha256 ||
+        die 'exact cold stock restoration required'
+    [[ $(cat "$restored/hold.json") == "$hold" &&
+       $(cat "$restored/original-stock.sha256") == "$(digest "$stage/stock/stock.txt")" ]] ||
+        die 'restoration is not from original stage'
+    diagnostic_boot=$(cat "$restored/diagnostic-boot.txt")
+    [[ $diagnostic_boot == none ]] || boot_value "$diagnostic_boot" ||
+        die 'invalid original diagnostic boot'
+    restore_result "$stage/stock" "$diagnostic_boot" "$restored" ||
+        die 'invalid cold stock restoration'
+}
+nand_cleanup_seal() (
+    cd "$1"
+    sha256sum admission.sha256 stage-operation.sha256 stage-status restoration.sha256 \
+        flash-erase.sha256 lease.txt hold.json harness-revision restored-env/capture.sha256 operation.sha256
+)
+# Revalidate the nested evidence, not just the hashes of its manifests.
+# This is an offline check of an already observed restoration, not a
+# substitute for the original physical witness or live SSH trust check.
+nand_cleanup_result() {
+    local stage=$1 restored=$2 cleanup=$3 hold=$4 boot metadata env="$3/restored-env"
+    nand_cleanup_inputs "$stage" "$restored" "$hold"
+    receipt_sealed nand_cleanup_seal "$cleanup" cleanup.sha256 ||
+        die 'NAND cleanup receipt seal mismatch'
+    [[ $(cat "$cleanup/hold.json") == "$hold" &&
+       $(cat "$cleanup/admission.sha256") == "$(digest "$stage/admission.sha256")" &&
+       $(cat "$cleanup/stage-operation.sha256") == "$(digest "$stage/operation.stdout")" &&
+       $(cat "$cleanup/stage-status") == "$(cat "$stage/status")" &&
+       $(cat "$cleanup/restoration.sha256") == "$(digest "$restored/restoration.sha256")" &&
+       $(cat "$cleanup/flash-erase.sha256") == "$(digest "$stage/flash-erase")" ]] ||
+        die 'cleanup is not bound to original stage and cold restoration'
+    boot=$(field "$restored/stock/stock.txt" boot_id)
+    [[ $(cat "$env/status") == captured &&
+       $(cat "$env/boot-id.before") == "$boot" &&
+       $(cat "$env/boot-id.after") == "$boot" ]] ||
+        die 'cleanup environment not from restored boot'
+    (cd "$env"; sha256sum -c --status capture.sha256) ||
+        die 'cleanup environment capture changed'
+    "$here/wave7-bootenv.sh" verify restored "$env/appsblenv.bin" "$env/fw_printenv.txt" "$stage/nand-plan" >/dev/null ||
+        die 'cleanup environment differs from original plan'
+    cmp -s "$stage/original-env/appsblenv.bin" "$env/appsblenv.bin" ||
+        die 'original raw environment not restored'
+    receipt_sealed nand_operation_seal "$cleanup" operation.sha256 ||
+        die 'NAND cleanup operation seal mismatch'
+    metadata="$stage/nand-plan/stage.txt"
+    nand_operation_result "$cleanup" cleanup "$boot" "$(field "$metadata" staged_partition_sha256)" \
+        "$(field "$metadata" original_partition_sha256)" "$(field "$metadata" erased_tail_sha256)"
+}
+nand_release_check() (
+    [[ $# == 4 ]] || usage
+    local lease=$1 stage=$2 restored=$3 cleanup=$4 hold
+    hold=$(hold_check "$lease") || die 'persistent recovery hold missing'
+    [[ $(cat "$cleanup/status") == nand-restored ]] || die 'complete NAND restoration required'
+    nand_cleanup_result "$stage" "$restored" "$cleanup" "$hold"
+    [[ $(hold_check "$lease") == "$hold" ]] || die 'recovery hold changed'
+    printf 'WAVE7 SEALED NAND RESTORATION VERIFIED: %s (hold remains active)\n' "$cleanup"
+)
+nand_cleanup() (
+    [[ $# == 6 ]] || usage
+    local campaign=$1 worker=$2 lease=$3 stage=$4 restored=$5 out=$6 hold boot erase="$4/flash-erase"
+    lease_check "$worker" "$lease"
+    hold=$(hold_check "$lease") || die 'persistent recovery hold missing'
+    nand_cleanup_inputs "$stage" "$restored" "$hold"
+    boot=$(field "$restored/stock/stock.txt" boot_id)
+    # Exact target flash_erase binary used in physical qualification.
+    # No substitute or whole-partition mtd erase is accepted.
+    [[ -s $erase && -f $erase && ! -L $erase &&
+       $(digest "$erase") == 3960efd691a0018558874a9bd45babc8ab6bbad47374a889a010326a4e152e28 ]] ||
+        die 'qualified ARM64 flash_erase binary required'
+    mkdir -- "$out"
+    printf 'incomplete\n' >"$out/status"
+    digest "$stage/admission.sha256" >"$out/admission.sha256"
+    digest "$stage/operation.stdout" >"$out/stage-operation.sha256"
+    cp "$stage/status" "$out/stage-status"
+    digest "$restored/restoration.sha256" >"$out/restoration.sha256"
+    digest "$erase" >"$out/flash-erase.sha256"
+    cp "$lease" "$out/lease.txt"
+    printf '%s\n' "$hold" >"$out/hold.json"
+    git -C "$here" rev-parse HEAD >"$out/harness-revision"
+    "$here/wave7-bootenv.sh" capture "$campaign" "$worker" "$lease" "$out/restored-env"
+    [[ $(cat "$out/restored-env/boot-id.before") == "$boot" && $(cat "$out/restored-env/boot-id.after") == "$boot" ]] ||
+        die 'stock boot changed during cleanup admission'
+    "$here/wave7-bootenv.sh" verify restored "$out/restored-env/appsblenv.bin" "$out/restored-env/fw_printenv.txt" "$stage/nand-plan"
+    cmp -s "$stage/original-env/appsblenv.bin" "$out/restored-env/appsblenv.bin" || die 'original raw environment not restored'
+    [[ $(hold_check "$lease") == "$hold" ]] || die 'recovery hold changed'
+    nand_execute cleanup "$campaign" "$worker" "$lease" "$stage" "$boot" "$erase" "$out"
+    nand_operation_result "$out" cleanup "$boot" "$(field "$stage/nand-plan/stage.txt" staged_partition_sha256)" "$(field "$stage/nand-plan/stage.txt" original_partition_sha256)" "$(field "$stage/nand-plan/stage.txt" erased_tail_sha256)"
+    [[ $(hold_check "$lease") == "$hold" ]] || die 'recovery hold changed'
+    nand_cleanup_seal "$out" >"$out/cleanup.sha256"
+    nand_cleanup_result "$stage" "$restored" "$out" "$hold"
+    [[ $(hold_check "$lease") == "$hold" ]] || die 'recovery hold changed'
+    printf 'nand-restored\n' >"$out/status"
+    printf 'WAVE7 EXACT NAND RESTORATION: %s (hold remains active)\n' "$out"
+)
+# Run the actual remote program against an ordinary-file NAND model.
+# Mock commands are confined to this fixture, not the physical device.
+nand_io_test() (
+    local tmp=$1 root="$1/nand-device" bin="$1/nand-mocks" program boot env_hash erased staged tail_hash fit_hash arm_hash erase_hash f before
+    mkdir -p "$root"/{proc/sys/kernel/random,proc/self,sys/class/mtd/mtd26,sys/class/ubi/ubi0,dev,tmp} "$bin"
+    boot=11111111-2222-3333-4444-555555555555
+    printf '%s\n' "$boot" >"$root/proc/sys/kernel/random/boot_id"
+    printf '1 0 0:1 / / rw - tmpfs tmpfs rw\n' >"$root/proc/self/mountinfo"
+    printf 'mtd26: 0fcc0000 00020000 "acerdata"\n' >"$root/proc/mtd"
+    printf 'bootipq\n' >"$root/bootcmd"
+    printf '0\n' >"$root/bootfail"
+    printf 'original environment\n' >"$root/dev/mtd13"
+    env_hash=$(digest "$root/dev/mtd13")
+    for f in name:acerdata size:265027584 offset:271843328 erasesize:131072 writesize:2048 bad_blocks:0 ecc_failures:0 corrected_bits:0; do
+        printf '%s\n' "${f#*:}" >"$root/sys/class/mtd/mtd26/${f%%:*}"
+    done
+    printf '21\n' >"$root/sys/class/ubi/ubi0/mtd_num"
+    head -c 262144 /dev/zero | tr '\000' '\377' >"$root/dev/mtd26"
+    ln "$root/dev/mtd26" "$root/dev/mtd26ro"
+    erased=$(digest "$root/dev/mtd26")
+    head -c 2048 /dev/zero >"$tmp/nand-fit"
+    printf 'test FIT\n' | dd of="$tmp/nand-fit" conv=notrunc status=none
+    fit_hash=$(digest "$tmp/nand-fit")
+    staged=$({ cat "$tmp/nand-fit"; head -c 260096 /dev/zero | tr '\000' '\377'; } | sha256sum)
+    staged=${staged%% *}
+    tail_hash=$(head -c 131072 /dev/zero | tr '\000' '\377' | sha256sum)
+    tail_hash=${tail_hash%% *}
+    for f in fw_printenv mtd fw_setenv; do
+        printf '#!/usr/bin/env bash\nset -eu\nroot=%q\n' "$root" >"$bin/$f"
+    done
+    cat >>"$bin/fw_printenv" <<'MOCK'
+[[ $# == 2 && $1 == -n && ( $2 == bootcmd || $2 == bootfail ) ]]
+cat "$root/$2"
+MOCK
+    cat >>"$bin/mtd" <<'MOCK'
+[[ $# == 5 && $1 == -n && $2 == -q && $3 == write && $5 == acerdata ]]
+dd if="$4" of="$root/dev/mtd26" conv=notrunc status=none
+MOCK
+    cat >>"$bin/fw_setenv" <<'MOCK'
+[[ $# == 2 && $1 == --script ]]
+cp "$2" "$root/bootcmd"
+printf 'armed environment\n' >"$root/dev/mtd13"
+MOCK
+    printf '#!/usr/bin/env bash\nset -euo pipefail\nroot=%q\n' "$root" >"$tmp/nand-erase"
+    cat >>"$tmp/nand-erase" <<'MOCK'
+[[ $# == 3 && $1 == "$root/dev/mtd26" && $2 == 0 && $3 == 1 ]]
+head -c 131072 /dev/zero | tr '\000' '\377' | dd of="$1" conv=notrunc status=none
+MOCK
+    chmod +x "$bin"/*
+    program=$(nand_remote_program)
+    # Exercise the actual SSH command quoting and stdin data path.
+    printf '#!/usr/bin/env bash\nset -eu\nroot=%q\nbin=%q\n' "$root" "$bin" >"$tmp/nand-campaign"
+    cat >>"$tmp/nand-campaign" <<'MOCK'
+[[ $# == 10 && $1 == hardware-run && $4 == ssh && $9 == wave7-openwrt ]]
+command=${10}
+[[ $command == *' /' ]]
+printf -v quoted '%q' "$root"
+PATH="$bin:$PATH" bash -c "${command% /} $quoted"
+MOCK
+    chmod +x "$tmp/nand-campaign"
+    invoke() { PATH="$bin:$PATH" sh -c "$program" sh "$@" "$root"; }
+    rejected() {
+        before=$(digest "$root/dev/mtd26")
+        if invoke "$@" <"$tmp/nand-fit" >"$tmp/nand-rejected" 2>&1; then
+            die 'invalid NAND operation accepted'
+        fi
+        [[ $(digest "$root/dev/mtd26") == "$before" && $(digest "$root/dev/mtd13") == "$env_hash" ]] ||
+            die 'rejected NAND operation mutated storage'
+    }
+    rejected stage 66666666-7777-8888-9999-aaaaaaaaaaaa "$env_hash" "$erased" "$staged" "$fit_hash" 2048 1 "$tail_hash"
+    printf '26\n' >"$root/sys/class/ubi/ubi0/mtd_num"
+    rejected stage "$boot" "$env_hash" "$erased" "$staged" "$fit_hash" 2048 1 "$tail_hash"
+    printf '21\n' >"$root/sys/class/ubi/ubi0/mtd_num"
+    printf '1 0 0:1 / /data rw - ubifs mtd:acerdata rw\n' >>"$root/proc/self/mountinfo"
+    rejected stage "$boot" "$env_hash" "$erased" "$staged" "$fit_hash" 2048 1 "$tail_hash"
+    sed -i '$d' "$root/proc/self/mountinfo"
+    printf '4096\n' >"$root/sys/class/mtd/mtd26/writesize"
+    rejected stage "$boot" "$env_hash" "$erased" "$staged" "$fit_hash" 2048 1 "$tail_hash"
+    printf '2048\n' >"$root/sys/class/mtd/mtd26/writesize"
+    printf '1\n' >"$root/sys/class/mtd/mtd26/ecc_failures"
+    rejected stage "$boot" "$env_hash" "$erased" "$staged" "$fit_hash" 2048 1 "$tail_hash"
+    printf '0\n' >"$root/sys/class/mtd/mtd26/ecc_failures"
+    rejected stage "$boot" "$env_hash" "$erased" "$staged" "$fit_hash" 2048 2 "$tail_hash"
+    rejected stage "$boot" "$env_hash" "$erased" "$staged" "$env_hash" 2048 1 "$tail_hash"
+    printf '\000' | dd of="$root/dev/mtd26" bs=1 seek=262143 conv=notrunc status=none
+    rejected stage "$boot" "$env_hash" "$erased" "$staged" "$fit_hash" 2048 1 "$tail_hash"
+    printf '\377' | dd of="$root/dev/mtd26" bs=1 seek=262143 conv=notrunc status=none
+    mkdir "$tmp/nand-stage-result"
+    nand_remote "$tmp/nand-campaign" fixture unused stage "$boot" "$env_hash" "$erased" "$staged" "$fit_hash" 2048 1 "$tail_hash" <"$tmp/nand-fit" >"$tmp/nand-stage-result/operation.stdout"
+    printf '0\n' >"$tmp/nand-stage-result/operation.rc"
+    nand_operation_result "$tmp/nand-stage-result" stage "$boot" "$erased" "$staged"
+    [[ $(digest "$root/dev/mtd26") == "$staged" ]] || die 'staging data differs'
+    rejected stage "$boot" "$env_hash" "$erased" "$staged" "$fit_hash" 2048 1 "$tail_hash"
+    printf 'bootcmd candidate\n' >"$tmp/nand-env-script"
+    arm_hash=$(digest "$tmp/nand-env-script")
+    erase_hash=$(digest "$tmp/nand-erase")
+    mkdir "$tmp/nand-arm-result"
+    invoke arm "$boot" "$env_hash" "$erased" "$staged" "$arm_hash" 2048 1 "$tail_hash" <"$tmp/nand-env-script" >"$tmp/nand-arm-result/operation.stdout"
+    printf '0\n' >"$tmp/nand-arm-result/operation.rc"
+    nand_operation_result "$tmp/nand-arm-result" arm "$boot" "$staged" "$staged"
+    cmp "$tmp/nand-env-script" "$root/bootcmd"
+    local armed_hash
+    armed_hash=$(digest "$root/dev/mtd13")
+    mkdir "$tmp/nand-verify-arm-result"
+    invoke verify-arm "$boot" "$armed_hash" "$erased" "$staged" "$armed_hash" 2048 1 "$tail_hash" </dev/null >"$tmp/nand-verify-arm-result/operation.stdout"
+    printf '0\n' >"$tmp/nand-verify-arm-result/operation.rc"
+    nand_arm_readback_result "$tmp/nand-verify-arm-result" "$boot" "$armed_hash" "$staged"
+    nand_mutation_preimage "$tmp/nand-arm-result/operation.stdout" "$staged"
+    printf 'NAND_MUTATION_BEGIN\npartition_sha256=%s\nNAND_MUTATION_BEGIN\n' "$staged" >"$tmp/bad-preimage"
+    if nand_mutation_preimage "$tmp/bad-preimage" "$staged"; then die 'duplicate/early mutation marker accepted'; fi
+    printf 'partition_sha256=%s\npartition_sha256=%s\nNAND_MUTATION_BEGIN\n' "$staged" "$staged" >"$tmp/bad-preimage"
+    if nand_mutation_preimage "$tmp/bad-preimage" "$staged"; then die 'ambiguous preimage accepted'; fi
+    [[ $(digest "$root/dev/mtd26") == "$staged" && $(digest "$root/dev/mtd13") == "$armed_hash" ]] ||
+        die 'arm readback changed physical fixture'
+    if invoke verify-arm "$boot" "$env_hash" "$erased" "$staged" "$armed_hash" 2048 1 "$tail_hash" </dev/null >/dev/null 2>&1; then
+        die 'arm readback accepted wrong environment'
+    fi
+    if invoke verify-arm "$boot" "$armed_hash" "$erased" "$erased" "$armed_hash" 2048 1 "$tail_hash" </dev/null >/dev/null 2>&1; then
+        die 'arm readback accepted wrong NAND image'
+    fi
+    before=$(digest "$root/dev/mtd26")
+    if invoke cleanup "$boot" "$env_hash" "$erased" "$staged" "$erase_hash" 2048 1 "$tail_hash" <"$tmp/nand-erase" >/dev/null 2>&1; then
+        die 'armed diagnostic target erased'
+    fi
+    [[ $(digest "$root/dev/mtd26") == "$before" ]] || die 'rejected cleanup changed NAND'
+    printf 'bootipq\n' >"$root/bootcmd"
+    printf 'original environment\n' >"$root/dev/mtd13"
+    printf '1\n' >"$root/sys/class/mtd/mtd26/corrected_bits"
+    mkdir "$tmp/nand-cleanup-result"
+    invoke cleanup "$boot" "$env_hash" "$erased" "$staged" "$erase_hash" 2048 1 "$tail_hash" <"$tmp/nand-erase" >"$tmp/nand-cleanup-result/operation.stdout"
+    printf '0\n' >"$tmp/nand-cleanup-result/operation.rc"
+    nand_operation_result "$tmp/nand-cleanup-result" cleanup "$boot" "$staged" "$erased" "$tail_hash"
+    [[ $(digest "$root/dev/mtd26") == "$erased" ]] || die 'bounded erase failed to restore partition'
+    invoke cleanup "$boot" "$env_hash" "$erased" "$staged" "$erase_hash" 2048 1 "$tail_hash" <"$tmp/nand-erase" >"$tmp/nand-cleanup-result/operation.stdout"
+    nand_operation_result "$tmp/nand-cleanup-result" cleanup "$boot" "$staged" "$erased" "$tail_hash"
+    [[ $(field "$tmp/nand-cleanup-result/operation.stdout" cleanup_state) == already-erased ]] ||
+        die 'already erased partition was not recognized'
+    printf 'partial stage' | dd of="$root/dev/mtd26" conv=notrunc status=none
+    printf '\000' | dd of="$root/dev/mtd26" bs=1 seek=262143 conv=notrunc status=none
+    before=$(digest "$root/dev/mtd26")
+    if invoke cleanup "$boot" "$env_hash" "$erased" "$staged" "$erase_hash" 2048 1 "$tail_hash" <"$tmp/nand-erase" >/dev/null 2>&1; then
+        die 'cleanup accepted modified tail'
+    fi
+    [[ $(digest "$root/dev/mtd26") == "$before" ]] || die 'rejected cleanup changed storage'
+    printf '\377' | dd of="$root/dev/mtd26" bs=1 seek=262143 conv=notrunc status=none
+    invoke cleanup "$boot" "$env_hash" "$erased" "$staged" "$erase_hash" 2048 1 "$tail_hash" <"$tmp/nand-erase" >"$tmp/nand-cleanup-result/operation.stdout"
+    nand_operation_result "$tmp/nand-cleanup-result" cleanup "$boot" "$staged" "$erased" "$tail_hash"
+    [[ $(field "$tmp/nand-cleanup-result/operation.stdout" cleanup_state) == partial &&
+       $(digest "$root/dev/mtd26") == "$erased" ]] || die 'bounded partial cleanup failed'
+    cp "$tmp/nand-cleanup-result/operation.stdout" "$tmp/nand-cleanup-result/operation.good"
+    sed -i '/^NAND_OPERATION_PASS$/d' "$tmp/nand-cleanup-result/operation.stdout"
+    sed -i '1i NAND_OPERATION_PASS' "$tmp/nand-cleanup-result/operation.stdout"
+    if (nand_operation_result "$tmp/nand-cleanup-result" cleanup "$boot" "$staged" "$erased" "$tail_hash") >/dev/null 2>&1; then
+        die 'cleanup accepted completion before readback'
+    fi
+    mv "$tmp/nand-cleanup-result/operation.good" "$tmp/nand-cleanup-result/operation.stdout"
+    printf '%s\n' 'WAVE7 NAND STAGE/ARM/CLEANUP FIXTURE PASS'
+)
+self_test() (
+    local tmp cfg sys proc dev ipq qcn node x role
+    tmp=$(mktemp -d "$1/wave7-coldboot-test.XXXXXXXX")
+    trap 'rm -rf -- "$tmp"' EXIT
+    reject() { if ( "$@" ) >"$tmp/rejected" 2>&1; then die "accepted invalid observation: $*"; fi; }
+    mkdir -p "$tmp/hardware-leases/lease.fixture"
+    local lease="$tmp/hardware-leases/lease.fixture/lease.txt" holds="$tmp/hardware-leases/holds.json"
+    printf 'owner=fixture\nissue=404\ncampaign=/fixture\ndevices=Wave7\nexpiry=%s\n' \
+        "$(date -u -d '+5 minutes' +%FT%TZ)" >"$lease"
+    printf '[]\n' >"$holds"
+    reject hold_check "$lease"
+    printf '[{"device":"Wave7","campaign":"/other","issue":"404"}]\n' >"$holds"
+    reject hold_check "$lease"
+    printf '[{"device":"Wave7","campaign":"/fixture","issue":"404"}]\n' >"$holds"
+    hold_check "$lease" >/dev/null
+    printf '[{"device":"Wave7","campaign":"/fixture","issue":"404","cleared_at":"now"}]\n' >"$holds"
+    reject hold_check "$lease"
+    cfg="$tmp/config"
+    cat >"$cfg" <<'CONFIG'
+CONFIG_MODULES=y
+# CONFIG_MODULE_UNLOAD is not set
+# CONFIG_KEXEC is not set
+# CONFIG_WATCHDOG is not set
+# CONFIG_MAGIC_SYSRQ is not set
+CONFIG_IKCONFIG=y
+CONFIG_IKCONFIG_PROC=y
+CONFIG_PANIC_TIMEOUT=0
+CONFIG
+    config_check "$cfg"
+    for x in MODULE_UNLOAD KEXEC_CORE KEXEC_FILE CRASH_DUMP OF_DYNAMIC OF_OVERLAY WATCHDOG QCOM_WDT MAGIC_SYSRQ DEBUG_FS; do
+        printf 'CONFIG_%s=y\n' "$x" >>"$cfg"
+        reject config_check "$cfg"
+        sed -i '$d' "$cfg"
+    done
+    sed -i 's/CONFIG_PANIC_TIMEOUT=0/CONFIG_PANIC_TIMEOUT=1/' "$cfg"
+    reject config_check "$cfg"
+    sed -i 's/CONFIG_PANIC_TIMEOUT=1/CONFIG_PANIC_TIMEOUT=0/' "$cfg"
+    sed -i '/CONFIG_IKCONFIG_PROC=y/d' "$cfg"
+    reject config_check "$cfg"
+    printf 'CONFIG_IKCONFIG_PROC=y\n' >>"$cfg"
+    mkdir -p "$tmp/pins/notes"
+    cp "$cfg" "$tmp/pins/config"
+    printf 'kernel note fixture\n' >"$tmp/pins/kernel.note"
+    printf 'module note fixture\n' >"$tmp/pins/module.note"
+    printf 'payload fixture\n' >"$tmp/pins/payload.sha256"
+    printf 'input fixture\n' >"$tmp/pins/inputs.sha256"
+    printf 'kernel note report\n' >"$tmp/pins/notes/kernel-notes.txt"
+    printf 'module note report\n' >"$tmp/pins/notes/module-notes.txt"
+    cat >"$tmp/pins/layout.txt" <<LAYOUT
+fit_sha256=$(digest "$tmp/pins/inputs.sha256")
+flat_sha256=$(digest "$tmp/pins/kernel.note")
+WAVE7 FIT LAYOUT PASS (not image admission)
+LAYOUT
+    cat >"$tmp/pins/pins.txt" <<PINS
+mode=diagnostic-ram
+release=6.18.64
+module=wireless_ath12k_coldboot_native
+kernel_note_sha256=$(digest "$tmp/pins/kernel.note")
+module_sha256=$(digest "$tmp/pins/module.note")
+module_note_sha256=$(digest "$tmp/pins/module.note")
+config_sha256=$(digest "$tmp/pins/config")
+payload_sha256=$(digest "$tmp/pins/payload.sha256")
+boot_image_sha256=$(digest "$tmp/pins/inputs.sha256")
+flat_kernel_sha256=$(digest "$tmp/pins/kernel.note")
+openwrt_revision=1111111111111111111111111111111111111111
+wireless_revision=2222222222222222222222222222222222222222
+PINS
+    printf 'observation-pins\n' >"$tmp/pins/status"
+    pin_seal "$tmp/pins" >"$tmp/pins/pins.sha256"
+    read_pins "$tmp/pins" >/dev/null
+    cp "$tmp/pins/layout.txt" "$tmp/layout.good"
+    sed -i "s/^fit_sha256=.*/fit_sha256=$(digest "$tmp/pins/config")/" "$tmp/pins/layout.txt"
+    pin_seal "$tmp/pins" >"$tmp/pins/pins.sha256"
+    reject read_pins "$tmp/pins"
+    cp "$tmp/layout.good" "$tmp/pins/layout.txt"
+    pin_seal "$tmp/pins" >"$tmp/pins/pins.sha256"
+    read_pins "$tmp/pins" >/dev/null
+    mkdir "$tmp/running"
+    cp "$tmp/pins/pins.txt" "$tmp/pins/pins.sha256" "$tmp/running/"
+    for x in stock.sha256 lease.txt hold.json harness-revision observation.stderr; do printf 'fixture\n' >"$tmp/running/$x"; done
+    printf '%s\n' "$(digest "$tmp/pins/pins.sha256")" >"$tmp/running/start-evidence.sha256"
+    cat >"$tmp/running/observation.txt" <<OBS
+boot_id=11111111-2222-3333-4444-555555555555
+stock_boot_id=66666666-7777-8888-9999-aaaaaaaaaaaa
+phase=running
+sysfs_policy=observed-read-only
+dt_policy=observed-coldboot
+linux_reboot_policy=observed-disabled
+kernel_note_sha256=$(field "$tmp/pins/pins.txt" kernel_note_sha256)
+module_sha256=$(field "$tmp/pins/pins.txt" module_sha256)
+loaded_module_note_sha256=$(field "$tmp/pins/pins.txt" module_note_sha256)
+config_sha256=$(field "$tmp/pins/pins.txt" config_sha256)
+payload_sha256=$(field "$tmp/pins/pins.txt" payload_sha256)
+COLD_BOOT_OBSERVATION_PASS
+OBS
+    observation_seal "$tmp/running" >"$tmp/running/observation.sha256"
+    printf 'observed-running\n' >"$tmp/running/status"
+    measurement_pins "$tmp/pins" "$tmp/running" >/dev/null
+    # Exercise the supervised start transaction's host receipts without
+    # touching hardware. The synthetic witness and transport are fixtures.
+    local fixture_hold fixture_boot
+    printf '[{"device":"Wave7","campaign":"/fixture","issue":"404"}]\n' >"$holds"
+    fixture_hold=$(hold_check "$lease")
+    fixture_boot=$(field "$tmp/running/observation.txt" boot_id)
+    mkdir "$tmp/stock"
+    printf 'boot_id=%s\n' "$(field "$tmp/running/observation.txt" stock_boot_id)" >"$tmp/stock/stock.txt"
+    printf 'stock-snapshot\n' >"$tmp/stock/status"
+    cp -a "$tmp/running" "$tmp/unexposed-receipt"
+    sed -i 's/^phase=running$/phase=unexposed/; /^loaded_module_note_sha256=/d' "$tmp/unexposed-receipt/observation.txt"
+    printf 'observed-unexposed\n' >"$tmp/unexposed-receipt/status"
+    printf 'none\n' >"$tmp/unexposed-receipt/start-evidence.sha256"
+    digest "$tmp/stock/stock.txt" >"$tmp/unexposed-receipt/stock.sha256"
+    printf '%s\n' "$fixture_hold" >"$tmp/unexposed-receipt/hold.json"
+    cp "$lease" "$tmp/unexposed-receipt/lease.txt"
+    observation_seal "$tmp/unexposed-receipt" >"$tmp/unexposed-receipt/observation.sha256"
+    [[ $(verify_unexposed "$tmp/pins" "$tmp/stock" "$fixture_hold" "$tmp/unexposed-receipt") == "$fixture_boot" ]] ||
+        die 'fixture unexposed receipt rejected'
+    reject verify_unexposed "$tmp/pins" "$tmp/stock" changed-hold "$tmp/unexposed-receipt"
+
+    cat >"$tmp/failing-campaign" <<'FIXTURE'
+#!/bin/sh
+[ "$1" = hardware-run ] || exit 99
+cat >/dev/null
+printf 'fixture transport failed\n' >&2
+exit 9
+FIXTURE
+    chmod +x "$tmp/failing-campaign"
+    reject start "$tmp/failing-campaign" fixture "$lease" "$tmp/pins" "$tmp/stock" "$tmp/unexposed-receipt" "$tmp/missing-witness" 30 "$tmp/not-started"
+    [[ ! -e "$tmp/not-started" ]] || die 'missing witness attempted exposure'
+    printf 'fixture external power evidence (not physical)\n' >"$tmp/witness"
+    reject start "$tmp/failing-campaign" fixture "$lease" "$tmp/pins" "$tmp/stock" "$tmp/unexposed-receipt" "$tmp/witness" 30 "$tmp/failed-start"
+    [[ $(cat "$tmp/failed-start/status") == incomplete && $(cat "$tmp/failed-start/start.rc") == 9 &&
+       $(hold_check "$lease") == "$fixture_hold" ]] || die 'failed start did not retain incomplete evidence and hold'
+    receipt_sealed start_seal "$tmp/failed-start" start.sha256 || die 'failed receipt was not sealed'
+    cmp -s "$tmp/witness" "$tmp/failed-start/power-evidence" || die 'external evidence lost'
+    reject verify_started "$tmp/pins" "$tmp/stock" "$fixture_hold" "$tmp/failed-start"
+
+    [[ $(cat "$tmp/failed-start/diagnostic/status") == incomplete &&
+       $(cat "$tmp/failed-start/diagnostic/diagnostic.rc") == 9 ]] ||
+        die 'transport failure did not preserve independent capture'
+    receipt_sealed diagnostic_seal "$tmp/failed-start/diagnostic" diagnostic.sha256 ||
+        die 'incomplete diagnostic not sealed'
+    cat >"$tmp/diagnostic-campaign" <<'FIXTURE'
+#!/bin/sh
+[ "$1" = hardware-run ] && [ "$4" = timeout ] || exit 99
+cat >/dev/null
+case "$*" in *coldboot-diagnose*)
+    printf 'diagnostic_boot_id=11111111-2222-3333-4444-555555555555\n'
+    printf 'attempt=present\nCOLD_BOOT_IRQ_SNAPSHOT_PASS diagnostic 11111111-2222-3333-4444-555555555555\nCOLD_BOOT_DIAGNOSTIC_CAPTURE_PASS\n'
+    ;;
+*) exit 99 ;;
+esac
+FIXTURE
+    chmod +x "$tmp/diagnostic-campaign"
+    diagnose "$tmp/diagnostic-campaign" fixture "$lease" "$tmp/pins" "$tmp/stock" "$tmp/unexposed-receipt" 30 "$tmp/diagnostic"
+    [[ $(cat "$tmp/diagnostic/status") == diagnostic-captured ]] ||
+        die 'same-boot diagnostic not retained'
+    receipt_sealed diagnostic_seal "$tmp/diagnostic" diagnostic.sha256
+    printf 'modified\n' >>"$tmp/diagnostic/diagnostic.stdout"
+    reject receipt_sealed diagnostic_seal "$tmp/diagnostic" diagnostic.sha256
+    reject diagnose "$tmp/diagnostic-campaign" fixture "$lease" "$tmp/pins" "$tmp/stock" "$tmp/unexposed-receipt" 0 "$tmp/invalid-budget"
+
+    sed 's/11111111-2222-3333-4444-555555555555/66666666-7777-8888-9999-aaaaaaaaaaaa/' "$tmp/diagnostic-campaign" >"$tmp/wrong-boot-campaign"
+    chmod +x "$tmp/wrong-boot-campaign"
+    reject diagnose "$tmp/wrong-boot-campaign" fixture "$lease" "$tmp/pins" "$tmp/stock" "$tmp/unexposed-receipt" 30 "$tmp/wrong-boot"
+    [[ $(cat "$tmp/wrong-boot/status") == incomplete ]] || die 'foreign boot admitted'
+    receipt_sealed diagnostic_seal "$tmp/wrong-boot" diagnostic.sha256
+    # A timeout is not a successful start, even if the remote insertion
+    # continues and a later same-boot read-only capture is available.
+    sed 's/\*) exit 99/\*) printf "fixture observation expired\\n" >\&2; exit 124/' "$tmp/diagnostic-campaign" >"$tmp/timeout-campaign"
+    chmod +x "$tmp/timeout-campaign"
+    reject start "$tmp/timeout-campaign" fixture "$lease" "$tmp/pins" "$tmp/stock" "$tmp/unexposed-receipt" "$tmp/witness" 30 "$tmp/timeout-start"
+    [[ $(cat "$tmp/timeout-start/start.rc") == 124 &&
+       $(cat "$tmp/timeout-start/status") == incomplete &&
+       $(cat "$tmp/timeout-start/diagnostic/status") == diagnostic-captured &&
+       $(hold_check "$lease") == "$fixture_hold" ]] ||
+        die 'observation expiry did not retain the hold and capture'
+    receipt_sealed start_seal "$tmp/timeout-start" start.sha256
+    receipt_sealed diagnostic_seal "$tmp/timeout-start/diagnostic" diagnostic.sha256
+    reject verify_started "$tmp/pins" "$tmp/stock" "$fixture_hold" "$tmp/timeout-start"
+
+    cp -a "$tmp/failed-start" "$tmp/start-fixture"
+    cp "$tmp/unexposed-receipt/observation.txt" "$tmp/start-fixture/start.stdout"
+    printf 'COLD_BOOT_IRQ_SNAPSHOT_PASS pre-start %s\nCOLD_BOOT_LIVE_LOG_READY\nABOUT_TO_MODPROBE wireless_ath12k_coldboot_native\nCOLD_BOOT_IRQ_SNAPSHOT_PASS post-start %s\nstart_boot_id=%s\nCOLD_BOOT_START_PASS\n' "$fixture_boot" "$fixture_boot" "$fixture_boot" >>"$tmp/start-fixture/start.stdout"
+    printf '0\n' >"$tmp/start-fixture/start.rc"
+    printf 'started-diagnostic\n' >"$tmp/start-fixture/status"
+    start_seal "$tmp/start-fixture" >"$tmp/start-fixture/start.sha256"
+    [[ $(verify_started "$tmp/pins" "$tmp/stock" "$fixture_hold" "$tmp/start-fixture") == "$fixture_boot" ]] ||
+        die 'valid start fixture rejected'
+    reject verify_started "$tmp/pins" "$tmp/stock" changed-hold "$tmp/start-fixture"
+
+    cp "$tmp/start-fixture/start.stdout" "$tmp/start.good"
+    for x in start_boot_id module_sha256; do
+        sed "s/^$x=.*/$x=wrong/" "$tmp/start.good" >"$tmp/start-fixture/start.stdout"
+        start_seal "$tmp/start-fixture" >"$tmp/start-fixture/start.sha256"
+        reject verify_started "$tmp/pins" "$tmp/stock" "$fixture_hold" "$tmp/start-fixture"
+    done
+    for x in pre-start post-start; do
+        sed "/^COLD_BOOT_IRQ_SNAPSHOT_PASS $x /d" "$tmp/start.good" >"$tmp/start-fixture/start.stdout"
+        start_seal "$tmp/start-fixture" >"$tmp/start-fixture/start.sha256"
+        reject verify_started "$tmp/pins" "$tmp/stock" "$fixture_hold" "$tmp/start-fixture"
+    done
+    sed '/^COLD_BOOT_IRQ_SNAPSHOT_PASS pre-start /p' "$tmp/start.good" >"$tmp/start-fixture/start.stdout"
+    start_seal "$tmp/start-fixture" >"$tmp/start-fixture/start.sha256"
+    reject verify_started "$tmp/pins" "$tmp/stock" "$fixture_hold" "$tmp/start-fixture"
+    sed 's/^COLD_BOOT_IRQ_SNAPSHOT_PASS pre-start /COLD_BOOT_IRQ_SNAPSHOT_PASS TEMP /; s/^COLD_BOOT_IRQ_SNAPSHOT_PASS post-start /COLD_BOOT_IRQ_SNAPSHOT_PASS pre-start /; s/^COLD_BOOT_IRQ_SNAPSHOT_PASS TEMP /COLD_BOOT_IRQ_SNAPSHOT_PASS post-start /' "$tmp/start.good" >"$tmp/start-fixture/start.stdout"
+    start_seal "$tmp/start-fixture" >"$tmp/start-fixture/start.sha256"
+    reject verify_started "$tmp/pins" "$tmp/stock" "$fixture_hold" "$tmp/start-fixture"
+    sed "s/^COLD_BOOT_IRQ_SNAPSHOT_PASS post-start .*/COLD_BOOT_IRQ_SNAPSHOT_PASS post-start 66666666-7777-8888-9999-aaaaaaaaaaaa/" "$tmp/start.good" >"$tmp/start-fixture/start.stdout"
+    start_seal "$tmp/start-fixture" >"$tmp/start-fixture/start.sha256"
+    reject verify_started "$tmp/pins" "$tmp/stock" "$fixture_hold" "$tmp/start-fixture"
+    cp "$tmp/start.good" "$tmp/start-fixture/start.stdout"
+    printf '9\n' >"$tmp/start-fixture/start.rc"
+    start_seal "$tmp/start-fixture" >"$tmp/start-fixture/start.sha256"
+    reject verify_started "$tmp/pins" "$tmp/stock" "$fixture_hold" "$tmp/start-fixture"
+    printf '0\n' >"$tmp/start-fixture/start.rc"
+    : >"$tmp/start-fixture/power-evidence"
+    start_seal "$tmp/start-fixture" >"$tmp/start-fixture/start.sha256"
+    reject verify_started "$tmp/pins" "$tmp/stock" "$fixture_hold" "$tmp/start-fixture"
+    cp "$tmp/witness" "$tmp/start-fixture/power-evidence"
+    start_seal "$tmp/start-fixture" >"$tmp/start-fixture/start.sha256"
+    printf 'tampered\n' >>"$tmp/start-fixture/power-evidence"
+    reject verify_started "$tmp/pins" "$tmp/stock" "$fixture_hold" "$tmp/start-fixture"
+    cp "$tmp/witness" "$tmp/start-fixture/power-evidence"
+    start_seal "$tmp/start-fixture" >"$tmp/start-fixture/start.sha256"
+    digest "$tmp/start-fixture/start.sha256" >"$tmp/running/start-evidence.sha256"
+    observation_seal "$tmp/running" >"$tmp/running/observation.sha256"
+    measurement_pins "$tmp/pins" "$tmp/running" >/dev/null
+    printf 'none\n' >"$tmp/running/start-evidence.sha256"
+    observation_seal "$tmp/running" >"$tmp/running/observation.sha256"
+    reject measurement_pins "$tmp/pins" "$tmp/running"
+    digest "$tmp/start-fixture/start.sha256" >"$tmp/running/start-evidence.sha256"
+    observation_seal "$tmp/running" >"$tmp/running/observation.sha256"
+    # Restoration must retain the original hold and independent witness,
+    # and compare the actual stock identity, not merely a changed boot ID.
+    printf 'stock_kernel_slot_sha256=fixture\n' >>"$tmp/stock/stock.txt"
+    grep '^stock_' "$tmp/stock/stock.txt" >"$tmp/stock/stock-identity.txt"
+    digest "$tmp/stock/stock.txt" >"$tmp/unexposed-receipt/stock.sha256"
+    observation_seal "$tmp/unexposed-receipt" >"$tmp/unexposed-receipt/observation.sha256"
+    [[ $(restore_inputs "$tmp/stock" "$tmp/unexposed-receipt" "$fixture_hold") == "$fixture_boot" ]] ||
+        die 'valid restoration baseline rejected'
+    reject restore_inputs "$tmp/stock" "$tmp/unexposed-receipt" changed-hold
+    [[ $(restore_inputs "$tmp/stock" none "$fixture_hold") == none ]] ||
+        die 'unknown diagnostic boot recovery rejected'
+    reject restored "$tmp/failing-campaign" fixture "$lease" "$tmp/stock" "$tmp/unexposed-receipt" "$tmp/missing-witness" "$tmp/no-restoration"
+    [[ ! -e "$tmp/no-restoration" ]] || die 'restoration without witness started'
+    mkdir -p "$tmp/restored-fixture/stock"
+    local recovery="$tmp/restored-fixture"
+    cp "$tmp/stock/stock-identity.txt" "$recovery/stock/"
+    printf 'stock-restored\n' >"$recovery/stock/status"
+    cp "$tmp/witness" "$recovery/power-evidence"
+    cp "$tmp/stock/stock.txt" "$recovery/stock/stock.txt"
+    reject restore_result "$tmp/stock" "$fixture_boot" "$recovery"
+    sed -i "s/^boot_id=.*/boot_id=$fixture_boot/" "$recovery/stock/stock.txt"
+    reject restore_result "$tmp/stock" "$fixture_boot" "$recovery"
+    sed -i 's/^boot_id=.*/boot_id=33333333-4444-5555-6666-777777777777/' "$recovery/stock/stock.txt"
+    restore_result "$tmp/stock" "$fixture_boot" "$recovery"
+    printf 'stock_extra=modified\n' >>"$recovery/stock/stock.txt"
+    reject restore_result "$tmp/stock" "$fixture_boot" "$recovery"
+    sed -i '$d' "$recovery/stock/stock.txt"
+    : >"$recovery/power-evidence"
+    reject restore_result "$tmp/stock" "$fixture_boot" "$recovery"
+    cp "$tmp/witness" "$recovery/power-evidence"
+    printf 'foreign\n' >"$recovery/stock/stock-identity.txt"
+    reject restore_result "$tmp/stock" "$fixture_boot" "$recovery"
+    cp "$tmp/stock/stock-identity.txt" "$recovery/stock/"
+    restore_result "$tmp/stock" "$fixture_boot" "$recovery"
+    for x in original-stock.sha256 diagnostic.sha256 diagnostic-boot.txt lease.txt hold.json harness-revision stock/stock.stderr; do
+        printf 'fixture\n' >"$recovery/$x"
+    done
+    restore_seal "$recovery" >"$recovery/restoration.sha256"
+    receipt_sealed restore_seal "$recovery" restoration.sha256 || die 'restoration seal rejected'
+    printf 'changed\n' >>"$recovery/power-evidence"
+    reject receipt_sealed restore_seal "$recovery" restoration.sha256
+    cp "$tmp/running/observation.txt" "$tmp/observation.good"
+    for x in sysfs_policy dt_policy linux_reboot_policy; do
+        sed "/^$x=/d" "$tmp/observation.good" >"$tmp/running/observation.txt"
+        observation_seal "$tmp/running" >"$tmp/running/observation.sha256"
+        reject measurement_pins "$tmp/pins" "$tmp/running"
+    done
+    cp "$tmp/observation.good" "$tmp/running/observation.txt"
+    observation_seal "$tmp/running" >"$tmp/running/observation.sha256"
+    printf 'native-verified\n' >"$tmp/running/status"
+    reject measurement_pins "$tmp/pins" "$tmp/running"
+    printf 'observed-running\n' >"$tmp/running/status"
+    sed -i 's/^phase=running$/phase=unexposed/' "$tmp/running/observation.txt"
+    observation_seal "$tmp/running" >"$tmp/running/observation.sha256"
+    reject measurement_pins "$tmp/pins" "$tmp/running"
+
+    printf 'tampered\n' >>"$tmp/pins/payload.sha256"
+    reject read_pins "$tmp/pins"
+    # Re-sealing an inconsistent payload does not repair the pinned digest.
+    pin_seal "$tmp/pins" >"$tmp/pins/pins.sha256"
+    reject read_pins "$tmp/pins"
+
+    printf '%s\n' 'console=ttyMSM0 root=/dev/ram0 rdinit=/init panic=0 wave7.coldboot=1 clk_ignore_unused ubi.no_autoattach=1' >"$tmp/cmdline"
+    cp "$tmp/cmdline" "$tmp/original-cmdline"
+    bash "$remote" coldboot-cmdline-test "$tmp/cmdline"
+    for x in root=/dev/ubiblock0_2 panic=1 wave7.coldboot=0 wave7.autoprobe=1 clk_ignore_unused=0; do
+        printf '%s %s\n' "$(cat "$tmp/original-cmdline")" "$x" >"$tmp/cmdline"
+        reject bash "$remote" coldboot-cmdline-test "$tmp/cmdline"
+    done
+    sed 's/ubi.no_autoattach=1//' "$tmp/original-cmdline" >"$tmp/cmdline"
+    reject bash "$remote" coldboot-cmdline-test "$tmp/cmdline"
+
+    sys="$tmp/sys"; proc="$tmp/proc"; dev="$tmp/dev"
+    mkdir -p "$sys/bus/platform/devices" "$sys/class/remoteproc" "$sys/class/ieee80211" "$sys/module" "$sys/class/watchdog" "$sys/kernel" "$proc/sys/kernel" "$dev"
+    printf '0\n' >"$proc/sys/kernel/panic"
+    printf '0\n' >"$proc/sys/kernel/sysrq"
+    bash "$remote" coldboot-policy-test "$sys" "$proc" "$dev" >/dev/null
+    printf '1\n' >"$proc/sys/kernel/panic"
+    reject bash "$remote" coldboot-policy-test "$sys" "$proc" "$dev"
+    printf '0\n' >"$proc/sys/kernel/panic"
+    touch "$dev/watchdog0"
+    reject bash "$remote" coldboot-policy-test "$sys" "$proc" "$dev"
+    rm "$dev/watchdog0"
+    printf '1\n' >"$sys/kernel/kexec_loaded"
+    reject bash "$remote" coldboot-policy-test "$sys" "$proc" "$dev"
+    printf '0\n' >"$sys/kernel/kexec_loaded"
+
+    mkdir -p "$tmp/dt/chosen"
+    reject bash "$remote" coldboot-dt-test "$tmp/dt"
+    touch "$tmp/dt/chosen/wireless-redox,coldboot-diagnostic"
+    bash "$remote" coldboot-dt-test "$tmp/dt"
+    printf 'not-a-boolean' >"$tmp/dt/chosen/wireless-redox,coldboot-diagnostic"
+    reject bash "$remote" coldboot-dt-test "$tmp/dt"
+
+    cat >"$tmp/mountinfo" <<'MOUNTS'
+10 1 0:4 / /sys ro,nosuid,nodev,noexec,relatime - sysfs sysfs ro
+11 1 0:4 /devices /alias ro,nosuid shared:2 - sysfs sysfs ro
+12 10 0:5 / /sys/fs/cgroup rw - cgroup2 cgroup rw
+MOUNTS
+    bash "$remote" coldboot-mount-test "$tmp/mountinfo"
+    cp "$tmp/mountinfo" "$tmp/mountinfo.good"
+    for x in '13 1 0:4 /devices /other rw - sysfs sysfs ro' \
+        '13 1 0:4 /devices /other ro - sysfs sysfs rw' \
+        '13 1 0:6 / /elsewhere ro - tracefs tracefs ro' \
+        '13 1 0:4 /devices /sys ro - sysfs sysfs ro' \
+        '13 1 0:6 / /elsewhere ro - debugfs debugfs rw' \
+        '13 1 0:6 / /sys ro - tmpfs tmpfs ro'; do
+        cp "$tmp/mountinfo.good" "$tmp/mountinfo"
+        printf '%s\n' "$x" >>"$tmp/mountinfo"
+        reject bash "$remote" coldboot-mount-test "$tmp/mountinfo"
+    done
+    sed 's@/sys ro,@/sys rw,@' "$tmp/mountinfo.good" >"$tmp/mountinfo"
+    reject bash "$remote" coldboot-mount-test "$tmp/mountinfo"
+    sed '\@ /sys @d' "$tmp/mountinfo.good" >"$tmp/mountinfo"
+    reject bash "$remote" coldboot-mount-test "$tmp/mountinfo"
+
+    ipq="$sys/bus/platform/devices/ipq"; qcn="$sys/bus/platform/devices/qcn"
+    mkdir -p "$ipq/of_node" "$qcn/of_node"
+    printf 'qcom,ipq5332-wifi\0' >"$ipq/of_node/compatible"
+    printf 'qcom,qcn6432-wifi\0' >"$qcn/of_node/compatible"
+    mkdir -p "$sys/dt/q6/pd1" "$sys/dt/q6/pd2"
+    for x in 0 1 2; do
+        mkdir -p "$sys/class/remoteproc/remoteproc$x/device"
+        case "$x" in
+            0) node="$sys/dt/q6"; role=qcom,ipq5332-q6-mpd ;;
+            1) node="$sys/dt/q6/pd1"; role=qcom,ipq5332-wcss-ahb-mpd ;;
+            2) node="$sys/dt/q6/pd2"; role=qcom,ipq5332-wcss-pcie-mpd ;;
+        esac
+        printf '%s\0' "$role" >"$node/compatible"
+        ln -s "$node" "$sys/class/remoteproc/remoteproc$x/device/of_node"
+        printf 'rproc%s\n' "$x" >"$sys/class/remoteproc/remoteproc$x/name"
+        printf 'q6-fw%s\n' "$x" >"$sys/class/remoteproc/remoteproc$x/firmware"
+        printf 'offline\n' >"$sys/class/remoteproc/remoteproc$x/state"
+    done
+    inventory() { bash "$remote" coldboot-inventory-test "$sys" "$1" wireless_ath12k_coldboot_native; }
+    inventory unexposed >"$tmp/unexposed"
+    mkdir "$sys/module/wireless_ath12k_coldboot_native"
+    reject inventory unexposed
+    mkdir -p "$sys/bus/platform/drivers/wireless_ath12k_coldboot_native"
+    ln -s "$sys/module/wireless_ath12k_coldboot_native" "$sys/bus/platform/drivers/wireless_ath12k_coldboot_native/module"
+    for x in "$ipq" "$qcn"; do
+        ln -s "$sys/bus/platform/drivers/wireless_ath12k_coldboot_native" "$x/driver"
+    done
+    for x in "$sys/class/remoteproc/"*; do printf 'running\n' >"$x/state"; done
+    mkdir "$sys/class/ieee80211/phy0" "$sys/class/ieee80211/phy1"
+    ln -s "$ipq" "$sys/class/ieee80211/phy0/device"
+    ln -s "$qcn" "$sys/class/ieee80211/phy1/device"
+    inventory running >"$tmp/running-inventory"
+    touch "$ipq/driver/unbind"
+    reject inventory running
+    rm "$ipq/driver/unbind"
+    ln -sfn "$ipq" "$sys/class/ieee80211/phy1/device"
+    reject inventory running
+    ln -sfn "$qcn" "$sys/class/ieee80211/phy1/device"
+    printf 'offline\n' >"$sys/class/remoteproc/remoteproc2/state"
+    reject inventory running
+    printf 'running\n' >"$sys/class/remoteproc/remoteproc2/state"
+    mkdir "$sys/module/foreign"
+    ln -sfn "$sys/module/foreign" "$qcn/driver/module"
+    reject inventory running
+    ln -sfn "$sys/module/wireless_ath12k_coldboot_native" "$qcn/driver/module"
+    mkdir -p "$sys/dt/foreign"
+    printf 'qcom,ipq5332-wcss-pcie-mpd\0' >"$sys/dt/foreign/compatible"
+    ln -sfn "$sys/dt/foreign" "$sys/class/remoteproc/remoteproc2/device/of_node"
+    reject inventory running
+    # New diagnostic images must actually contain the corrected automatic
+    # boot policy. The live manifest binds both file bytes and enable link.
+    local policy_root="$tmp/policy-root" sysctl_path service_path
+    mkdir -p "$policy_root"/etc/{sysctl.d,rc.d,init.d}
+    sysctl_path="$policy_root/etc/sysctl.d/99-wave7-coldboot.conf"
+    service_path="$policy_root/etc/rc.d/S99wave7-firstboot-failsafe"
+    printf 'fixture init script\n' >"$policy_root/etc/init.d/wave7-firstboot-failsafe"
+    reject bash "$remote" coldboot-policy-manifest "$policy_root"
+    printf 'kernel.panic=0\n' >"$sysctl_path"
+    reject bash "$remote" coldboot-policy-manifest "$policy_root"
+    ln -s ../init.d/wave7-firstboot-failsafe "$service_path"
+    bash "$remote" coldboot-policy-manifest "$policy_root" >"$tmp/policy-manifest"
+    rg -Fx 'symlink etc/rc.d/S99wave7-firstboot-failsafe -> ../init.d/wave7-firstboot-failsafe' "$tmp/policy-manifest" >/dev/null
+    printf 'kernel.panic=3\n' >"$sysctl_path"
+    reject bash "$remote" coldboot-policy-manifest "$policy_root"
+    printf 'kernel.panic=0\n' >"$sysctl_path"
+    mv "$sysctl_path" "$sysctl_path.real"
+    ln -s 99-wave7-coldboot.conf.real "$sysctl_path"
+    reject bash "$remote" coldboot-policy-manifest "$policy_root"
+    rm "$sysctl_path"
+    mv "$sysctl_path.real" "$sysctl_path"
+    rm "$service_path"
+    cp "$policy_root/etc/init.d/wave7-firstboot-failsafe" "$service_path"
+    reject bash "$remote" coldboot-policy-manifest "$policy_root"
+    rm "$service_path"
+    ln -s ../init.d/./wave7-firstboot-failsafe "$service_path"
+    reject bash "$remote" coldboot-policy-manifest "$policy_root"
+    rm "$service_path"
+    ln -s ../init.d/wave7-firstboot-failsafe "$service_path"
+    bash "$remote" coldboot-policy-manifest "$policy_root" | cmp -s - "$tmp/policy-manifest"
+    # The actual shell wrapper must subscribe before invoking its
+    # callback, preserve emitted records and stop only its own readers.
+    sed '/^case "${1:-}" in$/,$d' "$remote" >"$tmp/live-log-functions"
+    # Run the actual read-only snapshot function on a synthetic procfs.
+    local irq_proc="$tmp/irq-proc"
+    mkdir -p "$irq_proc/sys/kernel/random"
+    printf '%s\n' "$fixture_boot" >"$irq_proc/sys/kernel/random/boot_id"
+    printf '12.34 56.78\n' >"$irq_proc/uptime"
+    printf '           CPU0       CPU1\n 42:          1          2    GICv3  42 Level  ce0\n' >"$irq_proc/interrupts"
+    printf '           CPU0       CPU1\n   NET_RX:          3          4\n' >"$irq_proc/softirqs"
+    cat >"$tmp/irq-fixture" <<'IRQ_FIXTURE'
+#!/usr/bin/env bash
+set -euo pipefail
+source "$1"
+coldboot_irq_snapshot "$2" "$3" "$4"
+IRQ_FIXTURE
+    bash "$tmp/irq-fixture" "$tmp/live-log-functions" "$fixture_boot" pre-start "$irq_proc" >"$tmp/irq-pre"
+    rg -Fx "COLD_BOOT_IRQ_SNAPSHOT_PASS pre-start $fixture_boot" "$tmp/irq-pre" >/dev/null
+    rg -Fx ' 42:          1          2    GICv3  42 Level  ce0' "$tmp/irq-pre" >/dev/null
+    rg -Fx '   NET_RX:          3          4' "$tmp/irq-pre" >/dev/null
+    reject bash "$tmp/irq-fixture" "$tmp/live-log-functions" 66666666-7777-8888-9999-aaaaaaaaaaaa post-start "$irq_proc"
+    : >"$irq_proc/softirqs"
+    reject bash "$tmp/irq-fixture" "$tmp/live-log-functions" "$fixture_boot" diagnostic "$irq_proc"
+    if rg -q '^COLD_BOOT_IRQ_SNAPSHOT_PASS' "$tmp/rejected"; then die 'empty counter capture admitted'; fi
+    rm "$irq_proc/interrupts"
+    reject bash "$tmp/irq-fixture" "$tmp/live-log-functions" "$fixture_boot" diagnostic "$irq_proc"
+    if rg -q '^COLD_BOOT_IRQ_SNAPSHOT_PASS' "$tmp/rejected"; then die 'incomplete counter capture admitted'; fi
+    cat >"$tmp/live-log-fixture" <<'LOG_FIXTURE'
+#!/usr/bin/env bash
+set -euo pipefail
+source "$1"
+root=$2
+mode=$3
+logread() {
+    [[ $* == '-f -l 1' ]] || return 99
+    [[ $mode != no-subscription ]] || return 1
+    printf 'kernel: fixture initial record\n'
+    IFS= read -r event <"$root/event"
+    printf 'kernel: %s\n' "$event"
+    printf 'written\n' >"$root/ack"
+    # Block until the wrapper terminates this subscription.
+    IFS= read -r unused <"$root/stop"
+}
+insert() {
+    printf 'insertion\n' >"$root/inserted"
+    printf 'ABOUT_TO_MODPROBE wireless_ath12k_coldboot_native\n'
+    printf 'fixture probe event\n' >"$root/event"
+    IFS= read -r ack <"$root/ack"
+    [[ $ack == written ]]
+    [[ $mode != failed-insertion ]] || return 7
+}
+coldboot_live_log insert
+LOG_FIXTURE
+    local mode log_root code
+    for mode in success failed-insertion no-subscription; do
+        log_root="$tmp/live-log-$mode"
+        mkdir "$log_root"
+        mkfifo "$log_root/event" "$log_root/ack" "$log_root/stop"
+        code=0
+        timeout 15s bash "$tmp/live-log-fixture" "$tmp/live-log-functions" "$log_root" "$mode" >"$log_root/stdout" 2>"$log_root/stderr" || code=$?
+        if [[ $mode == no-subscription ]]; then
+            [[ $code != 0 && $code != 124 && ! -e "$log_root/inserted" ]] ||
+                die 'failed log subscription permitted module insertion'
+        else
+            if [[ $mode == success ]]; then [[ $code == 0 ]] || die 'successful insertion failed'
+            else [[ $code == 7 ]] || die 'insertion failure was lost'; fi
+            [[ $(cat "$log_root/stdout") == $'COLD_BOOT_LIVE_LOG_READY\nABOUT_TO_MODPROBE wireless_ath12k_coldboot_native' ]] ||
+                die 'insertion occurred without prior live log admission'
+            rg -Fx 'kernel: fixture initial record' "$log_root/stderr" >/dev/null
+            rg -Fx 'kernel: fixture probe event' "$log_root/stderr" >/dev/null
+        fi
+    done
+    nand_io_test "$tmp"
+    echo 'WAVE7 COLD BOOT OBSERVATION SELF-TEST PASS'
+)
+case "${1:-}" in
+    stock)
+        [[ $# == 5 ]] || usage
+        lease_check "$3" "$4"
+        exec "$here/wave7-smoke.sh" stock-snapshot "$2" "$3" "$4" "$5"
+        ;;
+    restored) shift; restored "$@" ;;
+    prepare) shift; prepare "$@" ;;
+    nand-stage) shift; nand_stage "$@" ;;
+    nand-arm) shift; nand_arm "$@" ;;
+    nand-arm-verify) shift; nand_arm_verify "$@" ;;
+    nand-cleanup) shift; nand_cleanup "$@" ;;
+    nand-release-check) shift; nand_release_check "$@" ;;
+    observe) shift; observe "$@" ;;
+    start) shift; start "$@" ;;
+    diagnose) shift; diagnose "$@" ;;
+    hold-check)
+        [[ $# == 2 ]] || usage
+        hold_check "$2"
+        ;;
+    measurement-pins)
+        [[ $# == 3 ]] || usage
+        measurement_pins "$2" "$3"
+        ;;
+    self-test)
+        [[ $# -le 2 ]] || usage
+        self_test "${2:-${TMPDIR:-/tmp}}"
+        ;;
+    *) usage ;;
+esac
