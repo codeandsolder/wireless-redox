@@ -4,6 +4,7 @@
 use crate::{
     boot,
     dma::{self, Controller, Poll, Ticket},
+    ftm::route,
     mmio::{self, Registers},
     pci::RingMemory,
     session::Epoch,
@@ -26,6 +27,12 @@ pub enum Error<E> {
     Busy,
     /// A callback returned a ticket other than its active reservation.
     WrongTicket,
+    /// The original firmware timing-route owner is not qualified.
+    FtmUnavailable,
+    /// A timing route cannot be replaced or suspended while retained.
+    FtmActive,
+    /// The timing route belongs to a different firmware boot.
+    FtmEpoch,
 }
 
 /// Result of one bounded service pass.
@@ -79,6 +86,7 @@ pub struct Plane<B> {
     epoch: Epoch,
     registers: Registers<B>,
     dma: Controller,
+    ftm: Option<route::Owner>,
     admission: Admission,
     queued: [Option<Ticket>; 3],
     active: [Option<Ticket>; 3],
@@ -92,6 +100,7 @@ impl<B: mmio::Io> Plane<B> {
             epoch,
             registers,
             dma: Controller::new(),
+            ftm: None,
             admission: Admission::Open,
             queued: [None; 3],
             active: [None; 3],
@@ -120,6 +129,58 @@ impl<B: mmio::Io> Plane<B> {
     #[must_use = "check hardware lifecycle before advancing"]
     pub const fn dma_state(&self) -> dma::State {
         self.dma.state()
+    }
+
+    /// Install a qualified timing-route owner exactly once for this boot.
+    ///
+    /// # Errors
+    /// Closed or paused admission, wrong boot, or an existing owner.
+    pub fn install_ftm(&mut self, profile: route::Profile) -> Result<(), Error<B::Error>> {
+        self.require_live()?;
+        if self.is_paused() {
+            return Err(Error::Paused);
+        }
+        if profile.epoch() != self.epoch {
+            return Err(Error::FtmEpoch);
+        }
+        if self.ftm.is_some() {
+            return Err(Error::FtmActive);
+        }
+        self.ftm = Some(route::Owner::new(profile));
+        Ok(())
+    }
+
+    /// Whether a timing-route journal must remain with this device.
+    #[must_use = "do not suspend or reconfigure a retained timing route"]
+    pub fn ftm_active(&self) -> bool {
+        self.ftm.as_ref().is_some_and(route::Owner::active)
+    }
+
+    /// Whether the original timing route requires device recovery.
+    #[must_use = "fault the original device instead of retrying an ambiguous transition"]
+    pub fn ftm_faulted(&self) -> bool {
+        self.ftm.as_ref().is_some_and(route::Owner::faulted)
+    }
+
+    /// Run one bounded operation under the original register owner.
+    /// The caller holds the session and excludes relevant RX admission.
+    /// Never sleep or release the outer serialization in the callback.
+    ///
+    /// # Errors
+    /// Closed or paused admission, stopped DMA, or unqualified firmware.
+    pub fn with_ftm<R>(
+        &mut self,
+        operation: impl FnOnce(&mut route::Owner, &mut Registers<B>) -> R,
+    ) -> Result<R, Error<B::Error>> {
+        self.require_live()?;
+        if self.is_paused() {
+            return Err(Error::Paused);
+        }
+        if self.dma.state() != dma::State::Running {
+            return Err(Error::Dma(dma::Error::State(self.dma.state())));
+        }
+        let owner = self.ftm.as_mut().ok_or(Error::FtmUnavailable)?;
+        Ok(operation(owner, &mut self.registers))
     }
 
     const fn require_live(&self) -> Result<(), Error<B::Error>> {
@@ -314,6 +375,9 @@ impl<B: mmio::Io> Plane<B> {
     /// Wrong state or interrupt masking failed.
     pub fn pause(&mut self) -> Result<(), Error<B::Error>> {
         self.require_live()?;
+        if self.ftm_active() {
+            return Err(Error::FtmActive);
+        }
         if self.is_paused() || self.dma.state() != dma::State::Running {
             return Err(Error::Dma(dma::Error::State(self.dma.state())));
         }

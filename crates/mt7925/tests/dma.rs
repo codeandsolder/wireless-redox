@@ -501,6 +501,62 @@ mod plane {
     }
 
     #[test]
+    fn original_timing_route_excludes_suspend_and_survives_close() -> Result<(), String> {
+        use wireless_mt7925::{
+            board_policy::{Digests, Identity},
+            ftm::route,
+        };
+        let (mut plane, bus) = setup()?;
+        let epoch = plane.epoch();
+        let other = Epoch {
+            device: epoch.device,
+            generation: NonZeroU64::new(2).ok_or("generation")?,
+        };
+        let profile =
+            route::Profile::qualify(epoch, Identity::WYSE, Digests::WYSE).ok_or("profile")?;
+        let wrong =
+            route::Profile::qualify(other, Identity::WYSE, Digests::WYSE).ok_or("profile")?;
+        assert_eq!(plane.with_ftm(|_, _| ()), Err(PlaneError::FtmUnavailable));
+        assert_eq!(plane.install_ftm(wrong), Err(PlaneError::FtmEpoch));
+        check(plane.install_ftm(profile))?;
+        assert_eq!(plane.install_ftm(profile), Err(PlaneError::FtmActive));
+        {
+            let mut io = bus.0.borrow_mut();
+            io.set(0x21e1c, 0xd803);
+            io.set(0x21460, 0xe000_0000);
+            // The one dynamic STATE read in begin() sees firmware state 6.
+            io.set(0x130000, 6);
+        }
+        let session = NonZeroU64::MIN;
+        check(check(plane.with_ftm(|owner, regs| {
+            owner.begin(regs, epoch, session, || 100)
+        }))?)?;
+        assert!(plane.ftm_active());
+        assert_eq!(plane.pause(), Err(PlaneError::FtmActive));
+        assert_eq!(bus.0.borrow().get(0x21e1c), 0xd001);
+        check(check(
+            plane.with_ftm(|owner, regs| owner.restore(regs, session)),
+        )?)?;
+        assert!(!plane.ftm_active());
+        assert_eq!(bus.0.borrow().get(0x21e1c), 0xd803);
+        check(plane.pause())?;
+        assert_eq!(plane.with_ftm(|_, _| ()), Err(PlaneError::Paused));
+        check(plane.begin_suspend())?;
+        assert!(check(plane.poll_suspended())?);
+        check(plane.resume_retained())?;
+        let next = NonZeroU64::new(2).ok_or("session")?;
+        check(check(plane.with_ftm(|owner, regs| {
+            owner.begin(regs, epoch, next, || 200)
+        }))?)?;
+        check(plane.close())?;
+        assert!(plane.ftm_active());
+        assert_eq!(plane.with_ftm(|_, _| ()), Err(PlaneError::Closed));
+        // Closing IRQ admission is not restoration or a physical fence.
+        assert_eq!(bus.0.borrow().get(0x21e1c), 0xd001);
+        Ok(())
+    }
+
+    #[test]
     fn tx_progress_does_not_wait_for_busy_command_reap() -> Result<(), String> {
         let (mut plane, bus) = setup()?;
         let first = inject(&mut plane, &bus, 1 << 4, false)?;

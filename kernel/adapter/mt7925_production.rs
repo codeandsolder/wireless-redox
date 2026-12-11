@@ -47,6 +47,8 @@ pub(crate) mod boot;
 pub(crate) mod connection;
 #[path = "mt7925_production/deadline.rs"]
 pub(crate) mod deadline;
+#[path = "mt7925_production/ftm.rs"]
+pub(crate) mod ftm;
 #[path = "mt7925_production/lifecycle.rs"]
 mod lifecycle;
 #[path = "mt7925_production/physical.rs"]

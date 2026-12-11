@@ -1,0 +1,11 @@
+--- a/test-leased-native-engine.sh
++++ b/test-leased-native-engine.sh
+@@ -17 +17 @@
+-[[ "$control" == 7 || "$control" == 8 ]]
++[[ "$control" =~ ^([9]|1[0-9]|20)$ ]]
+@@ -107 +107 @@
+-module=/home/jan/build/wireless-redox/quality/ftm-reset-control-2357/modified/ftm_active_fast.ko
++module=/home/jan/build/wireless-redox/quality/ftm-logical-bit-2357/modified/ftm_active_fast.ko
+@@ -110 +110 @@
+-[[ "$expected" == c558347d8e51ed9af3748245b868a873c82879f8f7748c393c48e109dab59dc8 ]]
++[[ "$expected" == 3c146c8c99b5b0319c252d0e7b1107dcee53ef136456922dcb331dfadf371ead ]]
