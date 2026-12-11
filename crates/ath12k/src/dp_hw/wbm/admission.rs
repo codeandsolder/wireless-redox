@@ -89,7 +89,7 @@ fn same_original(original: &Progress, sample: &Progress) -> bool {
 
 impl Session {
     /// Construct against the original physical incarnations.
-    #[must_use]
+    #[must_use = "retain this original paired WBM admission session across every request and restoration"]
     pub const fn new(boots: [BootIdentity; 2]) -> Self {
         Self {
             boots,
@@ -99,7 +99,7 @@ impl Session {
     }
 
     /// Retained original boot identities.
-    #[must_use]
+    #[must_use = "bind the paired operation and samples to the original physical epochs"]
     pub const fn boots(&self) -> [BootIdentity; 2] {
         self.boots
     }

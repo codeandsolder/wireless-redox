@@ -79,14 +79,14 @@ impl Observation {
     }
 
     /// Original boot of this observation.
-    #[must_use]
+    #[must_use = "correlate observations and operations with the original physical boot"]
     pub const fn boot(&self) -> BootIdentity {
         self.boot
     }
 
     /// Bit mask of enabled common rings in the native inventory order.
     /// The separately represented idle ring is not part of this mask.
-    #[must_use]
+    #[must_use = "include the observed enabled directions or rings in ownership checks"]
     pub fn enabled(&self) -> u32 {
         self.rings
             .iter()
@@ -124,7 +124,7 @@ impl IdleControl {
 
     /// The observed request is asserted with no masks or software overrides.
     /// This describes the controller settings, not acknowledgement.
-    #[must_use]
+    #[must_use = "distinguish the normal request from software overrides"]
     pub const fn normal_request(self) -> bool {
         self.request & !0x0000_ffff == 0
             && self.request & 1 != 0
@@ -152,7 +152,7 @@ pub struct IdleSequencer {
 
 impl IdleSequencer {
     /// Decode the state number when the register layout is valid.
-    #[must_use]
+    #[must_use = "reject reserved state bits before interpreting sequencer progress"]
     pub const fn main_state(self) -> Option<u8> {
         if self.state & !0x1f == 0 {
             Some((self.state & 0xf) as u8)
@@ -162,7 +162,7 @@ impl IdleSequencer {
     }
 
     /// The generator is busy, distinct from downstream idle indications.
-    #[must_use]
+    #[must_use = "distinguish an active sequencer from downstream idle indications"]
     pub const fn busy(self) -> Option<bool> {
         if self.state & !0x1f == 0 {
             Some(self.state & 0x10 != 0)
@@ -172,7 +172,7 @@ impl IdleSequencer {
     }
 
     /// Actual error status, excluding software error-data bits.
-    #[must_use]
+    #[must_use = "check actual sequencer errors rather than software error data"]
     pub const fn error_flags(self) -> Option<u8> {
         if self.error & !0x7df == 0 {
             Some((self.error & 0x1f) as u8)
@@ -247,7 +247,7 @@ impl IdleObservation {
     }
 
     /// The original incarnation of the physical radio.
-    #[must_use]
+    #[must_use = "correlate observations and operations with the original physical boot"]
     pub const fn boot(&self) -> BootIdentity {
         self.boot
     }
@@ -255,7 +255,7 @@ impl IdleObservation {
     /// Whether both control reads represent the same original, ordinary
     /// request on the observed Wave7 RTL. A lost gate or override never
     /// qualifies as a normal request.
-    #[must_use]
+    #[must_use = "require the original bracketed normal request to remain held"]
     pub fn normal_request_held(&self) -> bool {
         self.rtl == 0x5c
             && self.before == self.after
@@ -265,7 +265,7 @@ impl IdleObservation {
 
     /// Bits for blocks not reporting idle in the qualified signal word.
     /// Return None for an unqualified layout or reserved-bit readback.
-    #[must_use]
+    #[must_use = "distinguish absent block indications from an invalid register layout"]
     pub const fn missing_signals(&self) -> Option<u32> {
         if self.rtl == 0x5c && self.signals & !0x1f == 0 {
             Some(!self.signals & 0x1f)
@@ -277,7 +277,7 @@ impl IdleObservation {
     /// All five actual idle signals and the WBM aggregate and sequence
     /// indications observed with the normal request still held. This
     /// does not include peer endpoint state or independent fabric isolation.
-    #[must_use]
+    #[must_use = "check all sampled idle conditions without treating them as a fabric fence"]
     pub fn aggregate_idle_indicated(&self) -> bool {
         self.normal_request_held()
             && self.missing_signals() == Some(0)
@@ -366,19 +366,19 @@ impl BlockIdleObservation {
     }
 
     /// Original powered incarnation.
-    #[must_use]
+    #[must_use = "correlate observations and operations with the original physical boot"]
     pub const fn boot(&self) -> BootIdentity {
         self.boot
     }
 
     /// Chip whose exact register layout was read.
-    #[must_use]
+    #[must_use = "select the original chip register and routing layout"]
     pub const fn chip(&self) -> crate::ce_hw::Chip {
         self.chip
     }
 
     /// Decode the REO idle status only when no reserved bits are set.
-    #[must_use]
+    #[must_use = "reject reserved REO status bits before interpreting idle indications"]
     pub const fn reo_status(&self) -> Option<ReoIdleStatus> {
         if self.reo_idle & !7 == 0 {
             Some(ReoIdleStatus {
@@ -430,7 +430,7 @@ impl BlockIdleObservation {
     }
 
     /// Decode WBM aggregate groups, not individual ring ownership.
-    #[must_use]
+    #[must_use = "reject malformed WBM status and sequence words"]
     pub const fn wbm_status(&self) -> Option<WbmIdleStatus> {
         WbmIdleStatus::decode(self.wbm_status, self.wbm_sequence)
     }
@@ -475,7 +475,7 @@ pub struct WbmIdleStatus {
 impl WbmIdleStatus {
     /// Decode both exact Wave7 register layouts; reserved bits invalidate
     /// the sample rather than being silently masked.
-    #[must_use]
+    #[must_use = "reject reserved bits in either original WBM register"]
     pub const fn decode(status: u32, sequence: u32) -> Option<Self> {
         if status & !0x17_ffff == 0 && sequence & !0x3f == 0 {
             Some(Self { status, sequence })
@@ -487,7 +487,7 @@ impl WbmIdleStatus {
     /// The aggregate, producer, consumer and application indicators agree
     /// with the completed sequence and empty release ring. This describes
     /// only the sampled state, not independent DMA isolation.
-    #[must_use]
+    #[must_use = "check every WBM aggregate and sequence condition without granting isolation"]
     pub const fn complete(self) -> bool {
         self.producer_rings_idle()
             && self.consumer_rings_idle()
@@ -506,32 +506,32 @@ impl WbmIdleStatus {
     }
 
     /// All producer rings report idle.
-    #[must_use]
+    #[must_use = "check the independent producer aggregate"]
     pub const fn producer_rings_idle(self) -> bool {
         self.status & 0x1000 != 0
     }
     /// All consumer rings report idle.
-    #[must_use]
+    #[must_use = "check the independent consumer aggregate"]
     pub const fn consumer_rings_idle(self) -> bool {
         self.status & 0x2000 != 0
     }
     /// Application logic reports idle.
-    #[must_use]
+    #[must_use = "check the independent application logic aggregate"]
     pub const fn application_idle(self) -> bool {
         self.status & 0x4000 != 0
     }
     /// Overall WBM idle aggregate.
-    #[must_use]
+    #[must_use = "check the overall WBM idle aggregate"]
     pub const fn all_idle(self) -> bool {
         self.status & 0x8000 != 0
     }
     /// Idle sequence reached idle.
-    #[must_use]
+    #[must_use = "require the sampled sequence completion"]
     pub const fn in_idle(self) -> bool {
         self.sequence & 0x10 != 0
     }
     /// The release ring is not empty.
-    #[must_use]
+    #[must_use = "reject idle when the release ring reports nonempty"]
     pub const fn release_ring_not_empty(self) -> bool {
         self.sequence & 0x20 != 0
     }
@@ -564,19 +564,19 @@ impl ReoCacheBlock {
     }
 
     /// Original device boot.
-    #[must_use]
+    #[must_use = "correlate observations and operations with the original physical boot"]
     pub const fn boot(self) -> BootIdentity {
         self.boot
     }
 
     /// Raw block-information word, including any unexpected reserved bits.
-    #[must_use]
+    #[must_use = "retain the original register readback including unexpected bits"]
     pub const fn raw(self) -> u32 {
         self.word
     }
 
     /// Whole-cache block indication, only for the documented register layout.
-    #[must_use]
+    #[must_use = "validate the whole-cache block bit in the qualified layout"]
     pub const fn entire_blocked(self) -> Option<bool> {
         if self.word & !0x1f == 0 {
             Some(self.word & 0x10 != 0)
@@ -586,7 +586,7 @@ impl ReoCacheBlock {
     }
 
     /// Exact address-resource-valid mask, independent of the whole-cache bit.
-    #[must_use]
+    #[must_use = "compare the original address-resource validity independently of whole-cache state"]
     pub const fn address_resources(self) -> Option<u32> {
         if self.word & !0x1f == 0 {
             Some(self.word & 0xf)
@@ -597,7 +597,7 @@ impl ReoCacheBlock {
 
     /// Compare with the pre-command state. Require the same powered boot,
     /// a fresh whole-cache block and unchanged address-block resources.
-    #[must_use]
+    #[must_use = "require a fresh whole-cache block on the original boot and unchanged resources"]
     pub fn held_since(self, original: Self) -> bool {
         self.boot == original.boot
             && original.entire_blocked() == Some(false)
@@ -606,7 +606,7 @@ impl ReoCacheBlock {
     }
 
     /// Require the original valid unblocked state on the same powered boot.
-    #[must_use]
+    #[must_use = "require the original valid unblocked register word on the same boot"]
     pub fn restored_to(self, original: Self) -> bool {
         self.boot == original.boot
             && original.entire_blocked() == Some(false)

@@ -30,7 +30,7 @@ pub struct Status {
 impl Status {
     /// The exact block bit and both firmware drain predicates are observed.
     /// This does not establish that the descriptor or fabric queues are idle.
-    #[must_use]
+    #[must_use = "check both firmware drain predicates with the original gate held"]
     pub const fn held_and_drained(self) -> bool {
         self.control == 9
             && self.control_after == 9
@@ -90,13 +90,13 @@ impl Observation {
     }
 
     /// The original physical epoch of the sample.
-    #[must_use]
+    #[must_use = "correlate observations and operations with the original physical boot"]
     pub const fn boot(&self) -> BootIdentity {
         self.boot
     }
 
     /// The actual sequential status, including both control reads.
-    #[must_use]
+    #[must_use = "inspect the original bracketed status rather than just the requested value"]
     pub const fn status(&self) -> Status {
         self.status
     }
@@ -136,7 +136,7 @@ impl HeldPair {
     }
 
     /// Original service incarnations, used for OFF correlation.
-    #[must_use]
+    #[must_use = "correlate OFF with the original service incarnations"]
     pub const fn origins(&self) -> [Identity; 2] {
         self.origins
     }
@@ -198,7 +198,7 @@ pub struct CacheStatus {
 impl CacheStatus {
     /// All decoded words fit the exact whole-cache register layout. In particular,
     /// a hardware error is never evidence of a fresh completion.
-    #[must_use]
+    #[must_use = "reject malformed whole-cache words and hardware errors"]
     pub const fn valid(self) -> bool {
         self.config & !3 == 0
             && self.status & !0x3fff_ffff == 0
@@ -208,14 +208,14 @@ impl CacheStatus {
 
     /// The DONE bit is high and BUSY is low.
     /// This can be true before any request has been submitted.
-    #[must_use]
+    #[must_use = "check DONE and BUSY without inferring a fresh command completion"]
     pub const fn done(self) -> bool {
         self.valid() && self.status & 0x801 == 1
     }
 
     /// The entire-cache selection remains visible in configuration.
     /// It does not imply the hardware accepted or completed a flush.
-    #[must_use]
+    #[must_use = "distinguish command selection from acceptance or completion"]
     pub const fn request_selected(self) -> bool {
         self.valid() && self.config & 2 != 0
     }
@@ -223,7 +223,7 @@ impl CacheStatus {
     /// Activity relative to the original ready sample.
     /// A permanently high DONE bit and unchanged count are insufficient.
     /// The empty count does not prove completion.
-    #[must_use]
+    #[must_use = "compare against the original ready sample to detect new diagnostic activity"]
     pub const fn activity_since(self, original: Self) -> bool {
         original.done()
             && original.config == 0
@@ -234,7 +234,7 @@ impl CacheStatus {
 
     /// The original configuration and ready state have returned.
     /// This is a restoration observation, not a flush result.
-    #[must_use]
+    #[must_use = "require the original ready state and configuration independently of cache activity"]
     pub const fn restored_to(self, original: Self) -> bool {
         original.done() && self.done() && self.config == original.config
     }
@@ -280,25 +280,25 @@ impl CacheObservation {
     }
 
     /// The original physical epoch of this observation.
-    #[must_use]
+    #[must_use = "correlate observations and operations with the original physical boot"]
     pub const fn boot(&self) -> BootIdentity {
         self.boot
     }
 
     /// The original chip mapping.
-    #[must_use]
+    #[must_use = "select the original chip register and routing layout"]
     pub const fn chip(&self) -> Chip {
         self.chip
     }
 
     /// The raw sample even if the closing bracket changed.
-    #[must_use]
+    #[must_use = "retain the original register readback including unexpected bits"]
     pub const fn raw(&self) -> CacheStatus {
         self.sample
     }
 
     /// Stable, valid configuration and status at both ends.
-    #[must_use]
+    #[must_use = "require matching valid configuration and status at both brackets"]
     pub const fn stable(&self) -> bool {
         self.sample.valid()
             && self.config_after == self.sample.config
@@ -307,7 +307,7 @@ impl CacheObservation {
 
     /// Compare only stable observations from the same original physical
     /// mapping. This is diagnostic activity, not a retirement witness.
-    #[must_use]
+    #[must_use = "compare against the original ready sample to detect new diagnostic activity"]
     pub fn activity_since(&self, original: &Self) -> bool {
         self.same_origin(original)
             && self.stable()
@@ -316,7 +316,7 @@ impl CacheObservation {
     }
 
     /// Verify restoration independently of activity.
-    #[must_use]
+    #[must_use = "require the original ready state and configuration independently of cache activity"]
     pub fn restored_to(&self, original: &Self) -> bool {
         self.same_origin(original)
             && self.stable()

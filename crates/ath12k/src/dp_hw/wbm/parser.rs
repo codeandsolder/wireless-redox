@@ -63,7 +63,7 @@ pub struct Session {
 
 impl Session {
     /// Bind the original chip-ordered pair.
-    #[must_use]
+    #[must_use = "retain this original paired parser session across every request and restoration"]
     pub const fn new(boots: [BootIdentity; 2]) -> Self {
         Self {
             boots,
@@ -76,14 +76,14 @@ impl Session {
     }
 
     /// Original boot identities.
-    #[must_use]
+    #[must_use = "bind the paired operation and samples to the original physical epochs"]
     pub const fn boots(&self) -> [BootIdentity; 2] {
         self.boots
     }
 
     /// Whether both original completions were observed and not
     /// subsequently lost. Fresh verification is still mandatory.
-    #[must_use]
+    #[must_use = "check both original parser completions remain retained before fresh verification"]
     pub const fn held(&self) -> bool {
         self.completed == 3 && !self.lost
     }

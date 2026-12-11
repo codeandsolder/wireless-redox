@@ -92,19 +92,19 @@ pub struct Ring {
 
 impl Ring {
     /// Configured descriptor words, independent of the enable state.
-    #[must_use]
+    #[must_use = "use the programmed descriptor extent when validating ring geometry"]
     pub const fn words(self) -> u32 {
         (self.base_msb >> 8) & 0xffff
     }
 
     /// The ring enable request is set.
-    #[must_use]
+    #[must_use = "include the observed enabled directions or rings in ownership checks"]
     pub const fn enabled(self) -> bool {
         self.misc & 0x40 != 0
     }
 
     /// The geometry or enable state indicates a potentially live ring.
-    #[must_use]
+    #[must_use = "retain rings that still name storage even when disabled"]
     pub const fn configured(self) -> bool {
         self.base_msb != 0 || self.enabled()
     }
@@ -127,13 +127,13 @@ pub struct Engine {
 
 impl Engine {
     /// Decode the source-side handshake.
-    #[must_use]
+    #[must_use = "validate the original source halt request and acknowledgement"]
     pub const fn source_halt(self) -> Halt {
         Side::Source.decode(self.source_control)
     }
 
     /// Decode the destination-side handshake.
-    #[must_use]
+    #[must_use = "validate the original destination halt request and acknowledgement"]
     pub const fn destination_halt(self) -> Halt {
         Side::Destination.decode(self.destination_control)
     }
@@ -219,25 +219,25 @@ impl Observation {
     }
 
     /// Original epoch of the register owner.
-    #[must_use]
+    #[must_use = "correlate observations and operations with the original physical boot"]
     pub const fn boot(&self) -> BootIdentity {
         self.boot
     }
 
     /// Physical chip from which these registers were read.
-    #[must_use]
+    #[must_use = "select the original chip register and routing layout"]
     pub const fn chip(&self) -> Chip {
         self.chip
     }
 
     /// All original raw engine readbacks.
-    #[must_use]
+    #[must_use = "inspect the original raw engine readbacks before retirement"]
     pub const fn engines(&self) -> &[Engine; ENGINE_COUNT] {
         &self.engines
     }
 
     /// Directions with at least one enabled ring.
-    #[must_use]
+    #[must_use = "include the observed enabled directions or rings in ownership checks"]
     pub fn enabled(&self) -> Directions {
         self.directions(|engine| {
             (
@@ -249,7 +249,7 @@ impl Observation {
 
     /// Directions requiring a halt acknowledgement, including disabled
     /// configured rings and any outstanding or inconsistent control state.
-    #[must_use]
+    #[must_use = "account for every potentially live or inconsistent direction"]
     pub fn required_halts(&self) -> Directions {
         self.directions(|engine| {
             (
@@ -262,7 +262,7 @@ impl Observation {
     }
 
     /// Directions with both a halt request and its acknowledgement.
-    #[must_use]
+    #[must_use = "compare the acknowledged directions against the required halt set"]
     pub fn acknowledged(&self) -> Directions {
         self.directions(|engine| {
             (
@@ -278,7 +278,7 @@ impl Observation {
     /// are included. A pending or inconsistent request on an otherwise
     /// unconfigured direction is also included. An empty mask does not
     /// authorize DMA reclamation.
-    #[must_use]
+    #[must_use = "retain ownership of directions that lack a halt acknowledgement"]
     pub fn unacknowledged(&self) -> Directions {
         let required = self.required_halts();
         let acknowledged = self.acknowledged();

@@ -40,19 +40,19 @@ pub struct DescriptorGeometry {
 
 impl DescriptorGeometry {
     /// Decode the 40-bit descriptor address.
-    #[must_use]
+    #[must_use = "use the complete descriptor address when comparing the original allocation"]
     pub const fn address(self) -> u64 {
         (self.base_lsb as u64) | (((self.base_msb & 0xff) as u64) << 32)
     }
 
     /// The programmed ring size in 32-bit words.
-    #[must_use]
+    #[must_use = "use the programmed descriptor extent when validating ring geometry"]
     pub const fn words(self) -> u32 {
         (self.base_msb >> 8) & 0xffff
     }
 
     /// A disabled ring can still name an allocation.
-    #[must_use]
+    #[must_use = "retain rings that still name storage even when disabled"]
     pub const fn configured(self) -> bool {
         self.address() != 0 || self.words() != 0 || self.writeback != 0 || self.misc & 0x40 != 0
     }
@@ -82,7 +82,7 @@ impl DescriptorGeometry {
 
 impl Ring {
     /// Retain the complete descriptor geometry without interpreting cursors.
-    #[must_use]
+    #[must_use = "retain the exact programmed descriptor geometry before comparing endpoints"]
     pub const fn geometry(self) -> DescriptorGeometry {
         DescriptorGeometry {
             base_lsb: self.base_lsb,
@@ -93,19 +93,19 @@ impl Ring {
     }
 
     /// Decode the 40-bit descriptor address.
-    #[must_use]
+    #[must_use = "use the complete descriptor address when comparing the original allocation"]
     pub const fn address(self) -> u64 {
         self.geometry().address()
     }
 
     /// Programmed descriptor words.
-    #[must_use]
+    #[must_use = "use the programmed descriptor extent when validating ring geometry"]
     pub const fn words(self) -> u32 {
         self.geometry().words()
     }
 
     /// Whether this ring still names storage.
-    #[must_use]
+    #[must_use = "retain rings that still name storage even when disabled"]
     pub const fn configured(self) -> bool {
         self.geometry().configured()
     }
@@ -310,19 +310,19 @@ pub struct EndpointProgress {
 
 impl EndpointProgress {
     /// Entry stride, in 32-bit words.
-    #[must_use]
+    #[must_use = "validate occupancy and cursor progress in the original descriptor units"]
     pub const fn stride(self) -> u32 {
         self.id & 0xff
     }
 
     /// Valid descriptor words.
-    #[must_use]
+    #[must_use = "check original valid descriptor words when proving empty occupancy"]
     pub const fn valid_words(self) -> u32 {
         self.status & 0xffff
     }
 
     /// Available descriptor words (excluding the reserved slot).
-    #[must_use]
+    #[must_use = "check available words against the original geometry and reserved slot"]
     pub const fn available_words(self) -> u32 {
         self.status >> 16
     }
@@ -415,7 +415,7 @@ impl Topology {
     }
 
     /// Check queue occupancy and paired cursor equality, not engine idle.
-    #[must_use]
+    #[must_use = "check paired cursor and occupancy evidence without inferring engine idle"]
     pub(super) fn empty_indicated(
         &self,
         rings: [&[Ring; 4]; 2],

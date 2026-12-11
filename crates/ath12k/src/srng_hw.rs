@@ -153,13 +153,13 @@ pub struct Readback {
 
 impl Readback {
     /// Observed SRNG enable request.
-    #[must_use]
+    #[must_use = "include the observed enabled directions or rings in ownership checks"]
     pub const fn enabled(self) -> bool {
         self.misc & ENABLE != 0
     }
 
     /// The two sampled pointer words are equal.
-    #[must_use]
+    #[must_use = "compare sampled cursors without treating equality as a retirement witness"]
     pub const fn cursors_equal(self) -> bool {
         self.head == self.tail
     }

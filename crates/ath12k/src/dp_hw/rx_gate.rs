@@ -184,7 +184,7 @@ pub struct Session {
 
 impl Session {
     /// Initialize against the original powered mapping.
-    #[must_use]
+    #[must_use = "retain this original RX gate session across every request and restoration"]
     pub const fn new(boot: BootIdentity, chip: Chip) -> Self {
         Self {
             boot,
@@ -198,13 +198,13 @@ impl Session {
     }
 
     /// Original powered epoch.
-    #[must_use]
+    #[must_use = "correlate observations and operations with the original physical boot"]
     pub const fn boot(&self) -> BootIdentity {
         self.boot
     }
 
     /// Original chip profile.
-    #[must_use]
+    #[must_use = "select the original chip register and routing layout"]
     pub const fn chip(&self) -> Chip {
         self.chip
     }

@@ -17,7 +17,7 @@ const IDLE: u32 = 1 << 19;
 const POLLS: usize = 1000;
 
 /// Chip-specific common consumer stop contract from deployed firmware.
-#[must_use]
+#[must_use = "use the exact chip-specific common consumer stop request"]
 pub const fn request_mask(chip: Chip) -> u32 {
     match chip {
         Chip::Ipq5332 => 0x378,
@@ -57,7 +57,7 @@ pub struct Session {
 
 impl Session {
     /// Retain the original epoch, without issuing any request.
-    #[must_use]
+    #[must_use = "retain this original TCL halt session across every request and restoration"]
     pub const fn new(boot: BootIdentity, chip: Chip) -> Self {
         Self {
             boot,
@@ -68,13 +68,13 @@ impl Session {
     }
 
     /// Original mapping epoch.
-    #[must_use]
+    #[must_use = "correlate observations and operations with the original physical boot"]
     pub const fn boot(&self) -> BootIdentity {
         self.boot
     }
 
     /// Original chip-specific mask.
-    #[must_use]
+    #[must_use = "select the original chip register and routing layout"]
     pub const fn chip(&self) -> Chip {
         self.chip
     }

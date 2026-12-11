@@ -250,7 +250,7 @@ impl Session {
     }
 
     /// The pre-OFF operation still awaiting independent readback.
-    #[must_use]
+    #[must_use = "retain the original operation until independent readback"]
     pub const fn pending(&self) -> Option<Operation> {
         self.pending
     }
@@ -266,7 +266,7 @@ impl Session {
     }
 
     /// All original local gates have been sampled closed, before OFF.
-    #[must_use]
+    #[must_use = "require every original configured local gate sampled closed before OFF"]
     pub fn complete(&self) -> bool {
         self.pending.is_none() && self.closed == [self.configured(0), self.configured(1)]
     }

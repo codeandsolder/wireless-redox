@@ -629,7 +629,7 @@ pub struct HostSourceStop {
 
 impl HostSourceStop {
     /// Original initialized physical boot.
-    #[must_use]
+    #[must_use = "correlate observations and operations with the original physical boot"]
     pub const fn boot(&self) -> BootIdentity {
         self.boot
     }

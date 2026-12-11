@@ -143,7 +143,7 @@ pub enum TqmCache {
 
 impl TqmCache {
     /// Exact firmware command value.
-    #[must_use]
+    #[must_use = "encode the exact qualified firmware cache operation"]
     pub const fn word(self) -> u32 {
         match self {
             Self::FlushEntire => 3,
@@ -206,7 +206,7 @@ pub enum MloRing {
 
 impl MloRing {
     /// Whether this layout matches the original running chip.
-    #[must_use]
+    #[must_use = "reject a diagnostic register layout foreign to the original chip"]
     pub const fn valid_on(self, chip: crate::ce_hw::Chip) -> bool {
         match self {
             Self::TqmOut1(layout)
@@ -266,7 +266,7 @@ pub enum PeerMlo {
 
 impl PeerMlo {
     /// Original chip-specific layout, in source-first admission order.
-    #[must_use]
+    #[must_use = "use the chip-specific source-first admission order"]
     pub const fn rings(self, chip: crate::ce_hw::Chip) -> [MloRing; 4] {
         match self {
             Self::RxDmaReo => [

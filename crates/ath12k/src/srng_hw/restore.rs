@@ -63,7 +63,7 @@ pub enum Progress {
 
 impl Progress {
     /// Whether this ring has finished reconstruction for this serial.
-    #[must_use]
+    #[must_use = "require reconstruction for the original ring serial before advancing"]
     pub const fn complete(self) -> bool {
         matches!(self, Self::Restored | Self::AlreadyRestored)
     }
@@ -108,7 +108,7 @@ impl Ring {
     }
 
     /// Exact retained configuration for this ring.
-    #[must_use]
+    #[must_use = "retain the exact original ring configuration for restoration"]
     pub const fn parameters(&self) -> &super::Parameters {
         &self.plan.parameters
     }

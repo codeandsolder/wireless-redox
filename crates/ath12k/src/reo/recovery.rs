@@ -233,7 +233,7 @@ pub struct RecoveryAbort<T> {
 
 impl<T> RecoveryAbort<T> {
     /// Original command owner and its publication metadata.
-    #[must_use]
+    #[must_use = "retain the original aborted command owner and publication metadata"]
     pub const fn aborted(&self) -> &Aborted<T> {
         &self.aborted
     }

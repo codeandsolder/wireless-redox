@@ -114,7 +114,7 @@ pub struct Session {
 
 impl Session {
     /// Create the state for the original boot, before the first halt.
-    #[must_use]
+    #[must_use = "retain this original CE halt session across every request and restoration"]
     pub const fn new(boot: BootIdentity, chip: Chip) -> Self {
         Self {
             boot,
@@ -128,13 +128,13 @@ impl Session {
     }
 
     /// Original boot of this halt owner.
-    #[must_use]
+    #[must_use = "correlate observations and operations with the original physical boot"]
     pub const fn boot(&self) -> BootIdentity {
         self.boot
     }
 
     /// Original hardware routing profile.
-    #[must_use]
+    #[must_use = "select the original chip register and routing layout"]
     pub const fn chip(&self) -> Chip {
         self.chip
     }

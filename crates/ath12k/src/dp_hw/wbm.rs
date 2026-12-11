@@ -74,21 +74,21 @@ impl ParserCache {
     }
 
     /// The original device incarnation.
-    #[must_use]
+    #[must_use = "correlate observations and operations with the original physical boot"]
     pub const fn boot(&self) -> BootIdentity {
         self.boot
     }
 
     /// Cache 2 disabled, cache-1 request clear, parser in the physically
     /// observed initial or restored state.
-    #[must_use]
+    #[must_use = "require the original qualified parser state before changing it"]
     pub const fn baseline(&self) -> bool {
         self.control == 4 && self.status == 0x420
     }
 
     /// Cache-1 request held and completion observed, with cache 2 disabled.
     /// This is only the qualified parser-cache state.
-    #[must_use]
+    #[must_use = "require the qualified parser-cache completion with its request held"]
     pub const fn flush_complete(&self) -> bool {
         self.control == 5 && self.status == 0xc20
     }
@@ -125,7 +125,7 @@ impl Observation {
     }
 
     /// The original device incarnation.
-    #[must_use]
+    #[must_use = "correlate observations and operations with the original physical boot"]
     pub const fn boot(&self) -> BootIdentity {
         self.boot
     }
@@ -146,26 +146,26 @@ impl Observation {
     }
 
     /// All original scalar readbacks, in qualification capture order.
-    #[must_use]
+    #[must_use = "retain the original captured WBM scalar registers"]
     pub const fn raw_words(&self) -> &[u32; WORDS.len()] {
         &self.words
     }
 
     /// Raw WBM aggregate idle status.
-    #[must_use]
+    #[must_use = "inspect the actual WBM aggregate indications"]
     pub const fn idle_status(&self) -> u32 {
         self.words[16]
     }
 
     /// Raw WBM idle sequence state.
-    #[must_use]
+    #[must_use = "inspect the actual WBM sequence and release-ring indications"]
     pub const fn idle_sequence(&self) -> u32 {
         self.words[17]
     }
 
     /// QSDK13 QCA5332 and QCN6432 aggregate idle indications.
     /// A positive sample is not a drain acknowledgement.
-    #[must_use]
+    #[must_use = "check all independent WBM idle conditions without granting retirement"]
     pub const fn idle_indicated(&self) -> bool {
         match WbmIdleStatus::decode(self.idle_status(), self.idle_sequence()) {
             Some(status) => status.complete(),
@@ -174,7 +174,7 @@ impl Observation {
     }
 
     /// Raw secondary release-ring status.
-    #[must_use]
+    #[must_use = "retain the original secondary release ring status"]
     pub const fn secondary_release_status(&self) -> u32 {
         self.words[11]
     }
@@ -245,7 +245,7 @@ impl Progress {
     }
 
     /// Local idle indication, distinct from ring occupancy.
-    #[must_use]
+    #[must_use = "distinguish local endpoint engine idle from ring occupancy"]
     pub fn local_idle(&self, index: usize) -> Option<bool> {
         self.rings
             .get(index)
@@ -299,20 +299,20 @@ impl GroupProgress {
     }
 
     /// Numeric extent correspondence, not physical translation verification.
-    #[must_use]
+    #[must_use = "correlate paired endpoint extents without assuming physical translation"]
     pub const fn topology(&self) -> &Topology {
         &self.topology
     }
 
     /// Raw sequential samples of both original devices.
-    #[must_use]
+    #[must_use = "retain the original sequential paired register observations"]
     pub const fn samples(&self) -> &[Progress; 2] {
         &self.samples
     }
 
     /// Both MLO admission gates have been closed, regardless of occupancy
     /// or whether local endpoint engines still report activity.
-    #[must_use]
+    #[must_use = "require both original MLO admission gates closed"]
     pub fn admission_closed(&self) -> bool {
         self.samples
             .iter()
@@ -321,7 +321,7 @@ impl GroupProgress {
 
     /// All original endpoints report local disable and idle, and the MLO
     /// input engines report idle. This still does not establish a fabric fence.
-    #[must_use]
+    #[must_use = "check local disable and idle independently of the fabric fence"]
     pub fn local_stop_indicated(&self) -> bool {
         self.admission_closed()
             && self.empty_indicated()
@@ -337,7 +337,7 @@ impl GroupProgress {
     /// All observed descriptor queues and producer FIFOs are empty and both
     /// endpoint cursor pairs agree. This is only an occupancy observation:
     /// enabled rings, busy engines and in-flight writes can still exist.
-    #[must_use]
+    #[must_use = "check paired WBM endpoint occupancy and cursor equality without inferring isolation"]
     pub fn empty_indicated(&self) -> bool {
         Self::empty_pair(&self.topology, [&self.samples[0], &self.samples[1]])
     }
