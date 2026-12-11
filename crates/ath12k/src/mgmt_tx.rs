@@ -9,6 +9,8 @@
 //! The latter remains owned by this radio's table until the terminal
 //! firmware completion, or an actually quiesced device reset.
 
+pub mod ap;
+
 use crate::{
     transport::{BootIdentity, Radio, VifTarget},
     wmi::{self, Header, Message, MessageId, Tag},

@@ -3,6 +3,11 @@
 //! The frontend holds its original shared MAC peer and VDEV serialization.
 //! Do not wait for firmware, or acquire a process lock, inside group ingress.
 
+#[path = "data_peer/ba.rs"]
+pub(crate) mod ba;
+#[path = "data_peer/disassociation.rs"]
+mod disassociation;
+
 use kernel::prelude::*;
 use wireless_ath12k::{
     peer::{self, Command, Phase, Resolved, Single, Snapshot, Ticket},
@@ -32,6 +37,7 @@ pub(crate) enum Progress {
     Response { deadline_ms: u64 },
     Mapped,
     Associated,
+    Disassociated,
     Live,
     Drain,
     Retire,
@@ -54,6 +60,10 @@ pub(crate) struct ApSelf {
 }
 
 impl ApSelf {
+    pub(crate) const fn identity(self) -> Single {
+        self.single
+    }
+
     pub(crate) fn matches(self, binding: Binding) -> bool {
         self.binding == binding
     }
@@ -92,7 +102,9 @@ pub(crate) struct Owner {
     awaiting: Option<(Ticket, u64)>,
     queues: Option<KBox<ce::ReoArena>>,
     key: Option<KBox<super::data_key::Owner>>,
+    ba: Option<ba::Pending>,
     closing: bool,
+    disassociating: bool,
     drained: bool,
     retired: bool,
 }
@@ -159,7 +171,9 @@ impl Owner {
             awaiting: None,
             queues: None,
             key: None,
+            ba: None,
             closing: false,
+            disassociating: false,
             drained: false,
             retired: false,
         }))
@@ -228,6 +242,7 @@ impl Owner {
     /// the original key-removal commands and dependent queues drain.
     pub(crate) fn close(&mut self) {
         self.closing = true;
+        self.disassociating = false;
     }
 
     fn cancel_unmapped<P: htc::Protocol>(&mut self, runtime: &Runtime<'_, P>) -> Result {
@@ -337,11 +352,14 @@ impl Owner {
         if state.busy {
             return Ok(retry());
         }
-        if self.key.is_some() {
+        if self.key.is_some() || self.ba.is_some() {
             return Ok(retry());
         }
         if self.closing {
             return self.advance_close(runtime, state);
+        }
+        if self.disassociating {
+            return self.advance_disassociation(runtime, state);
         }
         match state.phase {
             Phase::Reserved => self.prepare(
@@ -397,16 +415,8 @@ impl Owner {
             }
             Phase::Mapped | Phase::Live if !self.drained => Ok(Progress::Drain),
             Phase::Mapped | Phase::Live => {
-                if let Some(queues) = self.queues.as_deref_mut() {
-                    let now = now_ms();
-                    if runtime.detach_reo(queues, now)? || runtime.advance_reo(queues, now)? {
-                        return Ok(Progress::Again);
-                    }
-                    if !queues.drained() {
-                        return Ok(retry());
-                    }
-                    drop(queues.reclaim().ok_or(EIO)?);
-                    self.queues = None;
+                if let Some(progress) = self.retire_queues(runtime)? {
+                    return Ok(progress);
                 }
                 runtime
                     .controller
@@ -434,7 +444,7 @@ impl Owner {
         registry: &Registry<'_, I>,
         expected: Resolved,
     ) -> Result {
-        if self.closing {
+        if self.closing || self.disassociating {
             return Err(EBUSY);
         }
         self.binding.configured(runtime, registry)?;
@@ -463,8 +473,9 @@ impl Owner {
     /// Upper admission is closed and all dependent producers have joined.
     /// No new dependent owners may appear after this proof.
     pub(crate) unsafe fn drained<P: htc::Protocol>(&mut self, runtime: &Runtime<'_, P>) -> Result {
-        if !self.closing
+        if !(self.closing || self.disassociating)
             || self.key.is_some()
+            || self.ba.is_some()
             || !matches!(self.snapshot(runtime)?.phase, Phase::Mapped | Phase::Live)
             || self.mapped.is_some()
             || self.unmapped.is_some()
@@ -477,6 +488,9 @@ impl Owner {
         runtime
             .controller
             .check_peer_twt_drained(self.single.link(), self.binding.target())?;
+        if self.disassociating && !self.drained {
+            self.with_peer(runtime, |peers| peers.disassociate_drained(self.single))?;
+        }
         if let Some(queues) = self.queues.as_deref_mut() {
             queues.close();
         }
@@ -499,13 +513,14 @@ impl Owner {
         use wireless_mac80211::rx_security::{Phase, Scope};
         self.check_boot(runtime)?;
         if self.key.is_some()
+            || self.ba.is_some()
             || self.drained
             || self.retired
             || self.mapped.is_some()
             || self.unmapped.is_some()
             || self.awaiting.is_some()
             || self.snapshot(runtime)?.phase != peer::Phase::Live
-            || (self.closing
+            || ((self.closing || self.disassociating)
                 && keys.programming(operation).map_err(|_| EINVAL)?.0 != Phase::Removing)
             || (self.purpose == Purpose::ApSelf
                 && matches!(operation.identity().scope, Scope::Pairwise { .. }))
@@ -570,7 +585,7 @@ impl Owner {
 
     /// Original installed queue for the shared receive owner.
     pub(crate) fn queue(&self, tid: reo::Tid) -> Option<&reo::Queue<()>> {
-        if self.closing || self.key.is_some() {
+        if self.closing || self.disassociating || self.key.is_some() {
             return None;
         }
         self.queues
@@ -592,6 +607,12 @@ impl Owner {
                 .as_deref_mut()
                 .ok_or(ENODEV)?
                 .reo_complete(self.queues.as_deref_mut().ok_or(ENODEV)?, completion);
+        }
+        if matches!(
+            completion.owner.operation(),
+            reo::Operation::ConfigureBlockAck { .. } | reo::Operation::ObserveBlockAck { .. }
+        ) {
+            return self.ba_complete(completion);
         }
         if !self.drained {
             return Err(EBUSY);
@@ -641,6 +662,7 @@ impl Owner {
         self.mapped = None;
         self.unmapped = None;
         self.awaiting = None;
+        self.ba = None;
         if let Some(queues) = self.queues.as_deref_mut() {
             drop(
                 queues

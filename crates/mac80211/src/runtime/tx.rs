@@ -79,6 +79,49 @@ pub struct PortPolicy {
     pub protected_data: bool,
 }
 
+impl PortPolicy {
+    pub(crate) fn protection<K: KeyAuthority>(
+        self,
+        keys: &K,
+        selected: Option<KeyEpoch>,
+        control: bool,
+    ) -> Result<Protection, Error> {
+        if !keys.available() || keys.receive_only() {
+            return Err(Error::Protection);
+        }
+        if control && self.clear_control {
+            return Ok(Protection::Clear);
+        }
+        if let Some(epoch) = selected
+            && keys.epoch(epoch.identity().index) != Some(epoch)
+        {
+            return Err(Error::Protection);
+        }
+        match selected {
+            Some(epoch) if keys.software_tx() => Ok(Protection::Software(epoch)),
+            Some(epoch) => Ok(Protection::Hardware(epoch)),
+            None if control || !self.protected_data => Ok(Protection::Clear),
+            None => Err(Error::Protection),
+        }
+    }
+
+    pub(crate) const fn receive(
+        self,
+        authorized: bool,
+    ) -> (crate::rx_data::Port, crate::rx_data::Cleartext) {
+        let port = crate::rx_data::Port {
+            authorized,
+            protocol: self.ethertype,
+        };
+        let cleartext = if self.protected_data {
+            crate::rx_data::Cleartext::ControlPortOnly
+        } else {
+            crate::rx_data::Cleartext::Allowed
+        };
+        (port, cleartext)
+    }
+}
+
 /// Origin-specific packet treatment. Only the dedicated control-port
 /// enqueue path may set an explicit per-packet unencrypted request.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -215,29 +258,9 @@ impl<K: KeyAuthority> Peer<K> {
         Ok(())
     }
 
-    fn key(&self) -> Result<Option<KeyEpoch>, Error> {
-        if let Some(epoch) = self.selected_key
-            && self.keys.epoch(epoch.identity().index) != Some(epoch)
-        {
-            return Err(Error::Protection);
-        }
-        Ok(self.selected_key)
-    }
-
     fn protection(&self, control: bool) -> Result<Protection, Error> {
-        if !self.keys.available() {
-            return Err(Error::Protection);
-        }
-        if control && self.policy.clear_control {
-            return Ok(Protection::Clear);
-        }
-        let key = self.key()?;
-        match key {
-            Some(epoch) if self.keys.software_tx() => Ok(Protection::Software(epoch)),
-            Some(epoch) => Ok(Protection::Hardware(epoch)),
-            None if control || !self.policy.protected_data => Ok(Protection::Clear),
-            None => Err(Error::Protection),
-        }
+        self.policy
+            .protection(&self.keys, self.selected_key, control)
     }
 
     /// Request authorization only through the live MLME and selected key
@@ -305,16 +328,7 @@ impl<K: KeyAuthority> Peer<K> {
             Admission::ControlPort => false,
             Admission::Data => true,
         };
-        let port = crate::rx_data::Port {
-            authorized,
-            protocol: self.policy.ethertype,
-        };
-        let cleartext = if self.policy.protected_data {
-            crate::rx_data::Cleartext::ControlPortOnly
-        } else {
-            crate::rx_data::Cleartext::Allowed
-        };
-        Ok((port, cleartext))
+        Ok(self.policy.receive(authorized))
     }
 
     fn admit(&self, station: &mlme::Station, route: Route) -> Result<Protection, Error> {

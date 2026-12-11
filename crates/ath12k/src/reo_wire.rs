@@ -77,6 +77,13 @@ impl Command {
                     return Err(Error::StatusRequired);
                 }
                 match operation {
+                    Operation::ObserveBlockAck { address } => {
+                        return Self::QueueStats {
+                            address,
+                            clear: false,
+                        }
+                        .encode(header);
+                    }
                     Operation::ConfigureReplay { address, replay } => {
                         let enable = u32::from(replay == Replay::Enable48);
                         // PN check, PN size, sequence valid, PN valid and PN.
@@ -88,6 +95,21 @@ impl Command {
                             (1 << 19) | (1 << 23) | (1 << 25) | (1 << 29) | (1 << 30),
                             enable << 27,
                             1 | (enable << 10),
+                        )
+                    }
+                    Operation::ConfigureBlockAck { address, agreement } => {
+                        // ath12k_hal_reo_cmd_update_rx_queue: set BA window;
+                        // on ADDBA also update SSN. DELBA leaves SSN alone.
+                        // Minimum hardware BA field is 2-1.
+                        let window = agreement.map_or(1, |a| a.window().get()).max(2);
+                        let ssn = agreement.map_or(0, |a| u32::from(a.start().get()));
+                        (
+                            339,
+                            36,
+                            address,
+                            (1 << 18) | (u32::from(agreement.is_some()) << 26),
+                            0,
+                            u32::from(window - 1) | (ssn << 11),
                         )
                     }
                     // Preserve the driver's valid-bit update workaround
