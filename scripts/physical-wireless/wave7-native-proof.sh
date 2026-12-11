@@ -13,12 +13,14 @@ source "$here/native-proof-common.sh"
 usage() {
     cat >&2 <<'EOF'
 Usage:
-  wave7-native-proof.sh check|run OUTPUT_ROOT LEASE_RECEIPT PINS_RECEIPT NATIVE_RECEIPT WYSE_MODULE_OR_none AP_IF STA_IF BSSID FREQ_MHZ WIDTH_MHZ AKM PAIRWISE GROUP PMF [STA_IP SERVER_IF SERVER_IP SECONDS STREAMS REPEATS PORT]
+  wave7-native-proof.sh check|run|coldboot-check|coldboot-run OUTPUT_ROOT LEASE_RECEIPT PINS_RECEIPT NATIVE_RECEIPT WYSE_MODULE_OR_none AP_IF STA_IF BSSID FREQ_MHZ WIDTH_MHZ AKM PAIRWISE GROUP PMF [STA_IP SERVER_IF SERVER_IP SECONDS STREAMS REPEATS PORT]
   wave7-native-proof.sh self-test [SCRATCH]
 
 Execute the entire check or run inside one campaign hardware-run, with
 Wave7 and Wyse reserved. The caller owns configuration and restoration.
-PINS_RECEIPT and NATIVE_RECEIPT come from the published wave7-smoke.sh.
+Production PINS_RECEIPT and NATIVE_RECEIPT come from wave7-smoke.sh.
+coldboot-check/run requires #404 and the separate wave7-cold-boot.sh pins
+and running observation; it emits a diagnostic-only receipt.
 Use WYSE_MODULE_OR_none to also prove exact native MT7925 ownership
 within the same measurement. none does not assert the peer driver.
 EOF
@@ -172,6 +174,24 @@ devices=Wave7,Wyse
 expiry=$(date -u -d '+5 minutes' +%FT%TZ)
 EOF
     lease_identity "$tmp/lease" >/dev/null
+    # Neither a production lease nor a diagnostic lease may cross the
+    # outer proof classes, even before attempting any SSH observation.
+    if "$here/wave7-native-proof.sh" coldboot-check "$tmp/forbidden" "$tmp/lease" \
+        missing missing none ap0 sta0 02:12:34:56:78:9a 5975 160 SAE CCMP CCMP yes \
+        >"$tmp/forbidden.log" 2>&1; then
+        die 'production lease accepted for diagnostic traffic'
+    fi
+    rg -Fq 'diagnostic traffic requires the #404 issue lease' "$tmp/forbidden.log"
+    [[ ! -e "$tmp/forbidden" ]]
+    sed -i 's/issue=311/issue=404/' "$tmp/lease"
+    if "$here/wave7-native-proof.sh" check "$tmp/forbidden" "$tmp/lease" \
+        missing missing none ap0 sta0 02:12:34:56:78:9a 5975 160 SAE CCMP CCMP yes \
+        >"$tmp/forbidden.log" 2>&1; then
+        die 'diagnostic lease accepted for production traffic'
+    fi
+    rg -Fq 'diagnostic lease cannot produce a production proof' "$tmp/forbidden.log"
+    [[ ! -e "$tmp/forbidden" ]]
+    sed -i 's/issue=404/issue=311/' "$tmp/lease"
     sed -i 's/devices=Wave7,Wyse/devices=Wave7/' "$tmp/lease"
     if (lease_identity "$tmp/lease") >/dev/null 2>&1; then die 'accepted partial lease'; fi
     sed -i 's/devices=Wave7/devices=Wave7,Wyse/; s/^expiry=.*/expiry=2000-01-01T00:00:00Z/' "$tmp/lease"
@@ -184,8 +204,11 @@ if [[ ${1:-} == self-test ]]; then
     self_test "${2:-${TMPDIR:-/tmp}}"
     exit
 fi
-[[ ( $# == 15 && $1 == check ) || ( $# == 22 && $1 == run ) ]] || usage
+[[ ( $# == 15 && ( $1 == check || $1 == coldboot-check ) ) ||
+   ( $# == 22 && ( $1 == run || $1 == coldboot-run ) ) ]] || usage
+proof=native
 mode=$1 root=$2 lease=$3 pins=$4 native=$5 peer=$6
+if [[ $mode == coldboot-* ]]; then proof=coldboot; mode=${mode#coldboot-}; fi
 shift 6
 ap=$1
 native_iface_valid "$ap" || die 'invalid AP interface'
@@ -195,25 +218,50 @@ if [[ $peer != none ]]; then peer=$(realpath -e "$peer"); fi
 # #246 must prove both native endpoints in the same actual transfer.
 read -r _owner issue _devices <<<"$lease_id"
 [[ $issue != 246 || $peer != none ]] || die 'native-to-native proof requires the Wyse module'
+if [[ $proof == coldboot ]]; then
+    [[ $issue == 404 ]] || die 'diagnostic traffic requires the #404 issue lease'
+    hold=$("$here/wave7-cold-boot.sh" hold-check "$lease") || die 'persistent recovery hold required'
+    [[ $hold == "$(cat "$native/hold.json")" ]] || die 'diagnostic recovery hold changed'
+
+else
+    [[ $issue != 404 ]] || die 'diagnostic lease cannot produce a production proof'
+fi
 
 mkdir -p "$root"
 root=$(realpath -e "$root")
-out=$(mktemp -d "$root/wave7-native-$mode-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXXXX")
+out=$(mktemp -d "$root/wave7-$proof-$mode-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXXXX")
 printf 'Evidence: %s\n' "$out"
 printf 'incomplete\n' >"$out/status"
 cp "$lease" "$out/lease-receipt.txt"
 git -C "$here" rev-parse HEAD >"$out/harness-revision"
 sha256sum "$here/wave7-native-proof.sh" "$here/native-proof-common.sh" \
     "$here/wave7-smoke.sh" "$here/wave7-smoke-remote.sh" "$here/wyse-native-proof.sh" >"$out/proof-sha256"
-pin_args=$("$here/wave7-smoke.sh" measurement-pins "$pins" "$native")
+pin_tool="$here/wave7-smoke.sh"
+pin_count=11
+capture_action='ap-identity'
+receipt_file="$native/native.txt"
+if [[ $proof == coldboot ]]; then
+    pin_tool="$here/wave7-cold-boot.sh"
+    pin_count=9
+    capture_action='coldboot-ap-identity'
+    receipt_file="$native/observation.txt"
+    sha256sum "$pin_tool" >>"$out/proof-sha256"
+    printf '%s\n' "$hold" >"$out/hold.json"
+fi
+pin_args=$("$pin_tool" measurement-pins "$pins" "$native")
 read -r -a pin_tokens <<<"$pin_args"
-[[ ${#pin_tokens[@]} == 11 ]] || die 'missing artifact identity arguments'
+[[ ${#pin_tokens[@]} == "$pin_count" ]] || die 'missing artifact identity arguments'
 cp "$pins/pins.txt" "$pins/pins.sha256" "$out/"
-cp "$native/native.txt" "$out/verified-native.txt"
-sha256sum "$out/pins.txt" "$out/pins.sha256" "$out/verified-native.txt" >"$out/native-proof-inputs.sha256"
+cp "$receipt_file" "$out/verified-boot.txt"
+sha256sum "$out/pins.txt" "$out/pins.sha256" "$out/verified-boot.txt" >"$out/native-proof-inputs.sha256"
+if [[ $proof == coldboot ]]; then
+    cp "$native/observation.sha256" "$out/observation.sha256"
+    cp "$native/start-evidence.sha256" "$out/start-evidence.sha256"
+    sha256sum "$out/observation.sha256" "$out/start-evidence.sha256" "$out/hold.json" >>"$out/native-proof-inputs.sha256"
+fi
 capture() {
     cat "$here/native-proof-common.sh" "$here/wave7-smoke-remote.sh" |
-        wave ap-identity "${pin_tokens[@]}" "$ap" >"$1"
+        wave "$capture_action" "${pin_tokens[@]}" "$ap" >"$1"
 }
 capture "$out/before"
 rc=0
@@ -227,8 +275,15 @@ fi
 capture "$out/after"
 cmp -s "$out/before" "$out/after" || die 'native AP owner changed during measurement'
 [[ $(lease_identity "$lease") == "$lease_id" ]] || die 'physical lease identity changed'
-[[ $("$here/wave7-smoke.sh" measurement-pins "$pins" "$native") == "$pin_args" ]] ||
+[[ $("$pin_tool" measurement-pins "$pins" "$native") == "$pin_args" ]] ||
     die 'native artifact identity changed'
+if [[ $proof == coldboot ]]; then
+    [[ $("$pin_tool" hold-check "$lease") == "$hold" ]] || die 'recovery hold changed'
+    if ! cmp -s "$native/observation.sha256" "$out/observation.sha256" ||
+       ! cmp -s "$native/start-evidence.sha256" "$out/start-evidence.sha256"; then
+        die 'diagnostic observation or start evidence changed during measurement'
+    fi
+fi
 ((rc==0)) || die "shared measurement or native peer proof failed: $rc"
 receipt=$(measurement_receipt "$out/measurement" "$mode" "$peer")
 repeats=0
@@ -237,5 +292,6 @@ native_measurement_identity "$receipt" "$mode" "$ap" AP "$out/before" "$repeats"
 printf '%s\n' "${receipt#"$out/"}" >"$out/shared-measurement"
 expected_status=checked
 [[ $mode != run ]] || expected_status=measured
+[[ $proof != coldboot ]] || expected_status="diagnostic-$expected_status"
 printf '%s\n' "$expected_status" >"$out/status"
-printf 'Native Wave7 identity and %s proof passed: %s\n' "$expected_status" "$out"
+printf 'Wave7 %s identity and %s proof passed: %s\n' "$proof" "$expected_status" "$out"
