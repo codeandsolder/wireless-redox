@@ -113,3 +113,13 @@ from mapping union and internal state, not an independently programmable field.
 Physical routing, ordering and delivery measurements belong to #418.
 No live capability advertisement or native hardware execution has been
 established by these software checkpoints.
+
+- Recovered serial job 249 at 88cdb92d, merging published PMLO/PPDU.
+  All 194 focused hosted regressions passed. Corrected the combined
+  inbound dispatcher length by extracting TWT and peer observation
+  conversions at f5213041. Strict all-target/all-feature Clippy for
+  ath12k/mac80211 and the targeted 134-test rerun passed on f5213041.
+  Exact native ARM64 adapter build passed all 2958 measured frames,
+  maximum 2032 bytes. Recovered this verified checkpoint onto spatial
+  reuse main f83ba26e without conflicts. The campaign validator must
+  qualify the latest combined target before publication.
