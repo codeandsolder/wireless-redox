@@ -178,19 +178,19 @@ pub struct Raw {
 
 impl Raw {
     /// Original mailbox receipt.
-    #[must_use]
+    #[must_use = "retain the original event ingress provenance"]
     pub const fn received(self) -> Origin {
         self.received
     }
 
     /// Original flag, quota and opaque known-record fields.
-    #[must_use]
+    #[must_use = "interpret the admitted residency report"]
     pub const fn report(self) -> Report {
         self.report
     }
 
     /// Original extended ID, sequence, options and source/destination.
-    #[must_use]
+    #[must_use = "retain the original report header for replay"]
     pub const fn header(self) -> [u8; 4] {
         self.header
     }
@@ -520,7 +520,7 @@ impl Owner {
 
     /// Last raw observation for the given physical BSS selector.
     /// Unknown selectors are retained only in one bounded diagnostic slot.
-    #[must_use]
+    #[must_use = "inspect the exact BSS event without inventing residency"]
     pub fn latest_raw(&self, bss: u8) -> Option<Raw> {
         self.raw
             .get(usize::from(bss))

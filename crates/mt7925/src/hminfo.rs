@@ -196,7 +196,7 @@ pub enum ProbeBand {
 
 impl Probe {
     /// Exact fixed diagnostic text including its NUL terminator.
-    #[must_use]
+    #[must_use = "publish only the qualified diagnostic command"]
     pub const fn command_text(self) -> &'static [u8] {
         match self {
             Self::Control => b"test 0\0",
@@ -211,7 +211,7 @@ impl Probe {
     }
 
     /// The expected line format, or None for the transport control.
-    #[must_use]
+    #[must_use = "preserve the exact diagnostic selection"]
     pub const fn selector(self) -> Option<Selector> {
         match self {
             Self::Control => None,
@@ -225,7 +225,7 @@ impl Probe {
 
     /// Construct the fixed chip-config payload for a laboratory exchange.
     /// No arbitrary name, SET type or unchecked numeric argument is accepted.
-    #[must_use]
+    #[must_use = "use the encoded diagnostic request"]
     pub fn encode(self) -> [u8; REQUEST_LEN] {
         let mut bytes = [0; REQUEST_LEN];
         bytes[4..6].copy_from_slice(&CONFIG_TAG.to_le_bytes());
@@ -251,25 +251,25 @@ pub struct Matched {
 
 impl Matched {
     /// Original fixed probe, independent of the returned text.
-    #[must_use]
+    #[must_use = "match the original diagnostic probe"]
     pub const fn probe(self) -> Probe {
         self.probe
     }
 
     /// Original serialized host transaction.
-    #[must_use]
+    #[must_use = "match the original command transaction"]
     pub const fn ticket(self) -> Ticket {
         self.ticket
     }
 
     /// Original physical receive admission.
-    #[must_use]
+    #[must_use = "preserve the original response provenance"]
     pub const fn origin(self) -> Origin {
         self.origin
     }
 
     /// Full original response extent, including RX descriptor.
-    #[must_use]
+    #[must_use = "restrict parsing to the admitted response extent"]
     pub const fn extent(self) -> usize {
         self.extent
     }
@@ -288,7 +288,7 @@ pub struct Capture<'a> {
 impl<'a> Capture<'a> {
     /// Borrow reusable evidence storage; size it for the original receive
     /// extent, not only the expected diagnostic record size.
-    #[must_use]
+    #[must_use = "retain the response storage owner"]
     pub const fn new(storage: &'a mut [u8]) -> Self {
         Self {
             storage,
@@ -302,14 +302,14 @@ impl<'a> Capture<'a> {
     }
 
     /// Original response identity, including an oversize rejected reply.
-    #[must_use]
+    #[must_use = "check the qualified response identity"]
     pub const fn matched(&self) -> Option<Matched> {
         self.matched
     }
 
     /// Entire matching response, even if its format was rejected.
     /// No data is available for an absent or oversize reply.
-    #[must_use]
+    #[must_use = "consume only the admitted response bytes"]
     pub fn packet(&self) -> Option<&[u8]> {
         self.storage.get(..self.matched?.extent)
     }
@@ -362,13 +362,13 @@ pub struct Exchange<'a> {
 
 impl<'a> Exchange<'a> {
     /// Original request and physical receive admission.
-    #[must_use]
+    #[must_use = "check the qualified response identity"]
     pub const fn matched(self) -> Matched {
         self.matched
     }
 
     /// Retained exact original RX packet.
-    #[must_use]
+    #[must_use = "consume only the admitted response bytes"]
     pub const fn packet(self) -> &'a [u8; RESPONSE_LEN] {
         self.packet
     }
@@ -508,7 +508,7 @@ pub struct Lines<'a> {
 
 impl<'a> Lines<'a> {
     /// Interpret text using its independently identified selector.
-    #[must_use]
+    #[must_use = "retain the response storage owner"]
     pub const fn new(selector: Selector, text: &'a str) -> Self {
         Self {
             selector,
