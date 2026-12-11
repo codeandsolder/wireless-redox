@@ -366,20 +366,6 @@ impl Event {
         }
     }
 
-    const fn twt_event(
-        radio: transport::Radio,
-        payload: &[u8],
-        observation: Option<crate::twt_dialog::owner::Observation>,
-        poll_tx_pipe: u8,
-    ) -> Self {
-        Self::Twt {
-            radio,
-            payload: Self::htc_payload_extent(payload),
-            observation,
-            poll_tx_pipe,
-        }
-    }
-
     const fn service_event(
         endpoint: Endpoint,
         service: Service,

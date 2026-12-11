@@ -249,7 +249,6 @@ struct Pending {
     operation: Operation,
     next: Phase,
     kind: Option<wmi_vdev::Kind>,
-    mld: Option<[u8; 6]>,
     multi_link_start: Option<bool>,
     parameter: Option<Parameter>,
     start: Option<StartProfile>,
@@ -377,7 +376,6 @@ pub struct Lane {
     target: VifTarget,
     phase: Phase,
     kind: Option<wmi_vdev::Kind>,
-    mld: Option<[u8; 6]>,
     multi_link_started: bool,
     serial: u64,
     tx_revision: u64,
@@ -399,7 +397,6 @@ impl Lane {
             target,
             phase: Phase::Vacant,
             kind: None,
-            mld: None,
             multi_link_started: false,
             serial: 0,
             tx_revision: 0,
@@ -548,10 +545,6 @@ impl Lane {
                 Command::Create(create) => Some(create.kind),
                 _ => None,
             },
-            mld: match command {
-                Command::Create(create) => create.mld,
-                _ => None,
-            },
             multi_link_start: match command {
                 Command::Start(Start {
                     kind: StartKind::Initial { multi_link, .. },
@@ -632,7 +625,6 @@ impl Lane {
             }
             if let Some(kind) = pending.kind {
                 self.kind = Some(kind);
-                self.mld = pending.mld;
             }
             if let Some(address) = pending.address {
                 self.address = address;
@@ -663,7 +655,6 @@ impl Lane {
             target: self.target,
             phase: self.phase,
             kind: self.kind,
-            mld: self.mld,
             multi_link_started: self.multi_link_started,
             serial: self.serial,
             tx_revision: self.tx_revision,
