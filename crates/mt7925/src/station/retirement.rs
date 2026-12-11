@@ -50,6 +50,55 @@ const fn recovery_fault(fault: firmware::RecoveryFault) -> Observation {
     }
 }
 
+/// Consecutive hardware cleanup observations for one retired incarnation.
+///
+/// The firmware ROM requires three empty PLE sweeps. This tracks complete
+/// qualified observations, not merely the queue bits, and cannot carry
+/// progress into another station incarnation or past a failed register read.
+#[derive(Debug)]
+pub struct PeerCleanup {
+    layout: Layout,
+    station: Station,
+    consecutive: u8,
+}
+
+impl PeerCleanup {
+    /// Start a new observation sequence for this exact station.
+    #[must_use = "retain progress only for the original station incarnation"]
+    pub const fn new(layout: Layout, station: Station) -> Self {
+        Self {
+            layout,
+            station,
+            consecutive: 0,
+        }
+    }
+
+    /// Sample once. The caller spaces observations using its clock, without
+    /// retaining the register lock across sleeps. Clean is not an RX/TXS fence.
+    ///
+    /// # Errors
+    /// A physical register access failed; accumulated progress is discarded.
+    pub fn observe<E>(
+        &mut self,
+        read: impl FnMut(u32) -> Result<u32, E>,
+    ) -> Result<Observation, E> {
+        match self.layout.observe(self.station, read) {
+            Ok(Observation::Clean) => {
+                self.consecutive = self.consecutive.saturating_add(1);
+                Ok(if self.consecutive >= 3 {
+                    Observation::Clean
+                } else {
+                    Observation::Pending
+                })
+            }
+            other => {
+                self.consecutive = 0;
+                other
+            }
+        }
+    }
+}
+
 impl Layout {
     /// Qualify this layout against the actual downloaded firmware images.
     #[must_use = "use only the admitted firmware layout"]

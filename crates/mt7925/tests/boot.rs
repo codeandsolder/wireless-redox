@@ -839,3 +839,68 @@ fn station_counter_clear_is_epoch_bound_and_bounded() -> Result<(), String> {
 
 #[path = "support/regulatory.rs"]
 mod regulatory_tests;
+
+#[test]
+fn runtime_observation_rejects_latched_recovery_without_acknowledgement() -> Result<(), String> {
+    const STATUS: Address = Address::Bar(0xd_41f0);
+    for bit in 1..=5 {
+        let mut port = Port::new(Mock::new());
+        port.start_dma()?;
+        // Simulate firmware recovery beginning before the host observation.
+        port.transaction(|regs, _| regs.write(STATUS, 1 << bit).map_err(Error::Register))
+            .map_err(|error| format!("{error:?}"))?;
+        assert_eq!(
+            port.observe_runtime(|_| -> Result<(), Error<u8>> {
+                panic!("an invalidated epoch must not begin an observation")
+            }),
+            Err(Error::Dma(dma::Error::FirmwareRecovery(1 << bit)))
+        );
+        let value = port.transaction(|regs, _| regs.read(STATUS).map_err(Error::Register));
+        assert_eq!(value, Ok(1 << bit));
+    }
+    let mut port = Port::new(Mock::new());
+    port.start_dma()?;
+    // The IRQ lock prevents the handler from acknowledging a recovery
+    // notification raised while the firmware state is being sampled.
+    assert_eq!(
+        port.observe_runtime(|regs| {
+            regs.write(STATUS, 0x20).map_err(Error::Register)?;
+            Ok(42)
+        }),
+        Err(Error::Dma(dma::Error::FirmwareRecovery(0x20)))
+    );
+    assert_eq!(
+        port.transaction(|regs, _| regs.read(STATUS).map_err(Error::Register)),
+        Ok(0x20)
+    );
+    Ok(())
+}
+
+#[test]
+fn runtime_observation_preserves_normal_wake_and_rejects_unavailable_status() -> Result<(), String>
+{
+    const STATUS: Address = Address::Bar(0xd_41f0);
+    let mut port = Port::new(Mock::new());
+    assert_eq!(
+        port.observe_runtime(|_| Ok(42)),
+        Err(Error::DmaState(dma::State::Unknown))
+    );
+    port.start_dma()?;
+    port.transaction(|regs, _| regs.write(STATUS, 1).map_err(Error::Register))
+        .map_err(|error| format!("{error:?}"))?;
+    assert_eq!(port.observe_runtime(|_| Ok(42)), Ok(42));
+    assert_eq!(
+        port.observe_runtime(|_| Err::<(), _>(Error::Unavailable)),
+        Err(Error::Unavailable)
+    );
+    assert_eq!(
+        port.observe_runtime(|regs| {
+            regs.write(STATUS, u32::MAX).map_err(Error::Register)?;
+            Ok(42)
+        }),
+        Err(Error::Dma(dma::Error::Unavailable))
+    );
+    port.state.borrow_mut().closed = true;
+    assert_eq!(port.observe_runtime(|_| Ok(42)), Err(Error::Closed));
+    Ok(())
+}
