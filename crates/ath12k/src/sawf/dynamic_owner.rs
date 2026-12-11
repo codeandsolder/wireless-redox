@@ -22,14 +22,14 @@ use crate::{
 };
 
 /// Independently qualified source of the actual traffic identifier.
-/// The TCL host selector is not necessarily the on-air QoS TID.
+/// The TCL host selector is not necessarily the on-air `QoS` TID.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TidRouting {
-    /// Host selector determines the actual QoS TID.
+    /// Host selector determines the actual `QoS` TID.
     Host,
-    /// Firmware queue mapping determines the actual QoS TID.
+    /// Firmware queue mapping determines the actual `QoS` TID.
     Mapped,
-    /// Class configuration determines the actual QoS TID independently
+    /// Class configuration determines the actual `QoS` TID independently
     /// of the selected host/firmware queue.
     Class,
 }
@@ -75,15 +75,6 @@ pub struct Assignment {
     boot: BootIdentity,
     slot: usize,
     serial: NonZeroU64,
-    consumer: class_owner::Consumer,
-}
-
-impl Assignment {
-    /// Exact original shared policy ticket.
-    #[must_use = "retain through the original queue retirement"]
-    pub const fn policy(self) -> PolicyTicket {
-        self.consumer.policy()
-    }
 }
 
 /// Exact dynamic TX selection, not a generic caller-controlled metadata
@@ -96,6 +87,7 @@ pub struct Selection {
     tid: Tid,
     host_queue: u8,
     geometry: DynamicGeometry,
+    class: ClassId,
 }
 
 impl Selection {
@@ -120,7 +112,7 @@ impl Selection {
     /// Actual firmware class associated by the original host allocation.
     #[must_use = "encode the original class, not the queue type"]
     pub const fn class(self) -> ClassId {
-        self.assignment.consumer.class()
+        self.class
     }
 
     /// Actual firmware geometry, independent of host class ownership.
@@ -141,6 +133,7 @@ pub type TxRetirementError = PacketRetirementError<Selection>;
 struct Retained {
     binding: Binding,
     selection: Selection,
+    consumer: class_owner::Consumer,
     inflight: u32,
 }
 
@@ -313,7 +306,6 @@ impl<S: DerefMut<Target = [AssignmentSlot]>> Table<S> {
             boot: self.boot(),
             slot,
             serial,
-            consumer,
         };
         self.slots[slot].0 = Some(Retained {
             binding,
@@ -324,7 +316,9 @@ impl<S: DerefMut<Target = [AssignmentSlot]>> Table<S> {
                 tid: entry.flow.tid,
                 host_queue,
                 geometry,
+                class,
             },
+            consumer,
             inflight: 0,
         });
         self.serial = serial.get();
@@ -347,7 +341,9 @@ impl<S: DerefMut<Target = [AssignmentSlot]>> Table<S> {
         self.active()?;
         let retained = self.retained(assignment)?;
         let selection = retained.selection;
-        let entry = authority.view(assignment.policy()).map_err(Error::Policy)?;
+        let entry = authority
+            .view(retained.consumer.policy())
+            .map_err(Error::Policy)?;
         let class = retained
             .binding
             .check(self.profile.qualification, registry, entry)?;
@@ -433,8 +429,8 @@ impl<S: DerefMut<Target = [AssignmentSlot]>> Table<S> {
         let class = retained
             .binding
             .check(self.profile.qualification, registry, entry)?;
-        if entry.ticket != assignment.policy()
-            || class != assignment.consumer.class()
+        if entry.ticket != retained.consumer.policy()
+            || class != retained.consumer.class()
             || classes.boot() != self.boot()
             || registry
                 .tx_revision(retained.selection.link)
@@ -463,7 +459,7 @@ impl<S: DerefMut<Target = [AssignmentSlot]>> Table<S> {
                     && other.selection.link == retained.selection.link
             });
         let release = classes
-            .release_queue(assignment.consumer)
+            .release_queue(retained.consumer)
             .map_err(Error::Class)?;
         if last {
             registry

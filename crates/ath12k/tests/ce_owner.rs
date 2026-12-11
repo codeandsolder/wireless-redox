@@ -459,11 +459,19 @@ fn rx_ring(
 }
 
 fn htc_transport(boot: BootIdentity, pipe: u8) -> Result<(Transport, Endpoint), String> {
+    htc_transport_with_credits(boot, pipe, 8)
+}
+
+fn htc_transport_with_credits(
+    boot: BootIdentity,
+    pipe: u8,
+    credits: u16,
+) -> Result<(Transport, Endpoint), String> {
     let mut slot = TransportSlot::EMPTY;
     let transport = check(slot.configure(
         boot,
         Ready {
-            credits: 8,
+            credits,
             credit_size: 256,
             max_endpoints: 9,
             extended: None,
@@ -6234,7 +6242,7 @@ fn dynamic_runtime() -> Result<(Transport, Endpoint), String> {
         ce_hw::Chip,
         wmi_init::{Decap, MemoryProfile},
     };
-    let (mut transport, wmi) = htc_transport(PIPE.boot, HTC_PIPE.pipe)?;
+    let (mut transport, wmi) = htc_transport_with_credits(PIPE.boot, HTC_PIPE.pipe, 32)?;
     for bytes in wmi_fixture::discovery_events_with_pdev(1, 2)? {
         check(transport.receive(PIPE.boot, 2, &wmi_fixture::htc_event(wmi, &bytes)?, None))?;
     }
