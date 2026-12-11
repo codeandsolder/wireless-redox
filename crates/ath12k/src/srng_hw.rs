@@ -159,7 +159,7 @@ impl Registers {
     }
 
     /// Original SRNG MISC register containing its enable request.
-    #[must_use]
+    #[must_use = "address the original SRNG control register"]
     pub const fn control(self) -> Register {
         self.register(0x10)
     }
@@ -293,7 +293,7 @@ impl ExternalPlan {
     }
 
     /// Exact SRNG geometry and original pointer/DMA extent.
-    #[must_use]
+    #[must_use = "validate the original geometry and DMA extent"]
     pub const fn parameters(&self) -> Parameters {
         self.plan.parameters()
     }

@@ -109,25 +109,25 @@ impl PpeToTcl {
     }
 
     /// The original copied descriptor words, including all metadata.
-    #[must_use]
+    #[must_use = "retain the complete original descriptor"]
     pub const fn words(self) -> [u32; 8] {
         self.words
     }
 
     /// Full 40-bit address represented by the primary descriptor.
-    #[must_use]
+    #[must_use = "validate the original DMA address"]
     pub const fn address(self) -> u64 {
         (self.words[0] as u64) | (((self.words[1] & 255) as u64) << 32)
     }
 
     /// Exact 64-bit opaque field supplied by the originating buffer owner.
-    #[must_use]
+    #[must_use = "match the original opaque owner"]
     pub const fn opaque(self) -> u64 {
         (self.words[2] as u64) | ((self.words[3] as u64) << 32)
     }
 
     /// Source and destination information words.
-    #[must_use]
+    #[must_use = "qualify both routing endpoints"]
     pub const fn source_destination(self) -> (u16, u16) {
         (
             (self.words[4] & 0xffff) as u16,
@@ -136,61 +136,61 @@ impl PpeToTcl {
     }
 
     /// Service code selected by PPE.
-    #[must_use]
+    #[must_use = "preserve the hardware service selection"]
     pub const fn service_code(self) -> u16 {
         ((self.words[1] >> 16) & 0x1ff) as u16
     }
 
     /// PPE internal priority.
-    #[must_use]
+    #[must_use = "preserve the hardware priority"]
     pub const fn priority(self) -> u8 {
         ((self.words[1] >> 26) & 15) as u8
     }
 
     /// 18-bit packet data length.
-    #[must_use]
+    #[must_use = "validate the complete packet data extent"]
     pub const fn length(self) -> u32 {
         self.words[5] & 0x3_ffff
     }
 
     /// Six-bit pool identifier.
-    #[must_use]
+    #[must_use = "select the original cookie pool"]
     pub const fn pool(self) -> u8 {
         ((self.words[5] >> 18) & 63) as u8
     }
 
     /// Wi-Fi `QoS` byte.
-    #[must_use]
+    #[must_use = "preserve the hardware QoS metadata"]
     pub const fn wifi_qos(self) -> u8 {
         (self.words[5] >> 24) as u8
     }
 
     /// Twelve-bit offset from the buffer's DMA base.
-    #[must_use]
+    #[must_use = "validate the original DMA window"]
     pub const fn offset(self) -> u16 {
         (self.words[6] & 0xfff) as u16
     }
 
     /// L4 and L3 checksum statuses, respectively.
-    #[must_use]
+    #[must_use = "preserve the hardware checksum status"]
     pub const fn checksums(self) -> u8 {
         ((self.words[6] >> 12) & 3) as u8
     }
 
     /// PPE source port field.
-    #[must_use]
+    #[must_use = "qualify the original source port"]
     pub const fn port(self) -> u8 {
         ((self.words[7] >> 12) & 15) as u8
     }
 
     /// Descriptor valid toggle as observed on the wire.
-    #[must_use]
+    #[must_use = "check the descriptor publication toggle"]
     pub const fn valid_toggle(self) -> bool {
         self.words[7] & (1 << 8) != 0
     }
 
     /// Whether this packet continues into another descriptor.
-    #[must_use]
+    #[must_use = "join every segment before returning a packet"]
     pub const fn continuation(self) -> bool {
         self.words[1] & (1 << 30) != 0
     }
@@ -386,43 +386,43 @@ impl Rings {
     }
 
     /// REO producer / EDMA TXDESC consumer primary ring.
-    #[must_use]
+    #[must_use = "bind the original REO ring"]
     pub const fn reo(self) -> Ring {
         self.reo
     }
 
     /// EDMA RXDESC producer / TCL consumer primary ring.
-    #[must_use]
+    #[must_use = "bind the original TCL ring"]
     pub const fn tcl(self) -> Ring {
         self.tcl
     }
 
     /// WLAN-local WBM release ring.
-    #[must_use]
+    #[must_use = "bind the original WLAN release ring"]
     pub const fn wbm(self) -> Ring {
         self.release
     }
 
     /// Original EDMA RXFILL ring.
-    #[must_use]
+    #[must_use = "bind the original refill ring"]
     pub const fn rxfill(self) -> Ring {
         self.rxfill
     }
 
     /// Original EDMA TXCMPL ring.
-    #[must_use]
+    #[must_use = "bind the original completion ring"]
     pub const fn txcmpl(self) -> Ring {
         self.txcmpl
     }
 
     /// EDMA RXDESC preheader array, one entry per TCL primary.
-    #[must_use]
+    #[must_use = "bind the corresponding preheader array"]
     pub const fn rx_preheader(self) -> Ring {
         self.rx_preheader
     }
 
     /// EDMA TXDESC secondary array, one entry per REO primary.
-    #[must_use]
+    #[must_use = "bind the corresponding secondary array"]
     pub const fn tx_secondary(self) -> Ring {
         self.tx_secondary
     }
@@ -473,7 +473,7 @@ pub enum WlanRing {
 
 impl WlanRing {
     /// Physical hardware ring ID and original pointer table index.
-    #[must_use]
+    #[must_use = "address the original hardware ring"]
     pub const fn id(self) -> u8 {
         match self {
             Self::Reo => REO_TO_PPE_ID,
@@ -807,7 +807,7 @@ impl AstPeer {
     /// Revalidate at the actual register update after route drainage.
     /// The original registry and upper policy exclusion must remain
     /// held through the register write; a previous validation is stale.
-    #[must_use]
+    #[must_use = "revalidate the AST under the original registry authority"]
     pub fn matches(self, registry: &Registry<'_>, port: Port, config: TxConfig) -> bool {
         self.port == port
             && self.config == config
@@ -815,7 +815,7 @@ impl AstPeer {
     }
 
     /// Exact link incarnation for upper authorization checks.
-    #[must_use]
+    #[must_use = "qualify the exact link incarnation"]
     pub const fn link(self) -> LinkId {
         self.link
     }
@@ -886,7 +886,7 @@ pub struct PortSlot(Option<PortState>);
 
 impl PortSlot {
     /// Vacant local VP storage.
-    #[must_use]
+    #[must_use = "initialize the retained VP journal"]
     pub const fn vacant() -> Self {
         Self(None)
     }
@@ -954,7 +954,7 @@ pub enum TxRecord {
 
 /// Result of one bounded original WBM completion service operation.
 #[derive(Debug)]
-#[must_use]
+#[must_use = "consume each terminal record and preserve its packet owner"]
 pub enum TxPoll<T> {
     /// No record available.
     Empty,
@@ -1155,7 +1155,7 @@ pub struct RefillProgress {
 
 impl RefillProgress {
     /// Allocation shortage, distinct from a full ring or cookie pool.
-    #[must_use]
+    #[must_use = "distinguish allocation shortage from ring backpressure"]
     pub const fn shortage(self) -> bool {
         self.published < self.offered
     }
@@ -1231,19 +1231,19 @@ impl<T, S: Storage<TxBuffer<T>>> TxPool<T, S> {
     }
 
     /// Exact prepublished conversion layout and dedicated pool identity.
-    #[must_use]
+    #[must_use = "retain the original dedicated conversion layout"]
     pub const fn binding(&self) -> TxBinding {
         self.binding
     }
 
     /// Exact physical WLAN group owning this dedicated range.
-    #[must_use]
+    #[must_use = "qualify the original group inventory"]
     pub const fn inventory(&self) -> &Inventory {
         &self.group
     }
 
     /// Available original descriptor slots.
-    #[must_use]
+    #[must_use = "bound allocation by the original free slots"]
     pub const fn free(&self) -> usize {
         self.pool.free()
     }
@@ -1405,7 +1405,7 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
     }
 
     /// Remaining capacity in the retained original TX pool.
-    #[must_use]
+    #[must_use = "bound refill by retained TX capacity"]
     pub fn tx_free(&self) -> usize {
         self.tx.as_deref().map_or(0, TxPool::free)
     }
@@ -1580,7 +1580,7 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
     /// Before reopening a peer route, the original authority must
     /// compare this selection with its current registry/upper policy.
     /// A closed, updating, faulted or stale port has no eligible state.
-    #[must_use]
+    #[must_use = "qualify the installed AST selection before enabling a route"]
     pub fn ast_selection(&self, port: Port) -> Option<AstSelection> {
         if self.phase != Phase::Running {
             return None;
@@ -2282,25 +2282,25 @@ pub struct GroupFence {
 
 impl GroupFence {
     /// Original WLAN node owning the issued PPE pool.
-    #[must_use]
+    #[must_use = "qualify the original WLAN boot"]
     pub const fn boot(&self) -> BootIdentity {
         self.boot
     }
 
     /// Original EDMA DMA-domain incarnation.
-    #[must_use]
+    #[must_use = "qualify the original EDMA boot"]
     pub const fn edma(&self) -> BootIdentity {
         self.edma
     }
 
     /// Original dedicated cookie range issued to the fenced node.
-    #[must_use]
+    #[must_use = "return only the original cookie range"]
     pub const fn binding(&self) -> TxBinding {
         self.binding
     }
 
     /// Physical WLAN inventory covered by the retirement.
-    #[must_use]
+    #[must_use = "join the exact physical group inventory"]
     pub const fn inventory(&self) -> &Inventory {
         &self.group
     }
@@ -2319,19 +2319,19 @@ pub struct PpeRxReturn {
 
 impl PpeRxReturn {
     /// Original RX pool origin, not the EDMA polling device.
-    #[must_use]
+    #[must_use = "return the page to its original refill owner"]
     pub const fn origin(&self) -> Origin {
         self.origin
     }
 
     /// The validated cookie in the original WLAN RX pool.
-    #[must_use]
+    #[must_use = "retain the validated original cookie"]
     pub const fn cookie(&self) -> Cookie {
         self.cookie
     }
 
     /// Original EDMA DMA-domain boot.
-    #[must_use]
+    #[must_use = "qualify the original EDMA DMA domain"]
     pub const fn edma_boot(&self) -> BootIdentity {
         self.edma_boot
     }
@@ -2398,7 +2398,7 @@ pub struct RefillEntry {
 
 impl RefillEntry {
     /// Exact host cookie identity for original descriptor ownership.
-    #[must_use]
+    #[must_use = "match the original descriptor owner"]
     pub const fn identity(self) -> Identity {
         self.identity
     }
@@ -2406,7 +2406,7 @@ impl RefillEntry {
     /// Encode the 16-byte EDMA RXFILL descriptor: 32-bit data DMA
     /// address, buffer length in the upper half of word 1, raw cookie
     /// in opaque low word and zero opaque high word.
-    #[must_use]
+    #[must_use = "publish the exact complete refill descriptor"]
     pub const fn words(self) -> [u32; 4] {
         [
             self.address,

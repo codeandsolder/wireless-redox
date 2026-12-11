@@ -7,7 +7,7 @@ use wireless_ath12k::{
     cookie_pool::{self, Layout},
     ppe_direct_switch::{
         AstPeer, AstProgress, AstSelection, DrainMode, Error, InitialIndices, OperationError,
-        Owner, Phase, Port, PortSlot, PpeToTcl, Profile, RefillEntry, Ring, Rings, RouteMode,
+        Owner, Phase, PortSlot, PpeToTcl, Profile, RefillEntry, Ring, Rings, RouteMode,
         RouteRequest, TxBinding, TxBuffer, TxPoll, VP_COUNT,
     },
     srng_hw::DmaRegion,

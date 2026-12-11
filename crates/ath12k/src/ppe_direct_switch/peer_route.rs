@@ -31,6 +31,7 @@ pub struct RouteParameters {
 }
 
 /// Borrowed original port state, excluding slot reuse and AST changes.
+///
 /// Closing permits admit only the ordinary-path command. Neither kind
 /// substitutes for the upper Linux routing or physical fence authority.
 #[derive(Clone, Copy, Debug)]
@@ -48,7 +49,7 @@ impl<'a> RoutePort<'a> {
     }
 
     /// Exact local/external virtual-port incarnation.
-    #[must_use]
+    #[must_use = "retain the exact local and external port incarnation"]
     pub const fn port(self) -> Port {
         self.state.port
     }

@@ -118,7 +118,7 @@ impl DeviceLayout {
     }
 
     /// Whether this local allocation index is reserved for PPE TX.
-    #[must_use]
+    #[must_use = "keep the dedicated PPE conversion range separate from ordinary allocations"]
     pub const fn is_ppe_tx(self, index: u16) -> bool {
         let Some(ppe) = self.ppe_tx else {
             return false;

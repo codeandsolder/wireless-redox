@@ -266,13 +266,13 @@ pub struct PpeReaped<T> {
 
 impl<T> PpeReaped<T> {
     /// Original allocation identity, not the EDMA polling device.
-    #[must_use]
+    #[must_use = "validate the original allocation identity"]
     pub const fn identity(&self) -> Identity {
         self.identity
     }
 
     /// The original WLAN refill owner, including a partner radio.
-    #[must_use]
+    #[must_use = "return the page to its original WLAN refill owner"]
     pub const fn origin(&self) -> Origin {
         self.completion.origin()
     }

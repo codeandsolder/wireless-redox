@@ -56,7 +56,7 @@ pub struct Slot(Option<Entry>);
 
 impl Slot {
     /// Vacant register journal.
-    #[must_use]
+    #[must_use = "initialize the retained register journal"]
     pub const fn vacant() -> Self {
         Self(None)
     }
@@ -107,7 +107,7 @@ fn checked_index<E>(slots: &[Slot], port: Port) -> Result<usize, Error<E>> {
 }
 
 /// All register restoration obligations have been joined.
-#[must_use]
+#[must_use = "verify all register restoration obligations have been joined"]
 pub fn empty(slots: &[Slot]) -> bool {
     slots.iter().all(|slot| slot.0.is_none())
 }

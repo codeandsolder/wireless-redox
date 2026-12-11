@@ -439,7 +439,7 @@ impl<B: DestinationIo> Destination<B> {
 
     /// Current published host tail in physical DWORD units. Useful for
     /// verifying an ordered doorbell publication without a second cursor.
-    #[must_use]
+    #[must_use = "verify ordered release publication against the original cursor"]
     pub const fn released_offset(&self) -> u32 {
         self.geometry.offset(self.released)
     }
