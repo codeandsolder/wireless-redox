@@ -99,6 +99,8 @@ pub mod tag {
     pub const FES_END: u16 = 185;
     /// Upstream PPDU start with coexistence grant.
     pub const PPDU_START: u16 = 237;
+    /// Embedded packet buffer reference, not metadata-only evidence.
+    pub const PACKET_REFERENCE: u16 = 442;
 }
 
 /// One original little-endian 64-bit TX monitor TLV.
@@ -163,6 +165,7 @@ impl<'a> Tlv<'a> {
             tag::FES_START => Record::Start(Start(exact(self)?)),
             tag::PPDU_START => Record::Ppdu(Ppdu(exact(self)?)),
             tag::FES_END => Record::End(End(exact(self)?)),
+            tag::PACKET_REFERENCE => Record::Packet(PacketReference(exact(self)?)),
             _ => Record::Other(self),
         })
     }
@@ -181,6 +184,9 @@ pub enum Record<'a> {
     Phy(Phy<'a>),
     /// Terminal FES status; schedule identity is provided by its DMA owner.
     End(End<'a>),
+    /// An unexpected packet-buffer reference in metadata-only capture.
+    /// The original owner must account for it; it cannot be ignored.
+    Packet(PacketReference<'a>),
     /// Other original TLV, with no invented interpretation.
     Other(Tlv<'a>),
 }
@@ -453,6 +459,57 @@ impl<'a> Phy<'a> {
     #[must_use]
     pub const fn measurement_latch(self) -> bool {
         self.0[7] & 2 != 0
+    }
+}
+
+/// Original full-width MON_BUFFER_ADDR record. A reference is not
+/// authority to release or access a packet; the actual TX-monitor DMA
+/// owner must resolve its original cookie and mapped extent.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PacketReference<'a>(&'a [u8; 16]);
+
+impl<'a> PacketReference<'a> {
+    /// Entire original reference, including reserved and padding bits.
+    #[must_use = "retain the original packet reference for diagnosis"]
+    pub const fn raw(self) -> &'a [u8; 16] {
+        self.0
+    }
+
+    /// The original full-width cookie, never a dereferenceable address.
+    #[must_use = "resolve the original TX monitor buffer owner"]
+    pub const fn cookie(self) -> u64 {
+        u64::from_le_bytes([
+            self.0[0], self.0[1], self.0[2], self.0[3], self.0[4], self.0[5], self.0[6], self.0[7],
+        ])
+    }
+
+    /// Hardware DMA length in bytes (12-bit field stores length minus one).
+    /// Still requires validation against the original mapped buffer extent.
+    #[must_use = "validate the reported length against the original mapping"]
+    pub const fn dma_bytes(self) -> u16 {
+        u16::from_le_bytes([self.0[8], self.0[9] & 15]) + 1
+    }
+
+    /// More packet bytes follow in a separate buffer.
+    #[must_use = "do not mistake an incomplete packet for a complete one"]
+    pub const fn continuation(self) -> bool {
+        self.0[10] & 1 != 0
+    }
+
+    /// Hardware marked this reference as part of a truncated MPDU.
+    #[must_use = "retain the original truncation indication"]
+    pub const fn truncated(self) -> bool {
+        self.0[10] & 2 != 0
+    }
+
+    /// Reserved or alignment padding bits are nonzero. Retain the raw
+    /// cookie for diagnosis, but do not grant any buffer-access authority.
+    #[must_use = "reject malformed packet metadata without losing the cookie"]
+    pub const fn has_reserved_bits(self) -> bool {
+        self.0[9] & 0xf0 != 0
+            || self.0[10] & 0xfc != 0
+            || self.0[11] != 0
+            || u32::from_le_bytes([self.0[12], self.0[13], self.0[14], self.0[15]]) != 0
     }
 }
 

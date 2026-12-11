@@ -285,3 +285,46 @@ fn destination_never_aliases_response_and_schedule_or_drops_and_cookies() {
         }
     );
 }
+
+#[test]
+fn unexpected_packet_references_retain_full_cookie_and_exact_dma_length() -> Result<(), Error> {
+    let mut packet = [0; 16];
+    packet[..8].copy_from_slice(&0xfedc_ba98_7654_3210_u64.to_le_bytes());
+    for (length, flags, expected, continuation, truncated) in [
+        (0_u16, 0, 1, false, false),
+        (2047, 1, 2048, true, false),
+        (4095, 2, 4096, false, true),
+        (4095, 3, 4096, true, true),
+    ] {
+        packet[8..10].copy_from_slice(&length.to_le_bytes());
+        packet[10] = flags;
+        let bytes = wire(442, &packet);
+        let (tlv, rest) = Tlv::split(&bytes)?;
+        assert_eq!(rest, []);
+        let Record::Packet(reference) = tlv.decode()? else {
+            return Err(Error::Length(442));
+        };
+        assert_eq!(reference.raw(), &packet);
+        assert_eq!(reference.cookie(), 0xfedc_ba98_7654_3210);
+        assert_eq!(reference.dma_bytes(), expected);
+        assert_eq!(reference.continuation(), continuation);
+        assert_eq!(reference.truncated(), truncated);
+        assert!(!reference.has_reserved_bits());
+    }
+    for (index, bit) in [(9, 0x10), (10, 4), (11, 1), (12, 1), (15, 0x80)] {
+        let mut malformed = packet;
+        malformed[index] |= bit;
+        let bytes = wire(442, &malformed);
+        let Record::Packet(reference) = Tlv::split(&bytes)?.0.decode()? else {
+            return Err(Error::Length(442));
+        };
+        assert!(reference.has_reserved_bits());
+        assert_eq!(reference.cookie(), 0xfedc_ba98_7654_3210);
+        assert_eq!(reference.dma_bytes(), 4096);
+    }
+    for len in [8, 12, 15, 17] {
+        let bytes = wire(442, &vec![0; len]);
+        assert_eq!(Tlv::split(&bytes)?.0.decode(), Err(Error::Length(442)));
+    }
+    Ok(())
+}
