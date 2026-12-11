@@ -12,7 +12,7 @@ pub(crate) mod calibration_cache;
 
 use core::{
     num::NonZeroU16,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use kernel::{
     alloc::KVBox,
@@ -184,6 +184,7 @@ struct Shared<P: Protocol> {
     peers: super::peer_group::Group,
     group_admission: Arc<wireless_ath12k::platform_lifecycle::Admission>,
     closed: AtomicBool,
+    boot_evidence_serial: AtomicU64,
     #[pin]
     ingress: Lock<Ingress<KVBox<transport::TransportSlot>>, IrqSave>,
     #[pin]
@@ -264,6 +265,7 @@ impl<P: Protocol> Controller<P> {
                 peers: peers.clone(),
                 group_admission,
                 closed: AtomicBool::new(false),
+                boot_evidence_serial: AtomicU64::new(0),
                 wake <- Lock::new(None, kernel::c_str!("ath12k-htc-start-wake"), kernel::static_lock_class!()),
                 monitor_wake <- Lock::new(MonitorWake { serial: 0, worker: None },
                     kernel::c_str!("ath12k-htc-monitor-wake"), kernel::static_lock_class!()),
