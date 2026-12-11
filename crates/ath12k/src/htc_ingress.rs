@@ -237,6 +237,16 @@ pub enum Event {
         /// Transmit pipe to poll for HTC delivery.
         poll_tx_pipe: Option<u8>,
     },
+    /// Original optional PPDU telemetry; the profile and peer occurrence
+    /// must still be resolved by the original protocol owner.
+    Ppdu {
+        /// Exact original message extent within the returned packet.
+        payload: Extent,
+        /// Checked report header or diagnostic framing failure.
+        header: Result<crate::ppdu_telemetry::Header, crate::ppdu_telemetry::Error>,
+        /// Transmit pipe to poll when delivered through HTC.
+        poll_tx_pipe: Option<u8>,
+    },
     /// Raw HTT payload extent within the returned packet.
     RawHtt(Extent),
     /// Frame consumed without further protocol dispatch.
@@ -335,6 +345,11 @@ impl Event {
                 mapping,
                 poll_tx_pipe,
             } => Self::sawf_dynamic_event(link, mapping, poll_tx_pipe),
+            Inbound::Ppdu {
+                bytes,
+                header,
+                poll_tx_pipe,
+            } => Self::from_ppdu(bytes, header, poll_tx_pipe),
             Inbound::RawHtt(payload) => Self::RawHtt(Extent::new(0, payload.len())),
             Inbound::Control(control) => Self::from_control(control),
             Inbound::Discard => Self::Discard,
@@ -419,6 +434,20 @@ impl Event {
     const fn echo_event(receipt: Option<crate::wmi_echo::Receipt>, poll_tx_pipe: u8) -> Self {
         Self::Echo {
             receipt,
+            poll_tx_pipe,
+        }
+    }
+
+    // Native CE5 carries the HTT payload directly; the negotiated HTC
+    // service carries the same report behind its original 8-byte header.
+    const fn from_ppdu(
+        bytes: &[u8],
+        header: Result<crate::ppdu_telemetry::Header, crate::ppdu_telemetry::Error>,
+        poll_tx_pipe: Option<u8>,
+    ) -> Self {
+        Self::Ppdu {
+            payload: Extent::new(if poll_tx_pipe.is_some() { 8 } else { 0 }, bytes.len()),
+            header,
             poll_tx_pipe,
         }
     }
