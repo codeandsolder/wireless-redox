@@ -782,9 +782,7 @@ impl<S: DerefMut<Target = [PeerSlot]>> Table<S> {
     /// Wrong owner/consumer or no outstanding publication.
     pub fn retire_tx(&mut self, receipt: TxReceipt) -> Result<(), TxRetirementError> {
         let selection = receipt.selection;
-        let result = if selection.owner != self.identity {
-            Err(Error::Identity)
-        } else {
+        let result = if selection.owner == self.identity {
             self.slots
                 .get_mut(selection.slot)
                 .and_then(|slot| slot.0.as_mut())
@@ -797,6 +795,8 @@ impl<S: DerefMut<Target = [PeerSlot]>> Table<S> {
                     *count = count.checked_sub(1).ok_or(Error::Identity)?;
                     Ok(())
                 })
+        } else {
+            Err(Error::Identity)
         };
         result.map_err(|reason| TxRetirementError { reason, receipt })
     }
