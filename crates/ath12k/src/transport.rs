@@ -10,7 +10,7 @@
 mod ppe_route;
 
 use crate::{
-    dp_lmac,
+    broadcast_ttlm, dp_lmac,
     htc::{self, ConnectRequest, ConnectResponse, Endpoint, Header, Ready, Service, Trailer},
     htt, key_program, mgmt_tx, peer,
     qmi_wlan::{Configuration, Route, RouteError},
@@ -77,6 +77,8 @@ pub enum Error {
     SpatialReuse(sr_control::Error),
     /// Original SMPS control authorization or ownership was rejected.
     Smps(smps::Error),
+    /// Original AP broadcast mapping reservation or publication failed.
+    BroadcastTtlm(broadcast_ttlm::Error),
     /// Experimental manual UL trigger ownership or authorization failed.
     UlOfdma(ul_ofdma::Error),
     /// The operation requires the shared group peer registry.
@@ -638,6 +640,11 @@ enum Purpose {
     Peer(peer::Ticket),
     PpeRoute(ControlTicket),
     PeerLinkPriority(ControlTicket),
+    BroadcastTtlm {
+        target: VifTarget,
+        serial: NonZeroU64,
+        vdev_revision: u64,
+    },
     UlOfdma(NonZeroU64),
     TwtRadio(ControlTicket),
     TwtDialog(ControlTicket),
@@ -702,6 +709,16 @@ impl Reservation {
                 management_drain: true,
                 ..
             } => Some(ticket.target()),
+            _ => None,
+        }
+    }
+
+    pub(crate) const fn broadcast_ttlm_ticket(&self) -> Option<ControlTicket> {
+        match self.purpose {
+            Purpose::BroadcastTtlm { serial, .. } => Some(ControlTicket {
+                boot: self.boot,
+                serial,
+            }),
             _ => None,
         }
     }
@@ -830,6 +847,13 @@ pub enum Inbound<'a> {
     ManagementTx {
         /// Exact firmware completion.
         completion: mgmt_tx::Completion,
+        /// Transmit pipe to poll after dispatch.
+        poll_tx_pipe: u8,
+    },
+    /// Original AP broadcast mapping timer observation, not a command ACK.
+    BroadcastTtlm {
+        /// Exact original AP incarnation and decoded report.
+        report: broadcast_ttlm::RoutedReport,
         /// Transmit pipe to poll after dispatch.
         poll_tx_pipe: u8,
     },
@@ -3718,6 +3742,160 @@ impl Transport {
         Ok(())
     }
 
+    fn broadcast_ttlm_route(
+        &self,
+        target: VifTarget,
+    ) -> Result<(Endpoint, broadcast_ttlm::RouteIdentity), Error> {
+        let ready = self.runtime_radio()?;
+        if ready.radio() != target.radio {
+            return Err(Error::WrongRadioPlan);
+        }
+        let vdev = u8::try_from(target.vdev)
+            .map_err(|_| Error::BroadcastTtlm(broadcast_ttlm::Error::Identity))?;
+        let (original, revision, mld, bssid) =
+            self.vdevs.broadcast_ttlm_target(ready.radio(), vdev)?;
+        if original != target || self.vdevs.state(target)?.busy {
+            return Err(Error::BroadcastTtlm(broadcast_ttlm::Error::Identity));
+        }
+        if !self.regulatory_programmed() {
+            return Err(regulatory::Error::NotProgrammed.into());
+        }
+        let hardware = u8::try_from(ready.plan().radio().hw_link())
+            .map_err(|_| Error::BroadcastTtlm(broadcast_ttlm::Error::Identity))?;
+        Ok((
+            ready.plan().endpoint(),
+            broadcast_ttlm::RouteIdentity {
+                vif: original,
+                vdev_revision: revision,
+                mld,
+                bssid,
+                hardware,
+            },
+        ))
+    }
+
+    /// Resolve the original live MLD AP from committed WMI and radio state.
+    ///
+    /// # Errors
+    /// Invalid or stale AP identity, unacknowledged radio or revoked RF.
+    pub fn broadcast_ttlm_identity(
+        &self,
+        target: VifTarget,
+    ) -> Result<broadcast_ttlm::RouteIdentity, Error> {
+        self.broadcast_ttlm_route(target).map(|(_, route)| route)
+    }
+
+    /// Arm one original AP route at the actual transport ingress sequence.
+    /// The group AP owner must arm every original radio while retaining
+    /// the fixed topology and original producer/ingress serialization.
+    /// An ingress stamp is not a hardware event-stream fence.
+    ///
+    /// # Errors
+    /// Invalid AP or stale, duplicate or unrepresentable reservation.
+    pub fn arm_broadcast_ttlm(
+        &mut self,
+        slot: &mut broadcast_ttlm::Slot,
+        ticket: broadcast_ttlm::Ticket,
+        target: VifTarget,
+    ) -> Result<(), Error> {
+        let identity = self.broadcast_ttlm_identity(target)?;
+        slot.arm_route(ticket, identity, self.next_ticket()?)
+            .map_err(Error::BroadcastTtlm)
+    }
+
+    /// Sample the original acknowledged AP route and current ingress floor.
+    /// Hold group ingress serialization across every partner sample and the
+    /// source CE doorbell; this snapshot alone is not a firmware event fence.
+    /// # Errors
+    /// Stale or foreign AP, revoked radio or unarmed ingress sequence.
+    pub fn broadcast_ttlm_floor(
+        &self,
+        target: VifTarget,
+    ) -> Result<broadcast_ttlm::RouteFloor, Error> {
+        Ok(broadcast_ttlm::RouteFloor {
+            identity: self.broadcast_ttlm_identity(target)?,
+            stamp: ControlTicket {
+                boot: self.boot,
+                serial: NonZeroU64::new(self.serial).ok_or(Error::ControlState)?,
+            },
+        })
+    }
+
+    /// Reserve the original AP mapping command on the acknowledged WMI route.
+    /// The caller retains independent firmware-schema, clock, topology and
+    /// RF admission evidence. The reservation cannot use generic publication.
+    ///
+    /// # Errors
+    /// Invalid or duplicate slot, stale AP, revoked RF or insufficient credits.
+    pub fn prepare_broadcast_ttlm(
+        &mut self,
+        slot: &mut broadcast_ttlm::Slot,
+        ticket: broadcast_ttlm::Ticket,
+        payload: &[u8],
+        proof: &broadcast_ttlm::QualifiedBeacons<'_>,
+    ) -> Result<Reservation, Error> {
+        let (endpoint, revision) = self.broadcast_ttlm_route(ticket.target())?;
+        slot.validate_transport_reservation(ticket, payload, revision, proof)
+            .map_err(Error::BroadcastTtlm)?;
+        let owner = self.next_ticket()?;
+        let mut reservation = self.reserve(endpoint, payload.len())?;
+        reservation.purpose = Purpose::BroadcastTtlm {
+            target: ticket.target(),
+            serial: owner.serial,
+            vdev_revision: self.vdev_revision,
+        };
+        slot.reserve_transport(owner);
+        Ok(reservation)
+    }
+
+    /// Cancel the exact unpublished mapping send, restoring its credits and
+    /// releasing its slot reservation. This is not a firmware event fence.
+    ///
+    /// # Errors
+    /// Wrong slot or transport; the original token is returned on failure.
+    pub fn cancel_broadcast_ttlm(
+        &mut self,
+        slot: &mut broadcast_ttlm::Slot,
+        reservation: Reservation,
+    ) -> Result<(), RetirementError> {
+        if !reservation
+            .broadcast_ttlm_ticket()
+            .is_some_and(|ticket| slot.owns_transport(ticket))
+        {
+            return Err(RetirementError {
+                reason: Error::InvalidReservation,
+                reservation,
+            });
+        }
+        self.retire(reservation, Retirement::Cancelled, None)?;
+        slot.cancel_transport();
+        Ok(())
+    }
+
+    fn validate_broadcast_ttlm_publication(
+        &self,
+        target: VifTarget,
+        vdev_revision: u64,
+        endpoint: Endpoint,
+    ) -> Result<(), Error> {
+        if vdev_revision != self.vdev_revision || self.broadcast_ttlm_route(target)?.0 != endpoint {
+            return Err(Error::BroadcastTtlm(broadcast_ttlm::Error::Identity));
+        }
+        Ok(())
+    }
+
+    fn validate_twt_dependencies(&self, purpose: Purpose) -> Result<(), Error> {
+        match purpose {
+            Purpose::Vdev { ticket, .. } if Self::twt_disrupts_vif(ticket.operation()) => {
+                self.check_twt_vif_drain(ticket.target())
+            }
+            Purpose::Peer(ticket) if ticket.operation() != peer::Operation::Create => {
+                self.check_twt_peer_drain(ticket.link())
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn validate_dependencies(
         &self,
         reservation: &Reservation,
@@ -3725,15 +3903,7 @@ impl Transport {
         publish: bool,
     ) -> Result<Option<wmi_key::Ticket>, Error> {
         if publish {
-            match reservation.purpose {
-                Purpose::Vdev { ticket, .. } if Self::twt_disrupts_vif(ticket.operation()) => {
-                    self.check_twt_vif_drain(ticket.target())?;
-                }
-                Purpose::Peer(ticket) if ticket.operation() != peer::Operation::Create => {
-                    self.check_twt_peer_drain(ticket.link())?;
-                }
-                _ => {}
-            }
+            self.validate_twt_dependencies(reservation.purpose)?;
         }
         match reservation.purpose {
             Purpose::PpeRoute(ticket) => self
@@ -3743,6 +3913,17 @@ impl Transport {
                 self.validate_peer_priority(ticket, peers, publish)?;
                 Ok(None)
             }
+            Purpose::BroadcastTtlm {
+                target,
+                vdev_revision,
+                ..
+            } if publish => self
+                .validate_broadcast_ttlm_publication(
+                    target,
+                    vdev_revision,
+                    reservation.header.endpoint,
+                )
+                .map(|()| None),
             Purpose::UlOfdma(generation) => self
                 .ul_ofdma
                 .check_armed(generation)
@@ -4059,7 +4240,8 @@ impl Transport {
         if binding.service.credit_flow()
             && payload.first_chunk::<4>().is_some_and(|header| {
                 let id = wmi::Header::from_wire(*header).id;
-                wmi_vdev::is_command(id)
+                id.get() == broadcast_ttlm::COMMAND
+                    || wmi_vdev::is_command(id)
                     || wmi_peer::is_command(id)
                     || id.get() == crate::ppe_direct_switch::PEER_ROUTE_COMMAND
                     || wmi_regulatory::is_command(id)
@@ -4184,6 +4366,7 @@ impl Transport {
                 | Purpose::Peer(_)
                 | Purpose::PpeRoute(_)
                 | Purpose::PeerLinkPriority(_)
+                | Purpose::BroadcastTtlm { .. }
                 | Purpose::UlOfdma(_)
                 | Purpose::TwtRadio(_)
                 | Purpose::TwtDialog(_)
@@ -4299,6 +4482,7 @@ impl Transport {
                 | Purpose::Peer(_)
                 | Purpose::PpeRoute(_)
                 | Purpose::PeerLinkPriority(_)
+                | Purpose::BroadcastTtlm { .. }
                 | Purpose::UlOfdma(_)
                 | Purpose::TwtRadio(_)
                 | Purpose::TwtDialog(_)
@@ -4618,6 +4802,7 @@ impl Transport {
     ) -> Result<(), RetirementError> {
         if self.exclusive_command_active()
             || reservation.management_identity().is_some()
+            || reservation.broadcast_ttlm_ticket().is_some()
             || reservation.ul_ofdma_generation().is_some()
             || matches!(
                 reservation.purpose,
@@ -4642,6 +4827,12 @@ impl Transport {
         reservation: Reservation,
         peers: Option<&mut peer::Registry<'_>>,
     ) -> Result<Option<wmi_key::Receipt>, RetirementError> {
+        if reservation.broadcast_ttlm_ticket().is_some() {
+            return Err(RetirementError {
+                reason: Error::InvalidReservation,
+                reservation,
+            });
+        }
         self.retire(reservation, Retirement::Cancelled, peers)
     }
 
@@ -4750,6 +4941,9 @@ impl Transport {
                     wmi::MessageId::SCAN => return self.accept_scan(endpoint, binding, frame),
                     wmi::MessageId::INSTALL_KEY_COMPLETE => {
                         return self.accept_key(endpoint, binding, frame);
+                    }
+                    id if id.get() == broadcast_ttlm::EVENT => {
+                        return self.accept_broadcast_ttlm(endpoint, binding, frame);
                     }
                     id if twt_dialog::is_event(id) => {
                         return self.accept_twt(endpoint, binding, frame);
@@ -5091,6 +5285,30 @@ impl Transport {
             self.lane = Lane::Faulted;
         }
         result
+    }
+
+    fn accept_broadcast_ttlm<'a>(
+        &mut self,
+        endpoint: Endpoint,
+        binding: Binding,
+        frame: htc::Frame<'a>,
+    ) -> Result<Inbound<'a>, Error> {
+        self.apply_credits(frame.trailer)?;
+        let ready = self.runtime_radio()?;
+        if endpoint != ready.plan().endpoint() {
+            return Err(Error::InvalidService);
+        }
+        let message = wmi::Message::parse(frame.payload)
+            .map_err(|_| Error::BroadcastTtlm(broadcast_ttlm::Error::Wire))?;
+        let report = broadcast_ttlm::Report::parse(message).map_err(Error::BroadcastTtlm)?;
+        let (target, revision, _, _) = self
+            .vdevs
+            .broadcast_ttlm_target(ready.radio(), report.vdev)?;
+        let stamp = self.next_ticket()?;
+        Ok(Inbound::BroadcastTtlm {
+            report: broadcast_ttlm::RoutedReport::new(target, report, stamp, revision),
+            poll_tx_pipe: binding.tx_pipe,
+        })
     }
 
     fn accept_twt<'a>(

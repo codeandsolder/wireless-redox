@@ -75,30 +75,70 @@ mod ppe_codegen {
     static POLL: fn(&mut Runtime, &mut Service<'_>, NonZeroUsize) -> Result<Poll> = Runtime::poll;
 }
 
+// Instantiate the borrowed original AP TTLM template boundary.
+mod broadcast_ttlm_codegen {
+    use super::{
+        ap_control::TemplateBytes, ath12k_production::broadcast_ttlm as native, data_vdev,
+    };
+    use wireless_ath12k::broadcast_ttlm::{BeaconView, Error, QualifiedBeacons, Slot, Ticket};
+    use wireless_cfg80211::runtime::ap::Binding;
+    use wireless_mac80211::ap::lifecycle::{ApLink, Ticket as ApTicket};
+
+    #[used]
+    static STAGED: for<'a> fn(
+        Binding,
+        data_vdev::Binding,
+        &'a ApLink<(), TemplateBytes>,
+        ApTicket,
+    ) -> Result<BeaconView<'a>, Error> = native::staged_beacon::<()>;
+
+    #[used]
+    static QUALIFY: for<'a> fn(
+        &Slot,
+        Ticket,
+        &'a [BeaconView<'a>],
+    ) -> Result<QualifiedBeacons<'a>, Error> = Slot::qualify_beacons;
+}
+
 // Instantiate the native passive PMLO receive and allocation paths.
 mod pmlo_codegen {
     use super::{ath12k_production::pmlo_telemetry as native, streaming::CpuPacket};
     use core::num::NonZeroU64;
     use kernel::prelude::*;
     use wireless_ath12k::{
-        diagnostic_catalog::LoadedImage, htc_ingress::Event,
+        diagnostic_catalog::LoadedImage,
+        htc_ingress::Event,
         pmlo_telemetry::collector::{Error as CaptureError, Progress},
         transport::{BootIdentity, RadioReady},
     };
     use wireless_mac80211::telemetry::{Clock, Scope, Stamp};
 
     #[used]
-    static ALLOCATE: fn(&RadioReady, &LoadedImage, Scope, Clock, NonZeroU64, usize) -> Result<native::Collector> = native::allocate;
+    static ALLOCATE: fn(
+        &RadioReady,
+        &LoadedImage,
+        Scope,
+        Clock,
+        NonZeroU64,
+        usize,
+    ) -> Result<native::Collector> = native::allocate;
 
     #[used]
-    static CAPTURE: fn(&mut native::Collector, BootIdentity, Event, &CpuPacket, Stamp)
-        -> core::result::Result<Progress, CaptureError> = native::capture;
+    static CAPTURE: fn(
+        &mut native::Collector,
+        BootIdentity,
+        Event,
+        &CpuPacket,
+        Stamp,
+    ) -> core::result::Result<Progress, CaptureError> = native::capture;
 
     #[used]
-    static POP: fn(&mut native::Collector) -> Option<wireless_mac80211::telemetry::Record> = native::Collector::pop;
+    static POP: fn(&mut native::Collector) -> Option<wireless_mac80211::telemetry::Record> =
+        native::Collector::pop;
 
     #[used]
-    static SNAPSHOT: fn(&native::Collector) -> wireless_mac80211::telemetry::Export = native::Collector::snapshot;
+    static SNAPSHOT: fn(&native::Collector) -> wireless_mac80211::telemetry::Export =
+        native::Collector::snapshot;
 }
 
 // Instantiate the optional MU-EDCA adapter against the original CE, AP
@@ -199,7 +239,6 @@ mod mu_edca_codegen {
         native::Failure::Feedback(error) => kernel::pr_err!("MU-EDCA feedback: {:?}\n", error),
         native::Failure::Ap(error) => kernel::pr_err!("MU-EDCA AP: {:?}\n", error),
     };
-
 }
 
 #[allow(dead_code, reason = "compile-only shared kernel crypto qualification")]
@@ -996,7 +1035,9 @@ mod startup_codegen {
     > = Group::start_once;
     type Owner = hif_start::Owner<ProbeProtocol>;
     type Controller = htc::Controller<ProbeProtocol>;
-    type TwtDialogs = wireless_ath12k::twt_dialog::owner::Dialogs<[wireless_ath12k::twt_dialog::owner::DialogSlot; 2]>;
+    type TwtDialogs = wireless_ath12k::twt_dialog::owner::Dialogs<
+        [wireless_ath12k::twt_dialog::owner::DialogSlot; 2],
+    >;
     type TwtAuthority = wireless_mac80211::twt::Authority<[wireless_mac80211::twt::Slot; 2]>;
     #[used]
     static TWT_DIALOG_RESERVE: fn(
@@ -1016,22 +1057,22 @@ mod startup_codegen {
         &mut TwtDialogs,
         &mut TwtAuthority,
         &wireless_ath12k::twt_dialog::owner::Submission,
-    ) -> core::result::Result<(), wireless_ath12k::twt_dialog::Error> =
-        TwtDialogs::cancel;
+    )
+        -> core::result::Result<(), wireless_ath12k::twt_dialog::Error> = TwtDialogs::cancel;
     #[used]
     static TWT_DIALOG_TIMEOUT: fn(
         &TwtDialogs,
         &mut TwtAuthority,
         &wireless_ath12k::twt_dialog::owner::Submission,
-    ) -> core::result::Result<(), wireless_ath12k::twt_dialog::Error> =
-        TwtDialogs::timeout;
+    )
+        -> core::result::Result<(), wireless_ath12k::twt_dialog::Error> = TwtDialogs::timeout;
     #[used]
     static TWT_DIALOG_FENCE: fn(
         &mut TwtDialogs,
         &mut TwtAuthority,
         &wireless_ath12k::platform_lifecycle::DevicesDrained<'_>,
-    ) -> core::result::Result<(), wireless_ath12k::twt_dialog::Error> =
-        TwtDialogs::retire_fenced;
+    )
+        -> core::result::Result<(), wireless_ath12k::twt_dialog::Error> = TwtDialogs::retire_fenced;
     #[used]
     static PEER_PRIORITY_PREPARE: fn(
         &Controller,
@@ -1048,16 +1089,14 @@ mod startup_codegen {
         &[&Controller],
         &[wireless_ath12k::peer::LinkId],
         wireless_ath12k::peer_link_priority::Publication<'_>,
-    ) -> core::result::Result<bool, htc::PublishError> =
-        Controller::publish_peer_link_priority;
+    ) -> core::result::Result<bool, htc::PublishError> = Controller::publish_peer_link_priority;
     #[used]
     static TWT_DIALOG_PREPARE: fn(
         &Controller,
         &TwtDialogs,
         &TwtAuthority,
         &wireless_ath12k::twt_dialog::owner::Submission,
-    ) -> core::result::Result<htc::Pending, htc::PrepareError> =
-        Controller::prepare_twt_dialog;
+    ) -> core::result::Result<htc::Pending, htc::PrepareError> = Controller::prepare_twt_dialog;
     #[used]
     static TWT_DIALOG_PUBLISH: fn(
         &Controller,
@@ -1065,8 +1104,7 @@ mod startup_codegen {
         &mut htc::Pending,
         &mut TwtDialogs,
         &TwtAuthority,
-    ) -> core::result::Result<bool, htc::PublishError> =
-        Controller::publish_twt_dialog;
+    ) -> core::result::Result<bool, htc::PublishError> = Controller::publish_twt_dialog;
     #[used]
     static TWT_DIALOG_COMPLETE: fn(
         &Controller,
@@ -1074,25 +1112,24 @@ mod startup_codegen {
         &mut TwtAuthority,
         wireless_ath12k::twt_dialog::owner::Observation,
         wireless_mac80211::twt::Completion,
-    ) -> core::result::Result<(), htc_ingress::Error> =
-        Controller::complete_twt_dialog;
+    ) -> core::result::Result<(), htc_ingress::Error> = Controller::complete_twt_dialog;
     #[used]
     static TWT_RADIO_PREPARE: fn(
         &Controller,
         wireless_ath12k::twt_dialog::RadioCommand,
-    ) -> core::result::Result<htc::Pending, htc::PrepareError> =
-        Controller::prepare_twt_radio;
+    ) -> core::result::Result<htc::Pending, htc::PrepareError> = Controller::prepare_twt_radio;
     #[used]
     static TWT_RADIO_PHASE: fn(
         &Controller,
-    ) -> core::result::Result<wireless_ath12k::transport::TwtRadioPhase, htc_ingress::Error> =
-        Controller::twt_radio_phase;
+    ) -> core::result::Result<
+        wireless_ath12k::transport::TwtRadioPhase,
+        htc_ingress::Error,
+    > = Controller::twt_radio_phase;
     #[used]
     static TWT_RADIO_TIMEOUT: fn(
         &Controller,
         wireless_ath12k::transport::ControlTicket,
-    ) -> core::result::Result<bool, htc_ingress::Error> =
-        Controller::twt_radio_timeout;
+    ) -> core::result::Result<bool, htc_ingress::Error> = Controller::twt_radio_timeout;
     // Force actual ARM64 code generation for all three SMPS transport
     // entry points without executing an unqualified radio operation.
     #[used]
@@ -1198,6 +1235,40 @@ mod startup_codegen {
         &Controller,
         wireless_ath12k::wmi_echo::Ticket,
     ) -> core::result::Result<bool, htc_ingress::Error> = Controller::echo_timeout_if_pending;
+    #[used]
+    static BROADCAST_TTLM_ARM: fn(
+        &Controller,
+        &mut wireless_ath12k::broadcast_ttlm::Slot,
+        wireless_ath12k::broadcast_ttlm::Ticket,
+        wireless_ath12k::transport::VifTarget,
+    ) -> core::result::Result<(), htc::PrepareError> = Controller::arm_broadcast_ttlm;
+    #[used]
+    static BROADCAST_TTLM_PREPARE: fn(
+        &Controller,
+        &mut wireless_ath12k::broadcast_ttlm::Slot,
+        wireless_ath12k::broadcast_ttlm::Ticket,
+        &[u8],
+        &wireless_ath12k::broadcast_ttlm::QualifiedBeacons<'_>,
+    ) -> core::result::Result<
+        htc::broadcast_mapping::Pending,
+        htc::PrepareError,
+    > = Controller::prepare_broadcast_ttlm;
+    #[used]
+    static BROADCAST_TTLM_PUBLISH: fn(
+        &Controller,
+        &super::service::Hif<Controller>,
+        &mut htc::broadcast_mapping::Pending,
+        &mut wireless_ath12k::broadcast_ttlm::Slot,
+        &mut wireless_mac80211::tid_link::Authority,
+        htc::broadcast_mapping::Cohort<'_, '_, ProbeProtocol>,
+    ) -> core::result::Result<bool, htc::PublishError> = Controller::publish_broadcast_ttlm;
+    #[used]
+    static BROADCAST_TTLM_CANCEL: fn(
+        &Controller,
+        &mut htc::broadcast_mapping::Pending,
+        &mut wireless_ath12k::broadcast_ttlm::Slot,
+    ) -> core::result::Result<(), htc::PublishError> = Controller::cancel_broadcast_ttlm;
+
     #[used]
     static BEACON_PREPARE: fn(
         &Controller,
@@ -1402,27 +1473,33 @@ static PLATFORM_SEAL: fn(
 // The probe owns no TX monitor DMA rings and must never publish a filter.
 mod tx_monitor_codegen {
     use wireless_ath12k::tx_monitor::{
-        CONFIG_BYTES, Completion, Config, Destination, End, Error, PacketReference,
-        Phy, PowerPair, Ppdu, Record, Reuse, Tlv,
+        CONFIG_BYTES, Completion, Config, Destination, End, Error, PacketReference, Phy, PowerPair,
+        Ppdu, Record, Reuse, Tlv,
     };
 
     #[used]
     static CONFIG: fn(Config) -> Result<[u8; CONFIG_BYTES], Error> = Config::encode;
     #[used]
-    static TLV: for<'a> fn(&'a [u8]) -> Result<(Tlv<'a>, &'a [u8]), Error> = |bytes| Tlv::split(bytes);
+    static TLV: for<'a> fn(&'a [u8]) -> Result<(Tlv<'a>, &'a [u8]), Error> =
+        |bytes| Tlv::split(bytes);
     #[used]
     static DECODE: for<'a> fn(Tlv<'a>) -> Result<Record<'a>, Error> = |tlv| tlv.decode();
     #[used]
     static DESTINATION: fn(Destination) -> Completion = Destination::completion;
     #[used]
-    static TERMINAL: fn(End<'_>) -> (Reuse, PowerPair) =
-        |end| (end.reuse(), end.commanded_power());
+    static TERMINAL: fn(End<'_>) -> (Reuse, PowerPair) = |end| (end.reuse(), end.commanded_power());
     #[used]
     static PROGRAMMED: fn(Phy<'_>) -> PowerPair = |phy| phy.programmed_power();
     #[used]
     static GRANTED: fn(Ppdu<'_>) -> PowerPair = |ppdu| ppdu.granted_power();
     #[used]
-    static PACKET: fn(PacketReference<'_>) -> (u64, u16, bool, bool, bool) =
-        |packet| (packet.cookie(), packet.dma_bytes(), packet.continuation(),
-                  packet.truncated(), packet.has_reserved_bits());
+    static PACKET: fn(PacketReference<'_>) -> (u64, u16, bool, bool, bool) = |packet| {
+        (
+            packet.cookie(),
+            packet.dma_bytes(),
+            packet.continuation(),
+            packet.truncated(),
+            packet.has_reserved_bits(),
+        )
+    };
 }

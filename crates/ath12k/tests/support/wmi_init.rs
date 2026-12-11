@@ -155,6 +155,20 @@ pub fn live_plan(
         .ok_or_else(|| "complete discovery".into())
 }
 
+pub fn live_plan_on(
+    transport: &mut wireless_ath12k::transport::Transport,
+    boot: BootIdentity,
+    endpoint: Endpoint,
+    profile: MemoryProfile,
+    hardware_link: u16,
+) -> Result<Plan, String> {
+    for payload in discovery_events_with_link(hardware_link)? {
+        check(transport.receive(boot, 2, &htc_event(endpoint, &payload)?, None))?;
+    }
+    check(transport.wmi_plan(Chip::Qcn6432, profile, Decap::NativeWifi))?
+        .ok_or_else(|| "complete discovery".into())
+}
+
 pub fn ready(endpoint: Endpoint, status: u32) -> Result<Vec<u8>, String> {
     ready_with_peers(endpoint, status, 137)
 }

@@ -1385,8 +1385,15 @@ fn wmi_init_timeout_faults_exact_published_ticket() -> Result<(), String> {
 }
 
 fn radio_initialized() -> Result<(Transport, Endpoint), String> {
-    let (transport, wmi) = htc_transport(PIPE.boot, HTC_PIPE.pipe)?;
-    radio_initialized_from(transport, wmi)
+    radio_initialized_on(PIPE.boot, 1)
+}
+
+fn radio_initialized_on(
+    boot: BootIdentity,
+    hardware_link: u16,
+) -> Result<(Transport, Endpoint), String> {
+    let (transport, wmi) = htc_transport(boot, HTC_PIPE.pipe)?;
+    radio_initialized_from_on(transport, wmi, boot, hardware_link)
 }
 
 fn radio_initialized_with_ul(manual_ul: bool) -> Result<(Transport, Endpoint), String> {
@@ -1398,7 +1405,24 @@ fn radio_initialized_from(
     transport: Transport,
     wmi: Endpoint,
 ) -> Result<(Transport, Endpoint), String> {
-    radio_initialized_from_with_ul(transport, wmi, false)
+    radio_initialized_from_on(transport, wmi, PIPE.boot, 1)
+}
+
+fn radio_initialized_from_with_ul(
+    transport: Transport,
+    wmi: Endpoint,
+    manual_ul: bool,
+) -> Result<(Transport, Endpoint), String> {
+    radio_initialized_with_services(transport, wmi, PIPE.boot, 1, manual_ul)
+}
+
+fn radio_initialized_from_on(
+    transport: Transport,
+    wmi: Endpoint,
+    boot: BootIdentity,
+    hardware_link: u16,
+) -> Result<(Transport, Endpoint), String> {
+    radio_initialized_with_services(transport, wmi, boot, hardware_link, false)
 }
 
 // A separate fixture, so the ordinary startup does not silently gain
@@ -1433,13 +1457,15 @@ fn discover_manual_ul(
     Ok(())
 }
 
-fn radio_initialized_from_with_ul(
+fn radio_initialized_with_services(
     mut transport: Transport,
     wmi: Endpoint,
+    boot: BootIdentity,
+    hardware_link: u16,
     manual_ul: bool,
 ) -> Result<(Transport, Endpoint), String> {
     let plan = if manual_ul {
-        discover_manual_ul(&mut transport, PIPE.boot, wmi)?;
+        discover_manual_ul(&mut transport, boot, wmi)?;
         check(transport.wmi_plan(
             wireless_ath12k::ce_hw::Chip::Qcn6432,
             wireless_ath12k::wmi_init::MemoryProfile::Low256,
@@ -1447,11 +1473,12 @@ fn radio_initialized_from_with_ul(
         ))?
         .ok_or("manual UL discovery")?
     } else {
-        wmi_fixture::live_plan(
+        wmi_fixture::live_plan_on(
             &mut transport,
-            PIPE.boot,
+            boot,
             wmi,
             wireless_ath12k::wmi_init::MemoryProfile::Low256,
+            hardware_link,
         )?
     };
     radio_initialized_with_plan(transport, wmi, plan)
@@ -1469,7 +1496,7 @@ fn radio_initialized_with_plan(
     let cookies = programmed_cookies(&hardware)?;
     let init = check(transport.prepare_init(&hardware, &idle, &lookup, &cookies))?;
     check(transport.published(init.into_reservation(), None))?;
-    check(transport.receive(PIPE.boot, 2, &wmi_fixture::ready(wmi, 0)?, None))?;
+    check(transport.receive(boot, 2, &wmi_fixture::ready(wmi, 0)?, None))?;
     let endpoint = transport
         .service_endpoint(Service::HTT)
         .ok_or("HTT endpoint")?;
@@ -2036,7 +2063,7 @@ fn begin_lmac_with_cookie_tables(
     );
     let frame = check(transport.prepare_htt_version(MetadataVersion::V2))?;
     check(transport.published(frame.into_reservation(), None))?;
-    check(transport.receive(PIPE.boot, 5, &[0, 0, 3, 0], None))?;
+    check(transport.receive(init.boot(), 5, &[0, 0, 3, 0], None))?;
     let wrong = if init.profile() == MemoryProfile::Default {
         MemoryProfile::Low256
     } else {
@@ -3209,8 +3236,9 @@ fn program_vdev_runtime(
     endpoint: Endpoint,
 ) -> Result<(Transport, Endpoint), String> {
     use wireless_ath12k::wmi_regulatory::ChannelList;
+    let boot = transport.radio_ready().ok_or("radio")?.radio().boot;
     let event = regulatory_fixture::event(endpoint, 0, *b"PL", 0)?;
-    check(transport.receive(PIPE.boot, 2, &event, None))?;
+    check(transport.receive(boot, 2, &event, None))?;
     let revision = transport.regulatory_rules().ok_or("rules")?.revision;
     let host = check(transport.revoke_regulatory(None))?;
     let radio = transport.radio_ready().ok_or("radio")?.radio();
@@ -3226,7 +3254,7 @@ fn program_vdev_runtime(
     let reservation = frame.into_reservation();
     let credits = reservation.credits();
     check(transport.published(reservation, None))?;
-    regulatory_fixture::credits(&mut transport, endpoint, credits)?;
+    regulatory_fixture::credits_on(&mut transport, boot, endpoint, credits)?;
     assert!(transport.regulatory_programmed());
     Ok((transport, endpoint))
 }
@@ -3239,6 +3267,9 @@ mod smps_control_integration;
 
 #[path = "support/beacon_owner.rs"]
 mod beacon_owner;
+
+#[path = "support/broadcast_ttlm_owner.rs"]
+mod broadcast_ttlm_owner;
 
 #[path = "support/mgmt_owner.rs"]
 mod mgmt_owner;

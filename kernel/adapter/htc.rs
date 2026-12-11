@@ -40,6 +40,8 @@ use super::{
 #[path = "management.rs"]
 pub(crate) mod management;
 
+#[path = "htc_broadcast_ttlm.rs"]
+pub(crate) mod broadcast_mapping;
 #[path = "htc/peer_link_priority.rs"]
 pub(crate) mod peer_link_priority;
 
@@ -687,8 +689,10 @@ impl<P: Protocol> Controller<P> {
         identify: fn(ControlTicket) -> Ticket,
         prepare: impl FnOnce(
             &mut transport::Transport,
-        )
-            -> core::result::Result<Option<transport::CommandFrame<N>>, transport::Error>,
+        ) -> core::result::Result<
+            Option<transport::CommandFrame<N>>,
+            transport::Error,
+        >,
     ) -> core::result::Result<Option<Pending>, PrepareError> {
         let (pipe, frame) = {
             let mut ingress = self.shared.ingress.lock();
@@ -2305,12 +2309,15 @@ impl<P: Protocol> service::Handler for Controller<P> {
                     | Event::Twt { poll_tx_pipe, .. }
                     | Event::PeerLinkObservation { poll_tx_pipe, .. }
                     | Event::BeaconStatus { poll_tx_pipe, .. }
+                    | Event::BroadcastTtlm { poll_tx_pipe, .. }
                     | Event::UlOfdma { poll_tx_pipe, .. }
                     | Event::Radar { poll_tx_pipe, .. }
                     | Event::Scan { poll_tx_pipe, .. }
                     | Event::Vdev { poll_tx_pipe, .. }
                     | Event::Regulatory { poll_tx_pipe, .. } => Some(poll_tx_pipe),
-                    Event::Peer { poll_tx_pipe, .. } | Event::Ppdu { poll_tx_pipe, .. } => poll_tx_pipe,
+                    Event::Peer { poll_tx_pipe, .. } | Event::Ppdu { poll_tx_pipe, .. } => {
+                        poll_tx_pipe
+                    }
                     _ => None,
                 };
                 if let Event::UlOfdmaRejected {

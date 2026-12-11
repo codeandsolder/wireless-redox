@@ -4,15 +4,17 @@
 use core::num::{NonZeroU16, NonZeroU64};
 use wireless_ath12k::{
     broadcast_ttlm::{
-        self, Binding, Disables, DurationClock, Error, MAX_BYTES, Observation, Report, Request,
-        Schema, Slot, Status, Timing,
+        self, Binding, Disables, DurationClock, Error, MAX_BYTES, Observation, Prepared, Report,
+        Request, Schema, Slot, Status, Timing,
     },
     transport::{BootIdentity, Radio, VifTarget},
     wmi::Message,
 };
 use wireless_mac80211::{
     telemetry::{Clock, Stamp},
-    tid_link::{Authority, BssTime, Direction, Element, Link, Mapping, TIDS, TimeWindow, Width},
+    tid_link::{
+        Authority, BssTime, Direction, Element, Link, Mapping, Revision, TIDS, TimeWindow, Width,
+    },
 };
 
 type Test<T = ()> = Result<T, String>;
@@ -114,6 +116,21 @@ fn full(
         duration,
     )
 }
+fn publish(
+    slot: &mut Slot,
+    authority: &mut Authority,
+    prepared: Prepared,
+    bytes: &[u8],
+) -> Result<Revision, Error> {
+    slot.publication(
+        prepared.ticket,
+        authority,
+        prepared.ticket.target(),
+        &bytes[..prepared.bytes],
+    )?
+    .published()
+}
+
 fn request<'a>(routes: &'a [Binding; 2], elements: &'a [Element]) -> Request<'a> {
     Request {
         schema: Schema::Stock067,
@@ -178,7 +195,9 @@ fn sparse_projection_and_default_reset_use_shared_rules() -> Test {
     let mut bytes = [0xa5; MAX_BYTES];
     let mut slot = Slot::default();
     let original = a.advertisement();
-    let len = check(slot.begin(&a, request(&routes, &elements), &mut bytes))?;
+    let prepared = check(slot.begin(&a, request(&routes, &elements), &mut bytes))?;
+    let ticket = prepared.ticket;
+    let len = prepared.bytes;
     assert_eq!(len, 76);
     assert_eq!(&bytes[28..32], &[0, 0xff, 0, 0]);
     assert_eq!(
@@ -192,7 +211,7 @@ fn sparse_projection_and_default_reset_use_shared_rules() -> Test {
         ]
     );
     assert_eq!(a.advertisement(), original);
-    check(slot.published(&mut a))?;
+    check(publish(&mut slot, &mut a, prepared, &bytes))?;
     assert_eq!(
         a.advertisement().current.mask(Direction::Downlink, 0),
         Some(SECOND)
@@ -205,17 +224,18 @@ fn sparse_projection_and_default_reset_use_shared_rules() -> Test {
         a.advertisement().current.mask(Direction::Downlink, 7),
         Some(SETUP)
     );
-    assert!(slot.timers_complete(&a)); // No timer, not a firmware ACK.
+    assert!(slot.timers_complete(ticket, &a)); // No timer, not a firmware ACK.
     assert_eq!(
         slot.begin(&a, request(&routes, &[]), &mut bytes),
         Err(Error::Busy)
     );
-    slot.ingress_fenced();
-    let size = check(slot.begin(&a, request(&routes, &[]), &mut bytes))?;
+    check(slot.ingress_fenced(ticket))?;
+    let prepared = check(slot.begin(&a, request(&routes, &[]), &mut bytes))?;
+    let size = prepared.bytes;
     assert_eq!(size, 76);
     assert_eq!(&bytes[28..32], &[6, 0, 0, 0]);
     assert_eq!(&bytes[32..76], &[0; 44]);
-    check(slot.published(&mut a))?;
+    check(publish(&mut slot, &mut a, prepared, &bytes))?;
     assert_eq!(
         a.advertisement().current.mask(Direction::Both, 0),
         Some(SETUP)
@@ -350,10 +370,14 @@ fn timed_switch_and_expiry_require_all_original_routes_and_clock_proof() -> Test
     let elements = [full(Direction::Both, SECOND, Some(110), Some(3))?];
     let mut slot = Slot::default();
     let mut out = [0; MAX_BYTES];
-    check(slot.begin(&a, request(&routes, &elements), &mut out))?;
+    let prepared = check(slot.begin(&a, request(&routes, &elements), &mut out))?;
+    let ticket = prepared.ticket;
     let observed = report(routes[0], Status::SwitchTime);
-    assert_eq!(slot.observe(&a, routes[0], observed), Err(Error::State));
-    let revision = check(slot.published(&mut a))?;
+    assert_eq!(
+        slot.observe(ticket, &a, routes[0].vif, observed),
+        Err(Error::State)
+    );
+    let revision = check(publish(&mut slot, &mut a, prepared, &out))?;
     let before = a.advertisement();
     assert_eq!(before.current.mask(Direction::Both, 0), Some(SETUP));
     assert_eq!(
@@ -367,49 +391,78 @@ fn timed_switch_and_expiry_require_all_original_routes_and_clock_proof() -> Test
 
     let mut stale = routes[0];
     stale.vif.radio.boot.generation = nz(9);
-    assert_eq!(slot.observe(&a, stale, observed), Err(Error::Identity));
-    assert_eq!(slot.observe(&a, routes[1], observed), Err(Error::Evidence));
     assert_eq!(
-        slot.observe(&a, routes[0], report(routes[0], Status::Switched)),
+        slot.observe(ticket, &a, stale.vif, observed),
+        Err(Error::Identity)
+    );
+    assert_eq!(
+        slot.observe(ticket, &a, routes[1].vif, observed),
+        Err(Error::Evidence)
+    );
+    assert_eq!(
+        slot.observe(
+            ticket,
+            &a,
+            routes[0].vif,
+            report(routes[0], Status::Switched)
+        ),
         Err(Error::State)
     );
-    check(slot.observe(&a, routes[0], observed))?;
-    assert_eq!(slot.observe(&a, routes[0], observed), Err(Error::State));
-    check(slot.observe(&a, routes[0], report(routes[0], Status::Switched)))?;
+    check(slot.observe(ticket, &a, routes[0].vif, observed))?;
+    assert_eq!(
+        slot.observe(ticket, &a, routes[0].vif, observed),
+        Err(Error::State)
+    );
+    check(slot.observe(
+        ticket,
+        &a,
+        routes[0].vif,
+        report(routes[0], Status::Switched),
+    ))?;
     let due = [TimeWindow::exact(time(routes[0], 110))];
-    assert_eq!(slot.advance(&mut a, &due), Err(Error::Evidence));
+    assert_eq!(slot.advance(ticket, &mut a, &due), Err(Error::Evidence));
     assert_eq!(a.advertisement(), before);
-    check(slot.observe(&a, routes[1], report(routes[1], Status::SwitchTime)))?;
-    check(slot.observe(&a, routes[1], report(routes[1], Status::Switched)))?;
+    check(slot.observe(
+        ticket,
+        &a,
+        routes[1].vif,
+        report(routes[1], Status::SwitchTime),
+    ))?;
+    check(slot.observe(
+        ticket,
+        &a,
+        routes[1].vif,
+        report(routes[1], Status::Switched),
+    ))?;
     // Even complete firmware reports cannot make the shared deadline occur early.
     let early = [TimeWindow::exact(time(routes[0], 109))];
-    assert_eq!(check(slot.advance(&mut a, &early))?, revision);
+    assert_eq!(check(slot.advance(ticket, &mut a, &early))?, revision);
     let uncertain = [check(TimeWindow::new(
         time(routes[0], 109),
         time(routes[0], 111),
     ))?];
-    assert_eq!(check(slot.advance(&mut a, &uncertain))?, revision);
-    check(slot.advance(&mut a, &due))?;
+    assert_eq!(check(slot.advance(ticket, &mut a, &uncertain))?, revision);
+    check(slot.advance(ticket, &mut a, &due))?;
     assert_eq!(
         a.advertisement().current.mask(Direction::Both, 0),
         Some(SECOND)
     );
-    assert!(!slot.timers_complete(&a));
+    assert!(!slot.timers_complete(ticket, &a));
 
     let late = [TimeWindow::exact(time(routes[0], 113))];
-    check(slot.observe(&a, routes[1], expired(time(routes[0], 113))))?;
+    check(slot.observe(ticket, &a, routes[1].vif, expired(time(routes[0], 113))))?;
     let switched = a.advertisement();
-    assert_eq!(slot.advance(&mut a, &late), Err(Error::Evidence));
+    assert_eq!(slot.advance(ticket, &mut a, &late), Err(Error::Evidence));
     assert_eq!(a.advertisement(), switched);
-    check(slot.observe(&a, routes[0], expired(time(routes[0], 113))))?;
-    check(slot.advance(&mut a, &late))?;
+    check(slot.observe(ticket, &a, routes[0].vif, expired(time(routes[0], 113))))?;
+    check(slot.advance(ticket, &mut a, &late))?;
     assert_eq!(
         a.advertisement().current.mask(Direction::Both, 0),
         Some(SETUP)
     );
-    assert!(slot.timers_complete(&a));
+    assert!(slot.timers_complete(ticket, &a));
     assert_eq!(
-        slot.observe(&a, routes[0], expired(time(routes[0], 113))),
+        slot.observe(ticket, &a, routes[0].vif, expired(time(routes[0], 113))),
         Err(Error::State)
     );
     Ok(())
@@ -423,30 +476,32 @@ fn delayed_sample_crossing_two_deadlines_cannot_skip_expiry_evidence() -> Test {
         full(Direction::Both, SECOND, Some(110), Some(3))?,
     ];
     let mut slot = Slot::default();
-    check(slot.begin(&a, request(&routes, &elements), &mut [0; MAX_BYTES]))?;
-    check(slot.published(&mut a))?;
+    let mut bytes = [0; MAX_BYTES];
+    let prepared = check(slot.begin(&a, request(&routes, &elements), &mut bytes))?;
+    let ticket = prepared.ticket;
+    check(publish(&mut slot, &mut a, prepared, &bytes))?;
     let before = a.advertisement();
     for route in routes {
-        check(slot.observe(&a, route, report(route, Status::SwitchTime)))?;
+        check(slot.observe(ticket, &a, route.vif, report(route, Status::SwitchTime)))?;
         assert_eq!(
-            slot.observe(&a, route, report(route, Status::Switched)),
+            slot.observe(ticket, &a, route.vif, report(route, Status::Switched)),
             Err(Error::State)
         );
-        check(slot.observe(&a, route, expired(time(routes[0], 105))))?;
-        check(slot.observe(&a, route, report(route, Status::Switched)))?;
+        check(slot.observe(ticket, &a, route.vif, expired(time(routes[0], 105))))?;
+        check(slot.observe(ticket, &a, route.vif, report(route, Status::Switched)))?;
         assert_eq!(
-            slot.observe(&a, route, expired(time(routes[0], 105))),
+            slot.observe(ticket, &a, route.vif, expired(time(routes[0], 105))),
             Err(Error::State)
         );
     }
     let late = [TimeWindow::exact(time(routes[0], 114))];
-    assert_eq!(slot.advance(&mut a, &late), Err(Error::Evidence));
+    assert_eq!(slot.advance(ticket, &mut a, &late), Err(Error::Evidence));
     assert_eq!(a.advertisement(), before);
     for route in routes {
-        check(slot.observe(&a, route, expired(time(routes[0], 113))))?;
+        check(slot.observe(ticket, &a, route.vif, expired(time(routes[0], 113))))?;
     }
-    check(slot.advance(&mut a, &late))?;
-    assert!(slot.timers_complete(&a));
+    check(slot.advance(ticket, &mut a, &late))?;
+    assert!(slot.timers_complete(ticket, &a));
     assert_eq!(
         a.advertisement().current.mask(Direction::Both, 0),
         Some(SETUP)
@@ -473,23 +528,28 @@ fn topology_revision_and_publication_failure_require_fence() -> Test {
     );
     routes[1].ieee = 4;
     let mut slot = Slot::default();
-    check(slot.begin(&a, request(&routes, &elements), &mut bytes))?;
+    let prepared = check(slot.begin(&a, request(&routes, &elements), &mut bytes))?;
+    let ticket = prepared.ticket;
     check(a.set_disabled(1, routes[0].link.incarnation, true))?;
-    assert_eq!(slot.published(&mut a), Err(Error::Identity));
+    assert_eq!(
+        publish(&mut slot, &mut a, prepared, &bytes),
+        Err(Error::Identity)
+    );
     assert_eq!(
         slot.begin(&a, request(&routes, &elements), &mut bytes),
         Err(Error::Busy)
     );
-    slot.ingress_fenced();
-    check(slot.begin(&a, request(&routes, &elements), &mut bytes))?;
-    slot.abandon();
+    check(slot.ingress_fenced(ticket))?;
+    let prepared = check(slot.begin(&a, request(&routes, &elements), &mut bytes))?;
+    let ticket = prepared.ticket;
+    check(slot.abandon(ticket))?;
     assert_eq!(
         slot.begin(&a, request(&routes, &elements), &mut bytes),
         Err(Error::Busy)
     );
-    slot.ingress_fenced();
-    check(slot.begin(&a, request(&routes, &elements), &mut bytes))?;
-    check(slot.published(&mut a))?;
+    check(slot.ingress_fenced(ticket))?;
+    let prepared = check(slot.begin(&a, request(&routes, &elements), &mut bytes))?;
+    check(publish(&mut slot, &mut a, prepared, &bytes))?;
     assert_eq!(
         a.advertisement().current.mask(Direction::Both, 0),
         Some(SECOND)
@@ -576,15 +636,17 @@ fn current_only_duration_and_current_expiry_before_switch() -> Test {
     let (mut a, routes) = fixture(false)?;
     let elements = [full(Direction::Both, FIRST, None, Some(5))?];
     let mut slot = Slot::default();
-    check(slot.begin(&a, request(&routes, &elements), &mut [0; MAX_BYTES]))?;
-    check(slot.published(&mut a))?;
+    let mut bytes = [0; MAX_BYTES];
+    let prepared = check(slot.begin(&a, request(&routes, &elements), &mut bytes))?;
+    let ticket = prepared.ticket;
+    check(publish(&mut slot, &mut a, prepared, &bytes))?;
     let due = [TimeWindow::exact(time(routes[0], 105))];
-    assert_eq!(slot.advance(&mut a, &due), Err(Error::Evidence));
+    assert_eq!(slot.advance(ticket, &mut a, &due), Err(Error::Evidence));
     for route in routes {
-        check(slot.observe(&a, route, expired(time(routes[0], 105))))?;
+        check(slot.observe(ticket, &a, route.vif, expired(time(routes[0], 105))))?;
     }
-    check(slot.advance(&mut a, &due))?;
-    assert!(slot.timers_complete(&a));
+    check(slot.advance(ticket, &mut a, &due))?;
+    assert!(slot.timers_complete(ticket, &a));
     assert_eq!(
         a.advertisement().current.mask(Direction::Both, 0),
         Some(SETUP)
@@ -596,23 +658,25 @@ fn current_only_duration_and_current_expiry_before_switch() -> Test {
         full(Direction::Both, SECOND, Some(110), None)?,
     ];
     let mut slot = Slot::default();
-    check(slot.begin(&a, request(&routes, &elements), &mut [0; MAX_BYTES]))?;
-    check(slot.published(&mut a))?;
+    let mut bytes = [0; MAX_BYTES];
+    let prepared = check(slot.begin(&a, request(&routes, &elements), &mut bytes))?;
+    let ticket = prepared.ticket;
+    check(publish(&mut slot, &mut a, prepared, &bytes))?;
     for route in routes {
-        check(slot.observe(&a, route, expired(time(routes[0], 105))))?;
+        check(slot.observe(ticket, &a, route.vif, expired(time(routes[0], 105))))?;
     }
-    check(slot.advance(&mut a, &due))?;
+    check(slot.advance(ticket, &mut a, &due))?;
     assert_eq!(
         a.advertisement().current.mask(Direction::Both, 0),
         Some(SETUP)
     );
     assert!(a.advertisement().planned.is_some());
     for route in routes {
-        check(slot.observe(&a, route, report(route, Status::SwitchTime)))?;
-        check(slot.observe(&a, route, report(route, Status::Switched)))?;
+        check(slot.observe(ticket, &a, route.vif, report(route, Status::SwitchTime)))?;
+        check(slot.observe(ticket, &a, route.vif, report(route, Status::Switched)))?;
     }
-    check(slot.advance(&mut a, &[TimeWindow::exact(time(routes[0], 110))]))?;
-    assert!(slot.timers_complete(&a));
+    check(slot.advance(ticket, &mut a, &[TimeWindow::exact(time(routes[0], 110))]))?;
+    assert!(slot.timers_complete(ticket, &a));
     assert_eq!(
         a.advertisement().current.mask(Direction::Both, 0),
         Some(SECOND)
@@ -742,3 +806,279 @@ fn inventory_represents_phases_not_independent_directional_timers() -> Test {
     assert_eq!(&bytes[28..32], &[2, 0xff, 0, 0]);
     Ok(())
 }
+
+#[test]
+fn pending_publication_owns_original_topology_and_both_elements() -> Test {
+    let (mut a, original_routes) = fixture(true)?;
+    let mut slot = Slot::default();
+    let mut bytes = [0; MAX_BYTES];
+    let before = a.advertisement();
+    let prepared = {
+        let routes = original_routes;
+        let elements = [
+            full(Direction::Both, FIRST, None, Some(5))?,
+            full(Direction::Both, SECOND, Some(110), Some(3))?,
+        ];
+        check(slot.begin(&a, request(&routes, &elements), &mut bytes))?
+    };
+    let ticket = prepared.ticket;
+    assert_eq!(a.advertisement(), before);
+    check(publish(&mut slot, &mut a, prepared, &bytes))?;
+    assert_eq!(
+        a.advertisement().current.mask(Direction::Both, 0),
+        Some(FIRST)
+    );
+    let mut replacement = original_routes[0];
+    replacement.vif.incarnation = nz(999);
+    assert_eq!(
+        slot.observe(
+            ticket,
+            &a,
+            replacement.vif,
+            report(replacement, Status::SwitchTime)
+        ),
+        Err(Error::Identity)
+    );
+    for route in original_routes {
+        check(slot.observe(ticket, &a, route.vif, report(route, Status::SwitchTime)))?;
+        check(slot.observe(
+            ticket,
+            &a,
+            route.vif,
+            expired(time(original_routes[0], 105)),
+        ))?;
+        check(slot.observe(ticket, &a, route.vif, report(route, Status::Switched)))?;
+    }
+    check(slot.advance(
+        ticket,
+        &mut a,
+        &[TimeWindow::exact(time(original_routes[0], 110))],
+    ))?;
+    assert_eq!(
+        a.advertisement().current.mask(Direction::Both, 0),
+        Some(SECOND)
+    );
+    for route in original_routes {
+        check(slot.observe(
+            ticket,
+            &a,
+            route.vif,
+            expired(time(original_routes[0], 113)),
+        ))?;
+    }
+    check(slot.advance(
+        ticket,
+        &mut a,
+        &[TimeWindow::exact(time(original_routes[0], 113))],
+    ))?;
+    assert!(slot.timers_complete(ticket, &a));
+    Ok(())
+}
+
+#[test]
+fn old_callbacks_cannot_publish_or_retire_a_reused_slot() -> Test {
+    let (mut a, routes) = fixture(true)?;
+    let elements = [full(Direction::Both, SECOND, Some(110), None)?];
+    let mut slot = Slot::default();
+    let mut bytes = [0; MAX_BYTES];
+    let initial = a.advertisement();
+    let first_prepared = check(slot.begin(&a, request(&routes, &elements), &mut bytes))?;
+    let first = first_prepared.ticket;
+    // The original owner proves that the first reservation never published.
+    check(slot.ingress_fenced(first))?;
+    let second_prepared = check(slot.begin(&a, request(&routes, &elements), &mut bytes))?;
+    let second = second_prepared.ticket;
+    // Same authority revision, identical wire command and physical VIF;
+    // only the reservation lifetime distinguishes them.
+    assert_ne!(first, second);
+    assert_eq!(second.target(), routes[0].vif);
+    assert_eq!(
+        publish(&mut slot, &mut a, first_prepared, &bytes),
+        Err(Error::Identity)
+    );
+    assert_eq!(slot.abandon(first), Err(Error::Identity));
+    assert_eq!(slot.ingress_fenced(first), Err(Error::Identity));
+    assert_eq!(a.advertisement(), initial);
+    assert_eq!(
+        slot.begin(&a, request(&routes, &elements), &mut bytes),
+        Err(Error::Busy)
+    );
+    check(publish(&mut slot, &mut a, second_prepared, &bytes))?;
+    let published = a.advertisement();
+    let due = [TimeWindow::exact(time(routes[0], 110))];
+    for route in routes {
+        assert_eq!(
+            slot.observe(first, &a, route.vif, report(route, Status::SwitchTime)),
+            Err(Error::Identity)
+        );
+        check(slot.observe(second, &a, route.vif, report(route, Status::SwitchTime)))?;
+        check(slot.observe(second, &a, route.vif, report(route, Status::Switched)))?;
+    }
+    assert_eq!(slot.advance(first, &mut a, &due), Err(Error::Identity));
+    assert_eq!(a.advertisement(), published);
+    check(slot.advance(second, &mut a, &due))?;
+    assert!(!slot.timers_complete(first, &a));
+    assert!(slot.timers_complete(second, &a));
+    check(slot.ingress_fenced(second))?;
+    Ok(())
+}
+
+#[test]
+fn raw_timer_ingress_uses_original_vif_and_explicit_expiry_attribution() -> Test {
+    let (mut a, routes) = fixture(true)?;
+    let elements = [full(Direction::Both, SECOND, Some(110), Some(3))?];
+    let mut slot = Slot::default();
+    let mut bytes = [0; MAX_BYTES];
+    let prepared = check(slot.begin(&a, request(&routes, &elements), &mut bytes))?;
+    let ticket = prepared.ticket;
+    check(publish(&mut slot, &mut a, prepared, &bytes))?;
+    let mut raw = [
+        5, 0x80, 4, 0, 12, 0, 0x73, 4, 7, 0, 0, 0, 0, 0, 0, 0, 0x71, 0x56, 0x34, 0x12,
+    ];
+    let expiry = time(routes[0], 113);
+    assert_eq!(
+        Observation::decode(check(Message::parse(&raw))?, Some(expiry)),
+        Err(Error::Evidence)
+    );
+    let first = check(Observation::decode(check(Message::parse(&raw))?, None))?;
+    // Both firmware instances use numeric VDEV 7. Their raw TSFs differ.
+    assert_eq!(
+        slot.observe(ticket, &a, routes[1].vif, first),
+        Err(Error::Evidence)
+    );
+    let mut stale = routes[0].vif;
+    stale.incarnation = nz(999);
+    assert_eq!(slot.observe(ticket, &a, stale, first), Err(Error::Identity));
+    check(slot.observe(ticket, &a, routes[0].vif, first))?;
+    raw[12] = 1;
+    check(slot.observe(
+        ticket,
+        &a,
+        routes[0].vif,
+        check(Observation::decode(check(Message::parse(&raw))?, None))?,
+    ))?;
+    raw[12] = 0;
+    raw[16] = 0x74;
+    check(slot.observe(
+        ticket,
+        &a,
+        routes[1].vif,
+        check(Observation::decode(check(Message::parse(&raw))?, None))?,
+    ))?;
+    raw[12] = 1;
+    check(slot.observe(
+        ticket,
+        &a,
+        routes[1].vif,
+        check(Observation::decode(check(Message::parse(&raw))?, None))?,
+    ))?;
+    check(slot.advance(ticket, &mut a, &[TimeWindow::exact(time(routes[0], 110))]))?;
+    raw[12] = 2;
+    raw[16..].fill(0);
+    assert_eq!(
+        Observation::decode(check(Message::parse(&raw))?, None),
+        Err(Error::Evidence)
+    );
+    let due = [TimeWindow::exact(expiry)];
+    assert_eq!(slot.advance(ticket, &mut a, &due), Err(Error::Evidence));
+    let observed = check(Observation::decode(
+        check(Message::parse(&raw))?,
+        Some(expiry),
+    ))?;
+    check(slot.observe(ticket, &a, routes[0].vif, observed))?;
+    assert_eq!(slot.advance(ticket, &mut a, &due), Err(Error::Evidence));
+    check(slot.observe(ticket, &a, routes[1].vif, observed))?;
+    check(slot.advance(ticket, &mut a, &due))?;
+    assert!(slot.timers_complete(ticket, &a));
+    Ok(())
+}
+
+#[test]
+fn publication_requires_exact_mapped_bytes_and_original_command_route() -> Test {
+    let (mut a, routes) = fixture(false)?;
+    let elements = [full(Direction::Both, SECOND, None, None)?];
+    let mut slot = Slot::default();
+    let mut bytes = [0; MAX_BYTES];
+    let initial = a.advertisement();
+    let prepared = check(slot.begin(&a, request(&routes, &elements), &mut bytes))?;
+    let ticket = prepared.ticket;
+    let payload = &bytes[..prepared.bytes];
+    assert_eq!(
+        slot.publication(ticket, &mut a, routes[1].vif, payload)
+            .err(),
+        Some(Error::Identity)
+    );
+    assert_eq!(
+        slot.publication(ticket, &mut a, routes[0].vif, &payload[..payload.len() - 1])
+            .err(),
+        Some(Error::Wire)
+    );
+    let mut altered = bytes;
+    altered[40] ^= 0x02; // Change actual IEEE TID map, keeping the WMI header.
+    assert_eq!(
+        slot.publication(ticket, &mut a, routes[0].vif, &altered[..prepared.bytes])
+            .err(),
+        Some(Error::Wire)
+    );
+    {
+        // A prevalidated send which is not doorbelled must not install intent.
+        let _publication = check(slot.publication(ticket, &mut a, routes[0].vif, payload))?;
+    }
+    assert_eq!(a.advertisement(), initial);
+    check(publish(&mut slot, &mut a, prepared, &bytes))?;
+    assert_eq!(
+        a.advertisement().current.mask(Direction::Both, 0),
+        Some(SECOND)
+    );
+    assert_eq!(
+        slot.publication(ticket, &mut a, routes[0].vif, payload)
+            .err(),
+        Some(Error::State)
+    );
+    Ok(())
+}
+
+#[test]
+fn physical_reset_retirement_requires_every_original_boot() -> Test {
+    use wireless_ath12k::platform_lifecycle::Recovery;
+    fn drained(mut recovery: Recovery) -> Test<Recovery> {
+        while recovery.devices_drained().is_none() {
+            check(recovery.advance(&mut quiescence::Mock))?;
+        }
+        Ok(recovery)
+    }
+    let (mut a, routes) = fixture(true)?;
+    let elements = [full(Direction::Both, SECOND, Some(110), None)?];
+    let mut slot = Slot::default();
+    let mut bytes = [0; MAX_BYTES];
+    let prepared = check(slot.begin(&a, request(&routes, &elements), &mut bytes))?;
+    check(publish(&mut slot, &mut a, prepared, &bytes))?;
+    check(slot.abandon(prepared.ticket))?;
+    let boots = routes.map(|route| route.vif.radio.boot);
+    let partial = drained(check(quiescence::fenced(boots[0]))?)?;
+    assert_eq!(
+        slot.retire_after_reset(
+            prepared.ticket,
+            &partial.devices_drained().ok_or("partial proof")?
+        ),
+        Err(Error::Identity)
+    );
+    assert_eq!(
+        slot.begin(&a, request(&routes, &elements), &mut bytes),
+        Err(Error::Busy)
+    );
+    let full = drained(check(quiescence::fenced_group(&boots))?)?;
+    let proof = full.devices_drained().ok_or("complete proof")?;
+    check(slot.retire_after_reset(prepared.ticket, &proof))?;
+    assert_eq!(
+        slot.retire_after_reset(prepared.ticket, &proof),
+        Err(Error::Identity)
+    );
+    Ok(())
+}
+
+#[path = "support/quiescence.rs"]
+mod quiescence;
+
+#[path = "support/broadcast_ttlm_beacons.rs"]
+mod beacon_cohort;
