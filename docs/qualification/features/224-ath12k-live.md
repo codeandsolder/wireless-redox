@@ -1034,3 +1034,5 @@ completion timestamp. Final focused hosted suite on 13fdf270:
 are retained with the worker logs; no physical acceptance follows.
 Exact post-PPDU ARM64 check passed 2679 frames, ath12k 903 max
 1952 B, adapter 1319 max 2032 B, mac80211 457 max 1744 B.
+Final strict all-target/all-feature Clippy and source suppression
+policy passed (667 Rust files) on the PPDU-integrated source.
