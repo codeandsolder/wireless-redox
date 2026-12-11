@@ -201,6 +201,36 @@ fn idle_step(regs: &mut BTreeMap<u32, u32>, member: &str, phase: &str) -> Result
     Ok(())
 }
 
+fn assert_consistent_wbm_idle(
+    regs: &mut BTreeMap<u32, u32>,
+    sampled_status: u32,
+    sample: impl Fn(
+        &BTreeMap<u32, u32>,
+    ) -> Result<wireless_ath12k::dp_hw::observation::IdleObservation, String>,
+) -> Result<(), String> {
+    // A hypothetical positive sample must still have the real request,
+    // no queued command indication and mutually consistent WBM
+    // group and sequence indicators.
+    regs.insert(0xa4_00d8, 0x1f);
+    let all_idle = sampled_status | 0xf000;
+    regs.insert(0xa3_405c, all_idle);
+    regs.insert(0xa3_4070, 0x10);
+    assert!(sample(regs)?.aggregate_idle_indicated());
+    for bit in 12..16 {
+        regs.insert(0xa3_405c, all_idle & !(1 << bit));
+        assert!(!sample(regs)?.aggregate_idle_indicated());
+    }
+    regs.insert(0xa3_405c, all_idle | (1 << 19));
+    assert!(!sample(regs)?.aggregate_idle_indicated());
+    regs.insert(0xa3_405c, all_idle);
+    for sequence in [0, 0x20, 0x30, 0x50] {
+        regs.insert(0xa3_4070, sequence);
+        assert!(!sample(regs)?.aggregate_idle_indicated());
+    }
+    regs.insert(0xa3_4070, 0x10);
+    Ok(())
+}
+
 #[test]
 fn actual_idle_control_receipt_distinguishes_request_from_idle() -> Result<(), String> {
     use wireless_ath12k::dp_hw::observation::IdleObservation;
@@ -269,26 +299,7 @@ fn actual_idle_control_receipt_distinguishes_request_from_idle() -> Result<(), S
         assert_eq!(held.missing_signals(), Some(0xb));
         assert!(!held.aggregate_idle_indicated());
 
-        // A hypothetical positive sample must still have the real request,
-        // no queued command indication and mutually consistent WBM
-        // group and sequence indicators.
-        regs.insert(0xa4_00d8, 0x1f);
-        let all_idle = held.wbm_status | 0xf000;
-        regs.insert(0xa3_405c, all_idle);
-        regs.insert(0xa3_4070, 0x10);
-        assert!(sample(&regs)?.aggregate_idle_indicated());
-        for bit in 12..16 {
-            regs.insert(0xa3_405c, all_idle & !(1 << bit));
-            assert!(!sample(&regs)?.aggregate_idle_indicated());
-        }
-        regs.insert(0xa3_405c, all_idle | (1 << 19));
-        assert!(!sample(&regs)?.aggregate_idle_indicated());
-        regs.insert(0xa3_405c, all_idle);
-        for sequence in [0, 0x20, 0x30, 0x50] {
-            regs.insert(0xa3_4070, sequence);
-            assert!(!sample(&regs)?.aggregate_idle_indicated());
-        }
-        regs.insert(0xa3_4070, 0x10);
+        assert_consistent_wbm_idle(&mut regs, held.wbm_status, sample)?;
         regs.insert(0xa4_200c, 1);
         assert!(!sample(&regs)?.aggregate_idle_indicated());
         regs.insert(0xa4_200c, 0);
