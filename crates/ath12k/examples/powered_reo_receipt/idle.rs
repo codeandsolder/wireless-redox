@@ -1,0 +1,345 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Correlate the retained ordinary idle experiment with the original REO pair.
+//! Reuse the actual decoded register semantics; do not infer a DMA fence.
+use super::wire::{Boot, Cursor, Result};
+use wireless_ath12k::{
+    dp_hw::{
+        idle_trial::{Sample, Timed, Transition, Words},
+        observation::{IdleControl, IdleSequencer, WbmIdleStatus},
+    },
+    srng_hw::Space,
+    transport::BootIdentity,
+};
+
+pub(super) const SELECT: &str =
+    "Wave7 powered ordinary idle diagnostic selected after paired REO restoration";
+const SUMMARY: &str = "Wave7 ordinary idle diagnostic: outcome=Some(";
+const MEMBER: &str = "Wave7 ordinary idle member: member=";
+const BASE: &str = "Wave7 ordinary idle baseline: member=";
+const CHANGE: &str = "Wave7 ordinary idle transition: member=";
+const LAST: &str = "Wave7 ordinary idle last held: member=";
+const RESTORE: &str = "Wave7 ordinary idle restored: member=";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Outcome {
+    Indicated,
+    NotIndicated,
+}
+
+impl Outcome {
+    pub(super) const fn name(self) -> &'static str {
+        match self {
+            Self::Indicated => "indicated",
+            Self::NotIndicated => "not-indicated",
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct Member {
+    counts: Option<(u32, u32)>,
+    baseline: Option<Timed>,
+    transitions: Vec<Transition>,
+    last: Option<Transition>,
+    restored: Option<Timed>,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct Trial {
+    summary: Option<(Outcome, u32)>,
+    members: [Member; 2],
+}
+
+pub(super) fn evidence(message: &str) -> bool {
+    message == SELECT
+        || [SUMMARY, MEMBER, BASE, CHANGE, LAST, RESTORE]
+            .iter()
+            .any(|prefix| message.starts_with(prefix))
+}
+
+pub(super) fn belongs(message: &str) -> bool {
+    message.starts_with("Wave7 ordinary idle ")
+        || message.starts_with("Wave7 powered ordinary idle ")
+}
+
+fn boot(value: Boot) -> BootIdentity {
+    BootIdentity {
+        device: value.device,
+        generation: value.generation,
+    }
+}
+
+fn control(c: &mut Cursor<'_>) -> Result<IdleControl> {
+    c.literal("IdleControl { request: ")?;
+    Ok(IdleControl {
+        request: c.field(", request_override: ")?,
+        request_override: c.field(", fsm: ")?,
+        fsm: c.field(", response_override: ")?,
+        response_override: c.field(" }")?,
+    })
+}
+
+fn sequencer(c: &mut Cursor<'_>) -> Result<IdleSequencer> {
+    c.literal("IdleSequencer { state: ")?;
+    Ok(IdleSequencer {
+        state: c.field(", interface: ")?,
+        interface: c.field(", error: ")?,
+        error: c.field(" }")?,
+    })
+}
+
+// Reconstruct the original read-only Sample through its public reader, so
+// the offline checker uses the same register definitions and validation.
+fn sample(c: &mut Cursor<'_>) -> Result<Sample> {
+    c.literal("Sample { idle: IdleObservation { boot: ")?;
+    let owner = boot(c.boot()?);
+    c.literal(", rtl: ")?;
+    let rtl = c.field(", before: ")?;
+    let before = control(c)?;
+    c.literal(", signals: ")?;
+    let signals = c.field(", nonempty: ")?;
+    let nonempty = c.field(", wbm_status: ")?;
+    let wbm = c.field(", wbm_sequence: ")?;
+    let sequence = c.field(", reo_flush_control: ")?;
+    let reo = c.field(", sequencer: ")?;
+    let seq = sequencer(c)?;
+    c.literal(", after: ")?;
+    let after = control(c)?;
+    c.literal(" }, wbm_before: ")?;
+    let wbm_before = c.field(", wbm_after: ")?;
+    let wbm_after = c.field(" }")?;
+    let fields = [
+        (0xa34000, wbm_before),
+        (0xa40014, rtl),
+        (0xa400cc, before.request),
+        (0xa400d0, before.request_override),
+        (0xa400d4, before.fsm),
+        (0xa400e0, before.response_override),
+        (0xa400d8, signals),
+        (0xa400dc, nonempty),
+        (0xa3405c, wbm),
+        (0xa34070, sequence),
+        (0xa3804c, reo),
+        (0xa42004, seq.state),
+        (0xa42008, seq.interface),
+        (0xa4200c, seq.error),
+        (0xa400cc, after.request),
+        (0xa400d0, after.request_override),
+        (0xa400d4, after.fsm),
+        (0xa400e0, after.response_override),
+        (0xa34000, wbm_after),
+    ];
+    let mut fields = fields.into_iter();
+    let result = Sample::read(owner, |reg| {
+        let (offset, value) = fields.next().ok_or("extra register")?;
+        if reg.space != Space::Device || reg.offset != offset {
+            return Err("unexpected register");
+        }
+        Ok(value)
+    })
+    .map_err(|e| format!("invalid idle sample: {e:?}"))?;
+    if fields.next().is_some() {
+        return Err("incomplete idle register inventory".into());
+    }
+    Ok(result)
+}
+
+fn timed(c: &mut Cursor<'_>) -> Result<Timed> {
+    c.literal("Some(Timed { begin_ns: ")?;
+    let begin_ns = c.field(", end_ns: ")?;
+    let end_ns = c.field(", sample: ")?;
+    let sample = sample(c)?;
+    c.literal(" })")?;
+    if begin_ns > end_ns {
+        return Err("reversed idle sample clock".into());
+    }
+    Ok(Timed {
+        begin_ns,
+        end_ns,
+        sample,
+    })
+}
+
+fn transition(c: &mut Cursor<'_>) -> Result<Transition> {
+    c.literal("Transition { begin_ns: ")?;
+    let begin_ns = c.field(", end_ns: ")?;
+    let end_ns = c.field(", words: Words { request: ")?;
+    let words = Words {
+        request: c.field(", state: ")?,
+        state: c.field(", interface: ")?,
+        interface: c.field(", error: ")?,
+        error: c.field(", signals: ")?,
+        signals: c.field(", nonempty: ")?,
+        nonempty: c.field(", wbm: ")?,
+        wbm: c.field(", sequence: ")?,
+        sequence: c.field(" } }")?,
+    };
+    if begin_ns > end_ns {
+        return Err("reversed idle transition clock".into());
+    }
+    Ok(Transition {
+        begin_ns,
+        end_ns,
+        words,
+    })
+}
+
+fn valid(words: Words) -> bool {
+    let seq = IdleSequencer {
+        state: words.state,
+        interface: words.interface,
+        error: words.error,
+    };
+    words.signals & !0x1f == 0
+        && seq.main_state().is_some()
+        && seq.interface & !0xff_ffff == 0
+        && seq.error_flags() == Some(0)
+        && WbmIdleStatus::decode(words.wbm, words.sequence).is_some()
+        && words.nonempty != u32::MAX
+}
+
+fn indicated(words: Words) -> bool {
+    valid(words)
+        && words.signals == 0x1f
+        && words.nonempty == 0
+        && WbmIdleStatus::decode(words.wbm, words.sequence).is_some_and(WbmIdleStatus::complete)
+}
+
+impl Member {
+    fn check(&self, owner: Boot, expected_samples: u32) -> Result<(Timed, Transition, Timed)> {
+        let (samples, changes) = self.counts.ok_or("missing idle member counts")?;
+        let baseline = self.baseline.ok_or("missing idle baseline")?;
+        let last = self.last.ok_or("missing final held sample")?;
+        let restored = self.restored.ok_or("missing final restored sample")?;
+        let original = baseline
+            .sample
+            .baseline()
+            .ok_or("invalid original idle configuration")?;
+        if original.boot() != boot(owner)
+            || !original.matches(restored.sample, false)
+            || samples != expected_samples
+            || changes == 0
+            || changes > samples
+            || self.transitions.len() != changes.min(8) as usize
+        {
+            return Err("invalid original idle member or history counts".into());
+        }
+        let mut previous = None::<Transition>;
+        for item in &self.transitions {
+            if item.words.request != original.word(true)
+                || !valid(item.words)
+                || item.begin_ns < previous.map_or(baseline.end_ns, |p| p.end_ns)
+                || previous.is_some_and(|p| p.words == item.words)
+            {
+                return Err("invalid held idle transition".into());
+            }
+            previous = Some(*item);
+        }
+        let previous = previous.ok_or("empty idle history")?;
+        if !valid(last.words)
+            || last.words.request != original.word(true)
+            || (last != previous && last.begin_ns < previous.end_ns)
+            || (changes <= 8 && last.words != previous.words)
+            || (samples == changes && changes <= 8 && last != previous)
+            || restored.begin_ns < last.end_ns
+        {
+            return Err("inconsistent final held/restored idle sample".into());
+        }
+        Ok((baseline, last, restored))
+    }
+}
+
+impl Trial {
+    fn summary(&mut self, body: &str) -> Result<()> {
+        if self.summary.is_some() {
+            return Err("repeated idle summary".into());
+        }
+        let mut c = Cursor(body);
+        let outcome = match c.field::<String>(") polls=")?.as_str() {
+            "Indicated" => Outcome::Indicated,
+            "NotIndicated" => Outcome::NotIndicated,
+            _ => return Err("unsuccessful idle diagnostic".into()),
+        };
+        let polls = c.field(" failure=")?;
+        c.literal("None")?;
+        c.finish()?;
+        if polls > 2000 || (outcome == Outcome::Indicated && polls == 0) {
+            return Err("invalid idle poll count".into());
+        }
+        self.summary = Some((outcome, polls));
+        Ok(())
+    }
+
+    pub(super) fn record(&mut self, message: &str) -> Result<()> {
+        if let Some(body) = message.strip_prefix(SUMMARY) {
+            return self.summary(body);
+        }
+        if self.summary.is_none() {
+            return Err("idle member before summary".into());
+        }
+        if let Some(body) = message.strip_prefix(MEMBER) {
+            let mut c = Cursor(body);
+            let slot: usize = c.field(" attempted=")?;
+            c.literal("true confirmed=true restore_attempted=true restore_failure=None samples=")?;
+            let samples = c.field(" changes=")?;
+            let changes = c.0.parse().map_err(|_| "invalid idle changes")?;
+            let member = self.members.get_mut(slot).ok_or("foreign idle member")?;
+            if member.counts.replace((samples, changes)).is_some() {
+                return Err("duplicate idle member".into());
+            }
+            return Ok(());
+        }
+        for (prefix, kind) in [(BASE, 0), (CHANGE, 1), (LAST, 2), (RESTORE, 3)] {
+            if let Some(body) = message.strip_prefix(prefix) {
+                let mut c = Cursor(body);
+                let slot: usize = c.field(" sample=")?;
+                let member = self.members.get_mut(slot).ok_or("foreign idle member")?;
+                if member.counts.is_none() || member.restored.is_some() {
+                    return Err("misordered idle member record".into());
+                }
+                match kind {
+                    0 if member.baseline.is_none() => member.baseline = Some(timed(&mut c)?),
+                    1 if member.baseline.is_some()
+                        && member.last.is_none()
+                        && member.transitions.len() < 8 =>
+                    {
+                        member.transitions.push(transition(&mut c)?)
+                    }
+                    2 if !member.transitions.is_empty() && member.last.is_none() => {
+                        c.literal("Some(")?;
+                        member.last = Some(transition(&mut c)?);
+                        c.literal(")")?;
+                    }
+                    3 if member.last.is_some() => member.restored = Some(timed(&mut c)?),
+                    _ => return Err("repeated or misordered idle member evidence".into()),
+                }
+                return c.finish();
+            }
+        }
+        Err("unrecognized or failed ordinary idle record".into())
+    }
+
+    pub(super) fn check(&self, owners: [Boot; 2], after_reo: u64) -> Result<(Outcome, u32)> {
+        let (outcome, polls) = self.summary.ok_or("missing idle summary")?;
+        // Member zero has one extra observation during the second assertion.
+        let (base0, last0, restore0) = self.members[0].check(owners[0], polls + 2)?;
+        let (base1, last1, restore1) = self.members[1].check(owners[1], polls + 1)?;
+        let first0 = self.members[0].transitions[0];
+        let first1 = self.members[1].transitions[0];
+        if base0.begin_ns < after_reo
+            || base1.begin_ns < base0.end_ns
+            || first0.begin_ns < base1.end_ns
+            || first1.begin_ns < first0.end_ns
+            || (polls > 0 && last1.begin_ns < last0.end_ns)
+            || restore0.begin_ns < last0.end_ns.max(last1.end_ns)
+            || restore1.begin_ns < restore0.end_ns
+            || (outcome == Outcome::Indicated
+                && !(indicated(last0.words) && indicated(last1.words)))
+        {
+            return Err("inconsistent paired idle chronology or outcome".into());
+        }
+        // A negative result can still have late paired indications: the
+        // original deadline was not printed. Do not invent a time bound.
+        Ok((outcome, polls))
+    }
+}

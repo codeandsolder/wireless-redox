@@ -79,10 +79,10 @@ pub struct Binding {
     pub complete: bool,
 }
 
-struct Cursor<'a>(&'a str);
+pub(super) struct Cursor<'a>(pub(super) &'a str);
 
 impl Cursor<'_> {
-    fn literal(&mut self, value: &str) -> Result<()> {
+    pub(super) fn literal(&mut self, value: &str) -> Result<()> {
         self.0 = self
             .0
             .strip_prefix(value)
@@ -90,7 +90,7 @@ impl Cursor<'_> {
         Ok(())
     }
 
-    fn field<T: FromStr>(&mut self, end: &str) -> Result<T> {
+    pub(super) fn field<T: FromStr>(&mut self, end: &str) -> Result<T> {
         let (value, rest) = self
             .0
             .split_once(end)
@@ -101,7 +101,7 @@ impl Cursor<'_> {
             .map_err(|_| format!("invalid field {value:?}"))
     }
 
-    fn finish(self) -> Result<()> {
+    pub(super) fn finish(self) -> Result<()> {
         if self.0.is_empty() {
             Ok(())
         } else {
@@ -109,7 +109,7 @@ impl Cursor<'_> {
         }
     }
 
-    fn boot(&mut self) -> Result<Boot> {
+    pub(super) fn boot(&mut self) -> Result<Boot> {
         self.literal("BootIdentity { device: ")?;
         let device = self.field(", generation: ")?;
         let generation = self.field(" }")?;
