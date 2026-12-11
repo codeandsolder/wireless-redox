@@ -130,6 +130,7 @@ pub mod wmi_echo;
 pub mod wmi_init;
 pub mod wmi_key;
 pub mod wmi_mgmt;
+pub mod wmi_mlo_setup;
 pub mod wmi_peer;
 pub mod wmi_regulatory;
 pub mod wmi_startup;

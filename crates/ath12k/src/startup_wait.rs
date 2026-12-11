@@ -21,6 +21,10 @@ pub enum Waiting {
     CookieTables,
     /// All original member WMI/HTT receipts install the peer registry.
     PeerRegistry,
+    /// All original radios successfully completed hardware-group MLO setup.
+    MloSetup,
+    /// All original radios published their hardware-group READY command.
+    MloReady,
     /// All original member pool owners are installed.
     SharedPools,
     /// All original runtime workers are bound.

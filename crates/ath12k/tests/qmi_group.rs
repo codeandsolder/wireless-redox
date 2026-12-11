@@ -423,3 +423,48 @@ fn wave7_stock_group_advertises_mlo_without_api2_manifest() -> Result<(), Error>
     assert!(group.mlo_member(origin(b))?.is_some());
     Ok(())
 }
+
+#[test]
+fn hardware_setup_uses_sealed_qmi_link_inventory_and_mode() -> Result<(), String> {
+    use wireless_ath12k::{transport::Radio, wmi_mlo_setup::Phase};
+    for test_mode in [false, true] {
+        let map_err = |error| format!("{error:?}");
+        let physical = physical(true).map_err(map_err)?;
+        let mut group = connected_group(7, &physical, &[A, B], test_mode).map_err(map_err)?;
+        assert!(group.mlo_startup().is_err());
+        group.observe(origin(A), PHY, REGISTERED).map_err(map_err)?;
+        group.observe(origin(B), PHY, REGISTERED).map_err(map_err)?;
+        group.seal().map_err(map_err)?;
+        let setup = group.mlo_startup().map_err(map_err)?;
+        if test_mode {
+            assert!(setup.is_none());
+            continue;
+        }
+        let mut setup = setup.ok_or("MLO cohort")?;
+        let radio_a = Radio {
+            boot: A.boot,
+            firmware_pdev: 42,
+        };
+        let radio_b = Radio {
+            boot: B.boot,
+            firmware_pdev: 21,
+        };
+        assert_eq!(setup.phase(), Phase::Discover);
+        assert!(setup.observe(radio_a, 0).is_err());
+        setup.observe(radio_a, 1).map_err(|e| format!("{e:?}"))?;
+        assert!(setup.command(A.boot).is_err());
+        setup.observe(radio_b, 0).map_err(|e| format!("{e:?}"))?;
+        let mut output = [0; 32];
+        let command = setup.command(A.boot).map_err(|e| format!("{e:?}"))?;
+        let len = command.encode(&mut output);
+        assert_eq!(
+            &output[..len],
+            &[
+                2, 128, 4, 0, 8, 0, 201, 3, 7, 0, 0, 0, 42, 0, 0, 0, 4, 0, 16, 0, 0, 0, 0, 0
+            ]
+        );
+        assert_eq!(setup.phase(), Phase::Setup);
+        assert!(setup.ready(A.boot).is_err());
+    }
+    Ok(())
+}

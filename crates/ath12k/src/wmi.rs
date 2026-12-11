@@ -88,6 +88,13 @@ impl MessageId {
     /// Peer deletion confirmation event.
     pub const PEER_DELETED: Self = Self(0x6007);
 
+    /// Configure original hardware-link group on this PDEV.
+    pub const MLO_SETUP: Self = Self(0x48002);
+    /// Original hardware-link setup completion event.
+    pub const MLO_SETUP_COMPLETE: Self = Self(0x48002);
+    /// Publish readiness after every original hardware link completed setup.
+    pub const MLO_READY: Self = Self(0x48003);
+
     /// Manual single-user UL trigger command / trigger feedback event.
     pub const UL_OFDMA_SU: Self = Self(0x4d001);
     /// Manual multi-user UL trigger command / RX user information event.
