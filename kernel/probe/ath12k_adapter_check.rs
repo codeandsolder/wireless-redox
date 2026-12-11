@@ -1008,6 +1008,33 @@ mod startup_codegen {
     ) -> core::result::Result<bool, htc::PublishError> = Controller::publish_smps;
 
     #[used]
+    static UL_OFDMA_PREPARE: fn(
+        &Controller,
+        wireless_ath12k::ul_ofdma::Request<'_>,
+    ) -> core::result::Result<htc::Pending, htc::PrepareError> = Controller::prepare_ul_ofdma;
+    #[used]
+    static UL_OFDMA_PUBLISH: fn(
+        &Controller,
+        &super::service::Hif<Controller>,
+        &mut htc::Pending,
+        wireless_ath12k::ul_ofdma::Request<'_>,
+    ) -> core::result::Result<bool, htc::PublishError> = Controller::publish_ul_ofdma;
+    #[used]
+    static UL_OFDMA_EXPIRE: fn(
+        &Controller,
+        wireless_ath12k::ul_ofdma::Ticket,
+    ) -> core::result::Result<bool, htc_ingress::Error> = Controller::expire_ul_ofdma;
+    #[used]
+    static UL_OFDMA_DRAIN: fn(
+        &Controller,
+        wireless_ath12k::ul_ofdma::Ticket,
+    ) -> core::result::Result<(), htc_ingress::Error> = Controller::drain_ul_ofdma;
+    #[used]
+    static UL_OFDMA_RETIRE: fn(
+        &Controller,
+        wireless_ath12k::ul_ofdma::Ticket,
+    ) -> core::result::Result<(), htc_ingress::Error> = Controller::retire_ul_ofdma_fenced;
+    #[used]
     static ECHO_PREPARE: fn(&Controller) -> core::result::Result<htc::Pending, htc::PrepareError> =
         Controller::prepare_echo;
     #[used]

@@ -7,7 +7,10 @@
 //! wire count counts non-sentinel MSDU IDs, not pair/header words. Unknown
 //! raw IDs remain observable; only the token owner may resolve them.
 
-use crate::rx::{self, PacketKind};
+use crate::{
+    rx::{self, PacketKind},
+    status::Station,
+};
 use wireless_ieee80211::scatter::Cursor;
 
 const SENTINEL: u16 = 0x7fff;
@@ -23,6 +26,9 @@ pub enum Error {
     Version(u8),
     /// The counted record prefix is incomplete.
     Truncated,
+    /// The declared DMA extent is smaller than the header, unaligned,
+    /// or differs from the synchronized receive extent.
+    Extent,
     /// The final two-ID word would exceed the declared MSDU count.
     Count,
 }
@@ -32,8 +38,8 @@ pub enum Error {
 pub struct Header {
     /// Number of non-sentinel MSDU IDs in the counted prefix.
     pub count: u16,
-    /// Firmware's byte-length field; the actual synchronized RX extent
-    /// bounds parsing, as in the reference.
+    /// Firmware's byte-length field, checked against the original
+    /// synchronized raw `PCIe` receive extent.
     pub rx_bytes: u16,
     /// Wire version (four through fifteen).
     pub version: u8,
@@ -61,7 +67,7 @@ pub enum Record {
     Header {
         /// Current station index, absent before the first pair.
         wlan: Option<u16>,
-        /// Number of transmission attempts, zero if unspecified.
+        /// Raw four-bit transmission count code; units are not calibrated.
         attempts: u8,
         /// Raw two-bit transmission status.
         status: u8,
@@ -94,6 +100,150 @@ impl Record {
         ids.into_iter()
             .flatten()
             .map(move |id| Release { id, wlan })
+    }
+}
+
+/// Raw aggregate header-code histograms, independent of packet status.
+///
+/// Each header contributes once, regardless of the following token count.
+/// Neither histogram is an over-the-air attempt or delivered-packet denominator.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Counters {
+    /// Frequency of each four-bit count code (zero and fifteen retained).
+    pub count_codes: [u64; 16],
+    /// Frequency of each two-bit status code.
+    pub status_codes: [u64; 4],
+    /// Observed nonempty pair sections, including sections without headers.
+    pub groups: u64,
+    /// Token indications in those sections, not an MPDU count.
+    pub tokens: u64,
+    /// A counter overflowed and saturated; totals are then lower bounds.
+    pub saturated: bool,
+}
+
+impl Counters {
+    const fn add(value: &mut u64, increment: u64, saturated: &mut bool) {
+        if let Some(sum) = value.checked_add(increment) {
+            *value = sum;
+        } else {
+            *value = u64::MAX;
+            *saturated = true;
+        }
+    }
+
+    /// Accumulate disjoint observations without wrapping lifetime counters.
+    pub fn merge(&mut self, other: &Self) {
+        self.saturated |= other.saturated;
+        for (total, count) in self.count_codes.iter_mut().zip(other.count_codes) {
+            Self::add(total, count, &mut self.saturated);
+        }
+        for (total, count) in self.status_codes.iter_mut().zip(other.status_codes) {
+            Self::add(total, count, &mut self.saturated);
+        }
+        Self::add(&mut self.groups, other.groups, &mut self.saturated);
+        Self::add(&mut self.tokens, other.tokens, &mut self.saturated);
+    }
+
+    /// The reference driver's retry-code sum, not a calibrated retry count.
+    /// Returns None on overflow rather than inventing a usable total.
+    #[must_use = "Preserve unknown overflow rather than treating it as a valid retry sum"]
+    pub fn reference_retry_sum(&self) -> Option<u64> {
+        if self.saturated {
+            return None;
+        }
+        self.count_codes
+            .iter()
+            .enumerate()
+            .try_fold(0_u64, |sum, (code, count)| {
+                sum.checked_add(count.checked_mul(code.saturating_sub(1) as u64)?)
+            })
+    }
+
+    /// The reference driver's count of nonzero aggregate status headers.
+    /// Not a count of individual failed packets.
+    #[must_use = "Preserve unknown overflow rather than treating it as a valid failure sum"]
+    pub fn reference_failure_sum(&self) -> Option<u64> {
+        if self.saturated {
+            return None;
+        }
+        self.status_codes[1..]
+            .iter()
+            .try_fold(0_u64, |sum, count| sum.checked_add(*count))
+    }
+}
+
+/// One contiguous pair section of a validated notification.
+///
+/// Attribution
+/// requires at least one original accepted token, and every token in the
+/// section must independently resolve the same exact WCID incarnation.
+/// A header alone (or an unknown, duplicate or mixed token) cannot qualify
+/// an association lifetime. No header is assigned to an individual token.
+#[derive(Debug)]
+pub struct PairGroup {
+    wlan: Option<u16>,
+    station: Option<Station>,
+    ambiguous: bool,
+    counts: Counters,
+}
+
+impl PairGroup {
+    /// Start a new wire pair section (None for the unpaired prefix).
+    #[must_use = "Retain the original pair section while observing token releases"]
+    pub fn new(wlan: Option<u16>) -> Self {
+        Self {
+            wlan,
+            station: None,
+            ambiguous: false,
+            counts: Counters::default(),
+        }
+    }
+
+    /// Observe one decoded aggregate header in this section.
+    pub fn header(&mut self, attempts: u8, status: u8) {
+        let (Some(count), Some(state)) = (
+            self.counts.count_codes.get_mut(usize::from(attempts)),
+            self.counts.status_codes.get_mut(usize::from(status)),
+        ) else {
+            self.ambiguous = true;
+            return;
+        };
+        Counters::add(count, 1, &mut self.counts.saturated);
+        Counters::add(state, 1, &mut self.counts.saturated);
+        self.counts.groups = 1;
+    }
+
+    /// Observe a token indication and its original accepted owner, if any.
+    /// The owner must be projected before the terminal token is released.
+    pub fn token(&mut self, station: Option<Station>) {
+        Counters::add(&mut self.counts.tokens, 1, &mut self.counts.saturated);
+        self.counts.groups = 1;
+        match station {
+            Some(station) if Some(station.wlan) == self.wlan => {
+                if self.station.is_some_and(|original| original != station) {
+                    self.ambiguous = true;
+                } else {
+                    self.station = Some(station);
+                }
+            }
+            _ => self.ambiguous = true,
+        }
+    }
+
+    /// Original station identity, only for an unambiguous complete section.
+    #[must_use = "Only attribute complete unambiguous sections to their original station"]
+    pub const fn station(&self) -> Option<Station> {
+        if self.ambiguous || self.counts.tokens == 0 || self.counts.saturated {
+            None
+        } else {
+            self.station
+        }
+    }
+
+    /// Raw statistics even if attribution was not possible.
+    #[must_use = "Retain raw aggregate evidence independently of attribution"]
+    pub const fn counters(&self) -> &Counters {
+        &self.counts
     }
 }
 
@@ -131,11 +281,12 @@ pub struct Notification<'a, I> {
 
 impl<'a, I: Iterator<Item = &'a [u8]> + Clone> Notification<'a, I> {
     /// Validate the counted prefix of the complete synchronized RX frame.
-    /// Following bytes are ignored, as in the reference implementation.
+    /// Trailing complete words inside the declared extent are ignored
+    /// after the counted token prefix, as in the reference implementation.
     ///
     /// # Errors
     /// Invalid fixed header, packet type, unsupported version, or a
-    /// truncated/over-counted token prefix.
+    /// inconsistent declared DMA extent or truncated/over-counted token prefix.
     pub fn parse(fragments: I) -> Result<Self, Error> {
         let mut words = Cursor::new(fragments);
         let first = words.word().map_err(|_| Error::Header)?;
@@ -152,6 +303,11 @@ impl<'a, I: Iterator<Item = &'a [u8]> + Clone> Notification<'a, I> {
             rx_bytes: (first & 0xffff) as u16,
             version,
         };
+        let declared = usize::from(header.rx_bytes);
+        let actual = words.clone().remaining().map_err(|_| Error::Extent)?;
+        if declared.checked_sub(8) != Some(actual) || !declared.is_multiple_of(4) {
+            return Err(Error::Extent);
+        }
         let mut remaining = header.count;
         let mut wlan = None;
         let mut validation = words.clone();
@@ -184,6 +340,46 @@ impl<'a, I: Iterator<Item = &'a [u8]> + Clone> Notification<'a, I> {
             remaining = remaining.checked_sub(record.count())?;
             Some(record)
         })
+    }
+
+    /// Observe the counted prefix in original pair sections. The release
+    /// callback applies each token transition and returns its original
+    /// station identity only on the first accepted indication.
+    ///
+    /// The group callback sees complete nonempty sections, including
+    /// unpaired or ambiguous ones. A failing token transition does not
+    /// publish the unfinished section or replay completed ones.
+    ///
+    /// # Errors
+    /// The original error from the release callback.
+    pub fn observe_pairs<E>(
+        &self,
+        mut release: impl FnMut(Release) -> Result<Option<Station>, E>,
+        mut record: impl FnMut(&PairGroup),
+    ) -> Result<(), E> {
+        let mut group = PairGroup::new(None);
+        for word in self.records() {
+            match word {
+                Record::Pair { wlan } => {
+                    if group.counters().groups != 0 {
+                        record(&group);
+                    }
+                    group = PairGroup::new(Some(wlan));
+                }
+                Record::Header {
+                    attempts, status, ..
+                } => group.header(attempts, status),
+                Record::Tokens { .. } => {
+                    for indication in word.releases() {
+                        group.token(release(indication)?);
+                    }
+                }
+            }
+        }
+        if group.counters().groups != 0 {
+            record(&group);
+        }
+        Ok(())
     }
 
     /// Replay only the token-free indications, preserving pair context.

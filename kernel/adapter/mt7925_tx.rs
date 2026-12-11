@@ -17,9 +17,10 @@ use wireless_mt7925::{
     plane::Disposition,
     rx::{self, PacketKind},
     session::Epoch,
+    status::Station,
     token::{self, Completion, FirmwareProgress, Pool, Ticket},
     tx::{self, Reap, StageError},
-    txfree::{Notification, Record},
+    txfree::{Notification, PairGroup, Record},
 };
 
 pub(crate) struct TokenSlots<T>(KVVec<token::Slot<T>>);
@@ -59,6 +60,11 @@ pub(crate) trait Completions<T>: Send + Sync + 'static {
         publication: &mut impl tx::Publication<T, Error>,
     ) -> core::result::Result<usize, tx::Error<Error>>;
     fn complete(&self, completion: Completion<T>);
+    /// Project the original authorized pair identity before token reuse.
+    fn pair_station(&self, owner: &T, wlan: u16) -> Option<Station>;
+    /// Accumulate an original pair section under queue/status lock order.
+    /// Must not call the upper layer or enter the queue again.
+    fn record_pair(&self, epoch: Epoch, group: &PairGroup);
     fn record(&self, epoch: Epoch, record: Record);
     fn canceled(&self, owner: T);
 }
@@ -296,18 +302,26 @@ impl<T, C: Completions<T>, S: ReceiveSink> ReceiveSink for TxFreeSink<T, C, S> {
         let result: Result = {
             let mut slot = self.tx.queue.lock();
             let queue = slot.as_mut().ok_or(ENODEV)?;
-            note.releases().try_for_each(|release| {
-                if let FirmwareProgress::Complete(owner) =
-                    queue.firmware_free(epoch, release).map_err(|_| EIO)?
-                {
-                    // Wire count <= 1023, each indication can return at
-                    // most one owner. The entire batch capacity is reserved.
-                    self.retired
-                        .push_within_capacity(owner)
-                        .map_err(|_| EOVERFLOW)?;
-                }
-                Ok(())
-            })
+            note.observe_pairs(
+                |release| {
+                    let mut station = None;
+                    let progress = queue
+                        .firmware_free_observed(epoch, release, |owner| {
+                            station = release.wlan.and_then(|wlan|
+                                self.tx.completions.pair_station(owner, wlan));
+                        })
+                        .map_err(|_| EIO)?;
+                    if let FirmwareProgress::Complete(owner) = progress {
+                        // Wire count <= 1023, each indication can return at
+                        // most one owner. The entire batch capacity is reserved.
+                        self.retired
+                            .push_within_capacity(owner)
+                            .map_err(|_| EOVERFLOW)?;
+                    }
+                    Ok(station)
+                },
+                |group| self.tx.completions.record_pair(epoch, group),
+            )
         };
         // Even a later bad ownership transition must not discard earlier
         // terminal owners or report callbacks under the token mutex.
