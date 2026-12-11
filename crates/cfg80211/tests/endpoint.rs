@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 use core::num::NonZeroU64;
-use wireless_cfg80211::endpoint::{Error, Queue, Rejected, RetryWhen, State};
+use wireless_cfg80211::endpoint::{AssociationOwner, Error, Queue, Rejected, RetryWhen, State};
 
 #[test]
 fn bounded_fifo_wrap_and_exact_completion() -> Result<(), Error> {
@@ -227,5 +227,87 @@ fn rejected_shared_association_never_opens_host_fifo() -> Result<(), Error> {
     let (ticket, packet) = queue.dispatch()?.ok_or(Error::Storage)?;
     assert_eq!(packet.into_parts(), (joined, 11));
     queue.complete(ticket)?;
+    Ok(())
+}
+
+#[test]
+fn shared_close_retains_original_host_dispatch_until_real_join() -> Result<(), Error> {
+    let endpoint = NonZeroU64::MIN;
+    let mut queue = Queue::new(endpoint, [None, None])?;
+    let mut owner = AssociationOwner::new(endpoint);
+    queue.up()?;
+    let prepared = queue.prepare_activation(7)?;
+    owner.install(prepared.activation())?;
+    let original = prepared.commit();
+    queue.push(1).map_err(|_| Error::Storage)?;
+    queue.push(2).map_err(|_| Error::Storage)?;
+    let (dispatch, packet) = queue.dispatch()?.ok_or(Error::Storage)?;
+
+    // MLME may close shared data before the sleepable host close starts.
+    // The original admission identity remains, not the current endpoint
+    // snapshot (which becomes None when an ndo_stop races this operation).
+    owner.close();
+    assert_eq!(owner.active(), None);
+    assert_eq!(owner.close_target()?, Some(original));
+    assert!(owner.pending());
+    assert_eq!(queue.closed(Some(original)), Err(Error::Busy));
+    queue.down();
+    assert_eq!(queue.active(), None);
+    assert!(queue.matches_close(Some(original)));
+    assert_eq!(queue.closed(Some(original)), Err(Error::Busy));
+    assert_eq!(
+        queue.discard().ok_or(Error::Storage)?.into_parts(),
+        (original, 2)
+    );
+    assert_eq!(queue.closed(Some(original)), Err(Error::Busy));
+    assert_eq!(packet.into_parts(), (original, 1));
+    queue.complete(dispatch)?;
+    let receipt = queue.closed(Some(original))?;
+    assert_eq!(owner.install(original), Err(Error::Busy));
+    owner.join(receipt)?;
+    assert!(!owner.pending());
+    owner.join(receipt)?;
+    assert_eq!(owner.close_target()?, Some(original));
+
+    // Reusing the route after a new activation cannot let an old join
+    // close the replacement, even after the replacement itself closes.
+    queue.up()?;
+    let prepared = queue.prepare_activation(7)?;
+    owner.install(prepared.activation())?;
+    let replacement = prepared.commit();
+    assert_ne!(replacement, original);
+    assert_eq!(owner.join(receipt), Err(Error::Busy));
+    assert!(!queue.matches_close(Some(original)));
+    owner.close();
+    queue.deactivate();
+    assert_eq!(owner.join(receipt), Err(Error::Dispatch));
+    assert_eq!(queue.closed(Some(original)), Err(Error::Dispatch));
+    owner.join(queue.closed(Some(replacement))?)?;
+    assert_eq!(owner.close_target()?, Some(replacement));
+    Ok(())
+}
+
+#[test]
+fn private_association_join_cannot_consume_foreign_or_uncommitted_activation() -> Result<(), Error>
+{
+    let first = NonZeroU64::MIN;
+    let second = NonZeroU64::new(2).ok_or(Error::Storage)?;
+    let mut queue = Queue::<u8, u8, _>::new(first, [None])?;
+    let foreign = Queue::<u8, u8, _>::new(second, [None])?;
+    let mut owner = AssociationOwner::new(first);
+    assert_eq!(owner.join(foreign.closed(None)?), Err(Error::Dispatch));
+    owner.join(queue.closed(None)?)?;
+    queue.up()?;
+    let abandoned = queue.prepare_activation(3)?.activation();
+    assert_eq!(queue.closed(Some(abandoned)), Err(Error::Dispatch));
+    let prepared = queue.prepare_activation(3)?;
+    owner.install(prepared.activation())?;
+    let actual = prepared.commit();
+    owner.close();
+    queue.deactivate();
+    assert_eq!(queue.closed(Some(abandoned)), Err(Error::Dispatch));
+    assert_eq!(owner.join(queue.closed(None)?), Err(Error::Dispatch));
+    owner.join(queue.closed(Some(actual))?)?;
+    assert!(!owner.pending());
     Ok(())
 }

@@ -1603,28 +1603,14 @@ where
     /// requirement is deliberately separate from acknowledged removal.
     #[inline(never)]
     fn drain_exposed(&self, ticket: Ticket) -> DResult<Effect> {
-        let (origin, peer, recovery, endpoint, activation) =
-            self.core.terminal(self.wiphy, |frontend, _| {
-                let device = (self.project)(frontend)?;
-                let (origin, peer, recovery) = device.data.begin_exposed_drain(
-                    self.interface,
-                    ticket,
-                    crate::mt7925::monotonic_ms(),
-                )?;
-                let endpoint = device.endpoint(self.interface).ok_or(dispatch::Error::STALE)?;
-                let activation = endpoint.active();
-                Ok::<_, dispatch::Error>((origin, peer, recovery, endpoint, activation))
-            })??;
-        // Join the exact host producer outside Core and Port. The deferred
-        // terminal service alone drains the closed software FIFO.
-        if let Some(activation) = activation
-            && !endpoint.deactivate(activation)
-        {
-            return Err(dispatch::Error::STALE);
-        }
-        if !endpoint.association_drained() {
-            return Err(dispatch::Error::BUSY);
-        }
+        let (origin, peer, recovery) = self.core.terminal(self.wiphy, |frontend, _| {
+            (self.project)(frontend)?.data.begin_exposed_drain(
+                self.interface,
+                ticket,
+                crate::mt7925::monotonic_ms(),
+            )
+        })??;
+        self.join_host_close(ticket.connection())?;
         let result = self.port.with_live(|mut live| {
             let shared = self.core.terminal(self.wiphy, |frontend, _| {
                 (self.project)(frontend)?.data.retire_shared_for_drain(self.interface, ticket, peer)
@@ -2551,17 +2537,47 @@ where
         result
     }
 
+    /// Join the original endpoint outside both native serialization gates.
+    /// The retained shared activation identifies the old host association
+    /// even when the Linux endpoint has already begun administrative close.
+    #[inline(never)]
+    fn join_host_close(&self, connection: wireless_mac80211::mlme::ConnectionId) -> DResult<()> {
+        let (endpoint, activation) = self.core.terminal(self.wiphy, |frontend, _| {
+            let device = (self.project)(frontend)?;
+            if device.data.epoch() != self.port.epoch() {
+                return Err(dispatch::Error::STALE);
+            }
+            let activation = device.data.host_close_target(self.interface, connection)?;
+            let endpoint = device.endpoint(self.interface).ok_or(dispatch::Error::STALE)?;
+            Ok::<_, dispatch::Error>((endpoint, activation))
+        })??;
+        let receipt = endpoint.join_association_close(activation)?;
+        self.core.terminal(self.wiphy, |frontend, _| {
+            let device = (self.project)(frontend)?;
+            if device.data.epoch() != self.port.epoch()
+                || device.endpoint(self.interface).is_none_or(|current| !core::ptr::eq(&*current, &*endpoint))
+            {
+                return Err(dispatch::Error::STALE);
+            }
+            device.data.join_host_close(self.interface, connection, receipt)
+        })?
+    }
+
     /// Close ordinary data first, submit at most one terminal packet and
     /// park the original effect until physical completion. A joined TX
     /// cannot authorize WCID reuse: the separate fence is still required.
     #[inline(never)]
     pub(crate) fn terminate(&self, ticket: Ticket) -> DResult<Effect> {
-        let progress = self.core.terminal(self.wiphy, |frontend, _| {
+        self.core.terminal(self.wiphy, |frontend, _| {
             (self.project)(frontend)?.data.begin_termination(
                 self.interface,
                 ticket,
                 crate::mt7925::monotonic_ms(),
             )
+        })??;
+        self.join_host_close(ticket.connection())?;
+        let progress = self.core.terminal(self.wiphy, |frontend, _| {
+            (self.project)(frontend)?.data.termination_progress(self.interface, ticket)
         })??;
         match progress {
             TerminationProgress::Pending => Ok(Effect::NONE),

@@ -10,7 +10,7 @@ use core::num::{NonZeroU64, NonZeroUsize};
 use kernel::{prelude::*, sync::Arc};
 use wireless_cfg80211::{
     dispatch::{self, LinkTarget, Socket, Target, keys, operations::ControlFrame, replies},
-    endpoint::Activation,
+    endpoint::{Activation, AssociationOwner, ClosedActivation},
     inventory::{
         ChangeTicket, ChannelConfig, InterfaceId, InterfaceView, LinkId, LinkNumber, ProfileSource, Registry,
     },
@@ -336,7 +336,7 @@ pub(crate) struct StationOwner {
     pmf_notices: pmf::NoticeGate,
     pmf_inflight: Option<NoticeRoute>,
     key_pending: Option<KeyRoute>,
-    activation: Option<Activation<InterfaceRoute>>,
+    activation: AssociationOwner<InterfaceRoute>,
     data_drain: DataDrain,
     qos_map: Option<KVVec<u8>>,
     admin_effect: Option<mlme::Effect>,
@@ -425,7 +425,7 @@ impl StationOwner {
             pmf_notices: pmf::NoticeGate::new(),
             pmf_inflight: None,
             key_pending: None,
-            activation: None,
+            activation: AssociationOwner::new(id.wire()),
             data_drain: DataDrain::Open,
             qos_map: None,
             admin_effect: None,
@@ -540,7 +540,7 @@ impl StationOwner {
     }
 
     pub(crate) fn activation(&self) -> dispatch::Result<Activation<InterfaceRoute>> {
-        self.activation.ok_or(dispatch::Error::STALE)
+        self.activation.active().ok_or(dispatch::Error::STALE)
     }
 
     pub(crate) fn net(&self) -> &Net {
@@ -635,7 +635,7 @@ impl StationOwner {
         priority: PriorityInput,
         requested: Option<u8>,
     ) -> dispatch::Result<Route> {
-        self.activation.ok_or(dispatch::Error::NOT_CONNECTED)?;
+        self.activation.active().ok_or(dispatch::Error::NOT_CONNECTED)?;
         let original = self.original()?;
         let peer = self.peer()?;
         if requested.is_some() && !original.target.mld() {
@@ -681,6 +681,7 @@ impl StationOwner {
         }
         let native = self
             .activation
+            .active()
             .ok_or(dispatch::Error::NOT_CONNECTED)?
             .route();
         Ok(Link {
@@ -712,7 +713,7 @@ impl StationOwner {
     ) -> dispatch::Result<control::Delivery> {
         let peer = self.peer()?;
         let link = self.link(source.id)?;
-        if self.activation.is_none()
+        if self.activation.active().is_none()
             || link.binding.is_none()
             || link.native != source
             || source.peer != peer.lifetime()
@@ -1371,7 +1372,8 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         if self.faulted.is_some()
             || self.statuses.owns_interface(id)
             || owner.peer.is_some()
-            || owner.activation.is_some()
+            || owner.activation.active().is_some()
+            || owner.activation.pending()
             || owner.links.iter().any(Option::is_some)
             || owner.management.iter().any(Option::is_some)
             || owner.management_tx.occupied()
@@ -1464,7 +1466,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         id: InterfaceId,
         ticket: mlme::Ticket,
         now: u64,
-    ) -> dispatch::Result<TerminationProgress> {
+    ) -> dispatch::Result<()> {
         let owner = self.station_mut(id)?;
         let work = owner
             .native
@@ -1486,7 +1488,30 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         // Closing the shared scheduler is idempotent and preserves the
         // physical management binding, key owner and RF proof set.
         Self::close_station(owner, &mut self.radio, &mut self.rf.owner(), now, false)?;
-        let progress = if owner.management_tx.occupied() || owner.terminal_wait_capacity {
+        self.wake_credit();
+        if newly_retained {
+            self.wake_deadline();
+        }
+        Ok(())
+    }
+
+    /// Arm terminal TX only after the old host producer actually joined.
+    /// Revalidate the original work after releasing Core to join it.
+    pub(crate) fn termination_progress(
+        &mut self,
+        id: InterfaceId,
+        ticket: mlme::Ticket,
+    ) -> dispatch::Result<TerminationProgress> {
+        let owner = self.station_mut(id)?;
+        let work = owner.native.driver_work(ticket).map_err(dispatch::owners::mlme_error)?;
+        if !matches!(work, mlme::Work::Drain(_, retirement) if retirement.transmit)
+            || owner.admin_effect != Some(mlme::Effect { notice: None, work })
+            || owner.activation.active().is_some()
+            || owner.activation.pending()
+        {
+            return Err(dispatch::Error::STALE);
+        }
+        Ok(if owner.management_tx.occupied() || owner.terminal_wait_capacity {
             TerminationProgress::Pending
         } else if owner.management_tx.terminal_result(ticket).is_some() {
             TerminationProgress::Joined
@@ -1496,12 +1521,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             // it cannot be lost between a BUSY result and parking.
             owner.terminal_wait_capacity = true;
             TerminationProgress::Submit
-        };
-        self.wake_credit();
-        if newly_retained {
-            self.wake_deadline();
-        }
-        Ok(progress)
+        })
     }
 
     /// Return the exact private peer for physical CPU-only retirement.
@@ -1665,7 +1685,8 @@ impl<R: rf::PolicyProvider> Datapath<R> {
                 !matches!(effect.work,
                 mlme::Work::Drain(current, _) | mlme::Work::Recover(current) if current == ticket)
             })
-            || owner.activation.is_some()
+            || owner.activation.active().is_some()
+            || owner.activation.pending()
             || owner.management.iter().any(Option::is_some)
         {
             return Err(dispatch::Error::STALE);
@@ -2580,7 +2601,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             super::mt7925_runtime_control::notices::Kind::Live(
                 mlme::Notice::Associated(..) | mlme::Notice::Roamed(..) | mlme::Notice::Port(..)
             )
-        ) && owner.activation.is_none()
+        ) && owner.activation.active().is_none()
         {
             return Err(dispatch::Error::NOT_CONNECTED);
         }
@@ -2846,7 +2867,8 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         if self.faulted.is_some()
             || self.statuses.owns_interface(id)
             || owner.peer.is_some()
-            || owner.activation.is_some()
+            || owner.activation.active().is_some()
+            || owner.activation.pending()
             || owner.links.iter().any(Option::is_some)
             || owner.management.iter().any(Option::is_some)
             || owner.management_tx.occupied()
@@ -2881,6 +2903,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         }
         let result = Connection::drained(&mut owner.connection, &mut owner.native, ticket, now);
         if let Ok(retired) = &result {
+            owner.activation = AssociationOwner::new(id.wire());
             owner.private_peer = None;
             owner.retirement_wait = false;
             owner.selected_channel = None;
@@ -2902,7 +2925,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         id: InterfaceId,
     ) -> dispatch::Result<()> {
         let owner = Self::find_mut(&mut self.stations, id.wire())?;
-        if owner.peer.is_some() || owner.data_drain == DataDrain::Pending {
+        if owner.peer.is_some() || owner.activation.pending() || owner.data_drain == DataDrain::Pending {
             return Err(dispatch::Error::BUSY);
         }
         let connection = owner
@@ -2965,7 +2988,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             let prepared = owner.prepared.as_ref().ok_or(dispatch::Error::STALE)?;
             if binding.source() != source
                 || source.interface() != owner.physical
-                || owner.activation.is_some()
+                || owner.activation.active().is_some()
                 || association.links != 1
                 || association.dormant != 0
                 || link.id != 0
@@ -3117,7 +3140,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         // Subsequent controlled-port transitions require the already
         // committed activation. Both TX resolve and RX delivery reject
         // absent activation, including the interval before host commit.
-        if owner.activation.is_some() != required.is_none() {
+        if owner.activation.active().is_some() != required.is_none() {
             return Err(dispatch::Error::STALE);
         }
         let original = owner.original()?;
@@ -3479,7 +3502,8 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             .ok_or(dispatch::Error::NOT_CONNECTED)?;
         if activation.endpoint() != id.wire()
             || registry.running(id)? != connection.binding().activation()
-            || owner.activation.is_some()
+            || owner.activation.active().is_some()
+            || owner.activation.pending()
             || owner.data_drain != DataDrain::Open
             || !owner
                 .links
@@ -3489,8 +3513,35 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         {
             return Err(dispatch::Error::STALE);
         }
-        owner.activation = Some(activation);
-        Ok(())
+        owner.activation.install(activation).map_err(|_| dispatch::Error::STALE)
+    }
+
+    /// Obtain the old host activation only from the original connection,
+    /// not from whichever association the endpoint happens to expose.
+    pub(crate) fn host_close_target(
+        &self,
+        id: InterfaceId,
+        expected: mlme::ConnectionId,
+    ) -> dispatch::Result<Option<Activation<InterfaceRoute>>> {
+        let owner = Self::find(&self.stations, id.wire())?;
+        if owner.native.current() != Some(expected)
+            || owner.connection.as_ref().is_none_or(|connection| connection.binding().id() != expected)
+        {
+            return Err(dispatch::Error::STALE);
+        }
+        owner.activation.close_target().map_err(|_| dispatch::Error::BUSY)
+    }
+
+    /// Join the actual endpoint closure after leaving Core and Port.
+    pub(crate) fn join_host_close(
+        &mut self,
+        id: InterfaceId,
+        expected: mlme::ConnectionId,
+        receipt: ClosedActivation<InterfaceRoute>,
+    ) -> dispatch::Result<()> {
+        self.host_close_target(id, expected)?;
+        let owner = Self::find_mut(&mut self.stations, id.wire())?;
+        owner.activation.join(receipt).map_err(|_| dispatch::Error::STALE)
     }
 
     /// Revoke exactly the old endpoint activation before a physical primary
@@ -3503,7 +3554,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
     ) -> dispatch::Result<()> {
         let owner = Self::find_mut(&mut self.stations, id.wire())?;
         if owner.native.current() != Some(expected)
-            || owner.activation.is_some_and(|active| active != activation)
+            || !owner.activation.matches(activation)
         {
             return Err(dispatch::Error::STALE);
         }
@@ -4133,7 +4184,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
     /// Data retirement does not discard an original management exchange.
     /// The control owner closes those producers separately.
     fn close_data(owner: &mut StationOwner, radio: &mut Radio<CpuPacket>) -> dispatch::Result<()> {
-        owner.activation = None;
+        owner.activation.close();
         if owner.data_drain != DataDrain::Open {
             return Ok(());
         }
@@ -4168,7 +4219,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             return Err(dispatch::Error::PROTOCOL);
         }
         let owner = Self::find(&self.stations, id.wire())?;
-        if owner.activation.is_some() || owner.data_drain != DataDrain::Pending {
+        if owner.activation.active().is_some() || owner.data_drain != DataDrain::Pending {
             return Err(dispatch::Error::PROTOCOL);
         }
         let Some(peer) = owner.peer.as_ref() else {
@@ -4229,7 +4280,8 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         if owner.native.current() != Some(expected) {
             return Err(dispatch::Error::STALE);
         }
-        if owner.activation.is_some()
+        if owner.activation.active().is_some()
+            || owner.activation.pending()
             || owner.data_drain != DataDrain::Drained
             || self.faulted.is_some()
             || self.statuses.owns_interface(id)
@@ -4271,7 +4323,8 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             || owner.terminal_connection.is_some()
             || owner.client_rf.is_some()
             || owner.native.current().is_some()
-            || owner.activation.is_some()
+            || owner.activation.active().is_some()
+            || owner.activation.pending()
             || owner.links.iter().any(Option::is_some)
             || owner.management.iter().any(Option::is_some)
             || owner.management_tx.occupied()
@@ -4348,7 +4401,7 @@ where
                 return Err(dispatch::Error::BUSY);
             }
             let owner = Self::find(&self.stations, activation.endpoint())?;
-            if owner.activation != Some(activation) {
+            if owner.activation.active() != Some(activation) {
                 return Err(dispatch::Error::STALE);
             }
             let protocol = packet

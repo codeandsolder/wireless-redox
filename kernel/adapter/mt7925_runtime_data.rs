@@ -263,10 +263,16 @@ where
             }
             device.data.deactivate(self.id, self.connection, activation)
         })??;
-        if !self.endpoint.deactivate(activation) {
-            return Err(dispatch::Error::STALE);
-        }
-        Ok(())
+        let receipt = self.endpoint.join_association_close(Some(activation))?;
+        self.core.terminal(self.id.wiphy(), |frontend, _| {
+            let device = (self.project)(frontend)?;
+            if device.data.epoch() != self.port.epoch()
+                || device.endpoint(self.id).is_none_or(|endpoint| !core::ptr::eq(&*endpoint, &*self.endpoint))
+            {
+                return Err(dispatch::Error::STALE);
+            }
+            device.data.join_host_close(self.id, self.connection, receipt)
+        })?
     }
 
     /// Join the original shared peer only after host closure, software

@@ -20,7 +20,7 @@ use kernel::{
 };
 use wireless_cfg80211::{
     dispatch,
-    endpoint::{self, Activation, Queue, Rejected, RetryWhen},
+    endpoint::{self, Activation, ClosedActivation, Queue, Rejected, RetryWhen},
 };
 
 use super::{
@@ -200,7 +200,7 @@ fn queue_error(error: endpoint::Error) -> Error {
 
 #[derive(Clone, Copy)]
 enum Close<R> {
-    Association(Activation<R>),
+    Association(Option<Activation<R>>),
     Down,
     Remove,
 }
@@ -270,12 +270,6 @@ impl<C: Transmit> Endpoint<C> {
         let _ = self.close(Close::Remove, None);
     }
 
-    /// Return the exact current endpoint/association activation for
-    /// retaining with a qualified native RX route.
-    pub(crate) fn active(&self) -> Option<Activation<C::Route>> {
-        self.state.lock().queue.active()
-    }
-
     /// No original host TX dispatch or queued skb remains, and the
     /// close operation joined its RX producer. The caller retains the
     /// original endpoint while inspecting this state.
@@ -309,26 +303,44 @@ impl<C: Transmit> Endpoint<C> {
         Ok(activation)
     }
 
-    /// Close and join exactly the old association before firmware link
-    /// changes. Call outside Core, the native command/Port gate and the
-    /// endpoint's own producer callbacks. Never close a replacement.
-    pub(crate) fn deactivate(&self, activation: Activation<C::Route>) -> bool {
-        self.close(Close::Association(activation), None)
+    /// Join the original host RX and TX producers, returning the exact FIFO
+    /// closure receipt. Even an already inactive queue must join the
+    /// transition mutex: ndo_stop/removal can still be flushing its worker.
+    /// Call outside Core, Port and the endpoint's producer callbacks.
+    pub(crate) fn join_association_close(
+        &self,
+        expected: Option<Activation<C::Route>>,
+    ) -> dispatch::Result<ClosedActivation<C::Route>> {
+        let _transition = self.transition.lock();
+        if !self.close_locked(Close::Association(expected), None) {
+            return Err(dispatch::Error::STALE);
+        }
+        let state = self.state.lock();
+        if state.closing {
+            return Err(dispatch::Error::PROTOCOL);
+        }
+        state.queue.closed(expected).map_err(|error| match error {
+            endpoint::Error::Busy => dispatch::Error::BUSY,
+            _ => dispatch::Error::STALE,
+        })
     }
 
     fn close(&self, close: Close<C::Route>, notify: Option<Device>) -> bool {
         let _transition = self.transition.lock();
+        self.close_locked(close, notify)
+    }
+
+    /// The caller retains the original transition mutex.
+    fn close_locked(&self, close: Close<C::Route>, notify: Option<Device>) -> bool {
         {
             // Close waits for in-flight RX publication, but does not hold
             // this mutex while joining TX: MCU progress may use RX workers.
             let _receive = self.receive.lock();
             let mut state = self.state.lock();
-            if let Close::Association(expected) = close {
-                match state.queue.active() {
-                    Some(current) if current != expected => return false,
-                    None => return state.queue.drained(),
-                    Some(_) => {}
-                }
+            if let Close::Association(expected) = close
+                && !state.queue.matches_close(expected)
+            {
+                return false;
             }
             // Shared activation takes only state while holding Core.
             // Prevent new activation through the entire unlocked drain.

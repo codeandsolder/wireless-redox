@@ -48,12 +48,126 @@ impl<R: Copy> Activation<R> {
     }
 }
 
+/// Evidence that the original host FIFO and dispatch are closed and empty.
+/// The platform must also join its RX publication and worker before it
+/// passes this receipt back to the shared association owner.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ClosedActivation<R> {
+    endpoint: NonZeroU64,
+    activation: Option<Activation<R>>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Admission<R> {
+    Private,
+    Active(Activation<R>),
+    Closing(Activation<R>),
+    Joined(Activation<R>),
+}
+
+/// Retain the original host activation across shared association closure.
+/// Closing rejects new shared submissions immediately, but the original
+/// host producer must still join before replacement or peer retirement.
+#[derive(Debug)]
+pub struct AssociationOwner<R> {
+    endpoint: NonZeroU64,
+    admission: Admission<R>,
+}
+
+impl<R: Copy + Eq> AssociationOwner<R> {
+    /// A new association with no exposed host activation.
+    #[must_use = "retain the original host endpoint identity"]
+    pub const fn new(endpoint: NonZeroU64) -> Self {
+        Self {
+            endpoint,
+            admission: Admission::Private,
+        }
+    }
+
+    /// The exact active shared data admission, never a retiring owner.
+    #[must_use = "qualify only current shared data admission"]
+    pub const fn active(&self) -> Option<Activation<R>> {
+        match self.admission {
+            Admission::Active(activation) => Some(activation),
+            _ => None,
+        }
+    }
+
+    /// Whether a closed shared activation still owes host producer join.
+    #[must_use = "block peer retirement until original host producers join"]
+    pub const fn pending(&self) -> bool {
+        matches!(self.admission, Admission::Closing(_))
+    }
+
+    /// Publish the exact private host activation after all shared checks.
+    ///
+    /// # Errors
+    /// Foreign endpoint or an active/unjoined previous activation.
+    pub fn install(&mut self, activation: Activation<R>) -> Result<(), Error> {
+        if activation.endpoint != self.endpoint {
+            return Err(Error::Dispatch);
+        }
+        if self.active().is_some() || self.pending() {
+            return Err(Error::Busy);
+        }
+        self.admission = Admission::Active(activation);
+        Ok(())
+    }
+
+    /// Close shared admission while retaining the original activation.
+    pub const fn close(&mut self) {
+        if let Admission::Active(activation) = self.admission {
+            self.admission = Admission::Closing(activation);
+        }
+    }
+
+    /// Match an exact activation even when its host close is already joined.
+    #[must_use = "never close a different association incarnation"]
+    pub fn matches(&self, activation: Activation<R>) -> bool {
+        match self.admission {
+            Admission::Active(current)
+            | Admission::Closing(current)
+            | Admission::Joined(current) => current == activation,
+            Admission::Private => false,
+        }
+    }
+
+    /// Resolve the exact original host close target, retaining it across
+    /// duplicate or concurrent administrative close operations.
+    ///
+    /// # Errors
+    /// The shared association is still admitting data.
+    pub const fn close_target(&self) -> Result<Option<Activation<R>>, Error> {
+        match self.admission {
+            Admission::Private => Ok(None),
+            Admission::Active(_) => Err(Error::Busy),
+            Admission::Closing(activation) | Admission::Joined(activation) => Ok(Some(activation)),
+        }
+    }
+
+    /// Join only the actual host FIFO closure of this exact activation.
+    /// A duplicate receipt is harmless until a new activation is installed.
+    ///
+    /// # Errors
+    /// Shared admission is open or the receipt belongs to a different owner.
+    pub fn join(&mut self, receipt: ClosedActivation<R>) -> Result<(), Error> {
+        if receipt.endpoint != self.endpoint || self.close_target()? != receipt.activation {
+            return Err(Error::Dispatch);
+        }
+        if let Some(activation) = receipt.activation {
+            self.admission = Admission::Joined(activation);
+        }
+        Ok(())
+    }
+}
+
 /// Private association activation. The serial is consumed before the
 /// shared owner joins, but no packet admission exists until commit.
 #[must_use = "publish only after the original shared association joins"]
 #[derive(Debug)]
 pub struct PreparedActivation<'a, R> {
     slot: &'a mut Option<Activation<R>>,
+    last: &'a mut Option<Activation<R>>,
     activation: Activation<R>,
 }
 
@@ -68,6 +182,7 @@ impl<R: Copy> PreparedActivation<'_, R> {
     #[must_use = "retain the original admitted association"]
     pub const fn commit(self) -> Activation<R> {
         *self.slot = Some(self.activation);
+        *self.last = Some(self.activation);
         self.activation
     }
 }
@@ -146,6 +261,7 @@ pub struct Queue<R, T, S> {
     endpoint: NonZeroU64,
     state: State,
     active: Option<Activation<R>>,
+    last: Option<Activation<R>>,
     serial: u64,
     dispatch_serial: u64,
     dispatch: Option<(Dispatch, Activation<R>)>,
@@ -172,6 +288,7 @@ impl<R: Copy + Eq, T, S: AsMut<[Option<Packet<R, T>>]> + AsRef<[Option<Packet<R,
             endpoint,
             state: State::Down,
             active: None,
+            last: None,
             serial: 0,
             dispatch_serial: 0,
             dispatch: None,
@@ -200,6 +317,37 @@ impl<R: Copy + Eq, T, S: AsMut<[Option<Packet<R, T>>]> + AsRef<[Option<Packet<R,
     #[must_use = "use the exact current activation"]
     pub const fn active(&self) -> Option<Activation<R>> {
         self.active
+    }
+
+    /// Match the exact last committed activation even if the host worker
+    /// or administrative callback has already closed admission.
+    /// A never-exposed association has no original host packet owners.
+    #[must_use = "do not close a replacement association"]
+    pub fn matches_close(&self, expected: Option<Activation<R>>) -> bool {
+        match expected {
+            Some(activation) => self.last == Some(activation),
+            None => self.active.is_none() && self.drained(),
+        }
+    }
+
+    /// Obtain the original closure receipt after no queued or dispatched
+    /// owner remains. An unexposed association uses no activation target.
+    /// The platform must separately serialize and join non-FIFO producers.
+    ///
+    /// # Errors
+    /// Admission or packets remain, or the target is not the last committed
+    /// activation of this original endpoint.
+    pub fn closed(&self, expected: Option<Activation<R>>) -> Result<ClosedActivation<R>, Error> {
+        if self.active.is_some() || !self.drained() {
+            return Err(Error::Busy);
+        }
+        if !self.matches_close(expected) {
+            return Err(Error::Dispatch);
+        }
+        Ok(ClosedActivation {
+            endpoint: self.endpoint,
+            activation: expected,
+        })
     }
 
     /// Number of queued packet owners, excluding the outstanding dispatch.
@@ -272,6 +420,7 @@ impl<R: Copy + Eq, T, S: AsMut<[Option<Packet<R, T>>]> + AsRef<[Option<Packet<R,
         self.serial = serial.get();
         Ok(PreparedActivation {
             slot: &mut self.active,
+            last: &mut self.last,
             activation: active,
         })
     }
