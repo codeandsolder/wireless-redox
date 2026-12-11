@@ -7,6 +7,7 @@
 
 use core::num::{NonZeroU16, NonZeroUsize};
 use kernel::{
+    alloc::KVBox,
     device::{Bound, Core, Device},
     pci,
     prelude::*,
@@ -127,6 +128,11 @@ enum PowerState {
     Faulted,
 }
 
+struct RetirementLayouts {
+    station: wireless_mt7925::station::retirement::Layout,
+    hif: hif::PcieGateLayout,
+}
+
 /// PCI/firmware and control owner independent of the installed ring workers.
 pub(crate) struct Context {
     pub(crate) resources: Resources,
@@ -139,6 +145,7 @@ pub(crate) struct Context {
     power: PowerState,
     images: Images,
     inventory: Option<device_config::Inventory>,
+    retirement_layouts: Option<RetirementLayouts>,
     radio: regulatory::Regulatory,
     host_gate: Arc<regulatory_gate::Gate>,
     scan_routes: Arc<mt7925_scan::Routes>,
@@ -146,7 +153,7 @@ pub(crate) struct Context {
     pub(crate) offchannel: Arc<Controller>,
     pub(crate) cqm: Arc<mt7925_cqm::Controller>,
     receive_filter: Arc<Mutex<filter::Owner>>,
-    channels: KBox<regulatory::Table>,
+    channels: KVBox<regulatory::Table>,
     policy_scratch: KVVec<u8>,
 }
 
@@ -294,6 +301,11 @@ impl Context {
         {
             return Err(Failure::Kernel(EBUSY));
         }
+        let layout = self
+            .retirement_layouts
+            .as_ref()
+            .ok_or(Failure::Kernel(ENODEV))?
+            .hif;
         if let Err(error) = engine.suspend_hif(&mut self.hif, &mut self.sleep_policy) {
             if !engine.ordinary_admitted() {
                 self.power = PowerState::Faulted;
@@ -303,6 +315,7 @@ impl Context {
         // Every subsequent failure retains closed submission and requires
         // recovery; don't pretend a partial suspend is an awake device.
         self.power = PowerState::Faulted;
+        Self::observe_hif_gate(&self.control, layout, true).map_err(Failure::Kernel)?;
         let pause = registered.pause_and_join();
         if !pause.succeeded() {
             return Err(Failure::Pause(pause));
@@ -354,6 +367,11 @@ impl Context {
         {
             return Err(Failure::Kernel(EBUSY));
         }
+        let layout = self
+            .retirement_layouts
+            .as_ref()
+            .ok_or(Failure::Kernel(ENODEV))?
+            .hif;
         if self.power == PowerState::Sleeping {
             self.power = PowerState::Faulted;
             let mut port = ControlPlane::port(&self.control);
@@ -370,6 +388,7 @@ impl Context {
             &mut self.hif,
             &mut self.sleep_policy,
             &mut self.receive_filter.lock(),
+            || Self::observe_hif_gate(&self.control, layout, false),
         );
         match result {
             Ok(()) => {
@@ -387,6 +406,178 @@ impl Context {
                 }
                 Err(Failure::Power(error))
             }
+        }
+    }
+
+    /// Bind the independently verified board firmware layout to this
+    /// boot epoch. The caller derived it from the retained image bytes.
+    pub(crate) fn qualify_retirement_layouts(
+        &mut self,
+        station: wireless_mt7925::station::retirement::Layout,
+        hif: hif::PcieGateLayout,
+    ) -> Result {
+        if !self.ready_for(self.resources.epoch()) || self.retirement_layouts.is_some() {
+            return Err(EBUSY);
+        }
+        self.retirement_layouts = Some(RetirementLayouts { station, hif });
+        Ok(())
+    }
+
+    /// Check the firmware-owned PCIe HIF gate while publication is closed.
+    /// The suspend flag is stored after event publication; a transient
+    /// incomplete observation must not qualify the hardware transition.
+    fn observe_hif_gate(
+        control: &Arc<ControlPlane>,
+        layout: hif::PcieGateLayout,
+        suspended: bool,
+    ) -> Result {
+        use wireless_mt7925::{boot::Control, mmio::Address};
+        let mut time = LinuxTime;
+        let deadline = time.now_ms().saturating_add(100);
+        let mut port = ControlPlane::port(control);
+        loop {
+            let observation = port
+                .observe_runtime(|regs| {
+                    layout.observe(suspended, |address| {
+                        regs.read(Address::Physical(address))
+                            .map_err(boot::Error::Register)
+                    })
+                })
+                .map_err(|_| EIO)?;
+            match observation {
+                hif::GateObservation::Confirmed => return Ok(()),
+                hif::GateObservation::Pending => {}
+                hif::GateObservation::LayoutMismatch => return Err(ENODEV),
+                hif::GateObservation::Unavailable | hif::GateObservation::Recovery => return Err(EIO),
+            }
+            if time.now_ms() >= deadline {
+                return Err(ETIMEDOUT);
+            }
+            time.sleep_ms(1);
+        }
+    }
+
+    /// Require actual firmware and PLE retirement before completing the
+    /// peer's removal transaction, including the physical hardware table.
+    /// This is only an autonomous cleanup
+    /// observation; old host RX/TXS publication still needs its own fence.
+    #[inline(never)]
+    pub(crate) fn observe_peer_removal<EV: Events, S: ReceiveSink, D, F>(
+        &self,
+        engine: &Engine<EV, S, D, F>,
+        station: wireless_mt7925::status::Station,
+    ) -> Result {
+        use wireless_mt7925::{boot::Control, mmio::Address, station::retirement::{Observation, PeerCleanup}};
+        if !self.ready_for(station.epoch) || !engine.matches_mailbox(&self.mailbox) {
+            return Err(ENODEV);
+        }
+        let layout = self.retirement_layouts.as_ref().ok_or(ENODEV)?.station;
+        let mut cleanup = PeerCleanup::new(layout, station);
+        let wtbl = layout.wtbl(station).ok_or(EINVAL)?;
+        let mut time = LinuxTime;
+        let deadline = time.now_ms().saturating_add(100);
+        let mut port = ControlPlane::port(&self.control);
+        loop {
+            let observation = port
+                .observe_runtime(|regs| {
+                    cleanup.observe(|address| {
+                        regs.read(Address::Physical(address))
+                            .map_err(boot::Error::Register)
+                    })
+                })
+                .map_err(|_| EIO)?;
+            match observation {
+                Observation::Clean => {
+                    match self.observe_peer_wtbl(engine, layout, wtbl)? {
+                        Observation::Clean => return Ok(()),
+                        Observation::Pending => cleanup = PeerCleanup::new(layout, station),
+                        Observation::LayoutMismatch => return Err(ENODEV),
+                        Observation::InvalidStation => return Err(EINVAL),
+                        Observation::Unavailable | Observation::Recovery => return Err(EIO),
+                    }
+                }
+                Observation::Pending => {}
+                Observation::LayoutMismatch => return Err(ENODEV),
+                Observation::InvalidStation => return Err(EINVAL),
+                Observation::Unavailable | Observation::Recovery => return Err(EIO),
+            }
+            if time.now_ms() >= deadline {
+                return Err(ETIMEDOUT);
+            }
+            time.sleep_ms(1);
+        }
+    }
+
+    // One exclusive command owner covers the live dispatch check, the
+    // bank-qualified hardware reads and the subsequent SRAM/PLE recheck.
+    // No physical register lock is retained while waiting for firmware.
+    #[inline(never)]
+    fn observe_peer_wtbl<EV: Events, S: ReceiveSink, D, F>(
+        &self,
+        engine: &Engine<EV, S, D, F>,
+        layout: wireless_mt7925::station::retirement::Layout,
+        wtbl: wireless_mt7925::station::retirement::Wtbl,
+    ) -> Result<wireless_mt7925::station::retirement::Observation> {
+        use wireless_mt7925::{boot::Control, mmio::Address, station::retirement::Observation};
+        engine.command(|transport| {
+            if transport.epoch() != wtbl.station().epoch {
+                return Err(ENODEV);
+            }
+            let mut port = ControlPlane::port(&self.control);
+            let before = port.observe_runtime(|regs| {
+                wtbl.guard(|address| regs.read(Address::Physical(address)).map_err(boot::Error::Register))
+            }).map_err(|_| EIO)?;
+            if before != Observation::Clean {
+                return Ok(before);
+            }
+            let observed = wtbl.observe(transport).map_err(|_| EIO)?;
+            let after = port.observe_runtime(|regs| {
+                let mut read = |address| regs.read(Address::Physical(address)).map_err(boot::Error::Register);
+                let guard = wtbl.guard(&mut read)?;
+                if guard != Observation::Clean {
+                    return Ok(guard);
+                }
+                layout.observe(wtbl.station(), read)
+            }).map_err(|_| EIO)?;
+            Ok(if after == Observation::Clean { observed } else { after })
+        })?
+    }
+
+    /// Confirm firmware-local BSS and MLD cleanup independently of the
+    /// scheduler and host event fence.
+    pub(crate) fn observe_bss_removal(
+        &self,
+        station: wireless_mt7925::status::Station,
+        bss: u8,
+    ) -> Result {
+        use wireless_mt7925::{boot::Control, mmio::Address, station::retirement::BssObservation};
+        if !self.ready_for(station.epoch) {
+            return Err(ENODEV);
+        }
+        let layout = self.retirement_layouts.as_ref().ok_or(ENODEV)?.station;
+        let mut time = LinuxTime;
+        let deadline = time.now_ms().saturating_add(100);
+        let mut port = ControlPlane::port(&self.control);
+        loop {
+            let observation = port
+                .observe_runtime(|regs| {
+                    layout.observe_bss(bss, |address| {
+                        regs.read(Address::Physical(address))
+                            .map_err(boot::Error::Register)
+                    })
+                })
+                .map_err(|_| EIO)?;
+            match observation {
+                BssObservation::Clean => return Ok(()),
+                BssObservation::Pending => {}
+                BssObservation::LayoutMismatch => return Err(ENODEV),
+                BssObservation::InvalidBss => return Err(EINVAL),
+                BssObservation::Unavailable | BssObservation::Recovery => return Err(EIO),
+            }
+            if time.now_ms() >= deadline {
+                return Err(ETIMEDOUT);
+            }
+            time.sleep_ms(1);
         }
     }
 
@@ -675,6 +866,38 @@ impl Context {
         .map_err(Failure::Offchannel)
     }
 
+    /// Apply the selected client's additional SKU ceilings while every
+    /// physical RF producer is absent. Live owns the station proof and
+    /// Port excludes new offchannel or TX publication.
+    #[inline(never)]
+    pub(crate) fn apply_client_power<EV: Events, S: ReceiveSink, T: DataTx, F>(
+        &mut self,
+        engine: &Engine<EV, S, T, F>,
+        plan: &regulatory::ClientPowerPlan,
+    ) -> core::result::Result<(), Failure> {
+        if !self.rf_allowed() || !self.ready_for(self.resources.epoch()) || !self.offchannel_idle()
+        {
+            return Err(Failure::Kernel(EBUSY));
+        }
+        engine.check_data_idle().map_err(Failure::Kernel)?;
+        engine
+            .command(|transport| {
+                self.radio.apply_client_power(
+                    &mut self.channels,
+                    plan,
+                    transport,
+                    self.policy_scratch.as_mut_slice(),
+                )
+            })
+            .map_err(Failure::Kernel)?
+            .map_err(Failure::Regulatory)?;
+        if !self.rf_allowed() {
+            self.radio.close();
+            return Err(Failure::Kernel(EAGAIN));
+        }
+        Ok(())
+    }
+
     /// Program the complete country, channel and power configuration
     /// using the retained original firmware and preallocated workspace.
     pub(crate) fn apply_regulatory<EV: Events, S: ReceiveSink, T: DataTx, F>(
@@ -720,8 +943,8 @@ impl Context {
 // Separate heap construction from the wider preparation graph; the table
 // has a large inline channel and rule inventory.
 #[inline(never)]
-fn allocate_channels() -> Result<KBox<regulatory::Table>> {
-    let output = KBox::new_uninit(GFP_KERNEL)?;
+fn allocate_channels() -> Result<KVBox<regulatory::Table>> {
+    let output = KVBox::new_uninit(GFP_KERNEL)?;
     Ok(output.write(const { regulatory::Table::new() }))
 }
 
@@ -787,6 +1010,7 @@ impl Context {
                 power: PowerState::Awake,
                 images,
                 inventory: None,
+                retirement_layouts: None,
                 radio: regulatory::Regulatory::new(epoch),
                 host_gate,
                 scan_routes,

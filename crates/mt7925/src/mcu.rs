@@ -113,12 +113,157 @@ pub enum Error {
     ScatterAlias,
     /// Response is shorter than its command-specific minimum extent.
     TruncatedResponse,
+    /// Invalid register query address, length, or request fields.
+    InvalidRegisterRequest,
+    /// Register response has invalid reserved bytes or TLV geometry.
+    InvalidRegisterResponse,
     /// Response sequence does not match the outstanding request.
     WrongSequence,
     /// The response carries the unsolicited-event indication.
     Unsolicited,
-    /// Returned unified result identifies another command.
+    /// The response belongs to another command or command namespace.
     WrongCommand,
+}
+
+/// A validated, read-only register query. The original encoded request
+/// stays borrowed until its entire address list has been matched.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RegisterQuery<'a>(&'a [u8]);
+
+/// Values of a completely matched register response in request order.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RegisterValues<'a>(&'a [u8]);
+
+const REGISTER_TLV_LEN: usize = 12;
+const REGISTER_PREFIX: usize = 4;
+const REGISTER_TLV_HEADER: [u8; 4] = [0, 0, 12, 0];
+
+impl<'a> RegisterQuery<'a> {
+    /// Unified register access query.
+    pub const COMMAND: Command = Command::Unified {
+        id: 0x0d,
+        operation: Operation::Query,
+    };
+    /// Solicited register access response.
+    pub const EVENT: u8 = 6;
+    /// The firmware response buffer admits at most 124 tag-zero TLVs.
+    pub const MAX_REGISTERS: usize = 124;
+    /// Maximum exact request extent, with no trailing union padding.
+    pub const MAX_REQUEST_LEN: usize = REGISTER_PREFIX + REGISTER_TLV_LEN * Self::MAX_REGISTERS;
+
+    /// Exact size for a nonempty address list within the firmware limit.
+    #[must_use = "allocate the complete query before publication"]
+    pub const fn request_len(count: usize) -> Option<usize> {
+        if count == 0 || count > Self::MAX_REGISTERS {
+            None
+        } else {
+            Some(REGISTER_PREFIX + REGISTER_TLV_LEN * count)
+        }
+    }
+
+    pub(crate) const fn valid_len(len: usize) -> bool {
+        len >= REGISTER_PREFIX + REGISTER_TLV_LEN
+            && len <= Self::MAX_REQUEST_LEN
+            && (len - REGISTER_PREFIX).is_multiple_of(REGISTER_TLV_LEN)
+    }
+
+    fn valid_address(address: u32) -> bool {
+        address.trailing_zeros() >= 2
+            && (0x5000_0000..0xe000_0000).contains(&address)
+            && address >> 24 != 0x99
+    }
+
+    /// Encode exact-length read-only tag-zero TLVs. The caller must qualify
+    /// that its requested register reads have the intended hardware semantics.
+    ///
+    /// # Errors
+    /// Invalid address/count or insufficient output storage.
+    pub fn encode(addresses: &[u32], storage: &'a mut [u8]) -> Result<Self, Error> {
+        let len = Self::request_len(addresses.len()).ok_or(Error::InvalidRegisterRequest)?;
+        if !addresses.iter().copied().all(Self::valid_address) {
+            return Err(Error::InvalidRegisterRequest);
+        }
+        let bytes = storage.get_mut(..len).ok_or(Error::BufferTooShort)?;
+        bytes[..REGISTER_PREFIX].fill(0);
+        for (entry, address) in bytes[REGISTER_PREFIX..]
+            .as_chunks_mut::<REGISTER_TLV_LEN>()
+            .0
+            .iter_mut()
+            .zip(addresses)
+        {
+            entry[..4].copy_from_slice(&REGISTER_TLV_HEADER);
+            entry[4..8].copy_from_slice(&address.to_le_bytes());
+            entry[8..].fill(0);
+        }
+        Ok(Self(bytes))
+    }
+
+    pub(crate) fn parse(bytes: &'a [u8]) -> Result<Self, Error> {
+        if !Self::valid_len(bytes.len()) || bytes[..REGISTER_PREFIX] != [0; REGISTER_PREFIX] {
+            return Err(Error::InvalidRegisterRequest);
+        }
+        for entry in bytes[REGISTER_PREFIX..].as_chunks::<REGISTER_TLV_LEN>().0 {
+            if entry[..4] != REGISTER_TLV_HEADER
+                || entry[8..] != [0; 4]
+                || !Self::valid_address(u32::from_le_bytes([
+                    entry[4], entry[5], entry[6], entry[7],
+                ]))
+            {
+                return Err(Error::InvalidRegisterRequest);
+            }
+        }
+        Ok(Self(bytes))
+    }
+
+    /// Immutable exact request, including the reserved prefix.
+    #[must_use = "publish the address-bound request"]
+    pub const fn request(self) -> &'a [u8] {
+        self.0
+    }
+
+    /// Match the exact complete response against every original address.
+    /// No value is exposed until the entire response has been checked.
+    ///
+    /// # Errors
+    /// Truncated, oversized, malformed or unrelated response.
+    pub fn decode(self, payload: &[u8]) -> Result<RegisterValues<'_>, Error> {
+        if payload.len() < self.0.len() {
+            return Err(Error::TruncatedResponse);
+        }
+        if payload.len() != self.0.len() || payload[..REGISTER_PREFIX] != [0; REGISTER_PREFIX] {
+            return Err(Error::InvalidRegisterResponse);
+        }
+        for (request, reply) in self.0[REGISTER_PREFIX..]
+            .as_chunks::<REGISTER_TLV_LEN>()
+            .0
+            .iter()
+            .zip(
+                payload[REGISTER_PREFIX..]
+                    .as_chunks::<REGISTER_TLV_LEN>()
+                    .0
+                    .iter(),
+            )
+        {
+            if reply[..4] != REGISTER_TLV_HEADER {
+                return Err(Error::InvalidRegisterResponse);
+            }
+            if reply[4..8] != request[4..8] {
+                return Err(Error::WrongCommand);
+            }
+        }
+        Ok(RegisterValues(&payload[REGISTER_PREFIX..]))
+    }
+}
+
+impl<'a> RegisterValues<'a> {
+    /// All full-width values in the original address order.
+    pub fn iter(self) -> impl ExactSizeIterator<Item = u32> + 'a {
+        self.0
+            .as_chunks::<REGISTER_TLV_LEN>()
+            .0
+            .iter()
+            .map(|entry| u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]))
+    }
 }
 
 impl Command {
@@ -249,6 +394,9 @@ impl Command {
         }
         if packet[38] & 4 != 0 {
             return Err(Error::Unsolicited);
+        }
+        if (packet[38] & 2 != 0) != matches!(self, Self::Unified { .. }) {
+            return Err(Error::WrongCommand);
         }
         if patch {
             return Ok(Response::PatchStatus(packet[PATCH_STATUS_OFFSET]));

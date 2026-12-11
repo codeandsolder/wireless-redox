@@ -3,7 +3,8 @@
 //!
 //! Host endpoints and netlink control-port requests enqueue in the original
 //! shared Radio. The pump acquires Port before Core, releases Core for mapping,
-//! then reacquires Core for the actual guarded WFDMA producer write. Native
+//! then enters the station and association gates before Core for the actual
+//! guarded WFDMA producer write. Native
 //! completion callbacks use the deferred terminal inbox, never reverse locks.
 
 use wireless_mac80211::runtime::tx::key::KeyAuthority;
@@ -242,9 +243,15 @@ pub(crate) fn select<'a, I: ProfileSource, R: rf::PolicyProvider, K: KeyAuthorit
 }
 
 /// The only physical producer operation given to the shared owner.
-/// Its caller holds Port and Core through the exact shared arm and doorbell.
+/// Its caller holds Port, station-operation, association and Core in that order.
+pub(crate) type NativePublication<'a, P> = crate::mt7925_device::TxPublication<
+    'a,
+    <P as Frontend>::Account,
+    <P as Frontend>::Status,
+    <P as Frontend>::Receive,
+>;
 pub(crate) struct Doorbell<'a, 'p, P: Frontend<Account = Account>> {
-    live: &'a Live<'p, P>,
+    producer: NativePublication<'p, P>,
     receipts: &'a mut KVVec<station::Publication>,
     clock: Clock,
 }
@@ -257,7 +264,7 @@ impl<P: Frontend<Account = Account>> Doorbell<'_, '_, P> {
         radio: &mut Radio<CpuPacket>,
         resolve: impl FnMut(Route) -> dispatch::Result<(&'a Peer<K>, &'a mlme::Station)>,
     ) -> core::result::Result<usize, tx::Error<Error>> {
-        self.live.publish_tx(&mut SharedBatch::new(
+        self.producer.publish(&mut SharedBatch::new(
             registry,
             rf,
             radio,
@@ -593,20 +600,22 @@ where
         staged: usize,
         receipts: &mut KVVec<station::Publication>,
     ) -> Pass {
-        let result = self.core.live(self.id, |frontend, registry| {
-            let owner = (self.project)(frontend)
-                .map_err(|error| tx::Error::Publication(Error::from_errno(error.linux())))?;
-            if owner.epoch() != self.port.epoch() {
-                return Err(tx::Error::Publication(ENODEV));
-            }
-            owner.publish(
-                registry,
-                Doorbell {
-                    live,
-                    receipts,
-                    clock: Clock::now(),
-                },
-            )
+        let result = live.with_tx_publication(|producer| {
+            self.core.live(self.id, |frontend, registry| {
+                let owner = (self.project)(frontend)
+                    .map_err(|error| tx::Error::Publication(Error::from_errno(error.linux())))?;
+                if owner.epoch() != self.port.epoch() {
+                    return Err(tx::Error::Publication(ENODEV));
+                }
+                owner.publish(
+                    registry,
+                    Doorbell {
+                        producer,
+                        receipts,
+                        clock: Clock::now(),
+                    },
+                )
+            })
         });
         match result {
             Ok(Ok(n)) if n == staged => Pass::Progress,

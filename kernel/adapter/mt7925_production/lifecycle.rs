@@ -95,7 +95,7 @@ where
                     // original reservation can be cancelled directly.
                     device
                         .interfaces
-                        .finish_retirement(registry, &mut device.data, &mut self.host)
+                        .finish_private(registry, &mut self.host).map(Some)
                 } else {
                     let id = self.host.as_ref().ok_or(dispatch::Error::STALE)?.id();
                     let scan_drained = device.scan_drained(id);
@@ -145,26 +145,30 @@ where
         })??;
         loop {
             if self.physical.is_none() {
-                self.physical = self.core.terminal(self.id, |frontend, registry| {
+                let next = self.core.terminal(self.id, |frontend, _| {
                     let device = (self.project)(frontend)?;
                     if !device.interfaces.hosts_removed() {
                         return Err(dispatch::Error::BUSY);
                     }
-                    let next = device.interfaces.cleanup_candidates().next();
-                    let Some(id) = next else { return Ok(None) };
-                    let scan_drained = device.scan_drained(id);
-                    if !device
-                        .interfaces
-                        .finish_down(registry, &device.data, id, scan_drained)?
-                    {
-                        return Err(dispatch::Error::BUSY);
-                    }
-                    Ok(Some(device.interfaces.take_retirement(
-                        &device.data,
-                        id,
-                        scan_drained,
-                    )?))
+                    Ok(device.interfaces.cleanup_candidates().next())
                 })??;
+                let Some(id) = next else { return Ok(()) };
+                // Release original cache holds before removing the station
+                // or its inventory. Return secure buffers outside Core.
+                let released = self.core.terminal(self.id, |frontend, registry| {
+                    let device = (self.project)(frontend)?;
+                    if device.interfaces.has_published_station(id)? {
+                        device.release_connection_after_device(registry, id, retired)
+                    } else {
+                        Ok(None)
+                    }
+                })??;
+                drop(released);
+                self.physical = Some(self.core.terminal(self.id, |frontend, _| {
+                    let device = (self.project)(frontend)?;
+                    let scan_drained = device.scan_drained(id);
+                    device.interfaces.take_device_retirement(id, scan_drained)
+                })??);
             }
             let Some(work) = self.physical.as_mut() else {
                 return Ok(());
@@ -175,7 +179,7 @@ where
                 let device = (self.project)(frontend)?;
                 device
                     .interfaces
-                    .finish_retirement(registry, &mut device.data, &mut self.physical)
+                    .finish_device_retirement(registry, &mut device.data, &mut self.physical)
             })??;
             // Both the original child and native station have retired.
             // Their final destruction is outside Core.

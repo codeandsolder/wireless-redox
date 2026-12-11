@@ -1536,6 +1536,53 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
         Ok(())
     }
 
+    /// Retire the original interface and all its retained link registrations
+    /// after the entire original wiphy has physically retired.
+    ///
+    /// The caller must have joined the actual device, Linux interface and
+    /// every external producer, including pending channel transactions.
+    /// This is terminal wiphy destruction, not a way to reuse a live link
+    /// or acknowledge ordinary administrative stop.
+    ///
+    /// # Errors
+    /// Foreign or not closing wiphy/interface, inconsistent child identity.
+    pub fn retire_interface_after_wiphy_fence(&mut self, id: InterfaceId) -> Result<(), Error> {
+        if self.wiphy(id.wiphy)?.phase != Phase::Closing {
+            return Err(Error::State);
+        }
+        let n = self.ii(id)?;
+        let interface = self.interface(id)?;
+        if interface.phase != Phase::Closing {
+            return Err(Error::State);
+        }
+        let children = interface.children;
+        // Preflight both sides of the original parent/child relation before
+        // releasing any slot. A stale child must not remove a replacement.
+        for slot in children.iter().flatten() {
+            if self
+                .links
+                .get(slot.index())
+                .and_then(Option::as_ref)
+                .is_none_or(|link| link.id.interface != id || link.id.slot != *slot)
+            {
+                return Err(Error::Stale);
+            }
+        }
+        if self
+            .links
+            .iter()
+            .flatten()
+            .any(|link| link.id.interface == id && !children.contains(&Some(link.id.slot)))
+        {
+            return Err(Error::Stale);
+        }
+        for slot in children.into_iter().flatten() {
+            self.links[slot.index()] = None;
+        }
+        self.interfaces[n] = None;
+        Ok(())
+    }
+
     /// Close the entire logical wiphy immediately; child owners retain their
     /// resources and must be individually canceled or retired.
     /// # Errors

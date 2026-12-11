@@ -386,6 +386,7 @@ impl<H: Host> Physical<H> {
         self.host.close()?;
         if let Some(publication) = &mut self.publication {
             publication.close()?;
+            publication.drain_software(&self.status)?;
         }
         self.closed = true;
         Ok(())
@@ -406,6 +407,9 @@ impl<H: Host> Physical<H> {
         // MLME may retain a BSS hold even after all scanning is fenced.
         // The host releases those original references before cache removal.
         self.host.retired(retired)?;
+        if let Some(publication) = &mut self.publication {
+            publication.release_interfaces(retired)?;
+        }
         if let Some(scan) = &self.scan {
             scan.retire_cache(retired).map_err(errno)?;
         }
