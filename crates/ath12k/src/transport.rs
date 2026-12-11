@@ -3844,6 +3844,19 @@ impl Transport {
         Ok(())
     }
 
+    fn validate_publication_barriers(&self, reservation: &Reservation) -> Result<(), Error> {
+        match reservation.purpose {
+            Purpose::Vdev { ticket, .. } if Self::twt_disrupts_vif(ticket.operation()) => {
+                self.check_twt_vif_drain(ticket.target())?;
+            }
+            Purpose::Peer(ticket) if ticket.operation() != peer::Operation::Create => {
+                self.check_twt_peer_drain(ticket.link())?;
+            }
+            _ => {}
+        }
+        self.validate_radar_revision(reservation)
+    }
+
     fn validate_dependencies(
         &self,
         reservation: &Reservation,
@@ -3851,18 +3864,7 @@ impl Transport {
         publish: bool,
     ) -> Result<Option<wmi_key::Ticket>, Error> {
         if publish {
-            match reservation.purpose {
-                Purpose::Vdev { ticket, .. } if Self::twt_disrupts_vif(ticket.operation()) => {
-                    self.check_twt_vif_drain(ticket.target())?;
-                }
-                Purpose::Peer(ticket) if ticket.operation() != peer::Operation::Create => {
-                    self.check_twt_peer_drain(ticket.link())?;
-                }
-                _ => {}
-            }
-        }
-        if publish {
-            self.validate_radar_revision(reservation)?;
+            self.validate_publication_barriers(reservation)?;
         }
         match reservation.purpose {
             Purpose::UlOfdma(generation) => self
