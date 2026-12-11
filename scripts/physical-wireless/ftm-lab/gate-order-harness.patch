@@ -1,0 +1,30 @@
+--- a/test-leased-native-engine.sh
++++ b/test-leased-native-engine.sh
+@@ -13,8 +13,8 @@
+ shadow=${9:-0}
+ [[ "$shadow" == 0 || "$shadow" == 1 ]]
+ repeat=${10:-0}
+-control=${11:?counter-control mode 1 or 2}
+-[[ "$control" =~ ^([9]|1[0-9]|20)$ ]]
++control=${11:?counter-control mode 21 through 26}
++[[ "$control" =~ ^2[1-6]$ ]]
+ [[ "$repeat" == 7 ]]
+ 
+ [[ "$repeat" =~ ^[0-7]$ ]]
+@@ -107,7 +107,7 @@
+ module=/home/jan/build/wireless-redox/quality/ftm-logical-bit-2357/modified/ftm_active_fast.ko
+ runuser -u jan -- ssh -o BatchMode=yes acer "ssh wyse-eth 'cat > $remote/ftm_active_fast.ko'" <"$module"
+ expected=$(sha256sum "$module" | cut -d' ' -f1)
+-[[ "$expected" == 3c146c8c99b5b0319c252d0e7b1107dcee53ef136456922dcb331dfadf371ead ]]
++[[ "$expected" == 125846a94606feeb1d52d7eb64c951bcbc2d0a5c9533bd114dcd6f9bd9c22ceb ]]
+ actual=$(wyse "sha256sum $remote/ftm_active_fast.ko" | cut -d' ' -f1)
+ [[ $expected == "$actual" ]]
+ echo "$expected" >"$out/module-sha256.txt"
+@@ -161,6 +161,7 @@
+   done
+   wyse 'sudo -n cat /sys/kernel/debug/ftm_active_fast/counter-control-mode' >"$out/counter-control-mode.txt"
+   wyse 'sudo -n cat /sys/kernel/debug/ftm_active_fast/retire-events' >"$out/retire-events.bin"
++  wyse 'sudo -n cat /sys/kernel/debug/ftm_active_fast/gate-edges' >"$out/gate-edges.bin"
+   [[ $(cat "$out/counter-control-mode.txt") == "$control" ]]
+  fi
+  if [[ "$repeat" != 0 ]]; then
