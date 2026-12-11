@@ -5687,7 +5687,7 @@ fn reject_mixed_sawf_batch(
     let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
     let mut tx = check(Tx::new(&mut Some((
         initialize(HTC_PIPE)?.tx.ok_or("source")?,
-        backend.clone(),
+        backend,
         &mut slots,
     ))))?;
     let mut batch = [
