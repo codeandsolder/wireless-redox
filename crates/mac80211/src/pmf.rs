@@ -9,7 +9,7 @@
 use crate::{
     bip::{self, Binding, Crypto},
     rx_fragments::PacketNumber,
-    rx_security::{self, Algorithm, BipKeys, Keys, Proof, Scope, Traffic},
+    rx_security::{self, Algorithm, BipKeys, CapturedKey, Keys, Proof, Scope, Traffic},
 };
 use wireless_ieee80211::{
     frame::Frame,
@@ -413,6 +413,17 @@ pub fn encrypted<'a, K>(
     if body.len() != body_bytes {
         return Err(Error::InvalidCrypto);
     }
+    protected_body(header, body, peer)?;
+    let proof = keys.commit_authenticated(ticket)?;
+    Ok(Admitted {
+        header,
+        wire_header: frame.header(),
+        body,
+        proof: Some(proof),
+    })
+}
+
+fn protected_body(header: Header, body: &[u8], peer: Peer) -> Result<(), Error> {
     let kind = header.kind(body)?;
     let allowed = if header.group() {
         kind.group_privacy()
@@ -422,11 +433,47 @@ pub fn encrypted<'a, K>(
     if !allowed || (matches!(kind, Kind::Action(_)) && !peer.associated()) {
         return Err(Error::InvalidCrypto);
     }
+    Ok(())
+}
+
+/// Admit authenticated plaintext from a hardware receive engine which has
+/// already verified the cipher tag and stripped the IV and tag.
+///
+/// The driver
+/// must qualify the original descriptor and capture the live key epoch at
+/// arrival; this function checks that epoch again and applies the same
+/// plaintext policy and replay domain as software decryption.
+///
+/// # Errors
+/// Wrong scope, stale key epoch, replay or invalid protected frame class.
+pub fn hardware_decrypted<'a, K>(
+    frame: Frame<'a>,
+    peer: Peer,
+    scope: Scope,
+    keys: &mut Keys<K>,
+    captured: CapturedKey,
+) -> Result<Admitted<'a>, Error> {
+    if plan(frame, peer)? != Plan::Encrypted {
+        return Err(Error::InvalidCrypto);
+    }
+    let header = Header::parse(frame)?;
+    if keys.scope() != scope || header.group() != matches!(scope, Scope::Group { .. }) {
+        return Err(Error::WrongScope);
+    }
+    let key = captured.epoch();
+    if key.algorithm() == Algorithm::Tkip {
+        return Err(Error::InvalidCrypto);
+    }
+    if keys.epoch(key.identity().index) != Some(key) {
+        return Err(Error::MissingKey);
+    }
+    protected_body(header, frame.body(), peer)?;
+    let ticket = keys.preflight(key.identity(), Traffic::Management, &[captured.number()])?;
     let proof = keys.commit_authenticated(ticket)?;
     Ok(Admitted {
         header,
         wire_header: frame.header(),
-        body,
+        body: frame.body(),
         proof: Some(proof),
     })
 }

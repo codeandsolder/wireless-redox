@@ -17,7 +17,7 @@ use kernel::{
     sync::{Arc, ArcBorrow, Mutex, lock::Lock},
     workqueue::{self, DelayedWork, WorkItem},
 };
-use wireless_cfg80211::endpoint::{self, Activation, Queue, Rejected};
+use wireless_cfg80211::{dispatch, endpoint::{self, Activation, ClosedActivation, Queue, Rejected}};
 
 use super::{
     host_skb::HostSkb,
@@ -158,8 +158,8 @@ fn queue_error(error: endpoint::Error) -> Error {
 }
 
 #[derive(Clone, Copy)]
-enum Close {
-    Association,
+enum Close<R> {
+    Association(Option<Activation<R>>),
     Down,
     Remove,
 }
@@ -240,25 +240,44 @@ impl<C: Transmit> Endpoint<C> {
         Ok(activation)
     }
 
-    /// Close and join old data submission before firmware link changes.
-    /// Must be called outside the native command/Port gate and never
-    /// from this endpoint's worker or receive-delivery callback.
-    pub(crate) fn deactivate(&self) {
-        self.close(Close::Association, None);
+    /// Join the exact original host RX and TX producers. Always take
+    /// the transition lock, including after administrative stop/removal.
+    /// Call outside Core, Port and the endpoint producer callbacks.
+    pub(crate) fn join_association_close(
+        &self,
+        expected: Option<Activation<C::Route>>,
+    ) -> dispatch::Result<ClosedActivation<C::Route>> {
+        let _transition = self.transition.lock();
+        if !self.close_locked(Close::Association(expected), None) {
+            return Err(dispatch::Error::STALE);
+        }
+        self.state.lock().queue.closed(expected).map_err(|error| match error {
+            endpoint::Error::Busy => dispatch::Error::BUSY,
+            _ => dispatch::Error::STALE,
+        })
     }
 
-    fn close(&self, close: Close, notify: Option<Device>) {
+    fn close(&self, close: Close<C::Route>, notify: Option<Device>) {
         let _transition = self.transition.lock();
+        self.close_locked(close, notify);
+    }
+
+    fn close_locked(&self, close: Close<C::Route>, notify: Option<Device>) -> bool {
         let dev = {
             // Close waits for in-flight RX publication, but does not hold
             // this mutex while joining TX: MCU progress may use RX workers.
             let _receive = self.receive.lock();
             let mut state = self.state.lock();
+            if let Close::Association(expected) = close
+                && !state.queue.matches_close(expected)
+            {
+                return false;
+            }
             if matches!(close, Close::Remove) {
                 state.published = false;
             }
             match close {
-                Close::Association => state.queue.deactivate(),
+                Close::Association(_) => state.queue.deactivate(),
                 Close::Down => state.queue.down(),
                 Close::Remove => state.queue.remove(),
             }
@@ -291,6 +310,7 @@ impl<C: Transmit> Endpoint<C> {
         if let Some(device) = notify {
             self.lifecycle.host_drained(device.0);
         }
+        true
     }
 
     fn open(&self, dev: Device) -> Result {

@@ -171,10 +171,10 @@ impl Control<Profile<'static>, Vec<u8>> for Device {
                 index: reservation.index,
             };
             assert!(matches!(
-                original.select_bss(cache, &mut decode, 0, |_| false),
+                original.select_bss(cache, &mut decode, 0, |_, _| None::<()>),
                 Err(Error::NO_ENTRY)
             ));
-            let hold = original.select_bss(cache, &mut decode, 0, |_| true)?;
+            let (hold, ()) = original.select_bss(cache, &mut decode, 0, |_, _| Some(()))?;
             assert_eq!(Some(hold.id()), self.bss);
             selection.bss = Some(hold);
             Connection::begin(
@@ -357,5 +357,96 @@ fn production_dispatch_joins_original_mlme_request_and_socket_drain() -> TestRes
     assert_eq!(original, bytes);
     checked(router.retire::<Profile<'static>, Vec<u8>>(&mut reg, id))?;
     assert!(router.empty());
+    Ok(())
+}
+
+#[test]
+fn rejected_private_preparation_returns_original_bss_and_request() -> TestResult {
+    use wireless_cfg80211::runtime::connection::{DriverCompletion, PrivateTerminal};
+    let mut inv = authority()?;
+    let mut reg = inv.registry();
+    let mut router = checked(Router::new(
+        NS,
+        Device::new(),
+        vec![DeviceSlot::EMPTY],
+        vec![WorkSlot::EMPTY],
+    ))?;
+    let id = register(&mut reg, &mut router)?;
+    let bytes = station_auth_message(4, Some(&[1, 0, 0, 0, 7]), false)?;
+    let mut retained = Some(bytes.clone());
+    let pointer = retained.as_ref().ok_or("buffer")?.as_ptr();
+    let dispatched = checked(router.dispatch(
+        &mut reg,
+        Input {
+            transport: Transport {
+                context: context(),
+                features: Features::default(),
+                flags: 0,
+            },
+            payload: &bytes,
+            retained: &mut retained,
+            index: &mut [0; INDEX_LEN],
+        },
+        &|_, _| DiscoveryNetdev::Missing,
+        replies::Encoding::new(&mut [0; 512], 0, false),
+    ))?;
+    let wireless_cfg80211::runtime::production::DispatchResult::Execute(work) = dispatched.result
+    else {
+        return Err("prepare dispatch".into());
+    };
+    let Work::Prepare(ticket) = work.owner else {
+        return Err("prepare".into());
+    };
+    assert!(retained.is_none());
+    assert_eq!(
+        checked(router.complete::<Profile<'static>, Vec<u8>>(
+            &mut reg,
+            work.ticket,
+            &mut Some(work.owner),
+            replies::Encoding::new(&mut [0; 512], 0, false),
+        ))?,
+        Response::Ack
+    );
+    let original = checked(
+        router.with_live(&mut reg, id, |owner, _| -> TestResult<Vec<u8>> {
+            let native = owner.native.as_mut().ok_or("station")?;
+            let cache = owner.cache.as_mut().ok_or("cache")?;
+            let connection = owner.connection.as_mut().ok_or("connection")?;
+            let effect = checked(connection.complete_driver(
+                native,
+                ticket,
+                DriverCompletion::Prepared(false),
+                1,
+            ))?;
+            let Work::Drain(drain, retirement) = effect.work else {
+                return Err("drain".into());
+            };
+            assert!(!retirement.transmit && !retirement.connected);
+            assert!(
+                connection
+                    .complete_driver(native, ticket, DriverCompletion::Prepared(true), 2)
+                    .is_err()
+            );
+            let terminal = checked(PrivateTerminal::capture(native, drain))?;
+            assert!(Connection::drained(&mut owner.connection, native, ticket, 2).is_err());
+            assert!(owner.connection.is_some());
+            // Closing the cache cannot consume the held exact BSS until the
+            // physical owner has actually joined the original private drain.
+            cache.close();
+            while cache.drain().is_some() {}
+            assert!(!cache.drained());
+            let retired = checked(Connection::drained(&mut owner.connection, native, drain, 3))?;
+            assert!(cache.view(retired.bss.id(), 100_000).is_some());
+            assert_eq!(terminal.connection(), ticket.connection());
+            assert!(retired.effect.notice.is_some());
+            let released = checked(Retired::release_bss(&mut Some(retired), cache))?;
+            assert!(cache.drain().is_some());
+            assert!(cache.drained());
+            assert!(native.current().is_none());
+            Ok(released.primary.into_buffer())
+        }),
+    )??;
+    assert_eq!(original.as_ptr(), pointer);
+    assert_eq!(original, bytes);
     Ok(())
 }
