@@ -45,7 +45,7 @@ fn raw_capture_requires_the_original_fixed_mapping_and_buffer_completion() -> Re
         let wire = descriptor(39, reason << 16 | 1 << 18 | 0x7f << 20 | 0xf << 28);
         let raw = check(Raw::new(wire, &bytes))?;
         assert_eq!(raw.descriptor(), wire);
-        assert!(core::ptr::eq(raw.bytes(), &bytes));
+        assert_eq!(raw.bytes(), &bytes);
         assert_eq!(raw.modified_lower_bound(DIAGNOSTIC_SEED), 0);
     }
     Ok(())

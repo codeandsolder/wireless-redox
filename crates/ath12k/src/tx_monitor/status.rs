@@ -6,7 +6,11 @@
 //! differences. Keep the two interpretations explicit; neither a plausible
 //! TLV nor an untouched seeded suffix establishes a qualified profile.
 
-use super::{Completion, Destination, Record, Tlv, owner::BUFFER_BYTES};
+use super::{
+    Completion, Destination, Record, Tlv,
+    owner::{self, BUFFER_BYTES, Claims},
+};
+use crate::monitor::Buffer;
 
 /// Diagnostic fill value for every original window, including recycled ones.
 pub const DIAGNOSTIC_SEED: u8 = 0xa5;
@@ -45,8 +49,9 @@ pub enum Error {
     },
 }
 
-/// Original synchronized buffer and destination descriptor. The complete
-/// initialized mapping is visible for diagnostics, including its seeded
+/// Original synchronized buffer and destination descriptor.
+///
+/// The complete initialized mapping is visible for diagnostics, including its seeded
 /// suffix. Bytes in this view are not claimed to be a valid TLV stream.
 #[derive(Clone, Copy, Debug)]
 pub struct Raw<'a> {
@@ -154,8 +159,9 @@ impl<'a> Extent<'a> {
     }
 }
 
-/// Finite record iterator over one bounded status extent. A split error
-/// consumes no imaginary record; an independently framed decode error
+/// Finite record iterator over one bounded status extent.
+///
+/// A split error consumes no imaginary record; an independently framed decode error
 /// still permits accounting for later correctly framed packet references.
 #[derive(Debug)]
 pub struct Records<'a> {
@@ -183,3 +189,78 @@ impl<'a> Iterator for Records<'a> {
 }
 
 impl core::iter::FusedIterator for Records<'_> {}
+
+/// Capture mode is selected before posting the original buffer cohort.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Mode {
+    /// Preserve raw seeded observations without inferring their extent.
+    /// No packet reference is interpreted and unresolved owners require
+    /// the physical fence. The adapter does not refill after polling begins.
+    Diagnostic,
+    /// Interpret a physically qualified extent convention.
+    Qualified(Unit),
+}
+
+/// Original status observation. Only a framed extent has passed the
+/// selected unit's complete record and metadata-only checks.
+#[derive(Clone, Copy, Debug)]
+pub enum Observation<'a> {
+    /// Backpressure loss with no DMA buffer owner.
+    Loss(Destination),
+    /// Diagnostic-only original mapping, including initialized suffix.
+    Raw(Raw<'a>),
+    /// Bounded and framed original status, not a calibrated RF measurement.
+    Framed(Extent<'a>),
+}
+
+/// Failure to validate one status window and account for embedded owners.
+#[derive(Debug, Eq, PartialEq)]
+pub enum InspectError<E> {
+    /// Original descriptor extent is invalid for the chosen unit.
+    Extent(Error),
+    /// Known record length or framing failed.
+    Record(super::Error),
+    /// Embedded packet reference could not retire its original owner.
+    Reference(owner::Error),
+    /// Adapter could not synchronize a returned packet mapping.
+    Retire(E),
+    /// Packet reference was accounted for but contradicted the filter.
+    UnexpectedPacket,
+}
+
+/// Validate every framed record before admitting a metadata-only window.
+///
+/// Retire independently framed embedded packet references even after an
+/// earlier record error. A broken framing boundary is not guessed. The
+/// original buffer inventory retains all unresolved owners for the fence.
+/// A valid embedded reference is still a capture fault.
+///
+/// # Errors
+/// Invalid extent, record, unexpected reference or adapter failure; no
+/// metadata-only evidence is returned after any such failure.
+pub fn inspect<'a, T, E>(
+    raw: Raw<'a>,
+    unit: Unit,
+    claims: &mut Claims<'_, T>,
+    mut retire: impl FnMut(Buffer<T>) -> Result<(), E>,
+) -> Result<Extent<'a>, InspectError<E>> {
+    let extent = raw.extent(unit).map_err(InspectError::Extent)?;
+    let mut first = None;
+    for record in extent.records() {
+        let error = match record {
+            Err(error) => InspectError::Record(error),
+            Ok(Record::Packet(reference)) => match claims.packet(reference) {
+                Ok(buffer) => match retire(buffer) {
+                    Ok(()) => InspectError::UnexpectedPacket,
+                    Err(error) => InspectError::Retire(error),
+                },
+                Err(error) => InspectError::Reference(error),
+            },
+            Ok(_) => continue,
+        };
+        if first.is_none() {
+            first = Some(error);
+        }
+    }
+    first.map_or(Ok(extent), Err)
+}

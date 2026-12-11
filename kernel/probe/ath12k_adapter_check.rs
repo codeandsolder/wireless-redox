@@ -51,6 +51,58 @@ mod tx_monitor_ring_codegen {
     static SETUP: fn(&Bindings, Kind) -> Result<[u8; 52]> = setup;
 }
 
+// Instantiate the complete original TX-monitor DMA node without operating hardware.
+mod tx_monitor_owner_codegen {
+    use super::ce::tx_monitor::owner::{Config, Failure, Owner};
+    use kernel::{
+        device::{Bound, Device},
+        prelude::*,
+    };
+    use wireless_ath12k::{
+        dp_hw, dp_lmac,
+        dp_service::{Pending, Progress, WorkError},
+        platform_lifecycle::{GroupDrained, Quiesced},
+        srng_hw::DmaRegion,
+        transport::BootIdentity,
+        tx_monitor::status::Observation,
+        tx_monitor_rings::Ready,
+    };
+
+    #[used]
+    static PREPARE: unsafe fn(
+        &Device<Bound>,
+        &dp_hw::Initialized,
+        &dp_lmac::Initialized,
+        Config,
+        &[DmaRegion],
+    ) -> Result<KBox<Owner>> = Owner::prepare;
+    #[used]
+    static BIND: fn(&mut Owner) -> Result = Owner::bind;
+    #[used]
+    static READY: for<'a> fn(&'a Owner) -> Option<Ready<'a>> = Owner::ready;
+    #[used]
+    static PRIME: fn(&mut Owner, u32) -> core::result::Result<Pending, Failure> = Owner::refill;
+    #[used]
+    static DRAIN: fn(&mut Owner, &Quiesced) -> Result = Owner::drain;
+    #[used]
+    static RELEASE: fn(&mut Owner, &GroupDrained<'_>) -> Result = Owner::release;
+
+    fn poll(
+        owner: &mut Owner,
+        limit: u32,
+        sink: fn(BootIdentity, Observation<'_>) -> Result,
+    ) -> core::result::Result<Progress, WorkError<Failure>> {
+        owner.poll(limit, sink)
+    }
+
+    #[used]
+    static POLL: fn(
+        &mut Owner,
+        u32,
+        fn(BootIdentity, Observation<'_>) -> Result,
+    ) -> core::result::Result<Progress, WorkError<Failure>> = poll;
+}
+
 // Instantiate the real PPE runtime, including issuance and group handback.
 mod ppe_codegen {
     use super::{
