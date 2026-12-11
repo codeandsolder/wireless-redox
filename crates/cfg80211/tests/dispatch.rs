@@ -1639,8 +1639,8 @@ fn whole_device_retirement_releases_exact_connection_cache_without_restart() -> 
         Some(Error::BUSY)
     );
     assert!(slot.is_some());
-    registry.close_wiphy(target.id().wiphy())?;
-    registry.close_interface(target.id())?;
+    checked(registry.close_wiphy(target.id().wiphy()))?;
+    checked(registry.close_interface(target.id()))?;
     let mut foreign_slots: [bss::Slot<Vec<u8>>; 1] = [bss::Slot::empty()];
     let mut foreign = checked(bss::Cache::new(target.id().wiphy(), &mut foreign_slots))?;
     assert_eq!(
