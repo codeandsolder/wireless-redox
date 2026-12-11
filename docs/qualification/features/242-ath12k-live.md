@@ -122,3 +122,17 @@ wsi_load_integration target, so publication failed after successful
 regression. Resubmit with wsi_load and ce_owner, retaining the actual
 implementation and all ownership checks. Exact original gate log:
 833cd504aa1004f17626ef645bd043c2799b2a33.gate.log.
+
+## Serial validator merge recovery (2026-12-11)
+
+Recovered queue 245 and reconciled WSI with manual UL-OFDMA and PMLO
+on main ab80e4f8. WSI retains its scoped topology-publication guard,
+absolute snapshot commit, paired cancellation and native group owner.
+The ordinary, WSI-enabled and manual-UL-enabled fixture paths share
+one acknowledged startup sequence without implicitly enabling either
+experimental service. At 26a6261d all 161 focused tests pass (123 CE
+owner, 11 WSI, 11 transport, 10 UL-OFDMA, six PMLO integration), along
+with strict Clippy for WSI, CE and transport. Clean merge-tree against
+main 72580a53. Future TTLM publication may require another reconciliation
+of the overlapping transport/probe and fixture changes; do not merge an
+unvalidated candidate merely to avoid that conflict.
