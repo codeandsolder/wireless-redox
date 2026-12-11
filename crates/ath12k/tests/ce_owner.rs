@@ -6395,6 +6395,20 @@ fn mlo_setup_reply(endpoint: Endpoint, pdev: u32, status: u32) -> Result<Vec<u8>
     wmi_fixture::htc_event(endpoint, &payload)
 }
 
+fn assert_raw_mlo_commands_rejected(transport: &mut Transport, endpoint: Endpoint) {
+    let before = (transport.available(endpoint), transport.reserved(endpoint));
+    for id in [0x48002_u32, 0x48003, 0x48004] {
+        assert_eq!(
+            transport.prepare(endpoint, &id.to_le_bytes()).err(),
+            Some(transport::Error::ControlState)
+        );
+        assert_eq!(
+            (transport.available(endpoint), transport.reserved(endpoint)),
+            before
+        );
+    }
+}
+
 #[test]
 fn mlo_ready_requires_both_original_setup_replies_and_ce_publication() -> Result<(), String> {
     use wireless_ath12k::wmi_mlo_setup::Phase;
@@ -6406,14 +6420,7 @@ fn mlo_ready_requires_both_original_setup_replies_and_ce_publication() -> Result
     assert_eq!(group.phase(), Phase::Setup);
     assert!(group.ready(PIPE.boot).is_err());
     assert!(a.prepare_mlo_setup(setup_b).is_err());
-    let before = (a.available(endpoint_a), a.reserved(endpoint_a));
-    for id in [0x48002_u32, 0x48003, 0x48004] {
-        assert_eq!(
-            a.prepare(endpoint_a, &id.to_le_bytes()).err(),
-            Some(transport::Error::ControlState)
-        );
-        assert_eq!((a.available(endpoint_a), a.reserved(endpoint_a)), before);
-    }
+    assert_raw_mlo_commands_rejected(&mut a, endpoint_a);
     let frame = check(a.prepare_mlo_setup(setup_a))?;
     // Installed stock encoder: 8-byte fixed TLV + partner hardware-link array.
     assert_eq!(
