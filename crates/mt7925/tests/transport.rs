@@ -1151,6 +1151,6 @@ fn register_read_rejects_mismatched_request_before_publication() -> Result<(), E
         Err(Error::Session(session::Error::ReplyPolicy))
     );
     assert!(transport.is_idle());
-    assert!(link.writes.is_empty());
+    assert_eq!(link.writes.len(), 0);
     Ok(())
 }
