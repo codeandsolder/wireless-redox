@@ -877,6 +877,67 @@ coldboot_start() (
     printf 'start_boot_id=%s\nCOLD_BOOT_START_PASS\n' "$expected"
 )
 
+# Development session: reuse the already staged immutable RAM image.
+# Unlike qualification, the new module is explicitly uploaded to tmpfs;
+# do not pretend its bytes are the package's original module. A fresh
+# whole-board power witness and #404 hold are still required by the host.
+coldboot_dev_insert() {
+    local path="$1" module="$2" attempt="$3"
+    printf 'ABOUT_TO_INSMOD %s\n' "$path"
+    insmod "$path" >"$attempt/modprobe.log" 2>&1 || {
+        cat "$attempt/modprobe.log" >&2
+        return 1
+    }
+    # The same runtime readiness predicate as the image helper.
+    local remaining=45
+    while [ "$remaining" -gt 0 ]; do
+        if wave7_native_radio_check /sys "$module" running separate; then
+            return 0
+        fi
+        if dmesg | grep -Eq 'monitor (status|poll|refill) fault|epoch retained until'; then
+            return 1
+        fi
+        remaining=$((remaining - 1))
+        sleep 1
+    done
+    return 1
+}
+
+coldboot_dev_start() (
+    local previous="$1" expected="$2" release="$3" knote="$4" hash="$5" note="$6"
+    local marker module=wireless_ath12k_coldboot_native
+    local path="/tmp/wave7-development/$hash.ko" attempt=/tmp/wave7-coldboot-attempt rc=0
+    [ "$expected" != "$previous" ] && [ "$(boot_id)" = "$expected" ] ||
+        die 'fresh cold diagnostic boot required'
+    board_identity || return 1
+    ram_root || return 1
+    coldboot_cmdline /proc/cmdline || return 1
+    coldboot_dt_policy /sys/firmware/devicetree/base || return 1
+    [ "$(uname -r)" = "$release" ] && [ "$(digest /sys/kernel/notes)" = "$knote" ] ||
+        die 'different diagnostic kernel'
+    [ -f "$path" ] && [ ! -L "$path" ] && [ "$(digest "$path")" = "$hash" ] ||
+        die 'development module digest mismatch'
+    # shellcheck source=/dev/null
+    . /lib/functions/wave7-native-radio.sh
+    marker=$(image_helper wave7_native_radio_marker) || return 1
+    wave7_native_radio_preflight "$marker" /sys /etc "$release" || return 1
+    wave7_native_coldboot_admit "$marker" "$(cat /proc/cmdline)" /sys \
+        /proc/sys/kernel/panic /tmp/wave7-native-preflight-ready \
+        /tmp/wave7-firstboot-hard-panic.pid /proc/self/mountinfo "$attempt" || return 1
+    printf 'development_boot=%s\ndevelopment_module_sha256=%s\n' "$expected" "$hash"
+    coldboot_irq_snapshot "$expected" pre-start /proc || return 1
+    coldboot_live_log coldboot_dev_insert "$path" "$module" "$attempt" || rc=$?
+    dmesg | tail -160 >&2
+    coldboot_irq_snapshot "$expected" post-start /proc || return 1
+    [ "$rc" = 0 ] || die 'development start failed; cold power required before next attempt'
+    [ "$(digest "/sys/module/$module/notes/.note.gnu.build-id")" = "$note" ] ||
+        die 'loaded development module differs'
+    [ "$(boot_id)" = "$expected" ] || die 'boot changed during startup'
+    iw phy
+    iw dev
+    printf 'COLD_BOOT_DEVELOPMENT_START_PASS\n'
+)
+
 # Read-only evidence from the original boot, including partial/failed
 # insertion. Do not require a bound driver or a successful startup, and
 # never invoke any image helper that mutates hardware state.
@@ -997,6 +1058,11 @@ case "${1:-}" in
         [ "$#" -eq 10 ] || die 'coldboot-start STOCK_BOOT EXPECTED_BOOT RELEASE KERNEL_NOTE MODULE MODULE_HASH MODULE_NOTE CONFIG_HASH PAYLOAD_HASH'
         shift
         coldboot_start "$@"
+        ;;
+    coldboot-dev-start)
+        [ "$#" -eq 7 ] || die 'coldboot-dev-start PREVIOUS EXPECTED RELEASE KERNEL_NOTE MODULE_HASH MODULE_NOTE'
+        shift
+        coldboot_dev_start "$@"
         ;;
     coldboot-diagnose)
         [ "$#" -eq 8 ] || die 'coldboot-diagnose BOOT RELEASE KERNEL_NOTE MODULE MODULE_HASH CONFIG_HASH PAYLOAD_HASH'
