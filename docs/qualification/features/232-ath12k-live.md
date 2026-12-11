@@ -193,3 +193,26 @@ arm/prepare/publish/cancel are 96/784/672/384 B respectively.
 
 - wireless_ath12k.o: `463c3ce7b94bfe768093c3a3fb607294f07024ef608e6ceee8f07ab54c07117d`
 - ath12k_adapter_check.o: `9cf5db41d6f5a9cdd1fe6eb24602025f4809fddbb27ed7323182b073d2290fd1`
+
+### 2026-12-11 PPE and peer-priority reconciliation
+
+Recovered archived a974c7e6 on d74494d8. 61bf414b preserves the
+original PPE and peer-priority exclusive command guards, SMPS retirement,
+TTLM's typed CE reservation, and both sets of native probes. 817afdd9
+uses the published common VDEV MLD identity instead of a duplicate field;
+only the acknowledged multi-link START state is newly retained. Actual
+ARM64 Linux 6.18.64 Kbuild passed: all 3152 compiler frames within 2048 B.
+
+| Object | Frames | Maximum bytes |
+|---|---:|---:|
+| ath12k_adapter_check.o | 1457 | 2032 |
+| wireless_ath12k.o | 942 | 1856 |
+| wireless_mac80211.o | 452 | 1744 |
+| wireless_cfg80211.o | 232 | 1456 |
+| wireless_ieee80211.o | 69 | 544 |
+
+- wireless_ath12k.o: `2bcfcf2d304de38dca5e3ba42a495b2a30b608df467166469b203b927228b9be`
+- ath12k_adapter_check.o: `13e456213b4797fb533fbad05bdfa0a6b1f3458f5fa4acd3e25e8f00ea32696b`
+
+Fixture-only ae4aa4fe obtains the original boot from the initialization
+plan, also used by the independent SMPS fixture. No RF acceptance claimed.
