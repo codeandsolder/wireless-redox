@@ -111,7 +111,15 @@ impl Platform for ColdBoot {
         // recovery cursor may be replaced or dropped.
         owner.stops = Some(PoweredStops::new(&pair)?);
         let receipts = owner.stops.as_mut().ok_or(EINVAL)?.probe_reo(&pair)?;
-        pr_info!("Wave7 powered REO diagnostic restored original pair: {:?}\n", receipts);
+        // The kernel ring buffer limits each raw record to 1024 bytes.
+        // Preserve the full original receipts in physical member order,
+        // never a single oversized Debug array or a synthesized summary.
+        for (slot, receipt) in receipts.iter().enumerate() {
+            pr_info!(
+                "Wave7 powered REO member restored: slot={} receipt={:?}\n",
+                slot, receipt
+            );
+        }
         Ok(())
     }
 
