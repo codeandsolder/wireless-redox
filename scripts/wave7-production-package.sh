@@ -229,7 +229,10 @@ check_installed_package_identities() (
         test -f "$archive" || fail "installed package has no build archive: $name-$version"
         packages+=("$archive")
     done < "$records"
-    sha256sum "${packages[@]}" >> "$scratch/installed-archives.sha256" || return 1
+    # Preserve the external archive identities separately from the
+    # temporary extracted root's installed database and trust anchor.
+    sha256sum "${packages[@]}" > "$scratch/installed-package-files.sha256" || return 1
+    cat "$scratch/installed-package-files.sha256" >> "$scratch/installed-archives.sha256" || return 1
     # Index generation hashes the actual archives, independently of any
     # stale repository index. All matching archives are authenticated below.
     "$apk" --keys-dir "$keys" --network=no --logfile=no mkndx \
@@ -666,9 +669,24 @@ MAKE
         fail 'packaged module differs from actual stripped Kbuild module'
 )
 
+# Retain durable root evidence without keeping extracted APKs or root
+# copies. The root inventory includes its installed database/trust anchor;
+# only original external archive/key paths belong in the durable manifest.
+persist_package_root_receipt() (
+    local root=$1 work=$2 evidence=$3 report=$4 scripts
+    scripts=$(dirname "$(realpath "${BASH_SOURCE[0]}")")
+    uv run --offline --no-project python -B "$scripts/wave7-root-inventory.py" \
+        --verify-report "$root" "$report" || return 1
+    sha256sum -c "$work/installed-archives.sha256" || return 1
+    cat "$work/installed-package-files.sha256" > "$evidence/installed-package-files.sha256" || return 1
+    head -n1 "$work/image-keys.sha256" >> "$evidence/installed-package-files.sha256" || return 1
+    sha256sum -c "$evidence/installed-package-files.sha256" || return 1
+    cp "$work/"{installed-identities,selected-packages,kernel-payload.expected,boot-policy-source.tree,root-replay.log} "$evidence/"
+)
+
 main() (
     if (( $# != 11 )); then
-        echo "usage: $0 OPENWRT KERNEL APK DFS_APK REBUILD_RECEIPT IMAGE_ROOT SOURCE_ARCHIVE SOURCE_REV MODULE LAYOUT SCRATCH" >&2
+        echo "usage: $0 OPENWRT KERNEL APK DFS_APK REBUILD_RECEIPT IMAGE_ROOT SOURCE_ARCHIVE SOURCE_REV MODULE LAYOUT NEW_EVIDENCE_DIR" >&2
         exit 2
     fi
     tree=$(realpath -e "$1")
@@ -681,7 +699,9 @@ main() (
     source_revision=$8
     module=$9
     layout=${10}
-    scratch=$(realpath -e "${11}")
+    mkdir -m 700 -- "${11}" || fail 'new production package evidence directory required'
+    evidence=$(realpath -e "${11}")
+    printf '%s\n' incomplete > "$evidence/status"
     repo=$(git -C "$(dirname "$(realpath "$0")")" rev-parse --show-toplevel)
     package_name=kmod-wireless-redox-ath12k
     config="$tree/.config"
@@ -726,7 +746,7 @@ main() (
     rg -Fxq "WIRELESS_REDOX_SOURCE_HASH:=${archive_hash%% *}" "$source_pin"
     git -C "$repo" cat-file -e "$source_revision:kernel/production/ath12k/Kbuild"
     git -C "$repo" cat-file -e "$source_revision:kernel/production/ath12k/module.rs"
-    work=$(mktemp -d "$scratch/native-wave7-production.XXXXXXXX")
+    work=$(mktemp -d "$evidence/work.XXXXXXXX")
     trap 'rm -rf -- "$work"' EXIT
     trap 'exit 1' HUP INT TERM
     check_clean_tree "$tree"
@@ -909,6 +929,12 @@ main() (
     test "$(git -C "$tree" rev-parse HEAD)" = "$owrt_revision"
     check_clean_tree "$tree"
     check_published_source "$repo" "$source_revision"
+    persist_package_root_receipt "$root" "$work" "$evidence" "$work/root-replay.json"
+    cp "$work/"{inputs.sha256,root-replay.json,closure.json,metadata,elf,dtb-replay.log,kbuild-rstrip.log} "$evidence/"
+    printf '%s\n' "$owrt_revision" > "$evidence/openwrt-revision"
+    printf '%s\n' "$source_revision" > "$evidence/wireless-revision"
+    printf '%s %s\n' "$module" "$layout" > "$evidence/module-policy"
+    printf '%s\n' verified-production-package-root > "$evidence/status"
     printf 'OpenWrt %s; wireless-redox %s; policy %s %s\n' \
         "$owrt_revision" "$source_revision" "$module" "$layout"
     echo 'WAVE7 PRODUCTION APK AND IMAGE ROOT PASS (no physical radio test)'

@@ -91,9 +91,7 @@ check_image_package_authenticity "$tree" "$root" "$work" "$release" "$abi" "$nat
 check_image_root_replay "$tree" "$root" "$work" "$evidence/root-replay.json"
 check_image_source_revision "$tree" "$owrt_revision" "$root"
 check_boot_policy_source "$tree" "$owrt_revision" "$root" "$work"
-cp "$work/boot-policy-source.tree" "$evidence/"
-cp "$work/root-replay.log" "$evidence/"
-cp "$work/installed-identities" "$work/selected-packages" "$work/kernel-payload.expected" "$work/installed-archives.sha256" "$evidence/"
+cp "$work/installed-archives.sha256" "$evidence/"
 bash "$evidence/host-verifier/regdb.sh" "$tree" "$kernel" "$regdb_apk" "$root" "$work" > "$evidence/regdb.log"
 # Reject any host verifier which mutates the actual linked root, including
 # empty APK cache directories; do not normalize the measured image.
@@ -160,5 +158,6 @@ check_prepared_source "$tree" "$work/pinned/wireless-redox-$revision" \
     "$base/wireless-redox-$revision" "$module"
 sha256sum -c "$evidence/inputs.sha256"
 sha256sum -c "$evidence/installed-archives.sha256"
+persist_package_root_receipt "$root" "$work" "$evidence" "$evidence/root-replay.json"
 printf '%s\n' verified-diagnostic-ram > "$evidence/status"
 echo 'WAVE7 COLD-BOOT APK AND RAM FIT PASS (no physical radio test)'

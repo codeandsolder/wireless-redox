@@ -2108,3 +2108,48 @@ actual diagnostic QRTR provider pass. The original protected normal
 production build remains pinned to ed38d918 and its sealed initial gate;
 apply the new independent checks after linking, not by changing the
 source or gate of the active command.
+
+### Durable production and root receipts (2026-12-11)
+
+The complete production entry point is
+`scripts/target-kbuild-qualification.sh wave7-production-package`.
+Its existing real emitted NAND extraction and independently linked RAM
+FIT verification remain mandatory. The final argument is now a new
+evidence directory rather than an existing scratch directory. The
+inner package/root gate emits `package/status=verified-production-package-root`;
+only the outer gate may emit `status=verified-production-nand-ram`,
+after all subsequent userspace checks, the final exact NAND root
+inventory recheck, external APK/source/input hash verification and
+receipt sealing. A failed gate leaves incomplete status. Do not interpret
+a package-root receipt as NAND/RAM acceptance.
+
+Retained records include linked module closure, authenticated installed
+identities, stable original APK/public-key hashes, root inventory and
+replay, selected packages and kernel payload, source and verifier
+revision/hash receipts, actual image metadata and inode list, userspace
+ELF closure, wpad/supplicant/iw versions and runtime library inventory.
+Verifier hashes are relative to the pinned wireless scripts directory.
+The final receipt manifest is relative to the evidence directory.
+Extracted images, copied APK payloads and private replay trees are cleaned
+by the original temporary directory owners. The shared root receipt
+retains external hashes without depending on the temporary image database
+and key paths (those are bound by the exact root inventory).
+
+Integration e2080766 / 72e66016: the complete third diagnostic FIT
+re-admission passed with the shared receipt path. The stable manifest
+contains 129 authenticated APKs and the public key (130 hashes).
+Original input hashes unchanged; root and module closure JSON identical.
+Actual signed-root regression
+`scripts/tests/wave7-root-replay.sh OPENWRT KERNEL VERIFIED_IMAGE_ROOT SCRATCH`
+passed, including a late account-file mutation rejected before durable
+receipt output and successful verification after private root deletion.
+ShellCheck passes. Evidence under
+coordinator-20261205/admissions/wave7-production-abi-20261211/
+durable-diagnostic-receipt, durable-diagnostic-revalidation.log and
+durable-root-regression.log. These are diagnostic/shared-path results,
+not final production image acceptance.
+
+Original production kernel continues in its protected user systemd
+unit with ed38d918 source/config unchanged. Keep this integration branch
+separate until the active build releases the worker lock. Do not repin
+or rebuild the admitted diagnostic image.
