@@ -3159,3 +3159,76 @@ metadata build; removing this worker's stale ath12k objects and rebuilding
 with managed sccache resolved it. Logs: coordinator
 `admissions/wave7-cache-unblock-20261211/`, `kbuild-exact.log`,
 `kbuild-exact-revision.txt`, `*-exact.stack`.
+
+### Original REO revalidation and consistent idle evidence (2026-12-11)
+
+The corrected paired probe now keeps the original lane closed even
+after successful unblock. Commit 5154a71b requires the actual original
+source consumer to reach the published tail, with no staged entry,
+before reporting restoration, within the original restore deadline.
+Commit c50cda38 adds a separate write-free revalidation API:
+drain the original joined status snapshot, sample the same boot's
+block register, refresh the original source cursor and compare the
+retained exact receipts for both members under the powered group lock.
+Both members are checked even if one fails. A late status, backwards
+cursor, changed block word, lost powered epoch or foreign receipt
+invalidates the original success; historical receipts are retained
+for diagnosis. A later matching sample cannot repair that authority.
+Revalidation cannot publish a flush or unblock. Before OFF, incomplete
+or failed cache preparation/probing/revalidation bars further gate
+operations. No quiescence proof follows from cache restoration.
+
+Exact QSDK13 QCA5332 and QCN6432 generated UMAC headers on Acer:
+`/home/jan/firmware/wave7/research/20261210-dbr-sounding/{qca5332,qcn6432}/wcss_seq_hwioreg_umac.h`.
+SHA256 respectively
+`96ec5272953b9a4ee5fcf57f95e6cccb3cfaaf06b2dc5543cd0467e3f308aaac`
+and `e5a88b8c10efe4ef77d1150cf0c7ad66ebcbc8bc1a954b7004e69f92e70265cd`.
+Compact extracted definitions in
+`/home/jan/firmware/wave7/research/20261211-umac-idle-contract/exact-generated-registers.txt`
+(SHA256 `af9391dd8ca51ff94597651ccf06f9c1711ad4a4bf63883c06cad909aa9c1752`).
+Both define WBM idle status +0x5c mask 0x17ffff and sequence +0x70
+mask 0x3f. Producer, consumer, application and aggregate idle are
+independently reported in bits 12, 13, 14 and 15; sequence bit 4 is
+WBM_IN_IDLE, bit 5 WBM_RELEASE_RING_NOT_EMPTY. The actual capture
+0x174fff/0 has application idle but not producer, consumer, aggregate
+or idle-sequence completion. Commit bf7b4dc8 removes the old false-positive
+(two-bit test) and uses one checked decoder for both standalone WBM and
+common UMAC observations. Reserved bits, any missing group indication,
+missing sequence completion or a nonempty release ring reject idle.
+The regression replays both chips' physical captures and mutates each
+independent indicator, rather than fabricating a positive state from
+the aggregate bit alone. e8b22cf4 factors the behavioral assertions.
+
+The same exact generated headers define common UMAC sequencer +0x2004
+state bits 0..3, busy bit 4, interface +0x2008 mask 0xffffff (no individual
+interface bit names) and error +0x200c mask 0x7df (low five error bits,
+software error-data bits 6..10). These confirm the existing observation
+layout; they do not establish transition state meanings or fabric
+isolation. Do not assign new meanings to raw mode-22/23 interface words.
+
+Commit 2d001464 retains the raw cache-specific completion word and
+original uniform result independently of the normalized outcome, using
+the same status-detail union as queue statistics instead of enlarging
+every status with a separate cache record. Both exact generated
+reo_flush_cache_status.h variants identify error_detected bit 0,
+block_error_details bits 1..2 (only valid on error), controller error
+bits 16..17 (1 HW interface busy, 2 line locked, 3 at least one line
+still locked on cache flush), flush count bits 18..25. The unblock
+detail is error_detected bit 0 and subtype bit 1. A uniform success
+cannot override these errors. The native joined polling path records
+the retained correlated diagnostic status, original boot, published
+slot and deadline, and monotonic observation time even on hardware
+failure, distinct from old queued command completions. A failure is
+not converted into successful cache restoration.
+
+The next physical trial needs a separately admitted cold-only native
+image, after the current #404 native boot baseline. Use the existing
+`PoweredStops::probe_reo` on the original joined paired devices only
+after actual runtime readiness on both chips and complete producer
+closure and callback join. Store one retained cursor in the original
+backend; do not invoke the ordinary DMA retirement transition or create
+a new owner after failure. The #355 platform lifecycle/entry integration
+must keep the cold-only recovery barrier parked at HaltPoweredDma,
+with no StopFirmware, drain, release, successor, or Quiesced proof.
+The original third FIT and its baseline campaign are unchanged.
+Handoff: https://github.com/codeandsolder/wireless-redox/issues/355#issuecomment-7605466480.
