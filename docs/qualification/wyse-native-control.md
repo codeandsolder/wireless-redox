@@ -1974,3 +1974,55 @@ mt7925-fence-20261211-0904.
 Hardware-table cleanup is now an enforced retirement prerequisite.
 The remaining physical RX/TXS producer exclusion and subsequent
 ordered host prefix joins must be established before WCID reuse.
+
+### HIF transport-idle boundary (2026-12-11, 14:38 continuation)
+
+The firmware PCIe HIF handler e00308c4 -> e00307a6 -> e0077c76
+polls TX e00793e2 -> ROM 0x83c802. Fields 0x270001--4 resolve
+through 0x83c732 to 0x81021104 bits 16--19. RX e0079372 checks
+bit 0 of both 0x57000044 and 0x7c027044 (ROM 0x83247c),
+enabled pending host IRQs (0x7c024200 & 0x7c024204, ROM
+0x832468), and four receive ring tuples (patch e00ad230).
+For a configured ring at 0x7c024500 + 16*i, count is masked
+to 12 bits and empty means (CPU+1)%count == DMA. Base zero or
+count zero is skipped by firmware. Native checks actual active
+ring geometry as well, requires both unused ring bases zero,
+and takes two matching idle samples bracketed by live HIF
+and SER identity, within the serialized runtime observation.
+Native suspend now verifies this after the firmware event and
+hardware gate, before joining DMA. Resume does not require idle.
+
+Three leased stock RX backpressure trials, 48 direct BAR samples:
+six full ring samples all had both HIF and RX DMA busy asserted.
+Of the 30 paused samples, only seven showed RX DMA busy, six HIF
+busy, 18 TX busy, and two had empty ring cursors. Both HIF aliases
+read 001c2000/001c2001; the earlier remap deaddead was not a valid
+sample. Unused rings have zero base but nonzero count (512).
+The two physical HIF aliases agree in these captures, but the
+native predicate checks both independently.
+
+Three additional leased stock associate/disconnect/suspend cycles
+captured 39 samples. All three immediate post-event samples had
+TX 81740000 (bit 18 busy) despite PSE gate 1b00, both ARB gates
+f0007700 and suspend flag 10000. All 30 held samples had TX
+81300000 and the gates and transport idle confirmed; the first
+held sample was about 2 ms after the immediate sample. This is
+not a fixed wait requirement. Three resume samples were idle;
+subsequent association and ping passed. No ordinary command was
+issued in suspension. Both leases released with restoration
+verified. All 87 direct hardware samples are retained in the
+hif-traffic-wyse fixture and replayed; 4 focused tests plus 25
+transport tests pass.
+
+The actual firmware band-configuration dispatch table beginning
+0x2214c70 lacks the stock RADIO_ENABLE tag zero. Tag 1 at
+e0030dda writes inverted byte arguments via e0079e50, resolving
+0x620/621 to bits 8/7 of ARB+0x14 (not ARB base gate bits 8/9).
+It is not a qualified producer stop. No unqualified writes
+were issued. Transport idle is a separate suspend prerequisite,
+not a physical per-WCID RX/TXS producer exclusion proof.
+
+Evidence: /home/jan/analysis/mt7925-station-fence-20261210/
+traffic-idle-20261211-1438/{physical,suspended}, disassemblies
+in their parent; test/build receipts under
+/home/jan/build/wireless-redox/quality/mt7925-fence-20261211-1438.

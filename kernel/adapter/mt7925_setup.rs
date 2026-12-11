@@ -438,10 +438,23 @@ impl Context {
         loop {
             let observation = port
                 .observe_runtime(|regs| {
-                    layout.observe(suspended, |address| {
+                    let mut read = |address| {
                         regs.read(Address::Physical(address))
                             .map_err(boot::Error::Register)
-                    })
+                    };
+                    let gate = layout.observe(suspended, &mut read)?;
+                    if !suspended || gate != hif::GateObservation::Confirmed {
+                        return Ok(gate);
+                    }
+                    // The firmware may publish its HIF result while a
+                    // TX-busy flag is still asserted. Require the live
+                    // transport predicate before joining/stopping DMA,
+                    // with the gate still observed on the other side.
+                    let traffic = layout.observe_transport_idle(&mut read)?;
+                    if traffic != hif::GateObservation::Confirmed {
+                        return Ok(traffic);
+                    }
+                    layout.observe(true, read)
                 })
                 .map_err(|_| EIO)?;
             match observation {
