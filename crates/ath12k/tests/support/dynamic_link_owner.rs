@@ -496,6 +496,75 @@ fn link_query_ce_publication_and_stamped_ingress_share_one_owner() -> Test {
 }
 
 #[test]
+fn link_and_sawf_publication_owners_cannot_enter_each_others_scope() -> Test {
+    use super::sawf_fixture;
+    use wireless_ath12k::sawf;
+    with_query(|transport, endpoint, peers, authority, route, query| {
+        let routes = [route];
+        let cohort = local_cohort(query, &routes)?;
+        let mut scratch = [0; 20];
+        let query_frame =
+            check(transport.prepare_link_query(query, &cohort, peers, authority, &mut scratch))?;
+        let query_ticket = query_frame.ticket();
+
+        let original = check(peers.live_link(route.peer))?;
+        let binding = sawf::Binding {
+            route: original,
+            interface: original.spec.vif.incarnation,
+            peer: original.station.generation(),
+        };
+        let (policy, install) = sawf_fixture::admit(binding)?;
+        let entry = sawf_fixture::entry(&policy, install)?;
+        let mut classes = sawf_fixture::class_table(NonZeroU64::MIN, PIPE.boot)?;
+        let consumer = check(classes.attach(peers, binding, entry, sawf::Extras::default()))?;
+        let class_frame = check(transport.prepare_sawf_class(&mut classes, consumer.class()))?
+            .ok_or("class frame")?;
+        let class_ticket = class_frame.ticket();
+        let before = (transport.available(endpoint), transport.reserved(endpoint));
+
+        // Both independently legitimate authorities exist; neither may
+        // enter the other's exclusive scope or consume its original owner.
+        let mut called = false;
+        check(transport.publish_link_query(
+            query_ticket,
+            &cohort,
+            peers,
+            authority,
+            |transport| {
+                assert_eq!(
+                    transport.publish_sawf_class(&mut classes, class_ticket, |_| {
+                        called = true;
+                    }),
+                    Err(Error::InvalidReservation)
+                );
+            },
+        ))?;
+        check(
+            transport.publish_sawf_class(&mut classes, class_ticket, |transport| {
+                assert_eq!(
+                    transport.publish_link_query(query_ticket, &cohort, peers, authority, |_| {
+                        called = true;
+                    }),
+                    Err(Error::InvalidReservation)
+                );
+            }),
+        )?;
+        assert!(!called);
+        assert_eq!(
+            (transport.available(endpoint), transport.reserved(endpoint)),
+            before
+        );
+        assert!(!transport.link_query_awaiting(query_ticket));
+        assert_eq!(classes.submitted(consumer), Ok(false));
+
+        check(transport.cancel(query_frame.into_reservation(), None))?;
+        check(transport.cancel_sawf_class(&mut classes, class_frame.into_reservation()))?;
+        assert_eq!(transport.reserved(endpoint), 0);
+        Ok(())
+    })
+}
+
+#[test]
 fn link_publication_scope_rejects_unrelated_singletons_and_armed_retirement() -> Test {
     with_query(|transport, endpoint, peers, authority, route, query| {
         let routes = [route];
