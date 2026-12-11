@@ -73,9 +73,9 @@ pub struct Ring {
     boot: BootIdentity,
     registers: Registers,
     direction: Direction,
-    ring_id: u8,
+    id: u8,
     geometry: Geometry,
-    ring: DmaRegion,
+    descriptors: DmaRegion,
     remote: DmaRegion,
     cursor: Option<u32>,
 }
@@ -84,7 +84,7 @@ impl Ring {
     /// Derive the local stop from validated original ring parameters.
     /// # Errors
     /// The special idle-link ring is not a completion or ordinary source.
-    pub fn new(boot: BootIdentity, plan: Plan) -> Result<Self, super::Error> {
+    pub const fn new(boot: BootIdentity, plan: Plan) -> Result<Self, super::Error> {
         if plan.parameters.ring_id == WBM_IDLE_RING_ID {
             return Err(super::Error::Field);
         }
@@ -92,9 +92,9 @@ impl Ring {
             boot,
             registers: plan.parameters.registers,
             direction: plan.parameters.direction,
-            ring_id: plan.parameters.ring_id,
+            id: plan.parameters.ring_id,
             geometry: plan.parameters.geometry,
-            ring: plan.ring,
+            descriptors: plan.ring,
             remote: plan.remote,
             cursor: None,
         })
@@ -106,12 +106,12 @@ impl Ring {
         }
         let registers = self.registers;
         let geometry = self.geometry;
-        let (low, high) = self.ring.words();
+        let (low, high) = self.descriptors.words();
         let (remote_low, remote_high) = self.remote.words();
         let (id, mask, remote_offset) = match self.direction {
             Direction::Source => (geometry.stride_words(), 0xff, 0x1c),
             Direction::Destination => (
-                (u32::from(self.ring_id) << 8) | geometry.stride_words(),
+                (u32::from(self.id) << 8) | geometry.stride_words(),
                 0xffff,
                 0x14,
             ),
