@@ -121,6 +121,9 @@ impl htc::Protocol for Protocol {
             | Event::Control(_)
             | Event::Service { .. }
             | Event::RawHtt(_)
+            // Optional reports do not establish an owned runtime occurrence.
+            | Event::Ppdu { .. }
+            | Event::UlOfdmaRejected { .. }
             | Event::Regulatory { .. }
             | Event::CalibrationVersion { .. }
             | Event::Echo { .. }
@@ -134,6 +137,7 @@ impl htc::Protocol for Protocol {
             | Event::Key { .. }
             | Event::ManagementTx { .. }
             | Event::Twt { .. }
+            | Event::UlOfdma { .. }
             | Event::BeaconStatus { .. }
             | Event::Vdev { .. }
             | Event::Peer { .. } => {

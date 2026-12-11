@@ -265,7 +265,7 @@ impl<P: htc::Protocol> Owner<P> {
             recovery,
             controller,
             ..
-        } = &mut *state;
+        } = &mut **state;
         // SAFETY: inherited physical route and original pair contract.
         unsafe { recovery.as_mut().ok_or(EINVAL)?.activate(controller) }
     }
@@ -283,7 +283,7 @@ impl<P: htc::Protocol> Owner<P> {
             controller,
             hif,
             ..
-        } = &mut *state;
+        } = &mut **state;
         let owner = recovery.as_mut().ok_or(EINVAL)?;
         let setup = owner.armed()?.setup();
         let command = Command::Setup(setup);
@@ -308,7 +308,7 @@ impl<P: htc::Protocol> Owner<P> {
             controller,
             hif,
             ..
-        } = &mut *state;
+        } = &mut **state;
         let owner = recovery.as_mut().ok_or(EINVAL)?;
         if owner.armed()?.setup() != start.setup()
             || !Command::Setup(start.setup()).published(controller)?
@@ -338,7 +338,7 @@ impl<P: htc::Protocol> Owner<P> {
             recovery,
             controller,
             ..
-        } = &mut *state;
+        } = &mut **state;
         if controller
             .published_umac_recovery_setup()
             .map_err(|_| EIO)?
