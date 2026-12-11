@@ -232,7 +232,7 @@ fn source_consumption_and_backpressure_do_not_release_a_buffer() -> Result<(), S
             assert_eq!(*dst.0.tails.borrow(), [8]);
             match event {
                 Event::Drop(descriptor) => {
-                    assert!(matches!(descriptor.completion(), Completion::Drop { .. }))
+                    assert!(matches!(descriptor.completion(), Completion::Drop { .. }));
                 }
                 Event::Buffer { buffer, .. } => assert_eq!(buffer.owner.id, 2),
             }
@@ -330,7 +330,7 @@ fn unexpected_packet_references_are_accounted_or_retained_and_stop_capture() -> 
         .borrow_mut()
         .extend([wire(io.cookie(0), 2 << 16), wire(io.cookie(3), 1 << 16)]);
     dst.0.remote.set(8);
-    let mut destination = Destination::new(geometry, dst.clone());
+    let mut destination = Destination::new(geometry, dst);
     let mut scratch = [None, None];
     let mut delivered = Vec::new();
     let report = pool.poll(
@@ -345,7 +345,7 @@ fn unexpected_packet_references_are_accounted_or_retained_and_stop_capture() -> 
             let id = buffer.owner.id;
             delivered.push(id);
             if id == 1 {
-                let packet = claims.packet(valid).map_err(|_| 124)?;
+                let packet = claims.packet(valid).map_err(|_| 124_u32)?;
                 assert_eq!(packet.owner.id, 2);
                 assert_eq!(
                     claims.packet(valid).err(),
@@ -398,7 +398,7 @@ fn successfully_accounted_unexpected_reference_still_poisoned() -> Result<(), St
     };
     dst.0.records.borrow_mut().push(wire(io.cookie(0), 2 << 16));
     dst.0.remote.set(4);
-    let mut destination = Destination::new(geometry, dst.clone());
+    let mut destination = Destination::new(geometry, dst);
     let mut scratch = [None];
     let report = pool.poll(
         &mut destination,
@@ -406,7 +406,7 @@ fn successfully_accounted_unexpected_reference_still_poisoned() -> Result<(), St
         &mut scratch,
         |io, slot| io.read(slot),
         |claims, _| {
-            drop(claims.packet(packet).map_err(|_| 5)?);
+            drop(claims.packet(packet).map_err(|_| 5_u32)?);
             Ok(())
         },
     );

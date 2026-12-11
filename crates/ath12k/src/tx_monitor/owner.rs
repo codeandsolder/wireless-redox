@@ -148,8 +148,9 @@ pub struct Poll<E> {
     pub fault: Option<PollError<E>>,
 }
 
-/// Exact independent buffer inventory. The source ring is transferred into
-/// this owner, not supplied anew at each refill. One source may feed multiple
+/// Exact independent buffer inventory.
+///
+/// The source ring is transferred into this owner, not supplied anew at each refill. One source may feed multiple
 /// real destination rings on the same device, serialized by the adapter.
 #[derive(Debug)]
 pub struct Pool<T, S, B> {
@@ -166,8 +167,9 @@ pub struct Pool<T, S, B> {
     marker: PhantomData<T>,
 }
 
-/// Restricted access to outstanding owners while processing returned status
-/// bytes. An embedded packet reference contradicts the metadata-only filter.
+/// Restricted access to outstanding owners while processing returned status bytes.
+///
+/// An embedded packet reference contradicts the metadata-only filter.
 /// Stop all new publication, but account for the original mapping when valid.
 #[derive(Debug)]
 pub struct Claims<'a, T> {

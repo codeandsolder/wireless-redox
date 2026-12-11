@@ -79,3 +79,36 @@ under Acer /home/jan/firmware/wave7/research/20261210-spatial-reuse-251/
 power-witness. The new source/owner tests use synthetic original
 descriptor vectors and externally visible pointer publication and
 mapping-destruction events; no hardware capture is implied.
+
+## Stock firmware ring binding evidence (PD1 and PD2)
+
+The HTT SRING_SETUP (0x0b) dispatchers at PD1 0xb0149900 and PD2
+0xd0169634 explicitly route wire IDs 9 and 10 to the TX monitor
+parser (0xb0149600 / 0xd0169334). The parser selects the local PDEV
+from request byte 1 (zero and one select the first; nonzero values are
+decremented), checks the PDEV limit, and translates the wire IDs to
+internal flags 0x0a and 0x12, respectively. It reads the full
+ring base, head-pointer address, tail-pointer address, MSI address,
+and MSI data from offsets 4, 16, 24, 32, and 40. They become internal
+offsets 0x40, 0x48, 0x50, 0x58, and 0x60. The ring-size words and
+entry-stride byte are divided to obtain the maximum entry index.
+The WAL wrappers invoke source/destination handlers with these
+explicit address configurations (PD1 0xb019c760 / 0xb019cad0;
+PD2 0xd01bc9d0 / 0xd01bcd30). Thus host-selected distinct coherent
+pointer words can be described on the wire without inventing
+conditional HAL ring IDs. Source and destination setup must use the
+same real PDEV/device inventory.
+
+The source setup path rounds its initial entry count upward to a
+power of two (PD1 0xb019c7c0, PD2 0xd01bca30). Do not bind a
+non-power-of-two source geometry to this firmware: allocation,
+programmed size, and cursor span must agree. The shared software
+cursor and pool retain exact geometry independently; the hardware
+binding, not the generic owner, must select a qualified geometry.
+The destination has a separate conditional rounding path. Use
+power-of-two physical destination geometry as well until the
+actual configuration is qualified. This is static firmware evidence,
+not a demonstration of live DMA pointer visibility or shutdown.
+
+Original blob hashes and 1,271 exact instructions are reproducible
+using the Acer power-witness/ring-setup/extract.py and SHA256SUMS.
