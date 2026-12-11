@@ -851,6 +851,14 @@ impl<T: Send + 'static, S: Sink<T>> Radio<T, S> {
     }
 
     #[inline(never)]
+    pub(super) fn cache_revalidate(
+        &self,
+        readback: impl FnOnce() -> Result<ReoCacheBlock>,
+    ) -> Result<reo::CacheRestore> {
+        self.joined_cache(|command, status| command.cache_revalidate(status, readback))
+    }
+
+    #[inline(never)]
     pub(super) fn cache_unblock_step(
         &self,
         deadline_ns: u64,

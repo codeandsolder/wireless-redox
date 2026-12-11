@@ -631,6 +631,26 @@ impl Command {
         .map_err(cache_advance_error)
     }
 
+    /// Reobserve the exact completed lane; no cache command can be issued.
+    #[inline(never)]
+    pub(crate) fn cache_revalidate(
+        &mut self,
+        status: &mut Status,
+        readback: impl FnOnce() -> Result<ReoCacheBlock>,
+    ) -> Result<reo::CacheRestore> {
+        let boot = self.boot;
+        let ring = self.ring()?;
+        Self::poll_joined(boot, status, ring)?;
+        let observed = match readback() {
+            Ok(observed) => observed,
+            Err(error) => {
+                let _ = ring.fault_cache_retirement(reo::Error::WrongState);
+                return Err(error);
+            }
+        };
+        ring.revalidate_cache_restored(observed).map_err(cache_error)
+    }
+
     fn poll_joined(boot: BootIdentity, status: &mut Status, ring: &mut CommandRing) -> Result {
         if let Err(error) = status.poll_cache(boot, ring) {
             let _ = ring.fault_cache_retirement(reo::Error::WrongState);

@@ -171,6 +171,11 @@ impl<P: htc::Protocol> JoinedMember<'_, P> {
         self.cache_hif()?.cache_unblock_step(deadline_ns)
     }
 
+    /// Reobserve the original joined restoration without publishing.
+    pub(crate) fn cache_revalidate(&self) -> Result<wireless_ath12k::reo::CacheRestore> {
+        self.cache_hif()?.cache_revalidate()
+    }
+
     /// Transfer the original initialized host-ring stop plan once.
     /// Partial setup without an initialized witness cannot use this
     /// stage as evidence of absent DMA. The backend retains the plan

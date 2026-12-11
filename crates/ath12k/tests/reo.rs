@@ -796,7 +796,7 @@ impl ProbeRadio {
         self.ring.begin_cache_retirement(original, deadline)?;
         self.ring
             .advance_cache_retirement(now, self.observed, Backend::cache_write)
-            .map_err(cache_advance_failure)
+            .map_err(|error| cache_advance_failure(&error))
     }
 
     fn restore(
@@ -806,7 +806,11 @@ impl ProbeRadio {
     ) -> Result<wireless_ath12k::reo::RestoreProgress, Error> {
         self.ring
             .advance_cache_unblock(now, deadline, self.observed, Backend::cache_write)
-            .map_err(cache_advance_failure)
+            .map_err(|error| cache_advance_failure(&error))
+    }
+
+    fn revalidate(&mut self) -> Result<wireless_ath12k::reo::CacheRestore, Error> {
+        self.ring.revalidate_cache_restored(self.observed)
     }
 
     fn status(&mut self, kind: Kind, result: u8, detail: u32, now: u64) -> Result<(), Error> {
@@ -836,9 +840,9 @@ impl ProbeRadio {
     }
 }
 
-fn cache_advance_failure(error: wireless_ath12k::reo::CacheAdvanceError<Error>) -> Error {
+const fn cache_advance_failure(error: &wireless_ath12k::reo::CacheAdvanceError<Error>) -> Error {
     match error {
-        wireless_ath12k::reo::CacheAdvanceError::State(error) => error,
+        wireless_ath12k::reo::CacheAdvanceError::State(error) => *error,
         wireless_ath12k::reo::CacheAdvanceError::Descriptor(_) => Error::WrongState,
     }
 }
@@ -904,7 +908,6 @@ fn paired_cache_probe_restores_successful_peer_even_if_other_flush_fails_or_time
             probe.result(1),
             Some(&MemberResult::Failed {
                 flush: None,
-                restoration: None,
                 reason: if peer_fails {
                     ProbeFailure::Access(Error::CacheFlushFailed)
                 } else {
@@ -1035,7 +1038,10 @@ fn cache_prepare_timeout_retains_original_owners_and_never_takes_a_baseline() ->
         Err(Error::RetirementTimeout)
     );
     assert!(ring.published_owner(&99));
-    assert!(backend.0.borrow().retirement_writes.is_empty());
+    assert_eq!(
+        backend.0.borrow().retirement_writes,
+        [] as [(u32, [u8; 48]); 0]
+    );
     assert_eq!(ring.publish(), 0);
     Ok(())
 }
@@ -1049,7 +1055,11 @@ fn restored_cache_waits_for_original_unblock_source_consumption() -> Result<(), 
         assert_eq!(radio.flush(original, 1, 100)?, CacheProgress::Waiting);
         radio.status(Kind::FlushCache, 0, 0, 2)?;
         radio.observe(0x15)?;
+        // A recheck cannot start an unblock or change the earlier flush.
+        assert_eq!(radio.revalidate(), Err(Error::WrongState));
+        assert_eq!(radio.writes(), 1);
         assert_eq!(radio.restore(3, 10)?, RestoreProgress::Waiting);
+        assert_eq!(radio.revalidate(), Err(Error::WrongState));
         let attempt = radio.ring.cache_attempt().ok_or(Error::WrongState)?;
         // Independent source-tail publication can lag the status and
         // physical cache block word. Neither is a consumed-source proof.
@@ -1067,10 +1077,7 @@ fn restored_cache_waits_for_original_unblock_source_consumption() -> Result<(), 
             };
             assert_eq!(receipt.attempt(), attempt);
             assert_eq!(receipt.original(), original);
-            assert_eq!(
-                radio.restore(1000, 1001)?,
-                RestoreProgress::Complete(receipt)
-            );
+            assert_eq!(radio.revalidate()?, receipt);
         } else {
             assert_eq!(radio.restore(10, 100), Err(Error::RetirementTimeout));
             radio.backend.0.borrow_mut().remote = final_tail;
@@ -1084,7 +1091,7 @@ fn restored_cache_waits_for_original_unblock_source_consumption() -> Result<(), 
 #[test]
 fn paired_revalidation_rejects_late_status_or_changed_readback_permanently() -> Result<(), Error> {
     use wireless_ath12k::reo::{CacheProbe, MemberResult, ProbeFailure, ProbeProgress};
-    for late_status in [false, true] {
+    for fault in 0..3 {
         let radios = RefCell::new([ProbeRadio::new(1, 5)?, ProbeRadio::new(2, 2)?]);
         let original = radios.borrow().each_ref().map(|radio| radio.observed);
         let mut probe = CacheProbe::new(original, 100, 100).ok_or(Error::WrongState)?;
@@ -1110,26 +1117,34 @@ fn paired_revalidation_rejects_late_status_or_changed_readback_permanently() -> 
             .restored()
             .ok_or(Error::WrongState)?
             .map(|receipt| *receipt);
-        assert!(probe.revalidate(|member| radios.borrow_mut()[member].restore(7, 0)));
-        let reason = if late_status {
-            let error = radios.borrow_mut()[0].status(Kind::UnblockEntireCache, 0, 2, 8);
-            assert_eq!(error, Err(Error::UnmatchedStatus));
-            Error::UnmatchedStatus
-        } else {
-            radios.borrow_mut()[0].observe(0x15)?;
-            Error::CacheBlockChanged
+        assert!(probe.revalidate(|member| radios.borrow_mut()[member].revalidate()));
+        let reason = match fault {
+            0 => {
+                radios.borrow_mut()[0].observe(0x15)?;
+                Error::CacheBlockChanged
+            }
+            1 => {
+                let error = radios.borrow_mut()[0].status(Kind::UnblockEntireCache, 0, 2, 8);
+                assert_eq!(error, Err(Error::UnmatchedStatus));
+                Error::UnmatchedStatus
+            }
+            _ => {
+                // Both commands already consumed; a backwards remote
+                // cursor is impossible even with the correct block word.
+                radios.borrow_mut()[0].backend.0.borrow_mut().remote = 12;
+                Error::Ring(wireless_ath12k::srng::Error::RemoteAdvancedBeyondPublished)
+            }
         };
         let observed = Cell::new(0);
         assert!(!probe.revalidate(|member| {
             observed.set(observed.get() | (1 << member));
-            radios.borrow_mut()[member].restore(9, 0)
+            radios.borrow_mut()[member].revalidate()
         }));
         assert_eq!(observed.get(), 3); // Recheck both original members.
         assert_eq!(
             probe.result(0),
-            Some(&MemberResult::Failed {
-                flush: Some(receipts[0].flush()),
-                restoration: Some(receipts[0]),
+            Some(&MemberResult::Invalidated {
+                restoration: receipts[0],
                 reason: ProbeFailure::Access(reason),
             })
         );

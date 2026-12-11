@@ -195,7 +195,7 @@ impl<'a, P: htc::Protocol> Pair<'a, P> {
         let [first, second] = self.firmware();
         first.with_powered_group(second, || {
             if probe.revalidate(|member| {
-                self.members.get(member).ok_or(EINVAL)?.cache_unblock_step(0)
+                self.members.get(member).ok_or(EINVAL)?.cache_revalidate()
             }) {
                 Ok(())
             } else {
@@ -235,7 +235,7 @@ pub(crate) struct Owner {
     tx: Option<KBox<Session>>,
     cache_prepare_deadline: Option<u64>,
     cache_probe: Option<KBox<wireless_ath12k::reo::CacheProbe<Error>>>,
-    cache_recheck_failed: bool,
+    cache_recheck_failure: Option<Error>,
     off_started: bool,
     off: [Option<Off>; 2],
 }
@@ -252,7 +252,7 @@ impl Owner {
             tx: None,
             cache_prepare_deadline: None,
             cache_probe: None,
-            cache_recheck_failed: false,
+            cache_recheck_failure: None,
             off_started: false,
             off: [None, None],
         })
@@ -401,7 +401,10 @@ impl Owner {
         use kernel::time::{ClockSource, Delta, Monotonic, delay};
         use wireless_ath12k::reo::ProbeProgress;
         self.matches(pair)?;
-        if self.off_started || self.cache_recheck_failed {
+        if let Some(reason) = self.cache_recheck_failure {
+            return Err(reason);
+        }
+        if self.off_started {
             return Err(EBUSY);
         }
         self.hold_peers(pair)?;
@@ -469,8 +472,8 @@ impl Owner {
 
     #[inline(never)]
     fn verify_cache_restored<P: htc::Protocol>(&mut self, pair: &Pair<'_, P>) -> Result {
-        if self.cache_recheck_failed {
-            return Err(EBUSY);
+        if let Some(reason) = self.cache_recheck_failure {
+            return Err(reason);
         }
         if self.cache_prepare_deadline.is_some() {
             let probe = self.cache_probe.as_mut().ok_or(EBUSY)?;
@@ -480,14 +483,20 @@ impl Owner {
             // Latch every failed reobservation, including loss of group
             // power before either lane could be examined. Do not recover
             // authority from a later coincidentally matching block word.
-            self.cache_recheck_failed = true;
-            pair.revalidate_cache(probe)?;
-            let original = probe.original();
-            let current = pair.cache_blocks()?;
-            if !current[0].restored_to(original[0]) || !current[1].restored_to(original[1]) {
-                return Err(EIO);
+            let result = pair.revalidate_cache(probe).and_then(|()| {
+                let original = probe.original();
+                let current = pair.cache_blocks()?;
+                if !current[0].restored_to(original[0]) || !current[1].restored_to(original[1]) {
+                    return Err(EIO);
+                }
+                Ok(())
+            });
+            if let Err(reason) = result {
+                self.cache_recheck_failure = Some(reason);
+                pr_warn!("Wave7 retained paired REO revalidation failed: {:?} {:?} {:?}\n",
+                    reason, probe.result(0), probe.result(1));
+                return Err(reason);
             }
-            self.cache_recheck_failed = false;
         }
         Ok(())
     }
@@ -499,9 +508,18 @@ impl Owner {
     pub(crate) fn stop<P: htc::Protocol>(&mut self, pair: &Pair<'_, P>) -> Result<[Off; 2]> {
         self.matches(pair)?;
         if !self.off_started {
-            // Never bypass an incomplete or failed reversible diagnostic.
-            self.verify_cache_restored(pair)?;
+            // Never bypass an incomplete or failed reversible diagnostic,
+            // including by making further gate writes after a failed one.
+            if let Some(reason) = self.cache_recheck_failure {
+                return Err(reason);
+            }
+            if self.cache_prepare_deadline.is_some()
+                && self.cache_probe.as_ref().and_then(|probe| probe.restored()).is_none()
+            {
+                return Err(EBUSY);
+            }
             self.hold_peers(pair)?;
+            self.verify_cache_restored(pair)?;
             self.off_started = true;
         }
         for (member, origin) in self.origins.into_iter().enumerate() {

@@ -458,25 +458,57 @@ impl<B: SourceIo, T, S: PendingStorage<T>> CommandRing<B, T, S> {
                 }
             }
             Phase::Restored => {
-                if !observed.restored_to(original) {
-                    return Err(Failure(self.fail_cache(Error::CacheBlockChanged)));
-                }
-                if !self.cache_source_drained().map_err(Failure)? {
-                    return Err(Failure(self.fail_cache(Error::WrongState)));
-                }
+                return self
+                    .revalidate_cache_restored(observed)
+                    .map(RestoreProgress::Complete)
+                    .map_err(Failure);
             }
             _ => return Err(Failure(Error::WrongState)),
         }
         if self.retirement.phase == Phase::Restored {
-            Ok(RestoreProgress::Complete(CacheRestore {
-                flush: self.retirement.flush.ok_or(Failure(Error::WrongState))?,
-                attempt: self.retirement.attempt.ok_or(Failure(Error::WrongState))?,
-                status: self.retirement.status.ok_or(Failure(Error::WrongState))?,
-                original,
-            }))
+            self.restoration_receipt()
+                .map(RestoreProgress::Complete)
+                .map_err(Failure)
         } else {
             Ok(RestoreProgress::Waiting)
         }
+    }
+
+    fn restoration_receipt(&self) -> Result<CacheRestore, Error> {
+        Ok(CacheRestore {
+            flush: self.retirement.flush.ok_or(Error::WrongState)?,
+            attempt: self.retirement.attempt.ok_or(Error::WrongState)?,
+            status: self.retirement.status.ok_or(Error::WrongState)?,
+            original: self.retirement.original.ok_or(Error::WrongState)?,
+        })
+    }
+
+    /// Revalidate the already completed original restoration.
+    ///
+    /// The caller first consumes the original joined status snapshot.
+    /// This operation has no descriptor-write closure, cannot publish,
+    /// and never starts or extends an unblock deadline.
+    ///
+    /// # Errors
+    /// Unfinished or faulted lane, changed physical word, source geometry
+    /// failure or a source cursor that is no longer drained.
+    pub fn revalidate_cache_restored(
+        &mut self,
+        observed: ReoCacheBlock,
+    ) -> Result<CacheRestore, Error> {
+        match self.retirement.phase {
+            Phase::Restored => {}
+            Phase::Faulted(error) => return Err(error),
+            _ => return Err(Error::WrongState),
+        }
+        let receipt = self.restoration_receipt()?;
+        if !observed.restored_to(receipt.original()) {
+            return Err(self.fail_cache(Error::CacheBlockChanged));
+        }
+        if !self.cache_source_drained()? {
+            return Err(self.fail_cache(Error::WrongState));
+        }
+        Ok(receipt)
     }
 
     // Both operations use the original command namespace and identical

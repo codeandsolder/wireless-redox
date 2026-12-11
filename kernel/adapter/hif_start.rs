@@ -1701,6 +1701,12 @@ impl<P: htc::Protocol> Owner<P> {
     }
 
     #[inline(never)]
+    pub(crate) fn cache_revalidate(&self) -> Result<wireless_ath12k::reo::CacheRestore> {
+        self.joined_cache_radio()?
+            .cache_revalidate(|| self.cache_readback())
+    }
+
+    #[inline(never)]
     pub(crate) fn cache_unblock_step(
         &self,
         deadline_ns: u64,

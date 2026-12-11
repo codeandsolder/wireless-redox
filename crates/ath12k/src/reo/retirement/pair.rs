@@ -25,9 +25,14 @@ pub enum MemberResult<E> {
     Failed {
         /// Successful flush, if obtained before the failure.
         flush: Option<CacheFlush>,
-        /// Historical successful restoration if later revalidation failed.
-        restoration: Option<CacheRestore>,
         /// Why the original diagnostic failed.
+        reason: ProbeFailure<E>,
+    },
+    /// A previously successful restoration lost its revalidation.
+    Invalidated {
+        /// Exact historical restoration, including the original flush.
+        restoration: CacheRestore,
+        /// Why the original restoration could no longer be confirmed.
         reason: ProbeFailure<E>,
     },
 }
@@ -116,11 +121,7 @@ impl<E: Copy> CacheProbe<E> {
     }
 
     const fn failure(flush: Option<CacheFlush>, reason: ProbeFailure<E>) -> Member<E> {
-        Member::Terminal(MemberResult::Failed {
-            flush,
-            restoration: None,
-            reason,
-        })
+        Member::Terminal(MemberResult::Failed { flush, reason })
     }
 
     /// Reobserve both restored original lanes and compare exact receipts.
@@ -132,7 +133,7 @@ impl<E: Copy> CacheProbe<E> {
     #[must_use = "do not progress to OFF after failed paired revalidation"]
     pub fn revalidate(
         &mut self,
-        mut observe: impl FnMut(usize) -> Result<RestoreProgress, E>,
+        mut observe: impl FnMut(usize) -> Result<CacheRestore, E>,
     ) -> bool {
         if self.restored().is_none() {
             return false;
@@ -142,13 +143,12 @@ impl<E: Copy> CacheProbe<E> {
                 continue;
             };
             let reason = match observe(index) {
-                Ok(RestoreProgress::Complete(current)) if current == previous => continue,
+                Ok(current) if current == previous => continue,
                 Ok(_) => ProbeFailure::Foreign,
                 Err(error) => ProbeFailure::Access(error),
             };
-            *member = Member::Terminal(MemberResult::Failed {
-                flush: Some(previous.flush()),
-                restoration: Some(previous),
+            *member = Member::Terminal(MemberResult::Invalidated {
+                restoration: previous,
                 reason,
             });
         }
