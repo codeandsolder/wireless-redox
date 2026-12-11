@@ -11,7 +11,7 @@
 pub(crate) mod calibration_cache;
 
 use core::{
-    num::NonZeroU16,
+    num::{NonZeroU16, NonZeroU64},
     ops::DerefMut,
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -31,7 +31,7 @@ use wireless_ath12k::{
     scan,
     transport::{self, BootIdentity, ControlTicket, Reservation, RetirementError, VifTarget},
     twt_dialog::owner as twt_owner,
-    vdev, wmi_echo, wmi_key, wmi_regulatory, wmi_vdev,
+    ul_ofdma, vdev, wmi_echo, wmi_key, wmi_regulatory, wmi_vdev,
 };
 
 use wireless_mac80211::service_policy::{
@@ -142,6 +142,7 @@ pub(crate) enum Ticket {
     Key(wmi_key::Ticket),
     Vdev(vdev::Ticket),
     Peer(peer::Ticket),
+    UlOfdma(ul_ofdma::Ticket),
     TwtRadio(ControlTicket),
     TwtDialog(ControlTicket),
     SawfClass(sawf_class::Ticket),
@@ -1528,6 +1529,132 @@ impl<P: Protocol> Controller<P> {
         self.finish_mapping(pipe, Some(Ticket::Peer(ticket)), reservation, mapped)
     }
 
+    /// Map the original experimental manual trigger outside the peer and
+    /// ingress locks. Only the dedicated publish method may consume it.
+    #[inline(never)]
+    pub(crate) fn prepare_ul_ofdma(
+        &self,
+        request: ul_ofdma::Request<'_>,
+    ) -> core::result::Result<Pending, PrepareError> {
+        let (pipe, frame) = self.shared.peers.with_peers(|peers| {
+            let mut ingress = self.shared.ingress.lock();
+            self.admission()?;
+            let transport = ingress.transport_mut()?;
+            let ready = transport
+                .radio_ready()
+                .ok_or(transport::Error::RadioNotReady)?;
+            let pipe = transport
+                .binding(ready.plan().endpoint())
+                .ok_or(transport::Error::UnboundEndpoint)?
+                .tx_pipe;
+            let peers = peers.ok_or(transport::Error::PeerRegistryRequired)?;
+            Ok::<_, PrepareError>((pipe, transport.prepare_ul_ofdma(request, peers)?))
+        })?;
+        let ticket = frame.ticket();
+        let mapped = self.map(frame.bytes());
+        self.finish_mapping(
+            pipe,
+            Some(Ticket::UlOfdma(ticket)),
+            frame.into_reservation(),
+            mapped,
+        )
+    }
+
+    // The host monotonic clock is used for both CE publication and original
+    // receive observation. It is not a hardware PPDU or firmware clock.
+    fn ul_stamp() -> wireless_mac80211::telemetry::Stamp {
+        use kernel::time::{ClockSource, Monotonic};
+        use wireless_mac80211::telemetry::{Clock, Stamp};
+        Stamp {
+            clock: Clock {
+                domain: NonZeroU64::MIN,
+                hz: NonZeroU64::MIN.saturating_add(999_999_999),
+            },
+            ticks: u64::try_from(Monotonic::ktime_get()).unwrap_or_default(),
+        }
+    }
+
+    /// The original experimental scheduler must retain its live RF/queue
+    /// owner across this call. Recheck all current admission at the actual
+    /// CE doorbell; a full ring or write failure retains the mapped command.
+    #[inline(never)]
+    pub(crate) fn publish_ul_ofdma(
+        &self,
+        hif: &Hif<Self>,
+        pending: &mut Pending,
+        request: ul_ofdma::Request<'_>,
+    ) -> core::result::Result<bool, PublishError> {
+        if pending.identity.boot != self.shared.boot {
+            return Err(PublishError::WrongBoot);
+        }
+        if pending.send.is_none() {
+            return Err(PublishError::AlreadyPublished);
+        }
+        if !matches!(pending.ticket, Some(Ticket::UlOfdma(_))) {
+            return Err(PublishError::Ingress(htc_ingress::Error::Transport(
+                transport::Error::InvalidReservation,
+            )));
+        }
+        self.shared.peers.with_peers(|peers| {
+            let mut ingress = self.shared.ingress.lock();
+            self.admission().map_err(PublishError::Ingress)?;
+            let transport = ingress.transport_mut().map_err(PublishError::Ingress)?;
+            let peers = peers.ok_or(PublishError::Ingress(htc_ingress::Error::Transport(
+                transport::Error::PeerRegistryRequired,
+            )))?;
+            hif.submit_ul_ofdma(
+                pending.identity,
+                transport,
+                &mut pending.send,
+                peers,
+                request,
+                &mut Self::ul_stamp,
+            )
+            .map(|count| count != 0)
+            .map_err(PublishError::Ring)
+        })
+    }
+
+    /// Expire or drain the retained original command. These are not physical
+    /// producer fences and do not release its transaction slot.
+    pub(crate) fn expire_ul_ofdma(
+        &self,
+        ticket: ul_ofdma::Ticket,
+    ) -> core::result::Result<bool, htc_ingress::Error> {
+        self.shared
+            .ingress
+            .lock()
+            .transport_mut()?
+            .expire_ul_ofdma(ticket, Self::ul_stamp())
+            .map_err(htc_ingress::Error::Transport)
+    }
+
+    pub(crate) fn drain_ul_ofdma(
+        &self,
+        ticket: ul_ofdma::Ticket,
+    ) -> core::result::Result<(), htc_ingress::Error> {
+        self.shared
+            .ingress
+            .lock()
+            .transport_mut()?
+            .drain_ul_ofdma(ticket)
+            .map_err(htc_ingress::Error::Transport)
+    }
+
+    /// Only call after the original physical producer and ordered ingress
+    /// have actually fenced. No firmware ACK or CE completion substitutes.
+    pub(crate) fn retire_ul_ofdma_fenced(
+        &self,
+        ticket: ul_ofdma::Ticket,
+    ) -> core::result::Result<(), htc_ingress::Error> {
+        self.shared
+            .ingress
+            .lock()
+            .transport_mut()?
+            .retire_ul_ofdma_fenced(ticket)
+            .map_err(htc_ingress::Error::Transport)
+    }
+
     /// Map an original SoC-wide class command after jointly reserving its
     /// class ticket and transport credits. The table remains serialized by
     /// the upper owner, outside the IRQ locks.
@@ -2314,7 +2441,7 @@ impl<P: Protocol> service::Handler for Controller<P> {
             if self.admission().is_err() {
                 return Err(packet);
             }
-            let received = ingress.receive(packet, CpuPacket::bytes, peers);
+            let received = ingress.receive(packet, CpuPacket::bytes, peers, Self::ul_stamp);
             let terminal = ingress.is_closed();
             let management = match received.result {
                 Ok(Event::ManagementTx { completion, .. }) => {
@@ -2340,6 +2467,7 @@ impl<P: Protocol> service::Handler for Controller<P> {
                     | Event::ManagementTx { poll_tx_pipe, .. }
                     | Event::Twt { poll_tx_pipe, .. }
                     | Event::BeaconStatus { poll_tx_pipe, .. }
+                    | Event::UlOfdma { poll_tx_pipe, .. }
                     | Event::Radar { poll_tx_pipe, .. }
                     | Event::Scan { poll_tx_pipe, .. }
                     | Event::Vdev { poll_tx_pipe, .. }
@@ -2349,6 +2477,17 @@ impl<P: Protocol> service::Handler for Controller<P> {
                     }
                     _ => None,
                 };
+                if let Event::UlOfdmaRejected {
+                    reason,
+                    poll_tx_pipe,
+                } = event
+                {
+                    drop(received.owner);
+                    self.shared
+                        .protocol
+                        .rejected(self.shared.boot, htc_ingress::Error::Transport(reason));
+                    return Some(poll_tx_pipe);
+                }
                 if let Event::Echo { poll_tx_pipe, .. }
                 | Event::CalibrationVersion { poll_tx_pipe } = event
                 {

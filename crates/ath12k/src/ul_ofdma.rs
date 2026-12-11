@@ -7,7 +7,7 @@
 use crate::{
     peer::{Registry, Resolved},
     transport::VifTarget,
-    wmi::{Message, Services, Tag, Tlv},
+    wmi::{Message, MessageId, Services, Tag, Tlv},
     wmi_vdev::Kind,
 };
 use core::num::{NonZeroU8, NonZeroU16, NonZeroU64};
@@ -27,6 +27,15 @@ pub const MAX_PEERS: usize = 4;
 pub const MAX_FEEDBACK_PEERS: usize = 8;
 /// Maximum complete command including the WMI header.
 pub const MAX_BYTES: usize = 52;
+
+/// Deny manual UL triggers on the generic WMI publication path.
+///
+/// They require the original experimental owner, including current
+/// admission and a retained ingress fence; no production owner is qualified.
+#[must_use = "prevent bypass of manual trigger admission"]
+pub const fn is_command(id: MessageId) -> bool {
+    matches!(id, MessageId::UL_OFDMA_SU | MessageId::UL_OFDMA_MU)
+}
 
 /// Wire or ownership rejection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -279,7 +288,7 @@ impl Request<'_> {
                     return Err(Error::Geometry);
                 }
                 let words = [
-                    0x4d001,
+                    MessageId::UL_OFDMA_SU.get(),
                     0x048c_0024,
                     self.route.vif.vdev,
                     0,
@@ -300,7 +309,7 @@ impl Request<'_> {
             Trigger::Mu => {
                 let array_len = u32::try_from(count * 8).map_err(|_| Error::Geometry)?;
                 for (word, out) in [
-                    0x4d002,
+                    MessageId::UL_OFDMA_MU.get(),
                     0x048d_0008,
                     self.route.vif.vdev,
                     ac_code(self.ac),
@@ -408,7 +417,7 @@ impl Feedback {
     /// # Errors
     /// Wrong ID, malformed framing, invalid type or duplicate peer.
     pub fn parse(message: Message<'_>) -> Result<Self, Error> {
-        if message.header.id.get() != 0x4d001 {
+        if message.header.id != MessageId::UL_OFDMA_SU {
             return Err(Error::Wire);
         }
         let mut records = message.tlvs.iter();
@@ -455,7 +464,7 @@ impl Rx {
     /// # Errors
     /// Wrong ID, malformed nested record, duplicate peer or unqualified size.
     pub fn parse(message: Message<'_>) -> Result<Self, Error> {
-        if message.header.id.get() != 0x4d002 {
+        if message.header.id != MessageId::UL_OFDMA_MU {
             return Err(Error::Wire);
         }
         let mut records = message.tlvs.iter();
@@ -507,6 +516,27 @@ impl Rx {
     }
 }
 
+/// Original retained command identity. Only the transaction mints it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Ticket {
+    vif: VifTarget,
+    generation: NonZeroU64,
+}
+
+impl Ticket {
+    /// Original AP incarnation; the full route remains in retained storage.
+    #[must_use = "the VIF identity binds feedback to the original owner"]
+    pub const fn vif(self) -> VifTarget {
+        self.vif
+    }
+
+    /// Nonreused command incarnation.
+    #[must_use = "the generation identifies the original trigger transaction"]
+    pub const fn generation(self) -> NonZeroU64 {
+        self.generation
+    }
+}
+
 /// Original command lifecycle; terminal feedback is not an ingress fence.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Phase {
@@ -555,6 +585,15 @@ pub struct Observation<T> {
     pub latency_ns: u64,
     /// Reported event.
     pub event: T,
+}
+
+/// Independently correlated observations from the original firmware command.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Event {
+    /// Trigger transmission progress, not successful reception.
+    Feedback(Observation<Feedback>),
+    /// Original RX user information, not authenticated delivery.
+    Rx(Observation<Rx>),
 }
 
 /// One exclusive original command.
@@ -640,6 +679,18 @@ impl Transaction {
         if self.phase != Phase::Reserved {
             return Err(Error::Phase);
         }
+        self.revalidate(request, services, registry)?;
+        self.phase = Phase::Armed;
+        let prepared = self.header()?;
+        Ok(&prepared.bytes[..prepared.len])
+    }
+
+    fn revalidate(
+        &self,
+        request: Request<'_>,
+        services: &Services,
+        registry: &Registry<'_>,
+    ) -> Result<(), Error> {
         let mut same = true;
         let prepared = request.validate(services, registry, |index, member| {
             same &= self.members[index] == Some(member);
@@ -647,9 +698,55 @@ impl Transaction {
         if !same || prepared != *self.header()? {
             return Err(Error::Identity);
         }
-        self.phase = Phase::Armed;
-        let prepared = self.header()?;
-        Ok(&prepared.bytes[..prepared.len])
+        Ok(())
+    }
+
+    /// Exact command currently retained by the original owner.
+    #[must_use = "the ticket identifies the exact prepared trigger owner"]
+    pub fn ticket(&self) -> Option<Ticket> {
+        self.prepared.as_ref().map(|prepared| Ticket {
+            vif: prepared.route.vif,
+            generation: prepared.generation,
+        })
+    }
+
+    pub(crate) fn route_for(&self, ticket: Ticket) -> Result<Route, Error> {
+        if self.ticket() != Some(ticket) {
+            return Err(Error::Identity);
+        }
+        Ok(self.header()?.route)
+    }
+
+    pub(crate) fn check_armed(&self, generation: NonZeroU64) -> Result<(), Error> {
+        if self.phase != Phase::Armed {
+            return Err(Error::Phase);
+        }
+        if self.header()?.generation != generation {
+            return Err(Error::Identity);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn revalidate_armed(
+        &self,
+        generation: NonZeroU64,
+        request: Request<'_>,
+        services: &Services,
+        registry: &Registry<'_>,
+    ) -> Result<(), Error> {
+        self.check_armed(generation)?;
+        self.revalidate(request, services, registry)
+    }
+
+    // Only the serialized original CE owner may call these after validation.
+    pub(crate) const fn commit_sent(&mut self, stamp: Stamp) {
+        self.phase = Phase::Active;
+        self.published = Some(stamp);
+        self.last = Some(stamp);
+    }
+
+    pub(crate) const fn commit_not_sent(&mut self) {
+        self.phase = Phase::Retired;
     }
 
     /// Record actual transport publication; uncertain submission requires draining.
@@ -659,14 +756,10 @@ impl Transaction {
         if self.phase != Phase::Armed {
             return Err(Error::Phase);
         }
-        self.phase = match outcome {
-            Publication::Sent => Phase::Active,
-            Publication::NotSent => Phase::Retired,
-            Publication::Unknown => Phase::Drain,
-        };
-        if outcome == Publication::Sent {
-            self.published = Some(stamp);
-            self.last = Some(stamp);
+        match outcome {
+            Publication::Sent => self.commit_sent(stamp),
+            Publication::NotSent => self.commit_not_sent(),
+            Publication::Unknown => self.phase = Phase::Drain,
         }
         Ok(())
     }
@@ -675,6 +768,21 @@ impl Transaction {
     #[must_use = "The phase determines whether the producer still owns the transaction"]
     pub const fn phase(&self) -> Phase {
         self.phase
+    }
+
+    /// Revoke a published manual trigger while preserving its producer
+    /// ownership. An unpublished DMA reservation remains Armed so its
+    /// original CE owner can cancel it and return its credits.
+    pub(crate) const fn revoke_published(&mut self) {
+        if matches!(self.phase, Phase::Active | Phase::FeedbackEnded) {
+            self.phase = Phase::Drain;
+        }
+    }
+
+    /// The original firmware producer or unpublished reservation is still
+    /// owned. Other radio-wide producers cannot replace it before retirement.
+    pub(crate) const fn owns_radio(&self) -> bool {
+        !matches!(self.phase, Phase::Retired)
     }
 
     fn ingress(
@@ -691,7 +799,8 @@ impl Transaction {
             return Err(Error::Identity);
         }
         for member in self.members.iter().flatten() {
-            if live(registry, member.peer)? != member.revision {
+            if live(registry, member.peer) != Ok(member.revision) {
+                self.revoke_published();
                 return Err(Error::Identity);
             }
         }
