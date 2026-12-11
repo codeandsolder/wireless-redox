@@ -19,6 +19,7 @@ const MEMBER: &str = "Wave7 ordinary idle member: member=";
 const BASE: &str = "Wave7 ordinary idle baseline: member=";
 const CHANGE: &str = "Wave7 ordinary idle transition: member=";
 const LAST: &str = "Wave7 ordinary idle last held: member=";
+const FIRST_POLL: &str = "Wave7 ordinary idle first poll: member=";
 const BLOCK_FIRST: &str = "Wave7 ordinary idle first blocks: member=";
 const BLOCK_LAST: &str = "Wave7 ordinary idle last blocks: member=";
 const RESTORE: &str = "Wave7 ordinary idle restored: member=";
@@ -39,20 +40,20 @@ impl Outcome {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-enum BlockRecord {
+enum SampleRecord<T> {
     #[default]
     Missing,
-    Recorded(Option<BlockTimed>),
+    Recorded(Option<T>),
 }
 
-impl BlockRecord {
-    const fn is_recorded(self) -> bool {
+impl<T> SampleRecord<T> {
+    const fn is_recorded(&self) -> bool {
         matches!(self, Self::Recorded(_))
     }
 
-    fn sample(self) -> Result<Option<BlockTimed>> {
+    fn sample(self) -> Result<Option<T>> {
         match self {
-            Self::Missing => Err("missing block snapshot record".into()),
+            Self::Missing => Err("missing optional sample record".into()),
             Self::Recorded(sample) => Ok(sample),
         }
     }
@@ -64,7 +65,8 @@ struct Member {
     baseline: Option<Timed>,
     transitions: Vec<Transition>,
     last: Option<Transition>,
-    blocks: [BlockRecord; 2],
+    first_poll: SampleRecord<Transition>,
+    blocks: [SampleRecord<BlockTimed>; 2],
     restored: Option<Timed>,
 }
 
@@ -91,6 +93,7 @@ pub fn evidence(message: &str) -> bool {
             BASE,
             CHANGE,
             LAST,
+            FIRST_POLL,
             BLOCK_FIRST,
             BLOCK_LAST,
             RESTORE,
@@ -467,9 +470,37 @@ fn check_capture(
     Ok(())
 }
 
+fn check_first_poll(
+    first: [Option<Transition>; 2],
+    assertions: [Transition; 2],
+    last: [Transition; 2],
+    summary: Summary,
+) -> Result<Option<[Transition; 2]>> {
+    match (summary.polls, first) {
+        (0, [None, None]) => Ok(None),
+        (polls, [Some(a), Some(b)]) if polls > 0 => {
+            if a.begin_ns < assertions[1].end_ns
+                || b.begin_ns < a.end_ns
+                || [a, b].iter().zip(assertions).any(|(sample, assertion)| {
+                    !valid(sample.words) || sample.words.request != assertion.words.request
+                })
+                || (polls == 1 && [a, b] != last)
+                || (polls > 1
+                    && (b.end_ns >= summary.deadline
+                        || b.end_ns > last[0].begin_ns
+                        || (indicated(a.words) && indicated(b.words))))
+            {
+                return Err("invalid actual first common poll".into());
+            }
+            Ok(Some([a, b]))
+        }
+        _ => Err("inconsistent first common poll inventory".into()),
+    }
+}
+
 fn check_block_pair(
     snapshots: &[[Option<BlockTimed>; 2]; 2],
-    first_held: [Transition; 2],
+    first_poll: Option<[Transition; 2]>,
     last_held: [Transition; 2],
     summary: Summary,
     restore_begin: u64,
@@ -492,7 +523,7 @@ fn check_block_pair(
     let first = snapshots.map(|samples| samples[0]);
     let latest = snapshots.map(|samples| samples[1]);
     let timely = last_held[1].end_ns < deadline;
-    let scheduled_first = polls > 1 || (polls == 1 && timely);
+    let scheduled_first = first_poll.is_some_and(|pair| pair[1].end_ns < deadline);
     let scheduled_last =
         polls > 1 && timely && (outcome == Outcome::Indicated || polls == max_polls);
     if !scheduled_first {
@@ -501,11 +532,7 @@ fn check_block_pair(
         }
         return Ok(());
     }
-    let after_first = if polls == 1 {
-        last_held[1].end_ns
-    } else {
-        first_held[1].end_ns
-    };
+    let after_first = first_poll.ok_or("missing actual first poll")?[1].end_ns;
     check_capture(
         1,
         first,
@@ -513,6 +540,9 @@ fn check_block_pair(
         after_first,
         deadline,
     )?;
+    if polls > 1 && first[1].is_none_or(|item| item.end_ns > last_held[0].begin_ns) {
+        return Err("first block pair does not precede final common poll".into());
+    }
     if scheduled_last {
         let terminal = latest.map(|sample| sample.filter(|item| item.poll == polls));
         let after_last = first[1].map_or(last_held[1].end_ns, |item| {
@@ -600,9 +630,10 @@ impl Trial {
             (BASE, 0),
             (CHANGE, 1),
             (LAST, 2),
-            (BLOCK_FIRST, 3),
-            (BLOCK_LAST, 4),
-            (RESTORE, 5),
+            (FIRST_POLL, 3),
+            (BLOCK_FIRST, 4),
+            (BLOCK_LAST, 5),
+            (RESTORE, 6),
         ] {
             if let Some(body) = message.strip_prefix(prefix) {
                 let mut c = Cursor(body);
@@ -624,13 +655,25 @@ impl Trial {
                         member.last = Some(transition(&mut c)?);
                         c.literal(")")?;
                     }
-                    3 if member.last.is_some() && !member.blocks[0].is_recorded() => {
-                        member.blocks[0] = BlockRecord::Recorded(block_timed(&mut c)?);
+                    3 if member.last.is_some() && !member.first_poll.is_recorded() => {
+                        let sample = if c.0 == "None" {
+                            c.literal("None")?;
+                            None
+                        } else {
+                            c.literal("Some(")?;
+                            let sample = transition(&mut c)?;
+                            c.literal(")")?;
+                            Some(sample)
+                        };
+                        member.first_poll = SampleRecord::Recorded(sample);
                     }
-                    4 if member.blocks[0].is_recorded() && !member.blocks[1].is_recorded() => {
-                        member.blocks[1] = BlockRecord::Recorded(block_timed(&mut c)?);
+                    4 if member.first_poll.is_recorded() && !member.blocks[0].is_recorded() => {
+                        member.blocks[0] = SampleRecord::Recorded(block_timed(&mut c)?);
                     }
-                    5 if member.blocks[1].is_recorded() => member.restored = Some(timed(&mut c)?),
+                    5 if member.blocks[0].is_recorded() && !member.blocks[1].is_recorded() => {
+                        member.blocks[1] = SampleRecord::Recorded(block_timed(&mut c)?);
+                    }
+                    6 if member.blocks[1].is_recorded() => member.restored = Some(timed(&mut c)?),
                     _ => return Err("repeated or misordered idle member evidence".into()),
                 }
                 return c.finish();
@@ -664,6 +707,9 @@ impl Trial {
                 print_words(slot, "transition", *item);
             }
             print_words(slot, "last-held", last);
+            if let Some(first) = member.first_poll.sample()? {
+                print_words(slot, "first-poll", first);
+            }
             for (name, item) in ["first-blocks", "last-blocks"]
                 .into_iter()
                 .zip(member.blocks)
@@ -706,12 +752,21 @@ impl Trial {
         {
             return Err("inconsistent paired idle chronology or outcome".into());
         }
+        let first_poll = check_first_poll(
+            [
+                self.members[0].first_poll.sample()?,
+                self.members[1].first_poll.sample()?,
+            ],
+            [first0, first1],
+            [last0, last1],
+            summary,
+        )?;
         check_block_pair(
             &[
                 self.members[0].check_blocks(0, polls, deadline)?,
                 self.members[1].check_blocks(1, polls, deadline)?,
             ],
-            [first0, first1],
+            first_poll,
             [last0, last1],
             summary,
             restore0.begin_ns,

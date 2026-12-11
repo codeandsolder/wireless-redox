@@ -387,6 +387,8 @@ pub struct Member<E> {
     pub confirmed: bool,
     /// Actual held transition history.
     pub held: History,
+    /// Actual first common-status poll, distinct from assertion confirmation.
+    pub first_poll: Option<Transition>,
     /// Separate held chip-specific diagnostic observations.
     pub blocks: BlockHistory,
     /// Original restore write was attempted (never blindly retried).
@@ -447,6 +449,7 @@ impl<E: Copy> Session<E> {
                 attempted: false,
                 confirmed: false,
                 held: History::default(),
+                first_poll: None,
                 blocks: BlockHistory::default(),
                 restore_attempted: false,
                 restored: None,
@@ -768,6 +771,9 @@ impl<E: Copy> Session<E> {
             match self.expect(io, member, true) {
                 Ok(sample) => {
                     self.members[member].held.record(sample);
+                    if self.polls == 1 {
+                        self.members[member].first_poll = Some(sample.into());
+                    }
                     if !sample.sample.valid_status() {
                         self.reject(member, sample);
                         self.fail(member, Failure::Status);

@@ -143,6 +143,11 @@ fn report_idle_trial(trial: &wireless_ath12k::dp_hw::idle_trial::Session<Error>)
             record.held.last()
         );
         pr_info!(
+            "Wave7 ordinary idle first poll: member={} sample={:?}\n",
+            member,
+            record.first_poll
+        );
+        pr_info!(
             "Wave7 ordinary idle first blocks: member={} sample={:?}\n",
             member,
             record.blocks.first

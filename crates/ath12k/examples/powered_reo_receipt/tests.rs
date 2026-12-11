@@ -534,6 +534,10 @@ mod idle_receipts {
                 record.held.last()
             ));
             out.push(format!(
+                "Wave7 ordinary idle first poll: member={member} sample={:?}",
+                record.first_poll
+            ));
+            out.push(format!(
                 "Wave7 ordinary idle first blocks: member={member} sample={:?}",
                 record.blocks.first
             ));
@@ -630,6 +634,40 @@ mod idle_receipts {
             &format!("block_cutoff={:?}", late.block_cutoff()),
             "block_cutoff=None",
         );
+        assert!(verify(&raw_capture(&records)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn block_receipt_binds_first_snapshot_to_actual_first_poll() -> Result<()> {
+        let trial = session(false, false)?;
+        assert!(trial.polls() > 1);
+        let original = captured(&trial);
+        let first = trial.members()[1].first_poll.ok_or("first poll")?;
+        let blocks = trial.members()[0].blocks.first.ok_or("first blocks")?;
+        assert!(blocks.begin_ns >= first.end_ns);
+        let mut records = original.clone();
+        let first_poll = records
+            .iter_mut()
+            .find(|line| line.starts_with("Wave7 ordinary idle first poll: member=1"))
+            .ok_or("first poll record")?;
+        *first_poll = first_poll.replace(
+            &format!("end_ns: {}", first.end_ns),
+            &format!("end_ns: {}", blocks.begin_ns + 1),
+        );
+        assert!(verify(&raw_capture(&records)).is_err());
+
+        let mut records = original;
+        let first_poll = records
+            .iter_mut()
+            .find(|line| line.starts_with("Wave7 ordinary idle first poll: member=0"))
+            .ok_or("first poll record")?;
+        *first_poll = first_poll
+            .split_once(" sample=")
+            .ok_or("sample")?
+            .0
+            .to_owned()
+            + " sample=None";
         assert!(verify(&raw_capture(&records)).is_err());
         Ok(())
     }
