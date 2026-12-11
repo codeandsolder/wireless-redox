@@ -18,6 +18,17 @@ use crate::{
     transport::{self, BootIdentity, Reservation, Transport},
 };
 
+// Extra publication ownership required by commands whose lifecycle is
+// not exhausted by their HTC credit reservation.
+enum Submission<'a, 'r> {
+    Service,
+    Management(&'a mut dyn mgmt_tx::Publication),
+    UlOfdma {
+        request: &'a crate::ul_ofdma::Request<'r>,
+        clock: &'a mut dyn FnMut() -> wireless_mac80211::telemetry::Stamp,
+    },
+}
+
 /// Identity of a CE pipe for one device boot.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Identity {
@@ -442,7 +453,7 @@ impl<T, B: TxIo, O: AsRef<[OwnerSlot<T>]> + AsMut<[OwnerSlot<T>]>> Tx<T, B, O> {
         pending: &mut [Option<HtcSend<T>>],
         peers: Option<&mut peer::Registry<'_>>,
     ) -> Result<u32, IoError<B::Error>> {
-        self.submit_htc_inner(identity, transport, pending, peers, None)
+        self.submit_htc_inner(identity, transport, pending, peers, Submission::Service)
     }
 
     /// Publish an original management MPDU and its HTC command at the
@@ -462,7 +473,37 @@ impl<T, B: TxIo, O: AsRef<[OwnerSlot<T>]> + AsMut<[OwnerSlot<T>]>> Tx<T, B, O> {
             transport,
             core::slice::from_mut(pending),
             peers,
-            Some(table),
+            Submission::Management(table),
+        )
+    }
+
+    /// Publish an original experimental UL trigger at a real CE doorbell.
+    ///
+    /// The caller retains the original exclusive scheduler/RF authorization
+    /// and supplies its freshly checked request. The clock callback samples
+    /// the original ingress clock only after descriptor staging succeeds,
+    /// immediately before the nonfallible publication.
+    ///
+    /// # Errors
+    /// Changed admission or peer incarnation, wrong reservation, or CE failure.
+    pub fn submit_ul_ofdma(
+        &mut self,
+        identity: Identity,
+        transport: &mut Transport,
+        pending: &mut Option<HtcSend<T>>,
+        peers: &mut peer::Registry<'_>,
+        request: crate::ul_ofdma::Request<'_>,
+        clock: &mut dyn FnMut() -> wireless_mac80211::telemetry::Stamp,
+    ) -> Result<u32, IoError<B::Error>> {
+        self.submit_htc_inner(
+            identity,
+            transport,
+            core::slice::from_mut(pending),
+            Some(peers),
+            Submission::UlOfdma {
+                request: &request,
+                clock,
+            },
         )
     }
 
@@ -472,7 +513,7 @@ impl<T, B: TxIo, O: AsRef<[OwnerSlot<T>]> + AsMut<[OwnerSlot<T>]>> Tx<T, B, O> {
         transport: &mut Transport,
         pending: &mut [Option<HtcSend<T>>],
         mut peers: Option<&mut peer::Registry<'_>>,
-        mut management: Option<&mut dyn mgmt_tx::Publication>,
+        mut submission: Submission<'_, '_>,
     ) -> Result<u32, IoError<B::Error>> {
         self.posted.live(identity)?;
         if self.posted.ring.staged() != 0 {
@@ -501,12 +542,22 @@ impl<T, B: TxIo, O: AsRef<[OwnerSlot<T>]> + AsMut<[OwnerSlot<T>]>> Tx<T, B, O> {
             }
             match (
                 send.reservation.management_identity(),
-                management.as_deref(),
+                send.reservation.ul_ofdma_generation(),
+                &submission,
             ) {
-                (Some(packet), Some(table)) => table
+                (Some(packet), None, Submission::Management(table)) => table
                     .validate(packet)
                     .map_err(|error| Error::Transport(error.into()))?,
-                (None, None) => (),
+                (None, Some(generation), Submission::UlOfdma { request, .. }) => transport
+                    .validate_ul_ofdma(
+                        generation,
+                        **request,
+                        peers
+                            .as_deref()
+                            .ok_or(Error::Transport(transport::Error::PeerRegistryRequired))?,
+                    )
+                    .map_err(Error::Transport)?,
+                (None, None, Submission::Service) => (),
                 _ => return Err(Error::Transport(transport::Error::InvalidReservation).into()),
             }
             transport
@@ -542,16 +593,18 @@ impl<T, B: TxIo, O: AsRef<[OwnerSlot<T>]> + AsMut<[OwnerSlot<T>]>> Tx<T, B, O> {
                 {
                     peers.commit_prevalidated(ticket, true);
                 }
-                if let (Some(packet), Some(table)) = (
-                    send.reservation.management_identity(),
-                    management.as_deref_mut(),
-                ) {
+                if let (Some(packet), Submission::Management(table)) =
+                    (send.reservation.management_identity(), &mut submission)
+                {
                     table.commit(packet);
                 }
                 ManuallyDrop::new(send.buffer)
             });
         }
         transport.commit_ce_publications(publication);
+        if let Submission::UlOfdma { clock, .. } = submission {
+            transport.commit_ul_ofdma(clock());
+        }
         Ok(self.posted.ring.publish())
     }
 

@@ -1129,6 +1129,17 @@ fn ingress_retains_only_current_control_ready_and_returns_cpu_owners() -> Result
         0, 2, 16, 0, 8, 0, 0, 0, 1, 0, 16, 0, 0, 1, 9, 0, 1, 4, 0, 0, 0, 3, 0, 0,
     ];
     let mut ingress = check(Ingress::new(PIPE.boot, Box::new(TransportSlot::EMPTY)))?;
+    let sampled = core::cell::Cell::new(false);
+    let clock = || {
+        sampled.set(true);
+        wireless_mac80211::telemetry::Stamp {
+            clock: wireless_mac80211::telemetry::Clock {
+                domain: NonZeroU64::MIN,
+                hz: NonZeroU64::MIN,
+            },
+            ticks: 0,
+        }
+    };
     for (identity, expected) in [
         (STALE, Error::WrongBoot),
         (Identity { pipe: 2, ..PIPE }, Error::WrongPipe),
@@ -1136,7 +1147,7 @@ fn ingress_retains_only_current_control_ready_and_returns_cpu_owners() -> Result
         let received = receive_frame(identity, frame.clone(), 24)?;
         let cpu =
             check(received.sync(|bytes, _, _| Ok::<_, ce_owner::SyncFailure<_, String>>(bytes)))?;
-        let routed = ingress.receive(cpu, Vec::as_slice, None);
+        let routed = ingress.receive(cpu, Vec::as_slice, None, clock);
         assert_eq!(routed.result, Err(expected));
         assert_eq!(routed.owner.len(), 2048);
     }
@@ -1148,11 +1159,12 @@ fn ingress_retains_only_current_control_ready_and_returns_cpu_owners() -> Result
         let received = receive_frame(PIPE, frame.clone(), 24)?;
         let cpu =
             check(received.sync(|bytes, _, _| Ok::<_, ce_owner::SyncFailure<_, String>>(bytes)))?;
-        let routed = ingress.receive(cpu, Vec::as_slice, None);
+        let routed = ingress.receive(cpu, Vec::as_slice, None, clock);
         assert_eq!(routed.result, expected);
         assert_eq!(routed.owner.len(), 2048);
     }
     assert_eq!(ingress.next_control().err(), Some(Error::Closed));
+    assert!(!sampled.get());
     Ok(())
 }
 
@@ -1369,34 +1381,128 @@ fn radio_initialized() -> Result<(Transport, Endpoint), String> {
     radio_initialized_from(transport, wmi)
 }
 
+fn radio_initialized_with_ul(manual_ul: bool) -> Result<(Transport, Endpoint), String> {
+    let (transport, wmi) = htc_transport(PIPE.boot, HTC_PIPE.pipe)?;
+    radio_initialized_from_with_ul(transport, wmi, manual_ul)
+}
+
 fn radio_initialized_from(
     transport: Transport,
     wmi: Endpoint,
 ) -> Result<(Transport, Endpoint), String> {
-    radio_initialized_with_wsi(transport, wmi, false)
+    radio_initialized_with_services(transport, wmi, FixtureServices::Ordinary)
+}
+
+#[derive(Clone, Copy)]
+enum FixtureServices {
+    Ordinary,
+    Wsi,
+    ManualUl,
 }
 
 fn radio_initialized_with_wsi(
-    mut transport: Transport,
+    transport: Transport,
     wmi: Endpoint,
     wsi: bool,
+) -> Result<(Transport, Endpoint), String> {
+    radio_initialized_with_services(
+        transport,
+        wmi,
+        if wsi {
+            FixtureServices::Wsi
+        } else {
+            FixtureServices::Ordinary
+        },
+    )
+}
+
+fn radio_initialized_from_with_ul(
+    transport: Transport,
+    wmi: Endpoint,
+    manual_ul: bool,
+) -> Result<(Transport, Endpoint), String> {
+    radio_initialized_with_services(
+        transport,
+        wmi,
+        if manual_ul {
+            FixtureServices::ManualUl
+        } else {
+            FixtureServices::Ordinary
+        },
+    )
+}
+
+// A separate fixture, so the ordinary startup does not silently gain
+// an experimental firmware service.
+fn discover_manual_ul(
+    transport: &mut wireless_ath12k::transport::Transport,
+    boot: BootIdentity,
+    endpoint: Endpoint,
+) -> Result<(), String> {
+    use wireless_ath12k::wmi::{MessageId, Tag};
+    use wmi_fixture::{discovery_events, event, htc_event, record};
+
+    let mut fixed = [0; 32];
+    fixed[9] = 4;
+    let mut base = [0; 32];
+    base[24] = 4; // HE service 98
+    let base = event(
+        MessageId::SERVICE_READY,
+        &[
+            record(Tag::SERVICE_READY, &fixed)?,
+            record(Tag::ARRAY_U32, &base)?,
+        ],
+    );
+    let extended = event(
+        MessageId::SERVICE_AVAILABLE,
+        &[record(Tag(0x10), &[0, 0, 0, 0x1_0000])?],
+    );
+    let [_, phy] = discovery_events()?;
+    for payload in [base, extended, phy] {
+        check(transport.receive(boot, 2, &htc_event(endpoint, &payload)?, None))?;
+    }
+    Ok(())
+}
+
+fn radio_initialized_with_services(
+    mut transport: Transport,
+    wmi: Endpoint,
+    services: FixtureServices,
 ) -> Result<(Transport, Endpoint), String> {
     use wireless_ath12k::{
         ce_hw::Chip,
         wmi_init::{Decap, MemoryProfile},
     };
-    let plan = if wsi {
-        for event in wmi_fixture::discovery_events_with_pdev(1, 0)? {
-            check(transport.receive(PIPE.boot, 2, &wmi_fixture::htc_event(wmi, &event)?, None))?;
+    let plan = match services {
+        FixtureServices::Wsi => {
+            for event in wmi_fixture::discovery_events_with_pdev(1, 0)? {
+                check(transport.receive(
+                    PIPE.boot,
+                    2,
+                    &wmi_fixture::htc_event(wmi, &event)?,
+                    None,
+                ))?;
+            }
+            let service = [
+                3, 0, 0, 0, 20, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16, 0, 0,
+                0,
+            ];
+            check(transport.receive(PIPE.boot, 2, &wmi_fixture::htc_event(wmi, &service)?, None))?;
+            check(transport.wmi_plan(Chip::Qcn6432, MemoryProfile::Low256, Decap::NativeWifi))?
+                .ok_or("complete WSI discovery")?
         }
-        let service = [
-            3, 0, 0, 0, 20, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16, 0, 0, 0,
-        ];
-        check(transport.receive(PIPE.boot, 2, &wmi_fixture::htc_event(wmi, &service)?, None))?;
-        check(transport.wmi_plan(Chip::Qcn6432, MemoryProfile::Low256, Decap::NativeWifi))?
-            .ok_or("complete WSI discovery")?
-    } else {
-        wmi_fixture::live_plan(&mut transport, PIPE.boot, wmi, MemoryProfile::Low256)?
+        FixtureServices::ManualUl => {
+            discover_manual_ul(&mut transport, PIPE.boot, wmi)?;
+            check(transport.wmi_plan(
+                wireless_ath12k::ce_hw::Chip::Qcn6432,
+                wireless_ath12k::wmi_init::MemoryProfile::Low256,
+                wireless_ath12k::wmi_init::Decap::NativeWifi,
+            ))?
+            .ok_or("manual UL discovery")?
+        }
+        FixtureServices::Ordinary => {
+            wmi_fixture::live_plan(&mut transport, PIPE.boot, wmi, MemoryProfile::Low256)?
+        }
     };
     let hardware = wmi_fixture::hardware(plan)?;
     let mut link_slots = [wireless_ath12k::rx_link::State::Vacant; 2];
@@ -3110,6 +3216,11 @@ fn runtime_with_wsi() -> Result<(Transport, Endpoint), String> {
     vdev_runtime_from(transport)
 }
 
+fn vdev_runtime_unprogrammed_with_ul(manual_ul: bool) -> Result<(Transport, Endpoint), String> {
+    let (transport, _) = radio_initialized_with_ul(manual_ul)?;
+    vdev_runtime_from(transport)
+}
+
 fn vdev_runtime_from(mut transport: Transport) -> Result<(Transport, Endpoint), String> {
     use wireless_ath12k::dp_lmac::Plan;
     assert_eq!(
@@ -3133,6 +3244,11 @@ fn vdev_runtime_from(mut transport: Transport) -> Result<(Transport, Endpoint), 
 
 fn vdev_runtime() -> Result<(Transport, Endpoint), String> {
     let (transport, endpoint) = vdev_runtime_unprogrammed()?;
+    program_vdev_runtime(transport, endpoint)
+}
+
+fn vdev_runtime_with_ul(manual_ul: bool) -> Result<(Transport, Endpoint), String> {
+    let (transport, endpoint) = vdev_runtime_unprogrammed_with_ul(manual_ul)?;
     program_vdev_runtime(transport, endpoint)
 }
 
@@ -5302,6 +5418,9 @@ fn wsi_load_is_committed_only_by_the_original_ce_publication() -> Result<(), Str
         Ok(())
     })
 }
+
+#[path = "support/ul_ofdma_owner.rs"]
+mod ul_ofdma_owner;
 
 #[test]
 fn wmi_echo_receipt_requires_real_ce_publication_and_firmware_reply() -> Result<(), String> {
