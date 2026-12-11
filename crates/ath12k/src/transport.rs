@@ -8,6 +8,8 @@
 //! returns HTC credits. A new boot identity requires actual device quiescence.
 
 mod ppe_route;
+mod tx_monitor;
+pub use tx_monitor::{TxMonitorFrame, TxMonitorProgress, TxMonitorPublication, TxMonitorStep};
 
 use crate::{
     broadcast_ttlm,
@@ -150,6 +152,14 @@ pub enum Error {
     CookieTables(crate::cookie_hw::Error),
     /// Firmware ring setup has already started.
     LmacAlreadyStarted,
+    /// Original TX-monitor rings already bound in this boot.
+    TxMonitorAlreadyStarted,
+    /// Original TX-monitor inventory or setup is incomplete.
+    TxMonitorNotReady,
+    /// A TX-monitor command is already reserved.
+    TxMonitorBusy,
+    /// TX-monitor filter wire validation failed.
+    TxMonitorWire(crate::tx_monitor::Error),
     /// The initialized radio plan does not match the acknowledged plan.
     WrongRadioPlan,
     /// The idle link descriptor inventory does not match the radio.
@@ -443,6 +453,7 @@ enum Operation {
     DfsOffload,
     CalibrationVersion,
     MonitorFilter(dp_lmac::MonitorMode),
+    TxMonitor(tx_monitor::Action),
     Country {
         host: regulatory::HostRevision,
         phy: u32,
@@ -676,6 +687,7 @@ enum Purpose {
     Echo(wmi_echo::Ticket),
     Startup(ControlTicket),
     Monitor(ControlTicket),
+    TxMonitor(ControlTicket),
     Scan(ControlTicket),
     Key(NonZeroU64),
     Link(LinkCommand),
@@ -1299,6 +1311,8 @@ pub struct Transport {
     calibration_report: Option<wmi_calibration::Observation>,
     lmac: Option<dp_lmac::Program>,
     monitor_pending: Option<Command>,
+    tx_monitor: Option<tx_monitor::Program>,
+    tx_monitor_pending: Option<Command>,
     scan_pending: Option<Command>,
     vdevs: vdev::Registry,
     vdev_revision: u64,
@@ -1369,6 +1383,8 @@ impl TransportSlot {
             calibration_report: None,
             lmac: None,
             monitor_pending: None,
+            tx_monitor: None,
+            tx_monitor_pending: None,
             scan_pending: None,
             vdevs: vdev::Registry::new(),
             vdev_revision: 0,
@@ -4699,6 +4715,7 @@ impl Transport {
             | Operation::DfsOffload
             | Operation::CalibrationVersion
             | Operation::MonitorFilter(_)
+            | Operation::TxMonitor(_)
             | Operation::Country { .. }
             | Operation::ScanBatch { .. }
             | Operation::ScanStart { .. }
@@ -4707,6 +4724,12 @@ impl Transport {
         };
         if self.lane != expected {
             return Err(Error::ControlState);
+        }
+        if let Operation::TxMonitor(action) = operation {
+            if self.tx_monitor_pending.is_some() {
+                return Err(Error::TxMonitorBusy);
+            }
+            self.validate_tx_monitor_action(action)?;
         }
         let scan = matches!(
             operation,
@@ -4721,6 +4744,9 @@ impl Transport {
         if matches!(operation, Operation::MonitorFilter(_)) {
             reservation.purpose = Purpose::Monitor(ticket);
             self.monitor_pending = Some(command);
+        } else if matches!(operation, Operation::TxMonitor(_)) {
+            reservation.purpose = Purpose::TxMonitor(ticket);
+            self.tx_monitor_pending = Some(command);
         } else if scan {
             reservation.purpose = Purpose::Scan(ticket);
             self.scan_pending = Some(command);
@@ -4957,6 +4983,14 @@ impl Transport {
             {
                 Ok(None)
             }
+            (Lane::Running, Purpose::TxMonitor(ticket)) => {
+                let command = self.tx_monitor_command(ticket)?;
+                let Operation::TxMonitor(action) = command.operation else {
+                    return Err(Error::InvalidReservation);
+                };
+                self.validate_tx_monitor_action(action)?;
+                Ok(Some(command))
+            }
             (Lane::Running, Purpose::Monitor(ticket)) => {
                 let command = self.monitor_command(ticket)?;
                 let Operation::MonitorFilter(mode) = command.operation else {
@@ -5051,6 +5085,13 @@ impl Transport {
                 }
                 Lane::Running
             }
+            Operation::TxMonitor(action) => {
+                if let Some(program) = &mut self.tx_monitor {
+                    program.commit(action, command.ticket);
+                }
+                self.tx_monitor_pending = None;
+                Lane::Running
+            }
             Operation::MonitorFilter(mode) => {
                 if let Some(program) = &mut self.lmac {
                     program.monitor = Some(mode);
@@ -5079,6 +5120,9 @@ impl Transport {
                 .filter(|pending| pending.ticket == ticket)
                 .map(Some)
                 .ok_or(Error::InvalidReservation),
+            (Retirement::Cancelled, _, Purpose::TxMonitor(ticket)) => {
+                self.tx_monitor_command(ticket).map(Some)
+            }
             (Retirement::Cancelled, _, Purpose::Monitor(ticket)) => {
                 self.monitor_command(ticket).map(Some)
             }
@@ -5229,6 +5273,7 @@ impl Transport {
                 Retirement::Published => self.publish_command(command),
                 Retirement::Cancelled => match command.operation {
                     Operation::MonitorFilter(_) => self.monitor_pending = None,
+                    Operation::TxMonitor(_) => self.tx_monitor_pending = None,
                     Operation::ScanStart { .. } => {
                         if let Some(scan) = &mut self.scan {
                             scan.commit_cancel();

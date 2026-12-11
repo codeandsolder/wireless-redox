@@ -1128,6 +1128,30 @@ mod startup_codegen {
     > = Group::start_once;
     type Owner = hif_start::Owner<ProbeProtocol>;
     type Controller = htc::Controller<ProbeProtocol>;
+    #[used]
+    static TX_MONITOR_BEGIN: fn(
+        &Controller,
+        &wireless_ath12k::tx_monitor_rings::Ready<'_>,
+    ) -> core::result::Result<(), htc::PrepareError> = Controller::begin_tx_monitor;
+    #[used]
+    static TX_MONITOR_SETUP: fn(
+        &Controller,
+    ) -> core::result::Result<Option<htc::Pending>, htc::PrepareError> =
+        Controller::prepare_tx_monitor_setup;
+    #[used]
+    static TX_MONITOR_FILTER: fn(
+        &Controller,
+        wireless_ath12k::tx_monitor::Filter,
+    ) -> core::result::Result<Option<htc::Pending>, htc::PrepareError> =
+        Controller::prepare_tx_monitor_filter;
+    #[used]
+    static TX_MONITOR_PROGRESS: fn(
+        &Controller,
+    ) -> core::result::Result<
+        Option<wireless_ath12k::transport::TxMonitorProgress>,
+        htc::PrepareError,
+    > = Controller::tx_monitor_progress;
+
     use super::ath12k_production::sawf as native_sawf;
     #[used]
     static SAWF_NEW: fn(
