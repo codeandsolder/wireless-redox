@@ -267,7 +267,7 @@ where
         self.core.terminal(self.id.wiphy(), |frontend, _| {
             let device = (self.project)(frontend)?;
             if device.data.epoch() != self.port.epoch()
-                || device.endpoint(self.id).is_none_or(|endpoint| !core::ptr::eq(&*endpoint, &*self.endpoint))
+                || device.retirement_endpoint(self.id).is_none_or(|endpoint| !core::ptr::eq(&*endpoint, &*self.endpoint))
             {
                 return Err(dispatch::Error::STALE);
             }

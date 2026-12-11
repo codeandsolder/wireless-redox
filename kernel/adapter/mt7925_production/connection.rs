@@ -2548,14 +2548,14 @@ where
                 return Err(dispatch::Error::STALE);
             }
             let activation = device.data.host_close_target(self.interface, connection)?;
-            let endpoint = device.endpoint(self.interface).ok_or(dispatch::Error::STALE)?;
+            let endpoint = device.retirement_endpoint(self.interface).ok_or(dispatch::Error::STALE)?;
             Ok::<_, dispatch::Error>((endpoint, activation))
         })??;
         let receipt = endpoint.join_association_close(activation)?;
         self.core.terminal(self.wiphy, |frontend, _| {
             let device = (self.project)(frontend)?;
             if device.data.epoch() != self.port.epoch()
-                || device.endpoint(self.interface).is_none_or(|current| !core::ptr::eq(&*current, &*endpoint))
+                || device.retirement_endpoint(self.interface).is_none_or(|current| !core::ptr::eq(&*current, &*endpoint))
             {
                 return Err(dispatch::Error::STALE);
             }

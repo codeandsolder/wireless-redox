@@ -2932,7 +2932,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         }
         let result = Connection::drained(&mut owner.connection, &mut owner.native, ticket, now);
         if let Ok(retired) = &result {
-            owner.activation = AssociationOwner::new(id.wire());
+            owner.activation.retire().map_err(|_| dispatch::Error::PROTOCOL)?;
             owner.private_peer = None;
             owner.retirement_wait = false;
             owner.selected_channel = None;

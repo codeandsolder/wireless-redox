@@ -371,6 +371,19 @@ pub struct CaptureRoute {
     pub publication: ControlTicket,
 }
 
+/// Last published PPDU subscription intent on an exact original radio.
+/// This is a CE publication receipt, not a firmware ACK or a guarantee
+/// that all requested report types are produced.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PpduSubscription {
+    /// Original acknowledged radio.
+    pub radio: Radio,
+    /// Original requested 16-bit TLV mask; zero disables subscription.
+    pub tags: u16,
+    /// Exact CE publication identity.
+    pub publication: ControlTicket,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Operation {
     Connect {
@@ -384,6 +397,10 @@ enum Operation {
         metadata: htt::MetadataVersion,
     },
     LmacSetup(dp_lmac::Step),
+    PpduStats {
+        radio: Radio,
+        tags: u16,
+    },
     DfsOffload,
     CalibrationVersion,
     MonitorFilter(dp_lmac::MonitorMode),
@@ -437,6 +454,8 @@ pub type ControlFrame = CommandFrame<20>;
 pub type InitFrame = CommandFrame<{ wmi_init::INIT_BYTES + 8 }>;
 /// Encoded HTT version negotiation request.
 pub type HttVersionFrame = CommandFrame<16>;
+/// Encoded original HTT PPDU subscription command.
+pub type PpduStatsFrame = CommandFrame<12>;
 /// Encoded firmware ring setup command.
 pub type LmacFrame = CommandFrame<{ dp_lmac::MAX_COMMAND_BYTES + 8 }>;
 /// Original PDEV DFS offload enable command.
@@ -801,6 +820,17 @@ pub enum Inbound<'a> {
         /// Transmit pipe to poll, if the event used an HTC endpoint.
         poll_tx_pipe: Option<u8>,
     },
+    /// Original PPDU indication on either HTT ingress path. Even malformed
+    /// optional telemetry retains its original packet and independent
+    /// transport credit disposition; it never completes a TX owner.
+    Ppdu {
+        /// Exact original message, including any transport suffix.
+        bytes: &'a [u8],
+        /// Checked report header or diagnostic framing failure.
+        header: Result<crate::ppdu_telemetry::Header, crate::ppdu_telemetry::Error>,
+        /// Transmit pipe to poll when delivered through HTC.
+        poll_tx_pipe: Option<u8>,
+    },
     /// Raw HTT payload on the data receive path.
     RawHtt(&'a [u8]),
     /// Frame consumed without further protocol dispatch.
@@ -978,6 +1008,7 @@ pub struct Transport {
     discovered_plan: Option<wmi_init::Plan>,
     radio_ready: Option<RadioReady>,
     htt_version: Option<HttVersion>,
+    ppdu_subscription: Option<PpduSubscription>,
     dfs_offload: Option<ControlTicket>,
     echo: wmi_echo::Lane,
     twt_radio: TwtRadioPhase,
@@ -1041,6 +1072,7 @@ impl TransportSlot {
             discovered_plan: None,
             radio_ready: None,
             htt_version: None,
+            ppdu_subscription: None,
             dfs_offload: None,
             echo: wmi_echo::Lane::new(),
             twt_radio: TwtRadioPhase::Inactive,
@@ -1441,6 +1473,104 @@ impl Transport {
             .ok_or(Error::MissingService)?;
         self.prepare_command(Operation::LmacSetup(step), endpoint, &payload[..length])
             .map(Some)
+    }
+
+    /// Publish or disable PPDU reports for the original initialized radio.
+    /// Both Wave7 device profiles own one local MAC/PDEV index (zero).
+    /// The H2T mask uses this index, not the WMI firmware PDEV number or
+    /// the group-wide hardware-link ID. A zero tag mask explicitly
+    /// disables the subscription. No response is expected.
+    ///
+    /// # Errors
+    /// Incomplete runtime startup, wrong radio/boot, occupied command lane,
+    /// missing negotiated HTT service or reservation failure.
+    pub fn prepare_ppdu_stats(
+        &mut self,
+        radio: Radio,
+        tags: u16,
+    ) -> Result<Option<PpduStatsFrame>, Error> {
+        let ready = self.runtime_radio()?;
+        if ready.radio() != radio {
+            return Err(Error::WrongRadioPlan);
+        }
+        if self
+            .ppdu_subscription
+            .is_some_and(|subscription| subscription.radio == radio && subscription.tags == tags)
+        {
+            return Ok(None);
+        }
+        // The two qualified physical profiles each use one host-local
+        // PDEV. Keep the firmware PDEV from WMI for receiving reports.
+        let payload = htt::ppdu_stats_request(1, false, tags).map_err(Error::HttSetup)?;
+        let endpoint = self
+            .service_endpoint(Service::HTT)
+            .ok_or(Error::MissingService)?;
+        self.prepare_command(Operation::PpduStats { radio, tags }, endpoint, &payload)
+            .map(Some)
+    }
+
+    /// Last CE-published PPDU report intent. An unpublished replacement
+    /// does not affect the previous receipt, and a fault closes it.
+    #[must_use = "the receipt represents the last published subscription intent"]
+    pub const fn ppdu_subscription(&self) -> Option<PpduSubscription> {
+        if matches!(self.lane, Lane::Faulted) {
+            None
+        } else {
+            self.ppdu_subscription
+        }
+    }
+
+    /// Inspect original WBE telemetry under the current transport and group
+    /// peer registry serialization. The caller selects the qualified WBE
+    /// profile from firmware identity; this does not select a profile.
+    ///
+    /// The physical report selector is 1, MAC 0, on both observed Wave7
+    /// members; peer routing uses host-local PDEV 0 independently of WMI.
+    /// The result is a current mapping, not a historical ownership receipt.
+    ///
+    /// # Errors
+    /// Closed/stale transport, inactive subscription, mismatched route,
+    /// conflicting observations, or inconsistent current peer/VDEV mapping.
+    pub fn inspect_wbe_ppdu_user(
+        &self,
+        boot: BootIdentity,
+        report: crate::ppdu_telemetry::Report<'_>,
+        wire: crate::ppdu_telemetry::PeerTid,
+        peers: &peer::Registry<'_>,
+    ) -> Result<
+        Option<crate::ppdu_telemetry::local::CurrentUser>,
+        crate::ppdu_telemetry::local::Error,
+    > {
+        use crate::ppdu_telemetry::local::{Error, LocalReport, Route};
+        // A prepared control command temporarily occupies the lane, but
+        // does not invalidate observations of the committed subscription.
+        // The accessor below rejects a faulted boot.
+        let ready = self.radio_ready.ok_or(Error::Unavailable)?;
+        let radio = ready.radio();
+        if radio.boot != boot {
+            return Err(Error::Route);
+        }
+        let subscription = self.ppdu_subscription().ok_or(Error::Unavailable)?;
+        if subscription.radio != radio || subscription.tags == 0 {
+            return Err(Error::Unavailable);
+        }
+        let route = Route {
+            radio,
+            wire_pdev: 1,
+            mac: 0,
+            local_pdev: 0,
+            hardware_link: u8::try_from(ready.plan().radio().hw_link())
+                .map_err(|_| Error::Route)?,
+        };
+        let Some(local) = LocalReport::new(route, report)? else {
+            return Ok(None);
+        };
+        let Some(user) = local.resolve(peers, wire)? else {
+            return Ok(None);
+        };
+        self.vdev_state(user.mapping.spec.vif)
+            .map_err(|_| Error::Identity)?;
+        Ok(Some(user))
     }
 
     /// Prepare the stock PDEV DFS PHY-error offload enable after Unified
@@ -3443,6 +3573,7 @@ impl Transport {
             Operation::WmiInit(_)
             | Operation::HttVersion { .. }
             | Operation::LmacSetup(_)
+            | Operation::PpduStats { .. }
             | Operation::DfsOffload
             | Operation::CalibrationVersion
             | Operation::MonitorFilter(_)
@@ -3756,6 +3887,14 @@ impl Transport {
                 self.dfs_offload = Some(command.ticket);
                 Lane::Running
             }
+            Operation::PpduStats { radio, tags } => {
+                self.ppdu_subscription = Some(PpduSubscription {
+                    radio,
+                    tags,
+                    publication: command.ticket,
+                });
+                Lane::Running
+            }
             Operation::LmacSetup(step) => {
                 if let Some(program) = &mut self.lmac {
                     program.step = step.next();
@@ -3954,6 +4093,7 @@ impl Transport {
                     Operation::WmiInit(_)
                     | Operation::HttVersion { .. }
                     | Operation::LmacSetup(_)
+                    | Operation::PpduStats { .. }
                     | Operation::DfsOffload
                     | Operation::CalibrationVersion
                     | Operation::Country { .. }
@@ -4144,6 +4284,9 @@ impl Transport {
                 if let Some(event) = Self::htt_peer_event(bytes)? {
                     return self.accept_peer(peers, event, None);
                 }
+                if let Some(report) = Self::ppdu_event(bytes, None) {
+                    return Ok(report);
+                }
                 Ok(Inbound::RawHtt(bytes))
             }
             crate::ce_profile::Receive::None => Ok(Inbound::Discard),
@@ -4183,6 +4326,10 @@ impl Transport {
             if let Some(event) = Self::htt_peer_event(frame.payload)? {
                 self.apply_credits(frame.trailer)?;
                 return self.accept_peer(peers, event, Some(binding.tx_pipe));
+            }
+            if let Some(report) = Self::ppdu_event(frame.payload, Some(binding.tx_pipe)) {
+                self.apply_credits(frame.trailer)?;
+                return Ok(report);
             }
         } else if let Some(header) = frame.payload.first_chunk::<4>() {
             let id = wmi::Header::from_wire(*header).id;
@@ -4395,6 +4542,14 @@ impl Transport {
             self.lane = Lane::Faulted;
         }
         result
+    }
+
+    fn ppdu_event(bytes: &[u8], poll_tx_pipe: Option<u8>) -> Option<Inbound<'_>> {
+        htt::ppdu_indication(bytes).map(|report| Inbound::Ppdu {
+            bytes,
+            header: report.map(|framing| framing.header),
+            poll_tx_pipe,
+        })
     }
 
     fn htt_peer_event(bytes: &[u8]) -> Result<Option<peer::WireEvent>, Error> {

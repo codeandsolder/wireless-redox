@@ -250,6 +250,7 @@ fn shared_close_retains_original_host_dispatch_until_real_join() -> Result<(), E
     assert_eq!(owner.active(), None);
     assert_eq!(owner.close_target()?, Some(original));
     assert!(owner.pending());
+    assert_eq!(owner.retire(), Err(Error::Busy));
     assert_eq!(queue.closed(Some(original)), Err(Error::Busy));
     queue.down();
     assert_eq!(queue.active(), None);
@@ -269,6 +270,11 @@ fn shared_close_retains_original_host_dispatch_until_real_join() -> Result<(), E
     owner.join(receipt)?;
     assert_eq!(owner.close_target()?, Some(original));
     assert_eq!(owner.install(original), Err(Error::Dispatch));
+    owner.retire()?;
+    assert_eq!(owner.close_target()?, None);
+    assert_eq!(owner.install(original), Err(Error::Dispatch));
+    assert_eq!(owner.join(receipt), Err(Error::Dispatch));
+    owner.join(queue.closed(None)?)?;
 
     // Reusing the route after a new activation cannot let an old join
     // close the replacement, even after the replacement itself closes.

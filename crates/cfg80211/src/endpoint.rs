@@ -73,6 +73,7 @@ enum Admission<R> {
 pub struct AssociationOwner<R> {
     endpoint: NonZeroU64,
     admission: Admission<R>,
+    serial_floor: Option<NonZeroU64>,
 }
 
 impl<R: Copy + Eq> AssociationOwner<R> {
@@ -82,6 +83,7 @@ impl<R: Copy + Eq> AssociationOwner<R> {
         Self {
             endpoint,
             admission: Admission::Private,
+            serial_floor: None,
         }
     }
 
@@ -111,11 +113,13 @@ impl<R: Copy + Eq> AssociationOwner<R> {
         if self.active().is_some() || self.pending() {
             return Err(Error::Busy);
         }
-        if let Admission::Joined(previous) = self.admission
-            && activation.serial <= previous.serial
+        if self
+            .serial_floor
+            .is_some_and(|previous| activation.serial <= previous)
         {
             return Err(Error::Dispatch);
         }
+        self.serial_floor = Some(activation.serial);
         self.admission = Admission::Active(activation);
         Ok(())
     }
@@ -125,6 +129,18 @@ impl<R: Copy + Eq> AssociationOwner<R> {
         if let Admission::Active(activation) = self.admission {
             self.admission = Admission::Closing(activation);
         }
+    }
+
+    /// Return to a private association state without forgetting old serials.
+    ///
+    /// # Errors
+    /// The original shared or host producer still owns the activation.
+    pub fn retire(&mut self) -> Result<(), Error> {
+        if self.active().is_some() || self.pending() {
+            return Err(Error::Busy);
+        }
+        self.admission = Admission::Private;
+        Ok(())
     }
 
     /// Match an exact activation even when its host close is already joined.

@@ -3,6 +3,9 @@
 
 use crate::{ce_hw::Chip, transport::BootIdentity};
 
+/// Original stock firmware diagnostic event and dictionary framing.
+pub mod wire;
+
 /// Failure to establish the original diagnostic namespace.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
