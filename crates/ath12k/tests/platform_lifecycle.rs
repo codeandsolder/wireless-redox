@@ -306,7 +306,9 @@ fn concurrent_producer_holds_activity_across_close() -> Result<(), String> {
 mod bound {
     use super::*;
     use std::{cell::RefCell, rc::Rc};
-    use wireless_ath12k::platform_lifecycle::{DeviceOps, OwnedError, OwnedRecovery, SharedOps};
+    use wireless_ath12k::platform_lifecycle::{
+        DeviceOps, DiagnosticError, OwnedError, OwnedRecovery, ParkedDiagnostic, SharedOps,
+    };
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     enum Event {
@@ -321,6 +323,7 @@ mod bound {
         JoinProducers,
         Join,
         Physical(GroupShutdown),
+        Diagnostic,
         Drain,
         Release,
     }
@@ -393,6 +396,24 @@ mod bound {
         fn release(&mut self, proof: &GroupDrained<'_>) -> Result<(), Self::Error> {
             assert!(proof.quiesced().contains(self.boot));
             record(&self.log, local(self.boot, Phase::ReleaseResources))
+        }
+    }
+
+    impl ParkedDiagnostic for Device {
+        fn diagnose_powered_group(
+            inventory: &Inventory,
+            devices: &mut [Option<Self>; MAX_DEVICES],
+        ) -> Result<(), Self::Error> {
+            for (slot, boot) in devices.iter().zip(inventory.boots()) {
+                assert_eq!(slot.as_ref().map(|member| member.boot), *boot);
+            }
+            let mut members = devices.iter().flatten();
+            let first = members.next().ok_or("lost first owner")?;
+            assert!(members.all(|member| Rc::ptr_eq(&first.log, &member.log)));
+            // Verify that both device joins and the shared callback join
+            // really completed before the diagnostic touches any owner.
+            assert_eq!(first.log.borrow().events.last(), Some(&Event::Join));
+            record(&first.log, Event::Diagnostic)
         }
     }
 
@@ -713,6 +734,89 @@ mod bound {
         Ok(())
     }
 
+    #[test]
+    fn diagnostic_requires_successful_start_and_complete_cold_park() -> Result<(), String> {
+        let inv = check(inventory(A, B))?;
+        for (cold, failed_start) in [
+            (false, None),
+            (true, Some(Event::Start(B, StartupStage::Connect))),
+            (true, Some(Event::Start(B, StartupStage::Boot))),
+        ] {
+            let log = Log::default();
+            let mut owner = group(inv, &log)?;
+            if cold {
+                check(owner.retain_until_power_loss())?;
+            }
+            assert_eq!(owner.diagnose_parked(), Err(DiagnosticError::NotParked));
+            log.borrow_mut().fail = failed_start;
+            let admission = Admission::new();
+            assert_eq!(
+                owner.start_once(&admission).is_err(),
+                failed_start.is_some()
+            );
+            admission.close();
+            loop {
+                assert_eq!(owner.diagnose_parked(), Err(DiagnosticError::NotParked));
+                if owner.phase() == Phase::GroupShutdown(GroupShutdown::HaltPoweredDma) {
+                    break;
+                }
+                check(owner.advance())?;
+            }
+            assert!(!log.borrow().events.contains(&Event::Diagnostic));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn diagnostic_is_one_shot_even_on_failure_and_never_grants_retirement() -> Result<(), String> {
+        let inv = check(inventory(A, B))?;
+        for fails in [false, true] {
+            let log = Log::default();
+            let mut owner = group(inv, &log)?;
+            check(owner.retain_until_power_loss())?;
+            let admission = Admission::new();
+            check(owner.start_once(&admission))?;
+            admission.close();
+            log.borrow_mut().fail = Some(Event::Join);
+            while owner.phase() != Phase::JoinGroupCallbacks {
+                assert_eq!(owner.diagnose_parked(), Err(DiagnosticError::NotParked));
+                check(owner.advance())?;
+            }
+            assert!(owner.advance().is_err());
+            assert_eq!(owner.diagnose_parked(), Err(DiagnosticError::NotParked));
+            check(owner.advance())?;
+            if fails {
+                log.borrow_mut().fail = Some(Event::Diagnostic);
+            }
+            assert_eq!(
+                owner.diagnose_parked(),
+                if fails {
+                    Err(DiagnosticError::Backend("injected"))
+                } else {
+                    Ok(())
+                }
+            );
+            let events = log.borrow().events.clone();
+            assert_eq!(events.contains(&Event::Diagnostic), !fails);
+            assert_eq!(owner.diagnose_parked(), Err(DiagnosticError::Consumed));
+            assert_eq!(
+                owner.phase(),
+                Phase::GroupShutdown(GroupShutdown::HaltPoweredDma)
+            );
+            assert!(check(owner.advance())?.is_none());
+            assert_eq!(owner.restart().err(), Some(Error::NotRetired));
+            assert!(!check(owner.cancel_unbooted())?);
+            assert_eq!(log.borrow().events, events);
+            assert!(
+                !events.iter().any(|event| matches!(
+                    event,
+                    Event::Physical(_) | Event::Drain | Event::Release
+                ))
+            );
+        }
+        Ok(())
+    }
+
     fn inputs(inventory: Inventory, log: &Log) -> ([Option<Device>; MAX_DEVICES], Shared) {
         (
             inventory.boots().map(|boot| {
@@ -773,6 +877,41 @@ mod bound {
         assert!(!progress.complete());
         check(progress.ready(B))?;
         assert!(progress.complete());
+        Ok(())
+    }
+
+    #[test]
+    fn diagnostic_intent_requires_both_ready_callbacks_and_is_revoked_by_fault()
+    -> Result<(), String> {
+        use wireless_ath12k::platform_group::{BootProgress, Error as GroupError};
+        let inv = check(inventory(A, B))?;
+        let mut progress = BootProgress::new(inv);
+        assert!(!progress.request_diagnostic());
+        check(progress.ready(A))?;
+        check(progress.ready(A))?;
+        assert_eq!(progress.ready(OLD), Err(GroupError::Foreign));
+        assert!(!progress.request_diagnostic());
+        check(progress.ready(B))?;
+        assert!(progress.request_diagnostic());
+        assert!(progress.diagnostic_requested());
+        assert!(progress.invalidated());
+        assert!(!progress.restart_allowed());
+        assert!(!progress.request_diagnostic());
+        assert_eq!(progress.invalidate(OLD, false), Err(GroupError::Foreign));
+        assert!(progress.diagnostic_requested());
+        for recover in [true, false] {
+            let mut candidate = progress.clone();
+            assert!(!check(candidate.invalidate(B, recover))?);
+            assert!(!candidate.diagnostic_requested());
+            assert!(!candidate.restart_allowed());
+            assert!(!candidate.request_diagnostic());
+            assert_eq!(candidate.ready(B), Err(GroupError::Closed));
+        }
+        let mut fault = BootProgress::new(inv);
+        check(fault.ready(A))?;
+        assert!(check(fault.invalidate(A, false))?);
+        assert!(!fault.request_diagnostic());
+        assert_eq!(fault.ready(B), Err(GroupError::Closed));
         Ok(())
     }
 

@@ -13,7 +13,7 @@ use kernel::{prelude::*, sync::Arc};
 use wireless_ath12k::{
     platform_lifecycle::{
         DeviceOps, DevicesDrained, GroupDrained, GroupShutdown, Inventory, MAX_DEVICES,
-        OwnedRecovery, Quiesced, SharedOps, Shutdown, StartupDevice, StartupShared,
+        OwnedRecovery, ParkedDiagnostic, Quiesced, SharedOps, Shutdown, StartupDevice, StartupShared,
     },
     transport::BootIdentity,
 };
@@ -29,6 +29,9 @@ use super::{
 /// The real hardware DMA fence is a required operation, not a notification
 /// or an inference from IRQ shutdown. All operations are retry-safe.
 pub(crate) trait Platform {
+    /// Only a distinct immutable cold-only diagnostic image may enable this.
+    const POWERED_DIAGNOSTIC: bool;
+
     fn boot(&self) -> BootIdentity;
     fn close(&mut self) -> Result;
     fn mask(&mut self) -> Result;
@@ -39,6 +42,14 @@ pub(crate) trait Platform {
     /// A failed/lost service may only use an independently qualified
     /// physical shutdown path, never a manufactured OFF witness.
     fn halt_powered_group<P: htc::Protocol>(
+        inventory: &Inventory,
+        members: [Option<PoweredMember<'_, Self, P>>; MAX_DEVICES],
+    ) -> Result
+    where
+        Self: Sized;
+    /// An independent one-shot diagnostic on the original joined members.
+    /// Success must not imply a DMA fence or permit firmware shutdown.
+    fn diagnose_powered_group<P: htc::Protocol>(
         inventory: &Inventory,
         members: [Option<PoweredMember<'_, Self, P>>; MAX_DEVICES],
     ) -> Result
@@ -478,6 +489,24 @@ impl<B: Platform, P: htc::Protocol> DeviceOps for Device<B, P> {
     }
     fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
         self.0.release(proof)
+    }
+}
+
+impl<B: Platform, P: htc::Protocol> ParkedDiagnostic for Device<B, P> {
+    fn diagnose_powered_group(
+        inventory: &Inventory,
+        devices: &mut [Option<Self>; MAX_DEVICES],
+    ) -> Result {
+        if !B::POWERED_DIAGNOSTIC {
+            return Err(ENOTSUPP);
+        }
+        let mut members = core::array::from_fn(|_| None);
+        for (slot, device) in members.iter_mut().zip(devices.iter_mut()) {
+            if let Some(device) = device {
+                *slot = Some(device.0.powered()?);
+            }
+        }
+        B::diagnose_powered_group(inventory, members)
     }
 }
 

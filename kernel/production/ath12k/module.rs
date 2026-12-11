@@ -230,11 +230,20 @@ type ColdBootModule = wave7_native::Module<wave7_coldboot::ColdBoot>;
 #[cfg(wireless_redox_cold_boot)]
 use kernel::prelude::*;
 
-#[cfg(wireless_redox_cold_boot)]
+#[cfg(all(wireless_redox_cold_boot, not(wireless_redox_powered_diagnostic)))]
 module! {
     type: ColdBootModule,
     name: "wireless_ath12k_coldboot_native",
     authors: ["wireless-redox contributors"],
     description: "Wave7 native cold-boot diagnostic; no live removal or recovery",
+    license: "GPL",
+}
+
+#[cfg(all(wireless_redox_cold_boot, wireless_redox_powered_diagnostic))]
+module! {
+    type: ColdBootModule,
+    name: "wireless_ath12k_powered_diagnostic",
+    authors: ["wireless-redox contributors"],
+    description: "Wave7 paired powered REO diagnostic; retained cold-only lifetime",
     license: "GPL",
 }

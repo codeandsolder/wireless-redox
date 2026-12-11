@@ -329,8 +329,14 @@ impl<F: Frontend> FaultSignal for Signal<F> {
         if gate.queue_open
             && gate.admission.is_open()
             && let Some(progress) = gate.progress.as_mut()
+            && progress.ready(boot).is_ok()
+            && F::COLD_BOOT_ONLY
+            && <F::Platform as recovery::Platform>::POWERED_DIAGNOSTIC
+            && progress.complete()
         {
-            let _ = progress.ready(boot);
+            // The process-context worker selects the deliberate park only
+            // after startup handoff. Never join this notifying worker here.
+            let _ = workqueue::system().enqueue_delayed::<Arc<Worker<F>>, 0>(self.0.clone(), 0);
         }
     }
 
@@ -542,7 +548,18 @@ impl<F: Frontend> WorkItem for Worker<F> {
             gate.halt();
         }
         let retire = {
-            let gate = this.gate.lock();
+            let mut gate = this.gate.lock();
+            if F::COLD_BOOT_ONLY
+                && <F::Platform as recovery::Platform>::POWERED_DIAGNOSTIC
+                && gate.queue_open
+                && gate.admission.is_open()
+                && state.bindings.phase() == BindingPhase::Running
+                && let Some(progress) = gate.progress.as_mut()
+                && progress.request_diagnostic()
+            {
+                gate.admission.close();
+                pr_info!("Wave7 powered diagnostic selected after complete runtime readiness\n");
+            }
             gate.queue_open && gate.invalidated() && !state.retirement_attempted
         };
         if !retire {
@@ -551,6 +568,25 @@ impl<F: Frontend> WorkItem for Worker<F> {
         // Keep any failed physical retirement intact for the original
         // remove callback's final attempt. Never restart on uncertain DMA.
         if state.retire().is_err() {
+            if F::COLD_BOOT_ONLY && <F::Platform as recovery::Platform>::POWERED_DIAGNOSTIC {
+                // All producers and callbacks must have joined before the
+                // original group admits the one-shot operation. Any real
+                // fault arriving during the park revokes diagnostic intent.
+                let selected = {
+                    let gate = this.gate.lock();
+                    gate.queue_open
+                        && gate.admission.drained()
+                        && gate.progress.as_ref().is_some_and(BootProgress::diagnostic_requested)
+                };
+                if selected && state.bindings.phase() == BindingPhase::Quarantined {
+                    if let Some(group) = state.group.as_mut() {
+                        match group.diagnose_parked() {
+                            Ok(()) => pr_info!("Wave7 powered diagnostic completed; epoch retained until full power removal\n"),
+                            Err(reason) => pr_err!("Wave7 powered diagnostic failed: {:?}; epoch retained\n", reason),
+                        }
+                    }
+                }
+            }
             return;
         }
         let restart = {

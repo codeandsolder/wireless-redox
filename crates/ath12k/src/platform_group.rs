@@ -363,6 +363,7 @@ pub struct BootProgress {
 enum RecoveryIntent {
     Live,
     Restart,
+    Diagnostic,
     Retire,
 }
 
@@ -408,7 +409,7 @@ impl BootProgress {
             return Err(Error::Foreign);
         }
         if self.invalidated() {
-            if !recover {
+            if !recover || self.diagnostic_requested() {
                 self.halt();
             }
             return Ok(false);
@@ -419,6 +420,24 @@ impl BootProgress {
             RecoveryIntent::Retire
         };
         Ok(true)
+    }
+
+    /// Select a separately admitted diagnostic after all original runtime
+    /// callbacks. Never upgrade a failed or already closed epoch.
+    /// The binding coordinator closes its producer gate on success.
+    #[must_use = "close ordinary admission only for a newly selected diagnostic"]
+    pub fn request_diagnostic(&mut self) -> bool {
+        if self.invalidated() || !self.complete() {
+            return false;
+        }
+        self.intent = RecoveryIntent::Diagnostic;
+        true
+    }
+
+    /// Whether a deliberate diagnostic park, rather than a fault, is pending.
+    #[must_use = "reject fault-driven diagnostic entry"]
+    pub const fn diagnostic_requested(&self) -> bool {
+        matches!(self.intent, RecoveryIntent::Diagnostic)
     }
 
     /// Revoke all successor permission, including after a private

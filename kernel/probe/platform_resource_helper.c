@@ -445,7 +445,7 @@ int wireless_redox_coldboot_validate(void);
 int wireless_redox_coldboot_validate(void)
 {
 	struct device_node *chosen;
-	bool diagnostic;
+	bool diagnostic, powered;
 
 	if (IS_ENABLED(CONFIG_MODULE_UNLOAD) || IS_ENABLED(CONFIG_WATCHDOG) ||
 	    IS_ENABLED(CONFIG_MAGIC_SYSRQ) || IS_ENABLED(CONFIG_KEXEC_CORE) ||
@@ -459,9 +459,15 @@ int wireless_redox_coldboot_validate(void)
 		return -ENODEV;
 	diagnostic = of_property_read_bool(chosen,
 					  "wireless-redox,coldboot-diagnostic");
+	powered = of_property_read_bool(chosen,
+				       "wireless-redox,powered-diagnostic");
 	of_node_put(chosen);
 
-	/* This marker is image identity, never a physical reset witness. */
-	return diagnostic ? 0 : -EPERM;
+	/* These immutable markers distinguish the two diagnostic images;
+	 * neither is a physical reset or DMA retirement witness.
+	 */
+	return diagnostic &&
+	       powered == IS_ENABLED(WIRELESS_REDOX_POWERED_DIAGNOSTIC)
+	       ? 0 : -EPERM;
 }
 #endif

@@ -719,6 +719,8 @@ mod startup_codegen {
         |group| group.prepare(|_| Ok((ProbeProtocol, ProbeControl)));
     struct ProbePlatform(BootIdentity);
     impl super::recovery::Platform for ProbePlatform {
+        const POWERED_DIAGNOSTIC: bool = false;
+
         fn boot(&self) -> BootIdentity {
             self.0
         }
@@ -732,6 +734,13 @@ mod startup_codegen {
             Err(ENOTSUPP)
         }
         fn halt_powered_group<P: super::htc::Protocol>(
+            _: &wireless_ath12k::platform_lifecycle::Inventory,
+            _: [Option<super::recovery::PoweredMember<'_, Self, P>>;
+                wireless_ath12k::platform_lifecycle::MAX_DEVICES],
+        ) -> Result {
+            Err(ENOTSUPP)
+        }
+        fn diagnose_powered_group<P: super::htc::Protocol>(
             _: &wireless_ath12k::platform_lifecycle::Inventory,
             _: [Option<super::recovery::PoweredMember<'_, Self, P>>;
                 wireless_ath12k::platform_lifecycle::MAX_DEVICES],

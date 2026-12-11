@@ -3,8 +3,18 @@
 # No Cargo/userspace archives and no legacy cfg80211/mac80211 C helpers.
 redox-root := $(abspath $(src)/../../..)
 redox-helpers := $(redox-root)/kernel/probe
+ifeq ($(WIRELESS_REDOX_POWERED_DIAGNOSTIC),1)
+ifneq ($(WIRELESS_REDOX_COLD_BOOT),1)
+$(error WIRELESS_REDOX_POWERED_DIAGNOSTIC requires WIRELESS_REDOX_COLD_BOOT=1)
+endif
+endif
 ifeq ($(WIRELESS_REDOX_COLD_BOOT),1)
+ifeq ($(WIRELESS_REDOX_POWERED_DIAGNOSTIC),1)
+redox-module := wireless_ath12k_powered_diagnostic
+CFLAGS_platform_resource_helper.o += -DWIRELESS_REDOX_POWERED_DIAGNOSTIC
+else
 redox-module := wireless_ath12k_coldboot_native
+endif
 CFLAGS_platform_resource_helper.o += -DWIRELESS_REDOX_COLD_BOOT
 CFLAGS_remoteproc_helper.o += -DWIRELESS_REDOX_COLD_BOOT
 else
@@ -32,6 +42,9 @@ RUSTFLAGS_module.o := $(redox-ieee) $(redox-mac) $(redox-cfg) $(redox-ath) -Ldep
 
 ifeq ($(WIRELESS_REDOX_COLD_BOOT),1)
 RUSTFLAGS_module.o += --cfg=wireless_redox_cold_boot
+ifeq ($(WIRELESS_REDOX_POWERED_DIAGNOSTIC),1)
+RUSTFLAGS_module.o += --cfg=wireless_redox_powered_diagnostic
+endif
 endif
 
 # Instantiate the actual native frontend without supplying a fake fence.

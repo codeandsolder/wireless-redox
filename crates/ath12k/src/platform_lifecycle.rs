@@ -844,6 +844,32 @@ pub trait DeviceOps {
     fn release(&mut self, proof: &GroupDrained<'_>) -> Result<(), Self::Error>;
 }
 
+/// A diagnostic operation on the original joined physical group. It
+/// cannot complete a physical shutdown barrier or issue a retirement proof.
+pub trait ParkedDiagnostic: DeviceOps {
+    /// Exercise the original retained members after all software producers
+    /// and callbacks have joined, without stopping firmware or releasing DMA.
+    /// # Errors
+    /// A failed diagnostic is terminal for this cold-boot epoch.
+    fn diagnose_powered_group(
+        inventory: &Inventory,
+        devices: &mut [Option<Self>; MAX_DEVICES],
+    ) -> Result<(), Self::Error>
+    where
+        Self: Sized;
+}
+
+/// Failure of the one-shot cold-only diagnostic admission.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DiagnosticError<E> {
+    /// Startup did not complete or software retirement has not parked.
+    NotParked,
+    /// This retained epoch already attempted its diagnostic.
+    Consumed,
+    /// Original retained backend reported a failure.
+    Backend(E),
+}
+
 /// Concrete owner of resources and callback producers shared by the group.
 pub trait SharedOps {
     /// Backend failure, matching the device owner error.
@@ -1062,6 +1088,8 @@ enum Startup {
 #[derive(Debug)]
 pub struct OwnedRecovery<D, G> {
     startup: Startup,
+    startup_completed: bool,
+    diagnostic_consumed: bool,
     recovery: Recovery,
     ops: BoundOps<D, G>,
 }
@@ -1090,6 +1118,8 @@ impl<D: DeviceOps, G: SharedOps<Error = D::Error>> OwnedRecovery<D, G> {
         Ok(Self {
             recovery: Recovery::new(inventory),
             startup: Startup::PrivateReady,
+            startup_completed: false,
+            diagnostic_consumed: false,
             ops: BoundOps {
                 devices,
                 shared,
@@ -1150,6 +1180,31 @@ impl<D: DeviceOps, G: SharedOps<Error = D::Error>> OwnedRecovery<D, G> {
     pub fn restart(&mut self) -> Result<(Restart, &G), Error> {
         let restart = self.recovery.restart()?;
         Ok((restart, &self.ops.shared))
+    }
+}
+
+impl<D: ParkedDiagnostic, G: SharedOps<Error = D::Error>> OwnedRecovery<D, G> {
+    /// Exercise the exact original members once, only at the retained
+    /// powered barrier after successful startup and software callback join.
+    /// The caller also establishes actual runtime readiness of every member.
+    /// No result advances the recovery phase or grants a retirement proof.
+    ///
+    /// # Errors
+    /// Non-cold lifetime, incomplete startup/join, repeated attempt, or
+    /// the first backend failure. A backend failure consumes the attempt.
+    pub fn diagnose_parked(&mut self) -> Result<(), DiagnosticError<D::Error>> {
+        if !self.startup_completed
+            || !self.recovery.retain_until_power_loss
+            || self.phase() != Phase::GroupShutdown(GroupShutdown::HaltPoweredDma)
+        {
+            return Err(DiagnosticError::NotParked);
+        }
+        if self.diagnostic_consumed {
+            return Err(DiagnosticError::Consumed);
+        }
+        self.diagnostic_consumed = true;
+        D::diagnose_powered_group(&self.ops.inventory, &mut self.ops.devices)
+            .map_err(DiagnosticError::Backend)
     }
 }
 
@@ -1239,6 +1294,7 @@ impl<D: StartupDevice, G: StartupShared<Error = D::Error>> OwnedRecovery<D, G> {
         }
         // Detect cancellation during the final blocking member operation too.
         let _activity = admission.enter().map_err(StartupFailure::Admission)?;
+        self.startup_completed = true;
         Ok(())
     }
 }
