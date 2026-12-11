@@ -1,0 +1,184 @@
+// SPDX-License-Identifier: GPL-2.0-only
+use super::*;
+
+const BOOT1: &str = "BootIdentity { device: 42, generation: 1 }";
+const BOOT2: &str = "BootIdentity { device: 73, generation: 2 }";
+
+fn attempt(number: u16, submitted: u64, deadline: u64) -> String {
+    format!(
+        "CacheAttempt {{ number: {number}, submitted_ns: {submitted}, deadline_ns: {deadline} }}"
+    )
+}
+
+fn status(number: u16, kind: &str, word: u32) -> String {
+    format!(
+        "Status {{ number: {number}, kind: {kind}, outcome: Success, execution_us: 4, timestamp: 4294967295, detail: Cache(CacheStatusDetail {{ execution: Success, word: {word} }}) }}"
+    )
+}
+
+fn fields(slot: u16, unblock: bool) -> (String, String, u64) {
+    if unblock {
+        (
+            attempt(slot + 10, 300, 500),
+            status(slot + 10, "UnblockEntireCache", 2),
+            320 + u64::from(slot),
+        )
+    } else {
+        (
+            attempt(slot, 100, 250),
+            status(slot, "FlushCache", 1 << 18),
+            120 + u64::from(slot),
+        )
+    }
+}
+
+fn observation(boot: &str, slot: u16, unblock: bool) -> String {
+    let (a, s, observed) = fields(slot, unblock);
+    format!("{STATUS}{boot} attempt=Some({a}) observed_ns={observed} status={s}")
+}
+
+fn restored(boot: &str, slot: u16, word: u32) -> String {
+    let (a, s, _) = fields(slot, false);
+    let (u, t, _) = fields(slot, true);
+    format!(
+        "CacheRestore {{ flush: CacheFlush {{ boot: {boot}, attempt: {a}, status: {s} }}, attempt: {u}, status: {t}, original: ReoCacheBlock {{ boot: {boot}, word: {word} }} }}"
+    )
+}
+
+fn messages() -> Vec<String> {
+    vec![
+        format!("{BIND}{BOOT2} group=7 slot=1 complete=false"),
+        format!("{BIND}{BOOT1} group=7 slot=0 complete=true"),
+        SELECT.into(),
+        PARK.into(),
+        observation(BOOT1, 1, false),
+        observation(BOOT2, 2, false),
+        observation(BOOT1, 1, true),
+        observation(BOOT2, 2, true),
+        format!("{MEMBER}0 receipt={}", restored(BOOT1, 1, 3)),
+        format!("{MEMBER}1 receipt={}", restored(BOOT2, 2, 0)),
+        DONE.into(),
+    ]
+}
+
+fn capture(messages: &[String]) -> String {
+    use std::fmt::Write as _;
+    let mut output = String::new();
+    for (i, message) in messages.iter().enumerate() {
+        let priority = if message == PARK { 3 } else { 6 };
+        // Include unrelated kernel log records; preserve their sequence.
+        let seq = 2 * i + 100;
+        let _ = writeln!(output, "6,{seq},{i},-;unrelated kernel message");
+        let _ = writeln!(output, "{priority},{},{i},-;{PREFIX}{message}", seq + 1);
+    }
+    output
+}
+
+#[test]
+fn accepts_both_original_lanes_independent_of_binding_order() -> Result<()> {
+    let receipt = verify(&capture(&messages()))?;
+    assert_eq!(receipt.phase, Phase::Done);
+    let pair = [
+        receipt.members[0].ok_or("missing first")?,
+        receipt.members[1].ok_or("missing second")?,
+    ];
+    assert_eq!(pair[0].commands[0].boot.device.get(), 42);
+    assert_eq!(pair[1].commands[1].boot.generation.get(), 2);
+    assert_eq!(pair[0].block, 3);
+    assert_eq!(pair[1].block, 0);
+    assert_eq!(pair[0].commands[0].status.word, 1 << 18);
+    assert_eq!(pair[1].commands[1].status.number.get(), 12);
+    Ok(())
+}
+
+#[test]
+fn all_original_records_are_required_exactly_once() {
+    let original = messages();
+    for i in 0..original.len() {
+        let mut missing = original.clone();
+        missing.remove(i);
+        assert!(verify(&capture(&missing)).is_err(), "missing record {i}");
+        let mut duplicate = original.clone();
+        duplicate.insert(i, original[i].clone());
+        assert!(
+            verify(&capture(&duplicate)).is_err(),
+            "duplicated record {i}"
+        );
+    }
+}
+
+#[test]
+fn refuses_foreign_and_reordered_group_receipts() {
+    for (index, old, new) in [
+        (1, "group=7", "group=8"),
+        (1, "slot=0", "slot=1"),
+        (1, "complete=true", "complete=false"),
+        (4, BOOT1, BOOT2),
+        (5, "generation: 2", "generation: 3"),
+        (8, "word: 3", "word: 16"),
+        (8, "timestamp: 4294967295", "timestamp: 1"),
+        (9, "number: 12", "number: 13"),
+    ] {
+        let mut trial = messages();
+        trial[index] = trial[index].replace(old, new);
+        assert!(verify(&capture(&trial)).is_err(), "{index} {old} -> {new}");
+    }
+    let mut reversed = messages();
+    reversed[8] = format!("{MEMBER}0 receipt={}", restored(BOOT2, 2, 0));
+    reversed[9] = format!("{MEMBER}1 receipt={}", restored(BOOT1, 1, 3));
+    assert!(verify(&capture(&reversed)).is_err());
+    let mut early = messages();
+    early.swap(5, 6);
+    assert!(verify(&capture(&early)).is_err());
+}
+
+#[test]
+fn rejects_bad_hardware_status_and_attempt_correlation() {
+    for (index, old, new) in [
+        (4, "word: 262144", "word: 262145"),
+        (4, "word: 262144", "word: 327680"),
+        (6, "word: 2", "word: 3"),
+        (6, "word: 2", "word: 0"),
+        (4, "execution: Success", "execution: Failed"),
+        (4, "outcome: Success", "outcome: Blocked"),
+        (4, "number: 1, kind", "number: 2, kind"),
+        (4, "observed_ns=121", "observed_ns=99"),
+        (4, "observed_ns=121", "observed_ns=250"),
+        (5, "deadline_ns: 250", "deadline_ns: 251"),
+        (6, "submitted_ns: 300", "submitted_ns: 121"),
+        (5, "observed_ns=122", "observed_ns=120"),
+        (4, "execution_us: 4", "execution_us: 1024"),
+    ] {
+        let mut trial = messages();
+        trial[index] = trial[index].replace(old, new);
+        assert!(verify(&capture(&trial)).is_err(), "{index} {old} -> {new}");
+    }
+}
+
+#[test]
+fn rejects_log_gaps_wrong_module_and_terminal_fault_even_after_success() {
+    let input = capture(&messages());
+    assert!(verify(&input.replace("6,104,", "6,999,")).is_err());
+    assert!(verify(&input.replace(PREFIX, "wireless_ath12k_coldboot_native: ")).is_err());
+    assert!(verify(&input.replace("6,109,4,-;", "6,109,4,c;")).is_err());
+    assert!(verify(&input.replace("6,109,4,-;", "3,109,4,-;")).is_err());
+    let mut late = messages();
+    late.push("Wave7 HTC fault: foreign terminal state".into());
+    assert!(verify(&capture(&late)).is_err());
+    let mut incomplete = messages();
+    let truncated = incomplete[8].len() / 2;
+    incomplete[8].truncate(truncated);
+    assert!(verify(&capture(&incomplete)).is_err());
+}
+
+#[test]
+fn linux_boot_identity_is_strict() {
+    assert!(boot_id("ad820b1a-0c54-4fd9-965f-7d4295b7c502\n").is_ok());
+    for id in [
+        "",
+        "00000000-0000-0000-0000-000000000000",
+        "ad820b1a-0c54-4fd9-965f-7d4295b7c50x",
+    ] {
+        assert!(boot_id(id).is_err());
+    }
+}
