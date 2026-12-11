@@ -4876,22 +4876,7 @@ impl Transport {
             poll_tx_pipe: binding.tx_pipe,
         };
         if binding.service == Service::HTT {
-            if frame.payload.first() == Some(&0) {
-                self.accept_htt_version(Some(endpoint), frame.payload, Some(frame.trailer))?;
-                return Ok(service);
-            }
-            if let Some(event) = self.timing_event(frame.payload, Some(binding.tx_pipe)) {
-                self.apply_credits(frame.trailer)?;
-                return Ok(event);
-            }
-            if let Some(event) = Self::htt_peer_event(frame.payload)? {
-                self.apply_credits(frame.trailer)?;
-                return self.accept_peer(peers, event, Some(binding.tx_pipe));
-            }
-            if let Some(report) = Self::ppdu_event(frame.payload, Some(binding.tx_pipe)) {
-                self.apply_credits(frame.trailer)?;
-                return Ok(report);
-            }
+            return self.receive_htc_htt(endpoint, binding, frame, peers);
         } else if let Some(header) = frame.payload.first_chunk::<4>() {
             let id = wmi::Header::from_wire(*header).id;
             if WMI_SERVICES.contains(&binding.service) {
@@ -4956,6 +4941,39 @@ impl Transport {
             if WMI_SERVICES.contains(&binding.service) && wmi_peer::is_event(id) {
                 return self.accept_wmi_peer(endpoint, binding, frame, peers);
             }
+        }
+        self.apply_credits(frame.trailer)?;
+        Ok(service)
+    }
+
+    fn receive_htc_htt<'a>(
+        &mut self,
+        endpoint: Endpoint,
+        binding: Binding,
+        frame: htc::Frame<'a>,
+        peers: Option<&mut peer::Registry<'_>>,
+    ) -> Result<Inbound<'a>, Error> {
+        let service = Inbound::Service {
+            endpoint,
+            service: binding.service,
+            payload: frame.payload,
+            poll_tx_pipe: binding.tx_pipe,
+        };
+        if frame.payload.first() == Some(&0) {
+            self.accept_htt_version(Some(endpoint), frame.payload, Some(frame.trailer))?;
+            return Ok(service);
+        }
+        if let Some(event) = self.timing_event(frame.payload, Some(binding.tx_pipe)) {
+            self.apply_credits(frame.trailer)?;
+            return Ok(event);
+        }
+        if let Some(event) = Self::htt_peer_event(frame.payload)? {
+            self.apply_credits(frame.trailer)?;
+            return self.accept_peer(peers, event, Some(binding.tx_pipe));
+        }
+        if let Some(report) = Self::ppdu_event(frame.payload, Some(binding.tx_pipe)) {
+            self.apply_credits(frame.trailer)?;
+            return Ok(report);
         }
         self.apply_credits(frame.trailer)?;
         Ok(service)

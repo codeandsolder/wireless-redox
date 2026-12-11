@@ -372,10 +372,7 @@ impl Event {
             Inbound::Peer {
                 receipt,
                 poll_tx_pipe,
-            } => Self::Peer {
-                receipt,
-                poll_tx_pipe,
-            },
+            } => Self::peer_event(receipt, poll_tx_pipe),
             Inbound::MloOffset {
                 report,
                 poll_tx_pipe,
@@ -512,6 +509,13 @@ impl Event {
     const fn from_management_tx(completion: mgmt_tx::Completion, poll_tx_pipe: u8) -> Self {
         Self::ManagementTx {
             completion,
+            poll_tx_pipe,
+        }
+    }
+
+    const fn peer_event(receipt: peer::Receipt, poll_tx_pipe: Option<u8>) -> Self {
+        Self::Peer {
+            receipt,
             poll_tx_pipe,
         }
     }
