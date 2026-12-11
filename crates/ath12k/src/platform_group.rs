@@ -368,6 +368,7 @@ enum RecoveryIntent {
 }
 
 /// Snapshot of the deliberately selected complete runtime inventory.
+///
 /// Take it after joining the original callbacks and rechecking the intent.
 /// The parked recovery owner checks this identity and consumes its own
 /// one-shot operation independently; this is never a quiescence proof.
