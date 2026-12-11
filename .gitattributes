@@ -1,0 +1,2 @@
+# Preserve unified-diff context bytes in the captured reference experiment.
+scripts/reference/mt7925-txs-format-experiment.patch whitespace=-blank-at-eol,-space-before-tab
