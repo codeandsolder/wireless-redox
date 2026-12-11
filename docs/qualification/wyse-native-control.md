@@ -1785,3 +1785,50 @@ Verified evidence directories on Asus:
 
 The remaining qualification gate is the actual per-association physical
 producer exclusion and subsequent ordered receive/mailbox join.
+
+### Firmware system-error recovery invalidates retirement (2026-12-11)
+
+The exact captured unified command dispatch at 0x0221bfbc/bfc0 is
+0x13/e0065404 (SER). The recovery state is the full 32-bit word
+at GP+0x1d89c = 0x0223009c, not a byte-sized HIF selector. The
+recovery entry e0064eba stores one; e006523e progresses through
+states 1/2/3 using the word at GP+0x1d8c8 = 0x022300c8 and clears
+both. e00653de also clears state. e0082162 bypasses normal PSE gate
+writes during nonzero recovery, and the e0084fb6 publication path
+checks the same state and can discard a buffer. Therefore a reset
+can leave apparently clean station, scan and BSS state without
+retiring the original host-side owners.
+
+The shared internal firmware guard now checks exact SER dispatcher
+identity and both state words around HIF, station, BSS and scan
+cleanup observations. An observed recovery is a terminal error,
+never a successful cleanup or ordinary pending observation.
+The scan dispatcher is also rechecked after the observation.
+The DMA controller admits the documented MT_MCU_CMD_ERROR_MASK
+(bits 1--5) from the pinned mt792x_regs.h; a recovery indication
+takes precedence over simultaneous RX/TX/wake work and faults/masks
+the controller. The adapter closes the plane/mailbox and retains
+the original callback join path. A latched recovery indication
+during retained suspend also prevents DMA restart. These guards
+do not establish a producer fence or detect a complete recovery
+hidden between observations if no hardware indication is delivered.
+
+A stock-driver read-only sampler on Wyse captured 49 snapshots
+covering two MLO associations, passive scans, disconnects and
+interface-down. Every snapshot observed dispatcher 0x13/e0065404,
+both SER words zero, MCU status zero and MCU enable 0xbd.
+Thus stock enables recovery bits 2--5; bit 1 is the documented
+firmware-reload indication, additionally enabled by the native
+owner. No SER was injected. The original managed/disconnected
+interface and wired management route were restored (RESTORATION_RC=0);
+the lease was released.
+
+Exact code 2c0e791e301cc0cc0c12452e870eeae07c81a0e7 passed all
+49 targeted tests and strict MT7925 all-target/all-feature Clippy.
+Native x86_64 Wyse Kbuild/modpost passed, ABI hashes unchanged,
+maximum module/MT7925/mac80211 frames 2040/1304/1688 bytes; module
+SHA256 4fc5d859aea8e649b69ea510e14c2351b90f3ba1df47dcf054691058e30662bc.
+Evidence is retained on Asus under
+/home/jan/analysis/mt7925-station-fence-20261210/
+pse-gate-ownership-20261211 and ser-runtime-guard-20261211.
+The old-WCID producer fence remains an independent qualification.
