@@ -155,20 +155,23 @@ pub struct Link {
 /// selector alone cannot authorize either a peer or a negotiated link.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Binding {
-    /// Existing firmware interface station identity (including device epoch).
-    pub station: Station,
-    /// Firmware BSS selector.
-    pub bss: u8,
+    // Both records necessarily belong to the same registry epoch.
+    // Store it once and reconstruct the exact Station identities on access.
+    epoch: Epoch,
+    station_incarnation: NonZeroU64,
+    peer_incarnation: NonZeroU64,
     /// Current interface-admission revision.
     pub activation: NonZeroU64,
-    /// Original associated peer WCID.
-    pub peer: Station,
     peer_activation: NonZeroU64,
     profile_revision: NonZeroU64,
     membership_revision: NonZeroU64,
     primary_revision: Option<Revisions>,
     /// Negotiated host link identity.
     pub link: Link,
+    station_wlan: u16,
+    peer_wlan: u16,
+    /// Firmware BSS selector.
+    pub bss: u8,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -279,6 +282,26 @@ impl Client {
 }
 
 impl Binding {
+    /// Original interface station identity, including its registry epoch.
+    #[must_use = "retain exact interface station identity"]
+    pub const fn station(self) -> Station {
+        Station {
+            epoch: self.epoch,
+            wlan: self.station_wlan,
+            incarnation: self.station_incarnation,
+        }
+    }
+
+    /// Original associated peer WCID and host allocation incarnation.
+    #[must_use = "retain exact peer station identity"]
+    pub const fn peer(self) -> Station {
+        Station {
+            epoch: self.epoch,
+            wlan: self.peer_wlan,
+            incarnation: self.peer_incarnation,
+        }
+    }
+
     #[inline(never)]
     fn resolve(registry: &Registry, peer: Station, link: Link) -> Result<Self, Error> {
         let client = Client::resolve(registry, peer)?;
@@ -311,10 +334,13 @@ impl Binding {
             _ => return Err(Error::Link),
         };
         Ok(Self {
-            station: client.interface,
+            epoch: peer.epoch,
+            station_wlan: client.interface.wlan,
+            station_incarnation: client.interface.incarnation,
+            peer_wlan: peer.wlan,
+            peer_incarnation: peer.incarnation,
             bss: client.bss,
             activation: client.revisions.interface,
-            peer,
             peer_activation: client.revisions.peer,
             profile_revision: client.revisions.profile,
             membership_revision: client.revisions.membership,
@@ -324,7 +350,7 @@ impl Binding {
     }
 
     fn current(self, registry: &Registry) -> bool {
-        Self::resolve(registry, self.peer, self.link) == Ok(self)
+        Self::resolve(registry, self.peer(), self.link) == Ok(self)
     }
 }
 
