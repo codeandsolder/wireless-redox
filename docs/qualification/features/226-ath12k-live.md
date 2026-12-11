@@ -92,6 +92,29 @@ it by itself. Final allocation/release policy, overflow and terminal
 drain semantics must be joined to the original native packet owner
 rather than copying the stock unchecked counters.
 
+## Dynamic queue ownership and TX
+
+The original peer registry retains compact physical queue geometry from
+the typed 0x2e event. Geometry is accepted during the mapped phase before
+association or class allocation; a contradictory report quarantines that
+slot for the association lifetime. No notification supplies a class.
+The immutable transport profile requires explicitly qualified report
+ordering, layout, terminal reuse semantics and on-air TID routing.
+
+The boot-scoped dynamic owner selects only observed eligible slots in
+16..31, prefers the original host TID, retains the exact class consumer
+and peer revision, and allocates non-repeating tickets. It cannot
+select TX until shared admission accepts the original contract.
+The native TX bank encodes the observed host selector and original
+class using the stock TCL metadata and flow bits; ordinary TX is
+unchanged. Both ordinary skb and TSO preparation retain that selection,
+revalidate at publication, and account exactly one original packet
+receipt. Removing a contract blocks further publication; slot release
+requires all original receipts to retire and unchanged geometry.
+Uncertain geometry retains the dependency until the physical fence.
+Default and dynamic owners have separate peer dependency bits and cannot
+reuse the same class consumer concurrently.
+
 The current native adapter entry points require explicit image/boot
 qualification, supplied by the actual upper owner. They are compile-probe
 entry points; they are not yet enabled by the production group frontend.
@@ -115,9 +138,9 @@ queue-layout default is installed.
 - Establish image-qualified service-ready capability/queue-layout and
   actual terminal WMI latency-effect evidence; do not infer acceptance
   from generic acknowledgements.
-- Recover the dynamic host MSDUQ allocation and class association lifetime
-  (including `dp_sawf_get_msduq` at 0x91208), actual service-ready
-  layout and queue reuse/drain semantics before enabling dynamic TX.
+- Qualify the actual service-ready dynamic queue layout, on-air TID
+  routing, stable geometry and terminal reuse/drain semantics before
+  enabling the implemented dynamic TX path.
 - Verify exactly-once complete report ordering and class-local mutation
   for the loaded image. Confirm actual terminal firmware queue drain
   semantics, including ordinary traffic affected by peer-wide maps; host
@@ -138,6 +161,15 @@ TX test compile exposed a missing Debug implementation on the guard;
 fixed in 06d1dbf6. Combined hosted/lint job job_f198eb4ea9cc is the
 post-merge validation; the native job started before the merge and
 cannot be treated as exact post-merge evidence.
+
+Post-merge default TX validation: 137 hosted tests passed. The dynamic
+implementation checkpoint 192bb269 compiled and linked on AArch64;
+the first stack audit found one 2096-byte default-queue initialization
+frame. The focused dynamic test exposed insufficient fixture HTC credits;
+the independent conflict-quarantine test passed. Subsequent commits
+compact assignment tickets, provision realistic fixture credits, test
+a remapped host selector and separate initial peer record construction
+from existing-peer mutation. Exact final qualification is pending.
 
 Hosted tests use real peer and shared policy authorities, negotiated
 transport, CE descriptor publication and injected write failure. No live
