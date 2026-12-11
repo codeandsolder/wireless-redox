@@ -16,7 +16,10 @@ use wireless_ath12k::{
     wmi_init::MemoryProfile,
 };
 
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "reuse original startup fixtures without unrelated PHY exercises"
+)]
 #[path = "support/wmi_init.rs"]
 mod fixture;
 
