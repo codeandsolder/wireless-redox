@@ -81,24 +81,39 @@ mod pmlo_codegen {
     use core::num::NonZeroU64;
     use kernel::prelude::*;
     use wireless_ath12k::{
-        diagnostic_catalog::LoadedImage, htc_ingress::Event,
+        diagnostic_catalog::LoadedImage,
+        htc_ingress::Event,
         pmlo_telemetry::collector::{Error as CaptureError, Progress},
         transport::{BootIdentity, RadioReady},
     };
     use wireless_mac80211::telemetry::{Clock, Scope, Stamp};
 
     #[used]
-    static ALLOCATE: fn(&RadioReady, &LoadedImage, Scope, Clock, NonZeroU64, usize) -> Result<native::Collector> = native::allocate;
+    static ALLOCATE: fn(
+        &RadioReady,
+        &LoadedImage,
+        Scope,
+        Clock,
+        NonZeroU64,
+        usize,
+    ) -> Result<native::Collector> = native::allocate;
 
     #[used]
-    static CAPTURE: fn(&mut native::Collector, BootIdentity, Event, &CpuPacket, Stamp)
-        -> core::result::Result<Progress, CaptureError> = native::capture;
+    static CAPTURE: fn(
+        &mut native::Collector,
+        BootIdentity,
+        Event,
+        &CpuPacket,
+        Stamp,
+    ) -> core::result::Result<Progress, CaptureError> = native::capture;
 
     #[used]
-    static POP: fn(&mut native::Collector) -> Option<wireless_mac80211::telemetry::Record> = native::Collector::pop;
+    static POP: fn(&mut native::Collector) -> Option<wireless_mac80211::telemetry::Record> =
+        native::Collector::pop;
 
     #[used]
-    static SNAPSHOT: fn(&native::Collector) -> wireless_mac80211::telemetry::Export = native::Collector::snapshot;
+    static SNAPSHOT: fn(&native::Collector) -> wireless_mac80211::telemetry::Export =
+        native::Collector::snapshot;
 }
 
 // Instantiate the optional MU-EDCA adapter against the original CE, AP
@@ -1030,7 +1045,9 @@ mod startup_codegen {
         use super::ath12k_production::dynamic_link::Failure;
         match failure {
             Failure::Ingress(error) => kernel::pr_err!("AP probe ingress: {:?}\n", error),
-            Failure::Advertisement(error) => kernel::pr_err!("AP removal advertisement: {:?}\n", error),
+            Failure::Advertisement(error) => {
+                kernel::pr_err!("AP removal advertisement: {:?}\n", error)
+            }
         }
     };
 
@@ -1102,6 +1119,35 @@ mod startup_codegen {
         &Controller,
         Ticket,
     ) -> core::result::Result<(), htc_ingress::Error> = Controller::link_query_ingress_fenced;
+    use wireless_ath12k::clock_telemetry as timing;
+    use wireless_mac80211::clock_correlation as correlation;
+    type ReferenceWindow = htc::clock_telemetry::ReferenceWindow;
+    #[used]
+    static REFERENCE_READ: fn(&Owner, correlation::Domain) -> Result<timing::TqmReferenceRead> =
+        |owner, host| owner.with_runtime(|runtime| runtime.sample_tqm_reference(host));
+    #[used]
+    static REFERENCE_ALLOCATE: fn(
+        timing::TqmReferenceBinding,
+        timing::TqmReferenceRead,
+        timing::TqmReferencePolicy,
+        correlation::Limits,
+        usize,
+    ) -> core::result::Result<
+        ReferenceWindow,
+        htc::clock_telemetry::AllocateError,
+    > = ReferenceWindow::allocate;
+    #[used]
+    static REFERENCE_OBSERVE: fn(
+        &mut ReferenceWindow,
+        timing::TqmReferenceRead,
+    ) -> core::result::Result<
+        Option<timing::TqmReferenceObservation>,
+        timing::Error,
+    > = ReferenceWindow::observe;
+    #[used]
+    static REFERENCE_FIT: fn(
+        &mut ReferenceWindow,
+    ) -> core::result::Result<correlation::Mapping, timing::Error> = ReferenceWindow::fit;
     type TwtDialogs = wireless_ath12k::twt_dialog::owner::Dialogs<
         [wireless_ath12k::twt_dialog::owner::DialogSlot; 2],
     >;
@@ -1156,8 +1202,7 @@ mod startup_codegen {
         &[&Controller],
         &[wireless_ath12k::peer::LinkId],
         wireless_ath12k::peer_link_priority::Publication<'_>,
-    ) -> core::result::Result<bool, htc::PublishError> =
-        Controller::publish_peer_link_priority;
+    ) -> core::result::Result<bool, htc::PublishError> = Controller::publish_peer_link_priority;
     #[used]
     static TWT_DIALOG_PREPARE: fn(
         &Controller,
@@ -1197,8 +1242,7 @@ mod startup_codegen {
     static TWT_RADIO_TIMEOUT: fn(
         &Controller,
         wireless_ath12k::transport::ControlTicket,
-    ) -> core::result::Result<bool, htc_ingress::Error> =
-        Controller::twt_radio_timeout;
+    ) -> core::result::Result<bool, htc_ingress::Error> = Controller::twt_radio_timeout;
     // Force actual ARM64 code generation for all three SMPS transport
     // entry points without executing an unqualified radio operation.
     #[used]
@@ -1508,27 +1552,33 @@ static PLATFORM_SEAL: fn(
 // The probe owns no TX monitor DMA rings and must never publish a filter.
 mod tx_monitor_codegen {
     use wireless_ath12k::tx_monitor::{
-        CONFIG_BYTES, Completion, Config, Destination, End, Error, PacketReference,
-        Phy, PowerPair, Ppdu, Record, Reuse, Tlv,
+        CONFIG_BYTES, Completion, Config, Destination, End, Error, PacketReference, Phy, PowerPair,
+        Ppdu, Record, Reuse, Tlv,
     };
 
     #[used]
     static CONFIG: fn(Config) -> Result<[u8; CONFIG_BYTES], Error> = Config::encode;
     #[used]
-    static TLV: for<'a> fn(&'a [u8]) -> Result<(Tlv<'a>, &'a [u8]), Error> = |bytes| Tlv::split(bytes);
+    static TLV: for<'a> fn(&'a [u8]) -> Result<(Tlv<'a>, &'a [u8]), Error> =
+        |bytes| Tlv::split(bytes);
     #[used]
     static DECODE: for<'a> fn(Tlv<'a>) -> Result<Record<'a>, Error> = |tlv| tlv.decode();
     #[used]
     static DESTINATION: fn(Destination) -> Completion = Destination::completion;
     #[used]
-    static TERMINAL: fn(End<'_>) -> (Reuse, PowerPair) =
-        |end| (end.reuse(), end.commanded_power());
+    static TERMINAL: fn(End<'_>) -> (Reuse, PowerPair) = |end| (end.reuse(), end.commanded_power());
     #[used]
     static PROGRAMMED: fn(Phy<'_>) -> PowerPair = |phy| phy.programmed_power();
     #[used]
     static GRANTED: fn(Ppdu<'_>) -> PowerPair = |ppdu| ppdu.granted_power();
     #[used]
-    static PACKET: fn(PacketReference<'_>) -> (u64, u16, bool, bool, bool) =
-        |packet| (packet.cookie(), packet.dma_bytes(), packet.continuation(),
-                  packet.truncated(), packet.has_reserved_bits());
+    static PACKET: fn(PacketReference<'_>) -> (u64, u16, bool, bool, bool) = |packet| {
+        (
+            packet.cookie(),
+            packet.dma_bytes(),
+            packet.continuation(),
+            packet.truncated(),
+            packet.has_reserved_bits(),
+        )
+    };
 }

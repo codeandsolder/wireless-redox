@@ -120,6 +120,69 @@ fn counter_rollover_reordering_and_explicit_reset() -> Result<()> {
 }
 
 #[test]
+fn bounded_counter_extension_matches_all_small_window_candidates() {
+    // Independent exhaustive oracle: enumerate possible physical counts,
+    // including windows spanning zero, one or several raw periods.
+    for bits in 1..=5 {
+        let period = 1_u64 << bits;
+        for first in 0..=2 * period {
+            for last in first..=3 * period {
+                for raw in 0..period {
+                    let mut matches = (first..=last).filter(|count| count % period == raw);
+                    let expected = match (matches.next(), matches.next()) {
+                        (None, _) => Err(Error::OutsideValidity),
+                        (Some(count), None) => Ok(count),
+                        (Some(_), Some(_)) => Err(Error::Ambiguous),
+                    };
+                    assert_eq!(
+                        Counter::resolve(raw, bits, first..=last),
+                        expected,
+                        "bits={bits} raw={raw} window={first}..={last}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn bounded_counter_extension_handles_full_width_and_unrepresentable_wrap() {
+    assert_eq!(Counter::resolve(0, 64, 0..=u64::MAX), Ok(0));
+    assert_eq!(Counter::resolve(u64::MAX, 64, 0..=u64::MAX), Ok(u64::MAX));
+    assert_eq!(
+        Counter::resolve(0, 64, 1..=u64::MAX),
+        Err(Error::OutsideValidity)
+    );
+    assert_eq!(
+        Counter::resolve(u64::MAX - 1, 64, u64::MAX..=u64::MAX),
+        Err(Error::OutsideValidity)
+    );
+    assert_eq!(Counter::resolve(0, 63, 0..=u64::MAX), Err(Error::Ambiguous));
+    assert_eq!(
+        Counter::resolve((1 << 63) - 1, 63, (1 << 63)..=u64::MAX),
+        Ok(u64::MAX)
+    );
+    assert_eq!(
+        Counter::resolve(0, 19, (u64::MAX - 2)..=u64::MAX),
+        Err(Error::OutsideValidity)
+    );
+    assert_eq!(
+        Counter::resolve((1 << 19) - 1, 19, (u64::MAX - 2)..=u64::MAX),
+        Ok(u64::MAX)
+    );
+    assert_eq!(Counter::resolve(0, 0, 0..=0), Err(Error::Invalid));
+    assert_eq!(Counter::resolve(0, 65, 0..=0), Err(Error::Invalid));
+    assert_eq!(Counter::resolve(4, 2, 0..=8), Err(Error::Invalid));
+    assert_eq!(
+        Counter::resolve(0, 2, core::ops::RangeInclusive::new(4, 3)),
+        Err(Error::Invalid)
+    );
+    let mut consumed = 7..=7;
+    assert_eq!(consumed.next(), Some(7));
+    assert_eq!(Counter::resolve(3, 2, consumed), Err(Error::Invalid));
+}
+
+#[test]
 fn robust_drift_wander_and_outlier_coverage_across_wrap() -> Result<()> {
     let source_domain = tsf(1, 1_000_000_000);
     let target_domain = domain(2, 1_000_000_000, Class::WlanGlobal(nz(1)));
@@ -387,5 +450,167 @@ fn interval_samples_cover_every_two_outlier_placement() -> Result<()> {
             );
         }
     }
+    Ok(())
+}
+
+#[test]
+fn device_counter_is_neither_a_radio_clock_nor_a_firmware_global_clock() -> Result<()> {
+    let source = domain(
+        80,
+        1_000_000,
+        Class::DeviceCounter {
+            device: nz(1),
+            counter: nz(81),
+        },
+    );
+    let time = CrossTime::point(at(source, 123));
+    for owner in [radio(1), radio(2)] {
+        let packet = PacketTimestamp::new(owner, Direction::Rx, Boundary::Unknown, source, time)?;
+        assert_eq!(packet.radio(), owner);
+        assert_eq!(packet.domain(), source);
+    }
+    assert_eq!(
+        PacketTimestamp::new(
+            Radio {
+                device: nz(2),
+                radio: nz(1)
+            },
+            Direction::Rx,
+            Boundary::Unknown,
+            source,
+            time
+        ),
+        Err(Error::Clock)
+    );
+    let same_ticks_different_kind = Domain {
+        class: Class::WlanGlobal(nz(1)),
+        ..source
+    };
+    assert_eq!(
+        Pair::new(source, same_ticks_different_kind),
+        Err(Error::Clock)
+    );
+    Ok(())
+}
+
+#[test]
+fn forward_window_bounds_integer_counts_with_signed_endpoint_residuals() -> Result<()> {
+    let source = tsf(1, 1_000_000);
+    let anchor = at(source, 100);
+    assert_eq!(
+        Counter::forward_window(
+            anchor,
+            Interval::new(9000, 11000)?,
+            0,
+            Interval::new(-200, 300)?,
+            Interval::new(-400, 500)?
+        )?,
+        109..=111
+    );
+    // The true elapsed source time may be a fractional tick. Integer
+    // anchors cannot be admitted merely because outward rounding covers them.
+    assert_eq!(
+        Counter::forward_window(
+            anchor,
+            Interval::new(1, 999)?,
+            0,
+            Interval::ZERO,
+            Interval::ZERO
+        ),
+        Err(Error::OutsideValidity)
+    );
+    assert_eq!(
+        Counter::forward_window(
+            anchor,
+            Interval::ZERO,
+            0,
+            Interval::new(-2000, -1000)?,
+            Interval::ZERO
+        ),
+        Err(Error::OutsideValidity)
+    );
+    assert_eq!(
+        Counter::forward_window(
+            anchor,
+            Interval::new(0, 1000)?,
+            0,
+            Interval::new(-2000, 0)?,
+            Interval::ZERO
+        )?,
+        100..=101
+    );
+    let span = 2 * (1_u64 << 32) + 77;
+    assert_eq!(
+        Counter::forward_window(
+            anchor,
+            Interval::new(i128::from(span) * 1000, i128::from(span) * 1000)?,
+            0,
+            Interval::ZERO,
+            Interval::ZERO
+        )?,
+        100 + span..=100 + span
+    );
+    assert_eq!(
+        Counter::forward_window(
+            at(source, u64::MAX),
+            Interval::new(1000, 1000)?,
+            0,
+            Interval::ZERO,
+            Interval::ZERO
+        ),
+        Err(Error::Overflow)
+    );
+    Ok(())
+}
+
+#[test]
+fn occurrence_window_matches_enumeration_at_multiple_rates_and_scales() -> Result<()> {
+    for hz in [1_000_000, 500_000_000, 1_000_000_000, 2_000_000_000] {
+        let clock = tsf(1, hz);
+        // Multiply by two to represent half-nanosecond tick periods exactly
+        // in the independent oracle; all selected frequencies divide 2GHz.
+        let tick_half_ns = 2_000_000_000 / i128::from(hz);
+        for anchor in [0_u64, 3, 10] {
+            for scale in [1_u64, 2, 5] {
+                for (lo, hi) in [(-8, -3), (-3, 4), (1, 3), (10, 17)] {
+                    for (rlo, rhi) in [(-5, -1), (0, 0), (1, 6)] {
+                        let time = CrossTime::new(at(clock, anchor), Interval::new(lo, hi)?);
+                        let actual_lo = i128::from(anchor) * tick_half_ns + lo * 2;
+                        let actual_hi = i128::from(anchor) * tick_half_ns + hi * 2;
+                        let possible: Vec<_> = (0..100)
+                            .filter(|count| {
+                                let nominal = i128::from(*count) * i128::from(scale) * tick_half_ns;
+                                nominal + rlo * 2 <= actual_hi && nominal + rhi * 2 >= actual_lo
+                            })
+                            .collect();
+                        let result =
+                            Counter::occurrence_window(time, nz(scale), Interval::new(rlo, rhi)?);
+                        if let (Some(first), Some(last)) = (possible.first(), possible.last()) {
+                            assert_eq!(result, Ok(*first..=*last));
+                        } else {
+                            assert_eq!(result, Err(Error::OutsideValidity));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let clock = tsf(1, 1_000_000_000);
+    assert_eq!(
+        Counter::occurrence_window(
+            CrossTime::new(at(clock, u64::MAX), Interval::new(-1, 5)?),
+            nz(1),
+            Interval::ZERO
+        )?,
+        u64::MAX - 1..=u64::MAX
+    );
+    assert_eq!(
+        Counter::occurrence_window(
+            CrossTime::new(at(clock, 0), Interval::new(-3, -1)?),
+            nz(1),
+            Interval::ZERO
+        ),
+        Err(Error::OutsideValidity)
+    );
     Ok(())
 }
