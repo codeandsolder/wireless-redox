@@ -123,6 +123,7 @@ struct Session {
     held: Option<Held>,
     last_phy: Option<PhyTimingInput>,
     coefficients: Option<(Banks, CoefficientImage)>,
+    page: Option<mmio::L2Page>,
     residual: Option<u32>,
     abort: bool,
 }
@@ -221,6 +222,7 @@ impl Owner {
             held: None,
             last_phy: None,
             coefficients: None,
+            page: None,
             residual: None,
             abort: false,
         });
@@ -401,8 +403,10 @@ impl Owner {
         if transaction.state != WorkState::Pending {
             return Err(WorkError::Route(Error::State));
         }
-        let result = registers
-            .scoped(|registers| self.advance_scoped(registers, session, transaction, units, delay));
+        let page = self.session(session).map_err(WorkError::Route)?.page;
+        let result = registers.scoped_with_page(page, |registers| {
+            self.advance_scoped(registers, session, transaction, units, delay)
+        });
         if registers.is_faulted() {
             self.faulted = true;
             transaction.state = WorkState::Done;
@@ -428,6 +432,7 @@ impl Owner {
         let mut io = self
             .engine(registers, session, transaction.owner, delay)
             .map_err(WorkError::Route)?;
+        io.qualify_phy_page().map_err(WorkError::Route)?;
         match transaction.engine.advance(&mut io, units) {
             Ok(ReportProgress::Pending) => Ok(false),
             Ok(ReportProgress::Complete(result)) => {
@@ -817,6 +822,21 @@ impl<B: mmio::Io, D: FnMut(u32)> Engine<'_, B, D> {
             .filter(|h| h.admitted && h.snapshot.owner == self.owner)
             .map(|h| h.snapshot)
             .ok_or(Error::Identity)
+    }
+
+    fn qualify_phy_page(&mut self) -> Result<(), Error<B::Error>> {
+        if self.route.active.as_ref().is_some_and(|s| s.page.is_some()) {
+            return Ok(());
+        }
+        // These are the same two independent read-only witnesses used
+        // by the physical stock-kernel lab on the qualified Wyse firmware.
+        // Never assume all L2 targets support offset addressing.
+        let page = self.registers.qualify_l2_page([0x830a_5bc4, 0x830a_5e88])?;
+        let snapshot = self.snapshot()?;
+        let result = verify(self.registers, snapshot);
+        self.route.fault(result)?;
+        self.route.active.as_mut().ok_or(Error::State)?.page = Some(page);
+        Ok(())
     }
 
     fn access(&mut self, address: u32) -> Result<(), Error<B::Error>> {

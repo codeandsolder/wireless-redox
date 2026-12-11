@@ -231,6 +231,8 @@ pub enum Error<E> {
     },
     /// Read-modify-write value sets bits outside the supplied mask.
     ValueOutsideMask,
+    /// A page aperture did not reproduce distinct, stable exact register reads.
+    PageMismatch,
 }
 
 #[derive(Debug, Default)]
@@ -281,10 +283,17 @@ impl Selector {
     }
 }
 
+/// Read-only qualification of the page aperture under the original
+/// serialized register owner. Only the owning physical session may retain
+/// this token; a new session must qualify its own aperture.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct L2Page(u32);
+
 #[derive(Debug, Default)]
 struct Scope {
     l1: Selector,
     l2: Selector,
+    page: Option<L2Page>,
 }
 
 impl Scope {
@@ -292,7 +301,15 @@ impl Scope {
         let (selector, offset, l2) = match mapping {
             Mapping::Direct(offset) => return Ok(offset),
             Mapping::Level1 { selector, offset } => (selector, offset, None),
-            Mapping::Level2 { address } => (L2_L1_VALUE, APERTURE, Some(address)),
+            Mapping::Level2 { address } => {
+                if let Some(L2Page(base)) = self.page
+                    && address & L1_MASK == base
+                {
+                    (L2_L1_VALUE, APERTURE + (address & !L1_MASK), Some(base))
+                } else {
+                    (L2_L1_VALUE, APERTURE, Some(address))
+                }
+            }
         };
         let original = self.l1.save(io, L1_SELECTOR)?;
         if l2.is_some() {
@@ -417,17 +434,83 @@ impl<B: Io> Registers<B> {
         &mut self,
         operation: impl FnOnce(&mut Self) -> Result<R, E>,
     ) -> Result<R, E> {
+        self.scoped_with_page(None, operation)
+    }
+
+    /// Use a previously qualified page only within this serialized scope.
+    /// The caller retains the original device and physical session.
+    pub(crate) fn scoped_with_page<R, E: From<Error<B::Error>>>(
+        &mut self,
+        page: Option<L2Page>,
+        operation: impl FnOnce(&mut Self) -> Result<R, E>,
+    ) -> Result<R, E> {
         if self.faulted {
             return Err(Error::Faulted.into());
         }
         if self.scope.is_some() {
             return Err(Error::ScopeActive.into());
         }
-        self.scope = Some(Scope::default());
+        if page.is_some() {
+            check_bar(APERTURE + APERTURE_BYTES - 4, self.bar_bytes)
+                .map_err(|error| E::from(Error::Mapping(error)))?;
+        }
+        self.scope = Some(Scope {
+            page,
+            ..Scope::default()
+        });
         let scope = RestoreScope(self);
         let result = operation(scope.0);
         scope.0.finish_scope().map_err(E::from)?;
         result
+    }
+
+    /// Establish a page mapping using two independently addressed,
+    /// distinct, stable read-only witnesses. Compare exact reads before
+    /// and after the offset reads; never write through an unproven alias.
+    /// The owning session must still verify the original physical latch
+    /// before and after this probe. The caller already owns a bounded
+    /// scope, which restores selectors even when qualification fails.
+    pub(crate) fn qualify_l2_page(
+        &mut self,
+        witnesses: [u32; 2],
+    ) -> Result<L2Page, Error<B::Error>> {
+        let [a, b] = witnesses;
+        let base = a & L1_MASK;
+        if a == b
+            || b & L1_MASK != base
+            || witnesses.iter().any(|&address| {
+                map(Address::Physical(address), self.bar_bytes) != Ok(Mapping::Level2 { address })
+            })
+            || !self
+                .scope
+                .as_ref()
+                .is_some_and(|scope| scope.page.is_none())
+        {
+            return Err(Error::PageMismatch);
+        }
+        check_bar(APERTURE + APERTURE_BYTES - 4, self.bar_bytes).map_err(Error::Mapping)?;
+        let read_witnesses = |registers: &mut Self| {
+            Ok::<_, Error<B::Error>>([
+                registers.read(Address::Physical(a))?,
+                registers.read(Address::Physical(b))?,
+            ])
+        };
+        let exact = read_witnesses(self)?;
+        if exact[0] == exact[1] || exact.contains(&u32::MAX) {
+            return Err(Error::PageMismatch);
+        }
+        let page = L2Page(base);
+        self.scope.as_mut().ok_or(Error::ScopeActive)?.page = Some(page);
+        let offset = read_witnesses(self);
+        // Never keep a candidate page on a failed or incomplete probe.
+        self.scope.as_mut().ok_or(Error::ScopeActive)?.page = None;
+        let offset = offset?;
+        let after = read_witnesses(self)?;
+        if exact != offset || exact != after {
+            return Err(Error::PageMismatch);
+        }
+        self.scope.as_mut().ok_or(Error::ScopeActive)?.page = Some(page);
+        Ok(page)
     }
 
     fn access<R>(

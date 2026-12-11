@@ -1765,6 +1765,8 @@ mod physical_route {
         fail_restore: bool,
         remap_writes: [usize; 2],
         physical_accesses: usize,
+        page_supported: bool,
+        page_accesses: usize,
     }
 
     #[derive(Clone)]
@@ -1780,10 +1782,17 @@ mod physical_route {
                 L2 => Ok(bus.l2),
                 ROUTE => Ok(bus.route),
                 READY => Ok(bus.ready),
-                WINDOW => {
+                address if (WINDOW..WINDOW + 0x1_0000).contains(&address) => {
                     bus.physical_accesses += 1;
-                    let address = bus.l2;
-                    bus.device.read(address)
+                    let displacement = address - WINDOW;
+                    if displacement != 0 {
+                        assert_eq!(bus.l2, 0x830a_0000);
+                        bus.page_accesses += 1;
+                    }
+                    // Model a word-only aperture that ignores offsets,
+                    // separately from the physically observed page mapping.
+                    let target = bus.l2 + if bus.page_supported { displacement } else { 0 };
+                    bus.device.read(target)
                 }
                 _ => Err(BusFault::Failed),
             }
@@ -1819,10 +1828,16 @@ mod physical_route {
                         bus.ready &= !(1 << 28);
                     }
                 }
-                WINDOW => {
+                address if (WINDOW..WINDOW + 0x1_0000).contains(&address) => {
                     bus.physical_accesses += 1;
-                    let address = bus.l2;
-                    bus.device.write(address, value)?;
+                    let displacement = address - WINDOW;
+                    if displacement != 0 {
+                        assert_eq!(bus.l2, 0x830a_0000);
+                        assert!(bus.page_supported, "unqualified offset write");
+                        bus.page_accesses += 1;
+                    }
+                    let target = bus.l2 + displacement;
+                    bus.device.write(target, value)?;
                 }
                 _ => return Err(BusFault::Failed),
             }
@@ -1882,6 +1897,8 @@ mod physical_route {
                 fail_restore: false,
                 remap_writes: [0; 2],
                 physical_accesses: 0,
+                page_supported: true,
+                page_accesses: 0,
             }));
             Ok(Self {
                 owner: Owner::new(
@@ -1991,9 +2008,19 @@ mod physical_route {
         // One scoped mapping of L1 per bounded pass, rather than one
         // select/restore pair per individual dynamic target access.
         assert!(bus.remap_writes[0] * 4 < bus.physical_accesses * 2);
+        // The large coefficient/sample loops stay in the qualified PHY
+        // page. Repeated owner checks and mixed bank targets still use
+        // exact selectors; the original register values and result above
+        // must agree regardless of how the target is addressed.
+        assert!(bus.page_accesses > 8_000);
+        assert!(bus.remap_writes[1] < 4_000);
         println!(
-            "physical report: {} dynamic accesses, {} L1 writes, {} L2 writes, {} pending passes",
-            bus.physical_accesses, bus.remap_writes[0], bus.remap_writes[1], passes
+            "physical report: {} dynamic accesses, {} page accesses, {} L1 writes, {} L2 writes, {} pending passes",
+            bus.physical_accesses,
+            bus.page_accesses,
+            bus.remap_writes[0],
+            bus.remap_writes[1],
+            passes
         );
         drop(bus);
         // New physical latch, same wrapped RX selector: pre-ACK records
@@ -2023,6 +2050,45 @@ mod physical_route {
             (f.bus.borrow().l1, f.bus.borrow().l2),
             (0x1234, 0x8765_4320)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn word_only_aperture_cannot_execute_an_unqualified_page_write() -> Result<(), String> {
+        let mut f = Fixture::new()?;
+        f.bus.borrow_mut().page_supported = false;
+        f.begin()?;
+        let snap = f.hold(110)?;
+        let mut tx = f.admit(111, snap, [Fixture::candidate(109)?])?;
+        let before = (f.bus.borrow().l1, f.bus.borrow().l2);
+        assert!(matches!(
+            f.owner.service(
+                &mut f.registers,
+                NonZeroU64::MIN,
+                &mut tx,
+                NonZeroU32::MIN,
+                |_| {},
+                || 120,
+            ),
+            Err(WorkError::Route(Error::Register(
+                wireless_mt7925::mmio::Error::PageMismatch
+            )))
+        ));
+        assert_eq!((f.bus.borrow().l1, f.bus.borrow().l2), before);
+        assert_eq!(f.bus.borrow().page_accesses, 2);
+        assert_eq!(f.bus.borrow().device.writes, 0);
+        assert_eq!(f.bus.borrow().acks, 0);
+        assert!(f.owner.active());
+        // A read-only probe did not modify the engine. The original
+        // transaction can be cancelled and restored using exact addresses.
+        check(
+            f.owner
+                .cancel(&mut f.registers, NonZeroU64::MIN, &mut tx, |_| {}),
+        )?;
+        assert_eq!(f.bus.borrow().acks, 1);
+        check(f.owner.restore(&mut f.registers, NonZeroU64::MIN))?;
+        assert_eq!(f.bus.borrow().route, 0xd803);
+        assert!(!f.owner.active());
         Ok(())
     }
 
