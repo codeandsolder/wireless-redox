@@ -608,8 +608,8 @@ pub(crate) struct Publication {
     capture_invalidated: bool,
     twt_radio: Option<ControlTicket>,
     twt_dialog: Option<TwtCommit>,
-<<<<<<< HEAD
     link: Option<LinkCommand>,
+    smps: Option<ControlTicket>,
     has_frames: bool,
 }
 
@@ -617,9 +617,6 @@ pub(crate) struct Publication {
 enum LinkCommand {
     Query(NonZeroU64),
     Removal(dynamic_link::ap_removal::ApRemovalTicket),
-=======
-    smps: Option<ControlTicket>,
->>>>>>> 52d2ebab25e7f3f240b0cdd466aef186d81bdc85
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -3701,7 +3698,6 @@ impl Transport {
         })
     }
 
-<<<<<<< HEAD
     fn validate_peer_dependency(
         &self,
         ticket: peer::Ticket,
@@ -3717,7 +3713,10 @@ impl Transport {
             peers.validate_publication(ticket)?;
         } else {
             peers.validate_unpublished(ticket)?;
-=======
+        }
+        Ok(())
+    }
+
     fn validate_smps_reservation(
         &self,
         ticket: ControlTicket,
@@ -3736,7 +3735,6 @@ impl Transport {
             self.check_smps_prepared(pending, peers)?;
         } else if self.smps_armed.is_some() {
             return Err(Error::InvalidReservation);
->>>>>>> 52d2ebab25e7f3f240b0cdd466aef186d81bdc85
         }
         Ok(())
     }
@@ -4561,13 +4559,11 @@ impl Transport {
             state.reserved -= credits;
         }
         self.vdevs.commit_publications(publication.vdevs);
-<<<<<<< HEAD
         if let Some(command) = publication.link {
             self.commit_link_prevalidated(command);
-=======
+        }
         if publication.smps.is_some() {
             self.smps_prepared = None;
->>>>>>> 52d2ebab25e7f3f240b0cdd466aef186d81bdc85
         }
         if let Some(dialog) = publication.twt_dialog {
             self.twt_prepared = None;
@@ -4607,13 +4603,9 @@ impl Transport {
         reservation: Reservation,
         peers: Option<&mut peer::Registry<'_>>,
     ) -> Result<(), RetirementError> {
-<<<<<<< HEAD
-        if reservation.management_identity().is_some()
-            || matches!(reservation.purpose, Purpose::Link(_))
-=======
         if self.smps_armed.is_some()
             || reservation.management_identity().is_some()
->>>>>>> 52d2ebab25e7f3f240b0cdd466aef186d81bdc85
+            || matches!(reservation.purpose, Purpose::Link(_))
             || reservation.ul_ofdma_generation().is_some()
             || matches!(
                 reservation.purpose,
