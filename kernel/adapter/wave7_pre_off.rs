@@ -139,6 +139,13 @@ fn report_idle_trial(trial: &wireless_ath12k::dp_hw::idle_trial::Session<Error>)
             member,
             record.held.last()
         );
+        if let Some(rejected) = record.rejected {
+            pr_warn!(
+                "Wave7 ordinary idle rejected: member={} sample={:?}\n",
+                member,
+                rejected
+            );
+        }
         pr_info!(
             "Wave7 ordinary idle restored: member={} sample={:?}\n",
             member,

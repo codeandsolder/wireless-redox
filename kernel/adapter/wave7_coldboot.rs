@@ -104,7 +104,11 @@ impl Platform for ColdBoot {
         if members.next().is_some() || first.stops.is_some() || second.stops.is_some() {
             return Err(EINVAL);
         }
-        let owner = if left.resources.chip() == Chip::Ipq5332 { first } else { second };
+        let owner = if left.resources.chip() == Chip::Ipq5332 {
+            first
+        } else {
+            second
+        };
         let pair = Pair::new(inventory, [left, right])?;
         // Retain exactly one cursor inside the original physical backend.
         // On any failure, neither the original source plans nor the cache
@@ -117,8 +121,20 @@ impl Platform for ColdBoot {
         for (slot, receipt) in receipts.iter().enumerate() {
             pr_info!(
                 "Wave7 powered REO member restored: slot={} receipt={:?}\n",
-                slot, receipt
+                slot,
+                receipt
             );
+        }
+        #[cfg(wireless_redox_powered_idle_trial)]
+        {
+            use wireless_ath12k::dp_hw::idle_trial::Outcome;
+            pr_info!(
+                "Wave7 powered ordinary idle diagnostic selected after paired REO restoration\n"
+            );
+            match owner.stops.as_mut().ok_or(EINVAL)?.probe_idle(&pair)? {
+                Outcome::Indicated | Outcome::NotIndicated => (),
+                Outcome::Failed => return Err(EIO),
+            }
         }
         Ok(())
     }

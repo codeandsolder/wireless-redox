@@ -3,6 +3,11 @@
 # No Cargo/userspace archives and no legacy cfg80211/mac80211 C helpers.
 redox-root := $(abspath $(src)/../../..)
 redox-helpers := $(redox-root)/kernel/probe
+ifeq ($(WIRELESS_REDOX_POWERED_IDLE_TRIAL),1)
+ifneq ($(WIRELESS_REDOX_POWERED_DIAGNOSTIC),1)
+$(error WIRELESS_REDOX_POWERED_IDLE_TRIAL requires WIRELESS_REDOX_POWERED_DIAGNOSTIC=1)
+endif
+endif
 ifeq ($(WIRELESS_REDOX_POWERED_DIAGNOSTIC),1)
 ifneq ($(WIRELESS_REDOX_COLD_BOOT),1)
 $(error WIRELESS_REDOX_POWERED_DIAGNOSTIC requires WIRELESS_REDOX_COLD_BOOT=1)
@@ -43,6 +48,9 @@ ifeq ($(WIRELESS_REDOX_COLD_BOOT),1)
 RUSTFLAGS_module.o += --cfg=wireless_redox_cold_boot
 ifeq ($(WIRELESS_REDOX_POWERED_DIAGNOSTIC),1)
 RUSTFLAGS_module.o += --cfg=wireless_redox_powered_diagnostic
+ifeq ($(WIRELESS_REDOX_POWERED_IDLE_TRIAL),1)
+RUSTFLAGS_module.o += --cfg=wireless_redox_powered_idle_trial
+endif
 endif
 endif
 

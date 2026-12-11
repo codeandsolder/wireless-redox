@@ -2,7 +2,7 @@
 //! Reversible ordinary UMAC idle-request experiment on the original pair.
 //!
 //! The physical mode-22 capture established request publication, not
-//! aggregate idle or a fabric fence. Only SW_IDLE_REQ is changed. Both
+//! aggregate idle or a fabric fence. Only `SW_IDLE_REQ` is changed. Both
 //! original powered mappings and all earlier producer stops are retained
 //! by the caller; no observation authorizes DMA release.
 
@@ -139,7 +139,7 @@ pub trait Io {
     /// Any invalid or unavailable original mapping.
     fn sample(&mut self, member: usize) -> Result<Sample, Self::Error>;
 
-    /// Change only the original SW_IDLE_REQ bit. The backend must freshly
+    /// Change only the original `SW_IDLE_REQ` bit. The backend must freshly
     /// verify the exact expected baseline (assert: clear; restore: set)
     /// and deadline before writing. A failed operation may have written.
     ///
@@ -327,6 +327,8 @@ pub struct Member<E> {
     pub restore_attempted: bool,
     /// Final exact original unrequested sample, if established.
     pub restored: Option<Timed>,
+    /// First sampled incompatible configuration, status, boot or deadline.
+    pub rejected: Option<Timed>,
     /// First member-specific restoration failure.
     pub restore_failure: Option<Failure<E>>,
 }
@@ -380,6 +382,7 @@ impl<E: Copy> Session<E> {
                 held: History::default(),
                 restore_attempted: false,
                 restored: None,
+                rejected: None,
                 restore_failure: None,
             }),
             phase: Phase::Baseline,
@@ -448,14 +451,20 @@ impl<E: Copy> Session<E> {
         let begin_ns = self.clock(io)?;
         let sample = io.sample(member).map_err(Failure::Access)?;
         let end_ns = self.clock(io)?;
-        if sample.idle.boot() != self.boots[member] {
-            return Err(Failure::Foreign);
-        }
-        Ok(Timed {
+        let timed = Timed {
             begin_ns,
             end_ns,
             sample,
-        })
+        };
+        if sample.idle.boot() != self.boots[member] {
+            self.reject(member, timed);
+            return Err(Failure::Foreign);
+        }
+        Ok(timed)
+    }
+
+    fn reject(&mut self, member: usize, sample: Timed) {
+        self.members[member].rejected.get_or_insert(sample);
     }
 
     fn original(&self, member: usize) -> Result<Baseline, Failure<E>> {
@@ -474,6 +483,7 @@ impl<E: Copy> Session<E> {
         let original = self.original(member)?;
         let sample = self.sample(io, member)?;
         if !original.matches(sample.sample, asserted) {
+            self.reject(member, sample);
             return Err(Failure::Configuration);
         }
         Ok(sample)
@@ -485,7 +495,7 @@ impl<E: Copy> Session<E> {
         self.phase = Phase::Restore(1);
     }
 
-    fn start_restore(&mut self, outcome: Outcome) {
+    const fn start_restore(&mut self, outcome: Outcome) {
         self.outcome = outcome;
         self.phase = Phase::Restore(1);
     }
@@ -496,11 +506,13 @@ impl<E: Copy> Session<E> {
                 Ok(sample) => {
                     self.members[member].baseline = Some(sample);
                     if sample.sample.baseline().is_none() {
+                        self.reject(member, sample);
                         self.fail(member, Failure::Configuration);
                         self.phase = Phase::Finished; // no writes occurred
                         return;
                     }
                     if sample.end_ns >= self.deadline {
+                        self.reject(member, sample);
                         self.fail(member, Failure::Deadline);
                         self.phase = Phase::Finished;
                         return;
@@ -526,17 +538,20 @@ impl<E: Copy> Session<E> {
                         self.members[index].held.record(sample);
                     }
                     if !sample.sample.valid_status() {
+                        self.reject(index, sample);
                         self.fail(index, Failure::Status);
                         return;
                     }
                     // The unrequested peer must still be in the original
                     // idle FSM baseline before a new request is asserted.
                     if !asserted && sample.sample.baseline().is_none() {
+                        self.reject(index, sample);
                         self.fail(index, Failure::Configuration);
                         return;
                     }
                 }
-                Ok(_) => {
+                Ok(sample) => {
+                    self.reject(index, sample);
                     self.fail(index, Failure::Deadline);
                     return;
                 }
@@ -560,8 +575,10 @@ impl<E: Copy> Session<E> {
                 self.members[member].confirmed = true;
                 self.members[member].held.record(sample);
                 if !sample.sample.valid_status() {
+                    self.reject(member, sample);
                     self.fail(member, Failure::Status);
                 } else if sample.end_ns >= self.deadline {
+                    self.reject(member, sample);
                     self.fail(member, Failure::Deadline);
                 } else {
                     self.phase = if member == 0 {
@@ -595,6 +612,7 @@ impl<E: Copy> Session<E> {
                 Ok(sample) => {
                     self.members[member].held.record(sample);
                     if !sample.sample.valid_status() {
+                        self.reject(member, sample);
                         self.fail(member, Failure::Status);
                         return;
                     }
@@ -626,6 +644,7 @@ impl<E: Copy> Session<E> {
             .get_or_insert_with(|| now.saturating_add(self.restore_budget));
         let sample = self.sample(io, member)?;
         if sample.end_ns >= deadline {
+            self.reject(member, sample);
             return Err(Failure::Deadline);
         }
         if original.matches(sample.sample, false) {
@@ -633,6 +652,7 @@ impl<E: Copy> Session<E> {
             // confirmed request vanished, retain the restoration but
             // never report an uninterrupted successful observation.
             if self.members[member].confirmed {
+                self.reject(member, sample);
                 self.failure
                     .get_or_insert((Some(member), Failure::Configuration));
                 self.outcome = Outcome::Failed;
@@ -640,6 +660,7 @@ impl<E: Copy> Session<E> {
             return Ok(sample);
         }
         if !self.members[member].attempted || !original.matches(sample.sample, true) {
+            self.reject(member, sample);
             return Err(Failure::Configuration);
         }
         self.members[member].restore_attempted = true;
@@ -651,6 +672,7 @@ impl<E: Copy> Session<E> {
         }
         let sample = self.expect(io, member, false)?;
         if sample.end_ns >= deadline {
+            self.reject(member, sample);
             return Err(Failure::Deadline);
         }
         Ok(sample)
@@ -679,7 +701,9 @@ impl<E: Copy> Session<E> {
                 Ok(sample) if self.restore_deadline.is_some_and(|end| sample.end_ns < end) => {
                     self.members[member].restored = Some(sample);
                 }
-                Ok(_) => {
+                Ok(sample) => {
+                    self.reject(member, sample);
+                    self.members[member].restored = None;
                     self.members[member]
                         .restore_failure
                         .get_or_insert(Failure::Deadline);
