@@ -134,8 +134,10 @@ impl Common {
     /// Validate basic shape independently of hardware qualification.
     #[must_use = "check validity before admitting capabilities"]
     pub const fn valid(self) -> bool {
-        self.roles != 0
-            && self.roles & !ROLE_MASK == 0
+        // A physically qualified wiphy can provide discovery before
+        // any interface role is implemented. An empty intersection
+        // can also arise from independently qualified member radios.
+        self.roles & !ROLE_MASK == 0
             && self.mlo_roles & !self.roles == 0
             && self.mlo_roles
                 & !(Role::Station.bit()

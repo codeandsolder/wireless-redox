@@ -8,6 +8,8 @@
 //! not establish its validity or transfer its ownership to the firmware.
 
 use core::num::NonZeroU16;
+pub mod umac_host;
+pub mod umac_recovery;
 
 use crate::ppdu_telemetry;
 
@@ -744,5 +746,5 @@ impl MonitorFilter {
 
 /// HTT messages whose publication state belongs to the native transport.
 pub(crate) const fn owned_command(payload: &[u8]) -> bool {
-    matches!(payload.first(), Some(0 | 0xb | 0xc))
+    matches!(payload.first(), Some(0 | 0xb | 0xc | 0x21 | 0x22))
 }

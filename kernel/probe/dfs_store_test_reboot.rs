@@ -83,7 +83,7 @@ pub(super) static RULES: [Rule; 1] = [Rule {
 pub(super) fn policy() -> Policy<'static> {
     Policy {
         channels: &INVENTORY,
-        kernel: Source::constraints(&RULES),
+        kernel: wireless_cfg80211::regulatory::HostDomain::Managed(Source::constraints(&RULES)),
         firmware: Source::constraints(&RULES),
         board: Source::constraints(&RULES),
         environment: Environment::Indoor,
