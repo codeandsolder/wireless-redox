@@ -12,7 +12,9 @@ mod ce;
 
 // Instantiate the borrowed original AP TTLM template boundary.
 mod broadcast_ttlm_codegen {
-    use super::{ap_control::TemplateBytes, ath12k_production::broadcast_ttlm as native, data_vdev};
+    use super::{
+        ap_control::TemplateBytes, ath12k_production::broadcast_ttlm as native, data_vdev,
+    };
     use wireless_ath12k::broadcast_ttlm::{BeaconView, Error, QualifiedBeacons, Slot, Ticket};
     use wireless_cfg80211::runtime::ap::Binding;
     use wireless_mac80211::ap::lifecycle::{ApLink, Ticket as ApTicket};
@@ -31,6 +33,47 @@ mod broadcast_ttlm_codegen {
         Ticket,
         &'a [BeaconView<'a>],
     ) -> Result<QualifiedBeacons<'a>, Error> = Slot::qualify_beacons;
+}
+
+// Instantiate the native passive PMLO receive and allocation paths.
+mod pmlo_codegen {
+    use super::{ath12k_production::pmlo_telemetry as native, streaming::CpuPacket};
+    use core::num::NonZeroU64;
+    use kernel::prelude::*;
+    use wireless_ath12k::{
+        diagnostic_catalog::LoadedImage,
+        htc_ingress::Event,
+        pmlo_telemetry::collector::{Error as CaptureError, Progress},
+        transport::{BootIdentity, RadioReady},
+    };
+    use wireless_mac80211::telemetry::{Clock, Scope, Stamp};
+
+    #[used]
+    static ALLOCATE: fn(
+        &RadioReady,
+        &LoadedImage,
+        Scope,
+        Clock,
+        NonZeroU64,
+        usize,
+    ) -> Result<native::Collector> = native::allocate;
+
+    #[used]
+    static CAPTURE: fn(
+        &mut native::Collector,
+        BootIdentity,
+        Event,
+        &CpuPacket,
+        Stamp,
+    ) -> core::result::Result<Progress, CaptureError> = native::capture;
+
+    #[used]
+    static POP: fn(&mut native::Collector) -> Option<wireless_mac80211::telemetry::Record> =
+        native::Collector::pop;
+
+    #[used]
+    static SNAPSHOT: fn(&native::Collector) -> wireless_mac80211::telemetry::Export =
+        native::Collector::snapshot;
 }
 
 // Instantiate the optional MU-EDCA adapter against the original CE, AP
@@ -131,7 +174,6 @@ mod mu_edca_codegen {
         native::Failure::Feedback(error) => kernel::pr_err!("MU-EDCA feedback: {:?}\n", error),
         native::Failure::Ap(error) => kernel::pr_err!("MU-EDCA AP: {:?}\n", error),
     };
-
 }
 
 #[allow(dead_code, reason = "compile-only shared kernel crypto qualification")]
@@ -1006,6 +1048,33 @@ mod startup_codegen {
         &Controller,
         wireless_ath12k::transport::ControlTicket,
     ) -> core::result::Result<bool, htc_ingress::Error> = Controller::twt_radio_timeout;
+    #[used]
+    static UL_OFDMA_PREPARE: fn(
+        &Controller,
+        wireless_ath12k::ul_ofdma::Request<'_>,
+    ) -> core::result::Result<htc::Pending, htc::PrepareError> = Controller::prepare_ul_ofdma;
+    #[used]
+    static UL_OFDMA_PUBLISH: fn(
+        &Controller,
+        &super::service::Hif<Controller>,
+        &mut htc::Pending,
+        wireless_ath12k::ul_ofdma::Request<'_>,
+    ) -> core::result::Result<bool, htc::PublishError> = Controller::publish_ul_ofdma;
+    #[used]
+    static UL_OFDMA_EXPIRE: fn(
+        &Controller,
+        wireless_ath12k::ul_ofdma::Ticket,
+    ) -> core::result::Result<bool, htc_ingress::Error> = Controller::expire_ul_ofdma;
+    #[used]
+    static UL_OFDMA_DRAIN: fn(
+        &Controller,
+        wireless_ath12k::ul_ofdma::Ticket,
+    ) -> core::result::Result<(), htc_ingress::Error> = Controller::drain_ul_ofdma;
+    #[used]
+    static UL_OFDMA_RETIRE: fn(
+        &Controller,
+        wireless_ath12k::ul_ofdma::Ticket,
+    ) -> core::result::Result<(), htc_ingress::Error> = Controller::retire_ul_ofdma_fenced;
     #[used]
     static ECHO_PREPARE: fn(&Controller) -> core::result::Result<htc::Pending, htc::PrepareError> =
         Controller::prepare_echo;

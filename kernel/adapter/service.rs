@@ -814,6 +814,23 @@ impl<H: Handler> Hif<H> {
         Ok(self.schedule_submission(identity, result))
     }
 
+    /// Publish a qualified manual trigger using the original CE pipe and
+    /// clock source. The transport revalidates the fresh scheduler request.
+    pub(crate) fn submit_ul_ofdma(
+        &self,
+        identity: Identity,
+        transport: &mut Transport,
+        packet: &mut Option<HtcSend<streaming::Tx>>,
+        peers: &mut wireless_ath12k::peer::Registry<'_>,
+        request: wireless_ath12k::ul_ofdma::Request<'_>,
+        clock: &mut dyn FnMut() -> wireless_mac80211::telemetry::Stamp,
+    ) -> Result<u32, RingError> {
+        let result = self.core.submit_inner(identity, |tx| {
+            tx.submit_ul_ofdma(identity, transport, packet, peers, request, clock)
+        })?;
+        Ok(self.schedule_submission(identity, result))
+    }
+
     fn schedule_submission(
         &self,
         identity: Identity,

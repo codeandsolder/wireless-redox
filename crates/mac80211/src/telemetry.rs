@@ -13,7 +13,7 @@ mod wire;
 use crate::{tx_scheduler::Ac, wide_math};
 use core::{
     mem::size_of,
-    num::{NonZeroU64, NonZeroU128},
+    num::{NonZeroU16, NonZeroU64, NonZeroU128},
     ops::DerefMut,
 };
 
@@ -168,10 +168,108 @@ pub enum Activity {
     Measurement,
 }
 
+/// Bounded original dictionary record, not a measured service metric.
+/// Catalog numbers identify exact independently qualified firmware schemas.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FirmwareDiagnostic {
+    catalog: NonZeroU16,
+    identifier: u16,
+    metadata: u16,
+    timestamp_bits: u8,
+    count: u8,
+    raw_timestamp: u64,
+    arguments: [u32; 6],
+}
+
+impl FirmwareDiagnostic {
+    /// Preserve the source-defined metadata and raw timestamp without
+    /// asserting clock units. At most six original 32-bit argument words.
+    ///
+    /// # Errors
+    /// Invalid timestamp width, timestamp exceeding that width or too many arguments.
+    pub fn new(
+        catalog: NonZeroU16,
+        identifier: u16,
+        metadata: u16,
+        timestamp_bits: u8,
+        raw_timestamp: u64,
+        arguments: &[u32],
+    ) -> Result<Self, Error> {
+        if timestamp_bits == 0
+            || timestamp_bits > 64
+            || raw_timestamp
+                .checked_shr(u32::from(timestamp_bits))
+                .is_some_and(|high| high != 0)
+        {
+            return Err(Error::Encoding);
+        }
+        let mut words = [0; 6];
+        words
+            .get_mut(..arguments.len())
+            .ok_or(Error::Encoding)?
+            .copy_from_slice(arguments);
+        Ok(Self {
+            catalog,
+            identifier,
+            metadata,
+            timestamp_bits,
+            count: u8::try_from(arguments.len()).map_err(|_| Error::Encoding)?,
+            raw_timestamp,
+            arguments: words,
+        })
+    }
+
+    /// Exact schema, identifier and source-defined metadata.
+    #[must_use = "select the exact diagnostic schema"]
+    pub const fn identity(self) -> (NonZeroU16, u16, u16) {
+        (self.catalog, self.identifier, self.metadata)
+    }
+
+    /// Original timestamp width and raw value, not a host clock.
+    #[must_use = "retain the original timestamp domain"]
+    pub const fn timestamp(self) -> (u8, u64) {
+        (self.timestamp_bits, self.raw_timestamp)
+    }
+
+    /// Exact declared argument words; padding is not an argument.
+    #[must_use = "decode only original arguments"]
+    pub fn arguments(&self) -> &[u32] {
+        &self.arguments[..usize::from(self.count)]
+    }
+}
+
+/// A diagnostic capture discontinuity, distinct from an asserted count of
+/// dropped firmware or host records.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DiagnosticGap {
+    /// Original diagnostic framing could not be decoded.
+    Framing,
+    /// Firmware dictionary version was missing or contradictory.
+    Version,
+    /// A recognized message failed its exact argument or identity contract.
+    Observation,
+}
+
 /// One typed original observation. The producer supplies actual evidence;
 /// there is deliberately no function that infers terminal status from DMA.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Event {
+    /// Original qualified firmware dictionary record, never measured airtime.
+    FirmwareDiagnostic(FirmwareDiagnostic),
+    /// Original firmware drop-count word, even if a batch has no selected messages.
+    FirmwareDiagnosticBatch {
+        /// Exact independently qualified diagnostic catalog.
+        catalog: NonZeroU16,
+        /// Original firmware report, independent of host recorder loss.
+        dropped: u32,
+    },
+    /// Rejected diagnostic evidence in this exact producer stream.
+    FirmwareDiagnosticGap {
+        /// Independently qualified image catalog.
+        catalog: NonZeroU16,
+        /// Why the original observation could not be admitted.
+        reason: DiagnosticGap,
+    },
     /// Accepted submission of an original owner.
     Submit {
         /// Exact owner.
