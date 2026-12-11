@@ -337,6 +337,13 @@ fn prefix_publication_and_terminal_owner_retirement() -> Result<(), String> {
     );
     assert_eq!(report.descriptors, 0);
     assert_eq!(pool.live(), 3);
+    verify_fenced_retirement(&mut pool, &drops)
+}
+
+fn verify_fenced_retirement(
+    pool: &mut Pool<Page<'_>, Vec<Slot<Page<'_>>>>,
+    drops: &RefCell<Vec<u32>>,
+) -> Result<(), String> {
     let wrong = fenced(OTHER)?;
     assert_eq!(
         pool.drain(wrong.quiesced().ok_or("proof")?, drop),
@@ -346,9 +353,11 @@ fn prefix_publication_and_terminal_owner_retirement() -> Result<(), String> {
     let fence = fenced(BOOT)?;
     check(pool.drain(fence.quiesced().ok_or("proof")?, drop))?;
     assert_eq!(pool.live(), 0);
-    assert_eq!(drops.borrow().len(), 6);
+    let mut retired = drops.borrow().clone();
+    retired.sort_unstable();
+    assert_eq!(retired, [1, 2, 3, 4, 5, 6]);
     check(pool.drain(fence.quiesced().ok_or("proof")?, drop))?;
-    assert_eq!(drops.borrow().len(), 6);
+    assert_eq!(drops.borrow().len(), retired.len());
     Ok(())
 }
 
