@@ -3027,7 +3027,7 @@ impl Transport {
         &mut self,
         command: smps::Command,
     ) -> Result<SmpsPolicyFrame, Error> {
-        if self.smps_prepared.is_some() {
+        if self.smps_prepared.is_some() || self.smps_armed.is_some() {
             return Err(Error::Smps(smps::Error::Busy));
         }
         let (policy, payload) = command.into_parts();
@@ -3073,7 +3073,7 @@ impl Transport {
         ctx: wireless_mac80211::smps::Context,
         local_tx_nss: wireless_mac80211::smps::Streams,
     ) -> Result<SmpsPeerFrame, Error> {
-        if self.smps_prepared.is_some() {
+        if self.smps_prepared.is_some() || self.smps_armed.is_some() {
             return Err(Error::Smps(smps::Error::Busy));
         }
         projection
@@ -3082,13 +3082,7 @@ impl Transport {
         let peer = projection.peer();
         let target = peer.spec.vif;
         let snapshot = self.check_smps_target(target)?;
-        let role = match authority.role() {
-            wireless_mac80211::smps::Role::Station => wmi_vdev::Kind::Station,
-            wireless_mac80211::smps::Role::Ap => wmi_vdev::Kind::Ap,
-        };
-        if snapshot.kind != Some(role) || snapshot.address != authority.addresses().local {
-            return Err(Error::Smps(smps::Error::Identity));
-        }
+        Self::check_smps_peer_authority(&snapshot, authority)?;
         let endpoint = self.runtime_radio()?.plan().endpoint();
         let ticket = self.next_ticket()?;
         let payload = projection.bytes();
@@ -3114,15 +3108,29 @@ impl Transport {
         })
     }
 
+    fn check_smps_peer_authority(
+        snapshot: &vdev::Snapshot,
+        authority: &wireless_mac80211::smps::Authority,
+    ) -> Result<(), Error> {
+        let role = match authority.role() {
+            wireless_mac80211::smps::Role::Station => wmi_vdev::Kind::Station,
+            wireless_mac80211::smps::Role::Ap => wmi_vdev::Kind::Ap,
+        };
+        if snapshot.kind != Some(role) || snapshot.address != authority.addresses().local {
+            return Err(Error::Smps(smps::Error::Identity));
+        }
+        Ok(())
+    }
+
     fn check_smps_prepared(
         &self,
         pending: &SmpsPrepared,
         peers: Option<&peer::Registry<'_>>,
-    ) -> Result<(), Error> {
+    ) -> Result<vdev::Snapshot, Error> {
         if pending.vdev_revision != self.vdev_revision {
             return Err(Error::Smps(smps::Error::Identity));
         }
-        self.check_smps_target(pending.target)?;
+        let snapshot = self.check_smps_target(pending.target)?;
         if let SmpsKind::Peer {
             original, revision, ..
         } = &pending.kind
@@ -3134,7 +3142,7 @@ impl Transport {
                 return Err(Error::Smps(smps::Error::Identity));
             }
         }
-        Ok(())
+        Ok(snapshot)
     }
 
     /// Hold the original controller or shared MAC authorization through
@@ -3158,7 +3166,7 @@ impl Transport {
             .as_ref()
             .filter(|pending| pending.ticket == ticket)
             .ok_or(Error::InvalidReservation)?;
-        self.check_smps_prepared(pending, peers.as_deref())?;
+        let snapshot = self.check_smps_prepared(pending, peers.as_deref())?;
         let policy = match (&pending.kind, authorization) {
             (
                 SmpsKind::Policy(original),
@@ -3184,6 +3192,7 @@ impl Transport {
                     local_tx_nss,
                 },
             ) => {
+                Self::check_smps_peer_authority(&snapshot, authority)?;
                 smps::validate_peer_selection(
                     original,
                     selection,
@@ -4366,7 +4375,8 @@ impl Transport {
         reservation: Reservation,
         peers: Option<&mut peer::Registry<'_>>,
     ) -> Result<(), RetirementError> {
-        if reservation.management_identity().is_some()
+        if self.smps_armed.is_some()
+            || reservation.management_identity().is_some()
             || reservation.ul_ofdma_generation().is_some()
             || matches!(
                 reservation.purpose,

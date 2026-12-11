@@ -124,6 +124,14 @@ fn up(transport: &mut Transport, endpoint: Endpoint, kind: Kind) -> Result<VifTa
 }
 
 fn authority(target: VifTarget, role: Role) -> Result<(Authority, Route, Context), String> {
+    authority_with_address(target, role, LOCAL)
+}
+
+fn authority_with_address(
+    target: VifTarget,
+    role: Role,
+    local: [u8; 6],
+) -> Result<(Authority, Route, Context), String> {
     let binding = Binding {
         scope: Scope {
             device: target.radio.boot.generation,
@@ -152,9 +160,9 @@ fn authority(target: VifTarget, role: Role) -> Result<(Authority, Route, Context
         incarnation: ONE,
         binding,
         addresses: Addresses {
-            local: LOCAL,
+            local,
             peer: PEER,
-            bssid: if role == Role::Station { PEER } else { LOCAL },
+            bssid: if role == Role::Station { PEER } else { local },
         },
         role,
         local_caps: capabilities,
@@ -237,7 +245,25 @@ fn reject_mixed(
     );
     assert!(unrelated[0].is_some());
     assert_eq!(transport.reserved(endpoint), 2);
-    let mut batch = [pending[0].take(), unrelated[0].take()];
+    let mut send = unrelated[0].take().ok_or("unrelated")?;
+    send.reservation = check(check(transport.publish_smps(
+        transport_ticket,
+        Authorization::Policy {
+            controller,
+            evidence,
+        },
+        None,
+        |transport, peers| {
+            let error = transport
+                .published(send.reservation, peers)
+                .err()
+                .ok_or("unrelated retirement")?;
+            assert_eq!(error.reason, transport::Error::InvalidReservation);
+            Ok::<_, String>(error.reservation)
+        },
+    ))?)?;
+    assert_eq!(transport.reserved(endpoint), 2);
+    let mut batch = [pending[0].take(), Some(send)];
     for _ in 0..2 {
         assert_eq!(
             check(transport.publish_smps(
@@ -475,6 +501,89 @@ fn prepare_current_peer_projection(
         streams(2)?,
     ))?;
     Ok(projection)
+}
+
+#[test]
+fn smps_scope_holds_original_vdev_identity_and_slot_until_return() -> Result<(), String> {
+    with_peer_registry(|peers| {
+        let (mut transport, endpoint, original) = live_ap_peer(peers)?;
+        let (shared, route, ctx) = authority(original.spec.vif, Role::Ap)?;
+        let projection = check(smps_control::peer_projection(
+            peers,
+            original,
+            route,
+            &shared,
+            ctx,
+            streams(2)?,
+        ))?;
+        let initial = transport.available(endpoint);
+        let frame =
+            check(transport.prepare_smps_peer(&projection, peers, &shared, ctx, streams(2)?))?;
+        let ticket = frame.ticket();
+        let mut pending = [vdev_packet(frame, 1)?];
+        for (role, local) in [(Role::Station, LOCAL), (Role::Ap, [2, 1, 2, 3, 4, 6])] {
+            let (foreign, _, _) = authority_with_address(original.spec.vif, role, local)?;
+            // Identical scheduler projection alone does not establish
+            // the actual original VDEV role or link address.
+            assert_eq!(
+                check(foreign.selection(ctx, streams(2)?))?,
+                projection.selection()
+            );
+            assert_eq!(
+                transport.publish_smps(
+                    ticket,
+                    Authorization::Peer {
+                        authority: &foreign,
+                        context: ctx,
+                        local_tx_nss: streams(2)?
+                    },
+                    Some(peers),
+                    |_, _| (),
+                ),
+                Err(transport::Error::Smps(smps_control::Error::Identity))
+            );
+        }
+        let backend = Backend::default();
+        let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+        let mut tx = check(Tx::new(&mut Some((
+            initialize(HTC_PIPE)?.tx.ok_or("source")?,
+            backend,
+            &mut slots[..],
+        ))))?;
+        check(check(transport.publish_smps(
+            ticket,
+            Authorization::Peer {
+                authority: &shared,
+                context: ctx,
+                local_tx_nss: streams(2)?,
+            },
+            Some(peers),
+            |transport, peers| {
+                let peers = peers.ok_or("peer registry")?;
+                assert_eq!(
+                    check(tx.submit_htc(HTC_PIPE, transport, &mut pending, Some(peers)))?,
+                    1
+                );
+                // The doorbell consumed the prepared record, but the
+                // original scoped controller has not yet retired.
+                assert_eq!(
+                    transport
+                        .prepare_smps_peer(&projection, peers, &shared, ctx, streams(2)?)
+                        .err(),
+                    Some(transport::Error::Smps(smps_control::Error::Busy)),
+                );
+                Ok::<_, String>(())
+            },
+        ))?)?;
+        assert_eq!(transport.reserved(endpoint), 0);
+        regulatory_fixture::credits(&mut transport, endpoint, 1)?;
+        assert_eq!(transport.available(endpoint), initial);
+        let next =
+            check(transport.prepare_smps_peer(&projection, peers, &shared, ctx, streams(2)?))?;
+        check(transport.cancel(next.into_reservation(), Some(peers)))?;
+        assert_eq!(transport.available(endpoint), initial);
+        Ok(())
+    })
 }
 
 #[test]
