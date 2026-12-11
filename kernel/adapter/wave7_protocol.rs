@@ -126,7 +126,11 @@ impl htc::Protocol for Protocol {
             | Event::CalibrationVersion { .. }
             | Event::Echo { .. }
             | Event::Discard
-            | Event::ManagementRx { .. } => (),
+            | Event::ManagementRx { .. }
+            | Event::PeerLinkObservation { .. }
+            | Event::MloOffset { .. }
+            | Event::ClockSnapshot { .. }
+            | Event::Ppdu { .. } => (),
             // No radar detector or role was enabled by this frontend.
             // Retire instead of acknowledging an unmatched observation
             // or retrying it on a fresh boot with no RF history update.
@@ -140,13 +144,9 @@ impl htc::Protocol for Protocol {
             | Event::Peer { .. }
             | Event::LinkQueryReport { .. }
             | Event::ApRemovalCountdown { .. }
-            | Event::PeerLinkObservation { .. }
             | Event::BroadcastTtlm { .. }
             | Event::UlOfdma { .. }
-            | Event::UlOfdmaRejected { .. }
-            | Event::MloOffset { .. }
-            | Event::ClockSnapshot { .. }
-            | Event::Ppdu { .. } => {
+            | Event::UlOfdmaRejected { .. } => {
                 pr_err!("Wave7 unowned runtime event: {:?} {:?}\n", boot, event);
                 self.0.halt();
             }
