@@ -1446,6 +1446,14 @@ fn radio_initialized_from_with_ul(
             wireless_ath12k::wmi_init::MemoryProfile::Low256,
         )?
     };
+    initialize_discovered_radio(transport, wmi, plan)
+}
+
+fn initialize_discovered_radio(
+    mut transport: Transport,
+    wmi: Endpoint,
+    plan: wireless_ath12k::wmi_init::Plan,
+) -> Result<(Transport, Endpoint), String> {
     let hardware = wmi_fixture::hardware(plan)?;
     let mut link_slots = [wireless_ath12k::rx_link::State::Vacant; 2];
     let idle = wmi_fixture::idle(&hardware, &mut link_slots)?;
@@ -4855,7 +4863,18 @@ fn publish_vdev_start(
         endpoint,
         MessageId::VDEV_STARTED,
         40,
-        &[target.vdev, 0, 0, 0, 3, 0, 42, 2, 2, 24],
+        &[
+            target.vdev,
+            0,
+            0,
+            0,
+            3,
+            0,
+            target.radio.firmware_pdev,
+            2,
+            2,
+            24,
+        ],
     )?;
     check(transport.receive(PIPE.boot, 2, &event, None))?;
     Ok(())
@@ -5318,11 +5337,25 @@ fn sawf_associated_binding(
     peers: &mut wireless_ath12k::peer::Registry<'_>,
     endpoint: Endpoint,
 ) -> Result<wireless_ath12k::sawf::Binding, String> {
+    sawf_associated_binding_with(transport, peers, endpoint, |_, _, _| Ok(()))
+}
+
+fn sawf_associated_binding_with(
+    transport: &mut Transport,
+    peers: &mut wireless_ath12k::peer::Registry<'_>,
+    endpoint: Endpoint,
+    mapped: impl FnOnce(
+        &mut Transport,
+        &mut wireless_ath12k::peer::Registry<'_>,
+        wireless_ath12k::peer::LinkId,
+    ) -> Result<(), String>,
+) -> Result<wireless_ath12k::sawf::Binding, String> {
     use wireless_ath12k::{peer::Command, wmi::MessageId, wmi_assoc::Association};
     let vif = check(transport.allocate_vdev())?;
     let create = check(transport.prepare_vdev(vdev_create(vif), Some(peers)))?;
     check(transport.published(create.into_reservation(), Some(peers)))?;
     let link = mapped_association_peer(transport, peers, vif)?;
+    mapped(transport, peers, link)?;
     let parameters = Association {
         nss: 2,
         new_assoc: true,
@@ -6131,6 +6164,342 @@ fn sawf_incomplete_query_quarantines_original_peer_and_class() -> Result<(), Str
                 .prepare_sawf_queue(&mut queues, &authority, peers, binding)
                 .err(),
             Some(transport::Error::SawfQueue(Error::Busy))
+        );
+        Ok(())
+    })
+}
+
+type DynamicAssignments = wireless_ath12k::sawf::dynamic_owner::Table<
+    Vec<wireless_ath12k::sawf::dynamic_owner::AssignmentSlot>,
+>;
+
+fn dynamic_profile() -> Result<wireless_ath12k::sawf::dynamic_owner::Profile, String> {
+    use wireless_ath12k::sawf::{
+        QueueLayout,
+        dynamic_owner::{Profile, TidRouting},
+    };
+    Ok(Profile {
+        qualification: sawf_fixture::qualification(PIPE.boot)?,
+        layout: QueueLayout::Group,
+        ordered_geometry: true,
+        terminal_reuse: true,
+        tid_routing: TidRouting::Mapped,
+    })
+}
+
+fn dynamic_assignments(
+    profile: wireless_ath12k::sawf::dynamic_owner::Profile,
+) -> Result<DynamicAssignments, String> {
+    use wireless_ath12k::platform_lifecycle::{Inventory, MAX_DEVICES};
+    use wireless_ath12k::sawf::dynamic_owner::{AssignmentSlot, Table};
+    let mut boots = [None; MAX_DEVICES];
+    boots[0] = Some(PIPE.boot);
+    check(Table::new(
+        NonZeroU64::MIN,
+        profile,
+        check(Inventory::new(&boots))?,
+        (0..4).map(|_| AssignmentSlot::default()).collect(),
+    ))
+}
+
+fn dynamic_mapping(
+    transport: &mut Transport,
+    peers: &mut wireless_ath12k::peer::Registry<'_>,
+    link: wireless_ath12k::peer::LinkId,
+    host_queue: u8,
+    mapped_tid: u8,
+) -> Result<(), String> {
+    let peer = check(peers.mapped_link(link))?.peer.peer;
+    let header = 0x022e | u32::from(peer) << 16;
+    let info =
+        u32::from(mapped_tid) | u32::from(host_queue % 8) << 4 | u32::from(host_queue / 8) << 11;
+    let mut bytes = header.to_le_bytes().to_vec();
+    bytes.extend_from_slice(&info.to_le_bytes());
+    let transport::Inbound::SawfDynamic {
+        link: observed,
+        mapping,
+        poll_tx_pipe: None,
+    } = check(transport.receive(PIPE.boot, 5, &bytes, Some(peers)))?
+    else {
+        return Err("dynamic queue ingress".into());
+    };
+    assert_eq!(observed, link);
+    assert_eq!(mapping.host_queue, host_queue);
+    assert_eq!(mapping.mapped_tid.get(), mapped_tid);
+    Ok(())
+}
+
+fn dynamic_runtime() -> Result<(Transport, Endpoint), String> {
+    use wireless_ath12k::{
+        ce_hw::Chip,
+        wmi_init::{Decap, MemoryProfile},
+    };
+    let (mut transport, wmi) = htc_transport(PIPE.boot, HTC_PIPE.pipe)?;
+    for bytes in wmi_fixture::discovery_events_with_pdev(1, 2)? {
+        check(transport.receive(PIPE.boot, 2, &wmi_fixture::htc_event(wmi, &bytes)?, None))?;
+    }
+    let plan = check(transport.wmi_plan(Chip::Qcn6432, MemoryProfile::Low256, Decap::NativeWifi))?
+        .ok_or("discovery")?;
+    let (transport, _) = initialize_discovered_radio(transport, wmi, plan)?;
+    let (transport, endpoint) = vdev_runtime_from(transport)?;
+    program_vdev_runtime(transport, endpoint)
+}
+
+fn dynamic_tx_descriptor(
+    transport: &Transport,
+    peers: &wireless_ath12k::peer::Registry<'_>,
+    binding: wireless_ath12k::sawf::Binding,
+    selection: wireless_ath12k::sawf::dynamic_owner::Selection,
+) -> Result<(), String> {
+    use wireless_ath12k::{
+        cookie::Cookie,
+        tcl::{Checksums, CommandBuffer, Mapping},
+        tx_bank::{self, Packet, Route},
+    };
+    let plan = transport.radio_ready().ok_or("radio")?;
+    let table = tx_bank_cases::initialize(plan.plan())?;
+    let route = check(Route::capture(
+        peers,
+        check(transport.tx_config(binding.route.spec.vif))?,
+        binding.route.link,
+    ))?;
+    let packet = Packet {
+        tid: selection.tid().get(),
+        checksums: Checksums::IPV4,
+        raw_encryption: None,
+    };
+    assert_eq!(
+        table.qualify_dynamic(route, Packet { tid: 4, ..packet }, selection),
+        Err(tx_bank::Error::Foreign)
+    );
+    let qualified = check(table.qualify_dynamic(route, packet, selection))?;
+    let command = check(qualified.policy().command(
+        0,
+        CommandBuffer::Direct {
+            mapping: check(Mapping::new(0x1000, sawf_fixture::nz(128)?))?,
+            packet_offset: 0,
+            data_length: NonZeroU16::new(128).ok_or("length")?,
+        },
+    ))?;
+    let wire = check(command.encode(check(Cookie::from_raw(1))?))?;
+    let words = wire.as_chunks::<4>().0;
+    let metadata = u32::from_le_bytes(words[3]) >> 16;
+    let classification = u32::from_le_bytes(words[5]);
+    assert_eq!(metadata, 0x1002 | selection.class().wire() << 3);
+    assert_ne!(classification & 2, 0);
+    // Reconstruct the physical queue index from actual TCL wire fields.
+    let queue = ((classification >> 4) & 7)
+        | ((classification >> 8) & 1) << 3
+        | ((classification >> 2) & 3) << 4;
+    assert_eq!(queue, u32::from(selection.host_queue()));
+    Ok(())
+}
+
+#[test]
+fn sawf_dynamic_geometry_precedes_class_assignment_and_slot_reuse_waits_for_terminal_packet()
+-> Result<(), String> {
+    use wireless_ath12k::{
+        sawf::{class_owner, dynamic_owner::TidRouting, queue_owner::Error},
+        vdev::Command,
+        wmi_vdev::{DataFormat, Parameter, SetParam},
+    };
+    use wireless_mac80211::service_policy::{Install, Removal};
+    with_peer_registry(|peers| {
+        let (mut transport, endpoint) = dynamic_runtime()?;
+        let profile = dynamic_profile()?;
+        let unsupported = wireless_ath12k::sawf::dynamic_owner::Profile {
+            terminal_reuse: false,
+            ..profile
+        };
+        assert_eq!(
+            transport.configure_sawf_dynamic(peers, unsupported),
+            Err(transport::Error::SawfQueue(Error::Unsupported))
+        );
+        check(transport.configure_sawf_dynamic(peers, profile))?;
+        let binding = sawf_associated_binding_with(
+            &mut transport,
+            peers,
+            endpoint,
+            |transport, peers, link| {
+                // Geometry is received before the association is active and
+                // before the host service class or contract exists.
+                dynamic_mapping(transport, peers, link, 21, 5)?;
+                dynamic_mapping(transport, peers, link, 30, 5)?;
+                dynamic_mapping(transport, peers, link, 22, 6)?;
+                dynamic_mapping(transport, peers, link, 21, 5)
+            },
+        )?;
+        let target = binding.route.spec.vif;
+        publish_vdev_start(&mut transport, target, endpoint)?;
+        beacon_owner::publish_fixture(&mut transport, target)?;
+        publish_vdev_up(&mut transport, target)?;
+        let frame = check(transport.prepare_vdev(
+            Command::SetParam(SetParam {
+                target,
+                parameter: Parameter::TxEncap(DataFormat::Ethernet),
+            }),
+            Some(peers),
+        ))?;
+        check(transport.published(frame.into_reservation(), Some(peers)))?;
+        let (mut authority, install) = sawf_fixture::admit(binding)?;
+        let other = sawf_fixture::request_for(&mut authority, binding, 6, 127)?;
+        let mut classes = sawf_fixture::class_table(NonZeroU64::MIN, PIPE.boot)?;
+        let first = install_sawf_class(
+            &mut transport,
+            peers,
+            &mut classes,
+            binding,
+            &authority,
+            install,
+        )?;
+        let second = install_sawf_class(
+            &mut transport,
+            peers,
+            &mut classes,
+            binding,
+            &authority,
+            other,
+        )?;
+        let mut incompatible =
+            dynamic_assignments(wireless_ath12k::sawf::dynamic_owner::Profile {
+                tid_routing: TidRouting::Host,
+                ..profile
+            })?;
+        assert_eq!(
+            incompatible.assign(&authority, &mut classes, peers, binding, install, first),
+            Err(Error::Full)
+        );
+        let mut queues = dynamic_assignments(profile)?;
+        let a = check(queues.assign(&authority, &mut classes, peers, binding, install, first))?;
+        let b = check(queues.assign(&authority, &mut classes, peers, binding, other, second))?;
+        assert_eq!(queues.select(&authority, peers, a), Err(Error::Busy));
+        assert_eq!(
+            classes.retire_consumer(first),
+            Err(class_owner::Error::Busy)
+        );
+        assert_eq!(
+            peers.begin_delete(binding.route.link),
+            Err(wireless_ath12k::peer::Error::Busy)
+        );
+        check(authority.finish_install(
+            install,
+            Install::Accepted(sawf_fixture::target()?),
+            sawf_fixture::stamp(100_001),
+        ))?;
+        check(authority.finish_install(
+            other,
+            Install::Accepted(sawf_fixture::target()?),
+            sawf_fixture::stamp(100_002),
+        ))?;
+        let first_selection = check(queues.select(&authority, peers, a))?;
+        let second_selection = check(queues.select(&authority, peers, b))?;
+        assert_eq!(first_selection.host_queue(), 21);
+        assert_eq!(second_selection.host_queue(), 22);
+        dynamic_tx_descriptor(&transport, peers, binding, first_selection)?;
+        {
+            let _failed = check(queues.authorize_tx(&authority, peers, second_selection))?;
+        }
+        let receipt = check(queues.authorize_tx(&authority, peers, first_selection))?.commit();
+        let remove = check(authority.remove(install.ticket(), sawf_fixture::stamp(100_003)))?;
+        assert_eq!(
+            queues.release(&authority, &mut classes, peers, remove, a),
+            Err(Error::Busy)
+        );
+        assert_eq!(queues.select(&authority, peers, a), Err(Error::Busy));
+        check(queues.retire_tx(receipt))?;
+        check(queues.release(&authority, &mut classes, peers, remove, a))?;
+        check(classes.retire_consumer(first))?;
+        check(authority.finish_remove(remove, Removal::Removed, sawf_fixture::stamp(100_004)))?;
+        let replacement = sawf_fixture::request_at(&mut authority, binding, 5, 126, 100_005)?;
+        let class = install_sawf_class(
+            &mut transport,
+            peers,
+            &mut classes,
+            binding,
+            &authority,
+            replacement,
+        )?;
+        let new =
+            check(queues.assign(&authority, &mut classes, peers, binding, replacement, class))?;
+        assert_ne!(new, a);
+        check(authority.finish_install(
+            replacement,
+            Install::Accepted(sawf_fixture::target()?),
+            sawf_fixture::stamp(100_006),
+        ))?;
+        let new_selection = check(queues.select(&authority, peers, new))?;
+        assert_eq!(new_selection.host_queue(), first_selection.host_queue());
+        assert_eq!(
+            queues
+                .authorize_tx(&authority, peers, first_selection)
+                .err(),
+            Some(Error::Identity)
+        );
+        dynamic_tx_descriptor(&transport, peers, binding, new_selection)?;
+        let remove = check(authority.remove(other.ticket(), sawf_fixture::stamp(100_007)))?;
+        check(queues.release(&authority, &mut classes, peers, remove, b))?;
+        check(classes.retire_consumer(second))?;
+        check(authority.finish_remove(remove, Removal::Removed, sawf_fixture::stamp(100_008)))?;
+        assert_eq!(
+            peers.begin_delete(binding.route.link),
+            Err(wireless_ath12k::peer::Error::Busy)
+        );
+        let remove = check(authority.remove(replacement.ticket(), sawf_fixture::stamp(100_009)))?;
+        check(queues.release(&authority, &mut classes, peers, remove, new))?;
+        check(classes.retire_consumer(class))?;
+        check(authority.finish_remove(remove, Removal::Removed, sawf_fixture::stamp(100_010)))?;
+        check(peers.begin_delete(binding.route.link))?;
+        Ok(())
+    })
+}
+
+#[test]
+fn sawf_dynamic_conflicting_geometry_quarantines_only_original_slot_and_preserves_receipt()
+-> Result<(), String> {
+    use wireless_ath12k::sawf::{class_owner, queue_owner::Error};
+    use wireless_mac80211::service_policy::Install;
+    with_peer_registry(|peers| {
+        let (mut transport, endpoint) = vdev_runtime()?;
+        let profile = dynamic_profile()?;
+        check(transport.configure_sawf_dynamic(peers, profile))?;
+        let binding = sawf_associated_binding(&mut transport, peers, endpoint)?;
+        dynamic_mapping(&mut transport, peers, binding.route.link, 29, 5)?;
+        dynamic_mapping(&mut transport, peers, binding.route.link, 22, 6)?;
+        let (mut authority, install) = sawf_fixture::admit(binding)?;
+        let mut classes = sawf_fixture::class_table(NonZeroU64::MIN, PIPE.boot)?;
+        let class = install_sawf_class(
+            &mut transport,
+            peers,
+            &mut classes,
+            binding,
+            &authority,
+            install,
+        )?;
+        let mut queues = dynamic_assignments(profile)?;
+        let a = check(queues.assign(&authority, &mut classes, peers, binding, install, class))?;
+        check(authority.finish_install(
+            install,
+            Install::Accepted(sawf_fixture::target()?),
+            sawf_fixture::stamp(100_001),
+        ))?;
+        let selection = check(queues.select(&authority, peers, a))?;
+        let receipt = check(queues.authorize_tx(&authority, peers, selection))?.commit();
+        assert!(dynamic_mapping(&mut transport, peers, binding.route.link, 29, 7).is_err());
+        assert!(dynamic_mapping(&mut transport, peers, binding.route.link, 29, 5).is_err());
+        assert_eq!(queues.select(&authority, peers, a), Err(Error::Identity));
+        check(queues.retire_tx(receipt))?;
+        let removal = check(authority.remove(install.ticket(), sawf_fixture::stamp(100_002)))?;
+        assert_eq!(
+            queues.release(&authority, &mut classes, peers, removal, a),
+            Err(Error::Uncertain)
+        );
+        assert_eq!(
+            classes.retire_consumer(class),
+            Err(class_owner::Error::Busy)
+        );
+        assert_eq!(
+            peers.begin_delete(binding.route.link),
+            Err(wireless_ath12k::peer::Error::Busy)
         );
         Ok(())
     })

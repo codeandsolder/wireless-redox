@@ -386,8 +386,13 @@ impl Device {
         context: M,
         route: tx_bank::Route,
         metadata: tx_bank::Packet,
+        dynamic: Option<wireless_ath12k::sawf::dynamic_owner::Selection>,
     ) -> Result<Prepared<'a, M>> {
-        let qualified = self.banks.qualify(route, metadata).map_err(|_| EINVAL)?;
+        let qualified = match dynamic {
+            Some(selection) => self.banks.qualify_dynamic(route, metadata, selection),
+            None => self.banks.qualify(route, metadata),
+        }
+        .map_err(|_| EINVAL)?;
         let policy = qualified.policy();
         let mode = qualified.mode();
         let packet = input.as_ref().ok_or(EINVAL)?;
@@ -873,11 +878,16 @@ impl Device {
         context: M,
         route: tx_bank::Route,
         metadata: tx_bank::Packet,
+        dynamic: Option<wireless_ath12k::sawf::dynamic_owner::Selection>,
     ) -> Result<PreparedTso<'a, M>> {
         if route.config().format() != wireless_ath12k::wmi_vdev::DataFormat::Ethernet {
             return Err(unsupported());
         }
-        let qualified = self.banks.qualify(route, metadata).map_err(|_| EINVAL)?;
+        let qualified = match dynamic {
+            Some(selection) => self.banks.qualify_dynamic(route, metadata, selection),
+            None => self.banks.qualify(route, metadata),
+        }
+        .map_err(|_| EINVAL)?;
         let policy = qualified.policy();
         let packet = input.as_ref().ok_or(EINVAL)?;
         let shape = Shape::read(packet)?;

@@ -210,25 +210,34 @@ impl DefaultTx {
 /// retirement or the original physical fence.
 #[derive(Debug)]
 #[must_use = "retain until the original packet owner retires"]
-pub struct TxReceipt {
-    selection: DefaultTx,
+pub struct PacketReceipt<T> {
+    pub(crate) selection: T,
 }
 
 /// Exclusive preflight of a packet publication under peer and policy
 /// serialization. Dropping it after a failed descriptor write is a no-op.
 #[must_use = "commit only from the successful descriptor publication callback"]
 #[derive(Debug)]
-pub struct TxPublication<'a> {
+pub struct PacketPublication<'a, T> {
     count: &'a mut u32,
     next: u32,
-    selection: DefaultTx,
+    selection: T,
 }
 
-impl TxPublication<'_> {
+impl<'a, T: Copy> PacketPublication<'a, T> {
+    pub(crate) fn reserve(count: &'a mut u32, selection: T) -> Result<Self, Error> {
+        let next = count.checked_add(1).ok_or(Error::Full)?;
+        Ok(Self {
+            count,
+            next,
+            selection,
+        })
+    }
+
     /// Commit exactly once for the original skb/aggregate.
-    pub const fn commit(self) -> TxReceipt {
+    pub const fn commit(self) -> PacketReceipt<T> {
         *self.count = self.next;
-        TxReceipt {
+        PacketReceipt {
             selection: self.selection,
         }
     }
@@ -236,12 +245,19 @@ impl TxPublication<'_> {
 
 /// A rejected retirement returns the original unique receipt.
 #[derive(Debug)]
-pub struct TxRetirementError {
+pub struct PacketRetirementError<T> {
     /// Reason for rejection.
     pub reason: Error,
     /// Original still-owned packet receipt.
-    pub receipt: TxReceipt,
+    pub receipt: PacketReceipt<T>,
 }
+
+/// Receipt for one original default-queue packet.
+pub type TxReceipt = PacketReceipt<DefaultTx>;
+/// Publication guard for one original default-queue packet.
+pub type TxPublication<'a> = PacketPublication<'a, DefaultTx>;
+/// Rejected default-queue packet retirement.
+pub type TxRetirementError = PacketRetirementError<DefaultTx>;
 
 /// Bounded caller-allocated peer-wide queue storage.
 #[derive(Debug, Default)]
@@ -445,7 +461,7 @@ impl<S: DerefMut<Target = [PeerSlot]>> Table<S> {
             .retain_queue(consumer, binding)
             .map_err(Error::Class)?;
         registry
-            .retain_sawf_queues(binding.route, revision)
+            .retain_sawf_queues(binding.route, revision, super::QueueKind::Default)
             .map_err(super::Error::from)?;
         let mut consumers = [None; 8];
         consumers[tid] = Some(consumer);
@@ -664,7 +680,11 @@ impl<S: DerefMut<Target = [PeerSlot]>> Table<S> {
                 let release = classes.release_queue(consumer).map_err(Error::Class)?;
                 if peer.consumers.iter().flatten().count() == 1 {
                     registry
-                        .release_sawf_queues(peer.binding.route, peer.revision)
+                        .release_sawf_queues(
+                            peer.binding.route,
+                            peer.revision,
+                            super::QueueKind::Default,
+                        )
                         .map_err(super::Error::from)?;
                     self.slots[index].0 = None;
                     release.commit();
@@ -766,12 +786,7 @@ impl<S: DerefMut<Target = [PeerSlot]>> Table<S> {
             .as_mut()
             .ok_or(Error::Identity)?;
         let count = &mut peer.inflight[usize::from(selection.tid.get())];
-        let next = count.checked_add(1).ok_or(Error::Full)?;
-        Ok(TxPublication {
-            count,
-            next,
-            selection,
-        })
+        PacketPublication::reserve(count, selection)
     }
 
     /// Release the original packet obligation, even after admission closes
@@ -798,7 +813,7 @@ impl<S: DerefMut<Target = [PeerSlot]>> Table<S> {
         } else {
             Err(Error::Identity)
         };
-        result.map_err(|reason| TxRetirementError { reason, receipt })
+        result.map_err(|reason| PacketRetirementError { reason, receipt })
     }
 
     /// Abandon an original install only before any mutation or in-flight
@@ -828,7 +843,7 @@ impl<S: DerefMut<Target = [PeerSlot]>> Table<S> {
         let release = classes.release_queue(consumer).map_err(Error::Class)?;
         if peer.consumers.iter().flatten().count() == 1 {
             registry
-                .release_sawf_queues(peer.binding.route, peer.revision)
+                .release_sawf_queues(peer.binding.route, peer.revision, super::QueueKind::Default)
                 .map_err(super::Error::from)?;
             self.slots[index].0 = None;
         } else {

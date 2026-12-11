@@ -865,6 +865,16 @@ pub enum Inbound<'a> {
         /// Original transmit pipe to poll, if delivered through HTC.
         poll_tx_pipe: Option<u8>,
     },
+    /// Dynamic queue geometry attached to the original mapped peer during
+    /// ingress; no class or shared service acceptance is inferred.
+    SawfDynamic {
+        /// Original peer incarnation selected under the ingress lock.
+        link: peer::LinkId,
+        /// Parsed queue geometry.
+        mapping: sawf::DynamicMap,
+        /// Transmit pipe to poll, if delivered through HTC.
+        poll_tx_pipe: Option<u8>,
+    },
     /// Raw HTT payload on the data receive path.
     RawHtt(&'a [u8]),
     /// Frame consumed without further protocol dispatch.
@@ -1049,6 +1059,7 @@ pub struct Transport {
     twt_armed: Option<ControlTicket>,
     twt_published: Option<twt_owner::Published>,
     sawf_publication: Option<(SawfTicket, bool)>,
+    sawf_dynamic: Option<sawf::dynamic_owner::Profile>,
     twt_epoch: Option<NonZeroU64>,
     twt_used: [TwtUse; twt_owner::HANDLES],
     calibration_query: Option<ControlTicket>,
@@ -1113,6 +1124,7 @@ impl TransportSlot {
             twt_armed: None,
             twt_published: None,
             sawf_publication: None,
+            sawf_dynamic: None,
             twt_epoch: None,
             twt_used: [TwtUse::EMPTY; twt_owner::HANDLES],
             calibration_query: None,
@@ -4579,6 +4591,59 @@ impl Transport {
         Ok(())
     }
 
+    /// Install the independently qualified dynamic queue profile before
+    /// any peer reservation on this boot. The profile is immutable for
+    /// the original physical producer.
+    ///
+    /// # Errors
+    /// Wrong boot, unsupported geometry/lifetime or existing peers.
+    pub fn configure_sawf_dynamic(
+        &mut self,
+        peers: &peer::Registry<'_>,
+        profile: sawf::dynamic_owner::Profile,
+    ) -> Result<(), Error> {
+        self.runtime_radio()?;
+        if profile.qualification.boot != self.boot || !profile.supported() {
+            return Err(Error::SawfQueue(sawf_queue::Error::Unsupported));
+        }
+        peers.device_for_boot(self.boot).map_err(Error::Peer)?;
+        if self.sawf_dynamic == Some(profile) {
+            return Ok(());
+        }
+        if self.sawf_dynamic.is_some() || peers.has_boot_links(self.boot) {
+            return Err(Error::SawfQueue(sawf_queue::Error::Busy));
+        }
+        self.sawf_dynamic = Some(profile);
+        Ok(())
+    }
+
+    /// Original immutable dynamic queue profile, if positively qualified.
+    #[must_use = "use the same qualification for the allocation owner"]
+    pub const fn sawf_dynamic_profile(&self) -> Option<sawf::dynamic_owner::Profile> {
+        self.sawf_dynamic
+    }
+
+    fn record_sawf_dynamic<'a>(
+        &self,
+        peers: Option<&mut peer::Registry<'_>>,
+        payload: &[u8],
+        poll_tx_pipe: Option<u8>,
+    ) -> Result<Inbound<'a>, Error> {
+        self.runtime_radio()?;
+        let profile = self.sawf_dynamic.ok_or(Error::ControlState)?;
+        let mapping = sawf::DynamicMap::parse(profile.layout, payload)
+            .map_err(|error| Error::SawfQueue(error.into()))?;
+        let link = peers
+            .ok_or(Error::PeerRegistryRequired)?
+            .record_sawf_dynamic(self.boot, profile, mapping)
+            .map_err(|error| Error::SawfQueue(error.into()))?;
+        Ok(Inbound::SawfDynamic {
+            link,
+            mapping,
+            poll_tx_pipe,
+        })
+    }
+
     fn sawf_queue_observation(&mut self, payload: &[u8]) -> Result<sawf_queue::Observation, Error> {
         self.runtime_radio()?;
         let report =
@@ -4622,6 +4687,9 @@ impl Transport {
                         observation: self.sawf_queue_observation(bytes)?,
                         poll_tx_pipe: None,
                     });
+                }
+                if self.sawf_dynamic.is_some() && bytes.first() == Some(&0x2e) {
+                    return self.record_sawf_dynamic(peers, bytes, None);
                 }
                 Ok(Inbound::RawHtt(bytes))
             }
@@ -4669,6 +4737,10 @@ impl Transport {
                     observation: self.sawf_queue_observation(frame.payload)?,
                     poll_tx_pipe: Some(binding.tx_pipe),
                 });
+            }
+            if self.sawf_dynamic.is_some() && frame.payload.first() == Some(&0x2e) {
+                self.apply_credits(frame.trailer)?;
+                return self.record_sawf_dynamic(peers, frame.payload, Some(binding.tx_pipe));
             }
         } else if let Some(header) = frame.payload.first_chunk::<4>() {
             let id = wmi::Header::from_wire(*header).id;

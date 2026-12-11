@@ -91,6 +91,16 @@ pub fn request(owner: &mut Owner, binding: Binding) -> Test<Operation> {
 }
 
 pub fn request_for(owner: &mut Owner, binding: Binding, tid: u8, class: u32) -> Test<Operation> {
+    request_at(owner, binding, tid, class, 100_000)
+}
+
+pub fn request_at(
+    owner: &mut Owner,
+    binding: Binding,
+    tid: u8,
+    class: u32,
+    ticks: u64,
+) -> Test<Operation> {
     let flow = Flow {
         interface: binding.interface,
         peer: binding.peer,
@@ -105,15 +115,15 @@ pub fn request_for(owner: &mut Owner, binding: Binding, tid: u8, class: u32) -> 
         Observation {
             resource: RESOURCE,
             flow,
-            start: stamp(0),
-            end: stamp(100_000),
+            start: stamp(ticks - 100_000),
+            end: stamp(ticks),
             acked_bytes: Some(125_000),
             airtime_us: Some(10_000),
             queued_bytes: 1500,
-            oldest: Some(stamp(99_000)),
-            last_service: Some(stamp(99_000)),
+            oldest: Some(stamp(ticks - 1_000)),
+            last_service: Some(stamp(ticks - 1_000)),
         },
-        stamp(100_000),
+        stamp(ticks),
     ))
 }
 pub fn entry(owner: &Owner, op: Operation) -> Test<EntryView> {

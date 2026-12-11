@@ -1130,6 +1130,102 @@ mod startup_codegen {
         wireless_ath12k::sawf::queue_owner::TxReceipt,
     ) -> core::result::Result<(), wireless_ath12k::sawf::queue_owner::TxRetirementError> =
         native_sawf::QueueOwner::retire_tx;
+    type DynamicPacket<'a> = native_sawf::DynamicPacket<super::tx_skb::Prepared<'a, ()>>;
+    type DynamicTso<'a> = native_sawf::DynamicPacket<super::tx_skb::PreparedTso<'a, ()>>;
+    #[used]
+    static SAWF_DYNAMIC_NEW: fn(
+        &hif_start::Runtime<'_, ProbeProtocol>,
+        core::num::NonZeroU64,
+        wireless_ath12k::sawf::dynamic_owner::Profile,
+        usize,
+    ) -> core::result::Result<native_sawf::DynamicOwner, native_sawf::Error> =
+        native_sawf::DynamicOwner::new::<ProbeProtocol>;
+    #[used]
+    static SAWF_DYNAMIC_ASSIGN: fn(
+        &mut native_sawf::DynamicOwner,
+        &mut native_sawf::Owner,
+        &ServiceAuthority,
+        wireless_ath12k::sawf::Binding,
+        wireless_mac80211::service_policy::Operation,
+        wireless_ath12k::sawf::class_owner::Consumer,
+    ) -> core::result::Result<wireless_ath12k::sawf::dynamic_owner::Assignment, native_sawf::Error> =
+        native_sawf::DynamicOwner::assign::<ServiceSlots>;
+    #[used]
+    static SAWF_DYNAMIC_RELEASE: fn(
+        &mut native_sawf::DynamicOwner,
+        &mut native_sawf::Owner,
+        &ServiceAuthority,
+        wireless_mac80211::service_policy::Operation,
+        wireless_ath12k::sawf::dynamic_owner::Assignment,
+    ) -> core::result::Result<(), native_sawf::Error> =
+        native_sawf::DynamicOwner::release::<ServiceSlots>;
+    #[used]
+    static SAWF_DYNAMIC_RETIRE: fn(
+        &mut native_sawf::DynamicOwner,
+        wireless_ath12k::sawf::dynamic_owner::TxReceipt,
+    ) -> core::result::Result<(), wireless_ath12k::sawf::dynamic_owner::TxRetirementError> =
+        native_sawf::DynamicOwner::retire_tx;
+    #[used]
+    static SAWF_DYNAMIC_CLOSE: fn(&mut native_sawf::DynamicOwner) = native_sawf::DynamicOwner::close;
+    #[used]
+    static SAWF_DYNAMIC_FENCE: fn(
+        &mut native_sawf::DynamicOwner,
+        &wireless_ath12k::platform_lifecycle::DevicesDrained<'_>,
+    ) -> core::result::Result<(), native_sawf::Error> = native_sawf::DynamicOwner::retire_fenced;
+    #[used]
+    static SAWF_TX_CANCEL: fn(DefaultPacket<'_>) -> Option<(super::tx_skb::Skb, super::tx_skb::Charge<()>)> =
+        |packet| packet.cancel();
+    #[used]
+    static SAWF_DYNAMIC_TX_PREPARE: for<'a> fn(
+        &native_sawf::DynamicOwner,
+        &'a hif_start::Runtime<'_, ProbeProtocol>,
+        &ServiceAuthority,
+        wireless_ath12k::sawf::dynamic_owner::Assignment,
+        wireless_ath12k::transport::VifTarget,
+        &mut Option<super::tx_skb::Skb>,
+        (),
+        wireless_ath12k::tx_bank::Packet,
+    ) -> core::result::Result<DynamicPacket<'a>, native_sawf::Error> =
+        native_sawf::DynamicOwner::prepare::<ProbeProtocol, ServiceSlots>;
+    #[used]
+    static SAWF_DYNAMIC_TX_SUBMIT: fn(
+        &mut native_sawf::DynamicOwner,
+        &hif_start::Runtime<'_, ProbeProtocol>,
+        &ServiceAuthority,
+        u8,
+        &mut DynamicPacket<'_>,
+    ) -> core::result::Result<wireless_ath12k::cookie_pool::Identity, native_sawf::Error> =
+        |owner, runtime, authority, ring, prepared| owner.submit(runtime, authority, ring, prepared, |_, _, _receipt| {});
+    #[used]
+    static SAWF_DYNAMIC_TX_CANCEL: fn(DynamicPacket<'_>) -> Option<(super::tx_skb::Skb, super::tx_skb::Charge<()>)> =
+        |packet| packet.cancel();
+    #[used]
+    static SAWF_TSO_CANCEL: fn(DefaultTso<'_>) -> Option<(super::tx_skb::Skb, super::tx_skb::Charge<()>)> =
+        |packet| packet.cancel();
+    #[used]
+    static SAWF_DYNAMIC_TSO_PREPARE: for<'a> fn(
+        &native_sawf::DynamicOwner,
+        &'a hif_start::Runtime<'_, ProbeProtocol>,
+        &ServiceAuthority,
+        wireless_ath12k::sawf::dynamic_owner::Assignment,
+        wireless_ath12k::transport::VifTarget,
+        &mut Option<super::tx_skb::Skb>,
+        (),
+        wireless_ath12k::tx_bank::Packet,
+    ) -> core::result::Result<DynamicTso<'a>, native_sawf::Error> =
+        native_sawf::DynamicOwner::prepare_tso::<ProbeProtocol, ServiceSlots>;
+    #[used]
+    static SAWF_DYNAMIC_TSO_SUBMIT: fn(
+        &mut native_sawf::DynamicOwner,
+        &hif_start::Runtime<'_, ProbeProtocol>,
+        &ServiceAuthority,
+        u8,
+        &mut DynamicTso<'_>,
+    ) -> core::result::Result<u32, native_sawf::Error> =
+        |owner, runtime, authority, ring, prepared| owner.submit_tso(runtime, authority, ring, prepared, |_, _, _receipt| {});
+    #[used]
+    static SAWF_DYNAMIC_TSO_CANCEL: fn(DynamicTso<'_>) -> Option<(super::tx_skb::Skb, super::tx_skb::Charge<()>)> =
+        |packet| packet.cancel();
     type TwtDialogs = wireless_ath12k::twt_dialog::owner::Dialogs<[wireless_ath12k::twt_dialog::owner::DialogSlot; 2]>;
     type TwtAuthority = wireless_mac80211::twt::Authority<[wireless_mac80211::twt::Slot; 2]>;
     #[used]

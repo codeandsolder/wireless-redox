@@ -188,6 +188,35 @@ impl Table {
             mode,
         })
     }
+
+    /// Qualify a dynamic SAWF queue using an original host allocation.
+    /// The actual descriptor selector is distinct from the original shared
+    /// classified TID; the allocation owner qualified their relationship.
+    ///
+    /// # Errors
+    /// Foreign route/association, mismatched original TID or invalid bank.
+    pub fn qualify_dynamic(
+        self,
+        route: Route,
+        packet: Packet,
+        selection: crate::sawf::dynamic_owner::Selection,
+    ) -> Result<Qualified, Error> {
+        if selection.route() != (route.peer.boot, route.link(), route.revision)
+            || selection.tid().get() != packet.tid
+        {
+            return Err(Error::Foreign);
+        }
+        let mut qualified = self.qualify(route, packet)?;
+        let queue = selection.host_queue();
+        let class = u16::try_from(selection.class().wire()).map_err(|_| Error::Geometry)?;
+        qualified.policy.metadata = 0x1002 | class << 3;
+        qualified.policy.classification.tid = queue % 8;
+        qualified.policy.classification.flow = Some(crate::tcl::FlowOverride {
+            pair: queue >> 4,
+            udp: queue & 8 != 0,
+        });
+        Ok(qualified)
+    }
 }
 
 /// Live original peer and committed VDEV evidence for baseline single-link

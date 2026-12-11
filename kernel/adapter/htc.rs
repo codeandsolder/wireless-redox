@@ -1061,6 +1061,22 @@ impl<P: Protocol> Controller<P> {
         Ok(ingress.transport_mut()?.vdev_snapshot(target)?)
     }
 
+    /// Bind the independently qualified queue profile to the original
+    /// firmware transport before any peer creation.
+    pub(crate) fn configure_sawf_dynamic(
+        &self,
+        profile: sawf::dynamic_owner::Profile,
+    ) -> core::result::Result<(), PrepareError> {
+        self.peers().with_peers(|peers| {
+            let peers = peers.ok_or(transport::Error::PeerRegistryRequired)?;
+            let mut ingress = self.shared.ingress.lock();
+            self.admission()?;
+            Ok(ingress
+                .transport_mut()?
+                .configure_sawf_dynamic(peers, profile)?)
+        })
+    }
+
     /// Capture the exact peer and VDEV under the established group ->
     /// ingress lock order. DMA preparation runs outside these locks.
     pub(crate) fn tx_route(
@@ -2472,9 +2488,9 @@ impl<P: Protocol> service::Handler for Controller<P> {
                     | Event::Scan { poll_tx_pipe, .. }
                     | Event::Vdev { poll_tx_pipe, .. }
                     | Event::Regulatory { poll_tx_pipe, .. } => Some(poll_tx_pipe),
-                    Event::Peer { poll_tx_pipe, .. } | Event::SawfQueue { poll_tx_pipe, .. } => {
-                        poll_tx_pipe
-                    }
+                    Event::Peer { poll_tx_pipe, .. }
+                    | Event::SawfQueue { poll_tx_pipe, .. }
+                    | Event::SawfDynamic { poll_tx_pipe, .. } => poll_tx_pipe,
                     _ => None,
                 };
                 if let Event::UlOfdmaRejected {

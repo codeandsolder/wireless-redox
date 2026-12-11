@@ -8,7 +8,7 @@ use kernel::{error::Error as KernelError, prelude::*};
 use wireless_ath12k::{
     htc_ingress,
     platform_lifecycle::DevicesDrained,
-    sawf::{self, class_owner, peer_owner, queue_owner},
+    sawf::{self, class_owner, dynamic_owner, peer_owner, queue_owner},
     transport::{self, RetirementError},
 };
 use wireless_mac80211::service_policy::{
@@ -442,22 +442,28 @@ pub(crate) struct QueueOwner {
     unmapped: Option<RetirementError>,
 }
 
-/// A prepared packet with its original default-queue selection. The
-/// encapsulated DMA owner can only publish through the SAWF accounting path.
-pub(crate) struct DefaultPacket<T> {
-    binding: sawf::Binding,
-    selection: queue_owner::DefaultTx,
+/// The exact service selection is retained beside the original DMA owner.
+/// Only the corresponding SAWF publication path can access that owner.
+pub(crate) struct ServicePacket<S, T> {
+    selection: S,
     packet: T,
 }
 
-impl<'a, M> DefaultPacket<super::super::tx_skb::Prepared<'a, M>> {
-    pub(crate) fn cancel(self) -> Option<(super::super::tx_skb::Skb, super::super::tx_skb::Charge<M>)> {
+pub(crate) type DefaultPacket<T> = ServicePacket<(sawf::Binding, queue_owner::DefaultTx), T>;
+pub(crate) type DynamicPacket<T> = ServicePacket<dynamic_owner::Selection, T>;
+
+impl<'a, S, M> ServicePacket<S, super::super::tx_skb::Prepared<'a, M>> {
+    pub(crate) fn cancel(
+        self,
+    ) -> Option<(super::super::tx_skb::Skb, super::super::tx_skb::Charge<M>)> {
         self.packet.cancel()
     }
 }
 
-impl<'a, M: Copy> DefaultPacket<super::super::tx_skb::PreparedTso<'a, M>> {
-    pub(crate) fn cancel(self) -> Option<(super::super::tx_skb::Skb, super::super::tx_skb::Charge<M>)> {
+impl<'a, S, M: Copy> ServicePacket<S, super::super::tx_skb::PreparedTso<'a, M>> {
+    pub(crate) fn cancel(
+        self,
+    ) -> Option<(super::super::tx_skb::Skb, super::super::tx_skb::Charge<M>)> {
         self.packet.cancel()
     }
 }
@@ -662,12 +668,14 @@ impl QueueOwner {
         metadata: wireless_ath12k::tx_bank::Packet,
     ) -> Result<queue_owner::DefaultTx> {
         let selection = self.peers.with_peers(|peers| {
-            self.table.select_tx(
-                authority,
-                peers.ok_or(Error::Queue(queue_owner::Error::Identity))?,
-                binding,
-                policy,
-            ).map_err(Error::Queue)
+            self.table
+                .select_tx(
+                    authority,
+                    peers.ok_or(Error::Queue(queue_owner::Error::Identity))?,
+                    binding,
+                    policy,
+                )
+                .map_err(Error::Queue)
         })?;
         if metadata.tid != selection.tid().get() {
             return Err(Error::Queue(queue_owner::Error::Identity));
@@ -694,9 +702,19 @@ impl QueueOwner {
     {
         self.check_runtime(runtime)?;
         let selection = self.select_default(authority, binding, policy, metadata)?;
-        let packet = runtime.prepare_data(binding.route.spec.vif, binding.route.link, input, context, metadata)
+        let packet = runtime
+            .prepare_data(
+                binding.route.spec.vif,
+                binding.route.link,
+                input,
+                context,
+                metadata,
+            )
             .map_err(Error::Kernel)?;
-        Ok(DefaultPacket { binding, selection, packet })
+        Ok(ServicePacket {
+            selection: (binding, selection),
+            packet,
+        })
     }
 
     /// The upper packet owner retains the non-clonable service receipt beside
@@ -709,20 +727,31 @@ impl QueueOwner {
         authority: &Authority<A>,
         ring: u8,
         prepared: &mut DefaultPacket<super::super::tx_skb::Prepared<'_, P::Metadata>>,
-        account: impl FnOnce(super::super::tx_skb::Charge<P::Metadata>, wireless_ath12k::cookie_pool::Identity, queue_owner::TxReceipt),
+        account: impl FnOnce(
+            super::super::tx_skb::Charge<P::Metadata>,
+            wireless_ath12k::cookie_pool::Identity,
+            queue_owner::TxReceipt,
+        ),
     ) -> Result<wireless_ath12k::cookie_pool::Identity>
     where
         P: htc::Protocol,
         A: DerefMut<Target = [Slot]>,
     {
         self.check_runtime(runtime)?;
-        runtime.controller.with_tx_route(prepared.packet.route(), |peers| {
-            let publication = self.table.authorize_tx(authority, peers, prepared.binding, prepared.selection)
-                .map_err(|_| EBUSY)?;
-            runtime.radio.submit(ring, &mut prepared.packet, |charge, identity| {
-                account(charge, identity, publication.commit());
+        runtime
+            .controller
+            .with_tx_route(prepared.packet.route(), |peers| {
+                let publication = self
+                    .table
+                    .authorize_tx(authority, peers, prepared.selection.0, prepared.selection.1)
+                    .map_err(|_| EBUSY)?;
+                runtime
+                    .radio
+                    .submit(ring, &mut prepared.packet, |charge, identity| {
+                        account(charge, identity, publication.commit());
+                    })
             })
-        }).map_err(Error::Kernel)
+            .map_err(Error::Kernel)
     }
 
     /// Same default-queue evidence for the entire original GSO aggregate.
@@ -743,9 +772,19 @@ impl QueueOwner {
     {
         self.check_runtime(runtime)?;
         let selection = self.select_default(authority, binding, policy, metadata)?;
-        let packet = runtime.prepare_data_tso(binding.route.spec.vif, binding.route.link, input, context, metadata)
+        let packet = runtime
+            .prepare_data_tso(
+                binding.route.spec.vif,
+                binding.route.link,
+                input,
+                context,
+                metadata,
+            )
             .map_err(Error::Kernel)?;
-        Ok(DefaultPacket { binding, selection, packet })
+        Ok(ServicePacket {
+            selection: (binding, selection),
+            packet,
+        })
     }
 
     /// A complete TSO publication contributes one original packet receipt,
@@ -757,23 +796,37 @@ impl QueueOwner {
         authority: &Authority<A>,
         ring: u8,
         prepared: &mut DefaultPacket<super::super::tx_skb::PreparedTso<'_, P::Metadata>>,
-        account: impl FnOnce(super::super::tx_skb::Charge<P::Metadata>, &[wireless_ath12k::tx_owner::Submission<super::super::tx_skb::Owner<P::Metadata>>], queue_owner::TxReceipt),
+        account: impl FnOnce(
+            super::super::tx_skb::Charge<P::Metadata>,
+            &[wireless_ath12k::tx_owner::Submission<super::super::tx_skb::Owner<P::Metadata>>],
+            queue_owner::TxReceipt,
+        ),
     ) -> Result<u32>
     where
         P: htc::Protocol,
         A: DerefMut<Target = [Slot]>,
     {
         self.check_runtime(runtime)?;
-        runtime.controller.with_tx_route(prepared.packet.route(), |peers| {
-            let publication = self.table.authorize_tx(authority, peers, prepared.binding, prepared.selection)
-                .map_err(|_| EBUSY)?;
-            runtime.radio.submit_tso(ring, &mut prepared.packet, |charge, segments| {
-                account(charge, segments, publication.commit());
+        runtime
+            .controller
+            .with_tx_route(prepared.packet.route(), |peers| {
+                let publication = self
+                    .table
+                    .authorize_tx(authority, peers, prepared.selection.0, prepared.selection.1)
+                    .map_err(|_| EBUSY)?;
+                runtime
+                    .radio
+                    .submit_tso(ring, &mut prepared.packet, |charge, segments| {
+                        account(charge, segments, publication.commit());
+                    })
             })
-        }).map_err(Error::Kernel)
+            .map_err(Error::Kernel)
     }
 
-    pub(crate) fn retire_tx(&mut self, receipt: queue_owner::TxReceipt) -> core::result::Result<(), queue_owner::TxRetirementError> {
+    pub(crate) fn retire_tx(
+        &mut self,
+        receipt: queue_owner::TxReceipt,
+    ) -> core::result::Result<(), queue_owner::TxRetirementError> {
         self.table.retire_tx(receipt)
     }
 
@@ -807,5 +860,268 @@ impl QueueOwner {
         self.pending = None;
         self.unmapped = None;
         Ok(())
+    }
+}
+
+type DynamicTable = dynamic_owner::Table<KVVec<dynamic_owner::AssignmentSlot>>;
+
+/// Host-owned dynamic queue slots tied to the same original peer registry,
+/// firmware boot and global service-class consumer as the default path.
+#[must_use = "retain through the original queue effects and producer fence"]
+pub(crate) struct DynamicOwner {
+    peers: peer_group::Group,
+    table: DynamicTable,
+}
+
+impl DynamicOwner {
+    /// Configure geometry capture before peer creation and allocate bounded
+    /// assignment storage. No class association exists until assign.
+    #[inline(never)]
+    pub(crate) fn new<P: htc::Protocol>(
+        runtime: &Runtime<'_, P>,
+        identity: NonZeroU64,
+        profile: dynamic_owner::Profile,
+        assignments: usize,
+    ) -> Result<Self> {
+        let peers = runtime.controller.peers().clone();
+        if runtime.controller.boot() != profile.qualification.boot
+            || !peers.contains(profile.qualification.boot)
+        {
+            return Err(Error::Queue(queue_owner::Error::Identity));
+        }
+        let table = DynamicTable::new(identity, profile, peers.inventory(), slots(assignments)?)
+            .map_err(Error::Queue)?;
+        runtime
+            .controller
+            .configure_sawf_dynamic(profile)
+            .map_err(|error| match error {
+                htc::PrepareError::Ingress(error) => Error::Ingress(error),
+                htc::PrepareError::Mapping { reason, .. } => Error::Kernel(reason),
+            })?;
+        Ok(Self { peers, table })
+    }
+
+    fn check_runtime<P: htc::Protocol>(&self, runtime: &Runtime<'_, P>) -> Result<()> {
+        if runtime.controller.boot() != self.table.boot()
+            || !self.peers.same_group(runtime.controller.peers())
+        {
+            return Err(Error::Queue(queue_owner::Error::Identity));
+        }
+        Ok(())
+    }
+
+    fn check_classes(&self, classes: &Owner) -> Result<()> {
+        if classes.table.boot() != self.table.boot() || !self.peers.same_group(&classes.peers) {
+            return Err(Error::Queue(queue_owner::Error::Identity));
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    pub(crate) fn assign<A: DerefMut<Target = [Slot]>>(
+        &mut self,
+        classes: &mut Owner,
+        authority: &Authority<A>,
+        binding: sawf::Binding,
+        operation: Operation,
+        consumer: class_owner::Consumer,
+    ) -> Result<dynamic_owner::Assignment> {
+        self.check_classes(classes)?;
+        self.peers.with_peers(|peers| {
+            self.table
+                .assign(
+                    authority,
+                    &mut classes.table,
+                    peers.ok_or(Error::Queue(queue_owner::Error::Identity))?,
+                    binding,
+                    operation,
+                    consumer,
+                )
+                .map_err(Error::Queue)
+        })
+    }
+
+    #[inline(never)]
+    pub(crate) fn release<A: DerefMut<Target = [Slot]>>(
+        &mut self,
+        classes: &mut Owner,
+        authority: &Authority<A>,
+        operation: Operation,
+        assignment: dynamic_owner::Assignment,
+    ) -> Result<()> {
+        self.check_classes(classes)?;
+        self.peers.with_peers(|peers| {
+            self.table
+                .release(
+                    authority,
+                    &mut classes.table,
+                    peers.ok_or(Error::Queue(queue_owner::Error::Identity))?,
+                    operation,
+                    assignment,
+                )
+                .map_err(Error::Queue)
+        })
+    }
+
+    fn select<A: DerefMut<Target = [Slot]>>(
+        &self,
+        authority: &Authority<A>,
+        assignment: dynamic_owner::Assignment,
+        metadata: wireless_ath12k::tx_bank::Packet,
+    ) -> Result<dynamic_owner::Selection> {
+        let selection = self.peers.with_peers(|peers| {
+            self.table
+                .select(
+                    authority,
+                    peers.ok_or(Error::Queue(queue_owner::Error::Identity))?,
+                    assignment,
+                )
+                .map_err(Error::Queue)
+        })?;
+        if metadata.tid != selection.tid().get() {
+            return Err(Error::Queue(queue_owner::Error::Identity));
+        }
+        Ok(selection)
+    }
+
+    #[inline(never)]
+    pub(crate) fn prepare<'a, P, A>(
+        &self,
+        runtime: &'a Runtime<'_, P>,
+        authority: &Authority<A>,
+        assignment: dynamic_owner::Assignment,
+        target: transport::VifTarget,
+        input: &mut Option<super::super::tx_skb::Skb>,
+        context: P::Metadata,
+        metadata: wireless_ath12k::tx_bank::Packet,
+    ) -> Result<DynamicPacket<super::super::tx_skb::Prepared<'a, P::Metadata>>>
+    where
+        P: htc::Protocol,
+        A: DerefMut<Target = [Slot]>,
+    {
+        self.check_runtime(runtime)?;
+        let selection = self.select(authority, assignment, metadata)?;
+        let (_, link, _) = selection.route();
+        let route = runtime
+            .controller
+            .tx_route(target, link)
+            .map_err(Error::Kernel)?;
+        let packet = runtime
+            .radio
+            .prepare(input, context, route, metadata, Some(selection))
+            .map_err(Error::Kernel)?;
+        Ok(ServicePacket { selection, packet })
+    }
+
+    #[inline(never)]
+    pub(crate) fn submit<P, A>(
+        &mut self,
+        runtime: &Runtime<'_, P>,
+        authority: &Authority<A>,
+        ring: u8,
+        prepared: &mut DynamicPacket<super::super::tx_skb::Prepared<'_, P::Metadata>>,
+        account: impl FnOnce(
+            super::super::tx_skb::Charge<P::Metadata>,
+            wireless_ath12k::cookie_pool::Identity,
+            dynamic_owner::TxReceipt,
+        ),
+    ) -> Result<wireless_ath12k::cookie_pool::Identity>
+    where
+        P: htc::Protocol,
+        A: DerefMut<Target = [Slot]>,
+    {
+        self.check_runtime(runtime)?;
+        runtime
+            .controller
+            .with_tx_route(prepared.packet.route(), |peers| {
+                let publication = self
+                    .table
+                    .authorize_tx(authority, peers, prepared.selection)
+                    .map_err(|_| EBUSY)?;
+                runtime
+                    .radio
+                    .submit(ring, &mut prepared.packet, |charge, identity| {
+                        account(charge, identity, publication.commit())
+                    })
+            })
+            .map_err(Error::Kernel)
+    }
+
+    #[inline(never)]
+    pub(crate) fn prepare_tso<'a, P, A>(
+        &self,
+        runtime: &'a Runtime<'_, P>,
+        authority: &Authority<A>,
+        assignment: dynamic_owner::Assignment,
+        target: transport::VifTarget,
+        input: &mut Option<super::super::tx_skb::Skb>,
+        context: P::Metadata,
+        metadata: wireless_ath12k::tx_bank::Packet,
+    ) -> Result<DynamicPacket<super::super::tx_skb::PreparedTso<'a, P::Metadata>>>
+    where
+        P: htc::Protocol,
+        A: DerefMut<Target = [Slot]>,
+    {
+        self.check_runtime(runtime)?;
+        let selection = self.select(authority, assignment, metadata)?;
+        let (_, link, _) = selection.route();
+        let route = runtime
+            .controller
+            .tx_route(target, link)
+            .map_err(Error::Kernel)?;
+        let packet = runtime
+            .radio
+            .prepare_tso(input, context, route, metadata, Some(selection))
+            .map_err(Error::Kernel)?;
+        Ok(ServicePacket { selection, packet })
+    }
+
+    #[inline(never)]
+    pub(crate) fn submit_tso<P, A>(
+        &mut self,
+        runtime: &Runtime<'_, P>,
+        authority: &Authority<A>,
+        ring: u8,
+        prepared: &mut DynamicPacket<super::super::tx_skb::PreparedTso<'_, P::Metadata>>,
+        account: impl FnOnce(
+            super::super::tx_skb::Charge<P::Metadata>,
+            &[wireless_ath12k::tx_owner::Submission<super::super::tx_skb::Owner<P::Metadata>>],
+            dynamic_owner::TxReceipt,
+        ),
+    ) -> Result<u32>
+    where
+        P: htc::Protocol,
+        A: DerefMut<Target = [Slot]>,
+    {
+        self.check_runtime(runtime)?;
+        runtime
+            .controller
+            .with_tx_route(prepared.packet.route(), |peers| {
+                let publication = self
+                    .table
+                    .authorize_tx(authority, peers, prepared.selection)
+                    .map_err(|_| EBUSY)?;
+                runtime
+                    .radio
+                    .submit_tso(ring, &mut prepared.packet, |charge, segments| {
+                        account(charge, segments, publication.commit())
+                    })
+            })
+            .map_err(Error::Kernel)
+    }
+
+    pub(crate) fn retire_tx(
+        &mut self,
+        receipt: dynamic_owner::TxReceipt,
+    ) -> core::result::Result<(), dynamic_owner::TxRetirementError> {
+        self.table.retire_tx(receipt)
+    }
+
+    pub(crate) fn close(&mut self) {
+        self.table.close();
+    }
+
+    pub(crate) fn retire_fenced(&mut self, proof: &DevicesDrained<'_>) -> Result<()> {
+        self.table.retire_fenced(proof).map_err(Error::Queue)
     }
 }

@@ -228,6 +228,15 @@ pub enum Event {
         /// Transmit pipe to poll for HTC delivery.
         poll_tx_pipe: Option<u8>,
     },
+    /// Dynamic queue geometry recorded under the original peer lock.
+    SawfDynamic {
+        /// Original mapped peer incarnation.
+        link: crate::peer::LinkId,
+        /// Original physical queue geometry, not a class assignment.
+        mapping: crate::sawf::DynamicMap,
+        /// Transmit pipe to poll for HTC delivery.
+        poll_tx_pipe: Option<u8>,
+    },
     /// Raw HTT payload extent within the returned packet.
     RawHtt(Extent),
     /// Frame consumed without further protocol dispatch.
@@ -249,11 +258,7 @@ impl Event {
                 notice,
                 payload,
                 poll_tx_pipe,
-            } => Self::Regulatory {
-                notice,
-                payload: Self::htc_payload_extent(payload),
-                poll_tx_pipe,
-            },
+            } => Self::regulatory_event(notice, payload, poll_tx_pipe),
             Inbound::Echo {
                 receipt,
                 poll_tx_pipe,
@@ -324,13 +329,49 @@ impl Event {
             Inbound::SawfQueue {
                 observation,
                 poll_tx_pipe,
-            } => Self::SawfQueue {
-                observation,
+            } => Self::sawf_queue_event(observation, poll_tx_pipe),
+            Inbound::SawfDynamic {
+                link,
+                mapping,
                 poll_tx_pipe,
-            },
+            } => Self::sawf_dynamic_event(link, mapping, poll_tx_pipe),
             Inbound::RawHtt(payload) => Self::RawHtt(Extent::new(0, payload.len())),
             Inbound::Control(control) => Self::from_control(control),
             Inbound::Discard => Self::Discard,
+        }
+    }
+
+    const fn regulatory_event(
+        notice: wmi_regulatory::Notice,
+        payload: &[u8],
+        poll_tx_pipe: u8,
+    ) -> Self {
+        Self::Regulatory {
+            notice,
+            payload: Self::htc_payload_extent(payload),
+            poll_tx_pipe,
+        }
+    }
+
+    const fn sawf_queue_event(
+        observation: crate::sawf::queue_owner::Observation,
+        poll_tx_pipe: Option<u8>,
+    ) -> Self {
+        Self::SawfQueue {
+            observation,
+            poll_tx_pipe,
+        }
+    }
+
+    const fn sawf_dynamic_event(
+        link: crate::peer::LinkId,
+        mapping: crate::sawf::DynamicMap,
+        poll_tx_pipe: Option<u8>,
+    ) -> Self {
+        Self::SawfDynamic {
+            link,
+            mapping,
+            poll_tx_pipe,
         }
     }
 

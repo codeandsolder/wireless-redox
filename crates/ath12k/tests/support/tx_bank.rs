@@ -84,6 +84,10 @@ impl tx_bank::Io for Mmio {
     }
 }
 
+pub(super) fn initialize(plan: &Plan) -> Result<Table, String> {
+    check(Table::initialize(plan, &mut Mmio::new(plan.boot())))
+}
+
 fn plan(chip: Chip) -> Result<Plan, String> {
     wmi_fixture::profile_plan_with_pdev(
         PIPE.boot,

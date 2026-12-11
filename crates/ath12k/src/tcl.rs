@@ -195,9 +195,9 @@ pub struct Classification {
 /// Explicit flow-classification override.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FlowOverride {
-    /// Hardware flow pair selector.
+    /// Hardware flow pair selector (also SAWF host queue bits 4..5).
     pub pair: u8,
-    /// Whether the flow is UDP.
+    /// Flow UDP flag (also SAWF host queue bit 3).
     pub udp: bool,
 }
 

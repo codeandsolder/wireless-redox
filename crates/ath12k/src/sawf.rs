@@ -7,6 +7,7 @@
 //! The existing transport and peer owners serialize these operations.
 
 pub mod class_owner;
+pub mod dynamic_owner;
 pub mod peer_owner;
 pub mod queue_owner;
 
@@ -651,6 +652,21 @@ impl DynamicMap {
         })
     }
 
+    /// Firmware peer selector, not a peer incarnation.
+    #[must_use = "correlate within the original producer and peer lifecycle"]
+    pub const fn peer(self) -> u16 {
+        self.peer
+    }
+
+    /// Compact physical queue geometry, without host class ownership.
+    #[must_use = "retain the original firmware queue type and remapped TID"]
+    pub const fn geometry(self) -> DynamicGeometry {
+        DynamicGeometry {
+            queue_type: self.queue_type,
+            mapped_tid: self.mapped_tid,
+        }
+    }
+
     /// Bind an observation to its original live peer and shared flow.
     ///
     /// The original association owner must have established the selected
@@ -678,5 +694,91 @@ impl DynamicMap {
             return Err(Error::Identity);
         }
         Ok(self)
+    }
+}
+
+/// Firmware-observed physical queue geometry. A separate host allocation
+/// associates this slot with an actual class and shared policy ticket.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DynamicGeometry {
+    /// Queue type in the firmware notification.
+    pub queue_type: u8,
+    /// Firmware queue TID, distinct from the descriptor host selector.
+    pub mapped_tid: Tid,
+}
+
+/// Compact per-link mapping inventory. Zero is unknown, 255 is a conflicting
+/// unsequenced observation. A slot never becomes valid again within this
+/// original peer incarnation after a conflict.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DynamicQueues {
+    layout: Option<(QueueLayout, dynamic_owner::TidRouting)>,
+    entries: [u8; 16],
+}
+
+impl DynamicQueues {
+    pub(crate) const EMPTY: Self = Self {
+        layout: None,
+        entries: [0; 16],
+    };
+
+    pub(crate) fn record(
+        &mut self,
+        profile: dynamic_owner::Profile,
+        mapping: DynamicMap,
+    ) -> Result<(), Error> {
+        let layout = (profile.layout, profile.tid_routing);
+        if self.layout.is_some_and(|actual| actual != layout) {
+            return Err(Error::Identity);
+        }
+        let index = mapping.host_queue.checked_sub(16).ok_or(Error::Field)?;
+        let slot = self
+            .entries
+            .get_mut(usize::from(index))
+            .ok_or(Error::Field)?;
+        let encoded = 1 + mapping.mapped_tid.get() + (mapping.queue_type - 2) * 8;
+        if *slot != 0 && *slot != encoded {
+            *slot = u8::MAX;
+            return Err(Error::Report);
+        }
+        self.layout = Some(layout);
+        *slot = encoded;
+        Ok(())
+    }
+
+    pub(crate) fn get(
+        &self,
+        profile: dynamic_owner::Profile,
+        host_queue: u8,
+    ) -> Option<DynamicGeometry> {
+        if self.layout != Some((profile.layout, profile.tid_routing)) {
+            return None;
+        }
+        let index = usize::from(host_queue.checked_sub(16)?);
+        let encoded = self.entries.get(index)?.checked_sub(1)?;
+        if encoded >= 16 {
+            return None;
+        }
+        Some(DynamicGeometry {
+            queue_type: 2 + encoded / 8,
+            mapped_tid: Tid::new(encoded % 8)?,
+        })
+    }
+}
+
+/// Independent physical queue dependencies on the original peer. Default
+/// programming and dynamic host allocation can coexist on distinct flows.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum QueueKind {
+    Default,
+    Dynamic,
+}
+
+impl QueueKind {
+    pub(crate) const fn bit(self) -> u8 {
+        match self {
+            Self::Default => 1,
+            Self::Dynamic => 2,
+        }
     }
 }

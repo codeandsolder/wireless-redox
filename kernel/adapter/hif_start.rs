@@ -702,7 +702,7 @@ impl<P: htc::Protocol> Runtime<'_, P> {
         packet: wireless_ath12k::tx_bank::Packet,
     ) -> Result<super::tx_skb::Prepared<'_, P::Metadata>> {
         let route = self.controller.tx_route(target, link)?;
-        self.radio.prepare(input, context, route, packet)
+        self.radio.prepare(input, context, route, packet, None)
     }
 
     /// The caller revalidates and arms its actual shared MAC publication
@@ -728,7 +728,7 @@ impl<P: htc::Protocol> Runtime<'_, P> {
         packet: wireless_ath12k::tx_bank::Packet,
     ) -> Result<super::tx_skb::PreparedTso<'_, P::Metadata>> {
         let route = self.controller.tx_route(target, link)?;
-        self.radio.prepare_tso(input, context, route, packet)
+        self.radio.prepare_tso(input, context, route, packet, None)
     }
 
     /// Publish all original TSO segments under the same VDEV and shared
