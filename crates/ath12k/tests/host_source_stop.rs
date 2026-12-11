@@ -12,7 +12,7 @@ use wireless_ath12k::{
     wmi_init::MemoryProfile,
 };
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "reuse the complete startup fixture for focused host-source stop behavior")]
 #[path = "support/wmi_init.rs"]
 mod wmi_fixture;
 
