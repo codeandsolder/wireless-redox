@@ -1032,3 +1032,5 @@ capture test now uses the explicit original buffer timestamp, not a
 completion timestamp. Final focused hosted suite on 13fdf270:
 225 passed in seven binaries. Exact strict and ARM64 rebuild receipts
 are retained with the worker logs; no physical acceptance follows.
+Exact post-PPDU ARM64 check passed 2679 frames, ath12k 903 max
+1952 B, adapter 1319 max 2032 B, mac80211 457 max 1744 B.
