@@ -22,7 +22,7 @@ impl Witness {
     fn next(boot: BootIdentity, serial: &AtomicU64) -> Option<Self> {
         // Only the ordered delivery worker writes this counter. Refuse
         // wrap rather than allowing a repeated evidence identity.
-        match serial.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1)) {
+        match serial.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1)) {
             Ok(previous) => Some(Self {
                 boot,
                 serial: previous + 1,
