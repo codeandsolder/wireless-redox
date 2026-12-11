@@ -1099,6 +1099,7 @@ fn diagnostic_boundary_epoch_clock_timeout_and_malformed_envelope() -> Result<()
                 generation: NonZeroU64::MIN.saturating_add(1),
                 ..EPOCH
             })
+            .as_ref()
             .boundary(),
             1 => Sequencer::new(
                 EPOCH,
