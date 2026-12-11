@@ -6468,6 +6468,64 @@ fn reject_mixed_sawf_batch(
 }
 
 #[test]
+fn wsi_and_sawf_reject_each_others_original_publication_authority() -> Result<(), String> {
+    use wireless_ath12k::sawf;
+    with_peer_registry(|peers| {
+        let (transport, endpoint) = runtime_with_wsi()?;
+        let (mut transport, endpoint) = program_vdev_runtime(transport, endpoint)?;
+        let binding = sawf_associated_binding(&mut transport, peers, endpoint)?;
+        let (policy, install) = sawf_fixture::admit(binding)?;
+        let entry = sawf_fixture::entry(&policy, install)?;
+        let mut classes = sawf_fixture::class_table(NonZeroU64::MIN, PIPE.boot)?;
+        let consumer = check(classes.attach(peers, binding, entry, sawf::Extras::default()))?;
+        let class_frame = check(transport.prepare_sawf_class(&mut classes, consumer.class()))?
+            .ok_or("class frame")?;
+        let class_ticket = class_frame.ticket();
+
+        let mut owner = wsi_owner(&transport, NonZeroU64::MIN)?;
+        check(owner.observe(NonZeroU64::MIN, peers, &[]))?;
+        let frame = check(transport.prepare_wsi_load(&mut owner))?.ok_or("WSI frame")?;
+        let ticket = frame.ticket();
+        let radio = ticket.radio;
+        let before = (transport.available(endpoint), transport.reserved(endpoint));
+
+        let mut nested_called = false;
+        check(
+            transport.publish_wsi_load(&mut owner, peers, &[], ticket, |transport, _| {
+                assert_eq!(
+                    transport.publish_sawf_class(&mut classes, class_ticket, |_| {
+                        nested_called = true;
+                    }),
+                    Err(transport::Error::InvalidReservation)
+                );
+            }),
+        )?;
+        check(
+            transport.publish_sawf_class(&mut classes, class_ticket, |transport| {
+                assert_eq!(
+                    transport.publish_wsi_load(&mut owner, peers, &[], ticket, |_, _| {
+                        nested_called = true;
+                    }),
+                    Err(transport::Error::InvalidReservation)
+                );
+            }),
+        )?;
+        assert!(!nested_called);
+        assert_eq!(
+            (transport.available(endpoint), transport.reserved(endpoint)),
+            before
+        );
+        assert_eq!(owner.submitted(radio), None);
+        assert_eq!(classes.submitted(consumer), Ok(false));
+
+        check(transport.cancel_wsi_load(&mut owner, frame.into_reservation()))?;
+        check(transport.cancel_sawf_class(&mut classes, class_frame.into_reservation()))?;
+        assert_eq!(transport.reserved(endpoint), 0);
+        Ok(())
+    })
+}
+
+#[test]
 fn sawf_class_transport_preserves_credits_and_class_owner_until_real_doorbell() -> Result<(), String>
 {
     use wireless_ath12k::sawf::{self, class_owner};
