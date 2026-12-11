@@ -834,6 +834,18 @@ impl<P: htc::Protocol> Owner<P> {
         let boot = resources.boot();
         let storage = KBox::new(Storage::allocate(bound, boot)?, GFP_KERNEL)?;
         let controller = htc::Controller::new(boot, device, peers, group_admission, protocol)?;
+        Self::from_prepared(resources, storage, controller, wait_ms)
+    }
+
+    // Separate allocation of the pinned startup owner from the CE
+    // inventory and controller. Move only the allocated state pointer.
+    #[inline(never)]
+    fn from_prepared(
+        resources: &platform_resources::Owner,
+        storage: KBox<Storage>,
+        controller: htc::Controller<P>,
+        wait_ms: NonZeroU32,
+    ) -> Result<Self> {
         // Initialize the large startup state directly in its final heap
         // allocation. The mutex initializer then moves only a box pointer,
         // never the entire state (including optional runtime owners) through

@@ -855,6 +855,77 @@ mod dialog_publication {
     }
 
     #[test]
+    fn twt_dialog_scope_preserves_exact_reservation_across_rejected_submissions() -> Test {
+        with_peer_registry(|peers| {
+            let mut f = Fixture::new(peers)?;
+            let submission = f.setup(peers, 0, 1)?;
+            let (ticket, [dialog]) = f.prepare(peers, &submission)?;
+            let echo = super::super::vdev_packet(check(f.transport.prepare_echo())?, 42)?;
+            let mut batch = [dialog, echo];
+            let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+            let mut tx = check(Tx::new(&mut Some((
+                initialize(HTC_PIPE)?.tx.ok_or("source")?,
+                Backend::default(),
+                &mut slots,
+            ))))?;
+            let reserved = f.transport.reserved(f.endpoint);
+            let rejected = Err(IoError::Owner(wireless_ath12k::ce_owner::Error::Transport(
+                Error::InvalidReservation,
+            )));
+            check(f.transport.publish_twt_dialog(
+                &mut f.dialogs,
+                &f.authority,
+                peers,
+                ticket,
+                |transport, peers| -> Test {
+                    assert_eq!(
+                        tx.submit_htc(HTC_PIPE, transport, &mut batch[1..], Some(peers)),
+                        rejected,
+                    );
+                    let mut dialog = batch[0].take().ok_or("dialog retained")?;
+                    let error = transport
+                        .cancel(dialog.reservation, Some(peers))
+                        .err()
+                        .ok_or("armed cancellation accepted")?;
+                    assert_eq!(error.reason, Error::InvalidReservation);
+                    dialog.reservation = error.reservation;
+                    batch[0] = Some(dialog);
+                    for _ in 0..2 {
+                        assert_eq!(
+                            tx.submit_htc(HTC_PIPE, transport, &mut batch, Some(peers)),
+                            rejected,
+                        );
+                        assert_eq!(transport.reserved(f.endpoint), reserved);
+                        batch.swap(0, 1);
+                    }
+                    Ok(())
+                },
+            ))??;
+            let echo = batch[1].take().ok_or("echo retained")?;
+            check(f.transport.cancel(echo.reservation, Some(peers)))?;
+            assert_eq!(
+                check(check(f.transport.publish_twt_dialog(
+                    &mut f.dialogs,
+                    &f.authority,
+                    peers,
+                    ticket,
+                    |transport, peers| tx.submit_htc(
+                        HTC_PIPE,
+                        transport,
+                        &mut batch[..1],
+                        Some(peers)
+                    ),
+                ))?)?,
+                1
+            );
+            assert_eq!(f.transport.reserved(f.endpoint), 0);
+            let observed = f.observe(submission.dialog(), 0x3e003, 0x2dd, &[0])?;
+            assert_eq!(f.dialogs.candidate(observed), Some(submission.ticket()));
+            Ok(())
+        })
+    }
+
+    #[test]
     fn twt_dialog_publication_rechecks_authority_and_returns_unpublished_credits() -> Test {
         with_peer_registry(|peers| {
             let mut f = Fixture::new(peers)?;

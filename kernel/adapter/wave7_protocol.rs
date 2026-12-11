@@ -105,7 +105,8 @@ impl htc::Protocol for Protocol {
         Ok(self.clone())
     }
 
-    fn receive(&self, boot: BootIdentity, event: htc_ingress::Event, _packet: CpuPacket) {
+    fn receive(&self, boot: BootIdentity, delivery: htc_ingress::Delivery<CpuPacket>) {
+        let event = delivery.event();
         use htc_ingress::Event;
         if boot != self.0.boot() {
             self.0.halt();
@@ -138,6 +139,11 @@ impl htc::Protocol for Protocol {
             | Event::ManagementTx { .. }
             | Event::Twt { .. }
             | Event::PeerLinkObservation { .. }
+            | Event::BroadcastTtlm { .. }
+            | Event::LinkQueryReport { .. }
+            | Event::ApRemovalCountdown { .. }
+            | Event::ClockSnapshot { .. }
+            | Event::MloOffset { .. }
             | Event::UlOfdma { .. }
             | Event::BeaconStatus { .. }
             | Event::Vdev { .. }
