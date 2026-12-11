@@ -634,3 +634,194 @@ fn publication_witness_is_movable_and_only_full_group_fence_retires_it() -> Resu
     }
     Ok(())
 }
+
+#[test]
+fn optional_ppe_pools_preserve_tcl_and_reserve_disjoint_group_rx_namespace() -> Result<(), String> {
+    use core::num::NonZeroU16;
+    use wireless_ath12k::cookie_hw::PpeReservation;
+
+    // Vary the physical order, memory profiles, and which original devices
+    // require PPE. A smaller ordinary TX prefix can become the largest
+    // combined prefix. Unreserved devices must not acquire extra pages.
+    for a in PROFILES {
+        for b in PROFILES {
+            for c in PROFILES {
+                let members = [member(0, a), member(1, b), member(2, c)];
+                let extra = [17u16, 160, 1];
+                for mask in 0..8 {
+                    let reservations = members
+                        .iter()
+                        .zip(extra)
+                        .enumerate()
+                        .rev()
+                        .filter(|(index, _)| mask & (1 << index) != 0)
+                        .map(|(_, (member, pages))| {
+                            Ok(PpeReservation {
+                                boot: member.boot,
+                                pages: NonZeroU16::new(pages).ok_or("pages")?,
+                            })
+                        })
+                        .collect::<Result<Vec<_>, String>>()?;
+                    let group = checked(GroupLayout::with_ppe(&members, &reservations))?;
+                    let mut first_rx = members
+                        .iter()
+                        .zip(extra)
+                        .enumerate()
+                        .map(|(index, (member, pages))| {
+                            counts(member.profile).0
+                                + if mask & (1 << index) != 0 { pages } else { 0 }
+                        })
+                        .max()
+                        .ok_or("members")?;
+                    for (index, (layout, member)) in group.members().zip(members).enumerate() {
+                        let (ordinary, rx) = counts(member.profile);
+                        let ppe = if mask & (1 << index) != 0 {
+                            extra[index]
+                        } else {
+                            0
+                        };
+                        assert_eq!(layout.tx_pages(), ordinary + ppe);
+                        assert_eq!(layout.pages(), ordinary + ppe + rx);
+                        assert_eq!(layout.ppe_tx.is_some(), ppe != 0);
+                        for local in 0..layout.pages() {
+                            let slot = layout.ppt_slot(local).ok_or("slot")?;
+                            let cookie = checked(Cookie::new(slot, 511))?;
+                            if local < ordinary {
+                                assert_eq!(slot, local);
+                                assert_eq!(
+                                    checked(layout.tx.pool(cookie))?,
+                                    local / (ordinary / 4)
+                                );
+                                assert!(!layout.is_ppe_tx(local));
+                            } else if local < ordinary + ppe {
+                                assert_eq!(slot, local);
+                                assert!(layout.is_ppe_tx(local));
+                                assert!(layout.tx.pool(cookie).is_err());
+                                assert_eq!(checked(layout.ppe_tx.ok_or("PPE")?.pool(cookie))?, 0);
+                            } else {
+                                assert_eq!(slot, first_rx + local - ordinary - ppe);
+                                assert!(layout.is_rx(local));
+                                assert!(!layout.is_ppe_tx(local));
+                                assert!(layout.tx.pool(cookie).is_err());
+                            }
+                            assert_eq!(layout.rx.pool(cookie).is_ok(), layout.is_rx(local));
+                            assert_eq!(
+                                layout.ppe_tx.is_some_and(|pool| pool.pool(cookie).is_ok()),
+                                layout.is_ppe_tx(local)
+                            );
+                        }
+                        assert!(!layout.is_ppe_tx(layout.pages()));
+                        first_rx += rx;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn ppe_reservations_reject_foreign_duplicate_or_oversized_inventory() -> Result<(), String> {
+    use core::num::NonZeroU16;
+    use wireless_ath12k::cookie_hw::PpeReservation;
+    let members = [
+        member(0, MemoryProfile::Default),
+        member(1, MemoryProfile::Low256),
+    ];
+    let request = PpeReservation {
+        boot: members[0].boot,
+        pages: NonZeroU16::MIN,
+    };
+    assert_eq!(
+        GroupLayout::with_ppe(&members, &[request, request]).err(),
+        Some(Error::Layout)
+    );
+    let stale = PpeReservation {
+        boot: BootIdentity {
+            generation: request.boot.generation.saturating_add(1),
+            ..request.boot
+        },
+        ..request
+    };
+    assert_eq!(
+        GroupLayout::with_ppe(&members, &[stale]).err(),
+        Some(Error::WrongBoot)
+    );
+    // 256 ordinary pages + 24/12 RX pages + 732 PPE pages exactly
+    // fill the actual 1024-entry native PPT, not the 2048 wire field.
+    let max = NonZeroU16::new(732).ok_or("capacity")?;
+    let request = PpeReservation {
+        pages: max,
+        ..request
+    };
+    let group = checked(GroupLayout::with_ppe(&members, &[request]))?;
+    let last = group.members().last().ok_or("last member")?;
+    assert_eq!(last.ppt_slot(last.pages() - 1), Some(PPT_ENTRIES - 1));
+    for pages in [max.saturating_add(1), NonZeroU16::MAX] {
+        assert_eq!(
+            GroupLayout::with_ppe(&members, &[PpeReservation { pages, ..request }]).err(),
+            Some(Error::Layout)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn ppe_pages_are_local_and_programmed_before_any_rx_or_tx_producer() -> Result<(), String> {
+    use core::num::NonZeroU16;
+    use wireless_ath12k::cookie_hw::PpeReservation;
+    let members = [
+        member(0, MemoryProfile::Default),
+        member(1, MemoryProfile::Low256),
+    ];
+    let group = checked(GroupLayout::with_ppe(
+        &members,
+        &[PpeReservation {
+            boot: members[1].boot,
+            pages: NonZeroU16::new(160).ok_or("pages")?,
+        }],
+    ))?;
+    let ppe = group.members().nth(1).ok_or("PPE member")?;
+    let index = checked(ppe.ppe_tx.ok_or("PPE pool")?.first_page(0))?;
+    let mut io = AcquireIo::default();
+    let owner = checked(group.allocate_page(ppe.boot, index, &mut io))?;
+    assert_eq!(owner.metadata().local.region().address(), 8192);
+    assert_eq!(owner.metadata().partners, [None; 3]);
+    drop(owner);
+    assert_eq!(
+        *io.trace.borrow(),
+        [
+            Acquisition::Fill,
+            Acquisition::Map(1),
+            Acquisition::Unmap(1),
+            Acquisition::Free,
+        ]
+    );
+
+    let pages = group
+        .members()
+        .enumerate()
+        .map(|(index, layout)| pages(layout, index, 2))
+        .collect::<Result<Vec<_>, _>>()?;
+    let tables = tables(&group, &pages)?;
+    let mut trace = Trace::default();
+    let programmed = checked(checked(Tables::new(&group, &tables))?.program(&mut trace))?;
+    assert_eq!(trace.events, expected(&tables)?);
+    let reserved = checked(programmed.member(tables[1].cmem, ppe.profile))?;
+    assert_eq!(reserved.ppe_tx, ppe.ppe_tx);
+    assert!(
+        checked(programmed.member(tables[0].cmem, members[0].profile))?
+            .ppe_tx
+            .is_none()
+    );
+    // Last PPE page is beyond the partner's ordinary TX prefix and
+    // cannot appear in its PPT. Both devices see the common RX ranges.
+    let slot = ppe.tx_pages() - 1;
+    let foreign_word = Event::Ppt(
+        members[0].boot,
+        tables[0].cmem.base() + u32::from(slot) * 4,
+        0,
+    );
+    assert!(trace.events.contains(&foreign_word));
+    Ok(())
+}

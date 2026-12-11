@@ -10,6 +10,71 @@ const __LOG_PREFIX: &[u8] = b"wireless_redox_probe\0";
 #[path = "../adapter/ce.rs"]
 mod ce;
 
+// Instantiate the real PPE runtime, including issuance and group handback.
+mod ppe_codegen {
+    use super::{
+        ce,
+        datapath_group::Group,
+        page_pool::ppe_provider::runtime::{Config, Node, Poll, Runtime, Service},
+    };
+    use core::num::{NonZeroU64, NonZeroUsize};
+    use kernel::{
+        device::{Bound, Device},
+        prelude::*,
+    };
+    use wireless_ath12k::{
+        dp_service::Pending,
+        platform_lifecycle::{GroupDrained, Quiesced},
+        ppe_direct_switch::{
+            AstProgress, AstSelection, AstTicket, Port, Profile, peer_route::RoutePort,
+        },
+        transport::{BootIdentity, VifTarget},
+    };
+
+    #[used]
+    static ISSUE: fn(&mut Group, BootIdentity, NonZeroU64) -> Result<KBox<Node>> = Node::issue;
+    #[used]
+    static PREPARE: fn(&mut Node, &Device<Bound>, &mut ce::UmacBindings<'_>, Config) -> Result =
+        Node::prepare;
+    #[used]
+    static SEAL: fn(&mut Node, &mut Group, &Quiesced) -> Result = Node::seal_group;
+    #[used]
+    static RETURN: fn(
+        &mut Node,
+        &mut Group,
+        Option<&mut Service<'_>>,
+        &GroupDrained<'_>,
+    ) -> Result = Node::return_group;
+    #[used]
+    static PRIME: fn(&mut Runtime) -> Result<Pending> = Runtime::prime;
+    #[used]
+    static START: fn(&mut Runtime, &mut Service<'_>) -> Result = Runtime::start;
+    #[used]
+    static STOP: fn(&mut Runtime, &mut Service<'_>) -> Result = Runtime::stop;
+    #[used]
+    static FENCE: fn(&mut Runtime, &mut Service<'_>) -> Result<bool> = Runtime::poll_fence;
+    #[used]
+    static ATTACH: fn(&mut Runtime, &mut Service<'_>, VifTarget, Profile) -> Result<Port> =
+        Runtime::attach;
+    #[used]
+    static ROUTE_PORT: for<'a> fn(&'a Runtime, Port) -> Result<RoutePort<'a>> = Runtime::route_port;
+    #[used]
+    static AST_SELECTION: fn(&Runtime, Port) -> Option<AstSelection> = Runtime::ast_selection;
+    #[used]
+    static BEGIN_AST: fn(&mut Runtime, &mut Service<'_>, Port, AstSelection) -> Result<AstTicket> =
+        Runtime::begin_ast;
+    #[used]
+    static POLL_AST: fn(&mut Runtime, &mut Service<'_>, AstTicket) -> Result<AstProgress> =
+        Runtime::poll_ast;
+    #[used]
+    static DETACH: fn(&mut Runtime, &mut Service<'_>, Port) -> Result = Runtime::detach;
+    #[used]
+    static POLL_DETACH: fn(&mut Runtime, &mut Service<'_>, Port) -> Result<bool> =
+        Runtime::poll_detach;
+    #[used]
+    static POLL: fn(&mut Runtime, &mut Service<'_>, NonZeroUsize) -> Result<Poll> = Runtime::poll;
+}
+
 // Instantiate the native passive PMLO receive and allocation paths.
 mod pmlo_codegen {
     use super::{ath12k_production::pmlo_telemetry as native, streaming::CpuPacket};
@@ -1051,6 +1116,20 @@ mod startup_codegen {
         wireless_ath12k::smps_control::Authorization<'_>,
     ) -> core::result::Result<bool, htc::PublishError> = Controller::publish_smps;
 
+    #[used]
+    static PPE_ROUTE_PREPARE: fn(
+        &Controller,
+        wireless_ath12k::ppe_direct_switch::peer_route::RoutePort<'_>,
+        wireless_ath12k::peer::LinkId,
+        wireless_ath12k::ppe_direct_switch::peer_route::RouteParameters,
+    ) -> core::result::Result<htc::Pending, htc::PrepareError> = Controller::prepare_ppe_route;
+    #[used]
+    static PPE_ROUTE_PUBLISH: fn(
+        &Controller,
+        &super::service::Hif<Controller>,
+        &mut htc::Pending,
+        wireless_ath12k::ppe_direct_switch::peer_route::RoutePort<'_>,
+    ) -> core::result::Result<bool, htc::PublishError> = Controller::publish_ppe_route;
     #[used]
     static PPDU_PREPARE: fn(
         &Controller,
