@@ -273,3 +273,32 @@ checks are required before publication. No physical feature admission.
 Final combined PPE ARM64 probe: actual compilation passed; 3261 measured
 frames (1571 adapter, 937 ath12k, 452 mac80211, 232 cfg80211, 69 ieee80211),
 maximum 2032 bytes. No oversize frame. Current main merges without conflicts.
+
+## 2026-12-11 — reconciliation with published TTLM, timing and dynamic link
+
+Job 268 conflicted with published #224 (006fc00c), #232 (10cd0fc9)
+and #237 (dd37da0c), all preserved by merge 585f6be4. One typed
+armed/committed publication scope covers the original PPE, peer
+priority, SMPS, TWT, SAWF and dynamic-link owners. Link authority
+retains its command, VDEV revision and group epoch in that same
+scope, and actual CE commit consumes it exactly once; there is no
+parallel publication gate. The original group-probe ingress stamp,
+broadcast TTLM owner, timing and PPDU notifications survive.
+SAWF HTT queue/dynamic reports apply credits once and retain the
+original typed observation; generic retirement cannot consume either
+SAWF or broadcast TTLM authority.
+
+Actual Linux 6.18.64 AArch64 adapter probe at 585f6be4 passed 3448
+stack frames (1613 adapter, 1073 ath12k, 461 mac80211, 232 cfg80211,
+69 ieee80211), max 2000/2048 bytes. c2f179d0 adds a reasoned
+line-count expectation to the single exhaustive typed ingress
+conversion, preserving code generation and exhaustive coverage.
+Strict all-target/all-feature Clippy including attribute-policy
+flags and 333 focused combined regressions passed. 4c18659d adds
+a behavioral cross-feature regression: original valid link query
+and SAWF class authority independently reserve, reject nested
+publication in both directions without invoking the nested callback
+or changing credits, then cancel their own original reservations.
+That test passed separately (334 total distinct tests). Physical
+capability, runtime queue layout and final firmware admission
+remain independent of these software receipts.
