@@ -50,7 +50,7 @@ static void dma_unmap_page(struct device *device, dma_addr_t address,
 	order[unmaps++] = (typeof(order[0])) { device, address };
 	device->mapped = false;
 }
-/* IMPLEMENTATION */
+#include "../../kernel/probe/rx_page_shared.inc"
 static void reset(dma_addr_t first, dma_addr_t second)
 {
 	assert(!wlan.mapped && !edma.mapped);
