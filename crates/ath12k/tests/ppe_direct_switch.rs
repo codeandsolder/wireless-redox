@@ -1188,8 +1188,7 @@ mod ast_updates {
             check(activate(&mut owner))?;
             let port = check(owner.attach(&mut (), VIF, PROFILE))?;
             let link = reserve_peer(registry, VIF, Some(HARDWARE), true)?;
-            let mut lane = station_lane(VIF)?;
-            let original = check(lane.tx_config())?;
+            let original = config(VIF)?;
             let peer = check(AstPeer::capture(registry, port, original, link))?;
             assert_eq!(peer.link(), link);
             assert!(peer.matches(registry, port, original));
@@ -1257,6 +1256,40 @@ mod ast_updates {
                 Some(&Step::Ast(port, Some(check(fresh.value())?)))
             );
             assert_eq!(owner.ast_selection(port), Some(AstSelection::Peer(fresh)));
+            let third = check(owner.begin_ast(&mut (), port, AstSelection::Clear))?;
+            assert_eq!(check(owner.poll_ast(&mut (), third))?, AstProgress::Applied);
+            assert_eq!(owner.ast_selection(port), Some(AstSelection::Clear));
+
+            let fourth = check(owner.begin_ast(&mut (), port, AstSelection::Peer(fresh)))?;
+            check(owner.detach(&mut (), port))?;
+            assert_eq!(
+                owner.poll_ast(&mut (), fourth),
+                Err(OperationError::Local(Error::Identity))
+            );
+            assert!(check(owner.poll_detach(&mut (), port))?);
+            assert_eq!(trace.borrow().events.last(), Some(&Step::Release(port)));
+            trace.borrow_mut().next = port.ppe_vp();
+            let reused = check(owner.attach(&mut (), VIF, PROFILE))?;
+            assert_ne!(reused, port);
+            assert_eq!(
+                owner.begin_ast(&mut (), reused, AstSelection::Peer(fresh)),
+                Err(OperationError::Local(Error::Identity))
+            );
+            assert_eq!(owner.ast_selection(reused), Some(AstSelection::Clear));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn committed_vdev_revision_and_bssid_qualify_ast() -> Result<(), String> {
+        with_registry(|registry| {
+            let (mut owner, _) = fixture(NonZeroU64::MIN)?;
+            check(activate(&mut owner))?;
+            let port = check(owner.attach(&mut (), VIF, PROFILE))?;
+            let link = reserve_peer(registry, VIF, Some(HARDWARE), true)?;
+            let mut lane = station_lane(VIF)?;
+            let original = check(lane.tx_config())?;
+            let fresh = check(AstPeer::capture(registry, port, original, link))?;
             // A committed VDEV revision changes independently of the peer.
             // Revalidate both before any hardware route publication.
             publish(
@@ -1290,26 +1323,6 @@ mod ast_updates {
                 Err(Error::Identity)
             );
 
-            let third = check(owner.begin_ast(&mut (), port, AstSelection::Clear))?;
-            assert_eq!(check(owner.poll_ast(&mut (), third))?, AstProgress::Applied);
-            assert_eq!(owner.ast_selection(port), Some(AstSelection::Clear));
-
-            let fourth = check(owner.begin_ast(&mut (), port, AstSelection::Peer(fresh)))?;
-            check(owner.detach(&mut (), port))?;
-            assert_eq!(
-                owner.poll_ast(&mut (), fourth),
-                Err(OperationError::Local(Error::Identity))
-            );
-            assert!(check(owner.poll_detach(&mut (), port))?);
-            assert_eq!(trace.borrow().events.last(), Some(&Step::Release(port)));
-            trace.borrow_mut().next = port.ppe_vp();
-            let reused = check(owner.attach(&mut (), VIF, PROFILE))?;
-            assert_ne!(reused, port);
-            assert_eq!(
-                owner.begin_ast(&mut (), reused, AstSelection::Peer(fresh)),
-                Err(OperationError::Local(Error::Identity))
-            );
-            assert_eq!(owner.ast_selection(reused), Some(AstSelection::Clear));
             Ok(())
         })
     }
