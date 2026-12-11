@@ -847,7 +847,7 @@ impl<P: htc::Protocol> Owner<P> {
         let boot = resources.boot();
         let storage = KBox::new(Storage::allocate(bound, boot)?, GFP_KERNEL)?;
         let controller = htc::Controller::new(boot, device, peers, group_admission, protocol)?;
-        Self::from_prepared(resources, storage, controller)
+        Self::from_prepared(resources, storage, controller, wait_ms)
     }
 
     // Keep allocation of the pinned startup owner separate from preparation
@@ -855,8 +855,9 @@ impl<P: htc::Protocol> Owner<P> {
     #[inline(never)]
     fn from_prepared(
         resources: &platform_resources::Owner,
-        storage: Storage,
+        storage: KBox<Storage>,
         controller: htc::Controller<P>,
+        wait_ms: NonZeroU32,
     ) -> Result<Self> {
         let state = State {
             storage,
