@@ -383,3 +383,47 @@ fn binary_export_snapshot_is_canonical_and_includes_tail_loss() -> Result<(), St
     );
     Ok(())
 }
+
+#[test]
+fn diagnostic_export_preserves_original_words_and_rejects_noncanonical_data() -> Result<(), String>
+{
+    let catalog = core::num::NonZeroU16::new(0x1001).ok_or("catalog")?;
+    let diagnostic =
+        FirmwareDiagnostic::new(catalog, 6655, 0x9d, 24, 0x00ff_ffff, &[1, 2, 3, u32::MAX])
+            .map_err(|e| format!("{e:?}"))?;
+    let record = Record {
+        stream: NonZeroU64::MIN,
+        sequence: NonZeroU64::MIN,
+        sample: sample(42, Event::FirmwareDiagnostic(diagnostic)),
+    };
+    let words = record.words();
+    assert_eq!(
+        &words[10..],
+        &[
+            0x1_0000_000d,
+            0x0418_009d_19ff_1001,
+            0x00ff_ffff,
+            0x0000_0002_0000_0001,
+            0xffff_ffff_0000_0003,
+            0
+        ]
+    );
+    assert_eq!(Record::from_words(words), Ok(record));
+    for (index, bad) in [(11, words[11] | (0x80_u64 << 56)), (12, 1 << 24), (15, 1)] {
+        let mut corrupted = words;
+        corrupted[index] = bad;
+        assert_eq!(Record::from_words(corrupted), Err(Error::Encoding));
+    }
+    let drop = Record {
+        sample: sample(
+            43,
+            Event::FirmwareDiagnosticBatch {
+                catalog,
+                dropped: u32::MAX,
+            },
+        ),
+        ..record
+    };
+    assert_eq!(Record::from_words(drop.words()), Ok(drop));
+    Ok(())
+}
