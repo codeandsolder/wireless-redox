@@ -47,9 +47,18 @@ fn addressed_whole_cache_command_preserves_original_queue_address() -> Result<()
     ];
     assert!(
         bytes
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .zip(expected)
-            .all(|(word, value)| word == value.to_le_bytes())
+            .all(|(word, value)| *word == value.to_le_bytes())
+    );
+    assert_eq!(
+        Command::FlushEntireCache {
+            address: Some(address)
+        }
+        .kind(),
+        Kind::FlushCache
     );
     for invalid in [0, address + 1, 1 << 40] {
         assert_eq!(
@@ -146,10 +155,6 @@ fn exact_wave7_command_descriptors() -> Result<(), Error> {
     assert_eq!(
         (Command::FlushEntireCache { address: None }).encode(header(1, false)?),
         Err(Error::StatusRequired)
-    );
-    assert_eq!(
-        (Command::FlushEntireCache { address: None }).kind(),
-        Kind::FlushCache
     );
     assert_eq!(
         Command::UnblockEntireCache.encode(header(1, false)?),
