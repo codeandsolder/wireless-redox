@@ -136,7 +136,9 @@ pub struct Rate {
     pub ofdma: bool,
     /// Reported OFDMA tone count.
     pub tones: u16,
-    /// Hardware TSF value.
+    /// Low 32 bits of the PPDU transmission TSF. HWSCH configuration
+    /// selects capture at PPDU start or finish; this field alone does
+    /// not identify the reference point.
     pub tsf: u32,
 }
 
@@ -157,8 +159,9 @@ pub struct TqmStatus {
     pub last_msdu: bool,
     /// Raw notification field.
     pub notification: u8,
-    /// Raw completion timestamp field.
-    pub timestamp: u32,
+    /// Original 19-bit `TX_MSDU_DETAILS` buffer timestamp carried by WBM.
+    /// UMCMN selects the resolution. This is not a completion-time sample.
+    pub buffer_timestamp: u32,
     /// Hardware peer identifier.
     pub peer: u16,
     /// Traffic identifier.
@@ -268,7 +271,7 @@ impl Completion {
             first_msdu: info2 & (1 << 8) != 0,
             last_msdu: info2 & (1 << 9) != 0,
             notification: ((info2 >> 10) & 7) as u8,
-            timestamp: info2 >> 13,
+            buffer_timestamp: info2 >> 13,
             peer: (self.words[7] & 0xffff) as u16,
             tid: ((self.words[7] >> 16) & 15) as u8,
             rate: if rate & 1 == 0 {

@@ -62,6 +62,14 @@ pub enum Class {
     },
     /// Firmware global WLAN counter within this exact device.
     WlanGlobal(NonZeroU64),
+    /// Independent device-wide hardware counter, not implicitly TSF,
+    /// firmware global WLAN time, or any particular transmitting radio.
+    DeviceCounter {
+        /// Device incarnation.
+        device: NonZeroU64,
+        /// Original hardware counter identity.
+        counter: NonZeroU64,
+    },
     /// Independent packet hardware counter, not implicitly TSF.
     PacketCounter {
         /// Original radio incarnation.
@@ -375,7 +383,9 @@ impl PacketTimestamp {
             Class::Tsf { radio: owner, .. } | Class::PacketCounter { radio: owner, .. } => {
                 owner == radio
             }
-            Class::WlanGlobal(device) => device == radio.device,
+            Class::WlanGlobal(device) | Class::DeviceCounter { device, .. } => {
+                device == radio.device
+            }
             Class::HostMonotonic(_) | Class::HostPhc { .. } | Class::HostPtp { .. } => false,
         };
         if !local || time.anchor.clock != domain.clock {

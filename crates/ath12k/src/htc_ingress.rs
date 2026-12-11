@@ -9,6 +9,7 @@
 use crate::{
     ce_owner::{self, CpuReceived, Dispatch, Identity},
     ce_profile,
+    clock_telemetry::{self, ReceivedOffset, ReceivedSnapshot},
     firmware_boot::{self, Boot},
     htc::{self, Endpoint, Service},
     mgmt_tx, peer, qmi_session,
@@ -51,8 +52,11 @@ pub struct Extent {
 }
 
 impl Extent {
-    const fn new(start: usize, len: usize) -> Self {
-        Self { start, len }
+    const fn from_payload(start: usize, payload: &[u8]) -> Self {
+        Self {
+            start,
+            len: payload.len(),
+        }
     }
 
     /// Borrow this validated extent from the exact returned packet.
@@ -230,6 +234,21 @@ pub enum Event {
         /// Transmit pipe to poll when the notification used HTC.
         poll_tx_pipe: Option<u8>,
     },
+    /// Original HTT MLO timing report, decoded after transport admission.
+    /// A malformed report is local to telemetry; HTC credits are already applied.
+    MloOffset {
+        /// Exact raw report and original independently established origin.
+        report: Result<ReceivedOffset, clock_telemetry::Error>,
+        /// Transmit pipe to poll when the notification used HTC.
+        poll_tx_pipe: Option<u8>,
+    },
+    /// Original WMI snapshot, not a lifecycle receipt or qualified sample.
+    ClockSnapshot {
+        /// Original raw snapshot and transport ingress, or local decoding error.
+        report: Result<ReceivedSnapshot, clock_telemetry::Error>,
+        /// Transmit pipe to poll after delivery.
+        poll_tx_pipe: u8,
+    },
     /// Original optional PPDU telemetry; the profile and peer occurrence
     /// must still be resolved by the original protocol owner.
     Ppdu {
@@ -256,12 +275,12 @@ impl Event {
                 service,
                 payload,
                 poll_tx_pipe,
-            } => Self::service_event(endpoint, service, payload, poll_tx_pipe),
+            } => Self::from_service(endpoint, service, payload, poll_tx_pipe),
             Inbound::Regulatory {
                 notice,
                 payload,
                 poll_tx_pipe,
-            } => Self::regulatory_event(notice, payload, poll_tx_pipe),
+            } => Self::from_regulatory(notice, payload, poll_tx_pipe),
             Inbound::Echo {
                 receipt,
                 poll_tx_pipe,
@@ -294,7 +313,7 @@ impl Event {
                 radio,
                 received,
                 poll_tx_pipe,
-            } => Self::management_rx_event(radio, received, poll_tx_pipe),
+            } => Self::from_management_rx(radio, received, poll_tx_pipe),
             Inbound::ManagementTx {
                 completion,
                 poll_tx_pipe,
@@ -307,7 +326,7 @@ impl Event {
                 payload,
                 observation,
                 poll_tx_pipe,
-            } => Self::twt_event(radio, payload, observation, poll_tx_pipe),
+            } => Self::from_twt(radio, payload, observation, poll_tx_pipe),
             Inbound::PeerLinkObservation {
                 radio,
                 record,
@@ -334,18 +353,26 @@ impl Event {
                 receipt,
                 poll_tx_pipe,
             },
+            Inbound::MloOffset {
+                report,
+                poll_tx_pipe,
+            } => Self::from_offset(report, poll_tx_pipe),
+            Inbound::ClockSnapshot {
+                report,
+                poll_tx_pipe,
+            } => Self::from_snapshot(report, poll_tx_pipe),
             Inbound::Ppdu {
                 bytes,
                 header,
                 poll_tx_pipe,
             } => Self::from_ppdu(bytes, header, poll_tx_pipe),
-            Inbound::RawHtt(payload) => Self::RawHtt(Extent::new(0, payload.len())),
+            Inbound::RawHtt(payload) => Self::RawHtt(Extent::from_payload(0, payload)),
             Inbound::Control(control) => Self::from_control(control),
             Inbound::Discard => Self::Discard,
         }
     }
 
-    const fn service_event(
+    const fn from_service(
         endpoint: Endpoint,
         service: Service,
         payload: &[u8],
@@ -354,24 +381,24 @@ impl Event {
         Self::Service {
             endpoint,
             service,
-            payload: Self::htc_payload_extent(payload),
+            payload: Extent::from_payload(8, payload),
             poll_tx_pipe,
         }
     }
 
-    const fn regulatory_event(
+    const fn from_regulatory(
         notice: wmi_regulatory::Notice,
         payload: &[u8],
         poll_tx_pipe: u8,
     ) -> Self {
         Self::Regulatory {
             notice,
-            payload: Self::htc_payload_extent(payload),
+            payload: Extent::from_payload(8, payload),
             poll_tx_pipe,
         }
     }
 
-    const fn twt_event(
+    const fn from_twt(
         radio: transport::Radio,
         payload: &[u8],
         observation: Option<crate::twt_dialog::owner::Observation>,
@@ -379,7 +406,7 @@ impl Event {
     ) -> Self {
         Self::Twt {
             radio,
-            payload: Self::htc_payload_extent(payload),
+            payload: Extent::from_payload(8, payload),
             observation,
             poll_tx_pipe,
         }
@@ -397,7 +424,27 @@ impl Event {
         }
     }
 
-    const fn management_rx_event(
+    const fn from_offset(
+        report: Result<ReceivedOffset, clock_telemetry::Error>,
+        poll_tx_pipe: Option<u8>,
+    ) -> Self {
+        Self::MloOffset {
+            report,
+            poll_tx_pipe,
+        }
+    }
+
+    const fn from_snapshot(
+        report: Result<ReceivedSnapshot, clock_telemetry::Error>,
+        poll_tx_pipe: u8,
+    ) -> Self {
+        Self::ClockSnapshot {
+            report,
+            poll_tx_pipe,
+        }
+    }
+
+    const fn from_management_rx(
         radio: transport::Radio,
         received: wmi_mgmt::Received<'_>,
         poll_tx_pipe: u8,
@@ -405,7 +452,7 @@ impl Event {
         Self::ManagementRx {
             radio,
             metadata: received.metadata(),
-            frame: Extent::new(8 + received.offset(), received.bytes().len()),
+            frame: Extent::from_payload(8 + received.offset(), received.bytes()),
             poll_tx_pipe,
         }
     }
@@ -425,14 +472,10 @@ impl Event {
         poll_tx_pipe: Option<u8>,
     ) -> Self {
         Self::Ppdu {
-            payload: Extent::new(if poll_tx_pipe.is_some() { 8 } else { 0 }, bytes.len()),
+            payload: Extent::from_payload(if poll_tx_pipe.is_some() { 8 } else { 0 }, bytes),
             header,
             poll_tx_pipe,
         }
-    }
-
-    const fn htc_payload_extent(payload: &[u8]) -> Extent {
-        Extent::new(8, payload.len())
     }
 
     const fn from_control(control: htc::Control<'_>) -> Self {
@@ -442,10 +485,7 @@ impl Event {
             htc::Control::Wakeup => Self::Control(Control::Wakeup),
             htc::Control::Unknown { id, body } => Self::Control(Control::Unknown {
                 id,
-                body: Extent {
-                    start: 12,
-                    len: body.len(),
-                },
+                body: Extent::from_payload(12, body),
             }),
             // Ready and Connect are handled by the transport itself.
             htc::Control::Ready(_) | htc::Control::Connect(_) => Self::Discard,

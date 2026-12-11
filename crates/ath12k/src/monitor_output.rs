@@ -395,7 +395,10 @@ fn encode_prefix<'a>(
             crc: 0,
         });
     Fields {
-        tsft: common.timing.map(|timing| timing.tsft),
+        // RXPCU_PPDU_END_INFO carries the independent WLAN/BT timer,
+        // not MAC TSF at the start of this MPDU. PHY PPDU start is also
+        // not a qualified per-MPDU TSF. Do not label either as TSFT.
+        tsft: None,
         flags: Some(flags),
         channel: channel(common, kind),
         signal_dbm: signal,
