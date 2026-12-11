@@ -881,21 +881,45 @@ coldboot_start() (
 # Unlike qualification, the new module is explicitly uploaded to tmpfs;
 # do not pretend its bytes are the package's original module. A fresh
 # whole-board power witness and #404 hold are still required by the host.
+# Distinguish an intentional powered park from discovery success.
+# A generic retention message is emitted before the physical experiment,
+# and even a completed experiment is not a terminal DMA fence.
+coldboot_powered_state() {
+    local records
+    records=$(dmesg) || return 1
+    if printf '%s\n' "$records" | grep -Eq 'Wave7 powered diagnostic failed:|monitor (status|poll|refill) fault|Oops:|BUG:'; then
+        return 1
+    fi
+    if printf '%s\n' "$records" | grep -Fq 'Wave7 powered diagnostic completed; epoch retained'; then
+        return 0
+    fi
+    return 2
+}
+
 coldboot_dev_insert() {
-    local path="$1" module="$2" attempt="$3"
+    local path="$1" module="$2" attempt="$3" remaining state
+    case "$module" in
+        wireless_ath12k_coldboot_native) remaining=45 ;;
+        wireless_ath12k_powered_diagnostic) remaining=75 ;;
+        *) return 1 ;;
+    esac
     printf 'ABOUT_TO_INSMOD %s\n' "$path"
     insmod "$path" >"$attempt/modprobe.log" 2>&1 || {
         cat "$attempt/modprobe.log" >&2
         return 1
     }
-    # The same runtime readiness predicate as the image helper.
-    local remaining=45
     while [ "$remaining" -gt 0 ]; do
-        if wave7_native_radio_check /sys "$module" running separate; then
-            return 0
-        fi
-        if dmesg | grep -Eq 'monitor (status|poll|refill) fault|epoch retained until'; then
-            return 1
+        if [ "$module" = wireless_ath12k_powered_diagnostic ]; then
+            state=0
+            coldboot_powered_state || state=$?
+            case "$state" in 0) return 0 ;; 1) return 1 ;; 2) ;; *) return 1 ;; esac
+        else
+            if wave7_native_radio_check /sys "$module" running separate; then
+                return 0
+            fi
+            if dmesg | grep -Eq 'monitor (status|poll|refill) fault|epoch retained until'; then
+                return 1
+            fi
         fi
         remaining=$((remaining - 1))
         sleep 1
@@ -904,9 +928,13 @@ coldboot_dev_insert() {
 }
 
 coldboot_dev_start() (
-    local previous="$1" expected="$2" release="$3" knote="$4" hash="$5" note="$6"
-    local marker module=wireless_ath12k_coldboot_native
+    local module="$1" previous="$2" expected="$3" release="$4" knote="$5" hash="$6" note="$7"
+    local marker
     local path="/tmp/wave7-development/$hash.ko" attempt=/tmp/wave7-coldboot-attempt rc=0
+    case "$module" in
+        wireless_ath12k_coldboot_native|wireless_ath12k_powered_diagnostic) ;;
+        *) die 'unknown development module' ;;
+    esac
     [ "$expected" != "$previous" ] && [ "$(boot_id)" = "$expected" ] ||
         die 'fresh cold diagnostic boot required'
     board_identity || return 1
@@ -921,21 +949,29 @@ coldboot_dev_start() (
     . /lib/functions/wave7-native-radio.sh
     marker=$(image_helper wave7_native_radio_marker) || return 1
     wave7_native_radio_preflight "$marker" /sys /etc "$release" || return 1
+    [ ! -e /sys/module/wireless_ath12k_powered_diagnostic ] ||
+        die 'powered diagnostic already inserted'
     wave7_native_coldboot_admit "$marker" "$(cat /proc/cmdline)" /sys \
         /proc/sys/kernel/panic /tmp/wave7-native-preflight-ready \
         /tmp/wave7-firstboot-hard-panic.pid /proc/self/mountinfo "$attempt" || return 1
-    printf 'development_boot=%s\ndevelopment_module_sha256=%s\n' "$expected" "$hash"
+    printf 'development_boot=%s\ndevelopment_module=%s\ndevelopment_module_sha256=%s\n' "$expected" "$module" "$hash"
     coldboot_irq_snapshot "$expected" pre-start /proc || return 1
     coldboot_live_log coldboot_dev_insert "$path" "$module" "$attempt" || rc=$?
     dmesg | tail -160 >&2
     coldboot_irq_snapshot "$expected" post-start /proc || return 1
-    [ "$rc" = 0 ] || die 'development start failed; cold power required before next attempt'
-    [ "$(digest "/sys/module/$module/notes/.note.gnu.build-id")" = "$note" ] ||
-        die 'loaded development module differs'
     [ "$(boot_id)" = "$expected" ] || die 'boot changed during startup'
-    iw phy
-    iw dev
-    printf 'COLD_BOOT_DEVELOPMENT_START_PASS\n'
+    # Preserve the loaded identity even if the physical experiment failed.
+    [ "$(digest "/sys/module/$module/notes/.note.gnu.build-id")" = "$note" ] ||
+        die 'loaded development module differs or insertion failed'
+    printf 'development_loaded_note=%s\n' "$note"
+    [ "$rc" = 0 ] || die 'development start failed; cold power required before next attempt'
+    if [ "$module" = wireless_ath12k_powered_diagnostic ]; then
+        printf 'POWERED_DIAGNOSTIC_COMPLETED\n'
+    else
+        iw phy
+        iw dev
+        printf 'COLD_BOOT_DEVELOPMENT_START_PASS\n'
+    fi
 )
 
 # Read-only evidence from the original boot, including partial/failed
@@ -1062,7 +1098,12 @@ case "${1:-}" in
     coldboot-dev-start)
         [ "$#" -eq 7 ] || die 'coldboot-dev-start PREVIOUS EXPECTED RELEASE KERNEL_NOTE MODULE_HASH MODULE_NOTE'
         shift
-        coldboot_dev_start "$@"
+        coldboot_dev_start wireless_ath12k_coldboot_native "$@"
+        ;;
+    coldboot-powered-start)
+        [ "$#" -eq 7 ] || die 'coldboot-powered-start PREVIOUS EXPECTED RELEASE KERNEL_NOTE MODULE_HASH MODULE_NOTE'
+        shift
+        coldboot_dev_start wireless_ath12k_powered_diagnostic "$@"
         ;;
     coldboot-diagnose)
         [ "$#" -eq 8 ] || die 'coldboot-diagnose BOOT RELEASE KERNEL_NOTE MODULE MODULE_HASH CONFIG_HASH PAYLOAD_HASH'

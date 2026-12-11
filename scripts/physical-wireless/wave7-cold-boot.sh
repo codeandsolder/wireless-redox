@@ -1766,6 +1766,51 @@ LOG_FIXTURE
             rg -Fx 'kernel: fixture probe event' "$log_root/stderr" >/dev/null
         fi
     done
+    # The actual development insertion function must distinguish ordinary
+    # discovery, the intentional park, and the final diagnostic outcome.
+    cat >"$tmp/development-fixture" <<'DEV_FIXTURE'
+#!/usr/bin/env bash
+set -euo pipefail
+source "$1"
+root=$2
+mode=$3
+module=wireless_ath12k_powered_diagnostic
+[[ $mode != discovery ]] || module=wireless_ath12k_coldboot_native
+insmod() {
+    printf '%s\n' "$1" >>"$root/inserted"
+    [[ $mode != insertion-failure ]]
+}
+wave7_native_radio_check() {
+    printf 'discovery check\n' >>"$root/discovery"
+    [[ $mode == discovery ]]
+}
+dmesg() {
+    printf '%s\n' 'ath12k cold-boot epoch retained until full power removal'
+    if [[ -e "$root/waited" ]]; then
+        case "$mode" in
+            completed) printf '%s\n' 'Wave7 powered diagnostic completed; epoch retained until full power removal' ;;
+            failed) printf '%s\n' 'Wave7 powered diagnostic failed: Backend(EBUSY); epoch retained' ;;
+            inconsistent) printf '%s\n' 'Wave7 powered diagnostic completed; epoch retained until full power removal' 'Wave7 powered diagnostic failed: Backend(EBUSY); epoch retained' ;;
+        esac
+    fi
+}
+sleep() { : >"$root/waited"; }
+coldboot_dev_insert "$root/candidate.ko" "$module" "$root"
+DEV_FIXTURE
+    local dev_root
+    for mode in discovery completed failed inconsistent park-only insertion-failure; do
+        dev_root="$tmp/dev-$mode"
+        mkdir "$dev_root"
+        code=0
+        bash "$tmp/development-fixture" "$tmp/live-log-functions" "$dev_root" "$mode" >"$dev_root/stdout" 2>"$dev_root/stderr" || code=$?
+        [[ $(wc -l <"$dev_root/inserted") == 1 ]] || die 'development insertion repeated'
+        case "$mode" in
+            discovery) [[ $code == 0 && -e "$dev_root/discovery" ]] || die 'discovery failed' ;;
+            completed) [[ $code == 0 && -e "$dev_root/waited" ]] || die 'powered completion not observed' ;;
+            *) [[ $code != 0 ]] || die 'powered failure or incomplete park admitted' ;;
+        esac
+        if [[ $mode != discovery && -e "$dev_root/discovery" ]]; then die 'powered diagnostic used discovery readiness'; fi
+    done
     nand_io_test "$tmp"
     echo 'WAVE7 COLD BOOT OBSERVATION SELF-TEST PASS'
 )
