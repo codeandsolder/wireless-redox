@@ -162,6 +162,10 @@ impl Layout {
     ///
     /// # Errors
     /// A physical register access failed.
+    #[expect(
+        clippy::unused_self,
+        reason = "the qualified firmware Layout is the authority for these fixed scheduler addresses"
+    )]
     pub fn observe_cnm_scheduler<E>(
         self,
         bss: u8,

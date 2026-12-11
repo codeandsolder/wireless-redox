@@ -21,10 +21,6 @@ impl Fixture {
         ))
     }
 
-    #[allow(
-        dead_code,
-        reason = "only boundary-aware transport tests sample admission"
-    )]
     pub const fn boundary(&self) -> Boundary {
         self.0.boundary()
     }
