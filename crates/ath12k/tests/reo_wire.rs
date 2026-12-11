@@ -25,6 +25,45 @@ fn header(number: u16, status_required: bool) -> Result<CommandHeader, Error> {
 }
 
 #[test]
+fn addressed_whole_cache_command_preserves_original_queue_address() -> Result<(), Error> {
+    let address = 0xab_1234_5680;
+    let bytes = (Command::FlushEntireCache {
+        address: Some(address),
+    })
+    .encode(header(1, true)?)?;
+    let expected = [
+        0xa236_u32,
+        0,
+        0x10001,
+        0x1234_5680,
+        0x40ab,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ];
+    assert!(
+        bytes
+            .chunks_exact(4)
+            .zip(expected)
+            .all(|(word, value)| word == value.to_le_bytes())
+    );
+    for invalid in [0, address + 1, 1 << 40] {
+        assert_eq!(
+            (Command::FlushEntireCache {
+                address: Some(invalid)
+            })
+            .encode(header(1, true)?),
+            Err(Error::InvalidAddress)
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn exact_wave7_command_descriptors() -> Result<(), Error> {
     let address = 0xab_1234_5680;
     let cases = [
@@ -32,13 +71,6 @@ fn exact_wave7_command_descriptors() -> Result<(), Error> {
             Command::FlushEntireCache { address: None },
             true,
             [0xa236, 0, 0x10001, 0, 0x4000, 0, 0],
-        ),
-        (
-            Command::FlushEntireCache {
-                address: Some(address),
-            },
-            true,
-            [0xa236, 0, 0x10001, 0x1234_5680, 0x40ab, 0, 0],
         ),
         (
             Command::UnblockEntireCache,
@@ -110,13 +142,6 @@ fn exact_wave7_command_descriptors() -> Result<(), Error> {
     assert_eq!(
         Command::Queue(Operation::Delete { address }).encode(header(1, false)?),
         Err(Error::StatusRequired)
-    );
-    assert_eq!(
-        (Command::FlushEntireCache {
-            address: Some(address + 1)
-        })
-        .encode(header(1, true)?),
-        Err(Error::InvalidAddress)
     );
     assert_eq!(
         (Command::FlushEntireCache { address: None }).encode(header(1, false)?),
