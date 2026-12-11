@@ -134,7 +134,6 @@ mod mu_edca_codegen {
         native::Failure::Feedback(error) => kernel::pr_err!("MU-EDCA feedback: {:?}\n", error),
         native::Failure::Ap(error) => kernel::pr_err!("MU-EDCA AP: {:?}\n", error),
     };
-
 }
 
 #[allow(dead_code, reason = "compile-only shared kernel crypto qualification")]
@@ -569,7 +568,7 @@ mod startup_codegen {
         fn datapath_sink(&self, _: BootIdentity) -> Result<Self::Sink> {
             Ok(Self)
         }
-        fn receive(&self, _: BootIdentity, _: htc_ingress::Event, _: streaming::CpuPacket) {}
+        fn receive(&self, _: BootIdentity, _: htc_ingress::Delivery<streaming::CpuPacket>) {}
         fn management_retired(&self, _: htc::management::Retired) {}
         fn rejected(&self, _: BootIdentity, _: htc_ingress::Error) {}
         fn fault(&self, _: BootIdentity, _: htc::Fault) {}
@@ -931,7 +930,116 @@ mod startup_codegen {
     > = Group::start_once;
     type Owner = hif_start::Owner<ProbeProtocol>;
     type Controller = htc::Controller<ProbeProtocol>;
-    type TwtDialogs = wireless_ath12k::twt_dialog::owner::Dialogs<[wireless_ath12k::twt_dialog::owner::DialogSlot; 2]>;
+    use wireless_ath12k::dynamic_link::{LinkInfo, Query, ReportStamp, RouteInput, Ticket};
+    use wireless_mac80211::link_reconfiguration::Authority;
+
+    #[used]
+    static AP_REMOVAL_PREPARE: fn(
+        &Controller,
+        wireless_ath12k::dynamic_link::ap_removal::ApRemovalRoute<'_>,
+        &[u8],
+    ) -> core::result::Result<htc::Pending, htc::PrepareError> = Controller::prepare_ap_removal;
+    #[used]
+    static AP_REMOVAL_PUBLISH: fn(
+        &Controller,
+        &super::service::Hif<Controller>,
+        &mut htc::Pending,
+        wireless_ath12k::dynamic_link::ap_removal::ApRemovalRoute<'_>,
+    ) -> core::result::Result<bool, htc::PublishError> = Controller::publish_ap_removal;
+
+    #[used]
+    static AP_PROBE_ADVERTISEMENT: fn(
+        &Controller,
+        &wireless_ath12k::htc_ingress::Delivery<super::streaming::CpuPacket>,
+        wireless_mac80211::mlme::topology::Address,
+        &[htc::ProbeRoute<'_, ProbeProtocol>],
+        &mut [u8],
+        &mut wireless_mac80211::mlme::topology::Scratch<'_>,
+    ) -> core::result::Result<
+        bool,
+        super::ath12k_production::dynamic_link::Failure,
+    > = super::ath12k_production::dynamic_link::update_probe_response::<ProbeProtocol>;
+
+    #[used]
+    static AP_PROBE_FAILURE: fn(super::ath12k_production::dynamic_link::Failure) = |failure| {
+        use super::ath12k_production::dynamic_link::Failure;
+        match failure {
+            Failure::Ingress(error) => kernel::pr_err!("AP probe ingress: {:?}\n", error),
+            Failure::Advertisement(error) => kernel::pr_err!("AP removal advertisement: {:?}\n", error),
+        }
+    };
+
+    #[used]
+    static AP_COUNTDOWN_CONSUME: fn(
+        &Controller,
+        wireless_ath12k::dynamic_link::ap_removal::ApRemovalStamp,
+        wireless_ath12k::dynamic_link::ap_removal::ApRemovalRoute<'_>,
+    ) -> core::result::Result<
+        wireless_ath12k::dynamic_link::Countdown,
+        wireless_ath12k::htc_ingress::Error,
+    > = Controller::consume_ap_removal_countdown;
+
+    #[used]
+    static AP_REMOVAL_FENCE: unsafe fn(
+        &Controller,
+        wireless_ath12k::dynamic_link::ap_removal::ApRemovalTicket,
+    ) -> core::result::Result<
+        (),
+        wireless_ath12k::htc_ingress::Error,
+    > = Controller::ap_removal_ingress_fenced;
+
+    #[used]
+    static LINK_QUERY_PREPARE: fn(
+        &Controller,
+        Query,
+        &[RouteInput<'_>],
+        &[&Controller],
+        &Authority,
+    ) -> core::result::Result<htc::Pending, htc::PrepareError> = Controller::prepare_link_query;
+    #[used]
+    static LINK_QUERY_PUBLISH: fn(
+        &Controller,
+        &super::service::Hif<Controller>,
+        &mut htc::Pending,
+        &[RouteInput<'_>],
+        &[&Controller],
+        &Authority,
+    ) -> core::result::Result<bool, htc::PublishError> = Controller::publish_link_query;
+    #[used]
+    static LINK_QUERY_COMPLETE: fn(
+        &Controller,
+        ReportStamp,
+        &[RouteInput<'_>],
+        &[&Controller],
+        &Authority,
+    )
+        -> core::result::Result<Option<LinkInfo>, htc::PrepareError> =
+        |controller, stamp, routes, controllers, authority| {
+            controller.complete_link_query(stamp, routes, controllers, authority, |report| {
+                report
+                    .observe(stamp.ticket().query().binding.link)
+                    .ok()
+                    .flatten()
+            })
+        };
+    #[used]
+    static LINK_QUERY_TIMEOUT: fn(
+        &Controller,
+        Ticket,
+    ) -> core::result::Result<bool, htc_ingress::Error> = Controller::link_query_timeout_if_pending;
+    #[used]
+    static LINK_QUERY_ABANDON: fn(
+        &Controller,
+        Ticket,
+    ) -> core::result::Result<(), htc_ingress::Error> = Controller::abandon_link_query;
+    #[used]
+    static LINK_QUERY_FENCE: unsafe fn(
+        &Controller,
+        Ticket,
+    ) -> core::result::Result<(), htc_ingress::Error> = Controller::link_query_ingress_fenced;
+    type TwtDialogs = wireless_ath12k::twt_dialog::owner::Dialogs<
+        [wireless_ath12k::twt_dialog::owner::DialogSlot; 2],
+    >;
     type TwtAuthority = wireless_mac80211::twt::Authority<[wireless_mac80211::twt::Slot; 2]>;
     #[used]
     static TWT_DIALOG_RESERVE: fn(
@@ -951,22 +1059,22 @@ mod startup_codegen {
         &mut TwtDialogs,
         &mut TwtAuthority,
         &wireless_ath12k::twt_dialog::owner::Submission,
-    ) -> core::result::Result<(), wireless_ath12k::twt_dialog::Error> =
-        TwtDialogs::cancel;
+    )
+        -> core::result::Result<(), wireless_ath12k::twt_dialog::Error> = TwtDialogs::cancel;
     #[used]
     static TWT_DIALOG_TIMEOUT: fn(
         &TwtDialogs,
         &mut TwtAuthority,
         &wireless_ath12k::twt_dialog::owner::Submission,
-    ) -> core::result::Result<(), wireless_ath12k::twt_dialog::Error> =
-        TwtDialogs::timeout;
+    )
+        -> core::result::Result<(), wireless_ath12k::twt_dialog::Error> = TwtDialogs::timeout;
     #[used]
     static TWT_DIALOG_FENCE: fn(
         &mut TwtDialogs,
         &mut TwtAuthority,
         &wireless_ath12k::platform_lifecycle::DevicesDrained<'_>,
-    ) -> core::result::Result<(), wireless_ath12k::twt_dialog::Error> =
-        TwtDialogs::retire_fenced;
+    )
+        -> core::result::Result<(), wireless_ath12k::twt_dialog::Error> = TwtDialogs::retire_fenced;
     #[used]
     static PEER_PRIORITY_PREPARE: fn(
         &Controller,
@@ -991,8 +1099,7 @@ mod startup_codegen {
         &TwtDialogs,
         &TwtAuthority,
         &wireless_ath12k::twt_dialog::owner::Submission,
-    ) -> core::result::Result<htc::Pending, htc::PrepareError> =
-        Controller::prepare_twt_dialog;
+    ) -> core::result::Result<htc::Pending, htc::PrepareError> = Controller::prepare_twt_dialog;
     #[used]
     static TWT_DIALOG_PUBLISH: fn(
         &Controller,
@@ -1000,8 +1107,7 @@ mod startup_codegen {
         &mut htc::Pending,
         &mut TwtDialogs,
         &TwtAuthority,
-    ) -> core::result::Result<bool, htc::PublishError> =
-        Controller::publish_twt_dialog;
+    ) -> core::result::Result<bool, htc::PublishError> = Controller::publish_twt_dialog;
     #[used]
     static TWT_DIALOG_COMPLETE: fn(
         &Controller,
@@ -1009,19 +1115,19 @@ mod startup_codegen {
         &mut TwtAuthority,
         wireless_ath12k::twt_dialog::owner::Observation,
         wireless_mac80211::twt::Completion,
-    ) -> core::result::Result<(), htc_ingress::Error> =
-        Controller::complete_twt_dialog;
+    ) -> core::result::Result<(), htc_ingress::Error> = Controller::complete_twt_dialog;
     #[used]
     static TWT_RADIO_PREPARE: fn(
         &Controller,
         wireless_ath12k::twt_dialog::RadioCommand,
-    ) -> core::result::Result<htc::Pending, htc::PrepareError> =
-        Controller::prepare_twt_radio;
+    ) -> core::result::Result<htc::Pending, htc::PrepareError> = Controller::prepare_twt_radio;
     #[used]
     static TWT_RADIO_PHASE: fn(
         &Controller,
-    ) -> core::result::Result<wireless_ath12k::transport::TwtRadioPhase, htc_ingress::Error> =
-        Controller::twt_radio_phase;
+    ) -> core::result::Result<
+        wireless_ath12k::transport::TwtRadioPhase,
+        htc_ingress::Error,
+    > = Controller::twt_radio_phase;
     #[used]
     static TWT_RADIO_TIMEOUT: fn(
         &Controller,

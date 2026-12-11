@@ -24,6 +24,9 @@ use super::{
     recovery, wlfw,
 };
 
+#[path = "ath12k_production/dynamic_link.rs"]
+pub(crate) mod dynamic_link;
+
 #[path = "ath12k_production/mu_edca_feedback.rs"]
 pub(crate) mod mu_edca_feedback;
 #[path = "ath12k_production/pmlo_telemetry.rs"]
