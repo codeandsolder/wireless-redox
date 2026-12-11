@@ -511,17 +511,8 @@ fn report_samples(
     Ok(())
 }
 
-fn analyze(path: &Path, peers: Peers, single: bool) -> Result<()> {
-    println!("capture\t{}", path.display());
-    let log = read_source(path, "host-rxd.log")?;
-    require(
-        check(std::str::from_utf8(&log))?.contains("invalid=0 read_errors=0 output_errors=0"),
-        "unclean RX capture",
-    )?;
-    let raw = read_source(path, "snapshots.bin")?;
-    let (rows, acks) = snapshots(&raw)?;
-    let _ = read_source(path, "rx.json")?;
-    let receipts = if single {
+fn read_receipts(path: &Path, peers: Peers, single: bool) -> Result<Vec<Receipt>> {
+    Ok(if single {
         require(
             !path.join("burst-receipts.bin").exists(),
             "unexpected burst receipts",
@@ -540,7 +531,20 @@ fn analyze(path: &Path, peers: Peers, single: bool) -> Result<()> {
         receipts(&read_source(path, "burst-receipts.bin")?, peers)?
     } else {
         Vec::new()
-    };
+    })
+}
+
+fn analyze(path: &Path, peers: Peers, single: bool) -> Result<()> {
+    println!("capture\t{}", path.display());
+    let log = read_source(path, "host-rxd.log")?;
+    require(
+        check(std::str::from_utf8(&log))?.contains("invalid=0 read_errors=0 output_errors=0"),
+        "unclean RX capture",
+    )?;
+    let raw = read_source(path, "snapshots.bin")?;
+    let (rows, acks) = snapshots(&raw)?;
+    let _ = read_source(path, "rx.json")?;
+    let receipts = read_receipts(path, peers, single)?;
     let native = !receipts.is_empty();
     let raw = read_source(path, "host-rxd.bin")?;
     let (actions, tmrs) = rx_records(&raw, receipts.first().map_or(0, |r| r.device), peers)?;
