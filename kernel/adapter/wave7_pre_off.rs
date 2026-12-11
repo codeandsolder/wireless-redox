@@ -414,15 +414,25 @@ impl Owner {
         pair: &Pair<'_, P>,
         family: PeerMlo,
     ) -> Result<KBox<Session>> {
-        let storage = KBox::new_uninit(GFP_KERNEL)?;
         let original = pair.sample(origins, family)?;
-        let session = Session::new(origins, original).map_err(|reason| {
+        Self::create_session(origins, &original).map_err(|reason| {
             pr_warn!(
                 "Wave7 original peer gate rejected: {:?} {:?}\n",
                 family,
                 reason
             );
             report_peer_sample(&original);
+            reason
+        })
+    }
+
+    // Keep the sampled geometry in the caller's frame, not alongside
+    // the by-value Session construction and its result.
+    #[inline(never)]
+    fn create_session(origins: [Identity; 2], original: &[Sample; 2]) -> Result<KBox<Session>> {
+        let storage = KBox::new_uninit(GFP_KERNEL)?;
+        let session = Session::new(origins, *original).map_err(|reason| {
+            pr_warn!("Wave7 original peer admission rejected: {:?}\n", reason);
             EBUSY
         })?;
         Ok(storage.write(session))
