@@ -947,3 +947,38 @@ revision passes the combined 3088-frame audit: 1431 adapter (2032 B),
 342 MB of regenerable scratch; the evidence files remain.
 The reconciled hosted CE/PPE/SMPS subset also passes 179/179 tests:
 133 CE owner, 35 PPE, four PPE WLAN control, seven SMPS control.
+
+## Python-policy and peer-priority reconciliation (2026-12-11)
+
+The serial candidate job 260 stopped at the Python policy gate because
+the original actual-source C fixture runner was a Python script outside
+CI tooling. Commit 0fc9d981 shares the exact two kernel DMA functions and
+the common RX window constants in kernel/probe/rx_page_shared.inc,
+included by both probe_helper.c and the C fixture. The Bash runner
+scripts/physical-wireless/test-ppe-shared-pages.sh accepts an existing
+scratch parent, compiles through the managed sccache, executes the
+fixture and removes its temporary outputs. No source extraction, copied
+implementation or policy exemption. ShellCheck and the complete DMA
+fixture passed.
+
+Reconciliation b2bcb649 with published #238 retains both typed route
+and priority owners, uses a common exclusive scope predicate and
+rejects unrelated direct retirement before any credit/owner mutation.
+The separate lifecycle regression at efbcd916 verifies the direct
+publish and cancel rejection, unchanged credit accounting, original
+DMA owner, and successful cancellation after the scope is closed.
+Strict all-target/all-feature Clippy for ath12k/mac80211 and 211
+focused tests passed: 142 CE, 12 cookie, 8 peer priority, 1 priority
+integration, 35 PPE, 4 PPE WLAN control, 2 RX owner and 7 SMPS.
+
+Native ARM64 Rust objects passed the 3107-frame audit (1440 adapter,
+914 ath12k, 452 mac80211, 232 cfg80211, 69 ieee80211), max 2032 B.
+The older retained diagnostic kernel does not contain the required
+published OpenWrt no-bounce DMA API; its actual helper build correctly
+rejects the missing declaration. The native C dependency is
+OpenWrt 338c42890510caca08b980ac8e72e3d0dbf502e8,
+patch 0511-dma-add-non-bouncing-page-mapping.patch, SHA256
+2523b1fa52aa05a6e081484d36887e66a40e07b339a9f9320b773f5429435e0c.
+Do not replace it with ordinary dma_map_page or weaken the shared
+backing contract. Use the actual provider patch set for production;
+the separate fourth coldboot A/B image must remain unchanged.
