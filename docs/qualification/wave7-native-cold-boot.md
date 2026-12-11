@@ -1090,3 +1090,9 @@ No successful flush or idle proof. Exact start and independent same-boot
 terminal capture sealed in admissions/wave7-powered-mlo-physical-trial-20261211-1628.
 Keep diagnostic epoch parked, original persistent hold, no repeated
 insertion or stock restoration until next corrected physical trial.
+
+### Address-bearing cache flush trial, 2026-12-11 16:52 CET
+
+The previous paired MLO admission completed and both zero-address entire-cache commands returned uniform Failed. The generated hardware layout declares the address ignored, but QSDK MLO migration supplies a valid TID0 queue address. The controlled diagnostic changes only this command input, using private initialized coherent queue storage retained for the powered epoch, and logs submitted bytes and read-only REO context. Native source e4b2e0dd70bfef95694a763fbfd18566fee0e8b2; linked module SHA256 5a3e83c20d3069c593d3f70a61b64ef30cc20f4f7c7b1b180b8ebd9eca7acf74; note SHA256 e777b98f9489887acf938b16d809174ecf4332035e23d82ca3cabace4f85a3a9. Host tests and strict Clippy passed (test-only follow-up 555d88f6); all 3391 ARM64 stack frames within 2048 bytes. Retained kernel/module closure verified. Artifact: coordinator admissions/wave7-development-reo-address-20261211-1643.
+
+Rearmed existing staged fourth FIT from verified parked diagnostic boot 362512f0-3ca6-49a6-85ad-ad840e3776d9. All three remoteprocs running, stock boot environment initially exact, staged 17,367,040-byte FIT hash unchanged, zero bad blocks/ECC failures. Reused exact prior one-shot boot command; complete environment readback matched previously sealed armed environment. No image rewrite. Sealed receipt admissions/wave7-powered-reo-address-physical-trial-20261211-1651/armed.sha256. Persistent recovery hold remains. Await operator cold power cycle; physical result unknown. This is a diagnostic hypothesis, not a production correction.
