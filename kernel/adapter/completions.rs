@@ -597,7 +597,7 @@ impl Command {
     ) -> Result<reo::CacheProgress> {
         let boot = self.boot;
         let ring = self.ring()?;
-        ring.begin_cache_retirement(original, Some(address), deadline_ns)
+        ring.begin_cache_retirement(original, address, deadline_ns)
             .map_err(cache_error)?;
         Self::poll_joined(boot, status, ring)?;
         let progress = ring

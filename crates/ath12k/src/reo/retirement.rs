@@ -131,7 +131,7 @@ enum CacheOperation {
 }
 
 impl CacheOperation {
-    const fn wire(self, address: Option<u64>) -> reo_wire::Command {
+    const fn wire(self, address: u64) -> reo_wire::Command {
         match self {
             Self::Flush => reo_wire::Command::FlushEntireCache { address },
             Self::Unblock => reo_wire::Command::UnblockEntireCache,
@@ -169,7 +169,7 @@ enum Phase {
 pub(super) struct State {
     phase: Phase,
     original: Option<ReoCacheBlock>,
-    address: Option<u64>,
+    address: u64,
     attempt: Option<CacheAttempt>,
     status: Option<Status>,
     flush: Option<CacheFlush>,
@@ -243,7 +243,7 @@ impl<B: SourceIo, T, S: PendingStorage<T>> CommandRing<B, T, S> {
     pub fn begin_cache_retirement(
         &mut self,
         original: ReoCacheBlock,
-        address: Option<u64>,
+        address: u64,
         deadline: u64,
     ) -> Result<(), Error> {
         if !self.recovery.live() {
@@ -251,6 +251,12 @@ impl<B: SourceIo, T, S: PendingStorage<T>> CommandRing<B, T, S> {
         }
         if original.boot() != self.boot {
             return Err(Error::WrongBoot);
+        }
+        if address == 0
+            || address >= (1 << 40)
+            || !address.is_multiple_of(u64::from(super::CACHE_LINE_BYTES))
+        {
+            return Err(Error::InvalidAllocation);
         }
         match self.retirement.phase {
             Phase::Prepared => {
