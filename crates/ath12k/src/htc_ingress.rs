@@ -330,10 +330,7 @@ impl Event {
             Inbound::Scan {
                 receipt,
                 poll_tx_pipe,
-            } => Self::Scan {
-                receipt,
-                poll_tx_pipe,
-            },
+            } => Self::from_scan(receipt, poll_tx_pipe),
             Inbound::ApRemovalCountdown {
                 stamp,
                 poll_tx_pipe,
@@ -345,10 +342,7 @@ impl Event {
             Inbound::Key {
                 receipt,
                 poll_tx_pipe,
-            } => Self::Key {
-                receipt,
-                poll_tx_pipe,
-            },
+            } => Self::from_key(receipt, poll_tx_pipe),
             Inbound::ManagementRx(event) => Self::from_management_rx(event, group),
             Inbound::ManagementTx {
                 completion,
@@ -409,6 +403,20 @@ impl Event {
     ) -> Self {
         Self::BroadcastTtlm {
             report,
+            poll_tx_pipe,
+        }
+    }
+
+    const fn from_scan(receipt: scan::Receipt, poll_tx_pipe: u8) -> Self {
+        Self::Scan {
+            receipt,
+            poll_tx_pipe,
+        }
+    }
+
+    const fn from_key(receipt: wmi_key::Receipt, poll_tx_pipe: u8) -> Self {
+        Self::Key {
+            receipt,
             poll_tx_pipe,
         }
     }
