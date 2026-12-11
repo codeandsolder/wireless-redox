@@ -1120,7 +1120,7 @@ fn captured_cache_statuses() -> Result<Vec<(u64, Status)>, Error> {
     use powered_receipt_wire as wire;
     ADDRESSED_CAPTURE
         .lines()
-        .filter_map(|line| line.strip_prefix("Wave7 REO cache status: "))
+        .filter_map(|line| line.strip_prefix("Wave7 REO cache status: boot="))
         .map(|line| {
             let capture = wire::observation(line).map_err(|_| Error::WrongState)?;
             let raw = capture.command.status;
