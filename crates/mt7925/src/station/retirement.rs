@@ -9,6 +9,7 @@
 use crate::{board_policy::Digests, status::Station};
 
 mod bss;
+mod scheduler;
 pub use bss::BssObservation;
 
 const STATION_BASE: u32 = 0x0223_3e98;
