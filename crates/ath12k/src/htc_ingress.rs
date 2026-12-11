@@ -339,17 +339,11 @@ impl Event {
             Inbound::Vdev {
                 receipt,
                 poll_tx_pipe,
-            } => Self::Vdev {
-                receipt,
-                poll_tx_pipe,
-            },
+            } => Self::vdev_event(receipt, poll_tx_pipe),
             Inbound::Peer {
                 receipt,
                 poll_tx_pipe,
-            } => Self::Peer {
-                receipt,
-                poll_tx_pipe,
-            },
+            } => Self::peer_event(receipt, poll_tx_pipe),
             Inbound::SawfQueue {
                 observation,
                 poll_tx_pipe,
@@ -367,6 +361,20 @@ impl Event {
             Inbound::RawHtt(payload) => Self::RawHtt(Extent::new(0, payload.len())),
             Inbound::Control(control) => Self::from_control(control),
             Inbound::Discard => Self::Discard,
+        }
+    }
+
+    const fn vdev_event(receipt: vdev::Receipt, poll_tx_pipe: u8) -> Self {
+        Self::Vdev {
+            receipt,
+            poll_tx_pipe,
+        }
+    }
+
+    const fn peer_event(receipt: peer::Receipt, poll_tx_pipe: Option<u8>) -> Self {
+        Self::Peer {
+            receipt,
+            poll_tx_pipe,
         }
     }
 
