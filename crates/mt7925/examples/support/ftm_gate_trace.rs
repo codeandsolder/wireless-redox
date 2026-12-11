@@ -79,7 +79,7 @@ fn verify(trace: &[u8]) -> Result<usize> {
     Ok(writes)
 }
 
-pub(super) fn analyze(path: &Path) -> Result<()> {
+pub fn analyze(path: &Path) -> Result<()> {
     let warm = read_source(path, "repeat-first-capture.bin")?;
     let warm_result = read_source(path, "repeat-first-result.bin")?;
     let warm_trace = read_source(path, "repeat-first-trace.bin")?;
