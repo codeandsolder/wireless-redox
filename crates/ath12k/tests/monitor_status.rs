@@ -86,7 +86,66 @@ fn all_tag_length_and_user_fields_decode_without_casts() -> Result<(), String> {
                     (record.tag, record.declared, record.user),
                     (tag, length, user)
                 );
-                assert_eq!(record.value.len(), usize::from(length));
+                assert_eq!(
+                    record.value.len(),
+                    if matches!(tag, DUMMY | STATUS_DONE) {
+                        0
+                    } else {
+                        usize::from(length)
+                    }
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn terminal_markers_do_not_require_their_advertised_value() -> Result<(), String> {
+    // The fourth physical boot rejected STATUS_DONE in a 95-byte record.
+    // Reconstruct that extent, not the unavailable original payload.
+    // Header at offset 80, seven unused bytes, arbitrary advertised length.
+    for tag in [0, DUMMY, STATUS_DONE] {
+        for length in 0..=4095 {
+            let mut bytes = tlv(100, 72, 0, &[0; 72]);
+            bytes.extend(tlv(tag, length, 63, &[]));
+            bytes.extend([0xff; 7]);
+            assert_eq!(bytes.len(), 95);
+            let fragment = check(Fragment::parse(&bytes))?;
+            let records: Vec<_> = fragment.iter().collect();
+            assert_eq!(records.len(), 2);
+            let marker = records.last().ok_or("marker")?;
+            assert_eq!(
+                (marker.tag, marker.declared, marker.user),
+                (tag, length, 63)
+            );
+            assert!(marker.value.is_empty());
+            assert_eq!(fragment.done(), tag != DUMMY);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn link_qualified_headers_do_not_count_link_ids_as_length() -> Result<(), String> {
+    for source in 0..8_u64 {
+        for destination in 0..8_u64 {
+            for length in [0_u16, 1, 7, 8, 511] {
+                let mut bytes = tlv(100, length, 63, &vec![0; usize::from(length)]);
+                let raw = u64::from_le_bytes(*bytes.first_chunk::<8>().ok_or("header")?)
+                    | (1 << 25)
+                    | (source << 22)
+                    | (destination << 19);
+                bytes[..8].copy_from_slice(&raw.to_le_bytes());
+                bytes.extend(tlv(STATUS_DONE, 4095, 0, &[]));
+                let fragment = check(Fragment::parse(&bytes))?;
+                let records: Vec<_> = fragment.iter().collect();
+                assert_eq!(records.len(), 2);
+                let first = records.first().ok_or("first")?;
+                assert_eq!(first.header, raw);
+                assert_eq!((first.tag, first.declared, first.user), (100, length, 63));
+                assert_eq!(first.value.len(), usize::from(length));
+                assert!(fragment.done());
             }
         }
     }
@@ -99,9 +158,21 @@ fn malformed_header_value_and_capture_are_rejected_before_visiting() -> Result<(
         assert_eq!(Fragment::parse(&vec![0; length]), Err(Error::Header));
     }
     let bytes = tlv(12, 16, 0, &[0; 8]);
-    assert_eq!(Fragment::parse(&bytes), Err(Error::Value(12)));
+    assert_eq!(
+        Fragment::parse(&bytes),
+        Err(Error::Value {
+            header: u64::from_le_bytes(*bytes.first_chunk::<8>().ok_or("header")?),
+            available: 8
+        })
+    );
     let bytes = tlv(PPDU_END, 2047, 0, &[]);
-    assert_eq!(Fragment::parse(&bytes), Err(Error::Value(PPDU_END)));
+    assert_eq!(
+        Fragment::parse(&bytes),
+        Err(Error::Value {
+            header: u64::from_le_bytes(*bytes.first_chunk::<8>().ok_or("header")?),
+            available: 0
+        })
+    );
     let bytes = tlv(BUFFER_ADDRESS, 8, 0, &[0; 8]);
     assert_eq!(Fragment::parse(&bytes), Err(Error::Address));
     let bytes = reference(2, 2044);
@@ -139,7 +210,13 @@ fn final_value_may_end_before_alignment_padding() -> Result<(), String> {
     let fragment = check(Fragment::parse(&bytes))?;
     assert_eq!(fragment.iter().next().ok_or("record")?.value, [1, 2, 3]);
     bytes.truncate(10);
-    assert_eq!(Fragment::parse(&bytes), Err(Error::Value(77)));
+    assert_eq!(
+        Fragment::parse(&bytes),
+        Err(Error::Value {
+            header: u64::from_le_bytes(*bytes.first_chunk::<8>().ok_or("header")?),
+            available: 2
+        })
+    );
     Ok(())
 }
 
@@ -167,7 +244,7 @@ fn ppdu_continuation_replacement_flush_and_completion_across_polls() -> Result<(
     first.extend(tlv(DUMMY, 0, 0, &[]));
     first.extend([0xff; 17]);
     let second = reference(1, DOT11_OFFSET);
-    let last = tlv(STATUS_DONE, 0, 0, &[]);
+    let last = tlv(STATUS_DONE, 4095, 0, &[]);
     let mut seen = Vec::new();
     for (ppdu, end, bytes) in [
         (10, End::Full, first.as_slice()),
