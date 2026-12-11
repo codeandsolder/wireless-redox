@@ -17,7 +17,7 @@ use kernel::{
 use wireless_mac80211::telemetry::Clock;
 use wireless_mt7925::{
     inbox::{self, Fifo, Message, Progress},
-    mcu_rx::Sequencer,
+    mcu_rx::{Boundary, Sequencer},
     pci::RingKind,
     rx::{DrainPrefix, DrainSet, Frame, PacketKind},
     session::Epoch,
@@ -90,7 +90,7 @@ impl Mailbox {
                 Message::new(FragmentSlots::allocate(fragments_per_record)?).map_err(|_| EINVAL)?;
             free.push(record).map_err(|_| EINVAL)?;
         }
-        let clock = Clock { domain: epoch.device, hz: NonZeroU64::MIN.saturating_add(999_999_999) };
+        let clock = Self::clock(epoch);
         Arc::pin_init(
             pin_init!(Self {
                 epoch,
@@ -107,6 +107,21 @@ impl Mailbox {
 
     pub(crate) const fn epoch(&self) -> Epoch {
         self.epoch
+    }
+
+    /// One host monotonic clock for this mailbox epoch and its consumers.
+    pub(super) const fn clock(epoch: Epoch) -> Clock {
+        Clock { domain: epoch.device, hz: NonZeroU64::MIN.saturating_add(999_999_999) }
+    }
+
+    /// Sample the actual IRQ-serialized admission boundary, never the
+    /// consumer's current time. This does not constitute a device fence.
+    pub(super) fn boundary(&self) -> Result<Boundary> {
+        let state = self.state.lock();
+        if state.closed {
+            return Err(EPIPE);
+        }
+        Ok(state.ingress.boundary())
     }
 
     /// May be called from an IRQ or poll worker. The original skb owners

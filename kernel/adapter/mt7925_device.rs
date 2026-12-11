@@ -458,6 +458,32 @@ where
         }
     }
 
+    /// Explicit laboratory qualification, not an ordinary RF operation.
+    ///
+    /// # Safety
+    /// The original Port operation is exclusive, the exact target is
+    /// approved for the experiment, and prior response producers that
+    /// could alias this transaction have been excluded.
+    #[inline(never)]
+    pub(crate) unsafe fn qualify_hminfo<'a>(
+        &mut self,
+        probe: wireless_mt7925::hminfo::Probe,
+        output: &'a mut wireless_mt7925::hminfo::Capture<'_>,
+    ) -> core::result::Result<wireless_mt7925::hminfo::Exchange<'a>, mt7925_setup::DiagnosticFailure>
+    {
+        // SAFETY: the original Port owner supplies the qualification and
+        // physical response producer exclusion described above.
+        let result = unsafe { self.context.qualify_hminfo(self.engine, probe, output) };
+        if matches!(result, Err(mt7925_setup::DiagnosticFailure::Exchange(_)))
+            && !self.engine.ordinary_admitted()
+        {
+            // A rejected or ambiguous published command cannot silently
+            // leave an otherwise live data plane with a faulted MCU owner.
+            self.interface_fault(EIO);
+        }
+        result
+    }
+
     /// Stage an original frame only after validating the exact association,
     /// firmware link selectors, key identity and full RF egress inventory.
     /// No DMA mapping or status reservation happens before admission.
@@ -587,6 +613,24 @@ where
             return Err(error.into());
         }
         Ok(link)
+    }
+
+    /// Attach CNM telemetry to the original BSS/link only after its
+    /// genuine producer fence. This is separate from peer WCID activation.
+    ///
+    /// # Safety
+    /// The caller owns the original upper lifecycle, and old BSS/link
+    /// event producers and host queues have been excluded and joined.
+    pub(crate) unsafe fn bind_cnm_after_fence(
+        &self,
+        peer: Station,
+        link: wireless_mt7925::cnm_residency::Link,
+    ) -> Result<wireless_mt7925::cnm_residency::Binding> {
+        // SAFETY: the caller supplies the original BSS/link fence.
+        unsafe {
+            self.stations
+                .bind_cnm_after_fence(&self.context.mailbox, peer, link)
+        }
     }
 
     /// Reprogram the selected client's power envelope before its first
@@ -1197,8 +1241,9 @@ where
     /// after genuine producer exclusion, not merely removal ACK.
     ///
     /// # Safety
-    /// All original member WCID/key RX/TXS producers have been excluded,
-    /// and all old events are already visible in their physical streams.
+    /// All original member WCID/key and BSS/link event producers (including
+    /// CNM) have been excluded, and all old events are already visible
+    /// in their physical streams.
     /// Port retains every original member and serializes their reuse.
     #[inline(never)]
     pub(crate) unsafe fn join_removed_events(

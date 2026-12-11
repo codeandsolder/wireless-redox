@@ -323,6 +323,18 @@ impl Session {
         ring: RingKind,
         packet: &'a [u8],
     ) -> Result<Ingress<'a>, Error> {
+        self.receive_with_admission(epoch, ring, packet, true)
+    }
+
+    /// The original receive owner can exclude an already queued solicited
+    /// record without discarding unrelated unsolicited observations.
+    pub(crate) fn receive_with_admission<'a>(
+        &mut self,
+        epoch: Epoch,
+        ring: RingKind,
+        packet: &'a [u8],
+        accept_solicited: bool,
+    ) -> Result<Ingress<'a>, Error> {
         if epoch != self.epoch {
             return Err(Error::WrongEpoch);
         }
@@ -348,6 +360,9 @@ impl Session {
                 source_destination: header[43],
                 payload: &packet[mcu::RX_HEADER_LEN..],
             }));
+        }
+        if !accept_solicited {
+            return Ok(Ingress::Unmatched);
         }
         let State::Waiting(pending) = self.state else {
             return Ok(Ingress::Unmatched);

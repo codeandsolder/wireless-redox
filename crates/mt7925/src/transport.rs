@@ -8,7 +8,7 @@
 use crate::{
     firmware::Transport,
     mcu::{self, Command, Response},
-    mcu_rx::Origin,
+    mcu_rx::{Boundary, Origin},
     pci::RingKind,
     session::{self, Epoch, Event, Ingress, Reply, Session, Ticket},
 };
@@ -56,6 +56,36 @@ impl<'a> Observation<'a> {
     }
 }
 
+/// A matched solicited response before its original RX descriptor is
+/// discarded. The transaction and origin are supplied by the serialized
+/// session and mailbox, not reconstructed from the wire sequence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Solicited<'a> {
+    ticket: Ticket,
+    origin: &'a Origin,
+    packet: &'a [u8],
+}
+
+impl<'a> Solicited<'a> {
+    /// Original host transaction, not just its four-bit wire sequence.
+    #[must_use]
+    pub const fn ticket(self) -> Ticket {
+        self.ticket
+    }
+
+    /// Original admission of this response on its actual physical ring.
+    #[must_use]
+    pub const fn origin(self) -> &'a Origin {
+        self.origin
+    }
+
+    /// Entire original frame, including RX descriptor and firmware header.
+    #[must_use]
+    pub const fn packet(self) -> &'a [u8] {
+        self.packet
+    }
+}
+
 /// Session routing result carrying original event admission metadata.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Routed<'a> {
@@ -83,11 +113,25 @@ impl Received {
         session: &mut Session,
         scratch: &'a [u8],
     ) -> Result<Routed<'a>, session::Error> {
+        self.route_with_admission(session, scratch, true)
+    }
+
+    fn route_with_admission<'a>(
+        &'a self,
+        session: &mut Session,
+        scratch: &'a [u8],
+        accept_solicited: bool,
+    ) -> Result<Routed<'a>, session::Error> {
         let packet = scratch
             .get(..self.len)
             .ok_or(session::Error::Wire(mcu::Error::TruncatedResponse))?;
         Ok(
-            match session.receive(self.origin.epoch(), self.origin.ring(), packet)? {
+            match session.receive_with_admission(
+                self.origin.epoch(),
+                self.origin.ring(),
+                packet,
+                accept_solicited,
+            )? {
                 Ingress::Event(event) => Routed::Event(Observation {
                     origin: &self.origin,
                     event,
@@ -254,6 +298,8 @@ pub enum Error<E> {
     ClockOverflow,
     /// Requested response policy conflicts with the command.
     InvalidCommand,
+    /// A receive boundary belongs to another epoch or clock.
+    InvalidBoundary,
 }
 
 /// Failure of a command completed by an unsolicited event.
@@ -262,6 +308,15 @@ pub enum EventFailure<E, V> {
     /// Publication, receive, timeout or unrelated event delivery failed.
     Transport(Error<E>),
     /// The expected event was received but its contents were rejected.
+    Rejected(V),
+}
+
+/// Failure of a solicited command with a command-specific raw validator.
+#[derive(Debug, Eq, PartialEq)]
+pub enum CheckedFailure<E, V> {
+    /// Publication, receive, routing or admission failed.
+    Transport(Error<E>),
+    /// Matching raw response failed the command-specific validator.
     Rejected(V),
 }
 
@@ -391,21 +446,70 @@ impl<'a, L: Link> SessionTransport<'a, L> {
         payload: &[u8],
         publish: impl FnOnce(&mut L, RingKind, &[u8], &[u8]) -> Result<(), Publication<L::Error>>,
     ) -> Result<Response<'_>, Error<L::Error>> {
+        let (ticket, frame) = self.exchange_using(command, reply, payload, None, publish)?;
+        reply
+            .decode(command, ticket.sequence(), &self.scratch[..frame.len])
+            .map_err(Error::Wire)
+    }
+
+    /// Run a command with an independently sampled original mailbox
+    /// boundary and validate its complete matched solicited response.
+    ///
+    /// The caller holds the same serialized command owner while sampling
+    /// the boundary and publishing. Queued solicited responses at or below
+    /// the boundary cannot complete this transaction; unsolicited events
+    /// still reach their original dispatcher. The caller must separately
+    /// exclude old firmware producers across wire-sequence reuse: the
+    /// boundary only proves host admission order, not device causality.
+    ///
+    /// # Errors
+    /// Invalid boundary, publication, timeout, RX, dispatch or validation
+    /// failure. A rejected matched response invalidates the session.
+    pub fn transact_checked<T, V>(
+        &mut self,
+        command: Command,
+        reply: Reply,
+        payload: &[u8],
+        boundary: Boundary,
+        validate: impl FnOnce(Solicited<'_>) -> Result<T, V>,
+    ) -> Result<T, CheckedFailure<L::Error, V>> {
+        let (ticket, frame) = self
+            .exchange_using(command, reply, payload, Some(boundary), L::publish)
+            .map_err(CheckedFailure::Transport)?;
+        let result = validate(Solicited {
+            ticket,
+            origin: &frame.origin,
+            packet: &self.scratch[..frame.len],
+        });
+        if result.is_err() {
+            self.session.invalidate();
+        }
+        result.map_err(CheckedFailure::Rejected)
+    }
+
+    fn exchange_using(
+        &mut self,
+        command: Command,
+        reply: Reply,
+        payload: &[u8],
+        boundary: Option<Boundary>,
+        publish: impl FnOnce(&mut L, RingKind, &[u8], &[u8]) -> Result<(), Publication<L::Error>>,
+    ) -> Result<(Ticket, Received), Error<L::Error>> {
         if command == Command::FirmwareScatter || reply == Reply::None {
             return Err(Error::InvalidCommand);
         }
+        if boundary.is_some_and(|boundary| boundary.epoch() != self.session.epoch()) {
+            return Err(Error::InvalidBoundary);
+        }
         let deadline = self.deadline()?;
         let ticket = self.publish_using(command, reply, payload, publish)?;
-        let len = match self.wait(ticket, deadline) {
-            Ok(len) => len,
+        match self.wait(ticket, deadline, boundary) {
+            Ok(frame) => Ok((ticket, frame)),
             Err(error) => {
                 self.session.invalidate();
-                return Err(error);
+                Err(error)
             }
-        };
-        reply
-            .decode(command, ticket.sequence(), &self.scratch[..len])
-            .map_err(Error::Wire)
+        }
     }
 
     /// Publish a unified no-reply command and consume its dedicated, sequence-echoing
@@ -494,11 +598,20 @@ impl<'a, L: Link> SessionTransport<'a, L> {
         }
     }
 
-    fn wait(&mut self, ticket: Ticket, deadline: u64) -> Result<usize, Error<L::Error>> {
+    fn wait(
+        &mut self,
+        ticket: Ticket,
+        deadline: u64,
+        boundary: Option<Boundary>,
+    ) -> Result<Received, Error<L::Error>> {
         loop {
             let frame = self.receive_frame(deadline)?;
+            if boundary.is_some_and(|boundary| boundary.clock() != frame.origin.stamp().clock) {
+                return Err(Error::InvalidBoundary);
+            }
+            let accept_solicited = boundary.is_none_or(|boundary| boundary.precedes(frame.origin));
             match frame
-                .route(self.session, self.scratch)
+                .route_with_admission(self.session, self.scratch, accept_solicited)
                 .map_err(Error::Session)?
             {
                 Routed::Event(observation) => self.link.event(observation).map_err(Error::Event)?,
@@ -509,7 +622,7 @@ impl<'a, L: Link> SessionTransport<'a, L> {
                     if completed != ticket {
                         return Err(Error::UnexpectedTicket);
                     }
-                    return Ok(frame.len);
+                    return Ok(frame);
                 }
             }
         }

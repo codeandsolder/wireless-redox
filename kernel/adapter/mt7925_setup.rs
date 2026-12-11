@@ -120,6 +120,16 @@ pub(crate) enum Failure {
     Pause(CloseReport),
 }
 
+/// Explicit laboratory diagnostic result. This is not a production
+/// capability or an adaptive RF policy input.
+#[derive(Debug)]
+pub(crate) enum DiagnosticFailure {
+    Kernel(Error),
+    Exchange(wireless_mt7925::transport::CheckedFailure<
+        dma_link::Error<Error, Error>, wireless_mt7925::hminfo::Error,
+    >),
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PowerState {
     Awake,
@@ -205,6 +215,40 @@ impl Context {
             && self.sleep_policy.state() == pm::State::Runtime
             && self.boot.state() == boot::State::Ready
             && self.boot.epoch() == Some(epoch)
+    }
+
+    /// Run a single fixed diagnostic through the original command engine
+    /// on the exact retained qualified firmware image pair.
+    ///
+    /// The caller holds the exclusive native Port operation and has
+    /// qualified the physical target. No ordinary-operation caller is
+    /// installed until the live diagnostic exchange has been measured.
+    ///
+    /// # Safety
+    /// Prior response producers that could alias this wire sequence have
+    /// been excluded. The mailbox boundary proves host ordering only.
+    #[inline(never)]
+    pub(crate) unsafe fn qualify_hminfo<'a, EV: Events, S: ReceiveSink, D, F>(
+        &self,
+        engine: &Engine<EV, S, D, F>,
+        probe: wireless_mt7925::hminfo::Probe,
+        output: &'a mut wireless_mt7925::hminfo::Capture<'_>,
+    ) -> core::result::Result<wireless_mt7925::hminfo::Exchange<'a>, DiagnosticFailure> {
+        output.clear();
+        if !self.ready_for(self.resources.epoch()) || !engine.matches_mailbox(&self.mailbox) {
+            return Err(DiagnosticFailure::Kernel(EBUSY));
+        }
+        if self.images.digests() != wireless_mt7925::board_policy::Digests::WYSE {
+            return Err(DiagnosticFailure::Kernel(ENOTSUPP));
+        }
+        engine
+            .command(|transport| {
+                // Both the original transaction and this admission
+                // boundary are serialized by the command owner.
+                let boundary = self.mailbox.boundary().map_err(DiagnosticFailure::Kernel)?;
+                probe.exchange(transport, boundary, output).map_err(DiagnosticFailure::Exchange)
+            })
+            .map_err(DiagnosticFailure::Kernel)?
     }
 
     /// Clear the global other-beacon drop bit before admitting a station or radio

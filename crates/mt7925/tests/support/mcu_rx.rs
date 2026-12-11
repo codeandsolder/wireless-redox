@@ -2,7 +2,7 @@
 use core::num::NonZeroU64;
 use wireless_mac80211::telemetry::Clock;
 use wireless_mt7925::{
-    mcu_rx::{self, Origin, Sequencer},
+    mcu_rx::{self, Boundary, Origin, Sequencer},
     pci::RingKind,
     session::Epoch,
 };
@@ -19,6 +19,14 @@ impl Fixture {
                 hz: NonZeroU64::MIN.saturating_add(999),
             },
         ))
+    }
+
+    #[allow(
+        dead_code,
+        reason = "only boundary-aware transport tests sample admission"
+    )]
+    pub const fn boundary(&self) -> Boundary {
+        self.0.boundary()
     }
 
     pub fn stamp(&mut self, ring: RingKind, ticks: u64) -> Result<Origin, mcu_rx::Error> {
