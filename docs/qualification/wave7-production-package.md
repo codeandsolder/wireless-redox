@@ -2180,3 +2180,50 @@ Final status verified-diagnostic-ram. Third original artifacts and
 complete root separately archived, with 151 exact input files and
 original hash manifest verified before and after the fourth build.
 No production runtime recovery, radio, or traffic result implied.
+
+### Rapid retained-FIT development module builds (2026-12-11)
+
+The fourth FIT's physical parser failure was isolated to the terminal
+status marker and MRV length contract. The first corrected RAM module
+(e36b0750) subsequently registered both native PHYs and continued RX
+monitor processing; #404 retains the actual physical session. For
+further development, do not repin/rebuild the entire FIT merely to
+change Rust driver code. Use the same admitted kernel ABI and original
+immutable image module as witnesses:
+
+```sh
+scripts/wave7-development-module.sh OPENWRT KERNEL ABI_SHA256 \
+    ORIGINAL_MODULE SOURCE_REV NEW_EVIDENCE_DIR
+```
+
+This selects the exact committed source using Git archive, invokes the
+original OpenWrt KERNEL_MAKE with WIRELESS_REDOX_COLD_BOOT=1 and a private
+MO directory, applies the real 2048-byte stack gate, and emits the
+uncompressed debug-stripped module, original linked build-ID note,
+source/kernel receipts and hashes. The four ABI inputs must match the
+original admission receipt before and after the build. No package pin,
+FIT, staging partition, or hardware state is changed. The development
+receipt is deliberately distinct from a signed image admission. The
+#404 coldboot-dev-start command owns actual deployment.
+
+Actual e36b0750 reproduction against the fourth admitted RAM kernel:
+all 2870 measured ARM64 frames <=2048 B (module 1216/max2032,
+ath12k 880/max1952, mac448/max1744, cfg253/max1456, ieee73/max544).
+Original four ABI hashes and installed image module hash unchanged.
+The contract test accepts the linked result, rejects changed/missing ABI
+inputs and mutable source names before compilation. ShellCheck passes.
+New binary hash a2b3443702f8857989954cf58dab9007b57fcb18d8f73a96c6f64b99a1cbc946;
+linked note hash 5b66655bd367d13095850090fd3aa13079249330a0e75a13bfd29f40301bbca6.
+This is a new development build, not a byte-identical reproduction of
+the module actually running on the router. Its disposable binary was
+removed after qualification. Logs and receipts in
+coordinator-20261205/admissions/wave7-development-helper-20261211-0501.
+
+The sealed normal-production OpenWrt ed38d918 provider already contains
+the actual 0511 no-bounce DMA patch, header, implementation and linked
+GPL export dma_map_page_no_bounce (Module.symvers line 863). The existing
+normal-abi.sha256 receipt was reverified without rebuild. #354 received
+the exact normal kernel path (issue comment 7609246958); do not use the
+older retained 0713 diagnostic provider for the powered/PPE composite.
+The production module entry remains gated by #354/#355; no premature
+release source pin change.
