@@ -673,7 +673,9 @@ impl Snapshot {
             Class::PacketCounter { radio, .. } => {
                 radio.device == scope.device && radio.radio == scope.radio
             }
-            Class::WlanGlobal(device) => device == scope.device,
+            Class::WlanGlobal(device) | Class::DeviceCounter { device, .. } => {
+                device == scope.device
+            }
             _ => false,
         };
         if self.peer.address != evidence.peer
