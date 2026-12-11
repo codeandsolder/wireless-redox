@@ -7,7 +7,16 @@ umask 077
 here=$(cd -- "$(dirname -- "$0")" && pwd)
 # shellcheck source=wave7-production-package.sh
 source "$here/wave7-production-package.sh"
-[[ $# == 7 ]] || fail 'usage: OPENWRT KERNEL ABI_SHA256 ADMISSION_DIR ORIGINAL_MODULE SOURCE_REV NEW_EVIDENCE_DIR'
+[[ $# == 8 ]] || fail 'usage: PROFILE OPENWRT KERNEL ABI_SHA256 ADMISSION_DIR ORIGINAL_MODULE SOURCE_REV NEW_EVIDENCE_DIR'
+profile=$1
+shift
+original_name=wireless_ath12k_coldboot_native
+case "$profile" in
+    coldboot) module=$original_name; powered=0; idle=0 ;;
+    powered-reo) module=wireless_ath12k_powered_diagnostic; powered=1; idle=0 ;;
+    powered-idle) module=wireless_ath12k_powered_diagnostic; powered=1; idle=1 ;;
+    *) fail 'unknown development module profile' ;;
+esac
 tree=$(realpath -e "$1")
 kernel=$(realpath -e "$2")
 abi=$(realpath -e "$3")
@@ -16,7 +25,6 @@ original=$(realpath -e "$5")
 revision=$6
 evidence=$(realpath -m "$7")
 repo=$(git -C "$here" rev-parse --show-toplevel)
-module=wireless_ath12k_coldboot_native
 [[ $revision =~ ^[0-9a-f]{40}$ ]] &&
     [[ $(git -C "$repo" rev-parse --verify "$revision^{commit}") == "$revision" ]] ||
     fail 'exact committed wireless source required'
@@ -29,12 +37,13 @@ for setting in CONFIG_ARM64 CONFIG_RUST CONFIG_MODULES; do
     rg -Fxq "$setting=y" "$kernel/.config"
 done
 reject_match '^CONFIG_(MODULE_UNLOAD|CFG80211|MAC80211)=[ym]$' "$kernel/.config"
-test "$(modinfo -F name "$original")" = "$module"
+test "$(modinfo -F name "$original")" = "$original_name"
 vermagic=$(modinfo -F vermagic "$original")
 [[ -n "$vermagic" && " $vermagic " != *" mod_unload "* ]] || fail 'wrong diagnostic module vermagic'
 # The caller's admitted ABI receipt must cover the actual Kbuild inputs,
 # not simply a set of unrelated, valid hashes.
-inputs=$(sha256sum "$kernel/.config" "$kernel/Module.symvers"     "$kernel/rust/libkernel.rmeta" "$kernel/include/generated/autoconf.h")
+inputs=$(sha256sum "$kernel/.config" "$kernel/Module.symvers" \
+    "$kernel/rust/libkernel.rmeta" "$kernel/include/generated/autoconf.h")
 while IFS= read -r line; do
     rg -Fxq -- "$line" "$abi" || fail 'admitted kernel ABI input differs'
 done <<< "$inputs"
@@ -56,9 +65,14 @@ while IFS= read -r line; do
     rg -Fxq -- "$line" "$admission/inputs.sha256" || fail 'admitted RAM image input differs'
 done <<< "$admitted_inputs"
 module_dir=$(dirname "$original")
-test "${module_dir##*/}" = "$release" && test "${original##*/}" = "$module.ko" ||
+test "${module_dir##*/}" = "$release" && test "${original##*/}" = "$original_name.ko" ||
     fail 'original module must be in the admitted release inventory'
 test -f "$admission/module-closure.json" || fail 'admitted module closure required'
+# Distinct names still replace the one original native radio owner.
+jq -e --arg old "$original_name" --arg new "$module" \
+    '.modules | has($old) and ($old == $new or (has($new) | not))' \
+    "$admission/module-closure.json" >/dev/null ||
+    fail 'admitted module inventory has conflicting radio owners'
 mkdir -m 700 -- "$evidence"
 printf '%s\n' incomplete > "$evidence/status"
 work=$(mktemp -d "$evidence/work.XXXXXXXX")
@@ -69,11 +83,13 @@ printf '%s\n' "$admitted_inputs" > "$evidence/admitted-inputs.sha256"
 sha256sum "$admission/"{status,openwrt-revision,kernel-release,inputs.sha256,module-closure.json} \
     > "$evidence/admission-receipt.sha256"
 printf '%s\n' "$revision" > "$evidence/module-source.txt"
+printf '%s\n' "$profile" > "$evidence/module-profile.txt"
 git -C "$tree" rev-parse HEAD > "$evidence/openwrt-revision"
 sha256sum "$original" > "$evidence/original-module.sha256"
 mkdir "$work/source" "$work/module"
 git -C "$repo" archive "$revision" | tar -xf - -C "$work/source"
-cmp "$work/source/kernel/probe/patches/0002-genl-native-dispatch.patch"     "$tree/target/linux/qualcommbe/patches-6.18/0508-netlink-native-family-dispatch-and-socket-cookie.patch"
+cmp "$work/source/kernel/probe/patches/0002-genl-native-dispatch.patch" \
+    "$tree/target/linux/qualcommbe/patches-6.18/0508-netlink-native-family-dispatch-and-socket-cookie.patch"
 # Use the original OpenWrt KERNEL_MAKE, including its managed compiler,
 # target linker, Rust metadata and architecture selection. MO isolates all
 # regenerable objects from the source checkout and admitted kernel.
@@ -81,10 +97,30 @@ cat > "$work/development.mk" <<'MAKE'
 .PHONY: wave7-development-module
 wave7-development-module:
 	test "$(LINUX_DIR)" -ef "$(DEV_KERNEL)"
-	$(KERNEL_MAKE) M="$(DEV_SOURCE)" MO="$(DEV_OUTPUT)" WIRELESS_REDOX_COLD_BOOT=1 modules
+	$(KERNEL_MAKE) M="$(DEV_SOURCE)" MO="$(DEV_OUTPUT)" WIRELESS_REDOX_COLD_BOOT=1 WIRELESS_REDOX_POWERED_DIAGNOSTIC=$(DEV_POWERED) WIRELESS_REDOX_POWERED_IDLE_TRIAL=$(DEV_IDLE) modules
 MAKE
-make -C "$tree/package/kernel/wireless-redox" "TOPDIR=$tree" -f Makefile     -f "$work/development.mk" "DEV_KERNEL=$kernel"     "DEV_SOURCE=$work/source/kernel/production/ath12k"     "DEV_OUTPUT=$work/module" -j8 V=s wave7-development-module > "$evidence/build.log" 2>&1
-"$work/source/kernel/probe/check-stack.sh" 2048     "$work/module/"{module,wireless_ieee80211,wireless_mac80211,wireless_cfg80211,wireless_ath12k}.o     > "$evidence/stack.log"
+make -C "$tree/package/kernel/wireless-redox" "TOPDIR=$tree" -f Makefile \
+    -f "$work/development.mk" "DEV_KERNEL=$kernel" \
+    "DEV_SOURCE=$work/source/kernel/production/ath12k" \
+    "DEV_OUTPUT=$work/module" "DEV_POWERED=$powered" "DEV_IDLE=$idle" \
+    -j8 V=s wave7-development-module > "$evidence/build.log" 2>&1
+# Verify actual Kbuild switch selection; an older source may ignore a
+# newly introduced switch instead of refusing it.
+check_cfg() {
+    local cfg=$1 expected=$2 present=0
+    if rg -q -- "(^|[[:space:]])--cfg=wireless_redox_${cfg}([[:space:]]|$)" "$work/module/.module.o.cmd"; then
+        present=1
+    fi
+    test "$present" = "$expected" || fail "actual module configuration differs: $cfg"
+}
+test -s "$work/module/.module.o.cmd"
+check_cfg cold_boot 1
+check_cfg powered_diagnostic "$powered"
+check_cfg powered_idle_trial "$idle"
+printf 'cold_boot=1\npowered_diagnostic=%s\npowered_idle_trial=%s\n' "$powered" "$idle" > "$evidence/module-config.txt"
+"$work/source/kernel/probe/check-stack.sh" 2048 \
+    "$work/module/"{module,wireless_ieee80211,wireless_mac80211,wireless_cfg80211,wireless_ath12k}.o \
+    > "$evidence/stack.log"
 # Retain a smaller uncompressed ELF suitable for tmpfs insmod, preserving
 # the exact linked build ID. No package or boot policy is changed.
 llvm-objcopy --strip-debug "$work/module/$module.ko" "$work/$module.ko"
@@ -98,7 +134,7 @@ test -z "$(modinfo -F alias "$work/$module.ko")" || fail 'development module mus
 # one replacement. Reflink where available; never alter image files.
 mkdir "$work/closure"
 cp -a --reflink=auto "$module_dir/." "$work/closure/"
-rm -- "$work/closure/$module.ko"
+rm -- "$work/closure/$original_name.ko"
 cp "$work/$module.ko" "$work/closure/"
 audit="$tree/scripts/wave7/host/wmi-transport-lifetime/audit-kernel-module-closure.py"
 uv run --offline --no-project python -B "$audit" \
@@ -106,8 +142,9 @@ uv run --offline --no-project python -B "$audit" \
     --linked-image "$ram_debug" "$ram_image" --nm llvm-nm \
     --kernel "$release" --vermagic "$vermagic" --require-module "$module.ko" \
     > "$evidence/module-closure.json"
-jq -e --arg module "$module" --slurpfile original "$admission/module-closure.json" \
-    'del(.modules[$module]) == ($original[0] | del(.modules[$module]))' \
+jq -e --arg old "$original_name" --arg new "$module" --slurpfile original "$admission/module-closure.json" \
+    '(.modules | has($new) and ($old == $new or (has($old) | not))) and
+     (del(.modules[$new]) == ($original[0] | del(.modules[$old])))' \
     "$evidence/module-closure.json" >/dev/null ||
     fail 'development module closure differs from the original provider inventory'
 sha256sum -c "$evidence/abi-inputs.sha256"
