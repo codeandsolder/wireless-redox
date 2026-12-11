@@ -1090,6 +1090,23 @@ mod startup_codegen {
         wireless_ath12k::ppe_direct_switch::peer_route::RoutePort<'_>,
     ) -> core::result::Result<bool, htc::PublishError> = Controller::publish_ppe_route;
     #[used]
+    static PPDU_PREPARE: fn(
+        &Controller,
+        wireless_ath12k::transport::Radio,
+        u16,
+    ) -> core::result::Result<Option<htc::Pending>, htc::PrepareError> =
+        Controller::prepare_ppdu_stats;
+    #[used]
+    static PPDU_INSPECT_USER: fn(
+        &Controller,
+        BootIdentity,
+        &[u8],
+        wireless_ath12k::ppdu_telemetry::PeerTid,
+    ) -> core::result::Result<
+        Option<wireless_ath12k::ppdu_telemetry::local::CurrentUser>,
+        wireless_ath12k::ppdu_telemetry::local::Error,
+    > = Controller::inspect_wbe_ppdu_user;
+    #[used]
     static UL_OFDMA_PREPARE: fn(
         &Controller,
         wireless_ath12k::ul_ofdma::Request<'_>,
