@@ -495,6 +495,75 @@ fn link_query_ce_publication_and_stamped_ingress_share_one_owner() -> Test {
     })
 }
 
+#[test]
+fn echo_receipt_does_not_retire_an_unqualified_link_response_route() -> Test {
+    with_query(|transport, endpoint, peers, authority, route, query| {
+        let routes = [route];
+        let cohort = local_cohort(query, &routes)?;
+        let mut scratch = [0; 20];
+        let frame =
+            check(transport.prepare_link_query(query, &cohort, peers, authority, &mut scratch))?;
+        let ticket = frame.ticket();
+        let mut query_pending = [pending(frame)?];
+        let backend = Backend::default();
+        let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+        let mut tx = check(Tx::new(&mut Some((
+            initialize(HTC_PIPE)?.tx.ok_or("source")?,
+            backend,
+            &mut slots,
+        ))))?;
+        assert_eq!(
+            check(check(transport.publish_link_query(
+                ticket,
+                &cohort,
+                peers,
+                authority,
+                |transport| tx.submit_htc(HTC_PIPE, transport, &mut query_pending, None)
+            ))?)?,
+            1
+        );
+
+        // Send a real echo after the query on the same CE owner. Ingress
+        // is deliberately reordered: the firmware ordering contract is not
+        // qualified, so a valid echo receipt cannot stand in for that fence.
+        let echo = check(transport.prepare_echo())?;
+        let echo_ticket = echo.ticket();
+        assert_eq!(echo_ticket.endpoint(), endpoint);
+        let mut echo_pending = [super::vdev_packet(echo, 42)?];
+        assert_eq!(
+            check(tx.submit_htc(HTC_PIPE, transport, &mut echo_pending, None))?,
+            1
+        );
+        let mut payload = [1, 0xd0, 1, 0, 4, 0, 0x36, 0, 0, 0, 0, 0];
+        payload[8..].copy_from_slice(&echo_ticket.cookie().get().to_le_bytes());
+        let reply = wmi_fixture::htc_event(endpoint, &payload)?;
+        let Inbound::Echo {
+            receipt: Some(receipt),
+            poll_tx_pipe,
+        } = check(transport.receive(PIPE.boot, 2, &reply, None))?
+        else {
+            return Err("echo receipt".into());
+        };
+        assert_eq!(receipt.ticket(), echo_ticket);
+        assert_eq!(poll_tx_pipe, HTC_PIPE.pipe);
+        assert_eq!(transport.take_echo_receipt(echo_ticket), Some(receipt));
+        assert!(transport.link_query_awaiting(ticket));
+        assert_eq!(
+            transport.link_query_ingress_fenced(ticket),
+            Err(Error::DynamicLink(LinkError::State))
+        );
+
+        let report = response(endpoint, route.vif.target)?;
+        let Inbound::LinkQueryReport { stamp, .. } =
+            check(transport.receive(PIPE.boot, 2, &report, None))?
+        else {
+            return Err("delayed link report".into());
+        };
+        assert_eq!(stamp.ticket(), ticket);
+        verify_report_retirement(transport, peers, authority, route, query, stamp)
+    })
+}
+
 fn verify_report_retirement(
     transport: &mut Transport,
     peers: &Registry<'_>,
