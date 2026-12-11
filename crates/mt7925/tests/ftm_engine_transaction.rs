@@ -1744,12 +1744,12 @@ mod physical_route {
         mmio::{Io, Registers},
     };
 
-    const ROUTE: u32 = 0x21e1c;
-    const READY: u32 = 0x21460;
-    const L1: u32 = 0x155024;
+    const ROUTE: u32 = 0x0002_1e1c;
+    const READY: u32 = 0x0002_1460;
+    const L1: u32 = 0x0015_5024;
     const L2: u32 = 0x120;
-    const WINDOW: u32 = 0x130000;
-    const STATE: u32 = 0x02267e48;
+    const WINDOW: u32 = 0x0013_0000;
+    const STATE: u32 = 0x0226_7e48;
 
     struct Bus {
         device: Device,
@@ -1798,7 +1798,7 @@ mod physical_route {
                 }
                 READY => {
                     bus.device.idle();
-                    assert_eq!(bus.ready & 0xf0000000, 0xf0000000);
+                    assert_eq!(bus.ready & 0xf000_0000, 0xf000_0000);
                     assert_eq!(value, bus.ready | (1 << 28));
                     bus.acks += 1;
                     if !bus.ignore_ack {
@@ -1853,13 +1853,13 @@ mod physical_route {
             device.registers.insert(STATE, 6);
             device
                 .registers
-                .insert(0x0225dae4, u32::from_ne_bytes(input.bias.to_ne_bytes()));
+                .insert(0x0225_dae4, u32::from_ne_bytes(input.bias.to_ne_bytes()));
             let bus = Rc::new(RefCell::new(Bus {
                 device,
                 l1: 0x1234,
-                l2: 0x87654320,
+                l2: 0x8765_4320,
                 route: 0xd803,
-                ready: 0xe0000012,
+                ready: 0xe000_0012,
                 acks: 0,
                 route_writes: 0,
                 ignore_ack: false,
@@ -1869,7 +1869,7 @@ mod physical_route {
                 owner: Owner::new(
                     Profile::qualify(EPOCH, Identity::WYSE, Digests::WYSE).ok_or("profile")?,
                 ),
-                registers: Registers::new(Access(bus.clone()), 0x200000),
+                registers: Registers::new(Access(bus.clone()), 0x0020_0000),
                 bus,
             })
         }
@@ -1994,12 +1994,15 @@ mod physical_route {
         )?;
         assert_eq!(f.bus.borrow().acks, 2);
         // Preserve a concurrently changed unowned route field.
-        f.bus.borrow_mut().route |= 0x10000;
+        f.bus.borrow_mut().route |= 0x0001_0000;
         check(f.owner.restore(&mut f.registers, NonZeroU64::MIN))?;
-        assert_eq!(f.bus.borrow().route, 0x1d803);
+        assert_eq!(f.bus.borrow().route, 0x0001_d803);
         assert!(!f.owner.active());
         assert!(!f.owner.faulted());
-        assert_eq!((f.bus.borrow().l1, f.bus.borrow().l2), (0x1234, 0x87654320));
+        assert_eq!(
+            (f.bus.borrow().l1, f.bus.borrow().l2),
+            (0x1234, 0x8765_4320)
+        );
         Ok(())
     }
 
@@ -2087,7 +2090,7 @@ mod physical_route {
             .borrow_mut()
             .device
             .registers
-            .insert(0x0225dab8, 1 << 16);
+            .insert(0x0225_dab8, 1 << 16);
         assert!(f.advance(&mut tx).is_err());
         assert!(f.owner.faulted());
         assert_eq!(f.bus.borrow().device.writes, 0);

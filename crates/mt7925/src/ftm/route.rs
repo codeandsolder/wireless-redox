@@ -168,7 +168,7 @@ impl Owner {
             .ok_or(Error::Identity)
     }
 
-    fn fault<T, E>(&mut self, result: Result<T, Error<E>>) -> Result<T, Error<E>> {
+    const fn fault<T, E>(&mut self, result: Result<T, Error<E>>) -> Result<T, Error<E>> {
         if result.is_err() {
             self.faulted = true;
             if let Some(session) = self.active.as_mut() {
@@ -485,12 +485,12 @@ impl Owner {
         let mut io = self
             .engine(registers, session, transaction.owner, delay)
             .map_err(WorkError::Route)?;
-        if transaction.state == WorkState::Pending {
-            if let Err(error) = transaction.engine.cancel(&mut io) {
-                transaction.state = WorkState::Done;
-                self.faulted = true;
-                return Err(WorkError::Cancel(error));
-            }
+        if transaction.state == WorkState::Pending
+            && let Err(error) = transaction.engine.cancel(&mut io)
+        {
+            transaction.state = WorkState::Done;
+            self.faulted = true;
+            return Err(WorkError::Cancel(error));
         }
         transaction.state = WorkState::Done;
         io.acknowledge(transaction.owner)
@@ -614,13 +614,16 @@ fn fields<B: mmio::Io, const N: usize>(
 }
 
 fn phy<B: mmio::Io>(registers: &mut Registers<B>) -> Result<PhyTimingInput, Error<B::Error>> {
-    let [a, b, c, d, e, f, g, width_config] = fields(
+    let timing = fields(
         registers,
         Banks::new(0, 0).ok_or(Error::Input)?.timing_ports(),
     )?;
+    let Some((words, [width_config])) = timing.split_first_chunk::<7>() else {
+        return Err(Error::Input);
+    };
     Ok(PhyTimingInput {
-        words: [a, b, c, d, e, f, g],
-        width_config,
+        words: *words,
+        width_config: *width_config,
     })
 }
 
@@ -730,7 +733,7 @@ struct Engine<'a, B, D> {
     retired: bool,
 }
 
-fn allowed(address: u32) -> bool {
+const fn allowed(address: u32) -> bool {
     matches!(
         address,
         0x8308_0004
