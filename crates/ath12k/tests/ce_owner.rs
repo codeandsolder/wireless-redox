@@ -1463,6 +1463,14 @@ fn radio_initialized_from_with_ul(
             wireless_ath12k::wmi_init::MemoryProfile::Low256,
         )?
     };
+    radio_initialized_with_plan(transport, wmi, plan)
+}
+
+fn radio_initialized_with_plan(
+    mut transport: Transport,
+    wmi: Endpoint,
+    plan: wireless_ath12k::wmi_init::Plan,
+) -> Result<(Transport, Endpoint), String> {
     let hardware = wmi_fixture::hardware(plan)?;
     let mut link_slots = [wireless_ath12k::rx_link::State::Vacant; 2];
     let idle = wmi_fixture::idle(&hardware, &mut link_slots)?;
@@ -3244,6 +3252,9 @@ fn program_vdev_runtime(
 
 #[path = "support/twt_ingress.rs"]
 mod twt_ingress;
+
+#[path = "support/smps_control_integration.rs"]
+mod smps_control_integration;
 
 #[path = "support/beacon_owner.rs"]
 mod beacon_owner;

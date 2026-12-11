@@ -160,8 +160,12 @@ impl Profile {
 }
 
 /// Exact complete WMI parameter command, including the message header.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Command([u8; 20]);
+#[derive(Debug, Eq, PartialEq)]
+#[must_use = "publish or explicitly retire the original armed command"]
+pub struct Command {
+    ticket: Ticket,
+    bytes: [u8; 20],
+}
 
 fn words<const N: usize>(out: &mut [u8; N], fields: impl IntoIterator<Item = u32>) {
     for (dst, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(fields) {
@@ -170,20 +174,31 @@ fn words<const N: usize>(out: &mut [u8; N], fields: impl IntoIterator<Item = u32
 }
 
 impl Command {
-    fn encode(route: Route, param: Parameter) -> Self {
-        let (selector, value) = param.wire();
+    fn encode(ticket: Ticket) -> Self {
+        let (selector, value) = ticket.param.wire();
         let mut out = [0; 20];
         words(
             &mut out,
-            [PARAM, 0x00da_000c, route.vif.vdev, selector, value],
+            [PARAM, 0x00da_000c, ticket.route.vif.vdev, selector, value],
         );
-        Self(out)
+        Self { ticket, bytes: out }
     }
 
     /// Borrow the complete command for original transport publication.
     #[must_use = "publish the full command with its original ticket"]
     pub const fn bytes(&self) -> &[u8] {
-        &self.0
+        &self.bytes
+    }
+
+    // Move the original command into its unique transport reservation.
+    pub(crate) const fn into_parts(self) -> (Ticket, [u8; 20]) {
+        (self.ticket, self.bytes)
+    }
+
+    /// The original armed firmware operation.
+    #[must_use = "correlate publication with the original controller"]
+    pub const fn ticket(&self) -> Ticket {
+        self.ticket
     }
 }
 
@@ -194,6 +209,49 @@ pub struct Ticket {
     owner: NonZeroU64,
     serial: u64,
     param: Parameter,
+}
+
+impl Ticket {
+    /// Exact VDEV on which the operation was authorized.
+    #[must_use = "bind the command to the original firmware VDEV"]
+    pub const fn target(self) -> VifTarget {
+        self.route.vif
+    }
+}
+
+/// Fresh evidence from the original RF and controller owner, sampled
+/// under its existing publication serialization.
+#[derive(Clone, Copy, Debug)]
+pub struct PolicyEvidence {
+    /// Original live route.
+    pub route: Route,
+    /// Original controller reservation.
+    pub owner: NonZeroU64,
+    /// Complete affected physical resource scope.
+    pub coverage: Coverage,
+    /// Fresh shared RF/coexistence admission.
+    pub context: Context,
+}
+
+/// Exclusive borrow of the original authorization through CE publication.
+#[derive(Debug)]
+pub enum Authorization<'a> {
+    /// Firmware-owned STA policy, with fresh original scope evidence.
+    Policy {
+        /// Original controller, retained until the CE outcome.
+        controller: &'a mut FirmwareControl,
+        /// Fresh controller and RF admission.
+        evidence: PolicyEvidence,
+    },
+    /// Host-owned peer TX restriction, with fresh shared scheduler evidence.
+    Peer {
+        /// Original shared mode authority.
+        authority: &'a Authority,
+        /// Fresh RF/coexistence admission.
+        context: Context,
+        /// Qualified actual local transmit NSS.
+        local_tx_nss: Streams,
+    },
 }
 
 /// Result of actual transport publication, not hardware completion.
@@ -248,12 +306,16 @@ impl FirmwareControl {
         if profile.radio != route.vif.radio {
             return Err(Error::Identity);
         }
-        if role != Role::Station
-            || ctx.managed.eml_active
-            || ctx.managed.tdls
-            || retired_shared.is_some_and(|a| a.view().phase != Phase::Closed)
-        {
+        if role != Role::Station || ctx.managed.eml_active || ctx.managed.tdls {
             return Err(Error::Blocked);
+        }
+        if let Some(authority) = retired_shared {
+            if authority.binding() != route.shared || authority.role() != role {
+                return Err(Error::Identity);
+            }
+            if authority.view().phase != Phase::Closed {
+                return Err(Error::Blocked);
+            }
         }
         Ok(Self {
             route,
@@ -310,7 +372,34 @@ impl FirmwareControl {
             return Err(Error::Blocked);
         }
         self.state = State::Armed(ticket);
-        Ok(Command::encode(self.route, ticket.param))
+        Ok(Command::encode(ticket))
+    }
+
+    pub(crate) fn validate_armed(
+        &self,
+        ticket: Ticket,
+        evidence: PolicyEvidence,
+    ) -> Result<(), Error> {
+        if self.state != State::Armed(ticket) {
+            return Err(Error::State);
+        }
+        if evidence.route != self.route
+            || evidence.owner != self.owner
+            || evidence.coverage != self.coverage
+        {
+            return Err(Error::Identity);
+        }
+        self.route.check(evidence.context)?;
+        if evidence.context.managed.eml_active || evidence.context.managed.tdls {
+            return Err(Error::Blocked);
+        }
+        Ok(())
+    }
+
+    // Only the scoped transport commit calls this, after the exact armed
+    // controller was checked and held exclusively through the CE doorbell.
+    pub(crate) const fn commit_sent(&mut self, ticket: Ticket) {
+        self.state = State::Drain(ticket);
     }
 
     /// Cancel an unarmed reservation, with no possible firmware publication.
@@ -538,12 +627,77 @@ impl ChainStage {
 /// Exact live peer binding and advisory shared scheduler snapshot.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PeerProjection {
+    peer: Resolved,
+    peer_revision: u64,
+    selection: Selection,
+    bytes: [u8; 28],
+}
+
+impl PeerProjection {
     /// Original live registry route.
-    pub peer: Resolved,
+    #[must_use = "retain the original peer incarnation"]
+    pub const fn peer(&self) -> Resolved {
+        self.peer
+    }
+
     /// Original shared mode revision and TX restriction.
-    pub selection: Selection,
+    #[must_use = "retain the mode revision through actual publication"]
+    pub const fn selection(&self) -> Selection {
+        self.selection
+    }
+
     /// Complete WMI peer MIMO-PS command.
-    pub bytes: [u8; 28],
+    #[must_use = "publish only after revalidating this original projection"]
+    pub const fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub(crate) const fn peer_revision(&self) -> u64 {
+        self.peer_revision
+    }
+
+    /// Revalidate the exact shared and firmware peer revisions immediately
+    /// before the original transport publication under their serialization.
+    /// # Errors
+    /// Replaced peer, reassociation, changed mode or closed admission.
+    pub fn validate(
+        &self,
+        registry: &Registry<'_>,
+        authority: &Authority,
+        ctx: Context,
+        local_tx_nss: Streams,
+    ) -> Result<(), Error> {
+        if registry.live_link(self.peer.link)? != self.peer
+            || registry.tx_revision(self.peer.link)? != self.peer_revision
+        {
+            return Err(Error::Identity);
+        }
+        validate_peer_selection(&self.peer, &self.selection, authority, ctx, local_tx_nss)
+    }
+}
+
+// The encoded command is immutable; its original owner revision contains
+// every change to the peer mode. Revalidate that revision directly rather
+// than constructing a second complete command on the kernel stack.
+pub(crate) fn validate_peer_selection(
+    original: &Resolved,
+    selection: &Selection,
+    authority: &Authority,
+    ctx: Context,
+    local_tx_nss: Streams,
+) -> Result<(), Error> {
+    Route {
+        vif: original.spec.vif,
+        shared: selection.binding,
+    }
+    .check(ctx)?;
+    if authority.binding() != selection.binding
+        || authority.addresses().peer != original.spec.address
+        || authority.selection(ctx, local_tx_nss)? != *selection
+    {
+        return Err(Error::Identity);
+    }
+    Ok(())
 }
 
 /// Project the admitted peer mode, never the local station's RX policy.
@@ -562,9 +716,14 @@ pub fn peer_projection(
     local_tx_nss: Streams,
 ) -> Result<PeerProjection, Error> {
     route.check(ctx)?;
-    if peer.spec.vif != route.vif || registry.live_link(peer.link)? != peer {
+    if peer.spec.vif != route.vif
+        || registry.live_link(peer.link)? != peer
+        || authority.binding() != route.shared
+        || authority.addresses().peer != peer.spec.address
+    {
         return Err(Error::Identity);
     }
+    let peer_revision = registry.tx_revision(peer.link)?;
     let selection = authority.selection(ctx, local_tx_nss)?;
     if selection.binding != route.shared {
         return Err(Error::Identity);
@@ -590,6 +749,7 @@ pub fn peer_projection(
     );
     Ok(PeerProjection {
         peer,
+        peer_revision,
         selection,
         bytes,
     })
