@@ -269,3 +269,7 @@ peer observation, TX monitor and PPE control/route tests. Earlier
 pre-PPE reconciliation passed the full strict workspace gate and actual
 ARM64 probe (3128 frames, max2032 B). Final combined strict and target
 checks are required before publication. No physical feature admission.
+
+Final combined PPE ARM64 probe: actual compilation passed; 3261 measured
+frames (1571 adapter, 937 ath12k, 452 mac80211, 232 cfg80211, 69 ieee80211),
+maximum 2032 bytes. No oversize frame. Current main merges without conflicts.
