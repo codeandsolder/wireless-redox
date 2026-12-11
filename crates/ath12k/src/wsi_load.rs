@@ -141,8 +141,8 @@ pub struct Member<'a> {
 pub struct Peer {
     /// Current primary link incarnation from the existing committed owner.
     pub primary: Resolved,
-    /// Qualified participating hardware-link bitset.
-    pub participating: u8,
+    /// Qualified non-primary participating hardware-link bitset.
+    pub participating: u16,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -239,19 +239,20 @@ impl Topology {
         peer: Peer,
         loads: &mut [Load; MAX_DEVICES],
     ) -> Result<u16, Error> {
-        let primary = registry.live_link(peer.primary.link)?;
+        let primary = registry.primary_route(peer.primary.station)?;
         if primary != peer.primary || !registry.associated(primary.link)? {
             return Err(Error::Association);
         }
         let mld = primary.mld.ok_or(Error::Association)?;
         let device = self.device(primary)?;
-        let mut mask = 0u8;
+        let mut mask = 0u16;
         let mut destinations = 0u8;
         let mut error = None;
         registry.visit_live_links(primary.station, |route| {
             let checked = (|| {
+                registry.tx_revision(route.link)?;
                 let route_device = self.device(route)?;
-                let bit = 1u8
+                let bit = 1u16
                     .checked_shl(u32::from(route.spec.hardware_link))
                     .ok_or(Error::Identity)?;
                 if mask & bit != 0 || route.mld != Some(mld) {
@@ -259,7 +260,9 @@ impl Topology {
                 }
                 mask |= bit;
                 if peer.participating & bit != 0 {
-                    if !registry.associated(route.link)? {
+                    // The recovered stock primary-marked link is never
+                    // a WSI contribution, including on the primary chip.
+                    if route.link == primary.link || !registry.associated(route.link)? {
                         return Err(Error::Association);
                     }
                     destinations |= 1 << route_device;
@@ -308,6 +311,9 @@ impl Topology {
         registry: &Registry<'_>,
         peers: &[Peer],
     ) -> Result<[Load; MAX_DEVICES], Error> {
+        if !registry.matches_inventory(&self.inventory) {
+            return Err(Error::Identity);
+        }
         let mut loads = [Load::default(); MAX_DEVICES];
         // MLD IDs are unique in the existing registry's negotiated namespace.
         let mut seen = [0u64; peer::MLD_COUNT / 64];
@@ -319,6 +325,17 @@ impl Topology {
                 return Err(Error::Duplicate);
             }
             *word |= bit;
+        }
+        let mut complete = true;
+        registry.visit_primary_routes(|primary| {
+            complete &= primary.mld.is_some_and(|mld| {
+                let mld = usize::from(mld);
+                seen.get(mld / 64)
+                    .is_some_and(|word| word & (1u64 << (mld % 64)) != 0)
+            });
+        })?;
+        if !complete {
+            return Err(Error::Association);
         }
         Ok(loads)
     }
@@ -353,6 +370,24 @@ pub enum Outcome {
 struct RadioState {
     submitted: Option<Load>,
     pending: Option<Ticket>,
+}
+
+/// Exclusively validated original radio reservation. Only the CE
+/// transaction commits it; dropping it preserves the pending operation.
+pub(crate) struct Publication<'a> {
+    state: &'a mut RadioState,
+    ticket: Ticket,
+}
+
+impl Publication<'_> {
+    pub(crate) const fn commit(self) {
+        self.state.pending = None;
+        self.state.submitted = Some(self.ticket.load);
+    }
+
+    pub(crate) const fn cancel(self) {
+        self.state.pending = None;
+    }
 }
 
 /// One group-wide owner for topology projections and per-radio commands.
@@ -395,7 +430,7 @@ impl Owner {
     }
 
     /// Stage a complete committed association snapshot. The caller supplies
-    /// every eligible MLD once, including all actual primary migrations,
+    /// every committed MLD once (explicit zero for no eligible links), including all actual primary migrations,
     /// creates/deletes and reconfigurations in this revision. An empty
     /// list explicitly clears the counts. Existing published or pending
     /// commands retain their original revision; the new desired snapshot
@@ -550,10 +585,7 @@ impl Owner {
     /// # Errors
     /// Closed/blocked authority, superseded revision or invalid ticket.
     pub fn validate(&self, ticket: Ticket) -> Result<(), Error> {
-        let state = &self.states[self.topology.radio_index(ticket.radio)?];
-        if state.pending != Some(ticket) {
-            return Err(Error::Identity);
-        }
+        self.validate_pending(ticket)?;
         if self.closed
             || self.block_depth != 0
             || self
@@ -563,6 +595,58 @@ impl Owner {
             return Err(Error::Busy);
         }
         Ok(())
+    }
+
+    /// Check the exact outstanding reservation, even when its revision
+    /// was superseded or admission closed.
+    ///
+    /// # Errors
+    /// Foreign or already settled ticket.
+    pub fn validate_pending(&self, ticket: Ticket) -> Result<(), Error> {
+        let state = &self.states[self.topology.radio_index(ticket.radio)?];
+        if state.pending != Some(ticket) {
+            return Err(Error::Identity);
+        }
+        Ok(())
+    }
+
+    /// Revalidate the retained committed input against the original live
+    /// registry while the transport transaction holds peer serialization.
+    /// The upper owner must serialize changes to participation eligibility.
+    ///
+    /// # Errors
+    /// Stale ticket, invalid topology or a changed absolute projection.
+    pub fn validate_snapshot(
+        &self,
+        ticket: Ticket,
+        registry: &Registry<'_>,
+        peers: &[Peer],
+    ) -> Result<(), Error> {
+        self.validate(ticket)?;
+        let snapshot = self.desired.ok_or(Error::Busy)?;
+        if self.topology.project(registry, peers)? != snapshot.loads {
+            return Err(Error::Identity);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn publication(
+        &mut self,
+        ticket: Ticket,
+        registry: &Registry<'_>,
+        peers: &[Peer],
+    ) -> Result<Publication<'_>, Error> {
+        self.validate_snapshot(ticket, registry, peers)?;
+        self.cancellation(ticket)
+    }
+
+    pub(crate) fn cancellation(&mut self, ticket: Ticket) -> Result<Publication<'_>, Error> {
+        let index = self.topology.radio_index(ticket.radio)?;
+        let state = &mut self.states[index];
+        if state.pending != Some(ticket) {
+            return Err(Error::Identity);
+        }
+        Ok(Publication { state, ticket })
     }
 
     /// Settle the original reservation after actual transport publication.

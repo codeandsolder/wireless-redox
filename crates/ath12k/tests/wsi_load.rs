@@ -8,6 +8,7 @@ use wireless_ath12k::{
         WireEvent,
     },
     platform_lifecycle::{self as platform, Inventory, Recovery},
+    primary_migration as migration,
     transport::{BootIdentity, Radio, VifTarget},
     wmi::{Message, Services},
     wmi_assoc::{Association, LinkFlags, MAX_BYTES, Mlo},
@@ -118,7 +119,7 @@ fn add_peer(
     let address = [2, 1, 0, 0, number, 255];
     let station = checked(registry.create_station(address, Mode::FirmwareMld))?;
     let mut primary: Option<Resolved> = None;
-    let mut participating = 0u8;
+    let mut participating = 0u16;
     for &(device, pdev, hardware) in routes {
         let peer_mac = [2, 2, 0, 0, number, hardware];
         let vif = VifTarget {
@@ -135,7 +136,7 @@ fn add_peer(
             vif,
             address: peer_mac,
         };
-        let peer = u16::from(number) * 8 + u16::from(hardware);
+        let peer = u16::from(number) * 16 + u16::from(hardware);
         let id = checked(registry.create_link(station, spec))?;
         let prepared = checked(registry.prepare_create(id, Kind::Default, &mut [0; 36]))?;
         checked(registry.publication(prepared.ticket()))?.commit();
@@ -192,10 +193,117 @@ fn add_peer(
             primary = Some(checked(registry.live_link(id))?);
         }
     }
+    let primary = primary.ok_or("no primary")?;
+    let _ = checked(migration::Owner::new(registry, primary))?;
     Ok(Peer {
-        primary: primary.ok_or("no primary")?,
-        participating,
+        primary,
+        participating: participating & !(1 << primary_hw),
     })
+}
+
+fn remove_peer(registry: &mut Registry<'_>, peer: Peer) -> Test {
+    let mut routes = Vec::new();
+    checked(registry.visit_live_links(peer.primary.station, |route| routes.push(route)))?;
+    checked(registry.begin_station_delete(peer.primary.station))?;
+    for route in routes {
+        checked(registry.begin_delete(route.link))?;
+        let prepared = checked(registry.prepare_delete(route.link, &mut [0; 20]))?;
+        checked(registry.publication(prepared.ticket()))?.commit();
+        checked(registry.receive(
+            route.boot,
+            WireEvent::Wmi(Event::Deleted(Address {
+                vdev: route.spec.vif.vdev,
+                peer: route.spec.address,
+            })),
+        ))?;
+        checked(registry.receive(route.boot, WireEvent::Unmap(route.peer.peer)))?;
+        checked(registry.retire_link_drained(route.link))?;
+    }
+    checked(registry.retire_station_quiesced(peer.primary.station))
+}
+
+fn migrate_primary(registry: &mut Registry<'_>, old: Resolved, new: Resolved) -> Test {
+    use migration::{Binding, Completion, FenceReceipt, Indication, Producer};
+    use wireless_mac80211::telemetry::{Clock, Stamp};
+    let clock = Clock {
+        domain: nz(1),
+        hz: nz(1_000_000_000),
+    };
+    let stamp = |ticks| Stamp { clock, ticks };
+    let mut routes = Vec::new();
+    checked(registry.visit_live_links(old.station, |route| routes.push(route)))?;
+    let mut owner = checked(migration::Owner::new(registry, old))?;
+    let indication = Indication {
+        destination_chip: new.spec.device,
+        selector: 0,
+        vdev: checked(u16::try_from(new.spec.vif.vdev))?,
+        peer: new.peer.peer,
+        mld: new.mld.ok_or("MLD")?,
+    };
+    let binding = Binding {
+        completion: old.spec.vif,
+        htt_boot: new.boot,
+        indication,
+    };
+    let ticket = checked(owner.begin(registry, new, binding, stamp(1), nz(1000)))?;
+    checked(owner.published(ticket, registry, stamp(2)))?;
+    let mut event = Some(checked(indication.capture(registry, new.boot, stamp(3)))?);
+    checked(owner.deliver(registry, &mut event))?;
+    for &route in &routes {
+        for producer in [
+            Producer::Tx,
+            Producer::Rx,
+            Producer::Reo,
+            Producer::Tqm,
+            Producer::Ppe,
+            Producer::Crypto,
+            Producer::Routing,
+        ] {
+            checked(owner.fenced(
+                registry,
+                FenceReceipt {
+                    ticket,
+                    route,
+                    producer,
+                },
+            ))?;
+        }
+    }
+    let mut response = Some(checked(owner.response(ticket, registry, None, stamp(4)))?);
+    checked(owner.response_published(&mut response))?;
+    let mut bytes = [0; 24];
+    for (word, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip([
+        0x48009u32,
+        0x04a5_0004,
+        old.spec.vif.vdev,
+        0x0012_0008,
+        0x04a6_0004,
+        u32::from(indication.mld),
+    ]) {
+        *word = value.to_le_bytes();
+    }
+    let completion = checked(Completion::parse(checked(Message::parse(&bytes))?))?;
+    let mut event = None;
+    completion.capture(registry, old.spec.vif, stamp(5), |result| {
+        event = Some(result);
+    });
+    let mut event = Some(checked(event.ok_or("completion")?)?);
+    checked(owner.deliver(registry, &mut event))?;
+    for route in routes {
+        checked(owner.fenced(
+            registry,
+            FenceReceipt {
+                ticket,
+                route,
+                producer: Producer::Events,
+            },
+        ))?;
+    }
+    assert_eq!(
+        checked(owner.commit(ticket, registry, stamp(6), |_| Ok(())))?,
+        new
+    );
+    Ok(())
 }
 
 fn make_owner(id: u64) -> Test<Owner> {
@@ -371,6 +479,9 @@ fn association_topology_counts_once_per_mld_and_intermediate_chip() -> Test {
         submit_all(&mut owner)?;
         assert_eq!(owner.submitted_revision(), Some(nz(1)));
         // A complete deletion clears prior ingress and egress, not deltas.
+        for peer in [far, near, many] {
+            remove_peer(registry, peer)?;
+        }
         checked(owner.observe(nz(2), registry, &[]))?;
         for route in RADIOS {
             assert_eq!(owner.desired(route.boot), Some(ZERO));
@@ -406,10 +517,19 @@ fn reconfiguration_primary_migration_and_link_exclusion() -> Test {
         }))?;
         let migrated = Peer {
             primary: new_primary.ok_or("B primary")?,
-            ..peer
+            participating: 0b101,
         };
         checked(owner.block())?;
         checked(owner.block())?;
+        assert_eq!(
+            owner.observe(nz(2), registry, &[migrated]),
+            Err(Error::Association)
+        );
+        migrate_primary(registry, peer.primary, migrated.primary)?;
+        assert_eq!(
+            owner.observe(nz(2), registry, &[peer]),
+            Err(Error::Association)
+        );
         assert_eq!(owner.allow(), Ok(()));
         assert_eq!(owner.allow(), Err(Error::Busy));
         assert_eq!(
@@ -440,7 +560,7 @@ fn reconfiguration_primary_migration_and_link_exclusion() -> Test {
             nz(3),
             registry,
             &[Peer {
-                participating: 0b110,
+                participating: 0b100,
                 ..migrated
             }],
         ))?;
@@ -485,7 +605,7 @@ fn invalid_snapshots_are_atomic_and_qualified_against_live_registry() -> Test {
                 nz(2),
                 registry,
                 &[Peer {
-                    participating: 0xff,
+                    participating: u16::MAX,
                     ..peer
                 }]
             ),
@@ -495,10 +615,11 @@ fn invalid_snapshots_are_atomic_and_qualified_against_live_registry() -> Test {
         changed.primary.boot.generation = nz(80);
         assert!(owner.observe(nz(2), registry, &[changed]).is_err());
         assert_eq!(owner.submitted_revision(), Some(nz(1)));
-        // Retiring the actual old link makes a previous peer snapshot invalid.
-        checked(registry.begin_delete(peer.primary.link))?;
-        assert!(owner.observe(nz(2), registry, &[peer]).is_err());
+        // Omitting a committed MLD cannot silently clear its contribution.
+        assert_eq!(owner.observe(nz(2), registry, &[]), Err(Error::Association));
         assert_eq!(owner.submitted_revision(), Some(nz(1)));
+        remove_peer(registry, peer)?;
+        assert!(owner.observe(nz(2), registry, &[peer]).is_err());
         checked(owner.observe(nz(2), registry, &[]))?;
         assert_eq!(owner.desired(A.boot), Some(ZERO));
         Ok(())
@@ -506,12 +627,38 @@ fn invalid_snapshots_are_atomic_and_qualified_against_live_registry() -> Test {
 }
 
 #[test]
-fn absolute_updates_recover_known_partial_failure_without_replaying_other_radios() -> Test {
+fn live_registry_change_invalidates_reserved_snapshot_before_publication() -> Test {
     with_registry(|registry| {
         let peer = add_peer(registry, 1, &[(0, 0, 0), (2, 0, 2)], 0)?;
         let mut owner = make_owner(5)?;
+        checked(owner.observe(nz(1), registry, &[peer]))?;
+        let ticket = prepare(&mut owner, A)?;
+        checked(owner.validate_snapshot(ticket, registry, &[peer]))?;
+        // A terminal link/station removal can happen after reservation and
+        // before the CE lane is writable. Never publish its old load.
+        remove_peer(registry, peer)?;
+        assert!(owner.validate_snapshot(ticket, registry, &[peer]).is_err());
+        assert_eq!(
+            owner.validate_snapshot(ticket, registry, &[]),
+            Err(Error::Identity)
+        );
+        assert_eq!(owner.submitted(A), None);
+        checked(owner.finish(ticket, Outcome::NotSubmitted))?;
+        checked(owner.observe(nz(2), registry, &[]))?;
+        let current = prepare(&mut owner, A)?;
+        checked(owner.validate_snapshot(current, registry, &[]))?;
+        assert_eq!(current.load, ZERO);
+        Ok(())
+    })
+}
+
+#[test]
+fn absolute_updates_recover_known_partial_failure_without_replaying_other_radios() -> Test {
+    with_registry(|registry| {
+        let mut owner = make_owner(5)?;
         checked(owner.observe(nz(1), registry, &[]))?;
         submit_all(&mut owner)?;
+        let peer = add_peer(registry, 1, &[(0, 0, 0), (2, 0, 2)], 0)?;
         checked(owner.observe(nz(2), registry, &[peer]))?;
         let first = prepare(&mut owner, A)?;
         let second = prepare(&mut owner, B)?;
@@ -550,7 +697,14 @@ fn stale_and_unknown_publications_never_confirm_a_new_topology() -> Test {
         let old = prepare(&mut owner, A)?;
         checked(owner.validate(old))?;
         assert_eq!(owner.prepare(A, BYTES, &mut [0; BYTES]), Err(Error::Busy));
-        checked(owner.observe(nz(2), registry, &[]))?;
+        checked(owner.observe(
+            nz(2),
+            registry,
+            &[Peer {
+                participating: 0,
+                ..peer
+            }],
+        ))?;
         assert_eq!(owner.validate(old), Err(Error::Busy));
         checked(owner.finish(old, Outcome::Submitted))?;
         assert_eq!(
@@ -564,7 +718,14 @@ fn stale_and_unknown_publications_never_confirm_a_new_topology() -> Test {
         assert_eq!(newer.revision, nz(2));
         assert_eq!(newer.load, ZERO);
         let mut other = make_owner(6)?;
-        checked(other.observe(nz(2), registry, &[]))?;
+        checked(other.observe(
+            nz(2),
+            registry,
+            &[Peer {
+                participating: 0,
+                ..peer
+            }],
+        ))?;
         let other_ticket = prepare(&mut other, A)?;
         assert_eq!(
             owner.finish(other_ticket, Outcome::Submitted),
@@ -701,6 +862,61 @@ fn sparse_two_chip_and_single_chip_groups_do_not_invent_transit_load() -> Test {
             checked(owner.finish(ticket, Outcome::Submitted))?;
         }
         assert_eq!(owner.submitted_revision(), Some(nz(1)));
+        Ok(())
+    })
+}
+
+#[test]
+fn primary_mark_is_excluded_and_sparse_hardware_link_ids_are_preserved() -> Test {
+    with_registry(|registry| {
+        let single = add_peer(registry, 1, &[(0, 0, 15)], 15)?;
+        let mut owner = make_owner(5)?;
+        checked(owner.observe(nz(1), registry, &[single]))?;
+        assert_eq!(owner.desired(A.boot), Some(ZERO));
+        assert_eq!(
+            owner.observe(
+                nz(2),
+                registry,
+                &[Peer {
+                    participating: 1 << 15,
+                    ..single
+                }]
+            ),
+            Err(Error::Association)
+        );
+        assert_eq!(owner.desired(A.boot), Some(ZERO));
+
+        // A non-primary record on the primary chip counts once, without
+        // any invented transit load. IDs 8 and 15 are real registry links.
+        let same_chip = add_peer(registry, 2, &[(1, 0, 15), (1, 1, 8)], 15)?;
+        checked(owner.observe(nz(2), registry, &[single, same_chip]))?;
+        assert_eq!(
+            owner.desired(B.boot),
+            Some(Load {
+                ingress: 0,
+                egress: 1
+            })
+        );
+
+        // A distant hardware link in the upper half of the 16-bit space
+        // contributes to the intermediate chip regardless of its ID.
+        let far = add_peer(registry, 3, &[(0, 0, 0), (2, 0, 15)], 0)?;
+        checked(owner.observe(nz(3), registry, &[single, same_chip, far]))?;
+        assert_eq!(
+            owner.desired(A.boot),
+            Some(Load {
+                ingress: 0,
+                egress: 1
+            })
+        );
+        assert_eq!(
+            owner.desired(B.boot),
+            Some(Load {
+                ingress: 1,
+                egress: 1
+            })
+        );
+        assert_eq!(owner.desired(C.boot), Some(ZERO));
         Ok(())
     })
 }

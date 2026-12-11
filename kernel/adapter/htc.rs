@@ -31,7 +31,7 @@ use wireless_ath12k::{
     scan,
     transport::{self, BootIdentity, ControlTicket, Reservation, RetirementError, VifTarget},
     twt_dialog::owner as twt_owner,
-    ul_ofdma, vdev, wmi_echo, wmi_key, wmi_regulatory, wmi_vdev,
+    ul_ofdma, vdev, wmi_echo, wmi_key, wmi_regulatory, wmi_vdev, wsi_load,
 };
 
 use wireless_mac80211::service_policy::{
@@ -169,6 +169,7 @@ pub(crate) enum Ticket {
     SawfClass(sawf_class::Ticket),
     SawfLatency(sawf_peer::Ticket),
     SawfQueue(sawf_queue::Ticket),
+    WsiLoad(wsi_load::Ticket),
     Smps(ControlTicket),
 }
 
@@ -1746,6 +1747,111 @@ impl<P: Protocol> Controller<P> {
         let reservation = frame.into_reservation();
         let mapped = self.map_parts(&reservation.header().to_wire(), &scratch[..bytes]);
         self.finish_mapping(pipe, Some(Ticket::Peer(ticket)), reservation, mapped)
+    }
+
+    /// Prepare one absolute topology snapshot on its acknowledged radio.
+    /// The caller serializes the original group topology owner.
+    pub(crate) fn prepare_wsi_load(
+        &self,
+        owner: &mut wsi_load::Owner,
+    ) -> core::result::Result<Option<Pending>, PrepareError> {
+        let (pipe, frame) = {
+            let mut ingress = self.shared.ingress.lock();
+            self.admission()?;
+            let transport = ingress.transport_mut()?;
+            let ready = transport
+                .radio_ready()
+                .ok_or(transport::Error::RadioNotReady)?;
+            let pipe = transport
+                .binding(ready.plan().endpoint())
+                .ok_or(transport::Error::UnboundEndpoint)?
+                .tx_pipe;
+            let Some(frame) = transport.prepare_wsi_load(owner)? else {
+                return Ok(None);
+            };
+            (pipe, frame)
+        };
+        let ticket = frame.ticket();
+        let mapped = self.map(frame.bytes());
+        self.finish_mapping_with(
+            pipe,
+            Some(Ticket::WsiLoad(ticket)),
+            frame.into_reservation(),
+            mapped,
+            |reservation| {
+                self.cancel_wsi_load_unmapped(owner, reservation)
+                    .map(|()| None)
+            },
+        )
+        .map(Some)
+    }
+
+    /// Publish under the original group owner's exclusive authority.
+    /// Descriptor failure leaves the mapped packet and ticket available.
+    pub(crate) fn publish_wsi_load(
+        &self,
+        hif: &Hif<Self>,
+        pending: &mut Pending,
+        owner: &mut wsi_load::Owner,
+        topology: &[wsi_load::Peer],
+    ) -> core::result::Result<bool, PublishError> {
+        if pending.identity.boot != self.shared.boot {
+            return Err(PublishError::WrongBoot);
+        }
+        if pending.send.is_none() {
+            return Err(PublishError::AlreadyPublished);
+        }
+        let Some(Ticket::WsiLoad(ticket)) = pending.ticket() else {
+            return Err(PublishError::Ingress(htc_ingress::Error::Transport(
+                transport::Error::InvalidReservation,
+            )));
+        };
+        self.shared.peers.with_peers(|peers| {
+            let peers = peers.ok_or(PublishError::Ingress(htc_ingress::Error::Transport(
+                transport::Error::PeerRegistryRequired,
+            )))?;
+            let mut ingress = self.shared.ingress.lock();
+            self.admission().map_err(PublishError::Ingress)?;
+            let transport = ingress.transport_mut().map_err(PublishError::Ingress)?;
+            transport
+                .publish_wsi_load(owner, peers, topology, ticket, |transport, peers| {
+                    hif.submit(
+                        pending.identity,
+                        transport,
+                        core::slice::from_mut(&mut pending.send),
+                        Some(peers),
+                    )
+                    .map(|count| count != 0)
+                    .map_err(PublishError::Ring)
+                })
+                .map_err(|error| PublishError::Ingress(htc_ingress::Error::Transport(error)))?
+        })
+    }
+
+    /// Cancel an unpublished snapshot even after its revision is replaced.
+    pub(crate) fn cancel_wsi_load(
+        &self,
+        pending: &mut Pending,
+        owner: &mut wsi_load::Owner,
+    ) -> core::result::Result<(), PublishError> {
+        self.cancel_with(pending, |reservation| {
+            self.cancel_wsi_load_unmapped(owner, reservation)
+                .map(|()| None)
+        })
+        .map(|_| ())
+    }
+
+    /// Retire both original reservations after a mapping failure or after
+    /// the device stopped accepting new commands.
+    pub(crate) fn cancel_wsi_load_unmapped(
+        &self,
+        owner: &mut wsi_load::Owner,
+        reservation: Reservation,
+    ) -> core::result::Result<(), RetirementError> {
+        self.shared
+            .ingress
+            .lock()
+            .cancel_wsi_load(owner, reservation)
     }
 
     /// Map the original typed PPE route command under group/transport

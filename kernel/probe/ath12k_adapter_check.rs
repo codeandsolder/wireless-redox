@@ -1589,6 +1589,78 @@ mod startup_codegen {
         &Controller,
         wireless_ath12k::transport::ControlTicket,
     ) -> core::result::Result<bool, htc_ingress::Error> = Controller::twt_radio_timeout;
+    use super::ath12k_production::wsi_load as native_wsi;
+    #[used]
+    static WSI_MEMBER: fn(
+        &hif_start::Runtime<'_, ProbeProtocol>,
+        wireless_ath12k::wsi_load::Profile,
+    ) -> core::result::Result<native_wsi::Member, native_wsi::Error> =
+        native_wsi::Member::observe::<ProbeProtocol>;
+    #[used]
+    static WSI_GROUP_NEW: fn(
+        core::num::NonZeroU64,
+        &[native_wsi::Member],
+    ) -> core::result::Result<native_wsi::Group, native_wsi::Error> = native_wsi::Group::new;
+    #[used]
+    static WSI_GROUP_OBSERVE: fn(
+        &mut native_wsi::Group,
+        core::num::NonZeroU64,
+        &[wireless_ath12k::wsi_load::Peer],
+    ) -> core::result::Result<(), native_wsi::Error> = native_wsi::Group::observe;
+    #[used]
+    static WSI_GROUP_ADVANCE: fn(
+        &mut native_wsi::Group,
+        &hif_start::Runtime<'_, ProbeProtocol>,
+    )
+        -> core::result::Result<native_wsi::Progress, native_wsi::Error> =
+        native_wsi::Group::advance::<ProbeProtocol>;
+    #[used]
+    static WSI_GROUP_BLOCK: fn(
+        &mut native_wsi::Group,
+    ) -> core::result::Result<(), native_wsi::Error> = native_wsi::Group::block;
+    #[used]
+    static WSI_GROUP_ALLOW: fn(
+        &mut native_wsi::Group,
+    ) -> core::result::Result<(), native_wsi::Error> = native_wsi::Group::allow;
+    #[used]
+    static WSI_GROUP_CLOSE: fn(&mut native_wsi::Group) = native_wsi::Group::close;
+    #[used]
+    static WSI_GROUP_SUBMITTED: fn(&native_wsi::Group) -> Option<core::num::NonZeroU64> =
+        native_wsi::Group::submitted_revision;
+    #[used]
+    static WSI_GROUP_RETIRE: fn(
+        &mut native_wsi::Group,
+        &wireless_ath12k::platform_lifecycle::DevicesDrained<'_>,
+    ) -> core::result::Result<(), native_wsi::Error> = native_wsi::Group::retire_fenced;
+    #[used]
+    static WSI_PREPARE: fn(
+        &Controller,
+        &mut wireless_ath12k::wsi_load::Owner,
+    ) -> core::result::Result<Option<htc::Pending>, htc::PrepareError> =
+        Controller::prepare_wsi_load;
+    #[used]
+    static WSI_PUBLISH: fn(
+        &Controller,
+        &super::service::Hif<Controller>,
+        &mut htc::Pending,
+        &mut wireless_ath12k::wsi_load::Owner,
+        &[wireless_ath12k::wsi_load::Peer],
+    ) -> core::result::Result<bool, htc::PublishError> = Controller::publish_wsi_load;
+    #[used]
+    static WSI_CANCEL: fn(
+        &Controller,
+        &mut htc::Pending,
+        &mut wireless_ath12k::wsi_load::Owner,
+    ) -> core::result::Result<(), htc::PublishError> = Controller::cancel_wsi_load;
+    #[used]
+    static WSI_CANCEL_UNMAPPED: fn(
+        &Controller,
+        &mut wireless_ath12k::wsi_load::Owner,
+        wireless_ath12k::transport::Reservation,
+    ) -> core::result::Result<
+        (),
+        wireless_ath12k::transport::RetirementError,
+    > = Controller::cancel_wsi_load_unmapped;
     // Force actual ARM64 code generation for all three SMPS transport
     // entry points without executing an unqualified radio operation.
     #[used]

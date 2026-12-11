@@ -20,7 +20,7 @@ use crate::{
     sawf::{self, class_owner as sawf_class, peer_owner as sawf_peer, queue_owner as sawf_queue},
     scan, smps_control as smps, spatial_reuse_control as sr_control, twt_dialog, ul_ofdma, vdev,
     wmi, wmi_calibration, wmi_dfs, wmi_echo, wmi_init, wmi_key, wmi_mgmt, wmi_peer, wmi_regulatory,
-    wmi_startup, wmi_vdev,
+    wmi_startup, wmi_vdev, wsi_load,
 };
 use core::{
     num::{NonZeroU16, NonZeroU64},
@@ -90,6 +90,8 @@ pub enum Error {
     DynamicLink(dynamic_link::Error),
     /// Spatial-reuse publication or authorization was rejected.
     SpatialReuse(sr_control::Error),
+    /// Original WSI topology publication was rejected.
+    WsiLoad(wsi_load::Error),
     /// Original SMPS control authorization or ownership was rejected.
     Smps(smps::Error),
     /// Original AP broadcast mapping reservation or publication failed.
@@ -590,6 +592,8 @@ pub type UlOfdmaFrame = CommandFrame<{ ul_ofdma::MAX_BYTES + 8 }, ul_ofdma::Tick
 
 /// Encoded spatial-reuse command and optional original update-stage identity.
 pub type SpatialReuseFrame = CommandFrame<36, Option<sr_control::StageTicket>>;
+/// Exact absolute WSI topology-load publication.
+pub type WsiLoadFrame = CommandFrame<{ wsi_load::BYTES + 8 }, wsi_load::Ticket>;
 /// Encoded WMI echo and its original boot-bound wire cookie.
 pub type EchoFrame = CommandFrame<{ wmi_echo::COMMAND_BYTES + 8 }, wmi_echo::Ticket>;
 /// Original firmware SMPS parameter command and controller ticket.
@@ -695,6 +699,7 @@ enum Purpose {
     TwtRadio(ControlTicket),
     TwtDialog(ControlTicket),
     Sawf(SawfTicket),
+    WsiLoad(wsi_load::Ticket),
     SpatialReuse {
         vdev_revision: u64,
         rf: bool,
@@ -707,6 +712,7 @@ enum Purpose {
 /// remains recorded until the enclosing authority has consumed its receipt.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Scope {
+    Wsi(wsi_load::Ticket),
     PpeRoute(ControlTicket),
     PeerPriority(ControlTicket),
     Twt(ControlTicket),
@@ -722,6 +728,7 @@ enum Scope {
 impl Scope {
     const fn purpose(self) -> Purpose {
         match self {
+            Self::Wsi(ticket) => Purpose::WsiLoad(ticket),
             Self::PpeRoute(ticket) => Purpose::PpeRoute(ticket),
             Self::PeerPriority(ticket) => Purpose::PeerLinkPriority(ticket),
             Self::Twt(ticket) => Purpose::TwtDialog(ticket),
@@ -734,7 +741,8 @@ impl Scope {
     const fn required(purpose: Purpose) -> bool {
         matches!(
             purpose,
-            Purpose::PpeRoute(_)
+            Purpose::WsiLoad(_)
+                | Purpose::PpeRoute(_)
                 | Purpose::PeerLinkPriority(_)
                 | Purpose::TwtDialog(_)
                 | Purpose::Sawf(_)
@@ -832,6 +840,15 @@ impl Reservation {
         match self.purpose {
             Purpose::Sawf(SawfTicket::Queue(ticket)) => Some(ticket),
 
+            _ => None,
+        }
+    }
+
+    /// Exact WSI owner reservation carried by this original mapped command.
+    #[must_use = "retire the original topology reservation with the transport"]
+    pub const fn wsi_load_ticket(&self) -> Option<wsi_load::Ticket> {
+        match self.purpose {
+            Purpose::WsiLoad(ticket) => Some(ticket),
             _ => None,
         }
     }
@@ -3699,6 +3716,79 @@ impl Transport {
         }
     }
 
+    /// Reserve the original radio's dirty WSI topology snapshot and HTC
+    /// credits together. A failed transport reservation rolls back only the
+    /// new unpublished topology ticket.
+    ///
+    /// # Errors
+    /// Unready radio, absent service, stale owner or insufficient credits.
+    pub fn prepare_wsi_load(
+        &mut self,
+        owner: &mut wsi_load::Owner,
+    ) -> Result<Option<WsiLoadFrame>, Error> {
+        let ready = self.runtime_radio()?;
+        let caps = self.phy_capabilities().ok_or(Error::RadioNotReady)?;
+        if !caps.services.contains(wsi_load::SERVICE) {
+            return Err(Error::WsiLoad(wsi_load::Error::Unsupported));
+        }
+        let endpoint = ready.plan().endpoint();
+        let max_message = self
+            .binding(endpoint)
+            .ok_or(Error::UnboundEndpoint)?
+            .max_message;
+        let mut frame = [0; wsi_load::BYTES + 8];
+        let Some(ticket) = owner
+            .prepare(ready.radio(), usize::from(max_message), &mut frame[8..])
+            .map_err(Error::WsiLoad)?
+        else {
+            return Ok(None);
+        };
+        let mut reservation = match self.reserve(endpoint, wsi_load::BYTES) {
+            Ok(reservation) => reservation,
+            Err(error) => {
+                owner
+                    .finish(ticket, wsi_load::Outcome::NotSubmitted)
+                    .map_err(Error::WsiLoad)?;
+                return Err(error);
+            }
+        };
+        reservation.purpose = Purpose::WsiLoad(ticket);
+        frame[..8].copy_from_slice(&reservation.header.to_wire());
+        Ok(Some(CommandFrame {
+            frame,
+            reservation,
+            ticket,
+        }))
+    }
+
+    /// Hold the original topology authorization through the real CE
+    /// transaction. Only the CE batch commit can advance submitted state;
+    /// a failed descriptor write or a full ring retains both reservations.
+    ///
+    /// # Errors
+    /// Foreign radio, stale topology or concurrent publication.
+    pub fn publish_wsi_load<R>(
+        &mut self,
+        owner: &mut wsi_load::Owner,
+        peers: &mut peer::Registry<'_>,
+        topology: &[wsi_load::Peer],
+        ticket: wsi_load::Ticket,
+        submit: impl FnOnce(&mut Self, &mut peer::Registry<'_>) -> R,
+    ) -> Result<R, Error> {
+        if self.scope.is_some() || self.runtime_radio()?.radio() != ticket.radio {
+            return Err(Error::InvalidReservation);
+        }
+        let publication = owner
+            .publication(ticket, peers, topology)
+            .map_err(Error::WsiLoad)?;
+        self.scope = Some(ScopedPublication::Armed(Scope::Wsi(ticket)));
+        let result = submit(self, peers);
+        if self.scope.take() == Some(ScopedPublication::Committed(Scope::Wsi(ticket))) {
+            publication.commit();
+        }
+        Ok(result)
+    }
+
     fn check_smps_target(&self, target: VifTarget) -> Result<vdev::Snapshot, Error> {
         self.check_management_vif(target)?;
         let snapshot = self.vdevs.snapshot(target)?;
@@ -4760,6 +4850,7 @@ impl Transport {
                     || id.get() == clock_telemetry::SNAPSHOT_COMMAND_ID
                     || crate::ul_ofdma::is_command(id)
                     || matches!(id.get(), 0x3e001..=0x3e009)
+                    || id.get() == wsi_load::COMMAND
                     || sr_control::owns_command(payload)
                     || wmi_echo::owns(id)
                     || matches!(id.get(), 0x49001 | 0x49002 | 0x47002)
@@ -4860,6 +4951,11 @@ impl Transport {
                     _ => return Err(Error::InvalidReservation),
                 }
                 Ok(Some(command))
+            }
+            (Lane::Running, Purpose::WsiLoad(ticket))
+                if self.scope == Some(ScopedPublication::Armed(Scope::Wsi(ticket))) =>
+            {
+                Ok(None)
             }
             (Lane::Running, Purpose::Monitor(ticket)) => {
                 let command = self.monitor_command(ticket)?;
@@ -5005,6 +5101,7 @@ impl Transport {
                 | Purpose::TwtDialog(_)
                 | Purpose::Sawf(_)
                 | Purpose::SpatialReuse { .. }
+                | Purpose::WsiLoad(_)
                 | Purpose::ClockSnapshot(_)
                 | Purpose::Smps(_),
             ) => Ok(None),
@@ -5281,7 +5378,7 @@ impl Transport {
                 Scope::PpeRoute(_) => self.ppe_route_prepared = None,
                 Scope::PeerPriority(_) => self.peer_priority = None,
                 Scope::Smps(_) => self.smps_prepared = None,
-                Scope::Twt(_) | Scope::Sawf(_) => (),
+                Scope::Twt(_) | Scope::Sawf(_) | Scope::Wsi(_) => (),
                 Scope::Link { command, epoch, .. } => self.commit_link_prevalidated(command, epoch),
             }
         }
@@ -5337,7 +5434,7 @@ impl Transport {
             || reservation.ul_ofdma_generation().is_some()
             || matches!(
                 reservation.purpose,
-                Purpose::TwtDialog(_) | Purpose::Sawf(_) | Purpose::Smps(_)
+                Purpose::TwtDialog(_) | Purpose::Sawf(_) | Purpose::WsiLoad(_) | Purpose::Smps(_)
             )
         {
             return Err(RetirementError {
@@ -5359,6 +5456,7 @@ impl Transport {
         peers: Option<&mut peer::Registry<'_>>,
     ) -> Result<Option<wmi_key::Receipt>, RetirementError> {
         if matches!(reservation.purpose, Purpose::Sawf(_))
+            || reservation.wsi_load_ticket().is_some()
             || reservation.broadcast_ttlm_ticket().is_some()
         {
             return Err(RetirementError {
@@ -5526,6 +5624,38 @@ impl Transport {
         let report =
             sawf::Report::parse(payload).map_err(|error| Error::SawfQueue(error.into()))?;
         Ok(sawf_queue::Observation::new(self.next_ticket()?, report))
+    }
+
+    /// Retire the exact unpublished WSI ticket and its transport credits
+    /// together, including after closure or a superseding topology revision.
+    /// No generic cancellation can consume the transport reservation alone.
+    ///
+    /// # Errors
+    /// Returns the original reservation if the owner, radio or boot is wrong,
+    /// or if the transport credit accounting rejects cancellation.
+    pub fn cancel_wsi_load(
+        &mut self,
+        owner: &mut wsi_load::Owner,
+        reservation: Reservation,
+    ) -> Result<(), RetirementError> {
+        let Some(ticket) = reservation.wsi_load_ticket() else {
+            return Err(RetirementError {
+                reason: Error::InvalidReservation,
+                reservation,
+            });
+        };
+        let cancellation = match owner.cancellation(ticket) {
+            Ok(cancellation) => cancellation,
+            Err(error) => {
+                return Err(RetirementError {
+                    reason: Error::WsiLoad(error),
+                    reservation,
+                });
+            }
+        };
+        self.retire(reservation, Retirement::Cancelled, None)?;
+        cancellation.cancel();
+        Ok(())
     }
 
     /// Receive one CPU-synchronized CE packet from the current boot.
