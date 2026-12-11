@@ -1034,3 +1034,25 @@ actual powered diagnostic terminal result, not initial PHY registration
 or the preceding generic retention message. Completion alone is not
 a physical fence or an Indicated idle outcome. Read the actual paired
 REO and idle receipts. No repeated insertion in the same epoch.
+
+### Typed MLO startup successor armed (10:46 CET)
+
+Recovered the existing #404 hold with a fresh worker and exclusive lease.
+Parked diagnostic boot e838c767-53a0-4bf7-8695-309f09753958, original
+three running remote processors and original powered diagnostic module
+confirmed. Original terminal evidence and prior arm seals verified.
+Read the exact 17,367,040-byte staged FIT prefix, SHA256
+097507437b3636c5705ace81ab00cd4ba1904edd1b1727af4db301704a7919fe;
+original boot environment and bootfail=0 confirmed. No new FIT write.
+Re-armed only the original verified one-shot boot command; complete
+post-write environment identical to previous verified arm.
+
+Exact native source cda9f06a, module SHA256
+57f792424d539a50b37b3f626669cd809e6af75bb6907016f05ce82494f14f5a,
+linked note ca1310e85e0b6c61b63d1df83d06f5ad0930441de225f3fc90b0ab2afd041222.
+Diagnostic branch 1fd8e837 and production branch 780bc2d4 contain only
+fixture refactorings from the previously qualified native source.
+Focused regressions 177 diagnostic and 212 production passed; both
+strict Clippy gates passed. No native rebuild required for test-only
+changes. Full evidence under admissions/wave7-powered-mlo-physical-trial-20261211-1044.
+Operator cold transition required before one-shot module insertion.
