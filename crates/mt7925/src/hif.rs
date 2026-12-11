@@ -3,7 +3,7 @@
 
 use crate::{
     board_policy::Digests,
-    firmware::recovery,
+    firmware,
     mcu::{Command, Operation},
     session::Epoch,
     tlv,
@@ -187,10 +187,10 @@ const ARB_RESET_REQUEST: u32 = 1 << 2;
 const GATE_REGISTERS: [u32; 12] = [
     0x0221_bf74,
     0x0221_bf78,
-    recovery::REGISTERS[0],
-    recovery::REGISTERS[1],
-    recovery::REGISTERS[2],
-    recovery::REGISTERS[3],
+    firmware::RECOVERY_REGISTERS[0],
+    firmware::RECOVERY_REGISTERS[1],
+    firmware::RECOVERY_REGISTERS[2],
+    firmware::RECOVERY_REGISTERS[3],
     0x820c_80b4,
     0x820e_3000,
     0x820e_3014,
@@ -221,12 +221,13 @@ impl GateSample {
         if self.0.contains(&u32::MAX) {
             return GateObservation::Unavailable;
         }
-        if let Some(fault) = recovery::classify([ser_command, ser_handler, ser_state, ser_progress])
+        if let Some(fault) =
+            firmware::classify_recovery([ser_command, ser_handler, ser_state, ser_progress])
         {
             return match fault {
-                recovery::Fault::LayoutMismatch => GateObservation::LayoutMismatch,
-                recovery::Fault::Unavailable => GateObservation::Unavailable,
-                recovery::Fault::Active => GateObservation::Recovery,
+                firmware::RecoveryFault::LayoutMismatch => GateObservation::LayoutMismatch,
+                firmware::RecoveryFault::Unavailable => GateObservation::Unavailable,
+                firmware::RecoveryFault::Active => GateObservation::Recovery,
             };
         }
         if [command, handler] != HIF_HANDLER {

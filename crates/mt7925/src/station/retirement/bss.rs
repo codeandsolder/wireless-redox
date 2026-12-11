@@ -2,7 +2,7 @@
 //! Qualified BSS-local and MLD cleanup observations, not an event fence.
 
 use super::Layout;
-use crate::firmware::recovery;
+use crate::firmware;
 use crate::station::BSS_COUNT;
 
 const GUARDS: [(u32, u32); 6] = [
@@ -108,11 +108,11 @@ fn group<E>(
     )
 }
 
-const fn recovery_fault(fault: recovery::Fault) -> BssObservation {
+const fn recovery_fault(fault: firmware::RecoveryFault) -> BssObservation {
     match fault {
-        recovery::Fault::LayoutMismatch => BssObservation::LayoutMismatch,
-        recovery::Fault::Unavailable => BssObservation::Unavailable,
-        recovery::Fault::Active => BssObservation::Recovery,
+        firmware::RecoveryFault::LayoutMismatch => BssObservation::LayoutMismatch,
+        firmware::RecoveryFault::Unavailable => BssObservation::Unavailable,
+        firmware::RecoveryFault::Active => BssObservation::Recovery,
     }
 }
 
@@ -134,11 +134,11 @@ impl Layout {
         if bss >= BSS_COUNT {
             return Ok(BssObservation::InvalidBss);
         }
-        if let Some(fault) = recovery::observe(&mut read)? {
+        if let Some(fault) = firmware::observe_recovery(&mut read)? {
             return Ok(recovery_fault(fault));
         }
         let result = self.observe_bss_inner(bss, &mut read)?;
-        if let Some(fault) = recovery::observe(&mut read)? {
+        if let Some(fault) = firmware::observe_recovery(&mut read)? {
             return Ok(recovery_fault(fault));
         }
         Ok(result)

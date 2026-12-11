@@ -6,7 +6,7 @@
 //! callback. This is autonomous-work retirement evidence, not proof
 //! that the downstream event/DMA pipeline is drained.
 
-use crate::firmware::recovery;
+use crate::firmware;
 use crate::{board_policy::Digests, pci::RingKind};
 
 const ACTIVE: u32 = 0x0222_ff80;
@@ -40,11 +40,11 @@ pub enum Observation {
     Unavailable,
 }
 
-const fn recovery_fault(fault: recovery::Fault) -> Observation {
+const fn recovery_fault(fault: firmware::RecoveryFault) -> Observation {
     match fault {
-        recovery::Fault::LayoutMismatch => Observation::LayoutMismatch,
-        recovery::Fault::Unavailable => Observation::Unavailable,
-        recovery::Fault::Active => Observation::Recovery,
+        firmware::RecoveryFault::LayoutMismatch => Observation::LayoutMismatch,
+        firmware::RecoveryFault::Unavailable => Observation::Unavailable,
+        firmware::RecoveryFault::Active => Observation::Recovery,
     }
 }
 
@@ -81,11 +81,11 @@ impl Layout {
         wire_sequence: u8,
         mut read: impl FnMut(u32) -> Result<u32, E>,
     ) -> Result<Observation, E> {
-        if let Some(fault) = recovery::observe(&mut read)? {
+        if let Some(fault) = firmware::observe_recovery(&mut read)? {
             return Ok(recovery_fault(fault));
         }
         let result = self.observe_inner(wire_sequence, &mut read)?;
-        if let Some(fault) = recovery::observe(&mut read)? {
+        if let Some(fault) = firmware::observe_recovery(&mut read)? {
             return Ok(recovery_fault(fault));
         }
         Ok(result)

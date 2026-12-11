@@ -6,7 +6,7 @@
 //! WCID bit in all four access-category queue-empty registers. Neither
 //! observation proves that earlier RX/TXS publications reached the host.
 
-use crate::firmware::recovery;
+use crate::firmware;
 use crate::{board_policy::Digests, status::Station};
 
 mod bss;
@@ -42,11 +42,11 @@ pub enum Observation {
     InvalidStation,
 }
 
-const fn recovery_fault(fault: recovery::Fault) -> Observation {
+const fn recovery_fault(fault: firmware::RecoveryFault) -> Observation {
     match fault {
-        recovery::Fault::LayoutMismatch => Observation::LayoutMismatch,
-        recovery::Fault::Unavailable => Observation::Unavailable,
-        recovery::Fault::Active => Observation::Recovery,
+        firmware::RecoveryFault::LayoutMismatch => Observation::LayoutMismatch,
+        firmware::RecoveryFault::Unavailable => Observation::Unavailable,
+        firmware::RecoveryFault::Active => Observation::Recovery,
     }
 }
 
@@ -76,7 +76,7 @@ impl Layout {
         if usize::from(station.wlan) >= crate::status::STATION_COUNT {
             return Ok(Observation::InvalidStation);
         }
-        if let Some(fault) = recovery::observe(&mut read)? {
+        if let Some(fault) = firmware::observe_recovery(&mut read)? {
             return Ok(recovery_fault(fault));
         }
         let mut guards = || {
@@ -116,7 +116,7 @@ impl Layout {
         if after != before {
             return Ok(Observation::LayoutMismatch);
         }
-        if let Some(fault) = recovery::observe(&mut read)? {
+        if let Some(fault) = firmware::observe_recovery(&mut read)? {
             return Ok(recovery_fault(fault));
         }
         // Byte +0x18 is active; halfword +0x1a is the firmware WCID.
