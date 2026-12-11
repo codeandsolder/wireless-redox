@@ -506,6 +506,68 @@ fn spatial_reuse_commands_cannot_bypass_typed_authorization() -> Result<(), Erro
 }
 
 #[test]
+fn manual_ul_triggers_cannot_bypass_experimental_scheduler() -> Result<(), Error> {
+    let identity = boot(1, 1)?;
+    let mut slot = TransportSlot::EMPTY;
+    let transport = slot.configure(identity, READY, 3, configuration(3))?;
+    let endpoints = [
+        install(transport, identity, Service::WMI, 1, 1536)?,
+        install(transport, identity, Service::WMI_MAC1, 2, 1536)?,
+        install(transport, identity, Service::WMI_MAC2, 3, 1536)?,
+    ];
+    finish(transport, identity)?;
+    // Real recovered command shapes. Also cover upper-byte metadata:
+    // it must not turn a restricted command into generic traffic.
+    let su = [
+        0x4d001_u32,
+        0x048c_0024,
+        7,
+        0x0302_0102,
+        0x0504,
+        3,
+        3,
+        1023,
+        9,
+        2,
+        0xffff_ffbf,
+    ];
+    let mu = [
+        0x4d002_u32,
+        0x048d_0008,
+        7,
+        3,
+        0x0013_0010,
+        0x0302_0102,
+        0x0504,
+        0x0302_0102,
+        0x0604,
+    ];
+    for endpoint in endpoints {
+        let initial = transport.available(endpoint);
+        for words in [&su[..], &mu[..]] {
+            let mut payload: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+            for upper in [0, 0x5a, 0xff] {
+                payload[3] = upper;
+                assert_eq!(
+                    transport.prepare(endpoint, &payload).err(),
+                    Some(Error::ControlState)
+                );
+            }
+        }
+        assert_eq!(transport.available(endpoint), initial);
+        assert_eq!(transport.reserved(endpoint), 0);
+        // Unrelated service traffic still uses the generic path.
+        let token = transport.prepare(endpoint, &[0; 4])?;
+        assert_eq!(token.header().control, [0, 0]);
+        transport
+            .cancel(token, None)
+            .map_err(|error| error.reason)?;
+        assert_eq!(transport.available(endpoint), initial);
+    }
+    Ok(())
+}
+
+#[test]
 fn slot_admits_once_without_resetting_live_transport() -> Result<(), Error> {
     let identity = boot(1, 1)?;
     let mut slot = TransportSlot::EMPTY;
