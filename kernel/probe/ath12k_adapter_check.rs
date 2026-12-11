@@ -51,6 +51,58 @@ mod tx_monitor_ring_codegen {
     static SETUP: fn(&Bindings, Kind) -> Result<[u8; 52]> = setup;
 }
 
+// Instantiate the complete original TX-monitor DMA node without operating hardware.
+mod tx_monitor_owner_codegen {
+    use super::ce::tx_monitor::owner::{Config, Failure, Owner};
+    use kernel::{
+        device::{Bound, Device},
+        prelude::*,
+    };
+    use wireless_ath12k::{
+        dp_hw, dp_lmac,
+        dp_service::{Pending, Progress, WorkError},
+        platform_lifecycle::{GroupDrained, Quiesced},
+        srng_hw::DmaRegion,
+        transport::BootIdentity,
+        tx_monitor::status::Observation,
+        tx_monitor_rings::Ready,
+    };
+
+    #[used]
+    static PREPARE: unsafe fn(
+        &Device<Bound>,
+        &dp_hw::Initialized,
+        &dp_lmac::Initialized,
+        Config,
+        &[DmaRegion],
+    ) -> Result<KBox<Owner>> = Owner::prepare;
+    #[used]
+    static BIND: fn(&mut Owner) -> Result = Owner::bind;
+    #[used]
+    static READY: for<'a> fn(&'a Owner) -> Option<Ready<'a>> = Owner::ready;
+    #[used]
+    static PRIME: fn(&mut Owner, u32) -> core::result::Result<Pending, Failure> = Owner::refill;
+    #[used]
+    static DRAIN: fn(&mut Owner, &Quiesced) -> Result = Owner::drain;
+    #[used]
+    static RELEASE: fn(&mut Owner, &GroupDrained<'_>) -> Result = Owner::release;
+
+    fn poll(
+        owner: &mut Owner,
+        limit: u32,
+        sink: fn(BootIdentity, Observation<'_>) -> Result,
+    ) -> core::result::Result<Progress, WorkError<Failure>> {
+        owner.poll(limit, sink)
+    }
+
+    #[used]
+    static POLL: fn(
+        &mut Owner,
+        u32,
+        fn(BootIdentity, Observation<'_>) -> Result,
+    ) -> core::result::Result<Progress, WorkError<Failure>> = poll;
+}
+
 // Instantiate the real PPE runtime, including issuance and group handback.
 mod ppe_codegen {
     use super::{
@@ -1076,6 +1128,47 @@ mod startup_codegen {
     > = Group::start_once;
     type Owner = hif_start::Owner<ProbeProtocol>;
     type Controller = htc::Controller<ProbeProtocol>;
+    #[used]
+    static TX_MONITOR_RUNTIME_BEGIN: fn(
+        &Owner,
+        hif_start::tx_monitor::Config,
+    ) -> Result = Owner::begin_tx_monitor;
+    #[used]
+    static TX_MONITOR_RUNTIME_ADVANCE: fn(
+        &Owner, bool,
+    ) -> core::result::Result<
+        hif_start::tx_monitor::Progress,
+        hif_start::tx_monitor::Failure,
+    > = Owner::advance_tx_monitor;
+    #[used]
+    static TX_MONITOR_RUNTIME_READ: fn(
+        &Owner, usize, &mut [u8],
+    ) -> Result<(hif_start::tx_monitor::Snapshot, usize)> = Owner::tx_monitor_read;
+
+    #[used]
+    static TX_MONITOR_BEGIN: fn(
+        &Controller,
+        &wireless_ath12k::tx_monitor_rings::Ready<'_>,
+    ) -> core::result::Result<(), htc::PrepareError> = Controller::begin_tx_monitor;
+    #[used]
+    static TX_MONITOR_SETUP: fn(
+        &Controller,
+    ) -> core::result::Result<Option<htc::Pending>, htc::PrepareError> =
+        Controller::prepare_tx_monitor_setup;
+    #[used]
+    static TX_MONITOR_FILTER: fn(
+        &Controller,
+        wireless_ath12k::tx_monitor::Filter,
+    ) -> core::result::Result<Option<htc::Pending>, htc::PrepareError> =
+        Controller::prepare_tx_monitor_filter;
+    #[used]
+    static TX_MONITOR_PROGRESS: fn(
+        &Controller,
+    ) -> core::result::Result<
+        Option<wireless_ath12k::transport::TxMonitorProgress>,
+        htc::PrepareError,
+    > = Controller::tx_monitor_progress;
+
     use super::ath12k_production::sawf as native_sawf;
     #[used]
     static SAWF_NEW: fn(

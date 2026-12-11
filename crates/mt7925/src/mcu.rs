@@ -113,6 +113,8 @@ pub enum Error {
     ScatterAlias,
     /// Response is shorter than its command-specific minimum extent.
     TruncatedResponse,
+    /// Invalid register query address, length, or request fields.
+    InvalidRegisterRequest,
     /// Register response has invalid reserved bytes or TLV geometry.
     InvalidRegisterResponse,
     /// Response sequence does not match the outstanding request.
@@ -123,11 +125,20 @@ pub enum Error {
     WrongCommand,
 }
 
-/// A read-only, aligned non-RF register query to the firmware.
+/// A validated, read-only register query. The original encoded request
+/// stays borrowed until its entire address list has been matched.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct RegisterRead(u32);
+pub struct RegisterQuery<'a>(&'a [u8]);
 
-impl RegisterRead {
+/// Values of a completely matched register response in request order.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RegisterValues<'a>(&'a [u8]);
+
+const REGISTER_TLV_LEN: usize = 12;
+const REGISTER_PREFIX: usize = 4;
+const REGISTER_TLV_HEADER: [u8; 4] = [0, 0, 12, 0];
+
+impl<'a> RegisterQuery<'a> {
     /// Unified register access query.
     pub const COMMAND: Command = Command::Unified {
         id: 0x0d,
@@ -135,48 +146,112 @@ impl RegisterRead {
     };
     /// Solicited register access response.
     pub const EVENT: u8 = 6;
-    /// Request extent, including the reserved union tail.
-    pub const REQUEST_LEN: usize = 20;
+    /// The firmware response buffer admits at most 124 tag-zero TLVs.
+    pub const MAX_REGISTERS: usize = 124;
+    /// Maximum exact request extent, with no trailing union padding.
+    pub const MAX_REQUEST_LEN: usize = REGISTER_PREFIX + REGISTER_TLV_LEN * Self::MAX_REGISTERS;
 
-    /// Construct a normal 32-bit register query, excluding RF access encoding.
-    #[must_use = "use the validated register address"]
-    pub const fn new(address: u32) -> Option<Self> {
-        if address & 3 == 0 && address >> 24 != 0x99 {
-            Some(Self(address))
-        } else {
+    /// Exact size for a nonempty address list within the firmware limit.
+    #[must_use = "allocate the complete query before publication"]
+    pub const fn request_len(count: usize) -> Option<usize> {
+        if count == 0 || count > Self::MAX_REGISTERS {
             None
+        } else {
+            Some(REGISTER_PREFIX + REGISTER_TLV_LEN * count)
         }
     }
 
-    /// Encode the read-only request with zeroed reserved fields.
-    #[must_use = "publish the address-bound request"]
-    pub fn request(self) -> [u8; Self::REQUEST_LEN] {
-        let mut bytes = [0; Self::REQUEST_LEN];
-        bytes[6] = 12;
-        bytes[8..12].copy_from_slice(&self.0.to_le_bytes());
-        bytes
+    pub(crate) const fn valid_len(len: usize) -> bool {
+        len >= REGISTER_PREFIX + REGISTER_TLV_LEN
+            && len <= Self::MAX_REQUEST_LEN
+            && (len - REGISTER_PREFIX).is_multiple_of(REGISTER_TLV_LEN)
     }
 
-    /// Validate the complete register TLV and echoed address before reading
-    /// its value. Firmware may append transport padding after the TLV.
-    /// All 32-bit register values, including all ones, are representable.
+    fn valid_address(address: u32) -> bool {
+        address.trailing_zeros() >= 2
+            && (0x5000_0000..0xe000_0000).contains(&address)
+            && address >> 24 != 0x99
+    }
+
+    /// Encode exact-length read-only tag-zero TLVs. The caller must qualify
+    /// that its requested register reads have the intended hardware semantics.
     ///
     /// # Errors
-    /// Rejects truncated, malformed, or unrelated register responses.
-    pub fn decode(self, payload: &[u8]) -> Result<u32, Error> {
-        let bytes = payload
-            .first_chunk::<16>()
-            .ok_or(Error::TruncatedResponse)?;
-        if bytes[..8] != [0, 0, 0, 0, 0, 0, 12, 0] {
+    /// Invalid address/count or insufficient output storage.
+    pub fn encode(addresses: &[u32], storage: &'a mut [u8]) -> Result<Self, Error> {
+        let len = Self::request_len(addresses.len()).ok_or(Error::InvalidRegisterRequest)?;
+        if !addresses.iter().copied().all(Self::valid_address) {
+            return Err(Error::InvalidRegisterRequest);
+        }
+        let bytes = storage.get_mut(..len).ok_or(Error::BufferTooShort)?;
+        bytes[..REGISTER_PREFIX].fill(0);
+        for (entry, address) in bytes[REGISTER_PREFIX..]
+            .chunks_exact_mut(REGISTER_TLV_LEN)
+            .zip(addresses)
+        {
+            entry[..4].copy_from_slice(&REGISTER_TLV_HEADER);
+            entry[4..8].copy_from_slice(&address.to_le_bytes());
+            entry[8..].fill(0);
+        }
+        Ok(Self(bytes))
+    }
+
+    pub(crate) fn parse(bytes: &'a [u8]) -> Result<Self, Error> {
+        if !Self::valid_len(bytes.len()) || bytes[..REGISTER_PREFIX] != [0; REGISTER_PREFIX] {
+            return Err(Error::InvalidRegisterRequest);
+        }
+        for entry in bytes[REGISTER_PREFIX..].chunks_exact(REGISTER_TLV_LEN) {
+            if entry[..4] != REGISTER_TLV_HEADER
+                || entry[8..] != [0; 4]
+                || !Self::valid_address(u32::from_le_bytes([
+                    entry[4], entry[5], entry[6], entry[7],
+                ]))
+            {
+                return Err(Error::InvalidRegisterRequest);
+            }
+        }
+        Ok(Self(bytes))
+    }
+
+    /// Immutable exact request, including the reserved prefix.
+    #[must_use = "publish the address-bound request"]
+    pub const fn request(self) -> &'a [u8] {
+        self.0
+    }
+
+    /// Match the exact complete response against every original address.
+    /// No value is exposed until the entire response has been checked.
+    ///
+    /// # Errors
+    /// Truncated, oversized, malformed or unrelated response.
+    pub fn decode<'b>(self, payload: &'b [u8]) -> Result<RegisterValues<'b>, Error> {
+        if payload.len() < self.0.len() {
+            return Err(Error::TruncatedResponse);
+        }
+        if payload.len() != self.0.len() || payload[..REGISTER_PREFIX] != [0; REGISTER_PREFIX] {
             return Err(Error::InvalidRegisterResponse);
         }
-        let address = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
-        if address != self.0 {
-            return Err(Error::WrongCommand);
+        for (request, reply) in self.0[REGISTER_PREFIX..]
+            .chunks_exact(REGISTER_TLV_LEN)
+            .zip(payload[REGISTER_PREFIX..].chunks_exact(REGISTER_TLV_LEN))
+        {
+            if reply[..4] != REGISTER_TLV_HEADER {
+                return Err(Error::InvalidRegisterResponse);
+            }
+            if reply[4..8] != request[4..8] {
+                return Err(Error::WrongCommand);
+            }
         }
-        Ok(u32::from_le_bytes([
-            bytes[12], bytes[13], bytes[14], bytes[15],
-        ]))
+        Ok(RegisterValues(&payload[REGISTER_PREFIX..]))
+    }
+}
+
+impl<'a> RegisterValues<'a> {
+    /// All full-width values in the original address order.
+    pub fn iter(self) -> impl ExactSizeIterator<Item = u32> + 'a {
+        self.0
+            .chunks_exact(REGISTER_TLV_LEN)
+            .map(|entry| u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]))
     }
 }
 

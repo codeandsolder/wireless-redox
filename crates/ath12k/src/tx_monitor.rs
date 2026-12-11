@@ -7,6 +7,8 @@
 
 /// Original DMA buffer ownership and retirement.
 pub mod owner;
+/// Seeded raw status windows and explicitly qualified extent decoding.
+pub mod status;
 
 use crate::htt::{Direction, RingId, Route};
 use core::num::NonZeroU16;

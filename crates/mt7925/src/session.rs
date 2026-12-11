@@ -48,31 +48,32 @@ pub enum Reply {
     /// Unified command result on the ordered MCU receive stream.
     UnifiedMcuResult,
     /// Address-bound register query on the ordered MCU receive stream.
-    RegisterRead(mcu::RegisterRead),
+    Registers,
 }
 
 impl Reply {
     pub(crate) const fn event_id(self) -> Option<u8> {
         match self {
             Self::Event(id) => Some(id),
-            Self::RegisterRead(_) => Some(mcu::RegisterRead::EVENT),
+            Self::Registers => Some(mcu::RegisterQuery::EVENT),
             Self::UnifiedResult | Self::UnifiedMcuResult => Some(1),
             _ => None,
         }
     }
 
-    pub(crate) fn decode(
+    pub(crate) fn decode<'a>(
         self,
         command: Command,
         sequence: mcu::Sequence,
-        packet: &[u8],
-    ) -> Result<Response<'_>, mcu::Error> {
+        packet: &'a [u8],
+        request: &[u8],
+    ) -> Result<Response<'a>, mcu::Error> {
         let response = command.response(sequence, packet)?;
-        if let Self::RegisterRead(read) = self {
+        if self == Self::Registers {
             let Response::Data(payload) = response else {
                 return Err(mcu::Error::WrongCommand);
             };
-            read.decode(payload)?;
+            mcu::RegisterQuery::parse(request)?.decode(payload)?;
             return Ok(response);
         }
         if !matches!(self, Self::UnifiedResult | Self::UnifiedMcuResult) {
@@ -244,9 +245,8 @@ impl Session {
         {
             return Err(Error::ReplyPolicy);
         }
-        if matches!(reply, Reply::RegisterRead(_))
-            && (command != mcu::RegisterRead::COMMAND
-                || payload_len != mcu::RegisterRead::REQUEST_LEN)
+        if (reply == Reply::Registers) != (command == mcu::RegisterQuery::COMMAND)
+            || reply == Reply::Registers && !mcu::RegisterQuery::valid_len(payload_len)
         {
             return Err(Error::ReplyPolicy);
         }
@@ -281,7 +281,7 @@ impl Session {
             | Reply::Event(_)
             | Reply::UnifiedResult
             | Reply::UnifiedMcuResult
-            | Reply::RegisterRead(_) => State::Waiting(pending),
+            | Reply::Registers => State::Waiting(pending),
         };
         Ok(())
     }
@@ -341,7 +341,7 @@ impl Session {
         ring: RingKind,
         packet: &'a [u8],
     ) -> Result<Ingress<'a>, Error> {
-        self.receive_with_admission(epoch, ring, packet, true)
+        self.receive_with_admission(epoch, ring, packet, true, &[])
     }
 
     /// The original receive owner can exclude an already queued solicited
@@ -352,6 +352,7 @@ impl Session {
         ring: RingKind,
         packet: &'a [u8],
         accept_solicited: bool,
+        request: &[u8],
     ) -> Result<Ingress<'a>, Error> {
         if epoch != self.epoch {
             return Err(Error::WrongEpoch);
@@ -392,13 +393,11 @@ impl Session {
         }
         match pending
             .reply
-            .decode(pending.command, pending.ticket.sequence, packet)
+            .decode(pending.command, pending.ticket.sequence, packet, request)
         {
             Ok(response) => {
-                if matches!(
-                    pending.reply,
-                    Reply::UnifiedMcuResult | Reply::RegisterRead(_)
-                ) && ring != RingKind::RxMcu
+                if matches!(pending.reply, Reply::UnifiedMcuResult | Reply::Registers)
+                    && ring != RingKind::RxMcu
                 {
                     return Err(Error::WrongRing);
                 }

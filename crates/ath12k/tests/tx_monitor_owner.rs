@@ -537,3 +537,91 @@ fn invalid_source_pointer_stops_publication_without_losing_live_owners() -> Resu
     assert_eq!(*drops.borrow(), [1]);
     Ok(())
 }
+
+#[test]
+fn framed_status_fault_still_retires_later_independently_framed_original_references()
+-> Result<(), String> {
+    use wireless_ath12k::tx_monitor::{
+        self,
+        owner::BUFFER_BYTES,
+        status::{self, DIAGNOSTIC_SEED, InspectError, Raw, Unit},
+        tag,
+    };
+    let geometry = check(Geometry::new(8, 16))?;
+    let io = Io::default();
+    let dst = Io::default();
+    let drops = RefCell::new(Vec::new());
+    let mut pool = pool(geometry, &io)?;
+    let mut serial = 0;
+    assert_eq!(
+        pool.refill(
+            5,
+            || {
+                serial += 1;
+                page(serial, &drops)
+            },
+            |io, slot, bytes| io.write(slot, bytes)
+        )
+        .posted,
+        5
+    );
+
+    // A bad known record's framing is still valid, so the subsequent
+    // packet references have independently proven boundaries. Two are
+    // valid original owners; the invalid extent must remain fenced.
+    let mut bytes = [DIAGNOSTIC_SEED; BUFFER_BYTES as usize];
+    bytes[..8].copy_from_slice(&(u64::from(tag::PHY_DESC) << 1 | 8 << 10).to_le_bytes());
+    bytes[8..16].fill(0);
+    bytes[16..40].copy_from_slice(&packet_wire(io.cookie(1), 0));
+    bytes[40..64].copy_from_slice(&packet_wire(io.cookie(2), 4095));
+    bytes[64..88].copy_from_slice(&packet_wire(io.cookie(3), 63));
+    let mut good = [DIAGNOSTIC_SEED; BUFFER_BYTES as usize];
+    good[..8].copy_from_slice(&(u64::from(tag::PHY_DESC) << 1 | 16 << 10).to_le_bytes());
+    good[8..24].fill(0);
+    dst.0.records.borrow_mut().extend([
+        wire(io.cookie(0), 2 << 16 | 0x57),
+        wire(io.cookie(4), 2 << 16 | 0x17),
+    ]);
+    dst.0.remote.set(8);
+    let mut destination = Destination::new(geometry, dst);
+    let mut scratch = [None, None];
+    let mut retired = Vec::new();
+    let mut accepted = Vec::new();
+    let report = pool.poll(
+        &mut destination,
+        2,
+        &mut scratch,
+        |io, slot| io.read(slot).map_err(InspectError::Retire),
+        |claims, event| {
+            let Event::Buffer { descriptor, buffer } = event else {
+                return Err(InspectError::Retire(99));
+            };
+            let id = buffer.owner.id;
+            let raw = Raw::new(descriptor, if id == 1 { &bytes } else { &good })
+                .map_err(InspectError::Extent)?;
+            status::inspect(raw, Unit::Byte, claims, |packet| {
+                retired.push(packet.owner.id);
+                Ok(())
+            })?;
+            accepted.push(id);
+            Ok(())
+        },
+    );
+    assert_eq!(report.descriptors, 2);
+    assert_eq!(
+        report.fault,
+        Some(PollError::Consume(InspectError::Record(
+            tx_monitor::Error::Length(tag::PHY_DESC)
+        )))
+    );
+    assert_eq!(retired, [2, 4]);
+    assert_eq!(accepted, [5]);
+    assert_eq!(pool.live(), 1);
+    assert!(pool.inactive());
+    assert!(!drops.borrow().contains(&3));
+    drain(pool)?;
+    let mut released = drops.borrow().clone();
+    released.sort_unstable();
+    assert_eq!(released, [1, 2, 3, 4, 5]);
+    Ok(())
+}

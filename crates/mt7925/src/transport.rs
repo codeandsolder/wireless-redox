@@ -113,7 +113,7 @@ impl Received {
         session: &mut Session,
         scratch: &'a [u8],
     ) -> Result<Routed<'a>, session::Error> {
-        self.route_with_admission(session, scratch, true)
+        self.route_with_admission(session, scratch, true, &[])
     }
 
     fn route_with_admission<'a>(
@@ -121,6 +121,7 @@ impl Received {
         session: &mut Session,
         scratch: &'a [u8],
         accept_solicited: bool,
+        request: &[u8],
     ) -> Result<Routed<'a>, session::Error> {
         let packet = scratch
             .get(..self.len)
@@ -131,6 +132,7 @@ impl Received {
                 self.origin.ring(),
                 packet,
                 accept_solicited,
+                request,
             )? {
                 Ingress::Event(event) => Routed::Event(Observation {
                     origin: &self.origin,
@@ -371,10 +373,8 @@ impl<'a, L: Link> SessionTransport<'a, L> {
         payload: &[u8],
         publish: impl FnOnce(&mut L, RingKind, &[u8], &[u8]) -> Result<Boundary, Publication<L::Error>>,
     ) -> Result<(Ticket, Boundary), Error<L::Error>> {
-        if let Reply::RegisterRead(read) = reply
-            && payload != read.request()
-        {
-            return Err(Error::InvalidCommand);
+        if reply == Reply::Registers {
+            mcu::RegisterQuery::parse(payload).map_err(Error::Wire)?;
         }
         let mut header = [0; mcu::LEGACY_HEADER_LEN];
         let ticket = self
@@ -430,21 +430,24 @@ impl<'a, L: Link> SessionTransport<'a, L> {
         self.transact_using(command, reply, payload, L::publish)
     }
 
-    /// Read a register through firmware, matching the address on the MCU ring
-    /// before releasing the transaction reservation.
+    /// Read a complete register batch through firmware, matching every
+    /// address on the MCU receive ring before releasing the reservation.
     ///
     /// # Errors
     /// Publication, timeout, response validation or transport failure.
-    pub fn read_register(&mut self, read: mcu::RegisterRead) -> Result<u32, Error<L::Error>> {
+    pub fn read_registers(
+        &mut self,
+        query: mcu::RegisterQuery<'_>,
+    ) -> Result<mcu::RegisterValues<'_>, Error<L::Error>> {
         let response = self.transact(
-            mcu::RegisterRead::COMMAND,
-            Reply::RegisterRead(read),
-            &read.request(),
+            mcu::RegisterQuery::COMMAND,
+            Reply::Registers,
+            query.request(),
         )?;
         let Response::Data(payload) = response else {
             return Err(Error::Wire(mcu::Error::WrongCommand));
         };
-        read.decode(payload).map_err(Error::Wire)
+        query.decode(payload).map_err(Error::Wire)
     }
 
     /// Stage the command, execute its actual producer update under the
@@ -478,7 +481,12 @@ impl<'a, L: Link> SessionTransport<'a, L> {
     ) -> Result<Response<'_>, Error<L::Error>> {
         let (ticket, frame) = self.exchange_using(command, reply, payload, publish)?;
         reply
-            .decode(command, ticket.sequence(), &self.scratch[..frame.len])
+            .decode(
+                command,
+                ticket.sequence(),
+                &self.scratch[..frame.len],
+                payload,
+            )
             .map_err(Error::Wire)
     }
 
@@ -527,7 +535,7 @@ impl<'a, L: Link> SessionTransport<'a, L> {
         }
         let deadline = self.deadline()?;
         let (ticket, boundary) = self.publish_using(command, reply, payload, publish)?;
-        match self.wait(ticket, deadline, boundary) {
+        match self.wait(ticket, deadline, boundary, payload) {
             Ok(frame) => Ok((ticket, frame)),
             Err(error) => {
                 self.session.invalidate();
@@ -632,6 +640,7 @@ impl<'a, L: Link> SessionTransport<'a, L> {
         ticket: Ticket,
         deadline: u64,
         boundary: Boundary,
+        request: &[u8],
     ) -> Result<Received, Error<L::Error>> {
         loop {
             let frame = self.receive_frame(deadline)?;
@@ -640,7 +649,7 @@ impl<'a, L: Link> SessionTransport<'a, L> {
             }
             let accept_solicited = boundary.precedes(frame.origin);
             match frame
-                .route_with_admission(self.session, self.scratch, accept_solicited)
+                .route_with_admission(self.session, self.scratch, accept_solicited, request)
                 .map_err(Error::Session)?
             {
                 Routed::Event(observation) => self.link.event(observation).map_err(Error::Event)?,

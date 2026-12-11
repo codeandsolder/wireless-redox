@@ -24,6 +24,9 @@ use wireless_ath12k::{
     tx_monitor_rings::{self, Kind, Memory, Notification, Plan, Ready, Workers},
 };
 
+#[path = "tx_monitor/owner.rs"]
+pub(crate) mod owner;
+
 pub(crate) type Source = tx_monitor_rings::SourceCursor<DescriptorWords, LmacPointer<false>>;
 pub(crate) type Destination =
     tx_monitor_rings::DestinationCursor<DescriptorWords, LmacPointer<true>>;
