@@ -3,7 +3,7 @@
 # Exercise the real development artifact and reject changed input receipts
 # without rebuilding or mutating the admitted kernel.
 set -euo pipefail
-[[ $# == 9 ]] || { echo "usage: $0 PROFILE OPENWRT KERNEL ABI_SHA256 ADMISSION_DIR ORIGINAL_MODULE SOURCE_REV BUILT_RECEIPT SCRATCH" >&2; exit 2; }
+[[ $# == 8 ]] || { echo "usage: $0 PROFILE OPENWRT KERNEL ADMISSION_DIR ORIGINAL_MODULE SOURCE_REV BUILT_RECEIPT SCRATCH" >&2; exit 2; }
 profile=$1
 shift
 case "$profile" in
@@ -13,12 +13,11 @@ case "$profile" in
 esac
 tree=$(realpath -e "$1")
 kernel=$(realpath -e "$2")
-abi=$(realpath -e "$3")
-admission=$(realpath -e "$4")
-original=$(realpath -e "$5")
-revision=$6
-receipt=$(realpath -e "$7")
-scratch=$(realpath -e "$8")
+admission=$(realpath -e "$3")
+original=$(realpath -e "$4")
+revision=$5
+receipt=$(realpath -e "$6")
+scratch=$(realpath -e "$7")
 builder="$(dirname "$(realpath "$0")")/../wave7-development-module.sh"
 work=$(mktemp -d "$scratch/development-module-test.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
@@ -48,22 +47,27 @@ reject() {
     rg -Fq "$reason" "$work/log"
     test ! -e "$work/rejected"
 }
-reject 'unknown development module profile' invalid "$tree" "$kernel" "$abi" "$admission" "$original" "$revision"
-sed '1s/^[0-9a-f]\{64\}/0000000000000000000000000000000000000000000000000000000000000000/' "$abi" > "$work/changed.sha256"
-reject 'admitted kernel ABI input differs' "$profile" "$tree" "$kernel" "$work/changed.sha256" "$admission" "$original" "$revision"
-sed '1d' "$abi" > "$work/missing.sha256"
-reject 'admitted kernel ABI input differs' "$profile" "$tree" "$kernel" "$work/missing.sha256" "$admission" "$original" "$revision"
-reject 'exact committed wireless source required' "$profile" "$tree" "$kernel" "$abi" "$admission" "$original" main
+reject 'unknown development module profile' invalid "$tree" "$kernel" "$admission" "$original" "$revision"
+reject 'exact committed wireless source required' "$profile" "$tree" "$kernel" "$admission" "$original" main
 mkdir "$work/admission"
-cp "$admission/"{status,openwrt-revision,kernel-release,inputs.sha256,module-closure.json} "$work/admission/"
+cp "$admission/"{status,openwrt-revision,kernel-release,inputs.sha256,abi-inputs.sha256,module-closure.json} "$work/admission/"
 printf '%s\n' incomplete > "$work/admission/status"
-reject 'verified diagnostic RAM admission required' "$profile" "$tree" "$kernel" "$abi" "$work/admission" "$original" "$revision"
+reject 'verified diagnostic RAM admission required' "$profile" "$tree" "$kernel" "$work/admission" "$original" "$revision"
 cp "$admission/status" "$work/admission/status"
 printf '%040d\n' 0 > "$work/admission/openwrt-revision"
-reject 'admitted OpenWrt revision differs' "$profile" "$tree" "$kernel" "$abi" "$work/admission" "$original" "$revision"
+reject 'admitted OpenWrt revision differs' "$profile" "$tree" "$kernel" "$work/admission" "$original" "$revision"
 cp "$admission/openwrt-revision" "$work/admission/openwrt-revision"
+rm "$work/admission/abi-inputs.sha256"
+reject 'admitted kernel ABI receipt missing' "$profile" "$tree" "$kernel" "$work/admission" "$original" "$revision"
+sed '1s/^[0-9a-f]\{64\}/0000000000000000000000000000000000000000000000000000000000000000/' "$admission/abi-inputs.sha256" > "$work/admission/abi-inputs.sha256"
+reject 'admitted kernel ABI input differs' "$profile" "$tree" "$kernel" "$work/admission" "$original" "$revision"
+sed '1d' "$admission/abi-inputs.sha256" > "$work/admission/abi-inputs.sha256"
+reject 'admitted kernel ABI input differs' "$profile" "$tree" "$kernel" "$work/admission" "$original" "$revision"
+cp "$admission/abi-inputs.sha256" "$work/admission/abi-inputs.sha256"
+printf '%s\n' 'unrelated additional witness' >> "$work/admission/abi-inputs.sha256"
+reject 'admitted kernel ABI input differs' "$profile" "$tree" "$kernel" "$work/admission" "$original" "$revision"
 # An unadmitted copy of the otherwise genuine module is not the original
 # installed artifact in the admitted image's inventory.
 cp "$original" "$work/original.ko"
-reject 'admitted RAM image input differs' "$profile" "$tree" "$kernel" "$abi" "$admission" "$work/original.ko" "$revision"
+reject 'admitted RAM image input differs' "$profile" "$tree" "$kernel" "$admission" "$work/original.ko" "$revision"
 echo WAVE7_DEVELOPMENT_MODULE_CONTRACT_PASS

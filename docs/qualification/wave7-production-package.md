@@ -2192,7 +2192,7 @@ change Rust driver code. Use the same admitted kernel ABI and original
 immutable image module as witnesses:
 
 ```sh
-scripts/wave7-development-module.sh PROFILE OPENWRT KERNEL ABI_SHA256 \
+scripts/wave7-development-module.sh PROFILE OPENWRT KERNEL \
     ADMISSION_DIR ORIGINAL_MODULE SOURCE_REV NEW_EVIDENCE_DIR
 ```
 
@@ -2200,8 +2200,8 @@ PROFILE is one of coldboot, powered-reo or powered-idle. This selects the
 exact committed source using Git archive, invokes the original OpenWrt
 KERNEL_MAKE with the corresponding cold-only mode and a private MO directory, applies the real 2048-byte stack gate, and emits the
 uncompressed debug-stripped module, original linked build-ID note,
-source/kernel receipts and hashes. The four ABI inputs must match the
-original admission receipt before and after the build. No package pin,
+source/kernel receipts and hashes. The four ABI inputs must exactly match the single completed admission
+receipt before and after the build. No package pin,
 FIT, staging partition, or hardware state is changed. The development
 receipt is deliberately distinct from a signed image admission. The
 #404 coldboot-dev-start command owns actual deployment.

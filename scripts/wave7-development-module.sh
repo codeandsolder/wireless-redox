@@ -7,7 +7,7 @@ umask 077
 here=$(cd -- "$(dirname -- "$0")" && pwd)
 # shellcheck source=wave7-production-package.sh
 source "$here/wave7-production-package.sh"
-[[ $# == 8 ]] || fail 'usage: PROFILE OPENWRT KERNEL ABI_SHA256 ADMISSION_DIR ORIGINAL_MODULE SOURCE_REV NEW_EVIDENCE_DIR'
+[[ $# == 7 ]] || fail 'usage: PROFILE OPENWRT KERNEL ADMISSION_DIR ORIGINAL_MODULE SOURCE_REV NEW_EVIDENCE_DIR'
 profile=$1
 shift
 original_name=wireless_ath12k_coldboot_native
@@ -19,11 +19,11 @@ case "$profile" in
 esac
 tree=$(realpath -e "$1")
 kernel=$(realpath -e "$2")
-abi=$(realpath -e "$3")
-admission=$(realpath -e "$4")
-original=$(realpath -e "$5")
-revision=$6
-evidence=$(realpath -m "$7")
+admission=$(realpath -e "$3")
+abi="$admission/abi-inputs.sha256"
+original=$(realpath -e "$4")
+revision=$5
+evidence=$(realpath -m "$6")
 repo=$(git -C "$here" rev-parse --show-toplevel)
 [[ $revision =~ ^[0-9a-f]{40}$ ]] &&
     [[ $(git -C "$repo" rev-parse --verify "$revision^{commit}") == "$revision" ]] ||
@@ -40,18 +40,15 @@ reject_match '^CONFIG_(MODULE_UNLOAD|CFG80211|MAC80211)=[ym]$' "$kernel/.config"
 test "$(modinfo -F name "$original")" = "$original_name"
 vermagic=$(modinfo -F vermagic "$original")
 [[ -n "$vermagic" && " $vermagic " != *" mod_unload "* ]] || fail 'wrong diagnostic module vermagic'
-# The caller's admitted ABI receipt must cover the actual Kbuild inputs,
-# not simply a set of unrelated, valid hashes.
-inputs=$(kernel_build_abi_receipt "$kernel")
-while IFS= read -r line; do
-    rg -Fxq -- "$line" "$abi" || fail 'admitted kernel ABI input differs'
-done <<< "$inputs"
-# Bind the actual admitted RAM kernel and original installed module,
-# not an arbitrary module with a matching release string.
+# Bind all witnesses to the one completed admission, including the
+# exact ordered Kbuild input inventory. No independent ABI argument.
 test "$(cat "$admission/status")" = verified-diagnostic-ram ||
     fail 'verified diagnostic RAM admission required'
 test "$(cat "$admission/openwrt-revision")" = "$(git -C "$tree" rev-parse HEAD)" ||
     fail 'admitted OpenWrt revision differs'
+test -f "$abi" || fail 'admitted kernel ABI receipt missing'
+inputs=$(kernel_build_abi_receipt "$kernel")
+printf '%s\n' "$inputs" | cmp -s - "$abi" || fail 'admitted kernel ABI input differs'
 release=$(cat "$kernel/include/config/kernel.release")
 test "$(cat "$admission/kernel-release")" = "$release" ||
     fail 'admitted kernel release differs'
@@ -79,7 +76,7 @@ trap 'rm -rf -- "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 printf '%s\n' "$inputs" > "$evidence/abi-inputs.sha256"
 printf '%s\n' "$admitted_inputs" > "$evidence/admitted-inputs.sha256"
-sha256sum "$admission/"{status,openwrt-revision,kernel-release,inputs.sha256,module-closure.json} \
+sha256sum "$admission/"{status,openwrt-revision,kernel-release,inputs.sha256,abi-inputs.sha256,module-closure.json} \
     > "$evidence/admission-receipt.sha256"
 printf '%s\n' "$revision" > "$evidence/module-source.txt"
 printf '%s\n' "$profile" > "$evidence/module-profile.txt"
