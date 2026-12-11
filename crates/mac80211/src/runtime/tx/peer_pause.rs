@@ -83,7 +83,7 @@ where
         if !peer.keys().available() {
             return Err(Error::Protection);
         }
-        let _key = peer.key()?;
+        super::check_selected_key(peer.keys(), peer.selected_key)?;
         Ok(DrainedPeer {
             peer: peer.lifetime(),
             connection: peer.connection(),
