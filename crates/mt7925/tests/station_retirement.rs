@@ -15,6 +15,27 @@ const EPOCH: Epoch = Epoch {
     generation: NonZeroU64::MIN,
 };
 
+// A clean private record is independent of the station active/MLD words.
+// Use the observed inactive record for other tests of the station layout.
+fn private_read(wlan: u16, address: u32) -> Option<u32> {
+    let station = 0x0223_3e98 + u32::from(wlan) * 0x100;
+    let base = 0x0223_269c + u32::from(wlan) * 0x124;
+    if address == station {
+        return Some(u32::from(wlan));
+    }
+    if address == station + 0x14 {
+        return Some(base);
+    }
+    if address == 0x0223_0e98 {
+        return Some(0xfedc_ba98);
+    }
+    match address.checked_sub(base)? {
+        0x0c..=0x2c => Some(u32::MAX),
+        0x30..=0x40 | 0x4c | 0x58 | 0x64 | 0x68 | 0x6c | 0x84 | 0x88 | 0xa0 | 0xa4 => Some(0),
+        _ => None,
+    }
+}
+
 #[test]
 fn exact_peer_removal_and_all_access_categories() -> Result<(), ()> {
     let layout = Layout::qualify(Digests::WYSE).ok_or(())?;
@@ -54,6 +75,7 @@ fn exact_peer_removal_and_all_access_categories() -> Result<(), ()> {
                     .iter()
                     .find(|r| r.0 == address)
                     .map(|r| r.1)
+                    .or_else(|| private_read(wlan, address))
                     .or_else(|| recovery_guard::read(address))
                     .ok_or(())
             })
@@ -136,7 +158,9 @@ fn changing_station_state_or_layout_is_not_clean() -> Result<(), ()> {
                 0x0223_3fb0 => Ok(0x00ff_0000),
                 0x0223_4074 => Ok(0xffff_0000),
                 0x820c_0600 | 0x820c_0700 | 0x820c_0800 | 0x820c_0900 => Ok(u32::MAX),
-                _ => recovery_guard::read(addr).ok_or(()),
+                _ => private_read(1, addr)
+                    .or_else(|| recovery_guard::read(addr))
+                    .ok_or(()),
             }
         })?;
         assert_eq!(seen, 2);
@@ -180,7 +204,9 @@ fn captured_mlo_traffic_and_retired_registers() -> Result<(), ()> {
                     0x0223_4174 => Ok(state[3]),
                     0x820c_0700 => Ok(state[4]),
                     0x820c_0600 | 0x820c_0800 | 0x820c_0900 => Ok(u32::MAX),
-                    _ => recovery_guard::read(address).ok_or(()),
+                    _ => private_read(wlan, address)
+                        .or_else(|| recovery_guard::read(address))
+                        .ok_or(()),
                 })?,
                 expected
             );
@@ -342,7 +368,9 @@ fn retirement_requires_three_uninterrupted_qualified_samples() -> Result<(), ()>
         0x0223_3fb0 => Ok(0x00ff_0000),
         0x0223_4074 => Ok(0xffff_0000),
         0x820c_0600 | 0x820c_0700 | 0x820c_0800 | 0x820c_0900 => Ok(u32::MAX),
-        _ => recovery_guard::read(addr).ok_or(()),
+        _ => private_read(1, addr)
+            .or_else(|| recovery_guard::read(addr))
+            .ok_or(()),
     };
     for address in [0x820c_0600, 0x820c_0700, 0x820c_0800, 0x820c_0900] {
         assert_eq!(cleanup.observe(sample)?, Observation::Pending);
@@ -415,5 +443,103 @@ fn hardware_table_query_requires_live_dispatch_and_original_epoch() -> Result<()
         ..station
     };
     assert!(layout.wtbl(invalid).is_none());
+    Ok(())
+}
+
+#[test]
+fn captured_private_owners_and_residual_ownership() -> Result<(), ()> {
+    let layout = Layout::qualify(Digests::WYSE).ok_or(())?;
+    let station = Station {
+        epoch: EPOCH,
+        wlan: 1,
+        incarnation: NonZeroU64::MIN,
+    };
+    let base = 0x0223_27c0;
+    for line in include_str!("fixtures/station-private-wyse.txt").lines() {
+        let mut words = line.split_whitespace();
+        let phase = words.next().ok_or(())?;
+        let row: Vec<u32> = words
+            .map(|w| u32::from_str_radix(w, 16).map_err(|_| ()))
+            .collect::<Result<_, _>>()?;
+        assert_eq!(row.len(), 30);
+        let sample = |addr: u32| {
+            let value = match addr {
+                0x0221_bf4c => Some(3),
+                0x0221_bf50 => Some(0xe002_a836),
+                0x0221_9938 => Some(0xe009_9612),
+                0x0221_99c0 => Some(0xe009_9764),
+                0x0223_3f98 => Some(row[0]),
+                0x0223_3fac => Some(row[1]),
+                0x0223_3fb0 => Some(row[2]),
+                0x0223_4074 => Some(0xffff_0000),
+                0x0223_0e98 => Some(0xfedc_ba98),
+                0x820c_0600 | 0x820c_0700 | 0x820c_0800 | 0x820c_0900 => Some(u32::MAX),
+                _ => {
+                    let offset = addr.checked_sub(base);
+                    match offset {
+                        Some(o @ 0x0c..=0x40) => Some(row[3 + ((o - 0x0c) / 4) as usize]),
+                        Some(0x4c) => Some(row[17]),
+                        Some(0x58) => Some(row[18]),
+                        Some(0x64) => Some(row[19]),
+                        Some(0x68) => Some(row[20]),
+                        Some(0x6c) => Some(row[21]),
+                        Some(0x84) => Some(row[23]),
+                        Some(0x88) => Some(row[24]),
+                        Some(0xa0) => Some(row[26]),
+                        Some(0xa4) => Some(row[27]),
+                        _ => recovery_guard::read(addr),
+                    }
+                }
+            };
+            value.ok_or(())
+        };
+        assert_eq!(
+            layout.observe(station, sample)?,
+            if phase == "REMOVED" {
+                Observation::Clean
+            } else {
+                Observation::Pending
+            }
+        );
+        if phase != "REMOVED" {
+            continue;
+        }
+        // Every individual retained index, flag, handle or link blocks cleanup.
+        for offset in (0x0c..0x30)
+            .step_by(4)
+            .chain((0x30..=0x40).step_by(4))
+            .chain([0x4c, 0x58, 0x64, 0x68, 0x6c, 0x84, 0x88, 0xa0, 0xa4])
+        {
+            let value = if offset < 0x30 { 0xffff_0000 } else { 1 };
+            assert_eq!(
+                layout.observe(station, |addr| if addr == base + offset {
+                    Ok(value)
+                } else {
+                    sample(addr)
+                })?,
+                Observation::Pending
+            );
+        }
+        // Neighboring bytes of the final partial word are not station flags.
+        assert_eq!(
+            layout.observe(station, |addr| if addr == base + 0x40 {
+                Ok(0xabcd_0000)
+            } else {
+                sample(addr)
+            })?,
+            Observation::Clean
+        );
+        for (addr, value, expected) in [
+            (0x0223_3fac, 0x0223_28e4, Observation::LayoutMismatch),
+            (0x0223_3f98, 2, Observation::LayoutMismatch),
+            (0x0223_0e98, 0, Observation::LayoutMismatch),
+            (base + 0x68, u32::MAX, Observation::Unavailable),
+        ] {
+            assert_eq!(
+                layout.observe(station, |a| if a == addr { Ok(value) } else { sample(a) })?,
+                expected
+            );
+        }
+    }
     Ok(())
 }
