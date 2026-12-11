@@ -559,3 +559,21 @@ yet proven inert. These stock-PD2 findings are instruction-byte
 verified by the existing four-image replay on Acer; they establish
 the intended configured task routing, not physical ingress drainage.
 The fence contract above remains unchanged.
+
+Final source 186fed36: all 203 selected hosted tests passed (140 CE
+owner, 4 calibration, 7 dynamic link, 8 dynamic-link integration,
+7 SMPS, 12 spatial reuse, 10 UL-OFDMA, 8 shared link reconfiguration,
+7 probe rewrite). The exact ARM64 object replay compiled successfully
+and measured 976 driver frames (max 1952 B, 66 affected max 768 B),
+1331 adapter frames (22 affected max 1520 B); aggregate failure is
+still the separate 2064 B HIF Owner::prepare frame.
+
+All four images now verify the same original 12-word CE notification
+map, the per-pipe service flags, mode-9 HIF callback selection, and
+common task-context getter at callback, WMI receive and sender.
+Stock uses fixed 0x20 for task 1; WBE derives the mask as
+(1 << (context + 4)) & -16 (0x10 for task 0, 0x20 for task 1).
+The replay therefore covers task registration across all four rather
+than extrapolating stock PD2. It still cannot establish the runtime
+TLS slot argument and preceding hook disposition. Retain the separate
+explicit physical fence requirement.
