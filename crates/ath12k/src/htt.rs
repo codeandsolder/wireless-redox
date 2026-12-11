@@ -8,6 +8,8 @@
 //! not establish its validity or transfer its ownership to the firmware.
 
 use core::num::NonZeroU16;
+pub mod umac_host;
+pub mod umac_recovery;
 
 use crate::ppdu_telemetry;
 
@@ -348,10 +350,15 @@ impl RingSetup {
         // Reference converts microseconds to 8us ticks by rounding down.
         let timer =
             u16::try_from(interrupt.timer_us >> 3).map_err(|_| Error::InvalidTimerThreshold)?;
+        // The HAL stores the low watermark in descriptor words, just as
+        // the interrupt batch counter. The public policy uses entries.
         let low = interrupt.low_threshold.unwrap_or(0);
         if low > geometry.entries.get() {
             return Err(Error::InvalidLowThreshold);
         }
+        let low = low
+            .checked_mul(u16::from(geometry.entry_words))
+            .ok_or(Error::InvalidLowThreshold)?;
         let info0 = 0x0b
             | (u32::from(route.pdev) << 8)
             | ((route.id as u32) << 16)
@@ -754,6 +761,6 @@ impl MonitorFilter {
 /// HTT messages whose publication state belongs to the native transport.
 pub(crate) const fn owned_command(payload: &[u8]) -> bool {
     // TX monitor selection must not bypass the independent TX DMA
-    // owner. No typed publication path is available until that owner exists.
-    matches!(payload.first(), Some(0 | 0xb | 0xc | 0x1b))
+    // owner. Recovery setup/ack likewise require their original typed owner.
+    matches!(payload.first(), Some(0 | 0xb | 0xc | 0x1b | 0x21 | 0x22))
 }
