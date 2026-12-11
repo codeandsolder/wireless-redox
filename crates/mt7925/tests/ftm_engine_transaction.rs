@@ -63,6 +63,7 @@ struct Device {
     reset_pulses: usize,
     writes: usize,
     fail_write: Option<usize>,
+    ignore_write: Option<usize>,
     lose_at_write: Option<usize>,
     epoch: Epoch,
     report: NonZeroU64,
@@ -100,6 +101,7 @@ impl Device {
             reset_pulses: 0,
             writes: 0,
             fail_write: None,
+            ignore_write: None,
             lose_at_write: None,
             epoch: EPOCH,
             report: NonZeroU64::MIN,
@@ -215,6 +217,11 @@ impl EngineIo for Device {
         let previous = self.register(address);
         self.writes += 1;
         self.write_log.push((address, value));
+        if self.ignore_write == Some(self.writes) {
+            // A posted write can report success without changing
+            // the actual gate. The next paired write must be barred.
+            return Ok(());
+        }
         // Stock firmware writes bit 4 for each new indexed command;
         // sampled readback has bit 4 clear. Model that distinction,
         // not an assumed edge-trigger on bit 0 during selection.
@@ -259,6 +266,12 @@ impl EngineIo for Device {
                 value
             },
         );
+        // Physically observed forbidden state: active +4 while +8 is
+        // clear stalls the TX timing counter. Check every transition,
+        // including failures after a write and abort cleanup.
+        for base in [0x8308_0000, 0x8309_0000] {
+            assert!(self.register(base + 4) & 2 == 0 || self.register(base + 8) & 2 != 0);
+        }
         // Model the important case where a reported write failure
         // nevertheless changed the device.
         if self.lose_at_write == Some(self.writes) {
@@ -375,6 +388,46 @@ fn timeout_and_partial_write_failure_release_engine_if_owner_survives() -> Resul
         }
         device.idle();
         assert_eq!(history.residual(), Some(0));
+    }
+    Ok(())
+}
+
+#[test]
+fn unobserved_gate_transition_never_advances_to_unsafe_paired_write() -> Result<(), String> {
+    let mut device = Device::new();
+    let mut history = EngineHistory::from_residual(EPOCH, 0);
+    measure(&mut device, input()?, &mut history, 20_000).map_err(|error| format!("{error:?}"))?;
+    let gate_writes: Vec<_> = device
+        .write_log
+        .iter()
+        .enumerate()
+        .filter(|(_, (address, _))| {
+            matches!(
+                *address,
+                0x8308_0004 | 0x8308_0008 | 0x8309_0004 | 0x8309_0008
+            )
+        })
+        .map(|(index, _)| index + 1)
+        .collect();
+    assert_eq!(gate_writes.len(), 10);
+    for ignored in gate_writes {
+        let mut device = Device::new();
+        device.ignore_write = Some(ignored);
+        let mut history = EngineHistory::from_residual(EPOCH, 0);
+        let result = measure(&mut device, input()?, &mut history, 20_000);
+        // Repeated enable writes are already satisfied. A missed actual
+        // transition must be detected, never publish a false estimate.
+        if result.is_ok() {
+            device.idle();
+        } else {
+            assert!(matches!(
+                result,
+                Err(EngineFailure::Interrupted {
+                    cause: EngineFault::Unavailable,
+                    cleanup: Ok(())
+                }) | Err(EngineFailure::Cleanup(EngineFault::Unavailable))
+            ));
+        }
     }
     Ok(())
 }
