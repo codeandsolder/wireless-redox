@@ -113,12 +113,71 @@ pub enum Error {
     ScatterAlias,
     /// Response is shorter than its command-specific minimum extent.
     TruncatedResponse,
+    /// Register response has invalid reserved bytes or TLV geometry.
+    InvalidRegisterResponse,
     /// Response sequence does not match the outstanding request.
     WrongSequence,
     /// The response carries the unsolicited-event indication.
     Unsolicited,
     /// The response belongs to another command or command namespace.
     WrongCommand,
+}
+
+/// A read-only, aligned non-RF register query to the firmware.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RegisterRead(u32);
+
+impl RegisterRead {
+    /// Unified register access query.
+    pub const COMMAND: Command = Command::Unified {
+        id: 0x0d,
+        operation: Operation::Query,
+    };
+    /// Solicited register access response.
+    pub const EVENT: u8 = 6;
+    /// Request extent, including the reserved union tail.
+    pub const REQUEST_LEN: usize = 20;
+
+    /// Construct a normal 32-bit register query, excluding RF access encoding.
+    #[must_use = "use the validated register address"]
+    pub const fn new(address: u32) -> Option<Self> {
+        if address & 3 == 0 && address >> 24 != 0x99 {
+            Some(Self(address))
+        } else {
+            None
+        }
+    }
+
+    /// Encode the read-only request with zeroed reserved fields.
+    #[must_use = "publish the address-bound request"]
+    pub fn request(self) -> [u8; Self::REQUEST_LEN] {
+        let mut bytes = [0; Self::REQUEST_LEN];
+        bytes[6] = 12;
+        bytes[8..12].copy_from_slice(&self.0.to_le_bytes());
+        bytes
+    }
+
+    /// Validate the complete register TLV and echoed address before reading
+    /// its value. Firmware may append transport padding after the TLV.
+    /// All 32-bit register values, including all ones, are representable.
+    ///
+    /// # Errors
+    /// Rejects truncated, malformed, or unrelated register responses.
+    pub fn decode(self, payload: &[u8]) -> Result<u32, Error> {
+        let bytes = payload
+            .first_chunk::<16>()
+            .ok_or(Error::TruncatedResponse)?;
+        if bytes[..8] != [0, 0, 0, 0, 0, 0, 12, 0] {
+            return Err(Error::InvalidRegisterResponse);
+        }
+        let address = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+        if address != self.0 {
+            return Err(Error::WrongCommand);
+        }
+        Ok(u32::from_le_bytes([
+            bytes[12], bytes[13], bytes[14], bytes[15],
+        ]))
+    }
 }
 
 impl Command {

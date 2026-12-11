@@ -6,7 +6,7 @@ use core::num::NonZeroU64;
 use wireless_mt7925::{
     board_policy::Digests,
     session::Epoch,
-    station::retirement::{Layout, Observation},
+    station::retirement::{Layout, Observation, PeerCleanup},
     status::Station,
 };
 
@@ -323,4 +323,62 @@ mod bss {
         }
         Ok(())
     }
+}
+
+#[test]
+fn retirement_requires_three_uninterrupted_qualified_samples() -> Result<(), ()> {
+    let layout = Layout::qualify(Digests::WYSE).ok_or(())?;
+    let station = Station {
+        epoch: EPOCH,
+        wlan: 1,
+        incarnation: NonZeroU64::MIN,
+    };
+    let mut cleanup = PeerCleanup::new(layout, station);
+    let sample = |addr| match addr {
+        0x0221_bf4c => Ok(3),
+        0x0221_bf50 => Ok(0xe002_a836),
+        0x0221_9938 => Ok(0xe009_9612),
+        0x0221_99c0 => Ok(0xe009_9764),
+        0x0223_3fb0 => Ok(0x00ff_0000),
+        0x0223_4074 => Ok(0xffff_0000),
+        0x820c_0600 | 0x820c_0700 | 0x820c_0800 | 0x820c_0900 => Ok(u32::MAX),
+        _ => recovery_guard::read(addr).ok_or(()),
+    };
+    for address in [0x820c_0600, 0x820c_0700, 0x820c_0800, 0x820c_0900] {
+        assert_eq!(cleanup.observe(sample)?, Observation::Pending);
+        assert_eq!(cleanup.observe(sample)?, Observation::Pending);
+        assert_eq!(
+            cleanup.observe(|addr| if addr == address {
+                Ok(!2)
+            } else {
+                sample(addr)
+            })?,
+            Observation::Pending
+        );
+    }
+    for (address, value, expected) in [
+        (0x0223_3fb0, 0x0001_0001, Observation::Pending),
+        (0x0221_bf50, 0, Observation::LayoutMismatch),
+        (0x0223_009c, 1, Observation::Recovery),
+        (0x0223_4074, u32::MAX, Observation::Unavailable),
+    ] {
+        assert_eq!(cleanup.observe(sample)?, Observation::Pending);
+        assert_eq!(cleanup.observe(sample)?, Observation::Pending);
+        assert_eq!(
+            cleanup.observe(|addr| if addr == address {
+                Ok(value)
+            } else {
+                sample(addr)
+            })?,
+            expected
+        );
+    }
+    assert_eq!(cleanup.observe(sample)?, Observation::Pending);
+    assert_eq!(cleanup.observe(sample)?, Observation::Pending);
+    assert_eq!(cleanup.observe(|_| Err::<u32, _>(())), Err(()));
+    assert_eq!(cleanup.observe(sample)?, Observation::Pending);
+    assert_eq!(cleanup.observe(sample)?, Observation::Pending);
+    assert_eq!(cleanup.observe(sample)?, Observation::Clean);
+    assert_eq!(cleanup.observe(sample)?, Observation::Clean);
+    Ok(())
 }

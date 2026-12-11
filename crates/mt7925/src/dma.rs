@@ -68,6 +68,18 @@ const PREFETCH: [(u32, u32); 10] = [
     (0x640, 0x0540_0004),
 ];
 
+/// Sample a latched firmware recovery notification without acknowledging it.
+/// The interrupt owner must retain the notification and close its epoch.
+///
+/// # Errors
+/// A register access failed or the device returned all ones.
+pub(crate) fn recovery_notification<B: mmio::Io>(
+    registers: &mut Registers<B>,
+) -> Result<Option<u32>, Error<B::Error>> {
+    let status = read(registers, MCU_STATUS)?;
+    Ok((status & RECOVERY_STATUS != 0).then_some(status))
+}
+
 /// WFDMA controller lifecycle, independent of firmware token ownership.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum State {
@@ -345,9 +357,8 @@ impl Controller {
     ) -> Result<[Ticket; 3], Error<B::Error>> {
         self.require(State::Suspended)?;
         self.execute(registers, |owner, regs| {
-            let firmware_status = read(regs, MCU_STATUS)?;
-            if firmware_status & RECOVERY_STATUS != 0 {
-                return Err(Error::FirmwareRecovery(firmware_status));
+            if let Some(status) = recovery_notification(regs)? {
+                return Err(Error::FirmwareRecovery(status));
             }
             let global = read(regs, GLOBAL)?;
             if read(regs, REINIT)? & 2 == 0

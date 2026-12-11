@@ -67,6 +67,28 @@ pub trait Control {
             &mut dma::Controller,
         ) -> Result<R, Error<Self::BusError>>,
     ) -> Result<R, Error<Self::BusError>>;
+
+    /// Bracket a runtime hardware observation with the latched recovery
+    /// status inside the same serialized register transaction. A completed
+    /// firmware recovery may already have cleared its internal state words.
+    /// Do not consume the interrupt: the IRQ owner must close the epoch.
+    ///
+    /// # Errors
+    /// Closed or non-running epoch, recovery indication, or observation failure.
+    fn observe_runtime<R>(
+        &mut self,
+        observe: impl FnOnce(&mut Registers<Self::Bus>) -> Result<R, Error<Self::BusError>>,
+    ) -> Result<R, Error<Self::BusError>> {
+        self.transaction(|registers, dma| {
+            if dma.state() != dma::State::Running {
+                return Err(Error::DmaState(dma.state()));
+            }
+            check_recovery(registers)?;
+            let result = observe(registers);
+            check_recovery(registers)?;
+            result
+        })
+    }
 }
 
 /// Admission state of the device boot owner.
@@ -130,6 +152,8 @@ pub enum Error<E> {
     SessionNotIdle,
     /// WFDMA has not reached the required running state.
     DmaState(dma::State),
+    /// Failure while reading the latched DMA recovery status.
+    Dma(dma::Error<E>),
     /// Checked register access or remap failed.
     Register(mmio::Error<E>),
     /// A register returned the all-ones unavailable value.
@@ -144,6 +168,13 @@ pub enum Error<E> {
     InvalidStation,
     /// The absolute deadline cannot be represented.
     ClockOverflow,
+}
+
+fn check_recovery<B: mmio::Io>(registers: &mut Registers<B>) -> Result<(), Error<B::Error>> {
+    if let Some(status) = dma::recovery_notification(registers).map_err(Error::Dma)? {
+        return Err(Error::Dma(dma::Error::FirmwareRecovery(status)));
+    }
+    Ok(())
 }
 
 /// Failure while bringing the firmware from ROM to ready state.

@@ -1403,3 +1403,137 @@ fn sequence_echo_wait_delivers_prepublication_events_without_completing() -> Res
     assert_eq!(link.deadlines, [3000; 2]);
     Ok(())
 }
+
+// Actual Wyse register read, ordered-response capture: 0x820d811c.
+// Only the first 60 response bytes were captured. The recorded DMA extent
+// is 1536; the remaining bytes below deliberately model opaque padding.
+const REGISTER_REQUEST: [u8; 68] = [
+    0x44, 0x00, 0x00, 0x41, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x24, 0x00, 0x0d, 0x00, 0x00, 0xa0, 0x00, 0x07, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0c, 0x00, 0x1c, 0x81, 0x0d, 0x82, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00,
+];
+const REGISTER_RESPONSE: [u8; 60] = [
+    0x00, 0x06, 0x00, 0x38, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0xe0, 0x05, 0x00, 0x38, 0x06, 0x07, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x0c, 0x00, 0x1c, 0x81, 0x0d, 0x82, 0xff, 0xff, 0xff, 0xff,
+];
+
+fn register_frame(sequence: u8) -> Frame {
+    let mut frame = packet(sequence, 2);
+    frame.data = vec![0xa5; 1536];
+    frame.data[..60].copy_from_slice(&REGISTER_RESPONSE);
+    frame.data[37] = sequence;
+    frame
+}
+
+#[test]
+fn captured_register_read_validates_address_and_preserves_full_width_value() -> Result<(), Error<u8>>
+{
+    use wireless_mt7925::mcu::RegisterRead;
+    let read = RegisterRead::new(0x820d_811c).ok_or(Error::InvalidCommand)?;
+    let mut link = Mock::default();
+    let mut wrong_address = register_frame(1);
+    wrong_address.data[52..56].copy_from_slice(&0x820d_8108u32.to_le_bytes());
+    let mut wrong_event = register_frame(1);
+    wrong_event.data[36] = 7;
+    let mut wrong_namespace = register_frame(1);
+    wrong_namespace.data[38] = 0;
+    let mut event = register_frame(1);
+    event.data[38] = 6;
+    link.queue.extend([
+        wrong_address,
+        wrong_event,
+        wrong_namespace,
+        register_frame(2),
+        event,
+        register_frame(1),
+    ]);
+    let mut session = Session::new(EPOCH);
+    let mut scratch = vec![0; 1536];
+    let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+    assert_eq!(transport.read_register(read)?, u32::MAX);
+    assert!(transport.is_idle());
+    assert_eq!(link.events, [6]);
+    assert_eq!(link.writes.len(), 1);
+    let mut expected = REGISTER_REQUEST;
+    expected[39] = 1;
+    assert_eq!(link.writes[0].0, RingKind::TxMcu);
+    assert_eq!(link.writes[0].1, expected[..48]);
+    assert_eq!(link.writes[0].2, expected[48..]);
+    Ok(())
+}
+
+#[test]
+fn invalid_register_responses_do_not_retire_the_session() -> Result<(), Error<u8>> {
+    use wireless_mt7925::mcu::{Error as WireError, RegisterRead};
+    let read = RegisterRead::new(0x820d_811c).ok_or(Error::InvalidCommand)?;
+    for (frame, expected) in [
+        (
+            {
+                let mut frame = register_frame(1);
+                frame.data[44..60].fill(0);
+                frame
+            },
+            session::Error::Wire(WireError::InvalidRegisterResponse),
+        ),
+        (
+            {
+                let mut frame = register_frame(1);
+                frame.data.truncate(59);
+                frame
+            },
+            session::Error::Wire(WireError::TruncatedResponse),
+        ),
+        (
+            {
+                let mut frame = register_frame(1);
+                frame.ring = RingKind::RxData;
+                frame
+            },
+            session::Error::WrongRing,
+        ),
+    ] {
+        let mut link = Mock::default();
+        link.queue.push_back(frame);
+        let mut session = Session::new(EPOCH);
+        let mut scratch = vec![0; 1536];
+        let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+        assert_eq!(transport.read_register(read), Err(Error::Session(expected)));
+        assert_eq!(
+            transport.read_register(read),
+            Err(Error::Session(session::Error::RecoveryRequired))
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn register_read_rejects_mismatched_request_before_publication() -> Result<(), Error<u8>> {
+    use wireless_mt7925::{mcu::RegisterRead, session::Reply};
+    let read = RegisterRead::new(0x820d_811c).ok_or(Error::InvalidCommand)?;
+    let other = RegisterRead::new(0x820d_8108).ok_or(Error::InvalidCommand)?;
+    assert!(RegisterRead::new(0x820d_811d).is_none());
+    assert!(RegisterRead::new(0x9900_0000).is_none());
+    let mut link = Mock::default();
+    let mut session = Session::new(EPOCH);
+    let mut scratch = vec![0; 1536];
+    let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+    assert_eq!(
+        transport.transact(
+            RegisterRead::COMMAND,
+            Reply::RegisterRead(read),
+            &other.request()
+        ),
+        Err(Error::InvalidCommand)
+    );
+    assert_eq!(
+        transport.transact(CMD, Reply::RegisterRead(read), &read.request()),
+        Err(Error::Session(session::Error::ReplyPolicy))
+    );
+    assert!(transport.is_idle());
+    assert!(link.writes.is_empty());
+    Ok(())
+}

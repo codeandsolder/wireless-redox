@@ -478,7 +478,7 @@ impl Context {
         let mut port = ControlPlane::port(control);
         loop {
             let observation = port
-                .transaction(|regs, _| {
+                .observe_runtime(|regs| {
                     layout.observe(suspended, |address| {
                         regs.read(Address::Physical(address))
                             .map_err(boot::Error::Register)
@@ -502,18 +502,19 @@ impl Context {
     /// peer's removal transaction. This is only an autonomous cleanup
     /// observation; old host RX/TXS publication still needs its own fence.
     pub(crate) fn observe_peer_removal(&self, station: wireless_mt7925::status::Station) -> Result {
-        use wireless_mt7925::{boot::Control, mmio::Address, station::retirement::Observation};
+        use wireless_mt7925::{boot::Control, mmio::Address, station::retirement::{Observation, PeerCleanup}};
         if !self.ready_for(station.epoch) {
             return Err(ENODEV);
         }
         let layout = self.retirement_layouts.as_ref().ok_or(ENODEV)?.station;
+        let mut cleanup = PeerCleanup::new(layout, station);
         let mut time = LinuxTime;
         let deadline = time.now_ms().saturating_add(100);
         let mut port = ControlPlane::port(&self.control);
         loop {
             let observation = port
-                .transaction(|regs, _| {
-                    layout.observe(station, |address| {
+                .observe_runtime(|regs| {
+                    cleanup.observe(|address| {
                         regs.read(Address::Physical(address))
                             .map_err(boot::Error::Register)
                     })
@@ -550,7 +551,7 @@ impl Context {
         let mut port = ControlPlane::port(&self.control);
         loop {
             let observation = port
-                .transaction(|regs, _| {
+                .observe_runtime(|regs| {
                     let mut read = |address| {
                         regs.read(Address::Physical(address))
                             .map_err(boot::Error::Register)

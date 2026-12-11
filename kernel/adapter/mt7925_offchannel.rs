@@ -292,7 +292,7 @@ impl Controller {
             .scan_retirement_sequence(ticket)
             .map_err(|_| EINVAL)?;
         let observed = ControlPlane::port(control)
-            .transaction(|registers, _| {
+            .observe_runtime(|registers| {
                 layout.observe(sequence, |address| {
                     registers
                         .read(Address::Physical(address))
