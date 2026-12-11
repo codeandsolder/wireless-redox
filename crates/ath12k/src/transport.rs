@@ -4294,6 +4294,34 @@ impl Transport {
         }
     }
 
+    fn validate_vdev_retirement(
+        &self,
+        purpose: Purpose,
+        retirement: Retirement,
+    ) -> Result<Option<vdev::Validated>, Error> {
+        match purpose {
+            Purpose::Vdev { ticket, .. } => self
+                .vdevs
+                .validate(ticket, retirement == Retirement::Published)
+                .map(Some)
+                .map_err(Into::into),
+            Purpose::Service
+            | Purpose::Echo(_)
+            | Purpose::Startup(_)
+            | Purpose::Monitor(_)
+            | Purpose::Scan(_)
+            | Purpose::Key(_)
+            | Purpose::Link(_)
+            | Purpose::Management(_)
+            | Purpose::Peer(_)
+            | Purpose::UlOfdma(_)
+            | Purpose::TwtRadio(_)
+            | Purpose::TwtDialog(_)
+            | Purpose::SpatialReuse { .. }
+            | Purpose::Smps(_) => Ok(None),
+        }
+    }
+
     fn retire(
         &mut self,
         reservation: Reservation,
@@ -4329,33 +4357,14 @@ impl Transport {
                 });
             }
         };
-        let vdev = match reservation.purpose {
-            Purpose::Vdev { ticket, .. } => match self
-                .vdevs
-                .validate(ticket, retirement == Retirement::Published)
-            {
-                Ok(validated) => Some(validated),
-                Err(error) => {
-                    return Err(RetirementError {
-                        reason: error.into(),
-                        reservation,
-                    });
-                }
-            },
-            Purpose::Service
-            | Purpose::Echo(_)
-            | Purpose::Startup(_)
-            | Purpose::Monitor(_)
-            | Purpose::Scan(_)
-            | Purpose::Key(_)
-            | Purpose::Link(_)
-            | Purpose::Management(_)
-            | Purpose::Peer(_)
-            | Purpose::UlOfdma(_)
-            | Purpose::TwtRadio(_)
-            | Purpose::TwtDialog(_)
-            | Purpose::SpatialReuse { .. }
-            | Purpose::Smps(_) => None,
+        let vdev = match self.validate_vdev_retirement(reservation.purpose, retirement) {
+            Ok(validated) => validated,
+            Err(reason) => {
+                return Err(RetirementError {
+                    reason,
+                    reservation,
+                });
+            }
         };
         let state = self.state_mut(reservation.header.endpoint);
         if state.binding.is_none() || reservation.credits > state.reserved {
