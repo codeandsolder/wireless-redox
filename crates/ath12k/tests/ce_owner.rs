@@ -5654,6 +5654,72 @@ fn reject_foreign_class_publication(
     Ok(())
 }
 
+// A scoped publication is a single original command, even when another
+// ordinary service reservation has valid credits and the same CE pipe.
+fn reject_mixed_sawf_batch(
+    transport: &mut Transport,
+    endpoint: Endpoint,
+    peers: &mut wireless_ath12k::peer::Registry<'_>,
+    table: &mut sawf_fixture::ClassTable,
+    ticket: wireless_ath12k::sawf::class_owner::Ticket,
+    original: ce_owner::HtcSend<u32>,
+) -> Result<ce_owner::HtcSend<u32>, String> {
+    let extra = check(transport.prepare(endpoint, &[0]))?;
+    let before = (transport.available(endpoint), transport.reserved(endpoint));
+    let extra = check(transport.publish_sawf_class(table, ticket, |transport| {
+        let rejected = transport
+            .published(extra, None)
+            .err()
+            .ok_or("direct publish")?;
+        assert_eq!(rejected.reason, transport::Error::InvalidReservation);
+        let rejected = transport
+            .cancel(rejected.reservation, None)
+            .err()
+            .ok_or("direct cancel")?;
+        assert_eq!(rejected.reason, transport::Error::InvalidReservation);
+        Ok::<_, String>(rejected.reservation)
+    }))??;
+    assert_eq!(
+        (transport.available(endpoint), transport.reserved(endpoint)),
+        before
+    );
+    let backend = Backend::default();
+    let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+    let mut tx = check(Tx::new(&mut Some((
+        initialize(HTC_PIPE)?.tx.ok_or("source")?,
+        backend.clone(),
+        &mut slots,
+    ))))?;
+    let mut batch = [
+        Some(original),
+        Some(ce_owner::HtcSend {
+            buffer: buffer(2, 9)?.ok_or("buffer")?,
+            reservation: extra,
+        }),
+    ];
+    for _ in 0..2 {
+        let result = check(transport.publish_sawf_class(table, ticket, |transport| {
+            tx.submit_htc(HTC_PIPE, transport, &mut batch, Some(peers))
+        }))?;
+        assert_eq!(
+            result,
+            Err(IoError::Owner(ce_owner::Error::Transport(
+                transport::Error::InvalidReservation
+            )))
+        );
+        assert_eq!(
+            (transport.available(endpoint), transport.reserved(endpoint)),
+            before
+        );
+        assert!(batch.iter().all(Option::is_some));
+        check(table.validate(ticket))?;
+        batch.swap(0, 1);
+    }
+    let [original, extra] = batch;
+    check(transport.cancel(extra.ok_or("extra")?.reservation, None))?;
+    original.ok_or_else(|| "original SAWF owner".into())
+}
+
 #[test]
 fn sawf_class_transport_preserves_credits_and_class_owner_until_real_doorbell() -> Result<(), String>
 {
@@ -5682,6 +5748,14 @@ fn sawf_class_transport_preserves_credits_and_class_owner_until_real_doorbell() 
             buffer: buffer(1, length)?.ok_or("buffer")?,
             reservation: frame.into_reservation(),
         })];
+        pending[0] = Some(reject_mixed_sawf_batch(
+            &mut transport,
+            endpoint,
+            peers,
+            &mut table,
+            ticket,
+            pending[0].take().ok_or("original")?,
+        )?);
         let credits = transport.reserved(endpoint);
         assert!(
             tx.submit_htc(HTC_PIPE, &mut transport, &mut pending, Some(peers))
