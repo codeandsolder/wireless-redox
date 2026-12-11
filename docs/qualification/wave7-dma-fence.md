@@ -3245,3 +3245,75 @@ mac80211 448 max 1744 B, cfg80211 253 max 1456 B, ieee80211 73 max
 544 B). Logs, source revisions, object digests and qualification
 receipts retained under Asus campaign worker-build/wr-dma-fence-resume-20261211-0110.
 No physical acceptance or fabric fence is implied.
+
+### 2026-12-11 — separate native powered REO diagnostic lifecycle
+
+Base c3912090, branch integration/wave7-powered-diagnostic-20261211.
+7ff0f690 adds the actual original-owner diagnostic route. 747bada8
+binds admission to the exact complete boot inventory. The ordinary
+coldboot image must never execute this route.
+
+Build with WIRELESS_REDOX_COLD_BOOT=1 and
+WIRELESS_REDOX_POWERED_DIAGNOSTIC=1 to produce
+wireless_ath12k_powered_diagnostic.ko (no ordinary OF autoload).
+The immutable /chosen marker wireless-redox,powered-diagnostic is
+required in addition to wireless-redox,coldboot-diagnostic and the
+original no-unload/no-watchdog/no-kexec/no-dynamic-OF/panic=0 policy.
+Ordinary coldboot rejects the powered marker; the new flag without
+coldboot is a Kbuild error. These are identity gates, not a physical
+reset or fabric witness.
+
+The original BootProgress records the actual runtime-ready callback
+from each original device. Only the process-context group worker can
+select a deliberate diagnostic after successful startup handoff and
+complete readiness. It closes the existing admission gate. An original
+fault or terminal unbind revokes the diagnostic intent; a foreign
+notification cannot. The original software park closes admission,
+masks interrupts, joins the upper producer workers, joins each original
+device callback and finally the shared callback inventory. Afterward
+the worker rechecks drained admission and the still-selected intent,
+then obtains DiagnosticAdmission with the original inventory.
+OwnedRecovery::diagnose_parked checks complete startup, exact inventory,
+permanent cold-only retention and the parked HaltPoweredDma phase,
+then consumes its one-shot attempt before invoking the original
+backend. Success and failure both leave the phase unchanged. No
+StopFirmware, drain, release, Quiesced or successor can follow.
+
+The backend borrows the actual PoweredMember pair via split and
+Pair::new. One heap-owned PoweredStops is retained in the original
+IPQ5332 backend, with both original source stop plans and the pre-OFF
+cursor. Calls probe_reo, including original peer hold, exact original
+cache flush/unblock and write-free pair revalidation. Emits full
+CacheRestore receipts only on actual paired success. Failure consumes
+the diagnostic and retains the original owners for physical cold
+power removal, not a new cursor or a retry. The ordinary retained
+software-park message precedes this diagnostic; the separate physical
+harness must await its explicit terminal outcome and exact paired
+receipt, never interpret ordinary park as diagnostic success.
+
+Qualification: initial 7ff0f690 52 focused tests (host_source_stop,
+platform_group, platform_lifecycle, reo) passed; final 747bada8
+32 lifecycle/topology tests passed, including incomplete startup,
+foreign receipt, failed software join, revoked intent, one-shot
+failure/success and absence of physical retirement. Actual linked
+retained 0713 ARM64 module initially had a 2432-byte inlined diagnostic
+frame. da6dd31a changes PoweredStops::new to return a directly
+initialized KBox and separates the backend call. Rebuilt actual
+wireless_ath12k_powered_diagnostic.ko PASS, SHA256
+36112c466e8249c6690081998091efc13902a3ba3c6c1da2074b682c602c182a.
+3214 stack frames max 2032 B: module 1475, ath12k 965, mac80211 448,
+cfg80211 253, ieee80211 73. Diagnostic admission 208 B, backend
+1248 B, retained cursor construction 288 B. Original kernel ABI hashes
+unchanged. Retained ABI is compile-only (mod_unload vermagic); the
+actual distinct diagnostic kernel/image must satisfy the immutable
+admission policy. Modpost only warns about the stack-audit metadata.
+The full strict gate on this historical combined base stops at three
+pre-existing handwritten allow(dead_code) fixture suppressions; 107
+old reasonless must_use attributes remain. Do not equate this with a
+strict publication pass. Reconcile this scoped delta onto the actual
+successful baseline and #354's published owners, and run final strict
+gates there. No physical diagnostic action before #404 baseline and a
+separate #272 admission/lease. No changes to the fourth monitor FIT.
+
+Receipts: worker-build/wr-wave7-reconcile-20261211-0201/powered-*
+on Asus. #354 handoff comment 7607698759.
