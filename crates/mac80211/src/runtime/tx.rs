@@ -92,11 +92,7 @@ impl PortPolicy {
         if control && self.clear_control {
             return Ok(Protection::Clear);
         }
-        if let Some(epoch) = selected
-            && keys.epoch(epoch.identity().index) != Some(epoch)
-        {
-            return Err(Error::Protection);
-        }
+        check_selected_key(keys, selected)?;
         match selected {
             Some(epoch) if keys.software_tx() => Ok(Protection::Software(epoch)),
             Some(epoch) => Ok(Protection::Hardware(epoch)),
@@ -120,6 +116,20 @@ impl PortPolicy {
         };
         (port, cleartext)
     }
+}
+
+// Validate any retained selection, without requiring an installed key
+// when the caller only needs a stable, drained programming authority.
+fn check_selected_key<K: KeyAuthority>(
+    keys: &K,
+    selected: Option<KeyEpoch>,
+) -> Result<(), Error> {
+    if let Some(epoch) = selected
+        && keys.epoch(epoch.identity().index) != Some(epoch)
+    {
+        return Err(Error::Protection);
+    }
+    Ok(())
 }
 
 /// Origin-specific packet treatment. Only the dedicated control-port
