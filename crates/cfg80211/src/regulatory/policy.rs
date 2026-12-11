@@ -27,6 +27,8 @@ use wireless_ieee80211::channel::{Band, Channel};
 use super::geometry::{ChannelDef, Error, Subchannel, Width, valid_primary};
 use super::owner::NetworkGrant;
 
+mod advertisement;
+
 /// 6 GHz power categories are distinct authorities, never interchangeable.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PowerClass {
@@ -204,30 +206,38 @@ impl Limits {
         }
     }
 
-    fn conducted(self, power: PowerEvidence) -> Result<i32, Error> {
+    /// Compute the EIRP ceiling for the actual qualified waveform.
+    /// PSD spreading credit is evidence, not the nominal channel width.
+    /// This is a calculation only, never an RF grant.
+    ///
+    /// # Errors
+    /// Missing EIRP/PSD authority, negative spreading, or overflow.
+    pub fn eirp_ceiling(self, spreading: i32) -> Result<i32, Error> {
+        if spreading < 0 {
+            return Err(Error::Evidence);
+        }
+        let density = self
+            .psd_mbm_mhz
+            .map(|psd| psd.checked_add(spreading).ok_or(Error::Policy))
+            .transpose()?;
+        min_option(self.eirp_mbm, density).ok_or(Error::Evidence)
+    }
+
+    /// Convert independently qualified power ceilings to programmed
+    /// conducted power. This alone does not authorize radiation.
+    ///
+    /// # Errors
+    /// Missing board limit, incompatible antenna evidence or power overflow.
+    pub fn conducted(self, power: PowerEvidence) -> Result<i32, Error> {
         if self
             .antenna_gain_mbi
             .is_some_and(|max| power.antenna_gain > max)
-            || power.spectral_spreading < 0
         {
             return Err(Error::Evidence);
         }
-        if self.eirp_mbm.is_none() && self.psd_mbm_mhz.is_none() {
-            return Err(Error::Evidence);
-        }
-        let mut conducted = self.conducted_mbm.ok_or(Error::Evidence)?;
-        if let Some(eirp) = self.eirp_mbm {
-            conducted = conducted.min(eirp.checked_sub(power.eirp_gain).ok_or(Error::Policy)?);
-        }
-        if let Some(psd) = self.psd_mbm_mhz {
-            let density = psd
-                .checked_sub(power.eirp_gain)
-                .and_then(|limit| limit.checked_add(power.spectral_spreading))
-                .ok_or(Error::Policy)?;
-            Ok(conducted.min(density))
-        } else {
-            Ok(conducted)
-        }
+        let conducted = self.conducted_mbm.ok_or(Error::Evidence)?;
+        let eirp = self.eirp_ceiling(power.spectral_spreading)?;
+        Ok(conducted.min(eirp.checked_sub(power.eirp_gain).ok_or(Error::Policy)?))
     }
 }
 
@@ -529,56 +539,9 @@ impl<'a> Source<'a> {
         }
     }
 
-    fn covering(self, center: u32, class: PowerClass) -> Option<usize> {
-        let lower = center.checked_sub(10_000)?;
-        let upper = center.checked_add(10_000)?;
-        self.rules.iter().position(|rule| {
-            rule.classes.contains(class) && rule.start_khz <= lower && rule.end_khz >= upper
-        })
-    }
-
-    fn selected(self, center: u32, class: PowerClass) -> Option<(usize, Option<usize>)> {
-        if let Some(index) = self.covering(center, class) {
-            return Some((index, None));
-        }
-        let left = self.covering(center.checked_sub(20_000)?, class)?;
-        let right = self.covering(center.checked_add(20_000)?, class)?;
-        let a = self.rules.get(left)?;
-        let b = self.rules.get(right)?;
-        (a.end_khz == b.start_khz
-            && a.start_khz <= center.checked_sub(10_000)?
-            && b.end_khz >= center.checked_add(10_000)?)
-        .then_some((left, Some(right)))
-    }
-
-    fn contiguous_span(self, index: usize, class: PowerClass, rule: Rule) -> u32 {
+    fn contiguous_span(self, class: PowerClass, rule: Rule) -> u32 {
         let mut start = rule.start_khz;
         let mut end = rule.end_khz;
-        if self.selection == Selection::Ordered {
-            let mut range = rule;
-            for previous in self.rules[..index]
-                .iter()
-                .rev()
-                .filter(|r| r.classes.contains(class))
-            {
-                if previous.end_khz < range.start_khz {
-                    break;
-                }
-                range = *previous;
-            }
-            start = range.start_khz;
-            range = rule;
-            for next in self.rules[index + 1..]
-                .iter()
-                .filter(|r| r.classes.contains(class))
-            {
-                if next.start_khz > range.end_khz {
-                    break;
-                }
-                range = *next;
-            }
-            return range.end_khz.saturating_sub(start);
-        }
         loop {
             let before = (start, end);
             for other in self
@@ -609,23 +572,11 @@ impl<'a> Source<'a> {
         if !rule.auto_bw {
             return Some(rule.max_bw_khz);
         }
-        let flags = rule.restrictions;
-        let mut bw = self.contiguous_span(index, class, rule);
-        for (restriction, limit) in [
-            (Restrictions::NO_320, 160_000),
-            (Restrictions::NO_160, 80_000),
-            (Restrictions::NO_80, 40_000),
-        ] {
-            if flags.intersects(restriction) {
-                bw = bw.min(limit);
-            }
-        }
-        if flags.intersects(Restrictions::NO_HT40_PLUS)
-            && flags.intersects(Restrictions::NO_HT40_MINUS)
-        {
-            bw = bw.min(20_000);
-        }
-        Some(bw)
+        let span = match self.selection {
+            Selection::Ordered => ordered_span(&|i| self.rules.get(i).copied(), index, class, rule),
+            Selection::Constraints => self.contiguous_span(class, rule),
+        };
+        Some(limit_auto_bw(span, rule.restrictions))
     }
 
     /// Intersect two raw rules using their original domain-specific automatic
@@ -652,14 +603,312 @@ impl<'a> Source<'a> {
     }
 }
 
+fn limit_auto_bw(mut bw: u32, flags: Restrictions) -> u32 {
+    for (restriction, limit) in [
+        (Restrictions::NO_320, 160_000),
+        (Restrictions::NO_160, 80_000),
+        (Restrictions::NO_80, 40_000),
+    ] {
+        if flags.intersects(restriction) {
+            bw = bw.min(limit);
+        }
+    }
+    if flags.intersects(Restrictions::NO_HT40_PLUS) && flags.intersects(Restrictions::NO_HT40_MINUS)
+    {
+        bw = bw.min(20_000);
+    }
+    bw
+}
+
+fn ordered_span(
+    at: &impl Fn(usize) -> Option<Rule>,
+    index: usize,
+    class: PowerClass,
+    rule: Rule,
+) -> u32 {
+    let mut range = rule;
+    for i in (0..index).rev() {
+        let Some(previous) = at(i).filter(|r| r.classes.contains(class)) else {
+            continue;
+        };
+        if previous.end_khz < range.start_khz {
+            break;
+        }
+        range = previous;
+    }
+    let start = range.start_khz;
+    range = rule;
+    for i in index + 1.. {
+        let Some(next) = at(i) else { break };
+        if !next.classes.contains(class) {
+            continue;
+        }
+        if next.start_khz > range.end_khz {
+            break;
+        }
+        range = next;
+    }
+    range.end_khz.saturating_sub(start)
+}
+
+fn ordered_covering(
+    at: &impl Fn(usize) -> Option<Rule>,
+    center: u32,
+    class: PowerClass,
+) -> Option<(usize, Rule)> {
+    let lower = center.checked_sub(10_000)?;
+    let upper = center.checked_add(10_000)?;
+    for index in 0.. {
+        let rule = at(index)?;
+        if rule.classes.contains(class) && rule.start_khz <= lower && rule.end_khz >= upper {
+            return Some((index, rule));
+        }
+    }
+    None
+}
+
+/// Select the original ordered constraints for a physical 20 MHz primary.
+///
+/// Both materialized Linux domains and lazily decoded firmware rule
+/// sequences use this exact selection. The index reader must represent
+/// a dense, immutable sequence and return None after its final rule.
+/// The full requested contiguous width must fit every selected rule's
+/// resolved bandwidth. This is a spectral calculation, not an RF grant.
+#[must_use = "use the complete spectral rule intersection"]
+pub fn ordered_rules_at(
+    at: impl Fn(usize) -> Option<Rule>,
+    center_khz: u32,
+    width_khz: u32,
+    class: PowerClass,
+) -> Option<(Rule, Option<Rule>)> {
+    let (first, second) = if let Some(first) = ordered_covering(&at, center_khz, class) {
+        (first, None)
+    } else {
+        let left = ordered_covering(&at, center_khz.checked_sub(20_000)?, class)?;
+        let right = ordered_covering(&at, center_khz.checked_add(20_000)?, class)?;
+        if left.1.end_khz != right.1.start_khz
+            || left.1.start_khz > center_khz.checked_sub(10_000)?
+            || right.1.end_khz < center_khz.checked_add(10_000)?
+        {
+            return None;
+        }
+        (left, Some(right))
+    };
+    for (index, rule) in [Some(first), second].into_iter().flatten() {
+        if !rule.raw_valid() {
+            return None;
+        }
+        let limit = if rule.auto_bw {
+            limit_auto_bw(ordered_span(&at, index, class, rule), rule.restrictions)
+        } else {
+            rule.max_bw_khz
+        };
+        if limit < width_khz {
+            return None;
+        }
+    }
+    Some((first.1, second.map(|(_, rule)| rule)))
+}
+
+/// Ownership of the host regulatory domain for one physical radio.
+#[derive(Clone, Copy, Debug)]
+pub enum HostDomain<'a> {
+    /// A kernel-managed radio must additionally obey the global domain.
+    Managed(Source<'a>),
+    /// The actual acknowledged firmware domain is authoritative for
+    /// a self-managed radio. The global nl80211 report is not a
+    /// second radio constraint. Firmware and board limits remain required.
+    SelfManaged,
+}
+
+impl<'a> HostDomain<'a> {
+    /// Additional global constraints only for kernel-managed devices.
+    #[must_use = "apply global constraints only to kernel-managed devices"]
+    pub const fn source(self) -> Option<Source<'a>> {
+        match self {
+            Self::Managed(source) => Some(source),
+            Self::SelfManaged => None,
+        }
+    }
+}
+
+/// Host and board inputs for a firmware scan-list candidate.
+///
+/// The firmware rule event is deliberately not included: country selection
+/// can replace that event before the scan list is programmed. This view
+/// cannot issue an RF grant.
+#[derive(Clone, Copy, Debug)]
+pub struct HostScanPolicy<'a> {
+    /// Original physical primary-channel inventory.
+    pub channels: &'a [RadioChannel],
+    /// Host domain ownership, independent of board constraints.
+    pub kernel: HostDomain<'a>,
+    /// Independent board/SAR/user limits.
+    pub board: Source<'a>,
+    /// Qualified installation environment.
+    pub environment: Environment,
+    /// Host domain DFS region, before firmware intersection.
+    pub dfs_region: DfsRegion,
+}
+
+/// Owned host/board inputs retained across the original asynchronous
+/// firmware country and scan-list transaction. No firmware authority is
+/// inferred while that transaction is pending.
+#[derive(Debug)]
+pub struct OwnedHostScanPolicy<C, S> {
+    channels: C,
+    kernel: Option<(Selection, S)>,
+    board: (Selection, S),
+    environment: Environment,
+    dfs_region: DfsRegion,
+}
+
+fn owned_source<S: AsRef<[Rule]>>(owned: &(Selection, S)) -> Source<'_> {
+    Source {
+        rules: owned.1.as_ref(),
+        selection: owned.0,
+    }
+}
+
+fn copy_source<S, E>(
+    source: Source<'_>,
+    copy: &mut impl FnMut(&[Rule]) -> Result<S, E>,
+) -> Result<(Selection, S), E> {
+    Ok((source.selection, copy(source.rules)?))
+}
+
+impl<C: AsRef<[RadioChannel]>, S: AsRef<[Rule]>> OwnedHostScanPolicy<C, S> {
+    /// Capture the exact original independent source semantics.
+    ///
+    /// # Errors
+    /// The caller's first storage allocation error.
+    pub fn try_copy<E>(
+        host: HostScanPolicy<'_>,
+        copy_channels: impl FnOnce(&[RadioChannel]) -> Result<C, E>,
+        mut copy_rules: impl FnMut(&[Rule]) -> Result<S, E>,
+    ) -> Result<Self, E> {
+        Ok(Self {
+            channels: copy_channels(host.channels)?,
+            kernel: host
+                .kernel
+                .source()
+                .map(|source| copy_source(source, &mut copy_rules))
+                .transpose()?,
+            board: copy_source(host.board, &mut copy_rules)?,
+            environment: host.environment,
+            dfs_region: host.dfs_region,
+        })
+    }
+
+    /// Borrow the exact original inputs for the next firmware revision.
+    pub fn view(&self) -> HostScanPolicy<'_> {
+        HostScanPolicy {
+            channels: self.channels.as_ref(),
+            kernel: self
+                .kernel
+                .as_ref()
+                .map_or(HostDomain::SelfManaged, |source| {
+                    HostDomain::Managed(owned_source(source))
+                }),
+            board: owned_source(&self.board),
+            environment: self.environment,
+            dfs_region: self.dfs_region,
+        }
+    }
+}
+
+/// Host-only ceiling and scan restrictions for one 20 MHz waveform.
+/// The actual firmware rule revision must still narrow this ceiling.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ScanCeiling {
+    /// Combined host and board power limits, still in original units.
+    pub limits: Limits,
+    /// Host policy requires passive scanning.
+    pub passive: bool,
+    /// Host policy requires radar observation.
+    pub radar: bool,
+}
+
+impl HostScanPolicy<'_> {
+    /// Resolve a candidate from actual board and applicable host limits.
+    /// Use the same rule intersection and geometry as RF admission; do
+    /// not substitute a guessed firmware authority or create a grant.
+    ///
+    /// # Errors
+    /// Unsupported waveform/channel, missing or prohibited rule, or
+    /// absent board transmit ceiling.
+    pub fn ceiling(
+        self,
+        channel: Channel,
+        class: PowerClass,
+        phy: Phy,
+    ) -> Result<ScanCeiling, Error> {
+        let frequency = channel.frequency_khz().ok_or(Error::Geometry)?;
+        let width = if phy == Phy::Cck {
+            Width::Legacy20
+        } else {
+            Width::Mhz20
+        };
+        let request = Request {
+            channel: ChannelDef::new(channel, width, frequency, None, 0)?,
+            operation: Operation::Listen(class),
+            phy,
+            power: None,
+            expires_ms: u64::MAX,
+        };
+        check_waveform(request)?;
+        let entry = self
+            .channels
+            .iter()
+            .find(|row| row.channel == channel)
+            .ok_or(Error::Prohibited)?;
+        if !entry.allows(request) {
+            return Err(Error::Prohibited);
+        }
+        let sub = request
+            .channel
+            .subchannels()
+            .next()
+            .ok_or(Error::Geometry)?;
+        let mut host = Admission {
+            restrictions: entry.restrictions,
+            ..Admission::default()
+        };
+        if let Some(kernel) = self.kernel.source() {
+            rule_constraints(kernel, request, sub, &mut host)?;
+        }
+        let mut board = Admission::default();
+        rule_constraints(self.board, request, sub, &mut board)?;
+        if board.limits.conducted_mbm.is_none() {
+            return Err(Error::Evidence);
+        }
+        merge_admission(&mut host, board);
+        check_restrictions(host.restrictions, request, sub, self.environment)?;
+        let radar = host.restrictions.intersects(Restrictions::DFS);
+        let passive = radar
+            || host.restrictions.intersects(Restrictions::NO_IR)
+            || (host.restrictions.intersects(Restrictions::INDOOR)
+                && self.environment != Environment::Indoor)
+            || (host.restrictions.intersects(Restrictions::NO_INDOOR)
+                && self.environment != Environment::Outdoor)
+            || (class == PowerClass::Lpi && self.environment != Environment::Indoor)
+            || class == PowerClass::Standard;
+        Ok(ScanCeiling {
+            limits: host.limits,
+            passive,
+            radar,
+        })
+    }
+}
+
 /// Immutable policy snapshot. The upper owner supplies policy replacement
 /// only after the country/firmware and board sources have been resolved.
 #[derive(Clone, Copy, Debug)]
 pub struct Policy<'a> {
     /// Explicit physical channel inventory.
     pub channels: &'a [RadioChannel],
-    /// Kernel authority.
-    pub kernel: Source<'a>,
+    /// Host domain ownership for this physical radio.
+    pub kernel: HostDomain<'a>,
     /// Firmware authority.
     pub firmware: Source<'a>,
     /// Board/SAR/user authority.
@@ -668,7 +917,8 @@ pub struct Policy<'a> {
     pub environment: Environment,
     /// Absolute monotonic expiry of this snapshot, milliseconds.
     pub expires_ms: u64,
-    /// Common qualified kernel/firmware DFS regulatory region.
+    /// Qualified DFS region: firmware for self-managed radios, common
+    /// host/firmware region for kernel-managed radios.
     pub dfs_region: DfsRegion,
     /// Qualified DFS nonoccupancy interval; never below Linux's 30 min.
     pub nop_ms: u64,
@@ -692,8 +942,11 @@ impl Policy<'_> {
                         .iter()
                         .any(|old| old.channel == entry.channel)
             })
-            && [self.kernel, self.firmware, self.board]
-                .iter()
+            && self
+                .kernel
+                .source()
+                .into_iter()
+                .chain([self.firmware, self.board])
                 .all(|source| {
                     !source.rules.is_empty() && source.rules.iter().all(|rule| rule.raw_valid())
                 })
@@ -807,25 +1060,37 @@ fn rule_constraints(
     sub: Subchannel,
     result: &mut Admission,
 ) -> Result<(), Error> {
-    let bw = request.channel.width().segment_khz();
-    let class = request.operation.class();
+    source_constraints(
+        source,
+        request.channel.width().segment_khz(),
+        request.operation.class(),
+        sub.center_khz,
+        result,
+    )
+}
+
+// A local primary-channel constraint, used by full admission and the
+// per-primary nl80211 bandwidth advertisement. Only the former grants
+// permission after checking every occupied subchannel and waveform.
+fn source_constraints(
+    source: Source<'_>,
+    bw: u32,
+    class: PowerClass,
+    center_khz: u32,
+    result: &mut Admission,
+) -> Result<(), Error> {
     if source.selection == Selection::Ordered {
-        let (first, second) = source
-            .selected(sub.center_khz, class)
-            .ok_or(Error::Prohibited)?;
-        for index in [Some(first), second].into_iter().flatten() {
-            if source
-                .effective_bandwidth(index, class)
-                .is_none_or(|limit| limit < bw)
-            {
-                return Err(Error::Prohibited);
-            }
-            result.include(*source.rules.get(index).ok_or(Error::Policy)?);
+        let (first, second) =
+            ordered_rules_at(|i| source.rules.get(i).copied(), center_khz, bw, class)
+                .ok_or(Error::Prohibited)?;
+        result.include(first);
+        if let Some(second) = second {
+            result.include(second);
         }
         return Ok(());
     }
-    let lower = sub.center_khz - 10_000;
-    let upper = sub.center_khz + 10_000;
+    let lower = center_khz - 10_000;
+    let upper = center_khz + 10_000;
     // Normalized rule sources describe conjunctive restrictions, including
     // those that cover only part of an occupied 20 MHz subchannel. Require
     // continuous coverage and apply every overlapping limit. This also
@@ -864,7 +1129,7 @@ fn rule_constraints(
     Ok(())
 }
 
-fn operation_expiry(request: Request, policy: Policy<'_>) -> Result<u64, Error> {
+fn check_waveform(request: Request) -> Result<(), Error> {
     let class = request.operation.class();
     let band = request.channel.primary().band;
     if (band == Band::Ghz6) == (class == PowerClass::Legacy)
@@ -875,12 +1140,20 @@ fn operation_expiry(request: Request, policy: Policy<'_>) -> Result<u64, Error> 
         || (request.phy == Phy::Cck
             && (band != Band::Ghz2 || request.channel.width().segment_khz() != 20_000))
         || (request.channel.primary().frequency_khz() == Some(2_484_000) && request.phy != Phy::Cck)
-        || (class == PowerClass::Lpi
-            && policy.environment != Environment::Indoor
-            && matches!(
-                request.operation,
-                Operation::Initiate(_) | Operation::Cac(_)
-            ))
+    {
+        return Err(Error::Prohibited);
+    }
+    Ok(())
+}
+
+fn operation_expiry(request: Request, policy: Policy<'_>) -> Result<u64, Error> {
+    check_waveform(request)?;
+    if request.operation.class() == PowerClass::Lpi
+        && policy.environment != Environment::Indoor
+        && matches!(
+            request.operation,
+            Operation::Initiate(_) | Operation::Cac(_)
+        )
     {
         return Err(Error::Prohibited);
     }
@@ -988,7 +1261,7 @@ impl Policy<'_> {
                 restrictions: entry.restrictions,
                 ..Admission::default()
             };
-            for source in [self.kernel, self.firmware] {
+            for source in self.kernel.source().into_iter().chain([self.firmware]) {
                 rule_constraints(source, request, sub, &mut local)?;
             }
             let mut board = Admission::default();
@@ -1075,7 +1348,7 @@ pub trait PolicyProvider {
 #[derive(Debug)]
 pub struct OwnedPolicy<C, S> {
     channels: C,
-    kernel: (Selection, S),
+    kernel: Option<(Selection, S)>,
     firmware: (Selection, S),
     board: (Selection, S),
     environment: Environment,
@@ -1100,12 +1373,13 @@ impl<C: AsRef<[RadioChannel]>, S: AsRef<[Rule]>> OwnedPolicy<C, S> {
     ) -> Result<Self, E> {
         Ok(Self {
             channels: copy_channels(policy.channels)?,
-            kernel: (policy.kernel.selection, copy_rules(policy.kernel.rules)?),
-            firmware: (
-                policy.firmware.selection,
-                copy_rules(policy.firmware.rules)?,
-            ),
-            board: (policy.board.selection, copy_rules(policy.board.rules)?),
+            kernel: policy
+                .kernel
+                .source()
+                .map(|source| copy_source(source, &mut copy_rules))
+                .transpose()?,
+            firmware: copy_source(policy.firmware, &mut copy_rules)?,
+            board: copy_source(policy.board, &mut copy_rules)?,
             environment: policy.environment,
             expires_ms: policy.expires_ms,
             dfs_region: policy.dfs_region,
@@ -1121,17 +1395,16 @@ impl<C: AsRef<[RadioChannel]>, S: AsRef<[Rule]>> OwnedPolicy<C, S> {
 
 impl<C: AsRef<[RadioChannel]>, S: AsRef<[Rule]>> PolicyProvider for OwnedPolicy<C, S> {
     fn policy(&self) -> Policy<'_> {
-        fn source<S: AsRef<[Rule]>>(owned: &(Selection, S)) -> Source<'_> {
-            Source {
-                rules: owned.1.as_ref(),
-                selection: owned.0,
-            }
-        }
         Policy {
             channels: self.channels.as_ref(),
-            kernel: source(&self.kernel),
-            firmware: source(&self.firmware),
-            board: source(&self.board),
+            kernel: self
+                .kernel
+                .as_ref()
+                .map_or(HostDomain::SelfManaged, |owned| {
+                    HostDomain::Managed(owned_source(owned))
+                }),
+            firmware: owned_source(&self.firmware),
+            board: owned_source(&self.board),
             environment: self.environment,
             expires_ms: self.expires_ms,
             dfs_region: self.dfs_region,

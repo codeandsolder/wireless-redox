@@ -264,7 +264,12 @@ impl NativeFrontend<Profile<'static>, Vec<u8>> for Device {
         self.connection.is_none() && self.activation.is_none()
     }
 }
-type Routing = Router<Device, Device, Vec<DeviceSlot<Device>>, Vec<WorkSlot>>;
+type Routing = Router<
+    Device,
+    wireless_cfg80211::runtime::production::NoGlobal,
+    Vec<DeviceSlot<Device>>,
+    Vec<WorkSlot>,
+>;
 
 fn register(reg: &mut Registry<'_, Profile<'static>>, router: &mut Routing) -> TestResult<WiphyId> {
     let id = checked(router.reserve(reg, NS, PROFILE, Device::new()))?;
@@ -301,7 +306,7 @@ fn production_dispatch_joins_original_mlme_request_and_socket_drain() -> TestRes
     let mut reg = inv.registry();
     let mut router = checked(Router::new(
         NS,
-        Device::new(),
+        wireless_cfg80211::runtime::production::NoGlobal,
         vec![DeviceSlot::EMPTY],
         vec![WorkSlot::EMPTY],
     ))?;

@@ -94,3 +94,43 @@ fn malformed_platform_cannot_grant_memory_or_claim_registers() -> Result<(), Err
     );
     Ok(())
 }
+
+#[test]
+fn original_wave7_pair_shares_only_the_exact_mlo_reservation() -> Result<(), Error> {
+    let ipq = Fixed::new(Chip::Ipq5332, 2, memory(Chip::Ipq5332)?, Some(0x4bd0_0000))?;
+    let qcn = Fixed::new(Chip::Qcn6432, 2, memory(Chip::Qcn6432)?, Some(0x4ce0_0000))?;
+    assert_eq!(ipq.check_peer(qcn), Ok(()));
+    assert_eq!(qcn.check_peer(ipq), Ok(()));
+
+    let mut other = memory(Chip::Qcn6432)?;
+    // Both individual owners are valid. Only the complete physical group
+    // reveals that this companion DDR would overwrite the integrated radio.
+    other.ddr = Reservation::new(0x4bd0_0000, 0x10_0000).map_err(|_| Error::Extent)?;
+    let alias = Fixed::new(Chip::Qcn6432, 2, other, None)?;
+    assert_eq!(ipq.check_peer(alias), Err(Error::Overlap));
+    assert_eq!(alias.check_peer(ipq), Err(Error::Overlap));
+
+    let mut other = memory(Chip::Qcn6432)?;
+    other.m3 = Some(Reservation::new(0x4e00_0000, 0x10_0000).map_err(|_| Error::Extent)?);
+    other.mlo = None;
+    let alias = Fixed::new(Chip::Qcn6432, 2, other, None)?;
+    assert_eq!(ipq.check_peer(alias), Err(Error::Overlap));
+    assert_eq!(alias.check_peer(ipq), Err(Error::Overlap));
+
+    let mut other = memory(Chip::Qcn6432)?;
+    for (base, size) in [
+        (0x4e00_0000, 0x80_0000),
+        (0x4e10_0000, 0x80_0000),
+        (0x4f00_0000, 0x90_0000),
+    ] {
+        other.mlo = Some(Reservation::new(base, size).map_err(|_| Error::Extent)?);
+        let different = Fixed::new(Chip::Qcn6432, 2, other, None)?;
+        assert_eq!(ipq.check_peer(different), Err(Error::SharedReservation));
+        assert_eq!(different.check_peer(ipq), Err(Error::SharedReservation));
+    }
+    other.mlo = None;
+    let non_mlo = Fixed::new(Chip::Qcn6432, 2, other, None)?;
+    assert_eq!(ipq.check_peer(non_mlo), Ok(()));
+    assert_eq!(non_mlo.check_peer(ipq), Ok(()));
+    Ok(())
+}
