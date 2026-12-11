@@ -1036,3 +1036,22 @@ Exact post-PPDU ARM64 check passed 2679 frames, ath12k 903 max
 1952 B, adapter 1319 max 2032 B, mac80211 457 max 1744 B.
 Final strict all-target/all-feature Clippy and source suppression
 policy passed (667 Rust files) on the PPDU-integrated source.
+
+### 2026-12-11 peer-priority and SMPS reconciliation
+
+Recovered archived 0576c3d9 on main acaa5c87. At 76fe5285,
+220 focused regressions pass (143 CE, 41 clock, 10 clock integration,
+8 peer priority, 7 SMPS, 11 transport). Shared TWT dependency checks
+retain their original order in a dedicated drain validator. Native ARM64
+Linux 6.18.64 Kbuild passed using managed sccache: 3026/3026 frames
+within 2048 B (adapter 1341/max2032, ath12k 927/max1952, mac80211
+457/max1744, cfg80211 232/max1456, ieee80211 69/max544).
+
+- wireless_ath12k.o: `4181bd3a9d84b48fbb79229337595b82a904c4cc3087239bb841dd4fd48d1526`
+- ath12k_adapter_check.o: `d2f28dbc40b6289fcba4cc2ae4a49127addcaa7afaf4d0a408a948f04645a1b4`
+
+Strict Clippy passed after the independent management and VDEV receipt
+conversion was factored out of the ingress dispatch at 6da72202.
+No suppressions, new transport bypasses or inferred firmware clock
+completion. Clean merge-tree against main d74494d8; re-submit through
+the original serial validator, not a physical #410 acceptance.
