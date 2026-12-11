@@ -239,3 +239,76 @@ fn no_further_write_after_reenable_busy_geometry_or_foreign_epoch() -> Result<()
     ));
     Ok(())
 }
+
+#[test]
+fn fourth_native_powered_capture_rejects_unpaired_rx_dma_producers() -> Result<(), String> {
+    use wireless_ath12k::dp_hw::peer::{
+        DescriptorGeometry, EndpointProgress, PeerRoute, admission::Endpoint as PeerEndpoint,
+    };
+    // Actual 2026-12-11 powered diagnostic terminal, before MLO setup was implemented.
+    let mut samples = core::array::from_fn(|member| Sample {
+        boot: BOOTS[member],
+        chip: CHIPS[member],
+        family: PeerMlo::RxDmaReo,
+        endpoints: [PeerEndpoint::default(); 4],
+    });
+    let mut seen = [[false; 4]; 2];
+    for line in include_str!("fixtures/wave7-native-rxdma-unpaired.txt").lines() {
+        let mut parts = line.split_whitespace();
+        let member = field(&mut parts, "member=")?
+            .parse::<usize>()
+            .map_err(|e| e.to_string())?;
+        assert_eq!(field(&mut parts, "family=")?, "RxDmaReo");
+        let ring = match field(&mut parts, "ring=")? {
+            "RxDmaOut1" => 0,
+            "RxDmaOut2" => 1,
+            "ReoIn1" => 2,
+            "ReoIn2" => 3,
+            _ => return Err("unknown endpoint".into()),
+        };
+        let member_seen = seen.get_mut(member).ok_or("foreign member")?;
+        assert!(!member_seen[ring]);
+        member_seen[ring] = true;
+        let number = |name: &str| -> Result<u64, String> {
+            line.split_once(name)
+                .ok_or_else(|| format!("missing {name}"))?
+                .1
+                .split([',', ' ', '}'])
+                .next()
+                .ok_or("missing value")?
+                .parse::<u64>()
+                .map_err(|e| e.to_string())
+        };
+        let word = |name| u32::try_from(number(name)?).map_err(|e| e.to_string());
+        samples[member].endpoints[ring] = PeerEndpoint {
+            geometry: DescriptorGeometry {
+                base_lsb: word("base_lsb: ")?,
+                base_msb: word("base_msb: ")?,
+                misc: word("misc: ")?,
+                writeback: number("writeback: ")?,
+            },
+            progress: EndpointProgress {
+                id: word("id: ")?,
+                status: word("status: ")?,
+                route: PeerRoute {
+                    doorbell: number("doorbell: ")?,
+                    pointer_read: number("pointer_read: ")?,
+                },
+            },
+            engine: word("engine: ")?,
+        };
+    }
+    assert_eq!(seen, [[true; 4]; 2]);
+    assert!(samples.iter().all(|sample| {
+        sample.endpoints[2..]
+            .iter()
+            .all(|endpoint| !endpoint.geometry.configured())
+    }));
+    assert!(samples[0].endpoints[0].geometry.configured());
+    assert!(samples[1].endpoints[1].geometry.configured());
+    assert!(matches!(
+        Session::new(ORIGINS, samples),
+        Err(Error::Topology(TopologyError::Unpaired))
+    ));
+    Ok(())
+}
