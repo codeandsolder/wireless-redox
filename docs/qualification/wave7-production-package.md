@@ -2192,13 +2192,13 @@ change Rust driver code. Use the same admitted kernel ABI and original
 immutable image module as witnesses:
 
 ```sh
-scripts/wave7-development-module.sh OPENWRT KERNEL ABI_SHA256 \
-    ORIGINAL_MODULE SOURCE_REV NEW_EVIDENCE_DIR
+scripts/wave7-development-module.sh PROFILE OPENWRT KERNEL ABI_SHA256 \
+    ADMISSION_DIR ORIGINAL_MODULE SOURCE_REV NEW_EVIDENCE_DIR
 ```
 
-This selects the exact committed source using Git archive, invokes the
-original OpenWrt KERNEL_MAKE with WIRELESS_REDOX_COLD_BOOT=1 and a private
-MO directory, applies the real 2048-byte stack gate, and emits the
+PROFILE is one of coldboot, powered-reo or powered-idle. This selects the
+exact committed source using Git archive, invokes the original OpenWrt
+KERNEL_MAKE with the corresponding cold-only mode and a private MO directory, applies the real 2048-byte stack gate, and emits the
 uncompressed debug-stripped module, original linked build-ID note,
 source/kernel receipts and hashes. The four ABI inputs must match the
 original admission receipt before and after the build. No package pin,
@@ -2227,3 +2227,40 @@ the exact normal kernel path (issue comment 7609246958); do not use the
 older retained 0713 diagnostic provider for the powered/PPE composite.
 The production module entry remains gated by #354/#355; no premature
 release source pin change.
+
+### Retained development profiles and linked image closure (07:13 CET)
+
+The current helper additionally requires the original completed
+diagnostic admission directory. It binds the admitted OpenWrt revision,
+original linked RAM ELF and flat image, original installed module,
+resolved configuration and four Kbuild ABI witnesses. The actual
+Kbuild Rust command must select exactly the requested cold-only
+profile. The complete original installed module inventory is copied to
+disposable scratch with precisely one replacement; the original
+linked-ELF dependency auditor verifies all imports, GPL/namespace
+policies and provider identities. Every other module record and the
+linked kernel receipt must equal the original admission, even when
+the diagnostic has a different module name. No duplicate radio owner.
+
+- eb2b2d77, actual e36b0750 coldboot link: 2870 frames max2032/2048,
+  61 modules, 10189 linked built-in exports, 327 original driver imports.
+  All contract cases pass; module SHA256
+  8671d6f6ec9edb3b79fe53d8cd679108c77ac7a83f2b081d33882af737e0b7c5,
+  note f7f0b2b7ebaffed81233d475249b5d9f5bded25f98a146ee964292f056280d9e.
+  Evidence coordinator-20261205/admissions/wave7-development-closure-20261211-0619.
+- cbdc4b3d, actual 7976e7bce72356da77f5de19d9e5b20889c98bd3 powered-idle
+  link: cold_boot=1, powered_diagnostic=1, powered_idle_trial=1 verified
+  from the actual compiler invocation. 3340 frames max2032/2048
+  (module1597, ath12k969, mac448, cfg253, ieee73), 61 modules,
+  10189 linked built-in exports, 335 driver imports (165 GPL-only).
+  All other original provider records identical; no autoload alias,
+  dependencies or unload support. Contract and ShellCheck pass.
+  Module SHA256 66d5be340a4923620366b6f3a85eb3fa3134a7070acf9dac53ad5ff85133db24,
+  note b78f209fb0ee2d41cd9a70cb63f0c70adf9885bb6e3e96f4ccb84ab18d68e2da.
+  Exact stripped artifact and receipts:
+  coordinator-20261205/admissions/wave7-development-powered-idle-20261211-0710.
+
+The powered-idle module is qualified for a separately supervised
+development attempt, not a physical idle/fence result. #404 owns the
+retained hardware epoch and must use its appropriate one-shot loader.
+No new FIT, NAND operation, source pin or physical action was performed.
