@@ -1716,3 +1716,72 @@ Evidence: qualification-20261205-genl/mt7925-control-360-20261208/
 hif-arb-20261210 (11 verified SHA256 entries). ROM disassembly and
 cross-references: /home/jan/analysis/mt7925-station-fence-20261210/
 arb-pse-register-xrefs.
+
+### Whole-device teardown and HIF power-policy controls (2026-12-11)
+
+Whole-device removal previously depended on normal station-idle retirement
+even after the original PCI device had been physically fenced. A retained
+connection BSS hold also prevented scan-cache removal, which preceded
+interface retirement. The terminal device path now consumes the original
+PCI retirement proof, releases connection BSS holds and closed interface/link
+inventory, returns owners for destruction outside Core, and only then
+retires the scan cache. It never asserts ordinary MLME Drained or grants
+live WCID reuse. The scoped frontend explicitly drains never-visible
+software FIFO packets after host and scheduler producer closure and before
+native status retirement. Tracked packets retain original terminal
+notification credits. The combined frontend retains its existing single
+terminal drain worker instead of adding a second FIFO consumer.
+
+52 scoped dispatch/inventory tests passed, including original connection
+hold release and original closed interface/link inventory retirement.
+61 combined dispatch/inventory/endpoint tests passed. Strict all-target,
+all-feature Clippy passed for cfg80211/mac80211/MT7925 after the test-only
+request lifetime correction. Exact scoped source
+cb473db0468d334efd61d4c680396d049374f3be passed pinned Wyse Kbuild/modpost
+and ABI guards; 2413 audited frames, maxima 2040/1304/1688 bytes
+(module/MT7925/mac80211), all within 2048 bytes. Module SHA256:
+930496f4e1673f74db98e5e72f5e3bcb991decc57258b8a14236f1f2414b3c54.
+The combined b22c35d6902b0f9e42f389242eeb36946f026f3a module passed
+the same gates, maxima 2008/1304/1688 bytes; SHA256:
+f5f5152395e924075bbcf235fb1817333e716e51818cd951f3a54cd284a72bee.
+Combined 90b244dee8bdde02b2b63b7b0faf3d1431ff3311 differs only in the
+dispatch test lifetime and passed strict Clippy. No physical native bind.
+
+Two matched three-cycle stock-driver experiments captured traffic,
+disconnect/removal, HIF suspend, an approximately 100 ms hold, and resume.
+The default deep-sleep-policy run captured 14947 records with 4781 matched
+NAPI entries/exits. The full-power run captured 14438 records with 4901
+matched entries/exits. All observer error counters were zero. Each run
+contained 114 successful STA ACKs and six removals; neither observed an old
+WCID event between removal and next installation. Both RX ring index
+pairs were unchanged over each hold, with no captured events. HIF began
+530--613 ms after removal ACK in the first experiment and 559--585 ms in
+the repeat; these are not producer-exclusion deadlines.
+
+With original deep-sleep policy, the immediate suspended observation had
+PSE gate 0x1b00 and both ARB registers 0xf0007700, but held observations
+read zero PSE and at least one zero ARB while firmware indicated suspension.
+With the stock KeepFullPwr command submitted first, both ARB registers
+remained 0xf0007700 and both reset registers zero in all immediate and
+held samples, but PSE read zero even at the immediate snapshot. Firmware
+flag was 0x10000 during the hold. Stock deep-sleep command submissions
+and restoration returned zero (not firmware acknowledgements), and the
+original deep-sleep preference was restored after each cycle.
+
+These observations disqualify an unconditional HIF-ACK-only fence.
+Register accessibility and firmware behavior depend on power policy;
+absence of observed events during a quiet interval does not establish
+exclusion of every old WCID/key/BSS producer or ordered visibility across
+both rings. The existing native HIF suspend policy explicitly requests
+deep sleep before suspension; do not weaken its guarded transition or
+repurpose HIF suspension as live station retirement on this evidence.
+Stock driver, disconnected management state and wired route were restored;
+both leases released and temporary build objects removed.
+
+Verified evidence directories on Asus:
+- /home/jan/analysis/mt7925-station-fence-20261210/hif-after-remove-20261211
+- /home/jan/analysis/mt7925-station-fence-20261210/hif-full-power-20261211
+- /home/jan/build/wireless-redox/quality/mt7925-control-integration-20261211
+
+The remaining qualification gate is the actual per-association physical
+producer exclusion and subsequent ordered receive/mailbox join.
