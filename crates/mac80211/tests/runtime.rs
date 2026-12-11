@@ -1358,14 +1358,11 @@ mod mixed_role {
         }
     }
 
-    #[test]
-    fn station_ap_unicast_and_group_share_original_radio_and_completion_receipts() -> Test {
-        let mut radio = radio()?;
+    fn register_open_station(
+        radio: &mut TestRadio,
+        policy: PortPolicy,
+    ) -> Test<(mlme::Station, TestPeer, Route)> {
         let (mut sta, id, sta_link, prep) = station(1, Security::Open)?;
-        let policy = PortPolicy {
-            protected_data: false,
-            ..POLICY
-        };
         let peer: TestPeer = check(radio.register(
             &sta,
             id,
@@ -1378,6 +1375,37 @@ mod mixed_role {
         };
         check(sta.port_result(ticket, true, 6))?;
         let sr = check(radio.add_queue(&peer, &sta, 0, Traffic::NonQos))?;
+        Ok((sta, peer, sr))
+    }
+
+    fn complete_role<L: Copy + Into<Source>>(
+        radio: &mut TestRadio,
+        q: QueueId,
+        route: Route<Source>,
+        publication: runtime::Publication<L>,
+        i: u64,
+    ) -> Test {
+        check(radio.return_queue(q, 6001 + i))?;
+        let terminal =
+            check(radio.complete(publication.erase(), Completion::Unmeasured, 6100 + i))?;
+        assert_eq!(terminal.ethernet(), Some((route, true)));
+        assert!(terminal.status().is_none());
+        assert!(
+            radio
+                .complete(publication, Completion::Unmeasured, 6100 + i)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn station_ap_unicast_and_group_share_original_radio_and_completion_receipts() -> Test {
+        let mut radio = radio()?;
+        let policy = PortPolicy {
+            protected_data: false,
+            ..POLICY
+        };
+        let (sta, peer, sr) = register_open_station(&mut radio, policy)?;
         let fixture = Fixture::new(&mut radio, policy)?;
         let al = fixture.link();
         let ar = check(radio.add_ap_queue(&al, Traffic::NonQos))?;
@@ -1441,19 +1469,7 @@ mod mixed_role {
                     let publication =
                         check(radio.prepare(&peer, &sta, check(r.erase().station())?))?;
                     check(radio.arm_batch(&[publication], |p| *p, |_| Ok((&peer, &sta))))?;
-                    check(radio.return_queue(q, 6001 + i))?;
-                    let terminal = check(radio.complete(
-                        publication.erase(),
-                        Completion::Unmeasured,
-                        6100 + i,
-                    ))?;
-                    assert_eq!(terminal.ethernet(), Some((route, true)));
-                    assert!(terminal.status().is_none());
-                    assert!(
-                        radio
-                            .complete(publication, Completion::Unmeasured, 6100 + i)
-                            .is_err()
-                    );
+                    complete_role(&mut radio, q, route, publication, i)?;
                 }
                 Source::Ap(_) => {
                     assert!(!ap_seen);
@@ -1464,19 +1480,7 @@ mod mixed_role {
                     assert!(r.erase().station().is_err());
                     let publication = check(radio.prepare_ap(&al, check(r.erase().ap())?))?;
                     check(radio.arm_ap_batch(&[publication], |p| p, |_| Ok(fixture.link())))?;
-                    check(radio.return_queue(q, 6001 + i))?;
-                    let terminal = check(radio.complete(
-                        publication.erase(),
-                        Completion::Unmeasured,
-                        6100 + i,
-                    ))?;
-                    assert_eq!(terminal.ethernet(), Some((route, true)));
-                    assert!(terminal.status().is_none());
-                    assert!(
-                        radio
-                            .complete(publication, Completion::Unmeasured, 6100 + i)
-                            .is_err()
-                    );
+                    complete_role(&mut radio, q, route, publication, i)?;
                 }
                 Source::Group(_) => {
                     assert!(!group_seen);
@@ -1488,19 +1492,7 @@ mod mixed_role {
                     assert!(r.erase().ap().is_err());
                     let publication = check(radio.prepare_group(&gl, check(r.erase().group())?))?;
                     check(radio.arm_group(&gl, &publication))?;
-                    check(radio.return_queue(q, 6001 + i))?;
-                    let terminal = check(radio.complete(
-                        publication.erase(),
-                        Completion::Unmeasured,
-                        6100 + i,
-                    ))?;
-                    assert_eq!(terminal.ethernet(), Some((route, true)));
-                    assert!(terminal.status().is_none());
-                    assert!(
-                        radio
-                            .complete(publication, Completion::Unmeasured, 6100 + i)
-                            .is_err()
-                    );
+                    complete_role(&mut radio, q, route, publication, i)?;
                 }
             }
             assert_eq!(radio.pending_us(), 0);
@@ -1510,6 +1502,16 @@ mod mixed_role {
         check(radio.retire_group(&mut group))?;
         Ok(())
     }
+}
+
+fn install_ccmp(keys: &mut wireless_mac80211::rx_security::Keys<[u8; 16]>, byte: u8) -> Test {
+    let mut material = Some([byte; 16]);
+    let Install::Program(ticket) =
+        check(keys.stage(1, Algorithm::Ccmp128, None, &mut material, &mut None))?
+    else {
+        return Err("CCMP install".into());
+    };
+    check(keys.finish_install(ticket, Outcome::Accepted))
 }
 
 #[test]
@@ -1540,27 +1542,12 @@ fn station_boxed_pairwise_and_receive_group_keys_remain_distinct_through_termina
     associate(&mut sta, id, link, prep)?;
     let data = check(radio.add_queue(&peer, &sta, 0, Traffic::NonQos))?;
 
-    let mut material = Some([0x17u8; 16]);
-    let Install::Program(gtk) =
-        check(group.stage(1, Algorithm::Ccmp128, None, &mut material, &mut None))?
-    else {
-        return Err("GTK install".into());
-    };
-    check(group.finish_install(gtk, Outcome::Accepted))?;
+    install_ccmp(&mut group, 0x17)?;
     assert!(group.receive_only());
     assert_eq!(peer.select_key(Some(1)), Err(Error::Protection));
     assert_eq!(peer.port(&mut sta, true, 6000), Err(Error::Protection));
 
-    let mut material = Some([0x42u8; 16]);
-    let Install::Program(ptk) =
-        check(
-            peer.keys_mut()
-                .stage(1, Algorithm::Ccmp128, None, &mut material, &mut None),
-        )?
-    else {
-        return Err("PTK install".into());
-    };
-    check(peer.keys_mut().finish_install(ptk, Outcome::Accepted))?;
+    install_ccmp(peer.keys_mut(), 0x42)?;
     let pair_epoch = peer.keys().epoch(1).ok_or("PTK epoch")?;
     let group_epoch = group.epoch(1).ok_or("GTK epoch")?;
     assert_ne!(pair_epoch, group_epoch);
