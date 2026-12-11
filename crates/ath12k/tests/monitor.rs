@@ -340,8 +340,8 @@ fn prefix_publication_and_terminal_owner_retirement() -> Result<(), String> {
     verify_fenced_retirement(&mut pool, &drops)
 }
 
-fn verify_fenced_retirement(
-    pool: &mut Pool<Page<'_>, Vec<Slot<Page<'_>>>>,
+fn verify_fenced_retirement<'a>(
+    pool: &mut Pool<Page<'a>, Vec<Slot<Page<'a>>>>,
     drops: &RefCell<Vec<u32>>,
 ) -> Result<(), String> {
     let wrong = fenced(OTHER)?;
