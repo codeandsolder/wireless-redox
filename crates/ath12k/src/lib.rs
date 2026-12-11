@@ -112,6 +112,7 @@ pub mod tso_admission;
 pub mod twt_dialog;
 pub mod tx_aggregate;
 pub mod tx_bank;
+pub mod tx_monitor;
 pub mod tx_owner;
 pub mod tx_packet;
 pub mod ul_ofdma;
