@@ -110,7 +110,7 @@ impl Selectors {
         }
     }
 
-    const fn hardware_bss(self) -> u8 {
+    pub(crate) const fn hardware_bss(self) -> u8 {
         if self.own_mac > 0x10 { 0 } else { self.own_mac }
     }
 }

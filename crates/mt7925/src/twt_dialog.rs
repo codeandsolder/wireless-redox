@@ -5,20 +5,33 @@
 //! shared TWT authority owns negotiation and completion; a prepared command
 //! does not establish an installed agreement.
 
-use core::num::{NonZeroU8, NonZeroU64};
+mod association;
+pub mod clock;
+pub mod diagnostic;
+pub mod management;
+pub mod negotiation;
+pub mod owner;
+pub mod teardown;
+
+pub use association::Associated;
+
+use core::num::NonZeroU64;
 use wireless_mac80211::{
+    clock_correlation::{self, Class, Domain},
     telemetry::{Clock, Scope, Stamp},
     twt::{
-        self, Action, Agreement, Announcement, Applied, Authority, Flow, Owner, Recurrence, Slot,
-        wire,
+        self, Action, Agreement, Announcement, Applied, Authority, Completion, Flow, Owner,
+        Recurrence, Slot, wire,
     },
 };
 
 use crate::{
     control::{BssState, Connection},
-    mcu::{Command, Operation},
+    mcu::{Command, Operation, Response},
+    session::Reply,
     station::{self, Kind, Phase, Registry},
     status::Station,
+    transport::{self, Doorbell, GuardedLink, Publication, SessionTransport},
 };
 
 /// Unified command carrying the agreement update TLV.
@@ -37,8 +50,10 @@ pub const TSF_EVENT: u8 = 0x1a;
 
 /// Four-byte BSS prefix plus the 32-byte agreement TLV.
 pub const BYTES: usize = 36;
-/// Agreement indices used by the examined host driver, not a hardware capability.
-pub const TABLE_COUNT: u8 = 16;
+/// Eight scheduler rows in the qualified August Wyse firmware.
+/// The Windows planner allocates sixteen host slots; the firmware ingress
+/// and add/delete handlers reject table indices above seven.
+pub const TABLE_COUNT: u8 = 8;
 
 /// Invalid wire structure, stale identity or unsupported negotiation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -66,10 +81,14 @@ pub enum Control {
     Add,
     /// Delete one table entry.
     Delete,
-    /// Separate peer teardown operation.
+    /// Separate peer teardown, with device-wide power-state side effects.
     PeerTeardown,
-    /// Reset operation; scope must be established before use.
-    Reset,
+    /// Global firmware scheduler reset, not a per-peer operation.
+    GlobalReset,
+    /// Suspend handler that can drain the entire selected radio timer heap.
+    RadioSuspend,
+    /// Resume handler that can drain the entire selected radio timer heap.
+    RadioResume,
     /// Not independently qualified on this target.
     Other(u8),
 }
@@ -104,7 +123,9 @@ impl Record {
             0 => Control::Add,
             2 => Control::Delete,
             3 => Control::PeerTeardown,
-            4 => Control::Reset,
+            4 => Control::GlobalReset,
+            5 => Control::RadioSuspend,
+            6 => Control::RadioResume,
             other => Control::Other(other),
         }
     }
@@ -163,13 +184,13 @@ pub struct Target {
 }
 
 impl Target {
-    /// Check the observed host table geometry and native station selector bounds.
+    /// Check the recovered firmware table geometry and native station selector bounds.
     /// # Errors
     /// Out-of-range table, BSS, own-MAC, flow or peer selector.
     pub const fn new(table: u8, bss: u8, own_mac: u8, flow: u8, wcid: u16) -> Result<Self, Error> {
         if table >= TABLE_COUNT
             || bss >= station::BSS_COUNT
-            || own_mac >= 64
+            || own_mac >= 32
             || flow >= 8
             || wcid == station::GLOBAL
             || wcid >= station::PEER_END
@@ -206,9 +227,9 @@ impl Target {
 
 /// Original BSS and individual peer selectors for a peer-control record.
 ///
-/// These commands do not identify a flow/table entry. They are codecs only:
-/// the device owner must qualify the exact affected agreement set and recovery
-/// semantics before performing either operation.
+/// This command does not identify a flow/table entry. It can change
+/// device-wide power-state flags and is a codec only; the device owner
+/// must qualify the affected agreement set and recovery semantics.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PeerTarget {
     bss: u8,
@@ -226,7 +247,9 @@ impl PeerTarget {
         Ok(Self { bss, wcid })
     }
 
-    fn encode(self, control: u8) -> Record {
+    /// Encode the separate observed peer teardown record (control 3).
+    #[must_use = "qualify the affected agreement scope before publication"]
+    pub fn encode_teardown(self) -> Record {
         Record::base(
             Target {
                 table: 0,
@@ -235,20 +258,8 @@ impl PeerTarget {
                 flow: 0,
                 wcid: self.wcid,
             },
-            control,
+            3,
         )
-    }
-
-    /// Encode the separate observed peer teardown record (control 3).
-    #[must_use = "qualify the affected agreement scope before publication"]
-    pub fn encode_teardown(self) -> Record {
-        self.encode(3)
-    }
-
-    /// Encode the observed reset record (control 4).
-    #[must_use = "qualify reset scope and recovery before publication"]
-    pub fn encode_reset(self) -> Record {
-        self.encode(4)
     }
 }
 
@@ -380,11 +391,27 @@ impl Binding {
         ticket: twt::Ticket,
         allow_closing: bool,
     ) -> Result<twt::View, Error> {
+        let view = self.matching(authority, registry, ticket, allow_closing)?;
+        if view
+            .pending
+            .is_some_and(|pending| pending.uncertain || pending.command.is_some())
+        {
+            return Err(Error::Action);
+        }
+        Ok(view)
+    }
+
+    fn matching<S: AsRef<[Slot]> + AsMut<[Slot]>>(
+        self,
+        authority: &Authority<S>,
+        registry: &Registry,
+        ticket: twt::Ticket,
+        allow_closing: bool,
+    ) -> Result<twt::View, Error> {
         let view = authority.view(self.id).ok_or(Error::Stale)?;
         let pending = view.pending.ok_or(Error::Action)?;
         if view.key.scope() != self.scope
             || pending.ticket != ticket
-            || pending.uncertain
             || (!allow_closing && (view.closing || view.clock_lost))
         {
             return Err(Error::Action);
@@ -408,23 +435,22 @@ impl Binding {
     }
 
     /// Prepare an add from an actual peer acceptance matched to the outstanding
-    /// setup dialog. The caller owns RX peer/PMF validation and dialog routing.
-    /// No state transition occurs until independently qualified installation.
+    /// setup dialog. Only the original negotiation receipt may call this.
+    /// The accepted flow is reserved atomically; it remains Negotiating until
+    /// independently qualified installation.
     /// # Errors
-    /// Stale ownership, wrong pending ticket/token, unsupported negotiation,
+    /// Stale ownership, wrong pending ticket, unsupported negotiation,
     /// or a conflicting accepted flow.
-    pub fn prepare_setup<S: AsRef<[Slot]> + AsMut<[Slot]>>(
+    fn prepare_setup<S: AsRef<[Slot]> + AsMut<[Slot]>>(
         self,
-        authority: &Authority<S>,
+        authority: &mut Authority<S>,
         registry: &Registry,
         ticket: twt::Ticket,
-        expected_token: NonZeroU8,
         response: wire::Setup,
     ) -> Result<Prepared, Error> {
-        let view = self.current(authority, registry, ticket, false)?;
+        let view = self.matching(authority, registry, ticket, false)?;
         if view.state != twt::State::Negotiating
             || !matches!(view.pending.map(|p| p.action), Some(Action::Setup(_)))
-            || response.token != expected_token.get()
         {
             return Err(Error::Action);
         }
@@ -438,7 +464,7 @@ impl Binding {
             agreement: accepted.agreement,
         };
         authority
-            .validate_application(ticket, candidate)
+            .accept_setup(ticket, flow, accepted.agreement)
             .map_err(|error| {
                 if error == twt::Error::Busy {
                     Error::Conflict
@@ -446,6 +472,11 @@ impl Binding {
                     Error::Negotiation(error)
                 }
             })?;
+        // A valid but late peer acceptance still owns its assigned flow.
+        // Do not publish an expired/uncertain installation.
+        if view.pending.is_some_and(|pending| pending.uncertain) {
+            return Err(Error::Action);
+        }
         let target = Target {
             flow: number,
             ..self.target
@@ -522,12 +553,7 @@ impl Binding {
         ticket: twt::Ticket,
     ) -> Result<Prepared, Error> {
         let view = self.current(authority, registry, ticket, true)?;
-        if view.state != twt::State::Active
-            || !matches!(
-                view.pending.map(|p| p.action),
-                Some(Action::Pause | Action::Terminate)
-            )
-        {
+        if !delete_ready(&view) {
             return Err(Error::Action);
         }
         let Flow::Individual(flow) = view.key.flow() else {
@@ -542,6 +568,70 @@ impl Binding {
             }),
             candidate: None,
         })
+    }
+}
+
+// A host-originated teardown must join the original management packet
+// before deleting its firmware table. Peer-originated termination and
+// firmware-only cleanup need no host packet reservation.
+fn delete_ready(view: &twt::View) -> bool {
+    view.state == twt::State::Active
+        && view.pending.is_some_and(|pending| {
+            matches!(pending.action, Action::Pause | Action::Terminate)
+                && pending
+                    .packet
+                    .is_none_or(|stage| matches!(stage, twt::PacketStage::Retired(_)))
+        })
+}
+
+/// Failure of the original serialized firmware transaction. A command
+/// result status is not a TWT negotiation or service-window receipt.
+#[derive(Debug, Eq, PartialEq)]
+pub enum ExchangeFailure<E> {
+    /// Foreign or unavailable device command session; nothing submitted.
+    Admission,
+    /// Original DMA/MCU exchange failed.
+    Transport(transport::Error<E>),
+    /// Firmware returned a nonzero command result.
+    Status(u32),
+    /// Unexpected response dialect.
+    Response,
+    /// TSF report did not match the requested wire identity.
+    Report(Error),
+    /// Original agreement owner could not retain the outcome.
+    Authority(twt::Error),
+    /// Host sampling clock is invalid. No clock sample was qualified.
+    Clock(clock_correlation::Error),
+}
+
+impl<E> ExchangeFailure<E> {
+    /// Only a proven prepublication failure permits retrying a prepared
+    /// command without first resolving the original firmware operation.
+    #[must_use = "retain potentially published agreement ownership"]
+    pub const fn definitely_unpublished(&self) -> bool {
+        matches!(
+            self,
+            Self::Admission
+                | Self::Transport(
+                    transport::Error::Publication(Publication::Unpublished(_))
+                        | transport::Error::ClockOverflow
+                )
+        )
+    }
+}
+
+/// A matching unified result acknowledged a particular prepared command.
+///
+/// This is deliberately not an Applied value: the firmware table, peer
+/// negotiation and exact cleanup scope still require independent evidence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Acknowledged(Prepared);
+
+impl Acknowledged {
+    /// Original request and shared ticket, retained for independent proof.
+    #[must_use = "join actual installation or cleanup to this action"]
+    pub const fn prepared(self) -> Prepared {
+        self.0
     }
 }
 
@@ -566,14 +656,81 @@ impl Prepared {
         authority: &Authority<S>,
         registry: &Registry,
     ) -> Result<(), Error> {
-        self.binding
-            .current(authority, registry, self.ticket, self.candidate.is_none())?;
+        let view =
+            self.binding
+                .current(authority, registry, self.ticket, self.candidate.is_none())?;
+        if self.candidate.is_none() && !delete_ready(&view) {
+            return Err(Error::Action);
+        }
         if let Some(candidate) = self.candidate {
+            if matches!(candidate, Applied::Setup { .. })
+                && view.pending.is_some_and(|pending| {
+                    pending.dialog_token.is_some()
+                        && !matches!(pending.packet, Some(twt::PacketStage::Retired(_)))
+                })
+            {
+                return Err(Error::Action);
+            }
             authority
                 .validate_application(self.ticket, candidate)
                 .map_err(Error::Negotiation)?;
         }
         Ok(())
+    }
+
+    /// Submit the original record through the existing guarded MCU session.
+    ///
+    /// The gate only commits under the original authority and native
+    /// registry; the join reenters the same owner after the exchange.
+    /// Neither callback retains an authority borrow during mapping,
+    /// ring-space waits, or unsolicited RX/response dispatch.
+    ///
+    /// # Errors
+    /// Foreign/nonidle session, guarded publication, result or ownership error.
+    pub fn exchange<L: GuardedLink>(
+        self,
+        transport: &mut SessionTransport<'_, L>,
+        publish: impl FnOnce(&mut CommandGate<'_, '_>) -> Result<(), L::Error>,
+        join: impl FnOnce(CommandJoin) -> Result<(), twt::Error>,
+    ) -> Result<Acknowledged, ExchangeFailure<L::Error>> {
+        if transport.epoch() != self.binding.peer.epoch || !transport.is_idle() {
+            return Err(ExchangeFailure::Admission);
+        }
+        let mut armed = false;
+        let result = match transport.transact_guarded(
+            COMMAND,
+            Reply::UnifiedResult,
+            self.record.bytes(),
+            |doorbell| {
+                publish(&mut CommandGate {
+                    prepared: self,
+                    doorbell,
+                    armed: &mut armed,
+                })
+            },
+        ) {
+            Ok(Response::Status(0)) if armed => Ok(Acknowledged(self)),
+            Ok(Response::Status(status)) if status != 0 => Err(ExchangeFailure::Status(status)),
+            Ok(_) => Err(ExchangeFailure::Response),
+            Err(error) => Err(ExchangeFailure::Transport(error)),
+        };
+        let unpublished = result
+            .as_ref()
+            .err()
+            .is_some_and(ExchangeFailure::definitely_unpublished);
+        if armed || !unpublished {
+            join(CommandJoin {
+                ticket: self.ticket,
+                armed,
+                outcome: if unpublished {
+                    twt::CommandOutcome::Unpublished
+                } else {
+                    twt::CommandOutcome::PossiblyVisible
+                },
+            })
+            .map_err(ExchangeFailure::Authority)?;
+        }
+        result
     }
 
     /// Original shared action receipt, not a recyclable MCU sequence.
@@ -593,6 +750,83 @@ impl Prepared {
     #[must_use = "do not treat a candidate as actual completion"]
     pub const fn candidate(self) -> Option<Applied> {
         self.candidate
+    }
+}
+
+/// One actual staged MCU producer gate, bound to the exact original action.
+///
+/// The caller joins the existing authority and native registry under their
+/// original serialization. Only this gate can expose the descriptor.
+#[derive(Debug)]
+pub struct CommandGate<'a, 'b> {
+    prepared: Prepared,
+    doorbell: &'a mut Doorbell<'b>,
+    armed: &'a mut bool,
+}
+
+impl CommandGate<'_, '_> {
+    /// Original action identity for routing the final association gate.
+    #[must_use]
+    pub const fn ticket(&self) -> twt::Ticket {
+        self.prepared.ticket
+    }
+
+    /// Revalidate the exact action and arm it at the hardware doorbell.
+    /// # Errors
+    /// Stale, expired, changed, or already armed action.
+    pub fn commit<S: AsRef<[Slot]> + AsMut<[Slot]>>(
+        &mut self,
+        authority: &mut Authority<S>,
+        registry: &Registry,
+        now: Stamp,
+    ) -> Result<(), Error> {
+        if *self.armed {
+            return Err(Error::Action);
+        }
+        self.prepared.validate(authority, registry)?;
+        authority
+            .arm_command(self.prepared.ticket, now)
+            .map_err(Error::Negotiation)?;
+        *self.armed = true;
+        self.doorbell.commit();
+        Ok(())
+    }
+}
+
+/// Original guarded exchange disposition, returned to the same authority.
+///
+/// Consume only after the actual command waiter returns. It cannot
+/// establish actual firmware installation, deletion or peer acceptance.
+#[derive(Debug)]
+#[must_use = "join the original command disposition to its authority"]
+pub struct CommandJoin {
+    ticket: twt::Ticket,
+    armed: bool,
+    outcome: twt::CommandOutcome,
+}
+
+impl CommandJoin {
+    /// Exact original action; useful for routing to the original owner.
+    #[must_use]
+    pub const fn ticket(&self) -> twt::Ticket {
+        self.ticket
+    }
+
+    /// Apply the original guarded disposition under the shared authority.
+    /// # Errors
+    /// Foreign ticket or missing original command ownership.
+    pub fn apply<S: AsRef<[Slot]> + AsMut<[Slot]>>(
+        self,
+        authority: &mut Authority<S>,
+    ) -> Result<(), twt::Error> {
+        if self.armed {
+            authority.join_command(self.ticket, self.outcome)
+        } else {
+            // The transport can fail ambiguously before invoking the gate
+            // (e.g. a previous ring ownership fault). Retain uncertainty;
+            // this is not proof that this descriptor was actually exposed.
+            authority.complete(self.ticket, Completion::Unknown)
+        }
     }
 }
 
@@ -674,6 +908,151 @@ impl TsfQuery {
             });
         }
         report.ok_or(Error::Wire)
+    }
+}
+
+/// Original acknowledged station BSS and its hardware-BSSID selector.
+///
+/// Reading a raw TSF does not establish a shared clock epoch or prove association, wakefulness or a service window.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TsfBinding {
+    interface: Station,
+    activation: NonZeroU64,
+    revision: station::Ticket,
+    query: TsfQuery,
+    radio: Option<u8>,
+}
+
+impl TsfBinding {
+    /// Bind a read-only query to an active infrastructure station interface.
+    /// Reuse the hardware-BSSID selector of the acknowledged BASIC command,
+    /// not an independent caller-supplied selector or a recycled WLAN index.
+    /// # Errors
+    /// Stale interface, missing acknowledged BSS or unsupported role.
+    pub fn new(registry: &Registry, interface: Station) -> Result<Self, Error> {
+        Self::resolve(registry, interface, false)
+    }
+
+    fn resolve(
+        registry: &Registry,
+        interface: Station,
+        allow_closing: bool,
+    ) -> Result<Self, Error> {
+        let record = registry.record(interface).map_err(|_| Error::Stale)?;
+        let Kind::Interface { bss } = record.kind else {
+            return Err(Error::Target);
+        };
+        let profile = record.bss_profile().ok_or(Error::Stale)?;
+        let tx = registry
+            .tx_bss(interface)
+            .map_err(|_| Error::Stale)?
+            .ok_or(Error::Stale)?;
+        let phase_allowed =
+            record.phase == Phase::Active || (allow_closing && record.phase == Phase::Closing);
+        if !phase_allowed || profile.connection != Connection::InfrastructureStation {
+            return Err(Error::Stale);
+        }
+        Ok(Self {
+            interface,
+            activation: record.activation().ok_or(Error::Stale)?,
+            revision: tx.revision(),
+            query: TsfQuery::new(bss, tx.selectors.hardware_bss())?,
+            radio: tx.selectors.radio,
+        })
+    }
+
+    /// Recheck the exact interface incarnation, acknowledged configuration
+    /// and resolved selectors before submission and after the response.
+    /// # Errors
+    /// Closed, replaced or reconfigured interface.
+    pub fn validate(self, registry: &Registry) -> Result<(), Error> {
+        self.validate_phase(registry, false)
+    }
+
+    fn validate_phase(self, registry: &Registry, allow_closing: bool) -> Result<(), Error> {
+        if Self::resolve(registry, self.interface, allow_closing)? != self {
+            return Err(Error::Stale);
+        }
+        Ok(())
+    }
+
+    /// Execute a read-only TSF query through the same guarded command
+    /// session. The caller validates the original binding at the actual
+    /// doorbell and again after the wait, under the original station owner.
+    /// No host clock correlation is invented.
+    /// # Errors
+    /// Foreign/nonidle session, publication, response or selector failure.
+    pub fn exchange<L: GuardedLink>(
+        self,
+        transport: &mut SessionTransport<'_, L>,
+        publish: impl FnOnce(&mut Doorbell<'_>) -> Result<(), L::Error>,
+    ) -> Result<TsfReport, ExchangeFailure<L::Error>> {
+        if transport.epoch() != self.interface.epoch || !transport.is_idle() {
+            return Err(ExchangeFailure::Admission);
+        }
+        let Response::Data(payload) = transport
+            .transact_guarded(
+                TSF_COMMAND,
+                Reply::Event(TSF_EVENT),
+                &self.query.bytes(),
+                publish,
+            )
+            .map_err(ExchangeFailure::Transport)?
+        else {
+            return Err(ExchangeFailure::Response);
+        };
+        let report = self
+            .query
+            .decode_report(payload)
+            .map_err(ExchangeFailure::Report)?;
+        if self
+            .radio
+            .is_some_and(|radio| radio != report.radio_selector)
+        {
+            return Err(ExchangeFailure::Report(Error::Target));
+        }
+        Ok(report)
+    }
+
+    /// Capture the actual command bracket using the original host monotonic
+    /// clock. Sample immediately before the staged publication gate and
+    /// after the matched response. This retains raw evidence, not proof
+    /// of the firmware sampling instant or of an associated TSF epoch.
+    /// # Errors
+    /// Invalid host clock/bracket or any original command failure.
+    pub fn observe<L: GuardedLink>(
+        self,
+        transport: &mut SessionTransport<'_, L>,
+        host: Domain,
+        mut now: impl FnMut() -> u64,
+        publish: impl FnOnce(&mut Doorbell<'_>) -> Result<(), L::Error>,
+    ) -> Result<clock::Observation, ExchangeFailure<L::Error>> {
+        if !matches!(host.class, Class::HostMonotonic(_)) {
+            return Err(ExchangeFailure::Clock(clock_correlation::Error::Clock));
+        }
+        let mut before = None;
+        let report = self.exchange(transport, |doorbell| {
+            before = Some(Stamp {
+                clock: host.clock,
+                ticks: now(),
+            });
+            publish(doorbell)
+        })?;
+        let after = Stamp {
+            clock: host.clock,
+            ticks: now(),
+        };
+        let before = before.ok_or(ExchangeFailure::Response)?;
+        if after.elapsed_ns(before).is_none() {
+            return Err(ExchangeFailure::Clock(clock_correlation::Error::Ambiguous));
+        }
+        Ok(clock::Observation {
+            binding: self,
+            report,
+            host,
+            before,
+            after,
+        })
     }
 }
 

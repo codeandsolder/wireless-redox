@@ -643,3 +643,479 @@ fn exact_individual_wire_fields_and_qualified_acceptance() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn peer_acceptance_atomically_reserves_assigned_flow_without_installing() -> TestResult {
+    let mut authority = checked(Authority::new(EPOCH, HOST, [Slot::EMPTY; 3]))?;
+    let proposal = agreement(1000, Owner::Host)?;
+    let accepted = agreement(2000, Owner::Host)?;
+    let original = checked(authority.setup(key(20, 1)?, proposal, SUPPORT, at(HOST, 0), nz(10)))?;
+    let token = checked(authority.setup_dialog(original.ticket))?;
+    checked(authority.management_packet(original.ticket, PacketEvent::Bind(nz(1))))?;
+    checked(authority.management_packet(original.ticket, PacketEvent::Arm(nz(1))))?;
+    checked(authority.management_packet(original.ticket, PacketEvent::Retired(nz(1))))?;
+    let flow = Flow::Individual(2);
+    let id = original.ticket.id();
+    checked(authority.accept_setup(original.ticket, flow, accepted))?;
+    let view = authority.view(id).ok_or("lost acceptance")?;
+    assert_eq!(view.key, key(20, 2)?);
+    assert_eq!(view.agreement, accepted);
+    assert_eq!(view.state, State::Negotiating);
+    let pending = view.pending.ok_or("lost pending action")?;
+    assert_eq!(pending.action, Action::Setup(proposal));
+    assert!(pending.setup_accepted);
+    assert_eq!(pending.dialog_token, Some(token));
+    assert_eq!(
+        authority.availability(id, TimeRange::point(at(TSF, 2000))),
+        Ok(Availability::Unavailable)
+    );
+    assert_eq!(
+        authority.setup(key(20, 2)?, proposal, SUPPORT, at(HOST, 0), nz(10)),
+        Err(Error::Busy)
+    );
+    // The superseded proposed flow, not the accepted flow, is free again.
+    checked(authority.setup(key(20, 1)?, proposal, SUPPORT, at(HOST, 0), nz(10)))?;
+    assert_eq!(
+        authority.complete(
+            original.ticket,
+            Completion::Applied(Applied::Setup {
+                flow,
+                agreement: proposal
+            })
+        ),
+        Err(Error::Completion)
+    );
+    assert_eq!(
+        authority.accept_setup(original.ticket, flow, proposal),
+        Err(Error::Completion)
+    );
+    checked(authority.expire(at(HOST, 10)))?;
+    assert_eq!(
+        authority.complete(original.ticket, Completion::NoEffect),
+        Err(Error::State)
+    );
+    assert!(
+        authority
+            .view(id)
+            .and_then(|view| view.pending)
+            .is_some_and(|pending| pending.uncertain)
+    );
+    assert_eq!(
+        authority.setup(key(20, 2)?, proposal, SUPPORT, at(HOST, 10), nz(10)),
+        Err(Error::Busy)
+    );
+    checked(authority.complete(
+        original.ticket,
+        Completion::Applied(Applied::Setup {
+            flow,
+            agreement: accepted,
+        }),
+    ))?;
+    assert_eq!(
+        authority.view(id).ok_or("lost installation")?.state,
+        State::Active
+    );
+    Ok(())
+}
+
+#[test]
+fn dialog_tokens_wrap_without_reusing_a_retained_uncertain_dialogue() -> TestResult {
+    let mut authority = checked(Authority::new(EPOCH, HOST, [Slot::EMPTY; 2]))?;
+    let proposal = agreement(1000, Owner::Host)?;
+    let first = checked(authority.setup(key(20, 0)?, proposal, SUPPORT, at(HOST, 0), nz(1)))?;
+    let first_token = checked(authority.setup_dialog(first.ticket))?;
+    checked(authority.management_packet(first.ticket, PacketEvent::Bind(nz(1))))?;
+    checked(authority.management_packet(first.ticket, PacketEvent::Arm(nz(1))))?;
+    assert_eq!(authority.setup_dialog(first.ticket), Err(Error::Busy));
+    checked(authority.expire(at(HOST, 1)))?;
+    for _ in 0..512 {
+        let next = checked(authority.setup(key(20, 1)?, proposal, SUPPORT, at(HOST, 1), nz(10)))?;
+        let token = checked(authority.setup_dialog(next.ticket))?;
+        assert_ne!(token, first_token);
+        checked(authority.complete(next.ticket, Completion::NoEffect))?;
+    }
+    let pending = authority
+        .view(first.ticket.id())
+        .and_then(|view| view.pending)
+        .ok_or("lost unknown")?;
+    assert!(pending.uncertain);
+    assert_eq!(pending.dialog_token, Some(first_token));
+    // A real late acceptance reserves the peer-assigned flow but does not
+    // magically undo deadline uncertainty or install the agreement.
+    checked(authority.accept_setup(first.ticket, Flow::Individual(1), proposal))?;
+    let view = authority.view(first.ticket.id()).ok_or("lost acceptance")?;
+    assert_eq!(view.key.flow(), Flow::Individual(1));
+    assert!(
+        view.pending
+            .is_some_and(|pending| pending.setup_accepted && pending.uncertain)
+    );
+    assert_eq!(
+        authority.setup(key(20, 1)?, proposal, SUPPORT, at(HOST, 1), nz(10)),
+        Err(Error::Busy)
+    );
+    Ok(())
+}
+
+#[test]
+fn conflicting_observed_peer_flow_blocks_reuse_and_existing_service_until_reconciled() -> TestResult
+{
+    let mut authority = checked(Authority::new(EPOCH, HOST, [Slot::EMPTY; 3]))?;
+    let params = agreement(1000, Owner::Host)?;
+    let active = install(&mut authority, key(20, 2)?, params, 0)?;
+    let time = TimeRange::point(at(TSF, 1000));
+    assert!(matches!(
+        authority.availability(active, time),
+        Ok(Availability::Inside { .. })
+    ));
+    let proposal = checked(authority.setup(key(20, 1)?, params, SUPPORT, at(HOST, 0), nz(10)))?;
+    checked(authority.observe_setup_flow(proposal.ticket, Flow::Individual(2)))?;
+    assert_eq!(
+        authority.accept_setup(proposal.ticket, Flow::Individual(2), params),
+        Err(Error::Busy)
+    );
+    checked(authority.complete(proposal.ticket, Completion::Unknown))?;
+    assert_eq!(
+        authority.availability(active, time),
+        Ok(Availability::Unavailable)
+    );
+    let terminate = checked(authority.begin(active, Action::Terminate, at(HOST, 1), nz(10)))?;
+    checked(authority.complete(terminate.ticket, Completion::Applied(Applied::Terminated)))?;
+    assert_eq!(
+        authority.setup(key(20, 2)?, params, SUPPORT, at(HOST, 1), nz(10)),
+        Err(Error::Busy)
+    );
+    assert_eq!(
+        authority.setup(key(20, 1)?, params, SUPPORT, at(HOST, 1), nz(10)),
+        Err(Error::Busy)
+    );
+    assert_eq!(
+        authority.complete(proposal.ticket, Completion::NoEffect),
+        Err(Error::State)
+    );
+    // The test supplies independent peer and local firmware cleanup and
+    // producer fence evidence, not merely a failed installation.
+    assert_eq!(authority.close_flow(key(20, 2)?), 1);
+    checked(authority.fenced(proposal.ticket.id()))?;
+    checked(authority.setup(key(20, 2)?, params, SUPPORT, at(HOST, 1), nz(10)))?;
+    Ok(())
+}
+
+#[test]
+fn exact_flow_close_retains_pending_conflicts_and_leaves_other_scopes_available() -> TestResult {
+    let mut authority = checked(Authority::new(EPOCH, HOST, [Slot::EMPTY; 6]))?;
+    let params = agreement(1000, Owner::Host)?;
+    let active = install(&mut authority, key(20, 2)?, params, 0)?;
+    let sibling = install(&mut authority, key(20, 3)?, params, 0)?;
+    let other_peer = install(&mut authority, key(21, 2)?, params, 0)?;
+    let other_link = install(
+        &mut authority,
+        checked(Key::new(scope(Some(nz(20)), 15), Flow::Individual(2)))?,
+        params,
+        0,
+    )?;
+    let pending = checked(authority.setup(key(20, 1)?, params, SUPPORT, at(HOST, 0), nz(10)))?;
+    checked(authority.observe_setup_flow(pending.ticket, Flow::Individual(2)))?;
+    checked(authority.complete(pending.ticket, Completion::Unknown))?;
+    let time = TimeRange::point(at(TSF, 1000));
+    assert_eq!(authority.close_flow(key(20, 2)?), 2);
+    assert_eq!(authority.close_flow(key(20, 2)?), 0);
+    for id in [active, pending.ticket.id()] {
+        assert!(authority.view(id).is_some_and(|view| view.closing));
+        assert_eq!(
+            authority.availability(id, time),
+            Ok(Availability::Unavailable)
+        );
+    }
+    assert_eq!(
+        authority
+            .view(pending.ticket.id())
+            .and_then(|view| view.pending),
+        Some(twt::Pending {
+            uncertain: true,
+            peer_flow: Some(Flow::Individual(2)),
+            ..pending
+        })
+    );
+    for id in [sibling, other_peer, other_link] {
+        assert!(matches!(
+            authority.availability(id, time),
+            Ok(Availability::Inside { .. })
+        ));
+        assert!(
+            !authority
+                .view(id)
+                .ok_or("lost unrelated agreement")?
+                .closing
+        );
+    }
+    // Completing actual local removal of one owner cannot free a flow
+    // also retained by the unresolved accepted setup.
+    let terminate = checked(authority.begin(active, Action::Terminate, at(HOST, 1), nz(10)))?;
+    checked(authority.complete(terminate.ticket, Completion::Applied(Applied::Terminated)))?;
+    assert_eq!(
+        authority.setup(key(20, 2)?, params, SUPPORT, at(HOST, 1), nz(10)),
+        Err(Error::Busy)
+    );
+    // The test supplies independent producer/firmware fence evidence.
+    checked(authority.fenced(pending.ticket.id()))?;
+    checked(authority.setup(key(20, 2)?, params, SUPPORT, at(HOST, 1), nz(10)))?;
+    Ok(())
+}
+
+#[test]
+fn original_teardown_packet_stage_survives_timeout_and_blocks_premature_completion() -> TestResult {
+    let mut authority = checked(Authority::new(EPOCH, HOST, [Slot::EMPTY; 2]))?;
+    let params = agreement(1000, Owner::Host)?;
+    let id = install(&mut authority, key(20, 2)?, params, 0)?;
+    let time = TimeRange::point(at(TSF, 1000));
+    let first = checked(authority.begin(id, Action::Terminate, at(HOST, 0), nz(10)))?;
+    checked(authority.management_packet(first.ticket, PacketEvent::Reserve))?;
+    assert_eq!(
+        authority.management_packet(first.ticket, PacketEvent::Reserve),
+        Err(Error::State)
+    );
+    assert_eq!(
+        authority.complete(first.ticket, Completion::Applied(Applied::Terminated)),
+        Err(Error::State)
+    );
+    checked(authority.management_packet(first.ticket, PacketEvent::Bind(nz(1))))?;
+    checked(authority.management_packet(first.ticket, PacketEvent::Arm(nz(1))))?;
+    assert_eq!(
+        authority.complete(first.ticket, Completion::NoEffect),
+        Err(Error::State)
+    );
+    assert_eq!(
+        authority.management_packet(first.ticket, PacketEvent::Rollback(nz(2))),
+        Err(Error::State)
+    );
+    assert_eq!(
+        authority.management_packet(first.ticket, PacketEvent::Retired(nz(2))),
+        Err(Error::State)
+    );
+    checked(authority.management_packet(first.ticket, PacketEvent::Rollback(nz(1))))?;
+    // Rollback alone retains the native packet; cancellation and replacing
+    // it are not permitted until the original slot actually returns.
+    assert_eq!(
+        authority.complete(first.ticket, Completion::NoEffect),
+        Err(Error::State)
+    );
+    assert_eq!(
+        authority.management_packet(first.ticket, PacketEvent::Bind(nz(2))),
+        Err(Error::State)
+    );
+    assert_eq!(
+        authority.management_packet(first.ticket, PacketEvent::Discard(nz(2))),
+        Err(Error::State)
+    );
+    checked(authority.management_packet(first.ticket, PacketEvent::Discard(nz(1))))?;
+    // The actual private return permits a newly reserved physical packet.
+    checked(authority.management_packet(first.ticket, PacketEvent::Bind(nz(2))))?;
+    checked(authority.management_packet(first.ticket, PacketEvent::Arm(nz(2))))?;
+    assert_eq!(
+        authority.management_packet(first.ticket, PacketEvent::Retired(nz(1))),
+        Err(Error::State)
+    );
+    assert_eq!(
+        authority.management_packet(first.ticket, PacketEvent::Rollback(nz(1))),
+        Err(Error::State)
+    );
+    assert_eq!(
+        authority
+            .view(id)
+            .and_then(|view| view.pending)
+            .and_then(|pending| pending.packet),
+        Some(PacketStage::Visible(nz(2)))
+    );
+    checked(authority.management_packet(first.ticket, PacketEvent::Rollback(nz(2))))?;
+    checked(authority.management_packet(first.ticket, PacketEvent::Discard(nz(2))))?;
+    checked(authority.complete(first.ticket, Completion::NoEffect))?;
+    assert!(matches!(
+        authority.availability(id, time),
+        Ok(Availability::Inside { .. })
+    ));
+    let second = checked(authority.begin(id, Action::Terminate, at(HOST, 1), nz(10)))?;
+    assert_eq!(
+        authority.management_packet(first.ticket, PacketEvent::Retired(nz(1))),
+        Err(Error::Stale)
+    );
+    checked(authority.management_packet(second.ticket, PacketEvent::Reserve))?;
+    checked(authority.management_packet(second.ticket, PacketEvent::Bind(nz(1))))?;
+    checked(authority.management_packet(second.ticket, PacketEvent::Arm(nz(1))))?;
+    checked(authority.expire(at(HOST, 11)))?;
+    checked(authority.management_packet(second.ticket, PacketEvent::Retired(nz(1))))?;
+    let view = authority.view(id).ok_or("lost original")?;
+    assert!(view.closing);
+    let pending = view.pending.ok_or("lost command")?;
+    assert!(pending.uncertain);
+    assert_eq!(pending.packet, Some(PacketStage::Retired(nz(1))));
+    assert_eq!(
+        authority.management_packet(second.ticket, PacketEvent::Rollback(nz(1))),
+        Err(Error::State)
+    );
+    assert_eq!(
+        authority.management_packet(second.ticket, PacketEvent::Retired(nz(1))),
+        Err(Error::State)
+    );
+    assert_eq!(
+        authority.complete(second.ticket, Completion::NoEffect),
+        Err(Error::State)
+    );
+    assert_eq!(
+        authority.availability(id, time),
+        Ok(Availability::Unavailable)
+    );
+    // Independent full termination evidence can resolve the timed-out action.
+    checked(authority.complete(second.ticket, Completion::Applied(Applied::Terminated)))?;
+    assert!(authority.view(id).is_none());
+    Ok(())
+}
+
+#[test]
+fn physically_retired_setup_without_reply_retains_token_and_flow_until_fence() -> TestResult {
+    let mut authority = checked(Authority::new(EPOCH, HOST, [Slot::EMPTY; 2]))?;
+    let params = agreement(1000, Owner::Host)?;
+    let key = key(20, 2)?;
+    let pending = checked(authority.setup(key, params, SUPPORT, at(HOST, 0), nz(10)))?;
+    let id = pending.ticket.id();
+    let token = checked(authority.setup_dialog(pending.ticket))?;
+    checked(authority.management_packet(pending.ticket, PacketEvent::Bind(nz(1))))?;
+    checked(authority.management_packet(pending.ticket, PacketEvent::Arm(nz(1))))?;
+    // Neither a deadline nor physical packet retirement establishes peer nonacceptance.
+    checked(authority.expire(at(HOST, 10)))?;
+    checked(authority.management_packet(pending.ticket, PacketEvent::Retired(nz(1))))?;
+    assert_eq!(
+        authority.complete(pending.ticket, Completion::NoEffect),
+        Err(Error::State)
+    );
+    let retained = authority
+        .view(id)
+        .and_then(|view| view.pending)
+        .ok_or("lost dialogue")?;
+    assert_eq!(retained.dialog_token, Some(token));
+    assert_eq!(retained.packet, Some(PacketStage::Retired(nz(1))));
+    assert!(retained.uncertain);
+    assert_eq!(
+        authority.setup(key, params, SUPPORT, at(HOST, 10), nz(10)),
+        Err(Error::Busy)
+    );
+    // The actual producer/peer/firmware fence must be independently established.
+    assert_eq!(authority.fenced(id), Err(Error::State));
+    assert_eq!(authority.close_flow(key), 1);
+    checked(authority.fenced(id))?;
+    let replacement = checked(authority.setup(key, params, SUPPORT, at(HOST, 10), nz(10)))?;
+    assert_ne!(replacement.ticket.id(), id);
+    assert_eq!(
+        authority.complete(pending.ticket, Completion::NoEffect),
+        Err(Error::Stale)
+    );
+    Ok(())
+}
+
+#[test]
+fn closed_flow_fence_cannot_discard_original_native_packet() -> TestResult {
+    let params = agreement(1000, Owner::Host)?;
+    for visible in [false, true] {
+        let mut authority = checked(Authority::new(EPOCH, HOST, [Slot::EMPTY; 1]))?;
+        let key = key(20, 2)?;
+        let pending = checked(authority.setup(key, params, SUPPORT, at(HOST, 0), nz(10)))?;
+        let id = pending.ticket.id();
+        checked(authority.setup_dialog(pending.ticket))?;
+        checked(authority.management_packet(pending.ticket, PacketEvent::Bind(nz(1))))?;
+        if visible {
+            checked(authority.management_packet(pending.ticket, PacketEvent::Arm(nz(1))))?;
+        }
+        authority.close();
+        assert_eq!(authority.fenced(id), Err(Error::State));
+        assert!(!authority.drained());
+        // The native producer explicitly returns the original physical receipt.
+        let terminal = if visible {
+            PacketEvent::Retired(nz(1))
+        } else {
+            PacketEvent::Discard(nz(1))
+        };
+        checked(authority.management_packet(pending.ticket, terminal))?;
+        checked(authority.fenced(id))?;
+        assert!(authority.drained());
+        checked(authority.into_empty())?;
+    }
+    Ok(())
+}
+
+#[test]
+fn guarded_firmware_exchange_retains_original_action_until_join() -> TestResult {
+    use twt::{CommandOutcome, CommandStage};
+    let mut authority = checked(Authority::new(EPOCH, HOST, [Slot::EMPTY; 1]))?;
+    let params = agreement(1000, Owner::Firmware)?;
+    let key = key(20, 2)?;
+    let pending = checked(authority.setup(key, params, SUPPORT, at(HOST, 0), nz(10)))?;
+    let ticket = pending.ticket;
+    let id = ticket.id();
+    let applied = Applied::Setup {
+        flow: key.flow(),
+        agreement: params,
+    };
+    checked(authority.arm_command(ticket, at(HOST, 0)))?;
+    assert_eq!(
+        authority.arm_command(ticket, at(HOST, 0)),
+        Err(Error::State)
+    );
+    assert_eq!(authority.setup_dialog(ticket), Err(Error::State));
+    assert_eq!(
+        authority.complete(ticket, Completion::NoEffect),
+        Err(Error::State)
+    );
+    assert_eq!(
+        authority.complete(ticket, Completion::Applied(applied)),
+        Err(Error::State)
+    );
+    assert_eq!(authority.close_flow(key), 1);
+    assert_eq!(authority.fenced(id), Err(Error::State));
+    checked(authority.join_command(ticket, CommandOutcome::PossiblyVisible))?;
+    let view = authority.view(id).ok_or("lost original")?;
+    assert!(view.closing);
+    assert!(
+        view.pending
+            .is_some_and(|p| p.uncertain && p.command == Some(CommandStage::AwaitingProof))
+    );
+    assert_eq!(
+        authority.join_command(ticket, CommandOutcome::Unpublished),
+        Err(Error::State)
+    );
+    // Independent installation can still arrive late, without reopening service.
+    checked(authority.complete(ticket, Completion::Applied(applied)))?;
+    assert_eq!(
+        authority.availability(id, TimeRange::point(at(TSF, 1000))),
+        Ok(Availability::Unavailable)
+    );
+    checked(authority.fenced(id))?;
+    assert!(authority.drained());
+    Ok(())
+}
+
+#[test]
+fn unpublished_firmware_rollback_never_erases_an_independent_deadline() -> TestResult {
+    use twt::CommandOutcome;
+    let mut authority = checked(Authority::new(EPOCH, HOST, [Slot::EMPTY; 1]))?;
+    let params = agreement(1000, Owner::Firmware)?;
+    let pending = checked(authority.setup(key(20, 2)?, params, SUPPORT, at(HOST, 0), nz(10)))?;
+    let ticket = pending.ticket;
+    checked(authority.arm_command(ticket, at(HOST, 0)))?;
+    checked(authority.join_command(ticket, CommandOutcome::Unpublished))?;
+    checked(authority.arm_command(ticket, at(HOST, 1)))?;
+    checked(authority.expire(at(HOST, 10)))?;
+    checked(authority.join_command(ticket, CommandOutcome::Unpublished))?;
+    let retained = authority
+        .view(ticket.id())
+        .and_then(|view| view.pending)
+        .ok_or("lost action")?;
+    assert!(retained.uncertain);
+    assert_eq!(retained.command, None);
+    assert_eq!(
+        authority.arm_command(ticket, at(HOST, 10)),
+        Err(Error::State)
+    );
+    // No peer acceptance was observed and the actual producer proved no effect.
+    checked(authority.complete(ticket, Completion::NoEffect))?;
+    assert!(authority.drained());
+    Ok(())
+}

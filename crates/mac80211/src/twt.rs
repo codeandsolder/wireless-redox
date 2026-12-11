@@ -11,8 +11,8 @@ mod window;
 pub mod wire;
 
 pub use authority::{
-    Action, Applied, Authority, Availability, Completion, Evidence, HostService, Id, Pending, Slot,
-    State, Ticket, View, WindowId,
+    Action, Applied, Authority, Availability, CommandOutcome, CommandStage, Completion, Evidence,
+    HostService, Id, PacketEvent, PacketStage, Pending, Slot, State, Ticket, View, WindowId,
 };
 pub use window::{Position, Recurrence, Schedule, TimeRange, Window};
 
