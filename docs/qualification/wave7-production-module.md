@@ -1681,3 +1681,11 @@ Production module registration still requires a genuine #354 backend.
 A future separate cold-only powered REO diagnostic must use the exact
 joined pair and retained original cursor parked at HaltPoweredDma,
 without advancing to StopFirmware or deriving a Quiesced receipt.
+
+Recovered coldboot target links against the retained 0713 kernel
+(6.18.64 SMP mod_unload aarch64). The original config, Module.symvers
+and libkernel.rmeta digests remain unchanged. All 2998 frames fit
+2048 bytes: module 1294 max 2032, ath12k 924 max 1952, mac80211
+452 max 1744, cfg80211 257 max 1456, ieee80211 71 max 544.
+Module SHA256 0a9637a1a2ffe30e6a455bd55da720f118e5efb7d5836eaa6004c273c8699f89.
+This is a separate build, not a new FIT admission or hardware result.
