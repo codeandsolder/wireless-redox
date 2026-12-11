@@ -57,6 +57,11 @@ fn retire(
         associate_for_disconnect(registry, peer)?;
     }
     if multi {
+        // BSS programming requires the original dependent owners to be closed.
+        registry.close(peer)?;
+        if original.broadcast != original.interface {
+            registry.close(original.broadcast)?;
+        }
         let selectors = registry
             .tx_bss(original.interface)?
             .ok_or(Error::Target)?
@@ -79,6 +84,12 @@ fn retire(
         let requests = [writer.finish()?];
         Plan::new(registry, ticket, &requests)?.complete(registry, Outcome::Accepted)?;
         registry.activate(original.interface)?;
+        registry.cancel_close(peer)?;
+        registry.activate(peer)?;
+        if original.broadcast != original.interface {
+            registry.cancel_close(original.broadcast)?;
+            registry.activate(original.broadcast)?;
+        }
     }
     registry.close(peer)?;
     if original.broadcast != original.interface {
