@@ -178,6 +178,15 @@ pub enum Event {
         /// Transmit pipe to poll after dispatch.
         poll_tx_pipe: u8,
     },
+    /// Unsequenced peer mapping observation on the original boot.
+    PeerLinkObservation {
+        /// Physical radio owning the WMI receive stream.
+        radio: transport::Radio,
+        /// Decoded raw observation, not a command receipt.
+        record: crate::peer_link_priority::observation::Record,
+        /// Transmit pipe to poll after dispatch.
+        poll_tx_pipe: u8,
+    },
     /// Unsequenced AP beacon transmission observation.
     BeaconStatus {
         /// Original AP incarnation and raw status.
@@ -315,6 +324,11 @@ impl Event {
                 observation,
                 poll_tx_pipe,
             } => Self::twt_event(radio, payload, observation, poll_tx_pipe),
+            Inbound::PeerLinkObservation {
+                radio,
+                record,
+                poll_tx_pipe,
+            } => Self::peer_link_event(radio, record, poll_tx_pipe),
             Inbound::BeaconStatus {
                 observation,
                 poll_tx_pipe,
@@ -414,6 +428,18 @@ impl Event {
             radio,
             payload: Self::htc_payload_extent(payload),
             observation,
+            poll_tx_pipe,
+        }
+    }
+
+    const fn peer_link_event(
+        radio: transport::Radio,
+        record: crate::peer_link_priority::observation::Record,
+        poll_tx_pipe: u8,
+    ) -> Self {
+        Self::PeerLinkObservation {
+            radio,
+            record,
             poll_tx_pipe,
         }
     }

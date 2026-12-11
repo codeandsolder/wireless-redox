@@ -32,6 +32,8 @@ use wireless_mac80211::{
     twt::{Authority as TwtAuthority, Completion as TwtCompletion, Slot as TwtSlot},
 };
 
+mod peer_link_priority;
+
 /// Identity supplied by the owning device lifecycle. Each device identifier
 /// must be unique among live devices; generations must never be reused
 /// while tokens from an older generation still exist.
@@ -72,6 +74,10 @@ pub enum Error {
     Vdev(vdev::Error),
     /// Peer lifecycle validation failed.
     Peer(peer::Error),
+    /// Per-peer link policy admission or publication failed.
+    PeerLinkPriority(crate::peer_link_priority::Error),
+    /// Peer mapping observation has an invalid wire schema.
+    PeerLinkObservation(crate::peer_link_priority::observation::Error),
     /// Spatial-reuse publication or authorization was rejected.
     SpatialReuse(sr_control::Error),
     /// Original SMPS control authorization or ownership was rejected.
@@ -618,6 +624,7 @@ struct ValidatedCommand(Command);
 pub(crate) struct Publication {
     credits: [u32; htc::ENDPOINT_COUNT as usize],
     command: Option<ValidatedCommand>,
+    peer_priority: bool,
     key: Option<wmi_key::Ticket>,
     echo: Option<wmi_echo::Ticket>,
     vdevs: vdev::Publications,
@@ -651,6 +658,7 @@ enum Purpose {
         management_drain: bool,
     },
     Peer(peer::Ticket),
+    PeerLinkPriority(ControlTicket),
     UlOfdma(NonZeroU64),
     TwtRadio(ControlTicket),
     TwtDialog(ControlTicket),
@@ -888,6 +896,15 @@ pub enum Inbound<'a> {
         /// Transmit pipe to poll after dispatch.
         poll_tx_pipe: u8,
     },
+    /// Unsequenced peer mapping telemetry, never a command receipt.
+    PeerLinkObservation {
+        /// Exact original acknowledged WMI radio.
+        radio: Radio,
+        /// Raw event identity, without inferred peer or VDEV generation.
+        record: crate::peer_link_priority::observation::Record,
+        /// Transmit pipe to poll after delivery.
+        poll_tx_pipe: u8,
+    },
     /// Unsequenced beacon transmission observation, not a lifecycle receipt.
     BeaconStatus {
         /// Status qualified by the current AP incarnation.
@@ -1119,6 +1136,8 @@ pub struct Transport {
     echo: wmi_echo::Lane,
     twt_radio: TwtRadioPhase,
     twt_prepared: Option<TwtPrepared>,
+    peer_priority: Option<peer_link_priority::Pending>,
+    peer_priority_armed: Option<ControlTicket>,
     twt_armed: Option<ControlTicket>,
     twt_published: Option<twt_owner::Published>,
     sawf_publication: Option<(SawfTicket, bool)>,
@@ -1187,6 +1206,8 @@ impl TransportSlot {
             echo: wmi_echo::Lane::new(),
             twt_radio: TwtRadioPhase::Inactive,
             twt_prepared: None,
+            peer_priority: None,
+            peer_priority_armed: None,
             twt_armed: None,
             twt_published: None,
             sawf_publication: None,
@@ -4057,6 +4078,10 @@ impl Transport {
             }
         }
         match reservation.purpose {
+            Purpose::PeerLinkPriority(ticket) => {
+                self.validate_peer_priority(ticket, peers, publish)?;
+                Ok(None)
+            }
             Purpose::UlOfdma(generation) => self
                 .ul_ofdma
                 .check_armed(generation)
@@ -4501,6 +4526,7 @@ impl Transport {
                 | Purpose::Management(_)
                 | Purpose::Vdev { .. }
                 | Purpose::Peer(_)
+                | Purpose::PeerLinkPriority(_)
                 | Purpose::UlOfdma(_)
                 | Purpose::TwtRadio(_)
                 | Purpose::TwtDialog(_)
@@ -4586,6 +4612,9 @@ impl Transport {
         retirement: Retirement,
     ) -> Result<Option<Command>, Error> {
         match (retirement, self.lane, reservation.purpose) {
+            (Retirement::Published, _, Purpose::PeerLinkPriority(_)) => {
+                Err(Error::InvalidReservation)
+            }
             (Retirement::Published, _, _) => self.check_publication(reservation),
             (Retirement::Cancelled, Lane::Prepared(command), Purpose::Startup(ticket))
                 if command.ticket == ticket =>
@@ -4610,6 +4639,7 @@ impl Transport {
                 | Purpose::Management(_)
                 | Purpose::Vdev { .. }
                 | Purpose::Peer(_)
+                | Purpose::PeerLinkPriority(_)
                 | Purpose::UlOfdma(_)
                 | Purpose::TwtRadio(_)
                 | Purpose::TwtDialog(_)
@@ -4689,6 +4719,9 @@ impl Transport {
             {
                 self.invalidate_capture();
             }
+        }
+        if matches!(reservation.purpose, Purpose::PeerLinkPriority(_)) {
+            self.peer_priority = None;
         }
         if let Purpose::Echo(ticket) = reservation.purpose {
             self.echo
@@ -4814,6 +4847,13 @@ impl Transport {
         if command.is_some() && publication.command.is_some() {
             return Err(Error::InvalidReservation);
         }
+        if let Some(ticket) = self.peer_priority_armed {
+            if reservation.purpose != Purpose::PeerLinkPriority(ticket) || publication.peer_priority
+            {
+                return Err(Error::InvalidReservation);
+            }
+            publication.peer_priority = true;
+        }
         let endpoint = reservation.header.endpoint;
         let state = self.state(endpoint);
         let binding = state.binding.ok_or(Error::InvalidReservation)?;
@@ -4873,6 +4913,9 @@ impl Transport {
     // exclusive access to this transport and successfully staging every
     // descriptor. No fallible operation remains before the doorbell.
     pub(crate) fn commit_ce_publications(&mut self, publication: Publication) {
+        if publication.peer_priority {
+            self.peer_priority = None;
+        }
         for (state, credits) in self.endpoints.iter_mut().zip(publication.credits) {
             state.reserved -= credits;
         }
@@ -5245,6 +5288,9 @@ impl Transport {
                     id if twt_dialog::is_event(id) => {
                         return self.accept_twt(endpoint, binding, frame);
                     }
+                    id if crate::peer_link_priority::observation::is_event(id) => {
+                        return self.accept_peer_link_observation(endpoint, binding, frame);
+                    }
                     wmi::MessageId::BEACON_TX_STATUS => {
                         return self.accept_beacon_status(endpoint, binding, frame);
                     }
@@ -5610,6 +5656,26 @@ impl Transport {
             radio,
             payload: frame.payload,
             observation,
+            poll_tx_pipe: binding.tx_pipe,
+        })
+    }
+
+    fn accept_peer_link_observation<'a>(
+        &mut self,
+        endpoint: Endpoint,
+        binding: Binding,
+        frame: htc::Frame<'a>,
+    ) -> Result<Inbound<'a>, Error> {
+        self.apply_credits(frame.trailer)?;
+        let ready = self.radio_ready.ok_or(Error::RadioNotReady)?;
+        if endpoint != ready.plan().endpoint() {
+            return Err(Error::InvalidService);
+        }
+        let record = crate::peer_link_priority::observation::Record::parse(frame.payload)
+            .map_err(Error::PeerLinkObservation)?;
+        Ok(Inbound::PeerLinkObservation {
+            radio: ready.radio(),
+            record,
             poll_tx_pipe: binding.tx_pipe,
         })
     }

@@ -13,6 +13,9 @@ use wireless_ath12k::{
 #[path = "support/htc.rs"]
 mod htc_fixture;
 
+#[path = "support/peer_link_priority_owner.rs"]
+mod peer_link_priority_owner;
+
 const PIPE: Identity = Identity {
     boot: BootIdentity {
         device: NonZeroU64::MIN,
@@ -7062,4 +7065,45 @@ fn sawf_dynamic_conflicting_geometry_quarantines_only_original_slot_and_preserve
         );
         Ok(())
     })
+}
+
+#[test]
+fn tx_monitor_selection_requires_original_tx_monitor_dma_owner() -> Result<(), String> {
+    use wireless_ath12k::{
+        htt::{Direction, RingId, Route},
+        tx_monitor::{Config, Filter},
+    };
+    let (mut transport, _) = vdev_runtime()?;
+    let endpoint = transport
+        .service_endpoint(Service::HTT)
+        .ok_or("HTT endpoint")?;
+    let before = (transport.available(endpoint), transport.reserved(endpoint));
+    for filter in [Filter::PowerEvidence, Filter::Disabled] {
+        let wire = check(
+            Config {
+                route: Route {
+                    id: RingId::TxMonitorHostDestination,
+                    direction: Direction::HardwareToSoftware,
+                    pdev: 1,
+                },
+                buffer_bytes: NonZeroU16::new(2048).ok_or("buffer")?,
+                filter,
+            }
+            .encode(),
+        )?;
+        // A live ordinary RX/monitor runtime does not own TX-monitor DMA.
+        // Neither the complete request nor any truncated version can enter
+        // the generic command reservation path.
+        for len in 1..=wire.len() {
+            assert_eq!(
+                transport.prepare(endpoint, &wire[..len]).err(),
+                Some(transport::Error::ControlState)
+            );
+            assert_eq!(
+                (transport.available(endpoint), transport.reserved(endpoint)),
+                before
+            );
+        }
+    }
+    Ok(())
 }

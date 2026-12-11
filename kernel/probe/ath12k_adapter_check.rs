@@ -1289,6 +1289,24 @@ mod startup_codegen {
     ) -> core::result::Result<(), wireless_ath12k::twt_dialog::Error> =
         TwtDialogs::retire_fenced;
     #[used]
+    static PEER_PRIORITY_PREPARE: fn(
+        &Controller,
+        &[&Controller],
+        wireless_ath12k::peer_link_priority::Projection<'_>,
+        &mut [u8],
+    ) -> core::result::Result<htc::Pending, htc::PrepareError> =
+        Controller::prepare_peer_link_priority;
+    #[used]
+    static PEER_PRIORITY_PUBLISH: fn(
+        &Controller,
+        &super::service::Hif<Controller>,
+        &mut htc::Pending,
+        &[&Controller],
+        &[wireless_ath12k::peer::LinkId],
+        wireless_ath12k::peer_link_priority::Publication<'_>,
+    ) -> core::result::Result<bool, htc::PublishError> =
+        Controller::publish_peer_link_priority;
+    #[used]
     static TWT_DIALOG_PREPARE: fn(
         &Controller,
         &TwtDialogs,
@@ -1621,3 +1639,32 @@ static PLATFORM_SEAL: fn(
     u8,
 ) -> Result<ath12k_platform::ReadyGroup, kernel::error::Error> =
     ath12k_platform::PendingGroup::seal;
+
+// Compile the TX monitor codec against the actual ARM64 kernel ABI.
+// The probe owns no TX monitor DMA rings and must never publish a filter.
+mod tx_monitor_codegen {
+    use wireless_ath12k::tx_monitor::{
+        CONFIG_BYTES, Completion, Config, Destination, End, Error, PacketReference,
+        Phy, PowerPair, Ppdu, Record, Reuse, Tlv,
+    };
+
+    #[used]
+    static CONFIG: fn(Config) -> Result<[u8; CONFIG_BYTES], Error> = Config::encode;
+    #[used]
+    static TLV: for<'a> fn(&'a [u8]) -> Result<(Tlv<'a>, &'a [u8]), Error> = |bytes| Tlv::split(bytes);
+    #[used]
+    static DECODE: for<'a> fn(Tlv<'a>) -> Result<Record<'a>, Error> = |tlv| tlv.decode();
+    #[used]
+    static DESTINATION: fn(Destination) -> Completion = Destination::completion;
+    #[used]
+    static TERMINAL: fn(End<'_>) -> (Reuse, PowerPair) =
+        |end| (end.reuse(), end.commanded_power());
+    #[used]
+    static PROGRAMMED: fn(Phy<'_>) -> PowerPair = |phy| phy.programmed_power();
+    #[used]
+    static GRANTED: fn(Ppdu<'_>) -> PowerPair = |ppdu| ppdu.granted_power();
+    #[used]
+    static PACKET: fn(PacketReference<'_>) -> (u64, u16, bool, bool, bool) =
+        |packet| (packet.cookie(), packet.dma_bytes(), packet.continuation(),
+                  packet.truncated(), packet.has_reserved_bits());
+}
