@@ -1137,6 +1137,11 @@ fn ingress_retains_only_current_control_ready_and_returns_cpu_owners() -> Result
         0, 2, 16, 0, 8, 0, 0, 0, 1, 0, 16, 0, 0, 1, 9, 0, 1, 4, 0, 0, 0, 3, 0, 0,
     ];
     let mut ingress = check(Ingress::new(PIPE.boot, Box::new(TransportSlot::EMPTY)))?;
+    let mut boots = [None; wireless_ath12k::platform_lifecycle::MAX_DEVICES];
+    boots[0] = Some(PIPE.boot);
+    let mut group = wireless_ath12k::dynamic_link::group_probe::GroupProbe::new(&check(
+        wireless_ath12k::platform_lifecycle::Inventory::new(&boots),
+    )?);
     let sampled = core::cell::Cell::new(false);
     let clock = || {
         sampled.set(true);
@@ -1155,9 +1160,9 @@ fn ingress_retains_only_current_control_ready_and_returns_cpu_owners() -> Result
         let received = receive_frame(identity, frame.clone(), 24)?;
         let cpu =
             check(received.sync(|bytes, _, _| Ok::<_, ce_owner::SyncFailure<_, String>>(bytes)))?;
-        let routed = ingress.receive(cpu, Vec::as_slice, None, clock);
-        assert_eq!(routed.result, Err(expected));
-        assert_eq!(routed.owner.len(), 2048);
+        let routed = ingress.receive(cpu, None, &mut group, clock);
+        assert_eq!(routed.result(), Err(expected));
+        assert_eq!(routed.owner().len(), 2048);
     }
     for expected in [
         Ok(Event::ReadyRetained),
@@ -1167,9 +1172,9 @@ fn ingress_retains_only_current_control_ready_and_returns_cpu_owners() -> Result
         let received = receive_frame(PIPE, frame.clone(), 24)?;
         let cpu =
             check(received.sync(|bytes, _, _| Ok::<_, ce_owner::SyncFailure<_, String>>(bytes)))?;
-        let routed = ingress.receive(cpu, Vec::as_slice, None, clock);
-        assert_eq!(routed.result, expected);
-        assert_eq!(routed.owner.len(), 2048);
+        let routed = ingress.receive(cpu, None, &mut group, clock);
+        assert_eq!(routed.result(), expected);
+        assert_eq!(routed.owner().len(), 2048);
     }
     assert_eq!(ingress.next_control().err(), Some(Error::Closed));
     assert!(!sampled.get());
@@ -1392,8 +1397,7 @@ fn radio_initialized_on(
     boot: BootIdentity,
     hardware_link: u16,
 ) -> Result<(Transport, Endpoint), String> {
-    let (transport, wmi) = htc_transport(boot, HTC_PIPE.pipe)?;
-    radio_initialized_from_on(transport, wmi, boot, hardware_link)
+    radio_initialized_on_with_snapshot_service(boot, hardware_link, false)
 }
 
 fn radio_initialized_with_recovery(recovery: bool) -> Result<(Transport, Endpoint), String> {
@@ -1417,7 +1421,15 @@ fn radio_initialized_with_recovery(recovery: bool) -> Result<(Transport, Endpoin
 fn radio_initialized_with_snapshot_service(
     advertised: bool,
 ) -> Result<(Transport, Endpoint), String> {
-    let (mut transport, wmi) = htc_transport(PIPE.boot, HTC_PIPE.pipe)?;
+    radio_initialized_on_with_snapshot_service(PIPE.boot, 1, advertised)
+}
+
+fn radio_initialized_on_with_snapshot_service(
+    boot: BootIdentity,
+    hardware_link: u16,
+    advertised: bool,
+) -> Result<(Transport, Endpoint), String> {
+    let (mut transport, wmi) = htc_transport(boot, HTC_PIPE.pipe)?;
     if advertised {
         // Original service 372 in a segment at 352, bit 20. It is not
         // the translated host service enum 282.
@@ -1427,9 +1439,9 @@ fn radio_initialized_with_snapshot_service(
             559,
             &[352, 1 << 20, 0, 0, 0],
         )?;
-        check(transport.receive(PIPE.boot, 2, &services, None))?;
+        check(transport.receive(boot, 2, &services, None))?;
     }
-    radio_initialized_from(transport, wmi)
+    radio_initialized_from_on(transport, wmi, boot, hardware_link)
 }
 
 fn radio_initialized_with_ul(manual_ul: bool) -> Result<(Transport, Endpoint), String> {
@@ -1442,14 +1454,6 @@ fn radio_initialized_from(
     wmi: Endpoint,
 ) -> Result<(Transport, Endpoint), String> {
     radio_initialized_from_on(transport, wmi, PIPE.boot, 1)
-}
-
-fn radio_initialized_from_with_ul(
-    transport: Transport,
-    wmi: Endpoint,
-    manual_ul: bool,
-) -> Result<(Transport, Endpoint), String> {
-    radio_initialized_with_services(transport, wmi, PIPE.boot, 1, manual_ul)
 }
 
 fn radio_initialized_from_on(
@@ -1467,9 +1471,10 @@ fn discover_manual_ul(
     transport: &mut wireless_ath12k::transport::Transport,
     boot: BootIdentity,
     endpoint: Endpoint,
+    hardware_link: u16,
 ) -> Result<(), String> {
     use wireless_ath12k::wmi::{MessageId, Tag};
-    use wmi_fixture::{discovery_events, event, htc_event, record};
+    use wmi_fixture::{discovery_events_with_link, event, htc_event, record};
 
     let mut fixed = [0; 32];
     fixed[9] = 4;
@@ -1486,11 +1491,19 @@ fn discover_manual_ul(
         MessageId::SERVICE_AVAILABLE,
         &[record(Tag(0x10), &[0, 0, 0, 0x1_0000])?],
     );
-    let [_, phy] = discovery_events()?;
+    let [_, phy] = discovery_events_with_link(hardware_link)?;
     for payload in [base, extended, phy] {
         check(transport.receive(boot, 2, &htc_event(endpoint, &payload)?, None))?;
     }
     Ok(())
+}
+
+fn radio_initialized_from_with_ul(
+    transport: Transport,
+    wmi: Endpoint,
+    manual_ul: bool,
+) -> Result<(Transport, Endpoint), String> {
+    radio_initialized_with_services(transport, wmi, PIPE.boot, 1, manual_ul)
 }
 
 fn radio_initialized_with_services(
@@ -1501,7 +1514,7 @@ fn radio_initialized_with_services(
     manual_ul: bool,
 ) -> Result<(Transport, Endpoint), String> {
     let plan = if manual_ul {
-        discover_manual_ul(&mut transport, boot, wmi)?;
+        discover_manual_ul(&mut transport, boot, wmi, hardware_link)?;
         check(transport.wmi_plan(
             wireless_ath12k::ce_hw::Chip::Qcn6432,
             wireless_ath12k::wmi_init::MemoryProfile::Low256,
@@ -3237,7 +3250,14 @@ fn reo_lookup_rejects_bad_extents_and_unexpected_hardware_disable() -> Result<()
 }
 
 fn vdev_runtime_unprogrammed() -> Result<(Transport, Endpoint), String> {
-    vdev_runtime_unprogrammed_with_snapshot_service(false)
+    vdev_runtime_unprogrammed_on(PIPE.boot, 1)
+}
+fn vdev_runtime_unprogrammed_on(
+    boot: BootIdentity,
+    hardware_link: u16,
+) -> Result<(Transport, Endpoint), String> {
+    let (transport, _) = radio_initialized_on(boot, hardware_link)?;
+    vdev_runtime_from(transport)
 }
 
 fn vdev_runtime_unprogrammed_with_snapshot_service(
@@ -3279,6 +3299,13 @@ fn vdev_runtime() -> Result<(Transport, Endpoint), String> {
 
 fn vdev_runtime_with_snapshot_service(advertised: bool) -> Result<(Transport, Endpoint), String> {
     let (transport, endpoint) = vdev_runtime_unprogrammed_with_snapshot_service(advertised)?;
+    program_vdev_runtime(transport, endpoint)
+}
+fn vdev_runtime_on(
+    boot: BootIdentity,
+    hardware_link: u16,
+) -> Result<(Transport, Endpoint), String> {
+    let (transport, endpoint) = vdev_runtime_unprogrammed_on(boot, hardware_link)?;
     program_vdev_runtime(transport, endpoint)
 }
 
@@ -3329,6 +3356,12 @@ mod broadcast_ttlm_owner;
 
 #[path = "support/mgmt_owner.rs"]
 mod mgmt_owner;
+
+#[path = "support/dynamic_link_owner.rs"]
+mod dynamic_link_owner;
+
+#[path = "support/ap_removal_owner.rs"]
+mod ap_removal_owner;
 
 #[path = "support/key_owner.rs"]
 mod key_owner;

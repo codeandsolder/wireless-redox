@@ -67,7 +67,7 @@ impl htc::Protocol for WaveProtocol {
     fn datapath_sink(&self, _: BootIdentity) -> Result<Self::Sink> {
         Ok(Self)
     }
-    fn receive(&self, _: BootIdentity, _: htc_ingress::Event, _: streaming::CpuPacket) {}
+    fn receive(&self, _: BootIdentity, _: htc_ingress::Delivery<streaming::CpuPacket>) {}
     fn management_retired(&self, _: htc::management::Retired) {}
     fn rejected(&self, _: BootIdentity, _: htc_ingress::Error) {}
     fn fault(&self, _: BootIdentity, _: htc::Fault) {}

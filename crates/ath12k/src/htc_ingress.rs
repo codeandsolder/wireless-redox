@@ -148,6 +148,20 @@ pub enum Event {
         /// Transmit pipe to poll after dispatch.
         poll_tx_pipe: u8,
     },
+    /// AP-wide removal observation stamped at original WMI ingress.
+    ApRemovalCountdown {
+        /// Original AP removal command and raw countdown.
+        stamp: crate::dynamic_link::ap_removal::ApRemovalStamp,
+        /// Transmit pipe to poll after dispatch.
+        poll_tx_pipe: u8,
+    },
+    /// Exact query report stamped at original WMI ingress.
+    LinkQueryReport {
+        /// Original result retained by the transport.
+        stamp: crate::dynamic_link::ReportStamp,
+        /// Transmit pipe to poll after dispatch.
+        poll_tx_pipe: u8,
+    },
     /// Exact key programming completion.
     Key {
         /// Original key operation and terminal firmware status.
@@ -161,6 +175,14 @@ pub enum Event {
         radio: transport::Radio,
         /// Firmware PHY and security status metadata.
         metadata: wmi_mgmt::Metadata,
+        /// AP-local countdowns stamped at probe-request ingress, separate
+        /// from MPDU validity and native MAC admission.
+        removals: Result<
+            Option<crate::dynamic_link::group_probe::ProbeStamp>,
+            crate::dynamic_link::Error,
+        >,
+        /// Entire validated WMI event, including ancillary metadata.
+        payload: Extent,
         /// Exact MPDU inside the returned CPU owner.
         frame: Extent,
         /// Transmit pipe to poll after dispatch.
@@ -275,7 +297,10 @@ pub enum Event {
 }
 
 impl Event {
-    const fn from_inbound(event: Inbound<'_>) -> Self {
+    fn from_inbound(
+        event: Inbound<'_>,
+        group: &mut crate::dynamic_link::group_probe::GroupProbe,
+    ) -> Self {
         match event {
             Inbound::Credits => Self::Credits,
             Inbound::Connected { endpoint, service } => Self::Connected { endpoint, service },
@@ -305,22 +330,20 @@ impl Event {
             Inbound::Scan {
                 receipt,
                 poll_tx_pipe,
-            } => Self::Scan {
-                receipt,
+            } => Self::from_scan(receipt, poll_tx_pipe),
+            Inbound::ApRemovalCountdown {
+                stamp,
                 poll_tx_pipe,
-            },
+            } => Self::ap_removal_event(stamp, poll_tx_pipe),
+            Inbound::LinkQueryReport {
+                stamp,
+                poll_tx_pipe,
+            } => Self::link_report_event(stamp, poll_tx_pipe),
             Inbound::Key {
                 receipt,
                 poll_tx_pipe,
-            } => Self::Key {
-                receipt,
-                poll_tx_pipe,
-            },
-            Inbound::ManagementRx {
-                radio,
-                received,
-                poll_tx_pipe,
-            } => Self::from_management_rx(radio, received, poll_tx_pipe),
+            } => Self::from_key(receipt, poll_tx_pipe),
+            Inbound::ManagementRx(event) => Self::from_management_rx(event, group),
             Inbound::ManagementTx {
                 completion,
                 poll_tx_pipe,
@@ -380,6 +403,20 @@ impl Event {
     ) -> Self {
         Self::BroadcastTtlm {
             report,
+            poll_tx_pipe,
+        }
+    }
+
+    const fn from_scan(receipt: scan::Receipt, poll_tx_pipe: u8) -> Self {
+        Self::Scan {
+            receipt,
+            poll_tx_pipe,
+        }
+    }
+
+    const fn from_key(receipt: wmi_key::Receipt, poll_tx_pipe: u8) -> Self {
+        Self::Key {
+            receipt,
             poll_tx_pipe,
         }
     }
@@ -456,14 +493,43 @@ impl Event {
         }
     }
 
-    const fn from_management_rx(
-        radio: transport::Radio,
-        received: wmi_mgmt::Received<'_>,
+    const fn ap_removal_event(
+        stamp: crate::dynamic_link::ap_removal::ApRemovalStamp,
         poll_tx_pipe: u8,
     ) -> Self {
+        Self::ApRemovalCountdown {
+            stamp,
+            poll_tx_pipe,
+        }
+    }
+
+    const fn link_report_event(stamp: crate::dynamic_link::ReportStamp, poll_tx_pipe: u8) -> Self {
+        Self::LinkQueryReport {
+            stamp,
+            poll_tx_pipe,
+        }
+    }
+
+    fn from_management_rx(
+        event: transport::ManagementRx<'_>,
+        group: &mut crate::dynamic_link::group_probe::GroupProbe,
+    ) -> Self {
+        let transport::ManagementRx {
+            radio,
+            received,
+            removals,
+            poll_tx_pipe,
+        } = event;
+        let removals =
+            removals.and_then(|records| records.map_or(Ok(None), |records| group.capture(records)));
         Self::ManagementRx {
             radio,
             metadata: received.metadata(),
+            removals,
+            payload: Extent {
+                start: 8,
+                len: received.payload_len(),
+            },
             frame: Extent::from_payload(8 + received.offset(), received.bytes()),
             poll_tx_pipe,
         }
@@ -541,29 +607,132 @@ impl Event {
 /// Receive outcome retaining ownership of the completed packet.
 #[derive(Debug)]
 pub struct Received<T> {
-    /// Original packet owner, returned even when validation fails.
-    pub owner: T,
-    /// Owned receive disposition or rejection reason.
-    pub result: Result<Event, Error>,
+    owner: T,
+    result: Result<Event, Error>,
 }
 
-/// Dispatch an already synchronized CE packet on the active runtime transport.
+impl<T> Received<T> {
+    /// Validated disposition or rejection of this exact packet.
+    ///
+    /// # Errors
+    /// Returns the original ingress validation error if rejected.
+    pub const fn result(&self) -> Result<Event, Error> {
+        self.result
+    }
+
+    /// Borrow the original CPU packet, even on a validation failure.
+    #[must_use = "retain the original packet even when ingress rejects it"]
+    pub const fn owner(&self) -> &T {
+        &self.owner
+    }
+
+    /// Transfer the exact admitted packet and event as a single owner.
+    ///
+    /// # Errors
+    /// Returns the original packet with its validation failure.
+    pub fn into_delivery(self) -> Result<Delivery<T>, Rejected<T>> {
+        match self.result {
+            Ok(event) => Ok(Delivery {
+                owner: self.owner,
+                event,
+            }),
+            Err(reason) => Err(Rejected {
+                owner: self.owner,
+                reason,
+            }),
+        }
+    }
+}
+
+/// A rejected packet remains CPU-owned for disposal or recycling.
+#[derive(Debug)]
+pub struct Rejected<T> {
+    /// Original completed packet.
+    pub owner: T,
+    /// Why the packet was rejected.
+    pub reason: Error,
+}
+
+/// Original validated ingress event and its immutable CPU packet.
 ///
-/// The caller serializes the original boot and peer owners until this returns.
-/// Credit trailers are applied once, and manual trigger correlation happens
-/// before any owned routing notice or CPU packet is delivered to consumers.
-#[must_use = "return the completed packet and dispatch its validated event outside the lock"]
-pub fn dispatch_runtime<T>(
+/// The fields are private: an event copied from an earlier delivery cannot
+/// be attached to a different packet. Only validated ingress creates this
+/// owner. Consuming it to recover the packet also discards its event.
+#[derive(Debug, Eq, PartialEq)]
+pub struct Delivery<T> {
+    owner: T,
+    event: Event,
+}
+
+impl<T> Delivery<T> {
+    /// Disposition validated for this exact completed packet.
+    #[must_use = "use the disposition validated against the original packet"]
+    pub const fn event(&self) -> Event {
+        self.event
+    }
+
+    /// Original CPU owner; do not mutate through shared references.
+    #[must_use = "borrow the same packet used to validate the disposition"]
+    pub const fn owner(&self) -> &T {
+        &self.owner
+    }
+
+    /// Recover the packet and discard its associated event.
+    pub fn into_owner(self) -> T {
+        self.owner
+    }
+}
+
+impl<T: AsRef<[u8]>> Delivery<T> {
+    /// Borrow original group-stamped AP probe metadata from this delivery.
+    ///
+    /// # Errors
+    /// Malformed ancillary records, or invalid validated payload extent.
+    pub fn probe_removals(
+        &self,
+    ) -> Result<
+        Option<crate::dynamic_link::group_probe::ProbeObservation<'_>>,
+        crate::dynamic_link::Error,
+    > {
+        let Event::ManagementRx {
+            removals, payload, ..
+        } = self.event
+        else {
+            return Ok(None);
+        };
+        let Some(stamp) = removals? else {
+            return Ok(None);
+        };
+        let bytes = payload
+            .bytes(self.owner.as_ref())
+            .ok_or(crate::dynamic_link::Error::Wire)?;
+        Ok(Some(
+            crate::dynamic_link::group_probe::ProbeObservation::new(stamp, bytes),
+        ))
+    }
+}
+
+/// Dispatch a synchronized CE packet through its existing runtime owner.
+///
+/// The caller serializes the physical group, peer and transport owners.
+/// Credits and manual-trigger correlation are applied once before delivering
+/// the original CPU packet and its validated event.
+#[must_use = "dispose of or deliver the original synchronized packet"]
+pub fn receive_runtime<T: AsRef<[u8]>>(
     transport: &mut Transport,
     packet: CpuReceived<T>,
-    bytes: impl Fn(&T) -> &[u8],
     mut peers: Option<&mut peer::Registry<'_>>,
+    group: &mut crate::dynamic_link::group_probe::GroupProbe,
     clock: impl FnOnce() -> wireless_mac80211::telemetry::Stamp,
 ) -> Received<T> {
-    let Dispatch { owner, result } =
-        packet.dispatch(transport, &bytes, Event::from_inbound, peers.as_deref_mut());
+    let Dispatch { owner, result } = packet.dispatch(
+        transport,
+        T::as_ref,
+        |event| Event::from_inbound(event, group),
+        peers.as_deref_mut(),
+    );
     let result = result.map_err(Error::Completion).and_then(|event| {
-        correlate_ul_ofdma(transport, event, bytes(&owner), peers.as_deref(), clock)
+        correlate_ul_ofdma(transport, event, owner.as_ref(), peers.as_deref(), clock)
     });
     Received { owner, result }
 }
@@ -678,11 +847,11 @@ impl<S: core::ops::DerefMut<Target = TransportSlot>> Ingress<S> {
     /// Retain the synchronized Ready if HIF startup has not yet been
     /// confirmed. Subsequent protocol delivery uses the exact same owner.
     #[must_use = "return the completed packet and dispatch its validated event outside the lock"]
-    pub fn receive<T>(
+    pub fn receive<T: AsRef<[u8]>>(
         &mut self,
         packet: CpuReceived<T>,
-        bytes: impl Fn(&T) -> &[u8],
         peers: Option<&mut peer::Registry<'_>>,
+        group: &mut crate::dynamic_link::group_probe::GroupProbe,
         clock: impl FnOnce() -> wireless_mac80211::telemetry::Stamp,
     ) -> Received<T> {
         let identity = packet.identity();
@@ -697,13 +866,13 @@ impl<S: core::ops::DerefMut<Target = TransportSlot>> Ingress<S> {
             };
         }
         if let Some(transport) = self.transport.get_mut() {
-            let received = dispatch_runtime(transport, packet, bytes, peers, clock);
+            let received = receive_runtime(transport, packet, peers, group, clock);
             if transport.control_phase() == ControlPhase::Faulted {
                 self.closed = true;
             }
             return received;
         }
-        self.early(identity, packet, bytes)
+        self.early(identity, packet, T::as_ref)
     }
 
     fn early<T>(

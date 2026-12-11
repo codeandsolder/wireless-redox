@@ -77,7 +77,7 @@ pub fn discovery_events() -> Result<[Vec<u8>; 2], String> {
     discovery_events_with_link(1)
 }
 
-fn discovery_events_with_link(link: u16) -> Result<[Vec<u8>; 2], String> {
+pub fn discovery_events_with_link(link: u16) -> Result<[Vec<u8>; 2], String> {
     discovery_events_with_pdev(link, 42)
 }
 

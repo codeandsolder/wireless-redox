@@ -679,7 +679,7 @@ mod startup_codegen {
         fn datapath_sink(&self, _: BootIdentity) -> Result<Self::Sink> {
             Ok(Self)
         }
-        fn receive(&self, _: BootIdentity, _: htc_ingress::Event, _: streaming::CpuPacket) {}
+        fn receive(&self, _: BootIdentity, _: htc_ingress::Delivery<streaming::CpuPacket>) {}
         fn management_retired(&self, _: htc::management::Retired) {}
         fn rejected(&self, _: BootIdentity, _: htc_ingress::Error) {}
         fn fault(&self, _: BootIdentity, _: htc::Fault) {}
@@ -1072,6 +1072,115 @@ mod startup_codegen {
     > = Group::start_once;
     type Owner = hif_start::Owner<ProbeProtocol>;
     type Controller = htc::Controller<ProbeProtocol>;
+    use wireless_ath12k::dynamic_link::{LinkInfo, Query, ReportStamp, RouteInput, Ticket};
+    use wireless_mac80211::link_reconfiguration::Authority;
+
+    #[used]
+    static AP_REMOVAL_PREPARE: fn(
+        &Controller,
+        wireless_ath12k::dynamic_link::ap_removal::ApRemovalRoute<'_>,
+        &[u8],
+    ) -> core::result::Result<htc::Pending, htc::PrepareError> = Controller::prepare_ap_removal;
+    #[used]
+    static AP_REMOVAL_PUBLISH: fn(
+        &Controller,
+        &super::service::Hif<Controller>,
+        &mut htc::Pending,
+        wireless_ath12k::dynamic_link::ap_removal::ApRemovalRoute<'_>,
+    ) -> core::result::Result<bool, htc::PublishError> = Controller::publish_ap_removal;
+
+    #[used]
+    static AP_PROBE_ADVERTISEMENT: fn(
+        &Controller,
+        &wireless_ath12k::htc_ingress::Delivery<super::streaming::CpuPacket>,
+        wireless_mac80211::mlme::topology::Address,
+        &[htc::ProbeRoute<'_, ProbeProtocol>],
+        &mut [u8],
+        &mut wireless_mac80211::mlme::topology::Scratch<'_>,
+    ) -> core::result::Result<
+        bool,
+        super::ath12k_production::dynamic_link::Failure,
+    > = super::ath12k_production::dynamic_link::update_probe_response::<ProbeProtocol>;
+
+    #[used]
+    static AP_PROBE_FAILURE: fn(super::ath12k_production::dynamic_link::Failure) = |failure| {
+        use super::ath12k_production::dynamic_link::Failure;
+        match failure {
+            Failure::Ingress(error) => kernel::pr_err!("AP probe ingress: {:?}\n", error),
+            Failure::Advertisement(error) => {
+                kernel::pr_err!("AP removal advertisement: {:?}\n", error)
+            }
+        }
+    };
+
+    #[used]
+    static AP_COUNTDOWN_CONSUME: fn(
+        &Controller,
+        wireless_ath12k::dynamic_link::ap_removal::ApRemovalStamp,
+        wireless_ath12k::dynamic_link::ap_removal::ApRemovalRoute<'_>,
+    ) -> core::result::Result<
+        wireless_ath12k::dynamic_link::Countdown,
+        wireless_ath12k::htc_ingress::Error,
+    > = Controller::consume_ap_removal_countdown;
+
+    #[used]
+    static AP_REMOVAL_FENCE: unsafe fn(
+        &Controller,
+        wireless_ath12k::dynamic_link::ap_removal::ApRemovalTicket,
+    ) -> core::result::Result<
+        (),
+        wireless_ath12k::htc_ingress::Error,
+    > = Controller::ap_removal_ingress_fenced;
+
+    #[used]
+    static LINK_QUERY_PREPARE: fn(
+        &Controller,
+        Query,
+        &[RouteInput<'_>],
+        &[&Controller],
+        &Authority,
+    ) -> core::result::Result<htc::Pending, htc::PrepareError> = Controller::prepare_link_query;
+    #[used]
+    static LINK_QUERY_PUBLISH: fn(
+        &Controller,
+        &super::service::Hif<Controller>,
+        &mut htc::Pending,
+        &[RouteInput<'_>],
+        &[&Controller],
+        &Authority,
+    ) -> core::result::Result<bool, htc::PublishError> = Controller::publish_link_query;
+    #[used]
+    static LINK_QUERY_COMPLETE: fn(
+        &Controller,
+        ReportStamp,
+        &[RouteInput<'_>],
+        &[&Controller],
+        &Authority,
+    )
+        -> core::result::Result<Option<LinkInfo>, htc::PrepareError> =
+        |controller, stamp, routes, controllers, authority| {
+            controller.complete_link_query(stamp, routes, controllers, authority, |report| {
+                report
+                    .observe(stamp.ticket().query().binding.link)
+                    .ok()
+                    .flatten()
+            })
+        };
+    #[used]
+    static LINK_QUERY_TIMEOUT: fn(
+        &Controller,
+        Ticket,
+    ) -> core::result::Result<bool, htc_ingress::Error> = Controller::link_query_timeout_if_pending;
+    #[used]
+    static LINK_QUERY_ABANDON: fn(
+        &Controller,
+        Ticket,
+    ) -> core::result::Result<(), htc_ingress::Error> = Controller::abandon_link_query;
+    #[used]
+    static LINK_QUERY_FENCE: unsafe fn(
+        &Controller,
+        Ticket,
+    ) -> core::result::Result<(), htc_ingress::Error> = Controller::link_query_ingress_fenced;
     use wireless_ath12k::clock_telemetry as timing;
     use wireless_mac80211::clock_correlation as correlation;
     type ReferenceWindow = htc::clock_telemetry::ReferenceWindow;

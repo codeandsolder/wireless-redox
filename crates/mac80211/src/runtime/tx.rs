@@ -96,17 +96,25 @@ impl PortPolicy {
         if control && self.clear_control {
             return Ok(Protection::Clear);
         }
-        if let Some(epoch) = selected
-            && keys.epoch(epoch.identity().index) != Some(epoch)
-        {
-            return Err(Error::Protection);
-        }
+        Self::validate_selection(keys, selected)?;
         match selected {
             Some(epoch) if keys.software_tx() => Ok(Protection::Software(epoch)),
             Some(epoch) => Ok(Protection::Hardware(epoch)),
             None if control || !self.protected_data => Ok(Protection::Clear),
             None => Err(Error::Protection),
         }
+    }
+
+    fn validate_selection<K: KeyAuthority>(
+        keys: &K,
+        selected: Option<KeyEpoch>,
+    ) -> Result<(), Error> {
+        if let Some(epoch) = selected
+            && keys.epoch(epoch.identity().index) != Some(epoch)
+        {
+            return Err(Error::Protection);
+        }
+        Ok(())
     }
 
     pub(crate) const fn receive(

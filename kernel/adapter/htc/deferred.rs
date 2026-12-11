@@ -39,6 +39,8 @@ fn poll(event: Event) -> Option<u8> {
         | Event::ManagementRx { poll_tx_pipe, .. }
         | Event::ManagementTx { poll_tx_pipe, .. }
         | Event::Twt { poll_tx_pipe, .. }
+        | Event::LinkQueryReport { poll_tx_pipe, .. }
+        | Event::ApRemovalCountdown { poll_tx_pipe, .. }
         | Event::PeerLinkObservation { poll_tx_pipe, .. }
         | Event::BroadcastTtlm { poll_tx_pipe, .. }
         | Event::ClockSnapshot { poll_tx_pipe, .. }
@@ -82,7 +84,7 @@ impl<P: Protocol> Controller<P> {
     pub(super) fn enqueue_receive(&self, packet: CpuReceived<CpuPacket>) -> Option<u8> {
         let mut poll_pipe = None;
         let mut overflow = false;
-        let start = self.shared.peers.with_peers(|peers| {
+        let start = self.shared.peers.with_probe(|peers, group| {
             let mut ingress = self.shared.ingress.lock();
             if self.admission().is_err() {
                 return Err(packet);
@@ -94,9 +96,9 @@ impl<P: Protocol> Controller<P> {
             // fenced recovery, including uncertain detector exposure.
             let mut observed_poll = None;
             let make = |packet| {
-                let received = ingress.receive(packet, CpuPacket::bytes, peers, Self::ul_stamp);
+                let received = ingress.receive(packet, peers, group, Self::ul_stamp);
                 let terminal = ingress.is_closed();
-                let (management, reason) = match received.result {
+                let (management, reason) = match received.result() {
                     Ok(event) => {
                         observed_poll = poll(event);
                         let management = match event {
@@ -169,30 +171,29 @@ impl<P: Protocol> Controller<P> {
             management,
             fault,
         } = delivery;
-        match received.result {
-            Ok(event) => {
+        match received.into_delivery() {
+            Ok(delivery) => {
+                let event = delivery.event();
                 // Ingress has already committed credit/control state.
                 // Wake the paired process owner outside all ingress locks.
                 self.kick_recovery();
                 if let Event::UlOfdmaRejected { reason, .. } = event {
-                    drop(received.owner);
+                    drop(delivery);
                     self.shared
                         .protocol
                         .rejected(self.shared.boot, htc_ingress::Error::Transport(reason));
                 } else if let Some(retired) = management {
-                    drop(received.owner);
+                    drop(delivery);
                     self.deliver_management(retired);
                 } else if matches!(event, Event::Echo { .. } | Event::CalibrationVersion { .. }) {
                     // Both replies have already been committed to the original
                     // transport owner. Wake its consumer without delivering a
                     // second runtime event or retaining the CE packet.
-                    drop(received.owner);
+                    drop(delivery);
                     self.kick();
                 } else {
-                    let wake = Self::startup_event(event, &received.owner);
-                    self.shared
-                        .protocol
-                        .receive(self.shared.boot, event, received.owner);
+                    let wake = Self::startup_event(event, delivery.owner());
+                    self.shared.protocol.receive(self.shared.boot, delivery);
                     if wake {
                         self.kick();
                     }
@@ -207,8 +208,8 @@ impl<P: Protocol> Controller<P> {
                     }
                 }
             }
-            Err(reason) => {
-                drop(received.owner);
+            Err(htc_ingress::Rejected { owner, reason }) => {
+                drop(owner);
                 if fault.is_none() {
                     self.shared.protocol.rejected(self.shared.boot, reason);
                 }

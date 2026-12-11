@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Exact scoped peer-route WMI reservation on the original boot transport.
 
-use super::{CommandFrame, ControlTicket, Error, Purpose, Transport};
+use super::{CommandFrame, ControlTicket, Error, PublicationScope, Purpose, Transport};
 use crate::{
     dp_lmac::MonitorMode,
     htc::Endpoint,
@@ -59,7 +59,7 @@ impl Transport {
         link: LinkId,
         parameters: RouteParameters,
     ) -> Result<super::PpeRouteFrame, Error> {
-        if self.ppe_route_prepared.is_some() || self.ppe_route_armed.is_some() {
+        if self.ppe_route_prepared.is_some() || self.publication_scope.is_some() {
             return Err(Error::InvalidReservation);
         }
         let (endpoint, config) = self.ppe_route_config(
@@ -104,12 +104,10 @@ impl Transport {
             .filter(|p| p.ticket == ticket)
             .ok_or(Error::InvalidReservation)?;
         if publish {
-            if self.ppe_route_armed != Some(ticket) {
+            if self.publication_scope != Some(PublicationScope::PpeRoute(ticket)) {
                 return Err(Error::InvalidReservation);
             }
             self.check_ppe_route(prepared, peers.ok_or(Error::PeerRegistryRequired)?)?;
-        } else if self.ppe_route_armed.is_some() {
-            return Err(Error::InvalidReservation);
         }
         Ok(())
     }
@@ -129,7 +127,7 @@ impl Transport {
         ticket: ControlTicket,
         submit: impl FnOnce(&mut Self, &mut Registry<'_>) -> R,
     ) -> Result<R, Error> {
-        if self.exclusive_command_active() || self.twt_armed.is_some() {
+        if self.publication_scope.is_some() {
             return Err(Error::InvalidReservation);
         }
         let prepared = self
@@ -140,9 +138,8 @@ impl Transport {
         port.matches(&prepared.projection)
             .map_err(Error::PpeRoute)?;
         self.check_ppe_route(prepared, peers)?;
-        self.ppe_route_armed = Some(ticket);
-        let result = submit(self, peers);
-        self.ppe_route_armed = None;
-        Ok(result)
+        self.with_publication_scope(PublicationScope::PpeRoute(ticket), |transport| {
+            submit(transport, peers)
+        })
     }
 }

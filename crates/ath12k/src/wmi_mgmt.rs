@@ -145,14 +145,15 @@ pub struct Received<'a> {
     metadata: Metadata,
     bytes: &'a [u8],
     offset: usize,
+    payload_len: usize,
 }
 
 impl<'a> Received<'a> {
     /// # Errors
     /// Requires one fixed header and the first frame array. Rejects a
     /// declared length that would read beyond that array into another TLV.
-    pub fn parse(bytes: &'a [u8]) -> Result<Self, Error> {
-        let message = Message::parse(bytes)?;
+    pub fn parse(payload: &'a [u8]) -> Result<Self, Error> {
+        let message = Message::parse(payload)?;
         if message.header.id != MessageId::MGMT_RX {
             return Err(Error::WrongMessage);
         }
@@ -227,7 +228,15 @@ impl<'a> Received<'a> {
             },
             bytes,
             offset,
+            payload_len: payload.len(),
         })
+    }
+
+    /// Length of the complete validated WMI payload, including ancillary
+    /// TLVs following the MPDU. Does not include the HTC header or trailer.
+    #[must_use = "retain the enclosing WMI event for typed ancillary metadata"]
+    pub const fn payload_len(&self) -> usize {
+        self.payload_len
     }
 
     /// Exact offset of the management MPDU within the original WMI payload.

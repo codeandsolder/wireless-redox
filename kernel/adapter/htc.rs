@@ -50,6 +50,13 @@ mod deferred;
 #[path = "htc/peer_link_priority.rs"]
 pub(crate) mod peer_link_priority;
 
+#[path = "htc/link_query.rs"]
+mod link_query;
+
+#[path = "htc/ap_removal.rs"]
+mod ap_removal;
+pub(crate) use ap_removal::ProbeRoute;
+
 /// The protocol dispatcher owns WMI/HTT state and any asynchronous recovery
 /// work. It must not synchronously join CE work or destroy the HIF from a
 /// callback. Ordered ingress delivery and management retirement run in
@@ -73,7 +80,7 @@ pub(crate) trait Protocol: Send + Sync + 'static {
     /// enqueue the original RF owner's exclusion, producer-stop and journal
     /// work. Complete the receipt only after those operations succeed.
     /// No CAC credit follows from the observation.
-    fn receive(&self, boot: BootIdentity, event: Event, packet: CpuPacket);
+    fn receive(&self, boot: BootIdentity, delivery: htc_ingress::Delivery<CpuPacket>);
     /// Original independent management MPDU after its terminal event or
     /// fenced recovery. The packet is CPU-owned; never reenter HIF.
     fn management_retired(&self, retired: management::Retired);
@@ -103,6 +110,7 @@ pub(crate) enum Fault {
     VdevFailed(vdev::Receipt),
     MonitorControl,
     PeerTimeout(peer::Ticket),
+    LinkQueryAbandoned(wireless_ath12k::dynamic_link::Ticket),
     PeerLost(peer::Unmap),
 }
 
@@ -153,6 +161,9 @@ pub(crate) enum Ticket {
     Peer(peer::Ticket),
     PpeRoute(ControlTicket),
     PeerLinkPriority(ControlTicket),
+
+    LinkQuery(wireless_ath12k::dynamic_link::Ticket),
+    ApRemoval(wireless_ath12k::dynamic_link::ap_removal::ApRemovalTicket),
     UlOfdma(ul_ofdma::Ticket),
     TwtRadio(ControlTicket),
     TwtDialog(ControlTicket),
@@ -1416,6 +1427,8 @@ impl<P: Protocol> Controller<P> {
 
     /// Call only after dependent peers/packets, WMI events and deferred
     /// readers of this VIF have been drained by the owning platform.
+    /// For an AP removal this includes its original firmware countdown
+    /// producer; a host receive queue drain is not sufficient.
     pub(crate) fn release_vdev_drained(
         &self,
         target: VifTarget,
@@ -1767,7 +1780,7 @@ impl<P: Protocol> Controller<P> {
         template: wireless_ath12k::wmi_beacon::Template<'_>,
         scratch: &mut [u8],
     ) -> core::result::Result<Pending, PrepareError> {
-        let (pipe, frame) = {
+        let (pipe, frame) = self.shared.peers.with_peers(|_| {
             let mut ingress = self.shared.ingress.lock();
             self.admission()?;
             let transport = ingress.transport_mut()?;
@@ -1778,8 +1791,8 @@ impl<P: Protocol> Controller<P> {
                 .binding(ready.plan().endpoint())
                 .ok_or(transport::Error::UnboundEndpoint)?
                 .tx_pipe;
-            (pipe, transport.prepare_beacon(template, scratch)?)
-        };
+            Ok::<_, PrepareError>((pipe, transport.prepare_beacon(template, scratch)?))
+        })?;
         let ticket = frame.ticket();
         let bytes = frame.bytes();
         let reservation = frame.into_reservation();
@@ -2308,7 +2321,7 @@ impl<P: Protocol> Controller<P> {
         &self,
         ticket: vdev::Ticket,
     ) -> core::result::Result<bool, htc_ingress::Error> {
-        {
+        let expired = self.shared.peers.with_peers(|_| {
             let mut ingress = self.shared.ingress.lock();
             self.admission()?;
             if ingress
@@ -2320,9 +2333,12 @@ impl<P: Protocol> Controller<P> {
                 return Ok(false);
             }
             ingress.vdev_timeout(ticket)?;
+            Ok::<_, htc_ingress::Error>(true)
+        })?;
+        if expired {
+            self.report_fault(Fault::VdevTimeout(ticket));
         }
-        self.report_fault(Fault::VdevTimeout(ticket));
-        Ok(true)
+        Ok(expired)
     }
 
     /// Fault only the exact published control operation that timed out.
@@ -2343,11 +2359,11 @@ impl<P: Protocol> Controller<P> {
         &self,
         ticket: vdev::Ticket,
     ) -> core::result::Result<(), htc_ingress::Error> {
-        {
+        self.shared.peers.with_peers(|_| {
             let mut ingress = self.shared.ingress.lock();
             self.admission()?;
-            ingress.vdev_timeout(ticket)?;
-        }
+            ingress.vdev_timeout(ticket)
+        })?;
         self.report_fault(Fault::VdevTimeout(ticket));
         Ok(())
     }

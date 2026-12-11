@@ -815,7 +815,7 @@ pub struct Snapshot {
 
 // Both supported Wave 7 devices have one physical radio per boot, with
 // 17 default or 9 reduced-profile VDEVs. IDs are local to the device.
-const CAPACITY: usize = 17;
+pub(crate) const CAPACITY: usize = 17;
 
 #[derive(Debug)]
 pub(crate) struct Registry {

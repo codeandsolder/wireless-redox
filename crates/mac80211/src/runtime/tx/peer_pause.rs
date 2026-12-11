@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Borrowed evidence from the original scheduler and peer key owner.
 
-use super::{Error, Packet, Peer, Radio, key::KeyAuthority};
+use super::{Error, Packet, Peer, PortPolicy, Radio, key::KeyAuthority};
 use crate::{
     link_reconfiguration::Mld,
     mlme::{self, ConnectionId, topology::Address},
@@ -80,10 +80,10 @@ where
         if !self.scheduler.pause_drained(pause)? {
             return Err(crate::tx_scheduler::Error::Busy.into());
         }
-        if !peer.keys().available() {
+        if !peer.keys().available() || peer.keys().receive_only() {
             return Err(Error::Protection);
         }
-        let _key = peer.key()?;
+        PortPolicy::validate_selection(peer.keys(), peer.security.selected_key)?;
         Ok(DrainedPeer {
             peer: peer.lifetime(),
             connection: peer.connection(),
