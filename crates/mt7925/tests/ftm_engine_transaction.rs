@@ -2356,6 +2356,145 @@ mod physical_route {
     }
 
     #[test]
+    fn witnessed_selector_semantics_preserve_warm_report_and_reduce_reads() -> Result<(), String> {
+        let mut f = Fixture::new()?;
+        f.begin()?;
+        let snap = f.hold(110)?;
+        let mut tx = f.admit(111, snap, [Fixture::candidate(109)?])?;
+        let cold = loop {
+            if let Some(receipt) = f.service(&mut tx)? {
+                break receipt;
+            }
+        };
+        let (cold, _) = cold.into_parts();
+        // Compare the warm physical route with the original live-read
+        // algorithm on identical retained coefficients and sample data.
+        let mut reference = Device::new();
+        reference.uploads = 1344;
+        reference.resident = Some(CoefficientImage::Normal);
+        reference.retention = Retention::Qualified;
+        let (before, writes, initial_selector) = {
+            let mut bus = f.bus.borrow_mut();
+            let addr = Banks::new(0, 0).ok_or("bank")?.timing_ports()[4];
+            let next = bus.device.register(addr) + 1;
+            bus.device.registers.insert(addr, next);
+            bus.device.stages = 0;
+            bus.device.samples.clear();
+            (
+                bus.device.selector_reads,
+                bus.device.write_log.len(),
+                bus.device.register(SELECTOR),
+            )
+        };
+        reference.registers.insert(SELECTOR, initial_selector);
+        let snap = f.hold(130)?;
+        let mut tx = f.admit(131, snap, [Fixture::candidate(129)?])?;
+        let warm = loop {
+            if let Some(receipt) = check(f.owner.service(
+                &mut f.registers,
+                NonZeroU64::MIN,
+                &mut tx,
+                NonZeroU32::new(32).ok_or("batch")?,
+                |_| {},
+                || 140,
+            ))? {
+                break receipt;
+            }
+        };
+        let (warm, history) = warm.into_parts();
+        assert_eq!(cold.correction.pair.first, warm.correction.pair.first);
+        assert_eq!(
+            cold.correction.pair.second + 25,
+            warm.correction.pair.second
+        );
+        assert_eq!(history.residual(), Some(8));
+        let input = warm.input;
+        reference.report = warm.owner.report;
+        let mut original = check(ReportTransaction::new(
+            warm.owner,
+            input,
+            EngineHistory::from_residual(EPOCH, 8),
+            20_000,
+        ))?;
+        loop {
+            if let ReportProgress::Complete(_) =
+                check(original.advance(&mut reference, NonZeroU32::new(32).ok_or("batch")?))?
+            {
+                break;
+            }
+        }
+        let (expected, _) = check(original.retire(&mut reference))?.into_parts();
+        assert_eq!(warm, expected);
+        let bus = f.bus.borrow();
+        assert_eq!(bus.device.uploads, 1344);
+        assert_eq!(bus.acks, 2);
+        assert_eq!(bus.device.samples, reference.samples);
+        let reads = bus.device.selector_reads - before;
+        // The reference initializes other idle registers afresh, so
+        // compare the actual indexed commands rather than unrelated
+        // retained register bits.
+        let commands = |log: &[(u32, u32)]| {
+            log.iter()
+                .filter_map(|&(address, word)| (address == SELECTOR).then_some(word))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            commands(&bus.device.write_log[writes..]),
+            commands(&reference.write_log)
+        );
+        assert!(reads < reference.selector_reads);
+        println!(
+            "warm selector reads: live={} witnessed={reads}",
+            reference.selector_reads
+        );
+        drop(bus);
+
+        // A later physical readback that disagrees with a predicted
+        // selector must invalidate the measurement before any ACK.
+        {
+            let mut bus = f.bus.borrow_mut();
+            let addr = Banks::new(0, 0).ok_or("bank")?.timing_ports()[4];
+            let next = bus.device.register(addr) + 1;
+            bus.device.registers.insert(addr, next);
+            bus.device.stages = 0;
+            bus.device.samples.clear();
+            bus.device.selector_fault_at = Some(bus.device.selector_reads + 2);
+        }
+        let snap = f.hold(150)?;
+        let mut tx = f.admit(151, snap, [Fixture::candidate(149)?])?;
+        let failure = loop {
+            match f.owner.service(
+                &mut f.registers,
+                NonZeroU64::MIN,
+                &mut tx,
+                NonZeroU32::new(32).ok_or("batch")?,
+                |_| {},
+                || 160,
+            ) {
+                Ok(None) => {}
+                Ok(Some(_)) => return Err("divergent selector was retired".into()),
+                Err(error) => break error,
+            }
+        };
+        assert_eq!(
+            failure,
+            WorkError::Engine(EngineFailure::Interrupted {
+                cause: EngineFault::SelectorChanged,
+                cleanup: Ok(()),
+            })
+        );
+        assert_eq!(f.bus.borrow().acks, 2);
+        check(
+            f.owner
+                .cancel(&mut f.registers, NonZeroU64::MIN, &mut tx, |_| {}),
+        )?;
+        assert_eq!(f.bus.borrow().acks, 3);
+        check(f.owner.restore(&mut f.registers, NonZeroU64::MIN))?;
+        assert_eq!(f.bus.borrow().route, 0xd803);
+        Ok(())
+    }
+
+    #[test]
     fn word_only_aperture_cannot_execute_an_unqualified_page_write() -> Result<(), String> {
         let mut f = Fixture::new()?;
         f.bus.borrow_mut().aperture = Aperture::Word;

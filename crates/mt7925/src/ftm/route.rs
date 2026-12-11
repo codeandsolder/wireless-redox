@@ -37,6 +37,34 @@ const SELECTOR: u32 = 0x0225_dab8;
 const BIAS: u32 = 0x0225_dae4; // workspace +0x150 (lab snapshot word 42)
 const TABLE: u32 = 0x0223_00a0;
 const RESIDUAL: u32 = 0x0225_db14;
+const INDEXED_SELECTOR: u32 = 0x830a_5e64;
+
+/// Runtime witness for the physically qualified indexed command semantics.
+/// Require real readbacks of both strobe families before allowing the
+/// transaction's bounded selector prediction. Reset for each route.
+#[derive(Debug, Default)]
+struct SelectorWitness {
+    coefficient: bool,
+    candidate: bool,
+}
+
+impl SelectorWitness {
+    const fn qualified(&self) -> bool {
+        self.coefficient && self.candidate
+    }
+
+    fn observe(&mut self, requested: u32, actual: u32) {
+        if actual != requested & !0x10 {
+            *self = Self::default();
+        } else {
+            match requested & 0x1e {
+                0x14 => self.coefficient = true,
+                0x1a => self.candidate = true,
+                _ => {}
+            }
+        }
+    }
+}
 
 /// Failure in the original route/latch authority.
 #[derive(Debug, Eq, PartialEq)]
@@ -124,6 +152,7 @@ struct Session {
     last_phy: Option<PhyTimingInput>,
     coefficients: Option<(Banks, CoefficientImage)>,
     page: Option<mmio::L2Page>,
+    selector: SelectorWitness,
     residual: Option<u32>,
     abort: bool,
 }
@@ -223,6 +252,7 @@ impl Owner {
             last_phy: None,
             coefficients: None,
             page: None,
+            selector: SelectorWitness::default(),
             residual: None,
             abort: false,
         });
@@ -425,6 +455,7 @@ impl Owner {
             owner,
             delay,
             retired: false,
+            selector_request: None,
         })
     }
 
@@ -502,6 +533,7 @@ impl Owner {
                 }
                 if let Some(active) = self.active.as_mut() {
                     active.coefficients = None;
+                    active.selector = SelectorWitness::default();
                 }
                 Err(WorkError::Engine(error))
             }
@@ -825,6 +857,9 @@ struct Engine<'a, B, D> {
     owner: EngineOwner,
     delay: D,
     retired: bool,
+    // At most the last successful selector request in this bounded
+    // borrow. Never carry predictions across an unrelated write or pass.
+    selector_request: Option<u32>,
 }
 
 const fn allowed(address: u32) -> bool {
@@ -914,7 +949,16 @@ impl<B: mmio::Io, D: FnMut(u32)> EngineIo for Engine<'_, B, D> {
     }
 
     fn selector_readback(&self) -> SelectorReadback {
-        SelectorReadback::Live
+        if self
+            .route
+            .active
+            .as_ref()
+            .is_some_and(|s| s.selector.qualified())
+        {
+            SelectorReadback::CommandBitCleared
+        } else {
+            SelectorReadback::Live
+        }
     }
 
     fn take_resident_coefficients(&mut self, banks: Banks) -> Option<CoefficientImage> {
@@ -939,6 +983,16 @@ impl<B: mmio::Io, D: FnMut(u32)> EngineIo for Engine<'_, B, D> {
     fn read(&mut self, address: u32) -> Result<u32, Self::Error> {
         self.access(address)?;
         let result = physical(self.registers, address);
+        if address == INDEXED_SELECTOR
+            && let Some(requested) = self.selector_request.take()
+            && let Some(session) = self.route.active.as_mut()
+        {
+            if let Ok(actual) = &result {
+                session.selector.observe(requested, *actual);
+            } else {
+                session.selector = SelectorWitness::default();
+            }
+        }
         if self.registers.is_faulted() {
             self.route.fault(result)
         } else {
@@ -948,10 +1002,14 @@ impl<B: mmio::Io, D: FnMut(u32)> EngineIo for Engine<'_, B, D> {
 
     fn write(&mut self, address: u32, value: u32) -> Result<(), Self::Error> {
         self.access(address)?;
+        self.selector_request = None;
         let result = self
             .registers
             .write(Address::Physical(address), value)
             .map_err(Error::from);
+        if result.is_ok() && address == INDEXED_SELECTOR {
+            self.selector_request = Some(value);
+        }
         if self.registers.is_faulted() {
             self.route.fault(result)
         } else {
