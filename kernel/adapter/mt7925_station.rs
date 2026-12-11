@@ -412,9 +412,9 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
                     .map_err(Failure::Kernel)?;
             }
         }
-        for (member, _) in members.into_iter().flatten() {
+        for (member, _) in members.iter().flatten() {
             context
-                .clear_station_counters(member)
+                .clear_station_counters(*member)
                 .map_err(Failure::Hardware)?;
         }
         Ok(())

@@ -1319,3 +1319,30 @@ fn station_table_rejects_unavailable_or_retained_hardware_owners() -> Result<(),
     );
     Ok(())
 }
+
+#[test]
+fn stale_wtbl_owner_cannot_query_a_new_firmware_generation() -> Result<(), String> {
+    use wireless_mt7925::{board_policy::Digests, station::retirement::Layout, status::Station};
+    let station = Station {
+        epoch: EPOCH,
+        wlan: 1,
+        incarnation: NonZeroU64::MIN,
+    };
+    let layout = Layout::qualify(Digests::WYSE).ok_or("layout")?;
+    let wtbl = layout.wtbl(station).ok_or("station")?;
+    let epoch = Epoch {
+        generation: NonZeroU64::new(2).ok_or("generation")?,
+        ..EPOCH
+    };
+    let mut link = Mock::default();
+    let mut session = Session::new(epoch);
+    let mut scratch = vec![0; 1536];
+    let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+    assert_eq!(
+        wtbl.observe(&mut transport),
+        Err(Error::Session(session::Error::WrongEpoch))
+    );
+    assert!(transport.is_idle());
+    assert_eq!(link.writes.len(), 0);
+    Ok(())
+}

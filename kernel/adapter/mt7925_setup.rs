@@ -461,6 +461,7 @@ impl Context {
     /// peer's removal transaction, including the physical hardware table.
     /// This is only an autonomous cleanup
     /// observation; old host RX/TXS publication still needs its own fence.
+    #[inline(never)]
     pub(crate) fn observe_peer_removal<EV: Events, S: ReceiveSink, D, F>(
         &self,
         engine: &Engine<EV, S, D, F>,
