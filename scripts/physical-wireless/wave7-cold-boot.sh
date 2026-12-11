@@ -15,6 +15,7 @@ wave7-cold-boot.sh nand-stage CAMPAIGN WORKER LEASE PINS_RECEIPT FIT FLASH_ERASE
 wave7-cold-boot.sh nand-arm CAMPAIGN WORKER LEASE STAGE_RECEIPT NEW_RECEIPT
 wave7-cold-boot.sh nand-arm-verify CAMPAIGN WORKER LEASE STAGE_RECEIPT INTERRUPTED_ARM_RECEIPT NEW_RECEIPT
 wave7-cold-boot.sh nand-cleanup CAMPAIGN WORKER LEASE STAGE_RECEIPT RESTORATION_RECEIPT NEW_RECEIPT
+wave7-cold-boot.sh nand-release-check LEASE STAGE_RECEIPT RESTORATION_RECEIPT CLEANUP_RECEIPT
 wave7-cold-boot.sh prepare FIT VERIFIED_RAM_ROOT LINKED_ELF FLAT_KERNEL CONFIG RELEASE OPENWRT_REV WIRELESS_REV NEW_RECEIPT
 wave7-cold-boot.sh observe unexposed|running CAMPAIGN WORKER LEASE PINS_RECEIPT STOCK_RECEIPT START_OR_none NEW_RECEIPT
 wave7-cold-boot.sh start CAMPAIGN WORKER LEASE PINS_RECEIPT STOCK_RECEIPT UNEXPOSED_RECEIPT EXTERNAL_POWER_EVIDENCE OBSERVATION_SECONDS NEW_RECEIPT
@@ -37,7 +38,9 @@ is never a cancellation or permission to retry. Diagnose collects
 read-only same-boot evidence independently of the start receipt. NAND
 operations require an existing issue-owned hold and the exact previously
 qualified unused acerdata partition. Stage and arm are separate; neither
-reboots. Cleanup requires the exact cold stock restoration.
+reboots. Cleanup requires the exact cold stock restoration. The offline
+release check verifies the entire sealed chain against the active hold;
+it does not clear the hold or attest current SSH trust.
 HELP
     exit 2
 }
@@ -672,6 +675,14 @@ nand_operation_result() {
     [[ ${#hashes[@]} == 2 && ${hashes[1]} == "$after" ]] ||
         die 'unexpected NAND post-operation identity'
     observed=${hashes[0]}
+    # Both hash records must bracket the one actual mutation marker;
+    # the final completion must follow the post-operation readback.
+    awk '
+        /^partition_sha256=/ {hashes++; if (hashes==1) pre=NR; if (hashes==2) post=NR}
+        $0=="NAND_MUTATION_BEGIN" {mutation=NR}
+        $0=="NAND_OPERATION_PASS" {done=NR}
+        END {exit !(pre && pre<mutation && mutation<post && post<done)}' "$receipt/operation.stdout" ||
+        die 'NAND operation evidence is out of order'
     if [[ $action == cleanup ]]; then
         state=$(field "$receipt/operation.stdout" cleanup_state) || die 'cleanup state missing'
         case "$state" in
@@ -709,7 +720,8 @@ nand_admission_inputs() {
        $(cat "$stage/original-env/boot-id.after") == "$boot" ]] || die 'original boot identity changed'
     grep '^stock_' "$stage/stock/stock.txt" | cmp -s - "$stage/stock/stock-identity.txt" ||
         die 'original stock identity mismatch'
-    "$here/wave7-bootenv.sh" verify restored "$stage/original-env/appsblenv.bin" "$stage/original-env/fw_printenv.txt" "$plan" >/dev/null
+    "$here/wave7-bootenv.sh" verify restored "$stage/original-env/appsblenv.bin" "$stage/original-env/fw_printenv.txt" "$plan" >/dev/null ||
+        die 'original environment plan differs'
     cmp -s "$stage/original-env/appsblenv.bin" "$plan/original.bin" || die 'original raw environment differs'
     (cd "$plan"; sha256sum -c --status stage.sha256) || die 'staging plan seal mismatch'
     [[ $(field "$metadata" partition) == acerdata &&
@@ -933,11 +945,8 @@ nand_arm_verify() (
     printf 'nand-arm-verified\n' >"$out/status"
     printf 'WAVE7 EXACT INTERRUPTED NAND ARM READBACK: %s (operator cold cycle required)\n' "$out"
 )
-nand_cleanup() (
-    [[ $# == 6 ]] || usage
-    local campaign=$1 worker=$2 lease=$3 stage=$4 restored=$5 out=$6 hold boot erase="$4/flash-erase"
-    lease_check "$worker" "$lease"
-    hold=$(hold_check "$lease") || die 'persistent recovery hold missing'
+nand_cleanup_inputs() {
+    local stage=$1 restored=$2 hold=$3 diagnostic_boot
     nand_recovery_inputs "$stage" "$hold"
     [[ $(cat "$restored/status") == diagnostic-restored ]] ||
         die 'exact cold stock restoration required'
@@ -946,7 +955,64 @@ nand_cleanup() (
     [[ $(cat "$restored/hold.json") == "$hold" &&
        $(cat "$restored/original-stock.sha256") == "$(digest "$stage/stock/stock.txt")" ]] ||
         die 'restoration is not from original stage'
-    restore_result "$stage/stock" "$(cat "$restored/diagnostic-boot.txt")" "$restored"
+    diagnostic_boot=$(cat "$restored/diagnostic-boot.txt")
+    [[ $diagnostic_boot == none ]] || boot_value "$diagnostic_boot" ||
+        die 'invalid original diagnostic boot'
+    restore_result "$stage/stock" "$diagnostic_boot" "$restored" ||
+        die 'invalid cold stock restoration'
+}
+nand_cleanup_seal() (
+    cd "$1"
+    sha256sum admission.sha256 stage-operation.sha256 stage-status restoration.sha256 \
+        flash-erase.sha256 lease.txt hold.json harness-revision restored-env/capture.sha256 operation.sha256
+)
+# Revalidate the nested evidence, not just the hashes of its manifests.
+# This is an offline check of an already observed restoration, not a
+# substitute for the original physical witness or live SSH trust check.
+nand_cleanup_result() {
+    local stage=$1 restored=$2 cleanup=$3 hold=$4 boot metadata env="$3/restored-env"
+    nand_cleanup_inputs "$stage" "$restored" "$hold"
+    receipt_sealed nand_cleanup_seal "$cleanup" cleanup.sha256 ||
+        die 'NAND cleanup receipt seal mismatch'
+    [[ $(cat "$cleanup/hold.json") == "$hold" &&
+       $(cat "$cleanup/admission.sha256") == "$(digest "$stage/admission.sha256")" &&
+       $(cat "$cleanup/stage-operation.sha256") == "$(digest "$stage/operation.stdout")" &&
+       $(cat "$cleanup/stage-status") == "$(cat "$stage/status")" &&
+       $(cat "$cleanup/restoration.sha256") == "$(digest "$restored/restoration.sha256")" &&
+       $(cat "$cleanup/flash-erase.sha256") == "$(digest "$stage/flash-erase")" ]] ||
+        die 'cleanup is not bound to original stage and cold restoration'
+    boot=$(field "$restored/stock/stock.txt" boot_id)
+    [[ $(cat "$env/status") == captured &&
+       $(cat "$env/boot-id.before") == "$boot" &&
+       $(cat "$env/boot-id.after") == "$boot" ]] ||
+        die 'cleanup environment not from restored boot'
+    (cd "$env"; sha256sum -c --status capture.sha256) ||
+        die 'cleanup environment capture changed'
+    "$here/wave7-bootenv.sh" verify restored "$env/appsblenv.bin" "$env/fw_printenv.txt" "$stage/nand-plan" >/dev/null ||
+        die 'cleanup environment differs from original plan'
+    cmp -s "$stage/original-env/appsblenv.bin" "$env/appsblenv.bin" ||
+        die 'original raw environment not restored'
+    receipt_sealed nand_operation_seal "$cleanup" operation.sha256 ||
+        die 'NAND cleanup operation seal mismatch'
+    metadata="$stage/nand-plan/stage.txt"
+    nand_operation_result "$cleanup" cleanup "$boot" "$(field "$metadata" staged_partition_sha256)" \
+        "$(field "$metadata" original_partition_sha256)" "$(field "$metadata" erased_tail_sha256)"
+}
+nand_release_check() (
+    [[ $# == 4 ]] || usage
+    local lease=$1 stage=$2 restored=$3 cleanup=$4 hold
+    hold=$(hold_check "$lease") || die 'persistent recovery hold missing'
+    [[ $(cat "$cleanup/status") == nand-restored ]] || die 'complete NAND restoration required'
+    nand_cleanup_result "$stage" "$restored" "$cleanup" "$hold"
+    [[ $(hold_check "$lease") == "$hold" ]] || die 'recovery hold changed'
+    printf 'WAVE7 SEALED NAND RESTORATION VERIFIED: %s (hold remains active)\n' "$cleanup"
+)
+nand_cleanup() (
+    [[ $# == 6 ]] || usage
+    local campaign=$1 worker=$2 lease=$3 stage=$4 restored=$5 out=$6 hold boot erase="$4/flash-erase"
+    lease_check "$worker" "$lease"
+    hold=$(hold_check "$lease") || die 'persistent recovery hold missing'
+    nand_cleanup_inputs "$stage" "$restored" "$hold"
     boot=$(field "$restored/stock/stock.txt" boot_id)
     # Exact target flash_erase binary used in physical qualification.
     # No substitute or whole-partition mtd erase is accepted.
@@ -972,7 +1038,9 @@ nand_cleanup() (
     nand_execute cleanup "$campaign" "$worker" "$lease" "$stage" "$boot" "$erase" "$out"
     nand_operation_result "$out" cleanup "$boot" "$(field "$stage/nand-plan/stage.txt" staged_partition_sha256)" "$(field "$stage/nand-plan/stage.txt" original_partition_sha256)" "$(field "$stage/nand-plan/stage.txt" erased_tail_sha256)"
     [[ $(hold_check "$lease") == "$hold" ]] || die 'recovery hold changed'
-    (cd "$out"; sha256sum admission.sha256 stage-operation.sha256 stage-status restoration.sha256 flash-erase.sha256 lease.txt hold.json harness-revision restored-env/capture.sha256 operation.sha256) >"$out/cleanup.sha256"
+    nand_cleanup_seal "$out" >"$out/cleanup.sha256"
+    nand_cleanup_result "$stage" "$restored" "$out" "$hold"
+    [[ $(hold_check "$lease") == "$hold" ]] || die 'recovery hold changed'
     printf 'nand-restored\n' >"$out/status"
     printf 'WAVE7 EXACT NAND RESTORATION: %s (hold remains active)\n' "$out"
 )
@@ -1125,6 +1193,13 @@ MOCK
     nand_operation_result "$tmp/nand-cleanup-result" cleanup "$boot" "$staged" "$erased" "$tail_hash"
     [[ $(field "$tmp/nand-cleanup-result/operation.stdout" cleanup_state) == partial &&
        $(digest "$root/dev/mtd26") == "$erased" ]] || die 'bounded partial cleanup failed'
+    cp "$tmp/nand-cleanup-result/operation.stdout" "$tmp/nand-cleanup-result/operation.good"
+    sed -i '/^NAND_OPERATION_PASS$/d' "$tmp/nand-cleanup-result/operation.stdout"
+    sed -i '1i NAND_OPERATION_PASS' "$tmp/nand-cleanup-result/operation.stdout"
+    if (nand_operation_result "$tmp/nand-cleanup-result" cleanup "$boot" "$staged" "$erased" "$tail_hash") >/dev/null 2>&1; then
+        die 'cleanup accepted completion before readback'
+    fi
+    mv "$tmp/nand-cleanup-result/operation.good" "$tmp/nand-cleanup-result/operation.stdout"
     printf '%s\n' 'WAVE7 NAND STAGE/ARM/CLEANUP FIXTURE PASS'
 )
 self_test() (
@@ -1642,6 +1717,7 @@ case "${1:-}" in
     nand-arm) shift; nand_arm "$@" ;;
     nand-arm-verify) shift; nand_arm_verify "$@" ;;
     nand-cleanup) shift; nand_cleanup "$@" ;;
+    nand-release-check) shift; nand_release_check "$@" ;;
     observe) shift; observe "$@" ;;
     start) shift; start "$@" ;;
     diagnose) shift; diagnose "$@" ;;

@@ -742,6 +742,27 @@ tail, changed environment, unqualified tool, or missing evidence
 leaves the hold intact. A corrected ECC bit is recorded rather than
 treated as a reason to repeat an erase; uncorrectable errors and bad
 blocks fail. The cleanup receipt does not itself clear the hold.
+Before releasing the hold, independently verify the full nested
+restoration chain against the active hold:
+
+```sh
+scripts/physical-wireless/wave7-cold-boot.sh nand-release-check \
+    "$LEASE" "$OUT/stage" "$OUT/restored" "$OUT/cleanup"
+```
+
+The check is offline: it verifies the stage admission and preimage,
+cold stock identity, original raw environment and its nested capture
+seal, exact restoration binding, the qualified erase tool, and the
+ordered NAND preimage/mutation/postimage/completion evidence with
+zero bad blocks and uncorrectable ECC errors. It neither contacts the
+board nor clears the hold. The original live cleanup also performs
+the same chain validation before emitting nand-restored. Restore
+the original stock SSH trust and verify it independently before the
+operator clears the hold. The actual second-trial cleanup receipt
+passed the new offline verifier; altered operation output, altered
+raw environment, a different restoration digest even with a recomputed
+outer seal, and uncorrectable ECC evidence even with recomputed seals
+were all rejected. No hardware was touched in these tests.
 
 All three operations have been exercised through the actual shell
 program against ordinary-file simulated NAND, including SSH command
