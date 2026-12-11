@@ -637,7 +637,7 @@ impl<P: Protocol> Controller<P> {
         self.prepare_mlo_command(|transport| transport.prepare_mlo_ready(permit))
     }
 
-    pub(super) fn mlo_ready(&self) -> core::result::Result<Option<wireless_ath12k::wmi_mlo_setup::Ready>, htc_ingress::Error> {
+    pub(super) fn mlo_ready(&self) -> core::result::Result<Option<wireless_ath12k::wmi_mlo_setup::Published>, htc_ingress::Error> {
         let mut ingress = self.shared.ingress.lock();
         self.admission()?;
         Ok(ingress.transport_mut()?.mlo_ready())

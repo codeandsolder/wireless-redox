@@ -990,7 +990,7 @@ pub struct Transport {
     radio_ready: Option<RadioReady>,
     htt_version: Option<HttVersion>,
     mlo_setup: Option<crate::wmi_mlo_setup::Receipt>,
-    mlo_ready: Option<crate::wmi_mlo_setup::Ready>,
+    mlo_ready: Option<crate::wmi_mlo_setup::Published>,
     recovery_setup: Option<htt::umac_recovery::Setup>,
     recovery_start: Option<htt::umac_recovery::Start>,
     dfs_offload: Option<ControlTicket>,
@@ -1415,7 +1415,7 @@ impl Transport {
 
     /// Retain the original READY CE publication, not hardware completion.
     #[must_use = "gate frontend and datapath publication on the complete group"]
-    pub const fn mlo_ready(&self) -> Option<crate::wmi_mlo_setup::Ready> {
+    pub const fn mlo_ready(&self) -> Option<crate::wmi_mlo_setup::Published> {
         if matches!(self.lane, Lane::Running) {
             self.mlo_ready
         } else {
@@ -3699,7 +3699,7 @@ impl Transport {
                 Lane::Running
             }
             Operation::MloReady(permit) => {
-                self.mlo_ready = Some(permit);
+                self.mlo_ready = Some(crate::wmi_mlo_setup::Published::new(permit, command.ticket));
                 Lane::Running
             }
             Operation::CalibrationVersion => {
@@ -4692,7 +4692,7 @@ impl Transport {
     ) -> Result<crate::wmi_mlo_setup::Receipt, Error> {
         let Lane::Awaiting(Command {
             operation: Operation::MloSetup(setup),
-            ..
+            ticket,
         }) = self.lane
         else {
             return Err(Error::ControlState);
@@ -4701,8 +4701,8 @@ impl Transport {
         if endpoint != ready.plan().endpoint() || setup.radio() != ready.radio() {
             return Err(Error::InvalidService);
         }
-        let receipt =
-            crate::wmi_mlo_setup::Receipt::accept(setup, payload).map_err(Error::MloSetup)?;
+        let receipt = crate::wmi_mlo_setup::Receipt::accept(setup, ticket, payload)
+            .map_err(Error::MloSetup)?;
         self.apply_credits(trailer)?;
         Ok(receipt)
     }

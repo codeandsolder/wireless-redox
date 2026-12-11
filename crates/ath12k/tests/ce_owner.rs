@@ -5472,3 +5472,213 @@ fn wmi_echo_receipt_requires_real_ce_publication_and_firmware_reply() -> Result<
     assert_eq!(transport.echo_state(ticket), State::Received(receipt));
     Ok(())
 }
+
+fn mlo_initialized(
+    boot: BootIdentity,
+    link: u16,
+    pdev: u16,
+) -> Result<(Transport, Endpoint), String> {
+    use wireless_ath12k::{
+        ce_hw::Chip,
+        htt::MetadataVersion,
+        wmi_init::{Decap, MemoryProfile},
+    };
+    let (mut transport, endpoint) = htc_transport(boot, HTC_PIPE.pipe)?;
+    for payload in wmi_fixture::discovery_events_with_pdev(link, pdev)? {
+        check(transport.receive(boot, 2, &wmi_fixture::htc_event(endpoint, &payload)?, None))?;
+    }
+    let plan = check(transport.wmi_plan(Chip::Qcn6432, MemoryProfile::Low256, Decap::NativeWifi))?
+        .ok_or("discovery")?;
+    let hardware = wmi_fixture::hardware(plan)?;
+    let mut link_slots = [wireless_ath12k::rx_link::State::Vacant; 2];
+    let idle = wmi_fixture::idle(&hardware, &mut link_slots)?;
+    let lookup = wmi_fixture::lookup(&hardware)?;
+    let cookies = programmed_cookies(&hardware)?;
+    let init = check(transport.prepare_init(&hardware, &idle, &lookup, &cookies))?;
+    check(transport.published(init.into_reservation(), None))?;
+    check(transport.receive(boot, 2, &wmi_fixture::ready(endpoint, 0)?, None))?;
+    let version = check(transport.prepare_htt_version(MetadataVersion::V2))?;
+    check(transport.published(version.into_reservation(), None))?;
+    check(transport.receive(boot, 5, &[0, 7, 3, 0], None))?;
+    Ok((transport, endpoint))
+}
+
+fn mlo_group(
+    a: &Transport,
+    b: &Transport,
+) -> Result<wireless_ath12k::wmi_mlo_setup::Group, String> {
+    use wireless_ath12k::{
+        platform_lifecycle::{Inventory, MAX_DEVICES},
+        wmi_mlo_setup::Group,
+    };
+    let a = a.radio_ready().ok_or("radio A")?;
+    let b = b.radio_ready().ok_or("radio B")?;
+    let mut boots = [None; MAX_DEVICES];
+    let mut links = [None; MAX_DEVICES];
+    boots[0] = Some(a.radio().boot);
+    boots[1] = Some(b.radio().boot);
+    links[0] = Some(a.plan().radio().hw_link());
+    links[1] = Some(b.plan().radio().hw_link());
+    let mut group = check(Group::new(&check(Inventory::new(&boots))?, 7, links))?;
+    check(group.observe(a.radio(), a.plan().radio().hw_link()))?;
+    assert!(group.command(a.radio().boot).is_err());
+    check(group.observe(b.radio(), b.plan().radio().hw_link()))?;
+    Ok(group)
+}
+
+const MLO_PEER_BOOT: BootIdentity = BootIdentity {
+    device: NonZeroU64::MIN.saturating_add(1),
+    generation: NonZeroU64::MIN,
+};
+
+fn mlo_setup_reply(endpoint: Endpoint, pdev: u32, status: u32) -> Result<Vec<u8>, String> {
+    let payload: Vec<u8> = [0x48002_u32, 0x03ca_000c, pdev, status, 137]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    wmi_fixture::htc_event(endpoint, &payload)
+}
+
+#[test]
+fn mlo_ready_requires_both_original_setup_replies_and_ce_publication() -> Result<(), String> {
+    use wireless_ath12k::wmi_mlo_setup::Phase;
+    let (mut a, endpoint_a) = mlo_initialized(PIPE.boot, 0, 42)?;
+    let (mut b, endpoint_b) = mlo_initialized(MLO_PEER_BOOT, 1, 21)?;
+    let mut group = mlo_group(&a, &b)?;
+    let setup_a = check(group.command(PIPE.boot))?;
+    let setup_b = check(group.command(MLO_PEER_BOOT))?;
+    assert_eq!(group.phase(), Phase::Setup);
+    assert!(group.ready(PIPE.boot).is_err());
+    assert!(a.prepare_mlo_setup(setup_b).is_err());
+    let frame = check(a.prepare_mlo_setup(setup_a))?;
+    // Installed stock encoder: 8-byte fixed TLV + partner hardware-link array.
+    assert_eq!(
+        &frame.bytes()[8..],
+        &[
+            2, 128, 4, 0, 8, 0, 201, 3, 7, 0, 0, 0, 42, 0, 0, 0, 4, 0, 16, 0, 1, 0, 0, 0
+        ]
+    );
+    check(a.cancel(frame.into_reservation(), None))?;
+    let frame = check(a.prepare_mlo_setup(setup_a))?;
+    let backend = Backend::default();
+    let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+    let initialized = initialize(HTC_PIPE)?.tx.ok_or("source")?;
+    let mut tx = check(Tx::new(&mut Some((
+        initialized,
+        backend.clone(),
+        &mut slots,
+    ))))?;
+    let mut pending = [Some(ce_owner::HtcSend {
+        buffer: buffer(1, check(u16::try_from(frame.bytes().len()))?)?.ok_or("buffer")?,
+        reservation: frame.into_reservation(),
+    })];
+    backend.fail(true);
+    assert_eq!(
+        tx.submit_htc(HTC_PIPE, &mut a, &mut pending, None),
+        Err(IoError::Io("write"))
+    );
+    assert_eq!(a.mlo_setup(), None);
+    backend.fail(false);
+    assert_eq!(
+        check(tx.submit_htc(HTC_PIPE, &mut a, &mut pending, None))?,
+        1
+    );
+    let response = mlo_setup_reply(endpoint_a, 42, 0)?;
+    assert_eq!(
+        a.receive(STALE.boot, 2, &response, None),
+        Err(transport::Error::WrongBoot)
+    );
+    check(a.receive(PIPE.boot, 2, &response, None))?;
+    let receipt = a.mlo_setup().ok_or("setup A")?;
+    assert_eq!(receipt.max_ml_peer_ids(), 137);
+    check(group.complete_setup(receipt))?;
+    assert!(group.complete_setup(receipt).is_err());
+    assert!(group.ready(PIPE.boot).is_err());
+
+    let frame = check(b.prepare_mlo_setup(setup_b))?;
+    assert_eq!(
+        &frame.bytes()[8..],
+        &[
+            2, 128, 4, 0, 8, 0, 201, 3, 7, 0, 0, 0, 21, 0, 0, 0, 4, 0, 16, 0, 0, 0, 0, 0
+        ]
+    );
+    check(b.published(frame.into_reservation(), None))?;
+    check(b.receive(MLO_PEER_BOOT, 2, &mlo_setup_reply(endpoint_b, 21, 0)?, None))?;
+    check(group.complete_setup(b.mlo_setup().ok_or("setup B")?))?;
+    assert_eq!(group.phase(), Phase::Ready);
+    let permit = check(group.ready(PIPE.boot))?;
+    assert!(b.prepare_mlo_ready(permit).is_err());
+    let ready = check(a.prepare_mlo_ready(permit))?;
+    assert_eq!(
+        &ready.bytes()[8..],
+        &[3, 128, 4, 0, 4, 0, 203, 3, 42, 0, 0, 0]
+    );
+    check(a.cancel(ready.into_reservation(), None))?;
+    assert_eq!(a.mlo_ready(), None);
+    let ready = check(a.prepare_mlo_ready(permit))?;
+    let mut pending = [Some(ce_owner::HtcSend {
+        buffer: buffer(2, check(u16::try_from(ready.bytes().len()))?)?.ok_or("buffer")?,
+        reservation: ready.into_reservation(),
+    })];
+    backend.fail(true);
+    assert_eq!(
+        tx.submit_htc(HTC_PIPE, &mut a, &mut pending, None),
+        Err(IoError::Io("write"))
+    );
+    assert_eq!(a.mlo_ready(), None);
+    assert_eq!(group.phase(), Phase::Ready);
+    backend.fail(false);
+    assert_eq!(
+        check(tx.submit_htc(HTC_PIPE, &mut a, &mut pending, None))?,
+        1
+    );
+    let published = a.mlo_ready().ok_or("READY A")?;
+    check(group.published(published))?;
+    assert!(group.published(published).is_err());
+    assert!(a.prepare_mlo_ready(permit).is_err());
+    assert_eq!(group.phase(), Phase::Ready);
+    let ready = check(b.prepare_mlo_ready(check(group.ready(MLO_PEER_BOOT))?))?;
+    check(b.published(ready.into_reservation(), None))?;
+    check(group.published(b.mlo_ready().ok_or("READY B")?))?;
+    assert_eq!(group.phase(), Phase::Published);
+    Ok(())
+}
+
+#[test]
+fn mlo_setup_rejects_unsolicited_rejected_wrong_pdev_and_late_receipts() -> Result<(), String> {
+    use wireless_ath12k::wmi_mlo_setup;
+    for (mode, expected) in [
+        (0, transport::Error::ControlState),
+        (1, transport::Error::MloSetup(wmi_mlo_setup::Error::Foreign)),
+        (
+            2,
+            transport::Error::MloSetup(wmi_mlo_setup::Error::Rejected(9)),
+        ),
+        (3, transport::Error::MloSetup(wmi_mlo_setup::Error::Wire)),
+        (4, transport::Error::ControlState),
+    ] {
+        let (mut a, endpoint) = mlo_initialized(PIPE.boot, 0, 42)?;
+        let (b, _) = mlo_initialized(MLO_PEER_BOOT, 1, 21)?;
+        let group = mlo_group(&a, &b)?;
+        let frame = check(a.prepare_mlo_setup(check(group.command(PIPE.boot))?))?;
+        let ticket = frame.ticket();
+        if mode != 0 {
+            check(a.published(frame.into_reservation(), None))?;
+        }
+        if mode == 4 {
+            check(a.timeout(ticket))?;
+        }
+        let mut reply = mlo_setup_reply(
+            endpoint,
+            if mode == 1 { 21 } else { 42 },
+            if mode == 2 { 9 } else { 0 },
+        )?;
+        if mode == 3 {
+            reply[14] = 0xff;
+        }
+        assert_eq!(a.receive(PIPE.boot, 2, &reply, None), Err(expected));
+        assert_eq!(a.mlo_setup(), None);
+        assert!(group.ready(PIPE.boot).is_err());
+    }
+    Ok(())
+}

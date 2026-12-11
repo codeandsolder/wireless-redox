@@ -5,7 +5,7 @@
 //! successful setup replies and the already programmed shared cookie tables.
 use crate::{
     platform_lifecycle::{Inventory, MAX_DEVICES},
-    transport::{BootIdentity, Radio},
+    transport::{BootIdentity, ControlTicket, Radio},
     wmi::{Header, Message, MessageId, Tag},
 };
 
@@ -50,7 +50,7 @@ impl Setup {
             0x03c9_0008,
             u32::from(self.group),
             self.radio.firmware_pdev,
-            0x0010_0000 | u32::from(self.count) * 4,
+            0x0010_0000 | (u32::from(self.count) * 4),
         ]);
         for (word, partner) in words[5..].iter_mut().zip(self.partners) {
             *word = u32::from(partner);
@@ -66,11 +66,16 @@ impl Setup {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Receipt {
     setup: Setup,
+    ticket: ControlTicket,
     max_ml_peer_ids: u32,
 }
 
 impl Receipt {
-    pub(crate) fn accept(setup: Setup, payload: &[u8]) -> Result<Self, Error> {
+    pub(crate) fn accept(
+        setup: Setup,
+        ticket: ControlTicket,
+        payload: &[u8],
+    ) -> Result<Self, Error> {
         let message = Message::parse(payload).map_err(|_| Error::Wire)?;
         if message.header.id != MessageId::MLO_SETUP_COMPLETE {
             return Err(Error::Wire);
@@ -92,6 +97,7 @@ impl Receipt {
         }
         Ok(Self {
             setup,
+            ticket,
             max_ml_peer_ids,
         })
     }
@@ -128,6 +134,20 @@ impl Ready {
         output[4..8].copy_from_slice(&0x03cb_0004_u32.to_le_bytes());
         output[8..].copy_from_slice(&self.0.setup.radio.firmware_pdev.to_le_bytes());
         output
+    }
+}
+
+/// A READY command committed by the original CE publication path.
+/// A group permit alone cannot construct this receipt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Published {
+    permit: Ready,
+    ticket: ControlTicket,
+}
+
+impl Published {
+    pub(crate) const fn new(permit: Ready, ticket: ControlTicket) -> Self {
+        Self { permit, ticket }
     }
 }
 
@@ -288,9 +308,13 @@ impl Group {
     /// Record the original CE publication of READY.
     /// # Errors
     /// Foreign or premature publication.
-    pub fn published(&mut self, permit: Ready) -> Result<(), Error> {
+    pub fn published(&mut self, publication: Published) -> Result<(), Error> {
+        let permit = publication.permit;
         let boot = permit.0.setup.radio.boot;
-        if self.ready(boot)? != permit {
+        if self.ready(boot)? != permit
+            || publication.ticket.boot() != boot
+            || publication.ticket.sequence() <= permit.0.ticket.sequence()
+        {
             return Err(Error::Foreign);
         }
         let index = self.index(boot)?;
