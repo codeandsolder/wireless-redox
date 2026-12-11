@@ -1660,3 +1660,24 @@ d61470af4a245f7ac0bf6d83cc421a4e97c02bc84a51531d48617609d90a7a28.
 07e5715e fixes two newly exposed const/unit-pattern lints without
 changing the runtime sequence. Logs: build/wr-wave7-compose-20261210-1958
 reo-owner-*, all-rings-*, final-*. No physical hardware lease this turn.
+
+### 2026-12-11 recovery on published PPDU/UL-OFDMA owners
+
+Recovered expired 28012db1 and integrated the original CE interrupt
+gate and boot-advertisement replay/timeout diagnostic branch 4616bf3b.
+Retained the ordered deferred receive owner, published PPDU
+subscription state, and independent UL-OFDMA telemetry routing.
+Hosted scope: 256 passed in 14 binaries on 535aee1c. Native target
+compilation caught four boxed HIF recovery borrow mismatches and the
+new discovery event cases; f9509fb8 fixes these in the original paths.
+Optional PPDU and rejected UL-OFDMA reports do not establish an owned
+runtime occurrence; unexpected correlated UL-OFDMA remains a halt
+condition. 333f6006 corrects the strict attribute and convention lints.
+
+The original admitted third coldboot FIT is unchanged. The retained
+0713 kernel ABI does not export the loaded-image measurement provider
+required by optional PMLO integration; no synthetic provider is added.
+Production module registration still requires a genuine #354 backend.
+A future separate cold-only powered REO diagnostic must use the exact
+joined pair and retained original cursor parked at HaltPoweredDma,
+without advancing to StopFirmware or deriving a Quiesced receipt.
