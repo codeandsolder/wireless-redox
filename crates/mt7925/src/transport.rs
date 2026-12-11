@@ -315,6 +315,11 @@ impl<'a, L: Link> SessionTransport<'a, L> {
         payload: &[u8],
         publish: impl FnOnce(&mut L, RingKind, &[u8], &[u8]) -> Result<(), Publication<L::Error>>,
     ) -> Result<Ticket, Error<L::Error>> {
+        if let Reply::RegisterRead(read) = reply
+            && payload != read.request()
+        {
+            return Err(Error::InvalidCommand);
+        }
         let mut header = [0; mcu::LEGACY_HEADER_LEN];
         let ticket = self
             .session
@@ -360,6 +365,23 @@ impl<'a, L: Link> SessionTransport<'a, L> {
         payload: &[u8],
     ) -> Result<Response<'_>, Error<L::Error>> {
         self.transact_using(command, reply, payload, L::publish)
+    }
+
+    /// Read a register through firmware, matching the address on the MCU ring
+    /// before releasing the transaction reservation.
+    ///
+    /// # Errors
+    /// Publication, timeout, response validation or transport failure.
+    pub fn read_register(&mut self, read: mcu::RegisterRead) -> Result<u32, Error<L::Error>> {
+        let response = self.transact(
+            mcu::RegisterRead::COMMAND,
+            Reply::RegisterRead(read),
+            &read.request(),
+        )?;
+        let Response::Data(payload) = response else {
+            return Err(Error::Wire(mcu::Error::WrongCommand));
+        };
+        read.decode(payload).map_err(Error::Wire)
     }
 
     /// Stage the command, execute its actual producer update under the

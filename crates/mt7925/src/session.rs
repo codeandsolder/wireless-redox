@@ -47,12 +47,15 @@ pub enum Reply {
     UnifiedResult,
     /// Unified command result on the ordered MCU receive stream.
     UnifiedMcuResult,
+    /// Address-bound register query on the ordered MCU receive stream.
+    RegisterRead(mcu::RegisterRead),
 }
 
 impl Reply {
     pub(crate) const fn event_id(self) -> Option<u8> {
         match self {
             Self::Event(id) => Some(id),
+            Self::RegisterRead(_) => Some(mcu::RegisterRead::EVENT),
             Self::UnifiedResult | Self::UnifiedMcuResult => Some(1),
             _ => None,
         }
@@ -65,6 +68,13 @@ impl Reply {
         packet: &[u8],
     ) -> Result<Response<'_>, mcu::Error> {
         let response = command.response(sequence, packet)?;
+        if let Self::RegisterRead(read) = self {
+            let Response::Data(payload) = response else {
+                return Err(mcu::Error::WrongCommand);
+            };
+            read.decode(payload)?;
+            return Ok(response);
+        }
         if !matches!(self, Self::UnifiedResult | Self::UnifiedMcuResult) {
             return Ok(response);
         }
@@ -234,6 +244,12 @@ impl Session {
         {
             return Err(Error::ReplyPolicy);
         }
+        if matches!(reply, Reply::RegisterRead(_))
+            && (command != mcu::RegisterRead::COMMAND
+                || payload_len != mcu::RegisterRead::REQUEST_LEN)
+        {
+            return Err(Error::ReplyPolicy);
+        }
         let serial = self.serial.checked_add(1).ok_or(Error::Exhausted)?;
         command
             .encode_header(self.next, payload_len, header)
@@ -261,9 +277,11 @@ impl Session {
         let pending = self.prepared(ticket)?;
         self.state = match pending.reply {
             Reply::None => State::Idle,
-            Reply::Expected | Reply::Event(_) | Reply::UnifiedResult | Reply::UnifiedMcuResult => {
-                State::Waiting(pending)
-            }
+            Reply::Expected
+            | Reply::Event(_)
+            | Reply::UnifiedResult
+            | Reply::UnifiedMcuResult
+            | Reply::RegisterRead(_) => State::Waiting(pending),
         };
         Ok(())
     }
@@ -362,7 +380,11 @@ impl Session {
             .decode(pending.command, pending.ticket.sequence, packet)
         {
             Ok(response) => {
-                if pending.reply == Reply::UnifiedMcuResult && ring != RingKind::RxMcu {
+                if matches!(
+                    pending.reply,
+                    Reply::UnifiedMcuResult | Reply::RegisterRead(_)
+                ) && ring != RingKind::RxMcu
+                {
                     return Err(Error::WrongRing);
                 }
                 self.state = State::Idle;
