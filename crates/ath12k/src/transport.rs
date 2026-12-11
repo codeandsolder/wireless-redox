@@ -4312,7 +4312,7 @@ impl Transport {
     // Validate every original dependency and credit before changing any
     // owner. Direct cancellation/publication returns the original token
     // on failure, just as the batch CE validation path does.
-    fn exclusive_command_active(&self) -> bool {
+    const fn exclusive_command_active(&self) -> bool {
         self.ppe_route_armed.is_some()
             || self.peer_priority_armed.is_some()
             || self.smps_armed.is_some()
