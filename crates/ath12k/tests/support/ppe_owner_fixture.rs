@@ -35,12 +35,24 @@ pub const OLD: BootIdentity = BootIdentity {
     ..BOOT
 };
 
+/// Convert the real operation result into a test diagnostic.
+///
+/// # Errors
+/// The original error, formatted for the test runner.
 pub fn check<T, E: Debug>(result: Result<T, E>) -> Result<T, String> {
     result.map_err(|error| format!("{error:?}"))
 }
+/// Construct one checked fixture DMA mapping.
+///
+/// # Errors
+/// Unrepresentable address or extent.
 pub fn region(address: u64, bytes: u32) -> Result<DmaRegion, String> {
     check(DmaRegion::new(address, bytes))
 }
+/// Construct disjoint WLAN and EDMA ring views for the original node.
+///
+/// # Errors
+/// Invalid ring geometry or overlapping DMA extents.
 pub fn rings() -> Result<Rings, String> {
     let reo = region(0x1000, 256)?;
     let tcl = region(0x2000, 128)?;
@@ -308,6 +320,10 @@ pub type PortSlots = Vec<PortSlot>;
 pub type TestOwner = Owner<Fake, Packet, TxSlots, PortSlots>;
 pub type Fixture = (TestOwner, Rc<RefCell<Trace>>);
 
+/// Construct the dedicated original TX conversion range.
+///
+/// # Errors
+/// Invalid conversion layout.
 pub fn binding() -> Result<TxBinding, String> {
     Ok(TxBinding {
         layout: check(Layout::new(7, NonZeroU16::MIN, NonZeroU16::MIN))?,
@@ -315,6 +331,10 @@ pub fn binding() -> Result<TxBinding, String> {
     })
 }
 
+/// Create the original empty dedicated TX pool for the fixture group.
+///
+/// # Errors
+/// Invalid group, cookie layout or storage.
 pub fn pool(binding: TxBinding) -> Result<TxPool<Packet, TxSlots>, String> {
     let mut storage = Some(
         (0..binding.layout.slots_per_pool())
@@ -330,10 +350,19 @@ pub fn pool(binding: TxBinding) -> Result<TxPool<Packet, TxSlots>, String> {
     ))
 }
 
+/// Allocate all vacant local VP slots.
+#[must_use = "retain the complete original VP storage"]
 pub fn ports() -> PortSlots {
     (0..VP_COUNT).map(|_| PortSlot::vacant()).collect()
 }
 
+/// Construct a complete private owner and its observable backend.
+///
+/// # Errors
+/// Invalid original mapping, cookie range or VP storage.
+///
+/// # Panics
+/// If a foreign boot is accepted or the original inputs are not transferred.
 pub fn fixture(instance: NonZeroU64) -> Result<Fixture, String> {
     let trace = Rc::new(RefCell::new(Trace::default()));
     let binding = binding()?;
@@ -359,12 +388,20 @@ pub fn fixture(instance: NonZeroU64) -> Result<Fixture, String> {
     Ok((owner, trace))
 }
 
+/// Register and start the original fixture owner.
+///
+/// # Errors
+/// Invalid group or backend registration/activation failure.
 pub fn activate(owner: &mut TestOwner) -> Result<(), OperationError<Fault>> {
     let group = rx_group(BOOT, 0x20000).map_err(|_| OperationError::Local(Error::Geometry))?;
     owner.register(&group)?;
     owner.start(&mut ())
 }
 
+/// Create one original packet owner with the checked common DMA window.
+///
+/// # Errors
+/// Invalid address, extent or packet length.
 pub fn buffer(address: u64, packet: Packet) -> Result<TxBuffer<Packet>, String> {
     let mapped = region(address, 512)?;
     Ok(TxBuffer {
@@ -383,6 +420,10 @@ pub const PARTNER: BootIdentity = BootIdentity {
     generation: NonZeroU64::MIN,
 };
 
+/// Build the original sparse WLAN conversion inventory for both radios.
+///
+/// # Errors
+/// Invalid mapping extent, conversion layout or group inventory.
 pub fn rx_group(local: BootIdentity, partner_base: u64) -> Result<RxGroup, String> {
     use wireless_ath12k::rx_route::Device;
     let stride = NonZeroU32::new(8).ok_or("stride")?;
