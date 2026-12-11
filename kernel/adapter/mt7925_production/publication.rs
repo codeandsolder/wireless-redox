@@ -203,6 +203,22 @@ where
         Ok(())
     }
 
+    /// Release every original interface after the PCI fence but before the
+    /// cache is removed. This includes retained connection BSS references.
+    pub(crate) fn release_interfaces(&mut self, retired: &DeviceRetirement<'_, P>) -> Result {
+        if !self.closed || !retired.matches(&self.port) {
+            return Err(EBUSY);
+        }
+        if self.published {
+            self.service
+                .as_ref()
+                .ok_or(ENODEV)?
+                .release_interfaces(retired)
+                .map_err(|error| Error::from_errno(error.linux()))?;
+        }
+        Ok(())
+    }
+
     /// # Safety
     /// All original native, RX/terminal, management and dependent shared
     /// producers have joined. The proof originates from this exact PCI
@@ -217,13 +233,6 @@ where
         }
         if !self.closed || !retired.matches(&self.port) {
             return Err(EBUSY);
-        }
-        if self.published {
-            self.service
-                .as_ref()
-                .ok_or(ENODEV)?
-                .release_interfaces(retired)
-                .map_err(|error| Error::from_errno(error.linux()))?;
         }
         self.core
             .inspect_retained(self.id(), |frontend, _| {

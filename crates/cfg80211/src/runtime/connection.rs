@@ -1146,6 +1146,42 @@ impl<B: AsRef<[u8]>> Connection<B> {
         owners::socket_closed(native, &mut self.binding, socket, now)
     }
 
+    /// Release the original connection's cache hold when the entire
+    /// physical wiphy has retired and its native station is being destroyed.
+    /// No MLME transition or replacement preparation is emitted for a dead
+    /// device. The caller must join every original producer before calling
+    /// and must destroy the original station rather than reuse it.
+    ///
+    /// # Errors
+    /// Wiphy is not closing, or the cache does not own the original hold.
+    /// On failure the original connection and buffers remain retained.
+    pub fn release_after_device<
+        T: AsRef<[u8]>,
+        S: AsRef<[bss::Slot<T>]> + AsMut<[bss::Slot<T>]>,
+    >(
+        slot: &mut Option<Self>,
+        registry: &Registry<'_, impl ProfileSource>,
+        cache: &mut bss::Cache<T, S>,
+    ) -> Result<Released<B>> {
+        let owner = slot.as_ref().ok_or(Error::STALE)?;
+        if !registry.wiphy_closing(owner.binding.activation().interface().wiphy()) {
+            return Err(Error::BUSY);
+        }
+        let mut owner = slot.take().ok_or(Error::STALE)?;
+        match cache.release(owner.bss) {
+            Ok(()) => Ok(Released {
+                effect: Effect::NONE,
+                primary: owner.primary,
+                association: owner.association,
+            }),
+            Err((error, bss)) => {
+                owner.bss = bss;
+                *slot = Some(owner);
+                Err(error)
+            }
+        }
+    }
+
     /// Acknowledge actual complete owner retirement.
     ///
     /// Caller must already have joined all original physical, scheduler,
