@@ -937,3 +937,11 @@ physical acceptance of that combined direct-switch path. Neither
 issue is a prerequisite for baseline native Wi-Fi operation (#311).
 The PPE resource and command ownership implementation can be validated
 and published independently without advertising hardware offload.
+
+Reconciliation with published SMPS at 85194450ead03f1550c0eb66fcd115cb84113705
+retains both armed scopes in the direct publication guard and both
+exact CE submission checks. The production ARM64 build at that code
+revision passes the combined 3088-frame audit: 1431 adapter (2032 B),
+904 ath12k (1952 B), 232 cfg80211 (1456 B), 452 mac80211 (1744 B),
+69 ieee80211 (544 B). The object digests were verified before removing
+342 MB of regenerable scratch; the evidence files remain.
