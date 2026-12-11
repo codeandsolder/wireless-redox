@@ -318,6 +318,47 @@ fn ppe_route_ast_revision_and_closure_invalidate_pending_enable() -> Result<(), 
 }
 
 #[test]
+fn ppe_route_scope_rejects_unrelated_direct_retirement() -> Result<(), String> {
+    with_peer_registry(|peers| {
+        let (mut transport, endpoint, vif, link) = associated(peers)?;
+        let (owner, trace, port) = owner(vif)?;
+        let permit = check(owner.route_port(port))?;
+        let initial = transport.available(endpoint);
+        let frame = check(transport.prepare_ppe_route(permit, peers, link, ENABLE))?;
+        let ticket = frame.ticket();
+        let extra = htc_send(&mut transport, endpoint, 2, 12)?.ok_or("ordinary command")?;
+        let before = (transport.available(endpoint), transport.reserved(endpoint));
+        let reservation =
+            check(
+                transport.publish_ppe_route(permit, peers, ticket, |transport, peers| {
+                    let rejected = transport
+                        .published(extra.reservation, Some(peers))
+                        .err()
+                        .ok_or("unrelated direct publish")?;
+                    assert_eq!(rejected.reason, transport::Error::InvalidReservation);
+                    let rejected = transport
+                        .cancel(rejected.reservation, Some(peers))
+                        .err()
+                        .ok_or("unrelated direct cancel")?;
+                    assert_eq!(rejected.reason, transport::Error::InvalidReservation);
+                    Ok::<_, String>(rejected.reservation)
+                }),
+            )??;
+        assert_eq!(
+            (transport.available(endpoint), transport.reserved(endpoint)),
+            before
+        );
+        assert_eq!(extra.buffer.into_owner(), 2);
+        // Both original reservations remain cancellable after leaving the scope.
+        check(transport.cancel(reservation, Some(peers)))?;
+        check(transport.cancel(frame.into_reservation(), Some(peers)))?;
+        assert_eq!(transport.available(endpoint), initial);
+        assert_eq!(transport.reserved(endpoint), 0);
+        retire(owner, &trace)
+    })
+}
+
+#[test]
 fn ppe_route_scope_rejects_mixed_and_foreign_commands_and_reuse() -> Result<(), String> {
     with_peer_registry(|peers| {
         let (mut transport, endpoint, vif, link) = associated(peers)?;
@@ -367,34 +408,6 @@ fn ppe_route_scope_rejects_mixed_and_foreign_commands_and_reuse() -> Result<(), 
         );
         assert!(pending.iter().all(Option::is_some));
         assert_eq!(transport.reserved(endpoint), 2);
-        let before = (transport.available(endpoint), transport.reserved(endpoint));
-        // Even direct retirement of a separate, valid reservation must
-        // not bypass the exclusive CE publication scope.
-        let extra = pending[1].take().ok_or("ordinary command")?;
-        let reservation =
-            check(
-                transport.publish_ppe_route(permit, peers, ticket, |transport, peers| {
-                    let rejected = transport
-                        .published(extra.reservation, Some(peers))
-                        .err()
-                        .ok_or("unrelated direct publish")?;
-                    assert_eq!(rejected.reason, transport::Error::InvalidReservation);
-                    let rejected = transport
-                        .cancel(rejected.reservation, Some(peers))
-                        .err()
-                        .ok_or("unrelated direct cancel")?;
-                    assert_eq!(rejected.reason, transport::Error::InvalidReservation);
-                    Ok::<_, String>(rejected.reservation)
-                }),
-            )??;
-        pending[1] = Some(ce_owner::HtcSend {
-            buffer: extra.buffer,
-            reservation,
-        });
-        assert_eq!(
-            (transport.available(endpoint), transport.reserved(endpoint)),
-            before
-        );
         // Detach and reuse the numeric slot; no stale enable may follow it.
         check(owner.detach(&mut (), port))?;
         trace.borrow_mut().drained = true;
