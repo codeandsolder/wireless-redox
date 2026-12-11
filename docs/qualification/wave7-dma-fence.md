@@ -3317,3 +3317,13 @@ separate #272 admission/lease. No changes to the fourth monitor FIT.
 
 Receipts: worker-build/wr-wave7-reconcile-20261211-0201/powered-*
 on Asus. #354 handoff comment 7607698759.
+
+### 2026-12-11 — exact powered diagnostic receipt transport
+
+The combined printk array exceeded the actual record cap. The separate
+integration/wave7-powered-receipt-20261211 branch implements bounded
+per-member logs and a read-only boot-bound raw kmsg collector/verifier.
+Actual native 9f306ef5 and original-ring test 3f7aae4e passed. See
+[powered diagnostic receipt contract](wave7-powered-reo-receipt.md)
+for exact code revisions, commands, results and the remaining physical
+image prerequisites. No changes to the current baseline.
