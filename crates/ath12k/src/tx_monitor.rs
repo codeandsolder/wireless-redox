@@ -5,6 +5,9 @@
 //! normal TX completion. These codecs neither publish a ring nor authorize
 //! RF operation. Power values are digital reports, not calibrated EIRP.
 
+/// Original DMA buffer ownership and retirement.
+pub mod owner;
+
 use crate::htt::{Direction, RingId, Route};
 use core::num::NonZeroU16;
 
