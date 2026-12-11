@@ -1689,3 +1689,51 @@ and libkernel.rmeta digests remain unchanged. All 2998 frames fit
 452 max 1744, cfg80211 257 max 1456, ieee80211 71 max 544.
 Module SHA256 0a9637a1a2ffe30e6a455bd55da720f118e5efb7d5836eaa6004c273c8699f89.
 This is a separate build, not a new FIT admission or hardware result.
+
+### 2026-12-11 03:12 Warsaw — third trial RX monitor diagnosis
+
+Exact third driver d51cc1e6 and FIT c92e5d8a booted both native
+PHYs and all three remoteprocs (root and two UserPDs). One original
+DP IRQ on GIC-0 516, device 1 group 8, followed by
+Service(Worker {work:RxMonitor,reason:EIO}), Gate(None) and retained
+coldboot epoch. The sealed evidence does not distinguish the original
+ring, descriptor, status-stream or refill error. Stock restored and
+hold released in #404. See #355 comment 7606621063 and #404 comment
+7607082080; original diagnostic receipt under coordinator-20261205/
+admissions/wave7-coldboot-physical-trial-20261211-0223/start/diagnostic.
+
+Pinned reference: Acer acer-wave7-openwrt-current/dl/backports-7.2.tar.zst
+SHA256 6ec76a4cb0988b5382b2fc5053610a56ada90b8ef6a5a4f2807cd433badb9454.
+The wifi7 HAL uses monitor destination ring ID 184, source ID 168,
+ordinary refill 160, 16-byte monitor descriptors, 18-bit cookies,
+and shared RDP/WRP word offsets. The source ring low threshold
+is converted from entries to descriptor words in hal.c: setup,
+copied by ath12k_hal_srng_get_params, and published by dp_htt.c in
+HTT SRNG setup info2. e4b071ef fixes the unscaled Rust field:
+512-entry watermarks become 1024 words (ordinary refill) and
+2048 words (monitor buffer). Low-memory monitor becomes 128 words.
+The verified unit bug is not yet a proven cause of the physical fault.
+31ee7537 retains the exact first offending descriptor slot and 16 bytes,
+typed ring/consumer/descriptor/adapter error, and original epoch and
+progress context. Invalid descriptors leave their owner and slot
+unconsumed. No fault is suppressed and no DMA fence is fabricated.
+e0231f1e additionally verifies exactly-once retirement of every
+original test owner, without weakening the lint gate.
+The reference enables optional monitor status at MAC start rather
+than discovery; do not mask the observed fault by skipping service.
+
+184 focused tests pass on e4b071ef. Native retained-ABI module links;
+3009 measured stack frames max 2032 bytes. Module SHA256
+8537501e69c3555a3ac0d9e21a347d2e5bb8eaa75d56fcf8e796b0a7b8fcd5c6.
+All original ABI hashes unchanged. Previous 43f18413 full strict
+workspace gate passed (689 source files); new monitor test lint was
+corrected with e0231f1e. Reconciled published SMPS and spatial reuse
+main 52d2ebab as 08747362, retaining both original validation owners
+and codegen probes; focused recheck underway.
+
+Proposed fourth diagnostic source 8078400f is exact d51cc1e6 plus
+only two monitor-related commits, six files, no unrelated integration.
+Exact-source 157 focused tests pass. 83f2c8c9 is test-only follow-up;
+no change to its native source. Branch integration/wave7-monitor-fault-20261211
+is separate from original third FIT. No hardware action authorized.
+Handoff #272 comment 7607196595, #404 comment 7607196080.
