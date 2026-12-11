@@ -54,14 +54,14 @@ impl SelectorWitness {
     }
 
     fn observe(&mut self, requested: u32, actual: u32) {
-        if actual != requested & !0x10 {
-            *self = Self::default();
-        } else {
+        if actual == requested & !0x10 {
             match requested & 0x1e {
                 0x14 => self.coefficient = true,
                 0x1a => self.candidate = true,
                 _ => {}
             }
+        } else {
+            *self = Self::default();
         }
     }
 }
