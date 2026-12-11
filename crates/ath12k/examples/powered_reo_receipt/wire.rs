@@ -6,23 +6,23 @@ use std::{
     str::FromStr,
 };
 
-pub(super) type Result<T> = std::result::Result<T, String>;
+pub type Result<T> = std::result::Result<T, String>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct Boot {
+pub struct Boot {
     pub device: NonZeroU64,
     pub generation: NonZeroU64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct Attempt {
+pub struct Attempt {
     pub number: NonZeroU16,
     pub submitted: u64,
     pub deadline: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Kind {
+pub enum Kind {
     Flush,
     Unblock,
 }
@@ -44,7 +44,7 @@ impl Kind {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct Status {
+pub struct Status {
     pub number: NonZeroU16,
     pub kind: Kind,
     pub execution_us: u16,
@@ -53,26 +53,26 @@ pub(super) struct Status {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct Command {
+pub struct Command {
     pub boot: Boot,
     pub attempt: Attempt,
     pub status: Status,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct Observation {
+pub struct Observation {
     pub command: Command,
     pub observed: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct Restoration {
+pub struct Restoration {
     pub commands: [Command; 2],
     pub block: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Binding {
+pub struct Binding {
     pub boot: Boot,
     pub group: u8,
     pub slot: usize,
@@ -81,7 +81,7 @@ pub(super) struct Binding {
 
 struct Cursor<'a>(&'a str);
 
-impl<'a> Cursor<'a> {
+impl Cursor<'_> {
     fn literal(&mut self, value: &str) -> Result<()> {
         self.0 = self
             .0
@@ -197,7 +197,7 @@ impl<'a> Cursor<'a> {
     }
 }
 
-pub(super) fn binding(input: &str) -> Result<Binding> {
+pub fn binding(input: &str) -> Result<Binding> {
     let mut c = Cursor(input);
     let boot = c.boot()?;
     c.literal(" group=")?;
@@ -212,7 +212,7 @@ pub(super) fn binding(input: &str) -> Result<Binding> {
     })
 }
 
-pub(super) fn observation(input: &str) -> Result<Observation> {
+pub fn observation(input: &str) -> Result<Observation> {
     let mut c = Cursor(input);
     let boot = c.boot()?;
     c.literal(" attempt=Some(")?;
@@ -237,7 +237,7 @@ pub(super) fn observation(input: &str) -> Result<Observation> {
     })
 }
 
-pub(super) fn member(input: &str) -> Result<(usize, Restoration)> {
+pub fn member(input: &str) -> Result<(usize, Restoration)> {
     let mut c = Cursor(input);
     let slot = c.field(" receipt=")?;
     let restored = c.restoration()?;

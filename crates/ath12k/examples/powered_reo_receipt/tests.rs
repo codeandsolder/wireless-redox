@@ -162,6 +162,12 @@ fn rejects_log_gaps_wrong_module_and_terminal_fault_even_after_success() {
     assert!(verify(&input.replace(PREFIX, "wireless_ath12k_coldboot_native: ")).is_err());
     assert!(verify(&input.replace("6,109,4,-;", "6,109,4,c;")).is_err());
     assert!(verify(&input.replace("6,109,4,-;", "3,109,4,-;")).is_err());
+    assert!(verify(&input.replace("6,109,4,-;", "4,109,4,-;")).is_err());
+    assert!(verify(&input.replace("6,109,4,-;", "14,109,4,-;")).is_err());
+    assert!(verify(&format!(" orphan\n{input}")).is_err());
+    let mut premature = messages();
+    premature.swap(7, 8);
+    assert!(verify(&capture(&premature)).is_err());
     let mut late = messages();
     late.push("Wave7 HTC fault: foreign terminal state".into());
     assert!(verify(&capture(&late)).is_err());
@@ -181,4 +187,30 @@ fn linux_boot_identity_is_strict() {
     ] {
         assert!(boot_id(id).is_err());
     }
+}
+
+#[test]
+fn separate_member_record_fits_the_actual_kernel_ring_buffer() -> Result<()> {
+    // All decimal fields at or near their largest legal values, with
+    // both actual status kinds and raw successful cache details.
+    let boot = format!(
+        "BootIdentity {{ device: {}, generation: {} }}",
+        u64::MAX,
+        u64::MAX
+    );
+    let a = attempt(u16::MAX, u64::MAX - 2, u64::MAX - 1);
+    let u = attempt(u16::MAX, u64::MAX - 1, u64::MAX);
+    let flush = status(u16::MAX, "FlushCache", u32::MAX & !0x30001)
+        .replace("execution_us: 4,", "execution_us: 1023,");
+    let unblock = status(u16::MAX, "UnblockEntireCache", u32::MAX & !1)
+        .replace("execution_us: 4,", "execution_us: 1023,");
+    let body = format!(
+        "0 receipt=CacheRestore {{ flush: CacheFlush {{ boot: {boot}, attempt: {a}, status: {flush} }}, attempt: {u}, status: {unblock}, original: ReoCacheBlock {{ boot: {boot}, word: 15 }} }}"
+    );
+    let (slot, restored) = wire::member(&body)?;
+    assert_eq!(slot, 0);
+    assert_eq!(restored.block, 15);
+    let record = format!("{PREFIX}{MEMBER}{body}\n");
+    assert!(record.len() < 1024, "record bytes: {}", record.len());
+    Ok(())
 }
