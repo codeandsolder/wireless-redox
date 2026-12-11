@@ -20,6 +20,12 @@ pub(super) struct Prepared {
     projection: Projection,
 }
 
+impl Prepared {
+    pub(super) fn enabling(&self, ticket: ControlTicket) -> bool {
+        self.ticket == ticket && self.projection.enabling()
+    }
+}
+
 impl Transport {
     #[inline(never)]
     fn ppe_route_config(
@@ -35,7 +41,7 @@ impl Transport {
         // original ordinary-path shutdown command. Still require the
         // exact committed original VDEV in either direction.
         if enabling
-            && (!self.regulatory_programmed()
+            && (!self.rf_programmed()
                 || self.monitor_pending.is_some()
                 || matches!(self.monitor_mode(), Some(MonitorMode::Capture(_))))
         {

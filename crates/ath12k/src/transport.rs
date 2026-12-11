@@ -2899,7 +2899,7 @@ impl Transport {
     fn ul_ofdma_route(&self, route: ul_ofdma::Route) -> Result<Endpoint, Error> {
         use wireless_ieee80211::phy::Bandwidth;
         if self.lane != Lane::Running
-            || !self.regulatory_programmed()
+            || !self.rf_programmed()
             || self.monitor_pending.is_some()
             || matches!(self.monitor_mode(), Some(dp_lmac::MonitorMode::Capture(_)))
             || self.scan_pending.is_some()
@@ -4019,14 +4019,25 @@ impl Transport {
     }
 
     fn validate_radar_revision(&self, reservation: &Reservation) -> Result<(), Error> {
-        if !self.radar_pending()
-            && matches!(
-                reservation.purpose,
-                Purpose::Management(_)
-                    | Purpose::TwtDialog(_)
-                    | Purpose::Vdev { rf: true, .. }
-                    | Purpose::SpatialReuse { rf: true, .. }
-            )
+        // Shutdown and passive queries are not RF-producing operations.
+        // In particular, PPE must be able to restore the ordinary path
+        // while a detector handoff is pending.
+        let rf = match reservation.purpose {
+            Purpose::Management(_)
+            | Purpose::TwtDialog(_)
+            | Purpose::Vdev { rf: true, .. }
+            | Purpose::SpatialReuse { rf: true, .. }
+            | Purpose::Link(LinkCommand::Removal(_))
+            | Purpose::BroadcastTtlm { .. }
+            | Purpose::UlOfdma(_) => true,
+            Purpose::PpeRoute(ticket) => self
+                .ppe_route_prepared
+                .as_ref()
+                .is_some_and(|prepared| prepared.enabling(ticket)),
+            _ => false,
+        };
+        if rf
+            && !self.radar_pending()
             && reservation.radar_revision != self.radar_delivery.revision()
         {
             return Err(regulatory::Error::Stale.into());
@@ -4081,7 +4092,7 @@ impl Transport {
         if original != target || self.vdevs.state(target)?.busy {
             return Err(Error::BroadcastTtlm(broadcast_ttlm::Error::Identity));
         }
-        if !self.regulatory_programmed() {
+        if !self.rf_programmed() {
             return Err(regulatory::Error::NotProgrammed.into());
         }
         let hardware = u8::try_from(ready.plan().radio().hw_link())
@@ -5707,6 +5718,10 @@ impl Transport {
                 .radar_delivery
                 .observe(observation.radio)
                 .map_err(Error::Radar)?;
+            // Preserve a published trigger until its independent physical
+            // producer/ingress fence. Completing this detector receipt
+            // cannot reauthorize feedback from the old transmission.
+            self.ul_ofdma.revoke_published();
             Ok(Inbound::Radar {
                 observation,
                 receipt,
@@ -5718,6 +5733,7 @@ impl Transport {
             // detector/TX epoch running. The upper recovery owner closes
             // physical producers and retains unresolved journal exposure.
             self.invalidate_capture();
+            self.ul_ofdma.revoke_published();
             self.lane = Lane::Faulted;
         }
         result

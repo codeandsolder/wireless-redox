@@ -578,3 +578,85 @@ fn station_route_requires_current_bss_ast_for_the_exact_peer() -> Result<(), Str
         retire(owner, &trace)
     })
 }
+
+#[test]
+fn radar_handoff_invalidates_ppe_enable_but_allows_route_shutdown() -> Result<(), String> {
+    with_peer_registry(|peers| {
+        let (mut transport, endpoint, vif, link) = associated(peers)?;
+        let (owner, trace, port) = owner(vif)?;
+        let permit = check(owner.route_port(port))?;
+        let initial = transport.available(endpoint);
+        let frame = check(transport.prepare_ppe_route(permit, peers, link, ENABLE))?;
+        let ticket = frame.ticket();
+        let mut pending = [vdev_packet(frame, 1)?];
+        let backend = Backend::default();
+        let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+        let mut tx = check(Tx::new(&mut Some((
+            initialize(HTC_PIPE)?.tx.ok_or("source")?,
+            backend.clone(),
+            &mut slots[..],
+        ))))?;
+        let receipt = regulatory_fixture::radar(&mut transport, endpoint)?;
+        assert!(
+            transport
+                .publish_ppe_route(permit, peers, ticket, |_, _| ())
+                .is_err()
+        );
+        check(transport.complete_radar(receipt))?;
+        assert_eq!(
+            check(
+                transport.publish_ppe_route(permit, peers, ticket, |transport, peers| {
+                    tx.submit_htc(HTC_PIPE, transport, &mut pending, Some(peers))
+                })
+            )?,
+            Err(IoError::Owner(ce_owner::Error::Transport(
+                transport::Error::RegulatoryState(wireless_ath12k::regulatory::Error::Stale)
+            )))
+        );
+        assert!(
+            !backend
+                .0
+                .borrow()
+                .events
+                .iter()
+                .any(|e| matches!(e, super::Event::Head(_)))
+        );
+        check(transport.cancel(
+            pending[0].take().ok_or("pending enable")?.reservation,
+            Some(peers),
+        ))?;
+        assert_eq!(transport.available(endpoint), initial);
+        let receipt = regulatory_fixture::radar(&mut transport, endpoint)?;
+        assert!(
+            transport
+                .prepare_ppe_route(permit, peers, link, ENABLE)
+                .is_err()
+        );
+        let frame = check(transport.prepare_ppe_route(permit, peers, link, DISABLE))?;
+        let ticket = frame.ticket();
+        let mut pending = [vdev_packet(frame, 2)?];
+        assert_eq!(
+            check(check(transport.publish_ppe_route(
+                permit,
+                peers,
+                ticket,
+                |transport, peers| {
+                    tx.submit_htc(HTC_PIPE, transport, &mut pending, Some(peers))
+                }
+            ))?)?,
+            1
+        );
+        backend.remote(4);
+        check(tx.refresh(HTC_PIPE))?;
+        assert_eq!(
+            check(tx.complete(HTC_PIPE))?
+                .ok_or("shutdown owner")?
+                .into_owner(),
+            2
+        );
+        check(transport.complete_radar(receipt))?;
+        regulatory_fixture::credits(&mut transport, endpoint, 1)?;
+        assert_eq!(transport.available(endpoint), initial);
+        retire(owner, &trace)
+    })
+}

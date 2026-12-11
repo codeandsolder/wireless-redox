@@ -837,3 +837,54 @@ fn partner_ingress_before_source_doorbell_cannot_satisfy_timer() -> Result<(), S
     check(slot.observe_routed(ticket, &authority, late, None))?;
     Ok(())
 }
+
+#[test]
+fn radar_handoff_does_not_publish_stale_broadcast_mapping() -> Result<(), String> {
+    let (mut transport, endpoint, target) = runtime(true)?;
+    let (mut authority, mut slot, prepared, bytes) = transaction(&transport, target)?;
+    let payload = &bytes[..prepared.bytes];
+    let initial = transport.available(endpoint);
+    let before = authority.advertisement();
+    check(transport.arm_broadcast_ttlm(&mut slot, prepared.ticket, target))?;
+    let (head, tail) = beacon_bytes()?;
+    let views = [beacon_view(target, &head, &tail)?];
+    let proof = check(slot.qualify_beacons(prepared.ticket, &views))?;
+    let reservation =
+        check(transport.prepare_broadcast_ttlm(&mut slot, prepared.ticket, payload, &proof))?;
+    let mut pending = Some(map(&slot, reservation, payload)?);
+    let backend = Backend::default();
+    let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+    let mut ring = check(Tx::new(&mut Some((
+        initialize(HTC_PIPE)?.tx.ok_or("source")?,
+        backend.clone(),
+        &mut slots,
+    ))))?;
+    let receipt = regulatory_fixture::radar(&mut transport, endpoint)?;
+    for expected in [
+        wireless_ath12k::regulatory::Error::NotProgrammed,
+        wireless_ath12k::regulatory::Error::Stale,
+    ] {
+        assert!(matches!(
+            ring.submit_broadcast_ttlm(
+                HTC_PIPE, &mut transport, &mut pending, &mut slot, &mut authority,
+                broadcast_ttlm::PublicationEvidence { beacons: &proof, partners: &[] },
+            ),
+            Err(wireless_ath12k::ce_owner::IoError::Owner(
+                wireless_ath12k::ce_owner::Error::Transport(transport::Error::RegulatoryState(error))
+            )) if error == expected
+        ));
+        assert_eq!(head_count(&backend), 0);
+        assert!(pending.is_some());
+        assert_eq!(authority.advertisement(), before);
+        if expected == wireless_ath12k::regulatory::Error::NotProgrammed {
+            check(transport.complete_radar(receipt))?;
+        }
+    }
+    let buffer = check(BroadcastSend::cancel(&mut pending, |reservation| {
+        transport.cancel_broadcast_ttlm(&mut slot, reservation)
+    }))?;
+    assert_eq!(buffer.into_owner(), 19);
+    assert_eq!(transport.available(endpoint), initial);
+    check(slot.ingress_fenced(prepared.ticket))?;
+    Ok(())
+}

@@ -1112,3 +1112,59 @@ fn probe_counts_require_original_live_beacon_owner_not_only_firmware_vdev() -> T
         },
     )
 }
+
+#[test]
+fn radar_handoff_invalidates_mapped_ap_removal_without_dropping_owner() -> Test {
+    with_ap(|transport, endpoint, registry, ap, [first, _], group| {
+        let snapshot = check(transport.vdev_snapshot(first.target))?;
+        let route = route(registry, ap, first, &snapshot)?;
+        let mut scratch = [0; MAX_REMOVAL_BYTES];
+        let available = transport.available(endpoint);
+        let frame = check(transport.prepare_ap_removal(route, &ie(0), &mut scratch))?;
+        let ticket = frame.ticket();
+        let mut pending = [pending(frame)?];
+        let backend = Backend::default();
+        let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+        let mut tx = check(Tx::new(&mut Some((
+            initialize(HTC_PIPE)?.tx.ok_or("source")?,
+            backend.clone(),
+            &mut slots,
+        ))))?;
+        let receipt = regulatory_fixture::radar(transport, endpoint)?;
+        assert!(
+            transport
+                .publish_ap_removal(ticket, route, group, |_| ())
+                .is_err()
+        );
+        assert!(
+            transport
+                .prepare_ap_removal(route, &ie(0), &mut scratch)
+                .is_err()
+        );
+        check(transport.complete_radar(receipt))?;
+        assert_eq!(
+            check(
+                transport.publish_ap_removal(ticket, route, group, |transport| {
+                    tx.submit_htc(HTC_PIPE, transport, &mut pending, None)
+                })
+            )?,
+            Err(IoError::Owner(ce_owner::Error::Transport(
+                Error::RegulatoryState(wireless_ath12k::regulatory::Error::Stale)
+            )))
+        );
+        assert!(
+            !backend
+                .0
+                .borrow()
+                .events
+                .iter()
+                .any(|e| matches!(e, super::Event::Head(_)))
+        );
+        let retained = pending[0].take().ok_or("lost original buffer")?;
+        assert_eq!(retained.buffer.into_owner(), 99);
+        check(transport.cancel(retained.reservation, None))?;
+        assert_eq!(transport.available(endpoint), available);
+        publish_removal(group, transport, route, 0)?;
+        Ok(())
+    })
+}

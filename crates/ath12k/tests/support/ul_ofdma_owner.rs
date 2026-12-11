@@ -761,3 +761,117 @@ fn revoked_published_manual_ul_retains_original_fence_obligation() -> Result<(),
         Ok(())
     })
 }
+
+#[test]
+fn radar_handoff_revokes_manual_trigger_until_actual_retirement() -> Result<(), String> {
+    with_peer_registry(|peers| {
+        let (mut transport, endpoint, vif, peer) = runtime(peers, true)?;
+        let users = [user(peer)];
+        let req = request(vif, &users, ONE);
+        let initial = transport.available(endpoint);
+        let frame = check(transport.prepare_ul_ofdma(req, peers))?;
+        let mut pending = vdev_packet(frame, 99)?;
+        let backend = Backend::default();
+        let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+        let mut ring = check(ce_owner::Tx::new(&mut Some((
+            initialize(HTC_PIPE)?.tx.ok_or("source")?,
+            backend.clone(),
+            &mut slots,
+        ))))?;
+        let receipt = regulatory_fixture::radar(&mut transport, endpoint)?;
+        assert_eq!(
+            ring.submit_ul_ofdma(
+                HTC_PIPE,
+                &mut transport,
+                &mut pending,
+                peers,
+                req,
+                &mut || stamp(10)
+            ),
+            Err(IoError::Owner(ce_owner::Error::Transport(
+                transport::Error::UlOfdma(Error::Admission)
+            )))
+        );
+        check(transport.complete_radar(receipt))?;
+        assert_eq!(
+            ring.submit_ul_ofdma(
+                HTC_PIPE,
+                &mut transport,
+                &mut pending,
+                peers,
+                req,
+                &mut || stamp(20)
+            ),
+            Err(IoError::Owner(ce_owner::Error::Transport(
+                transport::Error::RegulatoryState(wireless_ath12k::regulatory::Error::Stale)
+            )))
+        );
+        assert_eq!(transport.ul_ofdma_phase(), Phase::Armed);
+        assert!(
+            !backend
+                .0
+                .borrow()
+                .events
+                .iter()
+                .any(|e| matches!(e, super::Event::Head(_)))
+        );
+        check(transport.cancel(pending.take().ok_or("pending")?.reservation, Some(peers)))?;
+        assert_eq!(transport.available(endpoint), initial);
+        let next = Request {
+            generation: ONE.saturating_add(1),
+            ..req
+        };
+        let frame = check(transport.prepare_ul_ofdma(next, peers))?;
+        let ticket = frame.ticket();
+        let mut pending = vdev_packet(frame, 100)?;
+        assert_eq!(
+            check(ring.submit_ul_ofdma(
+                HTC_PIPE,
+                &mut transport,
+                &mut pending,
+                peers,
+                next,
+                &mut || stamp(100)
+            ))?,
+            1
+        );
+        let receipt = regulatory_fixture::radar(&mut transport, endpoint)?;
+        assert_eq!(transport.ul_ofdma_phase(), Phase::Drain);
+        check(transport.complete_radar(receipt))?;
+        assert_eq!(transport.ul_ofdma_phase(), Phase::Drain);
+        assert!(transport.ul_ofdma_ticket().is_none());
+        assert!(
+            observe(
+                &mut transport,
+                peers,
+                ticket,
+                101,
+                &feedback(endpoint, vif)?
+            )
+            .is_err()
+        );
+        // Completing a detector handoff is not a producer fence.
+        assert!(
+            transport
+                .prepare_ul_ofdma(
+                    Request {
+                        generation: ONE.saturating_add(2),
+                        ..req
+                    },
+                    peers
+                )
+                .is_err()
+        );
+        backend.remote(4);
+        check(ring.refresh(HTC_PIPE))?;
+        assert_eq!(
+            check(ring.complete(HTC_PIPE))?
+                .ok_or("original command")?
+                .into_owner(),
+            100
+        );
+        check(transport.retire_ul_ofdma_fenced(ticket))?;
+        assert_eq!(transport.ul_ofdma_phase(), Phase::Retired);
+        Ok(())
+    })
+}
