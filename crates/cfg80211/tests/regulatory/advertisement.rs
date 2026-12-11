@@ -123,7 +123,7 @@ fn live_primary_reports_actual_independent_limits_and_preserves_physical_flags()
         dfs_state: None,
         cac_ms: None,
     };
-    let frequency = checked(closed.from_status(status, 1250))?;
+    let frequency = checked(closed.with_status(status, 1250))?;
     let flags: Vec<_> = frequency.flags.attributes().collect();
     for flag in [
         u::NL80211_FREQUENCY_ATTR_INDOOR_ONLY,
@@ -247,7 +247,7 @@ fn discovery_uses_current_cac_requirement_and_original_nop_across_domain_change(
             dfs_state: None,
             cac_ms: None,
         }
-        .from_status(status_nop, 1000),
+        .with_status(status_nop, 1000),
     )?;
     assert_eq!(row.dfs_state, Some(1));
     assert!(

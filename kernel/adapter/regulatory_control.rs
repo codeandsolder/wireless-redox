@@ -449,7 +449,7 @@ impl NativePolicy {
         else {
             return Ok(closed);
         };
-        let mut frequency = closed.from_status(status, i32::from(row.max_power) * 50)?;
+        let mut frequency = closed.with_status(status, i32::from(row.max_power) * 50)?;
         // Standard-power initiation is unavailable without an actual AFC
         // provider; LPI AP initiation is indoor-only. Keep raw DFS and
         // indoor restrictions distinct from the scan-list passive bit.

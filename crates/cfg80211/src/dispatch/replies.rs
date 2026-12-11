@@ -513,7 +513,7 @@ impl Frequency {
     ///
     /// # Errors
     /// Foreign channel or density outside the signed nl80211 ABI.
-    pub fn from_status(self, status: ChannelStatus, programmed_mbm: i32) -> Result<Self> {
+    pub fn with_status(self, status: ChannelStatus, programmed_mbm: i32) -> Result<Self> {
         if status.channel.frequency_khz() != Some(self.khz) {
             return Err(Error::STALE);
         }
