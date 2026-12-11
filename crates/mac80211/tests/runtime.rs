@@ -1452,16 +1452,14 @@ mod mixed_role {
             |p| Ethernet::from_wire(Span::linear(p)).ok().map(|f| f.header),
             6000,
         ))?;
-        let mut station_seen = false;
-        let mut ap_seen = false;
-        let mut group_seen = false;
+        let mut seen = [false; 3];
         for i in 0..3 {
             let q = next(&mut radio, Ac::BestEffort)?;
             let route = check(radio.selected_route(q))?;
             match route.source() {
                 Source::Station(_) => {
-                    assert!(!station_seen);
-                    station_seen = true;
+                    assert!(!seen[0]);
+                    seen[0] = true;
                     assert_eq!(route, sr.erase());
                     let (p, r) = check(radio.reserve(&peer, &sta, q, |_| 100))?.into_parts();
                     assert_eq!(p.as_ptr(), sp_ptr);
@@ -1472,8 +1470,8 @@ mod mixed_role {
                     complete_role(&mut radio, q, route, publication, i)?;
                 }
                 Source::Ap(_) => {
-                    assert!(!ap_seen);
-                    ap_seen = true;
+                    assert!(!seen[1]);
+                    seen[1] = true;
                     assert_eq!(route, ar.erase());
                     let (p, r) = check(radio.reserve_ap(&al, q, |_| 100))?.into_parts();
                     assert_eq!(p.as_ptr(), ap_ptr);
@@ -1483,8 +1481,8 @@ mod mixed_role {
                     complete_role(&mut radio, q, route, publication, i)?;
                 }
                 Source::Group(_) => {
-                    assert!(!group_seen);
-                    group_seen = true;
+                    assert!(!seen[2]);
+                    seen[2] = true;
                     assert_eq!(route, gr.erase());
                     let (p, r) = check(radio.reserve_group(&gl, q, |_| 100))?.into_parts();
                     assert_eq!(p.as_ptr(), gp_ptr);
@@ -1497,7 +1495,7 @@ mod mixed_role {
             }
             assert_eq!(radio.pending_us(), 0);
         }
-        assert!(station_seen && ap_seen && group_seen);
+        assert_eq!(seen, [true; 3]);
         check(radio.close_group(&mut group))?;
         check(radio.retire_group(&mut group))?;
         Ok(())
