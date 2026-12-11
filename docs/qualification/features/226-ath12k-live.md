@@ -77,6 +77,21 @@ Stock 067 host evidence, `wifi_3_0.ko` ARM .text:
   cannot be enabled from the default map report or unlabelled 0x2e
   dynamic notification alone.
 
+Dynamic host allocation evidence (same stock object): `dp_sawf_get_msduq`
+0x9198c..0x91bc4 indexes 16-byte entries in the peer SAWF context.
+Each entry uses byte +3 as occupancy and word +12 as class identity.
+The search checks two banks of eight entries, with the second bank at
+index +8. New allocation sets occupancy and class at 0x91a08/0x91a14
+or 0x91b38/0x91b44; the returned selector packs (peer_id << 6) |
+(slot + 16), with 0xffff on failure. The alternate search beginning
+at 0x91aa4 calls `wlan_service_id_tid` and starts from that TID.
+`dp_sawf_peer_flow_count` 0x92cb8..0x92d08 scans 16 entries by class
+and updates the leading byte as a flow count. The class association is
+host-owned; the unlabelled firmware mapping notification cannot establish
+it by itself. Final allocation/release policy, overflow and terminal
+drain semantics must be joined to the original native packet owner
+rather than copying the stock unchecked counters.
+
 The current native adapter entry points require explicit image/boot
 qualification, supplied by the actual upper owner. They are compile-probe
 entry points; they are not yet enabled by the production group frontend.
@@ -117,7 +132,12 @@ Queue ownership checkpoint 93e42555: 120 CE and 11 SAWF tests passed;
 actual ARM64 objects passed the 2048-byte stack gate (adapter 1368
 functions, max 2032 B; ath12k 846 functions, max 1952 B). The later
 default-TX checkpoint 31f72398 adds active-policy, stale-observation and
-in-flight retirement assertions; exact-tree validation is separate.
+in-flight retirement assertions; exact-tree validation is separate. Reconciled UL OFDMA main fae7df39
+without removing either dedicated publication path at fb4d4c57. The first
+TX test compile exposed a missing Debug implementation on the guard;
+fixed in 06d1dbf6. Combined hosted/lint job job_f198eb4ea9cc is the
+post-merge validation; the native job started before the merge and
+cannot be treated as exact post-merge evidence.
 
 Hosted tests use real peer and shared policy authorities, negotiated
 transport, CE descriptor publication and injected write failure. No live
