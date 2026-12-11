@@ -17,6 +17,22 @@ inventory="$test_tree/tmp/.packageinfo"
 config="$test_tree/.config"
 arch=$(sed -n 's/^CONFIG_TARGET_ARCH_PACKAGES="\(.*\)"$/\1/p' "$config")
 test -n "$arch"
+# Exercise the exact selected native profile, including the independent
+# diagnostic-only driver. Never require the production package in the
+# diagnostic image, or accept a profile selecting both.
+case "$(sed -n 's/^CONFIG_TARGET_PROFILE="\(.*\)"$/\1/p' "$config")" in
+    DEVICE_acer_wave7_native)
+        driver=kmod-wireless-redox-ath12k
+        other=kmod-wireless-redox-ath12k-coldboot
+        ;;
+    DEVICE_acer_wave7_native_coldboot)
+        driver=kmod-wireless-redox-ath12k-coldboot
+        other=kmod-wireless-redox-ath12k
+        ;;
+    *) echo 'Expected a resolved native or coldboot Wave7 profile' >&2; exit 1;;
+esac
+rg -Fxq "CONFIG_PACKAGE_$driver=y" "$config"
+reject_match "^CONFIG_PACKAGE_$other=[ym]$" "$config"
 mkdir "$work/keys" "$work/root"
 cp "$test_tree/public-key.pem" "$work/keys/"
 # Real independent package subset, with ABI-suffixed libraries, and an
@@ -48,10 +64,14 @@ apk_root() {
 apk_root add --initdb --usermode --no-scripts kernel libc libgcc1 iw libnl-tiny1 libjson-c5 kmod-crypto-hash kmod-crypto-cmac
 check_selected_packages "$work/subset.config" "$inventory" "$apk" "$work/root" "$work"
 if check_selected_packages "$config" "$inventory" "$apk" "$work/root" "$work" > "$work/rejected" 2>&1; then
-    echo 'Incomplete real production package set was accepted' >&2
+    echo 'Incomplete resolved image package set was accepted' >&2
     exit 1
 fi
-rg -Fxq 'kmod-wireless-redox-ath12k' "$work/missing-packages"
+rg -Fxq "$driver" "$work/missing-packages"
+if rg -Fxq "$other" "$work/missing-packages"; then
+    echo 'Unselected alternate native driver counted as missing' >&2
+    exit 1
+fi
 rg -Fxq 'base-files' "$work/missing-packages"
 apk_root del --no-scripts iw
 if check_selected_packages "$work/subset.config" "$inventory" "$apk" "$work/root" "$work" > "$work/rejected" 2>&1; then
