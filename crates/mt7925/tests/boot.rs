@@ -227,7 +227,7 @@ impl Link for MockLink {
         ring: wireless_mt7925::pci::RingKind,
         header: &[u8],
         payload: &[u8],
-    ) -> Result<(), Publication<u8>> {
+    ) -> Result<wireless_mt7925::mcu_rx::Boundary, Publication<u8>> {
         use wireless_mt7925::pci::RingKind;
         if let Some(irq) = &self.irq {
             // An interrupt can take the same exclusive register/controller
@@ -242,7 +242,7 @@ impl Link for MockLink {
         if ring == RingKind::TxFirmware {
             assert_eq!(header, []);
             self.scatter.push(payload.to_vec());
-            return Ok(());
+            return Ok(self.ingress.boundary());
         }
         assert_eq!(ring, RingKind::TxMcu);
         let id = header[36];
@@ -252,7 +252,7 @@ impl Link for MockLink {
             if self.power_ready {
                 self.misc.set(1);
             }
-            return Ok(());
+            return Ok(self.ingress.boundary());
         }
         if id == 2 && self.final_ready {
             self.misc.set(3);
@@ -263,7 +263,7 @@ impl Link for MockLink {
             _ => 0,
         };
         self.last = Some((id, header[39], status));
-        Ok(())
+        Ok(self.ingress.boundary())
     }
 
     fn now_ms(&self) -> u64 {
@@ -598,7 +598,7 @@ impl Link for ConfigLink {
         ring: wireless_mt7925::pci::RingKind,
         header: &[u8],
         payload: &[u8],
-    ) -> Result<(), Publication<u8>> {
+    ) -> Result<wireless_mt7925::mcu_rx::Boundary, Publication<u8>> {
         let exchange = self
             .exchanges
             .pop_front()
@@ -609,7 +609,7 @@ impl Link for ConfigLink {
         assert_eq!(payload, exchange.request);
         assert!(self.next.is_none());
         self.next = Some((header[39], exchange));
-        Ok(())
+        Ok(self.ingress.boundary())
     }
 
     fn now_ms(&self) -> u64 {

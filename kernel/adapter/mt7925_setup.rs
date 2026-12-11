@@ -120,6 +120,16 @@ pub(crate) enum Failure {
     Pause(CloseReport),
 }
 
+/// Explicit laboratory diagnostic result. This is not a production
+/// capability or an adaptive RF policy input.
+#[derive(Debug)]
+pub(crate) enum DiagnosticFailure {
+    Kernel(Error),
+    Exchange(wireless_mt7925::transport::CheckedFailure<
+        dma_link::Error<Error, Error>, wireless_mt7925::hminfo::Error,
+    >),
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PowerState {
     Awake,
@@ -205,6 +215,37 @@ impl Context {
             && self.sleep_policy.state() == pm::State::Runtime
             && self.boot.state() == boot::State::Ready
             && self.boot.epoch() == Some(epoch)
+    }
+
+    /// Run a single fixed diagnostic through the original command engine
+    /// on the exact retained qualified firmware image pair.
+    ///
+    /// The caller holds the exclusive native Port operation and has
+    /// qualified the physical target. No ordinary-operation caller is
+    /// installed until the live diagnostic exchange has been measured.
+    ///
+    /// # Safety
+    /// Prior response producers that could alias this wire sequence have
+    /// been excluded. The mailbox boundary proves host ordering only.
+    #[inline(never)]
+    pub(crate) unsafe fn qualify_hminfo<'a, EV: Events, S: ReceiveSink, D, F>(
+        &self,
+        engine: &Engine<EV, S, D, F>,
+        probe: wireless_mt7925::hminfo::Probe,
+        output: &'a mut wireless_mt7925::hminfo::Capture<'_>,
+    ) -> core::result::Result<wireless_mt7925::hminfo::Exchange<'a>, DiagnosticFailure> {
+        output.clear();
+        if !self.ready_for(self.resources.epoch()) || !engine.matches_mailbox(&self.mailbox) {
+            return Err(DiagnosticFailure::Kernel(EBUSY));
+        }
+        if self.images.digests() != wireless_mt7925::board_policy::Digests::WYSE {
+            return Err(DiagnosticFailure::Kernel(ENOTSUPP));
+        }
+        engine
+            .command(|transport| {
+                probe.exchange(transport, output).map_err(DiagnosticFailure::Exchange)
+            })
+            .map_err(DiagnosticFailure::Kernel)?
     }
 
     /// Clear the global other-beacon drop bit before admitting a station or radio
@@ -492,8 +533,8 @@ impl Context {
         }
     }
 
-    /// Confirm firmware-local BSS and MLD cleanup independently of the
-    /// scheduler and host event fence.
+    /// Confirm firmware-local BSS, MLD and known CNM scheduler cleanup.
+    /// None of these observations substitutes for the physical event fence.
     pub(crate) fn observe_bss_removal(
         &self,
         station: wireless_mt7925::status::Station,
@@ -510,10 +551,16 @@ impl Context {
         loop {
             let observation = port
                 .transaction(|regs, _| {
-                    layout.observe_bss(bss, |address| {
+                    let mut read = |address| {
                         regs.read(Address::Physical(address))
                             .map_err(boot::Error::Register)
-                    })
+                    };
+                    let local = layout.observe_bss(bss, &mut read)?;
+                    if local == BssObservation::Clean {
+                        layout.observe_cnm_scheduler(bss, &mut read)
+                    } else {
+                        Ok(local)
+                    }
                 })
                 .map_err(|_| EIO)?;
             match observation {

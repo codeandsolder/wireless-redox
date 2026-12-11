@@ -11,10 +11,11 @@ use kernel::{
     sync::{Arc, Mutex},
 };
 use wireless_mt7925::{
-    boot, control, dma_link, filter, key, regulatory,
+    boot, cnm_residency, control, dma_link, filter, key, regulatory,
     session::Epoch,
     station::{self, Operation, Outcome, Phase, Record, Registry, Ticket},
     status::{self, Station},
+    transport::Observation,
 };
 
 use wireless_mac80211::rx_security::{self, Keys};
@@ -22,7 +23,7 @@ use wireless_mac80211::rx_security::{self, Keys};
 use super::{
     mt7925::ReceiveSink,
     mt7925_cqm::{self, EventsFor},
-    mt7925_inbox::Events,
+    mt7925_inbox::{Events, Mailbox},
     mt7925_service::Engine,
     mt7925_setup::Context,
     mt7925_status::{Delivery, StationFence, StatusService},
@@ -61,6 +62,8 @@ pub(crate) struct Stations<T: Send + 'static, C: Delivery<T>> {
     #[pin]
     registry: Mutex<KBox<Registry>>,
     #[pin]
+    cnm: Mutex<KBox<cnm_residency::Owner>>,
+    #[pin]
     operation: Mutex<()>,
 }
 
@@ -71,11 +74,14 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
             return Err(EINVAL);
         }
         let registry = KBox::new_uninit(GFP_KERNEL)?.write(Registry::new(epoch));
+        let cnm = KBox::new_uninit(GFP_KERNEL)?
+            .write(cnm_residency::Owner::new(epoch, Mailbox::clock(epoch)));
         Arc::pin_init(
             pin_init!(Self {
                 status,
                 operation <- kernel::new_mutex!((), "mt7925-station-operation"),
                 registry <- kernel::new_mutex!(registry, "mt7925-stations"),
+                cnm <- kernel::new_mutex!(cnm, "mt7925-cnm"),
             }),
             GFP_KERNEL,
         )
@@ -229,6 +235,62 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
     /// callback must not perform blocking firmware operations or reenter us.
     pub(crate) fn encode<R>(&self, encode: impl FnOnce(&Registry) -> R) -> R {
         encode(&self.registry.lock())
+    }
+
+    /// The command consumer already owns its original serialized event.
+    /// Registry -> CNM lock order is shared with lifecycle admission.
+    pub(super) fn observe_cnm(
+        &self,
+        observation: Observation<'_>,
+    ) -> core::result::Result<cnm_residency::Ingest, cnm_residency::Error> {
+        let registry = self.registry.lock();
+        self.cnm.lock().ingest(&registry, observation)
+    }
+
+    /// Bind an original active BSS after genuine old BSS/link producer
+    /// exclusion. The external lifecycle owns the original logical link
+    /// identity; a station removal receipt alone is not a BSS fence.
+    ///
+    /// # Safety
+    /// The caller retains the original device/Port operation and has
+    /// excluded and joined every old BSS/link event producer.
+    pub(super) unsafe fn bind_cnm_after_fence(
+        &self,
+        mailbox: &Mailbox,
+        peer: Station,
+        link: cnm_residency::Link,
+    ) -> Result<cnm_residency::Binding> {
+        let _operation = self.operation.lock();
+        let registry = self.registry.lock();
+        if registry.epoch() != mailbox.epoch() {
+            return Err(EINVAL);
+        }
+        let boundary = mailbox.boundary()?;
+        self.cnm
+            .lock()
+            .bind_after_fence(&registry, peer, link, boundary)
+            .map_err(|_| EINVAL)
+    }
+
+    /// Close the original logical link before releasing its upper lifetime.
+    /// No physical fence is needed to stop attribution.
+    pub(crate) fn close_cnm(&self, binding: cnm_residency::Binding) -> Result {
+        let _registry = self.registry.lock();
+        self.cnm.lock().close(binding).map_err(|_| EINVAL)
+    }
+
+    /// Latest qualified observation for the original still-active lifetime.
+    pub(crate) fn cnm_latest(
+        &self,
+        binding: cnm_residency::Binding,
+    ) -> Option<cnm_residency::Receipt> {
+        let registry = self.registry.lock();
+        self.cnm.lock().latest(&registry, binding)
+    }
+
+    /// Historical raw diagnostic observation. No RF or lifetime authority.
+    pub(crate) fn cnm_raw(&self, bss: u8) -> Option<cnm_residency::Raw> {
+        self.cnm.lock().latest_raw(bss)
     }
 
     /// Abort a reservation which has never been submitted.
@@ -665,27 +727,6 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
         self.registry
             .lock()
             .release_removed_after_fence(removed, station)?;
-        Ok(())
-    }
-
-    /// Remove status owners and release the WCID only after the external
-    /// fence. Status retirement can invoke callbacks, so the registry lock
-    /// is deliberately not retained across it.
-    ///
-    /// # Safety
-    /// The caller serialized this removal; firmware deletion is complete,
-    /// all submissions and tokens are retired, and all prior WCID RX/TXS
-    /// events have been drained before calling this method.
-    pub(crate) unsafe fn release_after_fence(
-        &self,
-        station: Station,
-    ) -> core::result::Result<(), Failure> {
-        let _operation = self.operation.lock();
-        self.registry.lock().check_release(station)?;
-        // SAFETY: the caller provides the exact station fence described above.
-        let fence = unsafe { StationFence::after_platform_fence(station) };
-        self.status.remove_station(fence)?;
-        self.registry.lock().release_after_fence(station)?;
         Ok(())
     }
 }

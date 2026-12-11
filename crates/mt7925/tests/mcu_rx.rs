@@ -8,7 +8,7 @@ use wireless_mt7925::{
     descriptor::RxCompletion,
     inbox::{Fifo, Message},
     mcu::{Command, Destination, LegacyKind, Operation, Response},
-    mcu_rx::{self, Origin, Sequencer},
+    mcu_rx::{self, Boundary, Origin, Sequencer},
     pci::RingKind,
     rx::{Assembler, Fragment},
     session::{Epoch, Session},
@@ -123,14 +123,22 @@ fn original_fragment_owner_and_admission_survive_fifo_and_deferred_decode() -> R
 struct DelayedLink {
     clock: u64,
     queue: VecDeque<(Origin, Vec<u8>)>,
+    publications: VecDeque<Boundary>,
     events: Vec<(Origin, u8)>,
 }
 
 impl Link for DelayedLink {
     type Error = String;
 
-    fn publish(&mut self, _: RingKind, _: &[u8], _: &[u8]) -> Result<(), Publication<Self::Error>> {
-        Ok(())
+    fn publish(
+        &mut self,
+        _: RingKind,
+        _: &[u8],
+        _: &[u8],
+    ) -> Result<Boundary, Publication<Self::Error>> {
+        self.publications
+            .pop_front()
+            .ok_or_else(|| Publication::Unpublished("unexpected publication".into()))
     }
 
     fn now_ms(&self) -> u64 {
@@ -167,11 +175,14 @@ impl Link for DelayedLink {
 fn synchronous_wait_and_dedicated_event_deliver_original_queued_receipts() -> Result<(), String> {
     let mut ingress = Sequencer::new(EPOCH, CLOCK);
     let first = check(ingress.stamp(RingKind::RxData, 7))?;
+    let first_boundary = ingress.boundary();
     let response = check(ingress.stamp(RingKind::RxMcu, 8))?;
     let second = check(ingress.stamp(RingKind::RxMcu, 9))?;
+    let second_boundary = ingress.boundary();
     let dedicated = check(ingress.stamp(RingKind::RxMcu, 10))?;
     let mut link = DelayedLink {
         clock: 50,
+        publications: VecDeque::from([first_boundary, second_boundary]),
         queue: VecDeque::from([
             (first, packet(0x29, 0, 6)),
             (response, packet(9, 1, 0)),

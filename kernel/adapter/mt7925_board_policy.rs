@@ -15,7 +15,7 @@ use kernel::{
 use wireless_cfg80211::regulatory as rf;
 use wireless_ieee80211::channel::{Band, Channel};
 use wireless_mt7925::{
-    board_policy::{Board, Digests, Identity, Installation, PowerRange, record::Record},
+    board_policy::{Board, Identity, Installation, PowerRange, record::Record},
     clc::{Country, Environment},
     host_regulatory::ChannelSnapshot,
     profile::Profile,
@@ -29,20 +29,6 @@ use super::{
 use crate::{
     firmware_blob::Firmware, mt7925::monotonic_ms, mt7925_driver::Live, wireless_core::Arena,
 };
-
-// Exact exported Linux SHA-256 library ABI in the qualified kernel.
-unsafe extern "C" {
-    fn sha256(data: *const u8, len: usize, out: *mut u8);
-}
-
-fn digest(bytes: &[u8]) -> [u8; 32] {
-    let mut result = [0; 32];
-    // SAFETY: the retained firmware slice remains readable for its entire
-    // length; result is an exclusive writable SHA256_DIGEST_SIZE buffer.
-    // sha256 is synchronous and retains neither pointer.
-    unsafe { sha256(bytes.as_ptr(), bytes.len(), result.as_mut_ptr()) };
-    result
-}
 
 /// Verify all PCI identity fields before preparing this platform.
 pub(crate) fn identity(pdev: &pci::Device<Core>) -> Result<Identity> {
@@ -136,14 +122,10 @@ pub(crate) fn prepare<H: Host, R: AsRef<[PowerRange]>>(
         if config.epoch() != live.inventory.epoch() {
             return Err(ENODEV);
         }
-        let (patch, ram) = images.bytes();
         Board::new(
             identity,
             config.capabilities,
-            Digests {
-                ram: digest(ram),
-                patch: digest(patch),
-            },
+            images.digests(),
             config.clc,
             installation,
             monotonic_ms(),

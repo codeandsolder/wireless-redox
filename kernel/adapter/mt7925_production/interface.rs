@@ -172,12 +172,12 @@ impl<P: Frontend, T: Transmit> Child<P, T> {
     /// # Safety
     /// Actual original firmware deletion and physical WCID-event fence
     /// completed, after all dependent owners have joined.
-    pub(crate) unsafe fn release_after_fence(&mut self) -> Result {
+    pub(crate) unsafe fn release_after_producer_exclusion(&mut self) -> Result {
         if self.netdev.is_some() {
             return Err(EBUSY);
         }
         // SAFETY: caller supplies the exact old-event fence.
-        unsafe { self.firmware.release_after_fence() }
+        unsafe { self.firmware.release_after_producer_exclusion() }
     }
 
     /// Whole-device removal is deliberately separate from a live DEL_INTERFACE.
@@ -439,7 +439,7 @@ impl<P: Frontend, T: Transmit> Creation<P, T> {
         }
         let child = self.child.as_mut().ok_or(EBUSY)?;
         // SAFETY: caller provides the exact original WCID fence.
-        unsafe { child.release_after_fence() }?;
+        unsafe { child.release_after_producer_exclusion() }?;
         drop(self.child.take());
         drop(self.station.take());
         self.phase = CreationPhase::Clean;

@@ -3,6 +3,7 @@
 
 use crate::{
     descriptor::{Buffer, DMA_LEN_MAX, TxDescriptor},
+    mcu_rx::Boundary,
     pci::RingKind,
     ring::{self, Ring, Storage},
     transport::{Doorbell, GuardedLink, Link, MCU_TIMEOUT_MS, Observation, Publication, Received},
@@ -61,6 +62,17 @@ pub trait Platform {
 
     /// Unmap and release one retained streaming mapping.
     fn reclaim(&mut self, owner: Self::Mapping);
+
+    /// Serialize the short producer update with receive admission.
+    /// Invoke the nonblocking callback exactly once under the original
+    /// mailbox lock, returning its prepublication boundary and result.
+    ///
+    /// # Errors
+    /// Reject a closed or invalid queue before invoking the callback.
+    fn with_receive_boundary<R>(
+        &mut self,
+        publish: impl FnOnce() -> R,
+    ) -> Result<(Boundary, R), Self::Error>;
 
     /// Monotonic milliseconds in the deadline time domain.
     fn now_ms(&self) -> u64;
@@ -122,7 +134,7 @@ pub enum Error<R, P> {
 }
 
 type Failure<B, P> = Error<<B as ring::Io>::Error, <P as Platform>::Error>;
-type PublishResult<B, P> = Result<(), Publication<Failure<B, P>>>;
+type PublishResult<B, P> = Result<Boundary, Publication<Failure<B, P>>>;
 type Mapped<P> = Mapping<<P as Platform>::Mapping>;
 
 /// Borrows the two exclusive WFDMA TX ring owners. RX ingress and the
@@ -371,12 +383,15 @@ fn publish<B: ring::Io, P: Platform, S: Storage<Owner = Owners<P::Mapping>>>(
     // The gate owns the short serialized producer transition only. Keep
     // the backend result even if the gate returns a contradictory result.
     let mut published = None;
-    let mut commit = || published = Some(ring.publish());
+    let mut commit = || published = Some(platform.with_receive_boundary(|| ring.publish()));
     let admitted = gate(&mut Doorbell::new(&mut commit));
     match published {
-        Some(Ok(count)) if count == needed => admitted.map_err(Publication::Ambiguous),
-        Some(Ok(_)) => Err(Publication::Ambiguous(Error::PublicationCount)),
-        Some(Err(error)) => Err(abort(ring, platform, Error::Ring(error))),
+        Some(Ok((boundary, Ok(count)))) if count == needed => {
+            admitted.map(|()| boundary).map_err(Publication::Ambiguous)
+        }
+        Some(Ok((_, Ok(_)))) => Err(Publication::Ambiguous(Error::PublicationCount)),
+        Some(Ok((_, Err(error)))) => Err(abort(ring, platform, Error::Ring(error))),
+        Some(Err(error)) => Err(abort(ring, platform, Error::Platform(error))),
         None => Err(abort(
             ring,
             platform,

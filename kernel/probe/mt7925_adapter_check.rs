@@ -417,6 +417,27 @@ mod lifecycle_check {
         &mut Binding,
         &pci::Device<Core>,
     ) -> core::result::Result<(), mt7925_device::OperationFailure> = Binding::retire_locked;
+    #[used]
+    static QUALIFY_HMINFO: for<'a> unsafe fn(
+        &mut Live<'_>,
+        wireless_mt7925::hminfo::Probe,
+        &'a mut wireless_mt7925::hminfo::Capture<'_>,
+    ) -> core::result::Result<
+        wireless_mt7925::hminfo::Exchange<'a>, mt7925_setup::DiagnosticFailure,
+    > = qualify_hminfo;
+
+    unsafe fn qualify_hminfo<'a>(
+        live: &mut Live<'_>,
+        probe: wireless_mt7925::hminfo::Probe,
+        output: &'a mut wireless_mt7925::hminfo::Capture<'_>,
+    ) -> core::result::Result<
+        wireless_mt7925::hminfo::Exchange<'a>, mt7925_setup::DiagnosticFailure,
+    > {
+        // SAFETY: instantiate the exact path in the nonexecuting
+        // diagnostic object; no device access is performed.
+        unsafe { live.qualify_hminfo(probe, output) }
+    }
+
     fn apply_regulatory(
         live: &mut Live<'_>,
         policy: regulatory::Policy<'_>,
@@ -1150,7 +1171,7 @@ mod native_interface_check {
     #[used]
     static RETIRE: unsafe fn(&mut Interface) -> Result = Interface::retire_after_host_join;
     #[used]
-    static FENCE: unsafe fn(&mut Interface) -> Result = Interface::release_after_fence;
+    static FENCE: unsafe fn(&mut Interface) -> Result = Interface::release_after_producer_exclusion;
     #[used]
     static DEVICE_RETIRED: fn(
         &mut Interface,
@@ -1238,7 +1259,7 @@ mod production_interface_check {
     #[used]
     static RETIRE: unsafe fn(&mut Endpoint) -> Result = Endpoint::retire;
     #[used]
-    static FENCE: unsafe fn(&mut Endpoint) -> Result = Endpoint::release_after_fence;
+    static FENCE: unsafe fn(&mut Endpoint) -> Result = Endpoint::release_after_producer_exclusion;
     #[used]
     static DEVICE_RETIRED: fn(
         &mut Endpoint,

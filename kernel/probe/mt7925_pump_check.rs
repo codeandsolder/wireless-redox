@@ -661,7 +661,7 @@ static TAKE_RETIRE: fn(&mut Interfaces, &Shared, InterfaceId, bool) -> DResult<C
 #[used]
 static RETIRE_PHYSICAL: unsafe fn(&mut Cleanup) -> Result = Interfaces::retire_physical;
 #[used]
-static RETIRE_FENCE: unsafe fn(&mut Cleanup) -> Result = Interfaces::release_after_fence;
+static RETIRE_FENCE: unsafe fn(&mut Cleanup) -> Result = Interfaces::release_after_producer_exclusion;
 #[used]
 static RETIRE_DEVICE: fn(
     &mut Cleanup,

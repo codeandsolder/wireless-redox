@@ -20,10 +20,10 @@ const GROUP_BASE: u32 = 0x0223_0fd0;
 const GROUP_STRIDE: u32 = 14;
 const GROUP_COUNT: u32 = 4;
 
-/// Observed local cleanup prerequisites for an original inactive BSS.
+/// Observed cleanup prerequisites for an original BSS.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BssObservation {
-    /// Local BSS and MLD records no longer retain the original BSS.
+    /// The particular observed reference positions no longer retain the BSS.
     Clean,
     /// Original state or a group reference remains, or the snapshot changed.
     Pending,

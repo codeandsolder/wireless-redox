@@ -10,6 +10,7 @@ use crate::firmware;
 use crate::{board_policy::Digests, status::Station};
 
 mod bss;
+mod scheduler;
 pub use bss::BssObservation;
 
 const STATION_STRIDE: u32 = 0x100;
