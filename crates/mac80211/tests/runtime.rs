@@ -907,6 +907,90 @@ mod aggregation {
     }
 
     #[test]
+    fn paused_shared_peer_requires_terminal_ba_and_key_ownership() -> Test {
+        let (mut radio, mut peer, sta, data) = opened()?;
+        let domain = check(radio.register_ba(data, caps(Owner::Host)?))?;
+        let BaWork::Native(BaEffect::FenceStart(id)) =
+            check(radio.begin_ba(&peer, &sta, data, 19, 10))?
+        else {
+            return Err("start fence".into());
+        };
+        let pause = check(radio.pause_peer(&peer))?;
+        assert!(radio.drained_peer(&peer, &sta, pause).is_err());
+        assert_eq!(
+            check(radio.ba_event(domain, Event::Stop(BaStop::Local), 11))?,
+            BaWork::Native(BaEffect::FenceStop(id)),
+        );
+        assert_eq!(
+            check(radio.ba_event(domain, Event::StopFenced(id), 12))?,
+            BaWork::Native(BaEffect::Resume(None)),
+        );
+        assert!(radio.begin_ba(&peer, &sta, data, 19, 13).is_err());
+        assert!(radio.add_queue(&peer, &sta, 0, Traffic::NonQos).is_err());
+        let mut proposed = Some([0x42; 16]);
+        let Install::Program(operation) =
+            check(
+                peer.keys_mut()
+                    .stage(1, Algorithm::Ccmp128, None, &mut proposed, &mut None),
+            )?
+        else {
+            return Err("key programming".into());
+        };
+        assert_eq!(
+            radio.drained_peer(&peer, &sta, pause).err(),
+            Some(Error::Protection)
+        );
+        check(peer.keys_mut().finish_install(operation, Outcome::Accepted))?;
+        // A scope-wide key operation invalidates prior TX epochs, even for
+        // another index. The original owner must explicitly refresh it.
+        assert_eq!(
+            radio.drained_peer(&peer, &sta, pause).err(),
+            Some(Error::Protection)
+        );
+        check(peer.select_key(Some(0)))?;
+        assert_eq!(
+            check(radio.drained_peer(&peer, &sta, pause))?.lifetime(),
+            peer.lifetime()
+        );
+        assert!(enqueue(&mut radio, &peer, &sta, data, packet(0x800)).is_err());
+        check(radio.resume_peer(&peer, pause, 14000))?;
+        check(enqueue(&mut radio, &peer, &sta, data, packet(0x800)))?;
+        assert!(radio.drained_peer(&peer, &sta, pause).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn drain_witness_requires_original_connected_mlme() -> Test {
+        let (mut radio, peer, mut sta, _) = opened()?;
+        let pause = check(radio.pause_peer(&peer))?;
+        let (foreign, _, _, _) = station(2, Security::Controlled)?;
+        assert_eq!(
+            radio.drained_peer(&peer, &foreign, pause).err(),
+            Some(Error::Stale)
+        );
+        let proof = check(radio.drained_peer(&peer, &sta, pause))?;
+        let request = sta.request(peer.connection()).ok_or("connection")?;
+        assert!(
+            !proof.matches_mld(wireless_mac80211::link_reconfiguration::Mld {
+                device: nz(71)?,
+                interface: sta.interface(),
+                peer: peer.lifetime(),
+                local: request.target.local(),
+                remote: request.target.peer(),
+            })
+        );
+        // The MLME retains its current connection during teardown, but
+        // it must no longer authorize a new physical policy transaction.
+        check(sta.down(15))?;
+        assert_eq!(sta.current(), Some(peer.connection()));
+        assert_eq!(
+            radio.drained_peer(&peer, &sta, pause).err(),
+            Some(Error::Stale)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn firmware_ba_survives_queue_retirement_and_fences_peer_destruction() -> Test {
         let (mut radio, peer, sta, data) = opened()?;
         let control = check(radio.add_queue(
