@@ -983,3 +983,22 @@ insmod loads the new module. Development results are not a formal
 image qualification. Keep wired control, original DMA/IRQ/firmware
 owners and hold across attempts; no unload, warm restart or stock
 restoration until the session ends. First rearm passed at 04:42 CET.
+
+### First retained development boot: native PHY discovery succeeds
+
+2026-12-11 04:45 CET: operator cold-cycled the original staged FIT.
+New boot 9d6abf84-9d58-4b1c-8e5e-1348ebd0036e, three remoteprocs
+initially offline. Uploaded the corrected e36b0750 module to tmpfs;
+exact digest verified, one insertion, loaded module note matched.
+COLD_BOOT_DEVELOPMENT_START_PASS, rc=0. Both original platform
+devices now have native PHYs (phy0 IPQ5332, phy1 QCN6432); all three
+remoteprocs running. Between uptime 61.30 and 79.63 seconds native
+DP IRQ 74 advanced 30->77 and IRQ 109 advanced 3789->8246.
+No recurrence of marker-293 fault, epoch retention, Oops or BUG in
+captured logs. Actual positive discovery result, not production
+recovery or AP/association/traffic qualification. Current diagnostic
+frontend remains discovery-only. Leave this boot running, retain
+#404 hold and wired management; no needless stock transition.
+Evidence in dev-parser-e36b0750/{initial.txt,upload.log,start.stdout,
+start.stderr,start.rc,running-observation.txt,running-later.txt,
+running-final.txt}. The original sealed FIT was reused unchanged.
