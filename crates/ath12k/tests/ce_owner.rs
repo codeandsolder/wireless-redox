@@ -1845,6 +1845,23 @@ fn lmac_memory() -> Result<wireless_ath12k::dp_lmac::Memory, String> {
     })
 }
 
+fn verify_lmac_watermark(
+    setup: wireless_ath12k::htt::RingSetup,
+    kind: wireless_ath12k::dp_lmac::Kind,
+    profile: wireless_ath12k::wmi_init::MemoryProfile,
+) -> Result<(), String> {
+    let wire = check(setup.encode())?;
+    assert_eq!(
+        u32::from(u16::from_le_bytes([wire[48], wire[49]])),
+        if kind.source() {
+            kind.entries(profile) / 8 * (kind.entry_bytes() / 4)
+        } else {
+            0
+        }
+    );
+    Ok(())
+}
+
 #[test]
 fn lmac_profiles_preserve_exact_geometry_and_pointer_slots() -> Result<(), String> {
     use wireless_ath12k::{
@@ -1915,15 +1932,7 @@ fn lmac_profiles_preserve_exact_geometry_and_pointer_slots() -> Result<(), Strin
                         Some(check(u16::try_from(kind.entries(profile) / 8))?)
                     }
                 );
-                let wire = check(setup.encode())?;
-                assert_eq!(
-                    u32::from(u16::from_le_bytes([wire[48], wire[49]])),
-                    if destination {
-                        0
-                    } else {
-                        kind.entries(profile) / 8 * (kind.entry_bytes() / 4)
-                    }
-                );
+                verify_lmac_watermark(setup, kind, profile)?;
                 expected.extend([
                     DpWrite::Zero(ring.memory),
                     DpWrite::Zero(ring.remote),
