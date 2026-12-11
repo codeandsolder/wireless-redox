@@ -945,3 +945,5 @@ revision passes the combined 3088-frame audit: 1431 adapter (2032 B),
 904 ath12k (1952 B), 232 cfg80211 (1456 B), 452 mac80211 (1744 B),
 69 ieee80211 (544 B). The object digests were verified before removing
 342 MB of regenerable scratch; the evidence files remain.
+The reconciled hosted CE/PPE/SMPS subset also passes 179/179 tests:
+133 CE owner, 35 PPE, four PPE WLAN control, seven SMPS control.
