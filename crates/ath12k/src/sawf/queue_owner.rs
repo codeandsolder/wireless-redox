@@ -217,6 +217,7 @@ pub struct TxReceipt {
 /// Exclusive preflight of a packet publication under peer and policy
 /// serialization. Dropping it after a failed descriptor write is a no-op.
 #[must_use = "commit only from the successful descriptor publication callback"]
+#[derive(Debug)]
 pub struct TxPublication<'a> {
     count: &'a mut u32,
     next: u32,
