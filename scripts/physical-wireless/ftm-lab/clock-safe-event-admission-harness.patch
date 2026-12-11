@@ -1,0 +1,18 @@
+--- a/run-native-engine-stock.sh
++++ b/run-native-engine-stock.sh
+@@ -44 +44 @@
+-bash test-leased-native-engine.sh monitor "${6:-6}" "${5:-8}" "${7:-255}" 0x3802 0x1000 "${1:-32}" "${2:-0}" "${3:-0}" "${4:-0}"
++bash test-leased-native-engine.sh monitor "${6:-6}" "${5:-8}" "${7:-255}" 0x3802 0x1000 "${1:-32}" "${2:-0}" "${3:-0}" "${4:-0}" "${8:?event flag}"
+--- a/test-leased-native-engine.sh
++++ b/test-leased-native-engine.sh
+@@ -15,0 +16,2 @@
++event=${11:?event flag}
++[[ "$event" == 0 || "$event" == 1 ]]
+@@ -105 +107 @@
+-module=/home/jan/build/wireless-redox/quality/coordinator-20261205/admissions/ftm-gate-20261211-0603/qualified-stock-module/ftm_active_fast.ko
++module=/home/jan/build/wireless-redox/quality/ftm-rx-20261211-0822/event-module/ftm_active_fast.ko
+@@ -111,0 +114 @@
++printf "%s\n" "$event" >"$out/event-admission.txt"
+@@ -140 +143 @@
+-wyse "sudo -n insmod $remote/ftm_active_fast.ko frame_count=$frames min_delta=$delta route_mask=$mask route_value=$value native_measure=1 native_batch_units=$units native_profiling=$profile native_selector_shadow=$shadow native_repeat=$repeat lean_admission=1" 2>&1 | tee "$out/insmod.txt"
++wyse "sudo -n insmod $remote/ftm_active_fast.ko frame_count=$frames min_delta=$delta route_mask=$mask route_value=$value native_measure=1 native_batch_units=$units native_profiling=$profile native_selector_shadow=$shadow native_repeat=$repeat lean_admission=1 native_event_admission=$event" 2>&1 | tee "$out/insmod.txt"

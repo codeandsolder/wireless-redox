@@ -1,0 +1,60 @@
+--- a/run-native-engine-stock.sh
++++ b/run-native-engine-stock.sh
+@@ -41,4 +41,4 @@
+   wait_boot 7.4.0-rc1-2-cachyos-rc
+ fi
+ wyse 'ethtool -i wlp2s0; ip -br link'
+-bash test-leased-native-engine.sh monitor "${6:-6}" "${5:-8}" "${7:-255}" 0x3802 0x1000 "${1:-32}" "${2:-0}" "${3:-0}" "${4:-0}"
++bash test-leased-native-engine.sh monitor "${6:-6}" "${5:-8}" "${7:-255}" 0x3802 0x1000 "${1:-32}" "${2:-0}" "${3:-0}" "${4:-0}" "${8:?counter control}"
+--- a/test-leased-native-engine.sh
++++ b/test-leased-native-engine.sh
+@@ -13,6 +13,10 @@
+ shadow=${9:-0}
+ [[ "$shadow" == 0 || "$shadow" == 1 ]]
+ repeat=${10:-0}
++control=${11:?counter-control mode 1 or 2}
++[[ "$control" == 1 || "$control" == 2 ]]
++[[ "$repeat" == 7 ]]
++
+ [[ "$repeat" =~ ^[0-7]$ ]]
+ [[ "$mask" =~ ^(0|0x[0-9a-f]+)$ && "$value" =~ ^(0|0x[0-9a-f]+)$ ]]
+ [[ "$frames" =~ ^[0-9]+$ && "$delta" =~ ^[0-9]+$ ]]
+@@ -100,10 +104,10 @@
+ iw dev wlan0 ftm get_stats | tee "$out/responder-before.txt"
+ remote=$(wyse 'mktemp -d /home/jan/analysis/mt7925-ftm-active-XXXXXX')
+ [[ $remote =~ ^/home/jan/analysis/mt7925-ftm-active-[A-Za-z0-9]+$ ]]
+-module=/home/jan/analysis/mt7925-ftm-20261207/timing-handoff/engine-ownership/native-module/ftm_active_fast.ko
++module=/home/jan/analysis/mt7925-ftm-20261207/timing-handoff/native-counter-step-20261210/control-build/native-module/ftm_active_fast.ko
+ runuser -u jan -- ssh -o BatchMode=yes acer "ssh wyse-eth 'cat > $remote/ftm_active_fast.ko'" <"$module"
+ expected=$(sha256sum "$module" | cut -d' ' -f1)
+-[[ "$expected" == 4759ad5da45fee22255ef4fff0c39ac4a34299d29e9ee0e2b7c22de53d0358eb ]]
++[[ "$expected" == 92456e8d11010714e9bde84cefbe1b9019539011a9e4a39d6d920da7794ce3cc ]]
+ actual=$(wyse "sha256sum $remote/ftm_active_fast.ko" | cut -d' ' -f1)
+ [[ $expected == "$actual" ]]
+ echo "$expected" >"$out/module-sha256.txt"
+@@ -135,10 +139,11 @@
+ done
+ [[ -e "$out/peer-gp2/ready" ]]
+ set +e
+-wyse "sudo -n insmod $remote/ftm_active_fast.ko frame_count=$frames min_delta=$delta route_mask=$mask route_value=$value native_measure=1 native_batch_units=$units native_profiling=$profile native_selector_shadow=$shadow native_repeat=$repeat" 2>&1 | tee "$out/insmod.txt"
++wyse "sudo -n insmod $remote/ftm_active_fast.ko frame_count=$frames min_delta=$delta route_mask=$mask route_value=$value native_measure=1 native_batch_units=$units native_profiling=$profile native_selector_shadow=$shadow native_repeat=$repeat native_counter_control=$control lean_admission=1" 2>&1 | tee "$out/insmod.txt"
+ rc=${PIPESTATUS[0]}
+ set -e
+ echo "insmod result: $rc"
++[[ $rc == 0 ]]
+ if [[ $rc == 0 ]]; then
+  wyse 'sudo -n cat /sys/kernel/debug/ftm_active_fast/bytes' >"$out/snapshots.bin"
+  wyse 'sudo -n cat /sys/kernel/debug/ftm_active_fast/baseline' >"$out/baseline.bin"
+@@ -152,8 +157,11 @@
+  fi
+  if [[ "$repeat" == 7 ]]; then
+   for f in receipts trace; do
+-   wyse "sudo -n cat /sys/kernel/debug/ftm_active_fast/burst-$f" >"$out/burst-$f.bin"
++   wyse "sudo -n cat /sys/kernel/debug/ftm_active_fast/control-$f" >"$out/control-$f.bin"
+   done
++  wyse 'sudo -n cat /sys/kernel/debug/ftm_active_fast/counter-control-mode' >"$out/counter-control-mode.txt"
++  wyse 'sudo -n cat /sys/kernel/debug/ftm_active_fast/retire-events' >"$out/retire-events.bin"
++  [[ $(cat "$out/counter-control-mode.txt") == "$control" ]]
+  fi
+  if [[ "$repeat" != 0 ]]; then
+   for f in result capture trace; do

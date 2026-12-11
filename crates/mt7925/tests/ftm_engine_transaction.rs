@@ -63,6 +63,7 @@ struct Device {
     reset_pulses: usize,
     writes: usize,
     fail_write: Option<usize>,
+    ignore_write: Option<usize>,
     lose_at_write: Option<usize>,
     epoch: Epoch,
     report: NonZeroU64,
@@ -100,6 +101,7 @@ impl Device {
             reset_pulses: 0,
             writes: 0,
             fail_write: None,
+            ignore_write: None,
             lose_at_write: None,
             epoch: EPOCH,
             report: NonZeroU64::MIN,
@@ -215,6 +217,11 @@ impl EngineIo for Device {
         let previous = self.register(address);
         self.writes += 1;
         self.write_log.push((address, value));
+        if self.ignore_write == Some(self.writes) {
+            // A posted write can report success without changing
+            // the actual gate. The next paired write must be barred.
+            return Ok(());
+        }
         // Stock firmware writes bit 4 for each new indexed command;
         // sampled readback has bit 4 clear. Model that distinction,
         // not an assumed edge-trigger on bit 0 during selection.
@@ -259,6 +266,12 @@ impl EngineIo for Device {
                 value
             },
         );
+        // Physically observed forbidden state: active +4 while +8 is
+        // clear stalls the TX timing counter. Check every transition,
+        // including failures after a write and abort cleanup.
+        for base in [0x8308_0000, 0x8309_0000] {
+            assert!(self.register(base + 4) & 2 == 0 || self.register(base + 8) & 2 != 0);
+        }
         // Model the important case where a reported write failure
         // nevertheless changed the device.
         if self.lose_at_write == Some(self.writes) {
@@ -375,6 +388,54 @@ fn timeout_and_partial_write_failure_release_engine_if_owner_survives() -> Resul
         }
         device.idle();
         assert_eq!(history.residual(), Some(0));
+    }
+    Ok(())
+}
+
+#[test]
+fn unobserved_gate_transition_never_advances_to_unsafe_paired_write() -> Result<(), String> {
+    let mut device = Device::new();
+    let mut history = EngineHistory::from_residual(EPOCH, 0);
+    measure(&mut device, input()?, &mut history, 20_000).map_err(|error| format!("{error:?}"))?;
+    let gate_writes: Vec<_> = device
+        .write_log
+        .iter()
+        .enumerate()
+        .filter(|(_, (address, _))| {
+            matches!(
+                *address,
+                0x8308_0004 | 0x8308_0008 | 0x8309_0004 | 0x8309_0008
+            )
+        })
+        .map(|(index, _)| index + 1)
+        .collect();
+    assert_eq!(gate_writes.len(), 10);
+    for (index, ignored) in gate_writes.into_iter().enumerate() {
+        let mut device = Device::new();
+        device.ignore_write = Some(ignored);
+        let mut history = EngineHistory::from_residual(EPOCH, 0);
+        let result = measure(&mut device, input()?, &mut history, 20_000);
+        // The selected bank is enabled twice; only these two writes
+        // are idempotent and can be dropped without a physical change.
+        if (4..6).contains(&index) {
+            result.map_err(|error| format!("{error:?}"))?;
+            device.idle();
+        } else if index < 4 {
+            assert_eq!(
+                result,
+                Err(EngineFailure::Interrupted {
+                    cause: EngineFault::Unavailable,
+                    cleanup: Ok(())
+                })
+            );
+            device.idle();
+        } else {
+            assert_eq!(
+                result,
+                Err(EngineFailure::Cleanup(EngineFault::Unavailable))
+            );
+            assert_eq!(history.residual(), None);
+        }
     }
     Ok(())
 }
@@ -1667,4 +1728,800 @@ fn sparse_native_capture_preserves_report_identity_and_independent_feedback() ->
     }
     assert_eq!(data, []);
     Ok(())
+}
+
+// Exercise the physical route using the same independent sample producer
+// as the arithmetic tests, but through the actual BAR remap abstraction.
+mod physical_route {
+    use super::*;
+    use std::{cell::RefCell, rc::Rc};
+    use wireless_mt7925::{
+        board_policy::{Digests, Identity},
+        ftm::{
+            admission::Candidate,
+            engine::RetiredReport,
+            route::{Error, Owner, Profile, Snapshot, Transaction, WorkError},
+        },
+        mmio::{Io, Registers},
+    };
+
+    const ROUTE: u32 = 0x0002_1e1c;
+    const READY: u32 = 0x0002_1460;
+    const L1: u32 = 0x0015_5024;
+    const L2: u32 = 0x120;
+    const WINDOW: u32 = 0x0013_0000;
+    const STATE: u32 = 0x0226_7e48;
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum Aperture {
+        Page,
+        Word,
+    }
+
+    struct Bus {
+        device: Device,
+        l1: u32,
+        l2: u32,
+        route: u32,
+        ready: u32,
+        acks: usize,
+        route_writes: usize,
+        ignore_ack: bool,
+        fail_route: bool,
+        fail_restore: bool,
+        remap_writes: [usize; 2],
+        physical_accesses: usize,
+        aperture: Aperture,
+        page_accesses: usize,
+    }
+
+    #[derive(Clone)]
+    struct Access(Rc<RefCell<Bus>>);
+
+    impl Io for Access {
+        type Error = BusFault;
+
+        fn read32(&mut self, offset: u32) -> Result<u32, BusFault> {
+            let mut bus = self.0.borrow_mut();
+            match offset {
+                L1 => Ok(bus.l1),
+                L2 => Ok(bus.l2),
+                ROUTE => Ok(bus.route),
+                READY => Ok(bus.ready),
+                address if (WINDOW..WINDOW + 0x1_0000).contains(&address) => {
+                    bus.physical_accesses += 1;
+                    let displacement = address - WINDOW;
+                    if displacement != 0 {
+                        assert_eq!(bus.l2, 0x830a_0000);
+                        bus.page_accesses += 1;
+                    }
+                    // Model a word-only aperture that ignores offsets,
+                    // separately from the physically observed page mapping.
+                    let target = bus.l2
+                        + if bus.aperture == Aperture::Page {
+                            displacement
+                        } else {
+                            0
+                        };
+                    bus.device.read(target)
+                }
+                _ => Err(BusFault::Failed),
+            }
+        }
+
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), BusFault> {
+            let mut bus = self.0.borrow_mut();
+            match offset {
+                L1 => {
+                    bus.remap_writes[0] += 1;
+                    bus.l1 = value;
+                    if bus.fail_restore && value == 0x1234 {
+                        return Err(BusFault::Failed);
+                    }
+                }
+                L2 => {
+                    bus.remap_writes[1] += 1;
+                    bus.l2 = value;
+                }
+                ROUTE => {
+                    bus.route_writes += 1;
+                    bus.route = value;
+                    if bus.fail_route {
+                        return Err(BusFault::Failed);
+                    }
+                }
+                READY => {
+                    bus.device.idle();
+                    assert_eq!(bus.ready & 0xf000_0000, 0xf000_0000);
+                    assert_eq!(value, bus.ready | (1 << 28));
+                    bus.acks += 1;
+                    if !bus.ignore_ack {
+                        bus.ready &= !(1 << 28);
+                    }
+                }
+                address if (WINDOW..WINDOW + 0x1_0000).contains(&address) => {
+                    bus.physical_accesses += 1;
+                    let displacement = address - WINDOW;
+                    if displacement != 0 {
+                        assert_eq!(bus.l2, 0x830a_0000);
+                        assert_eq!(bus.aperture, Aperture::Page, "unqualified offset write");
+                        bus.page_accesses += 1;
+                    }
+                    let target = bus.l2 + displacement;
+                    bus.device.write(target, value)?;
+                }
+                _ => return Err(BusFault::Failed),
+            }
+            Ok(())
+        }
+    }
+
+    fn check<T, E: std::fmt::Debug>(r: Result<T, E>) -> Result<T, String> {
+        r.map_err(|e| format!("{e:?}"))
+    }
+
+    fn report() -> Result<TimingReport<'static>, String> {
+        let data = &include_bytes!("ftm/native-burst.bin")[3..];
+        let (len, data) = data.split_first_chunk::<2>().ok_or("length")?;
+        let data = data
+            .get(usize::from(u16::from_le_bytes(*len))..)
+            .ok_or("frame")?;
+        let (raw, _) = data.split_first_chunk::<48>().ok_or("TMR")?;
+        check(TimingReport::parse(Span::linear(raw)))
+    }
+
+    struct Fixture {
+        owner: Owner,
+        registers: Registers<Access>,
+        bus: Rc<RefCell<Bus>>,
+    }
+
+    impl Fixture {
+        fn new() -> Result<Self, String> {
+            let input = captured_report_input()?;
+            let banks = Banks::new(0, 0).ok_or("banks")?;
+            let mut device = Device::new();
+            for (addr, word) in banks
+                .timing_ports()
+                .into_iter()
+                .zip(input.phy.words.into_iter().chain([input.phy.width_config]))
+            {
+                device.registers.insert(addr, word);
+            }
+            for (addr, word) in banks.front_end_ports().into_iter().zip(input.ancillary) {
+                device.registers.insert(addr, word);
+            }
+            device.registers.insert(STATE, 6);
+            device
+                .registers
+                .insert(0x0225_dae4, u32::from_ne_bytes(input.bias.to_ne_bytes()));
+            let bus = Rc::new(RefCell::new(Bus {
+                device,
+                l1: 0x1234,
+                l2: 0x8765_4320,
+                route: 0xd803,
+                ready: 0xe000_0012,
+                acks: 0,
+                route_writes: 0,
+                ignore_ack: false,
+                fail_route: false,
+                fail_restore: false,
+                remap_writes: [0; 2],
+                physical_accesses: 0,
+                aperture: Aperture::Page,
+                page_accesses: 0,
+            }));
+            Ok(Self {
+                owner: Owner::new(
+                    Profile::qualify(EPOCH, Identity::WYSE, Digests::WYSE).ok_or("profile")?,
+                ),
+                registers: Registers::new(Access(bus.clone()), 0x0020_0000),
+                bus,
+            })
+        }
+
+        fn begin(&mut self) -> Result<(), String> {
+            check(
+                self.owner
+                    .begin(&mut self.registers, EPOCH, NonZeroU64::MIN, || 100),
+            )
+        }
+
+        fn observe(&mut self, now: u64) -> Result<Option<Snapshot>, String> {
+            check(self.owner.observe(
+                &mut self.registers,
+                NonZeroU64::MIN,
+                now,
+                NonZeroU64::new(100).ok_or("budget")?,
+            ))
+        }
+
+        fn hold(&mut self, now: u64) -> Result<Snapshot, String> {
+            self.bus.borrow_mut().ready |= 1 << 28;
+            self.observe(now)?
+                .ok_or_else(|| "held report not observed".into())
+        }
+
+        fn candidate(at: u64) -> Result<Candidate, String> {
+            let input = report()?.input();
+            Ok(Candidate {
+                vector: input.rx_vector_candidate().ok_or("vector")?.get(),
+                selector: input.selector,
+                frame_ns: at,
+                report_ns: at,
+                frames: 1,
+                reports: 1,
+            })
+        }
+
+        fn admit(
+            &mut self,
+            now: u64,
+            snapshot: Snapshot,
+            candidates: impl IntoIterator<Item = Candidate>,
+        ) -> Result<Transaction, String> {
+            check(self.owner.admit(
+                NonZeroU64::MIN,
+                now,
+                snapshot,
+                report()?,
+                candidates,
+                20_000,
+            ))
+        }
+
+        fn service(&mut self, tx: &mut Transaction) -> Result<Option<RetiredReport>, String> {
+            check(self.owner.service(
+                &mut self.registers,
+                NonZeroU64::MIN,
+                tx,
+                NonZeroU32::new(32).ok_or("batch")?,
+                |_| {},
+                || 120,
+            ))
+        }
+    }
+
+    fn capture_table() -> Result<
+        (
+            wireless_mt7925::ftm::ingress::Table<Box<[wireless_mt7925::ftm::ingress::Slot]>>,
+            Expectation,
+        ),
+        String,
+    > {
+        use wireless_mt7925::ftm::ingress::{self, Slot, Table};
+        let fixture = binding_fixture()?;
+        let expected = fixture.expected;
+        let scope = ingress::Session {
+            epoch: EPOCH,
+            scope: expected.id.scope,
+            channel_generation: expected.id.channel_generation,
+            serial: expected.id.session,
+            channel: fixture.rx.channel,
+            local: expected.local,
+            peer: expected.peer,
+            bssid: expected.bssid,
+            clock: expected.started.clock,
+        };
+        let slots = vec![Slot::default(); ingress::SLOTS].into_boxed_slice();
+        Ok((Table::new(scope, slots).ok_or("capture table")?, expected))
+    }
+
+    fn captured_pair(
+        index: usize,
+    ) -> Result<(mac_rx::Metadata, Frame<'static>, TimingReport<'static>), String> {
+        let data = include_bytes!("ftm/native-burst.bin");
+        if index >= usize::from(data[1]) {
+            return Err("capture index".into());
+        }
+        let mut rest = &data[3..];
+        for i in 0..=index {
+            let (len, tail) = rest.split_first_chunk::<2>().ok_or("length")?;
+            let (raw, tail) = tail
+                .split_at_checked(usize::from(u16::from_le_bytes(*len)))
+                .ok_or("RXD")?;
+            let (tmr, tail) = tail.split_first_chunk::<48>().ok_or("TMR")?;
+            let (_, tail) = tail.split_first_chunk::<67>().ok_or("PHY")?;
+            if i == index {
+                let rx = check(mac_rx::parse(raw.chunks(7)))?;
+                let frame = check(Frame::parse(raw.get(rx.offset..).ok_or("frame")?))?;
+                let report = check(TimingReport::parse(Span::linear(tmr)))?;
+                return Ok((rx, frame, report));
+            }
+            rest = tail;
+        }
+        Err("capture absent".into())
+    }
+
+    #[test]
+    fn original_capture_table_owns_both_arrival_orders_and_exact_retirement() -> Result<(), String>
+    {
+        use wireless_mt7925::ftm::ingress::Signal;
+        for report_first in [true, false] {
+            let mut f = Fixture::new()?;
+            let (mut table, expected) = capture_table()?;
+            let (rx, frame, report) = captured_pair(0)?;
+            f.begin()?;
+            assert!(table.rearm(check(f.owner.ingress_cutoff(expected.id.session))?));
+            let stamp = |ticks| Stamp {
+                clock: expected.started.clock,
+                ticks,
+            };
+            let vector = NonZeroU8::new(rx.rx_vector_sequence()).ok_or("vector")?;
+            if report_first {
+                assert_eq!(
+                    table.report(EPOCH, expected.id.session, stamp(108), report),
+                    Signal::Recorded
+                );
+                assert_eq!(
+                    table.frame(EPOCH, expected.id, stamp(109), &rx, frame),
+                    Signal::Wake
+                );
+            } else {
+                assert_eq!(
+                    table.frame(EPOCH, expected.id, stamp(108), &rx, frame),
+                    Signal::Recorded
+                );
+                assert_eq!(
+                    table.report(EPOCH, expected.id.session, stamp(109), report),
+                    Signal::Wake
+                );
+            }
+            assert!(table.retained(vector));
+            let snapshot = f.hold(110)?;
+            let (mut transaction, capture) =
+                check(
+                    f.owner
+                        .admit_capture(expected.id.session, 111, snapshot, &table, 20_000),
+                )?;
+            let original = capture.frame();
+            assert_eq!(original.id, expected.id);
+            assert_eq!(original.vector, vector);
+            assert_eq!(Some(original.sequence), frame.sequence_control());
+            assert_eq!(original.dialog(), Some(expected.dialog));
+            assert_eq!(original.retry, frame.control().retry());
+            let binding = check(capture.binding(expected.timeout_ns))?.ok_or("feedback binding")?;
+            let receipt = loop {
+                assert!(table.retained(vector));
+                if let Some(receipt) = f.service(&mut transaction)? {
+                    break receipt;
+                }
+            };
+            let (measurement, history, _) =
+                check(binding.attribute(receipt, expected.id))?.into_parts();
+            assert_eq!(measurement.owner, snapshot.owner());
+            assert_eq!(measurement.input.report, report.input());
+            assert_eq!(history.residual(), Some(8));
+            assert_eq!(f.bus.borrow().acks, 1);
+            let cutoff = check(f.owner.ingress_cutoff(expected.id.session))?;
+            assert_eq!(cutoff, 120);
+            assert!(table.rearm(cutoff));
+            assert!(!table.retained(vector));
+            assert_eq!(
+                table.report(EPOCH, expected.id.session, stamp(119), report),
+                Signal::Ignored
+            );
+            assert_eq!(
+                table.frame(EPOCH, expected.id, stamp(119), &rx, frame),
+                Signal::Ignored
+            );
+            assert_eq!(
+                table.frame(
+                    EPOCH,
+                    ExchangeId {
+                        measurement: NonZeroU64::new(2).ok_or("measurement")?,
+                        ..expected.id
+                    },
+                    stamp(121),
+                    &rx,
+                    frame,
+                ),
+                Signal::Recorded
+            );
+            assert_eq!(
+                table.report(EPOCH, expected.id.session, stamp(122), report),
+                Signal::Wake
+            );
+            assert!(table.retained(vector));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn late_duplicate_and_competing_capture_invalidate_original_pair() -> Result<(), String> {
+        use wireless_mt7925::ftm::ingress::Signal;
+        let (rx, frame, report) = captured_pair(0)?;
+        let (second_rx, second_frame, second_report) = captured_pair(1)?;
+        assert_ne!(rx.rx_vector_sequence(), second_rx.rx_vector_sequence());
+        for competing in [false, true] {
+            let mut f = Fixture::new()?;
+            f.begin()?;
+            let (mut table, expected) = capture_table()?;
+            assert!(table.rearm(check(f.owner.ingress_cutoff(expected.id.session))?));
+            let stamp = |ticks| Stamp {
+                clock: expected.started.clock,
+                ticks,
+            };
+            let vector = NonZeroU8::new(rx.rx_vector_sequence()).ok_or("vector")?;
+            assert_eq!(
+                table.frame(EPOCH, expected.id, stamp(105), &rx, frame),
+                Signal::Recorded
+            );
+            assert_eq!(
+                table.report(EPOCH, expected.id.session, stamp(106), report),
+                Signal::Wake
+            );
+            let snap = f.hold(110)?;
+            let (mut transaction, _capture) =
+                check(
+                    f.owner
+                        .admit_capture(expected.id.session, 111, snap, &table, 20_000),
+                )?;
+            assert!(table.retained(vector));
+            if competing {
+                let id = ExchangeId {
+                    measurement: NonZeroU64::new(2).ok_or("measurement")?,
+                    ..expected.id
+                };
+                assert_eq!(
+                    table.frame(EPOCH, id, stamp(112), &second_rx, second_frame),
+                    Signal::Recorded
+                );
+                assert_eq!(
+                    table.report(EPOCH, id.session, stamp(113), second_report),
+                    Signal::Wake
+                );
+            } else {
+                assert_eq!(
+                    table.report(EPOCH, expected.id.session, stamp(112), report),
+                    Signal::Wake
+                );
+            }
+            assert!(!table.retained(vector));
+            // No estimator operation should be dispatched for this
+            // now ambiguous capture; retire the original pending owner.
+            check(f.owner.cancel(
+                &mut f.registers,
+                expected.id.session,
+                &mut transaction,
+                |_| {},
+            ))?;
+            assert_eq!(f.bus.borrow().device.writes, 0);
+            assert_eq!(f.bus.borrow().acks, 1);
+            check(f.owner.restore(&mut f.registers, expected.id.session))?;
+            assert_eq!(f.bus.borrow().route, 0xd803);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn capture_rejects_foreign_epochs_clock_and_session_and_discontinuity() -> Result<(), String> {
+        use wireless_mt7925::ftm::ingress::Signal;
+        let mut f = Fixture::new()?;
+        let (mut table, expected) = capture_table()?;
+        let (rx, frame, report) = captured_pair(0)?;
+        let stamp = Stamp {
+            clock: expected.started.clock,
+            ticks: 109,
+        };
+        let other = NonZeroU64::new(2).ok_or("other")?;
+        f.begin()?;
+        assert!(table.rearm(check(f.owner.ingress_cutoff(expected.id.session))?));
+        let epoch = Epoch {
+            generation: other,
+            ..EPOCH
+        };
+        assert_eq!(
+            table.frame(epoch, expected.id, stamp, &rx, frame),
+            Signal::Ignored
+        );
+        assert_eq!(
+            table.report(epoch, expected.id.session, stamp, report),
+            Signal::Ignored
+        );
+        let id = ExchangeId {
+            channel_generation: other,
+            ..expected.id
+        };
+        assert_eq!(table.frame(EPOCH, id, stamp, &rx, frame), Signal::Ignored);
+        let id = ExchangeId {
+            session: other,
+            ..expected.id
+        };
+        assert_eq!(table.frame(EPOCH, id, stamp, &rx, frame), Signal::Ignored);
+        assert_eq!(table.report(EPOCH, other, stamp, report), Signal::Ignored);
+        let foreign = Stamp {
+            clock: Clock {
+                domain: other,
+                ..stamp.clock
+            },
+            ..stamp
+        };
+        assert_eq!(
+            table.frame(EPOCH, expected.id, foreign, &rx, frame),
+            Signal::Ignored
+        );
+        assert_eq!(
+            table.report(EPOCH, expected.id.session, foreign, report),
+            Signal::Ignored
+        );
+        assert_eq!(
+            table.frame(EPOCH, expected.id, stamp, &rx, frame),
+            Signal::Recorded
+        );
+        assert_eq!(
+            table.report(EPOCH, expected.id.session, stamp, report),
+            Signal::Wake
+        );
+        table.discontinue();
+        let snapshot = f.hold(110)?;
+        assert!(
+            f.owner
+                .admit_capture(expected.id.session, 111, snapshot, &table, 20_000)
+                .is_err()
+        );
+        assert!(!table.rearm(120));
+        assert_eq!(
+            table.frame(EPOCH, expected.id, stamp, &rx, frame),
+            Signal::Ignored
+        );
+        check(
+            f.owner
+                .discard(&mut f.registers, expected.id.session, snapshot),
+        )?;
+        assert_eq!(f.bus.borrow().device.writes, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn exact_route_latch_estimate_ack_and_new_ingress_window() -> Result<(), String> {
+        let mut f = Fixture::new()?;
+        f.begin()?;
+        assert_eq!(f.bus.borrow().route, 0xd001);
+        assert_eq!(f.observe(101)?, None);
+        let snap = f.hold(110)?;
+        assert_eq!(f.observe(111)?, Some(snap));
+        let valid = Fixture::candidate(109)?;
+        assert!(f.admit(111, snap, [valid, valid]).is_err());
+        assert!(f.admit(111, snap, [Fixture::candidate(99)?]).is_err());
+        let mut tx = f.admit(111, snap, [valid])?;
+        assert!(f.admit(111, snap, [valid]).is_err());
+        let mut passes = 0;
+        let receipt = loop {
+            let (l1, l2) = (f.bus.borrow().l1, f.bus.borrow().l2);
+            let progress = f.service(&mut tx)?;
+            assert_eq!((f.bus.borrow().l1, f.bus.borrow().l2), (l1, l2));
+            if let Some(receipt) = progress {
+                break receipt;
+            }
+            passes += 1;
+            assert_eq!(f.bus.borrow().acks, 0);
+        };
+        assert!(passes > 0);
+        let (result, history) = receipt.into_parts();
+        assert_eq!(result.owner, snap.owner());
+        assert_eq!(result.correction.pair.first, 3_298_870_772);
+        assert_eq!(result.correction.pair.second, 3_298_317_870);
+        assert_eq!(history.residual(), Some(8));
+        assert_eq!(f.bus.borrow().acks, 1);
+        assert!(f.service(&mut tx).is_err());
+        assert_eq!(f.bus.borrow().acks, 1);
+        let bus = f.bus.borrow();
+        // One scoped mapping of L1 per bounded pass, rather than one
+        // select/restore pair per individual dynamic target access.
+        assert!(bus.remap_writes[0] * 4 < bus.physical_accesses * 2);
+        // The large coefficient/sample loops stay in the qualified PHY
+        // page. Repeated owner checks and mixed bank targets still use
+        // exact selectors; the original register values and result above
+        // must agree regardless of how the target is addressed.
+        assert!(bus.page_accesses > 8_000);
+        assert!(bus.remap_writes[1] < 4_000);
+        println!(
+            "physical report: {} dynamic accesses, {} page accesses, {} L1 writes, {} L2 writes, {} pending passes",
+            bus.physical_accesses,
+            bus.page_accesses,
+            bus.remap_writes[0],
+            bus.remap_writes[1],
+            passes
+        );
+        drop(bus);
+        // New physical latch, same wrapped RX selector: pre-ACK records
+        // must not be joined to it.
+        {
+            let mut bus = f.bus.borrow_mut();
+            let addr = Banks::new(0, 0).ok_or("bank")?.timing_ports()[4];
+            let next = bus.device.register(addr) + 1;
+            bus.device.registers.insert(addr, next);
+        }
+        let next = f.hold(130)?;
+        assert_ne!(next.owner(), snap.owner());
+        assert!(f.admit(131, next, [valid]).is_err());
+        let mut tx = f.admit(131, next, [Fixture::candidate(129)?])?;
+        check(
+            f.owner
+                .cancel(&mut f.registers, NonZeroU64::MIN, &mut tx, |_| {}),
+        )?;
+        assert_eq!(f.bus.borrow().acks, 2);
+        // Preserve a concurrently changed unowned route field.
+        f.bus.borrow_mut().route |= 0x0001_0000;
+        check(f.owner.restore(&mut f.registers, NonZeroU64::MIN))?;
+        assert_eq!(f.bus.borrow().route, 0x0001_d803);
+        assert!(!f.owner.active());
+        assert!(!f.owner.faulted());
+        assert_eq!(
+            (f.bus.borrow().l1, f.bus.borrow().l2),
+            (0x1234, 0x8765_4320)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn word_only_aperture_cannot_execute_an_unqualified_page_write() -> Result<(), String> {
+        let mut f = Fixture::new()?;
+        f.bus.borrow_mut().aperture = Aperture::Word;
+        f.begin()?;
+        let snap = f.hold(110)?;
+        let mut tx = f.admit(111, snap, [Fixture::candidate(109)?])?;
+        let before = (f.bus.borrow().l1, f.bus.borrow().l2);
+        assert!(matches!(
+            f.owner.service(
+                &mut f.registers,
+                NonZeroU64::MIN,
+                &mut tx,
+                NonZeroU32::MIN,
+                |_| {},
+                || 120,
+            ),
+            Err(WorkError::Route(Error::Register(
+                wireless_mt7925::mmio::Error::PageMismatch
+            )))
+        ));
+        assert_eq!((f.bus.borrow().l1, f.bus.borrow().l2), before);
+        assert_eq!(f.bus.borrow().page_accesses, 2);
+        assert_eq!(f.bus.borrow().device.writes, 0);
+        assert_eq!(f.bus.borrow().acks, 0);
+        assert!(f.owner.active());
+        // A read-only probe did not modify the engine. The original
+        // transaction can be cancelled and restored using exact addresses.
+        check(
+            f.owner
+                .cancel(&mut f.registers, NonZeroU64::MIN, &mut tx, |_| {}),
+        )?;
+        assert_eq!(f.bus.borrow().acks, 1);
+        check(f.owner.restore(&mut f.registers, NonZeroU64::MIN))?;
+        assert_eq!(f.bus.borrow().route, 0xd803);
+        assert!(!f.owner.active());
+        Ok(())
+    }
+
+    #[test]
+    fn wrong_firmware_boot_and_unnegotiated_route_cannot_publish() -> Result<(), String> {
+        let mut f = Fixture::new()?;
+        let mut other = Digests::WYSE;
+        other.ram[0] ^= 1;
+        assert!(Profile::qualify(EPOCH, Identity::WYSE, other).is_none());
+        let epoch = Epoch {
+            generation: NonZeroU64::new(2).ok_or("epoch")?,
+            ..EPOCH
+        };
+        assert_eq!(
+            f.owner
+                .begin(&mut f.registers, epoch, NonZeroU64::MIN, || 100),
+            Err(Error::State)
+        );
+        f.bus.borrow_mut().device.registers.insert(STATE, 5);
+        assert!(f.begin().is_err());
+        assert_eq!(f.bus.borrow().route_writes, 0);
+        assert!(!f.owner.active());
+        Ok(())
+    }
+
+    #[test]
+    fn ambiguous_publication_and_ack_are_not_retryable() -> Result<(), String> {
+        let mut f = Fixture::new()?;
+        f.bus.borrow_mut().fail_route = true;
+        assert!(f.begin().is_err());
+        assert!(f.owner.active());
+        assert!(f.owner.faulted());
+        assert_eq!(f.bus.borrow().route, 0xd001);
+        assert_eq!(
+            f.owner.restore(&mut f.registers, NonZeroU64::MIN),
+            Err(Error::Recovery)
+        );
+        assert_eq!(f.bus.borrow().route_writes, 1);
+
+        let mut f = Fixture::new()?;
+        f.begin()?;
+        let snap = f.hold(110)?;
+        let mut tx = f.admit(111, snap, [Fixture::candidate(109)?])?;
+        f.bus.borrow_mut().ignore_ack = true;
+        assert_eq!(
+            f.owner
+                .cancel(&mut f.registers, NonZeroU64::MIN, &mut tx, |_| {}),
+            Err(WorkError::Route(Error::Readback))
+        );
+        assert!(f.owner.active());
+        assert!(f.owner.faulted());
+        assert!(
+            f.owner
+                .cancel(&mut f.registers, NonZeroU64::MIN, &mut tx, |_| {})
+                .is_err()
+        );
+        assert_eq!(f.bus.borrow().acks, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn expired_unadmitted_latch_can_be_discarded_without_a_measurement() -> Result<(), String> {
+        let mut f = Fixture::new()?;
+        f.begin()?;
+        let snap = f.hold(110)?;
+        assert!(f.admit(211, snap, [Fixture::candidate(109)?]).is_err());
+        assert_eq!(f.bus.borrow().acks, 0);
+        check(f.owner.discard(&mut f.registers, NonZeroU64::MIN, snap))?;
+        assert_eq!(f.bus.borrow().acks, 1);
+        assert_eq!(f.bus.borrow().device.writes, 0);
+        assert!(f.observe(212).is_err());
+        check(f.owner.restore(&mut f.registers, NonZeroU64::MIN))?;
+        assert_eq!(f.bus.borrow().route, 0xd803);
+        assert!(!f.owner.active());
+        Ok(())
+    }
+
+    #[test]
+    fn completed_measurement_with_ambiguous_ack_never_escapes_service() -> Result<(), String> {
+        let mut f = Fixture::new()?;
+        f.begin()?;
+        let snap = f.hold(110)?;
+        let mut tx = f.admit(111, snap, [Fixture::candidate(109)?])?;
+        f.bus.borrow_mut().ignore_ack = true;
+        loop {
+            match f.service(&mut tx) {
+                Ok(None) => {}
+                Err(_) => break,
+                Ok(Some(_)) => return Err("unretired measurement escaped".into()),
+            }
+        }
+        assert_eq!(f.bus.borrow().acks, 1);
+        assert!(f.owner.faulted());
+        assert!(f.service(&mut tx).is_err());
+        assert_eq!(f.bus.borrow().acks, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_remap_restoration_closes_the_original_latch_without_ack() -> Result<(), String> {
+        let mut f = Fixture::new()?;
+        f.begin()?;
+        let snap = f.hold(110)?;
+        let mut tx = f.admit(111, snap, [Fixture::candidate(109)?])?;
+        f.bus.borrow_mut().fail_restore = true;
+        assert!(f.service(&mut tx).is_err());
+        assert!(f.registers.is_faulted());
+        assert!(f.owner.faulted());
+        assert!(f.owner.active());
+        assert_eq!(f.bus.borrow().acks, 0);
+        assert!(f.service(&mut tx).is_err());
+        assert!(f.owner.restore(&mut f.registers, NonZeroU64::MIN).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn changed_latch_never_executes_or_acknowledges_original_report() -> Result<(), String> {
+        let mut f = Fixture::new()?;
+        f.begin()?;
+        let snap = f.hold(110)?;
+        let mut tx = f.admit(111, snap, [Fixture::candidate(109)?])?;
+        f.bus
+            .borrow_mut()
+            .device
+            .registers
+            .insert(0x0225_dab8, 1 << 16);
+        assert!(f.service(&mut tx).is_err());
+        assert!(f.owner.faulted());
+        assert_eq!(f.bus.borrow().device.writes, 0);
+        assert_eq!(f.bus.borrow().acks, 0);
+        assert!(f.owner.restore(&mut f.registers, NonZeroU64::MIN).is_err());
+        Ok(())
+    }
 }

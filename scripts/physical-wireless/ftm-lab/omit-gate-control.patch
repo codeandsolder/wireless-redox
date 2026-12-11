@@ -1,0 +1,45 @@
+--- a/capture.c
++++ b/capture.c
+@@ -546,0 +547,4 @@
++    if (native_omit_gate_bit > 2 ||
++        (native_omit_gate_bit && (!native_measure || native_repeat != 7 ||
++                                 native_counter_control)))
++        return -EINVAL;
+--- a/native_probe.h
++++ b/native_probe.h
+@@ -100,0 +101,7 @@
++/* Full-estimator experimental variant: mode1 omits only active bank
++ * +4 bit1; mode2 omits bit1 on both logical enable register pairs.
++ * Every changed request is explicitly traced separately (op2).
++ * No fabricated physical readback, no range publication. */
++static unsigned int native_omit_gate_bit;
++module_param(native_omit_gate_bit, uint, 0400);
++
+@@ -449,0 +457,27 @@
++    if (native_omit_gate_bit &&
++        (address == 0x83080004 ||
++         (native_omit_gate_bit == 2 &&
++          (address == 0x83080008 || address == 0x83090004 ||
++           address == 0x83090008)))) {
++        u32 reg_value = readl(ctx->bar + offset);
++        if (reg_value == U32_MAX || (reg_value & BIT(1)) ||
++            ((value ^ reg_value) & ~0x20000002))
++            return -EIO;
++        if (native_cap.trace_count + 4 > TRACE_CAP)
++            return -ENOSPC;
++        rc = native_record(address, reg_value, 0);
++        if (rc) return rc;
++        if (value & BIT(1)) {
++            rc = native_record(address, value, 2);
++            if (rc) return rc;
++            value &= ~BIT(1);
++        }
++        writel(value, ctx->bar + offset);
++        rc = native_record(address, value, 1);
++        if (rc) return rc;
++        reg_value = readl(ctx->bar + offset);
++        if (reg_value == U32_MAX || (reg_value & 0x20000002) !=
++            (value & 0x20000002))
++            return -EIO;
++        return native_record(address, reg_value, 0);
++    }

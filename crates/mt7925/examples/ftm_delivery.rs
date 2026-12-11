@@ -12,6 +12,11 @@ use std::{
 use wireless_ieee80211::{frame::Frame, ranging::Ftm, scatter::Span};
 use wireless_mt7925::{ftm::TimingReport, mac_rx};
 
+#[path = "support/ftm_clock_bridge.rs"]
+mod clock_bridge;
+#[path = "support/ftm_gate_trace.rs"]
+mod gate_trace;
+
 type Result<T> = std::result::Result<T, String>;
 
 fn check<T, E: std::fmt::Debug>(result: std::result::Result<T, E>) -> Result<T> {
@@ -87,6 +92,7 @@ struct Action {
     followup: u8,
     sequence: u16,
     retry: bool,
+    rxd_timestamp: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -170,6 +176,7 @@ fn rx_record(time: u64, raw: &[u8], peers: Peers) -> Result<Record> {
         followup: frame.feedback().map_or(0, |f| f.token.get()),
         sequence: u16::from_le_bytes(bytes(raw, 22)?),
         retry: frame.header().control.retry(),
+        rxd_timestamp: rx.timestamp,
     }))
 }
 
@@ -533,6 +540,7 @@ fn analyze(path: &Path, peers: Peers) -> Result<()> {
         )?;
     }
     let events = events(path, &receipts)?;
+    clock_bridge::analyze(path, &actions, &receipts, &events, acks)?;
     let mut samples = Samples::new();
     let mut previous_end = None;
     let mut previous_ack = None;
@@ -595,7 +603,11 @@ fn analyze(path: &Path, peers: Peers) -> Result<()> {
 }
 
 fn main() -> Result<()> {
-    let mut args = env::args_os().skip(1);
+    let mut args = env::args_os().skip(1).peekable();
+    let require_gates = args.peek().is_some_and(|arg| arg == "--clock-safe-gates");
+    if require_gates {
+        args.next();
+    }
     let peers = Peers {
         responder: address(
             args.next()
@@ -621,6 +633,9 @@ fn main() -> Result<()> {
     )?;
     for path in paths {
         analyze(&path, peers).map_err(|e| format!("{}: {e}", path.display()))?;
+        if require_gates {
+            gate_trace::analyze(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
     }
     Ok(())
 }
