@@ -1021,39 +1021,39 @@ mod hif {
     }
 }
 
-// Actual Wyse register read, ordered-response capture: 0x820d811c.
-// Only the first 60 response bytes were captured. The recorded DMA extent
-// is 1536; the remaining bytes below deliberately model opaque padding.
-const REGISTER_REQUEST: [u8; 68] = [
-    0x44, 0x00, 0x00, 0x41, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x24, 0x00, 0x0d, 0x00, 0x00, 0xa0, 0x00, 0x07, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0c, 0x00, 0x1c, 0x81, 0x0d, 0x82, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00,
+// Exact-length two-register request, derived from the stock query ABI
+// and the successful batch experiments. The response values are captured
+// retired WTBL DW7/DW33 values; no artificial 1536-byte padding is added.
+const REGISTER_ADDRESSES: [u32; 2] = [0x820d_811c, 0x820d_8184];
+const REGISTER_REQUEST: [u8; 28] = [
+    0, 0, 0, 0, 0, 0, 12, 0, 0x1c, 0x81, 0x0d, 0x82, 0, 0, 0, 0, 0, 0, 12, 0, 0x84, 0x81, 0x0d,
+    0x82, 0, 0, 0, 0,
 ];
-const REGISTER_RESPONSE: [u8; 60] = [
-    0x00, 0x06, 0x00, 0x38, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0xe0, 0x05, 0x00, 0x38, 0x06, 0x07, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x0c, 0x00, 0x1c, 0x81, 0x0d, 0x82, 0xff, 0xff, 0xff, 0xff,
-];
+const REGISTER_VALUES: [u32; 2] = [u32::MAX, 0x7eff];
 
 fn register_frame(sequence: u8) -> Frame {
     let mut frame = packet(sequence, 2);
-    frame.data = vec![0xa5; 1536];
-    frame.data[..60].copy_from_slice(&REGISTER_RESPONSE);
+    frame.data = vec![0; 72];
+    frame.data[..4].copy_from_slice(&0x3800_0048_u32.to_le_bytes());
+    frame.data[32..36].copy_from_slice(&0x3800_0028_u32.to_le_bytes());
+    frame.data[36] = 6;
     frame.data[37] = sequence;
+    frame.data[38] = 2;
+    frame.data[44..].copy_from_slice(&REGISTER_REQUEST);
+    frame.data[56..60].copy_from_slice(&REGISTER_VALUES[0].to_le_bytes());
+    frame.data[68..72].copy_from_slice(&REGISTER_VALUES[1].to_le_bytes());
     frame
 }
 
 #[test]
-fn captured_register_read_validates_address_and_preserves_full_width_value() -> Result<(), Error<u8>>
-{
-    use wireless_mt7925::mcu::RegisterRead;
-    let read = RegisterRead::new(0x820d_811c).ok_or(Error::InvalidCommand)?;
+fn register_batch_matches_every_address_before_retiring() -> Result<(), Error<u8>> {
+    use wireless_mt7925::mcu::RegisterQuery;
+    let mut request = [0; 28];
+    let query = RegisterQuery::encode(&REGISTER_ADDRESSES, &mut request).map_err(Error::Wire)?;
     let mut link = Mock::default();
     let mut wrong_address = register_frame(1);
-    wrong_address.data[52..56].copy_from_slice(&0x820d_8108u32.to_le_bytes());
+    // The first register is correct but the second is stale.
+    wrong_address.data[64..68].copy_from_slice(&0x820d_8108u32.to_le_bytes());
     let mut wrong_event = register_frame(1);
     wrong_event.data[36] = 7;
     let mut wrong_namespace = register_frame(1);
@@ -1071,27 +1071,33 @@ fn captured_register_read_validates_address_and_preserves_full_width_value() -> 
     let mut session = Session::new(EPOCH);
     let mut scratch = vec![0; 1536];
     let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
-    assert_eq!(transport.read_register(read)?, u32::MAX);
+    assert_eq!(
+        transport.read_registers(query)?.iter().collect::<Vec<_>>(),
+        REGISTER_VALUES
+    );
     assert!(transport.is_idle());
     assert_eq!(link.events, [6]);
     assert_eq!(link.writes.len(), 1);
-    let mut expected = REGISTER_REQUEST;
-    expected[39] = 1;
     assert_eq!(link.writes[0].0, RingKind::TxMcu);
-    assert_eq!(link.writes[0].1, expected[..48]);
-    assert_eq!(link.writes[0].2, expected[48..]);
+    let mut expected = [0; 48];
+    expected[..8].copy_from_slice(&[76, 0, 0, 0x41, 0, 0x40, 0, 0]);
+    expected[32..40].copy_from_slice(&[44, 0, 0x0d, 0, 0, 0xa0, 0, 1]);
+    expected[43] = 3;
+    assert_eq!(link.writes[0].1, expected);
+    assert_eq!(link.writes[0].2, REGISTER_REQUEST);
     Ok(())
 }
 
 #[test]
-fn invalid_register_responses_do_not_retire_the_session() -> Result<(), Error<u8>> {
-    use wireless_mt7925::mcu::{Error as WireError, RegisterRead};
-    let read = RegisterRead::new(0x820d_811c).ok_or(Error::InvalidCommand)?;
+fn invalid_register_batches_fault_the_original_session() -> Result<(), Error<u8>> {
+    use wireless_mt7925::mcu::{Error as WireError, RegisterQuery};
+    let mut request = [0; 28];
+    let query = RegisterQuery::encode(&REGISTER_ADDRESSES, &mut request).map_err(Error::Wire)?;
     for (frame, expected) in [
         (
             {
                 let mut frame = register_frame(1);
-                frame.data[44..60].fill(0);
+                frame.data[60..64].fill(0);
                 frame
             },
             session::Error::Wire(WireError::InvalidRegisterResponse),
@@ -1099,10 +1105,18 @@ fn invalid_register_responses_do_not_retire_the_session() -> Result<(), Error<u8
         (
             {
                 let mut frame = register_frame(1);
-                frame.data.truncate(59);
+                frame.data.truncate(71);
                 frame
             },
             session::Error::Wire(WireError::TruncatedResponse),
+        ),
+        (
+            {
+                let mut frame = register_frame(1);
+                frame.data.push(0);
+                frame
+            },
+            session::Error::Wire(WireError::InvalidRegisterResponse),
         ),
         (
             {
@@ -1118,9 +1132,12 @@ fn invalid_register_responses_do_not_retire_the_session() -> Result<(), Error<u8
         let mut session = Session::new(EPOCH);
         let mut scratch = vec![0; 1536];
         let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
-        assert_eq!(transport.read_register(read), Err(Error::Session(expected)));
         assert_eq!(
-            transport.read_register(read),
+            transport.read_registers(query),
+            Err(Error::Session(expected))
+        );
+        assert_eq!(
+            transport.read_registers(query),
             Err(Error::Session(session::Error::RecoveryRequired))
         );
     }
@@ -1128,26 +1145,29 @@ fn invalid_register_responses_do_not_retire_the_session() -> Result<(), Error<u8
 }
 
 #[test]
-fn register_read_rejects_mismatched_request_before_publication() -> Result<(), Error<u8>> {
-    use wireless_mt7925::{mcu::RegisterRead, session::Reply};
-    let read = RegisterRead::new(0x820d_811c).ok_or(Error::InvalidCommand)?;
-    let other = RegisterRead::new(0x820d_8108).ok_or(Error::InvalidCommand)?;
-    assert!(RegisterRead::new(0x820d_811d).is_none());
-    assert!(RegisterRead::new(0x9900_0000).is_none());
+fn register_batch_rejects_bad_request_before_publication() -> Result<(), Error<u8>> {
+    use wireless_mt7925::{
+        mcu::{Error as WireError, RegisterQuery},
+        session::Reply,
+    };
+    let mut request = [0; 28];
+    let query = RegisterQuery::encode(&REGISTER_ADDRESSES, &mut request).map_err(Error::Wire)?;
     let mut link = Mock::default();
     let mut session = Session::new(EPOCH);
     let mut scratch = vec![0; 1536];
     let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+    let mut bad = REGISTER_REQUEST;
+    bad[16..20].fill(0);
     assert_eq!(
-        transport.transact(
-            RegisterRead::COMMAND,
-            Reply::RegisterRead(read),
-            &other.request()
-        ),
-        Err(Error::InvalidCommand)
+        transport.transact(RegisterQuery::COMMAND, Reply::Registers, &bad),
+        Err(Error::Wire(WireError::InvalidRegisterRequest))
     );
     assert_eq!(
-        transport.transact(CMD, Reply::RegisterRead(read), &read.request()),
+        transport.transact(CMD, Reply::Registers, query.request()),
+        Err(Error::Session(session::Error::ReplyPolicy))
+    );
+    assert_eq!(
+        transport.transact(RegisterQuery::COMMAND, Reply::Expected, query.request()),
         Err(Error::Session(session::Error::ReplyPolicy))
     );
     assert!(transport.is_idle());

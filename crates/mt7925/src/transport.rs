@@ -83,11 +83,25 @@ impl Received {
         session: &mut Session,
         scratch: &'a [u8],
     ) -> Result<Routed<'a>, session::Error> {
+        self.route_with_request(session, scratch, &[])
+    }
+
+    fn route_with_request<'a>(
+        &'a self,
+        session: &mut Session,
+        scratch: &'a [u8],
+        request: &[u8],
+    ) -> Result<Routed<'a>, session::Error> {
         let packet = scratch
             .get(..self.len)
             .ok_or(session::Error::Wire(mcu::Error::TruncatedResponse))?;
         Ok(
-            match session.receive(self.origin.epoch(), self.origin.ring(), packet)? {
+            match session.receive_with_request(
+                self.origin.epoch(),
+                self.origin.ring(),
+                packet,
+                request,
+            )? {
                 Ingress::Event(event) => Routed::Event(Observation {
                     origin: &self.origin,
                     event,
@@ -315,10 +329,8 @@ impl<'a, L: Link> SessionTransport<'a, L> {
         payload: &[u8],
         publish: impl FnOnce(&mut L, RingKind, &[u8], &[u8]) -> Result<(), Publication<L::Error>>,
     ) -> Result<Ticket, Error<L::Error>> {
-        if let Reply::RegisterRead(read) = reply
-            && payload != read.request()
-        {
-            return Err(Error::InvalidCommand);
+        if reply == Reply::Registers {
+            mcu::RegisterQuery::parse(payload).map_err(Error::Wire)?;
         }
         let mut header = [0; mcu::LEGACY_HEADER_LEN];
         let ticket = self
@@ -367,21 +379,24 @@ impl<'a, L: Link> SessionTransport<'a, L> {
         self.transact_using(command, reply, payload, L::publish)
     }
 
-    /// Read a register through firmware, matching the address on the MCU ring
-    /// before releasing the transaction reservation.
+    /// Read a complete register batch through firmware, matching every
+    /// address on the MCU receive ring before releasing the reservation.
     ///
     /// # Errors
     /// Publication, timeout, response validation or transport failure.
-    pub fn read_register(&mut self, read: mcu::RegisterRead) -> Result<u32, Error<L::Error>> {
+    pub fn read_registers(
+        &mut self,
+        query: mcu::RegisterQuery<'_>,
+    ) -> Result<mcu::RegisterValues<'_>, Error<L::Error>> {
         let response = self.transact(
-            mcu::RegisterRead::COMMAND,
-            Reply::RegisterRead(read),
-            &read.request(),
+            mcu::RegisterQuery::COMMAND,
+            Reply::Registers,
+            query.request(),
         )?;
         let Response::Data(payload) = response else {
             return Err(Error::Wire(mcu::Error::WrongCommand));
         };
-        read.decode(payload).map_err(Error::Wire)
+        query.decode(payload).map_err(Error::Wire)
     }
 
     /// Stage the command, execute its actual producer update under the
@@ -418,7 +433,7 @@ impl<'a, L: Link> SessionTransport<'a, L> {
         }
         let deadline = self.deadline()?;
         let ticket = self.publish_using(command, reply, payload, publish)?;
-        let len = match self.wait(ticket, deadline) {
+        let len = match self.wait(ticket, deadline, payload) {
             Ok(len) => len,
             Err(error) => {
                 self.session.invalidate();
@@ -426,7 +441,7 @@ impl<'a, L: Link> SessionTransport<'a, L> {
             }
         };
         reply
-            .decode(command, ticket.sequence(), &self.scratch[..len])
+            .decode(command, ticket.sequence(), &self.scratch[..len], payload)
             .map_err(Error::Wire)
     }
 
@@ -516,11 +531,16 @@ impl<'a, L: Link> SessionTransport<'a, L> {
         }
     }
 
-    fn wait(&mut self, ticket: Ticket, deadline: u64) -> Result<usize, Error<L::Error>> {
+    fn wait(
+        &mut self,
+        ticket: Ticket,
+        deadline: u64,
+        request: &[u8],
+    ) -> Result<usize, Error<L::Error>> {
         loop {
             let frame = self.receive_frame(deadline)?;
             match frame
-                .route(self.session, self.scratch)
+                .route_with_request(self.session, self.scratch, request)
                 .map_err(Error::Session)?
             {
                 Routed::Event(observation) => self.link.event(observation).map_err(Error::Event)?,
