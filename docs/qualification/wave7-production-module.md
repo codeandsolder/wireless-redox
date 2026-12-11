@@ -1791,3 +1791,39 @@ SHA256 cb96732dd432a9fe7642c057f3c8e1eecea2c41e115acb5a9879af180b018852.
 257 cfg80211,71 ieee80211), max 2032 bytes; none exceeds 2048.
 This normal-kernel build is compile-only, not a physical admission.
 The fourth isolated monitor diagnostic remains independently pinned.
+
+## Native monitor parser physical result and current-main integration (2026-12-11)
+
+The retained fourth diagnostic, using RAM-uploaded source e36b0750,
+successfully registered both native PHYs and three remote processors.
+Terminal PPDU markers have no body: decode tag 293 before body-length
+validation, and distinguish the MRV length field from its flag bits.
+This fixes the observed RX monitor failure without suppressing a fault.
+On boot 9d6abf84-9d58-4b1c-8e5e-1348ebd0036e at uptime 296.36s,
+monitor IRQ109 had reached 64883 and IRQ74 342. No recurrence was observed.
+This is discovery, not AP operation or a DMA-retirement qualification.
+Original staged FIT retained; do not restore stock between attempts.
+
+Reconciliation b770c4e7 incorporates the full prior native composition,
+original ordered HTC delivery, clock/broadcast handling, RF admission,
+and link-removal fences. 252 focused regression tests passed (8 binaries).
+Actual ARM64 native module links against the verified normal production
+kernel ABI: SHA256 6c749ab8f96731fea03e2d1b214dfe588114f38f718c169965dd1ee8eb4953fe.
+3304 measured frames, maximum 2032 bytes (1415 module, 1100 ath12k,
+461 mac80211, 257 cfg80211, 71 ieee80211). ABI receipt unchanged.
+The current production composition requires dma_map_page_no_bounce;
+the older staged diagnostic kernel does not export it. Do not substitute
+an unqualified DMA API. The linked module is compile-only and not a
+candidate for upload to the older diagnostic kernel.
+Strict workspace revalidation interrupted by managed cache deployment:
+client rejects /dev/null as a non-regular configuration file. No cache
+bypass or new server. Earlier focused test pass remains valid.
+
+AP integration is separately preserved at
+integration/wave7-ap-frontend-20261211, e5f55034. It joins queued #356
+control owners to the reconciled native source, preserves TWT peer
+drainage and original ownership transitions, and resolves a key epoch
+validation conflict through a shared check used by TX and drained-peer
+admission. It does not yet attach those owners to an AP frontend.
+Native AP probe revalidation and hosted tests remain outstanding.
+Production teardown requires the actual #354 isolation backend.
