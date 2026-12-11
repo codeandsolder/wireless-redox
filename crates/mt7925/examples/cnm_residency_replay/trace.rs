@@ -173,7 +173,11 @@ impl Envelope {
             .candidates
             .get_mut(kind)
             .ok_or("unknown candidate module")?;
-        if *seen || !hex(version, 24) || !hex(build, 40) || fields.next().is_some() {
+        if *seen
+            || !(hex(version, 23) || hex(version, 24))
+            || !hex(build, 40)
+            || fields.next().is_some()
+        {
             return Err("invalid or duplicate candidate identity".into());
         }
         *seen = true;
