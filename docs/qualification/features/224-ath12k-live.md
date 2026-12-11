@@ -1013,3 +1013,22 @@ adapter 1299 max 2032 B, mac80211 454 max 1744 B, limit 2048 B.
 Exact receipts: quality/clock-recovery-20261211-0009 on Asus.
 No hardware changes. This is implementation publication, not #410
 physical acceptance.
+
+### 2026-12-11 serial recovery after PMLO, UL-OFDMA and PPDU publication
+
+Job 244 conflicted with the independently published original
+transport owners. Recovered both typed command admission guards,
+original target revalidation, and independent event routing rather
+than introducing an alternate receive or telemetry completion path.
+Mixed valid/truncated snapshot reports during an active UL-OFDMA
+transaction preserve its exact generation and phase, do not sample
+its latency clock, and leave the subsequent feedback/RX eligible.
+The first scoped recovery passed 242 hosted regressions and 2,663
+ARM64 stack frames (ath12k 1952, adapter 2032, mac80211 1744 maximum
+bytes). Reconciled again after PPDU publication: the direct and HTC
+PPDU paths preserve their original packet extents and credit route,
+independently of MLO offset and WMI snapshot records. PPDU's mixed
+capture test now uses the explicit original buffer timestamp, not a
+completion timestamp. Final focused hosted suite on 13fdf270:
+225 passed in seven binaries. Exact strict and ARM64 rebuild receipts
+are retained with the worker logs; no physical acceptance follows.
