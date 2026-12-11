@@ -1832,3 +1832,69 @@ Evidence is retained on Asus under
 /home/jan/analysis/mt7925-station-fence-20261210/
 pse-gate-ownership-20261211 and ser-runtime-guard-20261211.
 The old-WCID producer fence remains an independent qualification.
+
+### Station cleanup observation and register-query ABI (2026-12-11)
+
+The peer cleanup path requires three consecutive complete qualified
+PLE-empty observations. ROM 0x831892 performs three consecutive
+all-AC empty sweeps; the native tracker binds the original station
+incarnation and restarts on a busy observation or error. This uses
+the existing one-millisecond polling interval, not a claim about
+the ROM delay's time unit. Runtime observations also bracket their
+register transactions with reads of latched MCU recovery notifications
+(bits 1--5), without acknowledging the interrupt. A completed
+firmware recovery may have already cleared its internal state words.
+
+The delete chain e00a3cdc -> e00a3b1e -> e0029c2c -> e00775fa ->
+e007d03c -> e007c148 -> ROM 0x83bb98 clears LMAC/UMAC state.
+The error path can log failure without preventing inactive station
+bookkeeping (WCID ff, active 0). LMAC bank select is 0x820d4370,
+clear control 0x820d4374, update/busy control 0x820d4380; the LMAC
+entry window starts at 0x820d8000 with 256-byte stride, within a
+bank of 128 entries. ROM reads back DW2--9 (DW5 mask 0x0009ffff)
+and clears DW29--33. This is not a proof of all producer exclusion.
+
+Stock-driver Wyse experiments on the original disconnected interface
+showed 19 stable paired snapshots: 3 idle snapshots retained
+meaningful WTBL values; the other 16, during/after passive scan,
+returned all-zero WTBL words even for reserved entries 18/19.
+The SRAM identity was unchanged. Firmware-mediated reads recovered
+the meaningful register values. No raw UMAC keys were captured.
+The register-query decoder must not interpret a zero BAR result as
+proof of cleared hardware state.
+
+The stock unified register query is CID 0x0d, option 3, 20-byte
+payload (12-byte tag-zero TLV after four reserved bytes, four-byte
+reserved union tail). Event 6, option 2, echoes the address and
+full 32-bit value in the 12-byte TLV. The observed response occupies
+1536 bytes including the 44-byte RX descriptor; the decoder validates
+the complete TLV and does not interpret opaque trailing padding.
+104 parser-correlated requests/responses matched across sequence
+wraps, including valid values ffffffff and 00007eff. Unsupported
+SRAM reads returned an empty payload, not a valid zero-valued
+register TLV. A further ordered-response capture recorded 16 queries
+and 12 valid register replies on stock queue 1/hardware ring 0
+(native RxMcu), with no observer loss, mismatch or read errors.
+The native read-only API validates command, request bytes, sequence,
+event ID, namespace, ring, TLV extent and echoed address before
+retiring its transaction. A wrong-address reply cannot retire it;
+a malformed reply invalidates the transport session.
+
+Code ddce8a46 passed 98 focused tests (one ignored), strict
+all-target/all-feature Clippy and real Wyse module static qualification.
+Maximum module/MT7925/mac80211 frames 2040/1304/1688 bytes;
+module SHA256 f55034f3e012254e14d38f8c230857883d07b7a806033e61aa52f56d42eecc81.
+Code 80cd4aaf passed all 33 MCU/session/transport tests, including
+the captured register-read regressions. Stock device state restored,
+wired management preserved and all leases released.
+
+Evidence on Asus: /home/jan/analysis/mt7925-station-fence-20261210/
+wcid-callbacks-20261211, wtbl-retirement-20261211,
+wtbl-mcu-query-20261211 and wtbl-wire-query-20261211 (parser-metadata
+and ordered-response). Build/test logs:
+ /home/jan/build/wireless-redox/quality/mt7925-fence-20261211-0719.
+
+The register reader is a primitive for further hardware-table
+qualification, not an enabled WTBL-retirement predicate. The remaining
+physical per-association RX/TXS producer exclusion must be established
+before old WCIDs may be reused.
