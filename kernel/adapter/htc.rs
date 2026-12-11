@@ -375,7 +375,7 @@ impl<P: Protocol> Controller<P> {
                 .and_then(|bytes| bytes.first_chunk::<4>())
                 .is_some_and(|header| {
                     let id = wmi::Header::from_wire(*header).id;
-                    wmi_startup::is_discovery(id) || id == wmi::MessageId::READY
+                    wmi_startup::is_discovery(id) || id == wmi::MessageId::READY || id == wmi::MessageId::MLO_SETUP_COMPLETE
                 }),
             Event::Service {
                 service, payload, ..
@@ -603,6 +603,44 @@ impl<P: Protocol> Controller<P> {
             frame.into_reservation(),
             mapped,
         )
+    }
+
+    /// Stage a local MLO command using the original primary WMI owner.
+    fn prepare_mlo_command<const N: usize>(
+        &self,
+        prepare: impl FnOnce(&mut transport::Transport) -> core::result::Result<transport::CommandFrame<N>, transport::Error>,
+    ) -> core::result::Result<Pending, PrepareError> {
+        let (pipe, frame) = {
+            let mut ingress = self.shared.ingress.lock();
+            self.admission()?;
+            let transport = ingress.transport_mut()?;
+            let ready = transport.radio_ready().ok_or(transport::Error::RadioNotReady)?;
+            let pipe = transport.binding(ready.plan().endpoint()).ok_or(transport::Error::UnboundEndpoint)?.tx_pipe;
+            (pipe, prepare(transport)?)
+        };
+        let ticket = frame.ticket();
+        let mapped = self.map(frame.bytes());
+        self.finish_mapping(pipe, Some(Ticket::Startup(ticket)), frame.into_reservation(), mapped)
+    }
+
+    pub(super) fn prepare_mlo_setup(&self, setup: wireless_ath12k::wmi_mlo_setup::Setup) -> core::result::Result<Pending, PrepareError> {
+        self.prepare_mlo_command(|transport| transport.prepare_mlo_setup(setup))
+    }
+
+    pub(super) fn mlo_setup(&self) -> core::result::Result<Option<wireless_ath12k::wmi_mlo_setup::Receipt>, htc_ingress::Error> {
+        let mut ingress = self.shared.ingress.lock();
+        self.admission()?;
+        Ok(ingress.transport_mut()?.mlo_setup())
+    }
+
+    pub(super) fn prepare_mlo_ready(&self, permit: wireless_ath12k::wmi_mlo_setup::Ready) -> core::result::Result<Pending, PrepareError> {
+        self.prepare_mlo_command(|transport| transport.prepare_mlo_ready(permit))
+    }
+
+    pub(super) fn mlo_ready(&self) -> core::result::Result<Option<wireless_ath12k::wmi_mlo_setup::Ready>, htc_ingress::Error> {
+        let mut ingress = self.shared.ingress.lock();
+        self.admission()?;
+        Ok(ingress.transport_mut()?.mlo_ready())
     }
 
     /// Expose the accepted version for firmware ring setup.

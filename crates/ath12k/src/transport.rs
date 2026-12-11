@@ -87,6 +87,8 @@ pub enum Error {
     Radar(wmi_dfs::Error),
     /// Calibration-version response or correlation failed.
     CalibrationVersion(wmi_calibration::Error),
+    /// Original hardware-link group setup or completion failed.
+    MloSetup(crate::wmi_mlo_setup::Error),
     /// Original echo wire or reservation validation failed.
     Echo(wmi_echo::Error),
     /// Management RX event validation failed.
@@ -387,6 +389,8 @@ enum Operation {
     },
     Setup,
     WmiInit(wmi_init::Plan),
+    MloSetup(crate::wmi_mlo_setup::Setup),
+    MloReady(crate::wmi_mlo_setup::Ready),
     HttVersion {
         endpoint: Endpoint,
         metadata: htt::MetadataVersion,
@@ -985,6 +989,8 @@ pub struct Transport {
     discovered_plan: Option<wmi_init::Plan>,
     radio_ready: Option<RadioReady>,
     htt_version: Option<HttVersion>,
+    mlo_setup: Option<crate::wmi_mlo_setup::Receipt>,
+    mlo_ready: Option<crate::wmi_mlo_setup::Ready>,
     recovery_setup: Option<htt::umac_recovery::Setup>,
     recovery_start: Option<htt::umac_recovery::Start>,
     dfs_offload: Option<ControlTicket>,
@@ -1048,6 +1054,8 @@ impl TransportSlot {
             discovered_plan: None,
             radio_ready: None,
             htt_version: None,
+            mlo_setup: None,
+            mlo_ready: None,
             recovery_setup: None,
             recovery_start: None,
             dfs_offload: None,
@@ -1348,6 +1356,71 @@ impl Transport {
         let ready = self.radio_ready()?;
         let caps = self.discovery.as_ref()?.capabilities()?;
         (caps.boot == self.boot && caps.radio == ready.plan().radio()).then_some(caps)
+    }
+
+    /// Prepare the local hardware-group setup after INIT and HTT version.
+    /// No receipt is created until actual CE publication and firmware reply.
+    /// # Errors
+    /// Foreign or already completed setup, occupied lane or unavailable credits.
+    pub fn prepare_mlo_setup(
+        &mut self,
+        setup: crate::wmi_mlo_setup::Setup,
+    ) -> Result<CommandFrame<48>, Error> {
+        let ready = self.radio_ready().ok_or(Error::RadioNotReady)?;
+        if self.htt_version.is_none() {
+            return Err(Error::HttNotReady);
+        }
+        if setup.radio() != ready.radio() {
+            return Err(Error::MloSetup(crate::wmi_mlo_setup::Error::Foreign));
+        }
+        if self.mlo_setup.is_some() {
+            return Err(Error::MloSetup(crate::wmi_mlo_setup::Error::State));
+        }
+        let mut payload = [0; 32];
+        let length = setup.encode(&mut payload);
+        self.prepare_command(
+            Operation::MloSetup(setup),
+            ready.plan().endpoint(),
+            &payload[..length],
+        )
+    }
+
+    /// Retain the successful original setup event.
+    #[must_use = "correlate all physical setup completions before READY"]
+    pub const fn mlo_setup(&self) -> Option<crate::wmi_mlo_setup::Receipt> {
+        if matches!(self.lane, Lane::Running) {
+            self.mlo_setup
+        } else {
+            None
+        }
+    }
+
+    /// Prepare READY using the original group's all-member setup permit.
+    /// # Errors
+    /// Incomplete or foreign setup receipt, duplicate READY, or unavailable lane.
+    pub fn prepare_mlo_ready(
+        &mut self,
+        permit: crate::wmi_mlo_setup::Ready,
+    ) -> Result<CommandFrame<24>, Error> {
+        let ready = self.radio_ready().ok_or(Error::RadioNotReady)?;
+        if self.mlo_setup != Some(permit.receipt()) || self.mlo_ready.is_some() {
+            return Err(Error::MloSetup(crate::wmi_mlo_setup::Error::State));
+        }
+        self.prepare_command(
+            Operation::MloReady(permit),
+            ready.plan().endpoint(),
+            &permit.encode(),
+        )
+    }
+
+    /// Retain the original READY CE publication, not hardware completion.
+    #[must_use = "gate frontend and datapath publication on the complete group"]
+    pub const fn mlo_ready(&self) -> Option<crate::wmi_mlo_setup::Ready> {
+        if matches!(self.lane, Lane::Running) {
+            self.mlo_ready
+        } else {
+            None
+        }
     }
 
     /// Prepare the reference HTT version request after Unified Ready.
@@ -3296,6 +3369,8 @@ impl Transport {
     ) -> Result<(ControlTicket, Reservation), Error> {
         let expected = match operation {
             Operation::WmiInit(_)
+            | Operation::MloSetup(_)
+            | Operation::MloReady(_)
             | Operation::HttVersion { .. }
             | Operation::UmacRecoverySetup(_)
             | Operation::UmacRecoveryStart(_)
@@ -3583,9 +3658,10 @@ impl Transport {
 
     fn publish_command(&mut self, command: Command) {
         self.lane = match command.operation {
-            Operation::Connect { .. } | Operation::WmiInit(_) | Operation::HttVersion { .. } => {
-                Lane::Awaiting(command)
-            }
+            Operation::Connect { .. }
+            | Operation::WmiInit(_)
+            | Operation::MloSetup(_)
+            | Operation::HttVersion { .. } => Lane::Awaiting(command),
             Operation::Country { .. } => {
                 self.regulatory.invalidate();
                 Lane::Awaiting(command)
@@ -3620,6 +3696,10 @@ impl Transport {
             }
             Operation::UmacRecoveryStart(start) => {
                 self.recovery_start = Some(start);
+                Lane::Running
+            }
+            Operation::MloReady(permit) => {
+                self.mlo_ready = Some(permit);
                 Lane::Running
             }
             Operation::CalibrationVersion => {
@@ -3821,6 +3901,8 @@ impl Transport {
                     }
                     Operation::ScanStop(_) => self.scan_pending = None,
                     Operation::WmiInit(_)
+                    | Operation::MloSetup(_)
+                    | Operation::MloReady(_)
                     | Operation::HttVersion { .. }
                     | Operation::UmacRecoverySetup(_)
                     | Operation::UmacRecoveryStart(_)
@@ -4060,6 +4142,10 @@ impl Transport {
                 match id {
                     id if wmi_startup::is_discovery(id) => {
                         self.accept_discovery(endpoint, frame.payload, frame.trailer)?;
+                        return Ok(service);
+                    }
+                    wmi::MessageId::MLO_SETUP_COMPLETE => {
+                        self.accept_mlo_setup(endpoint, frame.payload, frame.trailer)?;
                         return Ok(service);
                     }
                     wmi::MessageId::READY => {
@@ -4575,6 +4661,49 @@ impl Transport {
         if matches!(receipt.completion, vdev::Completion::StartFailed(_)) {
             self.lane = Lane::Faulted;
         }
+        Ok(receipt)
+    }
+
+    fn accept_mlo_setup(
+        &mut self,
+        endpoint: Endpoint,
+        payload: &[u8],
+        trailer: Trailer<'_>,
+    ) -> Result<(), Error> {
+        let result = self.validate_mlo_setup(endpoint, payload, trailer);
+        match result {
+            Ok(receipt) => {
+                self.mlo_setup = Some(receipt);
+                self.lane = Lane::Running;
+                Ok(())
+            }
+            Err(error) => {
+                self.lane = Lane::Faulted;
+                Err(error)
+            }
+        }
+    }
+
+    fn validate_mlo_setup(
+        &mut self,
+        endpoint: Endpoint,
+        payload: &[u8],
+        trailer: Trailer<'_>,
+    ) -> Result<crate::wmi_mlo_setup::Receipt, Error> {
+        let Lane::Awaiting(Command {
+            operation: Operation::MloSetup(setup),
+            ..
+        }) = self.lane
+        else {
+            return Err(Error::ControlState);
+        };
+        let ready = self.radio_ready.ok_or(Error::RadioNotReady)?;
+        if endpoint != ready.plan().endpoint() || setup.radio() != ready.radio() {
+            return Err(Error::InvalidService);
+        }
+        let receipt =
+            crate::wmi_mlo_setup::Receipt::accept(setup, payload).map_err(Error::MloSetup)?;
+        self.apply_credits(trailer)?;
         Ok(receipt)
     }
 

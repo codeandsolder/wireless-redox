@@ -21,6 +21,8 @@ pub enum Response {
     WmiInit,
     /// HTT version: reference `HTT_TARGET_VERSION_TIMEOUT_HZ`.
     HttVersion,
+    /// Original hardware-group WMI setup completion.
+    MloSetup,
 }
 
 impl Response {
@@ -29,7 +31,7 @@ impl Response {
     pub const fn millis(self) -> u64 {
         match self {
             Self::Connect => 1_000,
-            Self::WmiInit => WMI_READY_MS,
+            Self::WmiInit | Self::MloSetup => WMI_READY_MS,
             Self::HttVersion => 3_000,
         }
     }

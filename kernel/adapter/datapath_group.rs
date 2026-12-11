@@ -10,7 +10,7 @@ use kernel::{prelude::*, sync::Arc};
 use wireless_ath12k::{
     peer,
     platform_lifecycle::{Admission, DevicesDrained, GroupDrained, Inventory, MAX_DEVICES},
-    runtime_start, rx_route,
+    runtime_start, rx_route, wmi_mlo_setup,
     transport::{BootIdentity, HttVersion, RadioReady},
 };
 
@@ -28,6 +28,7 @@ pub(super) struct Group {
     cookies: Option<KBox<spt::ArmedGroup>>,
     ready: [Option<peer::Member>; MAX_DEVICES],
     installed: bool,
+    mlo: Option<wmi_mlo_setup::Group>,
     links: rx_route::Links,
     routing: Option<Arc<Routing>>,
     origins: KVec<OriginOwners>,
@@ -58,6 +59,7 @@ impl Group {
                 cookies: None,
                 ready: [None; MAX_DEVICES],
                 installed: false,
+                mlo: None,
                 links: rx_route::Links::new(inventory),
                 routing: None,
                 origins,
@@ -73,14 +75,24 @@ impl Group {
         self.peers.same_group(peers)
     }
 
-    pub(super) fn milestones(&self) -> (bool, bool, bool, bool, runtime_start::Stage) {
+    pub(super) fn milestones(&self) -> (bool, bool, bool, bool, runtime_start::Stage, Option<wmi_mlo_setup::Phase>) {
         (
             self.cookies().is_some(),
             self.installed,
             self.pools.is_some(),
             self.primed,
             self.runtime.stage(),
+            self.mlo.as_ref().map(wmi_mlo_setup::Group::phase),
         )
+    }
+
+    /// Called once when the original QMI capability barrier seals.
+    pub(super) fn configure_mlo(&mut self, group: Option<wmi_mlo_setup::Group>) {
+        self.mlo = group;
+    }
+
+    pub(super) fn mlo(&mut self) -> Option<&mut wmi_mlo_setup::Group> {
+        self.mlo.as_mut()
     }
 
     pub(super) fn index(&self, boot: BootIdentity) -> Result<u8> {
@@ -141,6 +153,12 @@ impl Group {
         }
         let member = peer::Member::from_ready(&radio).map_err(|_| EINVAL)?;
         self.links.observe(radio.plan()).map_err(|_| EINVAL)?;
+        if let Some(group) = &mut self.mlo {
+            group.observe(radio.radio(), radio.plan().radio().hw_link()).map_err(|reason| {
+                pr_warn!("Wave7 MLO discovery rejected: {:?} radio={:?} link={}\n", reason, radio.radio(), radio.plan().radio().hw_link());
+                EINVAL
+            })?;
+        }
         self.ready[index] = Some(member);
         if self
             .inventory

@@ -155,7 +155,11 @@ impl Group {
         if state.native.status() == Status::Collecting {
             boot.observe_group(&mut state.native)?;
             match state.native.seal() {
-                Ok(()) => state.wake_all(),
+                Ok(()) => {
+                    let group = state.native.mlo_startup()?;
+                    state.datapath.configure_mlo(group);
+                    state.wake_all();
+                }
                 Err(qmi_group::Error::Incomplete) => return Ok(None),
                 Err(error) => return Err(error.into()),
             }
