@@ -94,6 +94,10 @@ retires a pending command nor proves applied configuration or multicast route.
   regression rejects direct retirement and mixed-command publication in
   either order without consuming credits or ringing the doorbell.
   The MU-EDCA AP fixture now represents its complete committed VDEV identity.
+  Strict all-target/all-feature Clippy passed for both native MAC and ath12k.
+  ARM64 Kbuild passed on the same source revision; all 19 identified
+  peer-priority frames remained below the limit, with maxima unchanged
+  at 1792 and 1344 bytes respectively.
 
 ## Remaining integration and acceptance
 
