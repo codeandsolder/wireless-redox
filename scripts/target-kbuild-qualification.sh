@@ -9,7 +9,7 @@
 #        wave7-package OPENWRT KERNEL DIAGNOSTIC_APK WPAD_APK COMMON_APK SCRATCH
 #        wave7-userspace OPENWRT KERNEL WPAD_APK COMMON_APK SCRATCH
 #        wave7-production-package OPENWRT KERNEL PRODUCTION_APK WPAD_APK COMMON_APK
-#            REBUILD_RECEIPT REGDB_APK DFS_APK NAND_SYSUPGRADE RAM_FIT SOURCE_ARCHIVE SOURCE_REV MODULE LAYOUT SCRATCH
+#            REBUILD_RECEIPT REGDB_APK DFS_APK NAND_SYSUPGRADE RAM_FIT SOURCE_ARCHIVE SOURCE_REV MODULE LAYOUT NEW_EVIDENCE_DIR
 set -eu
 
 # Use the actual Wave7 OpenWrt checkout's authoritative diagnostic APK
@@ -23,7 +23,7 @@ wave7_preflight() (
         *) echo "usage: $0 wave7-diagnostic-package OPENWRT KERNEL DIAGNOSTIC_APK SCRATCH" >&2
            echo "       $0 wave7-package OPENWRT KERNEL DIAGNOSTIC_APK WPAD_APK COMMON_APK SCRATCH" >&2
            echo "       $0 wave7-userspace OPENWRT KERNEL WPAD_APK COMMON_APK SCRATCH" >&2
-           echo "       $0 wave7-production-package OPENWRT KERNEL PRODUCTION_APK WPAD_APK COMMON_APK REBUILD_RECEIPT REGDB_APK DFS_APK NAND_SYSUPGRADE RAM_FIT SOURCE_ARCHIVE SOURCE_REV MODULE LAYOUT SCRATCH" >&2
+           echo "       $0 wave7-production-package OPENWRT KERNEL PRODUCTION_APK WPAD_APK COMMON_APK REBUILD_RECEIPT REGDB_APK DFS_APK NAND_SYSUPGRADE RAM_FIT SOURCE_ARCHIVE SOURCE_REV MODULE LAYOUT NEW_EVIDENCE_DIR" >&2
            exit 2 ;;
     esac
     scripts=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
@@ -54,7 +54,19 @@ wave7_preflight() (
         layout=$9
         shift 9
     fi
-    scratch=$(realpath "$1")
+    if [ "$phase" = production ]; then
+        evidence=$(realpath -m "$1")
+        test ! -e "$evidence" && test ! -L "$evidence"
+        mkdir -m 700 "$evidence"
+        printf '%s\n' incomplete > "$evidence/status"
+        scratch=$evidence
+        git -C "$scripts" rev-parse HEAD > "$evidence/wireless-verifier-revision"
+        sha256sum "$scripts/target-kbuild-qualification.sh" "$scripts/wave7-production-package.sh" \
+            "$scripts/wave7-root-inventory.py" "$scripts/wave7-userspace-closure.py" \
+            "$scripts/wave7-source-inventory.py" > "$evidence/verifier.sha256"
+    else
+        scratch=$(realpath "$1")
+    fi
     cd "$tree"
     config="$tree/.config"
     apk="$tree/staging_dir/host/bin/apk"
@@ -137,7 +149,7 @@ wave7_preflight() (
         "$tree/scripts/wave7/host/verify-wave7-ram-fit.sh" \
             "$ram_fit" "$ram_kernel" "$ram_debug" "$ram_dtb" "$image_root" "$work"
         "$scripts/wave7-production-package.sh" "$tree" "$kernel" "$wireless_apk" "$dfs_apk" \
-            "$receipt" "$image_root" "$archive" "$source_revision" "$module" "$layout" "$work"
+            "$receipt" "$image_root" "$archive" "$source_revision" "$module" "$layout" "$evidence/package"
     elif [ "$phase" != userspace ]; then
         test -x "$verifier"
         "$verifier" "$config" "$kernel" "$wireless_apk" "$apk" "$work"
@@ -365,6 +377,34 @@ wave7_preflight() (
     test "$(git rev-parse HEAD)" = "$revision"
     sha256sum -c "$work/inputs.sha256"
     if [ "$phase" = production ]; then
+        # The complete outer gate includes additional APK queries and
+        # target userspace checks after package/root admission. Revalidate
+        # the same extracted NAND root and original external inputs now.
+        test "$(cat "$evidence/package/status")" = verified-production-package-root
+        uv run --offline --no-project python -B "$scripts/wave7-root-inventory.py" \
+            --verify-report "$image_root" "$evidence/package/root-replay.json"
+        sha256sum -c "$evidence/package/inputs.sha256"
+        sha256sum -c "$evidence/package/installed-package-files.sha256"
+        cp "$work/inputs.sha256" "$work/repository.sha256" "$work/userspace-elf-closure.json" \
+            "$work/wpad.metadata" "$work/common.metadata" "$work/wpad.elf" \
+            "$work/hostapd.version" "$work/supplicant.version" "$work/iw.version" \
+            "$work/runtime-libraries" "$work/nand/metadata.json" "$work/nand/root.list" \
+            "$evidence/"
+        test "$(git -C "$scripts" rev-parse HEAD)" = "$(cat "$evidence/wireless-verifier-revision")"
+        sha256sum -c "$evidence/verifier.sha256"
+        # Seal every retained receipt, including package-level status,
+        # but not the complete-production status written last. Keep the
+        # input list outside the retained files and fail on enumeration.
+        (
+            cd "$evidence"
+            find . -maxdepth 2 -type f ! -path ./status \
+                ! -path './native-wave7-preflight.*/*' -print0 > "$work/evidence-files"
+            LC_ALL=C sort -z "$work/evidence-files" -o "$work/evidence-files"
+            xargs -0 sha256sum < "$work/evidence-files" > "$work/evidence.sha256"
+            mv "$work/evidence.sha256" evidence.sha256
+            sha256sum -c evidence.sha256
+        )
+        printf '%s\n' verified-production-nand-ram > "$evidence/status"
         printf '%s\n' 'WAVE7 PRODUCTION NAND/RAM PACKAGE AND USERSPACE PASS (no physical RF test)'
     elif [ "$phase" = userspace ]; then
         printf '%s\n' 'WAVE7 PRODUCTION USERSPACE PACKAGE PREFLIGHT PASS (no driver or image qualification)'
