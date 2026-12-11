@@ -5433,6 +5433,70 @@ fn wsi_load_is_committed_only_by_the_original_ce_publication() -> Result<(), Str
     })
 }
 
+#[test]
+fn wsi_scope_excludes_unrelated_publication_through_receipt_consumption() -> Result<(), String> {
+    use wireless_ath12k::wmi_echo::State;
+    with_peer_registry(|peers| {
+        let (mut transport, endpoint) = runtime_with_wsi()?;
+        let radio = transport.radio_ready().ok_or("radio")?.radio();
+        let mut owner = wsi_owner(&transport, NonZeroU64::MIN)?;
+        check(owner.observe(NonZeroU64::MIN, peers, &[]))?;
+        let frame = check(transport.prepare_wsi_load(&mut owner))?.ok_or("WSI")?;
+        let ticket = frame.ticket();
+        let echo = check(transport.prepare_echo())?;
+        let echo_ticket = echo.ticket();
+        let mut pending = [vdev_packet(frame, 1)?, vdev_packet(echo, 2)?];
+        let credits = transport.reserved(endpoint);
+        let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+        let mut tx = check(Tx::new(&mut Some((
+            initialize(HTC_PIPE)?.tx.ok_or("source")?,
+            Backend::default(),
+            &mut slots,
+        ))))?;
+        let rejected = Err(IoError::Owner(ce_owner::Error::Transport(
+            transport::Error::InvalidReservation,
+        )));
+        check(transport.publish_wsi_load(
+            &mut owner,
+            peers,
+            &[],
+            ticket,
+            |transport, peers| -> Result<(), String> {
+                assert_eq!(
+                    tx.submit_htc(HTC_PIPE, transport, &mut pending, Some(peers)),
+                    rejected
+                );
+                assert!(pending.iter().all(Option::is_some));
+                assert_eq!(transport.reserved(endpoint), credits);
+                assert_eq!(transport.echo_state(echo_ticket), State::Prepared);
+                assert_eq!(
+                    check(tx.submit_htc(HTC_PIPE, transport, &mut pending[..1], Some(peers)))?,
+                    1
+                );
+                assert!(pending[0].is_none());
+                assert_eq!(
+                    tx.submit_htc(HTC_PIPE, transport, &mut pending[1..], Some(peers)),
+                    rejected
+                );
+                assert_eq!(transport.echo_state(echo_ticket), State::Prepared);
+                Ok(())
+            },
+        ))??;
+        assert_eq!(
+            owner.submitted(radio),
+            Some(wireless_ath12k::wsi_load::Load::default())
+        );
+        assert_eq!(
+            check(tx.submit_htc(HTC_PIPE, &mut transport, &mut pending[1..], Some(peers)))?,
+            1
+        );
+        assert!(pending.iter().all(Option::is_none));
+        assert_eq!(transport.reserved(endpoint), 0);
+        assert_eq!(transport.echo_state(echo_ticket), State::Awaiting);
+        Ok(())
+    })
+}
+
 #[path = "support/ul_ofdma_owner.rs"]
 mod ul_ofdma_owner;
 
