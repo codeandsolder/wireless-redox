@@ -1982,13 +1982,10 @@ mod physical_route {
         }
     }
 
-    fn capture_table() -> Result<
-        (
-            wireless_mt7925::ftm::ingress::Table<Box<[wireless_mt7925::ftm::ingress::Slot]>>,
-            Expectation,
-        ),
-        String,
-    > {
+    type CaptureTable =
+        wireless_mt7925::ftm::ingress::Table<Box<[wireless_mt7925::ftm::ingress::Slot]>>;
+
+    fn capture_table() -> Result<(CaptureTable, Expectation), String> {
         use wireless_mt7925::ftm::ingress::{self, Slot, Table};
         let fixture = binding_fixture()?;
         let expected = fixture.expected;
@@ -2449,6 +2446,10 @@ mod physical_route {
         );
         drop(bus);
 
+        reject_divergent_selector(f)
+    }
+
+    fn reject_divergent_selector(mut f: Fixture) -> Result<(), String> {
         // A later physical readback that disagrees with a predicted
         // selector must invalidate the measurement before any ACK.
         {
