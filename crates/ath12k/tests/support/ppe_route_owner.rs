@@ -367,6 +367,34 @@ fn ppe_route_scope_rejects_mixed_and_foreign_commands_and_reuse() -> Result<(), 
         );
         assert!(pending.iter().all(Option::is_some));
         assert_eq!(transport.reserved(endpoint), 2);
+        let before = (transport.available(endpoint), transport.reserved(endpoint));
+        // Even direct retirement of a separate, valid reservation must
+        // not bypass the exclusive CE publication scope.
+        let extra = pending[1].take().ok_or("ordinary command")?;
+        let reservation =
+            check(
+                transport.publish_ppe_route(permit, peers, ticket, |transport, peers| {
+                    let rejected = transport
+                        .published(extra.reservation, Some(peers))
+                        .err()
+                        .ok_or("unrelated direct publish")?;
+                    assert_eq!(rejected.reason, transport::Error::InvalidReservation);
+                    let rejected = transport
+                        .cancel(rejected.reservation, Some(peers))
+                        .err()
+                        .ok_or("unrelated direct cancel")?;
+                    assert_eq!(rejected.reason, transport::Error::InvalidReservation);
+                    Ok::<_, String>(rejected.reservation)
+                }),
+            )??;
+        pending[1] = Some(ce_owner::HtcSend {
+            buffer: extra.buffer,
+            reservation,
+        });
+        assert_eq!(
+            (transport.available(endpoint), transport.reserved(endpoint)),
+            before
+        );
         // Detach and reuse the numeric slot; no stale enable may follow it.
         check(owner.detach(&mut (), port))?;
         trace.borrow_mut().drained = true;
