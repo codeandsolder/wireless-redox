@@ -585,7 +585,6 @@ pub(crate) struct Publication {
     twt_radio: Option<ControlTicket>,
     twt_dialog: Option<TwtCommit>,
     smps: Option<ControlTicket>,
-    has_packet: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -4244,8 +4243,8 @@ impl Transport {
         if self.boot != boot || reservation.boot != boot {
             return Err(Error::WrongBoot);
         }
-        if publication.smps.is_some()
-            || matches!(reservation.purpose, Purpose::Smps(_)) && publication.has_packet
+        if let Some(ticket) = self.smps_armed
+            && (reservation.purpose != Purpose::Smps(ticket) || publication.smps.is_some())
         {
             return Err(Error::InvalidReservation);
         }
@@ -4311,7 +4310,6 @@ impl Transport {
         if let Purpose::Smps(ticket) = reservation.purpose {
             publication.smps = Some(ticket);
         }
-        publication.has_packet = true;
         *total = next;
         if let Some(command) = command {
             publication.command = Some(ValidatedCommand(command));

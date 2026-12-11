@@ -217,13 +217,27 @@ fn reject_mixed(
     // A mixed doorbell cannot interleave another command with the
     // live authorization. Test both positions, retaining both owners.
     let unrelated = check(transport.prepare(endpoint, &0x4003_u32.to_le_bytes()))?;
-    let mut batch = [
-        pending[0].take(),
-        Some(ce_owner::HtcSend {
-            buffer: super::buffer(2, 12)?.ok_or("unrelated mapping")?,
-            reservation: unrelated,
-        }),
-    ];
+    let mut unrelated = [Some(ce_owner::HtcSend {
+        buffer: super::buffer(2, 12)?.ok_or("unrelated mapping")?,
+        reservation: unrelated,
+    })];
+    // Even an otherwise valid singleton cannot satisfy the scoped
+    // publication by substituting an unrelated reservation.
+    assert_eq!(
+        check(transport.publish_smps(
+            transport_ticket,
+            Authorization::Policy {
+                controller,
+                evidence
+            },
+            None,
+            |transport, peers| tx.submit_htc(HTC_PIPE, transport, &mut unrelated, peers),
+        ))?,
+        rejected
+    );
+    assert!(unrelated[0].is_some());
+    assert_eq!(transport.reserved(endpoint), 2);
+    let mut batch = [pending[0].take(), unrelated[0].take()];
     for _ in 0..2 {
         assert_eq!(
             check(transport.publish_smps(
