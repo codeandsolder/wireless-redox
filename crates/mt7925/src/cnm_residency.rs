@@ -105,10 +105,15 @@ pub fn decode(event: Event<'_>) -> Result<Option<Decoded<'_>>, Error> {
     if event.id != EVENT || event.options & 4 == 0 {
         return Ok(None);
     }
-    let (prefix, mut input) = event
-        .payload
-        .split_first_chunk::<4>()
-        .ok_or(Error::Geometry)?;
+    Ok(decode_payload(event.payload)?.map(|report| Decoded { report, event }))
+}
+
+/// Decode CNM payload geometry without creating an ingress identity.
+/// Caller must independently establish the event type.
+/// # Errors
+/// Truncated prefix, malformed TLV or invalid/duplicate tag zero.
+pub fn decode_payload(payload: &[u8]) -> Result<Option<Report>, Error> {
+    let (prefix, mut input) = payload.split_first_chunk::<4>().ok_or(Error::Geometry)?;
     let mut report = None;
     while !input.is_empty() {
         let (record, rest) = tlv::split(input)?;
@@ -131,7 +136,7 @@ pub fn decode(event: Event<'_>) -> Result<Option<Decoded<'_>>, Error> {
             return Err(Error::Geometry);
         }
     }
-    Ok(report.map(|report| Decoded { report, event }))
+    Ok(report)
 }
 
 /// Negotiated link identity supplied by its actual host owner.
