@@ -4113,6 +4113,22 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         Ok(None)
     }
 
+    /// Drain closed software owners after all host and scheduler producers
+    /// have joined whole-wiphy shutdown. No native packet/account is
+    /// retired here, and an original tracked cookie goes through status.
+    #[inline(never)]
+    pub(crate) fn drain_closed_device(&mut self) -> dispatch::Result<Option<Joined>> {
+        for index in 0..self.stations.len() {
+            let Some(id) = self.stations[index].as_ref().map(|owner| owner.id) else {
+                continue;
+            };
+            if let Some(joined) = self.drain(id)? {
+                return Ok(Some(joined));
+            }
+        }
+        Ok(None)
+    }
+
     /// Retire the shared peer only after its original queues and physical
     /// accounts joined. Native key/MLME/RF owners still require their own
     /// acknowledged retirement; no synthetic device fence is provided here.

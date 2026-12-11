@@ -386,6 +386,7 @@ impl<H: Host> Physical<H> {
         self.host.close()?;
         if let Some(publication) = &mut self.publication {
             publication.close()?;
+            publication.drain_software(&self.status)?;
         }
         self.closed = true;
         Ok(())
