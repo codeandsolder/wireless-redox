@@ -211,3 +211,13 @@ All 3149 frames satisfy the 2048-byte ceiling. Exact code revision,
 object digests, build logs and stack reports retained in coordinator
 admissions/wsi-final-20261211-0358. This does not advertise WSI
 capability or establish physical firmware application.
+
+Serial job 267 encountered the concurrently published clock-telemetry
+implementation (main 006fc00c). Recovery 8947cb06 preserves both
+ClockSnapshot and WsiLoad cancellation authority, MLO-offset receive
+dispatch, and the clock-reference compile probes. Combined hosted
+regressions: 223 passing (151 CE, 10 clock integration, 8 priority, 35
+PPE, 7 SMPS, 12 WSI), with strict Clippy for the library and CE, WSI,
+and clock-integration targets. The earlier exact ARM64 stack receipt
+above remains scoped to its recorded revision; the serial gate checks
+the new combined revision.
