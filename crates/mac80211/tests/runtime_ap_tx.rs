@@ -211,6 +211,56 @@ fn key(peer: &mut TestPeer) -> Test {
     check(peer.select_key(Some(0)))
 }
 
+fn verify_control_receipt(
+    radio: &mut TestRadio,
+    live: &TestLink<'_>,
+    control: tx::Route<tx::ApSource>,
+) -> Test {
+    let skb = packet(0x888e);
+    let ptr = skb.as_ptr();
+    let cookie = nz(4)?;
+    check(radio.enqueue_ap_control(
+        live,
+        control,
+        skb,
+        header,
+        ControlOptions {
+            no_encrypt: true,
+            cookie: Some(cookie),
+            now_us: 0,
+        },
+    ))?;
+    let q = selected(radio)?;
+    assert_eq!(q, control.queue());
+    let route = check(radio.selected_route(q))?;
+    assert_eq!(route, control.erase());
+    assert_eq!(radio.route(q), Err(Error::Stale));
+    let (skb, res) = check(radio.reserve_ap(live, q, |_| 31))?.into_parts();
+    assert_eq!(skb.as_ptr(), ptr);
+    let pub1 = check(radio.prepare_ap(live, res))?;
+    assert_eq!(pub1.protection(), Protection::Clear);
+    check(radio.arm_ap_batch(
+        &[pub1],
+        |p| p,
+        |_| {
+            Ok(link(
+                live.ap,
+                live.peer,
+                live.power_save,
+                live.port,
+                live.identity,
+            ))
+        },
+    ))?;
+    check(radio.return_queue(q, 1))?;
+    let done = check(radio.complete(pub1, Completion::Unmeasured, 2))?;
+    assert_eq!(done.status(), Some((control.erase(), cookie, true)));
+    assert!(done.ethernet().is_none());
+    assert_eq!(radio.pending_us(), 0);
+    drop(skb);
+    Ok(())
+}
+
 #[test]
 fn ap_control_then_keyed_data_with_sleep_and_revocation_between_mapping_and_doorbell() -> Test {
     let (mut ap, id) = ap()?;
@@ -234,37 +284,7 @@ fn ap_control_then_keyed_data_with_sleep_and_revocation_between_mapping_and_door
         port.authorize(peer.association(), true, peer.keys(), peer.selected_key()),
         Err(Error::Protection)
     );
-    let skb = packet(0x888e);
-    let ptr = skb.as_ptr();
-    let cookie = nz(4)?;
-    check(radio.enqueue_ap_control(
-        &link(&ap, &peer, &ps, &port, id),
-        control,
-        skb,
-        header,
-        ControlOptions {
-            no_encrypt: true,
-            cookie: Some(cookie),
-            now_us: 0,
-        },
-    ))?;
-    let q = selected(&mut radio)?;
-    assert_eq!(q, control.queue());
-    let route = check(radio.selected_route(q))?;
-    assert_eq!(route, control.erase());
-    assert_eq!(radio.route(q), Err(Error::Stale));
-    let (skb, res) =
-        check(radio.reserve_ap(&link(&ap, &peer, &ps, &port, id), q, |_| 31))?.into_parts();
-    assert_eq!(skb.as_ptr(), ptr);
-    let pub1 = check(radio.prepare_ap(&link(&ap, &peer, &ps, &port, id), res))?;
-    assert_eq!(pub1.protection(), Protection::Clear);
-    check(radio.arm_ap_batch(&[pub1], |p| p, |_| Ok(link(&ap, &peer, &ps, &port, id))))?;
-    check(radio.return_queue(q, 1))?;
-    let done = check(radio.complete(pub1, Completion::Unmeasured, 2))?;
-    assert_eq!(done.status(), Some((control.erase(), cookie, true)));
-    assert!(done.ethernet().is_none());
-    assert_eq!(radio.pending_us(), 0);
-    drop(skb);
+    verify_control_receipt(&mut radio, &link(&ap, &peer, &ps, &port, id), control)?;
     key(&mut peer)?;
     check(port.authorize(peer.association(), true, peer.keys(), peer.selected_key()))?;
     let original = rejected.packet;
@@ -500,9 +520,7 @@ fn allocated_ap_key_authority_retains_the_original_table_through_retirement() ->
     Ok(())
 }
 
-#[test]
-fn firmware_group_uses_self_link_and_original_gtk_through_terminal() -> Test {
-    use wireless_mac80211::runtime::tx::{GroupSource, group};
+fn firmware_group_ap() -> Test<(TestAp, LinkIdentity)> {
     let (mut ap, id) = ap()?;
     let native = check(ap.link_mut(id))?;
     let stop = check(native.stop())?;
@@ -517,6 +535,108 @@ fn firmware_group_uses_self_link_and_original_gtk_through_terminal() -> Test {
     }))?;
     check(native.publish(start))?;
     check(native.complete(start, ApOutcome::Applied))?;
+    Ok((ap, id))
+}
+
+fn verify_private_group_rotation(
+    radio: &mut TestRadio,
+    group: &tx::group::Group,
+    native: &ApLink<u32, u32>,
+    keys: &mut Keys<[u8; 16]>,
+    selected_key: Option<wireless_mac80211::rx_security::KeyEpoch>,
+    publication: &tx::Publication<tx::GroupSource>,
+) -> Test {
+    use wireless_mac80211::runtime::tx::group;
+    let mut new_material = Some([9u8; 16]);
+    let Install::Program(op) =
+        check(keys.stage(2, Algorithm::Ccmp128, None, &mut new_material, &mut None))?
+    else {
+        return Err("rotation programming".into());
+    };
+    let pending = group::Link {
+        group,
+        ap: native,
+        keys,
+        selected: selected_key,
+    };
+    assert_eq!(
+        radio.arm_group(&pending, publication),
+        Err(Error::Protection)
+    );
+    check(keys.finish_install(op, Outcome::Accepted))?;
+    let rotated = group::Link {
+        group,
+        ap: native,
+        keys,
+        selected: keys.epoch(2),
+    };
+    assert_eq!(
+        radio.arm_group(&rotated, publication),
+        Err(Error::PublicationChanged)
+    );
+    let foreign = Keys::<[u8; 16]>::new(
+        Scope::Group {
+            peer: group.source().peer,
+            link: nz(101)?,
+        },
+        false,
+    );
+    let foreign = group::Link {
+        keys: &foreign,
+        ..rotated
+    };
+    assert_eq!(
+        radio.arm_group(&foreign, publication),
+        Err(Error::Protection)
+    );
+    Ok(())
+}
+
+fn install_group_key(keys: &mut Keys<[u8; 16]>) -> Test {
+    let mut material = Some([7u8; 16]);
+    let Install::Program(op) =
+        check(keys.stage(1, Algorithm::Ccmp128, None, &mut material, &mut None))?
+    else {
+        return Err("group programming".into());
+    };
+    check(keys.finish_install(op, Outcome::Accepted))?;
+    Ok(())
+}
+
+fn verify_unkeyed_group_rejection(
+    radio: &mut TestRadio,
+    group: &tx::group::Group,
+    native: &ApLink<u32, u32>,
+    keys: &Keys<[u8; 16]>,
+) -> Test<Skb> {
+    use wireless_mac80211::runtime::tx::group;
+    let mut original = packet(0x0800);
+    original[..6].fill(0xff);
+    let pointer = original.as_ptr();
+    let rejection = radio
+        .enqueue_group(
+            &group::Link {
+                group,
+                ap: native,
+                keys,
+                selected: None,
+            },
+            original,
+            header,
+            0,
+        )
+        .err()
+        .ok_or("unencrypted group accepted")?;
+    assert_eq!(rejection.reason, Error::Protection);
+    assert_eq!(rejection.packet.as_ptr(), pointer);
+    Ok(rejection.packet)
+}
+
+#[test]
+fn firmware_group_uses_self_link_and_original_gtk_through_terminal() -> Test {
+    use wireless_mac80211::runtime::tx::{GroupSource, group};
+    let (ap, id) = firmware_group_ap()?;
+    let native = check(ap.link(id))?;
     let source = GroupSource {
         link: id,
         peer: nz(99)?,
@@ -537,32 +657,9 @@ fn firmware_group_uses_self_link_and_original_gtk_through_terminal() -> Test {
         },
         false,
     );
-    let mut original = packet(0x0800);
-    original[..6].fill(0xff);
+    let original = verify_unkeyed_group_rejection(&mut radio, &group, native, &keys)?;
     let pointer = original.as_ptr();
-    let rejection = radio
-        .enqueue_group(
-            &group::Link {
-                group: &group,
-                ap: native,
-                keys: &keys,
-                selected: None,
-            },
-            original,
-            header,
-            0,
-        )
-        .err()
-        .ok_or("unencrypted group accepted")?;
-    assert_eq!(rejection.reason, Error::Protection);
-    assert_eq!(rejection.packet.as_ptr(), pointer);
-    let mut material = Some([7u8; 16]);
-    let Install::Program(op) =
-        check(keys.stage(1, Algorithm::Ccmp128, None, &mut material, &mut None))?
-    else {
-        return Err("group programming".into());
-    };
-    check(keys.finish_install(op, Outcome::Accepted))?;
+    install_group_key(&mut keys)?;
     let selected_key = keys.epoch(1);
     let live = group::Link {
         group: &group,
@@ -575,7 +672,7 @@ fn firmware_group_uses_self_link_and_original_gtk_through_terminal() -> Test {
         .err()
         .ok_or("unicast accepted")?;
     assert_eq!(wrong.reason, Error::Protocol);
-    check(radio.enqueue_group(&live, rejection.packet, header, 1))?;
+    check(radio.enqueue_group(&live, original, header, 1))?;
     let q = selected(&mut radio)?;
     assert_eq!(check(radio.selected_route(q))?, route.erase());
     let (p, reservation) = check(radio.reserve_group(&live, q, |_| 100))?.into_parts();
@@ -595,48 +692,14 @@ fn firmware_group_uses_self_link_and_original_gtk_through_terminal() -> Test {
     );
     // A real key installation during private mapping cannot arm the old
     // publication even when its old key is still live during GTK overlap.
-    let mut new_material = Some([9u8; 16]);
-    let Install::Program(op) =
-        check(keys.stage(2, Algorithm::Ccmp128, None, &mut new_material, &mut None))?
-    else {
-        return Err("rotation programming".into());
-    };
-    let pending = group::Link {
-        group: &group,
-        ap: native,
-        keys: &keys,
-        selected: selected_key,
-    };
-    assert_eq!(
-        radio.arm_group(&pending, &publication),
-        Err(Error::Protection)
-    );
-    check(keys.finish_install(op, Outcome::Accepted))?;
-    let rotated = group::Link {
-        group: &group,
-        ap: native,
-        keys: &keys,
-        selected: keys.epoch(2),
-    };
-    assert_eq!(
-        radio.arm_group(&rotated, &publication),
-        Err(Error::PublicationChanged)
-    );
-    let foreign = Keys::<[u8; 16]>::new(
-        Scope::Group {
-            peer: source.peer,
-            link: nz(101)?,
-        },
-        false,
-    );
-    let foreign = group::Link {
-        keys: &foreign,
-        ..rotated
-    };
-    assert_eq!(
-        radio.arm_group(&foreign, &publication),
-        Err(Error::Protection)
-    );
+    verify_private_group_rotation(
+        &mut radio,
+        &group,
+        native,
+        &mut keys,
+        selected_key,
+        &publication,
+    )?;
     let rotated = group::Link {
         group: &group,
         ap: native,
