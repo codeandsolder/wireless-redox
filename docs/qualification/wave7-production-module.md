@@ -1760,3 +1760,20 @@ invariant slot storage to original page lifetime. No native source
 change. Packaging handoff #272 comment 7607376795; private
 ARM64 build outputs removed after receipt. The package owner
 must pin one exact source and independently qualify its artifact.
+
+Final combined #355 monitor/SMPS/spatial-reuse validation: 5e236971
+(merged e9e7309f), 170 focused tests passed (135 CE, 9 HTT,
+7 monitor, 7 SMPS, 12 spatial reuse). Full strict workspace
+fmt/Clippy/source policy passed, including 690 Rust files, all targets
+and all features. TWT/radar publication validation order preserved in
+57cd89a4; f1a6f458 isolates a wire assertion without changing native code.
+Fourth A/B source remains 8078400f; branch head 49b9323e adds only test
+and lint-fixture changes. Historical exact branch is not a full strict
+publication pass. Await the independently admitted #272/#404 image.
+
+Separate post-baseline powered REO diagnostic is checkpointed at
+integration/wave7-powered-diagnostic-20261211, 95a646f1 (native da6dd31a).
+See its docs/qualification/wave7-dma-fence.md for exact immutable image
+marker, one-shot admission, tests and retained ABI receipt. This is not
+part of the fourth monitor trial. Its successful target link and stack
+receipt do not authorize retirement or establish terminal fabric isolation.
