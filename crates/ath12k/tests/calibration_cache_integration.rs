@@ -81,6 +81,33 @@ fn check<T, E: core::fmt::Debug>(r: Result<T, E>) -> Result<T, String> {
     r.map_err(|error| format!("{error:?}"))
 }
 
+// A calibration-only or startup frame must never sample the manual
+// uplink trigger clock. Check every dispatch, including rejected frames.
+fn receive_calibration(
+    ingress: &mut Ingress<Box<TransportSlot>>,
+    packet: CpuReceived<Vec<u8>>,
+) -> wireless_ath12k::htc_ingress::Received<Vec<u8>> {
+    let sampled = core::cell::Cell::new(false);
+    let mut group = wireless_ath12k::dynamic_link::group_probe::GroupProbe::new(
+        &Inventory::new(&[Some(BOOT), None, None]).expect("test inventory"),
+    );
+    let received = ingress.receive(packet, None, &mut group, || {
+        sampled.set(true);
+        Stamp {
+            clock: Clock {
+                domain: NonZeroU64::MIN,
+                hz: NonZeroU64::MIN,
+            },
+            ticks: 0,
+        }
+    });
+    assert!(
+        !sampled.get(),
+        "calibration ingress sampled an unrelated UL OFDMA clock"
+    );
+    received
+}
+
 const fn indication(message: MessageId, payload: &[u8]) -> Datagram<'_> {
     Datagram {
         header: Header {
@@ -421,10 +448,8 @@ impl Harness {
         let ready = [
             0, 2, 16, 0, 8, 0, 0, 0, 1, 0, 128, 0, 0, 1, 9, 0, 1, 4, 0, 0, 0, 3, 0, 0,
         ];
-        let event = h
-            .ingress
-            .receive(h.htc.complete(&ready)?, Vec::as_slice, None);
-        check(event.result)?;
+        let event = receive_calibration(&mut h.ingress, h.htc.complete(&ready)?);
+        check(event.result())?;
         assert!(check(h.ingress.activate(&mut boot, ORIGIN))?);
         // Model the completed startup CE doorbells; runtime calibration
         // uses the real ring submission below.
@@ -432,11 +457,7 @@ impl Harness {
             let pending = check(h.ingress.next_control())?.ok_or("connection")?;
             check(check(h.ingress.transport_mut())?.published(pending.into_reservation(), None))?;
             let reply = htc_fixture::response(service, endpoint, 2048);
-            check(
-                h.ingress
-                    .receive(h.htc.complete(&reply)?, Vec::as_slice, None)
-                    .result,
-            )?;
+            check(receive_calibration(&mut h.ingress, h.htc.complete(&reply)?).result())?;
         }
         let setup = check(h.ingress.next_control())?.ok_or("setup")?;
         check(check(h.ingress.transport_mut())?.published(setup.into_reservation(), None))?;
@@ -469,11 +490,7 @@ impl Harness {
             .ok_or("WMI endpoint")?;
         for event in events {
             let frame = wmi_fixture::htc_event(endpoint, &event)?;
-            check(
-                self.ingress
-                    .receive(self.wmi.complete(&frame)?, Vec::as_slice, None)
-                    .result,
-            )?;
+            check(receive_calibration(&mut self.ingress, self.wmi.complete(&frame)?).result())?;
         }
         let plan = check(self.transport()?.wmi_plan(
             Chip::Ipq5332,
@@ -502,11 +519,7 @@ impl Harness {
         )?;
         check(self.transport()?.published(init.into_reservation(), None))?;
         let ready = wmi_fixture::ready(endpoint, 0)?;
-        check(
-            self.ingress
-                .receive(self.wmi.complete(&ready)?, Vec::as_slice, None)
-                .result,
-        )?;
+        check(receive_calibration(&mut self.ingress, self.wmi.complete(&ready)?).result())?;
         Ok((hardware, cookies))
     }
 
@@ -516,11 +529,7 @@ impl Harness {
             self.transport()?
                 .published(version.into_reservation(), None),
         )?;
-        check(
-            self.ingress
-                .receive(self.raw.complete(&[0, 0, 3, 0])?, Vec::as_slice, None)
-                .result,
-        )?;
+        check(receive_calibration(&mut self.ingress, self.raw.complete(&[0, 0, 3, 0])?).result())?;
         Ok(())
     }
 
@@ -749,13 +758,9 @@ fn original_ce_publication_and_ingress_own_calibration_exchange() -> Result<(), 
     assert!(pending.is_none());
     assert_eq!(h.tx_bus.0.borrow().published, [4]);
 
-    let old = h.ingress.receive(
-        h.raw.complete(&response(cancelled_ticket))?,
-        Vec::as_slice,
-        None,
-    );
+    let old = receive_calibration(&mut h.ingress, h.raw.complete(&response(cancelled_ticket))?);
     assert_eq!(
-        check(owner.observe_event(BOOT, CONTEXT, check(old.result)?, &old.owner))?,
+        check(owner.observe_event(BOOT, CONTEXT, check(old.result())?, old.owner()))?,
         Progress::Unrelated
     );
 
@@ -763,11 +768,9 @@ fn original_ce_publication_and_ingress_own_calibration_exchange() -> Result<(), 
     // payload is byte-for-byte identical to the expected reply.
     let wmi_endpoint = h.transport()?.service_endpoint(Service::WMI).ok_or("WMI")?;
     let wmi = wmi_fixture::htc_event(wmi_endpoint, &response(ticket))?;
-    let event = h
-        .ingress
-        .receive(h.wmi.complete(&wmi)?, Vec::as_slice, None);
+    let event = receive_calibration(&mut h.ingress, h.wmi.complete(&wmi)?);
     assert_eq!(
-        check(owner.observe_event(BOOT, CONTEXT, check(event.result)?, &event.owner))?,
+        check(owner.observe_event(BOOT, CONTEXT, check(event.result())?, event.owner()))?,
         Progress::Unrelated
     );
 
@@ -778,16 +781,14 @@ fn original_ce_publication_and_ingress_own_calibration_exchange() -> Result<(), 
         },
         ..CONTEXT
     };
-    let event = h
-        .ingress
-        .receive(h.raw.complete(&response(ticket))?, Vec::as_slice, None);
-    let event_kind = check(event.result)?;
+    let event = receive_calibration(&mut h.ingress, h.raw.complete(&response(ticket))?);
+    let event_kind = check(event.result())?;
     assert_eq!(
-        check(owner.observe_event(OTHER, stale, event_kind, &event.owner))?,
+        check(owner.observe_event(OTHER, stale, event_kind, event.owner()))?,
         Progress::Unrelated
     );
     assert_eq!(
-        check(owner.observe_event(BOOT, now, event_kind, &event.owner))?,
+        check(owner.observe_event(BOOT, now, event_kind, event.owner()))?,
         Progress::Complete
     );
     // Actual CE doorbell already happened; ordered RX races its receipt.
@@ -825,19 +826,17 @@ fn framed_htt_ingress_uses_only_original_extent_and_rejects_lost_packet() -> Res
         .service_endpoint(Service::HTT)
         .ok_or("HTT endpoint")?;
     let frame = wmi_fixture::htc_event(endpoint, &response(ticket))?;
-    let event = h
-        .ingress
-        .receive(h.htc.complete(&frame)?, Vec::as_slice, None);
-    let kind = check(event.result)?;
+    let event = receive_calibration(&mut h.ingress, h.htc.complete(&frame)?);
+    let kind = check(event.result())?;
     assert_eq!(
-        check(owner.observe_event(BOOT, CONTEXT, kind, &event.owner))?,
+        check(owner.observe_event(BOOT, CONTEXT, kind, event.owner()))?,
         Progress::Complete
     );
     assert_eq!(check(owner.report(ticket))?.raw(), &FIXTURE[16..]);
     // Losing an unrelated later extent after a complete original report
     // cannot retroactively invalidate that already validated snapshot.
     assert_eq!(
-        owner.observe_event(BOOT, CONTEXT, kind, &event.owner[..15]),
+        owner.observe_event(BOOT, CONTEXT, kind, &event.owner()[..15]),
         Err(Error::Exchange(exchange::Error::Terminal))
     );
     assert_eq!(check(owner.report(ticket))?.raw(), &FIXTURE[16..]);
@@ -851,12 +850,10 @@ fn framed_htt_ingress_uses_only_original_extent_and_rejects_lost_packet() -> Res
     assert_eq!(check(h.submit(&mut Some(map(reserved)?)))?, 1);
     check(owner.published(ticket))?;
     let frame = wmi_fixture::htc_event(endpoint, &response(ticket))?;
-    let event = h
-        .ingress
-        .receive(h.htc.complete(&frame)?, Vec::as_slice, None);
-    let kind = check(event.result)?;
+    let event = receive_calibration(&mut h.ingress, h.htc.complete(&frame)?);
+    let kind = check(event.result())?;
     assert_eq!(
-        owner.observe_event(BOOT, CONTEXT, kind, &event.owner[..15]),
+        owner.observe_event(BOOT, CONTEXT, kind, &event.owner()[..15]),
         Err(Error::InvalidExtent)
     );
     assert_eq!(
@@ -864,7 +861,7 @@ fn framed_htt_ingress_uses_only_original_extent_and_rejects_lost_packet() -> Res
         Some(Error::Exchange(exchange::Error::Invalidated))
     );
     assert_eq!(
-        owner.observe_event(BOOT, CONTEXT, kind, &event.owner),
+        owner.observe_event(BOOT, CONTEXT, kind, event.owner()),
         Err(Error::Exchange(exchange::Error::Terminal))
     );
     check(owner.retire(ticket))?;
@@ -886,11 +883,9 @@ fn response_before_original_doorbell_cannot_be_published() -> Result<(), String>
     let ticket = reserved.ticket();
     let pending = map(reserved)?;
     check(owner.validate_publication(ticket))?;
-    let event = h
-        .ingress
-        .receive(h.raw.complete(&response(ticket))?, Vec::as_slice, None);
+    let event = receive_calibration(&mut h.ingress, h.raw.complete(&response(ticket))?);
     assert_eq!(
-        check(owner.observe_event(BOOT, CONTEXT, check(event.result)?, &event.owner))?,
+        check(owner.observe_event(BOOT, CONTEXT, check(event.result())?, event.owner()))?,
         Progress::Complete
     );
     assert_eq!(

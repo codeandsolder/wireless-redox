@@ -567,7 +567,10 @@ fn probe_removals(
     let received = super::receive_frame(identity, bytes, length)?;
     let cpu = check(received.sync(|bytes, _, _| Ok::<_, ce_owner::SyncFailure<_, String>>(bytes)))?;
     let delivery = check(
-        wireless_ath12k::htc_ingress::receive_runtime(transport, cpu, None, group).into_delivery(),
+        wireless_ath12k::htc_ingress::receive_runtime(transport, cpu, None, group, || {
+            panic!("probe RX sampled UL clock")
+        })
+        .into_delivery(),
     )?;
     let wireless_ath12k::htc_ingress::Event::ManagementRx { frame: extent, .. } = delivery.event()
     else {
