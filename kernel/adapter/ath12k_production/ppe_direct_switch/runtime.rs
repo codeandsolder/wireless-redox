@@ -117,7 +117,6 @@ impl<'a> Service<'a> {
 pub(in super::super::super) struct NodeBackend {
     lease: KBox<GroupLease>,
     identity: NodeIdentity,
-    rings: Rings,
     binding: TxBinding,
     reset: bool,
 }
@@ -141,7 +140,7 @@ impl NodeBackend {
         {
             return Err(EBUSY);
         }
-        let rings = **owner.rings.as_ref().ok_or(EINVAL)?;
+        owner.rings.as_ref().ok_or(EINVAL)?;
         let binding = tx.binding;
         let identity = NodeIdentity {
             wlan: owner.wlan,
@@ -153,7 +152,6 @@ impl NodeBackend {
         Ok(Self {
             lease: storage.write(lease.take().ok_or(EINVAL)?),
             identity,
-            rings,
             binding,
             reset: false,
         })
@@ -214,8 +212,8 @@ impl wireless_ath12k::ppe_direct_switch::Backend for NodeBackend {
         self.identity.edma
     }
 
-    fn rings(&self) -> Rings {
-        self.rings
+    fn rings(&self) -> Option<&Rings> {
+        self.lease.rings.as_deref()
     }
 
     fn tx_binding(&self) -> TxBinding {
@@ -241,18 +239,9 @@ impl wireless_ath12k::ppe_direct_switch::Backend for NodeBackend {
     fn start(&mut self, service: &mut Service<'_>, tcl_head: u32, reo_tail: u32) -> Result {
         let mapping = self.live_mapping(service)?;
         let initial = self.lease.initial.ok_or(EINVAL)?;
-        if self
-            .rings
-            .tcl()
-            .words(initial.tcl_head)
-            .map_err(|_| EINVAL)?
-            != tcl_head
-            || self
-                .rings
-                .reo()
-                .words(initial.reo_tail)
-                .map_err(|_| EINVAL)?
-                != reo_tail
+        let rings = self.lease.rings.as_deref().ok_or(EINVAL)?;
+        if rings.tcl().words(initial.tcl_head).map_err(|_| EINVAL)? != tcl_head
+            || rings.reo().words(initial.reo_tail).map_err(|_| EINVAL)? != reo_tail
         {
             return Err(EINVAL);
         }

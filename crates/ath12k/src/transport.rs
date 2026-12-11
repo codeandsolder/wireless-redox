@@ -1883,13 +1883,20 @@ impl Transport {
             .ok_or(Error::InvalidReservation)
     }
 
-    fn runtime_radio(&self) -> Result<RadioReady, Error> {
-        let ready = self.radio_ready().ok_or(Error::RadioNotReady)?;
+    fn runtime_radio_ref(&self) -> Result<&RadioReady, Error> {
+        if !matches!(self.lane, Lane::Running) {
+            return Err(Error::RadioNotReady);
+        }
+        let ready = self.radio_ready.as_ref().ok_or(Error::RadioNotReady)?;
         self.htt_version().ok_or(Error::HttNotReady)?;
         if !self.lmac_published() {
             return Err(Error::LmacNotReady);
         }
         Ok(ready)
+    }
+
+    fn runtime_radio(&self) -> Result<RadioReady, Error> {
+        self.runtime_radio_ref().copied()
     }
 
     /// Original firmware rules for the selected PHY, not RF authorization.

@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Exact scoped peer-route WMI reservation on the original boot transport.
 
-use super::{CommandFrame, ControlTicket, Error, Purpose, RadioReady, Transport};
+use super::{CommandFrame, ControlTicket, Error, Purpose, Transport};
 use crate::{
     dp_lmac::MonitorMode,
+    htc::Endpoint,
     peer::{LinkId, Registry},
     ppe_direct_switch::{
         self, PEER_ROUTE_BYTES,
@@ -20,12 +21,13 @@ pub(super) struct Prepared {
 }
 
 impl Transport {
+    #[inline(never)]
     fn ppe_route_config(
         &self,
         target: super::VifTarget,
         enabling: bool,
-    ) -> Result<(RadioReady, TxConfig), Error> {
-        let ready = self.runtime_radio()?;
+    ) -> Result<(Endpoint, TxConfig), Error> {
+        let ready = self.runtime_radio_ref()?;
         if ready.radio() != target.radio {
             return Err(Error::WrongRadioPlan);
         }
@@ -39,7 +41,7 @@ impl Transport {
         {
             return Err(Error::PpeRoute(ppe_direct_switch::Error::Phase));
         }
-        Ok((ready, self.vdevs.tx_config(target)?))
+        Ok((ready.plan().endpoint(), self.vdevs.tx_config(target)?))
     }
 
     /// Reserve the original live peer/VDEV/port route command. The upper
@@ -60,7 +62,7 @@ impl Transport {
         if self.ppe_route_prepared.is_some() || self.ppe_route_armed.is_some() {
             return Err(Error::InvalidReservation);
         }
-        let (ready, config) = self.ppe_route_config(
+        let (endpoint, config) = self.ppe_route_config(
             port.port().vif(),
             parameters.mode != ppe_direct_switch::RouteMode::Ordinary,
         )?;
@@ -69,7 +71,7 @@ impl Transport {
             .map_err(Error::PpeRoute)?;
         let payload = projection.encode().map_err(Error::PpeRoute)?;
         let ticket = self.next_ticket()?;
-        let mut reservation = self.reserve(ready.plan().endpoint(), PEER_ROUTE_BYTES)?;
+        let mut reservation = self.reserve(endpoint, PEER_ROUTE_BYTES)?;
         reservation.purpose = Purpose::PpeRoute(ticket);
         let mut frame = [0; PEER_ROUTE_BYTES + 8];
         frame[..8].copy_from_slice(&reservation.header.to_wire());

@@ -988,7 +988,7 @@ pub trait Backend {
     fn edma_boot(&self) -> BootIdentity;
 
     /// Exact ring mappings held by this backend.
-    fn rings(&self) -> Rings;
+    fn rings(&self) -> Option<&Rings>;
 
     /// Dedicated cookie range registered for the original PPE release ring.
     fn tx_binding(&self) -> TxBinding;
@@ -1374,7 +1374,7 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
         {
             return Err(Error::Storage);
         }
-        let rings = backend.rings();
+        let rings = *backend.rings().ok_or(Error::Missing)?;
         let group = pool.group;
         Ok(Self {
             backend: input.take().map(ManuallyDrop::new),
@@ -1881,11 +1881,12 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
                 .release_all(context)
                 .map_err(OperationError::Backend)?;
         }
-        let mut current = owner.take().ok_or(Error::Missing)?;
+        // Move only the retained fields, not another full owner onto
+        // the kernel stack. Clear the shell after extracting its owners.
         for slot in current.ports_mut() {
             slot.0 = None;
         }
-        Ok(Retired {
+        let retired = Retired {
             backend: current
                 .backend
                 .take()
@@ -1897,7 +1898,9 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
                 .map(ManuallyDrop::into_inner)
                 .ok_or(Error::Missing)?,
             ports: current.ports.take().ok_or(Error::Missing)?,
-        })
+        };
+        *owner = None;
+        Ok(retired)
     }
 
     /// Fill the original EDMA RXFILL ring from a caller-owned batch of

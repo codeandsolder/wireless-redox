@@ -171,8 +171,8 @@ impl Backend for Fake {
     fn edma_boot(&self) -> BootIdentity {
         EDMA
     }
-    fn rings(&self) -> Rings {
-        self.rings
+    fn rings(&self) -> Option<&Rings> {
+        Some(&self.rings)
     }
     fn tx_binding(&self) -> TxBinding {
         self.binding

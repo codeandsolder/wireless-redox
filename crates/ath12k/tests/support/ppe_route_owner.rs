@@ -179,7 +179,7 @@ fn ppe_route_requires_exact_scoped_ce_submission() -> Result<(), String> {
                 peers,
                 ticket,
                 |transport, peers| tx.submit_htc(HTC_PIPE, transport, &mut pending, Some(peers))
-            )))?,
+            ))?)?,
             1
         );
         assert!(pending[0].is_none());
@@ -383,7 +383,7 @@ fn ppe_route_revoked_rf_still_admits_original_ordinary_path() -> Result<(), Stri
                 peers,
                 ticket,
                 |transport, peers| tx.submit_htc(HTC_PIPE, transport, &mut pending, Some(peers))
-            )))?,
+            ))?)?,
             1
         );
         backend.remote(4);
