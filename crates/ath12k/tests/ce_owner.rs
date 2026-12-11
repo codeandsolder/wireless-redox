@@ -1840,6 +1840,15 @@ fn lmac_profiles_preserve_exact_geometry_and_pointer_slots() -> Result<(), Strin
                         Some(check(u16::try_from(kind.entries(profile) / 8))?)
                     }
                 );
+                let wire = check(setup.encode())?;
+                assert_eq!(
+                    u32::from(u16::from_le_bytes([wire[48], wire[49]])),
+                    if destination {
+                        0
+                    } else {
+                        kind.entries(profile) / 8 * (kind.entry_bytes() / 4)
+                    }
+                );
                 expected.extend([
                     DpWrite::Zero(ring.memory),
                     DpWrite::Zero(ring.remote),

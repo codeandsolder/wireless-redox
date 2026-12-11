@@ -344,10 +344,15 @@ impl RingSetup {
         // Reference converts microseconds to 8us ticks by rounding down.
         let timer =
             u16::try_from(interrupt.timer_us >> 3).map_err(|_| Error::InvalidTimerThreshold)?;
+        // The HAL stores the low watermark in descriptor words, just as
+        // the interrupt batch counter. The public policy uses entries.
         let low = interrupt.low_threshold.unwrap_or(0);
         if low > geometry.entries.get() {
             return Err(Error::InvalidLowThreshold);
         }
+        let low = low
+            .checked_mul(u16::from(geometry.entry_words))
+            .ok_or(Error::InvalidLowThreshold)?;
         let info0 = 0x0b
             | (u32::from(route.pdev) << 8)
             | ((route.id as u32) << 16)
