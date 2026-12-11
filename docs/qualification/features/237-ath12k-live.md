@@ -577,3 +577,40 @@ The replay therefore covers task registration across all four rather
 than extrapolating stock PD2. It still cannot establish the runtime
 TLS slot argument and preceding hook disposition. Retain the separate
 explicit physical fence requirement.
+
+## 2026-12-11 recovery on published peer priority and shared CE scope
+
+Reclaimed the expired previous worker and recovered 161ee449 from the
+shared git object database. Reconciled published main acaa5c87 at
+2cd02343, retaining peer-priority and TX-monitor ingress, prevalidated
+retirement and probe anchors. Main already contains fe28f4cb's SMPS
+fixture allocation fix and c79e49f4's shared retirement prevalidation;
+do not reintroduce duplicate validation helpers.
+
+3a8a6332 replaces four independent arm fields with one exclusive
+PublicationScope for Link, PeerPriority, Smps and Twt. Its typed
+ScopedCommit travels in the original validated CE batch, with the
+AP group publication epoch retained at validation rather than
+reacquired during commit. The original authority validates before
+arming; only its own reservation can be staged, all mixed batches
+are rejected, generic retirement is unavailable inside the scope,
+and nested scopes cannot arm. Ordinary CE batches and dedicated
+UL-OFDMA/management submission paths retain their existing semantics.
+Failed CE staging retains the command, credits and original upper
+authority. 0d4cd0aa borrows the non-copy validated commit record from
+the consumed batch, rather than copying the authorization proof.
+
+235 hosted checks passed on exact source 0d4cd0aa (150 CE owner);
+strict Clippy with -D warnings passed on the same 13 targets. The
+new TWT regression exercises an actual setup and echo: rejects
+unrelated singleton, armed cancellation and both mixed batch orders,
+retains credits/packets, then publishes and observes the original
+dialog. Existing link, SMPS and peer-priority CE regressions pass.
+
+Native ARM64 driver and adapter-check Kbuild completed on the
+unified scope implementation. Driver 988 frames max 1952 B (67
+affected max 768 B); adapter 1346 frames (24 affected max 1520 B).
+Aggregate 2064 B HIF Owner::prepare remains the separate #355 startup
+ownership handoff. This native receipt precedes or overlaps the
+mechanical final commit-borrow edit; it is not an exact-source claim
+for 0d4cd0aa. Physical qualification still requires #311 and #417.
