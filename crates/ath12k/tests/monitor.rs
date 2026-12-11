@@ -327,7 +327,14 @@ fn prefix_publication_and_terminal_owner_retirement() -> Result<(), String> {
             Ok(())
         },
     );
-    assert_eq!(report.fault, Some(PollError::State(Error::UnknownId(0))));
+    assert_eq!(
+        report.fault,
+        Some(PollError::Descriptor {
+            slot: 3,
+            wire: wire(0, 9, 2 << 16),
+            reason: Error::UnknownId(0)
+        })
+    );
     assert_eq!(report.descriptors, 0);
     assert_eq!(pool.live(), 3);
     let wrong = fenced(OTHER)?;
@@ -387,7 +394,7 @@ fn read_fault_keeps_failed_record_and_accounts_prefix() -> Result<(), String> {
         (report.descriptors, report.ppdus, report.more),
         (1, 0, true)
     );
-    assert_eq!(report.fault, Some(PollError::Read(1)));
+    assert_eq!(report.fault, Some(PollError::Read { slot: 1, reason: 1 }));
     assert_eq!(pool.live(), 2);
     assert_eq!(*io.tails.borrow(), [4]);
     io.fail.set(None);
@@ -408,6 +415,88 @@ fn read_fault_keeps_failed_record_and_accounts_prefix() -> Result<(), String> {
     );
     assert_eq!(report.fault, None);
     assert_eq!(pool.live(), 0);
+    assert_eq!(*drops.borrow(), [1, 2, 3]);
+    Ok(())
+}
+
+#[test]
+fn malformed_descriptor_retains_exact_wire_and_unreturned_owner() -> Result<(), String> {
+    let geometry = check(Geometry::new(4, 16))?;
+    let drops = RefCell::new(Vec::new());
+    let mut pool = check(Pool::new(BOOT, geometry, storage(geometry)?))?;
+    let mut src = Source::new(geometry, Io::default());
+    let mut serial = 0;
+    let report = pool.refill(
+        &mut src,
+        3,
+        || {
+            serial += 1;
+            page(serial, &drops)
+        },
+        |io, slot, bytes| io.write(slot, bytes),
+    );
+    assert_eq!(report.posted, 3);
+
+    let io = Io::default();
+    let mut invalid = wire(1, 0x1234_5678, 0xba56_0801);
+    invalid[4..8].copy_from_slice(&0xfeed_beef_u32.to_le_bytes());
+    *io.records.borrow_mut() = vec![wire(0, 0, 1 << 16), invalid, wire(2, 2, 2 << 16)];
+    io.remote.set(12);
+    let mut ring = Destination::new(geometry, io.clone());
+    let mut scratch = [const { None }; 3];
+    let report = pool.poll(
+        &mut ring,
+        3,
+        3,
+        &mut scratch,
+        |io, slot| io.read(slot),
+        |_, event| {
+            drop(event);
+            Ok(())
+        },
+    );
+    assert_eq!(
+        report.fault,
+        Some(PollError::Descriptor {
+            slot: 1,
+            wire: invalid,
+            reason: Error::Extent(2049),
+        })
+    );
+    assert_eq!(
+        (report.descriptors, report.ppdus, report.more),
+        (1, 0, true)
+    );
+    assert_eq!(*io.tails.borrow(), [4]);
+    assert_eq!(pool.live(), 2);
+    assert_eq!(*drops.borrow(), [1]);
+
+    // A malformed remote cursor is distinguishable from a bad descriptor,
+    // and may neither read nor return any additional owner.
+    io.remote.set(13);
+    let report = pool.poll(
+        &mut ring,
+        3,
+        3,
+        &mut scratch,
+        |io, slot| io.read(slot),
+        |_, event| {
+            drop(event);
+            Ok(())
+        },
+    );
+    assert_eq!(
+        report.fault,
+        Some(PollError::State(Error::Ring(
+            wireless_ath12k::srng::Error::InvalidRemotePointer(13)
+        )))
+    );
+    assert_eq!(*io.tails.borrow(), [4]);
+    assert_eq!(pool.live(), 2);
+    assert_eq!(*drops.borrow(), [1]);
+
+    let fence = fenced(BOOT)?;
+    check(pool.drain(fence.quiesced().ok_or("proof")?, drop))?;
     assert_eq!(*drops.borrow(), [1, 2, 3]);
     Ok(())
 }
