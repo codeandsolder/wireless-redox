@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use super::{check, trace_time};
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Context {
     actor: Box<str>,
     cpu: u16,

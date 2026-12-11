@@ -196,3 +196,84 @@ fn raw_quota_and_unknown_flag_are_not_filtered_or_interpreted() -> Result<(), St
     }
     Ok(())
 }
+
+#[test]
+fn independent_receive_contexts_may_complete_in_reverse_order() -> Result<(), String> {
+    let input = VALID
+        .replace("entries: 5", "entries: 7")
+        .replace("8/8", "10/10")
+        .replace(
+            "napi-1 [000] b.... 1.000020: mt7925_lab_absence:",
+            concat!(
+                "napi-2 [001] b.... 1.000012: mt7925_lab_mcu_rx: eid=41 seq=0 option=6 ext_eid=0 length=56\n",
+                "napi-2 [001] b.... 1.000014: mt7925_lab_absence: bss=1 tag=0 len=8 absent=1 quota=2\n",
+                "napi-1 [000] b.... 1.000020: mt7925_lab_absence:",
+            )
+        );
+    let report = replay(input.as_bytes())?;
+    assert_eq!((report.present, report.absent), (1, 1));
+    assert_eq!(report.signatures.get(&(1, 1, 2)), Some(&1));
+    // Keep the entire envelope and both CPU row counts consistent;
+    // only the two overlapping receipts now have the same task/CPU.
+    let ambiguous = input
+        .replace("entries: 3", "entries: 5")
+        .replace("entries: 7", "entries: 5")
+        .replace("napi-2 [001]", "napi-1 [000]");
+    match replay(ambiguous.as_bytes()) {
+        Err(error) => assert!(error.contains("unmatched or unexpected CNM header")),
+        Ok(_) => return Err("accepted ambiguous same-context receipts".into()),
+    }
+    Ok(())
+}
+
+#[test]
+fn motif_uses_original_receive_order_and_never_joins_later_scan() -> Result<(), String> {
+    let event = |bss, flag, quota, receipt_us, handler_us| Observation {
+        report: Report {
+            bss,
+            flag,
+            quota,
+            prefix: [0; 3],
+            reserved: [0; 2],
+        },
+        receipt_us,
+        handler_us,
+    };
+    let mut trial = Trial {
+        // First two handlers complete out of raw receive order.
+        observations: vec![
+            event(1, 0, 0, 110, 115),
+            event(0, 1, 2, 100, 120),
+            event(1, 1, 2, 600_100, 600_110),
+            event(0, 0, 0, 610_100, 610_110),
+        ],
+        scans: vec![ScanPair {
+            mcu: 50,
+            tlv: 103,
+            api: 105,
+        }],
+        ..Trial::default()
+    };
+    let mut report = Counts::default();
+    report.trial(&trial, 4)?;
+    assert_eq!((report.narrow, report.narrow_unmatched), (1, 1));
+    assert!(report.narrow_raw_delay.is_empty());
+    trial.scans.insert(
+        0,
+        ScanPair {
+            mcu: 20,
+            tlv: 30,
+            api: 40,
+        },
+    );
+    let mut report = Counts::default();
+    report.trial(&trial, 4)?;
+    assert_eq!((report.narrow, report.narrow_unmatched), (1, 0));
+    assert_eq!(report.narrow_raw_delay, [80]);
+    // A tied raw receipt cannot be placed into a unique motif order.
+    trial.observations[0].receipt_us = 100;
+    let mut report = Counts::default();
+    report.trial(&trial, 4)?;
+    assert_eq!((report.narrow, report.present, report.absent), (0, 2, 2));
+    Ok(())
+}
