@@ -1056,3 +1056,19 @@ Focused regressions 177 diagnostic and 212 production passed; both
 strict Clippy gates passed. No native rebuild required for test-only
 changes. Full evidence under admissions/wave7-powered-mlo-physical-trial-20261211-1044.
 Operator cold transition required before one-shot module insertion.
+
+### 15:53 CET — unexpected stock boot and stock-side rearm
+
+Operator confirmed cold transition after the 10:46 arm. New boot
+4bf675ef-b4d5-4d0d-a344-082e72ccc61a is stock NAND root, original SSH
+identity and both MLO links active. No native insertion. Stock commit
+cleared bootfail normally; original raw environment SHA256 72d3b374...
+matched. Reason for one-shot diagnostic not remaining booted is unknown
+without bootloader console evidence. Exact 17,367,040-byte FIT prefix
+still hashes 09750743..., zero bad blocks and uncorrectable ECC errors
+(corrected_bits=47 after read). No FIT rewrite or erase. Re-armed from
+stock with exact original one-shot command and verified complete decoded
+environment against previous sealed arm. Original #404 recovery hold
+retained. New lease 4EoOd7qz. Receipts under admissions/
+wave7-powered-mlo-rearm-20261211-1553 and prior 1044 trial directory.
+Next operator cold cycle and fresh diagnostic admission required.
