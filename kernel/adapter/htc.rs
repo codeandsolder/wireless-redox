@@ -129,6 +129,7 @@ pub(crate) enum Ticket {
     Startup(ControlTicket),
     Echo(wmi_echo::Ticket),
     Monitor(ControlTicket),
+    Ppdu(ControlTicket),
     Regulatory(ControlTicket),
     ScanStart(scan::Identity),
     ScanStop(scan::Identity),
@@ -139,6 +140,7 @@ pub(crate) enum Ticket {
     TwtRadio(ControlTicket),
     TwtDialog(ControlTicket),
     WsiLoad(wsi_load::Ticket),
+    Smps(ControlTicket),
 }
 
 /// A unique mapped but unpublished HTC packet, with the original credit
@@ -630,13 +632,61 @@ impl<P: Protocol> Controller<P> {
         result
     }
 
-    fn prepare_htt_publication(
+    /// Map an explicit PPDU subscription update. Publication records only
+    /// the original request, not a firmware response or TX owner.
+    pub(crate) fn prepare_ppdu_stats(
+        &self,
+        radio: transport::Radio,
+        tags: u16,
+    ) -> core::result::Result<Option<Pending>, PrepareError> {
+        self.prepare_htt_publication(Ticket::Ppdu, |transport| {
+            transport.prepare_ppdu_stats(radio, tags)
+        })
+    }
+
+    /// Observe the original committed report subscription under the same
+    /// transport admission used for publication.
+    pub(crate) fn ppdu_subscription(&self) -> Option<transport::PpduSubscription> {
+        let mut ingress = self.shared.ingress.lock();
+        self.admission().ok()?;
+        ingress.transport_mut().ok()?.ppdu_subscription()
+    }
+
+    /// Inspect one WBE report user through the actual group and transport
+    /// owners. Parse the wire outside IRQ-save locks, then copy current
+    /// mapping evidence under the existing group-before-ingress order.
+    /// Call only for an explicitly selected qualified WBE producer.
+    pub(crate) fn inspect_wbe_ppdu_user(
+        &self,
+        boot: BootIdentity,
+        payload: &[u8],
+        user: wireless_ath12k::ppdu_telemetry::PeerTid,
+    ) -> core::result::Result<
+        Option<wireless_ath12k::ppdu_telemetry::local::CurrentUser>,
+        wireless_ath12k::ppdu_telemetry::local::Error,
+    > {
+        use wireless_ath12k::ppdu_telemetry::{Profile, Report, local::Error};
+        let report = Report::parse(Profile::Wave7Wbe, payload)?;
+        self.shared.peers.with_peers(|peers| {
+            let peers = peers.ok_or(Error::Unavailable)?;
+            let mut ingress = self.shared.ingress.lock();
+            self.admission().map_err(|_| Error::Unavailable)?;
+            ingress
+                .transport_mut()
+                .map_err(|_| Error::Unavailable)?
+                .inspect_wbe_ppdu_user(boot, report, user, peers)
+        })
+    }
+
+    fn prepare_htt_publication<const N: usize>(
         &self,
         identify: fn(ControlTicket) -> Ticket,
         prepare: impl FnOnce(
             &mut transport::Transport,
-        )
-            -> core::result::Result<Option<transport::LmacFrame>, transport::Error>,
+        ) -> core::result::Result<
+            Option<transport::CommandFrame<N>>,
+            transport::Error,
+        >,
     ) -> core::result::Result<Option<Pending>, PrepareError> {
         let (pipe, frame) = {
             let mut ingress = self.shared.ingress.lock();
@@ -887,6 +937,112 @@ impl<P: Protocol> Controller<P> {
                         transport,
                         core::slice::from_mut(&mut pending.send),
                         Some(peers),
+                    )
+                    .map(|count| count != 0)
+                    .map_err(PublishError::Ring)
+                })
+                .map_err(|error| PublishError::Ingress(htc_ingress::Error::Transport(error)))?
+        })
+    }
+
+    /// Map the exact armed firmware-policy command. The caller retains
+    /// the original controller ticket and RF reservation through cancel,
+    /// scoped publication and subsequent physical reconciliation.
+    pub(crate) fn prepare_smps_policy(
+        &self,
+        command: wireless_ath12k::smps_control::Command,
+    ) -> core::result::Result<Pending, PrepareError> {
+        let (pipe, frame) = {
+            let mut ingress = self.shared.ingress.lock();
+            self.admission()?;
+            let transport = ingress.transport_mut()?;
+            let ready = transport
+                .radio_ready()
+                .ok_or(transport::Error::RadioNotReady)?;
+            let pipe = transport
+                .binding(ready.plan().endpoint())
+                .ok_or(transport::Error::UnboundEndpoint)?
+                .tx_pipe;
+            (pipe, transport.prepare_smps_policy(command)?)
+        };
+        self.map_smps(pipe, frame)
+    }
+
+    /// Map a live shared peer restriction without inferring an association
+    /// from a recycled firmware VDEV or peer identifier.
+    pub(crate) fn prepare_smps_peer(
+        &self,
+        projection: &wireless_ath12k::smps_control::PeerProjection,
+        authority: &wireless_mac80211::smps::Authority,
+        context: wireless_mac80211::smps::Context,
+        local_tx_nss: wireless_mac80211::smps::Streams,
+    ) -> core::result::Result<Pending, PrepareError> {
+        let (pipe, frame) = self.shared.peers.with_peers(|peers| {
+            let peers = peers.ok_or(transport::Error::PeerRegistryRequired)?;
+            let mut ingress = self.shared.ingress.lock();
+            self.admission()?;
+            let transport = ingress.transport_mut()?;
+            let ready = transport
+                .radio_ready()
+                .ok_or(transport::Error::RadioNotReady)?;
+            let pipe = transport
+                .binding(ready.plan().endpoint())
+                .ok_or(transport::Error::UnboundEndpoint)?
+                .tx_pipe;
+            Ok::<_, PrepareError>((
+                pipe,
+                transport.prepare_smps_peer(projection, peers, authority, context, local_tx_nss)?,
+            ))
+        })?;
+        self.map_smps(pipe, frame)
+    }
+
+    fn map_smps<const N: usize>(
+        &self,
+        pipe: u8,
+        frame: transport::CommandFrame<N>,
+    ) -> core::result::Result<Pending, PrepareError> {
+        let ticket = frame.ticket();
+        let mapped = self.map(frame.bytes());
+        self.finish_mapping(
+            pipe,
+            Some(Ticket::Smps(ticket)),
+            frame.into_reservation(),
+            mapped,
+        )
+    }
+
+    /// Revalidate the original upper owner under group-peer and transport
+    /// serialization and publish through the actual HIF CE ring. Ring-full
+    /// and mapping/descriptor failures never acknowledge a policy.
+    pub(crate) fn publish_smps(
+        &self,
+        hif: &Hif<Self>,
+        pending: &mut Pending,
+        authorization: wireless_ath12k::smps_control::Authorization<'_>,
+    ) -> core::result::Result<bool, PublishError> {
+        if pending.identity.boot != self.shared.boot {
+            return Err(PublishError::WrongBoot);
+        }
+        if pending.send.is_none() {
+            return Err(PublishError::AlreadyPublished);
+        }
+        let Some(Ticket::Smps(ticket)) = pending.ticket else {
+            return Err(PublishError::Ingress(htc_ingress::Error::Transport(
+                transport::Error::InvalidReservation,
+            )));
+        };
+        self.shared.peers.with_peers(|peers| {
+            let mut ingress = self.shared.ingress.lock();
+            self.admission().map_err(PublishError::Ingress)?;
+            let transport = ingress.transport_mut().map_err(PublishError::Ingress)?;
+            transport
+                .publish_smps(ticket, authorization, peers, |transport, peers| {
+                    hif.submit(
+                        pending.identity,
+                        transport,
+                        core::slice::from_mut(&mut pending.send),
+                        peers,
                     )
                     .map(|count| count != 0)
                     .map_err(PublishError::Ring)
@@ -2201,7 +2357,9 @@ impl<P: Protocol> service::Handler for Controller<P> {
                     | Event::Scan { poll_tx_pipe, .. }
                     | Event::Vdev { poll_tx_pipe, .. }
                     | Event::Regulatory { poll_tx_pipe, .. } => Some(poll_tx_pipe),
-                    Event::Peer { poll_tx_pipe, .. } => poll_tx_pipe,
+                    Event::Peer { poll_tx_pipe, .. } | Event::Ppdu { poll_tx_pipe, .. } => {
+                        poll_tx_pipe
+                    }
                     _ => None,
                 };
                 if let Event::UlOfdmaRejected {
