@@ -1035,6 +1035,35 @@ mod startup_codegen {
     > = Group::start_once;
     type Owner = hif_start::Owner<ProbeProtocol>;
     type Controller = htc::Controller<ProbeProtocol>;
+    use wireless_ath12k::clock_telemetry as timing;
+    use wireless_mac80211::clock_correlation as correlation;
+    type ReferenceWindow = htc::clock_telemetry::ReferenceWindow;
+    #[used]
+    static REFERENCE_READ: fn(&Owner, correlation::Domain) -> Result<timing::TqmReferenceRead> =
+        |owner, host| owner.with_runtime(|runtime| runtime.sample_tqm_reference(host));
+    #[used]
+    static REFERENCE_ALLOCATE: fn(
+        timing::TqmReferenceBinding,
+        timing::TqmReferenceRead,
+        timing::TqmReferencePolicy,
+        correlation::Limits,
+        usize,
+    ) -> core::result::Result<
+        ReferenceWindow,
+        htc::clock_telemetry::AllocateError,
+    > = ReferenceWindow::allocate;
+    #[used]
+    static REFERENCE_OBSERVE: fn(
+        &mut ReferenceWindow,
+        timing::TqmReferenceRead,
+    ) -> core::result::Result<
+        Option<timing::TqmReferenceObservation>,
+        timing::Error,
+    > = ReferenceWindow::observe;
+    #[used]
+    static REFERENCE_FIT: fn(
+        &mut ReferenceWindow,
+    ) -> core::result::Result<correlation::Mapping, timing::Error> = ReferenceWindow::fit;
     type TwtDialogs = wireless_ath12k::twt_dialog::owner::Dialogs<
         [wireless_ath12k::twt_dialog::owner::DialogSlot; 2],
     >;

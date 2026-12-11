@@ -58,6 +58,17 @@ pub(super) fn relative_ticks(interval: Interval, hz: u64) -> Result<Interval> {
     )
 }
 
+// Integer ticks contained in a time interval, rather than a covering
+// outward-rounded interval of ticks. The time interval is already an
+// outward bound; an impossible fractional-only tick interval is empty.
+pub(super) fn integral_ticks(interval: Interval, hz: u64) -> Result<Interval> {
+    Interval::new(
+        scale(interval.lo, hz, 1_000_000_000, true)?,
+        scale(interval.hi, hz, 1_000_000_000, false)?,
+    )
+    .map_err(|_| Error::OutsideValidity)
+}
+
 pub(super) fn product_ppb(x: Interval, slope: Interval) -> Result<Interval> {
     let values = [
         x.lo.checked_mul(slope.lo),

@@ -10,7 +10,9 @@
 mod ppe_route;
 
 use crate::{
-    broadcast_ttlm, dp_lmac,
+    broadcast_ttlm,
+    clock_telemetry::{self, MloOffset, Origin, ReceivedOffset, ReceivedSnapshot},
+    dp_lmac,
     htc::{self, ConnectRequest, ConnectResponse, Endpoint, Header, Ready, Service, Trailer},
     htt, key_program, mgmt_tx, peer,
     qmi_wlan::{Configuration, Route, RouteError},
@@ -113,6 +115,8 @@ pub enum Error {
     RadioAlreadyReady,
     /// The firmware has not acknowledged WMI initialization.
     RadioNotReady,
+    /// Original discovery did not advertise the TSF/QTimer capture service.
+    SnapshotUnsupported,
     /// HTT version negotiation has not completed.
     HttNotReady,
     /// Required firmware ring commands have not been published.
@@ -574,6 +578,10 @@ pub type KeyFrame = ScratchFrame<wmi_key::Ticket>;
 /// Encoded WMI management command retaining the independent MPDU identity.
 pub type ManagementFrame = ScratchFrame<mgmt_tx::Identity>;
 
+/// Encoded timing capture action and exact target, not a response ticket.
+pub type ClockSnapshotFrame =
+    CommandFrame<{ clock_telemetry::SNAPSHOT_COMMAND_BYTES + 8 }, VifTarget>;
+
 /// Encoded virtual device lifecycle command.
 pub type VdevFrame = CommandFrame<{ wmi_vdev::MAX_COMMAND_BYTES + 8 }, vdev::Ticket>;
 /// Variable-length firmware beacon template with exact VDEV publication ticket.
@@ -645,6 +653,7 @@ enum Purpose {
         serial: NonZeroU64,
         vdev_revision: u64,
     },
+    ClockSnapshot(VifTarget),
     UlOfdma(NonZeroU64),
     TwtRadio(ControlTicket),
     TwtDialog(ControlTicket),
@@ -900,6 +909,21 @@ pub enum Inbound<'a> {
         receipt: peer::Receipt,
         /// Transmit pipe to poll, if the event used an HTC endpoint.
         poll_tx_pipe: Option<u8>,
+    },
+    /// Original timing report, independently bound to this transport's boot.
+    /// A malformed report is local to telemetry, not a lifecycle fault.
+    MloOffset {
+        /// Raw timing evidence or its exact decoding error.
+        report: Result<ReceivedOffset, clock_telemetry::Error>,
+        /// Transmit pipe to poll when the notification used HTC.
+        poll_tx_pipe: Option<u8>,
+    },
+    /// Original WMI snapshot, not a VDEV command receipt or a clock sample.
+    ClockSnapshot {
+        /// Raw snapshot evidence or its local decoding error.
+        report: Result<ReceivedSnapshot, clock_telemetry::Error>,
+        /// Transmit pipe to poll after delivery.
+        poll_tx_pipe: u8,
     },
     /// Original PPDU indication on either HTT ingress path. Even malformed
     /// optional telemetry retains its original packet and independent
@@ -2490,6 +2514,47 @@ impl Transport {
         })
     }
 
+    /// Request an independent firmware TSF/QTimer observation for a live
+    /// started interface. No RF operation, response cookie, or exclusive
+    /// pending command lane is implied. A later event is not a completion.
+    ///
+    /// # Errors
+    /// Unsupported service, stale target, incomplete radio startup, inactive
+    /// or transitioning VDEV, or insufficient negotiated message/credits.
+    pub fn prepare_clock_snapshot(
+        &mut self,
+        target: VifTarget,
+    ) -> Result<ClockSnapshotFrame, Error> {
+        let endpoint = self.check_snapshot_target(target)?;
+        let payload = clock_telemetry::snapshot_request(target);
+        let mut frame = [0; clock_telemetry::SNAPSHOT_COMMAND_BYTES + 8];
+        frame[8..].copy_from_slice(&payload);
+        let mut reservation = self.reserve(endpoint, payload.len())?;
+        frame[..8].copy_from_slice(&reservation.header.to_wire());
+        reservation.purpose = Purpose::ClockSnapshot(target);
+        Ok(CommandFrame {
+            frame,
+            reservation,
+            ticket: target,
+        })
+    }
+
+    fn check_snapshot_target(&self, target: VifTarget) -> Result<Endpoint, Error> {
+        let ready = self.runtime_radio()?;
+        if target.radio != ready.radio() {
+            return Err(Error::WrongRadioPlan);
+        }
+        let state = self.vdevs.state(target)?;
+        if state.busy || !matches!(state.phase, vdev::Phase::Started | vdev::Phase::Up) {
+            return Err(Error::Vdev(vdev::Error::WrongPhase));
+        }
+        let caps = self.phy_capabilities().ok_or(Error::RadioNotReady)?;
+        if !caps.services.contains(clock_telemetry::SNAPSHOT_SERVICE) {
+            return Err(Error::SnapshotUnsupported);
+        }
+        Ok(ready.plan().endpoint())
+    }
+
     /// Prepare a shared MAC beacon template using caller-owned encoding scratch.
     /// # Errors
     /// Invalid AP timing/identity, missing regulatory authorization, busy VDEV,
@@ -3720,6 +3785,18 @@ impl Transport {
         })
     }
 
+    fn validate_snapshot_publication(
+        &self,
+        target: VifTarget,
+        endpoint: Endpoint,
+    ) -> Result<(), Error> {
+        if self.check_snapshot_target(target)? == endpoint {
+            Ok(())
+        } else {
+            Err(Error::InvalidReservation)
+        }
+    }
+
     fn validate_smps_reservation(
         &self,
         ticket: ControlTicket,
@@ -3884,7 +3961,7 @@ impl Transport {
         Ok(())
     }
 
-    fn validate_twt_dependencies(&self, purpose: Purpose) -> Result<(), Error> {
+    fn check_twt_publication_drain(&self, purpose: Purpose) -> Result<(), Error> {
         match purpose {
             Purpose::Vdev { ticket, .. } if Self::twt_disrupts_vif(ticket.operation()) => {
                 self.check_twt_vif_drain(ticket.target())
@@ -3903,7 +3980,7 @@ impl Transport {
         publish: bool,
     ) -> Result<Option<wmi_key::Ticket>, Error> {
         if publish {
-            self.validate_twt_dependencies(reservation.purpose)?;
+            self.check_twt_publication_drain(reservation.purpose)?;
         }
         match reservation.purpose {
             Purpose::PpeRoute(ticket) => self
@@ -3960,6 +4037,9 @@ impl Transport {
                     Ok(None)
                 }
             }
+            Purpose::ClockSnapshot(target) if publish => self
+                .validate_snapshot_publication(target, reservation.header.endpoint)
+                .map(|()| None),
             Purpose::Smps(ticket) => self
                 .validate_smps_reservation(ticket, peers, publish)
                 .map(|()| None),
@@ -4246,6 +4326,7 @@ impl Transport {
                     || id.get() == crate::ppe_direct_switch::PEER_ROUTE_COMMAND
                     || wmi_regulatory::is_command(id)
                     || wmi_dfs::is_command(id)
+                    || id.get() == clock_telemetry::SNAPSHOT_COMMAND_ID
                     || crate::ul_ofdma::is_command(id)
                     || matches!(id.get(), 0x3e001..=0x3e009)
                     || sr_control::owns_command(payload)
@@ -4371,6 +4452,7 @@ impl Transport {
                 | Purpose::TwtRadio(_)
                 | Purpose::TwtDialog(_)
                 | Purpose::SpatialReuse { .. }
+                | Purpose::ClockSnapshot(_)
                 | Purpose::Smps(_),
             ) => Ok(None),
             _ => Err(Error::ControlState),
@@ -4487,6 +4569,7 @@ impl Transport {
                 | Purpose::TwtRadio(_)
                 | Purpose::TwtDialog(_)
                 | Purpose::SpatialReuse { .. }
+                | Purpose::ClockSnapshot(_)
                 | Purpose::Smps(_),
             ) => Ok(None),
             _ => Err(Error::ControlState),
@@ -4867,10 +4950,10 @@ impl Transport {
                 if let Some(event) = Self::htt_peer_event(bytes)? {
                     return self.accept_peer(peers, event, None);
                 }
-                if let Some(report) = Self::ppdu_event(bytes, None) {
-                    return Ok(report);
-                }
-                Ok(Inbound::RawHtt(bytes))
+                Ok(self
+                    .timing_event(bytes, None)
+                    .or_else(|| Self::ppdu_event(bytes, None))
+                    .unwrap_or(Inbound::RawHtt(bytes)))
             }
             crate::ce_profile::Receive::None => Ok(Inbound::Discard),
         }
@@ -4906,6 +4989,10 @@ impl Transport {
                 self.accept_htt_version(Some(endpoint), frame.payload, Some(frame.trailer))?;
                 return Ok(service);
             }
+            if let Some(event) = self.timing_event(frame.payload, Some(binding.tx_pipe)) {
+                self.apply_credits(frame.trailer)?;
+                return Ok(event);
+            }
             if let Some(event) = Self::htt_peer_event(frame.payload)? {
                 self.apply_credits(frame.trailer)?;
                 return self.accept_peer(peers, event, Some(binding.tx_pipe));
@@ -4934,6 +5021,10 @@ impl Transport {
                     }
                     wmi::MessageId::CAL_VERSION_REPORT => {
                         return self.accept_calibration_version(endpoint, binding, frame);
+                    }
+                    id if id.get() == clock_telemetry::SNAPSHOT_EVENT_ID => {
+                        self.apply_credits(frame.trailer)?;
+                        return Ok(self.snapshot_event(endpoint, binding, frame.payload));
                     }
                     wmi::MessageId::RADAR_DETECTED => {
                         return self.accept_radar(endpoint, binding, frame);
@@ -4974,6 +5065,43 @@ impl Transport {
         }
         self.apply_credits(frame.trailer)?;
         Ok(service)
+    }
+
+    fn timing_event<'a>(&self, bytes: &'a [u8], poll_tx_pipe: Option<u8>) -> Option<Inbound<'a>> {
+        if bytes.first() != Some(&clock_telemetry::MLO_OFFSET_ID) {
+            return None;
+        }
+        Some(Inbound::MloOffset {
+            report: MloOffset::parse(bytes)
+                .map(|report| ReceivedOffset::new(self.timing_origin(None), report)),
+            poll_tx_pipe,
+        })
+    }
+
+    fn timing_origin(&self, wmi_endpoint: Option<Endpoint>) -> Origin {
+        // Unsolicited observations can arrive during an unrelated command.
+        // Control-lane reservations must not erase the acknowledged radio.
+        // An event on a different WMI endpoint is only boot-bound.
+        self.radio_ready
+            .as_ref()
+            .filter(|ready| wmi_endpoint.is_none_or(|endpoint| endpoint == ready.plan().endpoint()))
+            .map_or(Origin::Boot(self.boot), |ready| {
+                Origin::Radio(ready.radio())
+            })
+    }
+
+    fn snapshot_event<'a>(
+        &self,
+        endpoint: Endpoint,
+        binding: Binding,
+        bytes: &'a [u8],
+    ) -> Inbound<'a> {
+        let origin = self.timing_origin(Some(endpoint));
+        Inbound::ClockSnapshot {
+            report: clock_telemetry::Snapshot::parse(bytes)
+                .map(|snapshot| ReceivedSnapshot::new(origin, endpoint, snapshot)),
+            poll_tx_pipe: binding.tx_pipe,
+        }
     }
 
     fn accept_regulatory<'a>(
