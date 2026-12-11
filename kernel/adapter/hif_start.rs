@@ -34,6 +34,9 @@ use super::{
     spt, streaming,
 };
 
+#[path = "hif_start/tx_monitor.rs"]
+pub(crate) mod tx_monitor;
+
 const RINGS: [Kind; 3] = [Kind::Source, Kind::Destination, Kind::Status];
 const SLOTS: usize = 1 + PIPE_COUNT * RINGS.len();
 
@@ -112,6 +115,7 @@ struct Storage {
     retired: KVec<Retired>,
     read: Option<Arc<ce::ReadPointers>>,
     attempted: bool,
+    regions: KVec<wireless_ath12k::srng_hw::DmaRegion>,
 }
 
 impl Storage {
@@ -128,6 +132,10 @@ impl Storage {
                 .map(|bytes| ce::Prepared::allocate(device, boot, bytes))
                 .transpose()
         })?;
+        let mut regions = KVec::with_capacity(SLOTS, GFP_KERNEL)?;
+        for allocation in prepared.iter().flatten() {
+            regions.push(allocation.region(), GFP_KERNEL)?;
+        }
         let slots = storage(PIPE_COUNT, |index| {
             let profile = HOST[index];
             Ok(PipeSlots {
@@ -154,6 +162,7 @@ impl Storage {
             })?,
             read: None,
             attempted: false,
+            regions,
         })
     }
 
@@ -370,6 +379,8 @@ struct Datapath<P: htc::Protocol> {
     umac: Option<ce::UmacInventory>,
     lmac: Option<ce::LmacBindings>,
     runtime: Option<KBox<datapath::Runtime<P>>>,
+    tx_monitor: Option<KBox<tx_monitor::Session>>,
+    cookie_regions: KVVec<wireless_ath12k::srng_hw::DmaRegion>,
 }
 
 impl<P: htc::Protocol> Datapath<P> {
@@ -380,6 +391,8 @@ impl<P: htc::Protocol> Datapath<P> {
             umac: None,
             lmac: None,
             runtime: None,
+            tx_monitor: None,
+            cookie_regions: KVVec::new(),
         }
     }
 
@@ -491,6 +504,7 @@ impl<P: htc::Protocol> Datapath<P> {
         let storage = self.storage.as_mut().ok_or(EINVAL)?;
         let cookies = group.cookies().ok_or(EINVAL)?;
         let pools = group.pools().ok_or(EINVAL)?;
+        cookies.append_regions(resources.boot(), &mut self.cookie_regions)?;
         resources.with(|armed| {
             let mut bindings = umac.bind(armed.fixed_mapping()?)?;
             // SAFETY: the retained original platform binding and ring
@@ -523,6 +537,10 @@ impl<P: htc::Protocol> Datapath<P> {
     }
 
     fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
+        if let Some(monitor) = &mut self.tx_monitor {
+            monitor.release(proof)?;
+        }
+        self.tx_monitor = None;
         if let Some(runtime) = &mut self.runtime {
             runtime.release(proof)?;
         }
@@ -1597,6 +1615,10 @@ impl<P: htc::Protocol> Owner<P> {
         }
         state.storage.drain(proof)?;
         state.controller.drain_management(proof)?;
+        let State { controller, datapath, .. } = &mut *state;
+        if let Some(monitor) = datapath.as_mut().and_then(|dp| dp.tx_monitor.as_mut()) {
+            monitor.drain(controller, proof)?;
+        }
         if let Some(runtime) = state.datapath.as_mut().and_then(|dp| dp.runtime.as_mut()) {
             runtime.drain(proof)?;
         }

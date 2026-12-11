@@ -264,3 +264,6 @@ pub fn inspect<'a, T, E>(
     }
     first.map_or(Ok(extent), Err)
 }
+
+/// Bounded, self-identifying diagnostic capture records.
+pub mod capture;

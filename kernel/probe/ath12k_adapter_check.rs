@@ -1129,6 +1129,23 @@ mod startup_codegen {
     type Owner = hif_start::Owner<ProbeProtocol>;
     type Controller = htc::Controller<ProbeProtocol>;
     #[used]
+    static TX_MONITOR_RUNTIME_BEGIN: fn(
+        &Owner,
+        hif_start::tx_monitor::Config,
+    ) -> Result = Owner::begin_tx_monitor;
+    #[used]
+    static TX_MONITOR_RUNTIME_ADVANCE: fn(
+        &Owner, bool,
+    ) -> core::result::Result<
+        hif_start::tx_monitor::Progress,
+        hif_start::tx_monitor::Failure,
+    > = Owner::advance_tx_monitor;
+    #[used]
+    static TX_MONITOR_RUNTIME_READ: fn(
+        &Owner, usize, &mut [u8],
+    ) -> Result<(hif_start::tx_monitor::Snapshot, usize)> = Owner::tx_monitor_read;
+
+    #[used]
     static TX_MONITOR_BEGIN: fn(
         &Controller,
         &wireless_ath12k::tx_monitor_rings::Ready<'_>,

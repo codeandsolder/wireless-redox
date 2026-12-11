@@ -414,6 +414,35 @@ impl ArmedGroup {
         self.programmed.as_ref().ok_or(EINVAL)
     }
 
+    /// Every secondary table view in this radio's own DMA address space,
+    /// including RX tables whose RAM originates on another radio.
+    pub(super) fn append_regions(
+        &self,
+        boot: BootIdentity,
+        output: &mut KVVec<wireless_ath12k::srng_hw::DmaRegion>,
+    ) -> Result {
+        self.programmed()?;
+        let storage = self.storage.as_ref().ok_or(EINVAL)?;
+        let target = storage
+            .members
+            .iter()
+            .position(|member| member.layout.boot == boot)
+            .ok_or(EINVAL)?;
+        for (source, member) in storage.members.iter().enumerate() {
+            for page in member.pages.iter() {
+                let view = if source == target {
+                    Some(page.local)
+                } else {
+                    page.partners[target]
+                };
+                if let Some(view) = view {
+                    output.push(view.region(), GFP_KERNEL)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn ppe_domain(&self) -> Result<Option<&SharedDomain>> {
         self.programmed()?;
         Ok(self.storage.as_ref().ok_or(EINVAL)?.ppe_domain.as_ref())
