@@ -32,8 +32,8 @@ fn observed_radio_migration_and_bss_retirement() -> Result<(), ()> {
     let layout = Layout::qualify(Digests::WYSE).ok_or(())?;
     for (phase, expected) in [
         ("BEFORE 1", [false, true, true, true]),
-        ("CONNECTED 1", [false, true, true, true]),
-        ("AFTER_SCAN 1", [true, false, true, true]),
+        ("CONNECTED 1", [false, false, true, true]),
+        ("AFTER_SCAN 1", [false, false, true, true]),
         ("DISCONNECTED 1", [false, true, true, true]),
         ("CONNECTED 2", [false, true, true, true]),
         ("DOWN", [true; 4]),
@@ -55,6 +55,29 @@ fn observed_radio_migration_and_bss_retirement() -> Result<(), ()> {
         layout.observe_cnm_scheduler(4, |_| Err::<u32, _>(())),
         Ok(BssObservation::InvalidBss)
     );
+    Ok(())
+}
+
+#[test]
+fn radio_membership_is_independent_of_fixed_group_and_row_ownership() -> Result<(), ()> {
+    let layout = Layout::qualify(Digests::WYSE).ok_or(())?;
+    for (phase, member, nonmember) in [("CONNECTED 1", 0, 1), ("AFTER_SCAN 1", 1, 0)] {
+        let mut registers = sample(phase)?;
+        // Both actual snapshots retained the whole MLO selector vector.
+        assert_eq!(registers.get(&0x0225_e614), Some(&0x00ff_0100));
+        // Isolate the observed radio list from these independent owners
+        // to exercise a partially completed retirement.
+        registers.insert(0x0225_e614, 0x00ff_ffff);
+        registers.insert(0x0225_ec80, 0);
+        assert_eq!(
+            observe(layout, member, &registers)?,
+            BssObservation::Pending
+        );
+        assert_eq!(
+            observe(layout, nonmember, &registers)?,
+            BssObservation::Clean
+        );
+    }
     Ok(())
 }
 
