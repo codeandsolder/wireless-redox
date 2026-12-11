@@ -676,11 +676,11 @@ persist_package_root_receipt() (
     local root=$1 work=$2 evidence=$3 report=$4 scripts
     scripts=$(dirname "$(realpath "${BASH_SOURCE[0]}")")
     uv run --offline --no-project python -B "$scripts/wave7-root-inventory.py" \
-        --verify-report "$root" "$report"
-    sha256sum -c "$work/installed-archives.sha256"
-    cat "$work/installed-package-files.sha256" > "$evidence/installed-package-files.sha256"
-    head -n1 "$work/image-keys.sha256" >> "$evidence/installed-package-files.sha256"
-    sha256sum -c "$evidence/installed-package-files.sha256"
+        --verify-report "$root" "$report" || return 1
+    sha256sum -c "$work/installed-archives.sha256" || return 1
+    cat "$work/installed-package-files.sha256" > "$evidence/installed-package-files.sha256" || return 1
+    head -n1 "$work/image-keys.sha256" >> "$evidence/installed-package-files.sha256" || return 1
+    sha256sum -c "$evidence/installed-package-files.sha256" || return 1
     cp "$work/"{installed-identities,selected-packages,kernel-payload.expected,boot-policy-source.tree,root-replay.log} "$evidence/"
 )
 
@@ -699,8 +699,9 @@ main() (
     source_revision=$8
     module=$9
     layout=${10}
-    evidence=$(realpath -m "${11}")
-    test ! -e "$evidence" && test ! -L "$evidence" || fail 'new production package evidence directory required'
+    mkdir -m 700 -- "${11}" || fail 'new production package evidence directory required'
+    evidence=$(realpath -e "${11}")
+    printf '%s\n' incomplete > "$evidence/status"
     repo=$(git -C "$(dirname "$(realpath "$0")")" rev-parse --show-toplevel)
     package_name=kmod-wireless-redox-ath12k
     config="$tree/.config"
@@ -745,8 +746,6 @@ main() (
     rg -Fxq "WIRELESS_REDOX_SOURCE_HASH:=${archive_hash%% *}" "$source_pin"
     git -C "$repo" cat-file -e "$source_revision:kernel/production/ath12k/Kbuild"
     git -C "$repo" cat-file -e "$source_revision:kernel/production/ath12k/module.rs"
-    mkdir "$evidence"
-    printf '%s\n' incomplete > "$evidence/status"
     work=$(mktemp -d "$evidence/work.XXXXXXXX")
     trap 'rm -rf -- "$work"' EXIT
     trap 'exit 1' HUP INT TERM

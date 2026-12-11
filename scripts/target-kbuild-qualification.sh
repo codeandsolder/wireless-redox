@@ -55,15 +55,18 @@ wave7_preflight() (
         shift 9
     fi
     if [ "$phase" = production ]; then
-        evidence=$(realpath -m "$1")
-        test ! -e "$evidence" && test ! -L "$evidence"
-        mkdir -m 700 "$evidence"
+        mkdir -m 700 -- "$1"
+        evidence=$(realpath -e "$1")
         printf '%s\n' incomplete > "$evidence/status"
         scratch=$evidence
         git -C "$scripts" rev-parse HEAD > "$evidence/wireless-verifier-revision"
-        sha256sum "$scripts/target-kbuild-qualification.sh" "$scripts/wave7-production-package.sh" \
-            "$scripts/wave7-root-inventory.py" "$scripts/wave7-userspace-closure.py" \
-            "$scripts/wave7-source-inventory.py" > "$evidence/verifier.sha256"
+        (
+            cd "$scripts"
+            git diff --exit-code HEAD -- target-kbuild-qualification.sh wave7-production-package.sh \
+                wave7-root-inventory.py wave7-userspace-closure.py wave7-source-inventory.py
+            sha256sum target-kbuild-qualification.sh wave7-production-package.sh \
+                wave7-root-inventory.py wave7-userspace-closure.py wave7-source-inventory.py
+        ) > "$evidence/verifier.sha256"
     else
         scratch=$(realpath "$1")
     fi
@@ -391,7 +394,7 @@ wave7_preflight() (
             "$work/runtime-libraries" "$work/nand/metadata.json" "$work/nand/root.list" \
             "$evidence/"
         test "$(git -C "$scripts" rev-parse HEAD)" = "$(cat "$evidence/wireless-verifier-revision")"
-        sha256sum -c "$evidence/verifier.sha256"
+        (cd "$scripts"; sha256sum -c "$evidence/verifier.sha256")
         # Seal every retained receipt, including package-level status,
         # but not the complete-production status written last. Keep the
         # input list outside the retained files and fail on enumeration.
