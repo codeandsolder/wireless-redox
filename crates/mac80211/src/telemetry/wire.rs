@@ -2,11 +2,11 @@
 //! Explicit fixed-word format, independent of Rust enum layout or padding.
 
 use super::{
-    Activity, Clock, ENCODED_LEN, Error, Event, Export, Outcome, Owner, Queue, Record, Sample,
-    Scope, Stage, Stamp, Stats, Unit, WORDS,
+    Activity, Clock, DiagnosticGap, ENCODED_LEN, Error, Event, Export, FirmwareDiagnostic, Outcome,
+    Owner, Queue, Record, Sample, Scope, Stage, Stamp, Stats, Unit, WORDS,
 };
 use crate::tx_scheduler::Ac;
-use core::num::NonZeroU64;
+use core::num::{NonZeroU16, NonZeroU64};
 
 const VERSION: u64 = 1 << 32;
 
@@ -151,9 +151,105 @@ const fn owner_words(tag: u64, owner: Owner, [arg1, arg2, arg3]: [u64; 3]) -> [u
     ]
 }
 
+const fn pair(low: u32, high: u32) -> u64 {
+    low as u64 | ((high as u64) << 32)
+}
+
+fn catalog(value: u16) -> Result<NonZeroU16, Error> {
+    NonZeroU16::new(value).ok_or(Error::Encoding)
+}
+
+fn diagnostic(
+    header: u64,
+    timestamp: u64,
+    arguments: [u64; 3],
+) -> Result<FirmwareDiagnostic, Error> {
+    let [c0, c1, i0, i1, m0, m1, bits, count] = header.to_le_bytes();
+    let [a, b, c] = arguments;
+    let words = [
+        read32(a & 0xffff_ffff)?,
+        read32(a >> 32)?,
+        read32(b & 0xffff_ffff)?,
+        read32(b >> 32)?,
+        read32(c & 0xffff_ffff)?,
+        read32(c >> 32)?,
+    ];
+    FirmwareDiagnostic::new(
+        catalog(u16::from_le_bytes([c0, c1]))?,
+        u16::from_le_bytes([i0, i1]),
+        u16::from_le_bytes([m0, m1]),
+        bits,
+        timestamp,
+        words.get(..usize::from(count)).ok_or(Error::Encoding)?,
+    )
+}
+
+const fn gap_code(reason: DiagnosticGap) -> u64 {
+    match reason {
+        DiagnosticGap::Framing => 0,
+        DiagnosticGap::Version => 1,
+        DiagnosticGap::Observation => 2,
+    }
+}
+
+const fn decode_gap(value: u64) -> Result<DiagnosticGap, Error> {
+    match value {
+        0 => Ok(DiagnosticGap::Framing),
+        1 => Ok(DiagnosticGap::Version),
+        2 => Ok(DiagnosticGap::Observation),
+        _ => Err(Error::Encoding),
+    }
+}
+
+const fn diagnostic_batch_words(catalog: NonZeroU16, dropped: u32) -> [u64; 6] {
+    [VERSION + 14, catalog.get() as u64, dropped as u64, 0, 0, 0]
+}
+
+const fn diagnostic_gap_words(catalog: NonZeroU16, reason: DiagnosticGap) -> [u64; 6] {
+    [
+        VERSION + 15,
+        catalog.get() as u64,
+        gap_code(reason),
+        0,
+        0,
+        0,
+    ]
+}
+
+const fn diagnostic_words(diagnostic: FirmwareDiagnostic) -> [u64; 6] {
+    let [catalog_lo, catalog_hi] = diagnostic.catalog.get().to_le_bytes();
+    let [id_lo, id_hi] = diagnostic.identifier.to_le_bytes();
+    let [metadata_lo, metadata_hi] = diagnostic.metadata.to_le_bytes();
+    let [first, second, third, fourth, fifth, sixth] = diagnostic.arguments;
+    [
+        VERSION + 13,
+        u64::from_le_bytes([
+            catalog_lo,
+            catalog_hi,
+            id_lo,
+            id_hi,
+            metadata_lo,
+            metadata_hi,
+            diagnostic.timestamp_bits,
+            diagnostic.count,
+        ]),
+        diagnostic.raw_timestamp,
+        pair(first, second),
+        pair(third, fourth),
+        pair(fifth, sixth),
+    ]
+}
+
 impl Event {
     const fn words(self) -> [u64; 6] {
         match self {
+            Self::FirmwareDiagnostic(diagnostic) => diagnostic_words(diagnostic),
+            Self::FirmwareDiagnosticBatch { catalog, dropped } => {
+                diagnostic_batch_words(catalog, dropped)
+            }
+            Self::FirmwareDiagnosticGap { catalog, reason } => {
+                diagnostic_gap_words(catalog, reason)
+            }
             Self::Submit {
                 owner,
                 bytes,
@@ -248,11 +344,34 @@ impl Event {
         }
     }
 
+    fn diagnostic_from_words(
+        tag: u64,
+        [arg1, arg2, arg3, arg4, arg5]: [u64; 5],
+    ) -> Result<Self, Error> {
+        match tag {
+            13 => Ok(Self::FirmwareDiagnostic(diagnostic(
+                arg1,
+                arg2,
+                [arg3, arg4, arg5],
+            )?)),
+            14 => Ok(Self::FirmwareDiagnosticBatch {
+                catalog: catalog(u16::try_from(arg1).map_err(|_| Error::Encoding)?)?,
+                dropped: read32(arg2)?,
+            }),
+            15 => Ok(Self::FirmwareDiagnosticGap {
+                catalog: catalog(u16::try_from(arg1).map_err(|_| Error::Encoding)?)?,
+                reason: decode_gap(arg2)?,
+            }),
+            _ => Err(Error::Encoding),
+        }
+    }
+
     fn from_words([tag, arg1, arg2, arg3, arg4, arg5]: [u64; 6]) -> Result<Self, Error> {
         if tag >> 32 != 1 {
             return Err(Error::Encoding);
         }
         match tag ^ VERSION {
+            kind @ 13..=15 => Self::diagnostic_from_words(kind, [arg1, arg2, arg3, arg4, arg5]),
             1 => Ok(Self::Submit {
                 owner: owner(arg1, arg2)?,
                 bytes: read32(arg3)?,
