@@ -388,7 +388,7 @@ pub struct ServiceBitmap<'a> {
 impl<'a> ServiceBitmap<'a> {
     /// Original complete words used by the capability decoder. The base
     /// uses four service bits per word; extended bitmaps use all 32.
-    #[must_use]
+    #[must_use = "retain the original advertised service words"]
     pub const fn words(self) -> &'a [[u8; 4]] {
         self.words
     }

@@ -144,7 +144,8 @@ impl PairOps for Firmware {
         self.record(Event::Ack(setup, stage))?;
         let index = self.index(setup)?;
         self.words[index][8..12].copy_from_slice(&ack.ack_word());
-        self.words[index][4..8].copy_from_slice(&ack.request_word());
+        self.words[index][4..8]
+            .copy_from_slice(&wireless_ath12k::htt::umac_recovery::Acknowledgement::request_word());
         self.now_ns = self
             .now_ns
             .checked_add(self.ack_delay_ns)

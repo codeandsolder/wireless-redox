@@ -55,7 +55,8 @@ fn acknowledge_only_exact_pending_recovery_stage() -> Result<(), String> {
             .acknowledgement(s, stage)
             .map_err(|e| format!("{e:?}"))?;
         mailbox[8..12].copy_from_slice(&ack.ack_word());
-        mailbox[4..8].copy_from_slice(&ack.request_word());
+        mailbox[4..8]
+            .copy_from_slice(&wireless_ath12k::htt::umac_recovery::Acknowledgement::request_word());
         let sample = s
             .observe(BOOT, s.region(), &mailbox)
             .map_err(|e| format!("{e:?}"))?;

@@ -419,7 +419,7 @@ impl Armed {
             return Err(EINVAL);
         }
         let ack = u32::from_le_bytes(acknowledgement.ack_word()).to_le();
-        let request = u32::from_le_bytes(acknowledgement.request_word()).to_le();
+        let request = u32::from_le_bytes(wireless_ath12k::htt::umac_recovery::Acknowledgement::request_word()).to_le();
         kernel::dma_write!(&*self.allocation, ACK, = ack)?;
         // SAFETY: the firmware must observe ACK before the request clears.
         unsafe { wireless_redox_dma_wmb() };

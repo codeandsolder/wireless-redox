@@ -337,7 +337,7 @@ impl Acknowledgement {
     /// Second write, after the DMA write barrier: clear `REQUEST_OFFSET`.
     /// Never overwrite the signature or the entire mailbox.
     #[must_use = "clear the request after publishing the acknowledgement"]
-    pub const fn request_word(self) -> [u8; 4] {
+    pub const fn request_word() -> [u8; 4] {
         [0; 4]
     }
 }

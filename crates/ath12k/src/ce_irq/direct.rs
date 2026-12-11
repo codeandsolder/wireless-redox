@@ -69,7 +69,7 @@ impl Mask {
     }
 
     /// Union of two sets of device-owned interrupt bits.
-    #[must_use]
+    #[must_use = "retain both sets of device-owned interrupt bits"]
     pub const fn union(self, other: Self) -> Self {
         Self {
             source_status: self.source_status | other.source_status,
