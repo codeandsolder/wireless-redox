@@ -3232,3 +3232,16 @@ must keep the cold-only recovery barrier parked at HaltPoweredDma,
 with no StopFirmware, drain, release, successor, or Quiesced proof.
 The original third FIT and its baseline campaign are unchanged.
 Handoff: https://github.com/codeandsolder/wireless-redox/issues/355#issuecomment-7605466480.
+
+Final qualification: 82/82 focused regressions on 2d001464
+(dp_observation 5, wbm_observation 18, reo 16, reo_peer 10, reo_wire 10,
+srng_restore 7, umac_recovery 16). Strict Clippy initially identified
+only an exhaustive command-kind match lint; corrected at 4e158055,
+which passes strict Clippy for the same library and test targets.
+The linked ARM64 native production object was rebuilt from exact
+4e158055 with pinned kernel/toolchain and managed sccache. Stack audit
+passes all 3331 frames (module 1593 max 2032 B, ath12k 964 max 1952 B,
+mac80211 448 max 1744 B, cfg80211 253 max 1456 B, ieee80211 73 max
+544 B). Logs, source revisions, object digests and qualification
+receipts retained under Asus campaign worker-build/wr-dma-fence-resume-20261211-0110.
+No physical acceptance or fabric fence is implied.
