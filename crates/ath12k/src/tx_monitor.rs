@@ -128,25 +128,25 @@ impl<'a> Tlv<'a> {
     }
 
     /// Entire original hardware header.
-    #[must_use]
+    #[must_use = "retain original hardware header bits"]
     pub const fn header(self) -> u64 {
         self.header
     }
 
     /// Numeric hardware tag, not the HTT filter bit.
-    #[must_use]
+    #[must_use = "dispatch the exact original HAL tag"]
     pub const fn tag(self) -> u16 {
         ((self.header >> 1) & 0x1ff) as u16
     }
 
     /// Original six-bit hardware user index.
-    #[must_use]
+    #[must_use = "preserve the original hardware user index"]
     pub const fn user(self) -> u8 {
         ((self.header >> 26) & 0x3f) as u8
     }
 
     /// Original value excluding alignment padding.
-    #[must_use]
+    #[must_use = "use only the checked TLV payload extent"]
     pub const fn value(self) -> &'a [u8] {
         self.value
     }
@@ -255,13 +255,13 @@ pub struct Power(i8);
 
 impl Power {
     /// Original signed quarter-dBm field.
-    #[must_use]
+    #[must_use = "retain the original signed digital power"]
     pub const fn quarter_dbm(self) -> i8 {
         self.0
     }
 
     /// Exact conversion to signed mBm without floating point.
-    #[must_use]
+    #[must_use = "use the exact signed power conversion, not an RF measurement"]
     pub const fn mbm(self) -> i16 {
         self.0 as i16 * 25
     }
@@ -291,17 +291,17 @@ pub struct Setup<'a>(&'a [u8; 40]);
 
 impl<'a> Setup<'a> {
     /// Original full payload.
-    #[must_use]
+    #[must_use = "retain the entire original wire record"]
     pub const fn raw(self) -> &'a [u8; 40] {
         self.0
     }
     /// Schedule identity.
-    #[must_use]
+    #[must_use = "correlate the original scheduler identity"]
     pub const fn schedule(self) -> Schedule {
         schedule(self.0[0], self.0[1], self.0[2], self.0[3], self.0[6])
     }
     /// Reported reuse state at setup, not an observed transmit outcome.
-    #[must_use]
+    #[must_use = "distinguish the reported spatial reuse class from applied policy"]
     pub const fn reuse(self) -> Reuse {
         reuse(self.0[5] >> 2)
     }
@@ -313,17 +313,17 @@ pub struct Start<'a>(&'a [u8; 16]);
 
 impl<'a> Start<'a> {
     /// Original full payload.
-    #[must_use]
+    #[must_use = "retain the entire original wire record"]
     pub const fn raw(self) -> &'a [u8; 16] {
         self.0
     }
     /// Schedule identity.
-    #[must_use]
+    #[must_use = "correlate the original scheduler identity"]
     pub const fn schedule(self) -> Schedule {
         schedule(self.0[0], self.0[1], self.0[2], self.0[3], self.0[6])
     }
     /// Raw scheduler transmit-start reason.
-    #[must_use]
+    #[must_use = "retain the original scheduler start reason"]
     pub const fn reason(self) -> u8 {
         self.0[5] & 7
     }
@@ -335,39 +335,39 @@ pub struct Ppdu<'a>(&'a [u8; 16]);
 
 impl<'a> Ppdu<'a> {
     /// Original full payload.
-    #[must_use]
+    #[must_use = "retain the entire original wire record"]
     pub const fn raw(self) -> &'a [u8; 16] {
         self.0
     }
     /// Raw hardware PPDU timestamp; no clock-domain conversion is assumed.
-    #[must_use]
+    #[must_use = "preserve the original unconverted hardware timestamp"]
     pub const fn timestamp(self) -> u64 {
         u64::from_le_bytes([
             self.0[0], self.0[1], self.0[2], self.0[3], self.0[4], self.0[5], self.0[6], self.0[7],
         ])
     }
     /// Coexistence-granted power, not a measured TX result.
-    #[must_use]
+    #[must_use = "distinguish coexistence grant from commanded or measured power"]
     pub const fn granted_power(self) -> PowerPair {
         power_pair(self.0[12], self.0[13])
     }
     /// Raw subband mask.
-    #[must_use]
+    #[must_use = "retain the original subband selection"]
     pub const fn subbands(self) -> u16 {
         u16::from_le_bytes([self.0[8], self.0[9]])
     }
     /// Coexistence-granted antenna mask.
-    #[must_use]
+    #[must_use = "retain the actual coexistence antenna selection"]
     pub const fn antennas(self) -> u8 {
         (self.0[10] >> 7) | (self.0[11] << 1)
     }
     /// Raw coexistence-granted bandwidth code.
-    #[must_use]
+    #[must_use = "retain the raw coexistence bandwidth code"]
     pub const fn bandwidth(self) -> u8 {
         (self.0[10] >> 4) & 7
     }
     /// Coexistence selected alternate parameters.
-    #[must_use]
+    #[must_use = "distinguish the alternate coexistence grant"]
     pub const fn alternate_grant(self) -> bool {
         self.0[14] & 0x80 != 0
     }
@@ -379,32 +379,32 @@ pub struct End<'a>(&'a [u8; 88]);
 
 impl<'a> End<'a> {
     /// Original full payload.
-    #[must_use]
+    #[must_use = "retain the entire original wire record"]
     pub const fn raw(self) -> &'a [u8; 88] {
         self.0
     }
     /// Raw global exchange result (not per-user or per-packet completion).
-    #[must_use]
+    #[must_use = "retain the global FES result without inferring packet delivery"]
     pub const fn result(self) -> u8 {
         (self.0[1] >> 5) | ((self.0[2] & 1) << 3)
     }
     /// Whether the exchange sent only null delimiters.
-    #[must_use]
+    #[must_use = "do not infer payload transmission from null-only exchange"]
     pub const fn only_null_delimiters(self) -> bool {
         self.0[7] & 0x80 != 0
     }
     /// Whether PHY TX packet-end data is valid.
-    #[must_use]
+    #[must_use = "validate PHY-end fields before using them"]
     pub const fn phy_end_valid(self) -> bool {
         self.0[7] & 8 != 0
     }
     /// Whether PHY abort-request information is valid.
-    #[must_use]
+    #[must_use = "validate PHY abort information before using it"]
     pub const fn phy_abort_valid(self) -> bool {
         self.0[7] & 16 != 0
     }
     /// Original PHY microcode software-info bits, only with their valid flag.
-    #[must_use]
+    #[must_use = "do not interpret an invalid PHY-end report"]
     pub const fn phy_info(self) -> Option<u64> {
         let info = [
             self.0[48], self.0[49], self.0[50], self.0[51], self.0[52], self.0[53], self.0[54],
@@ -417,7 +417,7 @@ impl<'a> End<'a> {
         }
     }
     /// Raw start/end frame timestamps in the original hardware clock.
-    #[must_use]
+    #[must_use = "retain original frame timestamps without guessing the clock domain"]
     pub const fn timestamps(self) -> (u32, u32) {
         (
             u32::from_le_bytes([self.0[8], self.0[9], self.0[10], self.0[11]]),
@@ -425,12 +425,12 @@ impl<'a> End<'a> {
         )
     }
     /// Reported reuse state at the terminal status.
-    #[must_use]
+    #[must_use = "distinguish the reported spatial reuse class from applied policy"]
     pub const fn reuse(self) -> Reuse {
         reuse((self.0[62] >> 5) | (self.0[63] << 3))
     }
     /// Digital TX power copied from `PCU_PPDU_SETUP_END`, not RF measurement.
-    #[must_use]
+    #[must_use = "distinguish commanded from granted or measured power"]
     pub const fn commanded_power(self) -> PowerPair {
         power_pair(self.0[78], self.0[79])
     }
@@ -442,12 +442,12 @@ pub struct Phy<'a>(&'a [u8; 16]);
 
 impl<'a> Phy<'a> {
     /// Original full payload.
-    #[must_use]
+    #[must_use = "retain the entire original wire record"]
     pub const fn raw(self) -> &'a [u8; 16] {
         self.0
     }
     /// Power programmed in the descriptor; not the granted or measured power.
-    #[must_use]
+    #[must_use = "retain programmed descriptor power separately from measured power"]
     pub const fn programmed_power(self) -> PowerPair {
         power_pair(
             (self.0[5] >> 1) | (self.0[6] << 7),
@@ -456,13 +456,13 @@ impl<'a> Phy<'a> {
     }
     /// TPC requested a measurement latch for closed-loop adjustment.
     /// This does not indicate that a measurement result was returned.
-    #[must_use]
+    #[must_use = "distinguish measurement request from measurement result"]
     pub const fn measurement_latch(self) -> bool {
         self.0[7] & 2 != 0
     }
 }
 
-/// Original full-width MON_BUFFER_ADDR record. A reference is not
+/// Original full-width `MON_BUFFER_ADDR` record. A reference is not
 /// authority to release or access a packet; the actual TX-monitor DMA
 /// owner must resolve its original cookie and mapped extent.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -574,19 +574,19 @@ pub enum Completion {
 
 impl Destination {
     /// Interpret one original fixed-width little-endian ring entry.
-    #[must_use]
+    #[must_use = "retain the original destination ring record"]
     pub const fn new(bytes: [u8; 16]) -> Self {
         Self(bytes)
     }
 
     /// Complete original ring entry.
-    #[must_use]
+    #[must_use = "retain the entire original wire record"]
     pub const fn raw(self) -> [u8; 16] {
         self.0
     }
 
     /// Original initiator or response identity, without namespace aliasing.
-    #[must_use]
+    #[must_use = "keep scheduler and response identity namespaces distinct"]
     pub const fn window(self) -> WindowId {
         let id = u32::from_le_bytes([self.0[8], self.0[9], self.0[10], self.0[11]]);
         if self.0[14] & 4 != 0 {
@@ -597,19 +597,19 @@ impl Destination {
     }
 
     /// Original hardware ring identifier (debug field).
-    #[must_use]
+    #[must_use = "retain the original hardware ring selector"]
     pub const fn ring(self) -> u8 {
         (self.0[14] >> 4) | (self.0[15] << 4)
     }
 
     /// Four-bit producer loop counter, not a monotonic ownership epoch.
-    #[must_use]
+    #[must_use = "retain raw loop count without treating it as an epoch"]
     pub const fn loops(self) -> u8 {
         self.0[15] >> 4
     }
 
     /// Decode the original completion without fabricating a buffer owner.
-    #[must_use]
+    #[must_use = "do not alias loss records with original buffer owners"]
     pub const fn completion(self) -> Completion {
         let [a, b, c, d, _, _, _, _, _, _, _, _, lo, hi, flags, _] = self.0;
         if flags & 8 != 0 {
