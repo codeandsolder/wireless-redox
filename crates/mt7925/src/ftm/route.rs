@@ -1,0 +1,864 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Exclusive host timing-report route and original latch retirement.
+//!
+//! The recovered RAM layout is specific to the original uncompressed Wyse
+//! firmware pair. It is not a generic MT7925 capability or a request ABI.
+//! The caller owns the actual negotiated session, RF, awake device and
+//! producer exclusion, and serializes every operation with the existing
+//! BAR/remap owner. No independent MMIO owner is introduced here.
+
+use core::num::{NonZeroU32, NonZeroU64};
+
+use super::{
+    PhyTimingInput, TimingReport,
+    admission::{Candidate, LatchWindow, checked_ordinary_snapshot},
+    correction::TableAdjustment,
+    engine::{
+        Banks, CoefficientImage, EngineFailure, EngineFault, EngineHistory, EngineIo, EngineOwner,
+        ReportInput, ReportIo, ReportProgress, ReportTransaction, RetiredReport, RetirementError,
+        SelectorReadback,
+    },
+};
+use crate::{
+    board_policy::{Digests, Identity},
+    mmio::{self, Address, Registers},
+    session::Epoch,
+};
+
+const ROUTE: Address = Address::Physical(0x820e_701c);
+const READY: Address = Address::Physical(0x820e_5060);
+const STOCK: u32 = 0xd803;
+const HOST: u32 = 0xd001;
+const MASK: u32 = 0x3802;
+const STATUS: u32 = 0xf000_0000;
+const IDLE: u32 = 0xe000_0000;
+const STATE: u32 = 0x0226_7e48;
+const SELECTOR: u32 = 0x0225_dab8;
+const BIAS: u32 = 0x0225_dae4; // workspace +0x150 (lab snapshot word 42)
+const TABLE: u32 = 0x0223_00a0;
+const RESIDUAL: u32 = 0x0225_db14;
+
+/// Failure in the original route/latch authority.
+#[derive(Debug, Eq, PartialEq)]
+pub enum Error<E> {
+    /// Original route or session is not available.
+    State,
+    /// Route, latch, or report identity changed.
+    Identity,
+    /// The observed table path or report format is not qualified.
+    Input,
+    /// Read/write or remap restoration failed.
+    Register(mmio::Error<E>),
+    /// Readback did not establish the requested physical transition.
+    Readback,
+    /// A physical transition is uncertain; recover the original device.
+    Recovery,
+}
+
+impl<E> From<mmio::Error<E>> for Error<E> {
+    fn from(error: mmio::Error<E>) -> Self {
+        Self::Register(error)
+    }
+}
+
+/// Actual source image qualification, tied to the original boot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Profile(Epoch);
+
+impl Profile {
+    /// Select only the original firmware pair and board used by the
+    /// active-bank physical controls. The adapter supplies the digests
+    /// of the actual retained boot images, not reported version strings.
+    #[must_use = "do not infer the original RAM layout from chip identity"]
+    pub fn qualify(epoch: Epoch, identity: Identity, digests: Digests) -> Option<Self> {
+        (identity == Identity::WYSE && digests == Digests::WYSE).then_some(Self(epoch))
+    }
+}
+
+/// Original held latch, captured twice while the ready indication stayed
+/// asserted. The serial is allocated by the route owner, not the RX vector.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Snapshot {
+    owner: EngineOwner,
+    observation: Observation,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Observation {
+    phy: PhyTimingInput,
+    ancillary: [u32; 3],
+    selector: u8,
+    bias: i32,
+    table_gate: u8,
+    residual: u32,
+}
+
+impl Snapshot {
+    /// Original physical report identity.
+    #[must_use = "bind the original report rather than a later snapshot"]
+    pub const fn owner(self) -> EngineOwner {
+        self.owner
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Held {
+    snapshot: Snapshot,
+    window: LatchWindow,
+    observed_at: u64,
+    admitted: bool,
+}
+
+#[derive(Debug)]
+struct Session {
+    serial: NonZeroU64,
+    since: u64,
+    original: u32,
+    held: Option<Held>,
+    last_phy: Option<PhyTimingInput>,
+    coefficients: Option<(Banks, CoefficientImage)>,
+    residual: Option<u32>,
+    abort: bool,
+}
+
+/// Single original physical route controller. Retain the controller on
+/// uncertain publication or retirement; dropping it is not a reset fence.
+#[must_use = "retain the original route owner through restoration or physical reset"]
+#[derive(Debug)]
+pub struct Owner {
+    profile: Profile,
+    next: u64,
+    last_session: u64,
+    active: Option<Session>,
+    faulted: bool,
+}
+
+impl Owner {
+    /// Create the sole route owner for the original boot. The platform
+    /// must never construct a second one over the same physical BAR.
+    pub const fn new(profile: Profile) -> Self {
+        Self {
+            profile,
+            next: 0,
+            last_session: 0,
+            active: None,
+            faulted: false,
+        }
+    }
+
+    /// Whether this original route requires device recovery.
+    #[must_use = "retain resources until the physical recovery fence"]
+    pub const fn faulted(&self) -> bool {
+        self.faulted
+    }
+
+    /// Whether the original host route journal remains retained.
+    #[must_use = "do not release session or BAR ownership before restoration"]
+    pub const fn active(&self) -> bool {
+        self.active.is_some()
+    }
+
+    fn session<E>(&self, serial: NonZeroU64) -> Result<&Session, Error<E>> {
+        if self.faulted {
+            return Err(Error::Recovery);
+        }
+        self.active
+            .as_ref()
+            .filter(|s| s.serial == serial)
+            .ok_or(Error::Identity)
+    }
+
+    fn fault<T, E>(&mut self, result: Result<T, Error<E>>) -> Result<T, Error<E>> {
+        if result.is_err() {
+            self.faulted = true;
+            if let Some(session) = self.active.as_mut() {
+                session.coefficients = None;
+            }
+        }
+        result
+    }
+
+    /// Install only the observed active-bank host route after the original
+    /// MAC session negotiated with firmware. No route change is attempted
+    /// before the stock ready state and original firmware state are present.
+    /// The caller excludes RX admission through the clock sample taken after
+    /// verified publication, using the same clock as its ingress timestamps.
+    ///
+    /// # Errors
+    /// Stale session, unsupported state, register error or uncertain write.
+    pub fn begin<B: mmio::Io>(
+        &mut self,
+        registers: &mut Registers<B>,
+        epoch: Epoch,
+        session: NonZeroU64,
+        now: impl FnOnce() -> u64,
+    ) -> Result<(), Error<B::Error>> {
+        if self.faulted {
+            return Err(Error::Recovery);
+        }
+        if self.active.is_some() || self.profile.0 != epoch || session.get() <= self.last_session {
+            return Err(Error::State);
+        }
+        let original = read(registers, ROUTE)?;
+        if original != STOCK
+            || read(registers, READY)? & STATUS != IDLE
+            || physical(registers, STATE)? != 6
+        {
+            return Err(Error::State);
+        }
+        self.last_session = session.get();
+        // Install the journal before the potentially ambiguous posted write.
+        self.active = Some(Session {
+            serial: session,
+            since: 0,
+            original,
+            held: None,
+            last_phy: None,
+            coefficients: None,
+            residual: None,
+            abort: false,
+        });
+        let result = registers
+            .write(ROUTE, (original & !MASK) | (HOST & MASK))
+            .map_err(Error::from)
+            .and_then(|()| {
+                if read(registers, ROUTE)? != HOST {
+                    return Err(Error::Readback);
+                }
+                Ok(())
+            });
+        self.fault(result)?;
+        self.active.as_mut().ok_or(Error::State)?.since = now();
+        Ok(())
+    }
+
+    /// Observe the original held PHY and retain the first coherent latch.
+    /// No ready report is a normal idle result. A changing first observed
+    /// identity, route revocation or inaccessible registers faults the owner.
+    ///
+    /// # Errors
+    /// Stale session, hardware access/identity failure, unqualified input
+    /// or exhaustion of the original report serial.
+    pub fn observe<B: mmio::Io>(
+        &mut self,
+        registers: &mut Registers<B>,
+        session: NonZeroU64,
+        now: u64,
+        budget: NonZeroU64,
+    ) -> Result<Option<Snapshot>, Error<B::Error>> {
+        let active = self.session(session)?;
+        if active.abort || active.held.is_some_and(|held| held.admitted) {
+            return Err(Error::State);
+        }
+        if now < active.since {
+            return self.fault(Err(Error::Identity));
+        }
+        let result = observe(registers, active.last_phy);
+        let Some(observation) = self.fault(result)? else {
+            if self.session(session)?.held.is_some() {
+                return self.fault(Err(Error::Identity));
+            }
+            return Ok(None);
+        };
+        if let Some(held) = self.session(session)?.held {
+            if now < held.observed_at || observation != held.snapshot.observation {
+                return self.fault(Err(Error::Identity));
+            }
+            return Ok(Some(held.snapshot));
+        }
+        let Some(serial) = self.next.checked_add(1).and_then(NonZeroU64::new) else {
+            return self.fault(Err(Error::State));
+        };
+        let Some(window) = LatchWindow::new(self.session(session)?.since, now, budget) else {
+            return self.fault(Err(Error::State));
+        };
+        self.next = serial.get();
+        let snapshot = Snapshot {
+            owner: EngineOwner {
+                epoch: self.profile.0,
+                report: serial,
+            },
+            observation,
+        };
+        let active = self.active.as_mut().ok_or(Error::State)?;
+        active.held = Some(Held {
+            snapshot,
+            window,
+            observed_at: now,
+            admitted: false,
+        });
+        Ok(Some(snapshot))
+    }
+
+    /// Bind exactly one original RX descriptor/TMR candidate to the held
+    /// snapshot and construct its estimator transaction. The caller has
+    /// checked peer/session/channel and capture ownership; a numeric vector
+    /// alone is not a logical session. Residual history is seeded from the
+    /// actual first snapshot, then retained only after successful retirement.
+    ///
+    /// # Errors
+    /// Expired, duplicate, foreign or ambiguous pair; unsupported table
+    /// or input geometry.
+    pub fn admit(
+        &mut self,
+        session: NonZeroU64,
+        now: u64,
+        snapshot: Snapshot,
+        report: TimingReport<'_>,
+        candidates: impl IntoIterator<Item = Candidate>,
+        poll_budget: u32,
+    ) -> Result<Transaction, Error<core::convert::Infallible>> {
+        let active = self.session(session)?;
+        let held = active.held.ok_or(Error::State)?;
+        if held.admitted || snapshot != held.snapshot || active.abort {
+            return Err(Error::Identity);
+        }
+        let input = report.input();
+        let vector = held.window.select(now, candidates).ok_or(Error::Identity)?;
+        if input.rx_vector_candidate() != Some(vector) {
+            return Err(Error::Identity);
+        }
+        let observation = snapshot.observation;
+        let table = TableAdjustment::from_gate(observation.table_gate, None).ok_or(Error::Input)?;
+        if input.metadata >> 14 != 0 {
+            return Err(Error::Input);
+        }
+        let input = ReportInput {
+            report: input,
+            phy: observation.phy,
+            physical: 0,
+            ancillary: observation.ancillary,
+            table,
+            bias: observation.bias,
+        };
+        let history = EngineHistory::from_residual(
+            self.profile.0,
+            active.residual.unwrap_or(observation.residual),
+        );
+        let engine = ReportTransaction::new(snapshot.owner, input, history, poll_budget)
+            .map_err(|_| Error::Input)?;
+        self.active
+            .as_mut()
+            .ok_or(Error::State)?
+            .held
+            .as_mut()
+            .ok_or(Error::State)?
+            .admitted = true;
+        Ok(Transaction {
+            owner: snapshot.owner,
+            engine,
+            state: WorkState::Pending,
+        })
+    }
+
+    fn engine<'a, B: mmio::Io, D: FnMut(u32)>(
+        &'a mut self,
+        registers: &'a mut Registers<B>,
+        session: NonZeroU64,
+        owner: EngineOwner,
+        delay: D,
+    ) -> Result<Engine<'a, B, D>, Error<B::Error>> {
+        let held = self.session(session)?.held.ok_or(Error::State)?;
+        if !held.admitted || held.snapshot.owner != owner {
+            return Err(Error::Identity);
+        }
+        let result = verify(registers, held.snapshot);
+        self.fault(result)?;
+        Ok(Engine {
+            route: self,
+            registers,
+            owner,
+            delay,
+            retired: false,
+        })
+    }
+
+    /// Advance the exact admitted report under the existing exclusive
+    /// register owner. No raw register or acknowledgement method escapes.
+    ///
+    /// # Errors
+    /// Wrong transaction, lost original latch, or estimator failure.
+    pub fn advance<B: mmio::Io>(
+        &mut self,
+        registers: &mut Registers<B>,
+        session: NonZeroU64,
+        transaction: &mut Transaction,
+        units: NonZeroU32,
+        delay: impl FnMut(u32),
+    ) -> Result<ReportProgress, WorkError<B::Error>> {
+        if transaction.state != WorkState::Pending {
+            return Err(WorkError::Route(Error::State));
+        }
+        let mut io = self
+            .engine(registers, session, transaction.owner, delay)
+            .map_err(WorkError::Route)?;
+        match transaction.engine.advance(&mut io, units) {
+            Ok(ReportProgress::Pending) => Ok(ReportProgress::Pending),
+            Ok(ReportProgress::Complete(result)) => {
+                transaction.state = WorkState::Complete(result.residual);
+                Ok(ReportProgress::Complete(result))
+            }
+            Err(error) => {
+                if matches!(
+                    &error,
+                    EngineFailure::Interrupted {
+                        cleanup: Ok(()),
+                        ..
+                    }
+                ) && !self.faulted
+                {
+                    transaction.state = WorkState::CleanAbort;
+                } else {
+                    transaction.state = WorkState::Done;
+                    self.faulted = true;
+                }
+                if let Some(active) = self.active.as_mut() {
+                    active.coefficients = None;
+                }
+                Err(WorkError::Engine(error))
+            }
+        }
+    }
+
+    /// Retire the exact completed estimator receipt. No caller-provided
+    /// estimate, report identity or residual can substitute for this result.
+    /// Exclude RX admission through the clock sample after the verified ACK;
+    /// the next latch can only consume ingress from this new window.
+    ///
+    /// # Errors
+    /// Incomplete or stale transaction, or uncertain physical ACK.
+    pub fn retire<B: mmio::Io>(
+        &mut self,
+        registers: &mut Registers<B>,
+        session: NonZeroU64,
+        transaction: &mut Transaction,
+        now: impl FnOnce() -> u64,
+    ) -> Result<RetiredReport, WorkError<B::Error>> {
+        let WorkState::Complete(residual) = transaction.state else {
+            return Err(WorkError::Route(Error::State));
+        };
+        let observed_at = self
+            .session(session)
+            .map_err(WorkError::Route)?
+            .held
+            .ok_or(WorkError::Route(Error::State))?
+            .observed_at;
+        let mut io = self
+            .engine(registers, session, transaction.owner, |_| {})
+            .map_err(WorkError::Route)?;
+        transaction.state = WorkState::Done;
+        let receipt = transaction
+            .engine
+            .retire(&mut io)
+            .map_err(WorkError::Retire)?;
+        let active = self.active.as_mut().ok_or(WorkError::Route(Error::State))?;
+        let retired_at = now();
+        if retired_at < observed_at {
+            self.faulted = true;
+            return Err(WorkError::Route(Error::Identity));
+        }
+        active.since = retired_at;
+        active.residual = Some(residual);
+        Ok(receipt)
+    }
+
+    /// Cancel pending work or discard a report with established cleanup,
+    /// then acknowledge only its original latch. A complete report must
+    /// instead use retirement. After an abort, restore the route; a new
+    /// session must establish fresh firmware scratch and ownership.
+    ///
+    /// # Errors
+    /// Foreign or completed transaction, cleanup failure or uncertain ACK.
+    pub fn cancel<B: mmio::Io>(
+        &mut self,
+        registers: &mut Registers<B>,
+        session: NonZeroU64,
+        transaction: &mut Transaction,
+        delay: impl FnMut(u32),
+    ) -> Result<(), WorkError<B::Error>> {
+        if !matches!(
+            transaction.state,
+            WorkState::Pending | WorkState::CleanAbort
+        ) {
+            return Err(WorkError::Route(Error::State));
+        }
+        let mut io = self
+            .engine(registers, session, transaction.owner, delay)
+            .map_err(WorkError::Route)?;
+        if transaction.state == WorkState::Pending {
+            if let Err(error) = transaction.engine.cancel(&mut io) {
+                transaction.state = WorkState::Done;
+                self.faulted = true;
+                return Err(WorkError::Cancel(error));
+            }
+        }
+        transaction.state = WorkState::Done;
+        io.acknowledge(transaction.owner)
+            .map_err(WorkError::Route)?;
+        let active = self.active.as_mut().ok_or(WorkError::Route(Error::State))?;
+        active.coefficients = None;
+        active.residual = None;
+        active.abort = true;
+        Ok(())
+    }
+
+    /// Abandon an exactly observed but never admitted latch, for example
+    /// after a delivery timeout or an unsupported report. No estimator
+    /// was started and no measured result is published. This ends the
+    /// session; it does not manufacture a fresh measurement window.
+    ///
+    /// # Errors
+    /// Wrong session or latch, admitted transaction, or uncertain ACK.
+    pub fn discard<B: mmio::Io>(
+        &mut self,
+        registers: &mut Registers<B>,
+        session: NonZeroU64,
+        snapshot: Snapshot,
+    ) -> Result<(), Error<B::Error>> {
+        let held = self.session(session)?.held.ok_or(Error::State)?;
+        if held.admitted || held.snapshot != snapshot {
+            return Err(Error::Identity);
+        }
+        self.acknowledge(registers, snapshot)?;
+        let active = self.active.as_mut().ok_or(Error::State)?;
+        active.coefficients = None;
+        active.residual = None;
+        active.abort = true;
+        Ok(())
+    }
+
+    fn acknowledge<B: mmio::Io>(
+        &mut self,
+        registers: &mut Registers<B>,
+        snapshot: Snapshot,
+    ) -> Result<(), Error<B::Error>> {
+        let result = (|| {
+            verify(registers, snapshot)?;
+            let original = read(registers, READY)?;
+            if original & STATUS != STATUS {
+                return Err(Error::Identity);
+            }
+            registers.write(READY, original | (1 << 28))?;
+            if guard(registers)? != IDLE {
+                return Err(Error::Readback);
+            }
+            Ok(())
+        })();
+        self.fault(result)?;
+        let session = self.active.as_mut().ok_or(Error::State)?;
+        session.held = None;
+        session.last_phy = Some(snapshot.observation.phy);
+        Ok(())
+    }
+
+    /// Restore the original stock route after all latch work has joined.
+    /// Only the two original fields are written; unrelated live bits are
+    /// preserved. A still-held or ambiguous latch is never discarded here.
+    ///
+    /// # Errors
+    /// Active latch, revoked session, readback or register failure.
+    pub fn restore<B: mmio::Io>(
+        &mut self,
+        registers: &mut Registers<B>,
+        session: NonZeroU64,
+    ) -> Result<(), Error<B::Error>> {
+        let active = self.session(session)?;
+        if active.held.is_some() {
+            return Err(Error::State);
+        }
+        let original = active.original;
+        let result = (|| {
+            let current = read(registers, ROUTE)?;
+            if current & MASK != HOST & MASK || read(registers, READY)? & STATUS != IDLE {
+                return Err(Error::Identity);
+            }
+            registers.write(ROUTE, (current & !MASK) | (original & MASK))?;
+            if read(registers, ROUTE)? & MASK != original & MASK {
+                return Err(Error::Readback);
+            }
+            Ok(())
+        })();
+        self.fault(result)?;
+        self.active = None;
+        Ok(())
+    }
+}
+
+fn read<B: mmio::Io>(
+    registers: &mut Registers<B>,
+    address: Address,
+) -> Result<u32, Error<B::Error>> {
+    let value = registers.read(address)?;
+    if value == u32::MAX {
+        return Err(Error::Readback);
+    }
+    Ok(value)
+}
+
+fn physical<B: mmio::Io>(
+    registers: &mut Registers<B>,
+    address: u32,
+) -> Result<u32, Error<B::Error>> {
+    read(registers, Address::Physical(address))
+}
+
+fn fields<B: mmio::Io, const N: usize>(
+    registers: &mut Registers<B>,
+    addresses: [u32; N],
+) -> Result<[u32; N], Error<B::Error>> {
+    let mut result = [0; N];
+    for (value, address) in result.iter_mut().zip(addresses) {
+        *value = physical(registers, address)?;
+    }
+    Ok(result)
+}
+
+fn phy<B: mmio::Io>(registers: &mut Registers<B>) -> Result<PhyTimingInput, Error<B::Error>> {
+    let [a, b, c, d, e, f, g, width_config] = fields(
+        registers,
+        Banks::new(0, 0).ok_or(Error::Input)?.timing_ports(),
+    )?;
+    Ok(PhyTimingInput {
+        words: [a, b, c, d, e, f, g],
+        width_config,
+    })
+}
+
+fn guard<B: mmio::Io>(registers: &mut Registers<B>) -> Result<u32, Error<B::Error>> {
+    if read(registers, ROUTE)? != HOST {
+        return Err(Error::Identity);
+    }
+    Ok(read(registers, READY)? & STATUS)
+}
+
+fn observe<B: mmio::Io>(
+    registers: &mut Registers<B>,
+    previous: Option<PhyTimingInput>,
+) -> Result<Option<Observation>, Error<B::Error>> {
+    let before = guard(registers)?;
+    if before == IDLE {
+        return Ok(None);
+    }
+    if before != STATUS || physical(registers, STATE)? != 6 {
+        return Err(Error::Identity);
+    }
+    let first = phy(registers)?;
+    let selector = ((physical(registers, SELECTOR)? >> 16) & 255) as u8;
+    let ancillary = fields(
+        registers,
+        Banks::new(0, 0).ok_or(Error::Input)?.front_end_ports(),
+    )?;
+    let bias = i32::from_ne_bytes(physical(registers, BIAS)?.to_ne_bytes());
+    let table_gate = ((physical(registers, TABLE)? >> 8) & 255) as u8;
+    let residual = physical(registers, RESIDUAL)?;
+    let second = phy(registers)?;
+    let after = guard(registers)?;
+    if physical(registers, STATE)? != 6
+        || ((physical(registers, SELECTOR)? >> 16) & 255) as u8 != selector
+    {
+        return Err(Error::Identity);
+    }
+    let phy = checked_ordinary_snapshot(before, first, second, after, previous)
+        .map_err(|_| Error::Identity)?;
+    Ok(Some(Observation {
+        phy,
+        ancillary,
+        selector,
+        bias,
+        table_gate,
+        residual,
+    }))
+}
+
+fn verify<B: mmio::Io>(
+    registers: &mut Registers<B>,
+    snapshot: Snapshot,
+) -> Result<(), Error<B::Error>> {
+    if guard(registers)? != STATUS {
+        return Err(Error::Identity);
+    }
+    let [low, high] = fields(registers, [0x8308_0cc0, 0x8308_0cc4])?;
+    if guard(registers)? != STATUS
+        || physical(registers, STATE)? != 6
+        || ((physical(registers, SELECTOR)? >> 16) & 255) as u8 != snapshot.observation.selector
+        || u64::from(low) | (u64::from(high & 0x7ff) << 32) != snapshot.observation.phy.coarse()
+        || guard(registers)? != STATUS
+    {
+        return Err(Error::Identity);
+    }
+    Ok(())
+}
+
+/// Original estimator transaction retained until exact physical retirement
+/// or explicit cancellation. No copied snapshot can recreate this owner.
+#[must_use = "retain the original report transaction until retirement or cancellation"]
+#[derive(Debug)]
+pub struct Transaction {
+    owner: EngineOwner,
+    engine: ReportTransaction,
+    state: WorkState,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WorkState {
+    Pending,
+    Complete(u32),
+    CleanAbort,
+    Done,
+}
+
+/// Bounded engine work or exact retirement failure.
+#[derive(Debug, Eq, PartialEq)]
+pub enum WorkError<E> {
+    /// Route or report identity failure.
+    Route(Error<E>),
+    /// Original estimator failure and its cleanup result.
+    Engine(EngineFailure<Error<E>>),
+    /// Physical cancellation cleanup failure.
+    Cancel(EngineFault<Error<E>>),
+    /// Exact report retirement failed.
+    Retire(RetirementError<Error<E>>),
+}
+
+/// Borrow of the original owned report under exclusive register access.
+/// Its lifetime cannot outlive either the route or the original BAR borrow.
+struct Engine<'a, B, D> {
+    route: &'a mut Owner,
+    registers: &'a mut Registers<B>,
+    owner: EngineOwner,
+    delay: D,
+    retired: bool,
+}
+
+fn allowed(address: u32) -> bool {
+    matches!(
+        address,
+        0x8308_0004
+            | 0x8308_0008
+            | 0x8309_0004
+            | 0x8309_0008
+            | 0x8308_0ca4
+            | 0x8309_0ca4
+            | 0x830a_3050
+            | 0x830a_3054
+            | 0x830a_481c
+            | 0x830a_5bc4
+            | 0x830a_5e10
+            | 0x830a_5e18
+            | 0x830a_5e50
+            | 0x830a_5e54
+            | 0x830a_5e58
+            | 0x830a_5e5c
+            | 0x830a_5e60
+            | 0x830a_5e64
+            | 0x830a_5e68
+            | 0x830a_5e6c
+            | 0x830a_5e88
+            | 0x830a_5e8c
+            | 0x830a_5e90
+            | 0x830a_5e9c
+    )
+}
+
+impl<B: mmio::Io, D: FnMut(u32)> Engine<'_, B, D> {
+    fn snapshot(&self) -> Result<Snapshot, Error<B::Error>> {
+        if self.route.faulted || self.retired {
+            return Err(Error::Recovery);
+        }
+        self.route
+            .active
+            .as_ref()
+            .and_then(|s| s.held)
+            .filter(|h| h.admitted && h.snapshot.owner == self.owner)
+            .map(|h| h.snapshot)
+            .ok_or(Error::Identity)
+    }
+
+    fn access(&mut self, address: u32) -> Result<(), Error<B::Error>> {
+        self.snapshot()?;
+        if !allowed(address) {
+            return Err(Error::Input);
+        }
+        let result = guard(self.registers).and_then(|status| {
+            if status == STATUS {
+                Ok(())
+            } else {
+                Err(Error::Identity)
+            }
+        });
+        self.route.fault(result)
+    }
+}
+
+impl<B: mmio::Io, D: FnMut(u32)> EngineIo for Engine<'_, B, D> {
+    type Error = Error<B::Error>;
+
+    fn verify_owner(&mut self) -> Result<EngineOwner, Self::Error> {
+        let snapshot = self.snapshot()?;
+        let result = verify(self.registers, snapshot);
+        self.route.fault(result)?;
+        Ok(self.owner)
+    }
+
+    fn selector_readback(&self) -> SelectorReadback {
+        SelectorReadback::Live
+    }
+
+    fn take_resident_coefficients(&mut self, banks: Banks) -> Option<CoefficientImage> {
+        self.route
+            .active
+            .as_mut()?
+            .coefficients
+            .take()
+            .filter(|(original, _)| *original == banks)
+            .map(|(_, image)| image)
+    }
+
+    fn retain_coefficients(&mut self, banks: Banks, image: CoefficientImage) {
+        if self.retired
+            && !self.route.faulted
+            && let Some(session) = self.route.active.as_mut()
+        {
+            session.coefficients = Some((banks, image));
+        }
+    }
+
+    fn read(&mut self, address: u32) -> Result<u32, Self::Error> {
+        self.access(address)?;
+        let result = physical(self.registers, address);
+        if self.registers.is_faulted() {
+            self.route.fault(result)
+        } else {
+            result
+        }
+    }
+
+    fn write(&mut self, address: u32, value: u32) -> Result<(), Self::Error> {
+        self.access(address)?;
+        let result = self
+            .registers
+            .write(Address::Physical(address), value)
+            .map_err(Error::from);
+        if self.registers.is_faulted() {
+            self.route.fault(result)
+        } else {
+            result
+        }
+    }
+
+    fn delay_us(&mut self, microseconds: u32) {
+        (self.delay)(microseconds);
+    }
+}
+
+impl<B: mmio::Io, D: FnMut(u32)> ReportIo for Engine<'_, B, D> {
+    fn acknowledge(&mut self, owner: EngineOwner) -> Result<(), Self::Error> {
+        if owner != self.owner {
+            return Err(Error::Identity);
+        }
+        let snapshot = self.snapshot()?;
+        self.route.acknowledge(self.registers, snapshot)?;
+        self.retired = true;
+        Ok(())
+    }
+}
