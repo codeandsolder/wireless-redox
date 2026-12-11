@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Producer-owned wrap extension. No reset or epoch is inferred from time.
 
-use super::{Error, Result};
+use super::{CrossTime, Error, Interval, Result, math};
 use crate::telemetry::{Clock, Stamp};
+use core::num::NonZeroU64;
 
 /// A raw counter's original width (1–64 bits) and current extended stamp.
 ///
@@ -59,6 +60,121 @@ impl Counter {
 
     const fn delta(&self, raw: u64) -> Result<u64> {
         modular_delta(self.stamp.ticks & self.mask, raw, self.mask)
+    }
+
+    /// Resolve a raw value within independently established extended-count
+    /// bounds, without advancing any producer or selecting the nearest wrap.
+    ///
+    /// The inclusive non-wrapping window is in original hardware counts and
+    /// must refer to the same qualified counter incarnation as the raw event.
+    /// Unlike `near`, the interval need not be centered on a recent anchor:
+    /// even a long asymmetric window can identify exactly one congruent count.
+    ///
+    /// # Errors
+    /// Invalid width, raw value or empty window; no matching count inside
+    /// the window; or multiple possible wraps.
+    pub fn resolve(raw: u64, bits: u8, counts: core::ops::RangeInclusive<u64>) -> Result<u64> {
+        let (mask, _) = geometry(bits)?;
+        if raw > mask || counts.is_empty() {
+            return Err(Error::Invalid);
+        }
+        let (first, last) = (*counts.start(), *counts.end());
+        let delta = modular_delta(first & mask, raw, mask)?;
+        let count = first
+            .checked_add(delta)
+            .filter(|count| *count <= last)
+            .ok_or(Error::OutsideValidity)?;
+        // A second congruent count exists iff the remaining interval spans
+        // a complete raw period. This also handles a full-width counter
+        // without representing 2^64 or shifting by 64.
+        if last - count > mask {
+            return Err(Error::Ambiguous);
+        }
+        Ok(count)
+    }
+
+    /// Resolve the candidate integer count window for a timed occurrence
+    /// with an independently qualified scale and latch residual.
+    ///
+    /// The timestamp's anchor is an absolute, nonwrapping extended
+    /// coordinate. The actual occurrence is at
+    /// `count * ticks_per_count + residual time`. Intersect the time
+    /// interval with all such possible counts, without rounding to the
+    /// nearest tick or choosing a raw-counter wrap.
+    ///
+    /// # Errors
+    /// Invalid time interval, arithmetic overflow or no representable
+    /// count in the chosen nonwrapping coordinate.
+    pub fn occurrence_window(
+        time: CrossTime,
+        ticks_per_count: NonZeroU64,
+        residual_ns: Interval,
+    ) -> Result<core::ops::RangeInclusive<u64>> {
+        time.tick_bounds()?;
+        let anchor = time.anchor();
+        let delta = math::integral_ticks(time.ns().sub(residual_ns)?, anchor.clock.hz.get())?;
+        let base = i128::from(anchor.ticks);
+        let lo = base
+            .checked_add(delta.lower())
+            .ok_or(Error::Overflow)?
+            .max(0);
+        let hi = base
+            .checked_add(delta.upper())
+            .ok_or(Error::Overflow)?
+            .min(i128::from(u64::MAX));
+        if lo > hi {
+            return Err(Error::OutsideValidity);
+        }
+        let scale = ticks_per_count.get();
+        let lo = u64::try_from(lo)
+            .map_err(|_| Error::Overflow)?
+            .div_ceil(scale);
+        let hi = u64::try_from(hi).map_err(|_| Error::Overflow)? / scale;
+        if lo > hi {
+            return Err(Error::OutsideValidity);
+        }
+        Ok(lo..=hi)
+    }
+
+    /// Bound a monotonic extended counter using independently qualified
+    /// elapsed time, relative rate and endpoint measurement residuals.
+    ///
+    /// The rate is source-clock time per reference-clock time, relative to
+    /// the nominal frequency. Residuals are signed source-clock nanoseconds
+    /// from each count anchor to its actual sampling instant. Bounds are
+    /// outward-rounded in time, then restricted to representable integer
+    /// ticks. This does not infer a rate, reset, or maximum sampling gap.
+    /// The caller must establish continuity and the elapsed-time interval.
+    ///
+    /// # Errors
+    /// Negative elapsed time, invalid rate, impossible integer count,
+    /// or an extended coordinate that might exceed the u64 epoch.
+    pub fn forward_window(
+        anchor: Stamp,
+        elapsed_ns: Interval,
+        rate_error_ppb: u32,
+        before_residual_ns: Interval,
+        after_residual_ns: Interval,
+    ) -> Result<core::ops::RangeInclusive<u64>> {
+        if elapsed_ns.lower() < 0 {
+            return Err(Error::OutOfOrder);
+        }
+        let rate = i128::from(rate_error_ppb);
+        if rate >= math::PPB {
+            return Err(Error::Invalid);
+        }
+        let slope = Interval::new(math::PPB - rate, math::PPB + rate)?;
+        let advance = math::product_ppb(elapsed_ns, slope)?
+            .sub(after_residual_ns.sub(before_residual_ns)?)?;
+        let ticks = math::integral_ticks(advance, anchor.clock.hz.get())?;
+        let lo = u64::try_from(ticks.lower().max(0)).map_err(|_| Error::Overflow)?;
+        if ticks.upper() < 0 {
+            return Err(Error::OutsideValidity);
+        }
+        let hi = u64::try_from(ticks.upper()).map_err(|_| Error::Overflow)?;
+        let lo = anchor.ticks.checked_add(lo).ok_or(Error::Overflow)?;
+        let hi = anchor.ticks.checked_add(hi).ok_or(Error::Overflow)?;
+        Ok(lo..=hi)
     }
 
     /// Extend a monotonic producer sample, rejecting ambiguous or backward

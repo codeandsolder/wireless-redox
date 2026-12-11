@@ -1422,6 +1422,21 @@ impl<'a> Registry<'a> {
         })
     }
 
+    /// Resolve the retained original MLD peer identity, including a
+    /// deleting or faulted link. This is inventory identity, not live
+    /// admission or a firmware mapping/retirement receipt.
+    ///
+    /// # Errors
+    /// Stale link/station or a single-link peer without an MLD identity.
+    pub fn retained_mld_link(&self, id: LinkId) -> Result<(StationId, LinkSpec, [u8; 6]), Error> {
+        let link = self.link(id)?;
+        let station = self.station(link.station)?;
+        if matches!(station.mode, Mode::Single) {
+            return Err(Error::WrongPhase);
+        }
+        Ok((station.id, link.spec, station.address))
+    }
+
     /// Observe the committed link phase for this exact incarnation.
     /// # Errors
     /// Unknown or replaced link.

@@ -76,8 +76,11 @@ pub struct Start {
     pub channel: u32,
     /// Original channel frequency field.
     pub frequency: u32,
-    /// Hardware PPDU start timestamp.
+    /// Original PHY-captured PPDU start timestamp, not necessarily TSF.
     pub timestamp: u64,
+    /// Original MAC timer value when PHY asserted `rx_frame`, independent
+    /// of the PHY start clock and any host time.
+    pub rxframe_assert_timestamp: u32,
 }
 
 /// Original combined RSSI metadata; no dBm conversion is assumed.
@@ -94,8 +97,10 @@ pub struct Rssi {
 /// RXPCU timing metadata.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Timing {
-    /// Hardware TSFT.
-    pub tsft: u64,
+    /// WLAN/BT timestamp (WB), one-microsecond resolution on the
+    /// QCA5332/QCN6432 descriptor. It is not the beacon-adjusted TSF;
+    /// the exact capture boundary is not established by this TLV.
+    pub wb_timestamp: u64,
     /// Original 24-bit receive duration.
     pub duration: u32,
 }
@@ -353,12 +358,13 @@ pub enum Sample {
 pub fn decode(tlv: Tlv<'_>) -> Result<Option<Sample>, Error> {
     let sample = match tlv.tag {
         START => {
-            let [id, channel, lo, hi, _, _] = words(tlv)?;
+            let [id, channel, lo, hi, rxframe, _] = words(tlv)?;
             Sample::Start(Start {
                 phy_id: id & 0xffff,
                 channel: channel & 0xffff,
                 frequency: channel >> 16,
                 timestamp: u64::from(lo) | (u64::from(hi) << 32),
+                rxframe_assert_timestamp: rxframe,
             })
         }
         RSSI => {
@@ -372,7 +378,7 @@ pub fn decode(tlv: Tlv<'_>) -> Result<Option<Sample>, Error> {
         TIMING => {
             let [lo, hi, _, _, _, _, _, _, _, d, ..] = words::<28>(tlv)?;
             Sample::Timing(Timing {
-                tsft: u64::from(lo) | (u64::from(hi) << 32),
+                wb_timestamp: u64::from(lo) | (u64::from(hi) << 32),
                 duration: d & 0x00ff_ffff,
             })
         }

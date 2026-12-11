@@ -86,7 +86,14 @@ fn independent_users_and_out_of_order_bitmap_extensions() -> Result<(), String> 
         ppdu,
         START,
         0,
-        &bytes(&[0xface_4321, 0x143c_0024, 0x0123_4567, 0x89ab_cdef, 0, 0]),
+        &bytes(&[
+            0xface_4321,
+            0x143c_0024,
+            0x0123_4567,
+            0x89ab_cdef,
+            0x7654_3210,
+            0,
+        ]),
     );
     let ext = bytes(&[0, 2, 3, 4, 5, 6, 7, 0]);
     feed(&mut cursor, &mut users, ppdu, USER_STATS_EXT, 63, &ext);
@@ -125,6 +132,7 @@ fn independent_users_and_out_of_order_bitmap_extensions() -> Result<(), String> 
         ),
         (0x4321, 36, 5180, 0x89ab_cdef_0123_4567)
     );
+    assert_eq!(start.rxframe_assert_timestamp, 0x7654_3210);
     let user = report.users.get(63).ok_or("user")?;
     let stats = user.stats.ok_or("stats")?;
     assert_eq!(
@@ -257,7 +265,7 @@ fn checked_common_metadata_and_every_short_record() {
     assert_eq!(
         telemetry::decode(tlv(TIMING, 0, &bytes(&timing))),
         Ok(Some(Sample::Timing(telemetry::Timing {
-            tsft: 0x1234_5678_89ab_cdef,
+            wb_timestamp: 0x1234_5678_89ab_cdef,
             duration: 0xdc_ba98
         })))
     );

@@ -12,6 +12,7 @@ use kernel::{
     sync::{Arc, lock::Lock},
 };
 use wireless_ath12k::{
+    dynamic_link::group_probe::GroupProbe,
     peer::{self, Capacity, LinkSlot, Member, Registry, StationSlot},
     platform_lifecycle::{DevicesDrained, Inventory, MAX_DEVICES, Restart},
 };
@@ -49,10 +50,15 @@ fn allocate(capacity: Capacity) -> Result<Storage> {
     ))
 }
 
+struct State {
+    peers: Authority,
+    probe: GroupProbe,
+}
+
 #[pin_data]
 struct Shared {
     #[pin]
-    storage: Lock<Authority, IrqSave>,
+    storage: Lock<State, IrqSave>,
 }
 
 /// The sole group registry authority. Clones share both storage and lock.
@@ -66,7 +72,7 @@ impl Group {
     pub(crate) fn new(inventory: &Inventory) -> Result<Self> {
         let shared = Arc::pin_init(
             pin_init!(Shared {
-                storage <- Lock::new(Authority::new(inventory), kernel::c_str!("wireless-redox-group-peers"), kernel::static_lock_class!()),
+                storage <- Lock::new(State { peers: Authority::new(inventory), probe: GroupProbe::new(inventory) }, kernel::c_str!("wireless-redox-group-peers"), kernel::static_lock_class!()),
             }),
             GFP_KERNEL,
         )?;
@@ -78,12 +84,12 @@ impl Group {
     }
 
     pub(super) fn inventory(&self) -> Inventory {
-        *self.shared.storage.lock().inventory()
+        *self.shared.storage.lock().peers.inventory()
     }
 
     /// Reject a controller that does not belong to the current group epoch.
     pub(crate) fn contains(&self, boot: wireless_ath12k::transport::BootIdentity) -> bool {
-        self.shared.storage.lock().contains(boot)
+        self.shared.storage.lock().peers.contains(boot)
     }
 
     /// Install peer storage after every radio acknowledges WMI INIT. Allocate
@@ -93,6 +99,7 @@ impl Group {
             .shared
             .storage
             .lock()
+            .peers
             .allocation_required(members)
             .map_err(|_| EINVAL)?;
         let mut replacement = capacity.map(allocate).transpose()?;
@@ -100,6 +107,7 @@ impl Group {
             .shared
             .storage
             .lock()
+            .peers
             .install(members, &mut replacement)
             .map_err(|_| EINVAL);
         drop(replacement);
@@ -110,9 +118,19 @@ impl Group {
     /// allocation, protocol callback or nested group acquisition is allowed.
     /// This is the outermost lock before HTC ingress and CE publication.
     pub(crate) fn with_peers<R>(&self, f: impl FnOnce(Option<&mut Registry<'_>>) -> R) -> R {
+        self.with_probe(|peers, _| f(peers))
+    }
+
+    /// The original group lock also serializes AP publication and probe
+    /// ingress across every radio. Never acquire a second radio's lock.
+    pub(super) fn with_probe<R>(
+        &self,
+        f: impl FnOnce(Option<&mut Registry<'_>>, &mut GroupProbe) -> R,
+    ) -> R {
         let mut storage = self.shared.storage.lock();
-        let mut view = storage.registry();
-        f(view.as_mut())
+        let State { peers, probe } = &mut *storage;
+        let mut view = peers.registry();
+        f(view.as_mut(), probe)
     }
 
     /// After closing admission, joining callbacks and draining station/key
@@ -121,11 +139,14 @@ impl Group {
         &self,
         proof: &DevicesDrained<'_>,
     ) -> core::result::Result<(), peer::Error> {
-        self.shared.storage.lock().retire(proof)
+        self.shared.storage.lock().peers.retire(proof)
     }
 
     /// Begin the new boot before creating replacement controllers.
     pub(crate) fn begin_restart(&self, restart: &Restart) -> core::result::Result<(), peer::Error> {
-        self.shared.storage.lock().begin_restart(restart)
+        let mut state = self.shared.storage.lock();
+        state.peers.begin_restart(restart)?;
+        state.probe = GroupProbe::new(restart.next());
+        Ok(())
     }
 }

@@ -804,6 +804,33 @@ impl Mapping {
         })
     }
 
+    /// Read the fixed UMAC TQM reference and buffer resolution selector
+    /// through this exact powered boot's original mapping. The runtime
+    /// owner must serialize against power-down/reset; no new HIF owner or
+    /// window selection is introduced. Use Linux boottime, in nanoseconds.
+    pub(crate) fn sample_tqm_reference(
+        &self,
+        host: wireless_mac80211::clock_correlation::Domain,
+    ) -> Result<wireless_ath12k::clock_telemetry::TqmReferenceRead> {
+        use kernel::time::{BootTime, ClockSource};
+        use wireless_mac80211::{clock_correlation::Class, telemetry::Stamp};
+        if !matches!(host.class, Class::HostMonotonic(_)) || host.clock.hz.get() != 1_000_000_000 {
+            return Err(EINVAL);
+        }
+        wireless_ath12k::clock_telemetry::TqmReferenceRead::read(
+            self.boot,
+            |register| {
+                let (region, offset) = self.resolve(register)?;
+                region.io().try_read32(offset)
+            },
+            || Stamp {
+                clock: host.clock,
+                // Linux CLOCK_BOOTTIME is nonnegative nanoseconds.
+                ticks: BootTime::ktime_get() as u64,
+            },
+        )
+    }
+
     fn resolve(&self, register: Register) -> Result<(&Arc<MmioRegion>, usize)> {
         let (region, offset) = match &self.registers {
             Registers::Direct {

@@ -228,33 +228,41 @@ fn receive_notice(
     let received = receive_frame(ce_owner::Identity { pipe: 2, ..PIPE }, packet, length)?;
     let cpu = check(received.sync(|bytes, _, _| Ok::<_, ce_owner::SyncFailure<_, String>>(bytes)))?;
     let mut clock_sampled = false;
-    let delivered = wireless_ath12k::htc_ingress::dispatch_runtime(
+    let mut boots = [None; wireless_ath12k::platform_lifecycle::MAX_DEVICES];
+    boots[0] = Some(PIPE.boot);
+    let mut group = wireless_ath12k::dynamic_link::group_probe::GroupProbe::new(&check(
+        wireless_ath12k::platform_lifecycle::Inventory::new(&boots),
+    )?);
+    let delivered = wireless_ath12k::htc_ingress::receive_runtime(
         transport,
         cpu,
-        Vec::as_slice,
         Some(peers),
+        &mut group,
         || {
             clock_sampled = true;
             stamp(time)
         },
     );
-    let event = check(delivered.result)?;
+    let event = check(delivered.result())?;
     match event {
         Event::UlOfdma {
             payload: extent, ..
         } => {
-            assert_eq!(extent.bytes(&delivered.owner), Some(payload.as_slice()));
+            assert_eq!(extent.bytes(delivered.owner()), Some(payload.as_slice()));
             assert!(clock_sampled);
         }
         Event::Twt {
             payload: extent, ..
         } => {
-            assert_eq!(extent.bytes(&delivered.owner), Some(payload.as_slice()));
+            assert_eq!(extent.bytes(delivered.owner()), Some(payload.as_slice()));
+            assert!(!clock_sampled);
+        }
+        Event::ClockSnapshot { .. } | Event::MloOffset { .. } => {
             assert!(!clock_sampled);
         }
         _ => {}
     }
-    assert_eq!(delivered.owner.len(), 2048);
+    assert_eq!(delivered.owner().len(), 2048);
     Ok(event)
 }
 
@@ -441,6 +449,52 @@ fn interleaved_twt_ack(
     Ok(())
 }
 
+fn interleaved_clock_snapshot(
+    transport: &mut Transport,
+    peers: &mut Registry<'_>,
+    endpoint: Endpoint,
+    ticket: Ticket,
+) -> Result<(), String> {
+    use wireless_ath12k::{
+        clock_telemetry::{self, Origin, ReceivedSnapshot, Snapshot},
+        htc_ingress::Event,
+    };
+    let mut payload = [0; 64];
+    payload[..8].copy_from_slice(&[5, 0x50, 0, 0x7f, 56, 0, 0x8b, 1]);
+    payload[8..12].copy_from_slice(&ticket.vif().vdev.to_le_bytes());
+    payload[36] = 7;
+    let expected = ReceivedSnapshot::new(
+        Origin::Radio(ticket.vif().radio),
+        endpoint,
+        check(Snapshot::parse(&payload))?,
+    );
+    for (bytes, report) in [
+        (&payload[..], Ok(expected)),
+        (
+            &payload[..63],
+            Err(clock_telemetry::Error::Wmi(
+                wireless_ath12k::wmi::Error::TruncatedValue {
+                    tag: wireless_ath12k::wmi::Tag(0x18b),
+                    declared: 56,
+                    remaining: 55,
+                },
+            )),
+        ),
+    ] {
+        let packet = wmi_fixture::htc_event(endpoint, bytes)?;
+        assert_eq!(
+            receive_notice(transport, peers, 109, packet)?,
+            Event::ClockSnapshot {
+                report,
+                poll_tx_pipe: HTC_PIPE.pipe,
+            },
+        );
+        assert_eq!(transport.ul_ofdma_ticket(), Some(ticket));
+        assert_eq!(transport.ul_ofdma_phase(), Phase::Active);
+    }
+    Ok(())
+}
+
 #[test]
 fn manual_ul_ce_retirement_keeps_original_event_generation() -> Result<(), String> {
     with_peer_registry(|peers| {
@@ -480,6 +534,7 @@ fn manual_ul_ce_retirement_keeps_original_event_generation() -> Result<(), Strin
         regulatory_fixture::credits(&mut transport, endpoint, 1)?;
         assert_eq!(transport.ul_ofdma_phase(), Phase::Active);
         interleaved_twt_ack(&mut transport, peers, endpoint, ticket)?;
+        interleaved_clock_snapshot(&mut transport, peers, endpoint, ticket)?;
         let event = receive_notice(&mut transport, peers, 110, report)?;
         assert!(matches!(event,
             wireless_ath12k::htc_ingress::Event::UlOfdma {

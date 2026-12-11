@@ -44,11 +44,22 @@ use super::{
     streaming::{self, CpuPacket, DeviceRef},
 };
 
+#[path = "ath12k_production/clock_telemetry.rs"]
+pub(crate) mod clock_telemetry;
 #[path = "management.rs"]
 pub(crate) mod management;
 
+#[path = "htc_broadcast_ttlm.rs"]
+pub(crate) mod broadcast_mapping;
 #[path = "htc/peer_link_priority.rs"]
 pub(crate) mod peer_link_priority;
+
+#[path = "htc/link_query.rs"]
+mod link_query;
+
+#[path = "htc/ap_removal.rs"]
+mod ap_removal;
+pub(crate) use ap_removal::ProbeRoute;
 
 /// The protocol dispatcher owns WMI/HTT state and any asynchronous recovery
 /// work. It must not synchronously join CE work or destroy the HIF from a
@@ -70,7 +81,7 @@ pub(crate) trait Protocol: Send + Sync + 'static {
     /// RF admission before returning and schedule physical shutdown and
     /// durable journal work outside the ingress lock. No CAC credit follows
     /// from this unsequenced observation.
-    fn receive(&self, boot: BootIdentity, event: Event, packet: CpuPacket);
+    fn receive(&self, boot: BootIdentity, delivery: htc_ingress::Delivery<CpuPacket>);
     /// Original independent management MPDU after its terminal event or
     /// fenced recovery. The packet is CPU-owned; never reenter HIF.
     fn management_retired(&self, retired: management::Retired);
@@ -99,6 +110,7 @@ pub(crate) enum Fault {
     VdevFailed(vdev::Receipt),
     MonitorControl,
     PeerTimeout(peer::Ticket),
+    LinkQueryAbandoned(wireless_ath12k::dynamic_link::Ticket),
     PeerLost(peer::Unmap),
 }
 
@@ -148,6 +160,9 @@ pub(crate) enum Ticket {
     Peer(peer::Ticket),
     PpeRoute(ControlTicket),
     PeerLinkPriority(ControlTicket),
+
+    LinkQuery(wireless_ath12k::dynamic_link::Ticket),
+    ApRemoval(wireless_ath12k::dynamic_link::ap_removal::ApRemovalTicket),
     UlOfdma(ul_ofdma::Ticket),
     TwtRadio(ControlTicket),
     TwtDialog(ControlTicket),
@@ -1291,6 +1306,8 @@ impl<P: Protocol> Controller<P> {
 
     /// Call only after dependent peers/packets, WMI events and deferred
     /// readers of this VIF have been drained by the owning platform.
+    /// For an AP removal this includes its original firmware countdown
+    /// producer; a host receive queue drain is not sufficient.
     pub(crate) fn release_vdev_drained(
         &self,
         target: VifTarget,
@@ -1577,12 +1594,13 @@ impl<P: Protocol> Controller<P> {
         result
     }
 
-    /// Map a variable-length firmware beacon template outside ingress locking.
-    /// The normal VDEV lane prevents AP UP or replacement from overtaking it.
-    pub(crate) fn prepare_beacon(
+    /// Map the diagnostic snapshot request through the original WMI owner.
+    /// The reservation revalidates the live VDEV and advertised service at
+    /// CE publication. There is deliberately no response ticket or timeout:
+    /// the firmware event is an independent observation, not an ACK.
+    pub(crate) fn prepare_clock_snapshot(
         &self,
-        template: wireless_ath12k::wmi_beacon::Template<'_>,
-        scratch: &mut [u8],
+        target: VifTarget,
     ) -> core::result::Result<Pending, PrepareError> {
         let (pipe, frame) = {
             let mut ingress = self.shared.ingress.lock();
@@ -1595,8 +1613,32 @@ impl<P: Protocol> Controller<P> {
                 .binding(ready.plan().endpoint())
                 .ok_or(transport::Error::UnboundEndpoint)?
                 .tx_pipe;
-            (pipe, transport.prepare_beacon(template, scratch)?)
+            (pipe, transport.prepare_clock_snapshot(target)?)
         };
+        let mapped = self.map(frame.bytes());
+        self.finish_mapping(pipe, None, frame.into_reservation(), mapped)
+    }
+
+    /// Map a variable-length firmware beacon template outside ingress locking.
+    /// The normal VDEV lane prevents AP UP or replacement from overtaking it.
+    pub(crate) fn prepare_beacon(
+        &self,
+        template: wireless_ath12k::wmi_beacon::Template<'_>,
+        scratch: &mut [u8],
+    ) -> core::result::Result<Pending, PrepareError> {
+        let (pipe, frame) = self.shared.peers.with_peers(|_| {
+            let mut ingress = self.shared.ingress.lock();
+            self.admission()?;
+            let transport = ingress.transport_mut()?;
+            let ready = transport
+                .radio_ready()
+                .ok_or(transport::Error::RadioNotReady)?;
+            let pipe = transport
+                .binding(ready.plan().endpoint())
+                .ok_or(transport::Error::UnboundEndpoint)?
+                .tx_pipe;
+            Ok::<_, PrepareError>((pipe, transport.prepare_beacon(template, scratch)?))
+        })?;
         let ticket = frame.ticket();
         let bytes = frame.bytes();
         let reservation = frame.into_reservation();
@@ -2511,7 +2553,7 @@ impl<P: Protocol> Controller<P> {
         &self,
         ticket: vdev::Ticket,
     ) -> core::result::Result<bool, htc_ingress::Error> {
-        {
+        let expired = self.shared.peers.with_peers(|_| {
             let mut ingress = self.shared.ingress.lock();
             self.admission()?;
             if ingress
@@ -2523,9 +2565,12 @@ impl<P: Protocol> Controller<P> {
                 return Ok(false);
             }
             ingress.vdev_timeout(ticket)?;
+            Ok::<_, htc_ingress::Error>(true)
+        })?;
+        if expired {
+            self.report_fault(Fault::VdevTimeout(ticket));
         }
-        self.report_fault(Fault::VdevTimeout(ticket));
-        Ok(true)
+        Ok(expired)
     }
 
     /// Fault only the exact published control operation that timed out.
@@ -2546,11 +2591,11 @@ impl<P: Protocol> Controller<P> {
         &self,
         ticket: vdev::Ticket,
     ) -> core::result::Result<(), htc_ingress::Error> {
-        {
+        self.shared.peers.with_peers(|_| {
             let mut ingress = self.shared.ingress.lock();
             self.admission()?;
-            ingress.vdev_timeout(ticket)?;
-        }
+            ingress.vdev_timeout(ticket)
+        })?;
         self.report_fault(Fault::VdevTimeout(ticket));
         Ok(())
     }
@@ -2692,14 +2737,14 @@ impl<P: Protocol> Controller<P> {
 
 impl<P: Protocol> service::Handler for Controller<P> {
     fn receive(&self, packet: CpuReceived<CpuPacket>) -> Option<u8> {
-        let received = self.shared.peers.with_peers(|peers| {
+        let received = self.shared.peers.with_probe(|peers, group| {
             let mut ingress = self.shared.ingress.lock();
             if self.admission().is_err() {
                 return Err(packet);
             }
-            let received = ingress.receive(packet, CpuPacket::bytes, peers, Self::ul_stamp);
+            let received = ingress.receive(packet, peers, group, Self::ul_stamp);
             let terminal = ingress.is_closed();
-            let management = match received.result {
+            let management = match received.result() {
                 Ok(Event::ManagementTx { completion, .. }) => {
                     Some(self.complete_management(completion))
                 }
@@ -2714,16 +2759,21 @@ impl<P: Protocol> service::Handler for Controller<P> {
                 return None;
             }
         };
-        match received.result {
-            Ok(event) => {
+        match received.into_delivery() {
+            Ok(delivery) => {
+                let event = delivery.event();
                 let poll = match event {
                     Event::Service { poll_tx_pipe, .. }
                     | Event::Key { poll_tx_pipe, .. }
+                    | Event::LinkQueryReport { poll_tx_pipe, .. }
+                    | Event::ApRemovalCountdown { poll_tx_pipe, .. }
                     | Event::ManagementRx { poll_tx_pipe, .. }
                     | Event::ManagementTx { poll_tx_pipe, .. }
                     | Event::Twt { poll_tx_pipe, .. }
                     | Event::PeerLinkObservation { poll_tx_pipe, .. }
                     | Event::BeaconStatus { poll_tx_pipe, .. }
+                    | Event::BroadcastTtlm { poll_tx_pipe, .. }
+                    | Event::ClockSnapshot { poll_tx_pipe, .. }
                     | Event::UlOfdma { poll_tx_pipe, .. }
                     | Event::Radar { poll_tx_pipe, .. }
                     | Event::Scan { poll_tx_pipe, .. }
@@ -2732,6 +2782,7 @@ impl<P: Protocol> service::Handler for Controller<P> {
                     Event::Peer { poll_tx_pipe, .. }
                     | Event::SawfQueue { poll_tx_pipe, .. }
                     | Event::SawfDynamic { poll_tx_pipe, .. }
+                    | Event::MloOffset { poll_tx_pipe, .. }
                     | Event::Ppdu { poll_tx_pipe, .. } => poll_tx_pipe,
                     _ => None,
                 };
@@ -2740,7 +2791,7 @@ impl<P: Protocol> service::Handler for Controller<P> {
                     poll_tx_pipe,
                 } = event
                 {
-                    drop(received.owner);
+                    drop(delivery);
                     self.shared
                         .protocol
                         .rejected(self.shared.boot, htc_ingress::Error::Transport(reason));
@@ -2749,19 +2800,17 @@ impl<P: Protocol> service::Handler for Controller<P> {
                 if let Event::Echo { poll_tx_pipe, .. }
                 | Event::CalibrationVersion { poll_tx_pipe } = event
                 {
-                    drop(received.owner);
+                    drop(delivery);
                     self.kick();
                     return Some(poll_tx_pipe);
                 }
                 if let Some(retired) = management {
-                    drop(received.owner);
+                    drop(delivery);
                     self.deliver_management(retired);
                     return poll;
                 }
-                let wake = Self::startup_event(event, &received.owner);
-                self.shared
-                    .protocol
-                    .receive(self.shared.boot, event, received.owner);
+                let wake = Self::startup_event(event, delivery.owner());
+                self.shared.protocol.receive(self.shared.boot, delivery);
                 if wake {
                     self.kick();
                 }
@@ -2794,8 +2843,8 @@ impl<P: Protocol> service::Handler for Controller<P> {
                 }
                 poll
             }
-            Err(reason) => {
-                drop(received.owner);
+            Err(htc_ingress::Rejected { owner, reason }) => {
+                drop(owner);
                 if terminal {
                     self.report_fault(Fault::Ingress(reason));
                 } else {
