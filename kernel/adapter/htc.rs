@@ -47,6 +47,9 @@ mod deferred;
 #[path = "htc/boot_evidence.rs"]
 mod boot_evidence;
 
+#[path = "htc/peer_link_priority.rs"]
+pub(crate) mod peer_link_priority;
+
 /// The protocol dispatcher owns WMI/HTT state and any asynchronous recovery
 /// work. It must not synchronously join CE work or destroy the HIF from a
 /// callback. Ordered ingress delivery and management retirement run in
@@ -148,6 +151,7 @@ pub(crate) enum Ticket {
     Key(wmi_key::Ticket),
     Vdev(vdev::Ticket),
     Peer(peer::Ticket),
+    PeerLinkPriority(ControlTicket),
     UlOfdma(ul_ofdma::Ticket),
     TwtRadio(ControlTicket),
     TwtDialog(ControlTicket),

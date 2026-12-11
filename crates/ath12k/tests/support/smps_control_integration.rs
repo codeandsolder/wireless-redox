@@ -40,7 +40,7 @@ fn streams(n: u8) -> Result<Streams, String> {
     Streams::new(n).ok_or_else(|| "NSS".into())
 }
 
-fn runtime(smps_service: bool) -> Result<(Transport, Endpoint), String> {
+fn discovered_radio(smps_service: bool) -> Result<(Transport, Endpoint), String> {
     let (mut transport, endpoint) = htc_transport(PIPE.boot, HTC_PIPE.pipe)?;
     let [mut base, ext] = wmi_fixture::discovery_events()?;
     // WMI header, fixed service-ready TLV (32 words), array TLV header,
@@ -67,6 +67,11 @@ fn runtime(smps_service: bool) -> Result<(Transport, Endpoint), String> {
             .contains(smps_control::SERVICE),
         smps_service
     );
+    Ok((transport, endpoint))
+}
+
+fn runtime(smps_service: bool) -> Result<(Transport, Endpoint), String> {
+    let (transport, _) = discovered_radio(smps_service)?;
     let (transport, endpoint) = vdev_runtime_from(transport)?;
     program_vdev_runtime(transport, endpoint)
 }

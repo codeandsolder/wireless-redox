@@ -252,6 +252,7 @@ struct Pending {
     parameter: Option<Parameter>,
     start: Option<StartProfile>,
     address: Option<[u8; 6]>,
+    mld: Option<[u8; 6]>,
     bssid: Option<[u8; 6]>,
     timing: Option<(u32, u32)>,
     beacon: Option<bool>,
@@ -321,6 +322,7 @@ pub struct TxConfig {
     kind: wmi_vdev::Kind,
     format: DataFormat,
     address: [u8; 6],
+    mld: Option<[u8; 6]>,
     bssid: [u8; 6],
     revision: u64,
     radar_revision: u32,
@@ -352,6 +354,16 @@ impl TxConfig {
         self.address
     }
 
+    /// Committed local MLD address, not the radio's link address.
+    #[must_use = "join the original shared and firmware MLD"]
+    pub const fn mld(self) -> Option<[u8; 6]> {
+        self.mld
+    }
+
+    pub(crate) const fn revision(self) -> u64 {
+        self.revision
+    }
+
     /// Original BSSID from the committed UP operation.
     #[must_use = "verify the exact associated station BSS peer"]
     pub const fn bssid(self) -> [u8; 6] {
@@ -377,6 +389,7 @@ pub struct Lane {
     parameters: Parameters,
     started: Option<StartProfile>,
     address: [u8; 6],
+    mld: Option<[u8; 6]>,
     bssid: Option<[u8; 6]>,
     timing: Option<(u32, u32)>,
     beacon: bool,
@@ -396,6 +409,7 @@ impl Lane {
             parameters: Parameters::new(),
             started: None,
             address: [0; 6],
+            mld: None,
             bssid: None,
             timing: None,
             beacon: false,
@@ -432,6 +446,8 @@ impl Lane {
             },
             kind: self.kind,
             address: self.address,
+            mld: self.mld,
+            bssid: self.bssid,
             parameters: self.parameters,
             awaiting: self
                 .pending
@@ -470,6 +486,7 @@ impl Lane {
             kind,
             format: self.parameters.tx.ok_or(Error::WrongPhase)?,
             address: self.address,
+            mld: self.mld,
             bssid: self.bssid.ok_or(Error::WrongPhase)?,
             revision: self.tx_revision,
             radar_revision: 0,
@@ -547,6 +564,10 @@ impl Lane {
                 Command::Create(create) => Some(create.address),
                 _ => None,
             },
+            mld: match command {
+                Command::Create(create) => create.mld,
+                _ => None,
+            },
             bssid: match command {
                 Command::Up(up) => Some(up.bssid),
                 _ => None,
@@ -607,6 +628,7 @@ impl Lane {
             }
             if let Some(address) = pending.address {
                 self.address = address;
+                self.mld = pending.mld;
             }
             if let Some(bssid) = pending.bssid {
                 self.bssid = Some(bssid);
@@ -638,6 +660,7 @@ impl Lane {
             parameters: self.parameters,
             started: self.started,
             address: self.address,
+            mld: self.mld,
             bssid: self.bssid,
             timing: self.timing,
             beacon: self.beacon,
@@ -764,6 +787,10 @@ pub struct Snapshot {
     pub kind: Option<wmi_vdev::Kind>,
     /// Original published local address.
     pub address: [u8; 6],
+    /// Original local MLD address from the published CREATE, if any.
+    pub mld: Option<[u8; 6]>,
+    /// Original BSSID from the last published UP, while retained.
+    pub bssid: Option<[u8; 6]>,
     /// Original committed common parameters.
     pub parameters: Parameters,
     /// Published response owner, if any.

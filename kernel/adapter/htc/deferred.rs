@@ -39,6 +39,7 @@ fn poll(event: Event) -> Option<u8> {
         | Event::ManagementRx { poll_tx_pipe, .. }
         | Event::ManagementTx { poll_tx_pipe, .. }
         | Event::Twt { poll_tx_pipe, .. }
+        | Event::PeerLinkObservation { poll_tx_pipe, .. }
         | Event::Echo { poll_tx_pipe, .. }
         | Event::CalibrationVersion { poll_tx_pipe }
         | Event::BeaconStatus { poll_tx_pipe, .. }
