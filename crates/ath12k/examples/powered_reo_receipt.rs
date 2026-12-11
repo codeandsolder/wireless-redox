@@ -36,6 +36,7 @@ struct Receipt {
     bindings: [Option<Binding>; 2],
     commands: [[Option<Observation>; 2]; 2],
     members: [Option<Restoration>; 2],
+    first_sequence: Option<u64>,
     sequence: Option<u64>,
     last_time: Option<u64>,
 }
@@ -115,6 +116,9 @@ impl Receipt {
         if self.phase != Phase::Parked || slot >= 2 || self.members[slot].is_some() {
             return Err("repeated, foreign or premature member restoration".into());
         }
+        if self.commands.iter().flatten().any(Option::is_none) {
+            return Err("restoration before all paired command observations".into());
+        }
         for (index, command) in restored.commands.iter().enumerate() {
             if self.commands[slot][index].is_none_or(|o| o.command != *command) {
                 return Err("member restoration differs from original observed status".into());
@@ -164,7 +168,10 @@ impl Receipt {
         // /dev/kmsg records: priority,sequence,microseconds,flags;message.
         // A missing sequence cannot be filled with inferred evidence.
         if line.starts_with(' ') {
-            return Ok(()); // dictionary metadata belongs to the preceding record
+            return self
+                .sequence
+                .map(|_| ())
+                .ok_or_else(|| "orphan kmsg dictionary metadata".into());
         }
         let (header, message) = line.split_once(';').ok_or("not a raw kmsg record")?;
         let mut fields = header.split(',');
@@ -193,13 +200,24 @@ impl Receipt {
         {
             return Err("missing or reordered kmsg records".into());
         }
+        self.first_sequence.get_or_insert(sequence);
         self.sequence = Some(sequence);
-        if message.starts_with(PREFIX)
-            && (flags != "-" || priority & 7 <= 3 && message.strip_prefix(PREFIX) != Some(PARK))
-        {
-            return Err(format!(
-                "fragmented or error-level diagnostic record: {message}"
-            ));
+        if let Some(body) = message.strip_prefix(PREFIX) {
+            // Userspace-written kmsg records are not kernel-origin evidence.
+            if flags != "-" || priority >> 3 != 0 {
+                return Err("fragmented or non-kernel diagnostic record".into());
+            }
+            let level = priority & 7;
+            let evidence = body.starts_with(BIND)
+                || body.starts_with(STATUS)
+                || body.starts_with(MEMBER)
+                || matches!(body, SELECT | DONE);
+            if (evidence && level != 6)
+                || (body == PARK && level != 3)
+                || (level <= 3 && body != PARK)
+            {
+                return Err(format!("invalid diagnostic record severity: {message}"));
+            }
         }
         self.message(message)
     }
@@ -265,6 +283,18 @@ fn run(directory: &Path) -> Result<()> {
     let pair = [first, second];
     println!("receipt=wave7-powered-reo-v1");
     println!("linux_boot={}", boot_id(&start)?);
+    println!(
+        "group={}",
+        receipt.bindings[0].ok_or("missing group")?.group
+    );
+    println!(
+        "kmsg_first_sequence={}",
+        receipt.first_sequence.ok_or("missing first sequence")?
+    );
+    println!(
+        "kmsg_last_sequence={}",
+        receipt.sequence.ok_or("missing last sequence")?
+    );
     for (slot, member) in pair.iter().enumerate() {
         let boot = member.commands[0].boot;
         for command in receipt.commands[slot] {
