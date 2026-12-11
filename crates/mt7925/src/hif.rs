@@ -212,7 +212,9 @@ impl GateSample {
         if self.0.contains(&u32::MAX) {
             return GateObservation::Unavailable;
         }
-        if [command, handler] != HIF_HANDLER || selector.to_le_bytes()[0] != 0 {
+        // Firmware e0065582 loads the entire gate-owner word (lwgp),
+        // and e0082162 branches on any nonzero value.
+        if [command, handler] != HIF_HANDLER || selector != 0 {
             return GateObservation::LayoutMismatch;
         }
         let expected_pse = if suspended { PSE_GATE } else { 0 };
@@ -240,7 +242,8 @@ impl PcieGateLayout {
     /// Check the live HIF handler, PSE gate and both MAC arbitration
     /// gates on either side of the firmware HIF flag. The `PCIe` handler
     /// gates PSE bits 8, 9, 11 and 12 and per-band ARB bits 8/9.
-    /// The flag at 0x022301a6 changes after result publication.
+    /// The full gate-owner word at 0x0223009c must be zero. The
+    /// flag at 0x022301a6 changes after result publication.
     /// The ARB reset request bit must be clear. A zero ARB base
     /// read may mean an inaccessible MAC, not successful resume.
     /// The caller retains exclusive HIF command ownership.

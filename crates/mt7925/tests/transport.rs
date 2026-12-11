@@ -502,14 +502,25 @@ mod hif {
                 }),
                 Ok(GateObservation::LayoutMismatch)
             );
-            assert_eq!(
-                layout.observe(expected, |addr| if addr == 0x0223_009c {
-                    Ok(1)
-                } else {
-                    sample(addr)
-                }),
-                Ok(GateObservation::LayoutMismatch)
-            );
+            // The alternate gate owner is a full firmware word, not
+            // just a byte selector. Either read must reject any set bit.
+            for bit in 0..32 {
+                for changed_sample in [1, 2] {
+                    let mut seen = 0;
+                    assert_eq!(
+                        layout.observe(expected, |addr| {
+                            if addr == 0x0223_009c {
+                                seen += 1;
+                                if seen == changed_sample {
+                                    return Ok(1 << bit);
+                                }
+                            }
+                            sample(addr)
+                        }),
+                        Ok(GateObservation::LayoutMismatch)
+                    );
+                }
+            }
             check_arb_transition(layout, expected, arb, reset, sample);
             let mut seen = 0;
             assert_eq!(
@@ -524,6 +535,40 @@ mod hif {
                 }),
                 Ok(GateObservation::Pending)
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn captured_hif_power_policy_does_not_certify_incomplete_gate() -> Result<(), String> {
+        use wireless_mt7925::{
+            board_policy::Digests,
+            hif::{GateObservation, PcieGateLayout},
+        };
+        let layout = PcieGateLayout::qualify(Digests::WYSE).ok_or("qualified image")?;
+        // Exact immediate and held observations from the 2026-12-11
+        // stock-driver post-removal experiments. The firmware flag and
+        // successful suspend response alone cannot certify PSE/ARB.
+        for (pse, arb0, arb1, expected) in [
+            (0x1b00, 0xf000_7700, 0xf000_7700, GateObservation::Confirmed),
+            (0, 0, 0, GateObservation::Pending),
+            (0, 0, 0xf000_7700, GateObservation::Pending),
+            (0, 0xf000_7700, 0xf000_7700, GateObservation::Pending),
+        ] {
+            let sample = |addr| -> Result<u32, u32> {
+                match addr {
+                    0x0221_bf74 => Ok(7),
+                    0x0221_bf78 => Ok(0xe003_08c4),
+                    0x0223_009c | 0x820e_3014 | 0x820f_3014 => Ok(0),
+                    0x820c_80b4 => Ok(pse),
+                    0x820e_3000 => Ok(arb0),
+                    0x820f_3000 => Ok(arb1),
+                    0x0223_01a4 => Ok(0x10000),
+                    _ => Err(addr),
+                }
+            };
+            assert_eq!(layout.observe(true, sample), Ok(expected));
+            assert_eq!(layout.observe(false, sample), Ok(GateObservation::Pending));
         }
         Ok(())
     }
