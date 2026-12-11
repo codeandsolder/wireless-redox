@@ -1,0 +1,103 @@
+--- a/capture.c
++++ b/capture.c
+@@ -548,7 +548,7 @@
+         (native_omit_gate_bit && (!native_measure || native_repeat != 7 ||
+                                  native_counter_control)))
+         return -EINVAL;
+-    if (native_counter_control > 20 ||
++    if (native_counter_control > 26 ||
+         (native_counter_control && (!native_measure || native_repeat != 7)))
+         return -EINVAL;
+     static_assert(sizeof(struct chip_request) == 336);
+@@ -718,6 +718,10 @@
+                                    &native_counter_control);
+                 debugfs_create_blob("control-receipts", 0400, root, &burst_receipt_blob);
+                 debugfs_create_blob("control-trace", 0400, root, &burst_trace_blob);
++                if (native_counter_control >= 21) {
++                    gate_edge_blob.size = gate_edge_count * sizeof(gate_edges[0]);
++                    debugfs_create_blob("gate-edges", 0400, root, &gate_edge_blob);
++                }
+             } else {
+                 debugfs_create_blob("burst-receipts", 0400, root, &burst_receipt_blob);
+                 debugfs_create_blob("burst-trace", 0400, root, &burst_trace_blob);
+--- a/native_probe.h
++++ b/native_probe.h
+@@ -181,6 +181,16 @@
+ static struct retirement_event retirement_events[BURST_REPORTS + 1];
+ static unsigned int retirement_count;
+ static struct debugfs_blob_wrapper retirement_blob = { .data = retirement_events };
++/* Only modes21..26: actual posted write and readback bracket. Every
++ * edge is associated with the exact native report owner. */
++struct gate_edge {
++    u64 device, serial, before_ns, after_ns;
++    u32 address, value, readback, reserved;
++};
++static struct gate_edge gate_edges[6 * BURST_REPORTS];
++static unsigned int gate_edge_count;
++static struct debugfs_blob_wrapper gate_edge_blob = { .data = gate_edges };
++
+ static int native_retire(void *opaque);
+ static int native_ack(void *opaque);
+ 
+@@ -454,6 +464,27 @@
+     u32 offset;
+     rc = native_map(ctx, address, &offset);
+     if (rc) return rc;
++    if (counter_control_active() && native_counter_control >= 21) {
++        struct gate_edge *edge;
++        u32 readback;
++        if ((address != 0x83080004 && address != 0x83080008) ||
++            gate_edge_count >= ARRAY_SIZE(gate_edges))
++            return -EINVAL;
++        edge = &gate_edges[gate_edge_count++];
++        edge->device = native_cap.device;
++        edge->serial = native_cap.report_serial;
++        edge->address = address;
++        edge->value = value;
++        edge->before_ns = ktime_get_ns();
++        writel(value, ctx->bar + offset);
++        readback = readl(ctx->bar + offset);
++        edge->after_ns = ktime_get_ns();
++        edge->readback = readback;
++        if (readback == U32_MAX || (readback & 0x20000002) !=
++            (value & 0x20000002))
++            return -EIO;
++        return native_record(address, value, 1);
++    }
+     if (native_omit_gate_bit &&
+         (address == 0x83080004 ||
+          (native_omit_gate_bit == 2 &&
+@@ -564,7 +595,23 @@
+     int rc = 0;
+     /* 7: logical fields only; 8: physical gates only. Preserve the
+      * recovered order and repeated operations of each subset. */
+-    if (native_counter_control != 8) {
++    if (control >= 21) {
++        /* Same original bit1 mask, three logical0 calls: enable,
++         * enable, disable. Vary only the ordering and controlled
++         * inter-write delay, preserving both final states.
++         * 21 forward, 22 +8-first enable, 23/24 same with 50us
++         * enable gap; 25 reverse disable too, 26 +50us disable gap. */
++        bool reverse = (enable && (control == 22 || control == 24 ||
++                                    control == 25 || control == 26)) ||
++                       (!enable && (control == 25 || control == 26));
++        bool delay = (enable && (control == 23 || control == 24)) ||
++                     (!enable && control == 26);
++        u32 a = reverse ? 0x83080008 : 0x83080004;
++        u32 b = reverse ? 0x83080004 : 0x83080008;
++        rc = control_change(ctx, a, mask, v);
++        if (!rc && delay) udelay(50);
++        if (!rc) rc = control_change(ctx, b, mask, v);
++    } else if (native_counter_control != 8) {
+         if (first) rc = control_change(ctx, 0x83080004 + offset, mask, v);
+         if (!rc && second) rc = control_change(ctx, 0x83080008 + offset, mask, v);
+     }
+@@ -646,7 +693,7 @@
+         if (!rc) rc = ftm_lab_verify(ctx);
+         ftm_native_discard(ctx->state);
+         if (rc) return rc;
+-    } else if (native_counter_control >= 5 && native_counter_control <= 20) {
++    } else if (native_counter_control >= 5 && native_counter_control <= 26) {
+         rc = control_gate_work(ctx);
+         ftm_native_discard(ctx->state);
+         if (rc) return rc;

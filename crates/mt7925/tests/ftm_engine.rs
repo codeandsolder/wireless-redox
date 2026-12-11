@@ -40,12 +40,12 @@ fn coefficient_upload_matches_original_instruction_execution() -> Result<(), Str
 }
 
 #[test]
-fn bank_geometry_matches_stock_enable_and_host_only_idle_capture() -> Result<(), String> {
+fn bank_geometry_preserves_original_masks_and_clock_safe_gate_order() -> Result<(), String> {
     let banks = Banks::new(0, 0).ok_or("band zero")?;
     let changes = banks.enable(true);
     assert_eq!(
         changes.map(wireless_mt7925::ftm::engine::RegisterChange::address),
-        [0x8308_0004, 0x8308_0008, 0x830a_3050, 0x830a_3054]
+        [0x8308_0008, 0x8308_0004, 0x830a_3050, 0x830a_3054]
     );
     assert_eq!(
         changes.map(|change| change.apply(0)),
@@ -58,11 +58,33 @@ fn bank_geometry_matches_stock_enable_and_host_only_idle_capture() -> Result<(),
     assert_eq!(idle.apply(0x4000_c000), 0x4000_0000);
     let disable = banks.enable(false);
     assert_eq!(disable[2].apply(0xcc), 0xc0);
+    for logical in 0..2 {
+        for physical in 0..2 {
+            let bank = Banks::new(logical, physical).ok_or("bank")?;
+            let a = bank.logical_register(0x8308_0004);
+            let b = bank.logical_register(0x8308_0008);
+            let (mut va, mut vb) = (0x1234, 0x5678);
+            for enabled in [true, true, false] {
+                for change in bank.enable(enabled) {
+                    if change.address() == a {
+                        va = change.apply(va);
+                    } else if change.address() == b {
+                        vb = change.apply(vb);
+                    }
+                    assert!(va & 2 == 0 || vb & 2 != 0);
+                }
+                assert_eq!(va & 0x2000_0002, if enabled { 0x2000_0002 } else { 0 });
+                assert_eq!(vb & 0x2000_0002, if enabled { 0x2000_0002 } else { 0 });
+                assert_eq!(va & !0x2000_0002, 0x1234);
+                assert_eq!(vb & !0x2000_0002, 0x5678);
+            }
+        }
+    }
     let other = Banks::new(1, 0).ok_or("logical bank one")?;
     assert_eq!(other.indexed_ports(), banks.indexed_ports());
-    assert_eq!(other.enable(true)[0].address(), 0x8309_0004);
+    assert_eq!(other.enable(true)[0].address(), 0x8309_0008);
     let second_phy = Banks::new(0, 1).ok_or("physical bank one")?;
-    assert_eq!(second_phy.enable(true)[0].address(), 0x8308_0004);
+    assert_eq!(second_phy.enable(true)[0].address(), 0x8308_0008);
     assert_eq!(second_phy.indexed_ports(), [0x831a_5e64, 0x831a_5e68]);
     assert_eq!(second_phy.availability(), 0x831a_5e88);
     // The original helper e00ac9a0 uses the logical bank, while
