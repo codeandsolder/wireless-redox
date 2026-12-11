@@ -375,11 +375,12 @@ impl Storage {
 // Keep the fallible geometry constructor and its result copy outside
 // the original HIF lock/ownership transfer's stack frame.
 #[inline(never)]
-fn allocate_host_source_stop(
+fn allocate_host_stop<const N: usize>(
     initialized: &dp_hw::Initialized,
-) -> Result<KBox<dp_hw::HostSourceStop>> {
+    construct: fn(&dp_hw::Initialized) -> core::result::Result<dp_hw::HostRingStop<N>, dp_hw::Error>,
+) -> Result<KBox<dp_hw::HostRingStop<N>>> {
     let storage = KBox::new_uninit(GFP_KERNEL)?;
-    let plan = initialized.host_source_stop().map_err(|_| EINVAL)?;
+    let plan = construct(initialized).map_err(|_| EINVAL)?;
     Ok(storage.write(plan))
 }
 
@@ -391,7 +392,7 @@ struct Datapath<P: htc::Protocol> {
     umac: Option<ce::UmacInventory>,
     lmac: Option<ce::LmacBindings>,
     runtime: Option<KBox<datapath::Runtime<P>>>,
-    host_stop_taken: bool,
+    host_stop_taken: u8,
 }
 
 impl<P: htc::Protocol> Datapath<P> {
@@ -402,7 +403,7 @@ impl<P: htc::Protocol> Datapath<P> {
             umac: None,
             lmac: None,
             runtime: None,
-            host_stop_taken: false,
+            host_stop_taken: 0,
         }
     }
 
@@ -1828,12 +1829,25 @@ impl<P: htc::Protocol> Owner<P> {
     /// Missing full initialization is not evidence that DMA is absent.
     #[inline(never)]
     pub(crate) fn take_host_source_stop(&self) -> Result<KBox<dp_hw::HostSourceStop>> {
+        self.take_host_stop(1, dp_hw::Initialized::host_source_stop)
+    }
+
+    pub(crate) fn take_host_destination_stop(&self) -> Result<KBox<dp_hw::HostDestinationStop>> {
+        self.take_host_stop(2, dp_hw::Initialized::host_destination_stop)
+    }
+
+    #[inline(never)]
+    fn take_host_stop<const N: usize>(
+        &self,
+        flag: u8,
+        construct: fn(&dp_hw::Initialized) -> core::result::Result<dp_hw::HostRingStop<N>, dp_hw::Error>,
+    ) -> Result<KBox<dp_hw::HostRingStop<N>>> {
         let mut state = self.0.state.lock();
         if !state.closed || !state.joined || state.drained || state.released {
             return Err(EBUSY);
         }
         let dp = state.datapath.as_deref_mut().ok_or(ENODEV)?;
-        if dp.host_stop_taken {
+        if dp.host_stop_taken & flag != 0 {
             return Err(EBUSY);
         }
         let initialized = match (
@@ -1850,8 +1864,8 @@ impl<P: htc::Protocol> Owner<P> {
         if initialized.init().boot() != self.boot() {
             return Err(EINVAL);
         }
-        let plan = allocate_host_source_stop(initialized)?;
-        dp.host_stop_taken = true;
+        let plan = allocate_host_stop(initialized, construct)?;
+        dp.host_stop_taken |= flag;
         Ok(plan)
     }
 

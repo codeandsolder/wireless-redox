@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Retained local SRNG stop for an original, already idle host source.
+//! Retained local SRNG stop for an original, already idle host ring.
 //!
 //! The caller joins every producer and serializes the original powered
 //! epoch. Local disable/idle never authorizes DMA reclamation.
@@ -66,31 +66,33 @@ fn word<I: Io>(io: &mut I, register: Register) -> Result<u32, Error<I::Error>> {
     Ok(value)
 }
 
-/// Original initialized source geometry and its retained post-join cursor.
+/// Original initialized ring geometry and its retained post-join cursor.
 /// There is no operation to release an allocation or re-enable a ring.
 #[derive(Debug)]
-pub struct Source {
+pub struct Ring {
     boot: BootIdentity,
     registers: Registers,
+    direction: Direction,
+    ring_id: u8,
     geometry: Geometry,
     ring: DmaRegion,
     remote: DmaRegion,
     cursor: Option<u32>,
 }
 
-impl Source {
+impl Ring {
     /// Derive the local stop from validated original ring parameters.
     /// # Errors
-    /// Only source rings with an actual pointer writeback are supported.
+    /// The special idle-link ring is not a completion or ordinary source.
     pub fn new(boot: BootIdentity, plan: Plan) -> Result<Self, super::Error> {
-        if plan.parameters.direction != Direction::Source
-            || plan.parameters.ring_id == WBM_IDLE_RING_ID
-        {
+        if plan.parameters.ring_id == WBM_IDLE_RING_ID {
             return Err(super::Error::Field);
         }
         Ok(Self {
             boot,
             registers: plan.parameters.registers,
+            direction: plan.parameters.direction,
+            ring_id: plan.parameters.ring_id,
             geometry: plan.parameters.geometry,
             ring: plan.ring,
             remote: plan.remote,
@@ -106,11 +108,19 @@ impl Source {
         let geometry = self.geometry;
         let (low, high) = self.ring.words();
         let (remote_low, remote_high) = self.remote.words();
+        let (id, mask, remote_offset) = match self.direction {
+            Direction::Source => (geometry.stride_words(), 0xff, 0x1c),
+            Direction::Destination => (
+                (u32::from(self.ring_id) << 8) | geometry.stride_words(),
+                0xffff,
+                0x14,
+            ),
+        };
         if word(io, registers.register(0))? != low
             || word(io, registers.register(BASE_MSB))? != high | (geometry.words() << 8)
-            || word(io, registers.register(8))? & 0xff != geometry.stride_words()
-            || word(io, registers.register(0x1c))? != remote_low
-            || word(io, registers.register(0x20))? & 0xff != remote_high
+            || word(io, registers.register(8))? & mask != id
+            || word(io, registers.register(remote_offset))? != remote_low
+            || word(io, registers.register(remote_offset + 4))? & 0xff != remote_high
         {
             return Err(Error::Geometry);
         }

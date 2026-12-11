@@ -659,22 +659,22 @@ mod linux {
                 peer.owner
                     .with(|armed| armed.fixed_mapping()?.verify_ce_held(&mut peer.session))?;
                 self.owner
-                    .with(|armed| armed.fixed_mapping()?.prepare_host_source_stop(first))?;
+                    .with(|armed| armed.fixed_mapping()?.prepare_host_ring_stop(first))?;
                 peer.owner
-                    .with(|armed| armed.fixed_mapping()?.prepare_host_source_stop(second))?;
+                    .with(|armed| armed.fixed_mapping()?.prepare_host_ring_stop(second))?;
                 self.owner
-                    .with(|armed| armed.fixed_mapping()?.halt_host_sources(first))?;
+                    .with(|armed| armed.fixed_mapping()?.halt_host_rings(first))?;
                 peer.owner
-                    .with(|armed| armed.fixed_mapping()?.halt_host_sources(second))?;
+                    .with(|armed| armed.fixed_mapping()?.halt_host_rings(second))?;
                 self.owner.with(|armed| {
                     let mapping = armed.fixed_mapping()?;
                     mapping.verify_ce_held(&mut self.session)?;
-                    mapping.verify_host_sources_held(first)
+                    mapping.verify_host_rings_held(first)
                 })?;
                 peer.owner.with(|armed| {
                     let mapping = armed.fixed_mapping()?;
                     mapping.verify_ce_held(&mut peer.session)?;
-                    mapping.verify_host_sources_held(second)
+                    mapping.verify_host_rings_held(second)
                 })
             })
         }
@@ -702,7 +702,7 @@ mod linux {
                     member.owner.with(|armed| {
                         let mapping = armed.fixed_mapping()?;
                         mapping.verify_ce_held(&mut member.session)?;
-                        mapping.verify_host_sources_held(stop)?;
+                        mapping.verify_host_rings_held(stop)?;
                         mapping.with_tcl_halt(&mut member.tcl, |session, io| session.prepare(io))
                     })?;
                 }
@@ -724,7 +724,7 @@ mod linux {
                     member.owner.with(|armed| {
                         let mapping = armed.fixed_mapping()?;
                         mapping.verify_ce_held(&mut member.session)?;
-                        mapping.verify_host_sources_held(stop)?;
+                        mapping.verify_host_rings_held(stop)?;
                         mapping
                             .with_tcl_halt(&mut member.tcl, |session, io| session.verify_held(io))
                     })?;
@@ -756,7 +756,7 @@ mod linux {
                     member.owner.with(|armed| {
                         let mapping = armed.fixed_mapping()?;
                         mapping.verify_ce_held(&mut member.session)?;
-                        mapping.verify_host_sources_held(stop)?;
+                        mapping.verify_host_rings_held(stop)?;
                         mapping.with_tcl_halt(&mut member.tcl, |session, io| {
                             session.verify_held(io)
                         })?;
@@ -785,7 +785,7 @@ mod linux {
                     member.owner.with(|armed| {
                         let mapping = armed.fixed_mapping()?;
                         mapping.verify_ce_held(&mut member.session)?;
-                        mapping.verify_host_sources_held(stop)?;
+                        mapping.verify_host_rings_held(stop)?;
                         mapping.with_tcl_halt(&mut member.tcl, |session, io| {
                             session.verify_held(io)
                         })?;
@@ -800,7 +800,7 @@ mod linux {
             self.owner.with(|armed| {
                 let mapping = armed.fixed_mapping()?;
                 mapping.verify_ce_held(&mut self.session)?;
-                mapping.verify_host_sources_held(stop)?;
+                mapping.verify_host_rings_held(stop)?;
                 mapping.with_tcl_halt(&mut self.tcl, |session, io| session.verify_held(io))?;
                 mapping.with_rx_gate(&mut self.rx, |session, io| session.verify_held(io))
             })
@@ -892,6 +892,46 @@ mod linux {
             })
         }
 
+        /// Stop both original completion inventories only after all earlier
+        /// producer gates and the parser cache flush are held. Neither member
+        /// may write until both have established exact empty, idle geometry.
+        #[inline(never)]
+        pub(crate) fn halt_host_destinations_group(
+            &mut self,
+            peer: &mut Self,
+            firmware: [&UserPd; 2],
+            stops: [&dp_hw::HostSourceStop; 2],
+            destinations: [&mut dp_hw::HostDestinationStop; 2],
+            admission: &mut dp_hw::wbm::admission::Session,
+            parser: &mut dp_hw::wbm::parser::Session,
+        ) -> Result {
+            validate_group(firmware[0], firmware[1])?;
+            let boots = [self.owner.boot(), peer.owner.boot()];
+            let [first, second] = destinations;
+            if admission.boots() != boots || parser.boots() != boots
+                || [first.boot(), second.boot()] != boots {
+                return Err(EINVAL);
+            }
+            validate_powered_member(&self.owner, firmware[0])?;
+            validate_powered_member(&peer.owner, firmware[1])?;
+            firmware[0].with_powered_group(firmware[1], || {
+                self.verify_receive_held(stops[0])?;
+                peer.verify_receive_held(stops[1])?;
+                admission.verify_closed(&mut MloIo([&self.owner, &peer.owner])).map_err(admission_error)?;
+                parser.verify(&mut MloIo([&self.owner, &peer.owner])).map_err(parser_error)?;
+                self.owner.with(|armed| armed.fixed_mapping()?.prepare_host_ring_stop(first))?;
+                peer.owner.with(|armed| armed.fixed_mapping()?.prepare_host_ring_stop(second))?;
+                self.owner.with(|armed| armed.fixed_mapping()?.halt_host_rings(first))?;
+                peer.owner.with(|armed| armed.fixed_mapping()?.halt_host_rings(second))?;
+                self.verify_receive_held(stops[0])?;
+                peer.verify_receive_held(stops[1])?;
+                admission.verify_closed(&mut MloIo([&self.owner, &peer.owner])).map_err(admission_error)?;
+                parser.verify(&mut MloIo([&self.owner, &peer.owner])).map_err(parser_error)?;
+                self.owner.with(|armed| armed.fixed_mapping()?.verify_host_rings_held(first))?;
+                peer.owner.with(|armed| armed.fixed_mapping()?.verify_host_rings_held(second))
+            })
+        }
+
         /// One bounded idle diagnostic pass, with all earlier local gates
         /// and the original parser completion verified under the same
         /// powered pair lock before and after the operation.
@@ -901,13 +941,15 @@ mod linux {
             peer: &mut Self,
             firmware: [&UserPd; 2],
             stops: [&dp_hw::HostSourceStop; 2],
+            destinations: [&dp_hw::HostDestinationStop; 2],
             admission: &mut dp_hw::wbm::admission::Session,
             parser: &mut dp_hw::wbm::parser::Session,
             idle: &mut dp_hw::idle_trial::Session<Error>,
         ) -> Result<dp_hw::idle_trial::Progress> {
             validate_group(firmware[0], firmware[1])?;
             let boots = [self.owner.boot(), peer.owner.boot()];
-            if admission.boots() != boots || parser.boots() != boots || idle.boots() != boots {
+            if admission.boots() != boots || parser.boots() != boots || idle.boots() != boots
+                || destinations.map(dp_hw::HostDestinationStop::boot) != boots {
                 return Err(EINVAL);
             }
             for ((session, member), stop) in [&*self, &*peer].into_iter().zip(firmware).zip(stops) {
@@ -925,6 +967,8 @@ mod linux {
                 parser
                     .verify(&mut MloIo([&self.owner, &peer.owner]))
                     .map_err(parser_error)?;
+                self.owner.with(|armed| armed.fixed_mapping()?.verify_host_rings_held(destinations[0]))?;
+                peer.owner.with(|armed| armed.fixed_mapping()?.verify_host_rings_held(destinations[1]))?;
                 let progress = idle.advance(&mut MloIo([&self.owner, &peer.owner]));
                 self.verify_receive_held(stops[0])?;
                 peer.verify_receive_held(stops[1])?;
@@ -934,6 +978,8 @@ mod linux {
                 parser
                     .verify(&mut MloIo([&self.owner, &peer.owner]))
                     .map_err(parser_error)?;
+                self.owner.with(|armed| armed.fixed_mapping()?.verify_host_rings_held(destinations[0]))?;
+                peer.owner.with(|armed| armed.fixed_mapping()?.verify_host_rings_held(destinations[1]))?;
                 Ok(progress)
             })
         }

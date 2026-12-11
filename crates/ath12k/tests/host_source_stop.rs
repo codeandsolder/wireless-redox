@@ -106,7 +106,7 @@ impl stop::Io for Model {
     }
 }
 
-fn initialized(chip: Chip) -> Result<(HostSourceStop, Model), String> {
+fn hardware(chip: Chip) -> Result<(dp_hw::Initialized, Model), String> {
     let mut model = Model {
         boot: BOOT,
         words: BTreeMap::new(),
@@ -128,6 +128,11 @@ fn initialized(chip: Chip) -> Result<(HostSourceStop, Model), String> {
     ))?;
     let initialized =
         wmi_fixture::publish(check(dp_hw::Plan::new(init, cmem, &memory))?, &mut model)?;
+    Ok((initialized, model))
+}
+
+fn initialized(chip: Chip) -> Result<(HostSourceStop, Model), String> {
+    let (initialized, mut model) = hardware(chip)?;
     // Hardware reports the idle bit while the seven original host source
     // rings remain enabled, as seen in the physical Wave7 receipt.
     for offset in MISC {
@@ -218,5 +223,71 @@ fn peer_recheck_rejects_geometry_cursor_and_enable_changes() -> Result<(), Strin
     check(stop.prepare(&mut model))?;
     model.words.insert(0x00a3_4398, 0);
     assert_eq!(stop.verify_held(&mut model), Err(stop::Error::Geometry));
+    Ok(())
+}
+
+// REO1..4, WBM TX0..3, WBM RX5, REO exception, REO status.
+const DEST_MISC: [u32; 11] = [
+    0xa38510, 0xa38588, 0xa38600, 0xa38678, 0xa34e18, 0xa34e90, 0xa34f08, 0xa34f80, 0xa35070,
+    0xa388d0, 0xa38ab0,
+];
+
+fn destinations(chip: Chip) -> Result<(dp_hw::HostDestinationStop, Model), String> {
+    let (initialized, mut model) = hardware(chip)?;
+    for offset in DEST_MISC {
+        *model
+            .words
+            .get_mut(&offset)
+            .ok_or("missing completion ring")? |= 0x80;
+    }
+    Ok((check(initialized.host_destination_stop())?, model))
+}
+
+#[test]
+fn stops_only_original_empty_completion_rings() -> Result<(), String> {
+    for chip in [Chip::Ipq5332, Chip::Qcn6432] {
+        let (mut stop, mut model) = destinations(chip)?;
+        let before = model.words.clone();
+        check(stop.prepare(&mut model))?;
+        assert!(model.writes.is_empty());
+        check(stop.stop(&mut model))?;
+        assert_eq!(model.writes, DEST_MISC);
+        for (offset, value) in before {
+            let expected = if DEST_MISC.contains(&offset) {
+                value & !0x40
+            } else {
+                value
+            };
+            assert_eq!(model.words.get(&offset), Some(&expected));
+        }
+        check(stop.verify_held(&mut model))?;
+        check(stop.stop(&mut model))?;
+        assert_eq!(model.writes, DEST_MISC);
+    }
+    Ok(())
+}
+
+#[test]
+fn destination_preflight_rejects_pending_completions_and_wrong_geometry() -> Result<(), String> {
+    let (mut stop, mut model) = destinations(Chip::Qcn6432)?;
+    // REO status is the final ring in the inventory. No earlier ring is
+    // disabled if its producer has published an unconsumed completion.
+    model.words.insert(0xa3b0a8, 8);
+    assert_eq!(stop.prepare(&mut model), Err(stop::Error::Busy));
+    assert_eq!(stop.stop(&mut model), Err(stop::Error::NotPrepared));
+    model.words.insert(0xa3b0a8, 0);
+    let id = *model.words.get(&0xa38508).ok_or("ring id")?;
+    model.words.insert(0xa38508, id ^ 0x100);
+    assert_eq!(stop.prepare(&mut model), Err(stop::Error::Geometry));
+    model.words.insert(0xa38508, id);
+    let wb = *model.words.get(&0xa38514).ok_or("writeback")?;
+    model.words.insert(0xa38514, wb ^ 4);
+    assert_eq!(stop.prepare(&mut model), Err(stop::Error::Geometry));
+    assert!(model.writes.is_empty());
+    model.words.insert(0xa38514, wb);
+    check(stop.prepare(&mut model))?;
+    check(stop.stop(&mut model))?;
+    model.words.insert(0xa38510, 0xc0);
+    assert_eq!(stop.verify_held(&mut model), Err(stop::Error::Enable));
     Ok(())
 }
