@@ -289,6 +289,48 @@ fn service_qualification_and_exclusive_controller_handoff() -> Test {
 }
 
 #[test]
+fn controller_handoff_rejects_foreign_retired_authority() -> Test {
+    let (mut a, route, ctx) = fixture(Smps::Off, Smps::Off)?;
+    check(a.close())?;
+    let owner = nz(201);
+    let coverage = Coverage::VirtualChannel;
+    let limited = profile(route)?;
+    // A closed controller for a different channel or role is not the
+    // original controller's retirement proof.
+    let mut foreign_route = route;
+    foreign_route.shared.channel = nz(66);
+    let mut foreign_context = ctx;
+    foreign_context.binding = foreign_route.shared;
+    assert!(matches!(
+        FirmwareControl::new(
+            foreign_route,
+            owner,
+            limited,
+            coverage,
+            Role::Station,
+            foreign_context,
+            Some(&a)
+        ),
+        Err(Error::Identity)
+    ));
+    let (mut foreign_ap, _, _) = fixture_role(Role::Ap, Smps::Off, Smps::Off)?;
+    check(foreign_ap.close())?;
+    assert!(matches!(
+        FirmwareControl::new(
+            route,
+            owner,
+            limited,
+            coverage,
+            Role::Station,
+            ctx,
+            Some(&foreign_ap)
+        ),
+        Err(Error::Identity)
+    ));
+    Ok(())
+}
+
+#[test]
 fn policy_publication_requires_actual_scope_reconciliation() -> Test {
     let (mut a, route, ctx) = fixture(Smps::Off, Smps::Off)?;
     check(a.close())?;
@@ -316,7 +358,7 @@ fn policy_publication_requires_actual_scope_reconciliation() -> Test {
         slot.arm(t, stale, owner, coverage, ctx),
         Err(Error::Identity)
     );
-    check(slot.arm(t, route, owner, coverage, ctx))?;
+    let _command = check(slot.arm(t, route, owner, coverage, ctx))?;
     assert_eq!(slot.cancel(t), Err(Error::State));
     check(slot.publication(t, Publication::Sent))?;
     assert_eq!(slot.reserve(op), Err(Error::Busy));
@@ -332,7 +374,7 @@ fn policy_publication_requires_actual_scope_reconciliation() -> Test {
     let next = check(slot.reserve(op))?;
     assert_ne!(next, t);
     assert_eq!(slot.arm(t, route, owner, coverage, ctx), Err(Error::State));
-    check(slot.arm(next, route, owner, coverage, ctx))?;
+    let _command = check(slot.arm(next, route, owner, coverage, ctx))?;
     check(slot.publication(next, Publication::Unknown))?;
     assert_eq!(
         slot.reconciled(t, route, owner, coverage),
@@ -340,11 +382,11 @@ fn policy_publication_requires_actual_scope_reconciliation() -> Test {
     );
     check(slot.reconciled(next, route, owner, coverage))?;
     let t = check(slot.reserve(op))?;
-    check(slot.arm(t, route, owner, coverage, ctx))?;
+    let _command = check(slot.arm(t, route, owner, coverage, ctx))?;
     check(slot.publication(t, Publication::NotSent))?;
     assert!(slot.idle());
     let t = check(slot.reserve(op))?;
-    check(slot.arm(t, route, owner, coverage, ctx))?;
+    let _command = check(slot.arm(t, route, owner, coverage, ctx))?;
     check(slot.abandon(t))?;
     assert_eq!(slot.reserve(op), Err(Error::Busy));
     check(slot.reconciled(t, route, owner, coverage))?;
@@ -480,6 +522,42 @@ fn actual_mask_mismatch_is_uncertain_not_chain_success() -> Test {
     Ok(())
 }
 
+fn activate_fixture_peer(
+    registry: &mut Registry<'_>,
+    route: Route,
+    address: [u8; 6],
+    peer: u16,
+    mode: PeerMode,
+) -> Test<wireless_ath12k::peer::Resolved> {
+    let station = check(registry.create_station(address, mode))?;
+    let link = check(registry.create_link(
+        station,
+        LinkSpec {
+            device: 0,
+            pdev: 1,
+            hardware_link: 2,
+            logical_link: 0,
+            ieee_link: 1,
+            vif: route.vif,
+            address,
+        },
+    ))?;
+    let command = check(registry.prepare_create(link, Kind::Default, &mut [0; 36]))?;
+    check(registry.publication(command.ticket()))?.commit();
+    check(registry.map_link(
+        0,
+        route.vif.radio.boot,
+        PeerMap {
+            vdev: u8::try_from(route.vif.vdev).map_err(|e| e.to_string())?,
+            address,
+            peer,
+            hardware: None,
+        },
+    ))?;
+    check(registry.activate(link))?;
+    check(registry.live_link(link))
+}
+
 #[test]
 fn peer_projection_uses_peer_not_local_mode_and_original_registry_binding() -> Test {
     let (mut a, route, ctx) = fixture_role(Role::Ap, Smps::Off, Smps::Off)?;
@@ -499,33 +577,9 @@ fn peer_projection_uses_peer_not_local_mode_and_original_registry_binding() -> T
         &mut by_link,
         &mut by_mld,
     ))?;
-    let station = check(registry.create_station(PEER, PeerMode::HostMld(17)))?;
-    let link = check(registry.create_link(
-        station,
-        LinkSpec {
-            device: 0,
-            pdev: 1,
-            hardware_link: 2,
-            logical_link: 0,
-            ieee_link: 1,
-            vif: route.vif,
-            address: PEER,
-        },
-    ))?;
-    let command = check(registry.prepare_create(link, Kind::Default, &mut [0; 36]))?;
-    check(registry.publication(command.ticket()))?.commit();
-    check(registry.map_link(
-        0,
-        route.vif.radio.boot,
-        PeerMap {
-            vdev: 7,
-            address: PEER,
-            peer: 42,
-            hardware: None,
-        },
-    ))?;
-    check(registry.activate(link))?;
-    let live = check(registry.live_link(link))?;
+    let live = activate_fixture_peer(&mut registry, route, PEER, 42, PeerMode::HostMld(17))?;
+    let link = live.link;
+    let mut previous = None::<wireless_ath12k::smps_control::PeerProjection>;
     for (mode, value, nss, rts) in [
         (Smps::Off, 0, 2, false),
         (Smps::Static, 1, 1, false),
@@ -540,19 +594,41 @@ fn peer_projection_uses_peer_not_local_mode_and_original_registry_binding() -> T
             ctx,
             streams(2)?,
         ))?;
-        assert_eq!(projection.peer, live);
+        assert_eq!(projection.peer(), live);
         assert_eq!(
-            projection.bytes.as_slice(),
+            projection.bytes(),
             word_bytes(&[0x6004, 0x0064_0014, 7, 0x3322_1102, 0x5544, 1, value])
         );
-        assert_eq!(projection.selection.limit.streams.get(), nss);
-        assert_eq!(projection.selection.limit.rts_for_multiple, rts);
+        assert_eq!(projection.selection().limit.streams.get(), nss);
+        assert_eq!(projection.selection().limit.rts_for_multiple, rts);
+        check(projection.validate(&registry, &a, ctx, streams(2)?))?;
+        if let Some(old) = previous {
+            assert_eq!(
+                old.validate(&registry, &a, ctx, streams(2)?),
+                Err(Error::Identity)
+            );
+        }
+        previous = Some(projection);
         assert_eq!(
             a.view().advertised.ok_or("advertised")?.value.smps,
             Smps::Off
         );
     }
+    // Another live station on the same VDEV cannot receive the first
+    // station's mode projection, even though its firmware VDEV matches.
+    let other_address = [2, 0x11, 0x22, 0x33, 0x44, 0x56];
+    let other = activate_fixture_peer(&mut registry, route, other_address, 43, PeerMode::Single)?;
+    assert_eq!(
+        peer_projection(&registry, other, route, &a, ctx, streams(2)?),
+        Err(Error::Identity)
+    );
     check(registry.begin_delete(link))?;
     assert!(peer_projection(&registry, live, route, &a, ctx, streams(2)?).is_err());
+    assert!(
+        previous
+            .ok_or("missing staged projection")?
+            .validate(&registry, &a, ctx, streams(2)?)
+            .is_err()
+    );
     Ok(())
 }
