@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Original hardware-group MLO setup, independently of VDEV/MLD association.
+//!
 //! The installed stock067 encoder uses the eight-byte setup fixed body,
 //! not the longer fixed body in later QSDK headers. READY follows all
 //! successful setup replies and the already programmed shared cookie tables.
@@ -55,7 +56,7 @@ impl Setup {
         for (word, partner) in words[5..].iter_mut().zip(self.partners) {
             *word = u32::from(partner);
         }
-        for (bytes, word) in output.chunks_exact_mut(4).zip(words) {
+        for (bytes, word) in output.as_chunks_mut::<4>().0.iter_mut().zip(words) {
             bytes.copy_from_slice(&word.to_le_bytes());
         }
         (5 + count) * 4
@@ -168,7 +169,7 @@ pub enum Phase {
 #[derive(Debug)]
 pub struct Group {
     inventory: Inventory,
-    group: u8,
+    id: u8,
     links: [Option<u16>; MAX_DEVICES],
     radios: [Option<Radio>; MAX_DEVICES],
     setup: [Option<Receipt>; MAX_DEVICES],
@@ -196,7 +197,7 @@ impl Group {
         }
         Ok(Self {
             inventory: *inventory,
-            group,
+            id: group,
             links,
             radios: [None; MAX_DEVICES],
             setup: [None; MAX_DEVICES],
@@ -276,7 +277,7 @@ impl Group {
         }
         Ok(Setup {
             radio,
-            group: self.group,
+            group: self.id,
             partners,
             count: u8::try_from(count).map_err(|_| Error::Inventory)?,
         })

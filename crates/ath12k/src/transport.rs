@@ -3530,6 +3530,9 @@ impl Transport {
                     || matches!(
                         id,
                         wmi::MessageId::CAL_VERSION_QUERY
+                            | wmi::MessageId::MLO_SETUP
+                            | wmi::MessageId::MLO_READY
+                            | wmi::MessageId::MLO_TEARDOWN
                             | wmi::MessageId::SCAN
                             | wmi::MessageId::STOP_SCAN
                             | wmi::MessageId::INSTALL_KEY
