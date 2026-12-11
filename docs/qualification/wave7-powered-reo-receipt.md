@@ -223,3 +223,77 @@ actual retained Debug samples through the raw-record parser, and
 reject dropped/duplicate/foreign/corrupt records, wrong provenance,
 and missing explicitly selected experiment. No physical input was
 fabricated: the synthetic fixtures are software tests only.
+
+## Successor block-evidence experiment (not the armed fourth trial)
+
+The separate branch `integration/wave7-idle-block-evidence-20261211`
+extends the existing reversible ordinary idle request, not the
+already admitted 7976e7bc module. Keep that module and its matching
+7cdbe563 verifier unchanged for the armed #404 trial.
+
+After the first complete, timely paired held poll and the final
+eligible poll (aggregate indication or maximum poll count), the
+successor reads both original powered members' block observations.
+The existing group lock and source/peer/parser closure checks
+bracket these reads. The exact original request configuration and
+boot/chip identities must match before and after each snapshot.
+There are no additional register writes; the original restore
+order and independent restoration budget are unchanged.
+
+The optional reads share the original absolute request deadline.
+If it expires before a read, retain the exact skipped member,
+poll and timestamp; if it expires during a read, retain the late
+sample and cutoff timestamp, without starting another read.
+A previously sampled timely positive common indication remains a
+positive observation, not a claim that the extra late read was
+timely. Access, identity, configuration and malformed-status failures
+enter the original restoration path and invalidate success.
+
+The extended summary includes deadline, maximum poll count and
+cutoff. Separate first/latest block records distinguish an explicit
+absent sample from a missing log record. The successor verifier
+requires the scheduled observations, or the exact cutoff explaining
+their absence, and correlates them with the original member order,
+configuration and held/restored chronology. It also checks the
+positive/negative common result against the retained final pair and
+absolute deadline. It deliberately does not accept the older
+summary grammar as an equivalent successor receipt.
+
+The chip-specific register offsets and meanings are checked against
+both generated QSDK headers, not inferred from a similar device:
+
+| Register | IPQ5332 | QCN6432 |
+|---|---|---|
+| REO aggregate | 0xa3a058 | 0xa3a060 |
+| REO state words | 0xa3a0a0/0xa3a0a4 | 0xa3a0a8/0xa3a0ac |
+| TQM local request/done | 0xa3e05c | 0xa3e064 |
+| TQM source vector | 0xa3e074 | 0xa3e07c |
+| TQM sequence log | 0xa3e0a0 | 0xa3e0a8 |
+
+The common missing-signal mask uses TQM/WBM/TCL/REO/MXI bits 0..4.
+REO aggregate bits 0..2 are all states idle, REO in idle and
+entrance rings nonempty. TQM local debug request/done are bits 1/0;
+the sequence log contains timer 0 in bits 15:1, timer 1 in bits
+30:16 and index bit 0. Timer units and internal TQM source-vector
+or REO state-word bit meanings are not established. WBM decoding
+separates named individual FIFO indicators (mask 0x170fff)
+from the four aggregate indications.
+
+For comparison, existing physical mode-23 fixture
+`crates/ath12k/tests/fixtures/wave7-umac-block-idle.txt`
+shows common 0x14 (TQM/WBM/REO missing), REO aggregate zero and
+unchanged per-chip state words (IPQ5332 0x40000000/0; QCN6432
+0/0x10), and TQM source vector 0xfefef3ff throughout. TQM timer
+0 changes from 28880 to 31139/13982 under override and 1060/23879
+afterward (IPQ5332/QCN6432 respectively), whereas timer 1 remains
+29137. WBM status 0x174fff has no missing named FIFO indicator,
+but producer, consumer and all-idle aggregates are absent.
+The three captured WBM R1 SM-state words 0xa36010/14/18 are zero
+throughout on both chips. Their named state fields exist in both
+generated headers; numerical state meanings remain unqualified.
+Thus zero state words and FIFO idle alone do not prove a drain.
+
+The new observations diagnose a future missing aggregate signal;
+they cannot authorize a physical DMA-fence witness or replace the
+independent terminal fabric isolation proof. The current hardware
+owner need not wait for, upload or execute this successor.

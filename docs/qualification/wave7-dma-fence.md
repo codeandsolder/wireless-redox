@@ -3327,3 +3327,18 @@ Actual native 9f306ef5 and original-ring test 3f7aae4e passed. See
 [powered diagnostic receipt contract](wave7-powered-reo-receipt.md)
 for exact code revisions, commands, results and the remaining physical
 image prerequisites. No changes to the current baseline.
+
+### Successor held-block observation
+
+The independently prepared `integration/wave7-idle-block-evidence-20261211`
+branch adds bounded read-only REO/TQM/WBM snapshots during the
+original powered ordinary idle request. It retains the actual
+first and latest eligible paired-poll block observations and exact
+deadline cutoff; failure takes the original restore path. The
+matching offline receipt checker rejects missing scheduled
+observations, foreign identity/configuration, malformed registers
+and contradictory outcomes. See
+[the powered receipt contract](wave7-powered-reo-receipt.md#successor-block-evidence-experiment-not-the-armed-fourth-trial)
+for the qualified register layout and stock comparison. The armed
+fourth diagnostic 7976e7bc and its exact matching verifier are not
+changed by this work.
