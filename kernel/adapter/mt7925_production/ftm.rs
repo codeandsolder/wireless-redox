@@ -5,20 +5,22 @@
 //! peer/channel, RF authority and RX admission exclusion across each call.
 //! This adapter does not negotiate a session or advertise calibrated ranging.
 
-use core::num::{NonZeroU32, NonZeroU64};
+use core::num::{NonZeroU8, NonZeroU32, NonZeroU64};
 use kernel::{
     prelude::*,
     time::{ClockSource, Monotonic},
 };
-use wireless_ieee80211::channel::Band;
+use wireless_ieee80211::{channel::Band, frame::Frame};
+use wireless_mac80211::{ranging::ExchangeId, telemetry::Stamp};
 use wireless_mt7925::{
     control::Bandwidth,
     ftm::{
         TimingReport,
-        admission::Candidate,
         engine::RetiredReport,
+        ingress::{self, Signal, Slot, Table},
         route::{self, Snapshot, Transaction},
     },
+    mac_rx::Metadata,
     mmio::Registers,
     regulatory::{Access, Permit, Phy},
     session::Epoch,
@@ -67,6 +69,8 @@ pub(crate) struct Session {
     serial: NonZeroU64,
     snapshot: Option<Snapshot>,
     transaction: Option<KBox<Transaction>>,
+    capture: Table<KVVec<Slot>>,
+    admitted: Option<NonZeroU8>,
 }
 
 impl Session {
@@ -76,11 +80,13 @@ impl Session {
     pub(crate) fn begin<P: Frontend>(
         live: &mut Live<'_, P>,
         permit: Permit,
-        serial: NonZeroU64,
+        scope: ingress::Session,
     ) -> Result<Self> {
         let epoch = live.inventory.epoch();
         let channel = permit.channel();
-        if !live.context.ready_for(epoch)
+        if scope.epoch != epoch
+            || scope.channel != channel.control
+            || !live.context.ready_for(epoch)
             || !live.context.rf_allowed()
             || !live.context.regulatory().current(permit)
             || !live.context.offchannel_idle()
@@ -92,16 +98,30 @@ impl Session {
             return Err(EBUSY);
         }
         live.engine.check_data_idle()?;
-        operation::<P, _>(live, |owner, registers| {
-            owner.begin(registers, epoch, serial, now_ns)
-        })?
-        .map_err(|_| EIO)?;
+        let serial = scope.serial;
+        // Preallocate every vector before changing physical routing.
+        let mut slots = KVVec::with_capacity(ingress::SLOTS, GFP_KERNEL)?;
+        for _ in 0..ingress::SLOTS {
+            slots.push(Slot::default(), GFP_KERNEL)?;
+        }
+        let mut capture = Table::new(scope, slots).ok_or(EINVAL)?;
+        let cutoff = operation::<P, _>(live, |owner, registers| {
+            owner
+                .begin(registers, epoch, serial, now_ns)
+                .map_err(|_| EIO)?;
+            owner.ingress_cutoff(serial).map_err(|_| EIO)
+        })??;
+        if !capture.rearm(cutoff) {
+            return Err(EIO);
+        }
         Ok(Self {
             epoch,
             permit,
             serial,
             snapshot: None,
             transaction: None,
+            capture,
+            admitted: None,
         })
     }
 
@@ -136,16 +156,49 @@ impl Session {
         Ok(snapshot)
     }
 
-    /// Retain the admitted original report in heap storage before any
-    /// physical service pass. The upper capture owner supplies the exact
-    /// filtered frame/report candidates, not an arbitrary matching vector.
+    /// RX callbacks share the session's original serialization. Capture
+    /// only the actual normalized frame and the original MAC identity;
+    /// Wake queues work and must not enter the Port synchronously.
+    pub(crate) fn capture_frame(
+        &mut self,
+        epoch: Epoch,
+        id: ExchangeId,
+        stamp: Stamp,
+        rx: &Metadata,
+        frame: Frame<'_>,
+    ) -> Signal {
+        self.capture.frame(epoch, id, stamp, rx, frame)
+    }
+
+    /// The separately delivered type-4 report uses the same capture
+    /// clock and session gate as the native management frame.
+    pub(crate) fn capture_report(
+        &mut self,
+        epoch: Epoch,
+        serial: NonZeroU64,
+        stamp: Stamp,
+        report: TimingReport<'_>,
+    ) -> Signal {
+        self.capture.report(epoch, serial, stamp, report)
+    }
+
+    /// A broken RX chain invalidates the original session. Schedule
+    /// exact physical cancellation/restoration outside the callback.
+    pub(crate) fn capture_discontinuity(&mut self, epoch: Epoch) -> Signal {
+        if self.epoch != epoch {
+            return Signal::Ignored;
+        }
+        self.capture.discontinue();
+        Signal::Wake
+    }
+
+    /// Retain the exact selected capture and heap transaction before any
+    /// physical service pass. No external numeric candidate list is accepted.
     pub(crate) fn admit<P: Frontend>(
         &mut self,
         live: &mut Live<'_, P>,
-        report: TimingReport<'_>,
-        candidates: &[Candidate],
         poll_budget: u32,
-    ) -> Result {
+    ) -> Result<ingress::Receipt> {
         self.validate::<P>(live, true)?;
         if self.transaction.is_some() {
             return Err(EBUSY);
@@ -155,21 +208,15 @@ impl Session {
         // Return only the initialized heap owner across the control
         // lock boundary, rather than wrapping the large transaction in
         // nested by-value Results and moving it again on the stack.
-        let transaction = operation::<P, _>(live, |owner, _| {
+        let (transaction, receipt) = operation::<P, _>(live, |owner, _| {
             owner
-                .admit(
-                    self.serial,
-                    now_ns(),
-                    snapshot,
-                    report,
-                    candidates.iter().copied(),
-                    poll_budget,
-                )
-                .map(|transaction| storage.write(transaction))
+                .admit_capture(self.serial, now_ns(), snapshot, &self.capture, poll_budget)
+                .map(|(transaction, receipt)| (storage.write(transaction), receipt))
         })?
         .map_err(|_| EINVAL)?;
+        self.admitted = Some(receipt.frame().vector);
         self.transaction = Some(transaction);
-        Ok(())
+        Ok(receipt)
     }
 
     /// Advance at most 32 original estimator units per IRQ-save pass.
@@ -180,15 +227,26 @@ impl Session {
         live: &mut Live<'_, P>,
     ) -> Result<Option<RetiredReport>> {
         self.validate::<P>(live, true)?;
+        let vector = self.admitted.ok_or(EINVAL)?;
+        if !self.capture.retained(vector) {
+            return Err(EIO);
+        }
         let transaction = self.transaction.as_deref_mut().ok_or(EINVAL)?;
         let units = NonZeroU32::new(32).ok_or(EINVAL)?;
-        let receipt = operation::<P, _>(live, |owner, registers| {
-            owner.service(registers, self.serial, transaction, units, delay_us, now_ns)
-        })?
-        .map_err(|_| EIO)?;
+        let (receipt, cutoff) = operation::<P, _>(live, |owner, registers| {
+            let receipt = owner
+                .service(registers, self.serial, transaction, units, delay_us, now_ns)
+                .map_err(|_| EIO)?;
+            let cutoff = owner.ingress_cutoff(self.serial).map_err(|_| EIO)?;
+            Ok::<_, Error>((receipt, cutoff))
+        })??;
         if receipt.is_some() {
             self.transaction = None;
             self.snapshot = None;
+            self.admitted = None;
+            if !self.capture.rearm(cutoff) {
+                return Err(EIO);
+            }
         }
         Ok(receipt)
     }
@@ -197,6 +255,7 @@ impl Session {
     /// revocation forbids measurement but must not prevent exact cleanup.
     /// On uncertainty retain the physical owner for device recovery.
     pub(crate) fn restore<P: Frontend>(&mut self, live: &mut Live<'_, P>) -> Result {
+        self.capture.discontinue();
         self.validate::<P>(live, false)?;
         if let Some(transaction) = self.transaction.as_deref_mut() {
             operation::<P, _>(live, |owner, registers| {
@@ -205,6 +264,7 @@ impl Session {
             .map_err(|_| EIO)?;
             self.transaction = None;
             self.snapshot = None;
+            self.admitted = None;
         } else if let Some(snapshot) = self.snapshot {
             operation::<P, _>(live, |owner, registers| {
                 owner.discard(registers, self.serial, snapshot)

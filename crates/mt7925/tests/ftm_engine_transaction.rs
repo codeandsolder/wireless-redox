@@ -1982,6 +1982,297 @@ mod physical_route {
         }
     }
 
+    fn capture_table() -> Result<
+        (
+            wireless_mt7925::ftm::ingress::Table<Box<[wireless_mt7925::ftm::ingress::Slot]>>,
+            Expectation,
+        ),
+        String,
+    > {
+        use wireless_mt7925::ftm::ingress::{self, Slot, Table};
+        let fixture = binding_fixture()?;
+        let expected = fixture.expected;
+        let scope = ingress::Session {
+            epoch: EPOCH,
+            scope: expected.id.scope,
+            channel_generation: expected.id.channel_generation,
+            serial: expected.id.session,
+            channel: fixture.rx.channel,
+            local: expected.local,
+            peer: expected.peer,
+            bssid: expected.bssid,
+            clock: expected.started.clock,
+        };
+        let slots = vec![Slot::default(); ingress::SLOTS].into_boxed_slice();
+        Ok((Table::new(scope, slots).ok_or("capture table")?, expected))
+    }
+
+    fn captured_pair(
+        index: usize,
+    ) -> Result<(mac_rx::Metadata, Frame<'static>, TimingReport<'static>), String> {
+        let data = include_bytes!("ftm/native-burst.bin");
+        if index >= usize::from(data[1]) {
+            return Err("capture index".into());
+        }
+        let mut rest = &data[3..];
+        for i in 0..=index {
+            let (len, tail) = rest.split_first_chunk::<2>().ok_or("length")?;
+            let (raw, tail) = tail
+                .split_at_checked(usize::from(u16::from_le_bytes(*len)))
+                .ok_or("RXD")?;
+            let (tmr, tail) = tail.split_first_chunk::<48>().ok_or("TMR")?;
+            let (_, tail) = tail.split_first_chunk::<67>().ok_or("PHY")?;
+            if i == index {
+                let rx = check(mac_rx::parse(raw.chunks(7)))?;
+                let frame = check(Frame::parse(raw.get(rx.offset..).ok_or("frame")?))?;
+                let report = check(TimingReport::parse(Span::linear(tmr)))?;
+                return Ok((rx, frame, report));
+            }
+            rest = tail;
+        }
+        Err("capture absent".into())
+    }
+
+    #[test]
+    fn original_capture_table_owns_both_arrival_orders_and_exact_retirement() -> Result<(), String>
+    {
+        use wireless_mt7925::ftm::ingress::Signal;
+        for report_first in [true, false] {
+            let mut f = Fixture::new()?;
+            let (mut table, expected) = capture_table()?;
+            let (rx, frame, report) = captured_pair(0)?;
+            f.begin()?;
+            assert!(table.rearm(check(f.owner.ingress_cutoff(expected.id.session))?));
+            let stamp = |ticks| Stamp {
+                clock: expected.started.clock,
+                ticks,
+            };
+            let vector = NonZeroU8::new(rx.rx_vector_sequence()).ok_or("vector")?;
+            if report_first {
+                assert_eq!(
+                    table.report(EPOCH, expected.id.session, stamp(108), report),
+                    Signal::Recorded
+                );
+                assert_eq!(
+                    table.frame(EPOCH, expected.id, stamp(109), &rx, frame),
+                    Signal::Wake
+                );
+            } else {
+                assert_eq!(
+                    table.frame(EPOCH, expected.id, stamp(108), &rx, frame),
+                    Signal::Recorded
+                );
+                assert_eq!(
+                    table.report(EPOCH, expected.id.session, stamp(109), report),
+                    Signal::Wake
+                );
+            }
+            assert!(table.retained(vector));
+            let snapshot = f.hold(110)?;
+            let (mut transaction, capture) =
+                check(
+                    f.owner
+                        .admit_capture(expected.id.session, 111, snapshot, &table, 20_000),
+                )?;
+            let original = capture.frame();
+            assert_eq!(original.id, expected.id);
+            assert_eq!(original.vector, vector);
+            assert_eq!(Some(original.sequence), frame.sequence_control());
+            assert_eq!(original.dialog(), Some(expected.dialog));
+            assert_eq!(original.retry, frame.control().retry());
+            let binding = check(capture.binding(expected.timeout_ns))?.ok_or("feedback binding")?;
+            let receipt = loop {
+                assert!(table.retained(vector));
+                if let Some(receipt) = f.service(&mut transaction)? {
+                    break receipt;
+                }
+            };
+            let (measurement, history, _) =
+                check(binding.attribute(receipt, expected.id))?.into_parts();
+            assert_eq!(measurement.owner, snapshot.owner());
+            assert_eq!(measurement.input.report, report.input());
+            assert_eq!(history.residual(), Some(8));
+            assert_eq!(f.bus.borrow().acks, 1);
+            let cutoff = check(f.owner.ingress_cutoff(expected.id.session))?;
+            assert_eq!(cutoff, 120);
+            assert!(table.rearm(cutoff));
+            assert!(!table.retained(vector));
+            assert_eq!(
+                table.report(EPOCH, expected.id.session, stamp(119), report),
+                Signal::Ignored
+            );
+            assert_eq!(
+                table.frame(EPOCH, expected.id, stamp(119), &rx, frame),
+                Signal::Ignored
+            );
+            assert_eq!(
+                table.frame(
+                    EPOCH,
+                    ExchangeId {
+                        measurement: NonZeroU64::new(2).ok_or("measurement")?,
+                        ..expected.id
+                    },
+                    stamp(121),
+                    &rx,
+                    frame,
+                ),
+                Signal::Recorded
+            );
+            assert_eq!(
+                table.report(EPOCH, expected.id.session, stamp(122), report),
+                Signal::Wake
+            );
+            assert!(table.retained(vector));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn late_duplicate_and_competing_capture_invalidate_original_pair() -> Result<(), String> {
+        use wireless_mt7925::ftm::ingress::Signal;
+        let (rx, frame, report) = captured_pair(0)?;
+        let (second_rx, second_frame, second_report) = captured_pair(1)?;
+        assert_ne!(rx.rx_vector_sequence(), second_rx.rx_vector_sequence());
+        for competing in [false, true] {
+            let mut f = Fixture::new()?;
+            f.begin()?;
+            let (mut table, expected) = capture_table()?;
+            assert!(table.rearm(check(f.owner.ingress_cutoff(expected.id.session))?));
+            let stamp = |ticks| Stamp {
+                clock: expected.started.clock,
+                ticks,
+            };
+            let vector = NonZeroU8::new(rx.rx_vector_sequence()).ok_or("vector")?;
+            assert_eq!(
+                table.frame(EPOCH, expected.id, stamp(105), &rx, frame),
+                Signal::Recorded
+            );
+            assert_eq!(
+                table.report(EPOCH, expected.id.session, stamp(106), report),
+                Signal::Wake
+            );
+            let snap = f.hold(110)?;
+            let (mut transaction, _capture) =
+                check(
+                    f.owner
+                        .admit_capture(expected.id.session, 111, snap, &table, 20_000),
+                )?;
+            assert!(table.retained(vector));
+            if competing {
+                let id = ExchangeId {
+                    measurement: NonZeroU64::new(2).ok_or("measurement")?,
+                    ..expected.id
+                };
+                assert_eq!(
+                    table.frame(EPOCH, id, stamp(112), &second_rx, second_frame),
+                    Signal::Recorded
+                );
+                assert_eq!(
+                    table.report(EPOCH, id.session, stamp(113), second_report),
+                    Signal::Wake
+                );
+            } else {
+                assert_eq!(
+                    table.report(EPOCH, expected.id.session, stamp(112), report),
+                    Signal::Wake
+                );
+            }
+            assert!(!table.retained(vector));
+            // No estimator operation should be dispatched for this
+            // now ambiguous capture; retire the original pending owner.
+            check(f.owner.cancel(
+                &mut f.registers,
+                expected.id.session,
+                &mut transaction,
+                |_| {},
+            ))?;
+            assert_eq!(f.bus.borrow().device.writes, 0);
+            assert_eq!(f.bus.borrow().acks, 1);
+            check(f.owner.restore(&mut f.registers, expected.id.session))?;
+            assert_eq!(f.bus.borrow().route, 0xd803);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn capture_rejects_foreign_epochs_clock_and_session_and_discontinuity() -> Result<(), String> {
+        use wireless_mt7925::ftm::ingress::Signal;
+        let mut f = Fixture::new()?;
+        let (mut table, expected) = capture_table()?;
+        let (rx, frame, report) = captured_pair(0)?;
+        let stamp = Stamp {
+            clock: expected.started.clock,
+            ticks: 109,
+        };
+        let other = NonZeroU64::new(2).ok_or("other")?;
+        f.begin()?;
+        assert!(table.rearm(check(f.owner.ingress_cutoff(expected.id.session))?));
+        let epoch = Epoch {
+            generation: other,
+            ..EPOCH
+        };
+        assert_eq!(
+            table.frame(epoch, expected.id, stamp, &rx, frame),
+            Signal::Ignored
+        );
+        assert_eq!(
+            table.report(epoch, expected.id.session, stamp, report),
+            Signal::Ignored
+        );
+        let id = ExchangeId {
+            channel_generation: other,
+            ..expected.id
+        };
+        assert_eq!(table.frame(EPOCH, id, stamp, &rx, frame), Signal::Ignored);
+        let id = ExchangeId {
+            session: other,
+            ..expected.id
+        };
+        assert_eq!(table.frame(EPOCH, id, stamp, &rx, frame), Signal::Ignored);
+        assert_eq!(table.report(EPOCH, other, stamp, report), Signal::Ignored);
+        let foreign = Stamp {
+            clock: Clock {
+                domain: other,
+                ..stamp.clock
+            },
+            ..stamp
+        };
+        assert_eq!(
+            table.frame(EPOCH, expected.id, foreign, &rx, frame),
+            Signal::Ignored
+        );
+        assert_eq!(
+            table.report(EPOCH, expected.id.session, foreign, report),
+            Signal::Ignored
+        );
+        assert_eq!(
+            table.frame(EPOCH, expected.id, stamp, &rx, frame),
+            Signal::Recorded
+        );
+        assert_eq!(
+            table.report(EPOCH, expected.id.session, stamp, report),
+            Signal::Wake
+        );
+        table.discontinue();
+        let snapshot = f.hold(110)?;
+        assert!(
+            f.owner
+                .admit_capture(expected.id.session, 111, snapshot, &table, 20_000)
+                .is_err()
+        );
+        assert!(!table.rearm(120));
+        assert_eq!(
+            table.frame(EPOCH, expected.id, stamp, &rx, frame),
+            Signal::Ignored
+        );
+        check(
+            f.owner
+                .discard(&mut f.registers, expected.id.session, snapshot),
+        )?;
+        assert_eq!(f.bus.borrow().device.writes, 0);
+        Ok(())
+    }
+
     #[test]
     fn exact_route_latch_estimate_ack_and_new_ingress_window() -> Result<(), String> {
         let mut f = Fixture::new()?;

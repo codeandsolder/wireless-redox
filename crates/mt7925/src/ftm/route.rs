@@ -360,6 +360,49 @@ impl Owner {
         })
     }
 
+    /// Actual ingress cutoff published after verified route setup or ACK.
+    /// # Errors
+    /// Foreign or faulted physical session.
+    pub fn ingress_cutoff(
+        &self,
+        session: NonZeroU64,
+    ) -> Result<u64, Error<core::convert::Infallible>> {
+        Ok(self.session(session)?.since)
+    }
+
+    /// Admit the exact original frame/TMR retained by the shared producer
+    /// table. Both arrival orders and terminal frames are supported.
+    /// # Errors
+    /// Lost, expired, foreign or ambiguous capture, or invalid engine input.
+    #[inline(never)] // Do not move large transactions through nested kernel frames.
+    pub fn admit_capture<S: core::ops::DerefMut<Target = [super::ingress::Slot]>>(
+        &mut self,
+        session: NonZeroU64,
+        now: u64,
+        snapshot: Snapshot,
+        table: &super::ingress::Table<S>,
+        poll_budget: u32,
+    ) -> Result<(Transaction, super::ingress::Receipt), Error<core::convert::Infallible>> {
+        let active = self.session(session)?;
+        let held = active.held.ok_or(Error::State)?;
+        if held.admitted || snapshot != held.snapshot || active.abort {
+            return Err(Error::Identity);
+        }
+        let pair = table
+            .select(self.profile.0, session, active.since, held.window, now)
+            .ok_or(Error::Identity)?;
+        let receipt = pair.receipt(snapshot.owner);
+        let transaction = self.admit(
+            session,
+            now,
+            snapshot,
+            pair.report,
+            core::iter::once(pair.candidate),
+            poll_budget,
+        )?;
+        Ok((transaction, receipt))
+    }
+
     fn engine<'a, B: mmio::Io, D: FnMut(u32)>(
         &'a mut self,
         registers: &'a mut Registers<B>,

@@ -1150,12 +1150,16 @@ mod production_ftm_check {
     };
     use core::num::NonZeroU64;
     use kernel::prelude::*;
+    use wireless_ieee80211::frame::Frame;
+    use wireless_mac80211::{ranging::ExchangeId, telemetry::Stamp};
     use wireless_mt7925::{
-        ftm::{TimingReport, admission::Candidate, engine::RetiredReport, route::Snapshot},
+        ftm::{TimingReport, engine::RetiredReport, ingress, route::Snapshot},
+        mac_rx::Metadata,
         regulatory::Permit,
+        session::Epoch,
     };
     #[used]
-    static BEGIN: fn(&mut Live<'_, Diagnostic>, Permit, NonZeroU64) -> Result<Session> =
+    static BEGIN: fn(&mut Live<'_, Diagnostic>, Permit, ingress::Session) -> Result<Session> =
         Session::begin::<Diagnostic>;
     #[used]
     static OBSERVE: fn(
@@ -1164,13 +1168,23 @@ mod production_ftm_check {
         NonZeroU64,
     ) -> Result<Option<Snapshot>> = Session::observe::<Diagnostic>;
     #[used]
-    static ADMIT: fn(
+    static ADMIT: fn(&mut Session, &mut Live<'_, Diagnostic>, u32) -> Result<ingress::Receipt> =
+        Session::admit::<Diagnostic>;
+    #[used]
+    static FRAME: fn(
         &mut Session,
-        &mut Live<'_, Diagnostic>,
-        TimingReport<'_>,
-        &[Candidate],
-        u32,
-    ) -> Result = Session::admit::<Diagnostic>;
+        Epoch,
+        ExchangeId,
+        Stamp,
+        &Metadata,
+        Frame<'_>,
+    ) -> ingress::Signal = Session::capture_frame;
+    #[used]
+    static TMR: fn(&mut Session, Epoch, NonZeroU64, Stamp, TimingReport<'_>) -> ingress::Signal =
+        Session::capture_report;
+    #[used]
+    static DISCONTINUITY: fn(&mut Session, Epoch) -> ingress::Signal =
+        Session::capture_discontinuity;
     #[used]
     static SERVICE: fn(&mut Session, &mut Live<'_, Diagnostic>) -> Result<Option<RetiredReport>> =
         Session::service::<Diagnostic>;
