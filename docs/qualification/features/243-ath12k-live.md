@@ -843,3 +843,14 @@ introduced in this checkpoint. The first 34-test AST suite and
 strict Clippy passed. The callback ARM64 codegen probe passed with
 maximum frames 2032 bytes (1356 adapter functions) and 1952 bytes
 (845 ath12k functions), prior to the final BSS-specific refinement.
+
+The BSS-specific codegen build also passed: 1355 adapter functions
+(maximum 2032 bytes), 845 ath12k functions (maximum 1952 bytes),
+with the instantiated Runtime::poll_ast frame at 944 bytes. This
+used the production ARM64 Linux 6.18.64 toolchain and a temporary
+adapter probe with used function pointers for attach, ast_selection,
+begin_ast, poll_ast, detach, poll_detach and poll, to prevent dead-code
+elimination from hiding these paths. No competing worker's tracked
+probe source was modified. The BSSID-change regression passed;
+the test was then split into independent VDEV qualification and drain
+lifecycle regressions to satisfy strict Clippy's function-length lint.
