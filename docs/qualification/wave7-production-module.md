@@ -1827,3 +1827,10 @@ validation conflict through a shared check used by TX and drained-peer
 admission. It does not yet attach those owners to an AP frontend.
 Native AP probe revalidation and hosted tests remain outstanding.
 Production teardown requires the actual #354 isolation backend.
+
+Follow-up: exact AP integration e5f55034 ARM64 adapter and native
+wireless_ath12k probe compile successfully against the production kernel.
+3805 measured frames, maximum 1984 bytes (adapter 1874, ath12k 1136,
+cfg80211 260, ieee80211 73, mac80211 462). Original stale selection
+regression remains in runtime.rs; hosted execution awaits managed cache
+repair. No physical AP admission. AP worktree removed after push.
