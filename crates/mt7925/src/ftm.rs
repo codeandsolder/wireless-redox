@@ -13,6 +13,7 @@ pub mod admission;
 pub mod correction;
 pub mod engine;
 pub mod fine;
+pub mod route;
 
 use self::fine::FineEstimate;
 

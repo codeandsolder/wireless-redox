@@ -1,0 +1,107 @@
+--- a/capture.c
++++ b/capture.c
+@@ -398 +398 @@
+-                    (native_burst_active && burst_count)) ?
++                    (native_burst_active && burst_count && !counter_control_active())) ?
+@@ -545,0 +546,3 @@
++        return -EINVAL;
++    if (native_counter_control > 2 ||
++        (native_counter_control && (!native_measure || native_repeat != 7)))
+@@ -709 +712,9 @@
+-            debugfs_create_blob("burst-receipts", 0400, root, &burst_receipt_blob);
++            if (native_counter_control) {
++                debugfs_create_u32("counter-control-mode", 0400, root,
++                                   &native_counter_control);
++                debugfs_create_blob("control-receipts", 0400, root, &burst_receipt_blob);
++                debugfs_create_blob("control-trace", 0400, root, &burst_trace_blob);
++            } else {
++                debugfs_create_blob("burst-receipts", 0400, root, &burst_receipt_blob);
++                debugfs_create_blob("burst-trace", 0400, root, &burst_trace_blob);
++            }
+@@ -712 +722,0 @@
+-            debugfs_create_blob("burst-trace", 0400, root, &burst_trace_blob);
+--- a/native_probe.h
++++ b/native_probe.h
+@@ -94,0 +95,12 @@
++
++/* Diagnostic controls use the same validated native capture and exact
++ * retirement, but intentionally never create a measurement receipt.
++ * 1: no estimator; 2: one Prepare unit then normal abort cleanup.
++ * Only fresh mode-7 reports use these controls; warm-up is unchanged. */
++static unsigned int native_counter_control;
++module_param(native_counter_control, uint, 0400);
++static bool counter_control_active(void)
++{
++    return native_burst_active && native_counter_control;
++}
++
+@@ -160,0 +173 @@
++static int native_ack(void *opaque);
+@@ -462,0 +476,31 @@
++/* Deliberately consume the Rust transaction without producing a
++ * prospective timestamp pair. Prepare is one bounded work unit.
++ * Its cancellation also executes the existing abort reset sequence;
++ * this is a preparation+abort control, not a pure enable-only control. */
++static int native_counter_work(struct native_context *ctx)
++{
++    int rc;
++    if (native_counter_control == 1) {
++        ftm_native_discard(ctx->state);
++    } else if (native_counter_control == 2) {
++        rc = ftm_native_advance(ctx->state, ctx, 1, &native_result);
++        if (rc) {
++            /* The FFI consumes failed transactions. An unexpected
++             * completion is discarded, never published or retired. */
++            if (rc > 0 && native_result.status == 1)
++                ftm_native_discard(ctx->state);
++            return -EIO;
++        }
++        ftm_native_cancel(ctx->state, ctx, &native_result);
++        if (native_result.status != -4 || native_result.cleanup)
++            return -EIO;
++    } else {
++        return -EINVAL;
++    }
++    native_result = (struct native_output) {
++        .status = 1 + native_counter_control,
++        .residual = U32_MAX,
++    };
++    return 1;
++}
++
+@@ -483,0 +528,2 @@
++    } else if (counter_control_active()) {
++        rc = native_counter_work(ctx);
+@@ -493,0 +540,12 @@
++    }
++    /* No measurement receipt exists for the controls. Use the same
++     * verified physical owner/ACK path after restoring the apertures,
++     * and publish the next pair window before other CPUs resume. */
++    if (counter_control_active() && rc > 0 &&
++        native_result.status == 1 + native_counter_control &&
++        !native_result.cleanup) {
++        int ack_rc = native_ack(ctx);
++        if (ack_rc) {
++            native_result.cleanup = ack_rc;
++            return ack_rc;
++        }
+@@ -644 +702,3 @@
+-    rc = native_execute(native_repeated && (native_repeat == 3 || native_repeat == 5 || native_burst_active) ? repeat_resident_image : 0);
++    rc = native_execute(!counter_control_active() && native_repeated &&
++        (native_repeat == 3 || native_repeat == 5 || native_burst_active) ?
++        repeat_resident_image : 0);
+@@ -655 +715,2 @@
+-    if (rc > 0 && !native_cap.acked && (native_result.status == 1 ||
++    if (!counter_control_active() && rc > 0 && !native_cap.acked &&
++        (native_result.status == 1 ||
+@@ -690 +751,2 @@
+-        if (native_result.status != 1 || native_result.cleanup || !native_cap.acked)
++        if (native_result.status != (counter_control_active() ?
++            1 + native_counter_control : 1) || native_result.cleanup || !native_cap.acked)
+@@ -692,2 +754,4 @@
+-        repeat_resident_image = native_result.reserved;
+-        repeat_residual = native_result.residual;
++        /* Never carry a residual or coefficient certificate across an
++         * intentionally unmeasured report. Next control samples live. */
++        repeat_resident_image = counter_control_active() ? 0 : native_result.reserved;
++        repeat_residual = counter_control_active() ? 0 : native_result.residual;
