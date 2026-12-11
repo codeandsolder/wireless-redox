@@ -6723,6 +6723,11 @@ fn dynamic_mapping(
 }
 
 fn dynamic_runtime() -> Result<(Transport, Endpoint), String> {
+    let (transport, endpoint) = vdev_runtime_from(dynamic_discovery()?)?;
+    program_vdev_runtime(transport, endpoint)
+}
+
+fn dynamic_discovery() -> Result<Transport, String> {
     use wireless_ath12k::{
         ce_hw::Chip,
         wmi_init::{Decap, MemoryProfile},
@@ -6734,8 +6739,7 @@ fn dynamic_runtime() -> Result<(Transport, Endpoint), String> {
     let plan = check(transport.wmi_plan(Chip::Qcn6432, MemoryProfile::Low256, Decap::NativeWifi))?
         .ok_or("discovery")?;
     let (transport, _) = radio_initialized_with_plan(transport, wmi, plan)?;
-    let (transport, endpoint) = vdev_runtime_from(transport)?;
-    program_vdev_runtime(transport, endpoint)
+    Ok(transport)
 }
 
 fn dynamic_tx_descriptor(
