@@ -566,12 +566,18 @@ fn probe_removals(
     };
     let received = super::receive_frame(identity, bytes, length)?;
     let cpu = check(received.sync(|bytes, _, _| Ok::<_, ce_owner::SyncFailure<_, String>>(bytes)))?;
+    let sampled = core::cell::Cell::new(false);
     let delivery = check(
         wireless_ath12k::htc_ingress::receive_runtime(transport, cpu, None, group, || {
-            panic!("probe RX sampled UL clock")
+            sampled.set(true);
+            wireless_mac80211::telemetry::Stamp {
+                clock: wireless_mac80211::telemetry::Clock { domain: NS, hz: NS },
+                ticks: 0,
+            }
         })
         .into_delivery(),
     )?;
+    assert!(!sampled.get(), "probe RX sampled an unrelated UL clock");
     let wireless_ath12k::htc_ingress::Event::ManagementRx { frame: extent, .. } = delivery.event()
     else {
         return Err("missing management event".into());
