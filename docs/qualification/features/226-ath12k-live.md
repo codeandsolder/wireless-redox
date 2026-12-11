@@ -192,8 +192,16 @@ Four oversized integration tests were divided into lifecycle phases;
 the initial reconciled hosted build exposed a CE slice type mismatch.
 Corrected it and implemented bidirectional physical queue uniqueness
 at 57aec2bb, including alias and irrecoverable remap regressions.
-Exact hosted/lint job job_2f2703bc5b8e and native job
-job_1254b4adcd9d qualify the alias-aware checkpoint.
+Alias-aware hosted validation passed 145/145 (128 CE, 11 SAWF,
+6 PMLO) with strict Clippy (job_2f2703bc5b8e). Native alias-aware
+qualification passed 2313 functions (2032/1952 B).
+Reconciled PPDU publication at e7a2ce05 with both typed SAWF
+ingress paths retained. Actual combined AArch64 link and stack
+gate passed 2329 functions (1431 adapter, 898 core; maxima
+2032/1952 B) in job_085e6ed2fc71. The serial campaign validates
+the final merged candidate and runs focused CE, SAWF and
+telemetry regressions; physical profile and frontend limitations
+above remain explicit.
 
 Hosted tests use real peer and shared policy authorities, negotiated
 transport, CE descriptor publication and injected write failure. No live
