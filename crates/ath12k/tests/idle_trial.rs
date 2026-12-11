@@ -387,6 +387,8 @@ fn changed_peer_configuration_is_never_overwritten_during_restore() -> Result<()
         session.members()[1].restore_failure,
         Some(Failure::Configuration)
     );
+    let rejected = session.members()[1].rejected.ok_or("lost raw sample")?;
+    assert_eq!(rejected.sample.idle.before.request_override, 1);
     assert_eq!(hw.word(1), Some(BASELINE | 1));
     assert_eq!(hw.word(0), Some(BASELINE));
     assert_eq!(
@@ -498,5 +500,78 @@ fn actual_sequencer_error_and_unavailable_read_are_not_normal_negative_results()
         assert_restored(&session, &hw)?;
         assert_eq!(hw.writes.len(), 4);
     }
+    Ok(())
+}
+
+#[test]
+fn lost_confirmed_request_is_failure_even_if_original_configuration_returns() -> Result<(), String>
+{
+    let mut hw = Hardware::new()?;
+    let mut session = trial(1000, 4)?;
+    start(&mut session, &mut hw);
+    // Hardware loses the request without a host write.
+    hw.set(1, REQUEST.offset, BASELINE);
+    assert_eq!(finish(&mut session, &mut hw)?, Outcome::Failed);
+    assert_eq!(session.failure(), Some((Some(1), Failure::Configuration)));
+    let member = &session.members()[1];
+    let rejected = member.rejected.ok_or("lost raw sample")?;
+    assert_eq!(rejected.sample.idle.before.request, BASELINE);
+    assert!(member.confirmed && !member.restore_attempted);
+    assert_restored(&session, &hw)?;
+    assert_eq!(
+        hw.writes,
+        [
+            (0, REQUEST, BASELINE | 1),
+            (1, REQUEST, BASELINE | 1),
+            (0, REQUEST, BASELINE),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn request_reasserted_before_final_pair_verification_is_not_rewritten() -> Result<(), String> {
+    let mut hw = Hardware::new()?;
+    let mut session = trial(1000, 1)?;
+    start(&mut session, &mut hw);
+    for _ in 0..3 {
+        assert_eq!(session.advance(&mut hw), Progress::Waiting);
+    }
+    assert_eq!(hw.writes.len(), 4);
+    hw.set(1, REQUEST.offset, BASELINE | 1);
+    assert_eq!(finish(&mut session, &mut hw)?, Outcome::Failed);
+    let member = &session.members()[1];
+    assert!(member.restored.is_none());
+    assert_eq!(member.restore_failure, Some(Failure::Configuration));
+    assert_eq!(
+        member
+            .rejected
+            .ok_or("lost raw sample")?
+            .sample
+            .idle
+            .before
+            .request,
+        BASELINE | 1
+    );
+    assert_eq!(hw.writes.len(), 4);
+    Ok(())
+}
+
+#[test]
+fn lost_final_outer_barrier_invalidates_an_otherwise_complete_trial() -> Result<(), String> {
+    let mut hw = Hardware::new()?;
+    let mut session = trial(1000, 1)?;
+    start(&mut session, &mut hw);
+    hw.aggregate(0, true);
+    hw.aggregate(1, true);
+    assert_eq!(finish(&mut session, &mut hw)?, Outcome::Indicated);
+    session.abandon(Fault::Barrier);
+    assert_eq!(session.outcome(), Some(Outcome::Failed));
+    assert_eq!(
+        session.failure(),
+        Some((None, Failure::Barrier(Fault::Barrier)))
+    );
+    assert_restored(&session, &hw)?;
+    assert_eq!(hw.writes.len(), 4);
     Ok(())
 }
