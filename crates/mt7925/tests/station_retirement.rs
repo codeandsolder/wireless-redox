@@ -276,9 +276,9 @@ mod bss {
             let shift = (start & 3) * 8;
             for member in 0..3 {
                 let packed = (0xffff_ff01_u64 & !(0xff << ((member + 1) * 8))) << shift;
-                let [a, b, c, d, e, f, g, h] = packed.to_le_bytes();
-                let low = u32::from_le_bytes([a, b, c, d]);
-                let high = u32::from_le_bytes([e, f, g, h]);
+                let bytes = packed.to_le_bytes();
+                let low = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                let high = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
                 assert_eq!(
                     layout.observe_bss(0, |addr| {
                         if addr == aligned {
