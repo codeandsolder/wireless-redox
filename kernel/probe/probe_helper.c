@@ -74,29 +74,31 @@ void wireless_redox_spt_unmap(struct device *device, u64 address, u32 bytes)
 #include "rx_page_shared.inc"
 
 struct page_pool *wireless_redox_rx_pool_create(struct device *dev, u32 count,
-                                               bool shared);
+                                               bool shared, bool seeded);
 void wireless_redox_rx_pool_destroy(struct page_pool *pool);
 int wireless_redox_rx_page_alloc(struct page_pool *pool, struct page **out,
-                                 u8 **data, u64 *address);
+                                 u8 **data, u64 *address, u8 seed);
 void wireless_redox_rx_page_sync(struct page_pool *pool, struct page *page);
 void wireless_redox_rx_page_put(struct page_pool *pool, struct page *page);
 
 
 struct page_pool *wireless_redox_rx_pool_create(struct device *dev, u32 count,
-                                               bool shared)
+                                               bool shared, bool seeded)
 {
 	struct page_pool_params params = {
 		.order = 0,
 		.pool_size = count,
 		.nid = NUMA_NO_NODE,
 		.dev = dev,
-		.dma_dir = DMA_FROM_DEVICE,
+		.dma_dir = seeded ? DMA_BIDIRECTIONAL : DMA_FROM_DEVICE,
 		.max_len = REDOX_RX_BYTES,
 		.offset = REDOX_RX_HEADROOM,
 		.flags = shared ? 0 : PP_FLAG_DMA_MAP | PP_FLAG_DMA_SYNC_DEV,
 	};
 
 	BUILD_BUG_ON(REDOX_RX_HEADROOM + REDOX_RX_BYTES > PAGE_SIZE);
+	if (shared && seeded)
+		return ERR_PTR(-EINVAL);
 	/* RX skbs may outlive the driver. This kernel must track outstanding
 	 * page-pool DMA maps so destruction unmaps them before device teardown.
 	 */
@@ -111,7 +113,7 @@ void wireless_redox_rx_pool_destroy(struct page_pool *pool)
 }
 
 int wireless_redox_rx_page_alloc(struct page_pool *pool, struct page **out,
-				 u8 **data, u64 *address)
+				 u8 **data, u64 *address, u8 seed)
 {
 	struct page *page;
 	u64 dma;
@@ -129,6 +131,20 @@ int wireless_redox_rx_page_alloc(struct page_pool *pool, struct page **out,
 			       (u64)REDOX_RX_HEADROOM, &dma))) {
 		page_pool_put_full_page(pool, page, false);
 		return -EINVAL;
+	}
+	/* Seed every status window, not merely newly allocated pages. A
+	 * recycled page may contain a previous completion's suffix. The
+	 * dedicated bidirectional mapping permits CPU stores and requires
+	 * both DMA synchronization directions on noncoherent devices.
+	 * No hardware descriptor has been published for this allocation.
+	 */
+	if (pool->dma_map && page_pool_get_dma_dir(pool) == DMA_BIDIRECTIONAL) {
+		page_pool_dma_sync_for_cpu(pool, page, 0, REDOX_RX_BYTES);
+		memset((u8 *)page_address(page) + REDOX_RX_HEADROOM, seed,
+		       REDOX_RX_BYTES);
+		dma_sync_single_range_for_device(pool->p.dev,
+			page_pool_get_dma_addr(page), REDOX_RX_HEADROOM,
+			REDOX_RX_BYTES, DMA_BIDIRECTIONAL);
 	}
 	*out = page;
 	*data = (u8 *)page_address(page) + REDOX_RX_HEADROOM;

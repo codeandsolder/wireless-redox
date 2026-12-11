@@ -24,13 +24,19 @@ use wireless_ath12k::{
 };
 
 unsafe extern "C" {
-    fn wireless_redox_rx_pool_create(dev: *mut c_void, count: u32, shared: bool) -> *mut page_pool;
+    fn wireless_redox_rx_pool_create(
+        dev: *mut c_void,
+        count: u32,
+        shared: bool,
+        seeded: bool,
+    ) -> *mut page_pool;
     fn wireless_redox_rx_pool_destroy(pool: *mut page_pool);
     fn wireless_redox_rx_page_alloc(
         pool: *mut page_pool,
         out: *mut *mut c_void,
         data: *mut *mut u8,
         address: *mut u64,
+        seed: u8,
     ) -> c_int;
     fn wireless_redox_rx_page_sync(pool: *mut page_pool, page: *mut c_void);
     fn wireless_redox_rx_page_put(pool: *mut page_pool, page: *mut c_void);
@@ -59,6 +65,7 @@ struct Inner {
     pool: NonNull<page_pool>,
     device: DeviceRef,
     shared: Option<SharedDomain>,
+    seed: Option<u8>,
     boot: BootIdentity,
     outstanding: AtomicUsize,
 }
@@ -78,7 +85,7 @@ pub(crate) struct Prepared {
 
 impl Prepared {
     pub(crate) fn new(device: DeviceRef, boot: BootIdentity, count: u32) -> Result<Self> {
-        Self::create(device, boot, count, None)
+        Self::create(device, boot, count, None, None)
     }
 
     pub(super) fn shared(
@@ -87,7 +94,19 @@ impl Prepared {
         count: u32,
         domain: &SharedDomain,
     ) -> Result<Self> {
-        Self::create(device, boot, count, Some(domain.clone()))
+        Self::create(device, boot, count, Some(domain.clone()), None)
+    }
+
+    /// Independent status pool whose complete original window is seeded on
+    /// every allocation, including recycled pages. CPU writes require a
+    /// bidirectional DMA map; ordinary RX and shared EDMA are unchanged.
+    pub(crate) fn seeded(
+        device: DeviceRef,
+        boot: BootIdentity,
+        count: u32,
+        seed: u8,
+    ) -> Result<Self> {
+        Self::create(device, boot, count, None, Some(seed))
     }
 
     fn create(
@@ -95,8 +114,10 @@ impl Prepared {
         boot: BootIdentity,
         count: u32,
         shared: Option<SharedDomain>,
+        seed: Option<u8>,
     ) -> Result<Self> {
         if count == 0
+            || (shared.is_some() && seed.is_some())
             || shared
                 .as_ref()
                 .is_some_and(|domain| domain.raw() == device.raw())
@@ -105,14 +126,21 @@ impl Prepared {
         }
         // SAFETY: DeviceRef retains the bound DMA device, and creation runs
         // in process context. The helper returns a pool or ERR_PTR.
-        let raw =
-            unsafe { wireless_redox_rx_pool_create(device.raw().cast(), count, shared.is_some()) };
+        let raw = unsafe {
+            wireless_redox_rx_pool_create(
+                device.raw().cast(),
+                count,
+                shared.is_some(),
+                seed.is_some(),
+            )
+        };
         let pool = NonNull::new(kernel::error::from_err_ptr(raw)?).ok_or(ENOMEM)?;
         let inner = match Arc::new(
             Inner {
                 pool,
                 device,
                 shared,
+                seed,
                 boot,
                 outstanding: AtomicUsize::new(0),
             },
@@ -157,7 +185,13 @@ impl Pool {
         let mut address = 0;
         // SAFETY: live pool, unique allocation worker, valid out pointers.
         kernel::error::to_result(unsafe {
-            wireless_redox_rx_page_alloc(inner.pool.as_ptr(), &mut raw, &mut data, &mut address)
+            wireless_redox_rx_page_alloc(
+                inner.pool.as_ptr(),
+                &mut raw,
+                &mut data,
+                &mut address,
+                inner.seed.unwrap_or_default(),
+            )
         })?;
         // SAFETY contract of the helper: successful allocation returns
         // a nonnull page and data pointer. Retain the page on invalid DMA.
