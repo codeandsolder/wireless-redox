@@ -1,14 +1,15 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
 # Build the actual Wave7 production entry; never load or bind it.
-# Usage: ath12k-production-qualification.sh KERNEL_OUTPUT SCRATCH ARTIFACT_DIR
+# Usage: ath12k-production-qualification.sh OPENWRT KERNEL_OUTPUT SCRATCH ARTIFACT_DIR
 #        MANAGED_KERNEL_MAKE [original target kernel arguments...]
 # SCRATCH and the parent of ARTIFACT_DIR must exist. ARTIFACT_DIR must not.
 set -eu
-output=$(realpath "${1:?prepared Wave7 kernel output}")
-scratch=$(realpath "${2:?scratch directory}")
-artifact=$(realpath -m "${3:?new qualified artifact directory}")
-shift 3
+tree=$(realpath -e "${1:?original OpenWrt provider tree}")
+output=$(realpath -e "${2:?prepared Wave7 kernel output}")
+scratch=$(realpath -e "${3:?scratch directory}")
+artifact=$(realpath -m "${4:?new qualified artifact directory}")
+shift 4
 : "${1:?exact managed kernel make command required}"
 repo=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 config="$output/.config"
@@ -45,7 +46,10 @@ work=$(mktemp -d "$scratch/native-ath12k-production.XXXXXXXX")
 stage=
 trap 'rm -rf -- "$work"; if [ -n "$stage" ]; then rm -rf -- "$stage"; fi' EXIT
 trap 'exit 1' HUP INT TERM
-sha256sum "$config" "$output/Module.symvers" "$output/rust/libkernel.rmeta" "$output/include/config/kernel.release" > "$work/inputs.sha256"
+sha256sum "$config" "$output/Module.symvers" "$output/rust/libkernel.rmeta" \
+    "$output/include/generated/autoconf.h" "$output/include/config/kernel.release" \
+    "$output/modules.order" "$output/vmlinux" "$output/arch/arm64/boot/Image" \
+    > "$work/inputs.sha256"
 "$@" O="$output" M="$repo/kernel/production/ath12k" MO="$work" wireless_ath12k_native.ko
 module="$work/wireless_ath12k_native.ko"
 object="$work/wireless_ath12k_native.o"
@@ -77,6 +81,9 @@ fi
     "$work/module.o" "$work/wireless_ath12k.o" "$work/wireless_mac80211.o" \
     "$work/wireless_cfg80211.o" "$work/wireless_ieee80211.o" > "$work/stack"
 cat "$work/stack"
+# Modpost is necessary but not sufficient: independently prove the real
+# linked export tables and recursively selected provider dependencies.
+"$repo/scripts/wave7-kbuild-closure.sh" "$tree" "$output" "$module" "$work" > "$work/closure.json"
 sha256sum -c "$work/inputs.sha256"
 test "$(git -C "$repo" rev-parse HEAD)" = "$revision"
 test -z "$(git -C "$repo" status --porcelain=v1 --untracked-files=all)"
@@ -85,7 +92,7 @@ test -z "$(git -C "$repo" status --porcelain=v1 --untracked-files=all)"
 stage=$(mktemp -d "$(dirname -- "$artifact")/.native-ath12k-artifact.XXXXXXXX")
 cp -- "$module" "$stage/wireless_ath12k_native.ko"
 cmp -s "$module" "$stage/wireless_ath12k_native.ko"
-cp -- "$work/inputs.sha256" "$work/aliases" "$work/undefined" "$work/stack" "$stage/"
+cp -- "$work/inputs.sha256" "$work/aliases" "$work/undefined" "$work/stack" "$work/closure.json" "$stage/"
 (
     cd -- "$stage"
     printf 'revision: %s\narchitecture: arm64\nvermagic: %s\nframe_limit: %s\nphysical_bind: not_performed\n' \
