@@ -321,6 +321,7 @@ impl Storage {
         *hif = Some(unsafe {
             Hif::register(
                 interrupts,
+                mapping,
                 controller.clone(),
                 self.owners.as_mut_slice().try_into().map_err(|_| EINVAL)?,
             )?
@@ -1180,6 +1181,31 @@ impl<P: htc::Protocol> Owner<P> {
         Ok(Progress::Advanced)
     }
 
+    #[inline(never)]
+    fn trace_startup_timeout(&self, state: &State<P>, reason: &Failure) {
+        pr_info!(
+            "Wave7 HIF startup timeout {:?}: {:?}\n",
+            self.boot(),
+            reason
+        );
+        // Keep the original failure even if its powered readback is
+        // unavailable. Do not retry commands or claim hardware completion.
+        let result = self.0.resources.with(|armed| {
+            let mapping = armed.fixed_mapping()?;
+            let hif = state.hif.as_ref().ok_or(EINVAL)?;
+            let table = state.storage.read.as_ref().ok_or(EINVAL)?;
+            hif.trace_startup_timeout(mapping, table);
+            Ok(())
+        });
+        if let Err(error) = result {
+            pr_info!(
+                "Wave7 HIF timeout {:?}: CE observation unavailable {:?}\n",
+                self.boot(),
+                error
+            );
+        }
+    }
+
     /// Drive all mandatory pre-runtime control messages under the same
     /// publication gate. No peer worker is synchronously joined or waited on.
     #[inline(never)]
@@ -1243,7 +1269,11 @@ impl<P: htc::Protocol> Owner<P> {
                     state.clock.polled(now())?;
                     Ok(Progress::Wait)
                 }
-                Due::ReadyTimeout => Err(Failure::ReadyTimeout),
+                Due::ReadyTimeout => {
+                    let failure = Failure::ReadyTimeout;
+                    self.trace_startup_timeout(state, &failure);
+                    Err(failure)
+                }
                 _ => Err(EINVAL.into()),
             };
         }
@@ -1265,8 +1295,18 @@ impl<P: htc::Protocol> Owner<P> {
             state.controller.startup_state().map_err(Failure::Ingress)?;
             return Ok(Progress::Runtime);
         }
-        if let Some(progress) = Self::advance_command(state, now)? {
-            return Ok(progress);
+        match Self::advance_command(state, now) {
+            Ok(Some(progress)) => return Ok(progress),
+            Ok(None) => {}
+            Err(failure) => {
+                if matches!(
+                    failure,
+                    Failure::ResponseTimeout(_) | Failure::PublicationTimeout(_)
+                ) {
+                    self.trace_startup_timeout(state, &failure);
+                }
+                return Err(failure);
+            }
         }
         match state.stage {
             Stage::Connect => {

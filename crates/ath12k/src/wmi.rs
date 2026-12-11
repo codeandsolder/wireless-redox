@@ -372,6 +372,94 @@ impl<'a> Message<'a> {
     }
 }
 
+/// A service bitmap and its original TLV, borrowed from the received message.
+///
+/// The original value includes bytes outside the interpreted prefix. It
+/// is evidence of what the firmware sent, not proof of hardware support.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ServiceBitmap<'a> {
+    /// Original TLV tag and complete value.
+    pub original: Tlv<'a>,
+    /// First service identifier represented by this bitmap.
+    pub offset: u32,
+    words: &'a [[u8; 4]],
+}
+
+impl<'a> ServiceBitmap<'a> {
+    /// Original complete words used by the capability decoder. The base
+    /// uses four service bits per word; extended bitmaps use all 32.
+    #[must_use]
+    pub const fn words(self) -> &'a [[u8; 4]] {
+        self.words
+    }
+}
+
+impl<'a> Message<'a> {
+    /// Visit the exact bitmap records used by the capability decoder.
+    ///
+    /// The base event uses the first U32 array and its mandatory prefix.
+    /// Additional events retain each fixed segment and extension array.
+    /// A callback may run before a later malformed segment is detected;
+    /// commit any derived state only after this method succeeds. For
+    /// diagnostics call this on an already accepted original event.
+    ///
+    /// # Errors
+    /// Wrong event, missing or short base, malformed extension segment.
+    pub fn visit_service_bitmaps(
+        self,
+        mut visit: impl FnMut(ServiceBitmap<'a>),
+    ) -> Result<(), Error> {
+        match self.header.id {
+            MessageId::SERVICE_READY => {
+                let original = self
+                    .tlvs
+                    .iter()
+                    .find(|tlv| tlv.tag == Tag::ARRAY_U32)
+                    .ok_or(Error::MissingBaseBitmap)?;
+                let (words, _) = original.value.as_chunks::<4>();
+                visit(ServiceBitmap {
+                    original,
+                    offset: 0,
+                    words: words.get(..32).ok_or(Error::ShortBaseBitmap)?,
+                });
+            }
+            MessageId::SERVICE_AVAILABLE => {
+                for original in self.tlvs.iter() {
+                    let (offset, words) = match original.tag {
+                        Tag::SERVICE_AVAILABLE => {
+                            let (offset, body) = original
+                                .value
+                                .split_first_chunk::<4>()
+                                .ok_or(Error::ShortServiceSegment)?;
+                            let offset = u32::from_le_bytes(*offset);
+                            let bytes = body.get(..16).ok_or(Error::ShortServiceSegment)?;
+                            if offset < u32::from(BASE_LIMIT) {
+                                return Err(Error::InvalidSegmentOffset(offset));
+                            }
+                            (offset, bytes.as_chunks::<4>().0)
+                        }
+                        Tag::ARRAY_U32 => {
+                            let (words, tail) = original.value.as_chunks::<4>();
+                            if !tail.is_empty() {
+                                return Err(Error::UnalignedArray);
+                            }
+                            (u32::from(EXT_LIMIT), words)
+                        }
+                        _ => continue,
+                    };
+                    visit(ServiceBitmap {
+                        original,
+                        offset,
+                        words,
+                    });
+                }
+            }
+            _ => return Err(Error::WrongMessage),
+        }
+        Ok(())
+    }
+}
+
 /// Supported service identifiers are 0..462 in the pinned source.
 pub const SERVICE_LIMIT: u16 = 462;
 /// Firmware advertises DFS PHY-error offload. This is not detector qualification.
@@ -407,14 +495,18 @@ impl Services {
     pub fn add_base(&mut self, bytes: &[u8]) -> Result<(), Error> {
         let (words, _) = bytes.as_chunks::<4>();
         let base = words.get(..32).ok_or(Error::ShortBaseBitmap)?;
-        for (index, word) in (0u16..).zip(base) {
+        self.add_base_words(base);
+        Ok(())
+    }
+
+    fn add_base_words(&mut self, words: &[[u8; 4]]) {
+        for (index, word) in (0u16..).zip(words) {
             for bit in 0..4 {
                 if word[0] & (1 << bit) != 0 {
                     self.set(index * 4 + bit);
                 }
             }
         }
-        Ok(())
     }
 
     fn add_segment(&mut self, offset: u32, words: impl Iterator<Item = u32>) {
@@ -443,12 +535,7 @@ impl Services {
         if message.header.id != MessageId::SERVICE_READY {
             return Err(Error::WrongMessage);
         }
-        let base = message
-            .tlvs
-            .iter()
-            .find(|tlv| tlv.tag == Tag::ARRAY_U32)
-            .ok_or(Error::MissingBaseBitmap)?;
-        self.add_base(base.value)
+        message.visit_service_bitmaps(|bitmap| self.add_base_words(bitmap.words()))
     }
 
     /// Decode all service-available TLVs transactionally. The explicit
@@ -464,31 +551,12 @@ impl Services {
             return Err(Error::WrongMessage);
         }
         let mut next = *self;
-        for tlv in message.tlvs.iter() {
-            match tlv.tag {
-                Tag::SERVICE_AVAILABLE => {
-                    let (offset, body) = tlv
-                        .value
-                        .split_first_chunk::<4>()
-                        .ok_or(Error::ShortServiceSegment)?;
-                    let offset = u32::from_le_bytes(*offset);
-                    let bytes = body.get(..16).ok_or(Error::ShortServiceSegment)?;
-                    if offset < u32::from(BASE_LIMIT) {
-                        return Err(Error::InvalidSegmentOffset(offset));
-                    }
-                    next.add_segment(
-                        offset,
-                        Tlv {
-                            tag: tlv.tag,
-                            value: bytes,
-                        }
-                        .words()?,
-                    );
-                }
-                Tag::ARRAY_U32 => next.add_segment(u32::from(EXT_LIMIT), tlv.words()?),
-                _ => {}
-            }
-        }
+        message.visit_service_bitmaps(|bitmap| {
+            next.add_segment(
+                bitmap.offset,
+                bitmap.words().iter().copied().map(u32::from_le_bytes),
+            );
+        })?;
         *self = next;
         Ok(())
     }

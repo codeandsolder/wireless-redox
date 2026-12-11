@@ -102,8 +102,23 @@ fn scratch<T>(entries: u32) -> Result<Scratch<T>> {
     Ok(buffer)
 }
 
+/// Boot-local counters from the actual service and completed owner batches.
+/// No speculative status-descriptor reads. A busy scratch lease identifies
+/// an in-progress batch not yet included in the retired counts.
+#[derive(Clone, Copy, Default)]
+struct ServiceCounters {
+    passes: u64,
+    tx_retired: u64,
+    rx_retired: u64,
+    rx_invalid: u64,
+    rx_dispatched: u64,
+    rx_sync_errors: u64,
+    last_rx_length: Option<u16>,
+}
+
 struct State {
     owners: Owners,
+    counters: ServiceCounters,
     tx_done: Option<Scratch<TxPacket>>,
     rx_done: Option<Scratch<RxCompletion>>,
     refill: Option<Scratch<RxPacket>>,
@@ -132,6 +147,7 @@ impl Pipe {
                 identity,
                 state <- Lock::new(State {
                     owners: Owners::default(),
+                    counters: ServiceCounters::default(),
                     tx_done: Some(tx_done),
                     rx_done: Some(rx_done),
                     refill: Some(refill),
@@ -219,6 +235,7 @@ impl<H: Handler> Core<H> {
     fn tx(&self, pipe: &Pipe) -> Result<Disposition, Fault> {
         let (mut batch, progress, outstanding) = {
             let mut state = pipe.state.lock();
+            state.counters.passes = state.counters.passes.saturating_add(1);
             if !self.active() || HOST[usize::from(pipe.identity.pipe)].source_entries == 0 {
                 return Ok(Disposition::Rearm);
             }
@@ -235,10 +252,16 @@ impl<H: Handler> Core<H> {
             (batch, progress, outstanding)
         };
         // Earlier completions are valid even if a later pointer/slot failed.
+        let mut retired = 0u64;
         for packet in batch.iter_mut().filter_map(Option::take) {
             drop(packet.into_owner());
+            retired += 1;
         }
-        pipe.state.lock().tx_done = Some(batch);
+        {
+            let mut state = pipe.state.lock();
+            state.counters.tx_retired = state.counters.tx_retired.saturating_add(retired);
+            state.tx_done = Some(batch);
+        }
         let progress = progress?;
         if progress.completed != 0 && self.active() {
             self.handler.tx_available(pipe.identity);
@@ -271,10 +294,15 @@ impl<H: Handler> Core<H> {
             (batch, progress)
         };
         let mut sync_error = None;
+        let mut counts = ServiceCounters::default();
         for packet in batch.iter_mut().filter_map(Option::take) {
+            counts.rx_retired += 1;
+            counts.last_rx_length = Some(packet.status().length());
+            counts.rx_invalid += u64::from(packet.valid_length().is_none());
             match packet.sync(streaming::Rx::complete) {
                 Ok(cpu) => {
                     if self.active() {
+                        counts.rx_dispatched += 1;
                         if let Some(tx_pipe) = self.handler.receive(cpu) {
                             request_poll(tx_pipe);
                         }
@@ -284,11 +312,25 @@ impl<H: Handler> Core<H> {
                     // The ring already proved terminal completion. Retire
                     // the original map even when the CPU handoff fails.
                     drop(failure.received.into_buffer().into_owner());
+                    counts.rx_sync_errors += 1;
                     sync_error = Some(failure.reason);
                 }
             }
         }
-        pipe.state.lock().rx_done = Some(batch);
+        {
+            let mut state = pipe.state.lock();
+            let counters = &mut state.counters;
+            counters.rx_retired = counters.rx_retired.saturating_add(counts.rx_retired);
+            counters.rx_invalid = counters.rx_invalid.saturating_add(counts.rx_invalid);
+            counters.rx_dispatched = counters.rx_dispatched.saturating_add(counts.rx_dispatched);
+            counters.rx_sync_errors = counters
+                .rx_sync_errors
+                .saturating_add(counts.rx_sync_errors);
+            if counts.last_rx_length.is_some() {
+                counters.last_rx_length = counts.last_rx_length;
+            }
+            state.rx_done = Some(batch);
+        }
         if let Some(error) = sync_error {
             return Err(Fault::Synchronize(error));
         }
@@ -700,6 +742,7 @@ impl<H: Handler> Hif<H> {
     /// boot epoch. Drop/join occur in process context, never in callbacks.
     pub(crate) unsafe fn register(
         interrupts: &platform_irq::Armed,
+        mapping: &ce::Mapping,
         handler: H,
         input: &mut [Owners; PIPE_COUNT],
     ) -> Result<Self> {
@@ -717,7 +760,8 @@ impl<H: Handler> Hif<H> {
         let service = InterruptService::new(core.clone(), refill.reporter());
         // SAFETY: the HIF registration contract retains the assigned
         // physical IRQs and device through all callback retirement.
-        let irqs = unsafe { irq::Irqs::register(boot, lines, service) }?;
+        let direct = ce::DirectHostInterrupts::acquire(mapping, boot, interrupts.chip())?;
+        let irqs = unsafe { irq::Irqs::register(boot, lines, direct, service) }?;
         core.install(input);
         Ok(Self {
             boot,
@@ -874,6 +918,84 @@ impl<H: Handler> Hif<H> {
             return Err(ENODEV);
         }
         self.irqs.poll_all()
+    }
+
+    /// Read only the original live rings, with their software ownership
+    /// serialized against doorbells and reaping. Each pipe is sampled
+    /// independently; hardware can progress during these sequential reads.
+    /// This is deliberately not a DMA fence or a retry.
+    pub(super) fn trace_startup_timeout(&self, mapping: &ce::Mapping, table: &ce::ReadPointers) {
+        for pipe in &self.core.pipes {
+            Self::trace_pipe(pipe, mapping, table);
+        }
+    }
+
+    #[inline(never)]
+    fn trace_pipe(pipe: &Pipe, mapping: &ce::Mapping, table: &ce::ReadPointers) {
+        use ce_hw::Kind;
+        let (counters, tx, rx, tx_busy, rx_busy, samples) = {
+            let state = pipe.state.lock();
+            let tx = state.owners.tx.as_ref().map(ce::Tx::in_flight);
+            let rx = state.owners.rx.as_ref().map(ce::Rx::needed);
+            if tx.is_none() && rx.is_none() {
+                return;
+            }
+            let sample = |kind| mapping.observe_ce_ring(pipe.identity, kind, table);
+            let samples = [
+                tx.map(|_| sample(Kind::Source)),
+                rx.map(|_| sample(Kind::Destination)),
+                rx.map(|_| sample(Kind::Status)),
+            ];
+            (
+                state.counters,
+                tx,
+                rx,
+                state.tx_done.is_none(),
+                state.rx_done.is_none(),
+                samples,
+            )
+        };
+        // Format outside the raw pipe lock. Counts refer to batches whose
+        // scratch lease has returned; a busy lease can explain lag.
+        pr_info!(
+            "Wave7 CE timeout {:?}: passes={} tx_retired={} rx_retired={} rx_invalid={} rx_dispatched={} rx_sync_errors={} last_rx_length={:?} tx_in_flight={:?} rx_needed={:?} tx_busy={} rx_busy={}\n",
+            pipe.identity,
+            counters.passes,
+            counters.tx_retired,
+            counters.rx_retired,
+            counters.rx_invalid,
+            counters.rx_dispatched,
+            counters.rx_sync_errors,
+            counters.last_rx_length,
+            tx,
+            rx,
+            tx_busy,
+            rx_busy,
+        );
+        for (kind, sample) in [Kind::Source, Kind::Destination, Kind::Status]
+            .into_iter()
+            .zip(samples)
+        {
+            match sample {
+                Some(Ok((ring, coherent))) => pr_info!(
+                    "Wave7 CE timeout {:?} {:?}: base_msb={:#x} misc={:#x} hp={:#x} tp={:#x} coherent_remote={:#x}\n",
+                    pipe.identity,
+                    kind,
+                    ring.base_msb,
+                    ring.misc,
+                    ring.head,
+                    ring.tail,
+                    coherent,
+                ),
+                Some(Err(error)) => pr_info!(
+                    "Wave7 CE timeout {:?} {:?}: unavailable {:?}\n",
+                    pipe.identity,
+                    kind,
+                    error
+                ),
+                None => {}
+            }
+        }
     }
 
     /// Retire every pipe into the HIF's own fixed resource inventory.
