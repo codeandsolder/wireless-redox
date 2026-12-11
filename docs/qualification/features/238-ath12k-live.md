@@ -79,6 +79,22 @@ endpoint, preserve their raw information, and are dispatched as unsequenced
 observations. Neither contains a command cookie or peer incarnation; neither
 retires a pending command nor proves applied configuration or multicast route.
 
+## Qualification checkpoints
+
+- `7a0a06dd`: 153 focused hosted tests passed; the actual ARM64 Kbuild
+  compiled the portable crates and forced native adapter code generation.
+- `a732cdcb`: 153 focused tests and ARM64 Kbuild passed after separating
+  peer-specific retirement from other transport lanes. The 17 identified
+  peer-priority frames were at most 1792 bytes (portable transport) and
+  1344 bytes (native adapter), below the 2048-byte per-frame limit.
+- `6d4f3d4a` (includes published UL OFDMA baseline `fae7df39`):
+  172 hosted regressions passed, including all 130 CE-owner tests,
+  12 MU-EDCA tests, 2 observations, 8 mapping tests, 1 mapping integration,
+  17 station runtime tests and 2 scheduler pause tests. The new scoped CE
+  regression rejects direct retirement and mixed-command publication in
+  either order without consuming credits or ringing the doorbell.
+  The MU-EDCA AP fixture now represents its complete committed VDEV identity.
+
 ## Remaining integration and acceptance
 
 The concrete native MLO caller must join the shared TX pause and the real
