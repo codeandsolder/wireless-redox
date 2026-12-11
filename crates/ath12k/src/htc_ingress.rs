@@ -193,6 +193,13 @@ pub enum Event {
         /// Transmit pipe to poll after dispatch.
         poll_tx_pipe: u8,
     },
+    /// Original AP broadcast mapping timer observation.
+    BroadcastTtlm {
+        /// Exact original AP incarnation and decoded report.
+        report: crate::broadcast_ttlm::RoutedReport,
+        /// Transmit pipe to poll after dispatch.
+        poll_tx_pipe: u8,
+    },
     /// Original TWT event on the acknowledged physical radio.
     Twt {
         /// Boot/PDEV identity from the negotiated WMI route.
@@ -347,6 +354,10 @@ impl Event {
                 completion,
                 poll_tx_pipe,
             } => Self::from_management_tx(completion, poll_tx_pipe),
+            Inbound::BroadcastTtlm {
+                report,
+                poll_tx_pipe,
+            } => Self::broadcast_ttlm_event(report, poll_tx_pipe),
             Inbound::Twt {
                 radio,
                 payload,
@@ -372,7 +383,7 @@ impl Event {
             Inbound::Peer {
                 receipt,
                 poll_tx_pipe,
-            } => Self::peer_event(receipt, poll_tx_pipe),
+            } => Self::from_peer(receipt, poll_tx_pipe),
             Inbound::MloOffset {
                 report,
                 poll_tx_pipe,
@@ -389,6 +400,16 @@ impl Event {
             Inbound::RawHtt(payload) => Self::RawHtt(Extent::from_payload(0, payload)),
             Inbound::Control(control) => Self::from_control(control),
             Inbound::Discard => Self::Discard,
+        }
+    }
+
+    const fn broadcast_ttlm_event(
+        report: crate::broadcast_ttlm::RoutedReport,
+        poll_tx_pipe: u8,
+    ) -> Self {
+        Self::BroadcastTtlm {
+            report,
+            poll_tx_pipe,
         }
     }
 
@@ -513,7 +534,7 @@ impl Event {
         }
     }
 
-    const fn peer_event(receipt: peer::Receipt, poll_tx_pipe: Option<u8>) -> Self {
+    const fn from_peer(receipt: peer::Receipt, poll_tx_pipe: Option<u8>) -> Self {
         Self::Peer {
             receipt,
             poll_tx_pipe,
@@ -1019,6 +1040,25 @@ impl<S: core::ops::DerefMut<Target = TransportSlot>> Ingress<S> {
     ) -> Result<Option<wmi_key::Receipt>, RetirementError> {
         match self.transport.get_mut() {
             Some(transport) => transport.cancel(reservation, peers),
+            None => Err(RetirementError {
+                reason: transport::Error::ControlState,
+                reservation,
+            }),
+        }
+    }
+
+    /// Cancel an unpublished broadcast TTLM credit token, including after
+    /// admission closure, while retaining the original AP transaction owner.
+    ///
+    /// # Errors
+    /// Returns the original reservation for missing or mismatched transport.
+    pub fn cancel_broadcast_ttlm(
+        &mut self,
+        slot: &mut crate::broadcast_ttlm::Slot,
+        reservation: Reservation,
+    ) -> Result<(), RetirementError> {
+        match self.transport.get_mut() {
+            Some(transport) => transport.cancel_broadcast_ttlm(slot, reservation),
             None => Err(RetirementError {
                 reason: transport::Error::ControlState,
                 reservation,

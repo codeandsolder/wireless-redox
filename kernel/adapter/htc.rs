@@ -42,6 +42,8 @@ pub(crate) mod clock_telemetry;
 #[path = "management.rs"]
 pub(crate) mod management;
 
+#[path = "htc_broadcast_ttlm.rs"]
+pub(crate) mod broadcast_mapping;
 #[path = "htc/peer_link_priority.rs"]
 pub(crate) mod peer_link_priority;
 
@@ -2353,6 +2355,7 @@ impl<P: Protocol> service::Handler for Controller<P> {
                     | Event::Twt { poll_tx_pipe, .. }
                     | Event::PeerLinkObservation { poll_tx_pipe, .. }
                     | Event::BeaconStatus { poll_tx_pipe, .. }
+                    | Event::BroadcastTtlm { poll_tx_pipe, .. }
                     | Event::ClockSnapshot { poll_tx_pipe, .. }
                     | Event::UlOfdma { poll_tx_pipe, .. }
                     | Event::Radar { poll_tx_pipe, .. }

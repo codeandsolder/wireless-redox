@@ -1444,7 +1444,7 @@ fn radio_initialized_from_on(
     boot: BootIdentity,
     hardware_link: u16,
 ) -> Result<(Transport, Endpoint), String> {
-    radio_initialized_from_on_with_ul(transport, wmi, boot, hardware_link, false)
+    radio_initialized_with_services(transport, wmi, boot, hardware_link, false)
 }
 
 // A separate fixture, so the ordinary startup does not silently gain
@@ -1485,10 +1485,10 @@ fn radio_initialized_from_with_ul(
     wmi: Endpoint,
     manual_ul: bool,
 ) -> Result<(Transport, Endpoint), String> {
-    radio_initialized_from_on_with_ul(transport, wmi, PIPE.boot, 1, manual_ul)
+    radio_initialized_with_services(transport, wmi, PIPE.boot, 1, manual_ul)
 }
 
-fn radio_initialized_from_on_with_ul(
+fn radio_initialized_with_services(
     mut transport: Transport,
     wmi: Endpoint,
     boot: BootIdentity,
@@ -3323,6 +3323,9 @@ mod smps_control_integration;
 
 #[path = "support/beacon_owner.rs"]
 mod beacon_owner;
+
+#[path = "support/broadcast_ttlm_owner.rs"]
+mod broadcast_ttlm_owner;
 
 #[path = "support/mgmt_owner.rs"]
 mod mgmt_owner;

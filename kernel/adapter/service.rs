@@ -797,6 +797,23 @@ impl<H: Handler> Hif<H> {
         Ok(self.schedule_submission(identity, result))
     }
 
+    /// Publish an original AP mapping command under the caller's serialized
+    /// AP authority and transport, using the same concrete CE pipe owner.
+    pub(crate) fn submit_broadcast_ttlm(
+        &self,
+        identity: Identity,
+        transport: &mut Transport,
+        packet: &mut Option<ce_owner::BroadcastSend<streaming::Tx>>,
+        slot: &mut wireless_ath12k::broadcast_ttlm::Slot,
+        authority: &mut wireless_mac80211::tid_link::Authority,
+        evidence: wireless_ath12k::broadcast_ttlm::PublicationEvidence<'_, '_>,
+    ) -> Result<u32, RingError> {
+        let result = self.core.submit_inner(identity, |tx| {
+            tx.submit_broadcast_ttlm(identity, transport, packet, slot, authority, evidence)
+        })?;
+        Ok(self.schedule_submission(identity, result))
+    }
+
     /// Publish a qualified manual trigger using the original CE pipe and
     /// clock source. The transport revalidates the fresh scheduler request.
     pub(crate) fn submit_ul_ofdma(

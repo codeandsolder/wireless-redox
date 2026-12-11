@@ -75,6 +75,31 @@ mod ppe_codegen {
     static POLL: fn(&mut Runtime, &mut Service<'_>, NonZeroUsize) -> Result<Poll> = Runtime::poll;
 }
 
+// Instantiate the borrowed original AP TTLM template boundary.
+mod broadcast_ttlm_codegen {
+    use super::{
+        ap_control::TemplateBytes, ath12k_production::broadcast_ttlm as native, data_vdev,
+    };
+    use wireless_ath12k::broadcast_ttlm::{BeaconView, Error, QualifiedBeacons, Slot, Ticket};
+    use wireless_cfg80211::runtime::ap::Binding;
+    use wireless_mac80211::ap::lifecycle::{ApLink, Ticket as ApTicket};
+
+    #[used]
+    static STAGED: for<'a> fn(
+        Binding,
+        data_vdev::Binding,
+        &'a ApLink<(), TemplateBytes>,
+        ApTicket,
+    ) -> Result<BeaconView<'a>, Error> = native::staged_beacon::<()>;
+
+    #[used]
+    static QUALIFY: for<'a> fn(
+        &Slot,
+        Ticket,
+        &'a [BeaconView<'a>],
+    ) -> Result<QualifiedBeacons<'a>, Error> = Slot::qualify_beacons;
+}
+
 // Instantiate the native passive PMLO receive and allocation paths.
 mod pmlo_codegen {
     use super::{ath12k_production::pmlo_telemetry as native, streaming::CpuPacket};
@@ -1348,6 +1373,40 @@ mod startup_codegen {
         &Controller,
         wireless_ath12k::wmi_echo::Ticket,
     ) -> core::result::Result<bool, htc_ingress::Error> = Controller::echo_timeout_if_pending;
+    #[used]
+    static BROADCAST_TTLM_ARM: fn(
+        &Controller,
+        &mut wireless_ath12k::broadcast_ttlm::Slot,
+        wireless_ath12k::broadcast_ttlm::Ticket,
+        wireless_ath12k::transport::VifTarget,
+    ) -> core::result::Result<(), htc::PrepareError> = Controller::arm_broadcast_ttlm;
+    #[used]
+    static BROADCAST_TTLM_PREPARE: fn(
+        &Controller,
+        &mut wireless_ath12k::broadcast_ttlm::Slot,
+        wireless_ath12k::broadcast_ttlm::Ticket,
+        &[u8],
+        &wireless_ath12k::broadcast_ttlm::QualifiedBeacons<'_>,
+    ) -> core::result::Result<
+        htc::broadcast_mapping::Pending,
+        htc::PrepareError,
+    > = Controller::prepare_broadcast_ttlm;
+    #[used]
+    static BROADCAST_TTLM_PUBLISH: fn(
+        &Controller,
+        &super::service::Hif<Controller>,
+        &mut htc::broadcast_mapping::Pending,
+        &mut wireless_ath12k::broadcast_ttlm::Slot,
+        &mut wireless_mac80211::tid_link::Authority,
+        htc::broadcast_mapping::Cohort<'_, '_, ProbeProtocol>,
+    ) -> core::result::Result<bool, htc::PublishError> = Controller::publish_broadcast_ttlm;
+    #[used]
+    static BROADCAST_TTLM_CANCEL: fn(
+        &Controller,
+        &mut htc::broadcast_mapping::Pending,
+        &mut wireless_ath12k::broadcast_ttlm::Slot,
+    ) -> core::result::Result<(), htc::PublishError> = Controller::cancel_broadcast_ttlm;
+
     #[used]
     static BEACON_PREPARE: fn(
         &Controller,

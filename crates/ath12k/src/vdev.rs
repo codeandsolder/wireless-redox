@@ -249,6 +249,7 @@ struct Pending {
     operation: Operation,
     next: Phase,
     kind: Option<wmi_vdev::Kind>,
+    multi_link_start: Option<bool>,
     parameter: Option<Parameter>,
     start: Option<StartProfile>,
     address: Option<[u8; 6]>,
@@ -375,6 +376,7 @@ pub struct Lane {
     target: VifTarget,
     phase: Phase,
     kind: Option<wmi_vdev::Kind>,
+    multi_link_started: bool,
     serial: u64,
     tx_revision: u64,
     parameters: Parameters,
@@ -395,6 +397,7 @@ impl Lane {
             target,
             phase: Phase::Vacant,
             kind: None,
+            multi_link_started: false,
             serial: 0,
             tx_revision: 0,
             parameters: Parameters::new(),
@@ -542,6 +545,13 @@ impl Lane {
                 Command::Create(create) => Some(create.kind),
                 _ => None,
             },
+            multi_link_start: match command {
+                Command::Start(Start {
+                    kind: StartKind::Initial { multi_link, .. },
+                    ..
+                }) => Some(multi_link.is_some()),
+                _ => None,
+            },
             parameter: match command {
                 Command::SetParam(command) => Some(command.parameter),
                 _ => None,
@@ -645,6 +655,7 @@ impl Lane {
             target: self.target,
             phase: self.phase,
             kind: self.kind,
+            multi_link_started: self.multi_link_started,
             serial: self.serial,
             tx_revision: self.tx_revision,
             parameters: self.parameters,
@@ -686,6 +697,7 @@ impl Lane {
         }
         self.pending = None;
         self.started = None;
+        self.multi_link_started = false;
         self.bssid = None;
         self.timing = None;
         self.beacon = false;
@@ -734,6 +746,10 @@ impl Lane {
         self.started = match completion {
             Completion::Started(_) => pending.start,
             Completion::Stopped | Completion::Deleted | Completion::StartFailed(_) => None,
+        };
+        self.multi_link_started = match completion {
+            Completion::Started(_) => pending.multi_link_start.unwrap_or(self.multi_link_started),
+            _ => false,
         };
         self.timing = match completion {
             Completion::Started(_) => pending.timing,
@@ -1051,6 +1067,30 @@ impl Registry {
 
     pub(crate) fn timeout(&mut self, ticket: Ticket) -> Result<(), Error> {
         self.lane_mut(ticket.target)?.timeout(ticket)
+    }
+
+    pub(crate) fn broadcast_ttlm_target(
+        &self,
+        radio: Radio,
+        vdev: u8,
+    ) -> Result<(VifTarget, u64, [u8; 6], [u8; 6]), Error> {
+        let lane = self.slots[Self::index(u32::from(vdev))?]
+            .as_ref()
+            .filter(|lane| lane.target.radio == radio)
+            .ok_or(Error::WrongTarget)?;
+        if lane.kind != Some(wmi_vdev::Kind::Ap)
+            || lane.phase != Phase::Up
+            || lane.mld.is_none()
+            || !lane.multi_link_started
+        {
+            return Err(Error::WrongPhase);
+        }
+        Ok((
+            lane.target,
+            lane.tx_revision,
+            lane.mld.ok_or(Error::WrongPhase)?,
+            lane.bssid.ok_or(Error::WrongPhase)?,
+        ))
     }
 
     pub(crate) fn beacon_observation(
