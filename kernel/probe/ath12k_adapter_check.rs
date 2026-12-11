@@ -16,24 +16,39 @@ mod pmlo_codegen {
     use core::num::NonZeroU64;
     use kernel::prelude::*;
     use wireless_ath12k::{
-        diagnostic_catalog::LoadedImage, htc_ingress::Event,
+        diagnostic_catalog::LoadedImage,
+        htc_ingress::Event,
         pmlo_telemetry::collector::{Error as CaptureError, Progress},
         transport::{BootIdentity, RadioReady},
     };
     use wireless_mac80211::telemetry::{Clock, Scope, Stamp};
 
     #[used]
-    static ALLOCATE: fn(&RadioReady, &LoadedImage, Scope, Clock, NonZeroU64, usize) -> Result<native::Collector> = native::allocate;
+    static ALLOCATE: fn(
+        &RadioReady,
+        &LoadedImage,
+        Scope,
+        Clock,
+        NonZeroU64,
+        usize,
+    ) -> Result<native::Collector> = native::allocate;
 
     #[used]
-    static CAPTURE: fn(&mut native::Collector, BootIdentity, Event, &CpuPacket, Stamp)
-        -> core::result::Result<Progress, CaptureError> = native::capture;
+    static CAPTURE: fn(
+        &mut native::Collector,
+        BootIdentity,
+        Event,
+        &CpuPacket,
+        Stamp,
+    ) -> core::result::Result<Progress, CaptureError> = native::capture;
 
     #[used]
-    static POP: fn(&mut native::Collector) -> Option<wireless_mac80211::telemetry::Record> = native::Collector::pop;
+    static POP: fn(&mut native::Collector) -> Option<wireless_mac80211::telemetry::Record> =
+        native::Collector::pop;
 
     #[used]
-    static SNAPSHOT: fn(&native::Collector) -> wireless_mac80211::telemetry::Export = native::Collector::snapshot;
+    static SNAPSHOT: fn(&native::Collector) -> wireless_mac80211::telemetry::Export =
+        native::Collector::snapshot;
 }
 
 // Instantiate the optional MU-EDCA adapter against the original CE, AP
@@ -134,7 +149,6 @@ mod mu_edca_codegen {
         native::Failure::Feedback(error) => kernel::pr_err!("MU-EDCA feedback: {:?}\n", error),
         native::Failure::Ap(error) => kernel::pr_err!("MU-EDCA AP: {:?}\n", error),
     };
-
 }
 
 #[allow(dead_code, reason = "compile-only shared kernel crypto qualification")]
@@ -931,7 +945,9 @@ mod startup_codegen {
     > = Group::start_once;
     type Owner = hif_start::Owner<ProbeProtocol>;
     type Controller = htc::Controller<ProbeProtocol>;
-    type TwtDialogs = wireless_ath12k::twt_dialog::owner::Dialogs<[wireless_ath12k::twt_dialog::owner::DialogSlot; 2]>;
+    type TwtDialogs = wireless_ath12k::twt_dialog::owner::Dialogs<
+        [wireless_ath12k::twt_dialog::owner::DialogSlot; 2],
+    >;
     type TwtAuthority = wireless_mac80211::twt::Authority<[wireless_mac80211::twt::Slot; 2]>;
     #[used]
     static TWT_DIALOG_RESERVE: fn(
@@ -951,22 +967,22 @@ mod startup_codegen {
         &mut TwtDialogs,
         &mut TwtAuthority,
         &wireless_ath12k::twt_dialog::owner::Submission,
-    ) -> core::result::Result<(), wireless_ath12k::twt_dialog::Error> =
-        TwtDialogs::cancel;
+    )
+        -> core::result::Result<(), wireless_ath12k::twt_dialog::Error> = TwtDialogs::cancel;
     #[used]
     static TWT_DIALOG_TIMEOUT: fn(
         &TwtDialogs,
         &mut TwtAuthority,
         &wireless_ath12k::twt_dialog::owner::Submission,
-    ) -> core::result::Result<(), wireless_ath12k::twt_dialog::Error> =
-        TwtDialogs::timeout;
+    )
+        -> core::result::Result<(), wireless_ath12k::twt_dialog::Error> = TwtDialogs::timeout;
     #[used]
     static TWT_DIALOG_FENCE: fn(
         &mut TwtDialogs,
         &mut TwtAuthority,
         &wireless_ath12k::platform_lifecycle::DevicesDrained<'_>,
-    ) -> core::result::Result<(), wireless_ath12k::twt_dialog::Error> =
-        TwtDialogs::retire_fenced;
+    )
+        -> core::result::Result<(), wireless_ath12k::twt_dialog::Error> = TwtDialogs::retire_fenced;
     #[used]
     static PEER_PRIORITY_PREPARE: fn(
         &Controller,
@@ -991,8 +1007,7 @@ mod startup_codegen {
         &TwtDialogs,
         &TwtAuthority,
         &wireless_ath12k::twt_dialog::owner::Submission,
-    ) -> core::result::Result<htc::Pending, htc::PrepareError> =
-        Controller::prepare_twt_dialog;
+    ) -> core::result::Result<htc::Pending, htc::PrepareError> = Controller::prepare_twt_dialog;
     #[used]
     static TWT_DIALOG_PUBLISH: fn(
         &Controller,
@@ -1000,8 +1015,7 @@ mod startup_codegen {
         &mut htc::Pending,
         &mut TwtDialogs,
         &TwtAuthority,
-    ) -> core::result::Result<bool, htc::PublishError> =
-        Controller::publish_twt_dialog;
+    ) -> core::result::Result<bool, htc::PublishError> = Controller::publish_twt_dialog;
     #[used]
     static TWT_DIALOG_COMPLETE: fn(
         &Controller,
@@ -1009,25 +1023,96 @@ mod startup_codegen {
         &mut TwtAuthority,
         wireless_ath12k::twt_dialog::owner::Observation,
         wireless_mac80211::twt::Completion,
-    ) -> core::result::Result<(), htc_ingress::Error> =
-        Controller::complete_twt_dialog;
+    ) -> core::result::Result<(), htc_ingress::Error> = Controller::complete_twt_dialog;
     #[used]
     static TWT_RADIO_PREPARE: fn(
         &Controller,
         wireless_ath12k::twt_dialog::RadioCommand,
-    ) -> core::result::Result<htc::Pending, htc::PrepareError> =
-        Controller::prepare_twt_radio;
+    ) -> core::result::Result<htc::Pending, htc::PrepareError> = Controller::prepare_twt_radio;
     #[used]
     static TWT_RADIO_PHASE: fn(
         &Controller,
-    ) -> core::result::Result<wireless_ath12k::transport::TwtRadioPhase, htc_ingress::Error> =
-        Controller::twt_radio_phase;
+    ) -> core::result::Result<
+        wireless_ath12k::transport::TwtRadioPhase,
+        htc_ingress::Error,
+    > = Controller::twt_radio_phase;
     #[used]
     static TWT_RADIO_TIMEOUT: fn(
         &Controller,
         wireless_ath12k::transport::ControlTicket,
-    ) -> core::result::Result<bool, htc_ingress::Error> =
-        Controller::twt_radio_timeout;
+    ) -> core::result::Result<bool, htc_ingress::Error> = Controller::twt_radio_timeout;
+    use super::ath12k_production::wsi_load as native_wsi;
+    #[used]
+    static WSI_MEMBER: fn(
+        &hif_start::Runtime<'_, ProbeProtocol>,
+        wireless_ath12k::wsi_load::Profile,
+    ) -> core::result::Result<native_wsi::Member, native_wsi::Error> =
+        native_wsi::Member::observe::<ProbeProtocol>;
+    #[used]
+    static WSI_GROUP_NEW: fn(
+        core::num::NonZeroU64,
+        &[native_wsi::Member],
+    ) -> core::result::Result<native_wsi::Group, native_wsi::Error> = native_wsi::Group::new;
+    #[used]
+    static WSI_GROUP_OBSERVE: fn(
+        &mut native_wsi::Group,
+        core::num::NonZeroU64,
+        &[wireless_ath12k::wsi_load::Peer],
+    ) -> core::result::Result<(), native_wsi::Error> = native_wsi::Group::observe;
+    #[used]
+    static WSI_GROUP_ADVANCE: fn(
+        &mut native_wsi::Group,
+        &hif_start::Runtime<'_, ProbeProtocol>,
+    )
+        -> core::result::Result<native_wsi::Progress, native_wsi::Error> =
+        native_wsi::Group::advance::<ProbeProtocol>;
+    #[used]
+    static WSI_GROUP_BLOCK: fn(
+        &mut native_wsi::Group,
+    ) -> core::result::Result<(), native_wsi::Error> = native_wsi::Group::block;
+    #[used]
+    static WSI_GROUP_ALLOW: fn(
+        &mut native_wsi::Group,
+    ) -> core::result::Result<(), native_wsi::Error> = native_wsi::Group::allow;
+    #[used]
+    static WSI_GROUP_CLOSE: fn(&mut native_wsi::Group) = native_wsi::Group::close;
+    #[used]
+    static WSI_GROUP_SUBMITTED: fn(&native_wsi::Group) -> Option<core::num::NonZeroU64> =
+        native_wsi::Group::submitted_revision;
+    #[used]
+    static WSI_GROUP_RETIRE: fn(
+        &mut native_wsi::Group,
+        &wireless_ath12k::platform_lifecycle::DevicesDrained<'_>,
+    ) -> core::result::Result<(), native_wsi::Error> = native_wsi::Group::retire_fenced;
+    #[used]
+    static WSI_PREPARE: fn(
+        &Controller,
+        &mut wireless_ath12k::wsi_load::Owner,
+    ) -> core::result::Result<Option<htc::Pending>, htc::PrepareError> =
+        Controller::prepare_wsi_load;
+    #[used]
+    static WSI_PUBLISH: fn(
+        &Controller,
+        &super::service::Hif<Controller>,
+        &mut htc::Pending,
+        &mut wireless_ath12k::wsi_load::Owner,
+        &[wireless_ath12k::wsi_load::Peer],
+    ) -> core::result::Result<bool, htc::PublishError> = Controller::publish_wsi_load;
+    #[used]
+    static WSI_CANCEL: fn(
+        &Controller,
+        &mut htc::Pending,
+        &mut wireless_ath12k::wsi_load::Owner,
+    ) -> core::result::Result<(), htc::PublishError> = Controller::cancel_wsi_load;
+    #[used]
+    static WSI_CANCEL_UNMAPPED: fn(
+        &Controller,
+        &mut wireless_ath12k::wsi_load::Owner,
+        wireless_ath12k::transport::Reservation,
+    ) -> core::result::Result<
+        (),
+        wireless_ath12k::transport::RetirementError,
+    > = Controller::cancel_wsi_load_unmapped;
     // Force actual ARM64 code generation for all three SMPS transport
     // entry points without executing an unqualified radio operation.
     #[used]
