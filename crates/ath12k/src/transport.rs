@@ -4605,8 +4605,8 @@ impl Transport {
         })
     }
 
-    fn commit_scope(&mut self, commit: ScopedCommit) {
-        match commit {
+    fn commit_scope(&mut self, commit: &ScopedCommit) {
+        match *commit {
             ScopedCommit::PeerPriority => self.peer_priority = None,
             ScopedCommit::Smps => self.smps_prepared = None,
             ScopedCommit::Link { command, epoch } => self.commit_link_prevalidated(command, epoch),
@@ -4632,7 +4632,7 @@ impl Transport {
             state.reserved -= credits;
         }
         self.vdevs.commit_publications(publication.vdevs);
-        if let Some(commit) = publication.scoped {
+        if let Some(commit) = publication.scoped.as_ref() {
             self.commit_scope(commit);
         }
         if publication.twt_radio.is_some() {
