@@ -786,3 +786,60 @@ update transaction that closes and drains both ingress directions,
 revalidates the live peer's metadata under the route lock, and does
 not reopen forwarding itself. HIF scheduling and bilateral fence
 qualification remain separate #355/#354 integration requirements.
+
+## Station BSS AST transaction and peer-route evidence
+
+OpenWrt PR #70 merged at 899e9f431b81dde04503ffe9469f45eb3200dcc3.
+Wireless checkpoints edb7c777 and b04ab584 bind the search register to
+an exact port incarnation, original live registry link, association/TX
+revision and committed station VDEV TX configuration. A BSS address
+change, reassociation, or VDEV TX revision change invalidates the
+request even when the numeric AST and hash remain unchanged. The owner
+closes both directions, joins the route drain, and revalidates the
+original registry and VDEV under the group then transport ingress locks
+and upper route exclusion through the synchronous MMIO callback.
+Superseded requests clear the override and stay closed. Detach cancels
+pending updates and retains the original drain/restore obligation.
+Successful AST installation does not independently publish a route.
+
+Stock wifi_3_0.ko (hash above) map2 decoder at 0x56c4c/0x56c54,
+0x56ce4 and 0x56d0c..0x56d1c passes the index from byte 10 and
+16-bit hash from byte 12 to dp_rx_peer_map_handler. Map3 at
+0x56ea8/0x56edc/0x56ee8..0x56ef4 passes the index in word 3 bits
+0..15 and hash in bits 16..19. The handler retains the arguments at
+0x601c0/0x601ec and writes the BSS hash/index into VDEV offsets
+56/58 at 0x60b3c/0x60b40, then calls the SoC cache callback at
+0x60b44..0x60b5c. dp_tx_ppeds_cfg_astidx_cache_mapping (0xd4964)
+checks the internal station role at 0xd4a34..0xd4a38, takes the
+cached index/hash at 0xd4a58/0xd4a5c, packs index and low hash nibble
+at bits 20..23, or clears the word, and uses the allocated profile
+at 0xd4a74..0xd4a98. Old HTT map without metadata cannot qualify
+an AST. Internal DP role 3 is not the firmware WMI VDEV kind value.
+
+Stock qca_ol.ko SHA-256
+4e2f8a9cdd6732a01528083a1db7956be555764706551be9c8d5dd78ba00298a:
+target_if_peer_set_ppeds_default_routing at 0x646bc takes the exact
+VDEV reference (0x64720), obtains its PDEV WMI handle (0x64788),
+serializes the link MAC and routing arguments (0x647e0..0x64814),
+and dispatches at 0x64818 via the operation at 0xa39c0. In
+wifi_3_0.ko the helper at 0xc87d8 reads the peer's priority selector
+(+0x2f8), checks wlan_cfg_is_rx_flow_tag_enabled, passes service
+code 12, and uses the inverse flow-tag flag and enable=true at
+0xc8814..0xc8844. dp_peer_setup_ppeds_be at 0xcabec also enumerates
+original link peers for the MLD path. peer_ppe_ds_param_send_tlv
+at 0x16d58 allocates the 32-byte payload, encodes TLV 0x3ea/28,
+selects mode 0 (disabled), 1 (enabled without flow tag), or 2
+(enabled with flow tag), then sends WMI 0x601f at 0x16e4c. The
+sender return alone establishes command enqueue, not hardware
+route closure or a bilateral DMA fence.
+
+The native route authority must prepare/publish against the original
+peer/VDEV revision and endpoint, under the group/transport locks;
+never send a stale prepared enable after a peer or VDEV transition.
+The upper route owner must exclude policy changes and provide the
+real bridge/VLAN/FDB/controlled-port/key admission and closure. No
+new physical route authority or alternative transport owner was
+introduced in this checkpoint. The first 34-test AST suite and
+strict Clippy passed. The callback ARM64 codegen probe passed with
+maximum frames 2032 bytes (1356 adapter functions) and 1952 bytes
+(845 ath12k functions), prior to the final BSS-specific refinement.
