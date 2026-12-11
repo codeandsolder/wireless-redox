@@ -893,3 +893,47 @@ tests exercise the same portable VP owner and real transport/CE logic.
 The concrete upper RouteControl implementation and physical
 qualification still belong to the production composition and hardware
 acceptance, and no new hardware capability is advertised here.
+
+## Recovered implementation qualification (2026-12-11)
+
+The final pre-reconciliation revision b337e69582f9f9d7412c226c9e9ba4e4ac322fdc
+passes strict focused Clippy and 217 hosted regressions (12 ath12k suites).
+The five scoped route cases exercise the original CE owner, exact
+reservation, failed staging and retry, mixed/foreign submission,
+AST/closure invalidation, RF revocation, and station BSS AST
+qualification. A station search slot must have a current BSS AST for
+the same link being enabled; an installed AST for a different link
+cannot authorize the route. A VDEV configuration revision invalidates
+the prepared enable and the stale AST, but not ordinary-path shutdown.
+
+The target build uses the pinned Linux 6.18.64 production ARM64
+toolchain, with all original PPE callback paths instantiated and
+-Zemit-stack-sizes. The frame audit covers 3072 functions: 1424 adapter
+(max 2032 bytes), 895 ath12k (1952), 232 cfg80211 (1456), 452 mac80211
+(1744), 69 ieee80211 (544). No oversized frames. The original oversized
+runtime construction, retirement and route preparation paths were
+reduced structurally: eliminate redundant ring geometry from the
+backend, extract retained ownership fields in place on retirement,
+borrow the ready radio configuration, and separate peer projection
+from frame/reservation construction. The preceding f06a8d1c build
+measured 1744, 528 and 1248 bytes respectively for these paths.
+
+The actual-source shared page DMA fixture passes exact shared mapping
+window checks, mapping failure rollback, and reverse retirement
+(fixture SHA-256
+4b74478e2553e57cf7efd6d727d4044ef4382454da1574949e599de0fe084485).
+Receipts, exact revisions, stack summaries and object digests are
+retained in the campaign's wave7-ppe-20261211-0156 admission directory;
+compiled scratch is disposable.
+
+The OpenWrt provider at 338c42890510caca08b980ac8e72e3d0dbf502e8
+includes the VP, queue and backpressure resource transactions, but
+ppe_bridge_init still gives its VSIs only CPU membership and explicitly
+defers forwarding configuration to switchdev. This is a missing
+implementation, not a physical-test result. Track the real Linux
+bridge/VLAN/FDB/flow, controlled-port/key and route closure authority
+and corresponding provider implementation in #441; #421 is the
+physical acceptance of that combined direct-switch path. Neither
+issue is a prerequisite for baseline native Wi-Fi operation (#311).
+The PPE resource and command ownership implementation can be validated
+and published independently without advertising hardware offload.
