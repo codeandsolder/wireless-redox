@@ -137,6 +137,7 @@ impl htc::Protocol for Protocol {
             | Event::Key { .. }
             | Event::ManagementTx { .. }
             | Event::Twt { .. }
+            | Event::PeerLinkObservation { .. }
             | Event::UlOfdma { .. }
             | Event::BeaconStatus { .. }
             | Event::Vdev { .. }
