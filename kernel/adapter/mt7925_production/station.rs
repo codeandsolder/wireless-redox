@@ -2130,9 +2130,10 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             && retirement.transmit
             && (owner.management_tx.occupied() || owner.terminal_wait_capacity)
         {
-            // Recover must remain runnable even if the original packet
-            // has not returned. Never start another TX after expiry.
-            return !matches!(owner.native.driver_work(ticket), Ok(mlme::Work::Drain(..)));
+            // A changed retirement may revoke transmit authority without
+            // changing the work variant. Revisit the exact original ticket
+            // even while its terminal packet or capacity wait is retained.
+            return owner.native.driver_work(ticket) != Ok(effect.work);
         }
         true
     }
