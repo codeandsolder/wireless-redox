@@ -4,6 +4,10 @@
 //! Profiles are selected by the qualified firmware owner. An original report
 //! is not a packet completion, and no TLV authorizes retirement or TX credits.
 
+pub mod capture;
+pub mod local;
+pub mod wbe;
+
 use crate::transport::Radio;
 use core::num::NonZeroU64;
 use wireless_mac80211::{
@@ -21,6 +25,10 @@ pub enum Profile {
     Backports,
     /// Acer stock 006/055/067 host consumer layout; producer capture pending.
     AcerStock,
+    /// Wave7 WLAN.WBE.1.4 extended producer records observed on both radios.
+    /// The stock WBE host consumes the short prefixes; actual wire records
+    /// contain extensions and a channel frequency, not bandwidth.
+    Wave7Wbe,
 }
 
 impl Profile {
@@ -28,7 +36,7 @@ impl Profile {
     #[must_use = "correlate only within the selected PPDU number space"]
     pub const fn ppdu(self, raw: u32) -> u32 {
         match self {
-            Self::Backports => raw,
+            Self::Backports | Self::Wave7Wbe => raw,
             Self::AcerStock => raw & 0x00ff_ffff,
         }
     }
@@ -106,6 +114,55 @@ impl Tlv<'_> {
     pub const fn tag(self) -> u16 {
         (self.header & 0x0fff) as u16
     }
+
+    /// Split one original TLV from a declared payload without selecting
+    /// any typed layout or interpreting zero-length records as markers.
+    ///
+    /// # Errors
+    /// Truncated header or declared TLV value.
+    pub fn parse_prefix(bytes: &[u8]) -> Result<(Tlv<'_>, &[u8]), Error> {
+        split(bytes)
+    }
+}
+
+/// Original report envelope independent of a firmware TLV profile.
+///
+/// This is a framing observation, not proof that the TLVs are valid.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Framing<'a> {
+    /// Complete original firmware report header.
+    pub header: Header,
+    /// Entire declared payload, even when typed decoding would fail.
+    pub payload: &'a [u8],
+    /// Original bytes outside the declared payload.
+    pub trailing: &'a [u8],
+}
+
+impl<'a> Framing<'a> {
+    /// Check only the original HTT header and declared payload extent.
+    ///
+    /// # Errors
+    /// Wrong message identifier or truncated header/payload.
+    pub fn parse(bytes: &'a [u8]) -> Result<Self, Error> {
+        let (prefix, tail) = bytes.split_first_chunk::<16>().ok_or(Error::Truncated)?;
+        if prefix[0] != MESSAGE {
+            return Err(Error::Message);
+        }
+        let header = Header {
+            info: word(prefix, 0)?,
+            ppdu: word(prefix, 4)?,
+            timestamp_us: word(prefix, 8)?,
+            reserved: word(prefix, 12)?,
+        };
+        let (payload, trailing) = tail
+            .split_at_checked(usize::from(header.payload_bytes()))
+            .ok_or(Error::Truncated)?;
+        Ok(Self {
+            header,
+            payload,
+            trailing,
+        })
+    }
 }
 
 /// A structurally checked original report, including unparsed trailing bytes.
@@ -142,19 +199,11 @@ impl<'a> Report<'a> {
     /// # Errors
     /// Wrong message ID, truncated framing or undersized known records.
     pub fn parse(profile: Profile, bytes: &'a [u8]) -> Result<Self, Error> {
-        let (prefix, tail) = bytes.split_first_chunk::<16>().ok_or(Error::Truncated)?;
-        if prefix[0] != MESSAGE {
-            return Err(Error::Message);
-        }
-        let header = Header {
-            info: word(prefix, 0)?,
-            ppdu: word(prefix, 4)?,
-            timestamp_us: word(prefix, 8)?,
-            reserved: word(prefix, 12)?,
-        };
-        let (payload, trailing) = tail
-            .split_at_checked(usize::from(header.payload_bytes()))
-            .ok_or(Error::Truncated)?;
+        let Framing {
+            header,
+            payload,
+            trailing,
+        } = Framing::parse(bytes)?;
         let mut rest = payload;
         while !rest.is_empty() {
             let (tlv, next) = split(rest)?;
@@ -223,6 +272,15 @@ impl<'a> Iterator for Iter<'a> {
     }
 }
 
+/// Meaning of the upper half of the profile-specific PHY word.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PhyChannel {
+    /// Documented Backports channel width.
+    BandwidthMhz(u16),
+    /// WBE reported RF frequency; corroborated against both lab AP channels.
+    FrequencyMhz(u16),
+}
+
 /// Complete PPDU common record, not per-user airtime.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Common {
@@ -248,8 +306,10 @@ pub struct Common {
     pub start_us: u32,
     /// Firmware PHY mode code.
     pub phy_mode: u16,
-    /// Reported transmission bandwidth in MHz.
-    pub bandwidth_mhz: u16,
+    /// Profile-specific PHY channel observation.
+    pub channel: PhyChannel,
+    /// Extended WBE timing fields, absent from the short profile.
+    pub timing: Option<wbe::Timing>,
 }
 
 impl Common {
@@ -471,6 +531,8 @@ pub struct UserRate {
     pub rate: RateFlags,
     /// Raw response flags; stock interpretation is unqualified.
     pub response_rate: RateFlags,
+    /// Original WBE puncturing, extra-LTF and minimum-rate flags word.
+    pub extended_flags: Option<u32>,
 }
 
 impl UserRate {
@@ -496,16 +558,16 @@ impl UserRate {
     #[must_use = "do not infer a response from unqualified fields"]
     pub const fn response_type_valid(self) -> Option<bool> {
         match self.profile {
-            Profile::Backports => Some(self.info1 & 1 != 0),
+            Profile::Backports | Profile::Wave7Wbe => Some(self.info1 & 1 != 0),
             Profile::AcerStock => None,
         }
     }
 
-    /// Stock RU encoding selector (zero means inclusive range).
+    /// Vendor RU encoding selector (zero means inclusive range).
     #[must_use = "do not interpret indexed allocations as ranges"]
-    pub const fn stock_ru_encoding(self) -> Option<u8> {
+    pub const fn ru_encoding(self) -> Option<u8> {
         match self.profile {
-            Profile::AcerStock => Some(((self.info0 >> 12) & 15) as u8),
+            Profile::AcerStock | Profile::Wave7Wbe => Some(((self.info0 >> 12) & 15) as u8),
             Profile::Backports => None,
         }
     }
@@ -513,7 +575,7 @@ impl UserRate {
     /// Reported RU range only when the wire encoding is a range.
     #[must_use = "reject unknown or indexed RU encodings"]
     pub const fn ru_range(self) -> Option<Ru> {
-        match self.stock_ru_encoding() {
+        match self.ru_encoding() {
             None | Some(0) => Some(self.ru),
             Some(_) => None,
         }
@@ -611,6 +673,12 @@ pub enum Value {
     StockCommon(StockCommon),
     /// Stock peer metadata, independent of traffic class.
     StockUserCommon(StockUserCommon),
+    /// WBE user metadata with explicit traffic and deferred-BA fields.
+    WbeUserCommon(wbe::UserCommon),
+    /// Original WBE MLO transmit response.
+    MloResponse(wbe::MloResponse),
+    /// Original WBE MLO transmit notification.
+    MloNotification(wbe::MloNotification),
     /// Stock aggregate ACK/BA fields without an inferred association.
     StockAck(StockAck),
     /// Stock scheduler-status record observed; payload semantics unknown.
@@ -635,10 +703,11 @@ pub struct Record<'a> {
 }
 
 fn decode(profile: Profile, tlv: Tlv<'_>) -> Result<Value, Error> {
-    if profile == Profile::AcerStock {
-        return decode_stock(tlv);
+    match profile {
+        Profile::AcerStock => decode_stock(tlv),
+        Profile::Backports => decode_backports(tlv),
+        Profile::Wave7Wbe => decode_wbe(tlv),
     }
-    decode_backports(tlv)
 }
 
 fn decode_stock(tlv: Tlv<'_>) -> Result<Value, Error> {
@@ -721,6 +790,40 @@ fn decode_backports(tlv: Tlv<'_>) -> Result<Value, Error> {
     if bytes.len() != expected {
         return Ok(Value::Opaque);
     }
+    decode_prefix(Profile::Backports, tlv)
+}
+
+fn decode_wbe(tlv: Tlv<'_>) -> Result<Value, Error> {
+    // Exact original producer sizes, not a length-based profile guess.
+    // Unknown extensions remain raw, even if a legacy C consumer copies
+    // the same prefix; only the observed producer forms are interpreted.
+    let (minimum, observed) = match tlv.tag() {
+        0 => (36, 76),
+        1 => (12, 64),
+        2 => (28, 32),
+        6 => (16, 88),
+        9 => (20, 20),
+        19 | 20 => (24, 24),
+        _ => return Ok(Value::Opaque),
+    };
+    if tlv.value.len() < minimum {
+        return Err(Error::RecordLength(tlv.tag()));
+    }
+    if tlv.value.len() != observed {
+        return Ok(Value::Opaque);
+    }
+    match tlv.tag() {
+        1 => Ok(Value::WbeUserCommon(wbe::UserCommon::decode(tlv.value)?)),
+        19 => Ok(Value::MloResponse(wbe::MloResponse::decode(tlv.value)?)),
+        20 => Ok(Value::MloNotification(wbe::MloNotification::decode(
+            tlv.value,
+        )?)),
+        _ => decode_prefix(Profile::Wave7Wbe, tlv),
+    }
+}
+
+fn decode_prefix(profile: Profile, tlv: Tlv<'_>) -> Result<Value, Error> {
+    let bytes = tlv.value;
     let first = word(bytes, 0)?;
     let second = word(bytes, 4)?;
     let third = word(bytes, 8)?;
@@ -740,11 +843,19 @@ fn decode_backports(tlv: Tlv<'_>) -> Result<Value, Error> {
                 schedule_end_us: word(bytes, 24)?,
                 start_us: word(bytes, 28)?,
                 phy_mode: (phy & 0xffff) as u16,
-                bandwidth_mhz: (phy >> 16) as u16,
+                channel: match profile {
+                    Profile::Wave7Wbe => PhyChannel::FrequencyMhz((phy >> 16) as u16),
+                    _ => PhyChannel::BandwidthMhz((phy >> 16) as u16),
+                },
+                timing: if profile == Profile::Wave7Wbe {
+                    Some(wbe::Timing::decode(bytes)?)
+                } else {
+                    None
+                },
             })
         }
         2 => Value::Rate(UserRate {
-            profile: Profile::Backports,
+            profile,
             user: PeerTid {
                 peer: (first >> 16) as u16,
                 tid: (first & 255) as u8,
@@ -761,6 +872,11 @@ fn decode_backports(tlv: Tlv<'_>) -> Result<Value, Error> {
             info1: word(bytes, 16)?,
             rate: RateFlags(word(bytes, 20)?),
             response_rate: RateFlags(word(bytes, 24)?),
+            extended_flags: if profile == Profile::Wave7Wbe {
+                Some(word(bytes, 28)?)
+            } else {
+                None
+            },
         }),
         6 => Value::Completion(Completion {
             user: PeerTid {
@@ -808,6 +924,8 @@ pub struct Key {
     pub profile: Profile,
     /// Actual ingress boot and physical radio.
     pub ingress: Radio,
+    /// HTT-local PDEV selector, independently qualified from WMI identity.
+    pub wire_pdev: u8,
     /// Firmware local MAC selector.
     pub mac: u8,
     /// Profile-normalized firmware PPDU number.
@@ -821,7 +939,7 @@ impl Key {
         let header = report.header();
         self.profile == report.profile()
             && self.mac == header.mac()
-            && self.ingress.firmware_pdev == u32::from(header.pdev())
+            && self.wire_pdev == header.pdev()
             && self.ppdu == self.profile.ppdu(header.ppdu)
     }
 }
@@ -854,6 +972,8 @@ pub struct User {
     pub scope: Scope,
     /// Original stock peer metadata, if present.
     pub stock_common: Option<StockUserCommon>,
+    /// Original WBE user common observation.
+    pub wbe_common: Option<wbe::UserCommon>,
     /// Original stock ACK/BA data, with unqualified TID/PPDU association.
     pub stock_ack: Option<StockAck>,
     /// Original user rate report, if present.
@@ -924,8 +1044,9 @@ impl Snapshot<'_> {
     /// interprets retry nibbles as unique MPDUs, or apportions common FES
     /// duration across users. Missing metrics remain absent.
     ///
-    /// Stock consumer-derived evidence remains diagnostic until producer
-    /// semantics and delayed association are qualified.
+    /// Acer and Wave7 WBE evidence remains diagnostic until accounting
+    /// semantics and delayed association are qualified. The WBE capture
+    /// includes ACK/BA counts that contradict the completion status.
     ///
     /// The caller must ingest the resulting aggregate window at most once
     /// through the shared estimator under its original source identity.
@@ -937,7 +1058,7 @@ impl Snapshot<'_> {
             .users()
             .find(|candidate| candidate.wire == user.into())
             .ok_or(Error::Identity)?;
-        if self.end != End::Complete || self.key.profile == Profile::AcerStock {
+        if self.end != End::Complete || self.key.profile != Profile::Backports {
             // Stock accounting and delayed response correlation require
             // actual producer qualification, not only consumer offsets.
             return Ok(Counts::default());
@@ -1019,6 +1140,7 @@ fn find_user(slots: &mut [Slot], wire: UserKey, scope: Scope) -> Result<&mut Use
             wire,
             scope,
             stock_common: None,
+            wbe_common: None,
             stock_ack: None,
             rate: None,
             completion: None,
@@ -1043,7 +1165,7 @@ impl<'a> Assembly<'a> {
     ) -> Result<Self, Error> {
         if key.ppdu != key.profile.ppdu(key.ppdu)
             || key.mac > 3
-            || key.ingress.firmware_pdev > 3
+            || key.wire_pdev > 3
             || scope.interface.is_some()
             || scope.link.is_some()
             || scope.peer.is_some()
@@ -1126,6 +1248,11 @@ impl<'a> Assembly<'a> {
                     peer: value.peer,
                     tid: None,
                 },
+                Value::WbeUserCommon(value) => value.user.into(),
+                // MLO scheduling observations can occur multiple times with
+                // one outer ID. Keep them at the original record boundary,
+                // rather than folding them into the per-user assembly.
+                Value::MloResponse(_) | Value::MloNotification(_) => continue,
                 Value::Rate(value) => value.user.into(),
                 Value::Completion(value) => value.user.into(),
                 Value::AckBa(value) => {
@@ -1151,9 +1278,12 @@ impl<'a> Assembly<'a> {
                 Value::AckBa(value) => merge(&mut user.ack_ba, value)?,
                 Value::StockUserCommon(value) => merge(&mut user.stock_common, value)?,
                 Value::StockAck(value) => merge(&mut user.stock_ack, value)?,
+                Value::WbeUserCommon(value) => merge(&mut user.wbe_common, value)?,
                 Value::Common(_)
                 | Value::StockCommon(_)
                 | Value::SchedulerStatus
+                | Value::MloResponse(_)
+                | Value::MloNotification(_)
                 | Value::Opaque => {
                     return Err(Error::Identity);
                 }
