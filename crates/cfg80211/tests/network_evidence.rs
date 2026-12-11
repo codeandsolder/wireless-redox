@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-#[allow(
+#[expect(
     dead_code,
     reason = "shared fixture also provides unrelated BSS test scenarios"
 )]
