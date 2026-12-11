@@ -1289,18 +1289,18 @@ mod tx_monitor_codegen {
     #[used]
     static CONFIG: fn(Config) -> Result<[u8; CONFIG_BYTES], Error> = Config::encode;
     #[used]
-    static TLV: for<'a> fn(&'a [u8]) -> Result<(Tlv<'a>, &'a [u8]), Error> = Tlv::split;
+    static TLV: for<'a> fn(&'a [u8]) -> Result<(Tlv<'a>, &'a [u8]), Error> = |bytes| Tlv::split(bytes);
     #[used]
-    static DECODE: for<'a> fn(Tlv<'a>) -> Result<Record<'a>, Error> = Tlv::decode;
+    static DECODE: for<'a> fn(Tlv<'a>) -> Result<Record<'a>, Error> = |tlv| tlv.decode();
     #[used]
     static DESTINATION: fn(Destination) -> Completion = Destination::completion;
     #[used]
     static TERMINAL: fn(End<'_>) -> (Reuse, PowerPair) =
         |end| (end.reuse(), end.commanded_power());
     #[used]
-    static PROGRAMMED: fn(Phy<'_>) -> PowerPair = Phy::programmed_power;
+    static PROGRAMMED: fn(Phy<'_>) -> PowerPair = |phy| phy.programmed_power();
     #[used]
-    static GRANTED: fn(Ppdu<'_>) -> PowerPair = Ppdu::granted_power;
+    static GRANTED: fn(Ppdu<'_>) -> PowerPair = |ppdu| ppdu.granted_power();
     #[used]
     static PACKET: fn(PacketReference<'_>) -> (u64, u16, bool, bool, bool) =
         |packet| (packet.cookie(), packet.dma_bytes(), packet.continuation(),
