@@ -10,6 +10,32 @@ const __LOG_PREFIX: &[u8] = b"wireless_redox_probe\0";
 #[path = "../adapter/ce.rs"]
 mod ce;
 
+// Instantiate the native passive PMLO receive and allocation paths.
+mod pmlo_codegen {
+    use super::{ath12k_production::pmlo_telemetry as native, streaming::CpuPacket};
+    use core::num::NonZeroU64;
+    use kernel::prelude::*;
+    use wireless_ath12k::{
+        diagnostic_catalog::LoadedImage, htc_ingress::Event,
+        pmlo_telemetry::collector::{Error as CaptureError, Progress},
+        transport::{BootIdentity, RadioReady},
+    };
+    use wireless_mac80211::telemetry::{Clock, Scope, Stamp};
+
+    #[used]
+    static ALLOCATE: fn(&RadioReady, &LoadedImage, Scope, Clock, NonZeroU64, usize) -> Result<native::Collector> = native::allocate;
+
+    #[used]
+    static CAPTURE: fn(&mut native::Collector, BootIdentity, Event, &CpuPacket, Stamp)
+        -> core::result::Result<Progress, CaptureError> = native::capture;
+
+    #[used]
+    static POP: fn(&mut native::Collector) -> Option<wireless_mac80211::telemetry::Record> = native::Collector::pop;
+
+    #[used]
+    static SNAPSHOT: fn(&native::Collector) -> wireless_mac80211::telemetry::Export = native::Collector::snapshot;
+}
+
 // Instantiate the optional MU-EDCA adapter against the original CE, AP
 // lifecycle and private template storage. Never execute in the probe.
 mod mu_edca_codegen {
