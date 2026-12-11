@@ -84,7 +84,7 @@ impl tx_bank::Io for Mmio {
     }
 }
 
-pub(super) fn initialize(plan: &Plan) -> Result<Table, String> {
+pub fn initialize(plan: &Plan) -> Result<Table, String> {
     check(Table::initialize(plan, &mut Mmio::new(plan.boot())))
 }
 
