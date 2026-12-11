@@ -330,6 +330,13 @@ fn envelope(input: &str) -> Result<(&str, Receipt)> {
     Ok((start, verify(records)?))
 }
 
+fn require_profile(receipt: &Receipt, require_idle: bool) -> Result<()> {
+    if require_idle && receipt.idle_result.is_none() {
+        return Err("missing explicitly required ordinary idle experiment".into());
+    }
+    Ok(())
+}
+
 fn run(path: &Path, require_idle: bool) -> Result<()> {
     // Limit untrusted input to the collector's bound plus its envelope;
     // a missing end marker cannot turn an aborted read into success.
@@ -342,9 +349,7 @@ fn run(path: &Path, require_idle: bool) -> Result<()> {
         return Err("capture exceeds size limit".into());
     }
     let (boot, receipt) = envelope(&input)?;
-    if require_idle && receipt.idle_result.is_none() {
-        return Err("missing explicitly required ordinary idle experiment".into());
-    }
+    require_profile(&receipt, require_idle)?;
     let [Some(first), Some(second)] = receipt.members else {
         return Err("no restoration".into());
     };
@@ -378,6 +383,11 @@ fn run(path: &Path, require_idle: bool) -> Result<()> {
             "idle_outcome={} polls={polls} requests_restored=true",
             outcome.name()
         );
+        receipt
+            .idle
+            .as_ref()
+            .ok_or("missing idle evidence")?
+            .report()?;
     }
     println!("result=paired-restoration-reported-not-dma-fenced");
     Ok(())

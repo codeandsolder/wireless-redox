@@ -195,7 +195,7 @@ fn valid(words: Words) -> bool {
         && seq.interface & !0xff_ffff == 0
         && seq.error_flags() == Some(0)
         && WbmIdleStatus::decode(words.wbm, words.sequence).is_some()
-        && words.nonempty != u32::MAX
+        && !matches!(words.nonempty, u32::MAX | 0xdead_c0de)
 }
 
 fn indicated(words: Words) -> bool {
@@ -319,6 +319,30 @@ impl Trial {
         Err("unrecognized or failed ordinary idle record".into())
     }
 
+    pub(super) fn report(&self) -> Result<()> {
+        for (slot, member) in self.members.iter().enumerate() {
+            let (samples, changes) = member.counts.ok_or("missing idle counts")?;
+            let base = member.baseline.ok_or("missing idle baseline")?;
+            let last = member.last.ok_or("missing idle last sample")?;
+            let restored = member.restored.ok_or("missing idle restoration")?;
+            println!(
+                "idle_slot={slot} samples={samples} changes={changes} retained_changes={} request_before=0x{:08x} request_restored=0x{:08x} baseline_ns={}..{} restored_ns={}..{}",
+                member.transitions.len(),
+                base.sample.idle.before.request,
+                restored.sample.idle.before.request,
+                base.begin_ns,
+                base.end_ns,
+                restored.begin_ns,
+                restored.end_ns,
+            );
+            for item in &member.transitions {
+                print_words(slot, "transition", *item);
+            }
+            print_words(slot, "last-held", last);
+        }
+        Ok(())
+    }
+
     pub(super) fn check(&self, owners: [Boot; 2], after_reo: u64) -> Result<(Outcome, u32)> {
         let (outcome, polls) = self.summary.ok_or("missing idle summary")?;
         // Member zero has one extra observation during the second assertion.
@@ -330,7 +354,7 @@ impl Trial {
             || base1.begin_ns < base0.end_ns
             || first0.begin_ns < base1.end_ns
             || first1.begin_ns < first0.end_ns
-            || (polls > 0 && last1.begin_ns < last0.end_ns)
+            || (polls > 0 && (last0.begin_ns < first1.end_ns || last1.begin_ns < last0.end_ns))
             || restore0.begin_ns < last0.end_ns.max(last1.end_ns)
             || restore1.begin_ns < restore0.end_ns
             || (outcome == Outcome::Indicated
@@ -342,4 +366,21 @@ impl Trial {
         // original deadline was not printed. Do not invent a time bound.
         Ok((outcome, polls))
     }
+}
+
+fn print_words(slot: usize, kind: &str, item: Transition) {
+    let words = item.words;
+    println!(
+        "idle_slot={slot} observation={kind} time_ns={}..{} request=0x{:08x} state=0x{:08x} interface=0x{:08x} error=0x{:08x} signals=0x{:08x} nonempty=0x{:08x} wbm=0x{:08x} sequence=0x{:08x}",
+        item.begin_ns,
+        item.end_ns,
+        words.request,
+        words.state,
+        words.interface,
+        words.error,
+        words.signals,
+        words.nonempty,
+        words.wbm,
+        words.sequence,
+    );
 }

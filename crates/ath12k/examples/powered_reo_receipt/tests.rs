@@ -485,6 +485,16 @@ mod idle_receipts {
     }
 
     #[test]
+    fn idle_profile_requires_the_selected_experiment() -> Result<()> {
+        let reo = verify(&raw_capture(&messages()))?;
+        assert!(require_profile(&reo, true).is_err());
+        require_profile(&reo, false)?;
+        let trial = session(false, false)?;
+        let receipt = verify(&raw_capture(&captured(&trial)))?;
+        require_profile(&receipt, true)
+    }
+
+    #[test]
     fn actual_idle_session_correlates_positive_negative_and_truncated_history() -> Result<()> {
         for (indicated, oscillate) in [(true, false), (false, false), (false, true)] {
             let trial = session(indicated, oscillate)?;
