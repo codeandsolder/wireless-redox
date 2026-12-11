@@ -324,6 +324,8 @@ pub(crate) type ReceiveRing = ring::Ring<HardwareRing, Slots<streaming::Rx>>;
 pub(crate) trait Queues {
     /// Reject new mappings once the command epoch is closing.
     fn admit(&self) -> Result;
+    fn with_receive_boundary<R>(&mut self, publish: impl FnOnce() -> R)
+        -> Result<(wireless_mt7925::mcu_rx::Boundary, R)>;
     fn wait_tx(&mut self, ring: RingKind, deadline_ms: u64) -> Result;
     fn receive(&mut self, scratch: &mut [u8], deadline_ms: u64) -> Result<Option<Received>>;
     fn event(&mut self, event: Observation<'_>) -> Result;
@@ -352,6 +354,11 @@ impl<Q: Queues> dma_link::Platform for Platform<'_, Q> {
 
     fn reclaim(&mut self, owner: Self::Mapping) {
         drop(owner);
+    }
+
+    fn with_receive_boundary<R>(&mut self, publish: impl FnOnce() -> R)
+        -> Result<(wireless_mt7925::mcu_rx::Boundary, R)> {
+        self.queues.with_receive_boundary(publish)
     }
 
     fn now_ms(&self) -> u64 {

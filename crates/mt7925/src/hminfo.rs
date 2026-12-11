@@ -11,7 +11,7 @@
 
 use crate::{
     mcu::{self, Command, Operation, Sequence},
-    mcu_rx::{Boundary, Origin},
+    mcu_rx::Origin,
     session::{Reply, Ticket},
     tlv,
     transport::{CheckedFailure, Link, SessionTransport, Solicited},
@@ -385,8 +385,9 @@ impl<'a> Exchange<'a> {
 impl Probe {
     /// Execute a single explicitly selected laboratory diagnostic exchange.
     ///
-    /// The caller must own the original serialized command session, sample
-    /// its mailbox boundary and qualify the exact firmware/producer fence.
+    /// The caller must own the original serialized command session and
+    /// qualify the exact firmware/producer fence. The link samples its
+    /// mailbox boundary atomically at publication.
     /// No automatic retries or normal-operation polling are provided.
     /// The original matching response remains in the capture even when
     /// validation rejects it; old evidence is inaccessible after a new
@@ -398,7 +399,6 @@ impl Probe {
     pub fn exchange<'a, L: Link>(
         self,
         transport: &mut SessionTransport<'_, L>,
-        boundary: Boundary,
         capture: &'a mut Capture<'_>,
     ) -> Result<Exchange<'a>, CheckedFailure<L::Error, Error>> {
         capture.clear();
@@ -406,7 +406,6 @@ impl Probe {
             PROBE_COMMAND,
             Reply::Event(EVENT),
             &self.encode(),
-            boundary,
             move |response| {
                 capture.retain(self, response)?;
                 capture.qualified()

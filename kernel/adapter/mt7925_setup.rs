@@ -243,10 +243,7 @@ impl Context {
         }
         engine
             .command(|transport| {
-                // Both the original transaction and this admission
-                // boundary are serialized by the command owner.
-                let boundary = self.mailbox.boundary().map_err(DiagnosticFailure::Kernel)?;
-                probe.exchange(transport, boundary, output).map_err(DiagnosticFailure::Exchange)
+                probe.exchange(transport, output).map_err(DiagnosticFailure::Exchange)
             })
             .map_err(DiagnosticFailure::Kernel)?
     }

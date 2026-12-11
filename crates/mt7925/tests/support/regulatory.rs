@@ -204,7 +204,7 @@ impl Link for RegulatoryLink {
         ring: RingKind,
         header: &[u8],
         payload: &[u8],
-    ) -> Result<(), Publication<u8>> {
+    ) -> Result<wireless_mt7925::mcu_rx::Boundary, Publication<u8>> {
         assert_eq!(ring, RingKind::TxMcu);
         let cid = header[34];
         self.sent.push((cid, payload.to_vec()));
@@ -247,7 +247,7 @@ impl Link for RegulatoryLink {
                 0,
             ]);
         }
-        Ok(())
+        Ok(self.ingress.boundary())
     }
     fn now_ms(&self) -> u64 {
         0

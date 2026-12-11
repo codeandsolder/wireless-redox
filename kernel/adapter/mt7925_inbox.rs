@@ -124,6 +124,19 @@ impl Mailbox {
         Ok(state.ingress.boundary())
     }
 
+    /// Serialize the nonblocking descriptor barrier and doorbell with
+    /// admission of complete MCU frames. Never wait for firmware here.
+    fn with_receive_boundary<R>(&self, publish: impl FnOnce() -> R) -> Result<(Boundary, R)> {
+        let state = self.state.lock();
+        if state.closed {
+            return Err(EPIPE);
+        }
+        let boundary = state.ingress.boundary();
+        let result = publish();
+        drop(state);
+        Ok((boundary, result))
+    }
+
     /// May be called from an IRQ or poll worker. The original skb owners
     /// move into the queue without allocation or payload copying.
     pub(crate) fn submit(
@@ -373,6 +386,10 @@ impl<E: Events> Queues for MailboxLink<'_, E> {
         } else {
             Ok(())
         }
+    }
+
+    fn with_receive_boundary<R>(&mut self, publish: impl FnOnce() -> R) -> Result<(Boundary, R)> {
+        self.mailbox.with_receive_boundary(publish)
     }
 
     fn wait_tx(&mut self, ring: RingKind, deadline_ms: u64) -> Result {

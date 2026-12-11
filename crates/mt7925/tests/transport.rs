@@ -65,6 +65,7 @@ struct Mock {
     origins: Vec<wireless_mt7925::mcu_rx::Origin>,
     deadlines: Vec<u64>,
     publication: Option<Publication<u8>>,
+    publication_boundary: Option<wireless_mt7925::mcu_rx::Boundary>,
     script: VecDeque<Option<Publication<u8>>>,
     fault: Fault,
 }
@@ -76,12 +77,19 @@ impl Link for Mock {
         ring: RingKind,
         header: &[u8],
         payload: &[u8],
-    ) -> Result<(), Publication<u8>> {
+    ) -> Result<wireless_mt7925::mcu_rx::Boundary, Publication<u8>> {
         self.writes.push((ring, header.to_vec(), payload.to_vec()));
         self.script
             .pop_front()
             .unwrap_or_else(|| self.publication.take())
-            .map_or(Ok(()), Err)
+            .map_or_else(
+                || {
+                    Ok(self
+                        .publication_boundary
+                        .unwrap_or_else(|| self.ingress.boundary()))
+                },
+                Err,
+            )
     }
 
     fn now_ms(&self) -> u64 {
@@ -996,7 +1004,7 @@ fn diagnostic_exchange_uses_original_ticket_and_admission_not_queued_sequence() 
             .stamp(RingKind::RxData, 2)
             .map_err(|e| format!("{e:?}"))?,
     );
-    let boundary = link.ingress.boundary();
+
     link.clock = 2;
     let mut wrong_id = diagnostic(1, None);
     wrong_id.data[36] = 8;
@@ -1011,7 +1019,7 @@ fn diagnostic_exchange_uses_original_ticket_and_admission_not_queued_sequence() 
     {
         let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
         let receipt = Probe::Control
-            .exchange(&mut transport, boundary, &mut capture)
+            .exchange(&mut transport, &mut capture)
             .map_err(|e| format!("{e:?}"))?;
         assert_eq!(receipt.matched().probe(), Probe::Control);
         assert_eq!(receipt.matched().ticket().sequence().get(), 1);
@@ -1053,7 +1061,7 @@ fn diagnostic_exchange_validates_complete_selected_snapshot_and_faults_on_reject
     ];
     for (probe, data, expected) in cases {
         let mut link = Mock::default();
-        let boundary = link.ingress.boundary();
+
         let mut session = Session::new(EPOCH);
         let mut scratch = [0; 512];
         let mut output = [0xab; hminfo::RESPONSE_LEN];
@@ -1061,7 +1069,7 @@ fn diagnostic_exchange_validates_complete_selected_snapshot_and_faults_on_reject
         let frame = diagnostic(1, Some(data));
         link.queue.push_back(frame.clone());
         let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
-        let result = probe.exchange(&mut transport, boundary, &mut capture);
+        let result = probe.exchange(&mut transport, &mut capture);
         if expected {
             let receipt = result.map_err(|e| format!("{e:?}"))?;
             assert_eq!(receipt.matched().probe(), probe);
@@ -1120,6 +1128,7 @@ fn diagnostic_boundary_epoch_clock_timeout_and_malformed_envelope() -> Result<()
             }
             _ => link.ingress.boundary(),
         };
+        link.publication_boundary = Some(boundary);
         if case == 1 || case == 3 {
             let mut frame = diagnostic(1, None);
             if case == 3 {
@@ -1132,7 +1141,7 @@ fn diagnostic_boundary_epoch_clock_timeout_and_malformed_envelope() -> Result<()
         let mut capture = hminfo::Capture::new(&mut output);
         let mut session = Session::new(EPOCH);
         let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
-        let result = Probe::Control.exchange(&mut transport, boundary, &mut capture);
+        let result = Probe::Control.exchange(&mut transport, &mut capture);
         match case {
             0 | 1 => assert_eq!(
                 result,
@@ -1151,8 +1160,8 @@ fn diagnostic_boundary_epoch_clock_timeout_and_malformed_envelope() -> Result<()
             assert_eq!(capture.packet(), None);
             assert_eq!(capture.matched(), None);
         }
-        assert_eq!(transport.is_idle(), case == 0);
-        assert_eq!(link.writes.len(), usize::from(case != 0));
+        assert!(!transport.is_idle());
+        assert_eq!(link.writes.len(), 1);
     }
     Ok(())
 }
@@ -1165,7 +1174,7 @@ fn diagnostic_capture_retains_exact_rejected_extent_and_clears_previous_evidence
         transport::CheckedFailure,
     };
     let mut link = Mock::default();
-    let boundary = link.ingress.boundary();
+
     let first = diagnostic(1, None);
     let mut oversized = diagnostic(2, None);
     oversized.data.extend_from_slice(&[0x5a; 32]);
@@ -1176,7 +1185,7 @@ fn diagnostic_capture_retains_exact_rejected_extent_and_clears_previous_evidence
     let mut capture = hminfo::Capture::new(&mut storage);
     let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
     Probe::Control
-        .exchange(&mut transport, boundary, &mut capture)
+        .exchange(&mut transport, &mut capture)
         .map_err(|e| format!("{e:?}"))?;
     assert_eq!(
         capture
@@ -1190,11 +1199,11 @@ fn diagnostic_capture_retains_exact_rejected_extent_and_clears_previous_evidence
     );
     // Original admission boundary for the next command. This test has
     // exclusive producer ownership; no old response can arrive later.
-    let boundary = link.ingress.boundary();
+
     let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
     let needed = oversized.data.len();
     assert_eq!(
-        Probe::Control.exchange(&mut transport, boundary, &mut capture),
+        Probe::Control.exchange(&mut transport, &mut capture),
         Err(CheckedFailure::Rejected(hminfo::Error::CaptureCapacity {
             needed
         }))
@@ -1211,7 +1220,7 @@ fn diagnostic_capture_retains_exact_rejected_extent_and_clears_previous_evidence
     // The failed new invocation must not accidentally expose the prior
     // accepted packet as its own response.
     assert_eq!(
-        Probe::Control.exchange(&mut transport, boundary, &mut capture),
+        Probe::Control.exchange(&mut transport, &mut capture),
         Err(CheckedFailure::Transport(Error::Session(
             session::Error::RecoveryRequired
         )))
@@ -1232,12 +1241,11 @@ fn diagnostic_reused_wire_sequence_cannot_match_preexisting_reply() -> Result<()
     let mut storage = [0; hminfo::RESPONSE_LEN];
     let mut capture = hminfo::Capture::new(&mut storage);
 
-    let boundary = link.ingress.boundary();
     link.queue.push_back(diagnostic(1, None));
     let first = {
         let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
         let receipt = Probe::Control
-            .exchange(&mut transport, boundary, &mut capture)
+            .exchange(&mut transport, &mut capture)
             .map_err(|e| format!("{e:?}"))?;
         let first = receipt.matched();
         for _ in 0..14 {
@@ -1251,11 +1259,11 @@ fn diagnostic_reused_wire_sequence_cannot_match_preexisting_reply() -> Result<()
             .stamp(RingKind::RxMcu, link.clock)
             .map_err(|e| format!("{e:?}"))?,
     );
-    let boundary = link.ingress.boundary();
+
     link.queue.extend([previous, diagnostic(1, None)]);
     let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
     let second = Probe::Control
-        .exchange(&mut transport, boundary, &mut capture)
+        .exchange(&mut transport, &mut capture)
         .map_err(|e| format!("{e:?}"))?
         .matched();
     assert_eq!(first.ticket().sequence(), second.ticket().sequence());
@@ -1265,5 +1273,72 @@ fn diagnostic_reused_wire_sequence_cannot_match_preexisting_reply() -> Result<()
     capture.clear();
     assert_eq!(capture.qualified(), Err(hminfo::Error::NoCapture));
     assert_eq!(capture.packet(), None);
+    Ok(())
+}
+
+#[test]
+fn ordinary_exchange_ignores_response_admitted_before_publication() -> Result<(), String> {
+    let mut link = Mock::default();
+    let mut stale = packet(1, 0);
+    stale.data[44] = 17;
+    stale.origin = Some(
+        link.ingress
+            .stamp(RingKind::RxMcu, 0)
+            .map_err(|e| format!("{e:?}"))?,
+    );
+    let mut unsolicited = packet(0, 6);
+    unsolicited.origin = Some(
+        link.ingress
+            .stamp(RingKind::RxData, 0)
+            .map_err(|e| format!("{e:?}"))?,
+    );
+    link.queue.extend([stale, unsolicited, packet(1, 0)]);
+    let mut session = Session::new(EPOCH);
+    let mut scratch = [0; 64];
+    let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+    assert_eq!(
+        transport
+            .transact(CMD, session::Reply::Expected, &[])
+            .map_err(|e| format!("{e:?}"))?,
+        Response::Data(&[42])
+    );
+    assert!(transport.is_idle());
+    assert_eq!(link.events, [9]);
+    assert_eq!(link.deadlines, [3000; 3]);
+    Ok(())
+}
+
+#[test]
+fn sequence_echo_wait_delivers_prepublication_events_without_completing() -> Result<(), String> {
+    let mut link = Mock::default();
+    let mut stale = packet(1, 6);
+    stale.data[36] = 0x0d;
+    stale.data[44] = 17;
+    stale.origin = Some(
+        link.ingress
+            .stamp(RingKind::RxMcu, 0)
+            .map_err(|e| format!("{e:?}"))?,
+    );
+    let mut fresh = packet(1, 6);
+    fresh.data[36] = 0x0d;
+    link.queue.extend([stale, fresh]);
+    let mut session = Session::new(EPOCH);
+    let mut scratch = [0; 64];
+    let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+    let observed = transport
+        .send_and_wait_unified_mcu_event(
+            Command::Unified {
+                id: 7,
+                operation: wireless_mt7925::mcu::Operation::Set,
+            },
+            &[],
+            0x0d,
+            |event| Ok::<_, u8>(event.event().payload[0]),
+        )
+        .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(observed, 42);
+    assert!(transport.is_idle());
+    assert_eq!(link.events, [0x0d]);
+    assert_eq!(link.deadlines, [3000; 2]);
     Ok(())
 }

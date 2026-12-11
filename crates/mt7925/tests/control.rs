@@ -655,7 +655,7 @@ impl Link for Mock {
         ring: RingKind,
         header: &[u8],
         payload: &[u8],
-    ) -> Result<(), Publication<u8>> {
+    ) -> Result<wireless_mt7925::mcu_rx::Boundary, Publication<u8>> {
         assert_eq!(ring, RingKind::TxMcu);
         self.attempts.push((header[34], payload.to_vec()));
         if matches!(self.mode, ResultMode::Unpublished)
@@ -675,7 +675,7 @@ impl Link for Mock {
             matches!(self.mode, ResultMode::Rejected)
                 || matches!(self.mode, ResultMode::ContentionRejected) && header[34] == 4,
         );
-        Ok(())
+        Ok(self.ingress.boundary())
     }
     fn now_ms(&self) -> u64 {
         0
