@@ -156,3 +156,11 @@ admitted production module or publication on current main. Reconcile
 it with the current #355 composition and real complete OpenWrt
 provider ABI before qualification; do not merge the fourth-only tree.
 Receipts: Asus campaign worker-build/wr-fence-evidence-20261211-0725.
+
+Final focused production Clippy on de295bd9 passes -D warnings,
+must_use_without_reason, allow_attributes_without_reason and
+deprecated_semver. The annotation-only follow-up changes exactly
+108 attributes, with the original 38/38 hosted behavioral tests
+on the identical executable logic at 1a213b87. No lint suppression
+or change to hardware semantics. Full shared publication and
+production native link are not implied by this focused gate.
