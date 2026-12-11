@@ -448,3 +448,35 @@ fn monitor_destination_profiles_keep_full_dma_extent_and_independent_filters() -
     }
     Ok(())
 }
+
+#[test]
+fn ppdu_envelope_is_a_known_event_without_assuming_tlv_profile() -> Result<(), Error> {
+    use wireless_ath12k::ppdu_telemetry::{self, Header};
+    // A valid envelope with an undersized rate record: dispatch framing,
+    // but do not claim the typed firmware rate record has been qualified.
+    let bytes = [
+        0x1d, 0x09, 8, 0, 0x78, 0x56, 0x34, 0x12, 1, 0, 0, 0, 0, 0, 0, 0, 2, 0x40, 0, 0, 1, 2, 3,
+        4, 0xbb,
+    ];
+    let Event::Ppdu(framing) = Event::parse(&bytes)? else {
+        return Err(Error::Truncated);
+    };
+    assert_eq!(
+        framing.header,
+        Header {
+            info: 0x0008_091d,
+            ppdu: 0x1234_5678,
+            timestamp_us: 1,
+            reserved: 0,
+        }
+    );
+    assert_eq!(framing.payload, &bytes[16..24]);
+    assert_eq!(framing.trailing, &[0xbb]);
+    for cut in 1..24 {
+        assert_eq!(
+            Event::parse(&bytes[..cut]),
+            Err(Error::Ppdu(ppdu_telemetry::Error::Truncated))
+        );
+    }
+    Ok(())
+}

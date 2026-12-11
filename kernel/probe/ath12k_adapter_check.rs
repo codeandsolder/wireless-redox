@@ -10,6 +10,32 @@ const __LOG_PREFIX: &[u8] = b"wireless_redox_probe\0";
 #[path = "../adapter/ce.rs"]
 mod ce;
 
+// Instantiate the native passive PMLO receive and allocation paths.
+mod pmlo_codegen {
+    use super::{ath12k_production::pmlo_telemetry as native, streaming::CpuPacket};
+    use core::num::NonZeroU64;
+    use kernel::prelude::*;
+    use wireless_ath12k::{
+        diagnostic_catalog::LoadedImage, htc_ingress::Event,
+        pmlo_telemetry::collector::{Error as CaptureError, Progress},
+        transport::{BootIdentity, RadioReady},
+    };
+    use wireless_mac80211::telemetry::{Clock, Scope, Stamp};
+
+    #[used]
+    static ALLOCATE: fn(&RadioReady, &LoadedImage, Scope, Clock, NonZeroU64, usize) -> Result<native::Collector> = native::allocate;
+
+    #[used]
+    static CAPTURE: fn(&mut native::Collector, BootIdentity, Event, &CpuPacket, Stamp)
+        -> core::result::Result<Progress, CaptureError> = native::capture;
+
+    #[used]
+    static POP: fn(&mut native::Collector) -> Option<wireless_mac80211::telemetry::Record> = native::Collector::pop;
+
+    #[used]
+    static SNAPSHOT: fn(&native::Collector) -> wireless_mac80211::telemetry::Export = native::Collector::snapshot;
+}
+
 // Instantiate the optional MU-EDCA adapter against the original CE, AP
 // lifecycle and private template storage. Never execute in the probe.
 mod mu_edca_codegen {
@@ -1002,6 +1028,23 @@ mod startup_codegen {
         wireless_ath12k::transport::ControlTicket,
     ) -> core::result::Result<bool, htc_ingress::Error> =
         Controller::twt_radio_timeout;
+    #[used]
+    static PPDU_PREPARE: fn(
+        &Controller,
+        wireless_ath12k::transport::Radio,
+        u16,
+    ) -> core::result::Result<Option<htc::Pending>, htc::PrepareError> =
+        Controller::prepare_ppdu_stats;
+    #[used]
+    static PPDU_INSPECT_USER: fn(
+        &Controller,
+        BootIdentity,
+        &[u8],
+        wireless_ath12k::ppdu_telemetry::PeerTid,
+    ) -> core::result::Result<
+        Option<wireless_ath12k::ppdu_telemetry::local::CurrentUser>,
+        wireless_ath12k::ppdu_telemetry::local::Error,
+    > = Controller::inspect_wbe_ppdu_user;
     #[used]
     static UL_OFDMA_PREPARE: fn(
         &Controller,
