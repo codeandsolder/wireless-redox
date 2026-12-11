@@ -96,3 +96,36 @@ reject the whole diagnostic. There is no partial success result. The
 final status is paired-restoration-reported-not-dma-fenced. It
 establishes correlation of the supplied records, not independent
 hardware measurement, capture authenticity or image admission.
+
+## 2026-12-11 qualification
+
+The previous #355 source claim expired; the actual logger fix was
+implemented under #354 on separate integration branch
+integration/wave7-powered-receipt-20261211, not the leased fourth
+cold-boot image. Native code 9f306ef5 links the actual
+wireless_ath12k_powered_diagnostic.ko against the unchanged retained
+Linux 6.18.64 ABI. SHA256
+d38147529b03c6d815bf3878f1b9d1918c829369b624e3a159025f9748896ccf.
+Measured 3213 ARM64 frames (module 1474, ath12k 965, mac80211 448,
+cfg80211 253, ieee80211 73), maximum 2032/2048 bytes. Module strings
+contain the member log, not the old paired array. Modpost only warns
+about stack-audit metadata; retained kernel is compile-only with
+mod_unload vermagic, not a physically admitted powered image.
+
+Combined test checkpoint 3f7aae4e passes 16 original REO and nine
+collector/verifier tests. The original paired CacheProbe regression
+now feeds actual CacheRestore, CacheAttempt, Status and BootIdentity
+Debug records to the offline wire decoder and checks exact original
+values and the 1024-byte logging bound. Standalone tool code c5a06bd2
+passes all nine tests; const/documentation-only lint follow-up 3459ad58
+passes strict Clippy with attribute-reason policy. Actual AArch64
+musl static PIE linked from c5a06bd2, SHA256
+a0a438a31631085f330b4169a32158b4c7f9294a057334c02bbb6351ca038593.
+QEMU executes the original binary's verify command on a synthetic
+complete capture and rejects an incomplete capture without boot-end.
+This is software qualification, not an observed physical receipt.
+Historical combined integration base still needs scoped reconciliation
+and its final strict gate before physical admission.
+
+Receipts, exact commands, hashes, synthetic CLI input and output in
+Asus campaign worker-build/wr-fence-receipt-20261211-0403.
