@@ -2264,3 +2264,52 @@ The powered-idle module is qualified for a separately supervised
 development attempt, not a physical idle/fence result. #404 owns the
 retained hardware epoch and must use its appropriate one-shot loader.
 No new FIT, NAND operation, source pin or physical action was performed.
+
+### Exact MLO startup successor and complete development-profile qualification
+
+The initial powered-idle physical attempt on 7976e7bc reached both native
+radio runtime states, then failed RXDMA/REO Topology(Unpaired), before any
+REO cache restoration or idle request. See #354 physical handoff comment
+7613136499. Do not reuse the previous artifact as a corrected candidate.
+
+All three original retained-kernel build profiles now pass their actual
+Kbuild, closure and contract gates (coldboot e36b0750: 2870 frames,
+327 imports; powered-reo 5b5d23ac: 3252 frames, 335 imports;
+powered-idle 7976e7bc: 3340 frames, 335 imports). All retain 61 module
+records and 10189 linked exports, maximum frame 2032 bytes. Duplicate
+coldboot and REO binaries removed; receipts remain in admissions/
+wave7-development-{coldboot,powered-reo}-20261211-0729.
+
+Admission re-run at 8663a808 persisted the original four Kbuild ABI
+witnesses under admissions/wave7-coldboot-abi-receipt-20261211-0724.
+Module and userspace closure, original package archives and installed
+files, and root replay reports are byte-identical to the fourth FIT's
+original admission. Only the host verifier receipt location and newer
+remote-main witness differ in its input manifest.
+
+The exact corrective MLO startup candidate a0d8484920590ba78fa6ec7a0be4035e9f4087a1
+successfully links in powered-idle mode against the retained fourth RAM
+kernel. All 3380 emitted frames <=2048 B (1617 module/max2032,
+989 ath12k/max1952, 448 mac80211/max1744, 253 cfg80211/max1456,
+73 ieee80211/max544). All 335 driver imports resolved, 165 GPL-only;
+original 61-module closure and 10189 kernel exports qualified, all
+other original module records unchanged. All development contract tests
+pass. Original source, ABI, installed module and admission hashes pass.
+
+- Module SHA256 b294c59b14b0cdf3a8c56e912e826158057051bf6294c91636177f924e2fd246
+- Linked note SHA256 4581a8787b020dc9b338f6698d62b29005adda8e4b727a80a8701678c82e9d54
+- Evidence and artifact: coordinator-20261205/admissions/wave7-development-mlo-startup-20261211-0912.
+
+This is independent linked-artifact qualification of a0d84849, not a
+substitute for the #354 owner's focused MLO behavior tests or the #404
+physical one-shot admission. If the owner changes the source revision,
+rebuild from that exact revision. Current Wave7 epoch untouched.
+
+Reconciled package/tooling on main 32d64f12, all Wave7 scripts and test
+scripts pass ShellCheck after moving shared function initialization
+before fixture assignments (217f59ea). Re-ran actual provider contract
+24/24, independently rebuilt selected DTB, signed 1010-entry root replay
+(including mutated-root negatives), and ARM64 BusyBox/iw userspace test.
+All pass; logs admissions/wave7-packaging-regression-20261211-0914.
+No additional full FIT rebuild. Production release pin remains gated
+by the concrete native entry and physical DMA-fence owners.
