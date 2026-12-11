@@ -575,7 +575,8 @@ pub(crate) struct PoweredStops {
 
 impl PoweredStops {
     #[inline(never)]
-    pub(crate) fn new<P: htc::Protocol>(pair: &Pair<'_, P>) -> Result<Self> {
+    pub(crate) fn new<P: htc::Protocol>(pair: &Pair<'_, P>) -> Result<KBox<Self>> {
+        let output = KBox::new_uninit(GFP_KERNEL)?;
         let pre_off = Owner::new(pair)?;
         let wbm = KBox::new(
             wireless_ath12k::dp_hw::wbm::admission::Session::new(
@@ -583,7 +584,7 @@ impl PoweredStops {
             ),
             GFP_KERNEL,
         )?;
-        Ok(Self {
+        Ok(output.write(Self {
             parser: wireless_ath12k::dp_hw::wbm::parser::Session::new(
                 pre_off.origins.map(|origin| origin.boot),
             ),
@@ -592,7 +593,7 @@ impl PoweredStops {
             ce: pair.resources().map(fence::PoweredCe::new),
             sources: [None, None],
             wbm,
-        })
+        }))
     }
 
     /// Retain the actual host-source geometry before any firmware gate

@@ -141,7 +141,7 @@ static PRE_OFF_VERIFY: fn(&pre_off::Owner, &pre_off::Pair<'_, Protocol>) -> Resu
     pre_off::Owner::verify_after_off;
 
 #[used]
-static POWERED_STOPS: fn(&pre_off::Pair<'_, Protocol>) -> Result<pre_off::PoweredStops> =
+static POWERED_STOPS: fn(&pre_off::Pair<'_, Protocol>) -> Result<KBox<pre_off::PoweredStops>> =
     pre_off::PoweredStops::new;
 
 #[used]

@@ -90,6 +90,7 @@ impl Platform for ColdBoot {
     }
 
     #[cfg(wireless_redox_powered_diagnostic)]
+    #[inline(never)]
     fn diagnose_powered_group<P: htc::Protocol>(
         inventory: &Inventory,
         members: [Option<PoweredMember<'_, Self, P>>; MAX_DEVICES],
@@ -108,7 +109,7 @@ impl Platform for ColdBoot {
         // Retain exactly one cursor inside the original physical backend.
         // On any failure, neither the original source plans nor the cache
         // recovery cursor may be replaced or dropped.
-        owner.stops = Some(KBox::new(PoweredStops::new(&pair)?, GFP_KERNEL)?);
+        owner.stops = Some(PoweredStops::new(&pair)?);
         let receipts = owner.stops.as_mut().ok_or(EINVAL)?.probe_reo(&pair)?;
         pr_info!("Wave7 powered REO diagnostic restored original pair: {:?}\n", receipts);
         Ok(())
