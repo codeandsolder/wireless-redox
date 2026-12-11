@@ -751,5 +751,7 @@ impl MonitorFilter {
 
 /// HTT messages whose publication state belongs to the native transport.
 pub(crate) const fn owned_command(payload: &[u8]) -> bool {
-    matches!(payload.first(), Some(0 | 0xb | 0xc | 0x21 | 0x22))
+    // TX monitor selection must not bypass the independent TX DMA
+    // owner. Recovery setup/ack likewise require their original typed owner.
+    matches!(payload.first(), Some(0 | 0xb | 0xc | 0x1b | 0x21 | 0x22))
 }

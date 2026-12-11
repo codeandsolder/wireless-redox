@@ -5782,3 +5782,44 @@ fn wmi_echo_receipt_requires_real_ce_publication_and_firmware_reply() -> Result<
     assert_eq!(transport.echo_state(ticket), State::Received(receipt));
     Ok(())
 }
+
+#[test]
+fn tx_monitor_selection_requires_original_tx_monitor_dma_owner() -> Result<(), String> {
+    use wireless_ath12k::{
+        htt::{Direction, RingId, Route},
+        tx_monitor::{Config, Filter},
+    };
+    let (mut transport, _) = vdev_runtime()?;
+    let endpoint = transport
+        .service_endpoint(Service::HTT)
+        .ok_or("HTT endpoint")?;
+    let before = (transport.available(endpoint), transport.reserved(endpoint));
+    for filter in [Filter::PowerEvidence, Filter::Disabled] {
+        let wire = check(
+            Config {
+                route: Route {
+                    id: RingId::TxMonitorHostDestination,
+                    direction: Direction::HardwareToSoftware,
+                    pdev: 1,
+                },
+                buffer_bytes: NonZeroU16::new(2048).ok_or("buffer")?,
+                filter,
+            }
+            .encode(),
+        )?;
+        // A live ordinary RX/monitor runtime does not own TX-monitor DMA.
+        // Neither the complete request nor any truncated version can enter
+        // the generic command reservation path.
+        for len in 1..=wire.len() {
+            assert_eq!(
+                transport.prepare(endpoint, &wire[..len]).err(),
+                Some(transport::Error::ControlState)
+            );
+            assert_eq!(
+                (transport.available(endpoint), transport.reserved(endpoint)),
+                before
+            );
+        }
+    }
+    Ok(())
+}
