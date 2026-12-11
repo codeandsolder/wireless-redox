@@ -150,3 +150,23 @@ sccache; all 2955 compiler frames satisfy the 2048-byte limit.
 
 - wireless_ath12k.o: `e0f588020f90021ce09218e716c0366cfd74d7656a38f0d5c29163cacafede1c`
 - ath12k_adapter_check.o: `cae0c4fae33c6dc6ba8bb60041bbb31687ea85f4f45321277be192578a6ffaa0`
+
+## SMPS/PPDU reconciliation
+
+Recovered queue 254 against main 52d2ebab. Merge 5b288542 preserves the
+original WSI publication, paired cancellation and SMPS policy/peer
+publication controls, with both sets of native codegen witnesses.
+Actual ARM64 Linux 6.18.64 Kbuild passed using managed sccache:
+
+| Object | Frames | Maximum bytes |
+|---|---:|---:|
+| ath12k_adapter_check.o | 1336 | 2032 |
+| wireless_ath12k.o | 897 | 1952 |
+| wireless_mac80211.o | 452 | 1744 |
+| wireless_cfg80211.o | 232 | 1456 |
+| wireless_ieee80211.o | 69 | 544 |
+
+All 2986 frames satisfy the 2048-byte ceiling.
+
+- wireless_ath12k.o: `82c4634260e2cb16be7d6a5e5245599491e4ad7f19278ea8a26842cb90bea11b`
+- ath12k_adapter_check.o: `7e82c655020f45fd4997ac34c85a5a51484c0ba477e3dd5ae237dfb2fb1223d6`
