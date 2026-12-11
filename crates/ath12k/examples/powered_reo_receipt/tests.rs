@@ -319,3 +319,466 @@ fn snapshot_only_accepts_nonblocking_end_preserves_raw_records() -> Result<()> {
     assert!(capture::records(reader, Vec::new(), 4).is_err());
     Ok(())
 }
+
+mod idle_receipts {
+    use super::*;
+    use wireless_ath12k::{
+        ce_hw::Chip,
+        dp_hw::{
+            idle_trial::{Baseline, Io, Outcome, Progress, Sample, Session},
+            observation::BlockIdleObservation,
+        },
+        srng_hw::Space,
+        transport::BootIdentity,
+    };
+
+    // Exercise the real session and log its actual retained observations,
+    // with the stock mode-22 register values as the negative case. A
+    // hypothetical positive case tests the receipt logic, not the hardware.
+    struct Model {
+        clock: u64,
+        boots: [BootIdentity; 2],
+        requested: [bool; 2],
+        indicated: bool,
+        oscillate: bool,
+        block_delay: u64,
+    }
+
+    impl Io for Model {
+        type Error = &'static str;
+
+        fn now(&mut self) -> std::result::Result<u64, Self::Error> {
+            self.clock += 1;
+            Ok(self.clock)
+        }
+
+        fn sample(&mut self, slot: usize) -> std::result::Result<Sample, Self::Error> {
+            let held = self.requested[slot];
+            let indicated = held && self.indicated;
+            let iface = if held { 0x0063_000f } else { 0x30000 };
+            let iface = iface ^ u32::from(self.oscillate && held && self.clock.is_multiple_of(3));
+            Sample::read(self.boots[slot], |reg| {
+                if reg.space != Space::Device {
+                    return Err("wrong register space");
+                }
+                Ok(match reg.offset {
+                    0x00a3_4000 => 0x7d,
+                    0x00a4_0014 => 0x5c,
+                    0x00a4_00cc => 0x7de | u32::from(held),
+                    0x00a4_00d0 | 0x00a4_00e0 | 0x00a4_00dc | 0x00a4_200c => 0,
+                    0x00a4_00d4 => 1,
+                    0x00a4_00d8 => {
+                        if indicated {
+                            0x1f
+                        } else {
+                            0x14
+                        }
+                    }
+                    0x00a3_405c => {
+                        if indicated {
+                            0x0017_ffff
+                        } else {
+                            0x0017_4fff
+                        }
+                    }
+                    0x00a3_4070 => {
+                        if indicated {
+                            0x10
+                        } else {
+                            0
+                        }
+                    }
+                    0x00a3_804c => 3,
+                    0x00a4_2004 => {
+                        if held {
+                            0x11
+                        } else {
+                            0
+                        }
+                    }
+                    0x00a4_2008 => iface,
+                    _ => return Err("unexpected register"),
+                })
+            })
+            .map_err(|_| "invalid sample")
+        }
+
+        fn block_sample(
+            &mut self,
+            slot: usize,
+        ) -> std::result::Result<BlockIdleObservation, Self::Error> {
+            let chip = [Chip::Ipq5332, Chip::Qcn6432][slot];
+            let common = self.sample(slot)?.idle;
+            self.clock += self.block_delay;
+            let shift = if slot == 0 { 0 } else { 8 };
+            BlockIdleObservation::read(self.boots[slot], chip, |reg| {
+                Ok(match reg.offset {
+                    0x00a4_00cc => common.before.request,
+                    0x00a4_00d0 => common.before.request_override,
+                    0x00a4_00d4 => common.before.fsm,
+                    0x00a4_00e0 => common.before.response_override,
+                    0x00a4_00d8 => common.signals,
+                    0x00a3_405c => common.wbm_status,
+                    0x00a3_4070 => common.wbm_sequence,
+                    offset if offset == 0x00a3_a058 + shift => 0,
+                    offset if offset == 0x00a3_a0a0 + shift => {
+                        if slot == 0 {
+                            0x4000_0000
+                        } else {
+                            0
+                        }
+                    }
+                    offset if offset == 0x00a3_a0a4 + shift => {
+                        if slot == 0 {
+                            0
+                        } else {
+                            0x10
+                        }
+                    }
+                    offset if offset == 0x00a3_e05c + shift => 0,
+                    offset if offset == 0x00a3_e074 + shift => 0xfefe_f3ff,
+                    offset if offset == 0x00a3_e0a0 + shift => 0x71d1_e1a1,
+                    _ => return Err("unexpected block register"),
+                })
+            })
+            .map_err(|_| "invalid block sample")
+        }
+
+        fn change(
+            &mut self,
+            slot: usize,
+            original: Baseline,
+            asserted: bool,
+            deadline: u64,
+        ) -> std::result::Result<(), Self::Error> {
+            if self.now()? >= deadline || !original.matches(self.sample(slot)?, !asserted) {
+                return Err("changed original");
+            }
+            self.requested[slot] = asserted;
+            Ok(())
+        }
+    }
+
+    fn session(indicated: bool, oscillate: bool) -> Result<Session<&'static str>> {
+        session_with_delay(indicated, oscillate, 0)
+    }
+
+    fn session_with_delay(
+        indicated: bool,
+        oscillate: bool,
+        block_delay: u64,
+    ) -> Result<Session<&'static str>> {
+        let boots = [BOOT1, BOOT2].map(|text| {
+            let value = wire::Cursor(text).boot().expect("fixed fixture boot");
+            BootIdentity {
+                device: value.device,
+                generation: value.generation,
+            }
+        });
+        let mut io = Model {
+            clock: 400,
+            boots,
+            requested: [false; 2],
+            indicated,
+            oscillate,
+            block_delay,
+        };
+        let mut trial = Session::new(boots, 10_000, 10_000, 40).ok_or("trial")?;
+        for _ in 0..100 {
+            if let Progress::Finished(outcome) = trial.advance(&mut io) {
+                assert_eq!(
+                    outcome,
+                    if indicated {
+                        Outcome::Indicated
+                    } else {
+                        Outcome::NotIndicated
+                    }
+                );
+                assert_eq!(io.requested, [false; 2]);
+                return Ok(trial);
+            }
+        }
+        Err("did not terminate".into())
+    }
+
+    fn captured(trial: &Session<&'static str>) -> Vec<String> {
+        let mut out = messages();
+        out.pop();
+        out.push(idle::SELECT.into());
+        out.push(format!(
+            "Wave7 ordinary idle diagnostic: outcome={:?} polls={} max_polls={} deadline_ns={} block_cutoff={:?} failure={:?}",
+            trial.outcome(),
+            trial.polls(),
+            trial.max_polls(),
+            trial.deadline(),
+            trial.block_cutoff(),
+            trial.failure()
+        ));
+        for (member, record) in trial.members().iter().enumerate() {
+            out.push(format!(
+                "Wave7 ordinary idle member: member={member} attempted={} confirmed={} restore_attempted={} restore_failure={:?} samples={} changes={}",
+                record.attempted, record.confirmed, record.restore_attempted, record.restore_failure,
+                record.held.samples(), record.held.changes()
+            ));
+            out.push(format!(
+                "Wave7 ordinary idle baseline: member={member} sample={:?}",
+                record.baseline
+            ));
+            for transition in record.held.transitions() {
+                out.push(format!(
+                    "Wave7 ordinary idle transition: member={member} sample={transition:?}"
+                ));
+            }
+            out.push(format!(
+                "Wave7 ordinary idle last held: member={member} sample={:?}",
+                record.held.last()
+            ));
+            out.push(format!(
+                "Wave7 ordinary idle first poll: member={member} sample={:?}",
+                record.first_poll
+            ));
+            out.push(format!(
+                "Wave7 ordinary idle first blocks: member={member} sample={:?}",
+                record.blocks.first
+            ));
+            out.push(format!(
+                "Wave7 ordinary idle last blocks: member={member} sample={:?}",
+                record.blocks.last
+            ));
+            out.push(format!(
+                "Wave7 ordinary idle restored: member={member} sample={:?}",
+                record.restored
+            ));
+        }
+        out.push(DONE.into());
+        out
+    }
+
+    #[test]
+    fn idle_profile_requires_the_selected_experiment() -> Result<()> {
+        let reo = verify(&raw_capture(&messages()))?;
+        assert!(require_profile(&reo, true).is_err());
+        require_profile(&reo, false)?;
+        let trial = session(false, false)?;
+        let receipt = verify(&raw_capture(&captured(&trial)))?;
+        require_profile(&receipt, true)
+    }
+
+    #[test]
+    fn actual_idle_session_correlates_positive_negative_and_truncated_history() -> Result<()> {
+        for (indicated, oscillate) in [(true, false), (false, false), (false, true)] {
+            let trial = session(indicated, oscillate)?;
+            let records = captured(&trial);
+            if oscillate {
+                assert!(trial.members().iter().any(|m| m.held.changes() > 8));
+            }
+            for record in &records {
+                assert!(PREFIX.len() + record.len() + 1 < 1024, "{record}");
+            }
+            let receipt = verify(&raw_capture(&records))?;
+            assert_eq!(
+                receipt.idle_result,
+                Some((
+                    if indicated {
+                        idle::Outcome::Indicated
+                    } else {
+                        idle::Outcome::NotIndicated
+                    },
+                    trial.polls()
+                ))
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn block_receipt_requires_every_scheduled_read_or_exact_cutoff() -> Result<()> {
+        let trial = session(false, false)?;
+        let mut records = captured(&trial);
+        for record in &mut records {
+            if record.starts_with("Wave7 ordinary idle first blocks: member=0")
+                || record.starts_with("Wave7 ordinary idle last blocks: member=0")
+            {
+                *record =
+                    record.split_once(" sample=").ok_or("sample")?.0.to_owned() + " sample=None";
+            }
+        }
+        assert!(verify(&raw_capture(&records)).is_err());
+
+        let late = session_with_delay(false, false, 10_000)?;
+        let stop = late.block_cutoff().ok_or("cutoff")?;
+        assert_eq!((stop.poll, stop.member, stop.after_read), (1, 0, true));
+        assert!(stop.observed_ns >= late.deadline());
+        let original = captured(&late);
+        let receipt = verify(&raw_capture(&original))?;
+        assert_eq!(receipt.idle_result, Some((idle::Outcome::NotIndicated, 1)));
+        for (old, new) in [
+            ("after_read: true", "after_read: false"),
+            ("member: 0,", "member: 1,"),
+            ("poll: 1,", "poll: 2,"),
+        ] {
+            let mut records = original.clone();
+            let summary = records
+                .iter_mut()
+                .find(|line| line.starts_with("Wave7 ordinary idle diagnostic:"))
+                .ok_or("summary")?;
+            *summary = summary.replace(old, new);
+            assert!(verify(&raw_capture(&records)).is_err(), "{old}");
+        }
+        let mut records = original.clone();
+        let summary = records
+            .iter_mut()
+            .find(|line| line.starts_with("Wave7 ordinary idle diagnostic:"))
+            .ok_or("summary")?;
+        *summary = summary.replace(
+            &format!("block_cutoff={:?}", late.block_cutoff()),
+            "block_cutoff=None",
+        );
+        assert!(verify(&raw_capture(&records)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn block_receipt_binds_first_snapshot_to_actual_first_poll() -> Result<()> {
+        let trial = session(false, false)?;
+        assert!(trial.polls() > 1);
+        let original = captured(&trial);
+        let first = trial.members()[1].first_poll.ok_or("first poll")?;
+        let blocks = trial.members()[0].blocks.first.ok_or("first blocks")?;
+        assert!(blocks.begin_ns >= first.end_ns);
+        let mut records = original.clone();
+        let first_poll = records
+            .iter_mut()
+            .find(|line| line.starts_with("Wave7 ordinary idle first poll: member=1"))
+            .ok_or("first poll record")?;
+        *first_poll = first_poll.replace(
+            &format!("end_ns: {}", first.end_ns),
+            &format!("end_ns: {}", blocks.begin_ns + 1),
+        );
+        assert!(verify(&raw_capture(&records)).is_err());
+
+        let mut records = original;
+        let first_poll = records
+            .iter_mut()
+            .find(|line| line.starts_with("Wave7 ordinary idle first poll: member=0"))
+            .ok_or("first poll record")?;
+        *first_poll = first_poll
+            .split_once(" sample=")
+            .ok_or("sample")?
+            .0
+            .to_owned()
+            + " sample=None";
+        assert!(verify(&raw_capture(&records)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn block_receipt_checks_actual_chip_status_and_positive_outcome() -> Result<()> {
+        let trial = session(true, false)?;
+        let original = captured(&trial);
+        for (old, new) in [
+            ("chip: Ipq5332", "chip: Qcn6432"),
+            ("tqm_control: 0", "tqm_control: 4"),
+            ("reo_idle: 0", "reo_idle: 8"),
+            ("signals: 31", "signals: 63"),
+            ("request: 2015", "request: 2014"),
+        ] {
+            let mut records = original.clone();
+            let record = records
+                .iter_mut()
+                .find(|line| line.starts_with("Wave7 ordinary idle first blocks: member=0"))
+                .ok_or("first blocks")?;
+            assert!(record.contains(old));
+            *record = record.replace(old, new);
+            assert!(verify(&raw_capture(&records)).is_err(), "{old}");
+        }
+        let mut records = original;
+        let summary = records
+            .iter_mut()
+            .find(|line| line.starts_with("Wave7 ordinary idle diagnostic:"))
+            .ok_or("summary")?;
+        *summary = summary.replace("Some(Indicated)", "Some(NotIndicated)");
+        assert!(verify(&raw_capture(&records)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_missing_duplicate_foreign_and_contradictory_idle_records() -> Result<()> {
+        let trial = session(true, false)?;
+        let original = captured(&trial);
+        for index in 10..original.len() {
+            let mut records = original.clone();
+            records.remove(index);
+            assert!(verify(&raw_capture(&records)).is_err(), "missing {index}");
+            let mut records = original.clone();
+            records.insert(index, original[index].clone());
+            assert!(verify(&raw_capture(&records)).is_err(), "duplicate {index}");
+        }
+        for (prefix, old, new) in [
+            ("Wave7 ordinary idle baseline: member=0", BOOT1, BOOT2),
+            (
+                "Wave7 ordinary idle member: member=0",
+                "confirmed=true",
+                "confirmed=false",
+            ),
+            (
+                "Wave7 ordinary idle member: member=1",
+                "samples=2",
+                "samples=3",
+            ),
+            (
+                "Wave7 ordinary idle last held: member=1",
+                "signals: 31",
+                "signals: 20",
+            ),
+            (
+                "Wave7 ordinary idle restored: member=0",
+                "request: 2014",
+                "request: 2015",
+            ),
+            (
+                "Wave7 ordinary idle restored: member=1",
+                "wbm_after: 125",
+                "wbm_after: 124",
+            ),
+            (
+                "Wave7 ordinary idle transition: member=0",
+                "error: 0",
+                "error: 1",
+            ),
+        ] {
+            let mut records = original.clone();
+            let index = records
+                .iter()
+                .position(|r| r.starts_with(prefix))
+                .ok_or("record")?;
+            assert!(records[index].contains(old), "{prefix}: {old}");
+            records[index] = records[index].replace(old, new);
+            assert!(
+                verify(&raw_capture(&records)).is_err(),
+                "{prefix} {old} -> {new}"
+            );
+        }
+        let mut records = original.clone();
+        let index = records
+            .iter()
+            .position(|r| r.starts_with("Wave7 ordinary idle restored: member=0"))
+            .ok_or("record")?;
+        records.insert(
+            index,
+            "Wave7 ordinary idle rejected: member=0 sample=foreign".into(),
+        );
+        assert!(verify(&raw_capture(&records)).is_err());
+        let index = original
+            .iter()
+            .position(|r| r.starts_with("Wave7 ordinary idle baseline: member=0"))
+            .ok_or("record")?;
+        let seq = 2 * index + 101;
+        let raw = raw_capture(&original).replace(
+            &format!("6,{seq},{index},-;"),
+            &format!("14,{seq},{index},-;"),
+        );
+        assert!(verify(&raw).is_err());
+        Ok(())
+    }
+}

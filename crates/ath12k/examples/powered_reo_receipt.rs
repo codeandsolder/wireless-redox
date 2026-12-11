@@ -11,6 +11,8 @@ use std::{
 
 #[path = "powered_reo_receipt/capture.rs"]
 mod capture;
+#[path = "powered_reo_receipt/idle.rs"]
+mod idle;
 #[cfg(test)]
 #[path = "powered_reo_receipt/tests.rs"]
 mod tests;
@@ -34,6 +36,7 @@ enum Phase {
     Selected,
     Parked,
     Restored,
+    Idle,
     Done,
 }
 
@@ -46,6 +49,8 @@ struct Receipt {
     first_sequence: Option<u64>,
     sequence: Option<u64>,
     last_time: Option<u64>,
+    idle: Option<idle::Trial>,
+    idle_result: Option<(idle::Outcome, u32)>,
 }
 
 impl Receipt {
@@ -155,7 +160,32 @@ impl Receipt {
             match message {
                 SELECT => self.transition(Phase::Bind, Phase::Selected),
                 PARK => self.transition(Phase::Selected, Phase::Parked),
+                idle::SELECT => {
+                    self.transition(Phase::Restored, Phase::Idle)?;
+                    self.idle = Some(idle::Trial::default());
+                    Ok(())
+                }
+                DONE if self.phase == Phase::Idle => {
+                    let [Some(a), Some(b)] = self.bindings else {
+                        return Err("missing original idle pair".into());
+                    };
+                    let trial = self.idle.as_ref().ok_or("missing idle trial")?;
+                    self.idle_result = Some(trial.check(
+                        [a.boot, b.boot],
+                        self.last_time.ok_or("missing REO observations")?,
+                    )?);
+                    self.transition(Phase::Idle, Phase::Done)
+                }
                 DONE => self.transition(Phase::Restored, Phase::Done),
+                _ if idle::belongs(message) => {
+                    if self.phase != Phase::Idle {
+                        return Err("idle evidence outside selected trial".into());
+                    }
+                    self.idle
+                        .as_mut()
+                        .ok_or("missing idle trial")?
+                        .record(message)
+                }
                 _ if message.contains("failed")
                     || message.contains("incomplete")
                     || message.contains(" fault")
@@ -223,7 +253,8 @@ impl Receipt {
             let evidence = body.starts_with(BIND)
                 || body.starts_with(STATUS)
                 || body.starts_with(MEMBER)
-                || matches!(body, SELECT | DONE);
+                || matches!(body, SELECT | DONE)
+                || idle::evidence(body);
             if (evidence && level != 6)
                 || (body == PARK && level != 3)
                 || (level <= 3 && body != PARK)
@@ -299,7 +330,14 @@ fn envelope(input: &str) -> Result<(&str, Receipt)> {
     Ok((start, verify(records)?))
 }
 
-fn run(path: &Path) -> Result<()> {
+fn require_profile(receipt: &Receipt, require_idle: bool) -> Result<()> {
+    if require_idle && receipt.idle_result.is_none() {
+        return Err("missing explicitly required ordinary idle experiment".into());
+    }
+    Ok(())
+}
+
+fn run(path: &Path, require_idle: bool) -> Result<()> {
     // Limit untrusted input to the collector's bound plus its envelope;
     // a missing end marker cannot turn an aborted read into success.
     let mut file = File::open(path)
@@ -311,6 +349,7 @@ fn run(path: &Path) -> Result<()> {
         return Err("capture exceeds size limit".into());
     }
     let (boot, receipt) = envelope(&input)?;
+    require_profile(&receipt, require_idle)?;
     let [Some(first), Some(second)] = receipt.members else {
         return Err("no restoration".into());
     };
@@ -339,18 +378,33 @@ fn run(path: &Path) -> Result<()> {
             member.block
         );
     }
+    if let Some((outcome, polls)) = receipt.idle_result {
+        println!(
+            "idle_outcome={} polls={polls} requests_restored=true",
+            outcome.name()
+        );
+        receipt
+            .idle
+            .as_ref()
+            .ok_or("missing idle evidence")?
+            .report()?;
+    }
     println!("result=paired-restoration-reported-not-dma-fenced");
     Ok(())
 }
 
 fn main() -> Result<()> {
     let mut args = env::args_os().skip(1);
-    let usage = "usage: powered_reo_receipt capture | verify CAPTURE_FILE";
+    let usage =
+        "usage: powered_reo_receipt capture | verify CAPTURE_FILE | verify-idle CAPTURE_FILE";
     match (args.next(), args.next(), args.next()) {
         (Some(command), None, None) if command == "capture" => {
             capture::snapshot(io::stdout().lock())
         }
-        (Some(command), Some(path), None) if command == "verify" => run(Path::new(&path)),
+        (Some(command), Some(path), None) if command == "verify" => run(Path::new(&path), false),
+        (Some(command), Some(path), None) if command == "verify-idle" => {
+            run(Path::new(&path), true)
+        }
         _ => Err(usage.into()),
     }
 }

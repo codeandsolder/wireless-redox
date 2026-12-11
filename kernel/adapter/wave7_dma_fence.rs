@@ -525,6 +525,13 @@ mod linux {
                 .with(|armed| armed.fixed_mapping()?.observe_umac_idle_trial())
         }
 
+        fn block_sample(&mut self, member: usize) -> Result<dp_hw::observation::BlockIdleObservation> {
+            self.0
+                .get(member)
+                .ok_or(EINVAL)?
+                .with(|armed| armed.fixed_mapping()?.observe_umac_block_idle())
+        }
+
         fn change(
             &mut self,
             member: usize,
