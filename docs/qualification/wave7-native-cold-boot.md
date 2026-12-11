@@ -899,3 +899,34 @@ NAND, zero bad blocks and uncorrectable ECC, five corrected bits.
 Original SSH trust was restored and the hold and lease cleared.
 Use separate adequately bounded stage/arm/cleanup calls, rather than a
 combined transport budget that can expire during full readback.
+
+### Third corrected diagnostic FIT: actual read-only readiness (2026-12-11)
+
+Exact independently admitted diagnostic FIT SHA256
+`c92e5d8ae68261ce8e7e6b472facc423d62e19440ea74d3b7242121c037c3817`
+(OpenWrt 45d60d4cca354a781f4c04d7852121358d1ee74d, wireless
+ d51cc1e632dbdbd959db7b70e1e461ca3a94d11b). All four final linked artifact
+hashes match the #272 handoff. Fresh observation pins and exact NAND plan:
+17,367,040 bytes, CRC32 aa5a1165, 133 eraseblocks, expected full staged
+partition SHA256
+`f917a8c5b2ef805b46d73af85347878e62732b56525f961c86edeffb64f1148a`.
+
+New explicit read-only preflight (0401c193) passed both shell self-tests,
+including original stage/arm/cleanup fixtures, early completion rejection,
+foreign boot rejection and staged-partition rejection, and ShellCheck
+with source following. Actual leased board readback passed on original
+stock boot bc721f2a-fe3c-4afa-a074-4ab57ecacc0c. Complete original raw
+boot environment SHA256
+`72d3b3741cfc1b6fa9615f2806840a196acf108046cb202187b68ff862ec9641`,
+complete erased acerdata SHA256
+`258d5a30be59639a2a3bf46ce538ede57d1c6b781ce62daed789ceda91384da6`.
+Zero bad blocks, zero uncorrectable ECC errors, corrected_bits=5.
+Exact stock identity and bootloader capture, original erase tool, new
+plan and preflight evidence seals all verified. Durable evidence:
+`/home/jan/build/wireless-redox/quality/coordinator-20261205/admissions/wave7-coldboot-physical-preflight-20261211-0209`.
+
+No flash or environment mutation, hold creation, reboot or module
+insertion occurred. Lease released. The next physical trial requires an
+available operator for both cold transitions and an active #404 recovery
+hold; repeat fresh stage admission under that lease. This preflight is
+not a native startup or traffic acceptance receipt.
