@@ -268,6 +268,7 @@ fn shared_close_retains_original_host_dispatch_until_real_join() -> Result<(), E
     assert!(!owner.pending());
     owner.join(receipt)?;
     assert_eq!(owner.close_target()?, Some(original));
+    assert_eq!(owner.install(original), Err(Error::Dispatch));
 
     // Reusing the route after a new activation cannot let an old join
     // close the replacement, even after the replacement itself closes.

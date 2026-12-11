@@ -102,13 +102,18 @@ impl<R: Copy + Eq> AssociationOwner<R> {
     /// Publish the exact private host activation after all shared checks.
     ///
     /// # Errors
-    /// Foreign endpoint or an active/unjoined previous activation.
+    /// Foreign endpoint, stale serial or an active/unjoined previous activation.
     pub fn install(&mut self, activation: Activation<R>) -> Result<(), Error> {
         if activation.endpoint != self.endpoint {
             return Err(Error::Dispatch);
         }
         if self.active().is_some() || self.pending() {
             return Err(Error::Busy);
+        }
+        if let Admission::Joined(previous) = self.admission
+            && activation.serial <= previous.serial
+        {
+            return Err(Error::Dispatch);
         }
         self.admission = Admission::Active(activation);
         Ok(())

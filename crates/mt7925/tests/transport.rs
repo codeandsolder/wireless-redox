@@ -996,7 +996,7 @@ fn diagnostic_exchange_uses_original_ticket_and_admission_not_queued_sequence() 
             .stamp(RingKind::RxData, 2)
             .map_err(|e| format!("{e:?}"))?,
     );
-    let boundary = link.ingress.boundary();
+    let boundary = link.ingress.as_ref().boundary();
     link.clock = 2;
     let mut wrong_id = diagnostic(1, None);
     wrong_id.data[36] = 8;
@@ -1053,7 +1053,7 @@ fn diagnostic_exchange_validates_complete_selected_snapshot_and_faults_on_reject
     ];
     for (probe, data, expected) in cases {
         let mut link = Mock::default();
-        let boundary = link.ingress.boundary();
+        let boundary = link.ingress.as_ref().boundary();
         let mut session = Session::new(EPOCH);
         let mut scratch = [0; 512];
         let mut output = [0xab; hminfo::RESPONSE_LEN];
@@ -1116,9 +1116,9 @@ fn diagnostic_boundary_epoch_clock_timeout_and_malformed_envelope() -> Result<()
                         .map_err(|e| format!("{e:?}"))?,
                 );
                 link.queue.push_back(old);
-                link.ingress.boundary()
+                link.ingress.as_ref().boundary()
             }
-            _ => link.ingress.boundary(),
+            _ => link.ingress.as_ref().boundary(),
         };
         if case == 1 || case == 3 {
             let mut frame = diagnostic(1, None);
@@ -1165,7 +1165,7 @@ fn diagnostic_capture_retains_exact_rejected_extent_and_clears_previous_evidence
         transport::CheckedFailure,
     };
     let mut link = Mock::default();
-    let boundary = link.ingress.boundary();
+    let boundary = link.ingress.as_ref().boundary();
     let first = diagnostic(1, None);
     let mut oversized = diagnostic(2, None);
     oversized.data.extend_from_slice(&[0x5a; 32]);
@@ -1190,7 +1190,7 @@ fn diagnostic_capture_retains_exact_rejected_extent_and_clears_previous_evidence
     );
     // Original admission boundary for the next command. This test has
     // exclusive producer ownership; no old response can arrive later.
-    let boundary = link.ingress.boundary();
+    let boundary = link.ingress.as_ref().boundary();
     let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
     let needed = oversized.data.len();
     assert_eq!(
@@ -1232,7 +1232,7 @@ fn diagnostic_reused_wire_sequence_cannot_match_preexisting_reply() -> Result<()
     let mut storage = [0; hminfo::RESPONSE_LEN];
     let mut capture = hminfo::Capture::new(&mut storage);
 
-    let boundary = link.ingress.boundary();
+    let boundary = link.ingress.as_ref().boundary();
     link.queue.push_back(diagnostic(1, None));
     let first = {
         let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
@@ -1251,7 +1251,7 @@ fn diagnostic_reused_wire_sequence_cannot_match_preexisting_reply() -> Result<()
             .stamp(RingKind::RxMcu, link.clock)
             .map_err(|e| format!("{e:?}"))?,
     );
-    let boundary = link.ingress.boundary();
+    let boundary = link.ingress.as_ref().boundary();
     link.queue.extend([previous, diagnostic(1, None)]);
     let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
     let second = Probe::Control
