@@ -129,7 +129,7 @@ impl Transport {
         ticket: ControlTicket,
         submit: impl FnOnce(&mut Self, &mut Registry<'_>) -> R,
     ) -> Result<R, Error> {
-        if self.ppe_route_armed.is_some() {
+        if self.exclusive_command_active() || self.twt_armed.is_some() {
             return Err(Error::InvalidReservation);
         }
         let prepared = self

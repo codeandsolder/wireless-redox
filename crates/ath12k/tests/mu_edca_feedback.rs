@@ -454,6 +454,8 @@ fn snapshot(binding: Binding) -> Snapshot {
         },
         kind: Some(Kind::Ap),
         address: [2, 1, 2, 3, 4, 5],
+        mld: None,
+        bssid: Some([2, 1, 2, 3, 4, 5]),
         parameters: wireless_ath12k::vdev::Parameters::default(),
         awaiting: None,
     }

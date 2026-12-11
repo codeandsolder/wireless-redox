@@ -25,6 +25,8 @@ use wireless_mac80211::{
     twt::{Authority as TwtAuthority, Completion as TwtCompletion, Slot as TwtSlot},
 };
 
+mod peer_link_priority;
+
 /// Identity supplied by the owning device lifecycle. Each device identifier
 /// must be unique among live devices; generations must never be reused
 /// while tokens from an older generation still exist.
@@ -67,6 +69,10 @@ pub enum Error {
     Peer(peer::Error),
     /// Original PPE port/peer route authorization was rejected.
     PpeRoute(crate::ppe_direct_switch::Error),
+    /// Per-peer link policy admission or publication failed.
+    PeerLinkPriority(crate::peer_link_priority::Error),
+    /// Peer mapping observation has an invalid wire schema.
+    PeerLinkObservation(crate::peer_link_priority::observation::Error),
     /// Spatial-reuse publication or authorization was rejected.
     SpatialReuse(sr_control::Error),
     /// Original SMPS control authorization or ownership was rejected.
@@ -604,6 +610,7 @@ pub(crate) struct Publication {
     credits: [u32; htc::ENDPOINT_COUNT as usize],
     command: Option<ValidatedCommand>,
     ppe_route: bool,
+    peer_priority: bool,
     key: Option<wmi_key::Ticket>,
     echo: Option<wmi_echo::Ticket>,
     vdevs: vdev::Publications,
@@ -630,6 +637,7 @@ enum Purpose {
     },
     Peer(peer::Ticket),
     PpeRoute(ControlTicket),
+    PeerLinkPriority(ControlTicket),
     UlOfdma(NonZeroU64),
     TwtRadio(ControlTicket),
     TwtDialog(ControlTicket),
@@ -728,6 +736,12 @@ pub struct RetirementError {
     pub reason: Error,
     /// Original reservation returned intact to its owner.
     pub reservation: Reservation,
+}
+
+struct ValidatedRetirement {
+    command: Option<Command>,
+    key: Option<wmi_key::Ticket>,
+    vdev: Option<vdev::Validated>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -831,6 +845,15 @@ pub enum Inbound<'a> {
         /// in the independently recovered Wave7 result grammar.
         observation: Option<twt_owner::Observation>,
         /// Transmit pipe to poll after dispatch.
+        poll_tx_pipe: u8,
+    },
+    /// Unsequenced peer mapping telemetry, never a command receipt.
+    PeerLinkObservation {
+        /// Exact original acknowledged WMI radio.
+        radio: Radio,
+        /// Raw event identity, without inferred peer or VDEV generation.
+        record: crate::peer_link_priority::observation::Record,
+        /// Transmit pipe to poll after delivery.
         poll_tx_pipe: u8,
     },
     /// Unsequenced beacon transmission observation, not a lifecycle receipt.
@@ -1049,6 +1072,8 @@ pub struct Transport {
     ppe_route_prepared: Option<ppe_route::Prepared>,
     ppe_route_armed: Option<ControlTicket>,
     twt_prepared: Option<TwtPrepared>,
+    peer_priority: Option<peer_link_priority::Pending>,
+    peer_priority_armed: Option<ControlTicket>,
     twt_armed: Option<ControlTicket>,
     twt_published: Option<twt_owner::Published>,
     twt_epoch: Option<NonZeroU64>,
@@ -1117,6 +1142,8 @@ impl TransportSlot {
             ppe_route_prepared: None,
             ppe_route_armed: None,
             twt_prepared: None,
+            peer_priority: None,
+            peer_priority_armed: None,
             twt_armed: None,
             twt_published: None,
             twt_epoch: None,
@@ -3040,7 +3067,10 @@ impl Transport {
         S: AsRef<[twt_owner::DialogSlot]> + AsMut<[twt_owner::DialogSlot]>,
         A: AsRef<[TwtSlot]> + AsMut<[TwtSlot]>,
     {
-        if self.twt_armed.is_some() || self.twt_published.is_some() {
+        if self.twt_armed.is_some()
+            || self.twt_published.is_some()
+            || self.exclusive_command_active()
+        {
             return Err(Error::InvalidReservation);
         }
         let pending = self
@@ -3307,7 +3337,7 @@ impl Transport {
         peers: Option<&mut peer::Registry<'_>>,
         submit: impl FnOnce(&mut Self, Option<&mut peer::Registry<'_>>) -> R,
     ) -> Result<R, Error> {
-        if self.smps_armed.is_some() {
+        if self.exclusive_command_active() || self.twt_armed.is_some() {
             return Err(Error::InvalidReservation);
         }
         let pending = self
@@ -3682,7 +3712,7 @@ impl Transport {
                 return Err(Error::InvalidReservation);
             }
             self.check_smps_prepared(pending, peers)?;
-        } else if self.smps_armed.is_some() {
+        } else if self.exclusive_command_active() || self.twt_armed.is_some() {
             return Err(Error::InvalidReservation);
         }
         Ok(())
@@ -3709,6 +3739,10 @@ impl Transport {
             Purpose::PpeRoute(ticket) => self
                 .validate_ppe_route(ticket, peers, publish)
                 .map(|()| None),
+            Purpose::PeerLinkPriority(ticket) => {
+                self.validate_peer_priority(ticket, peers, publish)?;
+                Ok(None)
+            }
             Purpose::UlOfdma(generation) => self
                 .ul_ofdma
                 .check_armed(generation)
@@ -3718,22 +3752,9 @@ impl Transport {
                 self.echo.validate(ticket).map_err(Error::Echo)?;
                 Ok(None)
             }
-            Purpose::TwtDialog(ticket) => {
-                let pending = self
-                    .twt_prepared
-                    .filter(|p| p.ticket == ticket)
-                    .ok_or(Error::InvalidReservation)?;
-                if publish {
-                    if self.twt_armed != Some(ticket) {
-                        return Err(Error::InvalidReservation);
-                    }
-                    self.check_twt_submission(
-                        &pending.submission,
-                        peers.ok_or(Error::PeerRegistryRequired)?,
-                    )?;
-                }
-                Ok(None)
-            }
+            Purpose::TwtDialog(ticket) => self
+                .validate_twt_dialog_reservation(ticket, peers, publish)
+                .map(|()| None),
             Purpose::TwtRadio(ticket) => {
                 if !self.twt_radio.reserved(ticket) {
                     return Err(Error::InvalidReservation);
@@ -3781,21 +3802,52 @@ impl Transport {
                 delete: true,
                 ..
             } if publish => Self::check_peer_drain(peers, ticket.target()).map(|()| None),
-            Purpose::Peer(ticket) => {
-                let peers = peers.ok_or(Error::PeerRegistryRequired)?;
-                if publish {
-                    if self.key_peer.is_some_and(|peer| peer.link == ticket.link()) {
-                        return Err(wmi_key::Error::Busy.into());
-                    }
-                    self.check_peer_vif(peers.target(ticket.link())?.vif)?;
-                    peers.validate_publication(ticket)?;
-                } else {
-                    peers.validate_unpublished(ticket)?;
-                }
-                Ok(None)
-            }
+            Purpose::Peer(ticket) => self
+                .validate_peer_reservation(ticket, peers, publish)
+                .map(|()| None),
             _ => Ok(None),
         }
+    }
+
+    fn validate_twt_dialog_reservation(
+        &self,
+        ticket: ControlTicket,
+        peers: Option<&peer::Registry<'_>>,
+        publish: bool,
+    ) -> Result<(), Error> {
+        let pending = self
+            .twt_prepared
+            .filter(|p| p.ticket == ticket)
+            .ok_or(Error::InvalidReservation)?;
+        if publish {
+            if self.twt_armed != Some(ticket) {
+                return Err(Error::InvalidReservation);
+            }
+            self.check_twt_submission(
+                &pending.submission,
+                peers.ok_or(Error::PeerRegistryRequired)?,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn validate_peer_reservation(
+        &self,
+        ticket: peer::Ticket,
+        peers: Option<&peer::Registry<'_>>,
+        publish: bool,
+    ) -> Result<(), Error> {
+        let peers = peers.ok_or(Error::PeerRegistryRequired)?;
+        if publish {
+            if self.key_peer.is_some_and(|peer| peer.link == ticket.link()) {
+                return Err(wmi_key::Error::Busy.into());
+            }
+            self.check_peer_vif(peers.target(ticket.link())?.vif)?;
+            peers.validate_publication(ticket)?;
+        } else {
+            peers.validate_unpublished(ticket)?;
+        }
+        Ok(())
     }
 
     /// Fault this boot on an exact published VDEV response timeout. Old or
@@ -4131,6 +4183,7 @@ impl Transport {
                 | Purpose::Vdev { .. }
                 | Purpose::Peer(_)
                 | Purpose::PpeRoute(_)
+                | Purpose::PeerLinkPriority(_)
                 | Purpose::UlOfdma(_)
                 | Purpose::TwtRadio(_)
                 | Purpose::TwtDialog(_)
@@ -4217,6 +4270,9 @@ impl Transport {
     ) -> Result<Option<Command>, Error> {
         match (retirement, self.lane, reservation.purpose) {
             (Retirement::Published, _, Purpose::PpeRoute(_)) => Err(Error::InvalidReservation),
+            (Retirement::Published, _, Purpose::PeerLinkPriority(_)) => {
+                Err(Error::InvalidReservation)
+            }
             (Retirement::Published, _, _) => self.check_publication(reservation),
             (Retirement::Cancelled, Lane::Prepared(command), Purpose::Startup(ticket))
                 if command.ticket == ticket =>
@@ -4242,6 +4298,7 @@ impl Transport {
                 | Purpose::Vdev { .. }
                 | Purpose::Peer(_)
                 | Purpose::PpeRoute(_)
+                | Purpose::PeerLinkPriority(_)
                 | Purpose::UlOfdma(_)
                 | Purpose::TwtRadio(_)
                 | Purpose::TwtDialog(_)
@@ -4252,76 +4309,59 @@ impl Transport {
         }
     }
 
+    // Validate every original dependency and credit before changing any
+    // owner. Direct cancellation/publication returns the original token
+    // on failure, just as the batch CE validation path does.
+    fn exclusive_command_active(&self) -> bool {
+        self.ppe_route_armed.is_some()
+            || self.peer_priority_armed.is_some()
+            || self.smps_armed.is_some()
+    }
+
+    fn validate_retirement(
+        &self,
+        reservation: &Reservation,
+        retirement: Retirement,
+        peers: Option<&peer::Registry<'_>>,
+    ) -> Result<ValidatedRetirement, Error> {
+        if reservation.boot != self.boot {
+            return Err(Error::WrongBoot);
+        }
+        if self.exclusive_command_active() {
+            return Err(Error::InvalidReservation);
+        }
+        let publish = retirement == Retirement::Published;
+        let command = self.retirement_command(reservation, retirement)?;
+        let key = self.validate_dependencies(reservation, peers, publish)?;
+        let vdev = if let Purpose::Vdev { ticket, .. } = reservation.purpose {
+            Some(self.vdevs.validate(ticket, publish)?)
+        } else {
+            None
+        };
+        let state = self.state(reservation.header.endpoint);
+        if state.binding.is_none() || reservation.credits > state.reserved {
+            return Err(Error::InvalidReservation);
+        }
+        Ok(ValidatedRetirement { command, key, vdev })
+    }
+
     fn retire(
         &mut self,
         reservation: Reservation,
         retirement: Retirement,
         peers: Option<&mut peer::Registry<'_>>,
     ) -> Result<Option<wmi_key::Receipt>, RetirementError> {
-        if reservation.boot != self.boot {
-            return Err(RetirementError {
-                reason: Error::WrongBoot,
-                reservation,
-            });
-        }
-        let command = self.retirement_command(&reservation, retirement);
-        let command = match command {
-            Ok(command) => command,
-            Err(reason) => {
-                return Err(RetirementError {
-                    reason,
-                    reservation,
-                });
-            }
-        };
-        let key = match self.validate_dependencies(
-            &reservation,
-            peers.as_deref(),
-            retirement == Retirement::Published,
-        ) {
-            Ok(key) => key,
-            Err(reason) => {
-                return Err(RetirementError {
-                    reason,
-                    reservation,
-                });
-            }
-        };
-        let vdev = match reservation.purpose {
-            Purpose::Vdev { ticket, .. } => match self
-                .vdevs
-                .validate(ticket, retirement == Retirement::Published)
-            {
-                Ok(validated) => Some(validated),
-                Err(error) => {
+        let ValidatedRetirement { command, key, vdev } =
+            match self.validate_retirement(&reservation, retirement, peers.as_deref()) {
+                Ok(validated) => validated,
+                Err(reason) => {
                     return Err(RetirementError {
-                        reason: error.into(),
+                        reason,
                         reservation,
                     });
                 }
-            },
-            Purpose::Service
-            | Purpose::Echo(_)
-            | Purpose::Startup(_)
-            | Purpose::Monitor(_)
-            | Purpose::Scan(_)
-            | Purpose::Key(_)
-            | Purpose::Management(_)
-            | Purpose::Peer(_)
-            | Purpose::PpeRoute(_)
-            | Purpose::UlOfdma(_)
-            | Purpose::TwtRadio(_)
-            | Purpose::TwtDialog(_)
-            | Purpose::SpatialReuse { .. }
-            | Purpose::Smps(_) => None,
-        };
+            };
         let state = self.state_mut(reservation.header.endpoint);
-        if state.binding.is_none() || reservation.credits > state.reserved {
-            return Err(RetirementError {
-                reason: Error::InvalidReservation,
-                reservation,
-            });
-        }
         state.reserved -= reservation.credits;
         if retirement == Retirement::Cancelled {
             state.available += reservation.credits;
@@ -4343,6 +4383,9 @@ impl Transport {
             {
                 self.invalidate_capture();
             }
+        }
+        if matches!(reservation.purpose, Purpose::PeerLinkPriority(_)) {
+            self.peer_priority = None;
         }
         if let Purpose::Echo(ticket) = reservation.purpose {
             self.echo
@@ -4410,6 +4453,32 @@ impl Transport {
         }
     }
 
+    fn validate_exclusive_command(
+        &self,
+        reservation: &Reservation,
+        publication: &mut Publication,
+    ) -> Result<(), Error> {
+        if let Some(ticket) = self.smps_armed
+            && (reservation.purpose != Purpose::Smps(ticket) || publication.smps.is_some())
+        {
+            return Err(Error::InvalidReservation);
+        }
+        if let Some(ticket) = self.ppe_route_armed {
+            if reservation.purpose != Purpose::PpeRoute(ticket) || publication.ppe_route {
+                return Err(Error::InvalidReservation);
+            }
+            publication.ppe_route = true;
+        }
+        if let Some(ticket) = self.peer_priority_armed {
+            if reservation.purpose != Purpose::PeerLinkPriority(ticket) || publication.peer_priority
+            {
+                return Err(Error::InvalidReservation);
+            }
+            publication.peer_priority = true;
+        }
+        Ok(())
+    }
+
     pub(crate) fn validate_ce_publication(
         &self,
         boot: BootIdentity,
@@ -4422,20 +4491,10 @@ impl Transport {
         if self.boot != boot || reservation.boot != boot {
             return Err(Error::WrongBoot);
         }
-        if let Some(ticket) = self.smps_armed
-            && (reservation.purpose != Purpose::Smps(ticket) || publication.smps.is_some())
-        {
-            return Err(Error::InvalidReservation);
-        }
+        self.validate_exclusive_command(reservation, publication)?;
         let command = self.check_publication(reservation)?;
         if command.is_some() && publication.command.is_some() {
             return Err(Error::InvalidReservation);
-        }
-        if let Some(ticket) = self.ppe_route_armed {
-            if reservation.purpose != Purpose::PpeRoute(ticket) || publication.ppe_route {
-                return Err(Error::InvalidReservation);
-            }
-            publication.ppe_route = true;
         }
         let endpoint = reservation.header.endpoint;
         let state = self.state(endpoint);
@@ -4509,6 +4568,9 @@ impl Transport {
         if publication.ppe_route {
             self.ppe_route_prepared = None;
         }
+        if publication.peer_priority {
+            self.peer_priority = None;
+        }
         for (state, credits) in self.endpoints.iter_mut().zip(publication.credits) {
             state.reserved -= credits;
         }
@@ -4554,8 +4616,7 @@ impl Transport {
         reservation: Reservation,
         peers: Option<&mut peer::Registry<'_>>,
     ) -> Result<(), RetirementError> {
-        if self.ppe_route_armed.is_some()
-            || self.smps_armed.is_some()
+        if self.exclusive_command_active()
             || reservation.management_identity().is_some()
             || reservation.ul_ofdma_generation().is_some()
             || matches!(
@@ -4692,6 +4753,9 @@ impl Transport {
                     }
                     id if twt_dialog::is_event(id) => {
                         return self.accept_twt(endpoint, binding, frame);
+                    }
+                    id if crate::peer_link_priority::observation::is_event(id) => {
+                        return self.accept_peer_link_observation(endpoint, binding, frame);
                     }
                     wmi::MessageId::BEACON_TX_STATUS => {
                         return self.accept_beacon_status(endpoint, binding, frame);
@@ -5058,6 +5122,26 @@ impl Transport {
             radio,
             payload: frame.payload,
             observation,
+            poll_tx_pipe: binding.tx_pipe,
+        })
+    }
+
+    fn accept_peer_link_observation<'a>(
+        &mut self,
+        endpoint: Endpoint,
+        binding: Binding,
+        frame: htc::Frame<'a>,
+    ) -> Result<Inbound<'a>, Error> {
+        self.apply_credits(frame.trailer)?;
+        let ready = self.radio_ready.ok_or(Error::RadioNotReady)?;
+        if endpoint != ready.plan().endpoint() {
+            return Err(Error::InvalidService);
+        }
+        let record = crate::peer_link_priority::observation::Record::parse(frame.payload)
+            .map_err(Error::PeerLinkObservation)?;
+        Ok(Inbound::PeerLinkObservation {
+            radio: ready.radio(),
+            record,
             poll_tx_pipe: binding.tx_pipe,
         })
     }

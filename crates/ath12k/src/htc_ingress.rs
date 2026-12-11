@@ -178,6 +178,15 @@ pub enum Event {
         /// Transmit pipe to poll after dispatch.
         poll_tx_pipe: u8,
     },
+    /// Unsequenced peer mapping observation on the original boot.
+    PeerLinkObservation {
+        /// Physical radio owning the WMI receive stream.
+        radio: transport::Radio,
+        /// Decoded raw observation, not a command receipt.
+        record: crate::peer_link_priority::observation::Record,
+        /// Transmit pipe to poll after dispatch.
+        poll_tx_pipe: u8,
+    },
     /// Unsequenced AP beacon transmission observation.
     BeaconStatus {
         /// Original AP incarnation and raw status.
@@ -252,11 +261,7 @@ impl Event {
                 notice,
                 payload,
                 poll_tx_pipe,
-            } => Self::Regulatory {
-                notice,
-                payload: Self::htc_payload_extent(payload),
-                poll_tx_pipe,
-            },
+            } => Self::regulatory_event(notice, payload, poll_tx_pipe),
             Inbound::Echo {
                 receipt,
                 poll_tx_pipe,
@@ -302,12 +307,12 @@ impl Event {
                 payload,
                 observation,
                 poll_tx_pipe,
-            } => Self::Twt {
+            } => Self::twt_event(radio, payload, observation, poll_tx_pipe),
+            Inbound::PeerLinkObservation {
                 radio,
-                payload: Self::htc_payload_extent(payload),
-                observation,
+                record,
                 poll_tx_pipe,
-            },
+            } => Self::peer_link_event(radio, record, poll_tx_pipe),
             Inbound::BeaconStatus {
                 observation,
                 poll_tx_pipe,
@@ -350,6 +355,44 @@ impl Event {
             endpoint,
             service,
             payload: Self::htc_payload_extent(payload),
+            poll_tx_pipe,
+        }
+    }
+
+    const fn regulatory_event(
+        notice: wmi_regulatory::Notice,
+        payload: &[u8],
+        poll_tx_pipe: u8,
+    ) -> Self {
+        Self::Regulatory {
+            notice,
+            payload: Self::htc_payload_extent(payload),
+            poll_tx_pipe,
+        }
+    }
+
+    const fn twt_event(
+        radio: transport::Radio,
+        payload: &[u8],
+        observation: Option<crate::twt_dialog::owner::Observation>,
+        poll_tx_pipe: u8,
+    ) -> Self {
+        Self::Twt {
+            radio,
+            payload: Self::htc_payload_extent(payload),
+            observation,
+            poll_tx_pipe,
+        }
+    }
+
+    const fn peer_link_event(
+        radio: transport::Radio,
+        record: crate::peer_link_priority::observation::Record,
+        poll_tx_pipe: u8,
+    ) -> Self {
+        Self::PeerLinkObservation {
+            radio,
+            record,
             poll_tx_pipe,
         }
     }
