@@ -318,3 +318,142 @@ fn tx_monitor_fault_blocks_publication_but_preserves_cancellation() -> Result<()
     assert_eq!(transport.control_phase(), ControlPhase::Faulted);
     Ok(())
 }
+
+fn capture_publications() -> Result<(TxMonitorPublication, TxMonitorPublication), String> {
+    let (mut transport, _) = vdev_runtime_unprogrammed()?;
+    let rings = inventory(&transport)?;
+    check(transport.begin_tx_monitor(&rings.workers.ready().ok_or("owner")?))?;
+    while let Some(frame) = check(transport.prepare_tx_monitor_setup())? {
+        check(transport.published(frame.into_reservation(), None))?;
+    }
+    let disabled = transport
+        .tx_monitor_progress()
+        .and_then(|progress| progress.publication)
+        .ok_or("disabled")?;
+    let frame =
+        check(transport.prepare_tx_monitor_filter(Filter::PowerEvidence))?.ok_or("enable")?;
+    check(transport.published(frame.into_reservation(), None))?;
+    let enabled = transport
+        .tx_monitor_progress()
+        .and_then(|progress| progress.publication)
+        .ok_or("enabled")?;
+    Ok((disabled, enabled))
+}
+
+#[test]
+fn diagnostic_capture_preserves_complete_original_raw_and_loss_records() -> Result<(), String> {
+    use wireless_ath12k::tx_monitor::{
+        Destination,
+        status::{DIAGNOSTIC_SEED, Observation, Raw, capture},
+    };
+    let (disabled, enabled) = capture_publications()?;
+    let mut raw = [DIAGNOSTIC_SEED; wireless_ath12k::tx_monitor::owner::BUFFER_BYTES as usize];
+    raw[17] = 0xff;
+    raw[1795] = 0x7d;
+    let descriptor = Destination::new([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 31, 0, 2, 0]);
+    let observation = Observation::Raw(check(Raw::new(descriptor, &raw))?);
+    let loss = Destination::new([5, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 0, 0, 8, 0]);
+    let mut bytes = vec![0x42; capture::RECORD_BYTES + capture::HEADER_BYTES];
+    for (boot, publication) in [(STALE.boot, enabled), (PIPE.boot, disabled)] {
+        assert_eq!(
+            capture::write(&mut bytes, boot, publication, 100, 0, observation),
+            Err(capture::Error::Publication)
+        );
+        assert!(bytes.iter().all(|byte| *byte == 0x42));
+    }
+    assert_eq!(
+        capture::write(
+            &mut bytes[..capture::RECORD_BYTES - 1],
+            PIPE.boot,
+            enabled,
+            100,
+            0,
+            observation
+        ),
+        Err(capture::Error::Extent)
+    );
+    assert!(bytes.iter().all(|byte| *byte == 0x42));
+    assert_eq!(
+        capture::write(
+            &mut bytes,
+            PIPE.boot,
+            enabled,
+            100,
+            0,
+            Observation::Loss(descriptor)
+        ),
+        Err(capture::Error::Observation)
+    );
+    assert!(bytes.iter().all(|byte| *byte == 0x42));
+    let length = check(capture::write(
+        &mut bytes,
+        PIPE.boot,
+        enabled,
+        100,
+        0,
+        observation,
+    ))?;
+    assert_eq!(length, capture::RECORD_BYTES);
+    let encoded_loss = check(capture::write(
+        &mut bytes[length..],
+        PIPE.boot,
+        enabled,
+        123,
+        1,
+        Observation::Loss(loss),
+    ))?;
+    assert_eq!(encoded_loss, capture::HEADER_BYTES);
+    let (record, rest) = check(capture::Record::split(&bytes))?;
+    assert_eq!(record.stamp.boot, PIPE.boot);
+    assert_eq!(record.stamp.publication.get(), enabled.ticket.sequence());
+    assert_eq!(record.stamp.host_ns, 100);
+    assert_eq!(record.stamp.index, 0);
+    assert!(
+        matches!(record.observation, Observation::Raw(view) if view.descriptor() == descriptor && view.bytes() == &raw)
+    );
+    let (record, rest) = check(capture::Record::split(rest))?;
+    assert!(matches!(record.observation, Observation::Loss(d) if d == loss));
+    assert_eq!(record.stamp.index, 1);
+    assert_eq!(record.stamp.host_ns, 123);
+    assert_eq!(rest, []);
+    audit_capture_sequence(&mut bytes, length)?;
+    for end in 0..length {
+        assert_eq!(
+            capture::Record::split(&bytes[..end]).err(),
+            Some(capture::Error::Extent)
+        );
+    }
+    for (offset, value) in [(0, 0), (44, 1), (48 + 14, 8)] {
+        let saved = bytes[offset];
+        bytes[offset] = value;
+        assert_eq!(
+            capture::Record::split(&bytes).err(),
+            Some(capture::Error::Header)
+        );
+        bytes[offset] = saved;
+    }
+    Ok(())
+}
+
+fn audit_capture_sequence(bytes: &mut [u8], first_length: usize) -> Result<(), String> {
+    use wireless_ath12k::tx_monitor::status::capture::{Error, Stream};
+    assert_eq!(
+        Stream::new(bytes)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("{error:?}"))?
+            .len(),
+        2
+    );
+    // Each independent record still parses, but the complete capture must
+    // reject a changed device, boot, publication, timestamp or index.
+    for (offset, value) in [(8, 2), (16, 2), (24, 0x7f), (32, 99), (40, 2)] {
+        let saved = bytes[first_length + offset];
+        bytes[first_length + offset] = value;
+        let mut records = Stream::new(bytes);
+        assert!(records.next().is_some_and(|record| record.is_ok()));
+        assert_eq!(records.next().and_then(Result::err), Some(Error::Sequence));
+        assert!(records.next().is_none());
+        bytes[first_length + offset] = saved;
+    }
+    Ok(())
+}

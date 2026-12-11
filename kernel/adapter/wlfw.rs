@@ -601,6 +601,8 @@ pub(crate) struct Registration<C: Control> {
     resources: platform_resources::Owner,
     memory: firmware_memory::Group,
     group: wlfw_group::Group,
+    #[cfg(CONFIG_DEBUG_FS)]
+    tx_monitor: Option<hif_start::tx_monitor::debugfs::Files<C::Protocol>>,
 }
 
 struct GroupWake<C: Control>(Arc<Worker<C>>);
@@ -672,6 +674,14 @@ impl<C: Control> Registration<C> {
             }),
             GFP_KERNEL,
         )?;
+        #[cfg(CONFIG_DEBUG_FS)]
+        let tx_monitor = match hif_start::tx_monitor::debugfs::Files::new(&hif) {
+            Ok(files) => Some(files),
+            Err(error) => {
+                kernel::pr_warn!("TX monitor debugfs unavailable for {:?}: {error:?}\n", boot);
+                None
+            }
+        };
         let wake: Arc<dyn wlfw_group::Kick> = Arc::new(GroupWake(worker.clone()), GFP_KERNEL)?;
         group.attach(boot, wake.clone())?;
         if let Err(error) = hif.attach_wake(wake) {
@@ -684,6 +694,8 @@ impl<C: Control> Registration<C> {
             resources,
             memory,
             group,
+            #[cfg(CONFIG_DEBUG_FS)]
+            tx_monitor,
         })
     }
 
@@ -740,6 +752,10 @@ impl<C: Control> Callbacks<C::Protocol> for Registration<C> {
     }
 
     fn close(&self) {
+        #[cfg(CONFIG_DEBUG_FS)]
+        if let Some(files) = &self.tx_monitor {
+            files.close();
+        }
         // Do not hold the spin gate while waiting for the worker mutex or
         // detaching the socket callback. No new work can queue after close.
         *self.worker.closed.lock() = true;

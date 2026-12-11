@@ -163,6 +163,7 @@ pub(crate) struct PreparedDatapath {
     link_slots: [Option<LinkSlots>; dp_idle::MAX_BANKS],
     lookup: PreparedSet<{ reo_lookup::TABLES }>,
     lookup_entries: LookupEntries,
+    regions: KVec<DmaRegion>,
 }
 
 impl PreparedDatapath {
@@ -190,7 +191,7 @@ impl PreparedDatapath {
         for (slot, count) in link_slots.iter_mut().zip(layout.link_counts) {
             *slot = Some(LinkSlots::allocate(count)?);
         }
-        let result = Self {
+        let mut result = Self {
             init,
             umac,
             lmac,
@@ -199,15 +200,16 @@ impl PreparedDatapath {
             link_slots,
             lookup,
             lookup_entries,
+            regions: KVec::new(),
         };
-        result.validate(read.table.storage.region)?;
+        result.regions = result.validate(read.table.storage.region)?;
         Ok(result)
     }
 
     // One small scratch inventory in process context, rather than nested
     // iterator state and repeated copies of all allocation iterators.
     #[inline(never)]
-    fn validate(&self, read: DmaRegion) -> Result {
+    fn validate(&self, read: DmaRegion) -> Result<KVec<DmaRegion>> {
         let count = dp_hw::RING_COUNT
             + dp_lmac::RING_COUNT
             + 1
@@ -245,7 +247,7 @@ impl PreparedDatapath {
         {
             return Err(EINVAL);
         }
-        Ok(())
+        Ok(regions)
     }
     /// The platform retains the returned inventory through partial setup
     /// failures. Moving individual slots into workers transfers ownership,
@@ -261,6 +263,7 @@ impl PreparedDatapath {
         self.umac.arm_into(&mut target.umac);
         self.lmac.arm_into(&mut target.lmac);
         target.write = Some(self.write.arm());
+        target.regions = self.regions;
         self.idle.arm_into(&mut idle.allocations);
         idle.slots = self.link_slots;
         self.lookup.arm_into(&mut lookup.allocations);
@@ -284,6 +287,7 @@ pub(crate) struct DatapathStorage {
     write: Option<Armed>,
     idle: Option<KBox<IdleStorage>>,
     lookup: Option<KBox<LookupStorage>>,
+    regions: KVec<DmaRegion>,
     phase: DatapathPhase,
 }
 
@@ -357,6 +361,7 @@ impl DatapathStorage {
                 write: None,
                 idle: Some(idle),
                 lookup: Some(lookup),
+                regions: KVec::new(),
                 phase: DatapathPhase::Prepared,
             }),
             GFP_KERNEL,
@@ -461,6 +466,12 @@ impl DatapathStorage {
             ),
         );
         Ok(())
+    }
+
+    /// Original fixed DMA extents remain available after their owners move
+    /// into the live workers. This is metadata only, not a second owner.
+    pub(super) fn allocation_regions(&self) -> &[DmaRegion] {
+        self.regions.as_slice()
     }
 
     pub(crate) fn umac_slot(&mut self, role: dp_hw::Role) -> Result<&mut Option<Armed>> {
