@@ -445,3 +445,72 @@ owners: split the original startup State construction so preparation
 remains below the limit for the combined concrete module. Aggregate
 stack gate is not passed. The added targeted CE fence regression passed
 with all three early/stale receipt assertions.
+
+## 2026-12-11 serial recovery and ordering evidence
+
+Recovered rejected job 246 (conflicts with the integrated UL-OFDMA and
+PMLO changes), rather than bypassing serial publication. At 67d329e0 the
+original sealed Delivery, group observation and transport ingress are
+combined with UL-OFDMA correlation inside the same peer/transport borrow.
+Calibration fixtures retain their group owner, and probe RX does not
+sample the unrelated UL clock. After #259 landed, 7b7f7b22 retained its
+PPDU raw/HTC payload extents, typed event and poll disposition in that
+same ingress owner. 220 integrated hosted tests passed (135 CE owner,
+4 calibration, 7 dynamic link, 8 dynamic-link integration, 6 PMLO,
+13 PPDU wire, 11 PPDU integration, 11 TWT, 10 UL-OFDMA, 8 shared link
+reconfiguration and 7 probe rewrite). Strict Clippy passed for all nine
+ath12k test targets. Managed ARM64 Kbuild compiled both objects. Driver:
+966 frames, max 1952 B, 66 affected max 768 B. Adapter: 1324 frames,
+22 affected max 1520 B. Aggregate remains 2064 B in the unchanged
+HIF Owner::prepare; this is the existing #355/#226 handoff.
+
+### #417 query response-route fence candidate
+
+The reproducible four-image evidence on Acer is in
+/home/jan/firmware/wave7/research/20261211-link-query-ordering-417
+(inspect_ordering.py, evidence.txt, SHA256SUMS). All instruction checks
+are against the actual image bytes and pinned whole-image SHA-256.
+
+Both query 0x48008 and echo 0x1d001 register mode-one handlers. Their
+0x48006 and 0x1d001 replies enter the same event sender and default
+endpoint (+0xcc in WMI state), not the exceptions routed to +0x1ec.
+All four images register deferred message 0x3a to that same lower
+sender. The upper sender uses a direct path in context zero and
+a hook/deferred path in nonzero context. The stock context diagnostic
+returns; do not infer a fatal assertion or a fixed context across
+successive receive batches from that call. The HIF priority hook in
+all four images classifies both event IDs as zero: neither takes its
+classified congestion-drop branch. Earlier hooks and pending-event
+disposition still need qualification.
+
+Mode-nine HIF initialization binds the actual table's +0x1c slot to
+the synchronous CE send/retry routine. Both events use this same
+route if the firmware has selected mode nine and the same pipe.
+Producer entries are 16 bytes, published by advancing the source
+index and ringing the terminal descriptor doorbell. The stock PD2
+deferred message path reserves a queue entry under a lock, stores the
+message/payload, advances the producer index, and its consumer reads
+the indexed oldest entry and advances the consumer. This does not
+exclude overtaking across distinct queue/context paths.
+
+Host side: both Controller::prepare_echo and prepare_link_query derive
+their TX pipe from the original ready plan endpoint; Transport rejects
+incorrect RX pipes and stamps both events in the original serialized
+ingress owner. The CE Rx owner consumes paired destination/status
+entries in sequence; service::Core::rx takes the sole rx_done batch
+from pipe state, reaps and dispatches in order, and restores the
+batch only after all receive handlers have returned. Thus same-pipe
+host dispatch cannot overtake across batches even outside the ring
+lock. Deferred consumers still need joining; a failed DMA sync or
+transport fault is not a successful fence.
+
+Physical acceptance after #311 must identify the loaded image/mode,
+observe ordered query/echo publication and the actual firmware task
+and response pipe under queue pressure, across receive batches and
+both radios, check failed allocation/drop/timeout behavior, and verify
+the original ingress and deferred consumers have drained. A matching
+echo cookie is not by itself permission to retire the link-response
+route, to retire peers or to infer hardware absence or DMA quiescence.
+Retain the explicit original-ticket fence and separate AP countdown
+producer fence. Do not send experimental commands to an unqualified
+radio.
