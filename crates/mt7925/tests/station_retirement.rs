@@ -180,3 +180,133 @@ fn captured_mlo_traffic_and_retired_registers() -> Result<(), ()> {
     }
     Ok(())
 }
+
+mod bss {
+    use super::*;
+    use wireless_mt7925::station::retirement::BssObservation;
+
+    // Columns are original stock samples: connected, disconnected,
+    // interface down. Both links and their exact group were observed.
+    fn fixture() -> Result<Vec<(u32, [u32; 3])>, ()> {
+        include_str!("fixtures/bss-retirement-wyse.txt")
+            .lines()
+            .map(|line| {
+                let mut words = line.split_whitespace();
+                let mut word = || u32::from_str_radix(words.next().ok_or(())?, 16).map_err(|_| ());
+                Ok((word()?, [word()?, word()?, word()?]))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn actual_bss_and_mld_retirement() -> Result<(), ()> {
+        let layout = Layout::qualify(Digests::WYSE).ok_or(())?;
+        let registers = fixture()?;
+        for (sample, expected) in [
+            (0, [false, false, true, true]),
+            (1, [false, true, true, true]),
+            (2, [true; 4]),
+        ] {
+            for (bss, retired) in (0..4).zip(expected) {
+                let actual = layout.observe_bss(bss, |address| {
+                    registers
+                        .iter()
+                        .find(|r| r.0 == address)
+                        .map(|r| r.1[sample])
+                        .ok_or(())
+                })?;
+                assert_eq!(
+                    actual,
+                    if retired {
+                        BssObservation::Clean
+                    } else {
+                        BssObservation::Pending
+                    }
+                );
+            }
+        }
+        assert_eq!(
+            layout.observe_bss(4, |_| Err::<u32, _>(())),
+            Ok(BssObservation::InvalidBss)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stale_local_owners_and_group_references_block_retirement() -> Result<(), ()> {
+        let layout = Layout::qualify(Digests::WYSE).ok_or(())?;
+        let registers = fixture()?;
+        let sample = |address| {
+            registers
+                .iter()
+                .find(|r| r.0 == address)
+                .map(|r| r.1[2])
+                .ok_or(())
+        };
+        // BSS 0: empty local list, inactive flag, MLD sentinel.
+        for (address, value, expected) in [
+            (0x0223_1008, 1, BssObservation::LayoutMismatch),
+            (0x0223_1014, 0x0223_1114, BssObservation::Pending),
+            (0x0223_1018, 0x0223_1114, BssObservation::Pending),
+            (0x0223_101c, 1, BssObservation::Pending),
+            (0x0223_1020, 1, BssObservation::Pending),
+            (0x0223_110c, 0x0100_ff20, BssObservation::Pending),
+            (0x0221_2904, 0x0223_1114, BssObservation::LayoutMismatch),
+            (0x0221_9744, u32::MAX, BssObservation::Unavailable),
+            (0x0223_2588, 0, BssObservation::LayoutMismatch),
+        ] {
+            let mut seen = 0;
+            assert_eq!(
+                layout.observe_bss(0, |addr| {
+                    if addr == address {
+                        seen += 1;
+                        if seen == 2 {
+                            return Ok(value);
+                        }
+                    }
+                    sample(addr)
+                })?,
+                expected
+            );
+        }
+        // Both actual packed alignments and each of the three member slots.
+        for group in 0..4_u32 {
+            let start = 0x0223_0fd0 + group * 14 + 7;
+            let aligned = start & !3;
+            let shift = (start & 3) * 8;
+            for member in 0..3 {
+                let packed = (0xffff_ff01_u64 & !(0xff << ((member + 1) * 8))) << shift;
+                let [a, b, c, d, e, f, g, h] = packed.to_le_bytes();
+                let low = u32::from_le_bytes([a, b, c, d]);
+                let high = u32::from_le_bytes([e, f, g, h]);
+                assert_eq!(
+                    layout.observe_bss(0, |addr| {
+                        if addr == aligned {
+                            Ok(low)
+                        } else if addr == aligned + 4 {
+                            Ok(high)
+                        } else {
+                            sample(addr)
+                        }
+                    })?,
+                    BssObservation::Pending
+                );
+                // The same group can retain a different BSS; it is not
+                // necessary to retire unrelated associations.
+                assert_eq!(
+                    layout.observe_bss(1, |addr| {
+                        if addr == aligned {
+                            Ok(low)
+                        } else if addr == aligned + 4 {
+                            Ok(high)
+                        } else {
+                            sample(addr)
+                        }
+                    })?,
+                    BssObservation::Clean
+                );
+            }
+        }
+        Ok(())
+    }
+}

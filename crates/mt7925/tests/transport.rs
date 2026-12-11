@@ -453,7 +453,7 @@ mod hif {
     }
 
     #[test]
-    fn physical_gate_requires_all_four_bits_and_firmware_flag() -> Result<(), String> {
+    fn physical_gate_requires_pse_both_mac_gates_and_firmware_flag() -> Result<(), String> {
         use wireless_mt7925::{
             board_policy::Digests,
             hif::{GateObservation, PcieGateLayout},
@@ -462,8 +462,11 @@ mod hif {
         let mut unrelated = Digests::WYSE;
         unrelated.ram[0] ^= 1;
         assert!(PcieGateLayout::qualify(unrelated).is_none());
-        // Actual before/suspend/after words in all ten physical cycles.
-        for (gate, flag, expected) in [(0, 0, false), (0x1b00, 0x10000, true), (0, 0, false)] {
+        // Actual suspended/after words in all five ARB readback cycles.
+        for (gate, flag, arb, reset, expected) in [
+            (0x1b00, 0x10000, 0xf0007700, 0, true),
+            (0, 0, 0xf0007400, 1, false),
+        ] {
             let sample = |addr| -> Result<u32, u32> {
                 match addr {
                     0x0221_bf74 => Ok(7),
@@ -471,6 +474,8 @@ mod hif {
                     0x0223_009c => Ok(0),
                     0x820c_80b4 => Ok(gate),
                     0x0223_01a4 => Ok(flag),
+                    0x820e_3000 | 0x820f_3000 => Ok(arb),
+                    0x820e_3014 | 0x820f_3014 => Ok(reset),
                     _ => Err(addr),
                 }
             };
@@ -488,6 +493,10 @@ mod hif {
                 0x0223_009c,
                 0x820c_80b4,
                 0x0223_01a4,
+                0x820e_3000,
+                0x820f_3000,
+                0x820e_3014,
+                0x820f_3014,
             ] {
                 assert_eq!(
                     layout.observe(expected, |addr| if addr == address {
@@ -532,6 +541,7 @@ mod hif {
                 }),
                 Ok(GateObservation::LayoutMismatch)
             );
+            check_arb_transition(layout, expected, arb, reset, sample);
             let mut seen = 0;
             assert_eq!(
                 layout.observe(expected, |addr| {
@@ -547,6 +557,52 @@ mod hif {
             );
         }
         Ok(())
+    }
+
+    fn check_arb_transition(
+        layout: wireless_mt7925::hif::PcieGateLayout,
+        expected: bool,
+        arb: u32,
+        reset: u32,
+        sample: impl Fn(u32) -> Result<u32, u32>,
+    ) {
+        use wireless_mt7925::hif::GateObservation;
+        for address in [0x820e_3000, 0x820f_3000] {
+            for bad in [0, arb ^ (1 << 8), arb ^ (1 << 9)] {
+                for changed_sample in [1, 2] {
+                    let mut seen = 0;
+                    assert_eq!(
+                        layout.observe(expected, |addr| {
+                            if addr == address {
+                                seen += 1;
+                                if seen == changed_sample {
+                                    return Ok(bad);
+                                }
+                            }
+                            sample(addr)
+                        }),
+                        Ok(GateObservation::Pending)
+                    );
+                }
+            }
+        }
+        for address in [0x820e_3014, 0x820f_3014] {
+            for changed_sample in [1, 2] {
+                let mut seen = 0;
+                assert_eq!(
+                    layout.observe(expected, |addr| {
+                        if addr == address {
+                            seen += 1;
+                            if seen == changed_sample {
+                                return Ok(reset | 4);
+                            }
+                        }
+                        sample(addr)
+                    }),
+                    Ok(GateObservation::Pending)
+                );
+            }
+        }
     }
 
     #[test]

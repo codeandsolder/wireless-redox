@@ -50,10 +50,35 @@ fn retire(
     registry: &mut Registry,
     original: &Original,
     connected: bool,
+    multi: bool,
 ) -> Result<(Station, wireless_mt7925::station::Removed), Error> {
     let peer = unassociated_peer_on(registry, original.interface)?;
     if connected {
         associate_for_disconnect(registry, peer)?;
+    }
+    if multi {
+        let selectors = registry
+            .tx_bss(original.interface)?
+            .ok_or(Error::Target)?
+            .selectors;
+        registry.close(original.interface)?;
+        let ticket = registry.begin(original.interface, Operation::Update)?;
+        let mut bytes = [0; 64];
+        let mut writer = Bss::new(registry.target(ticket)?, selectors, &mut bytes)?;
+        writer.mld(
+            registry,
+            control::BssMembership {
+                mode: control::BssMode::Multi {
+                    primary: original.interface,
+                    link: 0,
+                    eml: false,
+                },
+                mac: [2, 0, 0, 0, 0, 9],
+            },
+        )?;
+        let requests = [writer.finish()?];
+        Plan::new(registry, ticket, &requests)?.complete(registry, Outcome::Accepted)?;
+        registry.activate(original.interface)?;
     }
     registry.close(peer)?;
     if original.broadcast != original.interface {
@@ -93,14 +118,15 @@ fn execute(plan: &Plan<'_>, mode: ResultMode, wire: &[u8]) -> Outcome {
 #[test]
 fn restores_exact_original_disconnected_basic_and_activates_both_owners() -> Result<(), Error> {
     for separate_bmc in [false, true] {
-        for connected in [false, true] {
+        for (connected, multi) in [(false, false), (true, false), (true, true)] {
             let mut registry = Registry::new(EPOCH);
             let original = install(&mut registry, separate_bmc)?;
             let previous = registry.record(original.interface)?.activation();
             let previous_bmc = registry.record(original.broadcast)?.activation();
-            let (peer, removed) = retire(&mut registry, &original, connected)?;
+            let (peer, removed) = retire(&mut registry, &original, connected, multi)?;
             let old = registry.tx_bss(original.interface)?.ok_or(Error::Target)?;
             assert_eq!(old.basic_station(), peer);
+            assert_eq!(old.membership.is_some(), multi);
             assert!(old.channel.is_some());
             assert!(old.edca.is_some());
             registry.release_removed_after_fence(removed, peer)?;
@@ -175,7 +201,7 @@ fn unpublished_restoration_retries_and_uncertain_restoration_stays_closed() -> R
     for mode in [ResultMode::Ambiguous, ResultMode::Rejected] {
         let mut registry = Registry::new(EPOCH);
         let original = install(&mut registry, true)?;
-        let (peer, removed) = retire(&mut registry, &original, true)?;
+        let (peer, removed) = retire(&mut registry, &original, true, false)?;
         registry.release_removed_after_fence(removed, peer)?;
         let first = registry.begin_restore_client(original.interface)?;
         let mut bytes = [0; 36];

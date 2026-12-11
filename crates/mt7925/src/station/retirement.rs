@@ -8,6 +8,9 @@
 
 use crate::{board_policy::Digests, status::Station};
 
+mod bss;
+pub use bss::BssObservation;
+
 const STATION_BASE: u32 = 0x0223_3e98;
 const STATION_STRIDE: u32 = 0x100;
 

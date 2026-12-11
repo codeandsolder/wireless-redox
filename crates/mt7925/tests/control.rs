@@ -347,6 +347,94 @@ fn firmware_mld_removal_is_one_transaction() -> Result<(), Error> {
     Ok(())
 }
 
+#[test]
+fn association_retirement_covers_all_groups_and_excludes_reused_wcids() -> Result<(), Error> {
+    let mut registry = Registry::new(EPOCH);
+    let mut parents = Vec::new();
+    let mut peers = Vec::new();
+    let peer = NonZeroU64::MIN;
+    for link in 0..3 {
+        let interface = registry.reserve_interface()?;
+        activate(&mut registry, interface)?;
+        parents.push(interface);
+        peers.push(registry.reserve_peer(
+            interface,
+            peer,
+            link,
+            peer.saturating_add(u64::from(link) + 100),
+        )?);
+    }
+    let [left, right, independent] = [peers[0], peers[1], peers[2]];
+    install_group_link(&mut registry, left, left, &[left], Outcome::Accepted)?;
+    install_group_link(
+        &mut registry,
+        right,
+        left,
+        &[left, right],
+        Outcome::Accepted,
+    )?;
+    activate(&mut registry, independent)?;
+    registry.close(left)?;
+    registry.close(right)?;
+    let group = remove_group_link(&mut registry, right, Outcome::Accepted)?;
+    assert!(registry.removed_peer(parents[0], peer).is_err());
+    registry.close(independent)?;
+    let ticket = registry.begin(independent, Operation::Remove)?;
+    assert!(registry.removed_peer(parents[0], peer).is_err());
+    registry.complete(ticket, Outcome::Accepted)?;
+    let receipt = registry.removed_peer(parents[0], peer)?;
+    let group = registry.removed(group)?;
+    let independent_removal = registry.removed(ticket)?;
+    assert_eq!(registry.check_removed_peer_member(receipt, left)?, group);
+    assert_eq!(registry.check_removed_peer_member(receipt, right)?, group);
+    assert_eq!(
+        registry.check_removed_peer_member(receipt, independent)?,
+        independent_removal
+    );
+    registry.release_removed_after_fence(group, right)?;
+    assert_ne!(registry.removed_peer(parents[0], peer)?, receipt);
+    assert!(registry.check_removed_peer_member(receipt, right).is_err());
+    let replacement = registry.reserve_peer(parents[1], peer, 1, peer.saturating_add(1000))?;
+    assert_eq!(replacement.wlan, right.wlan);
+    activate(&mut registry, replacement)?;
+    registry.close(replacement)?;
+    let new_removal = registry.begin(replacement, Operation::Remove)?;
+    registry.complete(new_removal, Outcome::Accepted)?;
+    assert!(
+        registry
+            .check_removed_peer_member(receipt, replacement)
+            .is_err()
+    );
+    assert_eq!(
+        registry.check_removed_peer_member(receipt, independent)?,
+        independent_removal
+    );
+    assert_eq!(registry.check_removed_peer_member(receipt, left)?, group);
+    let foreign = registry.reserve_peer(parents[1], peer.saturating_add(1), 0, peer)?;
+    activate(&mut registry, foreign)?;
+    registry.close(foreign)?;
+    let removal = registry.begin(foreign, Operation::Remove)?;
+    registry.complete(removal, Outcome::Accepted)?;
+    assert!(
+        registry
+            .check_removed_peer_member(receipt, foreign)
+            .is_err()
+    );
+    let mut other = Registry::new(Epoch {
+        generation: NonZeroU64::MIN.saturating_add(1),
+        ..EPOCH
+    });
+    let parent = other.reserve_interface()?;
+    activate(&mut other, parent)?;
+    let station = other.reserve_peer(parent, peer, 0, peer)?;
+    activate(&mut other, station)?;
+    other.close(station)?;
+    let removal = other.begin(station, Operation::Remove)?;
+    other.complete(removal, Outcome::Accepted)?;
+    assert!(other.check_removed_peer_member(receipt, station).is_err());
+    Ok(())
+}
+
 fn assert_group_receipt_survives_reuse(
     registry: &mut Registry,
     removal: wireless_mt7925::station::Ticket,
