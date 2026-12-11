@@ -307,21 +307,12 @@ impl Event {
                 payload,
                 observation,
                 poll_tx_pipe,
-            } => Self::Twt {
-                radio,
-                payload: Self::htc_payload_extent(payload),
-                observation,
-                poll_tx_pipe,
-            },
+            } => Self::twt_event(radio, payload, observation, poll_tx_pipe),
             Inbound::PeerLinkObservation {
                 radio,
                 record,
                 poll_tx_pipe,
-            } => Self::PeerLinkObservation {
-                radio,
-                record,
-                poll_tx_pipe,
-            },
+            } => Self::peer_link_event(radio, record, poll_tx_pipe),
             Inbound::BeaconStatus {
                 observation,
                 poll_tx_pipe,
@@ -376,6 +367,32 @@ impl Event {
         Self::Regulatory {
             notice,
             payload: Self::htc_payload_extent(payload),
+            poll_tx_pipe,
+        }
+    }
+
+    const fn twt_event(
+        radio: transport::Radio,
+        payload: &[u8],
+        observation: Option<crate::twt_dialog::owner::Observation>,
+        poll_tx_pipe: u8,
+    ) -> Self {
+        Self::Twt {
+            radio,
+            payload: Self::htc_payload_extent(payload),
+            observation,
+            poll_tx_pipe,
+        }
+    }
+
+    const fn peer_link_event(
+        radio: transport::Radio,
+        record: crate::peer_link_priority::observation::Record,
+        poll_tx_pipe: u8,
+    ) -> Self {
+        Self::PeerLinkObservation {
+            radio,
+            record,
             poll_tx_pipe,
         }
     }
