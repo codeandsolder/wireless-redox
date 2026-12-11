@@ -533,8 +533,8 @@ impl Context {
         }
     }
 
-    /// Confirm firmware-local BSS and MLD cleanup independently of the
-    /// scheduler and host event fence.
+    /// Confirm firmware-local BSS, MLD and known CNM scheduler cleanup.
+    /// None of these observations substitutes for the physical event fence.
     pub(crate) fn observe_bss_removal(
         &self,
         station: wireless_mt7925::status::Station,
@@ -551,10 +551,16 @@ impl Context {
         loop {
             let observation = port
                 .transaction(|regs, _| {
-                    layout.observe_bss(bss, |address| {
+                    let mut read = |address| {
                         regs.read(Address::Physical(address))
                             .map_err(boot::Error::Register)
-                    })
+                    };
+                    let local = layout.observe_bss(bss, &mut read)?;
+                    if local == BssObservation::Clean {
+                        layout.observe_cnm_scheduler(bss, &mut read)
+                    } else {
+                        Ok(local)
+                    }
                 })
                 .map_err(|_| EIO)?;
             match observation {
