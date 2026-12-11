@@ -40,6 +40,9 @@ use super::{
 #[path = "management.rs"]
 pub(crate) mod management;
 
+#[path = "htc/peer_link_priority.rs"]
+pub(crate) mod peer_link_priority;
+
 /// The protocol dispatcher owns WMI/HTT state and any asynchronous recovery
 /// work. It must not synchronously join CE work or destroy the HIF from a
 /// callback. Callbacks must not acquire the HIF owner, WLFW group mutex,
@@ -136,6 +139,7 @@ pub(crate) enum Ticket {
     Key(wmi_key::Ticket),
     Vdev(vdev::Ticket),
     Peer(peer::Ticket),
+    PeerLinkPriority(ControlTicket),
     UlOfdma(ul_ofdma::Ticket),
     TwtRadio(ControlTicket),
     TwtDialog(ControlTicket),
@@ -2112,6 +2116,7 @@ impl<P: Protocol> service::Handler for Controller<P> {
                     | Event::ManagementRx { poll_tx_pipe, .. }
                     | Event::ManagementTx { poll_tx_pipe, .. }
                     | Event::Twt { poll_tx_pipe, .. }
+                    | Event::PeerLinkObservation { poll_tx_pipe, .. }
                     | Event::BeaconStatus { poll_tx_pipe, .. }
                     | Event::UlOfdma { poll_tx_pipe, .. }
                     | Event::Radar { poll_tx_pipe, .. }
