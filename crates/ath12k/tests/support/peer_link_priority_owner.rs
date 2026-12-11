@@ -572,6 +572,101 @@ fn peer_priority_ce_scope_retains_original_credits_and_packet_on_failure() -> Te
 }
 
 #[test]
+fn peer_priority_scope_rejects_direct_retirement_and_unrelated_ce_batch() -> Test {
+    with_peer_registry(|peers| {
+        let mut f = Fixture::new(peers, true)?;
+        let drain = DrainFixture::new(&f, f.association.mld())?;
+        let proof = drain.proof()?;
+        let before = f.transport.available(f.endpoint);
+        let mut scratch = [0; MAX_BYTES];
+        let frame = f.prepare(peers, Control::Keep, &mut scratch)?;
+        let ticket = frame.ticket();
+        let size = check(u16::try_from(frame.bytes() + 8))?;
+        let reservation = frame.into_reservation();
+        let vifs = f.vifs(peers)?;
+        let publication = Publication {
+            association: &f.association,
+            mapping: &f.mapping,
+            drained: &proof,
+        };
+        let reservation = check(check(f.transport.publish_peer_link_priority(
+            peers,
+            publication,
+            &vifs,
+            ticket,
+            |transport, peers| {
+                let rejected = transport
+                    .published(reservation, Some(peers))
+                    .err()
+                    .ok_or("direct scoped publication")?;
+                assert_eq!(rejected.reason, transport::Error::InvalidReservation);
+                let rejected = transport
+                    .cancel(rejected.reservation, Some(peers))
+                    .err()
+                    .ok_or("direct scoped cancellation")?;
+                assert_eq!(rejected.reason, transport::Error::InvalidReservation);
+                Ok::<_, String>(rejected.reservation)
+            },
+        ))?)?;
+        let echo = check(f.transport.prepare_echo())?;
+        let echo_ticket = echo.ticket();
+        let mut pending = [
+            Some(HtcSend {
+                buffer: buffer(99, size)?.ok_or("priority buffer")?,
+                reservation,
+            }),
+            super::vdev_packet(echo, 100)?,
+        ];
+        let credits = f.transport.reserved(f.endpoint);
+        let backend = Backend::default();
+        let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+        let initialized = initialize(HTC_PIPE)?.tx.ok_or("source")?;
+        let mut tx = check(Tx::new(&mut Some((
+            initialized,
+            backend.clone(),
+            &mut slots[..],
+        ))))?;
+        for _ in 0..2 {
+            assert_eq!(
+                check(f.transport.publish_peer_link_priority(
+                    peers,
+                    publication,
+                    &vifs,
+                    ticket,
+                    |transport, peers| {
+                        tx.submit_htc(HTC_PIPE, transport, &mut pending, Some(peers))
+                    },
+                ))?,
+                Err(IoError::Owner(wireless_ath12k::ce_owner::Error::Transport(
+                    transport::Error::InvalidReservation,
+                ))),
+            );
+            assert!(pending.iter().all(Option::is_some));
+            assert_eq!(f.transport.reserved(f.endpoint), credits);
+            assert_eq!(
+                f.transport.echo_state(echo_ticket),
+                wireless_ath12k::wmi_echo::State::Prepared
+            );
+            pending.swap(0, 1);
+        }
+        assert!(
+            !backend
+                .0
+                .borrow()
+                .events
+                .iter()
+                .any(|e| matches!(e, super::Event::Head(_)))
+        );
+        for send in pending.into_iter().flatten() {
+            check(f.transport.cancel(send.reservation, Some(peers)))?;
+        }
+        assert_eq!(f.transport.reserved(f.endpoint), 0);
+        assert_eq!(f.transport.available(f.endpoint), before);
+        Ok(())
+    })
+}
+
+#[test]
 fn peer_priority_stale_mapping_or_vdev_revision_cannot_reach_the_doorbell() -> Test {
     with_peer_registry(|peers| {
         let mut f = Fixture::new(peers, true)?;
