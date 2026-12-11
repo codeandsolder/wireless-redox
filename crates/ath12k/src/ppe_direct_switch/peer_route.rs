@@ -67,6 +67,9 @@ impl<'a> RoutePort<'a> {
         }
     }
 
+    // Build the retained peer/AST projection independently of the HTC
+    // reservation and encoded frame, so neither owns both stack temporaries.
+    #[inline(never)]
     pub(crate) fn project(
         self,
         peers: &Registry<'_>,
