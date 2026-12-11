@@ -351,18 +351,6 @@ impl<B: Io> Registers<B> {
         self.io
     }
 
-    fn set_l1(&mut self, value: u32) -> Result<(), Error<B::Error>> {
-        self.io.write32(L1_SELECTOR, value).map_err(Error::Io)?;
-        let observed = self.io.read32(L1_SELECTOR).map_err(Error::Io)?;
-        if observed & L1_MASK != value & L1_MASK {
-            return Err(Error::SelectMismatch {
-                expected: value & L1_MASK,
-                observed: observed & L1_MASK,
-            });
-        }
-        Ok(())
-    }
-
     fn restore(&mut self, l1: u32, l2: Option<u32>) -> Result<(), Error<B::Error>> {
         // Always attempt both restores even if restoring L2 fails.
         let l2_result = if let Some(value) = l2 {
@@ -451,38 +439,18 @@ impl<B: Io> Registers<B> {
             return Err(Error::Faulted);
         }
         let mapping = map(address, self.bar_bytes).map_err(Error::Mapping)?;
+        if let Mapping::Direct(offset) = mapping {
+            return operation(&mut self.io, offset).map_err(Error::Io);
+        }
         if let Some(scope) = &mut self.scope {
             let offset = scope.offset(&mut self.io, mapping)?;
             return operation(&mut self.io, offset).map_err(Error::Io);
         }
-        let (selector, offset, l2) = match mapping {
-            Mapping::Direct(offset) => return operation(&mut self.io, offset).map_err(Error::Io),
-            Mapping::Level1 { selector, offset } => (selector, offset, None),
-            Mapping::Level2 { address } => (L2_L1_VALUE, APERTURE, Some(address)),
-        };
-        let old_l1 = self.io.read32(L1_SELECTOR).map_err(Error::Io)?;
-        let old_l2 = if l2.is_some() {
-            Some(self.io.read32(L2_SELECTOR).map_err(Error::Io)?)
-        } else {
-            None
-        };
-        let selected = self.set_l1((old_l1 & !L1_MASK) | selector);
-        let result = selected.and_then(|()| {
-            if let Some(address) = l2 {
-                self.io.write32(L2_SELECTOR, address).map_err(Error::Io)?;
-                // Readback both verifies the target and drains posted writes.
-                let observed = self.io.read32(L2_SELECTOR).map_err(Error::Io)?;
-                if observed != address {
-                    return Err(Error::SelectMismatch {
-                        expected: address,
-                        observed,
-                    });
-                }
-            }
-            operation(&mut self.io, offset).map_err(Error::Io)
-        });
-        self.restore(old_l1, old_l2)?;
-        result
+        self.scoped(|registers| {
+            let scope = registers.scope.as_mut().ok_or(Error::ScopeActive)?;
+            let offset = scope.offset(&mut registers.io, mapping)?;
+            operation(&mut registers.io, offset).map_err(Error::Io)
+        })
     }
 
     /// Read through a checked fixed or scoped dynamic mapping.
