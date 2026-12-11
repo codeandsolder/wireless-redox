@@ -1168,7 +1168,7 @@ mod native_interface_check {
     #[used]
     static RETIRE: unsafe fn(&mut Interface) -> Result = Interface::retire_after_host_join;
     #[used]
-    static FENCE: unsafe fn(&mut Interface) -> Result = Interface::release_after_fence;
+    static FENCE: unsafe fn(&mut Interface) -> Result = Interface::release_after_producer_exclusion;
     #[used]
     static DEVICE_RETIRED: fn(
         &mut Interface,
@@ -1256,7 +1256,7 @@ mod production_interface_check {
     #[used]
     static RETIRE: unsafe fn(&mut Endpoint) -> Result = Endpoint::retire;
     #[used]
-    static FENCE: unsafe fn(&mut Endpoint) -> Result = Endpoint::release_after_fence;
+    static FENCE: unsafe fn(&mut Endpoint) -> Result = Endpoint::release_after_producer_exclusion;
     #[used]
     static DEVICE_RETIRED: fn(
         &mut Endpoint,
