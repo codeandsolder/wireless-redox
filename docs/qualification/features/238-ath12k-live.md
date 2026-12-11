@@ -123,3 +123,12 @@ established by these software checkpoints.
   maximum 2032 bytes. Recovered this verified checkpoint onto spatial
   reuse main f83ba26e without conflicts. The campaign validator must
   qualify the latest combined target before publication.
+
+- Job 257 incorporated SMPS main 52d2ebab and failed combined strict
+  lint. Recovered, split dependency validation and fallible retirement
+  before owner mutation at c79e49f4, and split the SMPS test fixture's
+  discovery/runtime phases at fe28f4cb. All-target/all-feature strict
+  Clippy passed for ath12k/mac80211; 144 targeted CE, priority and SMPS
+  tests passed. Actual ARM64 probe at c79e49f4 passed 2973 frames,
+  maximum 2032 bytes; subsequent changes are test-only. Shared gate
+  requalifies the latest merged candidate.
