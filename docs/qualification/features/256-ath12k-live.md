@@ -22,15 +22,20 @@ does not enable autonomous chain changes or advertise unqualified support.
   addition to the previously qualified selector profile. Both forms
   require the original acknowledged Up VDEV, active RF program and
   absence of monitor capture or pending monitor transition. Peer
-  publication checks the actual VDEV role and original local address.
+  preparation and publication both check the actual VDEV role and original
+  local address; an equal advisory scheduler selection is insufficient to
+  substitute an authority for another role or address.
 - Raw WMI sends cannot bypass these controls (0x22001, 0x22002, 0x6004).
   The nominal force-mode command is a target stub; other generic peer
   parameter selectors require their own typed ownership.
 - Mapping uses the existing HTC controller and HIF CE owner. Only one
   prepublication SMPS command occupies the transport; the exact shared
   authorization is revalidated under original peer and ingress
-  serialization at the CE doorbell. The reservation cannot be consumed
-  by generic publication or mixed into a multi-command CE batch. Failed
+  serialization at the CE doorbell. The armed scope admits only its exact
+  reservation, rejecting unrelated singletons, mixed batches and direct
+  publication. The command slot remains exclusively occupied until the
+  scoped callback returns, even if CE commit already consumed the original
+  reservation. Failed
   descriptor staging retains the complete reservation and original
   controller, and cancellation returns its HTC credits. A stale
   association, mode revision, VDEV transition or RF gate cannot publish.
@@ -47,10 +52,12 @@ The hosted CE fixture drives actual firmware discovery, WMI initialization,
 HTT/LMAC and regulatory publication, STA/AP VDEV lifecycle (including
 required AP beacon), peer map/activation, HTC credit accounting and CE
 descriptor ownership. It checks unsupported service on an otherwise live
-boot; both raw-send and unscoped CE rejection; both mixed batch orders;
-sleep after preparation; descriptor failure/retry; successful policy
-and peer publication; changed shared mode after staging; retirement
-before publication and preservation of credits. Separate shared/ath12k
+boot; raw-send and unscoped CE rejection; unrelated singleton, direct
+retirement and both mixed batch orders; sleep after preparation;
+descriptor failure/retry; successful policy and peer publication;
+foreign VDEV role or address despite an equal selection; restaging
+after CE commit but before scoped return; changed shared mode after
+staging; retirement before publication and preservation of credits. Separate shared/ath12k
 tests exercise exact wire vectors, scope ownership and physical
 mask/sibling/notification order. No RF side effects are simulated as
 successful hardware application.
@@ -69,6 +76,20 @@ depends on this implementation and the native Wave 7 baseline #311.
 ## Qualification receipt
 
 Hosted integration revision `0d0f7b4f708fcb5324bc972f8a83c9bfbd1d4af1` passed 145 tests (118 CE owner, 7 ath12k SMPS, 10 transport, 10 shared SMPS) and strict all-target/all-feature Clippy. Target qualification of the subsequent retained-selection refinement `2dc784ed901e61d92cf4d6279674e72e1f84cf87` passed actual ARM64 Kbuild, with all 27 SMPS-related frames at or below 1040 bytes and the scoped publisher at 800 bytes, reduced from 1936 bytes. The final retained-selection revision also passed all 145 hosted regressions (118 CE owner, 7 ath12k SMPS, 10 transport, 10 shared SMPS). Strict Clippy passed before that refinement; the final serial validation must check the exact integrated tree. Evidence hashes and stack reports are retained in the directory above; private target objects were removed.
+
+The UL OFDMA merge `4f1ab49c` passed 162 hosted regressions, strict
+all-target/all-feature Clippy and actual ARM64 codegen. The exact-ticket
+refinement `e2d23200` passed the same hosted/lint/target checks, with 55
+SMPS-related frames across the shared MAC, ath12k and native adapter
+objects; maxima 640, 1040 and 1008 bytes respectively. The publisher
+remained 800 bytes. The subsequent original VDEV identity and scoped
+retirement refinement `53bac4d7` passed all three focused CE tests and
+strict Clippy. Recovered source `395b4b1c` includes the published PMLO
+baseline `ab80e4f8` and passed 176 hosted regressions (125 CE owner,
+6 PMLO integration, 7 SMPS, 11 transport, 10 UL OFDMA, 10 shared SMPS,
+7 shared telemetry). Merged-tree lint and target receipts are recorded
+separately. Evidence directory:
+`/home/jan/build/wireless-redox/quality/coordinator-20261205/admissions/wave7-smps-merge-20261211-0115`.
 
 ## Physical acceptance (not yet performed)
 
