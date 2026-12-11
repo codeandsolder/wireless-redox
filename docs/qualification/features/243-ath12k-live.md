@@ -748,3 +748,41 @@ failed release retry and simultaneous two-node queue isolation/scoped
 retirement passed. No forwarding activation, physical bridge/FDB/VSI
 or peer AST qualification is implied. Physical #311, #354 and #355
 remain required.
+
+## Exclusive queue backpressure and bridge evidence
+
+OpenWrt PR #69 merged at a124ed6eacbcc9b1ae74050185b9fbb85063d74d.
+PR #70 (ef9dccf4f5) corrects the native PPE default ring-zero
+backpressure bitmap, which includes the leased direct-switch queues
+although ordinary IPQ5332 RX rings are 12..15. Registration transfers
+only the leased queue bits across all 24 rows to the designated
+RX ring, preserving all other queue bits and journaling exact prior
+fields. This also handles preexisting stale associations beyond ring
+zero. Two simultaneous nodes can retire independently without
+reintroducing stale mappings for the still-live node. The larger
+non-DMA journal uses kvzalloc/kvfree. Actual-source provider tests
+pass 662 registration reads and 319 writes fault-injected, the VP
+failure/retry cases and concurrent-node scoped retirement. The ARM64
+provider composite builds and exports qcom_ppe_ds_vp_prepare.
+
+Stock SSDK (same hash above) adpt_hppe_port_vsi_set at 0x5570 reads
+hppe_l3_vp_port_tbl_get (0x55b4), sets valid and a six-bit VSI in
+byte 5 of the row (word 1 bits 9..15), or clears both for 0xffff,
+and calls the table setter at 0x55ec. The getters/setters at
+0x77cc4/0x77ce4 bound port to 255 and access 0x204000 + 16 * port.
+The distinct APPE virtual-port membership operation at 0x2c5a4
+writes remap bitmap words 2..7, not just the physical port bitmap.
+Stock PPE ppe_drv_port_vsi_attach at 0x13b68 references bridge/VLAN
+VSI ownership before fal_ip_port_intf_set (0x13d10) and
+ppe_port_vsi_set (0x13d58); ppe_drv_vp_init at 0x1cf18 allocates a
+port and L3 interface and attaches both to the interface owner.
+Thus queue preparation alone cannot admit forwarding: a real Linux
+bridge/FDB/VSI owner, with L3 association and exact route closure,
+is required. Native bridge initialization currently admits only the
+CPU member. Do not equate installing a raw VSI or VP row with an
+admitted Linux bridge route. The AST search-register journal is
+implemented locally but must be reached through a port-incarnation
+update transaction that closes and drains both ingress directions,
+revalidates the live peer's metadata under the route lock, and does
+not reopen forwarding itself. HIF scheduling and bilateral fence
+qualification remain separate #355/#354 integration requirements.
