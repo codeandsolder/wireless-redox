@@ -162,7 +162,12 @@ impl Receipt {
                     || message.contains("quarantined")
                     || message.contains("removal prohibited")
                     || message.contains("detach")
-                    || message.contains("rejected") =>
+                    || message.contains("rejected")
+                    // These records are emitted exclusively on the failure path.
+                    // A retained successful member does not make the pair valid.
+                    || message.starts_with("Wave7 retained paired REO result:")
+                    || message.starts_with("Wave7 pre-OFF TQM control mismatch:")
+                    || message.starts_with("Wave7 pre-OFF peer endpoint:") =>
                 {
                     Err(format!("terminal diagnostic error: {message}"))
                 }
