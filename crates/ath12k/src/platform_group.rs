@@ -367,6 +367,21 @@ enum RecoveryIntent {
     Retire,
 }
 
+/// Snapshot of the deliberately selected complete runtime inventory.
+/// Take it after joining the original callbacks and rechecking the intent.
+/// The parked recovery owner checks this identity and consumes its own
+/// one-shot operation independently; this is never a quiescence proof.
+#[derive(Debug)]
+pub struct DiagnosticAdmission {
+    inventory: Inventory,
+}
+
+impl DiagnosticAdmission {
+    pub(crate) const fn inventory(&self) -> &Inventory {
+        &self.inventory
+    }
+}
+
 impl BootProgress {
     /// Start with no member ready, including on an automatic restart.
     #[must_use = "retain the returned owner or validated protocol value"]
@@ -438,6 +453,18 @@ impl BootProgress {
     #[must_use = "reject fault-driven diagnostic entry"]
     pub const fn diagnostic_requested(&self) -> bool {
         matches!(self.intent, RecoveryIntent::Diagnostic)
+    }
+
+    /// Snapshot a still-selected diagnostic for the exact original group.
+    #[must_use = "do not diagnose a fault-invalidated or incomplete epoch"]
+    pub const fn diagnostic_admission(&self) -> Option<DiagnosticAdmission> {
+        if self.diagnostic_requested() {
+            Some(DiagnosticAdmission {
+                inventory: self.inventory,
+            })
+        } else {
+            None
+        }
     }
 
     /// Revoke all successor permission, including after a private

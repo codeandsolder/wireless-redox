@@ -11,7 +11,7 @@ use core::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use crate::{qmi_host::MAX_CHIPS, transport::BootIdentity};
+use crate::{platform_group::DiagnosticAdmission, qmi_host::MAX_CHIPS, transport::BootIdentity};
 
 const CLOSED: usize = 1 << (usize::BITS - 1);
 const PAUSED: usize = 1 << (usize::BITS - 2);
@@ -864,6 +864,8 @@ pub trait ParkedDiagnostic: DeviceOps {
 pub enum DiagnosticError<E> {
     /// Startup did not complete or software retirement has not parked.
     NotParked,
+    /// The readiness receipt describes another boot inventory.
+    Foreign,
     /// This retained epoch already attempted its diagnostic.
     Consumed,
     /// Original retained backend reported a failure.
@@ -1186,13 +1188,19 @@ impl<D: DeviceOps, G: SharedOps<Error = D::Error>> OwnedRecovery<D, G> {
 impl<D: ParkedDiagnostic, G: SharedOps<Error = D::Error>> OwnedRecovery<D, G> {
     /// Exercise the exact original members once, only at the retained
     /// powered barrier after successful startup and software callback join.
-    /// The caller also establishes actual runtime readiness of every member.
+    /// The readiness receipt covers every original member in this inventory.
     /// No result advances the recovery phase or grants a retirement proof.
     ///
     /// # Errors
     /// Non-cold lifetime, incomplete startup/join, repeated attempt, or
     /// the first backend failure. A backend failure consumes the attempt.
-    pub fn diagnose_parked(&mut self) -> Result<(), DiagnosticError<D::Error>> {
+    pub fn diagnose_parked(
+        &mut self,
+        admission: &DiagnosticAdmission,
+    ) -> Result<(), DiagnosticError<D::Error>> {
+        if admission.inventory() != &self.ops.inventory {
+            return Err(DiagnosticError::Foreign);
+        }
         if !self.startup_completed
             || !self.recovery.retain_until_power_loss
             || self.phase() != Phase::GroupShutdown(GroupShutdown::HaltPoweredDma)

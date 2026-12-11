@@ -572,19 +572,22 @@ impl<F: Frontend> WorkItem for Worker<F> {
                 // All producers and callbacks must have joined before the
                 // original group admits the one-shot operation. Any real
                 // fault arriving during the park revokes diagnostic intent.
-                let selected = {
+                let admission = {
                     let gate = this.gate.lock();
-                    gate.queue_open
-                        && gate.admission.drained()
-                        && gate.progress.as_ref().is_some_and(BootProgress::diagnostic_requested)
+                    if gate.queue_open && gate.admission.drained() {
+                        gate.progress.as_ref().and_then(BootProgress::diagnostic_admission)
+                    } else {
+                        None
+                    }
                 };
-                if selected && state.bindings.phase() == BindingPhase::Quarantined {
-                    if let Some(group) = state.group.as_mut() {
-                        match group.diagnose_parked() {
+                if state.bindings.phase() == BindingPhase::Quarantined
+                    && let Some(admission) = admission
+                    && let Some(group) = state.group.as_mut()
+                {
+                        match group.diagnose_parked(&admission) {
                             Ok(()) => pr_info!("Wave7 powered diagnostic completed; epoch retained until full power removal\n"),
                             Err(reason) => pr_err!("Wave7 powered diagnostic failed: {:?}; epoch retained\n", reason),
                         }
-                    }
                 }
             }
             return;

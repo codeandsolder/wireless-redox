@@ -734,9 +734,24 @@ mod bound {
         Ok(())
     }
 
+    fn diagnostic_admission(
+        inv: Inventory,
+    ) -> Result<wireless_ath12k::platform_group::DiagnosticAdmission, String> {
+        use wireless_ath12k::platform_group::BootProgress;
+        let mut progress = BootProgress::new(inv);
+        for boot in inv.boots().iter().flatten() {
+            check(progress.ready(*boot))?;
+        }
+        assert!(progress.request_diagnostic());
+        progress
+            .diagnostic_admission()
+            .ok_or("missing receipt".into())
+    }
+
     #[test]
     fn diagnostic_requires_successful_start_and_complete_cold_park() -> Result<(), String> {
         let inv = check(inventory(A, B))?;
+        let receipt = diagnostic_admission(inv)?;
         for (cold, failed_start) in [
             (false, None),
             (true, Some(Event::Start(B, StartupStage::Connect))),
@@ -747,7 +762,10 @@ mod bound {
             if cold {
                 check(owner.retain_until_power_loss())?;
             }
-            assert_eq!(owner.diagnose_parked(), Err(DiagnosticError::NotParked));
+            assert_eq!(
+                owner.diagnose_parked(&receipt),
+                Err(DiagnosticError::NotParked)
+            );
             log.borrow_mut().fail = failed_start;
             let admission = Admission::new();
             assert_eq!(
@@ -756,7 +774,10 @@ mod bound {
             );
             admission.close();
             loop {
-                assert_eq!(owner.diagnose_parked(), Err(DiagnosticError::NotParked));
+                assert_eq!(
+                    owner.diagnose_parked(&receipt),
+                    Err(DiagnosticError::NotParked)
+                );
                 if owner.phase() == Phase::GroupShutdown(GroupShutdown::HaltPoweredDma) {
                     break;
                 }
@@ -770,6 +791,7 @@ mod bound {
     #[test]
     fn diagnostic_is_one_shot_even_on_failure_and_never_grants_retirement() -> Result<(), String> {
         let inv = check(inventory(A, B))?;
+        let receipt = diagnostic_admission(inv)?;
         for fails in [false, true] {
             let log = Log::default();
             let mut owner = group(inv, &log)?;
@@ -779,17 +801,28 @@ mod bound {
             admission.close();
             log.borrow_mut().fail = Some(Event::Join);
             while owner.phase() != Phase::JoinGroupCallbacks {
-                assert_eq!(owner.diagnose_parked(), Err(DiagnosticError::NotParked));
+                assert_eq!(
+                    owner.diagnose_parked(&receipt),
+                    Err(DiagnosticError::NotParked)
+                );
                 check(owner.advance())?;
             }
             assert!(owner.advance().is_err());
-            assert_eq!(owner.diagnose_parked(), Err(DiagnosticError::NotParked));
+            assert_eq!(
+                owner.diagnose_parked(&receipt),
+                Err(DiagnosticError::NotParked)
+            );
             check(owner.advance())?;
+            let foreign = diagnostic_admission(check(inventory(OLD, B))?)?;
+            assert_eq!(
+                owner.diagnose_parked(&foreign),
+                Err(DiagnosticError::Foreign)
+            );
             if fails {
                 log.borrow_mut().fail = Some(Event::Diagnostic);
             }
             assert_eq!(
-                owner.diagnose_parked(),
+                owner.diagnose_parked(&receipt),
                 if fails {
                     Err(DiagnosticError::Backend("injected"))
                 } else {
@@ -798,7 +831,10 @@ mod bound {
             );
             let events = log.borrow().events.clone();
             assert_eq!(events.contains(&Event::Diagnostic), !fails);
-            assert_eq!(owner.diagnose_parked(), Err(DiagnosticError::Consumed));
+            assert_eq!(
+                owner.diagnose_parked(&receipt),
+                Err(DiagnosticError::Consumed)
+            );
             assert_eq!(
                 owner.phase(),
                 Phase::GroupShutdown(GroupShutdown::HaltPoweredDma)
@@ -887,6 +923,7 @@ mod bound {
         let inv = check(inventory(A, B))?;
         let mut progress = BootProgress::new(inv);
         assert!(!progress.request_diagnostic());
+        assert!(progress.diagnostic_admission().is_none());
         check(progress.ready(A))?;
         check(progress.ready(A))?;
         assert_eq!(progress.ready(OLD), Err(GroupError::Foreign));
@@ -894,6 +931,7 @@ mod bound {
         check(progress.ready(B))?;
         assert!(progress.request_diagnostic());
         assert!(progress.diagnostic_requested());
+        assert!(progress.diagnostic_admission().is_some());
         assert!(progress.invalidated());
         assert!(!progress.restart_allowed());
         assert!(!progress.request_diagnostic());
@@ -903,6 +941,7 @@ mod bound {
             let mut candidate = progress.clone();
             assert!(!check(candidate.invalidate(B, recover))?);
             assert!(!candidate.diagnostic_requested());
+            assert!(candidate.diagnostic_admission().is_none());
             assert!(!candidate.restart_allowed());
             assert!(!candidate.request_diagnostic());
             assert_eq!(candidate.ready(B), Err(GroupError::Closed));
