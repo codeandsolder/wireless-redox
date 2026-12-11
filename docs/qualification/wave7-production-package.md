@@ -2034,3 +2034,46 @@ The production source pin still requires the published complete #354/#355
 driver. Actual production APK, clean rebuild comparison and linked
 NAND/RAM image admission remain mandatory before #272 publication.
 No physical router action was taken for this checkpoint.
+
+### Third diagnostic and production provider refresh (2026-12-11)
+
+The third cold-boot-only diagnostic FIT, not a production image,
+passed the complete actual signed package/root/FIT gate at OpenWrt
+45d60d4cca354a781f4c04d7852121358d1ee74d and wireless
+d51cc1e632dbdbd959db7b70e1e461ca3a94d11b (QRTR RCU and CE IRQ fixes).
+FIT SHA256 c92e5d8ae68261ce8e7e6b472facc423d62e19440ea74d3b7242121c037c3817.
+Independent recheck: all 23 original input and 132 archive/key hashes
+pass, 129 authenticated APKs, 61 installed modules against 10189 linked
+built-in exports, exact 1010-entry root replay
+209f288d1b62a9a5766df1d62d2fb329340b22262dfc76a3e9d309a9dda612b4.
+Actual target userspace and signed-root mutation regressions pass.
+The package-inventory fixture now derives the missing native driver
+from the actual resolved native/coldboot profile (34949159), excludes
+the unselected alternative, and passes the complete signed APK identity,
+kernel payload and ELF closure regression on both real profiles.
+The diagnostic tree and linked artifacts are unchanged.
+Handoff to #404: coordinator-20261205/admissions/
+wave7-coldboot-next-20261211/physical-handoff, issue comment 7605754553.
+
+The previously interrupted normal production build had not linked.
+OpenWrt production branch ed38d9180d427200b0d5f5252c2f7912fb18409b
+now includes published #69/#70 (VP queue profiles/reversible mapping
+and backpressure queue ownership). Prepared-source EDMA provider
+regression passes actual 662 read/319 write fault injections, all
+four VP profiles, partial rollback, stale tokens, ring wrap,
+simultaneous nodes, group retention and teardown.
+
+Normal production build restarted in the existing isolated tree
+/home/jan/build/wireless-redox/quality/production-wave7-20261210/openwrt,
+managed sccache, pinned gate f7954884 and worker-run bf394b91,
+worker wr-package-recover-20261211-0138. No duplicate compiler server.
+Job job_1247616a0fbc is in normal kernel compilation, not qualified.
+Evidence and sealed host scripts:
+ /home/jan/build/wireless-redox/quality/coordinator-20261205/admissions/wave7-production-abi-20261211
+The post-link verification decodes actual ARM64 PREL32 kernel and PPE
+module export records; require exact equality to Module.symvers and
+the 21 expected direct-switch GPL exports. Only admit the new provider
+when build-stage=verified and normal-abi.sha256 verifies. Existing
+diagnostic and prior production receipts remain separate. The native
+production driver source pin and complete clean reproducible APK and
+NAND/RAM admission still require #354/#355. No physical deployment.
