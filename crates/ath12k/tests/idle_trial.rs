@@ -1,0 +1,502 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+use std::{collections::BTreeMap, num::NonZeroU64};
+use wireless_ath12k::{
+    dp_hw::idle_trial::{Baseline, Failure, Io, Outcome, Progress, REQUEST, Sample, Session},
+    srng_hw::{Register, Space},
+    transport::BootIdentity,
+};
+
+const CAPTURE: &str = include_str!("fixtures/wave7-umac-idle-control.txt");
+const NAMES: [&str; 2] = ["c000000.wifi", "soc@0:wifi"];
+const BOOTS: [BootIdentity; 2] = [
+    BootIdentity {
+        device: NonZeroU64::MIN,
+        generation: NonZeroU64::MIN,
+    },
+    BootIdentity {
+        device: NonZeroU64::MIN.saturating_add(1),
+        generation: NonZeroU64::MIN,
+    },
+];
+const BASELINE: u32 = 0x7de;
+
+type Registers = BTreeMap<u32, u32>;
+
+fn hex_field(line: &str, key: &str) -> Result<u32, String> {
+    let value = line
+        .split_whitespace()
+        .find_map(|field| field.strip_prefix(key))
+        .ok_or_else(|| format!("missing {key} in {line}"))?;
+    u32::from_str_radix(value, 16).map_err(|error| error.to_string())
+}
+
+fn capture(member: usize, phase: &str) -> Result<Registers, String> {
+    let name = NAMES[member];
+    let mut regs = BTreeMap::new();
+    for line in CAPTURE
+        .lines()
+        .filter(|line| line.contains(name) && line.contains("register="))
+    {
+        regs.insert(hex_field(line, "register=")?, hex_field(line, "value=")?);
+    }
+    // The exact WBM general-enable preflight is recorded by the
+    // mode-22 experiment's admission, not in its idle-step record.
+    regs.insert(0xa3_4000, 0x7d);
+    let line = CAPTURE
+        .lines()
+        .find(|line| {
+            line.contains("idle-step")
+                && line.contains(name)
+                && line
+                    .split_whitespace()
+                    .any(|field| field.strip_prefix("phase=") == Some(phase))
+        })
+        .ok_or_else(|| format!("missing {name} {phase}"))?;
+    for (key, address) in [
+        ("fsm=", 0xa4_2004),
+        ("intf=", 0xa4_2008),
+        ("err=", 0xa4_200c),
+        ("signal=", 0xa4_00d8),
+        ("nonempty=", 0xa4_00dc),
+        ("wbm=", 0xa3_405c),
+        ("sequence=", 0xa3_4070),
+    ] {
+        regs.insert(address, hex_field(line, key)?);
+    }
+    Ok(regs)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Fault {
+    Read,
+    Write,
+    Changed,
+    Deadline,
+    Barrier,
+}
+
+#[derive(Debug)]
+struct Hardware {
+    boots: [BootIdentity; 2],
+    registers: [Registers; 2],
+    held: [Registers; 2],
+    restored: [Registers; 2],
+    clock: u64,
+    writes: Vec<(usize, Register, u32)>,
+    fail_after_write: Option<(usize, bool)>,
+    fail_read: Option<usize>,
+}
+
+impl Hardware {
+    fn new() -> Result<Self, String> {
+        Ok(Self {
+            boots: BOOTS,
+            registers: [capture(0, "before")?, capture(1, "before")?],
+            held: [capture(0, "held")?, capture(1, "held")?],
+            restored: [capture(0, "restored")?, capture(1, "restored")?],
+            clock: 1,
+            writes: Vec::new(),
+            fail_after_write: None,
+            fail_read: None,
+        })
+    }
+
+    fn set(&mut self, member: usize, offset: u32, word: u32) {
+        self.registers[member].insert(offset, word);
+    }
+
+    fn word(&self, member: usize) -> Option<u32> {
+        self.registers[member].get(&REQUEST.offset).copied()
+    }
+
+    fn read(&self, member: usize) -> Result<Sample, Fault> {
+        Sample::read(self.boots[member], |register| {
+            if register.space != Space::Device {
+                return Err(Fault::Read);
+            }
+            self.registers[member]
+                .get(&register.offset)
+                .copied()
+                .ok_or(Fault::Read)
+        })
+        .map_err(|_| Fault::Read)
+    }
+
+    fn aggregate(&mut self, member: usize, asserted: bool) {
+        // Hypothetical complete indications, not physical evidence.
+        self.set(member, 0xa4_00d8, if asserted { 0x1f } else { 0x14 });
+        self.set(
+            member,
+            0xa3_405c,
+            if asserted { 0x17_ffff } else { 0x17_4fff },
+        );
+        self.set(member, 0xa3_4070, if asserted { 0x10 } else { 0 });
+    }
+}
+
+impl Io for Hardware {
+    type Error = Fault;
+
+    fn now(&mut self) -> Result<u64, Fault> {
+        self.clock += 1;
+        Ok(self.clock)
+    }
+
+    fn sample(&mut self, member: usize) -> Result<Sample, Fault> {
+        if self.fail_read == Some(member) {
+            self.fail_read = None;
+            return Err(Fault::Read);
+        }
+        self.read(member)
+    }
+
+    fn change(
+        &mut self,
+        member: usize,
+        original: Baseline,
+        asserted: bool,
+        deadline: u64,
+    ) -> Result<(), Fault> {
+        let sample = self.read(member)?;
+        if !original.matches(sample, !asserted) || (asserted && sample.baseline() != Some(original))
+        {
+            return Err(Fault::Changed);
+        }
+        if self.now()? >= deadline {
+            return Err(Fault::Deadline);
+        }
+        let value = original.word(asserted);
+        self.writes.push((member, REQUEST, value));
+        self.set(member, REQUEST.offset, value);
+        // Replay the actual captured state changes in the model. The only
+        // software write above is the request register itself.
+        let words = if asserted {
+            &self.held[member]
+        } else {
+            &self.restored[member]
+        };
+        for offset in [
+            0xa4_2004, 0xa4_2008, 0xa4_200c, 0xa4_00d8, 0xa4_00dc, 0xa3_405c, 0xa3_4070,
+        ] {
+            self.registers[member].insert(offset, *words.get(&offset).ok_or(Fault::Read)?);
+        }
+        if self.fail_after_write == Some((member, asserted)) {
+            self.fail_after_write = None;
+            return Err(Fault::Write);
+        }
+        Ok(())
+    }
+}
+
+fn trial(deadline: u64, polls: u32) -> Result<Session<Fault>, String> {
+    Session::new(BOOTS, deadline, 200, polls).ok_or_else(|| "invalid trial".into())
+}
+
+fn start(session: &mut Session<Fault>, hw: &mut Hardware) {
+    // All baseline reads precede either request.
+    assert_eq!(session.advance(hw), Progress::Waiting);
+    assert!(hw.writes.is_empty());
+    assert_eq!(session.advance(hw), Progress::Waiting);
+    assert_eq!(hw.writes, [(0, REQUEST, BASELINE | 1)]);
+    assert_eq!(session.advance(hw), Progress::Waiting);
+    assert_eq!(
+        hw.writes,
+        [(0, REQUEST, BASELINE | 1), (1, REQUEST, BASELINE | 1)]
+    );
+}
+
+fn finish(session: &mut Session<Fault>, hw: &mut Hardware) -> Result<Outcome, String> {
+    for _ in 0..30 {
+        if let Progress::Finished(result) = session.advance(hw) {
+            return Ok(result);
+        }
+    }
+    Err("diagnostic failed to terminate".into())
+}
+
+fn assert_restored(session: &Session<Fault>, hw: &Hardware) -> Result<(), String> {
+    for (index, member) in session.members().iter().enumerate() {
+        let original = member.baseline.ok_or("missing original")?;
+        let restored = member.restored.ok_or("missing restored")?;
+        let baseline = original.sample.baseline().ok_or("invalid original")?;
+        assert!(baseline.matches(restored.sample, false));
+        assert_eq!(hw.word(index), Some(baseline.word(false)));
+        assert!(restored.begin_ns <= restored.end_ns);
+        assert!(original.end_ns < restored.begin_ns);
+    }
+    Ok(())
+}
+
+#[test]
+fn actual_mode22_stall_is_negative_but_restores_both_requests() -> Result<(), String> {
+    let mut hw = Hardware::new()?;
+    let mut session = trial(1000, 4)?;
+    start(&mut session, &mut hw);
+    assert_eq!(finish(&mut session, &mut hw)?, Outcome::NotIndicated);
+    assert_eq!(session.failure(), None);
+    assert_eq!(session.polls(), 4);
+    assert_restored(&session, &hw)?;
+    assert_eq!(
+        hw.writes,
+        [
+            (0, REQUEST, 0x7df),
+            (1, REQUEST, 0x7df),
+            (1, REQUEST, 0x7de),
+            (0, REQUEST, 0x7de),
+        ]
+    );
+    for member in session.members() {
+        assert!(member.confirmed && member.restore_attempted);
+        assert_eq!(member.held.changes(), 1);
+        let held = member.held.last().ok_or("missing held observation")?;
+        assert_eq!(held.words.state, 0x11);
+        assert_eq!(held.words.interface, 0x0063_000f);
+        assert_eq!(held.words.signals, 0x14);
+        assert_eq!(held.words.wbm, 0x17_4fff);
+        assert_eq!(held.words.sequence, 0);
+        // The immediately restored FSM may still be busy, as observed
+        // physically. Do not equate restoration with sequencer reset.
+        let restored = member.restored.ok_or("missing restored")?;
+        assert_eq!(restored.sample.idle.sequencer.busy(), Some(true));
+    }
+    let writes = hw.writes.clone();
+    assert_eq!(
+        session.advance(&mut hw),
+        Progress::Finished(Outcome::NotIndicated)
+    );
+    assert_eq!(hw.writes, writes);
+    Ok(())
+}
+
+#[test]
+fn aggregate_indication_requires_both_members_in_same_pass() -> Result<(), String> {
+    let mut hw = Hardware::new()?;
+    // The original delay fields can differ and must never be replaced.
+    hw.set(1, REQUEST.offset, 0x3fe);
+    let mut session = trial(1000, 10)?;
+    assert_eq!(session.advance(&mut hw), Progress::Waiting);
+    assert_eq!(session.advance(&mut hw), Progress::Waiting);
+    assert_eq!(session.advance(&mut hw), Progress::Waiting);
+    hw.aggregate(0, true);
+    assert_eq!(session.advance(&mut hw), Progress::Waiting);
+    hw.aggregate(0, false);
+    hw.aggregate(1, true);
+    assert_eq!(session.advance(&mut hw), Progress::Waiting);
+    assert_eq!(hw.writes.len(), 2);
+    hw.aggregate(0, true);
+    assert_eq!(session.advance(&mut hw), Progress::Waiting);
+    assert_eq!(finish(&mut session, &mut hw)?, Outcome::Indicated);
+    assert_eq!(session.polls(), 3);
+    assert_restored(&session, &hw)?;
+    assert_eq!(
+        hw.writes,
+        [
+            (0, REQUEST, 0x7df),
+            (1, REQUEST, 0x3ff),
+            (1, REQUEST, 0x3fe),
+            (0, REQUEST, 0x7de),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn second_uncertain_assertion_is_restored_without_republishing() -> Result<(), String> {
+    let mut hw = Hardware::new()?;
+    hw.fail_after_write = Some((1, true));
+    let mut session = trial(1000, 4)?;
+    start(&mut session, &mut hw);
+    assert_eq!(finish(&mut session, &mut hw)?, Outcome::Failed);
+    assert_eq!(
+        session.failure(),
+        Some((Some(1), Failure::Access(Fault::Write)))
+    );
+    assert!(session.members()[1].attempted);
+    assert!(!session.members()[1].confirmed);
+    assert_restored(&session, &hw)?;
+    assert_eq!(
+        hw.writes,
+        [
+            (0, REQUEST, 0x7df),
+            (1, REQUEST, 0x7df),
+            (1, REQUEST, 0x7de),
+            (0, REQUEST, 0x7de),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn ambiguous_restore_error_survives_successful_readback_and_other_member_restores()
+-> Result<(), String> {
+    let mut hw = Hardware::new()?;
+    let mut session = trial(1000, 1)?;
+    start(&mut session, &mut hw);
+    hw.fail_after_write = Some((1, false));
+    assert_eq!(finish(&mut session, &mut hw)?, Outcome::Failed);
+    assert_eq!(
+        session.members()[1].restore_failure,
+        Some(Failure::Access(Fault::Write))
+    );
+    assert_eq!(session.members()[0].restore_failure, None);
+    assert_restored(&session, &hw)?;
+    assert_eq!(hw.writes.len(), 4);
+    Ok(())
+}
+
+#[test]
+fn foreign_or_unqualified_peer_prevents_any_request() -> Result<(), String> {
+    for (offset, value) in [
+        (0xa4_0014, 0x5d),
+        (REQUEST.offset, 0x7df),
+        (REQUEST.offset, 0x1_07de),
+        (0xa4_00d0, 1),
+        (0xa4_00d4, 3),
+        (0xa4_00e0, 1),
+        (0xa3_804c, 0),
+        (0xa3_4000, 0x7c),
+        (0xa4_2004, 0x11),
+        (0xa4_200c, 1),
+    ] {
+        let mut hw = Hardware::new()?;
+        hw.set(1, offset, value);
+        let mut session = trial(1000, 4)?;
+        assert_eq!(finish(&mut session, &mut hw)?, Outcome::Failed);
+        assert!(hw.writes.is_empty());
+        assert_eq!(session.failure(), Some((Some(1), Failure::Configuration)));
+    }
+    let mut hw = Hardware::new()?;
+    hw.boots[1] = BOOTS[0];
+    let mut session = trial(1000, 4)?;
+    assert_eq!(finish(&mut session, &mut hw)?, Outcome::Failed);
+    assert_eq!(session.failure(), Some((Some(1), Failure::Foreign)));
+    assert!(hw.writes.is_empty());
+    assert!(Session::<Fault>::new([BOOTS[0]; 2], 100, 100, 1).is_none());
+    Ok(())
+}
+
+#[test]
+fn changed_peer_configuration_is_never_overwritten_during_restore() -> Result<(), String> {
+    let mut hw = Hardware::new()?;
+    let mut session = trial(1000, 4)?;
+    start(&mut session, &mut hw);
+    hw.set(1, 0xa4_00d0, 1);
+    assert_eq!(finish(&mut session, &mut hw)?, Outcome::Failed);
+    assert_eq!(
+        session.members()[1].restore_failure,
+        Some(Failure::Configuration)
+    );
+    assert_eq!(hw.word(1), Some(BASELINE | 1));
+    assert_eq!(hw.word(0), Some(BASELINE));
+    assert_eq!(
+        hw.writes,
+        [
+            (0, REQUEST, 0x7df),
+            (1, REQUEST, 0x7df),
+            (0, REQUEST, 0x7de),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn request_deadline_does_not_consume_restoration_budget() -> Result<(), String> {
+    let mut hw = Hardware::new()?;
+    let mut session = trial(100, 2000)?;
+    start(&mut session, &mut hw);
+    hw.clock = 100;
+    assert_eq!(finish(&mut session, &mut hw)?, Outcome::NotIndicated);
+    assert_eq!(session.polls(), 0);
+    assert_restored(&session, &hw)?;
+    assert_eq!(hw.writes.len(), 4);
+    Ok(())
+}
+
+#[test]
+fn lost_outer_barrier_prevents_even_restore_writes_and_retains_attempt() -> Result<(), String> {
+    let mut hw = Hardware::new()?;
+    let mut session = trial(1000, 4)?;
+    assert_eq!(session.advance(&mut hw), Progress::Waiting);
+    assert_eq!(session.advance(&mut hw), Progress::Waiting);
+    session.abandon(Fault::Barrier);
+    assert_eq!(
+        session.advance(&mut hw),
+        Progress::Finished(Outcome::Failed)
+    );
+    assert_eq!(
+        session.failure(),
+        Some((None, Failure::Barrier(Fault::Barrier)))
+    );
+    assert!(session.members()[0].attempted);
+    assert!(session.members()[0].restored.is_none());
+    assert_eq!(hw.writes, [(0, REQUEST, BASELINE | 1)]);
+    Ok(())
+}
+
+#[test]
+fn history_retains_first_eight_distinct_states_and_actual_final_observation() -> Result<(), String>
+{
+    let mut hw = Hardware::new()?;
+    let mut session = trial(1000, 12)?;
+    start(&mut session, &mut hw);
+    for value in 1..=12 {
+        hw.set(0, 0xa4_2008, 0x0063_0000 | value);
+        assert_eq!(session.advance(&mut hw), Progress::Waiting);
+    }
+    assert_eq!(finish(&mut session, &mut hw)?, Outcome::NotIndicated);
+    let history = &session.members()[0].held;
+    assert_eq!(history.changes(), 13);
+    assert_eq!(history.transitions().count(), 8);
+    assert_eq!(
+        history.last().ok_or("missing final")?.words.interface,
+        0x0063_000c
+    );
+    assert_eq!(
+        history
+            .transitions()
+            .map(|step| step.words.interface)
+            .collect::<Vec<_>>(),
+        [
+            0x0063_000f,
+            0x0063_0001,
+            0x0063_0002,
+            0x0063_0003,
+            0x0063_0004,
+            0x0063_0005,
+            0x0063_0006,
+            0x0063_0007
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn actual_sequencer_error_and_unavailable_read_are_not_normal_negative_results()
+-> Result<(), String> {
+    for read_error in [false, true] {
+        let mut hw = Hardware::new()?;
+        let mut session = trial(1000, 4)?;
+        start(&mut session, &mut hw);
+        if read_error {
+            hw.fail_read = Some(1);
+        } else {
+            hw.set(1, 0xa4_200c, 1);
+        }
+        assert_eq!(finish(&mut session, &mut hw)?, Outcome::Failed);
+        assert_eq!(
+            session.failure(),
+            Some((
+                Some(1),
+                if read_error {
+                    Failure::Access(Fault::Read)
+                } else {
+                    Failure::Status
+                }
+            ))
+        );
+        assert_restored(&session, &hw)?;
+        assert_eq!(hw.writes.len(), 4);
+    }
+    Ok(())
+}

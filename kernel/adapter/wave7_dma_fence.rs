@@ -510,6 +510,36 @@ mod linux {
         }
     }
 
+    impl dp_hw::idle_trial::Io for MloIo<'_> {
+        type Error = Error;
+
+        fn now(&mut self) -> Result<u64> {
+            use kernel::time::{ClockSource, Monotonic};
+            u64::try_from(Monotonic::ktime_get()).map_err(|_| EIO)
+        }
+
+        fn sample(&mut self, member: usize) -> Result<dp_hw::idle_trial::Sample> {
+            self.0
+                .get(member)
+                .ok_or(EINVAL)?
+                .with(|armed| armed.fixed_mapping()?.observe_umac_idle_trial())
+        }
+
+        fn change(
+            &mut self,
+            member: usize,
+            original: dp_hw::idle_trial::Baseline,
+            asserted: bool,
+            deadline: u64,
+        ) -> Result {
+            self.0.get(member).ok_or(EINVAL)?.with(|armed| {
+                armed
+                    .fixed_mapping()?
+                    .change_umac_idle_request(original, asserted, deadline)
+            })
+        }
+    }
+
     fn parser_error(error: dp_hw::wbm::parser::Error<Error>) -> Error {
         use dp_hw::wbm::parser::Error as ParserError;
         match error {
@@ -851,6 +881,52 @@ mod linux {
                             .map_err(parser_error)?,
                     ));
                 }
+                Ok(progress)
+            })
+        }
+
+        /// One bounded idle diagnostic pass, with all earlier local gates
+        /// and the original parser completion verified under the same
+        /// powered pair lock before and after the operation.
+        #[inline(never)]
+        pub(crate) fn idle_step_group(
+            &mut self,
+            peer: &mut Self,
+            firmware: [&UserPd; 2],
+            stops: [&dp_hw::HostSourceStop; 2],
+            admission: &mut dp_hw::wbm::admission::Session,
+            parser: &mut dp_hw::wbm::parser::Session,
+            idle: &mut dp_hw::idle_trial::Session<Error>,
+        ) -> Result<dp_hw::idle_trial::Progress> {
+            validate_group(firmware[0], firmware[1])?;
+            let boots = [self.owner.boot(), peer.owner.boot()];
+            if admission.boots() != boots || parser.boots() != boots || idle.boots() != boots {
+                return Err(EINVAL);
+            }
+            for ((session, member), stop) in [&*self, &*peer].into_iter().zip(firmware).zip(stops) {
+                validate_powered_member(&session.owner, member)?;
+                if stop.boot() != session.owner.boot() {
+                    return Err(EINVAL);
+                }
+            }
+            firmware[0].with_powered_group(firmware[1], || {
+                self.verify_receive_held(stops[0])?;
+                peer.verify_receive_held(stops[1])?;
+                admission
+                    .verify_closed(&mut MloIo([&self.owner, &peer.owner]))
+                    .map_err(admission_error)?;
+                parser
+                    .verify(&mut MloIo([&self.owner, &peer.owner]))
+                    .map_err(parser_error)?;
+                let progress = idle.advance(&mut MloIo([&self.owner, &peer.owner]));
+                self.verify_receive_held(stops[0])?;
+                peer.verify_receive_held(stops[1])?;
+                admission
+                    .verify_closed(&mut MloIo([&self.owner, &peer.owner]))
+                    .map_err(admission_error)?;
+                parser
+                    .verify(&mut MloIo([&self.owner, &peer.owner]))
+                    .map_err(parser_error)?;
                 Ok(progress)
             })
         }

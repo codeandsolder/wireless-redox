@@ -102,6 +102,51 @@ fn report_cache_results(probe: &wireless_ath12k::reo::CacheProbe<Error>) {
     }
 }
 
+/// Keep each sample in its own bounded kernel log record.
+#[inline(never)]
+fn report_idle_trial(trial: &wireless_ath12k::dp_hw::idle_trial::Session<Error>) {
+    pr_info!(
+        "Wave7 ordinary idle diagnostic: outcome={:?} polls={} failure={:?}\n",
+        trial.outcome(),
+        trial.polls(),
+        trial.failure()
+    );
+    for (member, record) in trial.members().iter().enumerate() {
+        pr_info!(
+            "Wave7 ordinary idle member: member={} attempted={} confirmed={} restore_attempted={} restore_failure={:?} samples={} changes={}\n",
+            member,
+            record.attempted,
+            record.confirmed,
+            record.restore_attempted,
+            record.restore_failure,
+            record.held.samples(),
+            record.held.changes()
+        );
+        pr_info!(
+            "Wave7 ordinary idle baseline: member={} sample={:?}\n",
+            member,
+            record.baseline
+        );
+        for transition in record.held.transitions() {
+            pr_info!(
+                "Wave7 ordinary idle transition: member={} sample={:?}\n",
+                member,
+                transition
+            );
+        }
+        pr_info!(
+            "Wave7 ordinary idle last held: member={} sample={:?}\n",
+            member,
+            record.held.last()
+        );
+        pr_info!(
+            "Wave7 ordinary idle restored: member={} sample={:?}\n",
+            member,
+            record.restored
+        );
+    }
+}
+
 /// The exact pair for the original group, in physical chip order rather
 /// than probe order. Only the original recovery cursor can create members.
 pub(crate) struct Pair<'a, P: htc::Protocol> {
@@ -656,6 +701,7 @@ pub(crate) struct PoweredStops {
     wbm: KBox<wireless_ath12k::dp_hw::wbm::admission::Session>,
     parser: wireless_ath12k::dp_hw::wbm::parser::Session,
     parser_deadline: Option<u64>,
+    idle: Option<KBox<wireless_ath12k::dp_hw::idle_trial::Session<Error>>>,
 }
 
 impl PoweredStops {
@@ -674,6 +720,7 @@ impl PoweredStops {
                 pre_off.origins.map(|origin| origin.boot),
             ),
             parser_deadline: None,
+            idle: None,
             pre_off,
             ce: pair.resources().map(fence::PoweredCe::new),
             sources: [None, None],
@@ -713,6 +760,15 @@ impl PoweredStops {
     /// is independently reobserved between stages.
     #[inline(never)]
     pub(crate) fn halt<P: htc::Protocol>(&mut self, pair: &Pair<'_, P>) -> Result {
+        use wireless_ath12k::dp_hw::idle_trial::Outcome;
+        if let Some(trial) = &self.idle
+            && !matches!(
+                trial.outcome(),
+                Some(Outcome::Indicated | Outcome::NotIndicated)
+            )
+        {
+            return Err(EBUSY);
+        }
         self.pre_off.matches(pair)?;
         self.prepare_sources(pair)?;
         let off = self.pre_off.stop(pair)?;
@@ -786,6 +842,89 @@ impl PoweredStops {
             &mut self.wbm,
             &mut self.parser,
             deadline,
+        )?;
+        self.pre_off.verify_after_off(pair)?;
+        Ok(progress)
+    }
+
+    /// Reversible ordinary common idle diagnostic after the corrected
+    /// REO trial, original WLAN OFF and every previously qualified local
+    /// stop including parser cache-1. Retain the single cursor even when
+    /// a request, readback or outer barrier fails. Never call this in a
+    /// normal runtime recovery or as a substitute for a physical fence.
+    #[inline(never)]
+    pub(crate) fn probe_idle<P: htc::Protocol>(
+        &mut self,
+        pair: &Pair<'_, P>,
+    ) -> Result<wireless_ath12k::dp_hw::idle_trial::Outcome> {
+        use kernel::time::{ClockSource, Delta, Monotonic, delay};
+        use wireless_ath12k::dp_hw::idle_trial::{Progress, Session};
+        self.pre_off.matches(pair)?;
+        if let Some(trial) = self.idle.as_ref() {
+            // Terminal diagnostic evidence is historical and never
+            // authorizes repeating the experiment.
+            return trial.outcome().ok_or(EBUSY);
+        }
+        if self
+            .pre_off
+            .cache_probe
+            .as_ref()
+            .and_then(|probe| probe.restored())
+            .is_none()
+        {
+            return Err(EBUSY);
+        }
+        self.flush_parser(pair)?;
+        // Mode 22 used 2000 polls; a separate monotonic deadline bounds
+        // actual MMIO time. Give restoration an independent bounded pass.
+        const BUDGET: u64 = 2_000_000_000;
+        let now = u64::try_from(Monotonic::ktime_get()).map_err(|_| EIO)?;
+        self.idle = Some(KBox::new(
+            Session::new(
+                self.pre_off.origins.map(|origin| origin.boot),
+                now.saturating_add(BUDGET),
+                BUDGET,
+                2000,
+            )
+            .ok_or(EINVAL)?,
+            GFP_KERNEL,
+        )?);
+        loop {
+            let progress = self.idle_step(pair);
+            match progress {
+                Ok(Progress::Waiting) => delay::fsleep(Delta::from_micros(50)),
+                Ok(Progress::Finished(outcome)) => {
+                    report_idle_trial(self.idle.as_deref().ok_or(EINVAL)?);
+                    return Ok(outcome);
+                }
+                Err(reason) => {
+                    let trial = self.idle.as_deref_mut().ok_or(EINVAL)?;
+                    trial.abandon(reason);
+                    report_idle_trial(trial);
+                    return Err(reason);
+                }
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn idle_step<P: htc::Protocol>(
+        &mut self,
+        pair: &Pair<'_, P>,
+    ) -> Result<wireless_ath12k::dp_hw::idle_trial::Progress> {
+        self.pre_off.verify_after_off(pair)?;
+        let [first, second] = &mut self.ce;
+        let stops = [
+            self.sources[0].as_deref().ok_or(EINVAL)?,
+            self.sources[1].as_deref().ok_or(EINVAL)?,
+        ];
+        let progress = first.idle_step_group(
+            second,
+            pair.firmware(),
+            stops,
+            &mut self.wbm,
+            &mut self.parser,
+            self.idle.as_deref_mut().ok_or(EINVAL)?,
         )?;
         self.pre_off.verify_after_off(pair)?;
         Ok(progress)
