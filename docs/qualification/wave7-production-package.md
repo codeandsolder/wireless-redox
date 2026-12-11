@@ -2313,3 +2313,31 @@ before fixture assignments (217f59ea). Re-ran actual provider contract
 All pass; logs admissions/wave7-packaging-regression-20261211-0914.
 No additional full FIT rebuild. Production release pin remains gated
 by the concrete native entry and physical DMA-fence owners.
+
+### Single admission and full source/package regression (09:40 CET)
+
+The development helper now reads the exact four ABI witnesses directly
+from one completed diagnostic admission (ded8ebc4); it rejects an absent,
+changed, missing or additional witness before any build. The prior
+separate ABI argument is removed. Actual 8bdbc0c9 powered-idle build
+against the re-admitted fourth kernel passed all 3380 stack frames,
+61 original module closure entries, 10189 linked exports, 335 imports
+and the expanded contract. Module SHA256
+93e4d4bd407cae1733692c0418a0fbfc437635a063359c782e95f56ab1051090,
+note 653a61f37a1bee5b8b777f6a6ab469196261e545deaa66e653b0876f39022c9a.
+Evidence admissions/wave7-development-mlo-receipts-20261211-0922.
+The prior a0d84849 artifact was superseded and removed, retaining its
+original qualification receipt. The later cda9f06a owner correction
+prevents raw hardware MLO commands bypassing typed admission; use the
+final exact qualified successor, not either earlier build.
+
+Re-ran exact prepared source inventory (1166 original paths, generated
+outputs separately qualified), real Kbuild build-ID and byte-for-byte
+package stripping contracts, and actual signed APK inventory, identity,
+kernel payload and ELF dependency closure against the original fourth
+OpenWrt build. All pass, including the negative cases. Evidence:
+admissions/wave7-package-source-regression-20261211-0937. The normal
+production provider ed38d918 already includes 10636 linked built-in
+exports and the complete 21-export PPE direct-switch surface, in
+addition to the no-bounce DMA API; existing sealed provider receipt
+remains the appropriate normal ABI for the current production owner.
