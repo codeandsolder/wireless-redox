@@ -631,3 +631,42 @@ record into that key at task entry. The context wrapper tail jump and key load
 are one Hexagon packet (parse bits 1,1,3). Lookup uses the UGP+0x44 pointer table
 and UGP+0x48 bound, then reads object+8. This establishes TLS argument provenance,
 not physical ingress quiescence. Evidence is recorded in #417 comment 7608380321.
+
+#### Clock telemetry and broadcast TTLM reconciliation (2026-12-11)
+
+Job 266 conflicted with published clock telemetry #224 (006fc00c).
+Recovery 7caacaf9 retains both the original group-probe WMI payload
+extent and typed clock snapshot/offset delivery. The original boot and
+hardware-link fixture now admits the advertised clock snapshot service
+without implicitly enabling any optional firmware service. 387 hosted
+tests across 22 targets passed.
+
+c0535469 separates negotiated HTT dispatch and peer receipt conversion
+and splits HIF startup preparation from pinned owner allocation. Exact
+ARM64 qualification measured HIF prepare 544 B and from_prepared
+1808 B, replacing the 2064 B aggregate frame. Both driver (1952 B) and
+adapter-check (2000 B) passed the 2048 B budget. Hosted and strict
+Clippy passed on that source.
+
+The subsequently published broadcast TTLM #232 (10cd0fc9) is merged
+at d6965f81, preserving its dedicated CE authorization and cancellation,
+all scoped command validation, both production modules and the exact
+multi-radio initialization fixture. 432 hosted checks across 25 targets
+passed. ARM64 driver and adapter-check maxima were 1856 B and 2000 B.
+e49e9645 factors scan and key receipt conversion after the additional
+broadcast report increased ingress dispatch beyond the strict lint limit.
+
+The #417 byte-verified replay additionally confirms four ordered
+event-hook slots at +0x670/+0x67c/+0x688/+0x694 on the original WMI
+object, null-slot skipping and early termination on 0x18/0x1c.
+Startup installs the fourth classifier and requests a 0x7cc-byte
+WMI allocation with flags 3; the allocation zero-fill branch and
+original root pointer store are verified. Earlier hooks are not proven
+permanently null. The evidence therefore supports conditional common
+sender ordering, not a physical ingress fence. See #417 comment
+7608805305 and checksummed Acer replay.
+
+Final exact-source e49e9645: 432/432 hosted tests, 25 targets,
+strict Clippy with -D warnings passed; native ARM64 1053 driver
+frames maximum 1856 B and 1488 adapter frames maximum 2000 B.
+Both objects satisfy the unmodified 2048 B limit.
