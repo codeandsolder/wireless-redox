@@ -1737,3 +1737,26 @@ Exact-source 157 focused tests pass. 83f2c8c9 is test-only follow-up;
 no change to its native source. Branch integration/wave7-monitor-fault-20261211
 is separate from original third FIT. No hardware action authorized.
 Handoff #272 comment 7607196595, #404 comment 7607196080.
+
+Independent vendor corroboration: Acer
+firmware/wave7/research/20261210-dbr-sounding/host-cmn/hal_srng.c
+1964-1965 and 2201; dp_htt.c 1018-1031.
+SHA256 hal_srng.c e7faaf5618b819db37b1b5bec6bef086bc77439cffd541013defaba74de4b2db,
+dp_htt.c 5631e0d89eed70a08f5b873398407cf5a6740391d38d315bf300c73d172c1ace.
+Both multiply source low threshold by entry size and send that count.
+Vendor HAL LMAC enum IDs are host table slots (conditional features
+change their numbering), not HTT ring IDs: dp_htt.c 858-871,
+930-963, 977-994 explicitly translates type/route and sends the
+original pointer DMA addresses. Do not copy different vendor enum
+numbers into the upstream-derived host-owned pointer table.
+
+Exact d51cc1e6 + 31ee7537/e4b071ef (8078400f) linked ARM64 module:
+SHA256 c7f679f274053e2868deda48e1d33234056a424cf827e258bfe51317eb5342cd,
+2868 measured frames (1215 module,879 ath12k,448 mac80211,
+253 cfg80211,73 ieee80211), max 2032 bytes. ABI hashes unchanged.
+157 focused tests passed. Exact branch test-only follow-ups
+83f2c8c9 and be555037 improve fence retirement assertions and tie
+invariant slot storage to original page lifetime. No native source
+change. Packaging handoff #272 comment 7607376795; private
+ARM64 build outputs removed after receipt. The package owner
+must pin one exact source and independently qualify its artifact.
