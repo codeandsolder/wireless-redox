@@ -135,7 +135,7 @@ impl<R: Copy + Eq> AssociationOwner<R> {
     ///
     /// # Errors
     /// The original shared or host producer still owns the activation.
-    pub fn retire(&mut self) -> Result<(), Error> {
+    pub const fn retire(&mut self) -> Result<(), Error> {
         if self.active().is_some() || self.pending() {
             return Err(Error::Busy);
         }
