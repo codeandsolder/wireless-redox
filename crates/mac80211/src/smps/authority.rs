@@ -383,6 +383,24 @@ impl Authority {
         Ok(self.revision)
     }
 
+    /// Original association identity, including retired authorities.
+    #[must_use = "compare against the original link before handing off controller ownership"]
+    pub const fn binding(&self) -> Binding {
+        self.binding
+    }
+
+    /// Original management addresses, including the exact link peer.
+    #[must_use = "compare with the actual peer owner before publishing a control"]
+    pub const fn addresses(&self) -> Addresses {
+        self.addresses
+    }
+
+    /// Local role of the original association.
+    #[must_use = "keep station and AP controller ownership distinct"]
+    pub const fn role(&self) -> Role {
+        self.role
+    }
+
     /// Current distinct requested/advertised/applied generations.
     #[must_use = "do not collapse requested, advertised and applied state"]
     pub fn view(&self) -> View {

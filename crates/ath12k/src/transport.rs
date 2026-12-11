@@ -14,9 +14,9 @@ use crate::{
     qmi_wlan::{Configuration, Route, RouteError},
     regulatory, regulatory_policy,
     sawf::{self, class_owner as sawf_class, peer_owner as sawf_peer, queue_owner as sawf_queue},
-    scan, spatial_reuse_control as sr_control, twt_dialog, ul_ofdma, vdev, wmi, wmi_calibration,
-    wmi_dfs, wmi_echo, wmi_init, wmi_key, wmi_mgmt, wmi_peer, wmi_regulatory, wmi_startup,
-    wmi_vdev,
+    scan, smps_control as smps, spatial_reuse_control as sr_control, twt_dialog, ul_ofdma, vdev,
+    wmi, wmi_calibration, wmi_dfs, wmi_echo, wmi_init, wmi_key, wmi_mgmt, wmi_peer, wmi_regulatory,
+    wmi_startup, wmi_vdev,
 };
 use core::{
     num::{NonZeroU16, NonZeroU64},
@@ -74,6 +74,8 @@ pub enum Error {
     Peer(peer::Error),
     /// Spatial-reuse publication or authorization was rejected.
     SpatialReuse(sr_control::Error),
+    /// Original SMPS control authorization or ownership was rejected.
+    Smps(smps::Error),
     /// Experimental manual UL trigger ownership or authorization failed.
     UlOfdma(ul_ofdma::Error),
     /// The operation requires the shared group peer registry.
@@ -570,6 +572,10 @@ pub type UlOfdmaFrame = CommandFrame<{ ul_ofdma::MAX_BYTES + 8 }, ul_ofdma::Tick
 pub type SpatialReuseFrame = CommandFrame<36, Option<sr_control::StageTicket>>;
 /// Encoded WMI echo and its original boot-bound wire cookie.
 pub type EchoFrame = CommandFrame<{ wmi_echo::COMMAND_BYTES + 8 }, wmi_echo::Ticket>;
+/// Original firmware SMPS parameter command and controller ticket.
+pub type SmpsPolicyFrame = CommandFrame<28>;
+/// Original peer MIMO-PS projection and mapped HTC reservation.
+pub type SmpsPeerFrame = CommandFrame<36>;
 /// Encoded regulatory scan-list or hardware scan-start command.
 pub type ScanFrame<T = ControlTicket> = ScratchFrame<T>;
 /// Encoded key command; the caller must erase its original sensitive scratch.
@@ -619,6 +625,7 @@ pub(crate) struct Publication {
     twt_radio: Option<ControlTicket>,
     twt_dialog: Option<TwtCommit>,
     sawf: Option<SawfTicket>,
+    smps: Option<ControlTicket>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -652,6 +659,25 @@ enum Purpose {
         vdev_revision: u64,
         rf: bool,
     },
+    Smps(ControlTicket),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SmpsKind {
+    Policy(smps::Ticket),
+    Peer {
+        original: peer::Resolved,
+        revision: u64,
+        selection: wireless_mac80211::smps::Selection,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct SmpsPrepared {
+    ticket: ControlTicket,
+    target: VifTarget,
+    vdev_revision: u64,
+    kind: SmpsKind,
 }
 
 /// A unique prepublication reservation, independent of packet/DMA ownership.
@@ -1092,6 +1118,8 @@ pub struct Transport {
     sawf_publication: Option<(SawfTicket, bool)>,
     sawf_dynamic: Option<sawf::dynamic_owner::Profile>,
     twt_epoch: Option<NonZeroU64>,
+    smps_prepared: Option<SmpsPrepared>,
+    smps_armed: Option<ControlTicket>,
     twt_used: [TwtUse; twt_owner::HANDLES],
     calibration_query: Option<ControlTicket>,
     calibration_report: Option<wmi_calibration::Observation>,
@@ -1158,6 +1186,8 @@ impl TransportSlot {
             sawf_publication: None,
             sawf_dynamic: None,
             twt_epoch: None,
+            smps_prepared: None,
+            smps_armed: None,
             twt_used: [TwtUse::EMPTY; twt_owner::HANDLES],
             calibration_query: None,
             calibration_report: None,
@@ -3254,6 +3284,7 @@ impl Transport {
         if self.lane != Lane::Running
             || ticket.boot() != self.boot
             || self.sawf_publication.is_some()
+            || self.smps_armed.is_some()
         {
             return Err(Error::InvalidReservation);
         }
@@ -3340,6 +3371,7 @@ impl Transport {
         if self.lane != Lane::Running
             || ticket.boot() != self.boot
             || self.sawf_publication.is_some()
+            || self.smps_armed.is_some()
         {
             return Err(Error::InvalidReservation);
         }
@@ -3428,6 +3460,7 @@ impl Transport {
         if self.lane != Lane::Running
             || ticket.boot() != self.boot
             || self.sawf_publication.is_some()
+            || self.smps_armed.is_some()
         {
             return Err(Error::InvalidReservation);
         }
@@ -3457,6 +3490,218 @@ impl Transport {
             // contribution. Subtraction is control accounting, not RF TX.
             self.check_peer_vif(target)
         }
+    }
+
+    fn check_smps_target(&self, target: VifTarget) -> Result<vdev::Snapshot, Error> {
+        self.check_management_vif(target)?;
+        let snapshot = self.vdevs.snapshot(target)?;
+        if snapshot.state.phase != vdev::Phase::Up
+            || self.monitor_pending.is_some()
+            || matches!(self.monitor_mode(), Some(dp_lmac::MonitorMode::Capture(_)))
+        {
+            return Err(Error::Smps(smps::Error::Blocked));
+        }
+        Ok(snapshot)
+    }
+
+    /// Consume the original armed STA policy command and reserve its exact
+    /// acknowledged WMI service. The original controller must retain its
+    /// scope and ticket until actual publication or cancellation.
+    /// # Errors
+    /// Closed RF admission, wrong VDEV/boot, unsupported service or credits.
+    pub fn prepare_smps_policy(
+        &mut self,
+        command: smps::Command,
+    ) -> Result<SmpsPolicyFrame, Error> {
+        if self.smps_prepared.is_some() || self.smps_armed.is_some() {
+            return Err(Error::Smps(smps::Error::Busy));
+        }
+        let (policy, payload) = command.into_parts();
+        let target = policy.target();
+        if self.check_smps_target(target)?.kind != Some(wmi_vdev::Kind::Station) {
+            return Err(Error::Smps(smps::Error::Blocked));
+        }
+        let ready = self.runtime_radio()?;
+        let caps = self.phy_capabilities().ok_or(Error::RadioNotReady)?;
+        if !caps.services.contains(smps::SERVICE) {
+            return Err(Error::Smps(smps::Error::Unsupported));
+        }
+        let ticket = self.next_ticket()?;
+        let mut frame = [0; 28];
+        frame[8..].copy_from_slice(&payload);
+        let mut reservation = self.reserve(ready.plan().endpoint(), payload.len())?;
+        frame[..8].copy_from_slice(&reservation.header.to_wire());
+        reservation.purpose = Purpose::Smps(ticket);
+        self.smps_prepared = Some(SmpsPrepared {
+            ticket,
+            target,
+            vdev_revision: self.vdev_revision,
+            kind: SmpsKind::Policy(policy),
+        });
+        Ok(CommandFrame {
+            frame,
+            reservation,
+            ticket,
+        })
+    }
+
+    /// Reserve the original live peer's MIMO-PS projection. The caller
+    /// retains shared MAC/RF serialization and revalidates the projection
+    /// immediately before CE publication. CE independently checks the
+    /// firmware peer and VDEV revisions, including reassociation.
+    /// # Errors
+    /// Stale projection, wrong VDEV role/address, closed RF or credits.
+    pub fn prepare_smps_peer(
+        &mut self,
+        projection: &smps::PeerProjection,
+        peers: &peer::Registry<'_>,
+        authority: &wireless_mac80211::smps::Authority,
+        ctx: wireless_mac80211::smps::Context,
+        local_tx_nss: wireless_mac80211::smps::Streams,
+    ) -> Result<SmpsPeerFrame, Error> {
+        if self.smps_prepared.is_some() || self.smps_armed.is_some() {
+            return Err(Error::Smps(smps::Error::Busy));
+        }
+        projection
+            .validate(peers, authority, ctx, local_tx_nss)
+            .map_err(Error::Smps)?;
+        let peer = projection.peer();
+        let target = peer.spec.vif;
+        let snapshot = self.check_smps_target(target)?;
+        Self::check_smps_peer_authority(&snapshot, authority)?;
+        let endpoint = self.runtime_radio()?.plan().endpoint();
+        let ticket = self.next_ticket()?;
+        let payload = projection.bytes();
+        let mut frame = [0; 36];
+        frame[8..].copy_from_slice(payload);
+        let mut reservation = self.reserve(endpoint, payload.len())?;
+        frame[..8].copy_from_slice(&reservation.header.to_wire());
+        reservation.purpose = Purpose::Smps(ticket);
+        self.smps_prepared = Some(SmpsPrepared {
+            ticket,
+            target,
+            vdev_revision: self.vdev_revision,
+            kind: SmpsKind::Peer {
+                original: peer,
+                revision: projection.peer_revision(),
+                selection: projection.selection(),
+            },
+        });
+        Ok(CommandFrame {
+            frame,
+            reservation,
+            ticket,
+        })
+    }
+
+    fn check_smps_peer_authority(
+        snapshot: &vdev::Snapshot,
+        authority: &wireless_mac80211::smps::Authority,
+    ) -> Result<(), Error> {
+        let role = match authority.role() {
+            wireless_mac80211::smps::Role::Station => wmi_vdev::Kind::Station,
+            wireless_mac80211::smps::Role::Ap => wmi_vdev::Kind::Ap,
+        };
+        if snapshot.kind != Some(role) || snapshot.address != authority.addresses().local {
+            return Err(Error::Smps(smps::Error::Identity));
+        }
+        Ok(())
+    }
+
+    fn check_smps_prepared(
+        &self,
+        pending: &SmpsPrepared,
+        peers: Option<&peer::Registry<'_>>,
+    ) -> Result<vdev::Snapshot, Error> {
+        if pending.vdev_revision != self.vdev_revision {
+            return Err(Error::Smps(smps::Error::Identity));
+        }
+        let snapshot = self.check_smps_target(pending.target)?;
+        if let SmpsKind::Peer {
+            original, revision, ..
+        } = &pending.kind
+        {
+            let peers = peers.ok_or(Error::PeerRegistryRequired)?;
+            if peers.live_link(original.link)? != *original
+                || peers.tx_revision(original.link)? != *revision
+            {
+                return Err(Error::Smps(smps::Error::Identity));
+            }
+        }
+        Ok(snapshot)
+    }
+
+    /// Hold the original controller or shared MAC authorization through
+    /// actual single-command CE publication. The generic publication path
+    /// cannot consume the prepared SMPS command outside this scope.
+    /// A failed descriptor write leaves the command and authority intact.
+    /// # Errors
+    /// Stale or foreign authorization, closed admission or wrong reservation.
+    pub fn publish_smps<R>(
+        &mut self,
+        ticket: ControlTicket,
+        authorization: smps::Authorization<'_>,
+        peers: Option<&mut peer::Registry<'_>>,
+        submit: impl FnOnce(&mut Self, Option<&mut peer::Registry<'_>>) -> R,
+    ) -> Result<R, Error> {
+        if self.smps_armed.is_some() || self.sawf_publication.is_some() {
+            return Err(Error::InvalidReservation);
+        }
+        let pending = self
+            .smps_prepared
+            .as_ref()
+            .filter(|pending| pending.ticket == ticket)
+            .ok_or(Error::InvalidReservation)?;
+        let snapshot = self.check_smps_prepared(pending, peers.as_deref())?;
+        let policy = match (&pending.kind, authorization) {
+            (
+                SmpsKind::Policy(original),
+                smps::Authorization::Policy {
+                    controller,
+                    evidence,
+                },
+            ) => {
+                controller
+                    .validate_armed(*original, evidence)
+                    .map_err(Error::Smps)?;
+                Some((controller, *original))
+            }
+            (
+                SmpsKind::Peer {
+                    original,
+                    selection,
+                    ..
+                },
+                smps::Authorization::Peer {
+                    authority,
+                    context,
+                    local_tx_nss,
+                },
+            ) => {
+                Self::check_smps_peer_authority(&snapshot, authority)?;
+                smps::validate_peer_selection(
+                    original,
+                    selection,
+                    authority,
+                    context,
+                    local_tx_nss,
+                )
+                .map_err(Error::Smps)?;
+                None
+            }
+            _ => return Err(Error::InvalidReservation),
+        };
+        self.smps_armed = Some(ticket);
+        let result = submit(self, peers);
+        self.smps_armed = None;
+        // Only CE commit may clear the pending record in the scope;
+        // cancellation and direct publication are rejected while armed.
+        if self.smps_prepared.is_none()
+            && let Some((controller, original)) = policy
+        {
+            controller.commit_sent(original);
+        }
+        Ok(result)
     }
 
     fn check_peer_drain(
@@ -3758,6 +4003,28 @@ impl Transport {
         })
     }
 
+    fn validate_smps_reservation(
+        &self,
+        ticket: ControlTicket,
+        peers: Option<&peer::Registry<'_>>,
+        publish: bool,
+    ) -> Result<(), Error> {
+        let pending = self
+            .smps_prepared
+            .as_ref()
+            .filter(|pending| pending.ticket == ticket)
+            .ok_or(Error::InvalidReservation)?;
+        if publish {
+            if self.smps_armed != Some(ticket) {
+                return Err(Error::InvalidReservation);
+            }
+            self.check_smps_prepared(pending, peers)?;
+        } else if self.smps_armed.is_some() {
+            return Err(Error::InvalidReservation);
+        }
+        Ok(())
+    }
+
     fn validate_dependencies(
         &self,
         reservation: &Reservation,
@@ -3825,6 +4092,9 @@ impl Transport {
                     Ok(None)
                 }
             }
+            Purpose::Smps(ticket) => self
+                .validate_smps_reservation(ticket, peers, publish)
+                .map(|()| None),
             Purpose::Key(serial) => self.validate_key(serial, peers, publish).map(Some),
             Purpose::Management(identity) if publish => {
                 self.check_management_vif(identity.target).map(|()| None)
@@ -4080,6 +4350,9 @@ impl Transport {
                     || sr_control::owns_command(payload)
                     || wmi_echo::owns(id)
                     || matches!(id.get(), 0x49001 | 0x49002 | 0x47002)
+                    // Peer parameter selectors must be individually typed;
+                    // the target's nominal force-mode command is a stub.
+                    || matches!(id.get(), 0x22001 | smps::PARAM | smps::PEER_PARAM)
                     || matches!(
                         id,
                         wmi::MessageId::CAL_VERSION_QUERY
@@ -4199,7 +4472,8 @@ impl Transport {
                 | Purpose::UlOfdma(_)
                 | Purpose::TwtRadio(_)
                 | Purpose::TwtDialog(_)
-                | Purpose::SpatialReuse { .. },
+                | Purpose::SpatialReuse { .. }
+                | Purpose::Smps(_),
             ) => Ok(None),
             _ => Err(Error::ControlState),
         }
@@ -4308,7 +4582,8 @@ impl Transport {
                 | Purpose::TwtRadio(_)
                 | Purpose::TwtDialog(_)
                 | Purpose::Sawf(_)
-                | Purpose::SpatialReuse { .. },
+                | Purpose::SpatialReuse { .. }
+                | Purpose::Smps(_),
             ) => Ok(None),
             _ => Err(Error::ControlState),
         }
@@ -4374,7 +4649,8 @@ impl Transport {
             | Purpose::TwtRadio(_)
             | Purpose::TwtDialog(_)
             | Purpose::Sawf(_)
-            | Purpose::SpatialReuse { .. } => None,
+            | Purpose::SpatialReuse { .. }
+            | Purpose::Smps(_) => None,
         };
         let state = self.state_mut(reservation.header.endpoint);
         if state.binding.is_none() || reservation.credits > state.reserved {
@@ -4411,6 +4687,9 @@ impl Transport {
         }
         if matches!(reservation.purpose, Purpose::TwtDialog(_)) {
             self.twt_prepared = None;
+        }
+        if matches!(reservation.purpose, Purpose::Smps(_)) {
+            self.smps_prepared = None;
         }
         if matches!(reservation.purpose, Purpose::TwtRadio(_)) {
             self.twt_radio = self.twt_radio.retire(retirement == Retirement::Published);
@@ -4477,6 +4756,18 @@ impl Transport {
         if self.boot != boot || reservation.boot != boot {
             return Err(Error::WrongBoot);
         }
+        if let Some(ticket) = self.smps_armed
+            && (reservation.purpose != Purpose::Smps(ticket) || publication.smps.is_some())
+        {
+            return Err(Error::InvalidReservation);
+        }
+        if let Some((ticket, committed)) = self.sawf_publication
+            && (reservation.purpose != Purpose::Sawf(ticket)
+                || committed
+                || publication.sawf.is_some())
+        {
+            return Err(Error::InvalidReservation);
+        }
         let command = self.check_publication(reservation)?;
         if command.is_some() && publication.command.is_some() {
             return Err(Error::InvalidReservation);
@@ -4542,6 +4833,9 @@ impl Transport {
                 .validate_publication(ticket, &mut publication.vdevs)?;
             publication.capture_invalidated |= self.capture_owner(ticket.target());
         }
+        if let Purpose::Smps(ticket) = reservation.purpose {
+            publication.smps = Some(ticket);
+        }
         *total = next;
         if let Some(command) = command {
             publication.command = Some(ValidatedCommand(command));
@@ -4559,6 +4853,9 @@ impl Transport {
         self.vdevs.commit_publications(publication.vdevs);
         if let Some(ticket) = publication.sawf {
             self.sawf_publication = Some((ticket, true));
+        }
+        if publication.smps.is_some() {
+            self.smps_prepared = None;
         }
         if let Some(dialog) = publication.twt_dialog {
             self.twt_prepared = None;
@@ -4598,11 +4895,13 @@ impl Transport {
         reservation: Reservation,
         peers: Option<&mut peer::Registry<'_>>,
     ) -> Result<(), RetirementError> {
-        if reservation.management_identity().is_some()
+        if self.smps_armed.is_some()
+            || self.sawf_publication.is_some()
+            || reservation.management_identity().is_some()
             || reservation.ul_ofdma_generation().is_some()
             || matches!(
                 reservation.purpose,
-                Purpose::TwtDialog(_) | Purpose::Sawf(_)
+                Purpose::TwtDialog(_) | Purpose::Sawf(_) | Purpose::Smps(_)
             )
         {
             return Err(RetirementError {

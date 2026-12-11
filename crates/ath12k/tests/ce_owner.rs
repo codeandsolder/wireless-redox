@@ -1454,10 +1454,10 @@ fn radio_initialized_from_with_ul(
             wireless_ath12k::wmi_init::MemoryProfile::Low256,
         )?
     };
-    initialize_discovered_radio(transport, wmi, plan)
+    radio_initialized_with_plan(transport, wmi, plan)
 }
 
-fn initialize_discovered_radio(
+fn radio_initialized_with_plan(
     mut transport: Transport,
     wmi: Endpoint,
     plan: wireless_ath12k::wmi_init::Plan,
@@ -3233,6 +3233,9 @@ fn program_vdev_runtime(
 
 #[path = "support/twt_ingress.rs"]
 mod twt_ingress;
+
+#[path = "support/smps_control_integration.rs"]
+mod smps_control_integration;
 
 #[path = "support/beacon_owner.rs"]
 mod beacon_owner;
@@ -6653,7 +6656,7 @@ fn dynamic_runtime() -> Result<(Transport, Endpoint), String> {
     }
     let plan = check(transport.wmi_plan(Chip::Qcn6432, MemoryProfile::Low256, Decap::NativeWifi))?
         .ok_or("discovery")?;
-    let (transport, _) = initialize_discovered_radio(transport, wmi, plan)?;
+    let (transport, _) = radio_initialized_with_plan(transport, wmi, plan)?;
     let (transport, endpoint) = vdev_runtime_from(transport)?;
     program_vdev_runtime(transport, endpoint)
 }
