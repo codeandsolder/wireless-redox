@@ -132,6 +132,9 @@ impl Wtbl {
         self,
         transport: &mut SessionTransport<'_, L>,
     ) -> Result<Observation, transport::Error<L::Error>> {
+        if transport.epoch() != self.station.epoch {
+            return Err(transport::Error::Session(crate::session::Error::WrongEpoch));
+        }
         let mut storage = [0; Self::REQUEST_BYTES];
         let query = RegisterQuery::encode(&BANKS, &mut storage).map_err(transport::Error::Wire)?;
         let mut banks = [0; BANKS.len()];

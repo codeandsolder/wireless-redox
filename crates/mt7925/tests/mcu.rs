@@ -218,7 +218,12 @@ fn register_query_geometry_matches_physical_batch_capacity() -> Result<(), Error
         let values: Vec<_> = (0..count)
             .map(|i| if i % 2 == 0 { u32::MAX } else { 0x7eff })
             .collect();
-        for (entry, value) in response[4..].chunks_exact_mut(12).zip(&values) {
+        for (entry, value) in response[4..]
+            .as_chunks_mut::<12>()
+            .0
+            .iter_mut()
+            .zip(&values)
+        {
             entry[8..].copy_from_slice(&value.to_le_bytes());
         }
         assert_eq!(query.decode(&response)?.iter().collect::<Vec<_>>(), values);

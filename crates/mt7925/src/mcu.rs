@@ -186,7 +186,9 @@ impl<'a> RegisterQuery<'a> {
         let bytes = storage.get_mut(..len).ok_or(Error::BufferTooShort)?;
         bytes[..REGISTER_PREFIX].fill(0);
         for (entry, address) in bytes[REGISTER_PREFIX..]
-            .chunks_exact_mut(REGISTER_TLV_LEN)
+            .as_chunks_mut::<REGISTER_TLV_LEN>()
+            .0
+            .iter_mut()
             .zip(addresses)
         {
             entry[..4].copy_from_slice(&REGISTER_TLV_HEADER);
@@ -200,7 +202,7 @@ impl<'a> RegisterQuery<'a> {
         if !Self::valid_len(bytes.len()) || bytes[..REGISTER_PREFIX] != [0; REGISTER_PREFIX] {
             return Err(Error::InvalidRegisterRequest);
         }
-        for entry in bytes[REGISTER_PREFIX..].chunks_exact(REGISTER_TLV_LEN) {
+        for entry in bytes[REGISTER_PREFIX..].as_chunks::<REGISTER_TLV_LEN>().0 {
             if entry[..4] != REGISTER_TLV_HEADER
                 || entry[8..] != [0; 4]
                 || !Self::valid_address(u32::from_le_bytes([
@@ -224,7 +226,7 @@ impl<'a> RegisterQuery<'a> {
     ///
     /// # Errors
     /// Truncated, oversized, malformed or unrelated response.
-    pub fn decode<'b>(self, payload: &'b [u8]) -> Result<RegisterValues<'b>, Error> {
+    pub fn decode(self, payload: &[u8]) -> Result<RegisterValues<'_>, Error> {
         if payload.len() < self.0.len() {
             return Err(Error::TruncatedResponse);
         }
@@ -232,8 +234,15 @@ impl<'a> RegisterQuery<'a> {
             return Err(Error::InvalidRegisterResponse);
         }
         for (request, reply) in self.0[REGISTER_PREFIX..]
-            .chunks_exact(REGISTER_TLV_LEN)
-            .zip(payload[REGISTER_PREFIX..].chunks_exact(REGISTER_TLV_LEN))
+            .as_chunks::<REGISTER_TLV_LEN>()
+            .0
+            .iter()
+            .zip(
+                payload[REGISTER_PREFIX..]
+                    .as_chunks::<REGISTER_TLV_LEN>()
+                    .0
+                    .iter(),
+            )
         {
             if reply[..4] != REGISTER_TLV_HEADER {
                 return Err(Error::InvalidRegisterResponse);
@@ -250,7 +259,9 @@ impl<'a> RegisterValues<'a> {
     /// All full-width values in the original address order.
     pub fn iter(self) -> impl ExactSizeIterator<Item = u32> + 'a {
         self.0
-            .chunks_exact(REGISTER_TLV_LEN)
+            .as_chunks::<REGISTER_TLV_LEN>()
+            .0
+            .iter()
             .map(|entry| u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]))
     }
 }
