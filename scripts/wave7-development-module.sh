@@ -42,8 +42,7 @@ vermagic=$(modinfo -F vermagic "$original")
 [[ -n "$vermagic" && " $vermagic " != *" mod_unload "* ]] || fail 'wrong diagnostic module vermagic'
 # The caller's admitted ABI receipt must cover the actual Kbuild inputs,
 # not simply a set of unrelated, valid hashes.
-inputs=$(sha256sum "$kernel/.config" "$kernel/Module.symvers" \
-    "$kernel/rust/libkernel.rmeta" "$kernel/include/generated/autoconf.h")
+inputs=$(kernel_build_abi_receipt "$kernel")
 while IFS= read -r line; do
     rg -Fxq -- "$line" "$abi" || fail 'admitted kernel ABI input differs'
 done <<< "$inputs"

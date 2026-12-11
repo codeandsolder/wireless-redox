@@ -459,6 +459,13 @@ check_kernel_crypto() {
 
 # C boundary frames are enforced by the target compiler; Rust frames
 # additionally use the emitted metadata in the real package recipe.
+# Exact Kbuild witnesses needed by later retained-image module builds.
+kernel_build_abi_receipt() {
+    local kernel=$1
+    sha256sum "$kernel/.config" "$kernel/Module.symvers" \
+        "$kernel/rust/libkernel.rmeta" "$kernel/include/generated/autoconf.h"
+}
+
 check_kernel_frame_gate() {
     local config=$1
     rg -Fxq CONFIG_FRAME_WARN=2048 "$config" || fail "expected 2048-byte production kernel frame threshold"

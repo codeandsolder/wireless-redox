@@ -74,6 +74,9 @@ sha256sum "$fit" "$base/vmlinux-initramfs" "$base/vmlinux-initramfs.debug" "$dtb
     "$inventory" "$tree/public-key.pem" "$package_repo/packages.adb" \
     "$native_apk" "$dfs_apk" "$regdb_apk" "$installed" \
     "$evidence/host-verifier/"{revision,remote-main,regdb.sh} > "$evidence/inputs.sha256"
+# Future development builds can consume this exact ABI receipt directly.
+# Do not derive it later from an independently modified build directory.
+kernel_build_abi_receipt "$kernel" > "$evidence/abi-inputs.sha256"
 check_image_dtb_replay "$tree" "$kernel" "$work" "$dtb"
 cp "$work/dtb-replay.log" "$evidence/"
 check_source_archive "$repo" "$tree" "$archive" "$revision" "$work" \
@@ -157,6 +160,7 @@ uv run --offline --no-project python -B "$here/wave7-root-inventory.py" \
 check_prepared_source "$tree" "$work/pinned/wireless-redox-$revision" \
     "$base/wireless-redox-$revision" "$module"
 sha256sum -c "$evidence/inputs.sha256"
+sha256sum -c "$evidence/abi-inputs.sha256"
 sha256sum -c "$evidence/installed-archives.sha256"
 persist_package_root_receipt "$root" "$work" "$evidence" "$evidence/root-replay.json"
 printf '%s\n' verified-diagnostic-ram > "$evidence/status"
