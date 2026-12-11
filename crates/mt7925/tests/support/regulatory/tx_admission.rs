@@ -1044,7 +1044,7 @@ fn shared_context(channel: Channel) -> Result<wireless_cfg80211::regulatory::Con
     }];
     let policy = rf::Policy {
         channels: &channels,
-        kernel: rf::Source::constraints(&rules),
+        kernel: rf::HostDomain::Managed(rf::Source::constraints(&rules)),
         firmware: rf::Source::constraints(&rules),
         board: rf::Source::constraints(&rules),
         environment: rf::Environment::Indoor,
