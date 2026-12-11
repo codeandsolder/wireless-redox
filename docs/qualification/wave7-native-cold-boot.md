@@ -1002,3 +1002,35 @@ frontend remains discovery-only. Leave this boot running, retain
 Evidence in dev-parser-e36b0750/{initial.txt,upload.log,start.stdout,
 start.stderr,start.rc,running-observation.txt,running-later.txt,
 running-final.txt}. The original sealed FIT was reused unchanged.
+
+### Powered-idle trial on the retained diagnostic image (08:16 CET, December 11)
+
+Reused the fourth staged FIT, confirmed fresh boot
+e838c767-53a0-4bf7-8695-309f09753958 and original kernel note, all
+three remoteprocs initially offline. Uploaded exact module 7976e7bc,
+SHA256 66d5be340a4923620366b6f3a85eb3fa3134a7070acf9dac53ad5ff85133db24.
+One insertion, loaded note
+b78f209fb0ee2d41cd9a70cb63f0c70adf9885bb6e3e96f4ccb84ab18d68e2da.
+Both native PHYs published and reached Runtime; deliberate diagnostic
+selected, then original RXDMA/REO admission rejected Topology(Unpaired),
+EBUSY. Member 0 RxDmaOut1 and member 1 RxDmaOut2 configured, enabled,
+empty, route doorbells 68730622000 and 68730622024 respectively.
+All four REO input samples have zero base/writeback/id/status/route/engine
+and misc=128. No paired REO restoration or ordinary idle trial occurred.
+Original epoch retained, all remoteprocs running, wired management
+reachable. No reset, stock restoration, or NAND write after failure.
+
+Original full endpoint evidence and loaded identity:
+admissions/wave7-powered-idle-physical-trial-20261211-0718/terminal.txt,
+sealed by terminal.sha256. #354 owner notified (GitHub issue comment
+7613136499). Need determine actual receiver geometry/address or absent
+MLO peer setup; do not waive topology admission. The operator's
+continuation followed the cold-cycle request; fresh boot and offline
+remoteprocs verified, but no separate explicit physical-duration report.
+
+The durable shell harness now has explicit coldboot-powered-start
+and retains loaded note evidence even on failure. It waits for the
+actual powered diagnostic terminal result, not initial PHY registration
+or the preceding generic retention message. Completion alone is not
+a physical fence or an Indicated idle outcome. Read the actual paired
+REO and idle receipts. No repeated insertion in the same epoch.
