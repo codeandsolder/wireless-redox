@@ -101,6 +101,21 @@ slot for the association lifetime. No notification supplies a class.
 The immutable transport profile requires explicitly qualified report
 ordering, layout, terminal reuse semantics and on-air TID routing.
 
+Both directions of the geometry map are stable: a host selector must
+not change geometry, and a physical (queue type, remapped TID) must not
+alias multiple host selectors. Stock `dp_htt_sawf_msduq_map`
+0x97fb0..0x97fd4 writes the reverse host selector at peer context
++0x100 + 2 * mapped_tid + (queue_type - 2); 0x97fd8..0x97ff8
+updates the forward slot fields. A contradiction quarantines both
+physical geometries implicated by a remap, or the shared geometry
+implicated by an alias. Later reports cannot revive quarantined
+geometry through a different host selector. The original slot and
+packet receipts remain retained through terminal retirement/fence.
+The wire layout selector is the SoC halfword +0x45c4 at
+`dp_htt_sawf_get_host_queue` 0x969d0..0x969e4: value 0 uses the
+group field; value 1 uses the banked fields. Its service-ready
+provenance and loaded image qualification remain independent.
+
 The boot-scoped dynamic owner selects only observed eligible slots in
 16..31, prefers the original host TID, retains the exact class consumer
 and peer revision, and allocates non-repeating tickets. It cannot
@@ -169,7 +184,16 @@ frame. The focused dynamic test exposed insufficient fixture HTC credits;
 the independent conflict-quarantine test passed. Subsequent commits
 compact assignment tickets, provision realistic fixture credits, test
 a remapped host selector and separate initial peer record construction
-from existing-peer mutation. Exact final qualification is pending.
+from existing-peer mutation. Hosted tests passed 139/139 at f83ae940.
+AArch64 dynamic objects passed 2300-frame audit (2032/1952 B).
+PMLO main ab80e4f8 reconciled at 16f17b8d, preserving both modules;
+actual AArch64 composite passed 2313-frame audit with the same maxima.
+Four oversized integration tests were divided into lifecycle phases;
+the initial reconciled hosted build exposed a CE slice type mismatch.
+Corrected it and implemented bidirectional physical queue uniqueness
+at 57aec2bb, including alias and irrecoverable remap regressions.
+Exact hosted/lint job job_2f2703bc5b8e and native job
+job_1254b4adcd9d qualify the alias-aware checkpoint.
 
 Hosted tests use real peer and shared policy authorities, negotiated
 transport, CE descriptor publication and injected write failure. No live
