@@ -144,9 +144,32 @@ is ARRAY_STRUCT tag 18 with eight-byte elements (descriptor 0x7fc08012).
 The stock extractor 0x15530 verifies the low byte of each element's
 second word is its index and returns the next byte as qtype. Other
 eight-byte arrays occur in the same event, so shape alone is not enough.
-The exact nested tag and live capability enabling evidence still require
-target/capture confirmation. No arbitrary inferred capability bit or
-queue-layout default is installed.
+The nested tag is now recovered independently in the original stock 067
+PD1 builder at 0xb02ea174..0xb02ea1e0 and PD2 at
+0xd030d50c..0xd030d578: outer header 0x00120040, eight eight-byte
+records with header 0x03fa0004. The builder reads the qtype word from
+the runtime table at context+0x39c plus (index+1)*4 and retains the
+original upper halfword. The pinned QSDK13 fw-api tree
+d6cea55b254ce1d500d7c44b569825b5af2ec6fe confirms tag 1018 and
+EXT2 positional field eight. All selected instruction bytes were checked
+against the original hashed firmware blobs. Reproduction and hashes:
+Acer /home/jan/firmware/wave7/research/20261211-sawf-ext2.
+
+The reference service IDs are 311 (SAWF_LEVEL0, class create/disable)
+and 407 (later MSDUQ_RECFG request/indication, not legacy 0x2e).
+The two recovered initializer OR operands for service word 288..319
+combine to 0xb0043228 on both stock PDs, not setting service 311.
+That does not establish absence at runtime; preexisting/conditional
+bits and the actual live SERVICE_AVAILABLE remain authoritative.
+Neither static layout nor service advertisement proves enablement.
+
+The checked borrowed QueueTypes decoder validates the typed dense
+index sequence and exact record size, retains the reserved bytes,
+and locates the table only in the independently qualified stock EXT2
+position. Missing/empty tables supply no affirmative evidence. The
+decoder does not authorize dynamic TX, infer QueueLayout, or set
+WMI INIT resource flags. Native startup retention of the boot-bound
+capability and live feature qualification remain frontend work.
 
 ## Remaining integration
 
