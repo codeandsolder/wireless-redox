@@ -1898,3 +1898,77 @@ The register reader is a primitive for further hardware-table
 qualification, not an enabled WTBL-retirement predicate. The remaining
 physical per-association RX/TXS producer exclusion must be established
 before old WCIDs may be reused.
+
+### Hardware-table cleanup and RX backpressure (2026-12-11)
+
+The preceding single-register implementation is superseded by exact
+register batches (13334936, 876a2396). The firmware accepts a four-byte
+header followed by N tag-zero 12-byte read TLVs without the stock
+four-byte union padding. Stock experiments verified N=1,2,20,123,124
+and exact address echoes; 124 entries fit the 1536-byte receive
+envelope. The native decoder binds every address and extent to its
+original request before completing the transaction.
+
+The peer-removal path now observes the actual LMAC/UMAC tables after
+three qualified SRAM/PLE-clean sweeps. It checks bank selectors and
+clear/update controls, LMAC DW0--9 and DW29--33, and UMAC DW6/7 key
+references (not key material), brackets the batch with firmware
+identity and recovery checks, and rechecks SRAM/PLE. The observer
+rejects a mismatched boot epoch before publishing any request.
+Two batches (2 and 25 registers) cover the physical observation.
+Six stock WPA2 association/removal cycles verified the active and
+cleared table state. Ten complete observations took 3.846--16.844 ms
+(median 10.335 ms); these are measurements, not timeout guarantees.
+
+Exact production revision d842369d4d326b0b9f9e1fa9382fbac9a36d20a5
+passed real x86_64 Wyse Kbuild/modpost with pinned ABI hashes unchanged.
+Maximum module/MT7925/mac80211 frames 2040/1304/1688 bytes; module
+SHA256 e42bc434d1509e52e2fd9e7cd04fa26b76b8c425eea34c408c20bc0d2b4e30bf.
+The earlier 2120-byte frame was corrected by avoiding a copy of the
+station member array and splitting the observation call. The final
+test-only change 4116f5ef passed all 44 focused hosted tests and
+strict all-target/all-feature Clippy.
+
+ROM 0x830dbc checks PSE 0x820c80bc bits 1,3 and 0x820c80b0 bits
+17,20,23,27 only. Firmware host event publication e00850e6 ->
+e0084fb6 -> e007ccaa -> ROM 0x830f5a -> 0x83086e enqueues through
+PSE and checks system-error recovery before publishing; the path
+does not certify publication through both receive rings.
+
+Three stock AX200 AP / Wyse trials deliberately paused only the data
+NAPI consumer for approximately 500 ms during isolated UDP traffic.
+Of 48 snapshots, all 18 with the 1536-entry data ring full had WFDMA
+GLO_CFG bit 3 set (RX busy, 0x5030b87d). The 12 other paused
+snapshots showed busy clear despite a descriptor backlog. All 15
+resumed snapshots had busy clear and a nonfull ring. The full-ring
+PSE values included 9ffffeff/fffe9fbf (three snapshots), for which
+the six-bit ROM predicate still reports idle, and 9ffbfeff/fffe9fbd
+(15 snapshots). Thus selected PSE emptiness, WFDMA busy and a host
+descriptor prefix are different properties. All three trials passed
+subsequent traffic; the stock state and wired management were restored.
+
+A separate negative HIF experiment did not establish producer
+exclusion. The stock driver sets hif_idle even when the firmware
+traffic status is not idle (it logs a warning); native HIF requires
+both actual traffic status fields to be idle. An ordinary register
+batch during the suspended state timed out (-110), provoking stock
+firmware recovery. The captured resume and post-resume register
+reply are not evidence of uninterrupted runtime. In particular do
+not query ordinary firmware registers while HIF is suspended.
+The probe returned failure; a separate restoration check confirmed
+stock kernel/driver/firmware, disconnected managed WLAN, absence of
+the diagnostic module and wired carrier. Asus original Wi-Fi profile
+was restored. Both hardware leases were released. No native bind or
+RF capability is inferred from these experiments.
+
+Evidence (SHA256SUMS in each directory), on Asus under
+/home/jan/analysis/mt7925-station-fence-20261210:
+wtbl-associated-20261211, wtbl-batch-query-20261211,
+wtbl-batched-association-20261211, producer-paths-20261211,
+rx-backpressure-20261211 and hif-backpressure-20261211.
+Build receipts are in /home/jan/build/wireless-redox/quality/
+mt7925-fence-20261211-0904.
+
+Hardware-table cleanup is now an enforced retirement prerequisite.
+The remaining physical RX/TXS producer exclusion and subsequent
+ordered host prefix joins must be established before WCID reuse.
