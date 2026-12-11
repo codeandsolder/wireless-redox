@@ -92,3 +92,32 @@ stock instruction excerpts and checksums are retained on Acer:
 Run `uv run --no-project python power-witness/verify.py` from the
 parent directory. Hosted regression vectors are synthetic wire inputs,
 not physical captures.
+
+## Publication boundary and unexpected packet references
+
+The generic HTC/HTT command reservation path rejects opcode 0x1b
+(including the complete encoded enable/disable and every nonempty
+truncated prefix) before reserving credits. Ordinary RX monitor setup
+is not TX-monitor DMA ownership. A dedicated typed publication path
+can be introduced only with the original TX monitor DMA owner.
+
+Both exact generated MON_BUFFER_ADDR headers define tag 442, 16-byte
+payload, full 64-bit cookie at +0, DMA byte count minus one in bits 0..11
+at +8, continuation bit 16, truncation bit 17; remaining bits and
+padding are reserved. Expose that record distinctly, even in a
+metadata-only capture. A reference contradicts the selected metadata
+filter and must be accounted for by the original packet owner, not
+silently treated as unrelated telemetry. Retain the full raw cookie,
+length, flags and malformed-reserved-bit indication. Do not reuse the
+RX monitor's length adjustment or 18-bit pool ID for TX.
+
+Both pinned HAL profiles define TX_MONITOR_BUF as an LMAC source
+with one ring and TX_MONITOR_DST as an LMAC destination with two
+possible rings, both 16-byte entries and maximum 0xfffff ring words.
+The host sends separate HTT setup for SoC source (ID 9) and per-PDEV
+destination (ID 10) before monitor filter setup. Their physical HAL
+indices depend on the exact build's conditional enum layout; do not
+infer a physical ring index from these HTT IDs. The source entry
+MON_INGRESS_RING has a 40-bit physical address at +0, unused WBM
+return-manager and short-cookie fields, full 64-bit software
+cookie at +8. Physical owner integration remains separate.

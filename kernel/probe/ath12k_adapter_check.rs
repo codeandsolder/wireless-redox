@@ -1277,3 +1277,32 @@ static PLATFORM_SEAL: fn(
     u8,
 ) -> Result<ath12k_platform::ReadyGroup, kernel::error::Error> =
     ath12k_platform::PendingGroup::seal;
+
+// Compile the TX monitor codec against the actual ARM64 kernel ABI.
+// The probe owns no TX monitor DMA rings and must never publish a filter.
+mod tx_monitor_codegen {
+    use wireless_ath12k::tx_monitor::{
+        CONFIG_BYTES, Completion, Config, Destination, End, Error, PacketReference,
+        Phy, PowerPair, Ppdu, Record, Reuse, Tlv,
+    };
+
+    #[used]
+    static CONFIG: fn(Config) -> Result<[u8; CONFIG_BYTES], Error> = Config::encode;
+    #[used]
+    static TLV: for<'a> fn(&'a [u8]) -> Result<(Tlv<'a>, &'a [u8]), Error> = Tlv::split;
+    #[used]
+    static DECODE: for<'a> fn(Tlv<'a>) -> Result<Record<'a>, Error> = Tlv::decode;
+    #[used]
+    static DESTINATION: fn(Destination) -> Completion = Destination::completion;
+    #[used]
+    static TERMINAL: fn(End<'_>) -> (Reuse, PowerPair) =
+        |end| (end.reuse(), end.commanded_power());
+    #[used]
+    static PROGRAMMED: fn(Phy<'_>) -> PowerPair = Phy::programmed_power;
+    #[used]
+    static GRANTED: fn(Ppdu<'_>) -> PowerPair = Ppdu::granted_power;
+    #[used]
+    static PACKET: fn(PacketReference<'_>) -> (u64, u16, bool, bool, bool) =
+        |packet| (packet.cookie(), packet.dma_bytes(), packet.continuation(),
+                  packet.truncated(), packet.has_reserved_bits());
+}
