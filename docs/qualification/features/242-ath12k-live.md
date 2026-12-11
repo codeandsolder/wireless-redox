@@ -136,3 +136,17 @@ with strict Clippy for WSI, CE and transport. Clean merge-tree against
 main 72580a53. Future TTLM publication may require another reconciliation
 of the overlapping transport/probe and fixture changes; do not merge an
 unvalidated candidate merely to avoid that conflict.
+
+Native ARM64 Linux 6.18.64 Kbuild at 26a6261d succeeded using managed
+sccache; all 2955 compiler frames satisfy the 2048-byte limit.
+
+| Object | Frames | Maximum bytes |
+|---|---:|---:|
+| ath12k_adapter_check.o | 1325 | 2032 |
+| wireless_ath12k.o | 877 | 1952 |
+| wireless_mac80211.o | 452 | 1744 |
+| wireless_cfg80211.o | 232 | 1456 |
+| wireless_ieee80211.o | 69 | 544 |
+
+- wireless_ath12k.o: `e0f588020f90021ce09218e716c0366cfd74d7656a38f0d5c29163cacafede1c`
+- ath12k_adapter_check.o: `cae0c4fae33c6dc6ba8bb60041bbb31687ea85f4f45321277be192578a6ffaa0`
