@@ -170,6 +170,14 @@ static IDLE_OBSERVATION: fn(
     &pre_off::Pair<'_, Protocol>,
 ) -> Result<[dp_hw::observation::IdleObservation; 2]> =
     pre_off::PoweredStops::observe_idle_after_parser;
+
+// Code-generate the original reversible normal request, independently
+// of the currently admitted powered REO image.
+#[used]
+static IDLE_TRIAL: fn(
+    &mut pre_off::PoweredStops,
+    &pre_off::Pair<'_, Protocol>,
+) -> Result<dp_hw::idle_trial::Outcome> = pre_off::PoweredStops::probe_idle;
 // Code-generate the real boot-local RF checkout and return using the
 // installed Wave7 policy type. No detector, AP, or RF grant is enabled.
 use super::{

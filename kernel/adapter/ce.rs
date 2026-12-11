@@ -1022,6 +1022,50 @@ impl Mapping {
         Ok(observed)
     }
 
+    /// Common idle controller plus separately bracketed WBM enable.
+    pub(super) fn observe_umac_idle_trial(&self) -> Result<dp_hw::idle_trial::Sample> {
+        self.verify_fixed_windows()?;
+        let observed =
+            dp_hw::idle_trial::Sample::read(self.boot, |register| self.read_register(register))
+                .map_err(peer_observation_error)?;
+        self.verify_fixed_windows()?;
+        Ok(observed)
+    }
+
+    /// The only write admitted for the ordinary idle diagnostic. Preserve
+    /// the original delays, masks and WBM state; never force an ACK or
+    /// override a downstream request. The session has already retained the
+    /// attempt before entering here.
+    #[inline(never)]
+    pub(super) fn change_umac_idle_request(
+        &self,
+        original: dp_hw::idle_trial::Baseline,
+        asserted: bool,
+        deadline: u64,
+    ) -> Result {
+        use kernel::time::{ClockSource, Monotonic};
+        let sample = self.observe_umac_idle_trial()?;
+        if !original.matches(sample, !asserted) || (asserted && sample.baseline() != Some(original))
+        {
+            return Err(EBUSY);
+        }
+        let register = dp_hw::idle_trial::REQUEST;
+        if self.read_register(register)? != original.word(!asserted) {
+            return Err(EBUSY);
+        }
+        let now = u64::try_from(Monotonic::ktime_get()).map_err(|_| EIO)?;
+        if now >= deadline {
+            return Err(ETIMEDOUT);
+        }
+        self.write_register(register, original.word(asserted))?;
+        let observed = self.read_register(register)?;
+        self.verify_fixed_windows()?;
+        if observed != original.word(asserted) {
+            return Err(EIO);
+        }
+        Ok(())
+    }
+
     /// Read exact chip-specific REO, TQM and WBM idle diagnostics.
     pub(super) fn observe_umac_block_idle(
         &self,
