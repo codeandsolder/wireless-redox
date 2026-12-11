@@ -63,6 +63,24 @@ impl Prepared {
         })
     }
 
+    /// Prepare a command-only queue descriptor for the whole-cache
+    /// diagnostic. It is not installed into any peer lookup or RX route.
+    pub(super) fn cache_probe_queue(device: &Device<Bound>, boot: BootIdentity) -> Result<Self> {
+        let tid = reo::Tid::new(0).ok_or(EINVAL)?;
+        let initial = wireless_ath12k::reo_descriptor::Initial::unaggregated(tid);
+        let memory = Self::allocate(device, boot, initial.bytes())?;
+        if memory.region.address() == 0 || !memory.region.address().is_multiple_of(128) {
+            return Err(EINVAL);
+        }
+        for (index, word) in initial.words().enumerate() {
+            kernel::dma_write!(&memory.allocation, index, = word.to_le())?;
+        }
+        // SAFETY: publish initialized coherent words before any command
+        // can expose the descriptor to the original REO engine.
+        unsafe { wireless_redox_dma_wmb() };
+        Ok(memory)
+    }
+
     /// Arm only after all resource allocation/preflight has succeeded.
     /// The allocation can no longer be implicitly freed on a setup error.
     pub(crate) fn arm(self) -> Armed {

@@ -20,7 +20,7 @@ use wireless_ath12k::{
 };
 
 use super::{
-    htc, platform_resources::Owner as Resources, recovery::JoinedMember, remoteproc::UserPd,
+    ce, htc, platform_resources::Owner as Resources, recovery::JoinedMember, remoteproc::UserPd,
     wave7_dma_fence as fence,
 };
 
@@ -307,6 +307,7 @@ impl<'a, P: htc::Protocol> Pair<'a, P> {
         &self,
         member: usize,
         original: ReoCacheBlock,
+        address: u64,
         deadline_ns: u64,
     ) -> Result<wireless_ath12k::reo::CacheProgress> {
         let [first, second] = self.firmware();
@@ -314,7 +315,7 @@ impl<'a, P: htc::Protocol> Pair<'a, P> {
             self.members
                 .get(member)
                 .ok_or(EINVAL)?
-                .cache_flush_step(original, deadline_ns)
+                .cache_flush_step(original, address, deadline_ns)
         })
     }
 
@@ -378,6 +379,9 @@ pub(crate) struct Owner {
     tx: Option<KBox<Session>>,
     cache_prepare_deadline: Option<u64>,
     cache_probe: Option<KBox<wireless_ath12k::reo::CacheProbe<Error>>>,
+    // Original command-only coherent allocations. Armed storage cannot
+    // be implicitly freed after an uncertain hardware publication.
+    cache_queues: [Option<ce::Armed>; 2],
     cache_recheck_failure: Option<Error>,
     off_started: bool,
     off: [Option<Off>; 2],
@@ -395,6 +399,7 @@ impl Owner {
             tx: None,
             cache_prepare_deadline: None,
             cache_probe: None,
+            cache_queues: [None, None],
             cache_recheck_failure: None,
             off_started: false,
             off: [None, None],
@@ -567,10 +572,24 @@ impl Owner {
         loop {
             self.host_held(pair)?;
             let now = u64::try_from(Monotonic::ktime_get()).map_err(|_| EIO)?;
+            let addresses = [
+                self.cache_queues[0]
+                    .as_ref()
+                    .ok_or(EINVAL)?
+                    .region()
+                    .address(),
+                self.cache_queues[1]
+                    .as_ref()
+                    .ok_or(EINVAL)?
+                    .region()
+                    .address(),
+            ];
             let probe = self.cache_probe.as_mut().ok_or(EINVAL)?;
             match probe.advance(
                 now,
-                |member, original, deadline| pair.cache_flush_step(member, original, deadline),
+                |member, original, deadline| {
+                    pair.cache_flush_step(member, original, addresses[member], deadline)
+                },
                 |member, deadline| pair.cache_unblock_step(member, deadline),
             ) {
                 ProbeProgress::Restored => {
@@ -625,6 +644,13 @@ impl Owner {
             })?,
             GFP_KERNEL,
         )?);
+        let prepared = |owner: &Resources| {
+            owner.with(|armed| ce::Prepared::cache_probe_queue(armed.bound(), owner.boot()))
+        };
+        let [first, second] = pair.resources();
+        let first = prepared(first)?;
+        let second = prepared(second)?;
+        self.cache_queues = [Some(first.arm()), Some(second.arm())];
         Ok(())
     }
 

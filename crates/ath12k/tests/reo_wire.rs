@@ -29,9 +29,16 @@ fn exact_wave7_command_descriptors() -> Result<(), Error> {
     let address = 0xab_1234_5680;
     let cases = [
         (
-            Command::FlushEntireCache,
+            Command::FlushEntireCache { address: None },
             true,
             [0xa236, 0, 0x10001, 0, 0x4000, 0, 0],
+        ),
+        (
+            Command::FlushEntireCache {
+                address: Some(address),
+            },
+            true,
+            [0xa236, 0, 0x10001, 0x1234_5680, 0x40ab, 0, 0],
         ),
         (
             Command::UnblockEntireCache,
@@ -105,10 +112,20 @@ fn exact_wave7_command_descriptors() -> Result<(), Error> {
         Err(Error::StatusRequired)
     );
     assert_eq!(
-        Command::FlushEntireCache.encode(header(1, false)?),
+        (Command::FlushEntireCache {
+            address: Some(address + 1)
+        })
+        .encode(header(1, true)?),
+        Err(Error::InvalidAddress)
+    );
+    assert_eq!(
+        (Command::FlushEntireCache { address: None }).encode(header(1, false)?),
         Err(Error::StatusRequired)
     );
-    assert_eq!(Command::FlushEntireCache.kind(), Kind::FlushCache);
+    assert_eq!(
+        (Command::FlushEntireCache { address: None }).kind(),
+        Kind::FlushCache
+    );
     assert_eq!(
         Command::UnblockEntireCache.encode(header(1, false)?),
         Err(Error::StatusRequired)
@@ -747,7 +764,7 @@ fn physical_entire_cache_flush_failure_is_correlated_not_retirement() -> Result<
             .collect::<Vec<_>>();
         // Mode 21 used the upstream HAL's short length. The exact chip
         // headers include the final padding dword in the declared body.
-        let corrected = Command::FlushEntireCache.encode(header(1, true)?)?;
+        let corrected = (Command::FlushEntireCache { address: None }).encode(header(1, true)?)?;
         assert_eq!(bytes.get(..4), Some(0x9236_u32.to_le_bytes().as_slice()));
         assert_eq!(
             corrected.get(..4),
@@ -777,7 +794,7 @@ fn physical_entire_cache_flush_failure_is_correlated_not_retirement() -> Result<
                 .map_err(|_| TestError::Stage)?;
         ring.begin_cache_prepare(1_000)?;
         assert!(ring.cache_prepare_progress(0)?);
-        ring.begin_cache_retirement(original, 1_000)?;
+        ring.begin_cache_retirement(original, None, 1_000)?;
         assert_eq!(
             ring.advance_cache_retirement(0, original, Backend::write)
                 .map_err(|_| TestError::Stage)?,
@@ -796,7 +813,7 @@ fn physical_entire_cache_flush_failure_is_correlated_not_retirement() -> Result<
             Err(reo::Error::CacheFlushFailed)
         );
         assert_eq!(
-            ring.begin_cache_retirement(original, 50_000),
+            ring.begin_cache_retirement(original, None, 50_000),
             Err(reo::Error::CacheFlushFailed)
         );
         assert!(
@@ -849,7 +866,7 @@ fn reversible_whole_cache_command_sequence_preserves_address_blocks() -> Result<
     let mut ring = CommandRing::new(boot, &mut Some((source, pending.as_mut_slice())))?;
     ring.begin_cache_prepare(100)?;
     assert!(ring.cache_prepare_progress(0)?);
-    ring.begin_cache_retirement(original, 100)?;
+    ring.begin_cache_retirement(original, None, 100)?;
     assert_eq!(
         ring.advance_cache_retirement(0, original, Backend::write)
             .map_err(|_| TestError::Stage)?,

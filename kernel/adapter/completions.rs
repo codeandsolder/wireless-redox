@@ -591,12 +591,13 @@ impl Command {
         &mut self,
         status: &mut Status,
         original: ReoCacheBlock,
+        address: u64,
         deadline_ns: u64,
         readback: impl FnOnce() -> Result<ReoCacheBlock>,
     ) -> Result<reo::CacheProgress> {
         let boot = self.boot;
         let ring = self.ring()?;
-        ring.begin_cache_retirement(original, deadline_ns)
+        ring.begin_cache_retirement(original, Some(address), deadline_ns)
             .map_err(cache_error)?;
         Self::poll_joined(boot, status, ring)?;
         let progress = ring
@@ -607,6 +608,12 @@ impl Command {
         }
         let observed = readback()?;
         ring.advance_cache_retirement(cache_now()?, observed, |io, slot, bytes| {
+            pr_info!(
+                "Wave7 REO cache command: boot={:?} slot={:?} bytes={:02x?}\n",
+                boot,
+                slot,
+                bytes
+            );
             io.write(slot, 0, bytes)
         })
         .map_err(cache_advance_error)
@@ -648,7 +655,8 @@ impl Command {
                 return Err(error);
             }
         };
-        ring.revalidate_cache_restored(observed).map_err(cache_error)
+        ring.revalidate_cache_restored(observed)
+            .map_err(cache_error)
     }
 
     fn poll_joined(boot: BootIdentity, status: &mut Status, ring: &mut CommandRing) -> Result {
@@ -778,7 +786,10 @@ fn log_cache_status(
 ) {
     pr_info!(
         "Wave7 REO cache status: boot={:?} attempt={:?} observed_ns={} status={:?}\n",
-        boot, attempt, observed_ns, status
+        boot,
+        attempt,
+        observed_ns,
+        status
     );
 }
 
