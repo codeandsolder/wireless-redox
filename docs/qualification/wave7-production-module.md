@@ -1777,3 +1777,17 @@ See its docs/qualification/wave7-dma-fence.md for exact immutable image
 marker, one-shot admission, tests and retained ABI receipt. This is not
 part of the fourth monitor trial. Its successful target link and stack
 receipt do not authorize retirement or establish terminal fabric isolation.
+
+Published peer-priority and TX-monitor reconciliation: 9f7b7d6c preserves
+ordered deferred HTC delivery, 576c413a retains both typed HTT command
+owners and their codegen probes; 55db21de explicitly rejects association-
+bound peer reports in the discovery-only frontend rather than inventing
+an association. 180 focused tests pass and full strict workspace gate
+passed before the final native-only exhaustive-match correction.
+The corrected coldboot module actually linked against the newly verified
+normal production kernel ABI, with original ABI receipt unchanged:
+SHA256 cb96732dd432a9fe7642c057f3c8e1eecea2c41e115acb5a9879af180b018852.
+3043 measured stack frames (1315 module,948 ath12k,452 mac80211,
+257 cfg80211,71 ieee80211), max 2032 bytes; none exceeds 2048.
+This normal-kernel build is compile-only, not a physical admission.
+The fourth isolated monitor diagnostic remains independently pinned.
