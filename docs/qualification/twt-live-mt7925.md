@@ -809,3 +809,15 @@ checks, with no new lint suppression. All final publication checks
 must run on the actual accepted #360 baseline, not this disposable
 combined tree. Receipts under issue-campaign-20261205/worker-build/
 wr-twt-mt-reconcile-20261211-0114 on Asus.
+
+### Reconciled strict lint receipt
+
+Exact scoped strict Clippy (all configured warning, correctness, pedantic,
+nursery, panic, safety, and must-use lints) passed on the disposable
+combined tree fb23f6481f5c1da890d92a47ac5c149f047c3958, joining this
+issue's ca53c1f3 with #360's reconciled 2d4e30da. The earlier stale CNM and
+HMINFO lint failures are absent in that reconciliation. Standalone
+shared source preflight also passed. The combined full source-policy
+check still requires #360's owner to resolve its inherited handwritten
+allow attribute; this is covered by the explicit #360 publication
+prerequisite, not a local policy exception.
