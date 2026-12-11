@@ -132,6 +132,8 @@ pub enum Event {
     Radar {
         /// Original boot/PDEV observation, retained without a packet borrow.
         observation: wmi_dfs::Observation,
+        /// Exact host delivery receipt retained through RF revocation.
+        receipt: wmi_dfs::Receipt,
         /// Transmit pipe to poll after dispatch.
         poll_tx_pipe: u8,
     },
@@ -261,11 +263,9 @@ impl Event {
             }
             Inbound::Radar {
                 observation,
+                receipt,
                 poll_tx_pipe,
-            } => Self::Radar {
-                observation,
-                poll_tx_pipe,
-            },
+            } => Self::radar_event(observation, receipt, poll_tx_pipe),
             Inbound::Scan {
                 receipt,
                 poll_tx_pipe,
@@ -339,6 +339,18 @@ impl Event {
             radio,
             metadata: received.metadata(),
             frame: Extent::new(8 + received.offset(), received.bytes().len()),
+            poll_tx_pipe,
+        }
+    }
+
+    const fn radar_event(
+        observation: wmi_dfs::Observation,
+        receipt: wmi_dfs::Receipt,
+        poll_tx_pipe: u8,
+    ) -> Self {
+        Self::Radar {
+            observation,
+            receipt,
             poll_tx_pipe,
         }
     }

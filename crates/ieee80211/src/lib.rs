@@ -9,6 +9,7 @@ pub mod block_ack;
 pub mod channel;
 pub mod discovery;
 pub mod element;
+pub mod fifo;
 pub mod frame;
 /// Management header parsing and plaintext action classification.
 pub mod management;

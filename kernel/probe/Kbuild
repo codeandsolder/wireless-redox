@@ -3,16 +3,24 @@
 # archives. All use the exact target flags and core metadata from Kbuild.
 # The isolated native family probe requires the explicit generic core patch.
 # It never links a legacy wireless C helper or registers a physical radio.
-ifeq ($(WIRELESS_REDOX_DFS_STORE_TEST),1)
+ifeq ($(WIRELESS_REDOX_QRTR_RETIREMENT_TEST),1)
+obj-m += wireless_qrtr_retirement_test.o
+CFLAGS_qrtr_retirement_test.o += -I$(srctree)/net/qrtr
+wireless_qrtr_retirement_test-y := qrtr_retirement_test.o qrtr_helper.o qrtr_retirement_timer.o irq_helper.o
+else ifeq ($(WIRELESS_REDOX_DFS_STORE_TEST),1)
 obj-m += wireless_dfs_store_test.o
 CFLAGS_dfs_store_helper.o += -DWIRELESS_REDOX_DFS_STORE_TEST
-wireless_dfs_store_test-y := dfs_store_test.o dfs_store_helper.o wireless_ieee80211.o wireless_mac80211.o wireless_cfg80211.o
+wireless_dfs_store_test-y := dfs_store_test.o dfs_store_helper.o wireless_ieee80211.o wireless_mac80211.o wireless_cfg80211.o wireless_ath12k.o
 else ifeq ($(WIRELESS_REDOX_GENL_PROBE),1)
 obj-m += wireless_genl_probe.o
 wireless_genl_probe-y := genl_probe_main.o genl_helper.o wireless_ieee80211.o wireless_mac80211.o wireless_cfg80211.o
 else ifeq ($(WIRELESS_REDOX_PRODUCTION_TEST),1)
 obj-m += wireless_production_test.o
 wireless_production_test-y := production_core_test.o genl_helper.o native_wiphy_helper.o native_wiphy_test_helper.o wireless_ieee80211.o wireless_mac80211.o wireless_cfg80211.o
+else ifeq ($(WIRELESS_REDOX_REGDB_TEST),1)
+obj-m += wireless_regdb_test.o
+wireless_regdb_test-y := regdb_test.o firmware_helper.o regdb_helper.o wireless_ieee80211.o wireless_mac80211.o wireless_cfg80211.o
+CFLAGS_regdb_helper.o += -I$(srctree)/net/wireless/certs
 else ifeq ($(WIRELESS_REDOX_NATIVE_NETDEV_TEST),1)
 obj-m += wireless_native_netdev_test.o
 wireless_native_netdev_test-y := native_netdev_test.o native_netdev_test_helper.o native_netdev_helper.o native_wiphy_helper.o native_wiphy_test_helper.o genl_helper.o irq_helper.o dma_helper.o wireless_ieee80211.o wireless_mac80211.o wireless_cfg80211.o
@@ -43,16 +51,18 @@ redox-extern-cfg := --extern wireless_cfg80211=$(obj)/libwireless_cfg80211.rmeta
 redox-extern-mt := --extern wireless_mt7925=$(obj)/libwireless_mt7925.rmeta
 RUSTFLAGS_wireless_mt7925.o := $(redox-extern-cfg) $(redox-extern-ieee) $(redox-extern-mac) -Zemit-stack-sizes
 RUSTFLAGS_wireless_mac80211.o := $(redox-extern-ieee) -Zemit-stack-sizes
-RUSTFLAGS_wireless_ath12k.o := $(redox-extern-ieee) $(redox-extern-mac) $(redox-extern-cfg)
-RUSTFLAGS_wireless_cfg80211.o := $(redox-extern-ieee) $(redox-extern-mac)
-RUSTFLAGS_dfs_store_test.o := $(redox-extern-ieee) $(redox-extern-mac) $(redox-extern-cfg) -Ldependency=$(obj) -Zemit-stack-sizes
+RUSTFLAGS_wireless_ath12k.o := $(redox-extern-ieee) $(redox-extern-mac) $(redox-extern-cfg) -Zemit-stack-sizes
+RUSTFLAGS_wireless_cfg80211.o := $(redox-extern-ieee) $(redox-extern-mac) -Zemit-stack-sizes
+RUSTFLAGS_wireless_ieee80211.o := -Zemit-stack-sizes
+RUSTFLAGS_dfs_store_test.o := $(redox-extern-ieee) $(redox-extern-mac) $(redox-extern-cfg) $(redox-extern-ath) -Ldependency=$(obj) -Zemit-stack-sizes
 RUSTFLAGS_genl_probe_main.o := $(redox-extern-ieee) $(redox-extern-mac) $(redox-extern-cfg) -Ldependency=$(obj) -Zemit-stack-sizes
 RUSTFLAGS_native_netdev_test.o := $(redox-extern-ieee) $(redox-extern-mac) $(redox-extern-cfg) -Ldependency=$(obj) -Zemit-stack-sizes
+RUSTFLAGS_regdb_test.o := $(redox-extern-ieee) $(redox-extern-mac) $(redox-extern-cfg) -Ldependency=$(obj) -Zemit-stack-sizes
 RUSTFLAGS_production_core_test.o := $(redox-extern-ieee) $(redox-extern-mac) $(redox-extern-cfg) -Ldependency=$(obj) -Zemit-stack-sizes
 RUSTFLAGS_probe_main.o := $(redox-extern-ieee) $(redox-extern-mac) \
 	$(redox-extern-ath) $(redox-extern-cfg) -Ldependency=$(obj)
 RUSTFLAGS_ath12k_adapter_check.o := $(redox-extern-ieee) $(redox-extern-mac) \
-	$(redox-extern-ath) $(redox-extern-cfg) -Ldependency=$(obj)
+	$(redox-extern-ath) $(redox-extern-cfg) -Ldependency=$(obj) -Zemit-stack-sizes
 RUSTFLAGS_mt7925_probe_main.o := $(redox-extern-mt) -Ldependency=$(obj)
 RUSTFLAGS_mt7925_adapter_check.o := $(redox-extern-ieee) $(redox-extern-mac) $(redox-extern-cfg) $(redox-extern-mt) -Ldependency=$(obj) -Zemit-stack-sizes
 
@@ -73,8 +83,8 @@ $(obj)/wireless_cfg80211.o: $(redox-root)/crates/cfg80211/src/lib.rs $(obj)/wire
 	+$(call if_changed_dep,redox_lib)
 $(obj)/wireless_mt7925.o: $(redox-root)/crates/mt7925/src/lib.rs $(obj)/wireless_ieee80211.o $(obj)/wireless_mac80211.o $(obj)/wireless_cfg80211.o FORCE
 	+$(call if_changed_dep,redox_lib)
-$(obj)/probe_main.o $(obj)/ath12k_adapter_check.o: $(obj)/wireless_ieee80211.o $(obj)/wireless_mac80211.o $(obj)/wireless_ath12k.o $(obj)/wireless_cfg80211.o
-$(obj)/dfs_store_test.o $(obj)/genl_probe_main.o $(obj)/production_core_test.o $(obj)/native_netdev_test.o: $(obj)/wireless_ieee80211.o $(obj)/wireless_mac80211.o $(obj)/wireless_cfg80211.o
+$(obj)/probe_main.o $(obj)/ath12k_adapter_check.o $(obj)/dfs_store_test.o: $(obj)/wireless_ieee80211.o $(obj)/wireless_mac80211.o $(obj)/wireless_ath12k.o $(obj)/wireless_cfg80211.o
+$(obj)/dfs_store_test.o $(obj)/genl_probe_main.o $(obj)/production_core_test.o $(obj)/native_netdev_test.o $(obj)/regdb_test.o: $(obj)/wireless_ieee80211.o $(obj)/wireless_mac80211.o $(obj)/wireless_cfg80211.o
 $(obj)/mt7925_probe_main.o: $(obj)/wireless_mt7925.o
 $(obj)/mt7925_adapter_check.o: $(obj)/wireless_mt7925.o $(obj)/wireless_cfg80211.o
 

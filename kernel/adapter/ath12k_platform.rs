@@ -2,15 +2,20 @@
 //! Retained Linux OF node graph and the native WSI group assembly.
 //! Physical slot order is decided by the portable topology, not probe order.
 
-use core::{num::NonZeroU64, ptr::NonNull};
+use core::{
+    num::{NonZeroU32, NonZeroU64},
+    ptr::NonNull,
+};
 use kernel::{
     device::{Bound, Device},
     prelude::*,
+    sync::Arc,
 };
 use wireless_ath12k::{
     ce_hw::Chip,
     platform_group::{Node, NodeId, Topology},
-    platform_lifecycle::MAX_DEVICES,
+    platform_lifecycle::{Admission, MAX_DEVICES},
+    radio_profile::Wave7Rf,
 };
 
 #[repr(C)]
@@ -23,9 +28,26 @@ struct RawNode {
 }
 
 unsafe extern "C" {
+    fn wireless_redox_wave7_board_id(device: *mut c_void, board_id: *mut u32) -> c_int;
     fn wireless_redox_platform_node(device: *mut c_void) -> *mut c_void;
     fn wireless_redox_platform_node_put(node: *mut c_void);
     fn wireless_redox_platform_node_info(node: *mut c_void, info: *mut RawNode) -> c_int;
+}
+
+/// Preserve the original error while identifying the actual acquisition
+/// stage. A deferred dependency is not a permanent probe failure.
+pub(super) fn probe_stage<T>(
+    device: &Device<Bound>,
+    stage: &'static str,
+    result: Result<T>,
+) -> Result<T> {
+    result.inspect_err(|error| {
+        if *error == EPROBE_DEFER {
+            kernel::dev_info!(device, "native Wave7 {} deferred: {:?}\n", stage, error);
+        } else {
+            kernel::dev_err!(device, "native Wave7 {} failed: {:?}\n", stage, error);
+        }
+    })
 }
 
 /// Exact OF reference. Linux owns the immutable target DT and its lifetime.
@@ -162,7 +184,6 @@ use super::{
     firmware_memory, hif_start, peer_group, platform_resources, recovery, remoteproc, wlfw,
     wlfw_files, wlfw_group,
 };
-use kernel::sync::Arc;
 use wireless_ath12k::{
     platform_group::{Assembly, Binding},
     platform_lifecycle::Inventory,
@@ -172,6 +193,7 @@ use wireless_ath12k::{
 /// Acquired original platform member. No boot, socket, ring or callback has
 /// been published. Every partially acquired resource can roll back normally.
 pub(crate) struct PreparedMember {
+    rf: Wave7Rf,
     graph: Graph,
     resources: platform_resources::Prepared,
     firmware: remoteproc::UserPd,
@@ -182,10 +204,16 @@ impl PreparedMember {
     /// SAFETY: the platform callback owns exclusive original binding and
     /// power-control serialization, retained until the complete group retires.
     pub(crate) unsafe fn acquire(device: &Device<Bound>, boot: BootIdentity) -> Result<KBox<Self>> {
-        let storage = KBox::new_uninit(GFP_KERNEL)?;
-        let graph = Graph::discover(device)?;
+        let storage = probe_stage(
+            device,
+            "member allocation",
+            KBox::new_uninit(GFP_KERNEL).map_err(Into::into),
+        )?;
+        let graph = probe_stage(device, "member graph", Graph::discover(device))?;
         // SAFETY: exact original bound device under exclusive probe lifetime.
-        let resources = unsafe { platform_resources::Prepared::acquire(device, boot) }?;
+        let resources = probe_stage(device, "platform resources", unsafe {
+            platform_resources::Prepared::acquire(device, boot)
+        })?;
         let node = graph
             .topology()
             .nodes()
@@ -194,11 +222,40 @@ impl PreparedMember {
         if node.chip != resources.chip() {
             return Err(EINVAL);
         }
+        let mut board_id = 0;
+        // SAFETY: the original bound device remains live and the output is
+        // writable. The helper only reads its immutable device tree.
+        let board_id = match kernel::error::to_result(unsafe {
+            wireless_redox_wave7_board_id(resources.device().raw().cast(), &mut board_id)
+        }) {
+            Ok(()) => Some(board_id),
+            Err(ENOENT) => None,
+            Err(error) => return Err(error),
+        };
+        let rf = probe_stage(
+            device,
+            "physical RF selector",
+            Wave7Rf::from_board(node.chip, board_id).map_err(|_| EINVAL),
+        )?;
         // SAFETY: caller retains original device and owns UserPD control.
-        let firmware =
-            unsafe { remoteproc::UserPd::acquire(resources.device().clone(), boot, node.chip) }?;
-        let files = wlfw_files::Files::acquire(&firmware)?;
+        let firmware = probe_stage(device, "remoteproc acquisition", unsafe {
+            remoteproc::UserPd::acquire(resources.device().clone(), boot, node.chip)
+        })?;
+        let files = probe_stage(
+            device,
+            "firmware manifest",
+            wlfw_files::Files::acquire(&firmware),
+        )?;
+        kernel::dev_info!(
+            device,
+            "native Wave7 member prepared: boot={:?} rf={:?} instance={:?} image_mlo={:?}\n",
+            boot,
+            rf,
+            firmware.instance(),
+            files.mlo()
+        );
         Ok(storage.write(Self {
+            rf,
             graph,
             resources,
             firmware,
@@ -210,10 +267,14 @@ impl PreparedMember {
         self.graph.topology()
     }
 
+    pub(super) fn device(&self) -> &super::streaming::DeviceRef {
+        self.resources.device()
+    }
+
     pub(crate) fn binding(&self) -> Binding {
         Binding {
             node: self.graph.origin(),
-            chip: self.resources.chip(),
+            rf: self.rf,
             boot: self.firmware.boot(),
             firmware_mlo: self.files.mlo(),
         }
@@ -224,13 +285,18 @@ impl PreparedMember {
 /// a second independent inventory. All fallible preparation is before boot.
 pub(crate) struct PendingGroup {
     assembly: Assembly<KBox<PreparedMember>>,
+    peers: Option<peer_group::Group>,
 }
 
 impl PendingGroup {
-    pub(crate) fn new(first: &mut Option<KBox<PreparedMember>>) -> Result<Self> {
+    pub(crate) fn new(
+        first: &mut Option<KBox<PreparedMember>>,
+        peers: Option<peer_group::Group>,
+    ) -> Result<Self> {
         let topology = *first.as_ref().ok_or(EINVAL)?.graph.topology();
         let mut group = Self {
             assembly: Assembly::new(topology),
+            peers,
         };
         group.admit(first)?;
         Ok(group)
@@ -239,13 +305,28 @@ impl PendingGroup {
     /// Retain the exact candidate in the input slot on failed admission.
     pub(crate) fn admit(&mut self, input: &mut Option<KBox<PreparedMember>>) -> Result {
         let member = input.as_ref().ok_or(EINVAL)?;
-        if member.graph.topology() != self.assembly.topology()
-            || self
-                .assembly
-                .owners()
-                .any(|other| !other.firmware.same_root(&member.firmware))
-        {
+        if member.graph.topology() != self.assembly.topology() {
             return Err(EINVAL);
+        }
+        for other in self.assembly.owners() {
+            if !other.firmware.same_root(&member.firmware) {
+                return Err(EINVAL);
+            }
+            // Validate the actual complete private reservations before
+            // either member can open firmware or publish a DMA grant.
+            member
+                .resources
+                .fixed()
+                .check_peer(other.resources.fixed())
+                .map_err(|reason| {
+                    pr_err!(
+                        "Wave7 conflicting group reservations: {:?} {:?} {:?}\n",
+                        member.binding().boot,
+                        other.binding().boot,
+                        reason
+                    );
+                    EINVAL
+                })?;
         }
         let binding = member.binding();
         self.assembly.admit(binding, input).map_err(|_| EINVAL)
@@ -259,7 +340,11 @@ impl PendingGroup {
     /// Build the original shared peer/memory/WLFW authorities only after
     /// all members are present, with exact chip and selected image evidence.
     /// No hardware-visible owner is created on failure.
-    pub(crate) fn seal(input: &mut Option<Self>, group_id: u8) -> Result<ReadyGroup> {
+    pub(crate) fn seal(
+        input: &mut Option<Self>,
+        group_id: u8,
+        admission: Arc<Admission>,
+    ) -> Result<ReadyGroup> {
         let pending = input.as_mut().ok_or(EINVAL)?;
         let plan = pending.assembly.plan().map_err(|_| EAGAIN)?;
         for member in pending.assembly.owners_mut() {
@@ -270,9 +355,14 @@ impl PendingGroup {
         for member in plan.members() {
             ordered.push(member, GFP_KERNEL)?;
         }
-        let peers = peer_group::Group::new(&inventory)?;
+        let peers = match pending.peers.as_ref() {
+            Some(peers) if peers.inventory() == inventory => peers.clone(),
+            Some(_) => return Err(EINVAL),
+            None => peer_group::Group::new(&inventory)?,
+        };
         let memory = firmware_memory::Group::new(&inventory)?;
-        let wlfw = wlfw_group::Group::new(group_id, &inventory, &ordered, false, &peers)?;
+        let wlfw =
+            wlfw_group::Group::new(group_id, &inventory, &ordered, false, &peers, admission)?;
         let (_, members) = pending.assembly.seal().map_err(|_| EINVAL)?;
         *input = None;
         Ok(ReadyGroup {
@@ -313,18 +403,46 @@ pub(crate) struct BootGroup<C: wlfw::Control> {
 }
 
 impl ReadyGroup {
+    pub(crate) fn inventory(&self) -> &Inventory {
+        &self.inventory
+    }
+
+    /// The original epoch gate covers platform startup, WLFW, HIF and
+    /// upper submission. Never allocate a second admission barrier.
+    pub(crate) fn admission(&self) -> Arc<Admission> {
+        self.resources.wlfw.admission().clone()
+    }
+
+    /// Share the exact already allocated peer authority, not a second
+    /// registry populated from firmware IDs. The upper owners and every
+    /// physical controller retain the same allocation through recovery.
+    pub(crate) fn peers(&self) -> peer_group::Group {
+        self.resources.peers.clone()
+    }
+
+    /// The original sparse device ordering and binding evidence.
+    pub(crate) fn bindings(&self) -> impl Iterator<Item = Binding> + '_ {
+        self.members.iter().flatten().map(|member| member.binding())
+    }
+
     /// Prepare all HIF storage and exact WLFW workers without opening any
     /// socket. The supplied upper owners are constructed once per member.
     pub(crate) fn prepare<C: wlfw::Control>(
         self,
         mut upper: impl FnMut(Binding) -> Result<(C::Protocol, C)>,
     ) -> Result<BootGroup<C>> {
+        let wait_ms = platform_resources::startup_wait_ms()?;
         let mut devices = core::array::from_fn(|_| None);
         for (input, output) in self.members.into_iter().zip(&mut devices) {
             let Some(member) = input else {
                 continue;
             };
-            *output = Some(Self::prepare_member(member, &self.resources, &mut upper)?);
+            *output = Some(Self::prepare_member(
+                member,
+                &self.resources,
+                wait_ms,
+                &mut upper,
+            )?);
         }
         Ok(BootGroup {
             inventory: self.inventory,
@@ -338,11 +456,13 @@ impl ReadyGroup {
     fn prepare_member<C: wlfw::Control>(
         member: KBox<PreparedMember>,
         group: &recovery::GroupResources,
+        wait_ms: NonZeroU32,
         upper: &mut impl FnMut(Binding) -> Result<(C::Protocol, C)>,
     ) -> Result<KBox<PreparedDevice<C>>> {
         let storage = KBox::new_uninit(GFP_KERNEL)?;
         let (protocol, control) = upper(member.binding())?;
         let PreparedMember {
+            rf: _,
             graph,
             resources,
             firmware,
@@ -362,6 +482,7 @@ impl ReadyGroup {
             &resources,
             &group.peers,
             group.wlfw.admission().clone(),
+            wait_ms,
             protocol,
         )?;
         let qmi = Arc::new(
@@ -371,6 +492,7 @@ impl ReadyGroup {
                 group.wlfw.clone(),
                 files,
                 hif.clone(),
+                wait_ms,
                 control,
             )?,
             GFP_KERNEL,
@@ -423,4 +545,44 @@ impl<C: wlfw::Control> BootGroup<C> {
             recovery::Shared::new(&self.inventory, &mut Some(self.resources), &mut Some(upper))?;
         recovery::bind(&self.inventory, &mut Some(devices), &mut Some(shared))
     }
+}
+
+/// Retain the original root OF node while copying its model. Linux's
+/// property API validates the string and retains removed property storage
+/// until the node reference is released. QMI copies at most 64 bytes.
+pub(super) fn root_model() -> Result<Option<KVec<u8>>> {
+    use kernel::{bindings, str::CStr};
+    // SAFETY: static NUL-terminated path, no alias-options output requested;
+    // a nonnull return owns an OF reference.
+    let raw = unsafe {
+        bindings::of_find_node_opts_by_path(
+            kernel::c_str!("/").as_char_ptr(),
+            core::ptr::null_mut(),
+        )
+    };
+    let Some(node) = NodeRef::from_raw(raw.cast()) else {
+        return Ok(None);
+    };
+    let mut value = core::ptr::null();
+    // SAFETY: original retained node and valid writable pointer output.
+    let ret = unsafe {
+        bindings::of_property_read_string(
+            node.0.as_ptr().cast(),
+            kernel::c_str!("model").as_char_ptr(),
+            &mut value,
+        )
+    };
+    if ret == EINVAL.to_errno() {
+        return Ok(None);
+    }
+    kernel::error::to_result(ret)?;
+    if value.is_null() {
+        return Err(EIO);
+    }
+    // SAFETY: successful property read guarantees a terminated string;
+    // the original node reference keeps the property storage alive.
+    let bytes = unsafe { CStr::from_char_ptr(value) }.to_bytes();
+    let mut output = KVec::new();
+    output.extend_from_slice(&bytes[..bytes.len().min(64)], GFP_KERNEL)?;
+    Ok(Some(output))
 }

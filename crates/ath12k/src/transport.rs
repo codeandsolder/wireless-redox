@@ -119,6 +119,16 @@ pub enum Error {
     WrongReoLookup,
     /// HTT version negotiation has already completed.
     HttAlreadyReady,
+    /// The original firmware did not advertise UMAC recovery.
+    UmacRecoveryUnsupported,
+    /// Recovery setup belongs to a different physical member.
+    UmacRecoveryWrongChip,
+    /// A recovery mailbox has already been published for this firmware boot.
+    UmacRecoveryAlreadyPublished,
+    /// A start does not name this boot's published recovery mailbox.
+    UmacRecoverySetupMismatch,
+    /// A recovery start serial was already published or is stale.
+    UmacRecoveryStartReplay,
     /// HTT version request or response validation failed.
     HttVersion(htt::Error),
     /// An HTT firmware event could not be decoded.
@@ -383,6 +393,8 @@ enum Operation {
         endpoint: Endpoint,
         metadata: htt::MetadataVersion,
     },
+    UmacRecoverySetup(htt::umac_recovery::Setup),
+    UmacRecoveryStart(htt::umac_recovery::Start),
     LmacSetup(dp_lmac::Step),
     DfsOffload,
     CalibrationVersion,
@@ -437,6 +449,10 @@ pub type ControlFrame = CommandFrame<20>;
 pub type InitFrame = CommandFrame<{ wmi_init::INIT_BYTES + 8 }>;
 /// Encoded HTT version negotiation request.
 pub type HttVersionFrame = CommandFrame<16>;
+/// Encoded one-time UMAC recovery mailbox setup, including the HTC header.
+pub type UmacRecoveryFrame = CommandFrame<{ htt::umac_recovery::SETUP_BYTES + 8 }>;
+/// Encoded firmware-initiated paired recovery start.
+pub type UmacRecoveryStartFrame = CommandFrame<12>;
 /// Encoded firmware ring setup command.
 pub type LmacFrame = CommandFrame<{ dp_lmac::MAX_COMMAND_BYTES + 8 }>;
 /// Original PDEV DFS offload enable command.
@@ -617,6 +633,7 @@ pub struct Reservation {
     header: Header,
     credits: u32,
     purpose: Purpose,
+    radar_revision: u32,
 }
 
 impl Reservation {
@@ -733,6 +750,9 @@ pub enum Inbound<'a> {
     Radar {
         /// Boot/PDEV-qualified observation.
         observation: wmi_dfs::Observation,
+        /// Original ingress delivery receipt; RF publication remains gated
+        /// until the upper owner processes every pending receipt.
+        receipt: wmi_dfs::Receipt,
         /// Transmit pipe to poll after delivery.
         poll_tx_pipe: u8,
     },
@@ -978,6 +998,8 @@ pub struct Transport {
     discovered_plan: Option<wmi_init::Plan>,
     radio_ready: Option<RadioReady>,
     htt_version: Option<HttVersion>,
+    recovery_setup: Option<htt::umac_recovery::Setup>,
+    recovery_start: Option<htt::umac_recovery::Start>,
     dfs_offload: Option<ControlTicket>,
     echo: wmi_echo::Lane,
     twt_radio: TwtRadioPhase,
@@ -986,6 +1008,7 @@ pub struct Transport {
     twt_published: Option<twt_owner::Published>,
     twt_epoch: Option<NonZeroU64>,
     twt_used: [TwtUse; twt_owner::HANDLES],
+    radar_delivery: wmi_dfs::Delivery,
     calibration_query: Option<ControlTicket>,
     calibration_report: Option<wmi_calibration::Observation>,
     lmac: Option<dp_lmac::Program>,
@@ -1041,6 +1064,8 @@ impl TransportSlot {
             discovered_plan: None,
             radio_ready: None,
             htt_version: None,
+            recovery_setup: None,
+            recovery_start: None,
             dfs_offload: None,
             echo: wmi_echo::Lane::new(),
             twt_radio: TwtRadioPhase::Inactive,
@@ -1049,6 +1074,7 @@ impl TransportSlot {
             twt_published: None,
             twt_epoch: None,
             twt_used: [TwtUse::EMPTY; twt_owner::HANDLES],
+            radar_delivery: wmi_dfs::Delivery::new(),
             calibration_query: None,
             calibration_report: None,
             lmac: None,
@@ -1389,6 +1415,91 @@ impl Transport {
         }
     }
 
+    /// Reserve the original firmware boot's one-time recovery mailbox setup.
+    ///
+    /// The caller must retain the initialized coherent mailbox and its
+    /// notification resources before preparation, through any uncertain
+    /// publication and until an independent physical DMA fence. This method
+    /// does not arm a reset or establish firmware acceptance.
+    ///
+    /// # Errors
+    /// Rejects wrong boot or chip, absent firmware service, incomplete HTT
+    /// startup, duplicate publication, or an occupied control lane.
+    pub fn prepare_umac_recovery_setup(
+        &mut self,
+        setup: htt::umac_recovery::Setup,
+    ) -> Result<UmacRecoveryFrame, Error> {
+        if setup.boot() != self.boot {
+            return Err(Error::WrongBoot);
+        }
+        if self.recovery_setup.is_some() {
+            return Err(Error::UmacRecoveryAlreadyPublished);
+        }
+        self.htt_version().ok_or(Error::HttNotReady)?;
+        let ready = self.radio_ready().ok_or(Error::RadioNotReady)?;
+        if setup.route().chip() != ready.plan().chip() {
+            return Err(Error::UmacRecoveryWrongChip);
+        }
+        if !self
+            .phy_capabilities()
+            .is_some_and(|caps| caps.services.contains(htt::umac_recovery::SERVICE))
+        {
+            return Err(Error::UmacRecoveryUnsupported);
+        }
+        let endpoint = self
+            .service_endpoint(Service::HTT)
+            .ok_or(Error::MissingService)?;
+        self.prepare_command(
+            Operation::UmacRecoverySetup(setup),
+            endpoint,
+            &setup.encode(),
+        )
+    }
+
+    /// The setup whose frame reached CE publication, even after a fault.
+    /// No response establishing firmware acceptance has been identified.
+    #[must_use = "retain the original mailbox even after a transport fault"]
+    pub const fn published_umac_recovery_setup(&self) -> Option<htt::umac_recovery::Setup> {
+        self.recovery_setup
+    }
+
+    /// Reserve a start generated by the paired recovery owner from an
+    /// original firmware initiation. It must name this exact published setup
+    /// and a newer recovery serial. Raw HTT 0x22 remains forbidden.
+    ///
+    /// # Errors
+    /// Rejects foreign or absent setup, duplicate/stale serial, or an
+    /// unavailable HTT publication lane.
+    pub fn prepare_umac_recovery_start(
+        &mut self,
+        start: htt::umac_recovery::Start,
+    ) -> Result<UmacRecoveryStartFrame, Error> {
+        if self.recovery_setup != Some(start.setup()) {
+            return Err(Error::UmacRecoverySetupMismatch);
+        }
+        if self
+            .recovery_start
+            .is_some_and(|previous| previous.serial() >= start.serial())
+        {
+            return Err(Error::UmacRecoveryStartReplay);
+        }
+        self.htt_version().ok_or(Error::HttNotReady)?;
+        let endpoint = self
+            .service_endpoint(Service::HTT)
+            .ok_or(Error::MissingService)?;
+        self.prepare_command(
+            Operation::UmacRecoveryStart(start),
+            endpoint,
+            &start.encode(),
+        )
+    }
+
+    /// Last start whose original frame reached CE publication.
+    #[must_use = "observe actual publication rather than a queued host request"]
+    pub const fn published_umac_recovery_start(&self) -> Option<htt::umac_recovery::Start> {
+        self.recovery_start
+    }
+
     /// Bind the prepared coherent ring inventory to the acknowledged WMI
     /// and HTT startup. This never publishes a firmware command itself.
     ///
@@ -1706,7 +1817,7 @@ impl Transport {
         mode: dp_lmac::MonitorMode,
         current: dp_lmac::MonitorMode,
     ) -> Result<(), Error> {
-        if matches!(mode, dp_lmac::MonitorMode::Capture(_)) && !self.regulatory_programmed() {
+        if matches!(mode, dp_lmac::MonitorMode::Capture(_)) && !self.rf_programmed() {
             return Err(regulatory::Error::NotProgrammed.into());
         }
         if let dp_lmac::MonitorMode::Capture(target) = mode {
@@ -1770,11 +1881,56 @@ impl Transport {
         self.regulatory_rules()
     }
 
+    /// Revalidate the exact originally published list and firmware rule
+    /// identity, without borrowing its retained channel allocation.
+    #[must_use = "do not publish a stale regulatory report or RF policy"]
+    pub fn regulatory_current(&self, identity: regulatory::ProgramIdentity) -> bool {
+        self.radio_ready()
+            .is_some_and(|ready| ready.radio() == identity.radio)
+            && self.regulatory.complete_program(identity.ticket)
+            && self
+                .regulatory_rules()
+                .is_some_and(|rules| rules.revision == identity.revision)
+    }
+
     /// Whether the current rule revision's complete list reached CE.
     #[must_use = "do not start RF owners before ordered list publication"]
     pub fn regulatory_programmed(&self) -> bool {
         self.radio_ready()
             .is_some_and(|ready| self.regulatory.programmed(ready.plan().radio().phy()))
+    }
+
+    /// True while the original regulatory owner has unprocessed radar
+    /// observations. This gate closes under the same ingress serialization
+    /// as CE/TCL publication, before dispatching the event to process context.
+    #[must_use = "prevent RF publication during unresolved radar delivery"]
+    pub const fn radar_pending(&self) -> bool {
+        self.radar_delivery.pending()
+    }
+
+    /// Retire the exact delivered radar report after the original RF owner
+    /// has revoked affected grants, stopped their producers and committed
+    /// required durable exclusion. The caller must serialize this with
+    /// shared RF admission. Neither this receipt nor a successful return
+    /// certifies a physical DMA fence or establishes new CAC credit.
+    ///
+    /// # Errors
+    /// Faulted epoch, foreign, duplicate or out-of-order receipt.
+    pub fn complete_radar(&mut self, receipt: wmi_dfs::Receipt) -> Result<(), Error> {
+        if self.lane == Lane::Faulted {
+            return Err(Error::ControlState);
+        }
+        let radio = self.radio_ready.ok_or(Error::RadioNotReady)?.radio();
+        self.radar_delivery
+            .complete(radio, receipt)
+            .map_err(Error::Radar)
+    }
+
+    /// Actual current scan program and absence of an unprocessed radar
+    /// observation. Passive discovery can still inspect the retained domain.
+    #[must_use = "require the actual current RF program and radar gate"]
+    pub fn rf_programmed(&self) -> bool {
+        !self.radar_pending() && self.regulatory_programmed()
     }
 
     fn regulatory_idle(&self) -> Result<RadioReady, Error> {
@@ -2053,7 +2209,7 @@ impl Transport {
         if self.lane != Lane::Running {
             return Err(Error::ControlState);
         }
-        if !self.regulatory.complete_program(program.ticket) {
+        if self.radar_pending() || !self.regulatory.complete_program(program.ticket) {
             return Err(regulatory::Error::NotProgrammed.into());
         }
         for frequency in request
@@ -2207,7 +2363,10 @@ impl Transport {
     /// Stale or unconfigured VDEV, inactive transport or regulatory policy.
     pub fn tx_config(&self, target: VifTarget) -> Result<vdev::TxConfig, Error> {
         self.check_management_vif(target)?;
-        Ok(self.vdevs.tx_config(target)?)
+        Ok(self
+            .vdevs
+            .tx_config(target)?
+            .with_radar_revision(self.radar_delivery.revision()))
     }
 
     /// Exact published firmware response, not an unpublished reservation.
@@ -2306,7 +2465,7 @@ impl Transport {
             Self::check_peer_drain(peers, command.target())?;
         }
         let ready = self.runtime_radio()?;
-        if rf && !self.regulatory_programmed() {
+        if rf && !self.rf_programmed() {
             return Err(regulatory::Error::NotProgrammed.into());
         }
         let endpoint = ready.plan().endpoint();
@@ -2948,7 +3107,7 @@ impl Transport {
             }
         }
         if command.rf
-            && (!self.regulatory_programmed()
+            && (!self.rf_programmed()
                 || self.monitor_pending.is_some()
                 || matches!(self.monitor_mode(), Some(dp_lmac::MonitorMode::Capture(_)))
                 || !self
@@ -3057,7 +3216,7 @@ impl Transport {
         if self.lane != Lane::Running {
             return Err(Error::ControlState);
         }
-        if !self.regulatory_programmed() {
+        if !self.rf_programmed() {
             return Err(regulatory::Error::NotProgrammed.into());
         }
         self.check_peer_vif(target)?;
@@ -3275,6 +3434,22 @@ impl Transport {
         })
     }
 
+    fn validate_radar_revision(&self, reservation: &Reservation) -> Result<(), Error> {
+        if !self.radar_pending()
+            && matches!(
+                reservation.purpose,
+                Purpose::Management(_)
+                    | Purpose::TwtDialog(_)
+                    | Purpose::Vdev { rf: true, .. }
+                    | Purpose::SpatialReuse { rf: true, .. }
+            )
+            && reservation.radar_revision != self.radar_delivery.revision()
+        {
+            return Err(regulatory::Error::Stale.into());
+        }
+        Ok(())
+    }
+
     fn validate_dependencies(
         &self,
         reservation: &Reservation,
@@ -3291,6 +3466,9 @@ impl Transport {
                 }
                 _ => {}
             }
+        }
+        if publish {
+            self.validate_radar_revision(reservation)?;
         }
         match reservation.purpose {
             Purpose::UlOfdma(generation) => self
@@ -3330,7 +3508,7 @@ impl Transport {
             Purpose::SpatialReuse { vdev_revision, rf } if publish => {
                 if vdev_revision != self.vdev_revision
                     || (rf
-                        && (!self.regulatory_programmed()
+                        && (!self.rf_programmed()
                             || self.monitor_pending.is_some()
                             || matches!(
                                 self.monitor_mode(),
@@ -3354,7 +3532,7 @@ impl Transport {
             {
                 Err(wmi_key::Error::Busy.into())
             }
-            Purpose::Vdev { rf: true, .. } if publish && !self.regulatory_programmed() => {
+            Purpose::Vdev { rf: true, .. } if publish && !self.rf_programmed() => {
                 Err(regulatory::Error::NotProgrammed.into())
             }
             Purpose::Vdev {
@@ -3442,6 +3620,8 @@ impl Transport {
         let expected = match operation {
             Operation::WmiInit(_)
             | Operation::HttVersion { .. }
+            | Operation::UmacRecoverySetup(_)
+            | Operation::UmacRecoveryStart(_)
             | Operation::LmacSetup(_)
             | Operation::DfsOffload
             | Operation::CalibrationVersion
@@ -3615,6 +3795,7 @@ impl Transport {
 
     fn reserve(&mut self, endpoint: Endpoint, payload_len: usize) -> Result<Reservation, Error> {
         let boot = self.boot;
+        let radar_revision = self.radar_delivery.revision();
         let size = u32::from(self.credit_size.get());
         let state = self.state_mut(endpoint);
         let binding = state.binding.ok_or(Error::UnboundEndpoint)?;
@@ -3643,6 +3824,7 @@ impl Transport {
             header,
             credits,
             purpose: Purpose::Service,
+            radar_revision,
         })
     }
 
@@ -3673,7 +3855,10 @@ impl Transport {
                 match command.operation {
                     Operation::ScanStart { identity, program } => {
                         self.check_scan_vif(identity.target())?;
-                        if !self.regulatory.complete_program(program) {
+                        if self.radar_pending()
+                            || reservation.radar_revision != self.radar_delivery.revision()
+                            || !self.regulatory.complete_program(program)
+                        {
                             return Err(regulatory::Error::Stale.into());
                         }
                         self.scan
@@ -3696,6 +3881,11 @@ impl Transport {
                     return Err(Error::InvalidReservation);
                 };
                 self.validate_monitor(mode, self.monitor_mode().ok_or(Error::LmacNotReady)?)?;
+                if matches!(mode, dp_lmac::MonitorMode::Capture(_))
+                    && reservation.radar_revision != self.radar_delivery.revision()
+                {
+                    return Err(regulatory::Error::Stale.into());
+                }
                 Ok(Some(command))
             }
             (
@@ -3748,6 +3938,14 @@ impl Transport {
                 Lane::Running
             }
             Operation::Setup => Lane::Running,
+            Operation::UmacRecoverySetup(setup) => {
+                self.recovery_setup = Some(setup);
+                Lane::Running
+            }
+            Operation::UmacRecoveryStart(start) => {
+                self.recovery_start = Some(start);
+                Lane::Running
+            }
             Operation::CalibrationVersion => {
                 self.calibration_query = Some(command.ticket);
                 Lane::Running
@@ -3953,6 +4151,8 @@ impl Transport {
                     Operation::ScanStop(_) => self.scan_pending = None,
                     Operation::WmiInit(_)
                     | Operation::HttVersion { .. }
+                    | Operation::UmacRecoverySetup(_)
+                    | Operation::UmacRecoveryStart(_)
                     | Operation::LmacSetup(_)
                     | Operation::DfsOffload
                     | Operation::CalibrationVersion
@@ -4528,8 +4728,13 @@ impl Transport {
             let observation = wmi_dfs::Radar::parse(frame.payload)
                 .and_then(|radar| radar.observe(ready.radio()))
                 .map_err(Error::Radar)?;
+            let receipt = self
+                .radar_delivery
+                .observe(observation.radio)
+                .map_err(Error::Radar)?;
             Ok(Inbound::Radar {
                 observation,
+                receipt,
                 poll_tx_pipe: binding.tx_pipe,
             })
         })();
