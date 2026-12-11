@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Replay original WR_BOOT1 records from one externally sealed OS boot.
+//! Replay original `WR_BOOT1` records from one externally sealed OS boot.
 //! The evidence describes firmware advertisements, not applied RF state.
 
 use std::{collections::BTreeMap, fmt::Display, fs::File, io::Read, num::NonZeroU64, str::FromStr};
