@@ -196,7 +196,7 @@ fn trial(deadline: u64, polls: u32) -> Result<Session<Fault>, String> {
 fn start(session: &mut Session<Fault>, hw: &mut Hardware) {
     // All baseline reads precede either request.
     assert_eq!(session.advance(hw), Progress::Waiting);
-    assert!(hw.writes.is_empty());
+    assert_eq!(hw.writes, []);
     assert_eq!(session.advance(hw), Progress::Waiting);
     assert_eq!(hw.writes, [(0, REQUEST, BASELINE | 1)]);
     assert_eq!(session.advance(hw), Progress::Waiting);
@@ -363,7 +363,7 @@ fn foreign_or_unqualified_peer_prevents_any_request() -> Result<(), String> {
         hw.set(1, offset, value);
         let mut session = trial(1000, 4)?;
         assert_eq!(finish(&mut session, &mut hw)?, Outcome::Failed);
-        assert!(hw.writes.is_empty());
+        assert_eq!(hw.writes, []);
         assert_eq!(session.failure(), Some((Some(1), Failure::Configuration)));
     }
     let mut hw = Hardware::new()?;
@@ -371,7 +371,7 @@ fn foreign_or_unqualified_peer_prevents_any_request() -> Result<(), String> {
     let mut session = trial(1000, 4)?;
     assert_eq!(finish(&mut session, &mut hw)?, Outcome::Failed);
     assert_eq!(session.failure(), Some((Some(1), Failure::Foreign)));
-    assert!(hw.writes.is_empty());
+    assert_eq!(hw.writes, []);
     assert!(Session::<Fault>::new([BOOTS[0]; 2], 100, 100, 1).is_none());
     Ok(())
 }
