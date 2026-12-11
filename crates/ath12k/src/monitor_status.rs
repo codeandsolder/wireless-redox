@@ -3,7 +3,10 @@
 //!
 //! The HAL uses eight-byte headers and eight-byte alignment. `PPDU_END` is
 //! exceptional: its advertised length includes subsequent PHY TLVs, while
-//! only a four-byte classification overview precedes those TLVs.
+//! only a four-byte classification overview precedes those TLVs. Terminal
+//! markers carry no consumed payload: their header terminates interpretation,
+//! regardless of the advertised length or remaining alignment bytes. Both
+//! legacy and MRV link-qualified header length layouts are supported.
 
 use crate::{
     monitor::{End, ID_COUNT, Record},
@@ -29,7 +32,12 @@ pub enum Error {
     /// A partial status header.
     Header,
     /// The physical TLV payload extends beyond the valid status bytes.
-    Value(u16),
+    Value {
+        /// Original header (including tag, length and link metadata).
+        header: u64,
+        /// Available bytes after this header.
+        available: usize,
+    },
     /// The capture reference lacks its cookie, DMA length or flags.
     Address,
     /// The capture reference exceeds the original DMA window.
@@ -47,7 +55,8 @@ pub struct Tlv<'a> {
     pub header: u64,
     /// Numeric HAL tag.
     pub tag: u16,
-    /// Advertised length; exceptional `PPDU_END` may differ from value length.
+    /// Advertised length, excluding link IDs in the MRV header format.
+    /// Classification overviews and terminal markers have special extents.
     pub declared: u16,
     /// Hardware user index.
     pub user: u8,
@@ -139,26 +148,39 @@ impl PacketAddress {
     }
 }
 
+const fn terminal(tag: u16) -> bool {
+    matches!(tag, 0 | DUMMY | STATUS_DONE)
+}
+
 fn split(bytes: &[u8]) -> Result<(Tlv<'_>, &[u8]), Error> {
     let (header, tail) = bytes.split_first_chunk::<8>().ok_or(Error::Header)?;
+    let raw = u64::from_le_bytes(*header);
     let [a, b, c, d, ..] = *header;
     let tag = (u16::from_le_bytes([a, b]) >> 1) & 0x1ff;
-    let declared = (u16::from_le_bytes([b, c]) >> 2) & 0xfff;
-    let length = if tag == PPDU_END {
-        4
-    } else {
-        usize::from(declared)
+    // QCA5332/QCN6432 tlv_hdr.h defines MRV at bit 25. In that
+    // format bits 19..24 are link IDs, not payload length bits.
+    let mask = if d & 2 == 0 { 0xfff } else { 0x1ff };
+    let declared = (u16::from_le_bytes([b, c]) >> 2) & mask;
+    let length = match tag {
+        0 | DUMMY | STATUS_DONE => 0,
+        PPDU_END => 4,
+        _ => usize::from(declared),
     };
-    let (value, _) = tail.split_at_checked(length).ok_or(Error::Value(tag))?;
+    let (value, _) = tail.split_at_checked(length).ok_or(Error::Value {
+        header: raw,
+        available: tail.len(),
+    })?;
     let tlv = Tlv {
-        header: u64::from_le_bytes(*header),
+        header: raw,
         tag,
         declared,
         user: d >> 2,
         value,
     };
-    // Markers end interpretation, even if a DMA buffer has unused trailing bytes.
-    let next = if matches!(tag, 0 | DUMMY | STATUS_DONE) {
+    // These tags are control markers, not data records. The reference
+    // never consumes a marker value, even if its length extends beyond
+    // the descriptor's end offset.
+    let next = if terminal(tag) {
         &[]
     } else {
         tail.get(length.next_multiple_of(8)..).unwrap_or_default()
