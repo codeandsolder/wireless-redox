@@ -38,13 +38,33 @@ impl Outcome {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+enum BlockRecord {
+    #[default]
+    Missing,
+    Recorded(Option<BlockTimed>),
+}
+
+impl BlockRecord {
+    const fn is_recorded(self) -> bool {
+        matches!(self, Self::Recorded(_))
+    }
+
+    fn sample(self) -> Result<Option<BlockTimed>> {
+        match self {
+            Self::Missing => Err("missing block snapshot record".into()),
+            Self::Recorded(sample) => Ok(sample),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct Member {
     counts: Option<(u32, u32)>,
     baseline: Option<Timed>,
     transitions: Vec<Transition>,
     last: Option<Transition>,
-    blocks: [Option<Option<BlockTimed>>; 2],
+    blocks: [BlockRecord; 2],
     restored: Option<Timed>,
 }
 
@@ -230,23 +250,23 @@ fn block_sample(c: &mut Cursor<'_>) -> Result<BlockIdleObservation> {
     c.literal(" }")?;
     let shift = if chip == Chip::Ipq5332 { 0 } else { 8 };
     let fields = [
-        (0xa400cc, before.request),
-        (0xa400d0, before.request_override),
-        (0xa400d4, before.fsm),
-        (0xa400e0, before.response_override),
-        (0xa400d8, signals),
-        (0xa3a058 + shift, reo_idle),
-        (0xa3a0a0 + shift, state0),
-        (0xa3a0a4 + shift, state1),
-        (0xa3e05c + shift, tqm_control),
-        (0xa3e074 + shift, tqm_sources),
-        (0xa3e0a0 + shift, tqm_sequence),
-        (0xa3405c, wbm_status),
-        (0xa34070, wbm_sequence),
-        (0xa400cc, after.request),
-        (0xa400d0, after.request_override),
-        (0xa400d4, after.fsm),
-        (0xa400e0, after.response_override),
+        (0x00a4_00cc, before.request),
+        (0x00a4_00d0, before.request_override),
+        (0x00a4_00d4, before.fsm),
+        (0x00a4_00e0, before.response_override),
+        (0x00a4_00d8, signals),
+        (0x00a3_a058 + shift, reo_idle),
+        (0x00a3_a0a0 + shift, state0),
+        (0x00a3_a0a4 + shift, state1),
+        (0x00a3_e05c + shift, tqm_control),
+        (0x00a3_e074 + shift, tqm_sources),
+        (0x00a3_e0a0 + shift, tqm_sequence),
+        (0x00a3_405c, wbm_status),
+        (0x00a3_4070, wbm_sequence),
+        (0x00a4_00cc, after.request),
+        (0x00a4_00d0, after.request_override),
+        (0x00a4_00d4, after.fsm),
+        (0x00a4_00e0, after.response_override),
     ];
     let mut fields = fields.into_iter();
     let result = BlockIdleObservation::read(owner, chip, |reg| {
@@ -358,9 +378,8 @@ impl Member {
         polls: u32,
         deadline: u64,
     ) -> Result<[Option<BlockTimed>; 2]> {
-        let [Some(first), Some(last)] = self.blocks else {
-            return Err("missing block snapshot records".into());
-        };
+        let [first, last] = self.blocks;
+        let (first, last) = (first.sample()?, last.sample()?);
         let baseline = self.baseline.ok_or("missing idle baseline")?;
         let original = baseline
             .sample
@@ -449,7 +468,7 @@ fn check_capture(
 }
 
 fn check_block_pair(
-    snapshots: [[Option<BlockTimed>; 2]; 2],
+    snapshots: &[[Option<BlockTimed>; 2]; 2],
     first_held: [Transition; 2],
     last_held: [Transition; 2],
     summary: Summary,
@@ -605,13 +624,13 @@ impl Trial {
                         member.last = Some(transition(&mut c)?);
                         c.literal(")")?;
                     }
-                    3 if member.last.is_some() && member.blocks[0].is_none() => {
-                        member.blocks[0] = Some(block_timed(&mut c)?);
+                    3 if member.last.is_some() && !member.blocks[0].is_recorded() => {
+                        member.blocks[0] = BlockRecord::Recorded(block_timed(&mut c)?);
                     }
-                    4 if member.blocks[0].is_some() && member.blocks[1].is_none() => {
-                        member.blocks[1] = Some(block_timed(&mut c)?);
+                    4 if member.blocks[0].is_recorded() && !member.blocks[1].is_recorded() => {
+                        member.blocks[1] = BlockRecord::Recorded(block_timed(&mut c)?);
                     }
-                    5 if member.blocks[1].is_some() => member.restored = Some(timed(&mut c)?),
+                    5 if member.blocks[1].is_recorded() => member.restored = Some(timed(&mut c)?),
                     _ => return Err("repeated or misordered idle member evidence".into()),
                 }
                 return c.finish();
@@ -649,7 +668,7 @@ impl Trial {
                 .into_iter()
                 .zip(member.blocks)
             {
-                match item.ok_or("missing block snapshot")? {
+                match item.sample()? {
                     Some(item) => print_blocks(slot, name, item)?,
                     None => println!("idle_slot={slot} observation={name} absent=true"),
                 }
@@ -688,7 +707,7 @@ impl Trial {
             return Err("inconsistent paired idle chronology or outcome".into());
         }
         check_block_pair(
-            [
+            &[
                 self.members[0].check_blocks(0, polls, deadline)?,
                 self.members[1].check_blocks(1, polls, deadline)?,
             ],

@@ -413,31 +413,31 @@ mod idle_receipts {
             let shift = if slot == 0 { 0 } else { 8 };
             BlockIdleObservation::read(self.boots[slot], chip, |reg| {
                 Ok(match reg.offset {
-                    0xa400cc => common.before.request,
-                    0xa400d0 => common.before.request_override,
-                    0xa400d4 => common.before.fsm,
-                    0xa400e0 => common.before.response_override,
-                    0xa400d8 => common.signals,
-                    0xa3405c => common.wbm_status,
-                    0xa34070 => common.wbm_sequence,
-                    offset if offset == 0xa3a058 + shift => 0,
-                    offset if offset == 0xa3a0a0 + shift => {
+                    0x00a4_00cc => common.before.request,
+                    0x00a4_00d0 => common.before.request_override,
+                    0x00a4_00d4 => common.before.fsm,
+                    0x00a4_00e0 => common.before.response_override,
+                    0x00a4_00d8 => common.signals,
+                    0x00a3_405c => common.wbm_status,
+                    0x00a3_4070 => common.wbm_sequence,
+                    offset if offset == 0x00a3_a058 + shift => 0,
+                    offset if offset == 0x00a3_a0a0 + shift => {
                         if slot == 0 {
-                            0x40000000
+                            0x4000_0000
                         } else {
                             0
                         }
                     }
-                    offset if offset == 0xa3a0a4 + shift => {
+                    offset if offset == 0x00a3_a0a4 + shift => {
                         if slot == 0 {
                             0
                         } else {
                             0x10
                         }
                     }
-                    offset if offset == 0xa3e05c + shift => 0,
-                    offset if offset == 0xa3e074 + shift => 0xfefef3ff,
-                    offset if offset == 0xa3e0a0 + shift => 0x71d1e1a1,
+                    offset if offset == 0x00a3_e05c + shift => 0,
+                    offset if offset == 0x00a3_e074 + shift => 0xfefe_f3ff,
+                    offset if offset == 0x00a3_e0a0 + shift => 0x71d1_e1a1,
                     _ => return Err("unexpected block register"),
                 })
             })
