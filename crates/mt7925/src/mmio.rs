@@ -481,10 +481,7 @@ impl<B: Io> Registers<B> {
             || witnesses.iter().any(|&address| {
                 map(Address::Physical(address), self.bar_bytes) != Ok(Mapping::Level2 { address })
             })
-            || !self
-                .scope
-                .as_ref()
-                .is_some_and(|scope| scope.page.is_none())
+            || self.scope.as_ref().is_none_or(|scope| scope.page.is_some())
         {
             return Err(Error::PageMismatch);
         }

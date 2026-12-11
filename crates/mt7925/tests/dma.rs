@@ -525,7 +525,7 @@ mod plane {
             io.set(0x21e1c, 0xd803);
             io.set(0x21460, 0xe000_0000);
             // The one dynamic STATE read in begin() sees firmware state 6.
-            io.set(0x130000, 6);
+            io.set(0x0013_0000, 6);
         }
         let session = NonZeroU64::MIN;
         check(check(plane.with_ftm(|owner, regs| {

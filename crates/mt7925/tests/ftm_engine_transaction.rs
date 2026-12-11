@@ -1752,6 +1752,12 @@ mod physical_route {
     const WINDOW: u32 = 0x0013_0000;
     const STATE: u32 = 0x0226_7e48;
 
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum Aperture {
+        Page,
+        Word,
+    }
+
     struct Bus {
         device: Device,
         l1: u32,
@@ -1765,7 +1771,7 @@ mod physical_route {
         fail_restore: bool,
         remap_writes: [usize; 2],
         physical_accesses: usize,
-        page_supported: bool,
+        aperture: Aperture,
         page_accesses: usize,
     }
 
@@ -1791,7 +1797,12 @@ mod physical_route {
                     }
                     // Model a word-only aperture that ignores offsets,
                     // separately from the physically observed page mapping.
-                    let target = bus.l2 + if bus.page_supported { displacement } else { 0 };
+                    let target = bus.l2
+                        + if bus.aperture == Aperture::Page {
+                            displacement
+                        } else {
+                            0
+                        };
                     bus.device.read(target)
                 }
                 _ => Err(BusFault::Failed),
@@ -1833,7 +1844,7 @@ mod physical_route {
                     let displacement = address - WINDOW;
                     if displacement != 0 {
                         assert_eq!(bus.l2, 0x830a_0000);
-                        assert!(bus.page_supported, "unqualified offset write");
+                        assert_eq!(bus.aperture, Aperture::Page, "unqualified offset write");
                         bus.page_accesses += 1;
                     }
                     let target = bus.l2 + displacement;
@@ -1897,7 +1908,7 @@ mod physical_route {
                 fail_restore: false,
                 remap_writes: [0; 2],
                 physical_accesses: 0,
-                page_supported: true,
+                aperture: Aperture::Page,
                 page_accesses: 0,
             }));
             Ok(Self {
@@ -2056,7 +2067,7 @@ mod physical_route {
     #[test]
     fn word_only_aperture_cannot_execute_an_unqualified_page_write() -> Result<(), String> {
         let mut f = Fixture::new()?;
-        f.bus.borrow_mut().page_supported = false;
+        f.bus.borrow_mut().aperture = Aperture::Word;
         f.begin()?;
         let snap = f.hold(110)?;
         let mut tx = f.admit(111, snap, [Fixture::candidate(109)?])?;

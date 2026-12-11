@@ -370,8 +370,11 @@ impl Owner {
         if !held.admitted || held.snapshot.owner != owner {
             return Err(Error::Identity);
         }
-        let result = verify(registers, held.snapshot);
-        self.fault(result)?;
+        // The borrow alone performs no physical access. The estimator
+        // verifies the complete owner at the start of every bounded pass;
+        // cancellation and acknowledgement each have their own verified
+        // entry point. Do not repeat that receipt merely to build the IO
+        // adapter. The page probe also verifies before any aperture read.
         Ok(Engine {
             route: self,
             registers,
@@ -831,6 +834,7 @@ impl<B: mmio::Io, D: FnMut(u32)> Engine<'_, B, D> {
         // These are the same two independent read-only witnesses used
         // by the physical stock-kernel lab on the qualified Wyse firmware.
         // Never assume all L2 targets support offset addressing.
+        self.verify_owner()?;
         let page = self.registers.qualify_l2_page([0x830a_5bc4, 0x830a_5e88])?;
         let snapshot = self.snapshot()?;
         let result = verify(self.registers, snapshot);
