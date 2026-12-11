@@ -2,23 +2,24 @@
 //! Actual scoped WMI/HTC/CE publication against the original PPE VP.
 
 use super::{
-    Backend, HTC_PIPE, PIPE, beacon_owner, check, htc_send, initialize, mapped_association_peer,
-    ppe_owner_fixture as ppe, publish_vdev_start, publish_vdev_up, regulatory_fixture, vdev_create,
+    Backend, HTC_PIPE, PIPE, beacon_owner, check, htc_send, initialize, ppe_owner_fixture as ppe,
+    publish_vdev_start, publish_vdev_up, regulatory_fixture, reserve_link, vdev_create,
     vdev_packet, vdev_response, vdev_runtime, with_peer_registry,
 };
 use core::num::NonZeroU64;
 use wireless_ath12k::{
     ce_owner::{self, IoError, OwnerSlot, Tx},
     htc::Endpoint,
+    htt::PeerHardware,
     peer::{self, LinkId, Registry},
     ppe_direct_switch::{
-        self, AstSelection, Owner, Port, Profile, RouteMode, peer_route::RouteParameters,
+        self, AstPeer, AstSelection, Owner, Port, Profile, RouteMode, peer_route::RouteParameters,
     },
     transport::{self, Transport, VifTarget},
     vdev::Command,
     wmi::MessageId,
     wmi_assoc::Association,
-    wmi_vdev::{DataFormat, Parameter, SetParam},
+    wmi_vdev::{DataFormat, Kind, Parameter, SetParam, Up},
 };
 
 const ENABLE: RouteParameters = RouteParameters {
@@ -38,14 +39,31 @@ const PROFILE: Profile = Profile {
     search: true,
 };
 
+const BSS: [u8; 6] = [2, 0, 0, 0, 0, 1];
+const HARDWARE: PeerHardware = PeerHardware {
+    ast_hash: 0x912b,
+    hardware_peer: 0x351,
+};
+
 fn associated(
     peers: &mut Registry<'_>,
+) -> Result<(Transport, Endpoint, VifTarget, LinkId), String> {
+    associated_vif(peers, Kind::Ap)
+}
+
+fn associated_vif(
+    peers: &mut Registry<'_>,
+    kind: Kind,
 ) -> Result<(Transport, Endpoint, VifTarget, LinkId), String> {
     let (mut transport, endpoint) = vdev_runtime()?;
     let vif = check(transport.allocate_vdev())?;
     let credits = transport.available(endpoint);
+    let Command::Create(mut create) = vdev_create(vif) else {
+        return Err("VDEV fixture".into());
+    };
+    create.kind = kind;
     for command in [
-        vdev_create(vif),
+        Command::Create(create),
         Command::SetParam(SetParam {
             target: vif,
             parameter: Parameter::TxEncap(DataFormat::Ethernet),
@@ -55,12 +73,56 @@ fn associated(
         check(transport.published(frame.into_reservation(), Some(peers)))?;
     }
     publish_vdev_start(&mut transport, vif, endpoint)?;
-    beacon_owner::publish_fixture(&mut transport, vif)?;
-    publish_vdev_up(&mut transport, vif)?;
-    let link = mapped_association_peer(&mut transport, peers, vif)?;
+    if kind == Kind::Ap {
+        beacon_owner::publish_fixture(&mut transport, vif)?;
+        publish_vdev_up(&mut transport, vif)?;
+    } else {
+        let up = check(transport.prepare_vdev(
+            Command::Up(Up {
+                target: vif,
+                aid: 1,
+                bssid: BSS,
+                non_transmitting: None,
+            }),
+            Some(peers),
+        ))?;
+        check(transport.published(up.into_reservation(), Some(peers)))?;
+    }
     let returned = credits - transport.available(endpoint);
     regulatory_fixture::credits(&mut transport, endpoint, returned)?;
+    let link = add_peer(&mut transport, endpoint, peers, vif, BSS, 11)?;
+    check(transport.tx_config(vif))?;
+    Ok((transport, endpoint, vif, link))
+}
+
+// Feed the actual HTT map2 event with the original hardware AST fields,
+// then the WMI association confirmation. No synthetic live registry entry.
+fn add_peer(
+    transport: &mut Transport,
+    endpoint: Endpoint,
+    peers: &mut Registry<'_>,
+    vif: VifTarget,
+    address: [u8; 6],
+    id: u8,
+) -> Result<LinkId, String> {
+    let initial = transport.available(endpoint);
+    let link = reserve_link(peers, vif, address)?;
     let mut scratch = [0; wireless_ath12k::wmi_assoc::MAX_BYTES];
+    let create = check(transport.prepare_peer(
+        peers,
+        peer::Command::Create {
+            link,
+            kind: wireless_ath12k::wmi_peer::Kind::Default,
+        },
+        &mut scratch,
+    ))?;
+    check(transport.published(create.into_reservation(), Some(peers)))?;
+    let mut map = [0; 16];
+    map[..4].copy_from_slice(&[0x1e, check(u8::try_from(vif.vdev))?, id, 0]);
+    map[4..10].copy_from_slice(&address);
+    map[10..12].copy_from_slice(&(HARDWARE.hardware_peer + u16::from(id)).to_le_bytes());
+    map[12..14].copy_from_slice(&HARDWARE.ast_hash.to_le_bytes());
+    check(transport.receive(PIPE.boot, 5, &map, Some(peers)))?;
     let frame = check(transport.prepare_peer(
         peers,
         peer::Command::Associate {
@@ -73,20 +135,22 @@ fn associated(
         },
         &mut scratch,
     ))?;
-    let reservation = frame.into_reservation();
-    let used = reservation.credits();
-    check(transport.published(reservation, Some(peers)))?;
+    check(transport.published(frame.into_reservation(), Some(peers)))?;
     let event = vdev_response(
         endpoint,
         MessageId::PEER_ASSOCIATED,
         434,
-        &[vif.vdev, 2, 0x0100],
+        &[
+            vif.vdev,
+            u32::from_le_bytes([address[0], address[1], address[2], address[3]]),
+            u32::from(u16::from_le_bytes([address[4], address[5]])),
+        ],
     )?;
     check(transport.receive(PIPE.boot, 2, &event, Some(peers)))?;
-    regulatory_fixture::credits(&mut transport, endpoint, used)?;
+    let returned = initial - transport.available(endpoint);
+    regulatory_fixture::credits(transport, endpoint, returned)?;
     check(peers.activate(link))?;
-    check(transport.tx_config(vif))?;
-    Ok((transport, endpoint, vif, link))
+    Ok(link)
 }
 
 fn owner(
@@ -395,6 +459,80 @@ fn ppe_route_revoked_rf_still_admits_original_ordinary_path() -> Result<(), Stri
             1
         );
         regulatory_fixture::credits(&mut transport, endpoint, 1)?;
+        assert_eq!(transport.available(endpoint), initial);
+        retire(owner, &trace)
+    })
+}
+
+#[test]
+fn station_route_requires_current_bss_ast_for_the_exact_peer() -> Result<(), String> {
+    with_peer_registry(|peers| {
+        let (mut transport, endpoint, vif, bss) = associated_vif(peers, Kind::Station)?;
+        let other = add_peer(&mut transport, endpoint, peers, vif, [2, 0, 0, 0, 0, 2], 12)?;
+        let (mut owner, trace, port) = owner(vif)?;
+        let permit = check(owner.route_port(port))?;
+        let initial = transport.available(endpoint);
+        assert_eq!(
+            transport
+                .prepare_ppe_route(permit, peers, bss, ENABLE)
+                .err(),
+            Some(transport::Error::PpeRoute(ppe_direct_switch::Error::Phase))
+        );
+        let ordinary = check(transport.prepare_ppe_route(permit, peers, bss, DISABLE))?;
+        check(transport.cancel(ordinary.into_reservation(), Some(peers)))?;
+
+        let ast = check(AstPeer::capture(
+            peers,
+            port,
+            check(transport.tx_config(vif))?,
+            bss,
+        ))?;
+        trace.borrow_mut().ast_authorized = Some(ast);
+        trace.borrow_mut().drained = true;
+        let update = check(owner.begin_ast(&mut (), port, AstSelection::Peer(ast)))?;
+        assert_eq!(
+            check(owner.poll_ast(&mut (), update))?,
+            ppe_direct_switch::AstProgress::Applied
+        );
+        let permit = check(owner.route_port(port))?;
+        assert_eq!(
+            transport
+                .prepare_ppe_route(permit, peers, other, ENABLE)
+                .err(),
+            Some(transport::Error::PpeRoute(
+                ppe_direct_switch::Error::Identity
+            ))
+        );
+        let original = check(transport.prepare_ppe_route(permit, peers, bss, ENABLE))?;
+        let ticket = original.ticket();
+        let change = check(transport.prepare_vdev(
+            Command::SetParam(SetParam {
+                target: vif,
+                parameter: Parameter::TxEncap(DataFormat::NativeWifi),
+            }),
+            Some(peers),
+        ))?;
+        let reservation = change.into_reservation();
+        let used = reservation.credits();
+        check(transport.published(reservation, Some(peers)))?;
+        regulatory_fixture::credits(&mut transport, endpoint, used)?;
+        assert_eq!(
+            transport.publish_ppe_route(permit, peers, ticket, |_, _| ()),
+            Err(transport::Error::PpeRoute(
+                ppe_direct_switch::Error::Identity
+            ))
+        );
+        check(transport.cancel(original.into_reservation(), Some(peers)))?;
+        assert_eq!(
+            transport
+                .prepare_ppe_route(permit, peers, bss, ENABLE)
+                .err(),
+            Some(transport::Error::PpeRoute(
+                ppe_direct_switch::Error::Identity
+            ))
+        );
+        let ordinary = check(transport.prepare_ppe_route(permit, peers, bss, DISABLE))?;
+        check(transport.cancel(ordinary.into_reservation(), Some(peers)))?;
         assert_eq!(transport.available(endpoint), initial);
         retire(owner, &trace)
     })

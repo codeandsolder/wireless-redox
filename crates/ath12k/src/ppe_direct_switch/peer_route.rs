@@ -147,6 +147,16 @@ impl Projection {
         peers: &Registry<'_>,
         config: TxConfig,
     ) -> Result<(), Error> {
+        // A station search slot redirects every frame through its
+        // installed BSS AST. Neither a cleared slot nor another peer
+        // on the same VDEV authorizes this route.
+        if self.enabling()
+            && config.kind() == crate::wmi_vdev::Kind::Station
+            && self.port.search().is_some()
+            && self.ast.is_none()
+        {
+            return Err(Error::Phase);
+        }
         if config != self.config
             || config.target() != self.port.vif()
             || self.peer.spec.vif != config.target()
@@ -163,9 +173,9 @@ impl Projection {
             || !peers
                 .associated(self.peer.link)
                 .map_err(|_| Error::Identity)?
-            || self
-                .ast
-                .is_some_and(|ast| !ast.matches(peers, self.port, config))
+            || self.ast.is_some_and(|ast| {
+                ast.link() != self.peer.link || !ast.matches(peers, self.port, config)
+            })
         {
             return Err(Error::Identity);
         }
