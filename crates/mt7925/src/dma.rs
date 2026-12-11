@@ -43,6 +43,11 @@ const CONFIG: u32 = (3 << 4)
 const STOP_MASK: u32 = DMA_ENABLE | (1 << 15) | (1 << 21) | (1 << 27) | (1 << 28);
 const RESET_MASK: u32 = (1 << 4) | (1 << 5);
 const WAKE_RX: u32 = 1;
+// MT_MCU_CMD_ERROR_MASK in the pinned mt792x_regs.h: firmware reload,
+// DMA stop, reset done, recovery done, and normal-state notification.
+// Even "done" means the old native descriptor epoch cannot be trusted.
+const RECOVERY_STATUS: u32 = 0x3e;
+const MCU_SOURCES: u32 = WAKE_RX | RECOVERY_STATUS;
 const IRQ_MCU: u32 = 1 << 29;
 const IRQ_TX: u32 = (0x7fff << 4) | (7 << 25);
 const IRQ_RX_MCU: u32 = 1;
@@ -158,6 +163,8 @@ pub enum Error<E> {
     RingIndex,
     /// Firmware reset or altered the suspended WFDMA configuration.
     RetentionLost,
+    /// Firmware signaled a recovery transition; the old epoch must retire.
+    FirmwareRecovery(u32),
     /// A receive ring has no posted descriptors at start.
     RxUnposted,
     /// Poll completion does not own the active reservation.
@@ -227,7 +234,8 @@ impl Controller {
                 | Error::Unavailable
                 | Error::UnexpectedDmaActive
                 | Error::TicketExhausted
-                | Error::RetentionLost)
+                | Error::RetentionLost
+                | Error::FirmwareRecovery(_))
         ) {
             self.state = State::Faulted;
             // Keep the original error. A failed mask is also ambiguous.
@@ -337,6 +345,10 @@ impl Controller {
     ) -> Result<[Ticket; 3], Error<B::Error>> {
         self.require(State::Suspended)?;
         self.execute(registers, |owner, regs| {
+            let firmware_status = read(regs, MCU_STATUS)?;
+            if firmware_status & RECOVERY_STATUS != 0 {
+                return Err(Error::FirmwareRecovery(firmware_status));
+            }
             let global = read(regs, GLOBAL)?;
             if read(regs, REINIT)? & 2 == 0
                 || global & (DMA_ENABLE | DMA_BUSY) != 0
@@ -351,7 +363,7 @@ impl Controller {
                 owner.reserve(Poll::RxMcu)?,
                 owner.reserve(Poll::RxData)?,
             ];
-            update(regs, MCU_ENABLE, WAKE_RX, WAKE_RX)?;
+            update(regs, MCU_ENABLE, MCU_SOURCES, MCU_SOURCES)?;
             update(regs, GLOBAL, DMA_ENABLE, DMA_ENABLE)?;
             regs.write(HOST_ENABLE, owner.enabled())
                 .map_err(Error::Register)?;
@@ -377,7 +389,7 @@ impl Controller {
             owner.wake_again = false;
             regs.write(HOST_ENABLE, 0).map_err(Error::Register)?;
             regs.write(PCIE_MASK, 0).map_err(Error::Register)?;
-            update(regs, MCU_ENABLE, WAKE_RX, 0)?;
+            update(regs, MCU_ENABLE, MCU_SOURCES, 0)?;
             update(regs, GLOBAL, STOP_MASK, 0)?;
             owner.state = State::Stopping;
             Ok(())
@@ -499,7 +511,7 @@ impl Controller {
             update(regs, EXT1, 1 << 28, 1 << 28)?;
             update(regs, RX_PRIORITY, 0x0f00, 0x0f00)?;
             update(regs, REINIT, 1 << 1, 1 << 1)?;
-            update(regs, MCU_ENABLE, WAKE_RX, WAKE_RX)?;
+            update(regs, MCU_ENABLE, MCU_SOURCES, MCU_SOURCES)?;
             regs.write(HOST_ENABLE, IRQ_ALL).map_err(Error::Register)?;
             regs.write(PCIE_MASK, 0xff).map_err(Error::Register)?;
             owner.state = State::Running;
@@ -553,6 +565,9 @@ impl Controller {
             } else {
                 0
             };
+            if firmware_status & RECOVERY_STATUS != 0 {
+                return Err(Error::FirmwareRecovery(firmware_status));
+            }
             let mut work = acknowledged;
             if firmware_status & WAKE_RX != 0 {
                 if owner.pending[Poll::RxData.index()].is_some() {

@@ -108,7 +108,7 @@ fn group<E>(
     )
 }
 
-fn recovery_fault(fault: recovery::Fault) -> BssObservation {
+const fn recovery_fault(fault: recovery::Fault) -> BssObservation {
     match fault {
         recovery::Fault::LayoutMismatch => BssObservation::LayoutMismatch,
         recovery::Fault::Unavailable => BssObservation::Unavailable,
@@ -147,33 +147,33 @@ impl Layout {
     fn observe_bss_inner<E>(
         self,
         bss: u8,
-        mut read: &mut impl FnMut(u32) -> Result<u32, E>,
+        read: &mut impl FnMut(u32) -> Result<u32, E>,
     ) -> Result<BssObservation, E> {
         let base = self.bss_base + u32::from(bss) * BSS_STRIDE;
         // Never follow unqualified firmware pointers. Check the original
         // command/tag dispatch, all four group slots and the BSS table.
         for _ in 0..2 {
             for (address, expected) in GUARDS {
-                let observation = guard(&mut read, address, expected)?;
+                let observation = guard(read, address, expected)?;
                 if observation != BssObservation::Clean {
                     return Ok(observation);
                 }
             }
-            let observation = guard(&mut read, BSS_TABLE + u32::from(bss) * 4, base)?;
+            let observation = guard(read, BSS_TABLE + u32::from(bss) * 4, base)?;
             if observation != BssObservation::Clean {
                 return Ok(observation);
             }
-            let observation = local(&mut read, bss, base)?;
+            let observation = local(read, bss, base)?;
             if observation != BssObservation::Clean {
                 return Ok(observation);
             }
             for index in 0..GROUP_COUNT {
                 let address = GROUP_BASE + index * GROUP_STRIDE;
-                let observation = guard(&mut read, GROUP_TABLE + index * 4, address)?;
+                let observation = guard(read, GROUP_TABLE + index * 4, address)?;
                 if observation != BssObservation::Clean {
                     return Ok(observation);
                 }
-                let observation = group(&mut read, bss, address)?;
+                let observation = group(read, bss, address)?;
                 if observation != BssObservation::Clean {
                     return Ok(observation);
                 }

@@ -40,7 +40,7 @@ pub enum Observation {
     Unavailable,
 }
 
-fn recovery_fault(fault: recovery::Fault) -> Observation {
+const fn recovery_fault(fault: recovery::Fault) -> Observation {
     match fault {
         recovery::Fault::LayoutMismatch => Observation::LayoutMismatch,
         recovery::Fault::Unavailable => Observation::Unavailable,
@@ -84,6 +84,18 @@ impl Layout {
         if let Some(fault) = recovery::observe(&mut read)? {
             return Ok(recovery_fault(fault));
         }
+        let result = self.observe_inner(wire_sequence, &mut read)?;
+        if let Some(fault) = recovery::observe(&mut read)? {
+            return Ok(recovery_fault(fault));
+        }
+        Ok(result)
+    }
+
+    fn observe_inner<E>(
+        self,
+        wire_sequence: u8,
+        read: &mut impl FnMut(u32) -> Result<u32, E>,
+    ) -> Result<Observation, E> {
         let guards = [read(0x0221_62b8)?, read(0x0221_62bc)?];
         if guards.contains(&u32::MAX) {
             return Ok(Observation::Unavailable);
@@ -158,9 +170,6 @@ impl Layout {
         }
         if after != guards {
             return Ok(Observation::LayoutMismatch);
-        }
-        if let Some(fault) = recovery::observe(&mut read)? {
-            return Ok(recovery_fault(fault));
         }
         let clean = retry_before.to_le_bytes()[2] == 0
             && retry_after.to_le_bytes()[2] == 0

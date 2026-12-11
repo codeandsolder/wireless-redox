@@ -210,7 +210,7 @@ impl GateSample {
             ser_command,
             ser_handler,
             ser_state,
-            ser_stage,
+            ser_progress,
             pse,
             arb0,
             reset0,
@@ -221,7 +221,8 @@ impl GateSample {
         if self.0.contains(&u32::MAX) {
             return GateObservation::Unavailable;
         }
-        if let Some(fault) = recovery::classify([ser_command, ser_handler, ser_state, ser_stage]) {
+        if let Some(fault) = recovery::classify([ser_command, ser_handler, ser_state, ser_progress])
+        {
             return match fault {
                 recovery::Fault::LayoutMismatch => GateObservation::LayoutMismatch,
                 recovery::Fault::Unavailable => GateObservation::Unavailable,

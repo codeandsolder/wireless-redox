@@ -42,7 +42,7 @@ pub enum Observation {
     InvalidStation,
 }
 
-fn recovery_fault(fault: recovery::Fault) -> Observation {
+const fn recovery_fault(fault: recovery::Fault) -> Observation {
     match fault {
         recovery::Fault::LayoutMismatch => Observation::LayoutMismatch,
         recovery::Fault::Unavailable => Observation::Unavailable,
