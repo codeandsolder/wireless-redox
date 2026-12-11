@@ -10,6 +10,7 @@ use wireless_cfg80211::regulatory as rf;
 use wireless_ieee80211::channel::{Band, Channel};
 use wireless_mt7925::{
     board_policy::{Board, Digests, Identity, Installation},
+    ftm::route,
     host_regulatory::ChannelSnapshot,
     profile::Profile,
     regulatory::flags,
@@ -64,24 +65,27 @@ pub(crate) fn prepare<'installation, H: Host>(
     boot: &mut Boot<'_>,
     installation: Installation<'installation>,
 ) -> Result<(Initial, Board<'installation>)> {
-    let board = {
+    let (board, timing_profile) = {
         let (config, images) = live.context.firmware_inputs()?;
         if config.epoch() != live.inventory.epoch() {
             return Err(ENODEV);
         }
         let (patch, ram) = images.bytes();
-        Board::new(
+        let digests = Digests {
+            ram: digest(ram),
+            patch: digest(patch),
+        };
+        let timing_profile = route::Profile::qualify(config.epoch(), identity, digests);
+        let board = Board::new(
             identity,
             config.capabilities,
-            Digests {
-                ram: digest(ram),
-                patch: digest(patch),
-            },
+            digests,
             config.clc,
             installation,
             monotonic_ms(),
         )
-        .map_err(|_| EINVAL)?
+        .map_err(|_| EINVAL)?;
+        (board, timing_profile)
     };
     boot.profile = board.profile_limits(boot.profile);
     let profile = Profile::new(live.inventory.capabilities, boot.profile).map_err(|_| EINVAL)?;
@@ -121,5 +125,8 @@ pub(crate) fn prepare<'installation, H: Host>(
         },
         |channel| board.limit(channel),
     )?;
+    if let Some(profile) = timing_profile {
+        live.context.control.install_ftm(profile)?;
+    }
     Ok((initial, board))
 }

@@ -66,6 +66,12 @@ impl<E> From<mmio::Error<E>> for Error<E> {
 pub struct Profile(Epoch);
 
 impl Profile {
+    /// Boot whose retained firmware layout was qualified.
+    #[must_use = "use the profile only for its original firmware boot"]
+    pub const fn epoch(self) -> Epoch {
+        self.0
+    }
+
     /// Select only the original firmware pair and board used by the
     /// active-bank physical controls. The adapter supplies the digests
     /// of the actual retained boot images, not reported version strings.
@@ -253,7 +259,7 @@ impl Owner {
         if now < active.since {
             return self.fault(Err(Error::Identity));
         }
-        let result = observe(registers, active.last_phy);
+        let result = registers.scoped(|registers| observe(registers, active.last_phy));
         let Some(observation) = self.fault(result)? else {
             if self.session(session)?.held.is_some() {
                 return self.fault(Err(Error::Identity));
@@ -563,7 +569,7 @@ impl Owner {
         snapshot: Snapshot,
     ) -> Result<(), Error<B::Error>> {
         let result = (|| {
-            verify(registers, snapshot)?;
+            registers.scoped(|registers| verify(registers, snapshot))?;
             let original = read(registers, READY)?;
             if original & STATUS != STATUS {
                 return Err(Error::Identity);

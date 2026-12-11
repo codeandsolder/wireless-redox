@@ -1141,3 +1141,40 @@ mod worker_check {
 // Concrete code-generation qualification of the complete shared TX pump.
 #[path = "mt7925_pump_check.rs"]
 mod pump_check;
+
+// Force code generation of the original physical FTM adapter. This is
+// compilation evidence, never a hardware session or capability grant.
+mod production_ftm_check {
+    use super::{
+        lifecycle_check::Diagnostic, mt7925_driver::Live, mt7925_production::ftm::Session,
+    };
+    use core::num::NonZeroU64;
+    use kernel::prelude::*;
+    use wireless_mt7925::{
+        ftm::{TimingReport, admission::Candidate, engine::RetiredReport, route::Snapshot},
+        regulatory::Permit,
+    };
+    #[used]
+    static BEGIN: fn(&mut Live<'_, Diagnostic>, Permit, NonZeroU64) -> Result<Session> =
+        Session::begin::<Diagnostic>;
+    #[used]
+    static OBSERVE: fn(
+        &mut Session,
+        &mut Live<'_, Diagnostic>,
+        NonZeroU64,
+    ) -> Result<Option<Snapshot>> = Session::observe::<Diagnostic>;
+    #[used]
+    static ADMIT: fn(
+        &mut Session,
+        &mut Live<'_, Diagnostic>,
+        TimingReport<'_>,
+        &[Candidate],
+        u32,
+    ) -> Result = Session::admit::<Diagnostic>;
+    #[used]
+    static SERVICE: fn(&mut Session, &mut Live<'_, Diagnostic>) -> Result<Option<RetiredReport>> =
+        Session::service::<Diagnostic>;
+    #[used]
+    static RESTORE: fn(&mut Session, &mut Live<'_, Diagnostic>) -> Result =
+        Session::restore::<Diagnostic>;
+}
