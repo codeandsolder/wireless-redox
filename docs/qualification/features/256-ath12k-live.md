@@ -87,8 +87,14 @@ retirement refinement `53bac4d7` passed all three focused CE tests and
 strict Clippy. Recovered source `395b4b1c` includes the published PMLO
 baseline `ab80e4f8` and passed 176 hosted regressions (125 CE owner,
 6 PMLO integration, 7 SMPS, 11 transport, 10 UL OFDMA, 10 shared SMPS,
-7 shared telemetry). Merged-tree lint and target receipts are recorded
-separately. Evidence directory:
+7 shared telemetry). Strict all-target/all-feature Clippy passed on
+the same recovered source after retrying a managed-sccache result
+publication failure (no lint diagnostics). Actual ARM64 Kbuild passed;
+all 2637 emitted frames across shared MAC, ath12k and the native adapter
+were at most 2032 bytes. All 55 SMPS-related frames were at most 1040
+bytes; the scoped native publisher was 784 bytes. Private target
+objects were removed after collecting the stack reports and hashes.
+Evidence directory:
 `/home/jan/build/wireless-redox/quality/coordinator-20261205/admissions/wave7-smps-merge-20261211-0115`.
 
 ## Physical acceptance (not yet performed)
