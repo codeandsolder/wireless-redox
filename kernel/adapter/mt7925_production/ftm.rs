@@ -152,18 +152,23 @@ impl Session {
         }
         let snapshot = self.snapshot.ok_or(EINVAL)?;
         let storage = KBox::new_uninit(GFP_KERNEL)?;
+        // Return only the initialized heap owner across the control
+        // lock boundary, rather than wrapping the large transaction in
+        // nested by-value Results and moving it again on the stack.
         let transaction = operation::<P, _>(live, |owner, _| {
-            owner.admit(
-                self.serial,
-                now_ns(),
-                snapshot,
-                report,
-                candidates.iter().copied(),
-                poll_budget,
-            )
+            owner
+                .admit(
+                    self.serial,
+                    now_ns(),
+                    snapshot,
+                    report,
+                    candidates.iter().copied(),
+                    poll_budget,
+                )
+                .map(|transaction| storage.write(transaction))
         })?
         .map_err(|_| EINVAL)?;
-        self.transaction = Some(storage.write(transaction));
+        self.transaction = Some(transaction);
         Ok(())
     }
 

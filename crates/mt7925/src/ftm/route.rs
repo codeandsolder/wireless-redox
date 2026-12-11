@@ -307,6 +307,7 @@ impl Owner {
     /// # Errors
     /// Expired, duplicate, foreign or ambiguous pair; unsupported table
     /// or input geometry.
+    #[inline(never)] // Keep construction separate from the kernel's heap owner handoff.
     pub fn admit(
         &mut self,
         session: NonZeroU64,
