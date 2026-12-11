@@ -827,6 +827,10 @@ impl ProbeRadio {
 
     fn status(&mut self, kind: Kind, result: u8, detail: u32, now: u64) -> Result<(), Error> {
         let attempt = self.ring.cache_attempt().ok_or(Error::WrongState)?;
+        self.complete_status(status(attempt.number.get(), kind, result, detail)?, now)
+    }
+
+    fn complete_status(&mut self, status: Status, now: u64) -> Result<(), Error> {
         let remote = *self
             .backend
             .0
@@ -835,11 +839,8 @@ impl ProbeRadio {
             .last()
             .ok_or(Error::WrongState)?;
         self.backend.0.borrow_mut().remote = remote;
-        self.ring.cache_retirement_status(
-            self.identity,
-            status(attempt.number.get(), kind, result, detail)?,
-            now,
-        )
+        self.ring
+            .cache_retirement_status(self.identity, status, now)
     }
 
     fn observe(&mut self, word: u32) -> Result<(), Error> {
@@ -1095,6 +1096,99 @@ fn successful_pair_requires_both_exact_original_restorations() -> Result<(), Err
         probe_step(&mut probe, &radios, 1000),
         ProbeProgress::Restored
     );
+    Ok(())
+}
+
+const ADDRESSED_CAPTURE: &str = include_str!("fixtures/wave7-reo-addressed-success.txt");
+
+fn captured_commands() -> Result<Vec<Vec<u8>>, Error> {
+    ADDRESSED_CAPTURE
+        .lines()
+        .filter_map(|line| line.split_once(" bytes=["))
+        .map(|(_, words)| {
+            words
+                .strip_suffix(']')
+                .ok_or(Error::WrongState)?
+                .split(", ")
+                .map(|word| u8::from_str_radix(word, 16).map_err(|_| Error::WrongState))
+                .collect()
+        })
+        .collect()
+}
+
+fn captured_cache_statuses() -> Result<Vec<(u64, Status)>, Error> {
+    use powered_receipt_wire as wire;
+    ADDRESSED_CAPTURE
+        .lines()
+        .filter_map(|line| line.strip_prefix("Wave7 REO cache status: "))
+        .map(|line| {
+            let capture = wire::observation(line).map_err(|_| Error::WrongState)?;
+            let raw = capture.command.status;
+            let kind = match raw.kind {
+                wire::Kind::Flush => Kind::FlushCache,
+                wire::Kind::Unblock => Kind::UnblockEntireCache,
+            };
+            // The log preserves decoded fields, not the unused status tail.
+            let mut prefix = [0; 12];
+            let header = u32::from(raw.number.get()) | (u32::from(raw.execution_us) << 16);
+            prefix[..4].copy_from_slice(&header.to_le_bytes());
+            prefix[4..8].copy_from_slice(&raw.timestamp.to_le_bytes());
+            prefix[8..].copy_from_slice(&raw.word.to_le_bytes());
+            Ok((
+                capture.command.boot.device.get(),
+                Status::parse(kind.status_tag(), &prefix)?,
+            ))
+        })
+        .collect()
+}
+
+#[test]
+fn addressed_pair_replays_observed_physical_command_and_status_fields() -> Result<(), Error> {
+    use wireless_ath12k::reo::{CacheProbe, ProbeProgress};
+    let radios = RefCell::new([ProbeRadio::new(1, 0)?, ProbeRadio::new(2, 0)?]);
+    let original = radios.borrow().each_ref().map(|radio| radio.observed);
+    let mut probe = CacheProbe::new(original, 100, 100).ok_or(Error::WrongState)?;
+    let commands = captured_commands()?;
+    let statuses = captured_cache_statuses()?;
+    assert_eq!(commands.len(), 2);
+    assert_eq!(statuses.len(), 4);
+    assert_eq!(probe_step(&mut probe, &radios, 1), ProbeProgress::Waiting);
+    {
+        let mut radios = radios.borrow_mut();
+        for (index, radio) in radios.iter_mut().enumerate() {
+            assert_eq!(
+                radio.backend.0.borrow().retirement_writes[0].1.as_slice(),
+                commands[index]
+            );
+            let (device, status) = statuses[index];
+            assert_eq!(device, radio.identity.device.get());
+            assert_eq!(status.kind(), Kind::FlushCache);
+            radio.complete_status(status, 2)?;
+            // Model the independently checked hardware block readback.
+            radio.observe(0x10)?;
+        }
+    }
+    assert_eq!(probe_step(&mut probe, &radios, 3), ProbeProgress::Waiting);
+    assert_eq!(probe_step(&mut probe, &radios, 4), ProbeProgress::Waiting);
+    {
+        let mut radios = radios.borrow_mut();
+        for (index, radio) in radios.iter_mut().enumerate() {
+            let (device, status) = statuses[index + 2];
+            assert_eq!(device, radio.identity.device.get());
+            assert_eq!(status.kind(), Kind::UnblockEntireCache);
+            radio.complete_status(status, 5)?;
+            radio.observe(0)?;
+        }
+    }
+    assert_eq!(probe_step(&mut probe, &radios, 6), ProbeProgress::Restored);
+    assert_eq!(
+        probe
+            .restored()
+            .ok_or(Error::WrongState)?
+            .map(|receipt| receipt.original()),
+        original
+    );
+    assert_eq!(radios.borrow().each_ref().map(ProbeRadio::writes), [2, 2]);
     Ok(())
 }
 
