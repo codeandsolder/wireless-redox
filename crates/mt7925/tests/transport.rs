@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
+#[path = "support/mcu_rx.rs"]
+mod mcu_rx;
 use std::collections::VecDeque;
 use std::num::NonZeroU64;
 use wireless_mt7925::{
     firmware::Transport,
     mcu::{Command, Destination, LegacyKind, Response},
     pci::RingKind,
-    session::{self, Epoch, Event, Session},
-    transport::{Error, Link, Publication, Received, SessionTransport},
+    session::{self, Epoch, Session},
+    transport::{Error, Link, Observation, Publication, Received, SessionTransport},
 };
 
 const EPOCH: Epoch = Epoch {
@@ -22,6 +24,7 @@ const CMD: Command = Command::Legacy {
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Frame {
     epoch: Epoch,
+    ring: RingKind,
     data: Vec<u8>,
     delay: u64,
 }
@@ -34,6 +37,7 @@ fn packet(seq: u8, option: u8) -> Frame {
     data[44] = 42;
     Frame {
         epoch: EPOCH,
+        ring: RingKind::RxMcu,
         data,
         delay: 1,
     }
@@ -51,10 +55,12 @@ enum Fault {
 
 #[derive(Debug, Default)]
 struct Mock {
+    ingress: mcu_rx::Fixture,
     clock: u64,
     queue: VecDeque<Frame>,
     writes: Vec<(RingKind, Vec<u8>, Vec<u8>)>,
     events: Vec<u8>,
+    origins: Vec<wireless_mt7925::mcu_rx::Origin>,
     deadlines: Vec<u64>,
     publication: Option<Publication<u8>>,
     script: VecDeque<Option<Publication<u8>>>,
@@ -90,9 +96,15 @@ impl Link for Mock {
             return Ok(None);
         };
         self.clock += frame.delay;
+        let origin = if frame.epoch == EPOCH {
+            self.ingress.stamp(frame.ring, self.clock)
+        } else {
+            mcu_rx::Fixture::new(frame.epoch).stamp(frame.ring, self.clock)
+        }
+        .map_err(|_| 1_u8)?;
         if self.fault == Fault::Extent {
             return Ok(Some(Received {
-                epoch: frame.epoch,
+                origin,
                 len: scratch.len() + 1,
             }));
         }
@@ -101,17 +113,15 @@ impl Link for Mock {
             .get_mut(..len)
             .ok_or(8_u8)?
             .copy_from_slice(&frame.data);
-        Ok(Some(Received {
-            epoch: frame.epoch,
-            len,
-        }))
+        Ok(Some(Received { origin, len }))
     }
 
-    fn event(&mut self, event: Event<'_>) -> Result<(), u8> {
+    fn event(&mut self, event: Observation<'_>) -> Result<(), u8> {
         if self.fault == Fault::Event {
             return Err(3);
         }
-        self.events.push(event.id);
+        self.events.push(event.event().id);
+        self.origins.push(*event.origin());
         Ok(())
     }
 
@@ -260,6 +270,9 @@ fn failed_firmware_fence_faults_even_idle_session() -> Result<(), Error<u8>> {
     Ok(())
 }
 
+#[path = "support/recovery_guard.rs"]
+mod recovery_guard;
+
 mod hif {
     use super::*;
     use wireless_mt7925::hif::{self, Basic, Failure, Interface, Owner, State};
@@ -276,8 +289,8 @@ mod hif {
         bytes
     }
 
-    fn result(payload: &[u8]) -> Frame {
-        let mut frame = packet(0, 4);
+    fn result(sequence: u8, payload: &[u8]) -> Frame {
+        let mut frame = packet(sequence, 6);
         frame.data.truncate(44);
         frame.data[36] = hif::EVENT;
         frame.data.extend_from_slice(payload);
@@ -344,12 +357,23 @@ mod hif {
     #[test]
     fn qualified_suspend_and_resume_preserve_other_events() -> Result<(), String> {
         let mut link = Mock::default();
-        let mut old = result(&body(true, 2, 2));
+        let mut old = result(1, &body(true, 2, 2));
         old.epoch.generation = NonZeroU64::MIN.saturating_add(1);
-        let mut solicited = result(&body(true, 2, 2));
+        let mut solicited = result(1, &body(true, 2, 2));
         solicited.data[38] = 0;
-        link.queue
-            .extend([old, solicited, packet(0, 4), result(&body(true, 2, 2))]);
+        let mut legacy_collision = result(1, &body(false, 0, 0));
+        legacy_collision.data[38] = 4;
+        let mut wrong_ring = result(1, &body(false, 0, 0));
+        wrong_ring.ring = RingKind::RxData;
+        link.queue.extend([
+            old,
+            solicited,
+            packet(0, 4),
+            wrong_ring,
+            legacy_collision,
+            result(15, &body(false, 0, 0)),
+            result(1, &body(true, 2, 2)),
+        ]);
         let mut session = Session::new(EPOCH);
         let mut owner = Owner::new(EPOCH, Interface::Pcie);
         let mut scratch = [0; 128];
@@ -363,18 +387,279 @@ mod hif {
                 Err(Failure::Admission(hif::Error::State))
             );
         }
-        link.queue.push_back(result(&body(false, 1, 0)));
+        link.queue.push_back(result(2, &body(false, 1, 0)));
         let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
         check(owner.transition(&mut transport, false))?;
         assert_eq!(owner.state(), State::Active);
-        assert_eq!(link.events, [9]);
-        assert_eq!(link.deadlines, [3000, 3000, 3000, 3000, 3004]);
+        assert_eq!(link.events, [9, hif::EVENT, hif::EVENT, hif::EVENT]);
+        assert_eq!(
+            link.deadlines,
+            [3000, 3000, 3000, 3000, 3000, 3000, 3000, 3007]
+        );
         assert_eq!(link.writes.len(), 2);
         assert_eq!(link.writes[0].0, RingKind::TxMcu);
         assert_eq!(link.writes[0].1[34], 7);
         assert_eq!(link.writes[0].2, hif::request(Interface::Pcie, true));
         assert_eq!(link.writes[1].2, hif::request(Interface::Pcie, false));
         Ok(())
+    }
+
+    #[test]
+    fn captured_hif_events_cross_sequence_wrap() -> Result<(), String> {
+        // Literal body from the 2026-12-10 Wyse firmware capture.
+        let suspended = [
+            0, 0, 0, 0, 0, 0, 0x14, 0, 7, 0, 0, 0, 0, 0, 0, 0, 2, 2, 2, 1, 0, 0, 0, 0,
+        ];
+        let mut resumed = suspended;
+        resumed[19] = 0;
+        let mut link = Mock::default();
+        let mut session = Session::new(EPOCH);
+        let mut owner = Owner::new(EPOCH, Interface::Pcie);
+        let mut scratch = [0; 128];
+        // Advance the actual session to the first captured HIF sequence.
+        for _ in 0..9 {
+            let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+            check(transport.send(CMD, &[]))?;
+        }
+        let sequences = [
+            10, 11, 12, 13, 14, 15, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
+        ];
+        for (i, sequence) in sequences.into_iter().enumerate() {
+            let suspend = i % 2 == 0;
+            let payload = if suspend { &suspended } else { &resumed };
+            link.queue.push_back(result(sequence, payload));
+            let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+            check(owner.transition(&mut transport, suspend))?;
+            assert_eq!(
+                owner.state(),
+                if suspend {
+                    State::Suspended
+                } else {
+                    State::Active
+                }
+            );
+            assert!(transport.is_idle());
+        }
+        assert_eq!(
+            link.writes[9..]
+                .iter()
+                .map(|(_, header, _)| header[39])
+                .collect::<Vec<_>>(),
+            sequences
+        );
+        assert_eq!(link.events, [] as [u8; 0]);
+        Ok(())
+    }
+
+    #[test]
+    fn physical_gate_requires_pse_both_mac_gates_and_firmware_flag() -> Result<(), String> {
+        use wireless_mt7925::{
+            board_policy::Digests,
+            hif::{GateObservation, PcieGateLayout},
+        };
+        let layout = PcieGateLayout::qualify(Digests::WYSE).ok_or("qualified image")?;
+        let mut unrelated = Digests::WYSE;
+        unrelated.ram[0] ^= 1;
+        assert!(PcieGateLayout::qualify(unrelated).is_none());
+        // Actual suspended/after words in all five ARB readback cycles.
+        for (gate, flag, arb, reset, expected) in [
+            (0x1b00, 0x10000, 0xf000_7700, 0, true),
+            (0, 0, 0xf000_7400, 1, false),
+        ] {
+            let sample = |addr| -> Result<u32, u32> {
+                match addr {
+                    0x0221_bf74 => Ok(7),
+                    0x0221_bf78 => Ok(0xe003_08c4),
+                    0x820c_80b4 => Ok(gate),
+                    0x0223_01a4 => Ok(flag),
+                    0x820e_3000 | 0x820f_3000 => Ok(arb),
+                    0x820e_3014 | 0x820f_3014 => Ok(reset),
+                    _ => crate::recovery_guard::read(addr).ok_or(addr),
+                }
+            };
+            assert_eq!(
+                layout.observe(expected, sample),
+                Ok(GateObservation::Confirmed)
+            );
+            assert_eq!(
+                layout.observe(!expected, sample),
+                Ok(GateObservation::Pending)
+            );
+            check_gate_access(layout, expected, sample);
+            for bit in [8, 9, 11, 12] {
+                assert_eq!(
+                    layout.observe(expected, |addr| if addr == 0x820c_80b4 {
+                        Ok(gate ^ (1 << bit))
+                    } else {
+                        sample(addr)
+                    }),
+                    Ok(GateObservation::Pending)
+                );
+            }
+            assert_eq!(
+                layout.observe(expected, |addr| if addr == 0x0221_bf78 {
+                    Ok(0xe003_08c0)
+                } else {
+                    sample(addr)
+                }),
+                Ok(GateObservation::LayoutMismatch)
+            );
+            // Either original SER word being nonzero invalidates the
+            // transition. The full word must be checked at either read.
+            for address in [0x0223_009c, 0x0223_00c8] {
+                for bit in 0..32 {
+                    for changed_sample in [1, 2] {
+                        let mut seen = 0;
+                        assert_eq!(
+                            layout.observe(expected, |addr| {
+                                if addr == address {
+                                    seen += 1;
+                                    if seen == changed_sample {
+                                        return Ok(1 << bit);
+                                    }
+                                }
+                                sample(addr)
+                            }),
+                            Ok(GateObservation::Recovery)
+                        );
+                    }
+                }
+            }
+            check_arb_transition(layout, expected, arb, reset, sample);
+            let mut seen = 0;
+            assert_eq!(
+                layout.observe(expected, |addr| {
+                    if addr == 0x0223_01a4 {
+                        seen += 1;
+                        if seen == 2 {
+                            return Ok(flag ^ 0x10000);
+                        }
+                    }
+                    sample(addr)
+                }),
+                Ok(GateObservation::Pending)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn captured_hif_power_policy_does_not_certify_incomplete_gate() -> Result<(), String> {
+        use wireless_mt7925::{
+            board_policy::Digests,
+            hif::{GateObservation, PcieGateLayout},
+        };
+        let layout = PcieGateLayout::qualify(Digests::WYSE).ok_or("qualified image")?;
+        // Exact immediate and held observations from the 2026-12-11
+        // stock-driver post-removal experiments. The firmware flag and
+        // successful suspend response alone cannot certify PSE/ARB.
+        for (pse, arb0, arb1, expected) in [
+            (0x1b00, 0xf000_7700, 0xf000_7700, GateObservation::Confirmed),
+            (0, 0, 0, GateObservation::Pending),
+            (0, 0, 0xf000_7700, GateObservation::Pending),
+            (0, 0xf000_7700, 0xf000_7700, GateObservation::Pending),
+        ] {
+            let sample = |addr| -> Result<u32, u32> {
+                match addr {
+                    0x0221_bf74 => Ok(7),
+                    0x0221_bf78 => Ok(0xe003_08c4),
+                    0x820e_3014 | 0x820f_3014 => Ok(0),
+                    0x820c_80b4 => Ok(pse),
+                    0x820e_3000 => Ok(arb0),
+                    0x820f_3000 => Ok(arb1),
+                    0x0223_01a4 => Ok(0x10000),
+                    _ => crate::recovery_guard::read(addr).ok_or(addr),
+                }
+            };
+            assert_eq!(layout.observe(true, sample), Ok(expected));
+            assert_eq!(layout.observe(false, sample), Ok(GateObservation::Pending));
+        }
+        Ok(())
+    }
+
+    fn check_gate_access(
+        layout: wireless_mt7925::hif::PcieGateLayout,
+        expected: bool,
+        sample: impl Fn(u32) -> Result<u32, u32>,
+    ) {
+        use wireless_mt7925::hif::GateObservation;
+        for address in [
+            0x0221_bf74,
+            0x0221_bf78,
+            0x0221_bfbc,
+            0x0221_bfc0,
+            0x0223_009c,
+            0x0223_00c8,
+            0x820c_80b4,
+            0x0223_01a4,
+            0x820e_3000,
+            0x820f_3000,
+            0x820e_3014,
+            0x820f_3014,
+        ] {
+            assert_eq!(
+                layout.observe(expected, |addr| if addr == address {
+                    Ok(u32::MAX)
+                } else {
+                    sample(addr)
+                }),
+                Ok(GateObservation::Unavailable)
+            );
+            assert_eq!(
+                layout.observe(expected, |addr| if addr == address {
+                    Err(addr)
+                } else {
+                    sample(addr)
+                }),
+                Err(address)
+            );
+        }
+    }
+
+    fn check_arb_transition(
+        layout: wireless_mt7925::hif::PcieGateLayout,
+        expected: bool,
+        arb: u32,
+        reset: u32,
+        sample: impl Fn(u32) -> Result<u32, u32>,
+    ) {
+        use wireless_mt7925::hif::GateObservation;
+        for address in [0x820e_3000, 0x820f_3000] {
+            for bad in [0, arb ^ (1 << 8), arb ^ (1 << 9)] {
+                for changed_sample in [1, 2] {
+                    let mut seen = 0;
+                    assert_eq!(
+                        layout.observe(expected, |addr| {
+                            if addr == address {
+                                seen += 1;
+                                if seen == changed_sample {
+                                    return Ok(bad);
+                                }
+                            }
+                            sample(addr)
+                        }),
+                        Ok(GateObservation::Pending)
+                    );
+                }
+            }
+        }
+        for address in [0x820e_3014, 0x820f_3014] {
+            for changed_sample in [1, 2] {
+                let mut seen = 0;
+                assert_eq!(
+                    layout.observe(expected, |addr| {
+                        if addr == address {
+                            seen += 1;
+                            if seen == changed_sample {
+                                return Ok(reset | 4);
+                            }
+                        }
+                        sample(addr)
+                    }),
+                    Ok(GateObservation::Pending)
+                );
+            }
+        }
     }
 
     #[test]
@@ -422,7 +707,7 @@ mod hif {
             let mut bytes = idle;
             bytes[index] = value;
             let mut link = Mock::default();
-            link.queue.push_back(result(&bytes));
+            link.queue.push_back(result(1, &bytes));
             let mut owner = Owner::new(EPOCH, Interface::Pcie);
             let mut session = Session::new(EPOCH);
             let mut scratch = [0; 128];
@@ -458,7 +743,7 @@ mod hif {
         );
         assert_eq!(owner.state(), State::Active);
         assert!(transport.is_idle());
-        link.queue.push_back(result(&body(true, 2, 2)));
+        link.queue.push_back(result(2, &body(true, 2, 2)));
         let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
         check(owner.transition(&mut transport, true))?;
         link.publication = Some(Publication::Unpublished(8));
@@ -497,7 +782,7 @@ mod hif {
         let mut session = Session::new(EPOCH);
         let mut unrelated = packet(0, 4);
         unrelated.delay = 1500;
-        let mut late = result(&body(true, 2, 2));
+        let mut late = result(1, &body(true, 2, 2));
         late.delay = 1500;
         link.queue.extend([unrelated, late]);
         let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
@@ -538,7 +823,7 @@ mod hif {
             ]
         );
         assert!(link.writes[0].2[30..].iter().all(|&b| b == 0));
-        link.queue.push_back(result(&body(true, 2, 2)));
+        link.queue.push_back(result(3, &body(true, 2, 2)));
         {
             let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
             check(policy.suspend(&mut transport, &mut hif))?;
@@ -561,7 +846,7 @@ mod hif {
             assert!(policy.resume_pending(&hif));
             assert_eq!(hif.state(), State::Suspended);
         }
-        link.queue.push_back(result(&body(false, 1, 0)));
+        link.queue.push_back(result(5, &body(false, 1, 0)));
         link.script
             .extend([None, Some(Publication::Unpublished(6))]);
         {
@@ -660,7 +945,7 @@ mod hif {
         let mut session = Session::new(EPOCH);
         let mut scratch = [0; 128];
         link.queue
-            .extend([result(&body(true, 2, 2)), result(&body(false, 1, 0))]);
+            .extend([result(2, &body(true, 2, 2)), result(3, &body(false, 1, 0))]);
         let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
         check(policy.set(&mut transport, Policy::AllowDeepSleep))?;
         check(policy.suspend(&mut transport, &mut hif))?;
@@ -734,4 +1019,351 @@ mod hif {
         assert!(transport.is_idle());
         Ok(())
     }
+}
+
+// Exact-length two-register request, derived from the stock query ABI
+// and the successful batch experiments. The response values are captured
+// retired WTBL DW7/DW33 values; no artificial 1536-byte padding is added.
+const REGISTER_ADDRESSES: [u32; 2] = [0x820d_811c, 0x820d_8184];
+const REGISTER_REQUEST: [u8; 28] = [
+    0, 0, 0, 0, 0, 0, 12, 0, 0x1c, 0x81, 0x0d, 0x82, 0, 0, 0, 0, 0, 0, 12, 0, 0x84, 0x81, 0x0d,
+    0x82, 0, 0, 0, 0,
+];
+const REGISTER_VALUES: [u32; 2] = [u32::MAX, 0x7eff];
+
+fn register_frame(sequence: u8) -> Frame {
+    let mut frame = packet(sequence, 2);
+    frame.data = vec![0; 72];
+    frame.data[..4].copy_from_slice(&0x3800_0048_u32.to_le_bytes());
+    frame.data[32..36].copy_from_slice(&0x3800_0028_u32.to_le_bytes());
+    frame.data[36] = 6;
+    frame.data[37] = sequence;
+    frame.data[38] = 2;
+    frame.data[44..].copy_from_slice(&REGISTER_REQUEST);
+    frame.data[56..60].copy_from_slice(&REGISTER_VALUES[0].to_le_bytes());
+    frame.data[68..72].copy_from_slice(&REGISTER_VALUES[1].to_le_bytes());
+    frame
+}
+
+#[test]
+fn register_batch_matches_every_address_before_retiring() -> Result<(), Error<u8>> {
+    use wireless_mt7925::mcu::RegisterQuery;
+    let mut request = [0; 28];
+    let query = RegisterQuery::encode(&REGISTER_ADDRESSES, &mut request).map_err(Error::Wire)?;
+    let mut link = Mock::default();
+    let mut wrong_address = register_frame(1);
+    // The first register is correct but the second is stale.
+    wrong_address.data[64..68].copy_from_slice(&0x820d_8108u32.to_le_bytes());
+    let mut wrong_event = register_frame(1);
+    wrong_event.data[36] = 7;
+    let mut wrong_namespace = register_frame(1);
+    wrong_namespace.data[38] = 0;
+    let mut event = register_frame(1);
+    event.data[38] = 6;
+    link.queue.extend([
+        wrong_address,
+        wrong_event,
+        wrong_namespace,
+        register_frame(2),
+        event,
+        register_frame(1),
+    ]);
+    let mut session = Session::new(EPOCH);
+    let mut scratch = vec![0; 1536];
+    let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+    assert_eq!(
+        transport.read_registers(query)?.iter().collect::<Vec<_>>(),
+        REGISTER_VALUES
+    );
+    assert!(transport.is_idle());
+    assert_eq!(link.events, [6]);
+    assert_eq!(link.writes.len(), 1);
+    assert_eq!(link.writes[0].0, RingKind::TxMcu);
+    let mut expected = [0; 48];
+    expected[..8].copy_from_slice(&[76, 0, 0, 0x41, 0, 0x40, 0, 0]);
+    expected[32..40].copy_from_slice(&[44, 0, 0x0d, 0, 0, 0xa0, 0, 1]);
+    expected[43] = 3;
+    assert_eq!(link.writes[0].1, expected);
+    assert_eq!(link.writes[0].2, REGISTER_REQUEST);
+    Ok(())
+}
+
+#[test]
+fn invalid_register_batches_fault_the_original_session() -> Result<(), Error<u8>> {
+    use wireless_mt7925::mcu::{Error as WireError, RegisterQuery};
+    let mut request = [0; 28];
+    let query = RegisterQuery::encode(&REGISTER_ADDRESSES, &mut request).map_err(Error::Wire)?;
+    for (frame, expected) in [
+        (
+            {
+                let mut frame = register_frame(1);
+                frame.data[60..64].fill(0);
+                frame
+            },
+            session::Error::Wire(WireError::InvalidRegisterResponse),
+        ),
+        (
+            {
+                let mut frame = register_frame(1);
+                frame.data.truncate(71);
+                frame
+            },
+            session::Error::Wire(WireError::TruncatedResponse),
+        ),
+        (
+            {
+                let mut frame = register_frame(1);
+                frame.data.push(0);
+                frame
+            },
+            session::Error::Wire(WireError::InvalidRegisterResponse),
+        ),
+        (
+            {
+                let mut frame = register_frame(1);
+                frame.ring = RingKind::RxData;
+                frame
+            },
+            session::Error::WrongRing,
+        ),
+    ] {
+        let mut link = Mock::default();
+        link.queue.push_back(frame);
+        let mut session = Session::new(EPOCH);
+        let mut scratch = vec![0; 1536];
+        let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+        assert_eq!(
+            transport.read_registers(query),
+            Err(Error::Session(expected))
+        );
+        assert_eq!(
+            transport.read_registers(query),
+            Err(Error::Session(session::Error::RecoveryRequired))
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn register_batch_rejects_bad_request_before_publication() -> Result<(), Error<u8>> {
+    use wireless_mt7925::{
+        mcu::{Error as WireError, RegisterQuery},
+        session::Reply,
+    };
+    let mut request = [0; 28];
+    let query = RegisterQuery::encode(&REGISTER_ADDRESSES, &mut request).map_err(Error::Wire)?;
+    let mut link = Mock::default();
+    let mut session = Session::new(EPOCH);
+    let mut scratch = vec![0; 1536];
+    let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+    let mut bad = REGISTER_REQUEST;
+    bad[16..20].fill(0);
+    assert_eq!(
+        transport.transact(RegisterQuery::COMMAND, Reply::Registers, &bad),
+        Err(Error::Wire(WireError::InvalidRegisterRequest))
+    );
+    assert_eq!(
+        transport.transact(CMD, Reply::Registers, query.request()),
+        Err(Error::Session(session::Error::ReplyPolicy))
+    );
+    assert_eq!(
+        transport.transact(RegisterQuery::COMMAND, Reply::Expected, query.request()),
+        Err(Error::Session(session::Error::ReplyPolicy))
+    );
+    assert!(transport.is_idle());
+    assert_eq!(link.writes.len(), 0);
+    Ok(())
+}
+
+// Register addresses used by the physical observer on WCID 1. This list
+// comes from the independent stock-kernel batch probe, not the native
+// address generator.
+const PEER_TABLE_ADDRESSES: [u32; 25] = [
+    0x820d_4370,
+    0x820c_4104,
+    0x820d_4374,
+    0x820d_4380,
+    0x820d_8100,
+    0x820d_8104,
+    0x820d_8108,
+    0x820d_810c,
+    0x820d_8110,
+    0x820d_8114,
+    0x820d_8118,
+    0x820d_811c,
+    0x820d_8120,
+    0x820d_8124,
+    0x820d_8174,
+    0x820d_8178,
+    0x820d_817c,
+    0x820d_8180,
+    0x820d_8184,
+    0x820c_6058,
+    0x820c_605c,
+    0x820d_4370,
+    0x820c_4104,
+    0x820d_4374,
+    0x820d_4380,
+];
+
+fn table_reply(sequence: u8, addresses: &[u32], values: &[u32]) -> Frame {
+    let mut frame = packet(sequence, 2);
+    frame.data = vec![0; 48];
+    frame.data[36] = 6;
+    frame.data[37] = sequence;
+    frame.data[38] = 2;
+    for (address, value) in addresses.iter().zip(values) {
+        frame.data.extend_from_slice(&[0, 0, 12, 0]);
+        frame.data.extend_from_slice(&address.to_le_bytes());
+        frame.data.extend_from_slice(&value.to_le_bytes());
+    }
+    frame
+}
+
+fn table_fixture() -> Result<Vec<(&'static str, Vec<u32>)>, String> {
+    include_str!("fixtures/wtbl-retirement-wyse.txt")
+        .lines()
+        .map(|line| {
+            let mut words = line.split_whitespace();
+            let phase = words.next().ok_or("missing capture phase")?;
+            let values = words
+                .map(|word| u32::from_str_radix(word, 16).map_err(|error| error.to_string()))
+                .collect::<Result<Vec<_>, _>>()?;
+            if values.len() != PEER_TABLE_ADDRESSES.len() {
+                return Err("wrong capture extent".into());
+            }
+            Ok((phase, values))
+        })
+        .collect()
+}
+
+fn observe_table(
+    banks: [u32; 2],
+    values: &[u32],
+) -> Result<(wireless_mt7925::station::retirement::Observation, usize), String> {
+    use wireless_mt7925::{board_policy::Digests, station::retirement::Layout, status::Station};
+    let station = Station {
+        epoch: EPOCH,
+        wlan: 1,
+        incarnation: NonZeroU64::MIN,
+    };
+    let layout = Layout::qualify(Digests::WYSE).ok_or("layout")?;
+    let wtbl = layout.wtbl(station).ok_or("station")?;
+    let mut link = Mock::default();
+    link.queue.extend([
+        table_reply(1, &PEER_TABLE_ADDRESSES[..2], &banks),
+        table_reply(2, &PEER_TABLE_ADDRESSES, values),
+    ]);
+    let mut session = Session::new(EPOCH);
+    let mut scratch = vec![0; 1536];
+    let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+    let observed = wtbl
+        .observe(&mut transport)
+        .map_err(|error| format!("{error:?}"))?;
+    assert!(transport.is_idle());
+    Ok((observed, link.writes.len()))
+}
+
+#[test]
+fn actual_station_table_batches_distinguish_associated_and_removed_peers() -> Result<(), String> {
+    use wireless_mt7925::station::retirement::Observation;
+    let captures = table_fixture()?;
+    assert_eq!(captures.len(), 10);
+    for (phase, values) in captures {
+        let expected = if phase == "ASSOCIATED" {
+            Observation::Pending
+        } else {
+            Observation::Clean
+        };
+        assert_eq!(observe_table([0, 0], &values)?, (expected, 2), "{phase}");
+    }
+    Ok(())
+}
+
+#[test]
+fn station_table_rejects_unavailable_or_retained_hardware_owners() -> Result<(), String> {
+    use wireless_mt7925::station::retirement::Observation;
+    let captures = table_fixture()?;
+    let (_, clean) = captures.first().ok_or("missing retired capture")?;
+    assert_eq!(observe_table([0, 0], &[0; 25])?, (Observation::Pending, 2));
+    assert_eq!(
+        observe_table([0, 0x80000], clean)?,
+        (Observation::Pending, 1)
+    );
+    assert_eq!(
+        observe_table([u32::MAX, 0], clean)?,
+        (Observation::Unavailable, 1)
+    );
+    // Independently mutate each observed MAC/table/key/control field.
+    // These are failures of real captured cleanup state, not synthetic
+    // "expected" snapshots generated by the implementation.
+    for (index, word) in [
+        (0, 1),
+        (1, 0x80000),
+        (2, 0x1110_1001),
+        (3, 1 << 31),
+        (4, 1),
+        (5, 1),
+        (6, 1),
+        (7, 1),
+        (8, 1),
+        (9, 0x10000),
+        (10, 1),
+        (11, 0),
+        (12, 1),
+        (13, 1),
+        (14, 1),
+        (15, 1),
+        (16, 1),
+        (17, 1),
+        (18, 0),
+        (19, 0),
+        (20, 0x1fff_0000),
+        (21, 1),
+        (22, 0x80000),
+        (23, 0x1110_1001),
+        (24, 1 << 31),
+    ] {
+        let mut retained = clean.clone();
+        retained[index] = word;
+        assert_eq!(
+            observe_table([0, 0], &retained)?,
+            (Observation::Pending, 2),
+            "word {index}"
+        );
+    }
+    let mut inaccessible = clean.clone();
+    inaccessible[24] = u32::MAX;
+    assert_eq!(
+        observe_table([0, 0], &inaccessible)?,
+        (Observation::Unavailable, 2)
+    );
+    Ok(())
+}
+
+#[test]
+fn stale_wtbl_owner_cannot_query_a_new_firmware_generation() -> Result<(), String> {
+    use wireless_mt7925::{board_policy::Digests, station::retirement::Layout, status::Station};
+    let station = Station {
+        epoch: EPOCH,
+        wlan: 1,
+        incarnation: NonZeroU64::MIN,
+    };
+    let layout = Layout::qualify(Digests::WYSE).ok_or("layout")?;
+    let wtbl = layout.wtbl(station).ok_or("station")?;
+    let epoch = Epoch {
+        generation: NonZeroU64::new(2).ok_or("generation")?,
+        ..EPOCH
+    };
+    let mut link = Mock::default();
+    let mut session = Session::new(epoch);
+    let mut scratch = vec![0; 1536];
+    let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+    assert_eq!(
+        wtbl.observe(&mut transport),
+        Err(Error::Session(session::Error::WrongEpoch))
+    );
+    assert!(transport.is_idle());
+    assert_eq!(link.writes.len(), 0);
+    Ok(())
 }

@@ -9,6 +9,43 @@
 
 use crate::mcu::{Command, Destination, LegacyKind, Response};
 
+// Qualified Wyse firmware SER dispatch and both full-width state words.
+// e0064eba sets state 1; e006523e progresses through states 1/2/3 and
+// clears both words. Normal PSE gate programming and event publication
+// are suppressed during recovery. A reset is not proof of host retirement.
+pub(crate) const RECOVERY_REGISTERS: [u32; 4] =
+    [0x0221_bfbc, 0x0221_bfc0, 0x0223_009c, 0x0223_00c8];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RecoveryFault {
+    LayoutMismatch,
+    Unavailable,
+    Active,
+}
+
+pub(crate) fn classify_recovery(words: [u32; 4]) -> Option<RecoveryFault> {
+    let [command, handler, state, progress] = words;
+    if words.contains(&u32::MAX) {
+        Some(RecoveryFault::Unavailable)
+    } else if [command, handler] != [0x13, 0xe006_5404] {
+        Some(RecoveryFault::LayoutMismatch)
+    } else if state != 0 || progress != 0 {
+        Some(RecoveryFault::Active)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn observe_recovery<E>(
+    read: &mut impl FnMut(u32) -> Result<u32, E>,
+) -> Result<Option<RecoveryFault>, E> {
+    let mut words = [0; 4];
+    for (word, address) in words.iter_mut().zip(RECOVERY_REGISTERS) {
+        *word = read(address)?;
+    }
+    Ok(classify_recovery(words))
+}
+
 const RAM_TRAILER: usize = 36;
 const RAM_REGION: usize = 40;
 const PATCH_HEADER: usize = 96;

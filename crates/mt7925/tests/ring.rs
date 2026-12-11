@@ -228,6 +228,68 @@ fn non_power_of_two_rx_wrap_and_invalid_extent() -> Result<(), String> {
 }
 
 #[test]
+fn fenced_receive_prefix_excludes_posted_future_traffic() -> Result<(), String> {
+    use wireless_mt7925::rx::DrainPrefix;
+
+    let kind = RingKind::RxData;
+    let mut storage = slots(kind);
+    let (mut ring, backend) = setup(kind, &mut storage, 1535)?;
+    let buf = check(Buffer::new(0x4000, 1024))?;
+    for id in 1..=5 {
+        check(ring.stage_rx(buf, id))?;
+    }
+    assert_eq!(check(ring.publish())?, 5);
+    // Two complete frames straddle the non-power-of-two ring wrap.
+    let complete = RawDescriptor([0, (3 << 30) | (512 << 16), 0, 9]);
+    backend.0.borrow_mut().descriptors[1535] = complete;
+    backend.0.borrow_mut().descriptors[0] = complete;
+    let mut prefix = DrainPrefix::new(check(ring.completed_rx_prefix())?, true);
+    assert_eq!(ring.published(), 5);
+    // New traffic arrives before the worker consumes the snapshot.
+    backend.0.borrow_mut().descriptors[1] = complete;
+    backend.0.borrow_mut().descriptors[2] = complete;
+    for id in 1..=2 {
+        let item = check(ring.poll_rx())?.ok_or("captured RX")?;
+        assert_eq!(item.owner, id);
+        prefix.retired(item.completion.last);
+        assert_eq!(prefix.done(), id == 2);
+    }
+    // Later traffic is still owned and available to the normal RX path.
+    assert_eq!(ring.published(), 3);
+    for id in 3..=4 {
+        let item = check(ring.poll_rx())?.ok_or("later RX")?;
+        assert_eq!(item.owner, id);
+    }
+    assert_eq!(check(ring.completed_rx_prefix())?, 0);
+    ring.begin_drain_after_fence();
+    assert_eq!(check(ring.drain_next())?, Some(5));
+    Ok(())
+}
+
+#[test]
+fn invalid_completed_receive_prefix_preserves_original_owners() -> Result<(), String> {
+    let kind = RingKind::RxMcu;
+    let mut storage = slots(kind);
+    let (mut ring, backend) = setup(kind, &mut storage, 0)?;
+    let buf = check(Buffer::new(0x4000, 1024))?;
+    check(ring.stage_rx(buf, 1))?;
+    check(ring.stage_rx(buf, 2))?;
+    check(ring.publish())?;
+    backend.0.borrow_mut().descriptors[0] = RawDescriptor([0, (3 << 30) | (512 << 16), 0, 9]);
+    backend.0.borrow_mut().descriptors[1] = RawDescriptor([0, (3 << 30) | (1025 << 16), 0, 0]);
+    assert_eq!(
+        ring.completed_rx_prefix(),
+        Err(Error::Descriptor(DescriptorError::RxLengthExceedsBuffer))
+    );
+    assert_eq!(ring.published(), 2);
+    assert!(ring.is_faulted());
+    ring.begin_drain_after_fence();
+    assert_eq!(check(ring.drain_next())?, Some(1));
+    assert_eq!(check(ring.drain_next())?, Some(2));
+    Ok(())
+}
+
+#[test]
 fn invalid_index_and_barrier_never_retire_owner() -> Result<(), String> {
     let kind = RingKind::TxFirmware;
     let mut storage = slots(kind);
