@@ -59,6 +59,8 @@ mod link_query;
 
 #[path = "htc/ap_removal.rs"]
 mod ap_removal;
+#[path = "htc/tx_monitor.rs"]
+mod tx_monitor;
 pub(crate) use ap_removal::ProbeRoute;
 
 /// The protocol dispatcher owns WMI/HTT state and any asynchronous recovery
@@ -151,6 +153,7 @@ pub(crate) enum Ticket {
     Startup(ControlTicket),
     Echo(wmi_echo::Ticket),
     Monitor(ControlTicket),
+    TxMonitor(ControlTicket),
     Ppdu(ControlTicket),
     Regulatory(ControlTicket),
     ScanStart(scan::Identity),

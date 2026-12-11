@@ -7913,3 +7913,6 @@ fn tx_monitor_selection_requires_original_tx_monitor_dma_owner() -> Result<(), S
     }
     Ok(())
 }
+
+#[path = "support/tx_monitor_transport.rs"]
+mod tx_monitor_transport;
