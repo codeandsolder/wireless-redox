@@ -272,6 +272,11 @@ impl Owner {
 
     // The exact immutable list must still be fully published, not merely
     // some list for the same country.
+    pub(crate) fn programmed_ticket(&self) -> Option<ControlTicket> {
+        let (ticket, _) = self.program?;
+        self.complete_program(ticket).then_some(ticket)
+    }
+
     pub(crate) fn complete_program(&self, ticket: ControlTicket) -> bool {
         self.host
             .zip(self.current)

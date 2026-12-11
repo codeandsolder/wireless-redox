@@ -1,0 +1,17 @@
+--- a/compare.py
++++ b/compare.py
+@@ -68,0 +69 @@
++        unwitnessed=[]
+@@ -72 +73,8 @@
+-            assert len(matches)==1
++            if len(matches)!=1:
++                available=[r for r in pairs if r["dialog"]==entry["dialog"]]
++                reason=("absent-debug-record" if not available else
++                        "ambiguous-match" if len(matches)>1 else
++                        "interval-or-frame-mismatch")
++                unwitnessed.append(dict(dialog=entry["dialog"],peer_ps=entry["peer_ps"],
++                                        reason=reason,debug_records=len(available)))
++                continue
+@@ -75,0 +84,2 @@
++        out["native_joined"]=sum("native_local_ps" in r for r in pairs)
++        out["native_unwitnessed"]=unwitnessed

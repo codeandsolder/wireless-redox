@@ -31,6 +31,9 @@ use wireless_ath12k::{
 
 use super::{mmio_region::MmioRegion, platform_irq};
 
+#[path = "ce/ppe.rs"]
+pub(super) mod ppe;
+
 unsafe extern "C" {
     fn wireless_redox_dma_wmb();
 }
@@ -1027,10 +1030,11 @@ impl Mapping {
         &self,
     ) -> Result<dp_hw::observation::BlockIdleObservation> {
         let chip = self.verify_fixed_windows()?;
-        let observed = dp_hw::observation::BlockIdleObservation::read(self.boot, chip, |register| {
-            self.read_register(register)
-        })
-        .map_err(peer_observation_error)?;
+        let observed =
+            dp_hw::observation::BlockIdleObservation::read(self.boot, chip, |register| {
+                self.read_register(register)
+            })
+            .map_err(peer_observation_error)?;
         self.verify_fixed_windows()?;
         Ok(observed)
     }
@@ -1318,6 +1322,33 @@ impl Mapping {
         })?;
         self.verify_fixed_windows()?;
         Ok(())
+    }
+
+    /// Read the fixed UMAC TQM reference and buffer resolution selector
+    /// through this exact powered boot's original mapping. The runtime
+    /// owner must serialize against power-down/reset; no new HIF owner or
+    /// window selection is introduced. Use Linux boottime, in nanoseconds.
+    pub(crate) fn sample_tqm_reference(
+        &self,
+        host: wireless_mac80211::clock_correlation::Domain,
+    ) -> Result<wireless_ath12k::clock_telemetry::TqmReferenceRead> {
+        use kernel::time::{BootTime, ClockSource};
+        use wireless_mac80211::{clock_correlation::Class, telemetry::Stamp};
+        if !matches!(host.class, Class::HostMonotonic(_)) || host.clock.hz.get() != 1_000_000_000 {
+            return Err(EINVAL);
+        }
+        wireless_ath12k::clock_telemetry::TqmReferenceRead::read(
+            self.boot,
+            |register| {
+                let (region, offset) = self.resolve(register)?;
+                region.io().try_read32(offset)
+            },
+            || Stamp {
+                clock: host.clock,
+                // Linux CLOCK_BOOTTIME is nonnegative nanoseconds.
+                ticks: BootTime::ktime_get() as u64,
+            },
+        )
     }
 
     fn resolve(&self, register: Register) -> Result<(&Arc<MmioRegion>, usize)> {
@@ -1823,9 +1854,14 @@ impl IdleBanks {
             &remote,
             self.initialized.boot(),
         )?;
-        let progress = self.initialized
+        let progress = self
+            .initialized
             .restore_for_recovery(permit, group_ready_ns, &mut io)?;
-        if mapping.verify_fixed_windows().map_err(srng_hw::restore::Error::Access)? != permit.setup().route().chip() {
+        if mapping
+            .verify_fixed_windows()
+            .map_err(srng_hw::restore::Error::Access)?
+            != permit.setup().route().chip()
+        {
             return Err(srng_hw::restore::Error::Authority);
         }
         Ok(progress)
@@ -2356,6 +2392,7 @@ pub(crate) struct ReadPointers {
     table: SharedPointerStorage,
     umac_claimed: AtomicBool,
     idle_claimed: AtomicBool,
+    ppe_claimed: AtomicBool,
     umac_bound: AtomicBool,
     lmac_claimed: AtomicBool,
     lmac_bound: AtomicBool,
@@ -2373,6 +2410,7 @@ impl ReadPointers {
                 table: SharedPointerStorage::new(storage),
                 umac_claimed: AtomicBool::new(false),
                 idle_claimed: AtomicBool::new(false),
+                ppe_claimed: AtomicBool::new(false),
                 umac_bound: AtomicBool::new(false),
                 lmac_claimed: AtomicBool::new(false),
                 lmac_bound: AtomicBool::new(false),

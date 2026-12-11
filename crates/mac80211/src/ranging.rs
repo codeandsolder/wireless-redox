@@ -134,7 +134,10 @@ impl Counter {
             return Err(Error::Invalid);
         }
         match domain.class {
-            Class::Tsf { .. } | Class::WlanGlobal(_) | Class::PacketCounter { .. } => {}
+            Class::Tsf { .. }
+            | Class::WlanGlobal(_)
+            | Class::PacketCounter { .. }
+            | Class::DeviceCounter { .. } => {}
             _ => return Err(Error::Invalid),
         }
         Ok(Self {
@@ -169,7 +172,9 @@ impl Counter {
             Class::Tsf { radio: owner, .. } | Class::PacketCounter { radio: owner, .. } => {
                 owner == radio
             }
-            Class::WlanGlobal(device) => device == radio.device,
+            Class::WlanGlobal(device) | Class::DeviceCounter { device, .. } => {
+                device == radio.device
+            }
             _ => false,
         }
     }

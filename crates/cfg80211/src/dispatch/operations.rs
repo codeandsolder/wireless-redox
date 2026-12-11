@@ -897,7 +897,11 @@ fn interface_operation<'a, P: ProfileSource>(
             }
         }
         u::NL80211_CMD_GET_STATION => {
-            Operation::GetStation(t, required(attrs.mac(u::NL80211_ATTR_MAC)?)?)
+            let peer = required(attrs.mac(u::NL80211_ATTR_MAC)?)?;
+            if !unicast(peer) {
+                return Err(Error::INVALID);
+            }
+            Operation::GetStation(t, peer)
         }
         u::NL80211_CMD_NEW_STATION => {
             Operation::NewStation(t, peer(attrs, cmd, t.interface.spec.role)?)

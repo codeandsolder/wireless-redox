@@ -20,7 +20,7 @@ use wireless_cfg80211::{
         capability,
     },
     nl80211::uapi as u,
-    runtime::production::{Accepted, Control, Frontend, Reservation, Response, WiphyReport},
+    runtime::production::{Accepted, Control, Frontend, Reservation, Response, StationRecord, StationSelection, WiphyReport},
 };
 use wireless_mac80211::{mlme, tx_scheduler};
 use wireless_mt7925::{
@@ -88,7 +88,7 @@ impl dispatch::Policy for Composite {
     fn supports(&self, id: Option<WiphyId>, command: u8) -> bool {
         matches!(
             command,
-            u::NL80211_CMD_GET_WIPHY | u::NL80211_CMD_GET_INTERFACE
+            u::NL80211_CMD_GET_WIPHY | u::NL80211_CMD_GET_INTERFACE | u::NL80211_CMD_GET_STATION
         ) && self.0.supports(id, command)
     }
     fn limits(&self, id: WiphyId) -> Limits<'_> {
@@ -153,6 +153,17 @@ impl Frontend<Published, RequestBuffer> for Composite {
         generation: u32,
     ) -> DResult<replies::Interface<'_>> {
         self.0.interface_report(view, generation)
+    }
+    fn station_revision(&self, view: InterfaceView) -> Option<u64> {
+        self.0.station_revision(view)
+    }
+    fn with_station<R>(
+        &self,
+        view: InterfaceView,
+        selection: StationSelection,
+        consume: impl FnOnce(Option<StationRecord<'_>>) -> DResult<R>,
+    ) -> DResult<R> {
+        self.0.with_station(view, selection, consume)
     }
     fn scan_generation(&self) -> Option<u32> {
         None

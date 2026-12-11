@@ -205,6 +205,7 @@ pub struct OwnerSlot {
     pub(super) kind: OwnerKind,
     pub(super) peer: Option<PeerIdentity>,
     pub(super) closing: bool,
+    pub(super) pause: Option<NonZeroU64>,
     pub(super) weight: u16,
     pub(super) airtime: [Airtime; 4],
     pub(super) credit: [CreditState; 4],

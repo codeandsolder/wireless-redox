@@ -17,7 +17,7 @@ use wireless_cfg80211::{
     nl80211::uapi as u,
     runtime::production::{
         Accepted, Control, EventPhase, Frontend as SharedFrontend, Reservation, Response,
-        WiphyReport,
+        StationRecord, StationSelection, WiphyReport,
     },
 };
 use wireless_mac80211::mlme;
@@ -525,6 +525,7 @@ where
             command,
             u::NL80211_CMD_GET_WIPHY
                 | u::NL80211_CMD_GET_INTERFACE
+                | u::NL80211_CMD_GET_STATION
                 | u::NL80211_CMD_NEW_INTERFACE
                 | u::NL80211_CMD_CONTROL_PORT_FRAME
         )
@@ -716,6 +717,19 @@ where
         generation: u32,
     ) -> DResult<replies::Interface<'_>> {
         self.report(view, generation)
+    }
+
+    fn station_revision(&self, view: InterfaceView) -> Option<u64> {
+        self.data.station_revision(view)
+    }
+
+    fn with_station<R>(
+        &self,
+        view: InterfaceView,
+        selection: StationSelection,
+        consume: impl FnOnce(Option<StationRecord<'_>>) -> DResult<R>,
+    ) -> DResult<R> {
+        self.data.with_station(view, selection, consume)
     }
 
     fn scan_generation(&self) -> Option<u32> {

@@ -38,10 +38,23 @@ pub(crate) struct TemplateBytes {
 
 impl TemplateBytes {
     pub(crate) fn new(frame: BeaconTemplate<'_>) -> Result<Self> {
+        Self::copy_with(frame, |_, _| Ok(()))
+    }
+
+    /// Edit only an unpublished private copy. The resulting immutable owner
+    /// is retained by the original AP lifecycle; active storage is never
+    /// exposed for mutation.
+    pub(crate) fn copy_with<E: From<Error>>(
+        frame: BeaconTemplate<'_>,
+        edit: impl FnOnce(&mut [u8], &mut [u8]) -> core::result::Result<(), E>,
+    ) -> core::result::Result<Self, E> {
         let mut head = KVVec::new();
         let mut tail = KVVec::new();
-        head.extend_from_slice(frame.head(), GFP_KERNEL)?;
-        tail.extend_from_slice(frame.tail(), GFP_KERNEL)?;
+        head.extend_from_slice(frame.head(), GFP_KERNEL)
+            .map_err(|error| E::from(error.into()))?;
+        tail.extend_from_slice(frame.tail(), GFP_KERNEL)
+            .map_err(|error| E::from(error.into()))?;
+        edit(head.as_mut_slice(), tail.as_mut_slice())?;
         Ok(Self { head, tail })
     }
 }

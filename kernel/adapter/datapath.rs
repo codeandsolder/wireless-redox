@@ -16,6 +16,7 @@ use super::{
     irq::IrqSave,
     monitor_dma, monitor_skb, napi,
     packets::{self, RxClaims, RxPacket},
+    page_pool::ppe_provider::runtime as ppe_runtime,
     spt,
     tx_skb::{self, Tcl},
 };
@@ -26,14 +27,14 @@ use kernel::{
 };
 use wireless_ath12k::{
     ce_hw::Chip,
-    cookie,
+    cookie, cookie_pool,
     dp_hw::{Role, observation::ReoCacheBlock},
     dp_irq,
     dp_service::{self, Group, Pending, Progress, Work, WorkError},
     platform_lifecycle::{
         Activity, Admission, AdmissionError, DevicesDrained, GroupDrained, MAX_DEVICES, Quiesced,
     },
-    reo, ring_io, rx_compact, rx_exception, rx_fragment,
+    ppe_direct_switch, reo, ring_io, rx_compact, rx_exception, rx_fragment,
     rx_link::{self, ReturnRequest},
     rx_msdu, rx_owner,
     rx_poll::{self, Budget, Debt},
@@ -106,6 +107,35 @@ fn with<T, R>(slot: &Slot<T>, action: impl FnOnce(&mut T) -> Result<R>) -> Resul
 
 fn four<T>() -> Result<[Slot<T>; 4]> {
     Ok([slot()?, slot()?, slot()?, slot()?])
+}
+
+/// A serialized PPE service pass holds this exact group's admission
+/// through completion claim, DMA cleanup and refill. No caller can reap
+/// a shared page through a different group or outside this guard.
+pub(super) struct PpeActivity<'a> {
+    pools: &'a Pools,
+    _activity: Activity<'a>,
+}
+
+impl PpeActivity<'_> {
+    pub(super) fn poll<B, T, S, P>(
+        &self,
+        owner: &mut ppe_direct_switch::Owner<B, T, S, P>,
+    ) -> Result<bool>
+    where
+        B: ppe_direct_switch::Backend,
+        S: cookie_pool::Storage<ppe_direct_switch::TxBuffer<T>>,
+        P: ppe_direct_switch::PortStorage,
+    {
+        self.pools.poll_ppe(owner)
+    }
+
+    /// Repay the original shared RXDMA debt even when no ordinary
+    /// WLAN completion interrupt is raised. The same per-origin worker
+    /// leases serialize us with NAPI; no second allocator or debt ledger.
+    pub(super) fn refill(&self, limit: u32) -> Result<Pending> {
+        self.pools.refill_admitted(limit)
+    }
 }
 
 /// Partial startup ownership lives in the group before any ring claim.
@@ -272,6 +302,49 @@ impl Pools {
         Ok(device)
     }
 
+    /// One process-context PPE pass shares the group's original callback
+    /// admission. Recovery joins this guard before any physical fence.
+    pub(super) fn enter_ppe(&self) -> Result<Option<PpeActivity<'_>>> {
+        match self.admission.enter() {
+            Ok(activity) => Ok(Some(PpeActivity {
+                pools: self,
+                _activity: activity,
+            })),
+            Err(AdmissionError::Closed) => Ok(None),
+            Err(_) => Err(EOVERFLOW),
+        }
+    }
+
+    /// Reap one terminal EDMA record through the original radio's claim
+    /// authority. Dropping the original concrete page owner retires both
+    /// DMA maps before recycling; no host RX event is fabricated. Group admission
+    /// covers the claim, recycling, and completion accounting together.
+    fn poll_ppe<B, T, S, P>(&self, owner: &mut ppe_direct_switch::Owner<B, T, S, P>) -> Result<bool>
+    where
+        B: ppe_direct_switch::Backend,
+        S: cookie_pool::Storage<ppe_direct_switch::TxBuffer<T>>,
+        P: ppe_direct_switch::PortStorage,
+    {
+        // The entire enclosing PPE service pass holds enter_ppe().
+        let reaped = owner
+            .poll_rx(&*self.routing, |completion| {
+                self.device(completion.origin())
+                    .map_err(|_| rx_owner::Error::Pool(cookie_pool::Error::WrongBoot))?
+                    .claims
+                    .claim_ppe(completion)
+            })
+            .map_err(|_| EIO)?;
+        let Some(reaped) = reaped else {
+            return Ok(false);
+        };
+        let origin = reaped.origin();
+        let mut receipt = Some(reaped.finish(drop));
+        let debt = self.debt.lock().add(origin.device, 1);
+        owner.finish_packet(&mut receipt).map_err(|_| EIO)?;
+        debt.map_err(|_| EOVERFLOW)?;
+        Ok(true)
+    }
+
     fn merge(&self, local: &mut Debt) -> Result {
         self.debt.lock().merge(local).map_err(|_| EOVERFLOW)
     }
@@ -285,6 +358,10 @@ impl Pools {
             Err(AdmissionError::Closed) => return Ok(Pending::Idle),
             Err(_) => return Err(EOVERFLOW),
         };
+        self.refill_admitted(limit)
+    }
+
+    fn refill_admitted(&self, limit: u32) -> Result<Pending> {
         let mut pending = Pending::Idle;
         for (index, device) in self.devices.iter().enumerate() {
             if self.debt.lock().outstanding()[index] == 0 {
@@ -509,6 +586,7 @@ impl Reinject {
 /// whose earlier armed owners can disappear on error.
 pub(crate) struct RadioOwners<T> {
     device: Option<Arc<tx_skb::Device>>,
+    ppe: Option<KBox<ppe_runtime::Node>>,
     tx: Option<KBox<packets::Tx<T>>>,
     tcl: [Option<KBox<Tcl>>; 4],
     tx_rings: [Option<KBox<TxRing<T>>>; 4],
@@ -526,6 +604,7 @@ impl<T> RadioOwners<T> {
         Ok(KBox::new(
             Self {
                 device: None,
+                ppe: None,
                 tx: None,
                 tcl: [const { None }; 4],
                 tx_rings: [const { None }; 4],
@@ -1434,6 +1513,42 @@ impl<P: super::htc::Protocol> Runtime<P> {
         }
     }
 
+    /// Transfer the qualified node to the existing heap-retained HIF
+    /// runtime before any PPE-specific fallible resource preparation.
+    pub(super) fn issue_ppe(
+        &mut self,
+        group: &mut super::datapath_group::Group,
+        boot: BootIdentity,
+        instance: core::num::NonZeroU64,
+    ) -> Result {
+        if self.pending.ppe.is_some() || self.started {
+            return Err(EBUSY);
+        }
+        self.pending.ppe = Some(ppe_runtime::Node::issue(group, boot, instance)?);
+        Ok(())
+    }
+
+    /// Original PPE process-context runtime; all callers use the HIF's
+    /// existing serialization and current powered mapping.
+    pub(super) fn ppe(&mut self) -> Option<&mut ppe_runtime::Node> {
+        self.pending.ppe.as_deref_mut()
+    }
+
+    /// Return the exact issued pair before releasing any ordinary HIF
+    /// ring or original interrupt domain. On error the node is retained.
+    pub(super) fn return_ppe(
+        &mut self,
+        group: &mut super::datapath_group::Group,
+        service: Option<&mut ppe_runtime::Service<'_>>,
+        proof: &GroupDrained<'_>,
+    ) -> Result {
+        if let Some(node) = self.pending.ppe.as_deref_mut() {
+            node.return_group(group, service, proof)?;
+            self.pending.ppe = None;
+        }
+        Ok(())
+    }
+
     pub(super) fn prime(&mut self, limit: u32) -> Result<Pending> {
         self.pending.prime(limit)
     }
@@ -1540,6 +1655,9 @@ impl<P: super::htc::Protocol> Runtime<P> {
     }
 
     pub(super) fn drain(&mut self, proof: &Quiesced) -> Result {
+        if self.pending.ppe.as_ref().is_some_and(|node| !node.sealed()) {
+            return Err(EBUSY);
+        }
         if let Some(radio) = &self.radio {
             radio.drain(proof)?;
         }
@@ -1547,6 +1665,9 @@ impl<P: super::htc::Protocol> Runtime<P> {
     }
 
     pub(super) fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
+        if self.pending.ppe.is_some() {
+            return Err(EBUSY);
+        }
         if let Some(radio) = &self.radio {
             radio.release(proof)?;
         }

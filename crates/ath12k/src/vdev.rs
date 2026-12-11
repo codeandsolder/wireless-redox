@@ -249,9 +249,11 @@ struct Pending {
     operation: Operation,
     next: Phase,
     kind: Option<wmi_vdev::Kind>,
+    multi_link_start: Option<bool>,
     parameter: Option<Parameter>,
     start: Option<StartProfile>,
     address: Option<[u8; 6]>,
+    mld: Option<[u8; 6]>,
     bssid: Option<[u8; 6]>,
     timing: Option<(u32, u32)>,
     beacon: Option<bool>,
@@ -321,6 +323,7 @@ pub struct TxConfig {
     kind: wmi_vdev::Kind,
     format: DataFormat,
     address: [u8; 6],
+    mld: Option<[u8; 6]>,
     bssid: [u8; 6],
     revision: u64,
     radar_revision: u32,
@@ -352,6 +355,16 @@ impl TxConfig {
         self.address
     }
 
+    /// Committed local MLD address, not the radio's link address.
+    #[must_use = "join the original shared and firmware MLD"]
+    pub const fn mld(self) -> Option<[u8; 6]> {
+        self.mld
+    }
+
+    pub(crate) const fn revision(self) -> u64 {
+        self.revision
+    }
+
     /// Original BSSID from the committed UP operation.
     #[must_use = "verify the exact associated station BSS peer"]
     pub const fn bssid(self) -> [u8; 6] {
@@ -372,11 +385,13 @@ pub struct Lane {
     target: VifTarget,
     phase: Phase,
     kind: Option<wmi_vdev::Kind>,
+    multi_link_started: bool,
     serial: u64,
     tx_revision: u64,
     parameters: Parameters,
     started: Option<StartProfile>,
     address: [u8; 6],
+    mld: Option<[u8; 6]>,
     bssid: Option<[u8; 6]>,
     timing: Option<(u32, u32)>,
     beacon: bool,
@@ -391,11 +406,13 @@ impl Lane {
             target,
             phase: Phase::Vacant,
             kind: None,
+            multi_link_started: false,
             serial: 0,
             tx_revision: 0,
             parameters: Parameters::new(),
             started: None,
             address: [0; 6],
+            mld: None,
             bssid: None,
             timing: None,
             beacon: false,
@@ -432,6 +449,8 @@ impl Lane {
             },
             kind: self.kind,
             address: self.address,
+            mld: self.mld,
+            bssid: self.bssid,
             parameters: self.parameters,
             awaiting: self
                 .pending
@@ -470,6 +489,7 @@ impl Lane {
             kind,
             format: self.parameters.tx.ok_or(Error::WrongPhase)?,
             address: self.address,
+            mld: self.mld,
             bssid: self.bssid.ok_or(Error::WrongPhase)?,
             revision: self.tx_revision,
             radar_revision: 0,
@@ -535,6 +555,13 @@ impl Lane {
                 Command::Create(create) => Some(create.kind),
                 _ => None,
             },
+            multi_link_start: match command {
+                Command::Start(Start {
+                    kind: StartKind::Initial { multi_link, .. },
+                    ..
+                }) => Some(multi_link.is_some()),
+                _ => None,
+            },
             parameter: match command {
                 Command::SetParam(command) => Some(command.parameter),
                 _ => None,
@@ -545,6 +572,10 @@ impl Lane {
             },
             address: match command {
                 Command::Create(create) => Some(create.address),
+                _ => None,
+            },
+            mld: match command {
+                Command::Create(create) => create.mld,
                 _ => None,
             },
             bssid: match command {
@@ -607,6 +638,7 @@ impl Lane {
             }
             if let Some(address) = pending.address {
                 self.address = address;
+                self.mld = pending.mld;
             }
             if let Some(bssid) = pending.bssid {
                 self.bssid = Some(bssid);
@@ -633,11 +665,13 @@ impl Lane {
             target: self.target,
             phase: self.phase,
             kind: self.kind,
+            multi_link_started: self.multi_link_started,
             serial: self.serial,
             tx_revision: self.tx_revision,
             parameters: self.parameters,
             started: self.started,
             address: self.address,
+            mld: self.mld,
             bssid: self.bssid,
             timing: self.timing,
             beacon: self.beacon,
@@ -673,6 +707,7 @@ impl Lane {
         }
         self.pending = None;
         self.started = None;
+        self.multi_link_started = false;
         self.bssid = None;
         self.timing = None;
         self.beacon = false;
@@ -722,6 +757,10 @@ impl Lane {
             Completion::Started(_) => pending.start,
             Completion::Stopped | Completion::Deleted | Completion::StartFailed(_) => None,
         };
+        self.multi_link_started = match completion {
+            Completion::Started(_) => pending.multi_link_start.unwrap_or(self.multi_link_started),
+            _ => false,
+        };
         self.timing = match completion {
             Completion::Started(_) => pending.timing,
             _ => None,
@@ -764,6 +803,10 @@ pub struct Snapshot {
     pub kind: Option<wmi_vdev::Kind>,
     /// Original published local address.
     pub address: [u8; 6],
+    /// Original local MLD address from the published CREATE, if any.
+    pub mld: Option<[u8; 6]>,
+    /// Original BSSID from the last published UP, while retained.
+    pub bssid: Option<[u8; 6]>,
     /// Original committed common parameters.
     pub parameters: Parameters,
     /// Published response owner, if any.
@@ -1034,6 +1077,30 @@ impl Registry {
 
     pub(crate) fn timeout(&mut self, ticket: Ticket) -> Result<(), Error> {
         self.lane_mut(ticket.target)?.timeout(ticket)
+    }
+
+    pub(crate) fn broadcast_ttlm_target(
+        &self,
+        radio: Radio,
+        vdev: u8,
+    ) -> Result<(VifTarget, u64, [u8; 6], [u8; 6]), Error> {
+        let lane = self.slots[Self::index(u32::from(vdev))?]
+            .as_ref()
+            .filter(|lane| lane.target.radio == radio)
+            .ok_or(Error::WrongTarget)?;
+        if lane.kind != Some(wmi_vdev::Kind::Ap)
+            || lane.phase != Phase::Up
+            || lane.mld.is_none()
+            || !lane.multi_link_started
+        {
+            return Err(Error::WrongPhase);
+        }
+        Ok((
+            lane.target,
+            lane.tx_revision,
+            lane.mld.ok_or(Error::WrongPhase)?,
+            lane.bssid.ok_or(Error::WrongPhase)?,
+        ))
     }
 
     pub(crate) fn beacon_observation(

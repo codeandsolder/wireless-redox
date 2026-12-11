@@ -9,6 +9,7 @@
 use crate::{
     ce_owner::{self, CpuReceived, Dispatch, Identity},
     ce_profile,
+    clock_telemetry::{self, ReceivedOffset, ReceivedSnapshot},
     firmware_boot::{self, Boot},
     htc::{self, Endpoint, Service},
     mgmt_tx, peer, qmi_session,
@@ -51,8 +52,11 @@ pub struct Extent {
 }
 
 impl Extent {
-    const fn new(start: usize, len: usize) -> Self {
-        Self { start, len }
+    const fn from_payload(start: usize, payload: &[u8]) -> Self {
+        Self {
+            start,
+            len: payload.len(),
+        }
     }
 
     /// Borrow this validated extent from the exact returned packet.
@@ -169,6 +173,13 @@ pub enum Event {
         /// Transmit pipe to poll after dispatch.
         poll_tx_pipe: u8,
     },
+    /// Original AP broadcast mapping timer observation.
+    BroadcastTtlm {
+        /// Exact original AP incarnation and decoded report.
+        report: crate::broadcast_ttlm::RoutedReport,
+        /// Transmit pipe to poll after dispatch.
+        poll_tx_pipe: u8,
+    },
     /// Original TWT event on the acknowledged physical radio.
     Twt {
         /// Boot/PDEV identity from the negotiated WMI route.
@@ -177,6 +188,15 @@ pub enum Event {
         payload: Extent,
         /// Original result/ACK observation stamped at ingress, not dispatch.
         observation: Option<crate::twt_dialog::owner::Observation>,
+        /// Transmit pipe to poll after dispatch.
+        poll_tx_pipe: u8,
+    },
+    /// Unsequenced peer mapping observation on the original boot.
+    PeerLinkObservation {
+        /// Physical radio owning the WMI receive stream.
+        radio: transport::Radio,
+        /// Decoded raw observation, not a command receipt.
+        record: crate::peer_link_priority::observation::Record,
         /// Transmit pipe to poll after dispatch.
         poll_tx_pipe: u8,
     },
@@ -194,11 +214,58 @@ pub enum Event {
         /// Transmit pipe to poll after dispatch.
         poll_tx_pipe: u8,
     },
+    /// Manual trigger telemetry correlated under the original ingress lock.
+    UlOfdma {
+        /// Exact original AP incarnation.
+        vif: transport::VifTarget,
+        /// Original nonreused command generation.
+        generation: core::num::NonZeroU64,
+        /// Original publication-to-ingress latency, not air timing.
+        latency_ns: u64,
+        /// Exact validated feedback or RX payload retained in the packet.
+        payload: Extent,
+        /// Transmit pipe to poll after dispatch.
+        poll_tx_pipe: u8,
+    },
+    /// Optional manual trigger event rejected after valid HTC receive.
+    /// The original credit trailers still count and the CE TX pipe must
+    /// be serviced. No stale or uncorrelated telemetry reaches consumers.
+    UlOfdmaRejected {
+        /// Original protocol/admission rejection.
+        reason: transport::Error,
+        /// Transmit pipe with possibly newly returned credits.
+        poll_tx_pipe: u8,
+    },
     /// Peer lifecycle notification.
     Peer {
         /// Validated peer operation receipt.
         receipt: peer::Receipt,
         /// Transmit pipe to poll when the notification used HTC.
+        poll_tx_pipe: Option<u8>,
+    },
+    /// Original HTT MLO timing report, decoded after transport admission.
+    /// A malformed report is local to telemetry; HTC credits are already applied.
+    MloOffset {
+        /// Exact raw report and original independently established origin.
+        report: Result<ReceivedOffset, clock_telemetry::Error>,
+        /// Transmit pipe to poll when the notification used HTC.
+        poll_tx_pipe: Option<u8>,
+    },
+    /// Original WMI snapshot, not a lifecycle receipt or qualified sample.
+    ClockSnapshot {
+        /// Original raw snapshot and transport ingress, or local decoding error.
+        report: Result<ReceivedSnapshot, clock_telemetry::Error>,
+        /// Transmit pipe to poll after delivery.
+        poll_tx_pipe: u8,
+    },
+    /// Original optional PPDU telemetry; the profile and peer occurrence
+    /// must still be resolved by the original protocol owner.
+    Ppdu {
+        /// Exact original message extent within the returned packet.
+        payload: Extent,
+        /// Checked report header or diagnostic framing failure.
+        header: Result<crate::ppdu_telemetry::Header, crate::ppdu_telemetry::Error>,
+        /// Transmit pipe to poll when delivered through HTC.
         poll_tx_pipe: Option<u8>,
     },
     /// Raw HTT payload extent within the returned packet.
@@ -217,21 +284,12 @@ impl Event {
                 service,
                 payload,
                 poll_tx_pipe,
-            } => Self::Service {
-                endpoint,
-                service,
-                payload: Self::htc_payload_extent(payload),
-                poll_tx_pipe,
-            },
+            } => Self::from_service(endpoint, service, payload, poll_tx_pipe),
             Inbound::Regulatory {
                 notice,
                 payload,
                 poll_tx_pipe,
-            } => Self::Regulatory {
-                notice,
-                payload: Self::htc_payload_extent(payload),
-                poll_tx_pipe,
-            },
+            } => Self::from_regulatory(notice, payload, poll_tx_pipe),
             Inbound::Echo {
                 receipt,
                 poll_tx_pipe,
@@ -262,25 +320,26 @@ impl Event {
                 radio,
                 received,
                 poll_tx_pipe,
-            } => Self::management_rx_event(radio, received, poll_tx_pipe),
+            } => Self::from_management_rx(radio, received, poll_tx_pipe),
             Inbound::ManagementTx {
                 completion,
                 poll_tx_pipe,
-            } => Self::ManagementTx {
-                completion,
+            } => Self::from_management_tx(completion, poll_tx_pipe),
+            Inbound::BroadcastTtlm {
+                report,
                 poll_tx_pipe,
-            },
+            } => Self::broadcast_ttlm_event(report, poll_tx_pipe),
             Inbound::Twt {
                 radio,
                 payload,
                 observation,
                 poll_tx_pipe,
-            } => Self::Twt {
+            } => Self::from_twt(radio, payload, observation, poll_tx_pipe),
+            Inbound::PeerLinkObservation {
                 radio,
-                payload: Self::htc_payload_extent(payload),
-                observation,
+                record,
                 poll_tx_pipe,
-            },
+            } => Self::peer_link_event(radio, record, poll_tx_pipe),
             Inbound::BeaconStatus {
                 observation,
                 poll_tx_pipe,
@@ -291,24 +350,113 @@ impl Event {
             Inbound::Vdev {
                 receipt,
                 poll_tx_pipe,
-            } => Self::Vdev {
-                receipt,
-                poll_tx_pipe,
-            },
+            } => Self::from_vdev(receipt, poll_tx_pipe),
             Inbound::Peer {
                 receipt,
                 poll_tx_pipe,
-            } => Self::Peer {
-                receipt,
+            } => Self::from_peer(receipt, poll_tx_pipe),
+            Inbound::MloOffset {
+                report,
                 poll_tx_pipe,
-            },
-            Inbound::RawHtt(payload) => Self::RawHtt(Extent::new(0, payload.len())),
+            } => Self::from_offset(report, poll_tx_pipe),
+            Inbound::ClockSnapshot {
+                report,
+                poll_tx_pipe,
+            } => Self::from_snapshot(report, poll_tx_pipe),
+            Inbound::Ppdu {
+                bytes,
+                header,
+                poll_tx_pipe,
+            } => Self::from_ppdu(bytes, header, poll_tx_pipe),
+            Inbound::RawHtt(payload) => Self::RawHtt(Extent::from_payload(0, payload)),
             Inbound::Control(control) => Self::from_control(control),
             Inbound::Discard => Self::Discard,
         }
     }
 
-    const fn management_rx_event(
+    const fn broadcast_ttlm_event(
+        report: crate::broadcast_ttlm::RoutedReport,
+        poll_tx_pipe: u8,
+    ) -> Self {
+        Self::BroadcastTtlm {
+            report,
+            poll_tx_pipe,
+        }
+    }
+
+    const fn from_service(
+        endpoint: Endpoint,
+        service: Service,
+        payload: &[u8],
+        poll_tx_pipe: u8,
+    ) -> Self {
+        Self::Service {
+            endpoint,
+            service,
+            payload: Extent::from_payload(8, payload),
+            poll_tx_pipe,
+        }
+    }
+
+    const fn from_regulatory(
+        notice: wmi_regulatory::Notice,
+        payload: &[u8],
+        poll_tx_pipe: u8,
+    ) -> Self {
+        Self::Regulatory {
+            notice,
+            payload: Extent::from_payload(8, payload),
+            poll_tx_pipe,
+        }
+    }
+
+    const fn from_twt(
+        radio: transport::Radio,
+        payload: &[u8],
+        observation: Option<crate::twt_dialog::owner::Observation>,
+        poll_tx_pipe: u8,
+    ) -> Self {
+        Self::Twt {
+            radio,
+            payload: Extent::from_payload(8, payload),
+            observation,
+            poll_tx_pipe,
+        }
+    }
+
+    const fn peer_link_event(
+        radio: transport::Radio,
+        record: crate::peer_link_priority::observation::Record,
+        poll_tx_pipe: u8,
+    ) -> Self {
+        Self::PeerLinkObservation {
+            radio,
+            record,
+            poll_tx_pipe,
+        }
+    }
+
+    const fn from_offset(
+        report: Result<ReceivedOffset, clock_telemetry::Error>,
+        poll_tx_pipe: Option<u8>,
+    ) -> Self {
+        Self::MloOffset {
+            report,
+            poll_tx_pipe,
+        }
+    }
+
+    const fn from_snapshot(
+        report: Result<ReceivedSnapshot, clock_telemetry::Error>,
+        poll_tx_pipe: u8,
+    ) -> Self {
+        Self::ClockSnapshot {
+            report,
+            poll_tx_pipe,
+        }
+    }
+
+    const fn from_management_rx(
         radio: transport::Radio,
         received: wmi_mgmt::Received<'_>,
         poll_tx_pipe: u8,
@@ -316,7 +464,28 @@ impl Event {
         Self::ManagementRx {
             radio,
             metadata: received.metadata(),
-            frame: Extent::new(8 + received.offset(), received.bytes().len()),
+            frame: Extent::from_payload(8 + received.offset(), received.bytes()),
+            poll_tx_pipe,
+        }
+    }
+
+    const fn from_management_tx(completion: mgmt_tx::Completion, poll_tx_pipe: u8) -> Self {
+        Self::ManagementTx {
+            completion,
+            poll_tx_pipe,
+        }
+    }
+
+    const fn from_peer(receipt: peer::Receipt, poll_tx_pipe: Option<u8>) -> Self {
+        Self::Peer {
+            receipt,
+            poll_tx_pipe,
+        }
+    }
+
+    const fn from_vdev(receipt: vdev::Receipt, poll_tx_pipe: u8) -> Self {
+        Self::Vdev {
+            receipt,
             poll_tx_pipe,
         }
     }
@@ -340,8 +509,18 @@ impl Event {
         }
     }
 
-    const fn htc_payload_extent(payload: &[u8]) -> Extent {
-        Extent::new(8, payload.len())
+    // Native CE5 carries the HTT payload directly; the negotiated HTC
+    // service carries the same report behind its original 8-byte header.
+    const fn from_ppdu(
+        bytes: &[u8],
+        header: Result<crate::ppdu_telemetry::Header, crate::ppdu_telemetry::Error>,
+        poll_tx_pipe: Option<u8>,
+    ) -> Self {
+        Self::Ppdu {
+            payload: Extent::from_payload(if poll_tx_pipe.is_some() { 8 } else { 0 }, bytes),
+            header,
+            poll_tx_pipe,
+        }
     }
 
     const fn from_control(control: htc::Control<'_>) -> Self {
@@ -351,10 +530,7 @@ impl Event {
             htc::Control::Wakeup => Self::Control(Control::Wakeup),
             htc::Control::Unknown { id, body } => Self::Control(Control::Unknown {
                 id,
-                body: Extent {
-                    start: 12,
-                    len: body.len(),
-                },
+                body: Extent::from_payload(12, body),
             }),
             // Ready and Connect are handled by the transport itself.
             htc::Control::Ready(_) | htc::Control::Connect(_) => Self::Discard,
@@ -369,6 +545,108 @@ pub struct Received<T> {
     pub owner: T,
     /// Owned receive disposition or rejection reason.
     pub result: Result<Event, Error>,
+}
+
+/// Dispatch an already synchronized CE packet on the active runtime transport.
+///
+/// The caller serializes the original boot and peer owners until this returns.
+/// Credit trailers are applied once, and manual trigger correlation happens
+/// before any owned routing notice or CPU packet is delivered to consumers.
+#[must_use = "return the completed packet and dispatch its validated event outside the lock"]
+pub fn dispatch_runtime<T>(
+    transport: &mut Transport,
+    packet: CpuReceived<T>,
+    bytes: impl Fn(&T) -> &[u8],
+    mut peers: Option<&mut peer::Registry<'_>>,
+    clock: impl FnOnce() -> wireless_mac80211::telemetry::Stamp,
+) -> Received<T> {
+    let Dispatch { owner, result } =
+        packet.dispatch(transport, &bytes, Event::from_inbound, peers.as_deref_mut());
+    let result = result.map_err(Error::Completion).and_then(|event| {
+        correlate_ul_ofdma(transport, event, bytes(&owner), peers.as_deref(), clock)
+    });
+    Received { owner, result }
+}
+
+// Consume the manual trigger event exactly once under the original
+// serialized transport/peer owner. Only a small routing notice and
+// the validated original packet escape the lock, not a second large
+// decoded telemetry array or a later current-generation lookup.
+#[inline(never)]
+fn correlate_ul_ofdma(
+    transport: &mut Transport,
+    event: Event,
+    packet: &[u8],
+    peers: Option<&peer::Registry<'_>>,
+    clock: impl FnOnce() -> wireless_mac80211::telemetry::Stamp,
+) -> Result<Event, Error> {
+    use crate::{ul_ofdma, wmi};
+    let Event::Service {
+        endpoint,
+        service,
+        payload,
+        poll_tx_pipe,
+    } = event
+    else {
+        return Ok(event);
+    };
+    if !matches!(
+        service,
+        Service::WMI | Service::WMI_MAC1 | Service::WMI_MAC2
+    ) {
+        return Ok(event);
+    }
+    let bytes = payload
+        .bytes(packet)
+        .ok_or(Error::Completion(ce_owner::Error::Length))?;
+    let Some(header) = bytes.first_chunk::<4>() else {
+        return Ok(event);
+    };
+    if !ul_ofdma::is_command(wmi::Header::from_wire(*header).id) {
+        return Ok(event);
+    }
+    let Some(ticket) = transport.ul_ofdma_ticket() else {
+        return Ok(Event::UlOfdmaRejected {
+            reason: transport::Error::UlOfdma(ul_ofdma::Error::Identity),
+            poll_tx_pipe,
+        });
+    };
+    let Some(peers) = peers else {
+        return Ok(Event::UlOfdmaRejected {
+            reason: transport::Error::PeerRegistryRequired,
+            poll_tx_pipe,
+        });
+    };
+    let original = match transport.observe_ul_ofdma(
+        ticket,
+        clock(),
+        Inbound::Service {
+            endpoint,
+            service,
+            payload: bytes,
+            poll_tx_pipe,
+        },
+        peers,
+    ) {
+        Ok(original) => original,
+        Err(reason) => {
+            return Ok(Event::UlOfdmaRejected {
+                reason,
+                poll_tx_pipe,
+            });
+        }
+    };
+    let latency_ns = match original {
+        ul_ofdma::Event::Feedback(observation) => observation.latency_ns,
+        ul_ofdma::Event::Rx(observation) => observation.latency_ns,
+    };
+    Ok(Event::UlOfdma {
+        vif: ticket.vif(),
+        generation: ticket.generation(),
+        latency_ns,
+        payload,
+        poll_tx_pipe,
+    })
 }
 
 /// Single-device ingress authority from early ready through runtime closure.
@@ -403,8 +681,9 @@ impl<S: core::ops::DerefMut<Target = TransportSlot>> Ingress<S> {
     pub fn receive<T>(
         &mut self,
         packet: CpuReceived<T>,
-        bytes: impl FnOnce(&T) -> &[u8],
+        bytes: impl Fn(&T) -> &[u8],
         peers: Option<&mut peer::Registry<'_>>,
+        clock: impl FnOnce() -> wireless_mac80211::telemetry::Stamp,
     ) -> Received<T> {
         let identity = packet.identity();
         if self.closed || identity.boot != self.boot {
@@ -418,15 +697,11 @@ impl<S: core::ops::DerefMut<Target = TransportSlot>> Ingress<S> {
             };
         }
         if let Some(transport) = self.transport.get_mut() {
-            let Dispatch { owner, result } =
-                packet.dispatch(transport, bytes, Event::from_inbound, peers);
+            let received = dispatch_runtime(transport, packet, bytes, peers, clock);
             if transport.control_phase() == ControlPhase::Faulted {
                 self.closed = true;
             }
-            return Received {
-                owner,
-                result: result.map_err(Error::Completion),
-            };
+            return received;
         }
         self.early(identity, packet, bytes)
     }
@@ -616,6 +891,25 @@ impl<S: core::ops::DerefMut<Target = TransportSlot>> Ingress<S> {
     ) -> Result<Option<wmi_key::Receipt>, RetirementError> {
         match self.transport.get_mut() {
             Some(transport) => transport.cancel(reservation, peers),
+            None => Err(RetirementError {
+                reason: transport::Error::ControlState,
+                reservation,
+            }),
+        }
+    }
+
+    /// Cancel an unpublished broadcast TTLM credit token, including after
+    /// admission closure, while retaining the original AP transaction owner.
+    ///
+    /// # Errors
+    /// Returns the original reservation for missing or mismatched transport.
+    pub fn cancel_broadcast_ttlm(
+        &mut self,
+        slot: &mut crate::broadcast_ttlm::Slot,
+        reservation: Reservation,
+    ) -> Result<(), RetirementError> {
+        match self.transport.get_mut() {
+            Some(transport) => transport.cancel_broadcast_ttlm(slot, reservation),
             None => Err(RetirementError {
                 reason: transport::Error::ControlState,
                 reservation,

@@ -9,6 +9,9 @@
 //! docs/qualification/features/219-mt7925-selector.md and
 //! docs/qualification/features/219-mt7925-tmr-route.md for provenance.
 
+pub mod admission;
+pub mod correction;
+pub mod engine;
 pub mod fine;
 
 use self::fine::FineEstimate;
@@ -670,7 +673,9 @@ impl Snapshot {
             Class::PacketCounter { radio, .. } => {
                 radio.device == scope.device && radio.radio == scope.radio
             }
-            Class::WlanGlobal(device) => device == scope.device,
+            Class::WlanGlobal(device) | Class::DeviceCounter { device, .. } => {
+                device == scope.device
+            }
             _ => false,
         };
         if self.peer.address != evidence.peer
@@ -765,11 +770,7 @@ impl TimingInput {
     /// The selector alone cannot identify a session, peer, retry or epoch.
     #[must_use = "correlate with independently retained frame and session identity"]
     pub const fn rx_vector_candidate(self) -> Option<core::num::NonZeroU8> {
-        match self.selector {
-            0 => None,
-            255 => Some(core::num::NonZeroU8::MIN),
-            selector => core::num::NonZeroU8::new(selector + 1),
-        }
+        admission::vector_for_selector(self.selector)
     }
 
     /// Recovered first-lane computation before optional calibration-table

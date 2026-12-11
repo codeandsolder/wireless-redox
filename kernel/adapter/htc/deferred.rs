@@ -39,6 +39,11 @@ fn poll(event: Event) -> Option<u8> {
         | Event::ManagementRx { poll_tx_pipe, .. }
         | Event::ManagementTx { poll_tx_pipe, .. }
         | Event::Twt { poll_tx_pipe, .. }
+        | Event::PeerLinkObservation { poll_tx_pipe, .. }
+        | Event::BroadcastTtlm { poll_tx_pipe, .. }
+        | Event::ClockSnapshot { poll_tx_pipe, .. }
+        | Event::UlOfdma { poll_tx_pipe, .. }
+        | Event::UlOfdmaRejected { poll_tx_pipe, .. }
         | Event::Echo { poll_tx_pipe, .. }
         | Event::CalibrationVersion { poll_tx_pipe }
         | Event::BeaconStatus { poll_tx_pipe, .. }
@@ -46,7 +51,9 @@ fn poll(event: Event) -> Option<u8> {
         | Event::Scan { poll_tx_pipe, .. }
         | Event::Vdev { poll_tx_pipe, .. }
         | Event::Regulatory { poll_tx_pipe, .. } => Some(poll_tx_pipe),
-        Event::Peer { poll_tx_pipe, .. } => poll_tx_pipe,
+        Event::Peer { poll_tx_pipe, .. }
+        | Event::MloOffset { poll_tx_pipe, .. }
+        | Event::Ppdu { poll_tx_pipe, .. } => poll_tx_pipe,
         _ => None,
     }
 }
@@ -87,7 +94,7 @@ impl<P: Protocol> Controller<P> {
             // fenced recovery, including uncertain detector exposure.
             let mut observed_poll = None;
             let make = |packet| {
-                let received = ingress.receive(packet, CpuPacket::bytes, peers);
+                let received = ingress.receive(packet, CpuPacket::bytes, peers, Self::ul_stamp);
                 let terminal = ingress.is_closed();
                 let (management, reason) = match received.result {
                     Ok(event) => {
@@ -167,7 +174,12 @@ impl<P: Protocol> Controller<P> {
                 // Ingress has already committed credit/control state.
                 // Wake the paired process owner outside all ingress locks.
                 self.kick_recovery();
-                if let Some(retired) = management {
+                if let Event::UlOfdmaRejected { reason, .. } = event {
+                    drop(received.owner);
+                    self.shared
+                        .protocol
+                        .rejected(self.shared.boot, htc_ingress::Error::Transport(reason));
+                } else if let Some(retired) = management {
                     drop(received.owner);
                     self.deliver_management(retired);
                 } else if matches!(event, Event::Echo { .. } | Event::CalibrationVersion { .. }) {

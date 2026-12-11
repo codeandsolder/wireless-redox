@@ -11,7 +11,7 @@
 pub(crate) mod calibration_cache;
 
 use core::{
-    num::NonZeroU16,
+    num::{NonZeroU16, NonZeroU64},
     sync::atomic::{AtomicBool, Ordering},
 };
 use kernel::{
@@ -29,7 +29,7 @@ use wireless_ath12k::{
     htt, key_program, mgmt_tx, peer, qmi_session, regulatory, regulatory_policy, ring_io, scan,
     transport::{self, BootIdentity, ControlTicket, Reservation, RetirementError, VifTarget},
     twt_dialog::owner as twt_owner,
-    vdev, wmi_echo, wmi_key, wmi_regulatory, wmi_vdev,
+    ul_ofdma, vdev, wmi_echo, wmi_key, wmi_regulatory, wmi_vdev,
 };
 
 use super::{
@@ -38,11 +38,17 @@ use super::{
     streaming::{self, CpuPacket, DeviceRef},
 };
 
+#[path = "ath12k_production/clock_telemetry.rs"]
+pub(crate) mod clock_telemetry;
 #[path = "management.rs"]
 pub(crate) mod management;
 
+#[path = "htc_broadcast_ttlm.rs"]
+pub(crate) mod broadcast_mapping;
 #[path = "htc/deferred.rs"]
 mod deferred;
+#[path = "htc/peer_link_priority.rs"]
+pub(crate) mod peer_link_priority;
 
 /// The protocol dispatcher owns WMI/HTT state and any asynchronous recovery
 /// work. It must not synchronously join CE work or destroy the HIF from a
@@ -137,6 +143,7 @@ pub(crate) enum Ticket {
     Startup(ControlTicket),
     Echo(wmi_echo::Ticket),
     Monitor(ControlTicket),
+    Ppdu(ControlTicket),
     Regulatory(ControlTicket),
     Recovery(ControlTicket),
     ScanStart(scan::Identity),
@@ -144,8 +151,12 @@ pub(crate) enum Ticket {
     Key(wmi_key::Ticket),
     Vdev(vdev::Ticket),
     Peer(peer::Ticket),
+    PpeRoute(ControlTicket),
+    PeerLinkPriority(ControlTicket),
+    UlOfdma(ul_ofdma::Ticket),
     TwtRadio(ControlTicket),
     TwtDialog(ControlTicket),
+    Smps(ControlTicket),
 }
 
 /// A unique mapped but unpublished HTC packet, with the original credit
@@ -699,13 +710,61 @@ impl<P: Protocol> Controller<P> {
         Ok((pipe, prepare(transport)?))
     }
 
-    fn prepare_htt_publication(
+    /// Map an explicit PPDU subscription update. Publication records only
+    /// the original request, not a firmware response or TX owner.
+    pub(crate) fn prepare_ppdu_stats(
+        &self,
+        radio: transport::Radio,
+        tags: u16,
+    ) -> core::result::Result<Option<Pending>, PrepareError> {
+        self.prepare_htt_publication(Ticket::Ppdu, |transport| {
+            transport.prepare_ppdu_stats(radio, tags)
+        })
+    }
+
+    /// Observe the original committed report subscription under the same
+    /// transport admission used for publication.
+    pub(crate) fn ppdu_subscription(&self) -> Option<transport::PpduSubscription> {
+        let mut ingress = self.shared.ingress.lock();
+        self.admission().ok()?;
+        ingress.transport_mut().ok()?.ppdu_subscription()
+    }
+
+    /// Inspect one WBE report user through the actual group and transport
+    /// owners. Parse the wire outside IRQ-save locks, then copy current
+    /// mapping evidence under the existing group-before-ingress order.
+    /// Call only for an explicitly selected qualified WBE producer.
+    pub(crate) fn inspect_wbe_ppdu_user(
+        &self,
+        boot: BootIdentity,
+        payload: &[u8],
+        user: wireless_ath12k::ppdu_telemetry::PeerTid,
+    ) -> core::result::Result<
+        Option<wireless_ath12k::ppdu_telemetry::local::CurrentUser>,
+        wireless_ath12k::ppdu_telemetry::local::Error,
+    > {
+        use wireless_ath12k::ppdu_telemetry::{Profile, Report, local::Error};
+        let report = Report::parse(Profile::Wave7Wbe, payload)?;
+        self.shared.peers.with_peers(|peers| {
+            let peers = peers.ok_or(Error::Unavailable)?;
+            let mut ingress = self.shared.ingress.lock();
+            self.admission().map_err(|_| Error::Unavailable)?;
+            ingress
+                .transport_mut()
+                .map_err(|_| Error::Unavailable)?
+                .inspect_wbe_ppdu_user(boot, report, user, peers)
+        })
+    }
+
+    fn prepare_htt_publication<const N: usize>(
         &self,
         identify: fn(ControlTicket) -> Ticket,
         prepare: impl FnOnce(
             &mut transport::Transport,
-        )
-            -> core::result::Result<Option<transport::LmacFrame>, transport::Error>,
+        ) -> core::result::Result<
+            Option<transport::CommandFrame<N>>,
+            transport::Error,
+        >,
     ) -> core::result::Result<Option<Pending>, PrepareError> {
         let (pipe, frame) = self.reserve_htt(prepare)?;
         let Some(frame) = frame else {
@@ -1033,6 +1092,112 @@ impl<P: Protocol> Controller<P> {
                         transport,
                         core::slice::from_mut(&mut pending.send),
                         Some(peers),
+                    )
+                    .map(|count| count != 0)
+                    .map_err(PublishError::Ring)
+                })
+                .map_err(|error| PublishError::Ingress(htc_ingress::Error::Transport(error)))?
+        })
+    }
+
+    /// Map the exact armed firmware-policy command. The caller retains
+    /// the original controller ticket and RF reservation through cancel,
+    /// scoped publication and subsequent physical reconciliation.
+    pub(crate) fn prepare_smps_policy(
+        &self,
+        command: wireless_ath12k::smps_control::Command,
+    ) -> core::result::Result<Pending, PrepareError> {
+        let (pipe, frame) = {
+            let mut ingress = self.shared.ingress.lock();
+            self.admission()?;
+            let transport = ingress.transport_mut()?;
+            let ready = transport
+                .radio_ready()
+                .ok_or(transport::Error::RadioNotReady)?;
+            let pipe = transport
+                .binding(ready.plan().endpoint())
+                .ok_or(transport::Error::UnboundEndpoint)?
+                .tx_pipe;
+            (pipe, transport.prepare_smps_policy(command)?)
+        };
+        self.map_smps(pipe, frame)
+    }
+
+    /// Map a live shared peer restriction without inferring an association
+    /// from a recycled firmware VDEV or peer identifier.
+    pub(crate) fn prepare_smps_peer(
+        &self,
+        projection: &wireless_ath12k::smps_control::PeerProjection,
+        authority: &wireless_mac80211::smps::Authority,
+        context: wireless_mac80211::smps::Context,
+        local_tx_nss: wireless_mac80211::smps::Streams,
+    ) -> core::result::Result<Pending, PrepareError> {
+        let (pipe, frame) = self.shared.peers.with_peers(|peers| {
+            let peers = peers.ok_or(transport::Error::PeerRegistryRequired)?;
+            let mut ingress = self.shared.ingress.lock();
+            self.admission()?;
+            let transport = ingress.transport_mut()?;
+            let ready = transport
+                .radio_ready()
+                .ok_or(transport::Error::RadioNotReady)?;
+            let pipe = transport
+                .binding(ready.plan().endpoint())
+                .ok_or(transport::Error::UnboundEndpoint)?
+                .tx_pipe;
+            Ok::<_, PrepareError>((
+                pipe,
+                transport.prepare_smps_peer(projection, peers, authority, context, local_tx_nss)?,
+            ))
+        })?;
+        self.map_smps(pipe, frame)
+    }
+
+    fn map_smps<const N: usize>(
+        &self,
+        pipe: u8,
+        frame: transport::CommandFrame<N>,
+    ) -> core::result::Result<Pending, PrepareError> {
+        let ticket = frame.ticket();
+        let mapped = self.map(frame.bytes());
+        self.finish_mapping(
+            pipe,
+            Some(Ticket::Smps(ticket)),
+            frame.into_reservation(),
+            mapped,
+        )
+    }
+
+    /// Revalidate the original upper owner under group-peer and transport
+    /// serialization and publish through the actual HIF CE ring. Ring-full
+    /// and mapping/descriptor failures never acknowledge a policy.
+    pub(crate) fn publish_smps(
+        &self,
+        hif: &Hif<Self>,
+        pending: &mut Pending,
+        authorization: wireless_ath12k::smps_control::Authorization<'_>,
+    ) -> core::result::Result<bool, PublishError> {
+        if pending.identity.boot != self.shared.boot {
+            return Err(PublishError::WrongBoot);
+        }
+        if pending.send.is_none() {
+            return Err(PublishError::AlreadyPublished);
+        }
+        let Some(Ticket::Smps(ticket)) = pending.ticket else {
+            return Err(PublishError::Ingress(htc_ingress::Error::Transport(
+                transport::Error::InvalidReservation,
+            )));
+        };
+        self.shared.peers.with_peers(|peers| {
+            let mut ingress = self.shared.ingress.lock();
+            self.admission().map_err(PublishError::Ingress)?;
+            let transport = ingress.transport_mut().map_err(PublishError::Ingress)?;
+            transport
+                .publish_smps(ticket, authorization, peers, |transport, peers| {
+                    hif.submit(
+                        pending.identity,
+                        transport,
+                        core::slice::from_mut(&mut pending.send),
+                        peers,
                     )
                     .map(|count| count != 0)
                     .map_err(PublishError::Ring)
@@ -1570,6 +1735,31 @@ impl<P: Protocol> Controller<P> {
         result
     }
 
+    /// Map the diagnostic snapshot request through the original WMI owner.
+    /// The reservation revalidates the live VDEV and advertised service at
+    /// CE publication. There is deliberately no response ticket or timeout:
+    /// the firmware event is an independent observation, not an ACK.
+    pub(crate) fn prepare_clock_snapshot(
+        &self,
+        target: VifTarget,
+    ) -> core::result::Result<Pending, PrepareError> {
+        let (pipe, frame) = {
+            let mut ingress = self.shared.ingress.lock();
+            self.admission()?;
+            let transport = ingress.transport_mut()?;
+            let ready = transport
+                .radio_ready()
+                .ok_or(transport::Error::RadioNotReady)?;
+            let pipe = transport
+                .binding(ready.plan().endpoint())
+                .ok_or(transport::Error::UnboundEndpoint)?
+                .tx_pipe;
+            (pipe, transport.prepare_clock_snapshot(target)?)
+        };
+        let mapped = self.map(frame.bytes());
+        self.finish_mapping(pipe, None, frame.into_reservation(), mapped)
+    }
+
     /// Map a variable-length firmware beacon template outside ingress locking.
     /// The normal VDEV lane prevents AP UP or replacement from overtaking it.
     pub(crate) fn prepare_beacon(
@@ -1697,6 +1887,211 @@ impl<P: Protocol> Controller<P> {
         let reservation = frame.into_reservation();
         let mapped = self.map_parts(&reservation.header().to_wire(), &scratch[..bytes]);
         self.finish_mapping(pipe, Some(Ticket::Peer(ticket)), reservation, mapped)
+    }
+
+    /// Map the original typed PPE route command under group/transport
+    /// ownership. The original upper route exclusion remains held by
+    /// the caller; mapping alone neither enables nor fences the route.
+    #[inline(never)]
+    pub(crate) fn prepare_ppe_route(
+        &self,
+        port: wireless_ath12k::ppe_direct_switch::peer_route::RoutePort<'_>,
+        link: peer::LinkId,
+        parameters: wireless_ath12k::ppe_direct_switch::peer_route::RouteParameters,
+    ) -> core::result::Result<Pending, PrepareError> {
+        let (pipe, frame) = self.shared.peers.with_peers(|peers| {
+            let peers = peers.ok_or(transport::Error::PeerRegistryRequired)?;
+            let mut ingress = self.shared.ingress.lock();
+            self.admission()?;
+            let transport = ingress.transport_mut()?;
+            let ready = transport
+                .radio_ready()
+                .ok_or(transport::Error::RadioNotReady)?;
+            let pipe = transport
+                .binding(ready.plan().endpoint())
+                .ok_or(transport::Error::UnboundEndpoint)?
+                .tx_pipe;
+            Ok::<_, PrepareError>((
+                pipe,
+                transport.prepare_ppe_route(port, peers, link, parameters)?,
+            ))
+        })?;
+        let ticket = frame.ticket();
+        let mapped = self.map(frame.bytes());
+        self.finish_mapping(
+            pipe,
+            Some(Ticket::PpeRoute(ticket)),
+            frame.into_reservation(),
+            mapped,
+        )
+    }
+
+    /// Keep the original route permit and upper exclusion through the
+    /// exact CE commit. Successful publication is only firmware enqueue.
+    #[inline(never)]
+    pub(crate) fn publish_ppe_route(
+        &self,
+        hif: &Hif<Self>,
+        pending: &mut Pending,
+        port: wireless_ath12k::ppe_direct_switch::peer_route::RoutePort<'_>,
+    ) -> core::result::Result<bool, PublishError> {
+        if pending.identity.boot != self.shared.boot {
+            return Err(PublishError::WrongBoot);
+        }
+        if pending.send.is_none() {
+            return Err(PublishError::AlreadyPublished);
+        }
+        let Some(Ticket::PpeRoute(ticket)) = pending.ticket else {
+            return Err(PublishError::Ingress(htc_ingress::Error::Transport(
+                transport::Error::InvalidReservation,
+            )));
+        };
+        self.shared.peers.with_peers(|peers| {
+            let peers = peers.ok_or(PublishError::Ingress(htc_ingress::Error::Transport(
+                transport::Error::PeerRegistryRequired,
+            )))?;
+            let mut ingress = self.shared.ingress.lock();
+            self.admission().map_err(PublishError::Ingress)?;
+            let transport = ingress.transport_mut().map_err(PublishError::Ingress)?;
+            transport
+                .publish_ppe_route(port, peers, ticket, |transport, peers| {
+                    hif.submit(
+                        pending.identity,
+                        transport,
+                        core::slice::from_mut(&mut pending.send),
+                        Some(peers),
+                    )
+                    .map(|count| count != 0)
+                    .map_err(PublishError::Ring)
+                })
+                .map_err(|error| PublishError::Ingress(htc_ingress::Error::Transport(error)))?
+        })
+    }
+
+    /// Map the original experimental manual trigger outside the peer and
+    /// ingress locks. Only the dedicated publish method may consume it.
+    #[inline(never)]
+    pub(crate) fn prepare_ul_ofdma(
+        &self,
+        request: ul_ofdma::Request<'_>,
+    ) -> core::result::Result<Pending, PrepareError> {
+        let (pipe, frame) = self.shared.peers.with_peers(|peers| {
+            let mut ingress = self.shared.ingress.lock();
+            self.admission()?;
+            let transport = ingress.transport_mut()?;
+            let ready = transport
+                .radio_ready()
+                .ok_or(transport::Error::RadioNotReady)?;
+            let pipe = transport
+                .binding(ready.plan().endpoint())
+                .ok_or(transport::Error::UnboundEndpoint)?
+                .tx_pipe;
+            let peers = peers.ok_or(transport::Error::PeerRegistryRequired)?;
+            Ok::<_, PrepareError>((pipe, transport.prepare_ul_ofdma(request, peers)?))
+        })?;
+        let ticket = frame.ticket();
+        let mapped = self.map(frame.bytes());
+        self.finish_mapping(
+            pipe,
+            Some(Ticket::UlOfdma(ticket)),
+            frame.into_reservation(),
+            mapped,
+        )
+    }
+
+    // The host monotonic clock is used for both CE publication and original
+    // receive observation. It is not a hardware PPDU or firmware clock.
+    fn ul_stamp() -> wireless_mac80211::telemetry::Stamp {
+        use kernel::time::{ClockSource, Monotonic};
+        use wireless_mac80211::telemetry::{Clock, Stamp};
+        Stamp {
+            clock: Clock {
+                domain: NonZeroU64::MIN,
+                hz: NonZeroU64::MIN.saturating_add(999_999_999),
+            },
+            ticks: u64::try_from(Monotonic::ktime_get()).unwrap_or_default(),
+        }
+    }
+
+    /// The original experimental scheduler must retain its live RF/queue
+    /// owner across this call. Recheck all current admission at the actual
+    /// CE doorbell; a full ring or write failure retains the mapped command.
+    #[inline(never)]
+    pub(crate) fn publish_ul_ofdma(
+        &self,
+        hif: &Hif<Self>,
+        pending: &mut Pending,
+        request: ul_ofdma::Request<'_>,
+    ) -> core::result::Result<bool, PublishError> {
+        if pending.identity.boot != self.shared.boot {
+            return Err(PublishError::WrongBoot);
+        }
+        if pending.send.is_none() {
+            return Err(PublishError::AlreadyPublished);
+        }
+        if !matches!(pending.ticket, Some(Ticket::UlOfdma(_))) {
+            return Err(PublishError::Ingress(htc_ingress::Error::Transport(
+                transport::Error::InvalidReservation,
+            )));
+        }
+        self.shared.peers.with_peers(|peers| {
+            let mut ingress = self.shared.ingress.lock();
+            self.admission().map_err(PublishError::Ingress)?;
+            let transport = ingress.transport_mut().map_err(PublishError::Ingress)?;
+            let peers = peers.ok_or(PublishError::Ingress(htc_ingress::Error::Transport(
+                transport::Error::PeerRegistryRequired,
+            )))?;
+            hif.submit_ul_ofdma(
+                pending.identity,
+                transport,
+                &mut pending.send,
+                peers,
+                request,
+                &mut Self::ul_stamp,
+            )
+            .map(|count| count != 0)
+            .map_err(PublishError::Ring)
+        })
+    }
+
+    /// Expire or drain the retained original command. These are not physical
+    /// producer fences and do not release its transaction slot.
+    pub(crate) fn expire_ul_ofdma(
+        &self,
+        ticket: ul_ofdma::Ticket,
+    ) -> core::result::Result<bool, htc_ingress::Error> {
+        self.shared
+            .ingress
+            .lock()
+            .transport_mut()?
+            .expire_ul_ofdma(ticket, Self::ul_stamp())
+            .map_err(htc_ingress::Error::Transport)
+    }
+
+    pub(crate) fn drain_ul_ofdma(
+        &self,
+        ticket: ul_ofdma::Ticket,
+    ) -> core::result::Result<(), htc_ingress::Error> {
+        self.shared
+            .ingress
+            .lock()
+            .transport_mut()?
+            .drain_ul_ofdma(ticket)
+            .map_err(htc_ingress::Error::Transport)
+    }
+
+    /// Only call after the original physical producer and ordered ingress
+    /// have actually fenced. No firmware ACK or CE completion substitutes.
+    pub(crate) fn retire_ul_ofdma_fenced(
+        &self,
+        ticket: ul_ofdma::Ticket,
+    ) -> core::result::Result<(), htc_ingress::Error> {
+        self.shared
+            .ingress
+            .lock()
+            .transport_mut()?
+            .retire_ul_ofdma_fenced(ticket)
+            .map_err(htc_ingress::Error::Transport)
     }
 
     /// Reserve service credits and map the full encoded HTC frame outside

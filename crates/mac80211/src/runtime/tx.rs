@@ -14,6 +14,8 @@ pub mod ap;
 pub mod ba;
 pub mod group;
 pub mod key;
+mod peer_pause;
+pub use peer_pause::DrainedPeer;
 pub mod queues;
 pub use crate::tx_scheduler::{SequenceAssignment, SequenceRange, SequenceSource};
 use key::KeyAuthority;

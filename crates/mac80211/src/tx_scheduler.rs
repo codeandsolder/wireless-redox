@@ -12,12 +12,14 @@
 //! See Linux backports 7.2 net/mac80211/tx.c and `sta_info.c` for the
 //! scheduling and accounting policy; no Linux object layouts are required.
 
+mod peer_pause;
 mod policy;
 mod sequence;
 mod storage;
 
 mod classify;
 pub use classify::{PriorityInput, QosMap};
+pub use peer_pause::PeerPause;
 pub use policy::{Ac, Limits, Policy, Priority, Wmm, effective_deficit, estimate_us};
 pub use sequence::{SequenceAssignment, SequenceEvidence, SequenceRange, SequenceSource};
 pub use storage::{
@@ -392,7 +394,7 @@ where
             return Err(Error::Invalid);
         }
         let owner = self.owner_index(key.owner)?;
-        if self.owners[owner].closing {
+        if self.owners[owner].closing || self.owners[owner].pause.is_some() {
             return Err(Error::Stopped);
         }
         if self.queues.iter().any(|slot| slot.key == Some(key)) {
@@ -449,7 +451,7 @@ where
         let owner = self.owner_index(domain.owner)?;
         let slot = &self.owners[owner];
         let peer = slot.peer.ok_or(Error::Invalid)?.lifetime;
-        if slot.closing || self.queues[index].closing {
+        if slot.closing || slot.pause.is_some() || self.queues[index].closing {
             return Err(Error::Stopped);
         }
         if slot.ba[usize::from(domain.tid.get())].is_some() {
@@ -506,7 +508,7 @@ where
     ) -> Result<(&mut BaState, &mut tx_ba::DialogTokens), Error> {
         let owner = self.owner_index(domain.owner)?;
         let slot = &mut self.owners[owner];
-        if slot.closing {
+        if slot.closing || slot.pause.is_some() {
             return Err(Error::Stopped);
         }
         let ba = slot
@@ -696,6 +698,7 @@ where
             || queue.selected
             || queue.closing
             || queue.stops != 0
+            || self.owners[owner].pause.is_some()
             || self.active[ac.index()].stops & StopReason::Flush as u8 != 0
         {
             return Ok(());
@@ -714,11 +717,21 @@ where
 
     fn stop_mask(&self, index: usize) -> u8 {
         let queue = &self.queues[index];
-        queue.stops | queue.ac.map_or(0, |ac| self.active[ac.index()].stops)
+        queue.stops
+            | queue.ac.map_or(0, |ac| self.active[ac.index()].stops)
+            | if queue
+                .key
+                .is_some_and(|key| self.owners[key.owner.0.index].pause.is_some())
+            {
+                peer_pause::PAUSED
+            } else {
+                0
+            }
     }
 
     fn admission_closed(&self, index: usize) -> bool {
-        self.queues[index].closing || self.stop_mask(index) & StopReason::Flush as u8 != 0
+        self.queues[index].closing
+            || self.stop_mask(index) & (StopReason::Flush as u8 | peer_pause::PAUSED) != 0
     }
 
     /// Enqueue an original packet. No allocation on the hot path.
@@ -1122,7 +1135,7 @@ where
         let index = self.queue_index(id)?;
         let (owner, ac) = self.domain(index)?;
         let queue = &self.queues[index];
-        if queue.closing || queue.stops != 0 || self.active[ac.index()].stops != 0 {
+        if queue.closing || self.stop_mask(index) != 0 {
             return Err(Error::Stopped);
         }
         if !queue.selected {
@@ -1198,9 +1211,8 @@ where
 
     fn check_flight_gate(&self, flight: Flight) -> Result<QueueKey, Error> {
         let index = self.queue_index(flight.queue)?;
-        let (_, ac) = self.domain(index)?;
         let queue = &self.queues[index];
-        if queue.closing || queue.stops != 0 || self.active[ac.index()].stops != 0 {
+        if queue.closing || self.stop_mask(index) != 0 {
             return Err(Error::Stopped);
         }
         queue.key.ok_or(Error::Stale)

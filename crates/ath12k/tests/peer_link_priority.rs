@@ -3,7 +3,7 @@ use core::num::{NonZeroU16, NonZeroU64};
 use wireless_ath12k::{
     htt::PeerMap,
     peer::{Generations, LinkSlot, LinkSpec, MLD_COUNT, Mode, Registry, StationSlot},
-    peer_link_priority::{Binding, Error, MAX_BYTES, Maps, Request, encode},
+    peer_link_priority::{Binding, Control, Error, MAX_BYTES, Maps, Request, encode},
     platform_lifecycle::MAX_DEVICES,
     transport::{BootIdentity, Radio, VifTarget},
     wmi_peer::Kind,
@@ -125,8 +125,10 @@ const fn request(order: &[Binding; 2]) -> Request<'_> {
         target: order[1].route.link,
         order,
         direction: Direction::Downlink,
-        tuple: Some(1 << 1),
-        preferred_timeout_ms: Some([0, 15, 65_535, 25]),
+        control: Control::Configure {
+            tuple: Some(1 << 1),
+            preferred_timeout_ms: Some([0, 15, 65_535, 25]),
+        },
         maps: Maps::Keep,
     }
 }
@@ -170,14 +172,16 @@ fn priority_wire_uses_list_positions_not_hardware_or_ieee_bitmap() -> Result<(),
             65_535,
             25,
         ]);
-        assert_eq!(encoded.bytes, 92);
-        assert_eq!(encoded.target, order[1].route);
-        assert_eq!(encoded.revision, authority.revision());
+        assert_eq!(encoded.bytes(), 92);
+        assert_eq!(encoded.target(), order[1].route);
+        assert_eq!(encoded.revision(), authority.revision());
         assert_eq!(&out[..92], expected);
         assert!(out[92..].iter().all(|byte| *byte == 0xaa));
         let disabled = Request {
-            tuple: None,
-            preferred_timeout_ms: None,
+            control: Control::Configure {
+                tuple: None,
+                preferred_timeout_ms: None,
+            },
             ..request(&order)
         };
         check(encode(
@@ -199,12 +203,15 @@ fn shared_directional_maps_translate_ieee_to_hardware_and_preserve_residency() -
     fixture(|registry, authority, order, beacon| {
         let mut out = [0; MAX_BYTES];
         let req = Request {
-            tuple: None,
+            control: Control::Configure {
+                tuple: None,
+                preferred_timeout_ms: Some([0, 15, 65_535, 25]),
+            },
             maps: Maps::StaticCurrent,
             ..request(&order)
         };
         let encoded = check(encode(req, registry, authority, &[], MAX_BYTES, &mut out))?;
-        assert_eq!(encoded.bytes, 156);
+        assert_eq!(encoded.bytes(), 156);
         assert_eq!(&out[28..32], &bytes(&[0x0012_0040]));
         let expected: Vec<u32> = (0..8).flat_map(|tid| [0x043b_0004, 0x2440 + tid]).collect();
         assert_eq!(&out[32..96], bytes(&expected));
@@ -221,7 +228,7 @@ fn shared_directional_maps_translate_ieee_to_hardware_and_preserve_residency() -
         ))?;
         check(authority.advertise(beacon, &[element]))?;
         let encoded = check(encode(req, registry, authority, &[], MAX_BYTES, &mut out))?;
-        assert_eq!(encoded.bytes, MAX_BYTES);
+        assert_eq!(encoded.bytes(), MAX_BYTES);
         assert_eq!(&out[28..32], &bytes(&[0x0012_0080]));
         let expected: Vec<u32> = (0..8)
             .flat_map(|tid| [0x043b_0004, 0x2000 + tid])
@@ -317,7 +324,10 @@ fn rejection_is_atomic_and_checks_identity_and_all_tid_eligibility() -> Result<(
             assert_eq!(
                 encode(
                     Request {
-                        tuple: Some(mask),
+                        control: Control::Configure {
+                            tuple: Some(mask),
+                            preferred_timeout_ms: Some([0, 15, 65_535, 25]),
+                        },
                         ..req
                     },
                     registry,
@@ -370,6 +380,136 @@ fn scheduled_maps_cannot_be_replaced_or_stranded_by_static_tuple() -> Result<(),
             );
         }
         assert_eq!(out, [0xaa; MAX_BYTES]);
+        Ok(())
+    })
+}
+
+#[test]
+fn mapping_and_original_peer_lifecycle_are_revalidated_at_publication() -> Result<(), String> {
+    fixture(|registry, authority, order, _| {
+        let mut out = [0; MAX_BYTES];
+        let req = request(&order);
+        let prepared = check(encode(req, registry, authority, &[], MAX_BYTES, &mut out))?;
+        check(prepared.revalidate(registry, authority))?;
+        check(authority.set_disabled(9, order[0].shared.lifetime, true))?;
+        assert_eq!(
+            prepared.revalidate(registry, authority),
+            Err(Error::Identity)
+        );
+        check(authority.set_disabled(9, order[0].shared.lifetime, false))?;
+        let prepared = check(encode(req, registry, authority, &[], MAX_BYTES, &mut out))?;
+        check(registry.begin_delete(order[0].route.link))?;
+        assert!(prepared.revalidate(registry, authority).is_err());
+        Ok(())
+    })
+}
+
+#[test]
+fn shared_identity_must_name_the_original_station_not_just_the_link_numbers() -> Result<(), String>
+{
+    fixture(|registry, authority, mut order, _| {
+        let other = Address::new([2, 0, 0, 0, 0, 99]).ok_or("remote address")?;
+        for binding in &mut order {
+            binding.shared.mld.remote = other;
+        }
+        let mut out = [0xaa; MAX_BYTES];
+        assert_eq!(
+            encode(
+                request(&order),
+                registry,
+                authority,
+                &[],
+                MAX_BYTES,
+                &mut out
+            ),
+            Err(Error::Identity)
+        );
+        assert_eq!(out, [0xaa; MAX_BYTES]);
+        Ok(())
+    })
+}
+
+#[test]
+fn mapping_only_preserves_optional_link_control_and_rejects_no_operation() -> Result<(), String> {
+    fixture(|registry, authority, order, beacon| {
+        let req = Request {
+            control: Control::Keep,
+            maps: Maps::StaticCurrent,
+            ..request(&order)
+        };
+        let mut out = [0xaa; MAX_BYTES];
+        let encoded = check(encode(req, registry, authority, &[], MAX_BYTES, &mut out))?;
+        assert_eq!(encoded.bytes(), 104);
+        assert_eq!(&out[28..32], &bytes(&[0x0012_0040]));
+        assert_eq!(&out[96..104], &bytes(&[0x0012_0000, 0x0012_0000]));
+        assert!(out[104..].iter().all(|byte| *byte == 0xaa));
+        let element = check(Element::new(
+            Direction::Downlink,
+            Mapping::Explicit([NonZeroU16::new(1 << 9); TIDS]),
+            Width::Two,
+            None,
+            None,
+        ))?;
+        check(authority.advertise(beacon, &[element]))?;
+        let encoded = check(encode(req, registry, authority, &[], MAX_BYTES, &mut out))?;
+        assert_eq!(encoded.bytes(), 168);
+        assert_eq!(&out[160..168], &bytes(&[0x0012_0000, 0x0012_0000]));
+        assert_eq!(
+            encode(
+                Request {
+                    maps: Maps::Keep,
+                    ..req
+                },
+                registry,
+                authority,
+                &[],
+                MAX_BYTES,
+                &mut out
+            ),
+            Err(Error::Policy)
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn unsettled_negotiation_cannot_become_a_permanent_firmware_map() -> Result<(), String> {
+    use wireless_mac80211::tid_link::Outcome;
+    fixture(|registry, authority, order, _| {
+        let element = check(Element::new(
+            Direction::Both,
+            Mapping::Explicit([NonZeroU16::new(1 << 1); TIDS]),
+            Width::Two,
+            None,
+            None,
+        ))?;
+        let negotiation = check(authority.negotiate(1, &[element]))?;
+        let req = Request {
+            control: Control::Keep,
+            maps: Maps::StaticCurrent,
+            ..request(&order)
+        };
+        let mut out = [0xaa; MAX_BYTES];
+        for outcome in [Outcome::Unknown, Outcome::Accepted] {
+            assert_eq!(
+                encode(req, registry, authority, &[], MAX_BYTES, &mut out),
+                Err(Error::Negotiating)
+            );
+            assert_eq!(
+                encode(
+                    request(&order),
+                    registry,
+                    authority,
+                    &[],
+                    MAX_BYTES,
+                    &mut out
+                ),
+                Err(Error::Negotiating)
+            );
+            assert_eq!(out, [0xaa; MAX_BYTES]);
+            check(authority.finish(negotiation, outcome))?;
+        }
+        check(encode(req, registry, authority, &[], MAX_BYTES, &mut out))?;
         Ok(())
     })
 }

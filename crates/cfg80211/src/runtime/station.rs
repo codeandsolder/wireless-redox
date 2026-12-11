@@ -124,6 +124,12 @@ impl LinkBinding {
         self.activation
     }
 
+    /// Original physical tuning context, independent of grant renewal.
+    #[must_use = "Resolve the original physical tuning context rather than a renewed grant"]
+    pub const fn context(self) -> rf::ContextId {
+        self.context
+    }
+
     /// Exact RF producer ticket for drainage or revalidation.
     #[must_use = "retain the original RF producer until drained"]
     pub const fn grant(self) -> rf::Ticket {

@@ -21,6 +21,9 @@ pub use mlme::{
     Mlme, MlmeFrame,
 };
 
+mod station_rate;
+pub use station_rate::with_observed_rate;
+
 mod regulatory;
 pub use regulatory::{
     RegBandwidth, RegChange, RegChangeCommand, RegDevice, RegDomain, RegInitiator, RegReply,
@@ -1349,6 +1352,120 @@ impl StationInfo<'_> {
     }
 }
 
+/// Independent measurements of one original negotiated peer link.
+/// Station-wide flags and association timestamps are deliberately absent.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LinkStationInfo {
+    /// Time since this link's last activity.
+    pub inactive_ms: Option<u32>,
+    /// Independently qualified received signal.
+    pub signal_dbm: Option<i8>,
+    /// Independently qualified average received signal.
+    pub signal_avg_dbm: Option<i8>,
+    /// Expected throughput, when qualified for this link alone.
+    pub expected_throughput: Option<u32>,
+    /// Link-local counters, not station-wide totals.
+    pub counters: Counters,
+    /// Last original observed TX rate.
+    pub tx_rate: Option<wireless_mac80211::rate_quality::Rate>,
+    /// Last original observed RX rate.
+    pub rx_rate: Option<wireless_mac80211::rate_quality::Rate>,
+}
+
+impl LinkStationInfo {
+    fn write(
+        &self,
+        attrs: &mut Attributes<'_>,
+        align64: bool,
+    ) -> core::result::Result<(), WireError> {
+        with_observed_rate(self.tx_rate, |tx_rate| {
+            with_observed_rate(self.rx_rate, |rx_rate| {
+                StationInfo {
+                    inactive_ms: self.inactive_ms,
+                    signal_dbm: self.signal_dbm,
+                    signal_avg_dbm: self.signal_avg_dbm,
+                    expected_throughput: self.expected_throughput,
+                    counters: self.counters,
+                    tx_rate,
+                    rx_rate,
+                    ..StationInfo::default()
+                }
+                .write(attrs, align64)
+            })
+        })
+    }
+}
+
+/// A peer link address and its measurements from the original owner.
+#[derive(Clone, Copy, Debug)]
+pub struct StationLink {
+    /// Actual peer link MAC, not the logical MLD or local interface MAC.
+    pub address: wireless_mac80211::mlme::topology::Address,
+    /// Qualified independent measurements.
+    pub info: LinkStationInfo,
+}
+
+/// Borrow the original link owner for a serialized station snapshot.
+/// Do not construct a second link inventory or retain the result.
+pub trait StationLinks {
+    /// Read the negotiated peer link at this IEEE link number.
+    fn link(&self, id: u8) -> Option<StationLink>;
+}
+
+/// Original MLD association identity with a bounded borrowed link source.
+#[derive(Clone, Copy)]
+pub struct StationMlo<'a> {
+    /// Original association link, which need not remain active.
+    pub association_link: u8,
+    /// Actual currently published negotiated peer links.
+    pub valid_links: u16,
+    /// Original link source, serialized with the peer report.
+    pub links: &'a dyn StationLinks,
+}
+
+impl core::fmt::Debug for StationMlo<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("StationMlo")
+            .field("association_link", &self.association_link)
+            .field("valid_links", &self.valid_links)
+            .finish_non_exhaustive()
+    }
+}
+
+impl StationMlo<'_> {
+    fn write(
+        &self,
+        attrs: &mut Attributes<'_>,
+        peer: [u8; 6],
+        link_stats: bool,
+        align64: bool,
+    ) -> core::result::Result<(), WireError> {
+        attrs.u8(u::NL80211_ATTR_MLO_LINK_ID, self.association_link)?;
+        attrs.push(u::NL80211_ATTR_MLD_ADDR, &peer)?;
+        if link_stats && self.valid_links != 0 {
+            attrs.nest(u::NL80211_ATTR_MLO_LINKS | NEST, |links| {
+                for id in 0..15_u8 {
+                    if self.valid_links & (1 << id) == 0 {
+                        continue;
+                    }
+                    let link = self.links.link(id).ok_or(WireError::Payload)?;
+                    links.nest((u16::from(id) + 1) | NEST, |a| {
+                        a.u8(u::NL80211_ATTR_MLO_LINK_ID, id)?;
+                        a.push(u::NL80211_ATTR_MAC, &link.address.bytes())?;
+                        // The pinned ABI sets NEST on the list/entry but
+                        // uses a legacy unflagged STA_INFO within the link.
+                        a.nest(u::NL80211_ATTR_STA_INFO, |info| {
+                            link.info.write(info, align64)
+                        })
+                    })?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+}
+
 /// One station reply and optional station-added/removed event.
 #[derive(Clone, Copy, Debug)]
 pub struct Station<'a> {
@@ -1360,15 +1477,25 @@ pub struct Station<'a> {
     pub generation: u32,
     /// Peer measurements.
     pub info: StationInfo<'a>,
+    /// Original MLD identity and negotiated link source, if applicable.
+    pub mlo: Option<StationMlo<'a>>,
 }
 impl Station<'_> {
     /// Encode a station record or a station deletion.
     /// # Errors
     /// Insufficient output.
-    pub fn encode(self, deleted: bool, output: Encoding<'_>) -> Result<usize> {
+    pub fn encode(self, deleted: bool, link_stats: bool, output: Encoding<'_>) -> Result<usize> {
         let align64 = output.align64;
         if self.interface.spec.ifindex.is_none()
             && self.interface.spec.role != crate::inventory::capability::Role::Nan
+        {
+            return Err(Error::INVALID);
+        }
+        if let Some(mlo) = self.mlo
+            && (mlo.association_link >= 15
+                || mlo.valid_links & !self.interface.valid_links != 0
+                || mlo.valid_links & 0x8000 != 0
+                || wireless_mac80211::mlme::topology::Address::new(self.peer).is_none())
         {
             return Err(Error::INVALID);
         }
@@ -1393,7 +1520,11 @@ impl Station<'_> {
                 a.u32(u::NL80211_ATTR_GENERATION, self.generation)?;
                 a.nest(u::NL80211_ATTR_STA_INFO | NEST, |a| {
                     self.info.write(a, align64)
-                })
+                })?;
+                if let Some(mlo) = self.mlo {
+                    mlo.write(a, self.peer, link_stats, align64)?;
+                }
+                Ok(())
             },
         )
     }

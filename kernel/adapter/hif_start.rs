@@ -646,6 +646,17 @@ pub(crate) struct Runtime<'a, P: htc::Protocol> {
 }
 
 impl<P: htc::Protocol> Runtime<'_, P> {
+    /// Read the original powered TQM reference while this runtime borrow
+    /// excludes close and resource release. Return only copied evidence;
+    /// estimator allocation and fitting belong outside both mutexes.
+    pub(crate) fn sample_tqm_reference(
+        &self,
+        host: wireless_mac80211::clock_correlation::Domain,
+    ) -> Result<wireless_ath12k::clock_telemetry::TqmReferenceRead> {
+        self.resources
+            .with(|armed| armed.fixed_mapping()?.sample_tqm_reference(host))
+    }
+
     /// Prepare the original mapped peer's contiguous REO storage before
     /// advertising any queue address. The HIF process mutex excludes
     /// close/unbind throughout this borrow.

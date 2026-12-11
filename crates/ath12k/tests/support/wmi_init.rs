@@ -17,7 +17,7 @@ fn tlv(tag: Tag, value: &[u8]) -> Result<Vec<u8>, String> {
     Ok(buffer)
 }
 
-fn record(tag: Tag, words: &[u32]) -> Result<Vec<u8>, String> {
+pub fn record(tag: Tag, words: &[u32]) -> Result<Vec<u8>, String> {
     tlv(
         tag,
         &words
@@ -27,7 +27,7 @@ fn record(tag: Tag, words: &[u32]) -> Result<Vec<u8>, String> {
     )
 }
 
-fn event(id: MessageId, records: &[Vec<u8>]) -> Vec<u8> {
+pub fn event(id: MessageId, records: &[Vec<u8>]) -> Vec<u8> {
     let mut out = wmi::Header { id, upper: 0 }.to_wire().to_vec();
     for record in records {
         out.extend_from_slice(record);
@@ -81,7 +81,7 @@ fn discovery_events_with_link(link: u16) -> Result<[Vec<u8>; 2], String> {
     discovery_events_with_pdev(link, 42)
 }
 
-fn discovery_events_with_pdev(link: u16, pdev: u16) -> Result<[Vec<u8>; 2], String> {
+pub fn discovery_events_with_pdev(link: u16, pdev: u16) -> Result<[Vec<u8>; 2], String> {
     let mut fields = [0; 32];
     fields[9] = 4;
     let base = event(
@@ -151,6 +151,20 @@ pub fn live_plan(
     profile: MemoryProfile,
 ) -> Result<Plan, String> {
     discover(transport, boot, endpoint)?;
+    check(transport.wmi_plan(Chip::Qcn6432, profile, Decap::NativeWifi))?
+        .ok_or_else(|| "complete discovery".into())
+}
+
+pub fn live_plan_on(
+    transport: &mut wireless_ath12k::transport::Transport,
+    boot: BootIdentity,
+    endpoint: Endpoint,
+    profile: MemoryProfile,
+    hardware_link: u16,
+) -> Result<Plan, String> {
+    for payload in discovery_events_with_link(hardware_link)? {
+        check(transport.receive(boot, 2, &htc_event(endpoint, &payload)?, None))?;
+    }
     check(transport.wmi_plan(Chip::Qcn6432, profile, Decap::NativeWifi))?
         .ok_or_else(|| "complete discovery".into())
 }

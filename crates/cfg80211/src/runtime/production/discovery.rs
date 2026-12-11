@@ -2,7 +2,8 @@
 //! Native discovery over the original inventory and BSS cache.
 
 use super::{
-    DeviceSlot, Frontend, GlobalControl, GlobalPolicy, PrivateRegulatory, Router, WorkSlot,
+    DeviceSlot, Frontend, GlobalControl, GlobalPolicy, PrivateRegulatory, Router, StationRecord,
+    StationSelection, WorkSlot,
 };
 use crate::{
     dispatch::{self, DiscoveryNetdev, DumpFilter, Error, Operation, Policy, Result, bss, replies},
@@ -26,6 +27,7 @@ enum Kind {
         interface: InterfaceView,
         revision: u64,
         peer: Option<[u8; 6]>,
+        link_stats: bool,
     },
     Regulatory {
         revision: u64,
@@ -224,18 +226,13 @@ where
                 link_stats,
             } => {
                 let frontend = self.live(target.id().wiphy()).ok_or(Error::NO_DEVICE)?;
-                // Legacy stations have no separate link records. MLD
-                // fragmentation requires a qualified per-peer snapshot,
-                // which this scalar owner cannot yet provide.
-                if link_stats && target.interface.valid_links != 0 {
-                    return Err(Error::UNSUPPORTED);
-                }
                 Kind::Stations {
                     interface: target.interface,
                     revision: frontend
                         .station_revision(target.interface)
                         .ok_or(Error::UNSUPPORTED)?,
                     peer,
+                    link_stats,
                 }
             }
             Operation::DumpReg => Kind::Regulatory {
@@ -356,6 +353,51 @@ where
         }
         Ok(DumpProgress::Record)
     }
+    fn with_station<P: ProfileSource, B, R>(
+        &self,
+        view: InterfaceView,
+        revision: u64,
+        selection: StationSelection,
+        consume: impl FnOnce(Option<StationRecord<'_>>) -> Result<R>,
+    ) -> Result<R>
+    where
+        F: Frontend<P, B>,
+    {
+        let frontend = self.live(view.id.wiphy()).ok_or(Error::NO_DEVICE)?;
+        if revision == u64::MAX || frontend.station_revision(view) != Some(revision) {
+            return Err(Error::STALE);
+        }
+        frontend.with_station(view, selection, |record| {
+            if let Some(record) = record
+                && (record.report.interface != view
+                    || record.report.generation != generation(revision)
+                    || !selection.matches(record.incarnation, record.report.peer))
+            {
+                return Err(Error::STALE);
+            }
+            consume(record)
+        })
+    }
+
+    pub(super) fn encode_station<P: ProfileSource, B>(
+        &self,
+        view: InterfaceView,
+        peer: [u8; 6],
+        output: replies::Encoding<'_>,
+    ) -> Result<usize>
+    where
+        F: Frontend<P, B>,
+    {
+        let frontend = self.live(view.id.wiphy()).ok_or(Error::NO_DEVICE)?;
+        let revision = frontend.station_revision(view).ok_or(Error::UNSUPPORTED)?;
+        self.with_station::<P, B, _>(view, revision, StationSelection::Address(peer), |record| {
+            record
+                .ok_or(Error::NO_ENTRY)?
+                .report
+                .encode(false, false, output)
+        })
+    }
+
     fn next_station<P: ProfileSource, B>(
         &self,
         registry: &Registry<'_, P>,
@@ -370,6 +412,7 @@ where
             interface,
             revision,
             peer,
+            link_stats,
         } = cursor.kind
         else {
             return Err(Error::INVALID);
@@ -393,32 +436,27 @@ where
             return Ok(DumpProgress::Interrupted);
         }
         let after = cursor.position.after().and_then(NonZeroU64::new);
-        let record = if let Some(peer) = peer {
+        let selection = if let Some(peer) = peer {
             if after.is_some() {
                 return Ok(DumpProgress::Complete);
             }
-            frontend.lookup_station(view, peer)?
+            StationSelection::Address(peer)
         } else {
-            frontend.next_station(view, after)?
+            StationSelection::Next(after)
         };
-        let Some(record) = record else {
-            return Ok(DumpProgress::Complete);
-        };
-        if record.report.interface != view
-            || record.report.generation != generation(revision)
-            || peer.is_some_and(|mac| record.report.peer != mac)
-            || after.is_some_and(|id| record.incarnation <= id)
-        {
-            return Err(Error::STALE);
-        }
-        cursor.position.next(
-            record.incarnation.get(),
-            1,
-            output,
-            |_, out| record.report.encode(false, out),
-            append,
-        )?;
-        Ok(DumpProgress::Record)
+        self.with_station::<P, B, _>(view, revision, selection, |record| {
+            let Some(record) = record else {
+                return Ok(DumpProgress::Complete);
+            };
+            cursor.position.next(
+                record.incarnation.get(),
+                1,
+                output,
+                |_, out| record.report.encode(false, link_stats, out),
+                append,
+            )?;
+            Ok(DumpProgress::Record)
+        })
     }
 
     fn next_regulatory<P: ProfileSource, B>(

@@ -26,7 +26,7 @@ use wireless_cfg80211::{
 };
 type Test<T = ()> = Result<T, String>;
 type Inventory =
-    Authority<Profile, [Option<Wiphy<Profile>>; 4], [Option<Interface>; 8], [Option<Link>; 0]>;
+    Authority<Profile, [Option<Wiphy<Profile>>; 4], [Option<Interface>; 8], [Option<Link>; 15]>;
 type Routing = Router<Device, Global, Vec<DeviceSlot<Device>>, Vec<WorkSlot>>;
 const NS: Namespace = NonZeroU64::MIN;
 fn check<T, E: core::fmt::Debug>(r: Result<T, E>) -> Test<T> {
@@ -44,7 +44,7 @@ fn init_with_work(capacity: usize) -> Test<(Inventory, Routing)> {
         Generations::default(),
         [const { None }; 4],
         [const { None }; 8],
-        [],
+        [const { None }; 15],
     ))?;
     let global = check(Global::new(NS, Loader))?;
     let router = check(Router::new(
@@ -580,6 +580,139 @@ mod diagnostic_dumps {
                 a.push(u::NL80211_ATTR_MAC, &mac)
             })?;
             assert_eq!(begin(&reg, &router, NS, &bytes), Err(Error::INVALID));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mld_dump_link_stats_and_removal() -> Test {
+        use wireless_cfg80211::inventory::{LinkNumber, LinkSpec};
+        let (mut inv, mut router) = init()?;
+        let mut reg = inv.registry();
+        let radio = nz(2)?;
+        let other = nz(3)?;
+        let id = check(router.reserve(
+            &mut reg,
+            NS,
+            Profile(radio, Some(other)),
+            Device::new(radio),
+        ))?;
+        check(router.publish(&mut reg, id))?;
+        let station = check(router.with_live(&mut reg, id, |f, reg| {
+            f.install_station(reg, id, NS, Some(NonZeroU32::MIN))
+        }))?
+        .map_err(|e| format!("{e:?}"))?;
+        let act = check(reg.start(station))?;
+        check(reg.publish_start(act))?;
+        let mut add_link = |number, radio| -> Test<_> {
+            let link = check(reg.reserve_link(
+                act,
+                LinkSpec {
+                    number: LinkNumber::Mld(number),
+                    radio,
+                    address: [2, 0, 0, 0, 1, number],
+                    channel: None,
+                    beacon_interval: None,
+                },
+            ))?;
+            check(reg.publish_link(link))?;
+            Ok(link)
+        };
+        let _first = add_link(2, radio)?;
+        let second = add_link(14, other)?;
+        let peer = [2, 0, 0, 0, 0, 0x21];
+        let query = |with_links: bool| {
+            request(u::NL80211_CMD_GET_STATION, |a| {
+                a.u32(u::NL80211_ATTR_IFINDEX, 1)?;
+                a.push(u::NL80211_ATTR_MAC, &peer)?;
+                if with_links {
+                    a.flag(u::NL80211_ATTR_STA_DUMP_LINK_STATS)?;
+                }
+                Ok(())
+            })
+        };
+        for with_links in [false, true] {
+            let mut cursor = check(begin(&reg, &router, NS, &query(with_links)?))?;
+            failed_append(&reg, &router, &mut cursor);
+            let (progress, payload) = next(&reg, &router, &mut cursor)?;
+            assert_eq!(progress, DumpProgress::Record);
+            assert_eq!(
+                field(&payload, u::NL80211_ATTR_MLD_ADDR)?,
+                Some(peer.as_slice())
+            );
+            assert_eq!(
+                field(&payload, u::NL80211_ATTR_MLO_LINKS)?.is_some(),
+                with_links
+            );
+            assert_eq!(next(&reg, &router, &mut cursor)?.0, DumpProgress::Complete);
+        }
+        let mut cursor = check(begin(&reg, &router, NS, &query(true)?))?;
+        check(reg.close_link(second))?;
+        assert_eq!(
+            next(&reg, &router, &mut cursor)?.0,
+            DumpProgress::Interrupted
+        );
+        let mut cursor = check(begin(&reg, &router, NS, &query(true)?))?;
+        let (progress, payload) = next(&reg, &router, &mut cursor)?;
+        assert_eq!(progress, DumpProgress::Record);
+        let raw = field(&payload, u::NL80211_ATTR_MLO_LINKS)?.ok_or("links")?;
+        let [a, b, c, d] = *raw.first_chunk::<4>().ok_or("header")?;
+        assert_eq!(
+            (usize::from(u16::from_ne_bytes([a, b])) + 3) & !3,
+            raw.len()
+        );
+        assert_eq!(u16::from_ne_bytes([c, d]), 0x8003);
+        Ok(())
+    }
+
+    #[test]
+    fn station_get_and_filtered_dump_encode_the_same_original_peer() -> Test {
+        let (mut inv, mut router) = init()?;
+        let mut reg = inv.registry();
+        let id = add(&mut reg, &mut router, NS, nz(2)?)?;
+        let ifindex = NonZeroU32::MIN;
+        check(router.with_live(&mut reg, id, |f, reg| {
+            f.install_station(reg, id, NS, Some(ifindex))
+        }))?
+        .map_err(|e| format!("{e:?}"))?;
+        for mac in [[2, 0, 0, 0, 0, 0x21], [2, 0, 0, 0, 0, 0x22]] {
+            let bytes = request(u::NL80211_CMD_GET_STATION, |a| {
+                a.u32(u::NL80211_ATTR_IFINDEX, ifindex.get())?;
+                a.push(u::NL80211_ATTR_MAC, &mac)
+            })?;
+            let mut cursor = check(begin(&reg, &router, NS, &bytes))?;
+            let (progress, dumped) = next(&reg, &router, &mut cursor)?;
+            assert_eq!(progress, DumpProgress::Record);
+            let mut output = [0; 4096];
+            let dispatched = check(router.dispatch(
+                &mut reg,
+                Input {
+                    transport: transport(NS, NS, 0),
+                    payload: &bytes,
+                    retained: &mut Some(bytes.clone()),
+                    index: &mut [0; INDEX_LEN],
+                },
+                &fallback,
+                Encoding::new(&mut output, 0, false),
+            ))?;
+            let DispatchResult::Respond(Response::Reply(len)) = dispatched.result else {
+                return Err("direct query reserved mutable work".into());
+            };
+            assert_eq!(output[..len], dumped);
+        }
+        for (mac, expected) in [
+            ([2, 0, 0, 0, 0, 0xff], Error::NO_ENTRY),
+            ([0; 6], Error::INVALID),
+            ([0xff; 6], Error::INVALID),
+        ] {
+            let bytes = request(u::NL80211_CMD_GET_STATION, |a| {
+                a.u32(u::NL80211_ATTR_IFINDEX, ifindex.get())?;
+                a.push(u::NL80211_ATTR_MAC, &mac)
+            })?;
+            assert_eq!(
+                dispatch(&mut reg, &mut router, transport(NS, NS, 0), &bytes).err(),
+                Some(expected)
+            );
         }
         Ok(())
     }

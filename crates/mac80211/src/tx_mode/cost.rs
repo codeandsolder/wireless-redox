@@ -536,7 +536,7 @@ impl Evaluation<'_, '_> {
                     Direction::Uplink => rq::Direction::Rx,
                 },
                 channel: ctx.identity.channel,
-                chains: ctx.identity.chains,
+                chains: rq::ChainDomain::Applied(ctx.identity.chains),
                 sounding,
                 layout: Some(physical),
                 rate,
