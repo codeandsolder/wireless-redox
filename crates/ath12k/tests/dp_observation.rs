@@ -270,11 +270,25 @@ fn actual_idle_control_receipt_distinguishes_request_from_idle() -> Result<(), S
         assert!(!held.aggregate_idle_indicated());
 
         // A hypothetical positive sample must still have the real request,
-        // no queued command indication and both WBM idle bits.
+        // no queued command indication and mutually consistent WBM
+        // group and sequence indicators.
         regs.insert(0xa4_00d8, 0x1f);
-        regs.insert(0xa3_405c, held.wbm_status | (1 << 15));
+        let all_idle = held.wbm_status | 0xf000;
+        regs.insert(0xa3_405c, all_idle);
         regs.insert(0xa3_4070, 0x10);
         assert!(sample(&regs)?.aggregate_idle_indicated());
+        for bit in 12..16 {
+            regs.insert(0xa3_405c, all_idle & !(1 << bit));
+            assert!(!sample(&regs)?.aggregate_idle_indicated());
+        }
+        regs.insert(0xa3_405c, all_idle | (1 << 19));
+        assert!(!sample(&regs)?.aggregate_idle_indicated());
+        regs.insert(0xa3_405c, all_idle);
+        for sequence in [0, 0x20, 0x30, 0x50] {
+            regs.insert(0xa3_4070, sequence);
+            assert!(!sample(&regs)?.aggregate_idle_indicated());
+        }
+        regs.insert(0xa3_4070, 0x10);
         regs.insert(0xa4_200c, 1);
         assert!(!sample(&regs)?.aggregate_idle_indicated());
         regs.insert(0xa4_200c, 0);

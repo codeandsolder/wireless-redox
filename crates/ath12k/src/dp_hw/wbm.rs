@@ -6,7 +6,7 @@
 
 use super::{
     WBM_BASE, device,
-    observation::Error,
+    observation::{Error, WbmIdleStatus},
     peer::{self, EndpointProgress, Ring, Topology, TopologyError},
 };
 use crate::{srng_hw::Register, transport::BootIdentity};
@@ -167,7 +167,10 @@ impl Observation {
     /// A positive sample is not a drain acknowledgement.
     #[must_use]
     pub const fn idle_indicated(&self) -> bool {
-        self.idle_status() & (1 << 15) != 0 && self.idle_sequence() & (1 << 4) != 0
+        match WbmIdleStatus::decode(self.idle_status(), self.idle_sequence()) {
+            Some(status) => status.complete(),
+            None => false,
+        }
     }
 
     /// Raw secondary release-ring status.

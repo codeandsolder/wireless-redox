@@ -136,7 +136,8 @@ impl IdleControl {
 
 /// Raw common idle sequencer readback, qualified on Wave7 RTL 0x5c.
 ///
-/// The state number and busy bit follow the public register layout.
+/// The state number and busy bit follow the exact QCA5332 and QCN6432
+/// generated QSDK13 register layouts.
 /// The state transition predicates and interface bit meanings are not
 /// established; this observation does not authorize DMA reclamation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -284,8 +285,8 @@ impl IdleObservation {
             && self.sequencer.interface & !0x00ff_ffff == 0
             && self.sequencer.error_flags() == Some(0)
             && self.nonempty == 0
-            && self.wbm_status & (1 << 15) != 0
-            && self.wbm_sequence & (1 << 4) != 0
+            && WbmIdleStatus::decode(self.wbm_status, self.wbm_sequence)
+                .is_some_and(WbmIdleStatus::complete)
     }
 }
 
@@ -393,14 +394,7 @@ impl BlockIdleObservation {
     /// Decode WBM aggregate groups, not individual ring ownership.
     #[must_use]
     pub const fn wbm_status(&self) -> Option<WbmIdleStatus> {
-        if self.wbm_status & !0x17_ffff == 0 && self.wbm_sequence & !0x3f == 0 {
-            Some(WbmIdleStatus {
-                status: self.wbm_status,
-                sequence: self.wbm_sequence,
-            })
-        } else {
-            None
-        }
+        WbmIdleStatus::decode(self.wbm_status, self.wbm_sequence)
     }
 }
 
@@ -423,6 +417,30 @@ pub struct WbmIdleStatus {
 }
 
 impl WbmIdleStatus {
+    /// Decode both exact Wave7 register layouts; reserved bits invalidate
+    /// the sample rather than being silently masked.
+    #[must_use]
+    pub const fn decode(status: u32, sequence: u32) -> Option<Self> {
+        if status & !0x17_ffff == 0 && sequence & !0x3f == 0 {
+            Some(Self { status, sequence })
+        } else {
+            None
+        }
+    }
+
+    /// The aggregate, producer, consumer and application indicators agree
+    /// with the completed sequence and empty release ring. This describes
+    /// only the sampled state, not independent DMA isolation.
+    #[must_use]
+    pub const fn complete(self) -> bool {
+        self.producer_rings_idle()
+            && self.consumer_rings_idle()
+            && self.application_idle()
+            && self.all_idle()
+            && self.in_idle()
+            && !self.release_ring_not_empty()
+    }
+
     /// All producer rings report idle.
     #[must_use]
     pub const fn producer_rings_idle(self) -> bool {

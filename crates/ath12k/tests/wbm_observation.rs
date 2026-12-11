@@ -792,3 +792,30 @@ fn parser_cache_flush_completion_is_distinct_from_aggregate_idle() -> Result<(),
     }
     Ok(())
 }
+
+#[test]
+fn aggregate_idle_requires_consistent_groups_and_empty_release_ring() -> Result<(), String> {
+    for member in 0..2 {
+        let mut regs = capture(member, "after-off")?;
+        let read =
+            |regs: &BTreeMap<u32, u32>| observe(member, regs).map_err(|error| format!("{error:?}"));
+        let observed = read(&regs)?;
+        assert!(!observed.idle_indicated());
+        let all_idle = observed.idle_status() | 0xf000;
+        regs.insert(0xa3_405c, all_idle);
+        regs.insert(0xa3_4070, 0x10);
+        assert!(read(&regs)?.idle_indicated());
+        for bit in 12..16 {
+            regs.insert(0xa3_405c, all_idle & !(1 << bit));
+            assert!(!read(&regs)?.idle_indicated());
+        }
+        regs.insert(0xa3_405c, all_idle | (1 << 19));
+        assert!(!read(&regs)?.idle_indicated());
+        regs.insert(0xa3_405c, all_idle);
+        for sequence in [0, 0x20, 0x30, 0x50] {
+            regs.insert(0xa3_4070, sequence);
+            assert!(!read(&regs)?.idle_indicated());
+        }
+    }
+    Ok(())
+}
