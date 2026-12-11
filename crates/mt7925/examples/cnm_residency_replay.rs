@@ -4,10 +4,7 @@
 //! link identities were not logged, and must not be inferred from this replay.
 
 use std::io::{self, BufRead};
-use wireless_mt7925::{
-    cnm_residency::{self, Report},
-    session::Event,
-};
+use wireless_mt7925::cnm_residency::{self, Report};
 
 #[path = "cnm_residency_replay/trace.rs"]
 mod trace;
@@ -158,16 +155,8 @@ impl Trial {
         ];
         // A trace is not a physical RX receipt. Exercise only the pure
         // decoder; do not manufacture an epoch, station or ring identity.
-        let decoded = check(cnm_residency::decode(Event {
-            id: cnm_residency::EVENT,
-            extended_id: header.extended,
-            sequence: header.seq,
-            options: header.option,
-            source_destination: 0,
-            payload: &payload,
-        }))?
-        .ok_or("missing reconstructed CNM record")?;
-        let report = decoded.report;
+        let report = check(cnm_residency::decode_payload(&payload))?
+            .ok_or("missing reconstructed CNM record")?;
         if (report.bss, report.flag, report.quota) != (bss, flag, quota) {
             return Err("decoded trace field mismatch".into());
         }

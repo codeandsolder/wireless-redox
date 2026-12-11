@@ -102,6 +102,8 @@ enum Stage {
 #[derive(Debug)]
 pub struct Envelope {
     stage: Stage,
+    candidates: BTreeMap<Box<str>, bool>,
+    candidate_boot: Option<Box<str>>,
     cpus: BTreeMap<u16, Cpu>,
     current_cpu: Option<u16>,
     header_count: Option<usize>,
@@ -112,11 +114,70 @@ impl Envelope {
     pub const fn new() -> Self {
         Self {
             stage: Stage::Boot,
+            candidates: BTreeMap::new(),
+            candidate_boot: None,
             cpus: BTreeMap::new(),
             current_cpu: None,
             header_count: None,
             rows: 0,
         }
+    }
+
+    fn provenance(&mut self, line: &str) -> Result<(), String> {
+        fn hex(value: &str, len: usize) -> bool {
+            value.len() == len && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+        }
+        let mut fields = line.split_ascii_whitespace();
+        let kind = fields.next().ok_or("missing provenance record")?;
+        if self.candidate_boot.is_some() {
+            return Err("provenance after candidate verification".into());
+        }
+        if kind == "QUOTA_CANDIDATE_PASS" {
+            let boot = fields
+                .next()
+                .and_then(|field| field.strip_prefix("boot="))
+                .filter(|boot| !boot.is_empty())
+                .ok_or("missing candidate boot identity")?;
+            if self.candidates.is_empty()
+                || self.candidates.values().any(|seen| !seen)
+                || fields.next().is_some()
+            {
+                return Err("incomplete candidate provenance".into());
+            }
+            self.candidate_boot = Some(boot.into());
+            return Ok(());
+        }
+        if kind == "candidate" {
+            let module = fields.next().ok_or("missing candidate module")?;
+            let digest = fields
+                .next()
+                .and_then(|field| field.strip_prefix("sha256="))
+                .ok_or("missing candidate digest")?;
+            if !hex(digest, 64)
+                || fields.next().is_some()
+                || self.candidates.insert(module.into(), false).is_some()
+            {
+                return Err("invalid or duplicate candidate digest".into());
+            }
+            return Ok(());
+        }
+        let version = fields
+            .next()
+            .and_then(|field| field.strip_prefix("srcversion="))
+            .ok_or("missing original boot identity")?;
+        let build = fields
+            .next()
+            .and_then(|field| field.strip_prefix("build_id="))
+            .ok_or("missing candidate build identity")?;
+        let seen = self
+            .candidates
+            .get_mut(kind)
+            .ok_or("unknown candidate module")?;
+        if *seen || !hex(version, 24) || !hex(build, 40) || fields.next().is_some() {
+            return Err("invalid or duplicate candidate identity".into());
+        }
+        *seen = true;
+        Ok(())
     }
 
     fn stats(&mut self, line: &str) -> Result<(), String> {
@@ -170,10 +231,17 @@ impl Envelope {
         }
         match self.stage {
             Stage::Boot => {
-                if line.strip_prefix("TRACE_BOOT ").is_none_or(str::is_empty) {
-                    return Err("missing original boot identity".into());
+                if let Some(boot) = line.strip_prefix("TRACE_BOOT ") {
+                    if boot.is_empty()
+                        || (!self.candidates.is_empty()
+                            && self.candidate_boot.as_deref() != Some(boot))
+                    {
+                        return Err("missing or inconsistent original boot identity".into());
+                    }
+                    self.stage = Stage::Clock;
+                } else {
+                    self.provenance(line)?;
                 }
-                self.stage = Stage::Clock;
             }
             Stage::Clock => {
                 let clock = line

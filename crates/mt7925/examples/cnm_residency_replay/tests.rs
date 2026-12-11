@@ -162,3 +162,22 @@ fn conflicting_duplicate_logged_fields_are_rejected() {
         assert!(replay(invalid.as_bytes()).is_err());
     }
 }
+
+#[test]
+fn candidate_provenance_must_be_complete_and_match_trace_boot() -> Result<(), String> {
+    let input = VALID.replace("TRACE_BOOT test-boot", concat!(
+        "candidate mt76 sha256=05af6d762cf36e5109d9cff363ce764ae96b0703737d14022991ac64a0efbf60\n",
+        "mt76 srcversion=24FD3CB8BD6EC4F8FF9B294 build_id=5ce11fcdfddf16225e46e501f563d010951a8c03\n",
+        "QUOTA_CANDIDATE_PASS boot=test-boot\nTRACE_BOOT test-boot"
+    ));
+    assert_eq!(replay(input.as_bytes())?.paired, 1);
+    for invalid in [
+        input.replace("boot=test-boot", "boot=other"),
+        input.replace("candidate mt76", "candidate other"),
+        input.replace("sha256=05", "sha256=zz"),
+        input.replace("QUOTA_CANDIDATE_PASS boot=test-boot\n", ""),
+    ] {
+        assert!(replay(invalid.as_bytes()).is_err());
+    }
+    Ok(())
+}
