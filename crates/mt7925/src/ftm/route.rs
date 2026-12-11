@@ -373,25 +373,28 @@ impl Owner {
         })
     }
 
-    /// Advance the exact admitted report under the existing exclusive
-    /// register owner. No raw register or acknowledgement method escapes.
+    /// Advance the exact admitted report in a bounded service pass.
+    /// On completion, restore the remap scope and acknowledge the latch
+    /// immediately under the same register and RX-admission ownership.
+    /// Only a physically retired report can escape this API. The clock
+    /// callback samples the new ingress cutoff after the verified ACK;
+    /// it is not called for pending or failed work.
     ///
     /// # Errors
-    /// Wrong transaction, lost original latch, or estimator failure.
-    pub fn advance<B: mmio::Io>(
+    /// Wrong transaction, lost original latch, estimator or retirement
+    /// failure, or uncertain remap restoration.
+    pub fn service<B: mmio::Io>(
         &mut self,
         registers: &mut Registers<B>,
         session: NonZeroU64,
         transaction: &mut Transaction,
         units: NonZeroU32,
         delay: impl FnMut(u32),
-    ) -> Result<ReportProgress, WorkError<B::Error>> {
+        now: impl FnOnce() -> u64,
+    ) -> Result<Option<RetiredReport>, WorkError<B::Error>> {
         if transaction.state != WorkState::Pending {
             return Err(WorkError::Route(Error::State));
         }
-        // Preserve the original BAR selectors across the bounded work
-        // unit, including its ownership guards. The scope restores them
-        // before any result escapes or the IRQ-save lock can be released.
         let result = registers
             .scoped(|registers| self.advance_scoped(registers, session, transaction, units, delay));
         if registers.is_faulted() {
@@ -401,7 +404,11 @@ impl Owner {
                 active.coefficients = None;
             }
         }
-        result
+        if result? {
+            self.retire(registers, session, transaction, now).map(Some)
+        } else {
+            Ok(None)
+        }
     }
 
     fn advance_scoped<B: mmio::Io>(
@@ -411,15 +418,15 @@ impl Owner {
         transaction: &mut Transaction,
         units: NonZeroU32,
         delay: impl FnMut(u32),
-    ) -> Result<ReportProgress, WorkError<B::Error>> {
+    ) -> Result<bool, WorkError<B::Error>> {
         let mut io = self
             .engine(registers, session, transaction.owner, delay)
             .map_err(WorkError::Route)?;
         match transaction.engine.advance(&mut io, units) {
-            Ok(ReportProgress::Pending) => Ok(ReportProgress::Pending),
+            Ok(ReportProgress::Pending) => Ok(false),
             Ok(ReportProgress::Complete(result)) => {
                 transaction.state = WorkState::Complete(result.residual);
-                Ok(ReportProgress::Complete(result))
+                Ok(true)
             }
             Err(error) => {
                 if matches!(
@@ -450,7 +457,7 @@ impl Owner {
     ///
     /// # Errors
     /// Incomplete or stale transaction, or uncertain physical ACK.
-    pub fn retire<B: mmio::Io>(
+    fn retire<B: mmio::Io>(
         &mut self,
         registers: &mut Registers<B>,
         session: NonZeroU64,

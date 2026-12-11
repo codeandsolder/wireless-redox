@@ -1739,6 +1739,7 @@ mod physical_route {
         board_policy::{Digests, Identity},
         ftm::{
             admission::Candidate,
+            engine::RetiredReport,
             route::{Error, Owner, Profile, Snapshot, Transaction, WorkError},
         },
         mmio::{Io, Registers},
@@ -1761,6 +1762,9 @@ mod physical_route {
         route_writes: usize,
         ignore_ack: bool,
         fail_route: bool,
+        fail_restore: bool,
+        remap_writes: [usize; 2],
+        physical_accesses: usize,
     }
 
     #[derive(Clone)]
@@ -1777,6 +1781,7 @@ mod physical_route {
                 ROUTE => Ok(bus.route),
                 READY => Ok(bus.ready),
                 WINDOW => {
+                    bus.physical_accesses += 1;
                     let address = bus.l2;
                     bus.device.read(address)
                 }
@@ -1787,8 +1792,17 @@ mod physical_route {
         fn write32(&mut self, offset: u32, value: u32) -> Result<(), BusFault> {
             let mut bus = self.0.borrow_mut();
             match offset {
-                L1 => bus.l1 = value,
-                L2 => bus.l2 = value,
+                L1 => {
+                    bus.remap_writes[0] += 1;
+                    bus.l1 = value;
+                    if bus.fail_restore && value == 0x1234 {
+                        return Err(BusFault::Failed);
+                    }
+                }
+                L2 => {
+                    bus.remap_writes[1] += 1;
+                    bus.l2 = value;
+                }
                 ROUTE => {
                     bus.route_writes += 1;
                     bus.route = value;
@@ -1806,6 +1820,7 @@ mod physical_route {
                     }
                 }
                 WINDOW => {
+                    bus.physical_accesses += 1;
                     let address = bus.l2;
                     bus.device.write(address, value)?;
                 }
@@ -1864,6 +1879,9 @@ mod physical_route {
                 route_writes: 0,
                 ignore_ack: false,
                 fail_route: false,
+                fail_restore: false,
+                remap_writes: [0; 2],
+                physical_accesses: 0,
             }));
             Ok(Self {
                 owner: Owner::new(
@@ -1924,13 +1942,14 @@ mod physical_route {
             ))
         }
 
-        fn advance(&mut self, tx: &mut Transaction) -> Result<ReportProgress, String> {
-            check(self.owner.advance(
+        fn service(&mut self, tx: &mut Transaction) -> Result<Option<RetiredReport>, String> {
+            check(self.owner.service(
                 &mut self.registers,
                 NonZeroU64::MIN,
                 tx,
                 NonZeroU32::new(32).ok_or("batch")?,
                 |_| {},
+                || 120,
             ))
         }
     }
@@ -1948,34 +1967,35 @@ mod physical_route {
         assert!(f.admit(111, snap, [Fixture::candidate(99)?]).is_err());
         let mut tx = f.admit(111, snap, [valid])?;
         assert!(f.admit(111, snap, [valid]).is_err());
-        assert!(
-            f.owner
-                .retire(&mut f.registers, NonZeroU64::MIN, &mut tx, || 120)
-                .is_err()
-        );
-        let complete = loop {
-            if let ReportProgress::Complete(result) = f.advance(&mut tx)? {
-                break result;
+        let mut passes = 0;
+        let receipt = loop {
+            let (l1, l2) = (f.bus.borrow().l1, f.bus.borrow().l2);
+            let progress = f.service(&mut tx)?;
+            assert_eq!((f.bus.borrow().l1, f.bus.borrow().l2), (l1, l2));
+            if let Some(receipt) = progress {
+                break receipt;
             }
+            passes += 1;
+            assert_eq!(f.bus.borrow().acks, 0);
         };
-        assert_eq!(complete.owner, snap.owner());
-        assert_eq!(complete.correction.pair.first, 3_298_870_772);
-        assert_eq!(complete.correction.pair.second, 3_298_317_870);
-        assert_eq!(f.bus.borrow().acks, 0);
-        let (result, history) =
-            check(
-                f.owner
-                    .retire(&mut f.registers, NonZeroU64::MIN, &mut tx, || 120),
-            )?
-            .into_parts();
-        assert_eq!(result, complete);
+        assert!(passes > 0);
+        let (result, history) = receipt.into_parts();
+        assert_eq!(result.owner, snap.owner());
+        assert_eq!(result.correction.pair.first, 3_298_870_772);
+        assert_eq!(result.correction.pair.second, 3_298_317_870);
         assert_eq!(history.residual(), Some(8));
         assert_eq!(f.bus.borrow().acks, 1);
-        assert!(
-            f.owner
-                .retire(&mut f.registers, NonZeroU64::MIN, &mut tx, || 121)
-                .is_err()
+        assert!(f.service(&mut tx).is_err());
+        assert_eq!(f.bus.borrow().acks, 1);
+        let bus = f.bus.borrow();
+        // One scoped mapping of L1 per bounded pass, rather than one
+        // select/restore pair per individual dynamic target access.
+        assert!(bus.remap_writes[0] * 4 < bus.physical_accesses * 2);
+        println!(
+            "physical report: {} dynamic accesses, {} L1 writes, {} L2 writes, {} pending passes",
+            bus.physical_accesses, bus.remap_writes[0], bus.remap_writes[1], passes
         );
+        drop(bus);
         // New physical latch, same wrapped RX selector: pre-ACK records
         // must not be joined to it.
         {
@@ -2081,6 +2101,44 @@ mod physical_route {
     }
 
     #[test]
+    fn completed_measurement_with_ambiguous_ack_never_escapes_service() -> Result<(), String> {
+        let mut f = Fixture::new()?;
+        f.begin()?;
+        let snap = f.hold(110)?;
+        let mut tx = f.admit(111, snap, [Fixture::candidate(109)?])?;
+        f.bus.borrow_mut().ignore_ack = true;
+        loop {
+            match f.service(&mut tx) {
+                Ok(None) => {}
+                Err(_) => break,
+                Ok(Some(_)) => return Err("unretired measurement escaped".into()),
+            }
+        }
+        assert_eq!(f.bus.borrow().acks, 1);
+        assert!(f.owner.faulted());
+        assert!(f.service(&mut tx).is_err());
+        assert_eq!(f.bus.borrow().acks, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_remap_restoration_closes_the_original_latch_without_ack() -> Result<(), String> {
+        let mut f = Fixture::new()?;
+        f.begin()?;
+        let snap = f.hold(110)?;
+        let mut tx = f.admit(111, snap, [Fixture::candidate(109)?])?;
+        f.bus.borrow_mut().fail_restore = true;
+        assert!(f.service(&mut tx).is_err());
+        assert!(f.registers.is_faulted());
+        assert!(f.owner.faulted());
+        assert!(f.owner.active());
+        assert_eq!(f.bus.borrow().acks, 0);
+        assert!(f.service(&mut tx).is_err());
+        assert!(f.owner.restore(&mut f.registers, NonZeroU64::MIN).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn changed_latch_never_executes_or_acknowledges_original_report() -> Result<(), String> {
         let mut f = Fixture::new()?;
         f.begin()?;
@@ -2091,7 +2149,7 @@ mod physical_route {
             .device
             .registers
             .insert(0x0225_dab8, 1 << 16);
-        assert!(f.advance(&mut tx).is_err());
+        assert!(f.service(&mut tx).is_err());
         assert!(f.owner.faulted());
         assert_eq!(f.bus.borrow().device.writes, 0);
         assert_eq!(f.bus.borrow().acks, 0);
