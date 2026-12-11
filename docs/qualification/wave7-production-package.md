@@ -2153,3 +2153,30 @@ Original production kernel continues in its protected user systemd
 unit with ed38d918 source/config unchanged. Keep this integration branch
 separate until the active build releases the worker lock. Do not repin
 or rebuild the admitted diagnostic image.
+
+### Fourth isolated monitor diagnostic admitted (2026-12-11 04:05 CET)
+
+The protected normal production ABI build finished successfully:
+10636 built-in exports match Module.symvers and all 21 required GPL
+direct-switch exports were independently verified. Original ABI hashes
+were rechecked. This is not a production image acceptance.
+
+Fourth coldboot-only diagnostic verified at exact wireless
+8078400feeae969295bc37fc37aa4bec77617738 and OpenWrt
+49b23401473f526691e7d652d7ecda741c2753ba. Only the monitor first-fault
+and HTT low-watermark word-unit changes distinguish the wireless
+source from the third trial. The actual signed packages, linked
+provider closure, target userspace, exact RAM root and DTB replay,
+kernel policy and FIT layout passed. Root replay: 1010 entries, zero
+differences, inventory SHA256
+fe4989a575b79ce7c345ca39aad390ed1fddfaa31a7beb4a9adc6f54d9baff02.
+FIT: 17367040 bytes, SHA256
+097507437b3636c5705ace81ab00cd4ba1904edd1b1727af4db301704a7919fe.
+Installed module SHA256
+d900e79916ddd18ba7bde91c8ee01769b88c790681995b880bf5fdaac5717529.
+Durable evidence and exact physical-handoff:
+coordinator-20261205/admissions/wave7-coldboot-fourth-20261211.
+Final status verified-diagnostic-ram. Third original artifacts and
+complete root separately archived, with 151 exact input files and
+original hash manifest verified before and after the fourth build.
+No production runtime recovery, radio, or traffic result implied.
