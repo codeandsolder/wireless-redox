@@ -245,3 +245,27 @@ The native Linux 6.18.64 ARM64 probe passed all 3100 stack frames
 (1438 adapter, 909 ath12k, 452 mac80211, 232 cfg80211, 69 ieee80211),
 maximum 2032 bytes of the 2048-byte limit. The validated source contains
 the exact EXT2 queue-type decoder; no live radio admission is claimed.
+
+## Common exclusive publication authority
+
+Recovered failed serial job 262 and reconciled published peer priority,
+TX monitor and PPE route (main 448acd80). One typed ScopedPublication
+replaces independently armed SAWF, TWT, SMPS, peer-priority and PPE route
+flags. A CE batch under a borrowed authority must contain exactly the
+original typed reservation. Nested authority invocation, unrelated
+direct retirement, and mixed batches cannot change credits, commit
+another owner or fabricate a successful publication. Only the original
+descriptor commit marks the scope committed. The enclosing authority
+then consumes its own receipt. PPE retains its original peer, port,
+VDEV, enable/disable and producer validations. Ordered ingress and
+separate typed SAWF queue/dynamic observations remain intact.
+
+The new peer-priority/SAWF regression exercises real prepared owners in
+both nesting directions: neither nested closure runs; original credits
+and shared owners remain unchanged, and both original reservations can
+then be cancelled. Combined PPE reconciliation 3e13de21 passed 238
+focused tests, including 150 CE tests, SAWF, TWT, SMPS, peer priority,
+peer observation, TX monitor and PPE control/route tests. Earlier
+pre-PPE reconciliation passed the full strict workspace gate and actual
+ARM64 probe (3128 frames, max2032 B). Final combined strict and target
+checks are required before publication. No physical feature admission.
