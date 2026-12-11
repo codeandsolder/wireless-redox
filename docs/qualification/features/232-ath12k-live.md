@@ -216,3 +216,21 @@ ARM64 Linux 6.18.64 Kbuild passed: all 3152 compiler frames within 2048 B.
 
 Fixture-only ae4aa4fe obtains the original boot from the initialization
 plan, also used by the independent SMPS fixture. No RF acceptance claimed.
+
+At ae4aa4fe all 211 focused regressions pass (149 CE, 20 TTLM, eight
+peer priority, seven SMPS, 11 transport, ten UL, six VDEV), as does
+strict Clippy. After #224 published to main 006fc00c, reconciled
+ce7e8425 preserves both independent ingress event paths, shared TWT
+drain, original startup boot and all native codegen witnesses. All 243
+focused combined tests pass (155 CE, 20 TTLM, 41 clock, ten clock
+integration, 11 transport, six VDEV). Actual native Kbuild passed
+3195/3195 frames <=2048 B: adapter 1470/max2032, driver 967/max1856,
+mac80211 457/max1744, cfg80211 232/max1456, ieee80211 69/max544.
+
+- wireless_ath12k.o: `d3b64e5eb9242fe3e80c77175829655c510d5e99d1d1ac73cf102c91d6e2558a`
+- ath12k_adapter_check.o: `9798334a2b90b021dfe92cb330322553400a28fc8847f0f4f3dcec778528f440`
+
+7a084c10 separates peer receipt conversion from ingress dispatch to
+resolve the single-line strict lint overage, without changing event
+semantics or suppressing lints. Physical producer attribution still
+belongs to the separate hardware qualification.
