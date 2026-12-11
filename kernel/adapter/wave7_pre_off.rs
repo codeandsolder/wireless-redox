@@ -106,9 +106,10 @@ fn report_cache_results(probe: &wireless_ath12k::reo::CacheProbe<Error>) {
 #[inline(never)]
 fn report_idle_trial(trial: &wireless_ath12k::dp_hw::idle_trial::Session<Error>) {
     pr_info!(
-        "Wave7 ordinary idle diagnostic: outcome={:?} polls={} failure={:?}\n",
+        "Wave7 ordinary idle diagnostic: outcome={:?} polls={} deadline_ns={} failure={:?}\n",
         trial.outcome(),
         trial.polls(),
+        trial.deadline(),
         trial.failure()
     );
     for (member, record) in trial.members().iter().enumerate() {
@@ -138,6 +139,16 @@ fn report_idle_trial(trial: &wireless_ath12k::dp_hw::idle_trial::Session<Error>)
             "Wave7 ordinary idle last held: member={} sample={:?}\n",
             member,
             record.held.last()
+        );
+        pr_info!(
+            "Wave7 ordinary idle first blocks: member={} sample={:?}\n",
+            member,
+            record.blocks.first
+        );
+        pr_info!(
+            "Wave7 ordinary idle last blocks: member={} sample={:?}\n",
+            member,
+            record.blocks.last
         );
         if let Some(rejected) = record.rejected {
             pr_warn!(

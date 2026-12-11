@@ -323,7 +323,11 @@ fn snapshot_only_accepts_nonblocking_end_preserves_raw_records() -> Result<()> {
 mod idle_receipts {
     use super::*;
     use wireless_ath12k::{
-        dp_hw::idle_trial::{Baseline, Io, Outcome, Progress, Sample, Session},
+        ce_hw::Chip,
+        dp_hw::{
+            idle_trial::{Baseline, Io, Outcome, Progress, Sample, Session},
+            observation::BlockIdleObservation,
+        },
         srng_hw::Space,
         transport::BootIdentity,
     };
@@ -398,6 +402,46 @@ mod idle_receipts {
             .map_err(|_| "invalid sample")
         }
 
+        fn block_sample(
+            &mut self,
+            slot: usize,
+        ) -> std::result::Result<BlockIdleObservation, Self::Error> {
+            let chip = [Chip::Ipq5332, Chip::Qcn6432][slot];
+            let common = self.sample(slot)?.idle;
+            let shift = if slot == 0 { 0 } else { 8 };
+            BlockIdleObservation::read(self.boots[slot], chip, |reg| {
+                Ok(match reg.offset {
+                    0xa400cc => common.before.request,
+                    0xa400d0 => common.before.request_override,
+                    0xa400d4 => common.before.fsm,
+                    0xa400e0 => common.before.response_override,
+                    0xa400d8 => common.signals,
+                    0xa3405c => common.wbm_status,
+                    0xa34070 => common.wbm_sequence,
+                    offset if offset == 0xa3a058 + shift => 0,
+                    offset if offset == 0xa3a0a0 + shift => {
+                        if slot == 0 {
+                            0x40000000
+                        } else {
+                            0
+                        }
+                    }
+                    offset if offset == 0xa3a0a4 + shift => {
+                        if slot == 0 {
+                            0
+                        } else {
+                            0x10
+                        }
+                    }
+                    offset if offset == 0xa3e05c + shift => 0,
+                    offset if offset == 0xa3e074 + shift => 0xfefef3ff,
+                    offset if offset == 0xa3e0a0 + shift => 0x71d1e1a1,
+                    _ => return Err("unexpected block register"),
+                })
+            })
+            .map_err(|_| "invalid block sample")
+        }
+
         fn change(
             &mut self,
             slot: usize,
@@ -451,9 +495,10 @@ mod idle_receipts {
         out.pop();
         out.push(idle::SELECT.into());
         out.push(format!(
-            "Wave7 ordinary idle diagnostic: outcome={:?} polls={} failure={:?}",
+            "Wave7 ordinary idle diagnostic: outcome={:?} polls={} deadline_ns={} failure={:?}",
             trial.outcome(),
             trial.polls(),
+            trial.deadline(),
             trial.failure()
         ));
         for (member, record) in trial.members().iter().enumerate() {
@@ -474,6 +519,14 @@ mod idle_receipts {
             out.push(format!(
                 "Wave7 ordinary idle last held: member={member} sample={:?}",
                 record.held.last()
+            ));
+            out.push(format!(
+                "Wave7 ordinary idle first blocks: member={member} sample={:?}",
+                record.blocks.first
+            ));
+            out.push(format!(
+                "Wave7 ordinary idle last blocks: member={member} sample={:?}",
+                record.blocks.last
             ));
             out.push(format!(
                 "Wave7 ordinary idle restored: member={member} sample={:?}",

@@ -2,12 +2,17 @@
 
 use std::{collections::BTreeMap, num::NonZeroU64};
 use wireless_ath12k::{
-    dp_hw::idle_trial::{Baseline, Failure, Io, Outcome, Progress, REQUEST, Sample, Session},
+    ce_hw::Chip,
+    dp_hw::{
+        idle_trial::{Baseline, Failure, Io, Outcome, Progress, REQUEST, Sample, Session},
+        observation::BlockIdleObservation,
+    },
     srng_hw::{Register, Space},
     transport::BootIdentity,
 };
 
 const CAPTURE: &str = include_str!("fixtures/wave7-umac-idle-control.txt");
+const BLOCK_CAPTURE: &str = include_str!("fixtures/wave7-umac-block-idle.txt");
 const NAMES: [&str; 2] = ["c000000.wifi", "soc@0:wifi"];
 const BOOTS: [BootIdentity; 2] = [
     BootIdentity {
@@ -22,6 +27,16 @@ const BOOTS: [BootIdentity; 2] = [
 const BASELINE: u32 = 0x7de;
 
 type Registers = BTreeMap<u32, u32>;
+
+fn block_registers(member: usize) -> Result<Registers, String> {
+    BLOCK_CAPTURE
+        .lines()
+        .filter(|line| {
+            line.contains(NAMES[member]) && line.split_whitespace().any(|f| f == "phase=0")
+        })
+        .map(|line| Ok((hex_field(line, "reg=")?, hex_field(line, "value=")?)))
+        .collect()
+}
 
 fn hex_field(line: &str, key: &str) -> Result<u32, String> {
     let value = line
@@ -86,6 +101,11 @@ struct Hardware {
     writes: Vec<(usize, Register, u32)>,
     fail_after_write: Option<(usize, bool)>,
     fail_read: Option<usize>,
+    block_registers: [Registers; 2],
+    block_reads: Vec<(usize, usize)>,
+    fail_block: Option<usize>,
+    block_delay: u64,
+    foreign_block: Option<usize>,
 }
 
 impl Hardware {
@@ -99,6 +119,11 @@ impl Hardware {
             writes: Vec::new(),
             fail_after_write: None,
             fail_read: None,
+            block_registers: [block_registers(0)?, block_registers(1)?],
+            block_reads: Vec::new(),
+            fail_block: None,
+            block_delay: 0,
+            foreign_block: None,
         })
     }
 
@@ -149,6 +174,39 @@ impl Io for Hardware {
             return Err(Fault::Read);
         }
         self.read(member)
+    }
+
+    fn block_sample(&mut self, member: usize) -> Result<BlockIdleObservation, Fault> {
+        assert!(
+            self.registers
+                .iter()
+                .all(|r| r.get(&REQUEST.offset).is_some_and(|word| word & 1 == 1))
+        );
+        self.block_reads.push((member, self.writes.len()));
+        self.clock += self.block_delay;
+        if self.fail_block == Some(member) {
+            return Err(Fault::Read);
+        }
+        let chip = [Chip::Ipq5332, Chip::Qcn6432][member];
+        let boot = if self.foreign_block == Some(member) {
+            self.boots[1 - member]
+        } else {
+            self.boots[member]
+        };
+        BlockIdleObservation::read(boot, chip, |register| {
+            if register.space != Space::Device {
+                return Err(Fault::Read);
+            }
+            // Common controller registers come from the actual current
+            // model state. The independent stock block capture supplies
+            // only the remaining chip-specific debug registers.
+            self.registers[member]
+                .get(&register.offset)
+                .or_else(|| self.block_registers[member].get(&register.offset))
+                .copied()
+                .ok_or(Fault::Read)
+        })
+        .map_err(|_| Fault::Read)
     }
 
     fn change(
@@ -573,5 +631,85 @@ fn lost_final_outer_barrier_invalidates_an_otherwise_complete_trial() -> Result<
     );
     assert_restored(&session, &hw)?;
     assert_eq!(hw.writes.len(), 4);
+    Ok(())
+}
+
+#[test]
+fn block_evidence_is_chip_bound_and_sampled_only_inside_held_pair() -> Result<(), String> {
+    let mut hw = Hardware::new()?;
+    let mut session = trial(1000, 4)?;
+    start(&mut session, &mut hw);
+    assert_eq!(finish(&mut session, &mut hw)?, Outcome::NotIndicated);
+    assert_eq!(hw.block_reads, [(0, 2), (1, 2), (0, 2), (1, 2)]);
+    assert_restored(&session, &hw)?;
+    for (slot, member) in session.members().iter().enumerate() {
+        let first = member.blocks.first.ok_or("first blocks")?;
+        let last = member.blocks.last.ok_or("last blocks")?;
+        assert_eq!((first.poll, last.poll), (1, 4));
+        assert_eq!(first.sample.boot(), BOOTS[slot]);
+        assert_eq!(first.sample.chip(), [Chip::Ipq5332, Chip::Qcn6432][slot]);
+        assert_eq!(
+            first.sample.reo_states,
+            if slot == 0 {
+                [0x4000_0000, 0]
+            } else {
+                [0, 0x10]
+            }
+        );
+        assert_eq!(first.sample.tqm_sources, 0xfefe_f3ff);
+        assert_eq!(first.sample.before.request, BASELINE | 1);
+        assert_eq!(first.sample.before, first.sample.after);
+        assert!(first.end_ns < last.begin_ns);
+        assert!(last.end_ns < member.restored.ok_or("restored")?.begin_ns);
+    }
+    Ok(())
+}
+
+#[test]
+fn expired_block_read_does_not_trigger_another_sample_or_request() -> Result<(), String> {
+    let mut hw = Hardware::new()?;
+    let mut session = trial(100, 4)?;
+    start(&mut session, &mut hw);
+    hw.block_delay = 100;
+    assert_eq!(finish(&mut session, &mut hw)?, Outcome::NotIndicated);
+    assert_eq!(session.polls(), 1);
+    assert_eq!(hw.block_reads, [(0, 2)]);
+    let first = session.members()[0].blocks.first.ok_or("first")?;
+    assert!(first.begin_ns < session.deadline() && first.end_ns >= session.deadline());
+    assert_eq!(session.members()[0].blocks.last, Some(first));
+    assert_eq!(session.members()[1].blocks.first, None);
+    assert_restored(&session, &hw)?;
+    assert_eq!(hw.writes.len(), 4);
+    Ok(())
+}
+
+#[test]
+fn block_access_and_foreign_receipt_fail_but_restore_original_requests() -> Result<(), String> {
+    for foreign in [false, true] {
+        let mut hw = Hardware::new()?;
+        let mut session = trial(1000, 4)?;
+        start(&mut session, &mut hw);
+        if foreign {
+            hw.foreign_block = Some(1);
+        } else {
+            hw.fail_block = Some(1);
+        }
+        assert_eq!(finish(&mut session, &mut hw)?, Outcome::Failed);
+        assert_eq!(
+            session.failure(),
+            Some((
+                Some(1),
+                if foreign {
+                    Failure::Foreign
+                } else {
+                    Failure::Access(Fault::Read)
+                }
+            ))
+        );
+        assert_eq!(hw.block_reads, [(0, 2), (1, 2)]);
+        assert_restored(&session, &hw)?;
+        assert_eq!(session.members()[1].blocks.first.is_some(), foreign);
+        assert_eq!(hw.writes.len(), 4);
+    }
     Ok(())
 }

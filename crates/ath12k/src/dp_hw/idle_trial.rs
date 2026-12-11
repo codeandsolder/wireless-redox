@@ -8,9 +8,11 @@
 
 use super::{
     WBM_BASE, device,
-    observation::{Error as ReadError, IdleControl, IdleObservation, WbmIdleStatus},
+    observation::{
+        BlockIdleObservation, Error as ReadError, IdleControl, IdleObservation, WbmIdleStatus,
+    },
 };
-use crate::{srng_hw::Register, transport::BootIdentity};
+use crate::{ce_hw::Chip, srng_hw::Register, transport::BootIdentity};
 
 /// Exact ordinary request register; no software override is written.
 pub const REQUEST: Register = device(0x00a4_00cc);
@@ -103,6 +105,17 @@ impl Baseline {
         self.control.request | requested as u32
     }
 
+    /// Verify the original held request around the separate block sample.
+    /// No chip-specific debug word is interpreted as a fence.
+    #[must_use = "bind diagnostic registers to the original held request"]
+    pub fn matches_block(self, sample: BlockIdleObservation) -> bool {
+        let expected = IdleControl {
+            request: self.word(true),
+            ..self.control
+        };
+        sample.boot() == self.boot && sample.before == expected && sample.after == expected
+    }
+
     /// Reobserve the exact original configuration, with only the request
     /// bit optionally set. Dynamic idle indications may legitimately move.
     #[must_use = "verify the original request and unchanged companion configuration"]
@@ -139,6 +152,12 @@ pub trait Io {
     /// Any invalid or unavailable original mapping.
     fn sample(&mut self, member: usize) -> Result<Sample, Self::Error>;
 
+    /// Read the exact chip-specific REO, TQM and WBM register bank.
+    ///
+    /// # Errors
+    /// Invalid or unavailable original mapping.
+    fn block_sample(&mut self, member: usize) -> Result<BlockIdleObservation, Self::Error>;
+
     /// Change only the original `SW_IDLE_REQ` bit. The backend must freshly
     /// verify the exact expected baseline (assert: clear; restore: set)
     /// and deadline before writing. A failed operation may have written.
@@ -163,6 +182,37 @@ pub struct Timed {
     pub end_ns: u64,
     /// Actual original registers.
     pub sample: Sample,
+}
+
+/// One chip-specific observation bracketed by the original held request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BlockTimed {
+    /// Original paired poll index (one-based).
+    pub poll: u32,
+    /// Monotonic time before the block reads.
+    pub begin_ns: u64,
+    /// Monotonic time after the block reads.
+    pub end_ns: u64,
+    /// Original raw block registers and request brackets.
+    pub sample: BlockIdleObservation,
+}
+
+/// The first and latest actual block observations. A timeout can leave
+/// only the first observation or only one member of a subsequent pair.
+/// Never fill missing evidence with a previous poll's value.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct BlockHistory {
+    /// First actual observation.
+    pub first: Option<BlockTimed>,
+    /// Latest actual observation, equal to first when only one was read.
+    pub last: Option<BlockTimed>,
+}
+
+impl BlockHistory {
+    fn record(&mut self, sample: BlockTimed) {
+        self.first.get_or_insert(sample);
+        self.last = Some(sample);
+    }
 }
 
 /// Raw common sequencer/status transition. Do not assign semantics to
@@ -323,6 +373,8 @@ pub struct Member<E> {
     pub confirmed: bool,
     /// Actual held transition history.
     pub held: History,
+    /// Separate held chip-specific diagnostic observations.
+    pub blocks: BlockHistory,
     /// Original restore write was attempted (never blindly retried).
     pub restore_attempted: bool,
     /// Final exact original unrequested sample, if established.
@@ -380,6 +432,7 @@ impl<E: Copy> Session<E> {
                 attempted: false,
                 confirmed: false,
                 held: History::default(),
+                blocks: BlockHistory::default(),
                 restore_attempted: false,
                 restored: None,
                 rejected: None,
@@ -413,6 +466,12 @@ impl<E: Copy> Session<E> {
     #[must_use = "preserve actual request and restoration history"]
     pub const fn members(&self) -> &[Member<E>; 2] {
         &self.members
+    }
+
+    /// Original absolute request deadline; never extended for diagnostics.
+    #[must_use = "report the original time bound"]
+    pub const fn deadline(&self) -> u64 {
+        self.deadline
     }
 
     /// Actual number of paired observation passes.
@@ -592,6 +651,65 @@ impl<E: Copy> Session<E> {
         }
     }
 
+    #[inline(never)]
+    fn capture_blocks<I: Io<Error = E>>(&mut self, io: &mut I) -> bool {
+        // Only called after a complete original held poll. No extra reads
+        // once its absolute deadline expires. A late read is retained as
+        // historical evidence, but cannot extend polling or authorize writes.
+        for (member, chip) in [Chip::Ipq5332, Chip::Qcn6432].into_iter().enumerate() {
+            let begin_ns = match self.clock(io) {
+                Ok(now) if now < self.deadline => now,
+                Ok(_) => return false,
+                Err(reason) => {
+                    self.fail(member, reason);
+                    return false;
+                }
+            };
+            let sample = match io.block_sample(member) {
+                Ok(sample) => sample,
+                Err(error) => {
+                    self.fail(member, Failure::Access(error));
+                    return false;
+                }
+            };
+            let end_ns = match self.clock(io) {
+                Ok(now) => now,
+                Err(reason) => {
+                    self.fail(member, reason);
+                    return false;
+                }
+            };
+            self.members[member].blocks.record(BlockTimed {
+                poll: self.polls,
+                begin_ns,
+                end_ns,
+                sample,
+            });
+            if sample.chip() != chip || sample.boot() != self.boots[member] {
+                self.fail(member, Failure::Foreign);
+                return false;
+            }
+            if !self
+                .original(member)
+                .is_ok_and(|original| original.matches_block(sample))
+            {
+                self.fail(member, Failure::Configuration);
+                return false;
+            }
+            if sample.signals & !0x1f != 0
+                || sample.reo_status().is_none()
+                || sample.wbm_status().is_none()
+            {
+                self.fail(member, Failure::Status);
+                return false;
+            }
+            if end_ns >= self.deadline {
+                return false;
+            }
+        }
+        true
+    }
+
     fn poll<I: Io<Error = E>>(&mut self, io: &mut I) {
         match self.clock(io) {
             Ok(now) if now < self.deadline && self.polls < self.max_polls => (),
@@ -625,7 +743,17 @@ impl<E: Copy> Session<E> {
                 }
             }
         }
-        if indicated && timely {
+        let complete = indicated && timely;
+        // Observe block-specific residuals on the first fully held poll
+        // and, when there is time, the final poll. Never add a new
+        // publication, retry a failed sample, or extend the deadline.
+        if timely && (self.polls == 1 || complete || self.polls == self.max_polls) {
+            timely = self.capture_blocks(io);
+            if self.phase != Phase::Poll {
+                return; // the original failure owns restoration
+            }
+        }
+        if complete {
             self.start_restore(Outcome::Indicated);
         } else if !timely || self.polls == self.max_polls {
             self.start_restore(Outcome::NotIndicated);
