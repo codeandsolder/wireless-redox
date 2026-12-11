@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
+#[path = "support/mcu_rx.rs"]
+mod mcu_rx;
 use std::collections::VecDeque;
 use std::num::NonZeroU64;
 use wireless_mt7925::{
     firmware::Transport,
     mcu::{Command, Destination, LegacyKind, Response},
     pci::RingKind,
-    session::{self, Epoch, Event, Session},
-    transport::{Error, Link, Publication, Received, SessionTransport},
+    session::{self, Epoch, Session},
+    transport::{Error, Link, Observation, Publication, Received, SessionTransport},
 };
 
 const EPOCH: Epoch = Epoch {
@@ -22,6 +24,8 @@ const CMD: Command = Command::Legacy {
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Frame {
     epoch: Epoch,
+    ring: RingKind,
+    origin: Option<wireless_mt7925::mcu_rx::Origin>,
     data: Vec<u8>,
     delay: u64,
 }
@@ -34,6 +38,8 @@ fn packet(seq: u8, option: u8) -> Frame {
     data[44] = 42;
     Frame {
         epoch: EPOCH,
+        ring: RingKind::RxMcu,
+        origin: None,
         data,
         delay: 1,
     }
@@ -51,12 +57,15 @@ enum Fault {
 
 #[derive(Debug, Default)]
 struct Mock {
+    ingress: mcu_rx::Fixture,
     clock: u64,
     queue: VecDeque<Frame>,
     writes: Vec<(RingKind, Vec<u8>, Vec<u8>)>,
     events: Vec<u8>,
+    origins: Vec<wireless_mt7925::mcu_rx::Origin>,
     deadlines: Vec<u64>,
     publication: Option<Publication<u8>>,
+    publication_boundary: Option<wireless_mt7925::mcu_rx::Boundary>,
     script: VecDeque<Option<Publication<u8>>>,
     fault: Fault,
 }
@@ -68,12 +77,19 @@ impl Link for Mock {
         ring: RingKind,
         header: &[u8],
         payload: &[u8],
-    ) -> Result<(), Publication<u8>> {
+    ) -> Result<wireless_mt7925::mcu_rx::Boundary, Publication<u8>> {
         self.writes.push((ring, header.to_vec(), payload.to_vec()));
         self.script
             .pop_front()
             .unwrap_or_else(|| self.publication.take())
-            .map_or(Ok(()), Err)
+            .map_or_else(
+                || {
+                    Ok(self
+                        .publication_boundary
+                        .unwrap_or_else(|| self.ingress.boundary()))
+                },
+                Err,
+            )
     }
 
     fn now_ms(&self) -> u64 {
@@ -90,9 +106,17 @@ impl Link for Mock {
             return Ok(None);
         };
         self.clock += frame.delay;
+        let origin = if let Some(origin) = frame.origin {
+            Ok(origin)
+        } else if frame.epoch == EPOCH {
+            self.ingress.stamp(frame.ring, self.clock)
+        } else {
+            mcu_rx::Fixture::new(frame.epoch).stamp(frame.ring, self.clock)
+        }
+        .map_err(|_| 1_u8)?;
         if self.fault == Fault::Extent {
             return Ok(Some(Received {
-                epoch: frame.epoch,
+                origin,
                 len: scratch.len() + 1,
             }));
         }
@@ -101,17 +125,15 @@ impl Link for Mock {
             .get_mut(..len)
             .ok_or(8_u8)?
             .copy_from_slice(&frame.data);
-        Ok(Some(Received {
-            epoch: frame.epoch,
-            len,
-        }))
+        Ok(Some(Received { origin, len }))
     }
 
-    fn event(&mut self, event: Event<'_>) -> Result<(), u8> {
+    fn event(&mut self, event: Observation<'_>) -> Result<(), u8> {
         if self.fault == Fault::Event {
             return Err(3);
         }
-        self.events.push(event.id);
+        self.events.push(event.event().id);
+        self.origins.push(*event.origin());
         Ok(())
     }
 
@@ -276,8 +298,8 @@ mod hif {
         bytes
     }
 
-    fn result(payload: &[u8]) -> Frame {
-        let mut frame = packet(0, 4);
+    fn result(sequence: u8, payload: &[u8]) -> Frame {
+        let mut frame = packet(sequence, 6);
         frame.data.truncate(44);
         frame.data[36] = hif::EVENT;
         frame.data.extend_from_slice(payload);
@@ -344,12 +366,23 @@ mod hif {
     #[test]
     fn qualified_suspend_and_resume_preserve_other_events() -> Result<(), String> {
         let mut link = Mock::default();
-        let mut old = result(&body(true, 2, 2));
+        let mut old = result(1, &body(true, 2, 2));
         old.epoch.generation = NonZeroU64::MIN.saturating_add(1);
-        let mut solicited = result(&body(true, 2, 2));
+        let mut solicited = result(1, &body(true, 2, 2));
         solicited.data[38] = 0;
-        link.queue
-            .extend([old, solicited, packet(0, 4), result(&body(true, 2, 2))]);
+        let mut legacy_collision = result(1, &body(false, 0, 0));
+        legacy_collision.data[38] = 4;
+        let mut wrong_ring = result(1, &body(false, 0, 0));
+        wrong_ring.ring = RingKind::RxData;
+        link.queue.extend([
+            old,
+            solicited,
+            packet(0, 4),
+            wrong_ring,
+            legacy_collision,
+            result(15, &body(false, 0, 0)),
+            result(1, &body(true, 2, 2)),
+        ]);
         let mut session = Session::new(EPOCH);
         let mut owner = Owner::new(EPOCH, Interface::Pcie);
         let mut scratch = [0; 128];
@@ -363,18 +396,230 @@ mod hif {
                 Err(Failure::Admission(hif::Error::State))
             );
         }
-        link.queue.push_back(result(&body(false, 1, 0)));
+        link.queue.push_back(result(2, &body(false, 1, 0)));
         let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
         check(owner.transition(&mut transport, false))?;
         assert_eq!(owner.state(), State::Active);
-        assert_eq!(link.events, [9]);
-        assert_eq!(link.deadlines, [3000, 3000, 3000, 3000, 3004]);
+        assert_eq!(link.events, [9, hif::EVENT, hif::EVENT, hif::EVENT]);
+        assert_eq!(
+            link.deadlines,
+            [3000, 3000, 3000, 3000, 3000, 3000, 3000, 3007]
+        );
         assert_eq!(link.writes.len(), 2);
         assert_eq!(link.writes[0].0, RingKind::TxMcu);
         assert_eq!(link.writes[0].1[34], 7);
         assert_eq!(link.writes[0].2, hif::request(Interface::Pcie, true));
         assert_eq!(link.writes[1].2, hif::request(Interface::Pcie, false));
         Ok(())
+    }
+
+    #[test]
+    fn captured_hif_events_cross_sequence_wrap() -> Result<(), String> {
+        // Literal body from the 2026-12-10 Wyse firmware capture.
+        let suspended = [
+            0, 0, 0, 0, 0, 0, 0x14, 0, 7, 0, 0, 0, 0, 0, 0, 0, 2, 2, 2, 1, 0, 0, 0, 0,
+        ];
+        let mut resumed = suspended;
+        resumed[19] = 0;
+        let mut link = Mock::default();
+        let mut session = Session::new(EPOCH);
+        let mut owner = Owner::new(EPOCH, Interface::Pcie);
+        let mut scratch = [0; 128];
+        // Advance the actual session to the first captured HIF sequence.
+        for _ in 0..9 {
+            let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+            check(transport.send(CMD, &[]))?;
+        }
+        let sequences = [
+            10, 11, 12, 13, 14, 15, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
+        ];
+        for (i, sequence) in sequences.into_iter().enumerate() {
+            let suspend = i % 2 == 0;
+            let payload = if suspend { &suspended } else { &resumed };
+            link.queue.push_back(result(sequence, payload));
+            let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+            check(owner.transition(&mut transport, suspend))?;
+            assert_eq!(
+                owner.state(),
+                if suspend {
+                    State::Suspended
+                } else {
+                    State::Active
+                }
+            );
+            assert!(transport.is_idle());
+        }
+        assert_eq!(
+            link.writes[9..]
+                .iter()
+                .map(|(_, header, _)| header[39])
+                .collect::<Vec<_>>(),
+            sequences
+        );
+        assert_eq!(link.events, [] as [u8; 0]);
+        Ok(())
+    }
+
+    #[test]
+    fn physical_gate_requires_pse_both_mac_gates_and_firmware_flag() -> Result<(), String> {
+        use wireless_mt7925::{
+            board_policy::Digests,
+            hif::{GateObservation, PcieGateLayout},
+        };
+        let layout = PcieGateLayout::qualify(Digests::WYSE).ok_or("qualified image")?;
+        let mut unrelated = Digests::WYSE;
+        unrelated.ram[0] ^= 1;
+        assert!(PcieGateLayout::qualify(unrelated).is_none());
+        // Actual suspended/after words in all five ARB readback cycles.
+        for (gate, flag, arb, reset, expected) in [
+            (0x1b00, 0x10000, 0xf000_7700, 0, true),
+            (0, 0, 0xf000_7400, 1, false),
+        ] {
+            let sample = |addr| -> Result<u32, u32> {
+                match addr {
+                    0x0221_bf74 => Ok(7),
+                    0x0221_bf78 => Ok(0xe003_08c4),
+                    0x0223_009c => Ok(0),
+                    0x820c_80b4 => Ok(gate),
+                    0x0223_01a4 => Ok(flag),
+                    0x820e_3000 | 0x820f_3000 => Ok(arb),
+                    0x820e_3014 | 0x820f_3014 => Ok(reset),
+                    _ => Err(addr),
+                }
+            };
+            assert_eq!(
+                layout.observe(expected, sample),
+                Ok(GateObservation::Confirmed)
+            );
+            assert_eq!(
+                layout.observe(!expected, sample),
+                Ok(GateObservation::Pending)
+            );
+            check_gate_access(layout, expected, sample);
+            for bit in [8, 9, 11, 12] {
+                assert_eq!(
+                    layout.observe(expected, |addr| if addr == 0x820c_80b4 {
+                        Ok(gate ^ (1 << bit))
+                    } else {
+                        sample(addr)
+                    }),
+                    Ok(GateObservation::Pending)
+                );
+            }
+            assert_eq!(
+                layout.observe(expected, |addr| if addr == 0x0221_bf78 {
+                    Ok(0xe003_08c0)
+                } else {
+                    sample(addr)
+                }),
+                Ok(GateObservation::LayoutMismatch)
+            );
+            assert_eq!(
+                layout.observe(expected, |addr| if addr == 0x0223_009c {
+                    Ok(1)
+                } else {
+                    sample(addr)
+                }),
+                Ok(GateObservation::LayoutMismatch)
+            );
+            check_arb_transition(layout, expected, arb, reset, sample);
+            let mut seen = 0;
+            assert_eq!(
+                layout.observe(expected, |addr| {
+                    if addr == 0x0223_01a4 {
+                        seen += 1;
+                        if seen == 2 {
+                            return Ok(flag ^ 0x10000);
+                        }
+                    }
+                    sample(addr)
+                }),
+                Ok(GateObservation::Pending)
+            );
+        }
+        Ok(())
+    }
+
+    fn check_gate_access(
+        layout: wireless_mt7925::hif::PcieGateLayout,
+        expected: bool,
+        sample: impl Fn(u32) -> Result<u32, u32>,
+    ) {
+        use wireless_mt7925::hif::GateObservation;
+        for address in [
+            0x0221_bf74,
+            0x0221_bf78,
+            0x0223_009c,
+            0x820c_80b4,
+            0x0223_01a4,
+            0x820e_3000,
+            0x820f_3000,
+            0x820e_3014,
+            0x820f_3014,
+        ] {
+            assert_eq!(
+                layout.observe(expected, |addr| if addr == address {
+                    Ok(u32::MAX)
+                } else {
+                    sample(addr)
+                }),
+                Ok(GateObservation::Unavailable)
+            );
+            assert_eq!(
+                layout.observe(expected, |addr| if addr == address {
+                    Err(addr)
+                } else {
+                    sample(addr)
+                }),
+                Err(address)
+            );
+        }
+    }
+
+    fn check_arb_transition(
+        layout: wireless_mt7925::hif::PcieGateLayout,
+        expected: bool,
+        arb: u32,
+        reset: u32,
+        sample: impl Fn(u32) -> Result<u32, u32>,
+    ) {
+        use wireless_mt7925::hif::GateObservation;
+        for address in [0x820e_3000, 0x820f_3000] {
+            for bad in [0, arb ^ (1 << 8), arb ^ (1 << 9)] {
+                for changed_sample in [1, 2] {
+                    let mut seen = 0;
+                    assert_eq!(
+                        layout.observe(expected, |addr| {
+                            if addr == address {
+                                seen += 1;
+                                if seen == changed_sample {
+                                    return Ok(bad);
+                                }
+                            }
+                            sample(addr)
+                        }),
+                        Ok(GateObservation::Pending)
+                    );
+                }
+            }
+        }
+        for address in [0x820e_3014, 0x820f_3014] {
+            for changed_sample in [1, 2] {
+                let mut seen = 0;
+                assert_eq!(
+                    layout.observe(expected, |addr| {
+                        if addr == address {
+                            seen += 1;
+                            if seen == changed_sample {
+                                return Ok(reset | 4);
+                            }
+                        }
+                        sample(addr)
+                    }),
+                    Ok(GateObservation::Pending)
+                );
+            }
+        }
     }
 
     #[test]
@@ -422,7 +667,7 @@ mod hif {
             let mut bytes = idle;
             bytes[index] = value;
             let mut link = Mock::default();
-            link.queue.push_back(result(&bytes));
+            link.queue.push_back(result(1, &bytes));
             let mut owner = Owner::new(EPOCH, Interface::Pcie);
             let mut session = Session::new(EPOCH);
             let mut scratch = [0; 128];
@@ -458,7 +703,7 @@ mod hif {
         );
         assert_eq!(owner.state(), State::Active);
         assert!(transport.is_idle());
-        link.queue.push_back(result(&body(true, 2, 2)));
+        link.queue.push_back(result(2, &body(true, 2, 2)));
         let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
         check(owner.transition(&mut transport, true))?;
         link.publication = Some(Publication::Unpublished(8));
@@ -497,7 +742,7 @@ mod hif {
         let mut session = Session::new(EPOCH);
         let mut unrelated = packet(0, 4);
         unrelated.delay = 1500;
-        let mut late = result(&body(true, 2, 2));
+        let mut late = result(1, &body(true, 2, 2));
         late.delay = 1500;
         link.queue.extend([unrelated, late]);
         let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
@@ -538,7 +783,7 @@ mod hif {
             ]
         );
         assert!(link.writes[0].2[30..].iter().all(|&b| b == 0));
-        link.queue.push_back(result(&body(true, 2, 2)));
+        link.queue.push_back(result(3, &body(true, 2, 2)));
         {
             let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
             check(policy.suspend(&mut transport, &mut hif))?;
@@ -561,7 +806,7 @@ mod hif {
             assert!(policy.resume_pending(&hif));
             assert_eq!(hif.state(), State::Suspended);
         }
-        link.queue.push_back(result(&body(false, 1, 0)));
+        link.queue.push_back(result(5, &body(false, 1, 0)));
         link.script
             .extend([None, Some(Publication::Unpublished(6))]);
         {
@@ -660,7 +905,7 @@ mod hif {
         let mut session = Session::new(EPOCH);
         let mut scratch = [0; 128];
         link.queue
-            .extend([result(&body(true, 2, 2)), result(&body(false, 1, 0))]);
+            .extend([result(2, &body(true, 2, 2)), result(3, &body(false, 1, 0))]);
         let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
         check(policy.set(&mut transport, Policy::AllowDeepSleep))?;
         check(policy.suspend(&mut transport, &mut hif))?;
@@ -734,4 +979,375 @@ mod hif {
         assert!(transport.is_idle());
         Ok(())
     }
+}
+
+fn diagnostic(seq: u8, data: Option<&[u8]>) -> Frame {
+    // Exact captured control descriptor, with the synthetic test session's
+    // sequence substituted; other responses use the recovered text format.
+    let mut frame = packet(seq, 2);
+    frame.data = include_bytes!("fixtures/chip-config-test0.bin")[4..].to_vec();
+    frame.data[37] = seq;
+    if let Some(data) = data {
+        let length = u16::try_from(data.len()).unwrap_or_default();
+        frame.data[56..58].copy_from_slice(&length.to_le_bytes());
+        frame.data[60..].fill(0);
+        frame.data[60..60 + data.len()].copy_from_slice(data);
+    }
+    frame
+}
+
+#[test]
+fn diagnostic_exchange_uses_original_ticket_and_admission_not_queued_sequence() -> Result<(), String>
+{
+    use wireless_mt7925::hminfo::{self, Probe};
+    let mut link = Mock::default();
+    let mut old = diagnostic(1, Some(b"wrong old diagnostic\0"));
+    let old_origin = link
+        .ingress
+        .stamp(RingKind::RxMcu, 1)
+        .map_err(|e| format!("{e:?}"))?;
+    old.origin = Some(old_origin);
+    let mut event = packet(1, 6);
+    event.origin = Some(
+        link.ingress
+            .stamp(RingKind::RxData, 2)
+            .map_err(|e| format!("{e:?}"))?,
+    );
+
+    link.clock = 2;
+    let mut wrong_id = diagnostic(1, None);
+    wrong_id.data[36] = 8;
+    let mut fresh = diagnostic(1, None);
+    fresh.ring = RingKind::RxData;
+    link.queue
+        .extend([old, event, wrong_id, diagnostic(2, None), fresh.clone()]);
+    let mut session = Session::new(EPOCH);
+    let mut scratch = [0; 512];
+    let mut output = [0xab; hminfo::RESPONSE_LEN];
+    let mut capture = hminfo::Capture::new(&mut output);
+    {
+        let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+        let receipt = Probe::Control
+            .exchange(&mut transport, &mut capture)
+            .map_err(|e| format!("{e:?}"))?;
+        assert_eq!(receipt.matched().probe(), Probe::Control);
+        assert_eq!(receipt.matched().ticket().sequence().get(), 1);
+        assert_eq!(receipt.matched().origin().serial().get(), 5);
+        assert_eq!(receipt.matched().origin().ring(), RingKind::RxData);
+        assert_eq!(receipt.matched().origin().stamp().ticks, 7);
+        assert_eq!(receipt.packet().as_slice(), fresh.data);
+        assert_eq!(
+            receipt.record().map_err(|e| format!("{e:?}"))?.data,
+            b"string\0"
+        );
+        assert!(transport.is_idle());
+    }
+    assert_eq!(link.events, [9]);
+    assert_eq!(link.origins[0].serial().get(), 2);
+    assert_eq!(link.writes.len(), 1);
+    assert_eq!(link.writes[0].0, RingKind::TxMcu);
+    assert_eq!(link.writes[0].1[34], 0x0e);
+    assert_eq!(link.writes[0].1[39], 1);
+    assert_eq!(link.writes[0].1[43], 6);
+    assert_eq!(link.writes[0].2, Probe::Control.encode());
+    assert_eq!(link.deadlines, [3002; 5]);
+    Ok(())
+}
+
+#[test]
+fn diagnostic_exchange_validates_complete_selected_snapshot_and_faults_on_rejection()
+-> Result<(), String> {
+    use wireless_mt7925::{
+        hminfo::{self, Probe, ProbeBand},
+        transport::CheckedFailure,
+    };
+    let cases: [(Probe, &[u8], bool); 5] = [
+        (Probe::Control, b"string\0", true),
+        (Probe::Control, b"not control\0", false),
+        (Probe::Station(ProbeBand::Zero), b"", true),
+        (Probe::Throughput, b"2gAirTimeRatio=1, 2gRxPhyRate=2, 2gTput=3\n", false),
+        (Probe::Throughput, b"2gAirTimeRatio=1, 2gRxPhyRate=2, 2gTput=3\n5gAirTimeRatio=4, 5gRxPhyRate=5, 5gTput=6\n6gAirTimeRatio=7, 6gRxPhyRate=8, 6gTput=9\n", true),
+    ];
+    for (probe, data, expected) in cases {
+        let mut link = Mock::default();
+
+        let mut session = Session::new(EPOCH);
+        let mut scratch = [0; 512];
+        let mut output = [0xab; hminfo::RESPONSE_LEN];
+        let mut capture = hminfo::Capture::new(&mut output);
+        let frame = diagnostic(1, Some(data));
+        link.queue.push_back(frame.clone());
+        let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+        let result = probe.exchange(&mut transport, &mut capture);
+        if expected {
+            let receipt = result.map_err(|e| format!("{e:?}"))?;
+            assert_eq!(receipt.matched().probe(), probe);
+            assert_eq!(receipt.packet().as_slice(), frame.data);
+            assert!(transport.is_idle());
+        } else {
+            assert_eq!(
+                result,
+                Err(CheckedFailure::Rejected(hminfo::Error::Snapshot))
+            );
+            assert_eq!(capture.packet(), Some(frame.data.as_slice()));
+            assert_eq!(capture.qualified(), Err(hminfo::Error::Snapshot));
+            assert_eq!(
+                transport.send(CMD, &[]),
+                Err(Error::Session(session::Error::RecoveryRequired))
+            );
+        }
+        assert_eq!(link.writes.len(), 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn diagnostic_boundary_epoch_clock_timeout_and_malformed_envelope() -> Result<(), String> {
+    use wireless_mac80211::telemetry::Clock;
+    use wireless_mt7925::{
+        hminfo::{self, Probe},
+        mcu_rx::Sequencer,
+        transport::CheckedFailure,
+    };
+    for case in 0..4 {
+        let mut link = Mock::default();
+        let boundary = match case {
+            0 => mcu_rx::Fixture::new(Epoch {
+                generation: NonZeroU64::MIN.saturating_add(1),
+                ..EPOCH
+            })
+            .boundary(),
+            1 => Sequencer::new(
+                EPOCH,
+                Clock {
+                    domain: EPOCH.device,
+                    hz: NonZeroU64::MIN,
+                },
+            )
+            .boundary(),
+            2 => {
+                let mut old = diagnostic(1, None);
+                old.origin = Some(
+                    link.ingress
+                        .stamp(RingKind::RxMcu, 1)
+                        .map_err(|e| format!("{e:?}"))?,
+                );
+                link.queue.push_back(old);
+                link.ingress.boundary()
+            }
+            _ => link.ingress.boundary(),
+        };
+        link.publication_boundary = Some(boundary);
+        if case == 1 || case == 3 {
+            let mut frame = diagnostic(1, None);
+            if case == 3 {
+                frame.data[0] = 0;
+            }
+            link.queue.push_back(frame);
+        }
+        let mut scratch = [0; 512];
+        let mut output = [0xab; hminfo::RESPONSE_LEN];
+        let mut capture = hminfo::Capture::new(&mut output);
+        let mut session = Session::new(EPOCH);
+        let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+        let result = Probe::Control.exchange(&mut transport, &mut capture);
+        match case {
+            0 | 1 => assert_eq!(
+                result,
+                Err(CheckedFailure::Transport(Error::InvalidBoundary))
+            ),
+            2 => assert_eq!(result, Err(CheckedFailure::Transport(Error::Timeout))),
+            _ => assert_eq!(
+                result,
+                Err(CheckedFailure::Rejected(hminfo::Error::Envelope))
+            ),
+        }
+        if case == 3 {
+            assert_eq!(capture.packet().map(|bytes| bytes[0]), Some(0));
+            assert_eq!(capture.qualified(), Err(hminfo::Error::Envelope));
+        } else {
+            assert_eq!(capture.packet(), None);
+            assert_eq!(capture.matched(), None);
+        }
+        assert!(!transport.is_idle());
+        assert_eq!(link.writes.len(), 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn diagnostic_capture_retains_exact_rejected_extent_and_clears_previous_evidence()
+-> Result<(), String> {
+    use wireless_mt7925::{
+        hminfo::{self, Probe},
+        transport::CheckedFailure,
+    };
+    let mut link = Mock::default();
+
+    let first = diagnostic(1, None);
+    let mut oversized = diagnostic(2, None);
+    oversized.data.extend_from_slice(&[0x5a; 32]);
+    link.queue.extend([first, oversized.clone()]);
+    let mut session = Session::new(EPOCH);
+    let mut scratch = [0; 512];
+    let mut storage = [0xab; hminfo::RESPONSE_LEN];
+    let mut capture = hminfo::Capture::new(&mut storage);
+    let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+    Probe::Control
+        .exchange(&mut transport, &mut capture)
+        .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(
+        capture
+            .qualified()
+            .map_err(|e| format!("{e:?}"))?
+            .matched()
+            .ticket()
+            .sequence()
+            .get(),
+        1
+    );
+    // Original admission boundary for the next command. This test has
+    // exclusive producer ownership; no old response can arrive later.
+
+    let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+    let needed = oversized.data.len();
+    assert_eq!(
+        Probe::Control.exchange(&mut transport, &mut capture),
+        Err(CheckedFailure::Rejected(hminfo::Error::CaptureCapacity {
+            needed
+        }))
+    );
+    assert_eq!(capture.packet(), None);
+    let matched = capture.matched().ok_or("lost oversize reply identity")?;
+    assert_eq!(matched.extent(), needed);
+    assert_eq!(matched.ticket().sequence().get(), 2);
+    assert_eq!(
+        capture.qualified(),
+        Err(hminfo::Error::CaptureCapacity { needed })
+    );
+    assert!(!transport.is_idle());
+    // The failed new invocation must not accidentally expose the prior
+    // accepted packet as its own response.
+    assert_eq!(
+        Probe::Control.exchange(&mut transport, &mut capture),
+        Err(CheckedFailure::Transport(Error::Session(
+            session::Error::RecoveryRequired
+        )))
+    );
+    assert_eq!(capture.matched(), None);
+    assert_eq!(capture.packet(), None);
+    assert_eq!(capture.qualified(), Err(hminfo::Error::NoCapture));
+    Ok(())
+}
+
+#[test]
+fn diagnostic_reused_wire_sequence_cannot_match_preexisting_reply() -> Result<(), String> {
+    use wireless_mt7925::hminfo::{self, Probe};
+
+    let mut link = Mock::default();
+    let mut session = Session::new(EPOCH);
+    let mut scratch = [0; 512];
+    let mut storage = [0; hminfo::RESPONSE_LEN];
+    let mut capture = hminfo::Capture::new(&mut storage);
+
+    link.queue.push_back(diagnostic(1, None));
+    let first = {
+        let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+        let receipt = Probe::Control
+            .exchange(&mut transport, &mut capture)
+            .map_err(|e| format!("{e:?}"))?;
+        let first = receipt.matched();
+        for _ in 0..14 {
+            transport.send(CMD, &[]).map_err(|e| format!("{e:?}"))?;
+        }
+        first
+    };
+    let mut previous = diagnostic(1, Some(b"stale\0"));
+    previous.origin = Some(
+        link.ingress
+            .stamp(RingKind::RxMcu, link.clock)
+            .map_err(|e| format!("{e:?}"))?,
+    );
+
+    link.queue.extend([previous, diagnostic(1, None)]);
+    let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+    let second = Probe::Control
+        .exchange(&mut transport, &mut capture)
+        .map_err(|e| format!("{e:?}"))?
+        .matched();
+    assert_eq!(first.ticket().sequence(), second.ticket().sequence());
+    assert_ne!(first.ticket(), second.ticket());
+    assert_ne!(first.origin(), second.origin());
+    assert!(transport.is_idle());
+    capture.clear();
+    assert_eq!(capture.qualified(), Err(hminfo::Error::NoCapture));
+    assert_eq!(capture.packet(), None);
+    Ok(())
+}
+
+#[test]
+fn ordinary_exchange_ignores_response_admitted_before_publication() -> Result<(), String> {
+    let mut link = Mock::default();
+    let mut stale = packet(1, 0);
+    stale.data[44] = 17;
+    stale.origin = Some(
+        link.ingress
+            .stamp(RingKind::RxMcu, 0)
+            .map_err(|e| format!("{e:?}"))?,
+    );
+    let mut unsolicited = packet(0, 6);
+    unsolicited.origin = Some(
+        link.ingress
+            .stamp(RingKind::RxData, 0)
+            .map_err(|e| format!("{e:?}"))?,
+    );
+    link.queue.extend([stale, unsolicited, packet(1, 0)]);
+    let mut session = Session::new(EPOCH);
+    let mut scratch = [0; 64];
+    let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+    assert_eq!(
+        transport
+            .transact(CMD, session::Reply::Expected, &[])
+            .map_err(|e| format!("{e:?}"))?,
+        Response::Data(&[42])
+    );
+    assert!(transport.is_idle());
+    assert_eq!(link.events, [9]);
+    assert_eq!(link.deadlines, [3000; 3]);
+    Ok(())
+}
+
+#[test]
+fn sequence_echo_wait_delivers_prepublication_events_without_completing() -> Result<(), String> {
+    let mut link = Mock::default();
+    let mut stale = packet(1, 6);
+    stale.data[36] = 0x0d;
+    stale.data[44] = 17;
+    stale.origin = Some(
+        link.ingress
+            .stamp(RingKind::RxMcu, 0)
+            .map_err(|e| format!("{e:?}"))?,
+    );
+    let mut fresh = packet(1, 6);
+    fresh.data[36] = 0x0d;
+    link.queue.extend([stale, fresh]);
+    let mut session = Session::new(EPOCH);
+    let mut scratch = [0; 64];
+    let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+    let observed = transport
+        .send_and_wait_unified_mcu_event(
+            Command::Unified {
+                id: 7,
+                operation: wireless_mt7925::mcu::Operation::Set,
+            },
+            &[],
+            0x0d,
+            |event| Ok::<_, u8>(event.event().payload[0]),
+        )
+        .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(observed, 42);
+    assert!(transport.is_idle());
+    assert_eq!(link.events, [0x0d]);
+    assert_eq!(link.deadlines, [3000; 2]);
+    Ok(())
 }

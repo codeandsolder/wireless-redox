@@ -438,7 +438,12 @@ impl<T, C: Completions<Mapped<T>>> TxService<Mapped<T>, C> {
 pub(crate) trait MacRx {
     fn discontinuity(&mut self, epoch: Epoch);
     fn reverse_context(&mut self, epoch: Epoch, metadata: &Metadata) -> Option<Context>;
-    fn data(&mut self, epoch: Epoch, frame: rx_normalize::Frame<'_, '_, CpuPacket>) -> Result;
+    fn data(
+        &mut self,
+        epoch: Epoch,
+        kind: RingKind,
+        frame: rx_normalize::Frame<'_, '_, CpuPacket>,
+    ) -> Result;
     fn status(&mut self, epoch: Epoch, status: Status) -> Result;
     fn malformed(&mut self, epoch: Epoch, packet: PacketKind, error: mac_rx::Error);
 }
@@ -463,12 +468,12 @@ impl<M: MacRx, S: ReceiveSink> ReceiveSink for MacSink<M, S> {
         frame: &mut rx::Frame<'_, CpuPacket>,
     ) -> Result {
         match packet {
-            PacketKind::Normal => {
+            PacketKind::Normal | PacketKind::NormalMcu => {
                 let parsed = rx_normalize::Frame::parse(frame, |metadata| {
                     self.mac.reverse_context(epoch, metadata)
                 });
                 match parsed {
-                    Ok(frame) => self.mac.data(epoch, frame),
+                    Ok(frame) => self.mac.data(epoch, kind, frame),
                     Err(error) => {
                         self.mac.malformed(epoch, packet, error);
                         Ok(())

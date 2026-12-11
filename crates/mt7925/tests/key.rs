@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
+#[path = "support/mcu_rx.rs"]
+mod mcu_rx;
 use core::num::NonZeroU64;
 use wireless_mac80211::{
     rx_fragments::PacketNumber,
@@ -7,10 +9,10 @@ use wireless_mac80211::{
 use wireless_mt7925::{
     key::{Batch, Binding, Error, Failure, Inventory, PAYLOAD_LEN},
     pci::RingKind,
-    session::{Epoch, Event, Session},
+    session::{Epoch, Session},
     station::{self, Registry},
     status::Station,
-    transport::{Link, Publication, Received, SessionTransport},
+    transport::{Link, Observation, Publication, Received, SessionTransport},
 };
 const EPOCH: Epoch = Epoch {
     device: NonZeroU64::MIN,
@@ -79,6 +81,7 @@ enum Mode {
 }
 #[derive(Debug)]
 struct Mock {
+    ingress: mcu_rx::Fixture,
     mode: Mode,
     attempts: usize,
     payloads: Vec<[u8; PAYLOAD_LEN]>,
@@ -87,6 +90,7 @@ struct Mock {
 impl Mock {
     const fn new(mode: Mode) -> Self {
         Self {
+            ingress: mcu_rx::Fixture::new(EPOCH),
             mode,
             attempts: 0,
             payloads: Vec::new(),
@@ -101,7 +105,7 @@ impl Link for Mock {
         ring: RingKind,
         header: &[u8],
         payload: &[u8],
-    ) -> Result<(), Publication<u8>> {
+    ) -> Result<wireless_mt7925::mcu_rx::Boundary, Publication<u8>> {
         assert_eq!(ring, RingKind::TxMcu);
         assert_eq!(header[34], 3);
         self.attempts += 1;
@@ -122,7 +126,7 @@ impl Link for Mock {
         self.reply[38] = 2;
         self.reply[44] = 3;
         self.reply[48] = u8::from(matches!(self.mode,Mode::Rejected(n) if n==self.attempts));
-        Ok(())
+        Ok(self.ingress.boundary())
     }
     fn now_ms(&self) -> u64 {
         0
@@ -130,11 +134,11 @@ impl Link for Mock {
     fn receive(&mut self, scratch: &mut [u8], _: u64) -> Result<Option<Received>, u8> {
         scratch[..52].copy_from_slice(&self.reply);
         Ok(Some(Received {
-            epoch: EPOCH,
+            origin: self.ingress.stamp(RingKind::RxMcu, 0).map_err(|_| 1_u8)?,
             len: 52,
         }))
     }
-    fn event(&mut self, _: Event<'_>) -> Result<(), u8> {
+    fn event(&mut self, _: Observation<'_>) -> Result<(), u8> {
         Ok(())
     }
     fn flush_firmware(&mut self, _: u64) -> Result<(), u8> {
@@ -541,5 +545,91 @@ fn live_mlo_extension_programs_only_new_wcid_and_preserves_replay() -> Result<()
     assert_eq!(keys.floor(identity, Traffic::NonQos)?, Some(number));
     registry.cancel_close(left.station)?;
     registry.activate(left.station)?;
+    Ok(())
+}
+
+#[test]
+fn first_pairwise_install_preserves_live_wcid_and_rejects_rekey_fast_path() -> Result<(), Error> {
+    let mut registry = Registry::new(EPOCH);
+    let (_, left) = peer(&mut registry, 0)?;
+    let (_, right) = peer(&mut registry, 1)?;
+    let original = [
+        registry.record(left.station)?,
+        registry.record(right.station)?,
+    ];
+    let mut keys = Keys::new(Scope::Pairwise { peer: PEER }, false);
+    let operation = stage(&mut keys, Algorithm::Ccmp128, 0)?;
+    let mut inventory = Inventory::new();
+    let mut mock = Mock::new(Mode::Accepted);
+    assert_eq!(
+        execute(
+            &Batch::initial(&registry, &keys, operation, &[right, left], &mut inventory)?,
+            &mut keys,
+            &mut mock,
+            &mut registry,
+        ),
+        Ok(())
+    );
+    for before in original {
+        let after = registry.record(before.station)?;
+        assert_eq!(after.phase, station::Phase::Active);
+        assert_eq!(after.activation(), before.activation());
+        assert_eq!(after.data_key(), Some(operation.identity()));
+    }
+    assert_eq!(mock.payloads.len(), 2);
+    assert_eq!(
+        keys.floor(operation.identity(), Traffic::NonQos)?,
+        PacketNumber::new(7)
+    );
+    let remove = keys.begin_remove(operation.identity())?;
+    assert!(matches!(
+        Batch::initial(&registry, &keys, remove, &[left, right], &mut inventory),
+        Err(Error::Reinstall)
+    ));
+    Ok(())
+}
+
+#[test]
+fn first_group_install_leaves_pairwise_owner_and_activation_unchanged() -> Result<(), Error> {
+    let mut registry = Registry::new(EPOCH);
+    let (interface, binding) = peer(&mut registry, 0)?;
+    let mut ptk = Keys::new(Scope::Pairwise { peer: PEER }, false);
+    let mut inventory = Inventory::new();
+    let op = stage(&mut ptk, Algorithm::Ccmp128, 0)?;
+    let mut mock = Mock::new(Mode::Accepted);
+    assert_eq!(
+        execute(
+            &Batch::initial(&registry, &ptk, op, &[binding], &mut inventory)?,
+            &mut ptk,
+            &mut mock,
+            &mut registry
+        ),
+        Ok(())
+    );
+    let peer_before = registry.record(binding.station)?;
+    let interface_before = registry.record(interface)?;
+    let mut gtk = Keys::new(
+        Scope::Group {
+            peer: PEER,
+            link: NonZeroU64::MIN.saturating_add(100),
+        },
+        true,
+    );
+    let group_op = stage(&mut gtk, Algorithm::Gcmp128, 2)?;
+    assert_eq!(
+        execute(
+            &Batch::initial(&registry, &gtk, group_op, &[binding], &mut inventory)?,
+            &mut gtk,
+            &mut mock,
+            &mut registry
+        ),
+        Ok(())
+    );
+    assert_eq!(registry.record(binding.station)?, peer_before);
+    let after = registry.record(interface)?;
+    assert_eq!(after.phase, station::Phase::Active);
+    assert_eq!(after.activation(), interface_before.activation());
+    assert_eq!(after.data_key(), Some(group_op.identity()));
+    assert_eq!(mock.payloads.len(), 2);
     Ok(())
 }
