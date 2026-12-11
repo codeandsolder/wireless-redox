@@ -269,7 +269,7 @@ impl Status {
                     StatusDetail::None
                 }
             }
-            _ => StatusDetail::None,
+            Kind::UpdateQueue => StatusDetail::None,
         };
         Ok(Self {
             number,
