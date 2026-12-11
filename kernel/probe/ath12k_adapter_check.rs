@@ -1114,7 +1114,35 @@ mod startup_codegen {
     static TWT_RADIO_TIMEOUT: fn(
         &Controller,
         wireless_ath12k::transport::ControlTicket,
+<<<<<<< HEAD
     ) -> core::result::Result<bool, htc_ingress::Error> = Controller::twt_radio_timeout;
+=======
+    ) -> core::result::Result<bool, htc_ingress::Error> =
+        Controller::twt_radio_timeout;
+    // Force actual ARM64 code generation for all three SMPS transport
+    // entry points without executing an unqualified radio operation.
+    #[used]
+    static SMPS_POLICY: fn(
+        &Controller,
+        wireless_ath12k::smps_control::Command,
+    ) -> core::result::Result<htc::Pending, htc::PrepareError> = Controller::prepare_smps_policy;
+    #[used]
+    static SMPS_PEER: fn(
+        &Controller,
+        &wireless_ath12k::smps_control::PeerProjection,
+        &wireless_mac80211::smps::Authority,
+        wireless_mac80211::smps::Context,
+        wireless_mac80211::smps::Streams,
+    ) -> core::result::Result<htc::Pending, htc::PrepareError> = Controller::prepare_smps_peer;
+    #[used]
+    static SMPS_PUBLISH: fn(
+        &Controller,
+        &super::service::Hif<Controller>,
+        &mut htc::Pending,
+        wireless_ath12k::smps_control::Authorization<'_>,
+    ) -> core::result::Result<bool, htc::PublishError> = Controller::publish_smps;
+
+>>>>>>> 52d2ebab25e7f3f240b0cdd466aef186d81bdc85
     #[used]
     static PPDU_PREPARE: fn(
         &Controller,
