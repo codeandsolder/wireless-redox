@@ -33,6 +33,8 @@ use super::{mmio_region::MmioRegion, platform_irq};
 
 #[path = "ce/ppe.rs"]
 pub(super) mod ppe;
+#[path = "ce/tx_monitor.rs"]
+pub(super) mod tx_monitor;
 
 unsafe extern "C" {
     fn wireless_redox_dma_wmb();
@@ -2010,7 +2012,9 @@ impl UmacBindings<'_> {
 pub(crate) struct LmacPointer<const DESTINATION: bool> {
     remote: NonNull<u32>,
     host: NonNull<u32>,
-    _read: Arc<ReadPointers>,
+    // Ordinary LMAC rings use the device-wide remote table. Independent
+    // rings retain both words in the same allocation via _write.
+    _read: Option<Arc<ReadPointers>>,
     _write: Arc<SharedPointerStorage>,
 }
 
@@ -2163,7 +2167,7 @@ impl LmacBindings {
         let pointer = LmacPointer {
             remote: self.read.word(boot, ring.remote)?,
             host: self.write.word(boot, ring.host)?,
-            _read: self.read.clone(),
+            _read: Some(self.read.clone()),
             _write: self.write.clone(),
         };
         let memory = DescriptorWords::new_region(input, boot, ring.memory, geometry.words())?;

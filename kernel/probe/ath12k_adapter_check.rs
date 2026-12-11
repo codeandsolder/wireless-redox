@@ -10,6 +10,47 @@ const __LOG_PREFIX: &[u8] = b"wireless_redox_probe\0";
 #[path = "../adapter/ce.rs"]
 mod ce;
 
+// Instantiate the real independent coherent TX-monitor bindings.
+mod tx_monitor_ring_codegen {
+    use super::ce::tx_monitor::{Bindings, Destination, Source};
+    use kernel::{
+        device::{Bound, Device},
+        prelude::*,
+    };
+    use wireless_ath12k::{
+        dp_hw, dp_lmac,
+        platform_lifecycle::GroupDrained,
+        srng_hw::DmaRegion,
+        tx_monitor_rings::{Kind, Notification},
+    };
+
+    #[used]
+    static ALLOCATE: fn(
+        &Device<Bound>,
+        &dp_hw::Initialized,
+        &dp_lmac::Initialized,
+        [u32; 2],
+        Notification,
+        &[DmaRegion],
+    ) -> Result<KBox<Bindings>> = Bindings::allocate;
+    #[used]
+    static SOURCE: fn(&mut Bindings) -> Result<Source> = Bindings::source;
+    #[used]
+    static DESTINATION: fn(&mut Bindings) -> Result<Destination> = Bindings::destination;
+    #[used]
+    static RELEASE: fn(&mut Bindings, &GroupDrained<'_>) -> Result = Bindings::release;
+
+    fn setup(bindings: &Bindings, kind: Kind) -> Result<[u8; 52]> {
+        bindings
+            .ready()
+            .ok_or(EINVAL)?
+            .setup(kind)
+            .map_err(|_| EINVAL)
+    }
+    #[used]
+    static SETUP: fn(&Bindings, Kind) -> Result<[u8; 52]> = setup;
+}
+
 // Instantiate the real PPE runtime, including issuance and group handback.
 mod ppe_codegen {
     use super::{
