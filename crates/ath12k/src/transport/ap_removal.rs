@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! AP-wide dynamic removal in the original HTC/CE publication owner.
 
-use super::{Binding, Error, Inbound, LinkCommand, Purpose, ScratchFrame, Transport};
+use super::{
+    Binding, Error, Inbound, LinkCommand, PublicationScope, Purpose, ScratchFrame, Transport,
+};
 use crate::{
     dynamic_link::group_probe::{GroupProbe, ProbeObservation},
     dynamic_link::{
@@ -166,13 +168,14 @@ impl Transport {
         epoch: Option<NonZeroU64>,
         submit: impl FnOnce(&mut Self) -> R,
     ) -> Result<R, Error> {
-        if self.link_armed.is_some() || self.smps_armed.is_some() {
-            return Err(Error::InvalidReservation);
-        }
-        self.link_armed = Some((command, self.vdev_revision, epoch));
-        let result = submit(self);
-        self.link_armed = None;
-        Ok(result)
+        self.with_publication_scope(
+            PublicationScope::Link {
+                command,
+                revision: self.vdev_revision,
+                epoch,
+            },
+            submit,
+        )
     }
 
     pub(super) fn validate_link_command(
@@ -180,15 +183,22 @@ impl Transport {
         command: LinkCommand,
         publish: bool,
     ) -> Result<(), Error> {
-        if publish {
-            if !self.link_armed.is_some_and(|(armed, revision, _)| {
-                armed == command && revision == self.vdev_revision
-            }) {
+        let epoch = if publish {
+            let Some(PublicationScope::Link {
+                command: armed,
+                revision,
+                epoch,
+            }) = self.publication_scope
+            else {
+                return Err(Error::InvalidReservation);
+            };
+            if armed != command || revision != self.vdev_revision {
                 return Err(Error::InvalidReservation);
             }
-        } else if self.link_armed.is_some() {
-            return Err(Error::InvalidReservation);
-        }
+            epoch
+        } else {
+            None
+        };
         match command {
             LinkCommand::Query(serial) => {
                 let ticket = self
@@ -204,7 +214,7 @@ impl Transport {
                     .reserved(ticket)
                     .map_err(Error::DynamicLink)?;
                 if publish {
-                    if self.link_armed.and_then(|(_, _, epoch)| epoch).is_none() {
+                    if epoch.is_none() {
                         return Err(Error::InvalidReservation);
                     }
                     self.check_management_vif(ticket.target())?;
@@ -221,11 +231,15 @@ impl Transport {
         }
     }
 
-    pub(super) const fn commit_link_prevalidated(&mut self, command: LinkCommand) {
+    pub(super) const fn commit_link_prevalidated(
+        &mut self,
+        command: LinkCommand,
+        epoch: Option<NonZeroU64>,
+    ) {
         match command {
             LinkCommand::Query(_) => self.link_query.commit_prevalidated(),
             LinkCommand::Removal(ticket) => {
-                if let Some((_, _, Some(epoch))) = self.link_armed {
+                if let Some(epoch) = epoch {
                     self.ap_removals.commit_prevalidated(ticket, epoch);
                 }
             }

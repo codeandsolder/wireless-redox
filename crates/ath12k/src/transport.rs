@@ -607,21 +607,55 @@ struct ValidatedCommand(Command);
 pub(crate) struct Publication {
     credits: [u32; htc::ENDPOINT_COUNT as usize],
     command: Option<ValidatedCommand>,
-    peer_priority: bool,
+    scoped: Option<ScopedCommit>,
     key: Option<wmi_key::Ticket>,
     echo: Option<wmi_echo::Ticket>,
     vdevs: vdev::Publications,
     capture_invalidated: bool,
     twt_radio: Option<ControlTicket>,
-    twt_dialog: Option<TwtCommit>,
-    link: Option<LinkCommand>,
-    smps: Option<ControlTicket>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum LinkCommand {
     Query(NonZeroU64),
     Removal(dynamic_link::ap_removal::ApRemovalTicket),
+}
+
+// Only one original authority can own the serialized CE publication
+// closure. Retain the link-specific incarnation/epoch in that same scope.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PublicationScope {
+    PeerPriority(ControlTicket),
+    Twt(ControlTicket),
+    Smps(ControlTicket),
+    Link {
+        command: LinkCommand,
+        revision: u64,
+        epoch: Option<NonZeroU64>,
+    },
+}
+
+impl PublicationScope {
+    const fn purpose(self) -> Purpose {
+        match self {
+            Self::PeerPriority(ticket) => Purpose::PeerLinkPriority(ticket),
+            Self::Twt(ticket) => Purpose::TwtDialog(ticket),
+            Self::Smps(ticket) => Purpose::Smps(ticket),
+            Self::Link { command, .. } => Purpose::Link(command),
+        }
+    }
+}
+
+// One validated scoped command, committed only after all descriptors
+// have been staged. Ordinary CE batches do not carry this record.
+enum ScopedCommit {
+    PeerPriority,
+    Twt(TwtCommit),
+    Smps,
+    Link {
+        command: LinkCommand,
+        epoch: Option<NonZeroU64>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1096,12 +1130,10 @@ pub struct Transport {
     twt_radio: TwtRadioPhase,
     twt_prepared: Option<TwtPrepared>,
     peer_priority: Option<peer_link_priority::Pending>,
-    peer_priority_armed: Option<ControlTicket>,
-    twt_armed: Option<ControlTicket>,
+    publication_scope: Option<PublicationScope>,
     twt_published: Option<twt_owner::Published>,
     twt_epoch: Option<NonZeroU64>,
     smps_prepared: Option<SmpsPrepared>,
-    smps_armed: Option<ControlTicket>,
     twt_used: [TwtUse; twt_owner::HANDLES],
     calibration_query: Option<ControlTicket>,
     calibration_report: Option<wmi_calibration::Observation>,
@@ -1116,7 +1148,6 @@ pub struct Transport {
     key_peer: Option<peer::Resolved>,
     link_query: dynamic_link::QuerySlot,
     ap_removals: dynamic_link::ap_removal::ApRemovals,
-    link_armed: Option<(LinkCommand, u64, Option<NonZeroU64>)>,
     ul_ofdma: ul_ofdma::Transaction,
     ul_vdev_revision: u64,
     ul_program: Option<ControlTicket>,
@@ -1167,12 +1198,10 @@ impl TransportSlot {
             twt_radio: TwtRadioPhase::Inactive,
             twt_prepared: None,
             peer_priority: None,
-            peer_priority_armed: None,
-            twt_armed: None,
+            publication_scope: None,
             twt_published: None,
             twt_epoch: None,
             smps_prepared: None,
-            smps_armed: None,
             twt_used: [TwtUse::EMPTY; twt_owner::HANDLES],
             calibration_query: None,
             calibration_report: None,
@@ -1186,7 +1215,6 @@ impl TransportSlot {
             key_peer: None,
             link_query: dynamic_link::QuerySlot::EMPTY,
             ap_removals: dynamic_link::ap_removal::ApRemovals::EMPTY,
-            link_armed: None,
             ul_ofdma: ul_ofdma::Transaction::EMPTY,
             ul_vdev_revision: 0,
             ul_program: None,
@@ -3097,7 +3125,7 @@ impl Transport {
         S: AsRef<[twt_owner::DialogSlot]> + AsMut<[twt_owner::DialogSlot]>,
         A: AsRef<[TwtSlot]> + AsMut<[TwtSlot]>,
     {
-        if self.twt_armed.is_some() || self.twt_published.is_some() {
+        if self.publication_scope.is_some() || self.twt_published.is_some() {
             return Err(Error::InvalidReservation);
         }
         let pending = self
@@ -3108,9 +3136,9 @@ impl Transport {
             .authorize(authority, peers, &pending.submission)
             .map_err(Error::Twt)?;
         self.check_twt_submission(&pending.submission, peers)?;
-        self.twt_armed = Some(ticket);
-        let result = submit(self, peers);
-        self.twt_armed = None;
+        let result = self.with_publication_scope(PublicationScope::Twt(ticket), |transport| {
+            submit(transport, peers)
+        })?;
         if let Some(published) = self.twt_published.take() {
             commit.published(published);
         }
@@ -3233,7 +3261,7 @@ impl Transport {
         &mut self,
         command: smps::Command,
     ) -> Result<SmpsPolicyFrame, Error> {
-        if self.smps_prepared.is_some() || self.smps_armed.is_some() {
+        if self.smps_prepared.is_some() || self.publication_scope.is_some() {
             return Err(Error::Smps(smps::Error::Busy));
         }
         let (policy, payload) = command.into_parts();
@@ -3279,7 +3307,7 @@ impl Transport {
         ctx: wireless_mac80211::smps::Context,
         local_tx_nss: wireless_mac80211::smps::Streams,
     ) -> Result<SmpsPeerFrame, Error> {
-        if self.smps_prepared.is_some() || self.smps_armed.is_some() {
+        if self.smps_prepared.is_some() || self.publication_scope.is_some() {
             return Err(Error::Smps(smps::Error::Busy));
         }
         projection
@@ -3364,7 +3392,7 @@ impl Transport {
         peers: Option<&mut peer::Registry<'_>>,
         submit: impl FnOnce(&mut Self, Option<&mut peer::Registry<'_>>) -> R,
     ) -> Result<R, Error> {
-        if self.smps_armed.is_some() || self.link_armed.is_some() {
+        if self.publication_scope.is_some() {
             return Err(Error::InvalidReservation);
         }
         let pending = self
@@ -3411,9 +3439,9 @@ impl Transport {
             }
             _ => return Err(Error::InvalidReservation),
         };
-        self.smps_armed = Some(ticket);
-        let result = submit(self, peers);
-        self.smps_armed = None;
+        let result = self.with_publication_scope(PublicationScope::Smps(ticket), |transport| {
+            submit(transport, peers)
+        })?;
         // Only CE commit may clear the pending record in the scope;
         // cancellation and direct publication are rejected while armed.
         if self.smps_prepared.is_none()
@@ -3735,12 +3763,10 @@ impl Transport {
             .filter(|pending| pending.ticket == ticket)
             .ok_or(Error::InvalidReservation)?;
         if publish {
-            if self.smps_armed != Some(ticket) {
+            if self.publication_scope != Some(PublicationScope::Smps(ticket)) {
                 return Err(Error::InvalidReservation);
             }
             self.check_smps_prepared(pending, peers)?;
-        } else if self.smps_armed.is_some() {
-            return Err(Error::InvalidReservation);
         }
         Ok(())
     }
@@ -3850,7 +3876,7 @@ impl Transport {
             .filter(|p| p.ticket == ticket)
             .ok_or(Error::InvalidReservation)?;
         if publish {
-            if self.twt_armed != Some(ticket) {
+            if self.publication_scope != Some(PublicationScope::Twt(ticket)) {
                 return Err(Error::InvalidReservation);
             }
             self.check_twt_submission(
@@ -4299,9 +4325,6 @@ impl Transport {
         retirement: Retirement,
     ) -> Result<Option<Command>, Error> {
         match (retirement, self.lane, reservation.purpose) {
-            (Retirement::Published, _, Purpose::PeerLinkPriority(_)) => {
-                Err(Error::InvalidReservation)
-            }
             (Retirement::Published, _, _) => self.check_publication(reservation),
             (Retirement::Cancelled, Lane::Prepared(command), Purpose::Startup(ticket))
                 if command.ticket == ticket =>
@@ -4349,6 +4372,9 @@ impl Transport {
     ) -> Result<ValidatedRetirement, Error> {
         if reservation.boot != self.boot {
             return Err(Error::WrongBoot);
+        }
+        if self.publication_scope.is_some() {
+            return Err(Error::InvalidReservation);
         }
         let publish = retirement == Retirement::Published;
         let command = self.retirement_command(reservation, retirement)?;
@@ -4485,26 +4511,15 @@ impl Transport {
         if self.boot != boot || reservation.boot != boot {
             return Err(Error::WrongBoot);
         }
-        if let Some(ticket) = self.smps_armed
-            && (reservation.purpose != Purpose::Smps(ticket) || publication.smps.is_some())
-        {
-            return Err(Error::InvalidReservation);
-        }
-        if let Some((command, _, _)) = self.link_armed
-            && (reservation.purpose != Purpose::Link(command) || publication.link.is_some())
+        let scope = self.publication_scope;
+        if let Some(scope) = scope
+            && (reservation.purpose != scope.purpose() || publication.scoped.is_some())
         {
             return Err(Error::InvalidReservation);
         }
         let command = self.check_publication(reservation)?;
         if command.is_some() && publication.command.is_some() {
             return Err(Error::InvalidReservation);
-        }
-        if let Some(ticket) = self.peer_priority_armed {
-            if reservation.purpose != Purpose::PeerLinkPriority(ticket) || publication.peer_priority
-            {
-                return Err(Error::InvalidReservation);
-            }
-            publication.peer_priority = true;
         }
         let endpoint = reservation.header.endpoint;
         let state = self.state(endpoint);
@@ -4534,24 +4549,8 @@ impl Transport {
             }
             publication.echo = Some(ticket);
         }
-        if let Purpose::Link(command) = reservation.purpose {
-            publication.link = Some(command);
-        }
-        if let Purpose::TwtDialog(ticket) = reservation.purpose {
-            if publication.twt_dialog.is_some() {
-                return Err(Error::InvalidReservation);
-            }
-            let pending = self
-                .twt_prepared
-                .filter(|p| p.ticket == ticket)
-                .ok_or(Error::InvalidReservation)?;
-            publication.twt_dialog = Some(TwtCommit {
-                ticket,
-                handle: pending.submission.dialog().id,
-                mask: pending.submission.operation().mask(),
-                epoch: pending.submission.ticket().id().epoch(),
-                route: TwtRoute::from_submission(&pending.submission),
-            });
+        if let Some(scope) = scope {
+            publication.scoped = Some(self.scoped_commit(scope)?);
         }
         if let Purpose::TwtRadio(ticket) = reservation.purpose {
             if publication.twt_radio.is_some() {
@@ -4564,9 +4563,6 @@ impl Transport {
                 .validate_publication(ticket, &mut publication.vdevs)?;
             publication.capture_invalidated |= self.capture_owner(ticket.target());
         }
-        if let Purpose::Smps(ticket) = reservation.purpose {
-            publication.smps = Some(ticket);
-        }
         *total = next;
         if let Some(command) = command {
             publication.command = Some(ValidatedCommand(command));
@@ -4574,33 +4570,70 @@ impl Transport {
         Ok(())
     }
 
+    fn with_publication_scope<R>(
+        &mut self,
+        scope: PublicationScope,
+        submit: impl FnOnce(&mut Self) -> R,
+    ) -> Result<R, Error> {
+        if self.publication_scope.is_some() {
+            return Err(Error::InvalidReservation);
+        }
+        self.publication_scope = Some(scope);
+        let result = submit(self);
+        self.publication_scope = None;
+        Ok(result)
+    }
+
+    fn scoped_commit(&self, scope: PublicationScope) -> Result<ScopedCommit, Error> {
+        Ok(match scope {
+            PublicationScope::PeerPriority(_) => ScopedCommit::PeerPriority,
+            PublicationScope::Smps(_) => ScopedCommit::Smps,
+            PublicationScope::Link { command, epoch, .. } => ScopedCommit::Link { command, epoch },
+            PublicationScope::Twt(ticket) => {
+                let pending = self
+                    .twt_prepared
+                    .filter(|p| p.ticket == ticket)
+                    .ok_or(Error::InvalidReservation)?;
+                ScopedCommit::Twt(TwtCommit {
+                    ticket,
+                    handle: pending.submission.dialog().id,
+                    mask: pending.submission.operation().mask(),
+                    epoch: pending.submission.ticket().id().epoch(),
+                    route: TwtRoute::from_submission(&pending.submission),
+                })
+            }
+        })
+    }
+
+    fn commit_scope(&mut self, commit: ScopedCommit) {
+        match commit {
+            ScopedCommit::PeerPriority => self.peer_priority = None,
+            ScopedCommit::Smps => self.smps_prepared = None,
+            ScopedCommit::Link { command, epoch } => self.commit_link_prevalidated(command, epoch),
+            ScopedCommit::Twt(dialog) => {
+                self.twt_prepared = None;
+                let entry = &mut self.twt_used[usize::from(dialog.handle)];
+                entry.used |= dialog.mask;
+                entry.live = Some(dialog.route);
+                self.twt_epoch = Some(dialog.epoch);
+                self.twt_published = Some(twt_owner::Published {
+                    ticket: dialog.ticket,
+                    through: self.serial,
+                });
+            }
+        }
+    }
+
     // Only the CE owner calls this after validating the entire batch with
     // exclusive access to this transport and successfully staging every
     // descriptor. No fallible operation remains before the doorbell.
     pub(crate) fn commit_ce_publications(&mut self, publication: Publication) {
-        if publication.peer_priority {
-            self.peer_priority = None;
-        }
         for (state, credits) in self.endpoints.iter_mut().zip(publication.credits) {
             state.reserved -= credits;
         }
         self.vdevs.commit_publications(publication.vdevs);
-        if let Some(command) = publication.link {
-            self.commit_link_prevalidated(command);
-        }
-        if publication.smps.is_some() {
-            self.smps_prepared = None;
-        }
-        if let Some(dialog) = publication.twt_dialog {
-            self.twt_prepared = None;
-            let entry = &mut self.twt_used[usize::from(dialog.handle)];
-            entry.used |= dialog.mask;
-            entry.live = Some(dialog.route);
-            self.twt_epoch = Some(dialog.epoch);
-            self.twt_published = Some(twt_owner::Published {
-                ticket: dialog.ticket,
-                through: self.serial,
-            });
+        if let Some(commit) = publication.scoped {
+            self.commit_scope(commit);
         }
         if publication.twt_radio.is_some() {
             self.twt_radio = self.twt_radio.retire(true);
@@ -4629,10 +4662,11 @@ impl Transport {
         reservation: Reservation,
         peers: Option<&mut peer::Registry<'_>>,
     ) -> Result<(), RetirementError> {
-        if self.smps_armed.is_some()
-            || self.link_armed.is_some()
-            || reservation.management_identity().is_some()
-            || matches!(reservation.purpose, Purpose::Link(_))
+        if reservation.management_identity().is_some()
+            || matches!(
+                reservation.purpose,
+                Purpose::Link(_) | Purpose::PeerLinkPriority(_)
+            )
             || reservation.ul_ofdma_generation().is_some()
             || matches!(
                 reservation.purpose,

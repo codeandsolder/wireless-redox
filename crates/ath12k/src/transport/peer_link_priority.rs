@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Scoped publication of peer link policy through the original HTC/CE owner.
 
-use super::{ControlTicket, Error, Purpose, ScratchFrame, Transport};
+use super::{ControlTicket, Error, PublicationScope, Purpose, ScratchFrame, Transport};
 use crate::{
     dp_lmac, peer,
     peer_link_priority::{self as priority, Control, Encoded, MAX_LINKS, Projection, VifEvidence},
@@ -155,7 +155,7 @@ impl Transport {
         ticket: ControlTicket,
         submit: impl FnOnce(&mut Self, &mut peer::Registry<'_>) -> R,
     ) -> Result<R, Error> {
-        if self.peer_priority_armed.is_some() {
+        if self.publication_scope.is_some() {
             return Err(Error::InvalidReservation);
         }
         let priority::Publication {
@@ -183,10 +183,9 @@ impl Transport {
             return Err(Error::PeerLinkPriority(priority::Error::Identity));
         }
         self.check_priority_local(peers, pending)?;
-        self.peer_priority_armed = Some(ticket);
-        let result = submit(self, peers);
-        self.peer_priority_armed = None;
-        Ok(result)
+        self.with_publication_scope(PublicationScope::PeerPriority(ticket), |transport| {
+            submit(transport, peers)
+        })
     }
 
     pub(super) fn validate_peer_priority(
@@ -201,12 +200,10 @@ impl Transport {
             .filter(|pending| pending.ticket == ticket)
             .ok_or(Error::InvalidReservation)?;
         if publish {
-            if self.peer_priority_armed != Some(ticket) {
+            if self.publication_scope != Some(PublicationScope::PeerPriority(ticket)) {
                 return Err(Error::InvalidReservation);
             }
             self.check_priority_local(peers.ok_or(Error::PeerRegistryRequired)?, pending)?;
-        } else if self.peer_priority_armed.is_some() {
-            return Err(Error::InvalidReservation);
         }
         Ok(())
     }
