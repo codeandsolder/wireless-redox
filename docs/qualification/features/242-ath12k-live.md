@@ -170,3 +170,44 @@ All 2986 frames satisfy the 2048-byte ceiling.
 
 - wireless_ath12k.o: `82c4634260e2cb16be7d6a5e5245599491e4ad7f19278ea8a26842cb90bea11b`
 - ath12k_adapter_check.o: `7e82c655020f45fd4997ac34c85a5a51484c0ba477e3dd5ae237dfb2fb1223d6`
+
+## Recovery and eligibility correction (2026-12-11)
+
+Recovered f3a8e510 and retained the shared direct-retirement validation
+introduced by peer-priority publication. The WSI command scope excludes
+every unrelated CE reservation, including an echo, until the original
+scope consumes its publication receipt. The same common guard rejects
+direct cancellation/publication while a WSI scope is active. Failed
+staging or a rejected mixed batch leaves the original WSI and unrelated
+packet/credit owners intact. The original echo can publish normally
+after WSI scope exit. Reconciliation with published PPE at bb480d9f
+uses the shared exclusive command predicate and CE validator, rather
+than an independent direct-retirement path.
+
+The stock primary-mark evidence above now constrains the implementation
+itself: the committed primary link cannot occur in the eligible bitset.
+A primary-only MLD contributes zero; a qualifying same-chip secondary
+contributes one egress but no transit load. The bitset represents all
+16 valid registry hardware-link IDs, not an eight-bit subset. The
+regression uses actual associated link identities 8 and 15 and covers
+same-chip and cross-chip projection, rejection of primary participation,
+atomic preservation of the prior snapshot, and revised masks after
+committed primary migration.
+
+Exact code revision bb480d9f81eba8f3b6263aafbd7493011053a159:
+207 hosted regressions (145 CE owner, 8 peer priority, 35 PPE, 7 SMPS,
+12 WSI), strict Clippy for the library and focused test targets. Actual
+ARM64 Linux 6.18.64 Kbuild and stack metadata, managed sccache:
+
+| Object | Frames | Maximum bytes |
+|---|---:|---:|
+| ath12k_adapter_check.o | 1470 | 2032 |
+| wireless_ath12k.o | 926 | 1952 |
+| wireless_cfg80211.o | 232 | 1456 |
+| wireless_mac80211.o | 452 | 1744 |
+| wireless_ieee80211.o | 69 | 544 |
+
+All 3149 frames satisfy the 2048-byte ceiling. Exact code revision,
+object digests, build logs and stack reports retained in coordinator
+admissions/wsi-final-20261211-0358. This does not advertise WSI
+capability or establish physical firmware application.
