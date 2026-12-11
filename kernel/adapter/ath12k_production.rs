@@ -28,6 +28,8 @@ use super::{
 pub(crate) mod mu_edca_feedback;
 #[path = "ath12k_production/sawf.rs"]
 pub(crate) mod sawf;
+#[path = "ath12k_production/pmlo_telemetry.rs"]
+pub(crate) mod pmlo_telemetry;
 
 unsafe extern "C" {
     fn wireless_redox_platform_module_hold() -> bool;

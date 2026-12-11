@@ -7,6 +7,9 @@
 
 use core::num::NonZeroU64;
 
+/// Boot-qualified PMLO flight recorder ingress.
+pub mod collector;
+
 use crate::{
     ce_hw::Chip,
     diagnostic_catalog::{Identifier, Profile, Release},
@@ -792,5 +795,92 @@ impl Observation {
         } else {
             None
         }
+    }
+}
+
+/// Original stock wire record with its independent host observation context.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CapturedObservation {
+    flight: wireless_mac80211::telemetry::FirmwareDiagnostic,
+    /// Typed PMLO diagnostic.
+    pub observation: Observation,
+    /// Unconverted original firmware timestamp.
+    pub firmware_timestamp: crate::diagnostic_catalog::wire::Timestamp,
+    /// Original log level.
+    pub level: u8,
+    /// Original firmware VDEV index, not a radio or host interface identity.
+    pub vdev: u8,
+    /// Firmware-reported loss for the enclosing batch.
+    pub dropped: u32,
+}
+
+impl CapturedObservation {
+    /// Original dictionary record, distinct from measured service telemetry.
+    #[must_use = "export the original qualified diagnostic"]
+    pub const fn flight_event(self) -> wireless_mac80211::telemetry::Event {
+        wireless_mac80211::telemetry::Event::FirmwareDiagnostic(self.flight)
+    }
+
+    /// Decode a dictionary-qualified stock message from the original radio.
+    /// Unrelated dictionary messages are not PMLO observations.
+    ///
+    /// # Errors
+    /// The context disagrees with the original physical identity, or a PMLO
+    /// argument schema or value is invalid. No capture window or counter
+    /// incarnation is inferred from message order.
+    pub fn decode(
+        message: crate::diagnostic_catalog::wire::QualifiedMessage<'_>,
+        context: Context,
+    ) -> Result<Option<Self>, Error> {
+        use crate::diagnostic_catalog::wire::Kind as WireKind;
+
+        let profile = message.profile();
+        if context.radio != message.radio() || context.chip != profile.chip() {
+            return Err(Error::WrongRadio);
+        }
+        let original = message.record();
+        let id = u32::from(original.id);
+        if kind(profile, id).is_err() {
+            return Ok(None);
+        }
+        let (chunks, tail) = original.payload.as_chunks::<4>();
+        // Stock PMLO schemas contain at most six 32-bit i/I arguments.
+        let mut words = [0; 6];
+        let output = words
+            .get_mut(..chunks.len())
+            .filter(|_| tail.is_empty())
+            .ok_or(Error::ArgumentCount)?;
+        for (dst, src) in output.iter_mut().zip(chunks) {
+            *dst = u32::from_le_bytes(*src);
+        }
+        let WireKind::Message { level, vdev } = original.kind else {
+            return Err(Error::UnknownIdentifier);
+        };
+        let (bits, timestamp) = match original.timestamp {
+            crate::diagnostic_catalog::wire::Timestamp::Short(value) => (24, u64::from(value)),
+            crate::diagnostic_catalog::wire::Timestamp::Extended(value) => (56, value),
+        };
+        let flight = wireless_mac80211::telemetry::FirmwareDiagnostic::new(
+            message.flight_catalog(),
+            original.id,
+            u16::from(level) | (u16::from(vdev) << 3),
+            bits,
+            timestamp,
+            output,
+        )
+        .map_err(|_| Error::ArgumentCount)?;
+        Ok(Some(Self {
+            flight,
+            observation: Observation::decode(
+                profile,
+                Identifier::DictionaryId(id),
+                context,
+                output,
+            )?,
+            firmware_timestamp: original.timestamp,
+            level,
+            vdev,
+            dropped: message.dropped(),
+        }))
     }
 }
