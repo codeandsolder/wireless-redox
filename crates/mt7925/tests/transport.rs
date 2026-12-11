@@ -1729,3 +1729,43 @@ fn stale_wtbl_owner_cannot_query_a_new_firmware_generation() -> Result<(), Strin
     assert_eq!(link.writes.len(), 0);
     Ok(())
 }
+
+#[test]
+fn register_batch_requires_postpublication_response_even_with_matching_addresses()
+-> Result<(), String> {
+    use wireless_mt7925::mcu::RegisterQuery;
+    let mut request = [0; 28];
+    let query = RegisterQuery::encode(&REGISTER_ADDRESSES, &mut request)
+        .map_err(|error| format!("{error:?}"))?;
+    let mut link = Mock::default();
+    let mut stale = register_frame(1);
+    stale.data[56..60].copy_from_slice(&0u32.to_le_bytes());
+    stale.origin = Some(
+        link.ingress
+            .stamp(RingKind::RxMcu, 0)
+            .map_err(|error| format!("{error:?}"))?,
+    );
+    let mut event = register_frame(0);
+    event.data[38] = 6;
+    event.origin = Some(
+        link.ingress
+            .stamp(RingKind::RxMcu, 0)
+            .map_err(|error| format!("{error:?}"))?,
+    );
+    link.queue.extend([stale, event, register_frame(1)]);
+    let mut session = Session::new(EPOCH);
+    let mut scratch = vec![0; 1536];
+    let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+    assert_eq!(
+        transport
+            .read_registers(query)
+            .map_err(|error| format!("{error:?}"))?
+            .iter()
+            .collect::<Vec<_>>(),
+        REGISTER_VALUES
+    );
+    assert!(transport.is_idle());
+    assert_eq!(link.events, [6]);
+    assert_eq!(link.deadlines, [3000; 3]);
+    Ok(())
+}
