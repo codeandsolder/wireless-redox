@@ -1098,6 +1098,46 @@ impl Mapping {
         Ok(observed)
     }
 
+    /// Capture read-only context for a whole-cache command rejection.
+    /// Both generated QCA5332/QCN6432 layouts define these exact words.
+    /// Do not interpret undocumented state transitions or change a
+    /// cache/debug register to obtain a successful status.
+    #[inline(never)]
+    pub(super) fn report_reo_cache_context(&self, phase: &str) -> Result {
+        let chip = self.verify_fixed_windows()?;
+        for offset in [
+            0x00a3_8000,
+            0x00a3_804c,
+            0x00a3_8d48,
+            0x00a3_8d74,
+            0x00a3_8d78,
+            0x00a3_8d7c,
+            0x00a3_8d80,
+            0x00a3_a000,
+            0x00a3_a008,
+            0x00a3_a01c,
+            0x00a3_a030,
+            0x00a3_a034,
+            0x00a3_a038,
+        ] {
+            let value = self.read_register(Register {
+                space: Space::Device,
+                offset,
+            });
+            pr_info!(
+                "Wave7 REO cache context: boot={:?} phase={} offset={:#x} value={:#x?}\n",
+                self.boot,
+                phase,
+                offset,
+                value
+            );
+        }
+        if self.verify_fixed_windows()? != chip {
+            return Err(EIO);
+        }
+        Ok(())
+    }
+
     /// Sample whole-cache and address-resource REO blocks without changing them.
     pub(super) fn observe_reo_cache_block(&self) -> Result<dp_hw::observation::ReoCacheBlock> {
         self.verify_fixed_windows()?;
