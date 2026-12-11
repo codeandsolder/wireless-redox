@@ -7,13 +7,14 @@ umask 077
 here=$(cd -- "$(dirname -- "$0")" && pwd)
 # shellcheck source=wave7-production-package.sh
 source "$here/wave7-production-package.sh"
-[[ $# == 6 ]] || fail 'usage: OPENWRT KERNEL ABI_SHA256 ORIGINAL_MODULE SOURCE_REV NEW_EVIDENCE_DIR'
+[[ $# == 7 ]] || fail 'usage: OPENWRT KERNEL ABI_SHA256 ADMISSION_DIR ORIGINAL_MODULE SOURCE_REV NEW_EVIDENCE_DIR'
 tree=$(realpath -e "$1")
 kernel=$(realpath -e "$2")
 abi=$(realpath -e "$3")
-original=$(realpath -e "$4")
-revision=$5
-evidence=$(realpath -m "$6")
+admission=$(realpath -e "$4")
+original=$(realpath -e "$5")
+revision=$6
+evidence=$(realpath -m "$7")
 repo=$(git -C "$here" rev-parse --show-toplevel)
 module=wireless_ath12k_coldboot_native
 [[ $revision =~ ^[0-9a-f]{40}$ ]] &&
@@ -37,12 +38,36 @@ inputs=$(sha256sum "$kernel/.config" "$kernel/Module.symvers"     "$kernel/rust/
 while IFS= read -r line; do
     rg -Fxq -- "$line" "$abi" || fail 'admitted kernel ABI input differs'
 done <<< "$inputs"
+# Bind the actual admitted RAM kernel and original installed module,
+# not an arbitrary module with a matching release string.
+test "$(cat "$admission/status")" = verified-diagnostic-ram ||
+    fail 'verified diagnostic RAM admission required'
+test "$(cat "$admission/openwrt-revision")" = "$(git -C "$tree" rev-parse HEAD)" ||
+    fail 'admitted OpenWrt revision differs'
+release=$(cat "$kernel/include/config/kernel.release")
+test "$(cat "$admission/kernel-release")" = "$release" ||
+    fail 'admitted kernel release differs'
+base=$(dirname "$kernel")
+ram_debug="$base/vmlinux-initramfs.debug"
+ram_image="$base/vmlinux-initramfs"
+admitted_inputs=$(sha256sum "$tree/.config" "$kernel/.config" "$kernel/Module.symvers" \
+    "$ram_debug" "$ram_image" "$original")
+while IFS= read -r line; do
+    rg -Fxq -- "$line" "$admission/inputs.sha256" || fail 'admitted RAM image input differs'
+done <<< "$admitted_inputs"
+module_dir=$(dirname "$original")
+test "${module_dir##*/}" = "$release" && test "${original##*/}" = "$module.ko" ||
+    fail 'original module must be in the admitted release inventory'
+test -f "$admission/module-closure.json" || fail 'admitted module closure required'
 mkdir -m 700 -- "$evidence"
 printf '%s\n' incomplete > "$evidence/status"
 work=$(mktemp -d "$evidence/work.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 printf '%s\n' "$inputs" > "$evidence/abi-inputs.sha256"
+printf '%s\n' "$admitted_inputs" > "$evidence/admitted-inputs.sha256"
+sha256sum "$admission/"{status,openwrt-revision,kernel-release,inputs.sha256,module-closure.json} \
+    > "$evidence/admission-receipt.sha256"
 printf '%s\n' "$revision" > "$evidence/module-source.txt"
 git -C "$tree" rev-parse HEAD > "$evidence/openwrt-revision"
 sha256sum "$original" > "$evidence/original-module.sha256"
@@ -69,7 +94,25 @@ llvm-readelf -h "$work/$module.ko" > "$evidence/module.elf"
 rg -q 'Machine:[[:space:]]+AArch64' "$evidence/module.elf"
 modinfo "$work/$module.ko" > "$evidence/modinfo.txt"
 test -z "$(modinfo -F alias "$work/$module.ko")" || fail 'development module must not autoload'
+# Replay the real kernel's complete module closure with just this
+# one replacement. Reflink where available; never alter image files.
+mkdir "$work/closure"
+cp -a --reflink=auto "$module_dir/." "$work/closure/"
+rm -- "$work/closure/$module.ko"
+cp "$work/$module.ko" "$work/closure/"
+audit="$tree/scripts/wave7/host/wmi-transport-lifetime/audit-kernel-module-closure.py"
+uv run --offline --no-project python -B "$audit" \
+    --candidate "$work/closure" --kernel-symvers "$kernel/Module.symvers" \
+    --linked-image "$ram_debug" "$ram_image" --nm llvm-nm \
+    --kernel "$release" --vermagic "$vermagic" --require-module "$module.ko" \
+    > "$evidence/module-closure.json"
+jq -e --arg module "$module" --slurpfile original "$admission/module-closure.json" \
+    'del(.modules[$module]) == ($original[0] | del(.modules[$module]))' \
+    "$evidence/module-closure.json" >/dev/null ||
+    fail 'development module closure differs from the original provider inventory'
 sha256sum -c "$evidence/abi-inputs.sha256"
+sha256sum -c "$evidence/admitted-inputs.sha256"
+sha256sum -c "$evidence/admission-receipt.sha256"
 sha256sum -c "$evidence/original-module.sha256"
 check_clean_tree "$tree"
 mv "$work/$module.ko" "$evidence/"
