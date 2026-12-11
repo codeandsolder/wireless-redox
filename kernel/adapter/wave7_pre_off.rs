@@ -26,6 +26,82 @@ use super::{
 
 const CHIPS: [Chip; 2] = [Chip::Ipq5332, Chip::Qcn6432];
 
+// Keep each failure in one bounded printk record, preserving the original
+// firmware reply or local transport error rather than logging only EIO.
+#[inline(never)]
+fn diagnostic_failure(member: usize, command: Command, result: Result<Reply>) -> Error {
+    pr_warn!(
+        "Wave7 pre-OFF diagnostic rejected: member={} command={:?} reply={:?}\n",
+        member,
+        command,
+        result
+    );
+    result.err().unwrap_or(EIO)
+}
+
+#[inline(never)]
+fn prefetch_word(member: usize, actual: u32, expected: u32) -> Result {
+    if actual == expected {
+        return Ok(());
+    }
+    pr_warn!(
+        "Wave7 pre-OFF TQM control mismatch: member={} actual={:#x} expected={:#x}\n",
+        member,
+        actual,
+        expected
+    );
+    Err(EBUSY)
+}
+
+#[inline(never)]
+fn verify_prefetch(
+    origins: [Identity; 2],
+    samples: [tqm::Observation; 2],
+) -> Result<tqm::HeldPair> {
+    tqm::HeldPair::new(origins, samples).map_err(|reason| {
+        for (member, sample) in samples.iter().enumerate() {
+            pr_warn!(
+                "Wave7 pre-OFF TQM hold rejected: member={} reason={:?} sample={:?}\n",
+                member,
+                reason,
+                sample
+            );
+        }
+        EBUSY
+    })
+}
+
+#[inline(never)]
+fn report_peer_sample(samples: &[Sample; 2]) {
+    for (member, sample) in samples.iter().enumerate() {
+        for (ring, endpoint) in sample
+            .family
+            .rings(sample.chip)
+            .into_iter()
+            .zip(sample.endpoints.iter())
+        {
+            pr_warn!(
+                "Wave7 pre-OFF peer endpoint: member={} family={:?} ring={:?} sample={:?}\n",
+                member,
+                sample.family,
+                ring,
+                endpoint
+            );
+        }
+    }
+}
+
+#[inline(never)]
+fn report_cache_results(probe: &wireless_ath12k::reo::CacheProbe<Error>) {
+    for member in 0..2 {
+        pr_warn!(
+            "Wave7 retained paired REO result: member={} result={:?}\n",
+            member,
+            probe.result(member)
+        );
+    }
+}
+
 /// The exact pair for the original group, in physical chip order rather
 /// than probe order. Only the original recovery cursor can create members.
 pub(crate) struct Pair<'a, P: htc::Protocol> {
@@ -104,16 +180,17 @@ impl<'a, P: htc::Protocol> Pair<'a, P> {
     }
 
     fn read(&self, member: usize, origin: Identity, word: RegisterWord) -> Result<u32> {
-        match self.diagnostic(member, origin, Command::Read(word))? {
-            Reply::Read(ReadResult::Word(value)) => Ok(value),
-            _ => Err(EIO),
+        let command = Command::Read(word);
+        match self.diagnostic(member, origin, command) {
+            Ok(Reply::Read(ReadResult::Word(value))) => Ok(value),
+            result => Err(diagnostic_failure(member, command, result)),
         }
     }
 
     fn write(&self, member: usize, origin: Identity, command: Command) -> Result {
-        match self.diagnostic(member, origin, command)? {
-            Reply::Write(status) if status.result == 0 && status.error == 0 => Ok(()),
-            _ => Err(EIO),
+        match self.diagnostic(member, origin, command) {
+            Ok(Reply::Write(status)) if status.result == 0 && status.error == 0 => Ok(()),
+            result => Err(diagnostic_failure(member, command, result)),
         }
     }
 
@@ -188,15 +265,11 @@ impl<'a, P: htc::Protocol> Pair<'a, P> {
     /// Reobserve the same joined source/status lanes under one original
     /// powered group lock. Restored commands may not be republished here.
     #[inline(never)]
-    fn revalidate_cache(
-        &self,
-        probe: &mut wireless_ath12k::reo::CacheProbe<Error>,
-    ) -> Result {
+    fn revalidate_cache(&self, probe: &mut wireless_ath12k::reo::CacheProbe<Error>) -> Result {
         let [first, second] = self.firmware();
         first.with_powered_group(second, || {
-            if probe.revalidate(|member| {
-                self.members.get(member).ok_or(EINVAL)?.cache_revalidate()
-            }) {
+            if probe.revalidate(|member| self.members.get(member).ok_or(EINVAL)?.cache_revalidate())
+            {
                 Ok(())
             } else {
                 Err(EIO)
@@ -274,9 +347,7 @@ impl Owner {
         if !self.prefetch_baseline {
             // Observe both original enabled controls before either change.
             for (member, origin) in self.origins.into_iter().enumerate() {
-                if pair.read(member, origin, word)? != 1 {
-                    return Err(EBUSY);
-                }
+                prefetch_word(member, pair.read(member, origin, word)?, 1)?;
             }
             self.prefetch_baseline = true;
         }
@@ -286,21 +357,15 @@ impl Owner {
             if self.prefetch_attempted & bit != 0 {
                 // A failed command is never blindly reissued. The original
                 // gate must have actually closed before we can advance.
-                if current != 9 {
-                    return Err(EBUSY);
-                }
+                prefetch_word(member, current, 9)?;
                 continue;
             }
-            if current != 1 {
-                return Err(EBUSY);
-            }
+            prefetch_word(member, current, 1)?;
             self.prefetch_attempted |= bit;
             pair.write(member, origin, Command::Tqm(TqmPrefetch::Block))?;
-            if pair.read(member, origin, word)? != 9 {
-                return Err(EBUSY);
-            }
+            prefetch_word(member, pair.read(member, origin, word)?, 9)?;
         }
-        let held = tqm::HeldPair::new(self.origins, pair.prefetch()?).map_err(|_| EBUSY)?;
+        let held = verify_prefetch(self.origins, pair.prefetch()?)?;
         if self.prefetch.is_none() {
             self.prefetch = Some(held);
         }
@@ -329,6 +394,7 @@ impl Owner {
                     family,
                     reason
                 );
+                report_peer_sample(&current);
                 EBUSY
             })?
             else {
@@ -356,6 +422,7 @@ impl Owner {
                 family,
                 reason
             );
+            report_peer_sample(&original);
             EBUSY
         })?;
         Ok(storage.write(session))
@@ -366,17 +433,23 @@ impl Owner {
         // Reobserve every original independently accessible gate, before
         // and after each OFF and before subsequent powered local stops.
         let held = self.prefetch.as_ref().ok_or(EINVAL)?;
-        tqm::HeldPair::new(held.origins(), pair.prefetch()?).map_err(|_| EBUSY)?;
+        verify_prefetch(held.origins(), pair.prefetch()?)?;
         self.rx
             .as_ref()
             .ok_or(EINVAL)?
             .verify_host(&pair.host(PeerMlo::RxDmaReo)?)
-            .map_err(|_| EBUSY)?;
+            .map_err(|reason| {
+                pr_warn!("Wave7 pre-OFF RXDMA/REO host hold rejected: {:?}\n", reason);
+                EBUSY
+            })?;
         self.tx
             .as_ref()
             .ok_or(EINVAL)?
             .verify_host(&pair.host(PeerMlo::Tqm)?)
-            .map_err(|_| EBUSY)
+            .map_err(|reason| {
+                pr_warn!("Wave7 pre-OFF TQM host hold rejected: {:?}\n", reason);
+                EBUSY
+            })
     }
 
     #[inline(never)]
@@ -427,11 +500,7 @@ impl Owner {
                     return Ok(receipts);
                 }
                 ProbeProgress::Failed => {
-                    pr_warn!(
-                        "Wave7 retained paired REO diagnostic failed: {:?} {:?}\n",
-                        probe.result(0),
-                        probe.result(1)
-                    );
+                    report_cache_results(probe);
                     return Err(EIO);
                 }
                 // Normal NAPI and callbacks are joined. Only the original
@@ -464,7 +533,16 @@ impl Owner {
         let original = pair.cache_blocks()?;
         let now = u64::try_from(Monotonic::ktime_get()).map_err(|_| EIO)?;
         self.cache_probe = Some(KBox::new(
-            CacheProbe::new(original, now.saturating_add(BUDGET), BUDGET).ok_or(EBUSY)?,
+            CacheProbe::new(original, now.saturating_add(BUDGET), BUDGET).ok_or_else(|| {
+                for (member, sample) in original.iter().enumerate() {
+                    pr_warn!(
+                        "Wave7 original REO cache baseline rejected: member={} sample={:?}\n",
+                        member,
+                        sample
+                    );
+                }
+                EBUSY
+            })?,
             GFP_KERNEL,
         )?);
         Ok(())
@@ -493,8 +571,11 @@ impl Owner {
             });
             if let Err(reason) = result {
                 self.cache_recheck_failure = Some(reason);
-                pr_warn!("Wave7 retained paired REO revalidation failed: {:?} {:?} {:?}\n",
-                    reason, probe.result(0), probe.result(1));
+                pr_warn!(
+                    "Wave7 retained paired REO revalidation failed: {:?}\n",
+                    reason
+                );
+                report_cache_results(probe);
                 return Err(reason);
             }
         }
@@ -514,7 +595,11 @@ impl Owner {
                 return Err(reason);
             }
             if self.cache_prepare_deadline.is_some()
-                && self.cache_probe.as_ref().and_then(|probe| probe.restored()).is_none()
+                && self
+                    .cache_probe
+                    .as_ref()
+                    .and_then(|probe| probe.restored())
+                    .is_none()
             {
                 return Err(EBUSY);
             }
