@@ -61,7 +61,7 @@ fn messages() -> Vec<String> {
     ]
 }
 
-fn capture(messages: &[String]) -> String {
+fn raw_capture(messages: &[String]) -> String {
     use std::fmt::Write as _;
     let mut output = String::new();
     for (i, message) in messages.iter().enumerate() {
@@ -76,7 +76,7 @@ fn capture(messages: &[String]) -> String {
 
 #[test]
 fn accepts_both_original_lanes_independent_of_binding_order() -> Result<()> {
-    let receipt = verify(&capture(&messages()))?;
+    let receipt = verify(&raw_capture(&messages()))?;
     assert_eq!(receipt.phase, Phase::Done);
     let pair = [
         receipt.members[0].ok_or("missing first")?,
@@ -97,11 +97,14 @@ fn all_original_records_are_required_exactly_once() {
     for i in 0..original.len() {
         let mut missing = original.clone();
         missing.remove(i);
-        assert!(verify(&capture(&missing)).is_err(), "missing record {i}");
+        assert!(
+            verify(&raw_capture(&missing)).is_err(),
+            "missing record {i}"
+        );
         let mut duplicate = original.clone();
         duplicate.insert(i, original[i].clone());
         assert!(
-            verify(&capture(&duplicate)).is_err(),
+            verify(&raw_capture(&duplicate)).is_err(),
             "duplicated record {i}"
         );
     }
@@ -121,15 +124,18 @@ fn refuses_foreign_and_reordered_group_receipts() {
     ] {
         let mut trial = messages();
         trial[index] = trial[index].replace(old, new);
-        assert!(verify(&capture(&trial)).is_err(), "{index} {old} -> {new}");
+        assert!(
+            verify(&raw_capture(&trial)).is_err(),
+            "{index} {old} -> {new}"
+        );
     }
     let mut reversed = messages();
     reversed[8] = format!("{MEMBER}0 receipt={}", restored(BOOT2, 2, 0));
     reversed[9] = format!("{MEMBER}1 receipt={}", restored(BOOT1, 1, 3));
-    assert!(verify(&capture(&reversed)).is_err());
+    assert!(verify(&raw_capture(&reversed)).is_err());
     let mut early = messages();
     early.swap(5, 6);
-    assert!(verify(&capture(&early)).is_err());
+    assert!(verify(&raw_capture(&early)).is_err());
 }
 
 #[test]
@@ -151,13 +157,16 @@ fn rejects_bad_hardware_status_and_attempt_correlation() {
     ] {
         let mut trial = messages();
         trial[index] = trial[index].replace(old, new);
-        assert!(verify(&capture(&trial)).is_err(), "{index} {old} -> {new}");
+        assert!(
+            verify(&raw_capture(&trial)).is_err(),
+            "{index} {old} -> {new}"
+        );
     }
 }
 
 #[test]
 fn rejects_log_gaps_wrong_module_and_terminal_fault_even_after_success() {
-    let input = capture(&messages());
+    let input = raw_capture(&messages());
     assert!(verify(&input.replace("6,104,", "6,999,")).is_err());
     assert!(verify(&input.replace(PREFIX, "wireless_ath12k_coldboot_native: ")).is_err());
     assert!(verify(&input.replace("6,109,4,-;", "6,109,4,c;")).is_err());
@@ -167,14 +176,14 @@ fn rejects_log_gaps_wrong_module_and_terminal_fault_even_after_success() {
     assert!(verify(&format!(" orphan\n{input}")).is_err());
     let mut premature = messages();
     premature.swap(7, 8);
-    assert!(verify(&capture(&premature)).is_err());
+    assert!(verify(&raw_capture(&premature)).is_err());
     let mut late = messages();
     late.push("Wave7 HTC fault: foreign terminal state".into());
-    assert!(verify(&capture(&late)).is_err());
+    assert!(verify(&raw_capture(&late)).is_err());
     let mut incomplete = messages();
     let truncated = incomplete[8].len() / 2;
     incomplete[8].truncate(truncated);
-    assert!(verify(&capture(&incomplete)).is_err());
+    assert!(verify(&raw_capture(&incomplete)).is_err());
 }
 
 #[test]
@@ -212,5 +221,71 @@ fn separate_member_record_fits_the_actual_kernel_ring_buffer() -> Result<()> {
     assert_eq!(restored.block, 15);
     let record = format!("{PREFIX}{MEMBER}{body}\n");
     assert!(record.len() < 1024, "record bytes: {}", record.len());
+    Ok(())
+}
+
+#[test]
+fn envelope_requires_same_original_boot_and_complete_raw_stream() -> Result<()> {
+    const ID: &str = "ad820b1a-0c54-4fd9-965f-7d4295b7c502";
+    let raw = raw_capture(&messages());
+    let complete = format!("boot-start={ID}\n{raw}boot-end={ID}\n");
+    assert_eq!(envelope(&complete)?.0, ID);
+    assert!(envelope(&format!("boot-start={ID}\n{raw}")).is_err());
+    assert!(
+        envelope(&format!(
+            "boot-start={ID}\n{raw}boot-end=ad820b1a-0c54-4fd9-965f-7d4295b7c503\n"
+        ))
+        .is_err()
+    );
+    assert!(envelope(complete.trim_end()).is_err());
+    assert!(envelope(&format!("{complete}unexpected\n")).is_err());
+    Ok(())
+}
+
+#[derive(Debug)]
+struct KernelReader(std::collections::VecDeque<io::Result<&'static [u8]>>);
+
+impl io::Read for KernelReader {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let data = self
+            .0
+            .pop_front()
+            .ok_or_else(|| io::Error::other("extra read"))??;
+        if data.len() > buffer.len() {
+            return Err(io::Error::other("buffer too small"));
+        }
+        buffer[..data.len()].copy_from_slice(data);
+        Ok(data.len())
+    }
+}
+
+#[test]
+fn snapshot_only_accepts_nonblocking_end_preserves_raw_records() -> Result<()> {
+    use io::{Error, ErrorKind};
+    let reader = KernelReader(
+        [
+            Err(ErrorKind::Interrupted.into()),
+            Ok(b"6,8,7,-;message\n".as_slice()),
+            Ok(b"4,9,8,-;another\n SUBSYSTEM=test\n".as_slice()),
+            Err(ErrorKind::WouldBlock.into()),
+        ]
+        .into(),
+    );
+    let mut out = Vec::new();
+    capture::records(reader, &mut out, 1000).map_err(|e| e.to_string())?;
+    assert_eq!(out, b"6,8,7,-;message\n4,9,8,-;another\n SUBSYSTEM=test\n");
+    for last in [
+        Ok(b"".as_slice()),
+        Err(ErrorKind::BrokenPipe.into()),
+        Err(Error::from_raw_os_error(22)),
+        Ok(b"incomplete".as_slice()),
+    ] {
+        let reader = KernelReader([Ok(b"6,8,7,-;message\n".as_slice()), last].into());
+        let mut out = Vec::new();
+        assert!(capture::records(reader, &mut out, 1000).is_err());
+        assert_eq!(out, b"6,8,7,-;message\n");
+    }
+    let reader = KernelReader([Ok(b"6,8,7,-;message\n".as_slice())].into());
+    assert!(capture::records(reader, Vec::new(), 4).is_err());
     Ok(())
 }

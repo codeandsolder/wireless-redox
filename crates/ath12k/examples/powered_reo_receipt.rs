@@ -2,8 +2,15 @@
 //! Offline correlation of the original powered Wave7 REO diagnostic.
 //! No operation here grants admission, changes hardware, or proves a DMA fence.
 
-use std::{env, fs, path::Path};
+use std::{
+    env,
+    fs::File,
+    io::{self, Read as _},
+    path::Path,
+};
 
+#[path = "powered_reo_receipt/capture.rs"]
+mod capture;
 #[cfg(test)]
 #[path = "powered_reo_receipt/tests.rs"]
 mod tests;
@@ -268,21 +275,43 @@ fn print_command(slot: usize, boot: Boot, item: Observation) {
     );
 }
 
-fn run(directory: &Path) -> Result<()> {
-    let read = |name| fs::read_to_string(directory.join(name)).map_err(|e| format!("{name}: {e}"));
-    let start = read("boot-start")?;
-    let end = read("boot-end")?;
-    if boot_id(&start)? != boot_id(&end)? {
+fn envelope(input: &str) -> Result<(&str, Receipt)> {
+    let (start, remaining) = input
+        .strip_prefix("boot-start=")
+        .and_then(|input| input.split_once('\n'))
+        .ok_or("missing capture boot-start")?;
+    let (records, end) = remaining
+        .strip_suffix('\n')
+        .and_then(|input| input.rsplit_once('\n'))
+        .ok_or("missing complete capture terminator")?;
+    let end = end
+        .strip_prefix("boot-end=")
+        .ok_or("missing capture boot-end")?;
+    let start = boot_id(start)?;
+    if start != boot_id(end)? {
         return Err("Linux reboot during capture".into());
     }
-    let input = read("kmsg.txt")?;
-    let receipt = verify(&input)?;
+    Ok((start, verify(records)?))
+}
+
+fn run(path: &Path) -> Result<()> {
+    // Limit untrusted input to the collector's bound plus its envelope;
+    // a missing end marker cannot turn an aborted read into success.
+    let mut file = File::open(path)
+        .map_err(|e| e.to_string())?
+        .take(u64::try_from(capture::MAX_BYTES + 128).map_err(|e| e.to_string())?);
+    let mut input = String::new();
+    file.read_to_string(&mut input).map_err(|e| e.to_string())?;
+    if file.limit() == 0 {
+        return Err("capture exceeds size limit".into());
+    }
+    let (boot, receipt) = envelope(&input)?;
     let [Some(first), Some(second)] = receipt.members else {
         return Err("no restoration".into());
     };
     let pair = [first, second];
     println!("receipt=wave7-powered-reo-v1");
-    println!("linux_boot={}", boot_id(&start)?);
+    println!("linux_boot={boot}");
     println!(
         "group={}",
         receipt.bindings[0].ok_or("missing group")?.group
@@ -311,11 +340,12 @@ fn run(directory: &Path) -> Result<()> {
 
 fn main() -> Result<()> {
     let mut args = env::args_os().skip(1);
-    let directory = args
-        .next()
-        .ok_or("usage: powered_reo_receipt CAPTURE_DIRECTORY")?;
-    if args.next().is_some() {
-        return Err("usage: powered_reo_receipt CAPTURE_DIRECTORY".into());
+    let usage = "usage: powered_reo_receipt capture | verify CAPTURE_FILE";
+    match (args.next(), args.next(), args.next()) {
+        (Some(command), None, None) if command == "capture" => {
+            capture::snapshot(io::stdout().lock())
+        }
+        (Some(command), Some(path), None) if command == "verify" => run(Path::new(&path)),
+        _ => Err(usage.into()),
     }
-    run(Path::new(&directory))
 }
