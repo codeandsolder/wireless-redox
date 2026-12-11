@@ -129,3 +129,30 @@ and its final strict gate before physical admission.
 
 Receipts, exact commands, hashes, synthetic CLI input and output in
 Asus campaign worker-build/wr-fence-receipt-20261211-0403.
+
+## 2026-12-11 production block-evidence transplant
+
+The code-only delta from 7976e7bc to 0c1fce52, excluding fourth-only
+documentation and the already-present platform_group documentation
+change, applies to 406726fd as 1a213b87. All ten changed code blobs
+were compared and match exactly. It adds the full idle receipt
+verifier and the bounded first/last held block observations, actual
+first common poll, original deadline and explicit missing-read cutoff.
+The current #404 physical trial remains pinned to the original
+fourth module and matching verifier; neither was changed.
+
+The exact fourth-ABI qualification and generated register decoding
+are recorded in the source companion
+`integration/wave7-idle-block-evidence-20261211`, in this same
+document. Native successor source 0c1fce52 passes 38 hosted focused
+tests, 16 AArch64 QEMU receipt tests and all 3350 stack frames <=2048
+bytes (maximum 2032) with the original fourth ABI. Production
+1a213b87 also passes the 38 focused hosted tests. de295bd9 adds
+meaningful ownership/diagnostic contracts to 108 inherited must_use
+attributes in 17 files, without altering executable logic.
+
+This transplant is on the full-production diagnostic base, not an
+admitted production module or publication on current main. Reconcile
+it with the current #355 composition and real complete OpenWrt
+provider ABI before qualification; do not merge the fourth-only tree.
+Receipts: Asus campaign worker-build/wr-fence-evidence-20261211-0725.
