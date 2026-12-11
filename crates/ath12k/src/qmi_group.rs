@@ -357,6 +357,37 @@ impl Group {
             .transpose()
     }
 
+    /// Derive the hardware-group startup owner from the original sealed
+    /// advertisement. This driver selects one radio per physical device.
+    /// # Errors
+    /// Incomplete advertisement or unsupported multi-radio chip layout.
+    pub fn mlo_startup(&self) -> Result<Option<crate::wmi_mlo_setup::Group>, Error> {
+        let State::Ready(topology) = &self.state else {
+            return Err(Error::Inactive(self.status()));
+        };
+        let Some(topology) = topology else {
+            return Ok(None);
+        };
+        if self.count < 2 {
+            return Ok(None);
+        }
+        let mut links = [None; MAX_DEVICES];
+        for (index, member) in self.members.iter().enumerate() {
+            if let Some(member) = member {
+                let [link] = topology
+                    .hardware_links(member.chip_id)
+                    .ok_or(Error::InventoryMismatch)?
+                else {
+                    return Err(Error::InventoryMismatch);
+                };
+                links[index] = Some(u16::from(*link));
+            }
+        }
+        crate::wmi_mlo_setup::Group::new(&self.physical, self.id, links)
+            .map(Some)
+            .map_err(|_| Error::InventoryMismatch)
+    }
+
     /// One authoritative physical inventory shared by startup, peer ownership,
     /// packet routing and recovery. Physical device indices are WSI indices.
     #[must_use = "use the same boot inventory for all group owners"]

@@ -575,6 +575,10 @@ enum Stage {
     Htt,
     Group,
     WaitGroup,
+    MloSetup,
+    WaitMloSetup,
+    MloReady,
+    WaitMloReady,
     WaitPools,
     Refill { expires: u64, next: u64 },
     Assemble,
@@ -593,6 +597,8 @@ impl Stage {
         match self {
             Self::Cookies => Some(Waiting::CookieTables),
             Self::WaitGroup => Some(Waiting::PeerRegistry),
+            Self::WaitMloSetup => Some(Waiting::MloSetup),
+            Self::WaitMloReady => Some(Waiting::MloReady),
             Self::WaitPools => Some(Waiting::SharedPools),
             Self::WaitBound => Some(Waiting::RuntimeBound),
             Self::WaitPublished => Some(Waiting::RuntimePublished),
@@ -1331,6 +1337,24 @@ impl<P: htc::Protocol> Owner<P> {
                 if !group.installed() {
                     return Ok(Progress::Wait);
                 }
+                state.stage = if group.mlo().is_some() { Stage::MloSetup } else { Stage::WaitMloReady };
+                Ok(Progress::Advanced)
+            }
+            Stage::MloSetup => self.progress_mlo_setup(state, group, now()),
+            Stage::WaitMloSetup => {
+                use wireless_ath12k::wmi_mlo_setup::Phase;
+                if group.mlo().ok_or(EINVAL)?.phase() != Phase::Ready {
+                    return Ok(Progress::Wait);
+                }
+                state.stage = Stage::MloReady;
+                Ok(Progress::Advanced)
+            }
+            Stage::MloReady => self.progress_mlo_ready(state, group, now()),
+            Stage::WaitMloReady => {
+                use wireless_ath12k::wmi_mlo_setup::Phase;
+                if group.mlo().is_some_and(|group| group.phase() != Phase::Published) {
+                    return Ok(Progress::Wait);
+                }
                 let State {
                     storage, datapath, ..
                 } = &mut *state;
@@ -1555,6 +1579,45 @@ impl<P: htc::Protocol> Owner<P> {
             .map_err(Failure::Prepare)?;
         state.stage = Stage::Group;
         Self::stage_command(state, pending, Some(Response::HttVersion), now)
+    }
+
+    #[inline(never)]
+    fn progress_mlo_setup(
+        &self,
+        state: &mut State<P>,
+        group: &mut datapath_group::Group,
+        now: u64,
+    ) -> core::result::Result<Progress, Failure> {
+        let group = group.mlo().ok_or(EINVAL)?;
+        if let Some(receipt) = state.controller.mlo_setup().map_err(Failure::Ingress)? {
+            group.complete_setup(receipt).map_err(|_| EINVAL)?;
+            pr_info!("Wave7 MLO setup accepted: boot={:?} max_ml_peer_ids={}\n", self.boot(), receipt.max_ml_peer_ids());
+            state.stage = Stage::WaitMloSetup;
+            return Ok(Progress::Advanced);
+        }
+        let setup = group.command(self.boot()).map_err(|_| EINVAL)?;
+        pr_info!("Wave7 MLO setup: {:?}\n", setup);
+        let pending = state.controller.prepare_mlo_setup(setup).map_err(Failure::Prepare)?;
+        Self::stage_command(state, pending, Some(Response::MloSetup), now)
+    }
+
+    #[inline(never)]
+    fn progress_mlo_ready(
+        &self,
+        state: &mut State<P>,
+        group: &mut datapath_group::Group,
+        now: u64,
+    ) -> core::result::Result<Progress, Failure> {
+        let group = group.mlo().ok_or(EINVAL)?;
+        if let Some(permit) = state.controller.mlo_ready().map_err(Failure::Ingress)? {
+            group.published(permit).map_err(|_| EINVAL)?;
+            pr_info!("Wave7 MLO READY published: boot={:?}\n", self.boot());
+            state.stage = Stage::WaitMloReady;
+            return Ok(Progress::Advanced);
+        }
+        let permit = group.ready(self.boot()).map_err(|_| EINVAL)?;
+        let pending = state.controller.prepare_mlo_ready(permit).map_err(Failure::Prepare)?;
+        Self::stage_command(state, pending, None, now)
     }
 
     #[inline(never)]
