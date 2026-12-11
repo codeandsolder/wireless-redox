@@ -714,13 +714,25 @@ pub struct DynamicGeometry {
 pub(crate) struct DynamicQueues {
     layout: Option<(QueueLayout, dynamic_owner::TidRouting)>,
     entries: [u8; 16],
+    // A conflicting geometry cannot be reassigned to a new host selector
+    // even after the original selector has been quarantined.
+    poisoned: u16,
 }
 
 impl DynamicQueues {
     pub(crate) const EMPTY: Self = Self {
         layout: None,
         entries: [0; 16],
+        poisoned: 0,
     };
+
+    const fn geometry_bit(encoded: u8) -> u16 {
+        if encoded >= 1 && encoded <= 16 {
+            1 << (encoded - 1)
+        } else {
+            0
+        }
+    }
 
     pub(crate) fn record(
         &mut self,
@@ -731,18 +743,24 @@ impl DynamicQueues {
         if self.layout.is_some_and(|actual| actual != layout) {
             return Err(Error::Identity);
         }
-        let index = mapping.host_queue.checked_sub(16).ok_or(Error::Field)?;
-        let slot = self
-            .entries
-            .get_mut(usize::from(index))
-            .ok_or(Error::Field)?;
+        let index = usize::from(mapping.host_queue.checked_sub(16).ok_or(Error::Field)?);
+        let previous = *self.entries.get(index).ok_or(Error::Field)?;
         let encoded = 1 + mapping.mapped_tid.get() + (mapping.queue_type - 2) * 8;
-        if *slot != 0 && *slot != encoded {
-            *slot = u8::MAX;
+        let bit = Self::geometry_bit(encoded);
+        self.layout = Some(layout);
+        // Both directions must be stable: host selector -> firmware
+        // geometry and firmware (type, TID) -> host selector.
+        let alias = self
+            .entries
+            .iter()
+            .enumerate()
+            .any(|(i, value)| i != index && *value == encoded);
+        if (previous != 0 && previous != encoded) || alias || self.poisoned & bit != 0 {
+            self.poisoned |= bit | Self::geometry_bit(previous);
+            self.entries[index] = u8::MAX;
             return Err(Error::Report);
         }
-        self.layout = Some(layout);
-        *slot = encoded;
+        self.entries[index] = encoded;
         Ok(())
     }
 
@@ -755,10 +773,12 @@ impl DynamicQueues {
             return None;
         }
         let index = usize::from(host_queue.checked_sub(16)?);
-        let encoded = self.entries.get(index)?.checked_sub(1)?;
-        if encoded >= 16 {
+        let value = *self.entries.get(index)?;
+        let bit = Self::geometry_bit(value);
+        if bit == 0 || self.poisoned & bit != 0 {
             return None;
         }
+        let encoded = value - 1;
         Some(DynamicGeometry {
             queue_type: 2 + encoded / 8,
             mapped_tid: Tid::new(encoded % 8)?,

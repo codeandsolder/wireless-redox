@@ -5800,7 +5800,7 @@ mod sawf_latency_case {
             let mut tx = check(Tx::new(&mut Some((
                 initialize(HTC_PIPE)?.tx.ok_or("source")?,
                 backend.clone(),
-                &mut slots,
+                &mut slots[..],
             ))))?;
             let actual = case.publish_add(peers, first, &backend, &mut tx)?;
             case.remove(peers, actual, &mut tx)
@@ -6416,7 +6416,7 @@ fn dynamic_mapping(
     mapped_tid: u8,
 ) -> Result<(), String> {
     let peer = check(peers.mapped_link(link))?.peer.peer;
-    let header = 0x022e | u32::from(peer) << 16;
+    let header = 0x2e | u32::from(host_queue / 8) << 8 | u32::from(peer) << 16;
     let info =
         u32::from(mapped_tid) | u32::from(host_queue % 8) << 4 | u32::from(host_queue / 8) << 11;
     let mut bytes = header.to_le_bytes().to_vec();
@@ -6757,7 +6757,9 @@ fn sawf_dynamic_conflicting_geometry_quarantines_only_original_slot_and_preserve
         ))?;
         let selection = check(queues.select(&authority, peers, a))?;
         let receipt = check(queues.authorize_tx(&authority, peers, selection))?.commit();
+        assert!(dynamic_mapping(&mut transport, peers, binding.route.link, 30, 5).is_err());
         assert!(dynamic_mapping(&mut transport, peers, binding.route.link, 29, 7).is_err());
+        assert!(dynamic_mapping(&mut transport, peers, binding.route.link, 31, 7).is_err());
         assert!(dynamic_mapping(&mut transport, peers, binding.route.link, 29, 5).is_err());
         assert_eq!(queues.select(&authority, peers, a), Err(Error::Identity));
         check(queues.retire_tx(receipt))?;
