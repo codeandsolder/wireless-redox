@@ -614,3 +614,20 @@ Aggregate 2064 B HIF Owner::prepare remains the separate #355 startup
 ownership handoff. This native receipt precedes or overlaps the
 mechanical final commit-borrow edit; it is not an exact-source claim
 for 0d4cd0aa. Physical qualification still requires #311 and #417.
+
+#### PPE scope reconciliation (2026-12-11)
+
+Job 264 conflicted with the newly landed PPE route transport (#243, 448acd80).
+Recovery commit 7133fbf0 integrates PPE route publication into the same exclusive
+`PublicationScope` and `ScopedCommit`, preserving the original route projection,
+authority checks, direct cancellation and staged CE commit. There is no separate
+PPE arming field. The expanded hosted run passed 280 tests across 15 targets,
+including 156 CE owner tests, and strict Clippy passed on the same revision.
+The additional main change d74494d8 is a CI workflow pin only.
+
+For #417, the original-byte-verified replay on Acer confirms all four firmware
+images allocate the global TLS key during boot and install the matching thread
+record into that key at task entry. The context wrapper tail jump and key load
+are one Hexagon packet (parse bits 1,1,3). Lookup uses the UGP+0x44 pointer table
+and UGP+0x48 bound, then reads object+8. This establishes TLS argument provenance,
+not physical ingress quiescence. Evidence is recorded in #417 comment 7608380321.
