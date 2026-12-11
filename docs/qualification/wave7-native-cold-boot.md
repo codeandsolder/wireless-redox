@@ -1102,3 +1102,45 @@ Rearmed existing staged fourth FIT from verified parked diagnostic boot 362512f0
 Operator confirmed cold transition. Fresh boot eb29028c-f7f5-4243-8f8b-8bc2012e93d3, exact original kernel note, sysfs ro and three offline remoteprocs before insertion; module hash and loaded build-ID note matched e4b2e0dd. Both MLO setups and READY completed. Exact tag 283/40-byte-body flushes #1 used initialized coherent TID0 addresses 0x515cd000 and 0x515ce000. Both returned Success (execution_us 1/0, status detail zero). Both tag 284 unblock #2 returned Success, detail 2 (whole-cache subtype), and paired original cache-block words 0 were restored and revalidated. Unlike both prior zero-address experiments, this controlled address-bearing experiment succeeded; no per-TID preflush or admission-order change. Preserve valid descriptor address through production retirement and bind lifetime to the original physical DMA owner; do not assume address ignored. Diagnostic-only private descriptors remain retained.
 
 Subsequent original local stop/parser stages completed; ordinary idle request 0x7de -> 0x7df -> 0x7de on each member, WBM general 0x7d unchanged. 1330 paired polls, 2 s deadline, NotIndicated, no access/restore failures. Signals 0x14, nonempty=0, WBM status 0x174fff sequence 0, REO idle=0, common sequencer state 0 -> 0x11, interface 0x30000 -> 0x63000f -> 0x3000f, error 0. REO state words IPQ [0x40000000,0], QCN [0,0x10]; TQM sources 0xfefef3ff, sequence 0x71d1e1a1. Common sequencer still busy after request restored; do not infer aggregate idle or fabric isolation. The exact diagnostic returned completion with retained epoch, not quiescence. Independent same-boot terminal receipt and full start logs sealed in admissions/wave7-powered-reo-address-physical-trial-20261211-1651/terminal.sha256. Keep persistent #404 hold and park this epoch; next #354 resolve actual common-idle prerequisites and integrate addressed command lifetime before production use.
+
+### Paired original completion-ring idle trial (December 11, 17:56 CET)
+
+The successful physical addressed REO command is now required in both
+production and diagnostic integration: nonzero aligned 40-bit queue
+address, initialized coherent TID0 storage owned by the original
+platform DMA lifetime, retained until the original group-drained
+fence. The exact successful physical command/status capture is replayed
+in the portable tests.
+
+The preceding common idle trial left eleven host-consumed destination
+rings enabled on each member despite holding seven host-source rings.
+The new diagnostic tests whether disabling the original empty, idle
+completion rings after parser completion changes aggregate idle. Both
+members' exact geometry, ring identifiers, original writeback addresses,
+empty cursors and local idle must pass before either member writes.
+The resulting disable/idle/cursor witnesses are revalidated before
+and after each paired idle step. No idle-link or firmware-owned ring
+is changed. No DMA release authority is inferred from this experiment.
+
+Production linked composition ecce10ba: 3840 frames, maximum 2048 bytes.
+Focused source/destination and REO regression suite 34 passed; strict
+Clippy passed after naming/constant/test-format refinements on both
+integration branches. Production module entry remains a separate gate.
+Exact diagnostic 7e7dea15c8e091da761b4a91f7f21b8094bb7f9c:
+3411 frames, maximum 2048 bytes, existing admitted ABI and development
+module contract passed. Module SHA256 009e52ce21fa8db12b64750314535d98e8283e8d62bcf89911dd0f285634d329;
+linked note SHA256 61ce5f4c6876a750ee4dccf54bcef48f571b23e278d3d15af36d96c5e5be71f3.
+Later lint-only commits are not represented as the exact linked source.
+
+Retained diagnostic boot eb29028c-f7f5-4243-8f8b-8bc2012e93d3
+and original kernel note verified, original three running remoteprocs,
+stock bootcmd=bootipq and bootfail=0, full decoded environment equal
+to previous sealed original. Staged FIT prefix unchanged at 09750743...,
+zero bad blocks and uncorrectable ECC errors. Corrected_bits=53.
+Rearmed only the original one-shot boot command and verified complete
+decoded environment against the prior sealed arm. No FIT rewrite.
+Persistent #404 hold retained. Lease fH32azyt; receipt
+admissions/wave7-destination-idle-physical-trial-20261211-1754/armed.sha256;
+module admission wave7-destination-idle-20261211-1752.
+Await operator full cold transition, then verify fresh original RAM
+boot with three offline remoteprocs before one insertion.
