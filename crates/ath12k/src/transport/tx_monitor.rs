@@ -99,14 +99,13 @@ impl Program {
     }
 
     fn permits(&self, action: Action) -> bool {
-        if let Some(expected) = self.step.action() {
-            action == expected
-        } else {
-            matches!(action, Action::Filter(filter) if self.publication.is_none_or(|last| last.filter != filter))
-        }
+        self.step.action().map_or_else(
+            || matches!(action, Action::Filter(filter) if self.publication.is_none_or(|last| last.filter != filter)),
+            |expected| action == expected,
+        )
     }
 
-    pub(super) fn commit(&mut self, action: Action, ticket: ControlTicket) {
+    pub(super) const fn commit(&mut self, action: Action, ticket: ControlTicket) {
         match action {
             Action::Setup(Kind::Source) => self.step = TxMonitorStep::Destination,
             Action::Setup(Kind::Destination) => self.step = TxMonitorStep::Disable,
