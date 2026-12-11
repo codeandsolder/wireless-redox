@@ -136,3 +136,14 @@ On a cohort/policy/capability change, complete disable or retain the
 fence and recover before restarting. No live RF operation until #311
 and device qualification. Verify actual mixed-BSS reuse, observed
 threshold/power/packet classification, throughput and recovery.
+
+## 2026-12-11 serial validation recovery
+
+Job 240 on main fae7df3946780d7bf2b3365eff999b5cc4f792f8 passed
+whole-workspace all-target/all-feature strict Clippy and dependency
+health. Test compilation aborted in the managed sccache client with
+ETIMEDOUT on /api/v5/native/client/status (native distributed action);
+no Rust compilation or behavioral diagnostic was emitted. Recovered
+6bb56465 and merged current main at 0f348ab8 without implementation
+changes. Re-ran spatial_reuse_control, ce_owner, transport and wmi_echo
+successfully with the same managed wrapper and pinned nightly.
