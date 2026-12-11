@@ -66,7 +66,8 @@ impl Session {
     }
 
     fn matches(self, id: ExchangeId) -> bool {
-        id.session == self.serial
+        let serial = self.serial;
+        id.session == serial
             && id.scope == self.scope
             && id.channel_generation == self.channel_generation
     }

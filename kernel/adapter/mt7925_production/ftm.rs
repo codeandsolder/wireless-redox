@@ -47,6 +47,8 @@ fn delay_us(us: u32) {
     }
 }
 
+// Keep the control-lock result separate from the upper heap-owner handoff.
+#[inline(never)]
 fn operation<P: Frontend, R>(
     live: &mut Live<'_, P>,
     apply: impl FnOnce(&mut route::Owner, &mut Registers<Bar>) -> R,
