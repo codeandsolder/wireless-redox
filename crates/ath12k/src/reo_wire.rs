@@ -51,9 +51,9 @@ pub enum Command {
     /// DMA owners. A successful status is not a cache-block, idle, or
     /// interconnect isolation witness.
     FlushEntireCache {
-        /// Optional valid queue descriptor address. QSDK MLO migration
-        /// supplies one despite the generated layout declaring it ignored.
-        address: Option<u64>,
+        /// Valid retained queue descriptor DMA address. Both Wave7 radios
+        /// reject zero even with FLUSH_ENTIRE_CACHE asserted.
+        address: u64,
     },
     /// Explicitly unblock the whole cache after a whole-cache flush.
     /// The original cache owner must be retained until matching success
@@ -88,7 +88,7 @@ impl Command {
                 if !header.status_required {
                     return Err(Error::StatusRequired);
                 }
-                (283, address, 1 << 14, 0, 0)
+                (283, Some(address), 1 << 14, 0, 0)
             }
             Self::UnblockEntireCache => {
                 if !header.status_required {

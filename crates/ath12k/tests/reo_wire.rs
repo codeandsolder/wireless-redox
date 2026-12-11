@@ -27,10 +27,7 @@ fn header(number: u16, status_required: bool) -> Result<CommandHeader, Error> {
 #[test]
 fn addressed_whole_cache_command_preserves_original_queue_address() -> Result<(), Error> {
     let address = 0xab_1234_5680;
-    let bytes = (Command::FlushEntireCache {
-        address: Some(address),
-    })
-    .encode(header(1, true)?)?;
+    let bytes = (Command::FlushEntireCache { address }).encode(header(1, true)?)?;
     let expected = [
         0xa236_u32,
         0,
@@ -54,18 +51,12 @@ fn addressed_whole_cache_command_preserves_original_queue_address() -> Result<()
             .all(|(word, value)| *word == value.to_le_bytes())
     );
     assert_eq!(
-        Command::FlushEntireCache {
-            address: Some(address)
-        }
-        .kind(),
+        Command::FlushEntireCache { address }.kind(),
         Kind::FlushCache
     );
     for invalid in [0, address + 1, 1 << 40] {
         assert_eq!(
-            (Command::FlushEntireCache {
-                address: Some(invalid)
-            })
-            .encode(header(1, true)?),
+            (Command::FlushEntireCache { address: invalid }).encode(header(1, true)?),
             Err(Error::InvalidAddress)
         );
     }
@@ -76,11 +67,6 @@ fn addressed_whole_cache_command_preserves_original_queue_address() -> Result<()
 fn exact_wave7_command_descriptors() -> Result<(), Error> {
     let address = 0xab_1234_5680;
     let cases = [
-        (
-            Command::FlushEntireCache { address: None },
-            true,
-            [0xa236, 0, 0x10001, 0, 0x4000, 0, 0],
-        ),
         (
             Command::UnblockEntireCache,
             true,
@@ -153,7 +139,7 @@ fn exact_wave7_command_descriptors() -> Result<(), Error> {
         Err(Error::StatusRequired)
     );
     assert_eq!(
-        (Command::FlushEntireCache { address: None }).encode(header(1, false)?),
+        (Command::FlushEntireCache { address }).encode(header(1, false)?),
         Err(Error::StatusRequired)
     );
     assert_eq!(
@@ -794,13 +780,17 @@ fn physical_entire_cache_flush_failure_is_correlated_not_retirement() -> Result<
             .collect::<Vec<_>>();
         // Mode 21 used the upstream HAL's short length. The exact chip
         // headers include the final padding dword in the declared body.
-        let corrected = (Command::FlushEntireCache { address: None }).encode(header(1, true)?)?;
+        let address = 0x515c_d000;
+        let corrected = (Command::FlushEntireCache { address }).encode(header(1, true)?)?;
         assert_eq!(bytes.get(..4), Some(0x9236_u32.to_le_bytes().as_slice()));
         assert_eq!(
             corrected.get(..4),
             Some(0xa236_u32.to_le_bytes().as_slice())
         );
-        assert_eq!(corrected.get(4..), bytes.get(4..));
+        assert_eq!(&bytes[12..16], &[0; 4]);
+        assert_eq!(&corrected[12..16], &0x515c_d000_u32.to_le_bytes());
+        assert_eq!(&corrected[4..12], &bytes[4..12]);
+        assert_eq!(&corrected[16..], &bytes[16..]);
         assert_eq!(field(result, "len=")?, "104");
         // The receipt records the observed payload prefix, not its reserved tail.
         let mut prefix = [0; 12];
@@ -824,7 +814,7 @@ fn physical_entire_cache_flush_failure_is_correlated_not_retirement() -> Result<
                 .map_err(|_| TestError::Stage)?;
         ring.begin_cache_prepare(1_000)?;
         assert!(ring.cache_prepare_progress(0)?);
-        ring.begin_cache_retirement(original, None, 1_000)?;
+        ring.begin_cache_retirement(original, 0x515c_d000, 1_000)?;
         assert_eq!(
             ring.advance_cache_retirement(0, original, Backend::write)
                 .map_err(|_| TestError::Stage)?,
@@ -843,7 +833,7 @@ fn physical_entire_cache_flush_failure_is_correlated_not_retirement() -> Result<
             Err(reo::Error::CacheFlushFailed)
         );
         assert_eq!(
-            ring.begin_cache_retirement(original, None, 50_000),
+            ring.begin_cache_retirement(original, 0x515c_d000, 50_000),
             Err(reo::Error::CacheFlushFailed)
         );
         assert!(
@@ -896,7 +886,7 @@ fn reversible_whole_cache_command_sequence_preserves_address_blocks() -> Result<
     let mut ring = CommandRing::new(boot, &mut Some((source, pending.as_mut_slice())))?;
     ring.begin_cache_prepare(100)?;
     assert!(ring.cache_prepare_progress(0)?);
-    ring.begin_cache_retirement(original, None, 100)?;
+    ring.begin_cache_retirement(original, 0x515c_d000, 100)?;
     assert_eq!(
         ring.advance_cache_retirement(0, original, Backend::write)
             .map_err(|_| TestError::Stage)?,
