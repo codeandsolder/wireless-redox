@@ -11,7 +11,7 @@ use wireless_ath12k::{
     transport::BootIdentity,
 };
 
-pub(super) const SELECT: &str =
+pub const SELECT: &str =
     "Wave7 powered ordinary idle diagnostic selected after paired REO restoration";
 const SUMMARY: &str = "Wave7 ordinary idle diagnostic: outcome=Some(";
 const MEMBER: &str = "Wave7 ordinary idle member: member=";
@@ -21,13 +21,13 @@ const LAST: &str = "Wave7 ordinary idle last held: member=";
 const RESTORE: &str = "Wave7 ordinary idle restored: member=";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Outcome {
+pub enum Outcome {
     Indicated,
     NotIndicated,
 }
 
 impl Outcome {
-    pub(super) const fn name(self) -> &'static str {
+    pub const fn name(self) -> &'static str {
         match self {
             Self::Indicated => "indicated",
             Self::NotIndicated => "not-indicated",
@@ -45,24 +45,24 @@ struct Member {
 }
 
 #[derive(Debug, Default)]
-pub(super) struct Trial {
+pub struct Trial {
     summary: Option<(Outcome, u32)>,
     members: [Member; 2],
 }
 
-pub(super) fn evidence(message: &str) -> bool {
+pub fn evidence(message: &str) -> bool {
     message == SELECT
         || [SUMMARY, MEMBER, BASE, CHANGE, LAST, RESTORE]
             .iter()
             .any(|prefix| message.starts_with(prefix))
 }
 
-pub(super) fn belongs(message: &str) -> bool {
+pub fn belongs(message: &str) -> bool {
     message.starts_with("Wave7 ordinary idle ")
         || message.starts_with("Wave7 powered ordinary idle ")
 }
 
-fn boot(value: Boot) -> BootIdentity {
+const fn boot(value: Boot) -> BootIdentity {
     BootIdentity {
         device: value.device,
         generation: value.generation,
@@ -109,25 +109,25 @@ fn sample(c: &mut Cursor<'_>) -> Result<Sample> {
     let wbm_before = c.field(", wbm_after: ")?;
     let wbm_after = c.field(" }")?;
     let fields = [
-        (0xa34000, wbm_before),
-        (0xa40014, rtl),
-        (0xa400cc, before.request),
-        (0xa400d0, before.request_override),
-        (0xa400d4, before.fsm),
-        (0xa400e0, before.response_override),
-        (0xa400d8, signals),
-        (0xa400dc, nonempty),
-        (0xa3405c, wbm),
-        (0xa34070, sequence),
-        (0xa3804c, reo),
-        (0xa42004, seq.state),
-        (0xa42008, seq.interface),
-        (0xa4200c, seq.error),
-        (0xa400cc, after.request),
-        (0xa400d0, after.request_override),
-        (0xa400d4, after.fsm),
-        (0xa400e0, after.response_override),
-        (0xa34000, wbm_after),
+        (0x00a3_4000, wbm_before),
+        (0x00a4_0014, rtl),
+        (0x00a4_00cc, before.request),
+        (0x00a4_00d0, before.request_override),
+        (0x00a4_00d4, before.fsm),
+        (0x00a4_00e0, before.response_override),
+        (0x00a4_00d8, signals),
+        (0x00a4_00dc, nonempty),
+        (0x00a3_405c, wbm),
+        (0x00a3_4070, sequence),
+        (0x00a3_804c, reo),
+        (0x00a4_2004, seq.state),
+        (0x00a4_2008, seq.interface),
+        (0x00a4_200c, seq.error),
+        (0x00a4_00cc, after.request),
+        (0x00a4_00d0, after.request_override),
+        (0x00a4_00d4, after.fsm),
+        (0x00a4_00e0, after.response_override),
+        (0x00a3_4000, wbm_after),
     ];
     let mut fields = fields.into_iter();
     let result = Sample::read(owner, |reg| {
@@ -236,9 +236,10 @@ impl Member {
             previous = Some(*item);
         }
         let previous = previous.ok_or("empty idle history")?;
+        let follows_previous = last.begin_ns >= previous.end_ns;
         if !valid(last.words)
             || last.words.request != original.word(true)
-            || (last != previous && last.begin_ns < previous.end_ns)
+            || (last != previous && !follows_previous)
             || (changes <= 8 && last.words != previous.words)
             || (samples == changes && changes <= 8 && last != previous)
             || restored.begin_ns < last.end_ns
@@ -270,7 +271,7 @@ impl Trial {
         Ok(())
     }
 
-    pub(super) fn record(&mut self, message: &str) -> Result<()> {
+    pub fn record(&mut self, message: &str) -> Result<()> {
         if let Some(body) = message.strip_prefix(SUMMARY) {
             return self.summary(body);
         }
@@ -303,7 +304,7 @@ impl Trial {
                         && member.last.is_none()
                         && member.transitions.len() < 8 =>
                     {
-                        member.transitions.push(transition(&mut c)?)
+                        member.transitions.push(transition(&mut c)?);
                     }
                     2 if !member.transitions.is_empty() && member.last.is_none() => {
                         c.literal("Some(")?;
@@ -319,7 +320,7 @@ impl Trial {
         Err("unrecognized or failed ordinary idle record".into())
     }
 
-    pub(super) fn report(&self) -> Result<()> {
+    pub fn report(&self) -> Result<()> {
         for (slot, member) in self.members.iter().enumerate() {
             let (samples, changes) = member.counts.ok_or("missing idle counts")?;
             let base = member.baseline.ok_or("missing idle baseline")?;
@@ -343,7 +344,7 @@ impl Trial {
         Ok(())
     }
 
-    pub(super) fn check(&self, owners: [Boot; 2], after_reo: u64) -> Result<(Outcome, u32)> {
+    pub fn check(&self, owners: [Boot; 2], after_reo: u64) -> Result<(Outcome, u32)> {
         let (outcome, polls) = self.summary.ok_or("missing idle summary")?;
         // Member zero has one extra observation during the second assertion.
         let (base0, last0, restore0) = self.members[0].check(owners[0], polls + 2)?;
