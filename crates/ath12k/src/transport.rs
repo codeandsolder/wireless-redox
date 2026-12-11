@@ -624,15 +624,13 @@ struct ValidatedCommand(Command);
 pub(crate) struct Publication {
     credits: [u32; htc::ENDPOINT_COUNT as usize],
     command: Option<ValidatedCommand>,
-    peer_priority: bool,
     key: Option<wmi_key::Ticket>,
     echo: Option<wmi_echo::Ticket>,
     vdevs: vdev::Publications,
     capture_invalidated: bool,
     twt_radio: Option<ControlTicket>,
     twt_dialog: Option<TwtCommit>,
-    sawf: Option<SawfTicket>,
-    smps: Option<ControlTicket>,
+    scope: Option<Scope>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -668,6 +666,35 @@ enum Purpose {
         rf: bool,
     },
     Smps(ControlTicket),
+}
+
+/// Exactly one borrowed publication authority may be active at a time.
+/// The CE batch must contain only that original reservation. Completion
+/// remains recorded until the enclosing authority has consumed its receipt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Scope {
+    PeerPriority(ControlTicket),
+    Twt(ControlTicket),
+    Sawf(SawfTicket),
+    Smps(ControlTicket),
+}
+
+impl Scope {
+    const fn for_purpose(purpose: Purpose) -> Option<Self> {
+        match purpose {
+            Purpose::PeerLinkPriority(ticket) => Some(Self::PeerPriority(ticket)),
+            Purpose::TwtDialog(ticket) => Some(Self::Twt(ticket)),
+            Purpose::Sawf(ticket) => Some(Self::Sawf(ticket)),
+            Purpose::Smps(ticket) => Some(Self::Smps(ticket)),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ScopedPublication {
+    Armed(Scope),
+    Committed(Scope),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1137,14 +1164,11 @@ pub struct Transport {
     twt_radio: TwtRadioPhase,
     twt_prepared: Option<TwtPrepared>,
     peer_priority: Option<peer_link_priority::Pending>,
-    peer_priority_armed: Option<ControlTicket>,
-    twt_armed: Option<ControlTicket>,
+    scope: Option<ScopedPublication>,
     twt_published: Option<twt_owner::Published>,
-    sawf_publication: Option<(SawfTicket, bool)>,
     sawf_dynamic: Option<sawf::dynamic_owner::Profile>,
     twt_epoch: Option<NonZeroU64>,
     smps_prepared: Option<SmpsPrepared>,
-    smps_armed: Option<ControlTicket>,
     twt_used: [TwtUse; twt_owner::HANDLES],
     calibration_query: Option<ControlTicket>,
     calibration_report: Option<wmi_calibration::Observation>,
@@ -1207,14 +1231,11 @@ impl TransportSlot {
             twt_radio: TwtRadioPhase::Inactive,
             twt_prepared: None,
             peer_priority: None,
-            peer_priority_armed: None,
-            twt_armed: None,
+            scope: None,
             twt_published: None,
-            sawf_publication: None,
             sawf_dynamic: None,
             twt_epoch: None,
             smps_prepared: None,
-            smps_armed: None,
             twt_used: [TwtUse::EMPTY; twt_owner::HANDLES],
             calibration_query: None,
             calibration_report: None,
@@ -3126,11 +3147,7 @@ impl Transport {
         S: AsRef<[twt_owner::DialogSlot]> + AsMut<[twt_owner::DialogSlot]>,
         A: AsRef<[TwtSlot]> + AsMut<[TwtSlot]>,
     {
-        if self.twt_armed.is_some()
-            || self.twt_published.is_some()
-            || self.sawf_publication.is_some()
-            || self.smps_armed.is_some()
-        {
+        if self.scope.is_some() || self.twt_published.is_some() {
             return Err(Error::InvalidReservation);
         }
         let pending = self
@@ -3141,9 +3158,9 @@ impl Transport {
             .authorize(authority, peers, &pending.submission)
             .map_err(Error::Twt)?;
         self.check_twt_submission(&pending.submission, peers)?;
-        self.twt_armed = Some(ticket);
+        self.scope = Some(ScopedPublication::Armed(Scope::Twt(ticket)));
         let result = submit(self, peers);
-        self.twt_armed = None;
+        self.scope = None;
         if let Some(published) = self.twt_published.take() {
             commit.published(published);
         }
@@ -3312,20 +3329,15 @@ impl Transport {
         S: DerefMut<Target = [sawf_class::ClassSlot]>,
         C: DerefMut<Target = [sawf_class::ConsumerSlot]>,
     {
-        if self.lane != Lane::Running
-            || ticket.boot() != self.boot
-            || self.sawf_publication.is_some()
-            || self.smps_armed.is_some()
-            || self.twt_armed.is_some()
-        {
+        if self.lane != Lane::Running || ticket.boot() != self.boot || self.scope.is_some() {
             return Err(Error::InvalidReservation);
         }
         self.runtime_radio()?;
         let commit = owner.authorize(ticket).map_err(Error::SawfClass)?;
         let ticket = SawfTicket::Class(ticket);
-        self.sawf_publication = Some((ticket, false));
+        self.scope = Some(ScopedPublication::Armed(Scope::Sawf(ticket)));
         let result = submit(self);
-        if self.sawf_publication.take() == Some((ticket, true)) {
+        if self.scope.take() == Some(ScopedPublication::Committed(Scope::Sawf(ticket))) {
             commit.commit();
         }
         Ok(result)
@@ -3400,12 +3412,7 @@ impl Transport {
         S: DerefMut<Target = [sawf_peer::LatencySlot]>,
         A: DerefMut<Target = [ServiceSlot]>,
     {
-        if self.lane != Lane::Running
-            || ticket.boot() != self.boot
-            || self.sawf_publication.is_some()
-            || self.smps_armed.is_some()
-            || self.twt_armed.is_some()
-        {
+        if self.lane != Lane::Running || ticket.boot() != self.boot || self.scope.is_some() {
             return Err(Error::InvalidReservation);
         }
         self.runtime_radio()?;
@@ -3415,9 +3422,9 @@ impl Transport {
             .authorize(authority, peers, ticket)
             .map_err(Error::SawfLatency)?;
         let ticket = SawfTicket::Latency(ticket);
-        self.sawf_publication = Some((ticket, false));
+        self.scope = Some(ScopedPublication::Armed(Scope::Sawf(ticket)));
         let result = submit(self, peers);
-        if self.sawf_publication.take() == Some((ticket, true)) {
+        if self.scope.take() == Some(ScopedPublication::Committed(Scope::Sawf(ticket))) {
             commit.commit();
         }
         Ok(result)
@@ -3490,12 +3497,7 @@ impl Transport {
         S: DerefMut<Target = [sawf_queue::PeerSlot]>,
         A: DerefMut<Target = [ServiceSlot]>,
     {
-        if self.lane != Lane::Running
-            || ticket.boot() != self.boot
-            || self.sawf_publication.is_some()
-            || self.smps_armed.is_some()
-            || self.twt_armed.is_some()
-        {
+        if self.lane != Lane::Running || ticket.boot() != self.boot || self.scope.is_some() {
             return Err(Error::InvalidReservation);
         }
         self.runtime_radio()?;
@@ -3504,9 +3506,9 @@ impl Transport {
             .authorize(authority, peers, ticket)
             .map_err(Error::SawfQueue)?;
         let ticket = SawfTicket::Queue(ticket);
-        self.sawf_publication = Some((ticket, false));
+        self.scope = Some(ScopedPublication::Armed(Scope::Sawf(ticket)));
         let result = submit(self, peers);
-        if self.sawf_publication.take() == Some((ticket, true)) {
+        if self.scope.take() == Some(ScopedPublication::Committed(Scope::Sawf(ticket))) {
             commit.commit(self.serial);
         }
         Ok(result)
@@ -3547,7 +3549,7 @@ impl Transport {
         &mut self,
         command: smps::Command,
     ) -> Result<SmpsPolicyFrame, Error> {
-        if self.smps_prepared.is_some() || self.smps_armed.is_some() {
+        if self.smps_prepared.is_some() || self.scope.is_some() {
             return Err(Error::Smps(smps::Error::Busy));
         }
         let (policy, payload) = command.into_parts();
@@ -3593,7 +3595,7 @@ impl Transport {
         ctx: wireless_mac80211::smps::Context,
         local_tx_nss: wireless_mac80211::smps::Streams,
     ) -> Result<SmpsPeerFrame, Error> {
-        if self.smps_prepared.is_some() || self.smps_armed.is_some() {
+        if self.smps_prepared.is_some() || self.scope.is_some() {
             return Err(Error::Smps(smps::Error::Busy));
         }
         projection
@@ -3678,8 +3680,7 @@ impl Transport {
         peers: Option<&mut peer::Registry<'_>>,
         submit: impl FnOnce(&mut Self, Option<&mut peer::Registry<'_>>) -> R,
     ) -> Result<R, Error> {
-        if self.smps_armed.is_some() || self.sawf_publication.is_some() || self.twt_armed.is_some()
-        {
+        if self.scope.is_some() {
             return Err(Error::InvalidReservation);
         }
         let pending = self
@@ -3726,14 +3727,13 @@ impl Transport {
             }
             _ => return Err(Error::InvalidReservation),
         };
-        self.smps_armed = Some(ticket);
+        self.scope = Some(ScopedPublication::Armed(Scope::Smps(ticket)));
         let result = submit(self, peers);
-        self.smps_armed = None;
+        let committed =
+            self.scope.take() == Some(ScopedPublication::Committed(Scope::Smps(ticket)));
         // Only CE commit may clear the pending record in the scope;
         // cancellation and direct publication are rejected while armed.
-        if self.smps_prepared.is_none()
-            && let Some((controller, original)) = policy
-        {
+        if committed && let Some((controller, original)) = policy {
             controller.commit_sent(original);
         }
         Ok(result)
@@ -4050,11 +4050,11 @@ impl Transport {
             .filter(|pending| pending.ticket == ticket)
             .ok_or(Error::InvalidReservation)?;
         if publish {
-            if self.smps_armed != Some(ticket) {
+            if self.scope != Some(ScopedPublication::Armed(Scope::Smps(ticket))) {
                 return Err(Error::InvalidReservation);
             }
             self.check_smps_prepared(pending, peers)?;
-        } else if self.smps_armed.is_some() {
+        } else if self.scope.is_some() {
             return Err(Error::InvalidReservation);
         }
         Ok(())
@@ -4159,7 +4159,7 @@ impl Transport {
             .filter(|p| p.ticket == ticket)
             .ok_or(Error::InvalidReservation)?;
         if publish {
-            if self.twt_armed != Some(ticket) {
+            if self.scope != Some(ScopedPublication::Armed(Scope::Twt(ticket))) {
                 return Err(Error::InvalidReservation);
             }
             self.check_twt_submission(
@@ -4514,7 +4514,7 @@ impl Transport {
                 Ok(Some(command))
             }
             (Lane::Running, Purpose::Sawf(ticket))
-                if self.sawf_publication == Some((ticket, false)) =>
+                if self.scope == Some(ScopedPublication::Armed(Scope::Sawf(ticket))) =>
             {
                 Ok(None)
             }
@@ -4663,7 +4663,7 @@ impl Transport {
         if reservation.boot != self.boot {
             return Err(Error::WrongBoot);
         }
-        if self.sawf_publication.is_some() || self.smps_armed.is_some() {
+        if self.scope.is_some() {
             return Err(Error::InvalidReservation);
         }
         let publish = retirement == Retirement::Published;
@@ -4789,21 +4789,19 @@ impl Transport {
     fn validate_scoped_publication(
         &self,
         reservation: &Reservation,
-        publication: &Publication,
+        publication: &mut Publication,
     ) -> Result<(), Error> {
-        if let Some(ticket) = self.smps_armed
-            && (reservation.purpose != Purpose::Smps(ticket) || publication.smps.is_some())
-        {
-            return Err(Error::InvalidReservation);
+        let scope = Scope::for_purpose(reservation.purpose);
+        match (self.scope, scope) {
+            (None, None) => Ok(()),
+            (Some(ScopedPublication::Armed(original)), Some(candidate))
+                if original == candidate && publication.scope.is_none() =>
+            {
+                publication.scope = Some(candidate);
+                Ok(())
+            }
+            _ => Err(Error::InvalidReservation),
         }
-        if let Some((ticket, committed)) = self.sawf_publication
-            && (reservation.purpose != Purpose::Sawf(ticket)
-                || committed
-                || publication.sawf.is_some())
-        {
-            return Err(Error::InvalidReservation);
-        }
-        Ok(())
     }
 
     fn record_twt_publication(
@@ -4847,13 +4845,6 @@ impl Transport {
         if command.is_some() && publication.command.is_some() {
             return Err(Error::InvalidReservation);
         }
-        if let Some(ticket) = self.peer_priority_armed {
-            if reservation.purpose != Purpose::PeerLinkPriority(ticket) || publication.peer_priority
-            {
-                return Err(Error::InvalidReservation);
-            }
-            publication.peer_priority = true;
-        }
         let endpoint = reservation.header.endpoint;
         let state = self.state(endpoint);
         let binding = state.binding.ok_or(Error::InvalidReservation)?;
@@ -4881,12 +4872,6 @@ impl Transport {
             }
             publication.echo = Some(ticket);
         }
-        if let Purpose::Sawf(ticket) = reservation.purpose {
-            if publication.sawf.is_some() {
-                return Err(Error::InvalidReservation);
-            }
-            publication.sawf = Some(ticket);
-        }
         self.record_twt_publication(reservation, publication)?;
         if let Purpose::TwtRadio(ticket) = reservation.purpose {
             if publication.twt_radio.is_some() {
@@ -4899,9 +4884,6 @@ impl Transport {
                 .validate_publication(ticket, &mut publication.vdevs)?;
             publication.capture_invalidated |= self.capture_owner(ticket.target());
         }
-        if let Purpose::Smps(ticket) = reservation.purpose {
-            publication.smps = Some(ticket);
-        }
         publication.credits[usize::from(endpoint.get())] = next;
         if let Some(command) = command {
             publication.command = Some(ValidatedCommand(command));
@@ -4913,19 +4895,18 @@ impl Transport {
     // exclusive access to this transport and successfully staging every
     // descriptor. No fallible operation remains before the doorbell.
     pub(crate) fn commit_ce_publications(&mut self, publication: Publication) {
-        if publication.peer_priority {
-            self.peer_priority = None;
+        if let Some(scope) = publication.scope {
+            self.scope = Some(ScopedPublication::Committed(scope));
+            match scope {
+                Scope::PeerPriority(_) => self.peer_priority = None,
+                Scope::Smps(_) => self.smps_prepared = None,
+                Scope::Twt(_) | Scope::Sawf(_) => (),
+            }
         }
         for (state, credits) in self.endpoints.iter_mut().zip(publication.credits) {
             state.reserved -= credits;
         }
         self.vdevs.commit_publications(publication.vdevs);
-        if let Some(ticket) = publication.sawf {
-            self.sawf_publication = Some((ticket, true));
-        }
-        if publication.smps.is_some() {
-            self.smps_prepared = None;
-        }
         if let Some(dialog) = publication.twt_dialog {
             self.twt_prepared = None;
             let entry = &mut self.twt_used[usize::from(dialog.handle)];
@@ -4964,8 +4945,7 @@ impl Transport {
         reservation: Reservation,
         peers: Option<&mut peer::Registry<'_>>,
     ) -> Result<(), RetirementError> {
-        if self.smps_armed.is_some()
-            || self.sawf_publication.is_some()
+        if self.scope.is_some()
             || reservation.management_identity().is_some()
             || reservation.ul_ofdma_generation().is_some()
             || matches!(

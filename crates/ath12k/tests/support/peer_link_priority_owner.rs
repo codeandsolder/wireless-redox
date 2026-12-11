@@ -880,3 +880,85 @@ fn peer_priority_timing_observation_never_retires_original_reservation() -> Test
         Ok(())
     })
 }
+
+#[test]
+fn sawf_and_peer_priority_cannot_nest_original_publication_authorities() -> Test {
+    use super::sawf_fixture;
+    use wireless_ath12k::sawf;
+
+    with_peer_registry(|peers| {
+        let mut f = Fixture::new(peers, true)?;
+        let route = f.order[0].route;
+        let binding = sawf::Binding {
+            route,
+            interface: route.spec.vif.incarnation,
+            peer: route.station.generation(),
+        };
+        let (authority, operation) = sawf_fixture::admit(binding)?;
+        let entry = sawf_fixture::entry(&authority, operation)?;
+        let mut table = sawf_fixture::class_table(ONE, PIPE.boot)?;
+        let consumer = check(table.attach(peers, binding, entry, sawf::Extras::default()))?;
+        let class =
+            check(f.transport.prepare_sawf_class(&mut table, consumer.class()))?.ok_or("class")?;
+        let class_ticket = class.ticket();
+
+        let drain = DrainFixture::new(&f, f.association.mld())?;
+        let proof = drain.proof()?;
+        let mut scratch = [0; MAX_BYTES];
+        let frame = f.prepare(peers, Control::Keep, &mut scratch)?;
+        let ticket = frame.ticket();
+        let vifs = f.vifs(peers)?;
+        let publication = Publication {
+            association: &f.association,
+            mapping: &f.mapping,
+            drained: &proof,
+        };
+        let credits = f.transport.reserved(f.endpoint);
+        let mut nested_called = false;
+
+        // Both independently valid owners can acquire their own scope;
+        // neither may enter the other scope while its original borrow lives.
+        check(f.transport.publish_peer_link_priority(
+            peers,
+            publication,
+            &vifs,
+            ticket,
+            |transport, _| {
+                assert_eq!(
+                    transport.publish_sawf_class(&mut table, class_ticket, |_| {
+                        nested_called = true;
+                    }),
+                    Err(transport::Error::InvalidReservation)
+                );
+            },
+        ))?;
+        check(
+            f.transport
+                .publish_sawf_class(&mut table, class_ticket, |transport| {
+                    assert_eq!(
+                        transport.publish_peer_link_priority(
+                            peers,
+                            publication,
+                            &vifs,
+                            ticket,
+                            |_, _| {
+                                nested_called = true;
+                            }
+                        ),
+                        Err(transport::Error::InvalidReservation)
+                    );
+                }),
+        )?;
+        assert!(!nested_called);
+        assert_eq!(f.transport.reserved(f.endpoint), credits);
+        assert_eq!(table.submitted(consumer), Ok(false));
+        check(table.validate(class_ticket))?;
+        check(f.transport.cancel(frame.into_reservation(), Some(peers)))?;
+        check(
+            f.transport
+                .cancel_sawf_class(&mut table, class.into_reservation()),
+        )?;
+        assert_eq!(f.transport.reserved(f.endpoint), 0);
+        Ok(())
+    })
+}
