@@ -58,7 +58,7 @@ fn target(vdev: u32) -> VifTarget {
 
 const fn profile() -> Profile {
     Profile {
-        vdev: VdevAbi::ExtendedOffsets,
+        vdev: Some(VdevAbi::ExtendedOffsets),
         threshold: ThresholdAbi::AbsoluteDbm,
     }
 }
@@ -517,6 +517,55 @@ fn vdev_range_requires_all_candidate_thresholds_and_actual_power() -> Test {
             q::authorize_vdev(owner, context, &sparse, setting, range(5, 10)?),
             Err(q::Error::Authority(sr::Error::Unsupported))
         );
+        Ok(())
+    })
+}
+
+#[test]
+fn pdev_services_do_not_authorize_unqualified_vdev_commands() -> Test {
+    with_owner(|owner, a, b| {
+        let services = services(true)?;
+        let live = [a.binding, b.binding];
+        let context = Context {
+            profile: Profile {
+                vdev: None,
+                ..profile()
+            },
+            ..ctx(&services, &live)
+        };
+        let setting = setting()?;
+        // A PDEV-only firmware profile can still prepare the complete radio
+        // program and revoke it, including on loss of the VDEV evidence.
+        let program = checked(q::authorize_radio(owner, context, &[a, b], setting, maps()))?;
+        assert_eq!(program.frames().count(), 10);
+        let disable = checked(q::disable_radio(context))?;
+        assert_eq!(
+            disable.as_bytes(),
+            checked(q::threshold(profile(), radio(), Setting::OFF))?.as_bytes()
+        );
+
+        assert_eq!(
+            q::authorize_vdev(owner, context, &a, setting, range(5, 10)?),
+            Err(q::Error::Unsupported)
+        );
+        assert_eq!(
+            q::disable_vdev(context, a.binding.target),
+            Err(q::Error::Unsupported)
+        );
+
+        // Positive control: the same service map and actual grants, with
+        // independent VDEV ABI qualification, permit the original operation.
+        let qualified = ctx(&services, &live);
+        let enable = checked(q::authorize_vdev(
+            owner,
+            qualified,
+            &a,
+            setting,
+            range(5, 10)?,
+        ))?;
+        assert_eq!(enable.as_bytes()[..4], [1, 0, 4, 0]);
+        let disable = checked(q::disable_vdev(qualified, a.binding.target))?;
+        assert_eq!(disable.as_bytes()[..4], [1, 0, 4, 0]);
         Ok(())
     })
 }
