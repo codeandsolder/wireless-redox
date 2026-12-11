@@ -297,3 +297,40 @@ The new observations diagnose a future missing aggregate signal;
 they cannot authorize a physical DMA-fence witness or replace the
 independent terminal fabric isolation proof. The current hardware
 owner need not wait for, upload or execute this successor.
+
+Final source qualification: 0c1fce5220ca7b5d72e8a1846a1f89801fbe0e5e.
+The actual first common poll is recorded separately from assertion
+confirmation and distinct-state history. Both members' first poll
+must complete before the first block read; for multiple polls, the
+first block pair must precede the final common poll. The verifier
+rejects invented or absent first-poll evidence.
+
+Hosted 5 register-decoding, 17 idle-session and 16 receipt tests pass
+with focused Clippy -D warnings. The exact AArch64-musl static PIE
+test artifact (SHA256
+fbde826c1e4c38c1374e487f1c86c9cdcbceaef39966632b5ef0d664dff53e2d)
+passes 16/16 under host QEMU. Managed Cargo exports the test artifact
+with --destination-artifacts before execution; QEMU is not installed
+inside the immutable compiler runtime.
+
+Actual Kbuild linked the powered diagnostic against the unchanged
+fourth RAM kernel, with COLD_BOOT=1, POWERED_DIAGNOSTIC=1 and
+POWERED_IDLE_TRIAL=1. The unstripped module SHA256 is
+7546709ff46ea9537248b6470bfb15de8dabeffa3fb4cf59f6f0af34f310bfc2.
+All 3350 measured frames pass the 2048-byte budget (module 1607,
+ath12k 969, mac80211 448, cfg80211 253, ieee80211 73; maximum 2032).
+The original four ABI inputs are unchanged. This is a linked
+diagnostic qualification, not a new physical admission. The extra
+attribute-reason lint found 108 inherited attributes in the fourth
+historical tree; the production transplant fixes them separately.
+
+For production, use the code-only transplant on 406726fd at 1a213b87
+and contract annotation follow-up de295bd9, branch
+`integration/wave7-idle-block-production-20261211`.
+The ten changed code blobs at 1a213b87 exactly match 0c1fce52.
+No historical fourth-only provider, runtime or deployment changes
+were imported. The actual current production provider/kernel pairing
+and shared publication remain independently required.
+
+Receipts: Asus campaign
+`worker-build/wr-fence-evidence-20261211-0725`.
