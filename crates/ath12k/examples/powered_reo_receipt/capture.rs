@@ -13,7 +13,7 @@ use super::{Result, boot_id};
 /// Bound the snapshot even if a continuously logging kernel never
 /// reaches the end. The qualified Wave7 kernel's log buffer is 128 KiB.
 pub const MAX_BYTES: usize = 32 * 1024 * 1024;
-/// Linux asm-generic/fcntl.h on AArch64 and the x86-64 Linux host.
+/// Linux `asm-generic/fcntl.h` on `AArch64` and the x86-64 Linux host.
 const O_NONBLOCK: i32 = 0o4000;
 
 /// Preserve the raw record stream. Only EAGAIN is a complete snapshot;
@@ -45,6 +45,7 @@ pub fn records(mut source: impl Read, mut output: impl Write, limit: usize) -> i
 }
 
 pub fn snapshot(mut output: impl Write) -> Result<()> {
+    const BOOT: &str = "/proc/sys/kernel/random/boot_id";
     // This program is Linux-specific; O_NONBLOCK is pinned for the
     // supported Wave7 (AArch64) and Asus (x86-64) architectures.
     if !cfg!(all(
@@ -53,7 +54,6 @@ pub fn snapshot(mut output: impl Write) -> Result<()> {
     )) {
         return Err("unsupported Linux capture architecture".into());
     }
-    const BOOT: &str = "/proc/sys/kernel/random/boot_id";
     let start = fs::read_to_string(BOOT).map_err(|e| format!("boot-start: {e}"))?;
     let start = boot_id(&start)?;
     let source = OpenOptions::new()
