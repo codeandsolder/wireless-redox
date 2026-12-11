@@ -12,6 +12,9 @@ use wireless_ath12k::{
     transport::BootIdentity,
 };
 
+#[path = "../examples/powered_reo_receipt/wire.rs"]
+mod powered_receipt_wire;
+
 fn nz(value: u64) -> Result<NonZeroU64, Error> {
     NonZeroU64::new(value).ok_or(Error::InvalidAllocation)
 }
@@ -974,6 +977,70 @@ fn cache_probe_rejects_rebased_block_state_and_wrong_unblock_status() -> Result<
     Ok(())
 }
 
+// Use the original CommandRing and paired CacheProbe receipts, not
+// manufactured Debug structs, to bind the physical log grammar to the
+// host parser. Only the diagnostic transport is observed here.
+fn verify_member_log(
+    slot: usize,
+    receipt: wireless_ath12k::reo::CacheRestore,
+) -> Result<(), Error> {
+    use powered_receipt_wire as wire;
+    let flush = receipt.flush();
+    let boot = flush.boot();
+    let binding = wire::binding(&format!(
+        "{boot:?} group=7 slot={slot} complete={}",
+        slot == 1
+    ))
+    .map_err(|_| Error::WrongState)?;
+    assert_eq!(binding.boot.device, boot.device);
+    assert_eq!(binding.boot.generation, boot.generation);
+    assert_eq!(binding.group, 7);
+    assert_eq!(binding.slot, slot);
+    assert_eq!(binding.complete, slot == 1);
+
+    let body = format!("{slot} receipt={receipt:?}");
+    let line = format!(
+        "wireless_ath12k_powered_diagnostic: Wave7 powered REO member restored: slot={body}\n"
+    );
+    assert!(line.len() < 1024);
+    let (observed_slot, restored) = wire::member(&body).map_err(|_| Error::WrongState)?;
+    assert_eq!(observed_slot, slot);
+    assert_eq!(restored.block, receipt.original().raw());
+
+    for (attempt, status, now, kind, expected) in [
+        (
+            flush.attempt(),
+            flush.status(),
+            2,
+            wire::Kind::Flush,
+            "flush",
+        ),
+        (
+            receipt.attempt(),
+            receipt.status(),
+            5,
+            wire::Kind::Unblock,
+            "unblock",
+        ),
+    ] {
+        let input = format!(
+            "{boot:?} attempt={:?} observed_ns={now} status={status:?}",
+            Some(attempt)
+        );
+        let observed = wire::observation(&input).map_err(|_| Error::WrongState)?;
+        assert_eq!(observed.command, restored.commands[kind.index()]);
+        assert_eq!(observed.command.status.kind.name(), expected);
+        assert_eq!(
+            observed.command.status.word,
+            status.cache_detail().ok_or(Error::WrongState)?.word
+        );
+        assert_eq!(observed.command.status.timestamp, status.timestamp());
+        assert_eq!(observed.command.status.execution_us, status.execution_us());
+        assert_eq!(observed.observed, now);
+    }
+    Ok(())
+}
+
 #[test]
 fn successful_pair_requires_both_exact_original_restorations() -> Result<(), Error> {
     use wireless_ath12k::reo::{CacheProbe, ProbeProgress};
@@ -1007,6 +1074,11 @@ fn successful_pair_requires_both_exact_original_restorations() -> Result<(), Err
     assert_eq!(probe_step(&mut probe, &radios, 7), ProbeProgress::Restored);
     let receipts = probe.restored().ok_or(Error::WrongState)?;
     assert_eq!(receipts.map(|receipt| receipt.original()), original);
+    // Verify the exact original Rust Debug values emitted by the
+    // kernel, including the paired member-specific status and block word.
+    for (slot, receipt) in receipts.into_iter().enumerate() {
+        verify_member_log(slot, *receipt)?;
+    }
     assert_eq!(radios.borrow().each_ref().map(ProbeRadio::writes), [2, 2]);
     assert_eq!(
         probe_step(&mut probe, &radios, 1000),
