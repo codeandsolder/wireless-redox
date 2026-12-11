@@ -2568,13 +2568,16 @@ where
     /// cannot authorize WCID reuse: the separate fence is still required.
     #[inline(never)]
     pub(crate) fn terminate(&self, ticket: Ticket) -> DResult<Effect> {
-        self.core.terminal(self.wiphy, |frontend, _| {
+        let transmit = self.core.terminal(self.wiphy, |frontend, _| {
             (self.project)(frontend)?.data.begin_termination(
                 self.interface,
                 ticket,
                 crate::mt7925::monotonic_ms(),
             )
         })??;
+        if !transmit {
+            return self.drain(ticket);
+        }
         self.join_host_close(ticket.connection())?;
         let progress = self.core.terminal(self.wiphy, |frontend, _| {
             (self.project)(frontend)?.data.termination_progress(self.interface, ticket)
@@ -2586,9 +2589,23 @@ where
                 // The original wait was armed under Core before the
                 // capacity check, so a concurrent completion cannot be lost.
                 Err(dispatch::Error::BUSY) => Ok(Effect::NONE),
+                Err(dispatch::Error::STALE) => {
+                    // STALE before physical staging can be the expected
+                    // supersession of the exact drain by RF loss/expiry.
+                    // Ambiguous publication always returns PROTOCOL.
+                    let permitted = self.core.terminal(self.wiphy, |frontend, _| {
+                        (self.project)(frontend)?.data.terminal_tx_permitted(self.interface, ticket)
+                    })??;
+                    if permitted {
+                        Err(dispatch::Error::STALE)
+                    } else {
+                        self.drain(ticket)
+                    }
+                }
                 Err(error) => Err(error),
             },
             TerminationProgress::Joined => self.drain_exposed(ticket),
+            TerminationProgress::Drain => self.drain(ticket),
         }
     }
 

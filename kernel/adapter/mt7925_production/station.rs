@@ -92,6 +92,7 @@ pub(crate) enum TerminationProgress {
     Pending,
     Submit,
     Joined,
+    Drain,
 }
 
 /// Accepted command identity, not a mutable station or a reused MAC address.
@@ -1466,17 +1467,14 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         id: InterfaceId,
         ticket: mlme::Ticket,
         now: u64,
-    ) -> dispatch::Result<()> {
+    ) -> dispatch::Result<bool> {
         let owner = self.station_mut(id)?;
         let work = owner
             .native
             .driver_work(ticket)
             .map_err(dispatch::owners::mlme_error)?;
-        let mlme::Work::Drain(_, retirement) = work else {
-            return Err(dispatch::Error::BUSY);
-        };
-        if !retirement.transmit {
-            return Err(dispatch::Error::STALE);
+        if !Self::terminal_work_permitted(work)? {
+            return Ok(false);
         }
         let retained = mlme::Effect { notice: None, work };
         if owner.admin_effect.is_some_and(|effect| effect != retained) {
@@ -1492,7 +1490,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         if newly_retained {
             self.wake_deadline();
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Arm terminal TX only after the old host producer actually joined.
@@ -1504,12 +1502,15 @@ impl<R: rf::PolicyProvider> Datapath<R> {
     ) -> dispatch::Result<TerminationProgress> {
         let owner = self.station_mut(id)?;
         let work = owner.native.driver_work(ticket).map_err(dispatch::owners::mlme_error)?;
-        if !matches!(work, mlme::Work::Drain(_, retirement) if retirement.transmit)
-            || owner.admin_effect != Some(mlme::Effect { notice: None, work })
-            || owner.activation.active().is_some()
+        if owner.admin_effect.is_none_or(|effect| {
+            !matches!(effect.work, mlme::Work::Drain(current, _) | mlme::Work::Recover(current) if current == ticket)
+        }) || owner.activation.active().is_some()
             || owner.activation.pending()
         {
             return Err(dispatch::Error::STALE);
+        }
+        if !Self::terminal_work_permitted(work)? {
+            return Ok(TerminationProgress::Drain);
         }
         Ok(if owner.management_tx.occupied() || owner.terminal_wait_capacity {
             TerminationProgress::Pending
@@ -1522,6 +1523,33 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             owner.terminal_wait_capacity = true;
             TerminationProgress::Submit
         })
+    }
+
+    /// Recheck the retained retirement after a definite pre-publication
+    /// rejection. RF loss or expiry may supersede TX without replacing
+    /// the original drain ticket.
+    pub(crate) fn terminal_tx_permitted(
+        &self,
+        id: InterfaceId,
+        ticket: mlme::Ticket,
+    ) -> dispatch::Result<bool> {
+        let owner = Self::find(&self.stations, id.wire())?;
+        if owner.admin_effect.is_none_or(|effect| {
+            !matches!(effect.work, mlme::Work::Drain(current, _) | mlme::Work::Recover(current) if current == ticket)
+        }) {
+            return Err(dispatch::Error::STALE);
+        }
+        Self::terminal_work_permitted(
+            owner.native.driver_work(ticket).map_err(dispatch::owners::mlme_error)?,
+        )
+    }
+
+    fn terminal_work_permitted(work: mlme::Work) -> dispatch::Result<bool> {
+        match work {
+            mlme::Work::Drain(_, retirement) => Ok(retirement.transmit),
+            mlme::Work::Recover(_) => Ok(false),
+            _ => Err(dispatch::Error::STALE),
+        }
     }
 
     /// Return the exact private peer for physical CPU-only retirement.
