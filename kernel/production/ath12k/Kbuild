@@ -11,7 +11,6 @@ endif
 ifeq ($(WIRELESS_REDOX_COLD_BOOT),1)
 ifeq ($(WIRELESS_REDOX_POWERED_DIAGNOSTIC),1)
 redox-module := wireless_ath12k_powered_diagnostic
-CFLAGS_platform_resource_helper.o += -DWIRELESS_REDOX_POWERED_DIAGNOSTIC
 else
 redox-module := wireless_ath12k_coldboot_native
 endif
