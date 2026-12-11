@@ -1932,8 +1932,10 @@ strict all-target/all-feature Clippy.
 ROM 0x830dbc checks PSE 0x820c80bc bits 1,3 and 0x820c80b0 bits
 17,20,23,27 only. Firmware host event publication e00850e6 ->
 e0084fb6 -> e007ccaa -> ROM 0x830f5a -> 0x83086e enqueues through
-PSE and checks system-error recovery before publishing; the path
-does not certify publication through both receive rings.
+PSE and checks system-error recovery before publishing. ROM
+0x83086e writes the queue command to 0x820c8320 and polls bit 31
+clear; that completion acknowledges queue-command acceptance, not
+host DMA delivery through both receive rings.
 
 Three stock AX200 AP / Wyse trials deliberately paused only the data
 NAPI consumer for approximately 500 ms during isolated UDP traffic.
