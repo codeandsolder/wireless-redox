@@ -594,7 +594,7 @@ mod diagnostic_dumps {
         let id = check(router.reserve(
             &mut reg,
             NS,
-            Profile(radio, Some(other)),
+            Profile::new(radio, Some(other)),
             Device::new(radio),
         ))?;
         check(router.publish(&mut reg, id))?;
