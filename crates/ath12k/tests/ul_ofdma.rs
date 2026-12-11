@@ -783,7 +783,7 @@ fn completed_reassociation_invalidates_reserved_and_active_trigger_peer_revision
             ),
             Err(Error::Identity)
         );
-        txn.drain();
+        assert_eq!(txn.phase(), Phase::Drain);
         assert_eq!(txn.fenced(ROUTE, next.generation), Ok(()));
         Ok(())
     })
