@@ -3339,6 +3339,18 @@ impl Transport {
         })
     }
 
+    fn validate_snapshot_publication(
+        &self,
+        target: VifTarget,
+        endpoint: Endpoint,
+    ) -> Result<(), Error> {
+        if self.check_snapshot_target(target)? == endpoint {
+            Ok(())
+        } else {
+            Err(Error::InvalidReservation)
+        }
+    }
+
     fn validate_dependencies(
         &self,
         reservation: &Reservation,
@@ -3406,12 +3418,9 @@ impl Transport {
                     Ok(None)
                 }
             }
-            Purpose::ClockSnapshot(target) if publish => {
-                if self.check_snapshot_target(target)? != reservation.header.endpoint {
-                    return Err(Error::InvalidReservation);
-                }
-                Ok(None)
-            }
+            Purpose::ClockSnapshot(target) if publish => self
+                .validate_snapshot_publication(target, reservation.header.endpoint)
+                .map(|()| None),
             Purpose::Key(serial) => self.validate_key(serial, peers, publish).map(Some),
             Purpose::Management(identity) if publish => {
                 self.check_management_vif(identity.target).map(|()| None)
