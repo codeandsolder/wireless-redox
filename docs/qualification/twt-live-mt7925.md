@@ -773,3 +773,39 @@ maxima 2040/1304/1688/1416/520 B. Module SHA256
 Only expected non-allocatable .stack_sizes modpost warnings.
 The final-native-* receipts retain the build evidence. Disposable
 combined source and module output trees removed after verification.
+
+## 2026-12-11 — reconciled source and real publication dependency
+
+Recovered archived a44b523d cleanly on published main fae7df3946780d7b
+at 41c0ed5f. Added 41 explicit ownership/observation must-use reasons
+at f40a34e2. Standalone hosted compilation on that baseline reproduces
+missing management_tx::{ActionClass,Purpose}; the native producer also
+requires #360's original Association::with_producer/Producer API.
+A real publication-only #342 -> #360 prerequisite was installed in
+the coordinator publication-gates registry; the resulting graph has
+no cycles. No dependency on associated RF acceptance #312 was added
+to software publication. #432 retains physical acceptance. Do not copy
+an unaccepted #360 branch into #342 or invent a second producer owner.
+
+Combined committed #360 dad6bd90a9b3f2aec2d3edb3aaa5b2afa658a08f
+and #342 41c0ed5f, tree 77c60fa4971af1047cd1892a5966a675afb7131b:
+89/89 hosted TWT tests (61 MT7925, 17 shared, 11 ath12k) passed.
+Exact prepared Wyse kernel Kbuild, including the archived compile-only
+force-codegen.patch in a disposable tree, full native module link and
+modpost passed; before/after ABI manifests identical. 2864 stack frames:
+ieee80211 73 max 520 B, mac80211 459 max 1688 B, cfg80211 263 max 1416 B,
+mt7925 501 max 1304 B, module 1568 max 2008 B. Largest TWT-specific
+frame 1992 B (original Agreements::start). Module SHA-256
+03c0f0ec481c8c15ea61cc0e0353e41c1ff9b3e39bc027999118ccd5407ad261.
+No physical operation. Disposable codegen patch reversed and native
+tree and output removed after recording receipts.
+
+Final combined lint tree 2110a3878e8b5dbca75c4a3cce4cdca916a322f5
+uses f40a34e2 + dad6bd90. Full source policy identified #360-only
+handwritten allow attributes in cfg80211/tests/network_evidence.rs:2
+and mt7925/tests/support/mcu_rx.rs:24; handed to the #360 owner.
+Standalone #342 preflight passed all 666 Rust files and dependency
+checks, with no new lint suppression. All final publication checks
+must run on the actual accepted #360 baseline, not this disposable
+combined tree. Receipts under issue-campaign-20261205/worker-build/
+wr-twt-mt-reconcile-20261211-0114 on Asus.
