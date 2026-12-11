@@ -1,0 +1,8 @@
+--- a/test-leased-native-engine.sh
++++ b/test-leased-native-engine.sh
+@@ -17 +17 @@
+-[[ "$control" == 5 || "$control" == 6 ]]
++[[ "$control" == 7 || "$control" == 8 ]]
+@@ -110 +110 @@
+-[[ "$expected" == 397c6b69e99917ff65f111427ef5e665fcecde862c72bfe63224917766234fa1 ]]
++[[ "$expected" == c558347d8e51ed9af3748245b868a873c82879f8f7748c393c48e109dab59dc8 ]]
