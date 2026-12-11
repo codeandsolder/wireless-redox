@@ -2,12 +2,13 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Real selected OpenWrt DTB rule regression; only private DTBs are mutated.
 set -euo pipefail
+# shellcheck source=../wave7-production-package.sh
+source "$(dirname "$(realpath "$0")")/../wave7-production-package.sh"
 [[ $# == 4 ]] || { echo "usage: $0 OPENWRT KERNEL SELECTED_DTB SCRATCH" >&2; exit 2; }
 tree=$(realpath -e "$1")
 kernel=$(realpath -e "$2")
 dtb=$(realpath -e "$3")
 scratch=$(realpath -e "$4")
-source "$(dirname "$(realpath "$0")")/../wave7-production-package.sh"
 work=$(mktemp -d "$scratch/dtb-replay-test.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 check_image_dtb_replay "$tree" "$kernel" "$work" "$dtb"

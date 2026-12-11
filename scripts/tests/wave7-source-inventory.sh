@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Exercise the exact actual prepared package and original Git archive.
 set -euo pipefail
+# shellcheck source=../wave7-production-package.sh
+source "$(dirname "$(realpath "$0")")/../wave7-production-package.sh"
 [[ $# == 6 ]] || { echo "usage: $0 OPENWRT PREPARED SOURCE_ARCHIVE SOURCE_REV MODULE SCRATCH" >&2; exit 2; }
 tree=$(realpath -e "$1")
 prepared=$(realpath -e "$2")
@@ -11,7 +13,6 @@ module=$5
 scratch=$(realpath -e "$6")
 here=$(dirname "$(realpath "$0")")
 repo=$(git -C "$here" rev-parse --show-toplevel)
-source "$here/../wave7-production-package.sh"
 work=$(mktemp -d "$scratch/source-inventory-test.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 

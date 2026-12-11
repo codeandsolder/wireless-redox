@@ -3,15 +3,14 @@
 # Qualify the actual signed base-files APK against its pinned OpenWrt
 # source. An intact but earlier signed policy must not qualify.
 set -euo pipefail
+# shellcheck source=../wave7-production-package.sh
+source "$(dirname "$(realpath "$0")")/../wave7-production-package.sh"
 [[ $# == 5 ]] || { echo "usage: $0 OPENWRT SOURCE_REV CURRENT_BASE_APK OLD_BASE_APK SCRATCH" >&2; exit 2; }
 tree=$(realpath -e "$1")
 revision=$2
 current=$(realpath -e "$3")
 old=$(realpath -e "$4")
 test_scratch=$(realpath -e "$5")
-here=$(dirname "$(realpath "$0")")
-# shellcheck source=../wave7-production-package.sh
-source "$here/../wave7-production-package.sh"
 work=$(mktemp -d "$test_scratch/boot-policy-source-test.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 apk="$tree/staging_dir/host/bin/apk"
