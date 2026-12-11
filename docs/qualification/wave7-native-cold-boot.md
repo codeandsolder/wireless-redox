@@ -951,3 +951,35 @@ it acquire its original per-operation lock. No NAND/environment mutation,
 hold, reboot or module insertion occurred. An available operator is
 required for both cold transitions; repeat fresh stage admission under
 the original #404 hold. Physical startup and traffic remain untested.
+
+### Retained development session after fourth trial
+
+Fourth diagnostic boot 3e35f1d5 reproduced the RX monitor fault as
+Wire(Value(293)) in a 95-byte PPDU status record. The reference
+wifi7/dp_mon.c ends interpretation on HAL_DUMMY, HAL_RX_PPDU_END_STATUS_DONE
+and tag 0 without consuming their advertised value; the old parser
+incorrectly bounded that unused payload before recognizing the marker.
+e36b0750 corrects all terminal markers and the QCA5332/QCN6432 MRV
+header length (bit 25 selects the 9-bit length instead of 12-bit).
+Actual raw status bytes were not retained, so the 95-byte regression
+reconstructs the observed extent rather than claiming exact replay.
+166 focused tests, actual linked admitted RAM-kernel module, 2870
+frames max2032 B, unchanged ABI. Stripped development module SHA256
+ea511eb87d9492ae02eceb94819e5827f36326af7200436791f42b9303a402c9;
+build-id note SHA256 e7f02ab3b7622079e6087920a3696d66e71b84931c827fecb9705d10dfc429b3.
+Evidence: fourth physical trial/dev-parser-e36b0750.
+
+Keep the original #404 hold and staged FIT for the development
+session. Re-arm only the original sealed one-shot boot command
+after verifying the current environment and check planned env once
+after write. No restaging or partition erasure. The U-Boot command
+itself verifies staged FIT CRC. After operator's cold power cycle,
+upload the exact new module to /tmp/wave7-development/<sha256>.ko;
+invoke coldboot-dev-start with previous/current boot IDs, original
+kernel release/note and new module hash/note under hardware-run.
+The original firmware/offline/one-shot admission guard is reused,
+the immutable package module is not replaced, and one explicit
+insmod loads the new module. Development results are not a formal
+image qualification. Keep wired control, original DMA/IRQ/firmware
+owners and hold across attempts; no unload, warm restart or stock
+restoration until the session ends. First rearm passed at 04:42 CET.
