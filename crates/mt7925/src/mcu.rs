@@ -141,7 +141,7 @@ impl RegisterRead {
     /// Construct a normal 32-bit register query, excluding RF access encoding.
     #[must_use = "use the validated register address"]
     pub const fn new(address: u32) -> Option<Self> {
-        if address & 3 == 0 && address >> 24 != 0x99 {
+        if address.trailing_zeros() >= 2 && address >> 24 != 0x99 {
             Some(Self(address))
         } else {
             None
