@@ -910,3 +910,37 @@ fn reversible_whole_cache_command_sequence_preserves_address_blocks() -> Result<
     assert!(sample(boot, 5)?.restored_to(original));
     Ok(())
 }
+
+#[test]
+fn cache_status_preserves_original_execution_and_controller_detail() -> Result<(), Error> {
+    use reo::CacheStatusDetail;
+    for (kind, execution, word, outcome) in [
+        (Kind::FlushCache, 0, (37 << 18) | (1 << 8), Outcome::Success),
+        (Kind::FlushCache, 0, 3 << 16, Outcome::Failed),
+        (Kind::FlushCache, 0, 3, Outcome::Failed),
+        (Kind::FlushCache, 2, 0, Outcome::Failed),
+        (Kind::UnblockEntireCache, 0, 2, Outcome::Success),
+        (Kind::UnblockEntireCache, 0, 3, Outcome::Failed),
+        (Kind::UnblockEntireCache, 0, 0, Outcome::Failed),
+        (Kind::UnblockEntireCache, 2, 2, Outcome::Failed),
+    ] {
+        let bytes = make_status(7, kind, execution, word);
+        let status = reo_wire::decode_status(&bytes)?;
+        assert_eq!(status.outcome(), outcome);
+        assert_eq!(
+            status.cache_detail(),
+            Some(CacheStatusDetail {
+                execution: if execution == 0 {
+                    Outcome::Success
+                } else {
+                    Outcome::Failed
+                },
+                word,
+            })
+        );
+        assert_eq!(status.statistics(), None);
+    }
+    let status = reo_wire::decode_status(&make_status(1, Kind::UpdateQueue, 0, 0))?;
+    assert_eq!(status.cache_detail(), None);
+    Ok(())
+}

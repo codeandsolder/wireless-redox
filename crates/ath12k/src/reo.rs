@@ -192,6 +192,24 @@ impl Statistics {
     }
 }
 
+/// Original cache-command status detail, distinct from the normalized
+/// outcome. The common execution result can report success even when
+/// the blocking resource or cache controller reports an error.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CacheStatusDetail {
+    /// Original uniform execution result.
+    pub execution: Outcome,
+    /// Unmodified command-specific status word at payload offset 8.
+    pub word: u32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StatusDetail {
+    None,
+    Statistics(Statistics),
+    Cache(CacheStatusDetail),
+}
+
 /// A status decoded from the payload of a Wi-Fi 7 HAL status TLV.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Status {
@@ -200,7 +218,7 @@ pub struct Status {
     outcome: Outcome,
     execution_us: u16,
     timestamp: u32,
-    statistics: Option<Statistics>,
+    detail: StatusDetail,
 }
 
 impl Status {
@@ -219,34 +237,39 @@ impl Status {
             NonZeroU16::new(u16::from_le_bytes([n0, n1])).ok_or(Error::InvalidCommandNumber)?;
         let info = u16::from_le_bytes([t0, t1]);
         let execution_us = info & 0x03ff;
-        let mut outcome = match (info >> 10) & 3 {
+        let execution = match (info >> 10) & 3 {
             0 => Outcome::Success,
             1 => Outcome::Blocked,
             2 => Outcome::Failed,
             _ => Outcome::ResourceBlocked,
         };
-        if kind == Kind::FlushCache {
-            let flush = u32::from_le_bytes(*rest.first_chunk::<4>().ok_or(Error::TruncatedStatus)?);
-            // The uniform success bit alone does not prove invalidation.
-            // Match patch 746: error_detected or controller flush error.
-            if outcome == Outcome::Success && flush & 0x0003_0001 != 0 {
-                outcome = Outcome::Failed;
+        let mut outcome = execution;
+        let detail = match kind {
+            Kind::FlushCache | Kind::UnblockEntireCache => {
+                let word =
+                    u32::from_le_bytes(*rest.first_chunk::<4>().ok_or(Error::TruncatedStatus)?);
+                // Both exact generated layouts have a uniform result
+                // plus a separate resource/controller error. Whole-cache
+                // unblock must also echo subtype 1.
+                let failed = if kind == Kind::FlushCache {
+                    word & 0x0003_0001 != 0
+                } else {
+                    word & 3 != 2
+                };
+                if outcome == Outcome::Success && failed {
+                    outcome = Outcome::Failed;
+                }
+                StatusDetail::Cache(CacheStatusDetail { execution, word })
             }
-        }
-        if kind == Kind::UnblockEntireCache {
-            let unblock =
-                u32::from_le_bytes(*rest.first_chunk::<4>().ok_or(Error::TruncatedStatus)?);
-            // The status echoes unblock_type. A resource-specific unblock
-            // must never be treated as restoring the whole cache.
-            if outcome == Outcome::Success && unblock & 3 != 2 {
-                outcome = Outcome::Failed;
+            Kind::QueueStats => {
+                let stats = Statistics::parse(payload)?;
+                if outcome == Outcome::Success {
+                    StatusDetail::Statistics(stats)
+                } else {
+                    StatusDetail::None
+                }
             }
-        }
-        let statistics = if kind == Kind::QueueStats {
-            let stats = Statistics::parse(payload)?;
-            (outcome == Outcome::Success).then_some(stats)
-        } else {
-            None
+            _ => StatusDetail::None,
         };
         Ok(Self {
             number,
@@ -254,7 +277,7 @@ impl Status {
             outcome,
             execution_us,
             timestamp: u32::from_le_bytes([s0, s1, s2, s3]),
-            statistics,
+            detail,
         })
     }
 
@@ -285,7 +308,20 @@ impl Status {
     /// A successful queue statistics response, never a failed command.
     #[must_use = "consume the original REO statistics"]
     pub const fn statistics(self) -> Option<Statistics> {
-        self.statistics
+        match self.detail {
+            StatusDetail::Statistics(stats) => Some(stats),
+            _ => None,
+        }
+    }
+
+    /// Original cache detail even for a failed command. No fields are
+    /// manufactured from the normalized outcome.
+    #[must_use = "distinguish the raw uniform and cache-specific results"]
+    pub const fn cache_detail(self) -> Option<CacheStatusDetail> {
+        match self.detail {
+            StatusDetail::Cache(detail) => Some(detail),
+            _ => None,
+        }
     }
 
     /// Raw hardware completion timestamp.

@@ -769,6 +769,19 @@ fn cache_advance_error(reason: reo::CacheAdvanceError<ring_io::Error<Error>>) ->
     }
 }
 
+#[inline(never)]
+fn log_cache_status(
+    boot: BootIdentity,
+    observed_ns: u64,
+    attempt: Option<reo::CacheAttempt>,
+    status: reo::Status,
+) {
+    pr_info!(
+        "Wave7 REO cache status: boot={:?} attempt={:?} observed_ns={} status={:?}\n",
+        boot, attempt, observed_ns, status
+    );
+}
+
 fn cache_error(reason: reo::Error) -> Error {
     pr_warn!("Wave7 original REO cache retirement failed: {:?}\n", reason);
     if reason == reo::Error::RetirementTimeout {
@@ -898,7 +911,17 @@ impl Status {
                 }
                 let result = match status {
                     Ok(status) => match cache_now() {
-                        Ok(now) => ring.cache_retirement_status(boot, status, now),
+                        Ok(now) => {
+                            let previous = ring.cache_status();
+                            let result = ring.cache_retirement_status(boot, status, now);
+                            // The retained diagnostic command (including a
+                            // failing hardware completion) is distinct
+                            // from old queue statuses drained here.
+                            if ring.cache_status() != previous {
+                                log_cache_status(boot, now, ring.cache_attempt(), status);
+                            }
+                            result
+                        }
                         Err(_) => ring.fault_cache_retirement(reo::Error::WrongState),
                     },
                     Err(reo_wire::Error::Status(reason)) => ring.fault_cache_retirement(reason),
