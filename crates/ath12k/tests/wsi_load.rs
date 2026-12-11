@@ -10,7 +10,7 @@ use wireless_ath12k::{
         Generations, LinkSlot, LinkSpec, MLD_COUNT, Mode, Registry, Resolved, StationSlot,
         WireEvent,
     },
-    platform_lifecycle::{self as platform, Inventory, Recovery},
+    platform_lifecycle::Inventory,
     primary_migration as migration,
     transport::{BootIdentity, Radio, VifTarget},
     wmi::{Message, Services},
