@@ -317,10 +317,7 @@ impl Event {
             Inbound::ManagementTx {
                 completion,
                 poll_tx_pipe,
-            } => Self::ManagementTx {
-                completion,
-                poll_tx_pipe,
-            },
+            } => Self::from_management_tx(completion, poll_tx_pipe),
             Inbound::Twt {
                 radio,
                 payload,
@@ -342,10 +339,7 @@ impl Event {
             Inbound::Vdev {
                 receipt,
                 poll_tx_pipe,
-            } => Self::Vdev {
-                receipt,
-                poll_tx_pipe,
-            },
+            } => Self::from_vdev(receipt, poll_tx_pipe),
             Inbound::Peer {
                 receipt,
                 poll_tx_pipe,
@@ -453,6 +447,20 @@ impl Event {
             radio,
             metadata: received.metadata(),
             frame: Extent::from_payload(8 + received.offset(), received.bytes()),
+            poll_tx_pipe,
+        }
+    }
+
+    const fn from_management_tx(completion: mgmt_tx::Completion, poll_tx_pipe: u8) -> Self {
+        Self::ManagementTx {
+            completion,
+            poll_tx_pipe,
+        }
+    }
+
+    const fn from_vdev(receipt: vdev::Receipt, poll_tx_pipe: u8) -> Self {
+        Self::Vdev {
+            receipt,
             poll_tx_pipe,
         }
     }
