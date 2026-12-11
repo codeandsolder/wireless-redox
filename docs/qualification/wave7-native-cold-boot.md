@@ -930,3 +930,24 @@ insertion occurred. Lease released. The next physical trial requires an
 available operator for both cold transitions and an active #404 recovery
 hold; repeat fresh stage admission under that lease. This preflight is
 not a native startup or traffic acceptance receipt.
+
+### Fourth corrected diagnostic FIT: actual read-only readiness (04:12 CET)
+
+The independent #272 final admission passed for wireless 8078400f and
+OpenWrt 49b23401; exact FIT SHA256
+097507437b3636c5705ace81ab00cd4ba1904edd1b1727af4db301704a7919fe.
+All final linked artifact hashes verified before observation pin creation.
+Fresh leased read-only preflight passed on original stock boot
+9072ae65-b366-4ee6-b150-7f5b8d175176. Original two MLO links, raw boot
+environment SHA256 72d3b3741cfc1b6fa9615f2806840a196acf108046cb202187b68ff862ec9641
+and complete erased acerdata SHA256
+258d5a30be59639a2a3bf46ce538ede57d1c6b781ce62daed789ceda91384da6
+match. Zero bad blocks and uncorrectable ECC, corrected_bits=2.
+Exact offline NAND plan and evidence sealed, lease released.
+Evidence: coordinator-20261205/admissions/wave7-coldboot-fourth-preflight-20261211-0406/read-only-retry.
+The initial preflight invocation incorrectly nested hardware-run and was
+rejected before board observation; invoking the harness directly lets
+it acquire its original per-operation lock. No NAND/environment mutation,
+hold, reboot or module insertion occurred. An available operator is
+required for both cold transitions; repeat fresh stage admission under
+the original #404 hold. Physical startup and traffic remain untested.
