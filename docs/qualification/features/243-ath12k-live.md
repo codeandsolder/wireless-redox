@@ -854,3 +854,42 @@ elimination from hiding these paths. No competing worker's tracked
 probe source was modified. The BSSID-change regression passed;
 the test was then split into independent VDEV qualification and drain
 lifecycle regressions to satisfy strict Clippy's function-length lint.
+
+## Typed PPE peer-route publication (2026-12-11)
+
+The recovered direct-switch ownership series now reserves the stock peer
+route command through the original boot transport, rather than allowing
+the generic WMI path to emit command 0x601f. The mapped command has a
+36-byte WMI message (32-byte TLV payload including its header) and an
+8-byte HTC header. The peer address and VDEV are derived from the exact
+live registry entry, not caller-provided wire identities.
+
+The portable owner lends a RoutePort from its actual retained VP state.
+Preparation captures its incarnation and AST revision along with the
+peer association/TX revision and committed VDEV configuration. The CE
+submission revalidates all of them under the original peer and ingress
+locks. Only the exact armed reservation may publish in a single CE
+submission; ordinary WMI, mixed batches and unrelated commands cannot
+consume it. Failed CE staging retains the original credit reservation
+and mapped packet. Physical application or route drain is not inferred
+from successful CE publication. The command scope stays occupied until
+the callback returns, including after the doorbell.
+
+AST update, detach and global stop callbacks receive closing permits,
+which authorize only ordinary-path publication. The existing upper
+controller must serialize actual bridge/VLAN/FDB, controlled-port/key,
+RF, both producer and callback exclusion. Disable is permitted after RF
+revocation while the original committed VDEV and peer still exist;
+normal route closure must therefore precede VDEV/peer teardown. A
+faulted or closed transport requires the original physical recovery
+fence instead. Whole-node closure also covers ambiguous or partially
+allocated provider resources, not just the enumerated VP slots.
+
+The checked-in target probe instantiates the actual native HTC mapping
+and publication, runtime issuance, preparation, prime/start/stop,
+attach/AST/detach/poll, and group fence/return paths. The original host
+fixture is shared between the PPE and CE suites, so command admission
+tests exercise the same portable VP owner and real transport/CE logic.
+The concrete upper RouteControl implementation and physical
+qualification still belong to the production composition and hardware
+acceptance, and no new hardware capability is advertised here.
