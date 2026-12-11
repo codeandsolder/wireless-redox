@@ -185,6 +185,25 @@ impl<'a, P: htc::Protocol> Pair<'a, P> {
         })
     }
 
+    /// Reobserve the same joined source/status lanes under one original
+    /// powered group lock. Restored commands may not be republished here.
+    #[inline(never)]
+    fn revalidate_cache(
+        &self,
+        probe: &mut wireless_ath12k::reo::CacheProbe<Error>,
+    ) -> Result {
+        let [first, second] = self.firmware();
+        first.with_powered_group(second, || {
+            if probe.revalidate(|member| {
+                self.members.get(member).ok_or(EINVAL)?.cache_unblock_step(0)
+            }) {
+                Ok(())
+            } else {
+                Err(EIO)
+            }
+        })
+    }
+
     fn cache_blocks(&self) -> Result<[ReoCacheBlock; 2]> {
         fence::observe_group_reo_cache_block(self.resources(), self.firmware())
     }
@@ -216,6 +235,7 @@ pub(crate) struct Owner {
     tx: Option<KBox<Session>>,
     cache_prepare_deadline: Option<u64>,
     cache_probe: Option<KBox<wireless_ath12k::reo::CacheProbe<Error>>>,
+    cache_recheck_failed: bool,
     off_started: bool,
     off: [Option<Off>; 2],
 }
@@ -232,6 +252,7 @@ impl Owner {
             tx: None,
             cache_prepare_deadline: None,
             cache_probe: None,
+            cache_recheck_failed: false,
             off_started: false,
             off: [None, None],
         })
@@ -380,7 +401,7 @@ impl Owner {
         use kernel::time::{ClockSource, Delta, Monotonic, delay};
         use wireless_ath12k::reo::ProbeProgress;
         self.matches(pair)?;
-        if self.off_started {
+        if self.off_started || self.cache_recheck_failed {
             return Err(EBUSY);
         }
         self.hold_peers(pair)?;
@@ -447,17 +468,26 @@ impl Owner {
     }
 
     #[inline(never)]
-    fn verify_cache_restored<P: htc::Protocol>(&self, pair: &Pair<'_, P>) -> Result {
+    fn verify_cache_restored<P: htc::Protocol>(&mut self, pair: &Pair<'_, P>) -> Result {
+        if self.cache_recheck_failed {
+            return Err(EBUSY);
+        }
         if self.cache_prepare_deadline.is_some() {
-            let probe = self.cache_probe.as_ref().ok_or(EBUSY)?;
+            let probe = self.cache_probe.as_mut().ok_or(EBUSY)?;
             if probe.restored().is_none() {
                 return Err(EBUSY);
             }
+            // Latch every failed reobservation, including loss of group
+            // power before either lane could be examined. Do not recover
+            // authority from a later coincidentally matching block word.
+            self.cache_recheck_failed = true;
+            pair.revalidate_cache(probe)?;
             let original = probe.original();
             let current = pair.cache_blocks()?;
             if !current[0].restored_to(original[0]) || !current[1].restored_to(original[1]) {
                 return Err(EIO);
             }
+            self.cache_recheck_failed = false;
         }
         Ok(())
     }

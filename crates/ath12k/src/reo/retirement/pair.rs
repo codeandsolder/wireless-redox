@@ -25,6 +25,8 @@ pub enum MemberResult<E> {
     Failed {
         /// Successful flush, if obtained before the failure.
         flush: Option<CacheFlush>,
+        /// Historical successful restoration if later revalidation failed.
+        restoration: Option<CacheRestore>,
         /// Why the original diagnostic failed.
         reason: ProbeFailure<E>,
     },
@@ -66,7 +68,7 @@ impl<E: Copy> CacheProbe<E> {
     /// A separate restore budget allows rollback after a peer timeout.
     ///
     /// Returns None for an invalid/duplicate member or empty budget.
-    #[must_use]
+    #[must_use = "retain both original cache baselines and fixed deadlines"]
     pub fn new(
         original: [ReoCacheBlock; 2],
         flush_deadline: u64,
@@ -90,13 +92,13 @@ impl<E: Copy> CacheProbe<E> {
     }
 
     /// Original pre-publication physical samples.
-    #[must_use]
+    #[must_use = "recheck the original physical baseline"]
     pub const fn original(&self) -> [ReoCacheBlock; 2] {
         self.original
     }
 
     /// Original member's terminal outcome, including partial-pair success.
-    #[must_use]
+    #[must_use = "inspect the retained original member outcome"]
     pub fn result(&self, member: usize) -> Option<&MemberResult<E>> {
         match self.members.get(member)? {
             Member::Terminal(result) => Some(result),
@@ -105,7 +107,7 @@ impl<E: Copy> CacheProbe<E> {
     }
 
     /// Current terminal pair receipt, if both were restored.
-    #[must_use]
+    #[must_use = "require both original restored receipts"]
     pub fn restored(&self) -> Option<[&CacheRestore; 2]> {
         match [self.result(0)?, self.result(1)?] {
             [MemberResult::Restored(a), MemberResult::Restored(b)] => Some([a, b]),
@@ -113,8 +115,44 @@ impl<E: Copy> CacheProbe<E> {
         }
     }
 
-    fn failure(flush: Option<CacheFlush>, reason: ProbeFailure<E>) -> Member<E> {
-        Member::Terminal(MemberResult::Failed { flush, reason })
+    const fn failure(flush: Option<CacheFlush>, reason: ProbeFailure<E>) -> Member<E> {
+        Member::Terminal(MemberResult::Failed {
+            flush,
+            restoration: None,
+            reason,
+        })
+    }
+
+    /// Reobserve both restored original lanes and compare exact receipts.
+    ///
+    /// The caller joins the actual status snapshot and rechecks the
+    /// physical readback/source cursor under the original group barrier.
+    /// Any failed revalidation is terminal, even if a later sample agrees.
+    /// Historical successful receipts remain inspectable.
+    #[must_use = "do not progress to OFF after failed paired revalidation"]
+    pub fn revalidate(
+        &mut self,
+        mut observe: impl FnMut(usize) -> Result<RestoreProgress, E>,
+    ) -> bool {
+        if self.restored().is_none() {
+            return false;
+        }
+        for (index, member) in self.members.iter_mut().enumerate() {
+            let Member::Terminal(MemberResult::Restored(previous)) = *member else {
+                continue;
+            };
+            let reason = match observe(index) {
+                Ok(RestoreProgress::Complete(current)) if current == previous => continue,
+                Ok(_) => ProbeFailure::Foreign,
+                Err(error) => ProbeFailure::Access(error),
+            };
+            *member = Member::Terminal(MemberResult::Failed {
+                flush: Some(previous.flush()),
+                restoration: Some(previous),
+                reason,
+            });
+        }
+        self.restored().is_some()
     }
 
     /// Advance each still-pending original member at most once.
@@ -158,7 +196,7 @@ impl<E: Copy> CacheProbe<E> {
         if self.members.iter().any(|m| matches!(m, Member::Flushed(_))) {
             let deadline = *self
                 .restore_deadline
-                .get_or_insert(now.saturating_add(self.restore_budget));
+                .get_or_insert_with(|| now.saturating_add(self.restore_budget));
             for (index, member) in self.members.iter_mut().enumerate() {
                 let Member::Flushed(flush) = *member else {
                     continue;

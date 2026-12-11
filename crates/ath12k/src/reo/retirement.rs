@@ -42,19 +42,19 @@ pub struct CacheFlush {
 
 impl CacheFlush {
     /// Original device boot.
-    #[must_use]
+    #[must_use = "retain the original boot identity"]
     pub const fn boot(self) -> BootIdentity {
         self.boot
     }
 
     /// Original published command identity.
-    #[must_use]
+    #[must_use = "retain the exact published slot and deadline"]
     pub const fn attempt(self) -> CacheAttempt {
         self.attempt
     }
 
     /// Exact correlated hardware status.
-    #[must_use]
+    #[must_use = "retain the correlated original hardware result"]
     pub const fn status(self) -> Status {
         self.status
     }
@@ -91,25 +91,25 @@ pub struct CacheRestore {
 
 impl CacheRestore {
     /// Original successful whole-cache flush command.
-    #[must_use]
+    #[must_use = "retain the successful original flush"]
     pub const fn flush(self) -> CacheFlush {
         self.flush
     }
 
     /// Original published whole-cache unblock command.
-    #[must_use]
+    #[must_use = "retain the exact unblock slot and deadline"]
     pub const fn attempt(self) -> CacheAttempt {
         self.attempt
     }
 
     /// Matching successful unblock status (including subtype).
-    #[must_use]
+    #[must_use = "retain the successful unblock status"]
     pub const fn status(self) -> Status {
         self.status
     }
 
     /// Original block-information word, reobserved after unblock.
-    #[must_use]
+    #[must_use = "reobserve the original physical cache block word"]
     pub const fn original(self) -> ReoCacheBlock {
         self.original
     }
@@ -188,7 +188,7 @@ impl<B: SourceIo, T, S: PendingStorage<T>> CommandRing<B, T, S> {
     ///
     /// # Errors
     /// Invalid staged source or a previously failed retirement.
-    pub fn begin_cache_prepare(&mut self, deadline: u64) -> Result<(), Error> {
+    pub const fn begin_cache_prepare(&mut self, deadline: u64) -> Result<(), Error> {
         if !self.recovery.live() {
             return Err(Error::WrongState);
         }
@@ -308,19 +308,19 @@ impl<B: SourceIo, T, S: PendingStorage<T>> CommandRing<B, T, S> {
     }
 
     /// Most recent command attempt, retained even on failure.
-    #[must_use]
+    #[must_use = "retain the original command attempt on failure"]
     pub const fn cache_attempt(&self) -> Option<CacheAttempt> {
         self.retirement.attempt
     }
 
     /// Most recent correlated terminal status, including hardware failure.
-    #[must_use]
+    #[must_use = "retain the exact correlated terminal status"]
     pub const fn cache_status(&self) -> Option<Status> {
         self.retirement.status
     }
 
     /// Original successful flush status retained across unblock or failure.
-    #[must_use]
+    #[must_use = "retain the original flush across restoration"]
     pub const fn cache_flush_receipt(&self) -> Option<CacheFlush> {
         self.retirement.flush
     }
@@ -385,10 +385,22 @@ impl<B: SourceIo, T, S: PendingStorage<T>> CommandRing<B, T, S> {
         error
     }
 
+    // A correlated status and the physical block word do not retire
+    // the original source-ring cursor. Refresh the actual remote consumer
+    // and reclaim only consumed slots; retain all pending status owners.
+    fn cache_source_drained(&mut self) -> Result<bool, Error> {
+        if let Err(error) = self.refresh() {
+            return Err(self.fail_cache(error));
+        }
+        Ok(self.source.outstanding() == 0 && self.source.staged() == 0)
+    }
+
     /// Advance an explicit whole-cache unblock after the correlated flush
     /// and a fresh held-bit readback. A different address-resource bitmap
     /// never authorizes publication. Successful status alone is not enough:
-    /// wait for the original unblocked word, within the original deadline.
+    /// wait for the original unblocked word and consumed source command,
+    /// within the original deadline. A completed receipt remains valid
+    /// only while the same original lane can be reobserved drained.
     ///
     /// # Errors
     /// Invalid phase, expired deadline, changed original block state, or
@@ -438,7 +450,9 @@ impl<B: SourceIo, T, S: PendingStorage<T>> CommandRing<B, T, S> {
             } => {}
             Phase::AwaitRestored => {
                 if observed.restored_to(original) {
-                    self.retirement.phase = Phase::Restored;
+                    if self.cache_source_drained().map_err(Failure)? {
+                        self.retirement.phase = Phase::Restored;
+                    }
                 } else if !observed.held_since(original) {
                     return Err(Failure(self.fail_cache(Error::CacheBlockChanged)));
                 }
@@ -446,6 +460,9 @@ impl<B: SourceIo, T, S: PendingStorage<T>> CommandRing<B, T, S> {
             Phase::Restored => {
                 if !observed.restored_to(original) {
                     return Err(Failure(self.fail_cache(Error::CacheBlockChanged)));
+                }
+                if !self.cache_source_drained().map_err(Failure)? {
+                    return Err(Failure(self.fail_cache(Error::WrongState)));
                 }
             }
             _ => return Err(Failure(Error::WrongState)),
