@@ -58,7 +58,18 @@ full logged receive extent. A subsequent scan can start before the
 preceding completion's suffix is delivered. Conflicting duplicate fields
 are rejected. An unfinished request is not counted as a completed scan.
 
+The scoped replay also accepts concurrent original CNM headers on
+independent task/CPU contexts, rejects ambiguous same-context overlap,
+and preserves every raw BSS/flag/quota combination. Unknown flags do
+not become present or absent. The historical four-event motif is ordered
+and measured by original raw receive timestamps, not callback order;
+tied timestamps cannot establish a motif. Scan correlation uses only a
+fully matched callback strictly preceding the first raw CNM receipt.
+An unmatched motif is counted without fabricating a scan association.
+
 Original file digests and qualification logs are retained on Asus under
+`/home/jan/build/wireless-redox/quality/cnm-resume-20261211-0415` (current
+scoped main-only replay) and the earlier
 `/home/jan/build/wireless-redox/quality/qualification-20261205-genl/mt7925-cnm-replay-215-20261211`.
 
 This is a reconstruction of logged fields, not a byte-complete packet
@@ -66,8 +77,17 @@ capture. Reserved bytes, source/destination selector, and actual link
 incarnations were not logged; placeholders are used only for offline
 payload decoding through the same TLV decoder as live ingress. No event,
 ring, epoch, station or link authority is synthesized. All 2,738 EID41 raw headers pair with decoded trace
-records within 1 ms; 1,309 absent, 1,429 present. 169 successful scan
-completions pair uniquely to EID14; three aborted completions excluded.
+records (maximum 34 us), from 1,119,141 original trace rows; 1,309
+absent, 1,429 present, no unknown flags. 169 successful scan completions
+pair uniquely to EID14 (maximum basic TLV-to-callback 27 us); three
+aborted completions excluded, one unfinished request.
+
+| Raw BSS | Flag | Quota | Count |
+|---|---:|---:|---:|
+| 0 | 0 | 0 | 1342 |
+| 0 | 1 | 2 | 1240 |
+| 1 | 0 | 0 | 87 |
+| 1 | 1 | 2 | 69 |
 
 | Motif | Count |
 |---|---:|
@@ -80,8 +100,13 @@ MCU EID14 to raw CNM receipt 1037260/1039720/1044923;
 MCU EID14 to CNM handler 1037262/1039722/1044924;
 API completion to CNM handler 931460/936761/944429.
 The raw receipt anchor does not identify the internal scheduler trigger.
-Five CNM decoder/owner regressions and nine complete-trace replay
-regressions passed on the standalone checkpoint. The integrated
+Five CNM decoder/owner regressions and twelve complete-trace replay
+regressions passed on the scoped main-based checkpoint, including
+independent receive contexts, same-context ambiguity, unknown raw
+values, original receipt ordering, and later-scan exclusion. Strict
+focused all-feature Clippy passed. All historical motif counts and
+delay statistics were reproduced; zero narrow motifs lack an earlier
+scan callback. These are temporal correlations, not a proved trigger. The integrated
 receive-origin and associated-link qualification remain separate.
 
 ## Diagnostic boundary

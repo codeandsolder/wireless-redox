@@ -49,7 +49,6 @@ fn trace_time(prefix: &str) -> Result<u64, String> {
 
 #[derive(Debug)]
 struct Header {
-    context: Context,
     time: u64,
     seq: u8,
     option: u8,
@@ -60,7 +59,6 @@ struct Header {
 impl Header {
     fn parse(event: TraceEvent<'_>, input: &str) -> Result<Self, String> {
         Ok(Self {
-            context: event.context(),
             time: event.time,
             seq: field(input, "seq=")?,
             option: field(input, "option=")?,
@@ -97,7 +95,7 @@ struct ScanTail {
 
 #[derive(Default, Debug)]
 struct Trial {
-    pending_absence: Option<Header>,
+    pending_absence: BTreeMap<Context, Header>,
     pending_scan: Option<Header>,
     pending_scan_tlv: Option<(u64, Context)>,
     scan_tail: Option<ScanTail>,
@@ -114,7 +112,10 @@ impl Trial {
                 let header = Header::parse(event, input)?;
                 if header.length != 56
                     || !header.unsolicited()
-                    || self.pending_absence.replace(header).is_some()
+                    || self
+                        .pending_absence
+                        .insert(event.context(), header)
+                        .is_some()
                 {
                     return Err("unmatched or unexpected CNM header".into());
                 }
@@ -138,10 +139,10 @@ impl Trial {
     fn absence(&mut self, event: TraceEvent<'_>, input: &str) -> Result<(), String> {
         let header = self
             .pending_absence
-            .take()
-            .ok_or("no original CNM header")?;
+            .remove(&event.context())
+            .ok_or("no original CNM header in this task and CPU")?;
         let time = event.time;
-        if !event.matches(&header.context) || time < header.time || time - header.time >= 1000 {
+        if time < header.time || time - header.time >= 1000 {
             return Err("CNM header/handler not paired in original task and CPU".into());
         }
         let bss = field(input, "bss=")?;
@@ -295,6 +296,7 @@ struct Counts {
     paired: usize,
     aborted: usize,
     narrow: usize,
+    narrow_unmatched: usize,
     long: usize,
     other: usize,
     narrow_mcu_delay: Vec<u64>,
@@ -304,7 +306,7 @@ struct Counts {
 
 impl Counts {
     fn trial(&mut self, trial: &Trial, trace_entries: usize) -> Result<(), String> {
-        if trial.pending_absence.is_some()
+        if !trial.pending_absence.is_empty()
             || trial.pending_scan.is_some()
             || trial.pending_scan_tlv.is_some()
             || trial.scan_tail.is_some()
@@ -337,35 +339,47 @@ impl Counts {
                 cnm_residency::Absence::Unknown(_) => self.unknown += 1,
             }
         }
-        for window in trial.observations.windows(4) {
+        // Original receive ordering, not callback execution order. With
+        // microsecond timestamps, equal-time receipts on distinct contexts
+        // cannot establish a unique order; do not score such motifs.
+        let mut observations: Vec<_> = trial.observations.iter().collect();
+        observations.sort_by_key(|event| event.receipt_us);
+        for (index, window) in observations.windows(4).enumerate() {
             let [first, second, third, fourth] = window else {
                 continue;
             };
+            let ordered = first.receipt_us < second.receipt_us
+                && second.receipt_us < third.receipt_us
+                && third.receipt_us < fourth.receipt_us
+                && (index == 0 || observations[index - 1].receipt_us < first.receipt_us)
+                && observations
+                    .get(index + 4)
+                    .is_none_or(|next| fourth.receipt_us < next.receipt_us);
+            if !ordered {
+                continue;
+            }
             let signature = [first, second, third, fourth]
                 .map(|entry| (entry.report.bss, entry.report.flag, entry.report.quota));
             if signature != [(0, 1, 2), (1, 0, 0), (1, 1, 2), (0, 0, 0)] {
                 continue;
             }
-            let duration = fourth
-                .handler_us
-                .checked_sub(first.handler_us)
-                .ok_or("nonmonotonic trace")?;
-            let scan = trial
-                .scans
-                .iter()
-                .rev()
-                .find(|scan| scan.api <= first.handler_us)
-                .ok_or("motif without prior scan")?;
+            let duration = fourth.receipt_us - first.receipt_us;
             if (600_000..=620_000).contains(&duration) {
                 self.narrow += 1;
-                self.narrow_mcu_delay.push(first.handler_us - scan.mcu);
-                self.narrow_api_delay.push(first.handler_us - scan.api);
-                self.narrow_raw_delay.push(
-                    first
-                        .receipt_us
-                        .checked_sub(scan.mcu)
-                        .ok_or("raw receipt precedes scan")?,
-                );
+                // The latest independently correlated scan callback must
+                // precede the original raw CNM receipt, not its later handler.
+                if let Some(scan) = trial
+                    .scans
+                    .iter()
+                    .filter(|scan| scan.api < first.receipt_us)
+                    .max_by_key(|scan| scan.api)
+                {
+                    self.narrow_mcu_delay.push(first.handler_us - scan.mcu);
+                    self.narrow_api_delay.push(first.handler_us - scan.api);
+                    self.narrow_raw_delay.push(first.receipt_us - scan.mcu);
+                } else {
+                    self.narrow_unmatched += 1;
+                }
             } else if duration > 1_200_000 {
                 self.long += 1;
             } else {
@@ -394,7 +408,10 @@ impl Counts {
             self.long,
             self.other
         );
-        println!("unknown_absence_flags={}", self.unknown);
+        println!(
+            "unknown_absence_flags={} narrow_without_prior_scan={}",
+            self.unknown, self.narrow_unmatched
+        );
         for ((bss, flag, quota), count) in self.signatures {
             println!("raw bss={bss} flag={flag} quota={quota} count={count}");
         }
