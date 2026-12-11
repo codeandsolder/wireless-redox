@@ -8,8 +8,6 @@
 
 use crate::{board_policy::Digests, pci::RingKind};
 
-const BASE: u32 = 0x0224_ace0;
-const HEAD: u32 = BASE + 0x18c;
 const ACTIVE: u32 = 0x0222_ff80;
 // Firmware 0xe00518d4 reserves one of two retry records and increments
 // byte 0x0222ff7e; 0xe0051870 clears the record and decrements that byte.
@@ -18,7 +16,11 @@ const RETRY_SLOTS: u32 = 0x0224_b468;
 
 /// Firmware data layout, admitted only for the exact downloaded images.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Layout(());
+pub struct Layout {
+    base: u32,
+    report_mask: u16,
+    report_bits: u16,
+}
 
 /// Observed autonomous scan cleanup state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -39,7 +41,11 @@ impl Layout {
     /// Select the known layout from the actual uncompressed image digests.
     #[must_use = "do not use an unqualified firmware memory layout"]
     pub fn qualify(digests: Digests) -> Option<Self> {
-        (digests == Digests::WYSE).then_some(Self(()))
+        (digests == Digests::WYSE).then_some(Self {
+            base: 0x0224_ace0,
+            report_mask: 0xf87f,
+            report_bits: 0x3801,
+        })
     }
 
     /// Admit discovery observations only from the qualified firmware
@@ -48,7 +54,8 @@ impl Layout {
     /// flag 1 is the observed report encoding for this image.
     #[must_use = "do not attribute other RX streams to the scan"]
     pub const fn report_source(self, ring: RingKind, rxd0: u32) -> bool {
-        matches!(ring, RingKind::RxMcu) && (rxd0 >> 16) & 0xf87f == 0x3801
+        matches!(ring, RingKind::RxMcu)
+            && (rxd0 >> 16) & self.report_mask as u32 == self.report_bits as u32
     }
 
     /// Read the live scan state within the original serialized control
@@ -76,20 +83,21 @@ impl Layout {
         if retry_before == u32::MAX {
             return Ok(Observation::Unavailable);
         }
+        let head = self.base + 0x18c;
         let addresses = [
             ACTIVE,
-            BASE + 0xc,
-            BASE + 0x1b8,
-            BASE + 4,
-            BASE + 0x10,
-            HEAD,
-            HEAD + 4,
-            BASE + 0x194,
-            BASE + 0x5e0,
-            BASE + 0x5e4,
-            BASE + 0x5e8,
-            BASE + 0xc,
-            BASE + 0x1b8,
+            self.base + 0xc,
+            self.base + 0x1b8,
+            self.base + 4,
+            self.base + 0x10,
+            head,
+            head + 4,
+            self.base + 0x194,
+            self.base + 0x5e0,
+            self.base + 0x5e4,
+            self.base + 0x5e8,
+            self.base + 0xc,
+            self.base + 0x1b8,
             ACTIVE,
         ];
         let mut words = [0; 14];
@@ -142,8 +150,8 @@ impl Layout {
             && sequence.to_le_bytes()[0] == 0
             && kind == 6
             && previous == 0
-            && next == HEAD
-            && prev == HEAD
+            && next == head
+            && prev == head
             && count == 0
             && callback_arg == 0
             && callback == 0

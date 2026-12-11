@@ -13,7 +13,6 @@ const GUARDS: [(u32, u32); 6] = [
     (0x0221_9744, 0xe009_1d5e),
 ];
 const BSS_TABLE: u32 = 0x0221_2904;
-const BSS_BASE: u32 = 0x0223_1008;
 const BSS_STRIDE: u32 = 0x10c;
 const GROUP_TABLE: u32 = 0x0223_2588;
 const GROUP_BASE: u32 = 0x0223_0fd0;
@@ -124,7 +123,7 @@ impl Layout {
         if bss >= BSS_COUNT {
             return Ok(BssObservation::InvalidBss);
         }
-        let base = BSS_BASE + u32::from(bss) * BSS_STRIDE;
+        let base = self.bss_base + u32::from(bss) * BSS_STRIDE;
         // Never follow unqualified firmware pointers. Check the original
         // command/tag dispatch, all four group slots and the BSS table.
         for _ in 0..2 {

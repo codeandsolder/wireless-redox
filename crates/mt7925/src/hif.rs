@@ -162,7 +162,7 @@ impl Basic {
 ///
 /// This is a hardware-state observation, not a receive publication fence.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct PcieGateLayout(());
+pub struct PcieGateLayout(&'static [u32; 9]);
 
 /// Observed hardware and firmware HIF transition state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -234,7 +234,7 @@ impl PcieGateLayout {
     /// Select the known layout from the actual uncompressed image digests.
     #[must_use = "do not observe an unqualified HIF layout"]
     pub fn qualify(digests: Digests) -> Option<Self> {
-        (digests == Digests::WYSE).then_some(Self(()))
+        (digests == Digests::WYSE).then_some(Self(&GATE_REGISTERS))
     }
 
     /// Check the live HIF handler, PSE gate and both MAC arbitration
@@ -257,10 +257,10 @@ impl PcieGateLayout {
     ) -> Result<GateObservation, E> {
         let mut before = [0; GATE_REGISTERS.len()];
         let mut after = [0; GATE_REGISTERS.len()];
-        for (slot, address) in before.iter_mut().zip(GATE_REGISTERS) {
+        for (slot, address) in before.iter_mut().zip(self.0.iter().copied()) {
             *slot = read(address)?;
         }
-        for (slot, address) in after.iter_mut().zip(GATE_REGISTERS).rev() {
+        for (slot, address) in after.iter_mut().zip(self.0.iter().copied()).rev() {
             *slot = read(address)?;
         }
         let observations = [

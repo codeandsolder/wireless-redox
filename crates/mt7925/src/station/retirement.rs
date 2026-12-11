@@ -11,7 +11,6 @@ use crate::{board_policy::Digests, status::Station};
 mod bss;
 pub use bss::BssObservation;
 
-const STATION_BASE: u32 = 0x0223_3e98;
 const STATION_STRIDE: u32 = 0x100;
 
 const ACTIVE: u32 = 0x18;
@@ -20,7 +19,10 @@ const QUEUES: [u32; 4] = [0x820c_0600, 0x820c_0700, 0x820c_0800, 0x820c_0900];
 
 /// Exact firmware layout authority for station cleanup observation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Layout(());
+pub struct Layout {
+    station_base: u32,
+    bss_base: u32,
+}
 
 /// Observed retirement prerequisites, distinct from an event fence.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -41,7 +43,10 @@ impl Layout {
     /// Qualify this layout against the actual downloaded firmware images.
     #[must_use = "use only the admitted firmware layout"]
     pub fn qualify(digests: Digests) -> Option<Self> {
-        (digests == Digests::WYSE).then_some(Self(()))
+        (digests == Digests::WYSE).then_some(Self {
+            station_base: 0x0223_3e98,
+            bss_base: 0x0223_1008,
+        })
     }
 
     /// Observe the exact original peer record after successful removal.
@@ -75,7 +80,7 @@ impl Layout {
         if before != [3, 0xe002_a836, 0xe009_9612, 0xe009_9764] {
             return Ok(Observation::LayoutMismatch);
         }
-        let base = STATION_BASE + u32::from(station.wlan) * STATION_STRIDE;
+        let base = self.station_base + u32::from(station.wlan) * STATION_STRIDE;
         let active = read(base + ACTIVE)?;
         let mld = read(base + MLD)?;
         let bit = 1u32 << station.wlan;
