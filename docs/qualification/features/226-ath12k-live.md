@@ -302,3 +302,30 @@ or changing credits, then cancel their own original reservations.
 That test passed separately (334 total distinct tests). Physical
 capability, runtime queue layout and final firmware admission
 remain independent of these software receipts.
+
+## 2026-12-11 — WSI topology scope reconciliation
+
+Jobs 272 and 273 failed before wireless compilation because the
+deployed sccache runtime passed a nonregular /dev/null config.
+The managed runtime repair is now deployed. The exact WSI candidate
+78229173 was resubmitted unchanged as job 274. The exact prior SAWF
+candidate 390dcc68 was recovered and reconciled with WSI at 44ad681a.
+
+The original WSI topology ticket joins the same typed armed/committed
+scope used for the other six command families. WSI no longer requires
+a separate published boolean or a competing authority; the original
+snapshot authorization remains borrowed until its exact CE receipt.
+Both owner-specific cancellation paths retain the original reservation
+and credit accounting. The native adapter retains both identities.
+
+Strict all-target/all-feature Clippy and 359 combined focused
+regressions passed. Actual ARM64 probe at 44ad681a passed all 3480
+frames (1636 adapter, 1082 ath12k, 461 mac80211, 232 cfg80211,
+69 ieee80211), max 2000/2048 bytes. Additional regression c4071aa5
+creates independently valid WSI and SAWF reservations and verifies
+mutual exclusion in both nested publication directions; neither
+nested callback runs, the original credits and owner state are
+unchanged, both exact cancellations succeed. This test and its strict
+targeted lint passed (360 distinct tests). Physical qualification
+remains independent. Do not publish the combined candidate until WSI's
+own original validation transaction has succeeded.
