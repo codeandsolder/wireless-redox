@@ -52,7 +52,7 @@ pub enum Command {
     /// interconnect isolation witness.
     FlushEntireCache {
         /// Valid retained queue descriptor DMA address. Both Wave7 radios
-        /// reject zero even with FLUSH_ENTIRE_CACHE asserted.
+        /// reject zero even with `FLUSH_ENTIRE_CACHE` asserted.
         address: u64,
     },
     /// Explicitly unblock the whole cache after a whole-cache flush.
