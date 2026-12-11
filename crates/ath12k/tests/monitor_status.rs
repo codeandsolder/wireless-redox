@@ -119,7 +119,7 @@ fn terminal_markers_do_not_require_their_advertised_value() -> Result<(), String
                 (marker.tag, marker.declared, marker.user),
                 (tag, length, 63)
             );
-            assert!(marker.value.is_empty());
+            assert_eq!(marker.value, []);
             assert_eq!(fragment.done(), tag != DUMMY);
         }
     }

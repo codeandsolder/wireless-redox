@@ -763,7 +763,7 @@ fn revoked_published_manual_ul_retains_original_fence_obligation() -> Result<(),
 }
 
 #[test]
-fn radar_handoff_revokes_manual_trigger_until_actual_retirement() -> Result<(), String> {
+fn radar_handoff_invalidates_unpublished_manual_trigger() -> Result<(), String> {
     with_peer_registry(|peers| {
         let (mut transport, endpoint, vif, peer) = runtime(peers, true)?;
         let users = [user(peer)];
@@ -821,6 +821,27 @@ fn radar_handoff_revokes_manual_trigger_until_actual_retirement() -> Result<(), 
             generation: ONE.saturating_add(1),
             ..req
         };
+        let frame = check(transport.prepare_ul_ofdma(next, peers))?;
+        check(transport.cancel(frame.into_reservation(), Some(peers)))?;
+        assert_eq!(transport.available(endpoint), initial);
+        Ok(())
+    })
+}
+
+#[test]
+fn radar_handoff_revokes_manual_trigger_until_actual_retirement() -> Result<(), String> {
+    with_peer_registry(|peers| {
+        let (mut transport, endpoint, vif, peer) = runtime(peers, true)?;
+        let users = [user(peer)];
+        let req = request(vif, &users, ONE);
+        let next = req;
+        let backend = Backend::default();
+        let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+        let mut ring = check(ce_owner::Tx::new(&mut Some((
+            initialize(HTC_PIPE)?.tx.ok_or("source")?,
+            backend.clone(),
+            &mut slots,
+        ))))?;
         let frame = check(transport.prepare_ul_ofdma(next, peers))?;
         let ticket = frame.ticket();
         let mut pending = vdev_packet(frame, 100)?;

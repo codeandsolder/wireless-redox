@@ -1998,25 +1998,37 @@ fn lmac_profiles_preserve_exact_geometry_and_pointer_slots() -> Result<(), Strin
                     DpWrite::Zero(ring.host),
                 ]);
             }
-            expected.push(DpWrite::Barrier);
-            let mut io = DpIo::default();
-            let initialized = check(plan.initialize(&mut io))?;
-            assert_eq!(initialized.init(), &init);
-            assert_eq!(io.trace, expected);
-            for fail_at in 0..expected.len() {
-                let mut failed = DpIo {
-                    trace: Vec::new(),
-                    fail_at: Some(fail_at),
-                };
-                assert_eq!(
-                    check(Plan::new(&hardware, memory))?
-                        .initialize(&mut failed)
-                        .err(),
-                    Some("bus")
-                );
-                assert_eq!(failed.trace, expected[..fail_at]);
-            }
+            verify_lmac_initialization(plan, &hardware, memory, &init, expected)?;
         }
+    }
+    Ok(())
+}
+
+fn verify_lmac_initialization(
+    plan: wireless_ath12k::dp_lmac::Plan,
+    hardware: &wireless_ath12k::dp_hw::Initialized,
+    memory: wireless_ath12k::dp_lmac::Memory,
+    init: &wireless_ath12k::wmi_init::Plan,
+    mut expected: Vec<DpWrite>,
+) -> Result<(), String> {
+    use wireless_ath12k::dp_lmac::Plan;
+    expected.push(DpWrite::Barrier);
+    let mut io = DpIo::default();
+    let initialized = check(plan.initialize(&mut io))?;
+    assert_eq!(initialized.init(), init);
+    assert_eq!(io.trace, expected);
+    for fail_at in 0..expected.len() {
+        let mut failed = DpIo {
+            trace: Vec::new(),
+            fail_at: Some(fail_at),
+        };
+        assert_eq!(
+            check(Plan::new(hardware, memory))?
+                .initialize(&mut failed)
+                .err(),
+            Some("bus")
+        );
+        assert_eq!(failed.trace, expected[..fail_at]);
     }
     Ok(())
 }
