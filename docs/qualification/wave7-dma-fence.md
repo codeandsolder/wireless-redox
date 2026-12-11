@@ -3342,3 +3342,48 @@ and contradictory outcomes. See
 for the qualified register layout and stock comparison. The armed
 fourth diagnostic 7976e7bc and its exact matching verifier are not
 changed by this work.
+
+### 2026-12-11 — address-bearing whole-cache experiment after physical MLO success
+
+The exact cda9f06a native physical run on boot 362512f0 accepted both
+reciprocal MLO setup commands and both READY publications, reached
+Runtime, and passed the previous RXDMA/REO paired admission. Both
+whole-cache commands then returned uniform execution Failed. This is
+consistent with stock mode 21: changing the TLV body from 36 to 40
+bytes was necessary for the QSDK layout but did not solve execution.
+QCA5332/QCN6432 generated reo_flush_cache_status.h explicitly says
+all status fields are invalid on common result 2 or 3. Do not assign
+meaning to the zero execution time, timestamp or cache-specific word.
+Original capture: admissions/wave7-powered-mlo-physical-trial-20261211-1628.
+
+QSDK host-cmn 4bc763707049adeb4d0161900b86e88cc48af033,
+dp_be.c:4434-4457 (retained Acer umac-packet-recovery-20261210/dp_be.c),
+flushes per-TID queues before requesting the whole-cache flush, and
+supplies the original TID0 coherent queue address in addr_lo/addr_hi.
+Both exact generated flush headers say other fields are ignored when
+FLUSH_ENTIRE_CACHE is set. Nevertheless the only observed failing
+physical commands so far supplied zero. Test the address distinction
+without also adding queue-flush commands or changing admission order.
+
+On the retained fourth diagnostic source only, ec9f070e/e4b2e0dd
+prepare one actual initialized, aligned, coherent TID0 descriptor
+per original physical member using the existing REO layout and DMA
+allocator. These are command-only descriptors, not installed into the
+peer LUT or RX route. Both private allocations and the original probe
+cursor are prepared before arming either; storage is retained in the
+original cold-only owner, including after any error. The address is
+bound to the original joined command lane and cannot change on reentry.
+Whole-cache opcode, length, flags, original status correlation and
+block/unblock revalidation stay unchanged. No repeated command, reset,
+normal frontend reopening or DMA reclamation on failure. Native
+logs include exact submitted descriptor bytes plus the two original
+REO configuration/control/block/debug/error snapshots before and after
+failure, using original powered mappings and no debug writes.
+
+This is a controlled diagnostic hypothesis, not a confirmed workaround.
+The zero-address codec path remains for the real stock/corrected
+failure replay. If an addressed flush still fails, investigate per-TID
+preconditions and firmware cache/idle sequencing; do not infer a
+hardware fence or blindly alter cache control bits. Do not propagate
+this extra diagnostic allocation to the normal production retirement
+path before physical evidence and its explicit release contract.
