@@ -982,3 +982,14 @@ patch 0511-dma-add-non-bouncing-page-mapping.patch, SHA256
 Do not replace it with ordinary dma_map_page or weaken the shared
 backing contract. Use the actual provider patch set for production;
 the separate fourth coldboot A/B image must remain unchanged.
+
+Exact efbcd916 native C check succeeded with patch 0511 in a private
+copy-on-write copy of the retained Linux 6.18.64 kernel. Actual Kbuild
+compiled kernel/dma/mapping.o and probe_helper.o for AArch64: the former
+exports dma_map_page_no_bounce, the latter imports that exact symbol
+and defines both original shared-page entry points. CONFIG_ZONE_DMA32
+and CONFIG_SWIOTLB are enabled. This is native object compilation
+and symbol qualification, not a fully linked production image or
+physical DMA admission. Baseline kernel and packaging source were
+not modified. The shared validator command reruns the C fixture
+alongside the focused Rust suite on the final merge.
