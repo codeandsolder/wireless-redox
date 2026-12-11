@@ -23,6 +23,7 @@ use wireless_ath12k::{
         TxBinding, TxPoll, TxRecord, VP_COUNT, wlan_control::Halt,
     },
     transport::{BootIdentity, VifTarget},
+    vdev::TxConfig,
 };
 
 /// Identity of one original runtime instance, not a hardware ring number.
@@ -49,16 +50,17 @@ pub(in super::super::super) unsafe trait RouteControl {
     fn prepare_start(&mut self) -> Result;
     fn close_port(&mut self, port: Port) -> Result;
     fn port_drained(&mut self, port: Port) -> Result<bool>;
-    /// Lend the actual original registry under its IRQ-save lock, and
-    /// the upper route exclusion, for one synchronous MMIO-only update.
-    /// Call update exactly once with Some(registry) only if the upper
-    /// policy authorizes this exact port/link; otherwise call with None.
-    /// The callback neither sleeps nor sends a protocol command.
+    /// Lend the actual original registry and committed VDEV under the
+    /// original group then transport ingress locks, with upper route
+    /// exclusion, for one synchronous MMIO-only update. Call update
+    /// exactly once with both only if upper policy authorizes this exact
+    /// port/link; otherwise call with None. The callback never sleeps
+    /// or sends a protocol command.
     fn with_ast_registry(
         &mut self,
         port: Port,
         link: LinkId,
-        update: &mut dyn FnMut(Option<&Registry<'_>>) -> Result,
+        update: &mut dyn FnMut(Option<(&Registry<'_>, TxConfig)>) -> Result,
     ) -> Result;
     fn close_all(&mut self) -> Result;
     fn fenced(&mut self) -> Result<bool>;
@@ -303,7 +305,8 @@ impl wireless_ath12k::ppe_direct_switch::Backend for NodeBackend {
                     outcome = Some(Err(EIO));
                     return Err(EIO);
                 }
-                let applied = registry.is_some_and(|registry| peer.matches(registry, port));
+                let applied =
+                    registry.is_some_and(|(registry, config)| peer.matches(registry, port, config));
                 let value = if applied {
                     Some(peer.value().map_err(|_| EINVAL)?)
                 } else {

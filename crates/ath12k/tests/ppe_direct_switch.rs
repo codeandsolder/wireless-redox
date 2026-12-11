@@ -985,8 +985,13 @@ mod ast_updates {
             Generations, LinkId, LinkSlot, LinkSpec, MLD_COUNT, Registry, StationSlot, WireEvent,
         },
         platform_lifecycle::MAX_DEVICES,
+        vdev::{Command, Lane, TxConfig},
         wmi_assoc::{Association, MAX_BYTES},
         wmi_peer::{self, Kind},
+        wmi_vdev::{
+            self, Channel, Create, DataFormat, Mbssid, Parameter, SetParam, Start, StartKind,
+            Started, Streams, Subtype, Up,
+        },
     };
 
     const HARDWARE: PeerHardware = PeerHardware {
@@ -1016,13 +1021,111 @@ mod ast_updates {
         test(&mut registry)
     }
 
+    const fn address(target: VifTarget) -> [u8; 6] {
+        [2, 1, 2, 3, 4, target.vdev.to_le_bytes()[0]]
+    }
+
+    fn publish(lane: &mut Lane, command: Command<'_>) -> Result<(), String> {
+        let ticket = check(lane.prepare(command, &mut [0; 512]))?.ticket;
+        check(lane.publish(ticket))
+    }
+
+    fn station_lane(target: VifTarget) -> Result<Lane, String> {
+        let mut lane = Lane::new(target);
+        let streams = Streams { tx: 2, rx: 2 };
+        let mbssid = Mbssid {
+            flags: 1,
+            transmitting_vdev: 0,
+        };
+        publish(
+            &mut lane,
+            Command::Create(Create {
+                target,
+                kind: wmi_vdev::Kind::Station,
+                subtype: Subtype::None,
+                address: [2, 1, 2, 3, 5, 1],
+                streams_2g: streams,
+                streams_5g: streams,
+                mbssid,
+                stats_id: None,
+                mld: None,
+            }),
+        )?;
+        publish(
+            &mut lane,
+            Command::Start(Start {
+                target,
+                kind: StartKind::Initial {
+                    ssid: b"native",
+                    hidden: false,
+                    pmf: true,
+                    multi_link: None,
+                },
+                channel: Channel {
+                    primary_mhz: 5180,
+                    center_mhz: 5210,
+                    mode: 18,
+                    flags: 1 << 17,
+                    max_power: 24,
+                    max_reg_power: 30,
+                    max_antenna_gain: 6,
+                },
+                beacon_interval: 100,
+                dtim_period: 2,
+                beacon_tx_rate: 6,
+                streams,
+                he_ops: 0,
+                cac_duration_ms: 0,
+                regdomain: 0,
+                mbssid,
+                punct_bitmap: u32::MAX,
+            }),
+        )?;
+        check(lane.receive(
+            BOOT,
+            wmi_vdev::Event::Started(Started {
+                vdev: target.vdev,
+                requestor: 0,
+                restart: false,
+                status: 0,
+                chain_mask: 3,
+                smps_mode: 0,
+                mac_or_pdev: 2,
+                tx_streams: 2,
+                rx_streams: 2,
+                max_allowed_tx_power: 24,
+            }),
+        ))?;
+        publish(
+            &mut lane,
+            Command::Up(Up {
+                target,
+                aid: 1,
+                bssid: address(target),
+                non_transmitting: None,
+            }),
+        )?;
+        publish(
+            &mut lane,
+            Command::SetParam(SetParam {
+                target,
+                parameter: Parameter::TxEncap(DataFormat::Ethernet),
+            }),
+        )?;
+        Ok(lane)
+    }
+
+    fn config(target: VifTarget) -> Result<TxConfig, String> {
+        check(station_lane(target)?.tx_config())
+    }
+
     fn reserve_peer(
         registry: &mut Registry<'_>,
         target: VifTarget,
         hardware: Option<PeerHardware>,
         associate: bool,
     ) -> Result<LinkId, String> {
-        let address = [2, 1, 2, 3, 4, target.vdev.to_le_bytes()[0]];
+        let address = address(target);
         let owner = check(registry.reserve_single(LinkSpec {
             device: 0,
             pdev: 0,
@@ -1085,17 +1188,19 @@ mod ast_updates {
             check(activate(&mut owner))?;
             let port = check(owner.attach(&mut (), VIF, PROFILE))?;
             let link = reserve_peer(registry, VIF, Some(HARDWARE), true)?;
-            let peer = check(AstPeer::capture(registry, port, link))?;
+            let mut lane = station_lane(VIF)?;
+            let original = check(lane.tx_config())?;
+            let peer = check(AstPeer::capture(registry, port, original, link))?;
             assert_eq!(peer.link(), link);
-            assert!(peer.matches(registry, port));
+            assert!(peer.matches(registry, port, original));
             assert_eq!(
                 peer.value(),
                 wireless_ath12k::ppe_direct_switch::local_port::AstOverride::new(0x351, 11)
             );
             let other = check(owner.attach(&mut (), vif(8), PROFILE))?;
-            assert!(!peer.matches(registry, other));
+            assert!(!peer.matches(registry, other, original));
             assert_eq!(
-                AstPeer::capture(registry, other, link),
+                AstPeer::capture(registry, other, original, link),
                 Err(Error::Identity)
             );
             let before = trace.borrow().events.len();
@@ -1123,7 +1228,7 @@ mod ast_updates {
             // A new control operation invalidates the previously captured
             // revision, even if the numeric AST and peer map are unchanged.
             associate_peer(registry, VIF, link, [2, 1, 2, 3, 4, 9])?;
-            assert!(!peer.matches(registry, port));
+            assert!(!peer.matches(registry, port, original));
             trace.borrow_mut().drained = true;
             assert_eq!(
                 check(owner.poll_ast(&mut (), first))?,
@@ -1132,7 +1237,7 @@ mod ast_updates {
             assert_eq!(trace.borrow().events.last(), Some(&Step::Ast(port, None)));
             assert!(!owner.available(port));
             assert_eq!(owner.ast_selection(port), None);
-            let fresh = check(AstPeer::capture(registry, port, link))?;
+            let fresh = check(AstPeer::capture(registry, port, original, link))?;
             assert_ne!(fresh, peer);
             trace.borrow_mut().ast_authorized = Some(fresh);
             let second = check(owner.begin_ast(&mut (), port, AstSelection::Peer(fresh)))?;
@@ -1152,6 +1257,39 @@ mod ast_updates {
                 Some(&Step::Ast(port, Some(check(fresh.value())?)))
             );
             assert_eq!(owner.ast_selection(port), Some(AstSelection::Peer(fresh)));
+            // A committed VDEV revision changes independently of the peer.
+            // Revalidate both before any hardware route publication.
+            publish(
+                &mut lane,
+                Command::SetParam(SetParam {
+                    target: VIF,
+                    parameter: Parameter::TxEncap(DataFormat::NativeWifi),
+                }),
+            )?;
+            let revised = check(lane.tx_config())?;
+            assert_ne!(original, revised);
+            assert!(!fresh.matches(registry, port, revised));
+            assert_ne!(
+                check(AstPeer::capture(registry, port, revised, link))?,
+                fresh
+            );
+            // A different BSS on the same VDEV must not inherit the old AST.
+            publish(&mut lane, Command::Down(VIF))?;
+            publish(
+                &mut lane,
+                Command::Up(Up {
+                    target: VIF,
+                    aid: 1,
+                    bssid: [2, 1, 2, 3, 4, 99],
+                    non_transmitting: None,
+                }),
+            )?;
+            let moved = check(lane.tx_config())?;
+            assert_eq!(
+                AstPeer::capture(registry, port, moved, link),
+                Err(Error::Identity)
+            );
+
             let third = check(owner.begin_ast(&mut (), port, AstSelection::Clear))?;
             assert_eq!(check(owner.poll_ast(&mut (), third))?, AstProgress::Applied);
             assert_eq!(owner.ast_selection(port), Some(AstSelection::Clear));
@@ -1183,11 +1321,14 @@ mod ast_updates {
             check(activate(&mut owner))?;
             let port = check(owner.attach(&mut (), vif(5), PROFILE))?;
             let link = reserve_peer(registry, vif(5), Some(HARDWARE), false)?;
-            assert_eq!(AstPeer::capture(registry, port, link), Err(Error::Identity));
+            assert_eq!(
+                AstPeer::capture(registry, port, config(vif(5))?, link),
+                Err(Error::Identity)
+            );
             let missing = check(owner.attach(&mut (), vif(6), PROFILE))?;
             let link = reserve_peer(registry, vif(6), None, true)?;
             assert_eq!(
-                AstPeer::capture(registry, missing, link),
+                AstPeer::capture(registry, missing, config(vif(6))?, link),
                 Err(Error::Missing)
             );
             let no_search = check(owner.attach(
@@ -1200,7 +1341,7 @@ mod ast_updates {
             ))?;
             let link = reserve_peer(registry, vif(7), Some(HARDWARE), true)?;
             assert_eq!(
-                AstPeer::capture(registry, no_search, link),
+                AstPeer::capture(registry, no_search, config(vif(7))?, link),
                 Err(Error::Identity)
             );
             let before = trace.borrow().events.len();

@@ -22,8 +22,10 @@ use crate::{
     srng_hw::{self, DmaRegion, ExternalPlan, Interrupt, Parameters, Registers, Space},
     transport::{BootIdentity, VifTarget},
     tx_owner::Retirement,
+    vdev::TxConfig,
     wbm::Terminal,
     wmi_peer::Target,
+    wmi_vdev::Kind,
 };
 
 pub mod local_port;
@@ -760,18 +762,28 @@ impl Port {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AstPeer {
     port: Port,
+    config: TxConfig,
     link: LinkId,
     revision: u64,
     hardware: crate::htt::PeerHardware,
 }
 
 impl AstPeer {
-    /// Capture the associated, live link from the original registry.
+    /// Capture the station BSS AST from the original committed VDEV and registry.
     /// # Errors
-    /// Stale or transitional peer, wrong VIF, absent AST or search slot.
-    pub fn capture(registry: &Registry<'_>, port: Port, link: LinkId) -> Result<Self, Error> {
+    /// Stale or transitional peer/VDEV, wrong BSS, absent AST or search slot.
+    pub fn capture(
+        registry: &Registry<'_>,
+        port: Port,
+        config: TxConfig,
+        link: LinkId,
+    ) -> Result<Self, Error> {
         let peer = registry.live_link(link).map_err(|_| Error::Identity)?;
         if port.search.is_none()
+            || config.target() != port.vif
+            || config.kind() != Kind::Station
+            || peer.spec.address != config.bssid()
+            || peer.spec.address == config.address()
             || peer.spec.vif != port.vif
             || peer.boot != port.vif.radio.boot
             || !registry.associated(link).map_err(|_| Error::Identity)?
@@ -780,6 +792,7 @@ impl AstPeer {
         }
         Ok(Self {
             port,
+            config,
             link,
             revision: registry.tx_revision(link).map_err(|_| Error::Identity)?,
             hardware: peer.peer.hardware.ok_or(Error::Missing)?,
@@ -790,8 +803,10 @@ impl AstPeer {
     /// The original registry and upper policy exclusion must remain
     /// held through the register write; a previous validation is stale.
     #[must_use]
-    pub fn matches(self, registry: &Registry<'_>, port: Port) -> bool {
-        self.port == port && Self::capture(registry, port, self.link) == Ok(self)
+    pub fn matches(self, registry: &Registry<'_>, port: Port, config: TxConfig) -> bool {
+        self.port == port
+            && self.config == config
+            && Self::capture(registry, port, config, self.link) == Ok(self)
     }
 
     /// Exact link incarnation for upper authorization checks.
