@@ -333,6 +333,7 @@ mod bound {
         events: Vec<Event>,
         fail: Option<Event>,
         close_on: Option<(Event, Rc<Admission>)>,
+        diagnostic_attempts: usize,
     }
 
     type Log = Rc<RefCell<Trace>>;
@@ -413,6 +414,7 @@ mod bound {
             // Verify that both device joins and the shared callback join
             // really completed before the diagnostic touches any owner.
             assert_eq!(first.log.borrow().events.last(), Some(&Event::Join));
+            first.log.borrow_mut().diagnostic_attempts += 1;
             record(&first.log, Event::Diagnostic)
         }
     }
@@ -784,7 +786,20 @@ mod bound {
                 check(owner.advance())?;
             }
             assert!(!log.borrow().events.contains(&Event::Diagnostic));
+            assert_eq!(log.borrow().diagnostic_attempts, 0);
         }
+
+        // Even a software park invoked without any startup attempt cannot
+        // manufacture the original successful-start receipt.
+        let log = Log::default();
+        let mut owner = group(inv, &log)?;
+        check(owner.retain_until_power_loss())?;
+        while check(owner.advance())?.is_some() {}
+        assert_eq!(
+            owner.diagnose_parked(&receipt),
+            Err(DiagnosticError::NotParked)
+        );
+        assert_eq!(log.borrow().diagnostic_attempts, 0);
         Ok(())
     }
 
@@ -835,6 +850,7 @@ mod bound {
                 owner.diagnose_parked(&receipt),
                 Err(DiagnosticError::Consumed)
             );
+            assert_eq!(log.borrow().diagnostic_attempts, 1);
             assert_eq!(
                 owner.phase(),
                 Phase::GroupShutdown(GroupShutdown::HaltPoweredDma)
