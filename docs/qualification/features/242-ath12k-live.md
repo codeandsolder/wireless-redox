@@ -221,3 +221,30 @@ PPE, 7 SMPS, 12 WSI), with strict Clippy for the library and CE, WSI,
 and clock-integration targets. The earlier exact ARM64 stack receipt
 above remains scoped to its recorded revision; the serial gate checks
 the new combined revision.
+
+### Unified publication-scope reconciliation (2026-12-11)
+
+Recovered serial job 270 against main dd37da0c (broadcast TTLM and
+link removal published). At 15ed034c WSI joins the common
+`PublicationScope`/`ScopedCommit` owner rather than maintaining a second
+exclusive command guard. Only the exact checked WSI ticket can publish;
+CE commit records the receipt and the scope remains held until the
+original topology owner consumes it. Failed staging retains both
+reservations; unrelated publication and direct retirement remain blocked.
+Both original typed cancellation paths and all native witnesses survive.
+
+231 focused tests pass: 170 CE, 20 broadcast TTLM, 10 clock integration,
+8 dynamic link integration, 11 transport and 12 WSI. Strict focused
+Clippy passes. Actual ARM64 Linux 6.18.64 Kbuild passed using managed
+sccache; all 3335 stack frames satisfy the 2048-byte ceiling:
+
+| Object | Frames | Maximum bytes |
+|---|---:|---:|
+| ath12k_adapter_check.o | 1511 | 2000 |
+| wireless_ath12k.o | 1062 | 1856 |
+| wireless_mac80211.o | 461 | 1744 |
+| wireless_cfg80211.o | 232 | 1456 |
+| wireless_ieee80211.o | 69 | 544 |
+
+- wireless_ath12k.o: `dd7684036d4e28121d4e92fd6492d0f929a3c39009d7518afae1cd33111eedc3`
+- ath12k_adapter_check.o: `772e7a1341009f6bf0b4eb82b3ac02f7867fc790db6f4a5ecea339af85ab4470`
