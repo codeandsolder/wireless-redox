@@ -730,6 +730,12 @@ pub struct RetirementError {
     pub reservation: Reservation,
 }
 
+struct ValidatedRetirement {
+    command: Option<Command>,
+    key: Option<wmi_key::Ticket>,
+    vdev: Option<vdev::Validated>,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Retirement {
     Published,
@@ -3721,22 +3727,9 @@ impl Transport {
                 self.echo.validate(ticket).map_err(Error::Echo)?;
                 Ok(None)
             }
-            Purpose::TwtDialog(ticket) => {
-                let pending = self
-                    .twt_prepared
-                    .filter(|p| p.ticket == ticket)
-                    .ok_or(Error::InvalidReservation)?;
-                if publish {
-                    if self.twt_armed != Some(ticket) {
-                        return Err(Error::InvalidReservation);
-                    }
-                    self.check_twt_submission(
-                        &pending.submission,
-                        peers.ok_or(Error::PeerRegistryRequired)?,
-                    )?;
-                }
-                Ok(None)
-            }
+            Purpose::TwtDialog(ticket) => self
+                .validate_twt_dialog_reservation(ticket, peers, publish)
+                .map(|()| None),
             Purpose::TwtRadio(ticket) => {
                 if !self.twt_radio.reserved(ticket) {
                     return Err(Error::InvalidReservation);
@@ -3784,21 +3777,52 @@ impl Transport {
                 delete: true,
                 ..
             } if publish => Self::check_peer_drain(peers, ticket.target()).map(|()| None),
-            Purpose::Peer(ticket) => {
-                let peers = peers.ok_or(Error::PeerRegistryRequired)?;
-                if publish {
-                    if self.key_peer.is_some_and(|peer| peer.link == ticket.link()) {
-                        return Err(wmi_key::Error::Busy.into());
-                    }
-                    self.check_peer_vif(peers.target(ticket.link())?.vif)?;
-                    peers.validate_publication(ticket)?;
-                } else {
-                    peers.validate_unpublished(ticket)?;
-                }
-                Ok(None)
-            }
+            Purpose::Peer(ticket) => self
+                .validate_peer_reservation(ticket, peers, publish)
+                .map(|()| None),
             _ => Ok(None),
         }
+    }
+
+    fn validate_twt_dialog_reservation(
+        &self,
+        ticket: ControlTicket,
+        peers: Option<&peer::Registry<'_>>,
+        publish: bool,
+    ) -> Result<(), Error> {
+        let pending = self
+            .twt_prepared
+            .filter(|p| p.ticket == ticket)
+            .ok_or(Error::InvalidReservation)?;
+        if publish {
+            if self.twt_armed != Some(ticket) {
+                return Err(Error::InvalidReservation);
+            }
+            self.check_twt_submission(
+                &pending.submission,
+                peers.ok_or(Error::PeerRegistryRequired)?,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn validate_peer_reservation(
+        &self,
+        ticket: peer::Ticket,
+        peers: Option<&peer::Registry<'_>>,
+        publish: bool,
+    ) -> Result<(), Error> {
+        let peers = peers.ok_or(Error::PeerRegistryRequired)?;
+        if publish {
+            if self.key_peer.is_some_and(|peer| peer.link == ticket.link()) {
+                return Err(wmi_key::Error::Busy.into());
+            }
+            self.check_peer_vif(peers.target(ticket.link())?.vif)?;
+            peers.validate_publication(ticket)?;
+        } else {
+            peers.validate_unpublished(ticket)?;
+        }
+        Ok(())
     }
 
     /// Fault this boot on an exact published VDEV response timeout. Old or
@@ -4256,76 +4280,50 @@ impl Transport {
         }
     }
 
+    // Validate every original dependency and credit before changing any
+    // owner. Direct cancellation/publication returns the original token
+    // on failure, just as the batch CE validation path does.
+    fn validate_retirement(
+        &self,
+        reservation: &Reservation,
+        retirement: Retirement,
+        peers: Option<&peer::Registry<'_>>,
+    ) -> Result<ValidatedRetirement, Error> {
+        if reservation.boot != self.boot {
+            return Err(Error::WrongBoot);
+        }
+        let publish = retirement == Retirement::Published;
+        let command = self.retirement_command(reservation, retirement)?;
+        let key = self.validate_dependencies(reservation, peers, publish)?;
+        let vdev = if let Purpose::Vdev { ticket, .. } = reservation.purpose {
+            Some(self.vdevs.validate(ticket, publish)?)
+        } else {
+            None
+        };
+        let state = self.state(reservation.header.endpoint);
+        if state.binding.is_none() || reservation.credits > state.reserved {
+            return Err(Error::InvalidReservation);
+        }
+        Ok(ValidatedRetirement { command, key, vdev })
+    }
+
     fn retire(
         &mut self,
         reservation: Reservation,
         retirement: Retirement,
         peers: Option<&mut peer::Registry<'_>>,
     ) -> Result<Option<wmi_key::Receipt>, RetirementError> {
-        if reservation.boot != self.boot {
-            return Err(RetirementError {
-                reason: Error::WrongBoot,
-                reservation,
-            });
-        }
-        let command = self.retirement_command(&reservation, retirement);
-        let command = match command {
-            Ok(command) => command,
-            Err(reason) => {
-                return Err(RetirementError {
-                    reason,
-                    reservation,
-                });
-            }
-        };
-        let key = match self.validate_dependencies(
-            &reservation,
-            peers.as_deref(),
-            retirement == Retirement::Published,
-        ) {
-            Ok(key) => key,
-            Err(reason) => {
-                return Err(RetirementError {
-                    reason,
-                    reservation,
-                });
-            }
-        };
-        let vdev = match reservation.purpose {
-            Purpose::Vdev { ticket, .. } => match self
-                .vdevs
-                .validate(ticket, retirement == Retirement::Published)
-            {
-                Ok(validated) => Some(validated),
-                Err(error) => {
+        let ValidatedRetirement { command, key, vdev } =
+            match self.validate_retirement(&reservation, retirement, peers.as_deref()) {
+                Ok(validated) => validated,
+                Err(reason) => {
                     return Err(RetirementError {
-                        reason: error.into(),
+                        reason,
                         reservation,
                     });
                 }
-            },
-            Purpose::Service
-            | Purpose::Echo(_)
-            | Purpose::Startup(_)
-            | Purpose::Monitor(_)
-            | Purpose::Scan(_)
-            | Purpose::Key(_)
-            | Purpose::Management(_)
-            | Purpose::Peer(_)
-            | Purpose::PeerLinkPriority(_)
-            | Purpose::UlOfdma(_)
-            | Purpose::TwtRadio(_)
-            | Purpose::TwtDialog(_)
-            | Purpose::SpatialReuse { .. }
-            | Purpose::Smps(_) => None,
-        };
+            };
         let state = self.state_mut(reservation.header.endpoint);
-        if state.binding.is_none() || reservation.credits > state.reserved {
-            return Err(RetirementError {
-                reason: Error::InvalidReservation,
-                reservation,
-            });
-        }
         state.reserved -= reservation.credits;
         if retirement == Retirement::Cancelled {
             state.available += reservation.credits;
