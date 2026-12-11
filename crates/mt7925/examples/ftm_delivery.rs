@@ -14,6 +14,8 @@ use wireless_mt7925::{ftm::TimingReport, mac_rx};
 
 #[path = "support/ftm_clock_bridge.rs"]
 mod clock_bridge;
+#[path = "support/ftm_gate_trace.rs"]
+mod gate_trace;
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -601,7 +603,11 @@ fn analyze(path: &Path, peers: Peers) -> Result<()> {
 }
 
 fn main() -> Result<()> {
-    let mut args = env::args_os().skip(1);
+    let mut args = env::args_os().skip(1).peekable();
+    let require_gates = args.peek().is_some_and(|arg| arg == "--clock-safe-gates");
+    if require_gates {
+        args.next();
+    }
     let peers = Peers {
         responder: address(
             args.next()
@@ -627,6 +633,9 @@ fn main() -> Result<()> {
     )?;
     for path in paths {
         analyze(&path, peers).map_err(|e| format!("{}: {e}", path.display()))?;
+        if require_gates {
+            gate_trace::analyze(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
     }
     Ok(())
 }
