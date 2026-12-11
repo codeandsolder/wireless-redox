@@ -514,3 +514,48 @@ route, to retire peers or to infer hardware absence or DMA quiescence.
 Retain the explicit original-ticket fence and separate AP countdown
 producer fence. Do not send experimental commands to an unqualified
 radio.
+
+## 2026-12-11 recovery after SMPS and exact publication scope
+
+Serial job 255 failed on the #256 SMPS merge. Recovered via the campaign
+as wr-linkrem-recover-20261211-0250 on published main 52d2ebab.
+The resolved merge a7061d34 retains both SMPS and link publication
+records, exact peer-dependency checks, both prevalidated commits, and
+all probe anchors. The shared radio initializer takes boot identity
+from its original WMI plan rather than a fixed fixture boot.
+
+186fed36 makes a link publication scope authorize exactly its own
+singleton CE reservation; neither order of a mixed batch nor an
+unrelated singleton is permitted. Direct generic publication during
+the scope and cancellation of the armed reservation are rejected.
+SMPS and link scopes cannot nest in either direction. The redundant
+has_frames flag is removed: exact armed identity and the existing
+commit record provide the singleton invariant. The focused real CE
+owner regression passed (link_publication_scope_rejects_unrelated_
+singletons_and_armed_retirement); it checks retained reservations and
+credits, original-ticket cancellation outside the scope, and eventual
+successful original publication. Full integration and exact native
+qualification are tracked separately.
+
+### Additional #417 task routing evidence
+
+The four pinned firmware images select mode 9 on the normal boot path
+before WLAN/HIF/WMI service startup. Replay of the ordered native QMI
+service records assigns CE3 H2T selector 1 and CE2 T2H selector 0 in
+all four classifiers. In stock PD2 the selector indexes the 44-byte
+task records through d033ec6c. d032db20 loads the task notification
+object into pipe +0x34; d032db28 maps the physical pipe and d032db40
+stores the notification bit mask at +0x38. The original 12-word
+mapping table at d04a33c8 maps CE3 to bit 12 and CE2 to bit 3.
+Primary WMI classification uses pipe flags 0x20 H2T / 0x10 T2H;
+the task-1 initialization at d0340980 and d0340a68..d0340aa4 selects
+the 0x20 flags and registers each event with the callback returned by
+HIF table +4. Mode 9 installs d032e9d0 there, which returns d032e89c.
+That callback, WMI receive and WMI event sender read the same context
+getter d0346298 (TLS object +8), and the applicable callback path
+invokes CE service d000ea54. The TLS slot argument provenance and
+actual callback path remain open. The earlier three hooks are not
+yet proven inert. These stock-PD2 findings are instruction-byte
+verified by the existing four-image replay on Acer; they establish
+the intended configured task routing, not physical ingress drainage.
+The fence contract above remains unchanged.
