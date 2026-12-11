@@ -2341,3 +2341,23 @@ production provider ed38d918 already includes 10636 linked built-in
 exports and the complete 21-export PPE direct-switch surface, in
 addition to the no-bounce DMA API; existing sealed provider receipt
 remains the appropriate normal ABI for the current production owner.
+
+### Final typed MLO command ownership successor (09:42 CET)
+
+Exact cda9f06a3aaf322327158372976925e7164ea1e1 retained fourth ABI
+powered-idle build passes the same complete single-admission gate:
+3380/3380 frames <=2048 B, module max2032/driver max1952, 61 original
+module records, 10189 linked exports, 335 driver imports (165 GPL-only),
+all original ABI and admission hashes unchanged. All development
+contract cases pass. #354's exact-source focused log confirms 193/193
+hosted tests, with only two test-function length lint findings.
+
+- Module SHA256 57f792424d539a50b37b3f626669cd809e6af75bb6907016f05ce82494f14f5a
+- Linked note SHA256 ca1310e85e0b6c61b63d1df83d06f5ad0930441de225f3fc90b0ab2afd041222
+- Artifact and receipts: admissions/wave7-development-mlo-ownership-20261211-0936.
+
+Handoff #354 comment 7614992592, #404 comment 7614993440. Earlier
+8bdbc0c9 binary removed; receipt retained. If the remaining Clippy fix
+is test-only, do not rebuild this qualified exact native source solely
+for a new test commit. Original retained FIT and parked hardware epoch
+untouched. Actual powered REO/idle outcome remains physical work.
