@@ -35,6 +35,7 @@ pub mod mac_txs;
 pub mod management_rx;
 pub mod management_tx;
 pub mod mcu;
+pub mod mcu_rx;
 pub mod mmio;
 pub mod offchannel;
 pub mod pci;

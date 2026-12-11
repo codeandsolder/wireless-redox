@@ -67,6 +67,28 @@ pub trait Control {
             &mut dma::Controller,
         ) -> Result<R, Error<Self::BusError>>,
     ) -> Result<R, Error<Self::BusError>>;
+
+    /// Bracket a runtime hardware observation with the latched recovery
+    /// status inside the same serialized register transaction. A completed
+    /// firmware recovery may already have cleared its internal state words.
+    /// Do not consume the interrupt: the IRQ owner must close the epoch.
+    ///
+    /// # Errors
+    /// Closed or non-running epoch, recovery indication, or observation failure.
+    fn observe_runtime<R>(
+        &mut self,
+        observe: impl FnOnce(&mut Registers<Self::Bus>) -> Result<R, Error<Self::BusError>>,
+    ) -> Result<R, Error<Self::BusError>> {
+        self.transaction(|registers, dma| {
+            if dma.state() != dma::State::Running {
+                return Err(Error::DmaState(dma.state()));
+            }
+            check_recovery(registers)?;
+            let result = observe(registers);
+            check_recovery(registers)?;
+            result
+        })
+    }
 }
 
 /// Admission state of the device boot owner.
@@ -130,6 +152,8 @@ pub enum Error<E> {
     SessionNotIdle,
     /// WFDMA has not reached the required running state.
     DmaState(dma::State),
+    /// Failure while reading the latched DMA recovery status.
+    Dma(dma::Error<E>),
     /// Checked register access or remap failed.
     Register(mmio::Error<E>),
     /// A register returned the all-ones unavailable value.
@@ -144,6 +168,13 @@ pub enum Error<E> {
     InvalidStation,
     /// The absolute deadline cannot be represented.
     ClockOverflow,
+}
+
+fn check_recovery<B: mmio::Io>(registers: &mut Registers<B>) -> Result<(), Error<B::Error>> {
+    if let Some(status) = dma::recovery_notification(registers).map_err(Error::Dma)? {
+        return Err(Error::Dma(dma::Error::FirmwareRecovery(status)));
+    }
+    Ok(())
 }
 
 /// Failure while bringing the firmware from ROM to ready state.
@@ -216,8 +247,8 @@ impl Boot {
         Ok(())
     }
 
-    /// Program the twelve fixed legacy rate entries consumed by Connac3
-    /// descriptors. These are the reference `MT792x` indices 14 through 25.
+    /// Program the fixed legacy and HE management-rate entries consumed
+    /// by Connac3 descriptors, using the native rate table inventory.
     /// No TX producer may run until the table has been initialized.
     /// # Errors
     /// Wrong epoch, firmware not ready, or checked register access failed.
@@ -236,14 +267,10 @@ impl Boot {
             const CONTROL: Address = Address::Physical(0x820d_43b0);
             const DATA0: Address = Address::Physical(0x820d_43b8);
             const DATA1: Address = Address::Physical(0x820d_43bc);
-            // MT_TX_RATE_MODE=bits 9:6, MT_TX_RATE_IDX=bits 5:0.
-            // CCK mode zero; OFDM mode one.
-            for (index, rate) in (u32::from(crate::legacy::FIRST_SLOT)..).zip(crate::legacy::RATES)
-            {
-                regs.write(DATA0, rate.fixed_word())
-                    .map_err(Error::Register)?;
+            for (index, word) in crate::legacy::fixed_table() {
+                regs.write(DATA0, word).map_err(Error::Register)?;
                 regs.write(DATA1, 1 << 6).map_err(Error::Register)?;
-                regs.write(CONTROL, (1 << 31) | (1 << 16) | index)
+                regs.write(CONTROL, (1 << 31) | (1 << 16) | u32::from(index))
                     .map_err(Error::Register)?;
             }
             // Flush posted writes through the same mapped register window.

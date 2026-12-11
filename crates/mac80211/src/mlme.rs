@@ -182,6 +182,8 @@ pub enum Cause {
     Timeout,
     /// Driver operation failed or returned contradictory evidence.
     Driver,
+    /// Original RF authorization expired or was withdrawn.
+    Regulatory,
     /// Local roam/reassociation to another exact target.
     Roam,
     /// Administrative interface shutdown.
@@ -271,6 +273,31 @@ pub enum Work {
     /// Drain deadline expired. Perform actual hardware/producer recovery.
     /// Still requires the original exact drain completion afterward.
     Recover(Ticket),
+}
+
+impl Work {
+    /// Original connection whose work has yet to execute.
+    #[must_use = "retain the original connection identity"]
+    pub const fn connection(&self) -> Option<ConnectionId> {
+        match self {
+            Self::None => None,
+            Self::Prepare(ticket)
+            | Self::SendAuthentication(ticket)
+            | Self::ExternalAuthentication(ticket, _)
+            | Self::SplitAuthentication(ticket, _)
+            | Self::ExternalFrame(ticket)
+            | Self::SendExternalAuthentication(ticket, _)
+            | Self::RetrySplitAuthentication(ticket, _, _)
+            | Self::MarkAuthenticated(ticket)
+            | Self::PrepareAssociation(ticket)
+            | Self::SendAssociation(ticket, _)
+            | Self::FirmwareConnect(ticket)
+            | Self::InstallAssociation(ticket, _)
+            | Self::SetPort(ticket, _)
+            | Self::Drain(ticket, _)
+            | Self::Recover(ticket) => Some(ticket.connection()),
+        }
+    }
 }
 
 /// Userspace-facing lifecycle notifications; original received frames and
@@ -607,6 +634,32 @@ impl Station {
         }
     }
 
+    /// Whether an original live notification still belongs to this exact
+    /// connection and phase. A delayed notice must not resurrect a peer
+    /// after a concurrent timeout, disconnect or replacement.
+    #[must_use = "qualify the original notification before publication"]
+    pub fn accepts_notice(&self, notice: Notice) -> bool {
+        match notice {
+            Notice::Authenticated(id) => matches!(self.phase(id), Ok(Phase::Authenticated(..))),
+            Notice::Comeback(id, _) => matches!(self.phase(id), Ok(Phase::Comeback(..))),
+            Notice::Associated(id, accepted) | Notice::Roamed(_, id, accepted) => {
+                matches!(self.phase(id), Ok(Phase::Connected(current, _)) if current == accepted)
+            }
+            Notice::Port(id, open) => {
+                matches!(
+                    self.phase(id),
+                    Ok(Phase::Connected(_, Port::Open)) if open
+                ) || matches!(
+                    self.phase(id),
+                    Ok(Phase::Connected(_, Port::Closed)) if !open
+                )
+            }
+            // Terminal notices are qualified by the original retired
+            // connection receipt, never by the replacement live state.
+            Notice::Disconnected(..) => false,
+        }
+    }
+
     /// Resolve a live management TX ticket without relying on the timer
     /// alone (a comeback/externally waiting timer is not a TX operation).
     /// The physical native owner supplies independent TX status evidence.
@@ -658,6 +711,100 @@ impl Station {
         }
         state.rollback(transmission)?;
         self.set(id, Phase::Split(state))
+    }
+
+    /// Revalidate exact driver work before physical execution. A timer
+    /// ticket alone does not distinguish an expired transmission from a
+    /// currently pending firmware or host-state transition.
+    ///
+    /// # Errors
+    /// Foreign, superseded or non-driver ticket.
+    pub fn driver_work(&self, ticket: Ticket) -> Result<Work, Error> {
+        match self.phase(ticket.connection())? {
+            Phase::Preparing(expected, _) if expected == ticket => Ok(Work::Prepare(ticket)),
+            Phase::Marking(expected, _) | Phase::SplitMarking(expected, _)
+                if expected == ticket =>
+            {
+                Ok(Work::MarkAuthenticated(ticket))
+            }
+            Phase::AssociationPreparing(expected, _) if expected == ticket => {
+                Ok(Work::PrepareAssociation(ticket))
+            }
+            Phase::Firmware(expected, _) if expected == ticket => Ok(Work::FirmwareConnect(ticket)),
+            Phase::Installing(expected, _, association) if expected == ticket => {
+                Ok(Work::InstallAssociation(ticket, association))
+            }
+            Phase::Connected(_, Port::Opening(expected, _) | Port::Revoking(expected, _))
+                if expected == ticket =>
+            {
+                Ok(Work::SetPort(ticket, true))
+            }
+            Phase::Connected(_, Port::Closing(expected, _)) if expected == ticket => {
+                Ok(Work::SetPort(ticket, false))
+            }
+            Phase::Draining(expected, Some(_), retirement) if expected == ticket => {
+                Ok(Work::Drain(ticket, retirement))
+            }
+            Phase::Draining(expected, None, _) if expected == ticket => Ok(Work::Recover(ticket)),
+            _ => Err(Error::Stale),
+        }
+    }
+
+    /// Inspect the exact retained retirement, including an expired drain
+    /// that now requires recovery. Expiry never changes the original
+    /// reason, notification policy or physical ownership.
+    ///
+    /// # Errors
+    /// Foreign or superseded ticket, or no current drain.
+    pub fn retirement(&self, ticket: Ticket) -> Result<Retirement, Error> {
+        match self.phase(ticket.connection())? {
+            Phase::Draining(expected, _, retirement) if expected == ticket => Ok(retirement),
+            _ => Err(Error::Stale),
+        }
+    }
+
+    /// Select the next work from the original unexecuted effect slot
+    /// and retained administrative drain. An administrative close
+    /// supersedes work-only effects for the same connection, but never
+    /// a userspace notice or another connection's effect.
+    ///
+    /// The caller owns the actual in-flight work separately and must
+    /// join every producer during retirement. The administrative receipt
+    /// remains with the caller until that exact drain has joined.
+    ///
+    /// # Errors
+    /// Malformed, stale or foreign administrative receipt or pending work.
+    #[inline(never)]
+    pub fn take_effect(
+        &self,
+        pending: &mut Option<Effect>,
+        administrative: Option<&Effect>,
+    ) -> Result<Option<Effect>, Error> {
+        let Some(admin) = administrative else {
+            return Ok(pending.take());
+        };
+        let ticket = match &admin.work {
+            Work::Drain(ticket, _) | Work::Recover(ticket) if admin.notice.is_none() => *ticket,
+            _ => return Err(Error::Phase),
+        };
+        self.retirement(ticket)?;
+        if let Some(effect) = pending.as_ref() {
+            if effect.notice.is_some() {
+                return Ok(pending.take());
+            }
+            if effect
+                .work
+                .connection()
+                .is_some_and(|id| id != ticket.connection())
+            {
+                return Err(Error::Stale);
+            }
+        }
+        // Recompute only the phase of the original retained ticket.
+        // Expiration can turn Drain into Recover, never a new receipt.
+        let work = self.driver_work(ticket)?;
+        *pending = None;
+        Ok(Some(Effect::work(work)))
     }
 
     /// Current operation's deadline. A timer must retain this ticket and
@@ -1225,13 +1372,22 @@ impl Station {
         let addresses = frame.header.addresses;
         let subtype = frame.header.control.subtype();
         let disconnect = matches!(subtype, 10 | 12);
+        // Management reception is not restricted to the primary link.
+        // Auth/assoc exchanges are; admitted action and beacon frames
+        // belong to any actually associated link. Group disconnect and
+        // beacon traffic must use the broadcast address.
+        let connected_management = matches!(subtype, 8 | 13);
+        let group = disconnect || connected_management;
+        if disconnect && frame.header.group() && addresses.receiver != [255; 6] {
+            return Err(Error::Stale);
+        }
         if !live.request.target.matches(
             source.id,
             source.lifetime,
             addresses.receiver,
             addresses.transmitter,
             addresses.bssid.ok_or(Error::Stale)?,
-            disconnect,
+            group,
         ) {
             return Err(Error::Stale);
         }
@@ -1271,6 +1427,14 @@ impl Station {
                 return Ok(Effect::NONE);
             }
             return self.retire(id, Cause::Peer(kind, wire::reason(frame.body)?), false, now);
+        }
+        if connected_management && let Phase::Connected(assoc, _) = live.phase {
+            if assoc.links & (1 << source.id) == 0 {
+                return Err(Error::Stale);
+            }
+            // The original admitted frame continues to the real action
+            // or beacon owner; it is not an authentication transition.
+            return Ok(Effect::NONE);
         }
         if source.id != live.request.target.primary() {
             return Err(Error::Stale);
@@ -1343,6 +1507,26 @@ impl Station {
         }
         let association = topology::association(response, &self.live(id)?.request.target, scratch)?;
         self.install(id, association, now)
+    }
+
+    /// Data admission that an exact pending port acknowledgment may publish.
+    ///
+    /// A concurrent revocation keeps the data gate closed even while the
+    /// original outstanding open command still has to be joined.
+    /// # Errors
+    /// Foreign or superseded port ticket.
+    pub fn pending_port_admission(&self, ticket: Ticket) -> Result<Admission, Error> {
+        match self.phase(ticket.connection())? {
+            Phase::Connected(_, Port::Opening(expected, _)) if expected == ticket => {
+                Ok(Admission::Data)
+            }
+            Phase::Connected(_, Port::Revoking(expected, _) | Port::Closing(expected, _))
+                if expected == ticket =>
+            {
+                Ok(Admission::ControlPort)
+            }
+            _ => Err(Error::Stale),
+        }
     }
 
     fn install(&mut self, id: ConnectionId, assoc: Association, now: u64) -> Result<Effect, Error> {
@@ -1578,6 +1762,28 @@ impl Station {
         self.live(id)?;
         self.cancel_replacement(Cause::Local(kind, reason));
         self.retire(id, Cause::Local(kind, reason), transmit, now)
+    }
+
+    /// Retire the exact connection when its RF authorization ceases.
+    ///
+    /// Do not issue a terminal RF packet. An existing drain retains its
+    /// original ticket, deadline, cause and notification identity, but
+    /// loses permission to publish a terminal packet. Previously exposed
+    /// packets still require their original physical retirement.
+    /// # Errors
+    /// Stale connection or exhausted identity.
+    pub fn rf_lost(&mut self, id: ConnectionId, now: u64) -> Result<Effect, Error> {
+        let phase = self.phase(id)?;
+        self.cancel_replacement(Cause::Regulatory);
+        if let Phase::Draining(ticket, deadline, mut retirement) = phase {
+            if !retirement.transmit {
+                return Ok(Effect::NONE);
+            }
+            retirement.transmit = false;
+            self.set(id, Phase::Draining(ticket, deadline, retirement))?;
+            return Ok(Effect::work(self.driver_work(ticket)?));
+        }
+        self.retire(id, Cause::Regulatory, false, now)
     }
 
     /// Administrative shutdown; a new up waits for the old drain.

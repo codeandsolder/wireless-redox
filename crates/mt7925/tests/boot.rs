@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
+#[path = "support/mcu_rx.rs"]
+mod mcu_rx;
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
@@ -12,7 +14,7 @@ use wireless_mt7925::{
     mmio::{Address, Io, Registers},
     pci::{RINGS, RingMemory},
     session::{Epoch, Event, Session},
-    transport::{Link, Publication, Received, SessionTransport},
+    transport::{Link, Observation, Publication, Received, SessionTransport},
 };
 
 const DEVICE: NonZeroU64 = NonZeroU64::MIN;
@@ -186,7 +188,7 @@ impl Control for Port {
 
 #[derive(Debug)]
 struct MockLink {
-    epoch: Epoch,
+    ingress: mcu_rx::Fixture,
     misc: Rc<Cell<u32>>,
     last: Option<(u8, u8, u8)>,
     commands: Vec<u8>,
@@ -202,7 +204,7 @@ struct MockLink {
 impl MockLink {
     const fn new(epoch: Epoch, misc: Rc<Cell<u32>>) -> Self {
         Self {
-            epoch,
+            ingress: mcu_rx::Fixture::new(epoch),
             misc,
             last: None,
             commands: Vec::new(),
@@ -283,12 +285,15 @@ impl Link for MockLink {
         scratch[37] = seq;
         scratch[40] = status;
         Ok(Some(Received {
-            epoch: self.epoch,
+            origin: self
+                .ingress
+                .stamp(wireless_mt7925::pci::RingKind::RxMcu, self.clock)
+                .map_err(|_| 1_u8)?,
             len: if matches!(id, 7 | 0x10) { 41 } else { 44 },
         }))
     }
 
-    fn event(&mut self, _: Event<'_>) -> Result<(), u8> {
+    fn event(&mut self, _: Observation<'_>) -> Result<(), u8> {
         Err(1)
     }
 
@@ -399,9 +404,9 @@ fn complete_boot_and_runtime_ownership() -> Result<(), String> {
         .copied()
         .filter(|(addr, _)| matches!(*addr, 0x3_43b0 | 0x3_43b8 | 0x3_43bc))
         .collect();
-    let expected: Vec<_> = [0, 1, 2, 3, 75, 79, 74, 78, 73, 77, 72, 76]
+    let expected: Vec<_> = [0, 1, 2, 3, 75, 79, 74, 78, 73, 77, 72, 76, 512]
         .into_iter()
-        .zip(14..26)
+        .zip(14..27)
         .flat_map(|(rate, index)| {
             [
                 (0x3_43b8, rate),
@@ -580,6 +585,7 @@ struct ConfigExchange {
 
 #[derive(Debug)]
 struct ConfigLink {
+    ingress: mcu_rx::Fixture,
     exchanges: std::collections::VecDeque<ConfigExchange>,
     next: Option<(u8, ConfigExchange)>,
 }
@@ -616,11 +622,18 @@ impl Link for ConfigLink {
         scratch[..44].fill(0);
         scratch[36] = exchange.event;
         scratch[37] = seq;
+        scratch[38] = 2;
         scratch[44..len].copy_from_slice(&exchange.response);
-        Ok(Some(Received { epoch: EPOCH, len }))
+        Ok(Some(Received {
+            origin: self
+                .ingress
+                .stamp(wireless_mt7925::pci::RingKind::RxMcu, 0)
+                .map_err(|_| 1_u8)?,
+            len,
+        }))
     }
 
-    fn event(&mut self, _: Event<'_>) -> Result<(), u8> {
+    fn event(&mut self, _: Observation<'_>) -> Result<(), u8> {
         Err(1)
     }
     fn flush_firmware(&mut self, _: u64) -> Result<(), u8> {
@@ -693,6 +706,7 @@ fn runtime_configuration_is_epoch_bound_and_checks_result() -> Result<(), String
         board[16] = 1;
         board[49] = 1;
         let mut link = ConfigLink {
+            ingress: mcu_rx::Fixture::default(),
             exchanges: [
                 ConfigExchange {
                     command: 0x0e,
@@ -825,3 +839,68 @@ fn station_counter_clear_is_epoch_bound_and_bounded() -> Result<(), String> {
 
 #[path = "support/regulatory.rs"]
 mod regulatory_tests;
+
+#[test]
+fn runtime_observation_rejects_latched_recovery_without_acknowledgement() -> Result<(), String> {
+    const STATUS: Address = Address::Bar(0xd_41f0);
+    for bit in 1..=5 {
+        let mut port = Port::new(Mock::new());
+        port.start_dma()?;
+        // Simulate firmware recovery beginning before the host observation.
+        port.transaction(|regs, _| regs.write(STATUS, 1 << bit).map_err(Error::Register))
+            .map_err(|error| format!("{error:?}"))?;
+        assert_eq!(
+            port.observe_runtime(|_| -> Result<(), Error<u8>> {
+                panic!("an invalidated epoch must not begin an observation")
+            }),
+            Err(Error::Dma(dma::Error::FirmwareRecovery(1 << bit)))
+        );
+        let value = port.transaction(|regs, _| regs.read(STATUS).map_err(Error::Register));
+        assert_eq!(value, Ok(1 << bit));
+    }
+    let mut port = Port::new(Mock::new());
+    port.start_dma()?;
+    // The IRQ lock prevents the handler from acknowledging a recovery
+    // notification raised while the firmware state is being sampled.
+    assert_eq!(
+        port.observe_runtime(|regs| {
+            regs.write(STATUS, 0x20).map_err(Error::Register)?;
+            Ok(42)
+        }),
+        Err(Error::Dma(dma::Error::FirmwareRecovery(0x20)))
+    );
+    assert_eq!(
+        port.transaction(|regs, _| regs.read(STATUS).map_err(Error::Register)),
+        Ok(0x20)
+    );
+    Ok(())
+}
+
+#[test]
+fn runtime_observation_preserves_normal_wake_and_rejects_unavailable_status() -> Result<(), String>
+{
+    const STATUS: Address = Address::Bar(0xd_41f0);
+    let mut port = Port::new(Mock::new());
+    assert_eq!(
+        port.observe_runtime(|_| Ok(42)),
+        Err(Error::DmaState(dma::State::Unknown))
+    );
+    port.start_dma()?;
+    port.transaction(|regs, _| regs.write(STATUS, 1).map_err(Error::Register))
+        .map_err(|error| format!("{error:?}"))?;
+    assert_eq!(port.observe_runtime(|_| Ok(42)), Ok(42));
+    assert_eq!(
+        port.observe_runtime(|_| Err::<(), _>(Error::Unavailable)),
+        Err(Error::Unavailable)
+    );
+    assert_eq!(
+        port.observe_runtime(|regs| {
+            regs.write(STATUS, u32::MAX).map_err(Error::Register)?;
+            Ok(42)
+        }),
+        Err(Error::Dma(dma::Error::Unavailable))
+    );
+    port.state.borrow_mut().closed = true;
+    assert_eq!(port.observe_runtime(|_| Ok(42)), Err(Error::Closed));
+    Ok(())
+}

@@ -1,0 +1,384 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#[path = "support/recovery_guard.rs"]
+mod recovery_guard;
+
+use core::num::NonZeroU64;
+use wireless_mt7925::{
+    board_policy::Digests,
+    session::Epoch,
+    station::retirement::{Layout, Observation, PeerCleanup},
+    status::Station,
+};
+
+const EPOCH: Epoch = Epoch {
+    device: NonZeroU64::MIN,
+    generation: NonZeroU64::MIN,
+};
+
+#[test]
+fn exact_peer_removal_and_all_access_categories() -> Result<(), ()> {
+    let layout = Layout::qualify(Digests::WYSE).ok_or(())?;
+    // The captured post-disconnect station slots 1 and 2 contained
+    // 0x00ff0000 at +0x18 and 0xffff0000 at +0xdc. Use the actual
+    // 20-record geometry to test every physical index, including the
+    // last. All-ones PLE masks represent valid empty queues.
+    for wlan in 0..20 {
+        let station = Station {
+            epoch: EPOCH,
+            wlan,
+            incarnation: NonZeroU64::MIN,
+        };
+        let base = 0x0223_3e98 + u32::from(wlan) * 256;
+        let active = base + 0x18;
+        let mld = base + 0xdc;
+        let registers = [
+            (0x0221_bf4c, 3),
+            (0x0221_bf50, 0xe002_a836),
+            (0x0221_9938, 0xe009_9612),
+            (0x0221_99c0, 0xe009_9764),
+            (active, 0x00ff_0000),
+            (mld, 0xffff_0000),
+            (0x820c_0600, u32::MAX),
+            (0x820c_0700, u32::MAX),
+            (0x820c_0800, u32::MAX),
+            (0x820c_0900, u32::MAX),
+        ];
+        let observe = |modified: Option<(u32, u32)>| {
+            layout.observe(station, |address| {
+                if let Some((changed, value)) = modified
+                    && address == changed
+                {
+                    return Ok(value);
+                }
+                registers
+                    .iter()
+                    .find(|r| r.0 == address)
+                    .map(|r| r.1)
+                    .or_else(|| recovery_guard::read(address))
+                    .ok_or(())
+            })
+        };
+        assert_eq!(observe(None)?, Observation::Clean);
+        for address in [0x820c_0600, 0x820c_0700, 0x820c_0800, 0x820c_0900] {
+            assert_eq!(
+                observe(Some((address, !(1 << wlan))))?,
+                Observation::Pending
+            );
+            assert_eq!(observe(Some((address, 1 << wlan)))?, Observation::Clean);
+        }
+        assert_eq!(observe(Some((active, 0x00ff_0001)))?, Observation::Pending);
+        assert_eq!(
+            observe(Some((active, u32::from(wlan) << 16)))?,
+            Observation::Pending
+        );
+        assert_eq!(observe(Some((mld, 0)))?, Observation::Pending);
+        assert_eq!(observe(Some((mld, u32::MAX)))?, Observation::Unavailable);
+        assert_eq!(observe(Some((active, u32::MAX)))?, Observation::Unavailable);
+        assert_eq!(
+            observe(Some((0x0221_bf50, 0)))?,
+            Observation::LayoutMismatch
+        );
+        assert_eq!(
+            observe(Some((0x0221_99c0, u32::MAX)))?,
+            Observation::Unavailable
+        );
+    }
+    assert_eq!(
+        layout.observe(
+            Station {
+                epoch: EPOCH,
+                wlan: 20,
+                incarnation: NonZeroU64::MIN
+            },
+            |_| Err::<u32, _>(())
+        ),
+        Ok(Observation::InvalidStation)
+    );
+    let mut foreign = Digests::WYSE;
+    foreign.ram[0] ^= 1;
+    assert_eq!(Layout::qualify(foreign), None);
+    Ok(())
+}
+
+#[test]
+fn changing_station_state_or_layout_is_not_clean() -> Result<(), ()> {
+    let layout = Layout::qualify(Digests::WYSE).ok_or(())?;
+    let station = Station {
+        epoch: EPOCH,
+        wlan: 1,
+        incarnation: NonZeroU64::MIN,
+    };
+    // Change the second observation of one guarded register. An idle
+    // queue mask cannot hide a new station or an unavailable device.
+    for (changed, second, expected) in [
+        (0x0223_3fb0, 0x0001_0001, Observation::Pending),
+        (0x0223_4074, 0, Observation::Pending),
+        (0x0221_bf50, 0, Observation::LayoutMismatch),
+        (0x0221_bf4c, u32::MAX, Observation::Unavailable),
+        (0x0221_bfc0, 0, Observation::LayoutMismatch),
+        (0x0223_009c, 1, Observation::Recovery),
+        (0x0223_009c, 0x100, Observation::Recovery),
+        (0x0223_00c8, 3, Observation::Recovery),
+    ] {
+        let mut seen = 0;
+        let result = layout.observe(station, |addr| {
+            if addr == changed {
+                seen += 1;
+                if seen == 2 {
+                    return Ok(second);
+                }
+            }
+            match addr {
+                0x0221_bf4c => Ok(3),
+                0x0221_bf50 => Ok(0xe002_a836),
+                0x0221_9938 => Ok(0xe009_9612),
+                0x0221_99c0 => Ok(0xe009_9764),
+                0x0223_3fb0 => Ok(0x00ff_0000),
+                0x0223_4074 => Ok(0xffff_0000),
+                0x820c_0600 | 0x820c_0700 | 0x820c_0800 | 0x820c_0900 => Ok(u32::MAX),
+                _ => recovery_guard::read(addr).ok_or(()),
+            }
+        })?;
+        assert_eq!(seen, 2);
+        assert_eq!(result, expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn captured_mlo_traffic_and_retired_registers() -> Result<(), ()> {
+    let layout = Layout::qualify(Digests::WYSE).ok_or(())?;
+    // Literal observations from the 2026-12-10 physical stock trace:
+    // timestamps 61847585902015 (traffic) and 61843028954631 (retired).
+    // Both MLD members have live station state during traffic; only
+    // WCID 1 has a queued access-category packet at this observation.
+    for (state, expected) in [
+        (
+            [0x0001_0201, 0, 0x0002_0201, 0, 0xffff_fffd],
+            Observation::Pending,
+        ),
+        (
+            [0x00ff_0000, 0xffff_0000, 0x00ff_0000, 0xffff_0000, u32::MAX],
+            Observation::Clean,
+        ),
+    ] {
+        for wlan in [1, 2] {
+            let station = Station {
+                epoch: EPOCH,
+                wlan,
+                incarnation: NonZeroU64::MIN,
+            };
+            assert_eq!(
+                layout.observe(station, |address| match address {
+                    0x0221_bf4c => Ok(3),
+                    0x0221_bf50 => Ok(0xe002_a836),
+                    0x0221_9938 => Ok(0xe009_9612),
+                    0x0221_99c0 => Ok(0xe009_9764),
+                    0x0223_3fb0 => Ok(state[0]),
+                    0x0223_4074 => Ok(state[1]),
+                    0x0223_40b0 => Ok(state[2]),
+                    0x0223_4174 => Ok(state[3]),
+                    0x820c_0700 => Ok(state[4]),
+                    0x820c_0600 | 0x820c_0800 | 0x820c_0900 => Ok(u32::MAX),
+                    _ => recovery_guard::read(address).ok_or(()),
+                })?,
+                expected
+            );
+        }
+    }
+    Ok(())
+}
+
+mod bss {
+    use super::*;
+    use wireless_mt7925::station::retirement::BssObservation;
+
+    // Columns are original stock samples: connected, disconnected,
+    // interface down. Both links and their exact group were observed.
+    fn fixture() -> Result<Vec<(u32, [u32; 3])>, ()> {
+        include_str!("fixtures/bss-retirement-wyse.txt")
+            .lines()
+            .map(|line| {
+                let mut words = line.split_whitespace();
+                let mut word = || u32::from_str_radix(words.next().ok_or(())?, 16).map_err(|_| ());
+                Ok((word()?, [word()?, word()?, word()?]))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn actual_bss_and_mld_retirement() -> Result<(), ()> {
+        let layout = Layout::qualify(Digests::WYSE).ok_or(())?;
+        let registers = fixture()?;
+        for (sample, expected) in [
+            (0, [false, false, true, true]),
+            (1, [false, true, true, true]),
+            (2, [true; 4]),
+        ] {
+            for (bss, retired) in (0..4).zip(expected) {
+                let actual = layout.observe_bss(bss, |address| {
+                    registers
+                        .iter()
+                        .find(|r| r.0 == address)
+                        .map(|r| r.1[sample])
+                        .or_else(|| recovery_guard::read(address))
+                        .ok_or(())
+                })?;
+                assert_eq!(
+                    actual,
+                    if retired {
+                        BssObservation::Clean
+                    } else {
+                        BssObservation::Pending
+                    }
+                );
+            }
+        }
+        assert_eq!(
+            layout.observe_bss(4, |_| Err::<u32, _>(())),
+            Ok(BssObservation::InvalidBss)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stale_local_owners_and_group_references_block_retirement() -> Result<(), ()> {
+        let layout = Layout::qualify(Digests::WYSE).ok_or(())?;
+        let registers = fixture()?;
+        let sample = |address| {
+            registers
+                .iter()
+                .find(|r| r.0 == address)
+                .map(|r| r.1[2])
+                .or_else(|| recovery_guard::read(address))
+                .ok_or(())
+        };
+        // BSS 0: empty local list, inactive flag, MLD sentinel.
+        for (address, value, expected) in [
+            (0x0223_1008, 1, BssObservation::LayoutMismatch),
+            (0x0223_1014, 0x0223_1114, BssObservation::Pending),
+            (0x0223_1018, 0x0223_1114, BssObservation::Pending),
+            (0x0223_101c, 1, BssObservation::Pending),
+            (0x0223_1020, 1, BssObservation::Pending),
+            (0x0223_110c, 0x0100_ff20, BssObservation::Pending),
+            (0x0221_2904, 0x0223_1114, BssObservation::LayoutMismatch),
+            (0x0221_9744, u32::MAX, BssObservation::Unavailable),
+            (0x0223_2588, 0, BssObservation::LayoutMismatch),
+            (0x0221_bfc0, 0, BssObservation::LayoutMismatch),
+            (0x0223_009c, 2, BssObservation::Recovery),
+            (0x0223_009c, 0x100, BssObservation::Recovery),
+            (0x0223_00c8, 3, BssObservation::Recovery),
+        ] {
+            let mut seen = 0;
+            assert_eq!(
+                layout.observe_bss(0, |addr| {
+                    if addr == address {
+                        seen += 1;
+                        if seen == 2 {
+                            return Ok(value);
+                        }
+                    }
+                    sample(addr)
+                })?,
+                expected
+            );
+        }
+        // Both actual packed alignments and each of the three member slots.
+        for group in 0..4_u32 {
+            let start = 0x0223_0fd0 + group * 14 + 7;
+            let aligned = start & !3;
+            let shift = (start & 3) * 8;
+            for member in 0..3 {
+                let packed = (0xffff_ff01_u64 & !(0xff << ((member + 1) * 8))) << shift;
+                let bytes = packed.to_le_bytes();
+                let low = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                let high = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+                assert_eq!(
+                    layout.observe_bss(0, |addr| {
+                        if addr == aligned {
+                            Ok(low)
+                        } else if addr == aligned + 4 {
+                            Ok(high)
+                        } else {
+                            sample(addr)
+                        }
+                    })?,
+                    BssObservation::Pending
+                );
+                // The same group can retain a different BSS; it is not
+                // necessary to retire unrelated associations.
+                assert_eq!(
+                    layout.observe_bss(1, |addr| {
+                        if addr == aligned {
+                            Ok(low)
+                        } else if addr == aligned + 4 {
+                            Ok(high)
+                        } else {
+                            sample(addr)
+                        }
+                    })?,
+                    BssObservation::Clean
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn retirement_requires_three_uninterrupted_qualified_samples() -> Result<(), ()> {
+    let layout = Layout::qualify(Digests::WYSE).ok_or(())?;
+    let station = Station {
+        epoch: EPOCH,
+        wlan: 1,
+        incarnation: NonZeroU64::MIN,
+    };
+    let mut cleanup = PeerCleanup::new(layout, station);
+    let sample = |addr| match addr {
+        0x0221_bf4c => Ok(3),
+        0x0221_bf50 => Ok(0xe002_a836),
+        0x0221_9938 => Ok(0xe009_9612),
+        0x0221_99c0 => Ok(0xe009_9764),
+        0x0223_3fb0 => Ok(0x00ff_0000),
+        0x0223_4074 => Ok(0xffff_0000),
+        0x820c_0600 | 0x820c_0700 | 0x820c_0800 | 0x820c_0900 => Ok(u32::MAX),
+        _ => recovery_guard::read(addr).ok_or(()),
+    };
+    for address in [0x820c_0600, 0x820c_0700, 0x820c_0800, 0x820c_0900] {
+        assert_eq!(cleanup.observe(sample)?, Observation::Pending);
+        assert_eq!(cleanup.observe(sample)?, Observation::Pending);
+        assert_eq!(
+            cleanup.observe(|addr| if addr == address {
+                Ok(!2)
+            } else {
+                sample(addr)
+            })?,
+            Observation::Pending
+        );
+    }
+    for (address, value, expected) in [
+        (0x0223_3fb0, 0x0001_0001, Observation::Pending),
+        (0x0221_bf50, 0, Observation::LayoutMismatch),
+        (0x0223_009c, 1, Observation::Recovery),
+        (0x0223_4074, u32::MAX, Observation::Unavailable),
+    ] {
+        assert_eq!(cleanup.observe(sample)?, Observation::Pending);
+        assert_eq!(cleanup.observe(sample)?, Observation::Pending);
+        assert_eq!(
+            cleanup.observe(|addr| if addr == address {
+                Ok(value)
+            } else {
+                sample(addr)
+            })?,
+            expected
+        );
+    }
+    assert_eq!(cleanup.observe(sample)?, Observation::Pending);
+    assert_eq!(cleanup.observe(sample)?, Observation::Pending);
+    assert_eq!(cleanup.observe(|_| Err::<u32, _>(())), Err(()));
+    assert_eq!(cleanup.observe(sample)?, Observation::Pending);
+    assert_eq!(cleanup.observe(sample)?, Observation::Pending);
+    assert_eq!(cleanup.observe(sample)?, Observation::Clean);
+    assert_eq!(cleanup.observe(sample)?, Observation::Clean);
+    Ok(())
+}
