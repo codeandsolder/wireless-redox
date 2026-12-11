@@ -194,6 +194,9 @@ struct Resources {
     mapping: Option<ce::Mapping>,
     memory: Option<firmware_memory::Owned>,
     hif_claimed: bool,
+    // Command-only initialized REO queue, owned by the original physical
+    // DMA epoch, not by a temporary powered-stop cursor.
+    cache_queue: Option<ce::Armed>,
 }
 
 /// Acquired platform resources before firmware startup. Rollback is
@@ -253,6 +256,7 @@ impl Prepared {
             mapping,
             memory: None,
             hif_claimed: false,
+            cache_queue: None,
         }))
     }
 
@@ -337,6 +341,28 @@ impl Armed {
     pub(super) fn bound(&self) -> &Device<Bound> {
         // SAFETY: the original acquisition contract and live armed owner.
         unsafe { self.0.device.device().as_bound() }
+    }
+
+    /// Allocate once before either original cache command is published.
+    /// A retry must reuse the original coherent address.
+    pub(super) fn prepare_cache_queue(&mut self) -> Result {
+        self.require_exposed()?;
+        if self.0.cache_queue.is_none() {
+            let prepared = ce::Prepared::cache_probe_queue(self.bound(), self.boot())?;
+            self.0.cache_queue = Some(prepared.arm());
+        }
+        Ok(())
+    }
+
+    pub(super) fn cache_queue_address(&self) -> Result<u64> {
+        self.require_exposed()?;
+        Ok(self
+            .0
+            .cache_queue
+            .as_ref()
+            .ok_or(EINVAL)?
+            .region()
+            .address())
     }
 
     /// Prepare a fixed memory response only after acquiring and retaining
@@ -467,6 +493,9 @@ impl Armed {
         if !proof.quiesced().contains(self.boot()) {
             return Err(self);
         }
+        if ce::release_slots(core::slice::from_mut(&mut self.0.cache_queue), proof).is_err() {
+            return Err(self);
+        }
         self.1 = Retention::Released;
         // SAFETY: exact original group fence covers every user.
         unsafe { ManuallyDrop::drop(&mut self.0) };
@@ -519,7 +548,10 @@ impl Owner {
     /// every member has completed this rollback.
     pub(super) unsafe fn cancel_unbooted(&self) -> Result {
         self.with(|armed| {
-            if armed.1 == Retention::Released || armed.0.memory.is_some() {
+            if armed.1 == Retention::Released
+                || armed.0.memory.is_some()
+                || armed.0.cache_queue.is_some()
+            {
                 return Err(EBUSY);
             }
             armed.1 = Retention::Private;
