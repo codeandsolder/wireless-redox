@@ -177,3 +177,49 @@ against sealed normal production provider ed38d9180d (3621 frames,
 maximum 2032 bytes; 2309 hosted tests pass on bb2dfc3a).
 That production module is not the fourth RAM ABI module.
 Neither qualification establishes a physical cache restoration.
+
+## Paired ordinary UMAC idle-request extension
+
+The combined optional idle diagnostic 7976e7bc is separately built
+for the exact fourth ABI by #272 (admissions/
+wave7-development-powered-idle-20261211-0710). It logs the original
+two-member baseline, bounded held history and exact final restoration
+after the REO receipt. The module and capture command are unchanged.
+
+Use the new offline verifier on its original raw capture:
+
+```sh
+powered_reo_receipt verify-idle CAPTURE_FILE
+```
+
+The existing capture binary can still collect the raw stream. The
+explicit verify-idle profile requires the selection marker after both
+original cache restorations, one terminal successful idle summary,
+and both complete member records, before the overall diagnostic
+completion. The generic verify command also validates idle records
+when present. A REO-only capture does not pass verify-idle.
+
+The original members are correlated to their original boot identities.
+The checker reconstructs both bracketed register snapshots using the
+actual read-only Sample decoder, verifies their original unrequested
+configuration and the exact restored request, and checks the raw
+held transition words and chronological brackets. It accounts for
+the extra first-member observation during second-member assertion,
+all paired polls, and the first-eight-distinct-states history limit.
+The last held sample is separate even when intermediate transitions
+were omitted by bounded storage. Positive Indicated must agree with
+both members' final sampled aggregate indicators. The original
+absolute request deadline is not present in this module's logs;
+a NotIndicated outcome may include late complete indications, and
+the checker does not manufacture a deadline or claim continuous
+observation. A failed/restoration-failed trial never verifies as a
+successful diagnostic. The output retains observed count, raw
+register transitions, final held and restored times per member.
+Neither result is a physical DMA-fence witness.
+
+The tests exercise the real idle Session with negative mode-22
+register values and hypothetical positive/oscillating states, pass
+actual retained Debug samples through the raw-record parser, and
+reject dropped/duplicate/foreign/corrupt records, wrong provenance,
+and missing explicitly selected experiment. No physical input was
+fabricated: the synthetic fixtures are software tests only.

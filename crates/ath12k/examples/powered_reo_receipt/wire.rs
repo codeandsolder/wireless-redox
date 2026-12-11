@@ -79,7 +79,7 @@ pub struct Binding {
     pub complete: bool,
 }
 
-pub(super) struct Cursor<'a>(pub(super) &'a str);
+pub struct Cursor<'a>(pub(super) &'a str);
 
 impl Cursor<'_> {
     pub(super) fn literal(&mut self, value: &str) -> Result<()> {

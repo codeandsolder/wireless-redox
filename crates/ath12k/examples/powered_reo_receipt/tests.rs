@@ -354,48 +354,48 @@ mod idle_receipts {
         fn sample(&mut self, slot: usize) -> std::result::Result<Sample, Self::Error> {
             let held = self.requested[slot];
             let indicated = held && self.indicated;
-            let iface = if held { 0x63000f } else { 0x30000 };
-            let iface = iface ^ u32::from(self.oscillate && held && self.clock % 3 == 0);
+            let iface = if held { 0x0063_000f } else { 0x30000 };
+            let iface = iface ^ u32::from(self.oscillate && held && self.clock.is_multiple_of(3));
             Sample::read(self.boots[slot], |reg| {
                 if reg.space != Space::Device {
                     return Err("wrong register space");
                 }
                 Ok(match reg.offset {
-                    0xa34000 => 0x7d,
-                    0xa40014 => 0x5c,
-                    0xa400cc => 0x7de | u32::from(held),
-                    0xa400d0 | 0xa400e0 | 0xa400dc | 0xa4200c => 0,
-                    0xa400d4 => 1,
-                    0xa400d8 => {
+                    0x00a3_4000 => 0x7d,
+                    0x00a4_0014 => 0x5c,
+                    0x00a4_00cc => 0x7de | u32::from(held),
+                    0x00a4_00d0 | 0x00a4_00e0 | 0x00a4_00dc | 0x00a4_200c => 0,
+                    0x00a4_00d4 => 1,
+                    0x00a4_00d8 => {
                         if indicated {
                             0x1f
                         } else {
                             0x14
                         }
                     }
-                    0xa3405c => {
+                    0x00a3_405c => {
                         if indicated {
-                            0x17ffff
+                            0x0017_ffff
                         } else {
-                            0x174fff
+                            0x0017_4fff
                         }
                     }
-                    0xa34070 => {
+                    0x00a3_4070 => {
                         if indicated {
                             0x10
                         } else {
                             0
                         }
                     }
-                    0xa3804c => 3,
-                    0xa42004 => {
+                    0x00a3_804c => 3,
+                    0x00a4_2004 => {
                         if held {
                             0x11
                         } else {
                             0
                         }
                     }
-                    0xa42008 => iface,
+                    0x00a4_2008 => iface,
                     _ => return Err("unexpected register"),
                 })
             })
