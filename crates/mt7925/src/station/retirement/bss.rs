@@ -2,6 +2,7 @@
 //! Qualified BSS-local and MLD cleanup observations, not an event fence.
 
 use super::Layout;
+use crate::firmware::recovery;
 use crate::station::BSS_COUNT;
 
 const GUARDS: [(u32, u32); 6] = [
@@ -28,6 +29,8 @@ pub enum BssObservation {
     Pending,
     /// Live dispatch or pointer layout differs from the qualified image.
     LayoutMismatch,
+    /// Firmware recovery invalidates the original runtime owner.
+    Recovery,
     /// A required register returned the unavailable sentinel.
     Unavailable,
     /// The BSS index is outside the host-controlled firmware slots.
@@ -105,6 +108,14 @@ fn group<E>(
     )
 }
 
+fn recovery_fault(fault: recovery::Fault) -> BssObservation {
+    match fault {
+        recovery::Fault::LayoutMismatch => BssObservation::LayoutMismatch,
+        recovery::Fault::Unavailable => BssObservation::Unavailable,
+        recovery::Fault::Active => BssObservation::Recovery,
+    }
+}
+
 impl Layout {
     /// Verify that the inactive BASIC handler cleared local state, list
     /// ownership and all original MLD membership references.
@@ -123,6 +134,21 @@ impl Layout {
         if bss >= BSS_COUNT {
             return Ok(BssObservation::InvalidBss);
         }
+        if let Some(fault) = recovery::observe(&mut read)? {
+            return Ok(recovery_fault(fault));
+        }
+        let result = self.observe_bss_inner(bss, &mut read)?;
+        if let Some(fault) = recovery::observe(&mut read)? {
+            return Ok(recovery_fault(fault));
+        }
+        Ok(result)
+    }
+
+    fn observe_bss_inner<E>(
+        self,
+        bss: u8,
+        mut read: &mut impl FnMut(u32) -> Result<u32, E>,
+    ) -> Result<BssObservation, E> {
         let base = self.bss_base + u32::from(bss) * BSS_STRIDE;
         // Never follow unqualified firmware pointers. Check the original
         // command/tag dispatch, all four group slots and the BSS table.

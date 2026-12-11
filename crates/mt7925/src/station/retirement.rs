@@ -6,6 +6,7 @@
 //! WCID bit in all four access-category queue-empty registers. Neither
 //! observation proves that earlier RX/TXS publications reached the host.
 
+use crate::firmware::recovery;
 use crate::{board_policy::Digests, status::Station};
 
 mod bss;
@@ -33,10 +34,20 @@ pub enum Observation {
     Clean,
     /// Live firmware dispatch table disagrees with the image.
     LayoutMismatch,
+    /// Firmware recovery invalidates the original runtime owner.
+    Recovery,
     /// Device returned an unavailable value for a non-queue register.
     Unavailable,
     /// WCID is outside the station table.
     InvalidStation,
+}
+
+fn recovery_fault(fault: recovery::Fault) -> Observation {
+    match fault {
+        recovery::Fault::LayoutMismatch => Observation::LayoutMismatch,
+        recovery::Fault::Unavailable => Observation::Unavailable,
+        recovery::Fault::Active => Observation::Recovery,
+    }
 }
 
 impl Layout {
@@ -64,6 +75,9 @@ impl Layout {
     ) -> Result<Observation, E> {
         if usize::from(station.wlan) >= crate::status::STATION_COUNT {
             return Ok(Observation::InvalidStation);
+        }
+        if let Some(fault) = recovery::observe(&mut read)? {
+            return Ok(recovery_fault(fault));
         }
         let mut guards = || {
             Ok::<_, E>([
@@ -101,6 +115,9 @@ impl Layout {
         }
         if after != before {
             return Ok(Observation::LayoutMismatch);
+        }
+        if let Some(fault) = recovery::observe(&mut read)? {
+            return Ok(recovery_fault(fault));
         }
         // Byte +0x18 is active; halfword +0x1a is the firmware WCID.
         // A removed peer has WCID 0x00ff and no MLD index (+0xde).

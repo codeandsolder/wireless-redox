@@ -304,7 +304,7 @@ impl Controller {
             Observation::Pending => return Ok(false),
             Observation::Clean => {}
             Observation::LayoutMismatch => return Err(ENODEV),
-            Observation::Unavailable => return Err(EIO),
+            Observation::Unavailable | Observation::Recovery => return Err(EIO),
         }
         // The exact qualified handler returns success without dispatching
         // a scan TLV. The transaction verifies its own CID and sequence.

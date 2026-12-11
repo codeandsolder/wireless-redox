@@ -3,6 +3,7 @@
 
 use crate::{
     board_policy::Digests,
+    firmware::recovery,
     mcu::{Command, Operation},
     session::Epoch,
     tlv,
@@ -162,7 +163,7 @@ impl Basic {
 ///
 /// This is a hardware-state observation, not a receive publication fence.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct PcieGateLayout(&'static [u32; 9]);
+pub struct PcieGateLayout(&'static [u32; 12]);
 
 /// Observed hardware and firmware HIF transition state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -171,8 +172,10 @@ pub enum GateObservation {
     Confirmed,
     /// The transition is incomplete, changing, or MAC registers are asleep.
     Pending,
-    /// The live HIF dispatch or gate-owner selector is unqualified.
+    /// The live HIF or SER dispatch is unqualified.
     LayoutMismatch,
+    /// Firmware recovery invalidates this original runtime transition.
+    Recovery,
     /// A register access returned the unavailable sentinel.
     Unavailable,
 }
@@ -181,10 +184,13 @@ const HIF_HANDLER: [u32; 2] = [7, 0xe003_08c4];
 const PSE_GATE: u32 = 0x1b00;
 const ARB_DISABLE: u32 = (1 << 8) | (1 << 9);
 const ARB_RESET_REQUEST: u32 = 1 << 2;
-const GATE_REGISTERS: [u32; 9] = [
+const GATE_REGISTERS: [u32; 12] = [
     0x0221_bf74,
     0x0221_bf78,
-    0x0223_009c,
+    recovery::REGISTERS[0],
+    recovery::REGISTERS[1],
+    recovery::REGISTERS[2],
+    recovery::REGISTERS[3],
     0x820c_80b4,
     0x820e_3000,
     0x820e_3014,
@@ -201,7 +207,10 @@ impl GateSample {
         let [
             command,
             handler,
-            selector,
+            ser_command,
+            ser_handler,
+            ser_state,
+            ser_stage,
             pse,
             arb0,
             reset0,
@@ -212,9 +221,14 @@ impl GateSample {
         if self.0.contains(&u32::MAX) {
             return GateObservation::Unavailable;
         }
-        // Firmware e0065582 loads the entire gate-owner word (lwgp),
-        // and e0082162 branches on any nonzero value.
-        if [command, handler] != HIF_HANDLER || selector != 0 {
+        if let Some(fault) = recovery::classify([ser_command, ser_handler, ser_state, ser_stage]) {
+            return match fault {
+                recovery::Fault::LayoutMismatch => GateObservation::LayoutMismatch,
+                recovery::Fault::Unavailable => GateObservation::Unavailable,
+                recovery::Fault::Active => GateObservation::Recovery,
+            };
+        }
+        if [command, handler] != HIF_HANDLER {
             return GateObservation::LayoutMismatch;
         }
         let expected_pse = if suspended { PSE_GATE } else { 0 };
@@ -242,7 +256,7 @@ impl PcieGateLayout {
     /// Check the live HIF handler, PSE gate and both MAC arbitration
     /// gates on either side of the firmware HIF flag. The `PCIe` handler
     /// gates PSE bits 8, 9, 11 and 12 and per-band ARB bits 8/9.
-    /// The full gate-owner word at 0x0223009c must be zero. The
+    /// The original firmware must not be in system-error recovery. The
     /// flag at 0x022301a6 changes after result publication.
     /// The ARB reset request bit must be clear. A zero ARB base
     /// read may mean an inaccessible MAC, not successful resume.
@@ -273,6 +287,7 @@ impl PcieGateLayout {
         for result in [
             GateObservation::Unavailable,
             GateObservation::LayoutMismatch,
+            GateObservation::Recovery,
             GateObservation::Pending,
         ] {
             if observations.contains(&result) {

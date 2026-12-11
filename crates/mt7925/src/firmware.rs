@@ -9,6 +9,8 @@
 
 use crate::mcu::{Command, Destination, LegacyKind, Response};
 
+pub(crate) mod recovery;
+
 const RAM_TRAILER: usize = 36;
 const RAM_REGION: usize = 40;
 const PATCH_HEADER: usize = 96;

@@ -448,7 +448,7 @@ impl Context {
                 hif::GateObservation::Confirmed => return Ok(()),
                 hif::GateObservation::Pending => {}
                 hif::GateObservation::LayoutMismatch => return Err(ENODEV),
-                hif::GateObservation::Unavailable => return Err(EIO),
+                hif::GateObservation::Unavailable | hif::GateObservation::Recovery => return Err(EIO),
             }
             if time.now_ms() >= deadline {
                 return Err(ETIMEDOUT);
@@ -483,7 +483,7 @@ impl Context {
                 Observation::Pending => {}
                 Observation::LayoutMismatch => return Err(ENODEV),
                 Observation::InvalidStation => return Err(EINVAL),
-                Observation::Unavailable => return Err(EIO),
+                Observation::Unavailable | Observation::Recovery => return Err(EIO),
             }
             if time.now_ms() >= deadline {
                 return Err(ETIMEDOUT);
@@ -521,7 +521,7 @@ impl Context {
                 BssObservation::Pending => {}
                 BssObservation::LayoutMismatch => return Err(ENODEV),
                 BssObservation::InvalidBss => return Err(EINVAL),
-                BssObservation::Unavailable => return Err(EIO),
+                BssObservation::Unavailable | BssObservation::Recovery => return Err(EIO),
             }
             if time.now_ms() >= deadline {
                 return Err(ETIMEDOUT);

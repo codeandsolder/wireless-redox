@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
+#[path = "support/recovery_guard.rs"]
+mod recovery_guard;
+
 use wireless_mt7925::{
     board_policy::Digests,
     scan::retirement::{Layout, Observation},
@@ -58,6 +61,7 @@ fn read(registers: &[(u32, u32)], address: u32) -> Result<u32, &'static str> {
         .iter()
         .chain(&RETRIES)
         .find_map(|&(a, v)| (a == address).then_some(v))
+        .or_else(|| recovery_guard::read(address))
         .ok_or("unexpected address")
 }
 
@@ -258,6 +262,39 @@ fn discovery_uses_only_the_qualified_firmware_forwarded_stream() -> Result<(), &
         0x3811_0177,
     ] {
         assert!(!layout.report_source(RingKind::RxMcu, header));
+    }
+    Ok(())
+}
+
+#[test]
+fn reset_cleaned_scan_cannot_retire_the_original_scan() -> Result<(), &'static str> {
+    let layout = layout()?;
+    for (address, value, expected) in [
+        (0x0223_009c, 1, Observation::Recovery),
+        (0x0223_009c, 2, Observation::Recovery),
+        (0x0223_009c, 3, Observation::Recovery),
+        (0x0223_009c, 0x100, Observation::Recovery),
+        (0x0223_00c8, 3, Observation::Recovery),
+        (0x0221_bfc0, 0, Observation::LayoutMismatch),
+        (0x0221_bfbc, u32::MAX, Observation::Unavailable),
+        (0x0221_62bc, 0, Observation::LayoutMismatch),
+    ] {
+        for changed_sample in [1, 2] {
+            let mut seen = 0;
+            assert_eq!(
+                layout.observe(0x97, |a| {
+                    if a == address {
+                        seen += 1;
+                        if seen == changed_sample {
+                            return Ok(value);
+                        }
+                    }
+                    read(&IDLE, a)
+                })?,
+                expected
+            );
+            assert_eq!(seen, changed_sample);
+        }
     }
     Ok(())
 }

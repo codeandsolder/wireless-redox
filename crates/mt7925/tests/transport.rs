@@ -270,6 +270,9 @@ fn failed_firmware_fence_faults_even_idle_session() -> Result<(), Error<u8>> {
     Ok(())
 }
 
+#[path = "support/recovery_guard.rs"]
+mod recovery_guard;
+
 mod hif {
     use super::*;
     use wireless_mt7925::hif::{self, Basic, Failure, Interface, Owner, State};
@@ -467,12 +470,11 @@ mod hif {
                 match addr {
                     0x0221_bf74 => Ok(7),
                     0x0221_bf78 => Ok(0xe003_08c4),
-                    0x0223_009c => Ok(0),
                     0x820c_80b4 => Ok(gate),
                     0x0223_01a4 => Ok(flag),
                     0x820e_3000 | 0x820f_3000 => Ok(arb),
                     0x820e_3014 | 0x820f_3014 => Ok(reset),
-                    _ => Err(addr),
+                    _ => crate::recovery_guard::read(addr).ok_or(addr),
                 }
             };
             assert_eq!(
@@ -502,23 +504,25 @@ mod hif {
                 }),
                 Ok(GateObservation::LayoutMismatch)
             );
-            // The alternate gate owner is a full firmware word, not
-            // just a byte selector. Either read must reject any set bit.
-            for bit in 0..32 {
-                for changed_sample in [1, 2] {
-                    let mut seen = 0;
-                    assert_eq!(
-                        layout.observe(expected, |addr| {
-                            if addr == 0x0223_009c {
-                                seen += 1;
-                                if seen == changed_sample {
-                                    return Ok(1 << bit);
+            // Either original SER word being nonzero invalidates the
+            // transition. The full word must be checked at either read.
+            for address in [0x0223_009c, 0x0223_00c8] {
+                for bit in 0..32 {
+                    for changed_sample in [1, 2] {
+                        let mut seen = 0;
+                        assert_eq!(
+                            layout.observe(expected, |addr| {
+                                if addr == address {
+                                    seen += 1;
+                                    if seen == changed_sample {
+                                        return Ok(1 << bit);
+                                    }
                                 }
-                            }
-                            sample(addr)
-                        }),
-                        Ok(GateObservation::LayoutMismatch)
-                    );
+                                sample(addr)
+                            }),
+                            Ok(GateObservation::Recovery)
+                        );
+                    }
                 }
             }
             check_arb_transition(layout, expected, arb, reset, sample);
@@ -559,12 +563,12 @@ mod hif {
                 match addr {
                     0x0221_bf74 => Ok(7),
                     0x0221_bf78 => Ok(0xe003_08c4),
-                    0x0223_009c | 0x820e_3014 | 0x820f_3014 => Ok(0),
+                    0x820e_3014 | 0x820f_3014 => Ok(0),
                     0x820c_80b4 => Ok(pse),
                     0x820e_3000 => Ok(arb0),
                     0x820f_3000 => Ok(arb1),
                     0x0223_01a4 => Ok(0x10000),
-                    _ => Err(addr),
+                    _ => crate::recovery_guard::read(addr).ok_or(addr),
                 }
             };
             assert_eq!(layout.observe(true, sample), Ok(expected));
@@ -582,7 +586,10 @@ mod hif {
         for address in [
             0x0221_bf74,
             0x0221_bf78,
+            0x0221_bfbc,
+            0x0221_bfc0,
             0x0223_009c,
+            0x0223_00c8,
             0x820c_80b4,
             0x0223_01a4,
             0x820e_3000,

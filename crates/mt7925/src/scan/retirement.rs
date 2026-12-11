@@ -6,6 +6,7 @@
 //! callback. This is autonomous-work retirement evidence, not proof
 //! that the downstream event/DMA pipeline is drained.
 
+use crate::firmware::recovery;
 use crate::{board_policy::Digests, pci::RingKind};
 
 const ACTIVE: u32 = 0x0222_ff80;
@@ -33,8 +34,18 @@ pub enum Observation {
     Clean,
     /// The running dispatch table does not match the admitted image.
     LayoutMismatch,
+    /// Firmware recovery invalidates the original runtime owner.
+    Recovery,
     /// A device register returned an unavailable all-ones value.
     Unavailable,
+}
+
+fn recovery_fault(fault: recovery::Fault) -> Observation {
+    match fault {
+        recovery::Fault::LayoutMismatch => Observation::LayoutMismatch,
+        recovery::Fault::Unavailable => Observation::Unavailable,
+        recovery::Fault::Active => Observation::Recovery,
+    }
 }
 
 impl Layout {
@@ -70,6 +81,9 @@ impl Layout {
         wire_sequence: u8,
         mut read: impl FnMut(u32) -> Result<u32, E>,
     ) -> Result<Observation, E> {
+        if let Some(fault) = recovery::observe(&mut read)? {
+            return Ok(recovery_fault(fault));
+        }
         let guards = [read(0x0221_62b8)?, read(0x0221_62bc)?];
         if guards.contains(&u32::MAX) {
             return Ok(Observation::Unavailable);
@@ -137,6 +151,16 @@ impl Layout {
         let final_active = read(ACTIVE)?;
         if retry_after == u32::MAX || final_active == u32::MAX {
             return Ok(Observation::Unavailable);
+        }
+        let after = [read(0x0221_62b8)?, read(0x0221_62bc)?];
+        if after.contains(&u32::MAX) {
+            return Ok(Observation::Unavailable);
+        }
+        if after != guards {
+            return Ok(Observation::LayoutMismatch);
+        }
+        if let Some(fault) = recovery::observe(&mut read)? {
+            return Ok(recovery_fault(fault));
         }
         let clean = retry_before.to_le_bytes()[2] == 0
             && retry_after.to_le_bytes()[2] == 0

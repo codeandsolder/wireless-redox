@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
+#[path = "support/recovery_guard.rs"]
+mod recovery_guard;
+
 use core::num::NonZeroU64;
 use wireless_mt7925::{
     board_policy::Digests,
@@ -51,6 +54,7 @@ fn exact_peer_removal_and_all_access_categories() -> Result<(), ()> {
                     .iter()
                     .find(|r| r.0 == address)
                     .map(|r| r.1)
+                    .or_else(|| recovery_guard::read(address))
                     .ok_or(())
             })
         };
@@ -111,6 +115,10 @@ fn changing_station_state_or_layout_is_not_clean() -> Result<(), ()> {
         (0x0223_4074, 0, Observation::Pending),
         (0x0221_bf50, 0, Observation::LayoutMismatch),
         (0x0221_bf4c, u32::MAX, Observation::Unavailable),
+        (0x0221_bfc0, 0, Observation::LayoutMismatch),
+        (0x0223_009c, 1, Observation::Recovery),
+        (0x0223_009c, 0x100, Observation::Recovery),
+        (0x0223_00c8, 3, Observation::Recovery),
     ] {
         let mut seen = 0;
         let result = layout.observe(station, |addr| {
@@ -128,7 +136,7 @@ fn changing_station_state_or_layout_is_not_clean() -> Result<(), ()> {
                 0x0223_3fb0 => Ok(0x00ff_0000),
                 0x0223_4074 => Ok(0xffff_0000),
                 0x820c_0600 | 0x820c_0700 | 0x820c_0800 | 0x820c_0900 => Ok(u32::MAX),
-                _ => Err(()),
+                _ => recovery_guard::read(addr).ok_or(()),
             }
         })?;
         assert_eq!(seen, 2);
@@ -172,7 +180,7 @@ fn captured_mlo_traffic_and_retired_registers() -> Result<(), ()> {
                     0x0223_4174 => Ok(state[3]),
                     0x820c_0700 => Ok(state[4]),
                     0x820c_0600 | 0x820c_0800 | 0x820c_0900 => Ok(u32::MAX),
-                    _ => Err(()),
+                    _ => recovery_guard::read(address).ok_or(()),
                 })?,
                 expected
             );
@@ -213,6 +221,7 @@ mod bss {
                         .iter()
                         .find(|r| r.0 == address)
                         .map(|r| r.1[sample])
+                        .or_else(|| recovery_guard::read(address))
                         .ok_or(())
                 })?;
                 assert_eq!(
@@ -241,6 +250,7 @@ mod bss {
                 .iter()
                 .find(|r| r.0 == address)
                 .map(|r| r.1[2])
+                .or_else(|| recovery_guard::read(address))
                 .ok_or(())
         };
         // BSS 0: empty local list, inactive flag, MLD sentinel.
@@ -254,6 +264,10 @@ mod bss {
             (0x0221_2904, 0x0223_1114, BssObservation::LayoutMismatch),
             (0x0221_9744, u32::MAX, BssObservation::Unavailable),
             (0x0223_2588, 0, BssObservation::LayoutMismatch),
+            (0x0221_bfc0, 0, BssObservation::LayoutMismatch),
+            (0x0223_009c, 2, BssObservation::Recovery),
+            (0x0223_009c, 0x100, BssObservation::Recovery),
+            (0x0223_00c8, 3, BssObservation::Recovery),
         ] {
             let mut seen = 0;
             assert_eq!(
