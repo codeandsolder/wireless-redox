@@ -218,6 +218,12 @@ where
         self.interfaces.endpoint(id)
     }
 
+    /// Stable endpoint for joining an association even while unregister
+    /// owns the original Linux registration outside Core.
+    pub(crate) fn retirement_endpoint(&self, id: InterfaceId) -> Option<Arc<Endpoint<Tx<P, I, F, G, S>>>> {
+        self.interfaces.retirement_endpoint(id)
+    }
+
     pub(crate) fn up(&mut self, registry: &mut Registry<'_, I>, id: InterfaceId) -> DResult<()> {
         self.interfaces
             .up(registry, &mut self.data, id, Clock::now().ms)

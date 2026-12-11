@@ -28,7 +28,8 @@ use super::{
 
 type DResult<T> = dispatch::Result<T>;
 
-struct Metadata {
+struct Metadata<T: Transmit> {
+    retirement_endpoint: Option<Arc<Endpoint<T>>>,
     namespace: Namespace,
     name: [u8; 16],
     ifindex: Option<NonZeroU32>,
@@ -40,9 +41,10 @@ struct Metadata {
     station_closed: bool,
 }
 
-impl Metadata {
+impl<T: Transmit> Metadata<T> {
     fn new(namespace: Namespace) -> Self {
         Self {
+            retirement_endpoint: None,
             namespace,
             name: [0; 16],
             ifindex: None,
@@ -101,9 +103,9 @@ impl Metadata {
     }
 }
 
-type Record<P, T> = interface::Record<Metadata, Creation<P, T>, Child<P, T>>;
+type Record<P, T> = interface::Record<Metadata<T>, Creation<P, T>, Child<P, T>>;
 type Table<P, T> =
-    interface::Owners<Metadata, Creation<P, T>, Child<P, T>, Arena<Option<Record<P, T>>>>;
+    interface::Owners<Metadata<T>, Creation<P, T>, Child<P, T>, Arena<Option<Record<P, T>>>>;
 pub(crate) type Create<P, T> = interface::Create<Creation<P, T>>;
 pub(crate) type Cleanup<P, T> = interface::Cleanup<Creation<P, T>, Child<P, T>>;
 
@@ -166,6 +168,7 @@ impl<P: Frontend, T: Transmit> Interfaces<P, T> {
             .join_create(receipt, executed, |metadata, creation| {
                 let (index, name) = creation.registered_identity()?;
                 let child = creation.publish(registry, data)?;
+                metadata.retirement_endpoint = child.endpoint();
                 metadata.ifindex = Some(index);
                 metadata.name = name;
                 Ok(child)
@@ -174,6 +177,12 @@ impl<P: Frontend, T: Transmit> Interfaces<P, T> {
 
     pub(crate) fn endpoint(&self, id: InterfaceId) -> Option<Arc<Endpoint<T>>> {
         self.table.get(id).ok()?.live()?.endpoint()
+    }
+
+    /// Original endpoint reference remains accessible during and after
+    /// unlocked unregister. It cannot authorize new host admission.
+    pub(crate) fn retirement_endpoint(&self, id: InterfaceId) -> Option<Arc<Endpoint<T>>> {
+        self.table.get(id).ok()?.metadata.retirement_endpoint.clone()
     }
 
     pub(crate) fn discovery_netdev(

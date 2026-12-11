@@ -1610,6 +1610,7 @@ where
                 crate::mt7925::monotonic_ms(),
             )
         })??;
+        self.join_host_close(ticket.connection())?;
         loop {
             let joined = self.core.terminal(self.wiphy, |frontend, _| {
                 (self.project)(frontend)?.data.drain(self.interface)
@@ -2549,17 +2550,50 @@ where
         result
     }
 
+    /// Join the original endpoint outside both native serialization gates.
+    /// The retained shared activation identifies the old host association
+    /// even when the Linux endpoint has already begun administrative close.
+    #[inline(never)]
+    fn join_host_close(&self, connection: wireless_mac80211::mlme::ConnectionId) -> DResult<()> {
+        let (endpoint, activation) = self.core.terminal(self.wiphy, |frontend, _| {
+            let device = (self.project)(frontend)?;
+            if device.data.epoch() != self.port.epoch() {
+                return Err(dispatch::Error::STALE);
+            }
+            let activation = device.data.host_close_target(self.interface, connection)?;
+            let endpoint = device.retirement_endpoint(self.interface).ok_or(dispatch::Error::STALE)?;
+            Ok::<_, dispatch::Error>((endpoint, activation))
+        })??;
+        let receipt = endpoint.join_association_close(activation)?;
+        self.core.terminal(self.wiphy, |frontend, _| {
+            let device = (self.project)(frontend)?;
+            if device.data.epoch() != self.port.epoch()
+                || device.retirement_endpoint(self.interface).is_none_or(|current| !core::ptr::eq(&*current, &*endpoint))
+            {
+                return Err(dispatch::Error::STALE);
+            }
+            device.data.join_host_close(self.interface, connection, receipt)
+        })?
+    }
+
     /// Close ordinary data first, submit at most one terminal packet and
     /// park the original effect until physical completion. A joined TX
     /// cannot authorize WCID reuse: the separate fence is still required.
     #[inline(never)]
     pub(crate) fn terminate(&self, ticket: Ticket) -> DResult<Effect> {
-        let progress = self.core.terminal(self.wiphy, |frontend, _| {
+        let transmit = self.core.terminal(self.wiphy, |frontend, _| {
             (self.project)(frontend)?.data.begin_termination(
                 self.interface,
                 ticket,
                 crate::mt7925::monotonic_ms(),
             )
+        })??;
+        if !transmit {
+            return self.drain(ticket);
+        }
+        self.join_host_close(ticket.connection())?;
+        let progress = self.core.terminal(self.wiphy, |frontend, _| {
+            (self.project)(frontend)?.data.termination_progress(self.interface, ticket)
         })??;
         match progress {
             TerminationProgress::Pending => Ok(Effect::NONE),
@@ -2568,9 +2602,23 @@ where
                 // The original wait was armed under Core before the
                 // capacity check, so a concurrent completion cannot be lost.
                 Err(dispatch::Error::BUSY) => Ok(Effect::NONE),
+                Err(dispatch::Error::STALE) => {
+                    // STALE before physical staging can be the expected
+                    // supersession of the exact drain by RF loss/expiry.
+                    // Ambiguous publication always returns PROTOCOL.
+                    let permitted = self.core.terminal(self.wiphy, |frontend, _| {
+                        (self.project)(frontend)?.data.terminal_tx_permitted(self.interface, ticket)
+                    })??;
+                    if permitted {
+                        Err(dispatch::Error::STALE)
+                    } else {
+                        self.drain(ticket)
+                    }
+                }
                 Err(error) => Err(error),
             },
             TerminationProgress::Joined => self.drain_exposed(ticket),
+            TerminationProgress::Drain => self.drain(ticket),
         }
     }
 

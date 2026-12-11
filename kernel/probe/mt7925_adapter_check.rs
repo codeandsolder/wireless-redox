@@ -1006,7 +1006,7 @@ mod netdev_check {
         streaming::CpuPacket,
     };
     use kernel::{prelude::*, sync::Arc};
-    use wireless_cfg80211::endpoint::Activation;
+    use wireless_cfg80211::{dispatch, endpoint::{Activation, ClosedActivation}};
     use wireless_mt7925::tx_admission::InterfaceRoute;
 
     // Compile-only selector uses a supplied real descriptor policy. No
@@ -1048,7 +1048,10 @@ mod netdev_check {
     ) -> Result<Activation<InterfaceRoute>> = netdev::Endpoint::activate;
 
     #[used]
-    static DEACTIVATE: fn(&netdev::Endpoint<Consumer>) = netdev::Endpoint::deactivate;
+    static JOIN_CLOSE: fn(
+        &netdev::Endpoint<Consumer>,
+        Option<Activation<InterfaceRoute>>,
+    ) -> dispatch::Result<ClosedActivation<InterfaceRoute>> = netdev::Endpoint::join_association_close;
 
     #[used]
     static UNREGISTER: fn(Endpoint) = core::mem::drop;
