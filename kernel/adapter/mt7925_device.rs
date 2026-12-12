@@ -1833,7 +1833,7 @@ where
         if self.state() != State::Live || self.check_device(pdev).is_err() {
             return Err(Failure::Kernel(ENODEV));
         }
-        let parts = self.parts.as_mut().ok_or(ENODEV)?;
+        let parts = self.parts.as_deref_mut().ok_or(ENODEV)?;
         let registered = parts.registered.as_ref().ok_or(ENODEV)?;
         // SAFETY: the caller holds the exclusive original device and
         // has joined upper producers and qualified HIF result ownership.
@@ -1855,7 +1855,7 @@ where
         if self.state() != State::Live || self.check_device(pdev).is_err() {
             return Err(Failure::Kernel(ENODEV));
         }
-        let parts = self.parts.as_mut().ok_or(ENODEV)?;
+        let parts = self.parts.as_deref_mut().ok_or(ENODEV)?;
         if parts.context.ready_for(parts.context.resources.epoch())
             && parts.engine.ordinary_admitted()
         {
