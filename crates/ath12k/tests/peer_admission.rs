@@ -918,3 +918,82 @@ fn final_original_member_check_detects_rx_dma_reopening_without_the_other_firmwa
     assert_eq!(session.pending(), None);
     Ok(())
 }
+
+#[test]
+fn dormant_doorbell_initialization_does_not_change_original_peer_ownership() -> Result<(), String> {
+    let family = PeerMlo::RxDmaReo;
+    let mut original = samples(family, 0)?;
+    // Exact 2026-12-12 physical IPQ5332 REO IN2 snapshot, before
+    // PMAC bit12 and at the failed WSIB baseline revalidation.
+    let dormant = wireless_ath12k::dp_hw::peer::admission::Endpoint {
+        geometry: wireless_ath12k::dp_hw::peer::DescriptorGeometry {
+            misc: 0x80,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    original[0].endpoints[3] = dormant;
+    let mut current = original;
+    let mut prefetch = synthetic_prefetch(&original);
+    // Actual dormant consumer timer remains 3, with zero prefetched entries.
+    prefetch[0].consumers[3]
+        .as_mut()
+        .ok_or("dormant timer")?
+        .timer = ReadResult::Word(3);
+    let mut session =
+        FetchSession::new(ORIGINS, original, &prefetch).map_err(|e| format!("{e:?}"))?;
+    while let Some(step) = session
+        .next(&current, &prefetch)
+        .map_err(|e| format!("{e:?}"))?
+    {
+        apply_fetch_step(&mut current, &mut prefetch, step)?;
+    }
+    let mut independent = host(family, 2)?;
+    let HostEndpoints::Reo(rings) = &mut independent[0].endpoints else {
+        return Err("wrong endpoint family".into());
+    };
+    rings[0].engine = current[0].endpoints[2].engine;
+    rings[1] = dormant;
+    rings[1].progress.route.doorbell = 0x0010_00a9_9114;
+    let HostEndpoints::Reo(rings) = &mut independent[1].endpoints else {
+        return Err("wrong endpoint family".into());
+    };
+    rings[0] = current[1].endpoints[2];
+    rings[1] = current[1].endpoints[3];
+    assert_eq!(session.verify_host(&independent, &prefetch), Ok(()));
+    current[0].endpoints[3].progress.route.doorbell = 0x0010_00a9_9114;
+    assert_eq!(session.verify_member(0, &current[0], &prefetch[0]), Ok(()));
+    assert_eq!(session.original()[0].endpoints[3], dormant);
+
+    let mut changed = current[0];
+    changed.endpoints[3].progress.route.doorbell += 1;
+    assert_eq!(
+        session.verify_member(0, &changed, &prefetch[0]),
+        Err(FetchError::Admission(Error::Busy))
+    );
+    changed = current[0];
+    changed.endpoints[3].progress.route.pointer_read = 0x1000;
+    assert_eq!(
+        session.verify_member(0, &changed, &prefetch[0]),
+        Err(FetchError::Admission(Error::Busy))
+    );
+    changed = current[0];
+    changed.endpoints[3].engine = 0x10;
+    assert!(matches!(
+        session.verify_member(0, &changed, &prefetch[0]),
+        Err(FetchError::Admission(Error::Changed { .. }))
+    ));
+    changed = current[0];
+    changed.endpoints[2].progress.route.doorbell += 4;
+    assert!(matches!(
+        session.verify_member(0, &changed, &prefetch[0]),
+        Err(FetchError::Admission(Error::Changed {
+            difference: EndpointDifference {
+                field: EndpointField::Doorbell,
+                ..
+            },
+            ..
+        }))
+    ));
+    Ok(())
+}
