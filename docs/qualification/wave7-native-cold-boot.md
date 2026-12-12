@@ -1317,3 +1317,21 @@ words remain distinguishable; transport/identity failure stops the
 diagnostic. No direct LMAC host access, stage-1 write, WSIB reset
 or production retirement changes. 83 focused hosted tests pass;
 final strict lint and linked ARM64 admission pending at this checkpoint.
+
+#### Early DMAC candidate admission and physical handoff
+
+The exact diagnostic source `d66a50014ba167a9d485a375cb5c7acbfb5fc589`
+passed 83 focused hosted tests, focused strict Clippy, and retained fourth
+FIT kernel ARM64 module admission. Maximum compiled frame is 2048 bytes
+against the 2048-byte limit. Module SHA256:
+`4bc2bb97fb7586151013678b395a97791720bcfc62b0e4e39d9c8d994eb14b65`.
+Admission receipt: `wave7-early-dmac-20261212-1639/linked`.
+Three unrelated existing all-target test lint failures remain on this
+integration branch (platform_lifecycle, monitor, monitor_status).
+The physical preflight confirmed the previous parked boot, all three
+remote processors running, Ethernet reachable and stock bootcmd restored.
+The staged-FIT verification tool request was blocked before execution;
+no new boot environment write or cold transition was performed. Physical
+receipt: `wave7-early-dmac-physical-trial-20261212-1644`. Do not request
+operator power removal until the staged FIT is verified and the one-shot
+boot is armed. The persistent #404 hold remains.
