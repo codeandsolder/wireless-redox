@@ -82,7 +82,7 @@ impl Capture {
                 .find(|&(_, base)| (base..=base + 12).contains(&address)) =>
             {
                 return Ok(match address - base {
-                    0 => 0x1000 * (index as u32 + 1),
+                    0 => [0x1000, 0x2000, 0x3000][index],
                     4 => [2048, 256, 128][index],
                     8 | 12 => 0,
                     _ => return Err(address),
@@ -305,6 +305,15 @@ impl PseCapture {
             "pending" => GateObservation::Pending,
             _ => return None,
         };
+        Self::parse_words(scenario, phase, expected, fields)
+    }
+
+    fn parse_words(
+        scenario: &'static str,
+        phase: &'static str,
+        expected: GateObservation,
+        mut fields: impl Iterator<Item = &'static str>,
+    ) -> Option<Self> {
         let mut pse = [0; 15];
         let mut words = [0; 21];
         for word in pse.iter_mut().chain(words.iter_mut()) {
@@ -611,5 +620,90 @@ fn tx_ring_empty_cursors_use_transmit_semantics_and_stable_epoch() -> Result<(),
             Ok(GateObservation::Pending)
         );
     }
+    Ok(())
+}
+
+#[test]
+fn captured_power_policies_require_both_gate_and_transport_drain() -> Result<(), String> {
+    let layout = PcieGateLayout::qualify(Digests::WYSE).ok_or("qualified image")?;
+    let mut counts = [[0; 3]; 2];
+    for line in include_str!("fixtures/hif-arb-owner-wyse.txt").lines() {
+        if line.starts_with('#') {
+            continue;
+        }
+        let mut fields = line.split_whitespace();
+        let policy = fields.next().ok_or("missing policy")?;
+        let index = match policy {
+            "deep" => 0,
+            "full" => 1,
+            _ => return Err(format!("invalid policy: {line}")),
+        };
+        let phase = fields.next().ok_or("missing phase")?;
+        let suspended = match phase {
+            "held" => true,
+            "resumed" => false,
+            _ => return Err(format!("invalid phase: {line}")),
+        };
+        let expected = match fields.next() {
+            Some("confirmed") => GateObservation::Confirmed,
+            Some("pending") => GateObservation::Pending,
+            _ => return Err(format!("invalid result: {line}")),
+        };
+        let mut words = [0; 10];
+        for word in &mut words {
+            *word = u32::from_str_radix(fields.next().ok_or("missing register")?, 16)
+                .map_err(|error| error.to_string())?;
+        }
+        let transport = if suspended {
+            Some(
+                PseCapture::parse_words(policy, phase, GateObservation::Confirmed, fields)
+                    .ok_or("missing simultaneous transport capture")?,
+            )
+        } else {
+            assert!(fields.next().is_none());
+            None
+        };
+        let sample = |addr| -> Result<u32, u32> {
+            let index = match addr {
+                0x0221_bf74 => return Ok(7),
+                0x0221_bf78 => return Ok(0xe003_08c4),
+                0x0221_8aa8 => 0,
+                0x0221_8aac => 1,
+                0x0225_fef4 => 2,
+                0x0225_ff00 => 3,
+                0x820e_3000 => 4,
+                0x820e_3014 => 5,
+                0x820f_3000 => 6,
+                0x820f_3014 => 7,
+                0x0223_01a4 => 8,
+                // The queue-empty mask is not MAC gate ownership.
+                0x820c_80b4 => 9,
+                _ => {
+                    return transport.as_ref().map_or_else(
+                        || recovery_guard::read(addr).ok_or(addr),
+                        |capture| capture.read(addr),
+                    );
+                }
+            };
+            Ok(words[index])
+        };
+        assert_eq!(layout.observe(suspended, sample), Ok(expected), "{line}");
+        assert_eq!(
+            layout.observe(!suspended, sample),
+            Ok(GateObservation::Pending),
+            "{line}"
+        );
+        if suspended {
+            assert_eq!(
+                layout.observe_transport_idle(sample),
+                Ok(GateObservation::Confirmed),
+                "{line}"
+            );
+            counts[index][usize::from(expected == GateObservation::Pending)] += 1;
+        } else {
+            counts[index][2] += 1;
+        }
+    }
+    assert_eq!(counts, [[7, 33, 1], [40, 0, 1]]);
     Ok(())
 }
