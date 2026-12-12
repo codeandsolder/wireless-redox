@@ -1803,3 +1803,49 @@ On 2026-12-12 18:15:40Z, verified parked boot
 kernel note; rearmed sealed retained FIT, no image rewrite.
 Receipt admissions/wave7-wsib-pause-physical-trial-20261212/
 armed.sha256, lease.2ha7otI1. Await full cold power transition.
+
+#### WSIB pause trial: physical result
+
+Operator cold transition verified: new boot
+efd8e328-ac78-4c83-a1c8-6159bc15593d, original kernel note,
+all three remoteprocs initially offline, bootcmd=bootipq,
+bootfail=0. Dedicated wired route and expected MAC confirmed;
+fresh RAM-boot ED25519 key independently scanned on the same
+route and used with strict host-key checking. Exact admitted
+559f211b module loaded note 44e0b9b325c6b1b39a6896c85a2a41017023090e5c9697576ab489769997c9af.
+Both members reached runtime and addressed REO flush/unblock
+completed successfully. DMAC original 0x21 -> 0x20, PMAC
+0xc00 -> 0x1c00 on both. WSIB gate returned Access(EBUSY)
+before completion; no successful WSIB receipt, no WLAN OFF
+or aggregate idle trial. No QMI diagnostic rejection or
+logged host-hold mismatch preceding the failure. Current
+log does not distinguish an earlier gate revalidation
+mismatch from an unlogged owner/access failure, nor prove
+whether a WSIB write was issued. Do not claim that WSIB
+hardware rejected a write. One-shot epoch retained; all
+three remoteprocs running, original module loaded and
+wired management remains accessible.
+
+Before peer hold, 0x906020 = 0x03870cf1 on both, matching
+0x01800000; after DMAC gate it no longer matches on either.
+The aggregate 0x9030a4 initially 0x6f on both, after DMAC
+0x67/0x6f, after PMAC 0x67/0x67, expected 0x7f. Thus bits
+3 and 4 are missing in the final sampled word. PMAC0
+0xa89288 initially 0x0195f30d on both, after DMAC and PMAC
+0x0094f10c/0x0195f30d: only member 0 loses the expected
+0x01800000 predicate. 0x909020 and 0xb3c004 unavailable
+(0xdeadc0de), not zero. All four PMAC credit words zero
+throughout, HWMLO predicates match throughout, WSIB status
+0xf; SFM diagnostic words zero. Last observed WSIB control
+zero on both before entering failed gate operation.
+These findings narrow remaining work to the failed
+DMAC/PMAC and MXI conditions, not PMAC credit exhaustion.
+Next: locate exact early gate/access failure (log stage,
+member, actual and held words), add MXI observations and
+resolve the missing aggregate status bits before choosing
+another write experiment.
+
+Receipt admissions/wave7-wsib-pause-physical-trial-20261212/
+terminal.sha256; start.rc=1; verified all terminal artifacts.
+Temporary lease released; persistent issue 404 hold retained.
+No second insertion, reset or FIT modification.
