@@ -6,6 +6,8 @@
 //! a proof of RXDMA post-OFF persistence, engine idle, or fabric isolation.
 
 use super::rxdma::{ReadError, word};
+
+pub mod fetch;
 use crate::{
     ce_hw::Chip,
     dp_hw::{observation, peer},
@@ -314,6 +316,7 @@ pub struct Session {
     origins: [Identity; 2],
     original: [Sample; 2],
     closed: [u8; 2],
+    expected_engine: [[u32; 4]; 2],
     pending: Option<Operation>,
 }
 
@@ -366,6 +369,9 @@ impl Session {
             origins,
             original,
             closed: [0; 2],
+            expected_engine: original
+                .each_ref()
+                .map(|sample| sample.endpoints.map(|endpoint| endpoint.engine)),
             pending: None,
         })
     }
@@ -399,6 +405,47 @@ impl Session {
         self.pending.is_none() && self.closed == [self.configured(0), self.configured(1)]
     }
 
+    fn verify_endpoint(
+        &self,
+        endpoint: &Endpoint,
+        member: usize,
+        index: usize,
+        ring: MloRing,
+        enabled: bool,
+        expected_engine: &[[u32; 4]; 2],
+    ) -> Result<(), Error> {
+        let mut expected = self.original[member].endpoints[index];
+        expected.engine = expected_engine[member][index];
+        endpoint.verify(&expected, member, ring, enabled)
+    }
+
+    fn verify_current(
+        &self,
+        current: &[Sample; 2],
+        closed: [u8; 2],
+        expected_engine: &[[u32; 4]; 2],
+    ) -> Result<(), Error> {
+        for (member, sample) in current.iter().enumerate() {
+            if sample.boot != self.origins[member].boot
+                || sample.chip != self.original[member].chip
+                || sample.family != self.original[member].family
+            {
+                return Err(Error::Topology(peer::TopologyError::Foreign));
+            }
+            for (index, (ring, endpoint)) in sample
+                .family
+                .rings(sample.chip)
+                .into_iter()
+                .zip(sample.endpoints)
+                .enumerate()
+            {
+                let enabled = endpoint.geometry.configured() && closed[member] & (1 << index) == 0;
+                self.verify_endpoint(&endpoint, member, index, ring, enabled, expected_engine)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Recheck both original inventories and obtain the next single write.
     ///
     /// The current sample must follow any previous write. No second write
@@ -419,29 +466,7 @@ impl Session {
                 .ok_or(Error::PendingRing)?;
             closed[operation.member] |= 1 << index;
         }
-        for (member, sample) in current.iter().enumerate() {
-            if sample.boot != self.origins[member].boot
-                || sample.chip != self.original[member].chip
-                || sample.family != self.original[member].family
-            {
-                return Err(Error::Topology(peer::TopologyError::Foreign));
-            }
-            for (index, (ring, endpoint)) in sample
-                .family
-                .rings(sample.chip)
-                .into_iter()
-                .zip(sample.endpoints)
-                .enumerate()
-            {
-                let enabled = endpoint.geometry.configured() && closed[member] & (1 << index) == 0;
-                endpoint.verify(
-                    &self.original[member].endpoints[index],
-                    member,
-                    ring,
-                    enabled,
-                )?;
-            }
-        }
+        self.verify_current(current, closed, &self.expected_engine)?;
         self.closed = closed;
         self.pending = None;
         for index in 0..4 {
@@ -513,7 +538,14 @@ impl Session {
             let rings = original.family.rings(original.chip);
             for (index, endpoint) in endpoints.iter().copied().enumerate() {
                 let index = index + start;
-                endpoint.verify(&original.endpoints[index], member, rings[index], false)?;
+                self.verify_endpoint(
+                    &endpoint,
+                    member,
+                    index,
+                    rings[index],
+                    false,
+                    &self.expected_engine,
+                )?;
             }
         }
         Ok(())
