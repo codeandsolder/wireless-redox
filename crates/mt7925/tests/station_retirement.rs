@@ -71,6 +71,8 @@ fn exact_peer_removal_and_all_access_categories() -> Result<(), ()> {
             (0x0221_bf50, 0xe002_a836),
             (0x0221_9938, 0xe009_9612),
             (0x0221_99c0, 0xe009_9764),
+            (0x0221_9954, 0x2d),
+            (0x0221_9958, 0xe002_b256),
             (active, 0x00ff_0000),
             (mld, 0xffff_0000),
             (0x820c_0600, u32::MAX),
@@ -151,6 +153,9 @@ fn changing_station_state_or_layout_is_not_clean() -> Result<(), ()> {
         (0x0223_4074, 0, Observation::Pending),
         (0x0221_bf50, 0, Observation::LayoutMismatch),
         (0x0221_bf4c, u32::MAX, Observation::Unavailable),
+        (0x0221_9954, 0, Observation::LayoutMismatch),
+        (0x0221_9958, 0, Observation::LayoutMismatch),
+        (0x0221_9958, u32::MAX, Observation::Unavailable),
         (0x0221_bfc0, 0, Observation::LayoutMismatch),
         (0x0223_009c, 1, Observation::Recovery),
         (0x0223_009c, 0x100, Observation::Recovery),
@@ -169,6 +174,8 @@ fn changing_station_state_or_layout_is_not_clean() -> Result<(), ()> {
                 0x0221_bf50 => Ok(0xe002_a836),
                 0x0221_9938 => Ok(0xe009_9612),
                 0x0221_99c0 => Ok(0xe009_9764),
+                0x0221_9954 => Ok(0x2d),
+                0x0221_9958 => Ok(0xe002_b256),
                 0x0223_3fb0 => Ok(0x00ff_0000),
                 0x0223_4074 => Ok(0xffff_0000),
                 0x820c_0600 | 0x820c_0700 | 0x820c_0800 | 0x820c_0900 => Ok(u32::MAX),
@@ -212,6 +219,8 @@ fn captured_mlo_traffic_and_retired_registers() -> Result<(), ()> {
                     0x0221_bf50 => Ok(0xe002_a836),
                     0x0221_9938 => Ok(0xe009_9612),
                     0x0221_99c0 => Ok(0xe009_9764),
+                    0x0221_9954 => Ok(0x2d),
+                    0x0221_9958 => Ok(0xe002_b256),
                     0x0223_3fb0 => Ok(state[0]),
                     0x0223_4074 => Ok(state[1]),
                     0x0223_40b0 => Ok(state[2]),
@@ -379,6 +388,8 @@ fn retirement_requires_three_uninterrupted_qualified_samples() -> Result<(), ()>
         0x0221_bf50 => Ok(0xe002_a836),
         0x0221_9938 => Ok(0xe009_9612),
         0x0221_99c0 => Ok(0xe009_9764),
+        0x0221_9954 => Ok(0x2d),
+        0x0221_9958 => Ok(0xe002_b256),
         0x0223_3fb0 => Ok(0x00ff_0000),
         0x0223_4074 => Ok(0xffff_0000),
         0x820c_0600 | 0x820c_0700 | 0x820c_0800 | 0x820c_0900 => Ok(u32::MAX),
@@ -485,6 +496,8 @@ fn captured_private_owners_and_residual_ownership() -> Result<(), ()> {
                 0x0221_bf50 => Some(0xe002_a836),
                 0x0221_9938 => Some(0xe009_9612),
                 0x0221_99c0 => Some(0xe009_9764),
+                0x0221_9954 => Some(0x2d),
+                0x0221_9958 => Some(0xe002_b256),
                 0x0223_3f98 => Some(row[0]),
                 0x0223_3fac => Some(row[1]),
                 0x0223_3fb0 => Some(row[2]),
@@ -535,6 +548,19 @@ fn captured_private_owners_and_residual_ownership() -> Result<(), ()> {
                     Ok(0x00ff_0000)
                 } else {
                     sample(addr)
+                })?,
+                Observation::Pending
+            );
+            continue;
+        }
+        if phase == "MLR_ENABLED" {
+            // The live occupied MLR entry prevents reuse independently
+            // of both the active station word and the private flag.
+            assert_eq!(
+                layout.observe(station, |addr| match addr {
+                    0x0223_3fb0 => Ok(0x00ff_0000),
+                    a if a == base + 0xf0 => Ok(0),
+                    _ => sample(addr),
                 })?,
                 Observation::Pending
             );
@@ -609,6 +635,8 @@ fn station_deferred_event_table_requires_exact_peer_absence() -> Result<(), ()> 
             0x0221_bf50 => Ok(0xe002_a836),
             0x0221_9938 => Ok(0xe009_9612),
             0x0221_99c0 => Ok(0xe009_9764),
+            0x0221_9954 => Ok(0x2d),
+            0x0221_9958 => Ok(0xe002_b256),
             0x820c_0600 | 0x820c_0700 | 0x820c_0800 | 0x820c_0900 => Ok(u32::MAX),
             a if a == base + 0x18 => Ok(0x00ff_0000),
             a if a == base + 0xdc => Ok(0xffff_0000),

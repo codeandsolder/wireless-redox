@@ -2101,3 +2101,37 @@ cleanup observation, not an independent hardware publication fence.
 Evidence: /home/jan/analysis/mt7925-station-fence-20261210/
 deferred-owner-table-20261212/run.log
 (SHA256 7ebfeae033584ca70f18a7b1f39624c6a7af0093e353a0e5b3a9ab29b436cab0).
+
+Positive MLR-owner qualification (2026-12-12): the captured SRAM
+station-command dispatch at 0x02219954 contains tag 0x2d and handler
+e002b256. This handler accepts the two mode/state bytes of the MLR
+information TLV and calls e003684c -> e003673c. The latter allocates
+a vacant record using e0036158, stores the original WCID at +0, and
+updates the state via e0036536. The firmware BSS ER event 0x53 tag 1
+at e00361ac reports WCID, MLR mode and state, plus two record fields
+in its 12-byte TLV. The related reference vendor header identifies
+the event as MLR FSM UPDATE (the reference's shorter TLV is not a
+complete model of this firmware's wire format). Removal e00367dc
+-> e0036266 clears the matching entry and does not synthesize a
+host DMA publication fence. The station observation now brackets
+the MLR command dispatch as well.
+
+Three leased stock Wyse/Asus association cycles applied an actual
+STA_REC tag 0x2d, length 8, mode 1, state 0 to the sole active lab
+peer. In all three, the initial empty record became 0x00010001,
+0x00000000 (WCID 1, mode 1) and the original disconnect cleared
+it to 0x0000ffff, 0x00000000. Both views agreed on the station
+and MLR words even in the two removal snapshots with unrelated
+timer-head changes. No other MLR entries were occupied. The new
+MLR_ENABLED fixture replays the observed positive owner state,
+and tests that it alone prevents retirement even if the private
+flag and active word are already clear. No new MLR feature is
+advertised by the native driver; this command was a lab stimulus.
+Both stock radios restored, lease released.
+
+Evidence: /home/jan/analysis/mt7925-station-fence-20261210/
+bss-er-20261212/{er-decoded.txt,handler-decoded.txt,bss_sampler.c,run.log},
+run.log SHA256
+855463d067285acfe03edd191faafe00d4fb3f9d6016aa2551be0b1e6f5a7213.
+The known MLR local producer is now covered by positive physical
+retirement evidence; general event visibility remains independent.

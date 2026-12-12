@@ -10,8 +10,8 @@ use crate::firmware;
 use crate::{board_policy::Digests, status::Station};
 
 mod bss;
-mod scheduler;
 mod private;
+mod scheduler;
 pub use bss::BssObservation;
 mod wtbl;
 pub use wtbl::Wtbl;
@@ -21,6 +21,28 @@ const STATION_STRIDE: u32 = 0x100;
 const ACTIVE: u32 = 0x18;
 const MLD: u32 = 0xdc;
 const QUEUES: [u32; 4] = [0x820c_0600, 0x820c_0700, 0x820c_0800, 0x820c_0900];
+
+// The station update, removal and MLR command dispatch belong to the
+// qualified layout. Check the tag and function independently.
+const DISPATCH: [(u32, u32); 6] = [
+    (0x0221_bf4c, 3),
+    (0x0221_bf50, 0xe002_a836),
+    (0x0221_9938, 0xe009_9612),
+    (0x0221_99c0, 0xe009_9764),
+    (0x0221_9954, 0x2d),
+    (0x0221_9958, 0xe002_b256),
+];
+
+fn dispatch<E>(read: &mut impl FnMut(u32) -> Result<u32, E>) -> Result<Observation, E> {
+    for (address, expected) in DISPATCH {
+        match read(address)? {
+            u32::MAX => return Ok(Observation::Unavailable),
+            word if word != expected => return Ok(Observation::LayoutMismatch),
+            _ => {}
+        }
+    }
+    Ok(Observation::Clean)
+}
 
 /// Exact firmware layout authority for station cleanup observation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -137,20 +159,9 @@ impl Layout {
         if let Some(fault) = firmware::observe_recovery(&mut read)? {
             return Ok(recovery_fault(fault));
         }
-        let mut guards = || {
-            Ok::<_, E>([
-                read(0x0221_bf4c)?,
-                read(0x0221_bf50)?,
-                read(0x0221_9938)?,
-                read(0x0221_99c0)?,
-            ])
-        };
-        let before = guards()?;
-        if before.contains(&u32::MAX) {
-            return Ok(Observation::Unavailable);
-        }
-        if before != [3, 0xe002_a836, 0xe009_9612, 0xe009_9764] {
-            return Ok(Observation::LayoutMismatch);
+        let before = dispatch(&mut read)?;
+        if before != Observation::Clean {
+            return Ok(before);
         }
         let base = self.station_base + u32::from(station.wlan) * STATION_STRIDE;
         let active = read(base + ACTIVE)?;
@@ -163,17 +174,12 @@ impl Layout {
         }
         let mld_after = read(base + MLD)?;
         let active_after = read(base + ACTIVE)?;
-        let after = [
-            read(0x0221_bf4c)?,
-            read(0x0221_bf50)?,
-            read(0x0221_9938)?,
-            read(0x0221_99c0)?,
-        ];
-        if after.contains(&u32::MAX) || [active, active_after, mld, mld_after].contains(&u32::MAX) {
+        if [active, active_after, mld, mld_after].contains(&u32::MAX) {
             return Ok(Observation::Unavailable);
         }
-        if after != before {
-            return Ok(Observation::LayoutMismatch);
+        let after = dispatch(&mut read)?;
+        if after != Observation::Clean {
+            return Ok(after);
         }
         if let Some(fault) = firmware::observe_recovery(&mut read)? {
             return Ok(recovery_fault(fault));

@@ -7,9 +7,9 @@ use super::{Layout, Observation};
 const PRIVATE_STRIDE: u32 = 0x124;
 const PRIVATE_POINTER: u32 = 0x14;
 const TIMER_HEAD_MAGIC: u32 = 0x0223_0e98;
-const EVENT_TABLE_BASE: u32 = 0x0223_7da0;
-const EVENT_TABLE_COUNT: u32 = 32;
-const EVENT_TABLE_STRIDE: u32 = 8;
+const MLR_TABLE_BASE: u32 = 0x0223_7da0;
+const MLR_TABLE_COUNT: u32 = 32;
+const MLR_TABLE_STRIDE: u32 = 8;
 
 impl Layout {
     pub(super) fn observe_private<E>(
@@ -61,12 +61,13 @@ impl Layout {
         clean &= first.to_le_bytes()[2] == 0 && second.to_le_bytes()[1] == 0;
 
         // e0036184 looks up the station in a 32-entry table used when
-        // constructing firmware event 0x53. e00367dc/e0036266 clear the
+        // constructing MLR FSM update event 0x53, tag 1. STA_REC tag
+        // 0x2d allocates it; e00367dc/e0036266 clear the
         // first matching entry on removal. Check every slot for this
         // WCID, including any unexpected residual duplicate. Other
         // stations may legitimately retain their own event records.
-        for slot in 0..EVENT_TABLE_COUNT {
-            let word = read(EVENT_TABLE_BASE + slot * EVENT_TABLE_STRIDE)?;
+        for slot in 0..MLR_TABLE_COUNT {
+            let word = read(MLR_TABLE_BASE + slot * MLR_TABLE_STRIDE)?;
             if word == u32::MAX {
                 return Ok(Observation::Unavailable);
             }
