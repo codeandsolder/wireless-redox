@@ -216,9 +216,7 @@ impl<S: Receive> DeferredRx<S> {
     /// Resume the original FIFO, without reordering or regenerating entries.
     pub(crate) fn resume(this: &Arc<Self>) -> Result {
         let mut inbox = this.inbox.lock();
-        if !inbox.gate.resume() {
-            return Err(EBUSY);
-        }
+        inbox.gate.resume().map_err(|_| EBUSY)?;
         Self::arm(this, &mut inbox);
         Ok(())
     }

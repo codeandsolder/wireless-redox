@@ -1248,6 +1248,13 @@ fn reversible_pause_retains_published_inventory_and_exact_owners() -> Test {
     let packet = check(router.with_terminal_owned(&mut reg, a, rejected.1, |_, _, packet| packet))?;
     assert_eq!(core::ptr::from_ref(packet.as_ref()), allocation);
 
+    assert_eq!(router.unpause(&reg, pause), Err(Error::STALE));
+    check(router.resume_internal(&reg, pause))?;
+    check(router.with_live(&mut reg, a, |_, _| ()))?;
+    assert_eq!(
+        router.with_admission(&mut reg, a, |_, _| ()),
+        Err(Error::BUSY)
+    );
     check(router.unpause(&reg, pause))?;
     assert_eq!(router.unpause(&reg, pause), Err(Error::STALE));
     check(router.with_live(&mut reg, a, |_, _| ()))?;
@@ -1346,6 +1353,11 @@ fn quiesce_rechecks_inventory_before_final_pause_and_can_roll_back() -> Test {
     assert_eq!(router.finish_pause(&reg, pause), Err(Error::STALE));
     check(router.finish_pause(&reg, next))?;
     assert_eq!(router.with_live(&mut reg, id, |_, _| ()), Err(Error::BUSY));
+    check(router.resume_internal(&reg, next))?;
+    assert_eq!(
+        router.with_admission(&mut reg, id, |_, _| ()),
+        Err(Error::BUSY)
+    );
     check(router.unpause(&reg, next))?;
     check(router.with_admission(&mut reg, id, |_, _| ()))?;
     Ok(())

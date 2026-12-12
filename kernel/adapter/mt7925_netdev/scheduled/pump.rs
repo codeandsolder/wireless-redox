@@ -25,7 +25,7 @@ use wireless_cfg80211::{
         control_port,
         production::{Reservation as CommandReservation, Response},
         station::{self, TxLink},
-        work::{Gate, Schedule},
+        work::{Gate as WorkGate, Schedule},
     },
 };
 use wireless_mac80211::{
@@ -337,7 +337,7 @@ struct Scratch {
 
 struct State {
     failed: bool,
-    gate: Gate,
+    gate: WorkGate,
     // Move only the box through worker dispatch. The immutable attempt and
     // receipt arena retain their original allocations across every wake.
     scratch: Option<KBox<Scratch>>,
@@ -415,7 +415,7 @@ where
             pin_init!(Self {
                 core, project, id, port, terminal, budget,
                 state <- kernel::new_mutex!(State {
-                    failed: false, gate: Gate::new(), scratch: Some(scratch),
+                    failed: false, gate: WorkGate::new(), scratch: Some(scratch),
                 }, "mt7925-shared-tx-pump"),
                 work <- DelayedWork::new(
                     kernel::c_str!("mt7925-shared-tx-work"), kernel::static_lock_class!(),
@@ -497,10 +497,12 @@ where
     /// Reevaluate retained scheduler work after native TX is ready.
     pub(crate) fn resume(this: &Arc<Self>) -> Result {
         let mut state = this.state.lock();
-        if state.failed || !state.gate.resume() {
+        if state.failed {
             return Err(EBUSY);
         }
-        reschedule(this.clone(), 0);
+        if state.gate.resume().map_err(|_| EBUSY)? == Schedule::Immediate {
+            reschedule(this.clone(), 0);
+        }
         Ok(())
     }
 

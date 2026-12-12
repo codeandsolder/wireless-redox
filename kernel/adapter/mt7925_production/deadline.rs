@@ -133,10 +133,12 @@ where
     /// Reevaluate original deadlines against the current clock.
     pub(crate) fn resume(this: &Arc<Self>) -> dispatch::Result<()> {
         let mut gate = this.gate.lock();
-        if !gate.bound || !gate.work.resume() {
+        if !gate.bound {
             return Err(dispatch::Error::BUSY);
         }
-        reschedule(this.clone(), 0);
+        if gate.work.resume().map_err(|_| dispatch::Error::BUSY)? == Schedule::Immediate {
+            reschedule(this.clone(), 0);
+        }
         Ok(())
     }
 

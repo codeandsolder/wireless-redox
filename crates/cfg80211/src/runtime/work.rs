@@ -28,6 +28,15 @@ pub enum Schedule {
     Delayed,
 }
 
+/// The original worker cannot be reopened.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ResumeError {
+    /// Terminal close has superseded the pause.
+    Sealed,
+    /// The original queued or running callback has not joined.
+    Unjoined,
+}
+
 /// A single deferred worker's wake, pause and terminal-close state.
 ///
 /// All methods are serialized with queue publication. Pause/close prevent
@@ -125,18 +134,22 @@ impl Gate {
         true
     }
 
-    /// Reopen a joined temporary pause. Always schedule one immediate pass
-    /// to reevaluate the retained producer, including elapsed deadlines.
-    /// A sealed or not-yet-joined worker cannot reopen.
-    #[must_use]
-    pub fn resume(&mut self) -> bool {
-        if self.admission != Admission::Paused || !self.joined() {
-            return false;
+    /// Restore the original worker after a joined pause. A resumed
+    /// worker is already restored; rollback must not schedule it again.
+    ///
+    /// # Errors
+    /// Terminal seal or the original callback has not joined.
+    pub fn resume(&mut self) -> Result<Schedule, ResumeError> {
+        match self.admission {
+            Admission::Open => return Ok(Schedule::None),
+            Admission::Sealed => return Err(ResumeError::Sealed),
+            Admission::Paused if !self.joined() => return Err(ResumeError::Unjoined),
+            Admission::Paused => {}
         }
         self.admission = Admission::Open;
         self.requested = true;
         self.work = Work::Queued;
-        true
+        Ok(Schedule::Immediate)
     }
 
     /// Permanently prevent rearming, including from later resume attempts.
@@ -240,15 +253,21 @@ impl DrainGate {
         true
     }
 
-    /// Reopen a joined temporary pause. Schedule separately while holding
-    /// the same FIFO lock, according to the actual retained entries.
-    #[must_use]
-    pub fn resume(&mut self) -> bool {
-        if self.admission != Admission::Paused || !self.joined() {
-            return false;
+    /// Restore a joined temporary pause. Schedule separately while
+    /// holding the same FIFO lock, according to the actual retained entries.
+    /// Already-open ingress is unchanged.
+    ///
+    /// # Errors
+    /// Terminal seal or the original callback has not joined.
+    pub fn resume(&mut self) -> Result<(), ResumeError> {
+        match self.admission {
+            Admission::Open => return Ok(()),
+            Admission::Sealed => return Err(ResumeError::Sealed),
+            Admission::Paused if !self.joined() => return Err(ResumeError::Unjoined),
+            Admission::Paused => {}
         }
         self.admission = Admission::Open;
-        true
+        Ok(())
     }
 
     /// Stop ingress permanently, but permit the existing entries to drain.

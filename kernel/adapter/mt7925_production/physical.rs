@@ -160,6 +160,10 @@ pub(crate) unsafe trait Host: Sized + Send + 'static {
         id: WiphyId,
         port: &Arc<Port<Physical<Self>>>,
     ) -> Result;
+    /// Stop original management and regulatory work, retaining the
+    /// actual receipts. Restore must be retryable after a partial pause.
+    fn pause_join(&mut self) -> Result;
+    fn resume(&mut self) -> Result;
     fn close(&mut self) -> Result;
     fn retired(&mut self, retired: &DeviceRetirement<'_, Physical<Self>>) -> Result;
 }
@@ -234,6 +238,7 @@ pub(crate) struct Physical<H: Host> {
     publication: Option<NativePublication<H>>,
     scan: Option<Arc<NativeScan<H>>>,
     deadline: Option<Arc<NativeDeadline<H>>>,
+    upper_paused: bool,
     closed: bool,
     retired: bool,
 }
@@ -366,6 +371,57 @@ impl<H: Host> Physical<H> {
         NativeDeadline::<H>::bind(slot.as_ref().ok_or(ENODEV)?)
     }
 
+    /// Block external work, join upper producers while internal callbacks
+    /// can still finish, then close internal admission. The PCI owner
+    /// must keep the original Port open until all these joins return.
+    /// On failure, retain the exact partial pause for rollback.
+    #[inline(never)]
+    pub(crate) fn pause_upper(&mut self) -> Result {
+        if self.closed || self.upper_paused {
+            return Err(EBUSY);
+        }
+        let publication = self.publication.as_mut().ok_or(ENODEV)?;
+        publication.begin_pause()?;
+        self.upper_paused = true;
+        publication.pause_hosts()?;
+        if let Some(deadline) = &self.deadline {
+            deadline.pause_join().map_err(errno)?;
+        }
+        if let Some(scan) = &self.scan {
+            scan.pause_join().map_err(errno)?;
+        }
+        self.host.pause_join()?;
+        self.rx.pause_join().map_err(errno)?;
+        publication.finish_pause()
+    }
+
+    /// Restore after a completed native resume or a verified awake
+    /// rollback. Internal callbacks must be admitted before their
+    /// workers rearm; new external commands are admitted last.
+    #[inline(never)]
+    pub(crate) fn resume_upper(&mut self) -> Result {
+        if self.closed {
+            return Err(ENODEV);
+        }
+        if !self.upper_paused {
+            return Ok(());
+        }
+        let publication = self.publication.as_mut().ok_or(ENODEV)?;
+        publication.resume_internal()?;
+        self.rx.resume().map_err(errno)?;
+        self.host.resume()?;
+        if let Some(scan) = &self.scan {
+            NativeScan::<H>::resume(scan).map_err(errno)?;
+        }
+        if let Some(deadline) = &self.deadline {
+            NativeDeadline::<H>::resume(deadline).map_err(errno)?;
+        }
+        publication.resume_hosts()?;
+        publication.unpause()?;
+        self.upper_paused = false;
+        Ok(())
+    }
+
     fn close_native(&mut self) -> Result {
         if self.closed {
             return Ok(());
@@ -388,6 +444,7 @@ impl<H: Host> Physical<H> {
             publication.close()?;
             publication.drain_software(&self.status)?;
         }
+        self.upper_paused = false;
         self.closed = true;
         Ok(())
     }
@@ -452,6 +509,7 @@ unsafe impl<H: Host> Frontend for Physical<H> {
             publication: None,
             scan: None,
             deadline: None,
+            upper_paused: false,
             closed: false,
             retired: false,
         })

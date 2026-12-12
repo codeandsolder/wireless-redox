@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
-use wireless_cfg80211::runtime::work::{Gate, Schedule};
+use wireless_cfg80211::runtime::work::{Gate, ResumeError, Schedule};
 
 #[test]
 fn queued_pause_joins_without_producer_execution_and_replays_wake() {
@@ -9,12 +9,12 @@ fn queued_pause_joins_without_producer_execution_and_replays_wake() {
     assert_eq!(gate.request(false), Schedule::None);
     assert!(!gate.joined());
     assert!(gate.pause());
-    assert!(!gate.resume());
+    assert_eq!(gate.resume(), Err(ResumeError::Unjoined));
     assert_eq!(gate.request(false), Schedule::None);
     assert!(!gate.begin());
     assert!(gate.joined());
-    assert!(gate.resume());
-    assert!(!gate.resume());
+    assert_eq!(gate.resume(), Ok(Schedule::Immediate));
+    assert_eq!(gate.resume(), Ok(Schedule::None));
     assert!(gate.begin());
     assert_eq!(gate.finish(false), Schedule::None);
     assert!(gate.joined());
@@ -27,10 +27,10 @@ fn running_pause_never_rearms_until_original_callback_joins() {
     assert!(gate.begin());
     assert!(gate.pause());
     assert_eq!(gate.request(true), Schedule::None);
-    assert!(!gate.resume());
+    assert_eq!(gate.resume(), Err(ResumeError::Unjoined));
     assert_eq!(gate.finish(true), Schedule::None);
     assert!(gate.joined());
-    assert!(gate.resume());
+    assert_eq!(gate.resume(), Ok(Schedule::Immediate));
     assert!(gate.begin());
     assert_eq!(gate.finish(true), Schedule::Delayed);
     assert_eq!(gate.request(true), Schedule::Immediate);
@@ -50,12 +50,12 @@ fn terminal_close_supersedes_pause_and_retains_queued_callback_until_flush() {
     gate.seal();
     assert!(gate.sealed());
     assert!(!gate.joined());
-    assert!(!gate.resume());
+    assert_eq!(gate.resume(), Err(ResumeError::Sealed));
     assert_eq!(gate.request(true), Schedule::None);
     assert!(!gate.begin());
     assert!(gate.joined());
     assert!(!gate.pause());
-    assert!(!gate.resume());
+    assert_eq!(gate.resume(), Err(ResumeError::Sealed));
     assert_eq!(gate.request(false), Schedule::None);
 }
 
@@ -69,7 +69,7 @@ fn terminal_close_during_execution_excludes_every_later_wake() {
     assert_eq!(gate.request(false), Schedule::None);
     assert_eq!(gate.finish(true), Schedule::None);
     assert!(gate.joined());
-    assert!(!gate.resume());
+    assert_eq!(gate.resume(), Err(ResumeError::Sealed));
 }
 
 #[test]
@@ -88,14 +88,14 @@ fn ordered_fifo_pause_preserves_entries_and_drains_on_seal() {
     fifo.push_back(3);
     assert_eq!(gate.finish(!fifo.is_empty()), Schedule::None);
     assert!(gate.joined());
-    assert!(gate.resume());
+    assert_eq!(gate.resume(), Ok(()));
     assert_eq!(gate.schedule(!fifo.is_empty()), Schedule::Immediate);
     assert!(gate.pause());
     assert!(!gate.begin());
     assert_eq!(fifo, [2, 3]);
     gate.seal();
     assert!(!gate.accepting());
-    assert!(!gate.resume());
+    assert_eq!(gate.resume(), Err(ResumeError::Sealed));
     assert_eq!(gate.schedule(!fifo.is_empty()), Schedule::Immediate);
     assert!(gate.begin());
     assert!(gate.consuming());

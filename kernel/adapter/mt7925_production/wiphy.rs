@@ -104,6 +104,12 @@ where
             .map_err(|error| Error::from_errno(error.linux()))
     }
 
+    pub(crate) fn resume_internal(&mut self) -> Result {
+        self.original
+            .resume_internal()
+            .map_err(|error| Error::from_errno(error.linux()))
+    }
+
     pub(crate) fn unpause(&mut self) -> Result {
         self.original
             .unpause()

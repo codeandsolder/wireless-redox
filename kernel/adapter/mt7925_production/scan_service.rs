@@ -714,10 +714,9 @@ where
     /// Reevaluate retained work immediately after a joined pause.
     pub(crate) fn resume(this: &Arc<Self>) -> DResult<()> {
         let mut gate = this.gate.lock();
-        if !gate.resume() {
-            return Err(DError::BUSY);
+        if gate.resume().map_err(|_| DError::BUSY)? == Schedule::Immediate {
+            reschedule(this.clone(), 0);
         }
-        reschedule(this.clone(), 0);
         Ok(())
     }
 

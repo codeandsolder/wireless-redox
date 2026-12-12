@@ -207,10 +207,20 @@ impl<P: ProfileSource, F: Frontend<P, genl::RequestBuffer>, G> DeviceRegistratio
         Ok(())
     }
 
+    /// Resume internal work, keeping new external operations excluded.
+    pub(crate) fn resume_internal(&mut self) -> dispatch::Result<()> {
+        let (DevicePhase::Quiescing(pause) | DevicePhase::Paused(pause)) = self.phase else {
+            return Err(dispatch::Error::BUSY);
+        };
+        self.core.resume_internal(pause)?;
+        self.phase = DevicePhase::Quiescing(pause);
+        Ok(())
+    }
+
     /// Reopen only this registration's retained pause, after the physical
     /// caller has completed resume (or a qualified suspend rollback).
     pub(crate) fn unpause(&mut self) -> dispatch::Result<()> {
-        let (DevicePhase::Quiescing(pause) | DevicePhase::Paused(pause)) = self.phase else {
+        let DevicePhase::Quiescing(pause) = self.phase else {
             return Err(dispatch::Error::BUSY);
         };
         self.core.unpause(pause)?;
@@ -574,6 +584,14 @@ impl<P: ProfileSource, F: Frontend<P, genl::RequestBuffer>, G> Core<P, F, G> {
             inventory, router, ..
         } = &mut *state;
         router.finish_pause(&inventory.registry(), pause)
+    }
+
+    fn resume_internal(&self, pause: native::Pause) -> dispatch::Result<()> {
+        let mut state = self.state.lock();
+        let State {
+            inventory, router, ..
+        } = &mut *state;
+        router.resume_internal(&inventory.registry(), pause)
     }
 
     fn unpause(&self, pause: native::Pause) -> dispatch::Result<()> {

@@ -185,6 +185,15 @@ impl<P: Frontend, T: Transmit> Interfaces<P, T> {
         self.table.get(id).ok()?.live()?.endpoint()
     }
 
+    /// Snapshot only published host endpoints. The physical caller
+    /// blocks new interface commands and joins lifecycle before copying
+    /// these references; it never pauses an endpoint under Core.
+    pub(crate) fn sleep_endpoints(&self) -> impl Iterator<Item = Arc<Endpoint<T>>> + '_ {
+        self.table
+            .iter()
+            .filter_map(|record| record.live()?.endpoint())
+    }
+
     /// Original endpoint reference remains accessible during and after
     /// unlocked unregister. It cannot authorize new host admission.
     pub(crate) fn retirement_endpoint(&self, id: InterfaceId) -> Option<Arc<Endpoint<T>>> {

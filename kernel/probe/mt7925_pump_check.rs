@@ -197,6 +197,12 @@ unsafe impl Host for WitnessHost {
     fn bind(&mut self, _: &Family<Self>, _: WiphyId, _: &Arc<Port<PciFrontend>>) -> Result {
         Ok(())
     }
+    fn pause_join(&mut self) -> Result {
+        Ok(())
+    }
+    fn resume(&mut self) -> Result {
+        Ok(())
+    }
     fn close(&mut self) -> Result {
         Ok(())
     }
@@ -216,6 +222,10 @@ static REGISTER_PHYSICAL: unsafe fn(
 #[used]
 static PUBLISH_PHYSICAL: fn(&mut PciFrontend, Arc<Port<PciFrontend>>) -> Result =
     PciFrontend::publish;
+#[used]
+static PAUSE_PHYSICAL: fn(&mut PciFrontend) -> Result = PciFrontend::pause_upper;
+#[used]
+static RESUME_PHYSICAL: fn(&mut PciFrontend) -> Result = PciFrontend::resume_upper;
 #[used]
 static CLOSE_PHYSICAL: fn(&mut PciFrontend) -> Result = PciFrontend::unpublish;
 #[used]
@@ -661,7 +671,8 @@ static TAKE_RETIRE: fn(&mut Interfaces, &Shared, InterfaceId, bool) -> DResult<C
 #[used]
 static RETIRE_PHYSICAL: unsafe fn(&mut Cleanup) -> Result = Interfaces::retire_physical;
 #[used]
-static RETIRE_FENCE: unsafe fn(&mut Cleanup) -> Result = Interfaces::release_after_producer_exclusion;
+static RETIRE_FENCE: unsafe fn(&mut Cleanup) -> Result =
+    Interfaces::release_after_producer_exclusion;
 #[used]
 static RETIRE_DEVICE: fn(
     &mut Cleanup,

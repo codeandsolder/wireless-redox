@@ -392,11 +392,16 @@ impl Callbacks {
 
     fn resume(&self) -> Result {
         let mut gate = self.0.gate.lock();
-        if !gate.bound || !gate.work.resume() {
+        if !gate.bound {
             return Err(EBUSY);
         }
         // A fault arriving during the pause still reaches containment.
-        reschedule(self.0.clone(), 0);
+        if gate.work.resume().map_err(|_| EBUSY)? == Schedule::Immediate {
+            reschedule(self.0.clone(), 0);
+        }
+        if gate.faulted {
+            return Err(EIO);
+        }
         Ok(())
     }
 
@@ -1331,6 +1336,29 @@ unsafe impl Host for Wyse {
             publisher: family.publisher,
         })
     }
+    fn pause_join(&mut self) -> Result {
+        self.callbacks.pause_join()?;
+        self.management
+            .pause_join()
+            .map_err(|error| Error::from_errno(error.linux()))?;
+        let destination = self.callbacks.0.destination.lock().clone().ok_or(ENODEV)?;
+        let mut pending = self.callbacks.0.pending.lock();
+        destination
+            .join_notice(&mut pending)
+            .map_err(|error| Error::from_errno(error.linux()))?;
+        if !pending.empty() || self.callbacks.0.gate.lock().faulted {
+            return Err(EBUSY);
+        }
+        Ok(())
+    }
+
+    fn resume(&mut self) -> Result {
+        self.management
+            .resume()
+            .map_err(|error| Error::from_errno(error.linux()))?;
+        self.callbacks.resume()
+    }
+
     fn close(&mut self) -> Result {
         // Stop wake producers, then join the single management FIFO
         // while its exact effect destination is still retained.

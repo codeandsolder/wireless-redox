@@ -302,6 +302,9 @@ impl<I: ProfileSource, F, G, R: PolicyProvider, T: Transmit<Route = InterfaceRou
     /// Reopen original data ingress only after notification join.
     pub(crate) fn resume(&self) -> DResult<()> {
         let mut phase = self.phase.lock();
+        if let Phase::Bound(ingress) = &mut *phase {
+            return ingress.join();
+        }
         let Phase::Paused(ingress) = &mut *phase else {
             return Err(dispatch::Error::STALE);
         };

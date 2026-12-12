@@ -748,6 +748,28 @@ where
         Ok(())
     }
 
+    /// Reopen internal callbacks after the native transport is awake,
+    /// while keeping new external operations excluded. Rollback before
+    /// the final pause is already in this phase.
+    ///
+    /// # Errors
+    /// Stale receipt, closed family or no longer published registration.
+    pub fn resume_internal<P: ProfileSource>(
+        &mut self,
+        registry: &Registry<'_, P>,
+        pause: Pause,
+    ) -> Result<()> {
+        self.open()?;
+        let device = self.device_mut(pause.id)?;
+        if !matches!(device.phase, Phase::Quiescing(current) | Phase::Paused(current) if current == pause)
+            || !registry.wiphy_live(pause.id)
+        {
+            return Err(Error::STALE);
+        }
+        device.phase = Phase::Quiescing(pause);
+        Ok(())
+    }
+
     /// Reopen only the exact original admission closure after the platform
     /// has completed the physical transition or rolled it back.
     ///
@@ -760,9 +782,7 @@ where
     ) -> Result<()> {
         self.open()?;
         let device = self.device_mut(pause.id)?;
-        if !matches!(device.phase, Phase::Quiescing(current) | Phase::Paused(current) if current == pause)
-            || !registry.wiphy_live(pause.id)
-        {
+        if device.phase != Phase::Quiescing(pause) || !registry.wiphy_live(pause.id) {
             return Err(Error::STALE);
         }
         device.phase = Phase::Live;
