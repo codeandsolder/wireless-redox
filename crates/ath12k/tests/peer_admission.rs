@@ -435,7 +435,7 @@ fn apply_fetch_step(
                 prefetch[member].consumers[index]
                     .as_mut()
                     .ok_or("not a consumer")?
-                    .timer = ReadResult::Word(op.word())
+                    .timer = ReadResult::Word(op.word());
             }
             FetchControl::Interval => current[member].endpoints[index].engine = op.word(),
         },
