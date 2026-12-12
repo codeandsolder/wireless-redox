@@ -1248,7 +1248,7 @@ identified earlier operations absent from the diagnostic source
 - Stage 2 calls b006dc24 / d0074640 with argument one, setting
   bit 7 at device offset 0xb3c000 (PD1 0xe5b3c000). The helpers
   subsequently conditionally read 0xb3d01c; PD1 also pulses bit 2
-  at 0xb60110. The full semantics and runtime prerequisites of
+  at 0xb60120. The full semantics and runtime prerequisites of
   this path have not yet been established.
 - Stage 3 invokes b00ee55c / d010bf6c and stores firmware-side
   timing and state; PD2 helper updates the original firmware
@@ -1296,7 +1296,7 @@ d05ce600 whose original format is "MLO_SSR WSIB-pause:%u done"
 conditionally reads 0xb3d01c a configured number of times; the
 loop has no value-based exit. It then invokes d0074560, pulsing
 WFSS_CC 0xb60124 bit 2 and writing 1 to 0xb3c004. PD1 b006dc24
-instead pulses 0xb60110 bit 2 in the corresponding path. Do not
+instead pulses 0xb60120 bit 2 in the corresponding path. Do not
 infer a successful idle acknowledgement from the status reads
 or reproduce the reset as a single WSIB register write.
 
@@ -1538,7 +1538,7 @@ the upper halfword (default 20) as a fixed read count. Each reads
 PD1 b0342700 and PD2 d03670a0 multiply delay argument by 24
 and wait on the 64-bit c31:30 counter (24 ticks per unit; clock
 frequency not independently measured here). The reset helper then
-sets bit 2 of WFSS_CC (PD1 0xb60110, PD2 0xb60124), delay(100),
+sets bit 2 of WFSS_CC (PD1 0xb60120, PD2 0xb60124), delay(100),
 clears bit 2, and writes 1 at 0xb3c004. Post-reset/unpause writes
 0 at 0xb3c004 on the observed configuration branch. Initialized
 defaults are not proof that runtime overrides never change them.
@@ -1695,3 +1695,56 @@ lease released; persistent #404 hold remains. Keep this boot
 parked. Next investigation should instrument the already mapped
 vendor stage-ten DMCMN and PMAC idle predicates and resolve stage-two
 WSIB pause semantics before selecting the next controlled experiment.
+
+#### Stage-two pause-only candidate and vendor diagnostic predicates
+
+Candidate 559f211bd4295d48ceceed02b30649ccb9671225 retains both
+physically qualified early gates, then holds WSIB bit 7 at
+0xb3c000 on both members. Expected baseline 0 -> 0x80.
+The same typed paired-gate machinery rechecks both full words
+and all earlier gates during each write and before each member's
+WLAN OFF. It does NOT pulse WFSS_CC or drive Master Sync, nor
+claim to implement the entire vendor stage-two routine.
+No new DSP writes or direct host LMAC MMIO accesses.
+
+Refactored sequential QMI predicate observations into one shared
+reader that retains every original read result and individual
+Some(true), Some(false), or None (unavailable/refused) verdict.
+Families are sampled before peer hold, after cache restore,
+after DMAC, after PMAC bit12 and after WSIB pause:
+- pmac-credit: existing four low-14-bit zero checks.
+- stage-ten: 0x906020/0x909020 & 0x01800000 == 0x01800000,
+  full 0x9030a4 == 0x7f, PMAC0 0xa89288 with same mask.
+- hwmlo: PMAC0+0x24170 low four bits zero, +0x243a0 low three
+  bits zero, and WSIB 0xb3d01c low two bits both set.
+  These are individual comparisons, not the complete recovery
+  state machine. PD2 d007db90..d007dc34 allows an alternate
+  exit after 30 iterations when 0xb3d01c bits 0/1 are set
+  and (PMAC+0x24170 & 0xd)==4. Next d007dc38..d007dc7c
+  checks +0x243a0 & 7 == 0; d007dc80..d007dcd4 checks
+  WSIB bits 0 and 1 from separate reads. Each loop has a
+  1000-iteration bound. Previous physical WSIB value 0xf
+  already satisfies the latter bit test. This is not a
+  terminal DMA fence.
+Raw additional observations: 0xb3c004 (master-sync control),
+0xaa12cc (SFM clear), 0xa870e0 (SFM overflow), all original
+firmware-relative offsets; no writes to these words.
+
+Correction to earlier stage-two address transcription: exact PD1
+b006dc90..b006dca0 loads r17 with signed immediate -0x1a49fee0,
+i.e. 0xe5b60120, not 0xe5b60110. The PD1 device offset is
+0xb60120, PD2 d0074570 uses 0xb60124. Both assert bit 2,
+delay(100), clear bit 2, then write 1 to 0xb3c004 (log
+"WSIB Reset done & Master sync high"). The post-reset helper
+performs its fixed-count reads then writes zero to 0xb3c004
+(log "WSIB-idle:%u & Master sync low"), unless the reset
+option byte bit7 requires assertion. Initialized config
+PD1 b0464858 / PD2 d04cd1e0 = 0x00000250. No QMI pulse timing
+equivalence assumed. These reset operations are not in the
+pause-only candidate.
+
+Host focused tests passed 90/90, including exact WSIB write
+encoding and masked versus full-word predicate tests. Clippy's
+first pass requested a doc paragraph separator, corrected by
+adceb3634cee73e240592030ecb740005a0f08aa (doc only).
+Qualification: admissions/wave7-wsib-pause-20261212.
