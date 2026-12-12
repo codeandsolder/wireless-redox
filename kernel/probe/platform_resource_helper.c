@@ -6,9 +6,26 @@
 #include <linux/ioport.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/of_address.h>
 #include <linux/of_graph.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
+#include <linux/string.h>
+
+/* Only unsolicited startup indications and cross-member barriers use
+ * this budget. QMI transactions, HTC responses and refill retain their
+ * protocol-specific clocks. Read once before the original group starts.
+ */
+static unsigned int startup_wait_ms = 60000;
+module_param(startup_wait_ms, uint, 0444);
+MODULE_PARM_DESC(startup_wait_ms, "Asynchronous native startup wait per phase in milliseconds (nonzero)");
+
+u32 wireless_redox_startup_wait_ms(void);
+
+u32 wireless_redox_startup_wait_ms(void)
+{
+	return startup_wait_ms;
+}
 
 struct wireless_redox_range {
 	u64 base;
@@ -29,10 +46,29 @@ struct wireless_redox_platform_info {
 int wireless_redox_platform_info(struct device *device,
 				 struct wireless_redox_platform_info *info);
 int wireless_redox_platform_dma_mask(struct device *device);
+int wireless_redox_recovery_pcie(struct device *device, u64 address);
 int wireless_redox_platform_xo_get(struct device *device, void **handle);
 void wireless_redox_platform_xo_put(void *handle);
 int wireless_redox_platform_claim(u64 base, u64 bytes);
 void wireless_redox_platform_release(u64 base, u64 bytes);
+
+int wireless_redox_wave7_board_id(struct device *device, u32 *board_id);
+
+int wireless_redox_wave7_board_id(struct device *device, u32 *board_id)
+{
+	struct device_node *node = device->of_node;
+	int count;
+
+	if (!dev_is_platform(device) || !node ||
+	    !of_machine_is_compatible("acer,wave7"))
+		return -ENODEV;
+	if (!of_property_present(node, "qcom,board_id"))
+		return -ENOENT;
+	count = of_property_count_u32_elems(node, "qcom,board_id");
+	if (count != 1)
+		return -EINVAL;
+	return of_property_read_u32(node, "qcom,board_id", board_id);
+}
 
 static int wireless_redox_platform_reservation(struct device_node *node,
 					       const char *name,
@@ -127,6 +163,63 @@ int wireless_redox_platform_info(struct device *device,
 		return ret;
 	return wireless_redox_platform_reservation(node, "mlo-global-mem",
 						   false, &info->mlo);
+}
+
+/*
+ * The Wave7 QCN6432 is attached to a firmware-owned PCIe controller, not
+ * a Linux-enumerated endpoint. Validate the original board slot and its
+ * disabled host controller's named DBI aperture before claiming one word.
+ * Never map a live Linux PCI host's registers or guess a slot from an IRQ.
+ */
+int wireless_redox_recovery_pcie(struct device *device, u64 address)
+{
+	struct device_node *node;
+	struct resource dbi;
+	const char *status;
+	u32 slot, domain;
+	int index, ret;
+	bool found = false;
+
+	if (!dev_is_platform(device) || !device->of_node ||
+	    !of_machine_is_compatible("acer,wave7") ||
+	    !of_device_is_compatible(device->of_node, "qcom,qcn6432-wifi"))
+		return -ENODEV;
+
+	if (of_property_count_u32_elems(device->of_node, "qcom,pci_slot_id") != 1 ||
+	    of_property_read_u32(device->of_node, "qcom,pci_slot_id", &slot) ||
+	    slot != 1)
+		return -EINVAL;
+
+	for_each_compatible_node(node, NULL, "qcom,pcie-ipq5332") {
+		if (of_property_read_u32(node, "linux,pci-domain", &domain) ||
+		    domain != slot)
+			continue;
+
+		ret = -EINVAL;
+		if (found || of_device_is_available(node) ||
+		    of_property_read_string(node, "status", &status) ||
+		    strcmp(status, "disabled"))
+			goto out;
+
+		index = of_property_match_string(node, "reg-names", "dbi");
+		if (index < 0)
+			goto out;
+		ret = of_address_to_resource(node, index, &dbi);
+		if (ret)
+			goto out;
+		ret = -EINVAL;
+		if (!(dbi.flags & IORESOURCE_MEM) || dbi.end < dbi.start ||
+		    resource_size(&dbi) < 0x888 ||
+		    address < dbi.start || address - dbi.start != 0x884)
+			goto out;
+
+		found = true;
+	}
+
+	return found ? 0 : -ENODEV;
+out:
+	of_node_put(node);
+	return ret;
 }
 
 int wireless_redox_platform_dma_mask(struct device *device)
@@ -343,3 +436,32 @@ void wireless_redox_platform_module_release(void)
 {
 	module_put(THIS_MODULE);
 }
+
+#ifdef WIRELESS_REDOX_COLD_BOOT
+#include <linux/panic.h>
+
+int wireless_redox_coldboot_validate(void);
+
+int wireless_redox_coldboot_validate(void)
+{
+	struct device_node *chosen;
+	bool diagnostic;
+
+	if (IS_ENABLED(CONFIG_MODULE_UNLOAD) || IS_ENABLED(CONFIG_WATCHDOG) ||
+	    IS_ENABLED(CONFIG_MAGIC_SYSRQ) || IS_ENABLED(CONFIG_KEXEC_CORE) ||
+	    IS_ENABLED(CONFIG_CRASH_DUMP) || IS_ENABLED(CONFIG_OF_DYNAMIC) ||
+	    IS_ENABLED(CONFIG_DEBUG_FS) || READ_ONCE(panic_timeout) != 0 ||
+	    !of_machine_is_compatible("acer,wave7"))
+		return -EPERM;
+
+	chosen = of_find_node_by_path("/chosen");
+	if (!chosen)
+		return -ENODEV;
+	diagnostic = of_property_read_bool(chosen,
+					  "wireless-redox,coldboot-diagnostic");
+	of_node_put(chosen);
+
+	/* This marker is image identity, never a physical reset witness. */
+	return diagnostic ? 0 : -EPERM;
+}
+#endif

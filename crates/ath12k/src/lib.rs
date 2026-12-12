@@ -106,6 +106,7 @@ pub mod sounding;
 pub mod spatial_reuse_control;
 pub mod srng;
 pub mod srng_hw;
+pub mod startup_wait;
 pub mod tcl;
 pub mod transport;
 pub mod tso_admission;

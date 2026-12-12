@@ -4,6 +4,7 @@ use wireless_ath12k::{
     ce_hw::Chip,
     platform_group::{Assembly, Binding, Error, Node, NodeId, Topology},
     qmi_group,
+    radio_profile::Wave7Rf,
     transport::BootIdentity,
 };
 
@@ -43,7 +44,10 @@ const WAVE1: Node = Node {
 const fn binding(node: Node, device: NonZeroU64, mlo: Option<bool>) -> Binding {
     Binding {
         node: node.id,
-        chip: node.chip,
+        rf: match node.chip {
+            Chip::Ipq5332 => Wave7Rf::Integrated,
+            Chip::Qcn6432 => Wave7Rf::External5,
+        },
         boot: BootIdentity {
             device,
             generation: NonZeroU64::MIN,
@@ -100,6 +104,47 @@ fn actual_wave7_ring_is_independent_of_probe_order() -> Result<(), Error> {
     );
     group.withdraw(first)?;
     assert_eq!(group.plan().err(), Some(Error::Incomplete));
+    Ok(())
+}
+
+#[test]
+fn wave7_physical_backend_accepts_only_its_original_qualified_ring() -> Result<(), Error> {
+    assert!(Topology::new(&[WAVE0, WAVE1])?.wave7_pair());
+    assert!(Topology::new(&[WAVE1, WAVE0])?.wave7_pair());
+    assert!(
+        !Topology::new(&[Node {
+            next: None,
+            previous: None,
+            ..WAVE0
+        }])?
+        .wave7_pair()
+    );
+    assert!(!Topology::new(&[N0, N1, N2])?.wave7_pair());
+    // Valid generic ring, but the wrong controller for this board.
+    assert!(
+        !Topology::new(&[
+            Node {
+                controller: false,
+                ..WAVE0
+            },
+            Node {
+                controller: true,
+                ..WAVE1
+            },
+        ])?
+        .wave7_pair()
+    );
+    // Valid generic ring with two devices of the same chip family.
+    assert!(
+        !Topology::new(&[
+            WAVE0,
+            Node {
+                chip: Chip::Ipq5332,
+                ..WAVE1
+            }
+        ])?
+        .wave7_pair()
+    );
     Ok(())
 }
 
@@ -198,7 +243,7 @@ fn seal_transfers_exact_resources_in_physical_order() -> Result<(), Error> {
     assert_eq!(
         group.admit(
             Binding {
-                chip: Chip::Qcn6432,
+                rf: Wave7Rf::External5,
                 ..first
             },
             &mut a
@@ -314,5 +359,40 @@ fn incomplete_remove_and_failed_unbind_never_reopen() -> Result<(), Error> {
         callbacks.detach(first)?;
         assert_eq!(callbacks.reapable(), !quarantine);
     }
+    Ok(())
+}
+
+#[test]
+fn rf_selection_is_part_of_the_original_boot_binding() -> Result<(), Error> {
+    use wireless_ath12k::platform_group::Bindings;
+
+    let order = Topology::new(&[WAVE0, WAVE1])?;
+    let integrated = binding(WAVE0, NonZeroU64::MIN, None);
+    let five = binding(WAVE1, NonZeroU64::MIN.saturating_add(1), None);
+    let six = Binding {
+        rf: Wave7Rf::External6,
+        ..five
+    };
+    let mut group = Assembly::new(order);
+    let mut callbacks = Bindings::new(order);
+    group.admit(integrated, &mut Some(0))?;
+    group.admit(five, &mut Some(1))?;
+    callbacks.admit(integrated)?;
+    callbacks.admit(five)?;
+    assert!(!callbacks.contains(six));
+    assert_eq!(group.withdraw(six), Err(Error::Foreign));
+    assert_eq!(group.withdraw(five)?, 1);
+    let replacement = Binding {
+        boot: BootIdentity {
+            generation: five.boot.generation.saturating_add(1),
+            ..five.boot
+        },
+        ..six
+    };
+    group.admit(replacement, &mut Some(2))?;
+    let (plan, owners) = group.seal()?;
+    assert_eq!(plan.inventory().device_index(five.boot), None);
+    assert_eq!(plan.inventory().device_index(replacement.boot), Some(1));
+    assert_eq!(owners[1], Some(2));
     Ok(())
 }

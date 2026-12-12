@@ -7,7 +7,10 @@
 //! NIC inventory and explicit frontend limits. The profile does not confer
 //! regulatory or association authority, and never enables 320 MHz or MLO.
 
-use wireless_ieee80211::channel::{Band, Channel};
+use wireless_ieee80211::{
+    channel::{Band, Channel},
+    phy::capability::{Eht, He, Ht, Vht},
+};
 
 use crate::{
     capability::{Capabilities, Phy},
@@ -214,56 +217,6 @@ pub enum Error {
     Geometry,
     /// No jointly supported band.
     NoBand,
-}
-
-/// HT wire advertisement (little-endian MCS bytes).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Ht {
-    /// HT capability word.
-    pub cap: u16,
-    /// AMPDU exponent.
-    pub factor: u8,
-    /// Minimum MPDU spacing encoding.
-    pub density: u8,
-    /// Complete supported MCS field.
-    pub mcs: [u8; 16],
-}
-
-/// VHT wire advertisement.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Vht {
-    /// Capability word.
-    pub cap: u32,
-    /// RX/TX MCS maps and highest-rate fields.
-    pub mcs: [u8; 8],
-}
-
-/// HE wire advertisement.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct He {
-    /// MAC capability bytes.
-    pub mac: [u8; 6],
-    /// PHY capability bytes.
-    pub phy: [u8; 11],
-    /// <=80, 160 and 80+80 MHz RX/TX maps, in wire order.
-    pub mcs: [u8; 12],
-    /// PPE threshold storage.
-    pub ppe: [u8; 25],
-    /// 6 GHz capabilities, zero for other bands.
-    pub six_ghz: [u8; 2],
-}
-
-/// EHT wire advertisement.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Eht {
-    /// MAC capability bytes.
-    pub mac: [u8; 2],
-    /// PHY capability bytes.
-    pub phy: [u8; 9],
-    /// Kernel union: 20 MHz-only station or <=80/160/320 maps.
-    pub mcs: [u8; 9],
-    /// EHT PPE threshold storage.
-    pub ppe: [u8; 32],
 }
 
 /// Resolved band. All fields are private to prevent mutation after derivation.
@@ -661,24 +614,9 @@ impl Profile {
     /// overlapping/touching 20 MHz intervals merge, gaps remain gaps.
     /// No wider operating channel is authorized by this projection.
     pub fn spectral_ranges(self) -> impl Iterator<Item = (u32, u32)> {
-        let mut centers = self
-            .bands()
-            .flat_map(BandProfile::channels)
-            .filter_map(Channel::frequency_khz)
-            .peekable();
-        core::iter::from_fn(move || {
-            let first = centers.next()?;
-            let low = first - 10_000;
-            let mut high = first + 10_000;
-            while let Some(&next) = centers.peek() {
-                if next - 10_000 > high {
-                    break;
-                }
-                high = high.max(next + 10_000);
-                let _ = centers.next();
-            }
-            Some((low, high))
-        })
+        wireless_ieee80211::channel::spectral_ranges_20mhz(
+            self.bands().flat_map(BandProfile::channels),
+        )
     }
 }
 

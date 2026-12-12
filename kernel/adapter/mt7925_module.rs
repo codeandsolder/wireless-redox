@@ -55,7 +55,6 @@ use crate::{
     mt7925_rx, mt7925_service, mt7925_setup,
     mt7925_station::Stations,
     mt7925_wiphy::Published,
-    native_netdev,
     production_core::{self, Core},
     production_rx,
     production_status::{CoreSink, Signals},
@@ -71,7 +70,7 @@ type Status = Arc<terminal::Deferred<Sink>>;
 type Work = prod::Work<Native, Published, Composite, Global, Sink>;
 type Device = NativeDevice<Wyse>;
 type PciRegistration = Pin<KBox<driver::Registration<pci::Adapter<mt7925_driver::Driver<Native>>>>>;
-type FamilyRegistration = production_core::Registration<Published, Composite, Global>;
+type ModuleOwner = super::family::Module<PciRegistration, FamilySlot, Published, Composite, Global>;
 
 struct Composite(KBox<Device>);
 // SAFETY: the recursive reference is through the original serialized
@@ -185,57 +184,8 @@ impl Frontend<Published, RequestBuffer> for Composite {
     }
 }
 
-/// No independent global regulatory owner: the acknowledged installation
-/// belongs to the exact physical device, not a fictional global radio.
-struct Global;
-impl dispatch::Policy for Global {
-    fn discovery_netdev(&self, _: Namespace, _: NonZeroU32) -> DiscoveryNetdev {
-        DiscoveryNetdev::Missing
-    }
-    fn supports(&self, _: Option<WiphyId>, _: u8) -> bool {
-        false
-    }
-    fn limits(&self, _: WiphyId) -> Limits<'_> {
-        Limits::default()
-    }
-    fn interface_state(&self, _: InterfaceId) -> InterfaceState {
-        InterfaceState::default()
-    }
-    fn ap_state(&self, _: Target, _: dispatch::LinkTarget) -> ApState {
-        ApState::Idle
-    }
-    fn scan_busy(&self, _: WiphyId) -> bool {
-        false
-    }
-    fn scan_channel(&self, _: InterfaceId, _: u32) -> ScanChannel {
-        ScanChannel::Disabled
-    }
-    fn scan_frequencies(&self, _: WiphyId) -> impl Iterator<Item = u32> + '_ {
-        core::iter::empty()
-    }
-}
-impl Control<Published, RequestBuffer> for Global {
-    type Work = Work;
-    type Completion = prod::Completion;
-    fn reserve(
-        &mut self,
-        _: &mut Registry<'_, Published>,
-        _: Reservation<'_, '_, RequestBuffer>,
-    ) -> DResult<Accepted<Work>> {
-        Err(dispatch::Error::UNSUPPORTED)
-    }
-    fn complete(
-        &mut self,
-        _: &mut Registry<'_, Published>,
-        _: prod::Completion,
-        _: replies::Encoding<'_>,
-    ) -> DResult<Response> {
-        Err(dispatch::Error::STALE)
-    }
-    fn socket_closed(&mut self, _: &mut Registry<'_, Published>, _: dispatch::Socket) {
-        // No global resource can be reserved by this owner.
-    }
-}
+/// This initial binding exposes the original physical installation only.
+type Global = wireless_cfg80211::runtime::production::NoGlobal;
 
 #[derive(Clone)]
 struct Destination {
@@ -546,11 +496,24 @@ struct Wyse {
     callbacks: Callbacks,
     board: Option<Board<'static>>,
 }
-fn family_clone(family: &Family<Wyse>) -> Family<Wyse> {
-    Family {
-        core: family.core.clone(),
-        publisher: family.publisher,
-        notifier: family.notifier.clone(),
+/// Original static slot ownership, installed before PCI registration.
+struct FamilySlot;
+
+impl FamilySlot {
+    fn install(family: Family<Wyse>) -> Result<Self> {
+        let mut slot = FAMILY.lock();
+        if slot.is_some() {
+            return Err(EBUSY);
+        }
+        *slot = Some(family);
+        Ok(Self)
+    }
+}
+
+impl Drop for FamilySlot {
+    fn drop(&mut self) {
+        let owner = FAMILY.lock().take();
+        drop(owner);
     }
 }
 
@@ -569,7 +532,7 @@ unsafe impl Host for Wyse {
     type Scan = NoScan;
     fn prepare(pdev: &pci::Device<DeviceCore>, epoch: Epoch) -> Result<Self> {
         let identity = board_policy::identity(pdev)?;
-        let family = family_clone(FAMILY.lock().as_ref().ok_or(ENODEV)?);
+        let family = FAMILY.lock().as_ref().ok_or(ENODEV)?.clone();
         Ok(Self {
             family,
             identity,
@@ -623,7 +586,7 @@ unsafe impl Host for Wyse {
         ))
     }
     fn family(&self) -> Result<Family<Self>> {
-        Ok(family_clone(&self.family))
+        Ok(self.family.clone())
     }
     fn initial(&mut self, live: &mut Live<'_, Native>) -> Result<Initial> {
         if self.callbacks.0.gate.lock().faulted || self.board.is_some() {
@@ -748,53 +711,29 @@ unsafe impl Host for Wyse {
 /// before PCI driver registration. The original bus registration retires
 /// before either common owner is dropped.
 pub(crate) struct Module {
-    pci: Option<PciRegistration>,
-    family: FamilyRegistration,
+    _owner: ModuleOwner,
 }
 impl kernel::Module for Module {
     fn init(module: &'static ThisModule) -> Result<Self> {
         // SAFETY: once per module lifetime, before any PCI callback.
         unsafe { FAMILY.init() };
-        let family = FamilyRegistration::register(
-            Global,
+        let owner = ModuleOwner::register(
+            wireless_cfg80211::runtime::production::NoGlobal,
             production_core::Capacities {
                 inventory: (1, 1, 1),
                 devices: 1,
                 work: 64,
                 reply_bytes: 64 * 1024,
             },
+            FamilySlot::install,
+            || {
+                // SAFETY: the exact family handles are already installed
+                // by the common owner, before the one original PCI driver.
+                unsafe {
+                    physical::register::<Wyse>(kernel::c_str!("wireless_mt7925_native"), module)
+                }
+            },
         )?;
-        let notifier = Arc::new(native_netdev::Notifier::register()?, GFP_KERNEL)?;
-        *FAMILY.lock() = Some(Family {
-            core: family.core(),
-            publisher: family.publisher(),
-            notifier,
-        });
-        // SAFETY: one original driver registration after common ownership.
-        let pci = match unsafe {
-            physical::register::<Wyse>(kernel::c_str!("wireless_mt7925_native"), module)
-        } {
-            Ok(pci) => pci,
-            Err(error) => {
-                let owner = FAMILY.lock().take();
-                drop(owner);
-                return Err(error);
-            }
-        };
-        Ok(Self {
-            pci: Some(pci),
-            family,
-        })
-    }
-}
-impl Drop for Module {
-    fn drop(&mut self) {
-        // No global lock across Linux bus callbacks or notifier teardown.
-        drop(self.pci.take());
-        let owner = FAMILY.lock().take();
-        drop(owner);
-        if !self.family.core().empty() {
-            pr_err!("MT7925 module retained native device ownership at exit\n");
-        }
+        Ok(Self { _owner: owner })
     }
 }

@@ -45,6 +45,25 @@ pub enum DfsState {
     },
 }
 
+/// Current read-only primary advertisement from the original RF authority.
+/// This is not a TX grant; full geometry, waveform, network and AFC
+/// evidence are still required at every actual admission boundary.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ChannelStatus {
+    /// Original physical primary.
+    pub channel: Channel,
+    /// Exact selected rule power category.
+    pub class: PowerClass,
+    /// Per-primary physical and selected rule restrictions.
+    pub restrictions: Restrictions,
+    /// Independent selected regulatory and board ceilings.
+    pub limits: super::policy::Limits,
+    /// Current detector availability, including retained NOP history.
+    pub dfs: Option<DfsState>,
+    /// Current required CAC duration, only for actual DFS rules.
+    pub cac_ms: Option<u32>,
+}
+
 /// Caller-owned DFS storage, retained across firmware/driver resets.
 ///
 /// A slot is allocated to each ever-advertised physical primary; it is
@@ -369,32 +388,11 @@ impl<P: PolicyProvider> Owner<'_, P> {
     }
 
     fn nop_until(&self, channel: Channel) -> Option<u64> {
-        self.dfs
-            .iter()
-            .filter_map(|slot| {
-                let observed = slot.channel?;
-                if !spectral_overlap(observed, channel) {
-                    return None;
-                }
-                match slot.state {
-                    DfsState::NonOccupancy { until_ms } if until_ms > self.state.identity.now => {
-                        Some(until_ms)
-                    }
-                    _ => None,
-                }
-            })
-            .max()
+        nop_until(self.dfs, channel, self.state.identity.now)
     }
 
     fn is_monitored(&self, channel: Channel) -> bool {
-        self.grants
-            .iter()
-            .filter_map(|slot| slot.0.as_ref())
-            .any(|record| {
-                record.live(self.state.identity.now)
-                    && record.monitoring()
-                    && record.coverage().channels().any(|c| c == channel)
-            })
+        is_monitored(self.grants, channel, self.state.identity.now)
     }
 
     /// Effective DFS state at a monotonic time. The owner retains original
@@ -499,14 +497,12 @@ impl<P: PolicyProvider> Owner<'_, P> {
             }
             if initiating
                 && dfs_mask & (1 << i) != 0
-                && !match slot.state {
-                    DfsState::Available { until_ms } => until_ms > self.state.identity.now,
-                    DfsState::AvailableIndefinitely { observed_ms } => {
-                        resolved.admission.dfs_region == DfsRegion::Etsi
-                            && observed_ms >= resolved.admission.cac_ms
-                    }
-                    _ => false,
-                }
+                && !dfs_available(
+                    slot.state,
+                    resolved.admission.dfs_region,
+                    resolved.admission.cac_ms,
+                    self.state.identity.now,
+                )
                 && !(resolved.admission.dfs_region != DfsRegion::Etsi && self.is_monitored(channel))
             {
                 return Err(Error::Dfs);
@@ -926,7 +922,7 @@ impl<P: PolicyProvider> Owner<'_, P> {
         if self.state.closed {
             return Err((Error::Policy, policy));
         }
-        self.close_admission();
+        self.invalidate_policy();
         let view = policy.policy();
         if let Err(error) = validate_policy(view, now)
             .and_then(|()| ensure_dfs_slots(self.dfs, view.channels, self.grants, now))
@@ -937,7 +933,13 @@ impl<P: PolicyProvider> Owner<'_, P> {
         Ok(core::mem::replace(&mut self.state.policy, policy))
     }
 
-    fn close_admission(&mut self) {
+    /// Invalidate the current policy before asynchronous replacement.
+    ///
+    /// This operation cannot fail or allocate: old RF/network admission
+    /// closes immediately, producer receipts and radar history stay owned,
+    /// and only a validated replacement may reopen admission. It is not a
+    /// physical drain receipt or permanent device shutdown.
+    pub fn invalidate_policy(&mut self) {
         self.state.policy_open = false;
         for record in self.grants.iter_mut().filter_map(|slot| slot.0.as_mut()) {
             record.revoked = true;
@@ -956,7 +958,7 @@ impl<P: PolicyProvider> Owner<'_, P> {
     pub fn close(&mut self, now: u64) -> Result<(), Error> {
         self.advance(now)?;
         self.state.closed = true;
-        self.close_admission();
+        self.invalidate_policy();
         Ok(())
     }
 
@@ -1042,6 +1044,44 @@ fn overlaps_dfs(active: &Record, radar: Coverage) -> bool {
                     .is_some_and(|occupied| spectral_overlap(channel, occupied))
             })
     })
+}
+
+fn nop_until(dfs: &[DfsSlot], channel: Channel, now: u64) -> Option<u64> {
+    dfs.iter()
+        .filter_map(|slot| {
+            let observed = slot.channel?;
+            if !spectral_overlap(observed, channel) {
+                return None;
+            }
+            match slot.state {
+                DfsState::NonOccupancy { until_ms } if until_ms > now => Some(until_ms),
+                _ => None,
+            }
+        })
+        .max()
+}
+
+fn is_monitored(grants: &[GrantSlot], channel: Channel, now: u64) -> bool {
+    grants
+        .iter()
+        .filter_map(|slot| slot.0.as_ref())
+        .any(|record| {
+            record.live(now)
+                && record.monitoring()
+                && record.coverage().channels().any(|c| c == channel)
+        })
+}
+
+/// The actual CAC credit must cover the current rule's required duration.
+/// Shared by the TX admission gate and read-only discovery.
+fn dfs_available(state: DfsState, region: DfsRegion, cac_ms: u32, now: u64) -> bool {
+    match state {
+        DfsState::Available { until_ms } => until_ms > now,
+        DfsState::AvailableIndefinitely { observed_ms } => {
+            region == DfsRegion::Etsi && observed_ms >= cac_ms
+        }
+        _ => false,
+    }
 }
 
 fn clear_timed_availability(slots: &mut [DfsSlot]) {

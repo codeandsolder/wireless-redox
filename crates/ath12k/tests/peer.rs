@@ -459,10 +459,23 @@ fn published_timeout_fences_vif_until_producer_reset() -> Result<(), Error> {
     struct Backend;
     impl Ops for Backend {
         type Error = Error;
+        fn shutdown_group(
+            &mut self,
+            _: &wireless_ath12k::platform_lifecycle::Inventory,
+            _: wireless_ath12k::platform_lifecycle::GroupShutdown,
+        ) -> Result<(), Self::Error> {
+            Ok(())
+        }
         fn shutdown(&mut self, _: BootIdentity, _: Shutdown) -> Result<(), Error> {
             Ok(())
         }
         fn drain(&mut self, _: BootIdentity, _: &Quiesced) -> Result<(), Error> {
+            Ok(())
+        }
+        fn join_producers(&mut self) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        fn join_group_callbacks(&mut self) -> Result<(), Self::Error> {
             Ok(())
         }
         fn drain_group(&mut self, _: &DevicesDrained<'_>) -> Result<(), Error> {

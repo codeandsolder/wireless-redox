@@ -15,6 +15,14 @@ use crate::{
     transport::BootIdentity,
 };
 
+fn engine_base(chip: Chip, pipe: u8) -> (Space, u32) {
+    let (space, base) = match chip {
+        Chip::Ipq5332 => (Space::CopyEngine, 0),
+        Chip::Qcn6432 => (Space::Device, crate::mmio::CE_BASE),
+    };
+    (space, base + u32::from(pipe) * 0x2000)
+}
+
 /// Physical Wave 7 chip profile for CE register and interrupt routing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Chip {
@@ -54,6 +62,14 @@ impl Kind {
             Self::Source => ce_wire::SOURCE_BYTES,
             Self::Destination => ce_wire::DESTINATION_BYTES,
             Self::Status => ce_wire::STATUS_BYTES,
+        }
+    }
+
+    const fn ring_base(self) -> u32 {
+        match self {
+            Self::Source => 0,
+            Self::Destination => 0x1000,
+            Self::Status => 0x1058,
         }
     }
 
@@ -105,6 +121,42 @@ impl Kind {
             return Ok(None);
         }
         Ok(Some(self.geometry(profile)?.words() * 4))
+    }
+}
+
+/// Exact register and read-pointer slot identity shared by CE setup and
+/// read-only diagnostic observations of the original host-owned rings.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RingLocation {
+    /// Physical register block and head/tail pointer locations.
+    pub registers: Registers,
+    /// Index into the original coherent hardware read-pointer table.
+    pub ring_id: u8,
+}
+
+impl RingLocation {
+    /// Resolve a ring that is actually present in the original host profile.
+    /// No firmware-only or absent CE register is accessible through this API.
+    ///
+    /// # Errors
+    /// Invalid pipe, absent host ring or unrepresentable register geometry.
+    pub fn new(chip: Chip, pipe: u8, kind: Kind) -> Result<Self, Error> {
+        let profile = *ce_profile::HOST.get(usize::from(pipe)).ok_or(Error::Pipe)?;
+        if kind.entries(profile) == 0 {
+            return Err(Error::Geometry);
+        }
+        let (space, engine) = engine_base(chip, pipe);
+        let base = engine + kind.ring_base();
+        let head = engine
+            + match kind {
+                Kind::Source => 0x400,
+                Kind::Destination => 0x1400,
+                Kind::Status => 0x1408,
+            };
+        Ok(Self {
+            registers: Registers::new(space, base, head)?,
+            ring_id: kind.ring_id(pipe),
+        })
     }
 }
 
@@ -260,20 +312,11 @@ impl RingPlan {
             return Err(Error::Pipe);
         }
         let geometry = setup.kind.geometry(setup.profile)?;
-        let (space, base) = match setup.chip {
-            Chip::Ipq5332 => (Space::CopyEngine, 0),
-            Chip::Qcn6432 => (Space::Device, crate::mmio::CE_BASE),
-        };
-        let engine = base + u32::from(pipe) * 0x2000;
-        let (base, head) = match setup.kind {
-            Kind::Source => (engine, engine + 0x400),
-            Kind::Destination => (engine + 0x1000, engine + 0x1400),
-            Kind::Status => (engine + 0x1058, engine + 0x1408),
-        };
-        let ring_id = setup.kind.ring_id(pipe);
+        let (space, engine) = engine_base(setup.chip, pipe);
+        let RingLocation { registers, ring_id } = RingLocation::new(setup.chip, pipe, setup.kind)?;
         let remote = setup.read_pointers.slice(u32::from(ring_id) * 4, 4)?;
         let parameters = Parameters {
-            registers: Registers::new(space, base, head)?,
+            registers,
             direction: setup.kind.direction(),
             ring_id,
             geometry,

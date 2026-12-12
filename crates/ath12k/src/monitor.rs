@@ -202,7 +202,22 @@ pub enum PollError<E> {
     /// Invalid pointer, descriptor or owner.
     State(Error),
     /// Adapter read failed before the current descriptor was consumed.
-    Read(E),
+    Read {
+        /// Original destination descriptor slot.
+        slot: u32,
+        /// Original adapter failure.
+        reason: E,
+    },
+    /// A copied descriptor could not be decoded or assigned an original owner.
+    /// The offending slot and unmodified descriptor remain unconsumed.
+    Descriptor {
+        /// Original destination descriptor slot.
+        slot: u32,
+        /// The exact sixteen bytes returned by the original ring.
+        wire: [u8; BYTES],
+        /// Original decode or ownership failure.
+        reason: Error,
+    },
     /// A consumed terminal buffer could not be processed.
     Consume(E),
 }
@@ -448,9 +463,17 @@ impl<T, S: AsRef<[Slot<T>]> + AsMut<[Slot<T>]>> Pool<T, S> {
             let remaining = (descriptor_limit - report.descriptors) as usize;
             let count = remaining.min(scratch.len());
             let batch = snapshot.batch(&mut scratch[..count], |io, slot| {
-                let wire = read(io, slot).map_err(PollError::Read)?;
-                let record = destination(wire).map_err(PollError::State)?;
-                let event = self.claim(record).map_err(PollError::State)?;
+                let wire = read(io, slot).map_err(|reason| PollError::Read {
+                    slot: slot.index(),
+                    reason,
+                })?;
+                let invalid = |reason| PollError::Descriptor {
+                    slot: slot.index(),
+                    wire,
+                    reason,
+                };
+                let record = destination(wire).map_err(invalid)?;
+                let event = self.claim(record).map_err(invalid)?;
                 if matches!(&event, Event::Buffer { record, .. } if record.end.completes_ppdu()) {
                     report.ppdus += 1;
                 }

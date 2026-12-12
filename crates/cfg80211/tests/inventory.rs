@@ -740,3 +740,42 @@ fn reserved_wiphy_name_is_global_and_survives_cancel() -> Result<(), Error> {
     assert_eq!(r.name_reserved_wiphy(b, b"new"), Err(Error::State));
     Ok(())
 }
+
+#[test]
+fn discovery_only_radio_has_no_creatable_interface_roles() -> Result<(), Error> {
+    let radios = [Radio {
+        id: RADIO,
+        common: Common {
+            roles: 0,
+            features: 0,
+            extended: [0; 4],
+            mlo_roles: 0,
+            max_links: 1,
+            netns: false,
+        },
+        frequencies: &FREQUENCIES,
+        combinations: &[],
+    }];
+    let profile = Profile {
+        radios: &radios,
+        combinations: &[],
+        software_roles: 0,
+    };
+    let mut authority = authority()?;
+    let mut registry = authority.registry();
+    let wiphy = register(&mut registry, NS, profile)?;
+    assert_eq!(registry.resolve_wiphy(NS, wiphy.index()), Ok(wiphy));
+    assert_eq!(
+        registry.profile(NS, wiphy)?.common().map(|c| c.roles),
+        Some(0)
+    );
+    for role in [Role::Station, Role::Ap, Role::Monitor, Role::P2pDevice] {
+        assert_eq!(
+            registry.reserve_interface(wiphy, spec(1, role).registration()),
+            Err(Error::Unsupported)
+        );
+    }
+    registry.close_wiphy(wiphy)?;
+    registry.retire_wiphy_drained(wiphy)?;
+    Ok(())
+}

@@ -2,7 +2,7 @@
 //! Exclusive Wave 7 platform register and clock acquisition.
 //! All acquired resources survive partial startup until group retirement.
 
-use core::{mem::ManuallyDrop, ptr::NonNull};
+use core::{mem::ManuallyDrop, num::NonZeroU32, ptr::NonNull};
 use kernel::{
     bindings,
     device::{Bound, Device},
@@ -13,6 +13,7 @@ use wireless_ath12k::{
     ce_hw::Chip,
     firmware_boot::{Boot, Grants, MemoryMode, MemoryToken},
     firmware_memory::{FixedLayout, Reservation},
+    htt::umac_recovery::{NotificationRoute, PcieClear},
     platform_lifecycle::GroupDrained,
     platform_resources::{self, Direct, Fixed, Memory, RegisterRange},
     qmi_session::Ticket,
@@ -24,6 +25,13 @@ use super::{
     mmio_region::{MappingOwner, MmioRegion},
     streaming::DeviceRef,
 };
+
+/// Module-wide immutable asynchronous startup policy. Reject zero before
+/// the group owns any published firmware, ring or callback.
+pub(super) fn startup_wait_ms() -> Result<NonZeroU32> {
+    // SAFETY: reads the module parameter, immutable after module load.
+    NonZeroU32::new(unsafe { wireless_redox_startup_wait_ms() }).ok_or(EINVAL)
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -60,8 +68,10 @@ struct RawInfo {
 }
 
 unsafe extern "C" {
+    fn wireless_redox_startup_wait_ms() -> u32;
     fn wireless_redox_platform_info(device: *mut c_void, info: *mut RawInfo) -> c_int;
     fn wireless_redox_platform_dma_mask(device: *mut c_void) -> c_int;
+    fn wireless_redox_recovery_pcie(device: *mut c_void, address: u64) -> c_int;
     fn wireless_redox_platform_xo_get(device: *mut c_void, handle: *mut *mut c_void) -> c_int;
     fn wireless_redox_platform_xo_put(handle: *mut c_void);
     fn wireless_redox_platform_claim(base: u64, bytes: u64) -> c_int;
@@ -150,6 +160,32 @@ impl Drop for Claim {
     }
 }
 
+/// Exact host-side source of the original dedicated UMAC interrupt.
+/// The integrated chip has no host W1C register. The hybrid chip retains
+/// a narrow exclusive DBI claim, independent of the radio's BAR.
+pub(super) struct RecoverySource(Option<(PcieClear, Arc<MmioRegion>)>);
+
+impl RecoverySource {
+    /// Clear only the selected source while the original IRQ is masked.
+    /// The caller guarantees that the firmware-owned PCIe root is powered.
+    pub(super) unsafe fn clear(&self) -> Result {
+        if let Some((clear, mapping)) = &self.0 {
+            let io = mapping.io();
+            let status = io.try_read32(0)?;
+            if status == u32::MAX {
+                return Err(EIO);
+            }
+            if !clear.cleared(status) {
+                io.try_write32(clear.mask, 0)?;
+                if !clear.cleared(io.try_read32(0)?) {
+                    return Err(EIO);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 struct Resources {
     boot: BootIdentity,
     device: DeviceRef,
@@ -224,12 +260,17 @@ impl Prepared {
         self.0.chip
     }
 
+    pub(super) const fn fixed(&self) -> Fixed {
+        self.0.fixed
+    }
+
     pub(super) fn device(&self) -> &DeviceRef {
         &self.0.device
     }
 
     /// Share private resources before any firmware or socket publication.
     /// Last-owner drop still rolls back this unpublished acquisition.
+    #[inline(never)]
     pub(crate) fn share_private(self) -> Result<Owner> {
         let shared = Arc::pin_init(
             pin_init!(Shared {
@@ -386,6 +427,24 @@ impl Armed {
         Ok(())
     }
 
+    /// Claim the original notification source before registration or
+    /// setup. Validate slot and disabled Linux root from the live DT.
+    pub(super) fn recovery_source(&self) -> Result<RecoverySource> {
+        self.require_exposed()?;
+        let route = NotificationRoute::new(self.chip());
+        let Some(clear) = route.pcie_clear() else {
+            return Ok(RecoverySource(None));
+        };
+        // SAFETY: this is the original live platform binding. The helper
+        // validates its DT topology without accessing any registers.
+        kernel::error::to_result(unsafe {
+            wireless_redox_recovery_pcie(self.0.device.raw().cast(), clear.address)
+        })?;
+        let range = RegisterRange::new(clear.address, 4).map_err(|_| EINVAL)?;
+        let mapping = Claim::map(&self.0.device, range, None)?;
+        Ok(RecoverySource(Some((clear, mapping))))
+    }
+
     /// Immutable fixed-window access; only dynamic CMEM publication
     /// requires the exclusive mutable mapping lease.
     pub(super) fn fixed_mapping(&self) -> Result<&ce::Mapping> {
@@ -449,6 +508,21 @@ impl Owner {
                 return Err(EBUSY);
             }
             armed.1 = Retention::Exposed;
+            Ok(())
+        })
+    }
+
+    /// Return the original resource owner to private destruction.
+    /// # Safety
+    /// Firmware ingress never opened, no boot was attempted and the original
+    /// preboot callbacks have joined. The caller retains the group until
+    /// every member has completed this rollback.
+    pub(super) unsafe fn cancel_unbooted(&self) -> Result {
+        self.with(|armed| {
+            if armed.1 == Retention::Released || armed.0.memory.is_some() {
+                return Err(EBUSY);
+            }
+            armed.1 = Retention::Private;
             Ok(())
         })
     }

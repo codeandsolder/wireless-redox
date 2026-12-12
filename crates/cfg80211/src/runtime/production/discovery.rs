@@ -2,8 +2,8 @@
 //! Native discovery over the original inventory and BSS cache.
 
 use super::{
-    Control, DeviceSlot, Frontend, PrivateRegulatory, Router, StationRecord, StationSelection,
-    WorkSlot,
+    DeviceSlot, Frontend, GlobalControl, GlobalPolicy, PrivateRegulatory, Router, StationRecord,
+    StationSelection, WorkSlot,
 };
 use crate::{
     dispatch::{self, DiscoveryNetdev, DumpFilter, Error, Operation, Policy, Result, bss, replies},
@@ -68,7 +68,7 @@ const fn generation(revision: u64) -> u32 {
     u32::from_le_bytes([a, b, c, d])
 }
 
-impl<F: Policy, G: Policy, S, Q> Router<F, G, S, Q>
+impl<F: Policy, G: GlobalPolicy, S, Q> Router<F, G, S, Q>
 where
     S: DerefMut<Target = [DeviceSlot<F>]>,
     Q: DerefMut<Target = [WorkSlot]>,
@@ -165,7 +165,7 @@ where
     ) -> Result<usize>
     where
         F: Frontend<P, B>,
-        G: Control<P, B>,
+        G: GlobalControl<P, B, F>,
     {
         use replies::{RegReply, RegScope};
         if let Some(wiphy) = id {
@@ -205,7 +205,7 @@ where
     ) -> Result<(Cursor, Option<Diagnostic>)>
     where
         F: Frontend<P, B>,
-        G: Control<P, B>,
+        G: GlobalControl<P, B, F>,
     {
         self.open()?;
         let command = dispatch::prepare(
@@ -277,7 +277,7 @@ where
     ) -> Result<DumpProgress>
     where
         F: Frontend<P, B>,
-        G: Control<P, B>,
+        G: GlobalControl<P, B, F>,
     {
         if self.closed
             || cursor.epoch != self.epoch
@@ -469,7 +469,7 @@ where
     ) -> Result<DumpProgress>
     where
         F: Frontend<P, B>,
-        G: Control<P, B>,
+        G: GlobalControl<P, B, F>,
     {
         use replies::{RegReply, RegScope};
         if self.global.regulatory_revision() != Some(revision) || revision == u64::MAX {

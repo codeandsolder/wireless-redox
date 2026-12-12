@@ -424,7 +424,7 @@ impl<'a> Event<'a> {
     /// Iterate only the requested rule set, retaining original ordering.
     /// Some firmware includes redundant 6 GHz rules in the 5 GHz array;
     /// remove them by frequency, even if not at the tail.
-    pub fn rules(&self, set: RuleSet) -> impl Iterator<Item = Rule> + 'a {
+    pub fn rules(&self, set: RuleSet) -> impl Iterator<Item = Rule> + 'a + use<'a> {
         let index = set.index();
         let skip = self.counts[..index].iter().map(|&n| usize::from(n)).sum();
         self.rules

@@ -381,7 +381,7 @@ impl<P: htc::Protocol> Owner<P> {
         }
         let State {
             storage, datapath, ..
-        } = &mut *state;
+        } = &mut **state;
         let dp = datapath.as_mut().ok_or(EINVAL)?;
         if dp.tx_monitor.is_some() {
             return Err(EBUSY);
@@ -409,7 +409,7 @@ impl<P: htc::Protocol> Owner<P> {
             hif,
             datapath,
             ..
-        } = &mut *state;
+        } = &mut **state;
         let session = datapath
             .as_mut()
             .and_then(|dp| dp.tx_monitor.as_mut())

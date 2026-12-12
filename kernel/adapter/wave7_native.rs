@@ -1,0 +1,511 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Concrete Wave7 firmware discovery frontend. It publishes only the
+//! original firmware-qualified wiphy, with no interface roles or RF grants.
+//! Later MAC operations must use these same original physical routes.
+
+use core::{marker::PhantomData, num::NonZeroU32};
+use kernel::{prelude::*, sync::Arc};
+use wireless_ath12k::{
+    platform_lifecycle::{Admission, DevicesDrained, Inventory, MAX_DEVICES},
+    qmi_target::TargetResponse,
+    transport::BootIdentity,
+    wmi_init::Decap,
+};
+use wireless_cfg80211::{
+    dispatch::{
+        self, ApState, DiscoveryNetdev, InterfaceState, Limits, ScanChannel, Target, replies,
+    },
+    inventory::{
+        InterfaceId, InterfaceView, Namespace, Registry, WiphyId,
+        capability::{Combination, Common},
+    },
+    nl80211::uapi as u,
+    runtime::{
+        production::{
+            Accepted, Control, Frontend, Phase, PrivateRegulatory, Reservation, Response,
+            WiphyReport,
+        },
+        regulatory::{Change, CountryCompletion, CountryWork, RadioPolicy},
+    },
+};
+
+use super::{
+    ath12k_platform::{BootGroup, ReadyGroup},
+    ath12k_production::{self, FaultSignal},
+    genl::{self, RequestBuffer},
+    hif_start, htc,
+    production_core::{Capacities, Execute},
+    recovery::{self, GroupUpper, Platform},
+    regdb::{Global, Loader, Snapshot},
+    wave7_module::{
+        self, BootControl, Family, GroupRecovery, Published, RadioRegistration, RuntimeUpper,
+    },
+    wave7_protocol::{Member, Protocol},
+    wave7_services::{PhysicalRadios, Services},
+};
+
+type DResult<T> = dispatch::Result<T>;
+type Work = CountryWork<Loader>;
+type Completion = CountryCompletion<Snapshot>;
+
+impl Execute for Work {
+    type Completion = Completion;
+    fn execute(self, _: genl::Publisher) -> Completion {
+        self.run()
+    }
+}
+
+/// The actual shared native frontend. The initial registration has no
+/// wireless interface or admitted RF context; closed channel reporting
+/// is derived from the exact boot profile, not a synthetic radio.
+pub(crate) struct Device {
+    profile: Published,
+    member: Arc<Member>,
+    id: Option<WiphyId>,
+    closed: bool,
+}
+
+impl dispatch::Policy for Device {
+    fn discovery_netdev(&self, _: Namespace, _: NonZeroU32) -> DiscoveryNetdev {
+        DiscoveryNetdev::Missing
+    }
+    fn supports(&self, id: Option<WiphyId>, command: u8) -> bool {
+        !self.closed
+            && self.member.open()
+            && id.is_some()
+            && self.id == id
+            && matches!(
+                command,
+                u::NL80211_CMD_GET_WIPHY | u::NL80211_CMD_GET_INTERFACE
+            )
+    }
+    fn limits(&self, _: WiphyId) -> Limits<'_> {
+        Limits::default()
+    }
+    fn interface_state(&self, _: InterfaceId) -> InterfaceState {
+        InterfaceState::default()
+    }
+    fn ap_state(&self, _: Target, _: dispatch::LinkTarget) -> ApState {
+        ApState::Idle
+    }
+    fn scan_busy(&self, _: WiphyId) -> bool {
+        false
+    }
+    fn scan_channel(&self, _: InterfaceId, _: u32) -> ScanChannel {
+        ScanChannel::Disabled
+    }
+    fn scan_frequencies(&self, _: WiphyId) -> impl Iterator<Item = u32> + '_ {
+        // These are actual physical frequencies, not available RF channels.
+        self.profile.bands().flat_map(|band| {
+            band.channels()
+                .filter_map(|channel| channel.frequency_khz())
+        })
+    }
+}
+
+impl Control<Published, RequestBuffer> for Device {
+    type Work = Work;
+    type Completion = Completion;
+    fn reserve(
+        &mut self,
+        _: &mut Registry<'_, Published>,
+        _: Reservation<'_, '_, RequestBuffer>,
+    ) -> DResult<Accepted<Work>> {
+        Err(dispatch::Error::UNSUPPORTED)
+    }
+    fn complete(
+        &mut self,
+        _: &mut Registry<'_, Published>,
+        _: Completion,
+        _: replies::Encoding<'_>,
+    ) -> DResult<Response> {
+        // Country completions belong exclusively to the real Global owner.
+        Err(dispatch::Error::STALE)
+    }
+    fn socket_closed(&mut self, _: &mut Registry<'_, Published>, _: dispatch::Socket) {}
+}
+
+impl Frontend<Published, RequestBuffer> for Device {
+    fn with_wiphy_report<R>(
+        &self,
+        consume: impl FnOnce(WiphyReport<'_>) -> DResult<R>,
+    ) -> DResult<R> {
+        if self.closed || !self.member.open() {
+            return Err(dispatch::Error::NO_DEVICE);
+        }
+        self.profile.with_closed_report(consume)
+    }
+    fn interface_report(&self, _: InterfaceView, _: u32) -> DResult<replies::Interface<'_>> {
+        Err(dispatch::Error::NO_DEVICE)
+    }
+    fn scan_generation(&self) -> Option<u32> {
+        None
+    }
+    fn next_bss(
+        &self,
+        _: InterfaceView,
+        _: Option<dispatch::bss::Id>,
+        _: u64,
+    ) -> DResult<Option<replies::ScanResult<'_>>> {
+        Err(dispatch::Error::UNSUPPORTED)
+    }
+    fn private_regulatory_domain(&self) -> DResult<PrivateRegulatory<'_>> {
+        Ok(PrivateRegulatory::SelfManagedUnavailable)
+    }
+    fn close(&mut self, _: &mut Registry<'_, Published>, _: WiphyId) {
+        self.closed = true;
+    }
+    fn drained(&self) -> bool {
+        self.closed && self.member.retired()
+    }
+}
+
+impl RadioPolicy<Published, Snapshot> for Device {
+    fn cellular_hints(&self) -> bool {
+        false
+    }
+    fn regulatory_changed(
+        &mut self,
+        _: &mut Registry<'_, Published>,
+        _: WiphyId,
+        _: Phase,
+        _: &Change<'_, Snapshot>,
+    ) {
+        // No firmware RF program, grant or producer exists yet. The
+        // verified global report remains owned by regdb::Global.
+    }
+}
+
+pub(crate) struct Upper {
+    member: Arc<Member>,
+    target_seen: bool,
+}
+
+impl RuntimeUpper for Upper {
+    type Protocol = Protocol;
+    type Frontend = Device;
+
+    fn target(&mut self, target: TargetResponse<'_>) -> Result {
+        if self.target_seen || target.result.result != 0 {
+            return Err(EIO);
+        }
+        self.target_seen = true;
+        Ok(())
+    }
+
+    fn radio_id(&self) -> core::num::NonZeroU64 {
+        self.member.radio()
+    }
+
+    fn capabilities(&self) -> (Common, &[Combination]) {
+        (
+            Common {
+                roles: 0,
+                features: 0,
+                extended: [0; 4],
+                mlo_roles: 0,
+                max_links: 1,
+                netns: false,
+            },
+            &[],
+        )
+    }
+    fn allow_eht(&self) -> bool {
+        false
+    }
+    fn frontend(
+        &mut self,
+        profile: &Published,
+        controller: htc::Controller<Protocol>,
+    ) -> Result<Device> {
+        if !self.target_seen
+            || !self.member.open()
+            || profile.boot() != self.member.boot()
+            || profile.radio_id() != self.member.radio()
+            || controller.boot() != self.member.boot()
+        {
+            return Err(ENODEV);
+        }
+        Ok(Device {
+            profile: profile.clone(),
+            member: self.member.clone(),
+            id: None,
+            closed: false,
+        })
+    }
+
+    fn bind(
+        &mut self,
+        _: &Family<Device>,
+        registration: &RadioRegistration<Device, Global>,
+        hif: &hif_start::Owner<Protocol>,
+    ) -> DResult<()> {
+        if hif.boot() != self.member.boot() || !self.member.open() {
+            return Err(dispatch::Error::STALE);
+        }
+        registration.preparing(|device| {
+            if !Arc::ptr_eq(&device.member, &self.member) || device.id.is_some() {
+                return Err(dispatch::Error::STALE);
+            }
+            device.id = Some(registration.id());
+            Ok(())
+        })?
+    }
+
+    fn runtime(
+        &mut self,
+        hif: &hif_start::Owner<Protocol>,
+        boot: &wireless_ath12k::firmware_boot::Boot<super::wlfw_files::File>,
+        _: WiphyId,
+    ) -> Result<bool> {
+        if hif.boot() != self.member.boot() || boot.identity().boot != self.member.boot() || !self.member.open() {
+            return Err(ENODEV);
+        }
+        // The HIF startup owner has already captured all discovery state.
+        // No polling, second firmware command or active role is required.
+        Ok(false)
+    }
+
+    fn decap(&self) -> Decap {
+        Decap::NativeWifi
+    }
+    fn logging(&self) -> bool {
+        false
+    }
+}
+
+/// The concrete discovery group owns the original member callback routes.
+/// No separate worker, interface or RF grant is fabricated. A logical
+/// retirement marker follows the exact original DevicesDrained proof.
+pub(crate) struct Group {
+    inventory: Inventory,
+    admission: Arc<Admission>,
+    members: [Option<Arc<Member>>; MAX_DEVICES],
+}
+
+impl Group {
+    fn new(
+        group: &ReadyGroup,
+        persistent: &PhysicalRadios,
+        fault: &Arc<dyn FaultSignal>,
+    ) -> Result<Self> {
+        let inventory = *group.inventory();
+        let admission = group.admission();
+        let radios = persistent.bind(&inventory, group.bindings(), admission.clone())?;
+        let mut members = core::array::from_fn(|_| None);
+        for (radio, member) in radios.into_iter().zip(&mut members) {
+            if let Some(radio) = radio {
+                *member = Some(Member::new(radio, fault.clone())?);
+            }
+        }
+        if members
+            .iter()
+            .zip(inventory.boots())
+            .any(|(member, boot)| member.is_some() != boot.is_some())
+        {
+            return Err(EINVAL);
+        }
+        Ok(Self {
+            inventory,
+            admission,
+            members,
+        })
+    }
+}
+
+impl GroupUpper for Group {
+    fn close(&mut self) -> Result {
+        self.admission.close();
+        Ok(())
+    }
+    fn join_producers(&mut self) -> Result {
+        // There are no upper submissions. The original CE/NAPI and WLFW
+        // workers are joined by the physical group recovery cursor.
+        if self.admission.is_open() {
+            return Err(EBUSY);
+        }
+        Ok(())
+    }
+    fn join(&mut self) -> Result {
+        if !self.admission.drained() {
+            return Err(EBUSY);
+        }
+        Ok(())
+    }
+    fn drain(&mut self, proof: &DevicesDrained<'_>) -> Result {
+        if proof.quiesced().inventory() != &self.inventory || !self.admission.drained() {
+            return Err(EINVAL);
+        }
+        for member in self.members.iter().flatten() {
+            member.retire(proof.quiesced())?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) type NativeUpper = GroupRecovery<Device, Global, Group>;
+pub(crate) type NativeBoot = BootGroup<BootControl<Upper>>;
+pub(crate) type NativeGroup<B> = recovery::Group<B, Protocol, NativeUpper>;
+
+/// Assemble the actual native discovery frontend, original HIF and WLFW.
+/// This private graph is independent of the platform-specific fence.
+#[inline(never)]
+pub(crate) fn prepare_boot(
+    group: ReadyGroup,
+    persistent: &Persistent,
+    fault: Arc<dyn FaultSignal>,
+) -> Result<(NativeBoot, NativeUpper)> {
+    let upper = Group::new(&group, &persistent.radios, &fault)?;
+    let family = persistent.shared.family.clone();
+    let members = upper.members.clone();
+    let inventory = upper.inventory;
+    // SAFETY: this exact group upper retains all member routes. There are
+    // no independent frontend producers or RF owners in discovery mode.
+    unsafe {
+        wave7_module::prepare_boot(
+            group,
+            family,
+            fault,
+            |binding, _| {
+                let slot = inventory.device_index(binding.boot).ok_or(EINVAL)?;
+                let member = members[usize::from(slot)].clone().ok_or(EINVAL)?;
+                Ok((
+                    Protocol(member.clone()),
+                    Upper {
+                        member,
+                        target_seen: false,
+                    },
+                ))
+            },
+            upper,
+        )
+    }
+}
+
+/// The only remaining device-specific construction hook.
+///
+/// # Safety
+/// The implementation must provide the original private platform owner
+/// and establish independently qualified real physical quiescence in
+/// every successful group fence. Firmware OFF alone is not that proof.
+pub(crate) unsafe trait Backend: Platform + Send + 'static {
+    const COLD_BOOT_ONLY: bool;
+    fn validate_module() -> Result;
+
+    fn acquire(boot: BootIdentity, resources: &super::platform_resources::Owner) -> Result<Self>
+    where
+        Self: Sized;
+}
+
+#[derive(Clone)]
+struct ModuleHandles {
+    family: Family<Device>,
+    services: Arc<Services>,
+}
+
+/// Exact physical history is owned once per group, not copied from the
+/// module-wide handle slot or reallocated on a firmware successor.
+pub(crate) struct Persistent {
+    shared: ModuleHandles,
+    radios: PhysicalRadios,
+}
+
+impl Persistent {
+    #[inline(never)]
+    pub(crate) fn recover(group: &ReadyGroup) -> Result<Self> {
+        // Release the module slot before the sleepable journal transport.
+        let shared = FAMILY.lock().as_ref().cloned().ok_or(ENODEV)?;
+        let radios = PhysicalRadios::new(&shared.services, group.inventory(), group.bindings())?;
+        Ok(Self { shared, radios })
+    }
+}
+
+kernel::sync::global_lock! {
+    // SAFETY: initialized once before the platform driver is registered;
+    // bus removal joins every original binding before slot revocation.
+    unsafe(uninit) static FAMILY: Mutex<Option<ModuleHandles>> = None;
+}
+
+pub(crate) struct FamilySlot;
+
+impl FamilySlot {
+    fn install(family: Family<Device>, services: Arc<Services>) -> Result<Self> {
+        let mut slot = FAMILY.lock();
+        if slot.is_some() {
+            return Err(EBUSY);
+        }
+        *slot = Some(ModuleHandles { family, services });
+        Ok(Self)
+    }
+}
+
+impl Drop for FamilySlot {
+    fn drop(&mut self) {
+        let old = FAMILY.lock().take();
+        drop(old);
+    }
+}
+
+pub(crate) struct Native<B>(PhantomData<B>);
+
+// SAFETY: the exact private discovery graph retains all callback routes;
+// no role, RF or journal mutation is admitted. B supplies the real
+// independently qualified physical backend before any publication.
+unsafe impl<B: Backend> ath12k_production::Frontend for Native<B> {
+    type Control = BootControl<Upper>;
+    type Platform = B;
+    type Upper = NativeUpper;
+    type Persistent = Persistent;
+    const COLD_BOOT_ONLY: bool = B::COLD_BOOT_ONLY;
+
+    fn qualify_topology(topology: &wireless_ath12k::platform_group::Topology) -> Result {
+        if topology.wave7_pair() {
+            Ok(())
+        } else {
+            Err(ENODEV)
+        }
+    }
+
+    fn persistent(group: &ReadyGroup) -> Result<Persistent> {
+        Persistent::recover(group)
+    }
+
+    fn prepare(
+        group: ReadyGroup,
+        fault: Arc<dyn FaultSignal>,
+        persistent: &mut Persistent,
+    ) -> Result<NativeGroup<B>> {
+        let (boot, upper) = prepare_boot(group, persistent, fault.clone())?;
+        boot.bind(B::acquire, upper, fault)
+    }
+}
+
+/// Actual module entry owner, parameterized only by the original physical
+/// backend and its lifetime contract. Both builds use the original native graph.
+pub(crate) struct Module<B: Backend> {
+    _owner: wave7_module::ModuleRegistration<Native<B>, Device, FamilySlot>,
+}
+
+impl<B: Backend> kernel::Module for Module<B> {
+    fn init(module: &'static ThisModule) -> Result<Self> {
+        B::validate_module()?;
+        super::platform_resources::startup_wait_ms()?;
+        // SAFETY: once per module lifetime, before any platform callback.
+        unsafe { FAMILY.init() };
+        // SAFETY: this is the original module lifetime, with the real
+        // physical backend required by Backend's contract.
+        let owner = unsafe {
+            wave7_module::ModuleRegistration::register(
+                module,
+                Capacities {
+                    inventory: (MAX_DEVICES, MAX_DEVICES, MAX_DEVICES),
+                    devices: MAX_DEVICES,
+                    work: 64,
+                    reply_bytes: 64 * 1024,
+                },
+                FamilySlot::install,
+            )
+        }?;
+        Ok(Self { _owner: owner })
+    }
+}

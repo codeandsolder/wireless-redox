@@ -36,6 +36,9 @@ pub enum Response {
     Reply(usize),
     /// Accepted original management/control-port TX cookie.
     Cookie(NonZeroU64),
+    /// Committed global regulatory change. The encoded notification in
+    /// the original output buffer is delivered outside shared Core.
+    Notify(replies::Event),
 }
 
 /// Exact original borrowed request and its optional retained allocation.
@@ -71,7 +74,7 @@ pub enum Accepted<W> {
 /// A checked command passed to its single original native owner.
 pub struct Reservation<'a, 'b, B> {
     /// Exact checked command; all borrowed fields expire on return.
-    command: Command<'a>,
+    command: &'b Command<'a>,
     payload: &'a [u8],
     /// Original transport facts for retaining an asynchronous request.
     transport: Transport,
@@ -86,7 +89,7 @@ impl<'a, B> Reservation<'a, '_, B> {
     /// Borrow the exact decoded operation.
     #[must_use = "dispatch the original qualified operation"]
     pub const fn command(&self) -> &Command<'a> {
-        &self.command
+        self.command
     }
 
     /// Trusted sender context and transport facts.
@@ -121,7 +124,7 @@ impl<B: AsRef<[u8]>> Reservation<'_, '_, B> {
     /// # Errors
     /// Wrong command or no retained allocation.
     pub fn connection_request(&mut self) -> Result<super::connection::Request<B>> {
-        super::connection::Request::from_checked(self.retained, self.transport, &self.command)
+        super::connection::Request::from_checked(self.retained, self.transport, self.command)
     }
 
     /// Transfer the exact original checked control-port request after native
@@ -133,7 +136,7 @@ impl<B: AsRef<[u8]>> Reservation<'_, '_, B> {
         &mut self,
         qualified: super::control_port::Transmit<'_>,
     ) -> Result<super::control_port::Request<B>> {
-        super::control_port::Request::retain(self.retained, self.payload, &self.command, qualified)
+        super::control_port::Request::retain(self.retained, self.payload, self.command, qualified)
     }
 
     /// Move the original checked scan request and caller-owned frequency
@@ -149,7 +152,7 @@ impl<B: AsRef<[u8]>> Reservation<'_, '_, B> {
             self.retained,
             frequencies,
             self.transport,
-            &self.command,
+            self.command,
             policy,
         )
     }
@@ -196,6 +199,86 @@ pub trait Control<P: ProfileSource, B>: Policy {
         output: replies::Encoding<'_>,
     ) -> Result<Response>;
 
+    /// Close only resources of this exact socket incarnation using the actual
+    /// native owners. Any resulting physical work must remain owned by the
+    /// original frontend's work queue. No blocking driver call under the lock.
+    fn socket_closed(&mut self, registry: &mut Registry<'_, P>, socket: Socket);
+}
+
+/// Module-wide command capability, independent of any physical radio.
+pub trait GlobalPolicy {
+    /// Whether this global owner implements the command.
+    fn supports_global(&self, command: u8) -> bool;
+}
+
+/// No global mutation or regulatory domain implemented by this module.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoGlobal;
+
+impl GlobalPolicy for NoGlobal {
+    fn supports_global(&self, _: u8) -> bool {
+        false
+    }
+}
+
+impl<P: ProfileSource, B, F: Frontend<P, B>> GlobalControl<P, B, F> for NoGlobal {
+    fn reserve(
+        &mut self,
+        _: &mut Registry<'_, P>,
+        _: GlobalDevices<'_, F>,
+        _: Reservation<'_, '_, B>,
+    ) -> Result<Accepted<F::Work>> {
+        Err(Error::UNSUPPORTED)
+    }
+
+    fn complete(
+        &mut self,
+        _: &mut Registry<'_, P>,
+        _: GlobalDevices<'_, F>,
+        _: F::Completion,
+        _: replies::Encoding<'_>,
+    ) -> Result<Response> {
+        Err(Error::STALE)
+    }
+
+    fn socket_closed(&mut self, _: &mut Registry<'_, P>, _: GlobalDevices<'_, F>, _: Socket) {}
+}
+
+/// The original module-wide owner.
+///
+/// Unlike per-device control, global regulation may affect every physical frontend, across namespaces.
+/// Borrow the actual router slots under the same serialization as the
+/// inventory. No second registration list is maintained.
+///
+/// A global work item may prepare module-wide data outside the lock.
+/// It must not retain an individual device's hardware work outside its
+/// original per-device lifetime gate. Re-enter the actual frontend at
+/// completion; enqueue device-specific work on that frontend's own
+/// joined queue. This permits add/remove while global preparation runs.
+pub trait GlobalControl<P: ProfileSource, B, F: Frontend<P, B>>: GlobalPolicy {
+    /// Reserve an original global request.
+    /// # Errors
+    /// Global request rejection or insufficient resources.
+    fn reserve(
+        &mut self,
+        registry: &mut Registry<'_, P>,
+        devices: GlobalDevices<'_, F>,
+        request: Reservation<'_, '_, B>,
+    ) -> Result<Accepted<F::Work>>;
+
+    /// Complete global work against the CURRENT original frontend set.
+    /// Before publishing a changed regulatory snapshot, revoke obsolete
+    /// grants and queue the actual affected radio owners.
+    /// # Errors
+    /// Failed execution or global owner rejection.
+    fn complete(
+        &mut self,
+        registry: &mut Registry<'_, P>,
+        devices: GlobalDevices<'_, F>,
+        completion: F::Completion,
+        output: replies::Encoding<'_>,
+    ) -> Result<Response>;
+
     /// Full non-reused revision of the actual global regulatory owner.
     /// None means this owner does not implement regulatory queries.
     fn regulatory_revision(&self) -> Option<u64> {
@@ -210,10 +293,37 @@ pub trait Control<P: ProfileSource, B>: Policy {
         Ok(None)
     }
 
-    /// Close only resources of this exact socket incarnation using the actual
-    /// native owners. Any resulting physical work must remain owned by the
-    /// original frontend's work queue. No blocking driver call under the lock.
-    fn socket_closed(&mut self, registry: &mut Registry<'_, P>, socket: Socket);
+    /// Release global state owned by the exact original socket, including
+    /// environment hints. Device-specific releases have already run.
+    fn socket_closed(
+        &mut self,
+        registry: &mut Registry<'_, P>,
+        devices: GlobalDevices<'_, F>,
+        socket: Socket,
+    );
+}
+
+/// Borrow of the actual retained frontend slots, not a copied inventory.
+/// Reserved frontends may need the new policy before publication; closing
+/// ones may revoke state but must never acquire new admission.
+#[derive(Debug)]
+pub struct GlobalDevices<'a, F>(&'a mut [DeviceSlot<F>]);
+
+impl<F> GlobalDevices<'_, F> {
+    /// Inspect every original frontend regardless of namespace or phase.
+    pub fn iter(&self) -> impl Iterator<Item = (WiphyId, Phase, &F)> {
+        self.0
+            .iter()
+            .filter_map(|slot| slot.0.as_ref().map(|d| (d.id, d.phase, &d.frontend)))
+    }
+
+    /// Revoke or install policy on the actual original owners. The shared
+    /// inventory and all device slots remain serialized during this borrow.
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (WiphyId, Phase, &mut F)> {
+        self.0
+            .iter_mut()
+            .filter_map(|slot| slot.0.as_mut().map(|d| (d.id, d.phase, &mut d.frontend)))
+    }
 }
 
 /// Actual device-owned discovery metadata.
@@ -341,10 +451,21 @@ pub struct StationRecord<'a> {
 pub enum Phase {
     /// Private preparation; no dispatch or terminal event admission.
     Reserved,
+    /// Failed private preparation is closing; no publication is possible.
+    PrivateClosing,
     /// The original frontend is published and accepting live work.
     Live,
     /// New admission is closed; original terminal work remains.
     Closing,
+}
+
+impl Phase {
+    /// Neither the initial preparation nor its rollback may publish an
+    /// event or accept a userspace request.
+    #[must_use = "prevent publication or request admission before commit"]
+    pub const fn is_private(self) -> bool {
+        matches!(self, Self::Reserved | Self::PrivateClosing)
+    }
 }
 
 #[derive(Debug)]
@@ -563,6 +684,12 @@ where
         Ok(id)
     }
 
+    /// Read the original global owner under shared serialization, for
+    /// example when preparing a newly registered frontend's policy.
+    pub const fn global(&self) -> &G {
+        &self.global
+    }
+
     /// Access the reserved frontend for preparation, not request dispatch.
     /// # Errors
     /// Foreign or already published device.
@@ -572,6 +699,24 @@ where
             return Err(Error::BUSY);
         }
         Ok(&mut device.frontend)
+    }
+
+    /// Inspect the current global state and the original reserved
+    /// frontend in the same serialization. A new frontend can never
+    /// become live from a stale independently captured global snapshot.
+    /// # Errors
+    /// Foreign or already published device.
+    pub fn preparing_with_global<T>(
+        &mut self,
+        id: WiphyId,
+        prepare: impl FnOnce(&G, &mut F) -> T,
+    ) -> Result<T> {
+        let index = self.find(id)?;
+        let device = self.devices[index].0.as_mut().ok_or(Error::STALE)?;
+        if device.phase != Phase::Reserved {
+            return Err(Error::BUSY);
+        }
+        Ok(prepare(&self.global, &mut device.frontend))
     }
 
     /// Inspect the retained original frontend for lifecycle joins, including
@@ -606,22 +751,48 @@ where
         Ok(())
     }
 
-    /// Cancel private preparation only after external rollback.
+    /// Check that a closed private frontend has actually joined its
+    /// preparation owners before removing the external projection.
+    ///
     /// # Errors
-    /// Foreign or already published frontend.
-    pub fn cancel<P: ProfileSource>(
-        &mut self,
-        registry: &mut Registry<'_, P>,
+    /// Foreign, still preparing, or undrained frontend.
+    pub fn cancellation_ready<P: ProfileSource, B>(
+        &self,
+        registry: &Registry<'_, P>,
         id: WiphyId,
-    ) -> Result<(P, F)> {
+    ) -> Result<()>
+    where
+        F: Frontend<P, B>,
+    {
         let index = self.find(id)?;
         if self.devices[index]
             .0
             .as_ref()
-            .is_none_or(|d| d.phase != Phase::Reserved)
+            .is_none_or(|d| d.phase != Phase::PrivateClosing || !d.frontend.drained())
+            || self
+                .flights
+                .iter()
+                .any(|w| w.0.is_some_and(|t| t.wiphy() == Some(id)))
         {
             return Err(Error::BUSY);
         }
+        registry.wiphy_detachable(id, crate::inventory::Phase::Reserved)?;
+        Ok(())
+    }
+
+    /// Cancel private preparation only after external rollback and join.
+    /// # Errors
+    /// Foreign, still preparing, or undrained frontend.
+    pub fn cancel<P: ProfileSource, B>(
+        &mut self,
+        registry: &mut Registry<'_, P>,
+        id: WiphyId,
+    ) -> Result<(P, F)>
+    where
+        F: Frontend<P, B>,
+    {
+        self.cancellation_ready::<P, B>(registry, id)?;
+        let index = self.find(id)?;
         let profile = registry.cancel_wiphy(id)?;
         let device = self.devices[index].0.take().ok_or(Error::STALE)?;
         Ok((profile, device.frontend))
@@ -639,9 +810,10 @@ where
         !self.closed
     }
 
-    /// Close a published frontend and native inventory simultaneously.
+    /// Close the original frontend, including partially prepared owners.
+    /// A private rollback never publishes the reserved native inventory.
     /// # Errors
-    /// Foreign or not live, or a conflicting inventory transition.
+    /// Foreign frontend or a conflicting inventory transition.
     pub fn close<P: ProfileSource, B>(
         &mut self,
         registry: &mut Registry<'_, P>,
@@ -651,16 +823,16 @@ where
         F: Frontend<P, B>,
     {
         let device = self.device_mut(id)?;
-        if device.phase == Phase::Closing {
-            return Ok(());
-        }
-        if device.phase != Phase::Live {
-            return Err(Error::BUSY);
-        }
-        if !registry.wiphy_closing(id) {
-            registry.close_wiphy(id)?;
-        }
-        device.phase = Phase::Closing;
+        device.phase = match device.phase {
+            Phase::Closing | Phase::PrivateClosing => return Ok(()),
+            Phase::Reserved => Phase::PrivateClosing,
+            Phase::Live => {
+                if !registry.wiphy_closing(id) {
+                    registry.close_wiphy(id)?;
+                }
+                Phase::Closing
+            }
+        };
         device.frontend.close(registry, id);
         Ok(())
     }
@@ -670,13 +842,13 @@ where
     /// drain may itself produce the terminal events that retire them.
     ///
     /// # Errors
-    /// Foreign or still-live frontend (new command admission is possible).
+    /// Foreign frontend or one whose preparation/admission is still open.
     pub fn commands_pending(&self, id: WiphyId) -> Result<bool> {
         let device = self.devices[self.find(id)?]
             .0
             .as_ref()
             .ok_or(Error::STALE)?;
-        if device.phase == Phase::Live {
+        if matches!(device.phase, Phase::Live | Phase::Reserved) {
             return Err(Error::BUSY);
         }
         Ok(self.flights.iter().any(|slot| {
@@ -812,7 +984,7 @@ where
             Ok(device) => device,
             Err(error) => return Err((error, owner)),
         };
-        if device.phase == Phase::Reserved {
+        if device.phase.is_private() {
             return Err((Error::NO_DEVICE, owner));
         }
         Ok(operation(&mut device.frontend, registry, owner))
@@ -924,7 +1096,7 @@ impl<F, G> Routes<'_, F, G> {
     }
 }
 
-impl<F: Policy, G: Policy> Policy for Routes<'_, F, G> {
+impl<F: Policy, G: GlobalPolicy> Policy for Routes<'_, F, G> {
     fn discovery_netdev(&self, namespace: Namespace, ifindex: NonZeroU32) -> DiscoveryNetdev {
         // A closing physical netdev may still be discoverable even though
         // its wireless registration is already hidden from userspace.
@@ -941,7 +1113,7 @@ impl<F: Policy, G: Policy> Policy for Routes<'_, F, G> {
     }
     fn supports(&self, wiphy: Option<WiphyId>, command: u8) -> bool {
         wiphy.map_or_else(
-            || self.global.supports(None, command),
+            || self.global.supports_global(command),
             |id| {
                 self.frontend(id).is_some_and(|f| {
                     command == crate::nl80211::uapi::NL80211_CMD_SET_WIPHY
@@ -976,7 +1148,7 @@ impl<F: Policy, G: Policy> Policy for Routes<'_, F, G> {
     }
 }
 
-impl<F: Policy, G: Policy, S, Q> Router<F, G, S, Q>
+impl<F: Policy, G: GlobalPolicy, S, Q> Router<F, G, S, Q>
 where
     S: DerefMut<Target = [DeviceSlot<F>]>,
     Q: DerefMut<Target = [WorkSlot]>,
@@ -1006,7 +1178,7 @@ where
     ) -> Result<Dispatched<F::Work>>
     where
         F: Frontend<P, B>,
-        G: Control<P, B, Work = F::Work, Completion = F::Completion>,
+        G: GlobalControl<P, B, F>,
     {
         self.dispatch_inner(registry, input, fallback, output, None)
     }
@@ -1027,7 +1199,7 @@ where
     ) -> Result<Dispatched<F::Work>>
     where
         F: Frontend<P, B>,
-        G: Control<P, B, Work = F::Work, Completion = F::Completion>,
+        G: GlobalControl<P, B, F>,
     {
         self.dispatch_inner(registry, input, fallback, output, Some(receipt))
     }
@@ -1042,7 +1214,7 @@ where
     ) -> Result<Dispatched<F::Work>>
     where
         F: Frontend<P, B>,
-        G: Control<P, B, Work = F::Work, Completion = F::Completion>,
+        G: GlobalControl<P, B, F>,
     {
         self.open()?;
         let Input {
@@ -1108,15 +1280,32 @@ where
                 result: DispatchResult::Respond(response),
             });
         }
-        let ticket = self.next_ticket(destination, Purpose::Dispatch)?;
         let request = Reservation {
-            command,
+            command: &command,
             payload,
             transport,
             retained,
             index,
             output,
         };
+        self.reserve_dispatch(registry, destination, request)
+    }
+
+    // Keep the decoded request in its caller's frame. Only this phase
+    // needs storage for the actual asynchronous native work receipt.
+    #[inline(never)]
+    fn reserve_dispatch<P: ProfileSource, B: AsRef<[u8]>>(
+        &mut self,
+        registry: &mut Registry<'_, P>,
+        destination: Destination,
+        request: Reservation<'_, '_, B>,
+    ) -> Result<Dispatched<F::Work>>
+    where
+        F: Frontend<P, B>,
+        G: GlobalControl<P, B, F>,
+    {
+        let warning = request.command.warning;
+        let ticket = self.next_ticket(destination, Purpose::Dispatch)?;
         let result = match destination {
             Destination::Frontend(id) => {
                 let device = self.device_mut(id)?;
@@ -1125,7 +1314,10 @@ where
                 }
                 device.frontend.reserve(registry, request)
             }
-            Destination::Global => self.global.reserve(registry, request),
+            Destination::Global => {
+                self.global
+                    .reserve(registry, GlobalDevices(&mut self.devices), request)
+            }
             Destination::Core => Err(Error::INVALID),
         };
         // Preserve the original decoder warning on native reservation failure.
@@ -1158,7 +1350,7 @@ where
     ) -> Result<Response>
     where
         F: Frontend<P, B>,
-        G: Control<P, B, Work = F::Work, Completion = F::Completion>,
+        G: GlobalControl<P, B, F>,
     {
         if ticket.purpose != Purpose::Dispatch
             || self.flights.get(ticket.slot).and_then(|w| w.0) != Some(ticket)
@@ -1172,10 +1364,12 @@ where
                     .frontend
                     .complete(registry, completion.take().ok_or(Error::INVALID)?, output)
             }
-            Destination::Global => {
-                self.global
-                    .complete(registry, completion.take().ok_or(Error::INVALID)?, output)
-            }
+            Destination::Global => self.global.complete(
+                registry,
+                GlobalDevices(&mut self.devices),
+                completion.take().ok_or(Error::INVALID)?,
+                output,
+            ),
             Destination::Core => return Err(Error::STALE),
         };
         self.flights[ticket.slot].0 = None;
@@ -1190,17 +1384,18 @@ where
         socket: Socket,
     ) where
         F: Frontend<P, B>,
-        G: Control<P, B, Work = F::Work, Completion = F::Completion>,
+        G: GlobalControl<P, B, F>,
     {
         for device in self
             .devices
             .iter_mut()
             .filter_map(|s| s.0.as_mut())
-            .filter(|d| d.phase != Phase::Reserved)
+            .filter(|d| !d.phase.is_private())
         {
             device.frontend.socket_closed(registry, socket);
         }
-        self.global.socket_closed(registry, socket);
+        self.global
+            .socket_closed(registry, GlobalDevices(&mut self.devices), socket);
     }
 
     fn discovery<P: ProfileSource, B>(
@@ -1211,7 +1406,7 @@ where
     ) -> Result<Response>
     where
         F: Frontend<P, B>,
-        G: Control<P, B>,
+        G: GlobalControl<P, B, F>,
     {
         let namespace = command.context.socket.namespace;
         let length = match command.operation {

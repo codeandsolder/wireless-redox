@@ -294,7 +294,54 @@ pub enum NamespaceHandle {
     Fd(u32),
 }
 
-/// Regulatory request; country hints do not authorize any RF operation.
+/// Original user regulatory hint. A country selection and an indoor
+/// environment assertion are distinct operations; neither authorizes RF.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RegulatoryHint {
+    /// Explicit country selection, including the world domain.
+    Country {
+        /// Requested ISO alpha2 (or 00).
+        alpha2: [u8; 2],
+        /// Hint originates from a cellular base station, not the user.
+        cell_base: bool,
+    },
+    /// Original indoor-state assertion. Socket-owned assertions are
+    /// revoked when that exact socket incarnation closes.
+    Indoor {
+        /// True for indoor operation; false withdraws indoor evidence.
+        indoor: bool,
+        /// Whether the original request socket owns the assertion.
+        socket_owner: bool,
+    },
+}
+
+fn alpha2(attrs: &Request<'_, '_>) -> Result<[u8; 2]> {
+    let code = required(attrs.bytes(u::NL80211_ATTR_REG_ALPHA2))?;
+    let code = *code.first_chunk::<2>().ok_or(Error::INVALID)?;
+    if code != *b"00" && !code.iter().all(u8::is_ascii_uppercase) {
+        return Err(Error::INVALID);
+    }
+    Ok(code)
+}
+
+fn regulatory_hint(attrs: &Request<'_, '_>) -> Result<RegulatoryHint> {
+    match attrs.u32(u::NL80211_ATTR_USER_REG_HINT_TYPE)?.unwrap_or(0) {
+        kind @ (0 | 1) => Ok(RegulatoryHint::Country {
+            alpha2: alpha2(attrs)?,
+            cell_base: kind == 1,
+        }),
+        2 => {
+            let socket_owner = attrs.flag(u::NL80211_ATTR_SOCKET_OWNER);
+            Ok(RegulatoryHint::Indoor {
+                indoor: !socket_owner || attrs.flag(u::NL80211_ATTR_REG_INDOOR),
+                socket_owner,
+            })
+        }
+        _ => Err(Error::INVALID),
+    }
+}
+
+/// Original legacy CRDA rule-set installation request.
 #[derive(Clone, Copy, Debug)]
 pub struct Regulatory<'a> {
     /// Country alpha2.
@@ -305,13 +352,8 @@ pub struct Regulatory<'a> {
     pub rules: Option<Attribute<'a>>,
 }
 fn regulatory<'a>(attrs: &Request<'a, '_>) -> Result<Regulatory<'a>> {
-    let alpha2 = required(attrs.bytes(u::NL80211_ATTR_REG_ALPHA2))?;
-    let alpha2 = *alpha2.first_chunk::<2>().ok_or(Error::INVALID)?;
-    if alpha2 != *b"00" && !alpha2.iter().all(u8::is_ascii_uppercase) {
-        return Err(Error::INVALID);
-    }
     Ok(Regulatory {
-        alpha2,
+        alpha2: alpha2(attrs)?,
         dfs_region: attrs.u8(u::NL80211_ATTR_DFS_REGION)?,
         rules: attrs.attr(u::NL80211_ATTR_REG_RULES),
     })
@@ -440,7 +482,7 @@ pub enum Operation<'a> {
     /// Global and private regulatory domains (request attributes ignored).
     DumpReg,
     /// Submit country hint.
-    RequestReg(Regulatory<'a>),
+    RequestReg(RegulatoryHint),
     /// Install regulatory rule set.
     SetReg(Regulatory<'a>),
     /// Register management frame receiver.
@@ -491,6 +533,7 @@ fn discovery_filter(
     Ok(index.map_or(DumpFilter::All, DumpFilter::ExactIndex))
 }
 
+#[inline(never)]
 fn phy_operation<'a, P: ProfileSource>(
     context: Context,
     registry: &Registry<'_, P>,
@@ -559,7 +602,7 @@ fn phy_operation<'a, P: ProfileSource>(
         }
         u::NL80211_CMD_REQ_SET_REG => {
             support(policy, None, cmd)?;
-            Operation::RequestReg(regulatory(attrs)?)
+            Operation::RequestReg(regulatory_hint(attrs)?)
         }
         u::NL80211_CMD_SET_REG => {
             support(policy, None, cmd)?;
@@ -699,6 +742,7 @@ pub(super) fn prepare<'a, P: ProfileSource>(
     }
 }
 
+#[inline(never)]
 fn interface_operation<'a, P: ProfileSource>(
     context: Context,
     registry: &Registry<'_, P>,
@@ -806,6 +850,7 @@ fn interface_operation<'a, P: ProfileSource>(
     Ok(operation)
 }
 
+#[inline(never)]
 fn mlme_operation<'a, P: ProfileSource>(
     context: Context,
     registry: &Registry<'_, P>,
@@ -854,6 +899,7 @@ fn mlme_operation<'a, P: ProfileSource>(
     })
 }
 
+#[inline(never)]
 fn ap_operation<'a, P: ProfileSource>(
     registry: &Registry<'_, P>,
     policy: &impl Policy,

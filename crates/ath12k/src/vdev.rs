@@ -326,8 +326,17 @@ pub struct TxConfig {
     mld: Option<[u8; 6]>,
     bssid: [u8; 6],
     revision: u64,
+    radar_revision: u32,
 }
 impl TxConfig {
+    // Stamp the transport's original ingress observation sequence. The
+    // route equality check at TCL publication rejects a staged descriptor
+    // even if the upper owner has since completed the radar handoff.
+    pub(crate) const fn with_radar_revision(mut self, revision: u32) -> Self {
+        self.radar_revision = revision;
+        self
+    }
+
     /// Original VDEV incarnation.
     #[must_use = "retain the original VDEV"]
     pub const fn target(self) -> VifTarget {
@@ -483,6 +492,7 @@ impl Lane {
             mld: self.mld,
             bssid: self.bssid.ok_or(Error::WrongPhase)?,
             revision: self.tx_revision,
+            radar_revision: 0,
         })
     }
 

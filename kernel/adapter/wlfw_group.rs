@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! One native WLFW capability barrier for the original physical inventory.
 //! Callback wakeup never acquires the per-device process mutex. Publication
-//! and invalidation are serialized by the same group lock.
+//! uses the lower group lock; upper runtime passes use a separate gate.
 
 use super::{datapath_group, peer_group};
 use kernel::{
@@ -26,6 +26,7 @@ struct State {
     datapath: KBox<datapath_group::Group>,
     workers: [Option<Arc<dyn Kick>>; MAX_DEVICES],
     reporter: Option<BootIdentity>,
+    activated: bool,
 }
 
 impl State {
@@ -41,6 +42,8 @@ struct Shared {
     inventory: Inventory,
     admission: Arc<Admission>,
     #[pin]
+    runtime: Mutex<()>,
+    #[pin]
     state: Mutex<State>,
 }
 
@@ -55,17 +58,18 @@ impl Group {
         members: &[Member],
         test_mode: bool,
         peers: &peer_group::Group,
+        admission: Arc<Admission>,
     ) -> Result<Self> {
         let native =
             qmi_group::Group::new(id, inventory, members, test_mode).map_err(|_| EINVAL)?;
-        let admission = Arc::new(Admission::new(), GFP_KERNEL)?;
         let datapath = datapath_group::Group::new(inventory, peers, admission.clone())?;
         Ok(Self(Arc::pin_init(
             pin_init!(Shared {
                 inventory: *inventory,
                 admission,
+                runtime <- kernel::new_mutex!((), "ath12k-wlfw-runtime"),
                 state <- kernel::new_mutex!(State {
-                    native, datapath, workers: core::array::from_fn(|_| None), reporter: None,
+                    native, datapath, workers: core::array::from_fn(|_| None), reporter: None, activated: false,
                 }, "ath12k-wlfw-group"),
             }),
             GFP_KERNEL,
@@ -170,6 +174,46 @@ impl Group {
         self.0.admission.is_open() && self.0.state.lock().native.status() != Status::Invalidated
     }
 
+    /// Publish only the service lookup, not a firmware command. All
+    /// original sockets are installed before any ingress is enabled.
+    pub(super) fn lookup<R>(&self, boot: BootIdentity, send: impl FnOnce() -> R) -> Result<R> {
+        let state = self.0.state.lock();
+        let _activity = self.0.admission.enter().map_err(|_| ENODEV)?;
+        if state.activated
+            || state.native.status() != Status::Collecting
+            || !self.inventory().contains(boot)
+        {
+            return Err(ENODEV);
+        }
+        Ok(send())
+    }
+
+    /// First irreversible firmware boot attempt. A shared root may expose
+    /// both services during that call, so enable the complete group before
+    /// calling remoteproc, not after its synchronous return.
+    pub(super) fn activate(&self) -> Result {
+        let mut state = self.0.state.lock();
+        let _activity = self.0.admission.enter().map_err(|_| ENODEV)?;
+        if state.activated
+            || state.native.status() != Status::Collecting
+            || self
+                .inventory()
+                .boots()
+                .iter()
+                .zip(&state.workers)
+                .any(|(boot, worker)| boot.is_some() != worker.is_some())
+        {
+            return Err(EBUSY);
+        }
+        state.activated = true;
+        state.wake_all();
+        Ok(())
+    }
+
+    pub(super) fn activated(&self) -> bool {
+        self.0.state.lock().activated
+    }
+
     /// Hold group admission through the actual nonblocking socket send.
     /// No new command can be published after the group is invalidated.
     pub(super) fn publish<R, E>(
@@ -189,7 +233,10 @@ impl Group {
     ) -> Result<core::result::Result<R, E>> {
         let mut state = self.0.state.lock();
         let _activity = self.0.admission.enter().map_err(|_| ENODEV)?;
-        if state.native.status() == Status::Invalidated || !self.inventory().contains(boot) {
+        if !state.activated
+            || state.native.status() == Status::Invalidated
+            || !self.inventory().contains(boot)
+        {
             return Err(ENODEV);
         }
         let milestones = state.datapath.milestones();
@@ -197,6 +244,7 @@ impl Group {
         let result = operation(&mut state.datapath, test_mode);
         // Fault and new publication remain mutually exclusive.
         if result.is_err() && state.native.invalidate(boot) == Ok(true) {
+            self.0.admission.close();
             state.datapath.close();
             state.reporter = Some(boot);
             state.wake_all();
@@ -207,11 +255,46 @@ impl Group {
         Ok(result)
     }
 
+    /// Serialize upper publication and recovery without holding the lower
+    /// datapath mutex across Core, HIF or Linux registration operations.
+    /// Faults can still close admission immediately; irreversible upper
+    /// publications must re-enter admission at their commit boundary.
+    pub(super) fn runtime<R, E>(
+        &self,
+        boot: BootIdentity,
+        operation: impl FnOnce() -> core::result::Result<R, E>,
+    ) -> Result<core::result::Result<R, E>> {
+        let _serial = self.0.runtime.lock();
+        let _activity = self.0.admission.enter().map_err(|_| ENODEV)?;
+        {
+            let state = self.0.state.lock();
+            if !state.activated
+                || state.native.status() != Status::Ready
+                || !self.inventory().contains(boot)
+                || state.datapath.runtime_stage() != wireless_ath12k::runtime_start::Stage::Enabled
+            {
+                return Err(ENODEV);
+            }
+        }
+        let result = operation();
+        if result.is_err() {
+            let mut state = self.0.state.lock();
+            if state.native.invalidate(boot) == Ok(true) {
+                self.0.admission.close();
+                state.datapath.close();
+                state.reporter = Some(boot);
+                state.wake_all();
+            }
+        }
+        Ok(result)
+    }
+
     /// Invalidate before any new member can publish and wake all other
     /// services. The first failing member owns the sole recovery report.
     pub(super) fn fail(&self, boot: BootIdentity) -> bool {
         let mut state = self.0.state.lock();
         if state.native.invalidate(boot) == Ok(true) {
+            self.0.admission.close();
             state.datapath.close();
             state.reporter = Some(boot);
             state.wake_all();
@@ -226,6 +309,8 @@ impl Group {
 
     pub(super) fn close(&self) {
         self.0.admission.close();
+        // Wait for in-flight upper passes without holding the lower state.
+        let _serial = self.0.runtime.lock();
         let mut state = self.0.state.lock();
         state.datapath.close();
         if let Some(boot) = self.inventory().boots().iter().flatten().next()

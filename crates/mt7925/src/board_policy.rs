@@ -629,7 +629,9 @@ impl<'a> Board<'a> {
             },
             shared: rf::Policy {
                 channels: radio,
-                kernel: rf::Source::ordered(&KERNEL_PL),
+                kernel: wireless_cfg80211::regulatory::HostDomain::Managed(rf::Source::ordered(
+                    &KERNEL_PL,
+                )),
                 firmware: rf::Source::ordered(&FIRMWARE_PL),
                 board: rf::Source::constraints(board),
                 environment: environment(self.installation.environment),

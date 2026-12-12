@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Allocation-backed RF state and non-copy physical recovery history.
 
+use super::super::{DfsRegion, PowerClass, Restrictions};
 use super::persistence::{ClockBounds, DfsCheckpoint, InstallationId, restore_records};
 use super::retune::Retuning;
 use super::{
-    DfsSlot, Error, GrantSlot, NetworkSlot, Owner, PolicyProvider, clear_timed_availability,
-    ensure_dfs_slots, validate_policy,
+    ChannelStatus, DfsSlot, DfsState, Error, GrantSlot, NetworkSlot, Owner, PolicyProvider,
+    clear_timed_availability, dfs_available, ensure_dfs_slots, is_monitored, nop_until,
+    validate_policy,
 };
 use core::num::NonZeroU64;
+use wireless_ieee80211::channel::Channel;
 
 #[derive(Debug)]
 pub(super) struct Identity {
@@ -191,6 +194,75 @@ where
     #[must_use = "match grants to their original physical radio"]
     pub const fn radio(&self) -> NonZeroU64 {
         self.state.identity.radio
+    }
+
+    /// Borrow the actual open, unexpired installed provider for discovery.
+    /// No time advancement, allocation, or RF permission is performed.
+    ///
+    /// # Errors
+    /// A time preceding the last accepted monotonic observation.
+    pub fn current_policy(&self, now: u64) -> Result<Option<&P>, Error> {
+        if now < self.state.identity.now {
+            return Err(Error::Time);
+        }
+        Ok((!self.state.closed
+            && self.state.policy_open
+            && self.state.policy.policy().expires_ms > now)
+            .then_some(&self.state.policy))
+    }
+
+    /// Current primary discovery from the exact installed sources and
+    /// original DFS history. Expired/revoked policies have no live view.
+    ///
+    /// # Errors
+    /// Time rollback or missing physical DFS storage for a live channel.
+    pub fn channel_status(
+        &self,
+        channel: Channel,
+        class: PowerClass,
+        now: u64,
+    ) -> Result<Option<ChannelStatus>, Error> {
+        let Some(provider) = self.current_policy(now)? else {
+            return Ok(None);
+        };
+        let policy = provider.policy();
+        let Some(admission) = policy.advertisement(channel, class, now) else {
+            return Ok(None);
+        };
+        let radar = admission.restrictions.intersects(Restrictions::DFS);
+        let dfs = if let Some(until_ms) = nop_until(self.dfs.as_ref(), channel, now) {
+            // NOP is a physical exclusion even if a new domain no longer
+            // requires radar detection on that primary.
+            Some(DfsState::NonOccupancy { until_ms })
+        } else if radar {
+            let state = self
+                .dfs
+                .as_ref()
+                .iter()
+                .find(|slot| slot.channel == Some(channel))
+                .ok_or(Error::Policy)?
+                .state;
+            let region = policy.dfs_region;
+            let credit = dfs_available(state, region, admission.cac_ms, now);
+            let monitoring = is_monitored(self.grants.as_ref(), channel, now);
+            Some(if monitoring && (region != DfsRegion::Etsi || credit) {
+                DfsState::Monitoring
+            } else if credit {
+                state
+            } else {
+                DfsState::Usable
+            })
+        } else {
+            None
+        };
+        Ok(Some(ChannelStatus {
+            channel,
+            class,
+            restrictions: admission.restrictions,
+            limits: admission.limits,
+            dfs,
+            cac_ms: radar.then_some(admission.cac_ms),
+        }))
     }
 
     /// Extract all original allocations only after explicit close,
