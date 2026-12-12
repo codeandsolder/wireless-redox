@@ -109,35 +109,85 @@ delay statistics were reproduced; zero narrow motifs lack an earlier
 scan callback. These are temporal correlations, not a proved trigger. The integrated
 receive-origin and associated-link qualification remain separate.
 
-## Diagnostic boundary
+## Diagnostic wire and text qualification
 
-The research identifies hminfo firmware handler e0040e02 and five cases;
-the pause diagnostic prints threshold 250 and timer interval 500 without
-qualified units. Internal timer callback e00425e8 and captured timer
-objects support offline analysis, not a confirmed read-only host
-command ABI. No host command or RAM/config write is implemented by this
-tranche. Actual hminfo invocation transport and read-only case validation,
-airtime/OBSS/coexistence attribution, active hardware evidence, and
-policy enablement remain with parent #215. Avoid mapping BSS indices
-directly to IEEE link IDs or interpreting raw quota as duration.
+The fixed read-only diagnostic request encoder and original response
+decoder are recovered from `integration/mt7925-ser-cnm-20261211` at
+72a6af5cf1fc206456c584bbcd611fcf8ab81054, without importing unpublished
+mailbox or station lifetime code. Stock idle, stock associated, native
+idle and native BSS-retirement responses are preserved with their
+original request sequence and raw RX extent. `Probe::decode_response`
+validates the externally supplied request sequence, exact RX envelope
+and complete selector-specific text format (or exact control reply).
+It cannot authenticate the producer from the wire sequence. Station
+responses have no echoed selector index; format alone cannot distinguish
+which raw station selector generated them.
+
+The recovered read-only firmware contract is independently reproduced with:
+
+```sh
+scripts/reference/mt7925-hminfo-contract.sh /home/jan/analysis/mt7925-ftm-20261207
+```
+
+This verifies both original capture hashes, the 80-entry dispatch table
+and five hminfo selectors, and recovers the HMLO state/event tables and
+both radio object pointers. The firmware handler is e0040e02.
+The fixed chip-config transport is established on the original stock
+and disconnected native lifecycle; a publisher is deliberately not
+introduced by this tranche. Port the original checked native exchange
+from the integration branch onto #360's shared mailbox and producer
+boundary, reusing `Probe::decode_response` instead of duplicating its
+qualification. Associated native exchange and original BSS/link producer
+retirement are acceptance gates. No snapshot shape, timer flag, idle
+result or raw quota establishes physical exclusion or RF residency.
+
+## HMLO activation gate
+
+Original RAM and patch hashes are checked by the contract script.
+Read-only Ghidra export with the existing PP16 instruction dictionary:
+Asus `/home/jan/analysis/mt7925-ftm-20261207/cnm-followup/hmlo-eligibility-20261213-c8e2`,
+`eligibility-decoded.txt` SHA256
+81520d5ea47acc477933338a59d4e3ba60e0c7d288f82d89858a87c079685429.
+`command.txt` records the exact export command and capture-specific configuration.
+
+State 2 event 2 (e0044fa6) and state 2 entry (e0045042,
+conditional path e0045096..e00450b0) can transition to state 4 only
+when e00442dc returns zero. State 4 entry e00442b8 resets byte +0x30
+of 0x02249d14 and schedules the timer for 1000 raw ticks; state 4 event
+6 (e0044e32) rechecks e00442dc, returning to state 2 on failure.
+On success it sets bit 1 of +0x2c, transitions to state 3, then calls
+e0040958(1,e004420c).
+
+For a tracked MLD selector other than 0xffff, e00442dc checks:
+
+- e00440c2 resolves the first qualifying WCID/BSS among three MLD
+  halfwords +0x10/+0x12/+0x14 (BSS pointer nonnull, BSS+4 word zero,
+  BSS+0x106 group not 0xff). It counts active BSS entries (byte +0x18
+  equals 1) with a different group, using the four entries at
+  GP+0x104. A nonzero count blocks the transition. A missing qualifying
+  group returns zero; this does not establish a valid MLD.
+- At e004430e..e0044318, bit 4 of +0x2c is cleared; bits 2 or 3 block.
+- e00698cc resolves radio objects via GP+0x1d904 (0x02230104).
+  e004431a..e0044348 tests each present object's **offset-zero**
+  forward pointer against the object itself. A non-self pointer blocks.
+  This is distinct from the radio +0x2ac and other scheduler lists
+  sampled in earlier physical CNM work. The original archived roots
+  0x0225e060 and 0x0225e338 have self-linked offset-zero heads, but
+  that idle archive cannot establish the state during association.
+- Selector 0xffff short-circuits the predicate to zero; state-machine
+  entry and station identity must be qualified separately.
+
+The positive writer e0040958 stores the requested timer-enable byte
+at GP+0x1d705 before checking GP+0x1b674 (e004098e vs e00409a2).
+The latter can take the early return without scheduling. Scheduling
+the 500-raw-tick metric timer additionally requires GP+0x1b673
+(e00409ee..e0040a06). Thus even HmTimerEn=1 is insufficient evidence
+of an active metrics producer. Existing stock/native captures have
+HmTimerEn=0. The next physical qualification should correlate original
+MLD/BSS identity, the state/event, +0x2c bits, offset-zero list heads,
+GP+0x1b674/+0x1b673 and successive metric samples under known traffic,
+rather than force-enable configuration or infer activation from ACK.
 
 Sources: [CNM event dispatch](https://app.notion.com/p/42af74be902081de8f71c5b07a70e414),
 [MCU timing correction](https://app.notion.com/p/42af74be9020815daaa7d94c453ab117),
 [diagnostic recovery](https://app.notion.com/p/42af74be902081748c50d8fba83a9896).
-
-## Standalone hminfo wire and text qualification
-
-The original hminfo codec and actual captures are recovered from
-`integration/mt7925-ser-cnm-20261211` at 72a6af5cf1fc206456c584bbcd611fcf8ab81054.
-The offline decoder and fixed request encoder compile against published
-main without importing the unpublished mailbox or station lifetime.
-`Probe::decode_response` joins the externally supplied request sequence,
-exact captured RX envelope, and complete selector-specific text format;
-a matching envelope alone cannot qualify unrelated diagnostic text.
-No diagnostic publisher is introduced. The eventual native exchange must
-use the shared checked transport and original ingress boundary from #360,
-not reconstruct authority from a wire sequence or this offline decoder.
-Original stock idle, stock associated, native idle and native BSS-retirement
-responses remain in the corresponding captured fixture directories.
-Neither snapshot shape nor an idle result establishes physical exclusion,
-actual RF residency, or active hybrid-MLO policy.
