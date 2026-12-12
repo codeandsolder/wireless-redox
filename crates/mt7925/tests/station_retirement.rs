@@ -471,6 +471,46 @@ fn hardware_table_query_requires_live_dispatch_and_original_epoch() -> Result<()
     Ok(())
 }
 
+fn captured_private_sample(row: &[u32], addr: u32) -> Result<u32, ()> {
+    let base = 0x0223_27c0;
+    let value = match addr {
+        0x0221_bf4c => Some(3),
+        0x0221_bf50 => Some(0xe002_a836),
+        0x0221_9938 => Some(0xe009_9612),
+        0x0221_99c0 => Some(0xe009_9764),
+        0x0221_9954 => Some(0x2d),
+        0x0221_9958 => Some(0xe002_b256),
+        0x0223_3f98 => Some(row[0]),
+        0x0223_3fac => Some(row[1]),
+        0x0223_3fb0 => Some(row[2]),
+        0x0223_4074 => Some(0xffff_0000),
+        0x0223_0e98 => Some(0xfedc_ba98),
+        a if (0x0223_7da0..0x0223_7ea0).contains(&a) && (a - 0x0223_7da0).is_multiple_of(8) => {
+            Some(row[32 + ((a - 0x0223_7da0) / 8) as usize])
+        }
+        0x820c_0600 | 0x820c_0700 | 0x820c_0800 | 0x820c_0900 => Some(u32::MAX),
+        _ => {
+            let offset = addr.checked_sub(base);
+            match offset {
+                Some(o @ 0x0c..=0x40) => Some(row[3 + ((o - 0x0c) / 4) as usize]),
+                Some(0x4c) => Some(row[17]),
+                Some(0x58) => Some(row[18]),
+                Some(0x64) => Some(row[19]),
+                Some(0x68) => Some(row[20]),
+                Some(0x6c) => Some(row[21]),
+                Some(0x84) => Some(row[23]),
+                Some(0x88) => Some(row[24]),
+                Some(0xa0) => Some(row[26]),
+                Some(0xa4) => Some(row[27]),
+                Some(0xf0) => Some(row[30]),
+                Some(0xf4) => Some(row[31]),
+                _ => private_read(1, addr).or_else(|| recovery_guard::read(addr)),
+            }
+        }
+    };
+    value.ok_or(())
+}
+
 #[test]
 fn captured_private_owners_and_residual_ownership() -> Result<(), ()> {
     let layout = Layout::qualify(Digests::WYSE).ok_or(())?;
@@ -490,48 +530,7 @@ fn captured_private_owners_and_residual_ownership() -> Result<(), ()> {
         // 32 deferred table entries. MLD/PLE values are independent inputs.
         assert_eq!(row.len(), 64);
         assert_eq!(row[1], row[29]);
-        let sample = |addr: u32| {
-            let value = match addr {
-                0x0221_bf4c => Some(3),
-                0x0221_bf50 => Some(0xe002_a836),
-                0x0221_9938 => Some(0xe009_9612),
-                0x0221_99c0 => Some(0xe009_9764),
-                0x0221_9954 => Some(0x2d),
-                0x0221_9958 => Some(0xe002_b256),
-                0x0223_3f98 => Some(row[0]),
-                0x0223_3fac => Some(row[1]),
-                0x0223_3fb0 => Some(row[2]),
-                0x0223_4074 => Some(0xffff_0000),
-                0x0223_0e98 => Some(0xfedc_ba98),
-                a if (0x0223_7da0..0x0223_7ea0).contains(&a)
-                    && (a - 0x0223_7da0).is_multiple_of(8) =>
-                {
-                    Some(row[32 + ((a - 0x0223_7da0) / 8) as usize])
-                }
-                0x820c_0600 | 0x820c_0700 | 0x820c_0800 | 0x820c_0900 => Some(u32::MAX),
-                _ => {
-                    let offset = addr.checked_sub(base);
-                    match offset {
-                        Some(o @ 0x0c..=0x40) => Some(row[3 + ((o - 0x0c) / 4) as usize]),
-                        Some(0x4c) => Some(row[17]),
-                        Some(0x58) => Some(row[18]),
-                        Some(0x64) => Some(row[19]),
-                        Some(0x68) => Some(row[20]),
-                        Some(0x6c) => Some(row[21]),
-                        Some(0x84) => Some(row[23]),
-                        Some(0x88) => Some(row[24]),
-                        Some(0xa0) => Some(row[26]),
-                        Some(0xa4) => Some(row[27]),
-                        Some(0xf0) => Some(row[30]),
-                        Some(0xf4) => Some(row[31]),
-                        _ => {
-                            private_read(station.wlan, addr).or_else(|| recovery_guard::read(addr))
-                        }
-                    }
-                }
-            };
-            value.ok_or(())
-        };
+        let sample = |addr| captured_private_sample(&row, addr);
         assert_eq!(
             layout.observe(station, sample)?,
             if phase == "REMOVED" {

@@ -98,11 +98,7 @@ fn unavailable_layout_changed_or_incomplete_observations_never_report_clean() ->
         let mut registers = original.clone();
         registers.insert(address, word);
         assert_eq!(
-            observe(
-                layout,
-                if address == 0x0225_e614 { 1 } else { 0 },
-                &registers
-            )?,
+            observe(layout, u8::from(address == 0x0225_e614), &registers)?,
             expected
         );
     }
