@@ -1661,3 +1661,37 @@ admissions/wave7-pmac-bit12-physical-trial-20261212/armed.sha256.
 Awaiting operator full cold power transition. No diagnostic module
 insertion in the old powered epoch. Stage-ten observations and
 WSIB reset intentionally deferred until this isolated test returns.
+
+#### 2026-12-12 — physical isolated stage-one PMAC bit trial
+
+Fresh cold boot 9d02a4dc-83a0-484b-8a5a-379c5365a0f2, original
+kernel note, all three remoteprocs offline at entry, bootcmd=bootipq,
+bootfail=0. Physical wired carrier returned; fresh ED25519 key
+corroborated by dedicated route and original MAC. Source d4130ff6,
+module 271590a192710805097d744216fc5671c5c96784f00385ed1bea24db4cac847e,
+loaded note 5350c881db0a3d6ce557fbd844b874e4f181c9d151a8db09f0611dba6545b112.
+Native runtime reached on both radios; addressed cache flush/unblock
+succeeded on both, original block restored. Stage zero held
+0x944078=0x20; paired stage-one hardware gate returned
+original [0xc00,0xc00], held [0x1c00,0x1c00]. Both exact held
+PMAC words rechecked immediately before WLAN OFF. WSIB words
+0xb3c000=0, 0xb3d01c=0xf, all four PMAC credit samples zero and
+available, including after bit12. General WBM/REO gates succeeded
+on both. Ordinary aggregate idle NotIndicated, 1049 paired polls
+over two seconds, no access/restore failure. Held sequencer=0x13,
+interface=0x63001f, signals=0x14, nonempty=0, WBM=0x174fff,
+WBM sequence=0, REO idle=0, PD1 states [0x40000000,0],
+PD2 [0,0x10], TQM sources=0xfefef3ff and sequence=0x71d1e1a1.
+These match the previous stage-zero-only result. Isolated
+stage-one hardware bit is not sufficient; original firmware shadow
+and WSIB stage were not replicated. No release authority.
+
+Receipt: admissions/wave7-pmac-bit12-physical-trial-20261212/
+terminal.sha256; armed and terminal manifests verified. One-shot
+harness completed and exact loaded note matched. Both radio
+processors and common remoteproc remain running in retained
+cold-only owner; wired management remains accessible. Temporary
+lease released; persistent #404 hold remains. Keep this boot
+parked. Next investigation should instrument the already mapped
+vendor stage-ten DMCMN and PMAC idle predicates and resolve stage-two
+WSIB pause semantics before selecting the next controlled experiment.
