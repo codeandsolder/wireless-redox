@@ -707,3 +707,50 @@ fn captured_power_policies_require_both_gate_and_transport_drain() -> Result<(),
     assert_eq!(counts, [[7, 33, 1], [40, 0, 1]]);
     Ok(())
 }
+
+#[test]
+fn ordered_live_gate_and_transport_replay() -> Result<(), String> {
+    let layout = PcieGateLayout::qualify(Digests::WYSE).ok_or("qualified image")?;
+    let mut total = 0;
+    for line in include_str!("fixtures/hif-ordered-wyse.txt").lines() {
+        if line.starts_with('#') {
+            continue;
+        }
+        let mut fields = line.split_whitespace();
+        let policy = fields.next().ok_or("missing policy")?;
+        let mut expected = || match fields.next() {
+            Some("confirmed") => Ok(GateObservation::Confirmed),
+            Some("pending") => Ok(GateObservation::Pending),
+            _ => Err("invalid gate result"),
+        };
+        let first = expected()?;
+        let last = expected()?;
+        let mut read = |address| -> Result<u32, String> {
+            let (observed, value) = fields
+                .next()
+                .and_then(|field| field.split_once('='))
+                .ok_or("missing physical read")?;
+            let observed = u32::from_str_radix(observed, 16).map_err(|e| e.to_string())?;
+            assert_eq!(address, observed, "{policy}: ordered physical observation");
+            u32::from_str_radix(value, 16).map_err(|e| e.to_string())
+        };
+        // Exercise every recorded read, including the later observations
+        // the production caller would skip after a pending entry gate.
+        assert_eq!(layout.observe(true, &mut read)?, first, "{policy}");
+        assert_eq!(
+            layout.observe_transport_idle(&mut read)?,
+            GateObservation::Confirmed,
+            "{policy}"
+        );
+        assert_eq!(layout.observe(true, &mut read)?, last, "{policy}");
+        assert!(fields.next().is_none());
+        assert_eq!(
+            first == GateObservation::Confirmed && last == GateObservation::Confirmed,
+            policy == "full",
+            "{policy}"
+        );
+        total += 1;
+    }
+    assert_eq!(total, 4);
+    Ok(())
+}

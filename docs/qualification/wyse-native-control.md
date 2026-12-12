@@ -2503,3 +2503,45 @@ Raw evidence (Asus, same analysis directory as above):
   5b8aa74b9e19e6a6c1b03de7c74aa1aff32ab6d3a2ced4f25931620ee62a71e8
 - hif-publication-20261212/arb-owner-decoded.txt and flush-decoded.txt
   (PP16-aware firmware disassembly).
+
+### Ordered full HIF observation versus clock-access windows
+
+A separate leased trial captured the exact 190-read sequence of the
+native suspend predicate: forward/reverse gate, identity, PSE,
+two complete transport inventories, PSE, identity, forward/reverse
+gate. Each individual dynamic SRAM read selected and verified L1/L2,
+read the value, and restored/verified the previous selectors, matching
+the native MMIO transaction structure. Direct registers used the fixed
+BAR aliases. The stock driver was stopped only for each bounded
+sample; firmware continued running and RX consumers remained live
+between samples. No ordinary command was sent in either held interval.
+
+All 80 observations passed the transport predicate. Full-power holds
+had both physical MAC gates readable and closed at entry and exit in
+all 40 sequences. Deep-sleep holds had neither qualified gate in
+32 sequences, only the exit in six, and only the entry in two.
+No complete deep-sleep observation qualified. All four gate reads
+per sequence retained correct handler identity, permissions and HIF
+flag. The full sequence took 2059--2204 us in deep sleep (median
+2163.5 us) and 2068--2214 us at full power (median 2192.1 us).
+The HIF suspend command took 29.365/9.844 ms in the respective
+policies. Both resume commands completed and both stock radios
+were restored; all leases released.
+
+Four representative observed sequences are replayed in their actual
+read order, not as constant register maps. The 11,202 RX records
+and 1,449 paired NAPI polls had zero capture errors. Raw capture:
+retire-hif-sequence-20261212/ring.bin SHA256
+6032ae797f274edd73b01cd62b0ce9137b0fc3ee0624fdbe3381fe7a7cc39bef;
+pause-1.txt SHA256
+ac46244f5aa8936c4a9ae466db23287b826854005aee2569527939853dcbafca.
+
+This reveals a real integration limitation: the current system
+suspend path enables deep sleep before the HIF command, as does
+the reference driver. The measured clock access windows cannot
+be assumed to span the complete checked transaction. Do not
+silently change system suspend to permanent full power or accept
+zero ARB register values as proof. Qualify an actual clock-off
+predicate or a bounded awake owner through the observation;
+retaining full power across system suspension has an unmeasured
+power cost. The per-WCID event fence remains separate.
