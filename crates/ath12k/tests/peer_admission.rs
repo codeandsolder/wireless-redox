@@ -450,6 +450,17 @@ fn check_fetch_wire(
     index: usize,
     op: wireless_ath12k::dp_hw::peer::admission::fetch::FetchWrite,
 ) -> Result<(), String> {
+    assert_eq!(
+        op.before(),
+        if op.kind() == FetchControl::Timer {
+            3
+        } else {
+            0x000a_0415
+        }
+    );
+    assert!(op.matches_before(op.before()));
+    assert!(!op.matches_before(op.word()));
+    assert!(!op.matches_before(op.before() ^ 0x8000));
     let expected_register = match (family, member, index, op.kind()) {
         (PeerMlo::RxDmaReo, 0, 2, FetchControl::Timer) => 0x00a3_8150_u32,
         (PeerMlo::RxDmaReo, 1, 3, FetchControl::Timer) => 0x00a3_81e0,
@@ -831,5 +842,79 @@ fn host_prefetch_observes_only_qualified_umac_consumers_and_rejects_unavailable(
                 .is_err()
         );
     }
+    Ok(())
+}
+
+#[test]
+fn final_original_member_check_detects_rx_dma_reopening_without_the_other_firmware_lane()
+-> Result<(), String> {
+    let family = PeerMlo::RxDmaReo;
+    let original = samples(family, 0)?;
+    let mut current = original;
+    let mut prefetch = synthetic_prefetch(&original);
+    let mut session =
+        FetchSession::new(ORIGINS, original, &prefetch).map_err(|e| format!("{e:?}"))?;
+    assert_eq!(
+        session.verify_member(0, &current[0], &prefetch[0]),
+        Err(FetchError::Admission(Error::NotHeld))
+    );
+    while let Some(step) = session
+        .next(&current, &prefetch)
+        .map_err(|e| format!("{e:?}"))?
+    {
+        apply_fetch_step(&mut current, &mut prefetch, step)?;
+    }
+    assert!(session.complete());
+    for member in 0..2 {
+        assert_eq!(
+            session.verify_member(member, &current[member], &prefetch[member]),
+            Ok(())
+        );
+    }
+    // Host reobservation does not see either RXDMA producer; the still
+    // running QCN firmware must confirm its original local controls.
+    current[1].endpoints[1].engine |= 0x10;
+    assert!(matches!(
+        session.verify_member(1, &current[1], &prefetch[1]),
+        Err(FetchError::Admission(Error::Changed {
+            member: 1,
+            difference: EndpointDifference {
+                field: EndpointField::Engine,
+                ..
+            },
+            ..
+        }))
+    ));
+    current[1].endpoints[1].engine &= !0x10;
+    current[1].endpoints[1].geometry.misc |= 0x40;
+    assert_eq!(
+        session.verify_member(1, &current[1], &prefetch[1]),
+        Err(FetchError::Admission(Error::NotHeld))
+    );
+    current[1].endpoints[1].geometry.misc &= !0x40;
+    prefetch[1].consumers[3].as_mut().ok_or("prefetch")?.status = ReadResult::Word(0x0001_0000);
+    assert!(matches!(
+        session.verify_member(1, &current[1], &prefetch[1]),
+        Err(FetchError::Prefetched {
+            member: 1,
+            count: 1,
+            ..
+        })
+    ));
+    prefetch[1].consumers[3].as_mut().ok_or("prefetch")?.status = ReadResult::Word(0);
+    assert_eq!(session.verify_member(1, &current[1], &prefetch[1]), Ok(()));
+    assert!(matches!(
+        session.verify_member(1, &current[0], &prefetch[0]),
+        Err(FetchError::Admission(Error::Topology(
+            TopologyError::Foreign
+        )))
+    ));
+    assert!(matches!(
+        session.verify_member(2, &current[0], &prefetch[0]),
+        Err(FetchError::Admission(Error::Topology(
+            TopologyError::Foreign
+        )))
+    ));
+    assert_eq!(session.pending(), None);
     Ok(())
 }

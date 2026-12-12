@@ -812,6 +812,7 @@ const fn tqm_base(chip: crate::ce_hw::Chip, base: u32) -> u32 {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MloEnable {
     ring: MloRing,
+    before: u32,
     word: u32,
 }
 
@@ -824,6 +825,7 @@ impl MloEnable {
         if current & !0xc0 == 3 {
             Some(Self {
                 ring,
+                before: current,
                 word: (current & !0x40) | if enabled { 0x40 } else { 0 },
             })
         } else {
@@ -841,6 +843,13 @@ impl MloEnable {
     #[must_use = "encode the actual qualified control word"]
     pub const fn word(self) -> u32 {
         self.word
+    }
+
+    /// Check the target immediately before a proposed enable-bit change.
+    /// The idle indication is independently sampled and may change.
+    #[must_use]
+    pub const fn matches_before(self, current: u32) -> bool {
+        current & !0x80 == self.before & !0x80
     }
 
     /// Check actual readback. The idle bit may change independently;
