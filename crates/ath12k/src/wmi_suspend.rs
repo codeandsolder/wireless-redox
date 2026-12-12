@@ -8,6 +8,7 @@
 use crate::transport::Radio;
 
 /// WMI header, fixed TLV tag 0x73 and two little-endian words.
+#[must_use = "publish only through the original terminal suspend owner"]
 pub const fn command(radio: Radio) -> [u8; 16] {
     let [a, b, c, d] = radio.firmware_pdev.to_le_bytes();
     [1, 0x10, 1, 0, 8, 0, 0x73, 0, a, b, c, d, 1, 0, 0, 0]
