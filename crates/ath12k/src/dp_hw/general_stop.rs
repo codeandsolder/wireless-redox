@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Diagnostic reproduction of the firmware's WBM/REO general gates.
+//!
 //! WBE1.4 PD2 pre-reset stages 7/8 clear WBM mask 0x1d and REO bit 0.
 //! PD1 uses the same masks. Hold original mappings and all earlier
 //! producer gates; request readback alone is not DMA quiescence.
@@ -70,7 +71,7 @@ impl Sample {
         }
     }
 
-    fn clear(&mut self, gate: Gate) {
+    const fn clear(&mut self, gate: Gate) {
         match gate {
             Gate::Wbm => self.wbm &= !gate.mask(),
             Gate::Reo => self.reo &= !gate.mask(),
