@@ -252,7 +252,7 @@ impl MxiSample {
     pub fn fifo_balanced_words(self) -> [Option<bool>; 4] {
         self.fifo.map(|value| match value {
             ReadResult::Word(word) => {
-                let pointer = |shift| (word >> shift) & 0x3f;
+                let pointer = |shift: u32| (word >> shift) & 0x3f_u32;
                 Some(pointer(24) == pointer(16) && pointer(8) == pointer(0))
             }
             _ => None,
