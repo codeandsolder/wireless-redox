@@ -155,6 +155,36 @@ pub trait DestinationIo: RemoteIo {
     fn publish_tail(&mut self, offset_words: u32);
 }
 
+/// Same-boot reset access through the original descriptor and pointer
+/// backend.
+///
+/// The platform supplies its retained powered mapping, never a
+/// replacement allocation. Implemented only for host-managed UMAC rings.
+pub trait ResetIo<C: ?Sized> {
+    /// Physical access failure.
+    type ResetError;
+
+    /// Disable the original ring, returning its earliest restoration time.
+    /// # Errors
+    /// Invalid or expired paired stage, or failed physical access.
+    fn disable_for_recovery(
+        &mut self,
+        permit: &crate::htt::umac_recovery::StagePermit,
+        context: &C,
+    ) -> Result<u64, crate::srng_hw::restore::Error<Self::ResetError>>;
+
+    /// Rebuild the same allocation and writeback slot after paired host
+    /// producers have joined and the upper owner reconciled descriptors.
+    /// # Errors
+    /// Failed or uncertain restoration retains the original owner.
+    fn restore_for_recovery(
+        &mut self,
+        permit: &crate::htt::umac_recovery::StagePermit,
+        group_ready_ns: u64,
+        context: &C,
+    ) -> Result<crate::srng_hw::restore::Progress, crate::srng_hw::restore::Error<Self::ResetError>>;
+}
+
 /// Source ring with independent private head, published head, device tail
 /// and reclaimed tail. Descriptor consumption is not packet completion.
 #[derive(Debug)]
@@ -179,6 +209,48 @@ impl<B: SourceIo> Source<B> {
             remote: 0,
             reclaimed: 0,
         }
+    }
+
+    /// Disable the actual original ring during the paired post-reset
+    /// start stage. No software cursor or packet owner changes yet.
+    /// # Errors
+    /// Propagates original backend failure.
+    pub fn disable_for_recovery<C: ?Sized>(
+        &mut self,
+        permit: &crate::htt::umac_recovery::StagePermit,
+        context: &C,
+    ) -> Result<u64, crate::srng_hw::restore::Error<B::ResetError>>
+    where
+        B: ResetIo<C>,
+    {
+        self.io.disable_for_recovery(permit, context)
+    }
+
+    /// Rebase the original software cursor only after its physical ring
+    /// has been reconstructed. The actual upper descriptor owner must
+    /// reconcile outstanding packets/commands before calling this.
+    /// Repeated progress for the same serial never resets a cursor twice.
+    /// # Errors
+    /// Failed or uncertain hardware restoration preserves the cursor.
+    pub fn restore_for_recovery<C: ?Sized>(
+        &mut self,
+        permit: &crate::htt::umac_recovery::StagePermit,
+        group_ready_ns: u64,
+        context: &C,
+    ) -> Result<crate::srng_hw::restore::Progress, crate::srng_hw::restore::Error<B::ResetError>>
+    where
+        B: ResetIo<C>,
+    {
+        let progress = self
+            .io
+            .restore_for_recovery(permit, group_ready_ns, context)?;
+        if progress == crate::srng_hw::restore::Progress::Restored {
+            self.head = 0;
+            self.published = 0;
+            self.remote = 0;
+            self.reclaimed = 0;
+        }
+        Ok(progress)
     }
 
     /// Extract the backend after the enclosing owner has fenced retirement.
@@ -360,6 +432,47 @@ impl<B: DestinationIo> Destination<B> {
             released: 0,
             remote: 0,
         }
+    }
+
+    /// Disable the actual original ring during the paired post-reset
+    /// start stage. No software cursor or packet owner changes yet.
+    /// # Errors
+    /// Propagates original backend failure.
+    pub fn disable_for_recovery<C: ?Sized>(
+        &mut self,
+        permit: &crate::htt::umac_recovery::StagePermit,
+        context: &C,
+    ) -> Result<u64, crate::srng_hw::restore::Error<B::ResetError>>
+    where
+        B: ResetIo<C>,
+    {
+        self.io.disable_for_recovery(permit, context)
+    }
+
+    /// Rebase the original software cursor only after its physical ring
+    /// has been reconstructed. The actual upper descriptor owner must
+    /// reconcile outstanding packets/commands before calling this.
+    /// Repeated progress for the same serial never resets a cursor twice.
+    /// # Errors
+    /// Failed or uncertain hardware restoration preserves the cursor.
+    pub fn restore_for_recovery<C: ?Sized>(
+        &mut self,
+        permit: &crate::htt::umac_recovery::StagePermit,
+        group_ready_ns: u64,
+        context: &C,
+    ) -> Result<crate::srng_hw::restore::Progress, crate::srng_hw::restore::Error<B::ResetError>>
+    where
+        B: ResetIo<C>,
+    {
+        let progress = self
+            .io
+            .restore_for_recovery(permit, group_ready_ns, context)?;
+        if progress == crate::srng_hw::restore::Progress::Restored {
+            self.tail = 0;
+            self.released = 0;
+            self.remote = 0;
+        }
+        Ok(progress)
     }
 
     /// Extract the backend after the enclosing owner has fenced retirement.
