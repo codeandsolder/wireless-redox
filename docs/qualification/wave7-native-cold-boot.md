@@ -1380,3 +1380,39 @@ module source. Receipts:
 wave7-early-dmac-20261212-1639/lint-repair/results.sha256.
 The earlier staged-FIT verification remains unavailable; no new
 hardware mutation or cold transition.
+
+#### PMAC recovery observation follow-up
+
+Both deployed firmware diagnostic format descriptors explicitly
+name the four PMAC words as USED_CLIENT6_PMAC_INI:
+PD1 b0076810..b0076868, descriptor b0550b40, format b035cec8;
+PD2 d007d8f4..d007d94c, descriptor d05ceb70, format d03828e8.
+Both extract precisely the low 14 bits of each word at PMAC0+0x6960,
++0x6964, +0x6968, +0x696c. This identifies the original firmware
+label; exact credit/count units remain unknown. The same format
+prints other WSIB/SFM state; do not infer their register semantics
+from positional labels alone without verifying arguments.
+
+The RX-suspend path is another firmware-side lead. PD2
+d01485fc (wal_rx_control.c, line 2403, descriptor d05dd3c0)
+calls d0075430 at d014877c and consumes the return status.
+The corresponding whalStopPcuReceive recipe has distinct PHY OFF
+timeout, PMAC not idle/no backpressure, and RX flush failure
+messages (PD1 b006e914, PD2 d0075430). Thus RX suspend is a
+multi-stage firmware recipe, not equivalent to stopping a host
+ring. The current native powered trial already sends WLAN OFF,
+but the call chain from that request to this particular suspend
+recipe is not established by this cross-reference.
+
+Commit 69dd59f0ddd68320338aaeea372f8323be1305a0 adds four
+read-only PMAC observations per member at each of the three pre-OFF
+phases: before peer hold, after cache restoration, after stage zero.
+The sample records all four raw diagnostic replies; bit i of the
+nonzero mask represents a nonzero low-14-bit field in word i and
+bit i of the unavailable mask represents a refused/unavailable
+read. Transport failures abort rather than manufacture a partial
+sample. A zero/zero pair describes sequential observations only,
+not a coherent sample or fabric fence. Existing DMAC gate and
+later idle sequence unchanged. All 85 focused tests, workspace
+formatting and strict all-target ath12k Clippy passed.
+Evidence: admissions/wave7-pmac-observation-20261212/.
