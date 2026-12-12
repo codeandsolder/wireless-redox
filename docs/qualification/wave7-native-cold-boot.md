@@ -2288,3 +2288,17 @@ doorbell. Host job job_8443264462fc, ARM64 job
 job_edb1927b112c in admissions/wave7-dormant-doorbell-20261212.
 Router now parked; next full cold transition only after
 new candidate qualification and one-shot rearm.
+
+Dormant-doorbell source 688173b1 qualification complete:
+37 focused tests, strict Clippy and formatting passed.
+ARM64 ABI/closure and 3487 stack-frame checks passed
+(maximum 2048 bytes). Module SHA256
+07bf7f733df2a4c3b369c04b7be39f0cc466e2b6971a5ed6698aa48baf952648,
+note SHA256 a00ec123f957f4d8f775f435fedadabb86bb60c047ebb2c2fcd955905e9a964f.
+All prior physical, host and module manifests verified.
+Retained FIT one-shot rearmed at 2026-12-12 20:03:54Z;
+stock environment and armed readback matched exactly.
+Previous powered boot 7ee073fc-7211-4575-ab0b-f1f1b7b83578.
+Receipt admissions/wave7-dormant-doorbell-physical-trial-20261212/
+armed.sha256; worker wr-peer-fetch-20261212, lease.Q0o16nCW.
+Await operator full cold power transition. No FIT rewrite.
