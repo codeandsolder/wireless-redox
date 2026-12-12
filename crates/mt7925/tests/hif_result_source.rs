@@ -80,7 +80,7 @@ fn each_live_result_owner_and_retry_list_boundary_must_match() -> Result<(), Str
                 (u32::MAX, GateObservation::Unavailable),
             ] {
                 let mut visits = 0;
-                let result = layout.observe_result_source(|addr| {
+                let result = layout.observe_result_source(|addr| -> Result<u32, u32> {
                     let actual = read(&words, addr)?;
                     if addr == address {
                         visits += 1;
