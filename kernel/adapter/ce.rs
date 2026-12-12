@@ -1269,6 +1269,31 @@ impl Mapping {
         Ok(observed)
     }
 
+    pub(super) fn observe_general_stop(&self) -> Result<dp_hw::general_stop::Sample> {
+        self.verify_fixed_windows()?;
+        let sample =
+            dp_hw::general_stop::Sample::read(self.boot, |register| self.read_register(register))
+                .map_err(peer_observation_error)?;
+        self.verify_fixed_windows()?;
+        Ok(sample)
+    }
+
+    pub(super) fn clear_general_stop(
+        &self,
+        gate: dp_hw::general_stop::Gate,
+        expected: u32,
+    ) -> Result<u32> {
+        self.verify_fixed_windows()?;
+        let register = gate.register();
+        if self.read_register(register)? != expected {
+            return Err(EBUSY);
+        }
+        self.write_register(register, expected & !gate.mask())?;
+        let actual = self.read_register(register)?;
+        self.verify_fixed_windows()?;
+        Ok(actual)
+    }
+
     /// Clear a previously sampled MLO request through the retained fixed
     /// mapping. The caller holds the powered group transition locks.
     pub(super) fn clear_mlo_bits(
@@ -1308,7 +1333,10 @@ impl Mapping {
     }
 
     /// Preflight original common UMAC host rings while their producers are joined.
-    pub(super) fn prepare_host_ring_stop<const N: usize>(&self, stop: &mut dp_hw::HostRingStop<N>) -> Result {
+    pub(super) fn prepare_host_ring_stop<const N: usize>(
+        &self,
+        stop: &mut dp_hw::HostRingStop<N>,
+    ) -> Result {
         self.with_host_ring_stop(stop.boot(), |io| stop.prepare(io))
     }
 
@@ -1318,7 +1346,10 @@ impl Mapping {
     }
 
     /// Recheck original local stops after peer operations.
-    pub(super) fn verify_host_rings_held<const N: usize>(&self, stop: &dp_hw::HostRingStop<N>) -> Result {
+    pub(super) fn verify_host_rings_held<const N: usize>(
+        &self,
+        stop: &dp_hw::HostRingStop<N>,
+    ) -> Result {
         self.with_host_ring_stop(stop.boot(), |io| stop.verify_held(io))
     }
 

@@ -7,6 +7,7 @@
 
 use core::num::NonZeroU32;
 
+pub mod general_stop;
 pub mod idle_trial;
 pub mod observation;
 pub mod peer;
