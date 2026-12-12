@@ -859,6 +859,21 @@ pub trait ParkedDiagnostic: DeviceOps {
         Self: Sized;
 }
 
+/// Optional live preparatory stage of a cold-only diagnostic. Shared
+/// upper submission has closed and joined, but device command completion
+/// callbacks remain live. This stage cannot issue a quiescence proof.
+pub trait LiveDiagnostic: ParkedDiagnostic {
+    /// Exercise the exact original group before device admission closes.
+    /// # Errors
+    /// A failed operation consumes the entire diagnostic attempt.
+    fn prepare_live_group(
+        inventory: &Inventory,
+        devices: &mut [Option<Self>; MAX_DEVICES],
+    ) -> Result<(), Self::Error>
+    where
+        Self: Sized;
+}
+
 /// Failure of the one-shot cold-only diagnostic admission.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DiagnosticError<E> {
@@ -1009,10 +1024,27 @@ struct BoundOps<D, G> {
     shared: G,
     inventory: Inventory,
     closed: bool,
+    producers_joined: bool,
     released: bool,
 }
 
 impl<D: DeviceOps, G: SharedOps<Error = D::Error>> BoundOps<D, G> {
+    fn close_shared(&mut self) -> Result<(), OwnedError<D::Error>> {
+        if !self.closed {
+            self.shared.close().map_err(OwnedError::Backend)?;
+            self.closed = true;
+        }
+        Ok(())
+    }
+
+    fn join_shared_producers(&mut self) -> Result<(), OwnedError<D::Error>> {
+        if !self.producers_joined {
+            self.shared.join_producers().map_err(OwnedError::Backend)?;
+            self.producers_joined = true;
+        }
+        Ok(())
+    }
+
     fn device(&mut self, boot: BootIdentity) -> Result<&mut D, OwnedError<D::Error>> {
         let index = self
             .inventory
@@ -1028,9 +1060,8 @@ impl<D: DeviceOps, G: SharedOps<Error = D::Error>> Ops for BoundOps<D, G> {
     type Error = OwnedError<D::Error>;
 
     fn shutdown(&mut self, boot: BootIdentity, action: Shutdown) -> Result<(), Self::Error> {
-        if action == Shutdown::CloseAdmission && !self.closed {
-            self.shared.close().map_err(OwnedError::Backend)?;
-            self.closed = true;
+        if action == Shutdown::CloseAdmission {
+            self.close_shared()?;
         }
         self.device(boot)?
             .shutdown(action)
@@ -1038,7 +1069,7 @@ impl<D: DeviceOps, G: SharedOps<Error = D::Error>> Ops for BoundOps<D, G> {
     }
 
     fn join_producers(&mut self) -> Result<(), Self::Error> {
-        self.shared.join_producers().map_err(OwnedError::Backend)
+        self.join_shared_producers()
     }
 
     fn join_group_callbacks(&mut self) -> Result<(), Self::Error> {
@@ -1091,6 +1122,7 @@ enum Startup {
 pub struct OwnedRecovery<D, G> {
     startup: Startup,
     startup_completed: bool,
+    live_diagnostic_consumed: bool,
     diagnostic_consumed: bool,
     recovery: Recovery,
     ops: BoundOps<D, G>,
@@ -1121,12 +1153,14 @@ impl<D: DeviceOps, G: SharedOps<Error = D::Error>> OwnedRecovery<D, G> {
             recovery: Recovery::new(inventory),
             startup: Startup::PrivateReady,
             startup_completed: false,
+            live_diagnostic_consumed: false,
             diagnostic_consumed: false,
             ops: BoundOps {
                 devices,
                 shared,
                 inventory: *inventory,
                 closed: false,
+                producers_joined: false,
                 released: false,
             },
         })
@@ -1182,6 +1216,51 @@ impl<D: DeviceOps, G: SharedOps<Error = D::Error>> OwnedRecovery<D, G> {
     pub fn restart(&mut self) -> Result<(Restart, &G), Error> {
         let restart = self.recovery.restart()?;
         Ok((restart, &self.ops.shared))
+    }
+}
+
+impl<D: LiveDiagnostic, G: SharedOps<Error = D::Error>> OwnedRecovery<D, G> {
+    /// Execute the one-shot live preparation on a complete cold-only group.
+    ///
+    /// The original shared upper gate closes and its submission producers
+    /// join first. Device callback admission remains live until ordinary
+    /// parking advances. This does not advance the physical cursor.
+    /// A failure consumes both live and parked diagnostic permission,
+    /// but the ordinary software park can still close every owner.
+    ///
+    /// # Errors
+    /// Foreign or already consumed admission, incomplete startup, incorrect
+    /// phase, or an original shared/backend failure.
+    pub fn prepare_live_diagnostic(
+        &mut self,
+        admission: &DiagnosticAdmission,
+    ) -> Result<(), DiagnosticError<D::Error>> {
+        if admission.inventory() != &self.ops.inventory {
+            return Err(DiagnosticError::Foreign);
+        }
+        if !self.startup_completed
+            || !self.recovery.retain_until_power_loss
+            || self.phase() != Phase::Shutdown(Shutdown::CloseAdmission)
+        {
+            return Err(DiagnosticError::NotParked);
+        }
+        if self.live_diagnostic_consumed || self.diagnostic_consumed {
+            return Err(DiagnosticError::Consumed);
+        }
+        self.live_diagnostic_consumed = true;
+        let result = (|| {
+            self.ops.close_shared()?;
+            self.ops.join_shared_producers()?;
+            D::prepare_live_group(&self.ops.inventory, &mut self.ops.devices)
+                .map_err(OwnedError::Backend)
+        })();
+        if result.is_err() {
+            self.diagnostic_consumed = true;
+        }
+        result.map_err(|error| match error {
+            OwnedError::Backend(error) => DiagnosticError::Backend(error),
+            OwnedError::Inventory => DiagnosticError::Foreign,
+        })
     }
 }
 

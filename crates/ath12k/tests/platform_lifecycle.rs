@@ -307,7 +307,8 @@ mod bound {
     use super::*;
     use std::{cell::RefCell, rc::Rc};
     use wireless_ath12k::platform_lifecycle::{
-        DeviceOps, DiagnosticError, OwnedError, OwnedRecovery, ParkedDiagnostic, SharedOps,
+        DeviceOps, DiagnosticError, LiveDiagnostic, OwnedError, OwnedRecovery, ParkedDiagnostic,
+        SharedOps,
     };
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -324,6 +325,7 @@ mod bound {
         Join,
         Physical(GroupShutdown),
         Diagnostic,
+        LiveDiagnostic,
         Drain,
         Release,
     }
@@ -416,6 +418,28 @@ mod bound {
             assert_eq!(first.log.borrow().events.last(), Some(&Event::Join));
             first.log.borrow_mut().diagnostic_attempts += 1;
             record(&first.log, Event::Diagnostic)
+        }
+    }
+
+    impl LiveDiagnostic for Device {
+        fn prepare_live_group(
+            inventory: &Inventory,
+            devices: &mut [Option<Self>; MAX_DEVICES],
+        ) -> Result<(), Self::Error> {
+            for (slot, boot) in devices.iter().zip(inventory.boots()) {
+                assert_eq!(slot.as_ref().map(|member| member.boot), *boot);
+            }
+            let mut members = devices.iter().flatten();
+            let first = members.next().ok_or("lost first owner")?;
+            assert!(members.all(|member| Rc::ptr_eq(&first.log, &member.log)));
+            assert!(
+                first
+                    .log
+                    .borrow()
+                    .events
+                    .ends_with(&[Event::Close, Event::JoinProducers])
+            );
+            record(&first.log, Event::LiveDiagnostic)
         }
     }
 
@@ -865,6 +889,70 @@ mod bound {
                     Event::Physical(_) | Event::Drain | Event::Release
                 ))
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn live_diagnostic_joins_shared_producers_before_device_shutdown() -> Result<(), String> {
+        let inv = check(inventory(A, B))?;
+        let receipt = diagnostic_admission(inv)?;
+        let foreign = diagnostic_admission(check(inventory(OLD, B))?)?;
+        for failure in [
+            None,
+            Some(Event::Close),
+            Some(Event::JoinProducers),
+            Some(Event::LiveDiagnostic),
+        ] {
+            let log = Log::default();
+            let mut owner = group(inv, &log)?;
+            check(owner.retain_until_power_loss())?;
+            assert_eq!(
+                owner.prepare_live_diagnostic(&receipt),
+                Err(DiagnosticError::NotParked)
+            );
+            let admission = Admission::new();
+            check(owner.start_once(&admission))?;
+            admission.close();
+            assert_eq!(
+                owner.prepare_live_diagnostic(&foreign),
+                Err(DiagnosticError::Foreign)
+            );
+            log.borrow_mut().fail = failure;
+            assert_eq!(
+                owner.prepare_live_diagnostic(&receipt),
+                if failure.is_some() {
+                    Err(DiagnosticError::Backend("injected"))
+                } else {
+                    Ok(())
+                }
+            );
+            assert_eq!(
+                owner.prepare_live_diagnostic(&receipt),
+                Err(DiagnosticError::Consumed)
+            );
+            assert_eq!(owner.phase(), Phase::Shutdown(Shutdown::CloseAdmission));
+            while check(owner.advance())?.is_some() {}
+            assert_eq!(
+                owner.diagnose_parked(&receipt),
+                if failure.is_some() {
+                    Err(DiagnosticError::Consumed)
+                } else {
+                    Ok(())
+                }
+            );
+            let events = &log.borrow().events;
+            for step in [Event::Close, Event::JoinProducers] {
+                assert_eq!(events.iter().filter(|event| **event == step).count(), 1);
+            }
+            assert_eq!(events.contains(&Event::LiveDiagnostic), failure.is_none());
+            assert_eq!(events.contains(&Event::Diagnostic), failure.is_none());
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| matches!(e, Event::Physical(_) | Event::Drain | Event::Release))
+            );
+            assert_eq!(owner.restart().err(), Some(Error::NotRetired));
         }
         Ok(())
     }

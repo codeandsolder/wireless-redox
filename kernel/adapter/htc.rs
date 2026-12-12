@@ -136,6 +136,7 @@ pub(crate) enum PublishError {
 pub(crate) enum Ticket {
     Startup(ControlTicket),
     Echo(wmi_echo::Ticket),
+    Suspend(ControlTicket),
     Monitor(ControlTicket),
     Regulatory(ControlTicket),
     Recovery(ControlTicket),
@@ -183,6 +184,8 @@ struct Shared<P: Protocol> {
     closed: AtomicBool,
     #[pin]
     ingress: Lock<Ingress<KVBox<transport::TransportSlot>>, IrqSave>,
+    #[pin]
+    suspend_changed: kernel::sync::CondVar,
     #[pin]
     management: Lock<management::State, IrqSave>,
     #[pin]
@@ -261,6 +264,7 @@ impl<P: Protocol> Controller<P> {
                 peers: peers.clone(),
                 group_admission,
                 closed: AtomicBool::new(false),
+                suspend_changed <- kernel::new_condvar!("ath12k-htc-suspend-changed"),
                 wake <- Lock::new(None, kernel::c_str!("ath12k-htc-start-wake"), kernel::static_lock_class!()),
                 monitor_wake <- Lock::new(MonitorWake { serial: 0, worker: None },
                     kernel::c_str!("ath12k-htc-monitor-wake"), kernel::static_lock_class!()),
@@ -410,6 +414,16 @@ impl<P: Protocol> Controller<P> {
         }
     }
 
+    /// The original shared producer gate is permanently closed and
+    /// drained. Only the typed terminal command may use this route.
+    fn suspend_admission(&self) -> core::result::Result<(), htc_ingress::Error> {
+        if self.shared.closed.load(Ordering::Acquire) || !self.shared.group_admission.drained() {
+            Err(htc_ingress::Error::Closed)
+        } else {
+            Ok(())
+        }
+    }
+
     pub(super) fn group_open(&self) -> bool {
         self.shared.group_admission.is_open()
     }
@@ -421,6 +435,7 @@ impl<P: Protocol> Controller<P> {
             self.kick();
             self.kick_monitor();
         }
+        self.shared.suspend_changed.notify_all();
     }
 
     /// A process-context monitor owner encountered an uncertain transition.
@@ -879,6 +894,62 @@ impl<P: Protocol> Controller<P> {
             mapped,
         )
         .map(Some)
+    }
+
+    /// Map the only terminal WMI command, on the original primary
+    /// endpoint, after the shared upper admission has closed and drained.
+    #[cfg(wireless_redox_powered_idle_trial)]
+    pub(super) fn prepare_terminal_suspend(&self) -> core::result::Result<Pending, PrepareError> {
+        let (pipe, frame) = {
+            let mut ingress = self.shared.ingress.lock();
+            self.suspend_admission()?;
+            let transport = ingress.transport_mut()?;
+            let ready = transport.radio_ready().ok_or(transport::Error::RadioNotReady)?;
+            let pipe = transport
+                .binding(ready.plan().endpoint())
+                .ok_or(transport::Error::UnboundEndpoint)?
+                .tx_pipe;
+            (pipe, transport.prepare_pdev_suspend()?)
+        };
+        let ticket = frame.ticket();
+        let mapped = self.map(frame.bytes());
+        self.finish_mapping(
+            pipe,
+            Some(Ticket::Suspend(ticket)),
+            frame.into_reservation(),
+            mapped,
+        )
+    }
+
+    /// Wait on the original receive owner, not a second socket or an
+    /// uncorrelated notification. A timeout never permits reissue.
+    #[cfg(wireless_redox_powered_idle_trial)]
+    pub(super) fn wait_terminal_suspend(&self, ticket: ControlTicket, timeout_ms: u32) -> Result {
+        use kernel::{sync::CondVarTimeoutResult, time::msecs_to_jiffies};
+        let mut ingress = self.shared.ingress.lock();
+        let mut remaining = msecs_to_jiffies(timeout_ms);
+        let mut interrupted = false;
+        loop {
+            self.suspend_admission().map_err(|_| EBUSY)?;
+            let transport = ingress.transport_mut().map_err(|_| EBUSY)?;
+            if transport.suspend_acknowledged(ticket) {
+                return Ok(());
+            }
+            if transport.awaiting_control() != Some(ticket) {
+                return Err(EBUSY);
+            }
+            if remaining == 0 || interrupted {
+                ingress.timeout(ticket).map_err(|_| EIO)?;
+                drop(ingress);
+                self.report_fault(Fault::Timeout(ticket));
+                return Err(if interrupted { EINTR } else { ETIMEDOUT });
+            }
+            match self.shared.suspend_changed.wait_interruptible_timeout(&mut ingress, remaining) {
+                CondVarTimeoutResult::Woken { jiffies } => remaining = jiffies,
+                CondVarTimeoutResult::Timeout => remaining = 0,
+                CondVarTimeoutResult::Signal { .. } => interrupted = true,
+            }
+        }
     }
 
     /// Map an original read-only WMI echo request outside ingress locking.
@@ -1852,7 +1923,11 @@ impl<P: Protocol> Controller<P> {
         }
         let result = self.shared.peers.with_peers(|peers| {
             let mut ingress = self.shared.ingress.lock();
-            self.admission().map_err(PublishError::Ingress)?;
+            match pending.ticket {
+                Some(Ticket::Suspend(_)) => self.suspend_admission(),
+                _ => self.admission(),
+            }
+            .map_err(PublishError::Ingress)?;
             let transport = ingress.transport_mut().map_err(PublishError::Ingress)?;
             if pending
                 .send
@@ -2124,6 +2199,7 @@ impl<P: Protocol> Controller<P> {
     pub(crate) fn close(&self) {
         self.shared.closed.store(true, Ordering::Release);
         self.shared.ingress.lock().close();
+        self.shared.suspend_changed.notify_all();
         self.detach_wake();
         let monitor = self.shared.monitor_wake.lock().worker.take();
         drop(monitor);

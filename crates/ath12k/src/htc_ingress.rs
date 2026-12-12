@@ -515,7 +515,10 @@ impl<S: core::ops::DerefMut<Target = TransportSlot>> Ingress<S> {
                 };
                 frame.map(Some).map_err(Error::Transport)
             }
-            ControlPhase::Prepared | ControlPhase::Awaiting | ControlPhase::Running => Ok(None),
+            ControlPhase::Prepared
+            | ControlPhase::Awaiting
+            | ControlPhase::Running
+            | ControlPhase::Suspended => Ok(None),
             ControlPhase::Faulted => Err(Error::Closed),
         }
     }

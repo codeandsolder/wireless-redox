@@ -272,6 +272,9 @@ pub enum ControlPhase {
     Awaiting,
     /// Service traffic is admitted, subject to runtime initialization gates.
     Running,
+    /// The original firmware acknowledged terminal HTC suspension.
+    /// No new commands may publish; this is not a physical DMA fence.
+    Suspended,
     /// Control traffic is permanently closed for this boot.
     Faulted,
 }
@@ -400,6 +403,7 @@ enum Operation {
     LmacSetup(dp_lmac::Step),
     DfsOffload,
     CalibrationVersion,
+    PdevSuspend,
     MonitorFilter(dp_lmac::MonitorMode),
     Country {
         host: regulatory::HostRevision,
@@ -431,6 +435,7 @@ enum Lane {
     Prepared(Command),
     Awaiting(Command),
     Running,
+    Suspended(ControlTicket),
     Faulted,
 }
 
@@ -1208,6 +1213,7 @@ impl Transport {
             Lane::Prepared(_) => ControlPhase::Prepared,
             Lane::Awaiting(_) => ControlPhase::Awaiting,
             Lane::Running => ControlPhase::Running,
+            Lane::Suspended(_) => ControlPhase::Suspended,
             Lane::Faulted => ControlPhase::Faulted,
         }
     }
@@ -1648,6 +1654,61 @@ impl Transport {
             Err(Error::NoCredits { .. }) => Ok(None),
             result => result.map(Some),
         }
+    }
+
+    /// Reserve terminal suspension of the original acknowledged PDEV.
+    /// The caller must first close and join upper submission producers,
+    /// while keeping the original HTC receive lane alive. The target's
+    /// cookie-less HTC ACK is a transport observation, not a DMA fence.
+    /// Ordinary ingress is retired during this transaction; a cancelled
+    /// unpublished command may be retried, not used to resume runtime.
+    /// No resume or second suspend can publish after acknowledgement.
+    ///
+    /// # Errors
+    /// Requires an acknowledged radio, idle host command reservations,
+    /// no active scan/VDEV or pending key/monitor command, and credits.
+    pub fn prepare_pdev_suspend(&mut self) -> Result<CommandFrame<24>, Error> {
+        let ready = self.radio_ready().ok_or(Error::RadioNotReady)?;
+        // Both deployed Wave7 images admit selector 1 for the original
+        // local PDEV; selector 0 broadcasts, other selectors are rejected.
+        if ready.radio().firmware_pdev != 1 {
+            return Err(Error::WrongRadioPlan);
+        }
+        if self.endpoints.iter().any(|state| state.reserved != 0)
+            || !self.vdevs.regulatory_idle()
+            || self.scan_pending.is_some()
+            || self.scan_state().is_some()
+            || self.key_peer.is_some()
+            || self.monitor_pending.is_some()
+        {
+            return Err(Error::ControlState);
+        }
+        let payload = crate::wmi_suspend::command(ready.radio());
+        self.prepare_command(Operation::PdevSuspend, ready.plan().endpoint(), &payload)
+    }
+
+    /// Terminal suspend owns the original receive lane from preparation
+    /// through acknowledgement. Service payloads no longer enter ordinary
+    /// runtime consumers; only HTC control notifications and credits remain.
+    #[must_use]
+    pub const fn terminal_suspend_active(&self) -> bool {
+        matches!(
+            self.lane,
+            Lane::Prepared(Command {
+                operation: Operation::PdevSuspend,
+                ..
+            }) | Lane::Awaiting(Command {
+                operation: Operation::PdevSuspend,
+                ..
+            }) | Lane::Suspended(_)
+        )
+    }
+
+    /// Whether this exact original publication received an HTC suspend ACK
+    /// and has not subsequently received a wakeup or other invalidating event.
+    #[must_use]
+    pub fn suspend_acknowledged(&self, ticket: ControlTicket) -> bool {
+        self.lane == Lane::Suspended(ticket)
     }
 
     /// Reserve a read-only echo on the acknowledged primary WMI service.
@@ -3377,6 +3438,7 @@ impl Transport {
             | Operation::LmacSetup(_)
             | Operation::DfsOffload
             | Operation::CalibrationVersion
+            | Operation::PdevSuspend
             | Operation::MonitorFilter(_)
             | Operation::Country { .. }
             | Operation::ScanBatch { .. }
@@ -3533,6 +3595,8 @@ impl Transport {
                             | wmi::MessageId::MLO_SETUP
                             | wmi::MessageId::MLO_READY
                             | wmi::MessageId::MLO_TEARDOWN
+                            | wmi::MessageId::PDEV_SUSPEND
+                            | wmi::MessageId::PDEV_RESUME
                             | wmi::MessageId::SCAN
                             | wmi::MessageId::STOP_SCAN
                             | wmi::MessageId::INSTALL_KEY
@@ -3664,7 +3728,8 @@ impl Transport {
             Operation::Connect { .. }
             | Operation::WmiInit(_)
             | Operation::MloSetup(_)
-            | Operation::HttVersion { .. } => Lane::Awaiting(command),
+            | Operation::HttVersion { .. }
+            | Operation::PdevSuspend => Lane::Awaiting(command),
             Operation::Country { .. } => {
                 self.regulatory.invalidate();
                 Lane::Awaiting(command)
@@ -3912,6 +3977,7 @@ impl Transport {
                     | Operation::LmacSetup(_)
                     | Operation::DfsOffload
                     | Operation::CalibrationVersion
+                    | Operation::PdevSuspend
                     | Operation::Country { .. }
                     | Operation::ScanBatch { .. } => self.lane = Lane::Running,
                     Operation::Connect { .. } | Operation::Setup => self.lane = Lane::Connecting,
@@ -4093,6 +4159,9 @@ impl Transport {
         match profile.receive {
             crate::ce_profile::Receive::Htc => self.receive_htc(pipe, bytes, peers),
             crate::ce_profile::Receive::Htt => {
+                if self.terminal_suspend_active() {
+                    return Ok(Inbound::Discard);
+                }
                 if bytes.first() == Some(&0) {
                     self.accept_htt_version(None, bytes, None)?;
                 }
@@ -4123,6 +4192,10 @@ impl Transport {
         }
         if endpoint == Endpoint::CONTROL {
             return self.receive_control(frame.payload, frame.trailer);
+        }
+        if self.terminal_suspend_active() {
+            self.apply_credits(frame.trailer)?;
+            return Ok(Inbound::Discard);
         }
         let service = Inbound::Service {
             endpoint,
@@ -4318,6 +4391,51 @@ impl Transport {
                 Err(Error::InvalidReady)
             }
             htc::Control::Connect(response) => self.connect_response(response, trailer),
+            htc::Control::SuspendAck | htc::Control::SuspendNack => {
+                // Both deployed targets send a four-byte HTC control message,
+                // without a wire cookie. Only the original published suspend
+                // can consume it. A premature or duplicate notification
+                // makes subsequent correlation ambiguous.
+                let Lane::Awaiting(Command {
+                    ticket,
+                    operation: Operation::PdevSuspend,
+                }) = self.lane
+                else {
+                    self.lane = Lane::Faulted;
+                    return Err(Error::ControlState);
+                };
+                if payload.len() != 4 {
+                    self.lane = Lane::Faulted;
+                    return Err(Error::ControlState);
+                }
+                if let Err(error) = self.apply_credits(trailer) {
+                    self.lane = Lane::Faulted;
+                    return Err(error);
+                }
+                self.lane = if control == htc::Control::SuspendAck {
+                    Lane::Suspended(ticket)
+                } else {
+                    Lane::Faulted
+                };
+                Ok(Inbound::Control(control))
+            }
+            htc::Control::Wakeup
+                if matches!(
+                    self.lane,
+                    Lane::Prepared(Command {
+                        operation: Operation::PdevSuspend,
+                        ..
+                    }) | Lane::Awaiting(Command {
+                        operation: Operation::PdevSuspend,
+                        ..
+                    }) | Lane::Suspended(_)
+                ) =>
+            {
+                // No wake/resume transition is owned by terminal retirement.
+                self.lane = Lane::Faulted;
+                self.apply_credits(trailer)?;
+                Ok(Inbound::Control(control))
+            }
             _ => {
                 self.apply_credits(trailer)?;
                 Ok(Inbound::Control(control))

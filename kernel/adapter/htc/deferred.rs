@@ -73,6 +73,12 @@ fn fault(event: Event) -> Option<Fault> {
 
 impl<P: Protocol> Controller<P> {
     pub(super) fn enqueue_receive(&self, packet: CpuReceived<CpuPacket>) -> Option<u8> {
+        // Terminal suspension is the sole receive owner after ordinary
+        // group admission closes. The transport discards non-control
+        // payloads and still validates the original boot, CE and HTC route.
+        if self.admission().is_err() {
+            return self.receive_terminal_suspend(packet);
+        }
         let mut poll_pipe = None;
         let mut overflow = false;
         let start = self.shared.peers.with_peers(|peers| {
@@ -142,6 +148,33 @@ impl<P: Protocol> Controller<P> {
             Err(packet) => drop(packet),
         }
         poll_pipe
+    }
+
+    /// Consume only the original terminal-control notification. No upper
+    /// callback or ordinary service publication can be revived here.
+    #[inline(never)]
+    fn receive_terminal_suspend(&self, packet: CpuReceived<CpuPacket>) -> Option<u8> {
+        let (received, closed) = {
+            let mut ingress = self.shared.ingress.lock();
+            if self.suspend_admission().is_err()
+                || !ingress.transport_mut().is_ok_and(|transport| transport.terminal_suspend_active())
+            {
+                return None;
+            }
+            let received = ingress.receive(packet, CpuPacket::bytes, None);
+            let closed = ingress.is_closed();
+            self.shared.suspend_changed.notify_all();
+            (received, closed)
+        };
+        if let Ok(Event::Control(control)) = received.result {
+            pr_info!("Wave7 terminal HTC control: boot={:?} event={:?}\n", self.shared.boot, control);
+        }
+        if closed {
+            let reason = received.result.err().unwrap_or(htc_ingress::Error::Closed);
+            self.report_fault(Fault::Ingress(reason));
+        }
+        drop(received.owner);
+        None
     }
 
     #[inline(never)]
