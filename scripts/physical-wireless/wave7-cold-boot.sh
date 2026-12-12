@@ -390,7 +390,8 @@ guard() {
     awk '
       $5=="/tmp" {
         count++; for(i=7;i<=NF;i++) if($i=="-") { sep=i; break }
-        if(!sep || $(sep+1)!="tmpfs" || ("," $6 ",") !~ /,rw,/) bad=1
+        if(!sep || $4!="/" || $(sep+1)!="tmpfs" ||
+           ("," $6 ",") !~ /,rw,/ || ("," $(sep+3) ",") !~ /,rw,/) bad=1
       }
       $5=="/tmp/wave7-development" || index($5,"/tmp/wave7-development/")==1 {bad=1}
       END {exit (count!=1 || bad)}' "$root/proc/self/mountinfo" ||
@@ -441,8 +442,16 @@ wave_binary_program() {
     "$campaign" hardware-run "$worker" "$lease" "${timeout_args[@]}" \
         ssh -o BatchMode=yes -o ConnectTimeout=5 wave7-openwrt "sh -c '$quoted' sh $* /"
 }
+development_stage_seal() (
+    cd "$1" || return 1
+    sha256sum pins.txt pins.sha256 stock.sha256 lease.txt hold.json harness-revision \
+        unexposed.sha256 power-evidence observation-seconds development-pins.txt \
+        stage.rc stage.stdout stage.stderr
+)
 development_stage_result() {
     local out=$1 boot=$2 dev="$1/development-pins.txt"
+    receipt_sealed development_stage_seal "$out" stage.sha256 ||
+        die 'replacement transfer seal mismatch'
     [[ $(cat "$out/stage.rc") == 0 &&
        $(field "$out/stage.stdout" staged_boot) == "$boot" &&
        $(field "$out/stage.stdout" staged_sha256) == "$(field "$dev" module_sha256)" &&
@@ -455,7 +464,7 @@ start_seal() (
     sha256sum pins.txt pins.sha256 stock.sha256 lease.txt hold.json harness-revision \
         unexposed.sha256 power-evidence observation-seconds start.rc start.stdout start.stderr || return 1
     if [[ -e development-pins.txt || -L development-pins.txt ]]; then
-        sha256sum development-pins.txt stage.rc stage.stdout stage.stderr
+        sha256sum development-pins.txt stage.sha256 stage.rc stage.stdout stage.stderr
     fi
 )
 start_terminal() {
@@ -565,21 +574,29 @@ start() (
         staged_module=$(field "$out/development-pins.txt" module)
         staged_hash=$(field "$out/development-pins.txt" module_sha256)
         staged_bytes=$(field "$out/development-pins.txt" module_bytes)
+        # Seal the transfer independently of a subsequent lease expiry or
+        # interrupted insertion, with explicit not-attempted start state.
+        printf 'not-attempted\n' >"$out/start.rc"
+        : >"$out/start.stdout"
+        : >"$out/start.stderr"
+        : >"$out/stage.stdout"
+        : >"$out/stage.stderr"
         wave_binary_program "$campaign" "$worker" "$lease" "$seconds" "$(development_stage_program)" \
             "$prior" "$knote" "$staged_hash" "$staged_bytes" \
-            <"$development/$staged_module.ko" >"$out/stage.stdout" 2>"$out/stage.stderr" || stage_rc=$?
+            >"$out/stage.stdout" 2>"$out/stage.stderr" <"$development/$staged_module.ko" || stage_rc=$?
         printf '%s\n' "$stage_rc" >"$out/stage.rc"
+        development_stage_seal "$out" >"$out/stage.sha256"
         if ! (development_stage_result "$out" "$prior"); then
-            printf 'not-attempted\n' >"$out/start.rc"
-            : >"$out/start.stdout"
-            : >"$out/start.stderr"
             start_seal "$out" >"$out/start.sha256"
             die 'replacement staging failed; no insertion attempted'
         fi
-        lease_check "$worker" "$lease"
-        [[ $(hold_check "$lease") == "$hold" ]] || die 'recovery hold changed'
+        if ! (lease_check "$worker" "$lease"; [[ $(hold_check "$lease") == "$hold" ]]); then
+            start_seal "$out" >"$out/start.sha256"
+            die 'lease or recovery hold changed after staging; no insertion attempted'
+        fi
     fi
     safe_args "${command[@]}"
+    printf 'in-progress\n' >"$out/start.rc"
     "$campaign" hardware-run "$worker" "$lease" timeout --foreground --kill-after=5s "${seconds}s" \
         ssh -o BatchMode=yes -o ConnectTimeout=5 wave7-openwrt \
         "sh -s -- ${command[*]}" \
@@ -1649,6 +1666,10 @@ FIXTURE
     printf '%s\n' "$fixture_boot" >"$stage_root/proc/sys/kernel/random/boot_id"
     printf '1 0 0:1 / /tmp rw - ext4 /dev/foreign rw\n' >"$stage_root/proc/self/mountinfo"
     reject stage_fixture "$admission/$dev_module.ko"
+    printf '1 0 0:1 /sub /tmp rw - tmpfs tmpfs rw\n' >"$stage_root/proc/self/mountinfo"
+    reject stage_fixture "$admission/$dev_module.ko"
+    printf '1 0 0:1 / /tmp rw - tmpfs tmpfs ro\n' >"$stage_root/proc/self/mountinfo"
+    reject stage_fixture "$admission/$dev_module.ko"
     printf '1 0 0:1 / /tmp rw - tmpfs tmpfs rw\n' >"$stage_root/proc/self/mountinfo"
     touch "$stage_root/tmp/wave7-coldboot-attempt"
     reject stage_fixture "$admission/$dev_module.ko"
@@ -1695,6 +1716,7 @@ FIXTURE
     [[ ! -e "$tmp/dev-insertions" && $(cat "$tmp/dev-stage-failure/start.rc") == not-attempted &&
         $(cat "$tmp/dev-stage-failure/status") == incomplete ]] || die 'failed stage attempted insertion'
     receipt_sealed start_seal "$tmp/dev-stage-failure" start.sha256
+    receipt_sealed development_stage_seal "$tmp/dev-stage-failure" stage.sha256
     rm "$stage_root/tmp/wave7-coldboot-attempt"
     start "$tmp/dev-campaign" fixture "$lease" "$tmp/pins" "$tmp/stock" "$tmp/unexposed-receipt" "$tmp/witness" 30 "$tmp/dev-start" "$admission"
     [[ $(cat "$tmp/dev-insertions") == insertion ]] || die 'wrong insertion count'
@@ -1702,6 +1724,7 @@ FIXTURE
     [[ $(cat "$tmp/dev-start/status") == started-development-diagnostic &&
        $(development_result "$tmp/dev-start" "$stock_boot") == "$fixture_boot" ]] || die 'development result not admitted'
     receipt_sealed start_seal "$tmp/dev-start" start.sha256
+    receipt_sealed development_stage_seal "$tmp/dev-start" stage.sha256
     reject start_result "$tmp/dev-start" "$stock_boot"
     mv "$tmp/dev-start/start.stderr" "$tmp/dev-stderr"
     reject receipt_sealed start_seal "$tmp/dev-start" start.sha256
