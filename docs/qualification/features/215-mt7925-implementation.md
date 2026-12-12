@@ -182,8 +182,17 @@ at GP+0x1d705 before checking GP+0x1b674 (e004098e vs e00409a2).
 The latter can take the early return without scheduling. Scheduling
 the 500-raw-tick metric timer additionally requires GP+0x1b673
 (e00409ee..e0040a06). Thus even HmTimerEn=1 is insufficient evidence
-of an active metrics producer. Existing stock/native captures have
-HmTimerEn=0. The next physical qualification should correlate original
+of an active metrics producer. The selector-zero formatter reads GP+0x1d705 at e0040e7c and
+calls e0028d26 on 0x02249cf8 at e0040f24 for the reported timer
+status. This is the metric timer object, distinct from the state-4
+delay object at 0x02249d14. Its callback e00425e8 returns immediately
+when GP+0x1d705 is zero (e0042600), otherwise computes metrics through
+e0041fe6. Rearm at e00426ea..e0042706 requires GP+0x1b673 and uses
+500 raw ticks on the same object. Existing stock/native captures have
+HmTimerEn=0 despite reporting timer status 1; that status alone is not
+evidence of active metric production. The additional read-only export
+`timer-decoded.txt` in the same directory has SHA256
+02724a5d72a8e6048013484dca7edc1e0b0a49c61e0068e7f3c3acc63b1cc551. The next physical qualification should correlate original
 MLD/BSS identity, the state/event, +0x2c bits, offset-zero list heads,
 GP+0x1b674/+0x1b673 and successive metric samples under known traffic,
 rather than force-enable configuration or infer activation from ACK.
