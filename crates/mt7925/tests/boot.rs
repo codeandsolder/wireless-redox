@@ -849,11 +849,17 @@ fn runtime_observation_rejects_latched_recovery_without_acknowledgement() -> Res
         // Simulate firmware recovery beginning before the host observation.
         port.transaction(|regs, _| regs.write(STATUS, 1 << bit).map_err(Error::Register))
             .map_err(|error| format!("{error:?}"))?;
+        let mut observed = false;
         assert_eq!(
-            port.observe_runtime(|_| -> Result<(), Error<u8>> {
-                panic!("an invalidated epoch must not begin an observation")
+            port.observe_runtime(|_| {
+                observed = true;
+                Ok(())
             }),
             Err(Error::Dma(dma::Error::FirmwareRecovery(1 << bit)))
+        );
+        assert!(
+            !observed,
+            "an invalidated epoch must not begin an observation"
         );
         let value = port.transaction(|regs, _| regs.read(STATUS).map_err(Error::Register));
         assert_eq!(value, Ok(1 << bit));
