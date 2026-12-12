@@ -1908,3 +1908,21 @@ Host retry job job_e28b4160ce82 and original exact linked
 source build job job_3467e0827376; admission directory
 admissions/wave7-mxi-20261212. Prior WSIB trial remains parked;
 no new arm before qualification.
+
+MXI candidate qualification complete: 93 focused tests, pinned
+nightly formatting and strict all-target Clippy passed. Exact
+source c4fc9f33 linked to the retained kernel with ABI/closure
+and all 3453 stack frames (maximum 2048 bytes) passing. Lint-only
+87e44451 does not change runtime behavior. Module SHA256
+c7dff4c92873880a16c88d3cf53860fa856b4e791a8a78b7a2a172d03d635224,
+note SHA256 7e31cfeaee5f5b614ec29cabfae6e3f963a7c3834714f0292d15710b0a4575a9.
+Temporary target and helper worktrees removed. Retained existing
+non-allocatable .stack_sizes warning did not prevent successful link.
+Old armed and terminal manifests, new host and module manifests
+verified. Previous failed WSIB epoch efd8e328-ac78-4c83-a1c8-6159bc15593d
+and original kernel note, powered remoteprocs and decoded stock
+environment matched. At 2026-12-12 18:35:42Z rearmed the exact
+retained FIT one-shot environment; complete readback matched.
+Physical receipt admissions/wave7-mxi-physical-trial-20261212/
+armed.sha256, lease.pVsYgXql. Await operator full cold transition.
+No additional writes to radio registers in the parked epoch.
