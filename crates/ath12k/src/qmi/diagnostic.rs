@@ -128,6 +128,104 @@ impl TqmPrefetch {
     }
 }
 
+/// Firmware pre-reset stage 0: clear the DMAC control bit 0.
+///
+/// Both deployed Wave7 images clear this bit before UMAC recovery
+/// and set it again in post-reset. Its exact sub-block name is unknown.
+/// Use only on the original parked diagnostic pair, before WLAN OFF.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DmacPreReset(u32);
+
+impl DmacPreReset {
+    /// Original firmware-relative DMAC control register.
+    pub const REGISTER: RegisterWord = RegisterWord(0x0094_4078);
+
+    /// Construct from a fresh enabled register word, preserving every
+    /// unrelated bit. Unavailable or already-disabled words cannot
+    /// authorize a write.
+    #[must_use]
+    pub const fn from_enabled(original: u32) -> Option<Self> {
+        if original == u32::MAX || original == 0xdead_c0de || original & 1 == 0 {
+            None
+        } else {
+            Some(Self(original & !1))
+        }
+    }
+
+    /// Expected complete register readback after the operation.
+    #[must_use]
+    pub const fn word(self) -> u32 {
+        self.0
+    }
+
+    /// Encode the exact stage-0 control write through the firmware lane.
+    ///
+    /// # Errors
+    /// Insufficient output storage.
+    pub fn encode(self, transaction: u16, output: &mut [u8]) -> Result<usize, Error> {
+        encode_write(Self::REGISTER.offset(), self.word(), transaction, output)
+    }
+}
+
+/// Failure to establish the original paired stage-0 readback.
+/// The cold-only diagnostic owner must retain the epoch on failure.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DmacPairError<E> {
+    /// Firmware exchange or original owner failed.
+    Access(E),
+    /// Original register was inaccessible.
+    Unavailable,
+    /// Either complete original register word changed unexpectedly.
+    Changed,
+}
+
+/// Original and held complete words, in physical member order.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DmacPair {
+    /// Both initial control words.
+    pub original: [u32; 2],
+    /// Both words after the stage-0 gate closes.
+    pub held: [u32; 2],
+}
+
+impl DmacPair {
+    /// Apply stage 0 at most once to each enabled original member.
+    ///
+    /// The caller binds both closures to the same original firmware
+    /// incarnations and parked producer inventory. It must not retry
+    /// the operation after an uncertain command.
+    ///
+    /// # Errors
+    /// Access failure, unavailable baseline, or unexpected readback
+    /// of either member before or after a write.
+    pub fn close<E>(
+        mut read: impl FnMut() -> Result<[u32; 2], E>,
+        mut write: impl FnMut(usize, DmacPreReset) -> Result<(), E>,
+    ) -> Result<Self, DmacPairError<E>> {
+        let original = read().map_err(DmacPairError::Access)?;
+        if original
+            .iter()
+            .any(|&word| matches!(word, u32::MAX | 0xdead_c0de))
+        {
+            return Err(DmacPairError::Unavailable);
+        }
+        let mut held = original;
+        for (member, word) in original.into_iter().enumerate() {
+            if read().map_err(DmacPairError::Access)? != held {
+                return Err(DmacPairError::Changed);
+            }
+            if let Some(gate) = DmacPreReset::from_enabled(word) {
+                write(member, gate).map_err(DmacPairError::Access)?;
+                held[member] = gate.word();
+                if read().map_err(DmacPairError::Access)? != held {
+                    return Err(DmacPairError::Changed);
+                }
+            }
+        }
+        Ok(Self { original, held })
+    }
+}
+
 /// TQM entire-cache diagnostic control qualified through the original WLFW lane.
 ///
 /// Both original prefetch and peer admissions must already be held and
@@ -352,6 +450,8 @@ pub enum Command {
     Read(RegisterWord),
     /// Change the qualified TQM prefetch admission bit.
     Tqm(TqmPrefetch),
+    /// Clear the firmware pre-reset stage-0 DMAC gate.
+    DmacPreReset(DmacPreReset),
     /// Request the qualified TQM cache diagnostic, not a drain witness.
     TqmCache(TqmCache),
     /// Change one qualified peer MLO local enable.
@@ -364,7 +464,9 @@ impl Command {
     pub const fn message(self) -> MessageId {
         match self {
             Self::Read(_) => MessageId::ATHDIAG_READ,
-            Self::Tqm(_) | Self::TqmCache(_) | Self::Mlo(_) => MessageId::ATHDIAG_WRITE,
+            Self::Tqm(_) | Self::TqmCache(_) | Self::Mlo(_) | Self::DmacPreReset(_) => {
+                MessageId::ATHDIAG_WRITE
+            }
         }
     }
 
@@ -375,6 +477,7 @@ impl Command {
         match self {
             Self::Read(word) => word.encode(transaction, output),
             Self::Tqm(command) => command.encode(transaction, output),
+            Self::DmacPreReset(command) => command.encode(transaction, output),
             Self::TqmCache(command) => command.encode(transaction, output),
             Self::Mlo(command) => command.encode(transaction, output),
         }
