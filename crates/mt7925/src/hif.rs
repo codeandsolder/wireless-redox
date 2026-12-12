@@ -182,6 +182,20 @@ pub enum GateObservation {
     Unavailable,
 }
 
+fn combine<const N: usize>(observations: [GateObservation; N]) -> GateObservation {
+    for result in [
+        GateObservation::Unavailable,
+        GateObservation::LayoutMismatch,
+        GateObservation::Recovery,
+        GateObservation::Pending,
+    ] {
+        if observations.contains(&result) {
+            return result;
+        }
+    }
+    GateObservation::Confirmed
+}
+
 const HIF_HANDLER: [u32; 2] = [7, 0xe003_08c4];
 // Live ARB operation table entries for the per-band HIF allow/inhibit
 // handlers. Their effective enable bytes are derived from all reasons.
@@ -318,29 +332,31 @@ impl PcieGateLayout {
         suspended: bool,
         mut read: impl FnMut(u32) -> Result<u32, E>,
     ) -> Result<GateObservation, E> {
-        let mut before = [0; GATE_REGISTERS.len()];
-        let mut after = [0; GATE_REGISTERS.len()];
-        for (slot, address) in before.iter_mut().zip(self.0.iter().copied()) {
-            *slot = read(address)?;
-        }
-        for (slot, address) in after.iter_mut().zip(self.0.iter().copied()).rev() {
-            *slot = read(address)?;
-        }
-        let observations = [
-            GateSample(before).observe(suspended),
-            GateSample(after).observe(suspended),
-        ];
-        for result in [
-            GateObservation::Unavailable,
-            GateObservation::LayoutMismatch,
-            GateObservation::Recovery,
-            GateObservation::Pending,
-        ] {
-            if observations.contains(&result) {
-                return Ok(result);
+        let before = self.gate_sample(&mut read, false)?;
+        let after = self.gate_sample(&mut read, true)?;
+        Ok(combine([
+            before.observe(suspended),
+            after.observe(suspended),
+        ]))
+    }
+
+    fn gate_sample<E>(
+        self,
+        read: &mut impl FnMut(u32) -> Result<u32, E>,
+        reverse: bool,
+    ) -> Result<GateSample, E> {
+        let mut words = [0; GATE_REGISTERS.len()];
+        let entries = words.iter_mut().zip(self.0.iter().copied());
+        if reverse {
+            for (slot, address) in entries.rev() {
+                *slot = read(address)?;
+            }
+        } else {
+            for (slot, address) in entries {
+                *slot = read(address)?;
             }
         }
-        Ok(GateObservation::Confirmed)
+        Ok(GateSample(words))
     }
 }
 

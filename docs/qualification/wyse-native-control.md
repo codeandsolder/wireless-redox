@@ -2545,3 +2545,80 @@ zero ARB register values as proof. Qualify an actual clock-off
 predicate or a bounded awake owner through the observation;
 retaining full power across system suspension has an unmeasured
 power cost. The per-WCID event fence remains separate.
+
+### Compact HIF observation and bounded deep-sleep qualification
+
+The previous nested sequence is unnecessarily long: the two complete
+gate observations each read forward/reverse, and the transport
+observer repeats identity separately. The combined native
+observe_suspended_idle now brackets both complete PSE/transport
+inventories with one forward and reverse gate sample. Both retain
+the same physical MAC/readback, permission, HIF dispatch and
+recovery checks. The outer control-plane latched recovery check
+remains unchanged. The standalone gate and transport observers are
+retained for their distinct operations. No clock-state inference or
+zero MAC register acceptance is introduced.
+
+The 148-read compact physical sequence (same per-register checked
+remap and restore) took a median 1132.3 us with deep sleep and
+1138.8 us at full power, vs 2163.5/2192.1 us for the previous 190
+reads. In 80 samples under each policy, all 80 full-power samples
+qualified; seven deep-sleep samples qualified, five within the
+first 100 ms after HIF result. One additional sample had both
+gates closed but TX busy. The first successful sample completed
+15.525 ms after the result. Two other samples had non-idle
+transport. Both radios restored and lease released. Capture:
+12,426 records, 1,560 paired polls, no errors.
+retire-hif-compact-20261212/ring.bin SHA256
+6490e8ad4895879befe802ed2b456a8c49c390ab1f8269cac9db6bff084c4ec7;
+pause-1.txt SHA256
+e588a56fe2aad8080ca2ca7dc2571882e72266ec86f91a1c6fd288653a1c7e72.
+
+Repeated bounded qualification after actual HIF results, using
+the same 100 ms deadline and fsleep(1000) retry cadence as native:
+12/12 deep-sleep suspensions qualified in five or ten attempts,
+13.440--28.507 ms (median 28.258 ms); 4/4 full-power suspensions
+qualified on the first attempt, 1.397--1.446 ms. All matching
+resume commands completed; both radios restored and leases
+released. The stock driver was stopped only for each bounded
+sample and both RX consumers were live between observations.
+No ordinary firmware command was sent in suspension. This tests
+the firmware and MMIO observation, not a native module bind or
+the PCI power handoff. The immediate deep-sleep resume snapshots
+included five with both gates open, four with band 0 still
+inhibited, and three with band 0 inaccessible; the existing
+resume observation must still retry until actual opening.
+retire-hif-retry-20261212/ring.bin SHA256
+d7d135dc5741115c74c1399e1953f116e45f473393c0be4e81f05120b30d8974;
+pause-1.txt SHA256
+b7b4a0051170b1e4ca13c6293f1796d15b9c640bac564bfa2d940c319919f581.
+9,762 records, 1,386 paired polls, no errors.
+
+Negative clock-state qualification: 96 windows x64 direct rows
+(12,288 independently bracketed per-band observations) under
+active/held/resumed phases and both power policies. All stable
+clear bits 20/21 at 0x81021104 correlated with inaccessible MAC
+readback, but 18/35 stable set-bit held samples for bands 0/1
+still read zero, plus six active/resumed mismatches. Thus neither
+those bits nor the zero MAC read is a sufficient clock-off proof.
+ROM field table at 0x84fa28 defines bits 20 and 21 but not their
+semantic names. The vendor MT7925 wf_top_cfg_on header does not
+name register +0x104. The actual firmware per-band reset owner
+at 0x0223020c/10 is 2 in all 88 held samples and zero after
+resume. e007a828 -> e007a8dc calls ROM 0x82e852 (slot 0x828db4),
+which polls ARB reset request with a bounded timeout. e007a8e8
+stores owner state 2 even if the ROM result is nonzero. The
+owner alone does not prove a successful reset. No new hardware
+writes or clock-off inference were introduced. Static evidence
+under clock-ownership-20261212 (band-state-decoded.txt,
+arb-hardware-decoded.txt, vendor headers pinned MMI-A171WMH.44-25).
+Physical capture retire-hif-clock-state-20261212/ring.bin SHA256
+f2b82d302f6fd0357c5b89d64027d5f9cd7b7607372cf279895c64daf5b7e9e7;
+pause-1.txt SHA256
+9da6cb2dd827c8caff2a9633cbee4783e01735b7e3499f586f339f96e3bd8d79.
+12,030 records, 1,390 paired polls, no errors.
+
+The original deep-sleep suspend policy is unchanged. The combined
+observation improves its achievable readback window, not the
+actual firmware per-peer publication guarantee. WCID reuse still
+requires producer exclusion and ordered host joins.

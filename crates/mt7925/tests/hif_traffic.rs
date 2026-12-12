@@ -754,3 +754,124 @@ fn ordered_live_gate_and_transport_replay() -> Result<(), String> {
     assert_eq!(total, 4);
     Ok(())
 }
+
+#[test]
+fn compact_gate_and_transport_replay() -> Result<(), String> {
+    let layout = PcieGateLayout::qualify(Digests::WYSE).ok_or("qualified image")?;
+    let mut counts = [[0; 2]; 2];
+    for line in include_str!("fixtures/hif-compact-wyse.txt").lines() {
+        if line.starts_with('#') {
+            continue;
+        }
+        let mut fields = line.split_whitespace();
+        let policy = fields.next().ok_or("missing policy")?;
+        let index = match policy {
+            "deep" => 0,
+            "full" => 1,
+            _ => return Err(format!("invalid policy: {line}")),
+        };
+        let expected = match fields.next() {
+            Some("confirmed") => GateObservation::Confirmed,
+            Some("pending") => GateObservation::Pending,
+            _ => return Err(format!("invalid result: {line}")),
+        };
+        let mut reads = 0;
+        let observed = layout.observe_suspended_idle(|address| -> Result<u32, String> {
+            let (captured_address, value) = fields
+                .next()
+                .and_then(|field| field.split_once('='))
+                .ok_or("missing physical read")?;
+            let captured_address =
+                u32::from_str_radix(captured_address, 16).map_err(|error| error.to_string())?;
+            assert_eq!(
+                address, captured_address,
+                "{policy}: ordered physical observation"
+            );
+            reads += 1;
+            u32::from_str_radix(value, 16).map_err(|error| error.to_string())
+        })?;
+        assert_eq!(observed, expected, "{line}");
+        assert_eq!(reads, 148);
+        assert!(fields.next().is_none());
+        counts[index][usize::from(expected == GateObservation::Pending)] += 1;
+    }
+    assert_eq!(counts, [[1, 5], [1, 0]]);
+    Ok(())
+}
+
+#[test]
+fn compact_observation_checks_each_access_and_late_recovery() -> Result<(), String> {
+    let layout = PcieGateLayout::qualify(Digests::WYSE).ok_or("qualified image")?;
+    let row = include_str!("fixtures/hif-compact-wyse.txt")
+        .lines()
+        .find(|line| line.starts_with("full confirmed "))
+        .ok_or("missing complete full-power observation")?;
+    let words = row
+        .split_whitespace()
+        .skip(2)
+        .map(|field| {
+            let (address, value) = field.split_once('=').ok_or("bad capture word")?;
+            Ok::<_, String>((
+                u32::from_str_radix(address, 16).map_err(|error| error.to_string())?,
+                u32::from_str_radix(value, 16).map_err(|error| error.to_string())?,
+            ))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    for changed in 0..words.len() {
+        let mut reads = 0;
+        assert_eq!(
+            layout.observe_suspended_idle(|address| {
+                // After a failed PSE observation the implementation
+                // may skip its remaining occupancy reads. The actual
+                // healthy order is independently tested by physical replay.
+                if reads > changed {
+                    return words
+                        .iter()
+                        .find(|&&(captured, _)| captured == address)
+                        .map(|&(_, value)| value)
+                        .ok_or(address);
+                }
+                let (captured, value) = words[reads];
+                assert_eq!(address, captured);
+                let current = reads;
+                reads += 1;
+                Ok(if current == changed { u32::MAX } else { value })
+            }),
+            Ok(GateObservation::Unavailable),
+            "unavailable read {changed}"
+        );
+        let mut reads = 0;
+        assert_eq!(
+            layout.observe_suspended_idle(|address| {
+                let (captured, value) = words[reads];
+                assert_eq!(address, captured);
+                let current = reads;
+                reads += 1;
+                if current == changed {
+                    Err(address)
+                } else {
+                    Ok(value)
+                }
+            }),
+            Err(words[changed].0),
+            "failed read {changed}"
+        );
+    }
+    let mut reads = 0;
+    assert_eq!(
+        layout.observe_suspended_idle(|address| {
+            let (captured, value) = words[reads];
+            assert_eq!(address, captured);
+            reads += 1;
+            // PSE is not idle, then recovery starts during the exit
+            // bracket. Recovery must not be hidden by retryable busy.
+            Ok::<_, u32>(match address {
+                PSE_EMPTY0 => value & !1,
+                0x0223_009c if reads > 133 => 1,
+                _ => value,
+            })
+        }),
+        Ok(GateObservation::Recovery)
+    );
+    Ok(())
+}

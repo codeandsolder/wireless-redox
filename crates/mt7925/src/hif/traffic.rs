@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Live transport-idle predicates of the qualified `PCIe` HIF firmware.
 
-use super::{GateObservation, PcieGateLayout, classify_identity};
+use super::{GateObservation, PcieGateLayout, classify_identity, combine};
 use crate::{
     dma::DMA_BUSY,
     pci::{RINGS, RingKind, WFDMA_BASE},
@@ -233,28 +233,43 @@ impl PcieGateLayout {
         if let Some(fault) = self.traffic_identity(&mut read)? {
             return Ok(fault);
         }
-        let pse_before = pse_idle(&mut read)?;
-        let first = Traffic::read(&mut read)?;
-        let second = Traffic::read(&mut read)?;
-        let pse_after = pse_idle(&mut read)?;
+        let traffic = observe_traffic(&mut read)?;
         if let Some(fault) = self.traffic_identity(&mut read)? {
             return Ok(fault);
         }
-        let observations = [pse_before, first.observe(), second.observe(), pse_after];
-        for result in [
-            GateObservation::Unavailable,
-            GateObservation::LayoutMismatch,
-            GateObservation::Pending,
-        ] {
-            if observations.contains(&result) {
-                return Ok(result);
-            }
-        }
-        if first.rings != second.rings || first.unused_rx != second.unused_rx {
-            return Ok(GateObservation::Pending);
-        }
-        Ok(GateObservation::Confirmed)
+        Ok(traffic)
     }
+
+    /// Observe the suspended physical MAC gates and complete transport
+    /// drain under one forward/reverse gate and firmware identity bracket.
+    /// Both full transport inventories and both PSE occupancy samples
+    /// must qualify. A sleeping or changing MAC remains pending. Avoid
+    /// nested identity/gate observations that outlive the clock-access
+    /// window; retain all distinct checks and the latched recovery guard.
+    ///
+    /// The caller owns HIF publication and serializes the physical
+    /// register transaction. This is not a per-WCID publication fence.
+    ///
+    /// # Errors
+    /// A checked physical register read failed.
+    pub fn observe_suspended_idle<E>(
+        self,
+        mut read: impl FnMut(u32) -> Result<u32, E>,
+    ) -> Result<GateObservation, E> {
+        let before = self.gate_sample(&mut read, false)?.observe(true);
+        // No need to inspect the transport of an unrelated or recovering
+        // firmware. Pending alone is not an identity failure.
+        if !matches!(
+            before,
+            GateObservation::Confirmed | GateObservation::Pending
+        ) {
+            return Ok(before);
+        }
+        let traffic = observe_traffic(&mut read)?;
+        let after = self.gate_sample(&mut read, true)?.observe(true);
+        Ok(combine([before, traffic, after]))
+    }
+
     fn traffic_identity<E>(
         self,
         read: &mut impl FnMut(u32) -> Result<u32, E>,
@@ -265,4 +280,23 @@ impl PcieGateLayout {
         }
         Ok(classify_identity(words))
     }
+}
+
+fn observe_traffic<E>(read: &mut impl FnMut(u32) -> Result<u32, E>) -> Result<GateObservation, E> {
+    let pse_before = pse_idle(read)?;
+    let first = Traffic::read(read)?;
+    let second = Traffic::read(read)?;
+    let pse_after = pse_idle(read)?;
+    let stable = if first.rings == second.rings && first.unused_rx == second.unused_rx {
+        GateObservation::Confirmed
+    } else {
+        GateObservation::Pending
+    };
+    Ok(combine([
+        pse_before,
+        first.observe(),
+        second.observe(),
+        pse_after,
+        stable,
+    ]))
 }
