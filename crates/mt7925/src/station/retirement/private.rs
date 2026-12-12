@@ -7,6 +7,9 @@ use super::{Layout, Observation};
 const PRIVATE_STRIDE: u32 = 0x124;
 const PRIVATE_POINTER: u32 = 0x14;
 const TIMER_HEAD_MAGIC: u32 = 0x0223_0e98;
+const EVENT_TABLE_BASE: u32 = 0x0223_7da0;
+const EVENT_TABLE_COUNT: u32 = 32;
+const EVENT_TABLE_STRIDE: u32 = 8;
 
 impl Layout {
     pub(super) fn observe_private<E>(
@@ -48,6 +51,29 @@ impl Layout {
                 clean &= value == 0;
             }
         }
+        // e002a50e and e0086d60 clear these two station-local bytes.
+        // The other bytes in their aligned words are not part of this check.
+        let first = read(base + 0xf0)?;
+        let second = read(base + 0xf4)?;
+        if [first, second].contains(&u32::MAX) {
+            return Ok(Observation::Unavailable);
+        }
+        clean &= first.to_le_bytes()[2] == 0 && second.to_le_bytes()[1] == 0;
+
+        // e0036184 looks up the station in a 32-entry table used when
+        // constructing firmware event 0x53. e00367dc/e0036266 clear the
+        // first matching entry on removal. Check every slot for this
+        // WCID, including any unexpected residual duplicate. Other
+        // stations may legitimately retain their own event records.
+        for slot in 0..EVENT_TABLE_COUNT {
+            let word = read(EVENT_TABLE_BASE + slot * EVENT_TABLE_STRIDE)?;
+            if word == u32::MAX {
+                return Ok(Observation::Unavailable);
+            }
+            let [lo, hi, ..] = word.to_le_bytes();
+            clean &= u16::from_le_bytes([lo, hi]) != wlan;
+        }
+
         let pointer_after = read(station_base + PRIVATE_POINTER)?;
         let identity_after = read(station_base)?;
         let timer_head_after = read(TIMER_HEAD_MAGIC)?;

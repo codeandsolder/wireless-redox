@@ -2026,3 +2026,58 @@ Evidence: /home/jan/analysis/mt7925-station-fence-20261210/
 traffic-idle-20261211-1438/{physical,suspended}, disassemblies
 in their parent; test/build receipts under
 /home/jan/build/wireless-redox/quality/mt7925-fence-20261211-1438.
+
+### Station-local deferred records and token lifetime replay (2026-12-12)
+
+Recovered the separate station-private cleanup observer alongside the
+CNM scheduler and HIF transport-idle branches. The WM removal chain
+e002a50e calls e0086d60, e00856a0, e0048680, e008d276 and e00367dc
+before e002a570 clears the active byte and WCID. e00856a0 clears 18
+halfword indices and 18 byte flags and retires three timer/callback
+owners; e0086572 clears the callback handle, e0028ddc clears both
+timer links. The station-private pointer is checked against the exact
+0x124-byte stride and the live timer head magic.
+
+e002a50e clears private byte +0xf2 and e0086d60 clears +0xf5.
+e00367dc passes the original station WCID to e0036266, which clears
+the first matching eight-byte entry in the 32-entry table at
+0x02237da0. e0036184 implements that lookup; e00361ac reads two
+of the entry fields while constructing firmware event 0x53.
+The observer now also requires both private bytes clear and no
+matching WCID in any of the 32 records. Other stations' entries
+are independent, and neighboring bytes are not interpreted.
+An original 2026-12-07 SRAM capture (02200000.bin, SHA256
+83879f4f7ecc02ba1ffe3747f64126a56b51acfa9c3af25d966208db485d85b5)
+contains all 32 vacant entries (0x0000ffff, 0) and both bytes zero
+for all 20 station slots. The captured words are separately replayed
+in station-deferred-wyse.txt; the fault/retained-entry permutations
+are synthetic behavioral tests, not captured active event-table
+states. The additional lab sampler is prepared but has not yet run:
+Asus requires privileged AP setup. No new physical qualification
+is inferred from the idle capture.
+
+The previous direct-removal backpressure traces were reanalyzed
+with token-allocation provenance rather than treating every
+post-ACK matching WCID as old ownership. In the egress-closed
+trial (retire-egress-closed-20261211-1548), all 31 observed
+allocations matched 31 frees, without an unmatched release or
+remaining allocation. STA_REMOVE seq 4 for WCID 1 acknowledged
+at monotonic ns 53174587469274. The sole later matching TX-free
+used token 0 allocated at 53175351422292 and freed at
+53175352251737 (829445 ns later). Thus it is a fresh allocation,
+not a delayed pre-removal token. In that trial all 235 matching
+post-ACK MAC frames were within the 254-descriptor post-ACK
+completed prefix, sampled after the ACK; the prefix later grew
+to 773 while unrelated traffic continued. The previous two
+cursor-qualified trials likewise observed 253/235 matching MAC
+frames within their 279/256-descriptor prefixes. No out-of-prefix
+matching MAC frame was observed in those trials. The four older
+traces do not include token-allocation observations, so their
+matching TX-free lifetimes remain unknown.
+
+Analysis: /home/jan/analysis/mt7925-station-fence-20261210/
+analyze-direct-retirement.py and deferred-owner-table-20261212/
+direct-retirement-token-lifetime.txt, SHA256SUMS. The observations
+narrow the remaining producer boundary; they do not prove that
+every deferred firmware or hardware output must be visible at
+the ACK, nor authorize live WCID reuse.

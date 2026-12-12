@@ -29,9 +29,23 @@ fn private_read(wlan: u16, address: u32) -> Option<u32> {
     if address == 0x0223_0e98 {
         return Some(0xfedc_ba98);
     }
+    if (0x0223_7da0..0x0223_7ea0).contains(&address) && (address - 0x0223_7da0).is_multiple_of(8) {
+        return Some(0x0000_ffff);
+    }
     match address.checked_sub(base)? {
         0x0c..=0x2c => Some(u32::MAX),
-        0x30..=0x40 | 0x4c | 0x58 | 0x64 | 0x68 | 0x6c | 0x84 | 0x88 | 0xa0 | 0xa4 => Some(0),
+        0x30..=0x40
+        | 0x4c
+        | 0x58
+        | 0x64
+        | 0x68
+        | 0x6c
+        | 0x84
+        | 0x88
+        | 0xa0
+        | 0xa4
+        | 0xf0
+        | 0xf4 => Some(0),
         _ => None,
     }
 }
@@ -487,7 +501,9 @@ fn captured_private_owners_and_residual_ownership() -> Result<(), ()> {
                         Some(0x88) => Some(row[24]),
                         Some(0xa0) => Some(row[26]),
                         Some(0xa4) => Some(row[27]),
-                        _ => recovery_guard::read(addr),
+                        _ => {
+                            private_read(station.wlan, addr).or_else(|| recovery_guard::read(addr))
+                        }
                     }
                 }
             };
@@ -537,6 +553,85 @@ fn captured_private_owners_and_residual_ownership() -> Result<(), ()> {
         ] {
             assert_eq!(
                 layout.observe(station, |a| if a == addr { Ok(value) } else { sample(a) })?,
+                expected
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn station_deferred_event_table_requires_exact_peer_absence() -> Result<(), ()> {
+    let layout = Layout::qualify(Digests::WYSE).ok_or(())?;
+    let captured: Vec<(u32, u32)> = include_str!("fixtures/station-deferred-wyse.txt")
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .map(|line| {
+            let (address, value) = line.split_once(' ').ok_or(())?;
+            Ok((
+                u32::from_str_radix(address, 16).map_err(|_| ())?,
+                u32::from_str_radix(value, 16).map_err(|_| ())?,
+            ))
+        })
+        .collect::<Result<_, ()>>()?;
+    assert_eq!(captured.len(), 72);
+    for wlan in 0..20 {
+        let station = Station {
+            epoch: EPOCH,
+            wlan,
+            incarnation: NonZeroU64::MIN,
+        };
+        let base = 0x0223_3e98 + u32::from(wlan) * 0x100;
+        let private = 0x0223_269c + u32::from(wlan) * 0x124;
+        let sample = |address| match address {
+            0x0221_bf4c => Ok(3),
+            0x0221_bf50 => Ok(0xe002_a836),
+            0x0221_9938 => Ok(0xe009_9612),
+            0x0221_99c0 => Ok(0xe009_9764),
+            0x820c_0600 | 0x820c_0700 | 0x820c_0800 | 0x820c_0900 => Ok(u32::MAX),
+            a if a == base + 0x18 => Ok(0x00ff_0000),
+            a if a == base + 0xdc => Ok(0xffff_0000),
+            _ => captured
+                .iter()
+                .find(|(a, _)| *a == address)
+                .map(|(_, value)| *value)
+                .or_else(|| private_read(wlan, address))
+                .or_else(|| recovery_guard::read(address))
+                .ok_or(()),
+        };
+        assert_eq!(layout.observe(station, sample)?, Observation::Clean);
+        for slot in 0..32 {
+            let address = 0x0223_7da0 + slot * 8;
+            let other = u32::from((wlan + 1) % 20);
+            for (value, expected) in [
+                (0x0001_0000 | u32::from(wlan), Observation::Pending),
+                (0x0001_0000 | other, Observation::Clean),
+                (u32::MAX, Observation::Unavailable),
+            ] {
+                assert_eq!(
+                    layout.observe(station, |a| if a == address {
+                        Ok(value)
+                    } else {
+                        sample(a)
+                    })?,
+                    expected
+                );
+            }
+        }
+        for (address, value, expected) in [
+            (private + 0xf0, 0x0001_0000, Observation::Pending),
+            (private + 0xf4, 0x0000_0100, Observation::Pending),
+            (private + 0xf0, 0xff00_ffff, Observation::Clean),
+            (private + 0xf4, 0xffff_00ff, Observation::Clean),
+            (private + 0xf0, u32::MAX, Observation::Unavailable),
+            (private + 0xf4, u32::MAX, Observation::Unavailable),
+        ] {
+            assert_eq!(
+                layout.observe(station, |a| if a == address {
+                    Ok(value)
+                } else {
+                    sample(a)
+                })?,
                 expected
             );
         }
