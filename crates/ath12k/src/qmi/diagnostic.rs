@@ -244,6 +244,21 @@ impl MxiSample {
         })
     }
 
+    /// Compare the two pairs of six-bit FIFO pointers within each
+    /// individual register read. Unlike the vendor's four-read
+    /// comparison, this does not mistake intervening pointer
+    /// advancement for an imbalance. Neither is a fabric fence.
+    #[must_use]
+    pub fn fifo_balanced_words(self) -> [Option<bool>; 4] {
+        self.fifo.map(|value| match value {
+            ReadResult::Word(word) => {
+                let pointer = |shift| (word >> shift) & 0x3f;
+                Some(pointer(24) == pointer(16) && pointer(8) == pointer(0))
+            }
+            _ => None,
+        })
+    }
+
     /// Independent state, FIFO and watchdog comparisons. No DMA witness.
     #[expect(
         clippy::verbose_bit_mask,

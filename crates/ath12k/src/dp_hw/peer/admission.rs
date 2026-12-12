@@ -57,12 +57,88 @@ impl Endpoint {
         self.geometry.misc & 0x40 != 0
     }
 
-    fn same_original(self, original: Self) -> bool {
-        let mut current = self;
-        current.geometry.misc &= !0xc0;
-        let mut baseline = original;
-        baseline.geometry.misc &= !0xc0;
-        current == baseline
+    // Compare the retained original configuration independently of the
+    // enable/idle bits, which have their own admission checks.
+    #[inline(never)]
+    fn difference(&self, original: &Self) -> Option<EndpointDifference> {
+        let fields = [
+            (
+                EndpointField::BaseLow,
+                u64::from(original.geometry.base_lsb),
+                u64::from(self.geometry.base_lsb),
+            ),
+            (
+                EndpointField::BaseSize,
+                u64::from(original.geometry.base_msb),
+                u64::from(self.geometry.base_msb),
+            ),
+            (
+                EndpointField::Misc,
+                u64::from(original.geometry.misc & !0xc0),
+                u64::from(self.geometry.misc & !0xc0),
+            ),
+            (
+                EndpointField::Writeback,
+                original.geometry.writeback,
+                self.geometry.writeback,
+            ),
+            (
+                EndpointField::RingId,
+                u64::from(original.progress.id),
+                u64::from(self.progress.id),
+            ),
+            (
+                EndpointField::Occupancy,
+                u64::from(original.progress.status),
+                u64::from(self.progress.status),
+            ),
+            (
+                EndpointField::Doorbell,
+                original.progress.route.doorbell,
+                self.progress.route.doorbell,
+            ),
+            (
+                EndpointField::PointerRead,
+                original.progress.route.pointer_read,
+                self.progress.route.pointer_read,
+            ),
+            (
+                EndpointField::Engine,
+                u64::from(original.engine),
+                u64::from(self.engine),
+            ),
+        ];
+        fields.into_iter().find_map(|(field, original, observed)| {
+            (original != observed).then_some(EndpointDifference {
+                field,
+                original,
+                observed,
+            })
+        })
+    }
+
+    #[inline(never)]
+    fn verify(
+        &self,
+        original: &Self,
+        member: usize,
+        ring: MloRing,
+        enabled: bool,
+    ) -> Result<(), Error> {
+        if !self.eligible(ring) {
+            return Err(Error::Busy);
+        }
+        if let Some(difference) = self.difference(original) {
+            return Err(Error::Changed {
+                member,
+                ring,
+                difference,
+            });
+        }
+        if self.enabled() != enabled {
+            return Err(Error::NotHeld);
+        }
+        Ok(())
     }
 }
 
@@ -167,13 +243,58 @@ pub struct Operation {
     pub control: MloEnable,
 }
 
+/// Original endpoint field that differs from its admitted value.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EndpointField {
+    /// Descriptor address low word.
+    BaseLow,
+    /// Descriptor high address and size word.
+    BaseSize,
+    /// MISC excluding separately checked enable and idle.
+    Misc,
+    /// Local DMA writeback address.
+    Writeback,
+    /// Ring ID and descriptor stride.
+    RingId,
+    /// Available and valid word counts.
+    Occupancy,
+    /// Peer doorbell route.
+    Doorbell,
+    /// Peer pointer-fetch route.
+    PointerRead,
+    /// MLO engine register.
+    Engine,
+}
+
+/// Exact original and observed values for a changed endpoint field.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EndpointDifference {
+    /// Changed field.
+    pub field: EndpointField,
+    /// Original admitted value.
+    pub original: u64,
+    /// Observed value.
+    pub observed: u64,
+}
+
 /// Admission validation or held-gate failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
     /// Invalid or foreign topology.
     Topology(peer::TopologyError),
     /// Original descriptor geometry, route or sampled engine state changed.
-    Changed,
+    Changed {
+        /// Original member in group order.
+        member: usize,
+        /// Original local ring.
+        ring: MloRing,
+        /// Exact first changed field.
+        difference: EndpointDifference,
+    },
+    /// A retained operation no longer names an original local ring.
+    PendingRing,
+    /// A sampled enabled endpoint has an unsupported control word.
+    Control,
     /// Queue occupancy or state machines do not permit the next operation.
     Busy,
     /// Unexpected enable state or missing previous readback.
@@ -249,6 +370,13 @@ impl Session {
         })
     }
 
+    /// Original retained endpoint inventory, for diagnosis without re-reading
+    /// or replacing any hardware owner.
+    #[must_use]
+    pub const fn original(&self) -> &[Sample; 2] {
+        &self.original
+    }
+
     /// The pre-OFF operation still awaiting independent readback.
     #[must_use = "retain the original operation until independent readback"]
     pub const fn pending(&self) -> Option<Operation> {
@@ -288,7 +416,7 @@ impl Session {
                 .rings(original.chip)
                 .iter()
                 .position(|&ring| ring == operation.control.ring())
-                .ok_or(Error::Changed)?;
+                .ok_or(Error::PendingRing)?;
             closed[operation.member] |= 1 << index;
         }
         for (member, sample) in current.iter().enumerate() {
@@ -305,16 +433,13 @@ impl Session {
                 .zip(sample.endpoints)
                 .enumerate()
             {
-                if !endpoint.eligible(ring) {
-                    return Err(Error::Busy);
-                }
-                if !endpoint.same_original(self.original[member].endpoints[index]) {
-                    return Err(Error::Changed);
-                }
                 let enabled = endpoint.geometry.configured() && closed[member] & (1 << index) == 0;
-                if endpoint.enabled() != enabled {
-                    return Err(Error::NotHeld);
-                }
+                endpoint.verify(
+                    &self.original[member].endpoints[index],
+                    member,
+                    ring,
+                    enabled,
+                )?;
             }
         }
         self.closed = closed;
@@ -325,7 +450,7 @@ impl Session {
                 let endpoint = sample.endpoints[index];
                 if endpoint.enabled() {
                     let control = MloEnable::new(ring, endpoint.geometry.misc, false)
-                        .ok_or(Error::Changed)?;
+                        .ok_or(Error::Control)?;
                     let operation = Operation {
                         member,
                         origin: self.origins[member],
@@ -388,15 +513,7 @@ impl Session {
             let rings = original.family.rings(original.chip);
             for (index, endpoint) in endpoints.iter().copied().enumerate() {
                 let index = index + start;
-                if !endpoint.eligible(rings[index]) {
-                    return Err(Error::Busy);
-                }
-                if !endpoint.same_original(original.endpoints[index]) {
-                    return Err(Error::Changed);
-                }
-                if endpoint.enabled() {
-                    return Err(Error::NotHeld);
-                }
+                endpoint.verify(&original.endpoints[index], member, rings[index], false)?;
             }
         }
         Ok(())

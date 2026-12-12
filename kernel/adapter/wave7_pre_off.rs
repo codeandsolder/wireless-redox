@@ -91,6 +91,39 @@ fn report_peer_sample(samples: &[Sample; 2]) {
     }
 }
 
+// Capture the original and observed endpoints from the same failed
+// verification, not a later hardware read that may hide the difference.
+#[inline(never)]
+fn verify_peer_host(
+    session: &Session,
+    family: PeerMlo,
+    current: &[admission::HostSample; 2],
+    off: Option<[Off; 2]>,
+) -> Result {
+    let checked = match off {
+        Some(off) => session.verify_host_after_off(off, current),
+        None => session.verify_host(current),
+    };
+    checked.map_err(|reason| {
+        pr_warn!("Wave7 peer host hold rejected: family={:?} reason={:#x?}\n", family, reason);
+        for (member, (original, observed)) in session.original().iter().zip(current).enumerate() {
+            let (start, endpoints): (usize, &[admission::Endpoint]) = match &observed.endpoints {
+                admission::HostEndpoints::Reo(rings) => (2, rings),
+                admission::HostEndpoints::Tqm(rings) => (0, rings),
+            };
+            for (index, endpoint) in endpoints.iter().enumerate() {
+                let index = index + start;
+                pr_warn!(
+                    "Wave7 peer host comparison: member={} family={:?} ring={:?} original={:#x?} observed={:#x?}\n",
+                    member, family, original.family.rings(original.chip)[index],
+                    original.endpoints[index], endpoint
+                );
+            }
+        }
+        EBUSY
+    })
+}
+
 #[inline(never)]
 fn report_cache_results(probe: &wireless_ath12k::reo::CacheProbe<Error>) {
     for member in 0..2 {
@@ -537,22 +570,18 @@ impl Owner {
         // and after each OFF and before subsequent powered local stops.
         let held = self.prefetch.as_ref().ok_or(EINVAL)?;
         verify_prefetch(held.origins(), pair.prefetch()?)?;
-        self.rx
-            .as_ref()
-            .ok_or(EINVAL)?
-            .verify_host(&pair.host(PeerMlo::RxDmaReo)?)
-            .map_err(|reason| {
-                pr_warn!("Wave7 pre-OFF RXDMA/REO host hold rejected: {:?}\n", reason);
-                EBUSY
-            })?;
-        self.tx
-            .as_ref()
-            .ok_or(EINVAL)?
-            .verify_host(&pair.host(PeerMlo::Tqm)?)
-            .map_err(|reason| {
-                pr_warn!("Wave7 pre-OFF TQM host hold rejected: {:?}\n", reason);
-                EBUSY
-            })
+        verify_peer_host(
+            self.rx.as_ref().ok_or(EINVAL)?,
+            PeerMlo::RxDmaReo,
+            &pair.host(PeerMlo::RxDmaReo)?,
+            None,
+        )?;
+        verify_peer_host(
+            self.tx.as_ref().ok_or(EINVAL)?,
+            PeerMlo::Tqm,
+            &pair.host(PeerMlo::Tqm)?,
+            None,
+        )
     }
 
     #[inline(never)]
@@ -767,16 +796,18 @@ impl Owner {
             .ok_or(EINVAL)?
             .verify_after_off(off, pair.prefetch()?)
             .map_err(|_| EBUSY)?;
-        self.rx
-            .as_ref()
-            .ok_or(EINVAL)?
-            .verify_host_after_off(off, &pair.host(PeerMlo::RxDmaReo)?)
-            .map_err(|_| EBUSY)?;
-        self.tx
-            .as_ref()
-            .ok_or(EINVAL)?
-            .verify_host_after_off(off, &pair.host(PeerMlo::Tqm)?)
-            .map_err(|_| EBUSY)?;
+        verify_peer_host(
+            self.rx.as_ref().ok_or(EINVAL)?,
+            PeerMlo::RxDmaReo,
+            &pair.host(PeerMlo::RxDmaReo)?,
+            Some(off),
+        )?;
+        verify_peer_host(
+            self.tx.as_ref().ok_or(EINVAL)?,
+            PeerMlo::Tqm,
+            &pair.host(PeerMlo::Tqm)?,
+            Some(off),
+        )?;
         Ok(off)
     }
 }
@@ -929,11 +960,12 @@ impl PoweredStops {
                     }
                 })?;
                 pr_info!(
-                    "Wave7 MXI sample: phase={} interface={:?} member={} matches={:?} sample={:#x?}\n",
+                    "Wave7 MXI sample: phase={} interface={:?} member={} matches={:?} fifo_within_word={:?} sample={:#x?}\n",
                     phase,
                     interface,
                     member,
                     sample.matches(),
+                    sample.fifo_balanced_words(),
                     sample
                 );
             }

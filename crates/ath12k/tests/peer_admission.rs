@@ -4,7 +4,9 @@ use wireless_ath12k::{
     ce_hw::Chip,
     dp_hw::peer::{
         TopologyError,
-        admission::{Error, HostEndpoints, HostSample, Sample, Session},
+        admission::{
+            EndpointDifference, EndpointField, Error, HostEndpoints, HostSample, Sample, Session,
+        },
     },
     qmi::diagnostic::PeerMlo,
     qmi_session::{Endpoint, Identity},
@@ -171,8 +173,20 @@ fn check_physical_family(family: PeerMlo) -> Result<(), String> {
         HostEndpoints::Reo(rings) => &mut rings[0],
         HostEndpoints::Tqm(rings) => &mut rings[0],
     };
+    let original = target.progress.route.pointer_read;
     target.progress.route.pointer_read += 4;
-    assert_eq!(session.verify_host(&changed), Err(Error::Changed));
+    assert_eq!(
+        session.verify_host(&changed),
+        Err(Error::Changed {
+            member: 0,
+            ring: family.rings(CHIPS[0])[if family == PeerMlo::RxDmaReo { 2 } else { 0 }],
+            difference: EndpointDifference {
+                field: EndpointField::PointerRead,
+                original,
+                observed: original + 4
+            },
+        })
+    );
     Ok(())
 }
 
@@ -210,7 +224,18 @@ fn no_further_write_after_reenable_busy_geometry_or_foreign_epoch() -> Result<()
     assert_eq!(session.next(&busy), Err(Error::Busy));
     let mut changed = current;
     changed[0].endpoints[2].geometry.base_lsb += 4;
-    assert_eq!(session.next(&changed), Err(Error::Changed));
+    assert_eq!(
+        session.next(&changed),
+        Err(Error::Changed {
+            member: 0,
+            ring: family.rings(CHIPS[0])[2],
+            difference: EndpointDifference {
+                field: EndpointField::BaseLow,
+                original: u64::from(current[0].endpoints[2].geometry.base_lsb),
+                observed: u64::from(changed[0].endpoints[2].geometry.base_lsb),
+            },
+        })
+    );
     let mut foreign = current;
     foreign[1].boot = BOOTS[0];
     assert_eq!(
@@ -310,5 +335,46 @@ fn fourth_native_powered_capture_rejects_unpaired_rx_dma_producers() -> Result<(
         Session::new(ORIGINS, samples),
         Err(Error::Topology(TopologyError::Unpaired))
     ));
+    Ok(())
+}
+
+#[test]
+fn held_reo_reports_engine_change_without_confusing_idle_or_enable() -> Result<(), String> {
+    let family = PeerMlo::RxDmaReo;
+    let initial = samples(family, 0)?;
+    let held = samples(family, 1)?;
+    let mut session = Session::new(ORIGINS, initial).map_err(|e| format!("{e:?}"))?;
+    let mut current = initial;
+    while let Some(op) = session.next(&current).map_err(|e| format!("{e:?}"))? {
+        let index = family
+            .rings(CHIPS[op.member])
+            .iter()
+            .position(|&ring| ring == op.control.ring())
+            .ok_or("ring")?;
+        current[op.member].endpoints[index] = held[op.member].endpoints[index];
+    }
+    let mut changed = host(family, 2)?;
+    let HostEndpoints::Reo(rings) = &mut changed[0].endpoints else {
+        return Err("wrong endpoint family".into());
+    };
+    rings[0].geometry.misc ^= 0x80;
+    assert_eq!(session.verify_host(&changed), Ok(()));
+    let HostEndpoints::Reo(rings) = &mut changed[0].endpoints else {
+        return Err("wrong endpoint family".into());
+    };
+    let original = rings[0].engine;
+    rings[0].engine ^= 0x8000;
+    assert_eq!(
+        session.verify_host(&changed),
+        Err(Error::Changed {
+            member: 0,
+            ring: family.rings(CHIPS[0])[2],
+            difference: EndpointDifference {
+                field: EndpointField::Engine,
+                original: u64::from(original),
+                observed: u64::from(original ^ 0x8000)
+            },
+        })
+    );
     Ok(())
 }
