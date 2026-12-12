@@ -1926,3 +1926,48 @@ retained FIT one-shot environment; complete readback matched.
 Physical receipt admissions/wave7-mxi-physical-trial-20261212/
 armed.sha256, lease.pVsYgXql. Await operator full cold transition.
 No additional writes to radio registers in the parked epoch.
+
+#### MXI physical trial: exact failure localized
+
+Fresh boot c9396758-dc65-45b5-b358-3bc46211bb31, original
+kernel note, all three remoteprocs initially offline. Both
+radios reached native runtime. Exact c4fc9f33 module loaded,
+note 7e31cfeaee5f5b614ec29cabfae6e3f963a7c3834714f0292d15710b0a4575a9.
+DMAC and PMAC paired writes both acknowledged and independently
+read back (0x21 -> 0x20, 0xc00 -> 0x1c00). At uptime 76.647491
+the RXDMA/REO host-hold verification returned Changed; at
+76.678516 WSIB returned Access { phase: Baseline, error: EBUSY }.
+There was no WSIB write intent, no WLAN OFF, no aggregate idle
+trial. This is the driver's held REO endpoint equality check,
+NOT firmware refusal of a WSIB write. The failure path first
+checks eligibility, then same_original, then enable. Changed
+therefore means a currently eligible endpoint differed from
+the original snapshot after masking MISC bits 6/7. Exact member,
+endpoint and field are not yet logged. Do not remove the check
+or presume a harmless change. Compare original and current
+descriptor base/size/writeback, MISC, ring ID, occupancy, peer
+routes and MLO engine control; identify the actual difference
+before deciding how the admission invariant should be expressed.
+Both exact generated UMAC headers define MLO SM_STATE3 mask
+0x180 and MISC SM_STATE1/2 mask 0x3f00, which eligibility already
+requires zero. MLO bit15 is FETCH_SAME_POINTER_ERR_INT_REG_CLR;
+its actual physical change has not been demonstrated.
+
+All 24 MXI observations before hold, after cache restore, after
+DMAC and after PMAC had state 0x211 and watchdog zero. FIFO
+comparison results (UMXI, DMXI, PMXI):
+before hold: PD1 F,F,T; PD2 F,T,T;
+after cache restore: PD1 T,F,T; PD2 F,F,T;
+after DMAC: PD1 T,T,T; PD2 F,F,T;
+after PMAC: PD1 T,T,F; PD2 T,F,T.
+The four FIFO reads are separated by QMI exchanges; a mismatch
+does not establish persistent occupancy. All compared fields
+were accessible. No proof of aggregate DMA retirement.
+
+Receipt admissions/wave7-mxi-physical-trial-20261212/terminal.sha256,
+armed and terminal manifests verified, start.rc=1. Both radio
+processors and common remoteproc remain running; wired management
+accessible; temporary lease released, persistent 404 hold retained.
+No second insertion, keep parked. Next work: audit the exact
+held REO endpoint comparison and record original/current words
+for the rejected endpoint without relaxing genuine invariants.
