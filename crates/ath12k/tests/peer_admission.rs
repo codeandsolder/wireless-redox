@@ -378,3 +378,268 @@ fn held_reo_reports_engine_change_without_confusing_idle_or_enable() -> Result<(
     );
     Ok(())
 }
+
+// Old physical captures contain engine/geometry but not timer/status.
+// These tests intentionally synthesize those additional fields; they
+// exercise the proposed sequence rather than claim physical fetch-stop.
+use wireless_ath12k::{
+    dp_hw::peer::admission::fetch::{
+        Error as FetchError, FetchControl, FetchSession, Prefetch, Step,
+    },
+    qmi::diagnostic::{ConsumerPrefetch, ReadResult},
+};
+
+fn synthetic_prefetch(samples: &[Sample; 2]) -> Prefetch {
+    samples.each_ref().map(|sample| {
+        let rings = sample.family.rings(sample.chip);
+        core::array::from_fn(|index| {
+            rings[index].consumer_prefetch().map(|_| ConsumerPrefetch {
+                timer: ReadResult::Word(if sample.endpoints[index].geometry.configured() {
+                    3
+                } else {
+                    0
+                }),
+                status: ReadResult::Word(0),
+            })
+        })
+    })
+}
+
+fn step_location(step: Step, family: PeerMlo) -> Result<(usize, usize), String> {
+    let (member, ring) = match step {
+        Step::Fetch(op) => (op.member(), op.ring()),
+        Step::Enable(op) => (op.member, op.control.ring()),
+    };
+    let index = family
+        .rings(CHIPS[member])
+        .iter()
+        .position(|&candidate| candidate == ring)
+        .ok_or("foreign ring")?;
+    Ok((member, index))
+}
+
+fn apply_fetch_step(
+    current: &mut [Sample; 2],
+    prefetch: &mut Prefetch,
+    step: Step,
+) -> Result<(), String> {
+    let (member, index) = step_location(step, current[0].family)?;
+    match step {
+        Step::Fetch(op) => match op.kind() {
+            FetchControl::Timer => {
+                prefetch[member][index]
+                    .as_mut()
+                    .ok_or("not a consumer")?
+                    .timer = ReadResult::Word(op.word())
+            }
+            FetchControl::Interval => current[member].endpoints[index].engine = op.word(),
+        },
+        Step::Enable(op) => current[member].endpoints[index].geometry.misc = op.control.word(),
+    }
+    Ok(())
+}
+
+#[test]
+fn vendor_fetch_closure_clears_both_ends_before_source_first_enable() -> Result<(), String> {
+    for family in [PeerMlo::RxDmaReo, PeerMlo::Tqm] {
+        let initial = samples(family, 0)?;
+        let mut current = initial;
+        let mut prefetch = synthetic_prefetch(&initial);
+        let mut session =
+            FetchSession::new(ORIGINS, initial, &prefetch).map_err(|e| format!("{e:?}"))?;
+        let expected = [
+            (Some(FetchControl::Timer), 0, 2),
+            (Some(FetchControl::Timer), 1, 3),
+            (Some(FetchControl::Interval), 0, 0),
+            (Some(FetchControl::Interval), 1, 1),
+            (Some(FetchControl::Interval), 0, 2),
+            (Some(FetchControl::Interval), 1, 3),
+            (None, 0, 0),
+            (None, 1, 1),
+            (None, 0, 2),
+            (None, 1, 3),
+        ];
+        for (kind, member, index) in expected {
+            let step = session
+                .next(&current, &prefetch)
+                .map_err(|e| format!("{e:?}"))?
+                .ok_or("missing step")?;
+            assert_eq!(step_location(step, family)?, (member, index));
+            match step {
+                Step::Fetch(op) => {
+                    assert_eq!(Some(op.kind()), kind);
+                    assert_eq!(op.origin(), ORIGINS[member]);
+                    assert_eq!(
+                        op.word(),
+                        if op.kind() == FetchControl::Timer {
+                            0
+                        } else {
+                            0x000a_0405
+                        }
+                    );
+                    assert!(op.register().is_some());
+                }
+                Step::Enable(op) => {
+                    assert_eq!(kind, None);
+                    assert_eq!(op.control.word(), 3);
+                    assert_eq!(op.origin, ORIGINS[member]);
+                }
+            }
+            // No readback means no new step. Original pending operation remains.
+            assert!(session.next(&current, &prefetch).is_err());
+            assert_eq!(session.pending(), Some(step));
+            assert!(!session.complete());
+            apply_fetch_step(&mut current, &mut prefetch, step)?;
+        }
+        assert_eq!(session.next(&current, &prefetch), Ok(None));
+        assert!(session.complete());
+        assert_eq!(session.original(), &initial);
+        assert_eq!(session.original_timers()[0][2], Some(3));
+        // Reobserve the exact host endpoint layout using independently
+        // captured enable-only geometry and the expected interval change.
+        let mut independent = host(family, 2)?;
+        for (member, sample) in independent.iter_mut().enumerate() {
+            let (start, endpoints): (
+                usize,
+                &mut [wireless_ath12k::dp_hw::peer::admission::Endpoint],
+            ) = match &mut sample.endpoints {
+                HostEndpoints::Reo(rings) => (2, rings),
+                HostEndpoints::Tqm(rings) => (0, rings),
+            };
+            for (index, endpoint) in endpoints.iter_mut().enumerate() {
+                endpoint.engine = current[member].endpoints[start + index].engine;
+            }
+        }
+        assert_eq!(session.verify_host(&independent, &prefetch), Ok(()));
+        // The timer is independently held, not just inferred from enable.
+        prefetch[0][2].as_mut().ok_or("timer")?.timer = ReadResult::Word(3);
+        assert_eq!(
+            session.verify_host(&independent, &prefetch),
+            Err(FetchError::TimerChanged {
+                member: 0,
+                ring: family.rings(CHIPS[0])[2],
+                expected: 0,
+                observed: 3,
+            })
+        );
+        prefetch[0][2].as_mut().ok_or("timer")?.timer = ReadResult::Word(0);
+        let target = match &mut independent[0].endpoints {
+            HostEndpoints::Reo(rings) => &mut rings[0],
+            HostEndpoints::Tqm(rings) => &mut rings[2],
+        };
+        target.engine |= 0x10;
+        assert!(matches!(
+            session.verify_host(&independent, &prefetch),
+            Err(FetchError::Admission(Error::Changed {
+                difference: EndpointDifference {
+                    field: EndpointField::Engine,
+                    ..
+                },
+                ..
+            }))
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn fetch_closure_rejects_unavailable_or_nonempty_prefetch_and_early_foreign_changes()
+-> Result<(), String> {
+    let family = PeerMlo::RxDmaReo;
+    let initial = samples(family, 0)?;
+    let mut prefetch = synthetic_prefetch(&initial);
+    let mut bad = prefetch;
+    bad[0][2].as_mut().ok_or("timer")?.status = ReadResult::Unavailable(0xdead_c0de);
+    assert!(matches!(
+        FetchSession::new(ORIGINS, initial, &bad),
+        Err(FetchError::Prefetch { member: 0, .. })
+    ));
+    bad = prefetch;
+    bad[0][2].as_mut().ok_or("timer")?.status = ReadResult::Word(0x0001_0000);
+    assert!(matches!(
+        FetchSession::new(ORIGINS, initial, &bad),
+        Err(FetchError::Prefetched {
+            member: 0,
+            count: 1,
+            ..
+        })
+    ));
+    let mut session =
+        FetchSession::new(ORIGINS, initial, &prefetch).map_err(|e| format!("{e:?}"))?;
+    let mut current = initial;
+    let first = session
+        .next(&current, &prefetch)
+        .map_err(|e| format!("{e:?}"))?
+        .ok_or("first timer")?;
+    apply_fetch_step(&mut current, &mut prefetch, first)?;
+    let mut changed = current;
+    changed[1].endpoints[1].engine ^= 0x8000;
+    assert!(matches!(
+        session.next(&changed, &prefetch),
+        Err(FetchError::Admission(Error::Changed { member: 1, .. }))
+    ));
+    assert_eq!(session.pending(), Some(first));
+    changed = current;
+    changed[1].boot = BOOTS[0];
+    assert!(matches!(
+        session.next(&changed, &prefetch),
+        Err(FetchError::Admission(Error::Topology(
+            TopologyError::Foreign
+        )))
+    ));
+    let second = session
+        .next(&current, &prefetch)
+        .map_err(|e| format!("{e:?}"))?
+        .ok_or("second timer")?;
+    apply_fetch_step(&mut current, &mut prefetch, second)?;
+    // Reopened earlier timer blocks the next interval operation.
+    prefetch[0][2].as_mut().ok_or("timer")?.timer = ReadResult::Word(3);
+    assert!(matches!(
+        session.next(&current, &prefetch),
+        Err(FetchError::TimerChanged {
+            member: 0,
+            expected: 0,
+            observed: 3,
+            ..
+        })
+    ));
+    assert_eq!(session.pending(), Some(second));
+    Ok(())
+}
+
+#[test]
+fn fetch_closure_skips_already_held_controls_and_never_touches_dormant_rings() -> Result<(), String>
+{
+    let family = PeerMlo::Tqm;
+    let mut initial = samples(family, 0)?;
+    for sample in &mut initial {
+        for endpoint in &mut sample.endpoints {
+            if endpoint.geometry.configured() {
+                endpoint.engine &= !0x70;
+            }
+        }
+    }
+    let mut current = initial;
+    let mut prefetch = synthetic_prefetch(&initial);
+    for (member, sample) in initial.iter().enumerate() {
+        for (index, endpoint) in sample.endpoints.iter().enumerate() {
+            if let Some(value) = &mut prefetch[member][index] {
+                // A dormant control may be nonzero but does not name a ring.
+                value.timer = ReadResult::Word(if endpoint.geometry.configured() { 0 } else { 3 });
+            }
+        }
+    }
+    let mut session =
+        FetchSession::new(ORIGINS, initial, &prefetch).map_err(|e| format!("{e:?}"))?;
+    for _ in 0..4 {
+        let step = session
+            .next(&current, &prefetch)
+            .map_err(|e| format!("{e:?}"))?
+            .ok_or("missing enable")?;
+        assert!(matches!(step, Step::Enable(_)));
+        apply_fetch_step(&mut current, &mut prefetch, step)?;
+    }
+    assert_eq!(session.next(&current, &prefetch), Ok(None));
+    assert!(session.complete());
+    Ok(())
+}
