@@ -1445,3 +1445,25 @@ Module source 69dd59f0, SHA256 a2e3e09a41471b8bffc276e02649511cff032f9ca5a8bd2e3
 Exclusive temporary lease mRUt29rJ; persistent #404 hold remains.
 Await operator full cold power transition, then admit exactly one
 RAM module insertion using the existing remote-powered.sh harness.
+
+#### WBE1.4 CE shutdown callback registration
+
+Static registration now corroborates the earlier archived WBE1.3
+runtime callback evidence. PD1 b031e4ac..b031e4c4 reads
+b0541a74 and, when equal to 9, passes b053b8d4 to
+b031f4e8. PD2 d0341138..d0341150 reads d05ae30c and,
+under the same condition, passes d05a7e14 to d034217c.
+The initializers store b031e590/d034121c at table +8
+(b031f4f8..b031f4fc / d034218c..d0342190), precisely
+the slots b053b8dc/d05a7e1c used by platform_deinit.
+Initialization callsites include b0279630/d029a97c,
+themselves guarded by the same value 9, and the mode
+dispatch b01d64d0/d01f19b0. Each cleanup implementation
+walks twelve CE handles, offset 0x18 through 0x7a8,
+stride 0xb0, calls b000fbbc/d000feb0 and zeros the slot.
+No new live callback readback; exact guard semantics and
+other potential runtime overrides remain unverified.
+
+The QMI OFF path and unchecked CE halt result were already
+documented in wave7-dma-fence.md. This closes the missing
+static registration link, not the physical DMA fence.
