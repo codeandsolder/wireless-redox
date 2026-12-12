@@ -2420,3 +2420,38 @@ all 19 pinned ABI hashes unchanged, 2,475 audited stack frames
 b1be699172cb6bd6d5a2497608057f20a2c659b3b1e32cc88eab19a17b986cdb.
 Temporary module artifacts removed. Expanded 67-sample HIF replay
 also passes 6/6 tests.
+
+### Physical WFDMA FIFO and complete ring qualification (2026-12-12)
+
+The retirement/HIF trial sampled 57 transport states, including 40 held
+samples, and recorded 11,431 RX records (1,427 paired NAPI polls).
+A separate active-uplink MCU-only pause trial sampled 32 states and
+24,200 RX records (1,843 paired polls), with no capture errors.
+All 89 samples had FIFO enable 0x1f. The latter trial observed
+FIFO_STATUS 0x80000004 with GLO_CFG 0x5030b875 (global TX/RX busy
+both clear), and independently observed the FIFO aggregate busy flag
+0x80000000 with and without global busy. Thus GLO_CFG alone cannot
+establish transport drain. All three native TX rings had their
+2048/256/128 descriptor counts, with CIDX == DIDX at sampled points.
+The eight additional documented TX ring bases were zero.
+
+The host predicate now checks the global engine busy bits, the
+qualified FIFO status and enable fields, and all five native ring
+geometries. TX ring emptiness means CIDX == DIDX, unlike RX's
+(CIDX + 1) modulo count == DIDX. Both samples must agree, and
+additional TX owners or programmed unused RX rings are rejected.
+Actual PSE queues and occupied source pages remain independently
+checked. The 58 new physical replay samples include 40 held,
+14 pressure and 4 resumed/active observations. Older fixtures lacking
+the new fields supply independent synthetic idle fields explicitly.
+This is a global transport-drain observation, not a per-WCID fence.
+
+Raw evidence (Asus, under /home/jan/analysis/mt7925-station-fence-20261210):
+- retire-hif-wfdma-20261212/ring.bin:
+  538cea47275c02c9102866b05c557fcae17fbe2878709379e489954bcbf58996
+- retire-hif-wfdma-20261212/pause-1.txt:
+  4673375d5efd57b913e1bed182127e9d1102cf8c058af89e033a3aa0c18cb955
+- mcu-wfdma-20261212/ring.bin:
+  78d062c4aae9f4fad79cc0d963fc796d84c2bb044609a0ed344a89eac239d9ea
+- mcu-wfdma-20261212/pause-1.txt:
+  6a67bc99d774febfb81859f107779ca43cde8b2a18e9c7b70d46ae0dc18d1266

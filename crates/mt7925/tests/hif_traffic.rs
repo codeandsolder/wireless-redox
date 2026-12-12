@@ -13,6 +13,20 @@ const HIF1: u32 = 0x7c02_7044;
 const IRQ: u32 = 0x7c02_4200;
 const ENABLE: u32 = 0x7c02_4204;
 const RINGS: u32 = 0x7c02_4500;
+const GLOBAL: u32 = 0x7c02_4208;
+const FIFO: u32 = 0x7c02_4138;
+const FIFO_ENABLE: u32 = 0x7c02_413c;
+const TX_BASES: [u32; 3] = [0x7c02_4300, 0x7c02_43f0, 0x7c02_4400];
+const UNUSED_TX_BASES: [u32; 8] = [
+    0x7c02_4310,
+    0x7c02_4320,
+    0x7c02_4330,
+    0x7c02_4380,
+    0x7c02_4390,
+    0x7c02_43a0,
+    0x7c02_43b0,
+    0x7c02_43e0,
+];
 const PSE_EMPTY0: u32 = 0x820c_80b0;
 const PSE_EMPTY1: u32 = 0x820c_80bc;
 const PSE_PAGES: u32 = 0x820c_8150;
@@ -55,6 +69,25 @@ impl Capture {
             PSE_EMPTY0 => return Ok(0x9fff_ffff),
             PSE_EMPTY1 => return Ok(0xffff_9fbf),
             PSE_PAGES..=0x820c_8180 if address.is_multiple_of(4) => return Ok(0),
+            // Older fixtures also lack TX ring and physical FIFO
+            // observations. Supply a separate empty transport for them.
+            GLOBAL => return Ok(0x5030_b875),
+            FIFO => return Ok(0),
+            FIFO_ENABLE => return Ok(0x1f),
+            _ if UNUSED_TX_BASES.contains(&address) => return Ok(0),
+            _ if let Some((index, base)) = TX_BASES
+                .iter()
+                .copied()
+                .enumerate()
+                .find(|&(_, base)| (base..=base + 12).contains(&address)) =>
+            {
+                return Ok(match address - base {
+                    0 => 0x1000 * (index as u32 + 1),
+                    4 => [2048, 256, 128][index],
+                    8 | 12 => 0,
+                    _ => return Err(address),
+                });
+            }
             TX => 0,
             HIF0 => 1,
             HIF1 => 2,
@@ -127,6 +160,15 @@ fn each_independent_busy_source_prevents_idle() -> Result<(), String> {
         (TX, capture.words[0] | (1 << 19)),
         (HIF0, capture.words[1] | 1),
         (HIF1, capture.words[2] | 1),
+        (GLOBAL, 0x5030_b877),
+        (GLOBAL, 0x5030_b87d),
+        (FIFO, 1),
+        (FIFO, 2),
+        (FIFO, 4),
+        (FIFO, 1 << 31),
+        (TX_BASES[0] + 8, 1),
+        (TX_BASES[1] + 8, 1),
+        (TX_BASES[2] + 8, 1),
         (IRQ, 4),
         // A full ring has coincident indices, not empty.
         (RINGS + 12, capture.words[7]),
@@ -179,6 +221,16 @@ fn missing_geometry_and_recovery_cannot_look_idle() -> Result<(), String> {
         (IRQ, u32::MAX, GateObservation::Unavailable),
         (ENABLE, u32::MAX, GateObservation::Unavailable),
         (RINGS + 12, u32::MAX, GateObservation::Unavailable),
+        (GLOBAL, u32::MAX, GateObservation::Unavailable),
+        (FIFO, u32::MAX, GateObservation::Unavailable),
+        (FIFO_ENABLE, u32::MAX, GateObservation::Unavailable),
+        (FIFO_ENABLE, 3, GateObservation::LayoutMismatch),
+        (TX_BASES[0], 0, GateObservation::LayoutMismatch),
+        (TX_BASES[1] + 4, 128, GateObservation::LayoutMismatch),
+        (TX_BASES[2] + 12, 128, GateObservation::LayoutMismatch),
+        (TX_BASES[2] + 8, u32::MAX, GateObservation::Unavailable),
+        (UNUSED_TX_BASES[0], 0x1000, GateObservation::LayoutMismatch),
+        (UNUSED_TX_BASES[7], u32::MAX, GateObservation::Unavailable),
         (0x0221_bf78, 0, GateObservation::LayoutMismatch),
         (0x0223_009c, 1, GateObservation::Recovery),
         (0x0223_00c8, 1 << 31, GateObservation::Recovery),
@@ -240,6 +292,7 @@ fn empty_cursors_must_remain_stable_even_across_wrap() -> Result<(), String> {
 struct PseCapture {
     transport: Capture,
     pse: [u32; 15],
+    wfdma: Option<[u32; 23]>,
 }
 
 impl PseCapture {
@@ -257,6 +310,16 @@ impl PseCapture {
         for word in pse.iter_mut().chain(words.iter_mut()) {
             *word = u32::from_str_radix(fields.next()?, 16).ok()?;
         }
+        let wfdma = if let Some(first) = fields.next() {
+            let mut words = [0; 23];
+            words[0] = u32::from_str_radix(first, 16).ok()?;
+            for word in &mut words[1..] {
+                *word = u32::from_str_radix(fields.next()?, 16).ok()?;
+            }
+            Some(words)
+        } else {
+            None
+        };
         fields.next().is_none().then_some(Self {
             transport: Capture {
                 scenario,
@@ -265,10 +328,33 @@ impl PseCapture {
                 words,
             },
             pse,
+            wfdma,
         })
     }
 
     fn read(&self, address: u32) -> Result<u32, u32> {
+        if let Some(words) = self.wfdma {
+            let index = match address {
+                GLOBAL => Some(0),
+                FIFO => Some(1),
+                FIFO_ENABLE => Some(2),
+                _ => TX_BASES
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .find(|&(_, base)| (base..=base + 12).contains(&address))
+                    .map(|(index, base)| 3 + index * 4 + ((address - base) / 4) as usize)
+                    .or_else(|| {
+                        UNUSED_TX_BASES
+                            .iter()
+                            .position(|&a| a == address)
+                            .map(|i| 15 + i)
+                    }),
+            };
+            if let Some(index) = index {
+                return words.get(index).copied().ok_or(address);
+            }
+        }
         let index = match address {
             PSE_EMPTY0 => 0,
             PSE_EMPTY1 => 1,
@@ -424,6 +510,105 @@ fn every_named_pse_queue_and_page_owner_vetoes_idle() -> Result<(), String> {
                 idle.read(a)
             }),
             Ok(GateObservation::Unavailable)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn physical_wfdma_engines_and_fifos() -> Result<(), String> {
+    let layout = PcieGateLayout::qualify(Digests::WYSE).ok_or("firmware layout")?;
+    let rows = include_str!("fixtures/hif-wfdma-wyse.txt")
+        .lines()
+        .filter(|line| !line.starts_with('#'));
+    let idle = rows
+        .clone()
+        .filter_map(PseCapture::parse)
+        .find(|capture| capture.transport.expected == GateObservation::Confirmed)
+        .ok_or("physical idle capture")?;
+    let mut held = 0;
+    let mut pressure = 0;
+    let mut active = 0;
+    let mut fifo_without_global = 0;
+    for line in rows {
+        let capture = PseCapture::parse(line).ok_or("invalid WFDMA capture")?;
+        assert!(capture.wfdma.is_some());
+        assert_eq!(
+            layout.observe_transport_idle(|address| capture.read(address)),
+            Ok(capture.transport.expected),
+            "{line}"
+        );
+        match capture.transport.phase {
+            "HIF_HELD" => held += 1,
+            "PRESSURE" => pressure += 1,
+            "RESUMED" => {
+                active += 1;
+                // Independently preserve the physical FIFO/engine fields,
+                // holding the rest of the real suspend sample constant.
+                assert_eq!(
+                    layout.observe_transport_idle(|address| match address {
+                        GLOBAL | FIFO | FIFO_ENABLE => capture.read(address),
+                        _ => idle.read(address),
+                    }),
+                    Ok(GateObservation::Pending)
+                );
+                if capture.read(GLOBAL).map_err(|a| format!("{a:x}"))? & 0xa == 0
+                    && capture.read(FIFO).map_err(|a| format!("{a:x}"))? & 4 != 0
+                {
+                    fifo_without_global += 1;
+                }
+            }
+            phase => return Err(format!("unexpected phase {phase}")),
+        }
+    }
+    assert_eq!(
+        (held, pressure, active, fifo_without_global),
+        (40, 14, 4, 1)
+    );
+    Ok(())
+}
+
+#[test]
+fn tx_ring_empty_cursors_use_transmit_semantics_and_stable_epoch() -> Result<(), String> {
+    let layout = PcieGateLayout::qualify(Digests::WYSE).ok_or("firmware layout")?;
+    let capture = held().ok_or("idle capture")?;
+    for (base, count) in TX_BASES.into_iter().zip([2048, 256, 128]) {
+        assert_eq!(
+            layout.observe_transport_idle(|address| {
+                if address == base + 8 || address == base + 12 {
+                    Ok(count - 1)
+                } else {
+                    capture.read(address)
+                }
+            }),
+            Ok(GateObservation::Confirmed)
+        );
+        let mut cpu_reads = 0;
+        let mut dma_reads = 0;
+        assert_eq!(
+            layout.observe_transport_idle(|address| {
+                if address == base + 8 {
+                    cpu_reads += 1;
+                    Ok(if cpu_reads == 1 { count - 1 } else { 0 })
+                } else if address == base + 12 {
+                    dma_reads += 1;
+                    Ok(if dma_reads == 1 { count - 1 } else { 0 })
+                } else {
+                    capture.read(address)
+                }
+            }),
+            Ok(GateObservation::Pending)
+        );
+        // Unlike RX, a DMA index one beyond CPU is not empty.
+        assert_eq!(
+            layout.observe_transport_idle(|address| {
+                if address == base + 12 {
+                    Ok(1)
+                } else {
+                    capture.read(address)
+                }
+            }),
+            Ok(GateObservation::Pending)
         );
     }
     Ok(())

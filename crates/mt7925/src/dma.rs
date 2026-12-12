@@ -30,7 +30,7 @@ const REINIT: Address = Address::Physical(0x5400_0120);
 const PCIE_MASK: Address = Address::Bar(0x1_0188);
 
 const DMA_ENABLE: u32 = (1 << 0) | (1 << 2);
-const DMA_BUSY: u32 = (1 << 1) | (1 << 3);
+pub(crate) const DMA_BUSY: u32 = (1 << 1) | (1 << 3);
 const CONFIG: u32 = (3 << 4)
     | (1 << 6)
     | (1 << 11)
