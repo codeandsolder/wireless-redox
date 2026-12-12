@@ -2047,3 +2047,40 @@ c9396758-dc65-45b5-b358-3bc46211bb31. Exact stock environment
 and armed readback matched. Physical receipt:
 admissions/wave7-peer-difference-physical-trial-20261212/armed.sha256;
 lease.dqvGC8P6. Await operator full cold power transition.
+
+#### Peer fetch model and retained fresh boot
+
+2026-12-12 20:04 CET: fresh peer-difference trial boot
+7ee073fc-7211-4575-ab0b-f1f1b7b83578 verified, exact retained
+kernel note, preflight marker present, all three remoteprocs
+offline, bootipq and bootfail=0. Initial receipt saved.
+The combined module transfer and harness invocation was
+rejected before execution by the tool. No physical result
+or additional cold transition. Preserve this ready boot.
+
+Reanalysis of committed physical fixture files
+wave7-rxmlo-admission.txt and wave7-tqmmlo-admission.txt:
+all configured phase-zero endpoints have engine 0xa0415,
+enabled and fetch interval 1. RXDMA/REO fixture contains
+6 configured disabled phase-one and 2 phase-two observations;
+TQM fixture contains 8 configured disabled phase-one and 4
+phase-two observations. All 20 disabled observations retain
+engine 0xa0415 and interval 1. These counts include both
+firmware and independent host observations. Clearing enable
+does not clear fetch configuration. This does not by itself
+establish continuing bus requests.
+
+Source 4ff47a81 implements shared MloRing engine and
+consumer-only prefetch timer/status address mapping, exact
+MloEngineWord field decoding (interval 0x70, state3 0x180),
+and MloFetchSample/ConsumerPrefetch read-only inventory.
+The model preserves refusals and unavailable words and
+distinguishes timer mode, prefetch count and internal tail.
+Configured captured 0xa0415 would become 0xa0405 under
+the vendor interval-clear operation. This is a proposed
+value, not a hardware write. Existing endpoint admission
+uses the shared engine address. No new runtime writes.
+26 targeted QMI/peer-admission tests passed. Host checks
+under admissions/wave7-peer-fetch-model-20261212; strict
+Clippy job job_2711e41a94d5. The previously qualified
+4f3bcde8 module remains the pending physical candidate.
