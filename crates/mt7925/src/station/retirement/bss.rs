@@ -235,7 +235,7 @@ fn pm_timer<E>(
 }
 
 impl Layout {
-    /// Observe the known BSS-local PM timer owners after PM_DISABLE.
+    /// Observe the known BSS-local PM timer owners after `PM_DISABLE`.
     ///
     /// The caller retains the original BSS and its acknowledged disable.
     /// Two complete recovery-bracketed observations require every known
