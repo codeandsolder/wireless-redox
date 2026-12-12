@@ -1574,7 +1574,7 @@ an unidentified fixed firmware register. PD1 b006db14..b006db74
 and PD2 d00744d4..d0074534 allocate 0x178 bytes and store the pointer
 at b05160b8/d057f360 (the stage-one context +0xa8). A second 0x40
 allocation occupies context+0xac. The initialization is called from
-b0061214/d006730c . The stage-one +0x16c
+b0061218/d006730c. The stage-one +0x16c
 write is near the end of the original 0x178-byte shadow allocation.
 Other PMAC helpers also update this object. No raw DSP memory writes
 are part of the native diagnostic; the isolated PMAC bit experiment
