@@ -74,9 +74,9 @@ fn shared_beacon_selection_and_dump_scale_linearly() -> TestResult {
         };
         accesses.set(0);
         let visits = Cell::new(0);
-        let hold = checked(cache.select(selector, 11, |view| {
+        let (hold, ()) = checked(cache.select(selector, 11, |view| {
             visits.set(visits.get() + 1);
-            view.hidden_beacon.is_some() && view.beacon.is_some()
+            (view.hidden_beacon.is_some() && view.beacon.is_some()).then_some(())
         }))?;
         assert_eq!(Some(hold.id()), winner);
         // An indexed implementation may inspect fewer candidates and cache

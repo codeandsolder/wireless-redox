@@ -223,8 +223,8 @@ impl Target {
         if link.lifetime != lifetime {
             return false;
         }
-        let to_logical = receiver == self.local.bytes() || (group && receiver == [255; 6]);
-        let to_actual = receiver == link.local.bytes() || (group && receiver == [255; 6]);
+        let to_logical = receiver == self.local.bytes() || (group && receiver[0] & 1 != 0);
+        let to_actual = receiver == link.local.bytes() || (group && receiver[0] & 1 != 0);
         (to_logical && transmitter == self.peer.bytes() && bssid == self.peer.bytes())
             || (to_actual && transmitter == link.peer.bytes() && bssid == link.peer.bytes())
     }

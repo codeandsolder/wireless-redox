@@ -2,11 +2,15 @@
 //! Host interface suspend/resume handshake, separate from DMA and bus ownership.
 
 use crate::{
+    board_policy::Digests,
+    firmware,
     mcu::{Command, Operation},
     session::Epoch,
     tlv,
     transport::{self, EventFailure, Link, Publication, SessionTransport},
 };
+
+mod traffic;
 
 /// Unsolicited host-interface result event.
 pub const EVENT: u8 = 3;
@@ -157,6 +161,169 @@ impl Basic {
     }
 }
 
+/// Live `PCIe` HIF gate layout for the exact downloaded Wyse images.
+///
+/// This is a hardware-state observation, not a receive publication fence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PcieGateLayout(&'static [u32; 12]);
+
+/// Observed hardware and firmware HIF transition state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GateObservation {
+    /// The requested gate or transport-idle condition is observed.
+    Confirmed,
+    /// The transition is incomplete, changing, or MAC registers are asleep.
+    Pending,
+    /// The live HIF or SER dispatch is unqualified.
+    LayoutMismatch,
+    /// Firmware recovery invalidates this original runtime transition.
+    Recovery,
+    /// A register access returned the unavailable sentinel.
+    Unavailable,
+}
+
+const HIF_HANDLER: [u32; 2] = [7, 0xe003_08c4];
+const PSE_GATE: u32 = 0x1b00;
+const ARB_DISABLE: u32 = (1 << 8) | (1 << 9);
+const ARB_RESET_REQUEST: u32 = 1 << 2;
+const GATE_REGISTERS: [u32; 12] = [
+    0x0221_bf74,
+    0x0221_bf78,
+    firmware::RECOVERY_REGISTERS[0],
+    firmware::RECOVERY_REGISTERS[1],
+    firmware::RECOVERY_REGISTERS[2],
+    firmware::RECOVERY_REGISTERS[3],
+    0x820c_80b4,
+    0x820e_3000,
+    0x820e_3014,
+    0x820f_3000,
+    0x820f_3014,
+    0x0223_01a4,
+];
+
+fn classify_identity(words: [u32; 6]) -> Option<GateObservation> {
+    let [
+        command,
+        handler,
+        ser_command,
+        ser_handler,
+        ser_state,
+        ser_progress,
+    ] = words;
+    if words.contains(&u32::MAX) {
+        return Some(GateObservation::Unavailable);
+    }
+    if let Some(fault) =
+        firmware::classify_recovery([ser_command, ser_handler, ser_state, ser_progress])
+    {
+        return Some(match fault {
+            firmware::RecoveryFault::LayoutMismatch => GateObservation::LayoutMismatch,
+            firmware::RecoveryFault::Unavailable => GateObservation::Unavailable,
+            firmware::RecoveryFault::Active => GateObservation::Recovery,
+        });
+    }
+    ([command, handler] != HIF_HANDLER).then_some(GateObservation::LayoutMismatch)
+}
+
+#[derive(Clone, Copy)]
+struct GateSample([u32; GATE_REGISTERS.len()]);
+
+impl GateSample {
+    fn observe(self, suspended: bool) -> GateObservation {
+        let [
+            command,
+            handler,
+            ser_command,
+            ser_handler,
+            ser_state,
+            ser_progress,
+            pse,
+            arb0,
+            reset0,
+            arb1,
+            reset1,
+            flag,
+        ] = self.0;
+        if self.0.contains(&u32::MAX) {
+            return GateObservation::Unavailable;
+        }
+        if let Some(fault) = classify_identity([
+            command,
+            handler,
+            ser_command,
+            ser_handler,
+            ser_state,
+            ser_progress,
+        ]) {
+            return fault;
+        }
+        let expected_pse = if suspended { PSE_GATE } else { 0 };
+        let expected_arb = if suspended { ARB_DISABLE } else { 0 };
+        if pse & PSE_GATE != expected_pse
+            || flag.to_le_bytes()[2] != u8::from(suspended)
+            // Zero ARB base reads were observed before firmware woke the
+            // MACs. They must not be interpreted as a resumed gate.
+            || [arb0, arb1].into_iter().any(|arb| arb == 0 || arb & ARB_DISABLE != expected_arb)
+            || (reset0 | reset1) & ARB_RESET_REQUEST != 0
+        {
+            return GateObservation::Pending;
+        }
+        GateObservation::Confirmed
+    }
+}
+
+impl PcieGateLayout {
+    /// Select the known layout from the actual uncompressed image digests.
+    #[must_use = "do not observe an unqualified HIF layout"]
+    pub fn qualify(digests: Digests) -> Option<Self> {
+        (digests == Digests::WYSE).then_some(Self(&GATE_REGISTERS))
+    }
+
+    /// Check the live HIF handler, PSE gate and both MAC arbitration
+    /// gates on either side of the firmware HIF flag. The `PCIe` handler
+    /// gates PSE bits 8, 9, 11 and 12 and per-band ARB bits 8/9.
+    /// The original firmware must not be in system-error recovery. The
+    /// flag at 0x022301a6 changes after result publication.
+    /// The ARB reset request bit must be clear. A zero ARB base
+    /// read may mean an inaccessible MAC, not successful resume.
+    /// The caller retains exclusive HIF command ownership.
+    ///
+    /// This observes a hardware transition, not exclusion of all old
+    /// WCID/BSS producers or their downstream event publication.
+    ///
+    /// # Errors
+    /// A checked physical register read failed.
+    pub fn observe<E>(
+        self,
+        suspended: bool,
+        mut read: impl FnMut(u32) -> Result<u32, E>,
+    ) -> Result<GateObservation, E> {
+        let mut before = [0; GATE_REGISTERS.len()];
+        let mut after = [0; GATE_REGISTERS.len()];
+        for (slot, address) in before.iter_mut().zip(self.0.iter().copied()) {
+            *slot = read(address)?;
+        }
+        for (slot, address) in after.iter_mut().zip(self.0.iter().copied()).rev() {
+            *slot = read(address)?;
+        }
+        let observations = [
+            GateSample(before).observe(suspended),
+            GateSample(after).observe(suspended),
+        ];
+        for result in [
+            GateObservation::Unavailable,
+            GateObservation::LayoutMismatch,
+            GateObservation::Recovery,
+            GateObservation::Pending,
+        ] {
+            if observations.contains(&result) {
+                return Ok(result);
+            }
+        }
+        Ok(GateObservation::Confirmed)
+    }
+}
+
 /// Last confirmed firmware HIF state, independent of DMA or PCI ownership.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum State {
@@ -210,7 +377,9 @@ impl Owner {
 
     /// Execute a HIF transition while exclusively owning the command path.
     /// The platform must close ordinary submissions and fence old HIF
-    /// events before entry. HIF idle is not a host DMA or token fence.
+    /// events before sequence reuse. The qualified firmware echoes the
+    /// command sequence even though the result is marked unsolicited.
+    /// HIF idle is not a host DMA or token fence.
     ///
     /// # Errors
     /// Invalid state or epoch, failed publication or unqualified event.
@@ -233,11 +402,11 @@ impl Owner {
         {
             return Err(Failure::Admission(Error::State));
         }
-        let result = transport.send_and_wait_event(
+        let result = transport.send_and_wait_unified_mcu_event(
             COMMAND,
             &request(self.interface, suspend),
             EVENT,
-            |event| decode(event.payload)?.confirm(self.interface, suspend),
+            |event| decode(event.event().payload)?.confirm(self.interface, suspend),
         );
         match result {
             Ok(()) => {

@@ -140,9 +140,12 @@ where
         Ok(())
     }
 
-    fn pass(&self, now: u64) -> dispatch::Result<DeadlinePass> {
+    fn pass(&self) -> dispatch::Result<(u64, DeadlinePass)> {
         self.core.terminal(self.id, |frontend, _| {
-            Ok(self.owner(frontend)?.deadline_pass(now))
+            // Sample inside Core: a concurrent RF operation may have
+            // advanced the monotonic authority while we waited for it.
+            let now = Clock::now().ms;
+            Ok((now, self.owner(frontend)?.deadline_pass(now)))
         })?
     }
 }
@@ -191,9 +194,8 @@ where
 
         // Capture absolute expiry from the time of the pass, not after
         // arbitrary callback delay. Clock wrapping is handled by MLME.
-        let now = Clock::now().ms;
-        let next = match this.pass(now) {
-            Ok(pass) => {
+        let next = match this.pass() {
+            Ok((now, pass)) => {
                 if pass.effects {
                     this.effects.kick();
                 }
