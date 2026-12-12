@@ -124,3 +124,20 @@ directly to IEEE link IDs or interpreting raw quota as duration.
 Sources: [CNM event dispatch](https://app.notion.com/p/42af74be902081de8f71c5b07a70e414),
 [MCU timing correction](https://app.notion.com/p/42af74be9020815daaa7d94c453ab117),
 [diagnostic recovery](https://app.notion.com/p/42af74be902081748c50d8fba83a9896).
+
+## Standalone hminfo wire and text qualification
+
+The original hminfo codec and actual captures are recovered from
+`integration/mt7925-ser-cnm-20261211` at 72a6af5cf1fc206456c584bbcd611fcf8ab81054.
+The offline decoder and fixed request encoder compile against published
+main without importing the unpublished mailbox or station lifetime.
+`Probe::decode_response` joins the externally supplied request sequence,
+exact captured RX envelope, and complete selector-specific text format;
+a matching envelope alone cannot qualify unrelated diagnostic text.
+No diagnostic publisher is introduced. The eventual native exchange must
+use the shared checked transport and original ingress boundary from #360,
+not reconstruct authority from a wire sequence or this offline decoder.
+Original stock idle, stock associated, native idle and native BSS-retirement
+responses remain in the corresponding captured fixture directories.
+Neither snapshot shape nor an idle result establishes physical exclusion,
+actual RF residency, or active hybrid-MLO policy.
