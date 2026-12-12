@@ -24,7 +24,7 @@ struct Hardware {
 }
 
 impl Hardware {
-    fn new() -> Self {
+    const fn new() -> Self {
         Self {
             members: [
                 Sample {
