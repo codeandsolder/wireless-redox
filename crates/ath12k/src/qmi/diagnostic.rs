@@ -139,6 +139,7 @@ pub const PMAC_RECOVERY_PREDICATES: [RegisterPredicate; 4] = [
 ];
 
 /// Stage-ten common DMAC predicates, followed by the PMAC0 alternative.
+///
 /// The vendor can latch independent successes over repeated polls.
 /// This sample evaluates each word once, not the complete recovery stage.
 pub const STAGE_TEN_PREDICATES: [RegisterPredicate; 4] = [
