@@ -2179,3 +2179,38 @@ issues. 51972dec factors the exact wire assertion into a helper
 and preserves the same byte comparisons. All ten peer-admission
 tests passed again. Final strict lint job job_b14cce999275.
 No physical invocation was performed in this turn.
+
+#### Final live-member admission verification
+
+Integrated source 275a00ef and test-only 51972dec host
+qualification is complete, including strict all-target
+Clippy; sealed host-results.sha256 verified. Re-review
+identified two concrete temporal gaps: a whole paired QMI
+sample spans many transactions before the selected register
+write, and independent host readback does not see the local
+RXDMA producers after the first member's WLAN OFF.
+
+Source 32c055af retains each proposed fetch control's exact
+before-word and verifies it immediately before publication.
+The existing MloEnable similarly retains its original MISC
+word, excluding only the separate read-only idle indication.
+No write if the target has changed; no rebase on a changed
+word. This is a narrowed check-to-write interval, not an
+atomic hardware compare-and-swap. Exact expected full-word
+readback and previous pair checks remain required.
+
+Before each still-running member's own OFF, verify its full
+original firmware-side RXDMA/REO and TQM inventories and
+consumer fetch controls. This uses only that member's
+original live command lane, not the already OFF peer. It
+creates no new operation and shares original comparison
+logic with paired verification. Initial and final rejection
+logs preserve consumer timer/status and endpoint inventory.
+
+66 focused tests passed for 32c055af, including immediate
+prepublication target matches, already-disabled and restore
+MISC semantics, post-closure reopening of a QCN RXDMA
+interval or enable bit, nonempty prefetch, incomplete closure,
+and foreign member. Host qualification job job_b4f9909c474e;
+ARM64 qualification job job_79593b5193b0, admission directory
+wave7-peer-final-live-20261212. No physical change yet.
