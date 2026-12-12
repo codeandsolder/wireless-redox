@@ -2167,3 +2167,15 @@ admissions/wave7-peer-fetch-transport-20261212.
 The earlier qualified peer-difference candidate remains unexecuted.
 No additional power cycle, deployment or diagnostic launch
 performed in this checkpoint.
+
+ARM64 exact integrated source 275a00ef qualified as development
+module. ABI/closure and all 3480 stack-frame checks passed;
+maximum 2048 bytes, wireless_ath12k.o max 1952. Module SHA256
+b3ab2335e7ec9a061147d94160738dbe252d94f95fbe561e3179f35ba6ed7c96;
+note SHA256 6a858bc69de92e061411382fd036bdfc544db7ffa42e99bd0281f7879b0e48e6.
+Both checksums verified. Helper and module build worktrees removed.
+The first integrated Clippy run flagged three test-only style
+issues. 51972dec factors the exact wire assertion into a helper
+and preserves the same byte comparisons. All ten peer-admission
+tests passed again. Final strict lint job job_b14cce999275.
+No physical invocation was performed in this turn.
