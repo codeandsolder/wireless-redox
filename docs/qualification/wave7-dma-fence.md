@@ -3387,3 +3387,54 @@ preconditions and firmware cache/idle sequencing; do not infer a
 hardware fence or blindly alter cache control bits. Do not propagate
 this extra diagnostic allocation to the normal production retirement
 path before physical evidence and its explicit release contract.
+
+### 2026-12-12 — all host completion rings held, firmware general-gate experiment
+
+Physical source 7e7dea15, fresh diagnostic boot eedc4b29, module
+009e52ce..., loaded note 61ce5f4c...: the addressed cache flush and
+unblock succeeded on both members with new coherent queue addresses
+0x458f9000/0x44a48000, both block words restored. All 22 original
+destination rings passed stop and revalidation. 1057 paired polls,
+2 s, aggregate idle NotIndicated; the raw sequencer/status words
+are identical to the preceding source-only trial. Evidence
+admissions/wave7-destination-idle-physical-trial-20261211-1754/
+terminal.sha256; physical documentation 0fa27bf8. This excludes
+enabled host completion rings as the sole missing prerequisite.
+
+Exact WBE1.4 PD2 dispatcher jump table d0494fa0 (little-endian
+10 entries in PT_LOAD#4 at file offset 0x497fa0), stages 7/8
+d0167fbc/d016801c pass argument zero to d0081e20/d0086854.
+The former reads 0xa34000 and clears mask 0x1d while preserving
+every other bit; the latter clears REO 0xa38000 bit zero.
+PD1 pre-reset dispatcher b014d11c table b0434068 uses the
+corresponding stage targets b014d244/b014d2a0 and helpers
+b007a7e8/b007f03c, at firmware mapped addresses
+0xe5a34000/0xe5a38000. Both exact generated UMAC headers
+agree on the field meanings: WBM buffer-list producer,
+link-list producer and consumer, release function; REO
+global enable. This is not a cache reset or override of
+idle response signals. Earlier stock WBM general-disable
+0x7d->0x60 alone timed out, before the successful addressed
+cache and full native completion-stop sequence. Earlier
+REO peer-enable clears were not a clear of REO global enable.
+
+The diagnostic-only candidate 7ad3568a reproduces these two
+firmware masks on the original physical pair after successful
+cache restoration, OFF, CE/TCL/RX, peer admission, parser,
+and all 18 host ring holds/member. It snapshots both exact
+general-enable words, requires WBM 0x7d and REO bit0 enabled,
+applies both WBM clears before either REO clear, preserves all
+other bits, verifies the full pair before and after every
+write and permanently faults the cursor on uncertainty. The
+ordinary idle baseline retains the exact WBM word (0x7d or
+0x60), and the native trial rechecks both full general words
+before and after every request step. No general-enable restore
+reopens a producer, no repeated uncertain writes, no release
+authority. The only reversible write is the ordinary idle request.
+The firmware itself performs additional recovery stages and
+does not establish terminal fabric isolation via this sequence;
+the diagnostic is a controlled hypothesis, not a production
+fence. Production branch unchanged.
+
+74 hosted tests pass (general_stop 4, host_source_stop 6,
+idle_trial 18, reo 17, reo_wire 11, wbm_observation 18).
