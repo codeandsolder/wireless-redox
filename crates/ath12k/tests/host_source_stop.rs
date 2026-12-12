@@ -228,8 +228,17 @@ fn peer_recheck_rejects_geometry_cursor_and_enable_changes() -> Result<(), Strin
 
 // REO1..4, WBM TX0..3, WBM RX5, REO exception, REO status.
 const DEST_MISC: [u32; 11] = [
-    0x00a3_8510, 0x00a3_8588, 0x00a3_8600, 0x00a3_8678, 0x00a3_4e18, 0x00a3_4e90, 0x00a3_4f08, 0x00a3_4f80, 0x00a3_5070,
-    0x00a3_88d0, 0x00a3_8ab0,
+    0x00a3_8510,
+    0x00a3_8588,
+    0x00a3_8600,
+    0x00a3_8678,
+    0x00a3_4e18,
+    0x00a3_4e90,
+    0x00a3_4f08,
+    0x00a3_4f80,
+    0x00a3_5070,
+    0x00a3_88d0,
+    0x00a3_8ab0,
 ];
 
 fn destinations(chip: Chip) -> Result<(dp_hw::HostDestinationStop, Model), String> {

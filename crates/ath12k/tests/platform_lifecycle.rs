@@ -747,7 +747,7 @@ mod bound {
         assert!(progress.request_diagnostic());
         progress
             .diagnostic_admission()
-            .ok_or("missing receipt".into())
+            .ok_or_else(|| "missing receipt".into())
     }
 
     #[test]

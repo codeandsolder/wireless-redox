@@ -337,6 +337,13 @@ fn prefix_publication_and_terminal_owner_retirement() -> Result<(), String> {
     );
     assert_eq!(report.descriptors, 0);
     assert_eq!(pool.live(), 3);
+    verify_terminal_retirement(&mut pool, &drops)
+}
+
+fn verify_terminal_retirement<'a>(
+    pool: &mut Pool<Page<'a>, Vec<Slot<Page<'a>>>>,
+    drops: &RefCell<Vec<u32>>,
+) -> Result<(), String> {
     let wrong = fenced(OTHER)?;
     assert_eq!(
         pool.drain(wrong.quiesced().ok_or("proof")?, drop),
