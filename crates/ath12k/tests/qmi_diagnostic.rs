@@ -351,7 +351,7 @@ fn paired_pmac_gate_skips_held_member_and_rejects_lost_readback() {
         let result = PreResetPair::hold(
             PreResetGate::PmacBit12,
             |reg| {
-                assert_eq!(reg.offset(), 0xaa12b8);
+                assert_eq!(reg.offset(), 0x00aa_12b8);
                 Ok::<_, ()>(words.get())
             },
             |member, command| {
