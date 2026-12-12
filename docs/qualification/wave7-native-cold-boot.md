@@ -1144,3 +1144,30 @@ admissions/wave7-destination-idle-physical-trial-20261211-1754/armed.sha256;
 module admission wave7-destination-idle-20261211-1752.
 Await operator full cold transition, then verify fresh original RAM
 boot with three offline remoteprocs before one insertion.
+
+### 2026-12-12 14:50 CET — paired destination stop succeeds; aggregate idle unchanged
+
+Operator confirmed cold transition. Fresh boot eedc4b29-3cec-4f84-a65e-061d13371338,
+original kernel note 8d4ccdbc..., panic=0, sysfs ro, three offline remoteprocs,
+wired bridge intact. Exact module 009e52ce... and loaded note 61ce5f4c...
+verified. Both radios reached complete runtime readiness. Addressed REO
+flushes #1 at DMA addresses 0x458f9000 and 0x44a48000 succeeded (execution
+1/0 us, detail 0); both unblock #2 succeeded (detail 2), both original
+block words 0 restored and revalidated. Platform-owned descriptors work
+with a new allocation geometry.
+
+Both original eleven-ring destination inventories passed preflight,
+disable, and held-state checks; paired host destination rings stopped.
+1057 paired idle polls in 2 s, NotIndicated, no access or restore
+failure. Signals 0x14, nonempty=0, WBM status 0x174fff, sequence 0;
+common sequencer state 0 -> 0x11, interface 0x30000 -> 0x63000f ->
+0x3000f, error 0. Request 0x7de -> 0x7df -> 0x7de and WBM general
+0x7d unchanged. REO idle=0, states IPQ [0x40000000,0], QCN [0,0x10];
+TQM control=0, sources=0xfefef3ff, sequence=0x71d1e1a1. These match
+the preceding trial, despite now holding all 18 original common host
+rings on each member. Do not repeat this experiment or treat local
+disable as aggregate idle. Investigate internal REO/TQM/WBM sequencers
+and firmware-owned/free-buffer inventory instead. No terminal DMA
+fence. Retained parked epoch, wired management and persistent #404 hold.
+Evidence: admissions/wave7-destination-idle-physical-trial-20261211-1754/
+terminal.sha256 (all entries verified); resumed lease BIifftw9.
