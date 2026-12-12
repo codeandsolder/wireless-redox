@@ -122,9 +122,14 @@ impl htc::Protocol for Protocol {
             | Event::Control(_)
             | Event::Service { .. }
             | Event::RawHtt(_)
-            // Optional reports do not establish an owned runtime occurrence.
+            // Raw observations do not establish an owned runtime
+            // occurrence. Discovery has no consumer for them; release
+            // the original packet without faulting or acknowledging a
+            // transaction which was never published.
             | Event::Ppdu { .. }
             | Event::MloOffset { .. }
+            | Event::ClockSnapshot { .. }
+            | Event::PeerLinkObservation { .. }
             | Event::UlOfdmaRejected { .. }
             | Event::Regulatory { .. }
             | Event::CalibrationVersion { .. }
@@ -139,7 +144,6 @@ impl htc::Protocol for Protocol {
             | Event::Key { .. }
             | Event::ManagementTx { .. }
             | Event::Twt { .. }
-            | Event::PeerLinkObservation { .. }
             | Event::UlOfdma { .. }
             | Event::BeaconStatus { .. }
             | Event::Vdev { .. }
@@ -148,8 +152,7 @@ impl htc::Protocol for Protocol {
             | Event::SawfDynamic { .. }
             | Event::LinkQueryReport { .. }
             | Event::ApRemovalCountdown { .. }
-            | Event::BroadcastTtlm { .. }
-            | Event::ClockSnapshot { .. } => {
+            | Event::BroadcastTtlm { .. } => {
                 pr_err!("Wave7 unowned runtime event: {:?} {:?}\n", boot, event);
                 self.0.halt();
             }
