@@ -3438,3 +3438,62 @@ fence. Production branch unchanged.
 
 74 hosted tests pass (general_stop 4, host_source_stop 6,
 idle_trial 18, reo 17, reo_wire 11, wbm_observation 18).
+
+
+### 2026-12-12 — PDEV suspend before HIF closure
+
+The dormant doorbell correction (688173b1) physically passed all
+20 peer operations and cache restoration. DMAC stage zero held on
+both members. PMAC bit12 initially held on both, then the original
+PD1 register changed from 0x1c00 to 0xc00 before the WSIB baseline.
+The terminal receipt is
+`admissions/wave7-dormant-doorbell-physical-trial-20261212/terminal.sha256`.
+Do not retry or hide the lost gate.
+
+The exact WSI interrupt handler b006a594/d0070c3c tests bit1 of
+0xb68350/0xb68354, increments the firmware counter at gp+0xb50/0xb68,
+and calls b0076f80/d007e0ec, followed by the HWMLO recovery functions
+that clear PMAC bit12 and restore registered endpoint doorbells.
+The handler emits a 24-byte diagnostic record (type/subtype encoding
+at b006a63c..b006a664/d0070ce8..d0070d10), containing original status
+and counter at record offsets 8/12. Its transport to the host has
+not been established; a zero sampled raw interrupt register cannot
+exclude a completed recovery.
+
+The exact deployed PDEV1 WMI suspend path b0277454..b02774c8 /
+d0298688..d02986fc records option1 in the firmware PDEV/WAL context,
+calls b01022bc/d011d4c4 with reason1 and request1, then passes
+suspend=true and disable-interrupt=true to the HTC suspension
+function b0320b60/d03437f4. This is different from the earlier
+QMI WLAN OFF and direct gate manipulations. The HTC function
+conditionally emits control message 6 through b03203dc/d0343070
+when its transport pending conditions allow. The four-byte message
+has no transaction ID. An ACK alone does not establish that the WAL
+work, WSI interrupt handler, or device fabric is quiescent.
+
+Source fcd87a46 implements WMI 0x11001, TLV 0x73, PDEV1,
+option1, with exact original boot/endpoint admission and CE
+publication. Both preparations precede publication; both ACKs must
+arrive on original HTC control receive routes. The ordinary group
+gate remains closed: only the terminal transaction receives, with
+ordinary service payloads discarded. Shared producer closure and
+join precede this step, then the original close/mask/join and
+powered diagnostics proceed. NACK, timeout, wakeup, duplicate or
+premature ACK, and fault consume the diagnostic; no DMA ownership
+is released or restart authorized. No new firmware execution
+mechanism or register writes were added by this experiment.
+
+185 focused tests passed (including 126 CE owner and 24 lifecycle
+tests); the first strict lint failed only on a documentation
+paragraph, corrected in 1d95ed31. The exact runtime candidate is
+fcd87a46. The final lint and ARM64 build were interrupted by a
+concurrent sccache generation update and resumed using the managed
+launcher. Qualification paths:
+`admissions/pdev-suspend-transport-20261212`,
+`admissions/wave7-paired-pdev-suspend-20261212`.
+The original receipt harness is preserved; the new copy recognizes
+live suspend preparation failure as a terminal diagnostic result.
+The next physical trial must distinguish ACK receipt, original
+WLFW accessibility, peer/gate stability, and the actual aggregate
+idle outcome. Keep the existing parked boot until the new candidate
+is admitted and the one-shot cold boot is armed.
