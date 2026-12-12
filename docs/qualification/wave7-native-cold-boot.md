@@ -2130,3 +2130,40 @@ Read-only wrapper smoke returned kernel 6.18.64 and
 boot 7ee073fc-7211-4575-ab0b-f1f1b7b83578. Temporary physical
 lease expired; persistent issue 404 hold remains. No further
 cold transition requested.
+
+#### Integration of fetch-stop sequence into original Wave7 owner
+
+Source 275a00ef replaces the enable-only peer admission owner
+in the kernel Wave7 adapter with FetchSession. Each original
+firmware sample is followed by consumer timer/status observations
+on the same original command lane, with existing powered epoch
+checks. A single proposed timer/interval operation is encoded as
+the standard four-byte WLFW diagnostic write, restricted to the
+typed FetchWrite produced by the retained session; firmware boot
+owner validates chip layout and original service identity before
+reserving the request. The original source-first enable changes
+retain their existing transport. Every next step requires a new
+paired sample and exact prior-control readback. The original
+inventory is not replaced. No new direct host register writes.
+
+The independent host readback now includes consumer timer/status
+under the same paired powered locks and fixed-window checks as
+the original endpoint geometry. It accesses only qualified UMAC
+consumer addresses (REO and TQM), never RXDMA via host. Prior
+and post-OFF hold verification use the same original FetchSession.
+Logs record exact issued fetch control and failed peer inventory
+or timer samples. Runtime behavior has not been physically tested.
+
+Prior portable model strict Clippy and sealed host receipt pass.
+139 targeted regression tests passed for integrated source
+275a00ef (includes firmware_boot and wlfw). Exact wire addresses
+and four-byte payloads tested for both real fixture topologies;
+foreign chip/service rejected before lane reservation, original
+phase guard retained. Host prefetch observation tests include
+exact addresses and unavailable read rejection. Fixture timer
+and count values are synthetic, unlike original geometry.
+Host strict lint and ARM64 qualification launched in
+admissions/wave7-peer-fetch-transport-20261212.
+The earlier qualified peer-difference candidate remains unexecuted.
+No additional power cycle, deployment or diagnostic launch
+performed in this checkpoint.
