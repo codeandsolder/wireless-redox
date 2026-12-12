@@ -480,6 +480,7 @@ fn key_operations_and_owner_checks() -> TestResult {
         interface: target.interface,
         index: 1,
         peer: Some(PEER),
+        link: None,
         cipher: Some(0x000f_ac04),
         sequence: Some(&[1, 2, 3, 4, 5, 6]),
     };
@@ -532,7 +533,7 @@ fn bss_owner_expiry_and_exact_association() -> TestResult {
         link: None,
         links: None,
     };
-    let hold = checked(cache.select(selection, 3, |_| true))?;
+    let (hold, ()) = checked(cache.select(selection, 3, |_| Some(())))?;
     assert_eq!(hold.id(), visible.id);
     let view = cache.view(hold.id(), 3).ok_or("record")?;
     assert!(view.has_probe && view.beacon.is_some() && view.held);
@@ -742,7 +743,7 @@ fn station_and_endpoint_reservations() -> TestResult {
     let mut slots = [bss::Slot::empty()];
     let mut cache = checked(bss::Cache::new(target.id().wiphy(), &mut slots))?;
     checked(cache.inform(advertisement(PEER, b"test", false)?, meta(0, -5000)))?;
-    let hold = checked(cache.select(request.bss, 0, |_| true))?;
+    let (hold, ()) = checked(cache.select(request.bss, 0, |_| Some(())))?;
     let (binding, _effect) = checked(owners::connect(
         &registry,
         ctx.socket,
@@ -1209,7 +1210,7 @@ fn split_sae_dispatch_socket_and_bss_binding() -> TestResult {
         advertisement([2, 0, 0, 0, 0, 3], b"test", false)?,
         meta(0, -5000),
     ))?;
-    let hold = checked(cache.select(req.bss, 0, |_| true))?;
+    let (hold, ()) = checked(cache.select(req.bss, 0, |_| Some(())))?;
     let wrong = checked(cache.hold(other.id, 0))?;
     let selected = owners::Selected {
         bss: &hold,
@@ -1284,6 +1285,116 @@ fn split_sae_dispatch_socket_and_bss_binding() -> TestResult {
     close_and_rebind_split(&registry, target, &req, &selected)?;
     checked(cache.release(hold))?;
     checked(cache.release(wrong))?;
+    Ok(())
+}
+
+fn station_deauth_message(local: bool, ies: &[u8]) -> TestResult<Vec<u8>> {
+    message(u::NL80211_CMD_DEAUTHENTICATE, |a| {
+        index(a)?;
+        a.push(u::NL80211_ATTR_MAC, &PEER)?;
+        a.u16(u::NL80211_ATTR_REASON_CODE, 7)?;
+        a.push(u::NL80211_ATTR_IE, ies)?;
+        if local {
+            a.flag(u::NL80211_ATTR_LOCAL_STATE_CHANGE)?;
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn explicit_disconnect_preserves_original_owner_and_drain() -> TestResult {
+    use wireless_mac80211::mlme::{self, Work, policy::Algorithm, wire::DisconnectKind};
+    let mut authority = authority()?;
+    let mut registry = authority.registry();
+    let target = setup(&mut registry, Role::Station)?;
+    let frontend = Frontend::new(target.id().wiphy());
+    let ctx = context();
+    let auth = station_auth_message(4, Some(&[1, 0, 0, 0, 7]), false)?;
+    let req = station_request(ctx, &auth, &registry, &frontend)?;
+    let mut slots = [bss::Slot::empty()];
+    let mut cache = checked(bss::Cache::new(target.id().wiphy(), &mut slots))?;
+    checked(cache.inform(advertisement(PEER, b"test", false)?, meta(0, -5000)))?;
+    let (hold, ()) = checked(cache.select(req.bss, 0, |_| Some(())))?;
+    let selected = owners::Selected {
+        bss: &hold,
+        topology: station_topology()?,
+        peer: NS,
+        authentication: mlme::AuthOwner::External(Algorithm::SAE),
+    };
+    for local in [false, true] {
+        let mut native = native_station(target)?;
+        let (binding, exchange) = start_split(&registry, &mut native, &req, &selected)?;
+        let tx = split_dispatch_tx(&registry, &mut native, &binding, &req, &selected, 2)?;
+        let ies = [221, 4, 1, 2, 3, 4];
+        let msg = station_deauth_message(local, &ies)?;
+        let Operation::Deauthenticate(request) =
+            checked(prepare(ctx, &msg, 0, &registry, &frontend))?.operation
+        else {
+            return Err("deauthenticate".into());
+        };
+        assert_eq!(request.ies, ies);
+        let kind = DisconnectKind::Deauthentication;
+        let foreign = Socket {
+            incarnation: NonZeroU64::new(2).ok_or("socket")?,
+            ..ctx.socket
+        };
+        assert_eq!(
+            owners::disconnect(&registry, foreign, &mut native, &binding, request, kind, 3),
+            Err(Error::PERMISSION)
+        );
+        let wrong_peer = station::Disconnect {
+            peer: Some(MAC),
+            ..request
+        };
+        assert_eq!(
+            owners::disconnect(
+                &registry,
+                ctx.socket,
+                &mut native,
+                &binding,
+                wrong_peer,
+                kind,
+                3
+            ),
+            Err(Error::NO_LINK)
+        );
+        let Work::Drain(ticket, retirement) = checked(owners::disconnect(
+            &registry,
+            ctx.socket,
+            &mut native,
+            &binding,
+            request,
+            kind,
+            3,
+        ))?
+        .work
+        else {
+            return Err("drain".into());
+        };
+        assert_eq!(retirement.cause, mlme::Cause::Local(kind, 7));
+        assert_eq!(retirement.transmit, !local);
+        assert!(native.split_tx_arm(exchange, tx).is_err());
+        assert_eq!(
+            checked(owners::disconnect(
+                &registry,
+                ctx.socket,
+                &mut native,
+                &binding,
+                request,
+                kind,
+                4
+            ))?,
+            mlme::Effect::NONE
+        );
+        assert_eq!(checked(native.retirement(ticket))?, retirement);
+        assert_eq!(native.current(), Some(binding.id()));
+        assert_eq!(
+            checked(native.drained(ticket, 5))?.notice,
+            Some(mlme::Notice::Disconnected(binding.id(), retirement))
+        );
+        assert_eq!(native.current(), None);
+    }
+    checked(cache.release(hold))?;
     Ok(())
 }
 
@@ -1481,6 +1592,78 @@ fn runtime_rejects_foreign_bss_and_algorithm_without_consuming_request() -> Test
     Ok(())
 }
 
+#[test]
+fn whole_device_retirement_releases_exact_connection_cache_without_restart() -> TestResult {
+    use wireless_cfg80211::runtime::connection::{Authentication, Connection, Selection};
+    use wireless_mac80211::mlme::{AuthOwner, Effect, Work, policy::Algorithm};
+    let mut authority = authority()?;
+    let mut registry = authority.registry();
+    let target = setup(&mut registry, Role::Station)?;
+    let frontend = Frontend::new(target.id().wiphy());
+    let mut slots = [bss::Slot::empty()];
+    let mut cache = checked(bss::Cache::new(target.id().wiphy(), &mut slots))?;
+    let good = checked(cache.inform(advertisement(PEER, b"test", false)?, meta(0, -5000)))?;
+    let mut buffer = Some(station_auth_message(4, Some(&[1, 0, 0, 0, 7]), false)?);
+    let ptr = buffer.as_ref().ok_or("buffer")?.as_ptr();
+    let mut request = Some(retained_request(
+        context(),
+        &mut buffer,
+        &registry,
+        &frontend,
+    )?);
+    let mut index = [0; INDEX_LEN];
+    let mut decode = connection_decode(&frontend, target, &mut index);
+    let mut selected = Selection {
+        bss: Some(checked(cache.hold(good.id, 0))?),
+        topology: station_topology()?,
+        peer: NS,
+        authentication: Authentication {
+            algorithm: 4,
+            owner: AuthOwner::External(Algorithm::SAE),
+        },
+    };
+    let mut native = native_station(target)?;
+    let (connection, effect) = checked(Connection::begin(
+        &registry,
+        &cache,
+        &mut native,
+        &mut request,
+        &mut selected,
+        &mut decode,
+        0,
+    ))?;
+    assert!(matches!(effect.work, Work::Prepare(_)));
+    let mut slot = Some(connection);
+    assert_eq!(
+        Connection::release_after_device(&mut slot, &registry, &mut cache).err(),
+        Some(Error::BUSY)
+    );
+    assert!(slot.is_some());
+    checked(registry.close_wiphy(target.id().wiphy()))?;
+    checked(registry.close_interface(target.id()))?;
+    let mut foreign_slots: [bss::Slot<Vec<u8>>; 1] = [bss::Slot::empty()];
+    let mut foreign = checked(bss::Cache::new(target.id().wiphy(), &mut foreign_slots))?;
+    assert_eq!(
+        Connection::release_after_device(&mut slot, &registry, &mut foreign).err(),
+        Some(Error::STALE)
+    );
+    assert!(slot.is_some());
+    assert!(cache.expire(100_000, None).is_none());
+    let released = checked(Connection::release_after_device(
+        &mut slot, &registry, &mut cache,
+    ))?;
+    assert!(slot.is_none());
+    assert_eq!(released.effect, Effect::NONE);
+    let original = released.primary.into_buffer();
+    assert_eq!(original.as_ptr(), ptr);
+    assert!(cache.expire(100_000, None).is_some());
+    assert_eq!(
+        Connection::release_after_device(&mut slot, &registry, &mut cache).err(),
+        Some(Error::STALE)
+    );
+    Ok(())
+}
+
 fn authentication_bytes(
     connection: &wireless_cfg80211::runtime::connection::Connection<Vec<u8>>,
     native: &wireless_mac80211::mlme::Station,
@@ -1625,6 +1808,7 @@ fn owned_split_confirm(
 fn protected_association_message() -> TestResult<Vec<u8>> {
     message(u::NL80211_CMD_ASSOCIATE, |a| {
         index(a)?;
+        a.u32(u::NL80211_ATTR_USE_MFP, 1)?;
         a.push(u::NL80211_ATTR_MAC, &PEER)?;
         a.push(u::NL80211_ATTR_SSID, b"test")?;
         a.u32(u::NL80211_ATTR_WIPHY_FREQ, 2412)?;
@@ -1647,9 +1831,12 @@ fn protected_association_message() -> TestResult<Vec<u8>> {
 )]
 fn runtime_retains_split_retry_and_actual_association_until_native_drain() -> TestResult {
     use wireless_cfg80211::runtime::connection::{
-        Authentication, Connection, DriverCompletion, Selection,
+        Authentication, Connection, DriverCompletion, ManagementProtection, Selection,
     };
-    use wireless_mac80211::mlme::{AuthOwner, Work, policy::Algorithm};
+    use wireless_mac80211::{
+        mlme::{AuthOwner, Work, policy::Algorithm},
+        pmf::Peer,
+    };
     let mut authority = authority()?;
     let mut registry = authority.registry();
     let target = setup(&mut registry, Role::Station)?;
@@ -1723,29 +1910,97 @@ fn runtime_retains_split_retry_and_actual_association_until_native_drain() -> Te
         &mut decode,
         8,
     ))?;
-    assert!(matches!(effect.work, Work::MarkAuthenticated(_)));
+    let Work::MarkAuthenticated(mark) = effect.work else {
+        return Err("mark authenticated".into());
+    };
     assert!(incoming.is_none());
     let policy = connection
         .association()
         .ok_or("missing association request")?
         .port_policy();
     assert!(policy.protected_data && policy.clear_control);
+    assert_eq!(connection.management_peer(&native), Err(Error::BUSY));
+    assert_eq!(
+        connection.authentication_peer(&native),
+        Ok(Peer::Known {
+            associated: false,
+            pmf: false,
+            pairwise_required: false,
+            beacon_required: false,
+            encrypted_association: false,
+        })
+    );
+    let Work::PrepareAssociation(prepare) = checked(connection.complete_driver(
+        &mut native,
+        mark,
+        DriverCompletion::Authenticated(true),
+        9,
+    ))?
+    .work
+    else {
+        return Err("prepare association".into());
+    };
+    let Work::SendAssociation(tx, _) = checked(connection.complete_driver(
+        &mut native,
+        prepare,
+        DriverCompletion::AssociationPrepared(true),
+        10,
+    ))?
+    .work
+    else {
+        return Err("send association".into());
+    };
+    let plan = checked(connection.association_tx(&native, tx, &mut decode))?;
+    assert_eq!(plan.request().crypto.mfp, 1);
+    assert_eq!(connection.management_peer(&native), Err(Error::BUSY));
+    let id = connection.binding().id();
+    assert_eq!(
+        connection.qualify_management(&native, id, ManagementProtection::default()),
+        Err(Error::INVALID)
+    );
+    let selected = ManagementProtection {
+        pmf: true,
+        beacon: false,
+    };
+    checked(connection.qualify_management(&native, id, selected))?;
+    checked(connection.qualify_management(&native, id, selected))?;
+    assert_eq!(
+        connection.qualify_management(
+            &native,
+            id,
+            ManagementProtection {
+                pmf: true,
+                beacon: true
+            }
+        ),
+        Err(Error::BUSY)
+    );
+    assert_eq!(
+        connection.management_peer(&native),
+        Ok(Peer::Known {
+            associated: false,
+            pmf: true,
+            pairwise_required: false,
+            beacon_required: false,
+            encrypted_association: false,
+        })
+    );
     let mut slot = Some(connection);
     assert_eq!(
-        Connection::drained(&mut slot, &mut native, prep, 9).err(),
+        Connection::drained(&mut slot, &mut native, prep, 11).err(),
         Some(Error::NOT_CONNECTED)
     );
     assert!(cache.expire(100_000, None).is_none());
     let Work::Drain(drain, _) = checked(slot.as_mut().ok_or("connection")?.socket_closed(
         &mut native,
         context().socket,
-        10,
+        12,
     ))?
     .work
     else {
         return Err("drain".into());
     };
-    let retired = checked(Connection::drained(&mut slot, &mut native, drain, 11))?;
+    let retired = checked(Connection::drained(&mut slot, &mut native, drain, 13))?;
     assert!(slot.is_none());
     let original = retired.association.ok_or("lost association")?.into_buffer();
     assert_eq!(original.as_ptr(), pointer);
@@ -2137,3 +2392,219 @@ fn runtime_driver_completion_and_exact_timer_retry() -> TestResult {
 
 #[path = "dispatch/dfs.rs"]
 mod dfs;
+#[test]
+fn station_authorization_is_connection_wide_and_exact() -> TestResult {
+    let mut authority = authority()?;
+    let mut registry = authority.registry();
+    let target = setup(&mut registry, Role::Station)?;
+    let frontend = Frontend::new(target.id().wiphy());
+    let mut flags = [0; 8];
+    let authorized = 1u32 << u::NL80211_STA_FLAG_AUTHORIZED;
+    flags[..4].copy_from_slice(&authorized.to_ne_bytes());
+    for open in [true, false] {
+        flags[4..].copy_from_slice(&(if open { authorized } else { 0 }).to_ne_bytes());
+        let msg = message(u::NL80211_CMD_SET_STATION, |a| {
+            index(a)?;
+            a.push(u::NL80211_ATTR_MAC, &PEER)?;
+            a.push(u::NL80211_ATTR_STA_FLAGS2, &flags)
+        })?;
+        let Operation::SetStation(resolved, peer) =
+            checked(prepare(context(), &msg, 0, &registry, &frontend))?.operation
+        else {
+            return Err("set station".into());
+        };
+        assert_eq!(resolved, target);
+        assert_eq!(checked(peer.authorization())?, (PEER, open));
+        let mut mixed = peer;
+        mixed.flags = Some((authorized | 4, authorized));
+        assert_eq!(mixed.authorization(), Err(Error::UNSUPPORTED));
+        let mut linked = peer;
+        linked.link = Some(0);
+        assert_eq!(linked.authorization(), Err(Error::UNSUPPORTED));
+        let mut changed = peer;
+        changed.aid = Some(1);
+        assert_eq!(changed.authorization(), Err(Error::UNSUPPORTED));
+        let mut missing = peer;
+        missing.address = None;
+        assert_eq!(missing.authorization(), Err(Error::INVALID));
+    }
+    Ok(())
+}
+
+#[test]
+fn association_protection_uses_exact_ap_and_station_rsn() -> TestResult {
+    use wireless_cfg80211::runtime::connection::ManagementProtection;
+    use wireless_ieee80211::security::rsn::Rsn;
+    let mut authority = authority()?;
+    let mut registry = authority.registry();
+    let target = setup(&mut registry, Role::Station)?;
+    let frontend = Frontend::new(target.id().wiphy());
+    let msg = message(u::NL80211_CMD_ASSOCIATE, |a| {
+        index(a)?;
+        a.push(u::NL80211_ATTR_MAC, &PEER)?;
+        a.push(u::NL80211_ATTR_SSID, b"test")?;
+        a.u32(u::NL80211_ATTR_WIPHY_FREQ, 2412)?;
+        a.flag(u::NL80211_ATTR_PRIVACY)?;
+        a.u32(u::NL80211_ATTR_WPA_VERSIONS, 2)?;
+        a.u32(u::NL80211_ATTR_CIPHER_SUITE_GROUP, CIPHERS[0])?;
+        a.push(
+            u::NL80211_ATTR_CIPHER_SUITES_PAIRWISE,
+            &CIPHERS[0].to_ne_bytes(),
+        )?;
+        a.push(u::NL80211_ATTR_AKM_SUITES, &AKMS[0].to_ne_bytes())?;
+        a.u32(u::NL80211_ATTR_USE_MFP, 1)
+    })?;
+    let Operation::Associate(request) =
+        checked(prepare(context(), &msg, 0, &registry, &frontend))?.operation
+    else {
+        return Err("association".into());
+    };
+    let mut limits = frontend.limits(target.id().wiphy());
+    let mut ap = vec![
+        48, 20, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 2, 0xc0, 0,
+    ];
+    let mut sta = ap.clone();
+    sta[20] = 0x80;
+    let selected = checked(ManagementProtection::negotiate(
+        request.crypto,
+        limits,
+        &ap,
+        &sta,
+    ))?;
+    assert_eq!(
+        selected,
+        ManagementProtection {
+            pmf: true,
+            beacon: false
+        }
+    );
+    let parsed = checked(Rsn::from_ies(&sta))?.ok_or("rsn")?;
+    assert_eq!(parsed.management, 0x000f_ac06);
+    assert_eq!(parsed.pairwise.iter().collect::<Vec<_>>(), [0x000f_ac04]);
+    assert!(parsed.capable() && !parsed.required());
+    sta[20] = 0;
+    assert!(ManagementProtection::negotiate(request.crypto, limits, &ap, &sta).is_err());
+    sta[20] = 0x80;
+    sta[19] = 1; // different AKM from the original AP and accepted request
+    assert!(ManagementProtection::negotiate(request.crypto, limits, &ap, &sta).is_err());
+    sta[19] = 2;
+    let ext = [127, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10];
+    ap.extend(ext);
+    sta.extend(ext);
+    assert_eq!(
+        ManagementProtection::negotiate(request.crypto, limits, &ap, &sta),
+        Err(Error::UNSUPPORTED)
+    );
+    limits.features = limits.features.union(Qualified::BEACON_PROTECTION);
+    assert_eq!(
+        checked(ManagementProtection::negotiate(
+            request.crypto,
+            limits,
+            &ap,
+            &sta
+        ))?,
+        ManagementProtection {
+            pmf: true,
+            beacon: true
+        }
+    );
+    sta.extend_from_slice(&ap[..22]); // duplicate RSNE
+    assert!(Rsn::from_ies(&sta).is_err());
+    assert!(Rsn::parse(&[1, 0, 0]).is_err());
+    assert!(Rsn::parse(&[2, 0]).is_err());
+    Ok(())
+}
+
+#[test]
+fn native_candidate_rejects_stronger_incompatible_security_before_selection() -> TestResult {
+    use wireless_cfg80211::runtime::connection::{Authentication, ManagementProtection};
+    use wireless_mac80211::mlme::AuthOwner;
+    let mut authority = authority()?;
+    let mut registry = authority.registry();
+    let target = setup(&mut registry, Role::Station)?;
+    let frontend = Frontend::new(target.id().wiphy());
+    let limits = frontend.limits(target.id().wiphy());
+    let mut ap = [
+        48, 20, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 2, 0x80, 0,
+    ];
+    let open = message(u::NL80211_CMD_CONNECT, |a| {
+        index(a)?;
+        a.push(u::NL80211_ATTR_SSID, b"test")
+    })?;
+    let Operation::Connect(request) =
+        checked(prepare(context(), &open, 0, &registry, &frontend))?.operation
+    else {
+        return Err("connect".into());
+    };
+    assert_eq!(
+        checked(Authentication::native_candidate(&request, limits, 1, &[]))?.owner,
+        AuthOwner::Open
+    );
+    assert!(Authentication::native_candidate(&request, limits, 0x11, &ap).is_err());
+    let protected = message(u::NL80211_CMD_CONNECT, |a| {
+        index(a)?;
+        a.push(u::NL80211_ATTR_SSID, b"test")?;
+        a.flag(u::NL80211_ATTR_PRIVACY)?;
+        a.u32(u::NL80211_ATTR_WPA_VERSIONS, 2)?;
+        a.u32(u::NL80211_ATTR_CIPHER_SUITE_GROUP, CIPHERS[0])?;
+        a.push(
+            u::NL80211_ATTR_CIPHER_SUITES_PAIRWISE,
+            &CIPHERS[0].to_ne_bytes(),
+        )?;
+        a.push(u::NL80211_ATTR_AKM_SUITES, &AKMS[0].to_ne_bytes())?;
+        a.u32(u::NL80211_ATTR_USE_MFP, 1)?;
+        a.push(u::NL80211_ATTR_IE, &ap)
+    })?;
+    let Operation::Connect(request) =
+        checked(prepare(context(), &protected, 0, &registry, &frontend))?.operation
+    else {
+        return Err("connect".into());
+    };
+    assert_eq!(
+        checked(Authentication::native_candidate(
+            &request, limits, 0x11, &ap
+        ))?
+        .owner,
+        AuthOwner::Open
+    );
+    assert!(checked(ManagementProtection::candidate(&request, limits, 0x11, &ap))?.pmf);
+    assert!(Authentication::native_candidate(&request, limits, 1, &[]).is_err());
+    // Actual cache ranking: the highest-signal and hinted candidates
+    // are both incompatible. Carry the winning authentication result
+    // with the exact weaker BSS hold rather than re-running selection.
+    let mut slots = [bss::Slot::empty(), bss::Slot::empty(), bss::Slot::empty()];
+    let mut cache = checked(bss::Cache::new(target.id().wiphy(), &mut slots))?;
+    let mut weak = advertisement(PEER, b"test", false)?;
+    weak[34] = 0x11;
+    weak.extend(ap);
+    let winner = checked(cache.inform(weak, meta(1, -6500)))?.id;
+    let mut wrong = advertisement([2, 0, 0, 0, 0, 3], b"test", false)?;
+    wrong[34] = 0x11;
+    let mut sae = ap;
+    sae[19] = 8;
+    wrong.extend(sae);
+    checked(cache.inform(wrong, meta(1, -2000)))?;
+    checked(cache.inform(
+        advertisement([2, 0, 0, 0, 0, 4], b"test", false)?,
+        meta(1, -1000),
+    ))?;
+    let (hold, authentication) = checked(cache.select(request.bss, 2, |view| {
+        let advertisement = view.latest();
+        Authentication::native_candidate(
+            &request,
+            limits,
+            advertisement.capability,
+            advertisement.ies,
+        )
+        .ok()
+    }))?;
+    assert_eq!(hold.id(), winner);
+    assert_eq!(authentication.owner, AuthOwner::Open);
+    checked(cache.release(hold))?;
+    ap[19] = 8; // strongest BSS offers SAE only, not the original PSK.
+    assert!(Authentication::native_candidate(&request, limits, 0x11, &ap).is_err());
+    ap[19] = 2;
+    ap[20] = 0; // same cipher/AKM, but no required management protection.
+    assert!(Authentication::native_candidate(&request, limits, 0x11, &ap).is_err());
+    Ok(())
+}

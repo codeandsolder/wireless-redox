@@ -25,8 +25,8 @@ use wireless_mt7925::{
     offchannel::Ticket as NativeTicket,
     pci::{RingKind, RingMemory},
     ring, rx,
-    session::{Epoch, Event},
-    transport::Received,
+    session::Epoch,
+    transport::{Observation, Received},
 };
 
 use super::{
@@ -324,9 +324,11 @@ pub(crate) type ReceiveRing = ring::Ring<HardwareRing, Slots<streaming::Rx>>;
 pub(crate) trait Queues {
     /// Reject new mappings once the command epoch is closing.
     fn admit(&self) -> Result;
+    fn with_receive_boundary<R>(&mut self, publish: impl FnOnce() -> R)
+        -> Result<(wireless_mt7925::mcu_rx::Boundary, R)>;
     fn wait_tx(&mut self, ring: RingKind, deadline_ms: u64) -> Result;
     fn receive(&mut self, scratch: &mut [u8], deadline_ms: u64) -> Result<Option<Received>>;
-    fn event(&mut self, event: Event<'_>) -> Result;
+    fn event(&mut self, event: Observation<'_>) -> Result;
 }
 
 /// The concrete streaming-map implementation used by the native DmaLink.
@@ -354,6 +356,11 @@ impl<Q: Queues> dma_link::Platform for Platform<'_, Q> {
         drop(owner);
     }
 
+    fn with_receive_boundary<R>(&mut self, publish: impl FnOnce() -> R)
+        -> Result<(wireless_mt7925::mcu_rx::Boundary, R)> {
+        self.queues.with_receive_boundary(publish)
+    }
+
     fn now_ms(&self) -> u64 {
         monotonic_ms()
     }
@@ -366,7 +373,7 @@ impl<Q: Queues> dma_link::Platform for Platform<'_, Q> {
         self.queues.receive(scratch, deadline_ms)
     }
 
-    fn event(&mut self, event: Event<'_>) -> Result {
+    fn event(&mut self, event: Observation<'_>) -> Result {
         self.queues.event(event)
     }
 }
@@ -517,6 +524,31 @@ pub(crate) struct PollReport {
     pub(crate) idle: bool,
 }
 
+/// Distinct original firmware operations sharing the ordered RX path.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum DrainOwner {
+    Scan(NativeTicket),
+    Station(wireless_mt7925::station::Removed),
+    Peer(wireless_mt7925::station::RemovedPeer),
+}
+
+impl DrainOwner {
+    pub(super) const fn epoch(self) -> Epoch {
+        match self {
+            Self::Scan(ticket) => ticket.epoch(),
+            Self::Station(receipt) => receipt.epoch(),
+            Self::Peer(receipt) => receipt.epoch(),
+        }
+    }
+}
+
+pub(super) fn drain_error(error: rx::DrainError) -> Error {
+    match error {
+        rx::DrainError::Busy | rx::DrainError::Pending => EBUSY,
+        rx::DrainError::Stale => EINVAL,
+    }
+}
+
 /// Exclusive logical RX poll owner. The surrounding worker serializes all
 /// operations. A mapping-identity mismatch is quarantined until the actual
 /// device fence, rather than silently dropping the disputed streaming owner.
@@ -524,7 +556,7 @@ pub(crate) struct ReceiveQueue {
     ring: ReceiveRing,
     assembly: rx::Assembler<FragmentSlots>,
     quarantine: Option<ManuallyDrop<streaming::Rx>>,
-    scan_drain: Option<(NativeTicket, rx::DrainPrefix)>,
+    drains: rx::DrainSet<DrainOwner, 2>,
     faulted: bool,
 }
 
@@ -540,7 +572,7 @@ impl ReceiveQueue {
             ring,
             assembly,
             quarantine: None,
-            scan_drain: None,
+            drains: rx::DrainSet::new(),
             faulted: false,
         })
     }
@@ -568,36 +600,37 @@ impl ReceiveQueue {
     }
 
     /// Capture the finite ordered RX prefix after the firmware fence.
-    pub(super) fn begin_scan_drain(&mut self, ticket: NativeTicket) -> Result {
+    pub(super) fn begin_drain(&mut self, owner: DrainOwner) -> Result {
         if self.faulted {
             return Err(EIO);
         }
-        match self.scan_drain {
-            Some((current, _)) if current != ticket => Err(EINVAL),
-            Some(_) => Ok(()),
-            None => {
-                self.scan_drain = Some((
-                    ticket,
-                    rx::DrainPrefix::new(self.ring.published(), self.assembly.at_frame_boundary()),
-                ));
-                Ok(())
-            }
+        if owner.epoch() != self.epoch() {
+            return Err(EINVAL);
         }
-    }
-
-    pub(super) fn scan_drained(&self, ticket: NativeTicket) -> Result<bool> {
-        match self.scan_drain {
-            Some((current, prefix)) if current == ticket && !self.faulted => Ok(prefix.done()),
-            _ => Err(EINVAL),
+        if !self.drains.contains(owner) {
+            let completed = self.ring.completed_rx_prefix().map_err(|_| EIO)?;
+            self.drains
+                .begin(
+                    owner,
+                    rx::DrainPrefix::new(completed, self.assembly.at_frame_boundary()),
+                )
+                .map_err(drain_error)?;
         }
-    }
-
-    pub(super) fn finish_scan_drain(&mut self, ticket: NativeTicket) -> Result {
-        if !self.scan_drained(ticket)? {
-            return Err(EBUSY);
-        }
-        self.scan_drain = None;
         Ok(())
+    }
+
+    pub(super) fn drained(&self, owner: DrainOwner) -> Result<bool> {
+        if self.faulted {
+            return Err(EIO);
+        }
+        self.drains.done(owner).map_err(drain_error)
+    }
+
+    pub(super) fn finish_drain(&mut self, owner: DrainOwner) -> Result {
+        if self.faulted {
+            return Err(EIO);
+        }
+        self.drains.finish(owner).map_err(drain_error)
     }
 
     pub(crate) fn refill(
@@ -645,9 +678,6 @@ impl ReceiveQueue {
         for _ in 0..budget {
             let Some(received) = self.ring.poll_rx().map_err(ReceiveError::Ring)? else {
                 report.idle = true;
-                if let Some((_, prefix)) = &mut self.scan_drain {
-                    prefix.idle(self.assembly.at_frame_boundary());
-                }
                 break;
             };
             report.descriptors += 1;
@@ -687,9 +717,7 @@ impl ReceiveQueue {
                 }
                 Err(_) => return Err(ReceiveError::Faulted),
             }
-            if let Some((_, prefix)) = &mut self.scan_drain {
-                prefix.retired(self.assembly.at_frame_boundary());
-            }
+            self.drains.retired(self.assembly.at_frame_boundary());
         }
         Ok(report)
     }

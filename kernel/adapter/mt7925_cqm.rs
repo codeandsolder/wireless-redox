@@ -6,11 +6,12 @@ use kernel::{
     sync::{Arc, Mutex},
 };
 use wireless_mt7925::{
+    cnm_residency,
     cqm::{self, Notice, Owner, Prepared, Publication, Threshold, Ticket},
     dma_link, offchannel,
-    session::{Epoch, Event},
+    session::Epoch,
     status::Station,
-    transport,
+    transport::{self, Observation},
 };
 
 use super::{
@@ -59,9 +60,19 @@ impl<E, T: Send + 'static, C: Delivery<T>> Router<E, T, C> {
 }
 
 impl<E: Observer, T: Send + 'static, C: Delivery<T>> Events for Router<E, T, C> {
-    fn event(&mut self, event: Event<'_>) -> Result {
-        if event.id != cqm::EVENT {
-            return self.other.event(event);
+    fn event(&mut self, observation: Observation<'_>) -> Result {
+        let event = observation.event();
+        if event.unified() && event.id == cnm_residency::EVENT {
+            // CNM is optional diagnostics, not a command completion or RF
+            // grant. Retain the original receipt under the real registry.
+            // Malformed diagnostic data must not fault the baseline.
+            if let Err(error) = self.stations.observe_cnm(observation) {
+                pr_debug!("MT7925 CNM observation rejected: {:?}\n", error);
+            }
+            return self.other.event(observation);
+        }
+        if !event.unified() || event.id != cqm::EVENT {
+            return self.other.event(observation);
         }
         let notice = self
             .stations

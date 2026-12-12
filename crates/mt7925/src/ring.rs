@@ -505,6 +505,48 @@ impl<B: Io, S: Storage> Ring<B, S> {
         Ok(Some(entry.owner))
     }
 
+    fn rx_completion_at(
+        &mut self,
+        index: usize,
+    ) -> Result<Option<(Buffer, RxCompletion)>, Error<B::Error>> {
+        let Some(EntryKind::Rx(buffer)) =
+            self.slots.slots()[index].0.as_ref().map(|entry| entry.kind)
+        else {
+            self.state = State::Faulted;
+            return Err(Error::MissingOwner);
+        };
+        let raw = self.io.read_rx_descriptor(index).map_err(Error::Io)?;
+        match raw.rx_completion(buffer) {
+            Ok(completion) => Ok(completion.map(|completion| (buffer, completion))),
+            Err(error) => {
+                self.state = State::Faulted;
+                Err(Error::Descriptor(error))
+            }
+        }
+    }
+
+    /// Capture the contiguous DMA-done prefix without taking ownership.
+    ///
+    /// The caller must establish the producer's publication fence first.
+    /// The result bounds the already-visible work, not the number of
+    /// buffers posted for future traffic. A later descriptor behind the
+    /// first incomplete one is outside this ordered prefix.
+    ///
+    /// # Errors
+    /// Wrong direction, inactive ring, invalid RX geometry or backend error.
+    pub fn completed_rx_prefix(&mut self) -> Result<usize, Error<B::Error>> {
+        self.require_active()?;
+        if self.kind().is_tx() {
+            return Err(Error::WrongDirection);
+        }
+        for distance in 0..self.published {
+            if self.rx_completion_at(self.offset(distance))?.is_none() {
+                return Ok(distance);
+            }
+        }
+        Ok(self.published)
+    }
+
     /// Retire the next DMA-done RX descriptor, validating its returned extent.
     ///
     /// # Errors
@@ -517,22 +559,8 @@ impl<B: Io, S: Storage> Ring<B, S> {
         if self.published == 0 {
             return Ok(None);
         }
-        let Some(EntryKind::Rx(buffer)) = self.slots.slots()[self.tail]
-            .0
-            .as_ref()
-            .map(|entry| entry.kind)
-        else {
-            self.state = State::Faulted;
-            return Err(Error::MissingOwner);
-        };
-        let raw = self.io.read_rx_descriptor(self.tail).map_err(Error::Io)?;
-        let completion = match raw.rx_completion(buffer) {
-            Ok(Some(completion)) => completion,
-            Ok(None) => return Ok(None),
-            Err(error) => {
-                self.state = State::Faulted;
-                return Err(Error::Descriptor(error));
-            }
+        let Some((buffer, completion)) = self.rx_completion_at(self.tail)? else {
+            return Ok(None);
         };
         let entry = self.take_front()?;
         self.published -= 1;
