@@ -581,3 +581,86 @@ fn mxi_fifo_pointer_advancement_is_not_a_within_word_imbalance() {
         [Some(false), Some(false), None, Some(true)]
     );
 }
+
+#[test]
+fn peer_fetch_observations_follow_exact_chip_and_direction_layouts() -> Result<(), Error> {
+    use wireless_ath12k::qmi::diagnostic::MloFetchSample;
+    for (family, chip, expected) in [
+        (
+            PeerMlo::RxDmaReo,
+            Chip::Ipq5332,
+            [
+                (0x0094_286c, None),
+                (0x0094_28fc, None),
+                (0x00a3_8184, Some(0x00a3_8150)),
+                (0x00a3_8214, Some(0x00a3_81e0)),
+            ],
+        ),
+        (
+            PeerMlo::Tqm,
+            Chip::Ipq5332,
+            [
+                (0x00a3_c698, None),
+                (0x00a3_c728, None),
+                (0x00a3_c578, Some(0x00a3_c544)),
+                (0x00a3_c608, Some(0x00a3_c5d4)),
+            ],
+        ),
+        (
+            PeerMlo::Tqm,
+            Chip::Qcn6432,
+            [
+                (0x00a3_c69c, None),
+                (0x00a3_c72c, None),
+                (0x00a3_c57c, Some(0x00a3_c548)),
+                (0x00a3_c60c, Some(0x00a3_c5d8)),
+            ],
+        ),
+    ] {
+        for (ring, (engine, timer)) in family.rings(chip).into_iter().zip(expected) {
+            let mut offsets = Vec::new();
+            let sample = MloFetchSample::read(ring, |register| {
+                offsets.push(register.offset());
+                Ok::<_, Error>(ReadResult::Word(0))
+            })?;
+            let mut expected = vec![engine];
+            if let Some(timer) = timer {
+                expected.extend([timer, timer + 4]);
+            }
+            assert_eq!(offsets, expected);
+            assert_eq!(sample.prefetch.is_some(), timer.is_some());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn peer_fetch_decode_preserves_unrelated_engine_fields_and_unavailable_status() -> Result<(), Error>
+{
+    use wireless_ath12k::qmi::diagnostic::{ConsumerPrefetch, MloEngineWord};
+    // Actual configured endpoint from Wave7 physical fixtures.
+    let engine = MloEngineWord::new(0x000a_0415).ok_or(Error::LengthMismatch)?;
+    assert_eq!(engine.interval(), 1);
+    assert_eq!(engine.state3(), 0);
+    assert_eq!(engine.without_interval(), 0x000a_0405);
+    assert_eq!(engine.raw(), 0x000a_0415);
+    assert!(MloEngineWord::new(u32::MAX).is_none());
+    assert!(MloEngineWord::new(0xdead_c0de).is_none());
+    let prefetch = ConsumerPrefetch {
+        timer: ReadResult::Word(3),
+        status: ReadResult::Word(0x0002_1234),
+    };
+    assert_eq!(
+        (prefetch.mode(), prefetch.count(), prefetch.tail()),
+        (Some(3), Some(2), Some(0x1234))
+    );
+    let prefetch = ConsumerPrefetch {
+        status: ReadResult::Unavailable(0xdead_c0de),
+        ..prefetch
+    };
+    assert_eq!(
+        (prefetch.mode(), prefetch.count(), prefetch.tail()),
+        (Some(3), None, None)
+    );
+    Ok(())
+}

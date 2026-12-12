@@ -619,10 +619,141 @@ impl MloRing {
             }
     }
 
+    /// Original producer/consumer MLO engine register.
+    #[must_use]
+    pub const fn engine(self) -> RegisterWord {
+        RegisterWord(self.base() + 0x74)
+    }
+
+    /// Consumer prefetch timer and status, in that order.
+    /// Producers do not have these consumer registers.
+    #[must_use]
+    pub const fn consumer_prefetch(self) -> Option<[RegisterWord; 2]> {
+        match self {
+            Self::ReoIn1 | Self::ReoIn2 | Self::TqmIn1(_) | Self::TqmIn2(_) => Some([
+                RegisterWord(self.base() + 0x40),
+                RegisterWord(self.base() + 0x44),
+            ]),
+            _ => None,
+        }
+    }
+
     /// Local enable register, accessible via original firmware diagnostics.
     #[must_use = "use the original firmware-local control register"]
     pub const fn control(self) -> RegisterWord {
         RegisterWord(self.base() + 0x10)
+    }
+}
+
+/// Local MLO pointer-fetch fields from the original engine word.
+///
+/// These fields describe controls and sampled state, not completion of
+/// outstanding DMA. The vendor close path clears interval bits 4..6.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MloEngineWord(u32);
+
+impl MloEngineWord {
+    /// Decode one accessible full engine word.
+    #[must_use]
+    pub const fn new(word: u32) -> Option<Self> {
+        if matches!(word, u32::MAX | 0xdead_c0de) {
+            None
+        } else {
+            Some(Self(word))
+        }
+    }
+
+    /// Original full word.
+    #[must_use]
+    pub const fn raw(self) -> u32 {
+        self.0
+    }
+
+    /// Configured pointer-fetch interval field, not a time in seconds.
+    #[must_use]
+    pub const fn interval(self) -> u32 {
+        (self.0 >> 4) & 7
+    }
+
+    /// Third SRNG state-machine field.
+    #[must_use]
+    pub const fn state3(self) -> u32 {
+        (self.0 >> 7) & 3
+    }
+
+    /// Value produced by the vendor interval-clear operation.
+    /// This is a proposed register value, not authority to write it.
+    #[must_use]
+    pub const fn without_interval(self) -> u32 {
+        self.0 & !0x70
+    }
+}
+
+/// Consumer prefetch configuration and current status.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ConsumerPrefetch {
+    /// Full original timer word.
+    pub timer: ReadResult,
+    /// Full original prefetch status word.
+    pub status: ReadResult,
+}
+
+impl ConsumerPrefetch {
+    /// Configured timer mode (three bits).
+    #[must_use]
+    pub const fn mode(self) -> Option<u32> {
+        match self.timer {
+            ReadResult::Word(word) => Some(word & 7),
+            _ => None,
+        }
+    }
+
+    /// Outstanding prefetched entries (eight-bit count).
+    #[must_use]
+    pub const fn count(self) -> Option<u32> {
+        match self.status {
+            ReadResult::Word(word) => Some((word >> 16) & 0xff),
+            _ => None,
+        }
+    }
+
+    /// Internal tail pointer, not a host DMA address.
+    #[must_use]
+    pub const fn tail(self) -> Option<u32> {
+        match self.status {
+            ReadResult::Word(word) => Some(word & 0xffff),
+            _ => None,
+        }
+    }
+}
+
+/// Read-only sample of one original local peer endpoint's fetch controls.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MloFetchSample {
+    /// Original engine word, including explicit refusal/unavailability.
+    pub engine: ReadResult,
+    /// Consumer-only prefetch registers; absent on producers.
+    pub prefetch: Option<ConsumerPrefetch>,
+}
+
+impl MloFetchSample {
+    /// Observe the exact ring's fetch controls through the firmware lane.
+    ///
+    /// # Errors
+    /// Transport or protocol failures from the reader.
+    pub fn read<E>(
+        ring: MloRing,
+        mut read: impl FnMut(RegisterWord) -> Result<ReadResult, E>,
+    ) -> Result<Self, E> {
+        let engine = read(ring.engine())?;
+        let prefetch = match ring.consumer_prefetch() {
+            Some([timer, status]) => Some(ConsumerPrefetch {
+                timer: read(timer)?,
+                status: read(status)?,
+            }),
+            None => None,
+        };
+        Ok(Self { engine, prefetch })
     }
 }
 

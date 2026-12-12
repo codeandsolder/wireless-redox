@@ -33,7 +33,7 @@ impl Endpoint {
         Ok(Self {
             geometry: peer::read_geometry(read, base, ring.writeback())?,
             progress: peer::read_endpoint_words(read, base)?,
-            engine: read(base + 0x74)?,
+            engine: read(ring.engine().offset())?,
         })
     }
 
