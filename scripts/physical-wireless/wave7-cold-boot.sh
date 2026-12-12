@@ -308,7 +308,7 @@ manifest_input() {
         END {if(n!=1) exit 1; print hash}' "$1"
 }
 development_pins() (
-    local pins=$1 admission=$2 profile module source hash note expected record name
+    local pins=$1 admission=$2 profile module source hash note bytes expected record name
     read_pins "$pins" >/dev/null || die 'invalid retained image pins'
     [[ -d $admission && ! -L $admission ]] || die 'development admission directory required'
     for name in status module-profile.txt module-source.txt module-config.txt openwrt-revision \
@@ -339,11 +339,13 @@ development_pins() (
         die 'development module closure has conflicting owners'
     hash=$(digest "$admission/$module.ko") || return 1
     note=$(digest "$admission/module.note") || return 1
+    bytes=$(stat -c %s "$admission/$module.ko") || return 1
+    [[ $bytes =~ ^[1-9][0-9]{0,8}$ ]] || die 'invalid replacement module size'
     record=$(cd "$admission" || return 1; sha256sum status module-profile.txt module-source.txt module-config.txt openwrt-revision \
         original-module.sha256 admitted-inputs.sha256 abi-inputs.sha256 admission-receipt.sha256 \
         module-closure.json stack.log module.sha256 module.elf modinfo.txt build.log | sha256sum) || return 1
-    printf 'profile=%s\nmodule=%s\nsource=%s\nmodule_sha256=%s\nmodule_note_sha256=%s\nqualification_sha256=%s\n' \
-        "$profile" "$module" "$source" "$hash" "$note" "${record%% *}"
+    printf 'profile=%s\nmodule=%s\nsource=%s\nmodule_sha256=%s\nmodule_note_sha256=%s\nmodule_bytes=%s\nqualification_sha256=%s\n' \
+        "$profile" "$module" "$source" "$hash" "$note" "$bytes" "${record%% *}"
 )
 development_module_seal() (
     cd "$1" || return 1
@@ -353,12 +355,107 @@ development_module_seal() (
         *) return 1 ;;
     esac
 )
+# Receive the raw module as stdin, never as shell text. No write outside the
+# exact boot's tmpfs is allowed. The complete unexposed snapshot is checked
+# again by the insertion program; staging is deliberately not exposure.
+development_stage_program() {
+    cat <<'REMOTE'
+set -eu
+umask 077
+expected=$1
+knote=$2
+hash=$3
+bytes=$4
+root=${5%/}
+fail() { printf '%s\n' "$*" >&2; exit 1; }
+digest() {
+    local output
+    output=$(sha256sum "$1") || return 1
+    printf '%s\n' "${output%% *}"
+}
+case "$bytes" in ''|*[!0-9]*|0*) fail 'invalid module size' ;; esac
+[ "${#bytes}" -le 9 ] || fail 'module size out of range'
+for value in "$knote" "$hash"; do
+    case "$value" in *[!0-9a-f]*) fail 'invalid module digest' ;; esac
+    [ "${#value}" -eq 64 ] || fail 'invalid digest length'
+done
+dir="$root/tmp/wave7-development"
+target="$dir/$hash.ko"
+guard() {
+    [ "$(cat "$root/proc/sys/kernel/random/boot_id")" = "$expected" ] &&
+        [ "$(digest "$root/sys/kernel/notes")" = "$knote" ] ||
+        fail 'wrong diagnostic boot or kernel'
+    [ -d "$root/tmp" ] && [ ! -L "$root/tmp" ] ||
+        fail 'missing original tmp directory'
+    awk '
+      $5=="/tmp" {
+        count++; for(i=7;i<=NF;i++) if($i=="-") { sep=i; break }
+        if(!sep || $(sep+1)!="tmpfs" || ("," $6 ",") !~ /,rw,/) bad=1
+      }
+      $5=="/tmp/wave7-development" || index($5,"/tmp/wave7-development/")==1 {bad=1}
+      END {exit (count!=1 || bad)}' "$root/proc/self/mountinfo" ||
+        fail 'replacement destination is not the original writable tmpfs'
+    [ -f "$root/tmp/wave7-native-preflight-ready" ] &&
+        [ ! -L "$root/tmp/wave7-native-preflight-ready" ] &&
+        [ ! -e "$root/tmp/wave7-coldboot-attempt" ] &&
+        [ ! -L "$root/tmp/wave7-coldboot-attempt" ] ||
+        fail 'diagnostic boot already exposed or not preflighted'
+    for name in ath12k ath12k_wifi7 wireless_ath12k_native wireless_ath12k_coldboot_native wireless_ath12k_powered_diagnostic; do
+        [ ! -e "$root/sys/module/$name" ] || fail 'radio owner already loaded'
+    done
+}
+guard
+if [ ! -e "$dir" ] && [ ! -L "$dir" ]; then mkdir -m 700 -- "$dir"; fi
+[ -d "$dir" ] && [ ! -L "$dir" ] || fail 'invalid replacement directory'
+incoming=$(mktemp "$dir/.incoming.XXXXXXXX")
+trap 'rm -f -- "$incoming"' EXIT
+trap 'exit 1' HUP INT TERM
+# Bound the transfer and verify both byte count and hash before publishing
+# a regular filename. An interrupted or oversized stream is never used.
+head -c "$((bytes + 1))" >"$incoming"
+[ "$(wc -c <"$incoming")" -eq "$bytes" ] &&
+    [ "$(digest "$incoming")" = "$hash" ] || fail 'replacement stream differs'
+guard
+if [ ! -e "$target" ] && [ ! -L "$target" ]; then
+    ln -- "$incoming" "$target" || fail 'cannot publish replacement'
+fi
+[ -f "$target" ] && [ ! -L "$target" ] &&
+    [ "$(wc -c <"$target")" -eq "$bytes" ] &&
+    [ "$(digest "$target")" = "$hash" ] || fail 'existing replacement differs'
+guard
+printf 'staged_boot=%s\nstaged_sha256=%s\nstaged_bytes=%s\nDEVELOPMENT_STAGE_PASS\n' "$expected" "$hash" "$bytes"
+REMOTE
+}
+# Both the NAND and RAM binary transports pass an exact program as a shell
+# argument, leaving stdin available for raw data. Tokens are literal.
+wave_binary_program() {
+    local campaign=$1 worker=$2 lease=$3 seconds=$4 program=$5 quoted
+    shift 5
+    local -a timeout_args=()
+    if [[ -n $seconds ]]; then
+        observation_budget "$seconds"
+        timeout_args=(timeout --foreground --kill-after=5s "${seconds}s")
+    fi
+    safe_args "$@"
+    quoted=${program//\'/\'\\\'\'}
+    "$campaign" hardware-run "$worker" "$lease" "${timeout_args[@]}" \
+        ssh -o BatchMode=yes -o ConnectTimeout=5 wave7-openwrt "sh -c '$quoted' sh $* /"
+}
+development_stage_result() {
+    local out=$1 boot=$2 dev="$1/development-pins.txt"
+    [[ $(cat "$out/stage.rc") == 0 &&
+       $(field "$out/stage.stdout" staged_boot) == "$boot" &&
+       $(field "$out/stage.stdout" staged_sha256) == "$(field "$dev" module_sha256)" &&
+       $(field "$out/stage.stdout" staged_bytes) == "$(field "$dev" module_bytes)" &&
+       $(rg -Fxc DEVELOPMENT_STAGE_PASS "$out/stage.stdout") == 1 ]] ||
+        die 'replacement transfer not admitted'
+}
 start_seal() (
     cd "$1" || return 1
     sha256sum pins.txt pins.sha256 stock.sha256 lease.txt hold.json harness-revision \
         unexposed.sha256 power-evidence observation-seconds start.rc start.stdout start.stderr || return 1
     if [[ -e development-pins.txt || -L development-pins.txt ]]; then
-        sha256sum development-pins.txt
+        sha256sum development-pins.txt stage.rc stage.stdout stage.stderr
     fi
 )
 start_terminal() {
@@ -399,14 +496,14 @@ start_result() {
     start_terminal "$out" "$stock_boot" "ABOUT_TO_MODPROBE $(field "$out/pins.txt" module)" COLD_BOOT_START_PASS start_boot_id
 }
 development_result() {
-    local out=$1 stock_boot=$2 dev="$1/development-pins.txt" profile module hash note terminal
+    local out=$1 stock_boot=$2 dev="$1/development-pins.txt" profile module hash note terminal boot
     [[ -f $dev && ! -L $dev ]] || die 'development pins missing'
     profile=$(field "$dev" profile)
     module=$(field "$dev" module)
     hash=$(field "$dev" module_sha256)
     note=$(field "$dev" module_note_sha256)
     hash_value "$hash" && hash_value "$note" && hash_value "$(field "$dev" qualification_sha256)" &&
-        [[ $(field "$dev" source) =~ ^[0-9a-f]{40}$ ]] || die 'invalid replacement identity'
+        [[ $(field "$dev" source) =~ ^[0-9a-f]{40}$ && $(field "$dev" module_bytes) =~ ^[1-9][0-9]{0,8}$ ]] || die 'invalid replacement identity'
     case "$profile:$module" in
         coldboot:wireless_ath12k_coldboot_native) terminal=COLD_BOOT_DEVELOPMENT_START_PASS ;;
         powered-reo:wireless_ath12k_powered_diagnostic|powered-idle:wireless_ath12k_powered_diagnostic) terminal=POWERED_DIAGNOSTIC_COMPLETED ;;
@@ -416,7 +513,9 @@ development_result() {
        $(field "$out/start.stdout" development_module) == "$module" &&
        $(field "$out/start.stdout" development_module_sha256) == "$hash" &&
        $(field "$out/start.stdout" development_loaded_note) == "$note" ]] || die 'replacement identity differs'
-    start_terminal "$out" "$stock_boot" "ABOUT_TO_INSMOD /tmp/wave7-development/$hash.ko" "$terminal" development_boot
+    boot=$(start_terminal "$out" "$stock_boot" "ABOUT_TO_INSMOD /tmp/wave7-development/$hash.ko" "$terminal" development_boot) || return 1
+    development_stage_result "$out" "$boot" || return 1
+    printf '%s\n' "$boot"
 }
 verify_started() {
     local pins=$1 stock=$2 hold=$3 previous=$4
@@ -430,7 +529,7 @@ start() (
     [[ $# == 9 || $# == 10 ]] || usage
     local campaign=$1 worker=$2 lease=$3 pins=$4 stock=$5 previous=$6 evidence=$7 seconds=$8 out=$9
     local release module knote modhash mnote confighash payload pin_values hold stock_boot prior rc=0
-    local development=${10:-} dev_pins result=start_result status=started-diagnostic
+    local development=${10:-} dev_pins result=start_result status=started-diagnostic stage_rc=0 staged_module staged_hash staged_bytes
     local -a command
     observation_budget "$seconds"
     lease_check "$worker" "$lease"
@@ -463,6 +562,22 @@ start() (
         command+=("$(field "$out/development-pins.txt" profile)" "$(field "$out/development-pins.txt" module_sha256)" "$(field "$out/development-pins.txt" module_note_sha256)")
         result=development_result
         status='started-development-diagnostic'
+        staged_module=$(field "$out/development-pins.txt" module)
+        staged_hash=$(field "$out/development-pins.txt" module_sha256)
+        staged_bytes=$(field "$out/development-pins.txt" module_bytes)
+        wave_binary_program "$campaign" "$worker" "$lease" "$seconds" "$(development_stage_program)" \
+            "$prior" "$knote" "$staged_hash" "$staged_bytes" \
+            <"$development/$staged_module.ko" >"$out/stage.stdout" 2>"$out/stage.stderr" || stage_rc=$?
+        printf '%s\n' "$stage_rc" >"$out/stage.rc"
+        if ! (development_stage_result "$out" "$prior"); then
+            printf 'not-attempted\n' >"$out/start.rc"
+            : >"$out/start.stdout"
+            : >"$out/start.stderr"
+            start_seal "$out" >"$out/start.sha256"
+            die 'replacement staging failed; no insertion attempted'
+        fi
+        lease_check "$worker" "$lease"
+        [[ $(hold_check "$lease") == "$hold" ]] || die 'recovery hold changed'
     fi
     safe_args "${command[@]}"
     "$campaign" hardware-run "$worker" "$lease" timeout --foreground --kill-after=5s "${seconds}s" \
@@ -822,15 +937,9 @@ printf '%s\n' NAND_OPERATION_PASS
 REMOTE
 }
 nand_remote() {
-    local campaign=$1 worker=$2 lease=$3 program quoted
+    local campaign=$1 worker=$2 lease=$3
     shift 3
-    safe_args "$@"
-    program=$(nand_remote_program)
-    # POSIX single-quote escaping; stdin is the actual binary or env
-    # script, not shell code. The only production root is the real board.
-    quoted=${program//\'/\'\\\'\'}
-    "$campaign" hardware-run "$worker" "$lease" ssh -o BatchMode=yes -o ConnectTimeout=5 wave7-openwrt \
-        "sh -c '$quoted' sh $* /"
+    wave_binary_program "$campaign" "$worker" "$lease" "" "$(nand_remote_program)" "$@"
 }
 nand_operation_result() {
     local receipt=$1 action=$2 boot=$3 before=$4 after=$5 tail=${6:-} observed state
@@ -1515,14 +1624,81 @@ FIXTURE
     cp "$tmp/unexposed-receipt/observation.txt" "$tmp/dev-output"
     printf 'development_profile=powered-idle\ndevelopment_module=%s\ndevelopment_module_sha256=%s\nCOLD_BOOT_IRQ_SNAPSHOT_PASS pre-start %s\nCOLD_BOOT_LIVE_LOG_READY\nABOUT_TO_INSMOD /tmp/wave7-development/%s.ko\nCOLD_BOOT_IRQ_SNAPSHOT_PASS post-start %s\ndevelopment_loaded_note=%s\ndevelopment_boot=%s\nPOWERED_DIAGNOSTIC_COMPLETED\n' \
         "$dev_module" "$dev_hash" "$fixture_boot" "$dev_hash" "$fixture_boot" "$dev_note" "$fixture_boot" >>"$tmp/dev-output"
+    # Exercise the actual binary transport against a simulated diagnostic
+    # filesystem. No native hardware or insertion command is run.
+    local stage_root="$tmp/stage-root" stage_program="$tmp/stage-program" dev_bytes dev_knote
+    dev_bytes=$(field "$tmp/dev-pins" module_bytes)
+    dev_knote=$(field "$tmp/pins/pins.txt" kernel_note_sha256)
+    mkdir -p "$stage_root/proc/sys/kernel/random" "$stage_root/proc/self" \
+        "$stage_root/sys/kernel" "$stage_root/sys/module" "$stage_root/tmp"
+    printf '%s\n' "$fixture_boot" >"$stage_root/proc/sys/kernel/random/boot_id"
+    cp "$tmp/pins/kernel.note" "$stage_root/sys/kernel/notes"
+    printf '1 0 0:1 / /tmp rw - tmpfs tmpfs rw\n' >"$stage_root/proc/self/mountinfo"
+    touch "$stage_root/tmp/wave7-native-preflight-ready"
+    development_stage_program >"$stage_program"
+    stage_fixture() {
+        bash "$stage_program" "$fixture_boot" "$dev_knote" "$dev_hash" "$dev_bytes" "$stage_root" <"$1"
+    }
+    printf 'short' >"$tmp/bad-module"
+    reject stage_fixture "$tmp/bad-module"
+    [[ ! -e "$stage_root/tmp/wave7-development/$dev_hash.ko" ]] || die 'invalid stream published'
+    cat "$admission/$dev_module.ko" "$tmp/bad-module" >"$tmp/oversized-module"
+    reject stage_fixture "$tmp/oversized-module"
+    printf 'foreign\n' >"$stage_root/proc/sys/kernel/random/boot_id"
+    reject stage_fixture "$admission/$dev_module.ko"
+    printf '%s\n' "$fixture_boot" >"$stage_root/proc/sys/kernel/random/boot_id"
+    printf '1 0 0:1 / /tmp rw - ext4 /dev/foreign rw\n' >"$stage_root/proc/self/mountinfo"
+    reject stage_fixture "$admission/$dev_module.ko"
+    printf '1 0 0:1 / /tmp rw - tmpfs tmpfs rw\n' >"$stage_root/proc/self/mountinfo"
+    touch "$stage_root/tmp/wave7-coldboot-attempt"
+    reject stage_fixture "$admission/$dev_module.ko"
+    rm "$stage_root/tmp/wave7-coldboot-attempt"
+    mkdir "$stage_root/sys/module/$dev_module"
+    reject stage_fixture "$admission/$dev_module.ko"
+    rmdir "$stage_root/sys/module/$dev_module"
+    rmdir "$stage_root/tmp/wave7-development"
+    ln -s "$tmp" "$stage_root/tmp/wave7-development"
+    reject stage_fixture "$admission/$dev_module.ko"
+    rm "$stage_root/tmp/wave7-development"
+    stage_fixture "$admission/$dev_module.ko" >/dev/null
+    cmp "$admission/$dev_module.ko" "$stage_root/tmp/wave7-development/$dev_hash.ko"
+    # Exact replay is harmless before exposure; foreign bytes are not replaced.
+    stage_fixture "$admission/$dev_module.ko" >/dev/null
+    printf 'wrong existing bytes\n' >"$stage_root/tmp/wave7-development/$dev_hash.ko"
+    reject stage_fixture "$admission/$dev_module.ko"
+    [[ $(cat "$stage_root/tmp/wave7-development/$dev_hash.ko") == 'wrong existing bytes' ]] ||
+        die 'foreign replacement overwritten'
+    rm "$stage_root/tmp/wave7-development/$dev_hash.ko"
     cat >"$tmp/dev-campaign" <<'FIXTURE'
-#!/bin/sh
+#!/usr/bin/env bash
+set -eu
 [ "$1" = hardware-run ] && [ "$4" = timeout ] || exit 99
-cat >/dev/null
-case "$*" in *coldboot-development-start*powered-idle*) cat "${0%/*}/dev-output" ;; *) exit 99 ;; esac
+command=${!#}
+case "$command" in
+    "sh -c "*)
+        printf -v root '%q' "${0%/*}/stage-root"
+        bash -c "${command% /} $root"
+        ;;
+    *coldboot-development-start*powered-idle*)
+        cat >/dev/null
+        printf 'insertion\n' >>"${0%/*}/dev-insertions"
+        cat "${0%/*}/dev-output"
+        ;;
+    *) exit 99 ;;
+esac
 FIXTURE
     chmod +x "$tmp/dev-campaign"
+    # A refused transfer must produce a sealed incomplete receipt and must
+    # never reach the insertion transport.
+    touch "$stage_root/tmp/wave7-coldboot-attempt"
+    reject start "$tmp/dev-campaign" fixture "$lease" "$tmp/pins" "$tmp/stock" "$tmp/unexposed-receipt" "$tmp/witness" 30 "$tmp/dev-stage-failure" "$admission"
+    [[ ! -e "$tmp/dev-insertions" && $(cat "$tmp/dev-stage-failure/start.rc") == not-attempted &&
+        $(cat "$tmp/dev-stage-failure/status") == incomplete ]] || die 'failed stage attempted insertion'
+    receipt_sealed start_seal "$tmp/dev-stage-failure" start.sha256
+    rm "$stage_root/tmp/wave7-coldboot-attempt"
     start "$tmp/dev-campaign" fixture "$lease" "$tmp/pins" "$tmp/stock" "$tmp/unexposed-receipt" "$tmp/witness" 30 "$tmp/dev-start" "$admission"
+    [[ $(cat "$tmp/dev-insertions") == insertion ]] || die 'wrong insertion count'
+    cmp "$admission/$dev_module.ko" "$stage_root/tmp/wave7-development/$dev_hash.ko"
     [[ $(cat "$tmp/dev-start/status") == started-development-diagnostic &&
        $(development_result "$tmp/dev-start" "$stock_boot") == "$fixture_boot" ]] || die 'development result not admitted'
     receipt_sealed start_seal "$tmp/dev-start" start.sha256
@@ -1533,6 +1709,11 @@ FIXTURE
     printf 'changed\n' >>"$tmp/dev-start/development-pins.txt"
     reject receipt_sealed start_seal "$tmp/dev-start" start.sha256
     cp "$tmp/dev-pins" "$tmp/dev-start/development-pins.txt"
+    cp "$tmp/dev-start/stage.stdout" "$tmp/stage-good"
+    sed 's/^staged_sha256=.*/staged_sha256=wrong/' "$tmp/stage-good" >"$tmp/dev-start/stage.stdout"
+    reject development_result "$tmp/dev-start" "$stock_boot"
+    reject receipt_sealed start_seal "$tmp/dev-start" start.sha256
+    cp "$tmp/stage-good" "$tmp/dev-start/stage.stdout"
     for x in development_loaded_note development_boot development_module_sha256; do
         sed "s/^$x=.*/$x=wrong/" "$tmp/dev-output" >"$tmp/dev-start/start.stdout"
         reject development_result "$tmp/dev-start" "$stock_boot"

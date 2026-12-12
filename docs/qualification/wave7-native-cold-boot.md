@@ -872,12 +872,18 @@ kernel and OpenWrt revision; it emits the replacement hash, linked note,
 source revision, actual profile and qualification digest.
 
 The operator-supervised development start reuses the original cold-boot
-transaction and full unexposed observation. Under the existing #404 hold
-and lease, transfer only the admitted replacement into RAM at
-`/tmp/wave7-development/<module_sha256>.ko`, using a regular file and
-non-symlink directory. Do not change `/lib/modules`, the FIT, or the
-original module. The remote program independently rechecks the original
-payload and replacement bytes immediately before one insertion. Use:
+transaction and full unexposed observation. Under the existing #404 hold and lease, the development-start transaction
+automatically transfers the admitted binary to the exact unexposed boot's
+writable tmpfs at `/tmp/wave7-development/<module_sha256>.ko`. The transfer
+checks the original kernel note, boot ID, preflight marker and absent radio
+owners before and after the bounded raw stream. It publishes only a
+length- and digest-verified regular file, refuses conflicting existing
+bytes, and records the stage result in the start seal. Failed staging
+never reaches insertion. It does not change `/lib/modules`, the FIT, or
+the original module. The remote start independently rechecks the full
+original payload and replacement digest immediately before one insertion.
+The supplied timeout is applied separately to staging and observation;
+allow sufficient time on the same lease for both. Use:
 
 ```sh
 scripts/physical-wireless/wave7-cold-boot.sh development-pins "$PINS" "$MODULE_ADMISSION"
