@@ -1748,3 +1748,58 @@ encoding and masked versus full-word predicate tests. Clippy's
 first pass requested a doc paragraph separator, corrected by
 adceb3634cee73e240592030ecb740005a0f08aa (doc only).
 Qualification: admissions/wave7-wsib-pause-20261212.
+
+#### Vendor MXI idle tests and subsequent reset stage
+
+Both exact images contain whal_umac_cmn.c assertion strings:
+PD1 b0410798 (UMXI), b04107f8 (DMXI), b0410848 (PMXI);
+PD2 d043bb78, d043bbd8, d043bc28 respectively.
+PD1 b00624f0 / PD2 d0068410 select UMXI with argument 0,
+DMXI with argument 1; PD1 b006263c / PD2 d0068548 implement PMXI.
+Their predicates are:
+
+| Interface | State word, ==0x211 | FIFO pointer word | Watchdog word, ==0 |
+| --- | --- | --- | --- |
+| UMXI | 0xa300c4 | 0xa30128 | 0xa300f8 |
+| DMXI | 0x9000c4 | 0x900128 | 0x9000f8 |
+| PMXI (PMAC0) | 0xa830c4 | 0xa83128 | 0xa830f8 |
+
+The FIFO check makes four ordered reads a,b,c,d of the same word,
+requiring (((b>>16) XOR (a>>24)) OR ((c>>8) XOR d)) & 0x3f == 0.
+The three predicates latch independently in a bounded 1000-poll
+loop with delay(10), not a simultaneous proof of idle. Exact
+generated QCA5332/QCN6432 UMAC headers identify these UMXI offsets
+as WMAC_GXI_SM_STATES_IX_0 (0x211: read address, write address,
+write data fields all 1), MXI_CMD_FIFO_DBG_STS (four six-bit
+pointers), and GXI_WDOG_WARN_STATUS. DMXI and PMXI routes come
+from the actual instructions, not a purported matching header.
+The option word at PD1 b0464858 / PD2 d04cd1e0 initializes to
+0x250: bits 1/2/3 (UMXI/DMXI/PMXI panic on timeout) are clear.
+The default vendor recovery can thus proceed despite failed
+individual MXI idle checks. Separate stage-ten panic option
+b0471da5/d04d96cd bit3 is likewise initially clear.
+
+Stage 12 PD1 b014de20 -> b00767b4 / PD2 d0168bbc -> d007d870
+requires device 0xa40008 == 0, writes 0x8f0, clears TQM
+prefetch bit3 and TX-enable bit0 in 0xa3c000, delays 5, clears
+0xa40008, and increments a firmware counter. Exact generated
+headers identify 0xa40008 as UMRCM_SOFTRESET: 0x8f0 selects
+MXI, WBM, TQM, TCL and REO; notably does NOT select NOC bit0,
+CMEM bit1, TRC bit8, or debug bit10. The next helper handles
+firmware software-owner cleanup. Stage 14 PD1 b014dd54 / PD2
+d0168ad0 also toggles TQM bit0 set, delay10, clear, delay10, set.
+These are recovery operations, not a retained fabric isolation
+contract. No reset writes added to the candidate.
+
+The pause-only experiment was deliberately frozen before this
+new MXI evidence was found: additional instrumentation can be
+chosen based on its result rather than rebuilding the same
+candidate. Host strict all-target Clippy and formatting passed
+after doc-only adceb363. Exact linked source 559f211b passed
+ARM64 ABI/closure and all 3449 stack frames (max 2048 bytes).
+Module SHA256 7c01349ff56c902a9c372f471132e7b15eb52abfeb4d4dca972c2f16e152ac7e.
+On 2026-12-12 18:15:40Z, verified parked boot
+9d02a4dc-83a0-484b-8a5a-379c5365a0f2, stock env and original
+kernel note; rearmed sealed retained FIT, no image rewrite.
+Receipt admissions/wave7-wsib-pause-physical-trial-20261212/
+armed.sha256, lease.2ha7otI1. Await full cold power transition.
