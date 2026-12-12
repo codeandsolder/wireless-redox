@@ -412,10 +412,10 @@ impl Session {
         index: usize,
         ring: MloRing,
         enabled: bool,
-        expected_engine: &[[u32; 4]; 2],
+        expected_engine: &[u32; 4],
     ) -> Result<(), Error> {
         let mut expected = self.original[member].endpoints[index];
-        expected.engine = expected_engine[member][index];
+        expected.engine = expected_engine[index];
         endpoint.verify(&expected, member, ring, enabled)
     }
 
@@ -426,22 +426,37 @@ impl Session {
         expected_engine: &[[u32; 4]; 2],
     ) -> Result<(), Error> {
         for (member, sample) in current.iter().enumerate() {
-            if sample.boot != self.origins[member].boot
-                || sample.chip != self.original[member].chip
-                || sample.family != self.original[member].family
-            {
-                return Err(Error::Topology(peer::TopologyError::Foreign));
-            }
-            for (index, (ring, endpoint)) in sample
-                .family
-                .rings(sample.chip)
-                .into_iter()
-                .zip(sample.endpoints)
-                .enumerate()
-            {
-                let enabled = endpoint.geometry.configured() && closed[member] & (1 << index) == 0;
-                self.verify_endpoint(&endpoint, member, index, ring, enabled, expected_engine)?;
-            }
+            self.verify_current_member(member, sample, closed[member], &expected_engine[member])?;
+        }
+        Ok(())
+    }
+
+    fn verify_current_member(
+        &self,
+        member: usize,
+        sample: &Sample,
+        closed: u8,
+        expected_engine: &[u32; 4],
+    ) -> Result<(), Error> {
+        let original = self
+            .original
+            .get(member)
+            .ok_or(Error::Topology(peer::TopologyError::Foreign))?;
+        if sample.boot != self.origins[member].boot
+            || sample.chip != original.chip
+            || sample.family != original.family
+        {
+            return Err(Error::Topology(peer::TopologyError::Foreign));
+        }
+        for (index, (ring, endpoint)) in sample
+            .family
+            .rings(sample.chip)
+            .into_iter()
+            .zip(&sample.endpoints)
+            .enumerate()
+        {
+            let enabled = endpoint.geometry.configured() && closed & (1 << index) == 0;
+            self.verify_endpoint(endpoint, member, index, ring, enabled, expected_engine)?;
         }
         Ok(())
     }
@@ -544,7 +559,7 @@ impl Session {
                     index,
                     rings[index],
                     false,
-                    &self.expected_engine,
+                    &self.expected_engine[member],
                 )?;
             }
         }

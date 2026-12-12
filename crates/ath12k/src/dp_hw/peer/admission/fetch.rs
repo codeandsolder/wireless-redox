@@ -98,6 +98,7 @@ pub struct FetchWrite {
     origin: Identity,
     ring: MloRing,
     kind: FetchControl,
+    before: u32,
     word: u32,
 }
 
@@ -133,6 +134,19 @@ impl FetchWrite {
     #[must_use]
     pub const fn kind(self) -> FetchControl {
         self.kind
+    }
+
+    /// Complete original target word expected immediately before publication.
+    #[must_use]
+    pub const fn before(self) -> u32 {
+        self.before
+    }
+
+    /// Check that the target has not changed since the paired observation.
+    /// No rebasing of the write on an unexpected hardware word.
+    #[must_use]
+    pub const fn matches_before(self, actual: u32) -> bool {
+        self.before == actual
     }
 
     /// Full expected register word after the operation.
@@ -339,6 +353,7 @@ impl FetchSession {
         member: usize,
         ring: MloRing,
         kind: FetchControl,
+        before: u32,
         word: u32,
     ) -> Step {
         let operation = FetchWrite {
@@ -346,6 +361,7 @@ impl FetchSession {
             origin: self.session.origins[member],
             ring,
             kind,
+            before,
             word,
         };
         self.pending = Some(operation);
@@ -397,9 +413,15 @@ impl FetchSession {
         for (member, sample) in self.original().iter().enumerate() {
             for (index, ring) in sample.family.rings(sample.chip).into_iter().enumerate() {
                 if sample.endpoints[index].geometry.configured()
-                    && timers[member][index].is_some_and(|timer| timer != 0)
+                    && let Some(timer) = timers[member][index].filter(|&timer| timer != 0)
                 {
-                    return Ok(Some(self.propose(member, ring, FetchControl::Timer, 0)));
+                    return Ok(Some(self.propose(
+                        member,
+                        ring,
+                        FetchControl::Timer,
+                        timer,
+                        0,
+                    )));
                 }
             }
         }
@@ -417,6 +439,7 @@ impl FetchSession {
                         member,
                         ring,
                         FetchControl::Interval,
+                        engine.raw(),
                         engine.without_interval(),
                     )));
                 }
@@ -426,6 +449,43 @@ impl FetchSession {
             .next(current)
             .map(|op| op.map(Step::Enable))
             .map_err(Into::into)
+    }
+
+    /// Reobserve one still-running member immediately before its original OFF.
+    /// This includes its RXDMA endpoints, unlike the independent host readback.
+    /// No operation can be created through this check.
+    ///
+    /// # Errors
+    /// Incomplete closure, foreign observation or any changed/active control.
+    pub fn verify_member(
+        &self,
+        member: usize,
+        sample: &Sample,
+        prefetch: &PrefetchSample,
+    ) -> Result<(), Error> {
+        if !self.complete() {
+            return Err(AdmissionError::NotHeld.into());
+        }
+        let original = self
+            .original()
+            .get(member)
+            .ok_or(AdmissionError::Topology(peer::TopologyError::Foreign))?;
+        self.session.verify_current_member(
+            member,
+            sample,
+            self.session.closed[member],
+            &self.session.expected_engine[member],
+        )?;
+        prefetch.verify_origin(original)?;
+        for (index, ring) in original.family.rings(original.chip).into_iter().enumerate() {
+            verify_timer(
+                member,
+                ring,
+                self.timers[member][index],
+                prefetch.consumers[index],
+            )?;
+        }
+        Ok(())
     }
 
     fn verify_host_timers(

@@ -176,6 +176,11 @@ fn firmware_mlo_write_changes_only_qualified_local_enable_bit() -> Result<(), Er
     {
         let disable = MloEnable::new(ring, 0x43, false).ok_or(Error::LengthMismatch)?;
         assert_eq!(disable.word(), 3);
+        assert!(disable.matches_before(0x43));
+        assert!(disable.matches_before(0xc3));
+        assert!(!disable.matches_before(3));
+        assert!(!disable.matches_before(0x143));
+        assert!(!disable.matches_before(0xdead_c0de));
         assert!(disable.matches(3));
         assert!(disable.matches(0x83));
         assert!(!disable.matches(0x43));
@@ -183,6 +188,11 @@ fn firmware_mlo_write_changes_only_qualified_local_enable_bit() -> Result<(), Er
         let restore = MloEnable::new(ring, 3, true).ok_or(Error::LengthMismatch)?;
         assert_eq!(restore.word(), 0x43);
         assert!(restore.matches(0x43));
+        assert!(restore.matches_before(3));
+        assert!(!restore.matches_before(0x43));
+        let already_disabled = MloEnable::new(ring, 3, false).ok_or(Error::LengthMismatch)?;
+        assert!(already_disabled.matches_before(3));
+        assert!(!already_disabled.matches_before(0x43));
         let mut bytes = [0; 30];
         assert_eq!(Command::Mlo(disable).encode(0xabcd, &mut bytes)?, 30);
         let [a, b, c, d] = address.to_le_bytes();

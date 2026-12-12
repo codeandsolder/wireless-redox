@@ -304,37 +304,53 @@ impl<'a, P: htc::Protocol> Pair<'a, P> {
     }
 
     #[inline(never)]
+    fn sample_member(&self, member: usize, origin: Identity, family: PeerMlo) -> Result<Sample> {
+        let chip = *CHIPS.get(member).ok_or(EINVAL)?;
+        Sample::read(origin.boot, chip, family, |word| {
+            self.read(member, origin, word)
+        })
+        .map_err(|reason| {
+            pr_warn!(
+                "Wave7 pre-OFF peer sample failed: {:?} {:?} {:?}\n",
+                family,
+                chip,
+                reason
+            );
+            EIO
+        })
+    }
+
+    #[inline(never)]
     fn sample(&self, origins: [Identity; 2], family: PeerMlo) -> Result<[Sample; 2]> {
-        let read = |member: usize| {
-            Sample::read(origins[member].boot, CHIPS[member], family, |word| {
-                self.read(member, origins[member], word)
-            })
-            .map_err(|reason| {
-                pr_warn!(
-                    "Wave7 pre-OFF peer sample failed: {:?} {:?} {:?}\n",
-                    family,
-                    CHIPS[member],
-                    reason
-                );
-                EIO
-            })
-        };
-        Ok([read(0)?, read(1)?])
+        Ok([
+            self.sample_member(0, origins[0], family)?,
+            self.sample_member(1, origins[1], family)?,
+        ])
+    }
+
+    #[inline(never)]
+    fn peer_prefetch_member(
+        &self,
+        member: usize,
+        origin: Identity,
+        family: PeerMlo,
+    ) -> Result<PrefetchSample> {
+        let chip = *CHIPS.get(member).ok_or(EINVAL)?;
+        PrefetchSample::read(origin.boot, chip, family, |word| {
+            let command = Command::Read(word);
+            match self.diagnostic(member, origin, command) {
+                Ok(Reply::Read(value)) => Ok(value),
+                result => Err(diagnostic_failure(member, command, result)),
+            }
+        })
     }
 
     #[inline(never)]
     fn peer_prefetch(&self, origins: [Identity; 2], family: PeerMlo) -> Result<Prefetch> {
-        let read = |member: usize| {
-            let origin = origins[member];
-            PrefetchSample::read(origin.boot, CHIPS[member], family, |word| {
-                let command = Command::Read(word);
-                match self.diagnostic(member, origin, command) {
-                    Ok(Reply::Read(value)) => Ok(value),
-                    result => Err(diagnostic_failure(member, command, result)),
-                }
-            })
-        };
-        Ok([read(0)?, read(1)?])
+        Ok([
+            self.peer_prefetch_member(0, origins[0], family)?,
+            self.peer_prefetch_member(1, origins[1], family)?,
+        ])
     }
 
     fn prefetch(&self) -> Result<[tqm::Observation; 2]> {
@@ -555,30 +571,52 @@ impl Owner {
             else {
                 return Ok(());
             };
-            match operation {
-                Step::Fetch(operation) => {
-                    pr_info!(
-                        "Wave7 peer fetch clear: member={} ring={:?} control={:?} word={:#x}\n",
-                        operation.member(),
-                        operation.ring(),
-                        operation.kind(),
-                        operation.word()
-                    );
-                    pair.write(
-                        operation.member(),
-                        operation.origin(),
-                        Command::MloFetch(operation),
-                    )?;
-                }
-                Step::Enable(operation) => {
-                    pair.write(
-                        operation.member,
-                        operation.origin,
-                        Command::Mlo(operation.control),
-                    )?;
-                }
-            }
+            Self::publish_peer_step(pair, operation)?;
         }
+    }
+
+    // The full-pair observation spans many QMI transactions. Recheck
+    // the exact target word as the final read before submitting a write.
+    // The pending operation is already retained, even if this read fails.
+    #[inline(never)]
+    fn publish_peer_step<P: htc::Protocol>(pair: &Pair<'_, P>, step: Step) -> Result {
+        let (member, origin, register, command) = match step {
+            Step::Fetch(operation) => (
+                operation.member(),
+                operation.origin(),
+                operation.register().ok_or(EINVAL)?,
+                Command::MloFetch(operation),
+            ),
+            Step::Enable(operation) => (
+                operation.member,
+                operation.origin,
+                operation.control.ring().control(),
+                Command::Mlo(operation.control),
+            ),
+        };
+        let actual = pair.read(member, origin, register)?;
+        let matches = match step {
+            Step::Fetch(operation) => operation.matches_before(actual),
+            Step::Enable(operation) => operation.control.matches_before(actual),
+        };
+        if !matches {
+            pr_warn!(
+                "Wave7 peer target changed before publication: member={} register={:#x} observed={:#x} step={:#x?}\n",
+                member,
+                register.offset(),
+                actual,
+                step
+            );
+            return Err(EBUSY);
+        }
+        pr_info!(
+            "Wave7 peer gate publication: member={} register={:#x} original={:#x} step={:#x?}\n",
+            member,
+            register.offset(),
+            actual,
+            step
+        );
+        pair.write(member, origin, command)
     }
 
     #[inline(never)]
@@ -596,6 +634,13 @@ impl Owner {
                 reason
             );
             report_peer_sample(&original);
+            for (member, sample) in prefetch.iter().enumerate() {
+                pr_warn!(
+                    "Wave7 original peer prefetch rejected: member={} sample={:#x?}\n",
+                    member,
+                    sample
+                );
+            }
             reason
         })
     }
@@ -793,6 +838,33 @@ impl Owner {
         Ok(())
     }
 
+    // Only the selected radio still has a live command lane after the
+    // first OFF. Verify its original RXDMA and TQM fetch controls directly
+    // rather than inferring them from the other member's host mapping.
+    #[inline(never)]
+    fn verify_peer_member<P: htc::Protocol>(
+        &self,
+        pair: &Pair<'_, P>,
+        member: usize,
+        origin: Identity,
+    ) -> Result {
+        for (family, session) in [(PeerMlo::RxDmaReo, &self.rx), (PeerMlo::Tqm, &self.tx)] {
+            let session = session.as_ref().ok_or(EINVAL)?;
+            let current = pair.sample_member(member, origin, family)?;
+            let prefetch = pair.peer_prefetch_member(member, origin, family)?;
+            session.verify_member(member, &current, &prefetch).map_err(|reason| {
+                pr_warn!("Wave7 final peer member check failed: member={} family={:?} reason={:#x?}\n", member, family, reason);
+                pr_warn!("Wave7 final peer member prefetch: member={} sample={:#x?}\n", member, prefetch);
+                for (index, endpoint) in current.endpoints.iter().enumerate() {
+                    pr_warn!("Wave7 final peer comparison: member={} ring={:?} original={:#x?} observed={:#x?}\n",
+                        member, family.rings(current.chip)[index], session.original()[member].endpoints[index], endpoint);
+                }
+                EBUSY
+            })?;
+        }
+        Ok(())
+    }
+
     /// Hold both originally qualified peer families, then obtain the
     /// original paired WLAN OFF acknowledgements. Success does not
     /// establish local idle or interconnect isolation.
@@ -827,6 +899,7 @@ impl Owner {
             if self.off[member].is_none() {
                 #[cfg(wireless_redox_powered_idle_trial)]
                 self.verify_early_member(pair, member, origin)?;
+                self.verify_peer_member(pair, member, origin)?;
                 self.off[member] = Some(pair.off(member, origin)?);
             }
             self.host_held(pair)?;
