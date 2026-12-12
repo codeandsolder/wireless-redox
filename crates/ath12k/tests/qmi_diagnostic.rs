@@ -3,7 +3,8 @@ use wireless_ath12k::ce_hw::Chip;
 use wireless_ath12k::qmi::{
     Datagram, Error, FirmwareResult, Header, Kind, MessageId,
     diagnostic::{
-        Command, MloEnable, PeerMlo, ReadResult, RegisterWord, Reply, TqmCache, TqmPrefetch,
+        Command, DmacPair, DmacPairError, DmacPreReset, MloEnable, PeerMlo, ReadResult,
+        RegisterWord, Reply, TqmCache, TqmPrefetch,
     },
 };
 
@@ -195,4 +196,81 @@ fn firmware_mlo_write_changes_only_qualified_local_enable_bit() -> Result<(), Er
         }
     }
     Ok(())
+}
+
+#[test]
+fn firmware_stage_zero_clears_only_enable_on_original_dmac_register() -> Result<(), Error> {
+    let gate = DmacPreReset::from_enabled(0x7ab5).ok_or(Error::LengthMismatch)?;
+    let mut out = [0; 30];
+    assert_eq!(
+        Command::DmacPreReset(gate).message(),
+        MessageId::ATHDIAG_WRITE
+    );
+    assert_eq!(Command::DmacPreReset(gate).encode(0xabcd, &mut out)?, 30);
+    assert_eq!(
+        out,
+        [
+            0, 0xcd, 0xab, 0x31, 0, 23, 0, 1, 4, 0, 0x78, 0x40, 0x94, 0, 2, 4, 0, 0, 0, 0, 0, 3, 6,
+            0, 4, 0, 0xb4, 0x7a, 0, 0,
+        ]
+    );
+    assert_eq!(gate.word(), 0x7ab4);
+    for unavailable_or_disabled in [0, 0x7ab4, u32::MAX, 0xdead_c0de] {
+        assert!(DmacPreReset::from_enabled(unavailable_or_disabled).is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn paired_stage_zero_skips_closed_member_and_preserves_every_other_bit() {
+    use core::cell::Cell;
+    let words = Cell::new([0x1234, 0x8abc_def1]);
+    let writes = Cell::new(0);
+    let result = DmacPair::close(
+        || Ok::<_, ()>(words.get()),
+        |member, gate| {
+            assert_eq!(member, 1);
+            let mut observed = words.get();
+            observed[member] = gate.word();
+            words.set(observed);
+            writes.set(writes.get() + 1);
+            Ok(())
+        },
+    );
+    assert_eq!(
+        result,
+        Ok(DmacPair {
+            original: [0x1234, 0x8abc_def1],
+            held: [0x1234, 0x8abc_def0],
+        })
+    );
+    assert_eq!(writes.get(), 1);
+}
+
+#[test]
+fn paired_stage_zero_stops_after_refusal_or_unexpected_peer_change() {
+    use core::cell::Cell;
+    for fault in 0..3 {
+        let words = Cell::new([0x11, if fault == 0 { u32::MAX } else { 0x21 }]);
+        let writes = Cell::new(0);
+        let result = DmacPair::close(
+            || Ok::<_, ()>(words.get()),
+            |member, gate| {
+                assert_eq!(member, 0);
+                writes.set(writes.get() + 1);
+                if fault == 1 {
+                    return Err(());
+                }
+                words.set([gate.word(), 0x23]);
+                Ok(())
+            },
+        );
+        let expected = match fault {
+            0 => DmacPairError::Unavailable,
+            1 => DmacPairError::Access(()),
+            _ => DmacPairError::Changed,
+        };
+        assert_eq!(result, Err(expected));
+        assert_eq!(writes.get(), usize::from(fault != 0));
+    }
 }

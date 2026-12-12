@@ -394,6 +394,8 @@ pub(crate) struct Owner {
     cache_prepare_deadline: Option<u64>,
     cache_probe: Option<KBox<wireless_ath12k::reo::CacheProbe<Error>>>,
     cache_recheck_failure: Option<Error>,
+    #[cfg(wireless_redox_powered_idle_trial)]
+    early_dmac: Option<[u32; 2]>,
     off_started: bool,
     off: [Option<Off>; 2],
 }
@@ -411,6 +413,8 @@ impl Owner {
             cache_prepare_deadline: None,
             cache_probe: None,
             cache_recheck_failure: None,
+            #[cfg(wireless_redox_powered_idle_trial)]
+            early_dmac: None,
             off_started: false,
             off: [None, None],
         })
@@ -706,6 +710,20 @@ impl Owner {
         for (member, origin) in self.origins.into_iter().enumerate() {
             self.host_held(pair)?;
             if self.off[member].is_none() {
+                #[cfg(wireless_redox_powered_idle_trial)]
+                if let Some(held) = self.early_dmac {
+                    use wireless_ath12k::qmi::diagnostic::DmacPreReset;
+                    let actual = pair.read(member, origin, DmacPreReset::REGISTER)?;
+                    pr_info!(
+                        "Wave7 early DMAC pre-OFF: member={} held={:#x} observed={:#x}\n",
+                        member,
+                        held[member],
+                        actual
+                    );
+                    if actual != held[member] {
+                        return Err(EBUSY);
+                    }
+                }
                 self.off[member] = Some(pair.off(member, origin)?);
             }
             self.host_held(pair)?;
@@ -797,6 +815,68 @@ impl PoweredStops {
         Ok(())
     }
 
+    /// Sample the three earlier firmware pre-reset stages through the
+    /// original live WLFW lane, never through direct host LMAC MMIO.
+    /// Explicit firmware refusals and unavailable words are evidence;
+    /// transport or identity failures terminate the diagnostic.
+    #[cfg(wireless_redox_powered_idle_trial)]
+    #[inline(never)]
+    fn observe_early_gates<P: htc::Protocol>(&self, pair: &Pair<'_, P>, phase: &str) -> Result {
+        self.pre_off.matches(pair)?;
+        if self.pre_off.off_started {
+            return Err(EBUSY);
+        }
+        for (member, origin) in self.pre_off.origins.into_iter().enumerate() {
+            for offset in [0x0094_4078, 0x00aa_12b8, 0x00b3_c000, 0x00b3_d01c] {
+                let command = Command::Read(RegisterWord::new(offset).ok_or(EINVAL)?);
+                let reply = pair.diagnostic(member, origin, command);
+                match reply {
+                    Ok(Reply::Read(value)) => pr_info!(
+                        "Wave7 early pre-reset sample: phase={} member={} register={:#x} reply={:?}\n",
+                        phase,
+                        member,
+                        offset,
+                        value
+                    ),
+                    result => return Err(diagnostic_failure(member, command, result)),
+                }
+            }
+        }
+        self.pre_off.matches(pair)
+    }
+
+    /// Exercise only firmware stage 0, after the proven paired peer and
+    /// REO cache sequence but while the original WLFW lane is still live.
+    /// Stage 1 also changes firmware state; stage 2 resets the WSIB.
+    /// Neither is reproduced by an isolated register write.
+    #[cfg(wireless_redox_powered_idle_trial)]
+    #[inline(never)]
+    fn close_early_dmac<P: htc::Protocol>(&mut self, pair: &Pair<'_, P>) -> Result {
+        use wireless_ath12k::qmi::diagnostic::{DmacPair, DmacPreReset};
+        self.pre_off.matches(pair)?;
+        if self.pre_off.off_started || self.pre_off.early_dmac.is_some() {
+            return Err(EBUSY);
+        }
+        let origins = self.pre_off.origins;
+        let result = DmacPair::close(
+            || {
+                self.pre_off.host_held(pair)?;
+                Ok([
+                    pair.read(0, origins[0], DmacPreReset::REGISTER)?,
+                    pair.read(1, origins[1], DmacPreReset::REGISTER)?,
+                ])
+            },
+            |member, gate| pair.write(member, origins[member], Command::DmacPreReset(gate)),
+        );
+        pr_info!("Wave7 early DMAC pre-reset: result={:?}\n", result);
+        let held = result.map_err(|reason| match reason {
+            wireless_ath12k::qmi::diagnostic::DmacPairError::Access(error) => error,
+            _ => EIO,
+        })?;
+        self.pre_off.early_dmac = Some(held.held);
+        self.pre_off.matches(pair)
+    }
+
     /// Reversible cache diagnostic on the same retained powered-stop
     /// cursor. Preserve both original host-source plans before issuing
     /// any diagnostic gate writes, and never permit a failed probe to
@@ -808,7 +888,16 @@ impl PoweredStops {
     ) -> Result<[wireless_ath12k::reo::CacheRestore; 2]> {
         self.pre_off.matches(pair)?;
         self.prepare_sources(pair)?;
-        self.pre_off.probe_reo(pair)
+        #[cfg(wireless_redox_powered_idle_trial)]
+        self.observe_early_gates(pair, "before-peer-hold")?;
+        let receipts = self.pre_off.probe_reo(pair)?;
+        #[cfg(wireless_redox_powered_idle_trial)]
+        {
+            self.observe_early_gates(pair, "after-cache-restore")?;
+            self.close_early_dmac(pair)?;
+            self.observe_early_gates(pair, "after-stage-zero")?;
+        }
+        Ok(receipts)
     }
 
     /// Hold the actual qualified local stages in the observed order.
