@@ -222,3 +222,60 @@ fn private_association_join_requires_original_endpoint() -> Result<(), Error> {
     owner.join(queue.closed(None)?)?;
     Ok(())
 }
+
+#[test]
+fn pause_preserves_fifo_and_original_retry_without_faking_association_close() -> Result<(), Error> {
+    let mut queue = Queue::new(NonZeroU64::MIN, [None, None, None])?;
+    queue.up()?;
+    let active = queue.activate(42)?;
+    queue.push(1).map_err(|_| Error::Storage)?;
+    queue.push(2).map_err(|_| Error::Storage)?;
+    let (ticket, packet) = queue.dispatch()?.ok_or(Error::Storage)?;
+    let pause = queue.pause()?;
+    assert_eq!(queue.paused_joined(pause), Err(Error::Busy));
+    assert_eq!(queue.resume(pause), Err(Error::Busy));
+    assert_eq!(queue.active(), None);
+    assert!(!queue.writable());
+    assert!(matches!(queue.push(3), Err(Rejected::Paused(3))));
+    assert!(queue.dispatch()?.is_none());
+    assert!(queue.discard().is_none());
+    assert_eq!(queue.closed(Some(active)), Err(Error::Busy));
+    queue
+        .retry(ticket, packet.into_parts().1)
+        .map_err(|e| e.reason)?;
+    queue.paused_joined(pause)?;
+    assert_eq!(queue.pending(), 2);
+    queue.resume(pause)?;
+    assert_eq!(queue.active(), Some(active));
+    for owner in [1, 2] {
+        let (ticket, packet) = queue.dispatch()?.ok_or(Error::Storage)?;
+        assert_eq!(packet.into_parts(), (active, owner));
+        queue.complete(ticket)?;
+    }
+    let next = queue.pause()?;
+    assert_ne!(pause, next);
+    assert_eq!(queue.resume(pause), Err(Error::Dispatch));
+    queue.resume(next)?;
+    Ok(())
+}
+
+#[test]
+fn pause_does_not_resurrect_stopped_or_removed_endpoint() -> Result<(), Error> {
+    let mut queue = Queue::<u8, u8, _>::new(NonZeroU64::MIN, [None])?;
+    queue.up()?;
+    let old = queue.activate(1)?;
+    let pause = queue.pause()?;
+    queue.down();
+    assert_eq!(queue.up(), Err(Error::Busy));
+    let _ = queue.closed(Some(old))?;
+    queue.resume(pause)?;
+    assert_eq!(queue.state(), State::Down);
+    assert_eq!(queue.active(), None);
+    queue.up()?;
+    assert_ne!(queue.activate(1)?, old);
+    let next = queue.pause()?;
+    queue.remove();
+    assert_eq!(queue.resume(next), Err(Error::Dispatch));
+    assert_eq!(queue.up(), Err(Error::State));
+    Ok(())
+}

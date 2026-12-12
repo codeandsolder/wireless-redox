@@ -205,6 +205,8 @@ pub enum Rejected<T> {
     Closed(T),
     /// Queue is full: stop the netdev queue and leave the skb with Linux.
     Full(T),
+    /// Temporarily paused: Linux retains the exact packet for retry.
+    Paused(T),
 }
 
 /// Failed retry retains the original packet. Closing admission consumes
@@ -239,6 +241,14 @@ pub struct Dispatch {
     serial: NonZeroU64,
 }
 
+/// Exact reversible pause of one host endpoint, not association closure.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[must_use]
+pub struct Pause {
+    endpoint: NonZeroU64,
+    serial: NonZeroU64,
+}
+
 /// Original packet and its process-context dispatch completion identity.
 pub type Work<R, T> = (Dispatch, Packet<R, T>);
 
@@ -251,6 +261,8 @@ pub struct Queue<R, T, S> {
     last: Option<Activation<R>>,
     serial: u64,
     dispatch_serial: u64,
+    pause_serial: u64,
+    pause: Option<Pause>,
     dispatch: Option<(Dispatch, Activation<R>)>,
     head: usize,
     count: usize,
@@ -276,6 +288,8 @@ impl<R: Copy + Eq, T, S: AsMut<[Option<Packet<R, T>>]> + AsRef<[Option<Packet<R,
             last: None,
             serial: 0,
             dispatch_serial: 0,
+            pause_serial: 0,
+            pause: None,
             dispatch: None,
             head: 0,
             count: 0,
@@ -299,7 +313,69 @@ impl<R: Copy + Eq, T, S: AsMut<[Option<Packet<R, T>>]> + AsRef<[Option<Packet<R,
     /// Current association activation, if data admission is open.
     #[must_use = "use the exact current activation"]
     pub const fn active(&self) -> Option<Activation<R>> {
-        self.active
+        if self.pause.is_some() {
+            None
+        } else {
+            self.active
+        }
+    }
+
+    /// Close new TX/RX admission, retaining the exact activation, queued
+    /// packets and any running dispatch. No physical join is implied.
+    ///
+    /// # Errors
+    /// Removed endpoint, existing pause, or exhausted identity.
+    pub fn pause(&mut self) -> Result<Pause, Error> {
+        if self.state == State::Removed {
+            return Err(Error::State);
+        }
+        if self.pause.is_some() {
+            return Err(Error::Busy);
+        }
+        let serial = self
+            .pause_serial
+            .checked_add(1)
+            .and_then(NonZeroU64::new)
+            .ok_or(Error::Exhausted)?;
+        let pause = Pause {
+            endpoint: self.endpoint,
+            serial,
+        };
+        self.pause_serial = serial.get();
+        self.pause = Some(pause);
+        Ok(pause)
+    }
+
+    /// Whether this endpoint has a temporary admission closure.
+    #[must_use]
+    pub const fn is_paused(&self) -> bool {
+        self.pause.is_some()
+    }
+
+    /// Verify the original pause after the platform joins TX and RX.
+    /// Queued CPU owners intentionally remain retained.
+    ///
+    /// # Errors
+    /// Stale receipt or outstanding synchronous dispatch.
+    pub fn paused_joined(&self, pause: Pause) -> Result<(), Error> {
+        if self.pause != Some(pause) {
+            return Err(Error::Dispatch);
+        }
+        if self.dispatch.is_some() {
+            return Err(Error::Busy);
+        }
+        Ok(())
+    }
+
+    /// Reopen the exact joined pause without resurrecting a closed
+    /// association or changing its activation identity.
+    ///
+    /// # Errors
+    /// Stale receipt or outstanding dispatch.
+    pub fn resume(&mut self, pause: Pause) -> Result<(), Error> {
+        self.paused_joined(pause)?;
+        self.pause = None;
+        Ok(())
     }
 
     /// Match the exact last committed activation even if the host worker
@@ -342,7 +418,7 @@ impl<R: Copy + Eq, T, S: AsMut<[Option<Packet<R, T>>]> + AsRef<[Option<Packet<R,
     /// Whether a new packet fits the original active queue.
     #[must_use = "serialize queue stop/wake with this state"]
     pub fn writable(&self) -> bool {
-        self.active.is_some()
+        self.active().is_some()
             && self.count + usize::from(self.dispatch.is_some()) < self.slots.as_ref().len()
     }
 
@@ -352,6 +428,9 @@ impl<R: Copy + Eq, T, S: AsMut<[Option<Packet<R, T>>]> + AsRef<[Option<Packet<R,
     pub fn up(&mut self) -> Result<(), Error> {
         if self.state == State::Removed {
             return Err(Error::State);
+        }
+        if self.pause.is_some() {
+            return Err(Error::Busy);
         }
         if self.state == State::Down && !self.drained() {
             return Err(Error::Busy);
@@ -367,7 +446,7 @@ impl<R: Copy + Eq, T, S: AsMut<[Option<Packet<R, T>>]> + AsRef<[Option<Packet<R,
         if self.state != State::Up {
             return Err(Error::State);
         }
-        if self.active.is_some() || !self.drained() {
+        if self.pause.is_some() || self.active.is_some() || !self.drained() {
             return Err(Error::Busy);
         }
         let serial = self
@@ -403,6 +482,7 @@ impl<R: Copy + Eq, T, S: AsMut<[Option<Packet<R, T>>]> + AsRef<[Option<Packet<R,
     pub const fn remove(&mut self) {
         self.deactivate();
         self.state = State::Removed;
+        self.pause = None;
     }
 
     /// All original host packet owners have been returned or consumed.
@@ -418,6 +498,9 @@ impl<R: Copy + Eq, T, S: AsMut<[Option<Packet<R, T>>]> + AsRef<[Option<Packet<R,
         let Some(activation) = self.active else {
             return Err(Rejected::Closed(owner));
         };
+        if self.pause.is_some() {
+            return Err(Rejected::Paused(owner));
+        }
         let slots = self.slots.as_mut();
         if self.count + usize::from(self.dispatch.is_some()) == slots.len() {
             return Err(Rejected::Full(owner));
@@ -452,7 +535,7 @@ impl<R: Copy + Eq, T, S: AsMut<[Option<Packet<R, T>>]> + AsRef<[Option<Packet<R,
     /// # Errors
     /// Another dispatch is outstanding or its identity is exhausted.
     pub fn dispatch(&mut self) -> Result<Option<Work<R, T>>, Error> {
-        if self.active.is_none() || self.count == 0 {
+        if self.active().is_none() || self.count == 0 {
             return Ok(None);
         }
         if self.dispatch.is_some() {
