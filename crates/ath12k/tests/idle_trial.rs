@@ -743,3 +743,19 @@ fn malformed_block_status_preserves_raw_evidence_and_restores() -> Result<(), St
     assert_restored(&session, &hw)?;
     Ok(())
 }
+
+#[test]
+fn firmware_general_gate_configuration_is_retained_across_idle_request() -> Result<(), String> {
+    let mut hw = Hardware::new()?;
+    for member in 0..2 {
+        hw.set(member, 0xa3_4000, 0x60);
+    }
+    let mut session = trial(1000, 4)?;
+    start(&mut session, &mut hw);
+    assert_eq!(finish(&mut session, &mut hw)?, Outcome::NotIndicated);
+    assert_restored(&session, &hw)?;
+    for regs in &hw.registers {
+        assert_eq!(regs.get(&0xa3_4000), Some(&0x60));
+    }
+    Ok(())
+}

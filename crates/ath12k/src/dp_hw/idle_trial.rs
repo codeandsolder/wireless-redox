@@ -18,6 +18,8 @@ use crate::{ce_hw::Chip, srng_hw::Register, transport::BootIdentity};
 pub const REQUEST: Register = device(0x00a4_00cc);
 /// Physically qualified WBM general-enable configuration (mode 22).
 const WBM_ENABLED: u32 = 0x7d;
+/// Exact firmware WBM pre-reset mask held, not a drain witness.
+const WBM_GENERAL_STOPPED: u32 = 0x60;
 
 /// The normal controller and separately bracketed WBM configuration.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -66,6 +68,7 @@ impl Sample {
     pub fn baseline(self) -> Option<Baseline> {
         if self.idle.before.request & !0xffff != 0
             || self.idle.before.request & 1 != 0
+            || !matches!(self.wbm_before, WBM_ENABLED | WBM_GENERAL_STOPPED)
             || self.idle.before.request_override != 0
             || self.idle.before.fsm != 1
             || self.idle.before.response_override != 0
@@ -79,6 +82,7 @@ impl Sample {
         let baseline = Baseline {
             boot: self.idle.boot(),
             control: self.idle.before,
+            wbm: self.wbm_before,
         };
         baseline.matches(self, false).then_some(baseline)
     }
@@ -90,6 +94,7 @@ impl Sample {
 pub struct Baseline {
     boot: BootIdentity,
     control: IdleControl,
+    wbm: u32,
 }
 
 impl Baseline {
@@ -129,8 +134,8 @@ impl Baseline {
             && sample.idle.before == expected
             && sample.idle.after == expected
             && sample.idle.reo_flush_control == 3
-            && sample.wbm_before == WBM_ENABLED
-            && sample.wbm_after == WBM_ENABLED
+            && sample.wbm_before == self.wbm
+            && sample.wbm_after == self.wbm
     }
 }
 

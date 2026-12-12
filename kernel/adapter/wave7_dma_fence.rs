@@ -510,6 +510,29 @@ mod linux {
         }
     }
 
+    impl dp_hw::general_stop::Io for MloIo<'_> {
+        type Error = Error;
+
+        fn sample(&mut self, member: usize) -> Result<dp_hw::general_stop::Sample> {
+            self.0
+                .get(member)
+                .ok_or(EINVAL)?
+                .with(|armed| armed.fixed_mapping()?.observe_general_stop())
+        }
+
+        fn clear(
+            &mut self,
+            member: usize,
+            gate: dp_hw::general_stop::Gate,
+            expected: u32,
+        ) -> Result<u32> {
+            self.0
+                .get(member)
+                .ok_or(EINVAL)?
+                .with(|armed| armed.fixed_mapping()?.clear_general_stop(gate, expected))
+        }
+    }
+
     impl dp_hw::idle_trial::Io for MloIo<'_> {
         type Error = Error;
 
@@ -525,7 +548,10 @@ mod linux {
                 .with(|armed| armed.fixed_mapping()?.observe_umac_idle_trial())
         }
 
-        fn block_sample(&mut self, member: usize) -> Result<dp_hw::observation::BlockIdleObservation> {
+        fn block_sample(
+            &mut self,
+            member: usize,
+        ) -> Result<dp_hw::observation::BlockIdleObservation> {
             self.0
                 .get(member)
                 .ok_or(EINVAL)?
@@ -908,8 +934,10 @@ mod linux {
             validate_group(firmware[0], firmware[1])?;
             let boots = [self.owner.boot(), peer.owner.boot()];
             let [first, second] = destinations;
-            if admission.boots() != boots || parser.boots() != boots
-                || [first.boot(), second.boot()] != boots {
+            if admission.boots() != boots
+                || parser.boots() != boots
+                || [first.boot(), second.boot()] != boots
+            {
                 return Err(EINVAL);
             }
             validate_powered_member(&self.owner, firmware[0])?;
@@ -917,18 +945,99 @@ mod linux {
             firmware[0].with_powered_group(firmware[1], || {
                 self.verify_receive_held(stops[0])?;
                 peer.verify_receive_held(stops[1])?;
-                admission.verify_closed(&mut MloIo([&self.owner, &peer.owner])).map_err(admission_error)?;
-                parser.verify(&mut MloIo([&self.owner, &peer.owner])).map_err(parser_error)?;
-                self.owner.with(|armed| armed.fixed_mapping()?.prepare_host_ring_stop(first))?;
-                peer.owner.with(|armed| armed.fixed_mapping()?.prepare_host_ring_stop(second))?;
-                self.owner.with(|armed| armed.fixed_mapping()?.halt_host_rings(first))?;
-                peer.owner.with(|armed| armed.fixed_mapping()?.halt_host_rings(second))?;
+                admission
+                    .verify_closed(&mut MloIo([&self.owner, &peer.owner]))
+                    .map_err(admission_error)?;
+                parser
+                    .verify(&mut MloIo([&self.owner, &peer.owner]))
+                    .map_err(parser_error)?;
+                self.owner
+                    .with(|armed| armed.fixed_mapping()?.prepare_host_ring_stop(first))?;
+                peer.owner
+                    .with(|armed| armed.fixed_mapping()?.prepare_host_ring_stop(second))?;
+                self.owner
+                    .with(|armed| armed.fixed_mapping()?.halt_host_rings(first))?;
+                peer.owner
+                    .with(|armed| armed.fixed_mapping()?.halt_host_rings(second))?;
                 self.verify_receive_held(stops[0])?;
                 peer.verify_receive_held(stops[1])?;
-                admission.verify_closed(&mut MloIo([&self.owner, &peer.owner])).map_err(admission_error)?;
-                parser.verify(&mut MloIo([&self.owner, &peer.owner])).map_err(parser_error)?;
-                self.owner.with(|armed| armed.fixed_mapping()?.verify_host_rings_held(first))?;
-                peer.owner.with(|armed| armed.fixed_mapping()?.verify_host_rings_held(second))
+                admission
+                    .verify_closed(&mut MloIo([&self.owner, &peer.owner]))
+                    .map_err(admission_error)?;
+                parser
+                    .verify(&mut MloIo([&self.owner, &peer.owner]))
+                    .map_err(parser_error)?;
+                self.owner
+                    .with(|armed| armed.fixed_mapping()?.verify_host_rings_held(first))?;
+                peer.owner
+                    .with(|armed| armed.fixed_mapping()?.verify_host_rings_held(second))
+            })
+        }
+
+        /// Apply the firmware's additional WBM/REO general gates after
+        /// both original host completion inventories are stopped.
+        #[inline(never)]
+        pub(crate) fn halt_general_group(
+            &mut self,
+            peer: &mut Self,
+            firmware: [&UserPd; 2],
+            stops: [&dp_hw::HostSourceStop; 2],
+            destinations: [&dp_hw::HostDestinationStop; 2],
+            admission: &mut dp_hw::wbm::admission::Session,
+            parser: &mut dp_hw::wbm::parser::Session,
+            general: &mut dp_hw::general_stop::Session,
+        ) -> Result {
+            validate_group(firmware[0], firmware[1])?;
+            let boots = [self.owner.boot(), peer.owner.boot()];
+            if general.boots() != boots
+                || admission.boots() != boots
+                || parser.boots() != boots
+                || destinations.map(dp_hw::HostDestinationStop::boot) != boots
+            {
+                return Err(EINVAL);
+            }
+            validate_powered_member(&self.owner, firmware[0])?;
+            validate_powered_member(&peer.owner, firmware[1])?;
+            firmware[0].with_powered_group(firmware[1], || {
+                self.verify_receive_held(stops[0])?;
+                peer.verify_receive_held(stops[1])?;
+                let mut io = MloIo([&self.owner, &peer.owner]);
+                admission.verify_closed(&mut io).map_err(admission_error)?;
+                parser.verify(&mut io).map_err(parser_error)?;
+                self.owner.with(|armed| {
+                    armed
+                        .fixed_mapping()?
+                        .verify_host_rings_held(destinations[0])
+                })?;
+                peer.owner.with(|armed| {
+                    armed
+                        .fixed_mapping()?
+                        .verify_host_rings_held(destinations[1])
+                })?;
+                let result = general.close(&mut io);
+                pr_info!(
+                    "Wave7 general stop: original={:?} expected={:?} result={:?}\n",
+                    general.original(),
+                    general.expected(),
+                    result
+                );
+                result.map_err(|_| EIO)?;
+                self.verify_receive_held(stops[0])?;
+                peer.verify_receive_held(stops[1])?;
+                let mut io = MloIo([&self.owner, &peer.owner]);
+                admission.verify_closed(&mut io).map_err(admission_error)?;
+                parser.verify(&mut io).map_err(parser_error)?;
+                self.owner.with(|armed| {
+                    armed
+                        .fixed_mapping()?
+                        .verify_host_rings_held(destinations[0])
+                })?;
+                peer.owner.with(|armed| {
+                    armed
+                        .fixed_mapping()?
+                        .verify_host_rings_held(destinations[1])
+                })?;
+                general.verify(&mut io).map_err(|_| EIO)
             })
         }
 
@@ -944,12 +1053,17 @@ mod linux {
             destinations: [&dp_hw::HostDestinationStop; 2],
             admission: &mut dp_hw::wbm::admission::Session,
             parser: &mut dp_hw::wbm::parser::Session,
+            general: &mut dp_hw::general_stop::Session,
             idle: &mut dp_hw::idle_trial::Session<Error>,
         ) -> Result<dp_hw::idle_trial::Progress> {
             validate_group(firmware[0], firmware[1])?;
             let boots = [self.owner.boot(), peer.owner.boot()];
-            if admission.boots() != boots || parser.boots() != boots || idle.boots() != boots
-                || destinations.map(dp_hw::HostDestinationStop::boot) != boots {
+            if admission.boots() != boots
+                || parser.boots() != boots
+                || idle.boots() != boots
+                || general.boots() != boots
+                || destinations.map(dp_hw::HostDestinationStop::boot) != boots
+            {
                 return Err(EINVAL);
             }
             for ((session, member), stop) in [&*self, &*peer].into_iter().zip(firmware).zip(stops) {
@@ -967,8 +1081,19 @@ mod linux {
                 parser
                     .verify(&mut MloIo([&self.owner, &peer.owner]))
                     .map_err(parser_error)?;
-                self.owner.with(|armed| armed.fixed_mapping()?.verify_host_rings_held(destinations[0]))?;
-                peer.owner.with(|armed| armed.fixed_mapping()?.verify_host_rings_held(destinations[1]))?;
+                self.owner.with(|armed| {
+                    armed
+                        .fixed_mapping()?
+                        .verify_host_rings_held(destinations[0])
+                })?;
+                peer.owner.with(|armed| {
+                    armed
+                        .fixed_mapping()?
+                        .verify_host_rings_held(destinations[1])
+                })?;
+                general
+                    .verify(&mut MloIo([&self.owner, &peer.owner]))
+                    .map_err(|_| EIO)?;
                 let progress = idle.advance(&mut MloIo([&self.owner, &peer.owner]));
                 self.verify_receive_held(stops[0])?;
                 peer.verify_receive_held(stops[1])?;
@@ -978,8 +1103,19 @@ mod linux {
                 parser
                     .verify(&mut MloIo([&self.owner, &peer.owner]))
                     .map_err(parser_error)?;
-                self.owner.with(|armed| armed.fixed_mapping()?.verify_host_rings_held(destinations[0]))?;
-                peer.owner.with(|armed| armed.fixed_mapping()?.verify_host_rings_held(destinations[1]))?;
+                self.owner.with(|armed| {
+                    armed
+                        .fixed_mapping()?
+                        .verify_host_rings_held(destinations[0])
+                })?;
+                peer.owner.with(|armed| {
+                    armed
+                        .fixed_mapping()?
+                        .verify_host_rings_held(destinations[1])
+                })?;
+                general
+                    .verify(&mut MloIo([&self.owner, &peer.owner]))
+                    .map_err(|_| EIO)?;
                 Ok(progress)
             })
         }

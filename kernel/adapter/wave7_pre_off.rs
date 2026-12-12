@@ -753,6 +753,7 @@ pub(crate) struct PoweredStops {
     wbm: KBox<wireless_ath12k::dp_hw::wbm::admission::Session>,
     parser: wireless_ath12k::dp_hw::wbm::parser::Session,
     parser_deadline: Option<u64>,
+    general: wireless_ath12k::dp_hw::general_stop::Session,
     idle: Option<KBox<wireless_ath12k::dp_hw::idle_trial::Session<Error>>>,
 }
 
@@ -772,6 +773,9 @@ impl PoweredStops {
                 pre_off.origins.map(|origin| origin.boot),
             ),
             parser_deadline: None,
+            general: wireless_ath12k::dp_hw::general_stop::Session::new(
+                pair.members().each_ref().map(JoinedMember::boot),
+            ),
             idle: None,
             pre_off,
             ce: pair.resources().map(fence::PoweredCe::new),
@@ -911,14 +915,47 @@ impl PoweredStops {
         let [first, second] = &mut self.ce;
         let [first_dest, second_dest] = &mut self.destinations;
         first.halt_host_destinations_group(
-            second, pair.firmware(),
-            [self.sources[0].as_deref().ok_or(EINVAL)?, self.sources[1].as_deref().ok_or(EINVAL)?],
-            [first_dest.as_deref_mut().ok_or(EINVAL)?, second_dest.as_deref_mut().ok_or(EINVAL)?],
-            &mut self.wbm, &mut self.parser,
+            second,
+            pair.firmware(),
+            [
+                self.sources[0].as_deref().ok_or(EINVAL)?,
+                self.sources[1].as_deref().ok_or(EINVAL)?,
+            ],
+            [
+                first_dest.as_deref_mut().ok_or(EINVAL)?,
+                second_dest.as_deref_mut().ok_or(EINVAL)?,
+            ],
+            &mut self.wbm,
+            &mut self.parser,
         )?;
         self.pre_off.verify_after_off(pair)?;
-        pr_info!("wireless_redox: paired host destination rings stopped
-");
+        pr_info!(
+            "wireless_redox: paired host destination rings stopped
+"
+        );
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn halt_general<P: htc::Protocol>(&mut self, pair: &Pair<'_, P>) -> Result {
+        self.pre_off.verify_after_off(pair)?;
+        let [first, second] = &mut self.ce;
+        first.halt_general_group(
+            second,
+            pair.firmware(),
+            [
+                self.sources[0].as_deref().ok_or(EINVAL)?,
+                self.sources[1].as_deref().ok_or(EINVAL)?,
+            ],
+            [
+                self.destinations[0].as_deref().ok_or(EINVAL)?,
+                self.destinations[1].as_deref().ok_or(EINVAL)?,
+            ],
+            &mut self.wbm,
+            &mut self.parser,
+            &mut self.general,
+        )?;
+        self.pre_off.verify_after_off(pair)?;
         Ok(())
     }
 
@@ -951,6 +988,7 @@ impl PoweredStops {
         }
         self.flush_parser(pair)?;
         self.halt_destinations(pair)?;
+        self.halt_general(pair)?;
         // Mode 22 used 2000 polls; a separate monotonic deadline bounds
         // actual MMIO time. Give restoration an independent bounded pass.
         const BUDGET: u64 = 2_000_000_000;
@@ -998,9 +1036,13 @@ impl PoweredStops {
             second,
             pair.firmware(),
             stops,
-            [self.destinations[0].as_deref().ok_or(EINVAL)?, self.destinations[1].as_deref().ok_or(EINVAL)?],
+            [
+                self.destinations[0].as_deref().ok_or(EINVAL)?,
+                self.destinations[1].as_deref().ok_or(EINVAL)?,
+            ],
             &mut self.wbm,
             &mut self.parser,
+            &mut self.general,
             self.idle.as_deref_mut().ok_or(EINVAL)?,
         )?;
         self.pre_off.verify_after_off(pair)?;
