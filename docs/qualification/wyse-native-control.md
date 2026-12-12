@@ -2052,9 +2052,8 @@ contains all 32 vacant entries (0x0000ffff, 0) and both bytes zero
 for all 20 station slots. The captured words are separately replayed
 in station-deferred-wyse.txt; the fault/retained-entry permutations
 are synthetic behavioral tests, not captured active event-table
-states. The additional lab sampler is prepared but has not yet run:
-Asus requires privileged AP setup. No new physical qualification
-is inferred from the idle capture.
+states. The later live qualification below tests station-private
+cleanup separately from event-table population.
 
 The previous direct-removal backpressure traces were reanalyzed
 with token-allocation provenance rather than treating every
@@ -2081,3 +2080,24 @@ direct-retirement-token-lifetime.txt, SHA256SUMS. The observations
 narrow the remaining producer boundary; they do not prove that
 every deferred firmware or hardware output must be visible at
 the ACK, nor authorize live WCID reuse.
+
+Live qualification (2026-12-12): stock mt7925e on Wyse, with an
+isolated Asus AP and campaign lease, completed three association,
+removal and settled cycles. All ten snapshots were stable across
+two reads. The WCID 1 station word was 0x00010201 during each
+association and 0x00ff0000 following each removal. The private
+word at +0xf0 was 0x00010000 while associated and zero immediately
+after removal; +0xf4 was zero throughout. All 32 deferred-event
+entries remained vacant (0x0000ffff, 0), including while associated.
+Thus the +0xf2 byte has live transition evidence, whereas positive
+event-table occupancy has not yet been observed. The updated
+station-private-wyse.txt fixture records the distinct live private
+rows and all 32 event keys; the three cycles produced identical
+rows per phase. It also checks that the retained +0xf2 flag prevents
+retirement independently of the active word. Both devices were
+restored and the hardware lease released. This validates the
+cleanup observation, not an independent hardware publication fence.
+
+Evidence: /home/jan/analysis/mt7925-station-fence-20261210/
+deferred-owner-table-20261212/run.log
+(SHA256 7ebfeae033584ca70f18a7b1f39624c6a7af0093e353a0e5b3a9ab29b436cab0).
