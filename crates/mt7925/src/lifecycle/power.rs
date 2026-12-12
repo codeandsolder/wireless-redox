@@ -64,7 +64,7 @@ pub trait Platform {
     /// the native transport is still live.
     ///
     /// # Errors
-    /// Retain the exact partial pause; resume_upper must undo it.
+    /// Retain the exact partial pause; `resume_upper` must undo it.
     fn pause_upper(&mut self) -> Result<(), Self::Error>;
 
     /// Close native entry and perform the qualified physical suspend.
