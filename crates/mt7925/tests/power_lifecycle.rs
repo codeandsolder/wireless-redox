@@ -63,7 +63,7 @@ impl Platform for Radio {
     }
 }
 
-fn step(stage: Stage) -> Step<Stage> {
+const fn step(stage: Stage) -> Step<Stage> {
     Step {
         stage,
         error: stage,
