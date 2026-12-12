@@ -1197,3 +1197,24 @@ Previous boot eedc4b29-3cec-4f84-a65e-061d13371338; existing FIT
 unchanged. No bad blocks or ECC failures, 129 corrected bits.
 Boot environment armed and verified at 2026-12-12T14:31:30Z.
 Awaiting operator full cold transition; no autonomous reboot.
+
+### 2026-12-12 15:51 CET — paired general gates change idle state
+
+Operator full power cycle produced fresh boot
+646615d5-6698-4e72-ade9-23e005e70aea, original RAM kernel note,
+three offline remoteprocs and no prior insertion. Exact diagnostic
+5583ba5e... loaded note cd0ee2cd... matched. Both addressed cache
+flush/unblock operations, original block restores and all 36 host-ring
+stops succeeded. Both WBM words 0x7d -> 0x60; REO words
+0x7bf00d -> 0x7bf00c (clear bit 0) on both, full paired checks OK.
+1050 paired polls over 2 s, NotIndicated, no access/restore failures.
+Common sequencer changed from the previous 0x11 to 0x13, interface
+0x63001f held and 0x3001f after request restore. Signals 0x14,
+nonempty 0, WBM status 0x174fff, REO idle 0, REO state words
+IPQ [0x40000000,0], QCN [0,0x10], TQM sources 0xfefef3ff and
+sequence 0x71d1e1a1 unchanged. This establishes that the general gates
+change sequencer behavior but not aggregate idle; do not infer a DMA
+fence or reinsert the module. Both radios retained, wired management
+intact, persistent #404 hold remains. Exact independent terminal
+capture and start logs sealed and verified in admissions/
+wave7-general-stop-physical-trial-20261212-1530/terminal.sha256.
