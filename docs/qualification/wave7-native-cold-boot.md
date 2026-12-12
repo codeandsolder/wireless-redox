@@ -2341,3 +2341,51 @@ before choosing further register changes. Do not mask the
 lost bit or treat faster repeated writes as sustained closure.
 No new trial armed; keep router powered pending a substantive
 fix.
+
+#### WSI fast-recovery trigger and firmware-owned suspend (2026-12-12)
+
+Exact WBE1.4 PD1 interrupt handler b006a594 reads raw status
+at device 0xb68350 (b006a5a4), then tests bit 1 (b006a5b8).
+PD2 d0070c3c reads 0xb68354 (d0070c68/d0070c6c).
+Both increment the WSIB interrupt reset counter (PD1 gp+0xb50,
+PD2 gp+0xb68) and invoke the hardware-MLO fast-recovery
+recipe, including the PMAC bit12 clear and conditional
+registered-doorbell restoration previously traced. First and
+fourth words are status; intervening words are the corresponding
+masks, as shown by AND and status writeback in the handler.
+PD1 b006a820/824 and PD2 d0070eec/ef8 explicitly acknowledge
+status, then reread. Thus a zero post-failure sample does not
+exclude prior autonomous recovery. Do not mask or acknowledge
+these firmware-owned interrupts from the host.
+
+Firmware descriptors b0550b60/b0550b70 and d05ceb90/d05ceba0
+log fast-recovery entry/exit timestamps and interrupt reset
+count (whal_hwmlo_reset.c:909/927). Callers b006a69c/6fc and
+d0070d48/d0d90. The firmware also creates a diagnostic record
+with base identifier 0x6000f and dynamic bits 8..12. Its live
+host delivery/record format remains unqualified; do not assume
+embedded descriptor ordinal is a wire log identifier.
+
+WMI PDEV suspend command 0x11001 is present in both exact
+images (PD1 table file offset 0x479d48, handler b0276db8;
+PD2 0x4e1738, handler d0297fec). Dispatch b027712c/d0298364
+reads PDEV and suspend option from parsed fields +4/+8.
+PDEV 1 selects local index 0 at b0277454/d0298688. Option 1
+invokes the WAL PDEV suspend path b01022bc/d011d4c4 (reason
+0x1b and suspend request), stores suspend state in original
+firmware owners, and calls HTC suspension b0320b60/d03437f4.
+Option 0 skips the WAL request in this branch. PD1 HTC code
+at b0320b70..0c04 checks outstanding transport counters via
+b031f5a4 and can send control message 6 via b03203dc; the
+native transport already parses SuspendAck, SuspendNack and
+Wakeup. That is not evidence that the hardware interrupt
+handler is joined or that all DMA is fenced. Investigate
+owner-bound PDEV suspend before HIF join, and whether WLFW
+remains usable afterward; do not add unqualified suspend to
+the shutdown path or assume ACK proves WSI inactivity.
+
+A read-only WSI sample in the existing powered-trial lane
+now captures both banks before peer hold and after gate
+failure, retaining refusal/unavailable semantics and original
+error. No extra reads between successful gate operations.
+No router operation or new cold trial was initiated.
