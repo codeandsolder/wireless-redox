@@ -880,6 +880,31 @@ where
         .map_err(|(reason, ())| reason)
     }
 
+    fn check_dispatch_admission(&mut self, destination: Destination) -> Result<()> {
+        match destination {
+            Destination::Frontend(id) => {
+                if matches!(
+                    self.device_mut(id)?.phase,
+                    Phase::Quiescing(_) | Phase::Paused(_)
+                ) {
+                    return Err(Error::BUSY);
+                }
+            }
+            Destination::Global => {
+                if self
+                    .devices
+                    .iter()
+                    .filter_map(|slot| slot.0.as_ref())
+                    .any(|device| matches!(device.phase, Phase::Quiescing(_) | Phase::Paused(_)))
+                {
+                    return Err(Error::BUSY);
+                }
+            }
+            Destination::Core => {}
+        }
+        Ok(())
+    }
+
     /// Admit a new external operation that does not arrive through
     /// netlink dispatch (e.g. administrative netdev activation).
     ///
@@ -1268,31 +1293,6 @@ where
             output,
         };
         self.reserve_dispatch(registry, destination, request)
-    }
-
-    fn check_dispatch_admission(&mut self, destination: Destination) -> Result<()> {
-        match destination {
-            Destination::Frontend(id) => {
-                if matches!(
-                    self.device_mut(id)?.phase,
-                    Phase::Quiescing(_) | Phase::Paused(_)
-                ) {
-                    return Err(Error::BUSY);
-                }
-            }
-            Destination::Global => {
-                if self
-                    .devices
-                    .iter()
-                    .filter_map(|slot| slot.0.as_ref())
-                    .any(|device| matches!(device.phase, Phase::Quiescing(_) | Phase::Paused(_)))
-                {
-                    return Err(Error::BUSY);
-                }
-            }
-            Destination::Core => {}
-        }
-        Ok(())
     }
 
     // Keep the decoded request in its caller's frame. Only this phase
