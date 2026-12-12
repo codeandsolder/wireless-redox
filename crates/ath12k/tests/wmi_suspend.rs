@@ -212,3 +212,46 @@ fn nack_timeout_malformed_or_duplicate_ack_never_authorizes_reuse() -> Result<()
     }
     Ok(())
 }
+
+#[test]
+fn damaged_original_control_notification_invalidates_every_suspend_phase() -> Result<(), String> {
+    // First case is a complete HTC envelope with a truncated control
+    // payload; second is a truncated envelope on the original control CE.
+    for damaged in [&[0, 0, 2, 0, 0, 0, 0, 0, 8, 0][..], &ACK[..10]] {
+        for phase in [
+            ControlPhase::Prepared,
+            ControlPhase::Awaiting,
+            ControlPhase::Suspended,
+        ] {
+            let (mut transport, _) = ready(Chip::Ipq5332)?;
+            let frame = check(transport.prepare_pdev_suspend())?;
+            let ticket = frame.ticket();
+            let reservation = if phase == ControlPhase::Prepared {
+                Some(frame.into_reservation())
+            } else {
+                check(transport.published(frame.into_reservation(), None))?;
+                None
+            };
+            if phase == ControlPhase::Suspended {
+                check(transport.receive(BOOT, 1, &ACK, None))?;
+                assert!(transport.suspend_acknowledged(ticket));
+            }
+            assert_eq!(transport.control_phase(), phase);
+            // Foreign traffic must not invalidate this owner's receipt.
+            assert_eq!(
+                transport.receive(OLD_BOOT, 1, damaged, None),
+                Err(Error::WrongBoot)
+            );
+            assert_eq!(transport.control_phase(), phase);
+            assert!(transport.receive(BOOT, 1, damaged, None).is_err());
+            assert_eq!(transport.control_phase(), ControlPhase::Faulted);
+            assert!(!transport.suspend_acknowledged(ticket));
+            assert!(transport.receive(BOOT, 1, &ACK, None).is_err());
+            if let Some(reservation) = reservation {
+                check(transport.cancel(reservation, None))?;
+            }
+            assert!(transport.prepare_pdev_suspend().is_err());
+        }
+    }
+    Ok(())
+}

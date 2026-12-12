@@ -4180,11 +4180,41 @@ impl Transport {
         bytes: &'a [u8],
         peers: Option<&mut peer::Registry<'_>>,
     ) -> Result<Inbound<'a>, Error> {
-        let frame = htc::Frame::parse(bytes)?;
+        let frame = match htc::Frame::parse(bytes) {
+            Ok(frame) => frame,
+            Err(error) => {
+                // A damaged packet on the original control receive pipe
+                // could have been a suspend rejection or wakeup. Its
+                // notification is lost; do not keep a valid receipt.
+                if self.terminal_suspend_active()
+                    && self
+                        .binding(Endpoint::CONTROL)
+                        .is_some_and(|binding| binding.rx_pipe == pipe)
+                {
+                    self.lane = Lane::Faulted;
+                }
+                return Err(error.into());
+            }
+        };
         let endpoint = frame.header.endpoint;
         let binding = self.binding(endpoint).ok_or(Error::UnboundEndpoint)?;
         if binding.rx_pipe != pipe {
             return Err(Error::WrongPipe);
+        }
+        if self.terminal_suspend_active() {
+            let result = if frame.payload.is_empty() {
+                self.apply_credits(frame.trailer).map(|()| Inbound::Credits)
+            } else if endpoint == Endpoint::CONTROL {
+                self.receive_control(frame.payload, frame.trailer)
+            } else {
+                self.apply_credits(frame.trailer).map(|()| Inbound::Discard)
+            };
+            // A correctly routed but invalid notification or credit
+            // report is ambiguous in the terminal control epoch.
+            if result.is_err() {
+                self.lane = Lane::Faulted;
+            }
+            return result;
         }
         if frame.payload.is_empty() {
             self.apply_credits(frame.trailer)?;
@@ -4192,10 +4222,6 @@ impl Transport {
         }
         if endpoint == Endpoint::CONTROL {
             return self.receive_control(frame.payload, frame.trailer);
-        }
-        if self.terminal_suspend_active() {
-            self.apply_credits(frame.trailer)?;
-            return Ok(Inbound::Discard);
         }
         let service = Inbound::Service {
             endpoint,
