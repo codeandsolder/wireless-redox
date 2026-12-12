@@ -1548,3 +1548,21 @@ Qualification evidence directory:
 admissions/wave7-pmac-bit12-20261212 under the Asus coordinator.
 Do not arm another physical trial before linked module and host
 qualification are complete. Existing diagnostic boot remains parked.
+
+The HWMLO diagnostic format has two constant-zero arguments for
+wsib_r1_idle and wsib_r1_sm_states; these are not hardware samples.
+PD1 b0076830..b0076868 and PD2 d007d914..d007d94c load r18
+from PMAC0+0x212cc and r19 from PMAC0+0x70e0, then place them
+at outgoing stack offsets 0x1c and 0x20, respectively. Matching
+the format descriptors b0550b40 / d05ceb70 identifies these
+as sfm_clr (device 0xaa12cc) and sfm_wr_ovflow (0xa870e0).
+These are useful future read-only observations, not qualified
+idle indications. They are not included in the already-building
+bit-12 candidate.
+
+The firmware-local object referenced at context+0xa8 also stores
+PMAC configuration mirrors: PD1 b006d4f8 / PD2 d0073eb8 store
+at object+0x130 and update PMAC0+0x212fc; neighboring helpers
+mirror halfwords at +0x126 and +0x128 into PMAC0+0x21300.
+This supports a configuration/shadow role for that object, rather
+than an assumption that stage-one's +0x16c store is debug-only.
