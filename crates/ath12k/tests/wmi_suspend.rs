@@ -215,9 +215,13 @@ fn nack_timeout_malformed_or_duplicate_ack_never_authorizes_reuse() -> Result<()
 
 #[test]
 fn damaged_original_control_notification_invalidates_every_suspend_phase() -> Result<(), String> {
-    // First case is a complete HTC envelope with a truncated control
-    // payload; second is a truncated envelope on the original control CE.
-    for damaged in [&[0, 0, 2, 0, 0, 0, 0, 0, 8, 0][..], &ACK[..10]] {
+    // Truncated control body, truncated HTC envelope, and an ACK with
+    // an invalid trailer length on the original control CE.
+    for damaged in [
+        &[0, 0, 2, 0, 0, 0, 0, 0, 8, 0][..],
+        &ACK[..10],
+        &[0, 2, 4, 0, 5, 0, 0, 0, 6, 0, 0, 0][..],
+    ] {
         for phase in [
             ControlPhase::Prepared,
             ControlPhase::Awaiting,
@@ -242,6 +246,8 @@ fn damaged_original_control_notification_invalidates_every_suspend_phase() -> Re
                 transport.receive(OLD_BOOT, 1, damaged, None),
                 Err(Error::WrongBoot)
             );
+            assert_eq!(transport.control_phase(), phase);
+            assert!(transport.receive(BOOT, 2, damaged, None).is_err());
             assert_eq!(transport.control_phase(), phase);
             assert!(transport.receive(BOOT, 1, damaged, None).is_err());
             assert_eq!(transport.control_phase(), ControlPhase::Faulted);

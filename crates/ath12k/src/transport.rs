@@ -4223,6 +4223,16 @@ impl Transport {
         if endpoint == Endpoint::CONTROL {
             return self.receive_control(frame.payload, frame.trailer);
         }
+        self.receive_service(binding, frame, peers)
+    }
+
+    fn receive_service<'a>(
+        &mut self,
+        binding: Binding,
+        frame: htc::Frame<'a>,
+        peers: Option<&mut peer::Registry<'_>>,
+    ) -> Result<Inbound<'a>, Error> {
+        let endpoint = frame.header.endpoint;
         let service = Inbound::Service {
             endpoint,
             service: binding.service,
