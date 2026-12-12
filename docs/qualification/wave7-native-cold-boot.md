@@ -1849,3 +1849,62 @@ Receipt admissions/wave7-wsib-pause-physical-trial-20261212/
 terminal.sha256; start.rc=1; verified all terminal artifacts.
 Temporary lease released; persistent issue 404 hold retained.
 No second insertion, reset or FIT modification.
+
+#### MXI observation and precise WSIB error attribution
+
+Candidate c4fc9f338f7d5c34a95415393cff5f9a526d0915 retains
+the existing three-gate experiment, including the original
+hold and no-retry requirements. The prior physical Access(EBUSY)
+did not identify which phase failed. PreResetPairError now
+records Baseline, BeforeWrite(member), Write(member), or
+AfterWrite(member) and the original error; word mismatches
+retain both complete expected and observed pairs. The adapter
+logs each intended write before submission, prior gate mismatch
+with active gate, held gate, member and full expected/actual
+words, and host hold access failure. No relaxation of existing
+admission checks. Tests inject failure at every paired read
+phase and check exactly how many writes occurred.
+
+MxiSample reads all three original interfaces at the five
+existing pre-OFF observation phases: state, four ordered FIFO
+reads, watchdog. It retains all raw ReadResult values and
+separate optional comparison results. It evaluates exactly
+the vendor six-bit pointer comparisons, not a simultaneous
+FIFO snapshot. An inaccessible or refused word stays unavailable.
+Correction to the previous description of the vendor loop:
+state and FIFO successes are latched; watchdog reads are
+also conditional on state not yet equalling 0x211, and the
+loop substitutes zero after state succeeds. See PD2
+d00684b0..d00684c8 and d00685b4..d00685c4; the native
+observation deliberately reads watchdog even when state matches.
+No MXI writes, resets or new direct MMIO routes.
+
+Additional independent firmware cross-reference for aggregate
+DMAC status: the whalDmacReset dispatcher (PD1 b0074db8,
+PD2 d007bd60, format descriptors b0550990/d05ce9c0)
+calls b006f018/d0075b88. Its conditional helper
+b006efe4/d0075b50 requires bit5 in both 0x906020 and
+0x909020 before returning bit4 of 0x9030a4. This is a
+real firmware predicate for one reset branch, not merely
+a debug label. Another helper b006efb8/d0075b08 selects
+0x24 and 0x2f in 0x944564, reads 0x94455c, combines
+five low bits of the first word and two low bits of the
+second, and XORs 0x7f. These are selector-dependent debug
+operations; no new selector writes are introduced. Exact
+hardware block names for aggregate bits 3 and 4 remain
+unresolved. Independent whal_sring.c descriptors
+b0551010/d05cf050 confirm the label DMAC_IDLE_CMN for
+0x9030a4. The stage-ten common branch checks both DMCMN
+idle predicates before even reading the aggregate; default
+panic-on-failure bit is clear. Native samples are individual
+observations, not a claim that the firmware selected this
+particular recovery branch at runtime.
+
+93 focused regression tests passed; pinned nightly formatting
+passed. Initial Clippy flagged doc paragraph length and exact
+six-bit mask style. Corrected by 87e444519c11eeeefe39fda462706e9deb237012
+(doc separator and narrow lint expectation, no runtime changes).
+Host retry job job_e28b4160ce82 and original exact linked
+source build job job_3467e0827376; admission directory
+admissions/wave7-mxi-20261212. Prior WSIB trial remains parked;
+no new arm before qualification.
