@@ -1512,3 +1512,39 @@ The SentinelO2 Python wrapper authenticated but BusyBox timeout
 rejects its GNU long options (upstream fix PR #343).
 The established hardware-run + OpenSSH alias executed the checked
 one-shot harness normally; no helper deployment required for this trial.
+
+#### PMAC bit-12 isolated hardware hypothesis (next trial)
+
+The completed stage-zero trial left the PMAC/WSIB observations
+unchanged and the UMAC ordinary sequencer at 0x13. The next
+candidate d4130ff6722ade7b1ca7306cf03a9de4eb9094ab holds DMAC
+stage zero, then sets PMAC0 bit 12 at device 0xaa12b8 through the
+original firmware QMI lane. Both full words are read before and after
+each write; earlier DMAC readback is checked throughout the PMAC
+operation. Both controls must be observed before each member's OFF.
+There is no retry of an attempted early gate sequence. The expected
+PMAC transition on the last observed baseline is 0xc00 -> 0x1c00.
+This is explicitly the hardware-only hypothesis, not a reconstruction
+of the full firmware stage-one routine, which also writes the local
+object at [context+0xa8]+0x16c. Independent firmware HWMLO recipes
+(b0076fc8 / d007e134) confirm direct set of the same bit; they also
+use additional controls, so neither recipe is claimed reproduced.
+
+Stage-two configuration resolved from the initialized ELF data:
+PD1 b0464868 (file offset 0x467868), PD2 d04cd1f0 (file offset
+0x4d01f0) both contain 0x001400c8. Both WSIB pause helpers use
+the upper halfword (default 20) as a fixed read count. Each reads
+0xb3d01c after delay(1); the value is not a loop-exit condition.
+PD1 b0342700 and PD2 d03670a0 multiply delay argument by 24
+and wait on the 64-bit c31:30 counter (24 ticks per unit; clock
+frequency not independently measured here). The reset helper then
+sets bit 2 of WFSS_CC (PD1 0xb60110, PD2 0xb60124), delay(100),
+clears bit 2, and writes 1 at 0xb3c004. Post-reset/unpause writes
+0 at 0xb3c004 on the observed configuration branch. Initialized
+defaults are not proof that runtime overrides never change them.
+Stage two is deliberately not included in this single-variable trial.
+
+Qualification evidence directory:
+admissions/wave7-pmac-bit12-20261212 under the Asus coordinator.
+Do not arm another physical trial before linked module and host
+qualification are complete. Existing diagnostic boot remains parked.
