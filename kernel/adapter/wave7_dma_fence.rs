@@ -421,7 +421,7 @@ mod linux {
         owners: [&Owner; 2],
         firmware: [&UserPd; 2],
         family: wireless_ath12k::qmi::diagnostic::PeerMlo,
-    ) -> Result<[dp_hw::peer::admission::HostSample; 2]> {
+    ) -> Result<dp_hw::peer::admission::fetch::HostObservation> {
         validate_group(firmware[0], firmware[1])?;
         for (owner, member) in owners.into_iter().zip(firmware) {
             validate_powered_member(owner, member)?;
@@ -431,7 +431,7 @@ mod linux {
                 .with(|armed| armed.fixed_mapping()?.observe_peer_mlo_admission(family))?;
             let second = owners[1]
                 .with(|armed| armed.fixed_mapping()?.observe_peer_mlo_admission(family))?;
-            Ok([first, second])
+            Ok(([first.0, second.0], [first.1, second.1]))
         })
     }
 

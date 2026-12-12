@@ -110,7 +110,7 @@ static PEER_ADMISSION: fn(
     [&Resources; 2],
     [&UserPd; 2],
     wireless_ath12k::qmi::diagnostic::PeerMlo,
-) -> Result<[dp_hw::peer::admission::HostSample; 2]> = fence::observe_group_peer_admission;
+) -> Result<dp_hw::peer::admission::fetch::HostObservation> = fence::observe_group_peer_admission;
 
 #[used]
 static GCC_OBSERVATION: fn(&UserPd, &UserPd) -> Result<fence::Observation<fence::GccRegisters>> =

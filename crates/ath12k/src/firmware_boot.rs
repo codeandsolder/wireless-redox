@@ -1157,6 +1157,14 @@ impl<B: AsRef<[u8]>> Boot<B> {
         {
             return Err(Error::WrongDiagnosticLayout);
         }
+        if let diagnostic::Command::MloFetch(control) = command {
+            if !control.ring().valid_on(self.policy.chip) {
+                return Err(Error::WrongDiagnosticLayout);
+            }
+            if control.origin() != self.identity() {
+                return Err(Error::WrongRequest);
+            }
+        }
         self.reserve(Phase::Running, command.message(), false, |id| {
             command.encode(id, out)
         })
