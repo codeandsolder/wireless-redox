@@ -22,7 +22,13 @@ use wireless_cfg80211::{
     },
     nl80211::uapi as u,
     regulatory as rf,
-    runtime::production::{Accepted, Control, Frontend, Reservation, Response, StationRecord, StationSelection, WiphyReport},
+    runtime::{
+        production::{
+            Accepted, Control, Frontend, Reservation, Response, StationRecord, StationSelection,
+            WiphyReport,
+        },
+        work::{Gate as WorkGate, Schedule},
+    },
 };
 use wireless_ieee80211::channel::{Band, Channel};
 use wireless_mac80211::{mlme, tx_scheduler};
@@ -288,9 +294,8 @@ struct Destination {
 #[derive(Default)]
 struct Gate {
     bound: bool,
-    sealed: bool,
-    armed: bool,
-    requested: bool,
+    work: WorkGate,
+    prebind_wake: bool,
     faulted: bool,
     mcu: u64,
     rx: u64,
@@ -341,12 +346,12 @@ impl Callbacks {
                 self.0.epoch
             );
         }
-        if gate.sealed {
+        if gate.work.sealed() {
             return;
         }
-        gate.requested = true;
-        if gate.bound && !gate.armed {
-            gate.armed = true;
+        if !gate.bound {
+            gate.prebind_wake = true;
+        } else if gate.work.request(false) == Schedule::Immediate {
             reschedule(self.0.clone(), 0);
         }
     }
@@ -357,29 +362,55 @@ impl Callbacks {
         }
         let mut slot = self.0.destination.lock();
         let mut gate = self.0.gate.lock();
-        if gate.sealed || gate.bound || gate.faulted || slot.is_some() {
+        if gate.work.sealed() || gate.bound || gate.faulted || slot.is_some() {
             return Err(EIO);
         }
         *slot = Some(destination);
         gate.bound = true;
-        if gate.requested {
-            gate.armed = true;
+        if core::mem::take(&mut gate.prebind_wake)
+            && gate.work.request(false) == Schedule::Immediate
+        {
             reschedule(self.0.clone(), 0);
         }
         Ok(())
     }
 
-    fn seal_work(&self) -> Result {
-        self.0.gate.lock().sealed = true;
+    fn pause_join(&self) -> Result {
+        {
+            let mut gate = self.0.gate.lock();
+            if !gate.bound || gate.faulted || !gate.work.pause() {
+                return Err(EBUSY);
+            }
+        }
         flush(&self.0.work);
-        if self.0.gate.lock().armed {
+        let gate = self.0.gate.lock();
+        if gate.faulted || !gate.work.joined() {
+            return Err(EBUSY);
+        }
+        Ok(())
+    }
+
+    fn resume(&self) -> Result {
+        let mut gate = self.0.gate.lock();
+        if !gate.bound || !gate.work.resume() {
+            return Err(EBUSY);
+        }
+        // A fault arriving during the pause still reaches containment.
+        reschedule(self.0.clone(), 0);
+        Ok(())
+    }
+
+    fn seal_work(&self) -> Result {
+        self.0.gate.lock().work.seal();
+        flush(&self.0.work);
+        if !self.0.gate.lock().work.joined() {
             return Err(EBUSY);
         }
         Ok(())
     }
 
     fn detach(&self) -> Result {
-        if !self.0.gate.lock().sealed {
+        if !self.0.gate.lock().work.sealed() {
             return Err(EBUSY);
         }
         let destination = self.0.destination.lock().take();
@@ -683,7 +714,7 @@ impl Destination {
 impl Effects for Callbacks {
     fn admitting(&self) -> bool {
         let gate = self.0.gate.lock();
-        !gate.faulted && !gate.sealed
+        !gate.faulted && !gate.work.sealed()
     }
 
     fn accepted(&self, routed: Routed) {
@@ -822,9 +853,7 @@ impl WorkItem for CallbackState {
     fn run(this: Arc<Self>) {
         let faulted = {
             let mut gate = this.gate.lock();
-            gate.requested = false;
-            if gate.sealed {
-                gate.armed = false;
+            if !gate.work.begin() {
                 return;
             }
             gate.faulted
@@ -851,9 +880,7 @@ impl WorkItem for CallbackState {
             }
         }
         let mut gate = this.gate.lock();
-        gate.armed = false;
-        if !gate.sealed && gate.requested {
-            gate.armed = true;
+        if gate.work.finish(false) == Schedule::Immediate {
             reschedule(this.clone(), 0);
         }
     }
@@ -1005,7 +1032,7 @@ impl Management for ControlRx {
             // The original timer has already closed the lane. Losing an
             // admitted expiry in a live epoch is a containment condition,
             // not an ordinary RX pressure drop.
-            let sealed = self.callbacks.0.gate.lock().sealed;
+            let sealed = self.callbacks.0.gate.lock().work.sealed();
             if !sealed {
                 self.callbacks.notify(true);
             }

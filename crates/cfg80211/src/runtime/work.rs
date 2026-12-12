@@ -157,3 +157,108 @@ impl Gate {
         self.admission == Admission::Sealed
     }
 }
+
+/// Admission and callback state for a bounded, ordered owner FIFO.
+///
+/// Unlike a wake-only worker, a sealed FIFO must drain its original
+/// entries. A paused FIFO retains entries (including terminal receipts)
+/// without executing them. All operations are under the FIFO's lock.
+#[derive(Debug)]
+pub struct DrainGate {
+    admission: Admission,
+    work: Work,
+}
+
+impl Default for DrainGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DrainGate {
+    /// Initially accepting and idle.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            admission: Admission::Open,
+            work: Work::Idle,
+        }
+    }
+
+    /// New entries can be retained during pause, subject to capacity.
+    #[must_use]
+    pub fn accepting(&self) -> bool {
+        self.admission != Admission::Sealed
+    }
+
+    /// Whether a callback may take another original FIFO entry.
+    #[must_use]
+    pub fn consuming(&self) -> bool {
+        self.admission != Admission::Paused && self.work == Work::Running
+    }
+
+    /// Schedule the original callback only if work actually exists.
+    pub fn schedule(&mut self, pending: bool) -> Schedule {
+        if pending && self.admission != Admission::Paused && self.work == Work::Idle {
+            self.work = Work::Queued;
+            Schedule::Immediate
+        } else {
+            Schedule::None
+        }
+    }
+
+    /// Enter the queued callback, without consuming when paused.
+    #[must_use]
+    pub fn begin(&mut self) -> bool {
+        if self.work != Work::Queued {
+            return false;
+        }
+        if self.admission == Admission::Paused {
+            self.work = Work::Idle;
+            return false;
+        }
+        self.work = Work::Running;
+        true
+    }
+
+    /// Join the running callback and rearm only for an outstanding entry.
+    pub fn finish(&mut self, pending: bool) -> Schedule {
+        if self.work != Work::Running {
+            return Schedule::None;
+        }
+        self.work = Work::Idle;
+        self.schedule(pending)
+    }
+
+    /// Stop consumption, but retain the ability to accept bounded entries.
+    #[must_use]
+    pub fn pause(&mut self) -> bool {
+        if self.admission == Admission::Sealed {
+            return false;
+        }
+        self.admission = Admission::Paused;
+        true
+    }
+
+    /// Reopen a joined temporary pause. Schedule separately while holding
+    /// the same FIFO lock, according to the actual retained entries.
+    #[must_use]
+    pub fn resume(&mut self) -> bool {
+        if self.admission != Admission::Paused || !self.joined() {
+            return false;
+        }
+        self.admission = Admission::Open;
+        true
+    }
+
+    /// Stop ingress permanently, but permit the existing entries to drain.
+    pub const fn seal(&mut self) {
+        self.admission = Admission::Sealed;
+    }
+
+    /// No queued or running callback; retained entries may still exist.
+    #[must_use]
+    pub fn joined(&self) -> bool {
+        self.work == Work::Idle
+    }
+}

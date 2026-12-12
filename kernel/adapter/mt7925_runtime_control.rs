@@ -26,6 +26,8 @@ use kernel::{
     workqueue::{DelayedWork, WorkItem},
 };
 
+use wireless_cfg80211::runtime::work::{DrainGate, Schedule};
+
 use super::{
     irq_lock::{flush, reschedule},
     mt7925_rx::ManagementPacket,
@@ -54,8 +56,7 @@ struct Inbox {
     wake_pending: bool,
     head: usize,
     len: usize,
-    armed: bool,
-    sealed: bool,
+    gate: DrainGate,
 }
 
 impl Inbox {
@@ -82,13 +83,12 @@ impl Inbox {
             wake_pending: false,
             head: 0,
             len: 0,
-            armed: false,
-            sealed: false,
+            gate: DrainGate::new(),
         })
     }
 
     fn available(&self, frame: bool) -> bool {
-        !self.sealed
+        self.gate.accepting()
             && self.len - usize::from(self.wake_pending) < self.slots.len() - 1
             && (!frame || self.frames < self.frame_limit)
     }
@@ -152,8 +152,7 @@ impl<S: Receive> DeferredRx<S> {
     }
 
     fn arm(this: &Arc<Self>, inbox: &mut Inbox) {
-        if !inbox.armed && inbox.len != 0 {
-            inbox.armed = true;
+        if inbox.gate.schedule(inbox.len != 0) == Schedule::Immediate {
             reschedule(this.clone(), 0);
         }
     }
@@ -194,11 +193,34 @@ impl<S: Receive> DeferredRx<S> {
     /// queues one new pass; it cannot overtake already retained RX.
     pub(crate) fn kick(this: &Arc<Self>) {
         let mut inbox = this.inbox.lock();
-        if inbox.sealed || inbox.wake_pending {
+        if !inbox.gate.accepting() || inbox.wake_pending {
             return;
         }
         inbox.push(Input::Wake);
         Self::arm(this, &mut inbox);
+    }
+
+    /// Pause consumption, retaining the original FIFO and bounded ingress.
+    /// Call outside Port, Core, association and worker ownership.
+    pub(crate) fn pause_join(this: &Arc<Self>) -> Result {
+        if !this.inbox.lock().gate.pause() {
+            return Err(EBUSY);
+        }
+        flush(&this.work);
+        if !this.inbox.lock().gate.joined() {
+            return Err(EBUSY);
+        }
+        Ok(())
+    }
+
+    /// Resume the original FIFO, without reordering or regenerating entries.
+    pub(crate) fn resume(this: &Arc<Self>) -> Result {
+        let mut inbox = this.inbox.lock();
+        if !inbox.gate.resume() {
+            return Err(EBUSY);
+        }
+        Self::arm(this, &mut inbox);
+        Ok(())
     }
 
     /// Stop admission and join every retained packet and active callback.
@@ -207,13 +229,13 @@ impl<S: Receive> DeferredRx<S> {
     pub(crate) fn seal_join(this: &Arc<Self>) {
         {
             let mut inbox = this.inbox.lock();
-            inbox.sealed = true;
+            inbox.gate.seal();
             Self::arm(this, &mut inbox);
         }
         loop {
             flush(&this.work);
             let inbox = this.inbox.lock();
-            if !inbox.armed && inbox.len == 0 {
+            if inbox.gate.joined() && inbox.len == 0 {
                 break;
             }
         }
@@ -226,8 +248,18 @@ impl<S: Receive> WorkItem for DeferredRx<S> {
     fn run(this: Arc<Self>) {
         // Bound each callback's work without changing FIFO order across
         // bursts or the two serialized native RX streams.
+        if !this.inbox.lock().gate.begin() {
+            return;
+        }
         for _ in 0..64 {
-            let packet = this.inbox.lock().pop();
+            let packet = {
+                let mut inbox = this.inbox.lock();
+                if inbox.gate.consuming() {
+                    inbox.pop()
+                } else {
+                    None
+                }
+            };
             let Some(packet) = packet else { break };
             match packet {
                 Input::Frame(packet) => this.sink.receive(packet),
@@ -236,7 +268,9 @@ impl<S: Receive> WorkItem for DeferredRx<S> {
             }
         }
         let mut inbox = this.inbox.lock();
-        inbox.armed = false;
-        Self::arm(&this, &mut inbox);
+        let pending = inbox.len != 0;
+        if inbox.gate.finish(pending) == Schedule::Immediate {
+            reschedule(this.clone(), 0);
+        }
     }
 }

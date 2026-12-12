@@ -312,6 +312,23 @@ where
         DeferredRx::enqueue_inactive(&self.inbox, event)
     }
 
+    /// Stop management consumption but retain the exact ingress FIFO and
+    /// pending notification owners. Native producers may still finish.
+    pub(crate) fn pause_join(&self) -> dispatch::Result<()> {
+        DeferredRx::pause_join(&self.inbox)
+            .map_err(|error| dispatch::Error::platform(error.to_errno()))?;
+        let mut phase = self.inbox.sink.phase.lock();
+        let Phase::Bound(bound) = &mut *phase else {
+            return Err(dispatch::Error::STALE);
+        };
+        bound.join()
+    }
+
+    /// Resume the original management FIFO after physical wake.
+    pub(crate) fn resume(&self) -> dispatch::Result<()> {
+        DeferredRx::resume(&self.inbox).map_err(|error| dispatch::Error::platform(error.to_errno()))
+    }
+
     /// The original Host closes producer admission and joins the worker
     /// outside Port, Core, RTNL and native locks. Retry only a retained
     /// event join, never an already attempted multicast or RX transition.

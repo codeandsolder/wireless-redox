@@ -71,3 +71,39 @@ fn terminal_close_during_execution_excludes_every_later_wake() {
     assert!(gate.joined());
     assert!(!gate.resume());
 }
+
+#[test]
+fn ordered_fifo_pause_preserves_entries_and_drains_on_seal() {
+    use std::collections::VecDeque;
+    use wireless_cfg80211::runtime::work::DrainGate;
+    let mut gate = DrainGate::new();
+    let mut fifo = VecDeque::from([1, 2]);
+    assert_eq!(gate.schedule(!fifo.is_empty()), Schedule::Immediate);
+    assert!(gate.begin());
+    assert!(gate.consuming());
+    assert_eq!(fifo.pop_front(), Some(1));
+    assert!(gate.pause());
+    assert!(!gate.consuming());
+    assert!(gate.accepting());
+    fifo.push_back(3);
+    assert_eq!(gate.finish(!fifo.is_empty()), Schedule::None);
+    assert!(gate.joined());
+    assert!(gate.resume());
+    assert_eq!(gate.schedule(!fifo.is_empty()), Schedule::Immediate);
+    assert!(gate.pause());
+    assert!(!gate.begin());
+    assert_eq!(fifo, [2, 3]);
+    gate.seal();
+    assert!(!gate.accepting());
+    assert!(!gate.resume());
+    assert_eq!(gate.schedule(!fifo.is_empty()), Schedule::Immediate);
+    assert!(gate.begin());
+    assert!(gate.consuming());
+    assert_eq!(fifo.pop_front(), Some(2));
+    assert_eq!(gate.finish(!fifo.is_empty()), Schedule::Immediate);
+    assert!(gate.begin());
+    assert_eq!(fifo.pop_front(), Some(3));
+    assert_eq!(gate.finish(!fifo.is_empty()), Schedule::None);
+    assert!(gate.joined());
+    assert!(!gate.pause());
+}
