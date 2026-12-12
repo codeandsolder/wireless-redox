@@ -1266,3 +1266,54 @@ WLAN OFF. Earlier direct host LMAC access faulted; do not repeat
 it. The present boot has already consumed its one-shot experiment
 and retains owners: no additional register write or cold transition
 until a specifically qualified next candidate is ready.
+
+### Earlier pre-reset DMAC/PMAC/WSIB gates, 2026-12-12
+
+Exact deployed firmware stage 0 is the symmetrical DMAC gate:
+PD1 b006f488 and PD2 d0076038 clear only bit 0 at device 0x944078.
+PD2 d0168628..d0168634 sets the same bit during post-reset. Its
+particular DMAC sub-block name is not established by the public UMAC
+headers; both generated chip maps place it inside DMAC (0x900000).
+PD2 d0077b20 clears that bit and the bit-1 gates at 0x945538/0x946738;
+d007a478 sets bit 0 and then selects one of those two additional
+controls. Do not equate any of these with aggregate hardware idle.
+
+Stage 1's runtime base is resolved: PD1 b00610a8..b00610e4 initializes
+the exact original context b0516010+8 to 0xe5a80000. PD2
+d0067190..d00671dc initializes d057f2b8+8 to the mapped base plus
+0xa80000. Both exact generated chip headers identify PMAC0 base
+0xa80000. Therefore the stage-1 register is device offset 0xaa12b8,
+bit 12; the same helper also changes a separate firmware-local
+state word (context+0xa8 dereference, +0x16c). PD2 post-reset
+d01684e8..d01684f0 invokes the helper with argument zero. A raw PMAC
+register write alone would not reproduce the firmware contract.
+
+Stage 2 is not merely another enable. The exact generated QCA5332
+and QCN6432 headers identify 0xb3c000 as MAC_WSIB and 0xb60000 as
+WFSS_CC. PD2 d0074640 sets WSIB bit 7 and logs through descriptor
+d05ce600 whose original format is "MLO_SSR WSIB-pause:%u done"
+(whal_mlo_ssr.c, d0381310/d03812d8). For nonzero argument, it
+conditionally reads 0xb3d01c a configured number of times; the
+loop has no value-based exit. It then invokes d0074560, pulsing
+WFSS_CC 0xb60124 bit 2 and writing 1 to 0xb3c004. PD1 b006dc24
+instead pulses 0xb60110 bit 2 in the corresponding path. Do not
+infer a successful idle acknowledgement from the status reads
+or reproduce the reset as a single WSIB register write.
+
+Candidate d66a5001 exercises only stage 0 in the retained powered-idle
+diagnostic after the original peer holds and successful addressed
+REO flush/unblock, before WLAN OFF. It uses the original WLFW
+ATHDIAG lane; both exact control words are sampled before either
+write, any already-clear member needs no write, and each actual
+write is bracketed by full paired revalidation. Both held words
+are retained and separately rechecked immediately before the
+correlated OFF requests. No post-OFF DMAC observation is inferred:
+firmware diagnostics no longer respond at that point. The original
+one-shot diagnostic retains all owners and prevents replay after
+uncertainty. Additional read-only samples of 0x944078, 0xaa12b8,
+0xb3c000 and 0xb3d01c are logged before peer holds, after cache
+restore and after stage 0. Explicit firmware refusals or unavailable
+words remain distinguishable; transport/identity failure stops the
+diagnostic. No direct LMAC host access, stage-1 write, WSIB reset
+or production retirement changes. 83 focused hosted tests pass;
+final strict lint and linked ARM64 admission pending at this checkpoint.
