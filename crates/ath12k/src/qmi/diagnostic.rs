@@ -186,6 +186,66 @@ impl<const N: usize> PredicateSample<N> {
     }
 }
 
+/// The two WSI interrupt banks as observed by the deployed WBE 1.4
+/// recovery handler. The register layout differs by four bytes on QCN6432.
+///
+/// Reading status does not acknowledge the interrupt. A sequential sample
+/// cannot exclude a recovery that already completed and cleared its status.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WsiInterruptSample {
+    /// Original register observations in increasing address order:
+    /// first status, first mask, second mask, second status.
+    pub words: [ReadResult; 4],
+}
+
+impl WsiInterruptSample {
+    /// Read the four interrupt registers without modifying firmware state.
+    ///
+    /// # Errors
+    /// Transport, protocol or original owner errors from the reader.
+    pub fn read<E>(
+        chip: crate::ce_hw::Chip,
+        mut read: impl FnMut(RegisterWord) -> Result<ReadResult, E>,
+    ) -> Result<Self, E> {
+        // PD1 b006a5a4/b006a824; PD2 d0070c68/d0070ef8.
+        let base = match chip {
+            crate::ce_hw::Chip::Ipq5332 => 0x00b6_8350,
+            crate::ce_hw::Chip::Qcn6432 => 0x00b6_8354,
+        };
+        let mut words = [ReadResult::Unavailable(u32::MAX); 4];
+        for (word, offset) in words.iter_mut().zip([0, 4, 8, 12]) {
+            *word = read(RegisterWord(base + offset))?;
+        }
+        Ok(Self { words })
+    }
+
+    /// The firmware's raw bit-one predicate precedes interrupt masking.
+    /// False means not observed in this read, not that recovery did not run.
+    #[must_use]
+    pub const fn fast_recovery_pending(self) -> Option<bool> {
+        match self.words[0] {
+            ReadResult::Word(value) => Some(value & 2 != 0),
+            _ => None,
+        }
+    }
+
+    /// Status AND mask for each bank, as in the firmware handler.
+    /// Unavailable or refused operands leave the corresponding result unknown.
+    #[must_use]
+    pub const fn masked_status(self) -> [Option<u32>; 2] {
+        const fn masked(status: ReadResult, mask: ReadResult) -> Option<u32> {
+            match (status, mask) {
+                (ReadResult::Word(status), ReadResult::Word(mask)) => Some(status & mask),
+                _ => None,
+            }
+        }
+        [
+            masked(self.words[0], self.words[1]),
+            masked(self.words[3], self.words[2]),
+        ]
+    }
+}
+
 /// Vendor MXI idle observations, in the three original device domains.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MxiInterface {

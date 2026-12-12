@@ -1098,6 +1098,36 @@ impl PoweredStops {
         self.pre_off.matches(pair)
     }
 
+    /// WSI interrupt state is an observation only: the firmware owns its
+    /// acknowledgement and may complete recovery between any two reads.
+    #[cfg(wireless_redox_powered_idle_trial)]
+    #[inline(never)]
+    fn observe_wsi<P: htc::Protocol>(&self, pair: &Pair<'_, P>, phase: &str) -> Result {
+        use wireless_ath12k::qmi::diagnostic::WsiInterruptSample;
+        self.pre_off.matches(pair)?;
+        if self.pre_off.off_started {
+            return Err(EBUSY);
+        }
+        for (member, (origin, chip)) in self.pre_off.origins.into_iter().zip(CHIPS).enumerate() {
+            let sample = WsiInterruptSample::read(chip, |register| {
+                let command = Command::Read(register);
+                match pair.diagnostic(member, origin, command) {
+                    Ok(Reply::Read(value)) => Ok(value),
+                    result => Err(diagnostic_failure(member, command, result)),
+                }
+            })?;
+            pr_info!(
+                "Wave7 WSI sample: phase={} member={} fast_recovery_pending={:?} masked={:#x?} words={:#x?}\n",
+                phase,
+                member,
+                sample.fast_recovery_pending(),
+                sample.masked_status(),
+                sample.words
+            );
+        }
+        self.pre_off.matches(pair)
+    }
+
     #[cfg(wireless_redox_powered_idle_trial)]
     #[inline(never)]
     fn observe_firmware_state<P: htc::Protocol>(&self, pair: &Pair<'_, P>, phase: &str) -> Result {
@@ -1172,6 +1202,14 @@ impl PoweredStops {
             gate,
             result
         );
+        if result.is_err() {
+            // Capture the interrupt state only after the gate has failed.
+            // Do not lengthen the successful gate-to-gate interval or replace
+            // the original failure with a secondary diagnostic error.
+            if let Err(error) = self.observe_wsi(pair, "early-gate-failed") {
+                pr_warn!("Wave7 WSI failure observation unavailable: {:?}\n", error);
+            }
+        }
         let held = result.map_err(|reason| match reason {
             PreResetPairError::Access { error, .. } => error,
             _ => EIO,
@@ -1194,6 +1232,7 @@ impl PoweredStops {
         #[cfg(wireless_redox_powered_idle_trial)]
         {
             self.observe_firmware_state(pair, "before-peer-hold")?;
+            self.observe_wsi(pair, "before-peer-hold")?;
         }
         let receipts = self.pre_off.probe_reo(pair)?;
         #[cfg(wireless_redox_powered_idle_trial)]
