@@ -3,8 +3,9 @@ use wireless_ath12k::ce_hw::Chip;
 use wireless_ath12k::qmi::{
     Datagram, Error, FirmwareResult, Header, Kind, MessageId,
     diagnostic::{
-        Command, MloEnable, PeerMlo, PmacRecoverySample, PreResetGate, PreResetPair,
-        PreResetPairError, ReadResult, RegisterWord, Reply, TqmCache, TqmPrefetch,
+        Command, HWMLO_RECOVERY_PREDICATES, MloEnable, PMAC_RECOVERY_PREDICATES, PeerMlo,
+        PreResetGate, PreResetPair, PreResetPairError, PredicateSample, ReadResult, RegisterWord,
+        Reply, STAGE_TEN_PREDICATES, TqmCache, TqmPrefetch,
     },
 };
 
@@ -294,23 +295,25 @@ fn pmac_recovery_reports_low_14_bits_and_preserves_unavailable_results() -> Resu
     ]
     .into_iter();
     let mut offsets = Vec::new();
-    let sample = PmacRecoverySample::read(|register| {
+    let sample = PredicateSample::read(&PMAC_RECOVERY_PREDICATES, |register| {
         offsets.push(register.offset());
         replies.next().ok_or(Error::LengthMismatch)
     })?;
     assert_eq!(offsets, [0xa8_6960, 0xa8_6964, 0xa8_6968, 0xa8_696c]);
-    assert_eq!(sample.masks(), (0b0010, 0b1100));
+    assert_eq!(sample.matches, [Some(true), Some(false), None, None]);
     assert_eq!(sample.words[0], ReadResult::Word(0xffff_c000));
     assert_eq!(sample.words[2], ReadResult::Unavailable(u32::MAX));
-    let all_clear = PmacRecoverySample::read(|_| Ok::<_, Error>(ReadResult::Word(0xffff_c000)))?;
-    assert_eq!(all_clear.masks(), (0, 0));
+    let all_clear = PredicateSample::read(&PMAC_RECOVERY_PREDICATES, |_| {
+        Ok::<_, Error>(ReadResult::Word(0xffff_c000))
+    })?;
+    assert_eq!(all_clear.matches, [Some(true); 4]);
     Ok(())
 }
 
 #[test]
 fn pmac_recovery_stops_at_transport_failure_without_a_partial_sample() {
     let mut offsets = Vec::new();
-    let sample = PmacRecoverySample::read(|register| {
+    let sample = PredicateSample::read(&PMAC_RECOVERY_PREDICATES, |register| {
         offsets.push(register.offset());
         if register.offset() == 0xa8_6964 {
             Err(Error::WrongMessage)
@@ -378,4 +381,69 @@ fn paired_pmac_gate_skips_held_member_and_rejects_lost_readback() {
             }
         );
     }
+}
+
+#[test]
+fn stage_ten_predicates_use_masked_dmac_and_pmac_but_exact_aggregate() -> Result<(), Error> {
+    let mut replies = [
+        ReadResult::Word(0x0180_0001),
+        ReadResult::Word(0x0080_0000),
+        ReadResult::Word(0x17f),
+        ReadResult::Unavailable(u32::MAX),
+    ]
+    .into_iter();
+    let mut offsets = Vec::new();
+    let sample = PredicateSample::read(&STAGE_TEN_PREDICATES, |reg| {
+        offsets.push(reg.offset());
+        replies.next().ok_or(Error::LengthMismatch)
+    })?;
+    assert_eq!(offsets, [0x90_6020, 0x90_9020, 0x90_30a4, 0xa8_9288]);
+    assert_eq!(sample.matches, [Some(true), Some(false), Some(false), None]);
+    let sample = PredicateSample::read(&STAGE_TEN_PREDICATES, |reg| {
+        Ok::<_, Error>(ReadResult::Word(if reg.offset() == 0x90_30a4 {
+            0x7f
+        } else {
+            0x0180_0000
+        }))
+    })?;
+    assert_eq!(sample.matches, [Some(true); 4]);
+    Ok(())
+}
+
+#[test]
+fn hwmlo_recovery_checks_three_independent_status_fields() -> Result<(), Error> {
+    let mut replies = [
+        ReadResult::Word(0x10),
+        ReadResult::Word(0x8),
+        ReadResult::Word(0xf),
+    ]
+    .into_iter();
+    let mut offsets = Vec::new();
+    let sample = PredicateSample::read(&HWMLO_RECOVERY_PREDICATES, |reg| {
+        offsets.push(reg.offset());
+        replies.next().ok_or(Error::LengthMismatch)
+    })?;
+    assert_eq!(offsets, [0xaa_4170, 0xaa_43a0, 0xb3_d01c]);
+    assert_eq!(sample.matches, [Some(true); 3]);
+    Ok(())
+}
+
+#[test]
+fn wsib_pause_preserves_other_bits_without_authorizing_reset() -> Result<(), Error> {
+    let command = PreResetGate::WsibPause
+        .prepare(0x21)
+        .ok_or(Error::LengthMismatch)?;
+    let mut out = [0; 30];
+    assert_eq!(Command::PreReset(command).encode(0xabcd, &mut out)?, 30);
+    assert_eq!(
+        out,
+        [
+            0, 0xcd, 0xab, 0x31, 0, 23, 0, 1, 4, 0, 0x00, 0xc0, 0xb3, 0, 2, 4, 0, 0, 0, 0, 0, 3, 6,
+            0, 4, 0, 0xa1, 0, 0, 0,
+        ]
+    );
+    for original in [0xa1, u32::MAX, 0xdead_c0de] {
+        assert!(PreResetGate::WsibPause.prepare(original).is_none());
+    }
+    Ok(())
 }
