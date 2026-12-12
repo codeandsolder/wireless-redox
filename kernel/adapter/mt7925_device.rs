@@ -1821,6 +1821,57 @@ where
             .map_err(OperationFailure::Lifecycle)
     }
 
+    /// Suspend only the original live binding after the upper graph joins.
+    ///
+    /// # Safety
+    /// The original PCI device lock is held, old HIF result producers
+    /// have been fenced and no upper operation can enter the Port.
+    pub(super) unsafe fn suspend_locked(
+        &mut self,
+        pdev: &pci::Device<Core>,
+    ) -> core::result::Result<(), Failure> {
+        if self.state() != State::Live || self.check_device(pdev).is_err() {
+            return Err(Failure::Kernel(ENODEV));
+        }
+        let parts = self.parts.as_mut().ok_or(ENODEV)?;
+        let registered = parts.registered.as_ref().ok_or(ENODEV)?;
+        // SAFETY: the caller holds the exclusive original device and
+        // has joined upper producers and qualified HIF result ownership.
+        unsafe { parts.context.suspend(&parts.engine, registered) }?;
+        Ok(())
+    }
+
+    /// Restore the original native transport, including an awake rollback
+    /// that failed before HIF publication. Never create a new epoch here.
+    ///
+    /// # Safety
+    /// The original PCI lock and valid configuration are retained.
+    /// No upper operation can enter before the transport is awake;
+    /// the caller has fenced old HIF result producers.
+    pub(super) unsafe fn resume_locked(
+        &mut self,
+        pdev: &pci::Device<Core>,
+    ) -> core::result::Result<(), Failure> {
+        if self.state() != State::Live || self.check_device(pdev).is_err() {
+            return Err(Failure::Kernel(ENODEV));
+        }
+        let parts = self.parts.as_mut().ok_or(ENODEV)?;
+        if parts.context.ready_for(parts.context.resources.epoch())
+            && parts.engine.ordinary_admitted()
+        {
+            return Ok(());
+        }
+        let registered = parts.registered.as_ref().ok_or(ENODEV)?;
+        // SAFETY: the original retained device and bus remain owned.
+        unsafe { parts.context.resume(&parts.engine, registered) }?;
+        if !parts.context.ready_for(parts.context.resources.epoch())
+            || !parts.engine.ordinary_admitted()
+        {
+            return Err(Failure::Kernel(EIO));
+        }
+        Ok(())
+    }
+
     /// Contain an unsuccessful retirement while the original PCI binding
     /// is still valid. No fence or retirement authority is issued here.
     ///

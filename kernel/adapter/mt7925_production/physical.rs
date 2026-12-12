@@ -539,6 +539,14 @@ unsafe impl<H: Host> Frontend for Physical<H> {
         self.publish_native(port)
     }
 
+    fn pause_upper(&mut self) -> Result {
+        Physical::pause_upper(self)
+    }
+
+    fn resume_upper(&mut self) -> Result {
+        Physical::resume_upper(self)
+    }
+
     fn unpublish(&mut self) -> Result {
         self.close_native()
     }

@@ -222,6 +222,14 @@ static REGISTER_PHYSICAL: unsafe fn(
 #[used]
 static PUBLISH_PHYSICAL: fn(&mut PciFrontend, Arc<Port<PciFrontend>>) -> Result =
     PciFrontend::publish;
+type SleepDriver = super::mt7925_driver::Driver<PciFrontend>;
+#[used]
+static PCI_SUSPEND: unsafe fn(&pci::Device<DeviceCore>, core::pin::Pin<&SleepDriver>) -> Result =
+    SleepDriver::suspend_locked;
+#[used]
+static PCI_RESUME: unsafe fn(&pci::Device<DeviceCore>, core::pin::Pin<&SleepDriver>) -> Result =
+    SleepDriver::resume_locked;
+
 #[used]
 static PAUSE_PHYSICAL: fn(&mut PciFrontend) -> Result = PciFrontend::pause_upper;
 #[used]

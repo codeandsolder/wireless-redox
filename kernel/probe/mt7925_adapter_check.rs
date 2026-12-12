@@ -356,6 +356,12 @@ mod lifecycle_check {
                 .then_some(())
                 .ok_or(EPIPE)
         }
+        fn pause_upper(&mut self) -> Result {
+            Ok(())
+        }
+        fn resume_upper(&mut self) -> Result {
+            Ok(())
+        }
         fn unpublish(&mut self) -> Result {
             Ok(())
         }
@@ -379,6 +385,13 @@ mod lifecycle_check {
     #[used]
     static PCI_UNBIND: fn(&pci::Device<Core>, core::pin::Pin<&PciDriver>) =
         <PciDriver as pci::Driver>::unbind;
+
+    #[used]
+    static PCI_SUSPEND: unsafe fn(&pci::Device<Core>, core::pin::Pin<&PciDriver>) -> Result =
+        PciDriver::suspend_locked;
+    #[used]
+    static PCI_RESUME: unsafe fn(&pci::Device<Core>, core::pin::Pin<&PciDriver>) -> Result =
+        PciDriver::resume_locked;
 
     type Binding =
         mt7925_device::Binding<(), Diagnostic, Diagnostic, Diagnostic, Diagnostic, Diagnostic>;
@@ -423,16 +436,16 @@ mod lifecycle_check {
         wireless_mt7925::hminfo::Probe,
         &'a mut wireless_mt7925::hminfo::Capture<'_>,
     ) -> core::result::Result<
-        wireless_mt7925::hminfo::Exchange<'a>, mt7925_setup::DiagnosticFailure,
+        wireless_mt7925::hminfo::Exchange<'a>,
+        mt7925_setup::DiagnosticFailure,
     > = qualify_hminfo;
 
     unsafe fn qualify_hminfo<'a>(
         live: &mut Live<'_>,
         probe: wireless_mt7925::hminfo::Probe,
         output: &'a mut wireless_mt7925::hminfo::Capture<'_>,
-    ) -> core::result::Result<
-        wireless_mt7925::hminfo::Exchange<'a>, mt7925_setup::DiagnosticFailure,
-    > {
+    ) -> core::result::Result<wireless_mt7925::hminfo::Exchange<'a>, mt7925_setup::DiagnosticFailure>
+    {
         // SAFETY: instantiate the exact path in the nonexecuting
         // diagnostic object; no device access is performed.
         unsafe { live.qualify_hminfo(probe, output) }
@@ -1027,7 +1040,10 @@ mod netdev_check {
         streaming::CpuPacket,
     };
     use kernel::{prelude::*, sync::Arc};
-    use wireless_cfg80211::{dispatch, endpoint::{Activation, ClosedActivation}};
+    use wireless_cfg80211::{
+        dispatch,
+        endpoint::{Activation, ClosedActivation},
+    };
     use wireless_mt7925::tx_admission::InterfaceRoute;
 
     // Compile-only selector uses a supplied real descriptor policy. No
@@ -1072,7 +1088,8 @@ mod netdev_check {
     static JOIN_CLOSE: fn(
         &netdev::Endpoint<Consumer>,
         Option<Activation<InterfaceRoute>>,
-    ) -> dispatch::Result<ClosedActivation<InterfaceRoute>> = netdev::Endpoint::join_association_close;
+    ) -> dispatch::Result<ClosedActivation<InterfaceRoute>> =
+        netdev::Endpoint::join_association_close;
 
     #[used]
     static UNREGISTER: fn(Endpoint) = core::mem::drop;
