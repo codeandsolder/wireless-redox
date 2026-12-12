@@ -38,9 +38,9 @@ pub struct EngineOwner {
 pub enum SelectorReadback {
     /// Read the physical selector whenever the algorithm needs it.
     Live,
-    /// Under exclusive ownership, reads echo the last successful write
-    /// with command bit 4 cleared. The backend must establish this
-    /// property for the actual silicon/route before opting in.
+    /// Under exclusive ownership, coefficient and candidate reads echo
+    /// the last successful write with command bit 4 cleared. The backend
+    /// must establish both families for the actual silicon/route.
     CommandBitCleared,
     /// Independently witnessed coefficient-command echo only.
     Coefficient,

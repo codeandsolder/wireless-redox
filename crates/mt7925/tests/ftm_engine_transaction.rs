@@ -2322,7 +2322,7 @@ mod physical_route {
         // page. Repeated owner checks and mixed bank targets still use
         // exact selectors; the original register values and result above
         // must agree regardless of how the target is addressed.
-        assert!(bus.page_accesses > 8_000);
+        assert!(bus.page_accesses >= 3 * bus.device.uploads);
         assert!(bus.remap_writes[1] < 4_000);
         println!(
             "physical report: {} dynamic accesses, {} page accesses, {} L1 writes, {} L2 writes, {} pending passes",
