@@ -265,10 +265,10 @@ impl GateSample {
         ]) {
             return fault;
         }
-        let [reason0, reason1, ..] = reasons.to_le_bytes();
+        let [band0, band1, ..] = reasons.to_le_bytes();
         let effective = effective.to_le_bytes();
         if [arb_allow, arb_inhibit] != ARB_HANDLERS
-            || [reason0, reason1]
+            || [band0, band1]
                 .into_iter()
                 .chain(effective)
                 .any(|byte| byte > 1)
@@ -277,7 +277,7 @@ impl GateSample {
         }
         let allowed = u8::from(!suspended);
         let expected_arb = if suspended { ARB_DISABLE } else { 0 };
-        if [reason0, reason1] != [allowed; 2]
+        if [band0, band1] != [allowed; 2]
             || effective != [allowed; 4]
             || flag.to_le_bytes()[2] != u8::from(suspended)
             // Zero ARB base reads were observed before firmware woke the
