@@ -674,3 +674,49 @@ fn peer_fetch_decode_preserves_unrelated_engine_fields_and_unavailable_status() 
     );
     Ok(())
 }
+
+#[test]
+fn wsi_recovery_trigger_uses_chip_specific_raw_status_before_masking() -> Result<(), Error> {
+    use wireless_ath12k::qmi::diagnostic::WsiInterruptSample;
+    for (chip, base) in [(Chip::Ipq5332, 0x00b6_8350), (Chip::Qcn6432, 0x00b6_8354)] {
+        let mut reads = Vec::new();
+        let mut words = [
+            ReadResult::Word(0x12),
+            ReadResult::Word(0x10),
+            ReadResult::Word(0x04),
+            ReadResult::Word(0x06),
+        ]
+        .into_iter();
+        let sample = WsiInterruptSample::read(chip, |reg| {
+            reads.push(reg.offset());
+            words.next().ok_or(Error::LengthMismatch)
+        })?;
+        assert_eq!(reads, [base, base + 4, base + 8, base + 12]);
+        assert_eq!(sample.fast_recovery_pending(), Some(true));
+        assert_eq!(sample.masked_status(), [Some(0x10), Some(4)]);
+    }
+    Ok(())
+}
+
+#[test]
+fn wsi_unavailable_status_is_not_a_clear_interrupt() {
+    use wireless_ath12k::qmi::diagnostic::WsiInterruptSample;
+    let sample = WsiInterruptSample {
+        words: [
+            ReadResult::Unavailable(0xdead_c0de),
+            ReadResult::Word(0),
+            ReadResult::Rejected(FirmwareResult {
+                result: 1,
+                error: 23,
+            }),
+            ReadResult::Word(0),
+        ],
+    };
+    assert_eq!(sample.fast_recovery_pending(), None);
+    assert_eq!(sample.masked_status(), [None, None]);
+    let sample = WsiInterruptSample {
+        words: [ReadResult::Word(0); 4],
+    };
+    assert_eq!(sample.fast_recovery_pending(), Some(false));
+    assert_eq!(sample.masked_status(), [Some(0), Some(0)]);
+}
