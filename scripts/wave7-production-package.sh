@@ -654,6 +654,17 @@ check_kbuild_module() (
     fi
 )
 
+# Independently qualify the actual unstripped linked ELF and each Rust
+# compilation unit. Missing metadata in a constituent must not be hidden
+# by the other constituents' surviving metadata in the final module.
+check_kbuild_stack() (
+    local directory=$1 module=$2 checker
+    checker="$(dirname "$(realpath "${BASH_SOURCE[0]}")")/../kernel/probe/check-stack.sh"
+    "$checker" 2048 \
+        "$directory/"{module,wireless_ieee80211,wireless_mac80211,wireless_cfg80211,wireless_ath12k}.o \
+        "$directory/$module.ko"
+)
+
 # Reproduce the actual selected package's stripping policy, with its own
 # cross-toolchain and Kconfig. A copied build ID alone does not establish
 # that the remaining ELF bytes originated from Kbuild.
@@ -826,6 +837,7 @@ main() (
     test "$(modinfo -F name "$binary")" = "$module"
     check_kbuild_module "$image_base/wireless-redox-$source_revision/kernel/production/ath12k" "$module" "$binary" "$work"
     check_kbuild_packaging "$tree" "$image_base/wireless-redox-$source_revision/kernel/production/ath12k/$module.ko" "$binary" "$work"
+    check_kbuild_stack "$image_base/wireless-redox-$source_revision/kernel/production/ath12k" "$module" > "$work/stack.log"
     llvm-readelf -h "$binary" > "$work/elf"
     rg -q 'Machine:[[:space:]]+AArch64' "$work/elf"
     modinfo -F alias "$binary" > "$work/aliases"
@@ -937,7 +949,7 @@ main() (
     check_clean_tree "$tree"
     check_published_source "$repo" "$source_revision"
     persist_package_root_receipt "$root" "$work" "$evidence" "$work/root-replay.json"
-    cp "$work/"{inputs.sha256,root-replay.json,closure.json,metadata,elf,dtb-replay.log,kbuild-rstrip.log} "$evidence/"
+    cp "$work/"{inputs.sha256,root-replay.json,closure.json,metadata,elf,dtb-replay.log,kbuild-rstrip.log,stack.log} "$evidence/"
     printf '%s\n' "$owrt_revision" > "$evidence/openwrt-revision"
     printf '%s\n' "$source_revision" > "$evidence/wireless-revision"
     printf '%s %s\n' "$module" "$layout" > "$evidence/module-policy"

@@ -68,4 +68,28 @@ if (check_kbuild_packaging "$fixture_tree" "$fixture_dir/$fixture_module.ko" "$w
     exit 1
 fi
 rg -q 'packaged module differs from actual stripped Kbuild module' "$work/rejected"
+# The final unstripped ELF must retain compiler metadata, and the five
+# Rust units must independently contribute it. Exercise the real linked
+# artifact, not synthetic stack-size records.
+check_kbuild_stack "$fixture_dir" "$fixture_module"
+mkdir "$work/stack"
+for object in module wireless_ieee80211 wireless_mac80211 wireless_cfg80211 wireless_ath12k; do
+    ln -s "$fixture_dir/$object.o" "$work/stack/$object.o"
+done
+llvm-objcopy --remove-section=.stack_sizes --remove-section=.rela.stack_sizes \
+    "$fixture_dir/$fixture_module.ko" "$work/stack/$fixture_module.ko"
+if (check_kbuild_stack "$work/stack" "$fixture_module") > "$work/rejected" 2>&1; then
+    echo 'linked module without compiler stack metadata accepted' >&2
+    exit 1
+fi
+rg -q 'missing compiler stack-size metadata' "$work/rejected"
+rm "$work/stack/$fixture_module.ko" "$work/stack/wireless_ath12k.o"
+ln -s "$fixture_dir/$fixture_module.ko" "$work/stack/$fixture_module.ko"
+llvm-objcopy --remove-section=.stack_sizes --remove-section=.rela.stack_sizes \
+    "$fixture_dir/wireless_ath12k.o" "$work/stack/wireless_ath12k.o"
+if (check_kbuild_stack "$work/stack" "$fixture_module") > "$work/rejected" 2>&1; then
+    echo 'Rust constituent without compiler stack metadata accepted' >&2
+    exit 1
+fi
+rg -q 'missing compiler stack-size metadata' "$work/rejected"
 echo WAVE7_REAL_KBUILD_IDENTITY_PASS

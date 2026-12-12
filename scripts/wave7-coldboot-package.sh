@@ -129,6 +129,7 @@ rg -q 'Machine:[[:space:]]+AArch64' "$evidence/module.elf"
 check_kbuild_module "$base/wireless-redox-$revision/kernel/production/ath12k" "$module" "$binary" "$work"
 check_kbuild_packaging "$tree" "$base/wireless-redox-$revision/kernel/production/ath12k/$module.ko" "$binary" "$work"
 cp "$work/kbuild-rstrip.log" "$evidence/"
+check_kbuild_stack "$base/wireless-redox-$revision/kernel/production/ath12k" "$module" > "$evidence/stack.log"
 IFS= read -r witness < "$kernel/modules.order"
 [[ "$witness" == *.o && "$witness" != /* && "$witness" != *..* ]] || fail 'invalid kernel module witness'
 vermagic=$(modinfo -F vermagic "$kernel/${witness%.o}.ko")

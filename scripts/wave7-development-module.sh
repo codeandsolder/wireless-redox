@@ -114,9 +114,7 @@ check_cfg cold_boot 1
 check_cfg powered_diagnostic "$powered"
 check_cfg powered_idle_trial "$idle"
 printf 'cold_boot=1\npowered_diagnostic=%s\npowered_idle_trial=%s\n' "$powered" "$idle" > "$evidence/module-config.txt"
-"$work/source/kernel/probe/check-stack.sh" 2048 \
-    "$work/module/"{module,wireless_ieee80211,wireless_mac80211,wireless_cfg80211,wireless_ath12k}.o \
-    > "$evidence/stack.log"
+check_kbuild_stack "$work/module" "$module" > "$evidence/stack.log"
 # Retain a smaller uncompressed ELF suitable for tmpfs insmod, preserving
 # the exact linked build ID. No package or boot policy is changed.
 llvm-objcopy --strip-debug "$work/module/$module.ko" "$work/$module.ko"
