@@ -2622,3 +2622,47 @@ The original deep-sleep suspend policy is unchanged. The combined
 observation improves its achievable readback window, not the
 actual firmware per-peer publication guarantee. WCID reuse still
 requires producer exclusion and ordered host joins.
+
+### Ordered resume: keep full power only through the physical fence
+
+The exact 30-read forward/reverse resume gate, with the same 100 ms
+budget and 1 ms retry, exposed an independent clock-access failure:
+without an awake override 5 of 12 deep-sleep cycles exhausted the
+budget (100.515–102.525 ms); 7 confirmed on the first attempt.
+All four full-power controls confirmed immediately. On failed trials
+firmware permissions were already enabled and the HIF flag cleared,
+but the physical MAC windows became zero in both directions. A single
+valid gate sample or valid HIF response cannot replace the bracket.
+
+A follow-up trial issued the existing stock `KeepFullPwr 1` CHIP_CONFIG
+only after the matching HIF resume response, verified the exact gate
+read order, then restored deep sleep. All 12 deep-sleep cycles confirmed
+(three on the first attempt, nine in four attempts; maximum 9.081 ms
+from the awake request's return to completion). All four full-power
+controls confirmed immediately. The production policy owner now has
+separate waking, validating and restoring phases. The caller retains
+exclusive command and data admission through gate readback and receive
+filter reconstruction, restores the requested runtime policy afterward,
+and only then reopens ordinary publication. A definitely unpublished
+wake or restoration retries its own phase; an ambiguous command faults
+both the policy and transport. No ordinary command is sent before the
+matching resume result. The full-power command itself is not treated as
+an acknowledgment of physical state.
+
+Both trials restored the original stock radios and released leases.
+Raw captures under `/home/jan/analysis/mt7925-station-fence-20261210/`:
+
+| Directory | ring.bin SHA256 | pause-1.txt SHA256 |
+| --- | --- | --- |
+| retire-hif-resume-20261212 | eb2c8f3705c721a9f3f9bb698dd6f18f4493b69cee5dad13ac988ba845d64a9c | e79f86c27fb8a129812241d20859882930dd2440d4042f8ead1cd601a7b955d4 |
+| retire-hif-awake-resume-20261212 | 933f06e21e0ecb06aecb71e6f78a8622f968b3be1ecb3ed106679b1bc3beb1a7 | cb4dba30a1e7c9cbc1bcfe9d115d2293bab2bfe67b80cc2a014934657bfdc77d |
+
+12,134/11,133 records and 1,544/1,408 paired NAPI polls respectively,
+zero capture errors. `analyze-hif-retry.py` revalidated the complete
+HIF requests and matching successful responses, including sequence
+wraps: 32 exchanges each in the original bounded-suspend, unmodified
+resume and awake-resume captures. All 30 TX allocations in each trace
+were matched to frees; no matching old-owner event after the exact
+STA_REMOVE acknowledgment. This remains observation, not a proof of
+per-WCID producer exclusion. Native PCI power handoff and live binding
+remain separately unqualified.

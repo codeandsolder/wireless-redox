@@ -875,3 +875,36 @@ fn compact_observation_checks_each_access_and_late_recovery() -> Result<(), Stri
     );
     Ok(())
 }
+
+#[test]
+fn ordered_physical_resume_requires_readable_open_macs() -> Result<(), String> {
+    let layout = PcieGateLayout::qualify(Digests::WYSE).ok_or("qualified image")?;
+    let mut counts = [0; 2];
+    for line in include_str!("fixtures/hif-resume-ordered-wyse.txt").lines() {
+        if line.starts_with('#') {
+            continue;
+        }
+        let mut fields = line.split_whitespace().skip(2);
+        let expected = match fields.next() {
+            Some("confirmed") => GateObservation::Confirmed,
+            Some("pending") => GateObservation::Pending,
+            _ => return Err(format!("invalid result: {line}")),
+        };
+        let observed = layout.observe(false, |address| -> Result<u32, String> {
+            let (captured, value) = fields
+                .next()
+                .and_then(|field| field.split_once('='))
+                .ok_or("missing physical read")?;
+            assert_eq!(
+                address,
+                u32::from_str_radix(captured, 16).map_err(|error| error.to_string())?
+            );
+            u32::from_str_radix(value, 16).map_err(|error| error.to_string())
+        })?;
+        assert_eq!(observed, expected, "{line}");
+        assert!(fields.next().is_none());
+        counts[usize::from(expected == GateObservation::Pending)] += 1;
+    }
+    assert!(counts.into_iter().all(|count| count > 0));
+    Ok(())
+}

@@ -435,18 +435,25 @@ impl<EV: Events, S: ReceiveSink, T, F> Engine<EV, S, T, F> {
             return Err(PowerFailure::Kernel(EINVAL));
         }
         commands
-            .with_transport(|transport| policy.resume(transport, owner))
+            .with_transport(|transport| policy.resume_awake(transport, owner))
             .map_err(PowerFailure::Kernel)?
             .map_err(PowerFailure::Protocol)?;
-        // Do not reopen publication merely because the MCU event returned.
-        validate_gate().map_err(PowerFailure::Kernel)?;
-        // HIF ring retention does not qualify RFCR retention. Rebuild the
-        // previous receive classes with the global drop bit cleared.
-        filter.invalidate();
+        if policy.state() == pm::State::Validating {
+            // Keep the MAC registers accessible through physical readback
+            // and filter reconstruction, even for a deep-sleep preference.
+            validate_gate().map_err(PowerFailure::Kernel)?;
+            // HIF ring retention does not qualify RFCR retention. Rebuild
+            // the receive classes with the global drop bit cleared.
+            filter.invalidate();
+            commands
+                .with_transport(|transport| filter.allow_other_beacons(transport))
+                .map_err(PowerFailure::Kernel)?
+                .map_err(PowerFailure::ReceiveFilter)?;
+        }
         commands
-            .with_transport(|transport| filter.allow_other_beacons(transport))
+            .with_transport(|transport| policy.finish_resume(transport, owner))
             .map_err(PowerFailure::Kernel)?
-            .map_err(PowerFailure::ReceiveFilter)?;
+            .map_err(PowerFailure::Protocol)?;
         self.tx.resume_empty().map_err(PowerFailure::Kernel)?;
         commands.ordinary = true;
         Ok(())

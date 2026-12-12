@@ -875,7 +875,7 @@ mod hif {
         {
             let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
             let failure = policy
-                .resume(&mut transport, &mut hif)
+                .resume_awake(&mut transport, &mut hif)
                 .err()
                 .ok_or("unpublished HIF")?;
             assert!(failure.resume_retryable());
@@ -888,14 +888,21 @@ mod hif {
         {
             let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
             let failure = policy
-                .resume(&mut transport, &mut hif)
+                .resume_awake(&mut transport, &mut hif)
                 .err()
-                .ok_or("unpublished restore")?;
+                .ok_or("unpublished full-power request")?;
             assert!(failure.resume_retryable());
-            assert_eq!(policy.state(), PowerState::Restoring);
+            assert_eq!(policy.state(), PowerState::Waking);
             assert_eq!(hif.state(), State::Active);
             assert!(policy.resume_pending(&hif));
-            check(policy.resume(&mut transport, &mut hif))?;
+            check(policy.resume_awake(&mut transport, &mut hif))?;
+            assert_eq!(policy.state(), PowerState::Validating);
+            assert_eq!(policy.submitted(), Some(Policy::FullPower));
+            assert_eq!(
+                policy.set(&mut transport, Policy::AllowDeepSleep),
+                Err(pm::Failure::Admission)
+            );
+            check(policy.finish_resume(&mut transport, &hif))?;
             assert_eq!(policy.state(), PowerState::Runtime);
             assert_eq!(policy.submitted(), Some(Policy::FullPower));
             assert!(transport.is_idle());
@@ -973,7 +980,7 @@ mod hif {
     }
 
     #[test]
-    fn runtime_deep_sleep_needs_no_override_or_redundant_restore() -> Result<(), String> {
+    fn runtime_deep_sleep_is_restored_only_after_awake_validation() -> Result<(), String> {
         use wireless_mt7925::pm::{self, Policy, State as PowerState};
         let mut policy = pm::Owner::new(EPOCH, Policy::AllowDeepSleep);
         let mut hif = Owner::new(EPOCH, Interface::Pcie);
@@ -985,7 +992,22 @@ mod hif {
         let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
         check(policy.set(&mut transport, Policy::AllowDeepSleep))?;
         check(policy.suspend(&mut transport, &mut hif))?;
-        check(policy.resume(&mut transport, &mut hif))?;
+        check(policy.resume_awake(&mut transport, &mut hif))?;
+        assert_eq!(policy.state(), PowerState::Validating);
+        assert_eq!(policy.submitted(), Some(Policy::FullPower));
+        assert_eq!(policy.desired(), Policy::AllowDeepSleep);
+        link.publication = Some(Publication::Unpublished(6));
+        let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+        let failure = policy
+            .finish_resume(&mut transport, &hif)
+            .err()
+            .ok_or("unpublished restore")?;
+        assert!(failure.resume_retryable());
+        assert_eq!(policy.state(), PowerState::Restoring);
+        assert_eq!(policy.submitted(), Some(Policy::FullPower));
+        assert!(policy.resume_pending(&hif));
+        check(policy.resume_awake(&mut transport, &mut hif))?;
+        check(policy.finish_resume(&mut transport, &hif))?;
         assert_eq!(policy.state(), PowerState::Runtime);
         assert_eq!(policy.submitted(), Some(Policy::AllowDeepSleep));
         assert_eq!(
@@ -993,8 +1015,59 @@ mod hif {
                 .iter()
                 .map(|(_, header, _)| header[34])
                 .collect::<Vec<_>>(),
-            [14, 7, 7]
+            [14, 7, 7, 14, 14, 14]
         );
+        assert_eq!(link.writes[3].2, pm::deep_sleep(Policy::FullPower));
+        assert_eq!(link.writes[5].2, pm::deep_sleep(Policy::AllowDeepSleep));
+        Ok(())
+    }
+
+    #[test]
+    fn ambiguous_resume_policy_publication_requires_recovery() -> Result<(), String> {
+        use wireless_mt7925::pm::{self, Policy, State as PowerState};
+        for waking in [true, false] {
+            let mut policy = pm::Owner::new(EPOCH, Policy::AllowDeepSleep);
+            let mut hif = Owner::new(EPOCH, Interface::Pcie);
+            let mut link = Mock::default();
+            let mut session = Session::new(EPOCH);
+            let mut scratch = [0; 128];
+            link.queue
+                .extend([result(2, &body(true, 2, 2)), result(3, &body(false, 1, 0))]);
+            let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+            check(policy.set(&mut transport, Policy::AllowDeepSleep))?;
+            check(policy.suspend(&mut transport, &mut hif))?;
+            assert_eq!(
+                policy.finish_resume(&mut transport, &hif),
+                Err(pm::Failure::Admission)
+            );
+            if waking {
+                link.script.extend([None, Some(Publication::Ambiguous(9))]);
+            } else {
+                check(policy.resume_awake(&mut transport, &mut hif))?;
+                link.publication = Some(Publication::Ambiguous(9));
+            }
+            let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+            let failure = if waking {
+                policy.resume_awake(&mut transport, &mut hif)
+            } else {
+                policy.finish_resume(&mut transport, &hif)
+            };
+            assert_eq!(
+                failure,
+                Err(pm::Failure::Transport(Error::Publication(
+                    Publication::Ambiguous(9)
+                )))
+            );
+            assert_eq!(policy.state(), PowerState::Faulted);
+            assert_eq!(policy.desired(), Policy::AllowDeepSleep);
+            assert_eq!(policy.submitted(), None);
+            assert!(!transport.is_idle());
+            assert!(!policy.resume_pending(&hif));
+            assert_eq!(
+                policy.resume_awake(&mut transport, &mut hif),
+                Err(pm::Failure::Admission)
+            );
+        }
         Ok(())
     }
 
