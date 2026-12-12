@@ -96,54 +96,92 @@ impl ReadResult {
     }
 }
 
-/// Four PMAC0 observations used by both deployed firmware recovery loops.
-///
-/// Firmware checks bits 13:0 of each word. These are sequential firmware
-/// register reads, not a coherent snapshot or a DMA isolation witness.
+/// One vendor-derived register predicate, evaluated on a single read.
+/// A match is not a coherent snapshot or a DMA isolation witness.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct PmacRecoverySample {
-    /// Original read results, including refusals and unavailable words.
-    pub words: [ReadResult; 4],
+pub struct RegisterPredicate {
+    register: RegisterWord,
+    mask: u32,
+    expected: u32,
 }
 
-impl PmacRecoverySample {
-    /// Register order used by the original firmware test.
-    pub const REGISTERS: [RegisterWord; 4] = [
-        RegisterWord(0x00a8_6960),
-        RegisterWord(0x00a8_6964),
-        RegisterWord(0x00a8_6968),
-        RegisterWord(0x00a8_696c),
-    ];
+impl RegisterPredicate {
+    const fn new(offset: u32, mask: u32, expected: u32) -> Self {
+        Self {
+            register: RegisterWord(offset),
+            mask,
+            expected,
+        }
+    }
 
-    /// Read each word once through the caller's original firmware lane.
+    /// The original firmware register offset.
+    #[must_use]
+    pub const fn register(self) -> RegisterWord {
+        self.register
+    }
+
+    /// Evaluate only accessible words; unavailable/refused is not false.
+    #[must_use]
+    pub const fn evaluate(self, value: ReadResult) -> Option<bool> {
+        match value {
+            ReadResult::Word(word) => Some(word & self.mask == self.expected),
+            ReadResult::Unavailable(_) | ReadResult::Rejected(_) => None,
+        }
+    }
+}
+
+/// Four PMAC0 words used by the vendor hardware-MLO recovery loop.
+pub const PMAC_RECOVERY_PREDICATES: [RegisterPredicate; 4] = [
+    RegisterPredicate::new(0x00a8_6960, 0x3fff, 0),
+    RegisterPredicate::new(0x00a8_6964, 0x3fff, 0),
+    RegisterPredicate::new(0x00a8_6968, 0x3fff, 0),
+    RegisterPredicate::new(0x00a8_696c, 0x3fff, 0),
+];
+
+/// Stage-ten common DMAC predicates, followed by the PMAC0 alternative.
+/// The vendor can latch independent successes over repeated polls.
+/// This sample evaluates each word once, not the complete recovery stage.
+pub const STAGE_TEN_PREDICATES: [RegisterPredicate; 4] = [
+    RegisterPredicate::new(0x0090_6020, 0x0180_0000, 0x0180_0000),
+    RegisterPredicate::new(0x0090_9020, 0x0180_0000, 0x0180_0000),
+    RegisterPredicate::new(0x0090_30a4, u32::MAX, 0x7f),
+    RegisterPredicate::new(0x00a8_9288, 0x0180_0000, 0x0180_0000),
+];
+
+/// Individual observations from the separate hardware-MLO recovery
+/// routine. PMAC+0x24170 also has a conditional early-exit path; these
+/// comparisons alone do not describe that routine's entire predicate.
+pub const HWMLO_RECOVERY_PREDICATES: [RegisterPredicate; 3] = [
+    RegisterPredicate::new(0x00aa_4170, 0xf, 0),
+    RegisterPredicate::new(0x00aa_43a0, 0x7, 0),
+    RegisterPredicate::new(0x00b3_d01c, 0x3, 0x3),
+];
+
+/// Sequential results in the exact order of the supplied predicates.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PredicateSample<const N: usize> {
+    /// Original read results, including refusals and unavailable words.
+    pub words: [ReadResult; N],
+    /// Individual predicate results, not a combined idle witness.
+    pub matches: [Option<bool>; N],
+}
+
+impl<const N: usize> PredicateSample<N> {
+    /// Read each supplied predicate once through the original firmware lane.
     ///
     /// # Errors
     /// Transport, protocol or original owner errors from the reader.
-    pub fn read<E>(mut read: impl FnMut(RegisterWord) -> Result<ReadResult, E>) -> Result<Self, E> {
-        let [a, b, c, d] = Self::REGISTERS;
-        Ok(Self {
-            words: [read(a)?, read(b)?, read(c)?, read(d)?],
-        })
-    }
-
-    /// The observed nonzero low-14-bit fields and unavailable fields.
-    ///
-    /// Bit i represents word i, in address order. Both masks being zero
-    /// means only that every sequential read satisfied the firmware test.
-    #[must_use]
-    pub fn masks(self) -> (u8, u8) {
-        let mut nonzero = 0;
-        let mut unavailable = 0;
-        for (index, word) in self.words.into_iter().enumerate() {
-            match word {
-                ReadResult::Word(value) if value & 0x3fff != 0 => nonzero |= 1 << index,
-                ReadResult::Word(_) => (),
-                ReadResult::Unavailable(_) | ReadResult::Rejected(_) => {
-                    unavailable |= 1 << index;
-                }
-            }
+    pub fn read<E>(
+        predicates: &[RegisterPredicate; N],
+        mut read: impl FnMut(RegisterWord) -> Result<ReadResult, E>,
+    ) -> Result<Self, E> {
+        let mut words = [ReadResult::Unavailable(u32::MAX); N];
+        let mut matches = [None; N];
+        for ((word, matched), predicate) in words.iter_mut().zip(&mut matches).zip(predicates) {
+            *word = read(predicate.register())?;
+            *matched = predicate.evaluate(*word);
         }
-        (nonzero, unavailable)
+        Ok(Self { words, matches })
     }
 }
 
@@ -190,6 +228,9 @@ pub enum PreResetGate {
     /// The separate hardware-MLO recovery recipe sets this same bit
     /// directly. Neither recipe is reproduced by this write alone.
     PmacBit12,
+    /// Stage 2's WSIB pause request, without the following clock/reset
+    /// pulse or master-sync write. Isolated hardware-only experiment.
+    WsibPause,
 }
 
 impl PreResetGate {
@@ -199,6 +240,7 @@ impl PreResetGate {
         match self {
             Self::Dmac => RegisterWord(0x0094_4078),
             Self::PmacBit12 => RegisterWord(0x00aa_12b8),
+            Self::WsibPause => RegisterWord(0x00b3_c000),
         }
     }
 
@@ -207,6 +249,7 @@ impl PreResetGate {
         match self {
             Self::Dmac => original & !1,
             Self::PmacBit12 => original | (1 << 12),
+            Self::WsibPause => original | (1 << 7),
         }
     }
 

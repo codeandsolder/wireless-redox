@@ -412,7 +412,7 @@ pub(crate) struct Owner {
     cache_probe: Option<KBox<wireless_ath12k::reo::CacheProbe<Error>>>,
     cache_recheck_failure: Option<Error>,
     #[cfg(wireless_redox_powered_idle_trial)]
-    early_gates: [Option<wireless_ath12k::qmi::diagnostic::PreResetPair>; 2],
+    early_gates: [Option<wireless_ath12k::qmi::diagnostic::PreResetPair>; 3],
     #[cfg(wireless_redox_powered_idle_trial)]
     early_gate_attempted: bool,
     off_started: bool,
@@ -433,7 +433,7 @@ impl Owner {
             cache_probe: None,
             cache_recheck_failure: None,
             #[cfg(wireless_redox_powered_idle_trial)]
-            early_gates: [None, None],
+            early_gates: [None; 3],
             #[cfg(wireless_redox_powered_idle_trial)]
             early_gate_attempted: false,
             off_started: false,
@@ -868,7 +868,15 @@ impl PoweredStops {
             return Err(EBUSY);
         }
         for (member, origin) in self.pre_off.origins.into_iter().enumerate() {
-            for offset in [0x0094_4078, 0x00aa_12b8, 0x00b3_c000, 0x00b3_d01c] {
+            for offset in [
+                0x0094_4078,
+                0x00aa_12b8,
+                0x00b3_c000,
+                0x00b3_c004,
+                0x00b3_d01c,
+                0x00aa_12cc,
+                0x00a8_70e0,
+            ] {
                 let command = Command::Read(RegisterWord::new(offset).ok_or(EINVAL)?);
                 let reply = pair.diagnostic(member, origin, command);
                 match reply {
@@ -886,40 +894,57 @@ impl PoweredStops {
         self.pre_off.matches(pair)
     }
 
-    /// Record the exact PMAC recovery-loop observations without treating
-    /// sequential firmware reads as a coherent or terminal idle witness.
+    /// Sample vendor recovery predicates independently; neither a successful
+    /// predicate nor the entire sequential sample authorizes retirement.
     #[cfg(wireless_redox_powered_idle_trial)]
     #[inline(never)]
-    fn observe_pmac<P: htc::Protocol>(&self, pair: &Pair<'_, P>, phase: &str) -> Result {
-        use wireless_ath12k::qmi::diagnostic::PmacRecoverySample;
+    fn observe_predicates<P: htc::Protocol, const N: usize>(
+        &self,
+        pair: &Pair<'_, P>,
+        phase: &str,
+        family: &str,
+        predicates: &[wireless_ath12k::qmi::diagnostic::RegisterPredicate; N],
+    ) -> Result {
+        use wireless_ath12k::qmi::diagnostic::PredicateSample;
         self.pre_off.matches(pair)?;
         if self.pre_off.off_started {
             return Err(EBUSY);
         }
         for (member, origin) in self.pre_off.origins.into_iter().enumerate() {
-            let sample = PmacRecoverySample::read(|register| {
+            let sample = PredicateSample::read(predicates, |register| {
                 let command = Command::Read(register);
                 match pair.diagnostic(member, origin, command) {
                     Ok(Reply::Read(value)) => Ok(value),
                     result => Err(diagnostic_failure(member, command, result)),
                 }
             })?;
-            let (nonzero, unavailable) = sample.masks();
             pr_info!(
-                "Wave7 PMAC recovery observation: phase={} member={} nonzero={:#x} unavailable={:#x} words={:#x?}\n",
+                "Wave7 recovery predicates: phase={} family={} member={} matches={:?} words={:#x?}\n",
                 phase,
+                family,
                 member,
-                nonzero,
-                unavailable,
+                sample.matches,
                 sample.words
             );
         }
         self.pre_off.matches(pair)
     }
 
-    /// Exercise stage zero followed by the hardware-only PMAC bit-12
-    /// hypothesis. Do not claim stage one has been reproduced; the firmware
-    /// helper also writes local state, and stage two resets WSIB.
+    #[cfg(wireless_redox_powered_idle_trial)]
+    #[inline(never)]
+    fn observe_firmware_state<P: htc::Protocol>(&self, pair: &Pair<'_, P>, phase: &str) -> Result {
+        use wireless_ath12k::qmi::diagnostic::{
+            HWMLO_RECOVERY_PREDICATES, PMAC_RECOVERY_PREDICATES, STAGE_TEN_PREDICATES,
+        };
+        self.observe_early_gates(pair, phase)?;
+        self.observe_predicates(pair, phase, "pmac-credit", &PMAC_RECOVERY_PREDICATES)?;
+        self.observe_predicates(pair, phase, "stage-ten", &STAGE_TEN_PREDICATES)?;
+        self.observe_predicates(pair, phase, "hwmlo", &HWMLO_RECOVERY_PREDICATES)
+    }
+
+    /// Exercise an early hardware gate on the original parked pair.
+    /// The stage-one shadow update and stage-two reset/master-sync
+    /// sequence are deliberately not reproduced by these controls.
     #[cfg(wireless_redox_powered_idle_trial)]
     #[inline(never)]
     fn hold_early_gate<P: htc::Protocol>(
@@ -979,25 +1004,23 @@ impl PoweredStops {
         self.prepare_sources(pair)?;
         #[cfg(wireless_redox_powered_idle_trial)]
         {
-            self.observe_early_gates(pair, "before-peer-hold")?;
-            self.observe_pmac(pair, "before-peer-hold")?;
+            self.observe_firmware_state(pair, "before-peer-hold")?;
         }
         let receipts = self.pre_off.probe_reo(pair)?;
         #[cfg(wireless_redox_powered_idle_trial)]
         {
-            self.observe_early_gates(pair, "after-cache-restore")?;
-            self.observe_pmac(pair, "after-cache-restore")?;
+            self.observe_firmware_state(pair, "after-cache-restore")?;
             use wireless_ath12k::qmi::diagnostic::PreResetGate;
             if self.pre_off.off_started || self.pre_off.early_gate_attempted {
                 return Err(EBUSY);
             }
             self.pre_off.early_gate_attempted = true;
             self.hold_early_gate(pair, 0, PreResetGate::Dmac)?;
-            self.observe_early_gates(pair, "after-stage-zero")?;
-            self.observe_pmac(pair, "after-stage-zero")?;
+            self.observe_firmware_state(pair, "after-stage-zero")?;
             self.hold_early_gate(pair, 1, PreResetGate::PmacBit12)?;
-            self.observe_early_gates(pair, "after-pmac-bit12")?;
-            self.observe_pmac(pair, "after-pmac-bit12")?;
+            self.observe_firmware_state(pair, "after-pmac-bit12")?;
+            self.hold_early_gate(pair, 2, PreResetGate::WsibPause)?;
+            self.observe_firmware_state(pair, "after-wsib-pause")?;
         }
         Ok(receipts)
     }
