@@ -556,3 +556,28 @@ fn mxi_reports_nonzero_watchdog_even_when_state_matches_and_refusals_separately(
     };
     assert_eq!(unavailable.matches(), [Some(true), None, Some(false)]);
 }
+
+#[test]
+fn mxi_fifo_pointer_advancement_is_not_a_within_word_imbalance() {
+    // Physical PD2 DMXI capture after PMAC bit12.
+    let sample = MxiSample {
+        state: ReadResult::Word(0x211),
+        fifo: [0x0000_1818, 0x0c0c_1d1d, 0x1919_1d1d, 0x0a0a_0202].map(ReadResult::Word),
+        watchdog: ReadResult::Word(0),
+    };
+    assert_eq!(sample.matches(), [Some(true), Some(false), Some(true)]);
+    assert_eq!(sample.fifo_balanced_words(), [Some(true); 4]);
+    let sample = MxiSample {
+        fifo: [
+            ReadResult::Word(0x0102_0303),
+            ReadResult::Word(0x0101_0304),
+            ReadResult::Unavailable(u32::MAX),
+            ReadResult::Word(0x8181_4242),
+        ],
+        ..sample
+    };
+    assert_eq!(
+        sample.fifo_balanced_words(),
+        [Some(false), Some(false), None, Some(true)]
+    );
+}
