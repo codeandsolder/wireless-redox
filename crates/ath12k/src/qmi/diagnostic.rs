@@ -871,6 +871,8 @@ pub enum Command {
     TqmCache(TqmCache),
     /// Change one qualified peer MLO local enable.
     Mlo(MloEnable),
+    /// Change one fetch control proposed by the retained peer closure.
+    MloFetch(crate::dp_hw::peer::admission::fetch::FetchWrite),
 }
 
 impl Command {
@@ -879,9 +881,11 @@ impl Command {
     pub const fn message(self) -> MessageId {
         match self {
             Self::Read(_) => MessageId::ATHDIAG_READ,
-            Self::Tqm(_) | Self::TqmCache(_) | Self::Mlo(_) | Self::PreReset(_) => {
-                MessageId::ATHDIAG_WRITE
-            }
+            Self::Tqm(_)
+            | Self::TqmCache(_)
+            | Self::Mlo(_)
+            | Self::MloFetch(_)
+            | Self::PreReset(_) => MessageId::ATHDIAG_WRITE,
         }
     }
 
@@ -895,6 +899,12 @@ impl Command {
             Self::PreReset(command) => command.encode(transaction, output),
             Self::TqmCache(command) => command.encode(transaction, output),
             Self::Mlo(command) => command.encode(transaction, output),
+            Self::MloFetch(command) => encode_write(
+                command.register().ok_or(Error::WrongMessage)?.offset(),
+                command.word(),
+                transaction,
+                output,
+            ),
         }
     }
 }

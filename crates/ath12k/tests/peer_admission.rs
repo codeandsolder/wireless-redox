@@ -386,7 +386,7 @@ use wireless_ath12k::{
     dp_hw::peer::admission::fetch::{
         Error as FetchError, FetchControl, FetchSession, Prefetch, PrefetchSample, Step,
     },
-    qmi::diagnostic::{ConsumerPrefetch, ReadResult},
+    qmi::diagnostic::{Command, ConsumerPrefetch, ReadResult},
 };
 
 fn synthetic_prefetch(samples: &[Sample; 2]) -> Prefetch {
@@ -482,7 +482,45 @@ fn vendor_fetch_closure_clears_both_ends_before_source_first_enable() -> Result<
                             0x000a_0405
                         }
                     );
-                    assert!(op.register().is_some());
+                    let expected_register = match (family, member, index, op.kind()) {
+                        (PeerMlo::RxDmaReo, 0, 2, FetchControl::Timer) => 0x00a3_8150_u32,
+                        (PeerMlo::RxDmaReo, 1, 3, FetchControl::Timer) => 0x00a3_81e0,
+                        (PeerMlo::RxDmaReo, 0, 0, FetchControl::Interval) => 0x0094_286c,
+                        (PeerMlo::RxDmaReo, 1, 1, FetchControl::Interval) => 0x0094_28fc,
+                        (PeerMlo::RxDmaReo, 0, 2, FetchControl::Interval) => 0x00a3_8184,
+                        (PeerMlo::RxDmaReo, 1, 3, FetchControl::Interval) => 0x00a3_8214,
+                        (PeerMlo::Tqm, 0, 2, FetchControl::Timer) => 0x00a3_c544,
+                        (PeerMlo::Tqm, 1, 3, FetchControl::Timer) => 0x00a3_c5d8,
+                        (PeerMlo::Tqm, 0, 0, FetchControl::Interval) => 0x00a3_c698,
+                        (PeerMlo::Tqm, 1, 1, FetchControl::Interval) => 0x00a3_c72c,
+                        (PeerMlo::Tqm, 0, 2, FetchControl::Interval) => 0x00a3_c578,
+                        (PeerMlo::Tqm, 1, 3, FetchControl::Interval) => 0x00a3_c60c,
+                        _ => return Err("unexpected fetch control".into()),
+                    };
+                    assert_eq!(
+                        op.register().map(|reg| reg.offset()),
+                        Some(expected_register)
+                    );
+                    let mut wire = [0; 30];
+                    assert_eq!(
+                        Command::MloFetch(op)
+                            .encode(0xabcd, &mut wire)
+                            .map_err(|e| format!("{e:?}"))?,
+                        30
+                    );
+                    let [a, b, c, d] = expected_register.to_le_bytes();
+                    let [w, x, y, z] = if op.kind() == FetchControl::Timer {
+                        [0; 4]
+                    } else {
+                        [5, 4, 10, 0]
+                    };
+                    assert_eq!(
+                        wire,
+                        [
+                            0, 0xcd, 0xab, 0x31, 0, 23, 0, 1, 4, 0, a, b, c, d, 2, 4, 0, 0, 0, 0,
+                            0, 3, 6, 0, 4, 0, w, x, y, z
+                        ]
+                    );
                 }
                 Step::Enable(op) => {
                     assert_eq!(kind, None);
@@ -693,5 +731,97 @@ fn fetch_samples_read_only_original_consumer_registers_and_reject_foreign_origin
         )))
     ));
     assert_eq!(session.pending(), None);
+    Ok(())
+}
+
+#[test]
+fn peer_fetch_command_rejects_foreign_layout_and_service_before_reserving_lane()
+-> Result<(), String> {
+    use wireless_ath12k::firmware_boot::{
+        Boot, Calibration, Error as BootError, M3Loader, MemoryMode, Phase, Policy,
+    };
+    let family = PeerMlo::Tqm;
+    let initial = samples(family, 0)?;
+    let prefetch = synthetic_prefetch(&initial);
+    let mut session =
+        FetchSession::new(ORIGINS, initial, &prefetch).map_err(|e| format!("{e:?}"))?;
+    let Some(Step::Fetch(op)) = session
+        .next(&initial, &prefetch)
+        .map_err(|e| format!("{e:?}"))?
+    else {
+        return Err("missing original timer operation".into());
+    };
+    let command = Command::MloFetch(op);
+    let policy = Policy {
+        calibration: Calibration::Optional,
+        memory: MemoryMode::Dynamic,
+        auxiliary: true,
+        m3: M3Loader::Remoteproc,
+        chip: Chip::Ipq5332,
+    };
+    let mut wire = [0; 30];
+    let mut foreign_chip: Boot<&[u8]> = Boot::new(
+        ORIGINS[0],
+        Policy {
+            chip: Chip::Qcn6432,
+            ..policy
+        },
+    );
+    assert_eq!(
+        foreign_chip.prepare_diagnostic(command, &mut wire),
+        Err(BootError::WrongDiagnosticLayout)
+    );
+    let mut foreign_service: Boot<&[u8]> = Boot::new(
+        Identity {
+            incarnation: NonZeroU64::MAX,
+            ..ORIGINS[0]
+        },
+        policy,
+    );
+    assert_eq!(
+        foreign_service.prepare_diagnostic(command, &mut wire),
+        Err(BootError::WrongRequest)
+    );
+    let mut original: Boot<&[u8]> = Boot::new(ORIGINS[0], policy);
+    assert_eq!(
+        original.prepare_diagnostic(command, &mut wire),
+        Err(BootError::WrongPhase(Phase::Phy))
+    );
+    assert_eq!(wire, [0; 30]);
+    Ok(())
+}
+
+#[test]
+fn host_prefetch_observes_only_qualified_umac_consumers_and_rejects_unavailable()
+-> Result<(), String> {
+    use wireless_ath12k::srng_hw::Space;
+    for (family, expected) in [
+        (
+            PeerMlo::RxDmaReo,
+            [0x00a3_8150, 0x00a3_8154, 0x00a3_81e0, 0x00a3_81e4],
+        ),
+        (
+            PeerMlo::Tqm,
+            [0x00a3_c548, 0x00a3_c54c, 0x00a3_c5d8, 0x00a3_c5dc],
+        ),
+    ] {
+        let mut offsets = Vec::new();
+        let sample = PrefetchSample::read_host(BOOTS[1], CHIPS[1], family, |reg| {
+            assert_eq!(reg.space, Space::Device);
+            offsets.push(reg.offset);
+            Ok::<_, String>(if reg.offset == expected[0] { 3 } else { 0 })
+        })
+        .map_err(|e| format!("{e:?}"))?;
+        assert_eq!(offsets, expected);
+        assert!(sample.consumers[..2].iter().all(Option::is_none));
+        assert_eq!(
+            sample.consumers[2].and_then(ConsumerPrefetch::mode),
+            Some(3)
+        );
+        assert!(
+            PrefetchSample::read_host(BOOTS[1], CHIPS[1], family, |_| Ok::<_, String>(0xdead_c0de))
+                .is_err()
+        );
+    }
     Ok(())
 }

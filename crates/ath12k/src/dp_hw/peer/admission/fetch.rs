@@ -8,11 +8,13 @@
 use super::{Error as AdmissionError, HostEndpoints, HostSample, Operation, Sample, Session};
 use crate::{
     ce_hw::Chip,
+    dp_hw::{observation, peer},
     firmware_boot::Off,
     qmi::diagnostic::{
         ConsumerPrefetch, MloEngineWord, MloRing, PeerMlo, ReadResult, RegisterWord,
     },
     qmi_session::Identity,
+    srng_hw::Register,
     transport::BootIdentity,
 };
 
@@ -53,6 +55,22 @@ impl PrefetchSample {
         })
     }
 
+    /// Read consumer timer/status from the original host UMAC mapping.
+    /// No RXDMA mapping or producer prefetch registers are accessed.
+    ///
+    /// # Errors
+    /// The original powered register read is unavailable.
+    pub fn read_host<E>(
+        boot: BootIdentity,
+        chip: Chip,
+        family: PeerMlo,
+        mut read: impl FnMut(Register) -> Result<u32, E>,
+    ) -> Result<Self, observation::Error<E>> {
+        Self::read(boot, chip, family, |reg| {
+            peer::word(&mut read, reg.offset()).map(ReadResult::Word)
+        })
+    }
+
     fn verify_origin(&self, original: &Sample) -> Result<(), Error> {
         if self.boot != original.boot
             || self.chip != original.chip
@@ -68,6 +86,9 @@ impl PrefetchSample {
 
 /// Additional original consumer observations in group member order.
 pub type Prefetch = [PrefetchSample; 2];
+
+/// Paired original host geometry and consumer readback from one locked observation.
+pub type HostObservation = ([HostSample; 2], Prefetch);
 type Timers = [[Option<u32>; 4]; 2];
 
 /// A proposed register change on one original local endpoint.

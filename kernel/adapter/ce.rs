@@ -1207,19 +1207,27 @@ impl Mapping {
         Ok(observed)
     }
 
-    /// Observe independently accessible original peer gates, without RXDMA host access.
+    /// Observe original peer gates and consumer fetch status under the
+    /// same qualified fixed-window mapping, without RXDMA host access.
     pub(super) fn observe_peer_mlo_admission(
         &self,
         family: wireless_ath12k::qmi::diagnostic::PeerMlo,
-    ) -> Result<dp_hw::peer::admission::HostSample> {
+    ) -> Result<(
+        dp_hw::peer::admission::HostSample,
+        dp_hw::peer::admission::fetch::PrefetchSample,
+    )> {
+        use dp_hw::peer::admission::{HostSample, fetch::PrefetchSample};
         let chip = self.verify_fixed_windows()?;
-        let observed =
-            dp_hw::peer::admission::HostSample::read(self.boot, chip, family, |register| {
-                self.read_register(register)
-            })
-            .map_err(peer_observation_error)?;
+        let observed = HostSample::read(self.boot, chip, family, |register| {
+            self.read_register(register)
+        })
+        .map_err(peer_observation_error)?;
+        let prefetch = PrefetchSample::read_host(self.boot, chip, family, |register| {
+            self.read_register(register)
+        })
+        .map_err(peer_observation_error)?;
         self.verify_fixed_windows()?;
-        Ok(observed)
+        Ok((observed, prefetch))
     }
 
     /// Read the original firmware-owned REO MLO inputs.

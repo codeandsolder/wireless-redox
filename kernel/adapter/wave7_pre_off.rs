@@ -9,7 +9,10 @@ use wireless_ath12k::{
     ce_hw::Chip,
     dp_hw::{
         observation::ReoCacheBlock,
-        peer::admission::{self, Sample, Session},
+        peer::admission::{
+            self, Sample,
+            fetch::{FetchSession, HostObservation, Prefetch, PrefetchSample, Step},
+        },
         tqm,
     },
     firmware_boot::Off,
@@ -95,18 +98,21 @@ fn report_peer_sample(samples: &[Sample; 2]) {
 // verification, not a later hardware read that may hide the difference.
 #[inline(never)]
 fn verify_peer_host(
-    session: &Session,
+    session: &FetchSession,
     family: PeerMlo,
-    current: &[admission::HostSample; 2],
+    current: &HostObservation,
     off: Option<[Off; 2]>,
 ) -> Result {
     let checked = match off {
-        Some(off) => session.verify_host_after_off(off, current),
-        None => session.verify_host(current),
+        Some(off) => session.verify_host_after_off(off, &current.0, &current.1),
+        None => session.verify_host(&current.0, &current.1),
     };
     checked.map_err(|reason| {
         pr_warn!("Wave7 peer host hold rejected: family={:?} reason={:#x?}\n", family, reason);
-        for (member, (original, observed)) in session.original().iter().zip(current).enumerate() {
+        for (member, prefetch) in current.1.iter().enumerate() {
+            pr_warn!("Wave7 peer host prefetch: member={} sample={:#x?}\n", member, prefetch);
+        }
+        for (member, (original, observed)) in session.original().iter().zip(&current.0).enumerate() {
             let (start, endpoints): (usize, &[admission::Endpoint]) = match &observed.endpoints {
                 admission::HostEndpoints::Reo(rings) => (2, rings),
                 admission::HostEndpoints::Tqm(rings) => (0, rings),
@@ -316,11 +322,26 @@ impl<'a, P: htc::Protocol> Pair<'a, P> {
         Ok([read(0)?, read(1)?])
     }
 
+    #[inline(never)]
+    fn peer_prefetch(&self, origins: [Identity; 2], family: PeerMlo) -> Result<Prefetch> {
+        let read = |member: usize| {
+            let origin = origins[member];
+            PrefetchSample::read(origin.boot, CHIPS[member], family, |word| {
+                let command = Command::Read(word);
+                match self.diagnostic(member, origin, command) {
+                    Ok(Reply::Read(value)) => Ok(value),
+                    result => Err(diagnostic_failure(member, command, result)),
+                }
+            })
+        };
+        Ok([read(0)?, read(1)?])
+    }
+
     fn prefetch(&self) -> Result<[tqm::Observation; 2]> {
         fence::observe_group_tqm_prefetch(self.resources(), self.firmware())
     }
 
-    fn host(&self, family: PeerMlo) -> Result<[admission::HostSample; 2]> {
+    fn host(&self, family: PeerMlo) -> Result<HostObservation> {
         fence::observe_group_peer_admission(self.resources(), self.firmware(), family)
     }
 
@@ -422,8 +443,8 @@ pub(crate) struct Owner {
     prefetch_baseline: bool,
     prefetch_attempted: u8,
     prefetch: Option<tqm::HeldPair>,
-    rx: Option<KBox<Session>>,
-    tx: Option<KBox<Session>>,
+    rx: Option<KBox<FetchSession>>,
+    tx: Option<KBox<FetchSession>>,
     cache_prepare_deadline: Option<u64>,
     cache_probe: Option<KBox<wireless_ath12k::reo::CacheProbe<Error>>>,
     cache_recheck_failure: Option<Error>,
@@ -503,7 +524,7 @@ impl Owner {
     /// publication and cannot advance without exact fresh readback.
     #[inline(never)]
     fn close_family<P: htc::Protocol>(
-        slot: &mut Option<KBox<Session>>,
+        slot: &mut Option<KBox<FetchSession>>,
         origins: [Identity; 2],
         pair: &Pair<'_, P>,
         family: PeerMlo,
@@ -514,23 +535,49 @@ impl Owner {
         let session = slot.as_mut().ok_or(EINVAL)?;
         loop {
             let current = pair.sample(origins, family)?;
-            let Some(operation) = session.next(&current).map_err(|reason| {
+            let prefetch = pair.peer_prefetch(origins, family)?;
+            let Some(operation) = session.next(&current, &prefetch).map_err(|reason| {
                 pr_warn!(
                     "Wave7 pre-OFF peer gate failed: {:?} {:?}\n",
                     family,
                     reason
                 );
                 report_peer_sample(&current);
+                for (member, sample) in prefetch.iter().enumerate() {
+                    pr_warn!(
+                        "Wave7 peer prefetch rejected: member={} sample={:#x?}\n",
+                        member,
+                        sample
+                    );
+                }
                 EBUSY
             })?
             else {
                 return Ok(());
             };
-            pair.write(
-                operation.member,
-                operation.origin,
-                Command::Mlo(operation.control),
-            )?;
+            match operation {
+                Step::Fetch(operation) => {
+                    pr_info!(
+                        "Wave7 peer fetch clear: member={} ring={:?} control={:?} word={:#x}\n",
+                        operation.member(),
+                        operation.ring(),
+                        operation.kind(),
+                        operation.word()
+                    );
+                    pair.write(
+                        operation.member(),
+                        operation.origin(),
+                        Command::MloFetch(operation),
+                    )?;
+                }
+                Step::Enable(operation) => {
+                    pair.write(
+                        operation.member,
+                        operation.origin,
+                        Command::Mlo(operation.control),
+                    )?;
+                }
+            }
         }
     }
 
@@ -539,9 +586,10 @@ impl Owner {
         origins: [Identity; 2],
         pair: &Pair<'_, P>,
         family: PeerMlo,
-    ) -> Result<KBox<Session>> {
+    ) -> Result<KBox<FetchSession>> {
         let original = pair.sample(origins, family)?;
-        Self::create_session(origins, &original).map_err(|reason| {
+        let prefetch = pair.peer_prefetch(origins, family)?;
+        Self::create_session(origins, &original, &prefetch).map_err(|reason| {
             pr_warn!(
                 "Wave7 original peer gate rejected: {:?} {:?}\n",
                 family,
@@ -555,9 +603,13 @@ impl Owner {
     // Keep the sampled geometry in the caller's frame, not alongside
     // the by-value Session construction and its result.
     #[inline(never)]
-    fn create_session(origins: [Identity; 2], original: &[Sample; 2]) -> Result<KBox<Session>> {
+    fn create_session(
+        origins: [Identity; 2],
+        original: &[Sample; 2],
+        prefetch: &Prefetch,
+    ) -> Result<KBox<FetchSession>> {
         let storage = KBox::new_uninit(GFP_KERNEL)?;
-        let session = Session::new(origins, *original).map_err(|reason| {
+        let session = FetchSession::new(origins, *original, prefetch).map_err(|reason| {
             pr_warn!("Wave7 original peer admission rejected: {:?}\n", reason);
             EBUSY
         })?;
