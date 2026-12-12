@@ -1971,3 +1971,79 @@ accessible; temporary lease released, persistent 404 hold retained.
 No second insertion, keep parked. Next work: audit the exact
 held REO endpoint comparison and record original/current words
 for the rejected endpoint without relaxing genuine invariants.
+
+#### Peer hold comparison and MXI correction
+
+Reanalysis of the 24 distinct MXI samples from the preceding
+physical trial: all 96 raw FIFO words have equal six-bit read
+and write pointers within each individual word. The mismatches
+reported by the vendor four-read predicate were comparisons
+across intervening pointer advancement, not evidence of
+persistent FIFO occupancy. For example, PD2 DMXI after PMAC
+bit12 read 0x00001818, 0x0c0c1d1d, 0x19191d1d, 0x0a0a0202.
+All state words were 0x211 and watchdog words zero. Native
+diagnostic now separately reports four same-word comparisons;
+the firmware-exact comparison remains reported independently.
+Neither observation is a fabric isolation witness.
+
+Source dfa24d81 and type-inference correction 4f3bcde8 replace
+the undifferentiated peer Changed result with exact member,
+ring, field, original and observed values. The shared endpoint
+verification preserves the previous equality and eligibility
+conditions. On a host-hold failure the adapter logs the full
+original and observed endpoint inventories from that very
+comparison, including post-OFF failures. No second hardware
+read needed to reconstruct the mismatch. No unsupported
+normalization of MLO control or address fields.
+
+Additional firmware evidence: stage 11 (PD1 b014dde4,
+PD2 d0168b80) uses b00623d0/d00682f0 with mask 1 followed by
+mask 2; stage 13 uses mask 2 followed by mask 4. The per-ring
+handler b0061e8c/d0067e6c dispatches mode 0 (close), mode 1
+(pointer reset), and mode 2 (reopen). In mode 0, the
+b0061800/d00678ec helper writes zero to consumer prefetch
+timer before b0061910/d00679d4 clears interval field 0x70
+on both local producer and consumer, then b0061b30/d0067ba8
+clears MISC enable 0x40. Mode 2 writes timer 3 and interval
+1 before reenable. The enable helper waits on the state
+machine predicate on reenable; the pointer reset helper
+b0061c20/d0067c40 also invokes that bounded wait (200
+iterations, delay100) before clearing pointer-related fields
+and software-owned writebacks. These are recovery operations,
+not a retirement witness.
+
+Exact routes: PD2 d04b94b0 table entries 3/4 are 0xa38150
+and 0xa381e0 (REO consumer prefetch timers). PD1 b0061870
+and b0061878 write the same device offsets. Both generated
+headers give timer mask 7, prefetch status at timer+4,
+count mask 0xff0000. PD2 ring IDs 0x22/0x23 in the
+d043b760 jump table select d00679b4/d00679bc, timer
+0xa3c548/0xa3c5d8; PD1 b0410384 table selects
+b00618f0/b00618f8, timer 0xa3c544/0xa3c5d4. Both are TQM
+consumer timers. The paired interval helper addresses
+RXDMA 0x94286c/0x9428fc and REO 0xa38184/0xa38214.
+PD2 d04b8950/d04b8960 tables select TQM consumer/producer
+engine words 0xa3c57c/0xa3c69c and 0xa3c60c/0xa3c72c.
+PD1 counterparts are four bytes lower, per exact headers.
+These controls are absent from our existing enable-only
+peer closure. This is a concrete next implementation
+hypothesis; runtime equivalence of interval zero and a
+stopped fetch engine has not yet been demonstrated.
+Do not silently treat an unexpected changed ring word as
+benign. The current qualified candidate is deliberately
+unchanged in write behavior to identify the actual field.
+
+101 focused tests including peer-admission/rxdma-peer and
+QMI regression cases passed; pinned nightly formatting and
+strict all-target Clippy passed. Initial type-inference error
+fixed by 4f3bcde8; failed build directories removed.
+Exact 4f3bcde8 linked module ABI/closure and all 3460 stack
+frames pass (maximum 2048). Module SHA256
+d2657f0339793ed343b1c9b32b3a4d0f3f857d93e7f1b5498df9914f5423f8a7,
+note SHA256 acee856b269984df43e32ed9174f0ee4981e9d75ab7ceb5fa0fccc1145c999ed.
+Receipts verified. At 2026-12-12 18:56:33Z rearmed retained
+FIT without rewriting it, old boot
+c9396758-dc65-45b5-b358-3bc46211bb31. Exact stock environment
+and armed readback matched. Physical receipt:
+admissions/wave7-peer-difference-physical-trial-20261212/armed.sha256;
+lease.dqvGC8P6. Await operator full cold power transition.
