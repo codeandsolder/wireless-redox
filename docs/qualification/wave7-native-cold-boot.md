@@ -1428,3 +1428,20 @@ All host-results.sha256 and linked/module.sha256 entries verified.
 The new candidate is preferred for the next physical trial.
 Temporary build source/objects/worktree were removed by the
 admission helper. No hardware session, boot arming or FIT change.
+
+#### PMAC observation physical rearm
+
+The previous sealed arm and terminal receipts verify. Fresh
+preflight confirms parked boot 646615d5-6698-4e72-ade9-23e005e70aea,
+exact kernel note, all three running remoteprocs and decoded stock
+environment byte-for-byte by sorted fields. The staged fourth FIT
+was not rewritten. Reused the prior sealed one-shot command, which
+checks the entire staged image CRC before booting and restores
+bootipq first. No additional Linux NAND read; the previous readback
+request was blocked, not a reported checksum mismatch.
+Full armed environment matches the previous sealed arm exactly.
+Receipt: admissions/wave7-pmac-physical-trial-20261212/armed.sha256.
+Module source 69dd59f0, SHA256 a2e3e09a41471b8bffc276e02649511cff032f9ca5a8bd2e320966efd18f34bf.
+Exclusive temporary lease mRUt29rJ; persistent #404 hold remains.
+Await operator full cold power transition, then admit exactly one
+RAM module insertion using the existing remote-powered.sh harness.
