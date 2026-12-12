@@ -79,8 +79,8 @@ fn verify(trace: &[u8]) -> Result<usize> {
     Ok(writes)
 }
 
-pub fn analyze(path: &Path, single: bool) -> Result<()> {
-    if single {
+pub fn analyze(path: &Path, native_session: bool) -> Result<()> {
+    if native_session && !path.join("burst-receipts.bin").exists() {
         let capture = read_source(path, "native-capture.bin")?;
         let result = read_source(path, "native-result.bin")?;
         let trace = read_source(path, "native-trace.bin")?;
@@ -98,21 +98,25 @@ pub fn analyze(path: &Path, single: bool) -> Result<()> {
         println!("clock_safe_gates\t1\t{}", verify(&trace)?);
         return Ok(());
     }
-    let warm = read_source(path, "repeat-first-capture.bin")?;
-    let warm_result = read_source(path, "repeat-first-result.bin")?;
-    let warm_trace = read_source(path, "repeat-first-trace.bin")?;
-    require(
-        warm.len() == 192
-            && warm_result.len() == 48
-            && word(&warm, 120)? == 1
-            && words::<3>(&warm_result, 0)? == [1, 0, 0],
-        "warmup did not complete and retire",
-    )?;
-    require(
-        usize::try_from(word(&warm, 104)?).ok() == Some(warm_trace.len() / 16),
-        "warm trace count mismatch",
-    )?;
-    let mut writes = verify(&warm_trace)?;
+    let mut writes = if native_session {
+        0
+    } else {
+        let warm = read_source(path, "repeat-first-capture.bin")?;
+        let warm_result = read_source(path, "repeat-first-result.bin")?;
+        let warm_trace = read_source(path, "repeat-first-trace.bin")?;
+        require(
+            warm.len() == 192
+                && warm_result.len() == 48
+                && word(&warm, 120)? == 1
+                && words::<3>(&warm_result, 0)? == [1, 0, 0],
+            "warmup did not complete and retire",
+        )?;
+        require(
+            usize::try_from(word(&warm, 104)?).ok() == Some(warm_trace.len() / 16),
+            "warm trace count mismatch",
+        )?;
+        verify(&warm_trace)?
+    };
     let raw = read_source(path, "burst-receipts.bin")?;
     let (receipts, tail) = raw.as_chunks::<248>();
     require(
@@ -139,7 +143,10 @@ pub fn analyze(path: &Path, single: bool) -> Result<()> {
         writes += verify(&trace[start * 16..offset * 16])?;
     }
     require(offset == entries.len(), "unowned gate trace operations")?;
-    println!("clock_safe_gates\t{}\t{writes}", receipts.len() + 1);
+    println!(
+        "clock_safe_gates\t{}\t{writes}",
+        receipts.len() + usize::from(!native_session)
+    );
     Ok(())
 }
 
