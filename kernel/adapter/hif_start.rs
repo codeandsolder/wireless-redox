@@ -1410,7 +1410,7 @@ impl<P: htc::Protocol> Owner<P> {
                 }
                 let State {
                     storage, datapath, ..
-                } = &mut **state;
+                } = state;
                 datapath.as_mut().ok_or(EINVAL)?.bind_origin(
                     &self.0.resources,
                     storage.read.as_ref().ok_or(EINVAL)?,
@@ -1508,7 +1508,7 @@ impl<P: htc::Protocol> Owner<P> {
                     interrupts,
                     controller,
                     ..
-                } = &mut **state;
+                } = state;
                 datapath.as_mut().ok_or(EINVAL)?.register(
                     group,
                     interrupts.as_ref().ok_or(EINVAL)?,
