@@ -59,6 +59,18 @@ impl Endpoint {
         self.geometry.misc & 0x40 != 0
     }
 
+    // Firmware can initialize a doorbell destination independently of
+    // descriptor allocation. A wholly dormant endpoint has no enabled
+    // ring, descriptor storage, cursor-fetch target or configured engine.
+    // Keep the raw route in the inventory, but do not mistake it for a
+    // change to an admitted allocation or live peer link.
+    const fn dormant_doorbell(&self) -> bool {
+        !self.geometry.configured()
+            && self.geometry.misc & 0x3f00 == 0
+            && self.progress.descriptor_valid(self.geometry)
+            && self.engine == 0
+    }
+
     // Compare the retained original configuration independently of the
     // enable/idle bits, which have their own admission checks.
     #[inline(never)]
@@ -110,12 +122,15 @@ impl Endpoint {
                 u64::from(self.engine),
             ),
         ];
+        let dormant = original.dormant_doorbell() && self.dormant_doorbell();
         fields.into_iter().find_map(|(field, original, observed)| {
-            (original != observed).then_some(EndpointDifference {
-                field,
-                original,
-                observed,
-            })
+            (original != observed && !(dormant && field == EndpointField::Doorbell)).then_some(
+                EndpointDifference {
+                    field,
+                    original,
+                    observed,
+                },
+            )
         })
     }
 
