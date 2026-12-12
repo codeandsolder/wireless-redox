@@ -1,0 +1,178 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
+# Execute the actual image's ARM64 BusyBox admission and wireless feature
+# queries. Synthetic mountinfo/receipt inputs; no device operation.
+set -euo pipefail
+[[ $# == 2 ]] || { echo "usage: $0 VERIFIED_DIAGNOSTIC_ROOT SCRATCH" >&2; exit 2; }
+root=$(realpath -e "$1")
+test_scratch=$(realpath -e "$2")
+[[ "$root" != / ]]
+work=$(mktemp -d "$test_scratch/target-policy-test.XXXXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+mkdir -p "$work/sys/class/watchdog"
+cp "$root/etc/wave7/native-radio-policy" "$work/marker"
+qemu=$(command -v qemu-aarch64)
+loader="$root/lib/ld-musl-aarch64.so.1"
+target() {
+    "$qemu" -L "$root" "$loader" --library-path "$root/lib:$root/usr/lib" "$@"
+}
+cat > "$work/test.sh" <<'TARGET'
+set -eu
+# ash uses dynamically scoped locals; the production identity parser
+# also declares a local "root". Keep the emulator's image path distinct.
+fixture_image_root=$1
+work=$2
+qemu=$3
+applet() {
+    "$qemu" -L "$fixture_image_root" "$fixture_image_root/lib/ld-musl-aarch64.so.1" \
+        --library-path "$fixture_image_root/lib:$fixture_image_root/usr/lib" "$fixture_image_root/bin/busybox" "$@"
+}
+# Every external command reached by the original admission predicate uses
+# the actually installed target BusyBox, not host GNU utilities.
+awk() { applet awk "$@"; }
+cmp() { applet cmp "$@"; }
+cat() { applet cat "$@"; }
+wc() { applet wc "$@"; }
+mkdir() { applet mkdir "$@"; }
+tr() { applet tr "$@"; }
+grep() { applet grep "$@"; }
+readlink() { applet readlink "$@"; }
+ln() { applet ln "$@"; }
+cp() { applet cp "$@"; }
+rm() { applet rm "$@"; }
+# Exercise the exact installed BusyBox ip grammar without configuring
+# the host network. The seal fixture replaces only ip/mount effects.
+applet ip -4 -o addr show dev lo scope host >/dev/null
+. "$fixture_image_root/lib/functions/wave7-native-radio.sh"
+cmdline='root=mtd:ubi_rootfs root=/dev/ram0 rdinit=/init panic=0 wave7.coldboot=1 clk_ignore_unused ubi.no_autoattach=1'
+admit() {
+    wave7_native_coldboot_admit "$work/marker" "$cmdline" "$work/sys" "$work/panic" \
+        "$work/ready" "$work/hard-pid" "$work/mountinfo" "$work/attempt"
+}
+reject() {
+    if "$@"; then printf 'unexpected acceptance: %s\n' "$*" >&2; exit 1; fi
+}
+wave7_native_coldboot_valid "$work/marker" "$cmdline"
+reject wave7_native_coldboot_valid "$work/marker" "$cmdline panic=1"
+reject wave7_native_coldboot_valid "$work/marker" "$cmdline wave7.autoprobe=1"
+# Build a synthetic, nonconsecutive pair of real DT identity shapes.
+# Only the network and mount effects are mocked, never the identity
+# parser or installed shell utilities.
+sys="$work/sys"
+dt="$sys/firmware/devicetree/base/soc@0"
+dsp="$dt/remoteproc@d100000"
+pd1="$dsp/remoteproc-pd1"
+pd2="$dsp/remoteproc-pd2"
+mkdir -p "$pd1" "$pd2" "$sys/bus/platform/devices" "$sys/class/remoteproc" "$sys/module"
+printf 'qcom,ipq5332-q6-mpd\000' > "$dsp/compatible"
+printf 'qcom,ipq5332-wcss-ahb-mpd\000' > "$pd1/compatible"
+printf 'qcom,ipq5332-wcss-pcie-mpd\000' > "$pd2/compatible"
+printf '\000\000\000\044' > "$pd1/phandle"
+printf '\000\000\001\044' > "$pd2/phandle"
+for name in ipq qcn; do
+    mkdir -p "$dt/$name" "$sys/devices/$name"
+    ln -s "$dt/$name" "$sys/devices/$name/of_node"
+    ln -s "$sys/devices/$name" "$sys/bus/platform/devices/$name"
+done
+printf 'qcom,ipq5332-wifi\000' > "$dt/ipq/compatible"
+printf 'qcom,qcn6432-wifi\000' > "$dt/qcn/compatible"
+cp "$pd1/phandle" "$dt/ipq/qcom,rproc"
+cp "$pd2/phandle" "$dt/qcn/qcom,rproc"
+make_proc() {
+    local id="$1" node="$2"
+    mkdir -p "$sys/devices/rproc-$id/remoteproc$id"
+    ln -s "$node" "$sys/devices/rproc-$id/of_node"
+    ln -s "$sys/devices/rproc-$id" "$sys/devices/rproc-$id/remoteproc$id/device"
+    ln -s "$sys/devices/rproc-$id/remoteproc$id" "$sys/class/remoteproc/remoteproc$id"
+    printf 'offline\n' > "$sys/class/remoteproc/remoteproc$id/state"
+}
+make_proc 11 "$pd1"
+make_proc 3 "$pd2"
+make_proc 17 "$dsp"
+rw_mount='12 1 0:4 / /sys rw,nosuid,nodev - sysfs sysfs rw'
+ro_mount='12 1 0:4 / /sys ro,nosuid,nodev,noexec - sysfs sysfs ro'
+printf '3\n' > "$work/panic"
+printf '%s\n' "$rw_mount" > "$work/mountinfo"
+: > "$work/ready"
+address=''
+mount_result=success
+ip() {
+    [ "$*" = '-4 -o addr show dev br-lan scope global' ] || return 1
+    printf '%s' "$address"
+}
+mount() {
+    [ "$#" -eq 3 ] && [ "$1" = -o ] &&
+        [ "$2" = remount,ro,nosuid,nodev,noexec ] && [ "$3" = "$sys" ] || return 1
+    case "$mount_result" in
+        failure) return 1 ;;
+        ineffective) return 0 ;;
+        success) printf '%s\n' "$ro_mount" > "$work/mountinfo" ;;
+        *) return 1 ;;
+    esac
+}
+seal() {
+    wave7_native_coldboot_seal "$work/marker" "$cmdline" "$sys" "$work/panic" \
+        "$work/ready" "$work/hard-pid" "$work/mountinfo" "$work/attempt"
+}
+reject seal
+mkdir -p "$sys/class/net/lan" "$sys/class/net/br-lan"
+reject seal
+address='7: br-lan inet 192.0.2.1/24 scope global br-lan'
+printf 'running\n' > "$sys/class/remoteproc/remoteproc11/state"
+reject seal
+printf 'offline\n' > "$sys/class/remoteproc/remoteproc11/state"
+: > "$work/hard-pid"
+reject seal
+rm "$work/hard-pid"
+[ "$(cat "$work/panic")" = 3 ]
+[ "$(cat "$work/mountinfo")" = "$rw_mount" ]
+mount_result=failure
+reject seal
+mount_result=ineffective
+reject seal
+[ "$(cat "$work/panic")" = 0 ]
+[ "$(cat "$work/mountinfo")" = "$rw_mount" ]
+mount_result=success
+seal
+[ "$(cat "$work/mountinfo")" = "$ro_mount" ]
+[ ! -e "$work/attempt" ]
+mkdir "$work/attempt"
+printf '3\n' > "$work/panic"
+reject seal
+[ "$(cat "$work/panic")" = 3 ]
+rm -r "$work/attempt"
+rm "$work/ready"
+printf '%s\n' '0' > "$work/panic"
+printf '%s\n' "$ro_mount" > "$work/mountinfo"
+reject admit
+: > "$work/ready"
+printf '%s\n' '12 1 0:4 / /sys ro,nosuid,nodev - sysfs sysfs rw' > "$work/mountinfo"
+reject admit
+printf '%s\n' '12 1 0:4 / /sys ro,nosuid,nodev - sysfs sysfs ro' \
+    '13 1 0:4 /devices /alias rw,nosuid shared:2 - sysfs sysfs ro' > "$work/mountinfo"
+reject admit
+printf '%s\n' '12 1 0:4 / /sys ro,nosuid,nodev - sysfs sysfs ro' \
+    '13 12 0:5 / /sys/kernel/debug ro - debugfs debugfs ro' > "$work/mountinfo"
+reject admit
+printf '%s\n' '12 1 0:4 / /sys ro,nosuid,nodev - sysfs sysfs ro' > "$work/mountinfo"
+admit
+[ -d "$work/attempt" ]
+reject admit
+wave7_native_radio_no_autoload "$fixture_image_root/etc"
+printf '%s\n' 'WAVE7_ACTUAL_ARM64_BUSYBOX_ADMISSION_PASS'
+TARGET
+target "$root/bin/busybox" ash "$work/test.sh" "$root" "$work" "$qemu"
+hostapd_status=0
+target "$root/usr/sbin/hostapd" -v > "$work/hostapd.version" 2>&1 || hostapd_status=$?
+test "$hostapd_status" = 1
+target "$root/usr/sbin/wpa_supplicant" -v > "$work/supplicant.version"
+rg '^hostapd v[0-9]' "$work/hostapd.version"
+rg '^wpa_supplicant v[0-9]' "$work/supplicant.version"
+for applet in hostapd wpa_supplicant; do
+    for feature in 11ac 11ax 11be sae; do
+        target "$root/usr/sbin/$applet" "-v$feature"
+        printf '%s compiled feature %s PASS\n' "$applet" "$feature"
+    done
+done
+target "$root/usr/sbin/iw" --version | rg '^iw version [0-9]'
+echo WAVE7_DIAGNOSTIC_TARGET_USERSPACE_PASS
