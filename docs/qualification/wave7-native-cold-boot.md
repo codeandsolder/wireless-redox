@@ -1467,3 +1467,48 @@ other potential runtime overrides remain unverified.
 The QMI OFF path and unchecked CE halt result were already
 documented in wave7-dma-fence.md. This closes the missing
 static registration link, not the physical DMA fence.
+
+#### 2026-12-12: physical paired DMAC stage-zero and PMAC observation trial
+
+Source 69dd59f0ddd68320338aaeea372f8323be1305a0, module
+a2e3e09a41471b8bffc276e02649511cff032f9ca5a8bd2e320966efd18f34bf.
+Physical receipt:
+admissions/wave7-pmac-physical-trial-20261212/terminal.sha256
+under the Asus coordinator root. Prior armed manifest remains immutable.
+Fresh diagnostic boot f4cf0278-7193-495d-9e1e-526ccdfd078c,
+exact 6.18.64 kernel note, all three remoteprocs offline at entry,
+bootcmd=bootipq, bootfail=0, wired port lan. Reached native
+runtime on both original processors; addressed REO cache flush and
+unblock successful, original block restored. Both radios gave identical
+early samples at all three phases (before peer hold, after cache
+restore, after stage zero), except 0x944078 changed 0x21 -> 0x20
+at stage zero. The full held word remained 0x20 immediately before
+OFF for both members. PMAC 0xaa12b8=0xc00, WSIB
+0xb3c000=0, 0xb3d01c=0xf throughout. All four USED_CLIENT6_PMAC_INI
+words were exactly zero on both devices in all three phases; all
+reads available. The stage-zero gate therefore works physically,
+but the observed PMAC counters were already zero before intervention.
+
+Existing general gates applied successfully, WBM 0x7d -> 0x60,
+REO 0x7bf10d -> 0x7bf10c, with paired destination rings stopped.
+1048 paired ordinary idle polls over 2s, NotIndicated, no access
+or restore failure. Both sequencers held state 0x13, interface
+0x63001f, signals 0x14, nonempty=0, WBM 0x174fff, sequence=0;
+REO idle=0, PD1 states [0x40000000,0], PD2 [0,0x10];
+TQM sources 0xfefef3ff and sequence 0x71d1e1a1.
+Restored ordinary request and interface 0x3001f. This reproduces
+the previous general-gate result despite the additional DMAC gate.
+No idle/fence qualification. Module completed, note matches,
+all remoteprocs still running in retained cold-only epoch.
+Terminal and initial receipts verified; temporary lease released,
+persistent recovery hold retained. No second insertion or rearm.
+Next hypothesis: stage-one PMAC control and stage-two WSIB pause
+sequence, accounting for firmware-local state and acknowledgement,
+rather than repeating the stage-zero experiment.
+
+Operational note: existing wave7-openwrt SSH alias works using
+the current verified diagnostic host key and dedicated wired route.
+The SentinelO2 Python wrapper authenticated but BusyBox timeout
+rejects its GNU long options (upstream fix PR #343).
+The established hardware-run + OpenSSH alias executed the checked
+one-shot harness normally; no helper deployment required for this trial.
