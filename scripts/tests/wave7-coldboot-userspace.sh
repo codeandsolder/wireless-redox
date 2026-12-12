@@ -175,4 +175,62 @@ for applet in hostapd wpa_supplicant; do
     done
 done
 target "$root/usr/sbin/iw" --version | rg '^iw version [0-9]'
+# Qualify the actual dynamically loaded wireless extensions as well as
+# ordinary applets. Work only on a private copy for the negative cases.
+closure="$(dirname "$(realpath "$0")")/../wave7-userspace-closure.py"
+uv run --offline --no-project python -B - "$closure" "$root" "$work" <<'PY'
+from pathlib import Path
+import re
+import runpy
+import shutil
+import subprocess
+import sys
+
+implementation, image, scratch = map(Path, sys.argv[1:])
+audit = runpy.run_path(str(implementation))
+root = image.resolve(strict=True)
+plugins, failures = audit["runtime_plugins"](root)
+assert not failures, failures
+for name in ("nl80211", "rtnl", "ubus"):
+    record = next(p for p in plugins if p["file"] == f"usr/lib/ucode/{name}.so")
+    assert record["initialized"], record
+    assert record["owner"] == "usr/bin/ucode", record
+candidate = scratch / "plugin-root"
+shutil.copytree(root, candidate, symlinks=True)
+relative = Path("usr/lib/ucode/nl80211.so")
+module = candidate / relative
+original = module.read_bytes()
+
+
+def reject(reason):
+    # The unmodified original ucode executable still resolves, so an
+    # executable-only verifier cannot detect these extension failures.
+    _, ordinary_failures = audit["loader_closure"](candidate, Path("usr/bin/ucode"))
+    assert not ordinary_failures, ordinary_failures
+    _, errors = audit["runtime_plugins"](candidate)
+    assert any(e.get("file") == str(relative) and reason(e) for e in errors), errors
+
+
+module.unlink()
+reject(lambda e: e.get("reason") == "required wireless ucode extension absent")
+# A real AArch64 DSO may link successfully but is not a ucode extension.
+shutil.copyfile(candidate / "lib/libustream-ssl.so", module)
+record, errors = audit["loader_closure"](candidate, Path("usr/bin/ucode"), relative)
+assert not errors, errors
+reject(lambda e: e.get("reason") == "target ucode initialization failed")
+# Modify only a real DT_NEEDED name in the extension's dynamic string
+# table, retaining its exact ELF layout, executable and normal runtime.
+dynamic = subprocess.check_output(["llvm-readelf", "-d", str(root / relative)], text=True)
+needed = re.findall(r"\(NEEDED\).*?\[([^\]]+)\]", dynamic)
+name = next(name for name in needed if name.startswith("libnl-tiny.so"))
+old = name.encode() + b"\0"
+new = b"x" * (len(old) - 1) + b"\0"
+assert original.count(old) == 1
+module.write_bytes(original.replace(old, new))
+reject(lambda e: e.get("status", 0) != 0)
+module.write_bytes(original)
+_, errors = audit["runtime_plugins"](candidate)
+assert not errors, errors
+print("WAVE7_ACTUAL_RUNTIME_EXTENSION_CONTRACT_PASS")
+PY
 echo WAVE7_DIAGNOSTIC_TARGET_USERSPACE_PASS

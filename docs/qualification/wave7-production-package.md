@@ -54,6 +54,25 @@ the published complete driver, raw archive and vendor archive hashes,
 including required physical DMA fence/remoteproc patches. No physical
 production APK, image or boot has yet been qualified.
 
+## Target userspace runtime closure
+
+The executable loader gate also resolves every installed ucode extension
+in the actual target ucode process scope and initializes it using the
+real runtime with an image-only `REQUIRE_SEARCH_PATH`. In particular,
+`nl80211`, `rtnl`, and `ubus` are required for native wireless userspace.
+A standalone ELF load would incorrectly reject extensions whose symbols
+are supplied by libucode or its executable. The versioned pppd plugins,
+uclient TLS provider and procd service preload are checked in their
+real consumer scope using musl list/preload mode without service startup.
+The report distinguishes initialized ucode modules from loader-only
+checks and explicitly lists shared objects with no exercised consumer.
+The retained fourth image passes all 56 executable and ten extension
+checks; only unused `libss.so.2.0` has no exercised consumer. The actual
+ARM64 userspace regression rejects missing extensions, missing plugin
+entry points and unresolved extension-only DT_NEEDED while ordinary
+ucode executable resolution remains valid. No hardware activity is
+needed for these checks.
+
 ## Exact artifact acceptance
 
 Build in a dedicated OpenWrt tree with the real target kernel and managed
