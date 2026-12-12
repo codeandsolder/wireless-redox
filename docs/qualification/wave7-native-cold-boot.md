@@ -2389,3 +2389,45 @@ now captures both banks before peer hold and after gate
 failure, retaining refusal/unavailable semantics and original
 error. No extra reads between successful gate operations.
 No router operation or new cold trial was initiated.
+
+#### Paired PDEV suspend candidate qualified and armed
+
+Exact module source f38af86ca803220ca170698cd6766fa324a3a8ff
+includes one-shot original-PDEV suspend before HIF closure
+and codec visibility correction. 185 focused integration
+tests plus the independent CE descriptor/publication/completion/
+control-RX regression in 9ad8c371 passed. Strict all-target
+Clippy and focused CE/suspend lint passed. Kernel ARM64
+ABI and closure qualification passed, 3498 stack-frame
+checks, maximum 2048 bytes (wireless_ath12k.o 1952).
+Module SHA256
+08abe1b56d481a02d1499a79cc898ff647311880ff5a02f381d376e5bdd6b8f0,
+note SHA256
+84f0d5682e3c4dc06e3a332ebd48a1f091bc997b79302d642f55aac6ade2b67d.
+Both verified. Qualification path
+admissions/wave7-paired-pdev-suspend-20261212/linked.
+Sccache generation update interrupted the earlier builds;
+normal managed resume used. First kernel visibility error
+fixed by public codec export, no local compiler bypass.
+
+Firmware trace correction in 68f01f37: WSI event tracer
+call passes length 0x28 and uses a filtered circular
+0x30-byte slot, not a 24-byte wire record. Status and counter
+are at payload +8/+12 (slot +0x10/+0x14). HTC suspend itself
+changes tracer suspend state; absent logs cannot establish
+recovery inactivity. WAL suspend work is conditional on
+original radio state, HTC ACK does not directly test its
+completion. The actual register observations and original
+WLFW lane remain the qualification boundary.
+
+Previous parked boot 6fef2779-f7d8-4fb6-944d-9e4d94630b5c.
+Prior armed and terminal manifests verified; exact current
+stock environment and new armed readback matched. Retained
+FIT one-shot rearmed at 2026-12-12T21:36:36Z, no FIT rewrite.
+Worker wr-paired-suspend-20261212, lease.zI92st4P.
+Receipt admissions/wave7-paired-pdev-suspend-physical-trial-20261212/
+armed.sha256 (includes revised harness). Await full operator
+cold power transition. No live suspend, module transfer or
+launch yet. Next trial must distinguish paired HTC ACK,
+original WLFW accessibility, peer and PMAC hold stability,
+and actual aggregate idle outcome.
