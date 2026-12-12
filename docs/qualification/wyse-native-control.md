@@ -2721,3 +2721,77 @@ qualification retry failed at fixdep after the campaign lease expired
 and deleted its source worktree; the source commit was preserved.
 The new qualification uses a detached source snapshot outside the
 campaign, with managed sccache and unchanged pinned ABI inputs.
+
+### HIF result ownership, PCI coordinator and full-ring counterexample
+
+The reversible PCI entry coordinator now joins upper admission before
+native suspension and restores the retained native transport before
+reopening upper publication. Partial suspend failures synchronously
+attempt rollback; independent rollback failures retain their own phase
+and the original error. Resume retries the remaining phase rather than
+repeating completed native wake work. A terminally closed Port cannot
+be reopened by PM. The driver methods are instantiated by the diagnostic
+witness; production PM registration is still not enabled.
+
+For the qualified firmware image, the original single BASIC CID 7
+handler allocates the result before publication (e003095a, e003096c).
+Allocation failure returns 0xc000009a before result construction. The
+dispatcher e002ef64 and deferred task e00868e4 requeue that same command
+only for this retry status. The result header at e00309ba echoes the
+original sequence; e00309c6 calls e00850e6 with route selector 6. The
+route table at 0x02218f94 selects e008516c. The subsequent path through
+e0084f72, e00867ee, e0085052, e0084fb6 and e007ccaa submits to the PSE
+through the ROM queue routine (captured table 0x00829020 -> 0x00830f5a).
+The result owner is recycled after handoff; the single valid BASIC
+command does not enter the allocation retry list after emitting its
+result. The optional standard acknowledgment is a distinct event.
+All 63 identified direct unified-header call sites were inspected; the
+HIF producer is the only one identified with event 3. This inventory
+does not exclude indirect or independently constructed headers.
+
+The follow-up physical run used 12 deep-sleep cycles and four full-power
+controls, with 32 matching HIF commands/results across wire sequence
+wraps. Four paired live snapshots per cycle (before suspend, after
+suspend result, after resume result and after policy restoration) all
+showed the expected route word, task pointer and original pump/retry
+callbacks, with an empty deferred list (head and tail both 0x02260604,
+count zero). No recovery was observed. The normal remap returned zero
+for the ROM pointer, so the ROM dump is not promoted to live evidence.
+The driver checks the live SRAM identity and list in both directions
+before HIF publication; this is not proof of exclusion of currently
+executing or other device-side producers.
+
+The same run reproduced the decisive removal failure with the entire
+host RX ring frozen: all four PM_DISABLE, ARP-empty, BASIC inactive and
+STA_REMOVE+MLD_OFF acknowledgments preceded release. At the ACK sample
+(207.12 us after actual STA_REMOVE ACK), CPU=DMA=679 and all 1535 usable
+RX descriptors were complete. PSE source group register 0x820c8174
+reported 758 occupied pages (0x02f600ca), despite zero WFDMA FIFO busy.
+The absolute post-release descriptor progression was 2820 without
+holes, with 1766 matching old-WCID MAC observations: 1530 inside the
+frozen prefix and **236 outside it** (last at ordinal 1773). All arrived
+before the first HIF suspend result. The only post-ACK matching FREE
+belonged to a new post-ACK allocation. No unmatched frees or capture
+errors. The fixture replays both the previous 333/0 partial-ring result
+and the new 1530/236 full-ring result. A host prefix at ACK is therefore
+insufficient even if the complete prefix is joined; the PSE backlog
+must also drain. A later empty PSE and HIF gate still require exclusion
+of deferred producers before reopening and reusing a WCID.
+
+Evidence on Asus under `/home/jan/analysis/mt7925-station-fence-20261210/`:
+`hif-result-owner-20261212/` holds disassembly and hashes;
+`retire-hif-result-boundary-20261212/` holds the run, analyzers and hashes.
+The ring.bin SHA256 is
+`fa7ec6b56f82e6eec00a36aca74a7f49493022eb10f05ae78efe4530ce515ab9`;
+pause-1.txt SHA256 is
+`18b0e19550ee3814c76e6abd71166bce00bdc751ac78b1491bad6a2a570ddc76`.
+Both original stock radios were restored and the hardware lease released.
+
+Validation: revision 7940ca9f passed 34 focused cfg80211 tests, strict
+Clippy, and the native production module build (2484 checked stack
+frames, maximum 2040 bytes). Revision 43f4ec2b passed 63 focused MT7925
+tests including six outer power lifecycle scenarios. A documentation
+lint and a new test read-error inference error were corrected; the
+new exact-revision qualification also includes the physical result
+source and backlog regression fixtures. The stale diagnostic witness
+references were updated to the original current retirement APIs.
