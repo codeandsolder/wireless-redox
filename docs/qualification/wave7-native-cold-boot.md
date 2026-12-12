@@ -1206,7 +1206,7 @@ three offline remoteprocs and no prior insertion. Exact diagnostic
 5583ba5e... loaded note cd0ee2cd... matched. Both addressed cache
 flush/unblock operations, original block restores and all 36 host-ring
 stops succeeded. Both WBM words 0x7d -> 0x60; REO words
-0x7bf00d -> 0x7bf00c (clear bit 0) on both, full paired checks OK.
+0x7bf10d -> 0x7bf10c (clear bit 0) on both, full paired checks OK.
 1050 paired polls over 2 s, NotIndicated, no access/restore failures.
 Common sequencer changed from the previous 0x11 to 0x13, interface
 0x63001f held and 0x3001f after request restore. Signals 0x14,
