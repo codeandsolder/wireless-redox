@@ -236,7 +236,8 @@ impl Context {
     }
 
     pub(crate) fn offchannel_idle(&self) -> bool {
-        self.offchannel.progress(&self.radio) == offchannel::Progress::Idle
+        !self.control.ftm_active()
+            && self.offchannel.progress(&self.radio) == offchannel::Progress::Idle
     }
 
     pub(crate) fn home_tx_allowed(&self) -> bool {
@@ -258,6 +259,9 @@ impl Context {
         engine: &Engine<EV, S, T, F>,
         policy: pm::Policy,
     ) -> core::result::Result<(), Failure> {
+        if self.control.ftm_active() {
+            return Err(Failure::Kernel(EBUSY));
+        }
         if !self.ready_for(self.resources.epoch()) || !engine.matches_mailbox(&self.mailbox) {
             return Err(Failure::Kernel(EBUSY));
         }
@@ -290,7 +294,7 @@ impl Context {
             || !registered.matches(&self.control, engine)
             || !engine.matches_mailbox(&self.mailbox)
             || self.control.dma_state() != dma::State::Running
-            || self.offchannel.progress(&self.radio) != offchannel::Progress::Idle
+            || !self.offchannel_idle()
         {
             return Err(Failure::Kernel(EBUSY));
         }
@@ -524,6 +528,9 @@ impl Context {
         T: Send + 'static,
         C: super::mt7925_status::Delivery<T>,
     {
+        if self.control.ftm_active() {
+            return Err(Failure::Kernel(EBUSY));
+        }
         if !self.rf_allowed() || !self.ready_for(target.station.epoch) {
             return Err(Failure::Kernel(ENODEV));
         }
@@ -565,6 +572,9 @@ impl Context {
         T: Send + 'static,
         C: super::mt7925_status::Delivery<T>,
     {
+        if self.control.ftm_active() {
+            return Err(Failure::Kernel(EBUSY));
+        }
         if !self.rf_allowed() || !self.ready_for(target.station.epoch) {
             return Err(Failure::Kernel(ENODEV));
         }
@@ -599,6 +609,9 @@ impl Context {
         T: Send + 'static,
         C: super::mt7925_status::Delivery<T>,
     {
+        if self.control.ftm_active() {
+            return Err(Failure::Kernel(EBUSY));
+        }
         if !self.rf_allowed() || !self.ready_for(ticket.epoch()) {
             return Err(Failure::Kernel(ENODEV));
         }
@@ -646,6 +659,9 @@ impl Context {
         T: Send + 'static,
         C: super::mt7925_status::Delivery<T>,
     {
+        if self.control.ftm_active() {
+            return Err(Failure::Kernel(EBUSY));
+        }
         if !self.rf_allowed() || !self.ready_for(self.resources.epoch()) {
             return Err(Failure::Kernel(ENODEV));
         }
@@ -687,7 +703,7 @@ impl Context {
         if !self.ready_for(self.resources.epoch()) {
             return Err(Failure::Kernel(ENODEV));
         }
-        if self.offchannel.progress(&self.radio) != offchannel::Progress::Idle {
+        if !self.offchannel_idle() {
             return Err(Failure::Kernel(EBUSY));
         }
         engine.check_data_idle().map_err(Failure::Kernel)?;

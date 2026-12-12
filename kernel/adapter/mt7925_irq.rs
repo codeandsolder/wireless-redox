@@ -14,6 +14,7 @@ use kernel::{
 };
 use wireless_mt7925::{
     boot, dma,
+    ftm::route,
     mmio::Registers,
     pci::RingMemory,
     plane::{self, Disposition, Plane, Schedule},
@@ -35,6 +36,7 @@ pub(crate) enum Cause {
     Regulatory(Error),
     Scan(Error),
     Interface(Error),
+    Ftm(Error),
     Service { poll: dma::Poll, error: Error },
 }
 
@@ -79,6 +81,31 @@ impl ControlPlane {
 
     pub(crate) fn dma_state(&self) -> dma::State {
         self.state.lock().dma_state()
+    }
+
+    pub(crate) fn install_ftm(&self, profile: route::Profile) -> Result {
+        self.state.lock().install_ftm(profile).map_err(|_| EINVAL)
+    }
+
+    pub(crate) fn ftm_active(&self) -> bool {
+        self.state.lock().ftm_active()
+    }
+
+    /// Keep the route and register owner together under the same IRQ-save
+    /// lock. Close admission on uncertain hardware state before unlocking;
+    /// the caller notifies recovery without holding this lock.
+    pub(crate) fn with_ftm<R>(
+        &self,
+        operation: impl FnOnce(&mut route::Owner, &mut Registers<Bar>) -> R,
+    ) -> (Result<R>, Option<Fault>) {
+        let mut state = self.state.lock();
+        let result = state.with_ftm(operation).map_err(|_| EBUSY);
+        let fault = if state.ftm_faulted() {
+            self.fault(&mut state, Cause::Ftm(EIO))
+        } else {
+            None
+        };
+        (result, fault)
     }
 
     pub(crate) fn port(this: &Arc<Self>) -> BootPort {

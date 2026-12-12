@@ -1,0 +1,11 @@
+--- a/test-leased-native-engine.sh
++++ b/test-leased-native-engine.sh
+@@ -17 +17 @@
+-[[ "$control" == 1 || "$control" == 2 ]]
++[[ "$control" == 3 || "$control" == 4 ]]
+@@ -107 +107 @@
+-module=/home/jan/analysis/mt7925-ftm-20261207/timing-handoff/native-counter-step-20261210/control-build/native-module/ftm_active_fast.ko
++module=/home/jan/build/wireless-redox/quality/ftm-reset-control-2357/modified/ftm_active_fast.ko
+@@ -110 +110 @@
+-[[ "$expected" == 92456e8d11010714e9bde84cefbe1b9019539011a9e4a39d6d920da7794ce3cc ]]
++[[ "$expected" == 0a566d29696f8974eab7b85fd6237949e20eb550287952639b7e36af1919d454 ]]

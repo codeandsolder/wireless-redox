@@ -185,7 +185,7 @@ pub enum BindingError {
     Scope,
 }
 
-fn valid_receive(rx: &Metadata, channel: Channel) -> bool {
+pub(super) fn valid_receive(rx: &Metadata, channel: Channel) -> bool {
     !rx.fcs_error()
         && !rx.security.icv_error
         && !rx.security.tkip_mic_error
@@ -307,6 +307,15 @@ impl<'a> FrameBinding<'a> {
         {
             return Err(BindingError::Identity);
         }
+        Self::from_validated(owner, expected, channel, report)
+    }
+
+    pub(super) fn from_validated(
+        owner: EngineOwner,
+        expected: Expectation,
+        channel: Channel,
+        report: TimingInput,
+    ) -> Result<Self, BindingError> {
         let pending = Pending::new(expected).map_err(|_| BindingError::Scope)?;
         Ok(Self {
             owner,

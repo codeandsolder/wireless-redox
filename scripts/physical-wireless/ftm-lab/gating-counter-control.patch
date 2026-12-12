@@ -1,0 +1,80 @@
+--- a/capture.c
++++ b/capture.c
+@@ -547 +547 @@
+-    if (native_counter_control > 4 ||
++    if (native_counter_control > 6 ||
+--- a/native_probe.h
++++ b/native_probe.h
+@@ -489,0 +490,67 @@
++/* Standalone diagnostic of the exact Banks::enable/receive_mode
++ * transformations from the recovered firmware. No simulated MMIO,
++ * estimator transaction advance, selector shadow, or trigger writes.
++ * Only run from a known disabled, idle baseline. On an error, retain
++ * the failure and try paired cleanup only while the same owner exists.
++ * No range, history or resident-coefficient certificate is produced. */
++static int control_change(struct native_context *ctx, u32 addr, u32 mask, u32 value)
++{
++    u32 old;
++    int rc = ftm_lab_read(ctx, addr, &old);
++    if (rc) return rc;
++    return ftm_lab_write(ctx, addr, (old & ~mask) | value);
++}
++static int control_gate(struct native_context *ctx, u32 logical, bool enable)
++{
++    u32 v = enable ? 0x20000002 : 0;
++    u32 p = enable ? 0xc : 0;
++    u32 offset = logical * 0x10000;
++    int rc = control_change(ctx, 0x83080004 + offset, 0x20000002, v);
++    if (!rc) rc = control_change(ctx, 0x83080008 + offset, 0x20000002, v);
++    if (!rc) rc = control_change(ctx, 0x830a3050, 0xc, p);
++    if (!rc) rc = control_change(ctx, 0x830a3054, 0xc, p);
++    return rc;
++}
++static int control_gate_baseline(struct native_context *ctx)
++{
++    static const u32 addresses[] = {
++        0x83080004, 0x83080008, 0x83090004, 0x83090008,
++        0x830a3050, 0x830a3054, 0x83080ca4, 0x83090ca4
++    };
++    static const u32 masks[] = {
++        0x20000002, 0x20000002, 0x20000002, 0x20000002,
++        0xc, 0xc, 0x1c000, 0x1c000
++    };
++    u32 word;
++    int rc = ftm_lab_verify(ctx);
++    for (unsigned int i = 0; !rc && i < ARRAY_SIZE(addresses); i++) {
++        rc = ftm_lab_read(ctx, addresses[i], &word);
++        if (!rc && (word & masks[i])) rc = -EBUSY;
++    }
++    if (!rc) rc = ftm_lab_read(ctx, 0x830a5e88, &word);
++    if (!rc && (!(word & BIT(27)) || (word & 0x1ff))) rc = -EBUSY;
++    if (!rc) rc = ftm_lab_read(ctx, 0x830a481c, &word);
++    if (!rc && (word & 1)) rc = -EBUSY;
++    return rc;
++}
++static int control_gate_work(struct native_context *ctx)
++{
++    bool mode = native_counter_control == 5;
++    int rc = control_gate_baseline(ctx);
++    int cleanup;
++    if (rc) return rc;
++    rc = control_gate(ctx, 0, true);
++    if (!rc) rc = control_gate(ctx, 1, true);
++    if (!rc) rc = control_gate(ctx, 0, true);
++    if (!rc && mode) rc = control_change(ctx, 0x83080ca4, 0x1c000, 3 << 14);
++    /* Confirm exact owner before undoing any touched field. A lost
++     * owner requires device recovery, not writes to a new report. */
++    cleanup = ftm_lab_verify(ctx);
++    if (!cleanup) cleanup = control_gate(ctx, 0, false);
++    if (!cleanup) cleanup = control_gate(ctx, 1, false);
++    if (!cleanup && mode) cleanup = control_change(ctx, 0x83080ca4, 0x1c000, 0);
++    if (!cleanup && mode) cleanup = control_change(ctx, 0x83090ca4, 0x1c000, 0);
++    if (!cleanup) cleanup = control_gate_baseline(ctx);
++    return rc ? rc : cleanup;
++}
++
+@@ -516,0 +584,4 @@
++        ftm_native_discard(ctx->state);
++        if (rc) return rc;
++    } else if (native_counter_control == 5 || native_counter_control == 6) {
++        rc = control_gate_work(ctx);

@@ -271,6 +271,20 @@ impl<I: EngineIo> Transaction<'_, I> {
         Ok(())
     }
 
+    fn gates(&mut self, banks: Banks, enabled: bool) -> ResultOf<I, ()> {
+        let [first, second, physical_a, physical_b] = banks.enable(enabled);
+        // Read back each logical gate before allowing the paired write.
+        // An unsuccessful or ambiguous transition must never create
+        // the +4-set/+8-clear state through the next write.
+        for change in [first, second] {
+            self.change(change)?;
+            if self.read(change.address())? & change.mask() != change.value() {
+                return Err(EngineFault::Unavailable);
+            }
+        }
+        self.changes(&[physical_a, physical_b])
+    }
+
     fn bit(&mut self, address: u32, mask: u32, enabled: bool) -> ResultOf<I, ()> {
         self.change(RegisterChange::new(
             address,
@@ -315,13 +329,12 @@ impl<I: EngineIo> Transaction<'_, I> {
         // e0061302 enables both logical banks before e006239c enables the
         // selected bank again and selects the fine receive mode.
         for logical in 0..2 {
-            self.changes(
-                &Banks::new(logical, self.banks.physical())
-                    .ok_or(EngineFault::Input)?
-                    .enable(true),
+            self.gates(
+                Banks::new(logical, self.banks.physical()).ok_or(EngineFault::Input)?,
+                true,
             )?;
         }
-        self.changes(&self.banks.enable(true))?;
+        self.gates(self.banks, true)?;
         self.change(self.banks.receive_mode(3).ok_or(EngineFault::Input)?)?;
         self.changes(&preparation.initial_writes())
     }
@@ -340,10 +353,9 @@ impl<I: EngineIo> Transaction<'_, I> {
         }
         // e0060a72 ordinary mode clears both bank enables then both modes.
         for logical in 0..2 {
-            self.changes(
-                &Banks::new(logical, self.banks.physical())
-                    .ok_or(EngineFault::Input)?
-                    .enable(false),
+            self.gates(
+                Banks::new(logical, self.banks.physical()).ok_or(EngineFault::Input)?,
+                false,
             )?;
         }
         for logical in 0..2 {

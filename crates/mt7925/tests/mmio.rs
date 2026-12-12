@@ -288,3 +288,137 @@ fn direct_access_does_not_change_remap() -> Result<(), Error<usize>> {
     );
     Ok(())
 }
+
+// Resolve the actual aperture through the currently selected address.
+// Unlike the ordinary trace fixture this catches reads or writes routed
+// through stale L1/L2 state, including between different mapping classes.
+struct Mapped {
+    inner: Mock,
+    physical: BTreeMap<u32, u32>,
+}
+
+impl Mapped {
+    fn new() -> Self {
+        Self {
+            inner: Mock::new(),
+            physical: BTreeMap::new(),
+        }
+    }
+
+    fn target(&self, offset: u32) -> Option<u32> {
+        if !(WINDOW..WINDOW + 0x1_0000).contains(&offset) {
+            return None;
+        }
+        let base = self.inner.registers[&L1] & 0xffff_0000;
+        Some(if base == 0x1850_0000 && offset == WINDOW {
+            self.inner.registers[&L2]
+        } else {
+            base + offset - WINDOW
+        })
+    }
+}
+
+impl Io for Mapped {
+    type Error = usize;
+
+    fn read32(&mut self, offset: u32) -> Result<u32, usize> {
+        if let Some(target) = self.target(offset) {
+            self.inner.record(Event::Read(offset))?;
+            Ok(self.physical.get(&target).copied().unwrap_or_default())
+        } else {
+            self.inner.read32(offset)
+        }
+    }
+
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), usize> {
+        if let Some(target) = self.target(offset) {
+            self.physical.insert(target, value);
+            self.inner.record(Event::Write(offset, value))
+        } else {
+            self.inner.write32(offset, value)
+        }
+    }
+}
+
+const A: Address = Address::Physical(0x830a_5e50);
+const B: Address = Address::Physical(0x830a_5e54);
+const C: Address = Address::Physical(0x1800_0044);
+const D: Address = Address::Physical(0x820e_5060);
+
+fn mixed(regs: &mut Registers<Mapped>) -> Result<[u32; 4], Error<usize>> {
+    regs.write(A, 0x1234)?;
+    regs.write(B, 0x5678)?;
+    regs.write(C, 0x9abc)?;
+    regs.write(D, 0xdef0)?;
+    regs.update(A, 0xff, 0xff)?;
+    Ok([regs.read(A)?, regs.read(B)?, regs.read(C)?, regs.read(D)?])
+}
+
+#[test]
+fn scoped_mappings_preserve_actual_targets_and_reduce_selector_traffic() -> Result<(), Error<usize>>
+{
+    let mut regular = Registers::new(Mapped::new(), BAR);
+    let mut scoped = Registers::new(Mapped::new(), BAR);
+    assert_eq!(mixed(&mut regular)?, [0x12ff, 0x5678, 0x9abc, 0xdef0]);
+    assert_eq!(scoped.scoped(mixed)?, [0x12ff, 0x5678, 0x9abc, 0xdef0]);
+    let regular = regular.into_backend();
+    let scoped = scoped.into_backend();
+    assert_eq!(scoped.physical, regular.physical);
+    assert_eq!(scoped.inner.registers, regular.inner.registers);
+    assert_eq!(scoped.inner.registers[&L1], OLD_L1);
+    assert_eq!(scoped.inner.registers[&L2], OLD_L2);
+    // Compare bus traffic for the same real mixed mapping workload.
+    assert!(scoped.inner.events.len() < regular.inner.events.len() * 2 / 3);
+    Ok(())
+}
+
+#[test]
+fn scoped_bus_failures_restore_or_fault_without_losing_original_mapping() -> Result<(), Error<usize>>
+{
+    let mut complete = Registers::new(Mapped::new(), BAR);
+    complete.scoped(mixed)?;
+    let complete = complete.into_backend();
+    let total = complete.inner.events.len();
+    // Every injected access failure, including a possibly-applied
+    // selector write, must restore the original or close register use.
+    for index in 0..total {
+        let mut bus = Mapped::new();
+        bus.inner.fail_at = Some(index);
+        let mut regs = Registers::new(bus, BAR);
+        assert!(regs.scoped(mixed).is_err());
+        let faulted = regs.is_faulted();
+        if faulted {
+            assert_eq!(regs.read(D), Err(Error::Faulted));
+        }
+        let bus = regs.into_backend();
+        assert_eq!(bus.inner.registers[&L1], OLD_L1);
+        assert_eq!(bus.inner.registers[&L2], OLD_L2);
+    }
+    Ok(())
+}
+
+#[test]
+fn scoped_rejects_bad_nested_selection_and_restores_after_caught_failure()
+-> Result<(), Error<usize>> {
+    let mut bus = Mapped::new();
+    // First L2 selector readback reports the wrong address.
+    bus.inner.wrong_read_at = Some(5);
+    let mut regs = Registers::new(bus, BAR);
+    regs.scoped(|regs| {
+        assert!(matches!(
+            regs.write(A, 0x1234),
+            Err(Error::SelectMismatch { .. })
+        ));
+        // A caught error cannot leave a valid cached selection.
+        regs.write(A, 0x5678)?;
+        assert_eq!(regs.read(A)?, 0x5678);
+        assert_eq!(regs.scoped(|regs| regs.read(B)), Err(Error::ScopeActive));
+        Ok::<_, Error<usize>>(())
+    })?;
+    let bus = regs.into_backend();
+    assert_eq!(bus.physical.len(), 1);
+    assert_eq!(bus.physical.get(&0x830a_5e50), Some(&0x5678));
+    assert_eq!(bus.inner.registers[&L1], OLD_L1);
+    assert_eq!(bus.inner.registers[&L2], OLD_L2);
+    Ok(())
+}

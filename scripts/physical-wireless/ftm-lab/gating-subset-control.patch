@@ -1,0 +1,26 @@
+--- a/capture.c
++++ b/capture.c
+@@ -547 +547 @@
+-    if (native_counter_control > 6 ||
++    if (native_counter_control > 8 ||
+--- a/native_probe.h
++++ b/native_probe.h
+@@ -508,4 +508,11 @@
+-    int rc = control_change(ctx, 0x83080004 + offset, 0x20000002, v);
+-    if (!rc) rc = control_change(ctx, 0x83080008 + offset, 0x20000002, v);
+-    if (!rc) rc = control_change(ctx, 0x830a3050, 0xc, p);
+-    if (!rc) rc = control_change(ctx, 0x830a3054, 0xc, p);
++    int rc = 0;
++    /* 7: logical fields only; 8: physical gates only. Preserve the
++     * recovered order and repeated operations of each subset. */
++    if (native_counter_control != 8) {
++        rc = control_change(ctx, 0x83080004 + offset, 0x20000002, v);
++        if (!rc) rc = control_change(ctx, 0x83080008 + offset, 0x20000002, v);
++    }
++    if (!rc && native_counter_control != 7) {
++        rc = control_change(ctx, 0x830a3050, 0xc, p);
++        if (!rc) rc = control_change(ctx, 0x830a3054, 0xc, p);
++    }
+@@ -586 +593 @@
+-    } else if (native_counter_control == 5 || native_counter_control == 6) {
++    } else if (native_counter_control >= 5 && native_counter_control <= 8) {
