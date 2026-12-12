@@ -1416,3 +1416,15 @@ not a coherent sample or fabric fence. Existing DMAC gate and
 later idle sequence unchanged. All 85 focused tests, workspace
 formatting and strict all-target ath12k Clippy passed.
 Evidence: admissions/wave7-pmac-observation-20261212/.
+
+The new retained-kernel powered-idle ARM64 module passed actual
+development admission, complete linked-image module closure and
+all original ABI/image witnesses. 3441 measured stack frames,
+maximum 2048 bytes (limit 2048). Source 69dd59f0, module SHA256
+a2e3e09a41471b8bffc276e02649511cff032f9ca5a8bd2e320966efd18f34bf,
+linked note SHA256
+262b4920c5133c9eece3cc9a37ee2d66927d1debd0d6ffb3cdc8968d50739f42.
+All host-results.sha256 and linked/module.sha256 entries verified.
+The new candidate is preferred for the next physical trial.
+Temporary build source/objects/worktree were removed by the
+admission helper. No hardware session, boot arming or FIT change.
