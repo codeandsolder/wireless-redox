@@ -5547,6 +5547,68 @@ fn terminal_suspend_requires_ce_doorbell_and_original_control_receive() -> Resul
     Ok(())
 }
 
+#[test]
+fn lost_original_control_completion_invalidates_suspend_receipt() -> Result<(), String> {
+    use wireless_ath12k::transport::ControlPhase;
+
+    for phase in [
+        ControlPhase::Prepared,
+        ControlPhase::Awaiting,
+        ControlPhase::Suspended,
+    ] {
+        let (mut transport, _) = mlo_initialized(PIPE.boot, 1, 1)?;
+        let frame = check(transport.prepare_pdev_suspend())?;
+        let ticket = frame.ticket();
+        let reservation = if phase == ControlPhase::Prepared {
+            Some(frame.into_reservation())
+        } else {
+            check(transport.published(frame.into_reservation(), None))?;
+            None
+        };
+        if phase == ControlPhase::Suspended {
+            check(transport.receive(
+                PIPE.boot,
+                PIPE.pipe,
+                &[0, 0, 4, 0, 0, 0, 0, 0, 6, 0, 0, 0],
+                None,
+            ))?;
+            assert!(transport.suspend_acknowledged(ticket));
+        }
+        // Bad lengths on unrelated origins must not change this receipt.
+        for origin in [
+            Identity {
+                boot: STALE.boot,
+                ..PIPE
+            },
+            Identity { pipe: 2, ..PIPE },
+            PIPE,
+        ] {
+            let received = receive_frame(origin, Vec::new(), 2049)?;
+            let cpu = check(received.sync(|owner, _, length| {
+                assert!(length.is_none());
+                Ok::<_, ce_owner::SyncFailure<_, String>>(owner)
+            }))?;
+            let delivered = cpu.dispatch(&mut transport, Vec::as_slice, |_| (), None);
+            assert_eq!(delivered.result, Err(ce_owner::Error::Length));
+            assert_eq!(delivered.owner.len(), 2048);
+            assert_eq!(
+                transport.control_phase(),
+                if origin == PIPE {
+                    ControlPhase::Faulted
+                } else {
+                    phase
+                }
+            );
+        }
+        assert!(!transport.suspend_acknowledged(ticket));
+        if let Some(reservation) = reservation {
+            check(transport.cancel(reservation, None))?;
+        }
+        assert!(transport.prepare_pdev_suspend().is_err());
+    }
+    Ok(())
+}
+
 fn mlo_initialized(
     boot: BootIdentity,
     link: u16,

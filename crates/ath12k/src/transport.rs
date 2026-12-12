@@ -4174,6 +4174,20 @@ impl Transport {
         }
     }
 
+    // A lost packet on the original control receive pipe could have
+    // contained a suspend rejection or wakeup. Whether it was lost in
+    // CE extent validation or HTC parsing, invalidate the same receipt.
+    pub(crate) fn lost_receive(&mut self, boot: BootIdentity, pipe: u8) {
+        if boot == self.boot
+            && self.terminal_suspend_active()
+            && self
+                .binding(Endpoint::CONTROL)
+                .is_some_and(|binding| binding.rx_pipe == pipe)
+        {
+            self.lane = Lane::Faulted;
+        }
+    }
+
     fn receive_htc<'a>(
         &mut self,
         pipe: u8,
@@ -4183,16 +4197,7 @@ impl Transport {
         let frame = match htc::Frame::parse(bytes) {
             Ok(frame) => frame,
             Err(error) => {
-                // A damaged packet on the original control receive pipe
-                // could have been a suspend rejection or wakeup. Its
-                // notification is lost; do not keep a valid receipt.
-                if self.terminal_suspend_active()
-                    && self
-                        .binding(Endpoint::CONTROL)
-                        .is_some_and(|binding| binding.rx_pipe == pipe)
-                {
-                    self.lane = Lane::Faulted;
-                }
+                self.lost_receive(self.boot, pipe);
                 return Err(error.into());
             }
         };
