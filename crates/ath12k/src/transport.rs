@@ -3017,7 +3017,7 @@ impl Transport {
     fn ul_ofdma_route(&self, route: ul_ofdma::Route) -> Result<Endpoint, Error> {
         use wireless_ieee80211::phy::Bandwidth;
         if self.lane != Lane::Running
-            || !self.regulatory_programmed()
+            || !self.rf_programmed()
             || self.monitor_pending.is_some()
             || matches!(self.monitor_mode(), Some(dp_lmac::MonitorMode::Capture(_)))
             || self.scan_pending.is_some()
@@ -4492,6 +4492,9 @@ impl Transport {
                 reservation.purpose,
                 Purpose::Management(_)
                     | Purpose::TwtDialog(_)
+                    | Purpose::UlOfdma(_)
+                    | Purpose::BroadcastTtlm { .. }
+                    | Purpose::Link(LinkCommand::Removal(_))
                     | Purpose::Vdev { rf: true, .. }
                     | Purpose::SpatialReuse { rf: true, .. }
             )
@@ -4539,7 +4542,7 @@ impl Transport {
         if original != target || self.vdevs.state(target)?.busy {
             return Err(Error::BroadcastTtlm(broadcast_ttlm::Error::Identity));
         }
-        if !self.regulatory_programmed() {
+        if !self.rf_programmed() {
             return Err(regulatory::Error::NotProgrammed.into());
         }
         let hardware = u8::try_from(ready.plan().radio().hw_link())
@@ -6430,6 +6433,10 @@ impl Transport {
                 .radar_delivery
                 .observe(observation.radio)
                 .map_err(Error::Radar)?;
+            // Revoke an already-published trigger immediately. Its original
+            // producer still requires a fence; resolving the radar receipt
+            // must not make an old trigger's feedback current again.
+            self.ul_ofdma.revoke_published();
             Ok(Inbound::Radar {
                 observation,
                 receipt,
