@@ -96,6 +96,57 @@ impl ReadResult {
     }
 }
 
+/// Four PMAC0 observations used by both deployed firmware recovery loops.
+///
+/// Firmware checks bits 13:0 of each word. These are sequential firmware
+/// register reads, not a coherent snapshot or a DMA isolation witness.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PmacRecoverySample {
+    /// Original read results, including refusals and unavailable words.
+    pub words: [ReadResult; 4],
+}
+
+impl PmacRecoverySample {
+    /// Register order used by the original firmware test.
+    pub const REGISTERS: [RegisterWord; 4] = [
+        RegisterWord(0x00a8_6960),
+        RegisterWord(0x00a8_6964),
+        RegisterWord(0x00a8_6968),
+        RegisterWord(0x00a8_696c),
+    ];
+
+    /// Read each word once through the caller's original firmware lane.
+    ///
+    /// # Errors
+    /// Transport, protocol or original owner errors from the reader.
+    pub fn read<E>(mut read: impl FnMut(RegisterWord) -> Result<ReadResult, E>) -> Result<Self, E> {
+        let [a, b, c, d] = Self::REGISTERS;
+        Ok(Self {
+            words: [read(a)?, read(b)?, read(c)?, read(d)?],
+        })
+    }
+
+    /// The observed nonzero low-14-bit fields and unavailable fields.
+    ///
+    /// Bit i represents word i, in address order. Both masks being zero
+    /// means only that every sequential read satisfied the firmware test.
+    #[must_use]
+    pub fn masks(self) -> (u8, u8) {
+        let mut nonzero = 0;
+        let mut unavailable = 0;
+        for (index, word) in self.words.into_iter().enumerate() {
+            match word {
+                ReadResult::Word(value) if value & 0x3fff != 0 => nonzero |= 1 << index,
+                ReadResult::Word(_) => (),
+                ReadResult::Unavailable(_) | ReadResult::Rejected(_) => {
+                    unavailable |= 1 << index;
+                }
+            }
+        }
+        (nonzero, unavailable)
+    }
+}
+
 /// Physically qualified TQM prefetch control values for the Wave7 pair.
 ///
 /// The caller must observe original control 1 and close host admission

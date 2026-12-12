@@ -3,8 +3,8 @@ use wireless_ath12k::ce_hw::Chip;
 use wireless_ath12k::qmi::{
     Datagram, Error, FirmwareResult, Header, Kind, MessageId,
     diagnostic::{
-        Command, DmacPair, DmacPairError, DmacPreReset, MloEnable, PeerMlo, ReadResult,
-        RegisterWord, Reply, TqmCache, TqmPrefetch,
+        Command, DmacPair, DmacPairError, DmacPreReset, MloEnable, PeerMlo, PmacRecoverySample,
+        ReadResult, RegisterWord, Reply, TqmCache, TqmPrefetch,
     },
 };
 
@@ -273,4 +273,45 @@ fn paired_stage_zero_stops_after_refusal_or_unexpected_peer_change() {
         assert_eq!(result, Err(expected));
         assert_eq!(writes.get(), usize::from(fault != 0));
     }
+}
+
+#[test]
+fn pmac_recovery_reports_low_14_bits_and_preserves_unavailable_results() -> Result<(), Error> {
+    let mut replies = [
+        ReadResult::Word(0xffff_c000),
+        ReadResult::Word(0x0000_2000),
+        ReadResult::Unavailable(u32::MAX),
+        ReadResult::Rejected(FirmwareResult {
+            result: 1,
+            error: 23,
+        }),
+    ]
+    .into_iter();
+    let mut offsets = Vec::new();
+    let sample = PmacRecoverySample::read(|register| {
+        offsets.push(register.offset());
+        replies.next().ok_or(Error::LengthMismatch)
+    })?;
+    assert_eq!(offsets, [0xa8_6960, 0xa8_6964, 0xa8_6968, 0xa8_696c]);
+    assert_eq!(sample.masks(), (0b0010, 0b1100));
+    assert_eq!(sample.words[0], ReadResult::Word(0xffff_c000));
+    assert_eq!(sample.words[2], ReadResult::Unavailable(u32::MAX));
+    let all_clear = PmacRecoverySample::read(|_| Ok::<_, Error>(ReadResult::Word(0xffff_c000)))?;
+    assert_eq!(all_clear.masks(), (0, 0));
+    Ok(())
+}
+
+#[test]
+fn pmac_recovery_stops_at_transport_failure_without_a_partial_sample() {
+    let mut offsets = Vec::new();
+    let sample = PmacRecoverySample::read(|register| {
+        offsets.push(register.offset());
+        if register.offset() == 0xa8_6964 {
+            Err(Error::WrongMessage)
+        } else {
+            Ok(ReadResult::Word(0))
+        }
+    });
+    assert_eq!(sample, Err(Error::WrongMessage));
+    assert_eq!(offsets, [0xa8_6960, 0xa8_6964]);
 }

@@ -864,6 +864,37 @@ impl PoweredStops {
         self.pre_off.matches(pair)
     }
 
+    /// Record the exact PMAC recovery-loop observations without treating
+    /// sequential firmware reads as a coherent or terminal idle witness.
+    #[cfg(wireless_redox_powered_idle_trial)]
+    #[inline(never)]
+    fn observe_pmac<P: htc::Protocol>(&self, pair: &Pair<'_, P>, phase: &str) -> Result {
+        use wireless_ath12k::qmi::diagnostic::PmacRecoverySample;
+        self.pre_off.matches(pair)?;
+        if self.pre_off.off_started {
+            return Err(EBUSY);
+        }
+        for (member, origin) in self.pre_off.origins.into_iter().enumerate() {
+            let sample = PmacRecoverySample::read(|register| {
+                let command = Command::Read(register);
+                match pair.diagnostic(member, origin, command) {
+                    Ok(Reply::Read(value)) => Ok(value),
+                    result => Err(diagnostic_failure(member, command, result)),
+                }
+            })?;
+            let (nonzero, unavailable) = sample.masks();
+            pr_info!(
+                "Wave7 PMAC recovery observation: phase={} member={} nonzero={:#x} unavailable={:#x} words={:#x?}\n",
+                phase,
+                member,
+                nonzero,
+                unavailable,
+                sample.words
+            );
+        }
+        self.pre_off.matches(pair)
+    }
+
     /// Exercise only firmware stage 0, after the proven paired peer and
     /// REO cache sequence but while the original WLFW lane is still live.
     /// Stage 1 also changes firmware state; stage 2 resets the WSIB.
@@ -908,13 +939,18 @@ impl PoweredStops {
         self.pre_off.matches(pair)?;
         self.prepare_sources(pair)?;
         #[cfg(wireless_redox_powered_idle_trial)]
-        self.observe_early_gates(pair, "before-peer-hold")?;
+        {
+            self.observe_early_gates(pair, "before-peer-hold")?;
+            self.observe_pmac(pair, "before-peer-hold")?;
+        }
         let receipts = self.pre_off.probe_reo(pair)?;
         #[cfg(wireless_redox_powered_idle_trial)]
         {
             self.observe_early_gates(pair, "after-cache-restore")?;
+            self.observe_pmac(pair, "after-cache-restore")?;
             self.close_early_dmac(pair)?;
             self.observe_early_gates(pair, "after-stage-zero")?;
+            self.observe_pmac(pair, "after-stage-zero")?;
         }
         Ok(receipts)
     }
