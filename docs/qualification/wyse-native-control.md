@@ -2201,3 +2201,50 @@ repeat used a bounded 64 KiB buffer and non-seekable callback.
 Initial extraction failure (uv absent on Wyse) was replaced with
 a C trace parser; neither failure is treated as qualification.
 Both stock radios were restored after each trial and leases released.
+
+### BSS power-management deferred timers (2026-12-12)
+
+The live BSS dispatch at 0x022197d0/d4 identifies PM_DISABLE
+tag 27, handler e00a2796 -> e0048254. The handler cancels three
+timers embedded in the BSS record (+0x48/68/88) and nine in its
+private record (+0x94/b0/fc/118/1ec/208/224/240/2c8). The
+private pointer at BSS+0x3c is 0x02231548 + 0x340 * BSS; the
+idle SRAM capture contains the exact initialized timer callback and
+BSS argument for all four host BSS slots. e0028e58 checks the timer
+head and state marker, and e0028ddc unlinks the timer, zeroes its two
+link words and sets marker 0x01234567. Active marker is 0x89abcdef.
+The callback and argument remain installed after cancellation.
+The callback at e004b85a uses BSS timing and private state and may
+reschedule work; cancellation of its intrusive list membership
+does not by itself join a callback already dispatched.
+
+An additional leased partial-RX-pressure experiment repeated the
+four original commands, adding two independent snapshots before
+PM_DISABLE, after PM_DISABLE, after inactive BASIC and after
+STA_REMOVE. All eight qualified snapshots agreed in each pair.
+In the associated BSS 0, private+0x208 contained links
+0x0225f5c4/0x0225f2f0 and marker 0x89abcdef; immediately after
+PM_DISABLE they were zero/zero/0x01234567 and stayed so through
+both remaining commands. The other eleven timers were inactive
+throughout. The actual live timer callback remained e004b85a and
+argument 0x02231008. 10,589 trace records, 1,830 paired NAPI
+polls, no capture errors, successful stock radio restoration.
+
+Native observe_bss_power now verifies original BSS/private pointer,
+BSS and PM dispatch identity, timer-head magic, callback/argument
+identity, both links and retired marker of each of the twelve
+nodes in two recovery-bracketed passes. The inactive BSS
+prerequisite includes this alongside BSS/MLD and CNM observations.
+Captured armed and retired fixtures and idle all-slot fixture
+cover positive hardware transition, independently retained links
+and markers, identity mismatch, unavailable reads, unrelated BSS
+isolation and recovery in a later pass. Focused 2/2 PM and 10/10
+station retirement tests passed. This is a new local producer
+cleanup prerequisite, not a proof of all deferred event delivery.
+
+Evidence: /home/jan/analysis/mt7925-station-fence-20261210/
+pm-disable-publication-20261212 and retire-bss-pm-owners-20261212.
+Physical pause-1.txt SHA256
+a370c142c168797c5a77098b6d325b1a5399003846989900bbfa0e96aa6f5536;
+ring.bin SHA256
+2455f366b21ec313af90a2ab295ca75924d8512f2acfb633e17fa19d45108c6d.

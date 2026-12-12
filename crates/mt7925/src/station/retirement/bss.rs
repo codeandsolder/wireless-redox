@@ -182,3 +182,113 @@ impl Layout {
         Ok(BssObservation::Clean)
     }
 }
+
+// PM_DISABLE tag 27 calls e0048254, which cancels these embedded
+// timers through e0028e58/e0028ddc. The callback and argument remain
+// installed after cancellation; they are layout guards, not owners.
+const PM_GUARDS: [(u32, u32); 3] = [
+    (0x0221_97d0, 0x1b),
+    (0x0221_97d4, 0xe00a_2796),
+    (0x0223_0e98, 0xfedc_ba98),
+];
+const PM_PRIVATE_BASE: u32 = 0x0223_1548;
+const PM_PRIVATE_STRIDE: u32 = 0x340;
+const BSS_TIMERS: [(u32, u32); 3] = [
+    (0x48, 0xe005_23c4),
+    (0x68, 0xe004_ab86),
+    (0x88, 0xe004_a976),
+];
+const PRIVATE_TIMERS: [(u32, u32); 9] = [
+    (0x94, 0xe00a_05a6),
+    (0xb0, 0xe00a_0576),
+    (0xfc, 0xe004_bad8),
+    (0x118, 0xe004_a1f6),
+    (0x1ec, 0xe004_b9de),
+    (0x208, 0xe004_b85a),
+    (0x224, 0xe003_87be),
+    (0x240, 0xe004_ab2e),
+    (0x2c8, 0xe004_b72a),
+];
+
+fn pm_timer<E>(
+    read: &mut impl FnMut(u32) -> Result<u32, E>,
+    address: u32,
+    bss: u32,
+    callback: u32,
+) -> Result<BssObservation, E> {
+    let next = read(address)?;
+    let previous = read(address + 4)?;
+    let marker = read(address + 8)?;
+    let argument = read(address + 0x14)?;
+    let actual_callback = read(address + 0x18)?;
+    Ok(
+        if [next, previous, marker, argument, actual_callback].contains(&u32::MAX) {
+            BssObservation::Unavailable
+        } else if argument != bss || actual_callback != callback {
+            BssObservation::LayoutMismatch
+        } else if next == 0 && previous == 0 && marker == 0x0123_4567 {
+            BssObservation::Clean
+        } else {
+            BssObservation::Pending
+        },
+    )
+}
+
+impl Layout {
+    /// Observe the known BSS-local PM timer owners after PM_DISABLE.
+    ///
+    /// The caller retains the original BSS and its acknowledged disable.
+    /// Two complete recovery-bracketed observations require every known
+    /// embedded timer to be unlinked with its cancelled marker. This does
+    /// not join an already-dispatched callback or prove event visibility.
+    ///
+    /// # Errors
+    /// A physical register access failed.
+    pub fn observe_bss_power<E>(
+        self,
+        bss: u8,
+        mut read: impl FnMut(u32) -> Result<u32, E>,
+    ) -> Result<BssObservation, E> {
+        if bss >= BSS_COUNT {
+            return Ok(BssObservation::InvalidBss);
+        }
+        let base = self.bss_base + u32::from(bss) * BSS_STRIDE;
+        let private = PM_PRIVATE_BASE + u32::from(bss) * PM_PRIVATE_STRIDE;
+        for _ in 0..2 {
+            if let Some(fault) = firmware::observe_recovery(&mut read)? {
+                return Ok(recovery_fault(fault));
+            }
+            for (address, expected) in GUARDS.into_iter().chain(PM_GUARDS).chain([
+                (BSS_TABLE + u32::from(bss) * 4, base),
+                (base + 0x3c, private),
+            ]) {
+                let observed = guard(&mut read, address, expected)?;
+                if observed != BssObservation::Clean {
+                    return Ok(observed);
+                }
+            }
+            for (address, callback) in BSS_TIMERS
+                .into_iter()
+                .map(|(offset, callback)| (base + offset, callback))
+                .chain(
+                    PRIVATE_TIMERS
+                        .into_iter()
+                        .map(|(offset, callback)| (private + offset, callback)),
+                )
+            {
+                let observed = pm_timer(&mut read, address, base, callback)?;
+                if observed != BssObservation::Clean {
+                    return Ok(observed);
+                }
+            }
+            let observed = guard(&mut read, base + 0x3c, private)?;
+            if observed != BssObservation::Clean {
+                return Ok(observed);
+            }
+            if let Some(fault) = firmware::observe_recovery(&mut read)? {
+                return Ok(recovery_fault(fault));
+            }
+        }
+        Ok(BssObservation::Clean)
+    }
+}

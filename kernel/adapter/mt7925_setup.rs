@@ -597,7 +597,7 @@ impl Context {
         })?
     }
 
-    /// Confirm firmware-local BSS, MLD and known CNM scheduler cleanup.
+    /// Confirm firmware-local BSS, MLD, PM timer and CNM scheduler cleanup.
     /// None of these observations substitutes for the physical event fence.
     pub(crate) fn observe_bss_removal(
         &self,
@@ -620,11 +620,14 @@ impl Context {
                             .map_err(boot::Error::Register)
                     };
                     let local = layout.observe_bss(bss, &mut read)?;
-                    if local == BssObservation::Clean {
-                        layout.observe_cnm_scheduler(bss, &mut read)
-                    } else {
-                        Ok(local)
+                    if local != BssObservation::Clean {
+                        return Ok(local);
                     }
+                    let power = layout.observe_bss_power(bss, &mut read)?;
+                    if power != BssObservation::Clean {
+                        return Ok(power);
+                    }
+                    layout.observe_cnm_scheduler(bss, &mut read)
                 })
                 .map_err(|_| EIO)?;
             match observation {
