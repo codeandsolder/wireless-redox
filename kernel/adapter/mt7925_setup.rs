@@ -139,6 +139,12 @@ enum PowerState {
     Faulted,
 }
 
+#[derive(Clone, Copy)]
+enum HifObservation {
+    ResultSource,
+    Gate { suspended: bool },
+}
+
 struct RetirementLayouts {
     station: wireless_mt7925::station::retirement::Layout,
     hif: hif::PcieGateLayout,
@@ -348,6 +354,8 @@ impl Context {
             .as_ref()
             .ok_or(Failure::Kernel(ENODEV))?
             .hif;
+        Self::observe_hif(&self.control, layout, HifObservation::ResultSource)
+            .map_err(Failure::Kernel)?;
         if let Err(error) = engine.suspend_hif(&mut self.hif, &mut self.sleep_policy) {
             if !engine.ordinary_admitted() {
                 self.power = PowerState::Faulted;
@@ -358,7 +366,12 @@ impl Context {
         // intact. If physical qualification fails here, resume can undo
         // the HIF override on the original transport. Keep admission closed.
         self.power = PowerState::HifResumePending;
-        Self::observe_hif_gate(&self.control, layout, true).map_err(Failure::Kernel)?;
+        Self::observe_hif(
+            &self.control,
+            layout,
+            HifObservation::Gate { suspended: true },
+        )
+        .map_err(Failure::Kernel)?;
         // Once IRQ/DMA mutation starts, a partial failure is not known to
         // be reversible without independently qualifying the hardware.
         self.power = PowerState::Faulted;
@@ -432,11 +445,21 @@ impl Context {
                 .map_err(Failure::Boot)?;
             self.power = PowerState::HifResumePending;
         }
+        if self.hif.state() == hif::State::Suspended {
+            Self::observe_hif(&self.control, layout, HifObservation::ResultSource)
+                .map_err(Failure::Kernel)?;
+        }
         let result = engine.resume_hif(
             &mut self.hif,
             &mut self.sleep_policy,
             &mut self.receive_filter.lock(),
-            || Self::observe_hif_gate(&self.control, layout, false),
+            || {
+                Self::observe_hif(
+                    &self.control,
+                    layout,
+                    HifObservation::Gate { suspended: false },
+                )
+            },
         );
         match result {
             Ok(()) => {
@@ -474,10 +497,10 @@ impl Context {
     /// Check the firmware-owned PCIe HIF gate while publication is closed.
     /// The suspend flag is stored after event publication; a transient
     /// incomplete observation must not qualify the hardware transition.
-    fn observe_hif_gate(
+    fn observe_hif(
         control: &Arc<ControlPlane>,
         layout: hif::PcieGateLayout,
-        suspended: bool,
+        kind: HifObservation,
     ) -> Result {
         use wireless_mt7925::{boot::Control, mmio::Address};
         let mut time = LinuxTime;
@@ -490,10 +513,12 @@ impl Context {
                         regs.read(Address::Physical(address))
                             .map_err(boot::Error::Register)
                     };
-                    if suspended {
-                        layout.observe_suspended_idle(read)
-                    } else {
-                        layout.observe(false, read)
+                    match kind {
+                        HifObservation::ResultSource => layout.observe_result_source(read),
+                        HifObservation::Gate { suspended: true } => {
+                            layout.observe_suspended_idle(read)
+                        }
+                        HifObservation::Gate { suspended: false } => layout.observe(false, read),
                     }
                 })
                 .map_err(|_| EIO)?;
@@ -501,7 +526,9 @@ impl Context {
                 hif::GateObservation::Confirmed => return Ok(()),
                 hif::GateObservation::Pending => {}
                 hif::GateObservation::LayoutMismatch => return Err(ENODEV),
-                hif::GateObservation::Unavailable | hif::GateObservation::Recovery => return Err(EIO),
+                hif::GateObservation::Unavailable | hif::GateObservation::Recovery => {
+                    return Err(EIO);
+                }
             }
             if time.now_ms() >= deadline {
                 return Err(ETIMEDOUT);

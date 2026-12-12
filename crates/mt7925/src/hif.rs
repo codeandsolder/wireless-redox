@@ -10,6 +10,7 @@ use crate::{
     transport::{self, EventFailure, Link, Publication, SessionTransport},
 };
 
+mod result_source;
 mod traffic;
 
 /// Unsolicited host-interface result event.
