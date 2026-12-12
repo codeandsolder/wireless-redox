@@ -134,6 +134,7 @@ pub(crate) enum DiagnosticFailure {
 enum PowerState {
     Awake,
     Sleeping,
+    // HIF resume is possible over the still-running (or restored) DMA.
     HifResumePending,
     Faulted,
 }
@@ -353,10 +354,14 @@ impl Context {
             }
             return Err(Failure::Power(error));
         }
-        // Every subsequent failure retains closed submission and requires
-        // recovery; don't pretend a partial suspend is an awake device.
-        self.power = PowerState::Faulted;
+        // The HIF event is confirmed, but IRQ and DMA ownership are still
+        // intact. If physical qualification fails here, resume can undo
+        // the HIF override on the original transport. Keep admission closed.
+        self.power = PowerState::HifResumePending;
         Self::observe_hif_gate(&self.control, layout, true).map_err(Failure::Kernel)?;
+        // Once IRQ/DMA mutation starts, a partial failure is not known to
+        // be reversible without independently qualifying the hardware.
+        self.power = PowerState::Faulted;
         let pause = registered.pause_and_join();
         if !pause.succeeded() {
             return Err(Failure::Pause(pause));
@@ -381,7 +386,9 @@ impl Context {
     }
 
     /// Resume the same firmware epoch only if all retained ring configuration
-    /// survives. Missing retention requires a real recovery/new epoch.
+    /// survives. Also rolls back a confirmed HIF suspend whose physical gate
+    /// failed qualification before IRQ/DMA mutation began. Missing retention
+    /// requires a real recovery/new epoch.
     ///
     /// # Safety
     /// The caller retains the original device serialization and IRQ/ring

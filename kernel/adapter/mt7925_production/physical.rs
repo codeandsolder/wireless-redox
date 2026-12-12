@@ -383,7 +383,6 @@ impl<H: Host> Physical<H> {
         let publication = self.publication.as_mut().ok_or(ENODEV)?;
         publication.begin_pause()?;
         self.upper_paused = true;
-        publication.pause_hosts()?;
         if let Some(deadline) = &self.deadline {
             deadline.pause_join().map_err(errno)?;
         }
@@ -391,6 +390,7 @@ impl<H: Host> Physical<H> {
             scan.pause_join().map_err(errno)?;
         }
         self.host.pause_join()?;
+        publication.pause_hosts()?;
         self.rx.pause_join().map_err(errno)?;
         publication.finish_pause()
     }
@@ -408,6 +408,7 @@ impl<H: Host> Physical<H> {
         }
         let publication = self.publication.as_mut().ok_or(ENODEV)?;
         publication.resume_internal()?;
+        publication.resume_hosts()?;
         self.rx.resume().map_err(errno)?;
         self.host.resume()?;
         if let Some(scan) = &self.scan {
@@ -416,7 +417,6 @@ impl<H: Host> Physical<H> {
         if let Some(deadline) = &self.deadline {
             NativeDeadline::<H>::resume(deadline).map_err(errno)?;
         }
-        publication.resume_hosts()?;
         publication.unpause()?;
         self.upper_paused = false;
         Ok(())
