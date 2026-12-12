@@ -343,6 +343,9 @@ pub enum Phase {
     Reserved,
     /// The original frontend is published and accepting live work.
     Live,
+    /// External admission is closed, but original internal producers
+    /// can still finish while the platform joins them.
+    Quiescing(Pause),
     /// Temporarily closed to new live work; the original frontend,
     /// inventory and terminal receipts remain published and retained.
     Paused(Pause),
@@ -352,7 +355,7 @@ pub enum Phase {
 
 impl Phase {
     const fn published(self) -> bool {
-        matches!(self, Self::Live | Self::Paused(_))
+        matches!(self, Self::Live | Self::Quiescing(_) | Self::Paused(_))
     }
 }
 
@@ -665,17 +668,15 @@ where
         !self.closed
     }
 
-    /// Temporarily close new live and dispatch admission without hiding
-    /// the published inventory or invoking irreversible frontend closure.
+    /// Close new external commands and administrative admission. Keep
+    /// internal live callbacks available until their original producers join.
     ///
-    /// The caller must join its independent upper workers and physical
-    /// producers before suspending hardware. Existing terminal receipts
-    /// remain admissible. Do not pause over an accepted command, including
-    /// a global command that may change the device, or inventory transition.
+    /// The caller must retain this exact receipt and join all independent
+    /// upper workers and hardware-access producers outside serialization.
     ///
     /// # Errors
     /// Closed family, stale owner, outstanding operation or unstable inventory.
-    pub fn pause<P: ProfileSource>(
+    pub fn begin_pause<P: ProfileSource>(
         &mut self,
         registry: &Registry<'_, P>,
         id: WiphyId,
@@ -686,16 +687,10 @@ where
             .0
             .as_ref()
             .is_none_or(|device| device.phase != Phase::Live)
-            || self.flights.iter().any(|slot| {
-                slot.0.is_some_and(|ticket| {
-                    ticket.purpose == Purpose::Dispatch
-                        && (ticket.destination == Destination::Global || ticket.wiphy() == Some(id))
-                })
-            })
         {
             return Err(Error::BUSY);
         }
-        registry.check_wiphy_stable(id)?;
+        self.check_pause_stable(registry, id)?;
         let serial = self
             .serial
             .checked_add(1)
@@ -706,9 +701,51 @@ where
             serial,
             id,
         };
-        self.devices[index].0.as_mut().ok_or(Error::STALE)?.phase = Phase::Paused(pause);
+        self.devices[index].0.as_mut().ok_or(Error::STALE)?.phase = Phase::Quiescing(pause);
         self.serial = serial.get();
         Ok(pause)
+    }
+
+    fn check_pause_stable<P: ProfileSource>(
+        &self,
+        registry: &Registry<'_, P>,
+        id: WiphyId,
+    ) -> Result<()> {
+        if self.flights.iter().any(|slot| {
+            slot.0.is_some_and(|ticket| {
+                ticket.purpose == Purpose::Dispatch
+                    && (ticket.destination == Destination::Global || ticket.wiphy() == Some(id))
+            })
+        }) {
+            return Err(Error::BUSY);
+        }
+        registry.check_wiphy_stable(id)?;
+        Ok(())
+    }
+
+    /// Close the remaining live admission only after the actual platform
+    /// producer joins. Revalidate inventory: terminal administrative work
+    /// may have raced the quiescing phase.
+    ///
+    /// # Errors
+    /// Stale receipt, closed family or outstanding inventory/dispatch work.
+    pub fn finish_pause<P: ProfileSource>(
+        &mut self,
+        registry: &Registry<'_, P>,
+        pause: Pause,
+    ) -> Result<()> {
+        self.open()?;
+        let index = self.find(pause.id)?;
+        if self.devices[index]
+            .0
+            .as_ref()
+            .is_none_or(|device| device.phase != Phase::Quiescing(pause))
+        {
+            return Err(Error::STALE);
+        }
+        self.check_pause_stable(registry, pause.id)?;
+        self.devices[index].0.as_mut().ok_or(Error::STALE)?.phase = Phase::Paused(pause);
+        Ok(())
     }
 
     /// Reopen only the exact original admission closure after the platform
@@ -723,7 +760,9 @@ where
     ) -> Result<()> {
         self.open()?;
         let device = self.device_mut(pause.id)?;
-        if device.phase != Phase::Paused(pause) || !registry.wiphy_live(pause.id) {
+        if !matches!(device.phase, Phase::Quiescing(current) | Phase::Paused(current) if current == pause)
+            || !registry.wiphy_live(pause.id)
+        {
             return Err(Error::STALE);
         }
         device.phase = Phase::Live;
@@ -841,6 +880,21 @@ where
         .map_err(|(reason, ())| reason)
     }
 
+    /// Admit a new external operation that does not arrive through
+    /// netlink dispatch (e.g. administrative netdev activation).
+    ///
+    /// # Errors
+    /// Foreign or closed frontend, closed family or temporary quiescence.
+    pub fn with_admission<P: ProfileSource, T>(
+        &mut self,
+        registry: &mut Registry<'_, P>,
+        id: WiphyId,
+        operation: impl FnOnce(&mut F, &mut Registry<'_, P>) -> T,
+    ) -> Result<T> {
+        self.check_dispatch_admission(Destination::Frontend(id))?;
+        self.with_live(registry, id, operation)
+    }
+
     /// Transfer an original owner only after checking live admission.
     /// On any routing or closure rejection the exact owner is returned
     /// without invoking the operation.
@@ -864,7 +918,7 @@ where
         if matches!(device.phase, Phase::Paused(_)) {
             return Err((Error::BUSY, owner));
         }
-        if device.phase != Phase::Live || !registry.wiphy_live(id) {
+        if !matches!(device.phase, Phase::Live | Phase::Quiescing(_)) || !registry.wiphy_live(id) {
             return Err((Error::NO_DEVICE, owner));
         }
         Ok(operation(&mut device.frontend, registry, owner))
@@ -1216,13 +1270,13 @@ where
         self.reserve_dispatch(registry, destination, request)
     }
 
-    // Keep the decoded request in its caller's frame. Only this phase
-    // needs storage for the actual asynchronous native work receipt.
-    #[inline(never)]
     fn check_dispatch_admission(&mut self, destination: Destination) -> Result<()> {
         match destination {
             Destination::Frontend(id) => {
-                if matches!(self.device_mut(id)?.phase, Phase::Paused(_)) {
+                if matches!(
+                    self.device_mut(id)?.phase,
+                    Phase::Quiescing(_) | Phase::Paused(_)
+                ) {
                     return Err(Error::BUSY);
                 }
             }
@@ -1231,7 +1285,7 @@ where
                     .devices
                     .iter()
                     .filter_map(|slot| slot.0.as_ref())
-                    .any(|device| matches!(device.phase, Phase::Paused(_)))
+                    .any(|device| matches!(device.phase, Phase::Quiescing(_) | Phase::Paused(_)))
                 {
                     return Err(Error::BUSY);
                 }
@@ -1241,6 +1295,9 @@ where
         Ok(())
     }
 
+    // Keep the decoded request in its caller's frame. Only this phase
+    // needs storage for the actual asynchronous native work receipt.
+    #[inline(never)]
     fn reserve_dispatch<P: ProfileSource, B: AsRef<[u8]>>(
         &mut self,
         registry: &mut Registry<'_, P>,
@@ -1256,7 +1313,7 @@ where
         let result = match destination {
             Destination::Frontend(id) => {
                 let device = self.device_mut(id)?;
-                if matches!(device.phase, Phase::Paused(_)) {
+                if matches!(device.phase, Phase::Quiescing(_) | Phase::Paused(_)) {
                     return Err(Error::BUSY);
                 }
                 if device.phase != Phase::Live {

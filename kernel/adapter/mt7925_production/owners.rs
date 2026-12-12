@@ -188,7 +188,12 @@ impl<P: Frontend, T: Transmit> Interfaces<P, T> {
     /// Original endpoint reference remains accessible during and after
     /// unlocked unregister. It cannot authorize new host admission.
     pub(crate) fn retirement_endpoint(&self, id: InterfaceId) -> Option<Arc<Endpoint<T>>> {
-        self.table.get(id).ok()?.metadata.retirement_endpoint.clone()
+        self.table
+            .get(id)
+            .ok()?
+            .metadata
+            .retirement_endpoint
+            .clone()
     }
 
     pub(crate) fn discovery_netdev(
@@ -577,11 +582,16 @@ impl<P: Frontend, T: Transmit> Interfaces<P, T> {
         registry: &mut Registry<'_, I>,
         receipt: &mut Option<Cleanup<P, T>>,
     ) -> DResult<RetiredInterface<T>> {
-        let metadata = self.table.finish_cleanup(receipt, |_, resource| match resource {
-            Resource::Private(creation) => creation.cancel(registry),
-            Resource::Live(_) => Err(dispatch::Error::BUSY),
-        })?;
-        Ok(RetiredInterface { _metadata: metadata, _station: None })
+        let metadata = self
+            .table
+            .finish_cleanup(receipt, |_, resource| match resource {
+                Resource::Private(creation) => creation.cancel(registry),
+                Resource::Live(_) => Err(dispatch::Error::BUSY),
+            })?;
+        Ok(RetiredInterface {
+            _metadata: metadata,
+            _station: None,
+        })
     }
 
     /// The exact original child has already been released with the PCI
@@ -595,19 +605,26 @@ impl<P: Frontend, T: Transmit> Interfaces<P, T> {
     ) -> DResult<RetiredInterface<T>> {
         let id = receipt.as_ref().ok_or(dispatch::Error::INVALID)?.id();
         let mut station = None;
-        let metadata = self.table.finish_cleanup(receipt, |metadata, resource| match resource {
-            Resource::Private(creation) => creation.cancel(registry),
-            Resource::Live(child) => {
-                if !child.physically_retired() || metadata.ifindex.is_some()
-                    || !metadata.host_joined || !metadata.host_removed
-                {
-                    return Err(dispatch::Error::BUSY);
+        let metadata = self
+            .table
+            .finish_cleanup(receipt, |metadata, resource| match resource {
+                Resource::Private(creation) => creation.cancel(registry),
+                Resource::Live(child) => {
+                    if !child.physically_retired()
+                        || metadata.ifindex.is_some()
+                        || !metadata.host_joined
+                        || !metadata.host_removed
+                    {
+                        return Err(dispatch::Error::BUSY);
+                    }
+                    station = Some(data.retire_station_after_device(registry, id)?);
+                    Ok(())
                 }
-                station = Some(data.retire_station_after_device(registry, id)?);
-                Ok(())
-            }
-        })?;
-        Ok(RetiredInterface { _metadata: metadata, _station: station })
+            })?;
+        Ok(RetiredInterface {
+            _metadata: metadata,
+            _station: station,
+        })
     }
 }
 
@@ -632,7 +649,7 @@ where
 {
     fn up(&self, id: InterfaceId) -> Result {
         self.core
-            .live(id.wiphy(), |frontend, registry| {
+            .admit(id.wiphy(), |frontend, registry| {
                 (self.up)(frontend, registry, id)
             })
             .and_then(core::convert::identity)

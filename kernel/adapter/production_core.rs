@@ -104,6 +104,7 @@ enum DevicePhase {
     Reserved,
     Projected,
     Live,
+    Quiescing(native::Pause),
     Paused(native::Pause),
     PrivateClosing,
     Closing,
@@ -188,18 +189,28 @@ impl<P: ProfileSource, F: Frontend<P, genl::RequestBuffer>, G> DeviceRegistratio
     /// Reversibly close the original published registration to new work.
     /// No Port or hardware operations occur here. The physical caller must
     /// join the independently scheduled producers before suspending DMA.
-    pub(crate) fn pause(&mut self) -> dispatch::Result<()> {
+    pub(crate) fn begin_pause(&mut self) -> dispatch::Result<()> {
         if self.phase != DevicePhase::Live {
             return Err(dispatch::Error::BUSY);
         }
-        self.phase = DevicePhase::Paused(self.core.pause(self.id)?);
+        self.phase = DevicePhase::Quiescing(self.core.begin_pause(self.id)?);
+        Ok(())
+    }
+
+    /// Close the remaining live gate after original producers join.
+    pub(crate) fn finish_pause(&mut self) -> dispatch::Result<()> {
+        let DevicePhase::Quiescing(pause) = self.phase else {
+            return Err(dispatch::Error::BUSY);
+        };
+        self.core.finish_pause(pause)?;
+        self.phase = DevicePhase::Paused(pause);
         Ok(())
     }
 
     /// Reopen only this registration's retained pause, after the physical
     /// caller has completed resume (or a qualified suspend rollback).
     pub(crate) fn unpause(&mut self) -> dispatch::Result<()> {
-        let DevicePhase::Paused(pause) = self.phase else {
+        let (DevicePhase::Quiescing(pause) | DevicePhase::Paused(pause)) = self.phase else {
             return Err(dispatch::Error::BUSY);
         };
         self.core.unpause(pause)?;
@@ -212,7 +223,7 @@ impl<P: ProfileSource, F: Frontend<P, genl::RequestBuffer>, G> DeviceRegistratio
     /// subsequently publish. The caller separately joins upper producers.
     pub(crate) fn close(&mut self) -> dispatch::Result<()> {
         match self.phase {
-            DevicePhase::Live | DevicePhase::Paused(_) => {
+            DevicePhase::Live | DevicePhase::Quiescing(_) | DevicePhase::Paused(_) => {
                 self.core.close(self.id)?;
                 self.phase = DevicePhase::Closing;
             }
@@ -405,6 +416,20 @@ impl<P: ProfileSource, F, G> Core<P, F, G> {
         router.with_live(&mut inventory.registry(), id, operation)
     }
 
+    /// Admit a new external administrative operation, not a joined
+    /// internal callback. Quiescing forbids new external admission.
+    pub(crate) fn admit<T>(
+        &self,
+        id: WiphyId,
+        operation: impl FnOnce(&mut F, &mut Registry<'_, P>) -> T,
+    ) -> dispatch::Result<T> {
+        let mut state = self.state.lock();
+        let State {
+            inventory, router, ..
+        } = &mut *state;
+        router.with_admission(&mut inventory.registry(), id, operation)
+    }
+
     /// Reject new packet ownership without consuming it on failed routing.
     pub(crate) fn live_owned<O, T>(
         &self,
@@ -535,12 +560,20 @@ impl<P: ProfileSource, F, G> Core<P, F, G> {
 }
 
 impl<P: ProfileSource, F: Frontend<P, genl::RequestBuffer>, G> Core<P, F, G> {
-    fn pause(&self, id: WiphyId) -> dispatch::Result<native::Pause> {
+    fn begin_pause(&self, id: WiphyId) -> dispatch::Result<native::Pause> {
         let mut state = self.state.lock();
         let State {
             inventory, router, ..
         } = &mut *state;
-        router.pause(&inventory.registry(), id)
+        router.begin_pause(&inventory.registry(), id)
+    }
+
+    fn finish_pause(&self, pause: native::Pause) -> dispatch::Result<()> {
+        let mut state = self.state.lock();
+        let State {
+            inventory, router, ..
+        } = &mut *state;
+        router.finish_pause(&inventory.registry(), pause)
     }
 
     fn unpause(&self, pause: native::Pause) -> dispatch::Result<()> {
