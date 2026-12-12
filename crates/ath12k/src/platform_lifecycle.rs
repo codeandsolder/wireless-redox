@@ -859,7 +859,9 @@ pub trait ParkedDiagnostic: DeviceOps {
         Self: Sized;
 }
 
-/// Optional live preparatory stage of a cold-only diagnostic. Shared
+/// Optional live preparatory stage of a cold-only diagnostic.
+///
+/// Shared
 /// upper submission has closed and joined, but device command completion
 /// callbacks remain live. This stage cannot issue a quiescence proof.
 pub trait LiveDiagnostic: ParkedDiagnostic {
