@@ -179,49 +179,85 @@ impl TqmPrefetch {
     }
 }
 
-/// Firmware pre-reset stage 0: clear the DMAC control bit 0.
-///
-/// Both deployed Wave7 images clear this bit before UMAC recovery
-/// and set it again in post-reset. Its exact sub-block name is unknown.
-/// Use only on the original parked diagnostic pair, before WLAN OFF.
+/// Firmware-derived pre-reset hardware controls exercised only by a
+/// cold-only diagnostic, on the original parked pair before WLAN OFF.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct DmacPreReset(u32);
+pub enum PreResetGate {
+    /// Stage 0 clears DMAC control bit 0 (physically qualified).
+    Dmac,
+    /// Stage 1 sets PMAC0 bit 12. This is a hardware-only experiment:
+    /// the original stage-1 helper also updates firmware-local state.
+    /// The separate hardware-MLO recovery recipe sets this same bit
+    /// directly. Neither recipe is reproduced by this write alone.
+    PmacBit12,
+}
 
-impl DmacPreReset {
-    /// Original firmware-relative DMAC control register.
-    pub const REGISTER: RegisterWord = RegisterWord(0x0094_4078);
-
-    /// Construct from a fresh enabled register word, preserving every
-    /// unrelated bit. Unavailable or already-disabled words cannot
-    /// authorize a write.
+impl PreResetGate {
+    /// Firmware-relative register, not a host MMIO route.
     #[must_use]
-    pub const fn from_enabled(original: u32) -> Option<Self> {
-        if original == u32::MAX || original == 0xdead_c0de || original & 1 == 0 {
-            None
-        } else {
-            Some(Self(original & !1))
+    pub const fn register(self) -> RegisterWord {
+        match self {
+            Self::Dmac => RegisterWord(0x0094_4078),
+            Self::PmacBit12 => RegisterWord(0x00aa_12b8),
         }
     }
 
-    /// Expected complete register readback after the operation.
-    #[must_use]
-    pub const fn word(self) -> u32 {
-        self.0
+    /// Expected complete control word, preserving unrelated bits.
+    const fn held_word(self, original: u32) -> u32 {
+        match self {
+            Self::Dmac => original & !1,
+            Self::PmacBit12 => original | (1 << 12),
+        }
     }
 
-    /// Encode the exact stage-0 control write through the firmware lane.
+    /// Construct a typed operation only from an accessible word that
+    /// actually needs changing. Already-held words do not authorize writes.
+    #[must_use]
+    pub const fn prepare(self, original: u32) -> Option<PreResetWrite> {
+        let held = self.held_word(original);
+        if matches!(original, u32::MAX | 0xdead_c0de) || held == original {
+            None
+        } else {
+            Some(PreResetWrite {
+                gate: self,
+                word: held,
+            })
+        }
+    }
+}
+
+/// Exact firmware-derived write, not an arbitrary diagnostic address.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PreResetWrite {
+    gate: PreResetGate,
+    word: u32,
+}
+
+impl PreResetWrite {
+    /// Expected complete register readback.
+    #[must_use]
+    pub const fn word(self) -> u32 {
+        self.word
+    }
+
+    /// Encode the typed control write through the original firmware lane.
     ///
     /// # Errors
     /// Insufficient output storage.
     pub fn encode(self, transaction: u16, output: &mut [u8]) -> Result<usize, Error> {
-        encode_write(Self::REGISTER.offset(), self.word(), transaction, output)
+        encode_write(
+            self.gate.register().offset(),
+            self.word(),
+            transaction,
+            output,
+        )
     }
 }
 
-/// Failure to establish the original paired stage-0 readback.
+/// Failure to establish the original paired control readback.
 /// The cold-only diagnostic owner must retain the epoch on failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum DmacPairError<E> {
+pub enum PreResetPairError<E> {
     /// Firmware exchange or original owner failed.
     Access(E),
     /// Original register was inaccessible.
@@ -232,15 +268,17 @@ pub enum DmacPairError<E> {
 
 /// Original and held complete words, in physical member order.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct DmacPair {
+pub struct PreResetPair {
+    /// The firmware-derived control observed.
+    pub gate: PreResetGate,
     /// Both initial control words.
     pub original: [u32; 2],
-    /// Both words after the stage-0 gate closes.
+    /// Both words after the gate operation.
     pub held: [u32; 2],
 }
 
-impl DmacPair {
-    /// Apply stage 0 at most once to each enabled original member.
+impl PreResetPair {
+    /// Apply a gate at most once to each original member needing a change.
     ///
     /// The caller binds both closures to the same original firmware
     /// incarnations and parked producer inventory. It must not retry
@@ -249,31 +287,37 @@ impl DmacPair {
     /// # Errors
     /// Access failure, unavailable baseline, or unexpected readback
     /// of either member before or after a write.
-    pub fn close<E>(
-        mut read: impl FnMut() -> Result<[u32; 2], E>,
-        mut write: impl FnMut(usize, DmacPreReset) -> Result<(), E>,
-    ) -> Result<Self, DmacPairError<E>> {
-        let original = read().map_err(DmacPairError::Access)?;
+    pub fn hold<E>(
+        gate: PreResetGate,
+        mut read: impl FnMut(RegisterWord) -> Result<[u32; 2], E>,
+        mut write: impl FnMut(usize, PreResetWrite) -> Result<(), E>,
+    ) -> Result<Self, PreResetPairError<E>> {
+        let register = gate.register();
+        let original = read(register).map_err(PreResetPairError::Access)?;
         if original
             .iter()
             .any(|&word| matches!(word, u32::MAX | 0xdead_c0de))
         {
-            return Err(DmacPairError::Unavailable);
+            return Err(PreResetPairError::Unavailable);
         }
         let mut held = original;
         for (member, word) in original.into_iter().enumerate() {
-            if read().map_err(DmacPairError::Access)? != held {
-                return Err(DmacPairError::Changed);
+            if read(register).map_err(PreResetPairError::Access)? != held {
+                return Err(PreResetPairError::Changed);
             }
-            if let Some(gate) = DmacPreReset::from_enabled(word) {
-                write(member, gate).map_err(DmacPairError::Access)?;
-                held[member] = gate.word();
-                if read().map_err(DmacPairError::Access)? != held {
-                    return Err(DmacPairError::Changed);
+            if let Some(command) = gate.prepare(word) {
+                write(member, command).map_err(PreResetPairError::Access)?;
+                held[member] = command.word();
+                if read(register).map_err(PreResetPairError::Access)? != held {
+                    return Err(PreResetPairError::Changed);
                 }
             }
         }
-        Ok(Self { original, held })
+        Ok(Self {
+            gate,
+            original,
+            held,
+        })
     }
 }
 
@@ -501,8 +545,8 @@ pub enum Command {
     Read(RegisterWord),
     /// Change the qualified TQM prefetch admission bit.
     Tqm(TqmPrefetch),
-    /// Clear the firmware pre-reset stage-0 DMAC gate.
-    DmacPreReset(DmacPreReset),
+    /// Exercise a typed firmware-derived pre-reset hardware control.
+    PreReset(PreResetWrite),
     /// Request the qualified TQM cache diagnostic, not a drain witness.
     TqmCache(TqmCache),
     /// Change one qualified peer MLO local enable.
@@ -515,7 +559,7 @@ impl Command {
     pub const fn message(self) -> MessageId {
         match self {
             Self::Read(_) => MessageId::ATHDIAG_READ,
-            Self::Tqm(_) | Self::TqmCache(_) | Self::Mlo(_) | Self::DmacPreReset(_) => {
+            Self::Tqm(_) | Self::TqmCache(_) | Self::Mlo(_) | Self::PreReset(_) => {
                 MessageId::ATHDIAG_WRITE
             }
         }
@@ -528,7 +572,7 @@ impl Command {
         match self {
             Self::Read(word) => word.encode(transaction, output),
             Self::Tqm(command) => command.encode(transaction, output),
-            Self::DmacPreReset(command) => command.encode(transaction, output),
+            Self::PreReset(command) => command.encode(transaction, output),
             Self::TqmCache(command) => command.encode(transaction, output),
             Self::Mlo(command) => command.encode(transaction, output),
         }
