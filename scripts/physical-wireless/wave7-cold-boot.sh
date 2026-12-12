@@ -18,6 +18,8 @@ wave7-cold-boot.sh nand-cleanup CAMPAIGN WORKER LEASE STAGE_RECEIPT RESTORATION_
 wave7-cold-boot.sh prepare FIT VERIFIED_RAM_ROOT LINKED_ELF FLAT_KERNEL CONFIG RELEASE OPENWRT_REV WIRELESS_REV NEW_RECEIPT
 wave7-cold-boot.sh observe unexposed|running CAMPAIGN WORKER LEASE PINS_RECEIPT STOCK_RECEIPT START_OR_none NEW_RECEIPT
 wave7-cold-boot.sh start CAMPAIGN WORKER LEASE PINS_RECEIPT STOCK_RECEIPT UNEXPOSED_RECEIPT EXTERNAL_POWER_EVIDENCE OBSERVATION_SECONDS NEW_RECEIPT
+wave7-cold-boot.sh development-start CAMPAIGN WORKER LEASE PINS_RECEIPT STOCK_RECEIPT UNEXPOSED_RECEIPT EXTERNAL_POWER_EVIDENCE OBSERVATION_SECONDS NEW_RECEIPT DEVELOPMENT_MODULE_RECEIPT
+wave7-cold-boot.sh development-pins PINS_RECEIPT DEVELOPMENT_MODULE_RECEIPT
 wave7-cold-boot.sh diagnose CAMPAIGN WORKER LEASE PINS_RECEIPT STOCK_RECEIPT UNEXPOSED_RECEIPT OBSERVATION_SECONDS NEW_RECEIPT
 wave7-cold-boot.sh restored CAMPAIGN WORKER LEASE STOCK_RECEIPT DIAGNOSTIC_RECEIPT_OR_none EXTERNAL_POWER_EVIDENCE NEW_RECEIPT
 wave7-cold-boot.sh measurement-pins PINS_RECEIPT RUNNING_RECEIPT
@@ -297,13 +299,70 @@ diagnose() (
     printf 'diagnostic-captured\n' >"$out/status"
     printf 'COLD BOOT READ-ONLY DIAGNOSTIC: %s\n' "$out"
 )
-start_seal() (
-    cd "$1"
-    sha256sum pins.txt pins.sha256 stock.sha256 lease.txt hold.json harness-revision \
-        unexposed.sha256 power-evidence observation-seconds start.rc start.stdout start.stderr
+# Bind the disposable replacement to the retained image's actual ABI
+# admission. The module builder is the authority for Kbuild/modpost,
+# stack and closure qualification; never infer that from a .ko alone.
+manifest_input() {
+    awk -v suffix="/$2" '
+        NF==2 && substr($2,length($2)-length(suffix)+1)==suffix {n++; hash=$1}
+        END {if(n!=1) exit 1; print hash}' "$1"
+}
+development_pins() (
+    local pins=$1 admission=$2 profile module source hash note expected record name
+    read_pins "$pins" >/dev/null || die 'invalid retained image pins'
+    [[ -d $admission && ! -L $admission ]] || die 'development admission directory required'
+    for name in status module-profile.txt module-source.txt module-config.txt openwrt-revision \
+        original-module.sha256 admitted-inputs.sha256 abi-inputs.sha256 admission-receipt.sha256 \
+        module-closure.json stack.log module.sha256 module.elf modinfo.txt build.log module.note; do
+        [[ -s $admission/$name && -f $admission/$name && ! -L $admission/$name ]] || die "missing qualified input: $name"
+    done
+    [[ $(cat "$admission/status") == development-module ]] || die 'development module qualification incomplete'
+    profile=$(cat "$admission/module-profile.txt")
+    case "$profile" in
+        coldboot) module=wireless_ath12k_coldboot_native; expected=$'cold_boot=1\npowered_diagnostic=0\npowered_idle_trial=0' ;;
+        powered-reo) module=wireless_ath12k_powered_diagnostic; expected=$'cold_boot=1\npowered_diagnostic=1\npowered_idle_trial=0' ;;
+        powered-idle) module=wireless_ath12k_powered_diagnostic; expected=$'cold_boot=1\npowered_diagnostic=1\npowered_idle_trial=1' ;;
+        *) die 'unknown development profile' ;;
+    esac
+    [[ $(cat "$admission/module-config.txt") == "$expected" ]] || die 'actual development configuration differs'
+    source=$(cat "$admission/module-source.txt")
+    [[ $source =~ ^[0-9a-f]{40}$ && $(cat "$admission/openwrt-revision") == "$(field "$pins/pins.txt" openwrt_revision)" ]] ||
+        die 'development source or retained OpenWrt revision differs'
+    [[ $(manifest_input "$admission/original-module.sha256" wireless_ath12k_coldboot_native.ko) == "$(field "$pins/pins.txt" module_sha256)" &&
+       $(manifest_input "$admission/abi-inputs.sha256" .config) == "$(field "$pins/pins.txt" config_sha256)" &&
+       $(manifest_input "$admission/admitted-inputs.sha256" vmlinux-initramfs) == "$(field "$pins/pins.txt" flat_kernel_sha256)" ]] ||
+        die 'development admission does not identify retained image'
+    [[ -f $admission/$module.ko && ! -L $admission/$module.ko ]] || die 'qualified module missing'
+    receipt_sealed development_module_seal "$admission" module.sha256 || die 'development module seal differs'
+    jq -e --arg old wireless_ath12k_coldboot_native --arg new "$module" \
+        '.modules | has($new) and ($old == $new or (has($old) | not))' "$admission/module-closure.json" >/dev/null ||
+        die 'development module closure has conflicting owners'
+    hash=$(digest "$admission/$module.ko") || return 1
+    note=$(digest "$admission/module.note") || return 1
+    record=$(cd "$admission" || return 1; sha256sum status module-profile.txt module-source.txt module-config.txt openwrt-revision \
+        original-module.sha256 admitted-inputs.sha256 abi-inputs.sha256 admission-receipt.sha256 \
+        module-closure.json stack.log module.sha256 module.elf modinfo.txt build.log | sha256sum) || return 1
+    printf 'profile=%s\nmodule=%s\nsource=%s\nmodule_sha256=%s\nmodule_note_sha256=%s\nqualification_sha256=%s\n' \
+        "$profile" "$module" "$source" "$hash" "$note" "${record%% *}"
 )
-start_result() {
-    local out=$1 stock_boot=$2 id
+development_module_seal() (
+    cd "$1" || return 1
+    case "$(cat module-profile.txt)" in
+        coldboot) sha256sum wireless_ath12k_coldboot_native.ko module.note ;;
+        powered-reo|powered-idle) sha256sum wireless_ath12k_powered_diagnostic.ko module.note ;;
+        *) return 1 ;;
+    esac
+)
+start_seal() (
+    cd "$1" || return 1
+    sha256sum pins.txt pins.sha256 stock.sha256 lease.txt hold.json harness-revision \
+        unexposed.sha256 power-evidence observation-seconds start.rc start.stdout start.stderr || return 1
+    if [[ -e development-pins.txt || -L development-pins.txt ]]; then
+        sha256sum development-pins.txt
+    fi
+)
+start_terminal() {
+    local out=$1 stock_boot=$2 attempt_marker=$3 completion_marker=$4 boot_key=$5 id
     [[ -s "$out/power-evidence" && -f "$out/power-evidence" && ! -L "$out/power-evidence" ]] ||
         die 'external cold-power evidence missing'
     hash_value "$(cat "$out/unexposed.sha256")" || die 'original unexposed seal missing'
@@ -316,23 +375,48 @@ start_result() {
        $(field "$out/start.stdout" phase) == unexposed &&
        $(rg -Fxc COLD_BOOT_OBSERVATION_PASS "$out/start.stdout") == 1 &&
        $(rg -Fxc COLD_BOOT_LIVE_LOG_READY "$out/start.stdout") == 1 &&
-       $(rg -Fxc "ABOUT_TO_MODPROBE $(field "$out/pins.txt" module)" "$out/start.stdout") == 1 &&
-       $(rg -Fxc COLD_BOOT_START_PASS "$out/start.stdout") == 1 ]] ||
+       $(rg -Fxc "$attempt_marker" "$out/start.stdout") == 1 &&
+       $(rg -Fxc "$completion_marker" "$out/start.stdout") == 1 ]] ||
         die 'one-shot start evidence incomplete'
-    id=$(field "$out/start.stdout" start_boot_id)
+    id=$(field "$out/start.stdout" "$boot_key")
     boot_value "$id" && [[ $id != "$stock_boot" && $id == "$(field "$out/start.stdout" boot_id)" ]] ||
         die 'one-shot boot identity changed'
     # Counter snapshots must bracket the one actual insertion. Require
     # unique exact boot-bound completion records, not a later snapshot.
-    awk -v module="$(field "$out/pins.txt" module)" -v id="$id" '
+    awk -v attempt_marker="$attempt_marker" -v completion_marker="$completion_marker" -v id="$id" '
         $0=="COLD_BOOT_IRQ_SNAPSHOT_PASS pre-start " id {pre=NR; npre++}
         $0=="COLD_BOOT_LIVE_LOG_READY" {ready=NR}
-        $0=="ABOUT_TO_MODPROBE " module {attempt=NR}
+        $0==attempt_marker {attempt=NR}
         $0=="COLD_BOOT_IRQ_SNAPSHOT_PASS post-start " id {post=NR; npost++}
-        $0=="COLD_BOOT_START_PASS" {done=NR}
+        $0==completion_marker {done=NR}
         END {exit !(npre==1 && npost==1 && pre<ready && ready<attempt && attempt<post && post<done)}' "$out/start.stdout" ||
         die 'IRQ snapshots and live log did not bracket the one-shot insertion'
     printf '%s\n' "$id"
+}
+start_result() {
+    local out=$1 stock_boot=$2
+    [[ ! -e $out/development-pins.txt && ! -L $out/development-pins.txt ]] || die 'development receipt is not original discovery'
+    start_terminal "$out" "$stock_boot" "ABOUT_TO_MODPROBE $(field "$out/pins.txt" module)" COLD_BOOT_START_PASS start_boot_id
+}
+development_result() {
+    local out=$1 stock_boot=$2 dev="$1/development-pins.txt" profile module hash note terminal
+    [[ -f $dev && ! -L $dev ]] || die 'development pins missing'
+    profile=$(field "$dev" profile)
+    module=$(field "$dev" module)
+    hash=$(field "$dev" module_sha256)
+    note=$(field "$dev" module_note_sha256)
+    hash_value "$hash" && hash_value "$note" && hash_value "$(field "$dev" qualification_sha256)" &&
+        [[ $(field "$dev" source) =~ ^[0-9a-f]{40}$ ]] || die 'invalid replacement identity'
+    case "$profile:$module" in
+        coldboot:wireless_ath12k_coldboot_native) terminal=COLD_BOOT_DEVELOPMENT_START_PASS ;;
+        powered-reo:wireless_ath12k_powered_diagnostic|powered-idle:wireless_ath12k_powered_diagnostic) terminal=POWERED_DIAGNOSTIC_COMPLETED ;;
+        *) die 'wrong development profile or module' ;;
+    esac
+    [[ $(field "$out/start.stdout" development_profile) == "$profile" &&
+       $(field "$out/start.stdout" development_module) == "$module" &&
+       $(field "$out/start.stdout" development_module_sha256) == "$hash" &&
+       $(field "$out/start.stdout" development_loaded_note) == "$note" ]] || die 'replacement identity differs'
+    start_terminal "$out" "$stock_boot" "ABOUT_TO_INSMOD /tmp/wave7-development/$hash.ko" "$terminal" development_boot
 }
 verify_started() {
     local pins=$1 stock=$2 hold=$3 previous=$4
@@ -343,9 +427,11 @@ verify_started() {
     start_result "$previous" "$(field "$stock/stock.txt" boot_id)"
 }
 start() (
-    [[ $# == 9 ]] || usage
+    [[ $# == 9 || $# == 10 ]] || usage
     local campaign=$1 worker=$2 lease=$3 pins=$4 stock=$5 previous=$6 evidence=$7 seconds=$8 out=$9
     local release module knote modhash mnote confighash payload pin_values hold stock_boot prior rc=0
+    local development=${10:-} dev_pins result=start_result status=started-diagnostic
+    local -a command
     observation_budget "$seconds"
     lease_check "$worker" "$lease"
     hold=$(hold_check "$lease") || die 'persistent recovery hold missing'
@@ -356,6 +442,9 @@ start() (
     boot_value "$stock_boot" || die 'invalid original stock boot'
     prior=$(verify_unexposed "$pins" "$stock" "$hold" "$previous") || die 'invalid pre-exposure observation'
     [[ -f $evidence && ! -L $evidence && -s $evidence ]] || die 'external cold-power evidence file required'
+    if [[ -n $development ]]; then
+        dev_pins=$(development_pins "$pins" "$development") || die 'invalid development module admission'
+    fi
     mkdir -- "$out"
     printf 'incomplete\n' >"$out/status"
     cp "$pins/pins.txt" "$pins/pins.sha256" "$out/"
@@ -367,23 +456,31 @@ start() (
     digest "$previous/observation.sha256" >"$out/unexposed.sha256"
     git -C "$here" rev-parse HEAD >"$out/harness-revision"
     printf '%s\n' "$seconds" >"$out/observation-seconds"
-    safe_args coldboot-start "$stock_boot" "$prior" "$release" "$knote" "$module" "$modhash" "$mnote" "$confighash" "$payload"
+    command=(coldboot-start "$stock_boot" "$prior" "$release" "$knote" "$module" "$modhash" "$mnote" "$confighash" "$payload")
+    if [[ -n $development ]]; then
+        printf '%s\n' "$dev_pins" >"$out/development-pins.txt"
+        command[0]=coldboot-development-start
+        command+=("$(field "$out/development-pins.txt" profile)" "$(field "$out/development-pins.txt" module_sha256)" "$(field "$out/development-pins.txt" module_note_sha256)")
+        result=development_result
+        status='started-development-diagnostic'
+    fi
+    safe_args "${command[@]}"
     "$campaign" hardware-run "$worker" "$lease" timeout --foreground --kill-after=5s "${seconds}s" \
         ssh -o BatchMode=yes -o ConnectTimeout=5 wave7-openwrt \
-        "sh -s -- coldboot-start $stock_boot $prior $release $knote $module $modhash $mnote $confighash $payload" \
+        "sh -s -- ${command[*]}" \
         <"$remote" >"$out/start.stdout" 2>"$out/start.stderr" || rc=$?
     printf '%s\n' "$rc" >"$out/start.rc"
     start_seal "$out" >"$out/start.sha256"
     lease_check "$worker" "$lease"
     [[ $(hold_check "$lease") == "$hold" ]] || die 'recovery hold changed'
-    if [[ $(start_result "$out" "$stock_boot") != "$prior" ]]; then
+    if [[ $("$result" "$out" "$stock_boot") != "$prior" ]]; then
         # Independently capture a same-boot failure, even after SSH timed
         # out. This is diagnostic evidence, not proof of retirement.
         "$here/wave7-cold-boot.sh" diagnose "$campaign" "$worker" "$lease" "$pins" "$stock" "$previous" "$seconds" "$out/diagnostic" ||
             printf 'Read-only diagnostic incomplete; original hold retained\n' >&2
         die 'one-shot start incomplete; retain hold until cold restoration'
     fi
-    printf 'started-diagnostic\n' >"$out/status"
+    printf '%s\n' "$status" >"$out/status"
     printf 'COLD BOOT ONE-SHOT START: %s\n' "$out"
 )
 observe() (
@@ -1387,6 +1484,75 @@ FIXTURE
     receipt_sealed diagnostic_seal "$tmp/timeout-start/diagnostic" diagnostic.sha256
     reject verify_started "$tmp/pins" "$tmp/stock" "$fixture_hold" "$tmp/timeout-start"
 
+    local admission="$tmp/development" dev_module=wireless_ath12k_powered_diagnostic dev_hash dev_note stock_boot
+    mkdir "$admission"
+    printf 'development-module\n' >"$admission/status"
+    printf 'powered-idle\n' >"$admission/module-profile.txt"
+    printf 'cold_boot=1\npowered_diagnostic=1\npowered_idle_trial=1\n' >"$admission/module-config.txt"
+    printf '3333333333333333333333333333333333333333\n' >"$admission/module-source.txt"
+    field "$tmp/pins/pins.txt" openwrt_revision >"$admission/openwrt-revision"
+    printf '%s  /original/wireless_ath12k_coldboot_native.ko\n' "$(field "$tmp/pins/pins.txt" module_sha256)" >"$admission/original-module.sha256"
+    printf '%s  /original/.config\n' "$(field "$tmp/pins/pins.txt" config_sha256)" >"$admission/abi-inputs.sha256"
+    printf '%s  /original/vmlinux-initramfs\n' "$(field "$tmp/pins/pins.txt" flat_kernel_sha256)" >"$admission/admitted-inputs.sha256"
+    printf '{"modules":{"wireless_ath12k_powered_diagnostic":{}}}\n' >"$admission/module-closure.json"
+    for x in admission-receipt.sha256 stack.log module.elf modinfo.txt build.log module.note "$dev_module.ko"; do
+        printf 'fixture %s\n' "$x" >"$admission/$x"
+    done
+    development_module_seal "$admission" >"$admission/module.sha256"
+    development_pins "$tmp/pins" "$admission" >"$tmp/dev-pins"
+    dev_hash=$(field "$tmp/dev-pins" module_sha256)
+    dev_note=$(field "$tmp/dev-pins" module_note_sha256)
+    stock_boot=$(field "$tmp/stock/stock.txt" boot_id)
+    for x in original-module.sha256 abi-inputs.sha256 admitted-inputs.sha256 module-config.txt module-source.txt openwrt-revision module-closure.json status "$dev_module.ko" module.note; do
+        cp "$admission/$x" "$tmp/dev-good"
+        printf 'altered\n' >"$admission/$x"
+        reject development_pins "$tmp/pins" "$admission"
+        cp "$tmp/dev-good" "$admission/$x"
+    done
+    printf '{"modules":{"wireless_ath12k_powered_diagnostic":{},"wireless_ath12k_coldboot_native":{}}}\n' >"$admission/module-closure.json"
+    reject development_pins "$tmp/pins" "$admission"
+    printf '{"modules":{"wireless_ath12k_powered_diagnostic":{}}}\n' >"$admission/module-closure.json"
+    cp "$tmp/unexposed-receipt/observation.txt" "$tmp/dev-output"
+    printf 'development_profile=powered-idle\ndevelopment_module=%s\ndevelopment_module_sha256=%s\nCOLD_BOOT_IRQ_SNAPSHOT_PASS pre-start %s\nCOLD_BOOT_LIVE_LOG_READY\nABOUT_TO_INSMOD /tmp/wave7-development/%s.ko\nCOLD_BOOT_IRQ_SNAPSHOT_PASS post-start %s\ndevelopment_loaded_note=%s\ndevelopment_boot=%s\nPOWERED_DIAGNOSTIC_COMPLETED\n' \
+        "$dev_module" "$dev_hash" "$fixture_boot" "$dev_hash" "$fixture_boot" "$dev_note" "$fixture_boot" >>"$tmp/dev-output"
+    cat >"$tmp/dev-campaign" <<'FIXTURE'
+#!/bin/sh
+[ "$1" = hardware-run ] && [ "$4" = timeout ] || exit 99
+cat >/dev/null
+case "$*" in *coldboot-development-start*powered-idle*) cat "${0%/*}/dev-output" ;; *) exit 99 ;; esac
+FIXTURE
+    chmod +x "$tmp/dev-campaign"
+    start "$tmp/dev-campaign" fixture "$lease" "$tmp/pins" "$tmp/stock" "$tmp/unexposed-receipt" "$tmp/witness" 30 "$tmp/dev-start" "$admission"
+    [[ $(cat "$tmp/dev-start/status") == started-development-diagnostic &&
+       $(development_result "$tmp/dev-start" "$stock_boot") == "$fixture_boot" ]] || die 'development result not admitted'
+    receipt_sealed start_seal "$tmp/dev-start" start.sha256
+    reject start_result "$tmp/dev-start" "$stock_boot"
+    mv "$tmp/dev-start/start.stderr" "$tmp/dev-stderr"
+    reject receipt_sealed start_seal "$tmp/dev-start" start.sha256
+    mv "$tmp/dev-stderr" "$tmp/dev-start/start.stderr"
+    printf 'changed\n' >>"$tmp/dev-start/development-pins.txt"
+    reject receipt_sealed start_seal "$tmp/dev-start" start.sha256
+    cp "$tmp/dev-pins" "$tmp/dev-start/development-pins.txt"
+    for x in development_loaded_note development_boot development_module_sha256; do
+        sed "s/^$x=.*/$x=wrong/" "$tmp/dev-output" >"$tmp/dev-start/start.stdout"
+        reject development_result "$tmp/dev-start" "$stock_boot"
+    done
+    sed 's/^POWERED_DIAGNOSTIC_COMPLETED$/COLD_BOOT_START_PASS/' "$tmp/dev-output" >"$tmp/dev-start/start.stdout"
+    reject development_result "$tmp/dev-start" "$stock_boot"
+    sed '/^ABOUT_TO_INSMOD /p' "$tmp/dev-output" >"$tmp/dev-start/start.stdout"
+    reject development_result "$tmp/dev-start" "$stock_boot"
+    printf 'Wave7 powered diagnostic retained\n' >"$tmp/powered-log"
+    local state=0
+    bash "$remote" coldboot-powered-state-test "$tmp/powered-log" || state=$?
+    [[ $state == 2 ]] || die 'generic retention accepted as completion'
+    printf 'Wave7 powered diagnostic completed; epoch retained\n' >"$tmp/powered-log"
+    # Large logs must not make grep -q terminate its producer under pipefail.
+    awk 'BEGIN { for (i=0;i<10000;i++) print "unrelated kernel record" }' >>"$tmp/powered-log"
+    bash "$remote" coldboot-powered-state-test "$tmp/powered-log"
+    printf 'Wave7 powered diagnostic failed: fixture\n' >>"$tmp/powered-log"
+    reject bash "$remote" coldboot-powered-state-test "$tmp/powered-log"
+    printf '%s\n' 'WAVE7 DEVELOPMENT ADMISSION/ONE-SHOT FIXTURE PASS'
+
     cp -a "$tmp/failed-start" "$tmp/start-fixture"
     cp "$tmp/unexposed-receipt/observation.txt" "$tmp/start-fixture/start.stdout"
     printf 'COLD_BOOT_IRQ_SNAPSHOT_PASS pre-start %s\nCOLD_BOOT_LIVE_LOG_READY\nABOUT_TO_MODPROBE wireless_ath12k_coldboot_native\nCOLD_BOOT_IRQ_SNAPSHOT_PASS post-start %s\nstart_boot_id=%s\nCOLD_BOOT_START_PASS\n' "$fixture_boot" "$fixture_boot" "$fixture_boot" >>"$tmp/start-fixture/start.stdout"
@@ -1754,7 +1920,9 @@ case "${1:-}" in
     nand-arm-verify) shift; nand_arm_verify "$@" ;;
     nand-cleanup) shift; nand_cleanup "$@" ;;
     observe) shift; observe "$@" ;;
-    start) shift; start "$@" ;;
+    start) [[ $# == 10 ]] || usage; shift; start "$@" ;;
+    development-start) [[ $# == 11 ]] || usage; shift; start "$@" ;;
+    development-pins) [[ $# == 3 ]] || usage; shift; development_pins "$@" ;;
     diagnose) shift; diagnose "$@" ;;
     hold-check)
         [[ $# == 2 ]] || usage

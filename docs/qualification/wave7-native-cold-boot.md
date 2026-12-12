@@ -859,3 +859,39 @@ NAND, zero bad blocks and uncorrectable ECC, five corrected bits.
 Original SSH trust was restored and the hold and lease cleared.
 Use separate adequately bounded stage/arm/cleanup calls, rather than a
 combined transport budget that can expire during full readback.
+
+### Retained-ABI development modules
+
+Use the already admitted diagnostic RAM FIT to test an exact successor
+module without rebuilding or mutating the image. The development-module
+qualification script must produce `development-module` status after exact
+Kbuild/modpost, the 2048-byte stack gate, module closure and original ABI
+input verification. `development-pins PINS ADMISSION` additionally joins
+that receipt to the retained FIT's original module, kernel config, flat
+kernel and OpenWrt revision; it emits the replacement hash, linked note,
+source revision, actual profile and qualification digest.
+
+The operator-supervised development start reuses the original cold-boot
+transaction and full unexposed observation. Under the existing #404 hold
+and lease, transfer only the admitted replacement into RAM at
+`/tmp/wave7-development/<module_sha256>.ko`, using a regular file and
+non-symlink directory. Do not change `/lib/modules`, the FIT, or the
+original module. The remote program independently rechecks the original
+payload and replacement bytes immediately before one insertion. Use:
+
+```sh
+scripts/physical-wireless/wave7-cold-boot.sh development-pins "$PINS" "$MODULE_ADMISSION"
+scripts/physical-wireless/wave7-cold-boot.sh development-start \
+    "$CAMPAIGN" "$WORKER" "$LEASE" "$PINS" "$STOCK" "$UNEXPOSED" \
+    "$POWER_WITNESS" "$OBSERVATION_SECONDS" "$OUT" "$MODULE_ADMISSION"
+```
+
+The sealed receipt binds both artifact identities, one-shot attempt,
+IRQ snapshots, live log and the actual loaded replacement build ID.
+Powered profiles must report the explicit completed-experiment marker;
+generic epoch retention or silence is not completion. An explicit
+failure takes precedence. Even a completed powered experiment is not
+physical producer exclusion, DMA retirement, or baseline native radio
+discovery. The distinct `started-development-diagnostic` receipt cannot
+substitute for the original discovery/traffic chain. The persistent
+recovery hold remains until verified cold stock restoration.
