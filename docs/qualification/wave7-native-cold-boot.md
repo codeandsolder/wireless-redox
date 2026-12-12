@@ -2302,3 +2302,42 @@ Previous powered boot 7ee073fc-7211-4575-ab0b-f1f1b7b83578.
 Receipt admissions/wave7-dormant-doorbell-physical-trial-20261212/
 armed.sha256; worker wr-peer-fetch-20261212, lease.Q0o16nCW.
 Await operator full cold power transition. No FIT rewrite.
+
+#### Dormant route correction physical result
+
+Boot 6fef2779-f7d8-4fb6-944d-9e4d94630b5c, exact kernel
+note and three offline remoteprocs at entry, bootcmd bootipq
+and bootfail 0. Source 688173b1, module/note matched the
+armed manifest. Standard campaign harness launched normally.
+Both radios reached runtime and all twenty peer operations
+passed again. Cache restoration and both early gate writes
+completed. The dormant route comparison did not reject.
+
+DMAC held 0x20 on both. PMAC gate receipt at uptime
+110.342706 held 0x1c00 on both; individual reads at
+110.359749 (PD1) and 110.450255 (PD2) agreed. At
+111.240161 the WSIB baseline revalidation observed PD1
+PMAC 0xc00 rather than 0x1c00. Host peer hold had passed;
+no WSIB write was issued. start.rc=1; no OFF/aggregate
+trial. Actual loss of bit12, not an endpoint equality error.
+Terminal retains all three powered remoteprocs, original
+module and wired management. Receipt
+admissions/wave7-dormant-doorbell-physical-trial-20261212/
+terminal.sha256 and armed.sha256 verified. Temporary lease
+released, persistent issue 404 hold retained.
+
+Exact firmware stage1 setter b006dcc0/d00746bc updates
+both [context+0xa8]+0x16c shadow and PMAC bit12. Post-reset
+b014d774/d01684e8 calls that setter with zero.
+Separate HWMLO reset restore b0077234/d007e3a4 clears
+bit12 directly, and immediately afterward invokes registered
+ring doorbell restoration b0077244/d007e3c4. That is the
+same recovery family that initializes default doorbells
+on dormant rings, observed in the previous physical test.
+Thus asynchronous firmware recovery is a concrete candidate
+for both observations, not proven executed in this boot.
+Trace the real recovery trigger and owner-side synchronization
+before choosing further register changes. Do not mask the
+lost bit or treat faster repeated writes as sustained closure.
+No new trial armed; keep router powered pending a substantive
+fix.
