@@ -464,7 +464,7 @@ mod hif {
     }
 
     #[test]
-    fn physical_gate_requires_pse_both_mac_gates_and_firmware_flag() -> Result<(), String> {
+    fn physical_gate_requires_both_mac_owners_and_firmware_flag() -> Result<(), String> {
         use wireless_mt7925::{
             board_policy::Digests,
             hif::{GateObservation, PcieGateLayout},
@@ -474,15 +474,18 @@ mod hif {
         unrelated.ram[0] ^= 1;
         assert!(PcieGateLayout::qualify(unrelated).is_none());
         // Actual suspended/after words in all five ARB readback cycles.
-        for (gate, flag, arb, reset, expected) in [
-            (0x1b00, 0x10000, 0xf000_7700, 0, true),
-            (0, 0, 0xf000_7400, 1, false),
+        for (reasons, effective, flag, arb, reset, expected) in [
+            (0, 0, 0x10000, 0xf000_7700, 0, true),
+            (0x101, 0x0101_0101, 0, 0xf000_7400, 1, false),
         ] {
             let sample = |addr| -> Result<u32, u32> {
                 match addr {
                     0x0221_bf74 => Ok(7),
                     0x0221_bf78 => Ok(0xe003_08c4),
-                    0x820c_80b4 => Ok(gate),
+                    0x0221_8aa8 => Ok(0xe007_a81e),
+                    0x0221_8aac => Ok(0xe007_a8ee),
+                    0x0225_fef4 => Ok(reasons),
+                    0x0225_ff00 => Ok(effective),
                     0x0223_01a4 => Ok(flag),
                     0x820e_3000 | 0x820f_3000 => Ok(arb),
                     0x820e_3014 | 0x820f_3014 => Ok(reset),
@@ -498,14 +501,57 @@ mod hif {
                 Ok(GateObservation::Pending)
             );
             check_gate_access(layout, expected, sample);
-            for bit in [8, 9, 11, 12] {
+            for (address, count) in [(0x0225_fef4, 2), (0x0225_ff00, 4)] {
+                for byte in 0..count {
+                    for changed_sample in [1, 2] {
+                        let mut seen = 0;
+                        assert_eq!(
+                            layout.observe(expected, |addr| {
+                                let value = sample(addr)?;
+                                if addr == address {
+                                    seen += 1;
+                                    if seen == changed_sample {
+                                        return Ok(value ^ (1 << (byte * 8)));
+                                    }
+                                }
+                                Ok(value)
+                            }),
+                            Ok(GateObservation::Pending)
+                        );
+                    }
+                    assert_eq!(
+                        layout.observe(expected, |addr| {
+                            let value = sample(addr)?;
+                            Ok(if addr == address {
+                                value | (2 << (byte * 8))
+                            } else {
+                                value
+                            })
+                        }),
+                        Ok(GateObservation::LayoutMismatch)
+                    );
+                }
+            }
+            // The high two bytes are separate inhibit reasons, not HIF.
+            assert_eq!(
+                layout.observe(expected, |addr| {
+                    let value = sample(addr)?;
+                    Ok(if addr == 0x0225_fef4 {
+                        value | 0x0101_0000
+                    } else {
+                        value
+                    })
+                }),
+                Ok(GateObservation::Confirmed)
+            );
+            for address in [0x0221_8aa8, 0x0221_8aac] {
                 assert_eq!(
-                    layout.observe(expected, |addr| if addr == 0x820c_80b4 {
-                        Ok(gate ^ (1 << bit))
+                    layout.observe(expected, |addr| if addr == address {
+                        Ok(0)
                     } else {
                         sample(addr)
                     }),
-                    Ok(GateObservation::Pending)
+                    Ok(GateObservation::LayoutMismatch)
                 );
             }
             assert_eq!(
@@ -562,30 +608,62 @@ mod hif {
             hif::{GateObservation, PcieGateLayout},
         };
         let layout = PcieGateLayout::qualify(Digests::WYSE).ok_or("qualified image")?;
-        // Exact immediate and held observations from the 2026-12-11
-        // stock-driver post-removal experiments. The firmware flag and
-        // successful suspend response alone cannot certify PSE/ARB.
-        for (pse, arb0, arb1, expected) in [
-            (0x1b00, 0xf000_7700, 0xf000_7700, GateObservation::Confirmed),
-            (0, 0, 0, GateObservation::Pending),
-            (0, 0, 0xf000_7700, GateObservation::Pending),
-            (0, 0xf000_7700, 0xf000_7700, GateObservation::Pending),
-        ] {
-            let sample = |addr| -> Result<u32, u32> {
-                match addr {
-                    0x0221_bf74 => Ok(7),
-                    0x0221_bf78 => Ok(0xe003_08c4),
-                    0x820e_3014 | 0x820f_3014 => Ok(0),
-                    0x820c_80b4 => Ok(pse),
-                    0x820e_3000 => Ok(arb0),
-                    0x820f_3000 => Ok(arb1),
-                    0x0223_01a4 => Ok(0x10000),
-                    _ => crate::recovery_guard::read(addr).ok_or(addr),
-                }
+        let mut counts = [[0; 2]; 2];
+        for line in include_str!("fixtures/hif-arb-owner-wyse.txt").lines() {
+            if line.starts_with('#') {
+                continue;
+            }
+            let mut fields = line.split_whitespace();
+            let policy = match fields.next() {
+                Some("deep") => 0,
+                Some("full") => 1,
+                _ => return Err(format!("invalid policy: {line}")),
             };
-            assert_eq!(layout.observe(true, sample), Ok(expected));
-            assert_eq!(layout.observe(false, sample), Ok(GateObservation::Pending));
+            let suspended = match fields.next() {
+                Some("held") => true,
+                Some("resumed") => false,
+                _ => return Err(format!("invalid phase: {line}")),
+            };
+            let expected = match fields.next() {
+                Some("confirmed") => GateObservation::Confirmed,
+                Some("pending") => GateObservation::Pending,
+                _ => return Err(format!("invalid result: {line}")),
+            };
+            let mut words = [0; 10];
+            for word in &mut words {
+                *word = u32::from_str_radix(fields.next().ok_or("missing register")?, 16)
+                    .map_err(|error| error.to_string())?;
+            }
+            assert!(fields.next().is_none());
+            let sample = |addr| -> Result<u32, u32> {
+                let index = match addr {
+                    0x0221_bf74 => return Ok(7),
+                    0x0221_bf78 => return Ok(0xe003_08c4),
+                    0x0221_8aa8 => 0,
+                    0x0221_8aac => 1,
+                    0x0225_fef4 => 2,
+                    0x0225_ff00 => 3,
+                    0x820e_3000 => 4,
+                    0x820e_3014 => 5,
+                    0x820f_3000 => 6,
+                    0x820f_3014 => 7,
+                    0x0223_01a4 => 8,
+                    // Retain the measured queue-empty mask as evidence.
+                    // It must not be mistaken for MAC gate ownership.
+                    0x820c_80b4 => 9,
+                    _ => return crate::recovery_guard::read(addr).ok_or(addr),
+                };
+                Ok(words[index])
+            };
+            assert_eq!(layout.observe(suspended, sample), Ok(expected), "{line}");
+            assert_eq!(
+                layout.observe(!suspended, sample),
+                Ok(GateObservation::Pending),
+                "{line}"
+            );
+            counts[policy][usize::from(suspended)] += 1;
         }
+        assert_eq!(counts, [[1, 40], [1, 40]]);
         Ok(())
     }
 
@@ -602,7 +680,10 @@ mod hif {
             0x0221_bfc0,
             0x0223_009c,
             0x0223_00c8,
-            0x820c_80b4,
+            0x0221_8aa8,
+            0x0221_8aac,
+            0x0225_fef4,
+            0x0225_ff00,
             0x0223_01a4,
             0x820e_3000,
             0x820f_3000,

@@ -165,7 +165,7 @@ impl Basic {
 ///
 /// This is a hardware-state observation, not a receive publication fence.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct PcieGateLayout(&'static [u32; 12]);
+pub struct PcieGateLayout(&'static [u32; GATE_REGISTERS.len()]);
 
 /// Observed hardware and firmware HIF transition state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -183,17 +183,22 @@ pub enum GateObservation {
 }
 
 const HIF_HANDLER: [u32; 2] = [7, 0xe003_08c4];
-const PSE_GATE: u32 = 0x1b00;
+// Live ARB operation table entries for the per-band HIF allow/inhibit
+// handlers. Their effective enable bytes are derived from all reasons.
+const ARB_HANDLERS: [u32; 2] = [0xe007_a81e, 0xe007_a8ee];
 const ARB_DISABLE: u32 = (1 << 8) | (1 << 9);
 const ARB_RESET_REQUEST: u32 = 1 << 2;
-const GATE_REGISTERS: [u32; 12] = [
+const GATE_REGISTERS: [u32; 15] = [
     0x0221_bf74,
     0x0221_bf78,
     firmware::RECOVERY_REGISTERS[0],
     firmware::RECOVERY_REGISTERS[1],
     firmware::RECOVERY_REGISTERS[2],
     firmware::RECOVERY_REGISTERS[3],
-    0x820c_80b4,
+    0x0221_8aa8,
+    0x0221_8aac,
+    0x0225_fef4,
+    0x0225_ff00,
     0x820e_3000,
     0x820e_3014,
     0x820f_3000,
@@ -237,7 +242,10 @@ impl GateSample {
             ser_handler,
             ser_state,
             ser_progress,
-            pse,
+            arb_allow,
+            arb_inhibit,
+            reasons,
+            effective,
             arb0,
             reset0,
             arb1,
@@ -257,9 +265,20 @@ impl GateSample {
         ]) {
             return fault;
         }
-        let expected_pse = if suspended { PSE_GATE } else { 0 };
+        let [reason0, reason1, ..] = reasons.to_le_bytes();
+        let effective = effective.to_le_bytes();
+        if [arb_allow, arb_inhibit] != ARB_HANDLERS
+            || [reason0, reason1]
+                .into_iter()
+                .chain(effective)
+                .any(|byte| byte > 1)
+        {
+            return GateObservation::LayoutMismatch;
+        }
+        let allowed = u8::from(!suspended);
         let expected_arb = if suspended { ARB_DISABLE } else { 0 };
-        if pse & PSE_GATE != expected_pse
+        if [reason0, reason1] != [allowed; 2]
+            || effective != [allowed; 4]
             || flag.to_le_bytes()[2] != u8::from(suspended)
             // Zero ARB base reads were observed before firmware woke the
             // MACs. They must not be interpreted as a resumed gate.
@@ -279,13 +298,14 @@ impl PcieGateLayout {
         (digests == Digests::WYSE).then_some(Self(&GATE_REGISTERS))
     }
 
-    /// Check the live HIF handler, PSE gate and both MAC arbitration
-    /// gates on either side of the firmware HIF flag. The `PCIe` handler
-    /// gates PSE bits 8, 9, 11 and 12 and per-band ARB bits 8/9.
-    /// The original firmware must not be in system-error recovery. The
-    /// flag at 0x022301a6 changes after result publication.
-    /// The ARB reset request bit must be clear. A zero ARB base
-    /// read may mean an inaccessible MAC, not successful resume.
+    /// Check the live HIF and ARB handlers, both per-band HIF permission
+    /// bytes, the four derived TX/RX permission bytes, and both physical
+    /// MAC arbitration gates. The firmware HIF flag at 0x022301a6 changes
+    /// after result publication. The original firmware must not be in
+    /// system-error recovery and the ARB reset request must be clear.
+    /// A zero ARB base read is not proof of either transition.
+    /// The PSE queue-empty mask is transient, not gate ownership;
+    /// actual queue occupancy is checked separately for transport drain.
     /// The caller retains exclusive HIF command ownership.
     ///
     /// This observes a hardware transition, not exclusion of all old

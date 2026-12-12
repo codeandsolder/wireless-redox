@@ -2455,3 +2455,51 @@ Raw evidence (Asus, under /home/jan/analysis/mt7925-station-fence-20261210):
   78d062c4aae9f4fad79cc0d963fc796d84c2bb044609a0ed344a89eac239d9ea
 - mcu-wfdma-20261212/pause-1.txt:
   6a67bc99d774febfb81859f107779ca43cde8b2a18e9c7b70d46ae0dc18d1266
+
+### HIF ARB ownership versus transient PSE mask (2026-12-12)
+
+The same retired association was suspended/resumed twice, first with
+deep sleep permitted and then with full power. The capture contains
+9,595 RX records, 1,103 paired NAPI polls and no capture errors.
+The two suspend commands completed in 7.460 and 9.462 ms; the
+resume commands in 5.378 and 2.914 ms, respectively.
+
+The live ARB operation table at 0x02218aa8/0x02218aac contains
+0xe007a81e/0xe007a8ee. The HIF handler e00307a6 invokes these
+per-band handlers through e007a7aa: operation 1 clears the HIF
+permission byte at 0x0225fef4 + band on suspension; operation 0
+sets it on resume. e007a828 derives effective TX and RX permissions
+at offsets 0xc + band and 0xe + band of the same block from all
+inhibit reasons; e007a724 writes the inverse permission into
+physical ARB bits 8 and 9. These two permission bytes and four
+derived bytes were zero in all 80 held samples and one in both
+resumed samples. The op-table entries were unchanged. The HIF
+flag independently tracked the command state.
+
+The vendor register at 0x820c80b4 is QUEUE_EMPTY_MASK, not the
+ownership of a closed producer. The full-power trial had zero
+mask throughout all 40 held samples, while both physical ARB
+registers read f0007700 and the permissions stayed disabled.
+The deep-sleep trial read mask 1b00 only twice, neither with both
+physical ARB registers accessible. The previous conjunction
+of mask 1b00 and both readable closed ARBs would accept none of
+these 80 samples.
+
+The corrected transition predicate checks the actual firmware
+permission ownership, both readable physical ARB gates, the HIF
+flag, handler identity, and SER state in both directions. Zero
+ARB readback still means pending; it is not interpreted as
+proof of a sleeping closed gate. The PSE queue/page drain remains
+a separate required suspend predicate. The 82-sample replay
+contains 47 confirmed holds, 33 pending deep-sleep observations,
+and two confirmed resumes. These observations do not establish
+a per-WCID publication fence, and the complete native suspend
+sequence still requires live qualification.
+
+Raw evidence (Asus, same analysis directory as above):
+- retire-hif-arb-owner-20261212/ring.bin:
+  d66f7ad6600b43350c5f7f57cc797e6a3312c9c6256daa21b0351277d501b7d6
+- retire-hif-arb-owner-20261212/pause-1.txt:
+  5b8aa74b9e19e6a6c1b03de7c74aa1aff32ab6d3a2ced4f25931620ee62a71e8
+- hif-publication-20261212/arb-owner-decoded.txt and flush-decoded.txt
+  (PP16-aware firmware disassembly).
