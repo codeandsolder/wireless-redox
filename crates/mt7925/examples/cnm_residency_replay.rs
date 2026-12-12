@@ -93,8 +93,21 @@ struct ScanTail {
     next_tag: u16,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct DriverScan {
+    time: u64,
+    cpu: u16,
+}
+
 #[derive(Default, Debug)]
 struct Trial {
+    // These laboratory tracepoints omit a device identifier from the raw
+    // MCU records and scan TLVs. Require one corroborated trace PHY label
+    // per capture; it is not a physical device or lifetime identity.
+    phy: Option<Box<str>>,
+    driver_scans: BTreeMap<Box<str>, DriverScan>,
+    scan_request_migrations: usize,
+    max_driver_request_us: u64,
     pending_absence: BTreeMap<Context, Header>,
     pending_scan: Option<Header>,
     pending_scan_tlv: Option<(u64, Context)>,
@@ -106,8 +119,66 @@ struct Trial {
 }
 
 impl Trial {
+    fn observe_phy(&mut self, phy: &str) -> Result<(), String> {
+        if phy.is_empty() || self.phy.as_deref().is_some_and(|prior| prior != phy) {
+            return Err("mixed or missing trace PHY labels".into());
+        }
+        if self.phy.is_none() {
+            self.phy = Some(phy.into());
+        }
+        Ok(())
+    }
+
+    fn driver_scan(&mut self, event: TraceEvent<'_>, input: &str) -> Result<(), String> {
+        self.observe_phy(
+            input
+                .split_whitespace()
+                .next()
+                .ok_or("missing driver PHY")?,
+        )?;
+        if self
+            .driver_scans
+            .insert(
+                event.actor.into(),
+                DriverScan {
+                    time: event.time,
+                    cpu: event.cpu,
+                },
+            )
+            .is_some()
+        {
+            return Err("ambiguous original driver scan request".into());
+        }
+        Ok(())
+    }
+
+    fn scan_request(&mut self, event: TraceEvent<'_>) -> Result<(), String> {
+        // Unlike a synchronous NAPI handler, the sleepable scan request
+        // can migrate between CPUs. Retain the original task identity and
+        // require an unambiguous earlier driver entry.
+        let entry = self
+            .driver_scans
+            .remove(event.actor)
+            .ok_or("scan request has no original driver entry in this task")?;
+        let elapsed = event
+            .time
+            .checked_sub(entry.time)
+            .ok_or("driver scan request time regressed")?;
+        let migrated = entry.cpu != event.cpu;
+        if (migrated && elapsed == 0) || self.request.replace(event.time).is_some() {
+            return Err("ambiguous or overlapping scan requests".into());
+        }
+        self.scan_request_migrations += usize::from(migrated);
+        self.max_driver_request_us = self.max_driver_request_us.max(elapsed);
+        Ok(())
+    }
+
     fn header(&mut self, event: TraceEvent<'_>, input: &str) -> Result<(), String> {
-        match field::<u8>(input, "eid=")? {
+        let eid = field::<u8>(input, "eid=")?;
+        if matches!(eid, 14 | 41) {
+            self.observe_phy(event.napi_phy()?)?;
+        }
+        match eid {
             41 => {
                 let header = Header::parse(event, input)?;
                 if header.length != 56
@@ -218,6 +289,12 @@ impl Trial {
     }
 
     fn scan_complete(&mut self, event: TraceEvent<'_>, input: &str) -> Result<(), String> {
+        self.observe_phy(
+            input
+                .split_whitespace()
+                .next()
+                .ok_or("missing callback PHY")?,
+        )?;
         let time = event.time;
         let request = self.request.take().ok_or("missing scan request")?;
         match field::<u8>(input, "aborted:")? {
@@ -269,10 +346,10 @@ impl Trial {
             self.header(event, input)?;
         } else if let Some(input) = message.strip_prefix("mt7925_lab_absence: ") {
             self.absence(event, input)?;
+        } else if let Some(input) = message.strip_prefix("drv_hw_scan: ") {
+            self.driver_scan(event, input)?;
         } else if message.starts_with("mt7925_lab_scan_req: ") {
-            if self.request.replace(event.time).is_some() {
-                return Err("overlapping scan requests".into());
-            }
+            self.scan_request(event)?;
         } else if let Some(input) = message.strip_prefix("mt7925_lab_scan_tlv: ") {
             self.scan_tlv(event, input)?;
         } else if let Some(input) = message.strip_prefix("api_scan_completed: ") {
@@ -287,6 +364,9 @@ struct Counts {
     trace_entries: usize,
     trials: usize,
     unfinished_scans: usize,
+    trace_phys: BTreeMap<Box<str>, usize>,
+    scan_request_migrations: usize,
+    max_driver_request_us: u64,
     max_cnm_pair_us: u64,
     max_scan_tlv_us: u64,
     absent: usize,
@@ -307,6 +387,7 @@ struct Counts {
 impl Counts {
     fn trial(&mut self, trial: &Trial, trace_entries: usize) -> Result<(), String> {
         if !trial.pending_absence.is_empty()
+            || !trial.driver_scans.is_empty()
             || trial.pending_scan.is_some()
             || trial.pending_scan_tlv.is_some()
             || trial.scan_tail.is_some()
@@ -318,6 +399,11 @@ impl Counts {
             .checked_add(trace_entries)
             .ok_or("trace count overflow")?;
         self.trials += 1;
+        if let Some(phy) = &trial.phy {
+            *self.trace_phys.entry(phy.clone()).or_default() += 1;
+        }
+        self.scan_request_migrations += trial.scan_request_migrations;
+        self.max_driver_request_us = self.max_driver_request_us.max(trial.max_driver_request_us);
         self.unfinished_scans += usize::from(trial.request.is_some());
         for scan in &trial.scans {
             self.max_scan_tlv_us = self.max_scan_tlv_us.max(scan.api - scan.tlv);
@@ -408,6 +494,13 @@ impl Counts {
             self.long,
             self.other
         );
+        println!(
+            "scan_request_cpu_migrations={} max_driver_request_us={}",
+            self.scan_request_migrations, self.max_driver_request_us
+        );
+        for (phy, trials) in self.trace_phys {
+            println!("trace PHY={phy} trials={trials}");
+        }
         println!(
             "unknown_absence_flags={} narrow_without_prior_scan={}",
             self.unknown, self.narrow_unmatched
