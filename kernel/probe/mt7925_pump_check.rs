@@ -508,8 +508,12 @@ static QUALIFY_LINK: fn(&mut Shared, &Inv<'_>, InterfaceId, u8, rf::Ticket, u64)
 static ACTIVATE: fn(&mut Shared, &Inv<'_>, InterfaceId, Activation<InterfaceRoute>) -> DResult<()> =
     Shared::activate;
 #[used]
-static DEACTIVATE: fn(&mut Shared, InterfaceId, Activation<InterfaceRoute>) -> DResult<()> =
-    Shared::deactivate;
+static DEACTIVATE: fn(
+    &mut Shared,
+    InterfaceId,
+    mlme::ConnectionId,
+    Activation<InterfaceRoute>,
+) -> DResult<()> = Shared::deactivate;
 #[used]
 static QUALIFY_CONTROL: for<'a> fn(
     &Shared,
@@ -674,8 +678,8 @@ static JOIN_HOST: fn(
     bool,
 ) -> DResult<bool> = Interfaces::join_host_cleanup;
 #[used]
-static TAKE_RETIRE: fn(&mut Interfaces, &Shared, InterfaceId, bool) -> DResult<Cleanup> =
-    Interfaces::take_retirement;
+static TAKE_DEVICE_RETIRE: fn(&mut Interfaces, InterfaceId, bool) -> DResult<Cleanup> =
+    Interfaces::take_device_retirement;
 #[used]
 static RETIRE_PHYSICAL: unsafe fn(&mut Cleanup) -> Result = Interfaces::retire_physical;
 #[used]
@@ -687,12 +691,13 @@ static RETIRE_DEVICE: fn(
     &super::mt7925_driver::DeviceRetirement<'_, PciFrontend>,
 ) -> Result = Interfaces::release_device;
 #[used]
-static JOIN_RETIRE: fn(
+static JOIN_DEVICE_RETIRE: fn(
     &mut Interfaces,
     &mut Inv<'_>,
     &mut Shared,
     &mut Option<Cleanup>,
-) -> DResult<Option<KBox<StationOwner>>> = Interfaces::finish_retirement;
+) -> DResult<super::production_owners::RetiredInterface<Endpoint>> =
+    Interfaces::finish_device_retirement;
 type Admin = super::production_owners::Admin<CompositeProfile, CompositeFrontend, ()>;
 #[used]
 static CALLBACK_UP: fn(&Admin, InterfaceId) -> Result =
