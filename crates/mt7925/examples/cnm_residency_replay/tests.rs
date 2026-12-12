@@ -12,17 +12,18 @@ commit overrun: 0
 dropped events: 0
 read events: 0
 /sys/kernel/tracing/instances/test/per_cpu/cpu1/stats
-entries: 5
+entries: 6
 overrun: 0
 commit overrun: 0
 dropped events: 0
 read events: 0
 TRACE_DATA
-# entries-in-buffer/entries-written: 8/8   #P:2
-napi-1 [000] b.... 1.000010: mt7925_lab_mcu_rx: eid=41 seq=0 option=6 ext_eid=0 length=56
-napi-1 [000] b.... 1.000020: mt7925_lab_absence: bss=0 tag=0 len=8 absent=0 quota=0
+# entries-in-buffer/entries-written: 9/9   #P:2
+napi/phy0-0-1 [000] b.... 1.000010: mt7925_lab_mcu_rx: eid=41 seq=0 option=6 ext_eid=0 length=56
+napi/phy0-0-1 [000] b.... 1.000020: mt7925_lab_absence: bss=0 tag=0 len=8 absent=0 quota=0
+worker-1 [001] ..... 1.000029: drv_hw_scan: phy0 vif:wlp2s0(2)
 worker-1 [001] ..... 1.000030: mt7925_lab_scan_req: seq=129 bss=0
-napi-1 [000] b.... 1.000040: mt7925_lab_mcu_rx: eid=14 seq=0 option=6 ext_eid=0 length=372
+napi/phy0-0-1 [000] b.... 1.000040: mt7925_lab_mcu_rx: eid=14 seq=0 option=6 ext_eid=0 length=372
 worker-2 [001] ..... 1.000050: mt7925_lab_scan_tlv: tag=0 length=12 scanning=1
 worker-2 [001] ..... 1.000060: api_scan_completed: phy0 aborted:0
 worker-2 [001] ..... 1.000061: mt7925_lab_scan_tlv: tag=1 length=8 scanning=0
@@ -34,7 +35,7 @@ TRACE_CLEANUP rc=0
 #[test]
 fn original_contexts_and_cross_worker_scan_correlation() -> Result<(), String> {
     let report = replay(VALID.as_bytes())?;
-    assert_eq!((report.trials, report.trace_entries), (1, 8));
+    assert_eq!((report.trials, report.trace_entries), (1, 9));
     assert_eq!(
         (report.present, report.paired, report.unfinished_scans),
         (1, 1, 0)
@@ -46,7 +47,10 @@ fn original_contexts_and_cross_worker_scan_correlation() -> Result<(), String> {
 #[test]
 fn temporal_proximity_cannot_substitute_original_execution_context() {
     for invalid in [
-        VALID.replace("napi-1 [000] b.... 1.000020", "napi-2 [000] b.... 1.000020"),
+        VALID.replace(
+            "napi/phy0-0-1 [000] b.... 1.000020",
+            "napi/phy0-1-2 [000] b.... 1.000020",
+        ),
         VALID.replace(
             "worker-2 [001] ..... 1.000060",
             "worker-3 [001] ..... 1.000060",
@@ -66,7 +70,7 @@ fn full_capture_integrity_is_independent_of_selected_event_pairs() {
         VALID.replace("overrun: 0", "overrun: 1"),
         VALID.replace("read events: 0", "read events: 1"),
         VALID.replace("dropped events: 0\n", ""),
-        VALID.replace("8/8", "8/9"),
+        VALID.replace("9/9", "9/10"),
         VALID.replace("1.000040: mt7925_lab_mcu_rx", "1.000005: mt7925_lab_mcu_rx"),
         VALID.replace("worker-1 [001]", "worker-1 [000]"),
         VALID.replace("TRACE_CLEANUP rc=0", "TRACE_CLEANUP rc=1"),
@@ -81,8 +85,8 @@ fn full_capture_integrity_is_independent_of_selected_event_pairs() {
 fn unfinished_scan_is_not_a_completed_correlation() -> Result<(), String> {
     let input = VALID
         .replace("entries: 3", "entries: 2")
-        .replace("entries: 5", "entries: 2")
-        .replace("8/8", "4/4")
+        .replace("entries: 6", "entries: 3")
+        .replace("9/9", "5/5")
         .replace(
             "worker-2 [001] ..... 1.000050: mt7925_lab_scan_tlv: tag=0 length=12 scanning=1\n",
             "",
@@ -94,7 +98,7 @@ fn unfinished_scan_is_not_a_completed_correlation() -> Result<(), String> {
         .replace("worker-2 [001] ..... 1.000061: mt7925_lab_scan_tlv: tag=1 length=8 scanning=0\n", "")
         .replace("worker-2 [001] ..... 1.000062: mt7925_lab_scan_tlv: tag=2 length=304 scanning=0\n", "")
         .replace(
-            "napi-1 [000] b.... 1.000040: mt7925_lab_mcu_rx: eid=14 seq=0 option=6 ext_eid=0 length=372",
+            "napi/phy0-0-1 [000] b.... 1.000040: mt7925_lab_mcu_rx: eid=14 seq=0 option=6 ext_eid=0 length=372",
             "worker-1 [001] ..... 1.000040: tracing_mark_write: final",
         );
     let report = replay(input.as_bytes())?;
@@ -141,11 +145,11 @@ fn reconstructed_cnm_requires_original_unsolicited_header() {
 #[test]
 fn next_request_may_start_while_previous_worker_finishes_suffix() -> Result<(), String> {
     let input = VALID
-        .replace("entries: 3", "entries: 4")
-        .replace("8/8", "9/9")
+        .replace("entries: 3", "entries: 5")
+        .replace("9/9", "11/11")
         .replace(
             "worker-2 [001] ..... 1.000061: mt7925_lab_scan_tlv:",
-            "user-7 [000] ..... 1.000061: mt7925_lab_scan_req: seq=130 bss=0\nworker-2 [001] ..... 1.000061: mt7925_lab_scan_tlv:",
+            "user-7 [000] ..... 1.000060: drv_hw_scan: phy0 vif:wlp2s0(2)\nuser-7 [000] ..... 1.000061: mt7925_lab_scan_req: seq=130 bss=0\nworker-2 [001] ..... 1.000061: mt7925_lab_scan_tlv:",
         );
     let report = replay(input.as_bytes())?;
     assert_eq!((report.paired, report.unfinished_scans), (1, 1));
@@ -200,14 +204,14 @@ fn raw_quota_and_unknown_flag_are_not_filtered_or_interpreted() -> Result<(), St
 #[test]
 fn independent_receive_contexts_may_complete_in_reverse_order() -> Result<(), String> {
     let input = VALID
-        .replace("entries: 5", "entries: 7")
-        .replace("8/8", "10/10")
+        .replace("entries: 6", "entries: 8")
+        .replace("9/9", "11/11")
         .replace(
-            "napi-1 [000] b.... 1.000020: mt7925_lab_absence:",
+            "napi/phy0-0-1 [000] b.... 1.000020: mt7925_lab_absence:",
             concat!(
-                "napi-2 [001] b.... 1.000012: mt7925_lab_mcu_rx: eid=41 seq=0 option=6 ext_eid=0 length=56\n",
-                "napi-2 [001] b.... 1.000014: mt7925_lab_absence: bss=1 tag=0 len=8 absent=1 quota=2\n",
-                "napi-1 [000] b.... 1.000020: mt7925_lab_absence:",
+                "napi/phy0-1-2 [001] b.... 1.000012: mt7925_lab_mcu_rx: eid=41 seq=0 option=6 ext_eid=0 length=56\n",
+                "napi/phy0-1-2 [001] b.... 1.000014: mt7925_lab_absence: bss=1 tag=0 len=8 absent=1 quota=2\n",
+                "napi/phy0-0-1 [000] b.... 1.000020: mt7925_lab_absence:",
             )
         );
     let report = replay(input.as_bytes())?;
@@ -217,8 +221,8 @@ fn independent_receive_contexts_may_complete_in_reverse_order() -> Result<(), St
     // only the two overlapping receipts now have the same task/CPU.
     let ambiguous = input
         .replace("entries: 3", "entries: 5")
-        .replace("entries: 7", "entries: 5")
-        .replace("napi-2 [001]", "napi-1 [000]");
+        .replace("entries: 8", "entries: 6")
+        .replace("napi/phy0-1-2 [001]", "napi/phy0-0-1 [000]");
     match replay(ambiguous.as_bytes()) {
         Err(error) => assert!(error.contains("unmatched or unexpected CNM header")),
         Ok(_) => return Err("accepted ambiguous same-context receipts".into()),
@@ -275,5 +279,55 @@ fn motif_uses_original_receive_order_and_never_joins_later_scan() -> Result<(), 
     let mut report = Counts::default();
     report.trial(&trial, 4)?;
     assert_eq!((report.narrow, report.present, report.absent), (0, 2, 2));
+    Ok(())
+}
+
+#[test]
+fn trace_phy_labels_corroborate_original_scan_and_raw_receipts() -> Result<(), String> {
+    let input = VALID.replace("phy0", "phy17");
+    let report = replay(input.as_bytes())?;
+    assert_eq!(report.trace_phys.get("phy17"), Some(&1));
+    for invalid in [
+        input.replace("api_scan_completed: phy17", "api_scan_completed: phy3"),
+        input.replace("drv_hw_scan: phy17", "drv_hw_scan: phy3"),
+        input.replace(
+            "napi/phy17-0-1 [000] b.... 1.000040",
+            "napi/phy3-0-1 [000] b.... 1.000040",
+        ),
+        input.replace("napi/phy17-0-1", "ksoftirqd-1"),
+        input.replace(
+            "drv_hw_scan: phy17 vif:wlp2s0(2)",
+            "tracing_mark_write: not driver entry",
+        ),
+        input.replace(
+            "worker-1 [001] ..... 1.000030",
+            "worker-8 [001] ..... 1.000030",
+        ),
+    ] {
+        assert!(replay(invalid.as_bytes()).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn sleepable_scan_request_can_migrate_but_cannot_join_equal_cross_cpu_time() -> Result<(), String> {
+    let input = VALID
+        .replace("entries: 3", "entries: 4")
+        .replace("entries: 6", "entries: 5")
+        .replace(
+            "worker-1 [001] ..... 1.000029",
+            "worker-1 [000] ..... 1.000029",
+        );
+    let report = replay(input.as_bytes())?;
+    assert_eq!(
+        (
+            report.paired,
+            report.scan_request_migrations,
+            report.max_driver_request_us
+        ),
+        (1, 1, 1)
+    );
+    let ambiguous = input.replace("1.000029: drv_hw_scan", "1.000030: drv_hw_scan");
+    assert!(replay(ambiguous.as_bytes()).is_err());
     Ok(())
 }
