@@ -297,6 +297,7 @@ fn observed_pse_occupancy_and_hif_hold() -> Result<(), String> {
     let mut held = 0;
     let mut pressured = 0;
     let mut missed_by_rom = 0;
+    let mut mcu_backlog = 0;
     for capture in pse_captures() {
         assert_eq!(
             layout.observe_transport_idle(|address| capture.read(address)),
@@ -319,11 +320,35 @@ fn observed_pse_occupancy_and_hif_hold() -> Result<(), String> {
             if capture.pse[0] & 0x0894_0000 == 0x0894_0000 && capture.pse[1] & 0xa == 0xa {
                 missed_by_rom += 1;
             }
+        } else if capture.transport.phase == "MCU_BACKLOG" {
+            mcu_backlog += 1;
+            // PSE state can be entirely idle while completed MCU
+            // descriptors await host consumption. Isolate that actual
+            // ring from unrelated ongoing radio traffic.
+            assert_eq!(
+                layout.observe_transport_idle(|address| match address {
+                    PSE_EMPTY0 | PSE_EMPTY1 | PSE_PAGES..=0x820c_8180 | RINGS..=0x7c02_450c =>
+                        capture.read(address),
+                    _ => idle.read(address),
+                }),
+                Ok(GateObservation::Pending)
+            );
+            assert_eq!(
+                layout.observe_transport_idle(|address| match address {
+                    PSE_EMPTY0 | PSE_EMPTY1 | PSE_PAGES..=0x820c_8180 => capture.read(address),
+                    _ => idle.read(address),
+                }),
+                Ok(GateObservation::Confirmed)
+            );
         } else {
+            assert_eq!(capture.transport.phase, "HIF_HELD");
             held += 1;
         }
     }
-    assert_eq!((held, pressured, missed_by_rom), (40, 7, 4));
+    assert_eq!(
+        (held, pressured, missed_by_rom, mcu_backlog),
+        (40, 7, 4, 20)
+    );
     Ok(())
 }
 

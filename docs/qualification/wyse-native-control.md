@@ -2369,3 +2369,54 @@ register trace 4a77cbd619a04f0c4f9bb5b07c158ee531b059c6354c992601b7a288c67e83fd)
 The traces contained 12,327/11,582 records, 1,791/1,549 paired
 NAPI polls and no observer errors. All original allocations matched
 free records. All hardware restoration checks passed.
+
+Two independent MCU-consumer-only pauses (551.680 and 551.042 ms)
+with the data consumer running produced 14 and 13 completed MCU
+descriptors, respectively, including cursor wrap in the stock trial.
+Data continued to arrive (258 and 244 MAC frames while paused).
+Each run delayed 223 original token completions until MCU consumption
+resumed; all 19,522 and 19,108 token allocations matched frees.
+The second trial temporarily raised BE AQL low/high and global
+threshold to 1,000,000 us; it did not increase maximum occupancy.
+Both original AQL values and hardware state were restored.
+An initial raised-AQL attempt aborted before measurement on AP UDP
+EAGAIN; the repeat handled that transient correctly.
+
+The MCU backlog persisted with all named PSE queues empty, all
+source-page counters zero, and WFDMA not busy. This is a separate
+physical counterexample to identifying PSE drain with host delivery.
+The replay adds 20 such plateau samples, and isolates the actual
+MCU cursor against unrelated quiescent transport state. A completed
+but unconsumed MCU descriptor independently prevents qualification.
+The MCU ring was not saturated in these tests (13/14 of 511 usable
+descriptors); a general delayed producer exclusion remains unproven.
+
+The live firmware HIF context pointer (0x0222e18c -> 0x022605b0)
+and both list heads/counters stayed unchanged in these captures.
+Disassembly identifies the +0x54 list as deferred incoming MCU
+commands: e00868e4 removes a node, calls e002ef64 (command dispatch),
+then reinserts on 0xc000009a and rearms its timer. The +0x64 list
+is a separate retained request list: e00875f2 selects nodes using
+byte +0x3f and halfword +0x3c, and e008740a drains using e008751a,
+which invokes a completion callback and cancels its timer.
+Neither list is established as the outbound HIF event queue.
+Empty heads therefore cannot substitute for an output fence.
+
+Evidence in /home/jan/analysis/mt7925-station-fence-20261210:
+mcu-rx-backpressure-20261212 (ring SHA256
+f58d45b88f8a661af63dd0099f6de3240cc17e9e3f90f2b43cccdcb35afc3a16,
+register trace 1e387953f0dff5ab3d15ef09fa2d6499201b476d338e6283352dad7fcc8d3c53);
+mcu-rx-backpressure-aql-20261212 (ring SHA256
+9d6618eca569f025f65d25555fc75f31f7e6b7faf9abe5003c6dffab7307b1bc,
+register trace bfbba13111719803990fd9d833859b3e3f4e6ab005ad36690604f57744e8a36a).
+Both runs had zero observer errors (23,946/23,401 records;
+2,090/1,773 paired polls). Firmware listings in hif-publication-20261212:
+hif-retry-decoded.txt and hif-retry-tail-decoded.txt.
+
+Validation at source revision 9d3e1e27: 39/39 focused tests,
+strict all-target/all-feature Clippy, exact Wyse native Kbuild/modpost,
+all 19 pinned ABI hashes unchanged, 2,475 audited stack frames
+(maximum 2040/1304/1688 bytes). Module SHA256
+b1be699172cb6bd6d5a2497608057f20a2c659b3b1e32cc88eab19a17b986cdb.
+Temporary module artifacts removed. Expanded 67-sample HIF replay
+also passes 6/6 tests.
