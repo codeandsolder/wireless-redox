@@ -3,9 +3,10 @@ use wireless_ath12k::ce_hw::Chip;
 use wireless_ath12k::qmi::{
     Datagram, Error, FirmwareResult, Header, Kind, MessageId,
     diagnostic::{
-        Command, HWMLO_RECOVERY_PREDICATES, MloEnable, PMAC_RECOVERY_PREDICATES, PeerMlo,
-        PreResetGate, PreResetPair, PreResetPairError, PredicateSample, ReadResult, RegisterWord,
-        Reply, STAGE_TEN_PREDICATES, TqmCache, TqmPrefetch,
+        Command, HWMLO_RECOVERY_PREDICATES, MloEnable, MxiInterface, MxiSample,
+        PMAC_RECOVERY_PREDICATES, PeerMlo, PreResetGate, PreResetPair, PreResetPairError,
+        PreResetPhase, PredicateSample, ReadResult, RegisterWord, Reply, STAGE_TEN_PREDICATES,
+        TqmCache, TqmPrefetch,
     },
 };
 
@@ -273,9 +274,16 @@ fn paired_stage_zero_stops_after_refusal_or_unexpected_peer_change() {
             },
         );
         let expected = match fault {
-            0 => PreResetPairError::Unavailable,
-            1 => PreResetPairError::Access(()),
-            _ => PreResetPairError::Changed,
+            0 => PreResetPairError::Unavailable([0x11, u32::MAX]),
+            1 => PreResetPairError::Access {
+                phase: PreResetPhase::Write(0),
+                error: (),
+            },
+            _ => PreResetPairError::Changed {
+                phase: PreResetPhase::AfterWrite(0),
+                expected: [0x10, 0x21],
+                observed: [0x10, 0x23],
+            },
         };
         assert_eq!(result, Err(expected));
         assert_eq!(writes.get(), usize::from(fault != 0));
@@ -371,7 +379,11 @@ fn paired_pmac_gate_skips_held_member_and_rejects_lost_readback() {
         assert_eq!(
             result,
             if lost {
-                Err(PreResetPairError::Changed)
+                Err(PreResetPairError::Changed {
+                    phase: PreResetPhase::AfterWrite(0),
+                    expected: [0x1c00, 0xa000_1000],
+                    observed: [0x0c00, 0xa000_1000],
+                })
             } else {
                 Ok(PreResetPair {
                     gate: PreResetGate::PmacBit12,
@@ -446,4 +458,101 @@ fn wsib_pause_preserves_other_bits_without_authorizing_reset() -> Result<(), Err
         assert!(PreResetGate::WsibPause.prepare(original).is_none());
     }
     Ok(())
+}
+
+#[test]
+fn paired_gate_access_errors_distinguish_before_and_after_first_write() {
+    use core::cell::Cell;
+    for (failing_read, phase, expected_writes) in [
+        (0, PreResetPhase::Baseline, 0),
+        (1, PreResetPhase::BeforeWrite(0), 0),
+        (2, PreResetPhase::AfterWrite(0), 1),
+        (3, PreResetPhase::BeforeWrite(1), 1),
+        (4, PreResetPhase::AfterWrite(1), 2),
+    ] {
+        let reads = Cell::new(0);
+        let writes = Cell::new(0);
+        let words = Cell::new([0, 0]);
+        let result = PreResetPair::hold(
+            PreResetGate::WsibPause,
+            |_| {
+                let i = reads.get();
+                reads.set(i + 1);
+                if i == failing_read {
+                    Err("lost owner")
+                } else {
+                    Ok(words.get())
+                }
+            },
+            |member, command| {
+                let mut current = words.get();
+                current[member] = command.word();
+                words.set(current);
+                writes.set(writes.get() + 1);
+                Ok(())
+            },
+        );
+        assert_eq!(
+            result,
+            Err(PreResetPairError::Access {
+                phase,
+                error: "lost owner"
+            })
+        );
+        assert_eq!(writes.get(), expected_writes);
+    }
+}
+
+#[test]
+fn mxi_samples_four_distinct_fifo_reads_and_all_original_addresses() -> Result<(), Error> {
+    for (interface, base) in [
+        (MxiInterface::Umac, 0x00a3_0000),
+        (MxiInterface::Dmac, 0x0090_0000),
+        (MxiInterface::Pmac0, 0x00a8_3000),
+    ] {
+        let mut offsets = Vec::new();
+        // None of these FIFO words is independently balanced; the
+        // four ordered fields are equal in their respective pairs.
+        let mut replies = [0x211, 0x8500_0000, 0x00c5_0000, 0x0000_c700, 0x87, 0].into_iter();
+        let sample = MxiSample::read(interface, |register| {
+            offsets.push(register.offset());
+            replies
+                .next()
+                .map(ReadResult::Word)
+                .ok_or(Error::LengthMismatch)
+        })?;
+        assert_eq!(
+            offsets,
+            [
+                base + 0xc4,
+                base + 0x128,
+                base + 0x128,
+                base + 0x128,
+                base + 0x128,
+                base + 0xf8
+            ]
+        );
+        assert_eq!(sample.matches(), [Some(true); 3]);
+    }
+    Ok(())
+}
+
+#[test]
+fn mxi_reports_nonzero_watchdog_even_when_state_matches_and_refusals_separately() {
+    let sample = MxiSample {
+        state: ReadResult::Word(0x211),
+        fifo: [
+            ReadResult::Word(0),
+            ReadResult::Word(0x0001_0000),
+            ReadResult::Word(0),
+            ReadResult::Word(0),
+        ],
+        watchdog: ReadResult::Word(1),
+    };
+    assert_eq!(sample.matches(), [Some(true), Some(false), Some(false)]);
+    let unavailable = MxiSample {
+        fifo: [ReadResult::Unavailable(u32::MAX); 4],
+        ..sample
+    };
+    assert_eq!(unavailable.matches(), [Some(true), None, Some(false)]);
 }

@@ -932,6 +932,36 @@ impl PoweredStops {
 
     #[cfg(wireless_redox_powered_idle_trial)]
     #[inline(never)]
+    fn observe_mxi<P: htc::Protocol>(&self, pair: &Pair<'_, P>, phase: &str) -> Result {
+        use wireless_ath12k::qmi::diagnostic::{MxiInterface, MxiSample};
+        self.pre_off.matches(pair)?;
+        if self.pre_off.off_started {
+            return Err(EBUSY);
+        }
+        for (member, origin) in self.pre_off.origins.into_iter().enumerate() {
+            for interface in [MxiInterface::Umac, MxiInterface::Dmac, MxiInterface::Pmac0] {
+                let sample = MxiSample::read(interface, |register| {
+                    let command = Command::Read(register);
+                    match pair.diagnostic(member, origin, command) {
+                        Ok(Reply::Read(value)) => Ok(value),
+                        result => Err(diagnostic_failure(member, command, result)),
+                    }
+                })?;
+                pr_info!(
+                    "Wave7 MXI sample: phase={} interface={:?} member={} matches={:?} sample={:#x?}\n",
+                    phase,
+                    interface,
+                    member,
+                    sample.matches(),
+                    sample
+                );
+            }
+        }
+        self.pre_off.matches(pair)
+    }
+
+    #[cfg(wireless_redox_powered_idle_trial)]
+    #[inline(never)]
     fn observe_firmware_state<P: htc::Protocol>(&self, pair: &Pair<'_, P>, phase: &str) -> Result {
         use wireless_ath12k::qmi::diagnostic::{
             HWMLO_RECOVERY_PREDICATES, PMAC_RECOVERY_PREDICATES, STAGE_TEN_PREDICATES,
@@ -939,7 +969,8 @@ impl PoweredStops {
         self.observe_early_gates(pair, phase)?;
         self.observe_predicates(pair, phase, "pmac-credit", &PMAC_RECOVERY_PREDICATES)?;
         self.observe_predicates(pair, phase, "stage-ten", &STAGE_TEN_PREDICATES)?;
-        self.observe_predicates(pair, phase, "hwmlo", &HWMLO_RECOVERY_PREDICATES)
+        self.observe_predicates(pair, phase, "hwmlo", &HWMLO_RECOVERY_PREDICATES)?;
+        self.observe_mxi(pair, phase)
     }
 
     /// Exercise an early hardware gate on the original parked pair.
@@ -959,14 +990,26 @@ impl PoweredStops {
         let result = PreResetPair::hold(
             gate,
             |register| {
-                self.pre_off.host_held(pair)?;
-                // Check the earlier gate during each paired observation,
-                // including after either PMAC write.
+                self.pre_off.host_held(pair).inspect_err(|error| {
+                    pr_warn!(
+                        "Wave7 early gate host hold: gate={:?} error={:?}\n",
+                        gate,
+                        error
+                    );
+                })?;
+                // Check all previously held controls during each paired observation.
                 for receipt in self.pre_off.early_gates.into_iter().flatten() {
                     for (member, origin) in origins.into_iter().enumerate() {
-                        if pair.read(member, origin, receipt.gate.register())?
-                            != receipt.held[member]
-                        {
+                        let actual = pair.read(member, origin, receipt.gate.register())?;
+                        if actual != receipt.held[member] {
+                            pr_warn!(
+                                "Wave7 earlier gate mismatch: active={:?} held_gate={:?} member={} expected={:#x} observed={:#x}\n",
+                                gate,
+                                receipt.gate,
+                                member,
+                                receipt.held[member],
+                                actual
+                            );
                             return Err(EBUSY);
                         }
                     }
@@ -976,7 +1019,15 @@ impl PoweredStops {
                     pair.read(1, origins[1], register)?,
                 ])
             },
-            |member, command| pair.write(member, origins[member], Command::PreReset(command)),
+            |member, command| {
+                pr_info!(
+                    "Wave7 early gate write: gate={:?} member={} word={:#x}\n",
+                    gate,
+                    member,
+                    command.word()
+                );
+                pair.write(member, origins[member], Command::PreReset(command))
+            },
         );
         pr_info!(
             "Wave7 early hardware gate: gate={:?} result={:?}\n",
@@ -984,7 +1035,7 @@ impl PoweredStops {
             result
         );
         let held = result.map_err(|reason| match reason {
-            PreResetPairError::Access(error) => error,
+            PreResetPairError::Access { error, .. } => error,
             _ => EIO,
         })?;
         self.pre_off.early_gates[slot] = Some(held);
