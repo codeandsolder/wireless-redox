@@ -208,6 +208,7 @@ impl MxiInterface {
 }
 
 /// One sequential observation of the vendor MXI register comparisons.
+///
 /// Unlike the recovery loop, this samples all six words unconditionally;
 /// it neither latches success nor assumes a coherent hardware snapshot.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -244,6 +245,10 @@ impl MxiSample {
     }
 
     /// Independent state, FIFO and watchdog comparisons. No DMA witness.
+    #[expect(
+        clippy::verbose_bit_mask,
+        reason = "Preserve the vendor six-bit FIFO pointer comparison."
+    )]
     #[must_use]
     pub const fn matches(self) -> [Option<bool>; 3] {
         let fifo = match self.fifo {
