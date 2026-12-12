@@ -1224,7 +1224,7 @@ wave7-general-stop-physical-trial-20261212-1530/terminal.sha256.
 The zero TQM debug control in the physical receipt is **not** the
 TQM prefetch control. `dp_hw::tqm::Observation` reads 0xa3c000
 and requires 9 before/after each sample, zero prefetch-count bits and
-four zero state words. `PreOff::verify_after_off` rechecks that paired
+four zero state words. `wave7_pre_off::Owner::verify_after_off` rechecks that paired
 contract around the general gate and every idle step. Stage 6 is
 therefore already covered. Stage 5 is also covered by the native
 TCL common halt with exact PD1 mask 0x378 and PD2 mask 0x778.
