@@ -279,3 +279,34 @@ fn pause_does_not_resurrect_stopped_or_removed_endpoint() -> Result<(), Error> {
     assert_eq!(queue.up(), Err(Error::State));
     Ok(())
 }
+
+#[test]
+fn foreign_pause_cannot_join_or_reopen_an_endpoint_with_pending_dispatch() -> Result<(), Error> {
+    let mut first = Queue::new(NonZeroU64::MIN, [None, None])?;
+    let mut second = Queue::new(NonZeroU64::new(2).ok_or(Error::Storage)?, [None])?;
+    first.up()?;
+    second.up()?;
+    let original = first.activate(11)?;
+    let other = second.activate(22)?;
+    first.push(1).map_err(|_| Error::Storage)?;
+    second.push(2).map_err(|_| Error::Storage)?;
+    let (ticket, packet) = first.dispatch()?.ok_or(Error::Storage)?;
+    let original_pause = first.pause()?;
+    let other_pause = second.pause()?;
+    assert_eq!(first.paused_joined(other_pause), Err(Error::Dispatch));
+    assert_eq!(first.resume(other_pause), Err(Error::Dispatch));
+    assert_eq!(first.paused_joined(original_pause), Err(Error::Busy));
+    first
+        .retry(ticket, packet.into_parts().1)
+        .map_err(|error| error.reason)?;
+    first.resume(original_pause)?;
+    let (ticket, packet) = first.dispatch()?.ok_or(Error::Storage)?;
+    assert_eq!(packet.into_parts(), (original, 1));
+    first.complete(ticket)?;
+    assert_eq!(second.active(), None);
+    second.resume(other_pause)?;
+    let (ticket, packet) = second.dispatch()?.ok_or(Error::Storage)?;
+    assert_eq!(packet.into_parts(), (other, 2));
+    second.complete(ticket)?;
+    Ok(())
+}

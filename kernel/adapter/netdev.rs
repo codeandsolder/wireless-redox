@@ -260,6 +260,18 @@ impl<C: Transmit> Endpoint<C> {
     /// retains the pause receipt even if the join reports a failure.
     pub(crate) fn join_paused(&self, pause: endpoint::Pause) -> Result {
         let _transition = self.transition.lock();
+        self.join_paused_locked(pause)
+    }
+
+    // Called with transition held, but not the state or receive lock.
+    // Validate the receipt before waiting on any work: an unrelated pause
+    // must not join an open or replacement endpoint's producer.
+    fn join_paused_locked(&self, pause: endpoint::Pause) -> Result {
+        let before = self.state.lock().queue.paused_joined(pause);
+        match before {
+            Ok(()) | Err(endpoint::Error::Busy) => {}
+            Err(error) => return Err(queue_error(error)),
+        }
         flush(&self.work);
         self.state
             .lock()
@@ -268,9 +280,12 @@ impl<C: Transmit> Endpoint<C> {
             .map_err(queue_error)
     }
 
-    /// Reopen the exact host pause and schedule the retained FIFO.
+    /// Reopen the exact host pause and schedule the retained FIFO. A
+    /// partial pause may have failed before the worker join was reached;
+    /// join the original producer before restoring admission on rollback.
     pub(crate) fn resume(this: &Arc<Self>, pause: endpoint::Pause) -> Result {
         let _transition = this.transition.lock();
+        this.join_paused_locked(pause)?;
         let _receive = this.receive.lock();
         let mut state = this.state.lock();
         let device = state.device.ok_or(ENODEV)?;
