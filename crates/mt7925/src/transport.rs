@@ -7,6 +7,7 @@
 
 use crate::{
     firmware::Transport,
+    hif,
     mcu::{self, Command, Response},
     mcu_rx::{Boundary, Origin},
     pci::RingKind,
@@ -530,7 +531,9 @@ impl<'a, L: Link> SessionTransport<'a, L> {
         payload: &[u8],
         publish: impl FnOnce(&mut L, RingKind, &[u8], &[u8]) -> Result<Boundary, Publication<L::Error>>,
     ) -> Result<(Ticket, Received), Error<L::Error>> {
-        if command == Command::FirmwareScatter || reply == Reply::None {
+        if command == Command::FirmwareScatter
+            || matches!(reply, Reply::None | Reply::UnsolicitedMcuEvent(_))
+        {
             return Err(Error::InvalidCommand);
         }
         let deadline = self.deadline()?;
@@ -544,11 +547,11 @@ impl<'a, L: Link> SessionTransport<'a, L> {
         }
     }
 
-    /// Publish a unified no-reply command and consume its dedicated, sequence-echoing
-    /// unsolicited event on the ordered MCU receive stream under the same
-    /// exclusive session owner. Other events are dispatched normally. The caller
-    /// must still fence earlier instances
-    /// before reusing a wire sequence: the four-bit sequence wraps.
+    /// Publish a unified command and retain its original reservation until
+    /// its dedicated sequence-echoing unsolicited event is qualified on the
+    /// ordered MCU receive stream. Other events are dispatched normally.
+    /// HIF BASIC is reserved for its typed power owner. The caller must
+    /// still fence earlier instances before reusing a wire sequence.
     ///
     /// # Errors
     /// Publication, timeout, malformed receive, dispatch or validation failure.
@@ -560,14 +563,51 @@ impl<'a, L: Link> SessionTransport<'a, L> {
         event_id: u8,
         validate: impl FnOnce(Observation<'_>) -> Result<T, V>,
     ) -> Result<T, EventFailure<L::Error, V>> {
-        if !matches!(command, Command::Unified { .. }) {
+        if hif::is_command(command) || !matches!(command, Command::Unified { .. }) {
             return Err(EventFailure::Transport(Error::InvalidCommand));
         }
+        self.exchange_event(command, payload, event_id, validate)
+    }
+
+    // The sole transport entry to CID 7. Build exactly one BASIC TLV;
+    // never allow an arbitrary payload or a different result policy.
+    pub(crate) fn hif_basic(
+        &mut self,
+        interface: hif::Interface,
+        suspend: bool,
+    ) -> Result<(), EventFailure<L::Error, hif::Error>> {
+        self.exchange_event(
+            hif::COMMAND,
+            &hif::request(interface, suspend),
+            hif::EVENT,
+            |event| hif::decode(event.event().payload)?.confirm(interface, suspend),
+        )
+    }
+
+    fn exchange_event<T, V>(
+        &mut self,
+        command: Command,
+        payload: &[u8],
+        event_id: u8,
+        validate: impl FnOnce(Observation<'_>) -> Result<T, V>,
+    ) -> Result<T, EventFailure<L::Error, V>> {
         let deadline = self.deadline().map_err(EventFailure::Transport)?;
         let (ticket, boundary) = self
-            .publish_using(command, Reply::None, payload, L::publish)
+            .publish_using(
+                command,
+                Reply::UnsolicitedMcuEvent(event_id),
+                payload,
+                L::publish,
+            )
             .map_err(EventFailure::Transport)?;
-        let result = self.wait_event(ticket, event_id, deadline, boundary, validate);
+        let result = self
+            .wait_event(ticket, deadline, boundary, validate)
+            .and_then(|value| {
+                self.session
+                    .complete_event(ticket)
+                    .map_err(|error| EventFailure::Transport(Error::Session(error)))?;
+                Ok(value)
+            });
         if result.is_err() {
             self.session.invalidate();
         }
@@ -577,7 +617,6 @@ impl<'a, L: Link> SessionTransport<'a, L> {
     fn wait_event<T, V>(
         &mut self,
         ticket: Ticket,
-        event_id: u8,
         deadline: u64,
         boundary: Boundary,
         validate: impl FnOnce(Observation<'_>) -> Result<T, V>,
@@ -595,10 +634,7 @@ impl<'a, L: Link> SessionTransport<'a, L> {
             {
                 Routed::Event(observation)
                     if boundary.precedes(*observation.origin())
-                        && observation.origin().ring() == RingKind::RxMcu
-                        && observation.event().unified()
-                        && observation.event().id == event_id
-                        && observation.event().sequence == ticket.sequence().get() =>
+                        && self.session.matches_event(ticket, observation.event()) =>
                 {
                     return validate(observation).map_err(EventFailure::Rejected);
                 }

@@ -15,11 +15,18 @@ mod traffic;
 
 /// Unsolicited host-interface result event.
 pub const EVENT: u8 = 3;
+const CID: u8 = 7;
+pub(crate) const REQUEST_LEN: usize = 16;
+
 /// Unified host-interface control command.
 pub const COMMAND: Command = Command::Unified {
-    id: 7,
+    id: CID,
     operation: Operation::Set,
 };
+
+pub(crate) const fn is_command(command: Command) -> bool {
+    matches!(command, Command::Unified { id: CID, .. })
+}
 
 /// Physical host-interface selector.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -35,7 +42,7 @@ pub enum Interface {
 
 /// Encode the interface control request, including the reserved bytes.
 #[must_use = "publish the full HIF request"]
-pub const fn request(interface: Interface, suspend: bool) -> [u8; 16] {
+pub const fn request(interface: Interface, suspend: bool) -> [u8; REQUEST_LEN] {
     [
         interface as u8,
         0,
@@ -143,7 +150,7 @@ impl Basic {
     /// # Errors
     /// Wrong command/interface/direction, failed result or non-idle traffic.
     pub const fn confirm(self, interface: Interface, suspended: bool) -> Result<(), Error> {
-        if self.cid != 7 || self.interface != interface as u8 {
+        if self.cid != CID || self.interface != interface as u8 {
             return Err(Error::Identity);
         }
         if self.status != 0 {
@@ -439,12 +446,7 @@ impl Owner {
         {
             return Err(Failure::Admission(Error::State));
         }
-        let result = transport.send_and_wait_unified_mcu_event(
-            COMMAND,
-            &request(self.interface, suspend),
-            EVENT,
-            |event| decode(event.event().payload)?.confirm(self.interface, suspend),
-        );
+        let result = transport.hif_basic(self.interface, suspend);
         match result {
             Ok(()) => {
                 self.state = if suspend {

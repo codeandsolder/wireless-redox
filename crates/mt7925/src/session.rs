@@ -4,6 +4,7 @@
 use core::num::NonZeroU64;
 
 use crate::{
+    hif,
     mcu::{self, Command, Response, Sequence},
     pci::RingKind,
 };
@@ -43,6 +44,9 @@ pub enum Reply {
     Expected,
     /// Match a command-specific firmware event identifier as well as sequence.
     Event(u8),
+    /// Retain the command until a qualified sequence-echoing unified
+    /// unsolicited result is accepted on the dedicated MCU RX stream.
+    UnsolicitedMcuEvent(u8),
     /// Match the unified result event and its command identifier, then decode status.
     UnifiedResult,
     /// Unified command result on the ordered MCU receive stream.
@@ -122,7 +126,7 @@ pub enum Error {
     Exhausted,
     /// Raw firmware scatter cannot reserve a solicited response.
     ScatterReply,
-    /// A result policy was requested for a command without a unified ACK.
+    /// The command and its completion policy or extent do not match.
     ReplyPolicy,
     /// MCU header or response validation failed.
     Wire(mcu::Error),
@@ -161,7 +165,8 @@ impl Event<'_> {
     }
 }
 
-/// Ingress disposition. Only a matching solicited result retires the owner.
+/// Ingress disposition. A solicited result can retire its reservation here;
+/// a dedicated unsolicited waiter validates and completes its own ticket.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Ingress<'a> {
     /// Unsolicited event to dispatch without retiring a command.
@@ -240,8 +245,23 @@ impl Session {
         if command == Command::FirmwareScatter && reply != Reply::None {
             return Err(Error::ScatterReply);
         }
+        if matches!(reply, Reply::UnsolicitedMcuEvent(_))
+            && !matches!(command, Command::Unified { .. })
+        {
+            return Err(Error::ReplyPolicy);
+        }
+        // HIF BASIC retries the entire original command after allocation
+        // failure. A multi-TLV command can therefore publish multiple
+        // results; reserve CID 7 for the exact typed single-TLV exchange.
+        if hif::is_command(command)
+            && (command != hif::COMMAND
+                || reply != Reply::UnsolicitedMcuEvent(hif::EVENT)
+                || payload_len != hif::REQUEST_LEN)
+        {
+            return Err(Error::ReplyPolicy);
+        }
         if matches!(reply, Reply::UnifiedResult | Reply::UnifiedMcuResult)
-            && !matches!(command, Command::Unified { id, operation: mcu::Operation::Set } if !matches!(id, 0x07 | 0x0e | 0x32 | 0x46))
+            && !matches!(command, Command::Unified { id, operation: mcu::Operation::Set } if !matches!(id, 0x0e | 0x32 | 0x46))
         {
             return Err(Error::ReplyPolicy);
         }
@@ -279,6 +299,7 @@ impl Session {
             Reply::None => State::Idle,
             Reply::Expected
             | Reply::Event(_)
+            | Reply::UnsolicitedMcuEvent(_)
             | Reply::UnifiedResult
             | Reply::UnifiedMcuResult
             | Reply::Registers => State::Waiting(pending),
@@ -315,6 +336,29 @@ impl Session {
             }
             _ => Err(Error::WrongTicket),
         }
+    }
+
+    // Match the exact waiting reservation. The transport separately checks
+    // its original publication boundary and validates the event payload.
+    pub(crate) fn matches_event(&self, ticket: Ticket, event: Event<'_>) -> bool {
+        matches!(self.state, State::Waiting(pending)
+            if pending.ticket == ticket
+                && pending.reply == Reply::UnsolicitedMcuEvent(event.id))
+            && event.ring == RingKind::RxMcu
+            && event.unified()
+            && event.sequence == ticket.sequence().get()
+    }
+
+    // Only the transport that accepted the original event may complete it.
+    pub(crate) fn complete_event(&mut self, ticket: Ticket) -> Result<(), Error> {
+        if !matches!(self.state, State::Waiting(pending)
+            if pending.ticket == ticket
+                && matches!(pending.reply, Reply::UnsolicitedMcuEvent(_)))
+        {
+            return Err(Error::WrongTicket);
+        }
+        self.state = State::Idle;
+        Ok(())
     }
 
     /// Complete device recovery after old DMA, firmware and queued events
@@ -386,6 +430,11 @@ impl Session {
         let State::Waiting(pending) = self.state else {
             return Ok(Ingress::Unmatched);
         };
+        // A solicited frame, even with the same sequence and numeric ID,
+        // cannot release an unsolicited completion reservation.
+        if matches!(pending.reply, Reply::UnsolicitedMcuEvent(_)) {
+            return Ok(Ingress::Unmatched);
+        }
         if let Some(id) = pending.reply.event_id()
             && prefix[36] != id
         {

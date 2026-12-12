@@ -367,6 +367,42 @@ mod hif {
     }
 
     #[test]
+    fn raw_publication_cannot_bypass_the_typed_hif_owner() -> Result<(), String> {
+        let mut link = Mock::default();
+        let mut session = Session::new(EPOCH);
+        let mut scratch = [0; 128];
+        let mut owner = Owner::new(EPOCH, Interface::Pcie);
+        let request = hif::request(Interface::Pcie, true);
+        link.queue.push_back(result(1, &body(true, 2, 2)));
+        let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+        assert_eq!(
+            transport.send(hif::COMMAND, &request),
+            Err(Error::Session(session::Error::ReplyPolicy))
+        );
+        assert_eq!(
+            transport.transact(hif::COMMAND, session::Reply::Expected, &request),
+            Err(Error::Session(session::Error::ReplyPolicy))
+        );
+        assert_eq!(
+            transport.send_and_wait_unified_mcu_event(
+                hif::COMMAND,
+                &request,
+                hif::EVENT,
+                |_| Ok::<_, u8>(())
+            ),
+            Err(EventFailure::Transport(Error::InvalidCommand))
+        );
+        assert!(transport.is_idle());
+        check(owner.transition(&mut transport, true))?;
+        assert_eq!(owner.state(), State::Suspended);
+        assert!(transport.is_idle());
+        assert_eq!(link.writes.len(), 1);
+        assert_eq!(link.writes[0].1[39], 1);
+        assert_eq!(link.writes[0].2, request);
+        Ok(())
+    }
+
+    #[test]
     fn qualified_suspend_and_resume_preserve_other_events() -> Result<(), String> {
         let mut link = Mock::default();
         let mut old = result(1, &body(true, 2, 2));
@@ -1486,7 +1522,7 @@ fn sequence_echo_wait_delivers_prepublication_events_without_completing() -> Res
     let observed = transport
         .send_and_wait_unified_mcu_event(
             Command::Unified {
-                id: 7,
+                id: 3,
                 operation: wireless_mt7925::mcu::Operation::Set,
             },
             &[],

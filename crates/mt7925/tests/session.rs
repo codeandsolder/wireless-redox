@@ -295,3 +295,60 @@ fn ordered_result_requires_the_original_receive_stream() -> Result<(), Error> {
     );
     Ok(())
 }
+
+#[test]
+fn hif_reserves_one_original_unsolicited_completion() -> Result<(), Error> {
+    use wireless_mt7925::{hif, pci::RingKind};
+    let mut session = Session::new(EPOCH);
+    let mut header = [0; 48];
+    let reply = Reply::UnsolicitedMcuEvent(hif::EVENT);
+    let request = hif::request(hif::Interface::Pcie, true);
+    for (command, policy, len) in [
+        (hif::COMMAND, Reply::None, request.len()),
+        (hif::COMMAND, Reply::Expected, request.len()),
+        (hif::COMMAND, Reply::Event(hif::EVENT), request.len()),
+        (hif::COMMAND, Reply::UnsolicitedMcuEvent(4), request.len()),
+        (hif::COMMAND, reply, request.len() + 12),
+        (
+            Command::Unified {
+                id: 7,
+                operation: Operation::Query,
+            },
+            reply,
+            request.len(),
+        ),
+    ] {
+        assert_eq!(
+            session.prepare(command, policy, len, &mut header),
+            Err(Error::ReplyPolicy)
+        );
+        assert!(session.is_idle());
+    }
+    let ticket = session.prepare(hif::COMMAND, reply, request.len(), &mut header)?;
+    assert_eq!(ticket.sequence().get(), 1);
+    session.published(ticket)?;
+    assert!(!session.is_idle());
+    assert_eq!(
+        session.prepare(CMD, Reply::None, 0, &mut header),
+        Err(Error::Busy)
+    );
+    let mut frame = response(ticket.sequence().get(), 7);
+    frame[36] = hif::EVENT;
+    assert_eq!(
+        session.receive(EPOCH, RingKind::RxMcu, &frame)?,
+        Ingress::Unmatched
+    );
+    frame[38] = 6;
+    assert!(matches!(
+        session.receive(EPOCH, RingKind::RxMcu, &frame)?,
+        Ingress::Event(_)
+    ));
+    // Routing the event is not the command-specific validation boundary.
+    assert!(!session.is_idle());
+    session.fail(ticket)?;
+    assert_eq!(
+        session.prepare(CMD, Reply::None, 0, &mut header),
+        Err(Error::RecoveryRequired)
+    );
+    Ok(())
+}

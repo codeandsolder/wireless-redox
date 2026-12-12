@@ -208,7 +208,7 @@ fn synchronous_wait_and_dedicated_event_deliver_original_queued_receipts() -> Re
     );
     let observed = check(transport.send_and_wait_unified_mcu_event(
         Command::Unified {
-            id: 7,
+            id: 3,
             operation: Operation::Set,
         },
         &[],
