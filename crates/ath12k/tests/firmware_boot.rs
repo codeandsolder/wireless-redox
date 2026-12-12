@@ -172,29 +172,10 @@ fn target(boot: &mut Boot<&[u8]>, payload: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-// A complete valid raw file with distinct metadata/content. The fixture
-// checksum is calculated independently of the parser.
-const fn raw<const N: usize>(mask: u8, revision: u8) -> [u8; N] {
-    let mut bytes = [0; N];
-    let length = N.to_le_bytes();
-    bytes[8] = length[0];
-    bytes[9] = length[1];
-    bytes[10] = length[2];
-    bytes[11] = length[3];
-    bytes[0x11] = revision;
-    bytes[0x159] = 1;
-    bytes[0x192] = mask;
-    let mut checksum = u16::MAX;
-    let mut i = 0;
-    while i < N {
-        checksum ^= u16::from_le_bytes([bytes[i], bytes[i + 1]]);
-        i += 2;
-    }
-    let checksum = checksum.to_le_bytes();
-    bytes[12] = checksum[0];
-    bytes[13] = checksum[1];
-    bytes
-}
+#[path = "support/board_raw.rs"]
+mod board_raw;
+use board_raw::raw;
+
 static IPQ_BOARD: [u8; 0xf800] = raw(1, 0x26);
 static IPQ_CAL: [u8; 0xf800] = raw(1, 0x10);
 static BAD_CAL: [u8; 0xf800] = {
@@ -969,7 +950,9 @@ fn ingress_retains_ready_until_hif_and_drives_required_connections() -> Result<(
 
 #[test]
 fn diagnostic_commands_use_original_lane_and_end_at_off() -> Result<(), String> {
-    use wireless_ath12k::qmi::diagnostic::{Command, ReadResult, RegisterWord, Reply, TqmPrefetch};
+    use wireless_ath12k::qmi::diagnostic::{
+        Command, MloEnable, MloRing, ReadResult, RegisterWord, Reply, TqmCache, TqmPrefetch,
+    };
     use wireless_ath12k::qmi_wlan::{MAX_CONFIG_DATAGRAM, OperatingMode};
     let mut boot = runtime_ready()?;
     let mut out = [0; MAX_CONFIG_DATAGRAM];
@@ -1020,6 +1003,36 @@ fn diagnostic_commands_use_original_lane_and_end_at_off() -> Result<(), String> 
             error: 0
         }))
     );
+    let foreign =
+        MloEnable::new(MloRing::TqmOut1(Chip::Qcn6432), 0x43, false).ok_or("foreign ring")?;
+    assert_eq!(
+        boot.prepare_diagnostic(Command::Mlo(foreign), &mut out),
+        Err(Error::WrongDiagnosticLayout)
+    );
+    let local = MloEnable::new(MloRing::TqmOut1(Chip::Ipq5332), 0x43, false).ok_or("local ring")?;
+    let (ring, _) = check(boot.prepare_diagnostic(Command::Mlo(local), &mut out))?;
+    accept(&mut boot, ring, GOOD)?;
+    assert_eq!(
+        boot.take_diagnostic_reply(ring),
+        Some(Reply::Write(FirmwareResult {
+            result: 0,
+            error: 0
+        }))
+    );
+    for command in [TqmCache::FlushEntire, TqmCache::Restore] {
+        let (ticket, _) = check(boot.prepare_diagnostic(Command::TqmCache(command), &mut out))?;
+        assert_eq!(boot.prepare_stop(&mut out), Err(Error::Busy));
+        accept(&mut boot, ticket, GOOD)?;
+        assert_eq!(boot.prepare_stop(&mut out), Err(Error::Busy));
+        assert_eq!(
+            boot.take_diagnostic_reply(ticket),
+            Some(Reply::Write(FirmwareResult {
+                result: 0,
+                error: 0,
+            }))
+        );
+        assert_eq!(boot.phase(), Phase::Running);
+    }
     let (stop, _) = check(boot.prepare_stop(&mut out))?;
     accept(&mut boot, stop, GOOD)?;
     assert_eq!(
@@ -1028,6 +1041,10 @@ fn diagnostic_commands_use_original_lane_and_end_at_off() -> Result<(), String> 
     );
     assert_eq!(
         boot.prepare_diagnostic(Command::Tqm(TqmPrefetch::Restore), &mut out),
+        Err(Error::WrongPhase(Phase::Stopped))
+    );
+    assert_eq!(
+        boot.prepare_diagnostic(Command::TqmCache(TqmCache::Restore), &mut out),
         Err(Error::WrongPhase(Phase::Stopped))
     );
     assert_eq!(boot.take_diagnostic_reply(block), None);

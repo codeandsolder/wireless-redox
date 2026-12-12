@@ -219,6 +219,8 @@ pub enum Error {
     WrongBar,
     /// Started HIF witness does not match this physical boot and chip.
     WrongHif,
+    /// A diagnostic operation names another chip's register layout.
+    WrongDiagnosticLayout,
     /// The transport ownership witness has already been consumed.
     TransportStarted,
     /// Service-to-pipe mapping is invalid.
@@ -1150,6 +1152,19 @@ impl<B: AsRef<[u8]>> Boot<B> {
         command: diagnostic::Command,
         out: &mut [u8],
     ) -> Result<(Ticket, usize), Error> {
+        if let diagnostic::Command::Mlo(control) = command
+            && !control.ring().valid_on(self.policy.chip)
+        {
+            return Err(Error::WrongDiagnosticLayout);
+        }
+        if let diagnostic::Command::MloFetch(control) = command {
+            if !control.ring().valid_on(self.policy.chip) {
+                return Err(Error::WrongDiagnosticLayout);
+            }
+            if control.origin() != self.identity() {
+                return Err(Error::WrongRequest);
+            }
+        }
         self.reserve(Phase::Running, command.message(), false, |id| {
             command.encode(id, out)
         })

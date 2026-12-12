@@ -6,6 +6,9 @@
 
 use crate::srng::Geometry;
 
+pub mod restore;
+pub mod stop;
+
 const ADDRESS_LIMIT: u64 = 1 << 40;
 
 /// WBM idle link list is a source ring without DMA tail writeback.
@@ -198,6 +201,30 @@ impl Registers {
             space: self.space,
             offset: self.base + offset,
         }
+    }
+
+    /// Read the original powered ring registers, with no writes.
+    /// The caller serializes access with reset and power transitions.
+    ///
+    /// # Errors
+    /// A failed or unavailable register invalidates the observation.
+    pub fn readback<E>(
+        self,
+        mut read: impl FnMut(Register) -> Result<u32, E>,
+    ) -> Result<Readback, ReadError<E>> {
+        let mut word = |register| {
+            let value = read(register).map_err(ReadError::Access)?;
+            if value == u32::MAX {
+                return Err(ReadError::Unavailable(register));
+            }
+            Ok(value)
+        };
+        Ok(Readback {
+            base_msb: word(self.register(BASE_MSB))?,
+            misc: word(self.register(MISC))?,
+            head: word(self.doorbell(Direction::Source))?,
+            tail: word(self.doorbell(Direction::Destination))?,
+        })
     }
 
     /// Original SRNG MISC register containing its enable request.
@@ -492,7 +519,7 @@ impl Plan {
         }
         let (low, high) = self.ring.words();
         io.write32(registers.register(0), low)?;
-        io.write32(registers.register(4), high | (geometry.words() << 8))?;
+        io.write32(registers.register(BASE_MSB), high | (geometry.words() << 8))?;
         let id = match direction {
             Direction::Source => 0,
             Direction::Destination => u32::from(ring_id) << 8,
@@ -516,6 +543,6 @@ impl Plan {
         io.write32(registers.doorbell(Direction::Destination), initial)?;
         seed(io, self.remote)?;
         io.publish_dma()?;
-        io.write32(registers.register(0x10), misc | u32::from(idle))
+        io.write32(registers.register(MISC), misc | u32::from(idle))
     }
 }

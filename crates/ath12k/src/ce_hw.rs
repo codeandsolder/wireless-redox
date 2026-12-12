@@ -15,6 +15,9 @@ use crate::{
     transport::BootIdentity,
 };
 
+pub mod halt;
+pub mod observation;
+
 fn engine_base(chip: Chip, pipe: u8) -> (Space, u32) {
     let (space, base) = match chip {
         Chip::Ipq5332 => (Space::CopyEngine, 0),

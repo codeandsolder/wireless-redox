@@ -1680,3 +1680,236 @@ fn verify_admission(
     ));
     Ok(())
 }
+
+#[path = "support/umac_recovery.rs"]
+mod recovery_fixture;
+
+struct RecoveryOps<F> {
+    firmware: recovery_fixture::Firmware,
+    action: F,
+}
+
+use wireless_ath12k::htt::umac_recovery::PairOps;
+
+impl<F> PairOps for RecoveryOps<F>
+where
+    F: FnMut(&wireless_ath12k::htt::umac_recovery::StagePermit) -> Result<(), String>,
+{
+    type Error = String;
+
+    fn now_ns(&mut self) -> Result<u64, Self::Error> {
+        check(self.firmware.now_ns())
+    }
+    fn observe(
+        &mut self,
+        setup: wireless_ath12k::htt::umac_recovery::Setup,
+    ) -> Result<Option<wireless_ath12k::htt::umac_recovery::Observation>, Self::Error> {
+        check(self.firmware.observe(setup))
+    }
+    fn consume_initiation(
+        &mut self,
+        observation: wireless_ath12k::htt::umac_recovery::Observation,
+    ) -> Result<(), Self::Error> {
+        check(self.firmware.consume_initiation(observation))
+    }
+    fn publish_start(
+        &mut self,
+        start: wireless_ath12k::htt::umac_recovery::Start,
+    ) -> Result<bool, Self::Error> {
+        check(self.firmware.publish_start(start))
+    }
+    fn host_stage(
+        &mut self,
+        permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+    ) -> Result<bool, Self::Error> {
+        use wireless_ath12k::htt::umac_recovery::Stage;
+        if permit.stage() == Stage::PostResetStart && permit.setup() == self.firmware.members[0] {
+            (self.action)(permit)?;
+        }
+        Ok(true)
+    }
+    fn acknowledge(
+        &mut self,
+        ack: wireless_ath12k::htt::umac_recovery::Acknowledgement,
+    ) -> Result<(), Self::Error> {
+        check(self.firmware.acknowledge(ack))
+    }
+}
+
+fn recovery_stage(
+    action: impl FnMut(&wireless_ath12k::htt::umac_recovery::StagePermit) -> Result<(), String>,
+) -> Result<(), String> {
+    use wireless_ath12k::{
+        ce_hw::Chip,
+        htt::umac_recovery::{Pair, PairProgress, Setup, Stage},
+        srng_hw::DmaRegion,
+    };
+    let a = check(Setup::new(
+        boot(1)?,
+        check(DmaRegion::new(0x1234_8000, 12))?,
+        Chip::Ipq5332,
+    ))?;
+    let b = check(Setup::new(
+        boot(2)?,
+        check(DmaRegion::new(0x1234_9000, 12))?,
+        Chip::Qcn6432,
+    ))?;
+    let mut pair = check(Pair::new(a, b, nz64(100_000_000)?))?;
+    let mut ops = RecoveryOps {
+        firmware: recovery_fixture::Firmware::new([a, b]),
+        action,
+    };
+    ops.firmware.request(0, 8);
+    assert_eq!(check(pair.advance(&mut ops))?, PairProgress::Started);
+    for stage in [
+        Stage::PreReset,
+        Stage::PostResetStart,
+        Stage::PostResetComplete,
+    ] {
+        for index in 0..2 {
+            ops.firmware.words[index][8..12].fill(0);
+            ops.firmware.request(index, stage as u32);
+        }
+        assert_eq!(
+            check(pair.advance(&mut ops))?,
+            PairProgress::StageReady(stage)
+        );
+        assert_eq!(
+            check(pair.advance(&mut ops))?,
+            PairProgress::Acknowledged(stage)
+        );
+    }
+    for words in &mut ops.firmware.words {
+        words[8..12].fill(0);
+    }
+    assert_eq!(check(pair.advance(&mut ops))?, PairProgress::Recovered);
+    Ok(())
+}
+
+#[test]
+fn reset_reconciles_exact_local_link_claims() -> Result<(), String> {
+    recovery_stage(|permit| {
+        reset_reclaims_partial_chain(permit)?;
+        reset_reclaims_pending_return(permit)
+    })
+}
+
+fn reset_reclaims_partial_chain(
+    permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+) -> Result<(), String> {
+    use wireless_ath12k::rx_link::{Chain, RecoveryError, StepError};
+    let producer = boot(1)?;
+    let stride = NonZeroU32::new(64).ok_or("stride")?;
+    let pages = [check(ConversionPage::new(30, nz64(0x10000)?, stride))?];
+    let directory = check(Directory::new(producer, pages.as_slice()))?;
+    let mut links = [None; LINKS];
+    links[5] = Some(Link { device: 0, pdev: 0 });
+    let group = check(routing_fixture::group([Device { id: 0, directory }], links))?;
+    let bank = check(Bank::new(2, 0x0020_0000, nz16(3)?))?;
+    let root = check(bank.address(0, 1))?;
+    let tail = check(bank.address(1, 1))?;
+    let unrelated = check(bank.address(2, 1))?;
+    let mut states = [State::Vacant; 3];
+    let mut pool = check(Pool::new(producer, bank, 1, &mut states[..]))?;
+    let other = check(pool.claim(arrival(&group, producer, unrelated, 5)?))?;
+    let mut storage = Some(vec![None, None]);
+    let scratch = storage.as_ref().ok_or("scratch")?.as_ptr();
+    let mut chain = check(Chain::new(
+        &mut storage,
+        arrival(&group, producer, root, 5)?,
+    ))?;
+    assert!(!check(
+        chain.advance(&mut pool, |_, _| link_descriptor(Some(tail), &[]))
+    )?);
+    assert!(matches!(
+        chain.advance(&mut pool, |_, _| Err("failed read")),
+        Err(StepError::Read("failed read"))
+    ));
+    let mut chain = Some(chain);
+    let original = pool.states().to_vec();
+    let mut calls = Vec::new();
+    // Fixture: synthetic producers are stopped and no packet pages were
+    // attached. Reclaim exact original bank owners before rebuilding.
+    let result = Chain::reconcile_for_recovery(&mut chain, &mut storage, |claim| {
+        calls.push(claim.address());
+        if claim.address() == tail {
+            return Err("blocked");
+        }
+        pool.reclaim_for_recovery(permit, claim)
+            .map_err(|_| "claim")
+    });
+    assert_eq!(result, Err(RecoveryError::Claim("blocked")));
+    assert_eq!(calls, [root, tail]);
+    assert!(storage.is_none());
+    assert_eq!(pool.states(), &[State::Device, original[1], original[2]]);
+    assert_eq!(
+        check(chain.as_ref().ok_or("chain")?.pending_address())?,
+        tail
+    );
+    // Fixture: the same simulated excluded producers and original bank.
+    check(Chain::reconcile_for_recovery(
+        &mut chain,
+        &mut storage,
+        |claim| {
+            calls.push(claim.address());
+            pool.reclaim_for_recovery(permit, claim)
+        },
+    ))?;
+    assert_eq!(calls, [root, tail, tail]);
+    assert!(chain.is_none());
+    let recovered = storage.as_ref().ok_or("recovered scratch")?;
+    assert_eq!(recovered.as_ptr(), scratch);
+    assert!(recovered.iter().all(Option::is_none));
+    assert_eq!(pool.states(), &[State::Device, State::Device, original[2]]);
+    // An unrelated live claim remains excluded from the rebuilt list.
+    // Fixture: simulated old packet references are all joined.
+    let _receipt = check(pool.reclaim_for_recovery(permit, &other))?;
+    // Fixture: deliberately repeat the original receipt to verify stale
+    // rejection without any device publication.
+    assert_eq!(
+        pool.reclaim_for_recovery(permit, &other),
+        Err(rx_link::Error::StaleClaim)
+    );
+    assert_eq!(pool.states(), &[State::Device; 3]);
+    Ok(())
+}
+
+fn reset_reclaims_pending_return(
+    permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+) -> Result<(), String> {
+    use wireless_ath12k::rx_exception::Returns;
+    let producer = boot(1)?;
+    let stride = NonZeroU32::new(64).ok_or("stride")?;
+    let pages = [check(ConversionPage::new(30, nz64(0x10000)?, stride))?];
+    let directory = check(Directory::new(producer, pages.as_slice()))?;
+    let mut links = [None; LINKS];
+    links[5] = Some(Link { device: 0, pdev: 0 });
+    let group = check(routing_fixture::group([Device { id: 0, directory }], links))?;
+    let bank = check(Bank::new(2, 0x0020_0000, nz16(1)?))?;
+    let address = check(bank.address(0, 1))?;
+    let mut states = [State::Vacant; 1];
+    let mut pool = check(Pool::new(producer, bank, 1, &mut states[..]))?;
+    let claim = check(pool.claim(arrival(&group, producer, address, 5)?))?;
+    let original = pool.states()[0];
+    let mut queue = check(Returns::new([None, None]))?;
+    check(queue.fragment(&mut Some(claim.return_request(Action::ReleaseList))))?;
+    // Fixture: mock reset has excluded all producers and joined pages;
+    // a failed callback must retain the exact return request.
+    assert_eq!(
+        queue.reconcile_for_recovery(|_| Err("blocked")),
+        Err(rx_link::RecoveryError::Claim("blocked"))
+    );
+    assert!(queue.pending());
+    assert_eq!(pool.states(), &[original]);
+    // Fixture: exact bank and original old claim, before reconstruction.
+    check(queue.reconcile_for_recovery(|claim| pool.reclaim_for_recovery(permit, claim)))?;
+    assert!(!queue.pending());
+    assert_eq!(pool.states(), &[State::Device]);
+    // After synthetic reconstruction the same slot can be claimed, but
+    // must use a distinct serial, not the original return's identity.
+    let fresh = check(pool.claim(arrival(&group, producer, address, 5)?))?;
+    assert_ne!(pool.states()[0], original);
+    check(queue.fragment(&mut Some(fresh.return_request(Action::Idle))))?;
+    assert!(queue.pending());
+    Ok(())
+}
