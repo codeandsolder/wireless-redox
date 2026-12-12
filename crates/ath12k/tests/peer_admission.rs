@@ -444,6 +444,52 @@ fn apply_fetch_step(
     Ok(())
 }
 
+fn check_fetch_wire(
+    family: PeerMlo,
+    member: usize,
+    index: usize,
+    op: wireless_ath12k::dp_hw::peer::admission::fetch::FetchWrite,
+) -> Result<(), String> {
+    let expected_register = match (family, member, index, op.kind()) {
+        (PeerMlo::RxDmaReo, 0, 2, FetchControl::Timer) => 0x00a3_8150_u32,
+        (PeerMlo::RxDmaReo, 1, 3, FetchControl::Timer) => 0x00a3_81e0,
+        (PeerMlo::RxDmaReo, 0, 0, FetchControl::Interval) => 0x0094_286c,
+        (PeerMlo::RxDmaReo, 1, 1, FetchControl::Interval) => 0x0094_28fc,
+        (PeerMlo::RxDmaReo, 0, 2, FetchControl::Interval) => 0x00a3_8184,
+        (PeerMlo::RxDmaReo, 1, 3, FetchControl::Interval) => 0x00a3_8214,
+        (PeerMlo::Tqm, 0, 2, FetchControl::Timer) => 0x00a3_c544,
+        (PeerMlo::Tqm, 1, 3, FetchControl::Timer) => 0x00a3_c5d8,
+        (PeerMlo::Tqm, 0, 0, FetchControl::Interval) => 0x00a3_c698,
+        (PeerMlo::Tqm, 1, 1, FetchControl::Interval) => 0x00a3_c72c,
+        (PeerMlo::Tqm, 0, 2, FetchControl::Interval) => 0x00a3_c578,
+        (PeerMlo::Tqm, 1, 3, FetchControl::Interval) => 0x00a3_c60c,
+        _ => return Err("unexpected fetch control".into()),
+    };
+    assert_eq!(
+        op.register()
+            .map(wireless_ath12k::qmi::diagnostic::RegisterWord::offset),
+        Some(expected_register)
+    );
+    let mut wire = [0; 30];
+    assert_eq!(
+        Command::MloFetch(op)
+            .encode(0xabcd, &mut wire)
+            .map_err(|e| format!("{e:?}"))?,
+        30
+    );
+
+    let expected_payload = if op.kind() == FetchControl::Timer {
+        [0; 4]
+    } else {
+        [5, 4, 10, 0]
+    };
+    assert_eq!(&wire[..10], &[0, 0xcd, 0xab, 0x31, 0, 23, 0, 1, 4, 0]);
+    assert_eq!(&wire[10..14], &expected_register.to_le_bytes());
+    assert_eq!(&wire[14..26], &[2, 4, 0, 0, 0, 0, 0, 3, 6, 0, 4, 0]);
+    assert_eq!(&wire[26..], &expected_payload);
+    Ok(())
+}
+
 #[test]
 fn vendor_fetch_closure_clears_both_ends_before_source_first_enable() -> Result<(), String> {
     for family in [PeerMlo::RxDmaReo, PeerMlo::Tqm] {
@@ -482,45 +528,7 @@ fn vendor_fetch_closure_clears_both_ends_before_source_first_enable() -> Result<
                             0x000a_0405
                         }
                     );
-                    let expected_register = match (family, member, index, op.kind()) {
-                        (PeerMlo::RxDmaReo, 0, 2, FetchControl::Timer) => 0x00a3_8150_u32,
-                        (PeerMlo::RxDmaReo, 1, 3, FetchControl::Timer) => 0x00a3_81e0,
-                        (PeerMlo::RxDmaReo, 0, 0, FetchControl::Interval) => 0x0094_286c,
-                        (PeerMlo::RxDmaReo, 1, 1, FetchControl::Interval) => 0x0094_28fc,
-                        (PeerMlo::RxDmaReo, 0, 2, FetchControl::Interval) => 0x00a3_8184,
-                        (PeerMlo::RxDmaReo, 1, 3, FetchControl::Interval) => 0x00a3_8214,
-                        (PeerMlo::Tqm, 0, 2, FetchControl::Timer) => 0x00a3_c544,
-                        (PeerMlo::Tqm, 1, 3, FetchControl::Timer) => 0x00a3_c5d8,
-                        (PeerMlo::Tqm, 0, 0, FetchControl::Interval) => 0x00a3_c698,
-                        (PeerMlo::Tqm, 1, 1, FetchControl::Interval) => 0x00a3_c72c,
-                        (PeerMlo::Tqm, 0, 2, FetchControl::Interval) => 0x00a3_c578,
-                        (PeerMlo::Tqm, 1, 3, FetchControl::Interval) => 0x00a3_c60c,
-                        _ => return Err("unexpected fetch control".into()),
-                    };
-                    assert_eq!(
-                        op.register().map(|reg| reg.offset()),
-                        Some(expected_register)
-                    );
-                    let mut wire = [0; 30];
-                    assert_eq!(
-                        Command::MloFetch(op)
-                            .encode(0xabcd, &mut wire)
-                            .map_err(|e| format!("{e:?}"))?,
-                        30
-                    );
-                    let [a, b, c, d] = expected_register.to_le_bytes();
-                    let [w, x, y, z] = if op.kind() == FetchControl::Timer {
-                        [0; 4]
-                    } else {
-                        [5, 4, 10, 0]
-                    };
-                    assert_eq!(
-                        wire,
-                        [
-                            0, 0xcd, 0xab, 0x31, 0, 23, 0, 1, 4, 0, a, b, c, d, 2, 4, 0, 0, 0, 0,
-                            0, 3, 6, 0, 4, 0, w, x, y, z
-                        ]
-                    );
+                    check_fetch_wire(family, member, index, op)?;
                 }
                 Step::Enable(op) => {
                     assert_eq!(kind, None);
