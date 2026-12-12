@@ -1615,3 +1615,49 @@ one unreadable hexadecimal test literal, fixed in 01ab6433 (test
 only, no module source change). Strict all-target ath12k Clippy
 passed on the pinned nightly. The replacement linked build continues
 against exact d4130ff6, preserving the isolated experiment.
+
+#### Vendor stage-ten idle predicates
+
+The later dispatcher is not just another reset-register write.
+PD1 b014dd9c table b04341dc (file offset 0x4371dc) and PD2
+d0168b38 table d0495114 (file offset 0x498114) dispatch stages
+10..14. Their first entries b014ddd4/d0168b70 call
+b014dc64/d01689e0. On the common branch, b0062780/d0068690
+poll device words 0x906020 and 0x909020 for mask 0x01800000,
+with 1000 iterations and delay(10). Each successful word is
+latched, so this is not necessarily a simultaneous sample.
+The following b0062750/d006865c requires the full word
+0x9030a4 == 0x7f, also bounded to 1000 iterations.
+The watchdog log (PD1 descriptor b05504d0 at b006d06c..b006d0a0,
+PD2 d05ce500 at d0073a2c..d0073a60) independently identifies
+the first two registers as dmcmn_idle_wlan0 and dmcmn_idle_wlan1.
+The active-PMAC branch instead uses b006270c/d0068618 to poll
+PMAC0+0x9288 (0xa89288) for mask 0x01800000. Further conditions
+in b006263c/d0068548 and b00624f0/d0068410 remain to be mapped.
+The common-branch failure assertion is conditional on config byte
+bit 3; initialized bytes b0471da5/d04d96cd both equal 0x02,
+so a successful vendor recovery alone cannot prove these checks
+passed. Runtime configuration may differ. These read predicates
+provide concrete next observations, not proof of DMA isolation.
+
+#### PMAC bit-12 candidate qualified and armed
+
+2026-12-12 17:52:32 UTC: exact driver d4130ff6722ade7b1ca7306cf03a9de4eb9094ab
+linked successfully. Test-only literal correction 01ab6433 passed
+strict all-target Clippy and 13 QMI tests; original 87 focused tests
+passed. Host results sealed in admissions/wave7-pmac-bit12-20261212/host-results.sha256.
+Module 271590a192710805097d744216fc5671c5c96784f00385ed1bea24db4cac847e,
+note 5350c881db0a3d6ce557fbd844b874e4f181c9d151a8db09f0611dba6545b112.
+ABI closure and 3444 function stack frames passed (maximum 2048).
+Known non-allocatable .stack_sizes modpost warning; no link failure.
+Temporary helper worktree/build directories removed.
+Old armed and terminal receipts, host and module receipts verified.
+Parked boot f4cf0278-7193-495d-9e1e-526ccdfd078c, original kernel
+notes, three running remoteprocs and decoded stock environment
+matched the previous trial except for boot UUID. Reused sealed
+one-shot trial.setenv; complete armed environment exactly matched
+the prior sealed environment. FIT unchanged. Physical receipt:
+admissions/wave7-pmac-bit12-physical-trial-20261212/armed.sha256.
+Awaiting operator full cold power transition. No diagnostic module
+insertion in the old powered epoch. Stage-ten observations and
+WSIB reset intentionally deferred until this isolated test returns.
