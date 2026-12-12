@@ -153,14 +153,18 @@ impl Group {
         if state.native.status() == Status::Collecting {
             boot.observe_group(&mut state.native)?;
             match state.native.seal() {
-                Ok(()) => {
-                    let group = state.native.mlo_startup()?;
-                    state.datapath.configure_mlo(group);
-                    state.wake_all();
-                }
+                Ok(()) => (),
                 Err(qmi_group::Error::Incomplete) => return Ok(None),
                 Err(error) => return Err(error.into()),
             }
+        }
+        // Sealing the QMI intersection does not itself configure the
+        // physical MLO barrier. Never publish host capabilities after a
+        // failed derivation, including on a later member's callback.
+        if !state.datapath.mlo_configured() {
+            let group = state.native.mlo_startup()?;
+            state.datapath.configure_mlo(group)?;
+            state.wake_all();
         }
         boot.prepare_host(&state.native, settings, output).map(Some)
     }

@@ -468,3 +468,38 @@ fn hardware_setup_uses_sealed_qmi_link_inventory_and_mode() -> Result<(), String
     }
     Ok(())
 }
+
+#[test]
+fn multi_chip_hardware_setup_rejects_unsupported_radio_geometry() -> Result<(), Error> {
+    let physical = physical(true)?;
+    let mut group = connected_group(7, &physical, &[A, B], false)?;
+    group.observe(
+        origin(A),
+        PhyResponse {
+            radios: Some(2),
+            ..PHY
+        },
+        REGISTERED,
+    )?;
+    group.observe(origin(B), PHY, REGISTERED)?;
+    group.seal()?;
+    // The QMI advertisement can represent this geometry, but a driver
+    // selecting one radio per physical device cannot mint a partial
+    // MLO setup group or silently treat it as disabled.
+    assert!(matches!(group.mlo_startup(), Err(Error::InventoryMismatch)));
+    assert!(matches!(group.mlo_startup(), Err(Error::InventoryMismatch)));
+
+    let mut disabled = connected_group(7, &physical, &[A, B], true)?;
+    disabled.observe(
+        origin(A),
+        PhyResponse {
+            radios: Some(2),
+            ..PHY
+        },
+        REGISTERED,
+    )?;
+    disabled.observe(origin(B), PHY, REGISTERED)?;
+    disabled.seal()?;
+    assert!(disabled.mlo_startup()?.is_none());
+    Ok(())
+}
