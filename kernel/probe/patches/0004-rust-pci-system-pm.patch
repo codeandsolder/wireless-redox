@@ -1,0 +1,193 @@
+--- a/rust/kernel/pci.rs
++++ b/rust/kernel/pci.rs
+@@ -47,6 +47,9 @@
+             (*pdrv.get()).probe = Some(Self::probe_callback);
+             (*pdrv.get()).remove = Some(Self::remove_callback);
+             (*pdrv.get()).id_table = T::ID_TABLE.as_ptr();
++            if T::SYSTEM_PM {
++                (*pdrv.get()).driver.pm = Self::SYSTEM_PM_OPS;
++            }
+         }
+ 
+         // SAFETY: `pdrv` is guaranteed to be a valid `RegType`.
+@@ -62,6 +65,110 @@
+ }
+ 
+ impl<T: Driver + 'static> Adapter<T> {
++    // Normal (sleepable) system sleep phases only. PCI core owns the
++    // bus-level noirq transitions and standard configuration restoration.
++    // Runtime PM is a separate contract and is not enabled by these hooks.
++    const SYSTEM_PM_OPS: &'static bindings::dev_pm_ops = &bindings::dev_pm_ops {
++        prepare: None,
++        complete: None,
++        suspend: Some(Self::suspend_callback),
++        resume: Some(Self::resume_callback),
++        freeze: Some(Self::freeze_callback),
++        thaw: Some(Self::thaw_callback),
++        poweroff: Some(Self::poweroff_callback),
++        restore: Some(Self::restore_callback),
++        suspend_late: None,
++        resume_early: None,
++        freeze_late: None,
++        thaw_early: None,
++        poweroff_late: None,
++        restore_early: None,
++        suspend_noirq: None,
++        resume_noirq: None,
++        freeze_noirq: None,
++        thaw_noirq: None,
++        poweroff_noirq: None,
++        restore_noirq: None,
++        runtime_suspend: None,
++        runtime_resume: None,
++        runtime_idle: None,
++    };
++
++    // SAFETY: Only the normal system-sleep callbacks below may call
++    // this helper. The device PM core holds the original device lock;
++    // binding removal and drvdata replacement cannot race the borrow.
++    unsafe fn system_pm_callback(
++        dev: *mut bindings::device,
++        operation: impl FnOnce(&Device<device::Core>, Pin<&T>) -> Result,
++    ) -> c_int {
++        // SAFETY: These callbacks are installed only on a PCI driver.
++        // The PM core supplies its bound struct device, embedded in a
++        // live pci_dev, after successful probe and before removal.
++        let pdev = unsafe { container_of!(dev, bindings::pci_dev, dev) };
++        let pdev = unsafe { &*pdev.cast::<Device<device::CoreInternal>>() };
++        // SAFETY: Probe stored exactly Pin<KBox<T>> and the device
++        // lock excludes unbind. Borrow, never consume the drvdata.
++        let data = unsafe { pdev.as_ref().drvdata_borrow::<Pin<KBox<T>>>() };
++        from_result(|| {
++            operation(pdev, data)?;
++            Ok(0)
++        })
++    }
++
++    unsafe extern "C" fn suspend_callback(dev: *mut bindings::device) -> c_int {
++        // SAFETY: Called by the normal PCI system-suspend path.
++        unsafe {
++            Self::system_pm_callback(dev, |pdev, data| {
++                T::system_sleep(pdev, data, SystemSleep::Suspend)
++            })
++        }
++    }
++
++    unsafe extern "C" fn resume_callback(dev: *mut bindings::device) -> c_int {
++        // SAFETY: Called by the normal PCI system-resume path.
++        unsafe {
++            Self::system_pm_callback(dev, |pdev, data| {
++                T::system_wake(pdev, data, SystemWake::Resume)
++            })
++        }
++    }
++
++    unsafe extern "C" fn freeze_callback(dev: *mut bindings::device) -> c_int {
++        // SAFETY: Called by the normal PCI hibernation-freeze path.
++        unsafe {
++            Self::system_pm_callback(dev, |pdev, data| {
++                T::system_sleep(pdev, data, SystemSleep::Freeze)
++            })
++        }
++    }
++
++    unsafe extern "C" fn thaw_callback(dev: *mut bindings::device) -> c_int {
++        // SAFETY: Called by the normal PCI hibernation-thaw path.
++        unsafe {
++            Self::system_pm_callback(dev, |pdev, data| {
++                T::system_wake(pdev, data, SystemWake::Thaw)
++            })
++        }
++    }
++
++    unsafe extern "C" fn poweroff_callback(dev: *mut bindings::device) -> c_int {
++        // SAFETY: Called by the normal PCI hibernation-poweroff path.
++        unsafe {
++            Self::system_pm_callback(dev, |pdev, data| {
++                T::system_sleep(pdev, data, SystemSleep::Poweroff)
++            })
++        }
++    }
++
++    unsafe extern "C" fn restore_callback(dev: *mut bindings::device) -> c_int {
++        // SAFETY: Called by the normal PCI hibernation-restore path.
++        unsafe {
++            Self::system_pm_callback(dev, |pdev, data| {
++                T::system_wake(pdev, data, SystemWake::Restore)
++            })
++        }
++    }
++
+     extern "C" fn probe_callback(
+         pdev: *mut bindings::pci_dev,
+         id: *const bindings::pci_device_id,
+@@ -221,6 +328,28 @@
+     };
+ }
+ 
++/// Sleepable system power-management operation on a bound PCI device.
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub enum SystemSleep {
++    /// Suspend to RAM or suspend-to-idle.
++    Suspend,
++    /// Quiesce before creating a hibernation image.
++    Freeze,
++    /// Quiesce before powering off after hibernation.
++    Poweroff,
++}
++
++/// Sleepable system power-management operation restoring a bound PCI device.
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub enum SystemWake {
++    /// Resume from suspend, including suspend rollback.
++    Resume,
++    /// Resume the original running image after hibernation freeze.
++    Thaw,
++    /// Restore a hibernation image; hardware retention is not implied.
++    Restore,
++}
++
+ /// The PCI driver trait.
+ ///
+ /// # Examples
+@@ -268,6 +397,40 @@
+     /// The table of device ids supported by the driver.
+     const ID_TABLE: IdTable<Self::IdInfo>;
+ 
++    /// Install normal, sleepable system PM callbacks before registration.
++    /// Drivers opt in explicitly; runtime PM and noirq callbacks are
++    /// separate contracts. Unsupported transitions must return an error.
++    const SYSTEM_PM: bool = false;
++
++    /// Quiesce the original bound device for a system sleep transition.
++    ///
++    /// The device mutex is held, and the PCI core still owns bus power
++    /// and standard configuration. The driver must leave a failed
++    /// suspend in a recoverable state because its wake callback is not
++    /// guaranteed to run after a failure.
++    fn system_sleep(
++        dev: &Device<device::Core>,
++        this: Pin<&Self>,
++        transition: SystemSleep,
++    ) -> Result {
++        let _ = (dev, this, transition);
++        Err(crate::error::Error::from_errno(
++            -(bindings::EOPNOTSUPP as c_int),
++        ))
++    }
++
++    /// Restore the original bound device after a system sleep transition.
++    ///
++    /// The device mutex is held, standard PCI configuration has been
++    /// restored by the PCI core, and the driver retains its original
++    /// private data. A hibernation restore may require a new hardware epoch.
++    fn system_wake(dev: &Device<device::Core>, this: Pin<&Self>, transition: SystemWake) -> Result {
++        let _ = (dev, this, transition);
++        Err(crate::error::Error::from_errno(
++            -(bindings::EOPNOTSUPP as c_int),
++        ))
++    }
++
+     /// PCI driver probe.
+     ///
+     /// Called when a new pci device is added or discovered. Implementers should
