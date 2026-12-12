@@ -384,7 +384,7 @@ fn held_reo_reports_engine_change_without_confusing_idle_or_enable() -> Result<(
 // exercise the proposed sequence rather than claim physical fetch-stop.
 use wireless_ath12k::{
     dp_hw::peer::admission::fetch::{
-        Error as FetchError, FetchControl, FetchSession, Prefetch, Step,
+        Error as FetchError, FetchControl, FetchSession, Prefetch, PrefetchSample, Step,
     },
     qmi::diagnostic::{ConsumerPrefetch, ReadResult},
 };
@@ -392,16 +392,21 @@ use wireless_ath12k::{
 fn synthetic_prefetch(samples: &[Sample; 2]) -> Prefetch {
     samples.each_ref().map(|sample| {
         let rings = sample.family.rings(sample.chip);
-        core::array::from_fn(|index| {
-            rings[index].consumer_prefetch().map(|_| ConsumerPrefetch {
-                timer: ReadResult::Word(if sample.endpoints[index].geometry.configured() {
-                    3
-                } else {
-                    0
-                }),
-                status: ReadResult::Word(0),
-            })
-        })
+        PrefetchSample {
+            boot: sample.boot,
+            chip: sample.chip,
+            family: sample.family,
+            consumers: core::array::from_fn(|index| {
+                rings[index].consumer_prefetch().map(|_| ConsumerPrefetch {
+                    timer: ReadResult::Word(if sample.endpoints[index].geometry.configured() {
+                        3
+                    } else {
+                        0
+                    }),
+                    status: ReadResult::Word(0),
+                })
+            }),
+        }
     })
 }
 
@@ -427,7 +432,7 @@ fn apply_fetch_step(
     match step {
         Step::Fetch(op) => match op.kind() {
             FetchControl::Timer => {
-                prefetch[member][index]
+                prefetch[member].consumers[index]
                     .as_mut()
                     .ok_or("not a consumer")?
                     .timer = ReadResult::Word(op.word())
@@ -512,7 +517,7 @@ fn vendor_fetch_closure_clears_both_ends_before_source_first_enable() -> Result<
         }
         assert_eq!(session.verify_host(&independent, &prefetch), Ok(()));
         // The timer is independently held, not just inferred from enable.
-        prefetch[0][2].as_mut().ok_or("timer")?.timer = ReadResult::Word(3);
+        prefetch[0].consumers[2].as_mut().ok_or("timer")?.timer = ReadResult::Word(3);
         assert_eq!(
             session.verify_host(&independent, &prefetch),
             Err(FetchError::TimerChanged {
@@ -522,7 +527,7 @@ fn vendor_fetch_closure_clears_both_ends_before_source_first_enable() -> Result<
                 observed: 3,
             })
         );
-        prefetch[0][2].as_mut().ok_or("timer")?.timer = ReadResult::Word(0);
+        prefetch[0].consumers[2].as_mut().ok_or("timer")?.timer = ReadResult::Word(0);
         let target = match &mut independent[0].endpoints {
             HostEndpoints::Reo(rings) => &mut rings[0],
             HostEndpoints::Tqm(rings) => &mut rings[2],
@@ -549,13 +554,13 @@ fn fetch_closure_rejects_unavailable_or_nonempty_prefetch_and_early_foreign_chan
     let initial = samples(family, 0)?;
     let mut prefetch = synthetic_prefetch(&initial);
     let mut bad = prefetch;
-    bad[0][2].as_mut().ok_or("timer")?.status = ReadResult::Unavailable(0xdead_c0de);
+    bad[0].consumers[2].as_mut().ok_or("timer")?.status = ReadResult::Unavailable(0xdead_c0de);
     assert!(matches!(
         FetchSession::new(ORIGINS, initial, &bad),
         Err(FetchError::Prefetch { member: 0, .. })
     ));
     bad = prefetch;
-    bad[0][2].as_mut().ok_or("timer")?.status = ReadResult::Word(0x0001_0000);
+    bad[0].consumers[2].as_mut().ok_or("timer")?.status = ReadResult::Word(0x0001_0000);
     assert!(matches!(
         FetchSession::new(ORIGINS, initial, &bad),
         Err(FetchError::Prefetched {
@@ -593,7 +598,7 @@ fn fetch_closure_rejects_unavailable_or_nonempty_prefetch_and_early_foreign_chan
         .ok_or("second timer")?;
     apply_fetch_step(&mut current, &mut prefetch, second)?;
     // Reopened earlier timer blocks the next interval operation.
-    prefetch[0][2].as_mut().ok_or("timer")?.timer = ReadResult::Word(3);
+    prefetch[0].consumers[2].as_mut().ok_or("timer")?.timer = ReadResult::Word(3);
     assert!(matches!(
         session.next(&current, &prefetch),
         Err(FetchError::TimerChanged {
@@ -623,7 +628,7 @@ fn fetch_closure_skips_already_held_controls_and_never_touches_dormant_rings() -
     let mut prefetch = synthetic_prefetch(&initial);
     for (member, sample) in initial.iter().enumerate() {
         for (index, endpoint) in sample.endpoints.iter().enumerate() {
-            if let Some(value) = &mut prefetch[member][index] {
+            if let Some(value) = &mut prefetch[member].consumers[index] {
                 // A dormant control may be nonzero but does not name a ring.
                 value.timer = ReadResult::Word(if endpoint.geometry.configured() { 0 } else { 3 });
             }
@@ -641,5 +646,52 @@ fn fetch_closure_skips_already_held_controls_and_never_touches_dormant_rings() -
     }
     assert_eq!(session.next(&current, &prefetch), Ok(None));
     assert!(session.complete());
+    Ok(())
+}
+
+#[test]
+fn fetch_samples_read_only_original_consumer_registers_and_reject_foreign_origin()
+-> Result<(), String> {
+    let family = PeerMlo::Tqm;
+    let initial = samples(family, 0)?;
+    let mut prefetch = synthetic_prefetch(&initial);
+    let mut offsets = Vec::new();
+    let sampled = PrefetchSample::read(BOOTS[1], CHIPS[1], family, |reg| {
+        offsets.push(reg.offset());
+        Ok::<_, String>(ReadResult::Word(0))
+    })?;
+    assert_eq!(
+        offsets,
+        [0x00a3_c548, 0x00a3_c54c, 0x00a3_c5d8, 0x00a3_c5dc]
+    );
+    assert!(sampled.consumers[..2].iter().all(Option::is_none));
+    let mut session =
+        FetchSession::new(ORIGINS, initial, &prefetch).map_err(|e| format!("{e:?}"))?;
+    prefetch[1].boot = BOOTS[0];
+    assert!(matches!(
+        session.next(&initial, &prefetch),
+        Err(FetchError::Admission(Error::Topology(
+            TopologyError::Foreign
+        )))
+    ));
+    assert_eq!(session.pending(), None);
+    prefetch[1].boot = BOOTS[1];
+    prefetch[1].chip = CHIPS[0];
+    assert!(matches!(
+        session.next(&initial, &prefetch),
+        Err(FetchError::Admission(Error::Topology(
+            TopologyError::Foreign
+        )))
+    ));
+    assert_eq!(session.pending(), None);
+    prefetch[1].chip = CHIPS[1];
+    prefetch[1].family = PeerMlo::RxDmaReo;
+    assert!(matches!(
+        session.next(&initial, &prefetch),
+        Err(FetchError::Admission(Error::Topology(
+            TopologyError::Foreign
+        )))
+    ));
+    assert_eq!(session.pending(), None);
     Ok(())
 }

@@ -7,13 +7,67 @@
 
 use super::{Error as AdmissionError, HostEndpoints, HostSample, Operation, Sample, Session};
 use crate::{
+    ce_hw::Chip,
     firmware_boot::Off,
-    qmi::diagnostic::{ConsumerPrefetch, MloEngineWord, MloRing, ReadResult, RegisterWord},
+    qmi::diagnostic::{
+        ConsumerPrefetch, MloEngineWord, MloRing, PeerMlo, ReadResult, RegisterWord,
+    },
     qmi_session::Identity,
+    transport::BootIdentity,
 };
 
-/// Additional consumer observations, in the same local endpoint order as Sample.
-pub type Prefetch = [[Option<ConsumerPrefetch>; 4]; 2];
+/// Additional consumer observations from one original physical incarnation.
+/// The caller acquires these on the same original lane as the endpoint sample.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PrefetchSample {
+    /// Original device boot.
+    pub boot: BootIdentity,
+    /// Original chip layout.
+    pub chip: Chip,
+    /// Original peer link family.
+    pub family: PeerMlo,
+    /// Local endpoints in producer-first order, with consumer-only values.
+    pub consumers: [Option<ConsumerPrefetch>; 4],
+}
+
+impl PrefetchSample {
+    /// Sample the original consumer registers, not the producer registers.
+    ///
+    /// # Errors
+    /// An original register read failed.
+    pub fn read<E>(
+        boot: BootIdentity,
+        chip: Chip,
+        family: PeerMlo,
+        mut read: impl FnMut(RegisterWord) -> Result<ReadResult, E>,
+    ) -> Result<Self, E> {
+        let mut consumers = [None; 4];
+        for (ring, slot) in family.rings(chip).into_iter().zip(&mut consumers) {
+            *slot = ConsumerPrefetch::read(ring, &mut read)?;
+        }
+        Ok(Self {
+            boot,
+            chip,
+            family,
+            consumers,
+        })
+    }
+
+    fn verify_origin(&self, original: &Sample) -> Result<(), Error> {
+        if self.boot != original.boot
+            || self.chip != original.chip
+            || self.family != original.family
+        {
+            return Err(
+                AdmissionError::Topology(crate::dp_hw::peer::TopologyError::Foreign).into(),
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Additional original consumer observations in group member order.
+pub type Prefetch = [PrefetchSample; 2];
 type Timers = [[Option<u32>; 4]; 2];
 
 /// A proposed register change on one original local endpoint.
@@ -205,8 +259,9 @@ impl FetchSession {
         let session = Session::new(origins, original)?;
         let mut timers = [[None; 4]; 2];
         for (member, sample) in original.iter().enumerate() {
+            prefetch[member].verify_origin(sample)?;
             for (index, ring) in sample.family.rings(sample.chip).into_iter().enumerate() {
-                timers[member][index] = timer(member, ring, prefetch[member][index])?;
+                timers[member][index] = timer(member, ring, prefetch[member].consumers[index])?;
             }
         }
         Ok(Self {
@@ -245,19 +300,26 @@ impl FetchSession {
 
     fn verify_timers(&self, prefetch: &Prefetch, expected: &Timers) -> Result<(), Error> {
         for (member, sample) in self.original().iter().enumerate() {
+            prefetch[member].verify_origin(sample)?;
             for (index, ring) in sample.family.rings(sample.chip).into_iter().enumerate() {
                 verify_timer(
                     member,
                     ring,
                     expected[member][index],
-                    prefetch[member][index],
+                    prefetch[member].consumers[index],
                 )?;
             }
         }
         Ok(())
     }
 
-    fn propose(&mut self, member: usize, ring: MloRing, kind: FetchControl, word: u32) -> Step {
+    const fn propose(
+        &mut self,
+        member: usize,
+        ring: MloRing,
+        kind: FetchControl,
+        word: u32,
+    ) -> Step {
         let operation = FetchWrite {
             member,
             origin: self.session.origins[member],
@@ -356,13 +418,14 @@ impl FetchSession {
                 HostEndpoints::Tqm(_) => 0,
             };
             let original = &self.original()[member];
+            prefetch[member].verify_origin(original)?;
             for index in start..4 {
                 let ring = original.family.rings(original.chip)[index];
                 verify_timer(
                     member,
                     ring,
                     self.timers[member][index],
-                    prefetch[member][index],
+                    prefetch[member].consumers[index],
                 )?;
             }
         }

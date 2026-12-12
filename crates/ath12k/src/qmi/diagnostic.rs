@@ -699,6 +699,23 @@ pub struct ConsumerPrefetch {
 }
 
 impl ConsumerPrefetch {
+    /// Read the consumer-only prefetch registers of the exact ring.
+    ///
+    /// # Errors
+    /// The original firmware diagnostic read failed.
+    pub fn read<E>(
+        ring: MloRing,
+        mut read: impl FnMut(RegisterWord) -> Result<ReadResult, E>,
+    ) -> Result<Option<Self>, E> {
+        match ring.consumer_prefetch() {
+            Some([timer, status]) => Ok(Some(Self {
+                timer: read(timer)?,
+                status: read(status)?,
+            })),
+            None => Ok(None),
+        }
+    }
+
     /// Configured timer mode (three bits).
     #[must_use]
     pub const fn mode(self) -> Option<u32> {
@@ -746,13 +763,7 @@ impl MloFetchSample {
         mut read: impl FnMut(RegisterWord) -> Result<ReadResult, E>,
     ) -> Result<Self, E> {
         let engine = read(ring.engine())?;
-        let prefetch = match ring.consumer_prefetch() {
-            Some([timer, status]) => Some(ConsumerPrefetch {
-                timer: read(timer)?,
-                status: read(status)?,
-            }),
-            None => None,
-        };
+        let prefetch = ConsumerPrefetch::read(ring, read)?;
         Ok(Self { engine, prefetch })
     }
 }
