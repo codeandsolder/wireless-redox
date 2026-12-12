@@ -501,59 +501,7 @@ mod hif {
                 Ok(GateObservation::Pending)
             );
             check_gate_access(layout, expected, sample);
-            for (address, count) in [(0x0225_fef4, 2), (0x0225_ff00, 4)] {
-                for byte in 0..count {
-                    for changed_sample in [1, 2] {
-                        let mut seen = 0;
-                        assert_eq!(
-                            layout.observe(expected, |addr| {
-                                let value = sample(addr)?;
-                                if addr == address {
-                                    seen += 1;
-                                    if seen == changed_sample {
-                                        return Ok(value ^ (1 << (byte * 8)));
-                                    }
-                                }
-                                Ok(value)
-                            }),
-                            Ok(GateObservation::Pending)
-                        );
-                    }
-                    assert_eq!(
-                        layout.observe(expected, |addr| {
-                            let value = sample(addr)?;
-                            Ok(if addr == address {
-                                value | (2 << (byte * 8))
-                            } else {
-                                value
-                            })
-                        }),
-                        Ok(GateObservation::LayoutMismatch)
-                    );
-                }
-            }
-            // The high two bytes are separate inhibit reasons, not HIF.
-            assert_eq!(
-                layout.observe(expected, |addr| {
-                    let value = sample(addr)?;
-                    Ok(if addr == 0x0225_fef4 {
-                        value | 0x0101_0000
-                    } else {
-                        value
-                    })
-                }),
-                Ok(GateObservation::Confirmed)
-            );
-            for address in [0x0221_8aa8, 0x0221_8aac] {
-                assert_eq!(
-                    layout.observe(expected, |addr| if addr == address {
-                        Ok(0)
-                    } else {
-                        sample(addr)
-                    }),
-                    Ok(GateObservation::LayoutMismatch)
-                );
-            }
+            check_arb_owner(layout, expected, sample);
             assert_eq!(
                 layout.observe(expected, |addr| if addr == 0x0221_bf78 {
                     Ok(0xe003_08c0)
@@ -665,6 +613,67 @@ mod hif {
         }
         assert_eq!(counts, [[1, 40], [1, 40]]);
         Ok(())
+    }
+
+    fn check_arb_owner(
+        layout: wireless_mt7925::hif::PcieGateLayout,
+        expected: bool,
+        sample: impl Fn(u32) -> Result<u32, u32>,
+    ) {
+        use wireless_mt7925::hif::GateObservation;
+        for (address, count) in [(0x0225_fef4, 2), (0x0225_ff00, 4)] {
+            for byte in 0..count {
+                for changed_sample in [1, 2] {
+                    let mut seen = 0;
+                    assert_eq!(
+                        layout.observe(expected, |addr| -> Result<u32, u32> {
+                            let value = sample(addr)?;
+                            if addr == address {
+                                seen += 1;
+                                if seen == changed_sample {
+                                    return Ok(value ^ (1 << (byte * 8)));
+                                }
+                            }
+                            Ok(value)
+                        }),
+                        Ok(GateObservation::Pending)
+                    );
+                }
+                assert_eq!(
+                    layout.observe(expected, |addr| -> Result<u32, u32> {
+                        let value = sample(addr)?;
+                        Ok(if addr == address {
+                            value | (2 << (byte * 8))
+                        } else {
+                            value
+                        })
+                    }),
+                    Ok(GateObservation::LayoutMismatch)
+                );
+            }
+        }
+        // The high two bytes are separate inhibit reasons, not HIF.
+        assert_eq!(
+            layout.observe(expected, |addr| -> Result<u32, u32> {
+                let value = sample(addr)?;
+                Ok(if addr == 0x0225_fef4 {
+                    value | 0x0101_0000
+                } else {
+                    value
+                })
+            }),
+            Ok(GateObservation::Confirmed)
+        );
+        for address in [0x0221_8aa8, 0x0221_8aac] {
+            assert_eq!(
+                layout.observe(expected, |addr| if addr == address {
+                    Ok(0)
+                } else {
+                    sample(addr)
+                }),
+                Ok(GateObservation::LayoutMismatch)
+            );
+        }
     }
 
     fn check_gate_access(
