@@ -1171,3 +1171,29 @@ and firmware-owned/free-buffer inventory instead. No terminal DMA
 fence. Retained parked epoch, wired management and persistent #404 hold.
 Evidence: admissions/wave7-destination-idle-physical-trial-20261211-1754/
 terminal.sha256 (all entries verified); resumed lease BIifftw9.
+
+### Fourth-image general-enable trial, 2026-12-12
+
+The destination-stop experiment stopped all 18 host rings on each radio
+but did not change the aggregate-idle state. Firmware PD1 and PD2
+pre-reset stages 7/8 independently establish WBM mask 0x1d and REO
+enable bit 0 as additional shutdown operations. Diagnostic source
+7ad3568aa91a9a3ff118d34bbe92ea9d9ddb25c6 applies paired WBM then paired
+REO clears after the existing qualified shutdown sequence, before
+the ordinary idle request. It retains all DMA ownership and validates
+both full register words before and after each operation. This is a
+controlled diagnostic, not yet a production DMA fence.
+
+74 focused hosted tests passed. Strict Clippy passed after doc/const
+qualification on integration branch 91ca0605. Exact candidate linked
+against retained fourth kernel; 3428 frames checked, maximum 2048 bytes.
+Development module contract passed. Module SHA256:
+5583ba5e850f10d1e6aace203cb4f0cd705d172702d1547f33751fc829541753.
+Note SHA256: cd0ee2cd0e79c9faed50965d22bd8d2583bca992323aceb2cf17f0f832d11491.
+Admission: wave7-general-stop-20261212-1523.
+Physical receipt: wave7-general-stop-physical-trial-20261212-1530.
+Previous boot eedc4b29-3cec-4f84-a65e-061d13371338; existing FIT
+097507437b3636c5705ace81ab00cd4ba1904edd1b1727af4db301704a7919fe
+unchanged. No bad blocks or ECC failures, 129 corrected bits.
+Boot environment armed and verified at 2026-12-12T14:31:30Z.
+Awaiting operator full cold transition; no autonomous reboot.
