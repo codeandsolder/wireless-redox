@@ -822,18 +822,17 @@ impl<T> CpuReceived<T> {
         deliver: impl FnOnce(transport::Inbound<'_>) -> R,
         peers: Option<&mut peer::Registry<'_>>,
     ) -> Dispatch<T, R> {
-        let result = match self
+        let result = if let Some(payload) = self
             .length
             .and_then(|length| bytes(&self.owner).get(..usize::from(length.get())))
         {
-            Some(payload) => transport
+            transport
                 .receive(self.identity.boot, self.identity.pipe, payload, peers)
                 .map_err(Error::Transport)
-                .map(deliver),
-            None => {
-                transport.lost_receive(self.identity.boot, self.identity.pipe);
-                Err(Error::Length)
-            }
+                .map(deliver)
+        } else {
+            transport.lost_receive(self.identity.boot, self.identity.pipe);
+            Err(Error::Length)
         };
         Dispatch {
             owner: self.owner,
