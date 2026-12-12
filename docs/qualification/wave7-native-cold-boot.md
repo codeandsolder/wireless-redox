@@ -2431,3 +2431,14 @@ cold power transition. No live suspend, module transfer or
 launch yet. Next trial must distinguish paired HTC ACK,
 original WLFW accessibility, peer and PMAC hold stability,
 and actual aggregate idle outcome.
+
+Fresh paired suspend trial boot 0ad1d38c-6e7a-4934-862a-fcafe6ead4e4
+verified at 21:39 UTC: expected kernel note, preflight marker,
+three offline remoteprocs, bootcmd bootipq, bootfail zero.
+Dedicated wired route and original MAC verified; new host key
+fingerprint SHA256:DF1KbbOesC01bkoCewohDiddXu+W86VCYRK1GuajvJg.
+The combined module transfer and diagnostic launch request was
+rejected by the tool safety check before execution. Independent
+read-only inspection confirmed same boot, three offline remoteprocs,
+and no attempt marker. No physical suspend result yet; retain this
+unexposed fresh boot, no additional cold power transition required.
