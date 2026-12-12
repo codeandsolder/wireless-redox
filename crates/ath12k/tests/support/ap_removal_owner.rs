@@ -1112,3 +1112,73 @@ fn probe_counts_require_original_live_beacon_owner_not_only_firmware_vdev() -> T
         },
     )
 }
+
+#[test]
+fn radar_does_not_revive_reserved_ap_removal() -> Test {
+    use wireless_ath12k::regulatory::Error as RegError;
+    with_ap(|transport, endpoint, registry, ap, [first, _], group| {
+        let snapshot = check(transport.vdev_snapshot(first.target))?;
+        let route = route(registry, ap, first, &snapshot)?;
+        let available = transport.available(endpoint);
+        let mut scratch = [0; MAX_REMOVAL_BYTES];
+        let frame = check(transport.prepare_ap_removal(route, &ie(0), &mut scratch))?;
+        let ticket = frame.ticket();
+        let mut pending = [pending(frame)?];
+        let backend = Backend::default();
+        let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+        let mut tx = check(Tx::new(&mut Some((
+            initialize(HTC_PIPE)?.tx.ok_or("source")?,
+            backend.clone(),
+            &mut slots,
+        ))))?;
+        let reserved = transport.reserved(endpoint);
+        let receipt = regulatory_fixture::radar(transport, endpoint)?;
+        assert_eq!(
+            transport.publish_ap_removal(ticket, route, group, |transport| {
+                tx.submit_htc(HTC_PIPE, transport, &mut pending, None)
+            }),
+            Err(Error::RegulatoryState(RegError::NotProgrammed))
+        );
+        assert_eq!(transport.reserved(endpoint), reserved);
+        assert!(pending[0].is_some());
+        check(transport.complete_radar(receipt))?;
+        assert_eq!(
+            check(
+                transport.publish_ap_removal(ticket, route, group, |transport| {
+                    tx.submit_htc(HTC_PIPE, transport, &mut pending, None)
+                })
+            )?,
+            Err(IoError::Owner(ce_owner::Error::Transport(
+                Error::RegulatoryState(RegError::Stale)
+            )))
+        );
+        assert_eq!(transport.reserved(endpoint), reserved);
+        let send = pending[0].take().ok_or("lost original removal")?;
+        assert_eq!(send.buffer.into_owner(), 99);
+        check(transport.cancel(send.reservation, None))?;
+        assert_eq!(transport.available(endpoint), available);
+        assert_eq!(transport.reserved(endpoint), 0);
+        let fresh = check(transport.prepare_ap_removal(route, &ie(0), &mut scratch))?;
+        let fresh_ticket = fresh.ticket();
+        let mut pending = [self::pending(fresh)?];
+        assert_eq!(
+            check(check(transport.publish_ap_removal(
+                fresh_ticket,
+                route,
+                group,
+                |transport| { tx.submit_htc(HTC_PIPE, transport, &mut pending, None) }
+            ))?)?,
+            1
+        );
+        assert!(pending[0].is_none());
+        backend.remote(4);
+        assert_eq!(check(tx.refresh(HTC_PIPE))?, 1);
+        assert_eq!(
+            check(tx.complete(HTC_PIPE))?
+                .ok_or("fresh removal")?
+                .into_owner(),
+            99
+        );
+        Ok(())
+    })
+}
