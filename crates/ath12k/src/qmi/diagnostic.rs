@@ -186,6 +186,83 @@ impl<const N: usize> PredicateSample<N> {
     }
 }
 
+/// Vendor MXI idle observations, in the three original device domains.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MxiInterface {
+    /// UMAC interface.
+    Umac,
+    /// DMAC interface.
+    Dmac,
+    /// PMAC0 interface.
+    Pmac0,
+}
+
+impl MxiInterface {
+    const fn base(self) -> u32 {
+        match self {
+            Self::Umac => 0x00a3_0000,
+            Self::Dmac => 0x0090_0000,
+            Self::Pmac0 => 0x00a8_3000,
+        }
+    }
+}
+
+/// One sequential observation of the vendor MXI register comparisons.
+/// Unlike the recovery loop, this samples all six words unconditionally;
+/// it neither latches success nor assumes a coherent hardware snapshot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MxiSample {
+    /// Full state word.
+    pub state: ReadResult,
+    /// Four independently read FIFO pointer words in vendor order.
+    pub fifo: [ReadResult; 4],
+    /// Full watchdog word, observed even when state already matches.
+    pub watchdog: ReadResult,
+}
+
+impl MxiSample {
+    /// Sample through the original diagnostic lane.
+    ///
+    /// # Errors
+    /// Transport, protocol, or original owner errors from the reader.
+    pub fn read<E>(
+        interface: MxiInterface,
+        mut read: impl FnMut(RegisterWord) -> Result<ReadResult, E>,
+    ) -> Result<Self, E> {
+        let base = interface.base();
+        let state = read(RegisterWord(base + 0xc4))?;
+        let mut fifo = [ReadResult::Unavailable(u32::MAX); 4];
+        for word in &mut fifo {
+            *word = read(RegisterWord(base + 0x128))?;
+        }
+        let watchdog = read(RegisterWord(base + 0xf8))?;
+        Ok(Self {
+            state,
+            fifo,
+            watchdog,
+        })
+    }
+
+    /// Independent state, FIFO and watchdog comparisons. No DMA witness.
+    #[must_use]
+    pub const fn matches(self) -> [Option<bool>; 3] {
+        let fifo = match self.fifo {
+            [
+                ReadResult::Word(a),
+                ReadResult::Word(b),
+                ReadResult::Word(c),
+                ReadResult::Word(d),
+            ] => Some((((b >> 16) ^ (a >> 24)) | ((c >> 8) ^ d)) & 0x3f == 0),
+            _ => None,
+        };
+        [
+            RegisterPredicate::new(0, u32::MAX, 0x211).evaluate(self.state),
+            fifo,
+            RegisterPredicate::new(0, u32::MAX, 0).evaluate(self.watchdog),
+        ]
+    }
+}
+
 /// Physically qualified TQM prefetch control values for the Wave7 pair.
 ///
 /// The caller must observe original control 1 and close host admission
@@ -298,16 +375,41 @@ impl PreResetWrite {
     }
 }
 
+/// Phase at which the original paired gate operation stopped.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PreResetPhase {
+    /// Read both original words before any writes.
+    Baseline,
+    /// Reobserve the pair before operating on this member.
+    BeforeWrite(usize),
+    /// Submit the single intended write to this member.
+    Write(usize),
+    /// Reobserve the pair after acknowledgement of this member's write.
+    AfterWrite(usize),
+}
+
 /// Failure to establish the original paired control readback.
 /// The cold-only diagnostic owner must retain the epoch on failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PreResetPairError<E> {
     /// Firmware exchange or original owner failed.
-    Access(E),
+    Access {
+        /// Exact phase, including whether a write was attempted.
+        phase: PreResetPhase,
+        /// Original reader or writer error.
+        error: E,
+    },
     /// Original register was inaccessible.
-    Unavailable,
+    Unavailable([u32; 2]),
     /// Either complete original register word changed unexpectedly.
-    Changed,
+    Changed {
+        /// Phase at which the mismatch was observed.
+        phase: PreResetPhase,
+        /// Complete expected paired words.
+        expected: [u32; 2],
+        /// Complete observed paired words.
+        observed: [u32; 2],
+    },
 }
 
 /// Original and held complete words, in physical member order.
@@ -337,24 +439,36 @@ impl PreResetPair {
         mut write: impl FnMut(usize, PreResetWrite) -> Result<(), E>,
     ) -> Result<Self, PreResetPairError<E>> {
         let register = gate.register();
-        let original = read(register).map_err(PreResetPairError::Access)?;
+        let mut read_at =
+            |phase| read(register).map_err(|error| PreResetPairError::Access { phase, error });
+        let original = read_at(PreResetPhase::Baseline)?;
         if original
             .iter()
             .any(|&word| matches!(word, u32::MAX | 0xdead_c0de))
         {
-            return Err(PreResetPairError::Unavailable);
+            return Err(PreResetPairError::Unavailable(original));
         }
+        let mut verify = |phase, expected| {
+            let observed = read_at(phase)?;
+            if observed != expected {
+                return Err(PreResetPairError::Changed {
+                    phase,
+                    expected,
+                    observed,
+                });
+            }
+            Ok(())
+        };
         let mut held = original;
         for (member, word) in original.into_iter().enumerate() {
-            if read(register).map_err(PreResetPairError::Access)? != held {
-                return Err(PreResetPairError::Changed);
-            }
+            verify(PreResetPhase::BeforeWrite(member), held)?;
             if let Some(command) = gate.prepare(word) {
-                write(member, command).map_err(PreResetPairError::Access)?;
+                write(member, command).map_err(|error| PreResetPairError::Access {
+                    phase: PreResetPhase::Write(member),
+                    error,
+                })?;
                 held[member] = command.word();
-                if read(register).map_err(PreResetPairError::Access)? != held {
-                    return Err(PreResetPairError::Changed);
-                }
+                verify(PreResetPhase::AfterWrite(member), held)?;
             }
         }
         Ok(Self {
