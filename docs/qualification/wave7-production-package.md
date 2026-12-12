@@ -27,6 +27,11 @@ The native package requires QRTR SMD/MHI and CMAC. The latter is modular
 in the real 6.18.64 kernel; dynamic `cmac(aes)` allocation would otherwise
 fail despite a successful modpost. CCM/GCM and AES/ARC4 library support
 are built in; the recipe and artifact verifier check their prerequisites.
+The physical package explicitly depends on `kmod-qcom-ppe`, whose actual
+modular GPL exports supply the native direct-switch owner. Do not rely on
+the Wave7 board default to imply this APK dependency. Both the package
+build and independent admission check the five Rust objects and unstripped
+linked module against the 2048-byte stack limit.
 
 The external RF path is an explicit 5/6 GHz Kconfig choice.
 5 GHz uses board ID 0x53 and GPIO49 high/GPIO50 low; 6 GHz uses

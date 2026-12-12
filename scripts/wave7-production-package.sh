@@ -820,8 +820,8 @@ main() (
         rg -Fxq "!kmod-$legacy" "$work/depends" || fail "missing ABI conflict: $legacy"
     done
     reject_match '^kmod-(ath12k|ath|cfg80211|mac80211|qcom-qmi-helpers|wireless-redox-qualification)([-0-9=~<>]|$)' "$work/depends"
-    for dependency in qrtr-smd qrtr-mhi crypto-cmac; do
-        rg -q "^kmod-$dependency([-=~<>]|$)" "$work/depends" || fail "missing explicit $dependency dependency"
+    for dependency in qrtr-smd qrtr-mhi crypto-cmac qcom-ppe; do
+        rg -q "^kmod-$dependency([=~<>]|$)" "$work/depends" || fail "missing explicit $dependency dependency"
     done
     rg -q '^wireless-regdb([-=~<>]|$)' "$work/depends" || fail 'missing signed regulatory database dependency'
     rg -q '^wireless-dfs-store([-=~<>]|$)' "$work/depends" || fail 'missing durable DFS store dependency'
