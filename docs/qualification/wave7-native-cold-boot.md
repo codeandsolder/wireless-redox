@@ -2214,3 +2214,77 @@ interval or enable bit, nonempty prefetch, incomplete closure,
 and foreign member. Host qualification job job_b4f9909c474e;
 ARM64 qualification job job_79593b5193b0, admission directory
 wave7-peer-final-live-20261212. No physical change yet.
+
+#### Integrated fetch-stop physical result and dormant route root cause
+
+Exact source 32c055af, 66 focused tests, strict Clippy and
+ARM64 ABI/closure qualification passed, 3486 stack-frame
+checks, max 2048 bytes. Module SHA256
+8ae35fb10f28d1d93e62802ceadad2430392e1981fcf139e2bfd6e48b4a38344,
+note SHA256 f0c061628c2110cf48f0d875a38601803050c2f5b1422f5ebf1bd0d4724b3e29.
+Both host and module manifests verified. Temporary build
+worktrees removed. Reused the unexposed verified boot
+7ee073fc-7211-4575-ab0b-f1f1b7b83578 with the new qualified
+module; admission receipt refers separately to the earlier
+one-shot armed manifest, no FIT or env rewrite. Standard
+campaign hardware-run/SSH development harness executed
+successfully (not the rejected prior candidate invocation).
+
+Physical receipt admissions/wave7-peer-final-live-physical-trial-20261212/
+admission.sha256 and terminal.sha256 verified. Both radios
+reached native runtime. All 20 fetch/enable operations
+completed: per family two configured consumer timer 3->0,
+four interval 0xa0415->0xa0405 and four enable 0x43->3.
+Exact publication/readback and paired host checks succeeded
+through the cache restoration and early DMAC and PMAC
+gates. DMAC 0x21->0x20, PMAC 0xc00->0x1c00 on both.
+Stage-ten DMCMN after PMAC remains 0x2840450/0x2860cd0;
+aggregate 0x67 both. Fetch controls alone did not establish
+aggregate idle. At uptime 3090.048198 WSIB baseline host
+verification failed with exact Changed member 0, ReoIn2,
+field Doorbell, original 0, observed 0x1000a99114.
+No WSIB write, OFF or aggregate trial. start.rc=1.
+Both configured REO consumers retained original geometry,
+occupancy 0x3ff80000, original routes, cleared MISC=3 and
+engine=0xa0405; configured timer/count zero. The rejected
+IPQ dormant REO IN2 retains base/size/writeback/ID/status/
+pointer-read/engine all zero, MISC=0x80, timer=3/count=0.
+Its only changed field was the doorbell target. QCN dormant
+IN1 remained zero in this run. Both original firmware
+processors and common remoteproc remain powered, wired
+management intact. Temp lease released; permanent #404
+hold retained.
+
+Corroboration: older physical RXDMA/REO, TQM and WBM
+fixtures contain the same 0x1000a99114 route on unconfigured
+rings. Exact vendor HWMLO recovery PD1 b0076be8..b0076c98
+and PD2 d007dcdc..d007de0c program the same default doorbell
+to all twelve local MLO endpoints without configuring
+descriptor storage or enabling rings: low24 of PMAC base
++0x19114, high word 0x10. PD1 b0076c90 writes REO IN2
+doorbell directly; caller b0076ff4 in HWMLO reset. PD2
+caller d007e160. Restore helpers b0076c9c/d007de10
+condition on registered ring object and its active flag
+before restoring original doorbells; wrapper loops
+b0076df8/d007df64. This explains why dormant endpoints
+can retain default doorbells while configured endpoints
+retain original routes. The observed change is consistent
+with this recovery mechanism, but does not prove that the
+full vendor reset ran at this moment. Do not equate discrete
+held-control samples with continuous inactivity.
+
+Source 688173b1 corrects the shared peer endpoint comparison:
+doorbell-only changes are not treated as allocation/route
+ownership changes when both original and current endpoints
+are wholly dormant (no descriptor geometry or writeback,
+enable clear, state fields clear, valid zero ID/occupancy/
+pointer fetch, engine zero). Valid address width/alignment
+still required; all other fields and active routes compared
+exactly. Original raw inventory preserved. No additional
+hardware writes. Regression recreates actual IPQ IN2
+transition including timer 3/count0 and rejects malformed
+address, newly active fetch/engine or changed configured
+doorbell. Host job job_8443264462fc, ARM64 job
+job_edb1927b112c in admissions/wave7-dormant-doorbell-20261212.
+Router now parked; next full cold transition only after
+new candidate qualification and one-shot rearm.
