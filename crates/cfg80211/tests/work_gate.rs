@@ -1,0 +1,73 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+use wireless_cfg80211::runtime::work::{Gate, Schedule};
+
+#[test]
+fn queued_pause_joins_without_producer_execution_and_replays_wake() {
+    let mut gate = Gate::new();
+    assert_eq!(gate.request(false), Schedule::Immediate);
+    assert_eq!(gate.request(false), Schedule::None);
+    assert!(!gate.joined());
+    assert!(gate.pause());
+    assert!(!gate.resume());
+    assert_eq!(gate.request(false), Schedule::None);
+    assert!(!gate.begin());
+    assert!(gate.joined());
+    assert!(gate.resume());
+    assert!(!gate.resume());
+    assert!(gate.begin());
+    assert_eq!(gate.finish(false), Schedule::None);
+    assert!(gate.joined());
+}
+
+#[test]
+fn running_pause_never_rearms_until_original_callback_joins() {
+    let mut gate = Gate::new();
+    assert_eq!(gate.request(false), Schedule::Immediate);
+    assert!(gate.begin());
+    assert!(gate.pause());
+    assert_eq!(gate.request(true), Schedule::None);
+    assert!(!gate.resume());
+    assert_eq!(gate.finish(true), Schedule::None);
+    assert!(gate.joined());
+    assert!(gate.resume());
+    assert!(gate.begin());
+    assert_eq!(gate.finish(true), Schedule::Delayed);
+    assert_eq!(gate.request(true), Schedule::Immediate);
+    assert!(gate.begin());
+    assert_eq!(gate.request(false), Schedule::None);
+    assert_eq!(gate.finish(true), Schedule::Immediate);
+    assert!(gate.begin());
+    assert_eq!(gate.finish(false), Schedule::None);
+    assert!(gate.joined());
+}
+
+#[test]
+fn terminal_close_supersedes_pause_and_retains_queued_callback_until_flush() {
+    let mut gate = Gate::new();
+    assert_eq!(gate.request(false), Schedule::Immediate);
+    assert!(gate.pause());
+    gate.seal();
+    assert!(gate.sealed());
+    assert!(!gate.joined());
+    assert!(!gate.resume());
+    assert_eq!(gate.request(true), Schedule::None);
+    assert!(!gate.begin());
+    assert!(gate.joined());
+    assert!(!gate.pause());
+    assert!(!gate.resume());
+    assert_eq!(gate.request(false), Schedule::None);
+}
+
+#[test]
+fn terminal_close_during_execution_excludes_every_later_wake() {
+    let mut gate = Gate::new();
+    assert_eq!(gate.request(false), Schedule::Immediate);
+    assert!(gate.begin());
+    gate.seal();
+    assert!(!gate.joined());
+    assert_eq!(gate.request(false), Schedule::None);
+    assert_eq!(gate.finish(true), Schedule::None);
+    assert!(gate.joined());
+    assert!(!gate.resume());
+}

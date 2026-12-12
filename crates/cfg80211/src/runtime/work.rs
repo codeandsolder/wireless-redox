@@ -1,0 +1,159 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Serialized admission for one deferred worker. Scheduling and joining
+//! belong to the platform; this state owns no callback or allocation.
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Admission {
+    Open,
+    Paused,
+    Sealed,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Work {
+    Idle,
+    Queued,
+    Running,
+}
+
+/// The platform must queue the original worker under the same gate lock.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[must_use]
+pub enum Schedule {
+    /// No new scheduling operation.
+    None,
+    /// Queue the original worker immediately.
+    Immediate,
+    /// Queue the original worker at its next retry or deadline.
+    Delayed,
+}
+
+/// A single deferred worker's wake, pause and terminal-close state.
+///
+/// All methods are serialized with queue publication. Pause/close prevent
+/// rearming but do not claim that a previously queued or running callback
+/// has joined. The platform must flush that original work outside the lock.
+#[derive(Debug)]
+pub struct Gate {
+    admission: Admission,
+    work: Work,
+    requested: bool,
+}
+
+impl Default for Gate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Gate {
+    /// Initially admitting, with no scheduled work.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            admission: Admission::Open,
+            work: Work::Idle,
+            requested: false,
+        }
+    }
+
+    /// Retain a wake unless permanently sealed. When already queued, an
+    /// earlier deadline may require rescheduling the existing work item.
+    pub fn request(&mut self, earlier: bool) -> Schedule {
+        if self.admission == Admission::Sealed {
+            return Schedule::None;
+        }
+        self.requested = true;
+        if self.admission == Admission::Open
+            && (self.work == Work::Idle || (earlier && self.work == Work::Queued))
+        {
+            self.work = Work::Queued;
+            Schedule::Immediate
+        } else {
+            Schedule::None
+        }
+    }
+
+    /// Enter one queued callback. A callback flushed during pause or close
+    /// returns without accessing its producer; its original wake is kept
+    /// across pause. A false result must not execute producer work.
+    #[must_use]
+    pub fn begin(&mut self) -> bool {
+        if self.work != Work::Queued {
+            return false;
+        }
+        if self.admission != Admission::Open {
+            self.work = Work::Idle;
+            return false;
+        }
+        self.work = Work::Running;
+        self.requested = false;
+        true
+    }
+
+    /// Complete a running callback. A racing request takes priority over
+    /// its own delayed retry. The caller retains the actual producer state.
+    pub fn finish(&mut self, pending: bool) -> Schedule {
+        if self.work != Work::Running {
+            return Schedule::None;
+        }
+        self.work = Work::Idle;
+        if self.admission != Admission::Open {
+            return Schedule::None;
+        }
+        let next = if self.requested {
+            Schedule::Immediate
+        } else if pending {
+            Schedule::Delayed
+        } else {
+            Schedule::None
+        };
+        if next != Schedule::None {
+            self.work = Work::Queued;
+        }
+        next
+    }
+
+    /// Stop new scheduling, without discarding the producer or wake state.
+    /// Returns false for a permanently closed worker.
+    #[must_use]
+    pub fn pause(&mut self) -> bool {
+        if self.admission == Admission::Sealed {
+            return false;
+        }
+        self.admission = Admission::Paused;
+        true
+    }
+
+    /// Reopen a joined temporary pause. Always schedule one immediate pass
+    /// to reevaluate the retained producer, including elapsed deadlines.
+    /// A sealed or not-yet-joined worker cannot reopen.
+    #[must_use]
+    pub fn resume(&mut self) -> bool {
+        if self.admission != Admission::Paused || !self.joined() {
+            return false;
+        }
+        self.admission = Admission::Open;
+        self.requested = true;
+        self.work = Work::Queued;
+        true
+    }
+
+    /// Permanently prevent rearming, including from later resume attempts.
+    pub const fn seal(&mut self) {
+        self.admission = Admission::Sealed;
+        self.requested = false;
+    }
+
+    /// No queued or running callback remains.
+    #[must_use]
+    pub fn joined(&self) -> bool {
+        self.work == Work::Idle
+    }
+
+    /// Terminal close has been requested (not necessarily joined).
+    #[must_use]
+    pub fn sealed(&self) -> bool {
+        self.admission == Admission::Sealed
+    }
+}

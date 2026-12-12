@@ -15,6 +15,7 @@ use wireless_cfg80211::{
     dispatch,
     inventory::{ProfileSource, WiphyId},
     regulatory::PolicyProvider,
+    runtime::work::{Gate as WorkGate, Schedule},
 };
 use wireless_mt7925::session::Epoch;
 
@@ -29,11 +30,8 @@ use crate::{
 type Project<F, R> = fn(&mut F) -> dispatch::Result<&mut Datapath<R>>;
 
 struct Gate {
-    sealed: bool,
     bound: bool,
-    queued: bool,
-    running: bool,
-    requested: bool,
+    work: WorkGate,
 }
 
 #[pin_data]
@@ -78,8 +76,7 @@ where
             pin_init!(Self {
                 core, id, epoch, project, effects,
                 gate <- kernel::new_mutex!(Gate {
-                    sealed: false, bound: false, queued: false,
-                    running: false, requested: false,
+                    bound: false, work: WorkGate::new(),
                 }, "mt7925-deadline-wake"),
                 work <- DelayedWork::new(
                     kernel::c_str!("mt7925-deadline-work"), kernel::static_lock_class!(),
@@ -102,7 +99,7 @@ where
     pub(crate) fn bind(this: &Arc<Self>) -> Result {
         {
             let gate = this.gate.lock();
-            if gate.bound || gate.sealed {
+            if gate.bound || gate.work.sealed() {
                 return Err(EBUSY);
             }
         }
@@ -117,15 +114,41 @@ where
         Ok(())
     }
 
+    /// Reversibly join the original timer and callback. Retain the
+    /// absolute station deadlines and wake binding across system sleep.
+    pub(crate) fn pause_join(&self) -> dispatch::Result<()> {
+        {
+            let mut gate = self.gate.lock();
+            if !gate.bound || !gate.work.pause() {
+                return Err(dispatch::Error::BUSY);
+            }
+        }
+        flush(&self.work);
+        if !self.gate.lock().work.joined() {
+            return Err(dispatch::Error::BUSY);
+        }
+        Ok(())
+    }
+
+    /// Reevaluate original deadlines against the current clock.
+    pub(crate) fn resume(this: &Arc<Self>) -> dispatch::Result<()> {
+        let mut gate = this.gate.lock();
+        if !gate.bound || !gate.work.resume() {
+            return Err(dispatch::Error::BUSY);
+        }
+        reschedule(this.clone(), 0);
+        Ok(())
+    }
+
     /// Stop the actual timer before the management worker joins. The
     /// existing retained effects remain in their original station slots.
     /// No Core/Port/RTNL or wake gate may be held by the caller.
     pub(crate) fn seal_join(&self) -> dispatch::Result<()> {
-        self.gate.lock().sealed = true;
+        self.gate.lock().work.seal();
         flush(&self.work);
         let bound = {
             let gate = self.gate.lock();
-            if gate.queued || gate.running {
+            if !gate.work.joined() {
                 return Err(dispatch::Error::BUSY);
             }
             gate.bound
@@ -159,14 +182,8 @@ where
 {
     fn kick(&self) {
         let mut gate = self.gate.lock();
-        if gate.sealed || !gate.bound {
-            return;
-        }
-        if gate.running {
-            gate.requested = true;
-        } else {
-            // A new exact deadline may precede the currently queued one.
-            gate.queued = true;
+        // A new exact deadline may precede the currently queued one.
+        if gate.bound && gate.work.request(true) == Schedule::Immediate {
             reschedule(self.clone(), 0);
         }
     }
@@ -184,12 +201,9 @@ where
     fn run(this: Arc<Self>) {
         {
             let mut gate = this.gate.lock();
-            gate.queued = false;
-            gate.requested = false;
-            if gate.sealed {
+            if !gate.work.begin() {
                 return;
             }
-            gate.running = true;
         }
 
         // Capture absolute expiry from the time of the pass, not after
@@ -217,20 +231,18 @@ where
         };
 
         let mut gate = this.gate.lock();
-        gate.running = false;
-        if !gate.sealed {
-            let delay = if gate.requested {
-                Some(0)
-            } else {
-                next.map(|deadline| {
+        match gate.work.finish(next.is_some()) {
+            Schedule::None => {}
+            Schedule::Immediate => reschedule(this.clone(), 0),
+            Schedule::Delayed => {
+                if let Some(deadline) = next {
                     let delay =
                         wireless_mac80211::mlme::policy::remaining_ms(Clock::now().ms, deadline);
-                    msecs_to_jiffies(u32::try_from(delay).unwrap_or(u32::MAX))
-                })
-            };
-            if let Some(delay) = delay {
-                gate.queued = true;
-                reschedule(this.clone(), delay);
+                    reschedule(
+                        this.clone(),
+                        msecs_to_jiffies(u32::try_from(delay).unwrap_or(u32::MAX)),
+                    );
+                }
             }
         }
     }
