@@ -291,6 +291,38 @@ mod bss {
     }
 
     #[test]
+    fn captured_basic_deactivation_retires_bss_before_peer() -> Result<(), ()> {
+        let layout = Layout::qualify(Digests::WYSE).ok_or(())?;
+        let registers: Vec<(u32, [u32; 3])> = include_str!("fixtures/bss-deactivation-wyse.txt")
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .map(|line| {
+                let mut words = line.split_whitespace();
+                let mut word = || u32::from_str_radix(words.next().ok_or(())?, 16).map_err(|_| ());
+                Ok((word()?, [word()?, word()?, word()?]))
+            })
+            .collect::<Result<_, ()>>()?;
+        for (sample, expected, peer) in [
+            (0, BssObservation::Pending, 0x0001_0201),
+            (1, BssObservation::Clean, 0x0001_0201),
+            (2, BssObservation::Clean, 0x00ff_0000),
+        ] {
+            let read = |address| {
+                registers
+                    .iter()
+                    .find(|r| r.0 == address)
+                    .map(|r| r.1[sample])
+                    .or_else(|| recovery_guard::read(address))
+                    .ok_or(())
+            };
+            assert_eq!(layout.observe_bss(0, read)?, expected);
+            // The BSS observation is not a peer retirement or event fence.
+            assert_eq!(read(0x0223_3fb0)?, peer);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn stale_local_owners_and_group_references_block_retirement() -> Result<(), ()> {
         let layout = Layout::qualify(Digests::WYSE).ok_or(())?;
         let registers = fixture()?;

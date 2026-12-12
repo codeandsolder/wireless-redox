@@ -2135,3 +2135,69 @@ run.log SHA256
 855463d067285acfe03edd191faafe00d4fb3f9d6016aa2551be0b1e6f5a7213.
 The known MLR local producer is now covered by positive physical
 retirement evidence; general event visibility remains independent.
+
+### Exact inactive BASIC and station-removal sequence under RX pressure (2026-12-12)
+
+The leased stock Wyse driver and isolated Asus AP executed the native
+retirement wire sequence: PM_DISABLE (CID 2 tag 27), empty ARP offload
+(CID 6 tag 0), inactive BASIC (CID 2 tag 0), and STA_REMOVE + MLD_OFF
+(CID 3 tags 0x25 and 0x23). The lab observer captured the original
+acknowledged stock BASIC, retained its entire 32-byte TLV, zeroed only
+the single-request header padding/TLV count, and changed active=0,
+conn_state=1. The original BSS, peer WCID, BSSID, beacon and all other
+BASIC fields were preserved. All four responses had status zero.
+Netdev egress was closed, token IDR empty at submission, and wired
+management remained available. Downlink UDP continued throughout.
+
+* Partial-ring trial: 9,406 records, 1,238 joined NAPI polls, no
+  capture errors. Command ACK latencies 6.124/2.662/18.218/27.544 ms.
+  Data NAPI paused, CPU cursor 1173, DMA 1523 at 210.345 us after
+  STA_REMOVE ACK: completed prefix 349, then 742 at release. All
+  333 matching old-WCID MAC observations were within that first
+  prefix, maximum absolute descriptor ordinal 337. The 1,758
+  subsequent data descriptors had paired early/queued observations,
+  consecutive tail advancement and a physical ring wrap; the count
+  is not inferred by comparing modulo cursors. 45 DDONE brackets,
+  26 stable, zero holes. 30 token allocations and frees matched;
+  the one later WCID-1 TX-free was allocated after removal.
+* Full-ring trial: 13,094 records, 1,820 joined NAPI polls, no
+  capture errors. Ring contained all 1,535 usable completed
+  descriptors, WFDMA RX busy set. PM_DISABLE ACK took 355.058 ms
+  and arrived 3.448 ms after the independently scheduled consumer
+  release; ARP/BASIC/STA ACK latencies 2.316/18.003/28.705 ms.
+  The STA ACK occurred 54.136 ms after consumer release, so a
+  frozen post-ACK prefix is not claimed. A further 3,720 data
+  descriptor observations were consecutive across wrap; no later
+  matching MAC/TXS, and the sole later matching TX-free was newly
+  allocated after removal. 120 DDONE brackets, 72 stable, zero holes.
+  Two independent snapshots per phase agreed: BSS active 1 and
+  STA word 00010201 before; after BASIC the BSS active byte was
+  0, MLD word ffffffff, list empty and all group references absent,
+  while STA remained 00010201; after STA_REMOVE it was 00ff0000.
+
+Keep both RX consumers independently runnable while waiting for
+firmware control ACKs, including PM_DISABLE before BSS deactivation.
+The native engine already separates receive locks from command
+ownership and closes host TX without pausing RX. Do not equate
+a full ring, completed prefix, firmware-local cleanup or ACK with
+a proof of exhaustive old-event publication.
+
+New fixtures bss-deactivation-wyse.txt and
+bss-retirement-prefix-wyse.txt replay local BSS cleanup and a bounded
+receive join with continued refill and ring wrap. The latter assumes
+a qualified producer boundary; it is not evidence that the hardware
+ACK itself supplies one.
+
+Evidence directory /home/jan/analysis/mt7925-station-fence-20261210:
+retire-bss-inactive-20261212, retire-bss-full-20261212,
+analyze-bss-retirement.py, bss-retirement-analysis-20261212.txt.
+Raw partial/full ring SHA256:
+102a80ce6448cc8baa9196f5ebc1e9b7d346e436df9951f3697c5abcad7b6d87
+and d26e49d392815272a4df757c8a3e77fe80ee22cae0023c461cb3df6d12674733.
+An initial full-ring trace also captured PM_DISABLE delayed by
+backpressure, but its diagnostic seq_file buffer overflow retried
+the state-changing show callback and lost local text output. The
+repeat used a bounded 64 KiB buffer and non-seekable callback.
+Initial extraction failure (uv absent on Wyse) was replaced with
+a C trace parser; neither failure is treated as qualification.
+Both stock radios were restored after each trial and leases released.

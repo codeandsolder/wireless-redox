@@ -1098,3 +1098,78 @@ mod data_tx {
         Ok(())
     }
 }
+
+/// Replay the observed descriptor counts and old-WCID ordinals from the
+/// stock native-sequence BSS retirement trial. Packet contents are not
+/// reproduced; the ring's owners stand for the corresponding descriptors.
+/// This checks finite join behavior *given* a qualified producer boundary,
+/// not whether the observed STA acknowledgement establishes that boundary.
+#[test]
+fn captured_retirement_prefix_survives_refill_and_physical_wrap() -> Result<(), String> {
+    use wireless_mt7925::rx::DrainPrefix;
+    let mut words = include_str!("fixtures/bss-retirement-prefix-wyse.txt")
+        .split_whitespace()
+        .map(str::parse::<usize>);
+    let mut next =
+        || -> Result<usize, String> { check(words.next().ok_or("missing capture word")?) };
+    let tail = next()?;
+    let at_ack = next()?;
+    let at_release = next()?;
+    let observed = next()?;
+    let matching = words
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())?;
+    let kind = RingKind::RxData;
+    let count = kind.spec().count;
+    let mut storage = slots(kind);
+    let (mut ring, backend) = setup(kind, &mut storage, tail)?;
+    let buffer = check(Buffer::new(0x4000, 1024))?;
+    let complete = RawDescriptor([0, (3 << 30) | (512 << 16), 0, 9]);
+    for owner in 1..count {
+        check(ring.stage_rx(buffer, check(u32::try_from(owner))?))?;
+    }
+    assert_eq!(check(ring.publish())?, count - 1);
+    for ordinal in 0..at_ack {
+        backend.0.borrow_mut().descriptors[(tail + ordinal) % count] = complete;
+    }
+    let mut prefix = DrainPrefix::new(check(ring.completed_rx_prefix())?, true);
+    for ordinal in at_ack..at_release {
+        backend.0.borrow_mut().descriptors[(tail + ordinal) % count] = complete;
+    }
+    let mut joined_old = 0;
+    for ordinal in 1..=at_release {
+        let item = check(ring.poll_rx())?.ok_or("release prefix descriptor")?;
+        assert_eq!(item.owner, check(u32::try_from(ordinal))?);
+        if matching.contains(&ordinal) {
+            assert!(!prefix.done());
+            joined_old += 1;
+        }
+        prefix.retired(item.completion.last);
+        assert_eq!(prefix.done(), ordinal >= at_ack);
+    }
+    assert_eq!(joined_old, matching.len());
+    // Refill actual consumed slots, then cross the physical ring again.
+    for owner in count..count + at_release {
+        check(ring.stage_rx(buffer, check(u32::try_from(owner))?))?;
+    }
+    assert_eq!(check(ring.publish())?, at_release);
+    for ordinal in at_release..observed {
+        backend.0.borrow_mut().descriptors[(tail + ordinal) % count] = complete;
+    }
+    for ordinal in at_release + 1..=observed {
+        let item = check(ring.poll_rx())?.ok_or("subsequent RX descriptor")?;
+        assert_eq!(item.owner, check(u32::try_from(ordinal))?);
+        prefix.retired(item.completion.last);
+        assert!(prefix.done());
+    }
+    assert_eq!(check(ring.completed_rx_prefix())?, 0);
+    ring.begin_drain_after_fence();
+    for ordinal in observed + 1..count + at_release {
+        assert_eq!(
+            check(ring.drain_next())?,
+            Some(check(u32::try_from(ordinal))?)
+        );
+    }
+    assert_eq!(check(ring.drain_next())?, None);
+    Ok(())
+}
