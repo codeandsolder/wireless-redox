@@ -1566,3 +1566,52 @@ at object+0x130 and update PMAC0+0x212fc; neighboring helpers
 mirror halfwords at +0x126 and +0x128 into PMAC0+0x21300.
 This supports a configuration/shadow role for that object, rather
 than an assumption that stage-one's +0x16c store is debug-only.
+
+#### Stage-one shadow allocation and DMAC debug register cross-check
+
+The original PMAC configuration shadow is dynamically allocated, not
+an unidentified fixed firmware register. PD1 b006db14..b006db74
+and PD2 d00744d4..d0074534 allocate 0x178 bytes and store the pointer
+at b05160b8/d057f360 (the stage-one context +0xa8). A second 0x40
+allocation occupies context+0xac. The initialization is called from
+b0061214/d006730c . The stage-one +0x16c
+write is near the end of the original 0x178-byte shadow allocation.
+Other PMAC helpers also update this object. No raw DSP memory writes
+are part of the native diagnostic; the isolated PMAC bit experiment
+remains independent of firmware-local shadow state.
+
+The vendor whal_debug.c line 305 format (PD1 descriptor b0550000,
+PD2 d05ce030) correlates seven actual DMAC words, in argument order:
+
+| Firmware label | Device offset |
+| --- | --- |
+| DMAC_IDLE | 0x90a004 |
+| TLV_READY | 0x90a000 |
+| ISR_S7 | 0x90301c |
+| ISR_S8 | 0x903020 |
+| TXOLE_CONFIG | 0x90c000 |
+| TXOLE SM_STATES M0_R1 | 0x91000c |
+| TXOLE SM_STATES M1_R1 | 0x91300c |
+
+PD2 d00732f8..d0073358 loads these offsets directly relative to
+the mapped device base and places the values at outgoing stack
+offsets 0..0x18. PD1 b006c9b8..b006c9fc uses GP-relative pointers
+for the first four: initialized GP b0549000 from b0000014 and
+b0001024, GP+0x22b0 file offset 0x54e2b0 contains e5903008 and
+e590a000. The remaining three use direct device-mapped addresses.
+Both images therefore agree on the exact register routes. The
+neighboring CRYPTO debug format (PD1 b0550020, PD2 d05ce050)
+records an iteration index and reads TLV_READY 0x90a000,
+IDLE_STATUS 0x94c018 and TLV_INTF_STATE 0x94c020 three times.
+Do not infer a mask or idle polarity from format names; these are
+future observation candidates, not a DMA fence. The firmware reads
+the ISR words during an error-handler path; read side effects need
+independent qualification before adding these to the native trial.
+
+The initial host checks and linked build both timed out at the
+600-second execution limit; abandoned build directories and helper
+worktree removed, evidence retained. Subsequent host lint diagnosed
+one unreadable hexadecimal test literal, fixed in 01ab6433 (test
+only, no module source change). Strict all-target ath12k Clippy
+passed on the pinned nightly. The replacement linked build continues
+against exact d4130ff6, preserving the isolated experiment.
