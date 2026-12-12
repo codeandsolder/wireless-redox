@@ -2084,3 +2084,49 @@ uses the shared engine address. No new runtime writes.
 under admissions/wave7-peer-fetch-model-20261212; strict
 Clippy job job_2711e41a94d5. The previously qualified
 4f3bcde8 module remains the pending physical candidate.
+
+#### Vendor-derived fetch closure implementation
+
+Source 3985321c implements the portable retained FetchSession
+in dp_hw/peer/admission/fetch.rs; abefb689 binds prefetch
+samples to the original boot, chip and link family and shares
+consumer register decoding with the existing QMI model.
+The existing Session retains the unmodified original geometry
+and separate expected engine words; both paths use its same
+endpoint verification. No rebasing on later hardware samples.
+
+The proposed sequence clears configured consumer timer modes,
+then clears both ends' pointer-fetch interval fields, then
+uses existing source-first enable closure. Each proposed write
+remains pending until independent complete paired readback
+confirms the exact expected values and previously held controls.
+No new write if a timer reopens, geometry/route/engine changes,
+prefetch status unavailable or count nonzero, or original boot
+or chip/family differs. Already closed controls are skipped;
+unconfigured endpoints retain their original control words.
+Independent host reobservation also checks original consumer
+timers, prefetch counts and expected engines before/after OFF.
+This is admission readback, not a DMA retirement witness.
+
+The tests use physically captured RXDMA/REO and TQM geometry
+with explicitly synthetic consumer timer/count observations
+(the old physical captures did not include these registers).
+They exercise both full ten-operation sequences, missing
+readback, reopened timer/interval, busy/unavailable prefetch,
+already held controls, dormant rings and foreign origin.
+33 focused tests passed. First strict lint requested const
+for propose(), fixed in abefb689. Final strict lint result
+under admissions/wave7-peer-fetch-closure-20261212.
+
+This is portable sequencing, not yet integrated into the
+kernel diagnostic transport. No new physical trial launched.
+The exact earlier 4f3bcde8 diagnostic remains the candidate
+for resolving the original unexpected REO field. The previous
+launch tool rejection was not retried through the repaired
+SSH wrapper. SentinelO2 standard artifact c6ea5f8 deployed
+on Asus from cold-storage; executable SHA256
+4a9c2b58e2bb911ebe6126e87bd9a7dfb54a7fba8e11fb452d0225b898decb79.
+Read-only wrapper smoke returned kernel 6.18.64 and
+boot 7ee073fc-7211-4575-ab0b-f1f1b7b83578. Temporary physical
+lease expired; persistent issue 404 hold remains. No further
+cold transition requested.
