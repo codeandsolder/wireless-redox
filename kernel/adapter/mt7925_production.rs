@@ -30,12 +30,13 @@ use super::{
         pump::{self, Clock},
         terminal,
     },
+    mt7925_runtime_control::keys as station_keys,
     mt7925_wiphy::{Channels, Published},
     native_netdev,
     netdev::Endpoint,
     production_core::{Core, Execute},
     production_owners::{Create, Interfaces},
-    production_station::Datapath,
+    production_station::{Datapath, PortRequest},
     wireless_core::RfPolicy,
 };
 
@@ -217,12 +218,19 @@ where
         self.interfaces.endpoint(id)
     }
 
+    /// Stable endpoint for joining an association even while unregister
+    /// owns the original Linux registration outside Core.
+    pub(crate) fn retirement_endpoint(&self, id: InterfaceId) -> Option<Arc<Endpoint<Tx<P, I, F, G, S>>>> {
+        self.interfaces.retirement_endpoint(id)
+    }
+
     pub(crate) fn up(&mut self, registry: &mut Registry<'_, I>, id: InterfaceId) -> DResult<()> {
         self.interfaces
             .up(registry, &mut self.data, id, Clock::now().ms)
     }
 
     pub(crate) fn down(&mut self, registry: &mut Registry<'_, I>, id: InterfaceId) -> DResult<()> {
+        self.release_private_bss(id)?;
         if let Some(scan) = &mut self.scan {
             scan.abort_interface(id);
         }
@@ -231,6 +239,40 @@ where
             .down(registry, &mut self.data, id, Clock::now().ms);
         self.wake();
         result
+    }
+
+    /// Accept the checked command's actual original request allocation
+    /// into a native execution receipt. Only the concrete host may
+    /// supply its acknowledged physical board.
+    #[inline(never)]
+    pub(crate) fn reserve_connection(
+        &mut self,
+        registry: &Registry<'_, I>,
+        mut request: Reservation<'_, '_, RequestBuffer>,
+        board: Arc<wireless_mt7925::board_policy::Board<board_policy::Ranges>>,
+    ) -> DResult<Accepted<Work<P, I, F, G, S>>> {
+        let (Operation::Authenticate(connection)
+        | Operation::Associate(connection)
+        | Operation::Connect(connection)) = request.command().operation
+        else {
+            return Err(dispatch::Error::UNSUPPORTED);
+        };
+        let id = connection.target.id();
+        if connection.target.activation != Some(registry.running(id)?) {
+            return Err(dispatch::Error::STALE);
+        }
+        self.data.connection_command_ready(id)?;
+        let transport = self.management_transport(id)?;
+        let work = KBox::new_uninit(GFP_KERNEL).map_err(|_| dispatch::Error::NO_MEMORY)?;
+        // Last fallible operation before transferring the actual request.
+        let original = request.connection_request()?;
+        Ok(Accepted::Execute(Work::Connection(work.write(
+            connection::CommandWork {
+                transport,
+                request: Some(original),
+                board,
+            },
+        ))))
     }
 
     /// Keep the original activation retained until its scan has joined.
@@ -344,7 +386,9 @@ where
     admin: Arc<dyn native_netdev::Control>,
     wake: Arc<dyn Wake>,
     tx: Tx<P, I, F, G, S>,
-    configuration: Configuration,
+    host_capacity: NonZeroUsize,
+    host_budget: NonZeroUsize,
+    timing: mlme::Timing,
     net: Net,
 }
 
@@ -366,7 +410,9 @@ where
             admin,
             wake,
             tx,
-            configuration,
+            host_capacity,
+            host_budget,
+            timing,
             net,
         } = self;
         let id = original.id();
@@ -377,15 +423,7 @@ where
             // it retains its physical parent and notifier through actual
             // registration and explicit cleanup outside Core.
             unsafe {
-                creation.execute(
-                    notifier,
-                    phy,
-                    configuration.host_capacity,
-                    configuration.host_budget,
-                    configuration.timing,
-                    tx,
-                    admin,
-                )
+                creation.execute(notifier, phy, host_capacity, host_budget, timing, tx, admin)
             }
             .map_err(|error| dispatch::Error::platform(error.to_errno()))
         });
@@ -468,11 +506,17 @@ where
 {
     Create(CreateWork<P, I, F, G, S>),
     ControlPort(ControlWork<P, I, F, G, S>),
+    Key(station_keys::Work<P, I, F, G, S>),
+    Port(connection::ManagementTransport<P, I, F, G, S>, PortRequest),
+    Connection(KBox<connection::CommandWork<P, I, F, G, S>>),
 }
 
 pub(crate) enum Completion {
     Created(InterfaceId, DResult<()>),
     ControlPort(DResult<Response>),
+    Key(station_keys::Completion),
+    Port(DResult<()>),
+    Connection(DResult<()>),
 }
 
 impl<P, I, F, G, S> Execute for Work<P, I, F, G, S>
@@ -488,6 +532,9 @@ where
         match self {
             Self::Create(work) => work.run(publisher),
             Self::ControlPort(work) => Completion::ControlPort(work.execute()),
+            Self::Key(work) => Completion::Key(work.execute()),
+            Self::Port(transport, request) => Completion::Port(transport.request_port(request)),
+            Self::Connection(mut work) => Completion::Connection(work.execute()),
         }
     }
 }
@@ -516,6 +563,25 @@ where
             u::NL80211_CMD_TRIGGER_SCAN | u::NL80211_CMD_ABORT_SCAN | u::NL80211_CMD_GET_SCAN
         ) {
             return self.scan.is_some();
+        }
+        if matches!(
+            command,
+            u::NL80211_CMD_GET_KEY | u::NL80211_CMD_NEW_KEY | u::NL80211_CMD_DEL_KEY
+        ) {
+            return self
+                .configuration
+                .limits
+                .ciphers
+                .iter()
+                .copied()
+                .any(station_keys::supported_cipher);
+        }
+        if command == u::NL80211_CMD_SET_STATION {
+            return self
+                .profile
+                .hardware()
+                .roles()
+                .contains(wireless_mt7925::profile::Role::Station);
         }
         matches!(
             command,
@@ -592,7 +658,7 @@ where
     }
 }
 
-impl<P, I, F, G, S> Control<I, RequestBuffer> for Device<P, I, F, G, S>
+impl<P, I, F, G, S> Device<P, I, F, G, S>
 where
     P: Frontend<Account = Account, Status = Arc<terminal::Deferred<S>>>,
     I: ProfileSource + Send + 'static,
@@ -600,15 +666,12 @@ where
     G: Send + 'static,
     S: terminal::Sink,
 {
-    type Work = Work<P, I, F, G, S>;
-    type Completion = Completion;
-
     #[inline(never)]
-    fn reserve(
+    fn reserve_other(
         &mut self,
         registry: &mut Registry<'_, I>,
         mut request: Reservation<'_, '_, RequestBuffer>,
-    ) -> DResult<Accepted<Self::Work>> {
+    ) -> DResult<Accepted<Work<P, I, F, G, S>>> {
         let binding = self.binding.as_ref().ok_or(dispatch::Error::NO_DEVICE)?;
         match request.command().operation {
             Operation::NewInterface(id, config) => {
@@ -632,7 +695,9 @@ where
                     admin: binding.admin.clone(),
                     wake: binding.wake.clone(),
                     tx: pump::EndpointTx(binding.pump.clone()),
-                    configuration: self.configuration,
+                    host_capacity: self.configuration.host_capacity,
+                    host_budget: self.configuration.host_budget,
+                    timing: self.configuration.timing,
                     net: self.net.clone(),
                 })))
             }
@@ -653,10 +718,70 @@ where
                     .abort(target)?;
                 Ok(Accepted::Respond(Response::Ack))
             }
+            Operation::Key(key) if key.index <= 7 => {
+                let action = station_keys::Action::prepare(key)?;
+                let route = self.data.reserve_key(registry, key)?;
+                Ok(Accepted::Execute(Work::Key(station_keys::Work {
+                    port: self.port.clone(),
+                    core: binding.core.clone(),
+                    project: binding.project,
+                    route,
+                    action,
+                })))
+            }
+            Operation::SetStation(target, peer) => {
+                let request = self.data.port_request(registry, target, peer)?;
+                Ok(Accepted::Execute(Work::Port(
+                    self.management_transport(target.id())?,
+                    request,
+                )))
+            }
             Operation::ControlPort(..) => Ok(Accepted::Execute(Work::ControlPort(
                 Pump::reserve_control(&binding.pump, &self.data, registry, request)?,
             ))),
             _ => Err(dispatch::Error::UNSUPPORTED),
+        }
+    }
+}
+
+impl<P, I, F, G, S> Control<I, RequestBuffer> for Device<P, I, F, G, S>
+where
+    P: Frontend<Account = Account, Status = Arc<terminal::Deferred<S>>>,
+    I: ProfileSource + Send + 'static,
+    F: Send + 'static,
+    G: Send + 'static,
+    S: terminal::Sink,
+{
+    type Work = Work<P, I, F, G, S>;
+    type Completion = Completion;
+
+    #[inline(never)]
+    fn reserve(
+        &mut self,
+        registry: &mut Registry<'_, I>,
+        request: Reservation<'_, '_, RequestBuffer>,
+    ) -> DResult<Accepted<Self::Work>> {
+        match request.command().operation {
+            Operation::Disconnect(connection)
+            | Operation::Deauthenticate(connection)
+            | Operation::Disassociate(connection) => {
+                let kind = if matches!(request.command().operation, Operation::Disassociate(_)) {
+                    wireless_mac80211::mlme::wire::DisconnectKind::Disassociation
+                } else {
+                    wireless_mac80211::mlme::wire::DisconnectKind::Deauthentication
+                };
+                let result = self.data.disconnect(
+                    registry,
+                    request.transport().context.socket,
+                    connection,
+                    kind,
+                    Clock::now().ms,
+                );
+                self.wake();
+                result?;
+                Ok(Accepted::Respond(Response::Ack))
+            }
+            _ => self.reserve_other(registry, request),
         }
     }
 
@@ -676,6 +801,13 @@ where
                 ))
             }
             Completion::ControlPort(result) => result,
+            Completion::Port(result) | Completion::Connection(result) => {
+                result.map(|()| Response::Ack)
+            }
+            Completion::Key(completed) => {
+                let view = self.data.finish_key(registry, completed.route)?;
+                completed.response(view, output)
+            }
         }
     }
 
@@ -746,6 +878,12 @@ where
     }
 
     fn close(&mut self, registry: &mut Registry<'_, I>, _: WiphyId) {
+        while let Some(id) = self.data.next_private_bss() {
+            if let Err(error) = self.release_private_bss(id) {
+                pr_err!("MT7925 private BSS receipt retained: {:?}\n", error);
+                break;
+            }
+        }
         if let Some(scan) = &mut self.scan {
             scan.close();
         }

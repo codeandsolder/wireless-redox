@@ -409,22 +409,45 @@ impl<P: Frontend> FirmwareInterface<P> {
     }
 
     /// # Safety
-    /// Firmware deletion is complete and all old WCID events are fenced.
-    unsafe fn release_after_fence(&mut self) -> Result {
+    /// All original BSS/link and WCID/key event producers have been
+    /// excluded, with their earlier events visible in the hardware rings.
+    /// The exact acknowledged removal is retained across bounded joins.
+    unsafe fn release_after_producer_exclusion(&mut self) -> Result {
         if self.route.is_some() {
             return Err(EBUSY);
         }
         let config = self.config.ok_or(ENODEV)?;
         self.port.with_live(|live| {
-            if phase::<P>(&live, config.station())? != Phase::Retired {
-                return Err(EBUSY);
+            let station = config.station();
+            let alias = broadcast::<P>(&live, station);
+            let removed = live
+                .stations
+                .encode(|registry| {
+                    let receipt = registry.removed_for(station)?;
+                    if let Some(alias) = alias {
+                        registry.check_removed(receipt, alias)?;
+                    }
+                    Ok::<_, station::Error>(receipt)
+                })
+                .map_err(|error| station_error(mt7925_station::Failure::Registry(error)))?;
+            // SAFETY: caller excludes the original entire producer group;
+            // this operation then joins both ordered hardware prefixes
+            // and the mailbox under the same retained removal receipt.
+            let joined = unsafe { live.join_removed_events(removed) }
+                .map_err(|error| match error {
+                    super::mt7925_device::Failure::Kernel(error) => error,
+                    super::mt7925_device::Failure::Station(error) => station_error(error),
+                    _ => EIO,
+                })?
+                .ok_or(EAGAIN)?;
+            if let Some(alias) = alias {
+                live.stations
+                    .release_removed(joined, alias)
+                    .map_err(station_error)?;
             }
-            if let Some(alias) = broadcast::<P>(&live, config.station()) {
-                // SAFETY: caller fences the entire original interface group.
-                unsafe { live.stations.release_after_fence(alias) }.map_err(station_error)?;
-            }
-            // SAFETY: same exact physical event fence.
-            unsafe { live.stations.release_after_fence(config.station()) }.map_err(station_error)
+            live.stations
+                .release_removed(joined, station)
+                .map_err(station_error)
         })??;
         self.config = None;
         Ok(())
@@ -583,11 +606,11 @@ impl<P: Frontend> NativeInterface<P> {
     }
 
     /// # Safety
-    /// The actual original firmware deletion and physical old-event fence
-    /// have completed. A host-only drain is not sufficient.
-    pub(crate) unsafe fn release_after_fence(&mut self) -> Result {
-        // SAFETY: exact physical fence supplied by the frontend owner.
-        unsafe { self.firmware.release_after_fence() }
+    /// Original BSS/link and WCID/key producers have stopped and their old
+    /// events are visible in the hardware rings. ACK is insufficient.
+    pub(crate) unsafe fn release_after_producer_exclusion(&mut self) -> Result {
+        // SAFETY: exact producer exclusion supplied by the frontend owner.
+        unsafe { self.firmware.release_after_producer_exclusion() }
     }
 
     /// Release the original interface after the *whole* PCI binding has

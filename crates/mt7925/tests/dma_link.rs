@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
+#[path = "support/mcu_rx.rs"]
+mod mcu_rx;
 use std::{cell::RefCell, num::NonZeroU64, rc::Rc};
 use wireless_mt7925::{
     descriptor::{Buffer, RawDescriptor},
@@ -6,8 +8,8 @@ use wireless_mt7925::{
     firmware::{self, Patch, PatchOutcome, Ram},
     pci::{RingKind, RingMemory},
     ring::{self, Io, Ring, Slot},
-    session::{Epoch, Event, Session},
-    transport::{GuardedLink, Link, Publication, Received, SessionTransport},
+    session::{Epoch, Session},
+    transport::{GuardedLink, Link, Observation, Publication, Received, SessionTransport},
 };
 
 const EPOCH: Epoch = Epoch {
@@ -82,6 +84,7 @@ impl Io for Backend {
 
 #[derive(Debug)]
 struct Mock {
+    ingress: mcu_rx::Fixture,
     mcu: Backend,
     firmware: Backend,
     clock: u64,
@@ -90,12 +93,15 @@ struct Mock {
     fail_at: Option<usize>,
     wrong_length_at: Option<usize>,
     progress: bool,
+    admit_during_map: bool,
+    close_at_commit: bool,
     waits: Vec<(RingKind, u64)>,
 }
 
 impl Mock {
     const fn new(mcu: Backend, firmware: Backend) -> Self {
         Self {
+            ingress: mcu_rx::Fixture::new(EPOCH),
             mcu,
             firmware,
             clock: 0,
@@ -104,6 +110,8 @@ impl Mock {
             fail_at: None,
             wrong_length_at: None,
             progress: true,
+            admit_during_map: false,
+            close_at_commit: false,
             waits: Vec::new(),
         }
     }
@@ -127,12 +135,27 @@ impl Platform for Mock {
         };
         let buffer = Buffer::new(address, length).map_err(|_| id)?;
         self.mapped.push(bytes);
+        if self.admit_during_map {
+            self.ingress
+                .stamp(RingKind::RxMcu, self.clock)
+                .map_err(|_| usize::MAX)?;
+        }
         Ok(Mapping { buffer, owner: id })
     }
 
     fn reclaim(&mut self, owner: usize) {
         assert!(!self.reclaimed.contains(&owner));
         self.reclaimed.push(owner);
+    }
+
+    fn with_receive_boundary<R>(
+        &mut self,
+        publish: impl FnOnce() -> R,
+    ) -> Result<(wireless_mt7925::mcu_rx::Boundary, R), usize> {
+        if self.close_at_commit {
+            return Err(42);
+        }
+        Ok((self.ingress.boundary(), publish()))
     }
 
     fn now_ms(&self) -> u64 {
@@ -191,12 +214,15 @@ impl Platform for Mock {
         dev.consumer = u32::try_from(dev.producer).map_err(|_| usize::MAX)?;
         self.clock += 1;
         Ok(Some(Received {
-            epoch: EPOCH,
+            origin: self
+                .ingress
+                .stamp(RingKind::RxMcu, self.clock)
+                .map_err(|_| usize::MAX)?,
             len: if matches!(cid, 7 | 0x10) { 41 } else { 44 },
         }))
     }
 
-    fn event(&mut self, _: Event<'_>) -> Result<(), usize> {
+    fn event(&mut self, _: Observation<'_>) -> Result<(), usize> {
         Ok(())
     }
 }
@@ -707,5 +733,53 @@ fn guarded_ambiguous_hardware_doorbell_retains_mappings() -> Result<(), String> 
         .ok_or("lost ambiguous command")?
         .reclaim(&mut platform);
     assert_eq!(platform.reclaimed.len(), platform.mapped.len());
+    Ok(())
+}
+
+#[test]
+fn publication_boundary_includes_admissions_during_mapping() -> Result<(), String> {
+    let mcu_io = Backend::default();
+    let fw_io = Backend::default();
+    let mut mcu_slots = slots(RingKind::TxMcu);
+    let mut fw_slots = slots(RingKind::TxFirmware);
+    let mut mcu = setup(RingKind::TxMcu, &mut mcu_slots, mcu_io.clone())?;
+    let mut fw = setup(RingKind::TxFirmware, &mut fw_slots, fw_io.clone())?;
+    let mut platform = Mock::new(mcu_io.clone(), fw_io);
+    platform.admit_during_map = true;
+    {
+        let mut link = check(DmaLink::new(&mut mcu, &mut fw, &mut platform))?;
+        let boundary =
+            check(
+                link.publish_guarded(RingKind::TxMcu, &[1; 64], &[2; 32], |doorbell| {
+                    doorbell.commit();
+                    Ok(())
+                }),
+            )?;
+        assert_eq!(boundary.serial(), 1);
+    }
+    assert_eq!(mcu_io.0.borrow().doorbells, 1);
+    Ok(())
+}
+
+#[test]
+fn closed_receive_admission_rolls_back_staged_mappings_without_doorbell() -> Result<(), String> {
+    let mcu_io = Backend::default();
+    let fw_io = Backend::default();
+    let mut mcu_slots = slots(RingKind::TxMcu);
+    let mut fw_slots = slots(RingKind::TxFirmware);
+    let mut mcu = setup(RingKind::TxMcu, &mut mcu_slots, mcu_io.clone())?;
+    let mut fw = setup(RingKind::TxFirmware, &mut fw_slots, fw_io.clone())?;
+    let mut platform = Mock::new(mcu_io.clone(), fw_io);
+    platform.close_at_commit = true;
+    {
+        let mut link = check(DmaLink::new(&mut mcu, &mut fw, &mut platform))?;
+        assert_eq!(
+            link.publish(RingKind::TxMcu, &[1; 64], &[2; 32]),
+            Err(Publication::Unpublished(Error::Platform(42)))
+        );
+    }
+    assert_eq!(mcu.queued(), 0);
+    assert_eq!(mcu_io.0.borrow().doorbells, 0);
+    assert_eq!(platform.reclaimed, [0]);
     Ok(())
 }

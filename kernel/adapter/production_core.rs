@@ -642,6 +642,40 @@ where
     F: Frontend<P, genl::RequestBuffer> + Send + 'static,
     G: Control<P, genl::RequestBuffer, Work = F::Work, Completion = F::Completion> + Send + 'static,
 {
+    // Physical execution and completion may each hold substantial owned
+    // state. Do not retain their stack temporaries in the netlink decode
+    // and reservation frame.
+    #[inline(never)]
+    fn execute_reserved(
+        &self,
+        work: native::Work<F::Work>,
+        publisher: genl::Publisher,
+        output: &mut [u8],
+    ) -> dispatch::Result<Response>
+    where
+        F::Work: Execute<Completion = F::Completion>,
+    {
+        let mut result = Some(work.owner.execute(publisher));
+        let response = {
+            let mut state = self.core.state.lock();
+            let State {
+                inventory, router, ..
+            } = &mut *state;
+            let response = router.complete::<P, genl::RequestBuffer>(
+                &mut inventory.registry(),
+                work.ticket,
+                &mut result,
+                genl::standalone_encoding(output),
+            );
+            // Wake after the exact flight is released, with the
+            // same serialization used by join_commands.
+            self.core.commands_changed.notify_all();
+            response
+        };
+        drop(result);
+        response
+    }
+
     #[inline(never)]
     fn execute_rename(
         &self,
@@ -752,25 +786,7 @@ where
             DispatchResult::Rename(_) => return Err(dispatch::Error::PROTOCOL),
             DispatchResult::Respond(response) => response,
             DispatchResult::Execute(work) => {
-                let mut result = Some(work.owner.execute(request.publisher()));
-                let response = {
-                    let mut state = self.core.state.lock();
-                    let State {
-                        inventory, router, ..
-                    } = &mut *state;
-                    let response = router.complete::<P, genl::RequestBuffer>(
-                        &mut inventory.registry(),
-                        work.ticket,
-                        &mut result,
-                        genl::standalone_encoding(&mut output),
-                    );
-                    // Wake after the exact flight is released, with the
-                    // same serialization used by join_commands.
-                    self.core.commands_changed.notify_all();
-                    response
-                };
-                drop(result);
-                response?
+                self.execute_reserved(work, request.publisher(), &mut output)?
             }
         };
         match response {

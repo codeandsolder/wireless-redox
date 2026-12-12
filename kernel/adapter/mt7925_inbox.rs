@@ -5,27 +5,28 @@
 //! records. The single command consumer copies outside the IRQ-save lock.
 //! No IRQ handler needs to acquire the sleepable command-ring owner.
 
-use core::num::NonZeroUsize;
+use core::num::{NonZeroU64, NonZeroUsize};
 use kernel::{
     prelude::*,
     sync::{
         Arc, CondVar, CondVarTimeoutResult,
         lock::{Guard, Lock},
     },
-    time::msecs_to_jiffies,
+    time::{ClockSource, Monotonic, msecs_to_jiffies},
 };
+use wireless_mac80211::telemetry::Clock;
 use wireless_mt7925::{
     inbox::{self, Fifo, Message, Progress},
-    offchannel::Ticket as NativeTicket,
+    mcu_rx::{Boundary, Sequencer},
     pci::RingKind,
-    rx::{Frame, PacketKind},
-    session::{Epoch, Event},
-    transport::Received,
+    rx::{DrainPrefix, DrainSet, Frame, PacketKind},
+    session::Epoch,
+    transport::{Observation, Received},
 };
 
 use super::{
     irq_lock::IrqSave,
-    mt7925::{FragmentSlots, Queues, ReceiveSink, monotonic_ms},
+    mt7925::{DrainOwner, FragmentSlots, Queues, ReceiveSink, drain_error, monotonic_ms},
     streaming::CpuPacket,
 };
 
@@ -61,7 +62,8 @@ struct State {
     free: RecordQueue,
     ready: RecordQueue,
     progress: Progress,
-    scan_drain: Option<(NativeTicket, usize)>,
+    drains: DrainSet<DrainOwner, 2>,
+    ingress: Sequencer,
 }
 
 /// One mailbox per device epoch, shared by the IRQ-side producers and the
@@ -88,11 +90,12 @@ impl Mailbox {
                 Message::new(FragmentSlots::allocate(fragments_per_record)?).map_err(|_| EINVAL)?;
             free.push(record).map_err(|_| EINVAL)?;
         }
+        let clock = Self::clock(epoch);
         Arc::pin_init(
             pin_init!(Self {
                 epoch,
                 state <- Lock::new(
-                    State { closed: false, free, ready, progress: Progress::default(), scan_drain: None },
+                    State { closed: false, free, ready, progress: Progress::default(), drains: DrainSet::new(), ingress: Sequencer::new(*epoch, clock) },
                     kernel::c_str!("mt7925-inbox"),
                     kernel::static_lock_class!(),
                 ),
@@ -106,9 +109,42 @@ impl Mailbox {
         self.epoch
     }
 
+    /// One host monotonic clock for this mailbox epoch and its consumers.
+    pub(super) const fn clock(epoch: Epoch) -> Clock {
+        Clock { domain: epoch.device, hz: NonZeroU64::MIN.saturating_add(999_999_999) }
+    }
+
+    /// Sample the actual IRQ-serialized admission boundary, never the
+    /// consumer's current time. This does not constitute a device fence.
+    pub(super) fn boundary(&self) -> Result<Boundary> {
+        let state = self.state.lock();
+        if state.closed {
+            return Err(EPIPE);
+        }
+        Ok(state.ingress.boundary())
+    }
+
+    /// Serialize the nonblocking descriptor barrier and doorbell with
+    /// admission of complete MCU frames. Never wait for firmware here.
+    fn with_receive_boundary<R>(&self, publish: impl FnOnce() -> R) -> Result<(Boundary, R)> {
+        let state = self.state.lock();
+        if state.closed {
+            return Err(EPIPE);
+        }
+        let boundary = state.ingress.boundary();
+        let result = publish();
+        drop(state);
+        Ok((boundary, result))
+    }
+
     /// May be called from an IRQ or poll worker. The original skb owners
     /// move into the queue without allocation or payload copying.
-    pub(crate) fn submit(&self, epoch: Epoch, frame: &mut Frame<'_, CpuPacket>) -> Result {
+    pub(crate) fn submit(
+        &self,
+        epoch: Epoch,
+        ring: RingKind,
+        frame: &mut Frame<'_, CpuPacket>,
+    ) -> Result {
         if epoch != self.epoch {
             return Err(EINVAL);
         }
@@ -124,7 +160,14 @@ impl Mailbox {
             self.changed.notify_all();
             return Err(ENOSPC);
         };
-        if record.fill(epoch, frame).is_err() {
+        let Ok(origin) = state.ingress.stamp(ring, Monotonic::ktime_get() as u64) else {
+            state.closed = true;
+            drop(state);
+            drop(record);
+            self.changed.notify_all();
+            return Err(EOVERFLOW);
+        };
+        if record.fill(origin, frame).is_err() {
             state.closed = true;
             drop(state);
             drop(record);
@@ -186,51 +229,39 @@ impl Mailbox {
         }
     }
 
-    /// The caller holds the command consumer lock and has joined both
-    /// RX prefixes. Only records already queued can contain old output.
-    pub(super) fn begin_scan_drain(&self, ticket: NativeTicket) -> Result {
+    /// The command consumer lock excludes a dequeued, not-yet-dispatched
+    /// original record. Snapshot only after all required RX prefixes joined.
+    pub(super) fn begin_drain(&self, owner: DrainOwner) -> Result {
         let mut state = self.state.lock();
         if state.closed {
             return Err(EPIPE);
         }
-        match state.scan_drain {
-            Some((current, _)) if current != ticket => Err(EINVAL),
-            Some(_) => Ok(()),
-            None => {
-                state.scan_drain = Some((ticket, state.ready.len()));
-                Ok(())
-            }
+        if owner.epoch() != self.epoch {
+            return Err(EINVAL);
         }
+        let prefix = DrainPrefix::new(state.ready.len(), true);
+        state.drains.begin(owner, prefix).map_err(drain_error)
     }
 
-    pub(super) fn scan_drained(&self, ticket: NativeTicket) -> Result<bool> {
+    pub(super) fn drained(&self, owner: DrainOwner) -> Result<bool> {
         let state = self.state.lock();
         if state.closed {
             return Err(EPIPE);
         }
-        match state.scan_drain {
-            Some((current, remaining)) if current == ticket => Ok(remaining == 0),
-            _ => Err(EINVAL),
-        }
+        state.drains.done(owner).map_err(drain_error)
     }
 
-    pub(super) fn finish_scan_drain(&self, ticket: NativeTicket) -> Result {
+    pub(super) fn finish_drain(&self, owner: DrainOwner) -> Result {
         let mut state = self.state.lock();
         if state.closed {
             return Err(EPIPE);
         }
-        if state.scan_drain != Some((ticket, 0)) {
-            return Err(EINVAL);
-        }
-        state.scan_drain = None;
-        Ok(())
+        state.drains.finish(owner).map_err(drain_error)
     }
 
     fn pop(state: &mut State) -> Option<Record> {
         let record = state.ready.pop()?;
-        if let Some((_, remaining)) = &mut state.scan_drain {
-            *remaining = remaining.saturating_sub(1);
-        }
+        state.drains.retired(true);
         Some(record)
     }
 
@@ -277,7 +308,8 @@ impl Mailbox {
     fn copy_record(&self, mut record: Record, scratch: &mut [u8]) -> Result<Received> {
         // Contiguous copy and skb destruction can be large: neither is
         // performed under the IRQ-save lock.
-        let result = if record.epoch() == Some(self.epoch) {
+        let origin = record.origin();
+        let result = if origin.is_some_and(|origin| origin.epoch() == self.epoch) {
             record
                 .copy_into(scratch, CpuPacket::bytes)
                 .map_err(|_| EOVERFLOW)
@@ -302,10 +334,7 @@ impl Mailbox {
             self.changed.notify_all();
         }
         let len = result?;
-        Ok(Received {
-            epoch: self.epoch,
-            len,
-        })
+        Ok(Received { origin: origin.ok_or(EINVAL)?, len })
     }
 
     fn wait_tx(&self, cursor: &mut Progress, deadline_ms: u64) -> Result {
@@ -329,7 +358,7 @@ impl Mailbox {
 
 /// Native event consumer invoked by the sleepable MCU transaction owner.
 pub(crate) trait Events {
-    fn event(&mut self, event: Event<'_>) -> Result;
+    fn event(&mut self, event: Observation<'_>) -> Result;
 }
 
 /// Keep an independent observed TX generation for each command ring so a
@@ -359,6 +388,10 @@ impl<E: Events> Queues for MailboxLink<'_, E> {
         }
     }
 
+    fn with_receive_boundary<R>(&mut self, publish: impl FnOnce() -> R) -> Result<(Boundary, R)> {
+        self.mailbox.with_receive_boundary(publish)
+    }
+
     fn wait_tx(&mut self, ring: RingKind, deadline_ms: u64) -> Result {
         let cursor = match ring {
             RingKind::TxMcu => &mut self.tx[0],
@@ -372,7 +405,7 @@ impl<E: Events> Queues for MailboxLink<'_, E> {
         self.mailbox.receive(scratch, deadline_ms)
     }
 
-    fn event(&mut self, event: Event<'_>) -> Result {
+    fn event(&mut self, event: Observation<'_>) -> Result {
         self.events.event(event)
     }
 }
@@ -399,7 +432,7 @@ impl<S: ReceiveSink> ReceiveSink for Router<'_, S> {
         frame: &mut Frame<'_, CpuPacket>,
     ) -> Result {
         if packet == PacketKind::McuEvent {
-            self.mailbox.submit(epoch, frame)?;
+            self.mailbox.submit(epoch, kind, frame)?;
             self.submitted = true;
             Ok(())
         } else {
