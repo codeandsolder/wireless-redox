@@ -104,6 +104,7 @@ enum DevicePhase {
     Reserved,
     Projected,
     Live,
+    Paused(native::Pause),
     PrivateClosing,
     Closing,
     Retired,
@@ -184,12 +185,34 @@ impl<P: ProfileSource, F, G> DeviceRegistration<P, F, G> {
 }
 
 impl<P: ProfileSource, F: Frontend<P, genl::RequestBuffer>, G> DeviceRegistration<P, F, G> {
+    /// Reversibly close the original published registration to new work.
+    /// No Port or hardware operations occur here. The physical caller must
+    /// join the independently scheduled producers before suspending DMA.
+    pub(crate) fn pause(&mut self) -> dispatch::Result<()> {
+        if self.phase != DevicePhase::Live {
+            return Err(dispatch::Error::BUSY);
+        }
+        self.phase = DevicePhase::Paused(self.core.pause(self.id)?);
+        Ok(())
+    }
+
+    /// Reopen only this registration's retained pause, after the physical
+    /// caller has completed resume (or a qualified suspend rollback).
+    pub(crate) fn unpause(&mut self) -> dispatch::Result<()> {
+        let DevicePhase::Paused(pause) = self.phase else {
+            return Err(dispatch::Error::BUSY);
+        };
+        self.core.unpause(pause)?;
+        self.phase = DevicePhase::Live;
+        Ok(())
+    }
+
     /// Close shared admission while retaining the actual frontend and
     /// physical projection. Private preparation stays hidden and cannot
     /// subsequently publish. The caller separately joins upper producers.
     pub(crate) fn close(&mut self) -> dispatch::Result<()> {
         match self.phase {
-            DevicePhase::Live => {
+            DevicePhase::Live | DevicePhase::Paused(_) => {
                 self.core.close(self.id)?;
                 self.phase = DevicePhase::Closing;
             }
@@ -512,6 +535,22 @@ impl<P: ProfileSource, F, G> Core<P, F, G> {
 }
 
 impl<P: ProfileSource, F: Frontend<P, genl::RequestBuffer>, G> Core<P, F, G> {
+    fn pause(&self, id: WiphyId) -> dispatch::Result<native::Pause> {
+        let mut state = self.state.lock();
+        let State {
+            inventory, router, ..
+        } = &mut *state;
+        router.pause(&inventory.registry(), id)
+    }
+
+    fn unpause(&self, pause: native::Pause) -> dispatch::Result<()> {
+        let mut state = self.state.lock();
+        let State {
+            inventory, router, ..
+        } = &mut *state;
+        router.unpause(&inventory.registry(), pause)
+    }
+
     pub(crate) fn close(&self, id: WiphyId) -> dispatch::Result<()> {
         let mut state = self.state.lock();
         let State {

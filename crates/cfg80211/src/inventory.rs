@@ -674,6 +674,32 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
         self.open_wiphy(id).is_ok()
     }
 
+    /// Verify that the exact published registration has no unresolved
+    /// inventory transition. This is a logical admission check, not
+    /// evidence of physical producer drainage.
+    ///
+    /// # Errors
+    /// Stale, hidden, moving or changing registration.
+    pub fn check_wiphy_stable(&self, id: WiphyId) -> Result<(), Error> {
+        let wiphy = self.open_wiphy(id)?;
+        if wiphy.rename.is_some()
+            || wiphy.changing.is_some()
+            || self.interfaces.iter().flatten().any(|interface| {
+                interface.id.wiphy == id
+                    && (interface.phase != Phase::Live
+                        || interface.reconfiguring.is_some()
+                        || matches!(interface.activity, Activity::Starting | Activity::Stopping))
+            })
+            || self.links.iter().flatten().any(|link| {
+                link.id.interface.wiphy == id
+                    && (link.phase != Phase::Live || link.staged.is_some())
+            })
+        {
+            return Err(Error::Busy);
+        }
+        Ok(())
+    }
+
     /// Is this exact original wiphy still retained in closing state?
     #[must_use = "retain fenced registrations until all producers drain"]
     pub fn wiphy_closing(&self, id: WiphyId) -> bool {

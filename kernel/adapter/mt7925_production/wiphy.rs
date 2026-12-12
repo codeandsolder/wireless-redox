@@ -92,6 +92,18 @@ where
     I: ProfileSource,
     F: SharedFrontend<I, genl::RequestBuffer>,
 {
+    pub(crate) fn pause(&mut self) -> Result {
+        self.original
+            .pause()
+            .map_err(|error| Error::from_errno(error.linux()))
+    }
+
+    pub(crate) fn unpause(&mut self) -> Result {
+        self.original
+            .unpause()
+            .map_err(|error| Error::from_errno(error.linux()))
+    }
+
     pub(crate) fn close(&mut self) -> Result {
         self.original
             .close()
