@@ -2666,3 +2666,58 @@ were matched to frees; no matching old-owner event after the exact
 STA_REMOVE acknowledgment. This remains observation, not a proof of
 per-WCID producer exclusion. Native PCI power handoff and live binding
 remain separately unqualified.
+
+### System sleep integration prerequisites (2026-12-12)
+
+The pinned Linux 6.18.64 Rust PCI abstraction has no system sleep
+callbacks. Rather than register a second PCI driver or mutate a
+registered driver, `kernel/probe/patches/0004-rust-pci-system-pm.patch`
+adds opt-in typed system sleep and wake transitions to the existing
+adapter. The immutable normal-phase PM operations are installed before
+registration. The callback borrows the original pinned driver data
+under the PM core's device lock. Suspend, freeze, poweroff, resume,
+thaw and restore are distinct; runtime PM and noirq are not supplied.
+A successful compilation is not evidence that the hardware supports
+all of these transitions. In particular, restore does not imply
+retention of the old firmware epoch.
+
+The patch and an opting-in registration fixture were independently
+compiled with the pinned kernel compiler and metadata, using detached
+source and output. All 19 original kernel ABI input hashes remained
+unchanged. The fixture has six PM table relocation entries and uses
+the original PCI registration and driver-data borrow. Reproduction
+scripts, patch, hashes and relocation evidence are retained in
+`/home/jan/analysis/mt7925-pci-pm-20261212/`. The patch has not been
+applied to the shared qualification kernel.
+
+The reversible frontend admission receipt contains the original
+registration identity, epoch and unique pause serial. Outstanding
+dispatch flights (including global work), outstanding rename
+notifications, or unstable inventory prevent pause. Discovery and
+terminal completion stay available, but new frontend admission,
+mutations and global commands are excluded. The original owner is
+returned on denied data admission. Permanent retirement supersedes
+a pause and invalidates its receipt.
+
+The shared deferred-worker gate distinguishes open, paused and sealed
+admission and idle, queued and running work. A platform flush after
+closing scheduling joins the original callback; gate state alone is
+not the join. The scan, interface lifecycle, deadline and scheduled
+TX workers use this gate. Resuming schedules a fresh pass over the
+retained state; terminal close cannot be reversed. Management ingress
+instead owns ordered frames and BA expiry receipts and needs its own
+reversible admission/join contract, not the wake-only gate's semantics.
+
+The production PCI sleep coordinator still needs to join management
+and host admission, the upper producers and native HIF/DMA in the
+correct order, with rollback for failed suspend and recovery for
+unqualified retention. The PM callbacks are not yet enabled in the
+production driver. Per-WCID producer exclusion and live association
+retirement are independent unresolved gates.
+
+Validation: 46 focused MT7925 tests and strict all-target/all-feature
+MT7925 Clippy passed on the previous resume change. One native
+qualification retry failed at fixdep after the campaign lease expired
+and deleted its source worktree; the source commit was preserved.
+The new qualification uses a detached source snapshot outside the
+campaign, with managed sccache and unchanged pinned ABI inputs.
