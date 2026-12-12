@@ -1335,3 +1335,48 @@ no new boot environment write or cold transition was performed. Physical
 receipt: `wave7-early-dmac-physical-trial-20261212-1644`. Do not request
 operator power removal until the staged FIT is verified and the one-shot
 boot is armed. The persistent #404 hold remains.
+
+#### PMAC fast-recovery cross-check and all-target lint repair
+
+The stage-one PMAC control has an independently identified consumer:
+both deployed firmwares use it in the separate hardware MLO fast-recovery
+recipe. PD1 b0076f80..b0076fc8 / PD2 d007e0ec..d007e134 set bits
+0x1f0 then 0xe00 in PMAC0+0x2131c, and set bits 5 and 12 of
+PMAC0+0x212b8. The corresponding restoration PD1
+b0077210..b0077238 / PD2 d007e384..d007e3b8 clears the
+0x2131c register, clears PMAC control bits 5 and 12, and masks
+WSIB+0x1010 by 0xffff80ff. These belong to a larger recovery recipe,
+not an isolated terminal gate. Do not copy the full reset sequence
+into terminal retirement.
+
+An additional useful observational contract is the four PMAC0
+words at 0xa86960/64/68/6c. PD1 b0077128..b0077154 and PD2
+d007e2a0..d007e2cc inspect bits 13:0 in each and finish the wait
+only when all four are zero. Otherwise the firmware invokes further
+recovery operations for up to 1000 iterations. Their exact register
+names are not present in the recovered public UMAC header; the
+mask and polarity are directly observed. These observations could
+disambiguate PMAC activity from UMAC aggregate idle during a future
+firmware-accessible diagnostic. They do not prove a fabric DMA fence.
+
+Both deployed wal_tx_dbg.c handlers (PD1 b0191b4c..b0191b90,
+PD2 d01acbb8..d01acbfc) also bracket a separate firmware-driven
+unit-test path with stage-one and stage-two operations. It sets
+PMAC/WSIB, invokes the second WSIB helper and another firmware
+operation, then clears WSIB and PMAC. It is not a permanent
+retirement primitive and must not be used to replace stage-zero
+isolation testing. This cross-reference reinforces the coupling
+of PMAC and WSIB state. The original stage-one firmware state
+object remains unresolved; matching unrelated +0x16c offsets
+are not evidence for the object's identity.
+
+Fourth-image integration test-only commit
+8e26d89cd3a11d8d0b16f6ef27f05e695df3fba0 corrects the
+three previously reported unrelated all-target test lints and one
+formatting issue. Full workspace format check, strict all-target
+ath12k Clippy and 44 affected regression tests pass. No linked
+driver source change; d66a5001 remains the qualified physical
+module source. Receipts:
+wave7-early-dmac-20261212-1639/lint-repair/results.sha256.
+The earlier staged-FIT verification remains unavailable; no new
+hardware mutation or cold transition.
