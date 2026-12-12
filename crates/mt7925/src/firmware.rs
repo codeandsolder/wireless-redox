@@ -46,6 +46,35 @@ pub(crate) fn observe_recovery<E>(
     Ok(classify_recovery(words))
 }
 
+// The qualified WM message 1 handler enters e002924c, which sets
+// byte GP+0x1d5c5 and clears it after synchronous timer callbacks.
+// Its neighbors are separate firmware fields.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TimerDispatch {
+    Idle,
+    Active,
+    LayoutMismatch,
+    Unavailable,
+}
+
+pub(crate) fn observe_timer_dispatch<E>(
+    read: &mut impl FnMut(u32) -> Result<u32, E>,
+) -> Result<TimerDispatch, E> {
+    let identity = [read(0x0221_43bc)?, read(0x0221_43c0)?];
+    let flag = read(0x0222_fdc4)?;
+    Ok(if identity.contains(&u32::MAX) || flag == u32::MAX {
+        TimerDispatch::Unavailable
+    } else if identity != [1, 0xe002_6e30] {
+        TimerDispatch::LayoutMismatch
+    } else {
+        match flag.to_le_bytes()[1] {
+            0 => TimerDispatch::Idle,
+            1 => TimerDispatch::Active,
+            _ => TimerDispatch::LayoutMismatch,
+        }
+    })
+}
+
 const RAM_TRAILER: usize = 36;
 const RAM_REGION: usize = 40;
 const PATCH_HEADER: usize = 96;

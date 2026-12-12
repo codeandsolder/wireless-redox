@@ -2248,3 +2248,59 @@ Physical pause-1.txt SHA256
 a370c142c168797c5a77098b6d325b1a5399003846989900bbfa0e96aa6f5536;
 ring.bin SHA256
 2455f366b21ec313af90a2ab295ca75924d8512f2acfb633e17fa19d45108c6d.
+
+### Live WM timer-dispatch quiescence (2026-12-12)
+
+The existing normal WM task analysis locates message ID 1 at
+0x022143bc, handler e0026e30 at 0x022143c0, which tail-calls
+e002924c. It sets GP+0x1d5c5 at e0029250, removes expired nodes
+at e002933e and invokes their callbacks synchronously at e0029386
+or e0029392 before clearing the byte at e00293c4. The aligned
+read at 0x0222fdc4 contains that flag in byte 1; byte 0 is an
+independent runtime field. Full-image GP-reference candidates
+for that byte contain only the set, clear and scheduler read
+(e00291de). In particular, a cancelled marker does not imply
+a callback has returned, since unlinking precedes invocation.
+Some callbacks service HIF command queues or retry lists:
+e00868d4 calls e0027f58 and e00868e4 calls e002ef64.
+This is why the normal task serialization alone cannot establish
+that an ACK always falls outside a callback.
+
+Read-only physical sampling on the leased stock Wyse/Asus lab
+association used 128 reads of the aligned word per short remap
+window. Each window checked original message dispatch and recovery
+words before/after, and restored the original remap.
+During association: 600 valid windows, 75,996 idle and 804 active
+reads, 16 windows containing an active-to-idle transition.
+After the native retirement command sequence: 300 valid windows,
+38,195 idle and 205 active reads, five transition windows.
+All active words 0x00000100 and observed idle words zero.
+Maximum observation window 782.441 us associated, 659.845 us
+retired; no invalid or failed windows. All four retirement commands
+acknowledged, 15,358 event trace records, 2,703 paired NAPI polls
+and no capture errors. Both stock radios restored and lease released.
+The dispatcher remains active intermittently after peer removal:
+it is global, not an original-BSS ownership indicator.
+
+Use one shared firmware dispatcher observation for station and
+BSS PM cleanup. Check live message identity, read only the
+qualified byte, distinguish active from invalid layout and
+unavailable access. Require idle at both ends of each relevant
+cleanup pass, within the recovery guards. Busy invalidates
+consecutive peer-cleanup progress; unrelated timer list entries
+need not be absent. The native remove_closed_association path
+now also observes local BSS cleanup before returning its retained
+acknowledged removal receipts, rather than only when attempting
+the later physical fence join. No peer or BSS is released by
+these observations. A pair of idle observations is not proof of
+an uninterruptible interval or exclusion of all unrelated
+asynchronous firmware/hardware producers.
+
+Evidence: /home/jan/analysis/mt7925-station-fence-20261210/
+pm-disable-publication-20261212/{dispatcher-caller-decoded.txt,
+timer-dispatch-decoded.txt,timer-dispatch-tail-decoded.txt,
+timer-dispatch-gp-xrefs.txt}; physical retire-timer-dispatch-20261212.
+pause-1.txt SHA256
+10570f3be3996b222618d6fd98b8d30038d3857a0464e0b9659e6cfca61d1a45;
+ring.bin SHA256
+80548e69a025057a52d6f94975feee265aa39c0a2e5f1d6fada8444005aa46ca.

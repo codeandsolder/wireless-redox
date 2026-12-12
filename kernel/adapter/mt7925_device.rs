@@ -1055,6 +1055,10 @@ where
             self.remove_closed_peer(station)?;
         }
         for link in &inventory {
+            // Validate local producer cleanup on the real removal path,
+            // not only later when joining an externally proven fence.
+            // Retain every acknowledged owner if observation must retry.
+            self.observe_inactive_bss(link.interface)?;
             let receipt = self
                 .stations
                 .encode(|registry| registry.removed_for(link.binding.station))

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #[path = "support/recovery_guard.rs"]
 mod recovery_guard;
+#[path = "support/timer_dispatch_guard.rs"]
+mod timer_dispatch_guard;
 
 use core::num::NonZeroU64;
 use wireless_mt7925::{
@@ -18,6 +20,9 @@ const EPOCH: Epoch = Epoch {
 // A clean private record is independent of the station active/MLD words.
 // Use the observed inactive record for other tests of the station layout.
 fn private_read(wlan: u16, address: u32) -> Option<u32> {
+    if let Some(value) = timer_dispatch_guard::read(address) {
+        return Some(value);
+    }
     let station = 0x0223_3e98 + u32::from(wlan) * 0x100;
     let base = 0x0223_269c + u32::from(wlan) * 0x124;
     if address == station {
@@ -110,6 +115,14 @@ fn exact_peer_removal_and_all_access_categories() -> Result<(), ()> {
             Observation::Pending
         );
         assert_eq!(observe(Some((mld, 0)))?, Observation::Pending);
+        for (word, expected) in [
+            (0x0000_0100, Observation::Pending),
+            (0x1234_00ab, Observation::Clean),
+            (0x0000_0200, Observation::LayoutMismatch),
+            (u32::MAX, Observation::Unavailable),
+        ] {
+            assert_eq!(observe(Some((0x0222_fdc4, word)))?, expected);
+        }
         assert_eq!(observe(Some((mld, u32::MAX)))?, Observation::Unavailable);
         assert_eq!(observe(Some((active, u32::MAX)))?, Observation::Unavailable);
         assert_eq!(
@@ -157,6 +170,8 @@ fn changing_station_state_or_layout_is_not_clean() -> Result<(), ()> {
         (0x0221_9958, 0, Observation::LayoutMismatch),
         (0x0221_9958, u32::MAX, Observation::Unavailable),
         (0x0221_bfc0, 0, Observation::LayoutMismatch),
+        (0x0222_fdc4, 0x100, Observation::Pending),
+        (0x0221_43c0, 0, Observation::LayoutMismatch),
         (0x0223_009c, 1, Observation::Recovery),
         (0x0223_009c, 0x100, Observation::Recovery),
         (0x0223_00c8, 3, Observation::Recovery),
@@ -443,6 +458,7 @@ fn retirement_requires_three_uninterrupted_qualified_samples() -> Result<(), ()>
     }
     for (address, value, expected) in [
         (0x0223_3fb0, 0x0001_0001, Observation::Pending),
+        (0x0222_fdc4, 0x100, Observation::Pending),
         (0x0221_bf50, 0, Observation::LayoutMismatch),
         (0x0223_009c, 1, Observation::Recovery),
         (0x0223_4074, u32::MAX, Observation::Unavailable),

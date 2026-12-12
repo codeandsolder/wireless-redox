@@ -6,6 +6,8 @@ use wireless_mt7925::{
 };
 #[path = "support/recovery_guard.rs"]
 mod recovery_guard;
+#[path = "support/timer_dispatch_guard.rs"]
+mod timer_dispatch_guard;
 
 // These words were independently qualified by the physical sampler.
 fn dispatch(address: u32) -> Option<u32> {
@@ -19,7 +21,7 @@ fn dispatch(address: u32) -> Option<u32> {
         0x0221_97d0 => Some(0x1b),
         0x0221_97d4 => Some(0xe00a_2796),
         0x0223_0e98 => Some(0xfedc_ba98),
-        _ => recovery_guard::read(address),
+        _ => timer_dispatch_guard::read(address).or_else(|| recovery_guard::read(address)),
     }
 }
 
@@ -158,5 +160,54 @@ fn every_embedded_timer_blocks_only_its_original_bss() -> Result<(), ()> {
         layout.observe_bss_power(4, |_| Err::<u32, _>(())),
         Ok(BssObservation::InvalidBss)
     );
+    Ok(())
+}
+
+#[test]
+fn active_timer_dispatch_prevents_bss_reuse_even_with_retired_nodes() -> Result<(), ()> {
+    let layout = Layout::qualify(Digests::WYSE).ok_or(())?;
+    let maps = idle()?;
+    let sample = |a| maps[0].get(&a).copied().or_else(|| dispatch(a)).ok_or(());
+    // Captured busy/idle values. Unrelated neighbor bytes are deliberately
+    // nonzero in the second clean case.
+    for (word, expected) in [
+        (0x0000_0100, BssObservation::Pending),
+        (0, BssObservation::Clean),
+        (0x1234_00ab, BssObservation::Clean),
+        (0x0000_0200, BssObservation::LayoutMismatch),
+        (u32::MAX, BssObservation::Unavailable),
+    ] {
+        assert_eq!(
+            layout.observe_bss_power(0, |a| if a == 0x0222_fdc4 {
+                Ok(word)
+            } else {
+                sample(a)
+            })?,
+            expected
+        );
+    }
+    // A callback started during any of the observations is not clean,
+    // even if the embedded timer words still appear fully unlinked.
+    for busy_read in 1..=4 {
+        let mut seen = 0;
+        assert_eq!(
+            layout.observe_bss_power(0, |a| {
+                if a == 0x0222_fdc4 {
+                    seen += 1;
+                    if seen == busy_read {
+                        return Ok(0x100);
+                    }
+                }
+                sample(a)
+            })?,
+            BssObservation::Pending
+        );
+        assert_eq!(seen, busy_read);
+    }
+    assert_eq!(
+        layout.observe_bss_power(0, |a| if a == 0x0221_43c0 { Ok(0) } else { sample(a) })?,
+        BssObservation::LayoutMismatch
+    );
+    assert_eq!(layout.observe_bss_power(0, sample)?, BssObservation::Clean);
     Ok(())
 }

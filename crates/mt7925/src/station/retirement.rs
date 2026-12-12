@@ -78,6 +78,15 @@ const fn recovery_fault(fault: firmware::RecoveryFault) -> Observation {
     }
 }
 
+const fn timer_observation(timer: firmware::TimerDispatch) -> Observation {
+    match timer {
+        firmware::TimerDispatch::Idle => Observation::Clean,
+        firmware::TimerDispatch::Active => Observation::Pending,
+        firmware::TimerDispatch::LayoutMismatch => Observation::LayoutMismatch,
+        firmware::TimerDispatch::Unavailable => Observation::Unavailable,
+    }
+}
+
 /// Consecutive hardware cleanup observations for one retired incarnation.
 ///
 /// The firmware ROM requires three empty PLE sweeps. This tracks complete
@@ -142,7 +151,8 @@ impl Layout {
     /// Observe the exact original peer record after successful removal.
     /// The caller excludes new publication/reallocation of this station.
     /// Checks station-private owners and all four PLE queues, bracketed
-    /// by the station state, MLD index, and live firmware guards.
+    /// by qualified idle timer-dispatch observations and
+    /// the station state, MLD index, and live firmware guards.
     /// All-ones queue masks are legitimate; separately verify live
     /// firmware command and tag dispatch guards before and after the observation.
     ///
@@ -163,6 +173,10 @@ impl Layout {
         if before != Observation::Clean {
             return Ok(before);
         }
+        let timer = timer_observation(firmware::observe_timer_dispatch(&mut read)?);
+        if timer != Observation::Clean {
+            return Ok(timer);
+        }
         let base = self.station_base + u32::from(station.wlan) * STATION_STRIDE;
         let active = read(base + ACTIVE)?;
         let mld = read(base + MLD)?;
@@ -181,8 +195,12 @@ impl Layout {
         if after != Observation::Clean {
             return Ok(after);
         }
+        let timer = timer_observation(firmware::observe_timer_dispatch(&mut read)?);
         if let Some(fault) = firmware::observe_recovery(&mut read)? {
             return Ok(recovery_fault(fault));
+        }
+        if timer != Observation::Clean {
+            return Ok(timer);
         }
         match private {
             Observation::Clean | Observation::Pending => {}

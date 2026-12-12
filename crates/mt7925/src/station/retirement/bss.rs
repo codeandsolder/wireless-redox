@@ -210,6 +210,15 @@ const PRIVATE_TIMERS: [(u32, u32); 9] = [
     (0x2c8, 0xe004_b72a),
 ];
 
+const fn timer_observation(timer: firmware::TimerDispatch) -> BssObservation {
+    match timer {
+        firmware::TimerDispatch::Idle => BssObservation::Clean,
+        firmware::TimerDispatch::Active => BssObservation::Pending,
+        firmware::TimerDispatch::LayoutMismatch => BssObservation::LayoutMismatch,
+        firmware::TimerDispatch::Unavailable => BssObservation::Unavailable,
+    }
+}
+
 fn pm_timer<E>(
     read: &mut impl FnMut(u32) -> Result<u32, E>,
     address: u32,
@@ -239,8 +248,9 @@ impl Layout {
     ///
     /// The caller retains the original BSS and its acknowledged disable.
     /// Two complete recovery-bracketed observations require every known
-    /// embedded timer to be unlinked with its cancelled marker. This does
-    /// not join an already-dispatched callback or prove event visibility.
+    /// embedded timer to be unlinked with its cancelled marker, bracketed
+    /// by idle WM timer-dispatch observations. This checks the synchronous
+    /// callback execution context, not other deferred work or event visibility.
     ///
     /// # Errors
     /// A physical register access failed.
@@ -267,6 +277,10 @@ impl Layout {
                     return Ok(observed);
                 }
             }
+            let timer = timer_observation(firmware::observe_timer_dispatch(&mut read)?);
+            if timer != BssObservation::Clean {
+                return Ok(timer);
+            }
             for (address, callback) in BSS_TIMERS
                 .into_iter()
                 .map(|(offset, callback)| (base + offset, callback))
@@ -285,8 +299,12 @@ impl Layout {
             if observed != BssObservation::Clean {
                 return Ok(observed);
             }
+            let timer = timer_observation(firmware::observe_timer_dispatch(&mut read)?);
             if let Some(fault) = firmware::observe_recovery(&mut read)? {
                 return Ok(recovery_fault(fault));
+            }
+            if timer != BssObservation::Clean {
+                return Ok(timer);
             }
         }
         Ok(BssObservation::Clean)
