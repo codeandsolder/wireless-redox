@@ -1218,3 +1218,51 @@ fence or reinsert the module. Both radios retained, wired management
 intact, persistent #404 hold remains. Exact independent terminal
 capture and start logs sealed and verified in admissions/
 wave7-general-stop-physical-trial-20261212-1530/terminal.sha256.
+
+### Follow-up: earlier firmware pre-reset operations
+
+The zero TQM debug control in the physical receipt is **not** the
+TQM prefetch control. `dp_hw::tqm::Observation` reads 0xa3c000
+and requires 9 before/after each sample, zero prefetch-count bits and
+four zero state words. `PreOff::verify_after_off` rechecks that paired
+contract around the general gate and every idle step. Stage 6 is
+therefore already covered. Stage 5 is also covered by the native
+TCL common halt with exact PD1 mask 0x378 and PD2 mask 0x778.
+WBM status 0x174fff identifies all application logic and each named
+FIFO as idle, but not aggregate consumer/producer-ring idle; the
+missing aggregate signals remain WBM, REO and TQM.
+
+Reinspection of the actual WBE1.4-01734 pre-reset dispatchers
+PD1 b014d11c (table b0434068) and PD2 d0167e90 (table d0494fa0)
+identified earlier operations absent from the diagnostic source
+7ad3568a (checked exact register literals and typed QMI commands):
+
+- Stage 0 calls b006f488 / d0076038 with argument zero. These
+  read-modify-write bit 0 at firmware device offset 0x944078
+  (PD1 alias 0xe5944078); all other bits are retained.
+- Stage 1 calls b006dcc0 / d00746bc with argument one and a
+  firmware-local context. Stores 1 at the object pointed to by
+  context+0xa8, offset 0x16c, and sets bit 12 at the base pointed
+  to by context+8, offset 0x212b8. The runtime base is not yet
+  resolved; do not assume a host address or issue a raw write.
+- Stage 2 calls b006dc24 / d0074640 with argument one, setting
+  bit 7 at device offset 0xb3c000 (PD1 0xe5b3c000). The helpers
+  subsequently conditionally read 0xb3d01c; PD1 also pulses bit 2
+  at 0xb60110. The full semantics and runtime prerequisites of
+  this path have not yet been established.
+- Stage 3 invokes b00ee55c / d010bf6c and stores firmware-side
+  timing and state; PD2 helper updates the original firmware
+  context under a lock. Stage 4 increments a firmware counter.
+  Neither is evidence for an equivalent host register write.
+
+Exact sources: PD1 q6_fw1.b02 SHA256
+ e6393d201ab084f11bb891efe558e6431d50bdc259b9e8c1b22e54323c0f1f3c;
+PD2 q6_fw2.b02 SHA256
+ 5048f644f4c8a7aae0ff24ab362ceb86ede2cd9fd12a813cb6ebbbb4540d0fd1.
+The next diagnostic hypothesis is to establish the stage-0/2
+register semantics and resolve the stage-1 runtime base, then
+sample the original live firmware via typed ATHDIAG_READ before
+WLAN OFF. Earlier direct host LMAC access faulted; do not repeat
+it. The present boot has already consumed its one-shot experiment
+and retains owners: no additional register write or cold transition
+until a specifically qualified next candidate is ready.
