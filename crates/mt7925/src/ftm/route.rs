@@ -40,8 +40,8 @@ const RESIDUAL: u32 = 0x0225_db14;
 const INDEXED_SELECTOR: u32 = 0x830a_5e64;
 
 /// Runtime witness for the physically qualified indexed command semantics.
-/// Require real readbacks of both strobe families before allowing the
-/// transaction's bounded selector prediction. Reset for each route.
+/// Require a real strobe readback for each command family independently;
+/// one family cannot qualify the other. Reset for each route.
 #[derive(Debug, Default)]
 struct SelectorWitness {
     coefficient: bool,
@@ -49,8 +49,13 @@ struct SelectorWitness {
 }
 
 impl SelectorWitness {
-    const fn qualified(&self) -> bool {
-        self.coefficient && self.candidate
+    const fn readback(&self) -> SelectorReadback {
+        match (self.coefficient, self.candidate) {
+            (true, true) => SelectorReadback::CommandBitCleared,
+            (true, false) => SelectorReadback::Coefficient,
+            (false, true) => SelectorReadback::Candidate,
+            (false, false) => SelectorReadback::Live,
+        }
     }
 
     fn observe(&mut self, requested: u32, actual: u32) {
@@ -139,7 +144,7 @@ impl Snapshot {
 struct Held {
     snapshot: Snapshot,
     window: LatchWindow,
-    observed_at: u64,
+    latest_at: u64,
     admitted: bool,
 }
 
@@ -299,9 +304,16 @@ impl Owner {
             return Ok(None);
         };
         if let Some(held) = self.session(session)?.held {
-            if now < held.observed_at || observation != held.snapshot.observation {
+            if now < held.latest_at || observation != held.snapshot.observation {
                 return self.fault(Err(Error::Identity));
             }
+            self.active
+                .as_mut()
+                .ok_or(Error::State)?
+                .held
+                .as_mut()
+                .ok_or(Error::State)?
+                .latest_at = now;
             return Ok(Some(held.snapshot));
         }
         let Some(serial) = self.next.checked_add(1).and_then(NonZeroU64::new) else {
@@ -322,7 +334,7 @@ impl Owner {
         active.held = Some(Held {
             snapshot,
             window,
-            observed_at: now,
+            latest_at: now,
             admitted: false,
         });
         Ok(Some(snapshot))
@@ -349,7 +361,7 @@ impl Owner {
     ) -> Result<Transaction, Error<core::convert::Infallible>> {
         let active = self.session(session)?;
         let held = active.held.ok_or(Error::State)?;
-        if held.admitted || snapshot != held.snapshot || active.abort {
+        if held.admitted || snapshot != held.snapshot || active.abort || now < held.latest_at {
             return Err(Error::Identity);
         }
         let input = report.input();
@@ -376,13 +388,15 @@ impl Owner {
         );
         let engine = ReportTransaction::new(snapshot.owner, input, history, poll_budget)
             .map_err(|_| Error::Input)?;
-        self.active
+        let held = self
+            .active
             .as_mut()
             .ok_or(Error::State)?
             .held
             .as_mut()
-            .ok_or(Error::State)?
-            .admitted = true;
+            .ok_or(Error::State)?;
+        held.admitted = true;
+        held.latest_at = now;
         Ok(Transaction {
             owner: snapshot.owner,
             engine,
@@ -557,12 +571,9 @@ impl Owner {
         let WorkState::Complete(residual) = transaction.state else {
             return Err(WorkError::Route(Error::State));
         };
-        let observed_at = self
-            .session(session)
-            .map_err(WorkError::Route)?
-            .held
-            .ok_or(WorkError::Route(Error::State))?
-            .observed_at;
+        let active = self.session(session).map_err(WorkError::Route)?;
+        let latest_at = active.held.ok_or(WorkError::Route(Error::State))?.latest_at;
+        let prior_cutoff = active.since;
         let mut io = self
             .engine(registers, session, transaction.owner, |_| {})
             .map_err(WorkError::Route)?;
@@ -573,9 +584,8 @@ impl Owner {
             .map_err(WorkError::Retire)?;
         let active = self.active.as_mut().ok_or(WorkError::Route(Error::State))?;
         let retired_at = now();
-        if retired_at < observed_at {
-            self.faulted = true;
-            return Err(WorkError::Route(Error::Identity));
+        if retired_at < latest_at || retired_at <= prior_cutoff {
+            return self.fault(Err(Error::Identity)).map_err(WorkError::Route);
         }
         active.since = retired_at;
         active.residual = Some(residual);
@@ -949,16 +959,10 @@ impl<B: mmio::Io, D: FnMut(u32)> EngineIo for Engine<'_, B, D> {
     }
 
     fn selector_readback(&self) -> SelectorReadback {
-        if self
-            .route
+        self.route
             .active
             .as_ref()
-            .is_some_and(|s| s.selector.qualified())
-        {
-            SelectorReadback::CommandBitCleared
-        } else {
-            SelectorReadback::Live
-        }
+            .map_or(SelectorReadback::Live, |s| s.selector.readback())
     }
 
     fn take_resident_coefficients(&mut self, banks: Banks) -> Option<CoefficientImage> {

@@ -649,13 +649,24 @@ fn verified_selector_shadow_preserves_physical_writes_and_samples() -> Result<()
         Ok::<_, String>((device, result, tx.into_history()))
     };
     let (live, expected, history) = run(SelectorReadback::Live)?;
-    let (shadow, actual, actual_history) = run(SelectorReadback::CommandBitCleared)?;
-    assert_eq!(actual, expected);
-    assert_eq!(actual_history, history);
-    assert_eq!(shadow.write_log, live.write_log);
-    assert_eq!(shadow.samples, live.samples);
-    assert_eq!(shadow.waits, live.waits);
-    assert!(shadow.selector_reads * 4 < live.selector_reads);
+    let mut reads = Vec::new();
+    for mode in [
+        SelectorReadback::Coefficient,
+        SelectorReadback::Candidate,
+        SelectorReadback::CommandBitCleared,
+    ] {
+        let (shadow, actual, actual_history) = run(mode)?;
+        assert_eq!(actual, expected);
+        assert_eq!(actual_history, history);
+        assert_eq!(shadow.write_log, live.write_log);
+        assert_eq!(shadow.samples, live.samples);
+        assert_eq!(shadow.waits, live.waits);
+        reads.push(shadow.selector_reads);
+    }
+    assert!(reads[0] * 2 < live.selector_reads);
+    assert!(reads[1] < live.selector_reads);
+    assert!(reads[2] <= reads[0]);
+    assert!(reads[2] * 4 < live.selector_reads);
     Ok(())
 }
 
@@ -2349,6 +2360,47 @@ mod physical_route {
             (f.bus.borrow().l1, f.bus.borrow().l2),
             (0x1234, 0x8765_4320)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn route_clock_cannot_regress_or_reuse_an_ingress_cutoff() -> Result<(), String> {
+        let mut f = Fixture::new()?;
+        f.begin()?;
+        let snap = f.hold(110)?;
+        assert_eq!(f.observe(115)?, Some(snap));
+        assert!(f.admit(114, snap, [Fixture::candidate(109)?]).is_err());
+        assert!(f.observe(114).is_err());
+        assert!(f.owner.faulted());
+        assert_eq!(f.bus.borrow().acks, 0);
+
+        for (observed, admitted, retired) in [(100, 100, 100), (110, 115, 114)] {
+            let mut f = Fixture::new()?;
+            f.begin()?;
+            let snap = f.hold(observed)?;
+            let mut tx = f.admit(admitted, snap, [Fixture::candidate(observed)?])?;
+            loop {
+                match f.owner.service(
+                    &mut f.registers,
+                    NonZeroU64::MIN,
+                    &mut tx,
+                    NonZeroU32::new(32).ok_or("batch")?,
+                    |_| {},
+                    || retired,
+                ) {
+                    Ok(None) => (),
+                    Err(WorkError::Route(Error::Identity)) => break,
+                    other => return Err(format!("unexpected retirement: {other:?}")),
+                }
+            }
+            // Physical ACK really occurred, but no new capture window or
+            // result can be published with the invalid monotonic fence.
+            assert_eq!(f.bus.borrow().acks, 1);
+            assert!(f.owner.active());
+            assert!(f.owner.faulted());
+            assert!(f.owner.ingress_cutoff(NonZeroU64::MIN).is_err());
+            assert!(f.owner.restore(&mut f.registers, NonZeroU64::MIN).is_err());
+        }
         Ok(())
     }
 

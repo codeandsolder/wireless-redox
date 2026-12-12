@@ -42,6 +42,22 @@ pub enum SelectorReadback {
     /// with command bit 4 cleared. The backend must establish this
     /// property for the actual silicon/route before opting in.
     CommandBitCleared,
+    /// Independently witnessed coefficient-command echo only.
+    Coefficient,
+    /// Independently witnessed candidate-command echo only.
+    Candidate,
+}
+
+impl SelectorReadback {
+    const fn predicts(self, value: u32) -> bool {
+        // The command strobe itself is cleared on readback. The family
+        // remains the same during the subsequent bit-0 set/clear writes.
+        match value & 0x0e {
+            4 => matches!(self, Self::Coefficient | Self::CommandBitCleared),
+            10 => matches!(self, Self::Candidate | Self::CommandBitCleared),
+            _ => false,
+        }
+    }
 }
 
 /// Register access by the exclusive owner of a live timing report.
@@ -253,7 +269,7 @@ impl<I: EngineIo> Transaction<'_, I> {
             self.check_selector()?;
         }
         self.io.write(address, value).map_err(EngineFault::Io)?;
-        if selector && self.readback == SelectorReadback::CommandBitCleared {
+        if selector && self.readback.predicts(value) {
             self.selector_shadow = Some(value & !0x10);
         }
         Ok(())
