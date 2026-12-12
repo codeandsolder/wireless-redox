@@ -11,6 +11,39 @@ const IRQ_STATUS: u32 = 0x7c02_4200;
 const IRQ_ENABLE: u32 = 0x7c02_4204;
 const RX_BASE: u32 = 0x7c02_4500;
 
+// Connac3 MT7925 PSE queue status, not QUEUE_EMPTY_MASK at +0xb4.
+// The two status words include overlapping HIF queues, distinct extended
+// MDP queues, CPU, LMAC, security, and release queues.
+const PSE_EMPTY: [(u32, u32); 2] = [(0x820c_80b0, 0x9fff_ffff), (0x820c_80bc, 0x3fff_8fbf)];
+// HIF0/1, CPU, PLE0/1, LMAC0..3, MDP0..2, HIF2.
+// The lower field counts reserved pages, not occupied source pages.
+// MDP3 (+0x184) is not an implemented group on this chip.
+const PSE_PAGE_GROUPS: core::ops::RangeInclusive<u32> = 0x820c_8150..=0x820c_8180;
+const PSE_SOURCE_PAGES: u32 = 0x0fff_0000;
+
+fn pse_idle<E>(read: &mut impl FnMut(u32) -> Result<u32, E>) -> Result<GateObservation, E> {
+    let mut pending = false;
+    for (address, mask) in PSE_EMPTY {
+        let value = read(address)?;
+        if value == u32::MAX {
+            return Ok(GateObservation::Unavailable);
+        }
+        pending |= value & mask != mask;
+    }
+    for address in PSE_PAGE_GROUPS.step_by(4) {
+        let value = read(address)?;
+        if value == u32::MAX {
+            return Ok(GateObservation::Unavailable);
+        }
+        pending |= value & PSE_SOURCE_PAGES != 0;
+    }
+    Ok(if pending {
+        GateObservation::Pending
+    } else {
+        GateObservation::Confirmed
+    })
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Ring {
     base: u32,
@@ -118,7 +151,9 @@ impl PcieGateLayout {
     /// Observe the transport idle condition used by the qualified firmware's
     /// `PCIe` HIF handler. Its TX predicate checks four busy bits; its RX
     /// predicate checks both wrap/extended CSR busy bits, enabled pending
-    /// interrupts, and all four RX ring cursors.
+    /// interrupts, and all four RX ring cursors. Additionally require the
+    /// actual PSE queue-empty status and zero occupied source pages, not
+    /// merely the firmware's selected six-bit predicate or empty mask.
     ///
     /// Require the two native RX rings to retain their profile geometry,
     /// exclude unexpected additional ring owners, and bracket two idle
@@ -138,12 +173,14 @@ impl PcieGateLayout {
         if let Some(fault) = self.traffic_identity(&mut read)? {
             return Ok(fault);
         }
+        let pse_before = pse_idle(&mut read)?;
         let first = Traffic::read(&mut read)?;
         let second = Traffic::read(&mut read)?;
+        let pse_after = pse_idle(&mut read)?;
         if let Some(fault) = self.traffic_identity(&mut read)? {
             return Ok(fault);
         }
-        let observations = [first.observe(), second.observe()];
+        let observations = [pse_before, first.observe(), second.observe(), pse_after];
         for result in [
             GateObservation::Unavailable,
             GateObservation::LayoutMismatch,

@@ -1930,7 +1930,7 @@ test-only change 4116f5ef passed all 44 focused hosted tests and
 strict all-target/all-feature Clippy.
 
 ROM 0x830dbc checks PSE 0x820c80bc bits 1,3 and 0x820c80b0 bits
-17,20,23,27 only. Firmware host event publication e00850e6 ->
+18,20,23,27 only. Firmware host event publication e00850e6 ->
 e0084fb6 -> e007ccaa -> ROM 0x830f5a -> 0x83086e enqueues through
 PSE and checks system-error recovery before publishing. ROM
 0x83086e writes the queue command to 0x820c8320 and polls bit 31
@@ -2304,3 +2304,68 @@ pause-1.txt SHA256
 10570f3be3996b222618d6fd98b8d30038d3857a0464e0b9659e6cfca61d1a45;
 ring.bin SHA256
 80548e69a025057a52d6f94975feee265aa39c0a2e5f1d6fada8444005aa46ca.
+
+### HIF publication queue qualification (2026-12-12)
+
+Repeated the exact BSS PM disable, offload clear, inactive BASIC and
+STA_REMOVE+MLD_OFF sequence with full data-ring pressure, followed by
+HIF suspend/resume after the consumer was released. One trial disabled
+deep sleep to retain register access; the second enabled the normal
+policy. The stock driver and original AP connection were restored.
+
+The MT7925 Connac3 PSE register definitions distinguish raw queue
+status at 0x820c80b0 and 0x820c80bc from the queue-empty mask at
+0x820c80b4. The implemented named queue masks are 0x9fffffff and
+0x3fff8fbf, respectively. All 13 applicable source-page counters
+(0x820c8150 through 0x820c8180, bits 16..27) must be zero; low
+reserved-page counts are not occupied source pages. The extra MDP3
+group is not applicable to MT7925.
+
+Seven full-ring samples across the two trials showed nonempty HIF Q0
+and up to 960 occupied MDP0 pages and 567 LMAC0 pages. Four would
+pass the ROM six-bit PSE condition (mask 0x08940000 and 0xa).
+After removal and consumer progress, all 40 held samples had the raw
+PSE idle pair 9fffffff/ffff9fbf and no occupied source pages, even
+with nonzero reserved-page counts. The first full-power held sample
+still had one data descriptor awaiting consumption; the remaining
+19 and all 20 deep-sleep samples had empty native RX rings.
+
+The actual HIF suspend and resume results matched sequences 7/8
+(full power) and 10/11 (deep sleep), reporting both traffic fields
+idle, status zero, and correct direction. Suspend response latency
+was 2.360 and 9.398 ms respectively. The approximately 40 ms hold
+contained one more unrelated data descriptor (full power), or no
+RX descriptor (deep sleep). Both traces showed no old-WCID MAC or
+TXS after removal ACK; the single later WCID-matching TX-free in
+each trace was tied to a new host token allocation after resume.
+This is not a universal proof of producer exclusion.
+
+With full power the PSE mask was zero throughout the hold despite
+both ARB gates being set and the firmware flag asserted. This
+reproduces the earlier full-power result; with deep sleep, one
+held sample showed the expected mask 0x1b00 and both ARB gates.
+Later held samples showed zero mask and intermittent zero ARB
+reads. Raw PSE status and page counts remained consistent. The
+existing qualified HIF transition is not weakened.
+
+The native transport observation now brackets both RX cursor
+samples with the complete PSE status/page predicate, retaining
+live dispatch and SER qualification. Thus empty RX cursors,
+WFDMA idle and selected ROM bits cannot substitute for actual
+PSE drain. New tests replay the 47 physical full/held samples
+and independently inject each named queue or occupied source
+group in either bracket, including unavailable reads and irrelevant
+reserved fields. This strengthens the device-wide suspend condition;
+it does not authorize per-WCID reuse or assert that all deferred
+firmware producers are permanently excluded.
+
+Evidence under /home/jan/analysis/mt7925-station-fence-20261210:
+retire-hif-publication-20261212 (ring SHA256
+4018135906230253abda010bc903aa649668701c32b07db4455da6d749dc4a7e,
+register trace 969c052b78124dc165ce6c155ab8d043757075305868b0039044556833bd132d),
+retire-hif-deep-sleep-20261212 (ring SHA256
+f8d76b5b5eb4582c81bf88e5c8b107c9143e5247d795a968e64614ab1d5b344c,
+register trace 4a77cbd619a04f0c4f9bb5b07c158ee531b059c6354c992601b7a288c67e83fd).
+The traces contained 12,327/11,582 records, 1,791/1,549 paired
+NAPI polls and no observer errors. All original allocations matched
+free records. All hardware restoration checks passed.

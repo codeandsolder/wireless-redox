@@ -13,6 +13,9 @@ const HIF1: u32 = 0x7c02_7044;
 const IRQ: u32 = 0x7c02_4200;
 const ENABLE: u32 = 0x7c02_4204;
 const RINGS: u32 = 0x7c02_4500;
+const PSE_EMPTY0: u32 = 0x820c_80b0;
+const PSE_EMPTY1: u32 = 0x820c_80bc;
+const PSE_PAGES: u32 = 0x820c_8150;
 
 struct Capture {
     scenario: &'static str,
@@ -47,6 +50,11 @@ impl Capture {
         let index = match address {
             0x0221_bf74 => return Ok(7),
             0x0221_bf78 => return Ok(0xe003_08c4),
+            // Older captures predate PSE occupancy sampling. Supply
+            // independent idle PSE state to isolate their transport trace.
+            PSE_EMPTY0 => return Ok(0x9fff_ffff),
+            PSE_EMPTY1 => return Ok(0xffff_9fbf),
+            PSE_PAGES..=0x820c_8180 if address.is_multiple_of(4) => return Ok(0),
             TX => 0,
             HIF0 => 1,
             HIF1 => 2,
@@ -226,5 +234,172 @@ fn empty_cursors_must_remain_stable_even_across_wrap() -> Result<(), String> {
         }),
         Ok(GateObservation::Pending)
     );
+    Ok(())
+}
+
+struct PseCapture {
+    transport: Capture,
+    pse: [u32; 15],
+}
+
+impl PseCapture {
+    fn parse(line: &'static str) -> Option<Self> {
+        let mut fields = line.split_whitespace();
+        let scenario = fields.next()?;
+        let phase = fields.next()?;
+        let expected = match fields.next()? {
+            "idle" => GateObservation::Confirmed,
+            "pending" => GateObservation::Pending,
+            _ => return None,
+        };
+        let mut pse = [0; 15];
+        let mut words = [0; 21];
+        for word in pse.iter_mut().chain(words.iter_mut()) {
+            *word = u32::from_str_radix(fields.next()?, 16).ok()?;
+        }
+        fields.next().is_none().then_some(Self {
+            transport: Capture {
+                scenario,
+                phase,
+                expected,
+                words,
+            },
+            pse,
+        })
+    }
+
+    fn read(&self, address: u32) -> Result<u32, u32> {
+        let index = match address {
+            PSE_EMPTY0 => 0,
+            PSE_EMPTY1 => 1,
+            PSE_PAGES..=0x820c_8180 if address.is_multiple_of(4) => {
+                2 + ((address - PSE_PAGES) / 4) as usize
+            }
+            _ => return self.transport.read(address),
+        };
+        self.pse.get(index).copied().ok_or(address)
+    }
+}
+
+fn pse_captures() -> impl Iterator<Item = PseCapture> {
+    include_str!("fixtures/hif-pse-wyse.txt")
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(PseCapture::parse)
+}
+
+#[test]
+fn observed_pse_occupancy_and_hif_hold() -> Result<(), String> {
+    let layout = PcieGateLayout::qualify(Digests::WYSE).ok_or("firmware layout")?;
+    let idle = pse_captures()
+        .find(|capture| capture.transport.expected == GateObservation::Confirmed)
+        .ok_or("idle capture")?;
+    let mut held = 0;
+    let mut pressured = 0;
+    let mut missed_by_rom = 0;
+    for capture in pse_captures() {
+        assert_eq!(
+            layout.observe_transport_idle(|address| capture.read(address)),
+            Ok(capture.transport.expected),
+            "{} {}",
+            capture.transport.scenario,
+            capture.transport.phase
+        );
+        if capture.transport.phase == "PRESSURE" {
+            pressured += 1;
+            // Substitute only the real quiescent transport state. A
+            // backed-up PSE must independently veto an idle host ring.
+            assert_eq!(
+                layout.observe_transport_idle(|address| match address {
+                    PSE_EMPTY0 | PSE_EMPTY1 | PSE_PAGES..=0x820c_8180 => capture.read(address),
+                    _ => idle.read(address),
+                }),
+                Ok(GateObservation::Pending)
+            );
+            if capture.pse[0] & 0x0894_0000 == 0x0894_0000 && capture.pse[1] & 0xa == 0xa {
+                missed_by_rom += 1;
+            }
+        } else {
+            held += 1;
+        }
+    }
+    assert_eq!((held, pressured, missed_by_rom), (40, 7, 4));
+    Ok(())
+}
+
+#[test]
+fn every_named_pse_queue_and_page_owner_vetoes_idle() -> Result<(), String> {
+    let layout = PcieGateLayout::qualify(Digests::WYSE).ok_or("firmware layout")?;
+    let idle = pse_captures()
+        .find(|capture| capture.transport.expected == GateObservation::Confirmed)
+        .ok_or("idle capture")?;
+    for (address, mask) in [(PSE_EMPTY0, 0x9fff_ffff), (PSE_EMPTY1, 0x3fff_8fbf)] {
+        let value = idle.read(address).map_err(|a| format!("missing {a:x}"))?;
+        for bit in 0..32 {
+            let bit = 1 << bit;
+            if mask & bit == 0 {
+                continue;
+            }
+            for sample in [1, 2] {
+                let mut visits = 0;
+                assert_eq!(
+                    layout.observe_transport_idle(|a| {
+                        if a == address {
+                            visits += 1;
+                            if visits == sample {
+                                return Ok(value & !bit);
+                            }
+                        }
+                        idle.read(a)
+                    }),
+                    Ok(GateObservation::Pending)
+                );
+            }
+        }
+        // Unnamed/reserved status bits are not queues.
+        assert_eq!(
+            layout.observe_transport_idle(|a| if a == address { Ok(mask) } else { idle.read(a) }),
+            Ok(GateObservation::Confirmed)
+        );
+    }
+    for address in (PSE_PAGES..=0x820c_8180).step_by(4) {
+        for sample in [1, 2] {
+            let mut visits = 0;
+            assert_eq!(
+                layout.observe_transport_idle(|a| {
+                    if a == address {
+                        visits += 1;
+                        if visits == sample {
+                            return Ok(0x0001_0fff);
+                        }
+                    }
+                    idle.read(a)
+                }),
+                Ok(GateObservation::Pending)
+            );
+        }
+        // Quota reservations remain present even while source pages are zero.
+        assert_eq!(
+            layout.observe_transport_idle(|a| if a == address {
+                Ok(0xfff)
+            } else {
+                idle.read(a)
+            }),
+            Ok(GateObservation::Confirmed)
+        );
+    }
+    for address in [PSE_EMPTY0, PSE_EMPTY1]
+        .into_iter()
+        .chain((PSE_PAGES..=0x820c_8180).step_by(4))
+    {
+        assert_eq!(
+            layout.observe_transport_idle(|a| if a == address {
+                Ok(u32::MAX)
+            } else {
+                idle.read(a)
+            }),
+            Ok(GateObservation::Unavailable)
+        );
+    }
     Ok(())
 }
