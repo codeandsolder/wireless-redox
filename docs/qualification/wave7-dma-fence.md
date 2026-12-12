@@ -3454,18 +3454,41 @@ The exact WSI interrupt handler b006a594/d0070c3c tests bit1 of
 0xb68350/0xb68354, increments the firmware counter at gp+0xb50/0xb68,
 and calls b0076f80/d007e0ec, followed by the HWMLO recovery functions
 that clear PMAC bit12 and restore registered endpoint doorbells.
-The handler emits a 24-byte diagnostic record (type/subtype encoding
+The handler supplies an event-tracer payload (type/subtype encoding
 at b006a63c..b006a664/d0070ce8..d0070d10), containing original status
-and counter at record offsets 8/12. Its transport to the host has
-not been established; a zero sampled raw interrupt register cannot
-exclude a completed recovery.
+and counter at payload offsets 8/12. The earlier 24-byte description
+conflated a preceding copy with the actual tracer call. The call
+passes length 0x28 and type 3. Tracer b0321f58/d0344bec first checks
+both per-event and group filter bits, atomically increments the
+producer sequence, masks by capacity-1, and selects a 0x30-byte slot.
+It stores the two event header words at +0/+4 and copies up to
+0x28 bytes at +8 (status/counter at slot +0x10/+0x14). A conditional
+threshold can signal the tracer consumer. Host delivery of this
+ring is not established.
+
+The HTC suspension branch itself calls b0322148/d0344ddc, which
+changes the event-tracer suspend state (PD1 descriptor b057aa10,
+evt_tracer.c:1180, "suspend_en:%d, module %d, evt_trace_in_suspend %d").
+Thus even a known event-tracer delivery path would not justify
+interpreting the absence of an event as absence of recovery.
+A zero sampled raw interrupt register also cannot exclude a
+completed recovery.
 
 The exact deployed PDEV1 WMI suspend path b0277454..b02774c8 /
 d0298688..d02986fc records option1 in the firmware PDEV/WAL context,
 calls b01022bc/d011d4c4 with reason1 and request1, then passes
 suspend=true and disable-interrupt=true to the HTC suspension
-function b0320b60/d03437f4. This is different from the earlier
-QMI WLAN OFF and direct gate manipulations. The HTC function
+function b0320b60/d03437f4. The WAL path is conditional:
+PD1 b0102300..b0102314 / PD2 d011d504..d011d51c skip the
+suspension work if the existing WAL state word +0xbc already has
+bit 0 set, or if the queried condition is not 1 and PDEV state
++0x184 is zero. When taken, the path sets bit 0, dispatches
+mask 0x04000000, then invokes registered per-radio operations.
+The exact dispatcher passes local PDEV context, request 1, reason 1,
+and nonzero fourth argument (PD1 2, PD2 1 with additional 2).
+There is no direct check of WAL completion at the HTC ACK branch.
+This is different from the earlier QMI WLAN OFF and direct gate
+manipulations. The HTC function
 conditionally emits control message 6 through b03203dc/d0343070
 when its transport pending conditions allow. The four-byte message
 has no transaction ID. An ACK alone does not establish that the WAL
@@ -3486,7 +3509,10 @@ mechanism or register writes were added by this experiment.
 185 focused tests passed (including 126 CE owner and 24 lifecycle
 tests); the first strict lint failed only on a documentation
 paragraph, corrected in 1d95ed31. The exact runtime candidate is
-fcd87a46. The final lint and ARM64 build were interrupted by a
+f38af86c, which includes the documentation correction and the
+WMI codec visibility fix. The later 9ad8c371 adds the independent
+CE publication/completion/control-RX regression only. All 186
+focused tests (185 earlier plus this one) and strict lint pass. The final lint and ARM64 build were interrupted by a
 concurrent sccache generation update and resumed using the managed
 launcher. Qualification paths:
 `admissions/pdev-suspend-transport-20261212`,
