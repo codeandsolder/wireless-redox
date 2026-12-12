@@ -203,30 +203,6 @@ impl Registers {
         }
     }
 
-    /// Read the original powered ring registers, with no writes.
-    /// The caller serializes access with reset and power transitions.
-    ///
-    /// # Errors
-    /// A failed or unavailable register invalidates the observation.
-    pub fn readback<E>(
-        self,
-        mut read: impl FnMut(Register) -> Result<u32, E>,
-    ) -> Result<Readback, ReadError<E>> {
-        let mut word = |register| {
-            let value = read(register).map_err(ReadError::Access)?;
-            if value == u32::MAX {
-                return Err(ReadError::Unavailable(register));
-            }
-            Ok(value)
-        };
-        Ok(Readback {
-            base_msb: word(self.register(BASE_MSB))?,
-            misc: word(self.register(MISC))?,
-            head: word(self.doorbell(Direction::Source))?,
-            tail: word(self.doorbell(Direction::Destination))?,
-        })
-    }
-
     /// Original SRNG MISC register containing its enable request.
     #[must_use = "address the original SRNG control register"]
     pub const fn control(self) -> Register {
