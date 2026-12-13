@@ -1253,12 +1253,13 @@ fn diagnostic_exchange_validates_complete_selected_snapshot_and_faults_on_reject
         wireless_mt7925::mcu::Sequence::new(7).ok_or("invalid captured sequence")?,
     )
     .map_err(|error| format!("{error:?}"))?;
-    let cases: [(Probe, &[u8], Option<hminfo::Error>); 8] = [
+    let cases: [(Probe, &[u8], Option<hminfo::Error>); 9] = [
         (Probe::Control, b"string\0", None),
         (Probe::Control, b"not control\0", Some(hminfo::Error::Snapshot)),
         (Probe::Station(ProbeBand::Zero), b"", None),
         (Probe::Throughput, b"2gAirTimeRatio=1, 2gRxPhyRate=2, 2gTput=3\n", Some(hminfo::Error::Snapshot)),
-        (Probe::Throughput, b"2gAirTimeRatio=1, 2gRxPhyRate=2, 2gTput=3\n5gAirTimeRatio=4, 5gRxPhyRate=5, 5gTput=6\n6gAirTimeRatio=7, 6gRxPhyRate=8, 6gTput=9\n", None),
+        (Probe::Throughput, b"2gAirTimeRatio=33, 2gRxPhyRate=101, 2gTput=33\n5gAirTimeRatio=100, 5gRxPhyRate=-1, 5gTput=42949671\n6gAirTimeRatio=0, 6gRxPhyRate=5000, 6gTput=0\n", None),
+        (Probe::Throughput, b"2gAirTimeRatio=33, 2gRxPhyRate=101, 2gTput=34\n5gAirTimeRatio=100, 5gRxPhyRate=-1, 5gTput=42949671\n6gAirTimeRatio=0, 6gRxPhyRate=5000, 6gTput=0\n", Some(hminfo::Error::Derived)),
         (Probe::Station(ProbeBand::Two), associated.data, None),
         (Probe::Station(ProbeBand::Zero), associated.data, Some(hminfo::Error::Band)),
         (Probe::Station(ProbeBand::One), associated.data, Some(hminfo::Error::Band)),
