@@ -105,7 +105,6 @@ impl FirmwareWord {
                     | 0x4ce9_2d94
                     | 0x4ce9_2d48
             ),
-            _ => false,
         };
         if valid {
             Some(Self { chip, address })
