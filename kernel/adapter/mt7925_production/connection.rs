@@ -14,8 +14,8 @@ use crate::{
     mt7925_runtime_control::{ba, ingress::Routed, notices},
     production_core::Core,
     production_station::{
-        ManagementContext, PortRequest, PrivatePeer, TerminalConnection,
-        TerminationProgress, management_tx_error,
+        ManagementContext, PortRequest, PrivatePeer, TerminalConnection, TerminationProgress,
+        management_tx_error,
     },
     streaming::CpuPacket,
 };
@@ -1337,8 +1337,10 @@ where
         id: InterfaceId,
         retired: &crate::mt7925_driver::DeviceRetirement<'_, P>,
     ) -> DResult<Option<ReleasedConnection>> {
-        if !retired.matches(&self.port) || !registry.wiphy_closing(id.wiphy())
-            || self.binding.is_some() || !self.interfaces.hosts_removed()
+        if !retired.matches(&self.port)
+            || !registry.wiphy_closing(id.wiphy())
+            || self.binding.is_some()
+            || !self.interfaces.hosts_removed()
             || !self.data.status_empty()
         {
             return Err(dispatch::Error::BUSY);
@@ -1346,7 +1348,11 @@ where
         if self.data.station_mut(id)?.private_bss.is_some() {
             self.release_private_bss(id)?;
         }
-        if self.data.station_mut(id)?.terminal_connection.as_ref()
+        if self
+            .data
+            .station_mut(id)?
+            .terminal_connection
+            .as_ref()
             .is_some_and(|terminal| terminal.retired.is_some())
         {
             self.release_terminal_connection(id)?;
@@ -2301,61 +2307,107 @@ where
         self.port
             .with_live(|mut live| {
                 let mut fault = false;
-                let result = live.stations.serialize_tx(|| live.association.with_producer(|producer| {
-                    self.core.live(self.wiphy, |frontend, registry| {
-                        let device = (self.project)(frontend)?;
-                        let now = crate::mt7925::monotonic_ms();
-                        match transition {
-                            Ok(ticket) => {
-                                let installing = matches!(
-                                    device.data.station_mut(self.interface)?.native.driver_work(ticket),
-                                    Ok(wireless_mac80211::mlme::Work::InstallAssociation(..))
-                                );
-                                let mut applied = false;
-                                let result = self.apply_data_transition(
-                                    device,
-                                    registry,
-                                    &producer,
-                                    ticket,
-                                    &mut links,
-                                    now,
-                                    &mut applied,
-                                );
-                                let result = result.and_then(|effect| {
-                                    if installing {
-                                        let primary = device.data.activation_primary(self.interface, ticket.connection())?;
-                                        producer.with_tx(|peer| live.stations.encode(|native| {
-                                            let route = wireless_mt7925::tx_admission::InterfaceRoute::new(native, primary)
-                                                .map_err(|_| dispatch::Error::STALE)?;
-                                            device.data.qualify_activation(
-                                                registry, self.interface, ticket.connection(), route, now,
-                                                |link| route.check(native, link.station).is_ok()
-                                                    && matches!(peer(link.station), Some(wireless_mt7925::tx_admission::OwnerContext::Peer(context)) if context.link == link),
+                let result = live.stations.serialize_tx(|| {
+                    live.association.with_producer(|producer| {
+                        self.core.live(self.wiphy, |frontend, registry| {
+                            let device = (self.project)(frontend)?;
+                            let now = crate::mt7925::monotonic_ms();
+                            match transition {
+                                Ok(ticket) => {
+                                    let installing = matches!(
+                                        device
+                                            .data
+                                            .station_mut(self.interface)?
+                                            .native
+                                            .driver_work(ticket),
+                                        Ok(wireless_mac80211::mlme::Work::InstallAssociation(..))
+                                    );
+                                    let mut applied = false;
+                                    let result = self.apply_data_transition(
+                                        device,
+                                        registry,
+                                        &producer,
+                                        ticket,
+                                        &mut links,
+                                        now,
+                                        &mut applied,
+                                    );
+                                    let result = result.and_then(|effect| {
+                                        if installing {
+                                            self.activate_host(
+                                                device,
+                                                registry,
+                                                live.stations,
+                                                &producer,
+                                                ticket,
+                                                now,
                                             )?;
-                                            let endpoint = device.endpoint(self.interface).ok_or(dispatch::Error::STALE)?;
-                                            endpoint.activate(route, |activation| {
-                                                device.data.activate(registry, self.interface, ticket.connection(), activation)
-                                            })?;
-                                            Ok::<_, dispatch::Error>(())
-                                        }))?;
-                                    }
-                                    Ok(effect)
-                                });
-                                fault = applied && result.is_err();
-                                result
+                                        }
+                                        Ok(effect)
+                                    });
+                                    fault = applied && result.is_err();
+                                    result
+                                }
+                                Err(request) => self.apply_port_command(
+                                    device, registry, &producer, request, &mut links, now,
+                                    &mut fault,
+                                ),
                             }
-                            Err(request) => self.apply_port_command(
-                                device, registry, &producer, request, &mut links, now, &mut fault,
-                            ),
-                        }
-                    })?
-                }));
+                        })?
+                    })
+                });
                 if fault {
                     live.interface_fault(kernel::error::code::EIO);
                 }
                 result
             })
             .map_err(|error| dispatch::Error::platform(error.to_errno()))?
+    }
+
+    /// Join the original endpoint after the acknowledged native association.
+    /// Keep qualification out of the general MLME completion stack frame.
+    #[inline(never)]
+    fn activate_host(
+        &self,
+        device: &mut Device<P, I, F, G, S>,
+        registry: &Registry<'_, I>,
+        stations: &crate::mt7925_station::Stations<Account, P::Status>,
+        producer: &crate::mt7925_association::Producer<'_, Account, P::Status, P::Receive>,
+        ticket: Ticket,
+        now: u64,
+    ) -> DResult<()> {
+        let connection = ticket.connection();
+        let primary = device.data.activation_primary(self.interface, connection)?;
+        producer.with_tx(|peer| {
+            stations.encode(|native| {
+                let route = wireless_mt7925::tx_admission::InterfaceRoute::new(native, primary)
+                    .map_err(|_| dispatch::Error::STALE)?;
+                device.data.qualify_activation(
+                    registry,
+                    self.interface,
+                    connection,
+                    route,
+                    now,
+                    |link| {
+                        route.check(native, link.station).is_ok()
+                            && matches!(
+                                peer(link.station),
+                                Some(wireless_mt7925::tx_admission::OwnerContext::Peer(context))
+                                    if context.link == link
+                            )
+                    },
+                )?;
+                let endpoint = device
+                    .endpoint(self.interface)
+                    .ok_or(dispatch::Error::STALE)?;
+                endpoint.activate(route, |activation| {
+                    device
+                        .data
+                        .activate(registry, self.interface, connection, activation)
+                })?;
+                Ok(())
+            })
+        })
     }
 
     /// Execute a userspace port command under the existing producer/Core
@@ -2641,18 +2693,24 @@ where
                 return Err(dispatch::Error::STALE);
             }
             let activation = device.data.host_close_target(self.interface, connection)?;
-            let endpoint = device.retirement_endpoint(self.interface).ok_or(dispatch::Error::STALE)?;
+            let endpoint = device
+                .retirement_endpoint(self.interface)
+                .ok_or(dispatch::Error::STALE)?;
             Ok::<_, dispatch::Error>((endpoint, activation))
         })??;
         let receipt = endpoint.join_association_close(activation)?;
         self.core.terminal(self.wiphy, |frontend, _| {
             let device = (self.project)(frontend)?;
             if device.data.epoch() != self.port.epoch()
-                || device.retirement_endpoint(self.interface).is_none_or(|current| !core::ptr::eq(&*current, &*endpoint))
+                || device
+                    .retirement_endpoint(self.interface)
+                    .is_none_or(|current| !core::ptr::eq(&*current, &*endpoint))
             {
                 return Err(dispatch::Error::STALE);
             }
-            device.data.join_host_close(self.interface, connection, receipt)
+            device
+                .data
+                .join_host_close(self.interface, connection, receipt)
         })?
     }
 
@@ -2673,7 +2731,9 @@ where
         }
         self.join_host_close(ticket.connection())?;
         let progress = self.core.terminal(self.wiphy, |frontend, _| {
-            (self.project)(frontend)?.data.termination_progress(self.interface, ticket)
+            (self.project)(frontend)?
+                .data
+                .termination_progress(self.interface, ticket)
         })??;
         match progress {
             TerminationProgress::Pending => Ok(Effect::NONE),
@@ -2687,7 +2747,9 @@ where
                     // supersession of the exact drain by RF loss/expiry.
                     // Ambiguous publication always returns PROTOCOL.
                     let permitted = self.core.terminal(self.wiphy, |frontend, _| {
-                        (self.project)(frontend)?.data.terminal_tx_permitted(self.interface, ticket)
+                        (self.project)(frontend)?
+                            .data
+                            .terminal_tx_permitted(self.interface, ticket)
                     })??;
                     if permitted {
                         Err(dispatch::Error::STALE)

@@ -249,24 +249,24 @@ impl<T: Send + 'static, C: Completions<T>> DataTx for Arc<TxService<T, C>> {
         let mut reclaimed = false;
         let mut disposition = Disposition::More;
         let result = (|| {
-        for _ in 0..budget {
-            let progress = {
-                let mut slot = self.queue.lock();
-                slot.as_mut().ok_or(ENODEV)?.reap().map_err(|_| EIO)?
-            };
-            match progress {
-                Reap::Idle => {
-                    disposition = Disposition::Idle;
-                    break;
-                }
-                Reap::Pending => reclaimed = true,
-                Reap::Complete(completion) => {
-                    reclaimed = true;
-                    self.completions.complete(completion);
+            for _ in 0..budget {
+                let progress = {
+                    let mut slot = self.queue.lock();
+                    slot.as_mut().ok_or(ENODEV)?.reap().map_err(|_| EIO)?
+                };
+                match progress {
+                    Reap::Idle => {
+                        disposition = Disposition::Idle;
+                        break;
+                    }
+                    Reap::Pending => reclaimed = true,
+                    Reap::Complete(completion) => {
+                        reclaimed = true;
+                        self.completions.complete(completion);
+                    }
                 }
             }
-        }
-        Ok(disposition)
+            Ok(disposition)
         })();
         // One notification per bounded batch, outside the queue lock.
         // Descriptor and token capacity return independently of TXS.
@@ -323,8 +323,9 @@ impl<T, C: Completions<T>, S: ReceiveSink> ReceiveSink for TxFreeSink<T, C, S> {
                     let mut station = None;
                     let progress = queue
                         .firmware_free_observed(epoch, release, |owner| {
-                            station = release.wlan.and_then(|wlan|
-                                self.tx.completions.pair_station(owner, wlan));
+                            station = release
+                                .wlan
+                                .and_then(|wlan| self.tx.completions.pair_station(owner, wlan));
                         })
                         .map_err(|_| EIO)?;
                     if let FirmwareProgress::Complete(owner) = progress {

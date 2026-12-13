@@ -12,13 +12,14 @@ use wireless_cfg80211::{
     dispatch::{self, LinkTarget, Socket, Target, keys, operations::ControlFrame, replies},
     endpoint::{Activation, AssociationOwner, ClosedActivation},
     inventory::{
-        ChangeTicket, ChannelConfig, InterfaceId, InterfaceView, LinkId, LinkNumber, ProfileSource, Registry,
+        ChangeTicket, ChannelConfig, InterfaceId, InterfaceView, LinkId, LinkNumber, ProfileSource,
+        Registry,
     },
     regulatory as rf,
     runtime::{
         connection::{Connection, DriverCompletion, ManagementProtection, Retired},
-        production::{StationRecord, StationSelection},
         control_port::{self as control, status},
+        production::{StationRecord, StationSelection},
         station::{self, LinkBinding, TxLink},
     },
 };
@@ -27,13 +28,13 @@ use wireless_mac80211::{
     mlme::{self, Admission, topology::LINK_COUNT},
     pmf,
     rate_quality::{PointHistory, PointSlot, Rate},
-    telemetry::{Clock as MeasurementClock, Stamp},
     runtime::tx::{
         Peer, Reserved, Route, SequenceSource,
         key::{HardwareKeys, KeyAuthority},
         queues::{LINK_QUEUES, LinkQueues},
     },
     rx_security::{Algorithm, KeyEpoch},
+    telemetry::{Clock as MeasurementClock, Stamp},
     tx_scheduler::{Ac, Cancel, Policy as SchedulerPolicy, PriorityInput, QosMap, Wmm},
 };
 use wireless_mt7925::{
@@ -142,10 +143,15 @@ impl LinkOwner {
     #[inline(never)]
     fn record_txs(&mut self, observation: &PacketObservation, clock: Clock) -> bool {
         observation.point().is_some_and(|point| {
-            self.txs.observe(&point, Stamp {
-                clock: point.at.clock,
-                ticks: clock.ms,
-            }).is_ok()
+            self.txs
+                .observe(
+                    &point,
+                    Stamp {
+                        clock: point.at.clock,
+                        ticks: clock.ms,
+                    },
+                )
+                .is_ok()
         })
     }
 
@@ -163,17 +169,20 @@ impl LinkOwner {
             },
             ticks: now.ms,
         };
-        self.txs.latest(stamp, |point| {
-            (point.key.direction == wireless_mac80211::rate_quality::Direction::Tx
-                && point.unit == wireless_mac80211::telemetry::Unit::Packet
-                && point.key.scope.device == epoch.device
-                && point.key.scope.radio == context.radio()
-                && point.key.channel == context.serial()
-                && point.key.scope.interface == Some(binding.activation().interface().wire())
-                && point.key.scope.link == Some(self.native.lifetime)
-                && point.key.scope.peer == Some(self.native.peer))
+        self.txs
+            .latest(stamp, |point| {
+                (point.key.direction == wireless_mac80211::rate_quality::Direction::Tx
+                    && point.unit == wireless_mac80211::telemetry::Unit::Packet
+                    && point.key.scope.device == epoch.device
+                    && point.key.scope.radio == context.radio()
+                    && point.key.channel == context.serial()
+                    && point.key.scope.interface == Some(binding.activation().interface().wire())
+                    && point.key.scope.link == Some(self.native.lifetime)
+                    && point.key.scope.peer == Some(self.native.peer))
                 .then_some(point.key.rate)
-        }).ok().flatten()
+            })
+            .ok()
+            .flatten()
     }
 
     fn number(&self) -> u8 {
@@ -636,7 +645,9 @@ impl StationOwner {
         priority: PriorityInput,
         requested: Option<u8>,
     ) -> dispatch::Result<Route> {
-        self.activation.active().ok_or(dispatch::Error::NOT_CONNECTED)?;
+        self.activation
+            .active()
+            .ok_or(dispatch::Error::NOT_CONNECTED)?;
         let original = self.original()?;
         let peer = self.peer()?;
         if requested.is_some() && !original.target.mld() {
@@ -1501,7 +1512,10 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         ticket: mlme::Ticket,
     ) -> dispatch::Result<TerminationProgress> {
         let owner = self.station_mut(id)?;
-        let work = owner.native.driver_work(ticket).map_err(dispatch::owners::mlme_error)?;
+        let work = owner
+            .native
+            .driver_work(ticket)
+            .map_err(dispatch::owners::mlme_error)?;
         if owner.admin_effect.is_none_or(|effect| {
             !matches!(effect.work, mlme::Work::Drain(current, _) | mlme::Work::Recover(current) if current == ticket)
         }) || owner.activation.active().is_some()
@@ -1512,17 +1526,19 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         if !Self::terminal_work_permitted(work)? {
             return Ok(TerminationProgress::Drain);
         }
-        Ok(if owner.management_tx.occupied() || owner.terminal_wait_capacity {
-            TerminationProgress::Pending
-        } else if owner.management_tx.terminal_result(ticket).is_some() {
-            TerminationProgress::Joined
-        } else {
-            // Arm the wait before releasing Core for the Port capacity
-            // check. A completion during submission clears this flag;
-            // it cannot be lost between a BUSY result and parking.
-            owner.terminal_wait_capacity = true;
-            TerminationProgress::Submit
-        })
+        Ok(
+            if owner.management_tx.occupied() || owner.terminal_wait_capacity {
+                TerminationProgress::Pending
+            } else if owner.management_tx.terminal_result(ticket).is_some() {
+                TerminationProgress::Joined
+            } else {
+                // Arm the wait before releasing Core for the Port capacity
+                // check. A completion during submission clears this flag;
+                // it cannot be lost between a BUSY result and parking.
+                owner.terminal_wait_capacity = true;
+                TerminationProgress::Submit
+            },
+        )
     }
 
     /// Recheck the retained retirement after a definite pre-publication
@@ -1540,7 +1556,10 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             return Err(dispatch::Error::STALE);
         }
         Self::terminal_work_permitted(
-            owner.native.driver_work(ticket).map_err(dispatch::owners::mlme_error)?,
+            owner
+                .native
+                .driver_work(ticket)
+                .map_err(dispatch::owners::mlme_error)?,
         )
     }
 
@@ -2935,7 +2954,10 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         }
         let result = Connection::drained(&mut owner.connection, &mut owner.native, ticket, now);
         if let Ok(retired) = &result {
-            owner.activation.retire().map_err(|_| dispatch::Error::PROTOCOL)?;
+            owner
+                .activation
+                .retire()
+                .map_err(|_| dispatch::Error::PROTOCOL)?;
             owner.private_peer = None;
             owner.retirement_wait = false;
             owner.selected_channel = None;
@@ -3358,7 +3380,8 @@ impl<R: rf::PolicyProvider> Datapath<R> {
                 ticks: Clock::now().ms,
             },
             TXS_HORIZON_NS,
-        ).map_err(|_| dispatch::Error::INVALID)?;
+        )
+        .map_err(|_| dispatch::Error::INVALID)?;
         owner.links[usize::from(number)] = Some(LinkOwner {
             queues,
             inventory: config.inventory,
@@ -3545,7 +3568,10 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         {
             return Err(dispatch::Error::STALE);
         }
-        owner.activation.install(activation).map_err(|_| dispatch::Error::STALE)
+        owner
+            .activation
+            .install(activation)
+            .map_err(|_| dispatch::Error::STALE)
     }
 
     /// Obtain the old host activation only from the original connection,
@@ -3557,11 +3583,17 @@ impl<R: rf::PolicyProvider> Datapath<R> {
     ) -> dispatch::Result<Option<Activation<InterfaceRoute>>> {
         let owner = Self::find(&self.stations, id.wire())?;
         if owner.native.current() != Some(expected)
-            || owner.connection.as_ref().is_none_or(|connection| connection.binding().id() != expected)
+            || owner
+                .connection
+                .as_ref()
+                .is_none_or(|connection| connection.binding().id() != expected)
         {
             return Err(dispatch::Error::STALE);
         }
-        owner.activation.close_target().map_err(|_| dispatch::Error::BUSY)
+        owner
+            .activation
+            .close_target()
+            .map_err(|_| dispatch::Error::BUSY)
     }
 
     /// Join the actual endpoint closure after leaving Core and Port.
@@ -3573,7 +3605,10 @@ impl<R: rf::PolicyProvider> Datapath<R> {
     ) -> dispatch::Result<()> {
         self.host_close_target(id, expected)?;
         let owner = Self::find_mut(&mut self.stations, id.wire())?;
-        owner.activation.join(receipt).map_err(|_| dispatch::Error::STALE)
+        owner
+            .activation
+            .join(receipt)
+            .map_err(|_| dispatch::Error::STALE)
     }
 
     /// Qualify before allocating the skb outside Core; the original request
@@ -3682,7 +3717,12 @@ impl<R: rf::PolicyProvider> Datapath<R> {
                 if let Some((route, published)) = packet.terminal.ethernet() {
                     let stats = Self::find(&self.stations, route.source().connection.interface())
                         .ok()
-                        .filter(|owner| owner.peer.as_ref().is_some_and(|peer| peer.connection() == route.source().connection && peer.owner() == route.owner()))
+                        .filter(|owner| {
+                            owner.peer.as_ref().is_some_and(|peer| {
+                                peer.connection() == route.source().connection
+                                    && peer.owner() == route.owner()
+                            })
+                        })
                         .and_then(|owner| owner.tx_stats.as_ref());
                     let Some(stats) = stats else {
                         // Never attribute an old terminal to another netdev.
@@ -3725,7 +3765,10 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             return;
         };
         if link.binding.is_none()
-            || link.proofs.egress_context(epoch, egress).map(|context| context.id)
+            || link
+                .proofs
+                .egress_context(epoch, egress)
+                .map(|context| context.id)
                 != Some(observation.context())
         {
             return;
@@ -3733,9 +3776,11 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         if !link.record_txs(&observation, clock) {
             return;
         }
-        if link.last_txs.as_ref().is_some_and(|last| {
-            !observation.receipt().report_newer_than(last.receipt())
-        }) {
+        if link
+            .last_txs
+            .as_ref()
+            .is_some_and(|last| !observation.receipt().report_newer_than(last.receipt()))
+        {
             return;
         }
         link.last_txs = Some(observation);
@@ -3954,13 +3999,13 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             connection: peer.connection(),
             now,
         };
-        let mlo = association.filter(|_| original.target.mld()).map(|association| {
-            replies::StationMlo {
+        let mlo = association
+            .filter(|_| original.target.mld())
+            .map(|association| replies::StationMlo {
                 association_link: original.target.primary(),
                 valid_links: association.links & view.valid_links,
                 links: &links,
-            }
-        });
+            });
         let rate = if connected && !original.target.mld() {
             owner.link(0).ok().and_then(|link| link.last_rate(now))
         } else {
@@ -4201,7 +4246,11 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             }
         }
         if failure.is_none() && owner.data_drain == DataDrain::Open {
-            owner.data_drain = if owner.peer.is_some() { DataDrain::Pending } else { DataDrain::Drained };
+            owner.data_drain = if owner.peer.is_some() {
+                DataDrain::Pending
+            } else {
+                DataDrain::Drained
+            };
         }
         failure.map_or(Ok(()), Err)
     }
@@ -4283,14 +4332,14 @@ impl<R: rf::PolicyProvider> Datapath<R> {
     /// Retire the shared peer only after its original queues and physical
     /// accounts joined. Native key/MLME/RF owners still require their own
     /// acknowledged retirement; no synthetic device fence is provided here.
-    pub(crate) fn retire_peer(
-        &mut self,
-        id: InterfaceId,
-    ) -> dispatch::Result<()> {
+    pub(crate) fn retire_peer(&mut self, id: InterfaceId) -> dispatch::Result<()> {
         let owner = Self::find_mut(&mut self.stations, id.wire())?;
-        if owner.activation.active().is_some() || owner.activation.pending()
-            || owner.data_drain != DataDrain::Drained || self.faulted.is_some()
-            || self.statuses.owns_interface(id) {
+        if owner.activation.active().is_some()
+            || owner.activation.pending()
+            || owner.data_drain != DataDrain::Drained
+            || self.faulted.is_some()
+            || self.statuses.owns_interface(id)
+        {
             return Err(dispatch::Error::BUSY);
         }
         let Some(peer) = owner.peer.as_ref() else {
@@ -4377,13 +4426,20 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         if !self.status_empty() {
             return Err(dispatch::Error::BUSY);
         }
-        let slot = self.stations.iter_mut()
+        let slot = self
+            .stations
+            .iter_mut()
             .find(|slot| slot.as_ref().is_some_and(|owner| owner.id == id))
             .ok_or(dispatch::Error::STALE)?;
         let owner = slot.as_ref().ok_or(dispatch::Error::STALE)?;
-        if owner.connection.is_some() || owner.private_bss.is_some()
-            || owner.terminal_connection.as_ref().is_some_and(|terminal| terminal.retired.is_some())
-            || owner.mlme_inflight.is_some() || owner.pmf_inflight.is_some()
+        if owner.connection.is_some()
+            || owner.private_bss.is_some()
+            || owner
+                .terminal_connection
+                .as_ref()
+                .is_some_and(|terminal| terminal.retired.is_some())
+            || owner.mlme_inflight.is_some()
+            || owner.pmf_inflight.is_some()
         {
             return Err(dispatch::Error::BUSY);
         }

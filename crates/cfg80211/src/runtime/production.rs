@@ -370,7 +370,7 @@ pub struct Pause {
 
 impl Pause {
     /// Original retained wiphy.
-    #[must_use]
+    #[must_use = "retain the original wiphy identity"]
     pub const fn id(self) -> WiphyId {
         self.id
     }

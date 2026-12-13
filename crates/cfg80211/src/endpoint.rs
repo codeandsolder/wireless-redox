@@ -278,7 +278,7 @@ pub struct Dispatch {
 
 /// Exact reversible pause of one host endpoint, not association closure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[must_use]
+#[must_use = "resume or retire the exact retained pause"]
 pub struct Pause {
     endpoint: NonZeroU64,
     serial: NonZeroU64,
@@ -386,7 +386,7 @@ impl<R: Copy + Eq, T, S: AsMut<[Option<Packet<R, T>>]> + AsRef<[Option<Packet<R,
     }
 
     /// Whether this endpoint has a temporary admission closure.
-    #[must_use]
+    #[must_use = "do not dispatch through paused admission"]
     pub const fn is_paused(&self) -> bool {
         self.pause.is_some()
     }

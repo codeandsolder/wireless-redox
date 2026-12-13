@@ -224,7 +224,10 @@ where
 
     /// Stable endpoint for joining an association even while unregister
     /// owns the original Linux registration outside Core.
-    pub(crate) fn retirement_endpoint(&self, id: InterfaceId) -> Option<Arc<Endpoint<Tx<P, I, F, G, S>>>> {
+    pub(crate) fn retirement_endpoint(
+        &self,
+        id: InterfaceId,
+    ) -> Option<Arc<Endpoint<Tx<P, I, F, G, S>>>> {
         self.interfaces.retirement_endpoint(id)
     }
 

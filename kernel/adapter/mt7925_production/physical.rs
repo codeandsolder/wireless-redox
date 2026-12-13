@@ -344,11 +344,22 @@ impl<H: Host> Physical<H> {
             admin,
         )?;
         self.sink
-            .bind(family.core.clone(), id, family.publisher, data::<H>, wake_data::<H>)
+            .bind(
+                family.core.clone(),
+                id,
+                family.publisher,
+                data::<H>,
+                wake_data::<H>,
+            )
             .map_err(errno)?;
         let credit: Arc<dyn Wake> = Arc::new(CreditWake(self.status.clone()), GFP_KERNEL)?;
-        family.core.preparing(id, |frontend| data::<H>(frontend)?.install_credit_wake(credit))
-            .map_err(errno)?.map_err(errno)?;
+        family
+            .core
+            .preparing(id, |frontend| {
+                data::<H>(frontend)?.install_credit_wake(credit)
+            })
+            .map_err(errno)?
+            .map_err(errno)?;
         self.rx
             .bind(Ingress::new(
                 family.core.clone(),

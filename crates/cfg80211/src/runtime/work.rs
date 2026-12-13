@@ -18,7 +18,7 @@ enum Work {
 
 /// The platform must queue the original worker under the same gate lock.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[must_use]
+#[must_use = "apply the required scheduling action under the gate lock"]
 pub enum Schedule {
     /// No new scheduling operation.
     None,
@@ -57,7 +57,7 @@ impl Default for Gate {
 
 impl Gate {
     /// Initially admitting, with no scheduled work.
-    #[must_use]
+    #[must_use = "retain the producer scheduling gate"]
     pub const fn new() -> Self {
         Self {
             admission: Admission::Open,
@@ -86,7 +86,7 @@ impl Gate {
     /// Enter one queued callback. A callback flushed during pause or close
     /// returns without accessing its producer; its original wake is kept
     /// across pause. A false result must not execute producer work.
-    #[must_use]
+    #[must_use = "execute producer work only when admitted"]
     pub fn begin(&mut self) -> bool {
         if self.work != Work::Queued {
             return false;
@@ -125,7 +125,7 @@ impl Gate {
 
     /// Stop new scheduling, without discarding the producer or wake state.
     /// Returns false for a permanently closed worker.
-    #[must_use]
+    #[must_use = "check whether reversible pause succeeded"]
     pub fn pause(&mut self) -> bool {
         if self.admission == Admission::Sealed {
             return false;
@@ -159,13 +159,13 @@ impl Gate {
     }
 
     /// No queued or running callback remains.
-    #[must_use]
+    #[must_use = "join callbacks before retiring the producer"]
     pub fn joined(&self) -> bool {
         self.work == Work::Idle
     }
 
     /// Terminal close has been requested (not necessarily joined).
-    #[must_use]
+    #[must_use = "distinguish terminal seal from reversible pause"]
     pub fn sealed(&self) -> bool {
         self.admission == Admission::Sealed
     }
@@ -190,7 +190,7 @@ impl Default for DrainGate {
 
 impl DrainGate {
     /// Initially accepting and idle.
-    #[must_use]
+    #[must_use = "retain the deferred consumer scheduling gate"]
     pub const fn new() -> Self {
         Self {
             admission: Admission::Open,
@@ -199,13 +199,13 @@ impl DrainGate {
     }
 
     /// New entries can be retained during pause, subject to capacity.
-    #[must_use]
+    #[must_use = "do not accept entries after terminal seal"]
     pub fn accepting(&self) -> bool {
         self.admission != Admission::Sealed
     }
 
     /// Whether a callback may take another original FIFO entry.
-    #[must_use]
+    #[must_use = "consume entries only while admitted"]
     pub fn consuming(&self) -> bool {
         self.admission != Admission::Paused && self.work == Work::Running
     }
@@ -221,7 +221,7 @@ impl DrainGate {
     }
 
     /// Enter the queued callback, without consuming when paused.
-    #[must_use]
+    #[must_use = "run the consumer only when admitted"]
     pub fn begin(&mut self) -> bool {
         if self.work != Work::Queued {
             return false;
@@ -244,7 +244,7 @@ impl DrainGate {
     }
 
     /// Stop consumption, but retain the ability to accept bounded entries.
-    #[must_use]
+    #[must_use = "check whether reversible pause succeeded"]
     pub fn pause(&mut self) -> bool {
         if self.admission == Admission::Sealed {
             return false;
@@ -276,7 +276,7 @@ impl DrainGate {
     }
 
     /// No queued or running callback; retained entries may still exist.
-    #[must_use]
+    #[must_use = "join callbacks before releasing retained entries"]
     pub fn joined(&self) -> bool {
         self.work == Work::Idle
     }

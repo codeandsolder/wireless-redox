@@ -466,7 +466,10 @@ mod lifecycle_check {
         live: &mut Live<'_>,
         peer: wireless_mt7925::status::Station,
         output: &'a mut wireless_mt7925::hminfo::Capture<'_>,
-    ) -> core::result::Result<wireless_mt7925::cnm_residency::StationDiagnostic<'a>, mt7925_setup::DiagnosticFailure> {
+    ) -> core::result::Result<
+        wireless_mt7925::cnm_residency::StationDiagnostic<'a>,
+        mt7925_setup::DiagnosticFailure,
+    > {
         // SAFETY: instantiate the exact path in the nonexecuting
         // diagnostic object; no device access is performed.
         unsafe { live.qualify_station_hminfo(peer, output) }
