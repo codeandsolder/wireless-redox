@@ -472,12 +472,31 @@ mod hif {
         let sequences = [
             10, 11, 12, 13, 14, 15, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
         ];
+        assert_eq!(owner.completion(), None);
+        let mut receipts = Vec::new();
         for (i, sequence) in sequences.into_iter().enumerate() {
             let suspend = i % 2 == 0;
             let payload = if suspend { &suspended } else { &resumed };
-            link.queue.push_back(result(sequence, payload));
+            link.publication_boundary = Some(link.ingress.boundary());
+            let mut frame = result(sequence, payload);
+            let origin = link
+                .ingress
+                .stamp(RingKind::RxMcu, link.clock + 1)
+                .map_err(|error| format!("{error:?}"))?;
+            frame.origin = Some(origin);
+            link.queue.push_back(frame);
             let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
             check(owner.transition(&mut transport, suspend))?;
+            let receipt = owner.completion().ok_or("accepted original result")?;
+            assert_eq!(receipt.ticket().sequence().get(), sequence);
+            assert_eq!(receipt.origin(), origin);
+            assert_eq!(receipt.suspended(), suspend);
+            assert!(
+                receipts
+                    .iter()
+                    .all(|previous| *previous != receipt.ticket())
+            );
+            receipts.push(receipt.ticket());
             assert_eq!(
                 owner.state(),
                 if suspend {
@@ -814,14 +833,17 @@ mod hif {
             )))
         );
         assert_eq!(owner.state(), State::Active);
+        assert_eq!(owner.completion(), None);
         assert!(transport.is_idle());
         link.queue.push_back(result(2, &body(true, 2, 2)));
         let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
         check(owner.transition(&mut transport, true))?;
+        let suspended = owner.completion().ok_or("accepted suspend")?;
         link.publication = Some(Publication::Unpublished(8));
         let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
         assert!(owner.transition(&mut transport, false).is_err());
         assert_eq!(owner.state(), State::Suspended);
+        assert_eq!(owner.completion(), Some(suspended));
         assert!(transport.is_idle());
         link.publication = Some(Publication::Ambiguous(9));
         let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
@@ -832,6 +854,7 @@ mod hif {
             )))
         );
         assert_eq!(owner.state(), State::Faulted);
+        assert_eq!(owner.completion(), None);
         assert!(!transport.is_idle());
         Ok(())
     }

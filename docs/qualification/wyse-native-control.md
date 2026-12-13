@@ -3004,3 +3004,11 @@ Raw run SHA256 b842cf21a0fb870afcc4cc1c1a2c741978219739819fac5d42d958acabec9b75.
 Evidence: `/home/jan/analysis/mt7925-station-fence-20261210/wm-trace-stock-20261213-80d5548b/`,
 manifest a75fc0965ccf1dc4b2104a42202d5832208d89ffea1942b34f5913b4009811f5.
 Stock radio and wired management restoration independently verified.
+
+The typed HIF owner now retains the original accepted host transaction
+ticket and physical MCU event admission together with its confirmed
+direction. This is necessary to correlate an actual command sequence
+and original receive time with firmware execution records. Sequence
+wrap does not duplicate host tickets; definite nonpublication retains
+the prior confirmed receipt, whereas ambiguous failure discards it.
+The result receipt is not a dispatcher return or retirement fence.
