@@ -89,11 +89,15 @@ def compare(path, handoff, temp, upload):
     events = list(struct.iter_unpack('<4Q', (path/'retire-events.bin').read_bytes()))
     assert len(events) == 1
     ed, es, write, verified = events[0]
-    assert (ed, es) == (device, serial) and reload_start <= write < verified
+    # Legacy lab native_execute records its end before the separate
+    # stop-machine native_retire callback. Unlike the native route-owner
+    # receipts, the verified retirement follows the measurement interval.
+    assert (ed, es) == (device, serial) and reload_end <= write < verified
     # Check exact RXD identity with the original capture reader.
     reader = runpy.run_path(str(handoff/'fine-correction/qualify-native-burst.py'))['read_records']
     raw_report = a[136:184]
     dialog, followup, seq = struct.unpack_from('<BBH',a,184)
+    assert "invalid=0 read_errors=0 output_errors=0" in (path/'host-rxd.log').read_text()
     records = reader(path/'host-rxd.bin')
     assert sum(stamp >= device and payload == raw_report and decoded is None for stamp,payload,decoded in records) == 1
     peer = raw_report[12:14] + raw_report[16:20]
@@ -116,9 +120,20 @@ def compare(path, handoff, temp, upload):
         oracle_input = bytes(raw[:40])+struct.pack('<11I',0,phy[7]>>24&15,0,0,phy[2]>>8&32767,
                         result['estimate']&65535,phy[4],phy[5]&2047,0,0,bias)
         output = sp.check_output(['qemu-riscv32',str(exe)],input=oracle_input)
-        assert struct.unpack_from('<2Q',output) == (result['first'],result['second'])
+        signed_bias = struct.unpack('<i',struct.pack('<I',bias))[0]
+        first_tick, second_tick, oracle_bias, _ = struct.unpack('<QQiI',output)
+        assert (first_tick, second_tick, oracle_bias) == (result['first'],result['second'],signed_bias)
     keys = ('estimate','first','second','residual','pass_records')
+    # First-stage samples are a separate observable from the final search:
+    # historical full/full controls change the initial power and convergence
+    # on the second pass, despite identical first-stage sample words.
+    a_stage, b_stage = (r['pass_records'][0]['stages'][0] for r in (first,second))
+    first_stage = dict(words_equal=a_stage['words']==b_stage['words'],
+                       control_equal=a_stage['control']==b_stage['control'],
+                       gain_equal=first['pass_records'][0]['gain']==second['pass_records'][0]['gain'],
+                       initial_power=[r['pass_records'][0]['initial'] for r in (first,second)])
     return dict(preload=first,reload=second,identical={k:first[k]==second[k] for k in keys},
+                first_stage=first_stage,
                 retirement=dict(device=device,serial=serial,write_ns=write,verified_ns=verified))
 
 

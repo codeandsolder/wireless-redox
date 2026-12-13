@@ -14,13 +14,20 @@ def main():
     parser.add_argument("link_policy", type=Path)
     parser.add_argument("harness", type=Path)
     parser.add_argument("image", type=int, choices=(1, 2))
+    parser.add_argument("--attempt", type=int, default=1)
     args = parser.parse_args()
+    if args.attempt < 1:
+        parser.error("attempt must be positive")
     link = runpy.run_path(str(args.link_policy.resolve()))
     state, set_state, remote = (link[name] for name in ("state", "set_state", "remote"))
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, link["interrupted"])
     harness = args.harness.resolve()
-    name = f"preload-{args.image}"
+    name = f"preload-{args.image}" + (f"-attempt-{args.attempt}" if args.attempt != 1 else "")
+    for dependency in ("trace.py", "trace-helper.sh", "hostapd.conf", "tmr-classified.bpf.o",
+                       "qualified-module.sha256", "test-leased-native-engine.sh"):
+        if not (harness/dependency).is_file():
+            raise FileNotFoundError(harness/dependency)
     journal = harness/(name + ".json")
     if journal.exists():
         raise FileExistsError(journal)

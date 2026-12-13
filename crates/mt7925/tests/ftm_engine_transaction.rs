@@ -345,7 +345,7 @@ fn coefficient_program_does_not_depend_on_report_specific_setup() -> Result<(), 
     assert_eq!(polls, 20_000 - 4032);
     assert_eq!(device.stages, 0);
     assert_eq!(device.reset_pulses, 0);
-    assert!(device.retired.is_empty());
+    assert_eq!(device.retired, []);
     assert_eq!(device.resident, None);
     device.idle();
     let writes = device.writes;
@@ -381,7 +381,7 @@ fn interrupted_coefficient_program_cannot_resume_or_certify_image() -> Result<()
             }
         );
         assert!(device.uploads < 1344);
-        assert!(device.retired.is_empty());
+        assert_eq!(device.retired, []);
         assert_eq!(device.resident, None);
         let writes = device.writes;
         assert_eq!(
