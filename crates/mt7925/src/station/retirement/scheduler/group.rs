@@ -76,7 +76,7 @@ impl Header {
         }))
     }
 
-    fn slot(&self, position: usize) -> u8 {
+    const fn slot(&self, position: usize) -> u8 {
         self.indices[position / 4].to_le_bytes()[position % 4]
     }
 

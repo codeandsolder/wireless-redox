@@ -184,9 +184,9 @@ struct State {
     wait_prev: u32,
     messages: u32,
     task_count: u32,
-    state_count: u32,
-    state_first: u32,
-    state_last: u32,
+    membership_count: u32,
+    membership_first: u32,
+    membership_last: u32,
 }
 
 impl State {
@@ -238,9 +238,9 @@ impl State {
             wait_prev,
             messages,
             task_count,
-            state_count,
-            state_first,
-            state_last,
+            membership_count,
+            membership_first,
+            membership_last,
         ] = words;
         Ok(Ok(Self {
             irq_depth,
@@ -257,9 +257,9 @@ impl State {
             wait_prev,
             messages,
             task_count,
-            state_count,
-            state_first,
-            state_last,
+            membership_count,
+            membership_first,
+            membership_last,
         }))
     }
 
@@ -284,8 +284,8 @@ impl State {
             || self.messages != 0
             || !(layout.stack_bottom..=layout.stack_top - 0xfc).contains(&self.sp)
             || !self.sp.is_multiple_of(16)
-            || self.state_count == 0
-            || self.state_count > self.task_count
+            || self.membership_count == 0
+            || self.membership_count > self.task_count
             || self.task_count > MAX_TASKS
         {
             return GateObservation::Pending;
@@ -305,13 +305,13 @@ impl State {
         reverse: bool,
     ) -> Result<GateObservation, E> {
         let (mut node, end) = if reverse {
-            (self.state_last, self.state_first)
+            (self.membership_last, self.membership_first)
         } else {
-            (self.state_first, self.state_last)
+            (self.membership_first, self.membership_last)
         };
         let mut previous = WAIT_SENTINEL;
         let mut found = false;
-        for _ in 0..self.state_count {
+        for _ in 0..self.membership_count {
             if node == WAIT_SENTINEL
                 || node == previous
                 || !node
