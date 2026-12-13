@@ -2316,6 +2316,7 @@ FIXTURE
     development_pins "$tmp/pins" "$pas_admission" >"$tmp/pas-pins"
     cp -a "$tmp/dev-start" "$pas_receipt"
     cp "$tmp/pas-pins" "$pas_receipt/development-pins.txt"
+    development_stage_seal "$pas_receipt" >"$pas_receipt/stage.sha256"
     sed 's/^development_profile=powered-idle$/development_profile=powered-pas/' "$tmp/dev-output" >"$pas_receipt/start.stdout"
     reject development_result "$pas_receipt" "$stock_boot"
     sed -e 's/^development_profile=powered-idle$/development_profile=powered-pas/' \
