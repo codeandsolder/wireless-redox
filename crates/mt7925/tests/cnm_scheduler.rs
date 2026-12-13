@@ -20,7 +20,17 @@ fn deferred(name: &str) -> Result<Registers, ()> {
 fn sample(name: &str) -> Result<Registers, ()> {
     let mut sample = registers(include_str!("fixtures/cnm-request-wyse.txt"), name)?;
     sample.extend(deferred("DOWN")?);
+    sample.extend(member_timers()?);
     Ok(sample)
+}
+
+// Independent archived timer objects supplement the captured list/queue
+// samples. This is a modeled composition, not a simultaneous capture.
+fn member_timers() -> Result<Registers, ()> {
+    registers(
+        include_str!("fixtures/cnm-member-timers-archive.txt"),
+        "ARCHIVE",
+    )
 }
 
 fn registers(capture: &str, name: &str) -> Result<Registers, ()> {
@@ -68,6 +78,7 @@ fn observed_scheduler_references_and_bss_retirement() -> Result<(), ()> {
     ] {
         let mut registers = registers(include_str!("fixtures/cnm-scheduler-wyse.txt"), phase)?;
         registers.extend(deferred("DOWN")?);
+        registers.extend(member_timers()?);
         for (bss, retired) in (0..4).zip(expected) {
             assert_eq!(
                 observe(layout, bss, &registers),
@@ -325,5 +336,39 @@ fn deferred_cleanup_requires_both_consistent_heads_and_idle_dispatch() -> Result
         ),
         Err(())
     );
+    Ok(())
+}
+
+#[test]
+fn detached_member_timer_retains_its_original_bss() -> Result<(), ()> {
+    let layout = Layout::qualify(Digests::WYSE).ok_or(())?;
+    for node in [
+        0x0225_e0cc,
+        0x0225_e18c,
+        0x0225_e24c,
+        0x0225_e3a4,
+        0x0225_e464,
+        0x0225_e524,
+    ] {
+        let mut sample = sample("DOWN")?;
+        // Both membership lists are empty. Model an independently armed
+        // timer whose callback still consumes two original BSS selectors.
+        sample.extend([
+            (node + 0x2c, 0x0223_0e8c),
+            (node + 0x30, 0x0223_0e8c),
+            (node + 0x34, 0x89ab_cdef),
+            (node + 0xc, 0x0000_0200),
+            (node + 0x10, 2),
+        ]);
+        assert_eq!(observe(layout, 0, &sample)?, BssObservation::Pending);
+        assert_eq!(observe(layout, 2, &sample)?, BssObservation::Pending);
+        assert_eq!(observe(layout, 1, &sample)?, BssObservation::Clean);
+        sample.insert(node + 0x10, 5);
+        assert_eq!(observe(layout, 1, &sample)?, BssObservation::Pending);
+        sample.insert(node + 0x44, 0);
+        assert_eq!(observe(layout, 1, &sample)?, BssObservation::LayoutMismatch);
+        sample.insert(node + 0x44, u32::MAX);
+        assert_eq!(observe(layout, 1, &sample)?, BssObservation::Unavailable);
+    }
     Ok(())
 }

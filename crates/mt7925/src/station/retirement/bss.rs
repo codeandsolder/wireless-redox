@@ -219,12 +219,26 @@ pub(super) const fn timer_observation(timer: firmware::TimerDispatch) -> BssObse
     }
 }
 
-fn pm_timer<E>(
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct TimerLinks {
+    pub next: u32,
+    pub previous: u32,
+    pub marker: u32,
+}
+
+impl TimerLinks {
+    pub(super) const fn cancelled(self) -> bool {
+        self.next == 0 && self.previous == 0 && self.marker == 0x0123_4567
+    }
+}
+
+// Read the same firmware timer object layout for every embedded owner.
+pub(super) fn timer_links<E>(
     read: &mut impl FnMut(u32) -> Result<u32, E>,
     address: u32,
-    bss: u32,
+    owner: u32,
     callback: u32,
-) -> Result<BssObservation, E> {
+) -> Result<Result<TimerLinks, BssObservation>, E> {
     let next = read(address)?;
     let previous = read(address + 4)?;
     let marker = read(address + 8)?;
@@ -232,15 +246,30 @@ fn pm_timer<E>(
     let actual_callback = read(address + 0x18)?;
     Ok(
         if [next, previous, marker, argument, actual_callback].contains(&u32::MAX) {
-            BssObservation::Unavailable
-        } else if argument != bss || actual_callback != callback {
-            BssObservation::LayoutMismatch
-        } else if next == 0 && previous == 0 && marker == 0x0123_4567 {
-            BssObservation::Clean
+            Err(BssObservation::Unavailable)
+        } else if argument != owner || actual_callback != callback {
+            Err(BssObservation::LayoutMismatch)
         } else {
-            BssObservation::Pending
+            Ok(TimerLinks {
+                next,
+                previous,
+                marker,
+            })
         },
     )
+}
+
+fn pm_timer<E>(
+    read: &mut impl FnMut(u32) -> Result<u32, E>,
+    address: u32,
+    bss: u32,
+    callback: u32,
+) -> Result<BssObservation, E> {
+    Ok(match timer_links(read, address, bss, callback)? {
+        Err(observation) => observation,
+        Ok(links) if links.cancelled() => BssObservation::Clean,
+        Ok(_) => BssObservation::Pending,
+    })
 }
 
 impl Layout {
