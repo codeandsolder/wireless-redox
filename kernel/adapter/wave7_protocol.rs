@@ -376,7 +376,7 @@ impl datapath::Sink<Packet> for Protocol {
         // This sink retains no CPU buffers, REO commands or endpoints.
         // The group owner marks retirement only after all physical owners
         // (including this exact callback route) have joined and drained.
-        if self.0.open() || !scope.contains(self.0.boot()) {
+        if self.0.open() || !proof.contains(self.0.boot()) {
             return Err(EINVAL);
         }
         Ok(())

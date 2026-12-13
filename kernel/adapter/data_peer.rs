@@ -201,6 +201,7 @@ impl Owner {
             return Err(EINVAL);
         }
         if self.closing
+            || self.disassociating
             || self.drained
             || self.retired
             || self.key.is_some()
