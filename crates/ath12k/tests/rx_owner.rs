@@ -303,18 +303,17 @@ impl wireless_ath12k::srng::RestoreIo<BootIdentity> for Io {
     }
 }
 
+type PopulatedRx<'a> = (
+    Pool<Page<'a>, Vec<OwnerSlot<Page<'a>>>>,
+    Source<Io>,
+    Vec<[u8; 8]>,
+);
+
 fn populated<'a>(
     a: BootIdentity,
     drops: &'a RefCell<Vec<u32>>,
     io: &Io,
-) -> Result<
-    (
-        Pool<Page<'a>, Vec<OwnerSlot<Page<'a>>>>,
-        Source<Io>,
-        Vec<[u8; 8]>,
-    ),
-    String,
-> {
+) -> Result<PopulatedRx<'a>, String> {
     let mut pool = check(Pool::new(
         a,
         20,
