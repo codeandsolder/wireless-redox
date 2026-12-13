@@ -302,6 +302,25 @@ aff52b4ceae20f9f05c5a7c551812288084770f99bc737214dc64d903b8068af.
 The evidence manifest digest is
 219106834859711f826a488bc23c89898b274a8801a41b1b6ae8cf63f8fb3263.
 
+## Deferred firmware request boundary
+
+The exact ROM queue paths reveal another ownership boundary. Timer callback
+e0066148 can allocate a 0x14-byte record from a kind-0 request, retaining
+BSS and token before ROM enqueue; the captured passive scans had kind-3
+requests and do not establish this callback branch executed. Host ingress,
+cancel and completion paths also enqueue separate records; one frees the
+original node before enqueue. ROM 008491ce enqueues at GP-0x1114 + 12*queue
+and 0084927c removes each node before dispatch. Queue 0 at 0x022116ec is
+empty in archived RAM, not a live scan observation. The 34-entry dispatch
+table at 0x0222c5e4 contains mixed kinds; a blanket request-layout decoder
+would be incorrect. The queue drain is called by normal WM/command paths,
+but neither empty lists nor an empty queue prove a dequeued producer
+cannot still emit. Keep the existing host event owner; require typed
+queue and execution-context qualification before claiming a complete fence.
+See `radio-request-owner-20261213-c8e2/deferred-findings.md` and separate
+`DEFERRED-SHA256SUMS` digest
+2f2dd1d679b3a7f419011072790d59a927fcc5dffd3d75c8b0334fb67b0ef07e.
+
 Sources: [CNM event dispatch](https://app.notion.com/p/42af74be902081de8f71c5b07a70e414),
 [MCU timing correction](https://app.notion.com/p/42af74be9020815daaa7d94c453ab117),
 [diagnostic recovery](https://app.notion.com/p/42af74be902081748c50d8fba83a9896).
