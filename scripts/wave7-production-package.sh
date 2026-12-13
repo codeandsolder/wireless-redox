@@ -374,6 +374,57 @@ check_installed_package_identities() (
     printf 'All %s installed APK identities and signatures verified\n' "${#packages[@]}"
 )
 
+# Both consumers of the shared hostap ucode library must work from
+# their own exact signed package closure. A combined image can otherwise
+# conceal an unconditional import supplied by an unrelated package.
+check_hostap_common_packages() (
+    local apk=$1 repo=$2 keys=$3 arch=$4 work=$5 wpad_version=$6 wifi_version=$7 report=$8
+    local scripts package version other owner
+    local common=usr/share/hostap/common.uc
+    scripts=$(dirname "$(realpath "${BASH_SOURCE[0]}")")
+    mkdir "$work" || return 1
+    for package in wpad-basic-mbedtls wifi-scripts; do
+        case "$package" in
+            wpad-basic-mbedtls) version=$wpad_version; other=wifi-scripts ;;
+            wifi-scripts) version=$wifi_version; other=wpad-basic-mbedtls ;;
+        esac
+        local dest="$work/$package" root="$work/$package/root"
+        mkdir -p "$root" || return 1
+        local -a installer=("$apk" --allow-untrusted --network=no --logfile=no
+            --keys-dir "$keys" --root "$root" --arch "$arch"
+            --repositories-file /dev/null --repository "file://$repo/packages.adb")
+        "${installer[@]}" add --usermode --initdb --no-scripts "$package=$version" || return 1
+        check_installed_package_identities "$apk" "$root" "$repo" "$keys" "$dest" || return 1
+        "${installer[@]}" info -e "$package=$version" "hostapd-common=$wpad_version" >/dev/null || return 1
+        if "${installer[@]}" info -e "$other" >/dev/null; then
+            fail "standalone $package unexpectedly requires $other"
+        fi
+        owner=$("${installer[@]}" info --who-owns "/$common") || return 1
+        test "$owner" = "/$common is owned by hostapd-common-$wpad_version" ||
+            fail "shared hostap library has wrong signed package owner: $owner"
+        test -f "$root/$common" && test ! -L "$root/$common" ||
+            fail 'missing regular shared hostap ucode library'
+        cut -f1 "$dest/installed-identities" > "$dest/selected-packages"
+        uv run --offline --no-project python -B "$scripts/wave7-userspace-closure.py" \
+            "$root" "$dest/selected-packages" "$dest/userspace.json" || return 1
+        sha256sum -c --quiet "$dest/installed-archives.sha256" || return 1
+    done
+    cmp -s "$work/wpad-basic-mbedtls/root/$common" "$work/wifi-scripts/root/$common" ||
+        fail 'standalone hostap common payloads differ'
+    jq -n --rawfile wpad "$work/wpad-basic-mbedtls/installed-identities" \
+        --rawfile wifi "$work/wifi-scripts/installed-identities" \
+        --slurpfile wpad_report "$work/wpad-basic-mbedtls/userspace.json" \
+        --slurpfile wifi_report "$work/wifi-scripts/userspace.json" \
+        --arg digest "$(sha256sum "$work/wpad-basic-mbedtls/root/$common" | cut -d' ' -f1)" '
+        def packages($input): $input|split("\n")|map(select(length>0)|split("\t")|
+            {name:.[0],version:.[1],identity:.[2]});
+        {common_sha256:$digest,
+         wpad:{installed:packages($wpad),audit:$wpad_report[0]},
+         wifi_scripts:{installed:packages($wifi),audit:$wifi_report[0]}}
+    ' > "$report" || return 1
+    echo WAVE7_STANDALONE_HOSTAP_PACKAGE_CLOSURES_PASS
+)
+
 # Verify the original image repository, using only the actual build trust
 # anchor. Every explicit package must be the same archive the image used.
 check_image_package_authenticity() (

@@ -300,6 +300,10 @@ wave7_preflight() (
         set -- "$@" "$package=$expected"
     done
     iw_version=$(sed -n 's/^iw=//p' "$work/runtime-packages")
+    wifi_version=$(sed -n 's/^wifi-scripts=//p' "$work/runtime-packages")
+    bash -c 'source "$1"; shift; check_hostap_common_packages "$@"' \
+        sh "$scripts/wave7-production-package.sh" "$apk" "$work/repo" "$work/keys" "$arch" \
+        "$work/standalone-hostap" "$version" "$wifi_version" "$work/hostap-standalone-packages.json"
     "$apk" --allow-untrusted --network=no --root "$work/root" --arch "$arch" \
         --repositories-file /dev/null --repository "file://$work/repo/packages.adb" \
         add --usermode --initdb --no-scripts "$@"
@@ -410,6 +414,7 @@ wave7_preflight() (
         cp "$work/inputs.sha256" "$work/repository.sha256" "$work/userspace-elf-closure.json" \
             "$work/wpad.metadata" "$work/common.metadata" "$work/wpad.elf" \
             "$work/runtime-packages" "$work/runtime-package-names" "$work/solved-userspace-closure.json" \
+            "$work/hostap-standalone-packages.json" \
             "$work/hostapd.version" "$work/supplicant.version" "$work/iw.version" \
             "$work/runtime-libraries" "$work/nand/metadata.json" "$work/nand/root.list" \
             "$evidence/"

@@ -4,6 +4,108 @@
 set -euo pipefail
 # shellcheck source=../wave7-production-package.sh
 source "$(dirname "$(realpath "$0")")/../wave7-production-package.sh"
+if [[ ${1:-} == --dfs-rebuild && $# == 7 ]]; then
+    # Recompile the daemon in private scratch using the actual OpenWrt
+    # package recipe and its configured managed cache. Never clean or
+    # rebuild the retained image's own package directory.
+    dfs_tree=$(realpath -e "$2")
+    dfs_kernel=$(realpath -e "$3")
+    dfs_scratch=$(realpath -e "$4")
+    evidence=$(realpath -m "$5")
+    jobs=$6
+    budget=$7
+    [[ $jobs =~ ^[1-9][0-9]*$ && $budget =~ ^[1-9][0-9]*$ ]]
+    [[ "$evidence" == "$dfs_scratch/"* && "$dfs_scratch" != "$dfs_tree" &&
+       "$dfs_scratch" != "$dfs_tree/"* ]] || fail 'private external build scratch required'
+    test ! -e "$evidence" && test ! -L "$evidence" || fail 'new DFS rebuild receipt required'
+    check_clean_tree "$dfs_tree"
+    rg -Fxq CONFIG_EXTERNAL_SCCACHE=y "$dfs_tree/.config" || fail 'managed cache required'
+    rg -Fxq 'CONFIG_EXTERNAL_SCCACHE_COMMAND="/usr/local/libexec/sccache-client"' "$dfs_tree/.config" ||
+        fail 'wrong managed compiler client'
+    test -x /usr/local/libexec/sccache-client
+    scripts=$(dirname "$(realpath "$0")")/..
+    repo=$(git -C "$scripts" rev-parse --show-toplevel)
+    pin="$dfs_tree/package/kernel/wireless-redox/source.mk"
+    revision=$(sed -n 's/^WIRELESS_REDOX_SOURCE_VERSION:=//p' "$pin")
+    [[ $revision =~ ^[0-9a-f]{40}$ ]]
+    version=$(inventory_field wireless-dfs-store Version "$dfs_tree/tmp/.packageinfo")
+    apk="$dfs_tree/staging_dir/host/bin/apk"
+    package="$dfs_tree/staging_dir/packages/qualcommbe/wireless-dfs-store-$version.apk"
+    recipe="$dfs_tree/package/utils/wireless-dfs-store"
+    vendor=$(dfs_vendor_archive "$dfs_tree")
+    mkdir "$evidence"
+    printf '%s\n' incomplete > "$evidence/status"
+    work=$(mktemp -d "$dfs_scratch/dfs-clean.XXXXXXXX")
+    trap 'rm -rf -- "$work"' EXIT
+    trap 'exit 1' HUP INT TERM
+    mkdir "$work/pinned" "$work/apk" "$work/keys"
+    cp "$dfs_tree/public-key.pem" "$work/keys/"
+    sha256sum "$dfs_tree/.config" "$pin" "$vendor" "$recipe/Makefile" "$package" \
+        "$dfs_tree/public-key.pem" "$dfs_tree/staging_dir/host/bin/rustc" \
+        "$dfs_tree/scripts/rust-target-wrapper.sh" /usr/local/libexec/sccache-client > "$evidence/build-inputs.sha256"
+    "$apk" --keys-dir "$work/keys" --network=no --logfile=no verify "$package"
+    git -C "$repo" archive "$revision" | tar -xf - -C "$work/pinned"
+    "$apk" --allow-untrusted extract --destination "$work/apk" --no-chown "$package"
+    binary="$work/apk/usr/sbin/wireless-dfs-store"
+    check_dfs_package_source "$dfs_tree" "$dfs_kernel" "$work/pinned" "$work" "$binary"
+    cp "$work/dfs-inputs.sha256" "$evidence/original-inputs.sha256"
+    cp "$work/dfs-source.log" "$evidence/"
+    cp "$work/dfs-cargo-metadata.json" "$evidence/"
+    mapfile -t paths < "$work/dfs-build-paths.txt"
+    prepared=${paths[0]}
+    original="${paths[1]}/bin/wireless-dfs-store"
+    archived="$work/dfs-vendor/${prepared##*/}"
+    build="$work/${prepared##*/}"
+    # This is an independent extraction, not a copy of existing compiled
+    # Cargo artifacts or an invocation that cleans the actual image build.
+    tar --zstd -xf "$vendor" -C "$work"
+    test -d "$build" && test ! -e "$build/target" && test ! -e "$build/ipkg-install"
+    cat > "$work/rebuild.mk" <<'MAKE'
+.PHONY: wave7-dfs-clean-rebuild
+wave7-dfs-clean-rebuild:
+	$(Build/Compile)
+MAKE
+    command=(make -C "$recipe" "TOPDIR=$dfs_tree" -f Makefile -f "$work/rebuild.mk"
+        "PKG_BUILD_DIR=$build" "PKG_INSTALL_DIR=$build/ipkg-install" "-j$jobs" V=s wave7-dfs-clean-rebuild)
+    # timeout supervises the whole build process group, rather than only
+    # killing make and deleting scratch underneath an active Cargo child.
+    {
+        printf '%q ' "${command[@]}"
+        printf '\n'
+        timeout --kill-after=30s "${budget}s" "${command[@]}"
+    } > "$evidence/compile.log" 2>&1 || {
+        rc=$?
+        printf '%s\n' "$rc" > "$evidence/compile-exit"
+        tail -40 "$evidence/compile.log" >&2
+        fail 'independent DFS rebuild failed'
+    }
+    printf '%s\n' 0 > "$evidence/compile-exit"
+    actual="$build/ipkg-install/bin/wireless-dfs-store"
+    test -f "$actual" && test -x "$actual" && test ! -L "$actual"
+    arch=$(sed -n 's/^CONFIG_TARGET_ARCH_PACKAGES="\(.*\)"$/\1/p' "$dfs_tree/.config")
+    uv run --offline --no-project python -B "$scripts/wave7-source-inventory.py" \
+        dfs "$work/pinned" "$archived" "$build" "$arch" > "$evidence/rebuilt-source.log"
+    # Preserve stable digests, not absolute paths into disposable scratch.
+    {
+        printf 'original-linked %s\n' "$(sha256sum "$original" | cut -d' ' -f1)"
+        printf 'rebuilt-linked %s\n' "$(sha256sum "$actual" | cut -d' ' -f1)"
+        printf 'signed-apk-executable %s\n' "$(sha256sum "$binary" | cut -d' ' -f1)"
+    } > "$evidence/executable-digests.txt"
+    replay_package_stripping "$dfs_tree" "$recipe" "$actual" "$binary" \
+        usr/sbin/wireless-dfs-store "$work" "$evidence/rebuild-rstrip.log" ||
+        fail 'independently rebuilt DFS executable differs from signed APK'
+    sha256sum -c "$evidence/build-inputs.sha256"
+    sha256sum -c "$evidence/original-inputs.sha256"
+    check_dfs_prepared "$dfs_tree" "$work/pinned" "$work"
+    check_clean_tree "$dfs_tree"
+    printf '%s\n' "$revision" > "$evidence/wireless-revision"
+    git -C "$dfs_tree" rev-parse HEAD > "$evidence/openwrt-revision"
+    printf '%s\n' verified-rebuilt-dfs-executable > "$evidence/status"
+    (cd "$evidence"; find . -maxdepth 1 -type f ! -name receipt.sha256 -printf '%f\0' |
+        sort -z | xargs -0 sha256sum) > "$evidence/receipt.sha256"
+    echo WAVE7_CLEAN_DFS_PACKAGED_EXECUTABLE_PASS
+    exit 0
+fi
 if [[ ${1:-} == --dfs && $# == 4 ]]; then
     dfs_tree=$(realpath -e "$2")
     dfs_kernel=$(realpath -e "$3")

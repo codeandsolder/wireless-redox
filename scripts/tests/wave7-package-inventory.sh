@@ -2,8 +2,27 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Exercise installed-package admission against real signed target APKs.
 set -euo pipefail
+if [[ ${1:-} == --hostap-common && $# == 8 ]]; then
+    # Exercise the actual independent package gate against a signed
+    # candidate repository, including test-key signed packaging replays.
+    source "$(dirname "$(realpath "$0")")/../wave7-production-package.sh"
+    test_apk=$(realpath -e "$2")
+    test_repo=$(realpath -e "$3")
+    test_keys=$(realpath -e "$4")
+    test_arch=$5
+    test_scratch=$(realpath -e "$8")
+    work=$(mktemp -d "$test_scratch/hostap-common-contract.XXXXXXXX")
+    trap 'rm -rf -- "$work"' EXIT
+    check_hostap_common_packages "$test_apk" "$test_repo" "$test_keys" "$test_arch" \
+        "$work/standalone" "$6" "$7" "$work/report.json"
+    jq -e '(.wpad.audit.wireless_scripts|length)>=3 and
+        (.wifi_scripts.audit.wireless_scripts|length)>=3' "$work/report.json" >/dev/null
+    cat "$work/report.json"
+    exit 0
+fi
 if (( $# != 2 )); then
     echo "usage: $0 OPENWRT SCRATCH" >&2
+    echo "       $0 --hostap-common APK REPOSITORY KEYS ARCH WPAD_VERSION WIFI_SCRIPTS_VERSION SCRATCH" >&2
     exit 2
 fi
 test_tree=$(realpath -e "$1")

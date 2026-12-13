@@ -118,6 +118,24 @@ The original management-only qualification APK is still independently
 verified by its original #313 target-kernel verifier. Its earlier build
 may lack selected userspace APKs; no substitute artifacts or mixed keys
 are admitted.
+The independent userland package gate additionally installs the exact
+wpad-basic-mbedtls and wifi-scripts versions into separate empty roots,
+authenticates their actual selected APK identities, requires the shared
+hostap ucode library to be owned by hostapd-common, and runs the same
+target executable/extension/script verifier on both roots. This caught
+the real prior packaging defect: both hostapd and supplicant startup
+programs import common.uc from wifi-scripts even though standalone wpad
+did not depend on wifi-scripts. OpenWrt
+[PR #82](https://github.com/codeandsolder/openwrt-acer-wave-7/pull/82)
+moves the unchanged library to hostapd-common, declares its native
+ucode dependencies, and makes wifi-scripts require that common package.
+The old r10/r5 APK set is correctly rejected by the new standalone gate;
+its previously admitted complete retained diagnostic image is unchanged.
+The actual OpenWrt package rules, replayed with the unchanged original
+linked wpad and disposable signing key, produced r11/r6 packages.
+Independent signed wpad (18 APKs, 3 scripts) and wifi-scripts (24 APKs,
+13 scripts) closures pass all loader, extension and script checks;
+neither requires the other. The wpad executable remains byte-identical.
 No hardware activity is needed for these checks.
 
 ## Linked module and APK dependency closure
@@ -178,7 +196,24 @@ The retained fourth verifies 1166 pinned paths, 452 vendor files and
 1852 prepared paths; the original normal verifies 965, 359 and 1508
 respectively. Both resolve eight exact workspace/vendor packages and
 reproduce the packaged executable without recompiling. Test copies and
-restrip output are disposable scratch.
+restrip output are disposable scratch. The independent clean build
+command is `scripts/tests/wave7-source-inventory.sh --dfs-rebuild
+OPENWRT KERNEL SCRATCH NEW_RECEIPT JOBS BUDGET_SECONDS`. It authenticates
+the existing APK and pinned workspace, extracts the vendor archive into
+private scratch with no Cargo outputs, executes the original OpenWrt
+Build/Compile recipe with the configured managed sccache, and compares
+the resulting actual RSTRIP bytes against the signed APK executable.
+The retained fourth build passed a fresh 15m03s Cargo compile: the
+unstripped executable SHA-256 is byte-identical
+152e3e1c1eea6bac56844366ff6e08605b565aa7300420e9ba35555b45e9b403;
+the signed APK executable SHA-256 is
+badd6e8436d92b422352f2ccc73a0738c4025f006670c14d069f1c867014e565.
+The first 420-second attempt timed out; whole-process-group timeout and
+a larger budget resolved the interruption without cache bypass.
+This is a clean executable reproduction, not a second full signed APK
+or production firmware rebuild. The evidence receipt contains original
+input digests, actual compile and strip logs and final executable
+digests; scratch is removed.
 
 ## Retained kernel module development
 
