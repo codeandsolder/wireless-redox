@@ -13,7 +13,7 @@ usage() {
 wave7-cold-boot.sh stock CAMPAIGN WORKER LEASE NEW_RECEIPT
 wave7-cold-boot.sh nand-stage CAMPAIGN WORKER LEASE PINS_RECEIPT FIT FLASH_ERASE NEW_RECEIPT [DIAGNOSTIC_BOOTS]
 wave7-cold-boot.sh nand-arm CAMPAIGN WORKER LEASE STAGE_RECEIPT NEW_RECEIPT [RESTORATION_RECEIPT]
-wave7-cold-boot.sh nand-rearm-prepare CAMPAIGN WORKER LEASE STAGE_RECEIPT UNEXPOSED_RECEIPT NEW_RECEIPT
+wave7-cold-boot.sh nand-rearm-prepare CAMPAIGN WORKER LEASE STAGE_RECEIPT PINS UNEXPOSED_RECEIPT NEW_RECEIPT
 wave7-cold-boot.sh nand-rearm CAMPAIGN WORKER LEASE STAGE_RECEIPT UNEXPOSED_RECEIPT REARM_PREPARE_RECEIPT NEW_RECEIPT
 wave7-cold-boot.sh nand-arm-verify CAMPAIGN WORKER LEASE STAGE_RECEIPT INTERRUPTED_ARM_RECEIPT NEW_RECEIPT [RESTORATION_RECEIPT]
 wave7-cold-boot.sh nand-cleanup CAMPAIGN WORKER LEASE STAGE_RECEIPT RESTORATION_RECEIPT NEW_RECEIPT
@@ -1551,13 +1551,15 @@ nand_rearm_inputs() {
     printf '%s\n' "$boot"
 }
 nand_rearm_prepare() (
-    [[ $# == 6 ]] || usage
-    local campaign=$1 worker=$2 lease=$3 stage=$4 obs=$5 out=$6 hold boot
+    [[ $# == 7 ]] || usage
+    local campaign=$1 worker=$2 lease=$3 stage=$4 pins=$5 obs=$6 out=$7 hold boot
     lease_check "$worker" "$lease"
     hold=$(hold_check "$lease") || die 'persistent recovery hold missing'
     [[ $(cat "$stage/status") == nand-staged ]] || die 'complete staged NAND receipt required'
     nand_stage_inputs "$stage" "$hold"
-    boot=$(verify_unexposed "$stage" "$stage/stock" "$hold" "$obs") || die 'original diagnostic boot required'
+    read_pins "$pins" >/dev/null
+    cmp -s "$stage/pins.txt" "$pins/pins.txt" && cmp -s "$stage/pins.sha256" "$pins/pins.sha256" || die 'staged diagnostic pins differ'
+    boot=$(verify_unexposed "$pins" "$stage/stock" "$hold" "$obs") || die 'original diagnostic boot required'
     mkdir -- "$out"
     printf 'incomplete\n' >"$out/status"
     digest "$stage/admission.sha256" >"$out/admission.sha256"
@@ -1567,7 +1569,7 @@ nand_rearm_prepare() (
     cp "$lease" "$out/lease.txt"
     printf '%s\n' "$hold" >"$out/hold.json"
     git -C "$here" rev-parse HEAD >"$out/harness-revision"
-    diagnose "$campaign" "$worker" "$lease" "$stage" "$stage/stock" "$obs" 60 "$out/diagnostic"
+    diagnose "$campaign" "$worker" "$lease" "$pins" "$stage/stock" "$obs" 60 "$out/diagnostic"
     "$here/wave7-bootenv.sh" capture "$campaign" "$worker" "$lease" "$out/pre-env"
     nand_rearm_preimage "$stage" "$out/pre-env" "$boot" >/dev/null
     [[ $(hold_check "$lease") == "$hold" ]] || die 'recovery hold changed'
