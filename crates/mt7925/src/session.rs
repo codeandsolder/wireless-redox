@@ -227,6 +227,17 @@ impl Session {
         }
     }
 
+    pub(crate) fn next_ticket(&self) -> Option<Ticket> {
+        if !self.is_idle() {
+            return None;
+        }
+        Some(Ticket {
+            epoch: self.epoch,
+            serial: self.serial.checked_add(1)?,
+            sequence: self.next,
+        })
+    }
+
     /// Reserve a command and encode its header before DMA publication.
     ///
     /// # Errors
@@ -277,16 +288,11 @@ impl Session {
         {
             return Err(Error::ReplyPolicy);
         }
-        let serial = self.serial.checked_add(1).ok_or(Error::Exhausted)?;
+        let ticket = self.next_ticket().ok_or(Error::Exhausted)?;
         command
-            .encode_header(self.next, payload_len, header)
+            .encode_header(ticket.sequence, payload_len, header)
             .map_err(Error::Wire)?;
-        let ticket = Ticket {
-            epoch: self.epoch,
-            serial,
-            sequence: self.next,
-        };
-        self.serial = serial;
+        self.serial = ticket.serial;
         self.next = self.next.next();
         self.state = State::Prepared(Pending {
             ticket,

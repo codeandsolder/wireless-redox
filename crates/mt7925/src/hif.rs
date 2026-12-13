@@ -11,7 +11,9 @@ use crate::{
     transport::{self, EventFailure, Link, Publication, SessionTransport},
 };
 
+mod execution;
 mod result_source;
+pub use execution::{ExecutionReturn, ExecutionTrace, TraceFailure, TraceProgress};
 mod traffic;
 
 /// Unsolicited host-interface result event.
