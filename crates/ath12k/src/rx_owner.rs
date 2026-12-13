@@ -354,7 +354,11 @@ impl<T> CpuBuffer<T> {
 pub struct Pool<T, S> {
     slots: CookiePool<Buffer<T>, S>,
     managers: RxManagers,
+    recovery: Option<recovery::Cursor>,
 }
+
+mod recovery;
+pub use recovery::Repost;
 
 impl<T, S: cookie_pool::Storage<Buffer<T>>> Pool<T, S> {
     /// # Errors
@@ -370,6 +374,7 @@ impl<T, S: cookie_pool::Storage<Buffer<T>>> Pool<T, S> {
         Ok(Self {
             slots: CookiePool::new(boot, layout, 0, slots)?,
             managers,
+            recovery: None,
         })
     }
 
