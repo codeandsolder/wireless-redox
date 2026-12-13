@@ -1694,36 +1694,49 @@ fn diagnostic_exchange_validates_complete_selected_snapshot_and_faults_on_reject
         hminfo::{self, Probe, ProbeBand},
         transport::CheckedFailure,
     };
-    let original =
-        include_bytes!("fixtures/hminfo-stock-associated-20261210/mlo-before/station-2.bin");
-    let associated = hminfo::captured_response(
-        &original[4..],
-        wireless_mt7925::mcu::Sequence::new(7).ok_or("invalid captured sequence")?,
-    )
-    .map_err(|error| format!("{error:?}"))?;
-    let mut empty = packet(1, 2);
-    empty.data = include_bytes!("fixtures/hminfo-stock-idle-20261210/station-0.bin")[4..].to_vec();
-    empty.data[37] = 1;
-    let cases: [(Probe, Frame, Option<hminfo::Error>); 13] = [
-        (Probe::Control, diagnostic(1, Some(b"string\0")), None),
+    let mut cases = vec![
+        (Probe::Control, diagnostic(1, None), None),
         (Probe::Control, diagnostic(1, Some(b"not control\0")), Some(hminfo::Error::Snapshot)),
-        (Probe::Station(ProbeBand::Zero), empty.clone(), None),
-        (Probe::Station(ProbeBand::One), empty.clone(), Some(hminfo::Error::Band)),
-        (Probe::Station(ProbeBand::Two), empty, Some(hminfo::Error::Band)),
         (Probe::Station(ProbeBand::Zero), diagnostic(1, Some(b"")), Some(hminfo::Error::Band)),
-        (Probe::Station(ProbeBand::One), {
-            let mut frame = packet(1, 2);
-            frame.data = include_bytes!("fixtures/hminfo-stock-idle-20261210/station-1.bin")[4..].to_vec();
-            frame.data[37] = 1;
-            frame
-        }, None),
         (Probe::Throughput, diagnostic(1, Some(b"2gAirTimeRatio=1, 2gRxPhyRate=2, 2gTput=3\n")), Some(hminfo::Error::Snapshot)),
         (Probe::Throughput, diagnostic(1, Some(b"2gAirTimeRatio=33, 2gRxPhyRate=101, 2gTput=33\n5gAirTimeRatio=100, 5gRxPhyRate=-1, 5gTput=42949671\n6gAirTimeRatio=0, 6gRxPhyRate=5000, 6gTput=0\n")), None),
         (Probe::Throughput, diagnostic(1, Some(b"2gAirTimeRatio=33, 2gRxPhyRate=101, 2gTput=34\n5gAirTimeRatio=100, 5gRxPhyRate=-1, 5gTput=42949671\n6gAirTimeRatio=0, 6gRxPhyRate=5000, 6gTput=0\n")), Some(hminfo::Error::Derived)),
-        (Probe::Station(ProbeBand::Two), diagnostic(1, Some(associated.data)), None),
-        (Probe::Station(ProbeBand::Zero), diagnostic(1, Some(associated.data)), Some(hminfo::Error::Band)),
-        (Probe::Station(ProbeBand::One), diagnostic(1, Some(associated.data)), Some(hminfo::Error::Band)),
     ];
+    // Preserve the complete captured response, including the undeclared
+    // tail. Only the test session's wire sequence is substituted.
+    for (band, raw) in [
+        (
+            ProbeBand::Zero,
+            include_bytes!("fixtures/hminfo-stock-idle-20261210/station-0.bin"),
+        ),
+        (
+            ProbeBand::One,
+            include_bytes!("fixtures/hminfo-stock-idle-20261210/station-1.bin"),
+        ),
+        (
+            ProbeBand::Two,
+            include_bytes!("fixtures/hminfo-stock-idle-20261210/station-2.bin"),
+        ),
+        (
+            ProbeBand::Zero,
+            include_bytes!("fixtures/hminfo-stock-associated-20261210/mlo-before/station-0.bin"),
+        ),
+        (
+            ProbeBand::Two,
+            include_bytes!("fixtures/hminfo-stock-associated-20261210/mlo-before/station-2.bin"),
+        ),
+    ] {
+        let mut frame = packet(1, 2);
+        frame.data = raw[4..].to_vec();
+        frame.data[37] = 1;
+        for requested in [ProbeBand::Zero, ProbeBand::One, ProbeBand::Two] {
+            cases.push((
+                Probe::Station(requested),
+                frame.clone(),
+                (requested != band).then_some(hminfo::Error::Band),
+            ));
+        }
+    }
     for (probe, frame, expected) in cases {
         let mut link = Mock::default();
 
