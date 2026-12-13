@@ -218,7 +218,7 @@ fn phase(name: &str, rows: &[&Pair], out: &mut impl Write) -> io::Result<()> {
         .count();
     writeln!(
         out,
-        "phase\t{name}\t{}\t{}\t{}\t{}\t{}.{:01}\t{}\t{}\t{}\t{}\t{}\t{:?}\t{unresolved}",
+        "phase\t{name}\t{}\t{}\t{}\t{}\t{}.{:01}\t{}\t{}\t{}\t{}\t{}\t{generations:?}\t{unresolved}",
         rows.len(),
         first.before,
         last.after,
@@ -230,7 +230,6 @@ fn phase(name: &str, rows: &[&Pair], out: &mut impl Write) -> io::Result<()> {
         rows.iter().filter(|row| row.rates_equal).count(),
         rows.iter().filter(|row| row.metrics_equal).count(),
         rows.iter().filter(|row| row.equal()).count(),
-        generations
     )
 }
 
