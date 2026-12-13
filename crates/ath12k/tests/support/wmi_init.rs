@@ -32,7 +32,7 @@ pub fn record(tag: Tag, words: &[u32]) -> Result<Vec<u8>, String> {
 }
 
 /// Concatenate encoded TLVs after the WMI event header.
-#[must_use]
+#[must_use = "the encoded event must be passed to the test transport"]
 pub fn event(id: MessageId, records: &[Vec<u8>]) -> Vec<u8> {
     let mut out = wmi::Header { id, upper: 0 }.to_wire().to_vec();
     for record in records {
