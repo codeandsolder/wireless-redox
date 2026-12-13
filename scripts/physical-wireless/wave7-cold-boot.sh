@@ -354,6 +354,7 @@ development_pins() (
         coldboot) module=wireless_ath12k_coldboot_native; expected=$'cold_boot=1\npowered_diagnostic=0\npowered_idle_trial=0' ;;
         powered-reo) module=wireless_ath12k_powered_diagnostic; expected=$'cold_boot=1\npowered_diagnostic=1\npowered_idle_trial=0' ;;
         powered-idle) module=wireless_ath12k_powered_diagnostic; expected=$'cold_boot=1\npowered_diagnostic=1\npowered_idle_trial=1' ;;
+        powered-pas) module=wireless_ath12k_powered_diagnostic; expected=$'cold_boot=1\npowered_diagnostic=1\npowered_idle_trial=1\npowered_pas_trial=1' ;;
         *) die 'unknown development profile' ;;
     esac
     [[ $(cat "$admission/module-config.txt") == "$expected" ]] || die 'actual development configuration differs'
@@ -383,7 +384,7 @@ development_module_seal() (
     cd "$1" || return 1
     case "$(cat module-profile.txt)" in
         coldboot) sha256sum wireless_ath12k_coldboot_native.ko module.note ;;
-        powered-reo|powered-idle) sha256sum wireless_ath12k_powered_diagnostic.ko module.note ;;
+        powered-reo|powered-idle|powered-pas) sha256sum wireless_ath12k_powered_diagnostic.ko module.note ;;
         *) return 1 ;;
     esac
 )
@@ -548,6 +549,10 @@ development_result() {
     case "$profile:$module" in
         coldboot:wireless_ath12k_coldboot_native) terminal=COLD_BOOT_DEVELOPMENT_START_PASS ;;
         powered-reo:wireless_ath12k_powered_diagnostic|powered-idle:wireless_ath12k_powered_diagnostic) terminal=POWERED_DIAGNOSTIC_COMPLETED ;;
+        powered-pas:wireless_ath12k_powered_diagnostic)
+            terminal=POWERED_PAS_DIAGNOSTIC_COMPLETED
+            [[ $(field "$out/start.stdout" pas_remoteprocs_offline) == 3 ]] || die 'original root and both children not offline'
+            ;;
         *) die 'wrong development profile or module' ;;
     esac
     [[ $(field "$out/start.stdout" development_profile) == "$profile" &&
@@ -2301,6 +2306,38 @@ FIXTURE
     bash "$remote" coldboot-powered-state-test "$tmp/powered-log"
     printf 'Wave7 powered diagnostic failed: fixture\n' >>"$tmp/powered-log"
     reject bash "$remote" coldboot-powered-state-test "$tmp/powered-log"
+    # PAS completion is not the ordinary powered-idle marker. Exercise
+    # both the complete qualification and offline receipt joins.
+    local pas_admission="$tmp/pas-development" pas_receipt="$tmp/pas-start"
+    cp -a "$admission" "$pas_admission"
+    printf 'powered-pas\n' >"$pas_admission/module-profile.txt"
+    reject development_pins "$tmp/pins" "$pas_admission"
+    printf 'powered_pas_trial=1\n' >>"$pas_admission/module-config.txt"
+    development_pins "$tmp/pins" "$pas_admission" >"$tmp/pas-pins"
+    cp -a "$tmp/dev-start" "$pas_receipt"
+    cp "$tmp/pas-pins" "$pas_receipt/development-pins.txt"
+    sed 's/^development_profile=powered-idle$/development_profile=powered-pas/' "$tmp/dev-output" >"$pas_receipt/start.stdout"
+    reject development_result "$pas_receipt" "$stock_boot"
+    sed -e 's/^development_profile=powered-idle$/development_profile=powered-pas/' \
+        -e 's/^POWERED_DIAGNOSTIC_COMPLETED$/POWERED_PAS_DIAGNOSTIC_COMPLETED/' "$tmp/dev-output" >"$pas_receipt/start.stdout"
+    reject development_result "$pas_receipt" "$stock_boot"
+    sed -i '/^POWERED_PAS_DIAGNOSTIC_COMPLETED$/i pas_remoteprocs_offline=3' "$pas_receipt/start.stdout"
+    [[ $(development_result "$pas_receipt" "$stock_boot") == "$fixture_boot" ]] || die 'exact PAS result rejected'
+    local pas_sys="$tmp/pas-sys" member name
+    member=0
+    for name in d100000.remoteproc remoteproc-pd1 remoteproc-pd2; do
+        mkdir -p "$pas_sys/class/remoteproc/remoteproc$member"
+        printf '%s\n' "$name" >"$pas_sys/class/remoteproc/remoteproc$member/name"
+        printf 'offline\n' >"$pas_sys/class/remoteproc/remoteproc$member/state"
+        member=$((member+1))
+    done
+    bash "$remote" coldboot-pas-offline-test "$pas_sys" | rg -Fx pas_remoteprocs_offline=3
+    printf 'running\n' >"$pas_sys/class/remoteproc/remoteproc2/state"
+    reject bash "$remote" coldboot-pas-offline-test "$pas_sys"
+    printf 'offline\n' >"$pas_sys/class/remoteproc/remoteproc2/state"
+    printf 'remoteproc-pd1\n' >"$pas_sys/class/remoteproc/remoteproc2/name"
+    reject bash "$remote" coldboot-pas-offline-test "$pas_sys"
+    printf 'WAVE7 RETAINED PAS PROFILE FIXTURE PASS\n'
     local native_module=wireless_ath12k_coldboot_native
     local native_admission="$tmp/native-development" native_hash native_note original_note
     cp -a "$admission" "$native_admission"

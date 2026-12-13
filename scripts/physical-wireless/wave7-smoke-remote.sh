@@ -981,6 +981,26 @@ coldboot_powered_state() {
     return 2
 }
 
+# Require the three exact physical processors, not just an empty or
+# partially stopped inventory. This is a firmware-state observation.
+coldboot_pas_offline() {
+    local root="$1" r name seen=0 bit
+    for r in "$root"/class/remoteproc/remoteproc*; do
+        [ -d "$r" ] || return 1
+        name=$(cat "$r/name") || return 1
+        case "$name" in
+            d100000.remoteproc) bit=1 ;;
+            remoteproc-pd1) bit=2 ;;
+            remoteproc-pd2) bit=4 ;;
+            *) return 1 ;;
+        esac
+        [ "$((seen & bit))" = 0 ] && [ "$(cat "$r/state")" = offline ] || return 1
+        seen=$((seen | bit))
+    done
+    [ "$seen" = 7 ] || return 1
+    printf 'pas_remoteprocs_offline=3\n'
+}
+
 coldboot_dev_insert() {
     local path="$1" module="$2" attempt="$3" hash="$4" remaining state records
     case "$module" in
@@ -1023,7 +1043,7 @@ coldboot_development_start() (
     local attempt=/tmp/wave7-coldboot-attempt directory=/tmp/wave7-development path
     case "$profile" in
         coldboot) module=wireless_ath12k_coldboot_native ;;
-        powered-reo|powered-idle) module=wireless_ath12k_powered_diagnostic ;;
+        powered-reo|powered-idle|powered-pas) module=wireless_ath12k_powered_diagnostic ;;
         *) die 'unknown development profile' ;;
     esac
     for value in "$hash" "$note"; do
@@ -1055,7 +1075,12 @@ coldboot_development_start() (
     printf 'development_loaded_note=%s\n' "$note"
     [ "$rc" = 0 ] || die 'development start failed; cold power required before next attempt'
     printf 'development_boot=%s\n' "$expected"
-    if [ "$module" = wireless_ath12k_powered_diagnostic ]; then
+    if [ "$profile" = powered-pas ]; then
+        dmesg | grep -F 'Wave7 retained PAS trial completed; both children and root offline, DMA epoch retained' >/dev/null ||
+            die 'original retained PAS completion missing'
+        coldboot_pas_offline /sys || die 'original remoteproc group not offline'
+        printf 'POWERED_PAS_DIAGNOSTIC_COMPLETED\n'
+    elif [ "$module" = wireless_ath12k_powered_diagnostic ]; then
         printf 'POWERED_DIAGNOSTIC_COMPLETED\n'
     else
         iw phy
@@ -1590,6 +1615,10 @@ case "${1:-}" in
     coldboot-loaded-artifact-test)
         shift
         coldboot_loaded_artifact "$@"
+        ;;
+    coldboot-pas-offline-test)
+        [ "$#" -eq 2 ] || die 'coldboot-pas-offline-test SYS_ROOT'
+        coldboot_pas_offline "$2"
         ;;
     coldboot-powered-state-test)
         [ "$#" -eq 2 ] || die 'coldboot-powered-state-test LOG'
