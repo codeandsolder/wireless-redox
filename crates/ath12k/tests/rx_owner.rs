@@ -277,7 +277,7 @@ fn partner_completion_transfers_page_once_and_requires_cpu_sync() -> Result<(), 
 #[path = "support/quiescence.rs"]
 mod quiescence;
 
-#[path = "support/umac_recovery.rs"]
+#[path = "support/umac_recovery_runner.rs"]
 mod recovery_fixture;
 
 use wireless_ath12k::{

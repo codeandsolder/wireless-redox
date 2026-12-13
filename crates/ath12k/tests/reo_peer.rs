@@ -164,6 +164,12 @@ fn check_closed_allocation(arena: &TestArena, allocation: AllocationId) -> Resul
     Ok(i)
 }
 
+fn failed_flush(status: Status) -> Result<Status, String> {
+    let mut raw = [0; 12];
+    raw[..4].copy_from_slice(&(u32::from(status.number().get()) | (2 << 26)).to_le_bytes());
+    check(Status::parse(Kind::FlushCache.status_tag(), &raw))
+}
+
 fn retire(arena: &mut TestArena, installed: usize) -> Result<(), String> {
     let backend = Backend::default();
     let source = Source::new(check(Geometry::new(4, 48))?, backend.clone());
@@ -196,9 +202,7 @@ fn retire(arena: &mut TestArena, installed: usize) -> Result<(), String> {
         // cache line to be invalidated again before its memory can be freed.
         let failure = !failed_once && status.kind() == Kind::FlushCache;
         let status = if failure {
-            let mut raw = [0; 12];
-            raw[..4].copy_from_slice(&(u32::from(status.number().get()) | (2 << 26)).to_le_bytes());
-            check(Status::parse(Kind::FlushCache.status_tag(), &raw))?
+            failed_flush(status)?
         } else {
             status
         };
@@ -582,102 +586,21 @@ fn missing_reference_cannot_authorize_retirement() -> Result<(), String> {
 
 use wireless_ath12k::{
     ce_hw::Chip,
-    htt::umac_recovery::{
-        Acknowledgement, Observation, Pair, PairOps, PairProgress, Setup, Stage, StagePermit, Start,
-    },
+    htt::umac_recovery::{Setup, Stage, StagePermit},
 };
-#[path = "support/umac_recovery.rs"]
+#[path = "support/umac_recovery_runner.rs"]
 mod recovery_fixture;
-
-struct Ops<F> {
-    fw: recovery_fixture::Firmware,
-    clock: Rc<Cell<u64>>,
-    operation: F,
-}
-impl<F> PairOps for Ops<F>
-where
-    F: FnMut(&StagePermit) -> Result<bool, String>,
-{
-    type Error = String;
-
-    fn now_ns(&mut self) -> Result<u64, Self::Error> {
-        Ok(self.clock.get())
-    }
-    fn observe(&mut self, setup: Setup) -> Result<Option<Observation>, Self::Error> {
-        check(self.fw.observe(setup))
-    }
-    fn consume_initiation(&mut self, observation: Observation) -> Result<(), Self::Error> {
-        check(self.fw.consume_initiation(observation))
-    }
-    fn publish_start(&mut self, start: Start) -> Result<bool, Self::Error> {
-        check(self.fw.publish_start(start))
-    }
-    fn host_stage(&mut self, permit: &StagePermit) -> Result<bool, Self::Error> {
-        (self.operation)(permit)
-    }
-    fn acknowledge(&mut self, acknowledgement: Acknowledgement) -> Result<(), Self::Error> {
-        check(self.fw.acknowledge(acknowledgement))
-    }
-}
 
 fn run_recoveries(
     clock: &Rc<Cell<u64>>,
     rounds: usize,
     operation: impl FnMut(&StagePermit) -> Result<bool, String>,
 ) -> Result<(), String> {
-    let a = check(Setup::new(
-        BOOT,
-        check(DmaRegion::new(0x1234_8000, 12))?,
-        Chip::Ipq5332,
-    ))?;
-    let b = check(Setup::new(
-        BootIdentity {
-            device: NonZeroU64::new(2).ok_or("device")?,
-            ..BOOT
-        },
-        check(DmaRegion::new(0x1234_9000, 12))?,
-        Chip::Qcn6432,
-    ))?;
-    let mut pair = check(Pair::new(
-        a,
-        b,
-        NonZeroU64::new(100_000_000).ok_or("timeout")?,
-    ))?;
-    let mut ops = Ops {
-        fw: recovery_fixture::Firmware::new([a, b]),
-        clock: clock.clone(),
-        operation,
+    let partner = BootIdentity {
+        device: NonZeroU64::new(2).ok_or("device")?,
+        ..BOOT
     };
-    for _ in 0..rounds {
-        ops.fw.request(0, 8);
-        assert_eq!(check(pair.advance(&mut ops))?, PairProgress::Started);
-        for stage in [
-            Stage::PreReset,
-            Stage::PostResetStart,
-            Stage::PostResetComplete,
-        ] {
-            for index in 0..2 {
-                ops.fw.words[index][8..12].fill(0);
-                ops.fw.request(index, stage as u32);
-            }
-            assert_eq!(
-                check(pair.advance(&mut ops))?,
-                PairProgress::StageReady(stage)
-            );
-            assert_eq!(
-                check(pair.advance(&mut ops))?,
-                PairProgress::Acknowledged(stage)
-            );
-        }
-        for words in &mut ops.fw.words {
-            words[8..12].fill(0);
-        }
-        assert!(matches!(
-            check(pair.advance(&mut ops))?,
-            PairProgress::Recovered(_)
-        ));
-    }
-    Ok(())
+    recovery_fixture::run_recoveries([BOOT, partner], clock, rounds, operation)
 }
 
 fn ba_agreement() -> Result<wireless_mac80211::rx_ba::Agreement, String> {

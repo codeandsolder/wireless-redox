@@ -213,6 +213,52 @@ impl Member {
         })
     }
 
+    /// Reconcile an actual retained command against the original Core
+    /// peer inventory, outside completion-ring locks. Missing ownership
+    /// is an error, never a successful retirement.
+    pub(crate) fn reo_recovery_abort(
+        &self,
+        permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+        receipt: &reo::RecoveryAbort<reo::Ticket>,
+    ) -> Result {
+        if permit.setup().boot() != self.boot() || !self.open() {
+            return Err(ENODEV);
+        }
+        self.sink
+            .with_retained_owner(|device| device.reo_recovery_abort(permit, receipt))
+            .map_err(|error| Error::from_errno(error.linux()))?
+            .ok_or(ENODEV)?
+    }
+
+    /// Restore a bounded portion of the original Core peer inventory.
+    /// Use the same HIF -> Core lock order as the ordinary TX pump.
+    ///
+    /// # Safety
+    /// Both original members' powered mappings, physical exclusion,
+    /// upper command admission and REO reconciliation remain held.
+    /// Caller holds the original runtime borrow and must not hold Core.
+    #[inline(never)]
+    pub(crate) unsafe fn restore_reo_for_recovery(
+        &self,
+        runtime: &hif_start::Runtime<'_, Protocol>,
+        permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+    ) -> Result<bool> {
+        if permit.setup().boot() != self.boot()
+            || runtime.controller.boot() != self.boot()
+            || !self.open()
+        {
+            return Err(ENODEV);
+        }
+        self.sink
+            .with_retained_owner(|device| {
+                // SAFETY: paired physical/upper exclusion is retained
+                // by the original host stage; HIF and Core are locked.
+                unsafe { device.restore_reo_for_recovery(runtime, permit) }
+            })
+            .map_err(|error| Error::from_errno(error.linux()))?
+            .ok_or(ENODEV)?
+    }
+
     pub(crate) const fn boot(&self) -> BootIdentity {
         self.physical.boot()
     }
@@ -371,6 +417,25 @@ impl Member {
 /// is installed; an unexpected owner is never treated as successful.
 #[derive(Clone)]
 pub(crate) struct Protocol(pub(crate) Arc<Member>);
+
+impl hif_start::umac_pair::RecoveryProtocol for Protocol {
+    fn reconcile_reo(
+        &self,
+        permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+        receipt: &reo::RecoveryAbort<reo::Ticket>,
+    ) -> Result {
+        self.0.reo_recovery_abort(permit, receipt)
+    }
+
+    unsafe fn restore_peers(
+        &self,
+        runtime: &hif_start::Runtime<'_, Self>,
+        permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+    ) -> Result<bool> {
+        // SAFETY: inherited paired recovery and original runtime contract.
+        unsafe { self.0.restore_reo_for_recovery(runtime, permit) }
+    }
+}
 
 impl htc::Protocol for Protocol {
     type Metadata = data::DataCharge;

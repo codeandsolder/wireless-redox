@@ -1729,7 +1729,7 @@ fn verify_admission(
     Ok(())
 }
 
-#[path = "support/umac_recovery.rs"]
+#[path = "support/umac_recovery_runner.rs"]
 mod recovery_fixture;
 
 fn recovery_stage(

@@ -30,6 +30,9 @@ use crate::{
 
 pub mod local_port;
 pub mod peer_route;
+mod recovery;
+pub use recovery::RecoveryBackend;
+use recovery::RecoveryEpoch;
 pub mod wlan_control;
 
 use peer_route::{ClosingPorts, RoutePort};
@@ -907,6 +910,10 @@ pub enum Phase {
     /// Ring registration and pointer validation succeeded; fill buffers
     /// may be published, but packet producers are not started.
     Registered,
+    /// Original rings rebased for a paired recovery; only fresh refill is admitted.
+    Recovering,
+    /// Both engines restarted, awaiting the original paired final acknowledgement.
+    RecoveryStarted,
     /// Both engines registered and started.
     Running,
     /// Admission closed; completion/drain work may remain.
@@ -1343,6 +1350,7 @@ pub struct Owner<B, T, S: Storage<TxBuffer<T>>, P: PortStorage> {
     group: Inventory,
     rx_uncertain: bool,
     initial: Option<(u32, u32)>,
+    recovery: Option<RecoveryEpoch>,
     phase: Phase,
 }
 
@@ -1391,6 +1399,7 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
             group,
             rx_uncertain: false,
             initial: None,
+            recovery: None,
             phase: Phase::Private,
         })
     }
@@ -1793,7 +1802,11 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
     /// Wrong phase or stop failure.
     pub fn stop(&mut self, context: &mut B::Context<'_>) -> Result<(), OperationError<B::Error>> {
         match self.phase {
-            Phase::Registered | Phase::Running | Phase::Faulted => {
+            Phase::Registered
+            | Phase::Recovering
+            | Phase::RecoveryStarted
+            | Phase::Running
+            | Phase::Faulted => {
                 self.phase = Phase::Stopping;
                 let ports = ClosingPorts::new(self.ports.as_ref().map_or(&[], AsRef::as_ref));
                 let result = self
@@ -1963,7 +1976,10 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
     }
 
     fn refill_capacity(&mut self, requested: usize) -> Result<usize, OperationError<B::Error>> {
-        if !matches!(self.phase, Phase::Registered | Phase::Running) {
+        if !matches!(
+            self.phase,
+            Phase::Registered | Phase::Recovering | Phase::Running
+        ) {
             return Err(Error::Phase.into());
         }
         let ring_capacity = usize::try_from(self.rings.rxfill.geometry.entries() - 1)

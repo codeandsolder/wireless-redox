@@ -27,6 +27,7 @@ enum Step {
     Disable(usize),
     Detached(usize),
     Exclude(usize, u64),
+    VerifyExcluded,
     Published(usize),
     Reconcile(usize, u64),
     Local(usize),
@@ -48,6 +49,8 @@ struct Host {
     delay: Option<(Step, u64)>,
     drained: bool,
     ready: [u64; 2],
+    held: [bool; 2],
+    lose_after: Option<(Step, usize)>,
 }
 
 impl Host {
@@ -61,6 +64,11 @@ impl Host {
 
     fn perform(&mut self, step: Step) -> Result<(), &'static str> {
         self.steps.push(step);
+        if let Some((after, member)) = self.lose_after
+            && after == step
+        {
+            self.held[member] = false;
+        }
         if self.fail == Some(step) {
             return Err("uncertain physical operation");
         }
@@ -112,7 +120,21 @@ impl Operations for Host {
     }
     fn exclude(&mut self, permit: &StagePermit, ready: u64) -> Result<Progress<()>, Self::Error> {
         assert!(self.now >= ready);
-        self.progress(Step::Exclude(self.index(permit)?, ready), ())
+        let index = self.index(permit)?;
+        let progress = self.progress(Step::Exclude(index, ready), ())?;
+        if progress == Progress::Complete(()) {
+            self.held[index] = true;
+        }
+        Ok(progress)
+    }
+    fn verify_excluded(&mut self, permit: &StagePermit, ready: u64) -> Result<(), Self::Error> {
+        self.index(permit)?;
+        assert!(self.now >= ready);
+        self.perform(Step::VerifyExcluded)?;
+        if self.held != [true; 2] {
+            return Err("physical exclusion lost");
+        }
+        Ok(())
     }
     fn retire_published(&mut self, permit: &StagePermit) -> Result<Progress<()>, Self::Error> {
         self.progress(Step::Published(self.index(permit)?), ())
@@ -222,6 +244,8 @@ fn fixture() -> Result<(Pair, Fixture), String> {
                 delay: None,
                 drained: true,
                 ready: [20, 40],
+                held: [false; 2],
+                lose_after: None,
             },
             sequence: Sequence::default(),
             wake: None,
@@ -526,5 +550,92 @@ fn unavailable_retained_pair_configuration_never_reopens_a_service_or_acks() -> 
     assert!(f.advance(&mut pair).is_err());
     assert_eq!(f.host.steps, before);
     assert!(f.sequence.recovered().is_err());
+    Ok(())
+}
+
+#[test]
+fn loss_of_either_original_exclusion_prevents_retiring_more_owners() -> Result<(), String> {
+    for lost in [0, 1] {
+        let (mut pair, mut f) = fixture()?;
+        f.fw.request(0, 8);
+        assert_eq!(f.advance(&mut pair)?, PairProgress::Started);
+        f.request(&mut pair, Stage::PreReset)?;
+        f.acknowledge_stage(&mut pair, Stage::PreReset)?;
+        f.request(&mut pair, Stage::PostResetStart)?;
+        f.fw.now_ns = 40;
+
+        // Both initial exclusions were observed. One is lost during
+        // the first actual transfer, before the next member may retire.
+        f.host.lose_after = Some((Step::Published(1), lost));
+        let mut failure = None;
+        for _ in 0..16 {
+            match f.advance(&mut pair) {
+                Err(error) => {
+                    failure = Some(error);
+                    break;
+                }
+                Ok(PairProgress::Pending) => {}
+                Ok(other) => return Err(format!("unexpected {other:?}")),
+            }
+        }
+        assert!(failure.is_some_and(|error| error.contains("physical exclusion lost")));
+        assert_eq!(f.host.count(Step::Published(1)), 1);
+        assert_eq!(f.host.count(Step::Published(0)), 0);
+        assert!(
+            !f.host
+                .steps
+                .iter()
+                .any(|s| matches!(s, Step::Reconcile(..) | Step::Restore(..)))
+        );
+        assert!(
+            !f.fw
+                .events
+                .iter()
+                .any(|e| matches!(e, Event::Ack(_, Stage::PostResetStart)))
+        );
+        let before = f.host.steps.clone();
+        f.host.held = [true; 2];
+        assert!(f.advance(&mut pair).is_err());
+        assert_eq!(f.host.steps, before);
+    }
+    Ok(())
+}
+
+#[test]
+fn lost_exclusion_while_reconstruction_is_pending_is_not_reacquired() -> Result<(), String> {
+    let (mut pair, mut f) = fixture()?;
+    f.fw.request(0, 8);
+    assert_eq!(f.advance(&mut pair)?, PairProgress::Started);
+    f.request(&mut pair, Stage::PreReset)?;
+    f.acknowledge_stage(&mut pair, Stage::PreReset)?;
+    f.request(&mut pair, Stage::PostResetStart)?;
+    f.fw.now_ns = 40;
+    f.host.blocked = Some((Step::Restore(0, 40), None));
+    for _ in 0..16 {
+        f.assert_pending(&mut pair)?;
+        if f.host.count(Step::Restore(0, 40)) != 0 {
+            break;
+        }
+    }
+    assert_eq!(f.host.count(Step::Restore(0, 40)), 1);
+    f.host.held[1] = false;
+    f.host.blocked = None;
+    let error = f.advance(&mut pair).err().ok_or("lost fence accepted")?;
+    assert!(error.contains("physical exclusion lost"));
+    assert_eq!(f.host.count(Step::Restore(0, 40)), 1);
+    assert_eq!(f.host.count(Step::Exclude(0, 40)), 1);
+    assert_eq!(f.host.count(Step::Exclude(1, 40)), 1);
+    assert!(
+        !f.host
+            .steps
+            .iter()
+            .any(|s| matches!(s, Step::Repopulate(_) | Step::Reo(_) | Step::Peers(_)))
+    );
+    assert!(
+        !f.fw
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::Ack(_, Stage::PostResetStart)))
+    );
     Ok(())
 }

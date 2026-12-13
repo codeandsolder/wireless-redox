@@ -309,6 +309,41 @@ impl Device {
         Ok(())
     }
 
+    pub(super) fn reo_recovery_abort(
+        &mut self,
+        permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+        receipt: &wireless_ath12k::reo::RecoveryAbort<wireless_ath12k::reo::Ticket>,
+    ) -> Result {
+        if self.closed || permit.setup().boot() != self.member.boot() {
+            return Err(ENODEV);
+        }
+        self.data
+            .as_deref_mut()
+            .ok_or(ENODEV)?
+            .reo_recovery_abort(permit, receipt)
+    }
+
+    /// # Safety
+    /// The original paired physical exclusion and command admission
+    /// remain held. All original REO abort receipts have joined.
+    pub(super) unsafe fn restore_reo_for_recovery(
+        &mut self,
+        runtime: &hif_start::Runtime<'_, Protocol>,
+        permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+    ) -> Result<bool> {
+        if self.closed || permit.setup().boot() != self.member.boot() {
+            return Err(ENODEV);
+        }
+        // SAFETY: the caller holds the original physical and upper
+        // serialization requirements of the retained Data owner.
+        unsafe {
+            self.data
+                .as_deref_mut()
+                .ok_or(ENODEV)?
+                .restore_reo_for_recovery(runtime, permit)
+        }
+    }
+
     pub(super) fn close_data(&mut self) -> core::result::Result<(), super::ap_control::Failure> {
         if !self.closed {
             return Err(super::ap_control::Failure::Kernel(EBUSY));

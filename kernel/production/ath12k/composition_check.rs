@@ -435,3 +435,16 @@ static RECOVERY_PEER_RESTORE: unsafe fn(
 #[used]
 static RECOVERY_PEER_ABORT: fn(&mut RetainedPeer, &RecoveryPermit, &ReoAbort) -> Result =
     RetainedPeer::reo_recovery_abort;
+
+type NativeMember = super::wave7_protocol::Member;
+
+#[used]
+static RECOVERY_NATIVE_REO_ABORT: fn(&NativeMember, &RecoveryPermit, &ReoAbort) -> Result =
+    NativeMember::reo_recovery_abort;
+
+#[used]
+static RECOVERY_NATIVE_REO_RESTORE: unsafe fn(
+    &NativeMember,
+    &hif_start::Runtime<'_, Protocol>,
+    &RecoveryPermit,
+) -> Result<bool> = NativeMember::restore_reo_for_recovery;

@@ -21,13 +21,12 @@ use wireless_ath12k::{
     transport::BootIdentity,
 };
 
-#[path = "support/umac_recovery.rs"]
+#[path = "support/umac_recovery_runner.rs"]
 mod recovery_fixture;
 #[path = "support/routing.rs"]
 mod routing_fixture;
-#[allow(dead_code)]
 #[path = "support/wmi_init.rs"]
-mod wmi_fixture;
+pub mod wmi_fixture;
 
 type Failure = restore::Error<&'static str>;
 const A: BootIdentity = BootIdentity {
