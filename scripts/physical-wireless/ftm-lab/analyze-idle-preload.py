@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Verify idle upload against lifted coefficients and compare same-latch estimates."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import runpy
+import struct
+import subprocess as sp
+import tempfile
+
+SELECTOR = 0x830A5E64
+BUSY = 0x830A5E88
+RECEIPT = struct.Struct('<IIi5I3Q26I')
+TRACE = struct.Struct('<4I')
+CAPTURE = struct.Struct('<6Q')
+
+
+def verify_upload(path, coefficients):
+    fields = RECEIPT.unpack((path/'idle-preload.bin').read_bytes())
+    version, mode, result, batches, count, polls, guards, writes, start, end, longest, *words = fields
+    trace = list(TRACE.iter_unpack((path/'idle-preload-trace.bin').read_bytes()))
+    assert version == 1 and mode in (1, 2) and len(trace) == count
+    summary = dict(mode=mode, result=result, batches=batches, count=count, polls_left=polls,
+                   guards=guards, verified_writes=writes, duration_ns=end-start, max_batch_ns=longest,
+                   before=words[:13], after=words[13:])
+    if result != mode:
+        return summary
+    assert start < end and 0 < longest <= end-start
+    assert writes == 4032 and guards >= count and batches > 0
+    assert all(1 <= row[3] <= batches for row in trace)
+    assert all(a[3] <= b[3] for a, b in zip(trace, trace[1:]))
+    for w in (words[:13], words[13:]):
+        assert all(not x & 0x20000002 for x in w[:4])
+        assert not (w[4] | w[5]) & 0x1c000 and not (w[6] | w[7]) & 0xc
+        assert not w[8] & 1 and not w[9] & (1 << 17) and not w[10] & 3
+        assert w[12] & (1 << 27) and not w[12] & 0x1ff
+    assert words[:11] == words[13:24] and words[12] == words[25]
+    expected = list(struct.iter_unpack('<2H', coefficients.read_bytes()))
+    assert len(expected) == 1568
+    image = expected[:1344] if mode == 1 else expected[:1120] + expected[1344:]
+    pos = 0
+    busy_polls = 0
+    for value, index in image:
+        for phase in ('select', 'set', 'clear'):
+            address, previous, op, _ = trace[pos]
+            assert (address, op) == (SELECTOR, 0)
+            address, command, op, batch = trace[pos+1]
+            assert (address, op) == (SELECTOR, 1)
+            if phase == 'select':
+                assert command == (((value << 17) | (index << 5) | 0x14 | (previous & 1)) & 0xffffffff)
+            else:
+                assert command == ((previous | 1) if phase == 'set' else (previous & ~1))
+            assert trace[pos+2] == (SELECTOR, command & ~16, 0, batch)
+            pos += 3
+            if phase != 'select':
+                while True:
+                    address, status, op, _ = trace[pos]
+                    assert (address, op) == (BUSY, 0)
+                    pos += 1
+                    busy_polls += 1
+                    if not status & 0x1ff:
+                        break
+    assert pos == count and polls == 30_000-busy_polls
+    summary['oracle_coefficients'] = len(image)
+    summary['busy_polls'] = busy_polls
+    return summary
+
+
+def compare(path, handoff, temp, upload):
+    # Reuse the independent raw-search replay, changing only the expected
+    # first-repeat coefficient count for the already validated idle upload.
+    source = handoff/'fine-correction/replay-native-trace.py'
+    old = 'expected_coefficients=0 if repeat_mode in (2,3,5,7) and not first_repeat else 1344'
+    script = source.read_text()
+    assert script.count(old) == 1
+    replay = temp/'replay.py'
+    replay.write_text(script.replace(old, 'expected_coefficients=0 if first_repeat else 1344'))
+    (temp/'raw-search.S').symlink_to(handoff/'fine-correction/raw-search.S')
+    first, second = [json.loads(sp.check_output(['uv','run','--offline','--no-project','python',str(replay),str(path),*opts]))
+                     for opts in (['--first-repeat'], [])]
+    a, b = [(path/(prefix+'capture.bin')).read_bytes() for prefix in ('repeat-first-', 'native-')]
+    device, serial, start, end, frame, report = CAPTURE.unpack_from(a)
+    _, _, reload_start, reload_end, _, _ = CAPTURE.unpack_from(b)
+    assert upload['duration_ns'] > 0 and end <= reload_start <= reload_end
+    idle_end = RECEIPT.unpack((path/'idle-preload.bin').read_bytes())[9]
+    assert idle_end <= device <= min(frame, report) <= max(frame, report) <= start
+    events = list(struct.iter_unpack('<4Q', (path/'retire-events.bin').read_bytes()))
+    assert len(events) == 1
+    ed, es, write, verified = events[0]
+    assert (ed, es) == (device, serial) and reload_start <= write < verified
+    # Check exact RXD identity with the original capture reader.
+    reader = runpy.run_path(str(handoff/'fine-correction/qualify-native-burst.py'))['read_records']
+    raw_report = a[136:184]
+    dialog, followup, seq = struct.unpack_from('<BBH',a,184)
+    records = reader(path/'host-rxd.bin')
+    assert sum(stamp >= device and payload == raw_report and decoded is None for stamp,payload,decoded in records) == 1
+    peer = raw_report[12:14] + raw_report[16:20]
+    assert sum(stamp >= device and decoded is not None and payload[12] == raw_report[4]%255+1
+               and decoded[10:16] == peer and decoded[26:28] == bytes((dialog,followup))
+               and struct.unpack_from('<H',decoded,22)[0] == seq for stamp,payload,decoded in records) == 1
+    # Verify both timestamp calculations against lifted original firmware.
+    phy = struct.unpack_from('<8I', a, 48)
+    rows = struct.iter_unpack('<2Q124I',(path/'snapshots.bin').read_bytes())
+    row = next(w for _,_,*w in rows if w[112]>>28 == w[113]>>28 == 15
+               and tuple(w[54:62]) == tuple(w[115:123]) == phy)
+    gate = row[47]>>8 & 255
+    assert gate == 0 and not phy[3] & (1<<22)
+    bias = row[42]
+    raw = bytearray(raw_report); raw[0] = gate
+    exe = temp/'timestamp-oracle'
+    sp.run(['clang','--target=riscv32-linux-gnu','-march=rv32imac','-nostdlib','-static','-fuse-ld=lld',
+            '-Wl,--section-start=.fwdata=0x02200000',str(handoff/'timestamp-correction-oracle.S'),'-o',str(exe)],cwd=handoff,check=True)
+    for result in (first,second):
+        oracle_input = bytes(raw[:40])+struct.pack('<11I',0,phy[7]>>24&15,0,0,phy[2]>>8&32767,
+                        result['estimate']&65535,phy[4],phy[5]&2047,0,0,bias)
+        output = sp.check_output(['qemu-riscv32',str(exe)],input=oracle_input)
+        assert struct.unpack_from('<2Q',output) == (result['first'],result['second'])
+    keys = ('estimate','first','second','residual','pass_records')
+    return dict(preload=first,reload=second,identical={k:first[k]==second[k] for k in keys},
+                retirement=dict(device=device,serial=serial,write_ns=write,verified_ns=verified))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('capture',type=Path)
+    parser.add_argument('handoff',type=Path)
+    parser.add_argument('coefficients',type=Path)
+    args = parser.parse_args()
+    path, handoff = args.capture.resolve(), args.handoff.resolve()
+    report = dict(capture=str(path), upload=verify_upload(path,args.coefficients))
+    if report['upload']['result'] == report['upload']['mode'] and (path/'repeat-first-capture.bin').exists():
+        with tempfile.TemporaryDirectory(prefix='idle-preload-replay-',dir=handoff) as tmp:
+            report['same_latch'] = compare(path,handoff,Path(tmp),report['upload'])
+    report['sha256'] = {p.name:hashlib.sha256(p.read_bytes()).hexdigest()
+                        for p in sorted(path.glob('*.bin'))}
+    print(json.dumps(report,indent=2))
+
+
+if __name__ == '__main__':
+    main()
