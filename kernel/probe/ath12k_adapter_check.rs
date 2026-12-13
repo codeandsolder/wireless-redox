@@ -732,6 +732,17 @@ mod startup_codegen {
         ) -> core::result::Result<(), super::tx_skb::Owner<()>> {
             Ok(())
         }
+        fn tx_pause(
+            &self,
+            _: &wireless_ath12k::htt::umac_recovery::StagePermit,
+            _: &kernel::sync::Arc<dyn super::wlfw_group::Kick>,
+        ) -> Result<bool> {
+            // The compile-only witness has no external process producer.
+            Ok(true)
+        }
+        fn tx_resume(&self, _: wireless_ath12k::htt::umac_recovery::Completed) -> Result {
+            Ok(())
+        }
         fn tx_recovery_joined(
             &self,
             _: &wireless_ath12k::htt::umac_recovery::StagePermit,

@@ -465,6 +465,16 @@ pub(crate) trait Sink<T>: Send + Sync + 'static {
         owner: T,
         scope: wireless_ath12k::tx_aggregate::Abort<'_>,
     ) -> core::result::Result<(), T>;
+    /// Join the original process producer's private reservations before
+    /// either physical member may reset. Called outside HIF and ring locks.
+    fn tx_pause(
+        &self,
+        permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+        wake: &Arc<dyn super::wlfw_group::Kick>,
+    ) -> Result<bool>;
+    /// Reopen the original producer only after both final firmware ACKs
+    /// and the original group runtime gate has committed readmission.
+    fn tx_resume(&self, completed: wireless_ath12k::htt::umac_recovery::Completed) -> Result;
     /// Join the original deferred TX terminal receipts after both native
     /// cookie inventories transfer. Preserve queued CPU packets.
     fn tx_recovery_joined(
@@ -1173,6 +1183,45 @@ impl ProducerPause {
             return Err(EINVAL);
         }
         Ok(radios[index])
+    }
+
+    /// Join the selected member's original private producer while its
+    /// physical admission is paused. Outstanding leases are expected;
+    /// requiring drained() here would deadlock the staged owner.
+    pub(crate) fn join_upper<T: Send + 'static, S: Sink<T>>(
+        &self,
+        radios: [&Radio<T, S>; 2],
+        permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+        wake: &Arc<dyn super::wlfw_group::Kick>,
+    ) -> Result<bool> {
+        use wireless_ath12k::htt::umac_recovery::Stage;
+        if !self.matches(radios) || permit.stage() != Stage::PreReset {
+            return Err(EINVAL);
+        }
+        let index = radios
+            .iter()
+            .position(|radio| radio.boot == permit.setup().boot())
+            .ok_or(EINVAL)?;
+        if radios[1 - index].boot != permit.peer().boot() {
+            return Err(EINVAL);
+        }
+        radios[index].sink.tx_pause(permit, wake)
+    }
+
+    /// The original paired owner has validated the completed serial and
+    /// committed group admission. Resume both exact retained producers.
+    pub(crate) fn resume_upper<T: Send + 'static, S: Sink<T>>(
+        &self,
+        radios: [&Radio<T, S>; 2],
+        completed: wireless_ath12k::htt::umac_recovery::Completed,
+    ) -> Result {
+        if !self.matches(radios) {
+            return Err(EINVAL);
+        }
+        for radio in radios {
+            radio.sink.tx_resume(completed)?;
+        }
+        Ok(())
     }
 
     /// Disable every original host-managed UMAC ring and WBM idle list.

@@ -237,7 +237,7 @@ impl<'a> BeaconTemplate<'a> {
             }
             found = true;
             let mut seen = 0u8;
-            for record in payload[8..].chunks_exact(4) {
+            for record in payload[8..].as_chunks::<4>().0 {
                 let aci = (record[0] >> 5) & 3;
                 let bit = 1 << aci;
                 if seen & bit != 0 {

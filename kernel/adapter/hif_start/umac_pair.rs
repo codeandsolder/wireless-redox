@@ -569,6 +569,14 @@ impl<P: htc::Protocol> Operations for HostBackend<'_, '_, P> {
     }
 
     fn pre_reset(&mut self, permit: &StagePermit) -> Result<HostProgress<()>> {
+        let pause = self.physical.pause.as_ref().ok_or(EINVAL)?;
+        let radios = pause.check(self.members, permit, Stage::PreReset)?;
+        if !pause
+            .pause
+            .join_upper([&radios[0], &radios[1]], permit, self.members.wake)?
+        {
+            return Ok(HostProgress::AwaitEvent);
+        }
         self.host.pre_reset(permit, self.members)
     }
 
@@ -1068,6 +1076,11 @@ impl<P: htc::Protocol> Owner<P> {
                     ops.state.recovered(completed)?;
                     ops.host.recovered(completed, &ops.members)?;
                     ops.members.gate.complete().map_err(|_| Failure::State)?;
+                    let pause = ops.state.physical.pause.as_ref().ok_or(EINVAL)?;
+                    let radios = ops.members.radios()?;
+                    pause
+                        .pause
+                        .resume_upper([&radios[0], &radios[1]], completed)?;
                     ops.state.physical = PhysicalState::default();
                 }
                 let deadline = pair.deadline_ns();

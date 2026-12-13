@@ -492,6 +492,18 @@ impl datapath::Sink<Packet> for Protocol {
         Inbox::aborted(&self.0.terminal, owner, scope)
     }
 
+    fn tx_pause(
+        &self,
+        permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+        wake: &Arc<dyn super::wlfw_group::Kick>,
+    ) -> Result<bool> {
+        self.0.pause_producer(permit, wake)
+    }
+
+    fn tx_resume(&self, completed: wireless_ath12k::htt::umac_recovery::Completed) -> Result {
+        self.0.resume_producer(completed)
+    }
+
     fn tx_recovery_joined(
         &self,
         permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
