@@ -128,6 +128,9 @@ impl Execute for Work {
 /// is derived from the exact boot profile, not a synthetic radio.
 pub(crate) struct Device {
     profile: Published,
+    // Same boot-local ingress authority as the HIF. Read-only discovery
+    // must not acquire the HIF mutex while the common Core is locked.
+    controller: htc::Controller<Protocol>,
     member: Arc<Member>,
     id: Option<WiphyId>,
     data: Option<KBox<data::Data>>,
@@ -136,6 +139,16 @@ pub(crate) struct Device {
 }
 
 impl Device {
+    fn rf_authority(
+        &self,
+    ) -> DResult<Option<&super::wireless_core::Rf<super::regulatory_control::NativePolicy>>> {
+        self.data
+            .as_deref()
+            .map(data::Data::rf_authority)
+            .transpose()
+            .map(Option::flatten)
+    }
+
     fn interfaces(&self) -> DResult<&interfaces::Interfaces> {
         self.interfaces.as_deref().ok_or(dispatch::Error::NO_DEVICE)
     }
@@ -626,7 +639,8 @@ impl Frontend<Published, RequestBuffer> for Device {
         if self.closed || !self.member.open() {
             return Err(dispatch::Error::NO_DEVICE);
         }
-        self.profile.with_closed_report(consume)
+        self.profile
+            .with_report(self.rf_authority()?, &self.controller, consume)
     }
     fn interface_report(
         &self,
@@ -647,7 +661,12 @@ impl Frontend<Published, RequestBuffer> for Device {
         Err(dispatch::Error::UNSUPPORTED)
     }
     fn private_regulatory_domain(&self) -> DResult<PrivateRegulatory<'_>> {
-        Ok(PrivateRegulatory::SelfManagedUnavailable)
+        if self.closed || !self.member.open() {
+            return Err(dispatch::Error::NO_DEVICE);
+        }
+        let id = self.id.ok_or(dispatch::Error::NO_DEVICE)?;
+        self.profile
+            .private_regulatory(self.rf_authority()?, &self.controller, id)
     }
     fn close(&mut self, registry: &mut Registry<'_, Published>, _: WiphyId) {
         self.closed = true;
@@ -734,6 +753,7 @@ impl RuntimeUpper for Upper {
         }
         Ok(Device {
             profile: profile.clone(),
+            controller,
             member: self.member.clone(),
             id: None,
             data: None,
@@ -1108,6 +1128,17 @@ mod ap_composition {
         &Registry<'_, Published>,
         InterfaceId,
     ) -> Outcome<ap::Progress> = data::Data::provision_bss::<Protocol, Published>;
+
+    #[used]
+    static START_AP: fn(
+        &mut data::Data,
+        &Runtime<'_>,
+        &mut Registry<'_, Published>,
+        &super::super::regulatory_control::Owner,
+        dispatch::Socket,
+        &dispatch::ap::Start<'_>,
+        wireless_cfg80211::regulatory::Phy,
+    ) -> Outcome<()> = data::Data::start_ap::<Protocol, Published>;
 
     #[used]
     static ATTACH_GROUP: fn(&mut data::Data, InterfaceId) -> Outcome<()> = data::Data::attach_group;

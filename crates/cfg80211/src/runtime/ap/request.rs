@@ -28,7 +28,7 @@ impl Kind {
         }
     }
 
-    fn from_checked(command: &dispatch::Command<'_>) -> Result<(Self, Target, LinkTarget)> {
+    const fn from_checked(command: &dispatch::Command<'_>) -> Result<(Self, Target, LinkTarget)> {
         Ok(match command.operation {
             Operation::StartAp(start) => (Self::Start, start.target, start.link),
             Operation::SetBeacon(target, link, _) => (Self::Update, target, link),
@@ -42,9 +42,9 @@ impl Kind {
 #[derive(Clone, Copy, Debug)]
 pub enum Command<'a> {
     /// Start AP using the original beacon/security/channel request.
-    Start(ap::Start<'a>),
+    Start(&'a ap::Start<'a>),
     /// Update the original AP's template.
-    Update(ap::Beacon<'a>),
+    Update(&'a ap::Beacon<'a>),
     /// Stop the original AP.
     Stop,
 }
@@ -128,10 +128,16 @@ impl<B: AsRef<[u8]>> Request<B> {
 
     /// Reborrow the same original command after acceptance, even while the
     /// native AP owner is now busy. Does not repeat phase admission.
+    /// Decoded fields remain scoped to the callback, avoiding a large
+    /// returned union or a second owned command allocation.
     ///
     /// # Errors
     /// The original immutable storage or current qualified limits disagree.
-    pub fn view(&self, decode: &mut Decode<'_>) -> Result<Command<'_>> {
+    pub fn with_command<R>(
+        &self,
+        decode: &mut Decode<'_>,
+        consume: impl FnOnce(Command<'_>) -> Result<R>,
+    ) -> Result<R> {
         let header = RequestHeader::parse(
             self.buffer.as_ref(),
             self.transport.flags,
@@ -141,16 +147,16 @@ impl<B: AsRef<[u8]>> Request<B> {
             return Err(Error::STALE);
         }
         let request = header.validate(decode.index)?;
-        Ok(match self.kind {
-            Kind::Start => Command::Start(ap::start_fields(
+        match self.kind {
+            Kind::Start => consume(Command::Start(&ap::start_fields(
                 &request,
                 self.target,
                 self.link,
                 decode.limits,
-            )?),
-            Kind::Update => Command::Update(ap::update_fields(&request)),
-            Kind::Stop => Command::Stop,
-        })
+            )?)),
+            Kind::Update => consume(Command::Update(&ap::update_fields(&request))),
+            Kind::Stop => consume(Command::Stop),
+        }
     }
 
     /// Original registered interface and activation.

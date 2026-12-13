@@ -9,7 +9,12 @@ use wireless_ath12k::{
     monitor_control::Tuning,
     radio_profile::{self, BandProfile, BootBands},
     regulatory::{self, CountryState, HostRevision, Program},
-    regulatory_policy::{Environment, Policy, SixGhz, native::Candidate as NativeScan},
+    regulatory_policy::{
+        Environment, Policy, SixGhz,
+        native::{
+            Candidate as NativeScan, Evidence as NativeEvidence, Projection as NativeProjection,
+        },
+    },
     transport::{self, ControlTicket, RetirementError},
     wmi_regulatory::{
         self, ChannelList, Country, MAX_SCAN_BYTES, Modulation, PowerClass as FirmwarePowerClass,
@@ -114,9 +119,9 @@ impl HostChannels {
                     .chunk_by(|a, b| a.channel() == b.channel())
                 {
                     if eligible(group[0].channel())
-                        && let Some(row) = NativeScan::project(group, event)
+                        && let Some(projection) = NativeScan::project(group, event)
                     {
-                        output.push(row, GFP_ATOMIC)?;
+                        output.push(projection.row(), GFP_ATOMIC)?;
                     }
                 }
             }
@@ -253,7 +258,7 @@ impl Input {
         country: Option<Country>,
         policy: Policy,
         expires_ms: u64,
-        mut power: impl FnMut(Channel, Modulation) -> Option<rf::PowerEvidence>,
+        mut power: impl FnMut(Channel, Modulation) -> Option<NativeEvidence>,
     ) -> Result<Self> {
         let mut qualified = KVVec::with_capacity(host.channels.len(), GFP_KERNEL)?;
         for &channel in host.channels {
@@ -377,6 +382,7 @@ pub(crate) struct NativePolicy {
     domain: FirmwareDomain,
     policy: RfPolicy,
     selection: Policy,
+    waveforms: KVVec<NativeProjection>,
 }
 
 impl rf::PolicyProvider for NativePolicy {
@@ -414,6 +420,36 @@ impl NativePolicy {
             Some(policy) if policy.current(controller) => Ok(Some(policy)),
             _ => Ok(None),
         }
+    }
+
+    /// Prepare a request from the original programmed 20 MHz waveform
+    /// evidence. The common RF owner must still resolve and reserve it.
+    /// A scan-list row alone, wider geometry, or EHT (not represented by
+    /// the scan-list modulation) cannot supply board power evidence.
+    pub(crate) fn ap_request<P: htc::Protocol>(
+        &self,
+        controller: &htc::Controller<P>,
+        channel: rf::ChannelDef,
+        phy: rf::Phy,
+        now: u64,
+    ) -> dispatch::Result<rf::Request> {
+        let expires_ms = rf::PolicyProvider::policy(self).expires_ms;
+        if now >= expires_ms || !self.current(controller) {
+            return Err(dispatch::Error::STALE);
+        }
+        let evidence = self
+            .waveforms
+            .iter()
+            .copied()
+            .find(|proof| proof.row().channel == channel.primary())
+            .ok_or(dispatch::Error::PERMISSION)?;
+        let request = evidence
+            .ap_request(channel, phy, expires_ms)
+            .ok_or(dispatch::Error::PERMISSION)?;
+        if !self.current(controller) {
+            return Err(dispatch::Error::STALE);
+        }
+        Ok(request)
     }
 
     /// Derive the channel row from the exact policy and program retained
@@ -866,6 +902,38 @@ impl Owner {
             && runtime.controller.regulatory_current(domain.identity))
     }
 
+    #[inline(never)]
+    fn capture_waveforms<P: htc::Protocol>(
+        runtime: &Runtime<'_, P>,
+        program: &Program<Channels>,
+        candidates: &[NativeScan],
+        channels: &[ScanChannel],
+    ) -> Result<Option<KVVec<NativeProjection>>> {
+        // Reconstruct waveform evidence only from the same immutable host
+        // candidates and actual acknowledged firmware rules. The programmed
+        // row sequence, including the conservative wire values, must match.
+        let mut waveforms = KVVec::with_capacity(channels.len(), GFP_KERNEL)?;
+        let captured = runtime
+            .controller
+            .programmed_rules(program, |rules| -> Result<_> {
+                let Some(rules) = rules else { return Ok(false) };
+                let mut groups = candidates.chunk_by(|a, b| a.channel() == b.channel());
+                for expected in channels {
+                    let group = groups
+                        .find(|group| group[0].channel() == expected.channel)
+                        .ok_or(EINVAL)?;
+                    let projection = NativeScan::project(group, rules.event).ok_or(EINVAL)?;
+                    if projection.row() != *expected {
+                        return Err(EINVAL);
+                    }
+                    waveforms.push(projection, GFP_ATOMIC)?;
+                }
+                Ok(true)
+            })
+            .map_err(|_| EIO)??;
+        Ok(captured.then_some(waveforms))
+    }
+
     /// Materialize the exact current native RF policy from the original
     /// immutable host inputs and completed firmware list. The frontend
     /// installs this policy in its single shared RF authority, and can
@@ -878,10 +946,19 @@ impl Owner {
         let Some((_, input)) = &self.input else {
             return Ok(None);
         };
-        let HostChannels::Native { host, .. } = &input.channels else {
+        let HostChannels::Native {
+            host, candidates, ..
+        } = &input.channels
+        else {
             return Err(EINVAL);
         };
         let Some(domain) = self.firmware_domain(runtime)? else {
+            return Ok(None);
+        };
+        let program = self.program.as_ref().ok_or(EINVAL)?;
+        let Some(waveforms) =
+            Self::capture_waveforms(runtime, program, candidates, domain.channels())?
+        else {
             return Ok(None);
         };
         let host = host.view();
@@ -924,6 +1001,7 @@ impl Owner {
             domain,
             policy,
             selection: input.policy,
+            waveforms,
         }))
     }
 

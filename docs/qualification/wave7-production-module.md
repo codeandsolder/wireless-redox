@@ -255,6 +255,16 @@ radio, publication ticket and rule revision). Owner::native_policy
 materializes the original selected firmware rules, the same private
 domain report, retained independent sources and programmed channel list
 into NativePolicy. Install this in wireless_core::Rf<NativePolicy>.
+The retained native projection separately records scan-only versus all-TX
+waveform evidence. Its AP power bound covers every admitted waveform
+(maximum antenna/EIRP gain and minimum spectral spreading), and the
+projection is reconstructed against the acknowledged program with exact
+row equality. Only qualified 20 MHz geometry and the matching PHY and
+role can form an AP request. No board power is inferred from scan rows.
+The BSS start preparation reserves through the original RF owner and
+keeps any unreleased private grant in the BSS until fenced retirement.
+This preparation is not AP publication: actual board all-TX evidence,
+live command execution and management/RX integration remain required.
 The frontend checks NativePolicy::current_policy against the actual
 controller and revalidates the original publication identity at RF
 publication. A regulatory event must invalidate admission synchronously,

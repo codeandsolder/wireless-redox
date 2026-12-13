@@ -244,16 +244,6 @@ impl Published {
             .with(current.then_some(rows.as_slice()), consume)
     }
 
-    /// Hardware discovery before the original RF authority has been
-    /// installed. Every frequency remains closed; no power grant follows
-    /// from a successful firmware capability query.
-    pub(crate) fn with_closed_report<R>(
-        &self,
-        consume: impl FnOnce(WiphyReport<'_>) -> dispatch::Result<R>,
-    ) -> dispatch::Result<R> {
-        self.0.report.with(None, consume)
-    }
-
     /// Private self-managed domain from the same authority as GET_WIPHY.
     pub(crate) fn private_regulatory<'a, P: htc::Protocol>(
         &self,
@@ -302,7 +292,7 @@ impl Published {
         power: impl FnMut(
             wireless_ieee80211::channel::Channel,
             wireless_ath12k::wmi_regulatory::Modulation,
-        ) -> Option<wireless_cfg80211::regulatory::PowerEvidence>,
+        ) -> Option<wireless_ath12k::regulatory_policy::native::Evidence>,
     ) -> Result<super::regulatory_control::Input> {
         use wireless_ath12k::regulatory_policy::Environment;
         use wireless_cfg80211::regulatory as rf;

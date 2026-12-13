@@ -140,6 +140,10 @@ pub(crate) struct Owner {
 }
 
 impl Owner {
+    // Keep the transaction owner allocation in its own bounded call
+    // frame. Initialize the large retained owner directly on the heap,
+    // rather than copying a full stack temporary into its allocation.
+    #[inline(never)]
     pub(crate) fn new<C, T>(
         binding: Binding,
         provision: super::data_vdev::Binding,
@@ -160,8 +164,9 @@ impl Owner {
         }
         let transaction =
             Transaction::new(provision.target(), link, ticket).map_err(Failure::State)?;
-        KBox::new(
-            Self {
+        KBox::new_uninit(GFP_KERNEL)
+            .map_err(|error| Failure::Kernel(error.into()))?
+            .write_init(try_init!(Self {
                 binding,
                 start,
                 physical: provision.physical(),
@@ -172,10 +177,7 @@ impl Owner {
                 unmapped: None,
                 profile: None,
                 deadline: None,
-            },
-            GFP_KERNEL,
-        )
-        .map_err(|error| Failure::Kernel(error.into()))
+            } ? Failure))
     }
 
     fn check_boot<P: htc::Protocol>(
