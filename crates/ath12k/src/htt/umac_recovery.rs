@@ -479,7 +479,7 @@ pub trait PairOps {
     /// Revalidate the completed paired host stage immediately before the
     /// first ACK, including after a deferred mailbox observation. This
     /// must never replay a completed operation. In particular,
-    /// PostResetStart requires fresh readback of both original held
+    /// `PostResetStart` requires fresh readback of both original held
     /// physical producer exclusions while both requests remain pending.
     ///
     /// # Errors

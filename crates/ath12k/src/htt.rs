@@ -7,6 +7,9 @@
 //! Ring setup describes already-owned DMA storage; encoding an address does
 //! not establish its validity or transfer its ownership to the firmware.
 
+pub mod umac_host;
+pub mod umac_recovery;
+
 use core::num::NonZeroU16;
 pub mod umac_host;
 pub mod umac_recovery;
