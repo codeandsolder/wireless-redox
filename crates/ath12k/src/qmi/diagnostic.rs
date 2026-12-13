@@ -64,6 +64,7 @@ fn encode_read(
 }
 
 /// Fixed WBE 1.4-01734 firmware-side instruction/state observations.
+///
 /// Unlike register diagnostics, type 0x40 uses the DSP virtual address.
 /// This allowlist is not a general-purpose memory reader or DMA fence.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
