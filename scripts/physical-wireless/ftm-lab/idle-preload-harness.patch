@@ -1,0 +1,60 @@
+--- a/test-leased-native-engine.sh
++++ b/test-leased-native-engine.sh
+@@ -16,13 +16,9 @@
+ event=${11:?event flag}
+ [[ "$event" == 0 || "$event" == 1 ]]
+ limit=${12:-1}
+-[[ "$limit" =~ ^[0-9]+$ && "$shadow" == 0 && "$event" == 1 ]]
+-(( limit >= 1 && limit <= frames ))
+-if (( limit == 1 )); then
+- [[ "$repeat" == 0 && "$frames" == 1 ]]
+-else
+- [[ "$repeat" == 7 ]]
+-fi
++preload=${13:?preload image 1 or 2}
++[[ "$preload" =~ ^[12]$ && "$limit" == 1 && "$shadow" == 0 && "$event" == 0 &&
++   "$repeat" == 1 && "$frames" == 1 && "$units" == 32 && "$profile" == 0 ]]
+
+ [[ "$repeat" =~ ^[0-7]$ ]]
+ [[ "$mask" =~ ^(0|0x[0-9a-f]+)$ && "$value" =~ ^(0|0x[0-9a-f]+)$ ]]
+@@ -111,7 +107,7 @@
+ iw dev wlan0 ftm get_stats | tee "$out/responder-before.txt"
+ remote=$(wyse 'mktemp -d /home/jan/analysis/mt7925-ftm-active-XXXXXX')
+ [[ $remote =~ ^/home/jan/analysis/mt7925-ftm-active-[A-Za-z0-9]+$ ]]
+-module=/home/jan/build/wireless-redox/quality/wr-feature-20261213-c8e4/stock-route-profile/ftm_active_fast.ko
++module=/home/jan/build/wireless-redox/quality/wr-ftm-preinit-20261213-7c31/stock-idle-preload/ftm_active_fast.ko
+ runuser -u jan -- ssh -o BatchMode=yes acer "ssh wyse-eth 'cat > $remote/ftm_active_fast.ko'" <"$module"
+ expected=$(sha256sum "$module" | cut -d' ' -f1)
+ [[ "$expected" == "$(cat "$PWD/qualified-module.sha256")" ]]
+@@ -125,7 +121,7 @@
+ wyse 'set -o pipefail; zstd -dc /usr/lib/firmware/mediatek/mt7925/WIFI_RAM_CODE_MT7925_1_1.bin.zst | sha256sum; zstd -dc /usr/lib/firmware/mediatek/mt7925/WIFI_MT7925_PATCH_MCU_1_1_hdr.bin.zst | sha256sum' >"$out/firmware-sha256.txt"
+ [[ $(cat "$out/firmware-sha256.txt") == $'23ff53b4bb639b30481e2e06bb1688569ad1ba971b897936db539882abfbd120  -\n8eb46014d2a6b4124472eee7476d995008a6f40b1daffef87eb42f30d98699e1  -' ]]
+
+-runuser -u jan -- ssh -o BatchMode=yes acer "ssh wyse-eth 'cat > $remote/ftm-rxd.bpf.o'" </home/jan/analysis/mt7925-ftm-20261207/timing-handoff/rxd-clock-bridge-20261210/ax200-phc/native-route-bus-20261213/tmr-classified.bpf.o
++runuser -u jan -- ssh -o BatchMode=yes acer "ssh wyse-eth 'cat > $remote/ftm-rxd.bpf.o'" </home/jan/analysis/mt7925-ftm-20261207/timing-handoff/rxd-clock-bridge-20261210/ax200-phc/native-idle-preload-20261213/tmr-classified.bpf.o
+ if [[ "$mode" == monitor ]]; then
+ wyse "test ! -e /sys/class/net/ftmhost && sudo -n iw phy $phy interface add ftmhost type monitor"
+ hostmon=1
+@@ -151,12 +147,21 @@
+ done
+ [[ -e "$out/peer-gp2/ready" ]]
+ set +e
+-wyse "sudo -n insmod $remote/ftm_active_fast.ko frame_count=$frames min_delta=$delta route_mask=$mask route_value=$value native_measure=1 native_batch_units=$units native_profiling=$profile native_selector_shadow=$shadow native_repeat=$repeat lean_admission=1 native_event_admission=$event native_route_owner=1 native_route_limit=$limit" 2>&1 | tee "$out/insmod.txt"
++wyse "sudo -n insmod $remote/ftm_active_fast.ko frame_count=$frames min_delta=$delta route_mask=$mask route_value=$value native_measure=1 native_batch_units=$units native_profiling=$profile native_selector_shadow=$shadow native_repeat=$repeat lean_admission=1 native_event_admission=$event native_route_owner=0 native_idle_preload=$preload native_route_limit=$limit" 2>&1 | tee "$out/insmod.txt"
+ rc=${PIPESTATUS[0]}
+ set -e
+ echo "insmod result: $rc"
+ [[ $rc == 0 ]]
+ if [[ $rc == 0 ]]; then
++ printf "%s\n" "$preload" >"$out/preload-mode.txt"
++ wyse 'sudo -n cat /sys/kernel/debug/ftm_active_fast/idle-preload' >"$out/idle-preload.bin"
++ wyse 'sudo -n cat /sys/kernel/debug/ftm_active_fast/idle-preload-trace' >"$out/idle-preload-trace.bin"
++ wyse 'sudo -n dmesg | tail -60' >"$out/preload-dmesg.txt"
++ if wyse 'sudo -n test -f /sys/kernel/debug/ftm_active_fast/repeat-first-result'; then
++   for f in result capture trace; do
++     wyse "sudo -n cat /sys/kernel/debug/ftm_active_fast/repeat-first-$f" >"$out/repeat-first-$f.bin"
++   done
++ fi
+  wyse 'sudo -n cat /sys/kernel/debug/ftm_active_fast/bytes' >"$out/snapshots.bin"
+  wyse 'sudo -n cat /sys/kernel/debug/ftm_active_fast/baseline' >"$out/baseline.bin"
+  wyse 'sudo -n cat /sys/kernel/debug/ftm_active_fast/response' >"$out/response.bin"
