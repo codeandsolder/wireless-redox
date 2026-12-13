@@ -799,3 +799,60 @@ fn station_response_is_qualified_against_the_original_band_request() -> Result<(
     }
     Ok(())
 }
+
+#[test]
+fn throughput_probe_checks_the_original_formatter_calculation() -> Result<(), Error> {
+    use wireless_mt7925::{hminfo::Probe, mcu::Sequence};
+    let original = include_bytes!("fixtures/hminfo-stock-idle-20261210/throughput.bin");
+    let sequence = Sequence::new(3).ok_or(Error::Sequence)?;
+    assert!(
+        Probe::Throughput
+            .decode_response(&original[4..], sequence)
+            .is_ok()
+    );
+
+    // Explicit synthetic response data, not a purported measured traffic rate.
+    // The second row demonstrates RV32 wrapping before unsigned division;
+    // a signed interpretation or a widened multiplication gives a different result.
+    let valid = concat!(
+        "2gAirTimeRatio=33, 2gRxPhyRate=101, 2gTput=33\n",
+        "5gAirTimeRatio=100, 5gRxPhyRate=-1, 5gTput=42949671\n",
+        "6gAirTimeRatio=0, 6gRxPhyRate=5000, 6gTput=0\n",
+    );
+    for (text, expected) in [
+        (valid.to_owned(), Ok(())),
+        (valid.replace("2gTput=33", "2gTput=34"), Err(Error::Derived)),
+        (
+            valid.replace("5gTput=42949671", "5gTput=-1"),
+            Err(Error::Derived),
+        ),
+        (
+            valid.replace("6gAirTimeRatio=0", "6gAirTimeRatio=256"),
+            Err(Error::Derived),
+        ),
+        (
+            valid.replace("6gAirTimeRatio=0", "6gAirTimeRatio=-1"),
+            Err(Error::Derived),
+        ),
+    ] {
+        let mut packet = original[4..].to_vec();
+        let start = packet.len() - hminfo::DATA_CAPACITY;
+        let length = u16::try_from(text.len()).map_err(|_| Error::Extent)?;
+        packet[start - 4..start - 2].copy_from_slice(&length.to_le_bytes());
+        packet[start..].fill(0);
+        packet[start..start + text.len()].copy_from_slice(text.as_bytes());
+        // The unqualified syntax-only decoder preserves the original fields.
+        assert!(
+            hminfo::captured_response(&packet, sequence)?
+                .snapshot(Selector::Throughput)
+                .is_ok()
+        );
+        assert_eq!(
+            Probe::Throughput
+                .decode_response(&packet, sequence)
+                .map(|_| ()),
+            expected
+        );
+    }
+    Ok(())
+}
