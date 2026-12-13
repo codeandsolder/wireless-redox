@@ -706,25 +706,30 @@ impl Runtime {
         Ok(())
     }
 
-    /// Retire the old dedicated packet cohort and reconstruct the same
-    /// node, keeping its pool allocation sequence and every VP identity.
-    /// The original shared RX owner and physical bilateral fence must
-    /// already have joined through the supplied recovery service.
+    /// Reconcile the original dedicated TX cohort in bounded passes and
+    /// reconstruct the same node. Each pass requires the original held
+    /// bilateral fence; clean partial progress returns false without
+    /// completing the firmware stage. The shared RX owner must already
+    /// have joined under the supplied recovery service.
     #[inline(never)]
     pub(in super::super::super) fn recover(
         &mut self,
         service: &mut Service<'_>,
         permit: &StagePermit,
-    ) -> Result {
+    ) -> Result<bool> {
         self.check_recovery(service, permit, Stage::PostResetStart)?;
-        if !service.routes.fenced()? {
-            return Err(EBUSY);
-        }
         let owner = self.owner.as_mut().ok_or(EINVAL)?;
-        owner.drain_tx(DrainMode::Restart, drop).map_err(|_| EIO)?;
-        owner.recover(service, permit).map_err(operation_error)?;
-        self.prefill = 0;
-        Ok(())
+        let joined = owner
+            .recover(service, permit, self.scratch.len(), |packet| {
+                drop(packet);
+                Ok(())
+            })
+            .map_err(operation_error)?;
+        service.recovery_scope(permit, Stage::PostResetStart)?;
+        if joined {
+            self.prefill = 0;
+        }
+        Ok(joined)
     }
 
     /// Prime bounded prefixes under the original joined pause rather

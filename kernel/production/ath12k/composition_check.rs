@@ -459,7 +459,7 @@ static PPE_RECOVERY_RECONSTRUCT: fn(
     &mut PpeRuntime,
     &mut PpeService<'_>,
     &RecoveryPermit,
-) -> Result = PpeRuntime::recover;
+) -> Result<bool> = PpeRuntime::recover;
 
 #[used]
 static PPE_RECOVERY_REFILL: fn(
