@@ -637,3 +637,57 @@ fn unstable_idle_is_bounded_and_stable_idle_releases_budget() -> Result<(), Stri
     assert!(!pair.needs_observation_retry());
     Ok(())
 }
+
+#[test]
+fn peer_stage_is_revalidated_after_each_host_operation() -> Result<(), String> {
+    for changed in 0..2 {
+        let (mut pair, mut fw) = pair()?;
+        fw.request(0, 8);
+        assert_eq!(advance(&mut pair, &mut fw)?, PairProgress::Started);
+        fw.request(0, 1);
+        fw.request(1, 1);
+        assert_eq!(
+            advance(&mut pair, &mut fw)?,
+            PairProgress::StageReady(Stage::PreReset)
+        );
+        fw.events.clear();
+        fw.request_after_host = Some((0, changed, 2));
+        assert_eq!(pair.advance(&mut fw), Err(PairFailure::Protocol));
+        assert_eq!(fw.events, [Event::Host(fw.members[0], Stage::PreReset)]);
+        assert_eq!(pair.advance(&mut fw), Err(PairFailure::Faulted));
+    }
+    Ok(())
+}
+
+#[test]
+fn unstable_between_members_defers_peer_without_repeating_completed_work() -> Result<(), String> {
+    let (mut pair, mut fw) = pair()?;
+    fw.request(0, 8);
+    assert_eq!(advance(&mut pair, &mut fw)?, PairProgress::Started);
+    fw.request(0, 1);
+    fw.request(1, 1);
+    assert_eq!(
+        advance(&mut pair, &mut fw)?,
+        PairProgress::StageReady(Stage::PreReset)
+    );
+    fw.events.clear();
+    fw.unstable_after_host[0] = true;
+    assert_eq!(advance(&mut pair, &mut fw)?, PairProgress::Pending);
+    assert_eq!(fw.events, [Event::Host(fw.members[0], Stage::PreReset)]);
+    assert!(pair.needs_observation_retry());
+    fw.unstable[0] = false;
+    assert_eq!(
+        advance(&mut pair, &mut fw)?,
+        PairProgress::Acknowledged(Stage::PreReset)
+    );
+    assert_eq!(
+        fw.events,
+        [
+            Event::Host(fw.members[0], Stage::PreReset),
+            Event::Host(fw.members[1], Stage::PreReset),
+            Event::Ack(fw.members[0], Stage::PreReset),
+            Event::Ack(fw.members[1], Stage::PreReset)
+        ]
+    );
+    Ok(())
+}
