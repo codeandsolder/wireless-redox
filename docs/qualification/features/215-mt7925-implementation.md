@@ -32,24 +32,40 @@ driver. No transmit permission, firmware write or adaptive policy is created.
 Six archived trials on Acer:
 `/home/jan/firmware/wave7/trials/20261120-secondary-ap-guard8/client-validation/0498-20261122-{094140,100700,104300,105930,111110,113200}/client-kernel-trace.txt`.
 
-Build a filtered replay file preserving original trace timestamps and order:
+Replay the complete original capture files; do not filter trace rows
+or create a synthetic receive ring. On Asus, using the existing Acer SSH
+alias and the managed Rust compiler wrapper:
 
 ```sh
+sccache-runtime --host-toolchain --leased-intermediates -- \
+  cargo build --locked -p wireless-mt7925 --example cnm_residency_replay
+set -o pipefail
+ssh acer 'set -e; root=/home/jan/firmware/wave7/trials/20261120-secondary-ap-guard8/client-validation
 for tag in 094140 100700 104300 105930 111110 113200; do
-  printf 'TRIAL %s\n' "$tag"
-  rg 'mt7925_lab_absence:|mt7925_lab_mcu_rx: eid=(14|41) |api_scan_completed:|mt7925_lab_scan_req:' \
-    "$ROOT/0498-20261122-$tag/client-kernel-trace.txt"
-done > "$TRACE"
-cargo run --locked --offline --target-dir "$WORKER_BUILD" -p wireless-mt7925 \
-  --example cnm_residency_replay -- "$TRACE"
+  printf "TRIAL %s\n" "$tag"
+  cat "$root/0498-20261122-$tag/client-kernel-trace.txt"
+done' | target/debug/examples/cnm_residency_replay
 ```
 
-Filtered file SHA-256:
-`1eca4dfa22ed4cbfb0ab7bab15c649b9ea9ab4b35bf0aa2c08bb49788873a5a8`.
+The parser checks each original boot/clock envelope, optional candidate
+module provenance and matching verification boot, all CPU entry and
+loss/read counters, total and per-CPU row counts, monotonic per-CPU
+timestamps, and successful trace cleanup. CNM raw header/handler pairs
+must retain the original task and CPU. Successful scan correlations
+require the original EID14 header, basic TLV, completion callback and
+both trailing TLVs in the original worker context, accounting for the
+full logged receive extent. A subsequent scan can start before the
+preceding completion's suffix is delivered. Conflicting duplicate fields
+are rejected. An unfinished request is not counted as a completed scan.
+
+Original file digests and qualification logs are retained on Asus under
+`/home/jan/build/wireless-redox/quality/qualification-20261205-genl/mt7925-cnm-replay-215-20261211`.
+
 This is a reconstruction of logged fields, not a byte-complete packet
 capture. Reserved bytes, source/destination selector, and actual link
 incarnations were not logged; placeholders are used only for offline
-decoder exercise. All 2,738 EID41 raw headers pair with decoded trace
+payload decoding through the same TLV decoder as live ingress. No event,
+ring, epoch, station or link authority is synthesized. All 2,738 EID41 raw headers pair with decoded trace
 records within 1 ms; 1,309 absent, 1,429 present. 169 successful scan
 completions pair uniquely to EID14; three aborted completions excluded.
 
@@ -64,10 +80,9 @@ MCU EID14 to raw CNM receipt 1037260/1039720/1044923;
 MCU EID14 to CNM handler 1037262/1039722/1044924;
 API completion to CNM handler 931460/936761/944429.
 The raw receipt anchor does not identify the internal scheduler trigger.
-Five focused tests passed, including all 256 flag values, TLV truncation
-and duplicate detection, raw byte preservation, BSS reuse/reopen/reset,
-clock wrap, ordering and optional flight-recorder mapping.
-Strict affected Clippy passed.
+Five CNM decoder/owner regressions and nine complete-trace replay
+regressions passed on the standalone checkpoint. The integrated
+receive-origin and associated-link qualification remain separate.
 
 ## Diagnostic boundary
 

@@ -746,13 +746,6 @@ pub enum Operation {
 }
 
 impl Operation {
-    pub(super) const fn class(self) -> PowerClass {
-        match self {
-            Self::Listen(class) | Self::Cac(class) | Self::Initiate(class) => class,
-            Self::Client(network) => network.evidence().class,
-        }
-    }
-
     pub(super) const fn transmitting(self) -> bool {
         matches!(self, Self::Initiate(_) | Self::Client(_))
     }
@@ -771,6 +764,57 @@ pub struct Request {
     pub power: Option<PowerEvidence>,
     /// Requested absolute expiry, milliseconds.
     pub expires_ms: u64,
+}
+
+/// Policy evaluation does not carry an ownership token. An actual request
+/// must prove its network grant before this projection; candidate selection
+/// supplies prospective evidence directly without creating a fictitious
+/// grant or consuming a serial.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum EvaluationOperation {
+    Listen(PowerClass),
+    Cac(PowerClass),
+    Initiate(PowerClass),
+    Client(NetworkEvidence),
+}
+
+impl EvaluationOperation {
+    const fn class(self) -> PowerClass {
+        match self {
+            Self::Listen(class) | Self::Cac(class) | Self::Initiate(class) => class,
+            Self::Client(evidence) => evidence.class,
+        }
+    }
+
+    const fn transmitting(self) -> bool {
+        matches!(self, Self::Initiate(_) | Self::Client(_))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Evaluation {
+    pub(super) channel: ChannelDef,
+    pub(super) operation: EvaluationOperation,
+    pub(super) phy: Phy,
+    pub(super) power: Option<PowerEvidence>,
+    pub(super) expires_ms: u64,
+}
+
+impl From<Request> for Evaluation {
+    fn from(request: Request) -> Self {
+        Self {
+            channel: request.channel,
+            operation: match request.operation {
+                Operation::Listen(class) => EvaluationOperation::Listen(class),
+                Operation::Cac(class) => EvaluationOperation::Cac(class),
+                Operation::Initiate(class) => EvaluationOperation::Initiate(class),
+                Operation::Client(network) => EvaluationOperation::Client(network.evidence()),
+            },
+            phy: request.phy,
+            power: request.power,
+            expires_ms: request.expires_ms,
+        }
+    }
 }
 
 /// Resolved constraints for the requested waveform.
@@ -803,7 +847,7 @@ impl Admission {
 
 fn rule_constraints(
     source: Source<'_>,
-    request: Request,
+    request: Evaluation,
     sub: Subchannel,
     result: &mut Admission,
 ) -> Result<(), Error> {
@@ -864,7 +908,7 @@ fn rule_constraints(
     Ok(())
 }
 
-fn operation_expiry(request: Request, policy: Policy<'_>) -> Result<u64, Error> {
+fn operation_expiry(request: Evaluation, policy: Policy<'_>) -> Result<u64, Error> {
     let class = request.operation.class();
     let band = request.channel.primary().band;
     if (band == Band::Ghz6) == (class == PowerClass::Legacy)
@@ -879,14 +923,14 @@ fn operation_expiry(request: Request, policy: Policy<'_>) -> Result<u64, Error> 
             && policy.environment != Environment::Indoor
             && matches!(
                 request.operation,
-                Operation::Initiate(_) | Operation::Cac(_)
+                EvaluationOperation::Initiate(_) | EvaluationOperation::Cac(_)
             ))
     {
         return Err(Error::Prohibited);
     }
     match request.operation {
-        Operation::Client(network) => {
-            let network_channel = network.evidence().channel;
+        EvaluationOperation::Client(network) => {
+            let network_channel = network.channel;
             // An AP's exact operating definition authorizes its compatible
             // primary-containing narrower emissions, not another primary
             // or wider/otherwise different tuning. Independently resolve
@@ -894,9 +938,9 @@ fn operation_expiry(request: Request, policy: Policy<'_>) -> Result<u64, Error> 
             if network_channel.compatible(request.channel) != Some(network_channel) {
                 return Err(Error::Evidence);
             }
-            Ok(network.evidence().expires_ms)
+            Ok(network.expires_ms)
         }
-        Operation::Initiate(PowerClass::Standard) => {
+        EvaluationOperation::Initiate(PowerClass::Standard) => {
             let afc = policy.afc.ok_or(Error::Evidence)?;
             Ok(afc.expires_ms)
         }
@@ -906,19 +950,19 @@ fn operation_expiry(request: Request, policy: Policy<'_>) -> Result<u64, Error> 
 
 fn check_restrictions(
     flags: Restrictions,
-    request: Request,
+    request: Evaluation,
     sub: Subchannel,
     env: Environment,
 ) -> Result<(), Error> {
     if !flags.width_allowed(request.channel, sub)
         || !flags.phy_allowed(request.phy)
-        || (!matches!(request.operation, Operation::Listen(_))
+        || (!matches!(request.operation, EvaluationOperation::Listen(_))
             && ((flags.intersects(Restrictions::INDOOR) && env != Environment::Indoor)
                 || (flags.intersects(Restrictions::NO_INDOOR) && env != Environment::Outdoor)))
         || (flags.intersects(Restrictions::NO_IR)
-            && matches!(request.operation, Operation::Initiate(_)))
+            && matches!(request.operation, EvaluationOperation::Initiate(_)))
         || (flags.intersects(Restrictions::NO_CLIENT)
-            && matches!(request.operation, Operation::Client(_)))
+            && matches!(request.operation, EvaluationOperation::Client(_)))
     {
         return Err(Error::Prohibited);
     }
@@ -941,7 +985,7 @@ impl RadioChannel {
         }
     }
 
-    const fn allows(self, request: Request) -> bool {
+    const fn allows(self, request: Evaluation) -> bool {
         let bw = request.channel.width().segment_khz();
         self.max_bw_khz >= bw
             && self.phy_width(request.phy) >= bw
@@ -962,7 +1006,7 @@ pub(super) struct Resolved {
 }
 
 impl Policy<'_> {
-    pub(super) fn resolve(self, request: Request, now: u64) -> Result<Resolved, Error> {
+    pub(super) fn resolve(self, request: Evaluation, now: u64) -> Result<Resolved, Error> {
         let expires_ms = self
             .expires_ms
             .min(request.expires_ms)
@@ -997,7 +1041,10 @@ impl Policy<'_> {
                 return Err(Error::Evidence);
             }
             merge_admission(&mut local, board);
-            if matches!(request.operation, Operation::Initiate(PowerClass::Standard)) {
+            if matches!(
+                request.operation,
+                EvaluationOperation::Initiate(PowerClass::Standard)
+            ) {
                 let afc = self.afc.ok_or(Error::Evidence)?;
                 let mut limits = Admission::default();
                 rule_constraints(Source::constraints(afc.rules), request, sub, &mut limits)?;
@@ -1012,7 +1059,7 @@ impl Policy<'_> {
                     || !entry.radar_regions.contains(self.dfs_region))
                     && matches!(
                         request.operation,
-                        Operation::Initiate(_) | Operation::Cac(_)
+                        EvaluationOperation::Initiate(_) | EvaluationOperation::Cac(_)
                     )
                 {
                     return Err(Error::Evidence);
@@ -1034,11 +1081,8 @@ impl Policy<'_> {
             }
             merge_admission(&mut resolved.admission, local);
         }
-        if let Operation::Client(network) = request.operation {
-            resolved.admission.limits = resolved
-                .admission
-                .limits
-                .intersection(network.evidence().limits);
+        if let EvaluationOperation::Client(network) = request.operation {
+            resolved.admission.limits = resolved.admission.limits.intersection(network.limits);
         }
         if request.operation.transmitting() {
             resolved.admission.conducted_mbm = Some(

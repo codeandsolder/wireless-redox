@@ -104,6 +104,8 @@ enum DevicePhase {
     Reserved,
     Projected,
     Live,
+    Quiescing(native::Pause),
+    Paused(native::Pause),
     PrivateClosing,
     Closing,
     Retired,
@@ -184,12 +186,54 @@ impl<P: ProfileSource, F, G> DeviceRegistration<P, F, G> {
 }
 
 impl<P: ProfileSource, F: Frontend<P, genl::RequestBuffer>, G> DeviceRegistration<P, F, G> {
+    /// Reversibly close the original published registration to new work.
+    /// No Port or hardware operations occur here. The physical caller must
+    /// join the independently scheduled producers before suspending DMA.
+    pub(crate) fn begin_pause(&mut self) -> dispatch::Result<()> {
+        if self.phase != DevicePhase::Live {
+            return Err(dispatch::Error::BUSY);
+        }
+        self.phase = DevicePhase::Quiescing(self.core.begin_pause(self.id)?);
+        Ok(())
+    }
+
+    /// Close the remaining live gate after original producers join.
+    pub(crate) fn finish_pause(&mut self) -> dispatch::Result<()> {
+        let DevicePhase::Quiescing(pause) = self.phase else {
+            return Err(dispatch::Error::BUSY);
+        };
+        self.core.finish_pause(pause)?;
+        self.phase = DevicePhase::Paused(pause);
+        Ok(())
+    }
+
+    /// Resume internal work, keeping new external operations excluded.
+    pub(crate) fn resume_internal(&mut self) -> dispatch::Result<()> {
+        let (DevicePhase::Quiescing(pause) | DevicePhase::Paused(pause)) = self.phase else {
+            return Err(dispatch::Error::BUSY);
+        };
+        self.core.resume_internal(pause)?;
+        self.phase = DevicePhase::Quiescing(pause);
+        Ok(())
+    }
+
+    /// Reopen only this registration's retained pause, after the physical
+    /// caller has completed resume (or a qualified suspend rollback).
+    pub(crate) fn unpause(&mut self) -> dispatch::Result<()> {
+        let DevicePhase::Quiescing(pause) = self.phase else {
+            return Err(dispatch::Error::BUSY);
+        };
+        self.core.unpause(pause)?;
+        self.phase = DevicePhase::Live;
+        Ok(())
+    }
+
     /// Close shared admission while retaining the actual frontend and
     /// physical projection. Private preparation stays hidden and cannot
     /// subsequently publish. The caller separately joins upper producers.
     pub(crate) fn close(&mut self) -> dispatch::Result<()> {
         match self.phase {
-            DevicePhase::Live => {
+            DevicePhase::Live | DevicePhase::Quiescing(_) | DevicePhase::Paused(_) => {
                 self.core.close(self.id)?;
                 self.phase = DevicePhase::Closing;
             }
@@ -382,6 +426,20 @@ impl<P: ProfileSource, F, G> Core<P, F, G> {
         router.with_live(&mut inventory.registry(), id, operation)
     }
 
+    /// Admit a new external administrative operation, not a joined
+    /// internal callback. Quiescing forbids new external admission.
+    pub(crate) fn admit<T>(
+        &self,
+        id: WiphyId,
+        operation: impl FnOnce(&mut F, &mut Registry<'_, P>) -> T,
+    ) -> dispatch::Result<T> {
+        let mut state = self.state.lock();
+        let State {
+            inventory, router, ..
+        } = &mut *state;
+        router.with_admission(&mut inventory.registry(), id, operation)
+    }
+
     /// Reject new packet ownership without consuming it on failed routing.
     pub(crate) fn live_owned<O, T>(
         &self,
@@ -512,6 +570,38 @@ impl<P: ProfileSource, F, G> Core<P, F, G> {
 }
 
 impl<P: ProfileSource, F: Frontend<P, genl::RequestBuffer>, G> Core<P, F, G> {
+    fn begin_pause(&self, id: WiphyId) -> dispatch::Result<native::Pause> {
+        let mut state = self.state.lock();
+        let State {
+            inventory, router, ..
+        } = &mut *state;
+        router.begin_pause(&inventory.registry(), id)
+    }
+
+    fn finish_pause(&self, pause: native::Pause) -> dispatch::Result<()> {
+        let mut state = self.state.lock();
+        let State {
+            inventory, router, ..
+        } = &mut *state;
+        router.finish_pause(&inventory.registry(), pause)
+    }
+
+    fn resume_internal(&self, pause: native::Pause) -> dispatch::Result<()> {
+        let mut state = self.state.lock();
+        let State {
+            inventory, router, ..
+        } = &mut *state;
+        router.resume_internal(&inventory.registry(), pause)
+    }
+
+    fn unpause(&self, pause: native::Pause) -> dispatch::Result<()> {
+        let mut state = self.state.lock();
+        let State {
+            inventory, router, ..
+        } = &mut *state;
+        router.unpause(&inventory.registry(), pause)
+    }
+
     pub(crate) fn close(&self, id: WiphyId) -> dispatch::Result<()> {
         let mut state = self.state.lock();
         let State {
@@ -642,6 +732,40 @@ where
     F: Frontend<P, genl::RequestBuffer> + Send + 'static,
     G: Control<P, genl::RequestBuffer, Work = F::Work, Completion = F::Completion> + Send + 'static,
 {
+    // Physical execution and completion may each hold substantial owned
+    // state. Do not retain their stack temporaries in the netlink decode
+    // and reservation frame.
+    #[inline(never)]
+    fn execute_reserved(
+        &self,
+        work: native::Work<F::Work>,
+        publisher: genl::Publisher,
+        output: &mut [u8],
+    ) -> dispatch::Result<Response>
+    where
+        F::Work: Execute<Completion = F::Completion>,
+    {
+        let mut result = Some(work.owner.execute(publisher));
+        let response = {
+            let mut state = self.core.state.lock();
+            let State {
+                inventory, router, ..
+            } = &mut *state;
+            let response = router.complete::<P, genl::RequestBuffer>(
+                &mut inventory.registry(),
+                work.ticket,
+                &mut result,
+                genl::standalone_encoding(output),
+            );
+            // Wake after the exact flight is released, with the
+            // same serialization used by join_commands.
+            self.core.commands_changed.notify_all();
+            response
+        };
+        drop(result);
+        response
+    }
+
     #[inline(never)]
     fn execute_rename(
         &self,
@@ -752,25 +876,7 @@ where
             DispatchResult::Rename(_) => return Err(dispatch::Error::PROTOCOL),
             DispatchResult::Respond(response) => response,
             DispatchResult::Execute(work) => {
-                let mut result = Some(work.owner.execute(request.publisher()));
-                let response = {
-                    let mut state = self.core.state.lock();
-                    let State {
-                        inventory, router, ..
-                    } = &mut *state;
-                    let response = router.complete::<P, genl::RequestBuffer>(
-                        &mut inventory.registry(),
-                        work.ticket,
-                        &mut result,
-                        genl::standalone_encoding(&mut output),
-                    );
-                    // Wake after the exact flight is released, with the
-                    // same serialization used by join_commands.
-                    self.core.commands_changed.notify_all();
-                    response
-                };
-                drop(result);
-                response?
+                self.execute_reserved(work, request.publisher(), &mut output)?
             }
         };
         match response {

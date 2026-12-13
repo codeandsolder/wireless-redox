@@ -674,6 +674,32 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
         self.open_wiphy(id).is_ok()
     }
 
+    /// Verify that the exact published registration has no unresolved
+    /// inventory transition. This is a logical admission check, not
+    /// evidence of physical producer drainage.
+    ///
+    /// # Errors
+    /// Stale, hidden, moving or changing registration.
+    pub fn check_wiphy_stable(&self, id: WiphyId) -> Result<(), Error> {
+        let wiphy = self.open_wiphy(id)?;
+        if wiphy.rename.is_some()
+            || wiphy.changing.is_some()
+            || self.interfaces.iter().flatten().any(|interface| {
+                interface.id.wiphy == id
+                    && (interface.phase != Phase::Live
+                        || interface.reconfiguring.is_some()
+                        || matches!(interface.activity, Activity::Starting | Activity::Stopping))
+            })
+            || self.links.iter().flatten().any(|link| {
+                link.id.interface.wiphy == id
+                    && (link.phase != Phase::Live || link.staged.is_some())
+            })
+        {
+            return Err(Error::Busy);
+        }
+        Ok(())
+    }
+
     /// Is this exact original wiphy still retained in closing state?
     #[must_use = "retain fenced registrations until all producers drain"]
     pub fn wiphy_closing(&self, id: WiphyId) -> bool {
@@ -1531,6 +1557,53 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
         }
         if i.activity != Activity::Down || i.children.iter().any(Option::is_some) {
             return Err(Error::Busy);
+        }
+        self.interfaces[n] = None;
+        Ok(())
+    }
+
+    /// Retire the original interface and all its retained link registrations
+    /// after the entire original wiphy has physically retired.
+    ///
+    /// The caller must have joined the actual device, Linux interface and
+    /// every external producer, including pending channel transactions.
+    /// This is terminal wiphy destruction, not a way to reuse a live link
+    /// or acknowledge ordinary administrative stop.
+    ///
+    /// # Errors
+    /// Foreign or not closing wiphy/interface, inconsistent child identity.
+    pub fn retire_interface_after_wiphy_fence(&mut self, id: InterfaceId) -> Result<(), Error> {
+        if self.wiphy(id.wiphy)?.phase != Phase::Closing {
+            return Err(Error::State);
+        }
+        let n = self.ii(id)?;
+        let interface = self.interface(id)?;
+        if interface.phase != Phase::Closing {
+            return Err(Error::State);
+        }
+        let children = interface.children;
+        // Preflight both sides of the original parent/child relation before
+        // releasing any slot. A stale child must not remove a replacement.
+        for slot in children.iter().flatten() {
+            if self
+                .links
+                .get(slot.index())
+                .and_then(Option::as_ref)
+                .is_none_or(|link| link.id.interface != id || link.id.slot != *slot)
+            {
+                return Err(Error::Stale);
+            }
+        }
+        if self
+            .links
+            .iter()
+            .flatten()
+            .any(|link| link.id.interface == id && !children.contains(&Some(link.id.slot)))
+        {
+            return Err(Error::Stale);
+        }
+        for slot in children.into_iter().flatten() {
+            self.links[slot.index()] = None;
         }
         self.interfaces[n] = None;
         Ok(())

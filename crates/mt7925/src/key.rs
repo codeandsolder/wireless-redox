@@ -167,6 +167,7 @@ pub struct Batch<'a> {
     epoch: Epoch,
     operation: Operation,
     phase: Phase,
+    initial: bool,
     inventory: &'a mut Inventory,
 }
 
@@ -186,7 +187,38 @@ impl<'a> Batch<'a> {
         bindings: &[Binding],
         inventory: &'a mut Inventory,
     ) -> Result<Self, Error> {
+        Self::build(registry, keys, operation, bindings, inventory, false)
+    }
+
+    /// Prepare a first-ever association key while retaining active WCIDs.
+    /// The caller exclusively owns the virgin key table and serializes
+    /// firmware programming with TX publication. No prior key epoch exists
+    /// to fence, and existing WCID/packet identities remain unchanged.
+    ///
+    /// # Errors
+    /// An earlier key was programmed or the active inventory is incomplete.
+    pub fn initial<K>(
+        registry: &Registry,
+        keys: &Keys<K>,
+        operation: Operation,
+        bindings: &[Binding],
+        inventory: &'a mut Inventory,
+    ) -> Result<Self, Error> {
+        Self::build(registry, keys, operation, bindings, inventory, true)
+    }
+
+    fn build<K>(
+        registry: &Registry,
+        keys: &Keys<K>,
+        operation: Operation,
+        bindings: &[Binding],
+        inventory: &'a mut Inventory,
+        initial: bool,
+    ) -> Result<Self, Error> {
         let (phase, _) = keys.programming(operation)?;
+        if initial && (phase != Phase::Installing || keys.has_programmed()) {
+            return Err(Error::Reinstall);
+        }
         if keys.live_count_after(operation)? > 1 {
             return Err(Error::MultipleKeys);
         }
@@ -199,6 +231,7 @@ impl<'a> Batch<'a> {
             epoch: registry.epoch(),
             operation,
             phase,
+            initial,
             inventory,
         };
         match (operation.identity().scope, keys.receive_only()) {
@@ -213,6 +246,14 @@ impl<'a> Batch<'a> {
         }
         batch.select_coverage(registry)?;
         Ok(batch)
+    }
+
+    fn admissible(&self, phase: station::Phase) -> bool {
+        if self.initial {
+            phase == station::Phase::Active
+        } else {
+            matches!(phase, station::Phase::Closing | station::Phase::Prepared)
+        }
     }
 
     fn select_coverage(&mut self, registry: &Registry) -> Result<(), Error> {
@@ -258,10 +299,7 @@ impl<'a> Batch<'a> {
             .filter(|r| matches!(r.kind, Kind::Peer { peer:p,.. } if p==peer))
         {
             let station = record.station;
-            if !matches!(
-                record.phase,
-                station::Phase::Closing | station::Phase::Prepared
-            ) {
+            if record.programming() || !self.admissible(record.phase) {
                 return Err(Error::Inventory);
             }
             let mut candidates = bindings.iter().filter(|binding| binding.station == station);
@@ -300,10 +338,7 @@ impl<'a> Batch<'a> {
     ) -> Result<(), Error> {
         binding.validate()?;
         let owner = registry.record(binding.station)?;
-        if !matches!(
-            owner.phase,
-            station::Phase::Closing | station::Phase::Prepared
-        ) || binding.address != binding.bssid
+        if owner.programming() || !self.admissible(owner.phase) || binding.address != binding.bssid
         {
             return Err(Error::Inventory);
         }
@@ -329,10 +364,9 @@ impl<'a> Batch<'a> {
                 if peer == interface.incarnation && link == interface.incarnation => {}
             _ => return Err(Error::Inventory),
         }
-        if !matches!(
-            registry.record(interface)?.phase,
-            station::Phase::Closing | station::Phase::Prepared
-        ) {
+        if registry.record(interface)?.programming()
+            || !self.admissible(registry.record(interface)?.phase)
+        {
             return Err(Error::Inventory);
         }
         self.affect(interface);
@@ -347,10 +381,7 @@ impl<'a> Batch<'a> {
             .records()
             .filter(|r| r.kind.parent() == Some(interface))
         {
-            if !matches!(
-                dependent.phase,
-                station::Phase::Closing | station::Phase::Prepared
-            ) {
+            if dependent.programming() || !self.admissible(dependent.phase) {
                 return Err(Error::Inventory);
             }
             self.affect(dependent.station);
@@ -392,7 +423,14 @@ impl<'a> Batch<'a> {
         bindings: &[Binding],
         scratch: &mut Inventory,
     ) -> Result<(), Error> {
-        let current = Batch::new(registry, keys, self.operation, bindings, scratch)?;
+        let current = Batch::build(
+            registry,
+            keys,
+            self.operation,
+            bindings,
+            scratch,
+            self.initial,
+        )?;
         if current.epoch != self.epoch
             || current.phase != self.phase
             || current.inventory != self.inventory
@@ -445,6 +483,7 @@ impl<'a> Batch<'a> {
             epoch: self.epoch,
             identity: self.operation.identity(),
             phase: self.phase,
+            initial: self.initial,
             targets: &self.inventory.targets,
         })
     }
@@ -505,6 +544,7 @@ pub struct Receipt<'a> {
     epoch: Epoch,
     identity: Identity,
     phase: Phase,
+    initial: bool,
     targets: &'a [Option<Target>; STATION_COUNT],
 }
 
@@ -524,17 +564,22 @@ impl Receipt<'_> {
         };
         for station in self.targets.iter().flatten().map(|target| target.station) {
             let record = registry.record(station)?;
-            if record.data_key() != expected
-                || !matches!(
-                    record.phase,
-                    station::Phase::Closing | station::Phase::Prepared
-                )
+            if record.programming()
+                || record.data_key() != expected
+                || if self.initial {
+                    record.phase != station::Phase::Active
+                } else {
+                    !matches!(
+                        record.phase,
+                        station::Phase::Closing | station::Phase::Prepared
+                    )
+                }
             {
                 return Err(Error::Coverage);
             }
         }
         for station in self.targets.iter().flatten().map(|target| target.station) {
-            registry.update_key(station, expected, next)?;
+            registry.update_key(station, expected, next, self.initial)?;
         }
         Ok(())
     }

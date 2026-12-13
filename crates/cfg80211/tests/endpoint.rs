@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 use core::num::NonZeroU64;
-use wireless_cfg80211::endpoint::{Error, Queue, Rejected, State};
+use wireless_cfg80211::endpoint::{AssociationOwner, Error, Queue, Rejected, State};
 
 #[test]
 fn bounded_fifo_wrap_and_exact_completion() -> Result<(), Error> {
@@ -146,5 +146,167 @@ fn retry_reserves_fifo_capacity_and_never_crosses_close() -> Result<(), Error> {
         5
     );
     assert_eq!(queue.active(), Some(new));
+    Ok(())
+}
+
+#[test]
+fn shared_close_retains_original_host_dispatch_until_real_join() -> Result<(), Error> {
+    let endpoint = NonZeroU64::MIN;
+    let mut queue = Queue::new(endpoint, [None, None])?;
+    let mut owner = AssociationOwner::new(endpoint);
+    queue.up()?;
+    let original = queue.activate(7)?;
+    owner.install(original)?;
+    queue.push(1).map_err(|_| Error::Storage)?;
+    queue.push(2).map_err(|_| Error::Storage)?;
+    let (dispatch, packet) = queue.dispatch()?.ok_or(Error::Storage)?;
+
+    // MLME may close shared data before the sleepable host close starts.
+    // The original admission identity remains, not the current endpoint
+    // snapshot (which becomes None when an ndo_stop races this operation).
+    owner.close();
+    assert_eq!(owner.active(), None);
+    assert_eq!(owner.close_target()?, Some(original));
+    assert!(owner.pending());
+    assert_eq!(owner.retire(), Err(Error::Busy));
+    assert_eq!(queue.closed(Some(original)), Err(Error::Busy));
+    queue.down();
+    assert_eq!(queue.active(), None);
+    assert!(queue.matches_close(Some(original)));
+    assert_eq!(queue.closed(Some(original)), Err(Error::Busy));
+    assert_eq!(
+        queue.discard().ok_or(Error::Storage)?.into_parts(),
+        (original, 2)
+    );
+    assert_eq!(queue.closed(Some(original)), Err(Error::Busy));
+    assert_eq!(packet.into_parts(), (original, 1));
+    queue.complete(dispatch)?;
+    let receipt = queue.closed(Some(original))?;
+    assert_eq!(owner.install(original), Err(Error::Busy));
+    owner.join(receipt)?;
+    assert!(!owner.pending());
+    owner.join(receipt)?;
+    assert_eq!(owner.close_target()?, Some(original));
+    assert_eq!(owner.install(original), Err(Error::Dispatch));
+    owner.retire()?;
+    assert_eq!(owner.close_target()?, None);
+    assert_eq!(owner.install(original), Err(Error::Dispatch));
+    assert_eq!(owner.join(receipt), Err(Error::Dispatch));
+    owner.join(queue.closed(None)?)?;
+
+    // Reusing the route after a new activation cannot let an old join
+    // close the replacement, even after the replacement itself closes.
+    queue.up()?;
+    let replacement = queue.activate(7)?;
+    owner.install(replacement)?;
+    assert_ne!(replacement, original);
+    assert_eq!(owner.join(receipt), Err(Error::Busy));
+    assert!(!queue.matches_close(Some(original)));
+    owner.close();
+    queue.deactivate();
+    assert_eq!(owner.join(receipt), Err(Error::Dispatch));
+    assert_eq!(queue.closed(Some(original)), Err(Error::Dispatch));
+    owner.join(queue.closed(Some(replacement))?)?;
+    assert_eq!(owner.close_target()?, Some(replacement));
+    Ok(())
+}
+
+#[test]
+fn private_association_join_requires_original_endpoint() -> Result<(), Error> {
+    let first = NonZeroU64::MIN;
+    let second = NonZeroU64::new(2).ok_or(Error::Storage)?;
+    let queue = Queue::<u8, u8, _>::new(first, [None])?;
+    let foreign = Queue::<u8, u8, _>::new(second, [None])?;
+    let mut owner = AssociationOwner::new(first);
+    assert_eq!(owner.join(foreign.closed(None)?), Err(Error::Dispatch));
+    owner.join(queue.closed(None)?)?;
+    Ok(())
+}
+
+#[test]
+fn pause_preserves_fifo_and_original_retry_without_faking_association_close() -> Result<(), Error> {
+    let mut queue = Queue::new(NonZeroU64::MIN, [None, None, None])?;
+    queue.up()?;
+    let active = queue.activate(42)?;
+    queue.push(1).map_err(|_| Error::Storage)?;
+    queue.push(2).map_err(|_| Error::Storage)?;
+    let (ticket, packet) = queue.dispatch()?.ok_or(Error::Storage)?;
+    let pause = queue.pause()?;
+    assert_eq!(queue.paused_joined(pause), Err(Error::Busy));
+    assert_eq!(queue.resume(pause), Err(Error::Busy));
+    assert_eq!(queue.active(), None);
+    assert!(!queue.writable());
+    assert!(matches!(queue.push(3), Err(Rejected::Paused(3))));
+    assert!(queue.dispatch()?.is_none());
+    assert!(queue.discard().is_none());
+    assert_eq!(queue.closed(Some(active)), Err(Error::Busy));
+    queue
+        .retry(ticket, packet.into_parts().1)
+        .map_err(|e| e.reason)?;
+    queue.paused_joined(pause)?;
+    assert_eq!(queue.pending(), 2);
+    queue.resume(pause)?;
+    assert_eq!(queue.active(), Some(active));
+    for owner in [1, 2] {
+        let (ticket, packet) = queue.dispatch()?.ok_or(Error::Storage)?;
+        assert_eq!(packet.into_parts(), (active, owner));
+        queue.complete(ticket)?;
+    }
+    let next = queue.pause()?;
+    assert_ne!(pause, next);
+    assert_eq!(queue.resume(pause), Err(Error::Dispatch));
+    queue.resume(next)?;
+    Ok(())
+}
+
+#[test]
+fn pause_does_not_resurrect_stopped_or_removed_endpoint() -> Result<(), Error> {
+    let mut queue = Queue::<u8, u8, _>::new(NonZeroU64::MIN, [None])?;
+    queue.up()?;
+    let old = queue.activate(1)?;
+    let pause = queue.pause()?;
+    queue.down();
+    assert_eq!(queue.up(), Err(Error::Busy));
+    let _ = queue.closed(Some(old))?;
+    queue.resume(pause)?;
+    assert_eq!(queue.state(), State::Down);
+    assert_eq!(queue.active(), None);
+    queue.up()?;
+    assert_ne!(queue.activate(1)?, old);
+    let next = queue.pause()?;
+    queue.remove();
+    assert_eq!(queue.resume(next), Err(Error::Dispatch));
+    assert_eq!(queue.up(), Err(Error::State));
+    Ok(())
+}
+
+#[test]
+fn foreign_pause_cannot_join_or_reopen_an_endpoint_with_pending_dispatch() -> Result<(), Error> {
+    let mut first = Queue::new(NonZeroU64::MIN, [None, None])?;
+    let mut second = Queue::new(NonZeroU64::new(2).ok_or(Error::Storage)?, [None])?;
+    first.up()?;
+    second.up()?;
+    let original = first.activate(11)?;
+    let other = second.activate(22)?;
+    first.push(1).map_err(|_| Error::Storage)?;
+    second.push(2).map_err(|_| Error::Storage)?;
+    let (ticket, packet) = first.dispatch()?.ok_or(Error::Storage)?;
+    let original_pause = first.pause()?;
+    let other_pause = second.pause()?;
+    assert_eq!(first.paused_joined(other_pause), Err(Error::Dispatch));
+    assert_eq!(first.resume(other_pause), Err(Error::Dispatch));
+    assert_eq!(first.paused_joined(original_pause), Err(Error::Busy));
+    first
+        .retry(ticket, packet.into_parts().1)
+        .map_err(|error| error.reason)?;
+    first.resume(original_pause)?;
+    let (ticket, packet) = first.dispatch()?.ok_or(Error::Storage)?;
+    assert_eq!(packet.into_parts(), (original, 1));
+    first.complete(ticket)?;
+    assert_eq!(second.active(), None);
+    second.resume(other_pause)?;
+    let (ticket, packet) = second.dispatch()?.ok_or(Error::Storage)?;
+    assert_eq!(packet.into_parts(), (other, 2));
+    second.complete(ticket)?;
     Ok(())
 }
