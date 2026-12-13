@@ -13,6 +13,7 @@ use crate::{
 
 mod execution;
 mod result_source;
+mod task;
 pub use execution::{ExecutionReturn, ExecutionTrace, TraceFailure, TraceProgress};
 mod traffic;
 
@@ -219,6 +220,25 @@ fn combine<const N: usize>(observations: [GateObservation; N]) -> GateObservatio
         }
     }
     GateObservation::Confirmed
+}
+
+fn read_words<const N: usize, E>(
+    read: &mut impl FnMut(u32) -> Result<u32, E>,
+    addresses: [u32; N],
+    reverse: bool,
+) -> Result<[u32; N], E> {
+    let mut words = [0; N];
+    let entries = words.iter_mut().zip(addresses);
+    if reverse {
+        for (word, address) in entries.rev() {
+            *word = read(address)?;
+        }
+    } else {
+        for (word, address) in entries {
+            *word = read(address)?;
+        }
+    }
+    Ok(words)
 }
 
 const HIF_HANDLER: [u32; 2] = [7, 0xe003_08c4];
