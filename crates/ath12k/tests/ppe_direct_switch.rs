@@ -19,6 +19,9 @@ use wireless_ath12k::{
 #[path = "support/quiescence.rs"]
 mod quiescence;
 
+#[path = "support/umac_recovery.rs"]
+mod umac_recovery;
+
 #[path = "support/ppe_owner_fixture.rs"]
 pub mod ppe_owner_fixture;
 use ppe_owner_fixture::{
@@ -2378,6 +2381,162 @@ fn nonterminal_records_are_bounded_work_without_packet_transfer() -> Result<(), 
     check(owner.stop(&mut ()))?;
     trace.borrow_mut().fenced = true;
     assert!(check(owner.poll_fence(&mut ()))?);
+    drop(check(Owner::retire(&mut Some(owner), &mut ()))?);
+    Ok(())
+}
+
+#[test]
+fn retained_ppe_recovery_joins_owners_and_waits_for_both_final_acks() -> Result<(), String> {
+    use std::cell::Cell;
+    use umac_recovery::{RecoveryEvent, run_recoveries_with_completion};
+    use wireless_ath12k::htt::umac_recovery::Stage;
+
+    let (mut owner, trace) = fixture(NonZeroU64::MIN)?;
+    check(activate(&mut owner))?;
+    let search = check(owner.attach(&mut (), VIF, PROFILE))?;
+    let ordinary = check(owner.attach(
+        &mut (),
+        vif(10),
+        Profile {
+            search: false,
+            ..PROFILE
+        },
+    ))?;
+    let mut batch = [Some(buffer(0x7000, "original")?)];
+    assert_eq!(check(owner.refill_tx(&mut batch))?, 1);
+    let mut prior = staged(&trace)[0].identity().serial;
+    let mut completion = None;
+    trace.borrow_mut().events.clear();
+    run_recoveries_with_completion([BOOT, PARTNER], &Rc::new(Cell::new(0)), 2, |event| {
+        match event {
+            RecoveryEvent::Stage(permit) if permit.setup().boot() == BOOT => match permit.stage() {
+                Stage::PreReset => {
+                    check(owner.stop(&mut ()))?;
+                    trace.borrow_mut().fenced = true;
+                    assert!(check(owner.poll_fence(&mut ()))?);
+                    assert_eq!(
+                        owner.recover(&mut (), permit),
+                        Err(OperationError::Local(Error::Phase))
+                    );
+                }
+                Stage::PostResetStart => {
+                    assert_eq!(
+                        owner.recover(&mut (), permit),
+                        Err(OperationError::Local(Error::Phase))
+                    );
+                    let mut joined = 0;
+                    check(owner.drain_tx(DrainMode::Restart, |_| joined += 1))?;
+                    assert_eq!(joined, 1);
+                    check(owner.recover(&mut (), permit))?;
+                    assert_eq!(owner.phase(), Phase::Recovering);
+                    assert_eq!(
+                        owner.start(&mut ()),
+                        Err(OperationError::Local(Error::Phase))
+                    );
+                    assert_eq!(
+                        owner.recover(&mut (), permit),
+                        Err(OperationError::Local(Error::Phase))
+                    );
+                    assert_eq!(
+                        owner.exchange(&mut ()),
+                        Err(OperationError::Local(Error::Phase))
+                    );
+                    assert_eq!(
+                        owner.restart(&mut (), permit),
+                        Err(OperationError::Local(Error::Phase))
+                    );
+                    let mut batch = [Some(buffer(0x7000, "fresh")?)];
+                    assert_eq!(check(owner.refill_tx(&mut batch))?, 1);
+                    let entry = staged(&trace)
+                        .last()
+                        .copied()
+                        .ok_or("missing fresh entry")?;
+                    assert!(entry.identity().serial > prior);
+                    prior = entry.identity().serial;
+                }
+                Stage::PostResetComplete => {
+                    check(owner.restart(&mut (), permit))?;
+                    assert_eq!(owner.phase(), Phase::RecoveryStarted);
+                    assert_eq!(
+                        owner.exchange(&mut ()),
+                        Err(OperationError::Local(Error::Phase))
+                    );
+                    assert!(!owner.available(ordinary));
+                    if let Some(old) = completion {
+                        assert_eq!(owner.readmit(old), Err(Error::Identity));
+                    }
+                }
+            },
+            RecoveryEvent::Completed(done) => {
+                check(owner.readmit(done))?;
+                completion = Some(done);
+                assert!(owner.available(ordinary));
+                assert!(!owner.available(search));
+                assert_eq!(owner.readmit(done), Err(Error::Phase));
+            }
+            RecoveryEvent::Stage(_) => {}
+        }
+        Ok(true)
+    })?;
+    let events = &trace.borrow().events;
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, Step::Recover(_)))
+            .count(),
+        2
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, Step::Restart(_)))
+            .count(),
+        2
+    );
+    assert!(!events.iter().any(|e| matches!(
+        e,
+        Step::Register | Step::Start(..) | Step::Allocate(_) | Step::ReleaseAll
+    )));
+    Ok(())
+}
+
+#[test]
+fn failed_retained_rebase_never_replays_even_after_a_new_fence() -> Result<(), String> {
+    use std::cell::Cell;
+    use umac_recovery::run_recoveries;
+    use wireless_ath12k::htt::umac_recovery::Stage;
+    let (mut owner, trace) = fixture(NonZeroU64::MIN)?;
+    check(activate(&mut owner))?;
+    check(owner.stop(&mut ()))?;
+    trace.borrow_mut().fenced = true;
+    assert!(check(owner.poll_fence(&mut ()))?);
+    run_recoveries([BOOT, PARTNER], &Rc::new(Cell::new(0)), 1, |permit| {
+        if permit.setup().boot() == BOOT && permit.stage() == Stage::PostResetStart {
+            trace.borrow_mut().fault = Some(Fault::Recover);
+            assert_eq!(
+                owner.recover(&mut (), permit),
+                Err(OperationError::Backend(Fault::Recover))
+            );
+            assert_eq!(owner.phase(), Phase::Faulted);
+            trace.borrow_mut().fault = None;
+            check(owner.stop(&mut ()))?;
+            assert!(check(owner.poll_fence(&mut ()))?);
+            assert_eq!(
+                owner.recover(&mut (), permit),
+                Err(OperationError::Local(Error::Identity))
+            );
+        }
+        Ok(true)
+    })?;
+    assert_eq!(
+        trace
+            .borrow()
+            .events
+            .iter()
+            .filter(|e| matches!(e, Step::Recover(_)))
+            .count(),
+        1
+    );
     drop(check(Owner::retire(&mut Some(owner), &mut ()))?);
     Ok(())
 }

@@ -14,6 +14,7 @@ use core::num::{NonZeroU16, NonZeroU64};
 use crate::{
     cookie::{Cookie, DirectoryHandle},
     cookie_pool::{self, Identity, Layout, Pool, Storage},
+    htt::umac_recovery::{Completed, Setup, Stage, StagePermit},
     peer::{LinkId, Registry},
     platform_lifecycle::{GroupDrained, Inventory, Quiesced},
     rx_owner::{self, PpeReaped},
@@ -907,6 +908,10 @@ pub enum Phase {
     /// Ring registration and pointer validation succeeded; fill buffers
     /// may be published, but packet producers are not started.
     Registered,
+    /// Original rings rebased for a paired recovery; only fresh refill is admitted.
+    Recovering,
+    /// Both engines restarted, awaiting the original paired final acknowledgement.
+    RecoveryStarted,
     /// Both engines registered and started.
     Running,
     /// Admission closed; completion/drain work may remain.
@@ -1144,6 +1149,57 @@ pub trait Backend {
     fn release_all(&mut self, context: &mut Self::Context<'_>) -> Result<(), Self::Error>;
 }
 
+/// Retained same-boot recovery of the original backend.
+pub trait RecoveryBackend: Backend {
+    /// Rebuild the original WLAN and EDMA cursors without replacing any
+    /// mappings, register journals, VP reservations or cookie namespace.
+    /// Both original members' physical exclusion and shared RX owner
+    /// reconciliation must have completed for this exact permit. Clear
+    /// stale AST overrides and restore original VP fields while routes
+    /// remain closed. Local stop acknowledgment is not sufficient.
+    ///
+    /// # Errors
+    /// Foreign or expired permit, incomplete exclusion, or ambiguous restore.
+    fn recover(
+        &mut self,
+        context: &mut Self::Context<'_>,
+        permit: &StagePermit,
+    ) -> Result<InitialIndices, Self::Error>;
+
+    /// Restart the same node after paired ring reconstruction and fresh
+    /// refill. Revalidate physical authority and keep external route
+    /// admission closed until the upper group readmits it.
+    ///
+    /// # Errors
+    /// Foreign or expired permit, missing reconstruction or ambiguous enable.
+    fn restart(
+        &mut self,
+        context: &mut Self::Context<'_>,
+        permit: &StagePermit,
+    ) -> Result<(), Self::Error>;
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct RecoveryEpoch {
+    local: Setup,
+    peer: Setup,
+    serial: NonZeroU64,
+}
+
+impl RecoveryEpoch {
+    fn new(permit: &StagePermit) -> Self {
+        Self {
+            local: permit.setup(),
+            peer: permit.peer(),
+            serial: permit.serial(),
+        }
+    }
+
+    fn matches(self, permit: &StagePermit) -> bool {
+        self == Self::new(permit)
+    }
+}
+
 /// Actual acquired refill capacity and published prefix.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct RefillProgress {
@@ -1343,6 +1399,7 @@ pub struct Owner<B, T, S: Storage<TxBuffer<T>>, P: PortStorage> {
     group: Inventory,
     rx_uncertain: bool,
     initial: Option<(u32, u32)>,
+    recovery: Option<RecoveryEpoch>,
     phase: Phase,
 }
 
@@ -1391,6 +1448,7 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
             group,
             rx_uncertain: false,
             initial: None,
+            recovery: None,
             phase: Phase::Private,
         })
     }
@@ -1476,6 +1534,129 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
         self.phase = Phase::Faulted;
         let result = self.backend()?.start(context, tcl, reo);
         self.operation(result)?;
+        self.phase = Phase::Running;
+        Ok(())
+    }
+
+    /// Reconstruct the original stopped node during paired post-reset-start.
+    /// The caller has joined shared RX reconciliation and every old
+    /// dedicated TX owner. The backend checks the original physical
+    /// authority again before touching any cursor. Recovery never
+    /// retires the cookie epoch or recreates the original VP identities.
+    ///
+    /// # Errors
+    /// Wrong phase, foreign/stale permit, outstanding owners, or failed restore.
+    pub fn recover(
+        &mut self,
+        context: &mut B::Context<'_>,
+        permit: &StagePermit,
+    ) -> Result<(), OperationError<B::Error>>
+    where
+        B: RecoveryBackend,
+    {
+        if self.phase != Phase::Fenced
+            || !self.packets_joined()
+            || self.tx.as_deref().is_none_or(|tx| tx.reset_retired)
+        {
+            return Err(Error::Phase.into());
+        }
+        let epoch = RecoveryEpoch::new(permit);
+        if permit.stage() != Stage::PostResetStart
+            || epoch.local.boot() != self.boot
+            || !self.group.contains(epoch.peer.boot())
+            || epoch.local.boot().device == epoch.peer.boot().device
+            || self.group.boots().iter().flatten().count() != 2
+            || self
+                .recovery
+                .is_some_and(|prior| epoch.serial <= prior.serial)
+        {
+            return Err(Error::Identity.into());
+        }
+        // Every old route projection and AST transaction is invalidated,
+        // including an installed AP port with no search slot.
+        let revision = self
+            .serial
+            .checked_add(1)
+            .and_then(NonZeroU64::new)
+            .ok_or(Error::Exhausted)?;
+        self.serial = revision.get();
+        self.recovery = Some(epoch);
+        self.phase = Phase::Faulted;
+        for state in self
+            .ports_mut()
+            .iter_mut()
+            .filter_map(|slot| slot.0.as_mut())
+        {
+            state.route_revision = revision;
+            if state.phase != PortPhase::Detaching {
+                state.phase = if state.port.search().is_some() {
+                    PortPhase::Closed
+                } else {
+                    PortPhase::Installed(AstSelection::Clear)
+                };
+            }
+        }
+        let result = self.backend()?.fenced(context);
+        if !self.operation(result)? {
+            return Err(Error::Phase.into());
+        }
+        let result = self.backend()?.recover(context, permit);
+        let reply = self.operation(result)?;
+        let rings = self.rings;
+        if self.backend()?.rings() != Some(&rings) {
+            return Err(Error::Identity.into());
+        }
+        self.initial = Some((
+            self.rings.tcl.words(reply.tcl_head)?,
+            self.rings.reo.words(reply.reo_tail)?,
+        ));
+        self.phase = Phase::Recovering;
+        Ok(())
+    }
+
+    /// Consume the exact retained recovery at paired post-reset-complete.
+    /// Fresh RXFILL owners must already have been published; the backend
+    /// verifies the actual prefix and both original producer authorities.
+    ///
+    /// # Errors
+    /// Missing fresh refill, foreign stage/serial, or failed restart.
+    pub fn restart(
+        &mut self,
+        context: &mut B::Context<'_>,
+        permit: &StagePermit,
+    ) -> Result<(), OperationError<B::Error>>
+    where
+        B: RecoveryBackend,
+    {
+        if self.phase != Phase::Recovering || self.tx.as_deref().is_none_or(TxPool::empty) {
+            return Err(Error::Phase.into());
+        }
+        if permit.stage() != Stage::PostResetComplete
+            || !self.recovery.is_some_and(|epoch| epoch.matches(permit))
+        {
+            return Err(Error::Identity.into());
+        }
+        self.phase = Phase::Faulted;
+        let result = self.backend()?.restart(context, permit);
+        self.operation(result)?;
+        self.phase = Phase::RecoveryStarted;
+        Ok(())
+    }
+
+    /// Readmit ordinary node operations only once both original firmware
+    /// members consumed their final acknowledgements. External forwarding
+    /// still requires the original upper route qualification.
+    ///
+    /// # Errors
+    /// Foreign or stale completion, or no successful retained restart.
+    pub fn readmit(&mut self, completed: Completed) -> Result<(), Error> {
+        if self.phase != Phase::RecoveryStarted {
+            return Err(Error::Phase);
+        }
+        let epoch = self.recovery.ok_or(Error::Missing)?;
+        if !completed.contains(epoch.local, epoch.peer, epoch.serial) {
+            return Err(Error::Identity);
+        }
         self.phase = Phase::Running;
         Ok(())
     }
@@ -1793,7 +1974,11 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
     /// Wrong phase or stop failure.
     pub fn stop(&mut self, context: &mut B::Context<'_>) -> Result<(), OperationError<B::Error>> {
         match self.phase {
-            Phase::Registered | Phase::Running | Phase::Faulted => {
+            Phase::Registered
+            | Phase::Recovering
+            | Phase::RecoveryStarted
+            | Phase::Running
+            | Phase::Faulted => {
                 self.phase = Phase::Stopping;
                 let ports = ClosingPorts::new(self.ports.as_ref().map_or(&[], AsRef::as_ref));
                 let result = self
@@ -1963,7 +2148,10 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
     }
 
     fn refill_capacity(&mut self, requested: usize) -> Result<usize, OperationError<B::Error>> {
-        if !matches!(self.phase, Phase::Registered | Phase::Running) {
+        if !matches!(
+            self.phase,
+            Phase::Registered | Phase::Recovering | Phase::Running
+        ) {
             return Err(Error::Phase.into());
         }
         let ring_capacity = usize::try_from(self.rings.rxfill.geometry.entries() - 1)

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 use wireless_ath12k::htt::umac_recovery::{
-    Acknowledgement, Observation, PairOps, Setup, Stage, StagePermit, Start, State, initial_mailbox,
+    Acknowledgement, Completed, Observation, PairOps, Setup, Stage, StagePermit, Start, State,
+    initial_mailbox,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -174,6 +175,11 @@ fn check<T, E: core::fmt::Debug>(r: Result<T, E>) -> Result<T, String> {
     r.map_err(|error| format!("{error:?}"))
 }
 
+pub enum RecoveryEvent<'a> {
+    Stage(&'a StagePermit),
+    Completed(Completed),
+}
+
 struct Ops<F> {
     fw: Firmware,
     clock: Rc<Cell<u64>>,
@@ -181,7 +187,7 @@ struct Ops<F> {
 }
 impl<F> PairOps for Ops<F>
 where
-    F: FnMut(&StagePermit) -> Result<bool, String>,
+    F: FnMut(RecoveryEvent<'_>) -> Result<bool, String>,
 {
     type Error = String;
 
@@ -198,7 +204,7 @@ where
         check(self.fw.publish_start(start))
     }
     fn host_stage(&mut self, permit: &StagePermit) -> Result<bool, Self::Error> {
-        (self.operation)(permit)
+        (self.operation)(RecoveryEvent::Stage(permit))
     }
     fn acknowledge(&mut self, acknowledgement: Acknowledgement) -> Result<(), Self::Error> {
         check(self.fw.acknowledge(acknowledgement))
@@ -216,7 +222,22 @@ pub fn run_recoveries(
     boots: [BootIdentity; 2],
     clock: &Rc<Cell<u64>>,
     rounds: usize,
-    operation: impl FnMut(&StagePermit) -> Result<bool, String>,
+    mut operation: impl FnMut(&StagePermit) -> Result<bool, String>,
+) -> Result<(), String> {
+    run_recoveries_with_completion(boots, clock, rounds, |event| match event {
+        RecoveryEvent::Stage(permit) => operation(permit),
+        RecoveryEvent::Completed(completed) => {
+            let _ = completed;
+            Ok(true)
+        }
+    })
+}
+
+pub fn run_recoveries_with_completion(
+    boots: [BootIdentity; 2],
+    clock: &Rc<Cell<u64>>,
+    rounds: usize,
+    operation: impl FnMut(RecoveryEvent<'_>) -> Result<bool, String>,
 ) -> Result<(), String> {
     let a = check(Setup::new(
         boots[0],
@@ -262,10 +283,10 @@ pub fn run_recoveries(
         for words in &mut ops.fw.words {
             words[8..12].fill(0);
         }
-        assert!(matches!(
-            check(pair.advance(&mut ops))?,
-            PairProgress::Recovered(_)
-        ));
+        let PairProgress::Recovered(completed) = check(pair.advance(&mut ops))? else {
+            return Err("missing paired recovery completion".into());
+        };
+        assert!((ops.operation)(RecoveryEvent::Completed(completed))?);
     }
     Ok(())
 }
