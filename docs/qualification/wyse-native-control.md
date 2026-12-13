@@ -3012,3 +3012,44 @@ and original receive time with firmware execution records. Sequence
 wrap does not duplicate host tickets; definite nonpublication retains
 the prior confirmed receipt, whereas ambiguous failure discards it.
 The result receipt is not a dispatcher return or retirement fence.
+
+
+#### Diagnostic execution-return observer
+
+A second stock capture exercised six complete HIF cycles and six
+read-only markers, across sequence 15 to 1. It retained 242 full
+windows (185 stable), 520 lightweight physical clock samples, twelve
+empirical correlations, and ten ratio-independent later-return
+candidates. The latter use an ordered inner-clock then outer-clock
+read after the command return, not a conversion between counters.
+Six resumed and three original-policy suspended cases are projected
+into the diagnostic observer tests using actual retained records.
+The projections do not constitute new physical witnesses.
+
+The observer predicts the next unique ticket under the original
+exclusive command owner and requires its accepted HIF receipt.
+Identity checks use 24 original live register words, confirmed in
+80 independent stock views. The ROM table CPU address 0x00828518
+read zero through PCI L2 remap in every view; its archived ROM
+value is not a runtime readback invariant. Clock freshness is bounded
+by host elapsed time and modular half-range, with independent
+inner and outer clocks. Scans double-read each record, exclude the
+outer writer's newest reserved slot and compare cursor and an older
+committed anchor. Admission, read or recovery failure invalidates
+the observer. The caller must also bracket each scan with the
+original control transaction's latched recovery check.
+
+This is diagnostic only: the shared outer trace writer is not
+universally proven serialized (ROM queue insertion and drain also
+call it, without interrupt exclusion inside the writer). Equal
+cursor and anchor checks do not prove general nested-writer
+atomicity. Neither the return observer nor an idle queue authorizes
+WCID reuse, downstream delivery retirement, or future producer
+exclusion.
+
+Evidence:
+`/home/jan/analysis/mt7925-station-fence-20261210/wm-trace-causal-20261213-80d5548b/`
+(manifest 9e15c037b1e517c8982b8cec086e56493410ece7c83bcb27e48b00fcf552ac6a),
+`native-trace-identity-20261213-80d5548b/`
+(manifest 0ea0ce6b6b1c8a9cf2038aa0ad4b7650c8259fc7486d021127523f4c8e5724cb).
+Stock driver and wired management restored; lease released.

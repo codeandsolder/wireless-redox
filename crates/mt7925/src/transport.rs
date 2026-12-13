@@ -356,6 +356,14 @@ impl<'a, L: Link> SessionTransport<'a, L> {
         self.session.is_idle()
     }
 
+    pub(crate) fn next_ticket(&self) -> Option<Ticket> {
+        self.session.next_ticket()
+    }
+
+    pub(crate) fn now_ms(&self) -> u64 {
+        self.link.now_ms()
+    }
+
     pub(crate) const fn invalidate(&mut self) {
         self.session.invalidate();
     }

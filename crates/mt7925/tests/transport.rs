@@ -313,6 +313,425 @@ mod hif {
         result.map_err(|error| format!("{error:?}"))
     }
 
+    mod execution {
+        use super::*;
+        use std::collections::BTreeMap;
+        use wireless_mt7925::{
+            board_policy::Digests,
+            hif::{ExecutionTrace, GateObservation, PcieGateLayout, TraceFailure, TraceProgress},
+        };
+
+        const INNER: u32 = 0x8106_0068;
+        const OUTER: u32 = 0x8106_0034;
+        const INNER_BASE: u32 = 0x0220_ca88;
+        const OUTER_BASE: u32 = 0x0223_0458;
+        const INNER_CURSOR: u32 = 0x0220_89a8;
+        const OUTER_CURSOR: u32 = 0x0221_bce0;
+
+        #[derive(Clone, Debug)]
+        struct Capture {
+            suspended: bool,
+            sequence: u8,
+            elapsed: u64,
+            baseline: [u32; 2],
+            floor: [u32; 2],
+            clocks: [u32; 3],
+            expected: [u32; 5],
+            registers: BTreeMap<u32, u32>,
+        }
+
+        fn hex<const N: usize>(words: &[&str]) -> Result<[u32; N], String> {
+            if words.len() != N {
+                return Err("fixture extent".into());
+            }
+            let mut values = [0; N];
+            for (slot, word) in values.iter_mut().zip(words) {
+                *slot = check(u32::from_str_radix(word, 16))?;
+            }
+            Ok(values)
+        }
+
+        fn captures() -> Result<Vec<Capture>, String> {
+            let mut identities = BTreeMap::new();
+            let mut current = None;
+            let mut output = Vec::new();
+            for line in include_str!("fixtures/hif-execution-wyse.txt").lines() {
+                if line.starts_with('#') {
+                    continue;
+                }
+                let words = line.split_whitespace().collect::<Vec<_>>();
+                match words.as_slice() {
+                    ["ID", rest @ ..] => {
+                        let [address, value] = hex(rest)?;
+                        identities.insert(address, value);
+                    }
+                    ["CASE", direction, _, sequence, elapsed] => {
+                        if current.is_some() {
+                            return Err("nested fixture".into());
+                        }
+                        current = Some(Capture {
+                            suspended: *direction == "suspend",
+                            sequence: check(sequence.parse())?,
+                            elapsed: check(elapsed.parse())?,
+                            baseline: [0; 2],
+                            floor: [0; 2],
+                            clocks: [0; 3],
+                            expected: [0; 5],
+                            registers: identities.clone(),
+                        });
+                    }
+                    ["END"] => output.push(current.take().ok_or("case end")?),
+                    [label, rest @ ..] => {
+                        let capture = current.as_mut().ok_or("case data")?;
+                        match *label {
+                            "BASE" => capture.baseline = hex(rest)?,
+                            "FLOOR" => capture.floor = hex(rest)?,
+                            "CLOCKS" => capture.clocks = hex(rest)?,
+                            "EXPECTED" => capture.expected = hex(rest)?,
+                            "REG" => {
+                                let [address, value] = hex(rest)?;
+                                capture.registers.insert(address, value);
+                            }
+                            _ => return Err(format!("unknown fixture {label}")),
+                        }
+                    }
+                    _ => return Err("empty fixture line".into()),
+                }
+            }
+            if current.is_some() {
+                return Err("unterminated fixture".into());
+            }
+            Ok(output)
+        }
+
+        struct View<'a> {
+            capture: &'a Capture,
+            inner: VecDeque<u32>,
+            outer: VecDeque<u32>,
+        }
+
+        impl Capture {
+            fn register(&self, address: u32) -> Result<u32, u32> {
+                self.registers.get(&address).copied().ok_or(address)
+            }
+
+            fn baseline(&self, address: u32) -> Result<u32, u32> {
+                match address {
+                    INNER => Ok(self.baseline[0]),
+                    OUTER => Ok(self.baseline[1]),
+                    _ => self.register(address),
+                }
+            }
+
+            fn view(&self) -> View<'_> {
+                // Model coherent instantaneous scans at the end of the
+                // actual inner and outer acquisition windows, following
+                // the physically ordered anchor captured before them.
+                let [inner_scan, inner_end, outer_end] = self.clocks;
+                View {
+                    capture: self,
+                    inner: [self.floor[0], inner_scan, inner_scan, inner_end].into(),
+                    outer: [self.floor[1], outer_end, outer_end, outer_end, outer_end].into(),
+                }
+            }
+
+            fn record(&self, base: u32, words: u32, slot: u32) -> Vec<u32> {
+                (0..words)
+                    .map(|index| self.registers[&(base + slot * words * 4 + index * 4)])
+                    .collect()
+            }
+
+            fn slot(&self, base: u32, words: u32, count: u32, kind: u32, tick: u32) -> Option<u32> {
+                (0..count).find(|slot| {
+                    let address = base + slot * words * 4;
+                    self.registers.get(&address) == Some(&kind)
+                        && self.registers.get(&(address + 4)) == Some(&tick)
+                })
+            }
+        }
+
+        impl View<'_> {
+            fn read(&mut self, address: u32) -> Result<u32, u32> {
+                match address {
+                    INNER => Ok(self.inner.pop_front().unwrap_or(self.capture.clocks[1])),
+                    OUTER => Ok(self.outer.pop_front().unwrap_or(self.capture.clocks[2])),
+                    _ => self.capture.register(address),
+                }
+            }
+        }
+
+        struct Harness {
+            session: Session,
+            link: Mock,
+            scratch: [u8; 128],
+            owner: Owner,
+            trace: ExecutionTrace,
+        }
+
+        impl Harness {
+            fn new(capture: &Capture, wraps: usize) -> Result<Self, String> {
+                let mut session = Session::new(EPOCH);
+                let mut link = Mock::default();
+                let mut scratch = [0; 128];
+                let mut owner = Owner::new(EPOCH, Interface::Pcie);
+                let before = if capture.suspended {
+                    capture.sequence - 1
+                } else if capture.sequence == 1 {
+                    14
+                } else {
+                    capture.sequence - 2
+                };
+                for _ in 0..usize::from(before) + wraps * 15 {
+                    let mut transport =
+                        SessionTransport::new(&mut session, &mut link, &mut scratch);
+                    check(transport.send(CMD, &[]))?;
+                }
+                if !capture.suspended {
+                    let previous = if capture.sequence == 1 {
+                        15
+                    } else {
+                        capture.sequence - 1
+                    };
+                    link.queue.push_back(result(previous, &body(true, 2, 2)));
+                    let mut transport =
+                        SessionTransport::new(&mut session, &mut link, &mut scratch);
+                    check(owner.transition(&mut transport, true))?;
+                }
+                let layout = PcieGateLayout::qualify(Digests::WYSE).ok_or("layout")?;
+                let trace = {
+                    let transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+                    check(check(
+                        layout.begin_execution(&transport, |a| capture.baseline(a)),
+                    )?)?
+                };
+                let direction = capture.suspended;
+                // The original typed HIF path admits the exact expected
+                // ticket. No synthetic public completion constructor.
+                link.queue
+                    .push_back(result(capture.sequence, &body(direction, 2, 2)));
+                let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+                check(owner.transition(&mut transport, direction))?;
+                assert_eq!(
+                    owner
+                        .completion()
+                        .ok_or("accepted result")?
+                        .ticket()
+                        .sequence()
+                        .get(),
+                    capture.sequence
+                );
+                link.clock += capture.elapsed;
+                Ok(Self {
+                    session,
+                    link,
+                    scratch,
+                    owner,
+                    trace,
+                })
+            }
+
+            fn poll(
+                &mut self,
+                read: impl FnMut(u32) -> Result<u32, u32>,
+            ) -> Result<Result<TraceProgress, TraceFailure>, u32> {
+                let transport =
+                    SessionTransport::new(&mut self.session, &mut self.link, &mut self.scratch);
+                self.trace.observe(&transport, &self.owner, read)
+            }
+        }
+
+        #[test]
+        fn actual_stock_return_observations_replay_without_clock_conversion() -> Result<(), String>
+        {
+            let data = captures()?;
+            assert_eq!(data.len(), 9);
+            assert!(data.iter().any(|c| c.sequence == 1));
+            for capture in data {
+                let mut harness = Harness::new(&capture, 0)?;
+                let mut view = capture.view();
+                let observed = check(check(harness.poll(|a| view.read(a)))?)?;
+                let TraceProgress::ReturnObserved(receipt) = observed else {
+                    return Err(format!("missing original return: {capture:?}"));
+                };
+                assert_eq!(
+                    receipt.ticket(),
+                    harness.owner.completion().ok_or("receipt")?.ticket()
+                );
+                assert_eq!(receipt.command_return(), capture.expected[0]);
+                assert_eq!(receipt.outer_floor(), capture.floor[1]);
+                assert!(
+                    receipt
+                        .dispatcher_return()
+                        .wrapping_sub(receipt.outer_floor())
+                        < (1 << 31)
+                );
+                assert_ne!(receipt.dispatcher_return(), receipt.outer_floor());
+                // The observer can choose a newer actual dispatcher
+                // return than the candidate selected during analysis.
+                let slot = capture
+                    .slot(OUTER_BASE, 5, 64, 0x0e03, receipt.dispatcher_return())
+                    .ok_or("actual outer return")?;
+                assert_eq!(capture.record(OUTER_BASE, 5, slot)[2..], receipt.message());
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn stale_and_incomplete_command_records_do_not_confirm_execution() -> Result<(), String> {
+            let capture = captures()?.into_iter().next().ok_or("capture")?;
+            let command_slot = capture
+                .slot(INNER_BASE, 3, 200, 0x5003_8674, capture.expected[0])
+                .ok_or("command return slot")?;
+            let address = INNER_BASE + command_slot * 12;
+            // Original task identity and length are both part of the
+            // command-return semantics. A retry or a different context
+            // must not be interpreted as the accepted handler return.
+            for (address, value) in [
+                (address, 0x5003_1001),
+                (address + 8, 0x0007_0024),
+                (address, 0x5002_8674),
+            ] {
+                let mut changed = capture.clone();
+                changed.registers.insert(address, value);
+                let mut harness = Harness::new(&changed, 0)?;
+                let mut view = changed.view();
+                assert_eq!(
+                    harness.poll(|a| view.read(a)),
+                    Ok(Ok(TraceProgress::Pending))
+                );
+            }
+            // Same wire sequence after a complete host sequence cycle
+            // is not the unique host transaction reserved at baseline.
+            let mut original = Harness::new(&capture, 0)?;
+            let mut other = Harness::new(&capture, 1)?;
+            let transport =
+                SessionTransport::new(&mut other.session, &mut other.link, &mut other.scratch);
+            let mut view = capture.view();
+            assert_eq!(
+                original
+                    .trace
+                    .observe(&transport, &other.owner, |a| view.read(a)),
+                Ok(Err(TraceFailure::Admission))
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn cursor_wrap_torn_records_and_recovery_cannot_supply_a_return() -> Result<(), String> {
+            let capture = captures()?.into_iter().next().ok_or("capture")?;
+            let mut harness = Harness::new(&capture, 0)?;
+            let mut view = capture.view();
+            let cursor = capture.registers[&INNER_CURSOR];
+            let anchor = INNER_BASE + ((cursor + 197) % 200) * 12 + 4;
+            let mut visits = 0;
+            // Same cursor, but a committed anchor was replaced by a
+            // fresh record. This models a complete wrap, not merely a
+            // cursor change.
+            assert_eq!(
+                harness.poll(|a| {
+                    if a == anchor {
+                        visits += 1;
+                        if visits > 1 {
+                            return Ok(capture.clocks[0]);
+                        }
+                    }
+                    view.read(a)
+                }),
+                Ok(Ok(TraceProgress::Pending))
+            );
+            let mut harness = Harness::new(&capture, 0)?;
+            let mut view = capture.view();
+            let mut visits = 0;
+            assert_eq!(
+                harness.poll(|a| {
+                    if a == INNER_CURSOR {
+                        visits += 1;
+                        if visits > 1 {
+                            return Ok((cursor + 1) % 200);
+                        }
+                    }
+                    view.read(a)
+                }),
+                Ok(Ok(TraceProgress::Pending))
+            );
+            let mut harness = Harness::new(&capture, 0)?;
+            let mut view = capture.view();
+            let mut visits = 0;
+            assert_eq!(
+                harness.poll(|a| {
+                    if a == 0x0223_00c8 {
+                        visits += 1;
+                        if visits == 2 {
+                            return Ok(1);
+                        }
+                    }
+                    view.read(a)
+                }),
+                Ok(Err(TraceFailure::Gate(GateObservation::Recovery)))
+            );
+            let mut view = capture.view();
+            assert_eq!(
+                harness.poll(|a| view.read(a)),
+                Ok(Err(TraceFailure::Admission))
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn clock_wrap_is_bounded_and_failed_reads_invalidate_the_baseline() -> Result<(), String> {
+            let mut capture = captures()?.into_iter().next().ok_or("capture")?;
+            // Translate each clock domain independently to cross its
+            // wrapping boundary during this actual captured interval.
+            let inner_shift = (u32::MAX - 100).wrapping_sub(capture.baseline[0]);
+            let outer_shift = (u32::MAX - 10).wrapping_sub(capture.baseline[1]);
+            capture.baseline[0] = capture.baseline[0].wrapping_add(inner_shift);
+            capture.baseline[1] = capture.baseline[1].wrapping_add(outer_shift);
+            capture.floor[0] = capture.floor[0].wrapping_add(inner_shift);
+            capture.floor[1] = capture.floor[1].wrapping_add(outer_shift);
+            for tick in &mut capture.clocks[..2] {
+                *tick = tick.wrapping_add(inner_shift);
+            }
+            capture.clocks[2] = capture.clocks[2].wrapping_add(outer_shift);
+            capture.expected[0] = capture.expected[0].wrapping_add(inner_shift);
+            for (address, value) in &mut capture.registers {
+                if (INNER_BASE..INNER_BASE + 200 * 12).contains(address)
+                    && (*address - INNER_BASE) % 12 == 4
+                {
+                    *value = value.wrapping_add(inner_shift);
+                } else if (OUTER_BASE..OUTER_BASE + 64 * 20).contains(address)
+                    && (*address - OUTER_BASE) % 20 == 4
+                {
+                    *value = value.wrapping_add(outer_shift);
+                }
+            }
+            let mut harness = Harness::new(&capture, 0)?;
+            let mut view = capture.view();
+            assert!(matches!(
+                harness.poll(|a| view.read(a)),
+                Ok(Ok(TraceProgress::ReturnObserved(_)))
+            ));
+            let mut harness = Harness::new(&capture, 0)?;
+            harness.link.clock += 3101;
+            let mut view = capture.view();
+            assert_eq!(
+                harness.poll(|a| view.read(a)),
+                Ok(Err(TraceFailure::Expired))
+            );
+            let mut harness = Harness::new(&capture, 0)?;
+            let mut view = capture.view();
+            assert_eq!(
+                harness.poll(|a| if a == INNER { Err(a) } else { view.read(a) }),
+                Err(INNER)
+            );
+            let mut view = capture.view();
+            assert_eq!(
+                harness.poll(|a| view.read(a)),
+                Ok(Err(TraceFailure::Admission))
+            );
+            Ok(())
+        }
+    }
+
     #[test]
     fn exact_requests_and_complete_event_geometry() {
         for interface in [Interface::Sdio, Interface::Usb, Interface::Pcie] {
