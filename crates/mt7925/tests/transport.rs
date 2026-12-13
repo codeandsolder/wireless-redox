@@ -1246,12 +1246,22 @@ fn diagnostic_exchange_validates_complete_selected_snapshot_and_faults_on_reject
         hminfo::{self, Probe, ProbeBand},
         transport::CheckedFailure,
     };
-    let cases: [(Probe, &[u8], bool); 5] = [
-        (Probe::Control, b"string\0", true),
-        (Probe::Control, b"not control\0", false),
-        (Probe::Station(ProbeBand::Zero), b"", true),
-        (Probe::Throughput, b"2gAirTimeRatio=1, 2gRxPhyRate=2, 2gTput=3\n", false),
-        (Probe::Throughput, b"2gAirTimeRatio=1, 2gRxPhyRate=2, 2gTput=3\n5gAirTimeRatio=4, 5gRxPhyRate=5, 5gTput=6\n6gAirTimeRatio=7, 6gRxPhyRate=8, 6gTput=9\n", true),
+    let original =
+        include_bytes!("fixtures/hminfo-stock-associated-20261210/mlo-before/station-2.bin");
+    let associated = hminfo::captured_response(
+        &original[4..],
+        wireless_mt7925::mcu::Sequence::new(7).ok_or("invalid captured sequence")?,
+    )
+    .map_err(|error| format!("{error:?}"))?;
+    let cases: [(Probe, &[u8], Option<hminfo::Error>); 8] = [
+        (Probe::Control, b"string\0", None),
+        (Probe::Control, b"not control\0", Some(hminfo::Error::Snapshot)),
+        (Probe::Station(ProbeBand::Zero), b"", None),
+        (Probe::Throughput, b"2gAirTimeRatio=1, 2gRxPhyRate=2, 2gTput=3\n", Some(hminfo::Error::Snapshot)),
+        (Probe::Throughput, b"2gAirTimeRatio=1, 2gRxPhyRate=2, 2gTput=3\n5gAirTimeRatio=4, 5gRxPhyRate=5, 5gTput=6\n6gAirTimeRatio=7, 6gRxPhyRate=8, 6gTput=9\n", None),
+        (Probe::Station(ProbeBand::Two), associated.data, None),
+        (Probe::Station(ProbeBand::Zero), associated.data, Some(hminfo::Error::Band)),
+        (Probe::Station(ProbeBand::One), associated.data, Some(hminfo::Error::Band)),
     ];
     for (probe, data, expected) in cases {
         let mut link = Mock::default();
@@ -1264,22 +1274,22 @@ fn diagnostic_exchange_validates_complete_selected_snapshot_and_faults_on_reject
         link.queue.push_back(frame.clone());
         let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
         let result = probe.exchange(&mut transport, &mut capture);
-        if expected {
-            let receipt = result.map_err(|e| format!("{e:?}"))?;
-            assert_eq!(receipt.matched().probe(), probe);
-            assert_eq!(receipt.packet().as_slice(), frame.data);
-            assert!(transport.is_idle());
-        } else {
-            assert_eq!(
-                result,
-                Err(CheckedFailure::Rejected(hminfo::Error::Snapshot))
-            );
-            assert_eq!(capture.packet(), Some(frame.data.as_slice()));
-            assert_eq!(capture.qualified(), Err(hminfo::Error::Snapshot));
-            assert_eq!(
-                transport.send(CMD, &[]),
-                Err(Error::Session(session::Error::RecoveryRequired))
-            );
+        match expected {
+            None => {
+                let receipt = result.map_err(|e| format!("{e:?}"))?;
+                assert_eq!(receipt.matched().probe(), probe);
+                assert_eq!(receipt.packet().as_slice(), frame.data);
+                assert!(transport.is_idle());
+            }
+            Some(expected) => {
+                assert_eq!(result, Err(CheckedFailure::Rejected(expected)));
+                assert_eq!(capture.packet(), Some(frame.data.as_slice()));
+                assert_eq!(capture.qualified(), Err(expected));
+                assert_eq!(
+                    transport.send(CMD, &[]),
+                    Err(Error::Session(session::Error::RecoveryRequired))
+                );
+            }
         }
         assert_eq!(link.writes.len(), 1);
     }
