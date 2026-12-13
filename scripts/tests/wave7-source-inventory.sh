@@ -112,46 +112,33 @@ if [[ ${1:-} == --dfs-vendor-rebuild && $# == 6 ]]; then
     archived="$work/rebuilt/wireless-dfs-store-$version"
     arch=$(sed -n 's/^CONFIG_TARGET_ARCH_PACKAGES="\(.*\)"$/\1/p' "$tools/.config")
     cache="$tools/staging_dir/hostpkg/cargo/registry/cache"
-    uv run --offline --no-project python -B "$scripts/wave7-source-inventory.py" \
+    "$scripts/wave7-package-tool.sh" "$work" wave7-source-inventory \
         dfs "$work/pinned" "$archived" "$archived" "$arch" > "$evidence/vendor-source.log"
-    uv run --offline --no-project python -B "$scripts/wave7-source-inventory.py" \
+    "$scripts/wave7-package-tool.sh" "$work" wave7-source-inventory \
         dfs-registry "$archived" "$cache" "$evidence/registry-archives.json" >> "$evidence/vendor-source.log"
     # Show that an internally consistent altered vendor tree is rejected
     # against the original locked .crate, even when both generated copies
     # and their self-reported file checksums agree.
-    uv run --offline --no-project python -B - "$scripts/wave7-source-inventory.py" \
-        "$work/pinned" "$archived" "$cache" "$work" "$arch" <<'PY'
-import hashlib
-import json
-from pathlib import Path
-import runpy
-import sys
-
-implementation, pinned, archived, cache, work = map(Path, sys.argv[1:6])
-arch = sys.argv[6]
-audit = runpy.run_path(str(implementation))
-checksum = next((archived / "vendor").glob("*/.cargo-checksum.json"))
-original_checksum = checksum.read_bytes()
-record = json.loads(original_checksum)
-source = checksum.parent / next(name for name in record["files"] if name.endswith(".rs"))
-original = source.read_bytes()
-try:
-    altered = original + b"\n// changed registry source\n"
-    source.write_bytes(altered)
-    record["files"][str(source.relative_to(checksum.parent))] = hashlib.sha256(altered).hexdigest()
-    checksum.write_text(json.dumps(record))
-    audit["verify_dfs"](pinned, archived, archived, arch)
-    try:
-        audit["verify_registry_vendor"](archived, cache, work / "wrong-registry.json")
-    except ValueError as error:
-        assert "vendor file differs from locked registry archive" in str(error), error
-    else:
-        raise AssertionError("altered self-consistent vendor accepted")
-finally:
-    source.write_bytes(original)
-    checksum.write_bytes(original_checksum)
-print("WAVE7_LOCKED_REGISTRY_PAYLOAD_NEGATIVE_PASS")
-PY
+    checksum=$(find "$archived/vendor" -name .cargo-checksum.json -type f -print -quit)
+    test -n "$checksum"
+    relative=$(jq -er '.files | keys[] | select(endswith(".rs"))' "$checksum" | sed -n '1p')
+    source="$(dirname "$checksum")/$relative"
+    cp -a "$source" "$work/original-registry-source"
+    cp -a "$checksum" "$work/original-registry-checksum"
+    printf '\n// changed registry source\n' >> "$source"
+    digest=$(sha256sum "$source" | cut -d' ' -f1)
+    jq --arg file "$relative" --arg digest "$digest" '.files[$file]=$digest' "$checksum" > "$work/changed-checksum"
+    cp "$work/changed-checksum" "$checksum"
+    "$scripts/wave7-package-tool.sh" "$work" wave7-source-inventory \
+        dfs "$work/pinned" "$archived" "$archived" "$arch"
+    if "$scripts/wave7-package-tool.sh" "$work" wave7-source-inventory \
+        dfs-registry "$archived" "$cache" "$work/wrong-registry.json" > "$work/rejected-registry.log" 2>&1; then
+        fail 'altered self-consistent vendor accepted'
+    fi
+    rg -Fq 'vendor file differs from locked registry archive' "$work/rejected-registry.log"
+    cp -a "$work/original-registry-source" "$source"
+    cp -a "$work/original-registry-checksum" "$checksum"
+    echo WAVE7_LOCKED_REGISTRY_PAYLOAD_NEGATIVE_PASS
     sha256sum -c "$evidence/inputs.sha256"
     check_clean_tree "$tools"
     check_clean_tree "$pin_tree"
@@ -240,7 +227,7 @@ MAKE
     actual="$build/ipkg-install/bin/wireless-dfs-store"
     test -f "$actual" && test -x "$actual" && test ! -L "$actual"
     arch=$(sed -n 's/^CONFIG_TARGET_ARCH_PACKAGES="\(.*\)"$/\1/p' "$dfs_tree/.config")
-    uv run --offline --no-project python -B "$scripts/wave7-source-inventory.py" \
+    "$scripts/wave7-package-tool.sh" "$work" wave7-source-inventory \
         dfs "$work/pinned" "$archived" "$build" "$arch" > "$evidence/rebuilt-source.log"
     # Preserve stable digests, not absolute paths into disposable scratch.
     {
@@ -290,96 +277,57 @@ if [[ ${1:-} == --dfs && $# == 4 ]]; then
     arch=$(sed -n 's/^CONFIG_TARGET_ARCH_PACKAGES="\(.*\)"$/\1/p' "$dfs_tree/.config")
     # Use small exact archive-only copies for mutation cases, never the
     # actual prepared target tree or its regenerable Cargo objects.
-    uv run --offline --no-project python -B - "$scripts/wave7-source-inventory.py" \
-        "$work/pinned" "$archived" "$work" "$arch" "$dfs_tree/staging_dir/host/bin/cargo" <<'PY'
-import json
-from pathlib import Path
-import runpy
-import shutil
-import sys
-
-implementation, pinned, archived, work, arch, cargo = sys.argv[1:]
-pinned, archived, work, cargo = map(Path, (pinned, archived, work, cargo))
-audit = runpy.run_path(implementation)
-verify = audit["verify_dfs"]
-metadata = audit["verify_cargo_metadata"]
-candidate = work / "prepared-copy"
-shutil.copytree(archived, candidate, symlinks=True)
-verify(pinned, archived, candidate, arch)
-
-
-def reject(call, expected):
-    try:
-        call()
-    except ValueError as error:
-        assert expected in str(error), error
-    else:
-        raise AssertionError(f"accepted invalid DFS source: {expected}")
-
-
-def check():
-    verify(pinned, archived, candidate, arch)
-
-
-source = candidate / "scripts/dfs-store/src/main.rs"
-original = source.read_bytes()
-source.write_bytes(original + b"\n// changed prepared source\n")
-reject(check, "prepared source bytes differ")
-source.write_bytes(original)
-extra = source.with_name("unpinned.rs")
-extra.touch()
-reject(check, "unexpected prepared source entry")
-extra.unlink()
-
-# A vendored archive can no longer replace the pinned workspace even
-# if the prepared tree was extracted from those altered archive bytes.
-original_lock = (archived / "Cargo.lock").read_bytes()
-for root in (archived, candidate):
-    (root / "Cargo.lock").write_bytes(original_lock + b"\n# changed lock\n")
-reject(check, "prepared source bytes differ: Cargo.lock")
-for root in (archived, candidate):
-    (root / "Cargo.lock").write_bytes(original_lock)
-
-# A matching archive/prepared pair is not enough when the actual vendor
-# file content or package checksum disagrees with Cargo's locked identity.
-checksum = next((archived / "vendor").glob("*/.cargo-checksum.json"))
-relative = checksum.relative_to(archived)
-record = json.loads(checksum.read_text())
-file = relative.parent / next(name for name in record["files"] if name.endswith(".rs"))
-original = (archived / file).read_bytes()
-for root in (archived, candidate):
-    (root / file).write_bytes(original + b"\n// changed vendor file\n")
-reject(check, "vendored file digest differs")
-for root in (archived, candidate):
-    (root / file).write_bytes(original)
-original = checksum.read_bytes()
-record["package"] = "0" * 64
-for root in (archived, candidate):
-    (root / relative).write_text(json.dumps(record))
-reject(check, "vendored crate identities differ")
-for root in (archived, candidate):
-    (root / relative).write_bytes(original)
-
-config = archived / ".cargo/config.toml"
-original = config.read_bytes()
-for root in (archived, candidate):
-    (root / ".cargo/config.toml").write_text("[net]\noffline = true\n")
-reject(check, "vendored cargo configuration does not select the local offline tree")
-# If host cargo happens to have the crate cached, merely running offline
-# still resolves outside this archive. Either error must be rejected.
-try:
-    metadata(archived, cargo, work / "bad-metadata.json")
-except ValueError as error:
-    assert "unadmitted manifest" in str(error) or "locked offline DFS Cargo resolution failed" in str(error), error
-else:
-    raise AssertionError("accepted host-cache Cargo source resolution")
-for root in (archived, candidate):
-    (root / ".cargo/config.toml").write_bytes(original)
-check()
-metadata(archived, cargo, work / "replayed-metadata.json")
-assert (work / "dfs-cargo-metadata.json").read_bytes() == (work / "replayed-metadata.json").read_bytes()
-print("WAVE7_REAL_DFS_SOURCE_INVENTORY_PASS")
-PY
+    candidate="$work/prepared-copy"
+    cp -a "$archived" "$candidate"
+    inventory() { "$scripts/wave7-package-tool.sh" "$work" wave7-source-inventory "$@"; }
+    check() { inventory dfs "$work/pinned" "$archived" "$candidate" "$arch"; }
+    reject() {
+        local expected=$1
+        if check > "$work/rejected-dfs.log" 2>&1; then
+            fail "accepted invalid DFS source: $expected"
+        fi
+        rg -Fq "$expected" "$work/rejected-dfs.log"
+    }
+    check
+    source=scripts/dfs-store/src/main.rs
+    printf '\n// changed prepared source\n' >> "$candidate/$source"
+    reject 'prepared source bytes differ'
+    cp -a "$archived/$source" "$candidate/$source"
+    extra="$candidate/scripts/dfs-store/src/unpinned.rs"
+    touch "$extra"
+    reject 'unexpected prepared source entry'
+    rm "$extra"
+    cp "$archived/Cargo.lock" "$work/original-lock"
+    for root in "$archived" "$candidate"; do
+        printf '\n# changed lock\n' >> "$root/Cargo.lock"
+    done
+    reject 'prepared source bytes differ: Cargo.lock'
+    for root in "$archived" "$candidate"; do cp "$work/original-lock" "$root/Cargo.lock"; done
+    checksum=$(find "$archived/vendor" -name .cargo-checksum.json -type f -print -quit)
+    test -n "$checksum"
+    relative=${checksum#"$archived/"}
+    file="$(dirname "$relative")/$(jq -er '.files | keys[] | select(endswith(".rs"))' "$checksum" | sed -n '1p')"
+    cp "$archived/$file" "$work/original-file"
+    cp "$checksum" "$work/original-checksum"
+    for root in "$archived" "$candidate"; do printf '\n// changed vendor file\n' >> "$root/$file"; done
+    reject 'vendored file digest differs'
+    for root in "$archived" "$candidate"; do cp "$work/original-file" "$root/$file"; done
+    jq '.package="0000000000000000000000000000000000000000000000000000000000000000"' "$checksum" > "$work/changed-checksum"
+    for root in "$archived" "$candidate"; do cp "$work/changed-checksum" "$root/$relative"; done
+    reject 'vendored crate identities differ'
+    for root in "$archived" "$candidate"; do cp "$work/original-checksum" "$root/$relative"; done
+    cp "$archived/.cargo/config.toml" "$work/original-config"
+    for root in "$archived" "$candidate"; do printf '[net]\noffline = true\n' > "$root/.cargo/config.toml"; done
+    reject 'vendored cargo configuration does not select the local offline tree'
+    if inventory dfs-metadata "$archived" "$dfs_tree/staging_dir/host/bin/cargo" "$work/bad-metadata.json" > "$work/rejected-dfs.log" 2>&1; then
+        fail 'accepted host-cache Cargo source resolution'
+    fi
+    rg -q 'unadmitted manifest|locked offline DFS Cargo resolution failed' "$work/rejected-dfs.log"
+    for root in "$archived" "$candidate"; do cp "$work/original-config" "$root/.cargo/config.toml"; done
+    check
+    inventory dfs-metadata "$archived" "$dfs_tree/staging_dir/host/bin/cargo" "$work/replayed-metadata.json"
+    cmp "$work/dfs-cargo-metadata.json" "$work/replayed-metadata.json"
+    echo WAVE7_REAL_DFS_SOURCE_INVENTORY_PASS
     # The original real Cargo output must reproduce the packaged bytes
     # under the original RSTRIP recipe; the same signed APK's extracted
     # binary with one changed byte must fail that comparison.
@@ -454,7 +402,7 @@ pinned="$work/pinned/wireless-redox-$revision"
 candidate="$work/prepared"
 cp -a --reflink=auto "$prepared" "$candidate"
 check() {
-    check_prepared_source "$tree" "$pinned" "$candidate" "$module"
+    check_prepared_source "$tree" "$pinned" "$candidate" "$module" "$work"
 }
 reject() {
     if (check) > "$work/rejected" 2>&1; then

@@ -170,7 +170,7 @@ test "$(git -C "$tree" rev-parse HEAD)" = "$owrt_revision"
 "$here/wave7-package-tool.sh" "$work" wave7-root-inventory \
     --verify-report "$root" "$evidence/root-replay.json"
 check_prepared_source "$tree" "$work/pinned/wireless-redox-$revision" \
-    "$base/wireless-redox-$revision" "$module"
+    "$base/wireless-redox-$revision" "$module" "$work"
 check_dfs_prepared "$tree" "$work/pinned/wireless-redox-$revision" "$work"
 sha256sum -c "$evidence/inputs.sha256"
 sha256sum -c "$evidence/abi-inputs.sha256"

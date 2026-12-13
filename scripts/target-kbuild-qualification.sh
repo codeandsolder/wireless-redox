@@ -64,11 +64,13 @@ wave7_preflight() (
             cd "$scripts"
             git diff --exit-code HEAD -- target-kbuild-qualification.sh wave7-production-package.sh \
                 wave7-package-tool.sh wave7-package-tools/Cargo.toml wave7-package-tools/Cargo.lock \
-                wave7-package-tools/src/bin/wave7-root-inventory/*.rs wave7-userspace-closure.py wave7-source-inventory.py \
+                wave7-package-tools/src/bin/wave7-root-inventory/*.rs wave7-package-tools/src/bin/wave7-source-inventory/*.rs \
+                wave7-userspace-closure.py \
                 ../kernel/probe/check-stack.sh
             sha256sum target-kbuild-qualification.sh wave7-production-package.sh \
                 wave7-package-tool.sh wave7-package-tools/Cargo.toml wave7-package-tools/Cargo.lock \
-                wave7-package-tools/src/bin/wave7-root-inventory/*.rs wave7-userspace-closure.py wave7-source-inventory.py \
+                wave7-package-tools/src/bin/wave7-root-inventory/*.rs wave7-package-tools/src/bin/wave7-source-inventory/*.rs \
+                wave7-userspace-closure.py \
                 ../kernel/probe/check-stack.sh
         ) > "$evidence/verifier.sha256"
     else

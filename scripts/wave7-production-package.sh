@@ -951,14 +951,14 @@ check_source_archive() (
     cmp -s "$work/pinned.modes" "$work/download.modes" || fail 'source archive file modes differ'
     cmp "$work/download/$prefix/kernel/probe/patches/0002-genl-native-dispatch.patch" \
         "$tree/target/linux/qualcommbe/patches-6.18/0508-netlink-native-family-dispatch-and-socket-cookie.patch"
-    check_prepared_source "$tree" "$work/pinned/$prefix" "$prepared" "$module"
+    check_prepared_source "$tree" "$work/pinned/$prefix" "$prepared" "$module" "$work"
 )
 
 check_prepared_source() {
-    local tree=$1 pinned=$2 prepared=$3 module=$4 arch scripts
+    local tree=$1 pinned=$2 prepared=$3 module=$4 work=$5 arch scripts
     scripts=$(dirname "$(realpath "${BASH_SOURCE[0]}")")
     arch=$(sed -n 's/^CONFIG_TARGET_ARCH_PACKAGES="\(.*\)"$/\1/p' "$tree/.config")
-    uv run --offline --no-project python -B "$scripts/wave7-source-inventory.py" \
+    "$scripts/wave7-package-tool.sh" "$work" wave7-source-inventory \
         "$pinned" "$prepared" "$module" "$arch"
 }
 
@@ -1019,7 +1019,7 @@ MAKE
     check_dfs_prepared "$tree" "$pinned" "$work" > "$work/dfs-source.log" || return 1
     local scripts
     scripts=$(dirname "$(realpath "${BASH_SOURCE[0]}")")
-    uv run --offline --no-project python -B "$scripts/wave7-source-inventory.py" \
+    "$scripts/wave7-package-tool.sh" "$work" wave7-source-inventory \
         dfs-metadata "$work/dfs-vendor/wireless-dfs-store-$version" "$tree/staging_dir/host/bin/cargo" \
         "$work/dfs-cargo-metadata.json" >> "$work/dfs-source.log" || return 1
     cat "$work/dfs-source.log"
@@ -1037,7 +1037,7 @@ check_dfs_prepared() (
     IFS= read -r prepared < "$work/dfs-build-paths.txt"
     archived="$work/dfs-vendor/${prepared##*/}"
     sha256sum -c --quiet "$work/dfs-inputs.sha256" || fail 'DFS build inputs changed'
-    uv run --offline --no-project python -B "$scripts/wave7-source-inventory.py" \
+    "$scripts/wave7-package-tool.sh" "$work" wave7-source-inventory \
         dfs "$pinned" "$archived" "$prepared" "$arch"
 )
 
@@ -1388,7 +1388,7 @@ main() (
     "$(dirname "$(realpath "$0")")/wave7-package-tool.sh" "$work" wave7-root-inventory \
         --verify-report "$root" "$work/root-replay.json"
     check_prepared_source "$tree" "$work/pinned/wireless-redox-$source_revision" \
-        "$image_base/wireless-redox-$source_revision" "$module"
+        "$image_base/wireless-redox-$source_revision" "$module" "$work"
     check_dfs_prepared "$tree" "$work/pinned/wireless-redox-$source_revision" "$work"
     sha256sum -c "$work/inputs.sha256"
     sha256sum -c "$work/installed-archives.sha256"
