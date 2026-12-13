@@ -11,12 +11,12 @@ remote="$here/wave7-smoke-remote.sh"
 usage() {
     cat >&2 <<'HELP'
 wave7-cold-boot.sh stock CAMPAIGN WORKER LEASE NEW_RECEIPT
-wave7-cold-boot.sh nand-stage CAMPAIGN WORKER LEASE PINS_RECEIPT FIT FLASH_ERASE NEW_RECEIPT
+wave7-cold-boot.sh nand-stage CAMPAIGN WORKER LEASE PINS_RECEIPT FIT FLASH_ERASE NEW_RECEIPT [DIAGNOSTIC_BOOTS]
 wave7-cold-boot.sh nand-arm CAMPAIGN WORKER LEASE STAGE_RECEIPT NEW_RECEIPT [RESTORATION_RECEIPT]
 wave7-cold-boot.sh nand-arm-verify CAMPAIGN WORKER LEASE STAGE_RECEIPT INTERRUPTED_ARM_RECEIPT NEW_RECEIPT [RESTORATION_RECEIPT]
 wave7-cold-boot.sh nand-cleanup CAMPAIGN WORKER LEASE STAGE_RECEIPT RESTORATION_RECEIPT NEW_RECEIPT
 wave7-cold-boot.sh prepare FIT VERIFIED_RAM_ROOT LINKED_ELF FLAT_KERNEL CONFIG RELEASE OPENWRT_REV WIRELESS_REV NEW_RECEIPT
-wave7-cold-boot.sh observe unexposed|running CAMPAIGN WORKER LEASE PINS_RECEIPT STOCK_RECEIPT START_OR_none NEW_RECEIPT
+wave7-cold-boot.sh observe unexposed|running CAMPAIGN WORKER LEASE PINS_RECEIPT STOCK_RECEIPT PREVIOUS_RECEIPT_OR_none NEW_RECEIPT
 wave7-cold-boot.sh start CAMPAIGN WORKER LEASE PINS_RECEIPT STOCK_RECEIPT UNEXPOSED_RECEIPT EXTERNAL_POWER_EVIDENCE OBSERVATION_SECONDS NEW_RECEIPT
 wave7-cold-boot.sh development-start CAMPAIGN WORKER LEASE PINS_RECEIPT STOCK_RECEIPT UNEXPOSED_RECEIPT EXTERNAL_POWER_EVIDENCE OBSERVATION_SECONDS NEW_RECEIPT DEVELOPMENT_MODULE_RECEIPT
 wave7-cold-boot.sh development-pins PINS_RECEIPT DEVELOPMENT_MODULE_RECEIPT
@@ -204,6 +204,9 @@ observation_seal() (
     if [[ -e development-pins.txt || -L development-pins.txt ]]; then
         sha256sum development-pins.txt
     fi
+    if [[ -e previous-observation.sha256 || -L previous-observation.sha256 ]]; then
+        sha256sum previous-observation.sha256 previous-boot.txt
+    fi
 )
 observation_policy() {
     [[ $(rg -Fxc 'sysfs_policy=observed-read-only' "$1") == 1 &&
@@ -259,6 +262,13 @@ verify_unexposed() {
     id=$(field "$previous/observation.txt" boot_id)
     boot_value "$id" && [[ $id != "$(field "$stock/stock.txt" boot_id)" ]] ||
         die 'invalid original diagnostic boot'
+    if [[ -e $previous/previous-boot.txt || -e $previous/previous-observation.sha256 ]]; then
+        if ! boot_value "$(cat "$previous/previous-boot.txt")" ||
+           [[ $id == "$(cat "$previous/previous-boot.txt")" ]] ||
+           ! hash_value "$(cat "$previous/previous-observation.sha256")"; then
+            die 'invalid consecutive boot binding'
+        fi
+    fi
     printf '%s\n' "$id"
 }
 # Bound the host's observation only. The remote insertion may continue
@@ -661,17 +671,20 @@ observe() (
     [[ $(cat "$stock/status") == stock-snapshot ]] || die 'original stock snapshot required'
     stock_boot=$(field "$stock/stock.txt" boot_id)
     boot_value "$stock_boot" || die 'invalid original stock boot'
-    local start_evidence=none dev=
+    local start_evidence=none dev='' remote_expected=none
     local -a replacement=() command
     if [[ $phase == running ]]; then
         prior=$(verify_started "$pins" "$stock" "$hold" "$previous") || die 'invalid one-shot start receipt'
+        remote_expected=$prior
         start_evidence=$(digest "$previous/start.sha256")
         if [[ -e $previous/development-pins.txt ]]; then
             dev="$previous/development-pins.txt"
             replacement=("$(field "$dev" module_sha256)" "$(field "$dev" module_note_sha256)")
         fi
     else
-        [[ $previous == none ]] || usage
+        if [[ $previous != none ]]; then
+            prior=$(verify_unexposed "$pins" "$stock" "$hold" "$previous") || die 'invalid previous cold boot observation'
+        fi
     fi
     mkdir -- "$out"
     printf 'incomplete\n' >"$out/status"
@@ -681,11 +694,15 @@ observe() (
     digest "$stock/stock.txt" >"$out/stock.sha256"
     git -C "$here" rev-parse HEAD >"$out/harness-revision"
     printf '%s\n' "$start_evidence" >"$out/start-evidence.sha256"
+    if [[ $phase == unexposed && $prior != none ]]; then
+        digest "$previous/observation.sha256" >"$out/previous-observation.sha256"
+        printf '%s\n' "$prior" >"$out/previous-boot.txt"
+    fi
     if [[ -n $dev ]]; then
         cp "$dev" "$out/development-pins.txt"
         dev="$out/development-pins.txt"
     fi
-    command=(coldboot-observe "$phase" "$stock_boot" "$prior" "$release" "$knote" "$module" "$modhash" "$mnote" "$confighash" "$payload" "${replacement[@]}")
+    command=(coldboot-observe "$phase" "$stock_boot" "$remote_expected" "$release" "$knote" "$module" "$modhash" "$mnote" "$confighash" "$payload" "${replacement[@]}")
     safe_args "${command[@]}"
     "$campaign" hardware-run "$worker" "$lease" ssh -o BatchMode=yes -o ConnectTimeout=5 wave7-openwrt \
         "sh -s -- ${command[*]}" \
@@ -700,6 +717,11 @@ observe() (
        $(rg -Fxc COLD_BOOT_OBSERVATION_PASS "$out/observation.txt") == 1 ]] || die 'incomplete diagnostic observation'
     observation_artifact "$out/observation.txt" "$pins/pins.txt" "$phase" "$dev" ||
         die 'diagnostic observation artifact differs'
+    if [[ $phase == unexposed && $prior != none ]]; then
+        [[ $actual != "$prior" && $(verify_unexposed "$pins" "$stock" "$hold" "$previous") == "$prior" &&
+           $(digest "$previous/observation.sha256") == "$(cat "$out/previous-observation.sha256")" ]] ||
+            die 'diagnostic boot did not advance or previous receipt changed'
+    fi
     if [[ $phase == running ]]; then
         [[ $actual == "$prior" && $(verify_started "$pins" "$stock" "$hold" "$previous") == "$prior" &&
            $(digest "$previous/start.sha256") == "$start_evidence" ]] || die 'running diagnostic owner or start receipt differs'
@@ -1206,8 +1228,9 @@ nand_execute() {
     [[ $rc == 0 ]] || die 'NAND operation incomplete; retain recovery hold'
 }
 nand_stage() (
-    [[ $# == 7 ]] || usage
-    local campaign=$1 worker=$2 lease=$3 pins=$4 fit=$5 erase=$6 out=$7 hold boot
+    [[ $# == 7 || $# == 8 ]] || usage
+    local campaign=$1 worker=$2 lease=$3 pins=$4 fit=$5 erase=$6 out=$7 count=${8:-1} hold boot
+    [[ $count =~ ^[1-8]$ ]] || die 'diagnostic boot count must be 1..8'
     lease_check "$worker" "$lease"
     hold=$(hold_check "$lease") || die 'persistent recovery hold missing'
     read_pins "$pins" >/dev/null
@@ -1228,7 +1251,7 @@ nand_stage() (
     boot=$(field "$out/stock/stock.txt" boot_id)
     boot_value "$boot" && [[ $(cat "$out/original-env/boot-id.before") == "$boot" &&
        $(cat "$out/original-env/boot-id.after") == "$boot" ]] || die 'stock boot changed'
-    "$here/wave7-bootenv.sh" nand-plan "$out/original-env/appsblenv.bin" "$out/original-env/fw_printenv.txt" "$fit" "$pins" "$out/nand-plan"
+    "$here/wave7-bootenv.sh" nand-plan "$out/original-env/appsblenv.bin" "$out/original-env/fw_printenv.txt" "$fit" "$pins" "$out/nand-plan" "$count"
     nand_admission_seal "$out" >"$out/admission.sha256"
     nand_admission_inputs "$out" "$hold"
     [[ $(hold_check "$lease") == "$hold" ]] || die 'recovery hold changed'
@@ -1685,6 +1708,29 @@ OBS
     [[ $(verify_unexposed "$tmp/pins" "$tmp/stock" "$fixture_hold" "$tmp/unexposed-receipt") == "$fixture_boot" ]] ||
         die 'fixture unexposed receipt rejected'
     reject verify_unexposed "$tmp/pins" "$tmp/stock" changed-hold "$tmp/unexposed-receipt"
+    # Consecutive diagnostic boots use a new unexposed receipt and bind
+    # the previous boot, not a fictional intermediate stock restoration.
+    cat >"$tmp/consecutive-observe-campaign" <<'FIXTURE'
+#!/bin/bash
+set -eu
+[ "$1" = hardware-run ] && [ "$4" = ssh ] || exit 99
+cat >/dev/null
+command=${!#}
+[[ $command == *"coldboot-observe unexposed "*" none "* ]] || exit 99
+cat "${0%/*}/consecutive-observation"
+FIXTURE
+    chmod +x "$tmp/consecutive-observe-campaign"
+    cp "$tmp/unexposed-receipt/observation.txt" "$tmp/consecutive-observation"
+    reject observe unexposed "$tmp/consecutive-observe-campaign" fixture "$lease" "$tmp/pins" "$tmp/stock" "$tmp/unexposed-receipt" "$tmp/same-boot"
+    local next_boot=12345678-1234-1234-1234-123456789abc
+    sed -i "s/^boot_id=.*/boot_id=$next_boot/" "$tmp/consecutive-observation"
+    observe unexposed "$tmp/consecutive-observe-campaign" fixture "$lease" "$tmp/pins" "$tmp/stock" "$tmp/unexposed-receipt" "$tmp/next-boot"
+    [[ $(verify_unexposed "$tmp/pins" "$tmp/stock" "$fixture_hold" "$tmp/next-boot") == "$next_boot" &&
+       $(cat "$tmp/next-boot/previous-boot.txt") == "$fixture_boot" &&
+       $(cat "$tmp/next-boot/previous-observation.sha256") == "$(digest "$tmp/unexposed-receipt/observation.sha256")" ]] || die 'consecutive observation lacks exact previous boot binding'
+    printf '%s\n' "$next_boot" >"$tmp/next-boot/previous-boot.txt"
+    observation_seal "$tmp/next-boot" >"$tmp/next-boot/observation.sha256"
+    reject verify_unexposed "$tmp/pins" "$tmp/stock" "$fixture_hold" "$tmp/next-boot"
 
     cat >"$tmp/failing-campaign" <<'FIXTURE'
 #!/bin/sh

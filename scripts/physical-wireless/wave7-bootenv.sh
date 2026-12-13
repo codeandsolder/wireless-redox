@@ -15,7 +15,7 @@ wave7-bootenv.sh capture CAMPAIGN WORKER LEASE NEW_RECEIPT
 wave7-bootenv.sh inspect RAW_ENV PRINTENV
 wave7-bootenv.sh plan RAW_ENV PRINTENV REVIEWED_FW_SETENV_SCRIPT NEW_RECEIPT
 wave7-bootenv.sh network-plan RAW_ENV PRINTENV ACTIVE_PORT NEW_RECEIPT
-wave7-bootenv.sh nand-plan RAW_ENV PRINTENV VERIFIED_FIT PINS_RECEIPT NEW_RECEIPT
+wave7-bootenv.sh nand-plan RAW_ENV PRINTENV VERIFIED_FIT PINS_RECEIPT NEW_RECEIPT [DIAGNOSTIC_BOOTS]
 wave7-bootenv.sh fit-layout VERIFIED_FIT VERIFIED_FLAT_ARM64_IMAGE
 wave7-bootenv.sh negative-trace CLOSED_PCAP ARMED_AT RESTORED_AT RECEIPT
 wave7-bootenv.sh verify trial|restored RAW_ENV PRINTENV RECEIPT
@@ -147,7 +147,7 @@ verify_seal() {
 }
 
 plan() (
-    local raw=$1 actual=$2 updates=$3 out=$4 line key value original
+    local raw=$1 actual=$2 updates=$3 out=$4 batch=${5:-1} line key value original
     declare -A before=() after=() changed=()
     original=$(decoded_env "$raw" "$actual") || die 'cannot admit original environment'
     [[ -s $updates && -f $updates && ! -L $updates ]] || die 'reviewed update script required'
@@ -159,6 +159,8 @@ plan() (
     done <<<"$original"
     [[ ${before[bootcmd]-} == bootipq && ${before[bootfail]-} == 0 ]] ||
         die 'expected unchanged stock boot command and bootfail=0'
+    [[ $batch =~ ^[1-8]$ ]] || die 'invalid diagnostic boot count'
+    [[ ! ${before[wave7_diag_remaining]+present} ]] || die 'existing diagnostic boot counter'
     mkdir -- "$out"
     printf 'incomplete\n' >"$out/status"
     cp -- "$raw" "$out/original.bin"
@@ -167,7 +169,12 @@ plan() (
     : >"$out/restore.setenv"
     while IFS= read -r line || [[ -n $line ]]; do
         key=${line%% *}
-        trial_key "$key" || die "unapproved trial variable: $key"
+        if [[ $key == wave7_diag_remaining ]]; then
+            [[ $batch != 1 && $line == "wave7_diag_remaining $batch" ]] ||
+                die 'unapproved diagnostic boot counter'
+        else
+            trial_key "$key" || die "unapproved trial variable: $key"
+        fi
         [[ ! ${changed[$key]+present} ]] || die "duplicate update: $key"
         changed[$key]=1
         if [[ $line == "$key" ]]; then
@@ -193,6 +200,9 @@ plan() (
     done <"$updates"
     [[ ${changed[bootcmd]+present} && ${after[bootcmd]-} != bootipq ]] ||
         die 'trial must explicitly change bootcmd'
+    if [[ $batch != 1 ]]; then
+        [[ ${after[wave7_diag_remaining]-} == "$batch" ]] || die 'missing diagnostic boot counter'
+    fi
     for key in "${!after[@]}"; do printf '%s=%s\n' "$key" "${after[$key]}"; done |
         sort >"$out/trial.env"
     # Bind the original binary after the read/copy and ensure it still
@@ -263,24 +273,45 @@ network_plan() (
 # in the independently verified unused acerdata partition, never either
 # OS slot. The caller must qualify the entire live partition as erased,
 # unattached and healthy before writing any bytes; this is offline only.
-nand_command() (
+# Common exact read/CRC/launch sequence for every permitted cold boot.
+nand_load_command() (
     local size=$1 crc=$2 scratch le
     [[ $size =~ ^[1-9][0-9]{0,8}$ && $crc =~ ^(0|[1-9][0-9]{0,9})$ ]] ||
         die 'invalid FIT size or CRC32'
     (( size % 2048 == 0 && size + 4 < 0x48400000 - 0x44000000 &&
        crc <= 0xffffffff )) || die 'invalid NAND page or RAM layout'
     scratch=$((0x44000000 + size))
-    # Original hash wrapper 0x4a48e6b0 stores CRC32 big-endian;
-    # itest.l reads a native little-endian word. Store a deliberately
-    # unequal sentinel first, and compare the complete FIT after read.
+    # Original hash wrapper stores CRC32 big-endian; itest.l reads LE.
     le=$(( ((crc & 255) << 24) | ((crc & 0xff00) << 8) | ((crc >> 8) & 0xff00) | (crc >> 24) ))
-    # Hush copies the running command. Never launch if persistent
-    # restoration, NAND read, or the full-image checksum fails.
-    printf "if setenv bootcmd bootipq && saveenv && nand device 0 && nand read 0x44000000 0x10340000 0x%x && mw.l 0x%x 0x%x 1 && crc32 0x44000000 0x%x 0x%x && itest.l '*0x%x' == 0x%x; then bootm 0x44000000; fi; bootipq\n" \
+    printf "nand device 0 && nand read 0x44000000 0x10340000 0x%x && mw.l 0x%x 0x%x 1 && crc32 0x44000000 0x%x 0x%x && itest.l '*0x%x' == 0x%x" \
         "$size" "$scratch" "$((le ^ 0xffffffff))" "$size" "$scratch" "$scratch" "$le"
 )
+nand_command() (
+    local size=$1 crc=$2 count=${3:-1} load i prefix restore
+    [[ $count =~ ^[1-8]$ ]] || die 'diagnostic boot count must be 1..8'
+    load=$(nand_load_command "$size" "$crc") || return 1
+    if [[ $count == 1 ]]; then
+        printf 'if setenv bootcmd bootipq && saveenv && %s; then bootm 0x44000000; fi; bootipq\n' "$load"
+        return
+    fi
+    # Enumerate the finite permitted counter states instead of relying on
+    # unchecked arithmetic or trusting a malformed environment value.
+    # Persist the next state BEFORE launching any kernel. Last launch
+    # removes the temporary variable and restores original bootcmd.
+    # A returned/failed boot or invalid counter takes the stock fallback.
+    restore='setenv bootcmd bootipq && setenv wave7_diag_remaining && saveenv'
+    for ((i=count; i>=1; i--)); do
+        if ((i==1)); then prefix=$restore; else prefix="setenv wave7_diag_remaining $((i-1)) && saveenv"; fi
+        # shellcheck disable=SC2016 # Expanded by U-Boot, not the host.
+        printf 'if itest.l ${wave7_diag_remaining} == %d; then if %s && %s; then bootm 0x44000000; fi; else ' "$i" "$prefix" "$load"
+    done
+    printf 'true; '
+    for ((i=1; i<=count; i++)); do printf 'fi; '; done
+    printf '%s; bootipq\n' "$restore"
+)
+
 nand_plan() (
-    local raw=$1 actual=$2 fit=$3 pins=$4 out=$5 size crc hash expected command scratch partition_hash tail_hash blocks
+    local raw=$1 actual=$2 fit=$3 pins=$4 out=$5 count=${6:-1} size crc hash expected command scratch partition_hash tail_hash blocks
     [[ -s $fit && -f $fit && ! -L $fit && $(cat "$pins/status") == observation-pins ]] ||
         die 'exact admitted FIT and sealed pins required'
     expected=$(cd "$pins"; sha256sum pins.txt config kernel.note module.note payload.sha256 inputs.sha256 layout.txt notes/kernel-notes.txt notes/module-notes.txt)
@@ -292,7 +323,7 @@ nand_plan() (
     size=$(stat -c %s "$fit")
     [[ $(rg -Fxc "fit_bytes=$size" "$pins/layout.txt") == 1 ]] || die 'FIT length differs'
     crc=$(cksum -a crc32b --untagged "$fit"); crc=${crc%% *}
-    command=$(nand_command "$size" "$crc") || die 'cannot generate one-shot NAND boot command'
+    command=$(nand_command "$size" "$crc" "$count") || die 'cannot generate bounded NAND boot command'
     partition_hash=$({ cat "$fit"; head -c "$((265027584-size))" /dev/zero | tr '\000' '\377'; } | sha256sum)
     partition_hash=${partition_hash%% *}
     blocks=$(((size+131071)/131072))
@@ -301,9 +332,11 @@ nand_plan() (
     scratch=$(mktemp)
     trap 'rm -f -- "$scratch"' EXIT
     printf 'bootcmd %s\n' "$command" >"$scratch"
-    plan "$raw" "$actual" "$scratch" "$out"
+    if [[ $count != 1 ]]; then printf 'wave7_diag_remaining %s\n' "$count" >>"$scratch"; fi
+    plan "$raw" "$actual" "$scratch" "$out" "$count"
+    printf 'diagnostic_boots=%s\n' "$count" >"$out/stage.txt"
     printf 'partition=acerdata\nsize=265027584\noffset=271843328\nerasesize=131072\nwritesize=2048\nfit_sha256=%s\nfit_bytes=%s\nfit_crc32=%08x\nerase_blocks=%s\nstaged_partition_sha256=%s\nerased_tail_sha256=%s\noriginal_partition_sha256=258d5a30be59639a2a3bf46ce538ede57d1c6b781ce62daed789ceda91384da6\npins_sha256=%s\n' \
-        "$hash" "$size" "$crc" "$blocks" "$partition_hash" "$tail_hash" "$(sha256sum "$pins/pins.sha256" | cut -d' ' -f1)" >"$out/stage.txt"
+        "$hash" "$size" "$crc" "$blocks" "$partition_hash" "$tail_hash" "$(sha256sum "$pins/pins.sha256" | cut -d' ' -f1)" >>"$out/stage.txt"
     (cd "$out"; sha256sum plan.sha256 stage.txt) >"$out/stage.sha256"
 )
 
@@ -602,6 +635,67 @@ COMMAND_TEST
     [[ $(bash "$temp/nand-command-test" mismatch "$temp/nand-command") == $'SAVE\nREAD\nCRC\nSTOCK' ]] || die 'wrong FIT could launch diagnostic'
     [[ $(bash "$temp/nand-command-test" transferred "$temp/nand-command") == $'SAVE\nREAD\nCRC\nBOOTM' ]] || die 'valid FIT did not launch after save'
     [[ $(bash "$temp/nand-command-test" bootm-fail "$temp/nand-command") == $'SAVE\nREAD\nCRC\nBOOTM\nSTOCK' ]] || die 'returning bootm did not fall back'
+    nand_command 2048 305419896 3 >"$temp/batch-command"
+    cat >"$temp/batch-command-test" <<'BATCH_TEST'
+#!/usr/bin/env bash
+set -u
+mode=$1 state=$2 command=$3
+wave7_diag_remaining=$(cat "$state/remaining")
+bootcmd=batch
+saved=0
+setenv() {
+    case "$1" in
+        bootcmd) [[ $2 == bootipq ]] || exit 99; bootcmd=$2 ;;
+        wave7_diag_remaining) wave7_diag_remaining=${2:-} ;;
+        *) exit 99 ;;
+    esac
+}
+saveenv() {
+    printf 'SAVE %s %s\n' "$bootcmd" "$wave7_diag_remaining"
+    [[ $mode != save-fail ]] || return 1
+    printf '%s' "$wave7_diag_remaining" >"$state/remaining"
+    printf '%s' "$bootcmd" >"$state/bootcmd"
+    saved=1
+}
+nand() {
+    [[ $saved == 1 ]] || exit 99
+    if [[ $* == 'device 0' ]]; then return 0; fi
+    [[ $* == 'read 0x44000000 0x10340000 0x800' ]] || exit 99
+    printf 'READ\n'; [[ $mode != read-fail ]]
+}
+mw.l() { [[ $* == '0x44000800 0x87a9cbed 1' ]] || exit 99; }
+crc32() { printf 'CRC\n'; [[ $mode != crc-fail ]]; }
+itest.l() {
+    if [[ $# == 3 && $1 == '*0x44000800' ]]; then [[ $3 == 0x78563412 && $mode != mismatch ]];
+    else [[ $# == 3 && $2 == == && $1 == "$3" ]]; fi
+}
+bootm() { [[ $saved == 1 && $* == 0x44000000 ]] || exit 99; printf 'BOOTM\n'; [[ $mode != transferred ]] || exit 0; return 1; }
+bootipq() { [[ $bootcmd == bootipq && -z $wave7_diag_remaining ]] || exit 99; printf 'STOCK\n'; }
+source "$command"
+BATCH_TEST
+    mkdir "$temp/batch-state"
+    printf 3 >"$temp/batch-state/remaining"
+    for remaining in 2 1; do
+        [[ $(bash "$temp/batch-command-test" transferred "$temp/batch-state" "$temp/batch-command") == "SAVE batch $remaining"$'\nREAD\nCRC\nBOOTM' ]] || die 'batch did not launch after exact decrement'
+        [[ $(cat "$temp/batch-state/remaining") == "$remaining" && $(cat "$temp/batch-state/bootcmd") == batch ]] || die 'batch did not persist remaining boots'
+    done
+    [[ $(bash "$temp/batch-command-test" transferred "$temp/batch-state" "$temp/batch-command") == $'SAVE bootipq \nREAD\nCRC\nBOOTM' ]] || die 'last diagnostic did not restore stock before launch'
+    [[ ! -s $temp/batch-state/remaining && $(cat "$temp/batch-state/bootcmd") == bootipq ]] || die 'last diagnostic left a persistent trial'
+    for mode in read-fail crc-fail mismatch bootm-fail save-fail; do
+        printf 3 >"$temp/batch-state/remaining"
+        output=$(bash "$temp/batch-command-test" "$mode" "$temp/batch-state" "$temp/batch-command")
+        [[ $output == *STOCK ]] || die 'batch failure did not fall back'
+        if [[ $mode != bootm-fail && $output == *BOOTM* ]]; then die 'failed batch read/save launched'; fi
+        if [[ $mode != save-fail ]]; then
+            [[ ! -s $temp/batch-state/remaining && $(cat "$temp/batch-state/bootcmd") == bootipq ]] || die 'batch failure left a persistent trial'
+        fi
+    done
+    for invalid in 0 4 9 invalid ''; do
+        printf '%s' "$invalid" >"$temp/batch-state/remaining"
+        [[ $(bash "$temp/batch-command-test" transferred "$temp/batch-state" "$temp/batch-command") == $'SAVE bootipq \nSTOCK' ]] || die 'invalid counter launched diagnostic'
+    done
+    reject nand_command 2048 0 0
+    reject nand_command 2048 0 9
     reject nand_command 2049 0
     reject nand_command 71303168 0
     reject nand_command 2048 4294967296
@@ -700,7 +794,7 @@ case "${1:-}" in
     inspect) [[ $# == 3 ]] || usage; decoded_env "$2" "$3" ;;
     plan) [[ $# == 5 ]] || usage; plan "$2" "$3" "$4" "$5" ;;
     network-plan) [[ $# == 5 ]] || usage; network_plan "$2" "$3" "$4" "$5" ;;
-    nand-plan) [[ $# == 6 ]] || usage; nand_plan "$2" "$3" "$4" "$5" "$6" ;;
+    nand-plan) [[ $# == 6 || $# == 7 ]] || usage; shift; nand_plan "$@" ;;
     negative-trace) [[ $# == 5 ]] || usage; negative_trace "$2" "$3" "$4" "$5" ;;
     fit-layout) [[ $# == 3 ]] || usage; fit_layout "$2" "$3" ;;
     verify) [[ $# == 5 ]] || usage; verify "$2" "$3" "$4" "$5" ;;

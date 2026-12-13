@@ -812,6 +812,37 @@ The interrupted-arm readback accepts the same final restoration
 argument; it never repeats the write. A subsequent diagnostic boot
 requires a new independent cold-power witness after the new arm.
 
+For a batch of cold-only development iterations, optionally append a
+count (2..8) to `nand-stage`. Default is one diagnostic boot. The same
+exact staged FIT is reused; U-Boot persists the next bounded counter
+state before each diagnostic launch. Before the last launch it removes
+the temporary counter and restores `bootcmd=bootipq`. A failed NAND
+read, CRC, returned bootm, invalid counter or failed save cannot launch
+a diagnostic from that failure path and takes the stock fallback.
+The saved boot selection is verified during arm; the bounded command
+is tested offline, and physical qualification of consecutive diagnostic
+boots remains separate. No diagnostic Linux NAND write is needed.
+The original hold and lease cover the entire batch, including inactive
+intervals; maintain or reacquire the same issue's lease as appropriate.
+Every exposed iteration requires a newly witnessed full cold power
+cycle before the next insertion, a fresh unexposed observation and
+exact replacement admission. For the second and later observations,
+pass the immediately preceding unexposed receipt instead of `none`:
+
+```sh
+scripts/physical-wireless/wave7-cold-boot.sh observe unexposed \
+    "$CAMPAIGN" "$WORKER" "$LEASE" "$PINS" "$STOCK" "$PREVIOUS_UNEXPOSED" "$OUT/unexposed"
+```
+
+This binds the prior observation digest and rejects reuse of its boot
+ID. No extra stock boot, cleanup or NAND erase is required between
+iterations. After the last diagnostic launch the next cold cycle
+returns to stock; unused diagnostic boots can be consumed without
+insertion. Verify exact original raw environment, stock identity and
+bounded NAND cleanup once when leaving the batch. Never clear a hold
+between exposed diagnostic boots. Do not select more boots than the
+operator can recover from; the first physical batch uses two.
+
 Use the stage's stock snapshot for the existing observation and
 one-shot start transaction. If a separate diagnostic SSH key is
 needed, retain the original stock trust file, pin the observed
