@@ -525,7 +525,7 @@ fn retained_negotiation_requires_one_complete_matching_wire_element() -> Result<
         Ok(snapshot.matches_received_parameters(ftm))
     }
     let idle = Snapshot::decode(&idle_capture()).map_err(|e| format!("{e:?}"))?;
-    assert_eq!(idle.peer.parameters, [0; 9]);
+    assert_eq!(idle.peer.parameters.to_wire(), [0; 9]);
 
     let mut ram = active_capture();
     // Independent wire-layout fixture, with a poison byte in the alignment
@@ -534,7 +534,7 @@ fn retained_negotiation_requires_one_complete_matching_wire_element() -> Result<
         .copy_from_slice(&[0x11, 0x22, 0x33, 0xff, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99]);
     let snapshot = Snapshot::decode(&ram).map_err(|e| format!("{e:?}"))?;
     assert_eq!(
-        snapshot.peer.parameters,
+        snapshot.peer.parameters.to_wire(),
         [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99]
     );
 

@@ -1,0 +1,249 @@
+--- a/replay-native-route.py
++++ b/replay-native-route.py
+@@ -7,0 +8 @@
++from selector_witness import audit
+@@ -45,14 +46,9 @@
+-    # Require the cold receipt to have real readbacks of both families
+-    # before allowing the warm replay to infer selector command bits.
+-    cold_trace=trace[:struct.unpack_from('<I',receipts[0],244)[0]*16]
+-    witness=set()
+-    request=None
+-    for a,v,op,_ in struct.iter_unpack('<4I',cold_trace):
+-        if op==1:
+-            request=v if a==0x830a5e64 else None
+-        elif a==0x830a5e64 and request is not None:
+-            if v==request&~16:
+-                witness.add(request&0x1e)
+-            request=None
+-    if burst_index:
+-        assert {0x14,0x1a}<=witness
++    # Audit each preceding report, not a guessed always-shadow policy.
++    prior_witnesses=set()
++    for previous in receipts[:burst_index]:
++        start,count=struct.unpack_from('<2I',previous,240)
++        previous_trace=struct.iter_unpack('<4I',trace[start*16:(start+count)*16])
++        prior=audit(previous_trace,prior_witnesses)
++        assert not prior["errors"],prior["errors"]
++        prior_witnesses=prior["witnesses"]
++
+@@ -63,0 +60 @@
++    prior_witnesses=set()
+@@ -69 +65,0 @@
+-selector_read=None
+@@ -73,5 +69,5 @@
+-selection_errors=[]
+-shadow=repeat_mode==7 and burst_index>0
+-previous_write=None
+-physical_selector_reads=0
+-inferred_selector_reads=0
++audited=audit(r,prior_witnesses)
++selection_errors=audited["errors"]
++physical_selector_reads=audited["physical_reads"]
++inferred_selector_reads=audited["inferred_reads"]
++shadow=bool(inferred_selector_reads)
+@@ -79 +75 @@
+-for addr,val,op,batch in r:
++for index,(addr,val,op,batch) in enumerate(r):
+@@ -89,4 +84,0 @@
+-            physical_selector_reads+=1
+-            if shadow and previous_write is not None and val!=(previous_write&~16):
+-                selection_errors.append(f"physical shadow verification mismatch: {val:#x} vs {previous_write&~16:#x}")
+-            selector_read=val
+@@ -95,5 +87 @@
+-            if shadow and selector_read is None and previous_write is not None:
+-                selector_read=previous_write&~16
+-                inferred_selector_reads+=1
+-            last_selector=(val,selector_read)
+-            previous_write=val
++            last_selector=(val,audited["writes"][index])
+@@ -103,3 +90,0 @@
+-                if selector_read is None or (val^selector_read)&1:
+-                    selection_errors.append("coefficient select did not preserve live strobe")
+-            selector_read=None
+@@ -130 +115 @@
+-              selection_errors=selection_errors)
++              selection_errors=selection_errors,selector_witness_counts=audited["witness_counts"])
+--- /dev/null
++++ b/selector_witness.py
+@@ -0,0 +1,62 @@
++"""Audit selector reconstruction against actual batch-local readback evidence."""
++from collections import Counter
++
++SELECTOR = 0x830a5e64
++FAMILIES = {0x14, 0x1a}
++
++def audit(records, prior_witnesses=()):
++    witnesses = set(prior_witnesses)
++    errors = []
++    writes = {}
++    witness_counts = Counter()
++    physical_reads = inferred_reads = 0
++    batch = None
++    prior_read = request = prediction = None
++    qualified = set()
++    for i, (address, value, operation, current_batch) in enumerate(records):
++        if current_batch != batch:
++            if prediction is not None:
++                errors.append(f"batch {batch}: missing final physical selector fence")
++            if batch is not None and current_batch <= batch:
++                errors.append(f"nonmonotonic trace batch {current_batch}")
++            batch = current_batch
++            qualified = witnesses.copy()
++            prior_read = request = prediction = None
++        if operation not in (0, 1):
++            errors.append(f"operation {i}: not a physical read/write")
++            continue
++        if address != SELECTOR:
++            if operation == 1:
++                if prediction is not None:
++                    errors.append(f"operation {i}: unrelated write before physical selector fence")
++                prior_read = request = prediction = None
++            continue
++        if operation == 0:
++            physical_reads += 1
++            if prediction is not None and value != prediction:
++                errors.append(f"operation {i}: physical selector mismatch {value:#x} != {prediction:#x}")
++            if request is not None:
++                if value == request & ~0x10:
++                    command = request & 0x1e
++                    if command in FAMILIES:
++                        witnesses.add(command)
++                        witness_counts[command] += 1
++                else:
++                    witnesses.clear()
++            prior_read = value
++            request = prediction = None
++            continue
++        if prior_read is None and prediction is not None:
++            prior_read = prediction
++            inferred_reads += 1
++        writes[i] = prior_read
++        if value & 0x1e == 0x14 and (prior_read is None or (value ^ prior_read) & 1):
++            errors.append(f"operation {i}: coefficient select without preserved strobe")
++        request = value
++        command_family = (value & 0x0e) | 0x10
++        prediction = value & ~0x10 if command_family in qualified else None
++        prior_read = None
++    if prediction is not None:
++        errors.append(f"batch {batch}: missing terminal physical selector fence")
++    return dict(writes=writes, witnesses=witnesses, witness_counts=dict(witness_counts),
++                physical_reads=physical_reads, inferred_reads=inferred_reads, errors=errors)
+--- /dev/null
++++ b/tmr-classified.bpf.c
+@@ -0,0 +1,116 @@
++// Capture raw normal RX descriptors and matching lab FTM frames before the stock parser.
++#include <linux/bpf.h>
++#include <linux/ptrace.h>
++#include <bpf/bpf_helpers.h>
++#include <bpf/bpf_tracing.h>
++#include <bpf/bpf_core_read.h>
++
++#define MAX_PACKET 1023
++struct sk_buff {
++    unsigned int len;
++    unsigned int data_len;
++    unsigned char *data;
++} __attribute__((preserve_access_index));
++struct packet {
++    __u32 len;
++    __u8 data[MAX_PACKET + 8];
++};
++struct counters {
++    __u64 seen, emitted, payload_bytes, invalid, read_errors, output_errors;
++};
++struct {
++    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
++    __uint(max_entries, 1);
++    __type(key, __u32);
++    __type(value, struct packet);
++} scratch SEC(".maps");
++struct {
++    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
++    __uint(max_entries, 1);
++    __type(key, __u32);
++    __type(value, struct counters);
++} counts SEC(".maps");
++struct {
++    __uint(type, BPF_MAP_TYPE_RINGBUF);
++    __uint(max_entries, 16 * 1024 * 1024);
++} packets SEC(".maps");
++SEC("kprobe/mt7925_rx_check")
++int capture(struct pt_regs *ctx)
++{
++    __u32 zero = 0;
++    struct counters *c = bpf_map_lookup_elem(&counts, &zero);
++    struct packet *p = bpf_map_lookup_elem(&scratch, &zero);
++    if (!c || !p)
++        return 0;
++    unsigned char *data = (void *)PT_REGS_PARM2(ctx);
++    int signed_len = (int)PT_REGS_PARM3(ctx);
++    c->seen++;
++    if (signed_len < 16 || !data) {
++        c->invalid++;
++        return 0;
++    }
++    __u32 len = (__u32)signed_len;
++    // Connac3 RXD: 32-byte base and optional groups, then 2-byte pad units.
++    __u32 rxd[4];
++    if (len < sizeof(rxd) || bpf_probe_read_kernel(rxd, sizeof(rxd), data)) {
++        c->read_errors++;
++        return 0;
++    }
++    __u32 type = rxd[0] >> 27;
++    if (type == 4)
++        goto emit;
++    if (type != 2 && type != 3)
++        return 0;
++    if (rxd[2] & (1u << 7)) // translated Ethernet, not management header
++        return 0;
++    __u32 off = 32;
++    if (rxd[1] & (1u << 19)) off += 16; // group 4
++    if (rxd[1] & (1u << 16)) off += 16;
++    if (rxd[1] & (1u << 17)) off += 16;
++    if (rxd[1] & (1u << 18)) {
++        off += 16;
++        if (rxd[1] & (1u << 20)) off += 96;
++    }
++    off += 2 * ((rxd[2] >> 13) & 7);
++    if (off + 26 > len)
++        return 0;
++    unsigned char hdr[26];
++    if (bpf_probe_read_kernel(hdr, sizeof(hdr), data + off)) {
++        c->read_errors++;
++        return 0;
++    }
++    if ((hdr[0] & 0xfc) != 0xd0 || hdr[24] != 4 ||
++        (hdr[25] != 32 && hdr[25] != 33))
++        return 0;
++    const unsigned char ap[6] = {0x08,0x5b,0xd6,0x35,0x2e,0x2e};
++    const unsigned char sta[6] = {0x28,0x2e,0x89,0xbb,0xb9,0x8a};
++    __u32 diff = 0;
++    #pragma unroll
++    for (int i = 0; i < 6; ++i)
++        diff |= (hdr[4+i] ^ sta[i]) | (hdr[10+i] ^ ap[i]);
++    if (diff)
++        return 0;
++emit:
++    // The capture bound applies to selected records only. Ordinary large
++    // data frames are not malformed FTM evidence. Never truncate a candidate.
++    if (len > MAX_PACKET) {
++        c->invalid++;
++        return 0;
++    }
++    len &= MAX_PACKET;
++    __u64 stamp = bpf_ktime_get_ns();
++    __builtin_memcpy(p->data, &stamp, 8);
++    p->len = len + 8;
++    if (bpf_probe_read_kernel(p->data + 8, len, data)) {
++        c->read_errors++;
++        return 0;
++    }
++    if (bpf_ringbuf_output(&packets, p, sizeof(p->len) + 8 + (len & MAX_PACKET), 0)) {
++        c->output_errors++;
++        return 0;
++    }
++    c->emitted++;
++    c->payload_bytes += len + 8;
++    return 0;
++}
++char LICENSE[] SEC("license") = "GPL";

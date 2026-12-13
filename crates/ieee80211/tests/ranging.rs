@@ -303,3 +303,166 @@ fn optional_elements_are_borrowed_and_malformed_tail_is_not_lost() -> Result<(),
     }
     Ok(())
 }
+
+#[test]
+fn captured_single_burst_parameters_are_decoded_without_losing_wire_bits() -> Result<(), String> {
+    use wireless_ieee80211::ranging::Parameters;
+    // ap-test-Mzti4N, first captured FTM response IE 206.
+    let wire = [0x01, 0xb0, 0xff, 0x02, 0x2d, 0x86, 0x24, 0, 0];
+    let mut bytes = frame()[..44].to_vec();
+    bytes.extend_from_slice(&[206, 9]);
+    bytes.extend_from_slice(&wire);
+    let response = parse(&bytes).map_err(|e| format!("{e:?}"))?;
+    let p = response
+        .parameters()
+        .map_err(|e| format!("{e:?}"))?
+        .ok_or("parameters")?;
+    assert_eq!(p.to_wire(), wire);
+    assert_eq!(p.status(), 1);
+    assert_eq!(p.value(), 0);
+    assert_eq!(p.burst_exponent(), 0);
+    assert_eq!(p.burst_count(), Some(1));
+    assert_eq!(p.burst_duration_code(), 11);
+    assert_eq!(p.burst_duration_us(), Some(128_000));
+    assert_eq!(p.min_delta_us(), 25_500);
+    assert_eq!(p.partial_tsf(), 0x2d02);
+    assert!(!p.partial_tsf_no_preference());
+    assert!(p.asap_capable() && p.asap());
+    assert_eq!(p.ftms_per_burst(), 16);
+    assert_eq!(p.format_bandwidth(), 9);
+    assert_eq!(p.burst_period_100ms(), 0);
+    let raw = [0xfd, 0xff, 0x01, 0x34, 0x12, 0xff, 0xff, 0x78, 0x56];
+    let p = Parameters::from_wire(raw);
+    assert_eq!(p.to_wire(), raw);
+    assert_eq!(p.status(), 1);
+    assert_eq!(p.value(), 31);
+    assert_eq!(p.burst_count(), None);
+    assert_eq!(p.burst_duration_us(), None);
+    assert_eq!(p.min_delta_us(), 100);
+    assert_eq!(p.partial_tsf(), 0x1234);
+    assert!(p.partial_tsf_no_preference());
+    assert_eq!(p.ftms_per_burst(), 31);
+    assert_eq!(p.format_bandwidth(), 63);
+    assert_eq!(p.burst_period_100ms(), 0x5678);
+    let mut output = [0; 11];
+    assert_eq!(
+        p.write(&mut output).map_err(|e| format!("{e:?}"))?,
+        &[&[206, 9][..], &raw].concat()
+    );
+    Ok(())
+}
+
+#[test]
+fn burst_duration_reserved_codes_are_not_durations() {
+    use wireless_ieee80211::ranging::Parameters;
+    let durations = [
+        None,
+        None,
+        Some(250),
+        Some(500),
+        Some(1_000),
+        Some(2_000),
+        Some(4_000),
+        Some(8_000),
+        Some(16_000),
+        Some(32_000),
+        Some(64_000),
+        Some(128_000),
+        None,
+        None,
+        None,
+        None,
+    ];
+    for (code, expected) in (0_u8..16).zip(durations) {
+        let p = Parameters::from_wire([0, (code << 4) | code, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(p.burst_duration_us(), expected);
+        assert_eq!(
+            p.burst_count(),
+            if code == 15 {
+                None
+            } else {
+                Some(1_u16 << code)
+            }
+        );
+    }
+}
+
+#[test]
+fn requests_and_responses_share_checked_optional_parameter_geometry() -> Result<(), String> {
+    use wireless_ieee80211::element::ElementError;
+    use wireless_ieee80211::ranging::{
+        Parameters, ParametersError, Request, RequestWriteError, Trigger, write_request,
+    };
+    let parameters = [0, 0x91, 25, 0, 0, 0x22, 0x24, 2, 0];
+    let mut ies = vec![38, 3, 1, 0, 8, 206, 9];
+    ies.extend_from_slice(&parameters);
+    let mut body = [0; 32];
+    let written =
+        write_request(Trigger::StartOrContinue, &ies, &mut body).map_err(|e| format!("{e:?}"))?;
+    assert_eq!(written, &[&[4, 32, 1][..], &ies].concat());
+    let mut request = frame()[..24].to_vec();
+    request.extend_from_slice(written);
+    let decoded = Request::parse(Frame::parse(&request).map_err(|e| format!("{e:?}"))?)
+        .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(decoded.trigger(), Some(Trigger::StartOrContinue));
+    assert_eq!(
+        decoded.parameters(),
+        Ok(Some(Parameters::from_wire(parameters)))
+    );
+    assert_eq!(decoded.element_bytes(), ies);
+    let mut response = frame()[..44].to_vec();
+    response.extend_from_slice(&ies);
+    assert_eq!(
+        parse(&response).map_err(|e| format!("{e:?}"))?.parameters(),
+        decoded.parameters()
+    );
+
+    let stop = write_request(Trigger::Stop, &[], &mut body).map_err(|e| format!("{e:?}"))?;
+    assert_eq!(stop, &[4, 32, 0]);
+    request.truncate(24);
+    request.extend_from_slice(stop);
+    let decoded = Request::parse(Frame::parse(&request).map_err(|e| format!("{e:?}"))?)
+        .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(decoded.trigger(), Some(Trigger::Stop));
+    assert_eq!(decoded.parameters(), Ok(None));
+    request[26] = 2;
+    let decoded = Request::parse(Frame::parse(&request).map_err(|e| format!("{e:?}"))?)
+        .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(decoded.trigger(), None);
+    assert_eq!(decoded.fixed(), &[4, 32, 2]);
+    assert!(parse(&request).is_err());
+    request[1] = 0x40;
+    assert_eq!(
+        Request::parse(Frame::parse(&request).map_err(|e| format!("{e:?}"))?),
+        Err(Error::Header)
+    );
+
+    let mut duplicate = ies.clone();
+    duplicate.extend_from_slice(&ies[5..]);
+    for (invalid, expected) in [
+        (duplicate, ParametersError::Duplicate),
+        (vec![206, 1, 0], ParametersError::Length),
+        (
+            [ies.as_slice(), &[1]].concat(),
+            ParametersError::Element(ElementError::TruncatedHeader),
+        ),
+    ] {
+        let mut untouched = [0xa5; 64];
+        assert_eq!(
+            write_request(Trigger::StartOrContinue, &invalid, &mut untouched),
+            Err(RequestWriteError::Elements(expected))
+        );
+        assert_eq!(untouched, [0xa5; 64]);
+        response.truncate(44);
+        response.extend_from_slice(&invalid);
+        assert_eq!(
+            parse(&response).map_err(|e| format!("{e:?}"))?.parameters(),
+            Err(expected)
+        );
+    }
+    assert_eq!(
+        write_request(Trigger::StartOrContinue, &ies, &mut [0; 4]),
+        Err(RequestWriteError::BufferTooShort)
+    );
+    Ok(())
+}

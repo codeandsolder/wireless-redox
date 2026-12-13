@@ -19,8 +19,7 @@ pub mod route;
 use self::fine::FineEstimate;
 
 use wireless_ieee80211::{
-    element::ElementId,
-    ranging::{ErrorField, ErrorKind, Ftm, TICK_PS, TIMESTAMP_BITS},
+    ranging::{ErrorField, ErrorKind, Ftm, Parameters, TICK_PS, TIMESTAMP_BITS},
     scatter::Span,
 };
 use wireless_mac80211::{
@@ -340,7 +339,7 @@ pub struct Peer {
     pub address: [u8; 6],
     /// Last retained nine-byte FTM Parameters element payload. The responder
     /// can modify this state after negotiation; no presence or age is inferred.
-    pub parameters: [u8; 9],
+    pub parameters: Parameters,
     /// Pending result selector; zero is also used after completion.
     pub pending: u8,
     /// Committed pair flag (one denotes a valid stored pair).
@@ -545,10 +544,10 @@ impl Snapshot {
                 active: peer[0],
                 selector: peer[8],
                 address: array(peer, 0x2a),
-                parameters: [
+                parameters: Parameters::from_wire([
                     peer[0x52], peer[0x53], peer[0x54], peer[0x56], peer[0x57], peer[0x58],
                     peer[0x59], peer[0x5a], peer[0x5b],
-                ],
+                ]),
                 pending: peer[0xa8],
                 valid: peer[0xa9],
                 pending_flag: peer[0xaf],
@@ -633,22 +632,10 @@ impl Snapshot {
     /// freshness; the session owner must correlate the original exchange.
     #[must_use = "parameter equality alone does not establish negotiated validity"]
     pub fn matches_received_parameters(&self, frame: Ftm<'_>) -> bool {
-        if !self.matches_received_feedback(frame) {
-            return false;
-        }
-        let mut matched = false;
-        for result in frame.elements() {
-            let Ok(element) = result else {
-                return false;
-            };
-            if element.id == ElementId::Standard(206) {
-                if matched || element.payload != self.peer.parameters {
-                    return false;
-                }
-                matched = true;
-            }
-        }
-        matched
+        self.matches_received_feedback(frame)
+            && frame
+                .parameters()
+                .is_ok_and(|parameters| parameters == Some(self.peer.parameters))
     }
 
     /// Convert a committed pair to shared ranging observations, using only
