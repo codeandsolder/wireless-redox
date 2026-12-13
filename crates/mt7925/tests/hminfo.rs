@@ -360,14 +360,14 @@ fn numeric_fields_consume_exact_delimiters_and_reject_non_numeric_text() {
     }
 }
 
-fn decode_physical(raw: &[u8], seq: u8) -> Result<hminfo::Record<'_>, Error> {
+fn decode_physical(raw: &[u8], seq: u8, probe: hminfo::Probe) -> Result<hminfo::Record<'_>, Error> {
     let (extent, packet) = raw.split_first_chunk::<4>().ok_or(Error::Geometry)?;
     assert_eq!(u32::from_le_bytes(*extent), 380);
     let seq = wireless_mt7925::mcu::Sequence::new(seq).ok_or(Error::Sequence)?;
-    hminfo::captured_response(packet, seq)
+    probe.decode_response(packet, seq)
 }
-fn physical_lines(raw: &[u8], seq: u8, selector: Selector) -> Result<Vec<Line>, Error> {
-    match decode_physical(raw, seq)?.snapshot(selector)? {
+fn physical_lines(raw: &[u8], seq: u8, probe: hminfo::Probe) -> Result<Vec<Line>, Error> {
+    match decode_physical(raw, seq, probe)?.snapshot(probe.selector().ok_or(Error::Snapshot)?)? {
         hminfo::Snapshot::Complete(lines) => lines.collect(),
         hminfo::Snapshot::EmptyStation => Err(Error::Snapshot),
     }
@@ -377,10 +377,13 @@ fn physical_lines(raw: &[u8], seq: u8, selector: Selector) -> Result<Vec<Line>, 
 fn original_stock_idle_snapshots_across_wire_sequence_wrap() -> Result<(), Error> {
     use wireless_mt7925::hminfo::Snapshot;
     let control = include_bytes!("fixtures/hminfo-stock-idle-20261210/control.bin");
-    assert_eq!(decode_physical(control, 11)?.data, b"string\0");
+    assert_eq!(
+        decode_physical(control, 11, hminfo::Probe::Control)?.data,
+        b"string\0"
+    );
     let global = include_bytes!("fixtures/hminfo-stock-idle-20261210/global.bin");
     assert_eq!(
-        physical_lines(global, 12, Selector::Global)?,
+        physical_lines(global, 12, hminfo::Probe::Global)?,
         [
             Line::Global {
                 timer: 0,
@@ -395,21 +398,24 @@ fn original_stock_idle_snapshots_across_wire_sequence_wrap() -> Result<(), Error
             Line::Timer(1),
         ]
     );
-    for (seq, raw) in [
+    for (seq, band, raw) in [
         (
             13,
+            hminfo::ProbeBand::Zero,
             include_bytes!("fixtures/hminfo-stock-idle-20261210/station-0.bin"),
         ),
         (
             14,
+            hminfo::ProbeBand::One,
             include_bytes!("fixtures/hminfo-stock-idle-20261210/station-1.bin"),
         ),
         (
             15,
+            hminfo::ProbeBand::Two,
             include_bytes!("fixtures/hminfo-stock-idle-20261210/station-2.bin"),
         ),
     ] {
-        let record = decode_physical(raw, seq)?;
+        let record = decode_physical(raw, seq, hminfo::Probe::Station(band))?;
         assert_eq!(record.data, []);
         assert!(record.body[8..].starts_with(b"hminfo\0"));
         assert!(matches!(
@@ -420,7 +426,7 @@ fn original_stock_idle_snapshots_across_wire_sequence_wrap() -> Result<(), Error
     }
     let airtime = include_bytes!("fixtures/hminfo-stock-idle-20261210/airtime.bin");
     assert_eq!(
-        physical_lines(airtime, 1, Selector::Airtime)?,
+        physical_lines(airtime, 1, hminfo::Probe::Airtime)?,
         [
             Line::AirtimeMode([0, 0, 250, 500]),
             Line::Airtime([0, 0, 0]),
@@ -430,7 +436,7 @@ fn original_stock_idle_snapshots_across_wire_sequence_wrap() -> Result<(), Error
     );
     let interference = include_bytes!("fixtures/hminfo-stock-idle-20261210/interference.bin");
     assert_eq!(
-        physical_lines(interference, 2, Selector::Interference)?,
+        physical_lines(interference, 2, hminfo::Probe::Interference)?,
         [
             Line::Obss([1, 0, 50, 50, 50, 0, 0, 0]),
             Line::Noise([1, 0, 0, 50, 50, 50, 0, 0, 0]),
@@ -439,7 +445,7 @@ fn original_stock_idle_snapshots_across_wire_sequence_wrap() -> Result<(), Error
     );
     let throughput = include_bytes!("fixtures/hminfo-stock-idle-20261210/throughput.bin");
     assert_eq!(
-        physical_lines(throughput, 3, Selector::Throughput)?,
+        physical_lines(throughput, 3, hminfo::Probe::Throughput)?,
         [
             Line::Throughput {
                 band: 2,
@@ -455,7 +461,10 @@ fn original_stock_idle_snapshots_across_wire_sequence_wrap() -> Result<(), Error
             },
         ]
     );
-    assert_eq!(decode_physical(airtime, 15), Err(Error::Sequence));
+    assert_eq!(
+        decode_physical(airtime, 15, hminfo::Probe::Airtime),
+        Err(Error::Sequence)
+    );
     Ok(())
 }
 
@@ -519,8 +528,11 @@ fn original_associated_snapshots_are_not_traffic_measurements() -> Result<(), Er
         ),
         (false, [2, 3, 4, 5, 6, 7, 8, 9], captures!("single-after")),
     ] {
-        assert_eq!(decode_physical(packets[0], seqs[0])?.data, b"string\0");
-        let global = decode_physical(packets[1], seqs[1])?;
+        assert_eq!(
+            decode_physical(packets[0], seqs[0], hminfo::Probe::Control)?.data,
+            b"string\0"
+        );
+        let global = decode_physical(packets[1], seqs[1], hminfo::Probe::Global)?;
         let Snapshot::Complete(lines) = global.snapshot(Selector::Global)? else {
             return Err(Error::Snapshot);
         };
@@ -545,15 +557,13 @@ fn original_associated_snapshots_are_not_traffic_measurements() -> Result<(), Er
             (3, None),
             (4, mlo.then_some([1, 5_950_000, 0])),
         ] {
-            let sequence =
-                wireless_mt7925::mcu::Sequence::new(seqs[index]).ok_or(Error::Sequence)?;
             let band = [
                 hminfo::ProbeBand::Zero,
                 hminfo::ProbeBand::One,
                 hminfo::ProbeBand::Two,
             ][index - 2];
             let record =
-                hminfo::Probe::Station(band).decode_response(&packets[index][4..], sequence)?;
+                decode_physical(packets[index], seqs[index], hminfo::Probe::Station(band))?;
             match (identity, record.snapshot(Selector::Station)?) {
                 (Some(identity), Snapshot::Complete(lines)) => assert_eq!(
                     lines.collect::<Result<Vec<_>, _>>()?,
@@ -568,30 +578,33 @@ fn original_associated_snapshots_are_not_traffic_measurements() -> Result<(), Er
         }
         // Both actual ping trials moved substantial traffic. The sampled
         // algorithm fields nevertheless remained identical to idle.
-        for (index, selector, idle, idle_seq) in [
+        for (index, probe, idle, idle_seq) in [
             (
                 5,
-                Selector::Airtime,
+                hminfo::Probe::Airtime,
                 include_bytes!("fixtures/hminfo-stock-idle-20261210/airtime.bin"),
                 1,
             ),
             (
                 6,
-                Selector::Interference,
+                hminfo::Probe::Interference,
                 include_bytes!("fixtures/hminfo-stock-idle-20261210/interference.bin"),
                 2,
             ),
             (
                 7,
-                Selector::Throughput,
+                hminfo::Probe::Throughput,
                 include_bytes!("fixtures/hminfo-stock-idle-20261210/throughput.bin"),
                 3,
             ),
         ] {
-            let record = decode_physical(packets[index], seqs[index])?;
-            let idle = decode_physical(idle, idle_seq)?;
+            let record = decode_physical(packets[index], seqs[index], probe)?;
+            let idle = decode_physical(idle, idle_seq, probe)?;
             assert_eq!(record.data, idle.data);
-            assert!(matches!(record.snapshot(selector)?, Snapshot::Complete(_)));
+            assert!(matches!(
+                record.snapshot(probe.selector().ok_or(Error::Snapshot)?)?,
+                Snapshot::Complete(_)
+            ));
         }
     }
     Ok(())
@@ -601,10 +614,13 @@ fn original_associated_snapshots_are_not_traffic_measurements() -> Result<(), Er
 fn original_native_idle_replies_preserve_preinterface_firmware_state() -> Result<(), Error> {
     use hminfo::Snapshot;
     let control = include_bytes!("fixtures/hminfo-native-idle-20261210/control.bin");
-    assert_eq!(decode_physical(control, 9)?.data, b"string\0");
+    assert_eq!(
+        decode_physical(control, 9, hminfo::Probe::Control)?.data,
+        b"string\0"
+    );
     let global = include_bytes!("fixtures/hminfo-native-idle-20261210/global.bin");
     assert_eq!(
-        physical_lines(global, 10, Selector::Global)?,
+        physical_lines(global, 10, hminfo::Probe::Global)?,
         [
             Line::Global {
                 timer: 0,
@@ -619,69 +635,75 @@ fn original_native_idle_replies_preserve_preinterface_firmware_state() -> Result
             Line::Timer(0),
         ]
     );
-    for (seq, raw) in [
+    for (seq, band, raw) in [
         (
             11,
+            hminfo::ProbeBand::Zero,
             include_bytes!("fixtures/hminfo-native-idle-20261210/station-0.bin"),
         ),
         (
             12,
+            hminfo::ProbeBand::One,
             include_bytes!("fixtures/hminfo-native-idle-20261210/station-1.bin"),
         ),
         (
             13,
+            hminfo::ProbeBand::Two,
             include_bytes!("fixtures/hminfo-native-idle-20261210/station-2.bin"),
         ),
     ] {
-        let record = decode_physical(raw, seq)?;
+        let record = decode_physical(raw, seq, hminfo::Probe::Station(band))?;
         assert_eq!(record.data, []);
         assert!(matches!(
             record.snapshot(Selector::Station),
             Ok(Snapshot::EmptyStation)
         ));
     }
-    for (native, seq, stock, stock_seq, selector) in [
+    for (native, seq, stock, stock_seq, probe) in [
         (
             include_bytes!("fixtures/hminfo-native-idle-20261210/airtime.bin"),
             14,
             include_bytes!("fixtures/hminfo-stock-idle-20261210/airtime.bin"),
             1,
-            Selector::Airtime,
+            hminfo::Probe::Airtime,
         ),
         (
             include_bytes!("fixtures/hminfo-native-idle-20261210/interference.bin"),
             15,
             include_bytes!("fixtures/hminfo-stock-idle-20261210/interference.bin"),
             2,
-            Selector::Interference,
+            hminfo::Probe::Interference,
         ),
         (
             include_bytes!("fixtures/hminfo-native-idle-20261210/throughput.bin"),
             1,
             include_bytes!("fixtures/hminfo-stock-idle-20261210/throughput.bin"),
             3,
-            Selector::Throughput,
+            hminfo::Probe::Throughput,
         ),
     ] {
         // Independent drivers and transaction sequences preserve identical
         // declared diagnostic data and the same complete interpretation.
         assert_eq!(
-            decode_physical(native, seq)?.data,
-            decode_physical(stock, stock_seq)?.data
+            decode_physical(native, seq, probe)?.data,
+            decode_physical(stock, stock_seq, probe)?.data
         );
         assert_eq!(
-            physical_lines(native, seq, selector)?,
-            physical_lines(stock, stock_seq, selector)?
+            physical_lines(native, seq, probe)?,
+            physical_lines(stock, stock_seq, probe)?
         );
     }
-    assert_eq!(decode_physical(global, 9), Err(Error::Sequence));
+    assert_eq!(
+        decode_physical(global, 9, hminfo::Probe::Global),
+        Err(Error::Sequence)
+    );
     Ok(())
 }
 
 #[test]
 fn original_native_bss_retirement_diagnostics_do_not_imply_hmlo_activity() -> Result<(), Error> {
     let baseline = include_bytes!("fixtures/hminfo-native-idle-20261210/global.bin");
-    let expected = physical_lines(baseline, 10, Selector::Global)?;
+    let expected = physical_lines(baseline, 10, hminfo::Probe::Global)?;
     for (seq, first, second) in [
         (
             9,
@@ -700,10 +722,10 @@ fn original_native_bss_retirement_diagnostics_do_not_imply_hmlo_activity() -> Re
         ),
     ] {
         assert_eq!(first, second);
-        assert_eq!(physical_lines(first, seq, Selector::Global)?, expected);
+        assert_eq!(physical_lines(first, seq, hminfo::Probe::Global)?, expected);
         assert_eq!(
-            decode_physical(first, seq)?.data,
-            decode_physical(baseline, 10)?.data
+            decode_physical(first, seq, hminfo::Probe::Global)?.data,
+            decode_physical(baseline, 10, hminfo::Probe::Global)?.data
         );
     }
     Ok(())
