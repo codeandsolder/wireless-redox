@@ -172,17 +172,15 @@ impl Bss {
             data_peer::Progress::Wait { retry_ms } => Ok(Progress::Wait { retry_ms }),
             data_peer::Progress::Response { deadline_ms } => Ok(Progress::Response { deadline_ms }),
             data_peer::Progress::Mapped => {
-                let storage =
-                    KBox::new_uninit(GFP_KERNEL).map_err(|error| Failure::Kernel(error.into()))?;
                 let local = local.ap_self().map_err(Failure::Kernel)?;
-                self.ap = Some(storage.write(Ap::new(
+                self.ap = Some(Ap::new(
                     registry,
                     self.socket,
                     self.target,
                     binding,
                     local,
                     associations,
-                )?));
+                )?);
                 Ok(Progress::Ready)
             }
             _ => Err(Failure::Kernel(EBUSY)),

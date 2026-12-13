@@ -74,6 +74,7 @@ pub(crate) struct Ap {
     identity: LinkIdentity,
     intent: Option<StartIntent>,
     port_policy: Option<PortPolicy>,
+    control_port: Option<wireless_cfg80211::runtime::control_port::ap::Binding>,
     pending: Option<Pending>,
 }
 
@@ -133,6 +134,7 @@ pub(crate) struct PeerData<'a> {
 }
 
 impl Ap {
+    #[inline(never)]
     pub(crate) fn new<I: ProfileSource>(
         registry: &Registry<'_, I>,
         socket: Socket,
@@ -140,7 +142,7 @@ impl Ap {
         provision: data_vdev::Binding,
         self_peer: ApSelf,
         association_capacity: usize,
-    ) -> Outcome<Self> {
+    ) -> Outcome<KBox<Self>> {
         let mut shared = KBox::new(
             wireless_core::ap(target.id().wire(), Role::Ap, association_capacity, 1)
                 .map_err(Failure::Kernel)?,
@@ -159,7 +161,9 @@ impl Ap {
         if binding.inventory() != provision.link() || !self_peer.matches(provision) {
             return Err(Failure::State(ApError::Stale));
         }
-        Ok(Self {
+        KBox::new_uninit(GFP_KERNEL)
+            .map_err(|error| Failure::Kernel(error.into()))?
+            .write_init(try_init!(Self {
             shared,
             binding,
             provision,
@@ -168,8 +172,9 @@ impl Ap {
             identity,
             intent: None,
             port_policy: None,
+            control_port: None,
             pending: None,
-        })
+        } ? Failure))
     }
 
     pub(crate) const fn target(&self) -> VifTarget {
@@ -194,6 +199,13 @@ impl Ap {
             vdev: self.provision,
             policy: self.port_policy.ok_or(Failure::State(ApError::Stale))?,
         })
+    }
+
+    pub(crate) fn control_port(
+        &self,
+    ) -> Outcome<wireless_cfg80211::runtime::control_port::ap::Binding> {
+        self.data()?;
+        self.control_port.ok_or(Failure::State(ApError::Stale))
     }
 
     pub(crate) fn phase(&self) -> Outcome<Phase> {
@@ -293,6 +305,7 @@ impl Ap {
         &mut self,
         runtime: &Runtime<'_, P>,
         authority: &mut Authority<'_, '_, '_, I, R>,
+        socket: Socket,
         request: &ap::Start<'_>,
         grant: &mut Option<KBox<Grant>>,
     ) -> Outcome<()> {
@@ -333,6 +346,16 @@ impl Ap {
             (0, _) | (1, ManagementProtection::Required) | (2, ManagementProtection::Capable) => (),
             _ => return Err(Failure::State(ApError::Template)),
         }
+        // The socket owning netlink control-port traffic is the START_AP
+        // requester, not necessarily the interface creator.
+        let control_port = wireless_cfg80211::runtime::control_port::ap::Binding::new(
+            authority.registry,
+            self.binding,
+            socket,
+            request,
+            port_policy,
+        )
+        .map_err(Failure::Dispatch)?;
         let scratch = scratch(
             intent
                 .validate(self.target(), self.provision.address(), frame)
@@ -375,6 +398,7 @@ impl Ap {
         }
         self.intent = Some(intent);
         self.port_policy = Some(port_policy);
+        self.control_port = Some(control_port);
         Ok(())
     }
 
@@ -528,6 +552,7 @@ impl Ap {
         if pending.operation == Operation::Stop {
             self.intent = None;
             self.port_policy = None;
+            self.control_port = None;
         }
         self.pending = None;
         Ok(retired)
@@ -553,6 +578,7 @@ impl Ap {
         self.pending = None;
         self.intent = None;
         self.port_policy = None;
+        self.control_port = None;
         Ok(retained)
     }
 
@@ -570,6 +596,7 @@ impl Ap {
         if self.phase()? == Phase::Stopped {
             self.intent = None;
             self.port_policy = None;
+            self.control_port = None;
         }
         self.pending = None;
         Ok(retired)

@@ -748,6 +748,7 @@ impl<P: htc::Protocol> PairOps for Ops<'_, P> {
         Ok(now_ns()?)
     }
 
+    #[inline(never)]
     fn observe(
         &mut self,
         setup: Setup,
@@ -769,6 +770,7 @@ impl<P: htc::Protocol> PairOps for Ops<'_, P> {
         })?)
     }
 
+    #[inline(never)]
     fn consume_initiation(
         &mut self,
         observation: Observation,
@@ -781,6 +783,7 @@ impl<P: htc::Protocol> PairOps for Ops<'_, P> {
         })?)
     }
 
+    #[inline(never)]
     fn publish_start(&mut self, start: Start) -> core::result::Result<bool, OperationError> {
         let index = self.members.index(start.setup())?;
         self.members
@@ -788,6 +791,7 @@ impl<P: htc::Protocol> PairOps for Ops<'_, P> {
             .map_err(OperationError::Hif)
     }
 
+    #[inline(never)]
     fn host_stage(&mut self, permit: &StagePermit) -> core::result::Result<bool, OperationError> {
         self.members.stage(permit)?;
         // Host joins may sleep. Do not retain either powered or HIF
@@ -797,6 +801,7 @@ impl<P: htc::Protocol> PairOps for Ops<'_, P> {
             .advance(self.host, permit, &mut self.members, &mut self.host_wake)?)
     }
 
+    #[inline(never)]
     fn acknowledge(&mut self, ack: Acknowledgement) -> core::result::Result<(), OperationError> {
         Ok(self
             .members

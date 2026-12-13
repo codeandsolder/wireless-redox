@@ -72,7 +72,7 @@ static WAVE_NEW: fn(
     super::data_vdev::Binding,
     super::data_peer::ApSelf,
     usize,
-) -> WaveResult<WaveAp> = WaveAp::new;
+) -> WaveResult<KBox<WaveAp>> = WaveAp::new;
 #[used]
 static WAVE_PAIR_FAIL: fn(
     &mut WavePeer,
@@ -259,6 +259,7 @@ static WAVE_AP_START: fn(
     &mut WaveAp,
     &Live<'_>,
     &mut ApAuthority<'_, '_, '_>,
+    wireless_cfg80211::dispatch::Socket,
     &wireless_cfg80211::dispatch::ap::Start<'_>,
     &mut Option<ApGrant>,
 ) -> WaveResult<()> = WaveAp::start;
