@@ -12,9 +12,8 @@ use wireless_ath12k::{
     wmi_init::MemoryProfile,
 };
 
-#[allow(dead_code)]
 #[path = "support/wmi_init.rs"]
-mod wmi_fixture;
+pub mod wmi_fixture;
 
 const BOOT: BootIdentity = BootIdentity {
     device: NonZeroU64::MIN,

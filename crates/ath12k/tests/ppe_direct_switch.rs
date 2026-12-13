@@ -19,7 +19,7 @@ use wireless_ath12k::{
 #[path = "support/quiescence.rs"]
 mod quiescence;
 
-#[path = "support/umac_recovery.rs"]
+#[path = "support/umac_recovery_runner.rs"]
 mod umac_recovery;
 
 #[path = "support/ppe_owner_fixture.rs"]
@@ -2463,6 +2463,14 @@ fn assert_retained_recovery_trace(trace: &Rc<RefCell<Trace>>) {
     )));
 }
 
+fn retire_recovered_node(mut owner: TestOwner) -> Result<(), String> {
+    check(owner.stop(&mut ()))?;
+    assert!(check(owner.poll_fence(&mut ()))?);
+    check(owner.drain_tx(DrainMode::Restart, drop))?;
+    drop(check(Owner::retire(&mut Some(owner), &mut ()))?);
+    Ok(())
+}
+
 #[test]
 fn retained_ppe_recovery_joins_owners_and_waits_for_both_final_acks() -> Result<(), String> {
     use std::cell::Cell;
@@ -2564,11 +2572,7 @@ fn retained_ppe_recovery_joins_owners_and_waits_for_both_final_acks() -> Result<
         Ok(true)
     })?;
     assert_retained_recovery_trace(&trace);
-    check(owner.stop(&mut ()))?;
-    assert!(check(owner.poll_fence(&mut ()))?);
-    check(owner.drain_tx(DrainMode::Restart, drop))?;
-    drop(check(Owner::retire(&mut Some(owner), &mut ()))?);
-    Ok(())
+    retire_recovered_node(owner)
 }
 
 #[test]

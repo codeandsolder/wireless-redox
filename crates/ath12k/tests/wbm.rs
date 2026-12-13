@@ -635,7 +635,7 @@ fn rejected_terminal_handoff_preserves_exact_detached_receipt() -> Result<(), St
     Ok(())
 }
 
-#[path = "support/umac_recovery.rs"]
+#[path = "support/umac_recovery_runner.rs"]
 mod recovery_fixture;
 
 fn paired_boots() -> Result<[BootIdentity; 2], String> {
