@@ -165,6 +165,13 @@ struct Session {
     abort: bool,
 }
 
+#[derive(Debug)]
+enum Reservation {
+    Free,
+    Preparing(NonZeroU64, preload::Preload),
+    Routed(Session),
+}
+
 /// Single original physical route controller. Retain the controller on
 /// uncertain publication or retirement; dropping it is not a reset fence.
 #[must_use = "retain the original route owner through restoration or physical reset"]
@@ -173,8 +180,7 @@ pub struct Owner {
     profile: Profile,
     next: u64,
     last_session: u64,
-    active: Option<Session>,
-    preparing: Option<(NonZeroU64, preload::Preload)>,
+    reservation: Reservation,
     faulted: bool,
 }
 
@@ -186,8 +192,7 @@ impl Owner {
             profile,
             next: 0,
             last_session: 0,
-            active: None,
-            preparing: None,
+            reservation: Reservation::Free,
             faulted: false,
         }
     }
@@ -201,15 +206,28 @@ impl Owner {
     /// Whether the pre-negotiation reservation or host route journal remains retained.
     #[must_use = "do not release session or BAR ownership before restoration"]
     pub const fn active(&self) -> bool {
-        self.active.is_some() || self.preparing.is_some()
+        !matches!(self.reservation, Reservation::Free)
+    }
+
+    const fn routed(&self) -> Option<&Session> {
+        match &self.reservation {
+            Reservation::Routed(session) => Some(session),
+            _ => None,
+        }
+    }
+
+    const fn routed_mut(&mut self) -> Option<&mut Session> {
+        match &mut self.reservation {
+            Reservation::Routed(session) => Some(session),
+            _ => None,
+        }
     }
 
     fn session<E>(&self, serial: NonZeroU64) -> Result<&Session, Error<E>> {
         if self.faulted {
             return Err(Error::Recovery);
         }
-        self.active
-            .as_ref()
+        self.routed()
             .filter(|s| s.serial == serial)
             .ok_or(Error::Identity)
     }
@@ -217,7 +235,7 @@ impl Owner {
     const fn fault<T, E>(&mut self, result: Result<T, Error<E>>) -> Result<T, Error<E>> {
         if result.is_err() {
             self.faulted = true;
-            if let Some(session) = self.active.as_mut() {
+            if let Some(session) = self.routed_mut() {
                 session.coefficients = None;
                 session.preloaded_selector = None;
             }
@@ -258,7 +276,7 @@ impl Owner {
             result?
         };
         self.last_session = session.get();
-        self.preparing = Some((session, prepared));
+        self.reservation = Reservation::Preparing(session, prepared);
         Ok(())
     }
 
@@ -309,11 +327,12 @@ impl Owner {
         if self.faulted {
             return Err(WorkError::Route(Error::Recovery));
         }
-        let (_, preparation) = self
-            .preparing
-            .as_mut()
-            .filter(|(serial, _)| *serial == session)
-            .ok_or(WorkError::Route(Error::Identity))?;
+        let Reservation::Preparing(serial, preparation) = &mut self.reservation else {
+            return Err(WorkError::Route(Error::Identity));
+        };
+        if *serial != session {
+            return Err(WorkError::Route(Error::Identity));
+        }
         if !cancel && preparation.cancelling() {
             return Err(WorkError::Route(Error::State));
         }
@@ -321,7 +340,7 @@ impl Owner {
         match result {
             Ok(done) => {
                 if done && cancel {
-                    self.preparing = None;
+                    self.reservation = Reservation::Free;
                 }
                 Ok(done)
             }
@@ -353,24 +372,32 @@ impl Owner {
         if self.faulted {
             return Err(Error::Recovery);
         }
-        if self.active.is_some() || self.profile.0 != epoch {
+        if self.profile.0 != epoch {
             return Err(Error::State);
         }
-        let prepared = match &self.preparing {
-            Some((serial, preparation)) if *serial == session => {
+        let prepared = match &self.reservation {
+            Reservation::Preparing(serial, preparation) if *serial == session => {
                 Some(preparation.completed().ok_or(Error::State)?)
             }
-            Some(_) => return Err(Error::Identity),
-            None if session.get() > self.last_session => None,
-            None => return Err(Error::State),
+            Reservation::Preparing(..) => return Err(Error::Identity),
+            Reservation::Free if session.get() > self.last_session => None,
+            _ => return Err(Error::State),
         };
-        let original = read(registers, ROUTE)?;
-        if original != STOCK
-            || read(registers, READY)? & STATUS != IDLE
-            || physical(registers, STATE)? != 6
-        {
-            return Err(Error::State);
-        }
+        let observed = registers.scoped(|regs| {
+            let original = read(regs, ROUTE)?;
+            if original != STOCK
+                || read(regs, READY)? & STATUS != IDLE
+                || physical(regs, STATE)? != 6
+            {
+                return Err(Error::State);
+            }
+            Ok(original)
+        });
+        let original = if registers.is_faulted() {
+            self.fault(observed)?
+        } else {
+            observed?
+        };
         let (coefficients, preloaded_selector) = if let Some((image, marker)) = prepared {
             let result = registers.scoped(|registers| {
                 preload::verify_marker(registers, marker)?;
@@ -393,8 +420,7 @@ impl Owner {
         self.last_session = session.get();
         // Transition the retained reservation into the physical route
         // journal before the potentially ambiguous posted write.
-        self.preparing = None;
-        self.active = Some(Session {
+        self.reservation = Reservation::Routed(Session {
             serial: session,
             since: 0,
             original,
@@ -417,7 +443,7 @@ impl Owner {
                 Ok(())
             });
         self.fault(result)?;
-        self.active.as_mut().ok_or(Error::State)?.since = now();
+        self.routed_mut().ok_or(Error::State)?.since = now();
         Ok(())
     }
 
@@ -453,8 +479,7 @@ impl Owner {
             if now < held.latest_at || observation != held.snapshot.observation {
                 return self.fault(Err(Error::Identity));
             }
-            self.active
-                .as_mut()
+            self.routed_mut()
                 .ok_or(Error::State)?
                 .held
                 .as_mut()
@@ -476,7 +501,7 @@ impl Owner {
             },
             observation,
         };
-        let active = self.active.as_mut().ok_or(Error::State)?;
+        let active = self.routed_mut().ok_or(Error::State)?;
         active.held = Some(Held {
             snapshot,
             window,
@@ -535,8 +560,7 @@ impl Owner {
         let engine = ReportTransaction::new(snapshot.owner, input, history, poll_budget)
             .map_err(|_| Error::Input)?;
         let held = self
-            .active
-            .as_mut()
+            .routed_mut()
             .ok_or(Error::State)?
             .held
             .as_mut()
@@ -648,7 +672,7 @@ impl Owner {
         if registers.is_faulted() {
             self.faulted = true;
             transaction.state = WorkState::Done;
-            if let Some(active) = self.active.as_mut() {
+            if let Some(active) = self.routed_mut() {
                 active.coefficients = None;
                 active.preloaded_selector = None;
             }
@@ -692,7 +716,7 @@ impl Owner {
                     transaction.state = WorkState::Done;
                     self.faulted = true;
                 }
-                if let Some(active) = self.active.as_mut() {
+                if let Some(active) = self.routed_mut() {
                     active.coefficients = None;
                     active.preloaded_selector = None;
                     active.selector = SelectorWitness::default();
@@ -730,7 +754,7 @@ impl Owner {
             .engine
             .retire(&mut io)
             .map_err(WorkError::Retire)?;
-        let active = self.active.as_mut().ok_or(WorkError::Route(Error::State))?;
+        let active = self.routed_mut().ok_or(WorkError::Route(Error::State))?;
         let retired_at = now();
         if retired_at < latest_at || retired_at <= prior_cutoff {
             return self.fault(Err(Error::Identity)).map_err(WorkError::Route);
@@ -773,7 +797,7 @@ impl Owner {
         transaction.state = WorkState::Done;
         io.acknowledge(transaction.owner)
             .map_err(WorkError::Route)?;
-        let active = self.active.as_mut().ok_or(WorkError::Route(Error::State))?;
+        let active = self.routed_mut().ok_or(WorkError::Route(Error::State))?;
         active.coefficients = None;
         active.preloaded_selector = None;
         active.residual = None;
@@ -799,7 +823,7 @@ impl Owner {
             return Err(Error::Identity);
         }
         self.acknowledge(registers, snapshot)?;
-        let active = self.active.as_mut().ok_or(Error::State)?;
+        let active = self.routed_mut().ok_or(Error::State)?;
         active.coefficients = None;
         active.preloaded_selector = None;
         active.residual = None;
@@ -825,7 +849,7 @@ impl Owner {
             Ok(())
         })();
         self.fault(result)?;
-        let session = self.active.as_mut().ok_or(Error::State)?;
+        let session = self.routed_mut().ok_or(Error::State)?;
         session.held = None;
         session.last_phy = Some(snapshot.observation.phy);
         Ok(())
@@ -859,7 +883,7 @@ impl Owner {
             Ok(())
         })();
         self.fault(result)?;
-        self.active = None;
+        self.reservation = Reservation::Free;
         Ok(())
     }
 }
@@ -1060,8 +1084,7 @@ impl<B: mmio::Io, D: FnMut(u32)> Engine<'_, B, D> {
             return Err(Error::Recovery);
         }
         self.route
-            .active
-            .as_ref()
+            .routed()
             .and_then(|s| s.held)
             .filter(|h| h.admitted && h.snapshot.owner == self.owner)
             .map(|h| h.snapshot)
@@ -1069,15 +1092,10 @@ impl<B: mmio::Io, D: FnMut(u32)> Engine<'_, B, D> {
     }
 
     fn qualify_phy_page(&mut self) -> Result<(), Error<B::Error>> {
-        if self.route.active.as_ref().is_some_and(|s| s.page.is_some()) {
+        if self.route.routed().is_some_and(|s| s.page.is_some()) {
             return Ok(());
         }
-        if let Some(marker) = self
-            .route
-            .active
-            .as_ref()
-            .and_then(|s| s.preloaded_selector)
-        {
+        if let Some(marker) = self.route.routed().and_then(|s| s.preloaded_selector) {
             // Before any measurement writes, re-observe the marker under
             // the held report. Later batches can legitimately be busy;
             // the first estimator selector read independently checks it.
@@ -1093,7 +1111,7 @@ impl<B: mmio::Io, D: FnMut(u32)> Engine<'_, B, D> {
         let snapshot = self.snapshot()?;
         let result = verify(self.registers, snapshot);
         self.route.fault(result)?;
-        self.route.active.as_mut().ok_or(Error::State)?.page = Some(page);
+        self.route.routed_mut().ok_or(Error::State)?.page = Some(page);
         Ok(())
     }
 
@@ -1125,15 +1143,13 @@ impl<B: mmio::Io, D: FnMut(u32)> EngineIo for Engine<'_, B, D> {
 
     fn selector_readback(&self) -> SelectorReadback {
         self.route
-            .active
-            .as_ref()
+            .routed()
             .map_or(SelectorReadback::Live, |s| s.selector.readback())
     }
 
     fn take_resident_coefficients(&mut self, banks: Banks) -> Option<CoefficientImage> {
         self.route
-            .active
-            .as_mut()?
+            .routed_mut()?
             .coefficients
             .take()
             .filter(|(original, _)| *original == banks)
@@ -1143,7 +1159,7 @@ impl<B: mmio::Io, D: FnMut(u32)> EngineIo for Engine<'_, B, D> {
     fn retain_coefficients(&mut self, banks: Banks, image: CoefficientImage) {
         if self.retired
             && !self.route.faulted
-            && let Some(session) = self.route.active.as_mut()
+            && let Some(session) = self.route.routed_mut()
         {
             session.coefficients = Some((banks, image));
         }
@@ -1155,19 +1171,20 @@ impl<B: mmio::Io, D: FnMut(u32)> EngineIo for Engine<'_, B, D> {
         if address == INDEXED_SELECTOR
             && let Some(marker) = self
                 .route
-                .active
-                .as_mut()
+                .routed_mut()
                 .and_then(|s| s.preloaded_selector.take())
         {
             // The first real selector read is after report preparation,
             // and before the estimator's own first indexed write.
-            if !matches!(&result, Ok(actual) if *actual == marker) {
-                return self.route.fault(Err(Error::Identity));
+            match &result {
+                Ok(actual) if *actual == marker => {}
+                Ok(_) => return self.route.fault(Err(Error::Identity)),
+                Err(_) => return self.route.fault(result),
             }
         }
         if address == INDEXED_SELECTOR
             && let Some(requested) = self.selector_request.take()
-            && let Some(session) = self.route.active.as_mut()
+            && let Some(session) = self.route.routed_mut()
         {
             if let Ok(actual) = &result {
                 session.selector.observe(requested, *actual);
@@ -1187,8 +1204,7 @@ impl<B: mmio::Io, D: FnMut(u32)> EngineIo for Engine<'_, B, D> {
         if address == INDEXED_SELECTOR
             && self
                 .route
-                .active
-                .as_ref()
+                .routed()
                 .is_some_and(|s| s.preloaded_selector.is_some())
         {
             return self.route.fault(Err(Error::Identity));

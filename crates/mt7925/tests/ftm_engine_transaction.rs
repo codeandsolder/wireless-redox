@@ -2103,7 +2103,7 @@ mod physical_route {
             })
         }
 
-        fn idle_for_preload(&mut self, ready: u32) {
+        fn idle_for_preload(&self, ready: u32) {
             let mut bus = self.bus.borrow_mut();
             bus.ready = ready;
             bus.device.registers.insert(STATE, 1);
@@ -2142,7 +2142,7 @@ mod physical_route {
             Err("preload did not finish".into())
         }
 
-        fn negotiated(&mut self) {
+        fn negotiated(&self) {
             let mut bus = self.bus.borrow_mut();
             bus.ready = 0xe000_0012;
             bus.device.registers.insert(STATE, 6);
@@ -2421,6 +2421,88 @@ mod physical_route {
             assert_eq!(bus.acks, 0);
             assert_eq!(bus.device.uploads, 1345);
             assert_eq!((bus.l1, bus.l2), (0x1234, 0x8765_4320));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn preloaded_inverted_image_is_replaced_for_normal_report() -> Result<(), String> {
+        let mut f = Fixture::new()?;
+        f.idle_for_preload(0x4000_0000);
+        f.reserve(1, 1)?;
+        f.finish_preload()?;
+        assert_eq!(f.bus.borrow().device.register(SELECTOR), 0x01e0_1c04);
+        f.negotiated();
+        f.begin()?;
+        let snapshot = f.hold(110)?;
+        let mut tx = f.admit(110, snapshot, [Fixture::candidate(105)?])?;
+        for _ in 0..1000 {
+            if f.service(&mut tx)?.is_some() {
+                break;
+            }
+        }
+        let bus = f.bus.borrow();
+        assert_eq!(bus.acks, 1);
+        assert_eq!(bus.device.uploads, 2689);
+        let expected = include_bytes!("ftm/engine-coefficients.bin")
+            .chunks_exact(4)
+            .take(1344)
+            .map(|w| {
+                (u32::from(u16::from_le_bytes([w[0], w[1]])) << 17)
+                    | (u32::from(u16::from_le_bytes([w[2], w[3]])) << 5)
+                    | 0x14
+            });
+        let actual = bus
+            .device
+            .write_log
+            .iter()
+            .filter(|(addr, word)| *addr == SELECTOR && word & 0x1e == 0x14)
+            .skip(1345)
+            .map(|(_, word)| word & !1);
+        assert!(actual.eq(expected));
+        Ok(())
+    }
+
+    #[test]
+    fn uncertain_idle_write_or_poll_keeps_reservation_for_recovery() -> Result<(), String> {
+        for failure in 0..4 {
+            let mut f = Fixture::new()?;
+            f.idle_for_preload(0x2000_0000);
+            let polls = if failure == 3 { 1 } else { 30_000 };
+            check(f.owner.reserve_preload(
+                &mut f.registers,
+                EPOCH,
+                NonZeroU64::MIN,
+                0,
+                0,
+                NonZeroU32::new(polls).ok_or("polls")?,
+            ))?;
+            {
+                let mut bus = f.bus.borrow_mut();
+                match failure {
+                    0 => bus.device.fail_write = Some(2),
+                    1 => bus.device.ignore_write = Some(1),
+                    2 => bus.fail_restore = true,
+                    _ => bus.device.stuck = true,
+                }
+            }
+            assert!(f.preload(32).is_err());
+            assert!(f.owner.active() && f.owner.faulted());
+            let writes = f.bus.borrow().device.writes;
+            assert!(f.preload(32).is_err());
+            assert!(
+                f.owner
+                    .cancel_preload(&mut f.registers, NonZeroU64::MIN, NonZeroU32::MIN, |_| {})
+                    .is_err()
+            );
+            let bus = f.bus.borrow();
+            assert_eq!(bus.device.writes, writes);
+            assert_eq!((bus.route, bus.route_writes, bus.acks), (0xd803, 0, 0));
+            if failure == 2 {
+                assert!(f.registers.is_faulted());
+            } else {
+                assert_eq!((bus.l1, bus.l2), (0x1234, 0x8765_4320));
+            }
         }
         Ok(())
     }
