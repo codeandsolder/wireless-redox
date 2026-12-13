@@ -1401,6 +1401,28 @@ impl PoweredStops {
         Ok(())
     }
 
+    /// Complete the original paired local shutdown while both mappings
+    /// are powered. This includes the reversible cache experiment, exact
+    /// OFF acknowledgements, parser flush and every original host ring
+    /// hold. It deliberately grants no physical fence or aggregate idle.
+    #[inline(never)]
+    pub(crate) fn complete_local_stop<P: htc::Protocol>(&mut self, pair: &Pair<'_, P>) -> Result {
+        self.pre_off.matches(pair)?;
+        if self
+            .pre_off
+            .cache_probe
+            .as_ref()
+            .and_then(|probe| probe.restored())
+            .is_none()
+        {
+            return Err(EBUSY);
+        }
+        self.flush_parser(pair)?;
+        self.halt_destinations(pair)?;
+        self.halt_general(pair)?;
+        Ok(())
+    }
+
     /// Reversible ordinary common idle diagnostic after the corrected
     /// REO trial, original WLAN OFF and every previously qualified local
     /// stop including parser cache-1. Retain the single cursor even when
@@ -1419,18 +1441,7 @@ impl PoweredStops {
             // authorizes repeating the experiment.
             return trial.outcome().ok_or(EBUSY);
         }
-        if self
-            .pre_off
-            .cache_probe
-            .as_ref()
-            .and_then(|probe| probe.restored())
-            .is_none()
-        {
-            return Err(EBUSY);
-        }
-        self.flush_parser(pair)?;
-        self.halt_destinations(pair)?;
-        self.halt_general(pair)?;
+        self.complete_local_stop(pair)?;
         // Mode 22 used 2000 polls; a separate monotonic deadline bounds
         // actual MMIO time. Give restoration an independent bounded pass.
         const BUDGET: u64 = 2_000_000_000;

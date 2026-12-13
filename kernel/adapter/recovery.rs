@@ -528,8 +528,82 @@ impl<B: Platform, P: htc::Protocol> ParkedDiagnostic for Device<B, P> {
                 *slot = Some(device.0.powered()?);
             }
         }
-        B::diagnose_powered_group(inventory, members)
+        B::diagnose_powered_group(inventory, members)?;
+        #[cfg(wireless_redox_powered_pas_trial)]
+        diagnose_retained_pas(inventory, devices)?;
+        Ok(())
     }
+}
+
+// Cold-only diagnostic continuation. The enclosing OwnedRecovery remains
+// parked at HaltPoweredDma; no call to advance or to a release/drain
+// operation follows this observation. Use the same firmware shutdown
+// operation as the real lifecycle, not a second owner or sysfs control.
+#[cfg(wireless_redox_powered_pas_trial)]
+#[inline(never)]
+fn diagnose_retained_pas<B: Platform, P: htc::Protocol>(
+    inventory: &Inventory,
+    devices: &mut [Option<Device<B, P>>; MAX_DEVICES],
+) -> Result {
+    use wireless_ath12k::ce_hw::Chip;
+    let mut members = devices.iter_mut().flatten();
+    let first = &mut *members.next().ok_or(EINVAL)?.0;
+    let second = &mut *members.next().ok_or(EINVAL)?.0;
+    if members.next().is_some() || inventory.boots().iter().flatten().count() != 2 {
+        return Err(EINVAL);
+    }
+    let (ahb, hybrid) = if first.resources.as_ref().ok_or(EINVAL)?.chip() == Chip::Ipq5332 {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    if ahb.resources.as_ref().ok_or(EINVAL)?.chip() != Chip::Ipq5332
+        || hybrid.resources.as_ref().ok_or(EINVAL)?.chip() != Chip::Qcn6432
+        || !inventory.contains(ahb.boot())
+        || !inventory.contains(hybrid.boot())
+    {
+        return Err(EINVAL);
+    }
+    report_pas_stage("before", &ahb.firmware, &hybrid.firmware, [false; 2])?;
+    pr_info!("Wave7 retained PAS stop begin: member=0\n");
+    ahb.shutdown(Shutdown::StopFirmware)?;
+    report_pas_stage("after-pd1", &ahb.firmware, &hybrid.firmware, [true, false])?;
+    pr_info!("Wave7 retained PAS stop begin: member=1\n");
+    hybrid.shutdown(Shutdown::StopFirmware)?;
+    report_pas_stage("after-pd2", &ahb.firmware, &hybrid.firmware, [true; 2])?;
+    pr_info!(
+        "Wave7 retained PAS trial completed; both children and root offline, DMA epoch retained\n"
+    );
+    Ok(())
+}
+
+#[cfg(wireless_redox_powered_pas_trial)]
+#[inline(never)]
+fn report_pas_stage(
+    phase: &str,
+    ahb: &remoteproc::UserPd,
+    hybrid: &remoteproc::UserPd,
+    stopped: [bool; 2],
+) -> Result {
+    let pairs = ahb.observe_retirement_group(hybrid, stopped)?;
+    for (member, pair) in pairs.into_iter().enumerate() {
+        pr_info!(
+            "Wave7 retained PAS state: phase={} member={} snapshot={:?}\n",
+            phase,
+            member,
+            pair
+        );
+    }
+    // GCC is the existing independently validated always-accessible
+    // provider. Never access a radio, PCIe or TCSR aperture after PAS.
+    let gcc = super::wave7_dma_fence::observe(ahb, hybrid)?;
+    pr_info!(
+        "Wave7 retained PAS GCC: phase={} registers={:#x?}\n",
+        phase,
+        gcc.registers
+    );
+    ahb.observe_retirement_group(hybrid, stopped)?;
+    Ok(())
 }
 
 /// The experimental cold-only paired suspend runs before the existing

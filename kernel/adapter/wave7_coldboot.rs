@@ -125,7 +125,19 @@ impl Platform for ColdBoot {
                 receipt
             );
         }
-        #[cfg(wireless_redox_powered_idle_trial)]
+        #[cfg(wireless_redox_powered_pas_trial)]
+        {
+            owner
+                .stops
+                .as_mut()
+                .ok_or(EINVAL)?
+                .complete_local_stop(&pair)?;
+            pr_info!("Wave7 paired local stop complete before retained PAS trial\n");
+        }
+        #[cfg(all(
+            wireless_redox_powered_idle_trial,
+            not(wireless_redox_powered_pas_trial)
+        ))]
         {
             use wireless_ath12k::dp_hw::idle_trial::Outcome;
             pr_info!(
