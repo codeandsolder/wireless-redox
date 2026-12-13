@@ -807,6 +807,89 @@ check_boot_policy_source() (
     printf 'Exact committed Wave7 boot policy: %s entries\n' "$count"
 )
 
+# Both the netifd wireless lifecycle policy and hostap support scripts
+# are copied by OpenWrt package install recipes, not compiled. A signed
+# archive and its exact image replay can nevertheless both contain an
+# older policy. Replay those actual recipes against the admitted source
+# and config, compare every archive entry, then match every installed
+# payload inode to that replay. The build context may differ from the
+# recipe source only in an explicitly isolated package regression.
+check_wireless_script_package_sources() (
+    local tree=$1 source_tree=$2 root=$3 repo=$4 keys=$5 scratch=$6 report=$7
+    local apk="$tree/staging_dir/host/bin/apk" scripts work package recipe
+    local version archive replay extract list revision
+    scripts=$(dirname "$(realpath "${BASH_SOURCE[0]}")")
+    check_clean_tree "$source_tree"
+    revision=$(git -C "$source_tree" rev-parse HEAD)
+    sha256sum -c --quiet "$scratch/installed-archives.sha256" ||
+        fail 'authenticated APK inputs changed before script source replay'
+    work=$(mktemp -d "$scratch/script-source.XXXXXXXX")
+    trap 'rm -rf -- "$work"' EXIT
+    umask 022
+    # Extract the actual committed recipe directories. Even an ignored
+    # file in a source checkout must not become an authorized payload.
+    mkdir "$work/source"
+    git -C "$source_tree" archive "$revision" -- \
+        package/network/config/wifi-scripts package/network/services/hostapd |
+        tar -xf - -C "$work/source" || fail 'cannot extract committed wireless install recipes'
+    for package in wifi-scripts hostapd-common; do
+        case "$package" in
+            wifi-scripts) recipe=package/network/config/wifi-scripts ;;
+            hostapd-common) recipe=package/network/services/hostapd ;;
+        esac
+        version=$(awk -F '\t' -v owner="$package" '$1==owner {print $2; n++} END {exit n!=1}' \
+            "$scratch/installed-identities") || fail "missing exact $package identity"
+        archive="$repo/$package-$version.apk"
+        "$apk" --keys-dir "$keys" --network=no --logfile=no verify "$archive" || return 1
+        replay="$work/$package-replay"
+        extract="$work/$package-extract"
+        mkdir "$replay" "$extract"
+        cat > "$work/replay.mk" <<'MAKE'
+define wave7-install-rule
+.PHONY: wave7-script-install
+wave7-script-install:
+$(call Package/$(VERIFY_PACKAGE)/install,$(VERIFY_DEST))
+endef
+$(eval $(wave7-install-rule))
+MAKE
+        make -s -C "$work/source/$recipe" "TOPDIR=$tree" -f Makefile -f "$work/replay.mk" \
+            "VERIFY_PACKAGE=$package" "VERIFY_DEST=$replay" -j1 wave7-script-install \
+            > "$work/$package-install.log" 2>&1 ||
+            { cat "$work/$package-install.log" >&2; fail "cannot replay $package install recipe"; }
+        "$apk" --allow-untrusted extract --destination "$extract" --no-chown "$archive" || return 1
+        # package-pack.mk adds the list after Package/install. Validate its
+        # precise file/link inventory independently of the packaging locale.
+        list="lib/apk/packages/$package.list"
+        test -f "$extract/$list" && test ! -L "$extract/$list" ||
+            fail "missing generated $package payload list"
+        (cd "$replay"; find . -type f,l -printf '/%P\n' | LC_ALL=C sort) > "$work/expected.list"
+        LC_ALL=C sort "$extract/$list" > "$work/actual.list"
+        cmp -s "$work/expected.list" "$work/actual.list" ||
+            fail "signed $package payload list differs from original recipe"
+        install -D -m 0644 "$extract/$list" "$replay/$list"
+        uv run --offline --no-project python -B "$scripts/wave7-root-inventory.py" \
+            "$replay" "$extract" "$work/$package-archive.json" ||
+            fail "signed $package payload differs from original recipe"
+        uv run --offline --no-project python -B "$scripts/wave7-root-inventory.py" \
+            --verify-payload "$replay" "$root" "$work/$package-image.json" ||
+            fail "installed $package payload differs from original recipe"
+    done
+    jq -n --arg revision "$revision" \
+        --slurpfile wifi_archive "$work/wifi-scripts-archive.json" \
+        --slurpfile wifi_image "$work/wifi-scripts-image.json" \
+        --slurpfile common_archive "$work/hostapd-common-archive.json" \
+        --slurpfile common_image "$work/hostapd-common-image.json" \
+        '{openwrt_source:$revision,
+          wifi_scripts:{archive:$wifi_archive[0],image:$wifi_image[0]},
+          hostapd_common:{archive:$common_archive[0],image:$common_image[0]}}' > "$report"
+    sha256sum -c --quiet "$scratch/installed-archives.sha256" ||
+        fail 'authenticated APK inputs changed during script source replay'
+    test "$(git -C "$source_tree" rev-parse HEAD)" = "$revision" ||
+        fail 'wireless script source changed during replay'
+    check_clean_tree "$source_tree"
+    echo WAVE7_WIRELESS_SCRIPT_SOURCE_REPLAY_PASS
+)
+
 check_source_archive() (
     local repo=$1 tree=$2 archive=$3 source_revision=$4 work=$5 prepared=$6 module=$7 prefix
     # Verify the exact extracted source against the pinned Git tree,
@@ -1095,6 +1178,9 @@ main() (
     check_image_root_replay "$tree" "$root" "$work" "$work/root-replay.json"
     check_image_source_revision "$tree" "$owrt_revision" "$root"
     check_boot_policy_source "$tree" "$owrt_revision" "$root" "$work"
+    check_wireless_script_package_sources "$tree" "$tree" "$root" \
+        "$tree/staging_dir/packages/qualcommbe" "$work/image-keys" "$work" \
+        "$evidence/wireless-script-source.json"
     "$tree/scripts/wave7/host/verify-wave7-apk-signatures.sh" "$tree" "$root" "$work" \
         "$receipt/image.apk" "$receipt/first.apk" "$receipt/second.apk"
     regdb_version=$(inventory_field wireless-regdb Version "$inventory")

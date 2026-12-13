@@ -94,6 +94,8 @@ check_image_package_authenticity "$tree" "$root" "$work" "$release" "$abi" "$nat
 check_image_root_replay "$tree" "$root" "$work" "$evidence/root-replay.json"
 check_image_source_revision "$tree" "$owrt_revision" "$root"
 check_boot_policy_source "$tree" "$owrt_revision" "$root" "$work"
+check_wireless_script_package_sources "$tree" "$tree" "$root" "$package_repo" \
+    "$work/image-keys" "$work" "$evidence/wireless-script-source.json"
 cp "$work/installed-archives.sha256" "$evidence/"
 bash "$evidence/host-verifier/regdb.sh" "$tree" "$kernel" "$regdb_apk" "$root" "$work" > "$evidence/regdb.log"
 # Reject any host verifier which mutates the actual linked root, including

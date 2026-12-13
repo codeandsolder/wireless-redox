@@ -82,7 +82,52 @@ def verify_report(root, report):
     print(f"Image root still matches replay receipt: {len(entries)} entries; SHA256 {current}")
 
 
+def verify_payload(replayed_root, image_root, report):
+    # The complete archive inventory is independently compared with the
+    # recipe output first. A shared directory can acquire other packages'
+    # entries, so verify all payload inodes, not the whole image subtree.
+    replayed_root = pathlib.Path(replayed_root).resolve(strict=True)
+    image_root = pathlib.Path(image_root).resolve(strict=True)
+    expected = inventory(replayed_root)
+    for name, entry in sorted(expected.items()):
+        path = image_root / name
+        info = path.lstat()
+        if path.parent.resolve(strict=True) != path.parent:
+            raise ValueError(f"redirected installed payload parent: {name}")
+        mode = entry["mode"]
+        if stat.S_ISDIR(mode):
+            if not stat.S_ISDIR(info.st_mode):
+                raise ValueError(f"installed payload directory differs: {name}")
+            continue
+        if mode != info.st_mode:
+            raise ValueError(f"installed payload mode differs: {name}")
+        if stat.S_ISLNK(mode):
+            if os.readlink(path) != entry["target"]:
+                raise ValueError(f"installed payload link differs: {name}")
+        else:
+            with path.open("rb") as stream:
+                actual = hashlib.file_digest(stream, "sha256").hexdigest()
+            if actual != entry["sha256"] or info.st_size != entry["bytes"]:
+                raise ValueError(f"installed payload bytes differ: {name}")
+            # Preserve explicit hardlink identity when the package uses it.
+            for link in entry.get("hardlinks", []):
+                if not os.path.samestat(info, (image_root / link).lstat()):
+                    raise ValueError(f"installed payload hardlink differs: {name}")
+    result = {"entries": len(expected), "inventory_sha256": digest(expected),
+              "payload_files": sum(not stat.S_ISDIR(x["mode"]) for x in expected.values()),
+              "files": {name: entry for name, entry in sorted(expected.items())
+                        if not stat.S_ISDIR(entry["mode"])},
+              "differences": []}
+    with open(report, "x", encoding="utf-8") as stream:
+        json.dump(result, stream, indent=2, sort_keys=True)
+        stream.write("\n")
+    print(f"Exact installed package payload: {result['payload_files']} files/links")
+
+
 def main():
+    if len(sys.argv) == 5 and sys.argv[1] == "--verify-payload":
+        verify_payload(*sys.argv[2:])
+        return 0
     if len(sys.argv) == 4 and sys.argv[1] == "--verify-report":
         verify_report(sys.argv[2], sys.argv[3])
         return 0

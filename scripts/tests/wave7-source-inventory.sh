@@ -4,6 +4,54 @@
 set -euo pipefail
 # shellcheck source=../wave7-production-package.sh
 source "$(dirname "$(realpath "$0")")/../wave7-production-package.sh"
+if [[ ${1:-} == --wireless-scripts && $# == 7 ]]; then
+    # Compare real signed script packages against the actual install
+    # recipes, then exercise payload rejection using only a private root.
+    script_tree=$(realpath -e "$2")
+    build_tree=$(realpath -e "$3")
+    script_root=$(realpath -e "$4")
+    script_repo=$(realpath -e "$5")
+    script_keys=$(realpath -e "$6")
+    script_scratch=$(realpath -e "$7")
+    work=$(mktemp -d "$script_scratch/script-source-contract.XXXXXXXX")
+    trap 'rm -rf -- "$work"' EXIT
+    apk="$build_tree/staging_dir/host/bin/apk"
+    check_installed_package_identities "$apk" "$script_root" "$script_repo" "$script_keys" "$work"
+    check() {
+        check_wireless_script_package_sources "$build_tree" "$script_tree" "$1" \
+            "$script_repo" "$script_keys" "$work" "$work/report.json"
+    }
+    check "$script_root"
+    # The signed APK and its installed database are untouched. A changed
+    # AP lifecycle owner must fail even if all archive identities remain
+    # valid. Also reject an otherwise identical file with a changed mode.
+    cp -a --reflink=auto "$script_root" "$work/candidate"
+    path="$work/candidate/lib/netifd/wireless-device.uc"
+    original="$script_root/lib/netifd/wireless-device.uc"
+    printf '\n// stale or substituted lifecycle policy\n' >> "$path"
+    if (check "$work/candidate") > "$work/rejected.log" 2>&1; then
+        fail 'accepted changed installed wireless lifecycle script'
+    fi
+    rg -Fq 'installed payload bytes differ: lib/netifd/wireless-device.uc' "$work/rejected.log"
+    cp -a "$original" "$path"
+    chmod u+x "$path"
+    if (check "$work/candidate") > "$work/rejected.log" 2>&1; then
+        fail 'accepted changed installed wireless lifecycle script mode'
+    fi
+    rg -Fq 'installed payload mode differs: lib/netifd/wireless-device.uc' "$work/rejected.log"
+    cp -a "$original" "$path"
+    rm "$path"
+    ln -s "$original" "$path"
+    if (check "$work/candidate") > "$work/rejected.log" 2>&1; then
+        fail 'accepted substituted wireless lifecycle script symlink'
+    fi
+    rg -Fq 'installed payload mode differs: lib/netifd/wireless-device.uc' "$work/rejected.log"
+    rm "$path"
+    cp -a "$original" "$path"
+    check "$work/candidate"
+    echo WAVE7_REAL_WIRELESS_SCRIPT_SOURCE_CONTRACT_PASS
+    exit 0
+fi
 if [[ ${1:-} == --dfs-vendor-rebuild && $# == 6 ]]; then
     # Reproduce the pinned archive with the actual OpenWrt generator.
     # A different retained toolchain tree is allowed only if its generator

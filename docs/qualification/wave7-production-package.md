@@ -141,6 +141,56 @@ Independent signed wpad (18 APKs, 3 scripts) and wifi-scripts (24 APKs,
 neither requires the other. The wpad executable remains byte-identical.
 No hardware activity is needed for these checks.
 
+## Wireless userspace source provenance and diagnostic AP retention
+
+The signed root and its independent APK replay must also reproduce the
+committed Wi-Fi lifecycle scripts. Both production and coldboot
+admission extract the actual `wifi-scripts` and `hostapd-common`
+recipe directories from the pinned OpenWrt Git revision into private
+scratch, run their original Package/install rules with the actual
+resolved build configuration (no compiler), and compare the entire
+extracted authenticated APK file/dir/link inventory. The package-pack.mk
+generated .list must enumerate exactly the recipe's payload files
+and links, independent of sort locale. Every installed file/link also
+matches the recipe in content, mode, type and link identity. Shared
+directories are not treated as exclusively owned by either package.
+The report `wireless-script-source.json` records both archive inventory
+digests and per-installed-file digests. The committed recipe extraction
+does not authorize ignored files from a build checkout.
+
+Actual retained fourth coldboot and normal root.orig package inputs
+pass: old wifi-scripts r5 and hostapd-common r10 contain respectively
+33 and 5 files/links (including generated lists). A signed earlier r5
+APK with the *same* inventory fails against the 9f94355b97 AP retention
+source because wireless.uc and wireless-device.uc are stale. A
+different inventory also fails. The actual signed package regression
+`scripts/tests/wave7-source-inventory.sh --wireless-scripts SOURCE_TREE
+BUILD_TREE ROOT REPOSITORY KEYS SCRATCH` rejects changed installed
+contents, file mode and substituted symlink using a private root only.
+Full original fourth offline image readmission remains
+verified-diagnostic-ram.
+
+The next diagnostic userspace branch is
+[integration/wave7-coldboot-package-reconciled-20261213-c521](https://github.com/codeandsolder/openwrt-acer-wave-7/tree/integration/wave7-coldboot-package-reconciled-20261213-c521)
+at c782e1a6b1c4eb9fbf21dbe8a039f8e676d60f59. It starts with the
+exact 9f94355b97 diagnostic retention owner, incorporates merged
+OpenWrt #82 shared hostap library ownership, and uses wifi-scripts
+r7 (the separate fixes both used r6), hostapd-common/wpad r11.
+The original physical retention owner hashes remain identical:
+wireless-device.uc 91ca4a05736fa90c3e91edd3d564b8504cb4e46ef8e90f6eae09f1e6b19b523e,
+wireless.uc 35340a3d19adc6b21c7231816c51cfea746e4df01460fe423d6373104d024546.
+The three real package rules, original unchanged linked wpad, private
+scratch and test key produce the corrected standalone 18/24-APK
+closures and full 129-APK closure, all 434 concrete edges/69 owners,
+15 wireless scripts and 5 embedded VM scopes. Actual recipe source
+replay verifies all 32+6 payload files/links. The existing ARM64
+coldboot AP retention fixture passes every failure/timeout/restart
+scenario, actual private UBus denial and exact no-marker production
+trace comparison. These are isolated package and userspace proofs,
+not a new emitted FIT or physical AP proof. Existing admitted image
+and production pin remain unchanged. #404 and #355 informed.
+Evidence: admissions/wave7-coldboot-package-reconcile-20261213-c521/.
+
 ## Userspace APK dependency closure
 
 The production gate now uses the same exact-version APK dependency
