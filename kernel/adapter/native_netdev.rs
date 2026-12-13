@@ -100,6 +100,23 @@ impl Lifecycle for Owner {
     }
 }
 
+/// Retain a checked original interface name across unlocked registration.
+/// Linux may still resolve a requested format string to an actual name.
+pub(crate) fn requested_name(bytes: Option<&[u8]>) -> dispatch::Result<[u8; 16]> {
+    let bytes = bytes.ok_or(dispatch::Error::INVALID)?;
+    let mut name = [0; 16];
+    if bytes.is_empty() || bytes.len() >= name.len() || bytes.contains(&0) {
+        return Err(dispatch::Error::INVALID);
+    }
+    name[..bytes.len()].copy_from_slice(bytes);
+    Ok(name)
+}
+
+pub(crate) fn name_cstr(name: &[u8; 16]) -> Result<&CStr> {
+    let end = name.iter().position(|byte| *byte == 0).ok_or(EINVAL)?;
+    CStr::from_bytes_with_nul(name.get(..=end).ok_or(EINVAL)?).map_err(|_| EINVAL)
+}
+
 /// Preallocated endpoint configuration; association authority is separate.
 pub(crate) struct Config<'a> {
     pub id: InterfaceId,

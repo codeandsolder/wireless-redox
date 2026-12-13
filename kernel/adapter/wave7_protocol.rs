@@ -54,15 +54,23 @@ pub(crate) type Sink = Arc<core_sink::CoreSink<Published, Device, Global, Signal
 type Inbox = terminal::Deferred<data::DataCharge, Sink>;
 type Packet = tx_skb::Owner<data::DataCharge>;
 type Pump = pump::Pump<Protocol, Published, Device, Global, Sink>;
-pub(crate) type Tx = pump::EndpointTx<Protocol, Published, Device, Global, Sink>;
+type Tx = pump::EndpointTx<Protocol, Published, Device, Global, Sink>;
 pub(crate) type TxControl = pump::ControlWork<Protocol, Published, Device, Global, Sink>;
 
 /// Erase only the Arc's recursive type. No second queue or work item.
 struct TxProducer(Arc<Pump>);
 
 impl Producer for TxProducer {
-    fn endpoint_tx(&self) -> Tx {
-        super::wave7_datapath::pump::EndpointTx(self.0.clone())
+    fn submit(
+        &self,
+        activation: wireless_cfg80211::endpoint::Activation<
+            wireless_cfg80211::inventory::Activation,
+        >,
+        packet: super::host_skb::HostSkb,
+    ) -> super::netdev::Submission {
+        use super::netdev::Transmit;
+        let endpoint: Tx = pump::EndpointTx(self.0.clone());
+        endpoint.submit(activation, packet)
     }
     fn kick(&self) {
         Pump::kick(&self.0);

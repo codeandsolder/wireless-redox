@@ -846,7 +846,7 @@ mod ap_composition {
         Target,
         LinkId,
         Physical,
-        Arc<super::super::netdev::TxStats>,
+        Host,
         u32,
     ) -> Outcome<()> = data::Data::reserve_bss::<Protocol, Published>;
 
@@ -863,13 +863,6 @@ mod ap_composition {
 
     #[used]
     static ATTACH_PEER: fn(&mut data::Data, Single) -> Outcome<()> = data::Data::attach_peer;
-
-    #[used]
-    static BIND_HOST: fn(
-        &mut data::Data,
-        &crate::native_netdev::Registered<crate::wave7_protocol::Tx>,
-        genl::Net,
-    ) -> Outcome<()> = data::Data::bind_host;
 
     use crate::wave7_datapath::{
         Failure as TxFailure, Staged,

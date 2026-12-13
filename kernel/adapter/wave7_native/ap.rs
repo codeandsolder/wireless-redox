@@ -12,10 +12,7 @@ use wireless_ath12k::{
 };
 use wireless_cfg80211::{
     dispatch::{Socket, Target},
-    endpoint::Activation as EndpointActivation,
-    inventory::{
-        Activation, InterfaceId, LinkId, Physical, ProfileSource, Registry, capability::Role,
-    },
+    inventory::{InterfaceId, LinkId, Physical, ProfileSource, Registry, capability::Role},
     regulatory::{self as rf, PolicyProvider},
 };
 use wireless_mac80211::runtime::tx::{SequenceSource, ap::Spec};
@@ -27,8 +24,8 @@ use crate::{
     genl::Net,
     hif_start::Runtime,
     host_skb::HostSkb,
-    htc, native_netdev,
-    netdev::{Endpoint, Transmit, TxStats},
+    htc,
+    netdev::{Endpoint, TxStats},
     wave7_control::{Ap, ApPeer, Retired},
     wave7_datapath::{ap_owner, group_owner},
     wireless_core,
@@ -44,30 +41,11 @@ pub(super) enum Progress {
     Ready,
 }
 
-/// The actual endpoint Arc is erased only to break the recursive
-/// Device -> BSS -> endpoint -> producer -> Core type dependency.
-pub(crate) trait HostEndpoint: Send + Sync {
-    fn active(&self) -> Option<EndpointActivation<Activation>>;
-    fn credit(&self);
-    fn deactivate(&self);
-}
-
-struct NativeHost<C: Transmit<Route = Activation>>(Arc<Endpoint<C>>);
-
-impl<C: Transmit<Route = Activation>> HostEndpoint for NativeHost<C> {
-    fn active(&self) -> Option<EndpointActivation<Activation>> {
-        self.0.active()
-    }
-    fn credit(&self) {
-        Endpoint::credit(&self.0);
-    }
-    fn deactivate(&self) {
-        self.0.deactivate();
-    }
-}
-
+/// The actual typed endpoint shared with the registration and RX worker.
+#[derive(Clone)]
 pub(crate) struct Host {
-    pub(crate) endpoint: Arc<dyn HostEndpoint>,
+    pub(crate) id: InterfaceId,
+    pub(crate) endpoint: Arc<Endpoint<super::data::HostTx>>,
     pub(crate) net: Net,
 }
 
@@ -94,10 +72,14 @@ impl Bss {
         target: Target,
         link: LinkId,
         physical: Physical,
-        stats: Arc<TxStats>,
+        host: Host,
         rts_threshold: u32,
     ) -> Outcome<KBox<Self>> {
-        if target.interface.spec.role != Role::Ap || link.interface() != target.id() {
+        if target.interface.spec.role != Role::Ap
+            || link.interface() != target.id()
+            || host.id != target.id()
+            || host.net.id() != socket.namespace
+        {
             return Err(Failure::Kernel(EINVAL));
         }
         let activation = target.activation.ok_or(Failure::Kernel(ENODEV))?;
@@ -125,33 +107,9 @@ impl Bss {
             ap: None,
             retained: None,
             group: None,
-            stats,
-            host: None,
+            stats: host.endpoint.tx_stats(),
+            host: Some(host),
         }))
-    }
-
-    /// Attach only the actual registered endpoint sharing the original
-    /// stats owner. The interface lifecycle retains the registration itself.
-    pub(super) fn bind_host<C: Transmit<Route = Activation>>(
-        &mut self,
-        owner: &native_netdev::Registered<C>,
-        net: Net,
-    ) -> Outcome<()> {
-        let endpoint = owner.endpoint();
-        if self.host.is_some()
-            || owner.id() != self.id()
-            || owner.namespace() != net.id()
-            || net.id() != self.socket.namespace
-            || !Arc::ptr_eq(&endpoint.tx_stats(), &self.stats)
-        {
-            return Err(Failure::Kernel(EINVAL));
-        }
-        self.host = Some(Host {
-            endpoint: Arc::new(NativeHost(endpoint), GFP_KERNEL)
-                .map_err(|error| Failure::Kernel(error.into()))?,
-            net,
-        });
-        Ok(())
     }
 
     pub(super) fn host(&self) -> Option<&Host> {

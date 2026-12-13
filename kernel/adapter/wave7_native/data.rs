@@ -53,7 +53,11 @@ use crate::{
 /// Wake the original process producer and retained host FIFO, without
 /// reentering Core. Its concrete binding is installed before host admission.
 pub(crate) trait Producer: Send + Sync + 'static {
-    fn endpoint_tx(&self) -> crate::wave7_protocol::Tx;
+    fn submit(
+        &self,
+        activation: EndpointActivation<Activation>,
+        packet: HostSkb,
+    ) -> crate::netdev::Submission;
     fn kick(&self);
     fn close_join(&self) -> TxOutcome<()>;
     fn pause(
@@ -72,6 +76,25 @@ pub(crate) trait Producer: Send + Sync + 'static {
             crate::genl::RequestBuffer,
         >,
     ) -> dispatch::Result<crate::wave7_protocol::TxControl>;
+}
+
+/// Erase the recursive producer reference, not the original Linux
+/// endpoint. RX and lifecycle use the same typed Endpoint instance.
+#[derive(Clone)]
+pub(crate) struct HostTx(pub(crate) Arc<dyn Producer>);
+
+// SAFETY: the retained original producer implements the same process
+// context TX contract; this wrapper adds no lock or second queue.
+unsafe impl crate::netdev::Transmit for HostTx {
+    type Route = Activation;
+
+    fn submit(
+        &self,
+        activation: EndpointActivation<Activation>,
+        packet: HostSkb,
+    ) -> crate::netdev::Submission {
+        self.0.submit(activation, packet)
+    }
 }
 
 struct Accounting {
@@ -314,7 +337,7 @@ impl Data {
         target: Target,
         link: LinkId,
         physical: Physical,
-        stats: Arc<TxStats>,
+        host: Host,
         rts_threshold: u32,
     ) -> Outcome<()> {
         if self.closed || runtime.controller.boot() != self.boot || target.id().wiphy() != self.id {
@@ -342,7 +365,7 @@ impl Data {
             target,
             link,
             physical,
-            stats,
+            host,
             rts_threshold,
         )?);
         Ok(())
@@ -822,17 +845,6 @@ impl Data {
         }
     }
 
-    pub(super) fn bind_host(
-        &mut self,
-        owner: &crate::native_netdev::Registered<crate::wave7_protocol::Tx>,
-        net: crate::genl::Net,
-    ) -> Outcome<()> {
-        if self.closed || self.accounting.credit.is_none() {
-            return Err(Failure::Kernel(EBUSY));
-        }
-        self.bss_mut(owner.id())?.bind_host(owner, net)
-    }
-
     pub(super) fn take_host(&mut self) -> Option<Host> {
         if !self.closed {
             return None;
@@ -855,7 +867,7 @@ impl Data {
             .flatten()
             .filter_map(|bss| bss.host())
         {
-            host.endpoint.credit();
+            crate::netdev::Endpoint::credit(&host.endpoint);
         }
     }
 
