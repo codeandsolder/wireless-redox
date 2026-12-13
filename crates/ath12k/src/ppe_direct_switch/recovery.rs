@@ -42,11 +42,18 @@ pub trait RecoveryBackend: Backend {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum EpochStatus {
+    Reconciling,
+    Consumed,
+    Completed,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct RecoveryEpoch {
     local: Setup,
     peer: Setup,
     serial: NonZeroU64,
-    completed: bool,
+    status: EpochStatus,
 }
 
 impl RecoveryEpoch {
@@ -55,35 +62,56 @@ impl RecoveryEpoch {
             local: permit.setup(),
             peer: permit.peer(),
             serial: permit.serial(),
-            completed: false,
+            status: EpochStatus::Consumed,
         }
     }
 
+    fn same_pair(self, other: Self) -> bool {
+        self.local == other.local && self.peer == other.peer
+    }
+
     fn matches(self, permit: &StagePermit) -> bool {
-        self == Self::new(permit)
+        let other = Self::new(permit);
+        self.same_pair(other) && self.serial == other.serial
+    }
+
+    fn accepts(self, next: Self) -> bool {
+        self.same_pair(next)
+            && match self.status {
+                EpochStatus::Reconciling => self.serial == next.serial,
+                EpochStatus::Consumed => false,
+                EpochStatus::Completed => self.serial < next.serial,
+            }
     }
 }
 
 impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
-    /// Reconstruct the original stopped node during paired post-reset-start.
-    /// The caller has joined shared RX reconciliation and every old
-    /// dedicated TX owner. The backend checks the original physical
-    /// authority again before touching any cursor. Recovery never
-    /// retires the cookie epoch or recreates the original VP identities.
+    /// Reconcile one bounded prefix of the original dedicated TX pool,
+    /// then reconstruct the original stopped node at paired post-reset-start.
+    /// The caller has joined shared RX reconciliation and every detached
+    /// completion. Fresh bilateral fence observations precede each transfer
+    /// and the final rebase. No old cookie epoch or VP identity is recreated.
+    /// A clean partial scan returns false; uncertainty retains the suffix
+    /// and permanently faults this recovery.
     ///
     /// # Errors
-    /// Wrong phase, foreign/stale permit, outstanding owners, or failed restore.
+    /// Wrong phase, foreign/stale permit, outstanding detached owners,
+    /// incomplete exclusion, rejected retirement or failed restore.
     pub fn recover(
         &mut self,
         context: &mut B::Context<'_>,
         permit: &StagePermit,
-    ) -> Result<(), OperationError<B::Error>>
+        slots_per_pass: usize,
+        retire: impl FnMut(TxBuffer<T>) -> Result<(), TxBuffer<T>>,
+    ) -> Result<bool, OperationError<B::Error>>
     where
         B: RecoveryBackend,
     {
         if self.phase != Phase::Fenced
-            || !self.packets_joined()
+            || self.cleaning != 0
+            || self.rx_uncertain
             || self.tx.as_deref().is_none_or(|tx| tx.reset_retired)
+            || slots_per_pass == 0
         {
             return Err(Error::Phase.into());
         }
@@ -93,12 +121,32 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
             || !self.group.contains(epoch.peer.boot())
             || epoch.local.boot().device == epoch.peer.boot().device
             || self.group.boots().iter().flatten().count() != 2
-            || self
-                .recovery
-                .is_some_and(|prior| !prior.completed || epoch.serial <= prior.serial)
+            || self.recovery.is_some_and(|prior| !prior.accepts(epoch))
         {
             return Err(Error::Identity.into());
         }
+        // Latch the attempted epoch and close ordinary operations before
+        // any fallible transfer. Only a successful bounded prefix permits
+        // another pass at this exact original permit.
+        self.recovery = Some(epoch);
+        self.phase = Phase::Faulted;
+        self.verify_recovery_fence(context)?;
+        let joined = self
+            .tx
+            .as_deref_mut()
+            .ok_or(Error::Missing)?
+            .pool
+            .reconcile_tx(permit, slots_per_pass, retire)
+            .map_err(OperationError::Ownership)?;
+        if !joined {
+            self.recovery.as_mut().ok_or(Error::Missing)?.status = EpochStatus::Reconciling;
+            self.phase = Phase::Fenced;
+            return Ok(false);
+        }
+        if !self.packets_joined() {
+            return Err(Error::Phase.into());
+        }
+        self.verify_recovery_fence(context)?;
         // Every old route projection and AST transaction is invalidated,
         // including an installed AP port with no search slot.
         let revision = self
@@ -107,8 +155,6 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
             .and_then(NonZeroU64::new)
             .ok_or(Error::Exhausted)?;
         self.serial = revision.get();
-        self.recovery = Some(epoch);
-        self.phase = Phase::Faulted;
         for state in self
             .ports_mut()
             .iter_mut()
@@ -123,10 +169,6 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
                 };
             }
         }
-        let result = self.backend()?.fenced(context);
-        if !self.operation(result)? {
-            return Err(Error::Phase.into());
-        }
         let result = self.backend()?.recover(context, permit);
         let reply = self.operation(result)?;
         let rings = self.rings;
@@ -138,7 +180,19 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
             self.rings.reo.words(reply.reo_tail)?,
         ));
         self.phase = Phase::Recovering;
-        Ok(())
+        Ok(true)
+    }
+
+    fn verify_recovery_fence(
+        &mut self,
+        context: &mut B::Context<'_>,
+    ) -> Result<(), OperationError<B::Error>> {
+        let result = self.backend()?.fenced(context);
+        if self.operation(result)? {
+            Ok(())
+        } else {
+            Err(Error::Phase.into())
+        }
     }
 
     /// Whether this exact original post-reset-start still owns the
@@ -193,7 +247,7 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
         if !completed.contains(epoch.local, epoch.peer, epoch.serial) {
             return Err(Error::Identity);
         }
-        epoch.completed = true;
+        epoch.status = EpochStatus::Completed;
         self.phase = Phase::Running;
         Ok(())
     }
