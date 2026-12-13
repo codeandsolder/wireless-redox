@@ -230,21 +230,20 @@ impl Data {
                 if receipt.ticket().radio().boot != self.boot {
                     return Err(Failure::Kernel(EINVAL));
                 }
-                let owner = self
-                    .accounting
-                    .bsses
-                    .iter_mut()
-                    .flatten()
-                    .filter_map(|bss| bss.local_mut())
-                    .chain(
-                        self.accounting
-                            .peers
-                            .iter_mut()
-                            .flatten()
-                            .map(|peer| peer.control.owners().0),
-                    )
-                    .find(|owner| owner.expects_key(receipt))
-                    .ok_or(Failure::Kernel(ENODEV))?;
+                let owner = Iterator::chain(
+                    self.accounting
+                        .bsses
+                        .iter_mut()
+                        .flatten()
+                        .filter_map(|bss| bss.local_mut()),
+                    self.accounting
+                        .peers
+                        .iter_mut()
+                        .flatten()
+                        .map(|peer| peer.control.owners().0),
+                )
+                .find(|owner| owner.expects_key(receipt))
+                .ok_or(Failure::Kernel(ENODEV))?;
                 owner.key_complete(receipt).map_err(Failure::Kernel)
             }
             Event::Peer { receipt, .. } => {
@@ -254,20 +253,19 @@ impl Data {
                     peer::Receipt::Associated(ticket) => ticket.link(),
                     _ => return Err(Failure::Kernel(EINVAL)),
                 };
-                if !self
-                    .accounting
-                    .bsses
-                    .iter()
-                    .flatten()
-                    .filter_map(|bss| bss.local())
-                    .chain(
-                        self.accounting
-                            .peers
-                            .iter()
-                            .flatten()
-                            .map(|peer| peer.control.physical()),
-                    )
-                    .any(|owner| owner.identity().link() == link)
+                if !Iterator::chain(
+                    self.accounting
+                        .bsses
+                        .iter()
+                        .flatten()
+                        .filter_map(|bss| bss.local()),
+                    self.accounting
+                        .peers
+                        .iter()
+                        .flatten()
+                        .map(|peer| peer.control.physical()),
+                )
+                .any(|owner| owner.identity().link() == link)
                 {
                     return Err(Failure::Kernel(ENODEV));
                 }
