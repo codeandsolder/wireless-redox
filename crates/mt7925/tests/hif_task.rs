@@ -210,7 +210,7 @@ fn empty_mailbox_or_stale_saved_pc_cannot_qualify_an_executing_task() -> Result<
             let word = read(map, a)?;
             if a == 0x0223_01a4 || a == 0x0222_fdc4 {
                 visits += 1;
-                return Ok(word ^ visits);
+                return Ok::<u32, u32>(word ^ visits);
             }
             Ok(word)
         }),
