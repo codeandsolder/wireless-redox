@@ -1,0 +1,28 @@
+--- a/test-leased-native-engine.sh
++++ b/test-leased-native-engine.sh
+@@ -111,7 +111,7 @@
+ iw dev wlan0 ftm get_stats | tee "$out/responder-before.txt"
+ remote=$(wyse 'mktemp -d /home/jan/analysis/mt7925-ftm-active-XXXXXX')
+ [[ $remote =~ ^/home/jan/analysis/mt7925-ftm-active-[A-Za-z0-9]+$ ]]
+-module=/home/jan/build/wireless-redox/quality/wr-feature-20261213-c8e4/stock-route-module/ftm_active_fast.ko
++module=/home/jan/build/wireless-redox/quality/wr-feature-20261213-c8e4/stock-route-profile/ftm_active_fast.ko
+ runuser -u jan -- ssh -o BatchMode=yes acer "ssh wyse-eth 'cat > $remote/ftm_active_fast.ko'" <"$module"
+ expected=$(sha256sum "$module" | cut -d' ' -f1)
+ [[ "$expected" == "$(cat "$PWD/qualified-module.sha256")" ]]
+@@ -125,7 +125,7 @@
+ wyse 'set -o pipefail; zstd -dc /usr/lib/firmware/mediatek/mt7925/WIFI_RAM_CODE_MT7925_1_1.bin.zst | sha256sum; zstd -dc /usr/lib/firmware/mediatek/mt7925/WIFI_MT7925_PATCH_MCU_1_1_hdr.bin.zst | sha256sum' >"$out/firmware-sha256.txt"
+ [[ $(cat "$out/firmware-sha256.txt") == $'23ff53b4bb639b30481e2e06bb1688569ad1ba971b897936db539882abfbd120  -\n8eb46014d2a6b4124472eee7476d995008a6f40b1daffef87eb42f30d98699e1  -' ]]
+
+-runuser -u jan -- ssh -o BatchMode=yes acer "ssh wyse-eth 'cat > $remote/ftm-rxd.bpf.o'" </home/jan/analysis/mt7925-ftm-20261207/timing-handoff/rxd-clock-bridge-20261210/ax200-phc/native-route-20261213-c8e4/tmr-classified.bpf.o
++runuser -u jan -- ssh -o BatchMode=yes acer "ssh wyse-eth 'cat > $remote/ftm-rxd.bpf.o'" </home/jan/analysis/mt7925-ftm-20261207/timing-handoff/rxd-clock-bridge-20261210/ax200-phc/native-route-bus-20261213/tmr-classified.bpf.o
+ if [[ "$mode" == monitor ]]; then
+ wyse "test ! -e /sys/class/net/ftmhost && sudo -n iw phy $phy interface add ftmhost type monitor"
+ hostmon=1
+@@ -175,6 +175,7 @@
+
+  if [[ "$profile" == 1 ]]; then
+   wyse 'sudo -n cat /sys/kernel/debug/ftm_active_fast/native-profile' >"$out/native-profile.bin"
++  wyse 'sudo -n cat /sys/kernel/debug/ftm_active_fast/route-bus-profile' >"$out/route-bus-profile.bin"
+  fi
+  wyse 'sudo -n rmmod ftm_active_fast'
+ fi

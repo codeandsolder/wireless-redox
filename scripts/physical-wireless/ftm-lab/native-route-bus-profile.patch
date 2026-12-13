@@ -1,0 +1,116 @@
+--- a/native_probe.h
++++ b/native_probe.h
+@@ -160,6 +160,24 @@
+ module_param(native_selector_shadow, bool, 0400);
+ static bool native_profiling;
+ module_param(native_profiling, bool, 0400);
++/* Exclusive elapsed time in raw BAR instructions, separated by the
++ * access that actually reached the bus. No extra reads or writes. */
++enum route_bus_class {
++    ROUTE_BUS_ROUTE, ROUTE_BUS_READY, ROUTE_BUS_L1, ROUTE_BUS_L2,
++    ROUTE_BUS_SELECTOR, ROUTE_BUS_BUSY, ROUTE_BUS_APERTURE,
++    ROUTE_BUS_OTHER, ROUTE_BUS_CLASSES
++};
++struct route_bus_counter {
++    u64 count, total_ns, max_ns, buckets[8];
++};
++struct route_bus_profile {
++    u64 version;
++    struct route_bus_counter io[2][ROUTE_BUS_CLASSES];
++};
++static struct route_bus_profile route_bus_profile = { .version = 1 };
++static struct debugfs_blob_wrapper route_bus_profile_blob = {
++    .data = &route_bus_profile, .size = sizeof(route_bus_profile),
++};
+ static unsigned int native_batch_units = 32;
+ module_param(native_batch_units, uint, 0400);
+
+@@ -490,12 +508,48 @@
+     addr = route_l2 + offset - WINDOW;
+     return native_address(addr) ? native_record(addr, value, op) : 0;
+ }
++static enum route_bus_class route_bus_classify(u32 offset)
++{
++    u32 addr;
++    if (offset == DMA0) return ROUTE_BUS_ROUTE;
++    if (offset == RMAC0) return ROUTE_BUS_READY;
++    if (offset == L1) return ROUTE_BUS_L1;
++    if (offset == L2) return ROUTE_BUS_L2;
++    if ((route_l1 & 0xffff0000) == L2_BASE &&
++        offset >= WINDOW && offset < WINDOW + 0x10000) {
++        addr = route_l2 + offset - WINDOW;
++        if (addr == 0x830a5e64) return ROUTE_BUS_SELECTOR;
++        if (addr == 0x830a5e88) return ROUTE_BUS_BUSY;
++        return ROUTE_BUS_APERTURE;
++    }
++    return ROUTE_BUS_OTHER;
++}
++static void route_bus_record(u32 offset, bool write, u64 begin)
++{
++    struct route_bus_counter *counter;
++    u64 elapsed, bound = 1000;
++    unsigned int bucket = 0;
++    if (!begin) return;
++    elapsed = ktime_get_ns() - begin;
++    counter = &route_bus_profile.io[write][route_bus_classify(offset)];
++    counter->count++;
++    counter->total_ns += elapsed;
++    counter->max_ns = max(counter->max_ns, elapsed);
++    while (bucket < 7 && elapsed >= bound) {
++        bucket++;
++        bound <<= 1;
++    }
++    counter->buckets[bucket]++;
++}
+ int ftm_route_bar_read(void *opaque, u32 offset, u32 *result)
+ {
+     struct native_context *ctx = opaque;
++    u64 begin;
+     int rc = route_bar_guard(ctx, offset);
+     if (rc) return rc;
++    begin = native_profiling && native_active ? ktime_get_ns() : 0;
+     *result = readl(ctx->bar + offset);
++    route_bus_record(offset, false, begin);
+     if (*result == U32_MAX) return -EIO;
+     if (offset == L1) route_l1 = *result;
+     if (offset == L2) route_l2 = *result;
+@@ -504,13 +558,16 @@
+ int ftm_route_bar_write(void *opaque, u32 offset, u32 value)
+ {
+     struct native_context *ctx = opaque;
++    u64 begin;
+     int rc = route_bar_guard(ctx, offset);
+     if (rc) return rc;
+     rc = route_trace(offset, value, 1);
+     if (rc) return rc;
+     if (offset == RMAC0 && (value & BIT(28)))
+         route_ack_before = ktime_get_ns();
++    begin = native_profiling && native_active ? ktime_get_ns() : 0;
+     writel(value, ctx->bar + offset);
++    route_bus_record(offset, true, begin);
+     if (offset == L1) route_l1 = value;
+     if (offset == L2) route_l2 = value;
+     return 0;
+@@ -547,6 +604,7 @@
+         }
+         rc = 1;
+     }
++    if (native_profiling) native_profile.batch_ns += ktime_get_ns() - begin;
+     native_cap.max_batch_ns = max(native_cap.max_batch_ns, ktime_get_ns() - begin);
+     return rc;
+ }
+--- a/capture.c
++++ b/capture.c
+@@ -769,8 +769,11 @@
+         debugfs_create_blob("native-result", 0400, root, &native_blob);
+         debugfs_create_blob("native-capture", 0400, root, &native_capture_blob);
+         debugfs_create_blob("native-trace", 0400, root, &native_trace_blob);
+-        if (native_profiling)
++        if (native_profiling) {
+             debugfs_create_blob("native-profile", 0400, root, &native_profile_blob);
++            if (native_route_owner)
++                debugfs_create_blob("route-bus-profile", 0400, root, &route_bus_profile_blob);
++        }
+         if (native_repeat == 7) {
+             burst_receipt_blob.size = burst_count * sizeof(burst_receipts[0]);
+             burst_trace_blob.size = burst_trace_count * sizeof(burst_trace[0]);
