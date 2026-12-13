@@ -96,7 +96,7 @@ cat > "$work/development.mk" <<'MAKE'
 .PHONY: wave7-development-module
 wave7-development-module:
 	test "$(LINUX_DIR)" -ef "$(DEV_KERNEL)"
-	$(KERNEL_MAKE) M="$(DEV_SOURCE)" MO="$(DEV_OUTPUT)" WIRELESS_REDOX_COLD_BOOT=1 WIRELESS_REDOX_POWERED_DIAGNOSTIC=$(DEV_POWERED) WIRELESS_REDOX_POWERED_IDLE_TRIAL=$(DEV_IDLE) modules
+	$(KERNEL_MAKE) -j8 M="$(DEV_SOURCE)" MO="$(DEV_OUTPUT)" WIRELESS_REDOX_COLD_BOOT=1 WIRELESS_REDOX_POWERED_DIAGNOSTIC=$(DEV_POWERED) WIRELESS_REDOX_POWERED_IDLE_TRIAL=$(DEV_IDLE) modules
 MAKE
 make -C "$tree/package/kernel/wireless-redox" "TOPDIR=$tree" -f Makefile \
     -f "$work/development.mk" "DEV_KERNEL=$kernel" \
