@@ -1168,7 +1168,7 @@ fn original_tx_and_complete_ingress_stream_match_across_three_sequence_wraps() -
             }
         }
     }
-    assert!(input.is_empty());
+    assert_eq!(input, []);
     assert_eq!(wraps, 3);
     assert!(!seen[0] && seen[1..].iter().all(|&value| value));
     Ok(())
