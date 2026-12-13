@@ -346,14 +346,25 @@ network and all immutable admission files. No hot removal or recovery
 shortcut is part of AP preparation. Use the actual AP BSSID for the
 stock peer, not the original MLD address by assumption.
 
-The existing Wyse lab profile UUID is recorded by `wave7-baseline.sh`;
-clone only a temporary profile, restrict BSSID and single-link band,
-use SAE and a matching test secret, and remove the temporary connection
-on completion. The peer must retain separate wired management. For run
-mode use a verified unused test IPv4 address in 192.168.76.0/24 and
-Asus wired server `enp4s0f4u2u4` / 192.168.76.2. The existing generic
-measure.sh enforces the route, negotiated security and both endpoint
-wireless byte counters. Do not copy secret-bearing UCI output to the
+The existing Wyse lab SAE profile UUID is recorded by the shared
+`wyse-lab-peer.sh`, also used by `wave7-baseline.sh`. The diagnostic AP
+must use the profile's matching SSID and SAE secret. The lab proof mode
+below checks that the original peer is idle, creates a uniquely named
+NetworkManager temporary clone, requires SAE/PMF and pins the BSSID;
+it clears inherited channel/route/DNS restrictions, uses no default
+route, disables IPv6, and checks the actual single-link BSSID/frequency.
+In check mode the peer has no IP addresses; in run mode use a verified
+unused test IPv4 address in 192.168.76.0/24 and Asus wired server
+`enp4s0f4u2u4` / 192.168.76.2. Wired management (`eno1`) must retain its
+original index and global addresses. The helper does not read secrets
+or modify the saved profile. It deletes only the temporary clone by
+UUID on completion, including failure; never disconnects a foreign
+active connection. The receipt records the unique profile name and
+preflight/preparation/restoration output. A failed cleanup makes the
+outer proof unsuccessful (`peer-restoration-failed`), and the operator
+must recover the peer under the lease before releasing it. The existing
+generic measure.sh enforces the route, negotiated security and both
+endpoint wireless byte counters. Do not copy secret-bearing UCI output to the
 receipt. A firewall allowance, if needed, must use the existing bounded
 lab procedure, not a global ruleset change. The read-only stock baseline
 found Wyse wlp2s0 idle, eno1 wired at 10.1.0.221, existing SAE profile
@@ -371,13 +382,19 @@ stock/boot observer commands above):
 
 ```sh
 "$CAMPAIGN" hardware-run "$WORKER" "$LEASE" \
-    scripts/physical-wireless/wave7-native-proof.sh coldboot-run \
+    scripts/physical-wireless/wave7-native-proof.sh coldboot-lab-run \
     "$OUT/traffic" "$LEASE" "$OUT/pins" "$OUT/running" none \
     "$AP_IF" "$STA_IF" "$BSSID" "$FREQ_MHZ" "$WIDTH_MHZ" SAE CCMP CCMP yes \
     "$STA_IP" "$SERVER_IF" "$SERVER_IP" 30 1 3 "$PORT"
 ```
 
-The mode requires issue #404 and both devices. A production lease cannot
+The `coldboot-lab-check/run` modes configure and restore only the stock
+Wyse peer within this same proof. The preconfigured-peer
+`coldboot-check/run` modes remain the generic proof interface for a
+separately managed association (including a native peer). The lab modes
+require `none`, `wlp2s0`, SAE/CCMP/CCMP and PMF, and bind the requested
+BSSID to the original native AP identity before peer configuration.
+They require issue #404 and both devices. A production lease cannot
 emit a diagnostic proof, and a diagnostic lease cannot emit a production
 proof. Use actual expected security and authorized channel/width, not
 example values as RF permission. The stock peer argument `none` makes

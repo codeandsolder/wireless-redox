@@ -13,7 +13,7 @@ source "$here/native-proof-common.sh"
 usage() {
     cat >&2 <<'EOF'
 Usage:
-  wave7-native-proof.sh check|run|coldboot-check|coldboot-run OUTPUT_ROOT LEASE_RECEIPT PINS_RECEIPT NATIVE_RECEIPT WYSE_MODULE_OR_none AP_IF STA_IF BSSID FREQ_MHZ WIDTH_MHZ AKM PAIRWISE GROUP PMF [STA_IP SERVER_IF SERVER_IP SECONDS STREAMS REPEATS PORT]
+  wave7-native-proof.sh check|run|coldboot-check|coldboot-run|coldboot-lab-check|coldboot-lab-run OUTPUT_ROOT LEASE_RECEIPT PINS_RECEIPT NATIVE_RECEIPT WYSE_MODULE_OR_none AP_IF STA_IF BSSID FREQ_MHZ WIDTH_MHZ AKM PAIRWISE GROUP PMF [STA_IP SERVER_IF SERVER_IP SECONDS STREAMS REPEATS PORT]
   wave7-native-proof.sh self-test [SCRATCH]
 
 Execute the entire check or run inside one campaign hardware-run, with
@@ -21,6 +21,10 @@ Wave7 and Wyse reserved. The caller owns configuration and restoration.
 Production PINS_RECEIPT and NATIVE_RECEIPT come from wave7-smoke.sh.
 coldboot-check/run requires #404 and the separate wave7-cold-boot.sh pins
 and running observation; it emits a diagnostic-only receipt.
+coldboot-lab-check/run additionally owns one temporary Wyse lab SAE
+connection and its restoration; use none for the peer module and wlp2s0.
+The AP must use the existing lab profile SSID/key; the caller owns AP
+configuration and the cold restoration. No real secret is read.
 Use WYSE_MODULE_OR_none to also prove exact native MT7925 ownership
 within the same measurement. none does not assert the peer driver.
 EOF
@@ -182,6 +186,18 @@ EOF
         die 'production lease accepted for diagnostic traffic'
     fi
     rg -Fq 'diagnostic traffic requires the #404 issue lease' "$tmp/forbidden.log"
+    if "$here/wave7-native-proof.sh" coldboot-lab-check "$tmp/forbidden" "$tmp/lease" \
+        missing missing none ap0 wlp2s0 02:12:34:56:78:9a 2412 20 SAE CCMP CCMP yes \
+        >"$tmp/forbidden.log" 2>&1; then
+        die 'production lease accepted for diagnostic lab setup'
+    fi
+    rg -Fq 'diagnostic traffic requires the #404 issue lease' "$tmp/forbidden.log"
+    if "$here/wave7-native-proof.sh" coldboot-lab-check "$tmp/forbidden" "$tmp/lease" \
+        missing missing none ap0 sta0 02:12:34:56:78:9a 2412 20 SAE CCMP CCMP yes \
+        >"$tmp/forbidden.log" 2>&1; then
+        die 'lab setup accepted a foreign station interface'
+    fi
+    rg -Fq 'lab mode requires stock Wyse wlp2s0' "$tmp/forbidden.log"
     [[ ! -e "$tmp/forbidden" ]]
     sed -i 's/issue=311/issue=404/' "$tmp/lease"
     if "$here/wave7-native-proof.sh" check "$tmp/forbidden" "$tmp/lease" \
@@ -204,13 +220,25 @@ if [[ ${1:-} == self-test ]]; then
     self_test "${2:-${TMPDIR:-/tmp}}"
     exit
 fi
-[[ ( $# == 15 && ( $1 == check || $1 == coldboot-check ) ) ||
-   ( $# == 22 && ( $1 == run || $1 == coldboot-run ) ) ]] || usage
+[[ ( $# == 15 && ( $1 == check || $1 == coldboot-check || $1 == coldboot-lab-check ) ) ||
+   ( $# == 22 && ( $1 == run || $1 == coldboot-run || $1 == coldboot-lab-run ) ) ]] || usage
 proof=native
+lab=0
 mode=$1 root=$2 lease=$3 pins=$4 native=$5 peer=$6
+if [[ $mode == coldboot-lab-* ]]; then lab=1; mode=${mode/coldboot-lab-/coldboot-}; fi
 if [[ $mode == coldboot-* ]]; then proof=coldboot; mode=${mode#coldboot-}; fi
 shift 6
 ap=$1
+if ((lab)); then
+    [[ $peer == none && $2 == wlp2s0 && $6 == SAE && $7 == CCMP && $8 == CCMP && $9 == yes ]] ||
+        die 'lab mode requires stock Wyse wlp2s0 and SAE/CCMP/CCMP/PMF'
+    if ! { [[ $3 =~ ^([0-9a-f]{2}:){5}[0-9a-f]{2}$ ]] && uint "$4" && uint "$5"; }; then
+        die 'invalid lab BSSID or channel'
+    fi
+    if [[ $mode == run ]]; then
+        ipv4 "${10}" && [[ ${11} == enp4s0f4u2u4 && ${12} == 192.168.76.2 ]] || die 'lab traffic must use the dedicated wired server'
+    fi
+fi
 native_iface_valid "$ap" || die 'invalid AP interface'
 lease_id=$(lease_identity "$lease")
 lease=$(realpath -e "$lease")
@@ -271,6 +299,40 @@ capture() {
         wave "$capture_action" "${pin_tokens[@]}" "$ap" >"$1"
 }
 capture "$out/before"
+lab_profile=
+restore_lab_peer() {
+    local profile=$lab_profile
+    lab_profile=
+    if ! wyse restore "$profile" <"$here/wyse-lab-peer.sh" >"$out/peer-restore.txt" 2>&1 ||
+       ! rg -Fxq 'WYSE LAB PEER RESTORED' "$out/peer-restore.txt" ||
+       ! cmp -s <(rg '^wired=' "$out/peer-preflight.txt") <(rg '^wired=' "$out/peer-restore.txt"); then
+        printf 'peer-restoration-failed\n' >"$out/status"
+        return 1
+    fi
+}
+lab_exit() {
+    local rc=$?
+    trap - EXIT INT TERM
+    if [[ -n $lab_profile ]]; then
+        restore_lab_peer || rc=1
+    fi
+    exit "$rc"
+}
+if ((lab)); then
+    [[ $(awk -F= '$1=="mac"{print $2}' "$out/before") == "$3" ]] || die 'lab BSSID differs from original native AP'
+    sha256sum "$here/wyse-lab-peer.sh" >>"$out/proof-sha256"
+    profile="redox-lab-peer-$(cat /proc/sys/kernel/random/uuid)"
+    printf '%s\n' "$profile" >"$out/peer-profile.txt"
+    wyse preflight "$profile" <"$here/wyse-lab-peer.sh" >"$out/peer-preflight.txt"
+    lab_profile=$profile
+    trap lab_exit EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    lab_args=(prepare "$profile" "$3" "$4" "$mode")
+    [[ $mode != run ]] || lab_args+=("${10}")
+    wyse "${lab_args[@]}" <"$here/wyse-lab-peer.sh" >"$out/peer-prepare.txt" 2>&1
+    rg -Fxq 'WYSE LAB PEER PREPARED' "$out/peer-prepare.txt" || die 'incomplete temporary peer preparation'
+fi
 rc=0
 if [[ $peer == none ]]; then
     "$here/measure.sh" "$mode" "$out/measurement" "$lease" "$@" \
@@ -278,6 +340,9 @@ if [[ $peer == none ]]; then
 else
     "$here/wyse-native-proof.sh" "$mode" "$out/measurement" "$lease" "$peer" "$@" \
         | tee "$out/measurement.log" || rc=$?
+fi
+if ((lab)); then
+    restore_lab_peer || die 'temporary peer restoration failed'
 fi
 capture "$out/after"
 cmp -s "$out/before" "$out/after" || die 'native AP owner changed during measurement'
