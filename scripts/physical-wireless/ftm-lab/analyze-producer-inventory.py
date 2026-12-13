@@ -283,7 +283,8 @@ def main():
         records_ = read_records(p/"host-rxd.bin")
         if len(records_) != saved:
             raise ValueError("RXD record count mismatch")
-        if payload != sum(len(r[1]) for r in records_):
+        # The BPF payload counter includes each eight-byte timestamp.
+        if payload != saved_bytes or payload != sum(len(r[1]) + 8 for r in records_):
             raise ValueError("RXD payload count mismatch")
         active = [r for r in records_ if send <= r[0] <= rows[-1]["end"]]
         frames = [r[2] for r in active if r[2] is not None]

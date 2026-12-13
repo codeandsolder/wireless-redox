@@ -6,15 +6,18 @@ cd "${2:?exact lab inventory directory required}"
 # Fixed ordinary associated HT20 responder experiment; read-only host
 # inventory, original stock firmware request and completion.
 mode=normal; channel=6; freq=2437; frames="${1:-16}"; delta=255; mask=0; value=0
-host_action=0; arm_idle=0
+host_action=0; arm_idle=0; monitor=0
 if [[ "$frames" == arm-idle ]]; then
     arm_idle=1; frames=1; mode=arm-idle
     [[ $# == 3 ]]
-elif [[ "$frames" == host || "$frames" == arm-host ]]; then
+elif [[ "$frames" == host || "$frames" == arm-host || "$frames" == arm-host-monitor ]]; then
     mode=$frames
-    if [[ "$frames" == arm-host ]]; then arm_idle=1; fi
+    if [[ "$frames" == arm-host-monitor ]]; then monitor=1; arm_idle=1; elif [[ "$frames" == arm-host ]]; then arm_idle=1; fi
     host_action=1; frames=8; delta=100
     [[ $# == 5 && -r "$4" && -r "$5" ]]
+elif [[ "$frames" == stock-monitor ]]; then
+    monitor=1; frames=1; mode=stock-monitor
+    [[ $# == 4 && -r "$4" ]]
 else
     [[ "$frames" =~ ^([1-9]|[12][0-9]|3[01])$ ]]
     [[ $# == 3 || ( $# == 4 && -r "$4" ) ]]
@@ -26,6 +29,7 @@ sed "s/^channel=.*/channel=$channel/" hostapd.conf >"$out/hostapd.conf"
 pid=""
 remote=""
 hostcap=0
+hostmon=0
 wyse(){ runuser -u jan -- ssh -o BatchMode=yes acer "ssh -o BatchMode=yes wyse-eth '$1'"; }
 phy=$(wyse 'basename "$(readlink -f /sys/class/net/wlp2s0/phy80211)"')
 [[ "$phy" =~ ^phy[0-9]+$ ]]
@@ -37,6 +41,9 @@ cleanup(){
    wyse "sudo -n kill -INT \$(cat $remote/capture.pid) 2>/dev/null || true; sleep 1"
    wyse "sudo -n cat $remote/host-rxd.bin" >"$out/host-rxd.bin" || cleanup_rc=1
    wyse "sudo -n cat $remote/host-rxd.log" >"$out/host-rxd.log" || cleanup_rc=1
+ fi
+ if [[ "$hostmon" == 1 ]]; then
+   wyse "sudo -n iw dev ftmhost del" || cleanup_rc=1
  fi
  if [[ -n "$remote" ]]; then
    wyse "sudo -n rmmod ftm_active_fast 2>/dev/null || true; sudo -n rm -rf -- $remote"
@@ -105,6 +112,11 @@ wyse 'set -o pipefail; zstd -dc /usr/lib/firmware/mediatek/mt7925/WIFI_RAM_CODE_
 
 wyse 'uname -r' | tee "$out/kernel.txt"
 rg -qx '7.4.0-rc1-2-cachyos-rc' "$out/kernel.txt"
+if [[ $monitor == 1 ]]; then
+    wyse "test ! -e /sys/class/net/ftmhost && sudo -n iw phy $phy interface add ftmhost type monitor"
+    hostmon=1
+    wyse "sudo -n ip link set ftmhost up; iw dev ftmhost info" | tee "$out/monitor.txt"
+fi
 bpf=""
 if [[ $host_action == 1 ]]; then
     bpf=$5
@@ -139,7 +151,7 @@ wyse "readelf -n $remote/host-ftm-request" >"$out/host-helper-isa.txt"
 rg -q "x86 ISA needed: x86-64-baseline$" "$out/host-helper-isa.txt"
 wyse "sha256sum $remote/host-ftm-request" | cut -d' ' -f1 >"$out/host-helper-sha256.txt"
 runuser -u jan -- ssh -o BatchMode=yes acer "ssh wyse-eth 'cat > $remote/run-host-action.sh'" <"$script_dir/run-host-action.sh"
-wyse "bash $remote/run-host-action.sh $remote $mode" | tee "$out/host-action.txt"
+wyse "bash $remote/run-host-action.sh $remote ${mode%-monitor}" | tee "$out/host-action.txt"
 if [[ $arm_idle == 1 ]]; then
     wyse 'sudo -n cat /sys/kernel/debug/ftm_active_fast/arm-receipt' >"$out/arm-receipt.bin"
     wyse 'sudo -n cat /sys/kernel/debug/ftm_active_fast/arm-after' >"$out/arm-after.bin"
