@@ -214,6 +214,55 @@ MLD/BSS identity, the state/event, +0x2c bits, offset-zero list heads,
 GP+0x1b674/+0x1b673 and successive metric samples under known traffic,
 rather than force-enable configuration or infer activation from ACK.
 
+## Physical radio-request ownership
+
+On 13 December 2026 three passive scans on the stock Wyse firmware
+`____000000-20260813113118` populated the radio-root offset-zero request
+list, while all previously observed +0x2ac membership and global request
+lists were empty. Of 129 paired observations, 125 were equal (maximum
+bracket 2.232 ms), yielding 133 views. In 20 views, including 16 equal
+pairs, root0 has one kind-3 request at 0x02230a8c or 0x02230aec. Its BSS
+selector at +0xc remains 0; +0xd changes through request tokens 11..16.
+The root0+0x2bc timer callback e0066148 has live linked shape in the
+same 20 views. All six lists are empty at settled/down.
+
+The exact global-list export resolves the BSS identity in all four
+heap-backed lists (both radio roots, 0x0225e020, 0x0225e054). e0068a3a
+inserts a 0x38-byte request into 0x0225e020; e0068944/e0068130 copy
+the same request layout to radio roots. e00669ae/e0066a1a..e0066a3e
+aggregate nodes with a shared +0xd token and +0x18 subtype, writing each
++0xc to the fixed BSS vector. e0096710/e00967aa resolve actual BSS
+objects using +0xc. e009701c's matching +0xd deletes grouped requests,
+not all requests belonging to a selected BSS. The offset-zero list is
+not the +0x2ac membership list; the latter still uses the vector at
++0xc and count at +0x10. Integration d24c27db extends the existing
+observer rather than adding a second owner. The prior fixture lacks
+offset-zero heads and cannot establish clean retirement.
+
+The HMLO metric timer e00425e8 has linked shape in 21 views, with the
+enable byte zero and global/per-band generations and source fields zero
+throughout. This physically corroborates the timer flag versus metric
+freshness distinction. Timer shape and clean reference snapshots do
+not establish callback execution or old-producer exclusion. No native
+association, MLO traffic or AP modification occurred.
+
+Asus evidence directories (under
+`/home/jan/analysis/mt7925-ftm-20261207/cnm-followup`):
+
+- `radio-request-owner-20261213-c8e2` — exact PP16 exports and findings;
+  manifest SHA256
+  8999eae42f66e764bce5a2deffb6c7885a8c0b34928a5c31fc9ec593beaf6874.
+- `radio-request-stock-20261213-c8e2` — original logs, read-only
+  sampler, exact stock kernel build receipts, restoration, and analyzer;
+  manifest SHA256
+  5b29ab894526ef043f69c4fdb94f5465227b2473a6bf322c0b9603f11388d32f.
+
+The analyzer projects the original equal phases into
+`cnm-request-wyse.txt`, using guard values established by pre/post
+checks. All other words are original observations. The stock
+boot/driver/firmware, managed disconnected status, admin UP and wired
+route/carrier were restored; the Wyse lease was released.
+
 ## Metric freshness and source attribution
 
 e0028d26 returns 1 for timer-list membership, not for callback execution.
