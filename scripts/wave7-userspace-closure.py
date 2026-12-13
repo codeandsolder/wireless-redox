@@ -3,6 +3,7 @@
 """Qualify executable and runtime-extension closure in an actual Wave7 image."""
 
 import argparse
+import ast
 from collections.abc import Iterable
 import json
 from pathlib import Path
@@ -233,11 +234,6 @@ def wireless_script_closure(
     libraries -= entries
     if not entries and not libraries:
         return [], []
-    modules = []
-    for path in sorted((root / UCODE_DIRECTORY).rglob("*.so")):
-        parts = path.relative_to(root / UCODE_DIRECTORY).with_suffix("").parts
-        if all(re.fullmatch(r"[a-zA-Z0-9_-]+", part) for part in parts):
-            modules.append(".".join(parts))
     options = [
         *target_command(root), str(root / ucode),
         "-L", str(root / "usr/share/ucode"),
@@ -248,19 +244,22 @@ def wireless_script_closure(
         work = Path(name).resolve(strict=True)
         for relative in sorted(entries | libraries):
             record = {"file": str(relative), "kind": "module" if relative in libraries else "script",
-                      "sources": []}
+                      "sources": [], "dynamic_modules": []}
             records.append(record)
             if not contained_file(root, relative):
                 failures.append({"file": str(relative), "reason": "missing or escaping wireless script"})
                 continue
-            flags = ["no-interp", *("dynlink=" + name for name in modules)]
+            # Let the real compiler resolve imports. Forcing dynlink for
+            # every installed module hides missing/escaping module paths.
+            flags = ["no-interp"]
             if relative in libraries:
                 flags.append("module")
             output = work / "bytecode"
             trace = work / "opened"
             output.unlink(missing_ok=True)
             result = subprocess.run(
-                ["strace", "-qq", "-y", "-s", "4096", "-e", "trace=open,openat,openat2",
+                ["strace", "-qq", "-y", "-s", "4096", "-e",
+                 "trace=open,openat,openat2,readlink,readlinkat",
                  "-o", str(trace), *options, "-c," + ",".join(flags),
                  "-o", str(output), str(root / relative)],
                 cwd=work, capture_output=True, text=True, timeout=30,
@@ -273,10 +272,38 @@ def wireless_script_closure(
                 continue
             target_seen = False
             sources = set()
+            dynamic_modules = set()
             escaped = set()
             entry_path = (root / relative).resolve(strict=True)
             entry_seen = False
             for line in trace.read_text().splitlines():
+                # ucode resolves dynamic imports via realpath(), without
+                # opening the ELF at compile time. musl readlink returns
+                # EINVAL on an existing non-symlink; successful readlink
+                # identifies an existing symlink. Missing candidates return
+                # ENOENT and are not dependencies. Follow both the actual
+                # path and the final object, including symlink ownership.
+                # strace observes the host path used by QEMU, not the
+                # guest's requested path, so fallback outside root fails.
+                if line.startswith(("readlink(", "readlinkat(")):
+                    if entry_seen and re.search(r" = (?:[0-9]+|-1 EINVAL \(Invalid argument\))$", line):
+                        resolution = re.match(
+                            r'^readlink(?:at\([^,]*, |\()("(?:[^"\\]|\\.)*")', line)
+                        if resolution is None:
+                            escaped.add(line)
+                            continue
+                        try:
+                            actual = Path(ast.literal_eval(resolution.group(1)))
+                        except (ValueError, SyntaxError):
+                            escaped.add(line)
+                            continue
+                        if actual.suffix == ".so":
+                            if (not actual.is_relative_to(root) or
+                                    not contained_file(root, actual.relative_to(root))):
+                                escaped.add(str(actual))
+                            else:
+                                dynamic_modules.add(str(actual.relative_to(root)))
+                    continue
                 match = re.search(r" = [0-9]+<([^>]+)>$", line)
                 if not match:
                     # An undecoded successful open cannot attest containment.
@@ -298,6 +325,7 @@ def wireless_script_closure(
                 if entry_seen:
                     sources.add(str(actual.relative_to(root)))
             record["sources"] = sorted(sources)
+            record["dynamic_modules"] = sorted(dynamic_modules)
             if escaped or not entry_seen:
                 failures.append({
                     "file": str(relative), "reason": "wireless compiler opened unadmitted inputs",
@@ -452,6 +480,9 @@ def package_graph(root: Path, report: dict, apk: Path, repo: Path,
     for script in report["wireless_scripts"]:
         for source in script["sources"]:
             add(script["file"], source, "script")
+        for module in script["dynamic_modules"]:
+            add(script["file"], module, "ucode-import")
+            resolve(module)
 
     # OpenWrt's libgcc is a constituent of the essential C runtime; its
     # package does not independently select libc. Seed the actual libc

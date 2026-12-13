@@ -256,6 +256,9 @@ assert "usr/share/ucode/wifi/hostapd.uc" in record["sources"], record
 assert "usr/share/hostap/common.uc" in next(
     s for s in scripts if s["file"] == "usr/share/hostap/hostapd.uc"
 )["sources"]
+hostap = next(s for s in scripts if s["file"] == "usr/share/hostap/hostapd.uc")
+assert {"usr/lib/ucode/fs.so", "usr/lib/ucode/nl80211.so",
+        "usr/lib/ucode/rtnl.so"} <= set(hostap["dynamic_modules"]), hostap
 # A complete native extension closure is not enough when an installed
 # ucode module is missing, mismatches its caller exports or imports a
 # source file outside the admitted image. Exercise the real compiler.
@@ -290,6 +293,21 @@ shebang, body = original_entry.split("\n", 1)
 entrypoint.write_text(shebang + f'\nimport {{ outside }} from "{foreign}";\n' + body)
 reject_script("wireless compiler opened unadmitted inputs")
 entrypoint.write_text(original_entry)
+# Unlike the old forced dynlink list, resolve the native import with
+# the actual compiler. An absolute .so outside the root can compile
+# without opening a descriptor; its realpath must still be rejected.
+foreign_so = scratch / "foreign.so"
+shutil.copyfile(candidate / "usr/lib/ucode/fs.so", foreign_so)
+entrypoint.write_text(shebang + f'\nimport * as outside from "{foreign_so}";\n' + body)
+reject_script("wireless compiler opened unadmitted inputs")
+entrypoint.write_text(original_entry)
+# The compiler itself, not just the separately selected plugin check,
+# rejects a removed imported extension.
+fs = candidate / "usr/lib/ucode/fs.so"
+fs_bytes = fs.read_bytes()
+fs.unlink()
+reject_script("target wireless script compilation failed")
+fs.write_bytes(fs_bytes)
 _, errors = audit["wireless_script_closure"](candidate, scratch)
 assert not errors, errors
 print("WAVE7_ACTUAL_WIRELESS_SCRIPT_CLOSURE_PASS")

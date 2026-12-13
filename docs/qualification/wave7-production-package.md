@@ -97,17 +97,20 @@ The same admission also compiles the installed wireless ucode graph with
 its actual ARM64 compiler and image-only library search paths. Require
 the netifd wireless driver, radio discovery, hostapd/supplicant embedded
 programs, and wdev/detection entrypoints. Compile each installed wifi
-and hostap library in module mode as well. Use the actual installed
-extension names as dynamic imports, with their separate initialization
-checks above. Host `strace` is required: inspect resolved file descriptors
-after the target compiler opens, reject any read outside the admitted
-root, and record the actual transitive source paths per script. QEMU
-prefix fallback cannot satisfy a missing target import with a host file.
+and hostap library in module mode as well. Let the original target
+compiler resolve imports normally, without forcing any extension names
+to dynlink. Host `strace` is required: inspect resolved file descriptors
+after the target compiler opens and realpath/readlink results for native
+imports (which the compiler resolves without opening the DSO). Record
+actual transitive source and dynamic-module paths per script, with the
+separate extension initialization checks above. QEMU prefix fallback
+cannot satisfy a missing target source or native import with a host file.
 Compiled bytecode is disposable scratch only; no script or radio service
 is executed. Both the actual 27-APK standalone solve and the retained
 fourth root compile 15 wireless scripts/modules successfully. The new
 negative regressions use the real compiler to reject a missing library,
-a mismatched named export, and a successful but foreign absolute import.
+a mismatched named export, a missing native extension, and foreign
+absolute source or native-module imports.
 The legacy combined qualification-APK preflight uses exactly the same
 resolved runtime package solve and signature verification, rather than a
 weaker two-APK dependency solve. The independent small package-inventory
@@ -145,7 +148,10 @@ solver as the linked kernel module gate. Each observed userspace loader
 scope is resolved to the actual signed APK file owners; direct DT_NEEDED
 entries are checked against the target loader's resolution, including
 libraries loaded by runtime extensions and symlink targets. Wireless
-script dependencies are derived from the actual compiler input paths.
+script dependencies are derived from the actual compiler input paths
+and resolved native-module imports, including imports in nested source
+modules. Both imported paths and resolved symlink targets contribute
+concrete package ownership edges.
 Each owner is solved in a new empty APK database against only the exact
 authenticated installed APK versions. For userspace, the actual musl
 loader's owner (libc) and its dependency closure form the explicit
@@ -156,12 +162,20 @@ The original 129-package retained set is rejected for the genuine
 wpad to wifi-scripts dependency. Replaying the actual OpenWrt package
 rules with merged #82, replacing only the three corrected APKs in a
 private signed test repository, and installing that exact 129-package
-set yields 125 observed owned paths, 374 edges (316 ELF, 42 script,
-16 symlink) and 69 independent owner solves, all passing. The original
+set yields 125 observed owned paths, 426 edges (316 ELF, 42 script,
+16 symlink, 52 native ucode imports) and 69 independent owner solves,
+all passing. The real target compiler identifies all 52 native imports
+across the 15 wireless scripts/modules. The real metadata regression
+`scripts/tests/wave7-production-package.sh --userspace-package-dependencies
+APK ROOT REPOSITORY KEYS ARCH SCRATCH` removes the hostapd-common to
+ucode-mod-rtnl dependency from a private index, retaining both packages
+and the original successfully compiled script. The standalone owner solve
+rejects the missing native import provider. The original
 65-edge/36-owner kernel regression still passes, including missing
 dependency and versioned virtual-provider tests. This is coverage of
 the observed loader and compiler scopes, not a proof of arbitrary
-runtime dlopen behavior; libss remains explicitly unexercised. The
+runtime dlopen or computed require() behavior; libss remains explicitly
+unexercised. The
 separate standalone hostap package tests continue to exercise actual
 target loader and compiler behavior. Historical coldboot image
 admission remains unchanged.

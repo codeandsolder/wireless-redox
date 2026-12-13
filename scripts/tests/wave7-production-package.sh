@@ -84,6 +84,54 @@ if [[ ${1:-} == --module-package-dependencies && $# == 4 ]]; then
     echo WAVE7_REAL_MODULE_PACKAGE_DEPENDENCY_CLOSURE_PASS
     exit 0
 fi
+if [[ ${1:-} == --userspace-package-dependencies && $# == 7 ]]; then
+    # The complete real package set has the module available even if its
+    # owning script package fails to declare it. Use the actual target
+    # compiler and APK solver, then change only a disposable index.
+    test_apk=$(realpath -e "$2")
+    test_root=$(realpath -e "$3")
+    test_repo=$(realpath -e "$4")
+    test_keys=$(realpath -e "$5")
+    test_arch=$6
+    test_scratch=$(realpath -e "$7")
+    test_scripts=$(dirname "$(realpath "$0")")/..
+    # shellcheck source=scripts/wave7-production-package.sh
+    source "$test_scripts/wave7-production-package.sh"
+    work=$(mktemp -d "$test_scratch/userspace-package-contract.XXXXXXXX")
+    trap 'rm -rf -- "$work"' EXIT
+    check_installed_package_identities "$test_apk" "$test_root" "$test_repo" "$test_keys" "$work"
+    cut -f1 "$work/installed-identities" > "$work/selected"
+    uv run --offline --no-project python -B "$test_scripts/wave7-userspace-closure.py" \
+        "$test_root" "$work/selected" "$work/closure.json"
+    check_userspace_package_dependencies "$test_apk" "$test_root" "$test_repo" "$test_keys" \
+        "$work" "$test_arch" "$work/closure.json" "$work/qualified.json"
+    jq -e 'any(.edges[]; .consumer=="hostapd-common" and
+        .provider=="ucode-mod-rtnl" and .kind=="ucode-import" and
+        .file=="usr/share/hostap/common.uc" and .dependency=="usr/lib/ucode/rtnl.so")' \
+        "$work/qualified.json" >/dev/null
+    "$test_apk" adbdump "$work/userspace-package-solve/packages.adb" > "$work/index.txt"
+    awk '
+        /^  - name:/ { selected=($3=="hostapd-common") }
+        selected && /^      - ucode-mod-rtnl$/ { removed++; next }
+        { print }
+        END { exit removed!=1 }
+    ' "$work/index.txt" > "$work/missing.txt"
+    "$test_apk" adbgen "$work/missing.txt" > "$work/missing.adb"
+    mkdir "$work/missing"
+    if solve_package_dependencies "$test_apk" "$work/missing.adb" "$test_keys" \
+        "$work/installed-identities" "$test_arch" "$work/missing" \
+        "$work/userspace-package-solve/graph.json" "$work/rejected.json" \
+        > "$work/rejected.log" 2>&1; then
+        echo 'A missing imported native module dependency was accepted' >&2
+        exit 1
+    fi
+    rg -Fq 'package dependency missing: hostapd-common -> ucode-mod-rtnl' "$work/rejected.log"
+    # The root never changed. Its compiler/loader audit still passes;
+    # the failure must come from the independent dependency solve.
+    cat "$work/rejected.log"
+    echo WAVE7_REAL_UCODE_PACKAGE_DEPENDENCY_CLOSURE_PASS
+    exit 0
+fi
 providers_only=0
 if [[ ${1:-} == --providers-only && $# == 4 ]]; then
     providers_only=1
@@ -102,6 +150,7 @@ else
     echo "usage: $0 RESOLVED_DIAGNOSTIC_CONFIG RESOLVED_NATIVE_CONFIG BOOT_SCRIPT REAL_DIAGNOSTIC_APK_ADBDUMP KERNEL_CONFIG REAL_PROVIDER_IMAGE_ROOT SCRATCH" >&2
     echo "       $0 --providers-only KERNEL_CONFIG REAL_PROVIDER_IMAGE_ROOT SCRATCH" >&2
     echo "       $0 --module-package-dependencies OPENWRT VERIFIED_COLD_BOOT_ADMISSION SCRATCH" >&2
+    echo "       $0 --userspace-package-dependencies APK ROOT REPOSITORY KEYS ARCH SCRATCH" >&2
     exit 2
 fi
 # shellcheck source=scripts/wave7-production-package.sh
