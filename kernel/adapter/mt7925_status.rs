@@ -20,6 +20,7 @@ use kernel::{
 };
 use wireless_mt7925::{
     mac_rx::{self, Metadata},
+    pci::RingKind,
     rx::PacketKind,
     rx_normalize::{self, Context},
 };
@@ -62,6 +63,9 @@ pub(crate) enum ReportPolicy {
 pub(crate) trait Delivery<T>: Send + Sync + 'static {
     fn complete(&self, packet: Retired<T>, evidence: Evidence);
     fn canceled(&self, packet: Packet<T>);
+    /// Physical queue capacity returned independently of terminal status.
+    /// Defer this notification; never reenter the shared Core from here.
+    fn credit(&self);
     fn record(&self, epoch: Epoch, record: Record);
     fn fault(&self, error: status::Error);
 }
@@ -253,10 +257,12 @@ impl<T: Send + 'static, C: Delivery<T>> StatusService<T, C> {
         let pool = table.station(station)?;
         match policy {
             ReportPolicy::Required => pool.reserve(ReportFormat::Packet).map(Lease::Tracked),
-            ReportPolicy::Sampled => match pool.reserve_sample(ReportFormat::Packet, monotonic_ms())? {
-                Some(ticket) => Ok(Lease::Tracked(ticket)),
-                None => pool.admit_untracked().map(Lease::Untracked),
-            },
+            ReportPolicy::Sampled => {
+                match pool.reserve_sample(ReportFormat::Packet, monotonic_ms())? {
+                    Some(ticket) => Ok(Lease::Tracked(ticket)),
+                    None => pool.admit_untracked().map(Lease::Untracked),
+                }
+            }
             ReportPolicy::Untracked => pool.admit_untracked().map(Lease::Untracked),
         }
     }
@@ -677,6 +683,10 @@ impl<T: Send + 'static, C: Delivery<T>> Completions<Mapped<T>> for Arc<StatusSer
         table.unattributed_txfree.merge(group.counters());
     }
 
+    fn credit(&self) {
+        self.delivery.credit();
+    }
+
     fn record(&self, epoch: Epoch, record: Record) {
         self.delivery.record(epoch, record);
     }
@@ -712,8 +722,7 @@ impl<T: Send + 'static, C: Delivery<T>> TxService<Mapped<T>, Arc<StatusService<T
             });
         }
         if packet.station.wlan != packet.request.wlan
-            || !matches!(policy, ReportPolicy::Untracked)
-                && packet.request.flags.has(Flags::NO_ACK)
+            || !matches!(policy, ReportPolicy::Untracked) && packet.request.flags.has(Flags::NO_ACK)
         {
             return Err(SubmitFailure {
                 problem: SubmitProblem::Status(status::Error::State),
@@ -731,7 +740,10 @@ impl<T: Send + 'static, C: Delivery<T>> TxService<Mapped<T>, Arc<StatusService<T
         };
         (packet.request.pid, packet.request.report_format) = match &lease {
             Lease::Tracked(ticket) => (ticket.pid(), ticket.format()),
-            Lease::Untracked(_) => (u8::from(!packet.request.flags.has(Flags::NO_ACK)), ReportFormat::Packet),
+            Lease::Untracked(_) => (
+                u8::from(!packet.request.flags.has(Flags::NO_ACK)),
+                ReportFormat::Packet,
+            ),
         };
         packet.lease = Some(lease);
         match self.stage_packet(device, packet, authority) {
@@ -796,8 +808,13 @@ impl<T: Send + 'static, C: Delivery<T>, M: MacRx> MacRx for RxStatus<T, C, M> {
         self.mac.reverse_context(epoch, metadata)
     }
 
-    fn data(&mut self, epoch: Epoch, frame: rx_normalize::Frame<'_, '_, CpuPacket>) -> Result {
-        self.mac.data(epoch, frame)
+    fn data(
+        &mut self,
+        epoch: Epoch,
+        kind: RingKind,
+        frame: rx_normalize::Frame<'_, '_, CpuPacket>,
+    ) -> Result {
+        self.mac.data(epoch, kind, frame)
     }
 
     fn status(&mut self, epoch: Epoch, report: Status) -> Result {

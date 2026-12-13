@@ -187,19 +187,30 @@ impl<B: ring::Io, S: ring::Storage<Owner = Ticket>, P: token::Storage> Queue<B, 
         self.tokens.occupied()
     }
 
+    /// Verify that both descriptor and token owners have retired in the
+    /// expected publication phase. A paused queue is completion-only, not
+    /// an open queue; a faulted or terminal queue is neither.
+    ///
+    /// # Errors
+    /// Wrong phase, faulted ring, or outstanding owners.
+    pub fn check_idle(&self, ordinary: bool) -> Result<(), Error<B::Error>> {
+        let expected = if ordinary { State::Open } else { State::Paused };
+        if self.state != expected || self.ring.is_faulted() {
+            return Err(Error::Inactive);
+        }
+        if self.ring.queued() != 0 || self.tokens.occupied() != 0 {
+            return Err(Error::Busy);
+        }
+        Ok(())
+    }
+
     /// Atomically close data publication after all owners retire.
     /// A busy queue remains open so the caller can finish its drain.
     ///
     /// # Errors
     /// Outstanding descriptors/tokens or a queue that is not open.
     pub fn pause_empty(&mut self) -> Result<(), Error<B::Error>> {
-        self.require_open()?;
-        if self.ring.is_faulted() {
-            return Err(Error::Inactive);
-        }
-        if self.ring.queued() != 0 || self.tokens.occupied() != 0 {
-            return Err(Error::Busy);
-        }
+        self.check_idle(true)?;
         self.state = State::Paused;
         Ok(())
     }
@@ -209,12 +220,7 @@ impl<B: ring::Io, S: ring::Storage<Owner = Ticket>, P: token::Storage> Queue<B, 
     /// # Errors
     /// Queue not paused, faulted ring or unexpected outstanding resources.
     pub fn resume_empty(&mut self) -> Result<(), Error<B::Error>> {
-        if self.state != State::Paused || self.ring.is_faulted() {
-            return Err(Error::Inactive);
-        }
-        if self.ring.queued() != 0 || self.tokens.occupied() != 0 {
-            return Err(Error::Busy);
-        }
+        self.check_idle(false)?;
         self.state = State::Open;
         Ok(())
     }

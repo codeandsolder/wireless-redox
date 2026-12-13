@@ -9,6 +9,7 @@ use kernel::{
 use wireless_cfg80211::{
     dispatch,
     inventory::{ProfileSource, WiphyId},
+    runtime::work::{Gate, Schedule},
 };
 
 use super::{DResult, Device, Tx, Wake};
@@ -95,7 +96,8 @@ where
                     // original reservation can be cancelled directly.
                     device
                         .interfaces
-                        .finish_retirement(registry, &mut device.data, &mut self.host)
+                        .finish_private(registry, &mut self.host)
+                        .map(Some)
                 } else {
                     let id = self.host.as_ref().ok_or(dispatch::Error::STALE)?.id();
                     let scan_drained = device.scan_drained(id);
@@ -145,26 +147,30 @@ where
         })??;
         loop {
             if self.physical.is_none() {
-                self.physical = self.core.terminal(self.id, |frontend, registry| {
+                let next = self.core.terminal(self.id, |frontend, _| {
                     let device = (self.project)(frontend)?;
                     if !device.interfaces.hosts_removed() {
                         return Err(dispatch::Error::BUSY);
                     }
-                    let next = device.interfaces.cleanup_candidates().next();
-                    let Some(id) = next else { return Ok(None) };
-                    let scan_drained = device.scan_drained(id);
-                    if !device
-                        .interfaces
-                        .finish_down(registry, &device.data, id, scan_drained)?
-                    {
-                        return Err(dispatch::Error::BUSY);
-                    }
-                    Ok(Some(device.interfaces.take_retirement(
-                        &device.data,
-                        id,
-                        scan_drained,
-                    )?))
+                    Ok(device.interfaces.cleanup_candidates().next())
                 })??;
+                let Some(id) = next else { return Ok(()) };
+                // Release original cache holds before removing the station
+                // or its inventory. Return secure buffers outside Core.
+                let released = self.core.terminal(self.id, |frontend, registry| {
+                    let device = (self.project)(frontend)?;
+                    if device.interfaces.has_published_station(id)? {
+                        device.release_connection_after_device(registry, id, retired)
+                    } else {
+                        Ok(None)
+                    }
+                })??;
+                drop(released);
+                self.physical = Some(self.core.terminal(self.id, |frontend, _| {
+                    let device = (self.project)(frontend)?;
+                    let scan_drained = device.scan_drained(id);
+                    device.interfaces.take_device_retirement(id, scan_drained)
+                })??);
             }
             let Some(work) = self.physical.as_mut() else {
                 return Ok(());
@@ -173,9 +179,11 @@ where
                 .map_err(|error| dispatch::Error::platform(error.to_errno()))?;
             let station = self.core.terminal(self.id, |frontend, registry| {
                 let device = (self.project)(frontend)?;
-                device
-                    .interfaces
-                    .finish_retirement(registry, &mut device.data, &mut self.physical)
+                device.interfaces.finish_device_retirement(
+                    registry,
+                    &mut device.data,
+                    &mut self.physical,
+                )
             })??;
             // Both the original child and native station have retired.
             // Their final destruction is outside Core.
@@ -183,12 +191,6 @@ where
             drop(self.physical.take());
         }
     }
-}
-
-struct ServiceGate {
-    sealed: bool,
-    requested: bool,
-    armed: bool,
 }
 
 /// The actual host lifecycle worker. Its wake gate never takes the
@@ -206,7 +208,7 @@ pub(crate) struct LifecycleService<
     #[pin]
     lifecycle: Mutex<Lifecycle<P, I, F, G, S>>,
     #[pin]
-    gate: Mutex<ServiceGate>,
+    gate: Mutex<Gate>,
     #[pin]
     work: DelayedWork<Self>,
 }
@@ -230,7 +232,7 @@ where
         Arc::pin_init(
             pin_init!(Self {
                 lifecycle <- kernel::new_mutex!(lifecycle, "mt7925-host-lifecycle"),
-                gate <- kernel::new_mutex!(ServiceGate { sealed: false, requested: false, armed: false }, "mt7925-lifecycle-wake"),
+                gate <- kernel::new_mutex!(Gate::new(), "mt7925-lifecycle-wake"),
                 work <- DelayedWork::new(
                     kernel::c_str!("mt7925-lifecycle-work"), kernel::static_lock_class!(),
                     kernel::c_str!("mt7925-lifecycle-timer"), kernel::static_lock_class!(),
@@ -240,13 +242,35 @@ where
         )
     }
 
+    /// Reversibly stop and join the original scheduled worker. The caller
+    /// must not hold any lock acquired by its callback.
+    pub(crate) fn pause_join(&self) -> DResult<()> {
+        if !self.gate.lock().pause() {
+            return Err(dispatch::Error::BUSY);
+        }
+        flush(&self.work);
+        if !self.gate.lock().joined() {
+            return Err(dispatch::Error::BUSY);
+        }
+        Ok(())
+    }
+
+    /// Reevaluate retained work immediately after a joined pause.
+    pub(crate) fn resume(this: &Arc<Self>) -> DResult<()> {
+        let mut gate = this.gate.lock();
+        if gate.resume().map_err(|_| dispatch::Error::BUSY)? == Schedule::Immediate {
+            reschedule(this.clone(), 0);
+        }
+        Ok(())
+    }
+
     /// The physical owner calls after logical closure and joining every
     /// accepted command, outside Port/RTNL/Core and the worker itself.
     /// A private registration never admitted interface work.
     pub(crate) fn seal_join(&self, published: bool) -> DResult<()> {
-        self.gate.lock().sealed = true;
+        self.gate.lock().seal();
         flush(&self.work);
-        if self.gate.lock().armed {
+        if !self.gate.lock().joined() {
             return Err(dispatch::Error::BUSY);
         }
         if published {
@@ -262,7 +286,7 @@ where
     pub(crate) fn release_interfaces(&self, retired: &DeviceRetirement<'_, P>) -> DResult<()> {
         {
             let gate = self.gate.lock();
-            if !gate.sealed || gate.armed {
+            if !gate.sealed() || !gate.joined() {
                 return Err(dispatch::Error::BUSY);
             }
         }
@@ -280,12 +304,7 @@ where
 {
     fn kick(&self) {
         let mut gate = self.gate.lock();
-        if gate.sealed {
-            return;
-        }
-        gate.requested = true;
-        if !gate.armed {
-            gate.armed = true;
+        if gate.request(false) == Schedule::Immediate {
             reschedule(self.clone(), 0);
         }
     }
@@ -304,9 +323,7 @@ where
     fn run(this: Arc<Self>) {
         {
             let mut gate = this.gate.lock();
-            gate.requested = false;
-            if gate.sealed {
-                gate.armed = false;
+            if !gate.begin() {
                 return;
             }
         }
@@ -316,9 +333,7 @@ where
             pr_err!("wireless-redox MT7925 host lifecycle retained an owner\n");
         }
         let mut gate = this.gate.lock();
-        gate.armed = false;
-        if !gate.sealed && gate.requested {
-            gate.armed = true;
+        if gate.finish(false) == Schedule::Immediate {
             reschedule(this.clone(), 0);
         }
     }

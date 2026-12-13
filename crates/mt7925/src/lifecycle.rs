@@ -7,6 +7,8 @@
 
 /// Outer PCI entry and frontend publication/retirement ordering.
 pub mod entry;
+/// Reversible upper and physical power transition ordering.
+pub mod power;
 
 /// Externally observable device admission and retirement progress.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

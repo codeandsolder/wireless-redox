@@ -7,7 +7,7 @@
 use crate::{
     hif,
     mcu::{Command, Operation},
-    session::Epoch,
+    session::{Epoch, Session},
     transport::{self, Link, Publication, SessionTransport},
 };
 
@@ -54,10 +54,50 @@ pub enum State {
     Runtime,
     /// Suspend override submitted; runtime policy is retained for resume.
     Override,
-    /// HIF resumed; the previous runtime policy must still be restored.
+    /// HIF resumed; full-power publication is pending.
+    Waking,
+    /// Full power submitted; physical gate and receive filter must be qualified.
+    Validating,
+    /// Physical resume qualified; the previous runtime policy must still be restored.
     Restoring,
     /// Uncertain/partial transition requires recovery.
     Faulted,
+}
+
+/// A live receive-processing window, independently of ordinary publication.
+///
+/// Derived from the original HIF and power owners, not from an empty queue.
+/// This is not producer exclusion, nor a PCI/DMA access permit: the platform
+/// must independently retain running transport and serialize power transitions.
+#[derive(Clone, Copy, Debug)]
+pub struct EventWindow<'a> {
+    policy: &'a Owner,
+    hif: &'a hif::Owner,
+}
+
+impl EventWindow<'_> {
+    /// Ordinary publication is expected only in the runtime window.
+    #[must_use]
+    pub const fn ordinary(self) -> bool {
+        matches!(self.policy.state, State::Runtime)
+    }
+
+    /// The original accepted suspend result, if publication is closed by HIF.
+    #[must_use]
+    pub const fn held(self) -> Option<hif::Completion> {
+        if self.ordinary() {
+            None
+        } else {
+            self.hif.completion()
+        }
+    }
+
+    /// Check the original idle session and the independent publication gate.
+    /// A faulted or in-flight command must not be retired by an idle consumer.
+    #[must_use]
+    pub fn admits(self, session: &Session, ordinary: bool) -> bool {
+        self.policy.epoch == session.epoch() && session.is_idle() && self.ordinary() == ordinary
+    }
 }
 
 /// Failure to manage the exact device power-policy owner.
@@ -134,6 +174,31 @@ impl Owner {
     #[must_use = "do not reopen ordinary traffic after a partial transition"]
     pub const fn state(&self) -> State {
         self.state
+    }
+
+    /// Observe the original event-only receive window. A confirmed HIF
+    /// hold retains the exact accepted result and does not reopen commands.
+    /// Partial resume/rollback and recovery are not receive-drain windows.
+    #[must_use]
+    pub fn event_window<'a>(
+        &'a self,
+        hif: &'a hif::Owner,
+        epoch: Epoch,
+    ) -> Option<EventWindow<'a>> {
+        if self.epoch != epoch || hif.epoch() != epoch {
+            return None;
+        }
+        match (self.state, hif.state()) {
+            (State::Runtime, hif::State::Active) => {}
+            (State::Override, hif::State::Suspended) => {
+                let completion = hif.completion()?;
+                if !completion.suspended() || completion.origin().epoch() != epoch {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+        Some(EventWindow { policy: self, hif })
     }
 
     fn admit<L: Link>(
@@ -233,17 +298,22 @@ impl Owner {
         hif.epoch() == self.epoch
             && matches!(
                 (self.state, hif.state()),
-                (State::Override, hif::State::Suspended) | (State::Restoring, hif::State::Active)
+                (State::Override, hif::State::Suspended)
+                    | (
+                        State::Waking | State::Validating | State::Restoring,
+                        hif::State::Active
+                    )
             )
     }
 
-    /// Resume HIF first, then restore the runtime policy before reopening
-    /// ordinary traffic. A known-unpublished request remains retryable
-    /// at the exact failed stage, without repeating an accepted HIF resume.
+    /// Resume HIF first, then publish full power for the physical gate and
+    /// receive-filter qualification. Do not send ordinary MCU commands
+    /// before the matching HIF resume result. Preserve the desired runtime
+    /// policy for `finish_resume`. Retry only the pending publication.
     ///
     /// # Errors
-    /// Wrong phase/epoch, HIF result or policy restoration failed.
-    pub fn resume<L: Link>(
+    /// Wrong phase/epoch, HIF result or full-power publication failed.
+    pub fn resume_awake<L: Link>(
         &mut self,
         transport: &mut SessionTransport<'_, L>,
         hif: &mut hif::Owner,
@@ -259,8 +329,34 @@ impl Owner {
                 }
                 return Err(Failure::Hif(error));
             }
-            self.state = State::Restoring;
+            self.state = State::Waking;
         }
+        if self.state == State::Waking {
+            self.publish(transport, Policy::FullPower)
+                .map_err(Failure::Transport)?;
+            self.state = State::Validating;
+        }
+        Ok(())
+    }
+
+    /// Restore the retained runtime preference after the caller has qualified
+    /// the physical resume gate and rebuilt its receive filter. A definitely
+    /// unpublished restoration is retryable without repeating those steps.
+    /// Ordinary publication stays closed until this succeeds.
+    ///
+    /// # Errors
+    /// Wrong phase/epoch or policy restoration failed.
+    pub fn finish_resume<L: Link>(
+        &mut self,
+        transport: &mut SessionTransport<'_, L>,
+        hif: &hif::Owner,
+    ) -> Result<(), Failure<L::Error>> {
+        if !matches!(self.state, State::Validating | State::Restoring) || !self.resume_pending(hif)
+        {
+            return Err(Failure::Admission);
+        }
+        self.admit(transport, self.state)?;
+        self.state = State::Restoring;
         self.publish(transport, self.desired)
             .map_err(Failure::Transport)?;
         self.state = State::Runtime;

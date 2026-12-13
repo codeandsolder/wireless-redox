@@ -87,7 +87,7 @@ same independent ceilings; shared rules enforce installation and
 frontend caps even when a caller supplies bogus waveform gain.
 
 `mt7925_production::board_policy::identity(pdev)` checks the exact
-PCI subsystem. `prepare::<H>(identity, live, &mut boot, installation)`
+PCI subsystem. `prepare::<H, _>(identity, live, &mut boot, installation)`
 reads the retained current-epoch firmware, hashes both original images
 with the kernel SHA-256 library, narrows the frontend profile, allocates
 both native and shared sources, and invokes the real
@@ -100,6 +100,60 @@ PL; environment must be independently established. Empty ranges
 produce receive-only operation, not a fictional transmit qualification.
 The initial owner still programs and verifies current CLC before
 registration. The production physical host binding belongs to #359.
+
+## Installed evidence input (#360)
+
+The physical module requests `wireless-redox/wyse-mt7925-installation-v1`
+through the existing kernel firmware loader before acquiring native DMA
+resources. Install the record under the effective root-owned firmware
+directory (normally `/lib/firmware/wireless-redox/`); the standard Linux
+firmware search order applies, including updates and release-specific
+overrides. Do not copy synthetic test rows onto hardware.
+
+The UTF-8 record starts with the exact line
+`wireless-redox-wyse-installation-v1`. Its second line has four
+whitespace-separated fields: country (currently only PL), environment
+(`unknown`, `indoor`, or `outdoor`), valid-from Unix milliseconds
+(inclusive), valid-until Unix milliseconds (exclusive). Remaining lines,
+if any, each have eight whitespace-separated fields:
+
+```text
+start_kHz end_kHz access conducted_half_dBm SAR_half_dBm user_half_dBm antenna_gain_half_dBi EIRP_gain_half_dB
+```
+
+Access is `listen`, `client` or `initiate`. Each interval must be
+nonempty, fully within one board spectrum band, and in ascending,
+nonoverlapping order. Gaps remain unqualified. The power values are
+independently substantiated ceilings applying to every admitted waveform
+in the interval; gains are independently substantiated upper bounds.
+The EIRP gain includes simultaneous chains. This is a trusted local
+installation authority input, **not** a substitute for RF qualification
+or a grant obtained from stock regulatory maxima. The existing pinned
+PCI/firmware/CLC and independent regulatory bounds still apply.
+
+An absent file selects the observed PL receive-only default; malformed
+or foreign records and expired records fail the probe before hardware
+startup. A valid header and metadata with no range lines explicitly
+authorizes reception only. At installation the original UTC validity
+window is checked against the actual kernel clock, with the remaining
+duration converted to a monotonic deadline. This assumes correct UTC
+at the sample and does not qualify clock discontinuity or suspend handling
+for future TX. Rebinding with consistent clocks cannot renew the record.
+The parsed rows move into an owned allocation retained by the physical
+Board; no borrowed firmware-buffer lifetime or static empty slice is
+needed. The frontend cap is 30 dBm, narrowed by actual board evidence
+before either RF policy is programmed. Production command admission
+remains passive discovery until the live MLME/keys and per-WCID fencing
+gates are satisfied.
+
+Focused tests exercise owned evidence through native and shared policy,
+complete intervals, expiry, absence of rows, malformed inputs and
+replaced/partial storage. The physical `wyse-smoke.sh installation`
+action under an exclusive Wyse lease refuses any pre-existing record or
+override, proves malformed and expired probes expose no wiphy, installs
+a short-lived **empty** record and exercises the normal passive-scan
+and clean-rebind sequence, then removes only its own record. No
+positive-power test values are installed.
 
 ## Reproduction and verification
 
