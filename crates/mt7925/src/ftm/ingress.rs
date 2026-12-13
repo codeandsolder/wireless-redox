@@ -12,7 +12,7 @@ use core::{
 use wireless_ieee80211::{
     channel::Channel,
     frame::Frame,
-    ranging::{FIXED_LEN, Ftm},
+    ranging::{FIXED_LEN, FollowUp, Ftm},
     scatter::Span,
     sequence::SequenceControl,
 };
@@ -25,11 +25,11 @@ use wireless_mac80211::{
 use super::{
     TimingInput, TimingReport,
     admission::{BindingError, Candidate, FrameBinding, LatchWindow, valid_receive},
-    engine::EngineOwner,
+    engine::{EngineHistory, EngineOwner, ReportMeasurement, RetiredReport},
 };
 use crate::{mac_rx::Metadata, session::Epoch};
 
-/// All nonzero RX-vector sequences, with no wrap alias inside one window.
+/// All nonzero RX vectors and dialog tokens, in separate namespaces.
 pub const SLOTS: usize = 255;
 
 /// Original negotiated session and clock, not derived from an RX vector.
@@ -105,15 +105,154 @@ struct CapturedReport {
     bytes: [u8; 48],
 }
 
-/// Caller-provided, preallocated storage. Preserve the first original
-/// record and saturating duplicate counts rather than replacing evidence.
+/// Original received peer timestamp claim and the source frame, whose
+/// current dialog/exchange identity can differ from the measured frame.
+/// It does not own a TMR and does not establish remote timestamp validity,
+/// clock continuity, or physical retirement.
+#[derive(Debug, Eq, PartialEq)]
+#[must_use = "join this peer claim to its original retired measurement"]
+pub struct CapturedFeedback {
+    original: CapturedFrame,
+    owner: EngineOwner,
+    source: CapturedFrame,
+    claim: FollowUp,
+}
+
+impl CapturedFeedback {
+    /// Original measured frame, not the current dialog of the feedback.
+    #[must_use = "retain the exact original attribution"]
+    pub const fn original(&self) -> CapturedFrame {
+        self.original
+    }
+
+    /// Original source frame of the claim, possibly terminal.
+    #[must_use = "retain the independent capture provenance"]
+    pub const fn source(&self) -> CapturedFrame {
+        self.source
+    }
+
+    /// Original parsed peer claim, including both wire error words.
+    #[must_use = "preserve the unqualified peer timestamp claim"]
+    pub const fn claim(&self) -> FollowUp {
+        self.claim
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Following {
+    source: CapturedFrame,
+    claim: FollowUp,
+}
+
+/// Failure to join retained peer feedback to the exact admitted frame.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FeedbackError {
+    /// Foreign or terminal measurement receipt, or no original frame.
+    Identity,
+    /// Reused dialog or multiple observations for its follow-up.
+    Ambiguous,
+    /// The original session has suffered an RX discontinuity.
+    Discontinued,
+    /// Feedback has already been consumed.
+    Consumed,
+    /// Wrong clock or capture/delivery time ordering.
+    Time,
+    /// The original exchange lifetime has elapsed.
+    Expired,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
-pub struct Slot {
+struct LatchSlot {
     cutoff: Option<u64>,
     frame: Option<CapturedFrame>,
     report: Option<CapturedReport>,
     frames: u8,
     reports: u8,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct DialogSlot {
+    original: Option<CapturedFrame>,
+    following: Option<Following>,
+    ambiguous: bool,
+    consumed: bool,
+}
+
+impl DialogSlot {
+    const fn vacant(&self) -> bool {
+        self.original.is_none() && self.following.is_none() && !self.ambiguous && !self.consumed
+    }
+
+    fn original(&mut self, frame: CapturedFrame) -> bool {
+        if self.original.is_some() {
+            // No on-air incarnation disambiguates reuse within this
+            // session. Retain the first observation, never replace it.
+            self.ambiguous = true;
+        } else {
+            self.original = Some(frame);
+        }
+        self.following.is_some()
+    }
+
+    fn following(&mut self, feedback: Following) -> bool {
+        if self.following.is_some() {
+            self.ambiguous = true;
+        } else {
+            self.following = Some(feedback);
+        }
+        self.original.is_some()
+    }
+
+    fn take(
+        &mut self,
+        receipt: &Receipt,
+        now: Stamp,
+        timeout_ns: NonZeroU64,
+    ) -> Result<Option<CapturedFeedback>, FeedbackError> {
+        let original = receipt.frame;
+        if self.original != Some(original) {
+            return Err(FeedbackError::Identity);
+        }
+        if self.ambiguous {
+            return Err(FeedbackError::Ambiguous);
+        }
+        if self.consumed {
+            return Err(FeedbackError::Consumed);
+        }
+        let age = now.elapsed_ns(original.stamp).ok_or(FeedbackError::Time)?;
+        if age >= timeout_ns.get() {
+            return Err(FeedbackError::Expired);
+        }
+        let Some(feedback) = self.following else {
+            return Ok(None);
+        };
+        // A follow-up cannot precede its original measurement frame.
+        // Match capture time, not callback arrival order.
+        feedback
+            .source
+            .stamp
+            .elapsed_ns(original.stamp)
+            .ok_or(FeedbackError::Time)?;
+        now.elapsed_ns(feedback.source.stamp)
+            .ok_or(FeedbackError::Time)?;
+        self.consumed = true;
+        Ok(Some(CapturedFeedback {
+            original,
+            owner: receipt.owner,
+            source: feedback.source,
+            claim: feedback.claim,
+        }))
+    }
+}
+
+/// Caller-provided, preallocated storage. The two independent namespaces
+/// share the allocation, not their lifetimes: RX-vector entries are scoped
+/// to an actual physical latch/ACK cutoff, dialog entries to the complete
+/// original ranging session. Never clear dialog evidence on physical ACK.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Slot {
+    latch: LatchSlot,
+    dialog: DialogSlot,
 }
 
 /// Callback disposition. Wake only schedules work; it never grants
@@ -124,7 +263,7 @@ pub enum Signal {
     Ignored,
     /// One half is retained, no complete candidate yet.
     Recorded,
-    /// Complete candidate, ambiguity or discontinuity needs service.
+    /// Complete candidate or peer feedback, ambiguity or discontinuity needs service.
     Wake,
 }
 
@@ -134,6 +273,7 @@ pub enum Signal {
 pub struct Table<S> {
     storage: S,
     session: Session,
+    session_since: Option<u64>,
     cutoff: Option<u64>,
     paired: Option<NonZeroU8>,
     ambiguous: bool,
@@ -146,15 +286,16 @@ impl<S: DerefMut<Target = [Slot]>> Table<S> {
     pub fn new(session: Session, storage: S) -> Option<Self> {
         if !session.valid()
             || storage.len() != SLOTS
-            || storage
-                .iter()
-                .any(|slot| slot.frames != 0 || slot.reports != 0)
+            || storage.iter().any(|slot| {
+                slot.latch.frames != 0 || slot.latch.reports != 0 || !slot.dialog.vacant()
+            })
         {
             return None;
         }
         Some(Self {
             storage,
             session,
+            session_since: None,
             cutoff: None,
             paired: None,
             ambiguous: false,
@@ -177,9 +318,12 @@ impl<S: DerefMut<Target = [Slot]>> Table<S> {
             self.lost = true;
             return false;
         }
-        // A new physical cutoff is a new slot generation. Old slots
-        // become unreachable without clearing tens of KiB under the
-        // IRQ-admission fence; reset only the touched vector on ingress.
+        // A new physical cutoff is a new latch-slot generation. Old
+        // vector evidence becomes unreachable; dialog feedback retains
+        // its separate session lifetime. Reset only touched latch slots.
+        if self.session_since.is_none() {
+            self.session_since = Some(cutoff);
+        }
         self.paired = None;
         self.ambiguous = false;
         self.cutoff = Some(cutoff);
@@ -206,19 +350,19 @@ impl<S: DerefMut<Target = [Slot]>> Table<S> {
         !self.lost && !self.ambiguous && self.paired == Some(vector)
     }
 
-    fn slot(&mut self, vector: NonZeroU8) -> &mut Slot {
-        let slot = &mut self.storage[usize::from(vector.get() - 1)];
+    fn slot(&mut self, vector: NonZeroU8) -> &mut LatchSlot {
+        let slot = &mut self.storage[usize::from(vector.get() - 1)].latch;
         if slot.cutoff != self.cutoff {
-            *slot = Slot {
+            *slot = LatchSlot {
                 cutoff: self.cutoff,
-                ..Slot::default()
+                ..LatchSlot::default()
             };
         }
         slot
     }
 
     fn signal(&mut self, vector: NonZeroU8) -> Signal {
-        let slot = &self.storage[usize::from(vector.get() - 1)];
+        let slot = &self.storage[usize::from(vector.get() - 1)].latch;
         if slot.frames == 0 || slot.reports == 0 {
             return Signal::Recorded;
         }
@@ -231,12 +375,16 @@ impl<S: DerefMut<Target = [Slot]>> Table<S> {
         Signal::Wake
     }
 
-    fn eligible(&self, epoch: Epoch, serial: NonZeroU64, stamp: Stamp) -> bool {
+    fn session_eligible(&self, epoch: Epoch, serial: NonZeroU64, stamp: Stamp) -> bool {
         !self.lost
             && self.session.epoch == epoch
             && self.session.serial == serial
             && self.session.clock == stamp.clock
-            && self.cutoff.is_some_and(|since| stamp.ticks >= since)
+            && self.session_since.is_some_and(|since| stamp.ticks >= since)
+    }
+
+    fn latch_eligible(&self, stamp: Stamp) -> bool {
+        self.cutoff.is_some_and(|since| stamp.ticks >= since)
     }
 
     /// Capture the exact normalized management frame from the original
@@ -251,7 +399,7 @@ impl<S: DerefMut<Target = [Slot]>> Table<S> {
         rx: &Metadata,
         frame: Frame<'_>,
     ) -> Signal {
-        if !self.eligible(epoch, id.session, stamp)
+        if !self.session_eligible(epoch, id.session, stamp)
             || !self.session.matches(id)
             || !valid_receive(rx, self.session.channel)
         {
@@ -276,19 +424,80 @@ impl<S: DerefMut<Target = [Slot]>> Table<S> {
         ) else {
             return Signal::Ignored;
         };
+        if frame.control().more_fragments() || sequence.fragment() != 0 {
+            return Signal::Ignored;
+        }
+        let captured = CapturedFrame {
+            id,
+            stamp,
+            vector,
+            sequence,
+            retry: frame.control().retry(),
+            fixed: *ftm.fixed(),
+        };
+        // Follow-up-only frames can arrive before the preceding report
+        // retires, and may never produce a timing report of their own.
+        let mut feedback_ready = false;
+        if let Some(dialog) = captured.dialog() {
+            feedback_ready |= self.storage[usize::from(dialog.get() - 1)]
+                .dialog
+                .original(captured);
+        }
+        if let Some(claim) = ftm.feedback() {
+            feedback_ready |= self.storage[usize::from(claim.token.get() - 1)]
+                .dialog
+                .following(Following {
+                    source: captured,
+                    claim,
+                });
+        }
+        // A delayed callback can retain original-session feedback even
+        // after a physical ACK. It cannot participate in the new latch.
+        if !self.latch_eligible(stamp) {
+            return if feedback_ready {
+                Signal::Wake
+            } else {
+                Signal::Ignored
+            };
+        }
         let slot = self.slot(vector);
         slot.frames = slot.frames.saturating_add(1);
         if slot.frame.is_none() {
-            slot.frame = Some(CapturedFrame {
-                id,
-                stamp,
-                vector,
-                sequence,
-                retry: frame.control().retry(),
-                fixed: *ftm.fixed(),
-            });
+            slot.frame = Some(captured);
         }
-        self.signal(vector)
+        let signal = self.signal(vector);
+        if feedback_ready { Signal::Wake } else { signal }
+    }
+
+    /// Join one exact admitted measurement frame to its independently
+    /// captured following frame, even across physical ACK/vector reuse.
+    /// No feedback frame TMR, peer timestamp validity or calibration is
+    /// inferred. The caller still owns the original physical retirement.
+    ///
+    /// A session must fence on-air dialog reuse; conflicting observations
+    /// are rejected rather than assigned to whichever report retired last.
+    /// Return None while the original dialog has no following frame.
+    ///
+    /// # Errors
+    /// Foreign/terminal receipt, duplicate/reused dialog, discontinuity,
+    /// consumed feedback or wrong clock/expired lifetime.
+    pub fn take_feedback(
+        &mut self,
+        receipt: &Receipt,
+        now: Stamp,
+        timeout_ns: NonZeroU64,
+    ) -> Result<Option<CapturedFeedback>, FeedbackError> {
+        if self.lost {
+            return Err(FeedbackError::Discontinued);
+        }
+        if self.session != receipt.session {
+            return Err(FeedbackError::Identity);
+        }
+        let original = receipt.frame;
+        let dialog = original.dialog().ok_or(FeedbackError::Identity)?;
+        self.storage[usize::from(dialog.get() - 1)]
+            .dialog
+            .take(receipt, now, timeout_ns)
     }
 
     /// Capture a separately delivered raw TMR. The qualified active-bank
@@ -303,7 +512,10 @@ impl<S: DerefMut<Target = [Slot]>> Table<S> {
         report: TimingReport<'_>,
     ) -> Signal {
         let input = report.input();
-        if !self.eligible(epoch, serial, stamp) || input.address != self.session.peer.bytes() {
+        if !self.session_eligible(epoch, serial, stamp)
+            || !self.latch_eligible(stamp)
+            || input.address != self.session.peer.bytes()
+        {
             return Signal::Ignored;
         }
         let Some(vector) = input.rx_vector_candidate() else {
@@ -347,7 +559,7 @@ impl<S: DerefMut<Target = [Slot]>> Table<S> {
             return None;
         }
         let vector = self.paired.filter(|&vector| self.retained(vector))?;
-        let slot = &self.storage[usize::from(vector.get() - 1)];
+        let slot = &self.storage[usize::from(vector.get() - 1)].latch;
         let candidate = slot.candidate()?;
         if slot.cutoff != self.cutoff
             || window.select(now, core::iter::once(candidate)) != Some(vector)
@@ -364,7 +576,7 @@ impl<S: DerefMut<Target = [Slot]>> Table<S> {
     }
 }
 
-impl Slot {
+impl LatchSlot {
     fn candidate(&self) -> Option<Candidate> {
         let frame = self.frame?;
         let report = self.report?;
@@ -416,6 +628,34 @@ impl Receipt {
         self.frame
     }
 
+    /// Join the retained peer claim to the exact original physically
+    /// retired report. Unlike a dialog or RX-vector alone, both receipts
+    /// retain the original boot, physical report and logical frame.
+    ///
+    /// The peer claim is still unqualified: no remote clock, timestamp
+    /// validity, antenna delay or range is inferred.
+    ///
+    /// # Errors
+    /// Foreign or superseded original exchange or physical report.
+    pub fn attribute_feedback(
+        self,
+        retired: RetiredReport,
+        feedback: CapturedFeedback,
+        live: ExchangeId,
+    ) -> Result<RetiredFeedback, BindingError> {
+        if live != self.frame.id || feedback.owner != self.owner || feedback.original != self.frame
+        {
+            return Err(BindingError::Identity);
+        }
+        let (measurement, history) =
+            super::admission::attribute_retirement(retired, self.owner, self.report)?;
+        Ok(RetiredFeedback {
+            measurement,
+            history,
+            feedback,
+        })
+    }
+
     /// Construct the same shared feedback owner for a nonterminal frame.
     /// Terminal frames have no subsequent dialog, but may be measured.
     /// # Errors
@@ -438,5 +678,23 @@ impl Receipt {
         };
         FrameBinding::from_validated(self.owner, expected, self.session.channel, self.report)
             .map(Some)
+    }
+}
+
+/// One exact physical retirement joined to its independently retained
+/// peer timestamp claim. No calibration or peer clock qualification.
+#[derive(Debug)]
+#[must_use = "retain both local and remote evidence for shared ranging"]
+pub struct RetiredFeedback {
+    measurement: ReportMeasurement,
+    history: EngineHistory,
+    feedback: CapturedFeedback,
+}
+
+impl RetiredFeedback {
+    /// Transfer the exact local result, retained history and peer claim.
+    #[must_use = "preserve the original physical and logical evidence"]
+    pub const fn into_parts(self) -> (ReportMeasurement, EngineHistory, CapturedFeedback) {
+        (self.measurement, self.history, self.feedback)
     }
 }

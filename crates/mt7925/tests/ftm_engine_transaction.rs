@@ -2279,8 +2279,8 @@ mod physical_route {
             .get(index * 168 + 16..index * 168 + 164)
             .ok_or("host snapshot")?;
         let mut words = [0; 37];
-        for (word, raw) in words.iter_mut().zip(bytes.chunks_exact(4)) {
-            *word = u32::from_le_bytes(raw.try_into().map_err(|_| "word")?);
+        for (word, raw) in words.iter_mut().zip(bytes.as_chunks::<4>().0) {
+            *word = u32::from_le_bytes(*raw);
         }
         Ok(words)
     }
@@ -2337,8 +2337,8 @@ mod physical_route {
         // preceding exchange. These values change while the latch is held.
         {
             let mut bus = f.bus.borrow_mut();
-            bus.device.registers.insert(0x0225_dab8, 0x123400);
-            bus.device.registers.insert(0x0225_dae4, 0xfeedbeef);
+            bus.device.registers.insert(0x0225_dab8, 0x0012_3400);
+            bus.device.registers.insert(0x0225_dae4, 0xfeed_beef);
             bus.device.registers.insert(0x0225_db14, 0x7ffff);
         }
         let snapshot = f.hold(110)?;
@@ -2346,7 +2346,7 @@ mod physical_route {
             .borrow_mut()
             .device
             .registers
-            .insert(0x0225_dab8, 0x567800);
+            .insert(0x0225_dab8, 0x0056_7800);
         assert_eq!(f.observe(111)?, Some(snapshot));
         let mut transaction = f.admit(111, snapshot, [Fixture::candidate(105)?])?;
         assert_eq!(f.bus.borrow().acks, 0);
@@ -2826,6 +2826,248 @@ mod physical_route {
         Err("capture absent".into())
     }
 
+    // Exact original BPF collector bytes from fresh-boot JiNgDz:
+    // first dialog 11, one raw TMR, dialogs 12..17 and terminal 0.
+    fn host_record(index: usize) -> Result<&'static [u8], String> {
+        let mut bytes = &include_bytes!("ftm/host-cold-rxd.bin")[..];
+        for i in 0..=index {
+            let (len, rest) = bytes.split_first_chunk::<4>().ok_or("record length")?;
+            let (record, rest) = rest
+                .split_at_checked(usize::try_from(u32::from_le_bytes(*len)).map_err(|_| "extent")?)
+                .ok_or("record extent")?;
+            let (_, payload) = record.split_first_chunk::<8>().ok_or("timestamp")?;
+            if i == index {
+                return Ok(payload);
+            }
+            bytes = rest;
+        }
+        Err("missing host record".into())
+    }
+
+    fn host_frame(index: usize) -> Result<(mac_rx::Metadata, Frame<'static>), String> {
+        let raw = host_record(index)?;
+        let rx = check(mac_rx::parse(raw.chunks(7)))?;
+        let frame = check(Frame::parse(raw.get(rx.offset..).ok_or("payload")?))?;
+        Ok((rx, frame))
+    }
+
+    struct FeedbackFixture {
+        physical: Fixture,
+        table: CaptureTable,
+        transaction: Transaction,
+        receipt: wireless_mt7925::ftm::ingress::Receipt,
+        expected: Expectation,
+    }
+
+    impl FeedbackFixture {
+        fn new() -> Result<Self, String> {
+            use wireless_mt7925::ftm::ingress::Signal;
+            let mut physical = Fixture::new()?;
+            physical.host_baseline(true)?;
+            physical.begin_host()?;
+            let (mut table, expected) = capture_table()?;
+            assert!(table.rearm(100));
+            let (rx, frame) = host_frame(0)?;
+            let report = check(TimingReport::parse(Span::linear(host_record(1)?)))?;
+            assert_eq!(rx.rx_vector_sequence(), 84);
+            assert_eq!(report.input().selector, 83);
+            let stamp = |ticks| Stamp {
+                clock: expected.started.clock,
+                ticks,
+            };
+            assert_eq!(
+                table.frame(EPOCH, expected.id, stamp(105), &rx, frame),
+                Signal::Recorded
+            );
+            assert_eq!(
+                table.report(EPOCH, expected.id.session, stamp(106), report),
+                Signal::Wake
+            );
+            let snapshot = physical.hold(110)?;
+            let (transaction, receipt) = check(physical.owner.admit_capture(
+                expected.id.session,
+                111,
+                snapshot,
+                &table,
+                20_000,
+            ))?;
+            assert_eq!(receipt.frame().dialog().map(NonZeroU8::get), Some(11));
+            Ok(Self {
+                physical,
+                table,
+                transaction,
+                receipt,
+                expected,
+            })
+        }
+
+        fn stamp(&self, ticks: u64) -> Stamp {
+            Stamp {
+                clock: self.expected.started.clock,
+                ticks,
+            }
+        }
+
+        fn id(&self, measurement: NonZeroU64) -> ExchangeId {
+            ExchangeId {
+                measurement,
+                ..self.expected.id
+            }
+        }
+
+        fn following(&mut self, ticks: u64) -> Result<(), String> {
+            let (rx, frame) = host_frame(2)?;
+            let id = self.id(NonZeroU64::MIN.saturating_add(1));
+            let stamp = self.stamp(ticks);
+            assert_eq!(
+                self.table.frame(EPOCH, id, stamp, &rx, frame),
+                wireless_mt7925::ftm::ingress::Signal::Wake
+            );
+            Ok(())
+        }
+
+        fn retire(&mut self) -> Result<RetiredReport, String> {
+            for _ in 0..1000 {
+                if let Some(retired) = self.physical.service(&mut self.transaction)? {
+                    assert_eq!(self.physical.bus.borrow().acks, 1);
+                    let cutoff =
+                        check(self.physical.owner.ingress_cutoff(self.expected.id.session))?;
+                    assert_eq!(cutoff, 120);
+                    assert!(self.table.rearm(cutoff));
+                    return Ok(retired);
+                }
+            }
+            Err("not retired".into())
+        }
+
+        fn take(
+            &mut self,
+            ticks: u64,
+        ) -> Result<
+            Option<wireless_mt7925::ftm::ingress::CapturedFeedback>,
+            wireless_mt7925::ftm::ingress::FeedbackError,
+        > {
+            let now = self.stamp(ticks);
+            self.table
+                .take_feedback(&self.receipt, now, self.expected.timeout_ns)
+        }
+    }
+
+    #[test]
+    fn host_feedback_survives_ack_and_independent_vector_slot_reuse() -> Result<(), String> {
+        use wireless_mt7925::ftm::ingress::FeedbackError;
+        let mut f = FeedbackFixture::new()?;
+        assert_eq!(f.take(112), Ok(None));
+        f.following(115)?;
+        assert_eq!(f.physical.bus.borrow().acks, 0);
+        let retired = f.retire()?;
+        // RX vectors and dialogs are distinct namespaces. Reusing the
+        // same slot number for an unrelated vector after ACK cannot erase
+        // dialog 11's original frame or its already received follow-up.
+        let (mut rx, frame) = host_frame(3)?;
+        rx.raw[3] = (rx.raw[3] & !255) | 11;
+        let id = f.id(NonZeroU64::MIN.saturating_add(2));
+        let stamp = f.stamp(121);
+        let _ = f.table.frame(EPOCH, id, stamp, &rx, frame);
+        let feedback = check(f.take(122))?.ok_or("feedback missing after ACK")?;
+        assert_eq!(feedback.claim().token.get(), 11);
+        assert_eq!(feedback.claim().tod.ticks(), 0);
+        assert_eq!(feedback.claim().toa.ticks(), 139_758_328);
+        assert_eq!(feedback.source().id.measurement.get(), 2);
+        assert_eq!(feedback.source().stamp.ticks, 115);
+        assert_eq!(feedback.source().dialog().map(NonZeroU8::get), Some(12));
+        assert_eq!(f.take(123), Err(FeedbackError::Consumed));
+        assert_eq!(feedback.original(), f.receipt.frame());
+        let joined = check(
+            f.receipt
+                .attribute_feedback(retired, feedback, f.expected.id),
+        )?;
+        let (measurement, _, peer) = joined.into_parts();
+        assert_eq!(measurement.input.report.selector, 83);
+        assert_eq!(peer.claim().toa.ticks(), 139_758_328);
+        Ok(())
+    }
+
+    #[test]
+    fn host_feedback_arriving_after_ack_is_not_a_new_physical_report() -> Result<(), String> {
+        use wireless_mt7925::ftm::ingress::{FeedbackError, Signal};
+        let mut f = FeedbackFixture::new()?;
+        let _retired = f.retire()?;
+        assert_eq!(f.take(121), Ok(None));
+        let (mut rx, frame) = host_frame(2)?;
+        let id = f.id(NonZeroU64::MIN.saturating_add(1));
+        let stamp = f.stamp(122);
+        rx.raw[3] |= 1 << 24;
+        assert_eq!(f.table.frame(EPOCH, id, stamp, &rx, frame), Signal::Ignored);
+        assert_eq!(f.take(122), Ok(None));
+        f.following(123)?;
+        let future = f.stamp(122);
+        assert_eq!(
+            f.table
+                .take_feedback(&f.receipt, future, f.expected.timeout_ns),
+            Err(FeedbackError::Time)
+        );
+        let late = f.stamp(105 + f.expected.timeout_ns.get());
+        assert_eq!(
+            f.table
+                .take_feedback(&f.receipt, late, f.expected.timeout_ns),
+            Err(FeedbackError::Expired)
+        );
+        let evidence = check(f.take(124))?.ok_or("late feedback")?;
+        assert_eq!(evidence.claim().token.get(), 11);
+        assert_eq!(f.physical.bus.borrow().acks, 1);
+        assert!(!f.table.retained(evidence.source().vector));
+        Ok(())
+    }
+
+    #[test]
+    fn host_feedback_callback_may_cross_ack_without_reopening_old_latch() -> Result<(), String> {
+        use wireless_mt7925::ftm::ingress::Signal;
+        let mut f = FeedbackFixture::new()?;
+        let _retired = f.retire()?;
+        f.following(115)?;
+        let evidence = check(f.take(121))?.ok_or("delayed feedback")?;
+        assert_eq!(evidence.source().stamp.ticks, 115);
+        assert!(!f.table.retained(evidence.source().vector));
+        let report = check(TimingReport::parse(Span::linear(host_record(1)?)))?;
+        let stamp = f.stamp(116);
+        assert_eq!(
+            f.table.report(EPOCH, f.expected.id.session, stamp, report),
+            Signal::Ignored
+        );
+        assert_eq!(f.physical.bus.borrow().acks, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn host_feedback_rejects_reuse_duplicate_or_discontinued_session() -> Result<(), String> {
+        use wireless_mt7925::ftm::ingress::FeedbackError;
+        for mode in 0..3 {
+            let mut f = FeedbackFixture::new()?;
+            f.following(115)?;
+            let _retired = f.retire()?;
+            match mode {
+                0 => f.following(122)?,
+                1 => {
+                    let (rx, frame) = host_frame(0)?;
+                    let id = f.id(NonZeroU64::MAX);
+                    let stamp = f.stamp(122);
+                    let _ = f.table.frame(EPOCH, id, stamp, &rx, frame);
+                }
+                _ => f.table.discontinue(),
+            }
+            assert_eq!(
+                f.take(123),
+                Err(if mode == 2 {
+                    FeedbackError::Discontinued
+                } else {
+                    FeedbackError::Ambiguous
+                })
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn original_capture_table_owns_both_arrival_orders_and_exact_retirement() -> Result<(), String>
     {
@@ -2958,8 +3200,12 @@ mod physical_route {
                 };
                 assert_eq!(
                     table.frame(EPOCH, id, stamp(112), &second_rx, second_frame),
-                    Signal::Recorded
+                    Signal::Wake
                 );
+                // The following frame supplies independent feedback;
+                // it becomes a competing physical candidate only with
+                // its own TMR.
+                assert!(table.retained(vector));
                 assert_eq!(
                     table.report(EPOCH, id.session, stamp(113), second_report),
                     Signal::Wake

@@ -355,6 +355,22 @@ impl Session {
         self.capture.frame(epoch, id, stamp, rx, frame)
     }
 
+    /// Join an original admitted frame's retained peer feedback across
+    /// physical ACK cutoffs. The result is a raw peer claim, not a local
+    /// measurement or a qualified remote clock. Keep the original receipt
+    /// until this join and the separately verified physical retirement.
+    pub(crate) fn take_feedback(
+        &mut self,
+        receipt: &ingress::Receipt,
+        timeout_ns: NonZeroU64,
+    ) -> core::result::Result<Option<ingress::CapturedFeedback>, ingress::FeedbackError> {
+        let now = Stamp {
+            clock: self.capture.session().clock,
+            ticks: now_ns(),
+        };
+        self.capture.take_feedback(receipt, now, timeout_ns)
+    }
+
     /// The separately delivered type-4 report uses the same capture
     /// clock and session gate as the native management frame.
     pub(crate) fn capture_report(

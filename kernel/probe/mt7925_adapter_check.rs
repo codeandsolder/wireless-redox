@@ -1190,6 +1190,15 @@ mod production_ftm_check {
         Frame<'_>,
     ) -> ingress::Signal = Session::capture_frame;
     #[used]
+    static FEEDBACK: fn(
+        &mut Session,
+        &ingress::Receipt,
+        NonZeroU64,
+    ) -> core::result::Result<
+        Option<ingress::CapturedFeedback>,
+        ingress::FeedbackError,
+    > = Session::take_feedback;
+    #[used]
     static TMR: fn(&mut Session, Epoch, NonZeroU64, Stamp, TimingReport<'_>) -> ingress::Signal =
         Session::capture_report;
     #[used]

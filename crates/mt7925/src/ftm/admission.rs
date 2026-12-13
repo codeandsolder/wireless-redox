@@ -362,19 +362,30 @@ impl<'a> FrameBinding<'a> {
         retired: RetiredReport,
         live: ExchangeId,
     ) -> Result<AttributedReport<'a>, BindingError> {
-        let (measurement, history) = retired.into_parts();
-        if live != self.exchange
-            || measurement.owner != self.owner
-            || measurement.input.report != self.report
-        {
+        if live != self.exchange {
             return Err(BindingError::Identity);
         }
+        let (measurement, history) = attribute_retirement(retired, self.owner, self.report)?;
         Ok(AttributedReport {
             measurement,
             history,
             feedback: self.feedback,
         })
     }
+}
+
+/// Shared physical receipt validation, independent of how the original
+/// peer frame was retained. A raw claim alone cannot produce a result.
+pub(super) fn attribute_retirement(
+    retired: RetiredReport,
+    owner: EngineOwner,
+    report: TimingInput,
+) -> Result<(ReportMeasurement, EngineHistory), BindingError> {
+    let (measurement, history) = retired.into_parts();
+    if measurement.owner != owner || measurement.input.report != report {
+        return Err(BindingError::Identity);
+    }
+    Ok((measurement, history))
 }
 
 /// Physically retired report attributed to one original logical exchange.
