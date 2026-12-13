@@ -24,6 +24,7 @@ wave7-cold-boot.sh development-pins PINS_RECEIPT DEVELOPMENT_MODULE_RECEIPT
 wave7-cold-boot.sh diagnose CAMPAIGN WORKER LEASE PINS_RECEIPT STOCK_RECEIPT UNEXPOSED_RECEIPT OBSERVATION_SECONDS NEW_RECEIPT
 wave7-cold-boot.sh restored CAMPAIGN WORKER LEASE STOCK_RECEIPT DIAGNOSTIC_RECEIPT_OR_none EXTERNAL_POWER_EVIDENCE NEW_RECEIPT
 wave7-cold-boot.sh ap-preflight CAMPAIGN WORKER LEASE PINS_RECEIPT RUNNING_RECEIPT PHY FREQ_MHZ COUNTRY NEW_RECEIPT
+wave7-cold-boot.sh ap-configure CAMPAIGN WORKER LEASE PINS_RECEIPT RUNNING_RECEIPT PREFLIGHT_RECEIPT HT20_OR_HE20 CREDENTIALS_JSON NEW_RECEIPT
 wave7-cold-boot.sh measurement-pins PINS_RECEIPT RUNNING_RECEIPT
 wave7-cold-boot.sh measurement-chain PINS STOCK UNEXPOSED START RUNNING DIAGNOSE
 wave7-cold-boot.sh hold-check LEASE
@@ -807,9 +808,117 @@ ap_preflight() (
         cmp -s "$running/observation.sha256" "$out/running.sha256"; }; then
         die 'AP preflight identity or admission changed'
     fi
-    (cd "$out"; sha256sum lease.txt hold.json running.sha256 harness-revision preflight.txt preflight.stderr) >"$out/preflight.sha256"
+    ap_preflight_seal "$out" >"$out/preflight.sha256"
     printf 'observed-ap-preflight\n' >"$out/status"
     printf 'COLD BOOT AP PREFLIGHT: %s\n' "$out"
+)
+
+ap_preflight_seal() (
+    cd "$1"
+    sha256sum lease.txt hold.json running.sha256 harness-revision preflight.txt preflight.stderr
+)
+
+# Bind the single mutation to the exact sealed running/preflight receipts.
+# Only the already-qualified diagnostic netifd owner may be used.
+ap_configure() (
+    [[ $# == 9 ]] || usage
+    local campaign=$1 worker=$2 lease=$3 pins=$4 running=$5 preflight=$6 mode=$7 credentials=$8 out=$9
+    local hold values key phy freq country boot channel rc=0
+    local -a args
+    [[ $mode == HT20 || $mode == HE20 ]] || die 'explicit supported 20 MHz mode required'
+    # The credentials file is never copied into the evidence directory,
+    # hashed there, or passed as an argument to the remote shell.
+    [[ -f $credentials && ! -L $credentials && -s $credentials && $(stat -c %s "$credentials") -le 4096 ]] ||
+        die 'expected small private JSON credentials file'
+    [[ $(stat -c %a "$credentials") =~ ^[46]00$ ]] ||
+        die 'credentials file must be owner-only readable'
+    jq -se 'length==1 and (.[0] | type=="object" and (keys==["key","ssid"]) and
+           (.key|type=="string") and (.ssid|type=="string"))' "$credentials" >/dev/null 2>&1 ||
+        die 'invalid credential JSON'
+    lease_check "$worker" "$lease"
+    hold=$(hold_check "$lease") || die 'persistent recovery hold missing'
+    [[ $hold == "$(cat "$running/hold.json")" &&
+       $hold == "$(cat "$preflight/hold.json")" ]] || die 'recovery hold changed'
+    if ! { [[ $(cat "$preflight/status") == observed-ap-preflight ]] &&
+        receipt_sealed ap_preflight_seal "$preflight" preflight.sha256 &&
+        cmp -s "$running/observation.sha256" "$preflight/running.sha256"; }; then
+        die 'AP preflight receipt does not bind this running observation'
+    fi
+    historical_scope "$preflight" || die 'invalid AP preflight issue scope'
+    values=$(measurement_pins "$pins" "$running") || die 'invalid running observation'
+    read -r -a args <<<"$values"
+    boot=${args[1]}
+    phy=$(field "$preflight/preflight.txt" wiphy_name)
+    freq=$(field "$preflight/preflight.txt" frequency_mhz)
+    country=$(field "$preflight/preflight.txt" country)
+    channel=$(field "$preflight/preflight.txt" channel_observation | awk '{c=$4;gsub(/[][]/,"",c);if(c!~/^[1-9][0-9]*$/)exit 1;print c}') ||
+        die 'invalid observed channel'
+    [[ $(field "$preflight/preflight.txt" ap_preflight_boot) == "$boot" &&
+       $(field "$preflight/preflight.txt" width_mhz) == 20 &&
+       $(rg -Fxc COLD_BOOT_AP_PREFLIGHT_PASS "$preflight/preflight.txt") == 1 ]] ||
+        die 'invalid AP preflight identity'
+    key=$(bash "$remote" coldboot-ap-preflight-key "$preflight/preflight.txt") ||
+        die 'incomplete AP selection'
+    hash_value "$key" || die 'invalid AP selection digest'
+    args=(coldboot-ap-configure "${args[@]}" "$phy" "$freq" "$country" "$mode" "$key")
+    safe_args "${args[@]}"
+    mkdir -- "$out" || die 'cannot create AP configure receipt'
+    printf 'incomplete\n' >"$out/status"
+    cp "$lease" "$out/lease.txt" || die 'cannot retain AP receipt input'
+    printf '%s\n' "$hold" >"$out/hold.json"
+    cp "$running/observation.sha256" "$out/running.sha256" || die 'cannot retain AP receipt input'
+    cp "$preflight/preflight.sha256" "$out/preflight.sha256" || die 'cannot retain AP receipt input'
+    git -C "$here" rev-parse HEAD >"$out/harness-revision" || die 'cannot retain AP receipt input'
+    sha256sum "$here/wave7-ap-config.uc" "$remote" "$here/native-proof-common.sh" >"$out/harness.sha256"
+    printf '%s\n' "$key" >"$out/selection.sha256"
+    # The one-shot remote command starts before any response is relied on.
+    # A transport failure or timeout never authorizes another reload.
+    {
+        printf '%s\n' 'ap_credentials() {' "base64 -d <<'AP_CREDENTIALS_B64'"
+        base64 <"$credentials"
+        printf '%s\n' AP_CREDENTIALS_B64 '}'
+        printf '%s\n' 'ap_config_program() {' "cat <<'AP_CONFIG_PROGRAM'"
+        cat "$here/wave7-ap-config.uc"
+        printf '%s\n' AP_CONFIG_PROGRAM '}'
+        cat "$here/native-proof-common.sh" "$remote"
+    } | timeout --kill-after=3s 150s "$campaign" hardware-run "$worker" "$lease" ssh -o BatchMode=yes -o ConnectTimeout=5 wave7-openwrt \
+        "sh -s -- ${args[*]}" >"$out/configure.txt" 2>"$out/configure.stderr" || rc=$?
+    printf '%s\n' "$rc" >"$out/remote.rc"
+    # Preserve the attempt receipt even if setup failed before observation.
+    ap_configure_seal "$out" >"$out/configure.sha256" || die 'cannot seal AP attempt'
+    ((rc==0)) || die "AP setup incomplete; original boot retained: $out"
+    lease_check "$worker" "$lease"
+    if ! { [[ $(hold_check "$lease") == "$hold" &&
+       $(measurement_pins "$pins" "$running") == "$values" &&
+       $(field "$out/configure.txt" boot_id) == "$boot" &&
+       $(field "$out/configure.txt" kernel_note_sha256) == "$(field "$pins/pins.txt" kernel_note_sha256)" &&
+       $(field "$out/configure.txt" module_note_sha256) == "$(field "$running/observation.txt" loaded_module_note_sha256)" &&
+       $(field "$out/configure.txt" payload_sha256) == "$(field "$pins/pins.txt" payload_sha256)" &&
+       $(field "$out/configure.txt" kernel_release) == "$(field "$pins/pins.txt" release)" &&
+       $(field "$out/configure.txt" module) == "$(field "$pins/pins.txt" module)" &&
+       $(field "$out/configure.txt" mode) == diagnostic-ram &&
+       $(field "$out/configure.txt" channel) == "$channel" &&
+       $(field "$out/configure.txt" wiphy_name) == "$phy" &&
+       $(field "$out/configure.txt" wiphy_index) == "$(field "$preflight/preflight.txt" wiphy_index)" &&
+       $(field "$out/configure.txt" physical_parent) == "$(field "$preflight/preflight.txt" physical_parent)" &&
+       $(field "$out/configure.txt" frequency_mhz) == "$freq" &&
+       $(field "$out/configure.txt" width_mhz) == 20 &&
+       $(field "$out/configure.txt" country) == "$country" &&
+       $(field "$out/configure.txt" htmode) == "$mode" &&
+       $(field "$out/configure.txt" interface) == wave7-diag-ap0 &&
+       $(field "$out/configure.txt" role) == AP &&
+       $(rg -Fxc COLD_BOOT_AP_CONFIGURE_PASS "$out/configure.txt") == 1 ]] &&
+        cmp -s "$running/observation.sha256" "$out/running.sha256" &&
+        cmp -s "$preflight/preflight.sha256" "$out/preflight.sha256"; }; then
+        die 'AP configuration observation identity changed'
+    fi
+    printf 'observed-ap-configured\n' >"$out/status"
+    printf 'COLD BOOT AP CONFIGURED (not traffic qualification): %s\n' "$out"
+)
+ap_configure_seal() (
+    cd "$1"
+    sha256sum lease.txt hold.json running.sha256 preflight.sha256 harness-revision \
+        harness.sha256 selection.sha256 configure.txt configure.stderr remote.rc
 )
 
 # Check the original issue-owned lease scope, not its present-day expiry.
@@ -2195,7 +2304,7 @@ note=$(sed -n 's/^module_note_sha256=//p' "${0%/*}/native-dev-pins")
 cat "${0%/*}/ap-preflight-output"
 FIXTURE
     chmod +x "$tmp/ap-preflight-campaign"
-    printf 'ap_preflight_boot=%s\nwiphy_name=phy0\nwiphy_index=0\nphysical_parent=/fixture/ipq\nfrequency_mhz=2412\nwidth_mhz=20\ncountry=PL\nCOLD_BOOT_AP_PREFLIGHT_PASS\n' "$fixture_boot" >"$tmp/ap-preflight-output"
+    printf 'ap_preflight_boot=%s\nwiphy_name=phy0\nwiphy_index=0\nphysical_parent=/fixture/ipq\nfrequency_mhz=2412\nwidth_mhz=20\ncountry=PL\nchannel_observation=* 2412 MHz [1] (20.0 dBm)\nCOLD_BOOT_AP_PREFLIGHT_PASS\n' "$fixture_boot" >"$tmp/ap-preflight-output"
     ap_preflight "$tmp/ap-preflight-campaign" fixture "$lease" "$tmp/pins" "$tmp/native-running" phy0 2412 PL "$tmp/ap-preflight"
     [[ $(cat "$tmp/ap-preflight/status") == observed-ap-preflight ]] || die 'valid preflight rejected'
     (cd "$tmp/ap-preflight"; sha256sum -c preflight.sha256 >/dev/null)
@@ -2203,6 +2312,61 @@ FIXTURE
     reject ap_preflight "$tmp/ap-preflight-campaign" fixture "$lease" "$tmp/pins" "$tmp/native-running" phy0 2412 PL "$tmp/ap-preflight-wrong"
     [[ $(cat "$tmp/ap-preflight-wrong/status") == incomplete ]] || die 'foreign AP preflight admitted'
     printf '%s\n' 'WAVE7 READ-ONLY AP PREFLIGHT FIXTURE PASS'
+
+    # Real host transaction, simulated transport; inspect the exact
+    # script sent over stdin, never log it or include it in the receipt.
+    printf '%s\n' '{"ssid":"fixture network","key":"synthetic-fixture-key"}' >"$tmp/ap-credentials.json"
+    chmod 600 "$tmp/ap-credentials.json"
+    cat >"$tmp/ap-configure-campaign" <<'FIXTURE'
+#!/bin/bash
+set -euo pipefail
+[[ $1 == hardware-run && $4 == ssh && ${!#} == *"coldboot-ap-configure "* ]] || exit 99
+root=${0%/*}
+script=$(cat)
+# Credential JSON is transported in the script body, not the argv or log.
+! [[ $* == *synthetic-fixture-key* ]] || exit 99
+grep -Fxq 'ap_credentials() {' <<<"$script" || exit 99
+grep -Fxq 'ap_config_program() {' <<<"$script" || exit 99
+encoded=$(awk '/^base64 -d <<.AP_CREDENTIALS_B64./ {inside=1; next} /^AP_CREDENTIALS_B64$/ {inside=0;exit} inside' <<<"$script")
+[[ $(printf '%s' "$encoded" | base64 -d) == "$(cat "$root/ap-credentials.json")" ]] || exit 99
+# The actual selection is checked by the host and by the target.
+[[ ${!#} == *" phy0 2412 PL HT20 "* ]] || exit 99
+printf 'called\n' >>"$root/ap-configure-calls"
+cat "$root/ap-configure-output"
+[[ ! -e $root/ap-configure-fail ]] || exit 7
+FIXTURE
+    chmod +x "$tmp/ap-configure-campaign"
+    {
+        printf 'boot_id=%s\ninterface=wave7-diag-ap0\nrole=AP\nwiphy_name=phy0\nwiphy_index=0\nphysical_parent=/fixture/ipq\nfrequency_mhz=2412\nwidth_mhz=20\nchannel=1\ncountry=PL\nhtmode=HT20\nmac=02:12:34:56:78:9a\nmode=diagnostic-ram\n' "$fixture_boot"
+        printf 'kernel_note_sha256=%s\nmodule_note_sha256=%s\npayload_sha256=%s\nkernel_release=%s\nmodule=%s\n' \
+            "$(field "$tmp/pins/pins.txt" kernel_note_sha256)" "$(field "$tmp/native-running/observation.txt" loaded_module_note_sha256)" \
+            "$(field "$tmp/pins/pins.txt" payload_sha256)" "$(field "$tmp/pins/pins.txt" release)" "$(field "$tmp/pins/pins.txt" module)"
+        printf 'COLD_BOOT_AP_CONFIGURE_PASS\n'
+    } >"$tmp/ap-configure-output"
+    ap_configure "$tmp/ap-configure-campaign" fixture "$lease" "$tmp/pins" "$tmp/native-running" "$tmp/ap-preflight" HT20 "$tmp/ap-credentials.json" "$tmp/ap-configured"
+    [[ $(cat "$tmp/ap-configured/status") == observed-ap-configured ]] || die 'valid AP configuration receipt rejected'
+    receipt_sealed ap_configure_seal "$tmp/ap-configured" configure.sha256 || die 'AP attempt seal mismatch'
+    if rg -q 'synthetic-fixture-key' "$tmp/ap-configured"; then die 'credential entered AP receipt'; fi
+    # An interrupted or inconsistent observation remains incomplete;
+    # invalid earlier evidence never reaches the transport.
+    touch "$tmp/ap-configure-fail"
+    reject ap_configure "$tmp/ap-configure-campaign" fixture "$lease" "$tmp/pins" "$tmp/native-running" "$tmp/ap-preflight" HT20 "$tmp/ap-credentials.json" "$tmp/ap-configure-failed"
+    [[ $(cat "$tmp/ap-configure-failed/remote.rc") == 7 && $(cat "$tmp/ap-configure-failed/status") == incomplete ]] || die 'failed AP attempt accepted'
+    receipt_sealed ap_configure_seal "$tmp/ap-configure-failed" configure.sha256 || die 'failed AP attempt not retained'
+    rm "$tmp/ap-configure-fail"
+    sed -i 's/^wiphy_index=0$/wiphy_index=1/' "$tmp/ap-configure-output"
+    reject ap_configure "$tmp/ap-configure-campaign" fixture "$lease" "$tmp/pins" "$tmp/native-running" "$tmp/ap-preflight" HT20 "$tmp/ap-credentials.json" "$tmp/ap-configure-foreign"
+    [[ $(cat "$tmp/ap-configure-foreign/status") == incomplete ]] || die 'foreign AP accepted'
+    reject ap_configure "$tmp/ap-configure-campaign" fixture "$lease" "$tmp/pins" "$tmp/native-running" "$tmp/ap-preflight-wrong" HT20 "$tmp/ap-credentials.json" "$tmp/ap-configure-no-preflight"
+    [[ ! -e $tmp/ap-configure-no-preflight ]] || die 'invalid AP preflight reached mutation'
+    cp -a "$tmp/ap-preflight" "$tmp/ap-preflight-corrupt"
+    printf 'changed\n' >>"$tmp/ap-preflight-corrupt/preflight.txt"
+    reject ap_configure "$tmp/ap-configure-campaign" fixture "$lease" "$tmp/pins" "$tmp/native-running" "$tmp/ap-preflight-corrupt" HT20 "$tmp/ap-credentials.json" "$tmp/ap-configure-corrupt"
+    chmod 644 "$tmp/ap-credentials.json"
+    reject ap_configure "$tmp/ap-configure-campaign" fixture "$lease" "$tmp/pins" "$tmp/native-running" "$tmp/ap-preflight" HT20 "$tmp/ap-credentials.json" "$tmp/ap-configure-public-secret"
+    [[ $(wc -l <"$tmp/ap-configure-calls") == 3 ]] || die 'invalid AP attempt reached transport'
+    printf '%s\n' 'WAVE7 AP CONFIGURATION RECEIPT FIXTURE PASS'
+
     # Restoration must retain the original hold and independent witness,
     # and compare the actual stock identity, not merely a changed boot ID.
     printf 'stock_kernel_slot_sha256=fixture\n' >>"$tmp/stock/stock.txt"
@@ -2503,6 +2667,7 @@ case "${1:-}" in
         hold_check "$2"
         ;;
     ap-preflight) shift; ap_preflight "$@" ;;
+    ap-configure) shift; ap_configure "$@" ;;
     measurement-chain) shift; measurement_chain "$@" ;;
     measurement-pins)
         [[ $# == 3 ]] || usage

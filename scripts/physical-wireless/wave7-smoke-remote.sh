@@ -1186,6 +1186,200 @@ coldboot_ap_identity() (
     wired_path
 )
 
+# Stable, sealed selection from the read-only preflight. It includes the
+# actual channel observation, not an operator-supplied channel number.
+coldboot_ap_preflight_key() {
+    awk '
+      BEGIN {
+        keys[1]="ap_preflight_boot"; keys[2]="wiphy_name"; keys[3]="wiphy_index";
+        keys[4]="physical_parent"; keys[5]="frequency_mhz"; keys[6]="width_mhz";
+        keys[7]="country"; keys[8]="channel_observation";
+      }
+      {
+        for(i=1;i<=8;i++) if(index($0,keys[i]"=")==1) {
+          count[i]++; value[i]=$0
+        }
+      }
+      END {
+        for(i=1;i<=8;i++) if(count[i]!=1 || length(value[i])<=length(keys[i])+1) exit 1;
+        for(i=1;i<=8;i++) print value[i]
+      }' "$1" | stream_digest
+}
+coldboot_ap_policy() {
+    local root="$1" path expected
+    # Exact lifecycle owner independently qualified in OpenWrt 9f94355b97.
+    for path in lib/netifd/wireless-device.uc lib/netifd/wireless.uc; do
+        case "$path" in
+            lib/netifd/wireless-device.uc) expected=91ca4a05736fa90c3e91edd3d564b8504cb4e46ef8e90f6eae09f1e6b19b523e ;;
+            lib/netifd/wireless.uc) expected=35340a3d19adc6b21c7231816c51cfea746e4df01460fe423d6373104d024546 ;;
+        esac
+        [ -f "$root/$path" ] && [ ! -L "$root/$path" ] &&
+            [ "$(digest "$root/$path")" = "$expected" ] || return 1
+        printf '%s  %s\n' "$expected" "$path"
+    done
+}
+coldboot_ap_config_idle() {
+    local current changes data kind
+    # No generated/active BSS and no override or pending UCI wireless state.
+    [ ! -e /var/run/uci/wireless ] && [ ! -L /var/run/uci/wireless ] || return 1
+    [ ! -L /etc/config/wireless ] || return 1
+    if [ -e /etc/config/wireless ]; then
+        [ -f /etc/config/wireless ] || return 1
+        current=$(uci -q show wireless) || return 1
+        [ -z "$current" ] || return 1
+    fi
+    changes=$(uci changes) || return 1
+    printf '%s\n' "$changes" | awk '/^[-]?(wireless|network)[.]/{bad=1} END{exit bad}' || return 1
+    # The normal netifd owner also consumes service-provided wireless
+    # configuration. Do not silently activate a foreign cached device.
+    current=$(ubus -t 2 call network.wireless status '{}') || return 1
+    [ "$(printf '%s' "$current" | tr -d '[:space:]')" = '{}' ] || return 1
+    for kind in wifi-device wifi-iface; do
+        data=$(ubus -t 2 call service get_data "{\"type\":\"$kind\"}") || return 1
+        [ "$(printf '%s' "$data" | tr -d '[:space:]')" = '{}' ] || return 1
+    done
+    current=$(iw dev) || return 1
+    printf '%s\n' "$current" | awk 'NF && $0 !~ /^phy#[0-9]+$/ {bad=1} END{exit bad}'
+}
+coldboot_ap_configure() (
+    local stock="$1" id="$2" release="$3" knote="$4" module="$5"
+    local modhash="$6" mnote="$7" config="$8" payload="$9"
+    shift 9
+    local phy freq country mode preflight_key replacement_hash="" replacement_note=""
+    local preflight channel channel_line current_channel wired network_hash attempt=/tmp/wave7-coldboot-ap-configure
+    local ap=wave7-diag-ap0 result index parent mac host_status info _ net_status enabled=0 staged=0
+    case "$#" in
+        5) phy="$1"; freq="$2"; country="$3"; mode="$4"; preflight_key="$5" ;;
+        7) replacement_hash="$1"; replacement_note="$2"; phy="$3"; freq="$4"; country="$5"; mode="$6"; preflight_key="$7" ;;
+        *) die 'invalid AP configure arguments' ;;
+    esac
+    case "$mode" in HT20|HE20) ;; *) die 'explicit supported 20 MHz mode required' ;; esac
+    [ -n "$preflight_key" ] || die 'missing AP selection'
+    # Reuse the complete original admission; a historical receipt does not
+    # authorize writing to a new boot or to a different physical radio.
+    if [ -n "$replacement_hash" ]; then
+        preflight=$(coldboot_ap_preflight "$stock" "$id" "$release" "$knote" "$module" "$modhash" "$mnote" "$config" "$payload" \
+            "$replacement_hash" "$replacement_note" "$phy" "$freq" "$country") || return 1
+    else
+        preflight=$(coldboot_ap_preflight "$stock" "$id" "$release" "$knote" "$module" "$modhash" "$mnote" "$config" "$payload" \
+            "$phy" "$freq" "$country") || return 1
+    fi
+    [ "$(printf '%s\n' "$preflight" | coldboot_ap_preflight_key /dev/stdin)" = "$preflight_key" ] ||
+        die 'live AP selection differs from sealed preflight'
+    channel_line=$(printf '%s\n' "$preflight" | sed -n 's/^channel_observation=//p')
+    channel=$(printf '%s\n' "$preflight" | awk '/^channel_observation=/ {n++; c=$4; gsub(/[][]/,"",c)} END{if(n!=1 || c!~/^[1-9][0-9]*$/)exit 1;print c}') ||
+        die 'invalid observed AP channel'
+    index=$(printf '%s\n' "$preflight" | awk -F= '$1=="wiphy_index"{print $2}')
+    parent=$(printf '%s\n' "$preflight" | awk -F= '$1=="physical_parent"{print $2}')
+    coldboot_ap_policy "" || die 'qualified retained netifd owner absent'
+    [ ! -e /tmp/wave7-coldboot-ap-attempt ] && [ ! -L /tmp/wave7-coldboot-ap-attempt ] ||
+        die 'original netifd already reserved this boot'
+    coldboot_ap_config_idle || die 'existing or uncertain wireless configuration'
+    wired=$(wired_path) || return 1
+    [ -f /etc/config/network ] && [ ! -L /etc/config/network ] || die 'wired network configuration unavailable'
+    network_hash=$(digest /etc/config/network) || return 1
+    [ "$(uci -q get network.lan.device)" = br-lan ] || die 'unexpected wired management network'
+    ram_root || return 1
+    umask 077
+    mkdir "$attempt" || die 'AP configuration already attempted'
+    # Only private staging is cleaned on exit, never the published RAM
+    # config, the physical owner, or either one-shot reservation.
+    # shellcheck disable=SC2329 # Invoked by the EXIT trap.
+    cleanup_private() {
+        local rc=$?
+        trap - EXIT
+        rm -rf "$attempt/config" || rc=1
+        if [ "$staged" = 1 ]; then
+            rm -f /etc/config/.wave7-diag-wireless || rc=1
+        fi
+        exit "$rc"
+    }
+    trap cleanup_private EXIT
+    printf 'AP_CONFIG_RESERVED\n'
+    # Both functions are supplied over the original authenticated SSH
+    # stdin. Credentials never enter the command argv or evidence output.
+    ap_config_program >"$attempt/render.uc" || die 'cannot retain renderer'
+    ap_credentials | ucode "$attempt/render.uc" "$attempt/config" "$phy" "$freq" "$channel" "$country" "$mode" \
+        2>/dev/null || die 'private AP configuration rejected'
+    [ -f "$attempt/config/wireless" ] && [ ! -L "$attempt/config/wireless" ] || die 'private UCI package missing'
+    # Immediately before the one publication, recheck all mutable guards.
+    [ "$(boot_id)" = "$id" ] && [ "$(digest /sys/kernel/notes)" = "$knote" ] &&
+        coldboot_loaded_artifact "" "$module" "$mnote" "$replacement_hash" "$replacement_note" &&
+        coldboot_mount_policy /proc/self/mountinfo && ram_root &&
+        [ "$(digest /etc/config/network)" = "$network_hash" ] &&
+        [ "$(wired_path)" = "$wired" ] &&
+        [ "$(readlink -f "/sys/class/ieee80211/$phy/device")" = "$parent" ] &&
+        [ "$(cat "/sys/class/ieee80211/$phy/index")" = "$index" ] &&
+        coldboot_ap_config_idle && coldboot_ap_policy "" >/dev/null &&
+        [ ! -e /tmp/wave7-coldboot-ap-attempt ] && [ ! -L /tmp/wave7-coldboot-ap-attempt ] ||
+        die 'diagnostic AP admission changed before configuration publication'
+    current_channel=$(iw phy "$phy" info | coldboot_ap_channel /dev/stdin "$phy" "$index" "$freq") ||
+        die 'live AP channel no longer admitted'
+    if ! { [ "$current_channel" = "$channel_line" ] &&
+        iw reg get | coldboot_ap_country /dev/stdin "$index" "$country"; }; then
+        die 'live AP regulatory selection changed'
+    fi
+    # Move the private package into the RAM root. No network package,
+    # NAND, mount, module, or other radio is modified.
+    [ ! -e /etc/config/.wave7-diag-wireless ] && [ ! -L /etc/config/.wave7-diag-wireless ] ||
+        die 'unexpected RAM configuration staging file'
+    staged=1
+    cp "$attempt/config/wireless" /etc/config/.wave7-diag-wireless ||
+        die 'cannot stage RAM wireless config'
+    chmod 600 /etc/config/.wave7-diag-wireless ||
+        die 'cannot restrict RAM wireless config'
+    mv /etc/config/.wave7-diag-wireless /etc/config/wireless ||
+        die 'cannot publish RAM wireless config'
+    staged=0
+    rm -rf "$attempt/config" || die 'cannot remove private config staging'
+    printf 'AP_CONFIG_RELOAD_REQUESTED\n'
+    # This is deliberately the single ordinary netifd reload. No wifi up,
+    # restart, automatic retries or cleanup of a potentially exposed AP.
+    wifi reload >/dev/null 2>&1 || die 'one wireless reload failed; retained'
+    printf 'AP_CONFIG_RELOAD_RETURNED\n'
+    for _ in $(seq 1 40); do
+        [ "$(boot_id)" = "$id" ] || die 'diagnostic boot changed during AP setup'
+        net_status=$(ubus -t 2 call network.wireless status '{"device":"diag_radio"}' 2>/dev/null) || { sleep 1; continue; }
+        if [ "$(printf '%s' "$net_status" | jsonfilter -e '@.diag_radio.retry_setup_failed')" = true ]; then
+            die 'netifd retained failed setup'
+        fi
+        [ "$(printf '%s' "$net_status" | jsonfilter -e '@.diag_radio.up')" = true ] &&
+            [ "$(printf '%s' "$net_status" | jsonfilter -e '@.diag_radio.coldboot_attempted')" = true ] &&
+            [ "$(printf '%s' "$net_status" | jsonfilter -e '@.diag_radio.pending')" = false ] || { sleep 1; continue; }
+        host_status=$(ubus -t 2 call "hostapd.$ap" get_status 2>/dev/null) || { sleep 1; continue; }
+        [ "$(printf '%s' "$host_status" | jsonfilter -e '@.status')" = ENABLED ] || { sleep 1; continue; }
+        enabled=1
+        break
+    done
+    [ "$enabled" = 1 ] || die 'AP enablement not observed; original attempt retained'
+    [ -d /tmp/wave7-coldboot-ap-attempt ] && [ ! -L /tmp/wave7-coldboot-ap-attempt ] ||
+        die 'netifd original attempt not active'
+    info=$(iw dev "$ap" info) || return 1
+    printf '%s\n' "$info" | awk -v freq="$freq" '
+        /MLD with links:|^[[:space:]]*(- )?link ID[[:space:]]/ {bad=1}
+        $1=="channel" {n++; if($3!="("freq || $4!="MHz)," || $5!="width:" || $6!=20 || $7!~/^MHz[,]?$/) bad=1}
+        END{exit(bad || n!=1)}' || die 'unexpected AP channel width or MLD'
+    if [ -n "$replacement_hash" ]; then
+        result=$(coldboot_ap_identity "$stock" "$id" "$release" "$knote" "$module" "$modhash" "$mnote" "$config" "$payload" \
+            "$replacement_hash" "$replacement_note" "$ap") || return 1
+    else
+        result=$(coldboot_ap_identity "$stock" "$id" "$release" "$knote" "$module" "$modhash" "$mnote" "$config" "$payload" "$ap") || return 1
+    fi
+    mac=$(printf '%s\n' "$result" | awk -F= '$1=="mac"{print $2}')
+    [ "$(printf '%s' "$host_status" | jsonfilter -e '@.driver')" = nl80211 ] &&
+        [ "$(printf '%s' "$host_status" | jsonfilter -e '@.phy')" = "$phy" ] &&
+        [ "$(printf '%s' "$host_status" | jsonfilter -e '@.freq')" = "$freq" ] &&
+        [ "$(printf '%s' "$host_status" | jsonfilter -e '@.ssid')" = "$(uci -q get wireless.diag_bss.ssid)" ] &&
+        [ "$(printf '%s' "$host_status" | jsonfilter -e '@.bssid' | tr 'A-F' 'a-f')" = "$mac" ] &&
+        [ "$(printf '%s\n' "$result" | awk -F= '$1=="physical_parent"{print $2}')" = "$parent" ] &&
+        [ "$(printf '%s\n' "$result" | awk -F= '$1=="wiphy_index"{print $2}')" = "$index" ] &&
+        [ "$(digest /etc/config/network)" = "$network_hash" ] &&
+        [ "$(wired_path)" = "$wired" ] || die 'AP or wired management owner differs'
+    printf '%s\n' "$result"
+    printf 'frequency_mhz=%s\nwidth_mhz=20\ncountry=%s\nchannel=%s\nhtmode=%s\n' "$freq" "$country" "$channel" "$mode"
+    printf 'COLD_BOOT_AP_CONFIGURE_PASS\n'
+)
+
 case "${1:-}" in
     payload)
         [ "$#" -eq 3 ] || die 'payload ROOT RELEASE'
@@ -1235,6 +1429,19 @@ case "${1:-}" in
         { [ "$#" -eq 13 ] || [ "$#" -eq 15 ]; } || die 'coldboot-ap-preflight requires diagnostic identity, wiphy, frequency and country'
         shift
         coldboot_ap_preflight "$@"
+        ;;
+    coldboot-ap-configure)
+        { [ "$#" -eq 15 ] || [ "$#" -eq 17 ]; } || die 'coldboot-ap-configure requires exact diagnostic identity and AP selection'
+        shift
+        coldboot_ap_configure "$@"
+        ;;
+    coldboot-ap-preflight-key)
+        [ "$#" -eq 2 ] || die 'coldboot-ap-preflight-key REPORT'
+        coldboot_ap_preflight_key "$2"
+        ;;
+    coldboot-ap-policy)
+        [ "$#" -eq 2 ] || die 'coldboot-ap-policy ROOT'
+        coldboot_ap_policy "$2"
         ;;
     coldboot-ap-channel-test)
         [ "$#" -eq 5 ] || die 'coldboot-ap-channel-test INFO PHY INDEX FREQ'

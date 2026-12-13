@@ -338,13 +338,64 @@ selection and uses nl80211/rtnl to configure the original interface;
 the audited setup scripts do not need writable sysfs. Preserve the seal.
 Avoid automatic radio
 selection and `wifi config` defaults that can enable additional BSSes.
-Configure exactly one ordinary `wifi-device` of type `mac80211` bound to
-the observed phy and one `wifi-iface` of mode `ap`, network `lan`, SAE
-and required PMF (`ieee80211w=2`); use the permitted channel and actual
-supported 20 MHz PHY mode. Preserve the wired `br-lan` management
-network and all immutable admission files. No hot removal or recovery
-shortcut is part of AP preparation. Use the actual AP BSSID for the
-stock peer, not the original MLD address by assumption.
+The next admitted FIT must contain the independently qualified
+OpenWrt netifd retention owners from [9f94355b97](https://github.com/codeandsolder/openwrt-acer-wave-7/commit/9f94355b977cc189b6ff6b962c31969613262b41).
+The original fourth FIT intentionally fails this gate. The source
+checkpoint prevents automatic teardown/retry/reset after one actual
+cold-boot AP handler reservation; it does not establish physical DMA
+retirement. A new userspace implementation must be independently
+qualified before accepting different owner hashes.
+
+Configure the AP with the exact sealed preflight, not a second hand-made
+UCI path. The operator supplies a private 0400/0600 JSON file with exactly
+`ssid` and `key` strings matching the existing Wyse SAE lab profile.
+No credential file, credential hash, or raw UCI/hostapd status is copied
+to the public receipt. The file is streamed over authenticated SSH stdin,
+not placed in command arguments. The real target ucode UCI cursor creates
+and reopens a private config, preserving quoted and UTF-8 SSIDs and
+passphrases, rejecting control bytes, invalid length or extra fields.
+The selected channel number comes from the admitted `iw` observation;
+use the actual supported HT20 or HE20 mode (6 GHz requires HE20).
+
+```sh
+scripts/physical-wireless/wave7-cold-boot.sh ap-configure \
+    "$CAMPAIGN" "$WORKER" "$LEASE" "$PINS" "$RUNNING" \
+    "$OUT/ap-preflight" "$HTMODE" "$PRIVATE_CREDENTIALS_JSON" "$OUT/ap-configure"
+```
+
+This validates the original running/preflight/hold seals, repeats the
+live read-only AP preflight, verifies both exact retention owner file
+hashes, requires an empty/absent wireless UCI config, no cached or
+service-provided wireless configuration, no existing wireless netdevs
+or pending network/wireless changes, and unchanged wired `br-lan`
+management. It reserves `/tmp/wave7-coldboot-ap-configure` before
+rendering; repeats the live boot, artifact, RF selection, country,
+parent, index and management guards immediately before publication.
+It publishes exactly one ordinary `wifi-device` and one `wifi-iface`,
+`wave7-diag-ap0`, mode ap, network lan, SAE+CCMP and required PMF.
+The generated wireless config is private and RAM-only, the network
+package is unchanged, and private staging is removed on exit. It makes
+one `wifi reload` request (never `wifi up`, which also performs down/up),
+and only reads status afterward. No retry or teardown follows a failure.
+The attempt marker and original recovery hold remain even on timeout.
+
+`observed-ap-configured` requires the original netifd attempt and up
+status, hostapd ENABLED with actual nl80211 PHY/frequency/SSID/BSSID,
+actual single-link 20 MHz native AP identity, unchanged original
+physical parent, wiphy index, running artifact and wired management.
+It is not association, RF, traffic or runtime-retirement acceptance.
+Use the actual observed `mac=` for the stock peer, not the original
+MLD address by assumption. A failed/incomplete receipt is retained
+with the transport result; do not retry on that boot. The private
+credentials file is managed separately by the operator.
+
+Offline verification: `wave7-ap-config-test.sh VERIFIED_RAM_ROOT
+OPENWRT_REPOSITORY OUT` uses the actual retained ARM64 UCI/ucode/jsonfilter
+and exact qualified retention-owner hashes in isolated namespaces.
+The transaction fixtures simulate only the hardware and service
+observations. The ordinary cold-boot self-test checks the original
+sealed host transport and receipt chain. These tests are not a live
+hardware acceptance.
 
 The existing Wyse lab SAE profile UUID is recorded by the shared
 `wyse-lab-peer.sh`, also used by `wave7-baseline.sh`. The diagnostic AP
