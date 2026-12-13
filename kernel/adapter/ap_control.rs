@@ -442,7 +442,16 @@ impl Owner {
         // The firmware START receipt, beacon publication and VDEV_UP have
         // all joined. Commit discovery under the same Core transaction
         // before opening the original shared AP data gate.
-        self.transaction.validate(link).map_err(Failure::State)?;
+        let ticket = self
+            .transaction
+            .completion_ticket(link)
+            .map_err(Failure::State)?;
+        if ticket.operation() == wireless_mac80211::ap::lifecycle::Operation::Stop {
+            return self
+                .binding
+                .complete_stop(authority.registry, link, ticket)
+                .map_err(Failure::Dispatch);
+        }
         if let Some(start) = self.start {
             start
                 .commit(authority.registry, authority.rf, link, now_ms())

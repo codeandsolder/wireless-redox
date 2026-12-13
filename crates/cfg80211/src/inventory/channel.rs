@@ -7,7 +7,7 @@
 
 use core::num::NonZeroU64;
 
-use super::{ChannelUse, Error, LinkId, LinkSpec, ProfileSource, Registry, WiphyId};
+use super::{Activation, ChannelUse, Error, LinkId, LinkSpec, ProfileSource, Registry, WiphyId};
 
 /// Replacement channel and beacon interval; radio and link identity remain.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -33,6 +33,36 @@ pub(super) struct Changing {
 }
 
 impl<P: ProfileSource> Registry<'_, P> {
+    /// Release only the exact drained channel; preserve the registered link.
+    /// The caller's final retirement must succeed before publishing the
+    /// empty channel. Unrelated prepared changes retain their own capacity.
+    pub(crate) fn release_channel_drained<T, E: From<Error>>(
+        &mut self,
+        activation: Activation,
+        link: LinkId,
+        expected: ChannelUse,
+        retire: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
+        if link.interface != activation.interface()
+            || self.running(link.interface)? != activation
+            || self.live_link(link)?.channel != Some(expected)
+        {
+            return Err(Error::Stale.into());
+        }
+        let index = self.li(link)?;
+        let record = self.links[index].as_mut().ok_or(Error::Stale)?;
+        // A CSA or another transaction involving this link must retire
+        // both old and replacement owners through its own contract.
+        if record.staged.is_some() {
+            return Err(Error::Busy.into());
+        }
+        let retired = retire()?;
+        record.spec.channel = None;
+        record.spec.beacon_interval = None;
+        self.discovery_changed();
+        Ok(retired)
+    }
+
     /// Reserve one atomic channel/beacon configuration transaction per wiphy.
     /// No new activation or link reservation may steal either configuration.
     /// # Errors

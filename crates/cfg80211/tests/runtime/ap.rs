@@ -321,6 +321,50 @@ fn actual_dtim_group_owner_survives_rf_revoke_and_stop() -> Test {
     Ok(())
 }
 
+#[test]
+fn normal_stop_releases_channel_only_after_original_beacon_retirement() -> Test {
+    let mut authority = rf_authority()?;
+    let mut rf = authority.owner();
+    let grant = initiate(&mut rf)?;
+    let mut inventory = inventory()?;
+    let mut reg = inventory.registry();
+    let (activation, id) = publish_role(&mut reg, &grant, Role::Ap)?;
+    let (mut ap, native, binding, _) = start(&mut reg, &mut rf, activation, &grant, false)?;
+    let link = check(ap.link_mut(native))?;
+    let original = check(reg.live_link(id))?;
+    let beacon = check(link.clock_mut().ok_or("clock")?.reserve(true))?;
+    check(binding.publish_beacon(&reg, &mut rf, link, beacon, 4))?;
+
+    check(rf.revoke(grant.ticket, 5))?;
+    let stop = check(dispatch::owners::stop_ap(link))?;
+    assert_eq!(
+        binding.complete_stop(&mut reg, link, stop).err(),
+        Some(Error::STALE)
+    );
+    assert_eq!(check(reg.live_link(id))?, original);
+    check(binding.publish(&reg, &mut rf, link, stop, 6))?;
+    assert_eq!(
+        binding.complete_stop(&mut reg, link, stop).err(),
+        Some(Error::BUSY)
+    );
+    assert_eq!(check(reg.live_link(id))?, original);
+    check(link.clock_mut().ok_or("clock")?.complete(beacon, false))?;
+
+    let retired = check(binding.complete_stop(&mut reg, link, stop))?;
+    assert_eq!(link.phase(), Phase::Stopped);
+    assert_eq!(check(reg.running(activation.interface()))?, activation);
+    assert_eq!(check(reg.live_link(id))?.channel, None);
+    assert_eq!(check(reg.live_link(id))?.beacon_interval, None);
+    let retained = retired.active.ok_or("original config")?;
+    assert_eq!(*retained.channel, grant);
+    check(rf.release_after_drain(retained.channel.ticket, None, 7))?;
+    assert_eq!(
+        binding.complete_stop(&mut reg, link, stop).err(),
+        Some(Error::STALE)
+    );
+    Ok(())
+}
+
 type OwnedLink = ApLink<Box<rf::Grant>, Box<[u8; 38]>>;
 
 fn announce(

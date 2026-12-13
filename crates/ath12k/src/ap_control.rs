@@ -357,11 +357,21 @@ impl Transaction {
     /// # Errors
     /// The original shared operation is stale or hardware has not completed.
     pub fn complete<C, T>(&self, link: &mut ApLink<C, T>) -> Result<Retained<C, T>, Error> {
+        let ticket = self.completion_ticket(link)?;
+        Ok(link.complete(ticket, Outcome::Applied)?)
+    }
+
+    /// The original shared ticket is eligible to complete only after every
+    /// dependent physical operation has acknowledged.
+    ///
+    /// # Errors
+    /// Stale shared operation or incomplete physical operation.
+    pub fn completion_ticket<C, T>(&self, link: &ApLink<C, T>) -> Result<Ticket, Error> {
         self.validate(link)?;
         if self.step != Step::Complete || self.flight.is_some() {
             return Err(Error::Busy);
         }
-        Ok(link.complete(self.shared, Outcome::Applied)?)
+        Ok(self.shared)
     }
 
     /// Fail or cancel after returning any unpublished transport reservation.

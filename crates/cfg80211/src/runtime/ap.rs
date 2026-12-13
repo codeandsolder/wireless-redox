@@ -19,7 +19,10 @@ use core::{borrow::Borrow, num::NonZeroU64};
 use wireless_mac80211::ap::{
     BeaconTicket,
     buffer::{OwnerSlot, PacketSlot, Pool, Storage},
-    lifecycle::{AccessPoint, ApLink, Configuration, LinkIdentity, Operation, Role, Ticket},
+    lifecycle::{
+        AccessPoint, ApLink, Configuration, LinkIdentity, Operation, Outcome, Retained, Role,
+        Ticket,
+    },
     power_save::{GroupQueue, GroupReceipt, GroupTicket, ServiceTicket, Station},
 };
 
@@ -284,6 +287,36 @@ impl Binding {
             Operation::Start | Operation::Switch => return Err(Error::UNSUPPORTED),
         }
         link.publish(ticket).map_err(owners::ap_error)
+    }
+
+    /// Complete the exact published stop after all physical and host
+    /// producers have drained. Release the live inventory channel without
+    /// deleting the original interface/link registration. A revoked grant
+    /// does not prevent stop; its original owner is returned for RF retirement.
+    ///
+    /// # Errors
+    /// Stale activation, pending change on this link, or MAC retirement error.
+    pub fn complete_stop<P: ProfileSource, C: Borrow<Grant>, T>(
+        self,
+        registry: &mut Registry<'_, P>,
+        link: &mut ApLink<C, T>,
+        ticket: Ticket,
+    ) -> Result<Retained<C, T>> {
+        self.check_native(link)?;
+        if ticket.operation() != Operation::Stop || link.pending_operation() != Some((ticket, true))
+        {
+            return Err(Error::STALE);
+        }
+        let grant = link.active().ok_or(Error::NO_LINK)?.channel.borrow();
+        registry.release_channel_drained(
+            self.activation,
+            self.inventory,
+            channel_use(grant),
+            || {
+                link.complete(ticket, Outcome::Applied)
+                    .map_err(owners::ap_error)
+            },
+        )
     }
 
     /// Arm an already reserved beacon with its actual active RF grant.

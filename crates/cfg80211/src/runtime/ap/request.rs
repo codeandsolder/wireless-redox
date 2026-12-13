@@ -59,7 +59,7 @@ pub struct Request<B> {
 }
 
 impl<B> core::fmt::Debug for Request<B> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result<()> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Request")
             .field("target", &self.target)
             .field("link", &self.link)
