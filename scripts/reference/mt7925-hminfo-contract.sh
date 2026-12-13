@@ -71,6 +71,19 @@ name, *fields = struct.unpack("<32s5I", raw)
 require(name32(name) == "KeepFullPwr" and fields == [2, 0x0222de00, 1, 0, 1],
         "KeepFullPwr configuration record differs")
 print(f"KeepFullPwr: entry=0x02229384 fields={','.join(hex(x) for x in fields)}")
+# These named one-byte configuration records point at the exact fields
+# read by the throughput formatter and the band-preference comparator.
+# The archive has value 100 for all three; 0..255 is the stored range,
+# not a measured percentage or proof of a runtime writer invocation.
+for index, band in enumerate((2, 5, 6)):
+    address = 0x0222b264 + 52 * index
+    name, *fields = struct.unpack("<32s5I", ram(address, 52))
+    key = f"HmAlg{band}gAirTimeRatio"
+    require(name32(name) == key and fields == [2, 0x02221c57 + index, 1, 0, 255],
+            f"{key}: configuration record differs")
+    print(f"{key}: entry={address:#010x} byte={fields[1]:#010x} "
+          f"bounds={fields[3]}..{fields[4]} archived={ram(fields[1], 1)[0]}")
+
 targets = struct.unpack("<5I", ram(0x02215c74, 20))
 require(targets == (0xe0040e62, 0xe0040f3c, 0xe0041036, 0xe0041096, 0xe0041146),
         "hminfo selector table differs")
