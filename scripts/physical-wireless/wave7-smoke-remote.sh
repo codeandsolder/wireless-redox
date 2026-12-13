@@ -698,6 +698,65 @@ coldboot_policy_manifest() (
     sha256sum "$policy" || return 1
     printf 'symlink %s -> %s\n' "$service" "$target"
 )
+# The original verified RAM root is also the source of the live AP
+# userspace authority. Bind its immutable program/link/library/script
+# inventory, not mutable UCI, /var/run, logs, or package database state.
+# Emit root-relative, type-aware entries; do not follow a symlink into
+# the host while examining an extracted image.
+coldboot_userspace_manifest() (
+    local root="$1" path
+    cd "$root" || return 1
+    # Require real parent directories before traversing any child path.
+    for path in bin sbin usr usr/bin usr/sbin usr/lib usr/libexec usr/share lib \
+        lib/config lib/functions lib/netifd lib/network lib/wifi \
+        usr/lib/ucode usr/share/acl.d usr/share/hostap usr/share/libubox \
+        usr/share/schema usr/share/ucode etc etc/init.d etc/capabilities; do
+        [ -d "$path" ] && [ ! -L "$path" ] || return 1
+    done
+    for path in bin/busybox bin/ubus sbin/netifd sbin/uci sbin/wifi \
+        usr/bin/ucode usr/bin/jsonfilter usr/sbin/iw usr/sbin/wpad; do
+        [ -f "$path" ] && [ ! -L "$path" ] && [ -x "$path" ] || return 1
+    done
+    for path in etc/rc.common etc/init.d/network etc/init.d/wpad etc/capabilities/wpad.json lib/functions.sh; do
+        [ -f "$path" ] && [ ! -L "$path" ] || return 1
+    done
+    # Include the complete program, library and shared-data trees rather
+    # than maintaining a second list of package-level AP dependencies.
+    # Exclude only mutable APK state and the separately pinned kernel,
+    # firmware and preinit trees. The package verifier remains responsible
+    # for signed ownership, ELF dependencies and complete emitted root replay.
+    set -- bin sbin usr/bin usr/sbin usr/lib usr/libexec usr/share \
+        etc/rc.common etc/init.d/network etc/init.d/wpad etc/capabilities/wpad.json
+    for path in lib/*; do
+        case "$path" in lib/apk|lib/modules|lib/firmware|lib/preinit) continue ;; esac
+        set -- "$@" "$path"
+    done
+    printf 'coldboot-userspace-manifest-v1\n'
+    # Separate canonical passes so host and target xargs batch sizes cannot
+    # change the result. NUL-delimited paths prevent whitespace/newline
+    # aliases; the restricted emitted alphabet is checked before logging.
+    # shellcheck disable=SC2016 # Expanded by the xargs child shell.
+    find "$@" -print0 | sort -zu | xargs -0 -r sh -c '
+        for path do
+            case "$path" in ""|*[!][a-zA-Z0-9_./+-]*) exit 1 ;; esac
+            if [ -L "$path" ]; then
+                target=$(readlink -n "$path" && printf .) || exit 1
+                target=${target%.}
+                case "$target" in ""|*[!][a-zA-Z0-9_./+-]*) exit 1 ;; esac
+                printf "symlink %s -> %s\n" "$path" "$target"
+            elif [ -d "$path" ]; then
+                printf "directory %s\n" "$path"
+            elif [ -f "$path" ]; then
+                printf "file %s\n" "$path"
+            else
+                exit 1
+            fi
+        done
+    ' sh || return 1
+    find "$@" -type f -print0 | sort -zu | xargs -0 -r stat -c 'mode %a %n' || return 1
+    find "$@" -type f -print0 | sort -zu | xargs -0 -r sha256sum
+)
+
 coldboot_payload_manifest() (
     local root="$1" release="$2"
     payload_manifest "$root" "$release" || return 1
@@ -705,7 +764,14 @@ coldboot_payload_manifest() (
     cd "$root" || return 1
     tree_manifest lib/preinit || return 1
     tree_manifest lib/firmware/ath12k || return 1
+    coldboot_userspace_manifest .
 )
+
+coldboot_payload_matches() {
+    local actual
+    actual=$(coldboot_payload_manifest "$1" "$2" | stream_digest) || return 1
+    [ "$actual" = "$3" ]
+}
 
 coldboot_loaded_artifact() {
     local root="$1" module="$2" original_note="$3" replacement_hash="${4:-}" replacement_note="${5:-}" path note
@@ -755,7 +821,7 @@ coldboot_snapshot() (
     for path in /sys/module/ath12k /sys/module/ath12k_wifi7 /sys/module/wireless_ath12k_native /sys/module/wireless_ath12k_powered_diagnostic; do
         [ ! -e "$path" ] || die 'production or stock driver loaded in diagnostic boot'
     done
-    [ "$(coldboot_payload_manifest / "$release" | stream_digest)" = "$payload" ] ||
+    coldboot_payload_matches / "$release" "$payload" ||
         die 'live diagnostic payload differs'
     [ -f /tmp/wave7-native-preflight-ready ] && [ ! -L /tmp/wave7-native-preflight-ready ] ||
         die 'diagnostic preflight did not finish'
@@ -1006,12 +1072,13 @@ coldboot_diagnose() (
     local config="$6" payload="$7" r d f task comm
     [ "$module" = wireless_ath12k_coldboot_native ] || die 'wrong diagnostic module'
     [ "$(boot_id)" = "$expected" ] || die 'diagnostic boot changed'
-    [ "$(uname -r)" = "$release" ] &&
+    if ! { [ "$(uname -r)" = "$release" ] &&
         [ "$(digest /sys/kernel/notes)" = "$knote" ] &&
         [ "$(gzip -dc /proc/config.gz | stream_digest)" = "$config" ] &&
         [ "$(digest "/lib/modules/$release/$module.ko")" = "$modhash" ] &&
-        [ "$(coldboot_payload_manifest / "$release" | stream_digest)" = "$payload" ] ||
+        coldboot_payload_matches / "$release" "$payload"; }; then
         die 'diagnostic identity differs'
+    fi
     coldboot_cmdline /proc/cmdline || die 'wrong diagnostic cmdline'
     coldboot_dt_policy /sys/firmware/devicetree/base || die 'wrong diagnostic DT'
     printf 'diagnostic_boot_id=%s\n' "$expected"
@@ -1142,6 +1209,7 @@ coldboot_ap_preflight() (
         [ "$(readlink -f "/sys/class/ieee80211/$phy/device")" = "$parent" ] &&
         [ "$(cat "/sys/class/ieee80211/$phy/index")" = "$index" ] &&
         coldboot_loaded_artifact "" "$module" "$mnote" "$replacement_hash" "$replacement_note" &&
+        coldboot_payload_matches / "$release" "$payload" &&
         coldboot_mount_policy /proc/self/mountinfo; }; then
         die 'diagnostic identity changed during AP preflight'
     fi
@@ -1345,8 +1413,10 @@ coldboot_ap_active_identity() (
         *) die 'invalid active AP identity arguments' ;;
     esac
     coldboot_ap_active_state "$ap" "$phy" "$freq" "$country" "$result" || return 1
-    [ "$(boot_id)" = "$id" ] && [ "$(digest /sys/kernel/notes)" = "$knote" ] ||
-        die 'original boot changed during active-state observation'
+    if ! { [ "$(boot_id)" = "$id" ] && [ "$(digest /sys/kernel/notes)" = "$knote" ] &&
+        coldboot_payload_matches / "$release" "$payload"; }; then
+        die 'original boot or static payload changed during active-state observation'
+    fi
     printf '%s\nap_config_binding=matched\n' "$result"
 )
 coldboot_ap_configure() (
@@ -1420,6 +1490,7 @@ coldboot_ap_configure() (
     # Immediately before the one publication, recheck all mutable guards.
     [ "$(boot_id)" = "$id" ] && [ "$(digest /sys/kernel/notes)" = "$knote" ] &&
         coldboot_loaded_artifact "" "$module" "$mnote" "$replacement_hash" "$replacement_note" &&
+        coldboot_payload_matches / "$release" "$payload" &&
         coldboot_mount_policy /proc/self/mountinfo && ram_root &&
         [ "$(digest /etc/config/network)" = "$network_hash" ] &&
         [ "$(wired_path)" = "$wired" ] &&
@@ -1570,6 +1641,10 @@ case "${1:-}" in
     coldboot-payload)
         [ "$#" -eq 3 ] || die 'coldboot-payload ROOT RELEASE'
         coldboot_payload_manifest "$2" "$3"
+        ;;
+    coldboot-userspace-manifest)
+        [ "$#" -eq 2 ] || die 'coldboot-userspace-manifest ROOT'
+        coldboot_userspace_manifest "$2"
         ;;
     coldboot-policy-manifest)
         [ "$#" -eq 2 ] || die 'coldboot-policy-manifest ROOT'

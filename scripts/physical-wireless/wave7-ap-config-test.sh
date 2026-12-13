@@ -126,6 +126,9 @@ boot_id() { printf '%s\n' "$boot"; }
 wired_path() { printf 'wired_port=lan1\n'; }
 ram_root() { :; }
 coldboot_loaded_artifact() { :; }
+coldboot_payload_matches() {
+    [[ $scenario != changed-static-payload && $scenario != late-static-payload ]]
+}
 coldboot_mount_policy() { :; }
 coldboot_ap_policy() { bash "$here/wave7-smoke-remote.sh" coldboot-ap-policy "$fixture/policy"; }
 coldboot_ap_preflight() {
@@ -300,6 +303,12 @@ case "$scenario" in
         expect_binding_rejection "$scenario"
         cp /tmp/original-wireless /etc/config/wireless
         chmod 600 /etc/config/wireless
+        scenario=late-static-payload
+        if (coldboot_ap_active_identity "${active_args[@]}") >/tmp/static-rejected 2>&1; then
+            echo 'changed static payload accepted after AP observation' >&2; exit 1
+        fi
+        rg -Fq 'static payload changed during active-state observation' /tmp/static-rejected
+        printf 'PASS active binding rejected changed static payload\n'
         scenario=success
         set +e
         ( set -e; coldboot_ap_configure "${args[@]}" ) >/tmp/repeat.log 2>&1
@@ -322,7 +331,7 @@ esac
 printf 'PASS remote AP transaction %s\n' "$scenario"
 TRANSACTION
 for scenario in success reload-fail held wrong-channel wrong-bssid wrong-parent wrong-ssid wrong-credentials \
-    existing-config existing-interface pending-network prior-attempt prior-config wrong-selection changed-regulatory foreign-service; do
+    existing-config existing-interface pending-network prior-attempt prior-config wrong-selection changed-regulatory foreign-service changed-static-payload; do
     # The successful lifecycle includes the complete active-binding mutation suite.
     budget=30
     [[ $scenario != success ]] || budget=180

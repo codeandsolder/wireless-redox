@@ -75,9 +75,17 @@ flat kernel from the linked ELF, verify allocated kernel notes at
 the original linker symbols, and extract the original module GNU note.
 It pins exact FIT hash, source revisions, config bytes, module file,
 kernel/module notes and a selected runtime payload manifest (common
-boot policy, module closure, all preinit scripts and all original
-firmware bytes). The full emitted FIT/initramfs/DTB proof remains #272's
-responsibility. Pins are sealed using fixed filenames. Status
+boot policy, module closure, all preinit scripts, original radio firmware
+bytes and the static userspace program/library/shared-data trees). The
+userspace inventory is root-relative and includes file type, regular-file
+mode and hash, and literal symlink targets without dereferencing an
+extracted image into the host. Mutable APK state, UCI/credentials, logs
+and /tmp are excluded. The full emitted FIT/initramfs/DTB proof remains
+#272's responsibility. Pins are sealed using fixed filenames. Older pin
+receipts without coldboot-userspace-manifest-v1 cannot authorize staging
+or arming with this harness; extract fresh pins from the exact verified
+root and retained artifact. Archived prior physical receipts remain
+unchanged. No old FIT or boot environment needs modification. Status
 `observation-pins` is not production image acceptance or cold-reset
 authority.
 
@@ -121,7 +129,10 @@ admission function. The observer
 checks this before and after each observation, including traffic identity.
 The shared image admission must enforce the same policy immediately
 before the single exposure; observation does not authorize later
-remounts. The observer itself makes no mount changes. The exact live DT must also
+remounts. The observer itself makes no mount changes. Static userspace bytes are
+checked in the full payload admission and again at the AP preflight,
+pre-publication and trailing active-state boundaries. These checks bind
+files, not proof of continuous process execution or physical DMA retirement. The exact live DT must also
 carry the zero-length /chosen/wireless-redox,coldboot-diagnostic boolean.
 Both sealed observations must bind the DT, read-only sysfs and disabled
 Linux reboot policy; older receipts lacking those observations cannot
@@ -399,9 +410,20 @@ OPENWRT_REPOSITORY OUT` uses the actual retained ARM64 UCI/ucode/jsonfilter
 and exact qualified retention-owner hashes in isolated namespaces.
 The transaction fixtures simulate only the hardware and service
 observations. The ordinary cold-boot self-test checks the original
-sealed host transport and receipt chain. The isolated ARM64 transaction fixture also rejects eleven independent
+sealed host transport and receipt chain. The static payload fixture `wave7-coldboot-payload-test.sh VERIFIED_RAM_ROOT
+OUT` compares host and actual ARM64 BusyBox ash/find/sort/xargs/stat/
+readlink/sha256sum output on the exact retained root. Seventeen mutation
+and isolation cases pass, including original program/data/module bytes,
+file modes, symlink identity and malformed/nonregular inventory, with
+mutable UCI/runtime inputs excluded. The fourth root still matches the
+original 1010-entry replay; fresh pins reproduce every original identity
+except the intentionally extended payload digest. Evidence under
+`admissions/wave7-userspace-payload-binding-20261213-a3ffbf1b/`.
+The isolated ARM64 transaction fixture also rejects eleven independent
 active configuration mutations (including a change during observation) and
-reopens the unchanged original inputs after each negative. The outer
+reopens the unchanged original inputs after each negative. A changed
+static payload also rejects pre-publication and the trailing active
+observation. The outer
 receipt fixture rejects missing or unmatched configuration-binding evidence,
 including before peer preparation and after peer restoration. Full coldboot,
 NAND and native proof self-tests, ShellCheck and target BusyBox syntax pass.

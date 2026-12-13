@@ -134,6 +134,8 @@ read_pins() {
     [[ $(cat "$root/status") == observation-pins ]] || die 'observation pins not sealed'
     receipt_sealed pin_seal "$root" pins.sha256 || die 'observation pin seal mismatch'
     [[ $(field "$pins" mode) == diagnostic-ram ]] || die 'not a diagnostic RAM artifact'
+    [[ $(rg -Fxc coldboot-userspace-manifest-v1 "$root/payload.sha256") == 1 ]] ||
+        die 'static userspace payload missing; extract fresh pins from the exact verified RAM root'
     release=$(field "$pins" release)
     module=$(field "$pins" module)
     knote=$(field "$pins" kernel_note_sha256)
@@ -1871,7 +1873,7 @@ CONFIG
     cp "$cfg" "$tmp/pins/config"
     printf 'kernel note fixture\n' >"$tmp/pins/kernel.note"
     printf 'module note fixture\n' >"$tmp/pins/module.note"
-    printf 'payload fixture\n' >"$tmp/pins/payload.sha256"
+    printf 'payload fixture\ncoldboot-userspace-manifest-v1\n' >"$tmp/pins/payload.sha256"
     printf 'input fixture\n' >"$tmp/pins/inputs.sha256"
     printf 'kernel note report\n' >"$tmp/pins/notes/kernel-notes.txt"
     printf 'module note report\n' >"$tmp/pins/notes/module-notes.txt"
@@ -1895,6 +1897,18 @@ openwrt_revision=1111111111111111111111111111111111111111
 wireless_revision=2222222222222222222222222222222222222222
 PINS
     printf 'observation-pins\n' >"$tmp/pins/status"
+    pin_seal "$tmp/pins" >"$tmp/pins/pins.sha256"
+    read_pins "$tmp/pins" >/dev/null
+    # Even a consistently resealed historical manifest lacks the new
+    # static userland contract and must fail before staging/arming.
+    cp "$tmp/pins/payload.sha256" "$tmp/payload.good"
+    cp "$tmp/pins/pins.txt" "$tmp/pins.good"
+    sed -i '/^coldboot-userspace-manifest-v1$/d' "$tmp/pins/payload.sha256"
+    sed -i "s/^payload_sha256=.*/payload_sha256=$(digest "$tmp/pins/payload.sha256")/" "$tmp/pins/pins.txt"
+    pin_seal "$tmp/pins" >"$tmp/pins/pins.sha256"
+    reject read_pins "$tmp/pins"
+    cp "$tmp/payload.good" "$tmp/pins/payload.sha256"
+    cp "$tmp/pins.good" "$tmp/pins/pins.txt"
     pin_seal "$tmp/pins" >"$tmp/pins/pins.sha256"
     read_pins "$tmp/pins" >/dev/null
     cp "$tmp/pins/layout.txt" "$tmp/layout.good"
