@@ -874,7 +874,7 @@ impl<C: Control> Registration<C> {
             GFP_KERNEL,
         )?;
         #[cfg(CONFIG_DEBUG_FS)]
-        let tx_monitor = match hif_start::tx_monitor::debugfs::Files::new(&hif) {
+        let tx_monitor = match hif_start::tx_monitor::debugfs::Files::new(&hif, &group) {
             Ok(files) => Some(files),
             Err(error) => {
                 kernel::pr_warn!("TX monitor debugfs unavailable for {:?}: {error:?}\n", boot);
