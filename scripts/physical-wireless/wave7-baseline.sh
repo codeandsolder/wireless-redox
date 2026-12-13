@@ -20,20 +20,18 @@ root=$(realpath "$root")
 receipt=$(mktemp -d "$root/setup-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXXXX")
 cp "$lease" "$receipt/lease.txt"
 printf '%s\n' incomplete >"$receipt/status"
-profile="redox-c-baseline-275"
+profile="redox-lab-peer-$(cat /proc/sys/kernel/random/uuid)"
+printf '%s\n' "$profile" >"$receipt/peer-profile.txt"
+sha256sum "$here/wyse-lab-peer.sh" >"$receipt/peer-harness.sha256"
 wave_changed=0
 wyse_changed=0
 rollback() {
     local rc=$? restore=0
     trap - EXIT INT TERM
     if ((wyse_changed)); then
-        wyse "$profile" >"$receipt/wyse-restore.txt" 2>&1 <<'REMOTE' || restore=1
-set -eu
-sudo -n nmcli connection delete id "$1" || ! nmcli -t -f NAME connection show | grep -Fx "$1"
-nmcli -t -f DEVICE,TYPE,STATE,CONNECTION device status
-iw dev wlp2s0 link
-ip -j -4 route show
-REMOTE
+        wyse restore "$profile" <"$here/wyse-lab-peer.sh" >"$receipt/wyse-restore.txt" 2>&1 || restore=1
+        rg -Fxq 'WYSE LAB PEER RESTORED' "$receipt/wyse-restore.txt" || restore=1
+        cmp -s <(rg '^wired=' "$receipt/wyse-before.txt") <(rg '^wired=' "$receipt/wyse-restore.txt") || restore=1
     fi
     if ((wave_changed)); then
         wave >"$receipt/wave-restore.txt" 2>&1 <<'REMOTE' || restore=1
@@ -103,15 +101,7 @@ test -z "$(iw dev ap-mld0 station dump)"
 iw dev ap-mld0 info
 REMOTE
 rg -q 'MLD with links:' "$receipt/wave-before.txt" || die "Unexpected original AP"
-wyse "$profile" >"$receipt/wyse-before.txt" <<'REMOTE'
-set -eu
-! nmcli -t -f NAME connection show | grep -Fx "$1"
-nmcli -t -f DEVICE,TYPE,STATE,CONNECTION device status
-iw dev wlp2s0 link
-ip -j -4 route show
-REMOTE
-rg -q '^wlp2s0:wifi:disconnected:' "$receipt/wyse-before.txt" || die "Station is not idle"
-rg -q '^eno1:ethernet:connected:' "$receipt/wyse-before.txt" || die "Wired station management unavailable"
+wyse preflight "$profile" <"$here/wyse-lab-peer.sh" >"$receipt/wyse-before.txt"
 # Changes remain uncommitted in UCI; the original file is never rewritten.
 wave_changed=1
 wave >"$receipt/wave-setup.txt" <<'REMOTE'
@@ -145,42 +135,10 @@ done
 bssid=$(awk '$1=="addr" { print tolower($2) }' "$receipt/ap-single.txt")
 [[ $bssid =~ ^([0-9a-f]{2}:){5}[0-9a-f]{2}$ ]] || die "AP BSSID unavailable"
 wyse_changed=1
-setup_args=("$profile" "$bssid" "$mode")
+setup_args=(prepare "$profile" "$bssid" 5975 "$mode")
 if [[ $mode == run ]]; then setup_args+=("$client"); fi
-wyse "${setup_args[@]}" >"$receipt/wyse-setup.txt" <<'REMOTE'
-set -eu
-profile=$1 bssid=$2 mode=$3
-sudo -n nmcli connection clone --temporary uuid a9542556-7900-4532-8830-96f9599a6a7e "$profile"
-sudo -n nmcli connection modify --temporary id "$profile" connection.autoconnect no \
-    802-11-wireless.bssid "$bssid" 802-11-wireless.cloned-mac-address permanent
-if [[ $mode == run ]]; then
-    sudo -n nmcli connection modify --temporary id "$profile" \
-        ipv4.method manual ipv4.addresses "$4/24" ipv4.gateway "" ipv4.dns "" \
-        ipv4.never-default yes ipv4.ignore-auto-routes yes ipv4.ignore-auto-dns yes \
-        ipv6.method disabled
-else
-    sudo -n nmcli connection modify --temporary id "$profile" \
-        ipv4.method disabled ipv4.addresses "" ipv4.gateway "" ipv4.dns "" \
-        ipv6.method disabled ipv6.addresses "" ipv6.gateway "" ipv6.dns ""
-fi
-# NetworkManager's explicit "ap" selector requires a current scan-cache
-# entry; the persistent BSSID restriction in this temporary profile does
-# not. Request fresh scans, then let NM activate the pinned connection.
-for attempt in {1..4}; do
-    scan=$(sudo -n nmcli -t -e no -f BSSID,FREQ,SSID,SECURITY device wifi list ifname wlp2s0 --rescan yes)
-    grep -Fi "$bssid:" <<<"$scan" || true
-    if sudo -n nmcli --wait 30 connection up id "$profile" ifname wlp2s0; then break; fi
-    sleep 2
-done
-((attempt < 4)) || iw dev wlp2s0 link | grep -Fqi "Connected to $bssid"
-iw dev wlp2s0 link
-ip -j address show dev wlp2s0
-ip -j -4 route show
-if [[ $mode == check ]]; then
-    test -z "$(ip -o -4 address show dev wlp2s0)"
-    test -z "$(ip -o -6 address show dev wlp2s0)"
-fi
-REMOTE
+wyse "${setup_args[@]}" <"$here/wyse-lab-peer.sh" >"$receipt/wyse-setup.txt"
+rg -Fxq 'WYSE LAB PEER PREPARED' "$receipt/wyse-setup.txt" || die 'incomplete temporary peer preparation'
 args=("$mode" "$root" "$lease" "$ap" wlp2s0 "$bssid" 5975 160 SAE CCMP CCMP yes)
 if [[ $mode == run ]]; then args+=("$client" enp4s0f4u2u4 192.168.76.2 30 1 3 55275); fi
 "$here/measure.sh" "${args[@]}" | tee "$receipt/measurement.txt"
