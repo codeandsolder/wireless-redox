@@ -375,7 +375,7 @@ fn tx_frame(subtype: u8, body: &[u8]) -> TestResult<Vec<u8>> {
 
 #[test]
 fn management_tx_slot_survives_timeout_and_qualified_terminal_retirement() -> TestResult {
-    use wireless_mt7925::management_tx::{Error as TxError, Receipt, Slot};
+    use wireless_mt7925::management_tx::{Error as TxError, Receipt, Slot, Terminal};
     let (registry, interface, link, mut native, prep) = fixture()?;
     let source = check(Source::new(&registry, link))?;
     let binding = check(Binding::new(source, interface, &native))?;
@@ -399,7 +399,10 @@ fn management_tx_slot_survives_timeout_and_qualified_terminal_retirement() -> Te
         Err(TxError::Frame)
     );
     check(slot.reserve(receipt, binding, &native, &frame))?;
-    assert_eq!(slot.finish(receipt, true), Err(TxError::Phase));
+    assert_eq!(
+        slot.finish(receipt, Terminal::Physical { ack: Some(true) }),
+        Err(TxError::Phase)
+    );
     check(slot.arm(receipt, binding, &mut native))?;
     assert!(slot.arm(receipt, binding, &mut native).is_err());
     check(slot.rollback(receipt, &mut native))?;
@@ -416,12 +419,15 @@ fn management_tx_slot_survives_timeout_and_qualified_terminal_retirement() -> Te
     );
     // A real late ACK joins the old physical allocation, but cannot
     // acknowledge the new logical transmission.
-    check(slot.finish(receipt, true))?;
+    check(slot.finish(receipt, Terminal::Physical { ack: Some(true) }))?;
     assert!(native.tx_status(first, true, deadline).is_err());
     check(slot.reserve(retry, binding, &native, &frame))?;
-    assert_eq!(slot.finish(receipt, false), Err(TxError::Stale));
+    assert_eq!(
+        slot.finish(receipt, Terminal::Physical { ack: Some(false) }),
+        Err(TxError::Stale)
+    );
     check(slot.arm(retry, binding, &mut native))?;
-    check(slot.finish(retry, true))?;
+    check(slot.finish(retry, Terminal::Physical { ack: Some(true) }))?;
     check(native.tx_status(next, true, deadline))?;
     assert!(!slot.occupied());
     assert!(Receipt::new(binding, &native, next).is_err());
@@ -431,7 +437,7 @@ fn management_tx_slot_survives_timeout_and_qualified_terminal_retirement() -> Te
 #[test]
 fn split_tx_rollback_restores_prepublication_state() -> TestResult {
     use wireless_mac80211::mlme::{policy::Algorithm, wire::Auth};
-    use wireless_mt7925::management_tx::{Receipt, Slot};
+    use wireless_mt7925::management_tx::{Receipt, Slot, Terminal};
     let (registry, interface, link, mut native, prep) = fixture_with(
         AuthOwner::External(Algorithm::SAE),
         RequestKind::Authenticate,
@@ -463,7 +469,7 @@ fn split_tx_rollback_restores_prepublication_state() -> TestResult {
     check(slot.rollback(receipt, &mut native))?;
     assert!(native.tx_status(tx, true, 3).is_err());
     check(slot.arm(receipt, binding, &mut native))?;
-    check(slot.finish(receipt, false))?;
+    check(slot.finish(receipt, Terminal::Physical { ack: Some(false) }))?;
     let Work::RetrySplitAuthentication(_, previous, next) =
         check(native.tx_status(tx, false, 4))?.work
     else {
@@ -473,15 +479,18 @@ fn split_tx_rollback_restores_prepublication_state() -> TestResult {
     let next = check(Receipt::new(binding, &native, next))?;
     check(slot.reserve(next, binding, &native, &bytes))?;
     check(slot.arm(next, binding, &mut native))?;
-    check(slot.finish(next, true))?;
-    check(native.tx_status(next.ticket(), true, 5))?;
-    assert!(Receipt::new(binding, &native, next.ticket()).is_err());
+    check(slot.finish(next, Terminal::Physical { ack: Some(true) }))?;
+    let wireless_mt7925::management_tx::Operation::Mlme { ticket, .. } = next.operation() else {
+        return Err("MLME receipt".into());
+    };
+    check(native.tx_status(ticket, true, 5))?;
+    assert!(Receipt::new(binding, &native, ticket).is_err());
     Ok(())
 }
 
 #[test]
 fn association_tx_is_bound_to_the_actual_request_subtype_and_ies() -> TestResult {
-    use wireless_mt7925::management_tx::{Receipt, Slot};
+    use wireless_mt7925::management_tx::{Receipt, Slot, Terminal};
     let (registry, interface, link, mut native, prep) = fixture()?;
     let source = check(Source::new(&registry, link))?;
     let binding = check(Binding::new(source, interface, &native))?;
@@ -517,7 +526,7 @@ fn association_tx_is_bound_to_the_actual_request_subtype_and_ies() -> TestResult
     let mut slot = Slot::default();
     check(slot.reserve(receipt, binding, &native, &bytes))?;
     check(slot.arm(receipt, binding, &mut native))?;
-    check(slot.finish(receipt, true))?;
+    check(slot.finish(receipt, Terminal::Physical { ack: Some(true) }))?;
     check(native.tx_status(ticket, true, 4))?;
     Ok(())
 }
@@ -556,5 +565,228 @@ fn fils_association_requires_a_protected_transport() -> TestResult {
             Err(Error::Protection)
         );
     }
+    Ok(())
+}
+
+#[test]
+fn ftm_uses_original_management_slot_and_retains_exact_terminal() -> TestResult {
+    use wireless_ieee80211::ranging::Parameters;
+    use wireless_mac80211::telemetry::{Clock, Scope as TelemetryScope};
+    use wireless_mt7925::{
+        ftm::ingress,
+        management_tx::{Error as TxError, Ftm, FtmRequest, Receipt, Slot, Terminal},
+        session::CommandAdmission,
+    };
+    let (registry, interface, link, mut native, prep) = fixture()?;
+    let source = check(Source::new(&registry, link))?;
+    let binding = check(Binding::new(source, interface, &native))?;
+    let Work::SendAuthentication(auth_ticket) = check(native.prepared(prep, true, 1))?.work else {
+        return Err("auth".into());
+    };
+    let auth_receipt = check(Receipt::new(binding, &native, auth_ticket))?;
+    let auth_frame = tx_frame(11, &[0, 0, 1, 0, 0, 0])?;
+    let mut slot = Slot::default();
+    check(slot.reserve(auth_receipt, binding, &native, &auth_frame))?;
+    check(slot.arm(auth_receipt, binding, &mut native))?;
+    let auth = frame(11, false, &[0, 0, 2, 0, 0, 0]);
+    let Work::MarkAuthenticated(mark) = check(receive(
+        binding,
+        capture(source, link, &auth)?,
+        &mut native,
+        &admitted(&auth, None)?,
+        2,
+    ))?
+    .work
+    else {
+        return Err("mark".into());
+    };
+    check(native.authenticated(mark, true, 3))?;
+    let assoc = frame(1, false, &[1, 0, 0, 0, 7, 0xc0]);
+    let Work::InstallAssociation(install, _) = check(receive(
+        binding,
+        capture(source, link, &assoc)?,
+        &mut native,
+        &admitted(&assoc, None)?,
+        4,
+    ))?
+    .work
+    else {
+        return Err("association".into());
+    };
+    check(native.installed(install, true, 5))?;
+
+    let session = ingress::Session {
+        epoch: EPOCH,
+        scope: TelemetryScope {
+            device: EPOCH.device,
+            radio: NonZeroU64::MIN,
+            interface: Some(binding.rx().connection.interface()),
+            link: Some(LIFETIME),
+            peer: Some(PEER),
+        },
+        channel_generation: NonZeroU64::MIN,
+        serial: NonZeroU64::MIN,
+        channel: CHANNEL,
+        local: topology::Address::new(LOCAL).ok_or("local")?,
+        peer: topology::Address::new(REMOTE).ok_or("peer")?,
+        bssid: Some(REMOTE),
+        clock: Clock {
+            domain: NonZeroU64::MIN,
+            hz: NonZeroU64::new(1_000_000_000).ok_or("clock")?,
+        },
+    };
+    let mut gate = CommandAdmission::new(EPOCH);
+    let command = check(gate.reserve_ftm(EPOCH, session.serial))?;
+    let operation = FtmRequest::Start(Parameters::from_wire([
+        0x00, 0xb0, 0xff, 0x02, 0x2d, 0x86, 0x24, 0, 0,
+    ]));
+    let request = Ftm {
+        session,
+        command,
+        request: NonZeroU64::MIN,
+        operation,
+    };
+    for altered in [
+        ingress::Session {
+            serial: session.serial.saturating_add(1),
+            ..session
+        },
+        ingress::Session {
+            channel_generation: session.channel_generation,
+            channel: Channel {
+                number: 40,
+                ..CHANNEL
+            },
+            ..session
+        },
+        ingress::Session {
+            scope: TelemetryScope {
+                link: Some(LIFETIME.saturating_add(1)),
+                ..session.scope
+            },
+            ..session
+        },
+        ingress::Session {
+            scope: TelemetryScope {
+                peer: Some(PEER.saturating_add(1)),
+                ..session.scope
+            },
+            ..session
+        },
+        ingress::Session {
+            bssid: Some(LOCAL),
+            ..session
+        },
+    ] {
+        assert_eq!(
+            Receipt::ftm(
+                binding,
+                &native,
+                Ftm {
+                    session: altered,
+                    ..request
+                }
+            ),
+            Err(TxError::Stale)
+        );
+    }
+    let receipt = check(Receipt::ftm(binding, &native, request))?;
+    let mut body = [0; 14];
+    let bytes = tx_frame(13, check(operation.write(&mut body))?)?;
+    assert_eq!(
+        slot.reserve(receipt, binding, &native, &bytes),
+        Err(TxError::Busy)
+    );
+    check(slot.finish(auth_receipt, Terminal::Physical { ack: Some(true) }))?;
+    let mut wrong = bytes.clone();
+    wrong[26] = 0;
+    assert_eq!(
+        slot.reserve(receipt, binding, &native, &wrong),
+        Err(TxError::Frame)
+    );
+    let mut wrong = bytes.clone();
+    wrong[28] ^= 1;
+    assert_eq!(
+        slot.reserve(receipt, binding, &native, &wrong),
+        Err(TxError::Frame)
+    );
+    let mut wrong = bytes.clone();
+    wrong.extend_from_slice(&[0, 0]);
+    assert_eq!(
+        slot.reserve(receipt, binding, &native, &wrong),
+        Err(TxError::Frame)
+    );
+    let mut wrong = bytes.clone();
+    wrong[1] |= 4;
+    assert_eq!(
+        slot.reserve(receipt, binding, &native, &wrong),
+        Err(TxError::Frame)
+    );
+    check(slot.reserve(receipt, binding, &native, &bytes))?;
+    assert_eq!(
+        slot.finish(receipt, Terminal::Physical { ack: None }),
+        Err(TxError::Phase)
+    );
+    check(slot.arm(receipt, binding, &mut native))?;
+    check(slot.rollback(receipt, &mut native))?;
+    check(slot.arm(receipt, binding, &mut native))?;
+    assert_eq!(slot.take_ftm(receipt), Ok(None));
+    let next = check(Receipt::ftm(
+        binding,
+        &native,
+        Ftm {
+            request: NonZeroU64::MIN.saturating_add(1),
+            operation: FtmRequest::Stop,
+            ..request
+        },
+    ))?;
+    let stop = tx_frame(13, &[4, 32, 0])?;
+    assert_eq!(
+        slot.reserve(next, binding, &native, &stop),
+        Err(TxError::Busy)
+    );
+    assert_eq!(slot.finish(next, Terminal::Fenced), Err(TxError::Stale));
+    check(slot.finish(receipt, Terminal::Physical { ack: None }))?;
+    assert_eq!(slot.take_ftm(next), Err(TxError::Stale));
+    assert_eq!(
+        slot.reserve(next, binding, &native, &stop),
+        Err(TxError::Busy)
+    );
+    let terminal = check(slot.take_ftm(receipt))?.ok_or("completion")?;
+    assert_eq!(terminal.receipt, receipt);
+    assert_eq!(terminal.terminal, Terminal::Physical { ack: None });
+    assert!(native.connected());
+    assert_eq!(slot.take_ftm(receipt), Err(TxError::Stale));
+    check(slot.reserve(next, binding, &native, &stop))?;
+    check(slot.finish(next, Terminal::NeverVisible))?;
+    assert_eq!(
+        check(slot.take_ftm(next))?
+            .ok_or("stop completion")?
+            .terminal,
+        Terminal::NeverVisible
+    );
+    assert!(!slot.occupied());
+    let fenced = check(Receipt::ftm(
+        binding,
+        &native,
+        Ftm {
+            request: NonZeroU64::MIN.saturating_add(2),
+            operation: FtmRequest::Continue,
+            ..request
+        },
+    ))?;
+    let continued = tx_frame(13, &[4, 32, 1])?;
+    check(slot.reserve(fenced, binding, &native, &continued))?;
+    check(slot.arm(fenced, binding, &mut native))?;
+    assert_eq!(
+        slot.finish(fenced, Terminal::NeverVisible),
+        Err(TxError::Phase)
+    );
+    check(slot.finish(fenced, Terminal::Fenced))?;
+    assert_eq!(
+        check(slot.take_ftm(fenced))?.ok_or("fence")?.terminal,
+        Terminal::Fenced
+    );
+    assert!(!slot.occupied());
     Ok(())
 }

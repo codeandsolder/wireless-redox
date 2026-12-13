@@ -439,11 +439,11 @@ mod lifecycle_check {
         key: Option<wireless_mac80211::rx_security::KeyEpoch>,
         grants: &[wireless_mt7925::tx_admission::Grant],
     ) -> core::result::Result<token::Ticket, mt7925_mac::SubmitFailure<()>> {
-        live.stage_mac(packet, policy, key, grants, |_, _| Ok(()))
+        live.stage_mac(None, packet, policy, key, grants, |_, _| Ok(()))
     }
 
     fn publish(live: &Live<'_>) -> core::result::Result<usize, tx::Error<Error>> {
-        live.publish_tx(&mut ())
+        live.publish_tx(None, &mut ())
     }
 
     unsafe fn suspend(live: &mut Live<'_>) -> core::result::Result<(), mt7925_setup::Failure> {
@@ -695,9 +695,10 @@ mod lifecycle_check {
         now_ms: u64,
         resolve: Resolve<'a>,
     ) -> core::result::Result<usize, tx::Error<Error>> {
-        live.publish_tx(&mut scheduled::SharedBatch::new(
-            registry, rf, radio, scratch, now_ms, resolve,
-        ))
+        live.publish_tx(
+            None,
+            &mut scheduled::SharedBatch::new(registry, rf, radio, scratch, now_ms, resolve),
+        )
     }
 
     #[used]

@@ -208,6 +208,8 @@ fn ftm_excludes_ordinary_commands_and_hif_until_exact_release() -> Result<(), Er
     assert!(!gate.ordinary());
     assert!(!gate.suspended());
     assert!(gate.ftm_current(first));
+    assert!(!gate.tx_allowed(None));
+    assert!(gate.tx_allowed(Some(first)));
     assert_eq!(gate.suspend(), Err(Error::Busy));
     assert_eq!(gate.resume(), Err(Error::WrongTicket));
     assert_eq!(gate.reserve_ftm(EPOCH, NonZeroU64::MIN), Err(Error::Busy));
@@ -222,12 +224,16 @@ fn ftm_excludes_ordinary_commands_and_hif_until_exact_release() -> Result<(), Er
     gate.suspend()?;
     assert!(!gate.ordinary());
     assert!(gate.suspended());
+    assert!(!gate.tx_allowed(None));
+    assert!(!gate.tx_allowed(Some(first)));
     assert_eq!(gate.release_ftm(first), Err(Error::WrongTicket));
     assert_eq!(gate.reserve_ftm(EPOCH, NonZeroU64::MAX), Err(Error::Busy));
     gate.resume()?;
     let second = gate.reserve_ftm(EPOCH, NonZeroU64::MAX)?;
     assert_eq!(gate.release_ftm(first), Err(Error::WrongTicket));
     assert!(gate.ftm_current(second));
+    assert!(gate.tx_allowed(Some(second)));
+    assert!(!gate.tx_allowed(Some(first)));
     gate.release_ftm(second)?;
     assert!(gate.ordinary());
     Ok(())
@@ -248,6 +254,8 @@ fn terminal_close_and_boot_identity_prevent_reopening() -> Result<(), Error> {
     gate.close();
     assert!(!gate.ordinary());
     assert!(!gate.ftm_current(ticket));
+    assert!(!gate.tx_allowed(None));
+    assert!(!gate.tx_allowed(Some(ticket)));
     assert_eq!(gate.release_ftm(ticket), Err(Error::WrongTicket));
     assert_eq!(gate.resume(), Err(Error::WrongTicket));
     assert_eq!(gate.reserve_ftm(EPOCH, NonZeroU64::MAX), Err(Error::Busy));

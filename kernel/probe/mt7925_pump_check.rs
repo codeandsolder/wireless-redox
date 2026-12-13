@@ -1005,6 +1005,36 @@ static SUBMIT_MANAGEMENT: fn(
     &mut Option<prod::connection::PreparedManagement>,
 ) -> DResult<()> = ManagementTransport::submit;
 #[used]
+static PREPARE_FTM: fn(
+    &ManagementTransport,
+    &mut prod::ftm::Session,
+    wireless_mt7925::management_tx::FtmRequest,
+) -> DResult<prod::connection::PreparedManagement> = ManagementTransport::prepare_ftm;
+#[used]
+static SUBMIT_FTM: fn(
+    &ManagementTransport,
+    &prod::ftm::Session,
+    wireless_mt7925::mac_tx::Link,
+    Arc<super::mt7925_netdev::scheduled::Proofs>,
+    &mut Option<prod::connection::PreparedManagement>,
+) -> DResult<()> = ManagementTransport::submit_ftm;
+#[used]
+static CANCEL_FTM: fn(
+    &ManagementTransport,
+    &mut prod::ftm::Session,
+    &mut Option<prod::connection::PreparedManagement>,
+) -> DResult<()> = ManagementTransport::cancel_ftm;
+#[used]
+static RELEASE_FTM: fn(&ManagementTransport, &mut prod::ftm::Session) -> DResult<()> =
+    ManagementTransport::release_ftm;
+
+#[used]
+static JOIN_FTM: fn(
+    &ManagementTransport,
+    &mut prod::ftm::Session,
+) -> DResult<Option<wireless_mt7925::management_tx::Terminal>> = ManagementTransport::join_ftm;
+
+#[used]
 static TAKE_MANAGEMENT_EFFECT: fn(&mut MtDevice, InterfaceId) -> DResult<Option<mlme::Effect>> =
     MtDevice::take_management_effect;
 

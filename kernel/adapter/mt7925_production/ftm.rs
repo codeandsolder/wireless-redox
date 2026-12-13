@@ -22,6 +22,7 @@ use wireless_mt7925::{
         route::{self, Snapshot, Transaction},
     },
     mac_rx::Metadata,
+    management_tx::{self, FtmCompletion, FtmRequest},
     mmio::Registers,
     regulatory::{Access, Permit, Phy},
     regulatory_gate::Ticket,
@@ -74,6 +75,8 @@ pub(crate) struct Session {
     command: FtmTicket,
     phase: Phase,
     serial: NonZeroU64,
+    tx_serial: u64,
+    tx_request: Option<management_tx::Receipt>,
     snapshot: Option<Snapshot>,
     transaction: Option<KBox<Transaction>>,
     capture: Table<KVVec<Slot>>,
@@ -116,7 +119,6 @@ impl Session {
         {
             return Err(EBUSY);
         }
-        live.engine.check_data_idle()?;
         let serial = scope.serial;
         // Preallocate every vector before changing physical routing.
         let mut slots = KVVec::with_capacity(ingress::SLOTS, GFP_KERNEL)?;
@@ -138,11 +140,98 @@ impl Session {
             command,
             phase: Phase::Reserved,
             serial,
+            tx_serial: 0,
+            tx_request: None,
             snapshot: None,
             transaction: None,
             capture,
             admitted: None,
         })
+    }
+
+    /// Allocate an original management request serial before private skb
+    /// construction. The caller retains exclusive access to this session
+    /// until retain_request installs the exact bound receipt or construction
+    /// fails without publication. No ACK or negotiation state is inferred.
+    pub(super) fn next_request(&mut self, operation: FtmRequest) -> Result<management_tx::Ftm> {
+        if self.tx_request.is_some() {
+            return Err(EBUSY);
+        }
+        let allowed = match operation {
+            FtmRequest::Start(_) => matches!(self.phase, Phase::Reserved | Phase::Prepared),
+            FtmRequest::Continue => self.phase == Phase::Routed,
+            FtmRequest::Stop => matches!(
+                self.phase,
+                Phase::Reserved | Phase::Prepared | Phase::Routed | Phase::Restored
+            ),
+        };
+        if !allowed {
+            return Err(EBUSY);
+        }
+        let request = self
+            .tx_serial
+            .checked_add(1)
+            .and_then(NonZeroU64::new)
+            .ok_or(EOVERFLOW)?;
+        self.tx_serial = request.get();
+        Ok(management_tx::Ftm {
+            session: self.capture.session(),
+            command: self.command,
+            request,
+            operation,
+        })
+    }
+
+    pub(super) fn retain_request(&mut self, receipt: management_tx::Receipt) -> Result {
+        let management_tx::Operation::Ftm(request) = receipt.operation() else {
+            return Err(EINVAL);
+        };
+        if self.tx_request.is_some()
+            || request.channel != self.capture.session().channel
+            || request.channel_generation != self.capture.session().channel_generation
+            || request.command != self.command
+            || request.request.get() != self.tx_serial
+        {
+            return Err(EINVAL);
+        }
+        self.tx_request = Some(receipt);
+        Ok(())
+    }
+
+    pub(super) fn request(&self) -> Option<management_tx::Receipt> {
+        self.tx_request
+    }
+
+    /// Check the exact original retained request and RF/command authority
+    /// under the existing Port gate before any mapping/publication. A stop
+    /// frame still requires RF permission even after the route is restored.
+    pub(super) fn validate_request<P: Frontend>(
+        &self,
+        live: &Live<'_, P>,
+        receipt: management_tx::Receipt,
+    ) -> Result {
+        self.validate::<P>(live, false)?;
+        let management_tx::Operation::Ftm(request) = receipt.operation() else {
+            return Err(EINVAL);
+        };
+        if self.tx_request != Some(receipt)
+            || !live.context.host_gate().current(self.revision)
+            || !live.context.regulatory().current(self.permit)
+            || (request.operation != FtmRequest::Stop && self.capture.discontinued())
+        {
+            return Err(EBUSY);
+        }
+        Ok(())
+    }
+
+    /// Called only when the original private skb is consumed without
+    /// publication, or after the exact retained physical completion joins.
+    pub(super) fn join_request(&mut self, completion: FtmCompletion) -> Result {
+        if self.tx_request != Some(completion.receipt) {
+            return Err(EINVAL);
+        }
+        self.tx_request = None;
+        Ok(())
     }
 
     /// Reserve the original idle PHY for this already-retained exchange.
@@ -154,7 +243,7 @@ impl Session {
         polls: NonZeroU32,
     ) -> Result {
         self.validate::<P>(live, true)?;
-        if self.phase != Phase::Reserved {
+        if self.phase != Phase::Reserved || self.tx_request.is_some() {
             return Err(EBUSY);
         }
         operation::<P, _>(live, |owner, registers| {
@@ -359,6 +448,9 @@ impl Session {
     pub(crate) fn restore<P: Frontend>(&mut self, live: &mut Live<'_, P>) -> Result<bool> {
         self.capture.discontinue();
         self.validate::<P>(live, false)?;
+        if self.tx_request.is_some() {
+            return Err(EBUSY);
+        }
         match self.phase {
             Phase::Preparing | Phase::Prepared => {
                 let units = NonZeroU32::new(32).ok_or(EINVAL)?;
@@ -402,13 +494,21 @@ impl Session {
         Ok(true)
     }
 
+    /// Exact RF permit retained by the original ranging session.
+    pub(crate) fn permit(&self) -> Permit {
+        self.permit
+    }
+
     /// Reopen ordinary MCU publication only after the physical restore and
     /// the upper owner's verified firmware/management producer teardown.
     /// A restored route, a completed MCU ACK or idle DMA alone does not
     /// satisfy that teardown requirement.
     pub(crate) fn release<P: Frontend>(&mut self, live: &mut Live<'_, P>) -> Result {
         self.validate::<P>(live, false)?;
-        if self.phase != Phase::Restored || live.context.control.ftm_active() {
+        if self.phase != Phase::Restored
+            || self.tx_request.is_some()
+            || live.context.control.ftm_active()
+        {
             return Err(EBUSY);
         }
         live.engine.release_ftm(self.command)?;

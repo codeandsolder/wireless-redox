@@ -4,13 +4,14 @@
 //! executes the returned effects outside Core, and joins the exact drain.
 //! No second BSS database or MLME station is allocated here.
 
-use super::{DResult, Device};
+use super::{DResult, Device, ftm};
 use crate::{
     genl::RequestBuffer,
-    mt7925_driver::{Frontend, Port},
+    mt7925_driver::{Frontend, Live, Port},
     mt7925_mac::PacketStorage,
     mt7925_netdev::scheduled::{self, Account, Pending, Proofs, terminal},
     production_core::Core,
+    production_station::ManagementRequest,
     streaming::CpuPacket,
 };
 use core::num::NonZeroU16;
@@ -24,7 +25,10 @@ use wireless_cfg80211::{
     },
 };
 use wireless_mac80211::mlme::{Effect, Ticket, topology::Target, wire};
-use wireless_mt7925::mac_tx;
+use wireless_mt7925::{
+    mac_tx,
+    management_tx::{FtmCompletion, FtmRequest, Operation, Receipt, Terminal},
+};
 
 pub(crate) type Original = Request<RequestBuffer>;
 pub(crate) type RetiredConnection = Retired<RequestBuffer>;
@@ -54,6 +58,7 @@ where
             project: binding.project,
             port: self.port.clone(),
             terminal: binding.pump.terminal(),
+            pump: binding.pump.clone(),
             wiphy: id.wiphy(),
             interface: id,
         })
@@ -451,7 +456,7 @@ where
 /// No caller may substitute an arbitrary byte buffer at physical admission.
 #[must_use = "retain the original frame until submitted or canceled"]
 pub(crate) struct PreparedManagement {
-    ticket: Ticket,
+    receipt: Receipt,
     packet: CpuPacket,
 }
 
@@ -470,6 +475,7 @@ where
     project: fn(&mut F) -> DResult<&mut Device<P, I, F, G, S>>,
     port: Arc<Port<P>>,
     terminal: Arc<terminal::Deferred<S>>,
+    pump: Arc<super::Pump<P, I, F, G, S>>,
     wiphy: WiphyId,
     interface: InterfaceId,
 }
@@ -546,26 +552,85 @@ where
         length: usize,
         encode: impl FnOnce(&mut Device<P, I, F, G, S>, &mut [u8]) -> DResult<()>,
     ) -> DResult<PreparedManagement> {
+        self.prepare_bound(
+            ManagementRequest::Mlme(ticket),
+            length,
+            |device, _, output| encode(device, output),
+        )
+    }
+
+    #[inline(never)]
+    fn prepare_bound(
+        &self,
+        request: ManagementRequest,
+        length: usize,
+        encode: impl FnOnce(&mut Device<P, I, F, G, S>, Receipt, &mut [u8]) -> DResult<()>,
+    ) -> DResult<PreparedManagement> {
         let extent = u16::try_from(length)
             .ok()
             .and_then(NonZeroU16::new)
             .ok_or(dispatch::Error::MESSAGE_SIZE)?;
+        let mut original = None;
         let packet = CpuPacket::prepare(extent, |output| {
             self.core
-                .live(self.wiphy, |frontend, _| {
-                    encode((self.project)(frontend)?, output)
+                .live(self.wiphy, |frontend, registry| {
+                    let device = (self.project)(frontend)?;
+                    let receipt =
+                        device
+                            .data
+                            .management_receipt(registry, self.interface, request)?;
+                    encode(device, receipt, output)?;
+                    receipt
+                        .check_frame(output)
+                        .map_err(|_| dispatch::Error::PROTOCOL)?;
+                    original = Some(receipt);
+                    Ok(())
                 })
                 .and_then(core::convert::identity)
-                .map_err(|error| Error::from_errno(error.linux()))
+                .map_err(|error: dispatch::Error| Error::from_errno(error.linux()))
         })
         .map_err(|error| dispatch::Error::platform(error.to_errno()))?;
-        Ok(PreparedManagement { ticket, packet })
+        Ok(PreparedManagement {
+            receipt: original.ok_or(dispatch::Error::PROTOCOL)?,
+            packet,
+        })
     }
 
-    /// Submit the exact prepared frame. Rejection before reservation
-    /// preserves the caller's slot; after transfer, even a failed stage
-    /// joins the original packet via the real terminal ingress.
-    /// No positive TX result is inferred from this return value.
+    /// Encode one exact original FTM action into the same private CPU
+    /// packet used by MLME. The upper ranging session retains its receipt
+    /// until definitive private cancellation or actual terminal ingress.
+    /// No firmware negotiation capability is granted by this method.
+    #[inline(never)]
+    pub(crate) fn prepare_ftm(
+        &self,
+        session: &mut ftm::Session,
+        operation: FtmRequest,
+    ) -> DResult<PreparedManagement> {
+        let request = session
+            .next_request(operation)
+            .map_err(|error| dispatch::Error::platform(error.to_errno()))?;
+        let prepared = self.prepare_bound(
+            ManagementRequest::Ftm(request),
+            24 + operation.body_len(),
+            |_, receipt, output| {
+                let addresses = receipt.binding().source().link().addresses;
+                wire::write_header(output, 13, addresses.local, addresses.peer)
+                    .map_err(|_| dispatch::Error::PROTOCOL)?;
+                output[16..22].copy_from_slice(&addresses.bssid);
+                operation
+                    .write(&mut output[24..])
+                    .map_err(|_| dispatch::Error::PROTOCOL)?;
+                Ok(())
+            },
+        )?;
+        session
+            .retain_request(prepared.receipt)
+            .map_err(|error| dispatch::Error::platform(error.to_errno()))?;
+        Ok(prepared)
+    }
+
+    /// Submit the exact prepared MLME frame. FTM must go through its
+    /// retained session authorization, not the ordinary MLME entry.
     #[inline(never)]
     pub(crate) fn submit(
         &self,
@@ -573,11 +638,99 @@ where
         proofs: Arc<Proofs>,
         frame: &mut Option<PreparedManagement>,
     ) -> DResult<()> {
-        let PreparedManagement { ticket, packet } = frame.take().ok_or(dispatch::Error::INVALID)?;
+        self.submit_prepared(link, proofs, frame, None, |_, receipt| {
+            if matches!(receipt.operation(), Operation::Mlme { .. }) {
+                Ok(())
+            } else {
+                Err(dispatch::Error::INVALID)
+            }
+        })
+    }
+
+    /// Publish through the same Port/Core, DMA, token and PID owner as
+    /// ordinary management; revalidate the original ranging reservation.
+    #[inline(never)]
+    pub(crate) fn submit_ftm(
+        &self,
+        session: &ftm::Session,
+        link: mac_tx::Link,
+        proofs: Arc<Proofs>,
+        frame: &mut Option<PreparedManagement>,
+    ) -> DResult<()> {
+        self.submit_prepared(
+            link,
+            proofs,
+            frame,
+            Some(session.permit()),
+            |live, receipt| {
+                session
+                    .validate_request::<P>(live, receipt)
+                    .map_err(|error| dispatch::Error::platform(error.to_errno()))
+            },
+        )
+    }
+
+    /// Consume an unsubmitted original CPU packet without inventing a
+    /// physical completion or releasing any DMA-visible owner.
+    pub(crate) fn cancel_ftm(
+        &self,
+        session: &mut ftm::Session,
+        frame: &mut Option<PreparedManagement>,
+    ) -> DResult<()> {
+        let receipt = frame.as_ref().ok_or(dispatch::Error::INVALID)?.receipt;
+        session
+            .join_request(FtmCompletion {
+                receipt,
+                terminal: Terminal::NeverVisible,
+            })
+            .map_err(|error| dispatch::Error::platform(error.to_errno()))?;
+        drop(frame.take());
+        Ok(())
+    }
+
+    /// Join only the exact FTM request from the original shared terminal
+    /// path, including during connection/device closure. The terminal
+    /// owner has already joined original DMA/token/PID before this call.
+    pub(crate) fn join_ftm(&self, session: &mut ftm::Session) -> DResult<Option<Terminal>> {
+        let receipt = session.request().ok_or(dispatch::Error::INVALID)?;
+        let completion = self.core.terminal(self.wiphy, |frontend, _| {
+            (self.project)(frontend)?.data.take_ftm(receipt)
+        })??;
+        if let Some(completion) = completion {
+            session
+                .join_request(completion)
+                .map_err(|error| dispatch::Error::platform(error.to_errno()))?;
+            Ok(Some(completion.terminal))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Release the original reservation and wake the same data pump.
+    pub(crate) fn release_ftm(&self, session: &mut ftm::Session) -> DResult<()> {
+        let errno = |error: Error| dispatch::Error::platform(error.to_errno());
+        self.port
+            .with_live(|mut live| session.release::<P>(&mut live))
+            .map_err(errno)?
+            .map_err(errno)?;
+        super::Pump::kick(&self.pump);
+        Ok(())
+    }
+
+    fn submit_prepared(
+        &self,
+        link: mac_tx::Link,
+        proofs: Arc<Proofs>,
+        frame: &mut Option<PreparedManagement>,
+        ftm_permit: Option<wireless_mt7925::regulatory::Permit>,
+        qualify: impl Fn(&Live<'_, P>, Receipt) -> DResult<()>,
+    ) -> DResult<()> {
+        let PreparedManagement { receipt, packet } =
+            frame.take().ok_or(dispatch::Error::INVALID)?;
         let mut packet = Some(packet);
-        let result = self.submit_frame(ticket, link, proofs, &mut packet);
+        let result = self.submit_frame(receipt, link, proofs, &mut packet, ftm_permit, qualify);
         if let Some(packet) = packet {
-            *frame = Some(PreparedManagement { ticket, packet });
+            *frame = Some(PreparedManagement { receipt, packet });
         }
         result
     }
@@ -585,16 +738,19 @@ where
     #[inline(never)]
     fn submit_frame(
         &self,
-        ticket: Ticket,
+        receipt: Receipt,
         link: mac_tx::Link,
         proofs: Arc<Proofs>,
         frame: &mut Option<CpuPacket>,
+        ftm_permit: Option<wireless_mt7925::regulatory::Permit>,
+        qualify: impl Fn(&Live<'_, P>, Receipt) -> DResult<()>,
     ) -> DResult<()> {
         let errno = |error: Error| dispatch::Error::platform(error.to_errno());
         let mut storage = Some(PacketStorage::allocate().map_err(errno)?);
         self.port
             .with_live(|live| {
-                match live.netdev_capacity() {
+                qualify(&live, receipt)?;
+                match live.netdev_capacity(receipt.ftm_ticket()) {
                     Ok(0) => return Err(dispatch::Error::BUSY),
                     Ok(_) => {}
                     Err(error) => {
@@ -612,36 +768,42 @@ where
                     device.data.reserve_management(
                         registry,
                         self.interface,
-                        ticket,
+                        receipt,
                         link,
                         proofs,
                         frame,
                         &mut storage,
                     )
                 })??;
-                let Some(receipt) = packet.account.management() else {
+                if packet.account.management() != Some(receipt) {
                     terminal::Deferred::enqueue(&self.terminal, Pending::never_visible(packet));
                     live.netdev_fault();
                     return Err(dispatch::Error::PROTOCOL);
-                };
-                if let Err(failure) = scheduled::stage_management(&live, packet) {
+                }
+                if let Err(failure) = scheduled::stage_management(&live, packet, ftm_permit) {
                     if let Some(packet) = failure.packet {
                         terminal::Deferred::enqueue(&self.terminal, Pending::never_visible(packet));
                         return Ok(());
                     }
                     return Err(dispatch::Error::PROTOCOL);
                 }
-                let published = self.core.live(self.wiphy, |frontend, registry| {
-                    let device = (self.project)(frontend).map_err(|error| {
-                        wireless_mt7925::tx::Error::Publication(Error::from_errno(error.linux()))
-                    })?;
-                    device.data.publish_management::<P>(
-                        registry,
-                        &live,
-                        receipt,
-                        crate::mt7925::monotonic_ms(),
-                    )
-                });
+                let published = if qualify(&live, receipt).is_ok() {
+                    self.core.live(self.wiphy, |frontend, registry| {
+                        let device = (self.project)(frontend).map_err(|error| {
+                            wireless_mt7925::tx::Error::Publication(Error::from_errno(
+                                error.linux(),
+                            ))
+                        })?;
+                        device.data.publish_management::<P>(
+                            registry,
+                            &live,
+                            receipt,
+                            crate::mt7925::monotonic_ms(),
+                        )
+                    })
+                } else {
+                    Err(dispatch::Error::BUSY)
+                };
                 match published {
                     Ok(Ok(1)) => Ok(()),
                     Ok(Ok(n)) if n != 0 => {

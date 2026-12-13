@@ -22,13 +22,13 @@ use wireless_mt7925::{
     control::Bandwidth,
     descriptor::TX_POINTER_SEGMENTS,
     mac_tx::{self, Flags, Format, Request, Timing},
-    management_tx::Receipt as ManagementReceipt,
+    management_tx::{Receipt as ManagementReceipt, Terminal as ManagementTerminal},
     regulatory::{self, Client, Permit, Usage},
     station::Kind,
     status::Station,
-    tx_status_telemetry::{AckPolicy, PacketBinding, PacketObservation},
     token, tx,
     tx_admission::{Grant, InterfaceRoute, PacketEgress, Waveform},
+    tx_status_telemetry::{AckPolicy, PacketBinding, PacketObservation},
     txfree,
 };
 
@@ -162,8 +162,7 @@ impl Proofs {
         egress: PacketEgress,
     ) -> Option<rf::Context> {
         let mut matching = self.waveforms.iter().filter(|entry| {
-            entry.interface.epoch == epoch
-                && entry.interface.incarnation == egress.interface
+            entry.interface.epoch == epoch && entry.interface.incarnation == egress.interface
         });
         let context = matching.next()?.grant.context;
         if context.channel.primary() != egress.primary
@@ -375,23 +374,30 @@ where
     let mut fragments: [Option<CpuPacket>; TX_POINTER_SEGMENTS] = Default::default();
     fragments[0] = Some(packet);
     let packet = storage.initialize(request, selected, fragments, account);
-    let result = live.stage_mac(packet, report, key, &proofs.native, |waveform, permit| {
-        // Selected native egress is the actual shared peer/link, not a
-        // caller-supplied WCID associated with some other station.
-        if waveform.station == selected {
-            let peer = waveform.peer.ok_or(EACCES)?;
-            let link = publication.link();
-            if peer.peer != publication.peer_lifetime()
-                || peer.id != publication.route().source().id
-                || peer.lifetime != publication.route().source().lifetime
-                || peer.addresses.local != link.local.bytes()
-                || peer.addresses.peer != link.peer.bytes()
-            {
-                return Err(EACCES);
+    let result = live.stage_mac(
+        None,
+        packet,
+        report,
+        key,
+        &proofs.native,
+        |waveform, permit| {
+            // Selected native egress is the actual shared peer/link, not a
+            // caller-supplied WCID associated with some other station.
+            if waveform.station == selected {
+                let peer = waveform.peer.ok_or(EACCES)?;
+                let link = publication.link();
+                if peer.peer != publication.peer_lifetime()
+                    || peer.id != publication.route().source().id
+                    || peer.lifetime != publication.route().source().lifetime
+                    || peer.addresses.local != link.local.bytes()
+                    || peer.addresses.peer != link.peer.bytes()
+                {
+                    return Err(EACCES);
+                }
             }
-        }
-        proofs.qualify(waveform, permit)
-    });
+            proofs.qualify(waveform, permit)
+        },
+    );
     if result
         .as_ref()
         .is_err_and(|failure| failure.packet.is_none())
@@ -461,6 +467,7 @@ impl Account {
 pub(crate) fn stage_management<C, E, D, S, F>(
     live: &Live<'_, Account, C, E, D, S, F>,
     packet: Packet<Account>,
+    ftm_permit: Option<Permit>,
 ) -> core::result::Result<token::Ticket, SubmitFailure<Account>>
 where
     C: Delivery<Account>,
@@ -477,7 +484,8 @@ where
     };
     let source = receipt.binding().source();
     let proofs = packet.account.proofs.clone();
-    if packet.station != source.link().station
+    if receipt.ftm_ticket().is_some() != ftm_permit.is_some()
+        || packet.station != source.link().station
         || live.association.management_source(source.link()) != Some(source)
     {
         return Err(SubmitFailure {
@@ -486,11 +494,20 @@ where
         });
     }
     let result = live.stage_mac(
+        receipt.ftm_ticket(),
         packet,
         ReportPolicy::Required,
         None,
         &proofs.native,
         |waveform, permit| {
+            if let Some(expected) = ftm_permit
+                && (waveform.station != source.link().station
+                    || waveform.peer != Some(source.link())
+                    || waveform.interface != source.interface()
+                    || permit != expected)
+            {
+                return Err(EACCES);
+            }
             if waveform.station == source.link().station
                 && (waveform.peer != Some(source.link())
                     || waveform.interface != source.interface())
@@ -598,7 +615,8 @@ impl Pending {
             token,
             firmware,
             status: Evidence::Tracked(receipt),
-        } = packet.account.retirement else {
+        } = packet.account.retirement
+        else {
             return None;
         };
         if token.epoch() != packet.station.epoch
@@ -619,36 +637,47 @@ impl Pending {
         };
         let authority = packet.authority()?;
         let egress = authority.packet_egress(receipt.telemetry()?)?;
-        let context = packet.account.proofs.egress_context(packet.station.epoch, egress)?;
-        let payload_bytes = packet.with_bytes(|span| {
-            let frame = wireless_ieee80211::msdu::Ethernet::from_wire(span).ok()?;
-            u32::try_from(frame.payload.len()).ok()
-        }).ok().flatten()?;
-        PacketObservation::new(receipt, authority, &PacketBinding {
-            ticket: packet.original_ticket()?,
-            interface: route.source().connection.interface(),
-            peer: publication.peer_lifetime(),
-            traffic,
-            payload_bytes,
-            context,
-            ack: if packet.request.flags.has(Flags::NO_ACK) {
-                AckPolicy::Unqualified
-            } else {
-                AckPolicy::Required
+        let context = packet
+            .account
+            .proofs
+            .egress_context(packet.station.epoch, egress)?;
+        let payload_bytes = packet
+            .with_bytes(|span| {
+                let frame = wireless_ieee80211::msdu::Ethernet::from_wire(span).ok()?;
+                u32::try_from(frame.payload.len()).ok()
+            })
+            .ok()
+            .flatten()?;
+        PacketObservation::new(
+            receipt,
+            authority,
+            &PacketBinding {
+                ticket: packet.original_ticket()?,
+                interface: route.source().connection.interface(),
+                peer: publication.peer_lifetime(),
+                traffic,
+                payload_bytes,
+                context,
+                ack: if packet.request.flags.has(Flags::NO_ACK) {
+                    AckPolicy::Unqualified
+                } else {
+                    AckPolicy::Required
+                },
             },
-        })
+        )
     }
 
     /// The original status service has joined both DMA owners and its
     /// independent PID lease. Never treat a token release as a positive ACK.
-    pub(crate) fn management_terminal(&self) -> Result<bool> {
+    pub(crate) fn management_terminal(&self) -> Result<ManagementTerminal> {
         let packet = &self.0;
         let receipt = packet.account.management().ok_or(EINVAL)?;
         if packet.lease.is_some() || packet.station != receipt.binding().source().link().station {
             return Err(EINVAL);
         }
         match packet.account.retirement {
-            Retirement::NeverVisible | Retirement::Fenced => Ok(false),
+            Retirement::NeverVisible => Ok(ManagementTerminal::NeverVisible),
+            Retirement::Fenced => Ok(ManagementTerminal::Fenced),
             Retirement::Physical {
                 token,
                 firmware,
@@ -658,8 +687,11 @@ impl Pending {
                 && Some(status.ticket()) == packet.original_ticket()
                 && status.ticket().station() == packet.station =>
             {
-                Ok(status.telemetry().and_then(|report| report.packet_ack(AckPolicy::Required))
-                    == Some(true))
+                Ok(ManagementTerminal::Physical {
+                    ack: status
+                        .telemetry()
+                        .and_then(|report| report.packet_ack(AckPolicy::Required)),
+                })
             }
             Retirement::Physical { .. } => Err(EINVAL),
         }
@@ -683,7 +715,9 @@ impl Pending {
         }
         let evidence = packet.account.retirement;
         if let Retirement::Physical {
-            token, firmware, status,
+            token,
+            firmware,
+            status,
         } = evidence
             && (token.epoch() != packet.station.epoch
                 || token.id() != firmware.id
@@ -718,7 +752,9 @@ impl Pending {
                 status: Evidence::Tracked(status),
                 ..
             } => {
-                status.telemetry().and_then(|report| report.packet_ack(AckPolicy::Required))
+                status
+                    .telemetry()
+                    .and_then(|report| report.packet_ack(AckPolicy::Required))
                     == Some(true)
             }
             _ => false,

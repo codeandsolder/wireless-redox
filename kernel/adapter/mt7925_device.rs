@@ -12,7 +12,7 @@ use wireless_mt7925::{
     device_config::Inventory,
     lifecycle::{self, State},
     pci::RingKind,
-    session::Epoch,
+    session::{Epoch, FtmTicket},
     status::{self, Station},
     token, tx, tx_admission,
 };
@@ -319,8 +319,11 @@ where
     S: ReceiveSink + Send + 'static,
     F: Recovery,
 {
-    pub(super) fn netdev_capacity(&self) -> Result<usize> {
+    pub(super) fn netdev_capacity(&self, ftm: Option<FtmTicket>) -> Result<usize> {
         if !self.context.rf_allowed() {
+            return Err(EBUSY);
+        }
+        if !self.engine.tx_admitted(ftm) {
             return Err(EBUSY);
         }
         self.tx.netdev_capacity()
@@ -329,6 +332,9 @@ where
     pub(super) fn netdev_credit(&self) -> Result<bool> {
         if !self.context.rf_allowed() {
             return Err(EBUSY);
+        }
+        if !self.engine.tx_admitted(None) {
+            return Ok(false);
         }
         self.tx.netdev_credit()
     }
@@ -373,12 +379,19 @@ where
     #[inline(never)]
     pub(crate) fn stage_mac(
         &self,
+        ftm: Option<FtmTicket>,
         packet: Packet<T>,
         policy: ReportPolicy,
         key: Option<wireless_mac80211::rx_security::KeyEpoch>,
         grants: &[tx_admission::Grant],
         mut qualify: impl FnMut(tx_admission::Waveform, wireless_mt7925::regulatory::Permit) -> Result,
     ) -> core::result::Result<token::Ticket, SubmitFailure<T>> {
+        if !self.engine.tx_admitted(ftm) {
+            return Err(SubmitFailure {
+                problem: SubmitProblem::Queue(tx::Error::Publication(EBUSY)),
+                packet: Some(packet),
+            });
+        }
         let result = self.stations.serialize_tx(|| {
             self.association.with_tx(|peer| {
                 self.stations.encode(|registry| {
@@ -457,8 +470,12 @@ where
     #[inline(never)]
     pub(crate) fn publish_tx(
         &self,
+        ftm: Option<FtmTicket>,
         upper: &mut impl tx::Publication<T, Error>,
     ) -> core::result::Result<usize, tx::Error<Error>> {
+        if !self.engine.tx_admitted(ftm) {
+            return Err(tx::Error::Publication(EBUSY));
+        }
         self.stations.serialize_tx(|| {
             self.association.with_tx(|peer| {
                 self.stations.encode(|registry| {

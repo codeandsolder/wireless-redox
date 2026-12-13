@@ -22,6 +22,15 @@ pub struct FtmTicket {
     serial: NonZeroU64,
 }
 
+impl FtmTicket {
+    /// Match the exact firmware boot and original FTM exchange serial.
+    /// The command owner must independently check that this ticket is current.
+    #[must_use = "retain the original host reservation identity"]
+    pub fn matches(self, epoch: Epoch, serial: NonZeroU64) -> bool {
+        self.epoch == epoch && self.serial == serial
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Admission {
     Ordinary,
@@ -118,6 +127,17 @@ impl CommandAdmission {
     #[must_use = "do not progress a foreign or revoked exchange"]
     pub fn ftm_current(&self, ticket: FtmTicket) -> bool {
         self.state == Admission::Ftm(ticket)
+    }
+
+    /// Data/management publication uses the same admission owner as MCU
+    /// commands. During FTM only the exact ranging ticket may stage or
+    /// publish its management frame; HIF suspension and close admit none.
+    #[must_use = "check the original admission before staging and doorbell"]
+    pub fn tx_allowed(&self, ftm: Option<FtmTicket>) -> bool {
+        match ftm {
+            Some(ticket) => self.ftm_current(ticket),
+            None => self.ordinary(),
+        }
     }
 
     /// Release only after the caller has retired its PHY route, completed

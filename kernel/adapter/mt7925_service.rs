@@ -359,12 +359,16 @@ impl<EV: Events, S: ReceiveSink, T, F> Engine<EV, S, T, F> {
     /// Exclude new ordinary MCU commands for one original FTM exchange.
     /// The command lock joins an in-flight host transaction, not work
     /// already published to firmware. No alternate command path is opened.
-    pub(crate) fn reserve_ftm(&self, epoch: Epoch, serial: NonZeroU64) -> Result<FtmTicket> {
+    pub(crate) fn reserve_ftm(&self, epoch: Epoch, serial: NonZeroU64) -> Result<FtmTicket>
+    where
+        T: DataTx,
+    {
         let mut slot = self.commands.lock();
         let commands = slot.as_mut().ok_or(ENODEV)?;
         if self.mailbox.is_closed() || !commands.resources.session.is_idle() {
             return Err(EBUSY);
         }
+        self.tx.check_idle()?;
         commands
             .admission
             .reserve_ftm(epoch, serial)
@@ -382,13 +386,28 @@ impl<EV: Events, S: ReceiveSink, T, F> Engine<EV, S, T, F> {
 
     /// Only the original exchange may reopen ordinary host commands.
     /// Caller has separately restored the route and retired its producers.
-    pub(crate) fn release_ftm(&self, ticket: FtmTicket) -> Result {
+    pub(crate) fn release_ftm(&self, ticket: FtmTicket) -> Result
+    where
+        T: DataTx,
+    {
         let mut slot = self.commands.lock();
         let commands = slot.as_mut().ok_or(ENODEV)?;
         if self.mailbox.is_closed() || !commands.resources.session.is_idle() {
             return Err(EBUSY);
         }
+        self.tx.check_idle()?;
         commands.admission.release_ftm(ticket).map_err(|_| EINVAL)
+    }
+
+    /// The original Port serializes publication with reserve/release and
+    /// HIF transitions. Check the same command owner before both native
+    /// staging and producer update, not merely when reporting TX credits.
+    pub(crate) fn tx_admitted(&self, ftm: Option<FtmTicket>) -> bool {
+        self.commands.lock().as_ref().is_some_and(|commands| {
+            !self.mailbox.is_closed()
+                && commands.admission.tx_allowed(ftm)
+                && (ftm.is_none() || commands.resources.session.is_idle())
+        })
     }
 
     /// Close ordinary MCU and data publication atomically under their
