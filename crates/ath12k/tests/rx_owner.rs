@@ -359,7 +359,7 @@ fn reconcile<'a>(
 ) -> Result<(), String> {
     let mut scratch = [const { None }; 3];
     loop {
-        let complete = check(pool.reconcile_refill(permit, 3, &mut scratch))?;
+        let complete = check(pool.reconcile_refill(permit, 3, 7, &mut scratch))?;
         for entry in &mut scratch {
             drop(entry.take());
         }

@@ -433,15 +433,6 @@ pub(crate) unsafe trait HostStages<P: htc::Protocol> {
         group_ready_ns: u64,
     ) -> Result<HostProgress<()>>;
 
-    /// Re-establish the original RX refill service after both UMAC and
-    /// common RXDMA ring inventories have been reconstructed. Repost the
-    /// retained original cookies without replacing their packet owners.
-    fn repopulate(
-        &mut self,
-        permit: &StagePermit,
-        members: &Members<'_, P>,
-    ) -> Result<HostProgress<()>>;
-
     /// Reconcile one actual upper REO owner after both physical command
     /// namespaces have been reconstructed. A successful return means
     /// this exact ticket was handled synchronously. The pair, not this
@@ -624,7 +615,18 @@ impl<P: htc::Protocol> Operations for HostBackend<'_, '_, P> {
     }
 
     fn repopulate(&mut self, permit: &StagePermit) -> Result<HostProgress<()>> {
-        self.host.repopulate(permit, self.members)
+        let pause = self.physical.pause.as_ref().ok_or(EINVAL)?;
+        let radios = pause.check(self.members, permit, Stage::PostResetStart)?;
+        self.members.powered(|| {
+            // SAFETY: both original packet/reference reconciliations and
+            // both physical restores completed in the paired sequence.
+            unsafe {
+                pause
+                    .pause
+                    .repopulate_refill([&radios[0], &radios[1]], permit)
+            }
+        })?;
+        Ok(HostProgress::Complete(()))
     }
 
     #[inline(never)]

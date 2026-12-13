@@ -78,7 +78,7 @@ impl<T, S: Storage<Buffer<T>>> Pool<T, S> {
     /// Select the first ring-capacity original refill owners. Surplus and
     /// streaming reinjection owners are transferred to caller scratch,
     /// never dropped while holding the pool lock. One call visits at most
-    /// scratch.len() slots, including free slots.
+    /// slots_per_pass slots, and stops before exceeding scratch capacity.
     ///
     /// Backend contract: both members' physical producers and old upper
     /// references are reconciled; there may be no late completions or
@@ -91,13 +91,14 @@ impl<T, S: Storage<Buffer<T>>> Pool<T, S> {
         &mut self,
         permit: &StagePermit,
         capacity: u32,
+        slots_per_pass: usize,
         scratch: &mut [Option<Buffer<T>>],
     ) -> Result<bool, Error<core::convert::Infallible>> {
         let mut cursor = self.recovery_cursor(permit, capacity, true)?;
         if cursor.phase != Phase::Selecting {
             return Ok(true);
         }
-        if scratch.is_empty() || scratch.iter().any(Option::is_some) {
+        if slots_per_pass == 0 || scratch.is_empty() || scratch.iter().any(Option::is_some) {
             return Err(Error::Ownership);
         }
         self.recovery = Some(Cursor {
@@ -105,26 +106,28 @@ impl<T, S: Storage<Buffer<T>>> Pool<T, S> {
             ..cursor
         });
         let count = self.slots.slot_count();
-        for output in scratch {
-            if cursor.next == count {
-                break;
-            }
+        let end = cursor.next.saturating_add(slots_per_pass).min(count);
+        let mut output = scratch.iter_mut();
+        while cursor.next < end {
             let entry = self
                 .slots
                 .recovery_slot(cursor.next)
                 .map_err(|_| Error::Ownership)?;
-            cursor.next += 1;
             if let Some((identity, buffer)) = entry {
                 if matches!(buffer.mapping, Mapping::Refill(_)) && cursor.kept < capacity {
                     cursor.kept += 1;
                 } else {
+                    let Some(slot) = output.next() else {
+                        break;
+                    };
                     let (_, owner) = self
                         .slots
                         .claim_published(identity.boot, identity.cookie, |_| true)
                         .map_err(|_| Error::Ownership)?;
-                    *output = Some(owner);
+                    *slot = Some(owner);
                 }
             }
+            cursor.next += 1;
         }
         if cursor.next == count {
             cursor.next = 0;
