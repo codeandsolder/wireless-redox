@@ -23,6 +23,7 @@ pub mod filter;
 pub mod firmware;
 pub mod ftm;
 pub mod hif;
+pub mod hminfo;
 pub mod host_regulatory;
 pub mod inbox;
 pub mod interface;

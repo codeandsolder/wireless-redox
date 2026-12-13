@@ -1,4 +1,4 @@
-# MT7925 CNM observation implementation (#315)
+# MT7925 CNM observation implementation (#215)
 
 The native cnm_residency module decodes unified unsolicited event 0x29
 with four-byte BSS prefix and inclusive tag-zero length 8. It preserves
@@ -32,26 +32,62 @@ driver. No transmit permission, firmware write or adaptive policy is created.
 Six archived trials on Acer:
 `/home/jan/firmware/wave7/trials/20261120-secondary-ap-guard8/client-validation/0498-20261122-{094140,100700,104300,105930,111110,113200}/client-kernel-trace.txt`.
 
-Build a filtered replay file preserving original trace timestamps and order:
+Replay the complete original capture files; do not filter trace rows
+or create a synthetic receive ring. On Asus, using the existing Acer SSH
+alias and the managed Rust compiler wrapper:
 
 ```sh
+sccache-runtime --host-toolchain --leased-intermediates -- \
+  cargo build --locked -p wireless-mt7925 --example cnm_residency_replay
+set -o pipefail
+ssh acer 'set -e; root=/home/jan/firmware/wave7/trials/20261120-secondary-ap-guard8/client-validation
 for tag in 094140 100700 104300 105930 111110 113200; do
-  printf 'TRIAL %s\n' "$tag"
-  rg 'mt7925_lab_absence:|mt7925_lab_mcu_rx: eid=(14|41) |api_scan_completed:|mt7925_lab_scan_req:' \
-    "$ROOT/0498-20261122-$tag/client-kernel-trace.txt"
-done > "$TRACE"
-cargo run --locked --offline --target-dir "$WORKER_BUILD" -p wireless-mt7925 \
-  --example cnm_residency_replay -- "$TRACE"
+  printf "TRIAL %s\n" "$tag"
+  cat "$root/0498-20261122-$tag/client-kernel-trace.txt"
+done' | target/debug/examples/cnm_residency_replay
 ```
 
-Filtered file SHA-256:
-`1eca4dfa22ed4cbfb0ab7bab15c649b9ea9ab4b35bf0aa2c08bb49788873a5a8`.
+The parser checks each original boot/clock envelope, optional candidate
+module provenance and matching verification boot, all CPU entry and
+loss/read counters, total and per-CPU row counts, monotonic per-CPU
+timestamps, and successful trace cleanup. CNM raw header/handler pairs
+must retain the original task and CPU. Successful scan correlations
+require the original EID14 header, basic TLV, completion callback and
+both trailing TLVs in the original worker context, accounting for the
+full logged receive extent. A subsequent scan can start before the
+preceding completion's suffix is delivered. Conflicting duplicate fields
+are rejected. An unfinished request is not counted as a completed scan.
+
+The scoped replay also accepts concurrent original CNM headers on
+independent task/CPU contexts, rejects ambiguous same-context overlap,
+and preserves every raw BSS/flag/quota combination. Unknown flags do
+not become present or absent. The historical four-event motif is ordered
+and measured by original raw receive timestamps, not callback order;
+tied timestamps cannot establish a motif. Scan correlation uses only a
+fully matched callback strictly preceding the first raw CNM receipt.
+An unmatched motif is counted without fabricating a scan association.
+
+Original file digests and qualification logs are retained on Asus under
+`/home/jan/build/wireless-redox/quality/cnm-resume-20261211-0415` (current
+scoped main-only replay) and the earlier
+`/home/jan/build/wireless-redox/quality/qualification-20261205-genl/mt7925-cnm-replay-215-20261211`.
+
 This is a reconstruction of logged fields, not a byte-complete packet
 capture. Reserved bytes, source/destination selector, and actual link
 incarnations were not logged; placeholders are used only for offline
-decoder exercise. All 2,738 EID41 raw headers pair with decoded trace
-records within 1 ms; 1,309 absent, 1,429 present. 169 successful scan
-completions pair uniquely to EID14; three aborted completions excluded.
+payload decoding through the same TLV decoder as live ingress. No event,
+ring, epoch, station or link authority is synthesized. All 2,738 EID41 raw headers pair with decoded trace
+records (maximum 34 us), from 1,119,141 original trace rows; 1,309
+absent, 1,429 present, no unknown flags. 169 successful scan completions
+pair uniquely to EID14 (maximum basic TLV-to-callback 27 us); three
+aborted completions excluded, one unfinished request.
+
+| Raw BSS | Flag | Quota | Count |
+|---|---:|---:|---:|
+| 0 | 0 | 0 | 1342 |
+| 0 | 1 | 2 | 1240 |
+| 1 | 0 | 0 | 87 |
+| 1 | 1 | 2 | 69 |
 
 | Motif | Count |
 |---|---:|
@@ -64,23 +100,303 @@ MCU EID14 to raw CNM receipt 1037260/1039720/1044923;
 MCU EID14 to CNM handler 1037262/1039722/1044924;
 API completion to CNM handler 931460/936761/944429.
 The raw receipt anchor does not identify the internal scheduler trigger.
-Five focused tests passed, including all 256 flag values, TLV truncation
-and duplicate detection, raw byte preservation, BSS reuse/reopen/reset,
-clock wrap, ordering and optional flight-recorder mapping.
-Strict affected Clippy passed.
+Five CNM decoder/owner regressions and twelve complete-trace replay
+regressions passed on the scoped main-based checkpoint, including
+independent receive contexts, same-context ambiguity, unknown raw
+values, original receipt ordering, and later-scan exclusion. Strict
+focused all-feature Clippy passed. All historical motif counts and
+delay statistics were reproduced; zero narrow motifs lack an earlier
+scan callback. These are temporal correlations, not a proved trigger. The integrated
+receive-origin and associated-link qualification remain separate.
 
-## Diagnostic boundary
+### Original trace origin
 
-The research identifies hminfo firmware handler e0040e02 and five cases;
-the pause diagnostic prints threshold 250 and timer interval 500 without
-qualified units. Internal timer callback e00425e8 and captured timer
-objects support offline analysis, not a confirmed read-only host
-command ABI. No host command or RAM/config write is implemented by this
-tranche. Actual hminfo invocation transport and read-only case validation,
-airtime/OBSS/coexistence attribution, active hardware evidence, and
-policy enablement remain with parent #215. Avoid mapping BSS indices
-directly to IEEE link IDs or interpreting raw quota as duration.
+The independent replay-origin recovery at `3541ff18` corroborates
+driver/callback PHY with the original threaded NAPI actor label (NAPI
+ID, not ring or queue ID). A sleepable driver scan entry is paired with
+the subsequent laboratory request in the same original task, allowing
+CPU migration but not equal-time cross-CPU ambiguity. The six complete
+original captures contain 173 original requests, including eight CPU
+migrations (maximum entry/request delay 12832 us), five phy0 trials and
+one phy1 trial. All earlier raw CNM counts, scan correlations and motif
+timings reproduce. A mixed trace PHY or unpaired request is rejected;
+this is trace provenance, not physical producer or device identity.
+
+Evidence: Asus `/home/jan/build/wireless-redox/quality/cnm-origin-20261213-7fe4`
+(SHA256SUMS digest e728d4159ca44c5d0618cb2747e625f4d3c31c87b49da8429f1016f37dd51be1). Original replay source, per-trial
+independent analysis, and complete replay output retained there.
+
+## Diagnostic wire and text qualification
+
+The fixed read-only diagnostic request encoder and original response
+decoder are recovered from `integration/mt7925-ser-cnm-20261211` at
+72a6af5cf1fc206456c584bbcd611fcf8ab81054, without importing unpublished
+mailbox or station lifetime code. Stock idle, stock associated, native
+idle and native BSS-retirement responses are preserved with their
+original request sequence and raw RX extent. `Probe::decode_response`
+validates the externally supplied request sequence, exact RX envelope
+and complete selector-specific text format (or exact control reply).
+It cannot authenticate the producer from the wire sequence. Station
+responses have no echoed selector index; the exact e0040dcc mapping
+qualifies nonempty responses against the requested selector. Empty
+station replies remain valid. This is format qualification, not proof
+of peer identity or live metric ownership.
+
+The recovered read-only firmware contract is independently reproduced with:
+
+```sh
+scripts/reference/mt7925-hminfo-contract.sh /home/jan/analysis/mt7925-ftm-20261207
+```
+
+This verifies all three original capture hashes, the 80-entry dispatch table
+and five hminfo selectors, and recovers the HMLO state/event tables and
+both radio object pointers. The firmware handler is e0040e02.
+The fixed chip-config transport is established on the original stock
+and disconnected native lifecycle; a publisher is deliberately not
+introduced by this tranche. Port the original checked native exchange
+from the integration branch onto #360's shared mailbox and producer
+boundary, reusing `Probe::decode_response` instead of duplicating its
+qualification. Associated native exchange and original BSS/link producer
+retirement are acceptance gates. No snapshot shape, timer flag, idle
+result or raw quota establishes physical exclusion or RF residency.
+
+## HMLO activation gate
+
+Original RAM and patch hashes are checked by the contract script.
+Read-only Ghidra export with the existing PP16 instruction dictionary:
+Asus `/home/jan/analysis/mt7925-ftm-20261207/cnm-followup/hmlo-eligibility-20261213-c8e2`,
+`eligibility-decoded.txt` SHA256
+81520d5ea47acc477933338a59d4e3ba60e0c7d288f82d89858a87c079685429.
+`command.txt` records the exact export command and capture-specific configuration.
+
+State 2 event 2 (e0044fa6) and state 2 entry (e0045042,
+conditional path e0045096..e00450b0) can transition to state 4 only
+when e00442dc returns zero. State 4 entry e00442b8 resets byte +0x30
+of 0x02249d14 and schedules the timer for 1000 raw ticks; state 4 event
+6 (e0044e32) rechecks e00442dc, returning to state 2 on failure.
+On success it sets bit 1 of +0x2c, transitions to state 3, then calls
+e0040958(1,e004420c).
+
+For a tracked MLD selector other than 0xffff, e00442dc checks:
+
+- e00440c2 resolves the first qualifying WCID/BSS among three MLD
+  halfwords +0x10/+0x12/+0x14 (BSS pointer nonnull, BSS+4 word zero,
+  BSS+0x106 group not 0xff). It counts active BSS entries (byte +0x18
+  equals 1) with a different group, using the four entries at
+  GP+0x104. A nonzero count blocks the transition. A missing qualifying
+  group returns zero; this does not establish a valid MLD.
+- At e004430e..e0044318, bit 4 of +0x2c is cleared; bits 2 or 3 block.
+- e00698cc resolves radio objects via GP+0x1d904 (0x02230104).
+  e004431a..e0044348 tests each present object's **offset-zero**
+  forward pointer against the object itself. A non-self pointer blocks.
+  This is distinct from the radio +0x2ac and other scheduler lists
+  sampled in earlier physical CNM work. The original archived roots
+  0x0225e060 and 0x0225e338 have self-linked offset-zero heads, but
+  that idle archive cannot establish the state during association.
+- Selector 0xffff short-circuits the predicate to zero; state-machine
+  entry and station identity must be qualified separately.
+
+The positive writer e0040958 stores the requested timer-enable byte
+at GP+0x1d705 before checking GP+0x1b674 (e004098e vs e00409a2).
+The latter can take the early return without scheduling. Scheduling
+the 500-raw-tick metric timer additionally requires GP+0x1b673
+(e00409ee..e0040a06). Thus even HmTimerEn=1 is insufficient evidence
+of an active metrics producer. The selector-zero formatter reads GP+0x1d705 at e0040e7c and
+calls e0028d26 on 0x02249cf8 at e0040f24 for the reported timer
+status. This is the metric timer object, distinct from the state-4
+delay object at 0x02249d14. Its callback e00425e8 returns immediately
+when GP+0x1d705 is zero (e0042600), otherwise computes metrics through
+e0041fe6. Rearm at e00426ea..e0042706 requires GP+0x1b673 and uses
+500 raw ticks on the same object. Existing stock/native captures have
+HmTimerEn=0 despite reporting timer status 1; that status alone is not
+evidence of active metric production. The additional read-only export
+`timer-decoded.txt` in the same directory has SHA256
+02724a5d72a8e6048013484dca7edc1e0b0a49c61e0068e7f3c3acc63b1cc551. The next physical qualification should correlate original
+MLD/BSS identity, the state/event, +0x2c bits, offset-zero list heads,
+GP+0x1b674/+0x1b673 and successive metric samples under known traffic,
+rather than force-enable configuration or infer activation from ACK.
+
+## Physical radio-request ownership
+
+On 13 December 2026 three passive scans on the stock Wyse firmware
+`____000000-20260813113118` populated the radio-root offset-zero request
+list, while all previously observed +0x2ac membership and global request
+lists were empty. Of 129 paired observations, 125 were equal (maximum
+bracket 2.232 ms), yielding 133 views. In 20 views, including 16 equal
+pairs, root0 has one kind-3 request at 0x02230a8c or 0x02230aec. Its BSS
+selector at +0xc remains 0; +0xd changes through request tokens 11..16.
+The root0+0x2bc timer callback e0066148 has live linked shape in the
+same 20 views. All six lists are empty at settled/down.
+
+The exact global-list export resolves the BSS identity in all four
+heap-backed lists (both radio roots, 0x0225e020, 0x0225e054). e0068a3a
+inserts a 0x38-byte request into 0x0225e020; e0068944/e0068130 copy
+the same request layout to radio roots. e00669ae/e0066a1a..e0066a3e
+aggregate nodes with a shared +0xd token and +0x18 subtype, writing each
++0xc to the fixed BSS vector. e0096710/e00967aa resolve actual BSS
+objects using +0xc. e009701c's matching +0xd deletes grouped requests,
+not all requests belonging to a selected BSS. The offset-zero list is
+not the +0x2ac membership list; the latter still uses the vector at
++0xc and count at +0x10. Integration d24c27db extends the existing
+observer rather than adding a second owner. The prior fixture lacks
+offset-zero heads and cannot establish clean retirement.
+
+The HMLO metric timer e00425e8 has linked shape in 21 views, with the
+enable byte zero and global/per-band generations and source fields zero
+throughout. This physically corroborates the timer flag versus metric
+freshness distinction. Timer shape and clean reference snapshots do
+not establish callback execution or old-producer exclusion. No native
+association, MLO traffic or AP modification occurred.
+
+Asus evidence directories (under
+`/home/jan/analysis/mt7925-ftm-20261207/cnm-followup`):
+
+- `radio-request-owner-20261213-c8e2` — exact PP16 exports and findings;
+  manifest SHA256
+  8999eae42f66e764bce5a2deffb6c7885a8c0b34928a5c31fc9ec593beaf6874.
+- `radio-request-stock-20261213-c8e2` — original logs, read-only
+  sampler, exact stock kernel build receipts, restoration, and analyzer;
+  manifest SHA256
+  5b29ab894526ef043f69c4fdb94f5465227b2473a6bf322c0b9603f11388d32f.
+
+The analyzer projects the original equal phases into
+`cnm-request-wyse.txt`, using guard values established by pre/post
+checks. All other words are original observations. The stock
+boot/driver/firmware, managed disconnected status, admin UP and wired
+route/carrier were restored; the Wyse lease was released.
+
+## Metric freshness and source attribution
+
+e0028d26 returns 1 for timer-list membership, not for callback execution.
+The original RAM archive contains one linked timer at 0x02236be8,
+with neither the metric timer (0x02249cf8) nor state-delay timer
+(0x02249d14) linked. Its enable byte is zero despite both scheduling
+gates being one; this archive is separate from the stock/native
+diagnostic captures. The contract script checks the archived intrusive
+list and prints raw gate and generation values without treating them
+as live evidence.
+
+e0041fe6 increments the 32-bit collection generation 0x02249cdc
+(e0041ff4/e0042008), scans 20 original station entries, and stores the
+new generation at 0x02249b28 + 4 * raw band for the group/policy-qualified
+path (e0042078..e0042088). Its per-band store at 0x02249af8 contains
+candidate and WLAN indices (+0x22/+0x28, halfword stride) and raw RF
+value (+0x9c, word stride). e0040dcc maps exact raw frequency values
+to selectors 0..2; unknown maps to 3 and is skipped. The archive has
+zero collection and per-band generations. e0042400 is another caller:
+e0042458 sets GP+0x1b673 and e004245c calls collection with a3=1 before
+checking enable. A single generation change is not proof of periodic
+callback execution.
+
+Selector 1 independently finds the first eligible station for the raw
+band (e0040f3c..e0041026) and then formats shared per-band metrics.
+The producer scan can overwrite the band slot with a later candidate.
+Therefore its printed WLAN label alone cannot bind these shared metrics
+to that station. Require repeated correlated observations of generation,
+per-band source, original association, and measured traffic before
+using them as station telemetry or adapting policy.
+
+Exact read-only exports and commands are in the same Asus evidence
+directory; `metric-producer-decoded.txt` SHA256
+504a326b24e0c1fe5a7b6964f290c83be5bea1022a97dd55922929e1053552ac;
+`metric-binding-decoded.txt` SHA256
+aff52b4ceae20f9f05c5a7c551812288084770f99bc737214dc64d903b8068af.
+The evidence manifest digest is
+219106834859711f826a488bc23c89898b274a8801a41b1b6ae8cf63f8fb3263.
+
+## Station selector and metric provenance
+
+The exact ROM-backed PP16 decode of e0040dcc admits RF values 2407000
+(selector 0), 5000000 and 5002500 (1), 5950000 (2); other values map to
+3. These are firmware discriminants, not channel frequencies.
+Nonempty fixed-probe station responses must match the requested selector;
+empty responses remain valid. Original associated captures cover 0/2;
+both 5 GHz values are exercised through explicit synthetic substitutions.
+
+The station table is 20 records at 0x02233e98 + 0x100*index (e0029af4).
+The formatter chooses the first eligible station. Crucially, collection
+writes candidate/WLAN/raw RF and band config before its policy/group
+gate (e0042052..207c); it writes the generation stamp before invoking
+metric helpers (e0042088). A later unqualified candidate can overwrite
+metadata while the previous candidate's stamp and values remain.
+Even equal generation and matching last-candidate metadata therefore
+cannot prove attribution. The archive has zero eligible candidates.
+Single collection modes 0..2 select their band, dual modes 6/7/8 select
+1+2/0+1/0+2. The group gate excludes BSS+0x106 == ff.
+
+LongRangePhyRate is computed at formatting time by e0079598 from PHY
+rate tables, the band configuration and capped NSS, not a measured
+counter. The repeated 344 is not evidence of delivery. RSSI helpers
+can return -127 for invalid/unavailable observations and derive
+other-band values from offsets. Counter collection e00412e4 uses six
+BSS-indexed selectors and previous samples; a first sample with zero
+baseline need not yield meaningful deltas. Preserve raw metrics;
+require complete candidate inventory, association lifetime, actual
+acquisition and repeated traffic before qualifying measurement ownership.
+
+Detailed field provenance, exact export commands, decoded instructions
+and archive verification: Asus
+`/home/jan/analysis/mt7925-ftm-20261207/cnm-followup/hmlo-source-qualification-20261213-9a31`.
+SHA256SUMS digest `ea2833e7f41446be9c0184a475f1f29f8f4f8d6b36966f49c788218292f02fd0` (15 files).
+
+## Deferred firmware request boundary
+
+The exact ROM queue paths reveal another ownership boundary. Timer callback
+e0066148 can allocate a 0x14-byte record from a kind-0 request, retaining
+BSS and token before ROM enqueue; the captured passive scans had kind-3
+requests and do not establish this callback branch executed. Host ingress,
+cancel and completion paths also enqueue separate records; one frees the
+original node before enqueue. ROM 008491ce enqueues at GP-0x1114 + 12*queue
+and 0084927c removes each node before dispatch. Queue 0 at 0x022116ec is
+empty in archived RAM, not a live scan observation. The 34-entry dispatch
+table at 0x0222c5e4 contains mixed kinds; a blanket request-layout decoder
+would be incorrect. The queue drain is called by normal WM/command paths,
+but neither empty lists nor an empty queue prove a dequeued producer
+cannot still emit. Keep the existing host event owner; require typed
+queue and execution-context qualification before claiming a complete fence.
+See `radio-request-owner-20261213-c8e2/deferred-findings.md` and separate
+`DEFERRED-SHA256SUMS` digest
+2f2dd1d679b3a7f419011072790d59a927fcc5dffd3d75c8b0334fb67b0ef07e.
 
 Sources: [CNM event dispatch](https://app.notion.com/p/42af74be902081de8f71c5b07a70e414),
 [MCU timing correction](https://app.notion.com/p/42af74be9020815daaa7d94c453ab117),
 [diagnostic recovery](https://app.notion.com/p/42af74be902081748c50d8fba83a9896).
+
+## Airtime and derived throughput provenance
+
+Selector 2 prints raw TX/RX words shifted right ten; the InMs label is not independently calibrated. Selector 4 is an arithmetic estimate: unsigned ratio byte times raw RX PHY rate word, RV32 low 32 bits, unsigned divide by 100. Its signed-decimal output is not delivered goodput. The qualified fixed probe checks the relation while raw snapshot parsing preserves anomalies. The archive has all ratios 100, zero rate and airtime words. Evidence: `/home/jan/analysis/mt7925-ftm-20261207/cnm-followup/hmlo-airtime-provenance-20261213-9a31`, SHA256SUMS b374c99cd968d857a2bce04a1e1fe512d6e2f2f186b8b1fd0d76d2cf57c397e2 (6 files). No new physical measurement.
+
+## Independent post-collection rate scan
+
+The rate scan e0041db4 is called at e00420d2 after e0041fe6's non-baseline-only collection path. It independently checks state+5 (0x02249cd1), iterates active stations and writes rates without repeating the earlier mode/group gate. It saves prior RX/TX words at store+0x60/+0x48, computes RX through e0041d0c (zero retains prior rate), and computes TX through e0079598 from station+0x98/9b/9c/9e/9f. It does not update the per-band generation stamp. A shared-WLAN lookup at store+0x28 is not the current station's WLAN receipt. Counter delta/baseline banks are store+0xa8/+0x138 with stride 0x30 (six 64-bit values per band). Archive values are zero for the rate gate, both banks, and previous rates.
+
+The reproducible stock reference observer and paired analyzer at `scripts/reference/mt7925-hmlo-observer/` retain all 20 station records, five fixed BSS records, original raw rate inputs and complete counter banks, including independent post-collection rate gate. One shared metric-word manifest drives both observer and analyzer. It distinguishes raw observations from conditional first/last-candidate predictions, and refuses ownership inference. The archive projection and hypothetical behavioral tests do not establish positive acquisition.
+
+## Stock physical candidate provenance
+
+2026-12-13, Wyse stock 7.4.0-rc1-2-cachyos-rc, WM 20260813113118, exact shared-manifest observer module SHA256 b444ba97057e86b7162be8319ee94d14ae1f26df7643458c7fcddbeb9b6bc69f. Isolated Asus 2437 MHz 20 MHz WPA2 AP under the joint lease. All 65 forward/reverse pairs agree across identity, rate inputs and metric words; 5 idle, 10 associated, 35 traffic, 10 settled, 5 disconnected. Maximum bracket 3755.187 us (not an atomic firmware snapshot). 500/500 large pings, 0% loss, RX delta 722473 bytes / 533 packets; TX delta 721042 bytes / 501 packets. The actual peer is station slot 1, WLAN 1, BSS 0, RF discriminator 2407000, group gate ff: visible to the formatter, excluded from collection. No unresolved active BSS pointers. All global and per-band generations, metadata, current and prior rate words, and both counter banks remain zero; ratio bytes 100; timer-enable and post-collection rate-scan gate zero, schedule/precondition gates one. The candidate disappears at disconnect. This establishes that ordinary associated traffic alone is not sufficient for HMLO metric acquisition on the tested stock single-link lifecycle. It does not imply the same for an admitted MLO association.
+
+Original logs and reproducible analysis on Asus: `/home/jan/analysis/mt7925-ftm-20261207/cnm-followup/hmlo-associated-20261213-9a31/physical-20261213-1020`. Run SHA256 354a459df8ac7928be3c7f12ae487c51c0b8509ff352af13413ac1952261c1b9; manifest SHA256 15d0fd15dc4e99b8b0a57c49d9f5e7cde5b8fbd58c8d268123138d6d627537e2. Both radios restored, exact stock boot ID/driver/wired route and original management state independently verified, lease released. Initial harness preflight failed on missing jq before Wyse load, corrected with original awk checks. No speculative firmware writes.
+
+Second trial using the unchanged existing Wave7 lab AP, acknowledged MLO at 2412/5975 MHz. 65 pairs (64 completely equal; one changed rate-input pair, identity and metrics equal in all 65); max bracket 3907.511 us. 500/500 large pings, RX delta 723340 bytes / 539 packets, TX delta 721042 bytes / 501 packets. Both stations have group gate 0: slot/WLAN 1 BSS0 RF5950000 and slot/WLAN 2 BSS1 RF2407000. Collection generation was zero through the sampled traffic window, with enable toggling and schedule gate changing, then advanced to 11..14 in settled samples; rate-scan gate 1. Band0 stamp remained 7, band2 stamps advanced 11..14. Both bands had nonzero counter delta and baseline banks, ratios 100, raw RX/TX rate words 2868/2868 and 28824/24020 respectively. These are diagnostic rate estimates, not measured goodput. After disconnect, all active candidates vanish but generation 14, rate gate 1, band stamps 7/14, nonzero rate words and both counter banks persist in all five pairs despite timer enable 0. This positively establishes acquisition and stale diagnostic state across association loss, not an atomic sample or calibrated attribution.
+
+Raw MLO receipt `/home/jan/analysis/mt7925-ftm-20261207/cnm-followup/hmlo-associated-20261213-9a31/physical-mlo-20261213-1025`; run SHA256 84864344ecc5b10e49b8471c17ad5a60c35dee7de465a1250665e146a78684a6; evidence manifest SHA256 593bd9364c82963d6a3660de6f63e926aa250e70da8efa84ce34ceaa76567e9c. Existing Wave7 configuration unchanged; stock Wyse restored and lease released. Four unmodified representative pairs from these original runs are in the observer fixtures; three new behavioral tests cover single-link exclusion, changing rate inputs and stale active-MLO metrics after disconnect. Native associated exchange and physical producer exclusion remain separate.
+
+
+## Reassociation provenance and associated diagnostic context
+
+Third stock trial (same boot, after intervening HIF testing): isolated Asus 2437 MHz, 500/500 large pings, 80/80 internally equal pairs (5 idle, 10 associated, 50 traffic, 10 settled, 5 disconnected), traffic bracket span 10.610469 s, maximum individual bracket 3882.058 us. Prior MLO generation 14 and band stamps 7/0/14 persisted throughout, with unchanged nonzero counter banks and rate words. New single-link candidate slot/WLAN 1 BSS0 RF2407000 group ff is not the retained band0 metadata slot/WLAN 2; no qualifying metric owner follows from the visible candidate, successful delivery, or matching generation. Rate gate 1, timer 0, mode 2 throughout. Disconnect removes the candidate without clearing those fields. Both radios restored, original management path independently verified, lease released. Evidence `/home/jan/analysis/mt7925-ftm-20261207/cnm-followup/hmlo-associated-20261213-9a31/physical-reassoc-20261213-1050`, original run SHA256 1413e56be61b92c34eb1583cafc84003fa4508345df14e00c83ce9688b3e47cb; manifest b60daf12f981e12c56883c8b82553869c8bb4a1ba4cd6d21fd93f1c01f5aee55. New original fixture and 10 passing analyzer tests at ad68518f. Chronological replay of original trials (manifest 59a064b4f8adc35d50c995871233ef81c90e4ea845ca939e0a2cf3899f7fc737) shows first observed MLO timer enable at traffic sample 35 and generation 11 at settled sample 1. The unsampled intervening interval includes the traffic tail; this does not establish that acquisition started after traffic.
+
+Portable station-label parsing is distinct from measurement qualification (fbc8d888). Combined implementation 57c07789 on #360 checkpoint 6d47a654 selects the fixed station query from an acknowledged BSS operating channel and requires the original active CNM binding before and after the checked exchange. A one-shot request consumes the original session transport and retains its origin, preflight boundary and binding. Empty, matching and other station labels are valid diagnostic outcomes; none confers metric ownership. Kernel setup uses the existing firmware/preflight and mailbox checks; station operation serialization is retained across the exchange without holding the registry lock. The nonexecuting native diagnostic module instantiates the associated wrapper. 94 selected Rust tests pass at 57c07789; first strict lint found documentation formatting and unused shared fixture imports, addressed separately while exact native build is pinned. Native associated physical execution still needs the actual producer fence and upper binding call, not a substitute transport or speculative firmware control.
+
+### Band preference comparison and association retirement — 13 December
+
+The archived firmware comparison at `e0040afc..e0040ba6` applies the same three per-band ratio bytes used by selector 4 to rate estimates, with an additional 80/100 scaling on the second candidate except the 5→6 GHz comparison when store+0x70 equals store+0x74. It returns unsigned scaled-first <= scaled-second. This is a weighting/comparison path, not a delivered-throughput measurement. Three 52-byte named configuration descriptors at 0x0222b264/298/2cc point directly to ratio bytes 0x02221c57/58/59, type 2, width 1, declared bounds 0..255 and archived value 100. Thus the weights are configuration-backed; actual generic writer execution and any other runtime writer remain unobserved. Candidate immediates in the separate 0x0224c220 counter table do not establish config writes. Offline evidence: `/home/jan/analysis/mt7925-ftm-20261207/cnm-followup/hmlo-ratio-provenance-20261213-9a31` (SHA256SUMS: `1078baaede010db870122a4d1d43e0b0168831cb4fe63291ecd8f7a3649ec7ec`).
+
+Integration preview `1a285c07` incorporates #360 HIF receipt changes through `21cfe47d`. Permanent association removal now closes CNM attribution for each exact original peer after identity validation and before retirement-inventory allocation or fallible firmware teardown, while retaining raw observations and protecting unrelated peer incarnations. Transient station reconfiguration is deliberately not treated as permanent association retirement. The previous association-bound query passes strict all-feature Clippy at `1c478fc5`; 56 focused CNM/HIF/transport tests and strict affected all-feature Clippy passed at `e04c6e62`. This is host-side lifecycle retirement, not a physical producer exclusion receipt.
+
+## Original stock query/metric bracketing after reassociation — 13 December
+
+Fourth stock trial, same Wyse boot 76efc272-bee4-427a-9393-50960210d49c, isolated Asus 2437 MHz, 500/500 large pings over 10.500 s. Twenty original fixed replies with independent expected sequence and 380-byte RX envelope; ninety paired observations. All 20 query responses match the selected formatter fields in each of four surrounding views. Generation stays 14, stamps 7/0/14. Idle/disconnected station-0 and station-2 empty. Associated/settled station-0 names current WLAN 1, raw RF 2407000, group ff, but old band0 metadata names WLAN 2; RxPhyRate and TxPhyRate both 2868. Station-2 remains empty throughout while 6 GHz Tput=28824, and 2 GHz Tput=2868 throughout. Airtime labels band0 9/16, others zero. All three weights 100. This is direct wire evidence of current labels coupled to retained, unqualified metrics, not goodput. Captures/independent sequence files and regression at 3a62c55d. Combined preview fc6ef365 includes original observer and all 20 new fixtures.
+
+Asus evidence `/home/jan/analysis/mt7925-ftm-20261207/cnm-followup/hmlo-associated-20261213-9a31/physical-hminfo-reassoc-20261213-1123`, SHA256SUMS digest `d38d7dd2e7e33d0a1fe74fce3e167b1339c83d0e6a7a662650cdaeda41e413e9` (99 files). Automatic relay cleanup failed because its per-phase directories were root-owned. Verified all 40 original raw/log files against Wyse by SHA256, removed the exact temporary tree using authorized sudo, independently verified both radio profiles, wired management routes and module unload, released both leases. No firmware configuration writes.
