@@ -1924,6 +1924,7 @@ fn prepare_idle(
 
 /// Publish the hardware idle list and transfer its actual allocations and
 /// state into a worker-owned object. Failure leaves input armed and intact.
+#[inline(never)]
 pub(crate) fn initialize_idle(
     hardware: &dp_hw::Initialized,
     device: u8,
