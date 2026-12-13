@@ -73,6 +73,8 @@ pub(super) struct Member {
     mailbox: Option<Mailbox>,
     pending: Option<Pending>,
     unmapped: Option<RetirementError>,
+    test_pending: Option<htc::Pending>,
+    test_published: bool,
 }
 
 impl Member {
@@ -82,6 +84,8 @@ impl Member {
                 mailbox: Some(Mailbox::Private(private)),
                 pending: None,
                 unmapped: None,
+                test_pending: None,
+                test_published: false,
             },
             GFP_KERNEL,
         )?)
@@ -169,6 +173,44 @@ impl Member {
         Ok(true)
     }
 
+    #[inline(never)]
+    fn trigger_test<P: htc::Protocol>(
+        &mut self,
+        controller: &htc::Controller<P>,
+        hif: &Hif<htc::Controller<P>>,
+    ) -> Outcome<()> {
+        if self.test_published {
+            return Ok(());
+        }
+        if self.unmapped.is_some() || self.pending.is_some() {
+            return Err(EBUSY.into());
+        }
+        if self.test_pending.is_none() {
+            match controller.prepare_umac_recovery_test() {
+                Ok(Some(frame)) => self.test_pending = Some(frame),
+                Ok(None) => return Ok(()),
+                Err(htc::PrepareError::Mapping {
+                    reason,
+                    retirement: Some(retirement),
+                    ..
+                }) => {
+                    self.unmapped = Some(retirement);
+                    return Err(reason.into());
+                }
+                Err(error) => return Err(Failure::Prepare(error)),
+            }
+        }
+        if controller
+            .publish(hif, self.test_pending.as_mut().ok_or(EINVAL)?)
+            .map_err(Failure::Publish)?
+        {
+            drop(self.test_pending.take());
+            self.test_published = true;
+            pr_info!("Wave7 live UMAC qualification: original QCN6432 reset request published\n");
+        }
+        Ok(())
+    }
+
     pub(super) fn close(&mut self) {
         if let Ok(armed) = self.armed() {
             armed.close();
@@ -191,6 +233,12 @@ impl Member {
             let _ = controller.cancel(&mut pending.frame);
         }
         drop(self.pending.take());
+        if let Some(pending) = &mut self.test_pending
+            && pending.pending()
+        {
+            let _ = controller.cancel(pending);
+        }
+        drop(self.test_pending.take());
         if let Some(retirement) = self.unmapped.take()
             && let Err(retirement) = controller.cancel_unmapped(retirement.reservation)
         {
@@ -199,7 +247,7 @@ impl Member {
     }
 
     pub(super) fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
-        if self.pending.is_some() {
+        if self.pending.is_some() || self.test_pending.is_some() {
             return Err(EBUSY);
         }
         if let Some(Mailbox::Armed(armed)) = self.mailbox.take()
@@ -326,6 +374,26 @@ impl<P: htc::Protocol> Owner<P> {
             hif.as_ref().ok_or(EINVAL)?,
             Command::Start(start),
         )
+    }
+
+    /// Controlled diagnostic only: the original member retains its mapped
+    /// request through CE backpressure and never publishes it twice.
+    #[inline(never)]
+    pub(crate) fn trigger_recovery_test(&self) -> Outcome<()> {
+        let mut state = self.0.state.lock();
+        if state.stage != Stage::Runtime || state.closed || !state.controller.group_open() {
+            return Err(ENODEV.into());
+        }
+        let super::State {
+            recovery,
+            controller,
+            hif,
+            ..
+        } = &mut **state;
+        recovery
+            .as_mut()
+            .ok_or(EINVAL)?
+            .trigger_test(controller, hif.as_ref().ok_or(EINVAL)?)
     }
 
     /// Borrow the exact original live mailbox under the HIF mutex.

@@ -20,6 +20,21 @@ fn setup() -> Result<Setup, String> {
 }
 
 #[test]
+fn native_recovery_trial_uses_original_wal_command_without_teardown() {
+    let payload = recovery::test_command(7);
+    let words = payload
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|word| u32::from_le_bytes(*word))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        words,
+        [0x1f003, 0x0147_0010, 7, 0x48, 2, 0, 0x0010_0008, 0x28e, 1]
+    );
+}
+
+#[test]
 fn firmware_setup_has_original_five_words_and_initial_mailbox() -> Result<(), String> {
     let s = setup()?;
     assert_eq!(

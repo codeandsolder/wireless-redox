@@ -1361,21 +1361,35 @@ impl<P: htc::Protocol> Owner<P> {
                     next_ns: Some(now),
                 })
             }
-            Phase::Live(pair) => Self::advance_live(
-                pair,
-                Ops {
-                    members: Members {
-                        hifs: &self.hifs,
-                        firmware,
-                        wake: &self.wake,
-                        gate,
+            Phase::Live(pair) => {
+                let progress = Self::advance_live(
+                    pair,
+                    Ops {
+                        members: Members {
+                            hifs: &self.hifs,
+                            firmware,
+                            wake: &self.wake,
+                            gate,
+                        },
+                        host,
+                        state: &mut self.host_state,
+                        host_wake: None,
                     },
-                    host,
-                    state: &mut self.host_state,
-                    host_wake: None,
-                },
-                self.resample_ns,
-            ),
+                    self.resample_ns,
+                )?;
+                if cfg!(wireless_redox_live_umac_test)
+                    && progress.event == Event::Recovery(PairProgress::Pending)
+                    && progress.next_ns.is_none()
+                    && gate.open()
+                {
+                    firmware[0]
+                        .with_powered_group(firmware[1], || {
+                            Ok(self.hifs[1].trigger_recovery_test())
+                        })?
+                        .map_err(|error| Failure::Operation(OperationError::Hif(error)))?;
+                }
+                Ok(progress)
+            }
             Phase::Private | Phase::Faulted => Err(Failure::State),
         }
     }

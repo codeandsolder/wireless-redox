@@ -24,6 +24,34 @@ pub const REQUEST_OFFSET: u32 = 4;
 /// Host-to-firmware acknowledgement word offset.
 pub const ACK_OFFSET: u32 = 8;
 
+/// WMI unit-test command extent including the WMI header. Used only by
+/// an explicitly selected physical recovery qualification.
+pub const TEST_COMMAND_BYTES: usize = 36;
+
+/// Encode the exact WBE1.4 WAL debug request for ordinary UMAC recovery.
+/// The original handler requires an existing VDEV and a configured mailbox.
+/// QCN6432 dispatch: module 0x48 -> d01a945c, group 2 index 0x8e ->
+/// d01acb30; option 1 calls d0168db0(4). No MLO teardown or error injection.
+#[must_use = "publish on the original VDEV's negotiated WMI endpoint"]
+pub fn test_command(vdev: u32) -> [u8; TEST_COMMAND_BYTES] {
+    let mut output = [0; TEST_COMMAND_BYTES];
+    let words = [
+        0x1f003_u32,
+        0x0147_0010,
+        vdev,
+        0x48,
+        2,
+        0,
+        0x0010_0008,
+        0x28e,
+        1,
+    ];
+    for (bytes, word) in output.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+        *bytes = word.to_le_bytes();
+    }
+    output
+}
+
 /// Invalid setup geometry, sample, or acknowledgement.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {

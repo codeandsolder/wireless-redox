@@ -974,6 +974,32 @@ impl<P: Protocol> Controller<P> {
         self.prepare_recovery_frame(|transport| transport.prepare_umac_recovery_start(start))
     }
 
+    /// Map the explicit one-shot recovery trial on the negotiated WMI
+    /// service, preserving the original reservation on mapping failure.
+    pub(crate) fn prepare_umac_recovery_test(
+        &self,
+    ) -> core::result::Result<Option<Pending>, PrepareError> {
+        let (pipe, payload, reservation) = {
+            let mut ingress = self.shared.ingress.lock();
+            self.admission()?;
+            let transport = ingress.transport_mut()?;
+            let (payload, reservation) = match transport.prepare_umac_recovery_test() {
+                Ok(Some(frame)) => frame,
+                Ok(None) | Err(transport::Error::NoCredits { .. }) => return Ok(None),
+                Err(error) => return Err(error.into()),
+            };
+            let pipe = transport
+                .binding(reservation.header().endpoint)
+                .ok_or(transport::Error::UnboundEndpoint)?
+                .tx_pipe;
+            (pipe, payload, reservation)
+        };
+        let header = reservation.header().to_wire();
+        let mapped = self.map_parts(&header, &payload);
+        self.finish_mapping(pipe, None, reservation, mapped)
+            .map(Some)
+    }
+
     /// Read the exact CE-published setup while the original transport
     /// remains live. A fault never permits the mailbox to be released.
     pub(crate) fn published_umac_recovery_setup(

@@ -863,6 +863,17 @@ impl Registry {
         Ok(target)
     }
 
+    /// Select a live, non-transitioning AP for the explicit recovery trial.
+    pub(crate) fn recovery_test_target(&self) -> Option<VifTarget> {
+        self.slots
+            .iter()
+            .flatten()
+            .find(|lane| {
+                lane.phase() == Phase::Up && !lane.busy() && lane.kind == Some(wmi_vdev::Kind::Ap)
+            })
+            .map(|lane| lane.target)
+    }
+
     fn monitor_reserved(&self, except: Option<VifTarget>) -> bool {
         self.slots.iter().flatten().any(|lane| {
             Some(lane.target) != except

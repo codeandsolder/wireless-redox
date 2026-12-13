@@ -72,6 +72,13 @@ endif
 RUSTFLAGS_module.o += --cfg=wireless_redox_live_umac_recovery
 endif
 
+ifeq ($(WIRELESS_REDOX_LIVE_UMAC_TEST),1)
+ifneq ($(WIRELESS_REDOX_LIVE_UMAC_RECOVERY)$(WIRELESS_REDOX_COLD_BOOT),11)
+$(error live UMAC test requires the RAM-only live recovery module)
+endif
+RUSTFLAGS_module.o += --cfg=wireless_redox_live_umac_test
+endif
+
 # Instantiate the actual native frontend without supplying a fake fence.
 ifeq ($(WIRELESS_REDOX_COMPOSITION_CHECK),1)
 RUSTFLAGS_module.o += --cfg=wireless_redox_composition_check
