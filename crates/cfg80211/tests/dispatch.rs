@@ -2244,14 +2244,17 @@ fn retained_ap_command_preserves_original_beacon_bytes_and_sender_across_busy_ph
         limits: frontend.limits(target.id().wiphy()),
         index: &mut scratch,
     };
-    let ap::Command::Start(start) = checked(request.view(&mut decode))? else {
-        return Err("wrong retained command".into());
-    };
-    assert_eq!(start.beacon.head, Some(head.as_slice()));
-    assert_eq!(start.ssid, Some(&b"test"[..]));
-    assert_eq!(start.interval, 100);
-    assert_eq!(start.dtim, 2);
-    assert_eq!(start.channel.ok_or("channel")?.center_khz(), 5_210_000);
+    checked(request.with_command(&mut decode, |command| {
+        let ap::Command::Start(start) = command else {
+            return Err(Error::INVALID);
+        };
+        assert_eq!(start.beacon.head, Some(head.as_slice()));
+        assert_eq!(start.ssid, Some(&b"test"[..]));
+        assert_eq!(start.interval, 100);
+        assert_eq!(start.dtim, 2);
+        assert_eq!(start.channel.ok_or(Error::INVALID)?.center_khz(), 5_210_000);
+        Ok(())
+    }))?;
     let original = request.into_buffer();
     assert_eq!(original.as_ptr(), allocation);
     assert_eq!(
@@ -2319,13 +2322,16 @@ fn retained_beacon_update_and_stop_do_not_requalify_against_replacement_owner() 
         limits: frontend.limits(target.id().wiphy()),
         index: &mut scratch,
     };
-    let ap::Command::Update(beacon) = checked(update.view(&mut decode))? else {
-        return Err("wrong retained update".into());
-    };
-    assert_eq!(beacon.head, Some(head.as_slice()));
-    assert!(matches!(
-        checked(stop.view(&mut decode))?,
-        ap::Command::Stop
-    ));
+    checked(update.with_command(&mut decode, |command| {
+        let ap::Command::Update(beacon) = command else {
+            return Err(Error::INVALID);
+        };
+        assert_eq!(beacon.head, Some(head.as_slice()));
+        Ok(())
+    }))?;
+    checked(stop.with_command(&mut decode, |command| {
+        assert!(matches!(command, ap::Command::Stop));
+        Ok(())
+    }))?;
     Ok(())
 }
