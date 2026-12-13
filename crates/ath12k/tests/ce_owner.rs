@@ -8368,6 +8368,20 @@ fn mlo_setup_reply(endpoint: Endpoint, pdev: u32, status: u32) -> Result<Vec<u8>
     wmi_fixture::htc_event(endpoint, &payload)
 }
 
+fn assert_raw_mlo_commands_rejected(transport: &mut Transport, endpoint: Endpoint) {
+    let before = (transport.available(endpoint), transport.reserved(endpoint));
+    for id in [0x48002_u32, 0x48003, 0x48004] {
+        assert_eq!(
+            transport.prepare(endpoint, &id.to_le_bytes()).err(),
+            Some(transport::Error::ControlState)
+        );
+        assert_eq!(
+            (transport.available(endpoint), transport.reserved(endpoint)),
+            before
+        );
+    }
+}
+
 #[test]
 fn mlo_ready_requires_both_original_setup_replies_and_ce_publication() -> Result<(), String> {
     use wireless_ath12k::wmi_mlo_setup::Phase;
@@ -8379,14 +8393,7 @@ fn mlo_ready_requires_both_original_setup_replies_and_ce_publication() -> Result
     assert_eq!(group.phase(), Phase::Setup);
     assert!(group.ready(PIPE.boot).is_err());
     assert!(a.prepare_mlo_setup(setup_b).is_err());
-    let before = (a.available(endpoint_a), a.reserved(endpoint_a));
-    for id in [0x48002_u32, 0x48003, 0x48004] {
-        assert_eq!(
-            a.prepare(endpoint_a, &id.to_le_bytes()).err(),
-            Some(transport::Error::ControlState)
-        );
-        assert_eq!((a.available(endpoint_a), a.reserved(endpoint_a)), before);
-    }
+    assert_raw_mlo_commands_rejected(&mut a, endpoint_a);
     let frame = check(a.prepare_mlo_setup(setup_a))?;
     // Installed stock encoder: 8-byte fixed TLV + partner hardware-link array.
     assert_eq!(
@@ -8520,11 +8527,16 @@ fn mlo_setup_rejects_unsolicited_rejected_wrong_pdev_and_late_receipts() -> Resu
     Ok(())
 }
 
-fn mlo_running_pair() -> Result<[(Transport, Endpoint); 2], String> {
-    let (a, ea) = mlo_initialized(PIPE.boot, 0, 1)?;
-    let (b, eb) = mlo_initialized(MLO_PEER_BOOT, 1, 1)?;
-    let mut group = mlo_group(&a, &b)?;
-    let mut members = [(a, ea), (b, eb)];
+fn mlo_member(boot: BootIdentity, link: u16) -> Result<(Box<Transport>, Endpoint), String> {
+    let (transport, endpoint) = mlo_initialized(boot, link, 1)?;
+    Ok((Box::new(transport), endpoint))
+}
+
+fn mlo_running_pair() -> Result<[(Box<Transport>, Endpoint); 2], String> {
+    let a = mlo_member(PIPE.boot, 0)?;
+    let b = mlo_member(MLO_PEER_BOOT, 1)?;
+    let mut group = mlo_group(&a.0, &b.0)?;
+    let mut members = [a, b];
     for (transport, endpoint) in &mut members {
         let boot = transport.radio_ready().ok_or("radio")?.radio().boot;
         let setup = check(transport.prepare_mlo_setup(check(group.command(boot))?))?;
