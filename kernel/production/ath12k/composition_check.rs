@@ -455,11 +455,18 @@ static PPE_RECOVERY_SERVICE: for<'a> unsafe fn(
 };
 
 #[used]
+static PPE_RECOVERY_TX_JOIN: fn(
+    &mut PpeRuntime,
+    &mut PpeService<'_>,
+    &RecoveryPermit,
+) -> Result<bool> = PpeRuntime::reconcile_recovery_tx;
+
+#[used]
 static PPE_RECOVERY_RECONSTRUCT: fn(
     &mut PpeRuntime,
     &mut PpeService<'_>,
     &RecoveryPermit,
-) -> Result<bool> = PpeRuntime::recover;
+) -> Result = PpeRuntime::restore_recovery;
 
 #[used]
 static PPE_RECOVERY_REFILL: fn(

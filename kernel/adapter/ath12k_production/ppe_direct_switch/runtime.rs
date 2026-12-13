@@ -107,11 +107,11 @@ impl<'a> Service<'a> {
     ///
     /// # Safety
     /// Caller holds both original powered mappings and route serialization.
-    /// Both physical members and external producers are excluded and all
-    /// original shared RX/completion owners are reconciled for this exact
-    /// stage. The software pause alone does not establish that fact. For
-    /// post-reset-complete both members' physical ring and peer restoration
-    /// must also be joined. No ordinary ingress may reopen in this scope.
+    /// Both physical members and external producers are excluded. The
+    /// software pause alone does not establish that fact. For reconstruction
+    /// and refill, all original shared RX/completion owners must also be
+    /// reconciled; for post-reset-complete both physical ring and peer
+    /// restorations must be joined. No ordinary ingress may reopen here.
     pub(in super::super::super) unsafe fn for_recovery(
         mapping: &'a ce::Mapping,
         routes: &'a mut dyn RouteControl,
@@ -706,13 +706,11 @@ impl Runtime {
         Ok(())
     }
 
-    /// Reconcile the original dedicated TX cohort in bounded passes and
-    /// reconstruct the same node. Each pass requires the original held
-    /// bilateral fence; clean partial progress returns false without
-    /// completing the firmware stage. The shared RX owner must already
-    /// have joined under the supplied recovery service.
+    /// Reconcile the original dedicated TX cohort without rebasing rings.
+    /// Both physical producer exclusions must be held; the shared RX
+    /// owner is reconciled after this operation joins on both members.
     #[inline(never)]
-    pub(in super::super::super) fn recover(
+    pub(in super::super::super) fn reconcile_recovery_tx(
         &mut self,
         service: &mut Service<'_>,
         permit: &StagePermit,
@@ -720,16 +718,31 @@ impl Runtime {
         self.check_recovery(service, permit, Stage::PostResetStart)?;
         let owner = self.owner.as_mut().ok_or(EINVAL)?;
         let joined = owner
-            .recover(service, permit, self.scratch.len(), |packet| {
+            .reconcile_recovery_tx(service, permit, self.scratch.len(), |packet| {
                 drop(packet);
                 Ok(())
             })
             .map_err(operation_error)?;
         service.recovery_scope(permit, Stage::PostResetStart)?;
-        if joined {
-            self.prefill = 0;
-        }
         Ok(joined)
+    }
+
+    /// Rebuild the same node once both native RX and completion owners
+    /// have reconciled. The paired stage retains the original fence.
+    pub(in super::super::super) fn restore_recovery(
+        &mut self,
+        service: &mut Service<'_>,
+        permit: &StagePermit,
+    ) -> Result {
+        self.check_recovery(service, permit, Stage::PostResetStart)?;
+        self.owner
+            .as_mut()
+            .ok_or(EINVAL)?
+            .restore_recovery(service, permit)
+            .map_err(operation_error)?;
+        service.recovery_scope(permit, Stage::PostResetStart)?;
+        self.prefill = 0;
+        Ok(())
     }
 
     /// Prime bounded prefixes under the original joined pause rather
