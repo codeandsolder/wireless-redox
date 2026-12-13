@@ -49,7 +49,7 @@ const PRODUCERS: [u32; 6] = [
     0x0225_d95c,
 ];
 
-fn check_producers<B: mmio::Io>(regs: &mut Registers<B>) -> Result<(), Error<B::Error>> {
+pub(super) fn check_producers<B: mmio::Io>(regs: &mut Registers<B>) -> Result<(), Error<B::Error>> {
     let [first, second, band0, band1, mask, count] = fields(regs, PRODUCERS)?;
     if first != 0
         || second != 0
@@ -82,7 +82,9 @@ fn guard<B: mmio::Io>(regs: &mut Registers<B>) -> Result<u32, Error<B::Error>> {
     Ok(ready)
 }
 
-fn idle_gates<B: mmio::Io>(regs: &mut Registers<B>) -> Result<[u32; 11], Error<B::Error>> {
+pub(super) fn idle_gates<B: mmio::Io>(
+    regs: &mut Registers<B>,
+) -> Result<[u32; 11], Error<B::Error>> {
     let g = fields(regs, GATES)?;
     if g[..4].iter().any(|word| word & 0x2000_0002 != 0)
         || (g[4] | g[5]) & 0x1_c000 != 0

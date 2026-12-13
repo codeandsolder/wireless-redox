@@ -9,6 +9,7 @@
 
 use core::num::{NonZeroU32, NonZeroU64};
 
+mod host;
 mod preload;
 
 use super::{
@@ -128,7 +129,7 @@ pub struct Snapshot {
 struct Observation {
     phy: PhyTimingInput,
     ancillary: [u32; 3],
-    selector: u8,
+    selector: Option<u8>,
     bias: i32,
     table_gate: u8,
     residual: u32,
@@ -151,7 +152,14 @@ struct Held {
 }
 
 #[derive(Debug)]
+enum Authority {
+    Firmware,
+    Host(host::Arm),
+}
+
+#[derive(Debug)]
 struct Session {
+    authority: Authority,
     serial: NonZeroU64,
     since: u64,
     original: u32,
@@ -375,14 +383,7 @@ impl Owner {
         if self.profile.0 != epoch {
             return Err(Error::State);
         }
-        let prepared = match &self.reservation {
-            Reservation::Preparing(serial, preparation) if *serial == session => {
-                Some(preparation.completed().ok_or(Error::State)?)
-            }
-            Reservation::Preparing(..) => return Err(Error::Identity),
-            Reservation::Free if session.get() > self.last_session => None,
-            _ => return Err(Error::State),
-        };
+        let prepared = self.prepared(session)?;
         let observed = registers.scoped(|regs| {
             let original = read(regs, ROUTE)?;
             if original != STOCK
@@ -417,10 +418,54 @@ impl Owner {
         } else {
             (None, None)
         };
+        self.publish(
+            session,
+            original,
+            coefficients,
+            preloaded_selector,
+            Authority::Firmware,
+        );
+        let result = registers
+            .write(ROUTE, (original & !MASK) | (HOST & MASK))
+            .map_err(Error::from)
+            .and_then(|()| {
+                if read(registers, ROUTE)? != HOST {
+                    return Err(Error::Readback);
+                }
+                Ok(())
+            });
+        self.fault(result)?;
+        self.routed_mut().ok_or(Error::State)?.since = now();
+        Ok(())
+    }
+
+    fn prepared<E>(
+        &self,
+        session: NonZeroU64,
+    ) -> Result<Option<(CoefficientImage, u32)>, Error<E>> {
+        let prepared = match &self.reservation {
+            Reservation::Preparing(serial, preparation) if *serial == session => {
+                Some(preparation.completed().ok_or(Error::State)?)
+            }
+            Reservation::Preparing(..) => return Err(Error::Identity),
+            Reservation::Free if session.get() > self.last_session => None,
+            _ => return Err(Error::State),
+        };
+        Ok(prepared)
+    }
+
+    fn publish(
+        &mut self,
+        session: NonZeroU64,
+        original: u32,
+        coefficients: Option<(Banks, CoefficientImage)>,
+        preloaded_selector: Option<u32>,
+        authority: Authority,
+    ) {
         self.last_session = session.get();
-        // Transition the retained reservation into the physical route
-        // journal before the potentially ambiguous posted write.
+        // Install the retained route/arming journal before any posted write.
         self.reservation = Reservation::Routed(Session {
+            authority,
             serial: session,
             since: 0,
             original,
@@ -433,17 +478,64 @@ impl Owner {
             residual: None,
             abort: false,
         });
-        let result = registers
-            .write(ROUTE, (original & !MASK) | (HOST & MASK))
-            .map_err(Error::from)
-            .and_then(|()| {
-                if read(registers, ROUTE)? != HOST {
-                    return Err(Error::Readback);
-                }
-                Ok(())
-            });
+    }
+
+    /// Arm the physically qualified cold/warm host profile before ordinary
+    /// FTM request publication. The upper owner must already exclude all
+    /// competing producers, RF changes and power/reset transitions, retain
+    /// the awake device, and fence RX admission until the returned cutoff.
+    /// No firmware FTM session or private scratch is used. A sampled idle
+    /// state or a command reservation alone does not grant that exclusion.
+    ///
+    /// # Errors
+    /// Stale session, incomplete preload, unsupported baseline, register
+    /// error or uncertain arming. Retain the journal for recovery on error.
+    #[inline(never)]
+    pub fn begin_host<B: mmio::Io>(
+        &mut self,
+        registers: &mut Registers<B>,
+        epoch: Epoch,
+        session: NonZeroU64,
+        now: impl FnOnce() -> u64,
+    ) -> Result<(), Error<B::Error>> {
+        if self.faulted {
+            return Err(Error::Recovery);
+        }
+        if self.profile.0 != epoch {
+            return Err(Error::State);
+        }
+        let prepared = self.prepared(session)?;
+        let observed = registers.scoped(host::Arm::capture);
+        let arm = if registers.is_faulted() {
+            self.fault(observed)?
+        } else {
+            observed?
+        };
+        let (coefficients, marker) = if let Some((image, marker)) = prepared {
+            let result = registers.scoped(|regs| preload::verify_marker(regs, marker));
+            self.fault(result)?;
+            (
+                Some((Banks::new(0, 0).ok_or(Error::Input)?, image)),
+                Some(marker),
+            )
+        } else {
+            (None, None)
+        };
+        self.publish(session, STOCK, coefficients, marker, Authority::Host(arm));
+        let result = registers.scoped(|regs| {
+            let active = self.routed_mut().ok_or(Error::State)?;
+            let Authority::Host(arm) = &mut active.authority else {
+                return Err(Error::State);
+            };
+            arm.activate(regs)
+        });
         self.fault(result)?;
-        self.routed_mut().ok_or(Error::State)?.since = now();
+        let active = self.routed_mut().ok_or(Error::State)?;
+        active.since = now();
+        // The host initializes and owns this software scratch. Cold
+        // physical JiNgDz observed the original firmware scratch at zero;
+        // never import stale firmware residual or bias into this mode.
+        active.residual = Some(0);
         Ok(())
     }
 
@@ -468,7 +560,8 @@ impl Owner {
         if now < active.since {
             return self.fault(Err(Error::Identity));
         }
-        let result = registers.scoped(|registers| observe(registers, active.last_phy));
+        let result =
+            registers.scoped(|registers| observe(registers, active.last_phy, &active.authority));
         let Some(observation) = self.fault(result)? else {
             if self.session(session)?.held.is_some() {
                 return self.fault(Err(Error::Identity));
@@ -822,6 +915,11 @@ impl Owner {
         if held.admitted || held.snapshot != snapshot {
             return Err(Error::Identity);
         }
+        if matches!(self.session(session)?.authority, Authority::Host(_)) {
+            // An unpaired host latch is not yet a physically admitted
+            // report. Do not clear it merely because delivery timed out.
+            return self.fault(Err(Error::Identity));
+        }
         self.acknowledge(registers, snapshot)?;
         let active = self.routed_mut().ok_or(Error::State)?;
         active.coefficients = None;
@@ -837,7 +935,8 @@ impl Owner {
         snapshot: Snapshot,
     ) -> Result<(), Error<B::Error>> {
         let result = (|| {
-            registers.scoped(|registers| verify(registers, snapshot))?;
+            let authority = &self.routed().ok_or(Error::State)?.authority;
+            registers.scoped(|registers| verify(registers, snapshot, authority))?;
             let original = read(registers, READY)?;
             if original & STATUS != STATUS {
                 return Err(Error::Identity);
@@ -869,6 +968,18 @@ impl Owner {
         let active = self.session(session)?;
         if active.held.is_some() {
             return Err(Error::State);
+        }
+        if matches!(active.authority, Authority::Host(_)) {
+            let result = registers.scoped(|regs| {
+                let active = self.routed_mut().ok_or(Error::State)?;
+                let Authority::Host(arm) = &mut active.authority else {
+                    return Err(Error::State);
+                };
+                arm.restore(regs)
+            });
+            self.fault(result)?;
+            self.reservation = Reservation::Free;
+            return Ok(());
         }
         let original = active.original;
         let result = (|| {
@@ -941,29 +1052,55 @@ fn guard<B: mmio::Io>(registers: &mut Registers<B>) -> Result<u32, Error<B::Erro
 fn observe<B: mmio::Io>(
     registers: &mut Registers<B>,
     previous: Option<PhyTimingInput>,
+    authority: &Authority,
 ) -> Result<Option<Observation>, Error<B::Error>> {
     let before = guard(registers)?;
+    if let Authority::Host(arm) = authority {
+        arm.verify(registers, before)?;
+    }
     if before == IDLE {
         return Ok(None);
     }
-    if before != STATUS || physical(registers, STATE)? != 6 {
+    if before != STATUS {
+        return Err(Error::Identity);
+    }
+    let firmware = matches!(authority, Authority::Firmware);
+    if firmware && physical(registers, STATE)? != 6 {
         return Err(Error::Identity);
     }
     let first = phy(registers)?;
-    let selector = ((physical(registers, SELECTOR)? >> 16) & 255) as u8;
+    let selector = if firmware {
+        Some(((physical(registers, SELECTOR)? >> 16) & 255) as u8)
+    } else {
+        None
+    };
     let ancillary = fields(
         registers,
         Banks::new(0, 0).ok_or(Error::Input)?.front_end_ports(),
     )?;
-    let bias = i32::from_ne_bytes(physical(registers, BIAS)?.to_ne_bytes());
-    let table_gate = ((physical(registers, TABLE)? >> 8) & 255) as u8;
-    let residual = physical(registers, RESIDUAL)?;
+    let (bias, table_gate, residual) = if firmware {
+        (
+            i32::from_ne_bytes(physical(registers, BIAS)?.to_ne_bytes()),
+            ((physical(registers, TABLE)? >> 8) & 255) as u8,
+            physical(registers, RESIDUAL)?,
+        )
+    } else {
+        // Host arming requires the original table gate disabled. The
+        // host software owns its initial history and does not read the
+        // MCU's unowned, possibly stale private workspace.
+        (0, 0, 0)
+    };
     let second = phy(registers)?;
     let after = guard(registers)?;
-    if physical(registers, STATE)? != 6
-        || ((physical(registers, SELECTOR)? >> 16) & 255) as u8 != selector
-    {
-        return Err(Error::Identity);
+    match authority {
+        Authority::Firmware => {
+            if physical(registers, STATE)? != 6
+                || Some(((physical(registers, SELECTOR)? >> 16) & 255) as u8) != selector
+            {
+                return Err(Error::Identity);
+            }
+        }
+        Authority::Host(arm) => arm.verify(registers, after)?,
     }
     let phy = checked_ordinary_snapshot(before, first, second, after, previous)
         .map_err(|_| Error::Identity)?;
@@ -980,15 +1117,27 @@ fn observe<B: mmio::Io>(
 fn verify<B: mmio::Io>(
     registers: &mut Registers<B>,
     snapshot: Snapshot,
+    authority: &Authority,
 ) -> Result<(), Error<B::Error>> {
     if guard(registers)? != STATUS {
         return Err(Error::Identity);
     }
     let [low, high] = fields(registers, [0x8308_0cc0, 0x8308_0cc4])?;
-    if guard(registers)? != STATUS
-        || physical(registers, STATE)? != 6
-        || ((physical(registers, SELECTOR)? >> 16) & 255) as u8 != snapshot.observation.selector
-        || u64::from(low) | (u64::from(high & 0x7ff) << 32) != snapshot.observation.phy.coarse()
+    if guard(registers)? != STATUS {
+        return Err(Error::Identity);
+    }
+    match authority {
+        Authority::Firmware => {
+            if physical(registers, STATE)? != 6
+                || Some(((physical(registers, SELECTOR)? >> 16) & 255) as u8)
+                    != snapshot.observation.selector
+            {
+                return Err(Error::Identity);
+            }
+        }
+        Authority::Host(arm) => arm.verify(registers, STATUS)?,
+    }
+    if u64::from(low) | (u64::from(high & 0x7ff) << 32) != snapshot.observation.phy.coarse()
         || guard(registers)? != STATUS
     {
         return Err(Error::Identity);
@@ -1109,7 +1258,8 @@ impl<B: mmio::Io, D: FnMut(u32)> Engine<'_, B, D> {
         self.verify_owner()?;
         let page = self.registers.qualify_l2_page([0x830a_5bc4, 0x830a_5e88])?;
         let snapshot = self.snapshot()?;
-        let result = verify(self.registers, snapshot);
+        let authority = &self.route.routed().ok_or(Error::State)?.authority;
+        let result = verify(self.registers, snapshot, authority);
         self.route.fault(result)?;
         self.route.routed_mut().ok_or(Error::State)?.page = Some(page);
         Ok(())
@@ -1136,7 +1286,8 @@ impl<B: mmio::Io, D: FnMut(u32)> EngineIo for Engine<'_, B, D> {
 
     fn verify_owner(&mut self) -> Result<EngineOwner, Self::Error> {
         let snapshot = self.snapshot()?;
-        let result = verify(self.registers, snapshot);
+        let authority = &self.route.routed().ok_or(Error::State)?.authority;
+        let result = verify(self.registers, snapshot, authority);
         self.route.fault(result)?;
         Ok(self.owner)
     }

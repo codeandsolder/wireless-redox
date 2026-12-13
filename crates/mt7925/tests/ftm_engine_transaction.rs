@@ -1971,6 +1971,9 @@ mod physical_route {
                 L2 => Ok(bus.l2),
                 ROUTE => Ok(bus.route),
                 READY => Ok(bus.ready),
+                address if (0x21400..0x21c00).contains(&address) => {
+                    bus.device.read(0x820e_5000 + address - 0x21400)
+                }
                 address if (WINDOW..WINDOW + 0x1_0000).contains(&address) => {
                     bus.physical_accesses += 1;
                     let displacement = address - WINDOW;
@@ -2015,12 +2018,22 @@ mod physical_route {
                 }
                 READY => {
                     bus.device.idle();
-                    assert_eq!(bus.ready & 0xf000_0000, 0xf000_0000);
-                    assert_eq!(value, bus.ready | (1 << 28));
-                    bus.acks += 1;
-                    if !bus.ignore_ack {
-                        bus.ready &= !(1 << 28);
+                    if value & (1 << 28) == 0 {
+                        // Arm/restore is not an acknowledgement; the W1C
+                        // bit must remain clear and no report may be held.
+                        assert_eq!(bus.ready & (1 << 28), 0);
+                        bus.ready = value;
+                    } else {
+                        assert_eq!(bus.ready & 0xf000_0000, 0xf000_0000);
+                        assert_eq!(value, bus.ready | (1 << 28));
+                        bus.acks += 1;
+                        if !bus.ignore_ack {
+                            bus.ready &= !(1 << 28);
+                        }
                     }
+                }
+                address if (0x21400..0x21c00).contains(&address) => {
+                    bus.device.write(0x820e_5000 + address - 0x21400, value)?;
                 }
                 address if (WINDOW..WINDOW + 0x1_0000).contains(&address) => {
                     bus.physical_accesses += 1;
@@ -2108,6 +2121,43 @@ mod physical_route {
             bus.ready = ready;
             bus.device.registers.insert(STATE, 1);
             bus.device.registers.insert(STATE + 4, 255);
+        }
+
+        fn host_baseline(&self, cold: bool) -> Result<(), String> {
+            let capture = host_control(cold, false)?;
+            let mut bus = self.bus.borrow_mut();
+            bus.route = capture[0];
+            bus.ready = capture[1];
+            bus.device.registers.insert(STATE, capture[4]);
+            bus.device.registers.insert(STATE + 4, capture[5]);
+            for (address, index) in HOST_CONTROLS {
+                bus.device.registers.insert(address, capture[index]);
+            }
+            Ok(())
+        }
+
+        fn begin_host(&mut self) -> Result<(), String> {
+            check(
+                self.owner
+                    .begin_host(&mut self.registers, EPOCH, NonZeroU64::MIN, || 100),
+            )
+        }
+
+        fn matches_host_control(&self, cold: bool, armed: bool) -> Result<(), String> {
+            let capture = host_control(cold, armed)?;
+            let bus = self.bus.borrow();
+            assert_eq!(bus.route, capture[0]);
+            assert_eq!(bus.ready, capture[1]);
+            assert_eq!((bus.l1, bus.l2), (0x1234, 0x8765_4320));
+            for (address, index) in HOST_CONTROLS {
+                let mask = if index == 10 { !0x0101_0000 } else { u32::MAX };
+                assert_eq!(
+                    bus.device.register(address) & mask,
+                    capture[index] & mask,
+                    "{address:x}"
+                );
+            }
+            Ok(())
         }
 
         fn reserve(&mut self, width: u8, primary: u8) -> Result<(), String> {
@@ -2209,6 +2259,159 @@ mod physical_route {
                 || 120,
             ))
         }
+    }
+
+    const HOST_CONTROLS: [(u32, usize); 7] = [
+        (0x830a_4448, 6),
+        (0x8308_f114, 7),
+        (0x8300_7254, 8),
+        (0x8308_0018, 9),
+        (0x820e_506c, 10),
+        (0x820e_5600, 11),
+        (0x820e_53e4, 12),
+    ];
+
+    fn host_control(cold: bool, armed: bool) -> Result<[u32; 37], String> {
+        // Original sSQ7nZ / Cmwqd7 idle-control snapshots, not generated
+        // from the implementation's write table.
+        let index = usize::from(!cold) * 2 + usize::from(armed);
+        let bytes = include_bytes!("ftm/host-arm.bin")
+            .get(index * 168 + 16..index * 168 + 164)
+            .ok_or("host snapshot")?;
+        let mut words = [0; 37];
+        for (word, raw) in words.iter_mut().zip(bytes.chunks_exact(4)) {
+            *word = u32::from_le_bytes(raw.try_into().map_err(|_| "word")?);
+        }
+        Ok(words)
+    }
+
+    #[test]
+    fn host_arming_matches_independent_cold_and_warm_controls() -> Result<(), String> {
+        for cold in [true, false] {
+            let mut f = Fixture::new()?;
+            f.host_baseline(cold)?;
+            f.begin_host()?;
+            f.matches_host_control(cold, true)?;
+            assert!(f.observe(105)?.is_none());
+            assert!(f.owner.active());
+            assert_eq!(f.bus.borrow().acks, 0);
+            check(f.owner.restore(&mut f.registers, NonZeroU64::MIN))?;
+            f.matches_host_control(cold, false)?;
+            assert!(!f.owner.active());
+            assert_eq!(f.bus.borrow().acks, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn host_arming_rejects_foreign_or_unavailable_baseline_before_publication() -> Result<(), String>
+    {
+        for (address, value) in [
+            (0x0226_4f88, 1),
+            (STATE, 6),
+            (STATE + 4, 0),
+            (0x8300_7254, 0),
+            (0x830a_5e88, 0),
+            (0x0223_00a0, 0x100),
+        ] {
+            let mut f = Fixture::new()?;
+            f.host_baseline(true)?;
+            f.bus.borrow_mut().device.registers.insert(address, value);
+            assert!(f.begin_host().is_err());
+            assert!(!f.owner.active());
+            let bus = f.bus.borrow();
+            assert_eq!(
+                (bus.route, bus.route_writes, bus.acks, bus.device.writes),
+                (0xd803, 0, 0, 0)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn host_latch_uses_software_history_and_retains_physical_ownership() -> Result<(), String> {
+        let mut f = Fixture::new()?;
+        f.host_baseline(true)?;
+        f.begin_host()?;
+        // Host mode must not consume any stale firmware scratch from a
+        // preceding exchange. These values change while the latch is held.
+        {
+            let mut bus = f.bus.borrow_mut();
+            bus.device.registers.insert(0x0225_dab8, 0x123400);
+            bus.device.registers.insert(0x0225_dae4, 0xfeedbeef);
+            bus.device.registers.insert(0x0225_db14, 0x7ffff);
+        }
+        let snapshot = f.hold(110)?;
+        f.bus
+            .borrow_mut()
+            .device
+            .registers
+            .insert(0x0225_dab8, 0x567800);
+        assert_eq!(f.observe(111)?, Some(snapshot));
+        let mut transaction = f.admit(111, snapshot, [Fixture::candidate(105)?])?;
+        assert_eq!(f.bus.borrow().acks, 0);
+        assert!(f.owner.restore(&mut f.registers, NonZeroU64::MIN).is_err());
+        let mut retired = None;
+        for _ in 0..1000 {
+            if let Some(result) = f.service(&mut transaction)? {
+                retired = Some(result);
+                break;
+            }
+        }
+        let result = retired.ok_or("no physically retired report")?;
+        let (measurement, _) = result.into_parts();
+        assert_eq!(measurement.input.bias, 0);
+        assert_eq!(f.bus.borrow().acks, 1);
+        assert!(f.owner.active());
+        check(f.owner.restore(&mut f.registers, NonZeroU64::MIN))?;
+        f.matches_host_control(true, false)?;
+        Ok(())
+    }
+
+    #[test]
+    fn unpaired_host_latch_and_lost_producer_never_acknowledge() -> Result<(), String> {
+        for revoke in [false, true] {
+            let mut f = Fixture::new()?;
+            f.host_baseline(false)?;
+            f.begin_host()?;
+            let snapshot = f.hold(110)?;
+            if revoke {
+                let mut tx = f.admit(110, snapshot, [Fixture::candidate(105)?])?;
+                f.bus.borrow_mut().device.registers.insert(0x0226_4f88, 1);
+                assert!(f.service(&mut tx).is_err());
+            } else {
+                assert!(
+                    f.owner
+                        .discard(&mut f.registers, NonZeroU64::MIN, snapshot)
+                        .is_err()
+                );
+            }
+            assert!(f.owner.active() && f.owner.faulted());
+            assert_eq!(f.bus.borrow().acks, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ambiguous_host_arming_and_reverse_writes_retain_journal() -> Result<(), String> {
+        let mut f = Fixture::new()?;
+        f.host_baseline(true)?;
+        f.bus.borrow_mut().device.ignore_write = Some(2);
+        assert!(f.begin_host().is_err());
+        assert!(f.owner.active() && f.owner.faulted());
+        assert_eq!(f.bus.borrow().route, 0xd001);
+        assert_eq!(f.bus.borrow().acks, 0);
+
+        let mut f = Fixture::new()?;
+        f.host_baseline(true)?;
+        f.begin_host()?;
+        let writes = f.bus.borrow().device.writes;
+        f.bus.borrow_mut().device.ignore_write = Some(writes + 1);
+        assert!(f.owner.restore(&mut f.registers, NonZeroU64::MIN).is_err());
+        assert!(f.owner.active() && f.owner.faulted());
+        assert_eq!(f.bus.borrow().route, 0xd001);
+        assert_eq!(f.bus.borrow().acks, 0);
+        Ok(())
     }
 
     #[test]

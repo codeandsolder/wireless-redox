@@ -158,7 +158,7 @@ impl Session {
             return Err(EBUSY);
         }
         let allowed = match operation {
-            FtmRequest::Start(_) => matches!(self.phase, Phase::Reserved | Phase::Prepared),
+            FtmRequest::Start(_) => self.phase == Phase::Routed,
             FtmRequest::Continue => self.phase == Phase::Routed,
             FtmRequest::Stop => matches!(
                 self.phase,
@@ -256,7 +256,7 @@ impl Session {
 
     /// Run one bounded idle upload batch. A completed batch journal stays
     /// active in the original control plane, blocking RF and power changes.
-    /// The caller may negotiate only after the method returns true.
+    /// The caller may arm the host route only after the method returns true.
     pub(crate) fn preinitialize<P: Frontend>(&mut self, live: &mut Live<'_, P>) -> Result<bool> {
         self.validate::<P>(live, true)?;
         if self.phase != Phase::Preparing {
@@ -273,11 +273,11 @@ impl Session {
         Ok(complete)
     }
 
-    /// Transfer the cold or preinitialized reservation into the negotiated route.
-    /// The caller has independently retained producer exclusion throughout
-    /// negotiation and excludes the RX admission cutoff transition.
+    /// Arm the cold or preinitialized host route before publishing the FTM request.
+    /// The caller independently retains producer exclusion and excludes the
+    /// RX admission cutoff transition.
     pub(crate) fn activate<P: Frontend>(&mut self, live: &mut Live<'_, P>) -> Result {
-        if !matches!(self.phase, Phase::Reserved | Phase::Prepared) {
+        if !matches!(self.phase, Phase::Reserved | Phase::Prepared) || self.tx_request.is_some() {
             return Err(EBUSY);
         }
         self.activate_route::<P>(live)
@@ -287,7 +287,7 @@ impl Session {
         self.validate::<P>(live, true)?;
         let cutoff = operation::<P, _>(live, |owner, registers| {
             owner
-                .begin(registers, self.epoch, self.serial, now_ns)
+                .begin_host(registers, self.epoch, self.serial, now_ns)
                 .map_err(|_| EIO)?;
             owner.ingress_cutoff(self.serial).map_err(|_| EIO)
         })??;
