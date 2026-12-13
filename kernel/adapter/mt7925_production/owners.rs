@@ -7,11 +7,9 @@ use core::num::{NonZeroU32, NonZeroUsize};
 use kernel::{prelude::*, sync::Arc};
 use wireless_cfg80211::{
     dispatch::{self, DiscoveryNetdev, Socket, operations::InterfaceConfig, replies},
-    inventory::{
-        Activation, InterfaceId, InterfaceView, Namespace, ProfileSource, Registry, WiphyId,
-    },
+    inventory::{InterfaceId, InterfaceView, Namespace, ProfileSource, Registry, WiphyId},
     regulatory::PolicyProvider,
-    runtime::interface::{self, Resource},
+    runtime::interface::{self, Admin, Resource},
 };
 
 use super::{
@@ -30,25 +28,19 @@ struct Metadata {
     namespace: Namespace,
     name: [u8; 16],
     ifindex: Option<NonZeroU32>,
-    activation: Option<Activation>,
-    stopping: bool,
-    host_joined: bool,
+    admin: Admin,
     host_removed: bool,
-    inventory_closed: bool,
     station_closed: bool,
 }
 
 impl Metadata {
-    fn new(namespace: Namespace) -> Self {
+    fn new(id: InterfaceId, namespace: Namespace) -> Self {
         Self {
             namespace,
             name: [0; 16],
             ifindex: None,
-            activation: None,
-            stopping: false,
-            host_joined: true,
+            admin: Admin::new(id),
             host_removed: false,
-            inventory_closed: false,
             station_closed: false,
         }
     }
@@ -60,11 +52,8 @@ impl Metadata {
         data: &mut Datapath<R>,
         now: u64,
     ) -> DResult<()> {
-        if let Some(active) = self.activation {
-            if !self.stopping {
-                registry.stop(active)?;
-                self.stopping = true;
-            }
+        if self.admin.activation().is_some() {
+            self.admin.stop(registry)?;
             data.admin_down(id, false, now)?;
         }
         Ok(())
@@ -77,25 +66,17 @@ impl Metadata {
         data: &Datapath<R>,
         scan_drained: bool,
     ) -> DResult<bool> {
-        let Some(active) = self.activation else {
+        if self.admin.activation().is_none() {
             return Ok(true);
-        };
-        if !self.stopping || !self.host_joined || !scan_drained {
+        }
+        if !self.admin.can_finish() || !scan_drained {
             return Ok(false);
         }
         match data.station_idle(id) {
-            Ok(()) => {}
-            Err(dispatch::Error::BUSY) => return Ok(false),
-            Err(error) => return Err(error),
+            Ok(()) => self.admin.finish(registry, true),
+            Err(dispatch::Error::BUSY) => Ok(false),
+            Err(error) => Err(error),
         }
-        match registry.stopped_drained(active) {
-            Ok(()) => {}
-            Err(wireless_cfg80211::inventory::Error::Busy) => return Ok(false),
-            Err(error) => return Err(error.into()),
-        }
-        self.activation = None;
-        self.stopping = false;
-        Ok(true)
     }
 }
 
@@ -138,7 +119,7 @@ impl<P: Frontend, T: Transmit> Interfaces<P, T> {
         match self.table.reserve(
             id,
             creation.socket_owner(),
-            Metadata::new(namespace),
+            Metadata::new(id, namespace),
             creation,
         ) {
             Ok(work) => Ok(work),
@@ -246,24 +227,24 @@ impl<P: Frontend, T: Transmit> Interfaces<P, T> {
             return Err(dispatch::Error::NO_DEVICE);
         }
         let metadata = &mut record.metadata;
-        if metadata.activation.is_some() || !metadata.host_joined || metadata.stopping {
-            return Err(dispatch::Error::BUSY);
-        }
+        metadata.admin.check_start()?;
         data.station_idle(id)?;
-        let active = registry.start(id)?;
+        metadata.admin.start(registry)?;
         if let Err(error) = data.admin_up(id) {
-            registry.stop(active)?;
-            registry.stopped_drained(active)?;
+            metadata.admin.stop(registry)?;
+            if !metadata.admin.finish(registry, true)? {
+                return Err(dispatch::Error::BUSY);
+            }
             return Err(error);
         }
-        if let Err(error) = registry.publish_start(active) {
+        if let Err(error) = metadata.admin.publish(registry) {
             data.admin_down(id, false, now)?;
-            registry.stop(active)?;
-            registry.stopped_drained(active)?;
-            return Err(error.into());
+            metadata.admin.stop(registry)?;
+            if !metadata.admin.finish(registry, true)? {
+                return Err(dispatch::Error::BUSY);
+            }
+            return Err(error);
         }
-        metadata.activation = Some(active);
-        metadata.host_joined = false;
         Ok(())
     }
 
@@ -295,7 +276,7 @@ impl<P: Frontend, T: Transmit> Interfaces<P, T> {
         if !record.published() {
             return Ok(true);
         }
-        record.metadata.host_joined = true;
+        record.metadata.admin.joined();
         record
             .metadata
             .finish_down(id, registry, data, scan_drained)
@@ -348,11 +329,7 @@ impl<P: Frontend, T: Transmit> Interfaces<P, T> {
             let id = record.id();
             let metadata = &mut record.metadata;
             let result = (|| {
-                if !metadata.inventory_closed {
-                    registry.close_interface(id)?;
-                    metadata.inventory_closed = true;
-                    metadata.stopping = metadata.activation.is_some();
-                }
+                metadata.admin.close(registry)?;
                 if !metadata.station_closed {
                     data.admin_down(id, true, now)?;
                     metadata.station_closed = true;
@@ -414,7 +391,7 @@ impl<P: Frontend, T: Transmit> Interfaces<P, T> {
         {
             if !record.in_flight()
                 && (!record.published()
-                    || (record.metadata.inventory_closed && record.metadata.station_closed))
+                    || (record.metadata.admin.closed() && record.metadata.station_closed))
             {
                 return Ok(Some(record.id()));
             }
@@ -441,7 +418,7 @@ impl<P: Frontend, T: Transmit> Interfaces<P, T> {
         let record = self.table.get(id)?;
         if record.metadata.host_removed
             || (record.published()
-                && (!record.metadata.inventory_closed || !record.metadata.station_closed))
+                && (!record.metadata.admin.closed() || !record.metadata.station_closed))
         {
             return Err(dispatch::Error::BUSY);
         }
@@ -479,7 +456,7 @@ impl<P: Frontend, T: Transmit> Interfaces<P, T> {
         let record = self.table.get_mut(id)?;
         record.metadata.ifindex = None;
         record.metadata.host_removed = true;
-        record.metadata.host_joined = true;
+        record.metadata.admin.joined();
         record
             .metadata
             .finish_down(id, registry, data, scan_drained)
@@ -509,10 +486,10 @@ impl<P: Frontend, T: Transmit> Interfaces<P, T> {
             return Err(dispatch::Error::BUSY);
         }
         if record.published() {
-            if !record.metadata.inventory_closed
+            if !record.metadata.admin.closed()
                 || !record.metadata.station_closed
-                || !record.metadata.host_joined
-                || record.metadata.activation.is_some()
+                || !record.metadata.admin.host_joined()
+                || record.metadata.admin.activation().is_some()
                 || record.metadata.ifindex.is_some()
                 || !scan_drained
             {
@@ -585,8 +562,8 @@ impl<P: Frontend, T: Transmit> Interfaces<P, T> {
                     Resource::Live(child) => {
                         if !child.physically_retired()
                             || metadata.ifindex.is_some()
-                            || metadata.activation.is_some()
-                            || !metadata.host_joined
+                            || metadata.admin.activation().is_some()
+                            || !metadata.admin.host_joined()
                         {
                             return Err(dispatch::Error::BUSY);
                         }

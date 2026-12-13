@@ -593,10 +593,7 @@ fn rejected_terminal_handoff_preserves_exact_detached_receipt() -> Result<(), St
     );
     assert_eq!(pool.free(), 512);
     assert_eq!(
-        tx_owner::handoff(&mut output[0], |result| match result {
-            Ok(owner) => Err(owner),
-            Err(_) => Ok(()),
-        }),
+        tx_owner::handoff(&mut output[0], |result| result.map_or_else(|_| Ok(()), Err)),
         Err(cookie_pool::Error::RetirementRejected),
     );
     assert_eq!(dropped.get(), 0);

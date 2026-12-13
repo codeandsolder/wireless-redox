@@ -11,10 +11,10 @@ use kernel::{
 use wireless_cfg80211::{
     dispatch::{self, DiscoveryNetdev, Socket, operations::InterfaceConfig, owners, replies},
     inventory::{
-        Activation, InterfaceId, InterfaceRegistration, InterfaceView, LinkId, LinkNumber,
-        LinkSpec, Namespace, Registry, WiphyId, capability::Role,
+        InterfaceId, InterfaceRegistration, InterfaceView, LinkId, LinkNumber, LinkSpec, Namespace,
+        Registry, WiphyId, capability::Role,
     },
-    runtime::interface::{self, Resource},
+    runtime::interface::{self, Admin, Resource},
 };
 
 use super::{DResult, Device, Family, Host, Member, Published, data::HostTx};
@@ -40,37 +40,26 @@ pub(super) struct Creation {
 struct Metadata {
     name: [u8; 16],
     ifindex: Option<NonZeroU32>,
-    activation: Option<Activation>,
+    admin: Admin,
     link: Option<LinkId>,
-    stopping: bool,
     link_closed: bool,
-    host_joined: bool,
     host_removed: bool,
-    inventory_closed: bool,
 }
 
 impl Metadata {
-    fn new() -> Self {
+    fn new(id: InterfaceId) -> Self {
         Self {
             name: [0; 16],
             ifindex: None,
-            activation: None,
+            admin: Admin::new(id),
             link: None,
-            stopping: false,
             link_closed: false,
-            host_joined: true,
             host_removed: false,
-            inventory_closed: false,
         }
     }
 
     fn down(&mut self, registry: &mut Registry<'_, Published>) -> DResult<()> {
-        if let Some(active) = self.activation {
-            if !self.stopping {
-                registry.stop(active)?;
-                self.stopping = true;
-            }
-        }
+        self.admin.stop(registry)?;
         if let Some(link) = self.link
             && !self.link_closed
         {
@@ -82,21 +71,19 @@ impl Metadata {
 
     /// The caller has joined the original AP/VDEV, not merely the host FIFO.
     fn finish_down(&mut self, registry: &mut Registry<'_, Published>) -> DResult<()> {
-        if let Some(active) = self.activation {
-            if !self.stopping || !self.host_joined {
+        if !self.admin.can_finish() {
+            return Err(dispatch::Error::BUSY);
+        }
+        if let Some(link) = self.link {
+            if !self.link_closed {
                 return Err(dispatch::Error::BUSY);
             }
-            if let Some(link) = self.link {
-                if !self.link_closed {
-                    return Err(dispatch::Error::BUSY);
-                }
-                registry.retire_link_drained(link)?;
-                self.link = None;
-                self.link_closed = false;
-            }
-            registry.stopped_drained(active)?;
-            self.activation = None;
-            self.stopping = false;
+            registry.retire_link_drained(link)?;
+            self.link = None;
+            self.link_closed = false;
+        }
+        if !self.admin.finish(registry, true)? {
+            return Err(dispatch::Error::BUSY);
         }
         Ok(())
     }
@@ -188,7 +175,7 @@ impl Interfaces {
         let original = match self.table.reserve(
             id,
             config.socket_owner.then_some(socket),
-            Metadata::new(),
+            Metadata::new(id),
             creation,
         ) {
             Ok(original) => original,
@@ -293,11 +280,8 @@ impl Interfaces {
             return Err(dispatch::Error::NO_DEVICE);
         }
         let meta = &mut record.metadata;
-        if meta.activation.is_some() || !meta.host_joined || meta.stopping {
-            return Err(dispatch::Error::BUSY);
-        }
         let view = registry.terminal_interface(self.net.id(), id)?;
-        let active = registry.start(id)?;
+        let active = meta.admin.start(registry)?;
         let link = match registry.reserve_link(
             active,
             LinkSpec {
@@ -310,26 +294,24 @@ impl Interfaces {
         ) {
             Ok(link) => link,
             Err(error) => {
-                registry.stop(active)?;
-                registry.stopped_drained(active)?;
+                meta.down(registry)?;
+                meta.finish_down(registry)?;
                 return Err(error.into());
             }
         };
         if let Err(error) = registry.publish_link(link) {
             registry.cancel_link(link)?;
-            registry.stop(active)?;
-            registry.stopped_drained(active)?;
-            return Err(error.into());
-        }
-        // Both identities are retained even on an invariant error.
-        meta.activation = Some(active);
-        meta.link = Some(link);
-        if let Err(error) = registry.publish_start(active) {
             meta.down(registry)?;
             meta.finish_down(registry)?;
             return Err(error.into());
         }
-        meta.host_joined = false;
+        // Both identities are retained even on an invariant error.
+        meta.link = Some(link);
+        if let Err(error) = meta.admin.publish(registry) {
+            meta.down(registry)?;
+            meta.finish_down(registry)?;
+            return Err(error);
+        }
         Ok(())
     }
 
@@ -353,7 +335,7 @@ impl Interfaces {
     ) -> DResult<()> {
         let record = self.table.get_mut(id)?;
         if record.published() {
-            record.metadata.host_joined = true;
+            record.metadata.admin.joined();
             if physical_gone {
                 record.metadata.finish_down(registry)?;
             }
@@ -383,13 +365,8 @@ impl Interfaces {
             .iter_mut()
             .filter(|r| r.closing() && r.published())
         {
-            let id = record.id();
             let meta = &mut record.metadata;
-            if !meta.inventory_closed {
-                registry.close_interface(id)?;
-                meta.inventory_closed = true;
-                meta.stopping = meta.activation.is_some();
-            }
+            meta.admin.close(registry)?;
             meta.down(registry)?;
         }
         Ok(())
@@ -456,7 +433,8 @@ impl Interfaces {
             }
             Resource::Live(host) if host.is_none() => {
                 let meta = &mut self.table.get_mut(id)?.metadata;
-                meta.host_joined = true;
+                meta.admin.joined();
+                meta.ifindex = None;
                 meta.host_removed = true;
                 if physical_gone {
                     self.table.finish_cleanup(receipt, |meta, _| {
