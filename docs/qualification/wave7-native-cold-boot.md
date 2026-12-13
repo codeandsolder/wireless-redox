@@ -939,3 +939,41 @@ physical producer exclusion, DMA retirement, or baseline native radio
 discovery. The distinct `started-development-diagnostic` receipt cannot
 substitute for the original discovery/traffic chain. The persistent
 recovery hold remains until verified cold stock restoration.
+
+### Paired-suspend physical successor (2026-12-13)
+
+The retained fourth diagnostic FIT (SHA256
+`097507437b3636c5705ace81ab00cd4ba1904edd1b1727af4db301704a7919fe`)
+was rearmed from an independently verified cold-restored stock boot.
+The original staged partition matched in full before and after arm;
+only the planned boot environment changed. The new operator-witnessed
+cold diagnostic boot was `b5c6aa21-5971-4ec9-a7bb-2e2e055ce863`.
+The automatic development transfer and exact loaded-note check passed
+on the physical board for the powered-idle successor `307d43a4`
+(module SHA256
+`e9ca3ec0be6e7d6638115ff11cc93dcfed161ffde7c8bc9bd2f528fbd57cf62c`,
+3270872 bytes). Exact retained ARM64 Kbuild/modpost, 61-module closure
+and the final linked 2048-byte stack limit were admitted before exposure.
+
+Both original radios reached Runtime (3707/3758 ms). Both terminal
+suspend commands were published on the original CE routes and both
+serial-14 ACKs were observed, with the first reobserved before software
+park. DMAC gates held at 0x20, both PMAC words initially held at 0x1c00,
+and both WSIB pause writes reached 0x80. The pre-OFF verification then
+found member 1 PMAC at 0xc00 rather than 0x1c00. Member 0 PMAC/WSIB
+still held. The diagnostic returned Backend(EBUSY), retained the
+original epoch and did not proceed to OFF or aggregate-idle testing.
+This is direct evidence that the paired suspend ACK and WSIB pause do
+not establish persistent PMAC exclusion. The WSI recovery producer
+remains the #354 investigation; do not retry insertion or reassert a
+lost gate in this exposed epoch. No encrypted traffic claim follows
+from these observations.
+
+The harness correctly recorded stage success, a single insertion,
+the actual replacement note, both IRQ snapshots, a failed start and
+an independent same-boot diagnostic. Both original platform drivers
+and wiphys remained present, with all three remote processors running.
+The complete sealed trial is under the coordinator admission
+`admissions/wave7-successor-physical-20261213-0744/trial.sha256` on Asus.
+See [#404 physical report](https://github.com/codeandsolder/wireless-redox/issues/404#issuecomment-7668429979)
+and [#354 handoff](https://github.com/codeandsolder/wireless-redox/issues/354#issuecomment-7668431574).
