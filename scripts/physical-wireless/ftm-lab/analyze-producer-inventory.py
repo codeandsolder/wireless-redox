@@ -78,7 +78,7 @@ def main():
     host_result = None
     arm = p/"arm-receipt.bin"
     arm_result = None
-    if arm.exists():
+    if arm.exists() and not host.exists():
         receipt = struct.unpack("<IIii20I", arm.read_bytes())
         version, attempted, arm_rc, restore_rc, restored, recovery = receipt[:6]
         if (version, attempted, arm_rc, restore_rc, restored, recovery) != (1, 5, 0, 0, 1, 0):
@@ -145,7 +145,9 @@ def main():
         if not windows or windows[-1][1] != window[1]:
             raise ValueError("wrong host sampling window")
         log = log[windows[-1].start():]
-        status = re.search(r"ftm_active: host_samples=(\d+) capture_error=0", log)
+        status = re.search(
+            r"ftm_active: arm_idle rc=0 restore=-?\d+ samples=(\d+) capture_error=-?\d+ recovery=[01]"
+            if arm.exists() else r"ftm_active: host_samples=(\d+) capture_error=0", log)
         if "ftm_active: send_ns=" in log or (p/"response.bin").stat().st_size != 0:
             raise ValueError("unexpected diagnostic command in host-only control")
         send, reply, received, netlink_ack, cookie, tx_status, status_cookie, ack, error = map(int, match.groups())
@@ -206,6 +208,68 @@ def main():
         result.pop("command_duration_ns")
     if host_result is not None:
         result["host_action"] = host_result
+    if arm.exists() and host_result is not None:
+        receipt = struct.unpack("<IIii20I", arm.read_bytes())
+        version, attempted, arm_rc, restore_rc, restored, recovery = receipt[:6]
+        if (version, attempted, arm_rc) != (1, 5, 0) or (restored, recovery) not in ((1, 0), (0, 1)):
+            raise ValueError(f"unqualified arming journal: {receipt[:6]}")
+        if receipt[6:8] != receipt[8:10] or receipt[14:19] != (0xd001, 0x08000004, 0x201, 0x08000084, 0xe0d34d34):
+            raise ValueError("unverified arm writes or remap")
+        if restored and (restore_rc or receipt[10:12] != receipt[12:14] or
+                         receipt[19:24] != (0xd803, 0x08000000, 0x200, 0x08000004, 0x40d34d34)):
+            raise ValueError("unverified reverse writes")
+        observed = list(RECORD.iter_unpack(raw))
+        before = observed[0][2:]
+        if (before[0], before[1], before[4], before[5], before[7], before[9]) != (0xd803, 0x40d34d34, 1, 255, 0x08000000, 0x200):
+            raise ValueError("wrong pre-arm control")
+        for sample in observed[1:]:
+            v = sample[2:]
+            if v[0] != 0xd001 or v[35] != 0xd001 or v[1] not in (0xe0d34d34, 0xf0d34d34) or v[36] not in (0xe0d34d34, 0xf0d34d34):
+                raise ValueError("unexpected route or RMAC state")
+            if v[7] != 0x08000084 or v[9] != 0x201:
+                raise ValueError("unexpected arming mode")
+            if any(v[i] for i in (2, 3, 17, 31, 33, 34)) or any(v[i] & 0xff0000 for i in (18, 27, 32)) or v[24] & 0xff:
+                raise ValueError("alternate producer activity")
+        held_samples = [v for v in observed[1:] if v[3] >> 28 == 15 or v[-1] >> 28 == 15]
+        first_held = (p/"first-held.bin").read_bytes()
+        arm_host = {
+            "receipt_sha256": hashlib.sha256(arm.read_bytes()).hexdigest(),
+            "observed_held_samples": len(held_samples),
+            "restored": bool(restored),
+            "recovery_required": bool(recovery),
+            "first_held": None,
+        }
+        if first_held:
+            start, end, route1, rmac1, route2, rmac2, *words = struct.unpack("<QQ52I", first_held)
+            first, second = words[:24], words[24:]
+            if not (send <= start <= end <= observed[-1][1]) or (route1, rmac1, route2, rmac2) != (0xd001, 0xf0d34d34, 0xd001, 0xf0d34d34):
+                raise ValueError("incoherent held snapshot bracket")
+            if first[:8] != second[:8] or first[16:18] != second[16:18]:
+                raise ValueError("held PHY or firmware identity changed")
+            if any(first[i] or second[i] for i in (18, 19, 20)) or any((first[i] | second[i]) & 0xff0000 for i in (21, 23)) or (first[22] | second[22]) & 0xff:
+                raise ValueError("alternate producer during held capture")
+            if restored or not recovery or not held_samples:
+                raise ValueError("unretired held latch must retain recovery")
+            arm_host["first_held"] = {
+                "sha256": hashlib.sha256(first_held).hexdigest(),
+                "start_ns": start, "end_ns": end,
+                "phy_words": [hex(x) for x in first[:8]],
+                "firmware_state_peer": first[16:18],
+                "firmware_scratch_selector": hex(first[10]),
+                "firmware_scratch_bias": hex(first[11]),
+                "firmware_scratch_table": hex(first[12]),
+                "firmware_scratch_residual": hex(first[13]),
+                "full_words_first": [hex(x) for x in first],
+                "full_words_second": [hex(x) for x in second],
+            }
+        elif held_samples:
+            raise ValueError("held indication without complete captured report")
+        if restored:
+            after = list(RECORD.iter_unpack((p/"arm-after.bin").read_bytes()))
+            if len(after) != 1 or observed[-1][1] > after[0][0]:
+                raise ValueError("missing final snapshot")
+            arm_host["restored_snapshot_equal"] = after[0][2:] == before
+        result["arm_host"] = arm_host
     if (p/"host-rxd.bin").exists():
         if args.rxd_reader is None:
             raise ValueError("raw RXD capture requires the original qualified decoder")
@@ -234,6 +298,34 @@ def main():
             "ftm_responses": len(matching),
             "dialogs": [list(frame[26:28]) for frame in matching],
         }
+        if "arm_host" in result:
+            reports = [(stamp, raw) for stamp, raw, frame in active
+                       if frame is None and raw[12:14] + raw[16:20] == peer]
+            candidates = [(stamp, raw, frame) for stamp, raw, frame in active
+                          if frame is not None and frame[4:10] == local
+                          and frame[10:16] == peer and frame[16:22] == peer]
+            pairs = []
+            for stamp, raw in reports:
+                if raw[4] == 0:
+                    continue
+                vector = raw[4] % 255 + 1
+                eligible = [(ts, r, f) for ts, r, f in candidates if r[12] == vector]
+                if len(eligible) == 1:
+                    ts, r, f = eligible[0]
+                    pairs.append({
+                        "report_ns": stamp, "frame_ns": ts,
+                        "selector": raw[4], "rx_vector": vector,
+                        "dialog": f[26], "followup": f[27],
+                        "sequence_control": int.from_bytes(f[22:24], "little"),
+                        "raw_report": raw.hex(), "raw_frame": r.hex(),
+                    })
+            result["arm_host"]["peer_reports"] = len(reports)
+            result["arm_host"]["candidate_pairs"] = pairs
+            result["arm_host"]["unique_pair_with_held_observation"] = (
+                len(reports) == len(pairs) == 1
+                and result["arm_host"]["first_held"] is not None
+            )
+            # No software receipt or calibrated measurement is produced here.
     return result
 
 if __name__ == "__main__":

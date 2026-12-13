@@ -391,16 +391,88 @@ static int run_arm(void __iomem *bar, bool restore)
     return stop_machine(arm_capture, &t, NULL);
 }
 
+/*
+ * The first held PHY snapshot in an armed ordinary host request.
+ * This is an observation, not a retirement receipt. In particular
+ * firmware scratch fields may remain stale when its FSM is idle.
+ */
+static const u32 held_ports[] = {
+    0x83080cb0, 0x83080cb4, 0x83080cb8, 0x83080cbc,
+    0x83080cc0, 0x83080cc4, 0x83080cc8, 0x83081000,
+    0x83080c40, 0x83080ce8, 0x0225dab8, 0x0225dae4,
+    0x022300a0, 0x0225db14, 0x830a5e64, 0x830a5e88,
+    STATE, STATE+4, 0x02264f88, 0x02264f8c,
+    0x0225d93c, 0x0225d95c, 0x02239d60, 0x02239d6c,
+};
+struct held_record {
+    __le64 start_ns, end_ns;
+    __le32 route_before, ready_before, route_after, ready_after;
+    __le32 first[ARRAY_SIZE(held_ports)], second[ARRAY_SIZE(held_ports)];
+};
+static struct held_record first_held;
+static struct debugfs_blob_wrapper held_blob = {
+    .data = &first_held,
+};
+static int capture_held(void *opaque)
+{
+    void __iomem *bar = opaque;
+    u32 l1 = readl(bar + L1), l2 = readl(bar + L2);
+    unsigned int i;
+    int rc = -EIO;
+
+    if (l1 == U32_MAX || l2 == U32_MAX)
+        return rc;
+    first_held.start_ns = cpu_to_le64(ktime_get_ns());
+    first_held.route_before = cpu_to_le32(readl(bar + DMA0));
+    first_held.ready_before = cpu_to_le32(readl(bar + RMAC0));
+    if (le32_to_cpu(first_held.route_before) != 0xd001 ||
+        (le32_to_cpu(first_held.ready_before) >> 28) != 15)
+        return -EAGAIN;
+    writel((l1 & 0x0000ffff) | L2_BASE, bar + L1);
+    if (readl(bar + L1) != ((l1 & 0x0000ffff) | L2_BASE))
+        goto out;
+    for (i = 0; i < ARRAY_SIZE(held_ports); ++i) {
+        u32 value = arm_read(bar, held_ports[i], false);
+        if (value == U32_MAX)
+            goto out;
+        first_held.first[i] = cpu_to_le32(value);
+    }
+    for (i = 0; i < ARRAY_SIZE(held_ports); ++i) {
+        u32 value = arm_read(bar, held_ports[i], false);
+        if (value == U32_MAX)
+            goto out;
+        first_held.second[i] = cpu_to_le32(value);
+    }
+    rc = 0;
+out:
+    writel(l2, bar + L2);
+    writel(l1, bar + L1);
+    first_held.route_after = cpu_to_le32(readl(bar + DMA0));
+    first_held.ready_after = cpu_to_le32(readl(bar + RMAC0));
+    first_held.end_ns = cpu_to_le64(ktime_get_ns());
+    if (readl(bar + L1) != l1 || readl(bar + L2) != l2)
+        rc = -EIO;
+    /* Preserve even an incoherent observation for recovery analysis. */
+    held_blob.size = sizeof(first_held);
+    return rc;
+}
+
 static int sampler(void *opaque)
 {
     void __iomem *bar = opaque;
     unsigned int n;
-    for (n = 1; n < (arm_idle ? 64 : MAX_SAMPLES) && !kthread_should_stop(); ++n) {
+    for (n = 1; n < (arm_idle && !host_action ? 64 : MAX_SAMPLES) && !kthread_should_stop(); ++n) {
         struct fast_transfer t = { .bar = bar, .out = &samples[n] };
         sample_error = stop_machine(fast_capture, &t, NULL);
         if (sample_error)
             break;
         WRITE_ONCE(sample_count, n+1);
+        if (arm_idle && host_action && !held_blob.size &&
+            (le32_to_cpu(samples[n].words[1]) & BIT(28))) {
+            sample_error = stop_machine(capture_held, bar, NULL);
+            if (sample_error)
+                break;
+        }
         usleep_range(200, 400);
     }
     complete(&sample_done);
@@ -421,7 +493,7 @@ static int run_exchange(struct mt76_dev *mdev, void __iomem *bar)
     int rc, length;
     char command[80];
     static_assert(sizeof(struct chip_request) == 336);
-    if ((host_action && arm_idle) || !frame_count || frame_count > 31 || !min_delta || min_delta > 255)
+    if (!frame_count || frame_count > 31 || !min_delta || min_delta > 255)
         return -EINVAL;
     length = scnprintf(command, sizeof(command),
                        "ftm 0 08:5b:d6:35:2e:2e 2 1 9 1 %u %u", frame_count, min_delta);
@@ -456,9 +528,16 @@ static int run_exchange(struct mt76_dev *mdev, void __iomem *bar)
                 sample_error = PTR_ERR(task);
             } else {
                 unsigned int n;
-                bool completed = wait_for_completion_timeout(&sample_done,
-                                                msecs_to_jiffies(1000));
+                bool completed;
+                if (host_action) {
+                    mutex_unlock(&mdev->mutex);
+                    pr_info("ftm_active: host_window_ns=%llu\n", ktime_get_ns());
+                }
+                completed = wait_for_completion_timeout(&sample_done,
+                                     msecs_to_jiffies(host_action ? 3000 : 1000));
                 kthread_stop(task);
+                if (host_action)
+                    mutex_lock(&mdev->mutex);
                 if (sample_error)
                     arm_record.recovery_required = cpu_to_le32(1);
                 else if (!completed)
@@ -602,6 +681,8 @@ unlock:
     if (arm_idle) {
         debugfs_create_blob("arm-receipt", 0400, root, &arm_blob);
         debugfs_create_blob("arm-after", 0400, root, &arm_after_blob);
+        if (host_action)
+            debugfs_create_blob("first-held", 0400, root, &held_blob);
     }
     return 0;
 }

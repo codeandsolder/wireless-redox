@@ -3,7 +3,12 @@ set -euo pipefail
 dir=${1:?}
 [[ $dir =~ ^/home/jan/analysis/mt7925-ftm-active-[A-Za-z0-9]+$ ]]
 previous=$(sudo -n dmesg | rg 'ftm_active: host_window_ns=' | tail -1 || true)
-sudo -n insmod "$dir/ftm_active_fast.ko" host_action=1 &
+case "${2:-host}" in
+    host) arm=0 ;;
+    arm-host) arm=1 ;;
+    *) exit 2 ;;
+esac
+sudo -n insmod "$dir/ftm_active_fast.ko" host_action=1 arm_idle="$arm" &
 loader=$!
 ready=0
 for _ in {1..100}; do

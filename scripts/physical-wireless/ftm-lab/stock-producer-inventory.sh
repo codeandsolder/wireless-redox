@@ -10,7 +10,9 @@ host_action=0; arm_idle=0
 if [[ "$frames" == arm-idle ]]; then
     arm_idle=1; frames=1; mode=arm-idle
     [[ $# == 3 ]]
-elif [[ "$frames" == host ]]; then
+elif [[ "$frames" == host || "$frames" == arm-host ]]; then
+    mode=$frames
+    if [[ "$frames" == arm-host ]]; then arm_idle=1; fi
     host_action=1; frames=8; delta=100
     [[ $# == 5 && -r "$4" && -r "$5" ]]
 else
@@ -137,7 +139,12 @@ wyse "readelf -n $remote/host-ftm-request" >"$out/host-helper-isa.txt"
 rg -q "x86 ISA needed: x86-64-baseline$" "$out/host-helper-isa.txt"
 wyse "sha256sum $remote/host-ftm-request" | cut -d' ' -f1 >"$out/host-helper-sha256.txt"
 runuser -u jan -- ssh -o BatchMode=yes acer "ssh wyse-eth 'cat > $remote/run-host-action.sh'" <"$script_dir/run-host-action.sh"
-wyse "bash $remote/run-host-action.sh $remote" | tee "$out/host-action.txt"
+wyse "bash $remote/run-host-action.sh $remote $mode" | tee "$out/host-action.txt"
+if [[ $arm_idle == 1 ]]; then
+    wyse 'sudo -n cat /sys/kernel/debug/ftm_active_fast/arm-receipt' >"$out/arm-receipt.bin"
+    wyse 'sudo -n cat /sys/kernel/debug/ftm_active_fast/arm-after' >"$out/arm-after.bin"
+    wyse 'sudo -n cat /sys/kernel/debug/ftm_active_fast/first-held' >"$out/first-held.bin"
+fi
 elif [[ $arm_idle == 1 ]]; then
     wyse "sudo -n insmod $remote/ftm_active_fast.ko arm_idle=1"
     wyse 'sudo -n cat /sys/kernel/debug/ftm_active_fast/arm-receipt' >"$out/arm-receipt.bin"
