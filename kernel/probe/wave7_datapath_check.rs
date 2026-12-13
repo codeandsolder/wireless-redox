@@ -298,7 +298,6 @@ static WAVE_CONTROL_ENQUEUE: fn(
 // monomorphized WorkItem trampoline and final producer join.
 struct ProbeSignals;
 impl wave::core_sink::Signals for ProbeSignals {
-    fn wake(&self) {}
     fn fault(&self, _: wave::Failure) {}
     fn lost(&self, _: wireless_cfg80211::dispatch::Error) {}
 }
@@ -333,14 +332,21 @@ static WAVE_BIND: fn(
     wireless_cfg80211::inventory::WiphyId,
     super::genl::Publisher,
 ) -> wireless_cfg80211::dispatch::Result<()> = |sink, core, id, publisher| {
-    sink.bind(core, id, publisher, |frontend| {
-        Ok(wave::core_sink::Projection {
-            boot: frontend.boot,
-            radio: &mut frontend.radio,
-            statuses: &mut frontend.statuses,
-            accounting: &frontend.accounting,
-        })
-    })
+    sink.bind(
+        core,
+        id,
+        publisher,
+        |frontend| {
+            Ok(wave::core_sink::Projection {
+                boot: frontend.boot,
+                radio: &mut frontend.radio,
+                statuses: &mut frontend.statuses,
+                accounting: &frontend.accounting,
+            })
+        },
+        |_| {},
+        |frontend| frontend.radio.drained() && frontend.statuses.empty(),
+    )
 };
 #[used]
 static WAVE_DETACH: fn(&TerminalSink) -> wireless_cfg80211::dispatch::Result<()> =

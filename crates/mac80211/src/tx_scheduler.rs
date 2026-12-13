@@ -229,17 +229,22 @@ where
     /// Both leave the original slot unchanged.
     pub fn take_empty(slot: &mut Option<Self>) -> Result<(O, Q, S), Error> {
         let scheduler = slot.as_ref().ok_or(Error::Stale)?;
-        if scheduler.owners.iter().any(|slot| slot.id.is_some())
-            || scheduler.queues.iter().any(|slot| slot.id.is_some())
-            || scheduler
-                .packets
-                .iter()
-                .any(|slot| !matches!(slot.state, PacketState::Free))
-        {
+        if !scheduler.drained() {
             return Err(Error::Busy);
         }
         let scheduler = slot.take().ok_or(Error::Stale)?;
         Ok((scheduler.owners, scheduler.queues, scheduler.packets))
+    }
+
+    /// Every queue, peer and original packet receipt has retired.
+    #[must_use = "do not release live scheduler storage"]
+    pub fn drained(&self) -> bool {
+        self.owners.iter().all(|slot| slot.id.is_none())
+            && self.queues.iter().all(|slot| slot.id.is_none())
+            && self
+                .packets
+                .iter()
+                .all(|slot| matches!(slot.state, PacketState::Free))
     }
 
     fn identity(&mut self, index: usize) -> Result<Identity, Error> {

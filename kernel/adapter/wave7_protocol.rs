@@ -4,7 +4,6 @@
 //! no data publication authority until an actual interface owner exists.
 
 use core::{
-    convert::Infallible,
     num::NonZeroU64,
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -18,9 +17,38 @@ use wireless_ath12k::{
 };
 
 use super::{
-    ath12k_production::FaultSignal, completions, datapath, htc, napi, packets::RxPacket,
-    streaming::CpuPacket, tx_skb, wave7_services::BootRadio,
+    ath12k_production::FaultSignal,
+    completions, datapath, genl, htc, napi,
+    packets::RxPacket,
+    production_core::Core,
+    regdb::Global,
+    streaming::CpuPacket,
+    tx_skb,
+    wave7_datapath::{self as data, core_sink, terminal},
+    wave7_module::Published,
+    wave7_native::Device,
+    wave7_services::BootRadio,
 };
+
+struct Signals {
+    boot: BootIdentity,
+    fault: Arc<dyn FaultSignal>,
+}
+
+impl core_sink::Signals for Signals {
+    fn fault(&self, reason: data::Failure) {
+        pr_err!("Wave7 shared TX fault: {:?} {:?}\n", self.boot, reason);
+        self.fault.failed(self.boot);
+    }
+
+    fn lost(&self, reason: wireless_cfg80211::dispatch::Error) {
+        pr_warn!("Wave7 TX notification lost: {:?} {:?}\n", self.boot, reason);
+    }
+}
+
+type Sink = Arc<core_sink::CoreSink<Published, Device, Global, Signals>>;
+type Inbox = terminal::Deferred<data::DataCharge, Sink>;
+type Packet = tx_skb::Owner<data::DataCharge>;
 
 /// One original boot's shared admission and final logical retirement.
 /// No boot-local reference is retained by a successor's persistent owner.
@@ -28,18 +56,47 @@ pub(crate) struct Member {
     physical: BootRadio,
     fault: Arc<dyn FaultSignal>,
     retired: AtomicBool,
+    sink: Sink,
+    terminal: Arc<Inbox>,
 }
 
 impl Member {
     pub(crate) fn new(physical: BootRadio, fault: Arc<dyn FaultSignal>) -> Result<Arc<Self>> {
+        let boot = physical.boot();
+        let sink = core_sink::CoreSink::allocate(
+            boot,
+            Signals {
+                boot,
+                fault: fault.clone(),
+            },
+        )?;
+        let terminal = Inbox::allocate(boot, sink.clone())?;
         Ok(Arc::new(
             Self {
                 physical,
                 fault,
                 retired: AtomicBool::new(false),
+                sink,
+                terminal,
             },
             GFP_KERNEL,
         )?)
+    }
+
+    pub(super) fn bind(
+        &self,
+        core: Core<Published, Device, Global>,
+        id: wireless_cfg80211::inventory::WiphyId,
+        publisher: genl::Publisher,
+    ) -> wireless_cfg80211::dispatch::Result<()> {
+        self.sink.bind(
+            core,
+            id,
+            publisher,
+            Device::tx_owners,
+            Device::credit,
+            Device::data_drained,
+        )
     }
 
     pub(crate) const fn boot(&self) -> BootIdentity {
@@ -68,7 +125,16 @@ impl Member {
         if self.open() || !proof.contains(self.boot()) {
             return Err(EINVAL);
         }
+        if self.retired() {
+            return Ok(());
+        }
         self.physical.returned()?;
+        // Device DMA owners have already transferred their exact terminal
+        // receipts. Only here, outside HIF and Core, join the last worker.
+        Inbox::seal_join(&self.terminal)?;
+        self.sink
+            .detach()
+            .map_err(|error| Error::from_errno(error.linux()))?;
         self.retired.store(true, Ordering::Release);
         Ok(())
     }
@@ -82,20 +148,14 @@ impl Member {
     }
 }
 
-/// Actual original callback route. The initial discovery frontend does
-/// not have any interface or packet producer, represented by uninhabited
-/// TX metadata rather than a pretend successful terminal consumer.
+/// Original callback route. TX metadata is the actual shared publication
+/// receipt. Discovery advertises no interface until its control producer
+/// is installed; an unexpected owner is never treated as successful.
 #[derive(Clone)]
 pub(crate) struct Protocol(pub(crate) Arc<Member>);
 
-impl Protocol {
-    fn impossible(owner: tx_skb::Owner<Infallible>) -> ! {
-        match tx_skb::charge(&owner).context {}
-    }
-}
-
 impl htc::Protocol for Protocol {
-    type Metadata = Infallible;
+    type Metadata = data::DataCharge;
     type Sink = Self;
 
     fn datapath_sink(&self, boot: BootIdentity) -> Result<Self> {
@@ -190,18 +250,23 @@ impl htc::Protocol for Protocol {
     }
 }
 
-impl datapath::Sink<tx_skb::Owner<Infallible>> for Protocol {
-    fn tx_eligible(&self, _: &tx_skb::Owner<Infallible>) -> bool {
-        false
+impl datapath::Sink<Packet> for Protocol {
+    fn tx_eligible(&self, owner: &Packet) -> bool {
+        !self.0.retired() && tx_skb::charge(owner).context.boot() == self.0.boot()
     }
 
     fn tx_retired(
         &self,
-        result: completions::TxResult<tx_skb::Owner<Infallible>>,
-    ) -> core::result::Result<(), wireless_ath12k::tx_owner::Retirement<tx_skb::Owner<Infallible>>>
-    {
+        result: completions::TxResult<Packet>,
+    ) -> core::result::Result<(), wireless_ath12k::tx_owner::Retirement<Packet>> {
         match result {
-            Ok(retired) => Self::impossible(retired.owner),
+            Ok(retired) if self.tx_eligible(&retired.owner) => {
+                Inbox::terminal(&self.0.terminal, retired)
+            }
+            Ok(retired) => {
+                self.0.halt();
+                Err(retired)
+            }
             Err(reason) => {
                 pr_err!("Wave7 unowned TX completion: {:?}\n", reason);
                 self.0.halt();
@@ -217,12 +282,12 @@ impl datapath::Sink<tx_skb::Owner<Infallible>> for Protocol {
         self.0.halt();
     }
 
-    fn tx_aborted(
-        &self,
-        owner: tx_skb::Owner<Infallible>,
-        _: &Quiesced,
-    ) -> core::result::Result<(), tx_skb::Owner<Infallible>> {
-        Self::impossible(owner)
+    fn tx_aborted(&self, owner: Packet, proof: &Quiesced) -> core::result::Result<(), Packet> {
+        if !self.tx_eligible(&owner) || !proof.contains(self.0.boot()) {
+            self.0.halt();
+            return Err(owner);
+        }
+        Inbox::fenced(&self.0.terminal, owner, proof)
     }
 
     // No endpoint or activation exists. The original RX poll owns and

@@ -44,6 +44,9 @@ use super::{
     wave7_services::{PhysicalRadios, Services},
 };
 
+#[path = "wave7_native/data.rs"]
+mod data;
+
 type DResult<T> = dispatch::Result<T>;
 type Work = CountryWork<Loader>;
 type Completion = CountryCompletion<Snapshot>;
@@ -62,7 +65,33 @@ pub(crate) struct Device {
     profile: Published,
     member: Arc<Member>,
     id: Option<WiphyId>,
+    data: Option<KBox<data::Data>>,
     closed: bool,
+}
+
+impl Device {
+    pub(super) fn tx_owners(
+        &mut self,
+    ) -> DResult<super::wave7_datapath::core_sink::Projection<'_>> {
+        Ok(self
+            .data
+            .as_deref_mut()
+            .ok_or(dispatch::Error::STALE)?
+            .project())
+    }
+
+    pub(super) fn data_drained(&self) -> bool {
+        self.closed && self.data.as_ref().is_none_or(|data| data.drained())
+    }
+
+    pub(super) fn credit(&mut self) {
+        if !self.closed
+            && self.member.open()
+            && let Some(data) = self.data.as_ref()
+        {
+            data.credit();
+        }
+    }
 }
 
 impl dispatch::Policy for Device {
@@ -156,7 +185,7 @@ impl Frontend<Published, RequestBuffer> for Device {
         self.closed = true;
     }
     fn drained(&self) -> bool {
-        self.closed && self.member.retired()
+        self.member.retired() && self.data_drained()
     }
 }
 
@@ -230,26 +259,45 @@ impl RuntimeUpper for Upper {
             profile: profile.clone(),
             member: self.member.clone(),
             id: None,
+            data: None,
             closed: false,
         })
     }
 
     fn bind(
         &mut self,
-        _: &Family<Device>,
+        family: &Family<Device>,
         registration: &RadioRegistration<Device, Global>,
         hif: &hif_start::Owner<Protocol>,
     ) -> DResult<()> {
         if hif.boot() != self.member.boot() || !self.member.open() {
             return Err(dispatch::Error::STALE);
         }
+        // Allocate before entering Core, using the actual acknowledged INIT.
+        let ready = hif
+            .with_runtime(|runtime| {
+                runtime
+                    .controller
+                    .radio_ready()
+                    .map_err(|_| EIO)?
+                    .ok_or(ENODEV)
+            })
+            .map_err(|error| dispatch::Error::platform(error.to_errno()))?;
+        if ready.radio().boot != self.member.boot() {
+            return Err(dispatch::Error::STALE);
+        }
+        let data = data::Data::allocate(registration.id(), &ready)
+            .map_err(|error| dispatch::Error::platform(error.to_errno()))?;
         registration.preparing(|device| {
             if !Arc::ptr_eq(&device.member, &self.member) || device.id.is_some() {
                 return Err(dispatch::Error::STALE);
             }
             device.id = Some(registration.id());
+            device.data = Some(data);
             Ok(())
-        })?
+        })??;
+        self.member
+            .bind(family.core.clone(), registration.id(), family.publisher)
     }
 
     fn runtime(
@@ -258,7 +306,10 @@ impl RuntimeUpper for Upper {
         boot: &wireless_ath12k::firmware_boot::Boot<super::wlfw_files::File>,
         _: WiphyId,
     ) -> Result<bool> {
-        if hif.boot() != self.member.boot() || boot.identity().boot != self.member.boot() || !self.member.open() {
+        if hif.boot() != self.member.boot()
+            || boot.identity().boot != self.member.boot()
+            || !self.member.open()
+        {
             return Err(ENODEV);
         }
         // The HIF startup owner has already captured all discovery state.
