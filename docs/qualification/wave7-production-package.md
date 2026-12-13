@@ -71,12 +71,21 @@ uclient TLS provider and procd service preload are checked in their
 real consumer scope using musl list/preload mode without service startup.
 The report distinguishes initialized ucode modules from loader-only
 checks and explicitly lists shared objects with no exercised consumer.
+The required ucode extension names come from the resolved concrete
+package selection, not a hardcoded list of installed files. nl80211,
+rtnl and ubus must be selected; every selected optional extension must
+also be present and initialize. The standalone production userspace
+preflight installs the exact versions of iw, wifi-scripts, ucode and
+all selected ucode extensions along with wpad/hostapd-common and their
+signed dependency closure. It uses the same runtime verifier as the
+complete emitted image. The actual 27-APK production userspace solve
+passes eight dynamic executables and all seven selected extensions.
 The retained fourth image passes all 56 executable and ten extension
 checks; only unused `libss.so.2.0` has no exercised consumer. The actual
-ARM64 userspace regression rejects missing extensions, missing plugin
-entry points and unresolved extension-only DT_NEEDED while ordinary
-ucode executable resolution remains valid. No hardware activity is
-needed for these checks.
+ARM64 userspace regression rejects missing mandatory and selected optional
+extensions, missing plugin entry points and unresolved extension-only
+DT_NEEDED while ordinary ucode executable resolution remains valid.
+No hardware activity is needed for these checks.
 
 ## Retained kernel module development
 

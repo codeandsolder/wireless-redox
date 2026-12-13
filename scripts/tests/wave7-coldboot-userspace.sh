@@ -189,7 +189,11 @@ import sys
 implementation, image, scratch = map(Path, sys.argv[1:])
 audit = runpy.run_path(str(implementation))
 root = image.resolve(strict=True)
-plugins, failures = audit["runtime_plugins"](root)
+packages = [line.removeprefix("P:") for line in
+            (root / "lib/apk/db/installed").read_text().splitlines()
+            if line.startswith("P:")]
+required = audit["required_ucode_modules"](packages)
+plugins, failures = audit["runtime_plugins"](root, required)
 assert not failures, failures
 for name in ("nl80211", "rtnl", "ubus"):
     record = next(p for p in plugins if p["file"] == f"usr/lib/ucode/{name}.so")
@@ -207,12 +211,12 @@ def reject(reason):
     # executable-only verifier cannot detect these extension failures.
     _, ordinary_failures = audit["loader_closure"](candidate, Path("usr/bin/ucode"))
     assert not ordinary_failures, ordinary_failures
-    _, errors = audit["runtime_plugins"](candidate)
+    _, errors = audit["runtime_plugins"](candidate, required)
     assert any(e.get("file") == str(relative) and reason(e) for e in errors), errors
 
 
 module.unlink()
-reject(lambda e: e.get("reason") == "required wireless ucode extension absent")
+reject(lambda e: e.get("reason") == "selected ucode extension absent")
 # A real AArch64 DSO may link successfully but is not a ucode extension.
 shutil.copyfile(candidate / "lib/libustream-ssl.so", module)
 record, errors = audit["loader_closure"](candidate, Path("usr/bin/ucode"), relative)
@@ -229,7 +233,18 @@ assert original.count(old) == 1
 module.write_bytes(original.replace(old, new))
 reject(lambda e: e.get("status", 0) != 0)
 module.write_bytes(original)
-_, errors = audit["runtime_plugins"](candidate)
+# A selected optional extension is also required, even when nl80211,
+# rtnl, ubus and every ordinary executable still work.
+optional = "digest"
+assert optional in required
+optional_module = candidate / "usr/lib/ucode" / f"{optional}.so"
+optional_bytes = optional_module.read_bytes()
+optional_module.unlink()
+_, errors = audit["runtime_plugins"](candidate, required)
+assert any(e.get("file") == "usr/lib/ucode/digest.so" and
+           e.get("reason") == "selected ucode extension absent" for e in errors), errors
+optional_module.write_bytes(optional_bytes)
+_, errors = audit["runtime_plugins"](candidate, required)
 assert not errors, errors
 print("WAVE7_ACTUAL_RUNTIME_EXTENSION_CONTRACT_PASS")
 PY

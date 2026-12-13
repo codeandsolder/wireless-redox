@@ -258,7 +258,7 @@ wave7_preflight() (
             sh "$scripts/wave7-production-package.sh" "$apk" "$image_root" "$work/repo" "$work/keys" "$work" \
             "$(cat "$kernel/include/config/kernel.release")" "$(cat "$kernel/.vermagic")"
         uv run --offline --no-project python -B "$scripts/wave7-userspace-closure.py" \
-            "$image_root" "$work/userspace-elf-closure.json"
+            "$image_root" "$evidence/package/selected-packages" "$work/userspace-elf-closure.json"
         cmp -s "$wireless_apk" "$work/repo/${wireless_apk##*/}"
         cmp -s "$binary" "$image_root/usr/sbin/wpad"
         for applet in hostapd wpa_supplicant; do
@@ -279,10 +279,25 @@ wave7_preflight() (
     # Require the selected concrete package/version, not a virtual provider.
     set -- "$wpad" "$common"
     if [ "$phase" = userspace ] || [ "$phase" = production ]; then
-        iw_version=$(bash -c 'source "$1"; inventory_field iw Version "$2"' \
-            sh "$scripts/wave7-production-package.sh" "$tree/tmp/.packageinfo")
-        test -n "$iw_version"
-        set -- "$@" "iw=$iw_version"
+        # Select the actual wireless userspace stack and every configured
+        # ucode runtime extension at its resolved version. Dependencies alone
+        # can omit optional extensions or select stale repository versions.
+        runtime_packages=$(bash -c 'source "$1"; selected_package_names "$2" "$3"' \
+            sh "$scripts/wave7-production-package.sh" "$config" "$tree/tmp/.packageinfo")
+        runtime_packages=$(printf '%s\n' "$runtime_packages" | rg '^(iw|wifi-scripts|ucode|ucode-mod-[a-zA-Z0-9_-]+)$')
+        for required in iw wifi-scripts ucode ucode-mod-nl80211 ucode-mod-rtnl ucode-mod-ubus; do
+            printf '%s\n' "$runtime_packages" | rg -Fxq "$required"
+        done
+        printf '%s\n' "$runtime_packages" > "$work/runtime-package-names"
+        : > "$work/runtime-packages"
+        for package in $runtime_packages; do
+            expected=$(bash -c 'source "$1"; inventory_field "$2" Version "$3"' \
+                sh "$scripts/wave7-production-package.sh" "$package" "$tree/tmp/.packageinfo")
+            test -n "$expected"
+            printf '%s=%s\n' "$package" "$expected" >> "$work/runtime-packages"
+            set -- "$@" "$package=$expected"
+        done
+        iw_version=$(sed -n 's/^iw=//p' "$work/runtime-packages")
     fi
     "$apk" --allow-untrusted --network=no --root "$work/root" --arch "$arch" \
         --repositories-file /dev/null --repository "file://$work/repo/packages.adb" \
@@ -297,8 +312,12 @@ wave7_preflight() (
             test -f "$work/repo/$installed.apk"
             "$apk" --keys-dir "$work/keys" --network=no --logfile=no verify "$work/repo/$installed.apk"
         done < "$work/installed-packages"
-        "$apk" --root "$work/root" --no-cache --network=no --logfile=no --repositories-file /dev/null \
-            info -e "iw=$iw_version" >/dev/null
+        while IFS= read -r selected; do
+            "$apk" --root "$work/root" --no-cache --network=no --logfile=no --repositories-file /dev/null \
+                info -e "$selected" >/dev/null
+        done < "$work/runtime-packages"
+        uv run --offline --no-project python -B "$scripts/wave7-userspace-closure.py" \
+            "$work/root" "$work/runtime-package-names" "$work/solved-userspace-closure.json"
         test -f "$work/root/usr/sbin/iw" && test -x "$work/root/usr/sbin/iw" && test ! -L "$work/root/usr/sbin/iw"
         if [ "$phase" = production ]; then
             "$apk" --root "$image_root" --no-cache --network=no --logfile=no --repositories-file /dev/null \
@@ -392,6 +411,7 @@ wave7_preflight() (
         sha256sum -c "$evidence/package/installed-package-files.sha256"
         cp "$work/inputs.sha256" "$work/repository.sha256" "$work/userspace-elf-closure.json" \
             "$work/wpad.metadata" "$work/common.metadata" "$work/wpad.elf" \
+            "$work/runtime-packages" "$work/runtime-package-names" "$work/solved-userspace-closure.json" \
             "$work/hostapd.version" "$work/supplicant.version" "$work/iw.version" \
             "$work/runtime-libraries" "$work/nand/metadata.json" "$work/nand/root.list" \
             "$evidence/"

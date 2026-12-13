@@ -3,6 +3,7 @@
 """Qualify executable and runtime-extension closure in an actual Wave7 image."""
 
 import argparse
+from collections.abc import Iterable
 import json
 from pathlib import Path
 import re
@@ -86,16 +87,28 @@ def loader_closure(
     return record, failures
 
 
-def runtime_plugins(root: Path) -> tuple[list[dict], list[dict]]:
+def required_ucode_modules(packages: Iterable[str]) -> set[str]:
+    modules = {
+        name.removeprefix("ucode-mod-")
+        for name in packages if name.startswith("ucode-mod-")
+    }
+    if not REQUIRED_UCODE_MODULES <= modules:
+        raise ValueError("Missing required wireless ucode package selection")
+    if any(not re.fullmatch(r"[a-zA-Z0-9_-]+", name) for name in modules):
+        raise ValueError("Invalid selected ucode module name")
+    return modules
+
+
+def runtime_plugins(root: Path, required: set[str]) -> tuple[list[dict], list[dict]]:
     """Use installed plugin namespaces and real process owners, not a global symbol union."""
     records, failures = [], []
     ucode = Path("usr/bin/ucode")
     ucode_modules = sorted((root / UCODE_DIRECTORY).rglob("*.so"))
     present = {path.stem for path in ucode_modules if path.parent == root / UCODE_DIRECTORY}
-    for name in sorted(REQUIRED_UCODE_MODULES - present):
+    for name in sorted(required - present):
         failures.append({
             "file": str(UCODE_DIRECTORY / (name + ".so")),
-            "reason": "required wireless ucode extension absent",
+            "reason": "selected ucode extension absent",
         })
     for path in ucode_modules:
         relative = path.relative_to(root)
@@ -154,11 +167,12 @@ def runtime_plugins(root: Path) -> tuple[list[dict], list[dict]]:
     return records, failures
 
 
-def audit(root: Path) -> dict:
+def audit(root: Path, required: set[str]) -> dict:
     target_command(root)
     report = {
         "linux_elf_objects": 0, "firmware_elf_objects": 0,
         "dynamic_executables": [], "runtime_plugins": [],
+        "required_ucode_modules": sorted(required),
         "unexercised_shared_objects": [], "failures": [],
     }
     shared_objects = set()
@@ -203,7 +217,7 @@ def audit(root: Path) -> dict:
         report["failures"].extend(failures)
     if not report["dynamic_executables"]:
         report["failures"].append({"reason": "no dynamic target executables"})
-    plugins, failures = runtime_plugins(root)
+    plugins, failures = runtime_plugins(root, required)
     report["runtime_plugins"] = plugins
     report["failures"].extend(failures)
     exercised = {
@@ -220,9 +234,11 @@ def audit(root: Path) -> dict:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
+    parser.add_argument("selected_packages", type=Path)
     parser.add_argument("report", type=Path)
     args = parser.parse_args()
-    report = audit(args.root.resolve(strict=True))
+    required = required_ucode_modules(args.selected_packages.read_text().splitlines())
+    report = audit(args.root.resolve(strict=True), required)
     args.report.write_text(json.dumps(report, indent=2) + "\n")
     print(
         f"{report['linux_elf_objects']} Linux ELF objects, "
