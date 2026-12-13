@@ -3,7 +3,8 @@
 //!
 //! Host endpoints and netlink control-port requests enqueue in the original
 //! shared Radio. The pump acquires Port before Core, releases Core for mapping,
-//! then reacquires Core for the actual guarded WFDMA producer write. Native
+//! then enters the station and association gates before Core for the actual
+//! guarded WFDMA producer write. Native
 //! completion callbacks use the deferred terminal inbox, never reverse locks.
 
 use wireless_mac80211::runtime::tx::key::KeyAuthority;
@@ -24,6 +25,7 @@ use wireless_cfg80211::{
         control_port,
         production::{Reservation as CommandReservation, Response},
         station::{self, TxLink},
+        work::{Gate as WorkGate, Schedule},
     },
 };
 use wireless_mac80211::{
@@ -242,9 +244,15 @@ pub(crate) fn select<'a, I: ProfileSource, R: rf::PolicyProvider, K: KeyAuthorit
 }
 
 /// The only physical producer operation given to the shared owner.
-/// Its caller holds Port and Core through the exact shared arm and doorbell.
+/// Its caller holds Port, station-operation, association and Core in that order.
+pub(crate) type NativePublication<'a, P> = crate::mt7925_device::TxPublication<
+    'a,
+    <P as Frontend>::Account,
+    <P as Frontend>::Status,
+    <P as Frontend>::Receive,
+>;
 pub(crate) struct Doorbell<'a, 'p, P: Frontend<Account = Account>> {
-    live: &'a Live<'p, P>,
+    producer: NativePublication<'p, P>,
     receipts: &'a mut KVVec<station::Publication>,
     clock: Clock,
 }
@@ -257,7 +265,7 @@ impl<P: Frontend<Account = Account>> Doorbell<'_, '_, P> {
         radio: &mut Radio<CpuPacket>,
         resolve: impl FnMut(Route) -> dispatch::Result<(&'a Peer<K>, &'a mlme::Station)>,
     ) -> core::result::Result<usize, tx::Error<Error>> {
-        self.live.publish_tx(&mut SharedBatch::new(
+        self.producer.publish(&mut SharedBatch::new(
             registry,
             rf,
             radio,
@@ -328,10 +336,8 @@ struct Scratch {
 }
 
 struct State {
-    closed: bool,
     failed: bool,
-    armed: bool,
-    requested: bool,
+    gate: WorkGate,
     // Move only the box through worker dispatch. The immutable attempt and
     // receipt arena retain their original allocations across every wake.
     scratch: Option<KBox<Scratch>>,
@@ -409,8 +415,7 @@ where
             pin_init!(Self {
                 core, project, id, port, terminal, budget,
                 state <- kernel::new_mutex!(State {
-                    closed: false, failed: false, armed: false,
-                    requested: false, scratch: Some(scratch),
+                    failed: false, gate: WorkGate::new(), scratch: Some(scratch),
                 }, "mt7925-shared-tx-pump"),
                 work <- DelayedWork::new(
                     kernel::c_str!("mt7925-shared-tx-work"), kernel::static_lock_class!(),
@@ -461,14 +466,44 @@ where
     /// an RF/MLME/credit wake. No Core or Port acquisition from this method.
     pub(crate) fn kick(this: &Arc<Self>) {
         let mut state = this.state.lock();
-        if state.closed || state.failed {
-            return;
-        }
-        state.requested = true;
-        if !state.armed {
-            state.armed = true;
+        if !state.failed && state.gate.request(false) == Schedule::Immediate {
             reschedule(this.clone(), 0);
         }
+    }
+
+    /// Join the original pump after the upper host queues stop admitting
+    /// packets. Retain the scheduler and its queued CPU owners.
+    pub(crate) fn pause_join(this: &Arc<Self>) -> Result {
+        {
+            let mut state = this.state.lock();
+            if state.failed || !state.gate.pause() {
+                return Err(EBUSY);
+            }
+        }
+        flush(&this.work);
+        let state = this.state.lock();
+        if state.failed
+            || !state.gate.joined()
+            || state
+                .scratch
+                .as_ref()
+                .is_none_or(|scratch| !scratch.slot.empty())
+        {
+            return Err(EBUSY);
+        }
+        Ok(())
+    }
+
+    /// Reevaluate retained scheduler work after native TX is ready.
+    pub(crate) fn resume(this: &Arc<Self>) -> Result {
+        let mut state = this.state.lock();
+        if state.failed {
+            return Err(EBUSY);
+        }
+        if state.gate.resume().map_err(|_| EBUSY)? == Schedule::Immediate {
+            reschedule(this.clone(), 0);
+        }
+        Ok(())
     }
 
     /// Close after shared admission and host endpoint producers have joined.
@@ -477,12 +512,12 @@ where
     pub(crate) fn close_join(this: &Arc<Self>) -> Result {
         {
             let mut state = this.state.lock();
-            state.closed = true;
+            state.gate.seal();
         }
         flush(&this.work);
         let mut scratch = {
             let mut state = this.state.lock();
-            if state.armed {
+            if !state.gate.joined() {
                 return Err(EBUSY);
             }
             state.scratch.take().ok_or(EBUSY)?
@@ -593,20 +628,22 @@ where
         staged: usize,
         receipts: &mut KVVec<station::Publication>,
     ) -> Pass {
-        let result = self.core.live(self.id, |frontend, registry| {
-            let owner = (self.project)(frontend)
-                .map_err(|error| tx::Error::Publication(Error::from_errno(error.linux())))?;
-            if owner.epoch() != self.port.epoch() {
-                return Err(tx::Error::Publication(ENODEV));
-            }
-            owner.publish(
-                registry,
-                Doorbell {
-                    live,
-                    receipts,
-                    clock: Clock::now(),
-                },
-            )
+        let result = live.with_tx_publication(|producer| {
+            self.core.live(self.id, |frontend, registry| {
+                let owner = (self.project)(frontend)
+                    .map_err(|error| tx::Error::Publication(Error::from_errno(error.linux())))?;
+                if owner.epoch() != self.port.epoch() {
+                    return Err(tx::Error::Publication(ENODEV));
+                }
+                owner.publish(
+                    registry,
+                    Doorbell {
+                        producer,
+                        receipts,
+                        clock: Clock::now(),
+                    },
+                )
+            })
         });
         match result {
             Ok(Ok(n)) if n == staged => Pass::Progress,
@@ -773,12 +810,15 @@ where
     fn run(this: Arc<Self>) {
         let Some(mut scratch) = ({
             let mut state = this.state.lock();
-            state.requested = false;
-            if state.closed || state.failed {
-                state.armed = false;
+            if !state.gate.begin() {
                 None
+            } else if let Some(scratch) = state.scratch.take() {
+                Some(scratch)
             } else {
-                state.scratch.take()
+                state.failed = true;
+                state.gate.seal();
+                let _ = state.gate.finish(false);
+                None
             }
         }) else {
             return;
@@ -788,11 +828,16 @@ where
         let mut state = this.state.lock();
         state.failed = result == Pass::Fault || !scratch.slot.empty();
         state.scratch = Some(scratch);
-        state.armed = false;
-        if !state.closed && !state.failed && (state.requested || result != Pass::Idle) {
-            state.armed = true;
-            let delay = if result == Pass::Retry { 1 } else { 0 };
-            reschedule(this.clone(), delay);
+        if state.failed {
+            state.gate.seal();
+        }
+        match state.gate.finish(result != Pass::Idle) {
+            Schedule::None => {}
+            Schedule::Immediate => reschedule(this.clone(), 0),
+            Schedule::Delayed => {
+                let delay = if result == Pass::Retry { 1 } else { 0 };
+                reschedule(this.clone(), delay);
+            }
         }
     }
 }

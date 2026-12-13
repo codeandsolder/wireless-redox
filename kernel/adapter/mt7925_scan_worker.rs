@@ -9,11 +9,12 @@
 use core::num::NonZeroU64;
 use kernel::prelude::*;
 use wireless_cfg80211::{dispatch::Target, regulatory::Grant, scan::Ticket as HostTicket};
-use wireless_mt7925::{offchannel::Ticket, transport::Doorbell};
+use wireless_mt7925::{offchannel::Ticket, scan::retirement::Layout, transport::Doorbell};
 
 use super::{
     mt7925::monotonic_ms,
     mt7925_driver::{Frontend, Live},
+    mt7925_offchannel::Controller,
     mt7925_scan::{Bss, Routes, Session, State},
     mt7925_setup,
 };
@@ -21,9 +22,11 @@ use super::{
 /// One physical context, not a second logical host scan owner.
 pub(crate) struct Batch {
     session: Session,
+    layout: Layout,
     drain_ms: NonZeroU64,
     drain_deadline: Option<u64>,
-    firmware_fenced: Option<Ticket>,
+    mcu_ordered: Option<Ticket>,
+    transmit_fenced: Option<Ticket>,
     host_drained: bool,
     observation: Option<Ticket>,
     faulted: bool,
@@ -44,12 +47,14 @@ pub(crate) enum Pass {
 }
 
 impl Batch {
-    pub(crate) const fn new(session: Session, drain_ms: NonZeroU64) -> Self {
+    pub(crate) const fn new(session: Session, drain_ms: NonZeroU64, layout: Layout) -> Self {
         Self {
             session,
+            layout,
             drain_ms,
             drain_deadline: None,
-            firmware_fenced: None,
+            mcu_ordered: None,
+            transmit_fenced: None,
             host_drained: false,
             observation: None,
             faulted: false,
@@ -98,10 +103,11 @@ impl Batch {
     /// # Safety
     /// The caller retains the original shared scan and RF work receipt,
     /// serializes its admission through hardware visibility, and supplies
-    /// the actual firmware publication fence for the exact native ticket.
-    /// The firmware fence may return true only when old autonomous RF has
-    /// stopped and every old event/frame is visible in the host DMA rings.
-    /// A stop/scan-result ACK, timeout or absence of current RX is not proof.
+    /// retirement evidence for autonomous probe transmissions if initiating.
+    /// Passive observations and completion events are restricted to the
+    /// qualified MCU stream ordered by the cleanup and marker transaction.
+    /// A transmit fence may return true only when all autonomous probe TX
+    /// has ceased and its previous hardware ownership is retired.
     #[inline(never)]
     pub(crate) unsafe fn advance<P: Frontend>(
         &mut self,
@@ -110,7 +116,7 @@ impl Batch {
         antennas: u8,
         admitted: impl FnOnce(Target, &[Grant]) -> bool,
         publish: impl FnOnce(Target, &[Grant], &mut Doorbell<'_>) -> Result,
-        firmware_fence: impl FnOnce(&mut Live<'_, P>, Ticket) -> Result<bool>,
+        transmit_fence: impl FnOnce(&mut Live<'_, P>, Ticket) -> Result<bool>,
     ) -> Pass {
         if self.faulted {
             return Pass::Faulted;
@@ -136,7 +142,9 @@ impl Batch {
         }
         match state {
             State::Ready => {
-                let started = self.session.start::<P>(live, routes, antennas, publish);
+                let started = self
+                    .session
+                    .start::<P>(live, routes, self.layout, antennas, publish);
                 self.observation = self.session.native();
                 if let Err(error) = started
                     && matches!(self.session.state::<P>(live), State::Ready)
@@ -155,10 +163,23 @@ impl Batch {
                 if !self.session.observes() {
                     let _ = routes.retire(native);
                 }
-                if self.firmware_fenced != Some(native) {
-                    match firmware_fence(live, native) {
+                if self.mcu_ordered != Some(native) {
+                    match Controller::scan_event_marker(
+                        &live.context.offchannel,
+                        live.engine,
+                        &live.context.control,
+                        self.layout,
+                        native,
+                    ) {
                         Ok(false) => return Pass::Pending,
-                        Ok(true) => self.firmware_fenced = Some(native),
+                        Ok(true) => self.mcu_ordered = Some(native),
+                        Err(error) => return self.fault::<P>(live, routes, error),
+                    }
+                }
+                if self.session.transmits() && self.transmit_fenced != Some(native) {
+                    match transmit_fence(live, native) {
+                        Ok(false) => return Pass::Pending,
+                        Ok(true) => self.transmit_fenced = Some(native),
                         Err(error) => return self.fault::<P>(live, routes, error),
                     }
                 }
@@ -177,8 +198,9 @@ impl Batch {
                 if routes.retire(native) {
                     self.session.abort();
                 }
-                // SAFETY: the original firmware publication fence, joined
-                // RX, drained mailbox, retired route and idle data owner.
+                // SAFETY: qualified autonomous cleanup and MCU marker,
+                // joined scan RX prefix and mailbox, retired route, idle
+                // host data owner and (if initiating) autonomous TX fence.
                 if unsafe { self.session.release::<P>(live) }.is_err() {
                     return self.fault::<P>(live, routes, EIO);
                 }

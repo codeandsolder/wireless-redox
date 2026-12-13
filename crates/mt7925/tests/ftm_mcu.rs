@@ -32,6 +32,7 @@ fn payload() -> Vec<u8> {
 
 const fn event(payload: &[u8]) -> Event<'_> {
     Event {
+        ring: wireless_mt7925::pci::RingKind::RxMcu,
         id: 0x56,
         extended_id: 0,
         sequence: 0,
@@ -143,7 +144,7 @@ fn completion_notification_does_not_retire_an_outstanding_mcu_owner() -> Result<
     packet[38] = 6;
     packet.extend_from_slice(&payload());
     let Ingress::Event(original) = session
-        .receive(EPOCH, &packet)
+        .receive(EPOCH, wireless_mt7925::pci::RingKind::RxMcu, &packet)
         .map_err(|error| format!("{error:?}"))?
     else {
         return Err("NAN FTM_DONE was not routed as unsolicited".into());
@@ -161,7 +162,7 @@ fn completion_notification_does_not_retire_an_outstanding_mcu_owner() -> Result<
     ack[44] = 0x56;
     assert_eq!(
         session
-            .receive(EPOCH, &ack)
+            .receive(EPOCH, wireless_mt7925::pci::RingKind::RxMcu, &ack)
             .map_err(|error| format!("{error:?}"))?,
         Ingress::Completed {
             ticket,

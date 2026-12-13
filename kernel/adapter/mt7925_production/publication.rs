@@ -5,12 +5,13 @@ use core::num::NonZeroUsize;
 use kernel::{prelude::*, sync::Arc};
 use wireless_cfg80211::{
     dispatch,
+    endpoint::Pause as EndpointPause,
     inventory::{ProfileSource, WiphyId},
     runtime::production::Frontend as SharedFrontend,
 };
 
 use super::{
-    Binding, DResult, Data, Device, Pump, Wake,
+    Binding, DResult, Data, Device, Pump, Tx, Wake,
     lifecycle::{Lifecycle, LifecycleService},
 };
 use crate::{
@@ -19,9 +20,12 @@ use crate::{
     mt7925_netdev::scheduled::{Account, terminal},
     mt7925_wiphy::Published,
     native_netdev,
+    netdev::Endpoint,
     production_core::Core,
     production_wiphy::Wiphy,
 };
+
+type HostPause<P, I, F, G, S> = (Arc<Endpoint<Tx<P, I, F, G, S>>>, Option<EndpointPause>);
 
 /// The actual upper publication transaction held by the physical PCI
 /// frontend. Reserve the original shared identity first, initialize the
@@ -40,6 +44,7 @@ where
     port: Arc<Port<P>>,
     project: fn(&mut F) -> DResult<&mut Device<P, I, F, G, S>>,
     service: Option<Arc<LifecycleService<P, I, F, G, S>>>,
+    paused_endpoints: KVVec<HostPause<P, I, F, G, S>>,
     published: bool,
     closed: bool,
     finished: bool,
@@ -70,6 +75,7 @@ where
             port,
             project,
             service: None,
+            paused_endpoints: KVVec::new(),
             published: false,
             closed: false,
             finished: false,
@@ -151,6 +157,99 @@ where
         Ok(())
     }
 
+    pub(crate) fn begin_pause(&mut self) -> Result {
+        if self.closed || !self.published {
+            return Err(EBUSY);
+        }
+        self.wiphy.begin_pause()
+    }
+
+    /// Join lifecycle before retaining the original endpoints, then stop
+    /// every host producer before joining the shared TX pump. The exact
+    /// endpoint receipts survive any later partial failure.
+    #[inline(never)]
+    pub(crate) fn pause_hosts(&mut self) -> Result {
+        self.service
+            .as_ref()
+            .ok_or(ENODEV)?
+            .pause_join()
+            .map_err(|error| Error::from_errno(error.linux()))?;
+        if !self.paused_endpoints.is_empty() {
+            return Err(EBUSY);
+        }
+        let capacity = self
+            .core
+            .inspect_retained(self.id(), |frontend, _| {
+                Ok::<_, dispatch::Error>((self.project)(frontend)?.configuration.interfaces.get())
+            })
+            .and_then(core::convert::identity)
+            .map_err(|error| Error::from_errno(error.linux()))?;
+        // Reserve storage before taking Core. No allocation can occur
+        // while projecting the original retained Linux endpoints.
+        let mut endpoints = KVVec::with_capacity(capacity, GFP_KERNEL)?;
+        self.core
+            .inspect_retained(self.id(), |frontend, _| {
+                for endpoint in (self.project)(frontend)?.interfaces.sleep_endpoints() {
+                    endpoints
+                        .push_within_capacity((endpoint, None))
+                        .map_err(|_| dispatch::Error::NO_SPACE)?;
+                }
+                Ok::<_, dispatch::Error>(())
+            })
+            .and_then(core::convert::identity)
+            .map_err(|error| Error::from_errno(error.linux()))?;
+        self.paused_endpoints = endpoints;
+        for (endpoint, receipt) in self.paused_endpoints.iter_mut() {
+            *receipt = Some(endpoint.pause()?);
+        }
+        for (endpoint, receipt) in self.paused_endpoints.iter() {
+            endpoint.join_paused(receipt.ok_or(EIO)?)?;
+        }
+        Pump::pause_join(&self.pump()?)
+    }
+
+    fn pump(&self) -> Result<Arc<Pump<P, I, F, G, S>>> {
+        self.core
+            .inspect_retained(self.id(), |frontend, _| {
+                Ok((self.project)(frontend)?
+                    .binding
+                    .as_ref()
+                    .ok_or(dispatch::Error::STALE)?
+                    .pump
+                    .clone())
+            })
+            .and_then(core::convert::identity)
+            .map_err(|error: dispatch::Error| Error::from_errno(error.linux()))
+    }
+
+    pub(crate) fn finish_pause(&mut self) -> Result {
+        self.wiphy.finish_pause()
+    }
+
+    pub(crate) fn resume_internal(&mut self) -> Result {
+        self.wiphy.resume_internal()
+    }
+
+    /// Restore the original producers after native transport wake. A
+    /// partially completed rollback retains only outstanding receipts.
+    #[inline(never)]
+    pub(crate) fn resume_hosts(&mut self) -> Result {
+        Pump::resume(&self.pump()?)?;
+        for (endpoint, receipt) in self.paused_endpoints.iter_mut() {
+            if let Some(pause) = *receipt {
+                Endpoint::resume(endpoint, pause)?;
+                *receipt = None;
+            }
+        }
+        self.paused_endpoints = KVVec::new();
+        LifecycleService::resume(self.service.as_ref().ok_or(ENODEV)?)
+            .map_err(|error| Error::from_errno(error.linux()))
+    }
+
+    pub(crate) fn unpause(&mut self) -> Result {
+        self.wiphy.unpause()
+    }
+
     /// Revoke logical admission and join the exact accepted commands.
     /// The physical caller can now stop independent management/RX/scan
     /// producers before it releases the shared worker binding.
@@ -199,7 +298,60 @@ where
             .map_err(|error: dispatch::Error| Error::from_errno(error.linux()))?;
         // Drop the exact callback graph outside Core.
         drop(binding);
+        self.paused_endpoints = KVVec::new();
         self.closed = true;
+        Ok(())
+    }
+
+    /// Join queued CPU packets after host and pump closure, before native
+    /// status retirement. Never-visible tracked packets retain their
+    /// original status credits; untracked owners drop outside Core.
+    #[inline(never)]
+    pub(crate) fn drain_software(&self, status: &Arc<terminal::Deferred<S>>) -> Result {
+        use crate::production_station::Joined;
+        if !self.closed {
+            return Err(EBUSY);
+        }
+        if !self.published {
+            return Ok(());
+        }
+        loop {
+            let joined = self
+                .core
+                .terminal(self.id(), |frontend, registry| {
+                    let device = (self.project)(frontend)?;
+                    if !registry.wiphy_closing(self.id())
+                        || !device.interfaces.hosts_removed()
+                        || device.binding.is_some()
+                    {
+                        return Err(dispatch::Error::BUSY);
+                    }
+                    device.data.drain_closed_device()
+                })
+                .and_then(core::convert::identity)
+                .map_err(|error| Error::from_errno(error.linux()))?;
+            match joined {
+                None => return Ok(()),
+                Some(Joined::Release(packet)) => drop(packet),
+                Some(Joined::Status) => terminal::Deferred::request_status(status),
+                Some(Joined::Management(..) | Joined::Fault) => return Err(EIO),
+            }
+        }
+    }
+
+    /// Release every original interface after the PCI fence but before the
+    /// cache is removed. This includes retained connection BSS references.
+    pub(crate) fn release_interfaces(&mut self, retired: &DeviceRetirement<'_, P>) -> Result {
+        if !self.closed || !retired.matches(&self.port) {
+            return Err(EBUSY);
+        }
+        if self.published {
+            self.service
+                .as_ref()
+                .ok_or(ENODEV)?
+                .release_interfaces(retired)
+                .map_err(|error| Error::from_errno(error.linux()))?;
+        }
         Ok(())
     }
 
@@ -217,13 +369,6 @@ where
         }
         if !self.closed || !retired.matches(&self.port) {
             return Err(EBUSY);
-        }
-        if self.published {
-            self.service
-                .as_ref()
-                .ok_or(ENODEV)?
-                .release_interfaces(retired)
-                .map_err(|error| Error::from_errno(error.linux()))?;
         }
         self.core
             .inspect_retained(self.id(), |frontend, _| {

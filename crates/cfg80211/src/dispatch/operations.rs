@@ -156,6 +156,35 @@ pub struct Peer<'a> {
     pub reason: Option<u16>,
 }
 
+impl Peer<'_> {
+    /// Extract a connection-wide controlled-port change, without silently
+    /// accepting any unrelated station mutation.
+    ///
+    /// # Errors
+    /// Reject absent or unsupported flag updates and link-local mutations.
+    pub fn authorization(self) -> Result<([u8; 6], bool)> {
+        const AUTHORIZED: u32 = 1 << u::NL80211_STA_FLAG_AUTHORIZED;
+        let (mask, set) = self.flags.ok_or(Error::INVALID)?;
+        if mask != AUTHORIZED
+            || self.link.is_some()
+            || self.aid.is_some()
+            || self.listen_interval.is_some()
+            || self.rates.is_some()
+            || self.capability.is_some()
+            || self.extended.is_some()
+            || self.ht.is_some()
+            || self.vht.is_some()
+            || self.he.is_some()
+            || self.eht.is_some()
+            || self.vlan.is_some()
+            || self.reason.is_some()
+        {
+            return Err(Error::UNSUPPORTED);
+        }
+        Ok((self.address.ok_or(Error::INVALID)?, set & AUTHORIZED != 0))
+    }
+}
+
 fn peer<'a>(attrs: &Request<'a, '_>, command: u8) -> Result<Peer<'a>> {
     let address = attrs.mac(u::NL80211_ATTR_MAC)?;
     if address.is_none() && command != u::NL80211_CMD_DEL_STATION

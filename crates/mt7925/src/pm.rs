@@ -54,7 +54,11 @@ pub enum State {
     Runtime,
     /// Suspend override submitted; runtime policy is retained for resume.
     Override,
-    /// HIF resumed; the previous runtime policy must still be restored.
+    /// HIF resumed; full-power publication is pending.
+    Waking,
+    /// Full power submitted; physical gate and receive filter must be qualified.
+    Validating,
+    /// Physical resume qualified; the previous runtime policy must still be restored.
     Restoring,
     /// Uncertain/partial transition requires recovery.
     Faulted,
@@ -233,17 +237,22 @@ impl Owner {
         hif.epoch() == self.epoch
             && matches!(
                 (self.state, hif.state()),
-                (State::Override, hif::State::Suspended) | (State::Restoring, hif::State::Active)
+                (State::Override, hif::State::Suspended)
+                    | (
+                        State::Waking | State::Validating | State::Restoring,
+                        hif::State::Active
+                    )
             )
     }
 
-    /// Resume HIF first, then restore the runtime policy before reopening
-    /// ordinary traffic. A known-unpublished request remains retryable
-    /// at the exact failed stage, without repeating an accepted HIF resume.
+    /// Resume HIF first, then publish full power for the physical gate and
+    /// receive-filter qualification. Do not send ordinary MCU commands
+    /// before the matching HIF resume result. Preserve the desired runtime
+    /// policy for `finish_resume`. Retry only the pending publication.
     ///
     /// # Errors
-    /// Wrong phase/epoch, HIF result or policy restoration failed.
-    pub fn resume<L: Link>(
+    /// Wrong phase/epoch, HIF result or full-power publication failed.
+    pub fn resume_awake<L: Link>(
         &mut self,
         transport: &mut SessionTransport<'_, L>,
         hif: &mut hif::Owner,
@@ -259,8 +268,34 @@ impl Owner {
                 }
                 return Err(Failure::Hif(error));
             }
-            self.state = State::Restoring;
+            self.state = State::Waking;
         }
+        if self.state == State::Waking {
+            self.publish(transport, Policy::FullPower)
+                .map_err(Failure::Transport)?;
+            self.state = State::Validating;
+        }
+        Ok(())
+    }
+
+    /// Restore the retained runtime preference after the caller has qualified
+    /// the physical resume gate and rebuilt its receive filter. A definitely
+    /// unpublished restoration is retryable without repeating those steps.
+    /// Ordinary publication stays closed until this succeeds.
+    ///
+    /// # Errors
+    /// Wrong phase/epoch or policy restoration failed.
+    pub fn finish_resume<L: Link>(
+        &mut self,
+        transport: &mut SessionTransport<'_, L>,
+        hif: &hif::Owner,
+    ) -> Result<(), Failure<L::Error>> {
+        if !matches!(self.state, State::Validating | State::Restoring) || !self.resume_pending(hif)
+        {
+            return Err(Failure::Admission);
+        }
+        self.admit(transport, self.state)?;
+        self.state = State::Restoring;
         self.publish(transport, self.desired)
             .map_err(Failure::Transport)?;
         self.state = State::Runtime;

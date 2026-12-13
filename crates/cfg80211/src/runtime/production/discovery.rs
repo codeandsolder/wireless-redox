@@ -83,7 +83,7 @@ where
     where
         F: Frontend<P, B>,
     {
-        let frontend = self.live(id).ok_or(Error::NO_DEVICE)?;
+        let frontend = self.published(id).ok_or(Error::NO_DEVICE)?;
         let profile = registry.profile(namespace, id)?;
         let name = registry.wiphy_name(id)?;
         frontend.with_wiphy_report(|report| {
@@ -149,7 +149,7 @@ where
     where
         F: Frontend<P, B>,
     {
-        let frontend = self.live(view.id.wiphy()).ok_or(Error::NO_DEVICE)?;
+        let frontend = self.published(view.id.wiphy()).ok_or(Error::NO_DEVICE)?;
         let generation = generation(registry.discovery_revision());
         let report = frontend.interface_report(view, generation)?;
         if report.view != view || report.generation != generation {
@@ -169,7 +169,7 @@ where
     {
         use replies::{RegReply, RegScope};
         if let Some(wiphy) = id {
-            let frontend = self.live(wiphy).ok_or(Error::NO_DEVICE)?;
+            let frontend = self.published(wiphy).ok_or(Error::NO_DEVICE)?;
             match frontend.private_regulatory_domain()? {
                 PrivateRegulatory::Private(domain) => {
                     if !matches!(domain.scope, RegScope::Private(info) if info.wiphy == wiphy) {
@@ -225,7 +225,9 @@ where
                 peer,
                 link_stats,
             } => {
-                let frontend = self.live(target.id().wiphy()).ok_or(Error::NO_DEVICE)?;
+                let frontend = self
+                    .published(target.id().wiphy())
+                    .ok_or(Error::NO_DEVICE)?;
                 Kind::Stations {
                     interface: target.interface,
                     revision: frontend
@@ -242,7 +244,9 @@ where
                     .ok_or(Error::UNSUPPORTED)?,
             },
             Operation::GetScan(target) => {
-                let frontend = self.live(target.id().wiphy()).ok_or(Error::NO_DEVICE)?;
+                let frontend = self
+                    .published(target.id().wiphy())
+                    .ok_or(Error::NO_DEVICE)?;
                 Kind::Scan {
                     interface: target.interface,
                     generation: frontend.scan_generation().ok_or(Error::UNSUPPORTED)?,
@@ -363,7 +367,7 @@ where
     where
         F: Frontend<P, B>,
     {
-        let frontend = self.live(view.id.wiphy()).ok_or(Error::NO_DEVICE)?;
+        let frontend = self.published(view.id.wiphy()).ok_or(Error::NO_DEVICE)?;
         if revision == u64::MAX || frontend.station_revision(view) != Some(revision) {
             return Err(Error::STALE);
         }
@@ -388,7 +392,7 @@ where
     where
         F: Frontend<P, B>,
     {
-        let frontend = self.live(view.id.wiphy()).ok_or(Error::NO_DEVICE)?;
+        let frontend = self.published(view.id.wiphy()).ok_or(Error::NO_DEVICE)?;
         let revision = frontend.station_revision(view).ok_or(Error::UNSUPPORTED)?;
         self.with_station::<P, B, _>(view, revision, StationSelection::Address(peer), |record| {
             record
@@ -426,7 +430,7 @@ where
         ) else {
             return Ok(DumpProgress::Interrupted);
         };
-        let Some(frontend) = self.live(interface.id.wiphy()) else {
+        let Some(frontend) = self.published(interface.id.wiphy()) else {
             return Ok(DumpProgress::Interrupted);
         };
         if view != interface
@@ -502,7 +506,7 @@ where
             {
                 continue;
             }
-            let frontend = self.live(wiphy).ok_or(Error::STALE)?;
+            let frontend = self.published(wiphy).ok_or(Error::STALE)?;
             if let PrivateRegulatory::Private(domain) = frontend.private_regulatory_domain()? {
                 if !matches!(domain.scope, RegScope::Private(info) if info.wiphy == wiphy) {
                     return Err(Error::STALE);
@@ -552,7 +556,7 @@ where
         ) else {
             return Ok(DumpProgress::Interrupted);
         };
-        let Some(frontend) = self.live(interface.id.wiphy()) else {
+        let Some(frontend) = self.published(interface.id.wiphy()) else {
             return Ok(DumpProgress::Interrupted);
         };
         if view != interface || frontend.scan_generation() != Some(generation) {
