@@ -2316,98 +2316,25 @@ where
                     self.core.live(self.wiphy, |frontend, registry| {
                         let device = (self.project)(frontend)?;
                         let now = crate::mt7925::monotonic_ms();
-                        let (ticket, command) = match transition {
-                            Ok(ticket) => (ticket, false),
-                            Err(request) => {
-                                let effect = device.data.request_port(
+                        match transition {
+                            Ok(ticket) => {
+                                let mut applied = false;
+                                let result = self.apply_data_transition(
+                                    device,
                                     registry,
-                                    self.interface,
-                                    request,
-                                    now,
-                                )?;
-                                match effect.work {
-                                    wireless_mac80211::mlme::Work::SetPort(ticket, _) => {
-                                        (ticket, true)
-                                    }
-                                    wireless_mac80211::mlme::Work::None
-                                        if effect == Effect::NONE =>
-                                    {
-                                        return Ok(effect);
-                                    }
-                                    _ => {
-                                        fault = true;
-                                        return Err(dispatch::Error::PROTOCOL);
-                                    }
-                                }
-                            }
-                        };
-                        let mut applied = false;
-                        let result = (|| {
-                            let completion = device.data.data_transition(
-                                registry,
-                                self.interface,
-                                ticket,
-                                &mut links,
-                                now,
-                            )?;
-                            let peer = device.data.station_mut(self.interface)?.peer_mut()?;
-                            let authorized = links.iter().any(|(_, policy)| {
-                                policy.admission == wireless_mac80211::mlme::Admission::Data
-                            });
-                            if authorized || matches!(completion, DriverCompletion::Installed(true))
-                            {
-                                producer
-                                    .refresh_tx_keys(peer)
-                                    .map_err(|error| advance_error(error.into()))?;
-                            }
-                            if authorized
-                                && peer.policy().protected_data
-                                && !(0..4).any(|index| {
-                                    wireless_mac80211::runtime::tx::key::KeyAuthority::epoch(
-                                        peer.keys(),
-                                        index,
-                                    )
-                                    .is_some()
-                                })
-                            {
-                                return Err(dispatch::Error::PERMISSION);
-                            }
-                            producer
-                                .data_policy(&links)
-                                .map_err(|error| advance_error(error.into()))?;
-                            applied = true;
-                            device.complete_connection(self.interface, ticket, completion, now)
-                        })();
-                        if !command {
-                            fault = applied && result.is_err();
-                            return result;
-                        }
-                        // A failed command must not strand an unowned MLME
-                        // ticket. Join failure and retain its drain; if the
-                        // native gate might still be open, fault the device.
-                        let effect = match result {
-                            Ok(effect) => effect,
-                            Err(error) => {
-                                fault = true;
-                                let effect = device.complete_connection(
-                                    self.interface,
+                                    &producer,
                                     ticket,
-                                    DriverCompletion::Port(false),
+                                    &mut links,
                                     now,
-                                )?;
-                                device
-                                    .data
-                                    .retain_management_effect(self.interface, effect)?;
-                                return Err(error);
+                                    &mut applied,
+                                );
+                                fault = applied && result.is_err();
+                                result
                             }
-                        };
-                        if let Err(error) =
-                            device.data.retain_management_effect(self.interface, effect)
-                        {
-                            fault = true;
-                            return Err(error);
+                            Err(request) => self.apply_port_command(
+                                device, registry, &producer, request, &mut links, now, &mut fault,
+                            ),
                         }
-                        Ok(Effect::NONE)
                     })?
                 });
                 if fault {
@@ -2416,6 +2343,113 @@ where
                 result
             })
             .map_err(|error| dispatch::Error::platform(error.to_errno()))?
+    }
+
+    /// Execute a userspace port command under the existing producer/Core
+    /// guards. Its effect is retained rather than returned to the caller.
+    #[inline(never)]
+    fn apply_port_command(
+        &self,
+        device: &mut Device<P, I, F, G, S>,
+        registry: &Registry<'_, I>,
+        producer: &crate::mt7925_association::Producer<'_, Account, P::Status, P::Receive>,
+        request: PortRequest,
+        links: &mut KVVec<(
+            wireless_mt7925::rx_admission::Link,
+            wireless_mt7925::rx_admission::Policy,
+        )>,
+        now: u64,
+        fault: &mut bool,
+    ) -> DResult<Effect> {
+        let effect = device
+            .data
+            .request_port(registry, self.interface, request, now)?;
+        let ticket = match effect.work {
+            wireless_mac80211::mlme::Work::SetPort(ticket, _) => ticket,
+            wireless_mac80211::mlme::Work::None if effect == Effect::NONE => return Ok(effect),
+            _ => {
+                *fault = true;
+                return Err(dispatch::Error::PROTOCOL);
+            }
+        };
+        let mut applied = false;
+        let effect = match self.apply_data_transition(
+            device,
+            registry,
+            producer,
+            ticket,
+            links,
+            now,
+            &mut applied,
+        ) {
+            Ok(effect) => effect,
+            Err(error) => {
+                // Join failure and retain its drain; a failed command must
+                // not strand an unowned MLME ticket.
+                *fault = true;
+                let effect = device.complete_connection(
+                    self.interface,
+                    ticket,
+                    DriverCompletion::Port(false),
+                    now,
+                )?;
+                device
+                    .data
+                    .retain_management_effect(self.interface, effect)?;
+                return Err(error);
+            }
+        };
+        if let Err(error) = device.data.retain_management_effect(self.interface, effect) {
+            *fault = true;
+            return Err(error);
+        }
+        Ok(Effect::NONE)
+    }
+
+    /// Commit the actual native link policy and join the same MLME ticket
+    /// under the existing producer/Core guards. Keep the comparatively
+    /// large general completion value local to this operation.
+    #[inline(never)]
+    fn apply_data_transition(
+        &self,
+        device: &mut Device<P, I, F, G, S>,
+        registry: &Registry<'_, I>,
+        producer: &crate::mt7925_association::Producer<'_, Account, P::Status, P::Receive>,
+        ticket: Ticket,
+        links: &mut KVVec<(
+            wireless_mt7925::rx_admission::Link,
+            wireless_mt7925::rx_admission::Policy,
+        )>,
+        now: u64,
+        applied: &mut bool,
+    ) -> DResult<Effect> {
+        let completion =
+            device
+                .data
+                .data_transition(registry, self.interface, ticket, links, now)?;
+        let peer = device.data.station_mut(self.interface)?.peer_mut()?;
+        let authorized = links
+            .iter()
+            .any(|(_, policy)| policy.admission == wireless_mac80211::mlme::Admission::Data);
+        if authorized || matches!(completion, DriverCompletion::Installed(true)) {
+            producer
+                .refresh_tx_keys(peer)
+                .map_err(|error| advance_error(error.into()))?;
+        }
+        if authorized
+            && peer.policy().protected_data
+            && !(0..4).any(|index| {
+                wireless_mac80211::runtime::tx::key::KeyAuthority::epoch(peer.keys(), index)
+                    .is_some()
+            })
+        {
+            return Err(dispatch::Error::PERMISSION);
+        }
+        producer
+            .data_policy(links)
+            .map_err(|error| advance_error(error.into()))?;
+        *applied = true;
+        device.complete_connection(self.interface, ticket, completion, now)
     }
 
     /// Execute an accepted userspace port command against the same

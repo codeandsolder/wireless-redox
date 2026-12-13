@@ -8,7 +8,11 @@ use wireless_mt7925::{
 type Registers = BTreeMap<u32, u32>;
 
 fn sample(name: &str) -> Result<Registers, ()> {
-    include_str!("fixtures/cnm-scheduler-wyse.txt")
+    registers(include_str!("fixtures/cnm-request-wyse.txt"), name)
+}
+
+fn registers(capture: &str, name: &str) -> Result<Registers, ()> {
+    capture
         .split("\n\n")
         .find_map(|section| section.strip_prefix(name)?.strip_prefix('\n'))
         .ok_or(())?
@@ -28,24 +32,28 @@ fn observe(layout: Layout, bss: u8, registers: &Registers) -> Result<BssObservat
 }
 
 #[test]
-fn observed_radio_migration_and_bss_retirement() -> Result<(), ()> {
+fn observed_scheduler_references_and_bss_retirement() -> Result<(), ()> {
     let layout = Layout::qualify(Digests::WYSE).ok_or(())?;
     for (phase, expected) in [
         ("BEFORE 1", [false, true, true, true]),
-        ("CONNECTED 1", [false, true, true, true]),
-        ("AFTER_SCAN 1", [true, false, true, true]),
+        // Both BSSes remain in the original fixed selector vector
+        // while the dynamic radio membership moves from 0 to 1.
+        ("CONNECTED 1", [false, false, true, true]),
+        ("AFTER_SCAN 1", [false, false, true, true]),
         ("DISCONNECTED 1", [false, true, true, true]),
         ("CONNECTED 2", [false, true, true, true]),
         ("DOWN", [true; 4]),
     ] {
-        let registers = sample(phase)?;
+        let registers = registers(include_str!("fixtures/cnm-scheduler-wyse.txt"), phase)?;
         for (bss, retired) in (0..4).zip(expected) {
             assert_eq!(
-                observe(layout, bss, &registers)?,
+                observe(layout, bss, &registers),
                 if retired {
-                    BssObservation::Clean
+                    // The older capture lacks the radio-root request lists.
+                    // It cannot establish the absence of all known references.
+                    Err(())
                 } else {
-                    BssObservation::Pending
+                    Ok(BssObservation::Pending)
                 },
                 "{phase}: BSS {bss}"
             );
@@ -61,7 +69,7 @@ fn observed_radio_migration_and_bss_retirement() -> Result<(), ()> {
 #[test]
 fn live_request_ownership_and_malformed_lists_block_retirement() -> Result<(), ()> {
     let layout = Layout::qualify(Digests::WYSE).ok_or(())?;
-    for sentinel in [0x0225_e020, 0x0225_e054] {
+    for sentinel in [0x0225_e020, 0x0225_e054, 0x0225_e060, 0x0225_e338] {
         let mut registers = sample("DOWN")?;
         let node = 0x0224_0000;
         registers.extend([
@@ -73,8 +81,18 @@ fn live_request_ownership_and_malformed_lists_block_retirement() -> Result<(), (
             (node + 12, 0x0000_0100),
             (node + 16, 0),
         ]);
-        assert_eq!(observe(layout, 1, &registers)?, BssObservation::Pending);
+        // The token may equal another BSS or lie outside BSS index space.
+        for token in [1, 0x10, 0xff] {
+            registers.insert(node + 12, token << 8);
+            assert_eq!(observe(layout, 0, &registers)?, BssObservation::Pending);
+            assert_eq!(observe(layout, 1, &registers)?, BssObservation::Clean);
+        }
+        registers.insert(node + 12, 0x0000_0002);
         assert_eq!(observe(layout, 0, &registers)?, BssObservation::Clean);
+        assert_eq!(observe(layout, 2, &registers)?, BssObservation::Pending);
+        registers.insert(node + 12, 0xff);
+        assert_eq!(observe(layout, 0, &registers)?, BssObservation::Pending);
+        registers.insert(node + 12, 2);
         registers.insert(node + 4, node);
         assert_eq!(observe(layout, 0, &registers)?, BssObservation::Pending);
         registers.insert(sentinel, 0xffff_fffc);
@@ -115,5 +133,38 @@ fn unavailable_layout_changed_or_incomplete_observations_never_report_clean() ->
         })?,
         BssObservation::Pending
     );
+    Ok(())
+}
+
+#[test]
+fn observed_scan_requests_are_independent_of_scheduler_membership() -> Result<(), ()> {
+    let layout = Layout::qualify(Digests::WYSE).ok_or(())?;
+    for phase in ["BEFORE 1", "SCAN 1 1", "SCAN 1 5", "SETTLED 1", "DOWN"] {
+        let registers = sample(phase)?;
+        for bss in 0..4 {
+            assert_eq!(
+                observe(layout, bss, &registers)?,
+                if phase != "DOWN" && bss == 0 {
+                    BssObservation::Pending
+                } else {
+                    BssObservation::Clean
+                },
+                "{phase}: BSS {bss}",
+            );
+        }
+        // Model retirement of the fixed row independently of the real
+        // captured request list. The request must still retain BSS 0.
+        let mut after_row_retirement = registers;
+        after_row_retirement.insert(0x0225_ec80, 0);
+        assert_eq!(
+            observe(layout, 0, &after_row_retirement)?,
+            if phase.starts_with("SCAN") {
+                BssObservation::Pending
+            } else {
+                BssObservation::Clean
+            },
+            "{phase}: independent request ownership",
+        );
+    }
     Ok(())
 }
