@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Stock driver qualification: native Rust route, raw RX admission and
- * estimator. One report, isolated responder, exact firmware/board.
+ * estimator. Isolated responder, exact firmware/board.
  * The external persistent recovery hold must outlive this module on error.
  */
 #include <linux/module.h>
@@ -21,7 +21,8 @@
 #define L2_BASE 0x18500000
 #define RMAC0 0x21460
 #define DMA0 0x21e1c
-#define TRACE_CAP 32768
+#define TRACE_CAP 65536
+#define REPORTS 8
 #define RX_CAP (256 * 1024)
 
 struct output {
@@ -47,7 +48,8 @@ struct preload_receipt {
 };
 static_assert(sizeof(struct preload_receipt) == 40);
 enum trace_mode { NO_TRACE, PRELOAD_TRACE, REPORT_TRACE };
-static bool preinitialize;
+static bool preinitialize, early;
+module_param(early, bool, 0400);
 module_param(preinitialize, bool, 0400);
 static struct preload_receipt preload;
 struct context {
@@ -60,7 +62,14 @@ struct context {
     u32 l1, l2;
 };
 static struct context ctx;
-static struct output out;
+struct boundary {
+    u64 ack_before, end_ns;
+    u32 trace_begin, trace_count;
+};
+static_assert(sizeof(struct boundary) == 24);
+static struct output out[REPORTS];
+static struct boundary boundaries[REPORTS];
+static u32 completed;
 static struct outcome outcome;
 static struct trace_entry trace[TRACE_CAP];
 static u8 rx_copy[4096], rx_log[RX_CAP];
@@ -75,7 +84,7 @@ extern int ftm_host_init(void *, void *, void *, u64);
 extern int ftm_host_reserve(void *);
 extern int ftm_host_preload(void *);
 extern int ftm_host_begin(void *, struct output *);
-extern int ftm_host_step(void *, struct output *);
+extern int ftm_host_step(void *, struct output *, bool);
 extern int ftm_host_rx(void *, const u8 *, size_t, u64);
 extern void ftm_host_discontinue(void *);
 extern void ftm_host_drop(void *);
@@ -164,8 +173,9 @@ int ftm_host_bar_write(void *opaque, u32 offset, u32 value)
     rc = record(c, offset, value, 1);
     if (rc) return rc;
     if (offset == RMAC0 && (value & BIT(28))) {
-        if (outcome.ack_before) return -ESTALE;
-        outcome.ack_before = ktime_get_ns();
+        if (completed >= REPORTS || boundaries[completed].ack_before) return -ESTALE;
+        boundaries[completed].ack_before = ktime_get_ns();
+        if (!completed) outcome.ack_before = boundaries[completed].ack_before;
     }
     writel(value, c->bar + offset);
     if (offset == L1) c->l1 = value;
@@ -229,7 +239,7 @@ static int prepare(void *opaque)
 static int arm(void *opaque)
 {
     struct context *c = opaque;
-    int rc = ftm_host_begin(c->state, &out);
+    int rc = ftm_host_begin(c->state, out);
     if (!rc) WRITE_ONCE(c->active, true);
     return rc;
 }
@@ -240,9 +250,20 @@ static int step(void *opaque)
     int rc;
     outcome.batches++;
     c->tracing = REPORT_TRACE;
-    rc = ftm_host_step(c->state, &out);
+    rc = ftm_host_step(c->state, out, early);
     c->tracing = NO_TRACE;
     outcome.max_batch_ns = max(outcome.max_batch_ns, ktime_get_ns() - start);
+    if (rc == 2) {
+        struct boundary *b;
+        if (completed >= REPORTS) return -EOVERFLOW;
+        b = &boundaries[completed];
+        b->end_ns = ktime_get_ns();
+        b->trace_begin = completed ? boundaries[completed - 1].trace_begin +
+                                     boundaries[completed - 1].trace_count : 0;
+        b->trace_count = outcome.trace_count - b->trace_begin;
+        completed++;
+        return 0;
+    }
     if (rc) WRITE_ONCE(c->active, false);
     return rc;
 }
@@ -257,6 +278,7 @@ static int run(void)
 {
     u64 deadline;
     int rc;
+    if (early && !preinitialize) return -EINVAL;
     ctx.state = kvzalloc(ftm_host_state_size(), GFP_KERNEL);
     ctx.slots = kvcalloc(ftm_host_slots(), ftm_host_slot_size(), GFP_KERNEL);
     if (!ctx.state || !ctx.slots) { rc = -ENOMEM; goto free; }
@@ -300,11 +322,14 @@ free:
     kvfree(ctx.slots);
     kvfree(ctx.state);
     pr_info("ftm_native_host: rc=%d retired=%u joined=%u restored=%u rx=%u trace=%u\n",
-            rc, out.retired, out.joined, out.restored, outcome.rx_count, outcome.trace_count);
+            rc, completed, out[0].joined, completed ? out[completed - 1].restored : 0,
+            outcome.rx_count, outcome.trace_count);
     return 0; /* keep diagnostics readable on failure */
 }
 
-static struct debugfs_blob_wrapper result_blob = { .data = &out, .size = sizeof(out) };
+static struct debugfs_blob_wrapper result_blob = { .data = out, .size = sizeof(out[0]) };
+static struct debugfs_blob_wrapper burst_blob = { .data = out };
+static struct debugfs_blob_wrapper boundary_blob = { .data = boundaries };
 static struct debugfs_blob_wrapper outcome_blob = { .data = &outcome, .size = sizeof(outcome) };
 static struct debugfs_blob_wrapper trace_blob = { .data = trace };
 static struct debugfs_blob_wrapper preload_blob = { .data = &preload, .size = sizeof(preload) };
@@ -359,6 +384,12 @@ unlock:
     debugfs_create_blob("native-host-outcome", 0400, root, &outcome_blob);
     debugfs_create_blob("native-host-trace", 0400, root, &trace_blob);
     debugfs_create_blob("native-host-rxd", 0400, root, &rx_blob);
+    if (early) {
+        burst_blob.size = completed * sizeof(out[0]);
+        boundary_blob.size = completed * sizeof(boundaries[0]);
+        debugfs_create_blob("native-host-burst", 0400, root, &burst_blob);
+        debugfs_create_blob("native-host-boundaries", 0400, root, &boundary_blob);
+    }
     if (preinitialize) {
         debugfs_create_blob("native-host-preload", 0400, root, &preload_blob);
         debugfs_create_blob("native-host-preload-trace", 0400, root, &preload_trace_blob);

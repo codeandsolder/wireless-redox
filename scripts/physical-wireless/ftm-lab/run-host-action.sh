@@ -8,9 +8,12 @@ case "${2:-host}" in
     arm-host) arm=1 ;;
     native-host) arm=native ;;
     native-host-preload) arm=native-preload ;;
+    native-host-burst) arm=native-burst ;;
     *) exit 2 ;;
 esac
-if [[ "$arm" == native-preload ]]; then
+if [[ "$arm" == native-burst ]]; then
+    sudo -n insmod "$dir/ftm_active_fast.ko" preinitialize=1 early=1 &
+elif [[ "$arm" == native-preload ]]; then
     sudo -n insmod "$dir/ftm_active_fast.ko" preinitialize=1 &
 elif [[ "$arm" == native ]]; then
     sudo -n insmod "$dir/ftm_active_fast.ko" &

@@ -6,7 +6,7 @@
 use core::{
     ffi::c_void,
     mem::{MaybeUninit, size_of},
-    num::{NonZeroU32, NonZeroU64},
+    num::{NonZeroU8, NonZeroU32, NonZeroU64},
     ptr, slice,
 };
 use wireless_ieee80211::{
@@ -24,7 +24,7 @@ use wireless_mt7925::{
     board_policy::{Digests, Identity},
     ftm::{
         TimingReport,
-        engine::CoefficientImage,
+        engine::{CoefficientImage, RetiredReport},
         ingress::{self, Signal},
         route,
     },
@@ -56,6 +56,11 @@ const SERIAL: NonZeroU64 = NonZeroU64::MIN;
 const LOCAL: [u8; 6] = [0x28, 0x2e, 0x89, 0xbb, 0xb9, 0x8a];
 const PEER: [u8; 6] = [0x08, 0x5b, 0xd6, 0x35, 0x2e, 0x2e];
 const BUDGET: NonZeroU64 = NonZeroU64::new(1_000_000_000).unwrap();
+const REPORTS: usize = 8;
+struct Pending {
+    receipt: ingress::Receipt,
+    retired: RetiredReport,
+}
 struct State {
     owner: route::Owner,
     registers: mmio::Registers<Bar>,
@@ -63,6 +68,9 @@ struct State {
     identity: ingress::Session,
     next: u64,
     terminal: bool,
+    candidate: Option<NonZeroU8>,
+    pending: [Option<Pending>; REPORTS],
+    completed: usize,
     receipt: Option<ingress::Receipt>,
     transaction: MaybeUninit<route::Transaction>,
     transaction_live: bool,
@@ -172,6 +180,14 @@ unsafe extern "C" fn ftm_host_init(
         ptr::addr_of_mut!((*state).identity).write(identity);
         ptr::addr_of_mut!((*state).next).write(0);
         ptr::addr_of_mut!((*state).terminal).write(false);
+        ptr::addr_of_mut!((*state).candidate).write(None);
+        ptr::addr_of_mut!((*state).completed).write(0);
+        for i in 0..REPORTS {
+            ptr::addr_of_mut!((*state).pending)
+                .cast::<Option<Pending>>()
+                .add(i)
+                .write(None);
+        }
         ptr::addr_of_mut!((*state).receipt).write(None);
         ptr::addr_of_mut!((*state).transaction).write(MaybeUninit::uninit());
         ptr::addr_of_mut!((*state).transaction_live).write(false);
@@ -246,13 +262,17 @@ unsafe extern "C" fn ftm_host_rx(state: *mut State, data: *const u8, len: usize,
         clock: s.identity.clock,
         ticks: ns,
     };
-    let signal = match u32::from_le_bytes(*word) >> 27 {
+    let (signal, vector) = match u32::from_le_bytes(*word) >> 27 {
         4 => {
             let Ok(report) = TimingReport::parse(Span::linear(raw)) else {
                 s.table.discontinue();
                 return -4;
             };
-            s.table.report(s.identity.epoch, SERIAL, stamp, report)
+            let vector = report.input().rx_vector_candidate();
+            (
+                s.table.report(s.identity.epoch, SERIAL, stamp, report),
+                vector,
+            )
         }
         2 | 3 => {
             let Ok(rx) = mac_rx::parse(raw.chunks(7)) else {
@@ -283,10 +303,13 @@ unsafe extern "C" fn ftm_host_rx(state: *mut State, data: *const u8, len: usize,
                     s.terminal = true;
                 }
             }
-            signal
+            (signal, NonZeroU8::new(rx.rx_vector_sequence()))
         }
         _ => return 0,
     };
+    if let Some(vector) = vector.filter(|&v| s.table.retained(v)) {
+        s.candidate = Some(vector);
+    }
     if s.table.discontinued() {
         return -4;
     }
@@ -331,44 +354,148 @@ fn admit(s: &mut State, out: &mut Output, now: u64) -> Result<bool, i32> {
     out.frame_ns = frame.stamp.ticks;
     out.vector = u32::from(frame.vector.get());
     out.sequence = u32::from(u16::from_le_bytes(frame.sequence.to_wire()));
-    out.dialog = u32::from(frame.dialog().ok_or(-6)?.get());
+    out.dialog = frame.dialog().map_or(0, |v| u32::from(v.get()));
     out.report_serial = snapshot.owner().report.get();
     out.service_start = unsafe { ftm_host_now() };
     s.receipt = Some(receipt);
     Ok(true)
 }
 
-// No acknowledgement of an unpaired report, even on timeout. A protocol
-// terminal frame only schedules this one-report control; it is not an RF
-// or DMA producer fence. Every native owner guard remains in force.
+// Copy a physically retired measurement only after its original owner
+// has joined the peer claim, or for the terminal frame which has no
+// subsequent dialog. No raw interval is published as calibrated range.
+#[inline(never)]
+fn fill_measurement(
+    out: &mut Output,
+    measurement: wireless_mt7925::ftm::engine::ReportMeasurement,
+    history: wireless_mt7925::ftm::engine::EngineHistory,
+) {
+    let phy = measurement.input.phy;
+    out.phy[..7].copy_from_slice(&phy.words);
+    out.phy[7] = phy.width_config;
+    out.ancillary = measurement.input.ancillary;
+    out.residual = history.residual().unwrap_or(u32::MAX);
+    out.bias = measurement.input.bias;
+    out.estimate = i32::from(measurement.measurement.estimate.raw());
+    out.passes = u32::from(measurement.measurement.passes);
+    out.stages = u32::from(measurement.measurement.stages);
+    out.image = match measurement.image {
+        CoefficientImage::Normal => 1,
+        CoefficientImage::Inverted => 2,
+    };
+    out.selector = u32::from(measurement.input.report.selector);
+    out.first = measurement.correction.pair.first;
+    out.second = measurement.correction.pair.second;
+}
+
+#[inline(never)]
+fn join(s: &mut State, out: &mut Output, index: usize, now: u64) -> Result<bool, i32> {
+    let Some(pending) = s.pending[index].as_ref() else {
+        return Ok(true);
+    };
+    if pending.receipt.frame().dialog().is_none() {
+        let pending = s.pending[index].take().ok_or(-10)?;
+        let (measurement, history) = pending.retired.into_parts();
+        fill_measurement(out, measurement, history);
+        return Ok(true);
+    }
+    let Some(feedback) = s
+        .table
+        .take_feedback(
+            &pending.receipt,
+            Stamp {
+                clock: s.identity.clock,
+                ticks: now,
+            },
+            BUDGET,
+        )
+        .map_err(|_| -10)?
+    else {
+        return Ok(false);
+    };
+    let pending = s.pending[index].take().ok_or(-10)?;
+    let id = pending.receipt.frame().id;
+    let joined = pending
+        .receipt
+        .attribute_feedback(pending.retired, feedback, id)
+        .map_err(|_| -10)?;
+    let (measurement, history, feedback) = joined.into_parts();
+    fill_measurement(out, measurement, history);
+    out.feedback_ns = feedback.source().stamp.ticks;
+    out.feedback_dialog = feedback.source().dialog().map_or(0, |v| u32::from(v.get()));
+    out.feedback_token = u32::from(feedback.claim().token.get());
+    out.tod = feedback.claim().tod.ticks();
+    out.toa = feedback.claim().toa.ticks();
+    out.joined = 1;
+    Ok(true)
+}
+
+// No acknowledgement of an unpaired report, even on timeout. A completed
+// ingress pair schedules early service; a terminal frame schedules the
+// isolated lab's final check, not an RF/DMA producer fence.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn ftm_host_step(state: *mut State, out: *mut Output) -> i32 {
+unsafe extern "C" fn ftm_host_step(state: *mut State, outputs: *mut Output, early: bool) -> i32 {
     let s = unsafe { &mut *state };
-    let out = unsafe { &mut *out };
+    let out = unsafe { slice::from_raw_parts_mut(outputs, REPORTS) };
     if s.table.discontinued() {
         return -4;
     }
-    if !s.terminal {
+    if !early && !s.terminal {
         return 0;
     }
     let now = unsafe { ftm_host_now() };
     if !s.transaction_live {
-        match admit(s, out, now) {
-            Ok(true) => {}
-            Ok(false) => return 0,
-            Err(rc) => return rc,
+        if let Some(vector) = s.candidate {
+            if s.completed == REPORTS || !s.table.retained(vector) {
+                return -7;
+            }
+            if s.completed != 0 {
+                out[s.completed].device = out[0].device;
+                out[s.completed].route_start = out[s.completed - 1].ack_cutoff;
+            }
+            match admit(s, &mut out[s.completed], now) {
+                Ok(true) => {}
+                Ok(false) => return 0,
+                Err(rc) => return rc,
+            }
+        } else {
+            // Observe an unpaired physical latch before considering final
+            // restoration. If RX is delayed, preserve the snapshot and wait.
+            if !s.terminal || s.completed == 0 {
+                return 0;
+            }
+            match s.owner.observe(&mut s.registers, SERIAL, now, BUDGET) {
+                Ok(None) => {}
+                Ok(Some(_)) => return 0,
+                Err(_) => return -5,
+            }
+            // An early diagnostic requests eight frames including the
+            // terminal. Seven distinct nonterminal retirements are needed;
+            // otherwise the diagnostic times out and retains recovery holds.
+            if early && (s.next != REPORTS as u64 || s.completed < REPORTS - 1) {
+                return 0;
+            }
+            for i in 0..s.completed {
+                match join(s, &mut out[i], i, now) {
+                    Ok(true) => {}
+                    Ok(false) => return 0,
+                    Err(rc) => return rc,
+                }
+            }
+            if s.owner.restore(&mut s.registers, SERIAL).is_err() {
+                return -11;
+            }
+            out[s.completed - 1].restored = 1;
+            return 1;
         }
     }
     let Some(receipt) = s.receipt.as_ref() else {
         return -7;
     };
-    // SAFETY: admit_transaction initialized the storage before publishing
-    // transaction_live; no concurrent writer can enter the stop_machine owner.
     let tx = unsafe { s.transaction.assume_init_mut() };
     if !s.table.retained(receipt.frame().vector) {
         return -7;
     }
-    // The independently captured peer claim is consumed only after retirement.
     let retired = match s.owner.service(
         &mut s.registers,
         SERIAL,
@@ -381,67 +508,26 @@ unsafe extern "C" fn ftm_host_step(state: *mut State, out: *mut Output) -> i32 {
         Ok(Some(retired)) => retired,
         Err(_) => return -8,
     };
-    out.retired = 1;
+    let index = s.completed;
+    out[index].retired = 1;
     let Ok(cutoff) = s.owner.ingress_cutoff(SERIAL) else {
         return -9;
     };
-    out.ack_cutoff = cutoff;
+    out[index].ack_cutoff = cutoff;
     if !s.table.rearm(cutoff) {
         return -9;
     }
     let Some(receipt) = s.receipt.take() else {
         return -9;
     };
-    let feedback = s.table.take_feedback(
-        &receipt,
-        Stamp {
-            clock: s.identity.clock,
-            ticks: cutoff,
-        },
-        BUDGET,
-    );
-    let joined = feedback.ok().flatten().and_then(|feedback| {
-        let id = receipt.frame().id;
-        receipt.attribute_feedback(retired, feedback, id).ok()
-    });
-    let rc = if let Some(joined) = joined {
-        let (measurement, history, feedback) = joined.into_parts();
-        let phy = measurement.input.phy;
-        out.phy[..7].copy_from_slice(&phy.words);
-        out.phy[7] = phy.width_config;
-        out.ancillary = measurement.input.ancillary;
-        out.residual = history.residual().unwrap_or(u32::MAX);
-        out.bias = measurement.input.bias;
-        out.estimate = i32::from(measurement.measurement.estimate.raw());
-        out.passes = u32::from(measurement.measurement.passes);
-        out.stages = u32::from(measurement.measurement.stages);
-        out.image = match measurement.image {
-            CoefficientImage::Normal => 1,
-            CoefficientImage::Inverted => 2,
-        };
-        out.selector = u32::from(measurement.input.report.selector);
-        out.first = measurement.correction.pair.first;
-        out.second = measurement.correction.pair.second;
-        out.feedback_ns = feedback.source().stamp.ticks;
-        out.feedback_dialog = feedback.source().dialog().map_or(0, |v| u32::from(v.get()));
-        out.feedback_token = u32::from(feedback.claim().token.get());
-        out.tod = feedback.claim().tod.ticks();
-        out.toa = feedback.claim().toa.ticks();
-        out.joined = 1;
-        1
-    } else {
-        -10
-    };
-    // SAFETY: the live transaction was initialized exactly once.
+    s.pending[index] = Some(Pending { receipt, retired });
     unsafe { s.transaction.assume_init_drop() };
     s.transaction_live = false;
-    // Even absent peer feedback cannot justify discarding the physical
-    // route journal. Restore only via the original owner's exact idle guard.
-    if s.owner.restore(&mut s.registers, SERIAL).is_err() {
-        return -11;
-    }
-    out.restored = 1;
-    rc
+    s.candidate = None;
+    s.completed += 1;
+    // 2 is a physical retirement boundary, not a finished session.
+    // C closes the exact trace/ACK range before the next service call.
+    2
 }
 
 #[unsafe(no_mangle)]
