@@ -664,7 +664,7 @@ fn same_boot_tx_recovery_preserves_namespace_and_new_allocations() -> Result<(),
     let original = check(pool.reserve((11, Tracked(&dropped))))?;
     let original = check(pool.publish(original))?;
     let mut retired = Vec::new();
-    let mut round = 0;
+    let mut round = 0_u32;
     recovery_fixture::run_recoveries([a, b], &Rc::new(Cell::new(0)), 2, |permit| {
         if permit.setup().boot() != a {
             assert_eq!(
