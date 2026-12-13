@@ -47,6 +47,8 @@ pub enum Error {
     /// The nonempty station response's raw RF value does not map to the
     /// requested firmware band discriminator.
     Band,
+    /// The throughput formatter's arithmetic or raw ratio byte is inconsistent.
+    Derived,
 }
 
 impl From<tlv::Error> for Error {
@@ -237,19 +239,41 @@ impl Probe {
     ///
     /// # Errors
     /// Wrong captured envelope or sequence, incomplete diagnostic snapshot,
-    /// station RF value inconsistent with the requested discriminator, or
-    /// unexpected transport-control response.
+    /// station RF value inconsistent with the requested discriminator,
+    /// inconsistent throughput calculation, or unexpected transport-control response.
     pub fn decode_response(self, packet: &[u8], sequence: Sequence) -> Result<Record<'_>, Error> {
         let record = captured_response(packet, sequence)?;
         if let Some(selector) = self.selector() {
             let snapshot = record.snapshot(selector)?;
-            if let (Self::Station(requested), Snapshot::Complete(mut lines)) = (self, snapshot) {
-                let Some(Ok(Line::Station([_, rf_band, _]))) = lines.next() else {
-                    return Err(Error::Snapshot);
-                };
-                if ProbeBand::from_rf_band(rf_band) != Some(requested) {
-                    return Err(Error::Band);
+            match (self, snapshot) {
+                (Self::Station(requested), Snapshot::Complete(mut lines)) => {
+                    let Some(Ok(Line::Station([_, rf_band, _]))) = lines.next() else {
+                        return Err(Error::Snapshot);
+                    };
+                    if ProbeBand::from_rf_band(rf_band) != Some(requested) {
+                        return Err(Error::Band);
+                    }
                 }
+                (Self::Throughput, Snapshot::Complete(lines)) => {
+                    for line in lines {
+                        let Line::Throughput {
+                            values: [ratio, rx, estimate],
+                            ..
+                        } = line?
+                        else {
+                            return Err(Error::Snapshot);
+                        };
+                        // e0041152..e00411b2 loads an unsigned ratio byte and
+                        // raw rate word, multiplies in RV32, then divides
+                        // unsigned by 100. The format uses signed %d.
+                        let ratio = u32::from(u8::try_from(ratio).map_err(|_| Error::Derived)?);
+                        let computed = ratio.wrapping_mul(rx.cast_unsigned()) / 100;
+                        if estimate.cast_unsigned() != computed {
+                            return Err(Error::Derived);
+                        }
+                    }
+                }
+                _ => {}
             }
         } else if record.data != b"string\0" {
             return Err(Error::Snapshot);
