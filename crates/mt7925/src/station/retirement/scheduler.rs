@@ -3,9 +3,11 @@
 
 use super::{
     BssObservation, Layout,
-    bss::{recovery_fault, timer_links, timer_observation},
+    bss::{TimerLinks, recovery_fault, timer_links, timer_observation},
 };
 use crate::{firmware, station::BSS_COUNT};
+
+mod group;
 
 const GUARDS: [(u32, u32); 10] = [
     (0x0221_bf44, 2),
@@ -52,7 +54,11 @@ const SRAM_END: u32 = 0x0227_0000;
 const REQUEST_BUDGET: u32 = 16;
 
 fn guards<E>(read: &mut impl FnMut(u32) -> Result<u32, E>) -> Result<BssObservation, E> {
-    for (address, expected) in GUARDS.into_iter().chain(DEFERRED_GUARDS) {
+    for (address, expected) in GUARDS
+        .into_iter()
+        .chain(DEFERRED_GUARDS)
+        .chain(group::guards())
+    {
         match read(address)? {
             u32::MAX => return Ok(BssObservation::Unavailable),
             word if word != expected => return Ok(BssObservation::LayoutMismatch),
@@ -166,6 +172,35 @@ fn list<E>(
     )
 }
 
+fn armed_timer(links: TimerLinks, address: u32) -> bool {
+    links.marker == 0x89ab_cdef
+        && [links.next, links.previous].into_iter().all(|link| {
+            link != address && link.is_multiple_of(4) && (SRAM_START..SRAM_END).contains(&link)
+        })
+}
+
+fn member_vector<E>(
+    read: &mut impl FnMut(u32) -> Result<u32, E>,
+    bss: u8,
+    node: u32,
+) -> Result<BssObservation, E> {
+    let vector = read(node + 0xc)?;
+    let count = read(node + 0x10)?;
+    if count == u32::MAX {
+        return Ok(BssObservation::Unavailable);
+    }
+    Ok(
+        if node_membership(bss, true, vector, count)
+            && read(node + 0x10)? == count
+            && read(node + 0xc)? == vector
+        {
+            BssObservation::Clean
+        } else {
+            BssObservation::Pending
+        },
+    )
+}
+
 // The six fixed membership nodes each own an embedded WM timer. The
 // callback at e0067cc4 consumes its argument's +0xc BSS selectors and
 // +0x10 count, independently of whether that node is still on a radio list.
@@ -181,19 +216,12 @@ fn member_timer<E>(
     };
     let clean = if original.cancelled() {
         true
-    } else if original.marker == 0x89ab_cdef
-        && [original.next, original.previous].into_iter().all(|link| {
-            link != address && link.is_multiple_of(4) && (SRAM_START..SRAM_END).contains(&link)
-        })
-    {
-        let vector = read(node + 0xc)?;
-        let count = read(node + 0x10)?;
-        if count == u32::MAX {
-            return Ok(BssObservation::Unavailable);
+    } else if armed_timer(original, address) {
+        let observation = member_vector(read, bss, node)?;
+        if observation != BssObservation::Clean {
+            return Ok(observation);
         }
-        node_membership(bss, true, vector, count)
-            && read(node + 0x10)? == count
-            && read(node + 0xc)? == vector
+        true
     } else {
         false
     };
@@ -238,8 +266,8 @@ fn fixed<E>(read: &mut impl FnMut(u32) -> Result<u32, E>, bss: u8) -> Result<Bss
 impl Layout {
     /// Observe retirement from both radio scheduler member lists,
     /// four channel-request lists (including both radio-root lists),
-    /// six embedded member timers, three fixed selectors, five fixed active
-    /// rows and shared deferred
+    /// six embedded member timers, two indexed scheduling queues,
+    /// three fixed selectors, five fixed active rows and shared deferred
     /// queue idleness. The caller retains the original BSS and prevents reuse.
     ///
     /// The two recovery-bracketed observations check known firmware-owned
@@ -296,6 +324,10 @@ impl Layout {
                         return Ok(observation);
                     }
                 }
+            }
+            let observation = group::observe(read, bss)?;
+            if observation != BssObservation::Clean {
+                return Ok(observation);
             }
             let observation = fixed(read, bss)?;
             if observation != BssObservation::Clean {

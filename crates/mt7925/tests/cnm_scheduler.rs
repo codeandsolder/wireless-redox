@@ -21,6 +21,7 @@ fn sample(name: &str) -> Result<Registers, ()> {
     let mut sample = registers(include_str!("fixtures/cnm-request-wyse.txt"), name)?;
     sample.extend(deferred("DOWN")?);
     sample.extend(member_timers()?);
+    sample.extend(group_registers()?);
     Ok(sample)
 }
 
@@ -31,6 +32,20 @@ fn member_timers() -> Result<Registers, ()> {
         include_str!("fixtures/cnm-member-timers-archive.txt"),
         "ARCHIVE",
     )
+}
+
+const GROUP_CAPTURE: &str = include_str!("fixtures/cnm-group-timers-wyse.txt");
+
+fn group_registers() -> Result<Registers, ()> {
+    let mut group = registers(GROUP_CAPTURE, "ARCHIVE")?;
+    // Only the group-specific live words; earlier list captures keep
+    // their original independent member vectors and links.
+    group.extend(
+        registers(GROUP_CAPTURE, "INITIAL")?
+            .into_iter()
+            .filter(|(address, _)| (0x0225_e720..0x0225_ec40).contains(address)),
+    );
+    Ok(group)
 }
 
 fn registers(capture: &str, name: &str) -> Result<Registers, ()> {
@@ -79,6 +94,7 @@ fn observed_scheduler_references_and_bss_retirement() -> Result<(), ()> {
         let mut registers = registers(include_str!("fixtures/cnm-scheduler-wyse.txt"), phase)?;
         registers.extend(deferred("DOWN")?);
         registers.extend(member_timers()?);
+        registers.extend(group_registers()?);
         for (bss, retired) in (0..4).zip(expected) {
             assert_eq!(
                 observe(layout, bss, &registers),
@@ -370,5 +386,152 @@ fn detached_member_timer_retains_its_original_bss() -> Result<(), ()> {
         sample.insert(node + 0x44, u32::MAX);
         assert_eq!(observe(layout, 1, &sample)?, BssObservation::Unavailable);
     }
+    Ok(())
+}
+
+#[test]
+fn live_armed_member_timer_uses_exact_retained_vector() -> Result<(), ()> {
+    let layout = Layout::qualify(Digests::WYSE).ok_or(())?;
+    for phase in [
+        "SCAN 1 5", "SCAN 1 6", "SCAN 1 7", "SCAN 1 8", "SCAN 2 5", "SCAN 2 6", "SCAN 2 7",
+        "SCAN 2 8", "SCAN 3 5", "SCAN 3 6", "SCAN 3 7",
+    ] {
+        let captured = registers(GROUP_CAPTURE, phase)?;
+        let mut modeled = sample("DOWN")?;
+        // Preserve the original live timer/vector words, while modeling
+        // removal of all other owners. The captured timer was attached;
+        // the independently supplied empty member lists isolate it.
+        modeled.extend(captured);
+        assert_eq!(observe(layout, 0, &modeled)?, BssObservation::Pending);
+        for bss in 1..4 {
+            assert_eq!(observe(layout, bss, &modeled)?, BssObservation::Clean);
+        }
+    }
+    for phase in ["INITIAL", "DISCONNECTED"] {
+        let mut modeled = sample("DOWN")?;
+        modeled.extend(registers(GROUP_CAPTURE, phase)?);
+        assert_eq!(observe(layout, 0, &modeled)?, BssObservation::Clean);
+    }
+    Ok(())
+}
+
+// The original initialization fills a 30-slot permutation; the active
+// prefix may be reordered by the scheduling queue. Model a nontrivial
+// order so a direct linear entry scan cannot satisfy the contract.
+fn initialized_group(registers: &mut Registers, radio: u32, count: u32) -> u32 {
+    let base = 0x0225_e720 + 0x290 * radio;
+    registers.extend([
+        (base, 1),
+        (base + 0x208, count),
+        (base + 0x210, 0),
+        (base + 0x214, 0),
+        (base + 0x218, 0x0123_4567),
+        (base + 0x224, radio),
+        (base + 0x228, 0xe006_c86c),
+    ]);
+    // 7,3,0,1,2,4,5,6,8...29, then two adjacent unused bytes.
+    for (address, word) in (base + 0x1e8..base + 0x208).step_by(4).zip([
+        0x0100_0307,
+        0x0605_0402,
+        0x0b0a_0908,
+        0x0f0e_0d0c,
+        0x1312_1110,
+        0x1716_1514,
+        0x1b1a_1918,
+        0x0000_1d1c,
+    ]) {
+        registers.insert(address, word);
+    }
+    base
+}
+
+#[test]
+fn indexed_group_members_are_independent_of_list_and_timer_ownership() -> Result<(), ()> {
+    let layout = Layout::qualify(Digests::WYSE).ok_or(())?;
+    for (radio, member) in [(0, 0x0225_e0cc), (1, 0x0225_e3a4)] {
+        let mut modeled = sample("DOWN")?;
+        let base = initialized_group(&mut modeled, radio, 1);
+        let slot = base + 8 + 7 * 16;
+        modeled.extend([
+            (member + 0xc, 0x0000_0200),
+            (member + 0x10, 2),
+            (slot + 12, member),
+            // Non-indexed slot retains an older member reference.
+            (base + 8, 11),
+            (base + 20, member),
+        ]);
+        for kind in [10, 11, 12] {
+            modeled.insert(slot, kind);
+            assert_eq!(observe(layout, 0, &modeled)?, BssObservation::Pending);
+            assert_eq!(observe(layout, 2, &modeled)?, BssObservation::Pending);
+            assert_eq!(observe(layout, 1, &modeled)?, BssObservation::Clean);
+        }
+        // Scalar scheduling event payload can numerically equal a
+        // member address; it is not interpreted as a member pointer.
+        for kind in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 13, 14] {
+            modeled.insert(slot, kind);
+            assert_eq!(observe(layout, 0, &modeled)?, BssObservation::Clean);
+        }
+        modeled.insert(slot, 12);
+        modeled.insert(slot + 12, 0);
+        assert_eq!(observe(layout, 0, &modeled)?, BssObservation::Pending);
+        for kind in [10, 11] {
+            modeled.insert(slot, kind);
+            assert_eq!(observe(layout, 0, &modeled)?, BssObservation::Clean);
+        }
+        modeled.insert(base + 0x208, 0);
+        modeled.insert(slot, 12);
+        modeled.insert(slot + 12, member);
+        // No active index references the stale slot.
+        assert_eq!(observe(layout, 0, &modeled)?, BssObservation::Clean);
+    }
+    Ok(())
+}
+
+#[test]
+fn invalid_or_changing_group_queue_cannot_certify_retirement() -> Result<(), ()> {
+    let layout = Layout::qualify(Digests::WYSE).ok_or(())?;
+    let mut original = sample("DOWN")?;
+    let base = initialized_group(&mut original, 0, 1);
+    let slot = base + 8 + 7 * 16;
+    original.extend([
+        (slot, 11),
+        (slot + 12, 0x0225_e0cc),
+        (0x0225_e0d8, 2),
+        (0x0225_e0dc, 1),
+    ]);
+    assert_eq!(observe(layout, 0, &original)?, BssObservation::Clean);
+    for (address, value, expected) in [
+        (base + 0x208, 31, BssObservation::Pending),
+        (base + 0x1e8, 0x0100_0303, BssObservation::Pending),
+        (base + 0x1e8, 0x0100_031e, BssObservation::Pending),
+        (base + 0x218, 0, BssObservation::Pending),
+        (base + 0x228, 0, BssObservation::Pending),
+        (base + 0x228, 0xe006_7cc4, BssObservation::LayoutMismatch),
+        (slot, 15, BssObservation::Pending),
+        (slot + 12, 0x0225_e3a4, BssObservation::Pending),
+        (slot + 12, u32::MAX, BssObservation::Unavailable),
+        (0x0222_74c0, 0, BssObservation::LayoutMismatch),
+    ] {
+        let mut changed = original.clone();
+        changed.insert(address, value);
+        assert_eq!(observe(layout, 0, &changed)?, expected, "{address:x}");
+    }
+    let mut reads = 0;
+    assert_eq!(
+        layout.observe_cnm_scheduler(0, |address| {
+            if address == base + 0x208 {
+                reads += 1;
+                if reads == 2 {
+                    return Ok(0);
+                }
+            }
+            read(&original, address)
+        })?,
+        BssObservation::Pending
+    );
+    let mut partial_init = sample("DOWN")?;
+    partial_init.insert(base, 1);
+    assert_eq!(observe(layout, 0, &partial_init)?, BssObservation::Pending);
     Ok(())
 }
