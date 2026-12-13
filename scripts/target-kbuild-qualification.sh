@@ -65,12 +65,12 @@ wave7_preflight() (
             git diff --exit-code HEAD -- target-kbuild-qualification.sh wave7-production-package.sh \
                 wave7-package-tool.sh wave7-package-tools/Cargo.toml wave7-package-tools/Cargo.lock \
                 wave7-package-tools/src/bin/wave7-root-inventory/*.rs wave7-package-tools/src/bin/wave7-source-inventory/*.rs \
-                wave7-userspace-closure.py \
+                wave7-package-tools/src/bin/wave7-userspace-closure/*.rs \
                 ../kernel/probe/check-stack.sh
             sha256sum target-kbuild-qualification.sh wave7-production-package.sh \
                 wave7-package-tool.sh wave7-package-tools/Cargo.toml wave7-package-tools/Cargo.lock \
                 wave7-package-tools/src/bin/wave7-root-inventory/*.rs wave7-package-tools/src/bin/wave7-source-inventory/*.rs \
-                wave7-userspace-closure.py \
+                wave7-package-tools/src/bin/wave7-userspace-closure/*.rs \
                 ../kernel/probe/check-stack.sh
         ) > "$evidence/verifier.sha256"
     else
@@ -330,7 +330,7 @@ wave7_preflight() (
         "$apk" --root "$work/root" --no-cache --network=no --logfile=no --repositories-file /dev/null \
             info -e "$selected" >/dev/null
     done < "$work/runtime-packages"
-    uv run --offline --no-project python -B "$scripts/wave7-userspace-closure.py" \
+    "$scripts/wave7-package-tool.sh" "$work" wave7-userspace-closure \
         "$work/root" "$work/runtime-package-names" "$work/solved-userspace-closure.json"
     test -f "$work/root/usr/sbin/iw" && test -x "$work/root/usr/sbin/iw" && test ! -L "$work/root/usr/sbin/iw"
     if [ "$phase" = production ]; then

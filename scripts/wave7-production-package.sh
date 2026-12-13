@@ -333,7 +333,7 @@ check_userspace_package_dependencies() (
     mkdir "$work" || return 1
     sha256sum -c --quiet "$scratch/installed-archives.sha256" ||
         fail 'authenticated APK inputs changed before userspace graph construction'
-    uv run --offline --no-project python -B "$scripts/wave7-userspace-closure.py" package-graph \
+    "$scripts/wave7-package-tool.sh" "$scratch" wave7-userspace-closure package-graph \
         "$root" "$closure" "$apk" "$repo" "$scratch/installed-identities" "$work/graph.json" || return 1
     check_package_dependencies "$apk" "$repo" "$keys" "$scratch" "$arch" "$work" "$report"
 )
@@ -435,7 +435,7 @@ check_hostap_common_packages() (
         test -f "$root/$common" && test ! -L "$root/$common" ||
             fail 'missing regular shared hostap ucode library'
         cut -f1 "$dest/installed-identities" > "$dest/selected-packages"
-        uv run --offline --no-project python -B "$scripts/wave7-userspace-closure.py" \
+        "$scripts/wave7-package-tool.sh" "$work" wave7-userspace-closure \
             "$root" "$dest/selected-packages" "$dest/userspace.json" || return 1
         sha256sum -c --quiet "$dest/installed-archives.sha256" || return 1
     done
@@ -468,7 +468,7 @@ check_image_userspace() (
         fail 'authenticated APK inputs changed before image userspace gate'
     work=$(mktemp -d "$scratch/image-userspace.XXXXXXXX")
     trap 'rm -rf -- "$work"' EXIT
-    uv run --offline --no-project python -B "$scripts/wave7-userspace-closure.py" \
+    "$scripts/wave7-package-tool.sh" "$work" wave7-userspace-closure \
         "$root" "$scratch/selected-packages" "$evidence/userspace-closure.json" || return 1
     check_userspace_package_dependencies "$apk" "$root" "$repo" "$keys" "$scratch" "$arch" \
         "$evidence/userspace-closure.json" "$evidence/userspace-package-dependencies.json" || return 1

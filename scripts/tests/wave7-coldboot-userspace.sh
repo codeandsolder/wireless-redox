@@ -177,23 +177,53 @@ done
 target "$root/usr/sbin/iw" --version | rg '^iw version [0-9]'
 # Qualify the actual dynamically loaded wireless extensions as well as
 # ordinary applets. Work only on a private copy for the negative cases.
-closure="$(dirname "$(realpath "$0")")/../wave7-userspace-closure.py"
+closure="$(dirname "$(realpath "$0")")/../wave7-package-tool.sh"
 uv run --offline --no-project python -B - "$closure" "$root" "$work" <<'PY'
 from pathlib import Path
 import re
-import runpy
+import json
 import shutil
 import subprocess
 import sys
 
 implementation, image, scratch = map(Path, sys.argv[1:])
-audit = runpy.run_path(str(implementation))
 root = image.resolve(strict=True)
 packages = [line.removeprefix("P:") for line in
             (root / "lib/apk/db/installed").read_text().splitlines()
             if line.startswith("P:")]
-required = audit["required_ucode_modules"](packages)
-plugins, failures = audit["runtime_plugins"](root, required)
+# Exercise the compiled production verifier's independent scopes; Python
+# only arranges mutation fixtures and assertions, never decodes bytecode.
+def inspect(kind, *args):
+    result = subprocess.run(
+        [str(implementation), str(scratch), "wave7-userspace-closure",
+         "inspect", kind, *map(str, args)], check=True,
+        capture_output=True, text=True)
+    return json.loads(result.stdout)
+
+
+def loader_closure(root, owner, plugin=None):
+    return inspect("loader", root, owner, *([] if plugin is None else [plugin]))
+
+
+def runtime_plugins(root, required):
+    return inspect("plugins", root, json.dumps(sorted(required)))
+
+
+def wireless_script_closure(root, scratch):
+    return inspect("scripts", root, scratch)
+
+
+def embedded_ucode_scopes(root, scripts):
+    return inspect("embedded", root, json.dumps(scripts))
+
+
+def ucode_module_exports(root, relative):
+    return inspect("exports", root, relative)
+
+
+required = {name.removeprefix("ucode-mod-") for name in packages
+            if name.startswith("ucode-mod-")}
+plugins, failures = runtime_plugins(root, required)
 assert not failures, failures
 for name in ("nl80211", "rtnl", "ubus"):
     record = next(p for p in plugins if p["file"] == f"usr/lib/ucode/{name}.so")
@@ -209,9 +239,9 @@ original = module.read_bytes()
 def reject(reason):
     # The unmodified original ucode executable still resolves, so an
     # executable-only verifier cannot detect these extension failures.
-    _, ordinary_failures = audit["loader_closure"](candidate, Path("usr/bin/ucode"))
+    _, ordinary_failures = loader_closure(candidate, Path("usr/bin/ucode"))
     assert not ordinary_failures, ordinary_failures
-    _, errors = audit["runtime_plugins"](candidate, required)
+    _, errors = runtime_plugins(candidate, required)
     assert any(e.get("file") == str(relative) and reason(e) for e in errors), errors
 
 
@@ -219,7 +249,7 @@ module.unlink()
 reject(lambda e: e.get("reason") == "selected ucode extension absent")
 # A real AArch64 DSO may link successfully but is not a ucode extension.
 shutil.copyfile(candidate / "lib/libustream-ssl.so", module)
-record, errors = audit["loader_closure"](candidate, Path("usr/bin/ucode"), relative)
+record, errors = loader_closure(candidate, Path("usr/bin/ucode"), relative)
 assert not errors, errors
 reject(lambda e: e.get("reason") == "target ucode initialization failed")
 # Modify only a real DT_NEEDED name in the extension's dynamic string
@@ -240,14 +270,14 @@ assert optional in required
 optional_module = candidate / "usr/lib/ucode" / f"{optional}.so"
 optional_bytes = optional_module.read_bytes()
 optional_module.unlink()
-_, errors = audit["runtime_plugins"](candidate, required)
+_, errors = runtime_plugins(candidate, required)
 assert any(e.get("file") == "usr/lib/ucode/digest.so" and
            e.get("reason") == "selected ucode extension absent" for e in errors), errors
 optional_module.write_bytes(optional_bytes)
-_, errors = audit["runtime_plugins"](candidate, required)
+_, errors = runtime_plugins(candidate, required)
 assert not errors, errors
 print("WAVE7_ACTUAL_RUNTIME_EXTENSION_CONTRACT_PASS")
-scripts, errors = audit["wireless_script_closure"](root, scratch)
+scripts, errors = wireless_script_closure(root, scratch)
 assert not errors, errors
 entry = "lib/netifd/wireless/mac80211.sh"
 record = next(s for s in scripts if s["file"] == entry)
@@ -262,7 +292,7 @@ assert {"usr/lib/ucode/fs.so", "usr/lib/ucode/nl80211.so",
 assert "usr/lib/ucode/ubus.so" in hostap["runtime_modules"], hostap
 assert {"readfile", "open", "access"} <= set(
     hostap["named_native_imports"]["usr/lib/ucode/fs.so"]), hostap
-embedded, errors = audit["embedded_ucode_scopes"](root, scripts)
+embedded, errors = embedded_ucode_scopes(root, scripts)
 assert not errors, errors
 assert {scope["file"] for scope in embedded} == {
     "usr/lib/ucode/" + name + ".so"
@@ -278,12 +308,12 @@ fs_module = candidate / "usr/lib/ucode/fs.so"
 fs_original = fs_module.read_bytes()
 assert fs_original.count(b"readfile\0") == 1
 fs_module.write_bytes(fs_original.replace(b"readfile\0", b"readfake\0"))
-record, errors = audit["loader_closure"](candidate, Path("usr/bin/ucode"),
+record, errors = loader_closure(candidate, Path("usr/bin/ucode"),
                                        Path("usr/lib/ucode/fs.so"))
 assert not errors, errors
-exports, errors = audit["ucode_module_exports"](candidate, Path("usr/lib/ucode/fs.so"))
+exports, errors = ucode_module_exports(candidate, Path("usr/lib/ucode/fs.so"))
 assert not errors and "readfake" in exports and "readfile" not in exports, errors
-_, errors = audit["wireless_script_closure"](candidate, scratch)
+_, errors = wireless_script_closure(candidate, scratch)
 assert any(error.get("file") == hostap["file"] and
            error.get("reason") == "missing named native ucode exports" and
            "readfile" in error.get("missing", []) for error in errors), errors
@@ -293,15 +323,15 @@ fs_module.write_bytes(fs_original)
 wpad = candidate / "usr/sbin/wpad"
 wpad_original = wpad.read_bytes()
 shutil.copyfile(candidate / "bin/busybox", wpad)
-_, errors = audit["loader_closure"](candidate, Path("usr/sbin/wpad"))
+_, errors = loader_closure(candidate, Path("usr/sbin/wpad"))
 assert not errors, errors
-_, errors = audit["runtime_plugins"](candidate, required)
+_, errors = runtime_plugins(candidate, required)
 assert not errors, errors
-_, errors = audit["embedded_ucode_scopes"](candidate, scripts)
+_, errors = embedded_ucode_scopes(candidate, scripts)
 assert any(error.get("file") == "usr/lib/ucode/fs.so" and
            error.get("status", 0) != 0 for error in errors), errors
 wpad.write_bytes(wpad_original)
-_, errors = audit["embedded_ucode_scopes"](candidate, scripts)
+_, errors = embedded_ucode_scopes(candidate, scripts)
 assert not errors, errors
 print("WAVE7_EMBEDDED_UCODE_AND_NAMED_EXPORT_CONTRACT_PASS")
 # Compile real target bytecode for direct, escaped and nested requires.
@@ -312,10 +342,19 @@ compiled = scratch / "requires.ucb"
 
 def compile_requirements(text):
     source.write_text(text)
-    subprocess.run([*audit["target_command"](root), str(root / "usr/bin/ucode"),
+    subprocess.run(["qemu-aarch64", "-L", str(root),
+                    str(root / "lib/ld-musl-aarch64.so.1"), "--library-path",
+                    f"{root}/lib:{root}/usr/lib", str(root / "usr/bin/ucode"),
                     "-s", "-c,no-interp", "-o", str(compiled), str(source)],
                    check=True)
-    return audit["bytecode_requirements"](compiled.read_bytes())[0]
+    result = subprocess.run(
+        [str(implementation), str(scratch), "wave7-userspace-closure",
+         "inspect", "bytecode", str(compiled)], capture_output=True, text=True)
+    if result.returncode:
+        raise ValueError(result.stderr)
+    (requirements, _), failures = json.loads(result.stdout)
+    assert not failures, failures
+    return set(requirements)
 
 
 assert compile_requirements(r'''// require("absent")
@@ -339,7 +378,7 @@ for text in ('let name = "ubus"; require(name);', 'let load = require; load("ubu
 ubus = candidate / "usr/lib/ucode/ubus.so"
 ubus_bytes = ubus.read_bytes()
 ubus.unlink()
-_, errors = audit["wireless_script_closure"](candidate, scratch)
+_, errors = wireless_script_closure(candidate, scratch)
 assert any(e.get("file") == hostap["file"] and
            e.get("reason") == "unqualified runtime ucode require" and
            "ubus" in e.get("detail", "") for e in errors), errors
@@ -352,7 +391,7 @@ original_script = library.read_bytes()
 
 
 def reject_script(reason):
-    _, failures = audit["wireless_script_closure"](candidate, scratch)
+    _, failures = wireless_script_closure(candidate, scratch)
     assert any(e.get("file") == entry and e.get("reason") == reason
                for e in failures), failures
 
@@ -393,7 +432,7 @@ fs_bytes = fs.read_bytes()
 fs.unlink()
 reject_script("target wireless script compilation failed")
 fs.write_bytes(fs_bytes)
-_, errors = audit["wireless_script_closure"](candidate, scratch)
+_, errors = wireless_script_closure(candidate, scratch)
 assert not errors, errors
 print("WAVE7_ACTUAL_WIRELESS_SCRIPT_CLOSURE_PASS")
 PY
