@@ -164,6 +164,12 @@ fn check_closed_allocation(arena: &TestArena, allocation: AllocationId) -> Resul
     Ok(i)
 }
 
+fn failed_flush(status: Status) -> Result<Status, String> {
+    let mut raw = [0; 12];
+    raw[..4].copy_from_slice(&(u32::from(status.number().get()) | (2 << 26)).to_le_bytes());
+    check(Status::parse(Kind::FlushCache.status_tag(), &raw))
+}
+
 fn retire(arena: &mut TestArena, installed: usize) -> Result<(), String> {
     let backend = Backend::default();
     let source = Source::new(check(Geometry::new(4, 48))?, backend.clone());
@@ -196,9 +202,7 @@ fn retire(arena: &mut TestArena, installed: usize) -> Result<(), String> {
         // cache line to be invalidated again before its memory can be freed.
         let failure = !failed_once && status.kind() == Kind::FlushCache;
         let status = if failure {
-            let mut raw = [0; 12];
-            raw[..4].copy_from_slice(&(u32::from(status.number().get()) | (2 << 26)).to_le_bytes());
-            check(Status::parse(Kind::FlushCache.status_tag(), &raw))?
+            failed_flush(status)?
         } else {
             status
         };
