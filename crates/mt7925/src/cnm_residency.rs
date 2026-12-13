@@ -309,14 +309,14 @@ impl Binding {
 
     #[inline(never)]
     fn resolve(registry: &Registry, peer: Station, link: Link) -> Result<Self, Error> {
-        Self::from_client(registry, peer, link, Client::resolve(registry, peer)?)
+        Self::from_client(registry, peer, link, &Client::resolve(registry, peer)?)
     }
 
     fn from_client(
         registry: &Registry,
         peer: Station,
         link: Link,
-        client: Client,
+        client: &Client,
     ) -> Result<Self, Error> {
         if client.lifetime != link.incarnation {
             return Err(Error::Link);
@@ -387,7 +387,7 @@ impl Binding {
                 id,
                 incarnation: rx.lifetime,
             },
-            client,
+            &client,
         )
     }
 }
