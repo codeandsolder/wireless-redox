@@ -1013,6 +1013,7 @@ impl<S: core::ops::DerefMut<Target = TransportSlot>> Ingress<S> {
             ControlPhase::Prepared
             | ControlPhase::Awaiting
             | ControlPhase::Running
+            | ControlPhase::MloTornDown
             | ControlPhase::Suspended => Ok(None),
             ControlPhase::Faulted => Err(Error::Closed),
         }

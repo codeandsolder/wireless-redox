@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Original hardware-group MLO setup, independently of VDEV/MLD association.
+//! Original hardware-group MLO setup and retirement, independently of VDEV/MLD association.
 //!
 //! The installed stock067 encoder uses the eight-byte setup fixed body,
 //! not the longer fixed body in later QSDK headers. READY follows all
@@ -19,9 +19,9 @@ pub enum Error {
     Foreign,
     /// Duplicate or premature group transition.
     State,
-    /// Malformed setup-complete event.
+    /// Malformed group completion event.
     Wire,
-    /// Firmware rejected setup; preserve its original status.
+    /// Firmware rejected the command; preserve its original status.
     Rejected(u32),
 }
 
@@ -149,6 +149,85 @@ pub struct Published {
 impl Published {
     pub(crate) const fn new(permit: Ready, ticket: ControlTicket) -> Self {
         Self { permit, ticket }
+    }
+}
+
+/// Host-initiated teardown of an originally published local MLO READY.
+/// This is not a request for partner UMAC reset or ERP standby.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Teardown(Published);
+
+impl Teardown {
+    pub(crate) const fn new(published: Published) -> Self {
+        Self(published)
+    }
+
+    /// The original firmware radio, not an arbitrary PDEV selector.
+    #[must_use]
+    pub const fn radio(self) -> Radio {
+        self.0.permit.0.setup.radio
+    }
+
+    /// Exact stock067 host-initiated teardown fixed command.
+    #[must_use]
+    pub fn encode(self) -> [u8; 24] {
+        let words = [
+            MessageId::MLO_TEARDOWN.get(),
+            0x03cc_0010,
+            self.radio().firmware_pdev,
+            1, // host initiated
+            0, // no partner reset
+            0, // no ERP standby
+        ];
+        let mut output = [0; 24];
+        for (bytes, word) in output.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+            bytes.copy_from_slice(&word.to_le_bytes());
+        }
+        output
+    }
+}
+
+/// Correlated successful teardown response; no physical DMA-fence authority.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TeardownReceipt {
+    command: Teardown,
+    ticket: ControlTicket,
+}
+
+impl TeardownReceipt {
+    pub(crate) fn accept(
+        command: Teardown,
+        ticket: ControlTicket,
+        payload: &[u8],
+    ) -> Result<Self, Error> {
+        let message = Message::parse(payload).map_err(|_| Error::Wire)?;
+        if message.header.id != MessageId::MLO_TEARDOWN_COMPLETE {
+            return Err(Error::Wire);
+        }
+        let mut records = message.tlvs.iter();
+        let fixed = records.next().ok_or(Error::Wire)?;
+        if fixed.tag != Tag(0x3cd) || fixed.value.len() != 8 || records.next().is_some() {
+            return Err(Error::Wire);
+        }
+        let mut words = fixed.words().map_err(|_| Error::Wire)?;
+        let pdev = words.next().ok_or(Error::Wire)?;
+        let status = words.next().ok_or(Error::Wire)?;
+        if pdev != command.radio().firmware_pdev
+            || ticket.boot() != command.radio().boot
+            || ticket.sequence() <= command.0.ticket.sequence()
+        {
+            return Err(Error::Foreign);
+        }
+        if status != 0 {
+            return Err(Error::Rejected(status));
+        }
+        Ok(Self { command, ticket })
+    }
+
+    /// Original one-shot local teardown publication ticket.
+    #[must_use]
+    pub const fn ticket(self) -> ControlTicket {
+        self.ticket
     }
 }
 

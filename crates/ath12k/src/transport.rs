@@ -326,6 +326,8 @@ pub enum ControlPhase {
     /// The original firmware acknowledged terminal HTC suspension.
     /// No new commands may publish; this is not a physical DMA fence.
     Suspended,
+    /// Original MLO teardown acknowledged; only terminal suspension may follow.
+    MloTornDown,
     /// Control traffic is permanently closed for this boot.
     Faulted,
 }
@@ -458,6 +460,7 @@ enum Operation {
     WmiInit(wmi_init::Plan),
     MloSetup(crate::wmi_mlo_setup::Setup),
     MloReady(crate::wmi_mlo_setup::Ready),
+    MloTeardown(crate::wmi_mlo_setup::Teardown),
     HttVersion {
         endpoint: Endpoint,
         metadata: htt::MetadataVersion,
@@ -505,6 +508,7 @@ enum Lane {
     Awaiting(Command),
     Running,
     Suspended(ControlTicket),
+    MloTornDown,
     Faulted,
 }
 
@@ -1327,6 +1331,7 @@ pub struct Transport {
 
     mlo_setup: Option<crate::wmi_mlo_setup::Receipt>,
     mlo_ready: Option<crate::wmi_mlo_setup::Published>,
+    mlo_teardown: Option<crate::wmi_mlo_setup::TeardownReceipt>,
     recovery_setup: Option<htt::umac_recovery::Setup>,
     recovery_start: Option<htt::umac_recovery::Start>,
     dfs_offload: Option<ControlTicket>,
@@ -1405,6 +1410,7 @@ impl TransportSlot {
 
             mlo_setup: None,
             mlo_ready: None,
+            mlo_teardown: None,
             recovery_setup: None,
             recovery_start: None,
             dfs_offload: None,
@@ -1569,6 +1575,7 @@ impl Transport {
             Lane::Awaiting(_) => ControlPhase::Awaiting,
             Lane::Running => ControlPhase::Running,
             Lane::Suspended(_) => ControlPhase::Suspended,
+            Lane::MloTornDown => ControlPhase::MloTornDown,
             Lane::Faulted => ControlPhase::Faulted,
         }
     }
@@ -2109,56 +2116,101 @@ impl Transport {
         }
     }
 
-    /// Reserve terminal suspension of the original acknowledged PDEV.
-    /// The caller must first close and join upper submission producers,
-    /// while keeping the original HTC receive lane alive. The target's
-    /// cookie-less HTC ACK is a transport observation, not a DMA fence.
-    /// Ordinary ingress is retired during this transaction; a cancelled
-    /// unpublished command may be retried, not used to resume runtime.
-    /// No resume or second suspend can publish after acknowledgement.
-    ///
-    /// # Errors
-    /// Requires an acknowledged radio, idle host command reservations,
-    /// no active scan/VDEV or pending key/monitor command, and credits.
-    pub fn prepare_pdev_suspend(&mut self) -> Result<CommandFrame<24>, Error> {
-        let ready = self.radio_ready().ok_or(Error::RadioNotReady)?;
-        // Both deployed Wave7 images admit selector 1 for the original
-        // local PDEV; selector 0 broadcasts, other selectors are rejected.
-        if ready.radio().firmware_pdev != 1 {
-            return Err(Error::WrongRadioPlan);
+    /// Primary WMI endpoint for terminal control only, after upper admission
+    /// has closed. Does not expose a runtime-ready radio after teardown.
+    #[must_use]
+    pub fn terminal_endpoint(&self) -> Option<Endpoint> {
+        if matches!(self.lane, Lane::Running | Lane::MloTornDown) {
+            self.radio_ready.map(|ready| ready.plan().endpoint())
+        } else {
+            None
         }
+    }
+
+    fn terminal_idle(&self) -> Result<(), Error> {
         if self.endpoints.iter().any(|state| state.reserved != 0)
             || !self.vdevs.regulatory_idle()
             || self.scan_pending.is_some()
             || self.scan_state().is_some()
             || self.key_peer.is_some()
             || self.monitor_pending.is_some()
+            || self.tx_monitor_pending.is_some()
+            || self.scope.is_some()
         {
             return Err(Error::ControlState);
         }
-        let payload = crate::wmi_suspend::command(ready.radio());
-        self.prepare_command(Operation::PdevSuspend, ready.plan().endpoint(), &payload)
+        Ok(())
     }
 
-    /// Terminal suspend owns the original receive lane from preparation
-    /// through acknowledgement. Service payloads no longer enter ordinary
-    /// runtime consumers; only HTC control notifications and credits remain.
+    /// Reserve the original local MLO teardown after closing and joining
+    /// all upper producers. Keep the original CE/WMI reply lane live.
+    ///
+    /// # Errors
+    /// Requires an original READY publication and an idle control lane.
+    pub fn prepare_mlo_teardown(&mut self) -> Result<CommandFrame<32>, Error> {
+        let ready = self.radio_ready().ok_or(Error::RadioNotReady)?;
+        let command =
+            crate::wmi_mlo_setup::Teardown::new(self.mlo_ready.ok_or(Error::ControlState)?);
+        if command.radio() != ready.radio() || self.mlo_teardown.is_some() {
+            return Err(Error::ControlState);
+        }
+        self.terminal_idle()?;
+        self.prepare_command(
+            Operation::MloTeardown(command),
+            ready.plan().endpoint(),
+            &command.encode(),
+        )
+    }
+
+    /// The exact original teardown receipt still owns the terminal lane.
     #[must_use]
-    pub const fn terminal_suspend_active(&self) -> bool {
+    pub fn mlo_teardown_acknowledged(&self, ticket: ControlTicket) -> bool {
+        self.lane == Lane::MloTornDown
+            && self
+                .mlo_teardown
+                .is_some_and(|receipt| receipt.ticket() == ticket)
+    }
+
+    /// Reserve terminal suspension of the original acknowledged PDEV.
+    /// On a configured MLO radio, its teardown must first be acknowledged.
+    /// The caller must have closed and joined upper producers. Neither
+    /// acknowledgement is a physical DMA-fence witness.
+    ///
+    /// # Errors
+    /// Requires idle host reservations, valid terminal state and credits.
+    pub fn prepare_pdev_suspend(&mut self) -> Result<CommandFrame<24>, Error> {
+        let endpoint = self.terminal_endpoint().ok_or(Error::RadioNotReady)?;
+        let ready = self.radio_ready.ok_or(Error::RadioNotReady)?;
+        if ready.radio().firmware_pdev != 1 {
+            return Err(Error::WrongRadioPlan);
+        }
+        if self.mlo_ready.is_some() && self.lane != Lane::MloTornDown {
+            return Err(Error::ControlState);
+        }
+        self.terminal_idle()?;
+        let payload = crate::wmi_suspend::command(ready.radio());
+        self.prepare_command(Operation::PdevSuspend, endpoint, &payload)
+    }
+
+    /// Terminal control owns the original receive lane. Ordinary service
+    /// payloads cannot enter runtime consumers once retirement is prepared.
+    #[must_use]
+    pub const fn terminal_control_active(&self) -> bool {
         matches!(
             self.lane,
             Lane::Prepared(Command {
-                operation: Operation::PdevSuspend,
+                operation: Operation::PdevSuspend | Operation::MloTeardown(_),
                 ..
             }) | Lane::Awaiting(Command {
-                operation: Operation::PdevSuspend,
+                operation: Operation::PdevSuspend | Operation::MloTeardown(_),
                 ..
-            }) | Lane::Suspended(_)
+            }) | Lane::MloTornDown
+                | Lane::Suspended(_)
         )
     }
 
     /// Whether this exact original publication received an HTC suspend ACK
-    /// and has not subsequently received a wakeup or other invalidating event.
+    /// and has not subsequently received an invalidating event.
     #[must_use]
     pub fn suspend_acknowledged(&self, ticket: ControlTicket) -> bool {
         self.lane == Lane::Suspended(ticket)
@@ -5026,6 +5078,7 @@ impl Transport {
             Operation::WmiInit(_)
             | Operation::MloSetup(_)
             | Operation::MloReady(_)
+            | Operation::MloTeardown(_)
             | Operation::HttVersion { .. }
             | Operation::UmacRecoverySetup(_)
             | Operation::UmacRecoveryStart(_)
@@ -5033,13 +5086,14 @@ impl Transport {
             | Operation::PpduStats { .. }
             | Operation::DfsOffload
             | Operation::CalibrationVersion
-            | Operation::PdevSuspend
             | Operation::MonitorFilter(_)
             | Operation::TxMonitor(_)
             | Operation::Country { .. }
             | Operation::ScanBatch { .. }
             | Operation::ScanStart { .. }
             | Operation::ScanStop(_) => Lane::Running,
+            Operation::PdevSuspend if self.mlo_teardown.is_some() => Lane::MloTornDown,
+            Operation::PdevSuspend => Lane::Running,
             _ => Lane::Connecting,
         };
         if self.lane != expected {
@@ -5367,6 +5421,7 @@ impl Transport {
             Operation::Connect { .. }
             | Operation::WmiInit(_)
             | Operation::MloSetup(_)
+            | Operation::MloTeardown(_)
             | Operation::HttVersion { .. }
             | Operation::PdevSuspend => Lane::Awaiting(command),
             Operation::Country { .. } => {
@@ -5633,6 +5688,7 @@ impl Transport {
                     Operation::WmiInit(_)
                     | Operation::MloSetup(_)
                     | Operation::MloReady(_)
+                    | Operation::MloTeardown(_)
                     | Operation::HttVersion { .. }
                     | Operation::UmacRecoverySetup(_)
                     | Operation::UmacRecoveryStart(_)
@@ -5640,9 +5696,15 @@ impl Transport {
                     | Operation::PpduStats { .. }
                     | Operation::DfsOffload
                     | Operation::CalibrationVersion
-                    | Operation::PdevSuspend
                     | Operation::Country { .. }
                     | Operation::ScanBatch { .. } => self.lane = Lane::Running,
+                    Operation::PdevSuspend => {
+                        self.lane = if self.mlo_teardown.is_some() {
+                            Lane::MloTornDown
+                        } else {
+                            Lane::Running
+                        };
+                    }
                     Operation::Connect { .. } | Operation::Setup => self.lane = Lane::Connecting,
                 },
             }
@@ -6082,7 +6144,7 @@ impl Transport {
         match profile.receive {
             crate::ce_profile::Receive::Htc => self.receive_htc(pipe, bytes, peers),
             crate::ce_profile::Receive::Htt => {
-                if self.terminal_suspend_active() {
+                if self.terminal_control_active() {
                     return Ok(Inbound::Discard);
                 }
                 if bytes.first() == Some(&0) {
@@ -6114,10 +6176,23 @@ impl Transport {
     // CE extent validation or HTC parsing, invalidate the same receipt.
     pub(crate) fn lost_receive(&mut self, boot: BootIdentity, pipe: u8) {
         if boot == self.boot
-            && self.terminal_suspend_active()
-            && self
+            && self.terminal_control_active()
+            && (self
                 .binding(Endpoint::CONTROL)
                 .is_some_and(|binding| binding.rx_pipe == pipe)
+                || (matches!(
+                    self.lane,
+                    Lane::Prepared(Command {
+                        operation: Operation::MloTeardown(_),
+                        ..
+                    }) | Lane::Awaiting(Command {
+                        operation: Operation::MloTeardown(_),
+                        ..
+                    }) | Lane::MloTornDown
+                ) && self
+                    .radio_ready
+                    .and_then(|ready| self.binding(ready.plan().endpoint()))
+                    .is_some_and(|binding| binding.rx_pipe == pipe)))
         {
             self.lane = Lane::Faulted;
         }
@@ -6141,11 +6216,32 @@ impl Transport {
         if binding.rx_pipe != pipe {
             return Err(Error::WrongPipe);
         }
-        if self.terminal_suspend_active() {
+        if self.terminal_control_active() {
             let result = if frame.payload.is_empty() {
                 self.apply_credits(frame.trailer).map(|()| Inbound::Credits)
             } else if endpoint == Endpoint::CONTROL {
                 self.receive_control(frame.payload, frame.trailer)
+            } else if WMI_SERVICES.contains(&binding.service)
+                && frame.payload.len() < 4
+                && matches!(
+                    self.lane,
+                    Lane::Prepared(Command {
+                        operation: Operation::MloTeardown(_),
+                        ..
+                    }) | Lane::Awaiting(Command {
+                        operation: Operation::MloTeardown(_),
+                        ..
+                    }) | Lane::MloTornDown
+                )
+            {
+                Err(Error::MloSetup(crate::wmi_mlo_setup::Error::Wire))
+            } else if WMI_SERVICES.contains(&binding.service)
+                && frame.payload.first_chunk::<4>().is_some_and(|header| {
+                    wmi::Header::from_wire(*header).id == wmi::MessageId::MLO_TEARDOWN_COMPLETE
+                })
+            {
+                self.accept_mlo_teardown(endpoint, frame.payload, frame.trailer)
+                    .map(|()| Inbound::Discard)
             } else {
                 self.apply_credits(frame.trailer).map(|()| Inbound::Discard)
             };
@@ -6188,6 +6284,10 @@ impl Transport {
                     id if wmi_startup::is_discovery(id) => {
                         self.accept_discovery(endpoint, frame.payload, frame.trailer)?;
                         return Ok(service);
+                    }
+                    wmi::MessageId::MLO_TEARDOWN_COMPLETE => {
+                        self.accept_mlo_teardown(endpoint, frame.payload, frame.trailer)?;
+                        return Ok(Inbound::Discard);
                     }
                     wmi::MessageId::MLO_SETUP_COMPLETE => {
                         self.accept_mlo_setup(endpoint, frame.payload, frame.trailer)?;
@@ -6485,18 +6585,7 @@ impl Transport {
                 };
                 Ok(Inbound::Control(control))
             }
-            htc::Control::Wakeup
-                if matches!(
-                    self.lane,
-                    Lane::Prepared(Command {
-                        operation: Operation::PdevSuspend,
-                        ..
-                    }) | Lane::Awaiting(Command {
-                        operation: Operation::PdevSuspend,
-                        ..
-                    }) | Lane::Suspended(_)
-                ) =>
-            {
+            htc::Control::Wakeup if self.terminal_control_active() => {
                 // No wake/resume transition is owned by terminal retirement.
                 self.lane = Lane::Faulted;
                 self.apply_credits(trailer)?;
@@ -6908,6 +6997,42 @@ impl Transport {
             self.lane = Lane::Faulted;
         }
         Ok(receipt)
+    }
+
+    fn accept_mlo_teardown(
+        &mut self,
+        endpoint: Endpoint,
+        payload: &[u8],
+        trailer: Trailer<'_>,
+    ) -> Result<(), Error> {
+        let result = (|| {
+            let Lane::Awaiting(Command {
+                operation: Operation::MloTeardown(command),
+                ticket,
+            }) = self.lane
+            else {
+                return Err(Error::ControlState);
+            };
+            let ready = self.radio_ready.ok_or(Error::RadioNotReady)?;
+            if endpoint != ready.plan().endpoint() || command.radio() != ready.radio() {
+                return Err(Error::InvalidService);
+            }
+            let receipt = crate::wmi_mlo_setup::TeardownReceipt::accept(command, ticket, payload)
+                .map_err(Error::MloSetup)?;
+            self.apply_credits(trailer)?;
+            Ok(receipt)
+        })();
+        match result {
+            Ok(receipt) => {
+                self.mlo_teardown = Some(receipt);
+                self.lane = Lane::MloTornDown;
+                Ok(())
+            }
+            Err(error) => {
+                self.lane = Lane::Faulted;
+                Err(error)
+            }
+        }
     }
 
     fn accept_mlo_setup(
