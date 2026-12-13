@@ -408,7 +408,7 @@ check_installed_package_identities() (
 # their own exact signed package closure. A combined image can otherwise
 # conceal an unconditional import supplied by an unrelated package.
 check_hostap_common_packages() (
-    local apk=$1 repo=$2 keys=$3 arch=$4 work=$5 wpad_version=$6 wifi_version=$7 report=$8
+    local apk=$1 repo=$2 keys=$3 arch=$4 work=$5 wpad_version=$6 wifi_version=$7 report=$8 tool_scratch=$9
     local scripts package version other owner
     local common=usr/share/hostap/common.uc
     scripts=$(dirname "$(realpath "${BASH_SOURCE[0]}")")
@@ -435,7 +435,7 @@ check_hostap_common_packages() (
         test -f "$root/$common" && test ! -L "$root/$common" ||
             fail 'missing regular shared hostap ucode library'
         cut -f1 "$dest/installed-identities" > "$dest/selected-packages"
-        "$scripts/wave7-package-tool.sh" "$work" wave7-userspace-closure \
+        "$scripts/wave7-package-tool.sh" "$tool_scratch" wave7-userspace-closure \
             "$root" "$dest/selected-packages" "$dest/userspace.json" || return 1
         sha256sum -c --quiet "$dest/installed-archives.sha256" || return 1
     done
@@ -468,7 +468,7 @@ check_image_userspace() (
         fail 'authenticated APK inputs changed before image userspace gate'
     work=$(mktemp -d "$scratch/image-userspace.XXXXXXXX")
     trap 'rm -rf -- "$work"' EXIT
-    "$scripts/wave7-package-tool.sh" "$work" wave7-userspace-closure \
+    "$scripts/wave7-package-tool.sh" "$scratch" wave7-userspace-closure \
         "$root" "$scratch/selected-packages" "$evidence/userspace-closure.json" || return 1
     check_userspace_package_dependencies "$apk" "$root" "$repo" "$keys" "$scratch" "$arch" \
         "$evidence/userspace-closure.json" "$evidence/userspace-package-dependencies.json" || return 1
@@ -485,7 +485,7 @@ check_image_userspace() (
     wifi_version=$(awk -F '\t' '$1=="wifi-scripts" {print $2; n++} END {exit n!=1}' \
         "$scratch/installed-identities") || fail 'missing exact wifi-scripts version'
     check_hostap_common_packages "$apk" "$work/repo" "$keys" "$arch" "$work/standalone" \
-        "$wpad_version" "$wifi_version" "$evidence/hostap-standalone-packages.json" || return 1
+        "$wpad_version" "$wifi_version" "$evidence/hostap-standalone-packages.json" "$scratch" || return 1
     # Independently compare every standalone name, version and package
     # identity with the original authenticated installed set.
     jq -e --rawfile installed "$scratch/installed-identities" '

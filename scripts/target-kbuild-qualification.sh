@@ -312,7 +312,7 @@ wave7_preflight() (
     if [ "$phase" != production ]; then
         bash -c 'source "$1"; shift; check_hostap_common_packages "$@"' \
             sh "$scripts/wave7-production-package.sh" "$apk" "$work/repo" "$work/keys" "$arch" \
-            "$work/standalone-hostap" "$version" "$wifi_version" "$work/hostap-standalone-packages.json"
+            "$work/standalone-hostap" "$version" "$wifi_version" "$work/hostap-standalone-packages.json" "$work"
     fi
     "$apk" --allow-untrusted --network=no --root "$work/root" --arch "$arch" \
         --repositories-file /dev/null --repository "file://$work/repo/packages.adb" \

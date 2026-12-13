@@ -14,7 +14,7 @@ if [[ ${1:-} == --hostap-common && $# == 8 ]]; then
     work=$(mktemp -d "$test_scratch/hostap-common-contract.XXXXXXXX")
     trap 'rm -rf -- "$work"' EXIT
     check_hostap_common_packages "$test_apk" "$test_repo" "$test_keys" "$test_arch" \
-        "$work/standalone" "$6" "$7" "$work/report.json"
+        "$work/standalone" "$6" "$7" "$work/report.json" "$work"
     jq -e '(.wpad.audit.wireless_scripts|length)>=3 and
         (.wifi_scripts.audit.wireless_scripts|length)>=3' "$work/report.json" >/dev/null
     cat "$work/report.json"
