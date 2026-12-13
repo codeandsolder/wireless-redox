@@ -134,5 +134,6 @@ pub mod wmi_mlo_setup;
 pub mod wmi_peer;
 pub mod wmi_regulatory;
 pub mod wmi_startup;
+pub mod wmi_suspend;
 pub mod wmi_vdev;
 pub mod wsi_load;

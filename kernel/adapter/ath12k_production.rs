@@ -579,6 +579,28 @@ impl<F: Frontend> WorkItem for Worker<F> {
         if !retire {
             return;
         }
+        #[cfg(wireless_redox_powered_idle_trial)]
+        if F::COLD_BOOT_ONLY && <F::Platform as recovery::Platform>::POWERED_DIAGNOSTIC {
+            let admission = {
+                let gate = this.gate.lock();
+                gate.progress
+                    .as_ref()
+                    .and_then(BootProgress::diagnostic_admission)
+            };
+            if let Some(admission) = admission
+                && let Some(group) = state.group.as_mut()
+            {
+                if let Err(reason) = group.prepare_live_diagnostic(&admission) {
+                    pr_err!(
+                        "Wave7 live suspend preparation failed: {:?}; retaining original epoch\n",
+                        reason
+                    );
+                    this.gate.lock().halt();
+                } else {
+                    pr_info!("Wave7 paired terminal suspend acknowledged before software park\n");
+                }
+            }
+        }
         // Keep any failed physical retirement intact for the original
         // remove callback's final attempt. Never restart on uncertain DMA.
         if state.retire().is_err() {

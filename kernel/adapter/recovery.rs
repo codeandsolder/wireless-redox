@@ -524,6 +524,65 @@ impl<B: Platform, P: htc::Protocol> ParkedDiagnostic for Device<B, P> {
     }
 }
 
+/// The experimental cold-only paired suspend runs before the existing
+/// per-device close/mask/join barriers. Both original CE lanes are
+/// prepared before either command is published, then both ACKs awaited.
+#[cfg(wireless_redox_powered_idle_trial)]
+impl<B: Platform, P: htc::Protocol> wireless_ath12k::platform_lifecycle::LiveDiagnostic
+    for Device<B, P>
+{
+    fn prepare_live_group(
+        inventory: &Inventory,
+        devices: &mut [Option<Self>; MAX_DEVICES],
+    ) -> Result {
+        use wireless_ath12k::ce_hw::Chip;
+        if !B::POWERED_DIAGNOSTIC {
+            return Err(ENOTSUPP);
+        }
+        let mut members = devices.iter().flatten();
+        let first = &members.next().ok_or(EINVAL)?.0;
+        let second = &members.next().ok_or(EINVAL)?.0;
+        if members.next().is_some()
+            || first.boot() == second.boot()
+            || !inventory.contains(first.boot())
+            || !inventory.contains(second.boot())
+            || !first.firmware.same_root(&second.firmware)
+        {
+            return Err(EINVAL);
+        }
+        let mut pair = [first, second];
+        if pair[0].resources.as_ref().ok_or(EINVAL)?.chip() == Chip::Qcn6432 {
+            pair.swap(0, 1);
+        }
+        for (member, chip) in pair.iter().zip([Chip::Ipq5332, Chip::Qcn6432]) {
+            if member.resources.as_ref().ok_or(EINVAL)?.chip() != chip {
+                return Err(EINVAL);
+            }
+        }
+        let [first, second] = pair;
+        first
+            .firmware
+            .with_powered_group(&second.firmware, || Ok(()))?;
+        let left = first.parts.hif.as_ref().ok_or(EINVAL)?;
+        let right = second.parts.hif.as_ref().ok_or(EINVAL)?;
+        if left.boot() != first.boot() || right.boot() != second.boot() {
+            return Err(EINVAL);
+        }
+        let left_ticket = left.prepare_terminal_suspend()?;
+        let right_ticket = right.prepare_terminal_suspend()?;
+        left.publish_terminal_suspend(left_ticket)?;
+        right.publish_terminal_suspend(right_ticket)?;
+        left.wait_terminal_suspend(left_ticket)?;
+        right.wait_terminal_suspend(right_ticket)?;
+        // Reobserve the first acknowledgement after the second arrives;
+        // wakeup/duplicate/fault invalidates the original receipt.
+        left.wait_terminal_suspend(left_ticket)?;
+        first
+            .firmware
+            .with_powered_group(&second.firmware, || Ok(()))
+    }
+}
+
 impl<B: Platform, P: htc::Protocol> StartupDevice for Device<B, P> {
     fn preflight(&mut self) -> Result {
         self.0.preflight()

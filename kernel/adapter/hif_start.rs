@@ -1769,6 +1769,99 @@ impl<P: htc::Protocol> Owner<P> {
         })
     }
 
+    /// Reserve the original terminal suspend after the upper producers
+    /// join, retaining the mapped packet in the existing HIF owner.
+    #[cfg(wireless_redox_powered_idle_trial)]
+    pub(super) fn prepare_terminal_suspend(&self) -> Result<ControlTicket> {
+        let controller = {
+            let state = self.0.state.lock();
+            if state.stage != Stage::Runtime || state.closed || state.pending.is_some() {
+                return Err(EBUSY);
+            }
+            state.controller.clone()
+        };
+        // No HIF mutex across the original process-delivery join.
+        controller.join_delivery()?;
+        let mut state = self.0.state.lock();
+        if state.stage != Stage::Runtime || state.closed || state.pending.is_some() {
+            return Err(EBUSY);
+        }
+        let pending = controller.prepare_terminal_suspend().map_err(|error| {
+            pr_err!(
+                "Wave7 terminal suspend preparation failed: boot={:?} error={:?}\n",
+                self.boot(),
+                error
+            );
+            EIO
+        })?;
+        let ticket = pending.ticket();
+        state.pending = Some(pending);
+        let Some(htc::Ticket::Suspend(ticket)) = ticket else {
+            return Err(EINVAL);
+        };
+        Ok(ticket)
+    }
+
+    /// The original mapped frame remains retained on publication failure.
+    #[cfg(wireless_redox_powered_idle_trial)]
+    pub(super) fn publish_terminal_suspend(&self, ticket: ControlTicket) -> Result {
+        let mut state = self.0.state.lock();
+        if state.stage != Stage::Runtime || state.closed || ticket.boot() != self.boot() {
+            return Err(EBUSY);
+        }
+        let State {
+            controller,
+            hif,
+            pending,
+            ..
+        } = &mut *state;
+        let frame = pending.as_mut().ok_or(EINVAL)?;
+        if frame.ticket() != Some(htc::Ticket::Suspend(ticket)) {
+            return Err(EINVAL);
+        }
+        if !controller
+            .publish(hif.as_ref().ok_or(EINVAL)?, frame)
+            .map_err(|error| {
+                pr_err!(
+                    "Wave7 terminal suspend publication failed: boot={:?} error={:?}\n",
+                    self.boot(),
+                    error
+                );
+                EIO
+            })?
+        {
+            return Err(EBUSY);
+        }
+        drop(pending.take());
+        pr_info!(
+            "Wave7 terminal suspend published: boot={:?} ticket={:?}\n",
+            self.boot(),
+            ticket
+        );
+        Ok(())
+    }
+
+    /// Wait without holding the HIF mutex. The original CE receive worker
+    /// commits the actual HTC control acknowledgement and wakes this owner.
+    #[cfg(wireless_redox_powered_idle_trial)]
+    pub(super) fn wait_terminal_suspend(&self, ticket: ControlTicket) -> Result {
+        let controller = {
+            let state = self.0.state.lock();
+            if state.stage != Stage::Runtime || state.closed || ticket.boot() != self.boot() {
+                return Err(EBUSY);
+            }
+            state.controller.clone()
+        };
+        // Same bounded firmware response budget as WMI startup.
+        controller.wait_terminal_suspend(ticket, htc_startup::WMI_READY_MS as u32)?;
+        pr_info!(
+            "Wave7 terminal suspend acknowledged: boot={:?} ticket={:?}\n",
+            self.boot(),
+            ticket
+        );
+        Ok(())
+    }
+
     pub(super) fn close(&self) -> Result {
         let mut state = self.0.state.lock();
         state.closed = true;

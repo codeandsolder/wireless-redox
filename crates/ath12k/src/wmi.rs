@@ -55,6 +55,10 @@ impl MessageId {
     pub const SET_INIT_COUNTRY: Self = Self(0x3a004);
     /// Extended country regulatory rule event.
     pub const REG_CHAN_LIST_EXT: Self = Self(0x3a003);
+    /// Suspend the original physical radio and HTC transport.
+    pub const PDEV_SUSPEND: Self = Self(0x11001);
+    /// Resume the physical radio; terminal retirement does not own this.
+    pub const PDEV_RESUME: Self = Self(0x11002);
     /// Create a firmware virtual device.
     pub const VDEV_CREATE: Self = Self(0x5001);
     /// Delete a firmware virtual device.
