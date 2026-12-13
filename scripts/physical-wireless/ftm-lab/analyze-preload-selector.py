@@ -19,7 +19,7 @@ def analyze(directory):
     snapshot_path = directory/'snapshots.bin'
     receipt = RECEIPT.unpack(receipt_path.read_bytes())
     version, mode, result, *_ = receipt
-    assert version == 1 and mode in (1, 2) and result == mode
+    assert version in (1, 2) and mode in (1, 2) and result == mode
     # The full idle-preload control uses repeat=1 and not the lean route path.
     assert (directory/'repeat-mode.txt').read_text().strip() == '1'
     device, serial, start, end, frame, report = CAPTURE.unpack_from(capture_path.read_bytes())
@@ -50,7 +50,7 @@ def analyze(directory):
     assert samples, 'no complete samples between upload and service'
     assert samples[-1]['ready_before']==samples[-1]['ready_after']==15
     assert samples[-1]['route_before']==samples[-1]['route_after']==0xd001
-    return dict(capture=str(directory), mode=mode, start_after_idle_ns=start-idle_end,
+    return dict(capture=str(directory), version=version, mode=mode, start_after_idle_ns=start-idle_end,
                 selector_at_upload_end=selector, status_at_upload_end=status,
                 sample_count=len(samples), excluded_overlapping=overlap,
                 observed_selector_changes=sum(s['selector']!=selector for s in samples),

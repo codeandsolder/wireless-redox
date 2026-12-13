@@ -59,7 +59,10 @@ def verify_reload(path, coefficients, image):
         for (i,v), phase in zip((select,set_bit,clear_bit),('select','set','clear')):
             assert i>0 and trace[i-1][0]==SELECTOR and trace[i-1][2]==0
             prior=trace[i-1][1]
-            assert (v&1)==(prior&1) if phase=='select' else prior&~1==v&~1
+            if phase == 'select':
+                assert v&1 == prior&1
+            else:
+                assert prior&~1 == v&~1
         for i,j in ((set_bit[0],clear_bit[0]),(clear_bit[0],writes[ordinal*3+3][0] if ordinal+1<len(expected) else len(trace))):
             # After the last clear, only the first contiguous busy-poll
             # sequence belongs to the upload; later stage polls are not.
@@ -74,14 +77,14 @@ def verify_upload(path, coefficients):
     fields = RECEIPT.unpack((path/'idle-preload.bin').read_bytes())
     version, mode, result, batches, count, polls, guards, writes, start, end, longest, *words = fields
     trace = list(TRACE.iter_unpack((path/'idle-preload-trace.bin').read_bytes()))
-    assert version == 1 and mode in (1, 2) and len(trace) == count
-    summary = dict(mode=mode, result=result, batches=batches, count=count, polls_left=polls,
+    assert version in (1, 2) and mode in (1, 2) and len(trace) == count
+    summary = dict(version=version, mode=mode, result=result, batches=batches, count=count, polls_left=polls,
                    guards=guards, verified_writes=writes, duration_ns=end-start, max_batch_ns=longest,
                    before=words[:13], after=words[13:])
     if result != mode:
         return summary
     assert start < end and 0 < longest <= end-start
-    assert writes == 4032 and guards >= count and batches > 0
+    assert writes == 4032 + 3*(version==2) and guards >= count and batches > 0
     assert all(1 <= row[3] <= batches for row in trace)
     assert all(a[3] <= b[3] for a, b in zip(trace, trace[1:]))
     for w in (words[:13], words[13:]):
@@ -91,6 +94,12 @@ def verify_upload(path, coefficients):
         assert w[12] & (1 << 27) and not w[12] & 0x1ff
     assert words[:11] == words[13:24] and words[12] == words[25]
     image = coefficient_image(coefficients, mode)
+    if version == 2:
+        # One idempotent explicit-index rewrite of the first final-filter
+        # entry; the marker changes the selector, not the intended image.
+        image.append(image[1120])
+    value,index=image[-1]
+    assert words[24] == (value<<17)|(index<<5)|4
     pos = 0
     busy_polls = 0
     for value, index in image:
@@ -114,7 +123,9 @@ def verify_upload(path, coefficients):
                     if not status & 0x1ff:
                         break
     assert pos == count and polls == 30_000-busy_polls
-    summary['oracle_coefficients'] = len(image)
+    summary['oracle_coefficients'] = 1344
+    summary['marker'] = dict(value=image[-1][0], index=image[-1][1], selector=words[24]) if version==2 else None
+    summary['oracle_commands'] = len(image)
     summary['busy_polls'] = busy_polls
     return summary
 
