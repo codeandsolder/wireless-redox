@@ -16,7 +16,7 @@ fn run(args: &[&Path]) -> Result<Output> {
         .output()?)
 }
 
-fn success(output: Output) -> Result<()> {
+fn success(output: &Output) -> Result<()> {
     if !output.status.success() {
         return Err(io::Error::other(String::from_utf8_lossy(&output.stderr).into_owned()).into());
     }
@@ -41,14 +41,14 @@ fn exact_replay_and_late_mutations() -> Result<()> {
     let report = dir.path().join("report.json");
     make_root(&replayed)?;
     make_root(&actual)?;
-    success(run(&[&replayed, &actual, &report])?)?;
+    success(&run(&[&replayed, &actual, &report])?)?;
     let value: Value = serde_json::from_slice(&fs::read(&report)?)?;
     assert_eq!(value["image_entries"], 5);
     assert_eq!(
         value["image_inventory_sha256"],
         value["replayed_inventory_sha256"]
     );
-    success(run(&[Path::new("--verify-report"), &actual, &report])?)?;
+    success(&run(&[Path::new("--verify-report"), &actual, &report])?)?;
     fs::write(actual.join("bin/program"), b"changed")?;
     assert!(
         !run(&[Path::new("--verify-report"), &actual, &report])?
@@ -79,7 +79,7 @@ fn package_payload_retains_inode_and_link_identity() -> Result<()> {
             &dir.path().join(label),
         ])
     };
-    success(verify("valid.json")?)?;
+    success(&verify("valid.json")?)?;
     fs::remove_file(actual.join("bin/alias"))?;
     fs::copy(actual.join("bin/program"), actual.join("bin/alias"))?;
     assert!(!verify("broken-hardlink.json")?.status.success());

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Compare actual OpenWrt roots and verify installed package payloads.
+//! Compare actual `OpenWrt` roots and verify installed package payloads.
 mod inventory;
 
 use inventory::{Result, digest, inventory, root, verify_payload};

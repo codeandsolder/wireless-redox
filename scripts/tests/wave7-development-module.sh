@@ -86,14 +86,17 @@ cp "$admission/kernel-payload.expected" "$work/admission/kernel-payload.expected
 mkdir "$work/modules"
 cp -a --reflink=auto "$(dirname "$original")/." "$work/modules/$(basename "$(dirname "$original")")"
 cloned_original="$work/modules/$(basename "$(dirname "$original")")/${original##*/}"
-uv run --offline --no-project python -B - "$work/admission/inputs.sha256" "$original" "$cloned_original" <<'PY'
-from pathlib import Path
-import sys
-receipt, old, new = map(Path, sys.argv[1:])
-lines = receipt.read_text().splitlines()
-assert sum(line.endswith(f"  {old}") for line in lines) == 1
-receipt.write_text("\n".join(line.removesuffix(str(old)) + str(new) if line.endswith(f"  {old}") else line for line in lines) + "\n")
-PY
+rebased=0
+while IFS= read -r line; do
+    if [[ "$line" == *"  $original" ]]; then
+        printf '%s  %s\n' "${line%"  $original"}" "$cloned_original"
+        rebased=$((rebased + 1))
+    else
+        printf '%s\n' "$line"
+    fi
+done < "$work/admission/inputs.sha256" > "$work/rebased-inputs.sha256"
+test "$rebased" -eq 1
+mv "$work/rebased-inputs.sha256" "$work/admission/inputs.sha256"
 builtin="$(dirname "$cloned_original")/modules.builtin"
 cp "$builtin" "$work/builtin"
 # Same-size corruption of a non-ELF built-in table used by the loader.

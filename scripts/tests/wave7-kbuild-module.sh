@@ -85,17 +85,11 @@ rg -q 'missing compiler stack-size metadata' "$work/rejected"
 # leaving a valid under-limit ELF with the same build ID. Compare the
 # complete inventory rather than merely the frame count and maximum.
 llvm-objcopy --dump-section ".stack_sizes=$work/frames" "$packaged_module" /dev/null
-uv run --offline --no-project python -B - "$work/frames" <<'PY'
-from pathlib import Path
-import sys
-p = Path(sys.argv[1])
-data = bytearray(p.read_bytes())
-# AArch64: first 8 bytes are relocated function address; next is ULEB128.
-# Change its low bit, leaving the encoded width and other entries intact.
-assert len(data) > 8
-data[8] ^= 1
-p.write_bytes(data)
-PY
+# AArch64: first 8 bytes are the relocated address, then ULEB128.
+test "$(stat -c %s "$work/frames")" -gt 8
+byte=$(od -An -tu1 -j8 -N1 "$work/frames")
+printf '%b' "\\$(printf '%03o' "$((byte ^ 1))")" |
+    dd of="$work/frames" bs=1 seek=8 count=1 conv=notrunc status=none
 llvm-objcopy --update-section ".stack_sizes=$work/frames" "$packaged_module" "$work/changed-frame.ko"
 check_kbuild_module "$fixture_dir" "$fixture_module" "$work/changed-frame.ko" "$work"
 if (check_packaged_stack "$fixture_dir/$fixture_module.ko" "$work/changed-frame.ko") > "$work/rejected" 2>&1; then

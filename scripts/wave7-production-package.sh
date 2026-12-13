@@ -912,10 +912,10 @@ MAKE
         cmp -s "$work/expected.list" "$work/actual.list" ||
             fail "signed $package payload list differs from original recipe"
         install -D -m 0644 "$extract/$list" "$replay/$list"
-        "$scripts/wave7-package-tool.sh" "$work" wave7-root-inventory \
+        "$scripts/wave7-package-tool.sh" "$scratch" wave7-root-inventory \
             "$replay" "$extract" "$work/$package-archive.json" ||
             fail "signed $package payload differs from original recipe"
-        "$scripts/wave7-package-tool.sh" "$work" wave7-root-inventory \
+        "$scripts/wave7-package-tool.sh" "$scratch" wave7-root-inventory \
             --verify-payload "$replay" "$root" "$work/$package-image.json" ||
             fail "installed $package payload differs from original recipe"
     done

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Bind prepared native OpenWrt package sources to a verified Git archive.
+//! Bind prepared native `OpenWrt` package sources to a verified Git archive.
 mod registry;
 mod tree;
 mod vendor;
